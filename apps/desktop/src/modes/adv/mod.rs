@@ -1126,11 +1126,6 @@ struct AdvScene {
     auto_left_ms: Option<f32>,
     /// Ctrl 快进按住状态（`0x424C5x` + `0x41F5E0`，无条件跳过，无已读判定）。
     skip_held: bool,
-    /// 上一次滚轮方向（`+1`/`-1`），只用于**节流日志**。
-    ///
-    /// 滚轮一格会连发好几条 `Wheel`，无条件打会把日志刷满。
-    /// `None` = 还没收到过滚轮。
-    wheel_last_dir: Option<i8>,
     /// 是否已进入菜单态（原版 `adv+0x13C = 1`，`0x423C6B`）。
     ///
     /// # `adv+0x13C` 已经查清：它是「请求去菜单」的标志
@@ -1682,7 +1677,6 @@ impl AdvScene {
             menu_request: None,
             auto_left_ms: None,
             skip_held: false,
-            wheel_last_dir: None,
             menu_open: false,
             menu: menu::Menu::new(),
             backlog: backlog::Backlog::new(),
@@ -2353,26 +2347,18 @@ impl AdvScene {
             // ⚠ **这四步是「先到先得」**：只要某一级命中就 `ret`，不会继续往下走。
             // 所以「按一次 Esc 同时关了 backlog 又关了自动」在原版里不会发生。
             InputEvent::Cancel => self.handle_cancel(),
-            // 滚轮 / PageUp / PageDown：ADV 里**根本没实现**（没有 backlog）。
-            //
-            // # 为什么必须显式列出来而不是靠 `_ => {}`
-            //
-            // 落进 `_ => {}` 的话，玩家滚轮滚半天画面不动，从**外部完全看不出**
-            // 是「事件没送来」还是「送来了但我们没做」。这两种情形的排查方向
-            // 完全不同（前者查窗口接线，后者查功能缺失），而现象一模一样。
-            //
-            // 这正是本轮用户反馈暴露的同一类问题：`Click` 之前落进推进分支，
-            // 现象也是「点了好像没反应」，但实际是**被错误处理**而非未实现。
-            //
-            // 所以：**明确说「没有这个功能」**，让日志自己回答是哪种情形。
-            // 节流：滚轮一次会连发多格，只在方向切换时打，避免刷屏。
+            // 滚轮：原版 `IksApp!MsgProc` (`0x620E1410` `case 0x20A`) → `0x4048E0` →
+            // ADV 场景 `vtable[+0x54]` (`0x418140`) → `0x418180` → `0x44DFA0`，
+            // 与按键滚动 (`0x418210`) 共用 `scene+0x50` 滚动/Backlog 引擎。
             InputEvent::Wheel { delta } => {
-                let dir = if delta > 0 { 1i8 } else { -1i8 };
-                if self.wheel_last_dir != Some(dir) {
-                    self.wheel_last_dir = Some(dir);
-                    println!(
-                        "  [滚轮] 方向 {dir:+}（原版 ADV 无 WM_MOUSEWHEEL，滚轮不会滚动/推进）"
-                    );
+                if delta > 0 {
+                    if !self.in_backlog {
+                        self.open_backlog();
+                    } else {
+                        self.backlog.prev();
+                    }
+                } else if delta < 0 && self.in_backlog {
+                    self.backlog.next();
                 }
             }
             InputEvent::BacklogPrev => {

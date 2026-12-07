@@ -44,7 +44,7 @@ use std::sync::Arc;
 use fmt_tbl::Iidx;
 
 use super::library::Library;
-use super::{gain, play_with_stop_channel, AudioChannel, PlayReport, PlayRequest};
+use super::{play_with_stop_channel, AudioChannel, PlayReport, PlayRequest};
 use asset_source::AssetKey;
 
 /// `adv_sound.tbl` 的容器位置：`gadat000.pak` 第 7 条（`docs/35` §6.2 实测）。
@@ -435,10 +435,12 @@ impl Gains {
     ///
     /// 这里采用 `docs/38` 的版本，因为它是**按地址逐函数抄下来的**，
     /// 而任务书那一行没有给地址。若仲裁结果相反，改 `DEFAULT` 三行即可。
+    /// 默认附加增益为 0（原版默认值 700/179/658 由 `AudioChannel` 的 `RUNTIME_AUDIO` 统一提供，
+    /// 避免在 `effective_amplitude` 中与 `GAS1` 通道增益双重衰减）。
     pub const DEFAULT: Self = Self {
-        bgm: gain::DEFAULT_BGM_GAIN,
-        voice: gain::DEFAULT_VOICE_GAIN,
-        se: gain::DEFAULT_SE_GAIN,
+        bgm: 0,
+        voice: 0,
+        se: 0,
     };
 }
 

@@ -196,14 +196,15 @@ impl PlayRequest {
         }
     }
 
-    /// 用原版 BGM 的默认参数（增益 700、3000ms sin 淡入、循环）。
+    /// 用原版 BGM 的默认参数（3000ms sin 淡入、循环；通道默认增益 700 由 `AudioChannel::Bgm` 提供）。
     ///
     /// 依据：`sub_41AB70`（标题 BGM）——`SetVolume(..., cfg+20 = 700, 0, 0)`
     /// 然后 `PlayWave(h, flags, 0xBB8)`（3 秒淡入）。见 `docs/38` §4.7。
+    /// `BackgroundBgm` 绑定 `AudioChannel::Bgm`，因此此处附加增益为 `0`，避免与运行期通道增益双重衰减。
     pub fn title_bgm(name: &str) -> Self {
         Self {
             key: AssetKey::path(name),
-            gain: gain::DEFAULT_BGM_GAIN,
+            gain: 0,
             fade_in_ms: gain::DEFAULT_FADE_IN_MS,
             looping: true,
             max_secs: None,
@@ -579,11 +580,11 @@ pub fn play_with_stop_channel(
 mod tests {
     use super::*;
 
-    /// `title_bgm` 必须与 `docs/38` §4.7 的标题 BGM 参数一致。
+    /// `title_bgm` 必须与 `docs/38` §4.7 的标题 BGM 参数一致，且不与 `AudioChannel::Bgm` 双重衰减。
     #[test]
     fn title_bgm_matches_documented_parameters() {
         let r = PlayRequest::title_bgm("title.wav");
-        assert_eq!(r.gain, 700, "配置块 +20 = BGM 音量 700");
+        assert_eq!(r.gain, 0, "通道默认增益 700 由 AudioChannel::Bgm 提供，请求自身不再重复衰减");
         assert_eq!(r.fade_in_ms, 3000, "0xBB8 = 3 秒淡入");
         assert!(r.looping, "标题 BGM 是循环的");
     }

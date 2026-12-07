@@ -1379,10 +1379,24 @@ impl ApplicationHandler for App {
                 }
             }
 
+            WindowEvent::CursorEntered { .. } => {
+                if self.hide_system_cursor {
+                    if let Some(window) = self.window.as_ref() {
+                        window.set_cursor_visible(false);
+                    }
+                }
+            }
+
             WindowEvent::CursorLeft { .. } => {
-                // 光标离开窗口：清掉缓存并通知场景清除自绘指针位置
+                // 光标离开窗口：清掉缓存、恢复系统指针可见（避免拖出客户区后光标消失），
+                // 并通知场景清除自绘指针位置。
                 self.cursor = None;
                 self.pointer_coalescer.clear_pending();
+                if self.hide_system_cursor {
+                    if let Some(window) = self.window.as_ref() {
+                        window.set_cursor_visible(true);
+                    }
+                }
                 self.dispatch(InputEvent::PointerLeave);
             }
 

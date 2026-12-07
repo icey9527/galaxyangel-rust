@@ -347,7 +347,9 @@ impl SysSfx {
         };
         let req = PlayRequest {
             key: asset_source::AssetKey::path(&name),
-            gain: super::runtime_gain(super::AudioChannel::Se),
+            // 通道增益与静音由下面的 `play_with_stop_channel(..., Some(AudioChannel::Se))` 实时读取，
+            // 这里填 0 避免与 `effective_amplitude` 双重衰减。
+            gain: 0,
             fade_in_ms: 0,
             // 系统音效是单次短音（`ses_0001.wav` 0.284 s）
             looping: false,
