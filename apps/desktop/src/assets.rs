@@ -78,7 +78,7 @@ pub fn load_texture(name: &str) -> Result<LoadedTexture, LoadError> {
 /// 找不到时调用方通常会退回 [`load_texture_from`] 再扫一遍。
 pub fn load_texture_from_pak(dir: &Path, pak: u32, name: &str) -> Result<LoadedTexture, LoadError> {
     // 容器可能不存在（精简安装）：这时按「没找到」处理，而不是报链错误
-    if let Ok(archive) = HubArchive::open(dir, pak) {
+    if let Ok(archive) = HubArchive::open_lazy(dir, pak) {
         if let Some(t) = decode_from(&archive, pak, name)? {
             return Ok(t);
         }
@@ -92,7 +92,7 @@ pub fn load_texture_from_pak(dir: &Path, pak: u32, name: &str) -> Result<LoadedT
 /// 同 [`load_texture`]，但指定资源目录（测试用）。
 pub fn load_texture_from(dir: &Path, name: &str) -> Result<LoadedTexture, LoadError> {
     for pak in TEXTURE_PAKS {
-        let Ok(archive) = HubArchive::open(dir, pak) else {
+        let Ok(archive) = HubArchive::open_lazy(dir, pak) else {
             continue;
         };
         if let Some(t) = decode_from(&archive, pak, name)? {

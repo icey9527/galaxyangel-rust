@@ -32,6 +32,19 @@ cargo build --release --offline -p desktop
 
 ---
 
+## 检查本地 Dat 目录
+
+```sh
+cargo run --offline -p fmt-hub --example check_dat -- "/path/to/Dat"
+```
+
+检查现有 `.pak` 的 IPF 索引是否完整，以及索引引用的分卷是否存在、长度是否吻合。
+程序只读索引和分卷的文件长度，遇到影片等非 IPF `.pak` 会跳过，并继续检查其余文件。
+如有读取错误、索引或分卷校验失败，或没有找到 IPF 索引，退出状态为 1。
+此检查只覆盖容器结构，游戏版本兼容性和条目内容校验需要另外验证。
+
+---
+
 ## 协作与接手指南
 
 - 开发、提交规范与验收台账同步：[CONTRIBUTING.md](CONTRIBUTING.md)

@@ -10,13 +10,12 @@
 //! # 设计要点
 //!
 //! - **只读**：任何情况下都不写盘，解压结果只活在内存里。
-//! - **分卷按需打开**：`open()` 只读索引（几百 KiB）并 `stat` 各卷长度，
-//!   真正的 `File` 句柄在第一次读该卷时才建立。
+//! - **分卷按需打开**：`open()` 读取索引并检查各分卷长度。
+//!   `open_lazy()` 只在请求条目时打开并检查所需分卷，参见容器规格 §3.4。
 //! - **流式优先**：`Z0` 条目走 [`crate::inflate::Inflater`]，按块解压；
 //!   原样存储的条目**根本不读进内存**，直接把分卷的受限切片交给调用方。
-//! - **强校验**：`8 + 12*count` 必须精确等于 pak 文件大小；每条 `local+size`
-//!   不得越卷；每个卷的末条目必须正好贴到卷尾（实测 29 卷全部成立）。
-//!   这三条能立刻发现「文件缺失 / 被截断 / 混入了别的版本」。
+//! - **校验**：索引表必须完整。运行时检查请求条目的边界，严格模式
+//!   还要求每个卷的末条目正好贴到卷尾。
 //!
 //! # 单一职责
 //!
@@ -127,11 +126,16 @@ pub struct HubArchive {
     entries: Vec<Entry>,
     /// 按 hash 升序排列的下标表，用于二分查找
     by_hash: Vec<u32>,
-    /// 每个用到的分卷及其字节长度
+    /// 严格打开时通过校验的分卷长度
     volumes: BTreeMap<u8, u64>,
     /// 分卷句柄池。用 `Mutex` 让 `&self` 也能取到独占的 `File`，
     /// 这样 `open()` 返回的读取器可以活过多次调用。
-    pool: Mutex<BTreeMap<u8, Arc<Mutex<File>>>>,
+    pool: Mutex<BTreeMap<u8, Arc<VolumeFile>>>,
+}
+
+struct VolumeFile {
+    file: Mutex<File>,
+    len: u64,
 }
 
 impl std::fmt::Debug for HubArchive {
@@ -152,7 +156,13 @@ impl HubArchive {
         Self::open_pak(&pak_path)
     }
 
-    /// 直接按 `.pak` 路径打开（编号从文件名解析，解析不出就记 0）。
+    /// 只加载编号容器的索引，按需打开分卷并检查所请求的条目。
+    /// 一个分卷缺失或截断时，其余完整的条目仍可读取。
+    pub fn open_lazy(dir: &Path, id: u32) -> Result<Self> {
+        Self::load_index(&dir.join(format!("gadat{id:03}.pak")))
+    }
+
+    /// 直接按 `.pak` 路径打开并校验所有分卷（编号从文件名解析，解析不出就记 0）。
     ///
     /// # 只读索引，不读整个文件（`docs/82` §3）
     ///
@@ -176,6 +186,12 @@ impl HubArchive {
     /// 这也让本结构体的文档「索引在 `open()` 时一次性读入（最大 152 KiB）」
     /// **终于名副其实** —— 改动前那句话和实现是矛盾的。
     pub fn open_pak(pak_path: &Path) -> Result<Self> {
+        let mut archive = Self::load_index(pak_path)?;
+        archive.scan_volumes()?;
+        Ok(archive)
+    }
+
+    fn load_index(pak_path: &Path) -> Result<Self> {
         let entries = read_index_only(pak_path)?;
 
         let id = pak_path
@@ -194,7 +210,6 @@ impl HubArchive {
             pool: Mutex::new(BTreeMap::new()),
         };
         archive.build_hash_index();
-        archive.scan_volumes()?;
         Ok(archive)
     }
 
@@ -213,18 +228,31 @@ impl HubArchive {
         &self.entries
     }
 
-    /// 用到的分卷号及其字节长度。
+    /// 严格打开时已验证的分卷长度；按需打开的容器不生成此清单。
     pub fn volumes(&self) -> &BTreeMap<u8, u64> {
         &self.volumes
     }
 
-    /// 按 hash 查条目（利用索引的 hash 升序做二分）。
+    /// 按 hash 查条目。相同 ID 时返回索引中第一个匹配条目。
     pub fn find_by_hash(&self, hash: u32) -> Option<&Entry> {
         let pos = self
             .by_hash
-            .binary_search_by_key(&hash, |&i| self.entries[i as usize].hash)
-            .ok()?;
-        self.entries.get(self.by_hash[pos] as usize)
+            .partition_point(|&i| self.entries[i as usize].hash < hash);
+        let index = *self.by_hash.get(pos)? as usize;
+        let entry = &self.entries[index];
+        (entry.hash == hash).then_some(entry)
+    }
+
+    /// 按使用指定版本路径规则的 CP932 文件名查找条目。
+    ///
+    /// `path` 是传给原版 `OpenInternalFile` 的路径。虚拟路径中的容器前缀
+    /// （`gadat000.pak+`）由调用方处理。
+    pub fn find_by_cp932_path(
+        &self,
+        path: &[u8],
+        scope: nametable::FilenameScope,
+    ) -> Option<&Entry> {
+        self.find_by_hash(nametable::filehash_cp932(path, scope)?)
     }
 
     // ------------------------------------------------------------------
@@ -272,12 +300,7 @@ impl HubArchive {
 
     /// 打开一条条目的**原始存储字节**流（不解压，直接从分卷切）。
     pub fn open_stored(&self, entry: &Entry) -> Result<VolumeSlice> {
-        let handle = self.volume_handle(entry.volume())?;
-        Ok(VolumeSlice {
-            handle,
-            pos: entry.local_offset() as u64,
-            remaining: entry.size as u64,
-        })
+        self.open_range(entry.volume(), entry.local_offset(), entry.size)
     }
 
     /// 读出条目在分卷里的**原始存储字节**（不解压），整块。
@@ -298,11 +321,9 @@ impl HubArchive {
 
     /// 从指定分卷读取一段原始字节（整块，用于读头部这类小数据）。
     pub fn read_at(&self, volume: u8, local: u32, len: u32) -> Result<Vec<u8>> {
-        let handle = self.volume_handle(volume)?;
-        let mut guard = lock(&handle)?;
-        guard.seek(SeekFrom::Start(local as u64))?;
+        let mut reader = self.open_range(volume, local, len)?;
         let mut buf = vec![0u8; len as usize];
-        guard.read_exact(&mut buf).map_err(|e| {
+        reader.read_exact(&mut buf).map_err(|e| {
             AssetError::Corrupt(format!(
                 "{} 的 p{:02} 卷读取失败（偏移 {local}，长度 {len}）: {e}",
                 self.pak_path.display(),
@@ -319,9 +340,11 @@ impl HubArchive {
 
     /// 读头部得到存储形态与元信息（`Z0` 只读 10 字节）。
     pub fn meta(&self, entry: &Entry) -> Result<EntryMeta> {
+        let mut reader = self.open_stored(entry)?;
         let storage = if entry.size >= Z0_HEADER_LEN as u32 {
-            // 只读 10 字节判断，避免为了看一眼头就把整条数据拉进内存
-            let head = self.read_at(entry.volume(), entry.local_offset(), Z0_HEADER_LEN as u32)?;
+            // 验证条目的完整范围后，只读 10 字节判断存储形态。
+            let mut head = [0; Z0_HEADER_LEN];
+            reader.read_exact(&mut head)?;
             match Z0Header::parse(&head) {
                 Some(h) => Storage::Z0 {
                     original_size: h.original_size,
@@ -457,8 +480,25 @@ impl HubArchive {
         self.pak_path.with_extension(format!("p{vol:02}"))
     }
 
-    /// 取分卷句柄（共享 `Arc<Mutex<File>>`），没有就打开并缓存。
-    fn volume_handle(&self, vol: u8) -> Result<Arc<Mutex<File>>> {
+    fn open_range(&self, vol: u8, local: u32, len: u32) -> Result<VolumeSlice> {
+        let handle = self.volume_handle(vol)?;
+        let end = u64::from(local) + u64::from(len);
+        if end > handle.len {
+            return Err(AssetError::Corrupt(format!(
+                "条目越界: {} 需要 {end} 字节，实际只有 {} 字节",
+                self.volume_path(vol).display(),
+                handle.len
+            )));
+        }
+        Ok(VolumeSlice {
+            handle,
+            pos: u64::from(local),
+            remaining: u64::from(len),
+        })
+    }
+
+    /// 只打开所请求的分卷，并缓存同一文件句柄及其长度。
+    fn volume_handle(&self, vol: u8) -> Result<Arc<VolumeFile>> {
         let mut pool = self
             .pool
             .lock()
@@ -469,7 +509,17 @@ impl HubArchive {
         let path = self.volume_path(vol);
         let f = File::open(&path)
             .map_err(|e| AssetError::Corrupt(format!("分卷打不开: {}（{e}）", path.display())))?;
-        let h = Arc::new(Mutex::new(f));
+        let metadata = f.metadata()?;
+        if !metadata.is_file() {
+            return Err(AssetError::Corrupt(format!(
+                "分卷不是普通文件: {}",
+                path.display()
+            )));
+        }
+        let h = Arc::new(VolumeFile {
+            file: Mutex::new(f),
+            len: metadata.len(),
+        });
         pool.insert(vol, Arc::clone(&h));
         Ok(h)
     }
@@ -483,12 +533,6 @@ fn meta_crc(meta: &EntryMeta) -> u32 {
     }
 }
 
-/// 给 `Mutex::lock` 的失败换成人话。
-fn lock(m: &Arc<Mutex<File>>) -> Result<std::sync::MutexGuard<'_, File>> {
-    m.lock()
-        .map_err(|_| AssetError::Corrupt("分卷句柄被毒化".into()))
-}
-
 // ---------------------------------------------------------------------------
 // 读取器
 // ---------------------------------------------------------------------------
@@ -497,7 +541,7 @@ fn lock(m: &Arc<Mutex<File>>) -> Result<std::sync::MutexGuard<'_, File>> {
 ///
 /// **绝不越过条目边界**，即使调用方要求更多。
 pub struct VolumeSlice {
-    handle: Arc<Mutex<File>>,
+    handle: Arc<VolumeFile>,
     /// 下一个要读的绝对偏移
     pos: u64,
     /// 还剩多少字节可读
@@ -519,10 +563,14 @@ impl Read for VolumeSlice {
         let want = buf.len().min(self.remaining as usize);
         let mut guard = self
             .handle
+            .file
             .lock()
             .map_err(|_| io::Error::other("分卷句柄被毒化"))?;
         guard.seek(SeekFrom::Start(self.pos))?;
         let n = guard.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "分卷提前结束"));
+        }
         self.pos += n as u64;
         self.remaining -= n as u64;
         Ok(n)
@@ -666,9 +714,9 @@ fn read_index_only(pak_path: &Path) -> Result<Vec<Entry>> {
     }
 
     let count = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
-    let table_len = count
-        .checked_mul(ENTRY_LEN)
-        .ok_or_else(|| AssetError::Corrupt(format!("{} 条目数 {count} 溢出", pak_path.display())))?;
+    let table_len = count.checked_mul(ENTRY_LEN).ok_or_else(|| {
+        AssetError::Corrupt(format!("{} 条目数 {count} 溢出", pak_path.display()))
+    })?;
 
     // ② 上界检查：声明的大小不能超过文件剩余长度。
     //

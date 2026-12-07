@@ -434,7 +434,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         // 冲突本身由 `doc_cross_validation` 报出来，不藏。
         evidence: Evidence::MachineCode {
             doc: "39-Iks基础层核对.md",
-            line: 1103,
+            line: 1104,
             addr: "0x004048A0",
         },
     },
@@ -443,7 +443,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         what: "滚动增量非零 → InputEvent::Wheel{delta}",
         evidence: Evidence::MachineCode {
             doc: "39-Iks基础层核对.md",
-            line: 1103,
+            line: 1104,
             addr: "0x004048A0",
         },
     },
@@ -858,7 +858,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:3884",
+        location: "apps/desktop/src/modes/adv/mod.rs:3878",
         what: "ADV：`push_buttons` 按 `button_visibility` 与 `button_states` 绘制 A/B 组按钮（含悬停 `f` 态）",
         evidence: Evidence::MachineCode {
             doc: "93-BC组按钮显示条件逆向.md",
@@ -922,7 +922,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:3974",
+        location: "apps/desktop/src/modes/adv/mod.rs:3968",
         what: "ADV：`cursor_hot_rects` 的悬停热区（自绘指针命中范围）",
         evidence: Evidence::Unverified {
             reason: "mod.rs 里这段自己写明「移植侧的推断，不是逆向结论」，其中选项框整块热区更直接写了「依据是手感取舍，不是逆向」。docs/63 §4.8 又证了原版 ADV 指针恒普通态，所以热区做得再准也没有对应的原版表现。",
@@ -1566,7 +1566,7 @@ pub struct DocConflict {
 /// 已知的文档间冲突。
 pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
     topic: "原版是否消费鼠标滚轮",
-    supports: ("39-Iks基础层核对.md", 1103, "0x004048A0"),
+    supports: ("39-Iks基础层核对.md", 1104, "0x004048A0"),
     contradicts: ("31-输入映射.md", 181, "不认"),
     resolution: "代码站在 docs/39 一边（window.rs:1104 → Wheel）。docs/39 §8.1 明确说 docs/31 关于滚轮的说法是「双重错误」，并给出真函数 0x004048A0 与 vtable +0x4C。docs/31:181 没有更正，属于**残留错误**，应报告给文档作者；本次不改 docs/。",
 }];
@@ -1605,7 +1605,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "5ac62b9";
+pub const LEDGER_BASELINE_COMMIT: &str = "f3b1637";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {

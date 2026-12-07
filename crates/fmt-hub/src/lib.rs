@@ -58,6 +58,8 @@
 //! # Ok::<(), asset_source::AssetError>(())
 //! ```
 
+pub use nametable::FilenameScope;
+
 pub mod archive;
 pub mod crc32;
 pub mod inflate;

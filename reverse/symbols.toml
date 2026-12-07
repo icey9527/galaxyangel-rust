@@ -4,12 +4,34 @@
 # 不要手改；改用工具写入：
 #   python tools/rev_add.py    --va 0x... --name ... --summary ...
 #   python tools/rev_update.py --va 0x... --field ... --value ...
-# 共 61 个 symbol + 13 个 data
+# 共 67 个 symbol + 13 个 data
 #   python tools/rev_retire.py --va 0x... --reason ...
 # 查询：python tools/rev_query.py 0x... | --grep 关键词 | --list
 
 # 字段：va / module / name / kind / summary / confidence
 #       verified_by / verified_at / evidence / notes / calls / called_by
+
+[[symbol]]
+va = 0x6300A000
+module = 'BaseLib.dll'
+name = 'IpfOpenEntryVolume'
+kind = 'function'
+summary = 'Eternal Lovers。按索引偏移的高 4 位按需打开分卷，低 28 位作为条目起点。'
+confidence = 'confirmed'
+verified_by = 'Codex (GPT-6)'
+verified_at = '2026-12-07T12:31:12-0600'
+evidence = ['docs/02 §3.4']
+
+[[symbol]]
+va = 0x6300CFB0
+module = 'BaseLib.dll'
+name = 'MakeFileID'
+kind = 'function'
+summary = '先取 PathFindFileNameA，再经 CharLowerBuffA 和 MakeStrID 计算文件名 ID。'
+confidence = 'confirmed'
+verified_by = 'Codex (GPT-6)'
+verified_at = '2026-12-07T12:41:30-0600'
+evidence = ['docs/02 §3.5']
 
 [[data]]
 va = 0x0
@@ -1048,4 +1070,48 @@ confidence = 'confirmed'
 verified_by = 'rev-rat'
 verified_at = '2026-12-03T14:12:26+0900'
 evidence = ['headless IDA 9.1 反编译；958/958 个 RAT 载荷解析精确到 EOF；渲染出正确标题菜单 target/rat_probe/ptscr00_f25.png；docs/28-rat格式.md']
+
+[[symbol]]
+va = 0x62005240
+module = 'IksBase.dll'
+name = 'MakeFileID'
+kind = 'function'
+summary = '初代对完整 ANSI 路径调用 CharLowerBuffA，再按有符号字节累积文件名 ID。'
+confidence = 'confirmed'
+verified_by = 'Codex (GPT-6)'
+verified_at = '2026-12-07T12:41:30-0600'
+evidence = ['docs/02 §3.5']
+
+[[symbol]]
+va = 0x62005E60
+module = 'IksBase.dll'
+name = 'IpfOpenEntryVolume'
+kind = 'function'
+summary = 'Galaxy Angel。按索引偏移的高 4 位选卷，缓存未命中时按 .p%02d 打开所需分卷。'
+confidence = 'confirmed'
+verified_by = 'Codex (GPT-6)'
+verified_at = '2026-12-07T12:31:12-0600'
+evidence = ['docs/02 §3.4']
+
+[[symbol]]
+va = 0x6200ECE0
+module = 'Moonlit Lovers/IksBase.dll'
+name = 'IpfOpenEntryVolume'
+kind = 'function'
+summary = 'Moonlit Lovers。按索引偏移的高 4 位选卷，仅打开条目所需分卷。'
+confidence = 'confirmed'
+verified_by = 'Codex (GPT-6)'
+verified_at = '2026-12-07T12:31:12-0600'
+evidence = ['docs/02 §3.4']
+
+[[symbol]]
+va = 0x620140B0
+module = 'Moonlit Lovers/IksBase.dll'
+name = 'MakeFileID'
+kind = 'function'
+summary = '先取 PathFindFileNameA，再经 CharLowerBuffA 和 MakeStrID 计算文件名 ID。'
+confidence = 'confirmed'
+verified_by = 'Codex (GPT-6)'
+verified_at = '2026-12-07T12:41:30-0600'
+evidence = ['docs/02 §3.5']
 

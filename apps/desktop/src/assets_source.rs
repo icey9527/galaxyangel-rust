@@ -34,7 +34,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use asset_source::{AssetKey, AssetSource};
+use asset_source::{AssetError, AssetKey, AssetSource};
 use fmt_hub::HubArchive;
 
 /// 资源访问的统一入口。
@@ -87,6 +87,7 @@ impl Assets {
     /// 只试那些 —— 159 次 ENOENT 直接消失。
     /// 剩下的 30 个非 IPF 文件由 `open_pak` 用「只读 8 字节魔数」否决
     /// （见 [`fmt_hub::HubArchive::open_pak`] 的文档）。
+    /// 分卷和条目范围按需检查，单个损坏条目不会隐藏整个容器。
     pub fn open_dir(dir: &Path) -> Result<Self, String> {
         let mut sources: Vec<Box<dyn AssetSource>> = Vec::new();
         // 编号 0 是表容器（ga_base.tbl / Adv.tbl / map.tbl 都在里面），
@@ -96,7 +97,7 @@ impl Assets {
         // 升序很重要：同一 hash 出现在多个容器时，先打开的那个优先，
         // 顺序变了会改变解析结果。
         for id in container_numbers(dir) {
-            if let Ok(arch) = HubArchive::open(dir, id) {
+            if let Ok(arch) = HubArchive::open_lazy(dir, id) {
                 sources.push(Box::new(arch));
             }
         }
@@ -214,10 +215,11 @@ impl Assets {
                     }
                     return Ok(buf);
                 }
-                Err(e) => last_err = Some(format!("{e}")),
+                Err(AssetError::NotFound(_)) => continue,
+                Err(e) => last_err = Some(e.to_string()),
             }
         }
-        Err(last_err.unwrap_or_else(|| format!("找不到 {key:?}")))
+        Err(last_err.unwrap_or_else(|| AssetError::NotFound(key.clone()).to_string()))
     }
 
     /// 资源是否存在（任一层有就算有）。
@@ -418,6 +420,39 @@ mod tests {
         assert_eq!(r.layer_count(), 1, "只应加载那 1 个真 IPF 容器");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_hash_keeps_intact_entries_in_a_short_volume() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!(
+                "short_volume_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut index = b"IPF ".to_vec();
+        for word in [2u32, 1, 0, 4, 2, 4, 4] {
+            index.extend_from_slice(&word.to_le_bytes());
+        }
+        std::fs::write(dir.join("gadat030.pak"), index).unwrap();
+        std::fs::write(dir.join("gadat030.p00"), b"dataxx").unwrap();
+        std::fs::write(dir.join("gadat031.pak"), b"IPF \0\0\0\0").unwrap();
+
+        let strict = HubArchive::open(&dir, 30);
+        let assets = Assets::open_dir(&dir).unwrap();
+        let intact = assets.read_hash(1);
+        let truncated = assets.read_hash(2);
+        let truncated_size = assets.size(&AssetKey::Hash(2));
+        drop(assets);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(strict.is_err());
+        assert_eq!(intact.unwrap(), b"data");
+        assert!(truncated.unwrap_err().contains("gadat030.p00"));
+        assert_eq!(truncated_size, None);
     }
 
     /// **大非 IPF 文件必须被 8 字节否决，不能整读**。
