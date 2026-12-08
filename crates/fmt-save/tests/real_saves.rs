@@ -247,14 +247,22 @@ fn flg_popcount_grows_along_the_playthrough() {
         return;
     }
 
-    // 槽号是 1-based（save_file_name(3) == "ga02.sav"），所以 ga02..ga08 是槽 3..=9
+    // 槽号与文件名一一对应（`save_file_name(3) == "ga03.sav"`），
+    // 所以 `ga02..ga08` 是槽 2..=8。
+    //
+    // ⚠ 2026-12-09 更正：本测试此前写 `for slot in 3..=9` 并注释
+    // 「`save_file_name(3) == "ga02.sav"`」—— 那依赖 `save_file_name` 里
+    // 一个**错误的 `-1`**（已删，见 `fmt_save::save_file_name` 文档）。
+    // 那个 `-1` 让槽 3 指向 `ga02.sav`，整体错位一格；但它同时把进度槽
+    // 上限定成 11 → `ga10.sav`，**漏掉了真实的 `ga11.sav`**。
+    // 现在改成直接按文件名枚举，不经过槽号，避免再被映射语义绊住。
     let mut pops = Vec::new();
-    for slot in 3..=9u32 {
-        let p = dir.join(fmt_save::save_file_name(slot));
+    for name in ["ga02", "ga03", "ga04", "ga05", "ga06", "ga07", "ga08"] {
+        let p = dir.join(format!("{name}.sav"));
         let disk = std::fs::read(&p).unwrap_or_else(|e| panic!("读 {} 失败: {e}", p.display()));
         let save = Save::decode(&disk).expect("解析失败");
         let prog = save.progress().expect("ga02..ga08 应当是进度档");
-        pops.push((slot, prog.record.flg_popcount(), prog.record.flg_set_ids()));
+        pops.push((name, prog.record.flg_popcount(), prog.record.flg_set_ids()));
     }
 
     // docs/52 §五 的表：save/ga02..ga08 = 24, 50, 73, 96, 114, 134, 138
@@ -267,14 +275,16 @@ fn flg_popcount_grows_along_the_playthrough() {
     );
 
     // 文档明确写成立的子集关系：ga03 ⊆ ga04 ⊆ ga05 ⊆ ga06 ⊆ ga07
+    //
+    // 现在 `pops` 的键是文件名（`ga02`…`ga08`），按名字判断区间：
+    // 槽 4..=6 的旧口径 = ga04→ga05→ga06→ga07 之间，即起点 `ga04`/`ga05`/`ga06`。
     for w in pops.windows(2) {
         let (a, b) = (&w[0].2, &w[1].2);
         // ga02(24) ⊄ ga03(50) 与 ga07⊄ga08 已被文档排除在「严格子集」之外
-        // ga03→ga04→ga05→ga06→ga07 这 4 对，即槽 4..=6 起的相邻对
-        if (4..=6).contains(&w[0].0) {
+        if matches!(w[0].0, "ga04" | "ga05" | "ga06") {
             assert!(
                 a.iter().all(|f| b.contains(f)),
-                "docs/52 §五 记录 ga{:02} ⊆ ga{:02}，实测不成立",
+                "docs/52 §五 记录 {} ⊆ {}，实测不成立",
                 w[0].0,
                 w[1].0
             );
@@ -361,6 +371,83 @@ fn no_real_save_uses_gas0() {
             !matches!(Save::decode(&disk), Err(SaveError::LegacyGas0)),
             "{}",
             path.display()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 大存档：ga01 / ga09 的 `var1` 是 61124 字节
+// ---------------------------------------------------------------------------
+
+/// `ga01` / `ga09` 的载荷是 **62385 字节**，另 22 个进度档只有 881 字节。
+///
+/// # 这两条存档曾经被误判成「解析错位」
+///
+/// Stage 2B 的 `DIF-S2B-2-005` 记录「`var1 = 61124` 会让
+/// `ProgressRecord::parse` 解析错位，需要补版本/长度分支」。
+/// **实测证伪：本来就没有分支可补。**
+///
+/// 原版算记录长度的是 `sub_41BDE0`（`[ASM-VERIFIED]`）：
+/// ```c
+/// int __cdecl sub_41BDE0(int a1)
+/// {
+///   return *(_DWORD *)(a1 + 448) + *(_DWORD *)(a1 + 428) + 426;
+/// }
+/// ```
+/// `+0x1AC = 428` 是 `var1` 长度、`+0x1C0 = 448` 是 `var2` 长度、`426` 是定长部分。
+/// **没有任何版本判断** —— 长度就是「定长 + 两个变长块」，`61124` 是真实数据。
+///
+/// 解析结果自洽：`426 + 61124 + 380 = 61930`，加上 8 字节魔数 =
+/// 61938，加 Z0 头 = 载荷 62385 ✓。
+///
+/// # 真正的差异在编码，不在解析
+///
+/// `fmt_save::z0::encode` 用 `deflate_stored`（**不压缩**），所以
+/// 1431 字节的磁盘文件重编码后是 ~62400 字节（**膨胀 43 倍**）。
+/// 原版用 `ZCompFn2Fn` 真压缩。这是**编码策略**的差距，
+/// 不影响解析正确性，也不影响 `roundtrip_is_lossless`（比对的是载荷，不是磁盘字节）。
+#[test]
+fn large_saves_have_no_extra_version_branch() {
+    let Ok(root) = std::env::var("GA_SAVE_DIR") else {
+        println!("跳过：未设置 GA_SAVE_DIR");
+        return;
+    };
+    let dir = PathBuf::from(root).join("save");
+
+    for name in ["ga01", "ga09"] {
+        let p = dir.join(format!("{name}.sav"));
+        if !p.exists() {
+            println!("跳过：{} 不存在", p.display());
+            continue;
+        }
+        let disk = std::fs::read(&p).expect("读失败");
+        let payload = fmt_save::z0::decode(&disk).expect("解压失败");
+        assert_eq!(payload.len(), 62385, "{name} 载荷长度");
+
+        let save = Save::decode(&disk).expect("解析失败");
+        let prog = save.progress().expect("是进度档");
+
+        // 61124 是真实数据，不是错位
+        assert_eq!(prog.record.var1.len(), 61124, "{name} var1 长度");
+        assert_eq!(prog.record.var2.len(), 380, "{name} var2 长度");
+
+        // 原版 sub_41BDE0 的公式，无分支
+        assert_eq!(
+            prog.record.len(),
+            426 + 61124 + 380,
+            "{name} rec_len 必须 = 426 + |var1| + |var2|"
+        );
+
+        // 内容往返无损（比载荷，不比磁盘字节）
+        let again = save.to_payload();
+        assert_eq!(again, payload, "{name} 载荷往返不一致");
+
+        println!(
+            "{name}: disk={} payload={} var1={} var2={}",
+            disk.len(),
+            payload.len(),
+            prog.record.var1.len(),
+            prog.record.var2.len()
         );
     }
 }
