@@ -255,10 +255,11 @@ pub fn save_file_name(slot: u32) -> String {
 /// **设置档不是进度槽位** —— 它是 `GAS1` 头（84 B），与 11 个 `GAP0` 进度档不同类。
 /// 原版启动时由 `sub_403E10` 单独载入，不经过槽位循环。
 ///
-/// 之所以单独给出函数而不是「用 `save_file_name(0)`」：槽号是 **1-based**，
-/// `0` 是非法槽号，用它表示设置档会让「无效输入」和「设置档」混淆。
+/// 实现上复用 [`save_file_name`] 的 `ga{:02}.sav` 模板并传 `0`：
+/// **`0` 不是合法进度槽号，正是「设置档」的专用编号**，所以不新增字面量。
 pub fn settings_file_name() -> String {
-    "ga00.sav".to_string()
+    // 槽 0 = 设置档（进度槽是 1..=11）
+    save_file_name(0)
 }
 
 /// 存档路径里的目录名（`docs/52` §四：`CreateDirectoryA` 建的是 `save` 目录）。

@@ -105,17 +105,21 @@ pub const INPUT_EVENT_COVERAGE: &[(&str, Status)] = &[
     ("ToggleAuto", Status::Handled),
     // ★ 这一条是本文件诞生的直接原因。原版四级级联见 `handle_cancel`。
     ("Cancel", Status::Handled),
-    // ---- 回想（backlog）：整个功能未实现 ----
+    // ---- 回想（backlog）：ADV 已实现 ----
+    //
+    // ⚠ 2026-12-09 更正：此前两条都登记成 `Unimplemented`，但 `adv/backlog.rs`
+    // 早已是完整实现（`Backlog::prev/next`、`AdvScene::open_backlog`、
+    // `in_backlog` 状态机，并自带单元测试）。
+    // `title/state.rs` 与 `interactive.rs` 里的同名分支才是**占位**
+    // （注释明写「本模式无 backlog」/「演示无 backlog」）—— 那两个不是 ADV。
+    // 本表核对的是 `AdvScene::handle()`，所以应当记 `Handled`。
     (
         "BacklogPrev",
-        Status::Unimplemented(
-            "回想（backlog）界面未实现：原版 `PageUp` 在 state 16 下向上翻一条\
-             （`docs/31` 表格第 15 行，`0x423B6C`→`sub_425A70`）",
-        ),
+        Status::Handled,
     ),
     (
         "BacklogNext",
-        Status::Unimplemented("同上：`PageDown` → `sub_425A70` 的下翻分支；回想界面未实现"),
+        Status::Handled,
     ),
     // ---- 指针与滚轮 ----
     //
@@ -140,17 +144,19 @@ pub const INPUT_EVENT_COVERAGE: &[(&str, Status)] = &[
     ),
     (
         "Wheel",
-        Status::Unimplemented(
-            "原版滚轮经由 `IksApp::OnMouseWheel`（`0x4048A0`）转发给场景对象\
-             内层 vtable `+0x48`，消费端未确认；暂不当作 PageUp/PageDown 的等价物",
-        ),
+        // ⚠ 2026-12-09 更正：此前登记成 `Unimplemented`（理由「消费端未确认」），
+        // 但 `adv/mod.rs` 已有完整分支：滚轮按 `delta.unsigned_abs()` 多步驱动
+        // backlog 上/下翻（`in_backlog` 为假时上滚先 `open_backlog()`）。
+        // 这同时落实了「滚轮应多步而不是单步」那条修复。
+        Status::Handled,
     ),
     (
         "SkipHeld",
-        Status::Unimplemented(
-            "按住 Ctrl 快进（`docs/31` §4.1）未实现：原版 Ctrl 走\
-             `GetAsyncKeyState` 全局轮询，不是消息键",
-        ),
+        // ⚠ 2026-12-09 更正：此前登记成 `Unimplemented`，但 `adv/mod.rs` 已有实现 ——
+        // `InputEvent::SkipHeld(held) => self.skip_held = held`，并在 `SkipHeld(false)`
+        // 时清标志（松开即停）。原版确实用 `GetAsyncKeyState` 全局轮询而非消息键，
+        // **但那是「输入来源」的差异，不是「未实现」** —— 事件本身已经落地。
+        Status::Handled,
     ),
     (
         "Quit",

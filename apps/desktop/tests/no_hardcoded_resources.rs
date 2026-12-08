@@ -255,7 +255,8 @@ pub const ALLOWED: &[AllowEntry] = &[
         kind: Kind::Template,
         source: "ga_base.tbl 的 BASE.SAVEDATA → `save\\ga%02d.sav`",
         reason: "存档槽 → 文件名的换算，`fmt-save::save_file_name` 一处处理\
-                 （含 1-based 槽号到 `ga00.sav` 的 `-1`）。槽号是运行期数据。",
+                 （槽号 `1..=11` 直接对应 `ga01..ga11`，**不做偏移**；设置档用\
+                 `settings_file_name()` = 槽 0 = `ga00.sav`）。槽号是运行期数据。",
     },
     // ---- 扩展名：后缀判断，不是「要读这个文件」 ----
     AllowEntry {
