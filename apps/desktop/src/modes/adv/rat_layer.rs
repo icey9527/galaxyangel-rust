@@ -586,7 +586,7 @@ fn load_texture(
     assets: &Assets,
     renderer: &mut Renderer,
     name: &str,
-) -> Result<Option<(u32, u32, TextureId)>, String> {
+) -> Result<Option<(u32, u32, TextureId, bool)>, String> {
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
@@ -605,7 +605,7 @@ fn load_texture(
     // 尺寸以**贴图自己的头**为准：`plan_frame` 的 dest.w/h 是
     // 「贴图宽高 × stretch%」，填错了位置就全错（而且错得很像「图片没对齐」）
     let id = renderer.upload(&surface);
-    Ok(Some((header.width, header.height, id)))
+    Ok(Some((header.width, header.height, id, header.is_additive())))
 }
 
 /// 一个已加载的 `.rat` 场景（贴图已在 GPU 上）。
@@ -628,6 +628,8 @@ pub struct RatScene {
     table: TextureTable,
     /// 与 [`collect_textures`] 同下标：GPU 句柄。没上传的是 `None`。
     ids: Vec<Option<TextureId>>,
+    /// 与 [`ids`] 同下标：是否启用加法混合（`Header::is_additive`）。
+    additive: Vec<bool>,
     /// `.rat` 头里的 priority —— 决定这一层插在哪（见 [`Tier`]）。
     priority: u32,
     /// 文件名（日志用）。
@@ -675,10 +677,12 @@ impl RatScene {
                 // 这里再挡一次，免得把拿不到的纹理提交上去
                 continue;
             };
+            let additive = self.additive.get(quad.texture).copied().unwrap_or(false);
             out.push(SpriteDraw {
                 size: Some((quad.dest.w as f32, quad.dest.h as f32)),
                 ..SpriteDraw::new(*id, quad.dest.x as f32, quad.dest.y as f32)
                     .with_alpha(quad.alpha)
+                    .with_additive(additive)
             });
         }
         out
@@ -1033,17 +1037,20 @@ impl RatLayer {
         // ---- 上传（要 GPU）----
         let mut tex_table = TextureTable::with_capacity(prepared.names.len());
         let mut ids: Vec<Option<TextureId>> = Vec::with_capacity(prepared.names.len());
+        let mut additive: Vec<bool> = Vec::with_capacity(prepared.names.len());
         for tex_name in &prepared.names {
             match load_texture(assets, renderer, tex_name) {
-                Ok(Some((w, h, id))) => {
+                Ok(Some((w, h, id, add))) => {
                     tex_table.insert(tex_name, w, h);
                     ids.push(Some(id));
+                    additive.push(add);
                 }
                 // 本来就不是贴图（.prm / .tan 特效参数）或取不到：填 0 面积，
                 // `plan_frame` 会把对应四边形标成 visible == false
                 Ok(None) | Err(_) => {
                     tex_table.insert(tex_name, 0, 0);
                     ids.push(None);
+                    additive.push(false);
                 }
             }
         }
@@ -1064,6 +1071,7 @@ impl RatLayer {
             rat: prepared.rat,
             table: tex_table,
             ids,
+            additive,
             priority,
             name: prepared.file,
         });
@@ -2122,6 +2130,7 @@ mod tests {
             table.insert(n, 0, 0); // 尺寸 0 ⇒ 面积为 0 ⇒ 不可见
         }
         let ids = vec![None; names.len()];
+        let additive = vec![false; names.len()];
         let priority = rat.priority;
         Some(RatScene {
             tick: 0,
@@ -2129,6 +2138,7 @@ mod tests {
             rat,
             table,
             ids,
+            additive,
             priority,
             name: file.to_owned(),
         })

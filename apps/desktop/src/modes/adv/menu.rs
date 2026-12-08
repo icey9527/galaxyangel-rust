@@ -290,6 +290,8 @@ struct MenuScene {
     table: TextureTable,
     /// 与 [`collect_textures`] 同下标：GPU 句柄
     ids: Vec<Option<rt_gfx::TextureId>>,
+    /// 与 [`ids`] 同下标：是否启用加法混合（`Header::is_additive`）
+    additive: Vec<bool>,
     /// 按钮四态变体贴图（`%sf` / `%sl` / `%sb`）。
     ///
     /// 键：`(base 贴图名小写, 变体后缀)`——与 `title::load::LoadedScene::variant_ids`
@@ -299,7 +301,7 @@ struct MenuScene {
     ///
     /// 容器里没有的变体**不进表**（静默跳过），`button_mgr` 的
     /// [`VisualAvailability`] 就是按这张表填的。
-    variant_ids: std::collections::BTreeMap<(String, char), (rt_gfx::TextureId, u32, u32)>,
+    variant_ids: std::collections::BTreeMap<(String, char), (rt_gfx::TextureId, u32, u32, bool)>,
     /// 每帧毫秒（`rat.millis_per_frame`），0 时按 16 兜底
     ms_per_frame: u32,
     /// 入场动画停驻 tick（`rat.fade_in` = 11，0 时兜底 [`rest_tick`]）
@@ -324,7 +326,7 @@ impl MenuScene {
         for id in self.ids.iter().flatten().copied() {
             renderer.free_texture(id);
         }
-        for &(id, _, _) in self.variant_ids.values() {
+        for &(id, _, _, _) in self.variant_ids.values() {
             renderer.free_texture(id);
         }
     }
@@ -384,13 +386,16 @@ impl MenuScene {
             let Some(Some(base_id)) = self.ids.get(quad.texture) else {
                 continue;
             };
+            let base_add = self.additive.get(quad.texture).copied().unwrap_or(false);
             // 变体命中就用变体（位置同样是 dest 的左上角，尺寸见 `button_draw`）
-            let (id, w, h) = self
+            let (id, w, h, add) = self
                 .button_draw(quad)
-                .unwrap_or((*base_id, quad.dest.w, quad.dest.h));
+                .unwrap_or((*base_id, quad.dest.w, quad.dest.h, base_add));
             out.push(SpriteDraw {
                 size: Some((w as f32, h as f32)),
-                ..SpriteDraw::new(id, quad.dest.x as f32, quad.dest.y as f32).with_alpha(quad.alpha)
+                ..SpriteDraw::new(id, quad.dest.x as f32, quad.dest.y as f32)
+                    .with_alpha(quad.alpha)
+                    .with_additive(add)
             });
         }
         out
@@ -426,7 +431,10 @@ impl MenuScene {
     /// 也是**复制变换矩阵并调整位置**而不是重新读关键帧。所以按同一比例缩放
     /// 是最贴近证据的做法。具体的「复制矩阵」细节（是否居中偏移）**未确认**，
     /// 这里不做偏移。
-    fn button_draw(&self, quad: &rt_rat_scene::SceneQuad) -> Option<(rt_gfx::TextureId, u32, u32)> {
+    fn button_draw(
+        &self,
+        quad: &rt_rat_scene::SceneQuad,
+    ) -> Option<(rt_gfx::TextureId, u32, u32, bool)> {
         let obj = self.rat.objects().get(quad.source_object)?;
         if obj.button_id < 0 {
             return None;
@@ -437,7 +445,7 @@ impl MenuScene {
         if base_name.is_empty() {
             return None;
         }
-        let (id, vw, vh) = *self
+        let (id, vw, vh, add) = *self
             .variant_ids
             .get(&(base_name.to_ascii_lowercase(), suffix))?;
         // 尺寸：**同一关键帧的 `stretch%`** 乘到变体自己的宽高上。
@@ -455,7 +463,7 @@ impl MenuScene {
             rt_rat_scene::scaled_side(vw, key.stretch_x),
             rt_rat_scene::scaled_side(vh, key.stretch_y),
         );
-        Some((id, w, h))
+        Some((id, w, h, add))
     }
 
     /// 屏幕点 `(x, y)` 命中了哪个按钮 → 它的 `buttonID`（经 `RatButtonManager` / `CGMan::PtCanClick`）。
@@ -1080,24 +1088,28 @@ fn load_menu(
     let names = collect_textures(&rat);
     let mut table = TextureTable::with_capacity(names.len());
     let mut ids = Vec::with_capacity(names.len());
+    let mut additive = Vec::with_capacity(names.len());
     for name in &names {
         if name.eq_ignore_ascii_case(MENU_MASK_PRM) {
             if let Some((w, h, id)) = load_prm_mask(assets, renderer, name) {
                 table.insert(name, w, h);
                 ids.push(Some(id));
+                additive.push(false);
                 continue;
             }
         }
         match load_texture(assets, renderer, name) {
-            Ok(Some((w, h, id))) => {
+            Ok(Some((w, h, id, add))) => {
                 table.insert(name, w, h);
                 ids.push(Some(id));
+                additive.push(add);
             }
             // 本来就不是贴图（`.prm` / `.tan` 特效参数）或取不到：填 0 面积，
             // `plan_frame` 会把对应四边形标成 visible == false
             Ok(None) | Err(_) => {
                 table.insert(name, 0, 0);
                 ids.push(None);
+                additive.push(false);
             }
         }
     }
@@ -1111,7 +1123,7 @@ fn load_menu(
     //
     // 变体名一律走 `rt_rat_scene::variant_name`：名字的拼法只有一处真相
     // （最后一个 `.` 拆分主干与扩展名），上层不许自己 `format!("{stem}f{ext}")`。
-    let mut variant_ids: std::collections::BTreeMap<(String, char), (rt_gfx::TextureId, u32, u32)> =
+    let mut variant_ids: std::collections::BTreeMap<(String, char), (rt_gfx::TextureId, u32, u32, bool)> =
         std::collections::BTreeMap::new();
     for index in 0..rat.num_objects() {
         if rat.objects()[index].button_id < 0 {
@@ -1133,7 +1145,7 @@ fn load_menu(
             // 不是贴图（`.prm` / `.tan` 变体）或容器里没有：**静默跳过**。
             // 原版 `OpenGObj` 返回 `NULL` 时也是这个效果（`docs/97` §1.2 的
             // 三次 `test eax, eax / je`），不报错、不降级成一整块缺失。
-            if let Ok(Some((w, h, id))) = load_texture(assets, renderer, &variant) {
+            if let Ok(Some((w, h, id, add))) = load_texture(assets, renderer, &variant) {
                 // `ids` 与 `table` 必须同下标（`SceneQuad::texture` 是下标）。
                 // 正常情况下变体名不在 `collect_textures` 里，插入即追加；
                 // 万一某个 `.rat` 真有个贴图恰好叫 `xxxf.t32`，这里回填到
@@ -1142,10 +1154,16 @@ fn load_menu(
                 let slot = table.insert(&variant, w, h);
                 if slot == ids.len() {
                     ids.push(Some(id));
-                } else if let Some(entry) = ids.get_mut(slot) {
-                    *entry = Some(id);
+                    additive.push(add);
+                } else {
+                    if let Some(entry) = ids.get_mut(slot) {
+                        *entry = Some(id);
+                    }
+                    if let Some(entry) = additive.get_mut(slot) {
+                        *entry = add;
+                    }
                 }
-                variant_ids.insert((base_name.to_ascii_lowercase(), suffix), (id, w, h));
+                variant_ids.insert((base_name.to_ascii_lowercase(), suffix), (id, w, h, add));
             }
         }
     }
@@ -1207,6 +1225,7 @@ fn load_menu(
         rat,
         table,
         ids,
+        additive,
         variant_ids,
         button_mgr,
     };
@@ -1242,7 +1261,7 @@ fn load_texture(
     assets: &Assets,
     renderer: &mut Renderer,
     name: &str,
-) -> Result<Option<(u32, u32, rt_gfx::TextureId)>, String> {
+) -> Result<Option<(u32, u32, rt_gfx::TextureId, bool)>, String> {
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
@@ -1256,7 +1275,7 @@ fn load_texture(
     let header = fmt_image::Header::parse(&bytes).map_err(|e| format!("头解析失败：{e}"))?;
     let surface = fmt_image::Surface::decode(&bytes).map_err(|e| format!("像素解码失败：{e}"))?;
     let id = renderer.upload(&surface);
-    Ok(Some((header.width, header.height, id)))
+    Ok(Some((header.width, header.height, id, header.is_additive())))
 }
 
 // `Click` 走 [`MenuScene::hit_test`] —— 必须真的命中某个按钮的目标矩形才动作，
@@ -1425,7 +1444,7 @@ mod tests {
                 .unwrap_or((0, 0));
             table.insert(name, size.0, size.1);
         }
-        let ids = names.iter().map(|_| None).collect();
+        let ids: Vec<Option<rt_gfx::TextureId>> = vec![None; names.len()];
         let mut button_mgr =
             RatButtonManager::from_rat_filtered(&rat, |o| action_for_button(o.button_id).is_some());
         button_mgr.set_exclusive_mode(true);
@@ -1436,7 +1455,7 @@ mod tests {
         // 于是 `sprites()` 提交了哪张贴图可以被精确断言。
         let mut variant_ids: std::collections::BTreeMap<
             (String, char),
-            (rt_gfx::TextureId, u32, u32),
+            (rt_gfx::TextureId, u32, u32, bool),
         > = std::collections::BTreeMap::new();
         let mut next_handle = 1000u32;
         for index in 0..rat.num_objects() {
@@ -1459,7 +1478,7 @@ mod tests {
                 next_handle += 1;
                 variant_ids.insert(
                     (base.to_ascii_lowercase(), suffix),
-                    (rt_gfx::TextureId(next_handle), header.width, header.height),
+                    (rt_gfx::TextureId(next_handle), header.width, header.height, header.is_additive()),
                 );
             }
         }
@@ -1481,6 +1500,7 @@ mod tests {
                 },
             );
         }
+        let additive = vec![false; ids.len()];
         MenuScene {
             exit_end: rat.end_tick().max(rest),
             enter_end: rest,
@@ -1488,6 +1508,7 @@ mod tests {
             rat,
             table,
             ids,
+            additive,
             variant_ids,
             ms_per_frame: 16,
             tick: rest,
@@ -1830,6 +1851,7 @@ mod tests {
             rat,
             table,
             ids: vec![None],
+            additive: vec![false],
             variant_ids: std::collections::BTreeMap::new(),
             button_mgr,
         };
@@ -2009,7 +2031,7 @@ mod tests {
             .visible_quads()
             .find(|q| scene.rat.objects()[q.source_object].button_id == 91)
             .expect("91 可见");
-        let (handle, w, h) = scene.button_draw(quad).expect("悬停态应给出变体贴图");
+        let (handle, w, h, _) = scene.button_draw(quad).expect("悬停态应给出变体贴图");
         assert!(handle.0 >= 1000, "应是变体句柄，实际 {}", handle.0);
         assert!(w > 0 && h > 0);
         // 常态时没有变体可用 → `button_draw` 返回 None（回退基地贴图）
@@ -2224,7 +2246,7 @@ mod tests {
             .find(|q| scene.rat.objects()[q.source_object].button_id == 91)
             .expect("91 可见");
         scene.button_mgr.focus_button(91);
-        let (_, vw, vh) = scene
+        let (_, vw, vh, _) = scene
             .variant_ids
             .get(&("pqbtn00.t32".to_owned(), 'f'))
             .copied()
@@ -2235,7 +2257,7 @@ mod tests {
             .expect("有关键帧");
         let (w, h) = scene
             .button_draw(quad)
-            .map(|(_, w, h)| (w, h))
+            .map(|(_, w, h, _)| (w, h))
             .expect("应换图");
         assert_eq!(
             (w, h),

@@ -2351,14 +2351,19 @@ impl AdvScene {
             // ADV 场景 `vtable[+0x54]` (`0x418140`) → `0x418180` → `0x44DFA0`，
             // 与按键滚动 (`0x418210`) 共用 `scene+0x50` 滚动/Backlog 引擎。
             InputEvent::Wheel { delta } => {
+                let steps = delta.unsigned_abs().min(20);
                 if delta > 0 {
-                    if !self.in_backlog {
-                        self.open_backlog();
-                    } else {
-                        self.backlog.prev();
+                    for _ in 0..steps {
+                        if !self.in_backlog {
+                            self.open_backlog();
+                        } else {
+                            self.backlog.prev();
+                        }
                     }
                 } else if delta < 0 && self.in_backlog {
-                    self.backlog.next();
+                    for _ in 0..steps {
+                        self.backlog.next();
+                    }
                 }
             }
             InputEvent::BacklogPrev => {

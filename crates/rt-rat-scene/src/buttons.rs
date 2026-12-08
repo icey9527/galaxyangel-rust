@@ -887,10 +887,10 @@ impl RatButtonManager {
 
     /// 对应 `CGMan::OnLButtonDown`（`0x6208AC70` → `0x62093C50`）。
     ///
-    /// 不做命中测试、不切换贴图；仅在激活、未受 `suppressed`（`bit3`）抑制且存在按钮时
+    /// 不做命中测试、不切换贴图；仅在激活、未受 `forbid_release`（`bit3`）抑制且存在按钮时
     /// 置位左键捕获（`bit1`）。
-    pub fn on_lbutton_down(&mut self, suppressed: bool) -> bool {
-        if !self.active || suppressed || self.buttons.is_empty() {
+    pub fn on_lbutton_down(&mut self, forbid_release: bool) -> bool {
+        if !self.active || forbid_release || self.buttons.is_empty() {
             return false;
         }
         self.lbutton_captured = true;
@@ -899,10 +899,11 @@ impl RatButtonManager {
 
     /// 对应 `CGMan::OnLButtonUp`（`0x6208ACE0` → `0x62093CA0`）。
     ///
-    /// 仅当未受 `suppressed` 抑制、先前 `bit1` 捕获已置位、且当前仍有有效焦点按钮时才提交点击。
+    /// 仅当未受 `forbid_release`（`bit3`）抑制、先前 `bit1` 捕获已置位、且当前仍有有效焦点按钮时才提交点击。
+    /// 注：`bit2`（键盘平滑移动插值）仅抑制 `OnMouseMove`，**不**抑制释放提交（`0x62093D60` 只测 `bit3`）。
     /// 不管是否命中，只要进入松开处理就会清除 `bit1` 捕获。
-    pub fn on_lbutton_up(&mut self, suppressed: bool) -> Option<ButtonCommit> {
-        if !self.active || suppressed || !self.lbutton_captured {
+    pub fn on_lbutton_up(&mut self, forbid_release: bool) -> Option<ButtonCommit> {
+        if !self.active || forbid_release || !self.lbutton_captured {
             return None;
         }
         self.lbutton_captured = false;
@@ -916,9 +917,9 @@ impl RatButtonManager {
 
     /// 对应 `CGMan::OnRButtonDown`（`0x6208ADC0` → `0x62093D60`）。
     ///
-    /// 在左键按下拖动期间按右键时清除 `bit1` 捕获并释放鼠标，取消待决点击。
-    pub fn on_rbutton_down(&mut self, suppressed: bool) -> bool {
-        if suppressed || !self.lbutton_captured {
+    /// 在左键按下拖动期间按右键时清除 `bit1` 捕获并释放鼠标，取消待决点击（仅受 `bit3` `forbid_release` 抑制）。
+    pub fn on_rbutton_down(&mut self, forbid_release: bool) -> bool {
+        if forbid_release || !self.lbutton_captured {
             return false;
         }
         self.lbutton_captured = false;
@@ -934,11 +935,25 @@ impl RatButtonManager {
         y: f32,
         suppressed: bool,
     ) -> Option<ButtonCommit> {
-        if !self.on_lbutton_down(suppressed) {
+        self.click_at_split(plan, rat, x, y, suppressed, suppressed)
+    }
+
+    /// 拆分 `bit2|bit3`（`suppress_move`）与 `bit3`（`forbid_release`）的点击组合，
+    /// 对应 `Iks2DGrp!0x62093E10` (`test 0Ch`) 与 `0x62093D60` (`test al, 8`)。
+    pub fn click_at_split(
+        &mut self,
+        plan: &ScenePlan,
+        rat: &Rat,
+        x: f32,
+        y: f32,
+        suppress_move: bool,
+        forbid_release: bool,
+    ) -> Option<ButtonCommit> {
+        if !self.on_lbutton_down(forbid_release) {
             return None;
         }
-        self.on_mouse_move(plan, rat, x, y, suppressed);
-        self.on_lbutton_up(suppressed)
+        self.on_mouse_move(plan, rat, x, y, suppress_move);
+        self.on_lbutton_up(forbid_release)
     }
 }
 
@@ -1647,5 +1662,21 @@ mod tests {
             false,
         );
         assert_eq!(hit_normal.map(|(i, c)| (i, c.button_id)), Some((0, 1)));
+    }
+
+    #[test]
+    fn bit2_suppress_move_does_not_swallow_lbutton_up() {
+        let objs = [("btn.t32", 1, 0x3000, (0, 0), (64, 32))];
+        let rat = build_test_rat(&objs);
+        let plan = plan_for(&rat, &objs);
+        let mut mgr = RatButtonManager::from_rat(&rat);
+        mgr.set_active(true);
+
+        // 先正常把焦点移到按钮 1 上
+        assert_eq!(mgr.on_mouse_move(&plan, &rat, 20.0, 20.0, false), Some(1));
+        // bit2（suppress_move=true）但 bit3 未置位（forbid_release=false）：
+        // 指针移动到空白处应被抑制，但松开左键仍能提交当前焦点按钮
+        let commit = mgr.click_at_split(&plan, &rat, 500.0, 500.0, true, false);
+        assert_eq!(commit.map(|c| c.button_id), Some(1));
     }
 }

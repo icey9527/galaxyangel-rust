@@ -146,6 +146,14 @@ pub struct Header {
 }
 
 impl Header {
+    /// 是否启用加法混合（`status & 0x02 != 0`）。
+    ///
+    /// 依据：`Iks2DGrp!0x6208DBA0` 按对象 `flags & 2` 设置
+    /// `D3DRS_DESTBLEND = D3DBLEND_ONE`（`2`）。
+    pub const fn is_additive(self) -> bool {
+        (self.status & 0x02) != 0
+    }
+
     /// 只读头部：**不分配像素内存**，可用来扫描容器做类型统计。
     ///
     /// 校验内容：magic、头长、宽高范围、`parts`、偏移表是否落在数据内。
