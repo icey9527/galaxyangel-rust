@@ -148,16 +148,11 @@ pub const KINSOKU: [[u8; 2]; 44] = [
 
 /// 一个字符占多少个**原版字节**（用于行宽计数）。
 ///
-/// 不需要查 GBK 表：GBK 里所有非 ASCII 字符都是 2 字节，
-/// 所以 `ASCII → 1，其余 → 2` 与真实编码长度恒等，
-/// 也正是原版 `sub_421AC0` 的 DBCS 判定（`docs/10` §3.2）。
+/// 委托给当前代码页的 [`codepage::CodePage::byte_width`]：
+/// GBK 下非 ASCII 恒为 2 字节；CP932 下半角假名（`U+FF61..=U+FF9F`）为 1 字节。
 #[inline]
-pub const fn line_width(ch: char) -> usize {
-    if ch.is_ascii() {
-        1
-    } else {
-        2
-    }
+pub fn line_width(ch: char) -> usize {
+    codepage::get().byte_width(ch)
 }
 
 /// 一段文本占多少个原版字节。
