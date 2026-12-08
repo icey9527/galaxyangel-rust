@@ -1,6 +1,6 @@
 # PROGRESS — 全盘建档总进度
 
-> 更新于 2026-12-08 17:51
+> 更新于 2026-12-08 19:13
 > 唯一真相源：`00-raw_inventory/functions.master.json`（事实） + `01-summaries/functions.summary.json`（摘要）
 
 ## 阶段完成度
