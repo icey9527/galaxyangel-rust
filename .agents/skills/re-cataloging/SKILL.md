@@ -1022,6 +1022,40 @@ f  = struct.unpack('<f', d)[0]           # 小端 float
 | IksApp.dll | `0x620E0000` |
 | Iks3DGrp.dll | `0x10000000` |
 
+### ★★★ 6.2.1 逆向对象边界（2026-12-08 新增，见台账 B145）
+
+**`D:\ga\` 下有 10 个 DLL，只有 5 个是原版。**
+
+| 类别 | 文件 | 编译时间 | Linker |
+|---|---|---|---|
+| 🟢 **原版** | `GA_chs.exe`, `IksBase/Snd/2DGrp/App/3DGrp.dll` | **2002** | **6.0**（VS6） |
+| 🔴 **第三方** | `GA.dll`, `gatool.dll`, `menu.dll`, `skip.dll` | **2025** | **18.4**（VS2017+） |
+
+**判别口诀：**
+
+> **imagebase = `0x10000000` 且 0 导出 → 第三方，不建档。**
+> **原版 6 个的 imagebase 各不相同，且 `Iks2DGrp` 有 115 个导出。**
+
+**这 4 个第三方 DLL 的身份：**
+
+| 文件 | 身份 | 指纹 |
+|---|---|---|
+| `GA.dll` | 汉化组启动器 | `GA_config.ini`、QQ 群二维码 URL |
+| `gatool.dll` | 外挂 | 明文 **`Hook v9.0 - `**、`MF.dll` |
+| `menu.dll` | 汉化组菜单扩展 | 导入 `Iks2DGrp.dll` |
+| `skip.dll` | 汉化组跳过工具 | 仅 `KERNEL32`/`USER32` |
+
+**★ 已知的一处证据污染：**
+
+```
+GA_chs.exe 数据段含 : GA_config / .ini / CONFIG / CX / REFRESH_RATE
+GA_chs.exe 不含     : adv_font          ← ★
+GA.dll 含           : GA_config.ini
+```
+
+**→ `GA_config.ini` 的 `adv_font=楷体` 是 `GA.dll` 写的，不是原版配置项。**
+**→ 「该文件注释 SJIS、值 GBK 的混杂现象」也很可能是汉化工具造成的，不能当原版行为证据。**
+
 **★ asm 里没有 ≠ 不存在。**
 s2-adv 把 `0.005` 标 `❓`（不是「不存在」）是**正确做法**：
 「capstone 版 asm 不含数据段，`0.005` 只来自伪 C 派生，按 B70 只能标 ❓」。
