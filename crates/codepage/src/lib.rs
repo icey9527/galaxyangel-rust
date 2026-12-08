@@ -1,6 +1,7 @@
-//! 统一编码边界层：支持简体中文（GBK / CP936）与日文（CP932 / Shift-JIS）在运行期按启动配置切换一次。
+//! 统一编码边界层：基于 `encoding_rs` 支持简体中文（GBK / CP936）与日文（CP932 / Shift-JIS）
+//! 在运行期按启动配置切换一次。
 //!
-//! 外部容器、脚本、INI 文本均在读取边界由 [`CodePage`] 转为 UTF-8 `String`，
+//! 外部容器、脚本、INI 文本均在读取/写盘边界由 [`CodePage`] 转为 UTF-8 `String` 或编码回原版字节，
 //! 内部排版与渲染层只处理 UTF-8 / `char`。
 
 #![forbid(unsafe_code)]
@@ -8,27 +9,15 @@
 
 use std::sync::OnceLock;
 
-/// 简体中文 GBK 映射表（126 前导 × 190 尾字节 × u16LE = 47880 字节）。
-const GBK_TABLE: &[u8] = include_bytes!("gbk.bin");
-/// 日文 CP932 映射表（60 前导 × 188 尾字节 × u16LE = 22560 字节）。
-const CP932_TABLE: &[u8] = include_bytes!("cp932.bin");
-
-const GBK_LEAD_MIN: u8 = 0x81;
-const GBK_LEAD_MAX: u8 = 0xFE;
-const GBK_TRAIL_MIN: u8 = 0x40;
-const GBK_TRAIL_MAX: u8 = 0xFE;
-const GBK_TRAIL_SKIP: u8 = 0x7F;
-const GBK_TRAIL_COUNT: usize = 190;
-
-const CP932_TRAIL_COUNT: usize = 188;
+use encoding_rs::{CoderResult, Encoding, GBK, SHIFT_JIS};
 
 /// 支持的原版代码页。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CodePage {
-    /// 简体中文版（Windows CP936 / GBK，默认）。
+    /// 简体中文版（GBK / CP936，默认）。
     #[default]
     Gbk,
-    /// 日文版（Windows CP932 / Shift-JIS）。
+    /// 日文版（Shift-JIS / CP932）。
     Cp932,
 }
 
@@ -67,6 +56,15 @@ pub fn try_get() -> Option<CodePage> {
 }
 
 impl CodePage {
+    /// 对应的 `encoding_rs` 权威编码实例（`GBK` / `SHIFT_JIS`）。
+    #[inline]
+    pub fn encoding(self) -> &'static Encoding {
+        match self {
+            Self::Gbk => GBK,
+            Self::Cp932 => SHIFT_JIS,
+        }
+    }
+
     /// 从配置/命令行字符串解析代码页。
     ///
     /// 识别 `gbk` / `gb2312` / `936` / `cp936` 以及 `cp932` / `shift_jis` / `shift-jis` / `sjis` / `932`。
@@ -86,117 +84,121 @@ impl CodePage {
         }
     }
 
-    /// 单字节在当前代码页下是否合法。
-    ///
-    /// * GBK：`0x00..=0x7F`（ASCII）
-    /// * CP932：`0x00..=0x7F`（ASCII）与 `0xA1..=0xDF`（半角片假名与日文半角标点）
+    /// 该字节在当前代码页下是否是双字节前导字节（由 `encoding_rs` 流式解码器判定，不手写范围表）。
     #[inline]
-    pub const fn is_single_byte(self, b: u8) -> bool {
-        match self {
-            Self::Gbk => b < 0x80,
-            Self::Cp932 => b < 0x80 || (b >= 0xA1 && b <= 0xDF),
+    pub fn is_lead_byte(self, b: u8) -> bool {
+        if b < 0x80 {
+            return false;
         }
+        let mut dec = self.encoding().new_decoder_without_bom_handling();
+        let mut buf = [0u8; 8];
+        let (res, read, written, err) = dec.decode_to_utf8(&[b], &mut buf, false);
+        matches!(res, CoderResult::InputEmpty) && read == 1 && written == 0 && !err
     }
 
-    /// 该字节在当前代码页下是否是双字节前导字节（DBCS lead byte）。
-    ///
-    /// * GBK：`0x81..=0xFE`
-    /// * CP932：`0x81..=0x9F` 与 `0xE0..=0xFC`
+    /// 该字节在当前代码页下是否是合法的双字节尾字节（通过 `0x81 + b` 在 `encoding_rs` 下是否合法判定）。
     #[inline]
-    pub const fn is_lead_byte(self, b: u8) -> bool {
-        match self {
-            Self::Gbk => b >= GBK_LEAD_MIN && b <= GBK_LEAD_MAX,
-            Self::Cp932 => (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC),
-        }
-    }
-
-    /// 该字节在当前代码页下是否是合法的双字节尾字节（DBCS trail byte）。
-    ///
-    /// * GBK：`0x40..=0xFE` 且跳过 `0x7F`
-    /// * CP932：`0x40..=0x7E` 与 `0x80..=0xFC`
-    #[inline]
-    pub const fn is_trail_byte(self, b: u8) -> bool {
-        match self {
-            Self::Gbk => b >= GBK_TRAIL_MIN && b <= GBK_TRAIL_MAX && b != GBK_TRAIL_SKIP,
-            Self::Cp932 => (b >= 0x40 && b <= 0x7E) || (b >= 0x80 && b <= 0xFC),
-        }
+    pub fn is_trail_byte(self, b: u8) -> bool {
+        let mut dec = self.encoding().new_decoder_without_bom_handling();
+        let mut buf = [0u8; 8];
+        let (_, _, written, had_errors) = dec.decode_to_utf8(&[0x81, b], &mut buf, true);
+        !had_errors && written > 0
     }
 
     /// 解码一对双字节序列；无效返回 `None`。
     pub fn decode_pair(self, lead: u8, trail: u8) -> Option<char> {
-        match self {
-            Self::Gbk => decode_pair_gbk(lead, trail),
-            Self::Cp932 => decode_pair_cp932(lead, trail),
+        let pair = [lead, trail];
+        let (cow, had_errors) = self.encoding().decode_without_bom_handling(&pair);
+        if had_errors {
+            return None;
         }
+        let mut chars = cow.chars();
+        let ch = chars.next()?;
+        if chars.next().is_some() {
+            return None;
+        }
+        Some(ch)
     }
 
     /// 一个 Unicode 字符在当前原版代码页下占几字节（用于行宽计数）。
     ///
-    /// * ASCII（`ch.is_ascii()`）在两版中均占 1 字节；
-    /// * CP932 下半角假名与日文半角标点（`U+FF61..=U+FF9F`，对应 `0xA1..=0xDF`）占 1 字节；
-    /// * 其余非 ASCII 字符占 2 字节。
+    /// * GBK（CP936）：ASCII 占 1 字节，其余（含 `€` `0xA2 0xE3`）均占 2 字节；
+    /// * CP932（Shift-JIS）：由 `encoding_rs::SHIFT_JIS` 编码长度决定（ASCII 与半角假名占 1 字节，全角占 2 字节）。
     #[inline]
-    pub const fn byte_width(self, ch: char) -> usize {
+    pub fn byte_width(self, ch: char) -> usize {
         if ch.is_ascii() {
             return 1;
         }
-        if matches!(self, Self::Cp932) && matches!(ch, '\u{FF61}'..='\u{FF9F}') {
-            return 1;
+        match self {
+            Self::Gbk => 2,
+            Self::Cp932 => {
+                let mut utf8 = [0u8; 4];
+                let s = ch.encode_utf8(&mut utf8);
+                let (bytes, _, unmappable) = SHIFT_JIS.encode(s);
+                if unmappable {
+                    2
+                } else {
+                    bytes.len()
+                }
+            }
         }
-        2
     }
 
     /// 从字节流头部解出**下一个**字符（不消费整个串）。
     pub fn next(self, bytes: &[u8]) -> Decoded {
-        let Some(&b0) = bytes.first() else {
+        if bytes.is_empty() {
             return Decoded::Invalid { len: 0 };
-        };
-        if self.is_single_byte(b0) {
-            let ch = match self {
-                Self::Gbk => b0 as char,
-                Self::Cp932 => {
-                    if b0 < 0x80 {
-                        b0 as char
-                    } else {
-                        // CP932 0xA1..=0xDF 精确映射到 Unicode U+FF61..=U+FF9F
-                        char::from_u32(0xFF61 + u32::from(b0 - 0xA1)).unwrap_or('\u{FFFD}')
-                    }
-                }
+        }
+        let mut dec = self.encoding().new_decoder_without_bom_handling();
+        let mut out = [0u8; 8];
+        // 先喂第 1 个字节：如果是单字节或半角假名会立刻产出字符；如果处于待续多字节状态则会耗掉 1 字节且 written == 0。
+        let (res1, read1, written1, err1) = dec.decode_to_utf8(&bytes[..1], &mut out, bytes.len() == 1);
+        if written1 > 0 {
+            let s = std::str::from_utf8(&out[..written1]).unwrap_or("\u{FFFD}");
+            let ch = s.chars().next().unwrap_or('\u{FFFD}');
+            if err1 || ch == '\u{FFFD}' {
+                return Decoded::Invalid { len: read1.max(1) };
+            }
+            return Decoded::Char {
+                ch,
+                len: read1.max(1),
             };
-            return Decoded::Char { ch, len: 1 };
         }
-        if !self.is_lead_byte(b0) {
+        if err1 || matches!(res1, CoderResult::OutputFull) || bytes.len() == 1 {
             return Decoded::Invalid { len: 1 };
         }
-        let Some(&b1) = bytes.get(1) else {
-            return Decoded::Invalid { len: 1 };
-        };
-        if !self.is_trail_byte(b1) {
-            return Decoded::Invalid { len: 1 };
+
+        // 需要第 2 个字节：喂入第 2 个字节（last=true 让无效序列立刻收尾）
+        let (_, read2, written2, err2) = dec.decode_to_utf8(&bytes[1..2], &mut out, true);
+        let consumed = (read1 + read2).max(1);
+        if err2 || written2 == 0 {
+            return Decoded::Invalid {
+                len: if bytes[1] < 0x80 || bytes[1] == 0xFF {
+                    1
+                } else {
+                    consumed.min(2)
+                },
+            };
         }
-        match self.decode_pair(b0, b1) {
-            Some(ch) => Decoded::Char { ch, len: 2 },
-            None => Decoded::Invalid { len: 2 },
+        let s = std::str::from_utf8(&out[..written2]).unwrap_or("\u{FFFD}");
+        let mut chars = s.chars();
+        match (chars.next(), chars.next()) {
+            (Some(ch), None) if ch != '\u{FFFD}' => Decoded::Char { ch, len: 2 },
+            _ => Decoded::Invalid { len: 1 },
         }
     }
 
     /// 字节串 → UTF-8 `String`。无效序列替换为 `U+FFFD`，永不 panic。
     pub fn decode(self, bytes: &[u8]) -> String {
-        let mut out = String::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            match self.next(&bytes[i..]) {
-                Decoded::Char { ch, len } => {
-                    out.push(ch);
-                    i += len;
-                }
-                Decoded::Invalid { len } => {
-                    out.push('\u{FFFD}');
-                    i += len.max(1);
-                }
-            }
-        }
-        out
+        self.encoding()
+            .decode_without_bom_handling(bytes)
+            .0
+            .into_owned()
+    }
+
+    /// 将 UTF-8 文本编码回当前原版代码页字节（写回配置/文件边界用）。
+    pub fn encode(self, text: &str) -> Vec<u8> {
+        self.encoding().encode(text).0.into_owned()
     }
 
     /// 带原始字节偏移的解码（脚本正文专用：`offsets[i]` 是第 `i` 个字符在 `raw` 的起点）。
@@ -241,81 +243,24 @@ impl CodePage {
 ///
 /// 当两者同样无错或样本全为 ASCII 时默认偏向 [`CodePage::Gbk`]。
 pub fn detect_bytes(sample: &[u8]) -> CodePage {
-    let gbk_bad = count_invalid(CodePage::Gbk, sample);
-    let cp932_bad = count_invalid(CodePage::Cp932, sample);
-    if cp932_bad < gbk_bad {
+    let (_, gbk_err) = GBK.decode_without_bom_handling(sample);
+    let (cp932_text, cp932_err) = SHIFT_JIS.decode_without_bom_handling(sample);
+    if !cp932_err && gbk_err {
         CodePage::Cp932
-    } else if gbk_bad < cp932_bad {
+    } else if !gbk_err && cp932_err {
         CodePage::Gbk
     } else {
-        // 两边都无错时，若出现典型的 Shift-JIS 平假名/片假名或半角假名而 GBK 下不会出现它们
-        let cp932_text = CodePage::Cp932.decode(sample);
-        let has_kana = cp932_text
-            .chars()
-            .any(|c| matches!(c, '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}' | '\u{FF66}'..='\u{FF9F}'));
+        let has_kana = cp932_text.chars().any(|c| {
+            matches!(
+                c,
+                '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}' | '\u{FF66}'..='\u{FF9F}'
+            )
+        });
         if has_kana {
             CodePage::Cp932
         } else {
             CodePage::Gbk
         }
-    }
-}
-
-fn count_invalid(cp: CodePage, bytes: &[u8]) -> usize {
-    let mut bad = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match cp.next(&bytes[i..]) {
-            Decoded::Char { len, .. } => i += len,
-            Decoded::Invalid { len } => {
-                bad += 1;
-                i += len.max(1);
-            }
-        }
-    }
-    bad
-}
-
-fn decode_pair_gbk(lead: u8, trail: u8) -> Option<char> {
-    if !CodePage::Gbk.is_lead_byte(lead) || !CodePage::Gbk.is_trail_byte(trail) {
-        return None;
-    }
-    let lead_idx = usize::from(lead - GBK_LEAD_MIN);
-    let trail_idx = if trail < GBK_TRAIL_SKIP {
-        usize::from(trail - GBK_TRAIL_MIN)
-    } else {
-        usize::from(trail - GBK_TRAIL_MIN) - 1
-    };
-    let at = (lead_idx * GBK_TRAIL_COUNT + trail_idx) * 2;
-    let lo = *GBK_TABLE.get(at)? as u32;
-    let hi = *GBK_TABLE.get(at + 1)? as u32;
-    let cp = lo | (hi << 8);
-    if cp == 0 {
-        None
-    } else {
-        char::from_u32(cp)
-    }
-}
-
-fn decode_pair_cp932(lead: u8, trail: u8) -> Option<char> {
-    let lead_idx = match lead {
-        0x81..=0x9F => usize::from(lead - 0x81),
-        0xE0..=0xFC => (0x9F - 0x81 + 1) + usize::from(lead - 0xE0),
-        _ => return None,
-    };
-    let trail_idx = match trail {
-        0x40..=0x7E => usize::from(trail - 0x40),
-        0x80..=0xFC => (0x7E - 0x40 + 1) + usize::from(trail - 0x80),
-        _ => return None,
-    };
-    let at = (lead_idx * CP932_TRAIL_COUNT + trail_idx) * 2;
-    let lo = *CP932_TABLE.get(at)? as u32;
-    let hi = *CP932_TABLE.get(at + 1)? as u32;
-    let cp = lo | (hi << 8);
-    if cp == 0 {
-        None
-    } else {
-        char::from_u32(cp)
     }
 }
 
@@ -337,22 +282,20 @@ mod tests {
 
     #[test]
     fn cp932_halfwidth_kana_and_fullwidth_decode_correctly() {
-        // 1. 半角假名（CP932 单字节 0xA1..=0xDF，GBK 无单字节非 ASCII）
         assert_eq!(CodePage::Cp932.decode(&[0xB1]), "ｱ");
         assert_eq!(CodePage::Cp932.decode(&[0xA1]), "｡");
         assert_eq!(CodePage::Cp932.byte_width('ｱ'), 1);
         assert_eq!(CodePage::Gbk.byte_width('ｱ'), 2);
 
-        // 2. 全角假名
         assert_eq!(CodePage::Cp932.decode(&[0x82, 0xA0]), "あ");
         assert_eq!(CodePage::Cp932.decode(&[0x83, 0x41]), "ア");
         assert_eq!(CodePage::Cp932.byte_width('あ'), 2);
 
-        // 3. 汉字（同一汉字在两套编码里字节不同）
         assert_eq!(CodePage::Cp932.decode(&[0x93, 0xFA]), "日");
         assert_eq!(CodePage::Gbk.decode(&[0xC8, 0xD5]), "日");
+        assert_eq!(CodePage::Cp932.encode("日"), vec![0x93, 0xFA]);
+        assert_eq!(CodePage::Gbk.encode("日"), vec![0xC8, 0xD5]);
 
-        // 4. 同一字节对在两版解出不同字 → 证明切换有效
         assert_eq!(CodePage::Cp932.decode(&[0x81, 0x78]), "』");
         assert_ne!(
             CodePage::Gbk.decode(&[0x81, 0x78]),
@@ -374,9 +317,7 @@ mod tests {
 
     #[test]
     fn detect_bytes_identifies_sjis_and_gbk_samples() {
-        // "この" (Shift-JIS A4 B3 A4 CE) vs GBK "楷体" (BF AC CC E5)
         assert_eq!(detect_bytes(&[0xB3, 0xBF, 0x82, 0xA0]), CodePage::Cp932);
-        // "……不过" (GBK)
         assert_eq!(
             detect_bytes(&[0xA1, 0xAD, 0xB2, 0xBB, 0xB9, 0xFD]),
             CodePage::Gbk

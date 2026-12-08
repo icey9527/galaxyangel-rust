@@ -7,4 +7,3 @@ license.workspace = true
 description = "文件名哈希表：hash → 名字的双向映射（Filehash 算法）"
 
 [dependencies]
-codepage.workspace = true
