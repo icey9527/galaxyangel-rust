@@ -1118,7 +1118,7 @@ Stage 2B 期间，我在「模式工厂 case 归属」上**连续两轮判错**�
 | **① 静态导出** | `reverse/ida_asm/*.asm` + `rg` | **26 ms** | 全量检索、模式匹配 | **无数据段**、无结构信息 |
 | **② Hex-Rays 伪 C** | `reverse/ida_pseudo/*.c` | 0（已导出） | 可读性最高、带修饰名 | 一次性快照，可能过期 |
 | **③ Ghidra 无头** | `tools/ghidra_query.py` | 20–30 s | **独立反编译器**、自动识别库函数 | 慢，要起 JVM |
-| **④ idalib 直连** | `tools/idalib_query.py` | 15–25 s | 只读、不依赖 GUI | 慢 |
+| **④ idalib 直连** | `tools/ida_query.py` | 15–25 s | 只读、不依赖 GUI、**`eval` 逃生舱** | 慢 |
 
 **★★ 定位：① 用于日常检索；② 用于读逻辑；③④ 只在「结论存疑」时做独立复核。**
 
@@ -1186,7 +1186,44 @@ void __thiscall CDS::SetLastError(CDS *this, int a2)
 
 **速度上 Ghidra 慢 1000 倍**（26 ms vs 20-30 s），**绝不能替代 `rg`。**
 
-### 7.5 ★★★ 新增强制规范
+### 7.5 ★★★ 工具只有一个入口：`ida_query.py`
+
+**`tools/` 曾堆到 43 个脚本，属于典型的技术债。已收敛为「三入口模型」：**
+
+| 需求 | 用哪个 | 说明 |
+|---|---|---|
+| **单点查询**（一个函数/一个地址/一个表） | `tools/ida_query.py` | **主力**，10 个子命令 + `eval` 逃生舱 |
+| **批量导出**（全库反编译 / 函数清单） | `tools/ida_decompile.py` / `tools/ida_dump.py` | 产出 `ida_pseudo/*.c`、`functions.master.json` |
+| **第二意见**（结论存疑时的独立复核） | `tools/ghidra_query.py` | 起 JVM，20–30 s，只在存疑时用 |
+
+**`tools/ida_query.py` 的能力（不要重复造）：**
+
+```bash
+python tools/ida_query.py <目标> funcs              # 函数列表
+python tools/ida_query.py <目标> exports            # 导出表
+python tools/ida_query.py <目标> imports            # 导入表
+python tools/ida_query.py <目标> strings --min 4    # 字符串
+python tools/ida_query.py <目标> xrefs 0x401000     # 交叉引用
+python tools/ida_query.py <目标> disasm 0x401000 --count 40
+python tools/ida_query.py <目标> decompile 0x401000
+python tools/ida_query.py <目标> callgraph 0x401000 --depth 2
+python tools/ida_query.py <目标> eval "任意 Python"   # ★ 逃生舱
+```
+
+**★ `eval` 是逃生舱：任何一次性需求都用它，不要落盘成新脚本。**
+
+### 7.6 ★★★ 写新工具前必须先查
+
+**我本轮就因为没先 `ls tools/`，重写了一个功能更差的 `idalib_query.py`，
+而 `ida_query.py` 早就存在且更强。纯属浪费。**
+
+> **写任何新工具之前，先 `ls tools/` + `rg '<需求关键词>' tools/`。
+> 现有工具能做 → 用现有工具；能做一部分 → 扩展现有工具；
+> 只有确实做不到才新建。**
+
+**这条与「表边界」是同一类错误：没先确认已有结构边界就动手。**
+
+### 7.7 ★★★ 表 / switch / 枚举必须双反编译器交叉验证
 
 > **凡涉及「表 / switch / 枚举」的结构性结论，
 > 必须用两个独立反编译器（Hex-Rays + Ghidra）交叉验证后才能写进台账。**
