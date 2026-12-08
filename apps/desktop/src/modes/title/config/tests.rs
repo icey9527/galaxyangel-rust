@@ -794,7 +794,8 @@ fn default_path_is_save_ga00_sav() {
     assert_eq!(p.file_name().unwrap(), "ga00.sav");
     assert_eq!(p.parent().unwrap().file_name().unwrap(), "save");
     assert!(p.is_relative(), "原版用相对路径，重制版也别绑死开发机目录");
-    assert_eq!(gas1_io::SETTINGS_SLOT, 1, "设置档是槽 1 (docs/52 §四)");
+    // 设置档不是进度槽位，走独立常量（槽号 1..=11 是进度档）
+    assert_eq!(gas1_io::default_settings_path().file_name().unwrap(), "ga00.sav");
     assert_eq!(gas1_io::save_dir(), PathBuf::from("save"));
 }
 

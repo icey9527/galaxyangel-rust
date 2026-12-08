@@ -21,7 +21,7 @@
 //! `ga_base.tbl` 的 `[BASE] SAVEDATA` = `save\ga%02d.sav`（`docs/52` §四），
 //! 槽号 1 → `ga00.sav`。槽号 ↔ 文件名的换算在 `fmt-save` 里**只有一处**
 //! （[`fmt_save::save_file_name`]），本模块直接调它，绝不自己减一。
-//! 设置档固定是槽 1（= `ga00.sav`），所以这里用常量 [`SETTINGS_SLOT`]。
+//! 设置档**不是槽位**（固定 `ga00.sav`），文件名请用 [`fmt_save::settings_file_name`]。
 
 use std::fs;
 use std::io::Write;
@@ -33,8 +33,6 @@ use fmt_save::{Gas1, Save, SaveError};
 ///
 /// `docs/52` §四：`ga00.sav` 是**设置**档，`ga01..ga11` 是进度档。
 /// 槽号从 1 开始（`wsprintfA(..., *(this+36) + 1)`），所以设置档是槽 **1**。
-pub(crate) const SETTINGS_SLOT: u32 = 1;
-
 /// 写盘时用的临时文件后缀。
 ///
 /// 与被写文件**同目录**（`rename` 不能跨卷），所以是「路径 + 后缀」而不是
@@ -59,10 +57,10 @@ pub(crate) fn default_settings_path() -> PathBuf {
 /// 在给定根目录下的设置档路径（测试用：传临时目录）。
 ///
 /// 拼法是 `root/save/ga00.sav` —— `save` 那一层来自 [`fmt_save::SAVE_DIR`]，
-/// 文件名来自 [`fmt_save::save_file_name`]，本函数不再重复任何一个。
+/// 文件名来自 [`fmt_save::settings_file_name`]，本函数不再重复任何一个。
 pub(crate) fn settings_path_in(root: &Path) -> PathBuf {
     root.join(fmt_save::SAVE_DIR)
-        .join(fmt_save::save_file_name(SETTINGS_SLOT))
+        .join(fmt_save::settings_file_name())
 }
 
 /// 读一个 `GAS1` 设置档。

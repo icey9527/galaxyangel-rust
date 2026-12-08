@@ -234,20 +234,57 @@ impl Save {
     }
 }
 
-/// 存档槽号对应的文件名模板（`ga_base.tbl [BASE] SAVEDATA` = `save\ga%02d.sav`）。
+/// 存档槽号对应的文件名（`ga_base.tbl [BASE] SAVEDATA` = `save\ga%02d.sav`）。
 ///
-/// `%02d` 是 **1-based 的槽号**（`wsprintfA(String, v15, *(this+36) + 1)`，`docs/52` §四），
-/// 但文件名从 `ga00.sav` 起 —— 所以槽 1 → `ga00.sav`。这个 `-1` 是本 crate 唯一
-/// 处理「槽号 ↔ 文件名」的地方，避免调用方各自减错。
+/// **槽号与文件名编号一一对应，不做偏移**：槽 1 → `ga01.sav`，槽 11 → `ga11.sav`。
+///
+/// ⚠ **曾误加 `-1`**：旧实现写 `slot.saturating_sub(1)`，理由是「`%02d` 是 1-based
+/// 但文件从 `ga00.sav` 起」。**这个前提是错的** —— `ga00.sav` 是**设置档**
+/// （`GAS1` 头，84 B），不是进度槽位；11 个进度档正好是 `ga01..ga11`。
+///
+/// `0x0041500E` 的计数器初值 `0xB = 11` 与 `ga01..ga11` 的**个数**一致，
+/// 说明槽号 `1..=11` 直接对应文件 `ga01..ga11`。
+///
+/// 设置档有自己的读取路径（`sub_403E10` 启动时载入），不经过本函数。
 pub fn save_file_name(slot: u32) -> String {
-    format!("ga{:02}.sav", slot.saturating_sub(1))
+    format!("ga{:02}.sav", slot)
+}
+
+/// 设置档的文件名（固定 `ga00.sav`）。
+///
+/// **设置档不是进度槽位** —— 它是 `GAS1` 头（84 B），与 11 个 `GAP0` 进度档不同类。
+/// 原版启动时由 `sub_403E10` 单独载入，不经过槽位循环。
+///
+/// 之所以单独给出函数而不是「用 `save_file_name(0)`」：槽号是 **1-based**，
+/// `0` 是非法槽号，用它表示设置档会让「无效输入」和「设置档」混淆。
+pub fn settings_file_name() -> String {
+    "ga00.sav".to_string()
 }
 
 /// 存档路径里的目录名（`docs/52` §四：`CreateDirectoryA` 建的是 `save` 目录）。
 pub const SAVE_DIR: &str = "save";
 
-/// 槽位总数：界面只有 12 个（`sub_414AF0` 里 `v56 = 11` 循环 12 次，`docs/52` §四）。
-pub const SLOT_COUNT: u32 = 12;
+/// **进度槽位总数 = 11**（`ga01.sav..ga11.sav`）。
+///
+/// 证据（`[ASM-VERIFIED]`，2026-12-08 复核）：
+/// ```text
+/// 0x00414FEE: push  0x1b28                ; 一次分配 6952 B
+/// 0x0041500E: mov   [esp+0x18], 0xb       ; 计数器 = 11
+/// 0x00415016: <循环体>
+/// 0x00415039: add   edi, 0x278            ; 步进 632 B
+/// 0x0041503F: dec   eax
+/// 0x00415048: jne   0x415016              ; 循环 11 次
+/// ```
+/// `11 × 0x278 = 0x1B28 = 6952` 精确整除 —— 循环次数**唯一自洽解是 11**。
+///
+/// ⚠ **曾误记为 12**：旧注释写「`v56 = 11` 循环 12 次」是把**计数器初值**
+/// 当成了**循环次数**。初值 11 + `dec`/`jne` 的结构 = 执行 11 次，不是 12 次。
+/// 若按 12 次算，`12 × 632 = 7584 > 6952`，循环体必然越界。
+///
+/// ⚠ **`ga00.sav` 不在槽位内**：它是独立的**设置档**（`GAS1` 头，84 B），
+/// 与 11 个进度档（`GAP0` 头）不同类。磁盘上 `ga00..ga11` 共 12 个文件
+/// = 1 个设置档 + 11 个进度档。
+pub const SLOT_COUNT: u32 = 11;
 
 #[cfg(test)]
 mod tests {
@@ -463,19 +500,44 @@ mod tests {
     // 路径与槽位
     // ------------------------------------------------------------------
 
-    /// 槽号是 1-based，文件名是 0-based（`docs/52` §四：`*(this+36) + 1`）。
+    /// 槽号与进度文件名**一一对应**：槽 1 → `ga01.sav`，槽 11 → `ga11.sav`。
+    ///
+    /// ⚠ 本测试曾断言「槽 1 → `ga00.sav`」并断言 `SLOT_COUNT == 12`，
+    /// 那是把**设置档 `ga00.sav`** 误当成进度槽 1。已更正，证据见 `SLOT_COUNT` 与
+    /// `save_file_name` 的文档注释。
     #[test]
     fn slot_number_is_one_based() {
-        assert_eq!(save_file_name(1), "ga00.sav", "槽 1 → ga00.sav");
-        assert_eq!(save_file_name(2), "ga01.sav");
-        assert_eq!(save_file_name(12), "ga11.sav", "槽 12 → ga11.sav");
-        // 实测 save\ 目录里就是 ga00..ga11 共 12 个
-        assert_eq!(SLOT_COUNT, 12);
+        // 槽 1..=11 直接对应 ga01..ga11，不做偏移
+        assert_eq!(save_file_name(1), "ga01.sav", "槽 1 → ga01.sav");
+        assert_eq!(save_file_name(2), "ga02.sav");
+        assert_eq!(save_file_name(11), "ga11.sav", "槽 11 → ga11.sav");
+
+        // 11 个进度槽（0x0041500E 计数器初值 0xB）
+        assert_eq!(SLOT_COUNT, 11);
         assert_eq!(
-            save_file_name(0),
-            "ga00.sav",
-            "0 是非法槽号，saturating 到 ga00"
+            save_file_name(SLOT_COUNT),
+            "ga11.sav",
+            "最后一个槽位对应最后一个进度档"
         );
+
         assert_eq!(SAVE_DIR, "save");
+    }
+
+    /// `ga00.sav` 是**设置档**，不是进度槽 —— 它不经过 `save_file_name`。
+    ///
+    /// 磁盘上 `ga00..ga11` 共 12 个文件 = 1 个设置档 + 11 个进度档。
+    /// 这个区分是 `SLOT_COUNT` 从 12 改回 11 的全部理由。
+    #[test]
+    fn settings_slot_is_not_a_progress_slot() {
+        // 进度文件名永远不会产出 ga00.sav
+        for slot in 1..=SLOT_COUNT {
+            assert_ne!(
+                save_file_name(slot),
+                "ga00.sav",
+                "ga00.sav 是设置档，不应出现在任何进度槽位"
+            );
+        }
+        // 设置档走独立路径（GAS1 头），不在此 crate 的槽位命名内
+        assert_eq!(SLOT_COUNT, 11, "1 个设置档 + 11 个进度档 = 磁盘 12 个文件");
     }
 }
