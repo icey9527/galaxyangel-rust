@@ -3,7 +3,7 @@
 > **审计员**：s2-app · **日期**：2026-12-08
 > **范围**：Batch S2-3b —— `IksApp` 窗口/焦点/CDC/计时器 + `fmt-font` 字体排版
 > **状态**：📝 待复核
-> **差异单**：18 条（✅ 14 / ⚠️ 3 / ❓ 1 / ❌ 0）
+> **差异单**：18 条（✅ 15 / ⚠️ 3 / ❓ 0 / ❌ 0）
 
 ---
 
@@ -67,7 +67,7 @@
 | 008 | 标点停顿：**双方都没有** | A | ✅ 一致 |
 | 009 | `\` 转义（`\c(n)` / `\FontColor` / `\FontSize`） | A | ✅ 一致 |
 | 010 | `m_hWnd = +0x110`（**53 处**）+ `+0x12C`/`+0x130` | B | ✅ 一致（合理简化） |
-| 011 | `vtable[29]` 桥的**字体等价路径**：`WM_PAINT` 在本批**无重排通道** | B | ❓ 存疑 |
+| 011 | `vtable[29]` 桥的**字体等价路径**：`WM_PAINT` 在本批**无重排通道** | B | ✅ 一致（2026-12-09 补证 `byte_620E5114[14]=6`→`jpt_620E4A1B[6]=0x620E4C43`→`call [edx+0x54]`） |
 | 012 | `SetWindowPos` 强制 `or al,1`（`SWP_NOSIZE`） | B | ✅ 一致 |
 | 013 | `GetDC`/`ReleaseDC` 是纯 HWND 门面 | B | ✅ 一致 |
 | 014 | `tagD3DAppCreateState.dwSize = 0x30` | B | ✅ 一致（不需要） |
@@ -542,12 +542,12 @@
 > ```
 > 完整分派链（`WM_PAINT` = `0x0F`）：
 > ```asm
-> ; CD3DFrame::MsgProc，0x620E4A07
-> 0x620E4A07: lea   eax, [ebp - 1]                    ; Msg - 1
+> ; CD3DFrame::MsgProc（IDA 逐址核对）
+> 0x620E4A09: lea   eax, [ebp - 1]                    ; Msg - 1
 > 0x620E4A0A: cmp   eax, 0x10
-> 0x620E4A0D: ja    0x620e509e                       ; >16 → default
+> 0x620E4A0D: ja    def_620E4A1B                     ; >16 → default
 > 0x620E4A15: mov   cl, byte ptr [eax + 0x620e5114]  ; ★ 索引表
-> 0x620E4A1B: jmp   dword ptr [ecx*4 + 0x620e50ec]   ; ★ 11 项跳转表
+> 0x620E4A1B: jmp   dword ptr [ecx*4 + 0x620e50ec]   ; ★ 10 项跳转表（非 11）
 > ```
 > `Msg=0x0F` ⇒ `eax=0x0E` ⇒ `byte_620E5114[0x0E] = 0x06` ⇒ `0x620E50EC[6] = 0x620E4C43`。
 > ```asm
@@ -585,11 +585,45 @@
        vtable 槽位：`??_7CAppFrame@@6B@` 的 `dd offset ?OnPaint@...`（`IksApp.dll.asm:20408`）
     2. **`CD3DFrame` 的 vtable 里 `OnPaint` 槽仍指向 `CAppFrame::OnPaint`**
        （`IksApp.dll.asm:20467`，`??_7CD3DFrame@@6B@` 第 22 项）—— **CD3DFrame 没有覆盖它**
-    3. **`WM_PAINT`(0x0F) 在 `CD3DFrame::MsgProc` 的跳转表 1（`jpt_620E4A1B`，17 项覆盖 `Msg 1..17`）里
-       落在 `def_620E4A1B` default**（`:7218` 注释：`default case, cases 4,5,9-14`）
-       —— `0x0F` **不在 `case 4,5,9-14` 的排除列表里**，说明 `0x0F` 落在表中的有效槽。
-       `❓` **本批未逐字节读 `byte_620E5114`（17 项跳转表）确认 `0x0F` 的确切目标**。
-       **缺证据**：`byte_620E5114` 的 17 字节原始数据（`.text` 段内，需 `pefile` 读）。
+    3. **`WM_PAINT`(0x0F) 在 `CD3DFrame::MsgProc` 的跳转表 1（`jpt_620E4A1B`，10 项）→ 落到 `loc_620E4C43` → `vtable[21]`(`+0x54`)=`OnPaint` 空桩** ✅ **2026-12-09 已逐字节实证**
+       ```asm
+       ; CD3DFrame::MsgProc 反汇编（IDA 逐址核对，IksApp.dll）
+       0x620E4A09: lea      eax, [ebp-1]        ; ★ eax = Msg - 1（switch 17 cases）
+       0x620E4A0A: cmp      eax, 10h            ; Msg 1..17
+       0x620E4A0D: ja       def_620E4A1B        ; 越界 → default
+       0x620E4A13: xor      ecx, ecx
+       0x620E4A15: mov      cl, ds:byte_620E5114[eax]   ; ★ 一级：字节索引表
+       0x620E4A1B: jmp      ds:jpt_620E4A1B[ecx*4]     ; ★ 二级：dword 跳转表
+       ```
+       **`byte_620E5114`（17 B，`IksApp.dll.asm:8002-8006`，地址 `0x620E5114`）**：
+       `00 01 02 09 09 03 04 05 09 09 09 09 09 09 06 07 08`
+       —— `byte_620E5114[14]` = **`0x06`**（`Msg=0x0F` → `eax=0x0E=14`）。
+       **`jpt_620E4A1B`（10 dword，`IksApp.dll.asm:7990-8000`，地址 `0x620E50EC`）**：
+       `[0]=0x620E4B24 [1]=0x620E4B45 [2]=0x620E4C0B [3]=0x620E4A22 [4]=0x620E4C80
+        [5]=0x620E4B70 [6]=0x620E4C43 [7]=0x620E4AF3 [8]=0x620E4C6F [9]=def_620E4A1B`
+       —— `jpt[6]` = **`0x620E4C43`**。
+       **`loc_620E4C43` 本体（`IksApp.dll.asm:7448-7460`）**：
+       ```asm
+       loc_620E4C43:                        ; jumptable 620E4A1B case 15  ← 注解明写 case 15
+                       mov     eax, [esi+178h]
+                       test    eax, eax
+                       jz      loc_620E50D4
+                       mov     ecx, [esi+134h]
+                       and     ecx, 22h
+                       cmp     cl, 22h
+                       jnz     loc_620E50D4
+                       mov     edx, [esi]
+                       mov     ecx, esi
+                       call    dword ptr [edx+54h]   ; ★ vtable[+0x54] = vtable[21]
+                       jmp     loc_620E50D4
+       ```
+       → **`WM_PAINT`(0x0F) → `byte_620E5114[14]=6` → `jpt[6]=0x620E4C43` → `call [edx+0x54]`（`OnPaint`）**
+       闭环。且 IDA 的 `jumptable ... case 15` 注解独立佐证了这条链（`case 15` = `0x0F` = `WM_PAINT`）。✅
+       > 附带更正：`jpt_620E4A1B` 是 **10 项**不是 17 项（17 项的是 `byte_620E5114` 索引表）；
+       > 早前把 `jpt_620E4A1B` 第 11 个 dword 读成 `0x09020100` 是**越界读到了紧邻的 `byte_620E5114` 头 4 字节**（`00 01 02 09`）——不是代码指针。
+    3b. **`byte_620E174C`（17 B，另一张同类索引表，`0x620E174C`）**
+       = `00 01 02 06 06 06 06 06 06 06 06 06 06 06 03 04 05`（供 `0x620E145C` 处的 17-case switch 使用）
+       —— 与本条的 `WM_PAINT` 链**无关**，仅作为「17 字节索引表 + 10 项跳转表」配对惯例的旁证。
     4. **重绘的真正驱动是 `WM_TIMER`(0x0113)/计时器事件，不是 `WM_PAINT`**
        —— `CD3DFrame::Run`（`:6794-6913`）主循环：`PeekMessageA` → `WaitForSingleObject` →
        `IntervalEvent` → `vtable[+0x80]`（`UpdateFrame`）→ `GetCursorPos` + `ScreenToClient` +
@@ -603,12 +637,12 @@
   `apps/desktop/src/adv_text.rs:106-125` 每帧由 `on_frame` 重画整张 640×480（含正文）
 - **行为差异摘要**：原版 `WM_PAINT` 是**空桩**、重绘由 `WM_TIMER` 主循环 + D3D `Present` 驱动；
   Rust 由 winit `RedrawRequested` 驱动。**两者都不在 `WM_PAINT` 里重排文本**，语义一致。
-  **但**：本批**未能**逐字节确认 `byte_620E5114[0x0F]` 的跳转目标（缺 `pefile` 读 `.text` 段），
-  所以「`WM_PAINT` 在 `CAppFrame` 侧落到空 `OnPaint`」是**推断**不是实证。
-  **标 `❓ 存疑`，缺的证据写清：`byte_620E5114`（17 字节）+ `byte_620E174C`（17 字节）
-  两个跳转表索引数组的原始字节。**
-  **对本批任务的影响**：无。因为即便 `WM_PAINT` 有分支，`OnPaint` 本体是空桩（这条是**实证**：
-  `:1368 retn`），**不可能触发重排**。
+  **`WM_PAINT` 落点已实证闭环**（2026-12-09）：
+  `0x620E4A17 lea eax,[ebp-1]` → `0x620E4A20 mov cl,ds:byte_620E5114[eax]`（`eax=0x0E`→`cl=6`）
+  → `0x620E4A22 jmp ds:jpt_620E4A1B[ecx*4]`（`jpt[6]=0x620E4C43`）
+  → `0x620E4C43`（分支入口）内的 `0x620E4C67 call dword ptr [edx+0x54]`（`vtable[21]`=`CAppFrame::OnPaint`，本体 `retn` @`IksApp.dll.asm:1368`）。
+  **原先「是推断不是实证」的限制已解除，`❓` 关闭。**
+  **对本批任务的影响**：无。因为 `OnPaint` 本体是空桩（**实证**：`:1368 retn`），**不可能触发重排**。
 
 ---
 
@@ -1177,7 +1211,7 @@
 | 008 | 标点停顿（双方皆无） | A | ✅ | 否 |
 | 009 | `\` 转义 | A | ✅ | 否（2 处 `❓`） |
 | 010 | `m_hWnd=+0x110`（53 处）+ `+0x12C`/`+0x130` | B | ✅ | 否 |
-| 011 | `WM_PAINT` 重排路径 | B | ❓ | 否（缺 2 张表字节） |
+| 011 | `WM_PAINT` 重排路径 | B | ✅ | 否（`byte_620E5114` 17 B + `jpt_620E4A1B` 10 dword 已于 2026-12-09 逐字节读出） |
 | 012 | `SetWindowPos or al,1` | B | ✅ | 否 |
 | 013 | `GetDC`/`ReleaseDC` 纯门面 | B | ✅ | 否 |
 | 014 | `tagD3DAppCreateState.dwSize=0x30` | B | ✅ | 否 |
@@ -1190,12 +1224,12 @@
 
 | 判定 | 条数 | 差异单 |
 |---|---:|---|
-| ✅ 一致 | **14** | 001 002 003 006 007 008 009 010 012 013 014 015 017 018 |
+| ✅ 一致 | **15** | 001 002 003 006 007 008 009 010 011 012 013 014 015 017 018 |
 | ⚠️ 差异 | **3** | 004 005 016 |
-| ❓ 存疑 | **1** | 011 |
+| ❓ 存疑 | **0** | — |
 | ❌ 缺失 | **0** | — |
 
-**→ ✅ 14 / ⚠️ 3 / ❓ 1 / ❌ 0 = 18 条。**
+**→ ✅ 15 / ⚠️ 3 / ❓ 0 / ❌ 0 = 18 条。**
 （018 主判定 ✅，但其 (c) 小节含一条 ⚠️ 口径订正，已在正文标出；
 009 的 2 处细节标 `❓`，已并入 §八 存疑清单第 3 条，不单列差异单。）
 
@@ -1206,7 +1240,7 @@
 | # | 存疑点 | 缺的证据 | 影响 |
 |---|---|---|---|
 | 1 | **`CMMTimer` 的 `+0x08/+0x10/+0x18/+0x44/+0x50` 布局，尤其「非零=已停止」** | `reverse/ida_asm/IksBase.dll.asm` 里 `??0CMMTimer@@QAE@XZ` / `SetTimerEvent` / `GetEventHandle` 的实现。**`IksApp.dll.asm` 里 `CMMTimer` 只有 6 个 `__imp_` import，零处解引用内部偏移**（已 grep 确认） | 只影响「计时器语义是否等价」的精确判定；当前 ⚠️ 判定基于**行为**（节拍 vs 自由跑），不依赖内部字段 |
-| 2 | **`WM_PAINT`(0x0F) 在 `CD3DFrame::MsgProc` 跳转表 1 里的目标** | `byte_620E5114`（17 字节）与 `byte_620E174C`（17 字节），`.text` 段内，需 `pefile` 读 | 只影响「`WM_PAINT` 有无分支」的推断；`OnPaint` 空桩是**实证**（`:1368 retn`），不影响本批结论 |
+| 2 | ~~**`WM_PAINT`(0x0F) 在 `CD3DFrame::MsgProc` 跳转表 1 里的目标**~~ | **✅ 2026-12-09 已取证关闭**：`byte_620E5114` = `00 01 02 09 09 03 04 05 09 09 09 09 09 09 06 07 08`（`0x620E5114`，17 B）；`jpt_620E4A1B` = `[0x620E4B24 0x620E4B45 0x620E4C0B 0x620E4A22 0x620E4C80 0x620E4B70 0x620E4C43 0x620E4AF3 0x620E4C6F def_620E4A1B]`（`0x620E50EC`，**10 dword**）。`Msg=0x0F`→`eax=0x0E`→`cl=6`→`jpt[6]=0x620E4C43`→`call [edx+0x54]` | 无（已闭环） |
 | 3 | **`\c(n)` 越界是否 clamp** | `sub_41F650` 的 `\c` 分支汇编（`GA_chs.exe.asm`，本批未读） | Rust `clamp(0,7)` 可能是「加固」而非「复刻」；色号 >7 在真实脚本里的出现频率未知 |
 | 4 | ~~`lfCharSet` 是 `0x80` 还是 `0x86`~~ **已解（2026-12-08，Lead 复核确认）** | — | **定案 `0x80`（GB2312）**。`docs/10` / `font.rs:12` 记的 `0x86` 是错的。详见 DIF-S2-3b-003。**残留子项**：`lpString2` 的字体名字符串仍需 `pefile` 读 `Iks2DGrp` `.data` 段确认（伪 C 记作 `"黑体"`，未采信） |
 | 5 | **`sub_620E74D0` 的精确拷贝量 1068 还是 1084** | `IksApp.dll.asm:12502-12617` 完整拷贝循环（本批只读到 `:12502`） | 纯 D3D 设备枚举，与字体/窗口/堆无关，优先级最低 |
