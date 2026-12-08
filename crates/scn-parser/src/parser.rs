@@ -698,6 +698,63 @@ fn parse_command(t: &str) -> Option<Command> {
     })
 }
 
+/// 从行内任意 `\` 位置尝试解析一个前缀指令 `\Name(args)` 或 `\Name`。
+///
+/// 与 [`parse_command`] 的区别在于允许命令后紧跟正文或下一条指令；
+/// 返回 `(Command, consumed_utf8_bytes)`，供 VM 展开对话块内的行内指令
+/// （对齐原版 `sub_421AC0` 写字主循环遇 `0x5c` 触发 `sub_420A00` 的行为）。
+///
+/// 若参数括号不闭合或指令名非法则返回 `None`。
+pub fn parse_inline_command_prefix(t: &str) -> Option<(Command, usize)> {
+    let rest = t.strip_prefix('\\')?;
+    let name_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count();
+    let name = &rest[..name_len];
+    if !is_cmd_name(name) {
+        return None;
+    }
+
+    let after_name = &rest[name_len..];
+    if let Some(after_open) = after_name.strip_prefix('(') {
+        let bytes = after_open.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'{' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                if let Some(close) = after_open[i + 2..].find("}}") {
+                    i = i + 2 + close + 2;
+                    continue;
+                }
+            }
+            if bytes[i] == b')' {
+                let inner = &after_open[..i];
+                let consumed = 1 + name_len + 1 + i + 1;
+                return Some((
+                    Command {
+                        name: name.to_string(),
+                        args: parse_args(inner),
+                    },
+                    consumed,
+                ));
+            }
+            i += utf8_len(bytes[i]);
+        }
+        return None;
+    }
+
+    // 无形参指令：若紧跟 ')' 则一并消费（对应原版 0x421C63）。
+    let extra_paren = usize::from(after_name.starts_with(')'));
+    let consumed = 1 + name_len + extra_paren;
+    Some((
+        Command {
+            name: name.to_string(),
+            args: Vec::new(),
+        },
+        consumed,
+    ))
+}
+
 /// 指令名必须是纯 ASCII 字母数字。
 ///
 /// 引擎用 `_strnicmp` 做前缀匹配（docs/07 §2），指令名本身全 ASCII，

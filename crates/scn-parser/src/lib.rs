@@ -77,7 +77,7 @@ pub use ast::{
     count_stmts, split_goto_target, visit, Arg, BinOp, ChoiceBlock, ChoiceItem, CmpOp, Command,
     DialogueBlock, Expr, Scene, Script, Stmt,
 };
-pub use parser::{parse, parse_bytes, ParseError, ParseErrorKind};
+pub use parser::{parse, parse_bytes, parse_inline_command_prefix, ParseError, ParseErrorKind};
 pub use stats::{raw_shape, Stats};
 pub use text::{bytes_to_text, escape_for_log, has_non_ascii, text_to_bytes};
 

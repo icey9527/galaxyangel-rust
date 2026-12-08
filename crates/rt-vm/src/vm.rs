@@ -49,7 +49,7 @@
 //! 真实数据里有 26 个这种跳转（开发期漏掉这一步时，装了全部脚本后仍有
 //! 20 次误报 `SceneChange`）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use scn_parser::ast::{Arg, CmpOp, Expr, Scene, Script};
 
@@ -203,6 +203,8 @@ pub struct Vm {
     /// 原版 `sub_420460` 无条件置 1，且 `sub_421FE0` 见此闩锁后会抑制后续常规对白推进；
     /// 本移植在记录该闩锁的同时仍允许 `step()` 继续执行后续指令以待仲裁。
     exit_latched: bool,
+    /// 对白行内 `\` 指令展开后的待执行队列（优先于 `pc` 取指）。
+    pending_inline: VecDeque<Instr>,
 }
 
 impl Vm {
@@ -234,6 +236,7 @@ impl Vm {
             ending_flags_3c: 0,
             ending_flags_38: 0,
             exit_latched: false,
+            pending_inline: VecDeque::new(),
         }
     }
 
@@ -327,6 +330,7 @@ impl Vm {
         self.current = Some(key);
         self.pc = 0;
         self.call_stack.clear();
+        self.pending_inline.clear();
         self.speaker = None;
         self.exit_latched = false;
         self.state = RunState::Running;
@@ -545,14 +549,19 @@ impl Vm {
             executed += 1;
             self.stats.instr += 1;
 
-            let Some(instr) = self.peek_instr().cloned() else {
-                // 走到程序末尾，等价于引擎在最后一条之后把行指针推过 `}/`，
-                // 然后执行 `sub_41EF20`（seek_to_next_line_starting_with("ID")）。
-                self.stats.program_end += 1;
-                if let Some(action) = self.leave_program() {
-                    return Ok(action);
-                }
-                continue;
+            let (from_inline, instr) = if let Some(inline) = self.pending_inline.pop_front() {
+                (true, inline)
+            } else {
+                let Some(instr) = self.peek_instr().cloned() else {
+                    // 走到程序末尾，等价于引擎在最后一条之后把行指针推过 `}/`，
+                    // 然后执行 `sub_41EF20`（seek_to_next_line_starting_with("ID")）。
+                    self.stats.program_end += 1;
+                    if let Some(action) = self.leave_program() {
+                        return Ok(action);
+                    }
+                    continue;
+                };
+                (false, instr)
             };
 
             match instr {
@@ -680,14 +689,22 @@ impl Vm {
                 }
 
                 Instr::Cmd(cmd) => {
-                    self.pc += 1;
+                    if !from_inline {
+                        self.pc += 1;
+                    }
                     if let Some(action) = self.exec_command(&cmd)? {
                         return Ok(action);
                     }
                 }
 
                 Instr::Dialogue(block) => {
-                    self.pc += 1;
+                    if !from_inline {
+                        self.pc += 1;
+                        if let Some(expanded) = expand_dialogue_inline(&block) {
+                            self.pending_inline.extend(expanded);
+                            continue;
+                        }
+                    }
                     self.stats.dialogues += 1;
                     self.stats.dialogue_lines += block.lines.len();
                     // `block.id` 是 `@` 与 `(` 之间的原文（`"0"` / `"1"` / …）。
@@ -786,6 +803,7 @@ impl Vm {
     ///   不产生动作（引擎只是把行指针推到了下一个 `ID` 行）；
     /// - 栈空且本文件**没有**下一个场景 ⇒ [`Action::Finished`]（整份脚本结束）。
     fn leave_program(&mut self) -> Option<Action> {
+        self.pending_inline.clear();
         // ① 调用块边界 = 返回
         if let Some(frame) = self.call_stack.pop() {
             self.stats.returns += 1;
@@ -1015,11 +1033,13 @@ impl Vm {
                 let target_label = format!("{prefix}{num:02}");
                 match self.resolve(&target_label, None) {
                     Resolution::Local { scene, pc } => {
+                        self.pending_inline.clear();
                         self.current = Some(scene);
                         self.pc = pc;
                         return Ok(None);
                     }
                     Resolution::OtherFile { file, scene } => {
+                        self.pending_inline.clear();
                         self.state = RunState::AwaitingLoad;
                         self.stats.scene_changes += 1;
                         return Ok(Some(Action::SceneChange {
@@ -1582,5 +1602,155 @@ fn apply_binop(op: scn_parser::ast::BinOp, a: i64, b: i64) -> i64 {
                 a / b
             }
         }
+    }
+}
+
+/// 扫描对白块每行内的 `\` 指令并拆分为交替的 `Dialogue` / `Cmd` 序列。
+///
+/// 对齐原版 `sub_421AC0` 写字主循环：任意位置出现单字节 `0x5c` 且命中
+/// [`KNOWN_COMMANDS`] 时立刻触发派发。通过跳过 `0x81..=0xFE` 双字节铅字节，
+/// 避免把 GBK/CP932 汉字第二字节中的 `0x5c` 误判为反斜杠；`\c(n)` 等
+/// 非指令控制标记（如行内颜色）原样保留给文本排版层。
+fn expand_dialogue_inline(block: &scn_parser::DialogueBlock) -> Option<Vec<Instr>> {
+    let mut out: Vec<Instr> = Vec::new();
+    let mut cur_lines: Vec<String> = Vec::new();
+    let mut any_cmd = false;
+
+    for raw_line in &block.lines {
+        let mut cur_line = String::new();
+        let mut iter = raw_line.char_indices();
+
+        while let Some((byte_idx, ch)) = iter.next() {
+            let b = ch as u32;
+            // DBCS（CP936/CP932）铅字节 0x81..=0xFE：连同尾字节一并原样消费，
+            // 防止尾字节 0x5C 被误判为反斜杠指令。
+            if b >= 0x81 {
+                cur_line.push(ch);
+                if let Some((_, trail)) = iter.next() {
+                    cur_line.push(trail);
+                }
+                continue;
+            }
+
+            if ch == '\\' {
+                if let Some((cmd, consumed)) =
+                    scn_parser::parse_inline_command_prefix(&raw_line[byte_idx..])
+                {
+                    if is_known_command(&cmd.name) {
+                        any_cmd = true;
+                        if !cur_line.is_empty() {
+                            cur_lines.push(std::mem::take(&mut cur_line));
+                        }
+                        if !cur_lines.is_empty() {
+                            out.push(Instr::Dialogue(scn_parser::DialogueBlock {
+                                id: block.id.clone(),
+                                lines: std::mem::take(&mut cur_lines),
+                                line: block.line,
+                            }));
+                        }
+                        out.push(Instr::Cmd(cmd));
+                        let target_end = byte_idx + consumed;
+                        while raw_line.len() - iter.as_str().len() < target_end {
+                            if iter.next().is_none() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            cur_line.push(ch);
+        }
+
+        if !cur_line.is_empty() {
+            cur_lines.push(cur_line);
+        }
+    }
+
+    if !any_cmd {
+        return None;
+    }
+
+    if !cur_lines.is_empty() {
+        out.push(Instr::Dialogue(scn_parser::DialogueBlock {
+            id: block.id.clone(),
+            lines: cur_lines,
+            line: block.line,
+        }));
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod inline_cmd_tests {
+    use super::*;
+    use scn_parser::parse_bytes;
+
+    #[test]
+    fn inline_backslash_commands_split_dialogue_in_order() {
+        let raw = b"ID0001:{\r\n@1(\r\nhello\\Wait(30)world\r\n\\SE(1,0,1,42)\r\n@)\r\n}/\r\n";
+        let script = parse_bytes(raw).expect("parse ok");
+        let mut vm = Vm::new(script);
+        vm.start_first().unwrap();
+
+        assert_eq!(
+            vm.step().unwrap(),
+            Action::Dialogue {
+                speaker: None,
+                lines: vec!["hello".into()],
+                kind: "1".into(),
+            }
+        );
+        assert_eq!(vm.step().unwrap(), Action::Wait { ms: 30_000 });
+        assert_eq!(
+            vm.step().unwrap(),
+            Action::Dialogue {
+                speaker: None,
+                lines: vec!["world".into()],
+                kind: "1".into(),
+            }
+        );
+        assert_eq!(
+            vm.step().unwrap(),
+            Action::PlaySe {
+                slot: 1,
+                id: 42,
+                gate: 1,
+            }
+        );
+        assert_eq!(vm.step().unwrap(), Action::Finished);
+    }
+
+    #[test]
+    fn inline_scan_preserves_color_escape_and_dbcs_trail_5c() {
+        // 0x95 0x5C 是 DBCS 含 0x5C 尾字节的双字节字符，后接 \c(3) 与 \Wait(10)
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"ID0001:{\r\n@1(\r\n");
+        raw.extend_from_slice(&[0x95, 0x5C]);
+        raw.extend_from_slice(b"\\c(3)red\\c(0)\\Wait(10)tail\r\n@)\r\n}/\r\n");
+        let script = parse_bytes(&raw).expect("parse ok");
+        let mut vm = Vm::new(script);
+        vm.start_first().unwrap();
+
+        let expected_prefix = scn_parser::bytes_to_text(&[0x95, 0x5C, b'\\', b'c', b'(', b'3', b')', b'r', b'e', b'd', b'\\', b'c', b'(', b'0', b')']);
+        assert_eq!(
+            vm.step().unwrap(),
+            Action::Dialogue {
+                speaker: None,
+                lines: vec![expected_prefix],
+                kind: "1".into(),
+            }
+        );
+        assert_eq!(vm.step().unwrap(), Action::Wait { ms: 10_000 });
+        assert_eq!(
+            vm.step().unwrap(),
+            Action::Dialogue {
+                speaker: None,
+                lines: vec!["tail".into()],
+                kind: "1".into(),
+            }
+        );
+        assert_eq!(vm.step().unwrap(), Action::Finished);
     }
 }
