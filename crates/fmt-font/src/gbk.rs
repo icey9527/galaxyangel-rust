@@ -132,7 +132,7 @@ mod tests {
                 if trail == GBK_TRAIL_SKIP {
                     continue;
                 }
-                if codepage::CodePage::Gbk.decode_pair(lead, trail).is_some() {
+                if codepage::CodePage::Cp936.decode_pair(lead, trail).is_some() {
                     ok += 1;
                 }
             }

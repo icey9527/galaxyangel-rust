@@ -99,7 +99,7 @@ pub(crate) struct Cli {
     /// 换掉之后所有按逻辑坐标画的元素仍然铺满对应比例，只是每个逻辑像素
     /// 对应的物理像素变了（贴图与布局表的尺寸要由 mod 自己换成新分辨率）。
     pub(crate) logical_size: Option<(u32, u32)>,
-    /// `--encoding gbk|cp932`：覆盖文本解码代码页（默认读 `GA_config.ini`，缺省 GBK）。
+    /// `--encoding 936|932`：覆盖文本解码代码页（默认读 `GA_config.ini`，缺省 936）。
     pub(crate) encoding: Option<codepage::CodePage>,
 }
 
@@ -278,15 +278,15 @@ fn parse_encoding_arg(args: &[String]) -> Result<Option<codepage::CodePage>, Str
         if let Some(val) = arg.strip_prefix("--encoding=") {
             return codepage::CodePage::parse(val)
                 .map(Some)
-                .ok_or_else(|| format!("--encoding 需要 gbk 或 cp932，拿到的是 {val:?}"));
+                .ok_or_else(|| format!("--encoding 需要 936 或 932，拿到的是 {val:?}"));
         }
         if arg == "--encoding" {
             let val = args
                 .get(idx + 1)
-                .ok_or_else(|| "--encoding 需要 gbk 或 cp932".to_owned())?;
+                .ok_or_else(|| "--encoding 需要 936 或 932".to_owned())?;
             return codepage::CodePage::parse(val)
                 .map(Some)
-                .ok_or_else(|| format!("--encoding 需要 gbk 或 cp932，拿到的是 {val:?}"));
+                .ok_or_else(|| format!("--encoding 需要 936 或 932，拿到的是 {val:?}"));
         }
     }
     Ok(None)
@@ -345,8 +345,8 @@ pub(crate) fn print_help() {
     println!("                 画的元素仍然铺满同一块屏幕，但可以容纳 4 倍细节。");
     println!("                 ⚠ 贴图与布局表的尺寸要由 mod 自己换成新分辨率，");
     println!("                 这个开关只负责告诉渲染器「现在的坐标系有多大」。");
-    println!("  --encoding <gbk|cp932>");
-    println!("                 指定原版资源文本代码页（覆盖 GA_config.ini 的 encoding=）。");
+    println!("  --encoding <936|932>");
+    println!("                 指定原版资源文本代码页（936=中文 / 932=日文，覆盖 GA_config.ini）。");
     println!();
     println!("  -h, --help     显示本帮助");
     print_debug_help();

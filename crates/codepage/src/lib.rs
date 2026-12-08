@@ -1,8 +1,8 @@
-//! 统一编码边界层：基于 `encoding_rs` 支持简体中文（GBK / CP936）与日文（CP932 / Shift-JIS）
+//! 统一编码边界层：基于 `encoding_rs` 支持简体中文（CP936 / 936）与日文（CP932 / 932）
 //! 在运行期按启动配置切换一次。
 //!
-//! 外部容器、脚本、INI 文本均在读取/写盘边界由 [`CodePage`] 转为 UTF-8 `String` 或编码回原版字节，
-//! 内部排版与渲染层只处理 UTF-8 / `char`。
+//! 外部容器与脚本的原始字节在读取/写盘边界由 [`CodePage`] 转为 UTF-8 `String` 或编码回原版字节，
+//! INI 配置文件与内部排版/渲染层直接使用 UTF-8。
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -11,13 +11,13 @@ use std::sync::OnceLock;
 
 use encoding_rs::{CoderResult, Encoding, GBK, SHIFT_JIS};
 
-/// 支持的原版代码页。
+/// 支持的原版代码页（按 Windows 代码页编号命名）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CodePage {
-    /// 简体中文版（GBK / CP936，默认）。
+    /// 简体中文版（Windows CP936，默认；对应 GDI charset `0x86` = 134）。
     #[default]
-    Gbk,
-    /// 日文版（Shift-JIS / CP932）。
+    Cp936,
+    /// 日文版（Windows CP932 / Shift-JIS；对应 GDI charset `0x80` = 128）。
     Cp932,
 }
 
@@ -45,7 +45,7 @@ pub fn set(cp: CodePage) {
     let _ = GLOBAL_CODEPAGE.set(cp);
 }
 
-/// 读取全局代码页；尚未显式设置时默认返回 [`CodePage::Gbk`]。
+/// 读取全局代码页；尚未显式设置时默认返回 [`CodePage::Cp936`]。
 pub fn get() -> CodePage {
     GLOBAL_CODEPAGE.get().copied().unwrap_or_default()
 }
@@ -56,35 +56,73 @@ pub fn try_get() -> Option<CodePage> {
 }
 
 impl CodePage {
-    /// 对应的 `encoding_rs` 权威编码实例（`GBK` / `SHIFT_JIS`）。
+    /// 对应的 `encoding_rs` 权威编码实例。
     #[inline]
     pub fn encoding(self) -> &'static Encoding {
         match self {
-            Self::Gbk => GBK,
+            Self::Cp936 => GBK,
             Self::Cp932 => SHIFT_JIS,
+        }
+    }
+
+    /// Windows 代码页数字编号（`936` / `932`）。
+    #[inline]
+    pub const fn codepage_id(self) -> u32 {
+        match self {
+            Self::Cp936 => 936,
+            Self::Cp932 => 932,
+        }
+    }
+
+    /// Win32 GDI `lfCharSet` 编号（`0x86` = 中文 / `0x80` = 日文）。
+    #[inline]
+    pub const fn charset_id(self) -> u8 {
+        match self {
+            Self::Cp936 => 0x86,
+            Self::Cp932 => 0x80,
+        }
+    }
+
+    /// 从数字编号解析（支持 Windows 代码页 `936`/`932` 以及 GDI `lfCharSet` `134`/`128`）。
+    pub const fn from_id(id: u32) -> Option<Self> {
+        match id {
+            936 | 134 => Some(Self::Cp936),
+            932 | 128 => Some(Self::Cp932),
+            _ => None,
         }
     }
 
     /// 从配置/命令行字符串解析代码页。
     ///
-    /// 识别 `gbk` / `gb2312` / `936` / `cp936` 以及 `cp932` / `shift_jis` / `shift-jis` / `sjis` / `932`。
+    /// 优先支持纯数字（`936` / `932`、`0x86` / `0x80`、`134` / `128`），
+    /// 同时兼容 `cp936` / `cp932` / `gbk` / `gb2312` / `shift_jis` / `sjis`。
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "gbk" | "gb2312" | "cp936" | "936" => Some(Self::Gbk),
-            "cp932" | "shift_jis" | "shift-jis" | "sjis" | "932" => Some(Self::Cp932),
+        let trimmed = s.trim();
+        if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            return u32::from_str_radix(hex, 16).ok().and_then(Self::from_id);
+        }
+        if let Ok(num) = trimmed.parse::<u32>() {
+            return Self::from_id(num);
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "cp936" | "gbk" | "gb2312" => Some(Self::Cp936),
+            "cp932" | "shift_jis" | "shift-jis" | "sjis" => Some(Self::Cp932),
             _ => None,
         }
     }
 
-    /// 规范化短名（`"gbk"` / `"cp932"`）。
+    /// 规范化配置值（数字字符串 `"936"` / `"932"`）。
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Gbk => "gbk",
-            Self::Cp932 => "cp932",
+            Self::Cp936 => "936",
+            Self::Cp932 => "932",
         }
     }
 
-    /// 该字节在当前代码页下是否是双字节前导字节（由 `encoding_rs` 流式解码器判定，不手写范围表）。
+    /// 该字节在当前代码页下是否是双字节前导字节（由 `encoding_rs` 流式解码器判定）。
     #[inline]
     pub fn is_lead_byte(self, b: u8) -> bool {
         if b < 0x80 {
@@ -94,15 +132,6 @@ impl CodePage {
         let mut buf = [0u8; 8];
         let (res, read, written, err) = dec.decode_to_utf8(&[b], &mut buf, false);
         matches!(res, CoderResult::InputEmpty) && read == 1 && written == 0 && !err
-    }
-
-    /// 该字节在当前代码页下是否是合法的双字节尾字节（通过 `0x81 + b` 在 `encoding_rs` 下是否合法判定）。
-    #[inline]
-    pub fn is_trail_byte(self, b: u8) -> bool {
-        let mut dec = self.encoding().new_decoder_without_bom_handling();
-        let mut buf = [0u8; 8];
-        let (_, _, written, had_errors) = dec.decode_to_utf8(&[0x81, b], &mut buf, true);
-        !had_errors && written > 0
     }
 
     /// 解码一对双字节序列；无效返回 `None`。
@@ -122,15 +151,15 @@ impl CodePage {
 
     /// 一个 Unicode 字符在当前原版代码页下占几字节（用于行宽计数）。
     ///
-    /// * GBK（CP936）：ASCII 占 1 字节，其余（含 `€` `0xA2 0xE3`）均占 2 字节；
-    /// * CP932（Shift-JIS）：由 `encoding_rs::SHIFT_JIS` 编码长度决定（ASCII 与半角假名占 1 字节，全角占 2 字节）。
+    /// * CP936：ASCII 占 1 字节，其余（含 `€` `0xA2 0xE3`）均占 2 字节；
+    /// * CP932：由 `encoding_rs::SHIFT_JIS` 编码长度决定（ASCII 与半角假名占 1 字节，全角占 2 字节）。
     #[inline]
     pub fn byte_width(self, ch: char) -> usize {
         if ch.is_ascii() {
             return 1;
         }
         match self {
-            Self::Gbk => 2,
+            Self::Cp936 => 2,
             Self::Cp932 => {
                 let mut utf8 = [0u8; 4];
                 let s = ch.encode_utf8(&mut utf8);
@@ -151,8 +180,8 @@ impl CodePage {
         }
         let mut dec = self.encoding().new_decoder_without_bom_handling();
         let mut out = [0u8; 8];
-        // 先喂第 1 个字节：如果是单字节或半角假名会立刻产出字符；如果处于待续多字节状态则会耗掉 1 字节且 written == 0。
-        let (res1, read1, written1, err1) = dec.decode_to_utf8(&bytes[..1], &mut out, bytes.len() == 1);
+        let (res1, read1, written1, err1) =
+            dec.decode_to_utf8(&bytes[..1], &mut out, bytes.len() == 1);
         if written1 > 0 {
             let s = std::str::from_utf8(&out[..written1]).unwrap_or("\u{FFFD}");
             let ch = s.chars().next().unwrap_or('\u{FFFD}');
@@ -168,7 +197,6 @@ impl CodePage {
             return Decoded::Invalid { len: 1 };
         }
 
-        // 需要第 2 个字节：喂入第 2 个字节（last=true 让无效序列立刻收尾）
         let (_, read2, written2, err2) = dec.decode_to_utf8(&bytes[1..2], &mut out, true);
         let consumed = (read1 + read2).max(1);
         if err2 || written2 == 0 {
@@ -196,7 +224,7 @@ impl CodePage {
             .into_owned()
     }
 
-    /// 将 UTF-8 文本编码回当前原版代码页字节（写回配置/文件边界用）。
+    /// 将 UTF-8 文本编码回当前原版代码页字节（写回原版格式边界用）。
     pub fn encode(self, text: &str) -> Vec<u8> {
         self.encoding().encode(text).0.into_owned()
     }
@@ -241,14 +269,14 @@ impl CodePage {
 
 /// 仅用于启动时的一次性启发式探测（对一组样本字节统计无效序列与日文假名特征）。
 ///
-/// 当两者同样无错或样本全为 ASCII 时默认偏向 [`CodePage::Gbk`]。
+/// 当两者同样无错或样本全为 ASCII 时默认偏向 [`CodePage::Cp936`]。
 pub fn detect_bytes(sample: &[u8]) -> CodePage {
-    let (_, gbk_err) = GBK.decode_without_bom_handling(sample);
+    let (_, cp936_err) = GBK.decode_without_bom_handling(sample);
     let (cp932_text, cp932_err) = SHIFT_JIS.decode_without_bom_handling(sample);
-    if !cp932_err && gbk_err {
+    if !cp932_err && cp936_err {
         CodePage::Cp932
-    } else if !gbk_err && cp932_err {
-        CodePage::Gbk
+    } else if !cp936_err && cp932_err {
+        CodePage::Cp936
     } else {
         let has_kana = cp932_text.chars().any(|c| {
             matches!(
@@ -259,7 +287,7 @@ pub fn detect_bytes(sample: &[u8]) -> CodePage {
         if has_kana {
             CodePage::Cp932
         } else {
-            CodePage::Gbk
+            CodePage::Cp936
         }
     }
 }
@@ -269,15 +297,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_recognizes_aliases() {
-        assert_eq!(CodePage::parse("gbk"), Some(CodePage::Gbk));
-        assert_eq!(CodePage::parse("GB2312"), Some(CodePage::Gbk));
-        assert_eq!(CodePage::parse("936"), Some(CodePage::Gbk));
-        assert_eq!(CodePage::parse("cp932"), Some(CodePage::Cp932));
-        assert_eq!(CodePage::parse("Shift_JIS"), Some(CodePage::Cp932));
-        assert_eq!(CodePage::parse("sjis"), Some(CodePage::Cp932));
+    fn parse_recognizes_numeric_ids_and_aliases() {
+        assert_eq!(CodePage::parse("936"), Some(CodePage::Cp936));
+        assert_eq!(CodePage::parse("0x86"), Some(CodePage::Cp936));
+        assert_eq!(CodePage::parse("134"), Some(CodePage::Cp936));
+        assert_eq!(CodePage::parse("cp936"), Some(CodePage::Cp936));
         assert_eq!(CodePage::parse("932"), Some(CodePage::Cp932));
+        assert_eq!(CodePage::parse("0x80"), Some(CodePage::Cp932));
+        assert_eq!(CodePage::parse("128"), Some(CodePage::Cp932));
+        assert_eq!(CodePage::parse("cp932"), Some(CodePage::Cp932));
         assert_eq!(CodePage::parse("utf-8"), None);
+        assert_eq!(CodePage::Cp936.codepage_id(), 936);
+        assert_eq!(CodePage::Cp932.codepage_id(), 932);
+        assert_eq!(CodePage::Cp936.charset_id(), 0x86);
+        assert_eq!(CodePage::Cp932.charset_id(), 0x80);
     }
 
     #[test]
@@ -285,29 +318,29 @@ mod tests {
         assert_eq!(CodePage::Cp932.decode(&[0xB1]), "ｱ");
         assert_eq!(CodePage::Cp932.decode(&[0xA1]), "｡");
         assert_eq!(CodePage::Cp932.byte_width('ｱ'), 1);
-        assert_eq!(CodePage::Gbk.byte_width('ｱ'), 2);
+        assert_eq!(CodePage::Cp936.byte_width('ｱ'), 2);
 
         assert_eq!(CodePage::Cp932.decode(&[0x82, 0xA0]), "あ");
         assert_eq!(CodePage::Cp932.decode(&[0x83, 0x41]), "ア");
         assert_eq!(CodePage::Cp932.byte_width('あ'), 2);
 
         assert_eq!(CodePage::Cp932.decode(&[0x93, 0xFA]), "日");
-        assert_eq!(CodePage::Gbk.decode(&[0xC8, 0xD5]), "日");
+        assert_eq!(CodePage::Cp936.decode(&[0xC8, 0xD5]), "日");
         assert_eq!(CodePage::Cp932.encode("日"), vec![0x93, 0xFA]);
-        assert_eq!(CodePage::Gbk.encode("日"), vec![0xC8, 0xD5]);
+        assert_eq!(CodePage::Cp936.encode("日"), vec![0xC8, 0xD5]);
 
         assert_eq!(CodePage::Cp932.decode(&[0x81, 0x78]), "』");
         assert_ne!(
-            CodePage::Gbk.decode(&[0x81, 0x78]),
+            CodePage::Cp936.decode(&[0x81, 0x78]),
             CodePage::Cp932.decode(&[0x81, 0x78])
         );
     }
 
     #[test]
-    fn gbk_and_cp932_exhaustive_pairs_never_panic() {
+    fn cp936_and_cp932_exhaustive_pairs_never_panic() {
         for b0 in 0x80u8..=0xFF {
             for b1 in 0x00u8..=0xFF {
-                let s1 = CodePage::Gbk.decode(&[b0, b1]);
+                let s1 = CodePage::Cp936.decode(&[b0, b1]);
                 let s2 = CodePage::Cp932.decode(&[b0, b1]);
                 assert!(!s1.is_empty());
                 assert!(!s2.is_empty());
@@ -316,11 +349,11 @@ mod tests {
     }
 
     #[test]
-    fn detect_bytes_identifies_sjis_and_gbk_samples() {
+    fn detect_bytes_identifies_sjis_and_cp936_samples() {
         assert_eq!(detect_bytes(&[0xB3, 0xBF, 0x82, 0xA0]), CodePage::Cp932);
         assert_eq!(
             detect_bytes(&[0xA1, 0xAD, 0xB2, 0xBB, 0xB9, 0xFD]),
-            CodePage::Gbk
+            CodePage::Cp936
         );
     }
 }
