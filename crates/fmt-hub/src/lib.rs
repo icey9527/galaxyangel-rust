@@ -61,6 +61,7 @@
 pub use nametable::FilenameScope;
 
 pub mod archive;
+pub mod config;
 pub mod crc32;
 pub mod inflate;
 pub mod z0;

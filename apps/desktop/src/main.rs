@@ -66,6 +66,13 @@ fn main() -> ExitCode {
         }
     };
 
+    // 全局代码页必须在任何脚本/配置/存档读取前确定且只设一次：
+    // 1) --encoding=gbk|cp932  2) GA_config.ini [CONFIG] encoding=  3) 字节探测 / 默认 GBK
+    let cp = cli
+        .encoding
+        .unwrap_or_else(|| fmt_hub::config::detect_codepage_in_dir(&fmt_hub::data_dir()));
+    codepage::set(cp);
+
     // 显示设置必须在**任何开窗入口**之前生效：它们改的是窗口层/渲染器的
     // 进程级初值（`--fullscreen` → 建窗属性，`--logical-size` → 逻辑分辨率），
     // 一旦某个模式已经 `App::run()`，这两个值就不再被读取了。

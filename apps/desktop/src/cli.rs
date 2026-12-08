@@ -99,6 +99,8 @@ pub(crate) struct Cli {
     /// 换掉之后所有按逻辑坐标画的元素仍然铺满对应比例，只是每个逻辑像素
     /// 对应的物理像素变了（贴图与布局表的尺寸要由 mod 自己换成新分辨率）。
     pub(crate) logical_size: Option<(u32, u32)>,
+    /// `--encoding gbk|cp932`：覆盖文本解码代码页（默认读 `GA_config.ini`，缺省 GBK）。
+    pub(crate) encoding: Option<codepage::CodePage>,
 }
 
 impl Cli {
@@ -144,6 +146,8 @@ impl Cli {
             None => None,
         };
 
+        let encoding = parse_encoding_arg(args)?;
+
         // 动作判定。`--debug` 必须**最先**判断：它的子命令名（`title` / `ui` …）
         // 与旧的平铺开关同名，先判断别的会把调试入口整个吃掉。
         let action = if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -170,6 +174,7 @@ impl Cli {
             mode,
             fullscreen,
             logical_size,
+            encoding,
         })
     }
 }
@@ -268,6 +273,25 @@ fn legacy_switch_error(args: &[String]) -> Option<String> {
     }
 }
 
+fn parse_encoding_arg(args: &[String]) -> Result<Option<codepage::CodePage>, String> {
+    for (idx, arg) in args.iter().enumerate() {
+        if let Some(val) = arg.strip_prefix("--encoding=") {
+            return codepage::CodePage::parse(val)
+                .map(Some)
+                .ok_or_else(|| format!("--encoding 需要 gbk 或 cp932，拿到的是 {val:?}"));
+        }
+        if arg == "--encoding" {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| "--encoding 需要 gbk 或 cp932".to_owned())?;
+            return codepage::CodePage::parse(val)
+                .map(Some)
+                .ok_or_else(|| format!("--encoding 需要 gbk 或 cp932，拿到的是 {val:?}"));
+        }
+    }
+    Ok(None)
+}
+
 /// 解析 `WxH`（也接受 `W*H` 与 `W,H`）形式的尺寸。
 ///
 /// 三种分隔符都收：命令行里 `1280x960` 最常见，但 `*` 与 `,` 也常被写成
@@ -321,6 +345,8 @@ pub(crate) fn print_help() {
     println!("                 画的元素仍然铺满同一块屏幕，但可以容纳 4 倍细节。");
     println!("                 ⚠ 贴图与布局表的尺寸要由 mod 自己换成新分辨率，");
     println!("                 这个开关只负责告诉渲染器「现在的坐标系有多大」。");
+    println!("  --encoding <gbk|cp932>");
+    println!("                 指定原版资源文本代码页（覆盖 GA_config.ini 的 encoding=）。");
     println!();
     println!("  -h, --help     显示本帮助");
     print_debug_help();

@@ -7,6 +7,7 @@ license.workspace = true
 description = "IPF 容器格式：索引 + 分卷 + Z0 解压（只读）"
 
 [dependencies]
+codepage.workspace = true
 asset-source.workspace = true
 # 只为一件事：把 AssetKey::Path 换成索引里的 hash（`Filehash` 算法）。
 # 仍然是零外部依赖，nametable 本身只用标准库。
