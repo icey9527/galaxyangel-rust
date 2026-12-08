@@ -22,9 +22,9 @@ pub fn filehash_cp932(mut path: &[u8], scope: FilenameScope) -> Option<u32> {
             break;
         }
         path = rest;
-        if matches!(first, 0x81..=0x9F | 0xE0..=0xFC) {
+        if codepage::CodePage::Cp932.is_lead_byte(first) {
             let (&trail, rest) = path.split_first()?;
-            if !matches!(trail, 0x40..=0x7E | 0x80..=0xFC) {
+            if !codepage::CodePage::Cp932.is_trail_byte(trail) {
                 return None;
             }
             path = rest;
