@@ -237,6 +237,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "codepage"
+version = "0.1.0"
+
+[[package]]
 name = "codespan-reporting"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -322,6 +326,7 @@ name = "desktop"
 version = "0.1.0"
 dependencies = [
  "asset-source",
+ "codepage",
  "fmt-audio",
  "fmt-font",
  "fmt-hub",
@@ -409,6 +414,7 @@ name = "fmt-font"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "codepage",
  "fmt-hub",
  "fmt-tbl",
 ]
@@ -418,6 +424,7 @@ name = "fmt-hub"
 version = "0.1.0"
 dependencies = [
  "asset-source",
+ "codepage",
  "nametable",
 ]
 
@@ -878,6 +885,9 @@ dependencies = [
 [[package]]
 name = "nametable"
 version = "0.1.0"
+dependencies = [
+ "codepage",
+]
 
 [[package]]
 name = "ndk"
