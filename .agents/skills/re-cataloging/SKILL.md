@@ -1101,3 +1101,97 @@ s2-adv 把 `0.005` 标 `❓`（不是「不存在」）是**正确做法**：
 2. **每条都回 `reverse/ida_asm/` 核对一遍** —— 审计员可能读错
 3. **优先处理「可观测行为」类**，内存分配器差异这类不影响玩家的可推迟
 4. **差异单与实测冲突时以实测为准**，但请告知 —— Stage 2 已证明审计员会犯错
+
+---
+
+## 7. 三路取证通道（2026-12-08 新增）
+
+### 7.1 为什么需要三路
+
+Stage 2B 期间，我在「模式工厂 case 归属」上**连续两轮判错**（B148 → B149 修正），
+根因是**只用一种取证方式**：先读 capstone 导出的 asm，再写脚本按固定窗口提取。
+
+**单一证据源无法自我证伪。** 现在有三路：
+
+| 通道 | 工具 | 延迟 | 强项 | 弱项 |
+|---|---|---|---|---|
+| **① 静态导出** | `reverse/ida_asm/*.asm` + `rg` | **26 ms** | 全量检索、模式匹配 | **无数据段**、无结构信息 |
+| **② Hex-Rays 伪 C** | `reverse/ida_pseudo/*.c` | 0（已导出） | 可读性最高、带修饰名 | 一次性快照，可能过期 |
+| **③ Ghidra 无头** | `tools/ghidra_query.py` | 20–30 s | **独立反编译器**、自动识别库函数 | 慢，要起 JVM |
+| **④ idalib 直连** | `tools/idalib_query.py` | 15–25 s | 只读、不依赖 GUI | 慢 |
+
+**★★ 定位：① 用于日常检索；② 用于读逻辑；③④ 只在「结论存疑」时做独立复核。**
+
+### 7.2 Ghidra 无头模式（本轮建成）
+
+**环境（`[ASM-VERIFIED]`）：**
+
+```bash
+export JAVA_HOME="C:/Program Files/Microsoft/jdk-25.0.2.10-hotspot"
+# 系统默认 java 是 1.8，Ghidra 12.2 起不来；必须用 JDK 21+
+```
+
+- Ghidra：`D:\ghidra_12.2_PUBLIC`
+- 项目：`D:\ga_work_ghidra\GAproj`（**路径不能以 `.` 开头**，否则
+  `Path element starting with '.' is not permitted`）
+- 6 个二进制已全部导入：`GA_chs.exe` / `IksBase` / `IksSnd` / `Iks2DGrp` / `IksApp` / `Iks3DGrp`
+
+**首次建项目（每个二进制一次）：**
+
+```bash
+python tools/ghidra_query.py init --binary D:/ga/GA_chs.exe
+```
+
+**查询：**
+
+```bash
+python tools/ghidra_query.py dec    --prog GA_chs.exe --addr 0x41B240
+python tools/ghidra_query.py dis    --prog GA_chs.exe --addr 0x405C70 --count 40
+python tools/ghidra_query.py data   --prog GA_chs.exe --addr 0x4D43D8 --count 20
+python tools/ghidra_query.py xrefs  --prog GA_chs.exe --addr 0x4D43D8
+python tools/ghidra_query.py vtable --prog GA_chs.exe --addr 0x4D45EC --count 24
+```
+
+**注意：同一项目不能被两个进程同时打开**（`LockException`）。
+批量查询要串行跑。
+
+### 7.3 idalib 直连（本轮建成）
+
+```bash
+python tools/idalib_query.py dec   --db D:/ga/GA_chs.exe.i64 --addr 0x405C70
+python tools/idalib_query.py dis   --db D:/ga/GA_chs.exe.i64 --addr 0x405C70 --max-insn 60
+python tools/idalib_query.py data  --db D:/ga/GA_chs.exe.i64 --addr 0x4D43D8 --size 160 --kind pair
+python tools/idalib_query.py xrefs --db D:/ga/GA_chs.exe.i64 --addr 0x4D43D8
+```
+
+**必须用 `F:\python311`（3.11）**；且需 `IDADIR=D:\idapro91`。
+
+### 7.4 ★★★ 不要高估 Ghidra 的优势
+
+**我一度以为「Ghidra 能给出 C++ 类名，IDA 不能」——错了。**
+
+`reverse/ida_pseudo/*.c` 的文件头里**早就有修饰名**：
+
+```c
+/* ===== ?SetLastError@CDS@@ABEXH@Z ===== */
+/* 62041000..6204100A  10 B */
+void __thiscall CDS::SetLastError(CDS *this, int a2)
+```
+
+**Ghidra 的真实优势只有三条：**
+
+1. **反编译器实现不同** —— 真正的价值，可独立证伪 Hex-Rays
+2. **自动识别库函数**（Ghidra 显示 `strcmp`，IDA 导出显示占位符）
+3. **免导出直接读内存/xref**
+
+**速度上 Ghidra 慢 1000 倍**（26 ms vs 20-30 s），**绝不能替代 `rg`。**
+
+### 7.5 ★★★ 新增强制规范
+
+> **凡涉及「表 / switch / 枚举」的结构性结论，
+> 必须用两个独立反编译器（Hex-Rays + Ghidra）交叉验证后才能写进台账。**
+
+**原因**：单个反编译器的输出会因「扫描窗口边界」而误读。
+B148 的 case 0 判错，就是因为脚本用 `F[i:i+40]` 固定窗口，
+窗口越过 case 边界抓到了相邻分支的构造函数。
+**换一个反编译器（不同的分派识别算法）能立刻暴露这类错误。**
