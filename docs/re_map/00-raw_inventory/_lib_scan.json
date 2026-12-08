@@ -1,0 +1,76 @@
+{
+ "IksBase": {
+  "module": "IksBase",
+  "procs": 451,
+  "d3dx": {
+   "found": false
+  },
+  "stl_candidates": [
+   "0x6202D678"
+  ]
+ },
+ "IksApp": {
+  "module": "IksApp",
+  "procs": 218,
+  "d3dx": {
+   "found": false
+  },
+  "stl_candidates": [
+   "0x620FB790"
+  ]
+ },
+ "IksSnd": {
+  "module": "IksSnd",
+  "procs": 185,
+  "d3dx": {
+   "found": false
+  },
+  "stl_candidates": [
+   "0x620584C8"
+  ]
+ },
+ "Iks2DGrp": {
+  "module": "Iks2DGrp",
+  "procs": 2241,
+  "d3dx": {
+   "found": true,
+   "dispatcher": "sub_620E426A",
+   "slots57": true,
+   "rep_movsd": true,
+   "tables": [
+    "off_6211E9C0",
+    "off_6211EAA8"
+   ]
+  },
+  "stl_candidates": [
+   "0x6211B938"
+  ]
+ },
+ "Iks3DGrp": {
+  "module": "Iks3DGrp",
+  "procs": 1495,
+  "d3dx": {
+   "found": true,
+   "dispatcher": "sub_1003B9F0",
+   "slots57": true,
+   "rep_movsd": true,
+   "tables": [
+    "off_10075890",
+    "off_10075978"
+   ]
+  },
+  "stl_candidates": [
+   "0x10071438"
+  ]
+ },
+ "GA_chs_window": {
+  "module": "GA_chs_window",
+  "procs": 0,
+  "d3dx": {
+   "found": false
+  },
+  "stl_candidates": [
+   "0x004E3B50"
+  ]
+ }
+}

@@ -1,0 +1,874 @@
+[
+  {
+    "ea": "0x620CEAF0",
+    "ea_int": 1645013744,
+    "size": 13,
+    "old_name": "sub_620CEAF0",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "薄封装；调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CEAF0，13 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CEAF0",
+      "0x620CEAFD"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CEB0D",
+    "ea_int": 1645013773,
+    "size": 42,
+    "old_name": "sub_620CEB0D",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CEB0D，42 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CEB0D",
+      "0x620CEB37"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CEB48",
+    "ea_int": 1645013832,
+    "size": 174,
+    "old_name": "sub_620CEB48",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CEB48，174 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  },
+  {
+    "ea": "0x620CEBFD",
+    "ea_int": 1645014013,
+    "size": 42,
+    "old_name": "sub_620CEBFD",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CEBFD，42 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CEBFD",
+      "0x620CEC27"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CEC2D",
+    "ea_int": 1645014061,
+    "size": 209,
+    "old_name": "sub_620CEC2D",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CEC2D，209 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  },
+  {
+    "ea": "0x620CED05",
+    "ea_int": 1645014277,
+    "size": 47,
+    "old_name": "sub_620CED05",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CED05，47 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CED05",
+      "0x620CED34"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CED3A",
+    "ea_int": 1645014330,
+    "size": 93,
+    "old_name": "sub_620CED3A",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CED3A，93 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  },
+  {
+    "ea": "0x620CED9D",
+    "ea_int": 1645014429,
+    "size": 13,
+    "old_name": "sub_620CED9D",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "薄封装；调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CED9D，13 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CED9D",
+      "0x620CEDAA"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CEDB0",
+    "ea_int": 1645014448,
+    "size": 139,
+    "old_name": "sub_620CEDB0",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CEDB0，139 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  },
+  {
+    "ea": "0x620CEE3B",
+    "ea_int": 1645014587,
+    "size": 13,
+    "old_name": "sub_620CEE3B",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "薄封装；调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CEE3B，13 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CEE3B",
+      "0x620CEE48"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CEE54",
+    "ea_int": 1645014612,
+    "size": 13,
+    "old_name": "sub_620CEE54",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "薄封装；调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CEE54，13 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CEE54",
+      "0x620CEE73"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CEE79",
+    "ea_int": 1645014649,
+    "size": 102,
+    "old_name": "sub_620CEE79",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CEE79，102 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  },
+  {
+    "ea": "0x620CEEDF",
+    "ea_int": 1645014751,
+    "size": 17,
+    "old_name": "sub_620CEEDF",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "薄封装；调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CEEDF，17 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CEEDF",
+      "0x620CEF07"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CEF2A",
+    "ea_int": 1645014826,
+    "size": 17,
+    "old_name": "sub_620CEF2A",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "薄封装；调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CEF2A，17 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CEF2A",
+      "0x620CEF3B"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CEF41",
+    "ea_int": 1645014849,
+    "size": 13,
+    "old_name": "sub_620CEF41",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "薄封装；调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CEF41，13 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CEF41",
+      "0x620CEF4E"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CEF54",
+    "ea_int": 1645014868,
+    "size": 240,
+    "old_name": "sub_620CEF54",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CEF54，240 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  },
+  {
+    "ea": "0x620CF06C",
+    "ea_int": 1645015148,
+    "size": 13,
+    "old_name": "sub_620CF06C",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "薄封装；调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF06C，13 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CF06C",
+      "0x620CF079"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CF07F",
+    "ea_int": 1645015167,
+    "size": 42,
+    "old_name": "sub_620CF07F",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF07F，42 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CF07F",
+      "0x620CF0A9"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CF0AF",
+    "ea_int": 1645015215,
+    "size": 32,
+    "old_name": "sub_620CF0AF",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF0AF，32 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  },
+  {
+    "ea": "0x620CF0CF",
+    "ea_int": 1645015247,
+    "size": 209,
+    "old_name": "sub_620CF0CF",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF0CF，209 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  },
+  {
+    "ea": "0x620CF1A0",
+    "ea_int": 1645015456,
+    "size": 42,
+    "old_name": "sub_620CF1A0",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF1A0，42 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CF1A0",
+      "0x620CF1CA"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CF1D0",
+    "ea_int": 1645015504,
+    "size": 243,
+    "old_name": "sub_620CF1D0",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF1D0，243 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  },
+  {
+    "ea": "0x620CF2C3",
+    "ea_int": 1645015747,
+    "size": 47,
+    "old_name": "sub_620CF2C3",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF2C3，47 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CF2C3",
+      "0x620CF2F2"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CF2F8",
+    "ea_int": 1645015800,
+    "size": 119,
+    "old_name": "sub_620CF2F8",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF2F8，119 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  },
+  {
+    "ea": "0x620CF39C",
+    "ea_int": 1645015964,
+    "size": 13,
+    "old_name": "sub_620CF39C",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "薄封装；调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF39C，13 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CF39C",
+      "0x620CF3A9"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CF3AF",
+    "ea_int": 1645015983,
+    "size": 159,
+    "old_name": "sub_620CF3AF",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF3AF，159 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  },
+  {
+    "ea": "0x620CF44E",
+    "ea_int": 1645016142,
+    "size": 13,
+    "old_name": "sub_620CF44E",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "薄封装；调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF44E，13 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CF44E",
+      "0x620CF45B"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CF461",
+    "ea_int": 1645016161,
+    "size": 202,
+    "old_name": "sub_620CF461",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF461，202 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  },
+  {
+    "ea": "0x620CF52B",
+    "ea_int": 1645016363,
+    "size": 13,
+    "old_name": "sub_620CF52B",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "薄封装；调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF52B，13 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CF52B",
+      "0x620CF538"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CF53E",
+    "ea_int": 1645016382,
+    "size": 566,
+    "old_name": "sub_620CF53E",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF53E，566 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  },
+  {
+    "ea": "0x620CF774",
+    "ea_int": 1645016948,
+    "size": 13,
+    "old_name": "sub_620CF774",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "薄封装；调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF774，13 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CF774",
+      "0x620CF781"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CF787",
+    "ea_int": 1645016967,
+    "size": 109,
+    "old_name": "sub_620CF787",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF787，109 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  },
+  {
+    "ea": "0x620CF7F4",
+    "ea_int": 1645017076,
+    "size": 13,
+    "old_name": "sub_620CF7F4",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "薄封装；调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF7F4，13 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CF7F4",
+      "0x620CF801"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CF807",
+    "ea_int": 1645017095,
+    "size": 566,
+    "old_name": "sub_620CF807",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CF807，566 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  },
+  {
+    "ea": "0x620CFA3D",
+    "ea_int": 1645017661,
+    "size": 13,
+    "old_name": "sub_620CFA3D",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "薄封装；调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CFA3D，13 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CFA3D",
+      "0x620CFA4A"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CFA50",
+    "ea_int": 1645017680,
+    "size": 909,
+    "old_name": "sub_620CFA50",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "大型函数；调用 1 个内部函数；无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CFA50，909 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": [
+      "0x62106203"
+    ]
+  },
+  {
+    "ea": "0x620CFEDA",
+    "ea_int": 1645018842,
+    "size": 46,
+    "old_name": "sub_620CFEDA",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CFEDA，46 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CFEDA",
+      "0x620CFF08"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CFF0E",
+    "ea_int": 1645018894,
+    "size": 92,
+    "old_name": "sub_620CFF0E",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CFF0E，92 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  },
+  {
+    "ea": "0x620CFF6A",
+    "ea_int": 1645018986,
+    "size": 46,
+    "old_name": "sub_620CFF6A",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "调用 1 个内部函数；被 2 处调用",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CFF6A，46 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [
+      "0x620CFF6A",
+      "0x620CFFB8"
+    ],
+    "callees": [
+      "0x620E426A"
+    ]
+  },
+  {
+    "ea": "0x620CFF98",
+    "ea_int": 1645019032,
+    "size": 32,
+    "old_name": "sub_620CFF98",
+    "kind": "business",
+    "subsystem": "",
+    "func_domain": "render2d",
+    "summary": "无内部调用者（入口/回调/导出）",
+    "confidence": "opaque",
+    "evidence": [
+      "地址 0x620CFF98，32 字节"
+    ],
+    "vtable": [],
+    "apis": [],
+    "string_refs": [],
+    "callers": [],
+    "callees": []
+  }
+]

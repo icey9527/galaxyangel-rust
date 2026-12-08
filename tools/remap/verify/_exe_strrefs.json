@@ -1,0 +1,538 @@
+{
+"0x401140": [
+"%s%s%s"
+],
+"0x401440": [
+"%s%s%s"
+],
+"0x401cd0": [
+"9F8t/j"
+],
+"0x402db0": [
+"%s%s%s",
+"9\\$tu%"
+],
+"0x403050": [
+"ProjectGA - "
+],
+"0x406230": [
+"DirectSound",
+"DirectX",
+"Galaxy Angel - ",
+"ImmDisableIME",
+"imm32.dll"
+],
+"0x40ed80": [
+"%s%s%s"
+],
+"0x40fc60": [
+"Kt1Kt Kt"
+],
+"0x40ff90": [
+"%d_%d_%04d",
+"CHAR%02d",
+"OFF_%02d",
+"ON_%02d",
+"P_%02d",
+"SPEAKER"
+],
+"0x410660": [
+"%s%stbi_%02d.tbl",
+"ADV_SYS",
+"SPEAKER"
+],
+"0x410ca0": [
+"BLOCK%d"
+],
+"0x411480": [
+"%s%s%s"
+],
+"0x4115f0": [
+"BLOCK%d",
+"COM_%d",
+"SPEAKER"
+],
+"0x411970": [
+"%s%s%s"
+],
+"0x411bb0": [
+"%s%s%s"
+],
+"0x411e80": [
+"%s%s%s",
+"BLOCK%d"
+],
+"0x416760": [
+"BIGBOSS",
+"EF_COTBL",
+"ENDCHKIV",
+"FILES_16",
+"FILES_32",
+"LOAD_16",
+"LOAD_32",
+"PATH16",
+"PATH32",
+"SE_COTBL",
+"SE_TBL",
+"SPAPARAM",
+"mp%1d%1d_%1d_%1d.tbl"
+],
+"0x419ae0": [
+"{%03d,%03d}"
+],
+"0x41a2d0": [
+"dciman32.dll",
+"ddraw.dll"
+],
+"0x41c250": [
+"ADV_SND",
+"ADV_SYS",
+"FILENAME",
+"ID_%04d",
+"SCE_ID",
+"SCE_OFFSET",
+"SPEAKER"
+],
+"0x41c920": [
+"%s%s%s",
+"ADV_BGM",
+"ADV_SE",
+"ADV_SND",
+"ADV_SYS",
+"SCE_OFFSET",
+"SPEAKER"
+],
+"0x41d860": [
+"%s%s%s",
+"ADV_BGM"
+],
+"0x41d960": [
+"%s%s%s",
+"ADV_SE"
+],
+"0x41def0": [
+"DrawCalc "
+],
+"0x41e490": [
+"JudgeWordsCalcSet "
+],
+"0x41f650": [
+"\\c(%d)"
+],
+"0x41f740": [
+"%s%s%s",
+"ADV_BGM"
+],
+"0x41fbe0": [
+"%s%s%s.wav"
+],
+"0x41fd10": [
+"%s%s%s",
+"ADV_SE"
+],
+"0x4200f0": [
+":%s%02d"
+],
+"0x422700": [
+"%s%s%s"
+],
+"0x423550": [
+"Isl_Draw::OnUpdateFrame() - "
+],
+"0x424070": [
+"%s%s%s"
+],
+"0x424f40": [
+"\\c(0)%s"
+],
+"0x425370": [
+"\\c(0)  "
+],
+"0x425470": [
+"%s%s%s"
+],
+"0x426080": [
+"%s%s%s"
+],
+"0x4266f0": [
+"%s%s%s"
+],
+"0x426e40": [
+"%s%s%s"
+],
+"0x427b70": [
+"%s%s%s"
+],
+"0x4289b0": [
+"\\c(4)%s\\c(0)"
+],
+"0x428b80": [
+"%s%s%s"
+],
+"0x429f20": [
+"%s%s%s"
+],
+"0x42b0f0": [
+"9\\$4ub"
+],
+"0x42b310": [
+"SCENARIO"
+],
+"0x42b3a0": [
+"%s%s%s"
+],
+"0x43fe60": [
+"BossMarker",
+"Console",
+"Cursor",
+"MachineInfo",
+"MapInfo",
+"Message",
+"SLGTexture",
+"ShortCut",
+"TimeFont",
+"Tutorials",
+"UnitStatus"
+],
+"0x440fa0": [
+"%1d,%1d",
+"%d,%d,%d",
+"PARAMS"
+],
+"0x4444c0": [
+"%d,%d,%d"
+],
+"0x445810": [
+"%s%02d"
+],
+"0x445e20": [
+"%d,%d,%d"
+],
+"0x447710": [
+"AW_UNIT",
+"EF_UNIT",
+"LF_UNIT",
+"MF_UNIT",
+"MO_UNIT"
+],
+"0x448990": [
+"%1d,%1d",
+"%d,%d,%d"
+],
+"0x44b2b0": [
+"MESSAGE%01x%02x"
+],
+"0x44bdd0": [
+"%1d,%1d,%1d,%1d,%1d,%1d,%1d,%1d",
+"%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f"
+],
+"0x44d100": [
+"%d,%d,%d,%d"
+],
+"0x44d370": [
+"SE_Symbol2Number"
+],
+"0x44d3c0": [
+"EFFECT_Symbol2Number"
+],
+"0x450690": [
+"   %d;",
+"   %d;%d,%d,%d;,",
+"   %f;%f;%f;,",
+"  Mesh ",
+"  Mesh %s {"
+],
+"0x450a30": [
+"   %d;",
+"   %d;%d,%d,%d,%d;,",
+"   %f;%f;%f;,",
+"   MeshNormals {",
+"  Mesh ",
+"  Mesh %s {"
+],
+"0x45d9b0": [
+"%d,%d,%d",
+"DEMO_ARRIVAL",
+"DEMO_DESTROY",
+"DEMO_DESTROY_NUM",
+"DEMO_GENOCIDE",
+"DEMO_LOSE",
+"DEMO_PASSTIME",
+"DEMO_START",
+"DEMO_TIMEOVER",
+"DemoFaceSet"
+],
+"0x465be0": [
+"9l$ up"
+],
+"0x466e60": [
+"333333"
+],
+"0x47c9e0": [
+"9|$htw9"
+],
+"0x481ce0": [
+"9k8t,V"
+],
+"0x4919a0": [
+"%s%s%s"
+],
+"0x49438c": [
+"string too long"
+],
+"0x4945b8": [
+"invalid string position"
+],
+"0x495ffc": [
+"Unknown exception"
+],
+"0x496e89": [
+"__GLOBAL_HEAP_SELECTED",
+"__MSVCRT_HEAP_SELECT"
+],
+"0x4984e4": [
+"KERNEL32"
+],
+"0x49c231": [
+"_^][YY"
+],
+"0x49c558": [
+"<program name unknown>",
+"Microsoft Visual C++ Runtime Library",
+"Runtime Error!"
+],
+"0x49f204": [
+"GetActiveWindow",
+"GetLastActivePopup",
+"MessageBoxA",
+"user32.dll"
+],
+"0x49f728": [
+"1#QNAN",
+"1#SNAN"
+],
+"0x4a13e0": [
+"!!!!!!!",
+"EXCEPTION_STACK_OVERFLOW occurred"
+],
+"0x4a1510": [
+" - app : ",
+"%04X:%08X",
+"%s()+%04d byte(s)",
+"%s, line %04d",
+"%s, line %04d+%04d byte(s)",
+"<UNKNOWN>",
+"NTDLL.DLL"
+],
+"0x4a1950": [
+" (0x%08X 0x%08X 0x%08X 0x%08X)",
+"%04X:%08X",
+"%s()+%04d byte(s)",
+"%s, line %04d",
+"%s, line %04d+%04d byte(s)"
+],
+"0x4a1cf0": [
+"EAX=%08X  EBX=%08X  ECX=%08X  EDX=%08X  ESI=%08X"
+],
+"0x4a1da0": [
+"EXCEPTION_ACCESS_VIOLATION",
+"EXCEPTION_ARRAY_BOUNDS_EXCEEDED",
+"EXCEPTION_BREAKPOINT",
+"EXCEPTION_DATATYPE_MISALIGNMENT",
+"EXCEPTION_FLT_DENORMAL_OPERAND",
+"EXCEPTION_FLT_DIVIDE_BY_ZERO",
+"EXCEPTION_FLT_INEXACT_RESULT",
+"EXCEPTION_FLT_INVALID_OPERATION",
+"EXCEPTION_FLT_OVERFLOW",
+"EXCEPTION_FLT_STACK_CHECK",
+"EXCEPTION_FLT_UNDERFLOW",
+"EXCEPTION_GUARD_PAGE",
+"EXCEPTION_ILLEGAL_INSTRUCTION",
+"EXCEPTION_INT_DIVIDE_BY_ZERO",
+"EXCEPTION_INT_OVERFLOW",
+"EXCEPTION_INVALID_DISPOSITION",
+"EXCEPTION_INVALID_HANDLE",
+"EXCEPTION_IN_PAGE_ERROR",
+"EXCEPTION_NONCONTINUABLE_EXCEPTION",
+"EXCEPTION_PRIV_INSTRUCTION",
+"EXCEPTION_SINGLE_STEP",
+"EXCEPTION_STACK_OVERFLOW"
+],
+"0x4a2400": [
+"EnumProcessModules",
+"GetModuleBaseNameA",
+"GetModuleFileNameExA",
+"PSAPI.DLL"
+],
+"0x4a2700": [
+"CreateToolhelp32Snapshot",
+"KERNEL32.DLL",
+"Module32First",
+"Module32Next",
+"Process32First",
+"Process32Next",
+"Thread32First",
+"Thread32Next"
+],
+"0x4a73b3": [
+"DisableMMX"
+],
+"0x4a7484": [
+"GenuineIntel"
+],
+"0x4a75dd": [
+"DisableD3DXPSGP"
+],
+"0x4a76ba": [
+"DebugSetMute",
+"d3d8.dll",
+"d3d8d.dll"
+],
+"0x4a88cd": [
+"read error"
+],
+"0x4a891c": [
+"- L16t"
+],
+"0x4b2a80": [
+"AuthenticAMD",
+"UnknownVendr"
+],
+"0x4b5021": [
+"0123456789ABCDEF1.0.5"
+],
+"0x4b513f": [
+"Incompatible libpng version in application and library",
+"Unknown zlib error",
+"zlib memory error",
+"zlib version error"
+],
+"0x4b5242": [
+"Missing IHDR before IDAT",
+"Missing PLTE before IDAT",
+"Not a PNG file",
+"PNG file corrupted by ASCII conversion"
+],
+"0x4b53d5": [
+"Decompression error",
+"Extra compressed data",
+"Invalid attempt to read row data",
+"Not enough image data"
+],
+"0x4b5a07": [
+"Width too large for libpng to process image data."
+],
+"0x4b70f7": [
+"NULL row buffer"
+],
+"0x4b72ca": [
+"Width too large to process image data; rowbytes will overflow."
+],
+"0x4b7452": [
+"It's an error to set both read_data_fn and write_data_fn in the ",
+"same structure.  Resetting write_data_fn to NULL."
+],
+"0x4c2f2e": [
+"8^Au>8_"
+],
+"0x4c30db": [
+"8^Jt=9^tu88^Pt"
+],
+"0x4c33d2": [
+"incorrect data check",
+"incorrect header check",
+"invalid window size",
+"need dictionary",
+"unknown compression method"
+],
+"0x4c3788": [
+"Out of Memory"
+],
+"0x4c38c6": [
+"invalid chunk type"
+],
+"0x4c3e07": [
+"Ignoring bad adaptive filter type"
+],
+"0x4c411e": [
+"CRC error"
+],
+"0x4c41aa": [
+"Invalid IHDR chunk",
+"Invalid bit depth in IHDR",
+"Invalid color type in IHDR",
+"Invalid color type/bit depth combination in IHDR",
+"Invalid image size in IHDR",
+"Out of place IHDR",
+"Unknown compression method in IHDR",
+"Unknown filter method in IHDR",
+"Unknown interlace method in IHDR"
+],
+"0x4c43a0": [
+"Duplicate PLTE chunk",
+"Invalid PLTE after IDAT",
+"Invalid palette chunk",
+"Missing IHDR before PLTE",
+"Truncating incorrect tRNS chunk length"
+],
+"0x4c44ca": [
+"Incorrect IEND chunk length",
+"No image in file"
+],
+"0x4c4514": [
+"Ignoring incorrect gAMA value when sRGB is also present",
+"Incorrect gAMA chunk length",
+"Invalid gAMA after IDAT",
+"Missing IHDR before gAMA",
+"Out of place gAMA chunk"
+],
+"0x4c461f": [
+"Duplicate sRGB chunk",
+"Ignoring incorrect gAMA value when sRGB is also present",
+"Incorrect sRGB chunk length",
+"Invalid sRGB after IDAT",
+"Missing IHDR before sRGB",
+"Out of place sRGB chunk"
+],
+"0x4c470e": [
+"Duplicate tRNS chunk",
+"Incorrect tRNS chunk length",
+"Invalid tRNS after IDAT",
+"Missing IHDR before tRNS",
+"Missing PLTE before tRNS",
+"Zero length tRNS chunk",
+"tRNS chunk not allowed with alpha channel"
+],
+"0x4c48c5": [
+"unknown critical chunk"
+],
+"0x4c490f": [
+"Decompression Error",
+"Extra compressed data",
+"Extra compression data",
+"Not enough image data"
+],
+"0x4cb6df": [
+"invalid bit length repeat",
+"invalid block type",
+"invalid stored block lengths",
+"too many length or distance symbols"
+],
+"0x4cc994": [
+"invalid literal/length code"
+],
+"0x4cd28e": [
+"incomplete dynamic bit lengths tree",
+"oversubscribed dynamic bit lengths tree"
+],
+"0x4cd30d": [
+"empty distance tree with lengths",
+"incomplete distance tree",
+"incomplete literal/length tree",
+"oversubscribed distance tree",
+"oversubscribed literal/length tree"
+],
+"0x4cf19c": [
+"invalid literal/length code"
+]
+}

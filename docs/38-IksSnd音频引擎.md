@@ -15,8 +15,11 @@
 >    由 MSACM32 把 IMA ADPCM 立体声解码下来后交给 DS。
 > 3. **BGM 循环 = 简单从头重播**。wav 里**没有** `smpl` 循环块，
 >    `IksSnd` 也不解析任何 loop 点。循环点在**调用方**（exe）用 `PlayWave` 的 flag 位 `1` 表达。
-> 4. **淡入淡出有**，而且不止一种：`SetFadeOut` 是**线性**音量斜坡，
->    另外 `PlayWave` 的 flag `4` 是一个**正弦包络淡入**。
+> 4. **淡入淡出有，而且不止一种**：`SetFadeOut` 和 `PlayWave` 的 flag `4` 都走**同一条
+>    `sub_62042A00` → `sub_62042CC0` 正弦包络路径** —— 不是线性斜坡。
+>    （本文件早期版本把 `SetFadeOut` 记为「线性」，`docs/re_map/02-batches/out/BUG6.md`
+>    用机器码纠正：`sub_62042CC0` 内是 `sin((t-startT)*omega)`，`omega = π*500/duration`，
+>    相位终值恒为 `π/2`，即**四分之一正弦 ease-in**。）
 > 5. **`CMusic` 是纯 `CDS` 转发壳，exe 完全不用它**（17 个导入里只有 1 个 `CMusic` 符号，
 >    是析构函数；`CMusic::PlayWave` 调用者为 0）。
 
@@ -195,7 +198,7 @@ v28[0] = *v11;
 | `OpenWave(path,flag)` | `sub_62043BE0` → `sub_620419E0` | 开文件、解析 RIFF、acm 解码器就绪、建 buffer |
 | `PlayWave(h,flags,ms)` | `sub_62043F20` → `sub_620425C0` | 见 §5.3 |
 | `PauseWave(h)` | `sub_62043FE0` → `sub_62042890` | |
-| `StopWave(h)` | `sub_620440A0` | 若在播 → `sub_62042A00(h, -4700, 100)` 线性淡出 |
+| `StopWave(h)` | `sub_620440A0` | 若在播 → `sub_62042A00(h, -4700, 100)` **正弦包络**淡出 100ms |
 | `CloseWave(h)` | `sub_620441D0` | 停止 + 从句柄表摘除 + 释放 buffer |
 | `IsPlaying(h)` | `sub_620443A0` → `sub_62042870` | 读 `IDirectSoundBuffer::GetStatus` |
 | `IsInEffect(h)` | 同 `IsPlaying` | **两个导出同一个实现** |
@@ -944,10 +947,10 @@ int __thiscall sub_620425C0(int this, char a2, unsigned int a3)   // a2=flags, a
 
 **两套独立机制：**
 
-#### (A) `SetFadeOut()` / `StopWave()` —— 线性音量斜坡
+#### (A) `SetFadeOut()` / `StopWave()` —— **正弦包络**斜坡（早期误记为「线性」）
 
 ```c
-// sub_62042A00（0x62042A00）—— 线性斜坡设置
+// sub_62042A00（0x62042A00）—— 正弦包络斜坡设置
 int __thiscall sub_62042A00(float *this, int a2, unsigned int a3)
 {
   if ( (*(_BYTE *)this & 1) == 0 ) return -234881030;
@@ -1006,10 +1009,16 @@ int __thiscall sub_62042CC0(float *this, float a2)      // a2 = 当前毫秒
 }
 ```
 
-> **注意：注释写"线性"是不准确的，实际是 `sin()` 半周期包络。**
-> `sin(t · π·500/duration)` 在 `t=duration` 时 `sin(π/2·... )` —— 严格说是
-> `sin(t/duration · π/2)` 的变形，**听感上比线性更"软"**（先快后慢）。
-> 工程上可以直接当「平滑曲线」处理。
+> **注意：注释写"线性"是不准确的，实际是 `sin()` 包络。**
+>
+> 精确形式：`k(t) = sin(omega · (t - startT))`，其中 `omega = π · 500 / duration_ms`，
+> `t` 的单位是**秒**。因为 `(t - startT)` 的最大值 = `duration_ms · 0.001`，所以
+> 相位最大值 = `(π·500/duration) · duration · 0.001 = π/2`。
+>
+> **即相位从 0 走到 π/2，是四分之一正弦（ease-in），不是半周期。**
+> 这个 `π/2` 终值与时长**无关**，是原版曲线设计的数学不变量。
+>
+> 证明脚本：`tools/remap/verify/_volume_math.py`
 
 **调用点**：
 
