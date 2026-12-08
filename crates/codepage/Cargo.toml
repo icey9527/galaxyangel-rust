@@ -1,0 +1,9 @@
+[package]
+name = "codepage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "统一编码边界层：GBK (936) 与 CP932 / Shift-JIS (932) 运行期切换与码表解码"
+
+[dependencies]

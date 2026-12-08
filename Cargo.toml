@@ -16,6 +16,7 @@ rust-version = "1.75"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+codepage = { path = "crates/codepage" }
 asset-source = { path = "crates/asset-source" }
 nametable = { path = "crates/nametable" }
 fmt-hub = { path = "crates/fmt-hub" }
