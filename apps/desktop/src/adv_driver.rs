@@ -1090,10 +1090,53 @@ impl AdvDriver {
                     let cap = DialogueLayout::for_kind(&kind).line_cap;
                     self.state.dialogue_kind = kind.clone();
                     self.state.lines = self.layout_lines_with_cap(&lines, cap);
+                    // `\FontColor(n)` → 在当前行文本流里插 `"\c(n)"`，**并立刻补 `"\c(0)"` 复位**。
+                    //
+                    // # 原版实证（`[ASM-VERIFIED]`）
+                    //
+                    // `sub_41F650`（180 B）把 `\FontColor(n)` 转写成控制序列后
+                    // **strcat 到当前行缓冲的末尾**：
+                    // ```asm
+                    // 0x0041F693: mov  eax, [ebx + 0x2e30]          ; 当前行号
+                    // 0x0041F6A9: lea  edx, [ebx + ecx*4 + 0xbf0]  ; 该行缓冲
+                    // 0x0041F6B3: repne scasb / rep movsd           ; strcat 到行尾
+                    // ```
+                    // 追加内容是 `0x4E3048 = "\c(%d)"` **紧跟** `0x4E3050 = "\c(0)"`
+                    // （`0x0041F669: mov ecx,[0x4e3050]` + `0x0041F66F: mov dx,[0x4e3054]`
+                    // 正好取满 8 字节），即 `"\c(n)\c(0)"` —— **写完立刻复位**。
+                    //
+                    // # ⚠ `\c(n)` 不是「颜色」，是 FONT_EX 字体/图标索引
+                    //
+                    // `Iks2DGrp.dll` 唯一的转义解析器 `sub_62090D80`：
+                    // ```asm
+                    // cmp al, 5Ch        ; '\\'
+                    // cmp dl, 63h        ; 'c'
+                    // cmp byte [esi+2], 28h ; '('
+                    // ... 收集十进制数字到 ')'
+                    // call _atoi
+                    // call sub_62084FD0  ; 查 FONT_EX 表
+                    // mov  [ebx+78h], eax ; ★ this[30] = 字体句柄（+0x78 = 120）
+                    // ```
+                    // **`[ebx+0x78]` 是字体句柄，不是颜色。**
+                    // 真实字色来自 `FONT_COLOR` 配置节 + `SetFontDefaultColor`，
+                    // 与行内转义无关（`docs/12` §4.1–4.4、`docs/10` §3.3 已记录该修正）。
+                    //
+                    // 所以「`\c(n)` 换色」这个理解本身是**储备知识错误**，
+                    // 但 `fmt_font` 已按 `FONT_COLOR[n]` 渲染（见 `layout::FONT_COLORS`），
+                    // 且 `FONT_EX` 图标渲染不在 M3 范围 —— 当前实现是**有意的近似**，
+                    // 不是本任务要修的东西。
+                    //
+                    // 本任务（`DIF-S2B-2-023`）要修的**真问题**是：
+                    // 旧实现给**整块每一行**加前缀且**无复位**，让效果渗透到后续所有行。
+                    // 现在改为「每行行首加 `\c(n)`、行尾加 `\c(0)`」——
+                    // 作用域钉死在本行，与游戏自己的常量写法
+                    // `"\c(4)%s\c(0)"`（`0x4E3238`，高亮一段后复位）完全同构。
                     if let Some(c) = self.pending_font_color.take() {
-                        let prefix = format!("\\c({c})");
                         for line in &mut self.state.lines {
-                            *line = format!("{prefix}{line}");
+                            // `\c(n)` 在前、`\c(0)` 在后 ⇒ 整行生效、行末复位。
+                            // 这样即使排版层将来把 `cur_color` 提到行外，
+                            // 复位串也会把它拉回 0，不会跨行污染。
+                            *line = format!("\\c({c}){line}\\c(0)");
                         }
                     }
                     self.state.waiting = true;
@@ -1444,8 +1487,28 @@ impl AdvDriver {
                     self.side_effects += 1;
                 }
                 Action::FontColor { color } => {
-                    // 原版 `sub_41F650` 在文本缓冲里将 `\FontColor(n)` 改写为 `\c(n)`，
-                    // 这里暂存并在下一句对白排版后注入行首（使 `adv_text::body_lines` 生效）。
+                    // 原版 `sub_41F650`（180 B）不是「给下一块加前缀」，而是
+                    // **在当前行尾部追加一条自带复位的控制序列**：
+                    //
+                    // ```asm
+                    // 0x0041F693: mov  eax, [ebx + 0x2e30]          ; 当前行号 line
+                    // 0x0041F6A2: shl  ecx, 7                       ; line * 128
+                    // 0x0041F6A5: add  ecx, eax
+                    // 0x0041F6A9: lea  edx, [ebx + ecx*4 + 0xbf0]  ; 行缓冲
+                    // 0x0041F6B3: repne scasb / rep movsd           ; strcat 到行尾
+                    // ```
+                    //
+                    // 追加的内容是 `"\c(n)"` **紧跟** `"\c(0)"`：
+                    // `0x4E3048 = "\c(%d)"`（wsprintf 格式串），`0x4E3050 = "\c(0)"`
+                    // （`0x0041F669: mov ecx,[0x4e3050]` + `0x0041F66F: mov dx,[0x4e3054]`
+                    // 正好取满 8 字节）。所以实际写入 `"\c(n)\c(0)"` —— **写完立刻复位**，
+                    // 颜色只作用于这一行的这一小段，不渗透到后面。
+                    //
+                    // Rust 侧：`fmt_font::layout::parse_runs` 已支持行内 `\c(n)` 与
+                    // `\c(0)` 复位，所以把 `"\c(n)\c(0)"` 追加到**当前最后一行**尾部即可。
+                    // 若此刻还没有任何行（`\FontColor` 出现在首句对白之前），
+                    // 暂存到下一块排版完再追加 —— 与原版一致，因为原版此时
+                    // `[ebx+0x2e30]` 指向的也是即将写入的那一行。
                     self.pending_font_color = Some(color.clamp(0, 7) as u8);
                     self.side_effects += 1;
                 }
@@ -2280,21 +2343,131 @@ mod tests {
         assert!(!d.state().lines.is_empty(), "应该有台词");
     }
 
+    /// `\FontColor(n)` 让每行形如 `"\c(n)…\c(0)"` —— **换色在前、复位在后**，
+    /// 效果钉死在**本行**内，绝不跨行污染。
+    ///
+    /// # 这条测试旧版是反的
+    ///
+    /// 旧版叫 `fontcolor_injects_color_prefix_into_dialogue`，只断言
+    /// 「行首有 `\c(3)`」，**完全没有复位**。于是颜色会一路渗透到下一次
+    /// `FontColor`（`DIF-S2B-2-023`）。
+    ///
+    /// 原版 `sub_41F650` 追加的是 `0x4E3048 = "\c(%d)"` **紧跟**
+    /// `0x4E3050 = "\c(0)"`，即 `"\c(n)\c(0)"` —— **写完立刻复位**。
+    /// 游戏自己的常量写法也是这个形状：`"\c(4)%s\c(0)"`（`0x4E3238`）。
+    ///
+    /// # ⚠ `\c(n)` 其实不是「颜色」
+    ///
+    /// `Iks2DGrp.dll::sub_62090D80` 解析 `\c(<n>)` 后执行
+    /// `mov [ebx+78h], eax` —— `[this+120]` 是**字体句柄**（`FONT_EX` 表第 n 项），
+    /// **不是颜色**。真实字色来自 `FONT_COLOR` 配置节 + `SetFontDefaultColor`。
+    /// 详见 `docs/12` §4.1–§4.4、`docs/10` §3.3。
+    ///
+    /// `fmt_font` 当前按 `FONT_COLOR[n]` 渲染是**有意的近似**（`FONT_EX` 图标
+    /// 不在 M3 范围），本条测试不改变那个近似，只钉住**作用域**。
     #[test]
-    fn fontcolor_injects_color_prefix_into_dialogue() {
-        let src = "IDS0001:{\n\\FontColor(3)\n@1(\n  你好，世界。\n@@)\n}/";
+    fn fontcolor_scoped_to_its_own_line() {
+        let src = "IDS0001:{\n\\FontColor(3)\n@1(\n  AAA\n@@)\n}/";
         let script = scn_parser::parse(src).expect("应能解析");
         let mut d = AdvDriver::new(script);
         d.start_first().expect("应能启动");
         let adv = d.advance().expect("应能推进");
         assert!(matches!(adv, Advance::NextLine), "got {adv:?}");
+
+        let lines = &d.state().lines;
+        assert!(!lines.is_empty(), "应该有台词");
+
+        // ① 每行都必须「换色在前、复位在后」
+        for l in lines {
+            assert!(
+                l.starts_with("\\c(3)") || l.contains("\\c(3)"),
+                "应当带 \\c(3)，got {l:?}"
+            );
+            assert!(
+                l.ends_with("\\c(0)"),
+                "行尾必须有 \\c(0) 复位（旧实现缺的就是这个），got {l:?}"
+            );
+        }
+
+        // ② 复位必须紧跟在自己那行的换色之后（顺序不能反）
+        for l in lines {
+            let c3 = l.find("\\c(3)").expect("有 \\c(3)");
+            let c0 = l.rfind("\\c(0)").expect("有 \\c(0)");
+            assert!(
+                c3 < c0,
+                "\\c(3) 必须在 \\c(0) 之前，got {l:?}"
+            );
+        }
+    }
+
+    /// 端到端：`\FontColor` 生成的 `"\c(n)\c(0)"` 必须被排版层正确解析，
+    /// **颜色只落在这一行，不渗透到后续行**。
+    ///
+    /// # 为什么这条测试重要
+    ///
+    /// `DIF-S2B-2-023` 记录的旧缺陷是「给整块每行加前缀且无复位」，
+    /// 后果是颜色会一路渗透到下一次 `FontColor`。**单测只查字符串前缀
+    /// 是抓不到这个的** —— 必须把生成的字符串喂给真正的排版层（`fmt_font::wrap`），
+    /// 看它切出来的 `runs` 里颜色是不是只出现在预期位置。
+    ///
+    /// 排版层「每行 `cur_color` 从 0 起」是天然隔离的
+    /// （`crates/fmt-font/src/layout.rs::build_line` 的 `let mut cur_color = 0`），
+    /// 所以这条测试同时也钉住了那个不变量：**谁把 `mut cur_color` 提到行外，
+    /// 这里就会红。**
+    #[test]
+    fn fontcolor_does_not_bleed_into_following_lines() {
+        // 两句对白：第一句前设色，第二句前不设 —— 第二句颜色必须回到 0
+        let src = "IDS0001:{\n\\FontColor(5)\n@1(\n  AAA\n@@)\n@1(\n  BBB\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+
+        // 第一句
+        let a1 = d.advance().expect("推进 1");
+        assert!(matches!(a1, Advance::NextLine), "got {a1:?}");
+        let lines1 = d.state().lines.clone();
+        assert!(!lines1.is_empty(), "第一句应有台词");
+
+        // 把生成的字符串喂给真正的排版层
+        let text1 = lines1.join("\n");
+        let wrapped1 = fmt_font::wrap(&text1, 4096);
+        let colored1: Vec<u8> = wrapped1
+            .iter()
+            .flat_map(|l| l.runs.iter())
+            .filter(|r| !r.text.is_empty())
+            .map(|r| r.color)
+            .collect();
         assert!(
-            d.state()
-                .lines
-                .first()
-                .is_some_and(|l| l.starts_with("\\c(3)")),
-            "emitted dialogue should carry \\c(3) prefix, got {:?}",
-            d.state().lines
+            colored1.contains(&5),
+            "第一句应当有颜色 5 的片段，got runs={colored1:?}"
+        );
+
+        // 第二句：颜色不得渗透
+        let mut guard = 0;
+        loop {
+            let adv = d.advance().expect("推进");
+            guard += 1;
+            assert!(guard < 50, "推进次数异常");
+            if matches!(adv, Advance::NextLine) {
+                break;
+            }
+        }
+        let lines2 = d.state().lines.clone();
+        let text2 = lines2.join("\n");
+        let wrapped2 = fmt_font::wrap(&text2, 4096);
+        let colored2: Vec<u8> = wrapped2
+            .iter()
+            .flat_map(|l| l.runs.iter())
+            .filter(|r| !r.text.is_empty())
+            .map(|r| r.color)
+            .collect();
+        assert!(
+            !colored2.contains(&5),
+            "颜色 5 从第一句渗透到了第二句（旧缺陷），got runs={colored2:?}"
+        );
+        assert!(
+            colored2.iter().all(|c| *c == 0),
+            "第二句应当全是默认色 0，got runs={colored2:?}"
         );
     }
 

@@ -65,7 +65,25 @@ pub const BODY_LINES: [u32; BODY_LINE_COUNT] = [
     BODY_Y + BODY_LINE_HEIGHT * 2,
 ];
 
-/// `Font.tbl` `FONT_COLOR` 段的原始色表（索引 = `\c(n)` 的 n）。
+/// `Font.tbl` `FONT_COLOR` 段的原始色表。
+///
+/// # ⚠️ 这不是 `\c(n)` 的真实语义
+///
+/// `\c(n)` 在原版里**是 `FONT_EX` 字体索引，不是颜色**。
+/// `Iks2DGrp.dll::sub_62090D80`（唯一的转义解析器）解析后执行：
+/// ```asm
+/// call _atoi
+/// call sub_62084FD0        ; 查 FONT_EX 表
+/// mov  [ebx+78h], eax      ; this[30] = 字体句柄（+0x78 = 120）
+/// ```
+/// 随后每个字形用 `vcall+84(..., this[30])` 应用该字体。
+///
+/// 真实字色来自 `FONT_COLOR` 配置节 + `CGMan::SetFontDefaultColor`
+/// （`0x6208A2F0`），**与行内转义无关**。
+///
+/// 本表按 `\c(n)` 的 n 取色是**有意的近似**：`FONT_EX` 图标/字体切换
+/// 不在 M3 范围，且 `FONT_COLOR` 在多数场景与 n 值一致。
+/// 详见 `docs/12` §4.1–§4.4、`docs/10` §3.3、台账 B152。
 ///
 /// 实测（`python tools/iidx_dump.py dump Font.tbl`）：
 /// `0xffffff, 0xff0000, 0x0000ff, 0xff00ff, 0xffff00, 0x00ff00, 0x00ffff, 0x000000`
@@ -201,7 +219,8 @@ pub fn is_kinsoku_run(chars: &[char]) -> bool {
 /// 行内转义的类型。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Escape {
-    /// `\c(n)`：字色索引（同时是 `FONT_EX` 的图标键）。
+    /// `\c(n)` 的 n（近似当作 `FONT_COLOR` 下标；真实语义是 `FONT_EX` 字体索引，
+    /// 见 [`FONT_COLORS`] 的说明）。
     Color(u8),
     /// `\FontSize(n)`：原版把 n 存进 `this+12544`（视觉影响未确认）。
     FontSize(i32),
