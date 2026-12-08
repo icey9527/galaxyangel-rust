@@ -73396,7 +73396,7 @@
    ],
    "constants": [
     "0x20",
-    "0xF2000007",
+    "0xF1FFFFFF",
     "0x1C",
     "0x8876086C",
     "0x8007000E",
@@ -77590,7 +77590,7 @@
   "0x62041530": {
    "ea": "0x62041530",
    "func_name": "sub_62041530",
-   "summary": "**签名**: `int __thiscall sub_62041530(int this)` **功能**: **★★★ ACM + MMIO 资源释放（IDA 直接给出三个 API 名）。**",
+   "summary": "**签名**: `int __thiscall sub_62041530(int this)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -77640,7 +77640,7 @@
   "0x620415B0": {
    "ea": "0x620415B0",
    "func_name": "sub_620415B0",
-   "summary": "**签名**: `LONG __thiscall sub_620415B0(HMMIO *this)` **功能**: **MMIO 定位：`mmioSeek(hmmio, offset, 0)`。**",
+   "summary": "**签名**: `LONG __thiscall sub_620415B0(HMMIO *this)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -77673,7 +77673,7 @@
   "0x620415E0": {
    "ea": "0x620415E0",
    "func_name": "sub_620415E0",
-   "summary": "**签名**: `int __thiscall sub_620415E0(int this, char *a2, DWORD pdwOutputBytes, unsigned int *a4)` **功能**: **★★★ ACM 流解码读取 —— `acmStreamConvert` 的主循环。**",
+   "summary": "**签名**: `int __thiscall sub_620415E0(int this, char *a2, DWORD pdwOutputBytes, unsigned int *a4)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -77706,7 +77706,7 @@
   "0x620417F0": {
    "ea": "0x620417F0",
    "func_name": "sub_620417F0",
-   "summary": "**签名**: `_DWORD *__thiscall sub_620417F0(_DWORD *this)` **功能**: **流对象构造函数。** 清零 6 个字段 → `sub_620460E0(0x10)` 分配 16 B 挂到 `this[16]`。 **关键**: **`0x10` = 16 B 的子对象**（挂在 `+0x40`）。",
+   "summary": "**签名**: `_DWORD *__thiscall sub_620417F0(_DWORD *this)`",
    "confidence": "high",
    "evidence": [
     "pseudo_only"
@@ -77734,7 +77734,7 @@
   "0x620418A0": {
    "ea": "0x620418A0",
    "func_name": "sub_620418A0",
-   "summary": "**签名**: `int __thiscall sub_620418A0(char *this)` **功能**: **流对象析构核心。** 清 `BYTE1(v2)` 的 bit0 → `sub_62042910`（释放 ACM/MMIO）→ 读 `this[74]`。 **关键**: `*this & 1` 有效位；`BYTE1 & ~1` 清的是 bit8。",
+   "summary": "**签名**: `int __thiscall sub_620418A0(char *this)`",
    "confidence": "high",
    "evidence": [
     "pseudo_only"
@@ -77780,7 +77780,7 @@
   "0x620419E0": {
    "ea": "0x620419E0",
    "func_name": "sub_620419E0",
-   "summary": "**签名**: `int __thiscall sub_620419E0(_DWORD *this, int a2, char a3, LPSTR pszFileName, int a5, int a6, int a7)` **功能**: **★★★ wave 文件打开 + MMIO 解析 + ACM 解码流建立 —— IksSnd 的核心加载函数。** 7 个参数、**IDA 类型恢复直接给出 `LPSTR pszFileName` 和 `HMMIO`**。 流程：打开 MMIO → 解析 RIFF/WAVE 头 → 找 `fmt ` 块 → `acmStreamOpen` 建解码流",
+   "summary": "**签名**: `int __thiscall sub_620419E0(_DWORD *this, int a2, char a3, LPSTR pszFileName, int a5, int a6, int a7)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -77839,7 +77839,7 @@
   "0x62041FC0": {
    "ea": "0x62041FC0",
    "func_name": null,
-   "summary": "**功能**: **DS3D 缓冲状态机 + ADPCM 流式解码主循环。** 按 `*this` 位标志分派： `&1`（有效）、`&0x200`、`&0x400` 组合决定走哪条分支；内含 `memset` 与 `sub_620415B0`/`sub_620415E0`（ACM 流操作）。 **关键**: 错误码 `-234881028` = `0xF200000C`；状态位 `0x200`/`0x400`；栈上 `pdwOutputBytes`（ACM 输出字节数）。",
+   "summary": "**功能**: **DS3D 缓冲状态机 + ADPCM 流式解码主循环。** 按 `*this` 位标志分派： `&1`（有效）、`&0x200`、`&0x400` 组合决定走哪条分支；内含 `memset` 与 `sub_620415B0`/`sub_620415E0`（ACM 流操作）。 **关键**: 错误码 `-234881028` = `0xF1FFFFFC`；状态位 `0x200`/`0x400`；栈上 `pdwOutputBytes`（ACM 输出字节数）。",
    "confidence": "high",
    "evidence": [
     "pseudo_only"
@@ -77849,7 +77849,7 @@
    "constants": [
     "0x200",
     "0x400",
-    "0xF200000C"
+    "0xF1FFFFFC"
    ],
    "rust_status": "unknown",
    "mentions": [
@@ -77918,7 +77918,7 @@
   "0x620425C0": {
    "ea": "0x620425C0",
    "func_name": "sub_620425C0",
-   "summary": "**签名**: `int __thiscall sub_620425C0(int this, char a2, unsigned int a3)` **功能**: **★★★ 3D 缓冲播放/暂停控制 —— 状态位机 + `SetMode` 虚调用。**",
+   "summary": "**签名**: `int __thiscall sub_620425C0(int this, char a2, unsigned int a3)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -77994,7 +77994,7 @@
   "0x620428C0": {
    "ea": "0x620428C0",
    "func_name": null,
-   "summary": "**功能**: **停止并复位流。** 虚槽 `+72`/`+52` 调用 + `sub_620415B0`（MMIO 定位）+ 掩码 `0x80FCFFFB`。 **关键**: **清除掩码 `0x80FCFFFB`** —— 即清除 bit2(`0x4`)、bit10(`0x400`)、bit16(`0x10000`)、bit31(`0x80000000`)。",
+   "summary": "**功能**: **停止并复位流。** 虚槽 `+72`/`+52` 调用 + `sub_620415B0`（MMIO 定位）+ 掩码 `0x80FCFFFB`。",
    "confidence": "high",
    "evidence": [
     "pseudo_only"
@@ -78074,7 +78074,7 @@
    "density": "pseudo_ref",
    "key_offsets": [],
    "constants": [
-    "0xF200000A",
+    "0xF1FFFFFA",
     "0x510A0801"
    ],
    "rust_status": "unknown",
@@ -78229,7 +78229,7 @@
   "0x62042C90": {
    "ea": "0x62042C90",
    "func_name": "sub_62042C90",
-   "summary": "**签名**: `int __thiscall sub_62042C90(_DWORD *this, float a2)` **功能**: **设置音量/增益（带条件门控）。**",
+   "summary": "**签名**: `int __thiscall sub_62042C90(_DWORD *this, float a2)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -78502,7 +78502,7 @@
   "0x62043680": {
    "ea": "0x62043680",
    "func_name": null,
-   "summary": "**签名**: `int __stdcall StartAddress(void *a1)` **功能**: **线程入口（`StartAddress` 是 VC6 `_beginthreadex` 的标准回调名）。** 唯一动作 `return sub_62043690(a1);`。 **关键**: **`StartAddress` 是 CRT 线程启动桩的固定符号名** —— 线程真正工作在 `sub_62043690`。",
+   "summary": "**签名**: `int __stdcall StartAddress(void *a1)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -78556,7 +78556,7 @@
   "0x620437F0": {
    "ea": "0x620437F0",
    "func_name": null,
-   "summary": "**功能**: **`standard deleting destructor`**：`sub_620418A0(this)` + `if (a2 & 1) sub_62046130(this)`。 **与 `0x620418A0`（析构核心）配对。**",
+   "summary": "**功能**: **`standard deleting destructor`**：`sub_620418A0(this)` + `if (a2 & 1) sub_62046130(this)`。",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -78682,7 +78682,7 @@
   "0x62043B70": {
    "ea": "0x62043B70",
    "func_name": null,
-   "summary": "**签名**: `BOOL __thiscall CDS::Init(CDS *this, HWND a2, unsigned int a3, void *a4)` **功能**: **`CDS::Init(HWND, uint, void*)` —— `CDS` 类的初始化入口。** 转发到 `sub_62043340`。 **关键**: **带 `HWND` 参数 → DirectSound 需要窗口句柄（协作级别）。**",
+   "summary": "**签名**: `BOOL __thiscall CDS::Init(CDS *this, HWND a2, unsigned int a3, void *a4)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -78732,7 +78732,7 @@
   "0x62043BE0": {
    "ea": "0x62043BE0",
    "func_name": "sub_62043BE0",
-   "summary": "**签名**: `int __thiscall sub_62043BE0(int this, _DWORD *a2, int a3, char *a4)` **功能**: **★★★ `CDS::OpenWave` 的实现 —— 带资源上限检查的缓冲创建。**",
+   "summary": "**签名**: `int __thiscall sub_62043BE0(int this, _DWORD *a2, int a3, char *a4)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -78837,7 +78837,7 @@
   "0x62043F20": {
    "ea": "0x62043F20",
    "func_name": "sub_62043F20",
-   "summary": "**签名**: `int __thiscall sub_62043F20(int this, int a2, char a3, unsigned int a4)` **功能**: **`CDS::PlayWave` 的实现。** 临界区 → `sub_62043810`（取/建缓冲）→ `sub_620425C0`（播放控制）。 **关键**: 临界区 `+0x24`。",
+   "summary": "**签名**: `int __thiscall sub_62043F20(int this, int a2, char a3, unsigned int a4)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -78937,7 +78937,7 @@
   "0x620440A0": {
    "ea": "0x620440A0",
    "func_name": "sub_620440A0",
-   "summary": "**签名**: `int __thiscall sub_620440A0(int this, unsigned int a2)` **功能**: **★★ `CDS::StopWave` 的实现 —— 含淡出逻辑。**",
+   "summary": "**签名**: `int __thiscall sub_620440A0(int this, unsigned int a2)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -78987,7 +78987,7 @@
   "0x620441D0": {
    "ea": "0x620441D0",
    "func_name": null,
-   "summary": "**功能**: **按 ID 查找音符/缓冲（临界区保护）。** `EnterCriticalSection(this+36)` → 取 `+0x48`（end）/`+0x44`（begin）→ `sub_62045D80` 做二分/线性查找 → 比较结果，未找到返回 `-234881025`（`0xF2000007`）。 **关键**: **`+0x24`（36）= 临界区；`+0x44`（68）= begin；`+0x48`（72）= end。**",
+   "summary": "**功能**: **按 ID 查找音符/缓冲（临界区保护）。** `EnterCriticalSection(this+36)` → 取 `+0x48`（end）/`+0x44`（begin）→ `sub_62045D80` 做二分/线性查找 → 比较结果，未找到返回 `-234881025`（`0xF1FFFFFF`）。 **关键**: **`+0x24`（36）= 临界区；`+0x44`（68）= begin；`+0x48`（72）= end。**",
    "confidence": "high",
    "evidence": [
     "pseudo_only"
@@ -79001,7 +79001,7 @@
    "constants": [
     "0x48",
     "0x44",
-    "0xF2000007",
+    "0xF1FFFFFF",
     "0x24"
    ],
    "rust_status": "unknown",
@@ -79477,7 +79477,7 @@
   "0x62044AF0": {
    "ea": "0x62044AF0",
    "func_name": "sub_62044AF0",
-   "summary": "**签名**: `int __thiscall sub_62044AF0(char *this)` **功能**: **★ `CDS::CommitDeferredSettings` 的实现 —— 批量提交 3D 设置。**",
+   "summary": "**签名**: `int __thiscall sub_62044AF0(char *this)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -79555,7 +79555,7 @@
   "0x62044C40": {
    "ea": "0x62044C40",
    "func_name": null,
-   "summary": "**签名**: `BOOL __thiscall CDS::GetFrequency(CDS *this, void *a2, unsigned int *a3)` **功能**: **`CDS::GetFrequency` —— 读采样频率（出参）。** 同 `CDS::` 统一形态： `v4 = sub_62044C70(a2,a3); *((_DWORD*)this+1) = v4; return v4 == 0;`",
+   "summary": "**签名**: `BOOL __thiscall CDS::GetFrequency(CDS *this, void *a2, unsigned int *a3)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -79721,7 +79721,7 @@
   "0x62045030": {
    "ea": "0x62045030",
    "func_name": "sub_62045030",
-   "summary": "**签名**: `int __thiscall sub_62045030(int *this, int *a2)` **功能**: **★★ 容器插入（`std::vector` 风格，8 字节元素）—— `_Insert_n` 的调用者/变体。**",
+   "summary": "**签名**: `int __thiscall sub_62045030(int *this, int *a2)`",
    "confidence": "high",
    "evidence": [
     "pseudo_only"
@@ -79887,7 +79887,7 @@
   "0x62045A60": {
    "ea": "0x62045A60",
    "func_name": "sub_62045A60",
-   "summary": "**签名**: `_DWORD *__stdcall sub_62045A60(_DWORD *a1, _DWORD *a2, _DWORD *a3)` **功能**: **STL 区间拷贝 `uninitialized_copy`（8 字节元素，逐元素 `*r=*v; r[1]=v[1]`）。** `if (a1 == a2) return a3;` 空区间特判。",
+   "summary": "**签名**: `_DWORD *__stdcall sub_62045A60(_DWORD *a1, _DWORD *a2, _DWORD *a3)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -79908,7 +79908,7 @@
   "0x62045AA0": {
    "ea": "0x62045AA0",
    "func_name": "sub_62045AA0",
-   "summary": "**签名**: `_BYTE *__thiscall sub_62045AA0(int this, unsigned int a2)` **功能**: **容器扩容/重分配（`_Reallocate`）。** 含 `size_t v4` 局部变量（IDA 从 `malloc` 参数推的）。 调 `sub_620460E0`（分配）+ `sub_62046130`（释放）。 **关键**: `size_t` 类型 → 调用 `malloc`/`memcpy` 族。",
+   "summary": "**签名**: `_BYTE *__thiscall sub_62045AA0(int this, unsigned int a2)`",
    "confidence": "high",
    "evidence": [
     "pseudo_only"
@@ -79932,7 +79932,7 @@
   "0x62045C80": {
    "ea": "0x62045C80",
    "func_name": "sub_62045C80",
-   "summary": "**签名**: `_DWORD *__stdcall sub_62045C80(_DWORD *a1, _DWORD *a2, _DWORD *a3)` **功能**: **STL `fill`（8 字节元素，用 `a3` 填 `[a1, a2)`）。**",
+   "summary": "**签名**: `_DWORD *__stdcall sub_62045C80(_DWORD *a1, _DWORD *a2, _DWORD *a3)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -79981,7 +79981,7 @@
   "0x62045D60": {
    "ea": "0x62045D60",
    "func_name": "sub_62045D60",
-   "summary": "**签名**: `_DWORD *__cdecl sub_62045D60(_DWORD *a1, _DWORD *a2)` **功能**: **STL `uninitialized_copy` 单元素版（8 字节）。** `if (a1) { *a1 = *a2; a1[1] = a2[1]; } return a1;`",
+   "summary": "**签名**: `_DWORD *__cdecl sub_62045D60(_DWORD *a1, _DWORD *a2)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -80029,7 +80029,7 @@
   "0x62045E90": {
    "ea": "0x62045E90",
    "func_name": "sub_62045E90",
-   "summary": "**签名**: `_DWORD *__thiscall sub_62045E90(_DWORD *this, _DWORD *a2, _DWORD *a3)` **功能**: **构造二元组（pair）：`*this = *a2; this[1] = *a3;`** 无空指针特判（与 `0x62045D60` 的区别）。",
+   "summary": "**签名**: `_DWORD *__thiscall sub_62045E90(_DWORD *this, _DWORD *a2, _DWORD *a3)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -80054,7 +80054,7 @@
   "0x62045EB0": {
    "ea": "0x62045EB0",
    "func_name": "sub_62045EB0",
-   "summary": "**签名**: `int __cdecl sub_62045EB0(char *a1)` **功能**: **`destroy_range`：析构 + 释放。** `if (a1) { sub_620418A0(a1); return sub_62046130(a1); }`",
+   "summary": "**签名**: `int __cdecl sub_62045EB0(char *a1)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -80631,7 +80631,7 @@
   "0x62046410": {
    "ea": "0x62046410",
    "func_name": null,
-   "summary": "**签名**: `BOOL __thiscall CMusic::GetListnerParams(CMusic *this, struct _DS3DLISTENER *a2)` **功能**: `CMusic` 门面转发 → `CDS::GetListenerParams`。 **同样带原版拼写错误 `Listner`。**",
+   "summary": "**签名**: `BOOL __thiscall CMusic::GetListnerParams(CMusic *this, struct _DS3DLISTENER *a2)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -80652,7 +80652,7 @@
   "0x62046420": {
    "ea": "0x62046420",
    "func_name": null,
-   "summary": "**签名**: `BOOL __thiscall CMusic::SetListnerParams(CMusic *this, struct _DS3DLISTENER *a2, unsigned int a3)` **功能**: `CMusic` 门面转发 → `CDS::SetListenerParams`。 **★ 注意拼写**：符号名是 **`SetListnerParams`**（少一个 `e`），而它转发到的 `CDS` 侧是 **`SetListenerParams`**（正确拼写）。**这是原版的拼写错误，不是我的笔误 —— 移植时保留原名。**",
+   "summary": "**签名**: `BOOL __thiscall CMusic::SetListnerParams(CMusic *this, struct _DS3DLISTENER *a2, unsigned int a3)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -80673,7 +80673,7 @@
   "0x62046440": {
    "ea": "0x62046440",
    "func_name": null,
-   "summary": "**签名**: `BOOL __thiscall CMusic::CommitDeferredSettings(CDS *this)` **功能**: **thunk 跳转** → `CDS::CommitDeferredSettings`。 **IDA 直接标了 `// attributes: thunk`。**",
+   "summary": "**签名**: `BOOL __thiscall CMusic::CommitDeferredSettings(CDS *this)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -80694,7 +80694,7 @@
   "0x62046450": {
    "ea": "0x62046450",
    "func_name": null,
-   "summary": "**签名**: `BOOL __thiscall CMusic::GetDefaultFrequency(CDS *this)` **功能**: **thunk 跳转** → `CDS::GetDefaultFrequency`。IDA 标 `thunk`。",
+   "summary": "**签名**: `BOOL __thiscall CMusic::GetDefaultFrequency(CDS *this)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -80786,7 +80786,7 @@
   "0x620464F0": {
    "ea": "0x620464F0",
    "func_name": null,
-   "summary": "**签名**: `unsigned int __thiscall CMusic::GetLastError(CMusic *this)` **功能**: **读 `LastError` 字段。**",
+   "summary": "**签名**: `unsigned int __thiscall CMusic::GetLastError(CMusic *this)`",
    "confidence": "certain",
    "evidence": [
     "pseudo_only"
@@ -88870,7 +88870,7 @@
   "0x6208EC60": {
    "ea": "0x6208EC60",
    "func_name": "CGMan_ObjTable_get",
-   "summary": "带**边界检查**的取元素：`if (count && a2 < count) return sub_6209D050(a3); else return -234881025;`（`-234881025` = `0xF2000007` → **HRESULT 负值 = `DIERR_INVALIDPARAM` 族**）。",
+   "summary": "带**边界检查**的取元素：`if (count && a2 < count) return sub_6209D050(a3); else return -234881025;`（`-234881025` = `0xF1FFFFFF` → **HRESULT 负值 = `DIERR_INVALIDPARAM` 族**）。",
    "confidence": "high",
    "evidence": [
     "asm_verified"
@@ -88878,7 +88878,7 @@
    "density": "metadata_only",
    "key_offsets": [],
    "constants": [
-    "0xF2000007",
+    "0xF1FFFFFF",
     "0x6209D050",
     "0x62087840",
     "0x62087970",
@@ -91344,7 +91344,7 @@
    "density": "metadata_only",
    "key_offsets": [],
    "constants": [
-    "0xF2000007",
+    "0xF1FFFFFF",
     "0x62093F80"
    ],
    "rust_status": "unknown",

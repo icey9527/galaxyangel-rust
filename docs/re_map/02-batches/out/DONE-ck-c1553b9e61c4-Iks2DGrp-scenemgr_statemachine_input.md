@@ -41,7 +41,7 @@
 ```c
 /* 0x62092680 — 输入绑定 */
 if ( this[5] )            return 0;            // 已绑定则拒绝重复绑定
-if ( !a2 || !a3 )         return -234881025;   // 0xF2000007 = E_INVALIDARG 族
+if ( !a2 || !a3 )         return -234881025;   // 0xF1FFFFFF = E_INVALIDARG 族
 this[5] = a2;                                  // 保存 CGMan
 dword_6212318C = *(HWND *)(a2 + 24);           // ★ 从 CGMan+0x18 取出 HWND
 this[6] = a3;
@@ -73,9 +73,9 @@ return 0;
 ### `0x62092680` — `Input_BindCGMan`
 - **大小**: 55 B
 - **摘要**: **输入绑定**：`this[5]` 已绑定则拒（返回 0，幂等）；
-  `a2`/`a3` 任一为空返回 `-234881025`（`0xF2000007`）；
+  `a2`/`a3` 任一为空返回 `-234881025`（`0xF1FFFFFF`）；
   否则 `this[5] = a2`（CGMan）、**`dword_6212318C = *(HWND*)(a2 + 24)`**（提取窗口句柄）、`this[6] = a3`。
-- **证据**: `[ASM-VERIFIED]`（`this[5]` 判重 + `0xF2000007` 错误码 + `*(a2+24)` 提 HWND）
+- **证据**: `[ASM-VERIFIED]`（`this[5]` 判重 + `0xF1FFFFFF` 错误码 + `*(a2+24)` 提 HWND）
 - **调用者**: `0x62093F80`（上批的场景管理器构造）
 - **置信度**: high（**★ 解开了 `dword_6212318C` 的来源**）
 

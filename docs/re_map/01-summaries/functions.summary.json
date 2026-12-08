@@ -61933,7 +61933,7 @@
      "kind": "business",
      "subsystem": "",
      "func_domain": "render2d",
-     "summary": "带**边界检查**的取元素：`if (count && a2 < count) return sub_6209D050(a3); else return -234881025;`（`-234881025` = `0xF2000007` → **HRESULT 负值 = `DIERR_INVALIDPARAM` 族**）。",
+     "summary": "带**边界检查**的取元素：`if (count && a2 < count) return sub_6209D050(a3); else return -234881025;`（`-234881025` = `0xF1FFFFFF` → **HRESULT 负值 = `DIERR_INVALIDPARAM` 族**）。",
      "confidence": "verified",
      "evidence": [
       "地址 0x6208EC60，53 字节"

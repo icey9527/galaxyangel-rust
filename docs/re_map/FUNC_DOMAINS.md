@@ -654,7 +654,7 @@
 | `Iks2DGrp` | `0x6208E1E0` | 222 | `sub_6208E1E0` | `(tagRECT *this, a2, a3, char a4)` → `BOOL`。 |
 | `Iks2DGrp` | `0x6208E2C0` | 1573 | `sub_6208E2C0` | 6 参数设备主操作，**本批唯一引用设备全局 `dword_6212313C`**（即 |
 | `Iks2DGrp` | `0x6208EC10` | 79 | `sub_6208EC10` | `(this, a2)` 单参状态设置。 |
-| `Iks2DGrp` | `0x6208EC60` | 53 | `sub_6208EC60` | 带**边界检查**的取元素：`if (count && a2 < count) return sub_6209D050(a3); else return -234881025;`（`-234881025` = `0xF2000007` → **HRESULT 负值 = `DIERR_INVALIDPARAM` 族**）。 |
+| `Iks2DGrp` | `0x6208EC60` | 53 | `sub_6208EC60` | 带**边界检查**的取元素：`if (count && a2 < count) return sub_6209D050(a3); else return -234881025;`（`-234881025` = `0xF1FFFFFF` → **HRESULT 负值 = `DIERR_INVALIDPARAM` 族**）。 |
 | `Iks2DGrp` | `0x6208ECA0` | 48 | `sub_6208ECA0` | 对象表槽位取值+释放。`this+0x74` 取出一个 vector 头（`+4`=begin，`+8`=end）， |
 | `Iks2DGrp` | `0x6208ECD0` | 68 | `sub_6208ECD0` | 引用设备全局 `dword_6212313C` 与 `dword_6211B3A8`，调 `sub_6209D0A0`。 |
 | `Iks2DGrp` | `0x6208ED20` | 64 | `sub_6208ED20` | `(this, IDirect3DDevice8 *a2)` —— **接受设备指针**，调 `sub_6208DF00`（重新算句柄、 |

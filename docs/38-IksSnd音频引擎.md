@@ -270,7 +270,7 @@ int __thiscall sub_62044640(int this, int a2, int a3, int a4, unsigned int a5)
 {
   EnterCriticalSection((LPCRITICAL_SECTION)(this + 36));
   v7 = sub_62043810((int *)this, a2);            // 句柄 → 对象
-  if ( !v7 ) goto LABEL_16;                      // 无效句柄 → 返回 0xF2000007
+  if ( !v7 ) goto LABEL_16;                      // 无效句柄 → 返回 0xF1FFFFFF
   if ( a4 == -4700 )                             // ── 模式 -4700
   {
     v8 = a3 - 4700;

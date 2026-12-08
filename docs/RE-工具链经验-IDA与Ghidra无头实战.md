@@ -71,6 +71,24 @@ F:\python311\Scripts\idalib-mcp.exe --host 127.0.0.1 --port 13337 --max-workers 
 
 **端口必须是 13337** —— 这是 `ida-pro-mcp` 客户端代理的默认目标；用别的端口会连不上。
 
+**★ 注意 `library.json` 里的 Python 版本是 3.14，不是 3.11：**
+
+```json
+{
+  "name": "ida-pro-mcp",
+  "transport": "stdio",
+  "command": "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Python\\Python314\\python.exe",
+  "args": ["...\\Python314\\Lib\\site-packages\\ida_pro_mcp\\server.py",
+           "--ida-rpc", "http://127.0.0.1:13337"]
+}
+```
+
+**这不矛盾**：那个 MCP 进程只跑 `server.py`（纯 RPC 代理，**不 `import idapro`**）。
+`idalib` 是在 `idalib-mcp.exe`（用 `F:\python311` 启动）里加载的。
+**所以两个 Python 版本各管一摊，不能互换。**
+
+**启动顺序**：先 `idalib-mcp.exe`（13337），MCP 代理才连得上。
+
 打开数据库（每个二进制一个 session_id）：
 ```python
 idb_open("D:\\ga\\IksSnd.dll", mode="force_headless",
@@ -83,17 +101,143 @@ idb_open("D:\\ga\\IksSnd.dll", mode="force_headless",
 
 **每次工具调用都要带 `database=<session_id>`**，它只认 session id 不认文件名。
 
-### Ghidra（无头）
+### ★★★ Ghidra 是**两层架构**，不是一层
+
+这是本文档最容易误解的地方。**`ghidrassist` 和 `bridge-mcp-ghidra` 不是两回事，是两层。**
+
+```
+┌─────────────────────────────────────────────────────────┐
+│  AI 客户端（DSH / Claude / Cline / Kimi …）              │
+└────────────────────┬────────────────────────────────────┘
+                     │ MCP 协议 (JSON-RPC over HTTP)
+                     ▼
+┌─────────────────────────────────────────────────────────┐
+│  【第 1 层】MCP 桥  bridge-mcp-ghidra 7.1.0              │
+│  F:\python311\Scripts\bridge-mcp-ghidra.exe              │
+│  监听 127.0.0.1:8080/mcp                                 │
+│  ★ magpie 配置里名字就叫 "ghidrassist"                    │
+│  作用：把 Ghidra 的 201 个 REST 端点转成 218 个 MCP 工具   │
+└────────────────────┬────────────────────────────────────┘
+                     │ HTTP REST
+                     ▼
+┌─────────────────────────────────────────────────────────┐
+│  【第 2 层】Ghidra 无头服务                              │
+│  GhidraMCP-7.1.0.jar 里的                                │
+│  com.xebyte.headless.GhidraMCPHeadlessServer             │
+│  监听 127.0.0.1:8089                                     │
+│  作用：真正跑 Ghidra JVM，做分析/反编译                   │
+└────────────────────┬────────────────────────────────────┘
+                     │
+                     ▼
+            Ghidra 项目 GAProject.rep
+```
+
+**命名对照（务必记清）：**
+
+| 名字 | 指的是 | 端口 |
+|---|---|---|
+| **`ghidrassist`** | **magpie 的 MCP 服务器名**（`library.json` 里） | **8080** |
+| `ghidra-mcp-bridge` | pip 包名（7.1.0，作者 xebyte） | 8080 |
+| `bridge-mcp-ghidra.exe` | 可执行文件名 | 8080 |
+| `GhidraMCP-7.1.0.jar` | Ghidra 扩展（**无头服务在这层**） | 8089 |
+| `GhidraMCPHeadlessServer` | Java 主类 | 8089 |
+
+**「无头模式不是 ghidrassist」这个说法是对的** —— `ghidrassist` 是客户端侧的 MCP 名字，
+真正无头跑的是第 2 层的 JVM。「两层都要起，缺一层就连不上。」
+
+`magpie` 的配置（`C:\Users\Administrator\.config\magpie\library.json`）：
+```json
+{
+  "name": "ghidrassist",
+  "transport": "http",
+  "url": "http://127.0.0.1:8080/mcp",
+  "agents": ["claude", "cline", "codex", "dsh", "kimi", ...]
+}
+```
+
+#### 第 2 层：启动无头 Ghidra REST 服务（8089）
 
 ```powershell
 $env:JAVA_HOME = "C:\Program Files\Microsoft\jdk-25.0.2.10-hotspot"
 $cp = (Get-ChildItem D:\ghidra_12.2_PUBLIC\Ghidra -Recurse -Filter *.jar | % FullName) -join ';'
-& "$env:JAVA_HOME\bin\java.exe" -cp "D:\ghidra_12.2_PUBLIC\Extensions\GhidraMCP\lib\GhidraMCP-7.1.0.jar;$cp" `
-  com.xebyte.headless.GhidraMCPHeadlessServer --port 8089 --bind 127.0.0.1 `
-  --project "D:\...\ghidra_proj" --program "IksSnd.dll"
+
+& "$env:JAVA_HOME\bin\java.exe" `
+  -cp "D:\ghidra_12.2_PUBLIC\Extensions\GhidraMCP\lib\GhidraMCP-7.1.0.jar;$cp" `
+  com.xebyte.headless.GhidraMCPHeadlessServer `
+  --port 8089 --bind 127.0.0.1 `
+  --project "D:\ga_remake\target\ghidra_proj\GAProject" `
+  --program "IksSnd.dll"
 ```
 
-启动后 201 个 REST 端点，验证：`curl http://127.0.0.1:8089/check_connection` → `{"status":"ok","server_kind":"headless"}`。
+验证：
+```powershell
+curl http://127.0.0.1:8089/check_connection
+# 期望 {"status":"ok","server_kind":"headless"}
+```
+
+⚠️ **`--project` 传的是项目路径（去掉 `.rep`），不是 `.rep` 文件本身。**
+本机实际位置：`D:\ga_remake\target\ghidra_proj\GAProject.rep`
+→ 传 `D:\ga_remake\target\ghidra_proj\GAProject`
+
+#### 第 1 层：启动 MCP 桥（8080）
+
+```powershell
+$env:GHIDRA_MCP_URL = "http://127.0.0.1:8089"     # ← 桥去连第 2 层
+F:\python311\Scripts\bridge-mcp-ghidra.exe `
+  --transport streamable-http `
+  --mcp-host 127.0.0.1 --mcp-port 8080 `
+  --project "GAProject"
+```
+
+**★ `--transport streamable-http` 不能省。** 桥的默认是 `stdio`；
+magpie 配的是 `http://127.0.0.1:8080/mcp`，必须走 HTTP 传输。
+
+验证：
+```powershell
+curl -X POST http://127.0.0.1:8080/mcp -H "Content-Type: application/json" `
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}'
+```
+
+#### `bridge-mcp-ghidra` 参数全表（实测 `--help`）
+
+| 参数 | 说明 |
+|---|---|
+| `--transport {stdio,sse,streamable-http}` | **默认 `stdio`**；给 magpie 必须 `streamable-http` |
+| `--mcp-host` / `--mcp-port` | HTTP 传输的监听地址 |
+| `--lazy`（默认）/ `--no-lazy` | **★ `--lazy` 只加载默认组**，用 `search_tools`/`load_tool_group` 再拉。`--no-lazy` 一次暴露 218 个工具，会超出上下文/Gemini 会 400 拒绝 |
+| `--default-groups` | 默认 `listing,function,program` |
+| `--expose {full,facade,hybrid}` | `full`=动态工具（默认）；`facade`=5 个稳定 `ghidra_*`；`hybrid`=两者 |
+| `--project` | 启动即连的项目名（env `GHIDRA_MCP_PROJECT`） |
+| `--json-response` | 用普通 JSON 代替 SSE 流 |
+| `--stateless-http` | 每请求独立、无 session id（多 worker 负载均衡用） |
+| `--tools-page-size` | `tools/list` 分页大小（默认 0 = 一页） |
+
+#### 关键环境变量
+
+| 变量 | 默认 | 用途 |
+|---|---|---|
+| `GHIDRA_MCP_URL` | `http://127.0.0.1:8089` | **桥连 Ghidra 的目标地址** |
+| `GHIDRA_MCP_PROJECT` | — | 启动即连的项目 |
+| `GHIDRA_MCP_AUTH_TOKEN` | 空 | 转发给 Ghidra 的 `Authorization: Bearer` |
+| `GHIDRA_MCP_LAZY` | — | `0` = `--no-lazy` |
+| `GHIDRA_MCP_EXPOSE` | — | 同 `--expose` |
+| `GHIDRA_MCP_MAX_CONCURRENT_REQUESTS` | — | 并发上限 |
+| `GHIDRA_MCP_LOG_LEVEL` | — | 日志级别 |
+| `GHIDRA_DEBUGGER_URL` | 未设 | 调试代理目标（22 个 debugger 工具默认关闭，设了才注册） |
+
+#### 超时是**分端点**定的（`config.py` 的 `ENDPOINT_TIMEOUTS`）
+
+| 端点 | 超时 |
+|---|---:|
+| `run_ghidra_script` / `run_script_inline` | **1800 s** |
+| `import_file` | 300 s |
+| `bulk_fuzzy_match` | 180 s |
+| `rename_variables` / `batch_*` / `analyze_function_complete` | 120 s |
+| `get_functions` | 75 s（**Ghidra 自身反编译上限 60 s，桥必须活得更久**） |
+| `rename_function` / `set_function_prototype` | 45 s |
+| **默认** | **30 s** |
+
+**坑**：`get_timeout()` 按**路径最后一段**查表，所以 `/debugger/launch` 查的是 `launch` 不是 `debugger_launch`。
 
 **坑**：Ghidra 扩展版本必须**精确匹配**主版本。`GhidraMCP-7.1.0` 的 `extension.properties` 写 `version=12.2`，装不到 12.1 上。
 
