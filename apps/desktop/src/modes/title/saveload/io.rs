@@ -19,12 +19,27 @@
 //! 0x0041B5D4: call CreateFileA         ; CREATE_ALWAYS 打开临时文件
 //! 0x0041B61A: call WriteFile
 //! 0x0041B623: call CloseHandle
-//!             ... 按返回值分支，成功则把 ".tmp" 改回 ".sav"
+//! 0x0041B623→ call ZCompFn2Fn          ; ★ 不是 rename！是「读 .tmp、写 .sav」
+//! 四条分支全部：call DeleteFileA       ; 删掉 .tmp
 //! ```
 //!
-//! 也就是说：**坏档永远不会是本体的中间态**。写到一半断电，玩家最多丢掉这一次存档，
-//! 不会连旧存档一起毁掉。本模块用同目录的 `gaNN.sav.tmp` + `rename` 复现这个性质
-//! （同目录 rename 在同一卷上是原子的）。
+//! ## ⚠ 2026-12-09 更正：原版**不是**改名，是「重新压缩写出 + 删临时档」
+//!
+//! 旧注释写「成功则把 `.tmp` 改回 `.sav`」—— **与实测不符**。
+//!
+//! 实测（`[PEFILE]` + 台账 B154）：
+//! - `ZCompFn2Fn` 内部 = `fopen(".tmp","rb")` + `fopen(".sav","wb")`，
+//!   即**读临时档、重写正式档**，不是 `MoveFile`。
+//! - `GA_chs.exe` 与 `IksBase.dll` 的导入表里
+//!   **`MoveFile*` / `CopyFile*` / `Rename` 全部 0 命中**（只有
+//!   `CreateFileA` / `WriteFile` / `DeleteFileA`）。
+//!
+//! **→ 原版并不原子**：`fopen(".sav","wb")` 一截断，旧档就已经没了。
+//! 若此时写盘失败，玩家会丢掉**旧存档**，只保住 `.tmp`。
+//!
+//! **本模块的 `.tmp` + `fs::rename` 是严格更强的语义**（同卷 rename 原子，
+//! 旧档在新档就位前始终完好），属于**有意增强**，不是偏离。
+//! 保留该实现；但不要再声称「原版就是这么做的」。
 //!
 //! # `SaveLoadDecision` 为什么不直接返回 `DialogVariant`
 //!

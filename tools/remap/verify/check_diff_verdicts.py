@@ -88,8 +88,22 @@ NO_DIFF_WORDS = (
 
 
 def verdict_kind(s: str) -> str:
-    """把判定字符串归一成 ok / diff / missing / unknown。"""
+    """把判定字符串归一成 ok / diff / missing / unknown。
+
+    ⚠️ 必须先处理「删除线 + 箭头」这种「旧的划掉、新的跟在后面」的写法：
+
+        ~~❓ 存疑~~ → **✅ 一致（...）**
+
+    这种写法表示**已关闭**，真正的判定是箭头**之后**那个。
+    若直接看第一个 ✅/❓ 会把它误判成仍存疑（本工具和统计脚本都犯过）。
+    """
     s = s.strip()
+    # 去掉整段 ~~...~~ 删除线，只看剩下的（即新判定）
+    import re as _re
+    s = _re.sub(r"~~.*?~~", "", s).strip()
+    if not s:
+        # 整行都是删除线 = 该条已被完全撤销
+        return "unknown"
     if "✅" in s or "一致" in s:
         return "ok"
     if "❌" in s or "缺失" in s:

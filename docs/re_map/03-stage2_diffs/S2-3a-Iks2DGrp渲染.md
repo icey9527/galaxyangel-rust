@@ -817,7 +817,53 @@ loc_620E1098:
 
 ### DIF-S2-3a-015 · `CGMan` 的 `+0x19C` / `+0x1B0` 是两个对象（间隔 `0x14` 待确认）
 
-- **判定状态**：❓ **存疑**
+> ⚠️ **2026-12-09 更正（出处：`S2B-1-存疑收口.md` §10）—— 本条的「间隔 `0x04`」与「主语是 `CGMan`」两处都错**：
+>
+> **(1) 间隔 `0x04` 与 `0x14` 都对，但说的是两个模块的不同类，不可互证。**
+> - **EXE 侧**（`GA_chs` 的 `sub_406AC0` 所属类，`0x00406AE2`）：
+>   `+0x19C` / `+0x1B0` 是**内嵌 `CMem` 对象**，间隔 **`0x14` = `sizeof(CMem)`**。
+>   ```asm
+>   0x00406AE2: lea   ebp, [esi + 0x19c]
+>   0x00406AEE: call  edi                        ; CMem::CMem(&this->+0x19C)
+>   0x00406AF0: lea   ebx, [esi + 0x1b0]
+>   0x00406B00: call  edi                        ; CMem::CMem(&this->+0x1B0)
+>   ```
+>   `0x4D32C0` 经 `pefile` 导入表直读 = `IksBase.dll!??0CMem@@QAE@XZ`（不是 6 B thunk，
+>   且在 `.rdata` `0x4D3000..0x4D394E`，非可执行）。
+>   **`sizeof(CMem) = 0x14 = 20` 有逐字节实证**：构造函数体（`IksBase.dll.asm:19765`）只写
+>   `+0x00`(vftable) 与 `+0x04/+0x08/+0x0C/+0x10` 四个 dword ⇒ 对象尾 = `0x10+4 = 0x14`。
+> - **Iks2DGrp 侧**（`CGMan`，`sub_620EE679` 内 `loc_620EE6FA`，`Iks2DGrp.dll.asm:198443`）：
+>   `+0x198/+0x19C/+0x1A0` 是**指向多态对象的指针**（`sizeof` 恒 4），故相邻槽间隔 `0x04`。
+>   ```asm
+>   loc_620EE6FA:
+>           mov   eax, [esi+198h]
+>           push  esi
+>           call  dword ptr [eax]        ; ← +0x198 当 vtable 指针（sizeof 4）
+>           mov   eax, [esi+1A0h]
+>           push  esi
+>           call  dword ptr [eax]        ; ← +0x1A0 当 vtable 指针
+>   loc_620EE723:
+>           mov   eax, [esi+19Ch]
+>           push  esi
+>           call  dword ptr [eax]        ; ← +0x19C 当 vtable 指针
+>   ```
+>
+> **(2) 判别口诀（这条能一刀切开 90% 同类争论）**：
+> - `lea reg, [this+X]` + `call ??<类名>` ⇒ **内嵌对象**，间隔由该类 `sizeof` 决定
+> - `mov reg, [this+X]` + `call [reg]` ⇒ **指针/虚表**，间隔恒为 4
+>
+> **交叉验证**：EXE 侧同类的 `lea [esi+0x19C]` 有 **10+ 处**（`0x406AE2`/`0x406C25`/`0x406CE4`/
+> `0x406DDA`/`0x410189`/`0x4125D3`/`0x4126A4`/`0x4126B1`/`0x4152AA`/`0x4156C6`），**全部是 `lea` 形态**；
+> 反之 Iks2DGrp 的 `[esi+19Ch]` 有 4 处，**全部是 `mov + call [eax]`**。两侧形态泾渭分明。
+>
+> **(3) 结论**：本条的**主语写错了** —— 「`CGMan` 的 `+0x19C`/`+0x1B0` 是两个 `CMem`」
+> 应改为 **「EXE 的 `sub_406AC0` 所属类（`CScene`）的 `+0x19C`/`+0x1B0` 是两个内嵌 `CMem`，间隔 `0x14`」**；
+> `CGMan` 根本没有内嵌 `CMem` 成员。**判定由 `❓` 改 `✅ 矛盾已解决`。**
+>
+> **(4) 原条目的「缺什么证据」也随之关闭**：不需要再跟 `0x6209EE52` 的 `jmp` 目标才能定 `sizeof(CMem)` ——
+> 已在 `IksBase` 的构造函数体里逐字节读出 `0x14`。
+
+- **判定状态**：~~❓ **存疑**~~ → **✅ 矛盾已解决（`0x14` 对 EXE 的 CScene、`0x04` 对 Iks2DGrp 的 CGMan；见上方 2026-12-09 更正）**
 - **原版实证**：
   - 模块：`Iks2DGrp`
   - 关键汇编（**`+0x19C` 与 `+0x1A0` 是「对象 + 其虚表」对**）：

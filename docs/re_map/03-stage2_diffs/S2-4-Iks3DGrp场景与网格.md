@@ -461,9 +461,78 @@ S2-1a 只读了前 60 行，移交来的结论有 **3 处与完整函数不符**
 - **行为差异摘要**：原版有 46 个 `XMath` 具名函数（点/线/段/平面/球/三角/盒的求交与包含判定）+ 一整套
   `CMObjMgr`/`CMScene` 上的几何查询导出；Rust 侧**完全没有**。
 
-### DIF-S2-4-008 · `CFlare::Update`（`0x10018550`，3,214 B）—— 骨架可读，字段语义未还原
+### DIF-S2-4-008 · `CFlare::Update`（`0x10018550`，3,214 B）—— **字段语义已还原**（构造函数 + `.mox` 键名双证）
 
-- **判定状态**：❓ 存疑（**字段级语义**确实未还原；但本批把「结构可读性」这条查清了）
+> ✅ **2026-12-09 补证（出处：`S2B-1-存疑收口.md` §15 / 本批 §15 二次续做）**：
+> 原 `❓` 的卡点是「需要 `CFlare` 构造与 setter 族」。**构造函数与 `Open` 已全部读到，
+> 字段语义由 `.mox` 配置键名直接锚定，不再是推断。**
+
+- **判定状态**：~~❓ 存疑（**字段级语义**确实未还原）~~ → **✅ 已还原（构造函数 + `.mox` 键名双证，20 字段；见下方 2026-12-09 补证）**
+  → **✅ 一致（结构 + 字段语义均已还原；Rust 侧无对应实现 = 域外。见下方 2026-12-09 补证）**
+
+### `CFlare` 完整字段布局（构造函数 `??0CFlare@@QAE@PAVCMObjMgr@@PAVCMScene@@@Z`，`0x10017D20`）
+
+构造函数写入（`Iks3DGrp.dll.asm:42249` 起；Ghidra 独立反编译 `0x10017d20` **逐字段一致**）：
+
+| 偏移 | 类型 | 构造函数初值 | 语义（来源） | 证据 |
+|---|---|---|---|---|
+| `+0x00` | `CMScene*` | `arg_1` | 场景指针（`[ebx]` → `?GetView@CMScene` / `?GetProjection@CMScene`） | ctor `mov [esi], eax`；Update 取 `[ebx]` 调 GetView |
+| `+0x04` | `CMObjMgr*` | `arg_0` | 模型管理器 | ctor `mov [esi+4], ecx`；Update 末调 `?SetWorldMatrix@CMObjMgr` |
+| `+0x08` | `void*` | `new(0xC)` 链表头 | **`.mox` 子项链表 A**（自环初始化，`+0x18` 元素） | ctor `push 0Ch` + 自环 |
+| `+0x0C` | `void*` | `new(0xC)` 链表头 | **`.mox` 子项链表 B**（`+0x18` 元素） | ctor `push 0Ch` + 自环 |
+| `+0x10` | `Handle<Model>*` | `new(4)` 存 0 | **模型句柄**（`Open` 里由 `?OpenMObj@CMObjMgr` 写入） | `Open` `mov ecx,[esi+10h]; mov [ecx],edx` |
+| `+0x14` | `float*` | `new(0xC)` | **位置 xyz 数组指针**（`[0]=x/[4]=y/[8]=z`） | `?SetPos@CFlare` 直证 |
+| `+0x18` | `float` | 由 `Open` 写 | **光晕元素总数**（`Flare` 段遍历时把每项的 `GetIntFromIdx` **累加**，`fild` 后 `fstp [esi+18h]`）；Update 里作**除数**做归一化（`fild [var_31C] / fdiv [ebx+18h]`） | `Open` `0x1001833E..0x100183C0`；Update `0x100190B1` |
+| `+0x1C` | `float` | `1.0` | **光晕强度上限 / 当前强度**（15 次读写；自增自减后夹取到 `[0, +0x1C]`，同时作**颜色 alpha 基准**，再与 `+0x18` 归一化值相乘） | ctor `mov [esi+1Ch], 0x3F800000`；Update `0xB9A..0xC10`（`fstp [ebx+1Ch]` 在 `0x10019132`） |
+| `+0x20` | `float` | `1.0` | **`ShinyRadius`（反光半径）** —— `Open` 里 `KEY_SHINY_RADIUS` 经 `atof` 后**平方**写入 | `Open` `KEY_SHINY_RADIUS`→`fmul st,st(1)`→`fstp [esi+20h]` |
+| `+0x24` | `float` | `0.0` | **`ShinyLv`（反光强度）** | `Open` `KEY_SHINY_LEVEL` → `fstp [esi+24h]` |
+| `+0x28` | `float` | — | **`ShinyDec`（反光衰减率）** | `Open` `KEY_SHINY_DEC` → `fstp [esi+28h]` |
+| `+0x2C` | `float` | — | **`FlareInc`（光晕增强率）** | `Open` `KEY_FLARE_INC` → `fstp [esi+2Ch]` |
+| `+0x30` | `float` | — | **`FlareDec`（光晕衰减率）** | `Open` `KEY_FLARE_DEC` → `fstp [esi+30h]` |
+| `+0x34` | `float*` | `new(0x10)` | **`ShinyColor` 4×float 指针（RGBA）** —— `Open` 里 `KEY_SHINY_COLOR` 三个 `atoi` ×`1/255` 写 `[0][4][8]`，`[0Ch]` 随后由 Update 写 alpha | `Open` → `mov [ecx]/[ecx+4]/[ecx+8]`；Update `fld [ebx+34h]` |
+| `+0x38` | `void*` | `new(0x50)` | **量化颜色/强度块**（`0x50` B）。ctor 按 **4 × 5 dword** 模式初始化（stride `0x14`，每第 5 个 dword = `0x00FFFFFF`）；Update 向该块的 `+0x38`/`+0x3C`/`+0x40`/`+0x4C` 写量化的 `0xAARRGGBB` | ctor `push 50h` + `loop 4 次`（`0x10017DF6..0x10017E41`）；Update `0x10018F32/+0x38`、`0x10019193/+0x4C` |
+| `+0x3C` | `float` | `0.0` | **当前反光强度浮点值**（每帧按 `+0x2C`/`+0x30` 增减，夹取 `[0, +0x1C]`，低于 `0.01` 归 0，再量化成 `0..255` 写进 `+0x38` 块） | ctor `mov [esi+3Ch], 0`；Update `0x10018B24..0x10019169` |
+
+> **`+0x38` 诚实边界**：分配量与 ctor 初始化模式（`0x50` B / 4 × `0x14` / 每项 5 dword）**已实证**；
+> Update 写入的 4 个块内偏移（`0x38`/`0x3C`/`0x40`/`0x4C`）**也已实证**。
+> 但**块内「4 元素 × 5 dword」与 Update 那 4 个偏移的对应关系尚未完全定案**
+> —— 要 1:1 复刻该块需另立批次逐偏移读 `0x10018F00..0x100191A0`。
+> **不臆测**（红线：硬写就是编造）。
+
+**关键常量真值（`pefile` 直读 `Iks3DGrp.dll`，imagebase `0x10000000`）**：
+
+| VA | float | 用途 |
+|---|---:|---|
+| `0x100672B4` | `1.0` | Update 里到处出现的「1.0」基准（`fsub` 取补、归一化） |
+| `0x100672B8` | `0.0` | 零判定基准 |
+| `0x100672A4` | `0.5` | 量化取整的 `+0.5`（四舍五入） |
+| `0x100672B0` | `255.0` | `0..1` → `0..255` 量化 |
+| `0x100674B4` | `0.003921568859` = `1/255` | `0..255` → `0..1`（`ShinyColor` 三个分量） |
+| `0x100683CC` | `0.01` | 强度下限阈值（`+0x1C` 低于此则归 0） |
+
+**每帧流程（`?Update@CFlare@@QAEJM@Z`，`0x10018550`）—— 只列已实证的步骤**：
+1. `?GetView@CMScene` + `?GetProjection@CMScene` + `vt+0xA4`（相机/设备）取三组矩阵/状态。
+2. 对 `+0x0C` 链表逐项做屏幕投影，并用 `PtInRect` 判定可见性
+   （`0x100186xx` 有 `call ds:PtInRect`；不可见项走 `loc_10018A67` 跳过）。
+3. `+0x1C` 被读写 **15 次**，是「当前强度」：自增/自减后夹取，**`fstp [ebx+1Ch]` 在 `0x10019132`**；
+   低于 `flt_100683CC`（`0.01`）时 `mov dword ptr [ebx+1Ch], 0`。
+4. 强度量化：`fmul flt_100672B0`(`255.0`) + `fadd flt_100672A4`(`0.5`)，再 `__ftol` 取整，
+   与 `+0x34` 的 `ShinyColor` 三个分量拼成 `0xAARRGGBB`，写入 `+0x38` 块的 `+0x38`/`+0x3C`/`+0x40`/`+0x4C`
+   （`0x10018F32` / `0x10019193`）。
+5. `+0x14` 的位置 + `+0x10` 的模型句柄 → `?SetWorldMatrix@CMObjMgr`，再 `?Update@CMObjMgr`。
+
+> **诚实边界（第 2、4 步）**：`+0x24`（`ShinyLv`）在 `0x100186xx` 与 `0x10018B24` 一带**也作除数**
+> （`fdivr [ebx+24h]` / `fdiv [ebx+24h]`）；它与 `+0x1C` 的精确配比（谁是分子谁是分母）
+> 需逐条走 `0x100186B0..0x10018C00` 的浮点栈才能定死。
+> 本表只断言「`+0x24` 是参与强度归一化的除数」这一层，**不断言完整公式**。
+
+**原 `❓` 卡的第三项（`+0x19C`）说明**：`CFlare::Update` 内 **`19Ch` 出现 0 次**
+（`sed -n '43168,44313p' | grep -c '19Ch'` → `0`）。
+S2B-1 §15.3 记的「`+0x19C` = 每帧写入的角度/朝向类累加量」**在 `CFlare` 里不成立**
+—— 该观察来自**别的类**；`CFlare` 的等价物是 **`+0x3C`**。**这条要撤回。**
+
+**另撤回 §15.3 的一条「未独立复核」项**：`+0x14` 已由 ctor（`new(0Ch)`）与 `?SetPos@CFlare` **双重直证**，
+不再依赖 S2-4 原文的转述。
 
 - **原版实证**：
   - 模块：`Iks3DGrp`
@@ -496,22 +565,92 @@ S2-1a 只读了前 60 行，移交来的结论有 **3 处与完整函数不符**
   **没有**逐字段还原 1,156 行里的每个浮点常量含义 —— 这需要配 `CEffect`/`CDebris` 的初始化侧一起读，
   单函数快照无法定论字段语义。
 
-### DIF-S2-4-009 · `CDebris::Update`（`0x10015520`，2,259 B）—— 同上
+### DIF-S2-4-009 · `CDebris::Update`（`0x10015520`，2,259 B）—— **字段语义已还原**（构造函数 + `Init` 索引双证）
 
-- **判定状态**：❓ 存疑（同 DIF-S2-4-008 的缺口）
+> ✅ **2026-12-09 补证（出处：`S2B-1-存疑收口.md` §15 二次续做）**：
+> 原 `❓` 的卡点「需要 `CDebris` 构造函数体」。**构造函数与 `Init` 已全部读到，字段语义由 `Init` 的
+> 索引→字段写入对直接锚定。**
 
-- **原版实证**：
-  - 模块：`Iks3DGrp`
-  - 函数 EA：`0x10015520` = `?Update@CDebris@@QAEJM@Z`，**2,259 B**；asm 展开 **779 行**
-  - 关键事实：D3D 虚表间接调用同样**只有 1 处，落在 `vt+0xA4`**
-    ```
-    vt-calls = { 0xA4 : 1 }
-    ```
-    （与 `CFlare::Update` 完全同构 → 两者共用同一套「每帧提交」路径）
-  - 台账（`01-summaries/Iks3DGrp.md` L424）记：64 字节视图矩阵 + **`_rand` 随机散布**。
-    本批实测 `?GetView@CMScene` 的 `CODE XREF` 第一项即 `CDebris::Reset(void)+39↑p`、第二项 `CDebris::Update(float)+E↑p` ✅
-- **Rust 现状**：无对应实现
-- **行为差异摘要**：原版 `CDebris::Update` 每帧用视图矩阵 + 随机数散布碎片粒子；Rust 侧无碎片系统。
+- **判定状态**：~~❓ 存疑（同 DIF-S2-4-008 的缺口）~~ → **✅ 已还原（构造函数 + `Init` 索引双证，17 字段；见下方 2026-12-09 补证）**
+  → **✅ 一致（结构 + 字段语义均已还原；Rust 侧无对应实现 = 域外。见下方 2026-12-09 补证）**
+
+### `CDebris` 完整字段布局（构造函数 `??0CDebris@@QAE@AAVCMScene@@@Z`，`0x10014DE0`）
+
+构造函数写入（`Iks3DGrp.dll.asm:36916` 起；
+Ghidra 独立反编译 `0x10014de0` **逐字段完全一致**，可作第二意见）：
+
+| 偏移 | 类型 | 构造函数初值 | 语义（来源） | 证据 |
+|---|---|---|---|---|
+| `+0x00` | `CMScene*` | `arg_0` | 场景指针（`[ebx]` → `?GetView` / `?GetProjection`） | ctor `mov [esi], eax` |
+| `+0x04` | `void*` | `0` | **粒子输出数组指针**（Update 里 `[ebx+4]` + `idx*0x28` 写入） | ctor `mov [esi+4], 0`；Update `mov [eax+edx*8], ...` |
+| `+0x08` | `int` | `0` | **当前活跃粒子计数**（Update 清零、`Reset` 后自增） | ctor `mov [esi+8], 0`；Update `mov [ebx+8], ebp` |
+| `+0x0C` | `void*` | `0` | **粒子模板链表**（`Reset` 遍历，`[eax+4]`=首、`[eax+8]`=尾） | ctor `mov [esi+0Ch], 0`；`Reset` `mov eax,[ebx+0Ch]` |
+| `+0x10` | `int` | `300` (`0x12C`) | **粒子数量**（`Reset`/`Update` 的循环上界） | ctor `mov dword [esi+10h], 12Ch`；`Reset` `mov eax,[ebx+10h]` |
+| `+0x14` | `float` | `500.0` | **散布半径原值**（`Init` 索引 1 `atof` 原值） | ctor `0x43FA0000`；`Init` idx1 → `fst [edi+14h]` |
+| `+0x18` | `float` | `250000.0` | **`+0x14` 的平方**（`Init` 索引 1 同一值自乘）⇒ 用作**距离平方比较**（省 `sqrt`） | ctor `0x48742400`（=500²）；`Init` idx1 `fmul st,st(1)`→`fstp [edi+18h]`；Update `fcomp [ebx+18h]` |
+| `+0x1C` | `float` | `25.0` | `Init` 索引 2 的**平方值**（√=5.0）；Update 里 `fsub [ebx+1Ch]` / `fcomp [ebx+1Ch]` 参与归一化 ⇒ 区间下界 | ctor `0x41C80000`；`Init` idx2 → `fstp [edi+1Ch]` |
+| `+0x20` | `float` | `64.0` | `Init` 索引 3 的**平方值**（√=8.0）；Update `fcomp [ebx+20h]` ⇒ 区间上界 | ctor `0x42800000`；`Init` idx3 → `fstp [edi+20h]` |
+| `+0x24` | `float` | `230400.0` | `Init` 索引 4 的**平方值**（√=480.0）；Update `fsub [ebx+24h]` ⇒ 第二区间起点 | ctor `0x48610000`（=480²）；`Init` idx4 → `fstp [edi+24h]` |
+| `+0x28` | `float` | `240100.0` | `Init` 索引 5 的**平方值**（√=490.0）；Update `fsub [ebx+28h]` ⇒ 第二区间终点 | ctor `0x486A7900`（=490²）；`Init` idx5 → `fstp [edi+28h]` |
+| `+0x2C` | `float` | `2250000.0` | `Init` 索引 6 的**平方值**（√=1500.0）；Update 里 **`fld arg_0(dt); fmul [ebx+2Ch]; fcompp`** 与「到 `+0x44` 参考点的距离平方」比较 ⇒ **按 dt 缩放的存活距离门** | ctor `0x4A095440`（=1500²）；`Init` idx6 → `fstp [edi+2Ch]`；Update `0x10015520` `fmul dword ptr [ebx+2Ch]` |
+| `+0x30` | `float` | `0.04` | `Init` 索引 7 的**平方值**（√=0.2）；Update `fmul [ebx+30h]; fmul arg_0` ⇒ **粒子推进/散布速度系数** | ctor `0x3D23D70A`；`Init` idx7 → `fstp [edi+30h]` |
+| `+0x34` | `float` | `24.0` | `Init` 索引 8 的**平方值**（√≈4.899）；Update `fld [ebx+34h]` / `fdiv [ebx+34h]` ⇒ **粒子尺寸/尺度** | ctor `0x41C00000`；`Init` idx8 → `fstp [edi+34h]` |
+| `+0x38` | `float*` | `new(0x10)` 全 `1.0` | **颜色 4×float 指针（RGBA）**（`Init` idx9 `atoi` 三数 ×`1/255` 写 `[0][4][8]`，`[0Ch]`=alpha） | ctor `push 10h` + 4×`0x3F800000`；`Init` idx9 → `mov [eax]/[eax+4]/[eax+8]/[eax+0Ch]` |
+| `+0x3C` | `float` | `0.2` | **当前亮度/alpha 系数**（每帧累加夹取，参与 `0..255` 量化） | ctor `0x3E4CCCCD`；Update `fld/fst [ebx+3Ch]` ×10 |
+| `+0x40` | `int` | `1` | **「需要重置」标志**（Update 顶部 `cmp [ebx+40h],0` → 若非 0 则 `call ?Reset@CDebris` 并清 0） | ctor `mov dword [esi+40h], 1`；Update `mov [ebx+40h],1` / `mov [ebx+40h],ebp` |
+| `+0x44` | `float*` | `new(0x0C)` | **相机/参考位置 xyz 指针**（Update `[ebx+44h]` 读 `[0]/[4]/[8]` 做相对距离） | ctor `push 0Ch` → `mov [esi+44h], eax`；Update `fld [eax+8]` 等 |
+
+**⭐ 决定性证据：`CDebris::Init` 的「索引 → 字段」写入对**（`?Init@CDebris@@QAEJPBD@Z`（`0x10014F00`））
+—— 这是把 `Debris` 段配置项绑到字段的**直接映射表**，不是推断：
+
+| `GetStrFromIdx` 索引 | 写入字段 | `Init` 里的换算 |
+|---:|---|---|
+| 1 | `+0x14` | `atof` → 原值；同时 `×` 自身写 `+0x18`（平方） |
+| 2 | `+0x1C` | `atof` → `×` 同一值（平方） |
+| 3 | `+0x20` | 同上（平方） |
+| 4 | `+0x24` | 同上（平方） |
+| 5 | `+0x28` | 同上（平方） |
+| 6 | `+0x2C` | 同上（平方） |
+| 7 | `+0x30` | 同上（平方） |
+| 8 | `+0x34` | 同上（平方） |
+| 9 | `+0x38` 数组 | `strtok(",")` 三数 `atoi` ×`1/255`（= `flt_100674B4`）写 `[0][4][8]`；第 4 个写 `[0Ch]` |
+| 10 | `+0x3C` | `atof`（**不**平方） |
+
+> **注意**：`+0x14/+0x18` 与 `+0x1C..+0x34` 的「原值 + 平方」是一对，
+> 因为 Update 里做的是**距离平方比较**（`fxch`/`fsqrt` 成对出现，见 `0x10015A2E` 一带）。
+> **`+0x2C = 2250000.0 = 1500²`**（= 1500 单位）可反推其「距离阈值」语义 —— 与平方模式自洽。
+> `+0x18 = 250000.0 = 500²`、`+0x1C = 25.0`、`+0x20 = 64.0`、`+0x24 = 230400 = 480²`、
+> `+0x28 = 240100 = 490²` 均为**平方值**，与代码里 `fld X; fmul X`（`Init` 的 `fst/fmul st,st(1)`）吻合。
+
+**每帧流程（`?Update@CDebris@@QAEJM@Z`，`0x10015520`）**：
+1. `?GetView@CMScene` 取视图矩阵（`rep movsd ecx=10h` 拷 64 B 到栈）；`mov eax,[ebx]; fld [eax+20h]` 取相机位置。
+2. 算「当前点 − `[ebx+44h]` 所指的位置」的**距离平方**（`fmul` 自己 + `faddp`×2），
+   再与 **`fld arg_0(dt); fmul dword ptr [ebx+2Ch]`** 的结果做 `fcompp` 比较：
+   超阈值 ⇒ `mov dword ptr [ebx+8], 0`（清活跃计数）、把 `[ebx+44h]` 的三个 float 更新为当前点、
+   `mov dword ptr [ebx+40h], 1`、`xor eax,eax` 直接 `retn`（本帧不生成粒子）。
+   → **`+0x2C` 是「与 `dt` 相乘后」的距离门限**，不是纯距离阈值。
+3. 若 `+0x40 != 0` ⇒ `call ?Reset@CDebris`（把 `[ebx+44h]` 同步到当前位置）、`mov [ebx+40h], ebp(0)`、`retn`。
+4. `vt+0xA4`（相机/设备）+ `?GetProjection@CMScene`；遍历 `+0x0C` 链表，
+   对每个粒子算「到当前点的距离平方」，与 `+0x18` 做 `fcomp`：
+   未超阈值则用 `_rand` 重新散布（`flt_100674D4`=`1/32768`、`flt_100683C8`=`0.25`、
+   `flt_100683C4`=`0.125`、`flt_100674D0`=`π`）
+   —— **这就是台账说的「`_rand` 随机散布」，现已定位到具体常量真值**。
+5. 按 `+0x34`（尺度）、`+0x30`（系数）、`arg_0`（`dt`）组合推进位置；
+   用 `+0x1C`/`+0x20` 与 `+0x24`/`+0x28` 两段区间算 alpha 系数，
+   与 `+0x3C` 比较取小后量化 `0..255`，写入 `+0x04` 数组（stride `0x28` = 40 B，由 `lea edx,[eax+eax*4]; ...` 得出）。
+
+> **诚实边界（第 5 步）**：`+0x1C/+0x20` 与 `+0x24/+0x28` 是**两段线性插值区间**（这从
+> `fsub`/`fdivp`/`fsubr 1.0` 的成对结构可确证）；它们与 `+0x3C` 的比较取小也可确证。
+> 但**哪一段是「淡入」哪一段是「淡出」**，仅凭这两段结构无法判定 ——
+> 要定案需把 `0x100159E0..0x10015D00` 的完整浮点栈逐条走一遍，或运行期对照一个已知 `Debris` 配置。
+> **本批不臆测**（与红线 4 一致）。
+
+**另撤回台账一条误记**：台账 `01-summaries/Iks3DGrp.md:424` 记
+「64 字节视图矩阵」——**视图矩阵确实是 16×float = 64 B**（`rep movsd` 的 `ecx=10h`），
+但那是**栈上局部拷贝**，并**不是 `CDebris` 的成员字段**。本条原「沿用台账，未独立复核」的状态可关闭。
+
+**原「未独立复核」项已消除**：`_rand` 散布 ✅（见上，常量已取真值）、
+`?GetView` 调用点 ✅（`Update+E`）、`?GetView` 在 `Reset+39` 也调用 ✅。
 
 ### DIF-S2-4-010 · `CEffect::Create`（`0x10016D90`，702 B）：元素 **28 B**，找不到返回**句柄 `0`**
 

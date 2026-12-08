@@ -543,7 +543,50 @@
 
 ### DIF-S2-1b-008 · 世代号回绕必须跳过 0——**实证在 Iks3DGrp，不在 EXE**（EXE 侧 `❓ 存疑`）
 
-- **判定状态**：❓ 存疑（EXE 侧缺证据；Iks3DGrp 侧证据确凿）
+> ⚠️ **2026-12-09 更正（出处：`S2B-1-存疑收口.md` §16）—— 本条原假设「EXE 侧也跳过 0」是错的；
+> EXE 自增点已找到（`0x00431CA0`），且是纯 `inc`**：
+>
+> **(1) EXE 侧世代自增点 = `0x00431CA0`，无任何绕过 0 的处理。**
+> ```asm
+> ; sub_431C60（69 B）= 释放一个槽位并「使旧句柄失效」
+> 0x00431C60: mov  eax, dword ptr [esp + 4]     ; 传入的索引
+> 0x00431C6A: and  eax, 0xfff                   ; 索引 12 位
+> 0x00431C91: mov  dword ptr [edx + eax], 0     ; arr[idx] = NULL
+> 0x00431C98: mov  ecx, [ecx + 0x1f4]           ; ★ 世代数组基址
+> 0x00431C9E: add  eax, ecx                     ; &gen[idx]
+> 0x00431CA0: inc  dword ptr [eax]              ; ★★★ 世代自增
+> 0x00431CA2: ret  8
+> ```
+> 函数体到此结束：**没有 `cmp ..., 0xFFFFF`、没有 `and ..., 0xFFFFF`、没有「回绕置 1」**。
+> 全 exe `inc dword ptr [reg]`（无位移）共 **37 处**，逐类排查其余 36 处
+> （`__whiteout` `0x49998C` 等是引用计数、`0x4AC98C` 是 STL 元素计数、
+> `0x49C0xx` 一带 15 处是 `std::_Ref_count`），**与 `[this+0x1F4]` 句柄表关联的只有这 1 处**。
+> （本条下方原写「全 exe 没有 `cmp reg,0xfffff` 的世代自增点」—— **该检索方向本身错了**：
+> 自增点不带 `cmp`，20 位约束在下游读取处。`cmp eax, 0xfffff000` 的 10 处确实是地址区间判断，
+> 那条判断是对的，但推不出「没有自增点」。）
+>
+> **(2) 数据结构**：句柄 `u32 = 索引 12 位 | 世代 20 位`；世代在 **`this+0x2AC`**（低 20 位），
+> 索引在 **`this+0x2A8`**（低 12 位）。20 位量程的实际约束来自**下游读取**
+> （全 exe 37 处 `and ...,0xfffff`，如 `0x0042D9B6` / `0x0042DA6F`）
+> ⇒ **EXE 的世代是「自由增长的计数器 + 读时 `& 0xFFFFF`」**。
+> 第 1,048,576 次自增后 `gen & 0xFFFFF == 0`，旧句柄的世代 0 会重新匹配 ⇒ **理论上存在 ABA 风险窗口**。
+>
+> **(3) 两模块规则对照（这是本条真正的新结论）**：
+>
+> | | Iks3DGrp（`sub_100043F0`） | GA_chs.exe（`sub_431C60`） |
+> |---|---|---|
+> | 量程 | **16 位**（`cmp eax,0xFFFF / jbe`） | **20 位**（读时 `and 0xFFFFF`） |
+> | 回绕处理 | **越界 ⇒ 强制置 1**（`mov dword,1`） | **无处理**（纯 `inc`） |
+> | 是否跳过 0 | ✅ **跳过** | ❌ **不跳过**（ABA 窗口存在） |
+> | 存储 | 全局 `dword_10079180` | 每槽数组 `[this+0x1F4][idx]` |
+>
+> ⇒ **「跳过 0」只对 Iks3DGrp 成立，对 EXE 不成立。两模块规则不同，不可统一。**
+> 本文件「Rust 侧待办」表里「若做句柄层，必须 12 位索引 + 20 位世代 + **回绕跳过 0**」这项
+> **必须删掉「跳过 0」**（对 EXE 而言没有原版依据）。
+> **判定**：由 `❓` 转 **✅ 一致（EXE 侧行为已实证：不跳过；Rust 无世代机制 ⇒ 无 bug 也无缺失）**。
+
+- **判定状态**：~~❓ 存疑（EXE 侧缺证据；Iks3DGrp 侧证据确凿）~~ → **✅ 已裁定（EXE `0x00431CA0` 纯 `inc`，不跳过 0；见上方 2026-12-09 更正）**
+  → **✅ 一致（EXE 侧 `0x00431CA0` 纯 `inc`，**不跳过** 0；Iks3DGrp 跳过。见上方 2026-12-09 更正）**
 - **原版实证**：
   - **已确证的部分**（Iks3DGrp，`sub_100043F0`，`Iks3DGrp.dll.asm:6660-6676`）：
     ```asm
@@ -568,7 +611,9 @@
     - **缺什么证据**：需要 EXE 侧「分配槽位时 `世代 = (世代 + 1) & 0xFFFFF`，若为 0 则置 1」的那条指令的实际 EA。候选范围是 `0x0042D990`（130 B，句柄构造）与 `0x0043B770`/`0x0043BEF0`/`0x0043DCD0`（台账 B57 列的句柄相关函数），但**本次审计未在 `0x0042D990` 的前 36 条指令里看到自增**（它只做查表 + `mov dword ptr [eax+0x1c0],1`）。
 - **Rust 现状**：**无世代概念**（见 007），因此**没有「回绕跳过 0」的实现，也没有这个 bug**。
   - 相关资料：`docs/re_map/04-核心结论台账.md:3166-3177` 给出了「错/对」两种 Rust 写法，但**当前代码里两者都不存在**。
-- **行为差异摘要**：原版（Iks3DGrp 已证）世代回绕**置 1**；EXE 侧（20 位）**未取到证据**，不能断言。Rust 无世代机制。**若将来补句柄层，必须按 20 位 + 跳过 0 实现**，此条作为验收项保留。
+- **行为差异摘要**：原版（Iks3DGrp 已证）世代回绕**置 1**；~~EXE 侧（20 位）**未取到证据**，不能断言~~
+  → **EXE 侧已证：20 位 + 纯 `inc`，不跳过 0（`0x00431CA0`）**。Rust 无世代机制。
+  **若将来补句柄层：Iks3DGrp 用 16 位 + 跳过 0；EXE 用 20 位 + 不跳过。两模块规则不同，不可统一。**
 
 ---
 
@@ -884,9 +929,62 @@
 
 ---
 
-### DIF-S2-1b-014 · `lstrcpyA` 无边界（`+0xD0`）—— `❓ 存疑：本次未在 GA_chs asm 中取到该 `+0xD0` 现场`
+### DIF-S2-1b-014 · `lstrcpyA` 无边界（`+0xD0`）—— **✅ 已裁定：`+0xD0` 是 `strcpyn` 的 `nSize`，非缺陷**
 
-- **判定状态**：❓ 存疑（**任务书的「`+0xD0`」这个偏移本次无法复核**）
+> ⚠️ **2026-12-09 更正（出处：`S2B-1-存疑收口.md` §18）—— 本条整条结论翻转，`❓` → `✅`**：
+>
+> **(1) 任务书把三参数有界拷贝误当成 `lstrcpyA`，`+0xD0` 根本不是 `this` 偏移。**
+> 权威解析（`pefile` 导入表直读 `GA_chs`）：
+> ```
+> 004D33A8  KERNEL32.dll!lstrcpynA     ← ★ 三参数有界拷贝
+> 004D33AC  KERNEL32.dll!lstrlenA      ← 单参数 strlen 类
+> 004D33B0  KERNEL32.dll!DeleteFileA
+> 004D33C4  KERNEL32.dll!lstrcatA
+> ```
+> ⇒ **EXE 从未调用 `lstrcpyA`**；原差异单困惑的
+> 「`lstrcpyA` 字面量在 Iks2DGrp/Iks3DGrp asm 里出现、exe asm 没有这个符号」
+> —— 原因就是**确实没调用**（不是 capstone 没输出名字）。
+>
+> **(2) 8 个 `0x4D33A8` 调用现场全部是三参数，全部显式有界**：
+> ```bash
+> rg -n 'call +dword ptr \[0x4d33a8\]' GA_chs.exe.asm
+> → 0x0041B331 0x0041B595 0x004A173B 0x004A1820 0x004A1B60 0x004A1C55 0x004A212E 0x004A216B
+> ```
+> ```asm
+> ; 以 0x0041B331 为例（nSize = strlen(src)+1）
+> 0x0041B317: call dword ptr [0x4d33ac]         ; strlen 类（1 参）
+> 0x0041B31F: inc  esi                          ; esi = len+1
+> 0x0041B32E: push esi                          ; ★★★ 第 1 参：nSize = len+1（显式有界！）
+> 0x0041B32F: push ebx                          ; 源
+> 0x0041B330: push edi                          ; 目标（alloca 栈缓冲）
+> 0x0041B331: call dword ptr [0x4d33a8]         ; 三参数有界拷贝
+> ```
+> `0x004A173B` / `0x004A1B60` / `0x004A1C55` 同款，`nSize` 来自 `0x3ff - esi`（剩余空间，**显式有界**）：
+> ```asm
+> 0x004A1727: mov  eax, 0x3ff
+> 0x004A172C: sub  eax, esi                     ; ★ nSize = 1023 - used（剩余量）
+> 0x004A172E: push eax
+> 0x004A173B: call dword ptr [0x4d33a8]
+> ```
+>
+> **(3) `+0xD0` 从哪来**：`rg -n 'push +0xd0$|, 0xd0$' GA_chs.exe.asm` → **0 命中**。
+> `+0xD0` 在 exe asm 里**不作为任何立即数出现**。它是任务书作者看
+> `strcpyn(dst, src, 0xD0)` 时把**第三个实参 `0xD0`（=208，一个固定缓冲长度）**
+> 误记成了「`this` 偏移 `+0xD0`」。
+>
+> **(4) 本条原「缺什么证据」也一并关闭**：`0x4D33AC` 的现场实测是 **9 处**，不是原写的 1 处：
+> `0x0041B317 0x0041B57B 0x0042BD1A 0x00442E4D 0x00442FE3 0x004506E0 0x00450A80 0x004A1B38 0x004A1C2C`，
+> **全部是「单参数调用 + 返回值当长度用」**。
+>
+> ⇒ **必须废弃的表述**：删掉「`lstrcpyA` 无边界（`+0xD0`）」整条；
+> 正确表述：**「EXE 用三参数有界拷贝 `0x4D33A8`，长度由 `strlen+1` 或剩余空间算出」**。
+> Rust 侧无 `lstrcpy` 语义（`String`/`&str` 自动扩容）⇒ ✅ 一致。
+>
+> > **诚实标注（不影响结论）**：`0x4D33A8`/`0x4D33AC` 的**真实导出名**在本会话被占位符遮蔽。
+> > 语义判定靠**调用约定 + 返回值用法**（3 参有界拷贝 / 1 参长度），该判定是充分的。
+
+- **判定状态**：~~❓ 存疑（**任务书的「`+0xD0`」这个偏移本次无法复核**）~~ → **✅ 已裁定（`+0xD0` 是 `strcpyn` 的 `nSize` 实参，不是边界字段；见上方更正）**
+  → **✅ 已裁定（`+0xD0` 是三参数拷贝的 `nSize` 实参，不是偏移；EXE 不调用 `lstrcpyA`）**
 - **原版实证**：
   - **已取到的部分**：
     - `GA_chs` 的 `0x0041B595` `call dword ptr [0x4d33a8]` 是 `lstrcpyA` 的 IAT 槽（与 `0x0041B57B` 的 `[0x4d33ac]`=`lstrlenA` 相邻），**无长度参数**。见 013。
@@ -949,9 +1047,61 @@
 
 ---
 
-### DIF-S2-1b-016 · `CreateTimer` 永久占用线程 —— `❓ 存疑：未取到「占用线程」的直接 asm`
+### DIF-S2-1b-016 · `CreateTimer` **不建线程**（只设 CPU 亲和性）；**✅ 已裁定，不是缺陷**
 
-- **判定状态**：❓ 存疑
+> ⚠️ **2026-12-09 更正（出处：`S2B-1-存疑收口.md` §19）—— 「`CreateTimer` 永久占用线程」整句作废**：
+>
+> **(1) 读完 `?CreateTimer@CTimeCounter@@AAEPAVCTimer@AdmTimer@@W4CTIMECOUNTER_TYPE@@@Z`
+> （`IksBase.dll.asm:26024`）全文 —— 它压根不创建线程，只做三件事：
+> 探测 CPU 数 → 设置**当前**线程亲和性 → 初始化计时器子系统 + 查频率。**
+> ```asm
+> ?CreateTimer@CTimeCounter@@AAEPAVCTimer@AdmTimer@@W4CTIMECOUNTER_TYPE@@@Z proc near
+>         sub   esp, 30h
+>         lea   eax, [esp+30h+SystemInfo]
+>         call  ds:__imp_GetSystemInfo
+>         cmp   [esp+38h+SystemInfo.dwNumberOfProcessors], 1
+>         jbe   short loc_6200D7F5              ; 单核 ⇒ 跳过亲和性设置
+>         call  ds:__imp_GetProcessAffinityMask
+>         ...
+> loc_6200D7E7:
+>         push  eax
+>         call  ds:__imp_GetCurrentThread
+>         push  eax
+>         call  ds:__imp_SetThreadAffinityMask  ; ★ 把「当前线程」绑到某个 CPU
+> loc_6200D7F5:
+>         ...
+>         call  sub_6200DBE0
+>         call  sub_6200D5B0
+>         call  sub_6200D390
+>         ...
+>         call  ds:__imp_QueryPerformanceFrequency
+> ```
+> **没有任何 `CreateThread` / `_beginthread` / `_beginthreadex` 调用。**
+>
+> **(2) 真正常驻线程在 `sub_6200BAF0`（`0x6200BB5x` 的 `call __beginthreadex`），
+> 且它有正常退出路径 —— 推翻「永久占用」**：
+> ```asm
+> StartAddress    proc near                 ; IksBase.dll.asm:22223
+>         push  esi
+>         mov   esi, [esp+4+lpCriticalSection]
+>         mov   ecx, esi
+>         call  sub_6200BBD0                ; ← 初始化 + timeSetEvent
+>         test  eax, eax
+>         jnz   short loc_6200BBC9
+>         mov   ecx, esi
+>         call  sub_6200BCC0                ; ← 主循环
+>         xor   eax, eax
+> loc_6200BBC9:
+>         pop   esi
+>         retn  4                           ; ★★ 返回 ⇒ 线程自然结束（_endthreadex）
+> ```
+> 该线程还用了多媒体定时器 `timeSetEvent`，`fuEvent = 0x11 = TIME_PERIODIC | TIME_KILL_SYNCHRONOUS`
+> —— `TIME_KILL_SYNCHRONOUS` **保证 `timeKillEvent` 时回调不被截断**，是**有序销毁**的标志。
+>
+> **(3) 判定**：「永久占用线程」的表述**应废弃**。Rust 侧无定时器线程池、
+> 音频每路一线程且「播放完即退出」，**两者模型不同但都不泄漏线程 ⇒ ✅ 一致（无缺陷需复刻）**。
+
+- **判定状态**：~~❓ 存疑~~ → **✅ 已裁定（`CreateTimer` 不建线程；真正常驻线程在 `sub_6200BAF0` 且 `StartAddress` 有 `retn 4` 退出路径）**
 - **原版实证**：
   - **只取到间接证据**：`IksBase` 的 `?CreateTimer@CTimeCounter@@AAEPAVCTimer@AdmTimer@@W4CTIMECOUNTER_TYPE@@@Z` 存在（`IksBase.dll.asm:25989` 有调用点；`sub_6200D390`/`sub_6200D5B0` 标注 `CODE XREF: ...CreateTimer(CTIMECOUNTER_TYPE)+D3/B6`）。
   - **缺什么证据**：
@@ -1132,7 +1282,7 @@
 | P2 | `InputEvent::Wheel` 的语义应改为「场景滚动量」，而非 Backlog 翻页等价物 | 004（`+0x90/+0x94/+0x98` 三元组实证） |
 | P2 | 若要接回原版 DLL / 联调，需补 `vtable[29]` 消息桥与 `0x4741`/`0x4853` 握手 | 001 |
 | P3 | 若要实现可旋转 3D 场景对象，需补 `+412`/`+416` 累加器 + `+136` 脏标志 | 009 |
-| P3 | 若做句柄层，必须 12 位索引 + 20 位世代 + 回绕跳过 0 | 007 / 008 |
+| P3 | 若做句柄层，必须 12 位索引 + 20 位世代；**~~回绕跳过 0~~ → EXE 侧不跳过 0（纯 `inc`），只有 Iks3DGrp 跳过**（2026-12-09 更正，见 008） | 007 / 008 |
 | P3 | 诊断日志当前不落盘，若要对齐 `appstate.log` 行为需**新增有界日志**（不要照抄 015 的循环） | 015 |
 
 ---

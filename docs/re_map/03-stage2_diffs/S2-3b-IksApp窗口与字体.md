@@ -524,10 +524,57 @@
 
 ### DIF-S2-3b-011 · `vtable[29]` 的**字体等价路径**：`WM_PAINT` 在本批**无重排通道**
 
-- **判定状态**：❓ 存疑
+> ⚠️ **2026-12-09 更正（出处：`S2B-1-存疑收口.md` §5）——「`vtable[29]` = `+0x74`」这句必须拆开写**：
+>
+> **(1) 槽号归属错了。**
+> - **`vtable[29]`(`+0x74`) = `OnUser`，与字体无关**（原文把它当成了字体桥）。
+> - **`WM_PAINT` 走的是 `vtable[21]`(`+0x54`) = `OnPaint`（空桩）**。
+> 逐槽枚举（`??_7CAppFrame@@6B@`，`IksApp.dll.asm:20384`）：
+> ```
+> idx 0  +0x00 MsgProc       idx 21 +0x54 OnPaint           idx 29 +0x74 OnUser
+> idx 1  +0x04 sub_620E10D0  idx 22 +0x58 OnQueryEndSession idx 30 +0x7C Create
+> ```
+>
+> **(2) 原文 `❓` 缺的两个 17 字节跳转表索引数组已取到（`pefile` 直读 IksApp `.text`）**：
+> ```
+> 0x620E5114  00 01 02 09 09 03 04 05 09 09 09 09 09 09 06 07 08   (17 字节)
+> 0x620E174C  00 01 02 06 06 06 06 06 06 06 06 06 06 06 03 04 05   (17 字节)
+> ```
+> 完整分派链（`WM_PAINT` = `0x0F`）：
+> ```asm
+> ; CD3DFrame::MsgProc，0x620E4A07
+> 0x620E4A07: lea   eax, [ebp - 1]                    ; Msg - 1
+> 0x620E4A0A: cmp   eax, 0x10
+> 0x620E4A0D: ja    0x620e509e                       ; >16 → default
+> 0x620E4A15: mov   cl, byte ptr [eax + 0x620e5114]  ; ★ 索引表
+> 0x620E4A1B: jmp   dword ptr [ecx*4 + 0x620e50ec]   ; ★ 11 项跳转表
+> ```
+> `Msg=0x0F` ⇒ `eax=0x0E` ⇒ `byte_620E5114[0x0E] = 0x06` ⇒ `0x620E50EC[6] = 0x620E4C43`。
+> ```asm
+> ; 目标 0x620E4C43 —— 这就是 WM_PAINT 分支
+> 0x620E4C43: mov   eax, dword ptr [esi + 0x178]
+> 0x620E4C49: test  eax, eax
+> 0x620E4C4B: je    0x620e50d4
+> 0x620E4C51: mov   ecx, dword ptr [esi + 0x134]
+> 0x620E4C57: and   ecx, 0x22
+> 0x620E4C5A: cmp   cl, 0x22
+> 0x620E4C5D: jne   0x620e50d4
+> 0x620E4C63: mov   edx, dword ptr [esi]
+> 0x620E4C67: call  dword ptr [edx + 0x54]          ; ★ vtable[21]，不是 29
+> ```
+> ⇒ **`WM_PAINT` 确实进 `OnPaint`**（实证，不再是推断），
+> 而 `?OnPaint@CAppFrame@@MAEXXZ` 本体是**纯 `retn`**（`:1366-1369`），
+> 且 `CD3DFrame` 的 vtable（`:20467`）**没有覆盖**它。
+>
+> **(3) 结论不变**：**原版有 `WM_PAINT` 分派通道，但终点是空桩 ⇒ 不存在「`WM_PAINT` → 重排版文本」的路径。**
+> 原文「无重排通道」的结论正确，缺的只是「`WM_PAINT` 落到哪」这一步实证 —— 现已补齐。
+> **判定由 `❓` 改 `✅ 一致`。**
+
+- **判定状态**：~~❓ 存疑~~ → **✅ 一致（`WM_PAINT` 走 `vtable[21]`(+0x54)=`OnPaint` 空桩；见上方 2026-12-09 更正）**
 - **原版实证**：
   - 模块：`IksApp`
-  - **`vtable[29]` = `+0x74`** —— 已在 S2-1a / S2-1b 证实，**本批按任务书不重审**
+  - ~~**`vtable[29]` = `+0x74`**~~ —— ⚠️ **2026-12-09 更正：槽号错。`vtable[29]`=`+0x74`=`OnUser`（与字体无关）；
+    `WM_PAINT` 的实际落点是 `vtable[21]`(`+0x54`)=`OnPaint`（空桩）。见本节顶部更正块。**
   - **本批要回答的是「字体相关消息有没有等价路径」，实测结果如下：**
     1. **`CAppFrame::OnPaint` = `retn`（空函数）**
        （`IksApp.dll.asm:1366-1369`）：
