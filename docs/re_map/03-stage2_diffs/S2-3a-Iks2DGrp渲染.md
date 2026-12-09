@@ -585,58 +585,60 @@ loc_620E1098:
 
 ### DIF-S2-3a-007 · ★★★ D3DRS 常量表：任务书给的编号**与 D3D8 枚举不符**，asm 实证为准
 
-- **判定状态**：⚠️ **差异**（差异在**任务书的常量表**，不在 Rust）
+- **判定状态**：⚠️ 差异（**在任务书与本节的编号↔名称对应表**，不在 Rust；Iks2DGrp 从不设 `ZENABLE`/`ZWRITEENABLE`，Rust `depth_stencil: None` 对 2D 精灵是正确的）
 - **原版实证**：
   - 模块：`Iks2DGrp`
   - 函数 EA：`0x6208DF00`（`sub_6208DF00`，D3D8 设备初始化序列，589 B）
   - 关键汇编（**逐条对照，`push 值` 在前、`push 状态号` 在后**）：
     ```asm
     ; 0x6208DF00 —— 完整 RenderState 设置序列
-    push 1  / push 1Bh   ; D3DRS_ALPHABLENDENABLE = 27 = 0x1B   ✅ 与任务书一致
-    push 1  / push 0Fh   ; D3DRS_ZENABLE          = 15 = 0x0F   ❌ 任务书写 0x1D
-    push 0  / push 18h   ; D3DRS_ZWRITEENABLE     = 24 = 0x18   ❌ 任务书写 0x89
-    push 5  / push 19h   ; D3DRS_CULLMODE        = 25 = 0x19
-    push 1  / push 0ABh  ; D3DRS_COLORWRITEENABLE =171 = 0xAB
-    push 5  / push 13h   ; D3DRS_SRCBLEND        = 19 = 0x13   ❌ 任务书写 9
-    push 6  / push 14h   ; D3DRS_DESTBLEND       = 20 = 0x14   ❌ 任务书写 0x16
-    push 1  / push 8Dh   ; D3DRS_SHADEMODE?      =141 = 0x8D
-    push 1  / push 91h   ; D3DRS_?              =145 = 0x91
-    push 0  / push 1Dh   ; D3DRS_?              = 29 = 0x1D
-    push 3  / push 8     ; D3DRS_?              =  8
-    push 2  / push 9     ; D3DRS_?              =  9
-    push 0  / push 34h   ; D3DRS_?              = 52 = 0x34
-    push 1  / push 16h   ; D3DRS_?              = 22 = 0x16
-    push 1  / push 1Ah   ; D3DRS_?              = 26 = 0x1A
-    push 0  / push 1Ch   ; D3DRS_?              = 28 = 0x1C
-    push 1  / push 88h   ; D3DRS_?              =136 = 0x88
-    push 0  / push 89h   ; D3DRS_?              =137 = 0x89
-    push 0  / push 0A1h  ; D3DRS_?              =161 = 0xA1
+    push 1  / push 1Bh   ; 27 = D3DRS_ALPHABLENDENABLE      = 1  ✅
+    push 1  / push 0Fh   ; 15 = D3DRS_ALPHATESTENABLE      = 1  （旧文档误标 ZENABLE）
+    push 0  / push 18h   ; 24 = D3DRS_ALPHAREF             = 0  （旧文档误标 ZWRITEENABLE）
+    push 5  / push 19h   ; 25 = D3DRS_ALPHAFUNC            = 5  （旧文档误标 CULLMODE；5 = D3DCMP_ALWAYS）
+    push 1  / push 0ABh  ; 171 = D3DRS_BLENDOP             = 1  （旧文档误标 COLORWRITEENABLE，那是 168=0xA8）
+    push 5  / push 13h   ; 19 = D3DRS_SRCBLEND             = 5  = D3DBLEND_SRCALPHA
+    push 6  / push 14h   ; 20 = D3DRS_DESTBLEND            = 6  = D3DBLEND_INVSRCALPHA
+    push 1  / push 8Dh   ; 141 = D3DRS_COLORVERTEX         = 1
+    push 1  / push 91h   ; 145 = D3DRS_DIFFUSEMATERIALSOURCE = 1
+    push 0  / push 1Dh   ; 29 = D3DRS_SPECULARENABLE      = 0
+    push 3  / push 8     ;  8 = D3DRS_FILLMODE            = 3  = D3DFILL_SOLID
+    push 2  / push 9     ;  9 = D3DRS_SHADEMODE           = 2  = D3DSHADE_GOURAUD
+    push 0  / push 34h   ; 52 = D3DRS_STENCILENABLE       = 0
+    push 1  / push 16h   ; 22 = D3DRS_CULLMODE            = 1  = D3DCULL_NONE
+    push 1  / push 1Ah   ; 26 = D3DRS_DITHERENABLE        = 1
+    push 0  / push 1Ch   ; 28 = D3DRS_FOGENABLE           = 0
+    push 1  / push 88h   ; 136 = D3DRS_CLIPPING            = 1
+    push 0  / push 89h   ; 137 = D3DRS_LIGHTING            = 0
+    push 0  / push 0A1h  ; 161 = D3DRS_MULTISAMPLEANTIALIAS = 0
     ```
-  - **D3D8 官方枚举对照**（`d3d8types.h`）：
-    | 状态 | 官方值 | 本 asm 里出现的位置 |
+- **D3D8/D3D9 `D3DRENDERSTATETYPE` 权威值**（取自 `vendor/windows-0.58.0` 的 `D3DRS_*` 定义）：
+    | 状态 | 官方值 | 本 asm 是否设置 |
     |---|---:|---|
-    | `D3DRS_ZENABLE` | **7** | ❌ 本序列里没有 `push 7` |
-    | `D3DRS_ZWRITEENABLE` | **14 = 0x0E** | ❌ 本序列里没有 `push 0Eh` |
+    | `D3DRS_ZENABLE` | **7** | ❌ **本函数完全没设**（全 Iks2DGrp 内 `push 7` 也不在 `/C8` 槽前） |
+    | `D3DRS_ZWRITEENABLE` | **14 = 0x0E** | ❌ **本函数完全没设** |
+    | `D3DRS_ALPHATESTENABLE` | **15 = 0x0F** | ✅ `push 1 / push 0Fh` |
+    | `D3DRS_ALPHAREF` | **24 = 0x18** | ✅ `push 0 / push 18h` |
+    | `D3DRS_ALPHAFUNC` | **25 = 0x19** | ✅ `push 5 / push 19h`（`D3DCMP_ALWAYS`） |
     | `D3DRS_SRCBLEND` | **19 = 0x13** | ✅ `push 5 / push 13h` |
     | `D3DRS_DESTBLEND` | **20 = 0x14** | ✅ `push 6 / push 14h` |
-    | `D3DRS_ALPHABLENDENABLE` | **27 = 0x1B** | ✅ `push 1 / push 1Bh` |
-- **Rust 现状**：`crates/rt-gfx/src/renderer.rs:1435-1500`（管线构建）、
-  `crates/rt-gfx/src/renderer.rs:1485`（`depth_stencil: None`）、`:1428`（注释「无 depth」）
-- **行为差异摘要**：
-  - **任务书 B-9 的 D3DRS 表有 3 处错**：`SRCBLEND` 不是 `9` 是 `0x13`、
-    `DESTBLEND` 不是 `0x16` 是 `0x14`、`ZENABLE` 不是 `0x1D` 是 `7`、
-    `ZWRITEENABLE` 不是 `0x89` 是 `0x0E`。
-  - Rust 侧**根本没实现 D3DRS/Z 相关状态**（wgpu 管线 `depth_stencil: None`）——
-    **对本作 2D 精灵渲染这是正确的**：原版 ZENABLE=0/ZWRITE=0，也不做深度测试。
-  - **真正需要注意的是 `SRCBLEND=5`（`D3DBLEND_SRCALPHA`）与 `DESTBLEND=6`
-    （`D3DBLEND_INVSRCALPHA`）** —— 与 Rust 的 `wgpu::BlendState::ALPHA_BLENDING`
-    （`SrcAlpha` / `OneMinusSrcAlpha`）**完全等价**，✅ 一致。
-    `push 5/push 13h` 与 `push 6/push 14h` 都是常量，**说明这个初始化只设了一种混合模式**；
-    另一条加法混合路径在 `0x6208DBA0`（见 DIF-S2-3a-008）。
+- **行为差异摘要**：⚠️ **差异全部落在文档的编号↔名称对应上，Rust 侧无差异** —— 原表把状态名几乎全部错配：`0x0F` 是 `ALPHATESTENABLE` 而非 `ZENABLE`；`0x18` 是 `ALPHAREF` 而非 `ZWRITEENABLE`；`0x19` 是 `ALPHAFUNC` 而非 `CULLMODE`；**`0xAB` 是 `BLENDOP` 而非 `COLORWRITEENABLE`**（后者是 `0xA8`）。「任务书 3 处错」方向对，但它给出的替换值同样错，不能直接采信。关键事实订正：Iks2DGrp **从不设置 `ZENABLE`(7)/`ZWRITEENABLE`(14)**，故旧结论「原版 ZENABLE=0/ZWRITE=0」无依据；正确表述是「原版 2D 初始化对 Z 状态不作任何设置，沿用驱动默认」（`CreateDepthStencilSurface`/`EnableAutoDepthStencil` 在全部 6 个二进制内均 0 命中，佐证不建深度缓冲）。与 Rust 一致性：`renderer.rs:1485 depth_stencil: None` 对 2D 精灵**行为等价**，`SRCBLEND=5`+`DESTBLEND=6` 与 wgpu `ALPHA_BLENDING` **完全等价** ✅。
+  - **原表把状态名几乎全部错配**：`0x0F` 是 `ALPHATESTENABLE` 而非 `ZENABLE`；`0x18` 是 `ALPHAREF` 而非 `ZWRITEENABLE`；
+    `0x19` 是 `ALPHAFUNC` 而非 `CULLMODE`；**`0xAB` 是 `BLENDOP` 而非 `COLORWRITEENABLE`**（后者是 `0xA8`）。
+    「任务书 3 处错」的说法方向对，但它给出的替换值同样错，不能直接采信。
+  - **关键事实订正**：Iks2DGrp **从不设置 `ZENABLE`(7) / `ZWRITEENABLE`(14)**（全 Iks2DGrp 内这两个状态号都不在 `/C8` 槽前出现），
+    因此旧结论「原版 ZENABLE=0/ZWRITE=0」**没有依据**；正确表述是「原版在 2D 初始化里对 Z 状态不作任何设置，沿用驱动默认」。
+    （`CreateDepthStencilSurface` / `EnableAutoDepthStencil` 在全部 6 个二进制内均 0 命中，佐证本作不建深度缓冲。）
+  - **与 Rust 的一致性**：`crates/rt-gfx/src/renderer.rs:1485 depth_stencil: None`、`:1428` 注释「无 depth」——
+    对 2D 精灵渲染**行为等价**；`SRCBLEND=5`(`SRCALPHA`) + `DESTBLEND=6`(`INVSRCALPHA`) 与 Rust 的
+    `wgpu::BlendState::ALPHA_BLENDING`(`SrcAlpha`/`OneMinusSrcAlpha`) **完全等价** ✅。
+  - `push 5/push 13h` 与 `push 6/push 14h` 都是常量 ⇒ 此初始化只设一种混合模式；另一条加法混合路径在 `0x6208DBA0`（见 `DIF-S2-3a-008`）。
 
 > **★ 这条差异单的价值**：任务书 B-9 的错表如果被下游代理当真，会去 Rust 里找
-> 「`ZENABLE=0x1D` 为什么没实现」—— 那是把**EXE/Iks3DGrp 的 D3D8 用法**错记成 Iks2DGrp。
-> 本批以 asm 实证为准：**Iks2DGrp 的 ZENABLE=7、ZWRITE=0x0E、SRC=0x13、DEST=0x14**。
+> 「`ZENABLE=0x1D` 为什么没实现」—— 那是把**别处的 D3DRS 用法**错记成 Iks2DGrp。
+> 本批以 asm + D3D 枚举实证为准：**Iks2DGrp 不设 ZENABLE/ZWRITEENABLE；`SRCBLEND=0x13`、`DESTBLEND=0x14`、`BLENDOP=0xAB`、`ALPHATEST=0x0F`、`ALPHAREF=0x18`、`ALPHAFUNC=0x19`。**
+> 另注：`Iks3DGrp` 的 `sub_10007C10`（asm L12472/L12912）设的 `1Dh`=29 是 **`SPECULARENABLE`**，
+> 而 `docs/re_map/01-summaries/Iks3DGrp.md:202` 把它标成 `D3DRS_ZENABLE` —— 同一类误标，需一并订正（该文件不归本单改）。
 
 ### DIF-S2-3a-008 · 加法混合来自 `flags & 2`，Rust 已实现但只在 Title 接上
 
