@@ -2348,8 +2348,31 @@ impl AdvScene {
             // 所以「按一次 Esc 同时关了 backlog 又关了自动」在原版里不会发生。
             InputEvent::Cancel => self.handle_cancel(),
             // 滚轮：原版 `IksApp!MsgProc` (`0x620E1410` `case 0x20A`) → `0x4048E0` →
-            // ADV 场景 `vtable[+0x54]` (`0x418140`) → `0x418180` → `0x44DFA0`，
-            // 与按键滚动 (`0x418210`) 共用 `scene+0x50` 滚动/Backlog 引擎。
+            // ADV 场景 `vtable[+0x54]` (`0x418140`) → `0x418180` → `0x44DFA0`
+            // （`0x418140` 只把 `zDelta` 登记进 `+0x3a58/+0x3a60`，下一帧 `0x418180` 消费）。
+            //
+            // # ⚠ 但这条链在 ADV 场景里**恒为死路** —— 本分支是**移植侧扩展**
+            //
+            // `0x418180` 在调 `0x44DFA0` 前有三道非零闸门：
+            //   `0x004181A6: cmp dword ptr [esi + 0x31d8], edi`  ← ★ 恒为 0
+            //   `0x004181AE: cmp dword ptr [esi + 0x31d4], edi`
+            //   `0x004181B6: cmp dword ptr [esi + 0x224],  edi`
+            // 而 `[scene+0x31D8]` / `[scene+0x31D4]` 在**整个 EXE 里没有任何写入点**
+            // （全 6 个 asm 文件里 `0x31d8` 共 12 处，全是 `mov eax,[..]` 或
+            // `cmp [..],edi` 形态的**读**；不存在 `mov dword ptr [reg+0x31d8], src`）。
+            //
+            // ⇒ 原版 ADV 下滚轮在 `0x004181A6` 就 `je 0x4181da` 返回
+            //   （`0x00418185: xor edi,edi` ⇒ `edi` 恒 0），`0x44DFA0` 不会被调用，
+            //   **滚轮在原版 ADV 里不产生任何可见效果**。
+            //
+            // 所以下面这段「滚轮开/翻 Backlog」是**原版没接线、我们补的便利行为**，
+            // 不是对原版行为的还原。判定与完整证据见
+            // `docs/re_map/03-stage2_diffs/S2-1b-ADV驱动与Backlog与输入分发.md`
+            // 的 DIF-S2-1b-004「★ 2026-12-09 字节级复核」。
+            //
+            // 另一个独立佐证：没有任何 vtable 槽指向 `sub_425970`/`sub_425A70`
+            // （backlog 翻页），它们的调用点全在键盘/定时器路径上 —— 滚轮结构上
+            // 就不可能翻 Backlog。
             InputEvent::Wheel { delta } => {
                 let steps = delta.unsigned_abs().min(20);
                 if delta > 0 {
@@ -2635,6 +2658,84 @@ impl AdvScene {
 
     /// 选项框打开时的按键处理。返回 `true` = 这个事件已经被吃掉了。
     ///
+    /// # ★ `Left` ≡ `Up`、`Right` ≡ `Down`（`0x423C94` 跳转表，机器码直证）
+    ///
+    /// 原版的选项光标**同时接受上下和左右方向键**，且两组键走**完全相同的分支**。
+    /// `sub_4239D0`（`0x004239D0`）的键分派是「`key-9` 查 32 项索引表 → 二级跳转表」：
+    ///
+    /// ```asm
+    /// ; 只有「state ∈ {5,6,8}」且「选项对象 [esi+0x148] != 0」才走到这张表
+    /// 0x00423A53: mov      ecx, dword ptr [esi + 0x148]   ; 选项对象
+    /// 0x00423A76: cmp      ecx, ebx
+    /// 0x00423A78: je       0x423ae2                       ; 无选项 ⇒ 只认回车
+    /// 0x00423A7A: lea      eax, [edi - 9]                 ; edi = 按键码
+    /// 0x00423A7D: cmp      eax, 0x1f
+    /// 0x00423A80: ja       0x423bd9                       ; 越界 ⇒ default
+    /// 0x00423A88: mov      dl, byte ptr [eax + 0x423ca8]  ; 索引表
+    /// 0x00423A8E: jmp      dword ptr [edx*4 + 0x423c94]   ; 二级跳转表
+    /// ```
+    ///
+    /// 索引表 `0x00423CA8` + 跳转表 `0x00423C94` 的**原始字节**（`pefile` 直读
+    /// `GA_chs.exe`，不是从 asm 猜的）给出四组归一化：
+    ///
+    /// | 键码 | 键 | 索引 | 二级目标 | 语义 |
+    /// |---|---|---|---|---|
+    /// | `0x26` | `Up`    | 2 | `0x00423BBD` | 上一条 |
+    /// | `0x25` | `Left`  | 2 | `0x00423BBD` | **同上一条** |
+    /// | `0x28` | `Down`  | 3 | `0x00423B9C` | 下一条 |
+    /// | `0x27` | `Right` | 3 | `0x00423B9C` | **同下一条** |
+    ///
+    /// `0x00423BBD` 与 `0x00423B9C` 都是「`mov ecx,[esi+0x148]` + `call`」的两条指令：
+    /// `0x00423BBD` → `sub_402670`（`0x00402670`，光标上移）、
+    /// `0x00423B9C` → `sub_4026E0`（`0x004026E0`，光标下移）。
+    /// 两组**共享同一个目标地址**，不是「相似实现」而是「同一个入口」——
+    /// 这比文档 `docs/31-输入映射.md` L153-154 的表述更硬（那里只写了两者并列）。
+    ///
+    /// ## ★ 第二张独立表给出**同样的归一化**（state 16 / Backlog）
+    ///
+    /// 原版 state 16（Backlog 打开）走的是**另一套**分派——`0x00423B0C`：
+    ///
+    /// ```asm
+    /// 0x00423B0C: lea      eax, [edi - 9]
+    /// 0x00423B0F: cmp      eax, 0x1f
+    /// 0x00423B12: ja       0x423bd9                       ; 越界 ⇒ default
+    /// 0x00423B1A: mov      cl, byte ptr [eax + 0x423ce4]  ; ★ 另一张索引表
+    /// 0x00423B20: jmp      dword ptr [ecx*4 + 0x423cc8]   ; ★ 另一张跳转表
+    /// ```
+    ///
+    /// 表 `0x00423CE4`（索引）/ `0x00423CC8`（跳转，7 槽）实测：
+    ///
+    /// | 键码 | 键 | 索引 | 二级目标 | 最终 |
+    /// |---|---|---|---|---|
+    /// | `0x25` | `Left`  | 4 | `0x00423B85` | `sub_402670` 上移 |
+    /// | `0x26` | `Up`    | 4 | `0x00423B85` | `sub_402670` 上移 |
+    /// | `0x27` | `Right` | 5 | `0x00423B96` | `sub_4026E0` 下移 |
+    /// | `0x28` | `Down`  | 5 | `0x00423B96` | `sub_4026E0` 下移 |
+    /// | `0x21` | `PageUp`   | 2 | `0x00423B27` | `sub_425970` Backlog 上翻 |
+    /// | `0x22` | `PageDown` | 3 | `0x00423B6C` | `sub_425A70` Backlog 下翻 |
+    ///
+    /// ⇒ 两张表**互相独立、结论一致**：`Left≡Up`、`Right≡Down`。
+    /// 而且 state 16 里左右键走的是**选项游标**（`sub_4026xx`），
+    /// **不是** Backlog 翻页（`sub_4259xx`）—— 翻页只认 PageUp/PageDown。
+    ///
+    /// # ⚠ 作用域：只在这个函数里，**绝不进 `handle()` 的主 `match`**
+    ///
+    /// 两点理由，缺一不可：
+    ///
+    /// 1. **无选项时左右键必须无效**。state 5/6/8 那条表在
+    ///    `0x00423A78: je 0x423ae2` 处分叉：`[esi+0x148]`（选项对象）为 0 就直接
+    ///    `je 0x423ae2`，那条路径**只认回车 `0x0D`** 与 `0x20`(Space)，
+    ///    左右键不会翻页也不会推进。
+    /// 2. **左右键永远不该碰 Backlog 翻页**。上表已证：state 16 里
+    ///    `0x25..0x28` 指向 `sub_4026xx`，`sub_425970`/`sub_425A70` 只由
+    ///    `0x21`/`0x22` 触发。
+    ///
+    /// 两条 `sub_4026xx` 自己还会再挡一次：`sub_402670` 开头是
+    /// `cmp dword ptr [esi + 0x34], 3 / jne 0x4026d9`——选项对象没进入「收选项」
+    /// 状态就早退。所以即使左右键被分派到它们，没有选项框时也**什么都没发生**。
+    ///
+    /// ⇒ 放进 `handle()` 主 `match` 会让「无选项时按左右键」开始翻页，那是原版没有的行为。
+    ///
     /// # 为什么方向键要循环
     ///
     /// 原版 `sub_4202C0` 收选项时光标是 `this[14]`，上下移动**没有越界钳制**
@@ -2648,6 +2749,21 @@ impl AdvScene {
             return false;
         };
         let count = state.layout.count();
+        // ★ 左右方向键**先归一化**成上下，再进下面的分支。
+        //
+        // 这样写而不是在下面加 `InputEvent::Left =>` 分支，有两个理由：
+        // 1. 原版就是**同一个目标地址**（`0x423BBD` / `0x423B9C` 两组共享入口，
+        //    见函数文档的字节表），归一化是对「同一个入口」最直译的建模；
+        // 2. 复制一份上移/下移逻辑迟早会漂移 —— 归一化让「左右 ≠ 上下」在
+        //    结构上不可能发生。
+        //
+        // ⚠ 只在**这个函数内**归一化：调用方 [`Self::handle`] 已经把
+        // 「选项框没开」的情形挡在外面了，所以不会污染正文推进。
+        let event = match event {
+            InputEvent::Left => InputEvent::Up,
+            InputEvent::Right => InputEvent::Down,
+            other => other,
+        };
         match event {
             InputEvent::Up => {
                 if count > 0 {
@@ -6335,6 +6451,133 @@ mod tests {
         // 恢复 UI 显示后恢复正常响应
         scene.ui_visible = true;
         assert!(scene.handle_choice_key(InputEvent::Down));
+        assert_eq!(scene.choice.as_ref().unwrap().cursor, Some(1));
+    }
+
+    #[test]
+    fn choice_left_right_are_normalized_to_up_down() {
+        // 原版 `0x00423CA8` 索引表把 `0x25`(Left) 归到与 `0x26`(Up) 同一索引 2，
+        // `0x27`(Right) 归到与 `0x28`(Down) 同一索引 3 —— 两组共享同一目标地址
+        // （`0x00423BBD` / `0x00423B9C`）。本测试逐项钉住这个等价关系。
+        let mk = || {
+            make_scene(
+                "IDS0001:{\n@(ss\n\\SelStart(0)\nOptA\nOptB\n@)ss\n@1(\nAfter\n@@)\n}/",
+            )
+        };
+
+        // Left 与 Up 在**每一格**上的效果必须完全相同（含 0 → 末尾的回绕）。
+        let mut a = mk();
+        let mut b = mk();
+        for step in 0..4 {
+            assert!(a.handle_choice_key(InputEvent::Left));
+            assert!(b.handle_choice_key(InputEvent::Up));
+            assert_eq!(
+                a.choice.as_ref().unwrap().cursor,
+                b.choice.as_ref().unwrap().cursor,
+                "第 {step} 次：Left 与 Up 的光标必须一致"
+            );
+        }
+
+        // Right 与 Down 同理。
+        let mut a = mk();
+        let mut b = mk();
+        for step in 0..5 {
+            assert!(a.handle_choice_key(InputEvent::Right));
+            assert!(b.handle_choice_key(InputEvent::Down));
+            assert_eq!(
+                a.choice.as_ref().unwrap().cursor,
+                b.choice.as_ref().unwrap().cursor,
+                "第 {step} 次：Right 与 Down 的光标必须一致"
+            );
+        }
+    }
+
+    #[test]
+    fn left_right_do_not_advance_dialogue_without_choice() {
+        // ★ 作用域回归：**无选项时按左右键必须什么都不做**。
+        //
+        // 原版 `0x00423A78`：`[esi+0x148]`（选项对象）为 0 ⇒ `je 0x423ae2`，
+        // 那条路径**只认回车 0x0D**，方向键一律落空。
+        // 所以本模式里把 Left/Right 放进 `handle()` 主 `match` 是**越界实现**。
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n}/");
+        assert!(scene.choice.is_none());
+        let pages = scene.pages_shown;
+
+        scene.handle(InputEvent::Left);
+        scene.handle(InputEvent::Right);
+        assert_eq!(
+            scene.pages_shown, pages,
+            "无选项时左右方向键**不得**推进台词（原版 0x423A78 走只认回车的分支）"
+        );
+
+        // 反向对照：同一场景下回车确实推进 —— 证明上面「没推进」不是因为这个场景推不动。
+        // （首次回车只跳过打字机动画，`skip_page()` 把这个前提显式做掉。）
+        scene.typing.skip_page();
+        scene.handle(InputEvent::Confirm);
+        assert_ne!(scene.pages_shown, pages, "回车必须推进，否则上面的断言无意义");
+    }
+
+    #[test]
+    fn left_right_do_not_open_or_page_backlog() {
+        // ★ 作用域回归：**Backlog 里按左右键不翻页**。
+        //
+        // 原版 state 16 走 `0x00423B0C` 那套表（索引 `0x00423CE4` / 跳转 `0x00423CC8`）：
+        // `0x25`/`0x26` → 索引 4 → `sub_402670`（**选项游标**上移），
+        // `0x27`/`0x28` → 索引 5 → `sub_4026E0`（选项游标下移），
+        // 而 Backlog 翻页 `sub_425970`/`sub_425A70` 只挂在 `0x21`/`0x22`（索引 2/3）。
+        //
+        // 也就是说左右键在 state 16 里**有分派**，但去的是选项游标、不是翻页；
+        // 无选项时 `sub_402670` 又被自己的 `cmp [esi+0x34],3` 挡住 ⇒ 净效果是「什么都不动」。
+        // 本测试钉住的正是这个净效果：Backlog 的可见行不得因左右键改变。
+        let mut scene = make_scene(
+            "IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n@1(\nPage 3\n@@)\n}/",
+        );
+        assert!(!scene.in_backlog);
+
+        // 上滚能打开 Backlog（既有行为），作为「Backlog 通路本身是通的」的对照。
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog, "BacklogPrev 必须能打开 Backlog");
+
+        // 用 `visible_lines()` 判断游标没动 —— `backlog.rs` 归另一个代理改，
+        // 这里不新增仅供测试的访问器，只用它已有的 `pub(crate)` 接口。
+        let view_before = scene.backlog.visible_lines();
+        assert!(!view_before.is_empty(), "Backlog 打开后应有可见行");
+        scene.handle(InputEvent::Left);
+        scene.handle(InputEvent::Right);
+        assert!(scene.in_backlog, "左右键不得关闭 Backlog");
+        assert_eq!(
+            scene.backlog.visible_lines(),
+            view_before,
+            "左右键不得在 Backlog 内翻动（原版 state 16 表里没有 0x25..0x28 分支）"
+        );
+    }
+
+    #[test]
+    fn choice_left_right_move_the_cursor_not_stay_put() {
+        // 曾经 `Left`/`Right` 完全没处理 ⇒ `handle_choice_key` 返回 false，
+        // 事件穿透到 `handle()` 的 `_ => {}`，选项框里按左右键**毫无反应**。
+        // 这条断言钉住「确实动了」，而不只是「返回 true」。
+        let mut scene = make_scene(
+            "IDS0001:{\n@(ss\n\\SelStart(0)\nOptA\nOptB\n@)ss\n@1(\nAfter\n@@)\n}/",
+        );
+        assert_eq!(scene.choice.as_ref().unwrap().cursor, None);
+
+        assert!(scene.handle_choice_key(InputEvent::Right));
+        assert_eq!(
+            scene.choice.as_ref().unwrap().cursor,
+            Some(1),
+            "Right 必须把光标从 None(0) 下移到第 2 项"
+        );
+
+        assert!(scene.handle_choice_key(InputEvent::Left));
+        assert_eq!(
+            scene.choice.as_ref().unwrap().cursor,
+            Some(0),
+            "Left 必须把光标移回第 1 项"
+        );
+
+        // None → Right 落到 1，再 Left 回 0（2 项脚本的完整闭环）。
+        assert!(scene.handle_choice_key(InputEvent::Right));
         assert_eq!(scene.choice.as_ref().unwrap().cursor, Some(1));
     }
 

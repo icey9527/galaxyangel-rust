@@ -330,20 +330,28 @@ fn run_script(name: &str, pak: u32, script: scn_parser::Script) -> Report {
                 break;
             }
             Err(e) => {
-                // 单步配额用尽**不是**脚本的毛病，是「当前状态无出口」。
+                // # 这个分支目前**不可达**（保留为防御，别删）
                 //
-                // 典型例子 `7090.scn`：选项中枢由前置剧情写入的 flag 门控，
-                // 冷启动时这些 flag 全 0 ⇒ 原版在这个状态下同样会一直转。
-                // 原版玩家走不到这个状态（入边图证明 flag 早已置好）。
+                // `AdvDriver::advance()` 的契约是「VM 错误一律包装成
+                // `Advance::Stalled` 交出来」，`advance_inner()` 里唯一的
+                // `Err` 出口（`vm.step()` 失败）当场就转成了 `Stalled`。
+                // 所以真正会走到的是上面那个 `Ok(Advance::Stalled { .. })`
+                // 分支，分类逻辑也已经在那里做完了（含 `conds_false` 判据）。
                 //
-                // 所以单独归类，不让它污染「真失败」的统计。
-                if matches!(e, rt_vm::VmError::StepLimitExceeded { .. }) {
-                    report.outcome = Outcome::NeedsPrecedingState;
-                    report.detail = format!("当前状态无出口，疑似缺少前置剧情写入的全局 flag：{e}");
-                } else {
-                    report.outcome = Outcome::Stalled;
-                    report.detail = format!("VM 错误: {e}");
-                }
+                // # 为什么这里**不能**判 `NeedsPrecedingState`
+                //
+                // 这里曾经写的是「只要是 `StepLimitExceeded` 就算缺前置状态」。
+                // 那个判据少了最关键的一半：`adv_driver` 区分「数据门控」与
+                // 「无条件自旋」靠的是**这期间有没有条件判假**
+                // （`vm.stats().conds_false` 有没有涨）—— 一个 `:L1 >L1`
+                // 的死循环同样会用尽配额，但它跟前置 flag 毫无关系。
+                //
+                // sweep 拿不到 `VmStats`（`AdvDriver` 没有暴露），所以这里
+                // **没有证据**做那个判断。没有证据就不下结论：如实报成
+                // `Stalled`（真缺陷），让人来查，而不是悄悄归进「不算缺陷」
+                // 那一栏把它藏起来。
+                report.outcome = Outcome::Stalled;
+                report.detail = format!("VM 错误（未经 conds_false 判据分类）: {e}");
                 finished = true;
                 break;
             }
@@ -408,11 +416,30 @@ fn collect_scripts(limit: Option<usize>) -> Vec<(String, u32, Vec<u8>)> {
             continue;
         };
         out.push((name.to_owned(), pak, bytes));
-        if let Some(n) = limit {
-            if out.len() >= n {
-                break;
-            }
-        }
+    }
+    // 按文件名排序后再截断、再返回。
+    //
+    // # 为什么必须排（否则 `--limit` 都不可复现）
+    //
+    // `NameTable::iter_names()` 是 `HashMap::values()`（见 `nametable/src/lib.rs`
+    // 的 `by_hash`），**迭代顺序每次进程启动都不同**。不排的话：
+    //
+    // * `--verbose` 那 317 行每次顺序都不一样 —— 两次 `--sweep` 无法逐行 diff，
+    //   而这正是 `adv_driver.rs` 里 `unimplemented` 用 `BTreeMap` 的理由，
+    //   同一个要求在这里被漏掉了；
+    // * `--limit N` 取到的是**随机 N 个**脚本，不是「前 N 个」。
+    //   调试时想「先跑一小批」根本没法复现 —— 实测 `--limit 12` 连跑两次
+    //   拿到的是两组完全不同的脚本。
+    //
+    // **排序必须在截断之前**：先 `break` 再排，留下来的仍是随机那 N 个，
+    // 只是把它们的内部顺序排了一下，`--limit` 依旧不可复现。
+    //
+    // 排序键只用文件名：名字在名字表里已统一 `to_ascii_lowercase()`
+    // （`NameTable::insert`），所以排序结果与平台大小写规则无关。
+    // 同名不同 pak 的情况不存在（哈希唯一），不需要第二关键字。
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some(n) = limit {
+        out.truncate(n);
     }
     println!(
         "名字表里 .scn：{scn_seen} 条，容器里找到 {} 条，缺失 {scn_missing} 条",

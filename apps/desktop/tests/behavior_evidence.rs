@@ -718,7 +718,9 @@ pub const BEHAVIORS: &[Behavior] = &[
         what: "ADV：Wheel → 向上打开或上翻 Backlog，向下在 Backlog 内下翻（接入 `0x418140`/`0x44DFA0` 共用滚动引擎）",
         evidence: Evidence::MachineCode {
             doc: "re_map/03-stage2_diffs/S2-1b-ADV驱动与Backlog与输入分发.md",
-            line: 269,
+            // 269 → 459：本批向该文档 §0.1 插入了收口内容，整节前移。
+            // 这类漂移正是 evidence_citations_are_real 要抓的东西，不是噪音。
+            line: 459,
             addr: "0x00418140",
         },
     },

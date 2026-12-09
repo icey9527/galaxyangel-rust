@@ -9,6 +9,113 @@
 //! | `sub_425BA0` (`0x425BA0`) | 打开 Backlog：判空 + 计算初始 `read` 游标 | [`Backlog::open`] |
 //! | `sub_425970` (`0x425970`) | 向上翻行（PageUp）：到达最旧槽位停止 | [`Backlog::prev`] |
 //! | `sub_425A70` (`0x425A70`) | 向下翻行（PageDown）：到达 `write` / `read+17` 边界停止 | [`Backlog::next`] |
+//! | `this+0xF048` | **每槽 1 bit 的「大字体」属性**（100 位 = 13 B） | [`Backlog::large`] |
+//! | `this+0x25CE` | 当前「大字体」标志（由 `\FontSize(n)` 的 `n != 0` 写入） | [`Backlog::set_large`] |
+//!
+//! # ★ 每槽 1 bit 的「大字体」属性（`AdvScene+0xF048`）
+//!
+//! 原版 Backlog **不只是 100 个 516 B 文本槽**，还有一份**与槽一一对应**的位图：
+//! `AdvScene+0xF048`，100 位 = 13 字节。`+0x26BC` 是槽 0 的文本基址，
+//! `+0xF048` 是槽 0 的属性位，两者**同下标**。
+//!
+//! ```asm
+//! ; 置位 —— 0x004264A0(ecx=scene, arg1=index, arg2=val)
+//! 0x004264A7: cmp      ecx, 0x64          ; index >= 100 ⇒ 直接返回
+//! 0x004264AA: jge      0x4264f6
+//! 0x004264AC: mov      eax, ecx
+//! 0x004264AE: cdq
+//! 0x004264AF: and      edx, 7
+//! 0x004264B2: add      eax, edx
+//! 0x004264B4: sar      eax, 3             ; byte = index / 8
+//! 0x004264B7: and      ecx, 0x80000007    ; bit  = index % 8
+//! 0x004264C4: mov      dl, 1
+//! 0x004264C6: shl      dl, cl
+//! 0x004264CD: test     dl, dl
+//! 0x004264CF: je       0x4264e3
+//! 0x004264D0: mov      cl, byte ptr [eax + esi + 0xf048]
+//! 0x004264D7: or       cl, dl             ; ★ arg2 != 0 ⇒ 置位
+//! 0x004264D9: mov      byte ptr [eax + esi + 0xf048], cl
+//! ...
+//! 0x004264E3: mov      al, byte ptr [eax + esi + 0xf048]
+//! 0x004264E9: not      dl                 ; ★ arg2 == 0 ⇒ 清位
+//! 0x004264EB: and      al, dl
+//! 0x004264ED: mov      byte ptr [eax + esi + 0xf048], al
+//!
+//! ; 读位 —— 0x00426500(ecx=scene, arg1=index) -> eax ∈ {0,1}
+//! 0x00426525: mov      dl, byte ptr [eax + esi + 0xf048]
+//! 0x00426535: shr      eax, cl
+//! 0x00426538: and      eax, 1
+//! ```
+//!
+//! > **Ghidra 第二意见**（`FUN_004264a0` / `FUN_00426500`）独立给出同一结论：
+//! > 守卫是 `if ((int)param_1 < 100)`，位地址是 `iVar1 + 0xf048 + (int)this`，
+//! > `bit = param_1 & 0x80000007`，`param_2 != '\0'` 走 `|=`、否则走 `&= ~`；
+//! > 读位函数 `index > 99` 时 `return 0`。与上面的 asm **逐句对应**。
+//!
+//! ## 写入点（谁决定这一位）
+//!
+//! | 写入点 | 取值 | 语义 |
+//! |---|---|---|
+//! | `0x00424FEC` | `0`（`0x424FD4` 预先压栈） | **说话人名/原始行**槽 → 恒小字体 |
+//! | `0x00425087` | `byte [scene+0x25CE]` | **普通对白槽** → 跟随当前「大字体」标志 |
+//! | `0x00428ACB` | `push ebp` | 选项/道具行（格式串 `0x4E3238` = `\c(4)%s\c(0)`）→ 调用方给定 |
+//! | （无） | 未写 | 页尾空行分隔槽（`0x004250EC`）→ 保持旧位，但文本为空，不可见 |
+//!
+//! ## 读出点（这一位影响什么显示）
+//!
+//! `sub_425FA0`（Backlog 渲染器，逐行 → `CGMan::SetFont` + `ResetText`）：
+//!
+//! ```asm
+//! 0x00425FF2: push     edi                             ; edi = 槽下标
+//! 0x00425FF5: call     0x426500                        ; eax = 该槽的属性位
+//! 0x00425FFA: mov      eax, dword ptr [esi + eax*4 + 0x25d0]   ; ★ 二选一字体
+//! 0x00426005: call     dword ptr [0x4d307c]            ; CGMan::SetFont
+//! ```
+//!
+//! `scene+0x25D0` / `scene+0x25D4` 是构造期用 `CreateFontA` 建好的**两个 HFONT**，
+//! 只有**字高**不同（`0x004227D3` / `0x004227DF` 两处 `MulDiv` + `neg`）：
+//!
+//! - `+0x25D0`：`MulDiv(72, 96, 15)` = **20** → `CreateFontA(-20, …)` —— **小字**
+//! - `+0x25D4`：`MulDiv(72, 96, 30)` = **40** → `CreateFontA(-40, …)` —— **大字**
+//!
+//! 两者的面部名 / 字符集 / 其余参数完全相同（`0x4E6DF8`、`0x4E23A8` = 黑体；
+//! `0x86` = GB2312）。
+//!
+//! ⇒ **这一位是玩家可见的**：同一句对白进 Backlog 后，字号可能是 20px 也可能是
+//! 40px。Rust 侧原先完全没有这个概念，本模块现在补上
+//! （[`Backlog::large`] / [`Backlog::visible_lines_styled`]）。
+//!
+//! ### `+0x25CE`（当前「大字体」标志）由谁写
+//!
+//! `sub_427B50`（`\FontSize(` 的二级 handler，状态码 10）：
+//!
+//! ```asm
+//! 0x00427B50: mov      eax, dword ptr [ecx + 0x214]   ; 指令第 1 个参数
+//! 0x00427B56: test     eax, eax
+//! 0x00427B58: setne    al
+//! 0x00427B5B: mov      byte ptr [ecx + 0x25ce], al    ; ★ 只取「是否非 0」
+//! ```
+//!
+//! ⇒ `\FontSize(n)` 的**字面数值被丢弃**，只用「`n != 0`」当布尔开关。
+//! 这与 `docs/10-UI交互逻辑.md` §3.4「`\FontSize(n)` 是双端死参数」并不矛盾：
+//! **字高**确实不由 `n` 决定（`n=1` 和 `n=99` 都是 40px），但「是否切到大字」
+//! **是有效的**。另有三处直接写 `+0x25CE`：构造函数/复位（`0x4222F9`、
+//! `0x42329B`、`0x42A487`）清 0，以及 `0x42A86A` 从 `[ebx+0x2449]` 复制。
+//!
+//! # 槽宽 516 B 的构成（回答「额外字段」）
+//!
+//! 槽步进 `0x204` = 516。每次写槽前，原版用 `rep stosd` 清 `0x80` 个 dword
+//! = **512 B**（`0x00424FD2`、`0x00425060`、`0x0042510A`、`0x00428AAA`）：
+//!
+//! ```asm
+//! 0x00424FCD: mov      ecx, 0x80          ; ★ 128 dword = 512 B
+//! 0x00424FE1: rep stosd dword ptr es:[edi], eax
+//! ```
+//!
+//! ⇒ **516 = 512 B 文本缓冲（`wsprintfA` 目标）+ 4 B 未初始化余量**。
+//! 那 4 B **不是**字段，而是给无长度上限的 `wsprintfA` 留的溢出区
+//! （原版缺陷，见 `DIF-S2-1b-011`）。Backlog **没有**其它 per-slot 字段；
+//! 唯一附着在槽上的元数据就是上面那 1 bit。
 //!
 //! 注：本模块当前尚未接入 `modes/adv/mod.rs`，故部分方法先以 `#[allow(dead_code)]` 保留。
 
@@ -20,10 +127,74 @@ pub(crate) const RING: usize = 100;
 /// Backlog 画面一次最多显示的行数（`sub_425BA0` `v12 = 17`）。
 pub(crate) const VISIBLE_LINES: usize = 17;
 
+/// 原版每槽的文本缓冲大小（`rep stosd` 清 `0x80` 个 dword = 512 B）。
+///
+/// 槽步进 `0x204`（516）比它多 4 B —— 那 4 B 是给无上限 `wsprintfA` 的溢出余量，
+/// **不是字段**。见模块级文档「槽宽 516 B 的构成」。
+pub(crate) const SLOT_TEXT_BYTES: usize = 512;
+
+/// Backlog 一行的字号档位（原版 `AdvScene+0x25D0` / `+0x25D4` 两个 HFONT）。
+///
+/// 原版只有两档，由每槽 1 bit 的属性（`AdvScene+0xF048`）选择：
+///
+/// | 档位 | HFONT 槽 | `CreateFontA` 字高 | 来源 |
+/// |---|---|---:|---|
+/// | [`FontSize::Small`] | `+0x25D0` | 20 px | `0x004227D3` `MulDiv(72,96,15)` |
+/// | [`FontSize::Large`] | `+0x25D4` | 40 px | `0x004227DF` `MulDiv(72,96,30)` |
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum FontSize {
+    /// 小字（`+0x25D0`，20 px）。说话人名、原始行、以及 `\FontSize(0)` 之后的普通行。
+    #[default]
+    Small,
+    /// 大字（`+0x25D4`，40 px）。`\FontSize(n)` 且 `n != 0` 之后的普通行。
+    Large,
+}
+
+impl FontSize {
+    /// 原版读位 → 字体槽的映射（`0x00425FFA` 的 `[esi + eax*4 + 0x25D0]`）。
+    #[inline]
+    pub(crate) fn from_bit(bit: bool) -> Self {
+        if bit {
+            Self::Large
+        } else {
+            Self::Small
+        }
+    }
+
+    /// 反向：本档位对应的 `AdvScene+0xF048` 位值。
+    #[inline]
+    pub(crate) fn bit(self) -> bool {
+        matches!(self, Self::Large)
+    }
+}
+
 /// ADV 历史回顾 100 行环形缓冲。
+///
+/// 字段与原版对应关系：
+///
+/// | 本模块 | 原版 |
+/// |---|---|
+/// | `slots` | `this+0x26BC` 起 `100 × 516 B` |
+/// | `large_bits` | `this+0xF048` 起 100 位（13 B） |
+/// | `wrapped` | `this+0x26AC` |
+/// | `write` | `this+0x26B0` |
+/// | `read` | `this+0x26B4` |
 #[derive(Debug, Clone)]
 pub(crate) struct Backlog {
     slots: Vec<String>,
+    /// 每槽 1 bit 的「大字体」属性（原版 `AdvScene+0xF048`）。
+    ///
+    /// `large_bits[i] == true` ⇔ 原版 `(*(u8*)(scene + 0xF048 + i/8) >> (i%8)) & 1 == 1`。
+    ///
+    /// 用 `Vec<bool>`（1 B/元素）而不是原版的位打包：外部行为完全等价，
+    /// 而位运算在这里只是徒增出错面（对外不可观测）。
+    large_bits: Vec<bool>,
+    /// 当前「大字体」标志（原版 `AdvScene+0x25CE`，1 B）。
+    ///
+    /// 由 `\FontSize(n)` 的二级 handler `sub_427B50` 写入；每推入一条**普通对白**时
+    /// 被**复制**进该槽的 `large_bits[write]`（原版 `0x00425087` 的
+    /// `push byte [scene+0x25CE]`）。复位/构造函数清 0。
+    current_large: bool,
     wrapped: bool,
     write: usize,
     read: usize,
@@ -42,6 +213,8 @@ impl Backlog {
     pub(crate) fn new() -> Self {
         Self {
             slots: vec![String::new(); Self::RING],
+            large_bits: vec![false; Self::RING],
+            current_large: false,
             wrapped: false,
             write: 0,
             read: 0,
@@ -68,13 +241,69 @@ impl Backlog {
     }
 
     /// 推入单行文本（`sub_424F40`：`wsprintfA(slot, "\\c(0)%s", text)` + `write` 前进与回绕）。
+    /// 该槽的「大字体」位**继承当前标志**（原版 `0x00425087` 的
+    /// `push byte [scene+0x25CE]` → `call 0x4264A0`）。要指定别的档位用
+    /// [`Backlog::push_line_styled`]。
     pub(crate) fn push_line(&mut self, text: &str) {
+        let size = self.current_size();
+        self.push_line_styled(text, size);
+    }
+
+    /// 推入单行文本，并显式指定该槽的字号档位。
+    ///
+    /// 对应原版 `sub_424F40` 里三种不同的 `call 0x4264A0` 形态：
+    ///
+    /// - 说话人名 / 原始行 → [`FontSize::Small`]（`0x00424FEC`，恒 `push 0`）
+    /// - 普通对白 → [`Backlog::current_size`]（`0x00425087`，`push [scene+0x25CE]`）
+    /// - 选项 / 道具行 → 调用方给定（`0x00428ACB`，`push ebp`）
+    ///
+    /// # 前缀
+    ///
+    /// 本函数复刻的原版格式串只有一条：`0x004E3228` = `"\c(0)%s"`。
+    /// 选项行另有 `0x004E3238` = `"\c(4)%s\c(0)"`（`0x00428B0A`），
+    /// 它换的是**字色索引** `\c(4)`，与字号位无关，故不在这里区分。
+    pub(crate) fn push_line_styled(&mut self, text: &str, size: FontSize) {
         self.slots[self.write] = if text.starts_with("\\c(") {
             text.to_owned()
         } else {
             format!("\\c(0){text}")
         };
+        self.large_bits[self.write] = size.bit();
         self.advance_write();
+    }
+
+    /// 当前「大字体」标志（原版 `AdvScene+0x25CE`）。
+    ///
+    /// 由 `\FontSize(n)` 的二级 handler `sub_427B50` 写入：`n != 0` ⇒ 大字。
+    #[inline]
+    pub(crate) fn current_size(&self) -> FontSize {
+        FontSize::from_bit(self.current_large)
+    }
+
+    /// 设置当前「大字体」标志（`sub_427B50` `0x00427B58` 的 `setne al`）。
+    ///
+    /// **只取「是否非 0」**：原版把 `\FontSize(n)` 的 `n` 直接 `test`/`setne`，
+    /// 数值本身被丢弃（见模块级文档）。
+    pub(crate) fn set_font_size(&mut self, size_arg: i32) {
+        self.current_large = size_arg != 0;
+    }
+
+    /// 直接设置当前「大字体」布尔开关（供上层已经算好布尔值时使用）。
+    #[inline]
+    pub(crate) fn set_large(&mut self, large: bool) {
+        self.current_large = large;
+    }
+
+    /// 读取某槽的「大字体」属性（原版 `0x00426500`，返回 `0`/`1`）。
+    ///
+    /// 下标 `>= RING` 时返回 [`FontSize::Small`]，对应原版 `0x00426507` 的
+    /// `cmp ecx, 0x64` 越界分支 → `xor eax, eax`（**返回 0，不是崩溃**）。
+    #[inline]
+    pub(crate) fn large(&self, idx: usize) -> FontSize {
+        if idx >= Self::RING {
+            return FontSize::Small;
+        }
+        FontSize::from_bit(self.large_bits[idx])
     }
 
     fn advance_write(&mut self) {
@@ -166,6 +395,44 @@ impl Backlog {
                 break;
             }
             out.push(self.slots[idx].clone());
+        }
+        out
+    }
+
+    /// 从当前 `read` 游标起取最多 17 行，**并带出每行的字号档位**。
+    ///
+    /// 这是 [`Backlog::visible_lines`] 的带样式版本，对应原版 Backlog 渲染器
+    /// `sub_425FA0` 的逐行循环 —— 它每行都要先 `call 0x426500` 读该槽的
+    /// `AdvScene+0xF048` 位，再 `mov eax, [esi + eax*4 + 0x25D0]` 选 HFONT：
+    ///
+    /// ```asm
+    /// 0x00425FF2: push     edi                             ; 槽下标
+    /// 0x00425FF5: call     0x426500                        ; eax = 属性位
+    /// 0x00425FFA: mov      eax, dword ptr [esi + eax*4 + 0x25d0]
+    /// 0x00426005: call     dword ptr [0x4d307c]            ; CGMan::SetFont
+    /// ```
+    ///
+    /// **行数与 [`Backlog::visible_lines`] 必须完全一致**（同一套游标遍历），
+    /// 否则上游按 `zip` 配对会错位。
+    pub(crate) fn visible_lines_styled(&self) -> Vec<(String, FontSize)> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(VISIBLE_LINES);
+        for offset in 0..VISIBLE_LINES {
+            let idx = if self.wrapped {
+                (self.read + offset) % Self::RING
+            } else {
+                let i = self.read + offset;
+                if i >= Self::RING {
+                    break;
+                }
+                i
+            };
+            if idx == self.write {
+                break;
+            }
+            out.push((self.slots[idx].clone(), self.large(idx)));
         }
         out
     }
@@ -309,5 +576,183 @@ mod tests {
             bl.visible_lines(),
             vec!["\\c(0)第一句", "\\c(3)第二句", ""]
         );
+    }
+
+    // ------------------------------------------------------------------
+    // 每槽 1 bit 的「大字体」属性（`AdvScene+0xF048`，`0x004264A0`/`0x00426500`）
+    // ------------------------------------------------------------------
+
+    /// 新缓冲所有槽的属性位都是「小字」—— 对应构造函数 `0x4222F9`/`0x42329B`
+    /// 把 `+0x25CE` 清 0。
+    #[test]
+    fn fresh_backlog_all_slots_are_small_font() {
+        let bl = Backlog::new();
+        assert_eq!(bl.current_size(), FontSize::Small);
+        for i in 0..RING {
+            assert_eq!(bl.large(i), FontSize::Small, "槽 {i} 初值应为小字");
+        }
+    }
+
+    /// `\FontSize(n)` 写 `+0x25CE` 时只取「是否非 0」（`0x00427B58` `setne al`）。
+    ///
+    /// **字面数值被丢弃**：`1`、`42`、`999` 全部等价于「大字」。
+    #[test]
+    fn set_font_size_discards_magnitude_keeps_truthiness() {
+        let mut bl = Backlog::new();
+
+        bl.set_font_size(0);
+        assert_eq!(bl.current_size(), FontSize::Small, "n=0 应为小字");
+
+        for n in [1, 2, 42, 999, -1, i32::MIN, i32::MAX] {
+            bl.set_font_size(n);
+            assert_eq!(
+                bl.current_size(),
+                FontSize::Large,
+                "n={n} 非 0 ⇒ 大字（原版只用 setne）"
+            );
+        }
+
+        bl.set_font_size(0);
+        assert_eq!(bl.current_size(), FontSize::Small, "再写 0 ⇒ 回到小字");
+    }
+
+    /// `push_line` 把**当前**标志复制进该槽（`0x00425087` `push [scene+0x25CE]`）。
+    ///
+    /// 之后即使标志变了，**已写入的槽不变** —— 位是随槽存的，不是随行读的。
+    #[test]
+    fn push_line_stamps_current_flag_and_does_not_retro_change() {
+        let mut bl = Backlog::new();
+        bl.push_line("小字行 A"); // write=0，标志=Small
+        bl.set_font_size(1);
+        bl.push_line("大字行 B"); // write=1，标志=Large
+        bl.push_line("大字行 C"); // write=2，仍 Large
+        bl.set_font_size(0);
+        bl.push_line("小字行 D"); // write=3，回到 Small
+
+        assert_eq!(bl.large(0), FontSize::Small);
+        assert_eq!(bl.large(1), FontSize::Large);
+        assert_eq!(bl.large(2), FontSize::Large);
+        assert_eq!(bl.large(3), FontSize::Small);
+
+        // 事后把标志改成别处，已落槽的位不得回溯改变
+        bl.set_font_size(1);
+        assert_eq!(bl.large(0), FontSize::Small, "已落槽的位不得被回溯改写");
+        assert_eq!(bl.large(3), FontSize::Small, "已落槽的位不得被回溯改写");
+    }
+
+    /// 说话人名 / 原始行走 `0x00424FEC` 的恒 0 分支 —— 显式指定 `FontSize::Small`
+    /// 时必须**无视**当前标志。
+    #[test]
+    fn push_line_styled_small_overrides_current_large_flag() {
+        let mut bl = Backlog::new();
+        bl.set_font_size(1);
+        assert_eq!(bl.current_size(), FontSize::Large);
+
+        bl.push_line_styled("说话人", FontSize::Small);
+        bl.push_line("接着的对白"); // 继承 Large
+
+        assert_eq!(bl.large(0), FontSize::Small, "显式小字必须压过 Large 标志");
+        assert_eq!(bl.large(1), FontSize::Large);
+    }
+
+    /// 越界下标读位必须返回小字（`0x00426507` `cmp ecx, 0x64` 的越界分支
+    /// `xor eax, eax`），**不能 panic**。
+    #[test]
+    fn large_out_of_range_returns_small_not_panic() {
+        let bl = Backlog::new();
+        assert_eq!(bl.large(RING), FontSize::Small);
+        assert_eq!(bl.large(RING + 1000), FontSize::Small);
+        assert_eq!(bl.large(usize::MAX), FontSize::Small);
+    }
+
+    /// 回绕后属性位跟着槽走：写满 100 槽再写 5 条，槽 0..4 应拿到**最近一次**写入的档位。
+    #[test]
+    fn large_bit_follows_slot_across_wrap() {
+        let mut bl = Backlog::new();
+        for i in 0..RING {
+            bl.push_line(&format!("L{i}")); // 全小字
+        }
+        assert_eq!(bl.cursors(), (0, 0, true));
+
+        bl.set_font_size(1);
+        for i in 0..5 {
+            bl.push_line(&format!("W{i}")); // 覆写槽 0..4 为大字
+        }
+        for i in 0..5 {
+            assert_eq!(bl.large(i), FontSize::Large, "回绕后槽 {i} 应为大字");
+        }
+        assert_eq!(bl.large(5), FontSize::Small, "未覆写的槽 5 仍为小字");
+        assert_eq!(bl.large(99), FontSize::Small, "未覆写的槽 99 仍为小字");
+    }
+
+    /// `visible_lines_styled` 的行数 / 顺序必须与 `visible_lines` **完全一致**，
+    /// 只是每行多带一个档位（防止上游 zip 配对错位）。
+    #[test]
+    fn visible_lines_styled_matches_visible_lines() {
+        let mut bl = Backlog::new();
+        for i in 0..20 {
+            if i % 3 == 0 {
+                bl.push_line_styled(&format!("L{i}"), FontSize::Large);
+            } else {
+                bl.push_line_styled(&format!("L{i}"), FontSize::Small);
+            }
+        }
+        assert!(bl.open());
+        let plain = bl.visible_lines();
+        let styled = bl.visible_lines_styled();
+        assert_eq!(plain.len(), VISIBLE_LINES);
+        assert_eq!(styled.len(), plain.len(), "带样式版本行数必须一致");
+        for (i, (text, size)) in styled.iter().enumerate() {
+            assert_eq!(text, &plain[i], "第 {i} 行文本必须一致");
+            let src = 2 + i; // open() 后 read = write - 18 = 2
+            let want = if src % 3 == 0 {
+                FontSize::Large
+            } else {
+                FontSize::Small
+            };
+            assert_eq!(*size, want, "第 {i} 行（源 L{src}）档位不对");
+        }
+
+        // 回绕态：同样逐行对齐
+        let mut wr = Backlog::new();
+        for i in 0..105 {
+            if i % 4 == 0 {
+                wr.push_line_styled(&format!("W{i}"), FontSize::Large);
+            } else {
+                wr.push_line_styled(&format!("W{i}"), FontSize::Small);
+            }
+        }
+        assert!(wr.open());
+        let wp = wr.visible_lines();
+        let ws = wr.visible_lines_styled();
+        assert_eq!(ws.len(), wp.len());
+        for (i, (text, size)) in ws.iter().enumerate() {
+            assert_eq!(text, &wp[i], "回绕：第 {i} 行文本必须一致");
+            assert_eq!(*size, wr.large((87 + i) % RING), "回绕：第 {i} 行档位不对");
+        }
+    }
+
+    /// `push`（整页）也走 `push_line`，故同样继承当前标志。
+    #[test]
+    fn push_page_inherits_current_flag() {
+        let mut bl = Backlog::new();
+        bl.set_font_size(1);
+        bl.push(&["甲".to_owned(), "乙".to_owned()]);
+        // 两行 + 一个尾部分隔空槽
+        assert_eq!(bl.cursors(), (3, 0, false));
+        assert_eq!(bl.large(0), FontSize::Large);
+        assert_eq!(bl.large(1), FontSize::Large);
+    }
+
+    /// 槽文本缓冲大小常量必须与反汇编的 `rep stosd ecx=0x80`（512 B）一致。
+    #[test]
+    fn slot_text_bytes_matches_rep_stosd_count() {
+        assert_eq!(
+            SLOT_TEXT_BYTES,
+            0x80 * 4,
+            "0x00424FCD: mov ecx, 0x80 ⇒ 128 dword = 512 B"
+        );
+        // 槽步进 0x204 = 516 比文本缓冲多 4 B（原版 wsprintfA 溢出余量，非字段）
+        assert_eq!(0x204 - SLOT_TEXT_BYTES, 4);
     }
 }
