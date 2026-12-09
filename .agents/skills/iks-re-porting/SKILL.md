@@ -172,3 +172,54 @@ rg --no-ignore -n 'rename|atomic|preload|cache|rayon|spawn' --glob '!**/tests/**
 
 > **补（2026-12-09）**：`--sweep` 的 `list.txt` 依赖已确认为**工具层便利**，不是移植错误；
 > 但「无清单时直接 `FAILURE` 而不是降级」是缺陷，已单列跟进。
+
+---
+
+## 11. 提交署名与推送铁律（R007，2026-12-10 生效）
+
+依据：`docs/DSH-往来/R007-维护者裁决-署名规范更新与Git推送指引.md`
+
+### 11.1 署名（旧的 `DSH <dsh@local>` 已停用）
+
+```bash
+git commit --author="DeepSeek (v4.1flash 1010) <noreply@deepseek.com>" -m "<message>"
+```
+
+可选在 message 末尾加 `Co-authored-by: icey9527 <33127620@qq.com>`。
+已推送的历史 `DSH <dsh@local>` 提交保持不动，**不重写历史**。
+
+### 11.2 ✋ 推送前必做的三项检查，**顺序不能跳**
+
+```bash
+git status -s                              # ① 有没有 _tmp/ target/ 混入
+git reset HEAD -- _tmp                     #    有就移出（保留磁盘文件）
+cargo test -p desktop --test behavior_evidence --quiet   # ② 证据门禁
+```
+
+```bash
+export GIT_TERMINAL_PROMPT=0               # ③ 非交互探测，5 秒内必须有返回
+git -c credential.interactive=never ls-remote origin HEAD
+```
+
+### 11.3 ★ 探测失败的处置（2026-12-09 实际踩坑）
+
+| 探测结果 | 含义 | 该做什么 |
+|---|---|---|
+| 5 秒内返回 hash | 网络与凭证都正常 | 继续推送 |
+| 超时 / `Connection refused (127.0.0.1:7890)` / `could not read Username` | **沙盒无代理或无凭证** | **立刻停止重试**，汇报「已提交本地 `<hash>`，请维护者代推」 |
+
+**禁止**：反复重试、无限等待、把 `_tmp/` 一起推上去。
+
+> **血泪教训（2026-12-09）**：`git push` 卡了 20+ 分钟，我先怀疑代理端口，
+> 逐项排查后才发现真因是 **HTTP 401 无凭证**（仓库 public 只读所以 `fetch`/`ls-remote` 能过，
+> `push` 要写权限就卡在等输入）。**判断"网络慢"之前，先看是不是 401。**
+> `fetch` 能跑 ≠ `push` 能跑，这条要记住。
+
+### 11.4 推送
+
+```bash
+git -c credential.interactive=never push origin main
+```
+
+若是 non-fast-forward：`git pull --rebase origin main` → **重跑 `behavior_evidence`** → 再推。
+**严禁 `--force` 推 `main`。**
