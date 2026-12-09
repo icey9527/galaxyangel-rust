@@ -2367,10 +2367,16 @@ fn saveload_load_mode_disables_empty_slots_and_loads_a_real_save() {
     use super::state::{JumpKind, SceneState};
 
     let dir = layer2_dir("saveload_load");
-    // 槽 0（ga01.sav）写一份真存档，其余留空
+    // 槽 0（ga01.sav）写一份真存档，其余留空。
+    // 标记取真实存档 `save/ga01` 的形状（[1,10,102]），保证槽位标题查得到。
     let snapshot = saveload::make_minimal_progress_snapshot(
         saveload::now_as_save_time(),
         2,
+        fmt_save::SaveProgressMark {
+            chapter: 1,
+            summary_key: 10,
+            scene_no: 102,
+        },
         &[1, 5, 9, 300],
     );
     saveload::write_slot(&dir, 0, &snapshot).expect("写测试存档");
@@ -2524,7 +2530,16 @@ fn saveload_overlay_paints_and_syncs_in_one_pass() {
     use super::state::SceneState;
 
     let dir = layer2_dir("saveload_overlay");
-    let snapshot = saveload::make_minimal_progress_snapshot(saveload::now_as_save_time(), 2, &[7]);
+    let snapshot = saveload::make_minimal_progress_snapshot(
+        saveload::now_as_save_time(),
+        2,
+        fmt_save::SaveProgressMark {
+            chapter: 1,
+            summary_key: 12,
+            scene_no: 106,
+        },
+        &[7],
+    );
     saveload::write_slot(&dir, 4, &snapshot).expect("写测试存档");
 
     let ids: Vec<i32> = (210..=220).chain([222]).collect();
@@ -2788,7 +2803,16 @@ fn leaving_a_submode_drops_its_overlay_state() {
     );
 
     // 再从存档界面换到标题：存档表 / 文字层也必须丢
-    let snapshot = saveload::make_minimal_progress_snapshot(saveload::now_as_save_time(), 2, &[]);
+    let snapshot = saveload::make_minimal_progress_snapshot(
+        saveload::now_as_save_time(),
+        2,
+        fmt_save::SaveProgressMark {
+            chapter: 2,
+            summary_key: 25,
+            scene_no: 300,
+        },
+        &[],
+    );
     saveload::write_slot(&dir, 0, &snapshot).expect("写测试存档");
     let mut state = SceneState::new(
         synthetic_loaded_scene("pfscr00.rat", &[210, 211, 222]),

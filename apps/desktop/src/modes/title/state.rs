@@ -247,6 +247,17 @@ pub(super) struct SceneState {
     loaded_save: Option<saveload::LoadedSaveGame>,
     /// 从游戏内 `ADV` 打开 `SAVELOAD` 时暂存的实时进度快照（写入存档槽时使用）。
     pending_save_snapshot: Option<Box<fmt_save::ProgressSave>>,
+    /// 从游戏内 `ADV` 注入的**进度标记**（`unknown_18[0..=2]`：章节 / 标题键 / 剧本号）。
+    ///
+    /// # 为什么要在快照之外单独存一份
+    ///
+    /// 走 [`Self::set_save_snapshot`] 的路径（`ADV` 打开存档界面）已经有完整
+    /// `ProgressSave`，标记就在里面；但**标题模式**（`--title` 直接进存档界面）
+    /// 没有 ADV 在跑，只能拿到时间。这时用 `None`，写档时标记填 0 并打警告。
+    ///
+    /// 两者分开是为了不把「有一份完整快照」和「只知道标记」混成一个 `Option`，
+    /// 否则标题模式下想补标记就必须伪造一整份 `ProgressSave`。
+    pending_save_mark: Option<fmt_save::SaveProgressMark>,
     /// 当前 `SceneState` 是否作为游戏内 `ADV` 的叠层运行（影响退出/取消/回标题语义）。
     overlay_mode: bool,
     /// 游戏内叠层退出时的明确去向（`ToTitle` / `Quit`；`None` 时按 `BackToParent`）。
@@ -637,6 +648,7 @@ impl SceneState {
             gpu_prepared: false,
             loaded_save: None,
             pending_save_snapshot: None,
+            pending_save_mark: None,
             overlay_mode: false,
             overlay_exit_kind: None,
             pending_modal: None,
@@ -2550,14 +2562,21 @@ impl SceneState {
             DialogAction::SaveSlot { slot, overwrite } => {
                 let dir = self.save_directory();
                 let now = saveload::now_as_save_time();
+                let mark = self.save_mark();
                 let snapshot = if let Some(saved) = self.pending_save_snapshot.as_deref() {
                     let mut snap = saved.clone();
                     snap.time = now;
+                    // 标记以 `pending_save_mark` 为准（`set_save_mark` 可能比
+                    // `set_save_snapshot` 更新，例如宿主后来又补了一次 w101）。
+                    snap.set_mark(mark);
                     snap
                 } else {
-                    // 标题模式里没有 `GameData`，所以快照只有「时间 + 场景号(ADV=2)」
-                    // 这几项能确定；`flg` / `var1` / `var2` 取最小占位。
-                    saveload::make_minimal_progress_snapshot(now, SAVE_SCENE_ID_ADV, &[])
+                    // 标题模式里没有 `GameData`，所以快照只有「时间 + 场景号(ADV=2)
+                    // + 进度标记」这几项能确定；`flg` / `var1` / `var2` 取最小占位。
+                    if let Some(w) = saveload::mark_warning(mark) {
+                        eprintln!("             ⚠ {w}");
+                    }
+                    saveload::make_minimal_progress_snapshot(now, SAVE_SCENE_ID_ADV, mark, &[])
                 };
                 match saveload::write_slot(&dir, slot, &snapshot) {
                     Ok(path) => {
@@ -3114,8 +3133,27 @@ impl SceneState {
     }
 
     /// 注入来自 `ADV` 的实时进度快照，供游戏内 `SAVELOAD` 写盘。
+    ///
+    /// 顺带把快照里的进度标记（`unknown_18[0..=2]`）抽出来存进
+    /// [`Self::pending_save_mark`] —— 这样「有完整快照」和「只有标题模式的时间」
+    /// 两条路径在写档时读的是同一处，不必各自判断。
     pub(super) fn set_save_snapshot(&mut self, snapshot: fmt_save::ProgressSave) {
+        self.pending_save_mark = Some(snapshot.mark());
         self.pending_save_snapshot = Some(Box::new(snapshot));
+    }
+
+    /// 只注入进度标记（没有完整快照时用）。
+    ///
+    /// 典型的调用方是宿主：进 `SAVELOAD` 前从 `ADV` 读出 `w098/w102/w101`
+    /// 换算成 [`fmt_save::SaveProgressMark`] 交进来。标题模式下没人调它，
+    /// 于是写档时标记为 0 并打警告（见 `make_minimal_progress_snapshot` 的文档）。
+    pub(super) fn set_save_mark(&mut self, mark: fmt_save::SaveProgressMark) {
+        self.pending_save_mark = Some(mark);
+    }
+
+    /// 当前写档会用到的进度标记（还没有任何来源时是 [`fmt_save::SaveProgressMark::ZERO`]）。
+    pub(super) fn save_mark(&self) -> fmt_save::SaveProgressMark {
+        self.pending_save_mark.unwrap_or(fmt_save::SaveProgressMark::ZERO)
     }
 
     /// 直接设置当前独立弹窗场景（如 `pdscr03.rat`）的 `PendingDialog`，不额外叠模态。

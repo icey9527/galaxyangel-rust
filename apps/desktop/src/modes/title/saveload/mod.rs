@@ -56,6 +56,10 @@
 //! `#![allow(dead_code)]` 已经删掉 —— 以后再没人调用就是真告警。
 
 pub(crate) mod io;
+mod script_for_save;
+mod script_for_save_fs;
+#[cfg(test)]
+mod script_for_save_real;
 mod slots;
 pub(crate) mod text_format;
 
@@ -66,11 +70,15 @@ mod tests;
 // `write_slot` / `SlotTable` / `render_slots` 这些名字，所以下面这批
 // `pub(crate) use` 都是真实入口（不再是「给集成层准备的」）。
 pub(crate) use io::{
-    decide, load_slot, make_minimal_progress_snapshot, now_as_save_time, write_slot,
+    decide, load_slot, make_minimal_progress_snapshot, mark_warning, now_as_save_time, write_slot,
     LoadedSaveGame, SaveLoadDecision,
 };
 pub(crate) use slots::{default_save_dir, slot_file_name, SlotTable, SLOT_COUNT};
 pub(crate) use text_format::render_slots;
+
+// 读档落点：`ProgressSave::unknown_18` → 该跳哪个 `.scn`（见 `script_for_save` 模块文档）。
+// 模块名与函数同名，这里重导出成短名 `script_of_save` 给 `adv/mod.rs` 用。
+pub(crate) use script_for_save::script_for_save as script_of_save;
 
 impl SlotTable {
     /// 查找第一个空槽索引（`sub_4152D0`：`0x004152D0`），全满返回 `None`（原版返回 `-1`）。

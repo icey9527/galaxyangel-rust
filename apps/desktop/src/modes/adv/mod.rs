@@ -4574,14 +4574,40 @@ impl AdvSession {
         sys_sfx: Option<crate::audio::sys_sfx::SysSfx>,
         loaded_save: Option<crate::modes::title::saveload::LoadedSaveGame>,
     ) -> Result<Self, String> {
-        let save_script = loaded_save.as_ref().and_then(|s| {
-            let ch = s.progress.unknown_18[0];
-            if (1..=10).contains(&ch) {
-                Some(format!("{ch:02}00.scn"))
-            } else {
-                None
-            }
-        });
+        // 落点推导见 `saveload::script_for_save` 的模块文档：用
+        // `unknown_18[2]`（脚本变量 `w101` = 剧本号）→ `id.tbl` → `.scn`；
+        // 查不到就退到 `unknown_18[0]`（章节号）的章节首脚本。
+        //
+        // ⚠ **不用 `unknown_18[1]` 定位**：它是 `SaveLoad.tbl:[SAVELOAD]` 的
+        // 标题键（`w102`），只用于槽位界面的章节副标题显示。曾经按
+        // 「`[1]` = 章节×10+小节」推过脚本名，那个前提是错的（SAVELOAD 的
+        // 章节基址里没有 90，第 9 章是 100、第 10 章是 110；且 `[1]` 不唯一）。
+        //
+        // ⚠ 回退 / 失败**必须打印**。旧实现只用 `[0]` 拼 `{ch:02}00.scn`，
+        // 永远落在章节开头 —— 玩家存档「在第 1 次战斗之前」，读回来
+        // 却从第 1 章开头重播。静默回退正是那个 bug 看起来「能用」的原因。
+        //
+        // 失败时**不能**退回 `None`：`None` 会让下面 `pick_script(None)`
+        // 去开**新游戏的第一个脚本**，等于又一次「从第 1 章重新开始」——
+        // 同一个 bug 换了个触发条件。所以这里把失败原因拼进错误信息。
+        let save_script = match loaded_save.as_ref() {
+            None => None,
+            Some(s) => match crate::modes::title::saveload::script_of_save(&s.progress) {
+                Ok((name, None)) => Some(name),
+                Ok((name, Some(reason))) => {
+                    println!("  [读档落点] ⚠ 回退：{}", reason.describe());
+                    Some(name)
+                }
+                Err(reason) => {
+                    println!("  [读档落点] ✗ 无法定位脚本：{}", reason.describe());
+                    return Err(format!(
+                        "读档失败：存档槽 {} 的进度标记无法定位到剧本（{}）",
+                        s.slot + 1,
+                        reason.describe()
+                    ));
+                }
+            },
+        };
         let want_script = script.or(save_script.as_deref());
         let (hash, parsed) = pick_script(want_script)?;
         let mut driver = adv_driver::AdvDriver::new(parsed);

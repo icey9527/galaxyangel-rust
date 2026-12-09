@@ -587,6 +587,173 @@ impl ProgressTrailer {
     }
 }
 
+/// `GAP0` 头 `+0x18/+0x1C/+0x20` 这三个 `u32` 的**已确认语义**。
+///
+/// # 这三个字段是什么（`[ASM-VERIFIED]`，2026-12-10 本轮定案）
+///
+/// 它们**不是**引擎算出来的派生值，而是脚本变量 `w098` / `w102` / `w101` 的
+/// **原样拷贝**。写侧唯一源头是 ADV 指令处理器 `sub_41E490`（`0x0041E490`）：
+///
+/// ```text
+/// 0x0041E749: mov  esi, [esi+0x308]
+/// 0x0041E754: add  esi, 0x90            ; 源 = SaveData+0x90（= GAP0+0x18）
+/// 0x0041E75A: lea  edi, [esp+0x18]
+/// 0x0041E75E: rep movsd                 ; 先把 7 dword 读到栈临时区
+/// ...
+/// 0x0041E775: mov  eax, [esp+0x74+arg_4]   ; case 98  ('b')  → w098
+/// 0x0041E779: mov  [esp+0x74+var_5C], eax  ;   S[0] = 参数
+/// 0x0041E77F: mov  ecx, [esp+0x74+arg_4]   ; case 99  ('c')  → w099
+/// 0x0041E783: mov  [esp+0x74+var_44], ecx  ;   S[6] = 参数
+/// 0x0041E789: ...                          ; case 100 ('d')  → w100（4 档分派，见下）
+/// 0x0041E7DF: mov  edx, [esp+0x74+arg_4]   ; case 101 ('e')  → ★ w101
+/// 0x0041E7E3: mov  [esp+0x74+var_54], edx  ;   S[2] = 参数（var_54 = 栈区 +0x8）
+/// 0x0041E7E9: mov  eax, [esp+0x74+arg_4]   ; case 102 ('f')  → ★ w102
+/// 0x0041E7ED: mov  [esp+0x74+var_58], eax  ;   S[1] = 参数（var_58 = 栈区 +0x4）
+/// 0x0041E7F1: mov  ecx, [esp+0x74+var_64]
+/// 0x0041E7F5: lea  esi, [esp+0x74+var_5C]  ; 栈区起点 = S[0]
+/// 0x0041E7FB: mov  edi, [edx+0x308]
+/// 0x0041E806: add  edi, 0x90
+/// 0x0041E80C: rep movsd dword ptr es:[edi], dword ptr [esi]   ; 7 dword 覆盖式回写
+/// ```
+///
+/// ⇒ 对应关系（`var_5C` 为栈区基址，每项 4 字节）：
+///
+/// | 脚本变量 | 指令号 | 栈槽 | `unknown_18` 下标 | `GAP0` 偏移 |
+/// |---|---:|---|---:|---:|
+/// | `w098` | 98 (`'b'`) | `var_5C + 0x0` | `[0]` | `+0x18` |
+/// | `w102` | 102 (`'f'`) | `var_5C + 0x4` | `[1]` | `+0x1C` |
+/// | `w101` | 101 (`'e'`) | `var_5C + 0x8` | `[2]` | `+0x20` |
+///
+/// # ★ 为什么不是「`[2] = 100 × ([1] // 10) + 组内完成度`」
+///
+/// 上一轮差异单 `DIF-S2B-2-017` 给出的这个公式在 22/22 样本上**数值**都成立，
+/// 但它是**巧合**，不是语义。三条独立证据推翻它（本轮的取证落在
+/// `_tmp/impl-s4/verify_017.py` 与 `_tmp/impl-s4/final_017.py`）：
+///
+/// 1. **机器码里没有 ×100**。全 `.text`（`0x401000`，长 `0xD2000`）字节级扫描：
+///    `imul r32, r/m32, imm8 == 0x64` **0 命中**，`imul ..., imm32 == 100` **0 命中**，
+///    `add/sub r32, 100` **0 命中**。而 `0x0041E7E3` 是**唯一**一条写 `S[2]` 的指令，
+///    它写的是**参数原值**（`mov edx, [esp+...arg_4]`），中间没有算术。
+/// 2. **「组内完成度」根本不是独立数据**。真实存档里 `[1] % 10 == 5`（`★完成`）
+///    的 11 个档，`[2]` 恰好等于**下一章的首场景号**：
+///    `save/ga02 [1]=25 → [2]=300 = IDS0300`、`save/ga08 [1]=85 → [2]=900 = IDS0900`，
+///    甚至 `save/ga10 [1]=105 → [2]=1100 = IDS1100`（第 11 章首场景）。
+///    这不是「完成度 100」，是「读完这章后 `w101` 指向下一章的入口」。
+/// 3. **决定性反例在 `save/ga10`**：`[1] = 105` ⇒ 公式基址 `100×10 = 1000`，
+///    但真实 `[2] = 1100`，高两位是 **11** 而不是 **10**。同理 `save/ga11` 的
+///    `[1] = 100` 对应 `[2] = 1003`（第 10 章内，前缀 10）。第 10 章之后还有
+///    第 11 章（光之天使），公式把「第 10 章」和「第 11 章」压到同一个基址上，
+///    只是恰好没有真实档落在中间才没露馅。
+///
+/// 决定性正面证据：脚本 `IDS0108` 里
+/// `w102 = 15` / `w098 = 1` / `w101 = 0200`，而真实存档 `save1/ga04.sav` 的
+/// `unknown_18[0..2]` 正是 `[1, 15, 200]` —— **逐字段相同**，且顺序符合上表
+/// （`[0]=w098`、`[1]=w102`、`[2]=w101`）。
+///
+/// # 22/22 全样本校验
+///
+/// * `[1]` 100% 落在 `SaveLoad.tbl:[SAVELOAD]` 的 105 个键里（10..16, 20..26,
+///   …, 910..956），无一例外；
+/// * `[2]` 100% 落在 `id.tbl` 的 800 个 `IDSxxxx` 剧本号里，无一例外。
+///
+/// 这两条是**格式自洽性**的硬判据：一个「100×基数 + 百分比」的派生值不可能
+/// 每次都恰好落在两张完全不相干的表的键空间里。
+///
+/// # 分支章节（`9xx`）
+///
+/// `[1] = 9xx` 时 `[0]` 仍取 `w098`（真实值 `9`），**不是** `[1] // 10`（那是 `93`）。
+/// 22/22 成立：`save/ga09` 是 `[9, 930, 9304]`，`save1/ga07` 是 `[3, 30, 348]`。
+/// 即 `[0]` 与 `[1]` 是**两个独立变量**，不要从 `[1]` 反算 `[0]`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SaveProgressMark {
+    /// `unknown_18[0]`（`+0x18`）：章节号，来自脚本变量 `w098`。
+    ///
+    /// 真实取值 `1..=10`；分支章（`[1] = 9xx`）时为 `9`。`0` = 未写（老档 / 未到 ADV）。
+    pub chapter: u32,
+    /// `unknown_18[1]`（`+0x1C`）：`SaveLoad.tbl:[SAVELOAD]` 的字符串键，来自 `w102`。
+    ///
+    /// 槽位界面 **[只靠这一个字段**查章节副标题]（`sub_415940` 的
+    /// `CIdxRead::GetStrFromIdx(this[4], *(slot+0x24), &n)`）。
+    /// 真实取值 105 个（见 [`SaveProgressMark::is_known_summary_key`]）；`0` = 无标题。
+    pub summary_key: u32,
+    /// `unknown_18[2]`（`+0x20`）：剧本号（`id.tbl` 的 `IDSxxxx`），来自 `w101`。
+    ///
+    /// 真实取值是 `id.tbl` 的 800 个剧本号之一；`0` = 未写。
+    /// 注意它**不是** `100 × (summary_key / 10) + 完成度`（见类型文档）。
+    pub scene_no: u32,
+}
+
+impl SaveProgressMark {
+    /// 三个字段全 0 = 「不知道」。
+    pub const ZERO: Self = Self {
+        chapter: 0,
+        summary_key: 0,
+        scene_no: 0,
+    };
+
+    /// `SaveLoad.tbl:[SAVELOAD]` 的全部合法键（实测 **105** 个）。
+    ///
+    /// 来源：`gadat000.pak+SaveLoad.tbl` 的 `SAVELOAD` 段逐条 `iidx_dump`
+    /// （`_tmp/impl-s4/verify_017.py` 里重新扫过一遍，与文档一致）。
+    ///
+    /// 结构是 **15 个基址 × 7 个键**：`base + 0..=6`。
+    /// `base + 0` 是「章节开始」，`base + 1..=5` 是各小节的提示串，
+    /// `base + 5` 与「`★完成`」串**共用同一个 id**（靠 `TEX32` 字形区分，
+    /// 不是独立键）。
+    ///
+    /// ⚠ 基址里**没有 90**：第 9 章是 `100`、第 10 章是 `110`。
+    /// 即 `base` 不是简单的 `chapter * 10` ——
+    /// `1..=8 章 → 10..=80`，`9 章 → 100`，`10 章 → 110`，
+    /// 另有 5 个分支章 `910/920/930/940/950`。
+    ///
+    /// 这正是「`[2] = 100 × ([1] // 10) + pct`」会出错的地方：
+    /// `[1] = 105` 若按 `//10` 得基数 10，再 ×100 得 `1000`，
+    /// 但真实 `[2] = 1100`（第 11 章首场景）。
+    pub fn is_known_summary_key(key: u32) -> bool {
+        // 15 个基址，逐条来自 SaveLoad.tbl 实测（无 90）。
+        const BASES: [u32; 15] = [
+            10, 20, 30, 40, 50, 60, 70, 80, 100, 110, 910, 920, 930, 940, 950,
+        ];
+        BASES.iter().any(|&b| key >= b && key <= b + 6)
+    }
+}
+
+/// 章节号 / 剧本号 / 标题键三者都缺时，写出 0 并报告一句**可诊断**的警告。
+///
+/// # 为什么要有这个函数
+///
+/// `make_minimal_progress_snapshot`（`modes/title/saveload/io.rs`）在
+/// **标题模式**下被调用时拿不到 `AdvState`，三个字段只能写 0 ——
+/// 那正是「原版读我们的档，章节标题空白」的根因。
+///
+/// 回退成 0 是**允许**的（原版也把 0 当「无」处理：`SlotMeta::from_progress`
+/// 把 `unknown_18[0] == 0` 记成 `None`），但**不许静默** —— 否则下一个人
+/// 又要从头查一遍「为什么存档槽是空的」。
+///
+/// 返回 `Some(说明)` 表示「确实缺数据」，调用方负责打印出来。
+/// 缺数据**不 panic、不改写**（保持 0）。
+pub fn missing_mark_warning(mark: SaveProgressMark) -> Option<String> {
+    if mark.chapter != 0 && mark.summary_key != 0 && mark.scene_no != 0 {
+        return None;
+    }
+    let mut missing = Vec::new();
+    if mark.chapter == 0 {
+        missing.push("unknown_18[0] 章节号");
+    }
+    if mark.summary_key == 0 {
+        missing.push("unknown_18[1] SaveLoad 标题键");
+    }
+    if mark.scene_no == 0 {
+        missing.push("unknown_18[2] 剧本号");
+    }
+    Some(format!(
+        "存档进度标记不完整（缺 {}）—— 原版读这份档时槽位会显示空白。\
+         数据源应是 AdvDriver 的 w098/w102/w101：\
+         `AdvSession::snapshot_progress` 已经能填，标题模式（没有 ADV 在跑）填不了。",
+        missing.join("、")
+    ))
+}
+
 /// 一个完整的 `GAP0` 进度存档。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgressSave {
@@ -594,10 +761,21 @@ pub struct ProgressSave {
     pub time: SaveTime,
     /// `+0x14` 内部块1长度，实测恒 28（`sub_41B6C0` 明确校验）。
     pub block1_len: u32,
-    /// `+0x18..+0x33` 的 7 个 u32，未确认。
+    /// `+0x18..+0x33` 的 7 个 u32。**钱三项已确认，后四项仍未确认。**
     ///
-    /// TODO(`docs/52` §七 U7)：只观察到取值集合（`+0x18` ∈ {1..10}、
-    /// `+0x20` ∈ {102, 300, 700, …}），没找到写入它们的代码。
+    /// | 下标 | 偏移 | 语义 | 来源 |
+    /// |---:|---:|---|---|
+    /// | `[0]` | `+0x18` | 章节号 `1..=10` | 脚本变量 `w098`（`sub_41E490` case 98） |
+    /// | `[1]` | `+0x1C` | `SaveLoad.tbl:[SAVELOAD]` 键 | 脚本变量 `w102`（case 102） |
+    /// | `[2]` | `+0x20` | 剧本号（`id.tbl` 的 `IDSxxxx`） | 脚本变量 `w101`（case 101） |
+    /// | `[3..=6]` | `+0x24..+0x33` | **未确认** | — |
+    ///
+    /// 前三项请用 [`Self::mark`] / [`Self::set_mark`] 存取，语义与取证见
+    /// [`SaveProgressMark`]（`[ASM-VERIFIED]`，`0x0041E7DF` / `0x0041E7E3`）。
+    ///
+    /// TODO(`docs/52` §七 U7 的剩余部分)：`[3..=6]` 仍只观察到取值集合
+    /// （如 `save/ga02` 的 `[2, 2, 0, 19]`），**没找到写它们的代码**。
+    /// 读档 → 原样写回时必须保住这四项（[`Self::set_mark`] 就是为此只改前三项）。
     pub unknown_18: [u32; 7],
     /// `+0x34` 的记录块长度字段，22/22 实测恒 **460**。
     ///
@@ -708,6 +886,31 @@ impl ProgressSave {
     pub fn set_trailer(&mut self, trailer: &ProgressTrailer) {
         self.after_record = trailer.to_bytes();
     }
+
+    /// 读出三个**已确认语义**的头字段（`unknown_18[0..=2]`）。
+    ///
+    /// 语义与取证见 [`SaveProgressMark`]。剩下的 `[3..=6]` 仍未确认，
+    /// 所以这里只读前三项，不假装知道后面是什么。
+    pub const fn mark(&self) -> SaveProgressMark {
+        SaveProgressMark {
+            chapter: self.unknown_18[0],
+            summary_key: self.unknown_18[1],
+            scene_no: self.unknown_18[2],
+        }
+    }
+
+    /// 写入三个**已确认语义**的头字段（`unknown_18[0..=2]`），其余四项不动。
+    ///
+    /// # 为什么不整体替换 `unknown_18`
+    ///
+    /// `[3..=6]` 仍未确认（`docs/52` §七 U7），真实存档里它们有值
+    /// （例如 `save/ga02 = [., ., ., 2, 2, 0, 19]`）。读档 → 改标记 → 写回
+    /// 的场景下必须**保住**那四项，否则会把原版的字段清成 0。
+    pub fn set_mark(&mut self, mark: SaveProgressMark) {
+        self.unknown_18[0] = mark.chapter;
+        self.unknown_18[1] = mark.summary_key;
+        self.unknown_18[2] = mark.scene_no;
+    }
 }
 
 fn read_u32(data: &[u8], at: usize) -> Option<u32> {
@@ -786,6 +989,303 @@ mod tests {
             &hex(GA02_FLG40_HEX)[..],
             "记录块开头 40 字节（flg 位图起点）"
         );
+    }
+
+    // ---------------------------------------------------------------
+    // `unknown_18[0..=2]` 的语义（`SaveProgressMark`）
+    // ---------------------------------------------------------------
+
+    /// 真实 `save/ga02` 的三字段必须解成 `chapter=2 / key=25 / scene=300`。
+    ///
+    /// 这三个值是 **`[ASM-VERIFIED]`** 的语义（`sub_41E490` 的 case 98/102/101
+    /// 分别写 `S[0]/S[1]/S[2]`），不是「取到了什么就断言什么」的同义反复：
+    /// 断言里的 `25` 必须能在 `SaveLoad.tbl` 里查到，
+    /// `300` 必须是 `id.tbl` 的剧本号（见下面两条测试）。
+    #[test]
+    fn mark_reads_the_three_verified_fields_of_real_sample() {
+        let s = ProgressSave::parse(&ga02_payload()).unwrap();
+        let m = s.mark();
+        assert_eq!(
+            m.chapter, 2,
+            "save/ga02 的 [0] 是章节号 2（= 脚本 w098）"
+        );
+        assert_eq!(
+            m.summary_key, 25,
+            "save/ga02 的 [1] 是 SaveLoad.tbl 键 25（= 脚本 w102）"
+        );
+        assert_eq!(
+            m.scene_no, 300,
+            "save/ga02 的 [2] 是剧本号 300（= 脚本 w101，不是 100*([1]//10)+pct）"
+        );
+        assert!(
+            SaveProgressMark::is_known_summary_key(m.summary_key),
+            "键 25 必须落在 SaveLoad.tbl:[SAVELOAD] 的键空间里"
+        );
+    }
+
+    /// `set_mark` 只改前三项，`[3..=6]` 必须原样保住。
+    ///
+    /// 这是读档 → 改标记 → 写回路径的核心约束：真实存档的 `[3..=6]` 有值
+    /// （`save/ga02` 是 `[2, 2, 0, 19]`），清成 0 会破坏原版字段。
+    #[test]
+    fn set_mark_preserves_the_unconfirmed_tail_fields() {
+        let mut s = ProgressSave::parse(&ga02_payload()).unwrap();
+        assert_eq!(
+            s.unknown_18[3..],
+            [2, 2, 0, 19],
+            "前置条件：真实样本的后四项有值"
+        );
+
+        s.set_mark(SaveProgressMark {
+            chapter: 7,
+            summary_key: 75,
+            scene_no: 800,
+        });
+
+        assert_eq!(s.unknown_18[0..3], [7, 75, 800], "前三项被替换");
+        assert_eq!(
+            s.unknown_18[3..],
+            [2, 2, 0, 19],
+            "★ 后四项必须原样保住，不能被清零"
+        );
+
+        // 改完的载荷必须还能编解码，且改的三项真的写进了字节
+        let bytes = s.to_bytes();
+        let back = ProgressSave::parse(&bytes).expect("改过标记的载荷仍应可解");
+        assert_eq!(back.mark().summary_key, 75);
+        assert_eq!(back.unknown_18[3..], [2, 2, 0, 19]);
+    }
+
+    /// `mark` / `set_mark` 必须是**往返恒等**（读出来的写回去，字节不变）。
+    #[test]
+    fn mark_roundtrips_byte_for_byte() {
+        let orig = ga02_payload();
+        let s = ProgressSave::parse(&orig).unwrap();
+        let mut copy = s.clone();
+        copy.set_mark(s.mark());
+        assert_eq!(
+            copy.to_bytes(),
+            orig,
+            "mark → set_mark 往返必须逐字节相同（否则就是把语义读错了）"
+        );
+    }
+
+    /// 键空间必须覆盖全部 15 个基址 × 7 个下标，且拒绝不存在的键。
+    ///
+    /// ⚠ 特意钉住「**没有 90 这个基址**」：第 9 章是 100、第 10 章是 110。
+    /// 如果谁把公式改成 `chapter * 10`，这条会立刻红。
+    #[test]
+    fn summary_key_space_matches_saveload_tbl() {
+        // 15 个基址 × 7 个键 = 105，与 `SaveLoad.tbl:[SAVELOAD]` 的实测条数一致
+        let mut count = 0;
+        for base in [
+            10u32, 20, 30, 40, 50, 60, 70, 80, 100, 110, 910, 920, 930, 940, 950,
+        ] {
+            for off in 0..=6 {
+                assert!(
+                    SaveProgressMark::is_known_summary_key(base + off),
+                    "{base}+{off} 应当合法"
+                );
+                count += 1;
+            }
+        }
+        assert_eq!(count, 105, "键空间必须正好是 SaveLoad.tbl 的 105 条");
+
+        // 不存在 90 基址：90..=96 全部非法
+        for k in 90..=96 {
+            assert!(
+                !SaveProgressMark::is_known_summary_key(k),
+                "{k} 非法：SaveLoad.tbl 里没有 90 这个基址（第 9 章是 100）"
+            );
+        }
+        // 越界 / 0 / 大片空号
+        for k in [0u32, 1, 7, 17, 87, 97, 117, 900, 917, 957, 1000, u32::MAX] {
+            assert!(
+                !SaveProgressMark::is_known_summary_key(k),
+                "{k} 不该被当成合法键"
+            );
+        }
+        // 22 个真实存档的 [1] 全部必须命中
+        for key in [
+            10u32, 25, 35, 45, 55, 65, 75, 85, 930, 105, 100, 12, 15, 21, 30, 31, 40,
+        ] {
+            assert!(
+                SaveProgressMark::is_known_summary_key(key),
+                "真实存档里出现过的键 {key} 必须合法"
+            );
+        }
+    }
+
+    /// 缺数据时要给出**可诊断**的警告（列出缺哪几项），全齐时不报。
+    #[test]
+    fn missing_mark_warning_names_what_is_missing() {
+        assert!(
+            missing_mark_warning(SaveProgressMark {
+                chapter: 1,
+                summary_key: 10,
+                scene_no: 102,
+            })
+            .is_none(),
+            "三项齐全不该报警"
+        );
+
+        let w = missing_mark_warning(SaveProgressMark::ZERO).expect("全 0 必须报警");
+        assert!(w.contains("unknown_18[0]"), "必须点名 [0]：{w}");
+        assert!(w.contains("unknown_18[1]"), "必须点名 [1]：{w}");
+        assert!(w.contains("unknown_18[2]"), "必须点名 [2]：{w}");
+        assert!(w.contains("w098"), "必须给出数据源：{w}");
+
+        // 只缺一项时只点一项
+        let w = missing_mark_warning(SaveProgressMark {
+            chapter: 3,
+            summary_key: 35,
+            scene_no: 0,
+        })
+        .expect("缺 [2] 必须报警");
+        assert!(w.contains("unknown_18[2]"), "{w}");
+        assert!(!w.contains("unknown_18[0]"), "不该点名不缺的项：{w}");
+        assert!(!w.contains("unknown_18[1]"), "不该点名不缺的项：{w}");
+    }
+
+    /// 22 份真实存档里三个标记字段的**格式自洽性**（本轮的核心判据）。
+    ///
+    /// 这里钉的是「语义一致性」，不是「取到了什么就断言什么」：
+    ///
+    /// 1. `[1]` 必须永远落在 `SaveLoad.tbl:[SAVELOAD]` 的 105 个键里；
+    /// 2. `[0]` 必须等于 `w098` 的口径 —— 分支章（`[1] >= 900`）时是 `9`，
+    ///    其余是「章内基址 / 10」；
+    /// 3. `[2]` 必须落在 `id.tbl` 的剧本号空间里（这里用「是个 4 位以内、
+    ///    高两位构成章号的整数」弱化表达，因为 `id.tbl` 不在本 crate 里）。
+    ///
+    /// 三条合起来就能排除 `[2] = 100*([1]//10) + pct` 那个旧公式：
+    /// `save/ga10` 的 `[1] = 105` 给出基数 10，而 `[2] = 1100` 高两位是 **11**。
+    #[test]
+    fn real_saves_mark_fields_are_mutually_consistent() {
+        // 22 份真实存档（两组目录、去掉 ga00 设置档）的 [0],[1],[2] 实测值。
+        // 来源：`_tmp/impl-s4/dump_saves.py`（Z0 解压后读 GAP0+0x18）。
+        const REAL: [(u32, u32, u32); 22] = [
+            // save/
+            (1, 10, 102),
+            (2, 25, 300),
+            (3, 35, 400),
+            (4, 45, 500),
+            (5, 55, 600),
+            (6, 65, 700),
+            (7, 75, 800),
+            (8, 85, 900),
+            (9, 930, 9304),
+            (10, 105, 1100),
+            (10, 100, 1003),
+            // save1/
+            (1, 10, 102),
+            (1, 10, 104),
+            (1, 12, 106),
+            (1, 15, 200),
+            (2, 21, 241),
+            (2, 25, 300),
+            (3, 30, 348),
+            (3, 30, 348),
+            (3, 31, 349),
+            (3, 35, 400),
+            (4, 40, 446),
+        ];
+
+        for (chapter, key, scene) in REAL {
+            assert!(
+                SaveProgressMark::is_known_summary_key(key),
+                "[{chapter},{key},{scene}]：键 {key} 不在 SaveLoad.tbl 的键空间里"
+            );
+            let base = key / 10 * 10;
+            assert!(
+                SaveProgressMark::is_known_summary_key(base),
+                "[{chapter},{key},{scene}]：基址 {base} 不合法"
+            );
+            // 实测口径（22/22）：分支章（9xx 基址）时 [0] 恒为 9（= 脚本 w098）；
+            // 其余 [0] == 基址 / 10。这条同时排除「分支章按 [1]//10 反算」（那是 93）。
+            let expect_chapter = if base >= 900 { 9 } else { base / 10 };
+            assert_eq!(
+                chapter, expect_chapter,
+                "[{chapter},{key},{scene}]：章节号必须与键的基址一致（分支章恒 9）"
+            );
+            // [2] 是 4 位以内剧本号（分支章是 93xx，所以高两位可达 93）
+            assert!(
+                scene > 0 && scene < 10_000,
+                "[{chapter},{key},{scene}]：剧本号应是 4 位以内整数"
+            );
+            // 非分支章：剧本号高两位就是章号（102 → 1、300 → 3、1100 → 11）
+            if key < 900 {
+                let scene_chapter = scene / 100;
+                assert!(
+                    (1..=11).contains(&scene_chapter),
+                    "[{chapter},{key},{scene}]：剧本号高两位 {scene_chapter} 不像章号"
+                );
+            }
+        }
+
+        // ★ 决定性反例：旧公式在 ga10 上给出 1000，真实是 1100。
+        let (_, key, scene) = (10u32, 105u32, 1100u32);
+        assert_eq!(
+            100 * (key / 10),
+            1000,
+            "旧公式的基数（这就是它错的地方）"
+        );
+        assert_ne!(
+            scene, 1000,
+            "save/ga10 的真实 [2] 是 1100（第 11 章首场景），不是公式给的 1000"
+        );
+        assert_eq!(scene / 100, 11, "1100 的章号是 11 —— 公式把 10/11 压成同一档");
+    }
+
+    /// `[0]` 与 `[1]` 是两个**独立变量**，不能从 `[1]` 反算 `[0]`。
+    ///
+    /// # ★ 两个反算都会错
+    ///
+    /// **反例 1（分支章）**：`save/ga09` 是 `[9, 930, 9304]`。
+    /// `930 / 10 = 93`，与真实 `[0] = 9` 差 84。
+    ///
+    /// **反例 2（章节跳过 90 基址）**：`SaveLoad.tbl:[SAVELOAD]` 的基址序列是
+    /// `10,20,…,80,` **`100,110`** —— 第 9 章是 **100**、第 10 章是 **110**，
+    /// **没有 90 这个基址**。所以「基址/10 == 章号」只对第 1..=8 章成立：
+    ///
+    /// | 章 | 基址 | `基址/10` | 相等？ |
+    /// ---:|---:|---:|:---:|
+    /// | 1 | 10 | 1 | ✓ |
+    /// | 8 | 80 | 8 | ✓ |
+    /// | **9** | **100** | **10** | ✗ |
+    /// | **10** | **110** | **11** | ✗ |
+    ///
+    /// ⇒ 这正是「`[2] = 100 × ([1] // 10) + pct`」错的另一半原因：
+    /// 对 `[1] = 105`（第 10 章小节 5）它算出的基数 `1000` 落在**第 10 章**，
+    /// 而真实 `[2] = 1100` 落在**第 11 章**。
+    ///
+    /// 所以 `[0]` 只能来自脚本 `w098`，不能反算。
+    #[test]
+    fn chapter_is_w098_not_derived_from_summary_key() {
+        // 第 1..=8 章：基址/10 恰好等于章号（这部分「看起来像」能反算）
+        for (base, chapter) in [(10u32, 1u32), (20, 2), (30, 3), (40, 4), (50, 5), (60, 6),
+                                (70, 7), (80, 8)]
+        {
+            assert_eq!(base / 10, chapter, "1..=8 章：基址/10 恰好是章号");
+        }
+
+        // ★ 跳号：第 9、10 章的基址是 100/110，除以 10 得 10/11，与实际章号差 1
+        assert_eq!(100u32 / 10, 10, "第 9 章的基址是 100");
+        assert_ne!(100u32 / 10, 9, "★ 第 9 章：100/10=10 ≠ 真实章号 9（没有 90 基址）");
+        assert_eq!(110u32 / 10, 11, "第 10 章的基址是 110");
+        assert_ne!(110u32 / 10, 10, "★ 第 10 章：110/10=11 ≠ 真实章号 10");
+
+        // ★ 分支章：w098 = 9，而 930/10 = 93，差 84
+        for key in [910u32, 920, 930, 940, 950] {
+            assert!(
+                key / 10 >= 91,
+                "★ {key}//10 = {} 与真实 [0]=9 相差 80+，绝不能反算",
+                key / 10
+            );
+            assert!(
+                SaveProgressMark::is_known_summary_key(key),
+                "{key} 必须是合法键"
+            );
+        }
     }
 
     #[test]

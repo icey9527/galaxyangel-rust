@@ -81,11 +81,20 @@ fn stamp(
 }
 
 /// 造一份**合法**的进度档：时间戳 + 章节号 + 标题下标 + flag 位。
+///
+/// `chapter` / `summary_index` 走 `SaveProgressMark`（真正写进
+/// `unknown_18[0]` / `[1]` 的语义字段），`scene_no` 取 0（测试不关心剧本号）。
 fn progress(time: SaveTime, chapter: u32, summary_index: u32, flg_bits: &[usize]) -> ProgressSave {
-    let mut p = io::make_minimal_progress_snapshot(time, 2, flg_bits);
-    p.unknown_18[0] = chapter;
-    p.unknown_18[1] = summary_index;
-    p
+    io::make_minimal_progress_snapshot(
+        time,
+        2,
+        fmt_save::SaveProgressMark {
+            chapter,
+            summary_key: summary_index,
+            scene_no: 0,
+        },
+        flg_bits,
+    )
 }
 
 /// 把一份进度档写到临时目录的某个槽（走真实的 `write_slot`，不手写字节）。
@@ -866,7 +875,12 @@ fn written_bytes_are_z0_wrapped_gap0() {
 #[test]
 fn minimal_snapshot_is_encodable_and_decodable() {
     let now = stamp(2025, 8, 8, 20, 0, 0, 0);
-    let p = io::make_minimal_progress_snapshot(now, 2, &[0, 19, 2047]);
+    let mark = fmt_save::SaveProgressMark {
+        chapter: 2,
+        summary_key: 25,
+        scene_no: 300,
+    };
+    let p = io::make_minimal_progress_snapshot(now, 2, mark, &[0, 19, 2047]);
 
     // 已知为真的常量
     assert_eq!(p.block1_len, 28, "sub_41B6C0 校验 +0x14 == 28");
@@ -882,13 +896,25 @@ fn minimal_snapshot_is_encodable_and_decodable() {
     assert!(p.record.flg_get(19));
     assert!(p.record.flg_get(2047));
 
+    // ★ 进度标记：三个已确认语义的字段必须落到 [0]/[1]/[2]
+    assert_eq!(p.unknown_18[0], 2, "章节号 → [0]（= 脚本 w098）");
+    assert_eq!(p.unknown_18[1], 25, "SaveLoad 键 → [1]（= 脚本 w102）");
+    assert_eq!(p.unknown_18[2], 300, "剧本号 → [2]（= 脚本 w101）");
+    assert_eq!(p.mark(), mark, "mark() 必须读出刚写进去的三项");
+
     // 场景号落在 unknown_18[6]
     assert_eq!(p.unknown_18[6], 2);
     assert_eq!(io::target_scene_id_of(&p), Some(2));
 
     // 真编解码
     let disk = Save::Progress(Box::new(p.clone())).encode();
-    assert_eq!(Save::decode(&disk).unwrap(), Save::Progress(Box::new(p)));
+    let back = Save::decode(&disk).unwrap();
+    assert_eq!(back, Save::Progress(Box::new(p.clone())));
+    // ★ 编解码往返之后标记必须一模一样（防「字节写了但读错位」）
+    let Save::Progress(back_p) = back else {
+        panic!("往返后还必须是进度档")
+    };
+    assert_eq!(back_p.mark(), mark, "编解码往返后标记必须保持");
 }
 
 /// 越界 flag 下标被忽略（`flg_set` 本身不 panic，快照构造也不该）。
@@ -897,6 +923,7 @@ fn minimal_snapshot_ignores_out_of_range_flags() {
     let p = io::make_minimal_progress_snapshot(
         stamp(2025, 1, 1, 0, 0, 0, 0),
         2,
+        fmt_save::SaveProgressMark::ZERO,
         &[fmt_save::FLG_COUNT, usize::MAX, 5],
     );
     assert_eq!(p.record.flg_popcount(), 1);
@@ -906,12 +933,103 @@ fn minimal_snapshot_ignores_out_of_range_flags() {
 /// 场景号 `0` = 「没有场景号」；非 0 原样透传。
 #[test]
 fn target_scene_id_treats_zero_as_absent() {
-    let p = io::make_minimal_progress_snapshot(stamp(2025, 1, 1, 0, 0, 0, 0), 0, &[]);
+    let p = io::make_minimal_progress_snapshot(
+        stamp(2025, 1, 1, 0, 0, 0, 0),
+        0,
+        fmt_save::SaveProgressMark::ZERO,
+        &[],
+    );
     assert_eq!(io::target_scene_id_of(&p), None);
     for id in [2u32, 5, 18, 19] {
-        let p = io::make_minimal_progress_snapshot(stamp(2025, 1, 1, 0, 0, 0, 0), id, &[]);
+        let p = io::make_minimal_progress_snapshot(
+            stamp(2025, 1, 1, 0, 0, 0, 0),
+            id,
+            fmt_save::SaveProgressMark::ZERO,
+            &[],
+        );
         assert_eq!(io::target_scene_id_of(&p), Some(id));
     }
+}
+
+/// `mark` 全 0 时快照必须写 0 并**允许报警**，且绝不 panic。
+///
+/// 这是「标题模式没有 ADV」的合法回退路径：回退允许，但**不许静默**。
+#[test]
+fn zero_mark_falls_back_to_zero_and_warns_without_panic() {
+    let p = io::make_minimal_progress_snapshot(
+        stamp(2025, 1, 1, 0, 0, 0, 0),
+        2,
+        fmt_save::SaveProgressMark::ZERO,
+        &[],
+    );
+    assert_eq!(p.unknown_18[0], 0);
+    assert_eq!(p.unknown_18[1], 0);
+    assert_eq!(p.unknown_18[2], 0);
+    // 场景号仍然在 [6]（旧行为不变）
+    assert_eq!(p.unknown_18[6], 2, "场景号是独立的一项，回退不许影响它");
+
+    let w = io::mark_warning(p.mark()).expect("全 0 必须给出警告");
+    assert!(w.contains("unknown_18[0]"), "{w}");
+    assert!(w.contains("unknown_18[1]"), "{w}");
+    assert!(w.contains("unknown_18[2]"), "{w}");
+    assert!(
+        io::mark_warning(fmt_save::SaveProgressMark {
+            chapter: 1,
+            summary_key: 10,
+            scene_no: 102,
+        })
+        .is_none(),
+        "三项齐全时不该报警"
+    );
+}
+
+/// 写出的档若 `[1]` 非 0，**必须**能在 `SaveLoad.tbl:[SAVELOAD]` 里查到标题。
+///
+/// 这是任务书点名要的验收项：`unknown_18[1]` 是槽位副标题的唯一来源
+/// （`sub_415940` 的 `GetStrFromIdx(this[4], *(slot+0x24), &n)`），
+/// 写出一个查不到的键 = 原版槽位空白。
+///
+/// 在 CI（没有 `D:\ga`）上会**优雅跳过**，但跳过时打印一行说明。
+#[test]
+fn written_mark_key_is_queryable_in_real_saveload_tbl() {
+    // 键空间硬约束（不依赖游戏资源，任何环境都跑）
+    for key in [
+        10u32, 12, 15, 25, 30, 35, 40, 45, 55, 65, 75, 85, 100, 105, 930,
+    ] {
+        assert!(
+            fmt_save::SaveProgressMark::is_known_summary_key(key),
+            "键 {key} 必须在 SaveLoad.tbl:[SAVELOAD] 的键空间里（这是写档的硬约束）"
+        );
+    }
+
+    // 真去查表：只有拿得到游戏资源时才做。
+    let Ok(assets) = crate::assets_source::Assets::open_default() else {
+        println!("跳过真实 SaveLoad.tbl 查表：打不开游戏资源容器（CI 正常）");
+        return;
+    };
+    let Ok(bytes) = assets.read_path("SaveLoad.tbl") else {
+        println!("跳过真实 SaveLoad.tbl 查表：容器里没有 SaveLoad.tbl（CI 正常）");
+        return;
+    };
+    let Ok(tbl) = fmt_tbl::Iidx::parse(&bytes) else {
+        println!("跳过真实 SaveLoad.tbl 查表：表解析失败");
+        return;
+    };
+
+    // 22 份真实存档里出现过的全部 [1] 值（逐一去重）
+    let real_keys = [
+        10u32, 12, 15, 21, 25, 30, 31, 35, 40, 45, 55, 65, 75, 85, 100, 105, 930,
+    ];
+    let mut checked = 0usize;
+    for key in real_keys {
+        let raw = tbl
+            .get_by_id("SAVELOAD", key)
+            .unwrap_or_else(|| panic!("SaveLoad.tbl:[SAVELOAD] 里查不到键 {key}"));
+        assert!(!raw.is_empty(), "键 {key} 存在但文本为空");
+        checked += 1;
+    }
+    println!("已用真实 SaveLoad.tbl 校验 {checked} 个键");
+    assert_eq!(checked, real_keys.len());
 }
 
 // ---------------------------------------------------------------------------

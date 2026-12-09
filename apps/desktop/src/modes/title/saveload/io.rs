@@ -296,7 +296,8 @@ pub(crate) fn slot_disk_len(save_dir: &Path, slot_idx: usize) -> Option<u64> {
 /// |---|---|---|
 /// | [`ProgressSave::time`] | 传入的 `now` | `SaveSlotWrite` 里 `GetLocalTime` 之后写进去 |
 /// | [`ProgressSave::block1_len`] | `28` | `sub_41B6C0` 明确校验 `+0x14 == 28`，别的值会被判坏档 |
-/// | [`ProgressSave::unknown_18`] | 全 0 | 未确认（`docs/52` §七 U7）；0 是真实样本里也出现过的值 |
+/// | [`ProgressSave::unknown_18[0..=2]`] | 传入的 `mark` | 章节号 / `SaveLoad` 键 / 剧本号，见 [`fmt_save::SaveProgressMark`] |
+/// | [`ProgressSave::unknown_18[3..=6]`] | 全 0 | 未确认（`docs/52` §七 U7 剩余部分），0 是真实样本里也出现过的值 |
 /// | [`ProgressSave::record_len`] | `460` | 22/22 实测恒 460 |
 /// | [`ProgressRecord::flg`] | 按 `flg_bits` 置位 | 位图语义已确认（`0x41C250`） |
 /// | [`ProgressRecord::unknown_*`] | 全 0 | 未确认（U3），全 0 是真样本 ga01 的形状 |
@@ -306,10 +307,27 @@ pub(crate) fn slot_disk_len(save_dir: &Path, slot_idx: usize) -> Option<u64> {
 ///
 /// `scene_id` 落在 `unknown_18[6]`（见 [`target_scene_id_of`]），这样写完能自己读回来。
 ///
+/// # ⚠ 为什么现在必须传 `mark`
+///
+/// 旧版把 `unknown_18` 全写 0（只给 `[6]` 场景号），后果是**原版读我们的档时
+/// 槽位章节标题是空白的** —— `sub_415940`（`FillSlotText`）唯一的标题数据源是
+/// `CIdxRead::GetStrFromIdx(this[4], *(slot+0x24), &n)`，也就是 `unknown_18[1]`；
+/// 0 在 `SaveLoad.tbl:[SAVELOAD]` 里查不到任何串。
+///
+/// 数据来源是 ADV 驱动里 VM 的三个脚本变量：
+/// `w098`（章节）→ `[0]`、`w102`（标题键）→ `[1]`、`w101`（剧本号）→ `[2]`，
+/// 由 `sub_41E490`（`0x0041E4xx` 的 case 98/102/101 分支）原样搬进
+/// `SaveData+0x90`，再原样拷贝进 `GAP0+0x18`。
+/// 取证见 [`fmt_save::SaveProgressMark`] 的类型文档（`[ASM-VERIFIED]`）。
+///
+/// 拿不到数据时传 [`fmt_save::SaveProgressMark::ZERO`]，并**打印** [`Self::mark_warning`]
+/// 给出的警告 —— 回退成 0 是允许的（原版也把 0 当「无」），但**不许静默**。
+///
 /// `flg_bits` 里**越界的下标被忽略**（`ProgressRecord::flg_set` 本身就不 panic）。
 pub(crate) fn make_minimal_progress_snapshot(
     now: SaveTime,
     scene_id: u32,
+    mark: fmt_save::SaveProgressMark,
     flg_bits: &[usize],
 ) -> ProgressSave {
     let mut record = ProgressRecord::default();
@@ -318,14 +336,27 @@ pub(crate) fn make_minimal_progress_snapshot(
     }
     let mut unknown_18 = [0u32; 7];
     unknown_18[6] = scene_id;
-    ProgressSave {
+    let mut snapshot = ProgressSave {
         time: now,
         block1_len: 28,
         unknown_18,
         record_len: 460,
         record,
         after_record: ProgressTrailer::default().to_bytes(),
-    }
+    };
+    // 用 set_mark 而不是直接写 [0]/[1]/[2]：那个方法保证只动前三项，
+    // 将来若这里改成「基于已有档改标记」也不会碰坏 [3..=6]。
+    snapshot.set_mark(mark);
+    snapshot
+}
+
+/// 写档前的一句话诊断：三个进度标记字段缺了哪几个（齐全时 `None`）。
+///
+/// 与 [`make_minimal_progress_snapshot`] 分开是有意的：构造函数是**纯函数**
+/// （好测、无副作用），打印的责任留给调用方。而「写了 0 却不说话」正是
+/// 上一轮「槽位空白」查了很久的原因，所以这条警告必须存在且必须被调用。
+pub(crate) fn mark_warning(mark: fmt_save::SaveProgressMark) -> Option<String> {
+    fmt_save::missing_mark_warning(mark)
 }
 
 /// 把「现在」取成 `SYSTEMTIME` 语义的 [`SaveTime`]（原版 `GetLocalTime`）。

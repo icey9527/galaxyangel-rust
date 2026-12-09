@@ -35,7 +35,7 @@
 //! | U4 | `save1\` 目录是谁建的 | 与本 crate 无关（路径不进来） |
 //! | U5 | 自动/快速存档 | 未实现（没有第二套路径的证据） |
 //! | U6 | `GAS0` 为何与真实文件矛盾 | 不实现，见上 |
-//! | U7 | `GAP0` 头 `+0x18..+0x33` 的 8 个 u32 | `unknown_18: [u32; 7]` + `record_len` 原名保留 |
+//! | U7 | `GAP0` 头 `+0x18..+0x33` 的 8 个 u32 | **前三项已确认**（见 [`SaveProgressMark`]）：章节号 / `SaveLoad` 键 / 剧本号，来自脚本 `w098`/`w102`/`w101`。后四项仍原样透传 |
 //!
 //! # 快速上手
 //!
@@ -75,8 +75,9 @@ mod testdata;
 use std::fmt;
 
 pub use gap0::{
-    Gap0Error, ProgressRecord, ProgressSave, SaveTime, FLG_BYTES, FLG_COUNT, GAP0_MAGIC,
-    HEADER_LEN, LARGE_LEN, RECORD_FIXED_LEN, SMALL_LEN, TRAILER_TAIL_LEN,
+    missing_mark_warning, Gap0Error, ProgressRecord, ProgressSave, SaveProgressMark, SaveTime,
+    FLG_BYTES, FLG_COUNT, GAP0_MAGIC, HEADER_LEN, LARGE_LEN, RECORD_FIXED_LEN, SMALL_LEN,
+    TRAILER_TAIL_LEN,
 };
 pub use gas1::{
     Gas1, Gas1Error, GasSettings, DEFAULT_VOLUME_A, DEFAULT_VOLUME_B, DEFAULT_VOLUME_C, GAS1_MAGIC,
