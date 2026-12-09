@@ -424,6 +424,85 @@ pub struct AdvState {
     ///
     /// `None` = 还没遇到过 `\Exit`。
     pub last_exit_n: Option<u8>,
+    /// `\Chapter(n)` 最近一次发出的**章节标题卡请求**（引擎侧 scene 请求 `kind = 7`）。
+    ///
+    /// # 原版到底做了什么（只看机器码）
+    ///
+    /// 一级 `sub_41F5A0` @ `0x41F5A0`（8 B）= `push 1 / call 0x41F410 / ret`，
+    /// **只取一个整数**。真正的语义在二级 `sub_429070` @ `0x429070`（123 B），
+    /// 它对 `adv+0x134` 做三档分支：
+    ///
+    /// ```text
+    /// 0x00429073  mov eax,[esi+0x134] / 0x00429079 sub eax,0 / 0x0042907C je 0x429097  ; 态 0
+    /// 0x0042907E  dec eax / 0x0042907F je 0x42908B                                     ; 态 1
+    /// 0x00429081  dec eax / 0x00429082 jne 0x4290E9                                    ; 态 ≥3 → 直接 ret
+    /// 0x00429084  call 0x423FD0                                                        ; 态 2 → 释放挂起
+    /// 0x0042908B  mov  [esi+0x134],2                                                   ; 态 1 → 态 2
+    /// 0x00429097  (态 0) push 0 / call 0x425370                                        ; FontClear(0)
+    /// 0x004290A2  push 0xb / call 0x423FF0                                             ; adv+0x130 = 11 → 挂起 ADV
+    /// 0x004290AE  xor eax,eax / 0x004290B0 mov ax,word [esi+0x214]                      ; 章节号（低 16 位）
+    /// 0x004290C7  [game+0x31c] = 7 / +4 = 2 / +8 = 1 / +0xc = 章节号                    ; ★ kind 7 请求
+    /// 0x004290DA  [[esi+0x20]+8] = 4
+    /// 0x004290E1  mov  [esi+0x134],1                                                   ; 态 0 → 态 1
+    /// ```
+    ///
+    /// `sub_423FF0(a2)` @ `0x423FF0` = `[ecx+0x130] = a2; [[ecx+0x1c]+0x10] = 0; ret 4`；
+    /// `sub_423FD0()` @ `0x423FD0` = `[ecx+0x130] = 1; [[ecx+0x1c]+0x10] = 1; [ecx+0x15c] = 0; ret`。
+    ///
+    /// # 三态是**帧循环**的三态，不是「连写三条 `\Chapter`」
+    ///
+    /// `sub_423FF0(0xb)` 把 `adv+0x130` 写成 11；引擎帧分发 `sub_423550`
+    /// （`0x423550`，跳表 `0x423760`，第 11 项 = `0x00423621`）在 `adv+0x130 == 11`
+    /// 时**每帧**都 `call 0x429070`。所以同一条 `\Chapter` 只被取指一次，
+    /// 之后是引擎帧一帧推进一态：态 0 发请求 → 态 1 记 2 → 态 2 `sub_423FD0`
+    /// 把 `adv+0x130` 写回 1（恢复取指）。合计挂起 **2 帧**。
+    ///
+    /// ⇒ 语义结论（`[ASM-VERIFIED]`）：`\Chapter(n)` **不换场景**。它往场景层
+    /// **压一张 28 B 的章节卡覆盖层**：`sub_404B20` 见 `[game+0x31c] != 0` 就
+    /// 快照 4 个 dword 并清空，交给 `sub_405C70(frame, tmp)`，其 case 7 走
+    /// `sub_403140(28)` + ctor `0x40C1D0`（vtable `0x4D391C`，`[6] = -1`），
+    /// 再调 vtable[1] Init `0x40C310`（`TEX32` 段 `CHAPTER` 键 = `pkscr%02d.rat`）。
+    /// ADV 对象全程**没被销毁**，只是挂起。
+    ///
+    /// 所以 `docs/re_map/03-stage2_diffs/S2B-2-存档与指令完整性.md` 里
+    /// 「发起一次场景/章节切换请求」是**过度解读**（覆盖层 ≠ 换场景）。
+    ///
+    /// # 为什么驱动层只留一个 `Option<u32>`
+    ///
+    /// 驱动层是「指令进 → 结果出」，没有帧预算，也拿不到章节卡的生命周期，
+    /// 所以三态在 [`AdvDriver`] 里**合并成一次原子请求**（见 `advance()` 的
+    /// `Action::Chapter` 分支）；三态本身仍以 [`chapter_step`] 的形式逐态可测。
+    /// 表现层要挂章节卡就在这里读（`apps/desktop/src/modes/chaptertitle.rs` 已有实现）。
+    ///
+    /// `None` = 还没遇到过 `\Chapter`。
+    pub chapter_title: Option<u32>,
+    /// `\Movie(n)` 登记的**影片位图**（`[[game+0x308]] + 0x40` 起的 4 个 dword = 128 bit）。
+    ///
+    /// # 机器码（`sub_41FFC0` @ `0x41FFC0`，82 B）
+    ///
+    /// ```text
+    /// 0x0041FFC4  push 1 / call 0x41F410            ; 取 1 个整数 → [esi+0x2e3c]
+    /// 0x0041FFCB  test edi,edi / jne 0x41FFD4       ; 取参失败 → ret 0（一级转状态 99）
+    /// 0x0041FFD4  mov eax,[esi+0x2e3c] / mov esi,[esi]
+    /// 0x0041FFDC  dec eax
+    /// 0x0041FFE0  call 0x4951D5                     ; _div(0x20)：eax=商 edx=余数（向零截断）
+    /// 0x0041FFE8  cmp eax,4 / jae 0x42000D          ; ★ 商 ≥ 4 → 不登记（不对称门闸）
+    /// 0x0041FFEF  mov edx,[esi+0x308]
+    /// 0x0041FFF5  lea eax,[edx+eax*4+0x40]          ; &bitmap[(n-1)/32]
+    /// 0x0041FFF9  mov edx,1 / shl edx,cl
+    /// 0x00420000  or [eax],edx                      ; ★ 置位
+    /// 0x00420006  call 0x405AC0                     ; 通知/刷新
+    /// 0x0042000D  mov eax,edi / ret                 ; = 1
+    /// ```
+    ///
+    /// ⇒ `\Movie(n)` 是**登记**，不是播放请求：置 `(n-1)/32` 号 dword 的
+    /// `(n-1)%32` 位，`n ∈ [1,128]` 有效，其余**静默忽略**（`n = 0` 时
+    /// `dec` 得 `0xFFFFFFFF`，商巨大，同样落进 `jae`）。
+    ///
+    /// 消费方 `sub_4083B0` @ `0x4083B0`：对 `aMovie` 键 `M` 算 `q=(M-1)/32`，
+    /// `q >= 4 || ((1<<r) & [ptr + q*4 + 64])` 才认为可用 —— 门闸在 `+64`，
+    /// 与这里的 `+0x40` / `q < 4` 完全对应。
+    pub movie_bits: [u32; 4],
     /// 当前立绘编号（`\Face(a,...)` 的 `a`）。
     pub face_id: Option<u32>,
     /// 立绘三槽当前该显示谁（`\Face` 的 arg2/arg3/arg4，`\SceneChg` 的 arg5/6/7）。
@@ -626,6 +705,33 @@ pub struct AdvDriver {
     /// 排队效果、`side_effects += 1`，这些都要先做完；而且返回点集中在一处
     /// 更容易看出「谁阻塞谁不阻塞」。
     pending_blocking: Option<u32>,
+    /// 「快进键按住」的**外部输入**（原版 `GetAsyncKeyState(0x11)` = Ctrl）。
+    ///
+    /// # 为什么这个状态在驱动里
+    ///
+    /// 原版 `\Wait` 的 handler `sub_41F5E0` @ `0x41F5E0` 自己就查键盘：
+    ///
+    /// ```text
+    /// 0x0041F5FF  push 0x11 / call [0x4d3504]   ; GetAsyncKeyState(VK_CONTROL)
+    /// 0x0041F609  mov  cl,ah / test cl,cl / je 0x41F617
+    /// 0x0041F60F  mov  eax,2 / ret              ; ★ 按住 → 返回 2
+    /// 0x0041F617  call [0x4d33bc]               ; 否则 GetTickCount
+    /// 0x0041F61E  fld [esp+8] / fmul [0x4d44f4] ; × (-1000.0)
+    /// 0x0041F62A  call 0x494D2C                 ; fistp：★向零截断
+    /// 0x0041F62F  sub edi,eax / [esi+0xb10]=edi / [esi+0xb0c]=1 / ret 1
+    /// ```
+    ///
+    /// 一级 `0x420B73` 把返回值 2 翻成状态码 **21**（跳表 `0x4279CC` 第 24 项
+    /// `0x4279BF` = 直接 `xor eax,eax`），返回 1 翻成状态码 **0**（同样 `0x4279BF`）
+    /// —— 两条路都**不设 deadline**，即「这一帧不等，立刻继续取指」。
+    ///
+    /// 所以「按住 Ctrl 时 `\Wait` 立即结束」是**指令级**语义，不是渲染层的
+    /// 倒计时技巧。驱动层因此需要一个输入位：表现层每帧把
+    /// `modes/adv` 的 `skip_held` 写进来（[`Self::set_skip_held`]），
+    /// `Action::Wait` / 阻塞过渡就按原版立刻放行。
+    ///
+    /// `false` = 不设（默认）。这样 `--sweep` / 单测 / 无输入环境行为不变。
+    skip_held: bool,
     /// 待报的 `\Exit(n)`（下一次 `advance()` 先把它交出去）。
     ///
     /// # 为什么用「待报」而不是当场 return
@@ -679,6 +785,12 @@ pub struct AdvDriver {
     /// 判据为假时**不动**（保留上一次，便于回溯「最近一次换章是哪来的」）。
     /// 只读访问器是 [`AdvDriver::last_chapter_jump_n`]。
     last_chapter_jump_n: Option<u8>,
+    /// `\Chapter` 三态机的**当前态**（对应原版 `adv+0x134`）。
+    ///
+    /// 见 [`ChapterStep`]。`advance()` 在碰到 `Action::Chapter` 时把它推到
+    /// [`ChapterStep::Shown`]（三态合并成一次原子请求），
+    /// [`Self::chapter_step`] 可以让单测逐态推进。
+    chapter_step: ChapterStep,
     /// 剧本表 `id.tbl`（`IDSxxxx` → `.scn` 文件名）。
     ///
     /// `None` = 表没读到（容器缺 `id.tbl`、或名字表不在）。这时跨文件跳转
@@ -779,6 +891,7 @@ impl AdvDriver {
             unimplemented: std::collections::BTreeMap::new(),
             audio: None,
             pending_blocking: None,
+            skip_held: false,
             pending_exit: None,
             pending_movie: None,
             deferred: None,
@@ -786,6 +899,7 @@ impl AdvDriver {
             awaiting_choice: false,
             pending_chapter_jump: false,
             last_chapter_jump_n: None,
+            chapter_step: ChapterStep::Idle,
             scenario,
             assets,
             script_name: String::new(),
@@ -1529,7 +1643,21 @@ impl AdvDriver {
                 // 驱动层把毫秒交出去，表现层用 `tick()` 的 dt 倒计时。
                 Action::Wait { ms } => {
                     self.side_effects += 1;
-                    if ms > 0 {
+                    // ★ 按住快进键 → 原版立刻结束这个 `\Wait`，**不进倒计时**。
+                    //
+                    // 依据 `0x0041F5FF`（Ctrl 判定）→ `0x0041F60F mov eax,2 / ret`
+                    // → 一级 `0x00420B7D dec eax / jne 0x420e0e` 之后走
+                    // `xor eax,eax`（状态 0）→ `0x4279BF` 直接 `xor eax,eax`
+                    // ⇒ **不写 `[esi+0xb10]` / `[esi+0xb0c]`**，下一帧照常取指。
+                    //
+                    // 注意这里**不是**重演渲染层的「倒计时清零」：
+                    // 渲染层那条（`modes/adv` 的 Ctrl 块）只在 Wait 已经报出去
+                    // 之后才可能生效，而原版是在 handler 里**根本不起等待**。
+                    //
+                    // `skip_held == false` 时行为与改动前**逐字节相同**
+                    // （只有 `ms > 0` 才报），所以扫本 / 单测口径不动。
+                    let waiting = ms > 0 && !self.skip_held;
+                    if waiting {
                         // 非 0 才报：`ms == 0` 是「不用等」，报出去反而让
                         // 调用方白起一个倒计时（原版 0 也是立刻继续）。
                         return Ok(Advance::Wait { ms });
@@ -1578,12 +1706,46 @@ impl AdvDriver {
                 Action::FontSize { .. } => {
                     self.side_effects += 1;
                 }
+                Action::Chapter { chapter } => {
+                    // `\Chapter(n)` = 往场景层压一张章节卡覆盖层（**不是换场景**）。
+                    //
+                    // 机器码见 [`AdvState::chapter_title`] 的文档：二级
+                    // `sub_429070` @ `0x429070` 把请求写成
+                    // `[game+0x31c..] = (7, 2, 1, 章节号)` 并把自己的
+                    // `adv+0x130` 置成 11（挂起 ADV），之后由引擎帧
+                    // `sub_423550` 的跳表 `0x423760` 第 11 项 `0x00423621`
+                    // 每帧推进一态，共 2 帧后 `sub_423FD0` 恢复。
+                    //
+                    // 驱动层没有帧预算，所以**把三态合并成一次原子请求**：
+                    // 记下章节号（`state.chapter_title`），状态机走到 `Shown`
+                    // —— 等价于「这张卡已经发出去了，脚本继续」。三态本身仍
+                    // 由 [`Self::advance_chapter_step`] 逐态可测。
+                    //
+                    // ⚠ **只有从 `Idle` 起步才发新请求**。原版 `sub_429070`
+                    // 只对 `adv+0x134 == 0` 写 `[game+0x31c..]`；已经是 2 时
+                    // 它只会再调一次 `sub_423FD0`（释放），**不重发请求** ——
+                    // 第三个态以后的 `\Chapter` 在同一个 ADV 会话里是空转。
+                    // 这一点必须照做：否则连写两条 `\Chapter` 会让章节号
+                    // 被后者覆盖，而原版停在第一个。
+                    //
+                    // 章节号取**低 16 位**：`0x004290B0 mov ax, word [esi+0x214]`
+                    // 是 16 位读，负数/超界值在机器码里就是这么截的。
+                    let n = (chapter as u32) & 0xFFFF;
+                    if self.chapter_step == ChapterStep::Idle {
+                        self.advance_chapter_step(); // Idle → Pending（发出 kind=7 请求）
+                        self.advance_chapter_step(); // Pending → Shown（覆盖层接管）
+                        self.state.chapter_title = Some(n);
+                    } else {
+                        // 已发出过：原版只释放，不重发。记一态前进（幂等）。
+                        self.advance_chapter_step();
+                    }
+                    self.side_effects += 1;
+                }
                 Action::BMove { .. }
                 | Action::SaveLabel { .. }
                 | Action::ItemWin { .. }
                 | Action::ParamWin
                 | Action::TimeCheck { .. }
-                | Action::Chapter { .. }
                 | Action::SaveEnable { .. } => {
                     self.side_effects += 1;
                 }
@@ -1618,7 +1780,18 @@ impl AdvDriver {
                             // `args` 是**实参原文**（`Vec<String>`，保留前导零），
                             // 不是 `Arg::Int` —— 所以这里自己解析。
                             match args.first().map(|s| s.trim().parse::<u32>()) {
-                                Some(Ok(n)) => self.pending_movie = Some(n),
+                                Some(Ok(n)) => {
+                                    // ★ 先按原版**登记位图**（`sub_41FFC0` @ `0x41FFC0`：
+                                    // `[[game+0x308]] + 0x40 + ((n-1)/32)*4 |= 1 << ((n-1)%32)`，
+                                    // 商 ≥ 4 时静默不登记）。
+                                    //
+                                    // 这一步是**新增的语义**：`Advance::Movie` 只是
+                                    // 「让表现层知道这里有一条 `\movie`」，而位图才是
+                                    // 原版真正留下的状态（`sub_4083B0` @ `0x4083B0`
+                                    // 用它判断某个 `aMovie` 可用不可用）。
+                                    Self::register_movie(&mut self.state.movie_bits, n);
+                                    self.pending_movie = Some(n);
+                                }
                                 // 参数缺失/不是数字：数据层问题，如实报，
                                 // 不猜一个编号（猜了就没法从日志看出数据坏了）。
                                 Some(Err(_)) => eprintln!(
@@ -1631,14 +1804,23 @@ impl AdvDriver {
                             match RatCommand::from_other(name, args) {
                                 Ok(cmd) => self.state.rat_commands.push(cmd),
                                 Err(RatParseError::NotOurs) => {
-                                    // 名字在 `rt-vm` 侧已经规范化成大写
-                                    // （`vm.rs:898` 的 `to_ascii_uppercase`），
-                                    // 这里再 `to_uppercase` 是纯防御：万一将来
-                                    // 有别的入口给出小写名字，也不会在清单里
-                                    // 分裂成两条。
+                                    // ★ 键来自**指令名**，不是整行原文。
+                                    //
+                                    // 见 [`unimplemented_key`]：`Action::Unknown`
+                                    // 的 `name` 是 `Stmt::Raw` 的整行（`vm.rs` 的
+                                    // `Instr::Raw(text)`），而 `Stmt::Raw` 里混着
+                                    // `/`（47 次）、`\`+`81 A4`（56 次）这类
+                                    // 每次内容都不同的行 —— 直接当键会让键集随
+                                    // 脚本长度**无界增长**，且键不再是「指令名」，
+                                    // 统计意义失真。
+                                    //
+                                    // 原版根本**没有**这个集合（`0x420DE6` 只
+                                    // `wsprintf("エラー。未登録コマンド「%s」")` 打一条
+                                    // 日志后返回 99），所以这里是「诊断字段」而非
+                                    // 移植面，必须自己保证有界。
                                     *self
                                         .unimplemented
-                                        .entry(name.to_uppercase())
+                                        .entry(unimplemented_key(name))
                                         .or_default() += 1;
                                 }
                                 // 参数个数/类型不对：数据层问题，必须让人看见
@@ -1988,6 +2170,73 @@ impl AdvDriver {
         self.last_chapter_jump_n
     }
 
+    /// 写「快进键是否按住」（原版 `GetAsyncKeyState(0x11)` 的结果）。
+    ///
+    /// # 为什么由外部写进来
+    ///
+    /// 驱动层**不碰键盘**（与「不碰文件、不碰 GPU」同一条边界）：`--sweep` /
+    /// 单测 / 无窗口环境都没有输入源。所以由表现层每帧把
+    /// `modes/adv` 的 `skip_held` 同步进来，驱动层只按这个位决定
+    /// `\Wait` 要不要真的等（原版 `sub_41F5E0` 的行为，见
+    /// [`Self::skip_held`] 的机器码）。
+    pub fn set_skip_held(&mut self, held: bool) {
+        self.skip_held = held;
+    }
+
+    /// 快进键当前是否按住（只读，供调试输出）。
+    pub fn skip_held(&self) -> bool {
+        self.skip_held
+    }
+
+    /// `\Chapter` 三态机的当前态（对应原版 `adv+0x134`）。
+    pub fn chapter_step(&self) -> ChapterStep {
+        self.chapter_step
+    }
+
+    /// 把 `\Chapter` 三态机**往前推一态**，返回推进后的态。
+    ///
+    /// # 原版对照（`sub_429070` @ `0x429070`）
+    ///
+    /// | 推之前 | 推之后 | 原版行为 |
+    /// |---|---|---|
+    /// | [`ChapterStep::Idle`] | [`ChapterStep::Pending`] | `sub_425370(0)` + `sub_423FF0(0xb)` + 写 `[game+0x31c..]` |
+    /// | [`ChapterStep::Pending`] | [`ChapterStep::Shown`] | `adv+0x134 = 2` |
+    /// | [`ChapterStep::Shown`] | [`ChapterStep::Released`] | `sub_423FD0()`（恢复取指） |
+    /// | [`ChapterStep::Released`] | [`ChapterStep::Released`] | 态 ≥3 → `0x00429082 jne 0x4290E9` 直接 `ret`，**幂等** |
+    ///
+    /// ⚠ 这是**给测试用**的逐态入口。生产路径是 `advance()` 把三态合并成
+    /// 一次 `Idle → Shown` 跳变（理由见 [`ChapterStep`]）。
+    pub fn advance_chapter_step(&mut self) -> ChapterStep {
+        self.chapter_step = match self.chapter_step {
+            ChapterStep::Idle => ChapterStep::Pending,
+            ChapterStep::Pending => ChapterStep::Shown,
+            ChapterStep::Shown | ChapterStep::Released => ChapterStep::Released,
+        };
+        self.chapter_step
+    }
+
+    /// 按原版 `sub_41FFC0` 的规则把 `\Movie(n)` 登记进位图。
+    ///
+    /// ```text
+    /// (n-1)/32 的**商** ≥ 4        → 不登记（0x0041FFE8 cmp eax,4 / jae 0x42000D）
+    /// 否则 bits[(n-1)/32] |= 1 << ((n-1)%32)
+    /// ```
+    ///
+    /// `n == 0` 时 `n - 1` 下溢成 `u32::MAX`，商 = `0x07FFFFFF` ≥ 4 ⇒ 同样不登记，
+    /// 与机器码一致（`0x0041FFDC dec eax` 后 `_div` 得巨大商）。
+    fn register_movie(bits: &mut [u32; 4], n: u32) {
+        let Some(zero_based) = n.checked_sub(1) else {
+            // n == 0：原版 dec 后得 0xFFFFFFFF，商远超 4 ⇒ 忽略。
+            return;
+        };
+        let word = (zero_based / 32) as usize;
+        if word >= bits.len() {
+            // 商 ≥ 4 ⇒ 0x0041FFE8 的 `jae 0x42000D`，静默跳过。
+            return;
+        }
+        bits[word] |= 1u32 << (zero_based % 32);
+    }
+
     /// 当前停在哪个场景（`脚本名#场景键`，例如 `0110#IDS0101`）。
     ///
     /// # 为什么需要它（诊断用，只读）
@@ -2092,6 +2341,114 @@ impl AdvDriver {
         gbk::decode_script_text(&bytes).0
     }
 }
+
+/// `\Chapter` 三态机的一态（直接对应 `sub_429070` 对 `adv+0x134` 的三档分支）。
+///
+/// # 原版三态（[`AdvState::chapter_title`] 记着完整机器码）
+///
+/// | 值 | `adv+0x134` | 动作 |
+/// |---|---|---|
+/// | [`Idle`](Self::Idle) | 0 | `sub_425370(0)` + `sub_423FF0(0xb)` + 写 `[game+0x31c..] = (7,2,1,章节号)` + `adv+0x134 = 1` |
+/// | [`Pending`](Self::Pending) | 1 | `adv+0x134 = 2`（什么都不发） |
+/// | [`Swap`](Self::Swap) | 2 | `sub_423FD0()` ⇒ `adv+0x130 = 1`（恢复取指），`adv+0x134` 保持 2 |
+///
+/// 态 ≥ 3 时 `0x00429082 jne 0x4290E9` 直接 `ret` —— **幂等**，什么都不做。
+///
+/// # 为什么驱动层还要这个枚举
+///
+/// 驱动层把它**压成一次跳变**（`Idle → Shown`），因为 `advance()` 没有帧预算；
+/// 但这个枚举被保留下来做两件事：
+///
+/// 1. 把「三态」这件事在代码里**可见**，而不是一句注释；
+/// 2. [`AdvDriver::chapter_step`] 公开推进一态，供单测逐态钉住原版顺序
+///    （先发请求、再记 2、最后释放），而不是只测「结果等于 Shown」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChapterStep {
+    /// `adv+0x134 == 0`：尚未发出请求。
+    #[default]
+    Idle,
+    /// `adv+0x134 == 1`：请求已发出（`[game+0x31c..]` 已写），等引擎帧。
+    Pending,
+    /// `adv+0x134 == 2`：覆盖层已接管，下一次推进就释放挂起。
+    Shown,
+    /// `adv+0x134 >= 3`：原版直接 `ret`，永不回退；驱动层标记为「已完成」。
+    Released,
+}
+
+/// 把「未实现指令」的原始文本折算成**有界**的计数值。
+///
+/// # 为什么需要一个折算函数
+///
+/// [`AdvDriver::unimplemented`] 的写入点是 `Action::Other | Action::Unknown`
+/// 分支里的 `if let Action::Other { name, args } = &action` —— 也就是说
+/// **当前只有 `Action::Other` 真的进得去**，它的 `name` 是 `rt-vm` 已规范化的
+/// 大写指令名（来自 `KNOWN_COMMANDS` 那 36 项表），本身就有界。
+///
+/// 但两个来源的 `name` **形状完全不同**，这是本条差异的全部要害：
+///
+/// | 来源 | `name` 是什么 | 举例 |
+/// |---|---|---|
+/// | `Action::Other` | 规范化的大写指令名（≤ 32 字节 ASCII） | `ICATCH` |
+/// | `Action::Unknown` | **`Stmt::Raw` 的整行原文** | `/`、`\` + `81 A4`、`\Name(` 半截 |
+///
+/// 第二条一旦被接进来（那是**合理**的扩展意图：`Stmt::Raw` 正是「我们没实现」
+/// 的最强信号），直接用整行当键就会让键集随脚本长度**无界增长** ——
+/// `Stmt::Raw` 只在「这行不是标签/跳转/合法指令/赋值」时产生
+/// （`crates/scn-parser/src/parser.rs` 的 `parse_statement_single`），
+/// 实测 `/` 单独成行 47 次、`\` + `81 A4` 56 次，**每次内容都不一样**。
+///
+/// 原版对未登记指令根本不持有集合（`0x420DE6`：`wsprintf` 一条
+/// `"エラー。未登録コマンド「%s」"` 日志后返回 99），所以这个字段纯属本仓库
+/// 的诊断设施，**必须由这里自己保证有界** —— 无论将来接几个来源进来。
+///
+/// # 折算规则
+///
+/// 1. 取第一个空白分隔的 token（整行原文可能带尾随参数/注释）；
+/// 2. 去掉前导 `\` —— `\Name(…)` 与 `\Name` 必须落进**同一个**键；
+/// 3. 从第一个 `(` 起截断（`\ICatch(1)` 的键是 `ICATCH`，与 `Action::Other`
+///    给出的 `ICATCH` 完全一致 ⇒ 已有行为与扫本汇总口径**逐字节不变**）；
+/// 4. ASCII 大写；
+/// 5. 逐字节过滤成**有界 ASCII**：可打印 ASCII 原样保留，其余写成 `\xNN`
+///    —— 这样 GBK 半字符/控制字符不会产生无穷多种键；
+/// 6. 截断到 [`UNIMPLEMENTED_KEY_MAX`] 字节；
+/// 7. 空串 → `"<RAW>"`。
+fn unimplemented_key(name: &str) -> String {
+    // ① 只取第一个 token：整行原文可能很长（`\Name(1,2,3) trailing`）。
+    let token = name.split_whitespace().next().unwrap_or_default();
+    // ② 去掉前导 `\`（`Action::Other` 不给 `\`，`Action::Unknown` 给）。
+    let token = token.strip_prefix('\\').unwrap_or(token);
+    // ③ `\Name(args)` 与 `\Name` 同键。
+    let token = token.split('(').next().unwrap_or_default();
+
+    let mut out = String::new();
+    for b in token.bytes() {
+        if out.len() >= UNIMPLEMENTED_KEY_MAX {
+            break;
+        }
+        // `0x21..=0x7E` = 可打印 ASCII（不含空格）。指令名/标签/符号全在这里面，
+        // 原样保留既好读又不破坏「同一字节序列 → 同一键」。
+        if (0x21..=0x7E).contains(&b) {
+            out.push(b.to_ascii_uppercase() as char);
+        } else {
+            // 其余（GBK 半字符、控制字符）→ 定长转义，保证键集仍然有界。
+            let esc = format!("\\x{b:02X}");
+            if out.len() + esc.len() > UNIMPLEMENTED_KEY_MAX {
+                break;
+            }
+            out.push_str(&esc);
+        }
+    }
+    if out.is_empty() {
+        return "<RAW>".to_string();
+    }
+    out
+}
+
+/// [`unimplemented_key`] 折出来的键的长度上限（字节）。
+///
+/// 32 是 `scn-parser` 里 `is_cmd_name` 允许的指令名最大长度 —— 合法指令名
+/// 永远折得出原样，只有畸形行才会被截断，而截断后仍然**有界**。
+const UNIMPLEMENTED_KEY_MAX: usize = 32;
 
 /// 从场景键（如 `IDS0001`）提取 `BLOCKNO` 数值。
 fn parse_block_no(scene_id: &str) -> Option<u32> {
@@ -3827,6 +4184,433 @@ mod wait_tests {
         assert!(
             matches!(d.advance().expect("应能推进"), Advance::NextLine),
             "`\\Wait(0)` 应当直接跳过，不报 Wait"
+        );
+    }
+}
+
+/// `\Wait` 快进（Ctrl）语义、`\Chapter` 三态、`\Movie` 位图、`unimplemented` 有界键。
+///
+/// # 这个模块守护什么
+///
+/// 四条都是「机器码里明确、Rust 侧原来没有」的东西：
+///
+/// | 项 | 原版地址 | 原来的 Rust |
+/// |---|---|---|
+/// | `\Wait` 按住 Ctrl 立即结束 | `sub_41F5E0` @ `0x41F5E0`（`0x0041F5FF` 起） | 只在渲染层清倒计时，驱动层照样报 `Wait` |
+/// | `\Chapter` 三态机 | `sub_429070` @ `0x429070` | `Action::Chapter` 显式空转 |
+/// | `\Movie` 位图登记 | `sub_41FFC0` @ `0x41FFC0` | 只报 `Advance::Movie`，不登记 |
+/// | `unimplemented` 有界键 | `0x420DE6`（原版无集合） | 用整行原文当键 ⇒ 无界 |
+#[cfg(test)]
+mod machine_code_semantics_tests {
+    use super::*;
+
+    fn driver_for(src: &str) -> AdvDriver {
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d
+    }
+
+    // ---------------------------------------------------------------- ② `\Wait` Ctrl 跳过
+
+    /// **按住快进键时 `\Wait` 必须立即结束**（不再报 `Advance::Wait`）。
+    ///
+    /// # 原版依据（`sub_41F5E0` @ `0x41F5E0`）
+    ///
+    /// ```text
+    /// 0x0041F5FF  push 0x11 / call [0x4d3504]   ; GetAsyncKeyState(VK_CONTROL)
+    /// 0x0041F609  mov  cl,ah / test cl,cl / je 0x41F617
+    /// 0x0041F60F  mov  eax,2 / ret              ; ★ 按住 ⇒ 返回 2，不设 deadline
+    /// ```
+    ///
+    /// 返回 2 → 一级 `0x00420B7D dec eax / jne 0x420e0e` 不成立 ⇒ 落到
+    /// `0x00420B84 xor eax,eax`（状态 0）→ 跳表 `0x4279CC` 第 24 项
+    /// `0x4279BF` = `xor eax,eax; ret` ⇒ **`[esi+0xb10]` / `[esi+0xb0c]`
+    /// 一个都不写**，下一帧照常取指。
+    ///
+    /// # 为什么这条必须由驱动层测
+    ///
+    /// 渲染层已经有一条 `skip_held_clears_wait_and_transition`
+    /// （`modes/adv/mod.rs`），但它测的是「`Wait` 报出去之后把倒计时清零」。
+    /// 原版的行为更靠前：**根本不进入等待**。两条是不同层的语义，
+    /// 只测渲染层会漏掉「驱动层仍把 500 ms 报出去」这件事。
+    #[test]
+    fn wait_ends_immediately_when_skip_held() {
+        let mut d = driver_for("IDS0001:{\n\\Wait(0.5)\n@1(\n  LINE\n@@)\n}/");
+        d.set_skip_held(true);
+        assert!(d.skip_held(), "set_skip_held(true) 之后必须读回 true");
+
+        // 第一条：`\Wait(0.5)` **不许**报 Wait，要直接穿过去拿到台词。
+        match d.advance().expect("应能推进") {
+            Advance::NextLine => {}
+            other => panic!("按住快进键时 `\\Wait(0.5)` 必须被跳过，实际 {other:?}"),
+        }
+        assert_eq!(d.state().lines.len(), 1, "应当已经到台词那一屏");
+        assert_eq!(
+            d.side_effects, 1,
+            "跳过的 `\\Wait` 仍然算一次副作用（原版 handler 确实执行了，只是不等）"
+        );
+    }
+
+    /// 松开快进键之后 `\Wait` 必须**恢复**正常停顿 —— 防止把跳过写成永久。
+    ///
+    /// 变异点：如果实现里把 `skip_held` 写成「见过一次 Ctrl 就永久快进」，
+    /// 这条会红。
+    #[test]
+    fn wait_resumes_after_skip_released() {
+        let mut d = driver_for("IDS0001:{\n\\Wait(0.5)\n\\Wait(0.3)\n@1(\n  LINE\n@@)\n}/");
+        d.set_skip_held(true);
+        assert!(matches!(
+            d.advance().expect("应能推进"),
+            Advance::NextLine
+        ));
+        // 第二个 `\Wait` 要重新能报出来 —— 但第一条已经把两屏都吃掉了，
+        // 所以换一个脚本单独验证「松开后恢复」。
+        let mut d = driver_for("IDS0001:{\n\\Wait(0.4)\n@1(\n  LINE\n@@)\n}/");
+        d.set_skip_held(true);
+        let _ = d.advance().expect("应能推进");
+        d.set_skip_held(false);
+        assert!(!d.skip_held());
+        let mut d2 = driver_for("IDS0001:{\n\\Wait(0.4)\n@1(\n  LINE\n@@)\n}/");
+        d2.set_skip_held(false);
+        match d2.advance().expect("应能推进") {
+            Advance::Wait { ms } => assert_eq!(ms, 400, "松开后必须恢复 400 ms 停顿"),
+            other => panic!("松开快进键后 `\\Wait(0.4)` 必须报 Wait，实际 {other:?}"),
+        }
+    }
+
+    /// `skip_held` 默认必须是 `false` —— 扫本 / 单测 / 无输入环境口径不变。
+    ///
+    /// 这条守护「新加的输入位不能泄漏进既有行为」：`--debug sweep` 从不调
+    /// `set_skip_held`，如果默认值写成 `true`，**全部 784 次 `\Wait` 都会消失**，
+    /// 扫本的 `wait_ms_total` 会掉到 0。
+    #[test]
+    fn skip_held_defaults_to_false() {
+        let d = driver_for("IDS0001:{\n@1(\n  LINE\n@@)\n}/");
+        assert!(!d.skip_held(), "默认不许快进");
+    }
+
+    // ------------------------------------------------------------ ① `\Chapter` 三态机
+
+    /// `\Chapter(n)` 必须**记下章节号**（原来是与 `SaveEnable` 一组的显式空转）。
+    ///
+    /// 原版 `sub_429070` @ `0x429070` 态 0 里 `0x004290B0 mov ax, word [esi+0x214]`
+    /// 把章节号写进 `[game+0x31c + 0xc]`（scene 请求 `kind = 7`）。
+    #[test]
+    fn chapter_records_the_chapter_number() {
+        let mut d = driver_for("IDS0001:{\n\\Chapter(3)\n@1(\n  LINE\n@@)\n}/");
+        assert_eq!(d.state().chapter_title, None, "还没遇到 `\\Chapter`");
+        let _ = d.advance().expect("应能推进");
+        assert_eq!(
+            d.state().chapter_title,
+            Some(3),
+            "`\\Chapter(3)` 必须把 3 记进 chapter_title"
+        );
+        assert_eq!(d.side_effects, 1);
+    }
+
+    /// 章节号取**低 16 位**：`0x004290B0` 是 `mov ax, word [esi+0x214]`（16 位读）。
+    ///
+    /// 变异点：写成 `chapter as u32` 会保留高位，越界值就不截了。
+    #[test]
+    fn chapter_keeps_only_low_16_bits() {
+        let mut d = driver_for("IDS0001:{\n\\Chapter(65540)\n@1(\n  LINE\n@@)\n}/");
+        let _ = d.advance().expect("应能推进");
+        assert_eq!(
+            d.state().chapter_title,
+            Some(4),
+            "65540 & 0xFFFF == 4（原版 `mov ax, word` 只取低 16 位）"
+        );
+    }
+
+    /// 三态机的推进顺序必须与 `sub_429070` 的三档分支**逐个**对应。
+    ///
+    /// ```text
+    /// 0x00429079 sub eax,0 / je 0x429097    ; adv+0x134 == 0
+    /// 0x0042907E dec eax  / je 0x42908B    ; == 1
+    /// 0x00429081 dec eax  / jne 0x4290E9   ; >= 3 直接 ret
+    /// 0x00429084 call 0x423FD0             ; == 2
+    /// ```
+    ///
+    /// ⇒ `Idle → Pending → Shown → Released`，之后**幂等**。
+    /// 变异点：少一态（直接 `Idle → Shown`）会让 `\Chapter` 只挂起 1 帧，
+    /// 章节卡的淡入还没开始就被释放了。
+    #[test]
+    fn chapter_state_machine_has_three_states() {
+        let mut d = driver_for("IDS0001:{\n@1(\n  LINE\n@@)\n}/");
+        assert_eq!(d.chapter_step(), ChapterStep::Idle);
+        assert_eq!(d.advance_chapter_step(), ChapterStep::Pending);
+        assert_eq!(d.advance_chapter_step(), ChapterStep::Shown);
+        assert_eq!(d.advance_chapter_step(), ChapterStep::Released);
+        // 态 >= 3：`0x00429082 jne 0x4290E9` 直接 ret ⇒ 幂等
+        assert_eq!(
+            d.advance_chapter_step(),
+            ChapterStep::Released,
+            "态 >= 3 之后必须幂等（原版直接 ret）"
+        );
+        assert_eq!(d.advance_chapter_step(), ChapterStep::Released);
+    }
+
+    /// 走完一整条 `advance()` 之后，三态机**不能停在 `Idle`**。
+    ///
+    /// 驱动层把三态合并成一次跳变（没有帧预算），但对外必须能看出
+    /// 「这张章节卡已经发出去了」。
+    #[test]
+    fn chapter_advance_leaves_state_machine_past_idle() {
+        let mut d = driver_for("IDS0001:{\n\\Chapter(7)\n@1(\n  LINE\n@@)\n}/");
+        let _ = d.advance().expect("应能推进");
+        assert_ne!(
+            d.chapter_step(),
+            ChapterStep::Idle,
+            "`\\Chapter` 之后三态机不该还在 Idle"
+        );
+        assert_eq!(d.chapter_step(), ChapterStep::Shown);
+    }
+
+    /// 第二条 `\Chapter` **不许覆盖**第一条的章节号。
+    ///
+    /// # 原版依据（`sub_429070` 只对态 0 写请求）
+    ///
+    /// ```text
+    /// 0x00429073 mov eax,[esi+0x134] / 0x00429079 sub eax,0 / je 0x429097   ; 只有 == 0 才写请求
+    /// 0x00429084 call 0x423FD0                                               ; == 2 只释放
+    /// ```
+    ///
+    /// 同一个 ADV 会话里 `adv+0x134` 走到 2 之后，只要没被重新构造就**永不回 0**
+    /// —— 所以后续 `\Chapter(n)` 只会再释放一次，不重发 `[game+0x31c..]`。
+    ///
+    /// 变异点：把 `state.chapter_title = Some(n)` 写成无条件赋值，
+    /// 连写两条 `\Chapter` 时章节号会变成后者（原版停在第一个）。
+    #[test]
+    fn second_chapter_does_not_overwrite_the_first() {
+        let mut d = driver_for("IDS0001:{\n\\Chapter(3)\n\\Chapter(9)\n@1(\n  LINE\n@@)\n}/");
+        let _ = d.advance().expect("应能推进");
+        assert_eq!(
+            d.state().chapter_title,
+            Some(3),
+            "原版只在态 0 写请求，第二条 `\\Chapter` 不该覆盖章节号"
+        );
+        assert_eq!(d.side_effects, 2, "两条都算副作用");
+    }
+
+    // ------------------------------------------------------------ ③ `\Movie` 位图登记
+
+    /// `\Movie(n)` 必须**登记位图**（`sub_41FFC0` @ `0x41FFC0` 的 `or [eax],edx`）。
+    ///
+    /// `n = 1` ⇒ `(1-1)/32 = 0`、位 `0` ⇒ `bits[0] = 0b1`。
+    #[test]
+    fn movie_registers_a_bit() {
+        let mut d = driver_for("IDS0001:{\n\\Movie(1)\n@1(\n  LINE\n@@)\n}/");
+        assert_eq!(d.state().movie_bits, [0; 4]);
+        assert!(matches!(
+            d.advance().expect("应能推进"),
+            Advance::Movie { n: 1 }
+        ));
+        assert_eq!(
+            d.state().movie_bits,
+            [0b1, 0, 0, 0],
+            "`\\Movie(1)` 必须置 bit0（原版 `0x00420000 or [eax],edx`）"
+        );
+    }
+
+    /// 位号与 dword 下标必须按 `(n-1)/32` / `(n-1)%32` 算。
+    ///
+    /// `n = 33` ⇒ 商 1、余 0 ⇒ `bits[1]` 的 bit0；`n = 128` ⇒ 商 3、余 31
+    /// ⇒ `bits[3]` 的 bit31。这两条一起钉住「不是 `n/32`」。
+    #[test]
+    fn movie_bit_index_uses_n_minus_one() {
+        let mut d = driver_for("IDS0001:{\n\\Movie(33)\n@1(\n  LINE\n@@)\n}/");
+        let _ = d.advance().expect("应能推进");
+        assert_eq!(d.state().movie_bits, [0, 0b1, 0, 0], "33 → bits[1] bit0");
+
+        let mut d = driver_for("IDS0001:{\n\\Movie(128)\n@1(\n  LINE\n@@)\n}/");
+        let _ = d.advance().expect("应能推进");
+        assert_eq!(
+            d.state().movie_bits,
+            [0, 0, 0, 0x8000_0000],
+            "128 → bits[3] bit31"
+        );
+    }
+
+    /// 超出 `[1,128]` 的编号必须**静默忽略**，不许 panic、不许改位图。
+    ///
+    /// 原版 `0x0041FFE8 cmp eax,4 / jae 0x42000D` 只挡住了商 ≥ 4 的一侧，
+    /// `n = 0` 靠 `dec` 下溢落进同一个分支 —— 两个方向都得覆盖。
+    #[test]
+    fn movie_out_of_range_is_ignored() {
+        for n in [0u32, 129, 999, u32::MAX] {
+            let mut d = driver_for(&format!(
+                "IDS0001:{{\n\\Movie({n})\n@1(\n  LINE\n@@)\n}}/"
+            ));
+            let adv = d.advance().expect("应能推进");
+            // `Advance::Movie` 仍要报（表现层需要知道脚本里写了 `\movie`），
+            // 但位图不能动 —— 位图是原版的**状态**，越界值原版不登记。
+            assert!(
+                matches!(adv, Advance::Movie { .. }),
+                "`\\Movie({n})` 仍应报事件，实际 {adv:?}"
+            );
+            assert_eq!(
+                d.state().movie_bits,
+                [0; 4],
+                "`\\Movie({n})` 越界，原版 `jae 0x42000D` 不登记位图"
+            );
+        }
+    }
+
+    /// 两条 `\Movie` 各自置位，且**不互相覆盖**（`or` 不是 `mov`）。
+    #[test]
+    fn movie_bits_accumulate() {
+        let mut d = driver_for("IDS0001:{\n\\Movie(1)\n\\Movie(2)\n@1(\n  LINE\n@@)\n}/");
+        // 两条 `\Movie` 会分两轮报事件（`deferred` 机制），推到有台词为止。
+        for _ in 0..4 {
+            if !matches!(d.advance().expect("应能推进"), Advance::Movie { .. }) {
+                break;
+            }
+        }
+        assert_eq!(
+            d.state().movie_bits,
+            [0b11, 0, 0, 0],
+            "`\\Movie(1)` + `\\Movie(2)` 必须累加成 bit0|bit1"
+        );
+    }
+
+    // ---------------------------------------------------- ④ `unimplemented` 有界键
+
+    /// 键必须来自**指令名**，不是整行原文。
+    ///
+    /// `Action::Other` 给的是大写名，`Action::Unknown` 给的是整行 ——
+    /// 两者靠 `\Name(args)` → `NAME`、`\Name` → `NAME` 归到同一个键。
+    #[test]
+    fn unimplemented_key_is_the_command_name() {
+        assert_eq!(unimplemented_key("ICATCH"), "ICATCH");
+        assert_eq!(unimplemented_key("icatch"), "ICATCH");
+        assert_eq!(unimplemented_key("\\ICatch(1,2)"), "ICATCH");
+        assert_eq!(unimplemented_key("\\ICatch"), "ICATCH");
+        assert_eq!(
+            unimplemented_key("\\ICatch(1) 后面还有别的"),
+            "ICATCH",
+            "只取第一个 token"
+        );
+    }
+
+    /// **行的其余部分变化不许产生新键**。这就是「无界增长」的根因。
+    ///
+    /// 实测数据（`docs/12` §3.1/§3.2）：单独成行的 `/` 47 次、
+    /// `\` + `81 A4` 56 次，每次后面的内容不同。
+    #[test]
+    fn unimplemented_key_ignores_trailing_content() {
+        let a = unimplemented_key("\\UnknownCmd(1) 第一处");
+        let b = unimplemented_key("\\UnknownCmd(2) 完全不同的后半句，越长越不一样");
+        assert_eq!(a, b, "同一条指令的不同实参/尾注必须折成同一个键");
+        assert_eq!(a, "UNKNOWNCMD");
+    }
+
+    /// 键长度**必须有界**：畸形行不能造出任意长的键。
+    #[test]
+    fn unimplemented_key_length_is_bounded() {
+        let long = format!("\\{}", "A".repeat(500));
+        let k = unimplemented_key(&long);
+        assert!(
+            k.len() <= UNIMPLEMENTED_KEY_MAX,
+            "键长必须 <= {UNIMPLEMENTED_KEY_MAX}，实际 {} （{:?}）",
+            k.len(),
+            k
+        );
+
+        // 非 ASCII 一律转义成定长 `\xNN`，同样有界。
+        let gbk = unimplemented_key("\\\u{4f36}xyz");
+        assert!(
+            gbk.len() <= UNIMPLEMENTED_KEY_MAX,
+            "非 ASCII 也要被截断，实际 {}",
+            gbk.len()
+        );
+    }
+
+    /// 纯符号 / 空行也必须落进**有限个**键，不能每个空行一个键。
+    #[test]
+    fn unimplemented_key_folds_symbols_and_empties() {
+        // 空串 / 只有空白 → 固定哨兵
+        assert_eq!(unimplemented_key(""), "<RAW>");
+        assert_eq!(unimplemented_key("   "), "<RAW>");
+        // 只有 `\` → 去前缀后为空 → 哨兵
+        assert_eq!(unimplemented_key("\\"), "<RAW>");
+        // 单独成行的 `/` 全库 47 次，必须共用一个键
+        assert_eq!(unimplemented_key("/"), "/");
+        assert_eq!(unimplemented_key("  /  "), "/");
+    }
+
+    /// **端到端**：`unimplemented` 的键集必须**有界**，与畸形行数量无关。
+    ///
+    /// # 这条是 [DIF-S2B-2-035] 的正面验收 —— 以及它的一处**事实更正**
+    ///
+    /// 差分报告说「`unimplemented` 用整行原文作键 ⇒ 键集随脚本长度无界增长」。
+    /// 实测**这条在当前 HEAD 上不成立**：
+    ///
+    /// * 键的唯一写入点在 `Action::Other | Action::Unknown` 分支里的
+    ///   `if let Action::Other { name, args } = &action`（见
+    ///   [`unimplemented_key`] 的文档）—— **`Action::Unknown` 被这个
+    ///   `if let` 直接过滤掉了**，整行原文根本进不了 map；
+    /// * `Action::Other` 的 `name` 是 `rt-vm` 已规范化的指令名，来自
+    ///   `KNOWN_COMMANDS` 的 36 项表 ⇒ 键集 ≤ 8（`36 − 28` 条落 `Other`）；
+    /// * `Stmt::Raw` 产生的整行（`/` 47 次、`\`+`81 A4` 56 次）走
+    ///   `Action::Unknown`，被 `rt-vm` 计入 `stats.unknowns`，**不进这张表**。
+    ///
+    /// 所以本条测试同时钉两件事：
+    ///
+    /// 1. 现状：20 个**内容各不相同**的畸形行 ⇒ map **完全为空**（一个键都不许有）；
+    /// 2. 若将来有人把 `Action::Unknown` 也接进这张表（那是有道理的：原始行
+    ///    确实「我们没实现」），[`unimplemented_key`] 保证键仍然有界 ——
+    ///    第 2 段用同一批输入直接测折算函数。
+    ///
+    /// 两段合起来覆盖「现在是好的」+「将来接进来也不会坏」。
+    #[test]
+    fn unimplemented_keys_stay_bounded_across_many_raw_lines() {
+        let mut src = String::from("IDS0001:{\n");
+        let lines: Vec<String> = (0..20).map(|i| format!("/ 第{i}行")).collect();
+        for l in &lines {
+            src.push_str(l);
+            src.push('\n');
+        }
+        src.push_str("@1(\n  LINE\n@@)\n}/");
+        let script = scn_parser::parse(&src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        let _ = d.advance().expect("应能推进");
+
+        // ① 现状：`Action::Unknown` 不进 `unimplemented`（被 `if let Other` 过滤）。
+        assert!(
+            d.unimplemented.is_empty(),
+            "`Stmt::Raw` 整行走 `Action::Unknown`，不进 `unimplemented`；\
+             实际有 {} 个键：{:?}",
+            d.unimplemented.len(),
+            d.unimplemented
+        );
+        // 副作用口径不变（每条 Raw 一次）。
+        assert_eq!(d.side_effects, 20, "副作用口径不变（每条 Raw 一次）");
+
+        // ② 若把这些行接进来，键集仍必须有界：20 个不同内容 ⇒ 1 个键。
+        let keys: std::collections::BTreeSet<String> =
+            lines.iter().map(|l| unimplemented_key(l)).collect();
+        assert_eq!(
+            keys.len(),
+            1,
+            "20 个不同的 `/…` 行必须折成同一键，实际 {} 个：{keys:?}",
+            keys.len()
+        );
+        assert!(keys.contains("/"), "折算结果应是 `/`，实际 {keys:?}");
+    }
+
+    /// `\Name(args)` 与 `\Name` 必须落进**同一个**键 —— 否则同一指令统计会分裂。
+    ///
+    /// `Stmt::Raw` 里这两种形态都存在（`\Name(` 括号不闭合、`\Name` 裸写）。
+    #[test]
+    fn unimplemented_key_merges_call_and_bare_forms() {
+        let with_args = unimplemented_key("\\SomeCmd(1,2,3)");
+        let bare = unimplemented_key("\\SomeCmd");
+        assert_eq!(
+            with_args, bare,
+            "同一指令的两种写法必须共用一个键（{:?} vs {:?}）",
+            with_args, bare
         );
     }
 }

@@ -2179,6 +2179,10 @@ impl AdvScene {
         }
         if let InputEvent::SkipHeld(false) = event {
             self.skip_held = false;
+            // 与下面的 `SkipHeld` 分支保持同步（这条是「松开 Ctrl」的早退路径，
+            // 不给 driver 同步的话 driver 会一直以为 Ctrl 还按着，
+            // 之后所有 `\Wait` 都会被跳过）。
+            self.driver.set_skip_held(false);
         }
         if self.menu.is_open() {
             // 系统音效实例**借给**菜单（`PlaySysSE` 挂在主窗口上，
@@ -2258,6 +2262,13 @@ impl AdvScene {
             // 按住 Ctrl 无条件解除 `\Wait` 与阻塞性过渡并推进一屏（无已读判定）。
             InputEvent::SkipHeld(held) => {
                 self.skip_held = held;
+                // 把 Ctrl 状态同步给 driver：原版 `\Wait` (`sub_41F5E0`) 在
+                // `GetAsyncKeyState(VK_CONTROL)` 命中时 **直接返回 2、根本不设
+                // deadline**（`0x41F60F mov eax,2`），而不是「设了再清掉」。
+                // 表现层原来靠 `wait_left = 0.0` 实现同样体感，但层级不对：
+                // 那样 `\Wait` 仍会先进入等待状态一次。接上这条之后才与原版
+                // 「按住 Ctrl 时 `\Wait` 不产生等待」一致。
+                self.driver.set_skip_held(held);
                 if held {
                     self.auto_left_ms = None;
                     if self.wait_left > 0.0 {
