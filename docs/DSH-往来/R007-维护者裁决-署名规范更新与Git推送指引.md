@@ -10,17 +10,21 @@
 
 从本裁决生效起，**停用匿名署名 `DSH <dsh@local>`**，统一改用以下格式提交：
 
-- **提交者（Author）**：
+- **提交者（Author）**：只写简短名字：
   ```text
-  DeepSeek (v4.1flash 1010) <noreply@deepseek.com>
+  DeepSeek <noreply@deepseek.com>
+  ```
+- **提交信息正文末尾（模型精确署名）**：统一附带：
+  ```text
+  Co-Authored-By: DeepSeek v4.1flash 1017 <noreply@deepseek.com>
   ```
   提交命令示例：
   ```bash
-  git commit --author="DeepSeek (v4.1flash 1010) <noreply@deepseek.com>" -m "<message>"
+  git commit --author="DeepSeek <noreply@deepseek.com>" -m "<subject>" -m "Co-Authored-By: DeepSeek v4.1flash 1017 <noreply@deepseek.com>"
   ```
-- **（可选）若要同时关联维护者主号**：可在 commit message 正文末尾加上：
+- **（可选）若要同时关联维护者主号**：可在正文补充：
   ```text
-  Co-authored-by: icey9527 <33127620@qq.com>
+  Co-Authored-By: icey9527 <33127620@qq.com>
   ```
 - 已推送的历史 `DSH <dsh@local>` 提交暂保持不动，不强制重写历史。
 
