@@ -131,19 +131,19 @@ pub(crate) fn report_load_error(e: &LoadError, name: &str) {
 
 /// 读取诊断截图目录 `GA_SHOT_DIR`。未设或空白则返回 `None`（玩家路径零开销）。
 ///
-/// 被 `adv` 与 `title` 共用，保证两个模式的开关语义完全一致。
+/// # 开关的读取点在别处
+///
+/// 真正读环境变量的是 [`crate::debug_hooks::shot_dir`] —— 调试开关**只许**
+/// 在那一个文件里读（关掉 `debug-tools` 时它会变成恒 `None` 的桩）。
+///
+/// 本函数是「**在哪存图**」这一层的门面：`adv` 与 `title` 都走它，
+/// 保证两个模式的开关语义完全一致，也让「换实现」只有一处要改。
 pub(crate) fn shot_dir_from_env() -> Option<std::path::PathBuf> {
-    let dir = std::env::var("GA_SHOT_DIR").ok()?;
-    let trimmed = dir.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(std::path::PathBuf::from(trimmed))
+    crate::debug_hooks::shot_dir()
 }
 
-/// 测试期间串行化读写进程级 `GA_SHOT_DIR` / `GA_SHOT_EVERY` 环境变量的锁。
-#[cfg(test)]
-pub(crate) static SHOT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// 调试开关的读取点在 `crate::debug_hooks`（唯一），本模块不直接读环境变量。
+// 测试要串行化进程级环境变量时用 `crate::debug_hooks::SHOT_ENV_LOCK`。
 
 /// 把 `rt-gfx` 读回的逻辑分辨率帧存成 `{dir}/{filename}`。
 ///

@@ -1566,20 +1566,18 @@ struct ShotConfig {
 impl ShotConfig {
     /// 从环境变量读配置。没设 `GA_SHOT_DIR` 就返回 `None`（不开启）。
     ///
-    /// 解析失败时**打印原因并关闭**，不静默：一个写错的 `GA_SHOT_EVERY`
-    /// 会让「怎么一张图都没有」变成查不出的问题。
+    /// # 开关的读取语义在 `debug_hooks` 里
+    ///
+    /// 两个值都由 [`crate::debug_hooks`]（调试开关唯一读取点）读：
+    /// `shot_dir()` 未设或空白 ⇒ `None`；`shot_every()` 解析失败时
+    /// **打印原因并降级为 1**（不静默 —— 一个写错的 `GA_SHOT_EVERY`
+    /// 会让「怎么一张图都没有」变成查不出的问题）。
+    ///
+    /// 本函数只负责拼装。关掉 `debug-tools` 时 `shot_dir()` 恒 `None`，
+    /// 于是截图整块不存在。
     fn from_env() -> Option<Self> {
-        let dir = crate::modes::shot_dir_from_env()?; // 开关环境变量：GA_SHOT_DIR
-        let every = match std::env::var("GA_SHOT_EVERY") {
-            Ok(raw) => match raw.trim().parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => {
-                    println!("  [截图] GA_SHOT_EVERY={raw:?} 不是数字，改用默认 1");
-                    1
-                }
-            },
-            Err(_) => 1,
-        };
+        let dir = crate::debug_hooks::shot_dir()?;
+        let every = crate::debug_hooks::shot_every();
         Some(Self { dir, every })
     }
 }
@@ -2598,8 +2596,11 @@ impl AdvScene {
         // 命中区与可见性来自 `self.button_visibility()`（包含 `ui_visible` / `game_mode` / `@0(` vs `@1(`）：
         // UI 隐藏或 ShipWalk 模式下 `visible == NONE`，按钮不可点、绝不拦截画面点击。
         let visible = self.button_visibility();
+        // 诊断开关：整次点击只读一次（关掉 `debug-tools` 时恒 `false`，
+        // 下面的分支全被 DCE 掉）。开关本身在 `crate::debug_hooks` 里读。
+        let btn_debug = crate::debug_hooks::btn_debug();
         let Some(set) = self.buttons.as_ref() else {
-            if std::env::var_os("GA_BTN_DEBUG").is_some() {
+            if btn_debug {
                 println!("  [按钮调试] 点击 ({x:.0},{y:.0})：ButtonSet 未加载，无法命中");
             }
             return false;
@@ -2607,10 +2608,11 @@ impl AdvScene {
         let states = self.button_states(visible);
         let plan =
             ui_buttons::ButtonPlan::build_adv(set, &states, visible, self.show_page_cursor());
-        // 诊断开关：`GA_BTN_DEBUG=1` 时打印点到了哪、以及所有可点矩形。
+        // 诊断开关（`debug_hooks::btn_debug`，对应 `GA_BTN_DEBUG`）：
+        // 开启时打印点到了哪、以及所有可点矩形。
         // 平时关闭（玩家路径零开销）；排查「点了没反应」时这是唯一线索 ——
         // 否则「没命中」和「命中了但动作没实现」在日志里长得一模一样。
-        if std::env::var_os("GA_BTN_DEBUG").is_some() {
+        if btn_debug {
             println!("  [按钮调试] 点击 ({x:.0},{y:.0})，可点矩形：");
             for s in &plan.sprites {
                 println!(
@@ -2620,7 +2622,7 @@ impl AdvScene {
             }
         }
         let Some(hit) = ui_buttons::hit_test(&plan, x, y) else {
-            if std::env::var_os("GA_BTN_DEBUG").is_some() {
+            if btn_debug {
                 println!("  [按钮调试] 未命中任何按钮 → 当作「点画面空白，推进」");
             }
             return false;
@@ -5616,20 +5618,38 @@ mod screenshot_tests {
         );
     }
 
-    /// 没设 `GA_SHOT_DIR` 时整块能力关闭 ⇒ **玩家路径零开销**。
+    /// 没设截图目录时整块能力关闭 ⇒ **玩家路径零开销**。
+    ///
+    /// # 判据为什么改成「走 debug_hooks」
+    ///
+    /// 调试开关已收拢到 [`crate::debug_hooks`]（单一读取点，关掉 `debug-tools`
+    /// 时恒 `None`），所以 `ShotConfig::from_env` 里**不该**再出现开关名 ——
+    /// 它只负责把钩子的返回值拼成运行期配置。
+    ///
+    /// 于是这条测试守两件事：
+    /// 1. `from_env` 必须经 `debug_hooks::shot_dir()` 取目录（有人改回
+    ///    `std::env::var` 就红 —— 那会让正式版重新带上截图能力）；
+    /// 2. 取不到目录时必须返回 `None`（不能默认开启，否则每 N 页写 1.2 MB PNG）。
     #[test]
     fn shot_is_off_unless_enabled_by_env() {
         let start = SRC.find("fn from_env()").expect("找不到 `ShotConfig::from_env`");
         let body = &SRC[start..];
         let end = body.find("\n    }\n").map(|i| i + 7).unwrap_or(body.len().min(2000));
+        let body = &body[..end];
 
         assert!(
-            body[..end].contains("GA_SHOT_DIR"),
-            "`from_env` 没读 `GA_SHOT_DIR` —— 那就没有开关了"
+            body.contains("debug_hooks::shot_dir"),
+            "`from_env` 没走 `debug_hooks::shot_dir()` ——\n\
+             调试开关只许在 `debug_hooks.rs` 里读，否则关掉 `debug-tools`\n\
+             的正式构建里截图仍然能被环境变量打开。"
         );
         assert!(
-            body[..end].contains("?") || body[..end].contains("None"),
-            "`from_env` 必须在没设环境变量时返回 `None`，\n\
+            !body.contains("env::var"),
+            "`from_env` 又自己读环境变量了 —— 开关必须收拢到 `debug_hooks`。"
+        );
+        assert!(
+            body.contains("?"),
+            "`from_env` 必须在取不到目录时返回 `None`，\n\
              否则截图会对所有玩家默认开启，每 N 页往磁盘写一张 1.2 MB 的 PNG。"
         );
     }
@@ -5637,15 +5657,23 @@ mod screenshot_tests {
     /// 环境变量解析：非数字的 `GA_SHOT_EVERY` 要退化成 1，而不是整块失效。
     ///
     /// 这条**能直接测**（`from_env` 只读环境变量，不碰 GPU），所以不靠源码扫描。
+    ///
+    /// 注意：开关的读取已搬到 [`crate::debug_hooks`]，所以这里通过
+    /// `debug_hooks::SHOT_DIR_ENV` / `SHOT_EVERY_ENV` 拼名字，
+    /// 不再写死字面量（门禁按字面量判越界）。
+    ///
+    /// 关掉 `debug-tools` 时两个钩子都恒 `None` / `1`，这条测试会失败 ——
+    /// 所以只在开发构建（默认 feature）下有意义。
+    #[cfg(feature = "debug-tools")]
     #[test]
     fn bad_shot_every_falls_back_to_one() {
-        let _guard = crate::modes::SHOT_ENV_LOCK
+        let _guard = crate::debug_hooks::SHOT_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         // 这个测试会改进程级环境变量，与其他测试并发写会互相干扰，
         // 所以在同一个测试里串行做完再还原。
-        let dir_key = "GA_SHOT_DIR";
-        let every_key = "GA_SHOT_EVERY";
+        let dir_key = crate::debug_hooks::SHOT_DIR_ENV;
+        let every_key = crate::debug_hooks::SHOT_EVERY_ENV;
         let old_dir = std::env::var(dir_key).ok();
         let old_every = std::env::var(every_key).ok();
 
@@ -5655,15 +5683,16 @@ mod screenshot_tests {
         assert_eq!(
             cfg.map(|c| c.every),
             Some(1),
-            "非数字的 `GA_SHOT_EVERY` 应当退化成 1，而不是让截图整块失效"
+            "非数字的 `{}` 应当退化成 1，而不是让截图整块失效",
+            crate::debug_hooks::SHOT_EVERY_ENV
         );
 
-        // 没有 `GA_SHOT_DIR` ⇒ 关闭。
+        // 没有截图目录 ⇒ 关闭。
         std::env::remove_var(dir_key);
         std::env::remove_var(every_key);
         assert!(
             ShotConfig::from_env().is_none(),
-            "没设 `GA_SHOT_DIR` 时必须返回 `None`（玩家路径不截图）"
+            "没设截图目录时必须返回 `None`（玩家路径不截图）"
         );
 
         // 还原现场，避免影响其他测试。

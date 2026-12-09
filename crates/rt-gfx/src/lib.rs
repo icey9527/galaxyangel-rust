@@ -81,6 +81,10 @@
 #![warn(missing_docs)]
 
 pub mod clock;
+/// 调试跟踪开关的唯一读取点（`GA_GFX_TRACE`）。
+///
+/// 单独一个文件是为了「发正式版时能整块删掉」，见模块文档。
+pub mod debug_trace;
 pub mod input;
 pub mod renderer;
 pub mod repeat;

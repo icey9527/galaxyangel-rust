@@ -34,8 +34,19 @@ default = ["debug-tools"]
 # * `--help` 里没有调试那一节；`cli::Cli` 里也没有任何调试字段
 #
 # 用空列表而不是 `dep:` 之类的写法：这些调试入口不引入任何新依赖，
-# 只是把本 crate 里已存在的代码整块 cfg 掉，所以空列表就够。
-debug-tools = []
+# 只是把本 crate 里已存在的代码整块 cfg 掉，所以原本是空列表。
+#
+# 现在多了一条**转发**：`rt-gfx/debug-tools` 控制图形层的视口跟踪
+# （`GA_GFX_TRACE`，见 `crates/rt-gfx/src/debug_trace.rs`）。
+#
+# 为什么要转发而不是让 `rt-gfx` 自己 default 打开：
+#
+# * `rt-gfx` 是库，默认形态必须干净（谁依赖它都不该莫名带上调试代码）；
+# * 全仓**只有一个**开关。发版时 `--no-default-features` 一处就够了 ——
+#   如果 `rt-gfx` 自己 default 带调试，`cargo build -p desktop
+#   --no-default-features` 会**静默地**把图形层的调试代码编进去，
+#   那正是「发正式版却带着调试代码」的经典翻车方式。
+debug-tools = ["rt-gfx/debug-tools"]
 
 [dependencies]
 # 资源链路：容器 → 名字哈希 → IIDX 表 → 贴图解码。四层都是现成的，这里只做编排。

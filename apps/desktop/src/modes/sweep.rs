@@ -69,12 +69,14 @@ const MAX_TRANSITIONS: usize = 5000;
 
 /// 名字表的候选位置（按优先级）。
 ///
-/// `assets/` 是 `.gitignore` 掉的第三方资源目录；环境变量 `GA_LIST` 可以覆盖，
-/// 便于在别的机器上指向 Xbox 版附带的 `list.hash`。
+/// `assets/` 是 `.gitignore` 掉的第三方资源目录；[`debug_hooks::list_path`]
+/// 的覆盖项（对应 `GA_LIST`）可以指到别的机器上的 Xbox 版 `list.hash`。
+///
+/// [`debug_hooks::list_path`]: crate::debug_hooks::list_path
 fn name_table_paths() -> Vec<PathBuf> {
     let mut v = Vec::new();
-    if let Some(p) = std::env::var_os("GA_LIST") {
-        v.push(PathBuf::from(p));
+    if let Some(p) = crate::debug_hooks::list_path() {
+        v.push(p);
     }
     v.push(PathBuf::from("assets/list.hash"));
     v.push(PathBuf::from("assets/list.txt"));
@@ -376,7 +378,10 @@ fn collect_scripts(limit: Option<usize>) -> Vec<(String, u32, Vec<u8>)> {
         println!();
         println!("找不到名字表。容器索引里只有哈希，没有文件名，");
         println!("所以**无法**列出脚本 —— 请把 Xbox 版的 list.txt / list.hash");
-        println!("放到 assets/ 下，或用环境变量 GA_LIST 指向它。");
+        println!(
+            "放到 assets/ 下，或用环境变量 {} 指向它。",
+            crate::debug_hooks::LIST_ENV
+        );
         println!();
         println!("（这条路是原版的做法：哈希命中反查文件名。");
         println!("  不要退化成「扫容器里有没有 @1( 字节」，那会命中二进制巧合、");

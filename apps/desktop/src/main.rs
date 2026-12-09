@@ -46,6 +46,12 @@ mod assets_source;
 // 在这之前 desktop 一行都没引用 `fmt_audio`，游戏全程静音。
 mod audio;
 mod cli;
+// 调试开关的**唯一读取点**（`GA_SHOT_*` / `GA_DUMP_*` / `GA_BTN_DEBUG` / `GA_LIST`）。
+//
+// 模块本身**不进** `cfg(feature = "debug-tools")`：里面的查询函数分两套实现，
+// 关掉 feature 时变成恒 `None` 的桩。这样调用点（业务代码）一行都不用 `cfg`，
+// 「撤掉调试」就是删这个文件 —— 见它的模块文档。
+mod debug_hooks;
 mod modes;
 mod resource_index;
 mod speakers;

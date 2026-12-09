@@ -655,32 +655,73 @@ fn title_rat_button_manager_hits_buttons_without_gpu() {
 }
 
 // ---------------------------------------------------------------------------
-// 诊断截图（GA_SHOT_DIR）
+// 诊断截图（`debug_hooks::shot_dir`，对应 `GA_SHOT_DIR`）
 // ---------------------------------------------------------------------------
 
+/// 开关读取已收拢到 [`crate::debug_hooks`]：本测试只验证 `TitleShot`
+/// 对钩子返回值的**语义**（未设/空白 ⇒ `None`，有效目录 ⇒ 开）。
+///
+/// # 为什么不再写死环境变量名
+///
+/// 调试开关的字面量只许出现在 `debug_hooks.rs`（门禁
+/// `check_third_direction.py` 按字面量判越界），所以这里用
+/// `debug_hooks::SHOT_DIR_ENV` 拼名字。
+///
+/// # 只在开发构建下有意义
+///
+/// 关掉 `debug-tools` 时 `shot_dir()` 恒 `None`，「设了有效目录应当开启」
+/// 这一半无法成立 —— 截图能力在发布构建里**本就不该存在**。
+#[cfg(feature = "debug-tools")]
 #[test]
 fn title_shot_is_disabled_when_env_unset_or_blank() {
-    let _guard = crate::modes::SHOT_ENV_LOCK
+    let _guard = crate::debug_hooks::SHOT_ENV_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let key = "GA_SHOT_DIR";
+    let key = crate::debug_hooks::SHOT_DIR_ENV;
     let old = std::env::var(key).ok();
 
     std::env::remove_var(key);
     assert!(
         super::TitleShot::from_env().is_none(),
-        "未设 GA_SHOT_DIR 时必须返回 None（玩家路径零开销）"
+        "未设截图目录时必须返回 None（玩家路径零开销）"
     );
 
     std::env::set_var(key, "   ");
     assert!(
         super::TitleShot::from_env().is_none(),
-        "空白 GA_SHOT_DIR 不应开启截图"
+        "空白截图目录不应开启截图"
     );
 
     std::env::set_var(key, "  target/title_shots_test  ");
     let cfg = super::TitleShot::from_env().expect("设了有效目录应当开启截图");
     assert_eq!(cfg.dir, std::path::PathBuf::from("target/title_shots_test"));
+
+    match old {
+        Some(v) => std::env::set_var(key, v),
+        None => std::env::remove_var(key),
+    }
+}
+
+/// 发布构建（`--no-default-features`）：**即使**设了截图目录也不开。
+///
+/// 这是本任务的第 4 项要求 —— 「发正式版不带调试代码」不能靠自觉，
+/// 要有一条会红的测试钉住。与 `debug_hooks::invariant_tests` 里那条
+/// `release_build_hooks_are_all_inert` 互补：那条测钩子本身，
+/// 这条测**业务层的消费点**（`TitleShot`）确实也跟着关了。
+#[cfg(not(feature = "debug-tools"))]
+#[test]
+fn title_shot_is_always_off_in_release_build() {
+    let _guard = crate::debug_hooks::SHOT_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = crate::debug_hooks::SHOT_DIR_ENV;
+    let old = std::env::var(key).ok();
+
+    std::env::set_var(key, "target/should_not_be_used");
+    assert!(
+        super::TitleShot::from_env().is_none(),
+        "正式构建里截图目录存在也必须被完全忽略（截图是调试能力）"
+    );
 
     match old {
         Some(v) => std::env::set_var(key, v),

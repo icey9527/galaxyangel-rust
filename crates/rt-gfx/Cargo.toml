@@ -6,6 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 description = "图形与窗口层：wgpu 渲染、winit 事件循环"
 
+[features]
+# 调试跟踪（`GA_GFX_TRACE`，见 `src/debug_trace.rs`）。
+#
+# ⚠ **没有** `default = ["debug-tools"]`：本 crate 是库，默认形态必须干净。
+# 要不要调试能力由应用层决定 —— `apps/desktop` 的 `debug-tools` 会转发到这里，
+# 所以全仓仍然只有**一个**开关（发版时只关 `desktop` 那一处）。
+debug-tools = []
+
 [dependencies]
 wgpu = "24.0.5"
 # 版本由 vendor 目录里的实际内容决定（Cargo.lock 已锁 0.30.13）

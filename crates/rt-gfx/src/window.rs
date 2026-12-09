@@ -1265,10 +1265,12 @@ impl App {
     /// `PrintWindow` / `BitBlt` 四种方式拿到的都是无关的合成伪影），
     /// 于是「读一行数字」成了唯一可靠的现场验证手段。
     ///
-    /// 默认关闭（要显式设环境变量），开销是一次 `var_os` 查找，
-    /// 不开时不会产生任何输出。
+    /// 默认关闭（要显式设环境变量），开销是一次
+    /// [`debug_trace::gfx_trace`](crate::debug_trace::gfx_trace) 调用，
+    /// 不开时不会产生任何输出。发布构建（关掉 `debug-tools`）里 `gfx_trace()`
+    /// 恒 `false`，整段被 DCE 掉。
     fn trace_view(&self, tag: &str) {
-        if std::env::var_os("GA_GFX_TRACE").is_none() {
+        if !crate::debug_trace::gfx_trace() {
             return;
         }
         let Some(r) = self.renderer.as_ref() else {

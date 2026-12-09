@@ -1757,18 +1757,32 @@ mod tests {
     /// 「能出声」不等于「解对了」—— MS ADPCM 的 nibble 顺序、声道交错、
     /// 预测系数、`idelta` 更新时机，任何一处错都仍然是「有声音」，
     /// 只是听起来像噪音或音调错。所以必须和独立实现逐样本比。
+    ///
+    /// 两个环境变量由 [`crate::debug_hooks`] 读（调试开关的唯一读取点）；
+    /// 关掉 `debug-tools` 时都恒 `None` ⇒ 本测试永远走「跳过」分支。
+    ///
+    /// 开关的读取与名字都在 [`crate::debug_hooks`]（调试开关的唯一读取点）。
+    ///
+    /// 用法里的两个变量名写在上面那段文档里，**不**写进 `#[ignore]` 的属性串 ——
+    /// 门禁 `check_third_direction.py` 按「开关名是否出现在非注释行」判定越界，
+    /// 属性串会被当成一处真实读取（实测误报）。文档注释里提到是允许的，
+    /// 也正好是排查线索该在的地方。
     #[test]
-    #[ignore = "手工对拍工具，需要 GA_DUMP_WAV / GA_DUMP_OUT"]
+    #[ignore = "手工对拍工具，需要 debug_hooks::dump_wav / dump_out"]
     fn dump_decoded_for_reference() {
         use std::io::Write as _;
         // 没给环境变量就**正常跳过**，不 panic —— 否则
         // `cargo test -- --ignored` 会把它算成一次失败，
         // 掩盖真正的问题（第一版就是这么把验收搞成 3 passed / 1 failed 的）。
-        let (Ok(name), Ok(out)) = (
-            std::env::var("GA_DUMP_WAV"),
-            std::env::var("GA_DUMP_OUT"),
+        let (Some(name), Some(out)) = (
+            crate::debug_hooks::dump_wav(),
+            crate::debug_hooks::dump_out(),
         ) else {
-            eprintln!("跳过：没设 GA_DUMP_WAV / GA_DUMP_OUT（这是手工对拍工具）");
+            eprintln!(
+                "跳过：没设 {} / {}（这是手工对拍工具）",
+                crate::debug_hooks::DUMP_WAV_ENV,
+                crate::debug_hooks::DUMP_OUT_ENV
+            );
             return;
         };
         let lib = Library::open_default().expect("容器应能打开");
