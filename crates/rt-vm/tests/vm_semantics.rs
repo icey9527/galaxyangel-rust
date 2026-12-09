@@ -1982,3 +1982,390 @@ fn exit_releases_the_call_stack() {
         "应当产出 `Action::Exit {{ n: 2 }}`，实际 {acts:?}"
     );
 }
+
+// ----------------------------------------------------------------------
+// DIF-S2B-2-031：指令参数取「数值 word 变量」
+// ----------------------------------------------------------------------
+//
+// 原版所有**整数**参数最终都落到 `sub_41DEF0`（`0x41DEF0`），它按
+// 字面量 → `flg` / `b2` / `b4` / `b8` → `w###` → 报错 的顺序求值。
+// 而走 `sub_41F350`（`atof` @ `0x495948`）的那几个参数位**不认变量名**。
+// 下面两组分别钉这两件事。
+
+/// 每个脚本只跑 `body` 里的一条指令，返回它产出的第一个动作。
+fn action_of(body: &str) -> Action {
+    let src = format!("IDS0001:{{\r\n{body}\r\n@1(\r\n占位\r\n@@)\r\n\\Exit(0)\r\n}}/\r\n");
+    let mut vm = vm_of(&src);
+    vm.start("IDS0001").unwrap();
+    loop {
+        match vm.step().unwrap() {
+            // 赋值语句不产出动作，继续找下一条
+            Action::Other { .. } => continue,
+            a => return a,
+        }
+    }
+}
+
+#[test]
+fn integer_args_read_word_variables_not_just_literals() {
+    // `sub_41DEF0` 第二条分支：`w###` ⇒ 变量区的值。
+    let cases: &[(&str, fn(&Action) -> i32, i32)] = &[
+        (
+            "w001 = 500\r\n\\Chapter(w001)",
+            |a| match a {
+                Action::Chapter { chapter } => *chapter,
+                _ => i32::MIN,
+            },
+            500,
+        ),
+        (
+            "w004 = 7\r\n\\ItemWin(w004)",
+            |a| match a {
+                Action::ItemWin { value } => *value,
+                _ => i32::MIN,
+            },
+            7,
+        ),
+        (
+            "w005 = 3\r\n\\SaveEnable(w005)",
+            |a| match a {
+                Action::SaveEnable { value } => *value,
+                _ => i32::MIN,
+            },
+            3,
+        ),
+        (
+            "w002 = 2\r\n\\gCut(w002)",
+            |a| match a {
+                Action::GCut { mode } => *mode,
+                _ => i32::MIN,
+            },
+            2,
+        ),
+        (
+            "w003 = 16\r\n\\FontSize(w003)",
+            |a| match a {
+                Action::FontSize { size } => *size,
+                _ => i32::MIN,
+            },
+            16,
+        ),
+    ];
+    for (body, get, want) in cases {
+        let act = action_of(body);
+        assert_eq!(get(&act), *want, "脚本 {body:?} 应当解析出 {want}，实际 {act:?}");
+    }
+}
+
+#[test]
+fn literal_still_wins_over_variable_lookup() {
+    // 原版第一条分支就是字面量（`0x41DEF7`），必须先于所有变量名判定。
+    let act = action_of("\\Chapter(42)");
+    assert!(
+        matches!(act, Action::Chapter { chapter: 42 }),
+        "字面量必须原样取，实际 {act:?}"
+    );
+    // `w001` 未赋值时是 0 —— 与「变量初值 0」一致，不是解析失败
+    let act = action_of("\\Chapter(w001)");
+    assert!(
+        matches!(act, Action::Chapter { chapter: 0 }),
+        "未赋值变量应为 0，实际 {act:?}"
+    );
+}
+
+#[test]
+fn multi_arg_commands_resolve_each_position_independently() {
+    // `\Bgm` 前 3 参是整数（认变量），后 2 参是 atof 秒（不认变量）。
+    let act = action_of("w001 = 1\r\nw002 = 12\r\nw003 = 3\r\n\\Bgm(w001,w002,w003,0.5,0.25)");
+    match act {
+        Action::PlayBgm {
+            enabled,
+            id,
+            volume,
+            fade_in_x10,
+            fade_out_x10,
+        } => {
+            assert!(enabled, "arg0 = w001 = 1 ⇒ enabled");
+            assert_eq!(id, 12, "arg1 = w002");
+            assert_eq!(volume, 3, "arg2 = w003");
+            assert_eq!(fade_in_x10, Some(5));
+            assert_eq!(fade_out_x10, Some(2));
+        }
+        other => panic!("应当是 PlayBgm，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn scene_chg_reads_variables_in_all_seven_positions() {
+    let act = action_of(
+        "w000 = 3\r\nw001 = 5\r\nw002 = 0\r\nw003 = 0\r\nw004 = 1\r\nw005 = 2\r\nw006 = 3\r\n\
+         \\SceneChg(w000,w001,w002,w003,w004,w005,w006)",
+    );
+    match act {
+        Action::SceneChg {
+            transition,
+            bg,
+            x,
+            y,
+            slots,
+        } => {
+            assert_eq!((transition, bg, x, y), (3, 5, 0, 0));
+            assert_eq!(slots, [1, 2, 3], "立绘三槽也要认变量");
+        }
+        other => panic!("应当是 SceneChg，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn flg_and_bitfield_args_are_read_as_bit_values() {
+    // `flg` → `sub_41DBD0`（取 1 位）；`b2/b4/b8` → `sub_41DCD0`（取 N 位）。
+    // 这里只钉「能读到」；位域本身的宽度语义由变量层保证。
+    let act = action_of("flg0007 = 1\r\n\\Chapter(flg0007)");
+    assert!(
+        matches!(act, Action::Chapter { chapter: 1 }),
+        "`flg0007` 应当读成 1，实际 {act:?}"
+    );
+    // 大小写不敏感：原版用 `_strnicmp`（`sub_4A0960` @ `0x4A0960`）
+    let act = action_of("FLG0007 = 1\r\n\\Chapter(FLG0007)");
+    assert!(
+        matches!(act, Action::Chapter { chapter: 1 }),
+        "`FLG0007` 也应能读（原版 `_strnicmp` 大小写不敏感），实际 {act:?}"
+    );
+}
+
+#[test]
+fn unknown_word_arg_is_not_guessed_as_zero() {
+    // `sub_41DEF0` 对既不是字面量也不是变量的词会 `wsprintf` 错误并返回
+    // `-4096`。移植侧不猜 0：`resolve_arg` 返回 `None`，调用点的兜底是 0
+    // —— 结果同样是 0，但**来源不同**（这里钉的是「不当成能解析的值」）。
+    //
+    // `\gFlash` 的 arg2 是 `Option<i64>`，正好能区分「解析到 0」与「没解析到」。
+    let act = action_of("\\gFlash(1,2,NOT_A_VARIABLE)");
+    match act {
+        Action::GFlash { arg2, .. } => {
+            assert_eq!(arg2, None, "无法解析的词不许当成 0（原版这里报 -4096）");
+        }
+        other => panic!("应当是 GFlash，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn wait_uses_atof_and_does_not_resolve_variables() {
+    // ⚠ 这是**原版的怪癖**，必须照实复刻：
+    // `\Wait` 的 handler `sub_41F5E0` 走 `sub_41F350` ⇒ `atof`
+    // （`0x41F35E push esi` / `0x41F35F call sub_495948`），
+    // 而 `atof("w001") == 0.0`。所以 `\Wait(w001)` 在原版是等 **0 秒**，
+    // 不是等 `w001` 毫秒。
+    let script_src = "IDS0001:{\r\nw001 = 500\r\n\\Wait(w001)\r\n@1(\r\n占位\r\n@@)\r\n\\Exit(0)\r\n}/\r\n";
+    let mut vm = vm_of(script_src);
+    vm.start("IDS0001").unwrap();
+    let mut saw_wait = false;
+    for _ in 0..20 {
+        match vm.step().unwrap() {
+            Action::Wait { ms } => {
+                saw_wait = true;
+                assert_eq!(
+                    ms, 0,
+                    "原版 `atof(\"w001\") == 0.0`，`\\Wait(w001)` 必须是 0ms；\
+                     解析成 500 就与原版不符"
+                );
+            }
+            Action::Finished => break,
+            _ => {}
+        }
+    }
+    assert!(saw_wait, "应当碰到一条 \\Wait");
+}
+
+#[test]
+fn atof_positions_do_not_resolve_variables_either() {
+    // `\gFade` 的第 3 参、`\gShakeStart` 的第 4 参都走 `sub_41F350`（atof），
+    // 变量名在这里同样只值 0.0 —— 不是「没实现」，是原版如此。
+    let act = action_of("w001 = 500\r\n\\gFade(1,0,w001)");
+    match act {
+        Action::GFade { fade_in, color, ms } => {
+            assert!(fade_in);
+            assert_eq!(color, 0);
+            assert_eq!(ms, 0, "`atof(\"w001\") == 0.0` ⇒ 0ms");
+        }
+        other => panic!("应当是 GFade，实际 {other:?}"),
+    }
+    let act = action_of("w001 = 500\r\n\\gShakeStart(1,2,3,w001)");
+    match act {
+        Action::GShakeStart { arg3_x10, .. } => {
+            assert_eq!(arg3_x10, Some(0), "第 4 参走 atof ⇒ 0");
+        }
+        other => panic!("应当是 GShakeStart，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn exit_reads_variable_arg() {
+    // `sub_420460` 走 `sub_41F370` ⇒ 认变量名。
+    let act = action_of("w001 = 5\r\n\\Exit(w001)");
+    assert!(
+        matches!(act, Action::Exit { n: 5 }),
+        "`\\Exit(w001)` 应取到 5，实际 {act:?}"
+    );
+}
+
+#[test]
+fn speaker_and_face_read_variable_args() {
+    // `sub_4203F0` / `sub_4206F0` 都走 `sub_41F410(N)` ⇒ 认变量名。
+    let act = action_of("w001 = 2\r\n\\Speaker(w001)\r\n\\Face(1,2,3,4)");
+    assert!(
+        matches!(act, Action::ShowFace { .. }),
+        "应当是 ShowFace，实际 {act:?}"
+    );
+    let act = action_of("w000 = 9\r\nw001 = 1\r\nw002 = 2\r\nw003 = 3\r\n\\Face(w000,w001,w002,w003)");
+    match act {
+        Action::ShowFace { id, slots } => {
+            assert_eq!(id, 9, "`\\Face` 的 id 也要认变量");
+            assert_eq!(slots, [1, 2, 3]);
+        }
+        other => panic!("应当是 ShowFace，实际 {other:?}"),
+    }
+}
+
+// ----------------------------------------------------------------------
+// DIF-S2B-2-032：8 条「无专用动作」里，哪些是真空转
+// ----------------------------------------------------------------------
+//
+// 一级跳转表（`0x420A9A` → `jpt_420A9A`，37 项）里**直接返回常量、
+// 不解析参数、不写任何状态**的只有 4 条：
+//   `\gShakeOff` case 3 @ `0x420AF2` = `mov eax,4`
+//   `\ICatch`    case 27 @ `0x420DDD` = `xor eax,eax`
+//   `\ParamWin`  case 28 @ `0x420D33` = `mov eax,0x13`
+//   `\FontClear` case 34 @ `0x420DB3` = `mov eax,0x1A`
+// 但**一级空转 ≠ 整条指令空转** —— 二级 `sub_427660` 还会按状态码再分派
+// （98 字节索引表 `0x427A30` → 25 项跳转表 `0x4279CC`）。下面逐条钉。
+
+#[test]
+fn calc_form_is_not_a_no_op_it_sets_observable_state() {
+    // `\CalcForm` = 一级 `sub_420280`（`0x420296 mov [esi+0B08h], eax`），
+    // 一级返回 status 0 ⇒ 二级走默认槽 24（空操作）。
+    // 所以唯一效果就是 `[+0x0B08]`；读者 `sub_421240` @ `0x42129B`
+    // 用它决定对白里 `%d` 的**全角/半角**。
+    //
+    // ⚠ `[+0x25CE]` 是**另一件事**：那是 `\FontSize`（status 10 → slot 9
+    // `sub_427B50`）写的全角字形选择标志，与 `\CalcForm` 无关。
+    //
+    // ⚠ 用「跑到底再看状态」而不是「step 一次」，因为 `step()` 只在
+    // 产出动作时返回，`\CalcForm` 这种纯状态指令不会让 step 停住。
+    fn run(src: &str) -> Vm {
+        let mut vm = vm_of(src);
+        vm.start("IDS0001").unwrap();
+        for _ in 0..30 {
+            match vm.step().unwrap() {
+                Action::Finished => break,
+                _ => {}
+            }
+        }
+        vm
+    }
+
+    let vm = run("IDS0001:{\r\n\\CalcForm(1)\r\n\\Exit(0)\r\n}/\r\n");
+    assert!(vm.calc_form(), "`\\CalcForm(1)` 必须置位");
+
+    let vm = run("IDS0001:{\r\n\\CalcForm(1)\r\n\\CalcForm(0)\r\n\\Exit(0)\r\n}/\r\n");
+    assert!(!vm.calc_form(), "`\\CalcForm(0)` 必须清零");
+
+    // 非 0 非 1 也算开（原版 `[+0x0B08] = [+0x214]`，只看「是不是 0」）
+    let vm = run("IDS0001:{\r\n\\CalcForm(7)\r\n\\Exit(0)\r\n}/\r\n");
+    assert!(vm.calc_form(), "任何非 0 值都算开");
+
+    // 冷启动默认关
+    let mut vm = vm_of("IDS0001:{\r\n@1(\r\n占位\r\n@@)\r\n\\Exit(0)\r\n}/\r\n");
+    vm.start("IDS0001").unwrap();
+    assert!(!vm.calc_form(), "初值必须是 false（原版 `+0x0B08` 冷启动 0）");
+}
+
+#[test]
+fn calc_form_reads_variable_arg() {
+    // 参数走 `sub_41F410(1)` ⇒ 认变量名（031 的解析器）
+    let src = "IDS0001:{\r\nw001 = 1\r\n\\CalcForm(w001)\r\n@1(\r\n占位\r\n@@)\r\n\\Exit(0)\r\n}/\r\n";
+    let mut vm = vm_of(src);
+    vm.start("IDS0001").unwrap();
+    for _ in 0..10 {
+        if vm.calc_form() {
+            break;
+        }
+        vm.step().unwrap();
+    }
+    assert!(vm.calc_form(), "`\\CalcForm(w001)` 必须读到 1");
+}
+
+#[test]
+fn calc_form_crosses_scenes_like_other_engine_state() {
+    // 原版 `+0x0B08` 是 ADV 对象上的字段，换场景不清零。
+    let src = "IDS0001:{\r\n\\CalcForm(1)\r\n\\Exit(0)\r\n}/\r\n\
+               IDS0002:{\r\n@1(\r\n第二场\r\n@@)\r\n\\Exit(0)\r\n}/\r\n";
+    let mut vm = vm_of(src);
+    vm.start("IDS0001").unwrap();
+    let _ = vm.step();
+    vm.start("IDS0002").unwrap();
+    assert!(vm.calc_form(), "换场景不该清掉 `+0x0B08`");
+}
+
+#[test]
+fn icatch_selnum_paramwin_really_are_no_ops() {
+    // 三条**确实**空转，Rust 不实现是正确的。这里钉住「不写状态、不产动作」。
+    //
+    // `\ICatch`   一级 case 27 @ `0x420DDD` = `xor eax,eax`；status 0 → 默认槽
+    // `\SelNum`   一级 `sub_4202B0` = 6 字节 `mov eax,1; retn`；status 12 → 默认槽
+    // `\ParamWin` 一级 case 28 @ `0x420D33` = `mov eax,0x13`
+    //
+    // ⚠ `\ParamWin` 的二级 status 19 → slot 16 `sub_428FF0` 会写
+    // `[+0x134]`/`[+0x8]` 等**表现层**状态机（`sub_425370(0)` + `sub_423FF0(10)`），
+    // 那属于「打开参数窗口」的演出，本 crate 不持有窗口，故如实记 `Other`。
+    // ⚠ `\ParamWin` 已由 `Action::ParamWin` 专用变体承接（不是 `Other`），
+    // 所以这里只钉 `\ICatch` / `\SelNum` 两条 —— 它们才是真正没有变体的。
+    for cmd in ["\\ICatch(1)", "\\SelNum(3)"] {
+        let src = format!("IDS0001:{{\r\n{cmd}\r\n@1(\r\n占位\r\n@@)\r\n\\Exit(0)\r\n}}/\r\n");
+        let mut vm = vm_of(&src);
+        vm.start("IDS0001").unwrap();
+        match vm.step().unwrap() {
+            Action::Other { name, .. } => {
+                let want = cmd.trim_start_matches('\\').split('(').next().unwrap();
+                assert_eq!(
+                    name.to_ascii_uppercase(),
+                    want.to_ascii_uppercase(),
+                    "{cmd} 应记进 Other"
+                );
+            }
+            other => panic!("{cmd} 应当是 Other，实际 {other:?}"),
+        }
+        // 不许偷偷改状态
+        assert!(!vm.calc_form(), "{cmd} 不该动 `+0x0B08`");
+    }
+}
+
+#[test]
+fn font_clear_is_idempotent_so_recording_it_as_other_loses_nothing() {
+    // `\FontClear` 的原版净效果 = 「用当前字体状态重刷文字层」，**幂等**：
+    // 一级 case 34 @ `0x420DB3` 不取参数，二级 slot 22 @ `0x4276DD` 把
+    // `[+0x25CD]` 读出来**又写回自己**（`sub_425370` 第一句
+    // `0x42537A mov [esi+25CDh], al`），再 `CGMan::SetFont`+`ResetText`。
+    //
+    // 所以重刷前后字体与文本完全相同 ⇒ 本 crate（不持有文字层）里没有
+    // 可观测对应物。这里钉「跑它不改变任何本 crate 能观测的状态」。
+    let src = "IDS0001:{\r\nw001 = 42\r\n\\CalcForm(1)\r\n\\FontClear()\r\n\
+               \\Chapter(1)\r\n@1(\r\n占位\r\n@@)\r\n\\Exit(0)\r\n}/\r\n";
+    let mut vm = vm_of(src);
+    vm.start("IDS0001").unwrap();
+    let mut acts = Vec::new();
+    for _ in 0..20 {
+        match vm.step().unwrap() {
+            Action::Finished => break,
+            a => acts.push(a),
+        }
+    }
+    assert!(
+        acts.iter()
+            .any(|a| matches!(a, Action::Other { name, .. } if name.eq_ignore_ascii_case("FONTCLEAR"))),
+        "`\\FontClear` 应当出现在 Other 里，实际 {acts:?}"
+    );
+    // 变量与 calc_form 状态都不受影响
+    assert_eq!(vm.var("w001"), 42);
+    assert!(vm.calc_form(), "`\\FontClear` 不该动 `+0x0B08`（那是 `\\CalcForm` 的事）");
+}

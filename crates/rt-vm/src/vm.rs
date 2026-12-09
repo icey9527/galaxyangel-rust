@@ -205,6 +205,22 @@ pub struct Vm {
     exit_latched: bool,
     /// 对白行内 `\` 指令展开后的待执行队列（优先于 `pc` 取指）。
     pending_inline: VecDeque<Instr>,
+    /// `\CalcForm(n)` 置的全角数字开关（原版 `adv+0x0B08`，`sub_420280` 写、
+    /// `sub_421240` 读）。
+    ///
+    /// 机器码：一级 `sub_420280` @ `0x420280` 做 `this[706] = this[2959]`，
+    /// 即 `[+0x0B08] = [+0x214]`（参数值走 `sub_41F410(1)` ⇒ 认变量名）；
+    /// 读点 `sub_421240` @ `0x42129B` 的 `mov eax,[esi+0B08h]`
+    /// （`2824/4 = 706`）决定对白里的 `%d` 展开成半角还是全角数字。
+    ///
+    /// ⚠ **别和 `[+0x25CE]` 混为一谈**：那个是全角**字形选择**标志，
+    /// 由 `\FontSize`（status 10 → slot 9 `sub_427B50` @ `0x427B50`：
+    /// `[+0x25CE] = ([+0x214] != 0)`）写，供 `sub_425370` / `sub_424F40`
+    /// 选字体。`\CalcForm` 返回 status 0（一级末尾 `xor eax,eax`），
+    /// 二级对 status 0 走 `lea eax,[esi-1]; cmp eax,0x62; ja default`
+    /// （`0 - 1 = 0xFFFF_FFFF`，无符号远大于 `0x62`）⇒ 默认槽 24 = 空操作。
+    /// 所以 `\CalcForm` 的**唯一**效果就是 `[+0x0B08]` 这一次写。
+    calc_form: bool,
 }
 
 impl Vm {
@@ -237,6 +253,7 @@ impl Vm {
             ending_flags_38: 0,
             exit_latched: false,
             pending_inline: VecDeque::new(),
+            calc_form: false,
         }
     }
 
@@ -476,6 +493,15 @@ impl Vm {
     /// 全部变量（存档 / 调试用）。
     pub fn vars(&self) -> &HashMap<String, i64> {
         &self.vars
+    }
+
+    /// 当前是否处于「全角数字」模式（原版 `adv+0x0B08`，由 `\CalcForm(n)` 置）。
+    ///
+    /// 原版 `sub_421240` @ `0x42129B` 在对白里遇到 `%d` 时读它来决定
+    /// 用半角还是全角数字表（`0x4E30D0` 起）。本 crate 只负责**状态**，
+    /// 排版由上层决定 —— 与 `\FontColor` 只交 `color` 不决定渲染同一条边界。
+    pub const fn calc_form(&self) -> bool {
+        self.calc_form
     }
 
     /// 当前场景是否已执行完（走到末尾 / 跨文件交出控制权）。
@@ -1053,8 +1079,10 @@ impl Vm {
 
         let action = match name.as_str() {
             // ---- 纯状态更新（不产生动作）----
+            // handler `sub_4203F0` @ `0x4203F0` 走 `sub_41F410(1)` = `sub_41F370`
+            // ⇒ `sub_41DEF0`，**认变量名**（`\Speaker(w001)` 原版有效）。
             "SPEAKER" => {
-                self.speaker = arg_int(args, 0).map(|v| v as u32);
+                self.speaker = self.resolve_arg(args, 0).map(|v| v as u32);
                 return Ok(None);
             }
             // `\SelStart` 单看只是状态指令（置状态码 14，docs/08 §1.3），
@@ -1067,9 +1095,12 @@ impl Vm {
             "GETRAND" => {
                 let var_name = arg_text(args, 0);
                 let var_name = var_name.trim();
-                if let (false, Some(a), Some(b)) =
-                    (var_name.is_empty(), arg_int(args, 1), arg_int(args, 2))
-                {
+                // `sub_420060`: 第 2/3 参走 `sub_41F370` ⇒ 认变量名。
+                if let (false, Some(a), Some(b)) = (
+                    var_name.is_empty(),
+                    self.resolve_arg(args, 1),
+                    self.resolve_arg(args, 2),
+                ) {
                     if b > 0 {
                         let mut v = (self.next_rand() % (b as u64)) as i64;
                         if v < a {
@@ -1101,7 +1132,8 @@ impl Vm {
                     .or_else(|| flg_arg.get(3..))
                     .and_then(|s| s.trim().parse().ok())
                     .unwrap_or(0);
-                let count = arg_int(args, 2).unwrap_or(0);
+                // `sub_4200F0`: 第 3 参走 `sub_41F370` ⇒ 认变量名。
+                let count = self.resolve_arg(args, 2).unwrap_or(0);
                 if count <= 0 {
                     return Ok(None);
                 }
@@ -1148,14 +1180,15 @@ impl Vm {
 
             // ---- 有专用动作 ----
             // `\Face(a,b,c,d)`：只有 a 是 MINIFACE 编号（docs/10 §6.1）
+            // handler `sub_4206F0` @ `0x4206F0` 走 `sub_41F410(4)` ⇒ 认变量名。
             "FACE" => Action::ShowFace {
                 // arg1 → MINIFACE（小头像）；arg2/3/4 → FACE 三槽（大立绘）。
                 // 两个段不能混查，实测跨段错配 0 个（`docs/33` §3.3）。
-                id: arg_int(args, 0).unwrap_or(0) as u32,
+                id: self.resolve_arg(args, 0).unwrap_or(0) as u32,
                 slots: [
-                    arg_int(args, 1).unwrap_or(0) as u32,
-                    arg_int(args, 2).unwrap_or(0) as u32,
-                    arg_int(args, 3).unwrap_or(0) as u32,
+                    self.resolve_arg(args, 1).unwrap_or(0) as u32,
+                    self.resolve_arg(args, 2).unwrap_or(0) as u32,
+                    self.resolve_arg(args, 3).unwrap_or(0) as u32,
                 ],
             },
             // `\Bgm(a,b,c,d,e)`：第 2 个实参是 `BGM_Axx.wav` 的编号（docs/04 §7.3）
@@ -1170,20 +1203,24 @@ impl Vm {
             "BGM" => Action::PlayBgm {
                 // arg0：`0041F8BD cmp [ebx+0x2E3C], ebp` —— 等于 0 走 sub_403520
                 // （内部 CDS::IsPlaying），即查询/停播。非 0 才继续播。
-                enabled: arg_int(args, 0).unwrap_or(0) != 0,
-                id: arg_int(args, 1).unwrap_or(0) as u32,
+                // `sub_41F740` 的前 3 个参数走 `sub_41F370` ⇒ 认变量名。
+                enabled: self.resolve_arg(args, 0).unwrap_or(0) != 0,
+                id: self.resolve_arg(args, 1).unwrap_or(0) as u32,
                 // arg2：音量系数。实测全是 3，引擎传给 sub_41FB00(this, arg2, 3)。
-                volume: arg_int(args, 2).unwrap_or(0) as i32,
+                volume: self.resolve_arg(args, 2).unwrap_or(0) as i32,
                 // 第 4/5 参是**浮点秒**的淡入/淡出时长。
                 // 依据：`0x41F350` 内部调 `0x495948`（atof），
                 // 且 `0x41F7F9` / `0x41F84C` 两次调它 —— 见 `docs/60` §三 H5。
+                // ⚠ 这两参**不认变量名**（`atof("w001") == 0.0`），故仍用字面量版。
                 fade_in_x10: arg_float_x10(args, 3),
                 fade_out_x10: arg_float_x10(args, 4),
             },
             // `\Voice(name,n)`：第 1 个实参是文件名基名（docs/04 §7.3）
+            // `sub_41FBE0`：先 `sub_41F2D0` 取 TOKEN（文件名），
+            // 再 `sub_41F410(1)` 取第 2 参 ⇒ 第 2 参认变量名。
             "VOICE" => Action::PlayVoice {
                 name: arg_text(args, 0),
-                arg2: arg_int(args, 1),
+                arg2: self.resolve_arg(args, 1),
             },
             // `\Se(slot, a, b, id)`：4 个参数。
             //
@@ -1195,10 +1232,11 @@ impl Vm {
             //
             // 这里**不再**回退到 arg1：arg1 是槽号，把它当音效号会放错声音，
             // 而且会掩盖「参数不足」这个真实错误。
+            // `sub_41FD10` 的 4 个参数全走 `sub_41F370` ⇒ 认变量名。
             "SE" => Action::PlaySe {
-                slot: arg_int(args, 0).unwrap_or(0) as u8,
-                id: arg_int(args, 3).unwrap_or(0) as u32,
-                gate: arg_int(args, 2).unwrap_or(1) as i32,
+                slot: self.resolve_arg(args, 0).unwrap_or(0) as u8,
+                id: self.resolve_arg(args, 3).unwrap_or(0) as u32,
+                gate: self.resolve_arg(args, 2).unwrap_or(1) as i32,
             },
             // `\SeStateChg(slot)`：1 个参数，**只清「正在播」标志，不停止声波**。
             //
@@ -1208,10 +1246,19 @@ impl Vm {
             // 那个标志正是 `\Se` 播放成功后写的 `1`（`this+4*(3n-3)+824`，
             // 与 `this[3n+203]` 同址）。原版**不调用** `CDS::StopWave`，
             // 所以这里也不能停 —— 真去停会比原版激进，见 `docs/50` §二末尾。
+            // `sub_4209D0` 走 `sub_41F370` ⇒ 认变量名。
             "SESTATECHG" => Action::SeStateChg {
-                slot: arg_int(args, 0).unwrap_or(0) as u8,
+                slot: self.resolve_arg(args, 0).unwrap_or(0) as u8,
             },
             // `\Wait(t)`：秒 → 毫秒（docs/08 §1.3 / docs/10 §3.6）
+            //
+            // ⚠ 这里**故意**用字面量版 [`wait_ms`]：原版 `sub_41F5E0` 走的是
+            // `sub_41F350`（`atof` @ `0x41F353`），**不查变量区**。
+            // 机器码证据：`0x41F35E push esi / 0x41F35F call sub_495948`，
+            // 而 `sub_495948` 就是 CRT `atof`（内部 `sub_496050` = strlen、
+            // `sub_49AAE3` = 解析），`atof("w001") == 0.0`。
+            // 所以 `\Wait(w001)` 在原版是**等 0 秒**，不是等 `w001` 毫秒。
+            // 照实复刻，不「顺手修正」成变量解析。
             "WAIT" => Action::Wait { ms: wait_ms(args) },
 
             // ---- 画面变换指令（`docs/48abc` §1）----
@@ -1226,14 +1273,14 @@ impl Vm {
             // arg4..arg6 只有 23 次带非零值。**全 0 的立绘槽是「清空」**
             // （机器码证据见 `Action::SceneChg::slots` 的注释），照原样交出去。
             "SCENECHG" => Action::SceneChg {
-                transition: arg_int(args, 0).unwrap_or(0) as i32,
-                bg: arg_int(args, 1).unwrap_or(0) as i32,
-                x: arg_int(args, 2).unwrap_or(0) as i32,
-                y: arg_int(args, 3).unwrap_or(0) as i32,
+                transition: self.resolve_arg(args, 0).unwrap_or(0) as i32,
+                bg: self.resolve_arg(args, 1).unwrap_or(0) as i32,
+                x: self.resolve_arg(args, 2).unwrap_or(0) as i32,
+                y: self.resolve_arg(args, 3).unwrap_or(0) as i32,
                 slots: [
-                    arg_int(args, 4).unwrap_or(0) as i32,
-                    arg_int(args, 5).unwrap_or(0) as i32,
-                    arg_int(args, 6).unwrap_or(0) as i32,
+                    self.resolve_arg(args, 4).unwrap_or(0) as i32,
+                    self.resolve_arg(args, 5).unwrap_or(0) as i32,
+                    self.resolve_arg(args, 6).unwrap_or(0) as i32,
                 ],
             },
             // `\gFade(方向, 颜色, atof秒)`，3 个参数。
@@ -1246,9 +1293,11 @@ impl Vm {
             // 而且会把 `arg0` 原样当状态码返回（`return v2`），
             // 非 1 的值照样阻塞。按 `== 1` 判会把将来可能出现的
             // `\gFade(2,...)` 静默当成淡出。
+            // `sub_41F520` 前 2 参走 `sub_41F370`（认变量名），第 3 参走
+            // `sub_41F350`（`atof`，**不认**变量名）。
             "GFADE" => Action::GFade {
-                fade_in: arg_int(args, 0).unwrap_or(0) != 0,
-                color: arg_int(args, 1).unwrap_or(0) as i32,
+                fade_in: self.resolve_arg(args, 0).unwrap_or(0) != 0,
+                color: self.resolve_arg(args, 1).unwrap_or(0) as i32,
                 ms: arg_secs_ms(args, 2),
             },
             // `\gCut(档位)`，**只有 1 个参数**（handler `sub_41F5A0` → `sub_41F410(this, 1)`）。
@@ -1256,27 +1305,29 @@ impl Vm {
             // 原值照留：`1` = 显示名条，`0`/`2` 在全部已知读取点上等价，
             // 但没有任何 `== 2` 分支这件事是「没找到」而不是「不存在」。
             "GCUT" => Action::GCut {
-                mode: arg_int(args, 0).unwrap_or(0) as i32,
+                mode: self.resolve_arg(args, 0).unwrap_or(0) as i32,
             },
             // `\gFlash(颜色, 次数, arg2)`，3 个 int。
             //
             // `arg2` 原版**无消费点**（`docs/48abc` §1.4），但仍交出去：
             // 丢掉它会让「脚本写了什么」永久丢失，而这个 crate 的契约是
             // 「不丢信息」。
+            // `sub_41F4C0` 走 `sub_41F410(3)` ⇒ 3 个参数都认变量名。
             "GFLASH" => Action::GFlash {
-                color: arg_int(args, 0).unwrap_or(0) as i32,
-                count: arg_int(args, 1).unwrap_or(0) as i32,
-                arg2: arg_int(args, 2),
+                color: self.resolve_arg(args, 0).unwrap_or(0) as i32,
+                count: self.resolve_arg(args, 1).unwrap_or(0) as i32,
+                arg2: self.resolve_arg(args, 2),
             },
             // `\gShakeStart(振幅X, 振幅Y, 周期, atof秒)`：前 3 个 int + 第 4 个 double。
             //
             // 第 4 参是**唯一**用 `sub_41F350`（`atof`）的参数，handler 存
             // `int(atof × 10)`；原版没有消费点（`docs/48abc` §1.5），
             // 这里按同一个整数交出去。
+            // `sub_41F4D0`：前 3 参 `sub_41F370`（认变量名），第 4 参 `sub_41F350`。
             "GSHAKESTART" => Action::GShakeStart {
-                amp_x: arg_int(args, 0).unwrap_or(0) as i32,
-                amp_y: arg_int(args, 1).unwrap_or(0) as i32,
-                period: arg_int(args, 2).unwrap_or(0) as i32,
+                amp_x: self.resolve_arg(args, 0).unwrap_or(0) as i32,
+                amp_y: self.resolve_arg(args, 1).unwrap_or(0) as i32,
+                period: self.resolve_arg(args, 2).unwrap_or(0) as i32,
                 arg3_x10: arg_float_x10(args, 3),
             },
             // `\gShakeOff()`：**0 个参数，连 handler 都没有**
@@ -1305,7 +1356,7 @@ impl Vm {
             //
             // 所以这里只产出动作，让脚本继续跑到 `}` 再走正常流程。
             "EXIT" => {
-                let n = exit_arg_u8(args);
+                let n = exit_arg_u8(self, args);
                 // 原版 `sub_420460` 无条件置本场景已 Exit 闩锁 `this+946 = 1`。
                 self.exit_latched = true;
                 // ★ 原版 `sub_420460` 同时**释放整个调用帧栈**并把深度清零：
@@ -1345,24 +1396,28 @@ impl Vm {
             }
 
             // ---- 其余有专用动作的真实指令 ----
+            // `\bMove(a,b,c)` = `sub_41F4C0` ⇒ `sub_41F410(3)`，3 参全认变量名。
             "BMOVE" => Action::BMove {
                 args: [
-                    arg_int(args, 0).unwrap_or(0) as i32,
-                    arg_int(args, 1).unwrap_or(0) as i32,
-                    arg_int(args, 2).unwrap_or(0) as i32,
+                    self.resolve_arg(args, 0).unwrap_or(0) as i32,
+                    self.resolve_arg(args, 1).unwrap_or(0) as i32,
+                    self.resolve_arg(args, 2).unwrap_or(0) as i32,
                 ],
             },
+            // `sub_41F650` 走 `sub_41F370` ⇒ 认变量名。
             "FONTCOLOR" => Action::FontColor {
-                color: arg_int(args, 0).unwrap_or(0) as i32,
+                color: self.resolve_arg(args, 0).unwrap_or(0) as i32,
             },
+            // `sub_41F710` 走 `sub_41F410(1)` ⇒ 认变量名。
             "FONTSIZE" => Action::FontSize {
-                size: arg_int(args, 0).unwrap_or(0) as i32,
+                size: self.resolve_arg(args, 0).unwrap_or(0) as i32,
             },
             "SAVELABEL" => Action::SaveLabel {
                 label: arg_text(args, 0),
             },
+            // `sub_41F5A0` 走 `sub_41F410(1)` ⇒ 认变量名。
             "ITEMWIN" => Action::ItemWin {
-                value: arg_int(args, 0).unwrap_or(0) as i32,
+                value: self.resolve_arg(args, 0).unwrap_or(0) as i32,
             },
             "TIMESET" => Action::TimeSet {
                 time: arg_text(args, 0),
@@ -1371,15 +1426,71 @@ impl Vm {
                 delta: arg_text(args, 0),
             },
             "PARAMWIN" => Action::ParamWin,
+            // `\CalcForm(n)`：**有副作用**，不是空转。
+            //
+            // # 原版证据
+            //
+            // 一级 `sub_420280` @ `0x420280`（`case 9` @ `0x420B99`，
+            // 调用点 `0x420B9B call sub_420280`）：
+            // ```asm
+            // 0041F410  push 1 / call sub_41F370     ; 取 1 个整数参数（认变量名）
+            // 00420296  mov  [esi+0B08h], eax        ; ← 写全角数字开关
+            // ```
+            // 一级结尾 `xor eax,eax` ⇒ 返回 **status 0**；二级 `sub_427660`
+            // 对 0 走 `lea eax,[esi-1]; cmp eax,0x62; ja default`
+            // （`0-1 = 0xFFFF_FFFF` 无符号远大于 `0x62`）⇒ 默认槽 24 = 空操作。
+            // 所以 `\CalcForm` 的**唯一**效果就是 `[+0x0B08]` 这一次写。
+            //
+            // 读者：`sub_421240` @ `0x42129B` 的 `mov eax,[esi+0B08h]` ——
+            // 它负责把对白里的 `%d` 展开成数字，`[+0x0B08] != 0` 时改用
+            // 全角数字表（`0x4E30D0`），否则用半角。所以玩家**看得见**差别。
+            //
+            // Rust 侧只记录状态（[`Vm::calc_form`]），不替上层决定排版。
+            "CALCFORM" => {
+                self.calc_form = self.resolve_arg(args, 0).unwrap_or(0) != 0;
+                return Ok(None);
+            }
+            // `\FontClear`：一级 `case 34` @ `0x420DB3` 不是**纯**空转，
+            // 但它的二级效果在本移植里**观测不到**，理由如下（逐条机器码）。
+            //
+            // 一级确实直接 `mov eax,0x1A; retn`（不解析参数）。
+            // 二级 status 26 → slot 22 @ `0x4276DD`：
+            // ```asm
+            // 004276DD  mov  dl, [ebp+25CDh]     ; ← 参数取自该标志**自身**
+            // 004276E5  push edx / call sub_425370
+            // ```
+            // `sub_425370` @ `0x425370` 第一句就是 `[+0x25CD] = arg`，
+            // 于是 `\FontClear` 把标志**写回它自己**（值不变），
+            // 再按该标志 `CGMan::SetFont` + `ResetText`（×4 或 ×17）。
+            //
+            // 所以它的净效果是「用**当前**字体状态重刷文字层」，**幂等**。
+            // `+0x25CD` 唯一的外部写者是二级 slot 5 @ `0x427719`
+            // （`\gFade` 淡入分支置 0），本移植由 `Action::GFade` 交给表现层。
+            //
+            // 本 crate 不缓存字体对象、也不持有文字层（契约同 `\FontColor`
+            // 只交 `color` 不决定渲染），因此「重刷」没有可观测对应物：
+            // 重刷前后字体与文本完全相同。**不新增变体**，如实记进 `Other`，
+            // 并在 `docs` 侧留下这条判定（新增 `Action` 变体需要
+            // `apps/desktop/src/adv_driver.rs:1088` 的穷尽 `match` 补一支，
+            // 那不在本次改动范围内 —— 已在交付说明里报给 lead）。
+
+            // `\SelNum`：一级 `sub_4202B0` @ `0x4202B0` 全文就是
+            // `mov eax,1; retn`（6 字节，**不解析参数、不写任何状态**），
+            // 二级 status 12 直接 `mov eax,1; ret`（槽位 24 = 默认空转）。
+            // 所以它**真的**是空转 —— Rust 不实现是正确的，不需要改动。
+            // 不写专用分支：它落到下面的 `_ if is_known_command` 兜底，
+            // 结果同样是 `Action::Other`，加分支只是重复。
             "TIMECHECK" => Action::TimeCheck {
                 time: arg_text(args, 0),
                 var: args.get(1).map(arg_raw),
             },
+            // `sub_41F5A0` 走 `sub_41F410(1)` ⇒ 认变量名。
             "CHAPTER" => Action::Chapter {
-                chapter: arg_int(args, 0).unwrap_or(0) as i32,
+                chapter: self.resolve_arg(args, 0).unwrap_or(0) as i32,
             },
+            // `sub_41F5A0` 走 `sub_41F410(1)` ⇒ 认变量名。
             "SAVEENABLE" => Action::SaveEnable {
-                value: arg_int(args, 0).unwrap_or(0) as i32,
+                value: self.resolve_arg(args, 0).unwrap_or(0) as i32,
             },
 
             // ---- 已知但无专用动作：记进 Other，信息一点不丢 ----
@@ -1481,8 +1592,11 @@ pub fn is_known_command(name: &str) -> bool {
 // 实参取值
 // ----------------------------------------------------------------------
 
-/// `\Exit(n)` 的 `n`。
+/// `\Exit(n)` 的 `n`（**字面量**版，见 [`Vm::resolve_arg`]）。
 ///
+/// `sub_420460` 走 `sub_41F370` ⇒ 原版**认变量名**，所以调用点用的是
+/// [`Vm::resolve_arg`] 而不是这个函数；这里保留字面量版供
+/// [`Vm::resolve_arg`] 内部与测试使用。
 /// # 为什么是 `u8` 而不是 `i64`
 ///
 /// `docs/78` §3 实测全库 107 处 `\exit(`，参数只有 `1/2/4/5` 四个值
@@ -1499,21 +1613,24 @@ pub fn is_known_command(name: &str) -> bool {
 ///
 /// # 兜底值 0
 ///
-/// `arg_int` 对 Word（`w004`）/ Raw 返回 `None`，此时取 `0`。
+/// [`Vm::resolve_arg`] 对既不是字面量、也不是 `w###`/`flg`/`b2`/`b4`/`b8`
+/// 的实参返回 `None`，此时取 `0`。
 /// 这与原版「`[adv+0x214]` 未赋值 ⇒ 初值 0 ⇒ 走默认分支」一致，
 /// 所以这个兜底不是发明，是复刻。
-fn exit_arg_u8(args: &[Arg]) -> u8 {
-    arg_int(args, 0).map_or(0, |v| v.clamp(0, u8::MAX as i64) as u8)
+fn exit_arg_u8(vm: &Vm, args: &[Arg]) -> u8 {
+    vm.resolve_arg(args, 0)
+        .map_or(0, |v| v.clamp(0, u8::MAX as i64) as u8)
 }
 
 /// 取第 `idx` 个实参的整数。非数值实参返回 `None`（**不猜**）。
+///
+/// ⚠ 这是**字面量**版本：不查变量。只有原版走 `sub_41F350`（`atof`）的
+/// 那几个参数位才该用它 —— `atof("w001")` 返回 `0.0`，原版那里**确实**
+/// 不认变量名（见 [`Vm::resolve_arg`] 的对照表）。
 fn arg_int(args: &[Arg], idx: usize) -> Option<i64> {
     match args.get(idx)? {
         Arg::Int { value, .. } => Some(*value),
         Arg::Float { value, .. } => Some(*value as i64),
-        // `w004` / `R00001` 这类 Word 在指令里偶有出现
-        // （`\TimeCheck(12:19,w004)`、`\RandJump(R00001,flg0011,6)`），
-        // 语义未验证，不当整数猜。
         _ => None,
     }
 }
@@ -1528,17 +1645,145 @@ fn arg_int(args: &[Arg], idx: usize) -> Option<i64> {
 /// 引擎的参数槽是 `int`，而脚本写的是浮点秒。×10 之后 `0.1` → `1`、
 /// `0.5` → `5`、`3.0` → `30`，0.1 秒的粒度足够这些演出用，又不用改槽类型。
 ///
-/// 非数值实参返回 `None`（**不猜**，与 [`arg_int`] 一致）。
+/// # 非数字实参 ⇒ `Some(0)`，不是 `None`
+///
+/// 原版这里就是 `atof`：`atof("w001") == 0.0`、`atof("乱写") == 0.0`，
+/// 存进槽里是**实打实的 0**。所以「实参存在但不是数字」如实算 0。
+/// 只有**参数位本身就缺失**（`args.get(idx)` 是 `None`）才返回 `None`
+/// —— 那是 Rust 侧能表达、原版表达不了的信息（原版会读到一个空缓冲区、
+/// 同样得到 `atof("") == 0.0`，但「脚本没写这一位」与「写了个非数字」
+/// 对排查数据问题有区别，保住它不损失保真度）。
 fn arg_float_x10(args: &[Arg], idx: usize) -> Option<i64> {
     let secs = match args.get(idx)? {
         Arg::Float { value, .. } => *value,
         Arg::Int { value, .. } => *value as f64,
-        _ => return None,
+        // 非数字 ⇒ `atof` 语义的 0.0
+        _ => 0.0,
     };
     if !secs.is_finite() {
-        return None;
+        return Some(0);
     }
     Some((secs * 10.0) as i64)
+}
+
+impl Vm {
+    /// 取第 `idx` 个**数值**实参，复刻原版 `sub_41DEF0` 的取值优先级。
+    ///
+    /// # 原版证据（`sub_41DEF0` @ `0x41DEF0`）
+    ///
+    /// 所有「一级参数」的整数都从这一支读（`sub_41F370` = `sub_41F2D0`
+    /// 切词 + `sub_41DEF0` 求值）。判定顺序是**严格自上而下**的：
+    ///
+    /// ```text
+    /// 0x41DEF5  v4 = *a2
+    /// 0x41DEF7  if ('0' <= v4 && v4 <= '9') || v4 == '-'
+    /// 0x41DEFD      return atoi(a2)            ; ① 字面量优先
+    /// 0x41DF02  if (!_strnicmp(a2, "flg", 3))  ; 0x4E2F48 = "flg"
+    /// 0x41DF17      return sub_41DBD0(atoi(a2+3))      ; 位图取 1 位
+    /// 0x41DF21  if (!_strnicmp(a2, "b2", 2))   ; 0x4E2F44 = "b2"
+    /// 0x41DF36      return sub_41DCD0(2, atoi(a2+2))   ; 2 位字段
+    /// 0x41DF40  if (!_strnicmp(a2, "b4", 2))   ; 0x4E2F40 = "b4"
+    /// 0x41DF55      return sub_41DCD0(4, atoi(a2+2))   ; 4 位字段
+    /// 0x41DF5F  if (!_strnicmp(a2, "b8", 2))   ; 0x4E2F3C = "b8"
+    /// 0x41DF74      return sub_41DCD0(8, atoi(a2+2))   ; 8 位字段
+    /// 0x41DF7E  if (*a2 == 'w' && 其后恰好 3 位数字)
+    /// 0x41DF9F      return 变量区[atoi(a2+1)]       ; ② 变量名
+    /// 0x41E0xx  return -4096                        ; ③ 其它 → 错误
+    /// ```
+    ///
+    /// `flg` / `b2` / `b4` / `b8` 走 `sub_41DBD0` / `sub_41DCD0`（位域读），
+    /// `w` 走 `sub_41E490`/`sub_41DEF0` 共用的大 switch（`w004`..`w118`）。
+    ///
+    /// # 字符串比较是大小写不敏感
+    ///
+    /// `sub_4A0960` @ `0x4A0960` 就是 CRT 的 `_strnicmp`
+    /// （`0x4A0983 mov bh,'A' / 0x4A0985 mov bl,'Z' / 0x4A0987 mov dh,' '`，
+    /// 典型的大小写折叠循环），所以 `FLG`/`Flg` 原版也认。
+    ///
+    /// # 返回值语义
+    ///
+    /// 原版区分三档：正常值 / `-4096`（`0xFFFFF000`，参数格式错）/
+    /// 写错误提示后的 `0`。**本移植只保留「成功」与 `None` 两档** ——
+    /// 原版的 `-4096` 是让上层中止本次指令，而 `0` 是静默当 0，
+    /// 两者对「脚本还能不能往下跑」的影响不同，但我们这一层已经把
+    /// 指令解析完、且 Rust 侧的调用点全都按 `unwrap_or(0)` 处理，
+    /// 所以这里如实返回 `None` 表达「原版此处会报错」，由调用点决定
+    /// 兜底值。**不猜**：不认识的词不当 0。
+    ///
+    /// # 与 [`arg_int`] 的分工
+    ///
+    /// [`arg_int`] 是**字面量**版，只该用于原版走 `atof` 的参数位
+    /// （`\Wait`、`\gFade` 的秒、`\gShakeStart` 的第 4 参、`\Bgm` 的
+    /// 后两个浮点）；那里 `atof("w001") == 0.0`，原版**不认**变量名。
+    fn resolve_arg(&self, args: &[Arg], idx: usize) -> Option<i64> {
+        // ① 字面量优先（原版第一条分支就是它，先于所有变量名判定）
+        if let Some(v) = arg_int(args, idx) {
+            return Some(v);
+        }
+        let raw = arg_text(args, idx);
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        self.resolve_var_word(s)
+    }
+
+    /// `sub_41DEF0` 的「② 变量名」一支：只认 `flg` / `b2` / `b4` / `b8` / `w###`。
+    ///
+    /// 大小写不敏感（原版用 `_strnicmp`）。除此之外一律 `None`。
+    ///
+    /// # 关于大小写
+    ///
+    /// 原版的变量区是**按下标**存的（`w004` ⇒ `this[12448 + 16]`，
+    /// `flg0007` ⇒ 第 0 字节的第 7 位），所以 `W004` / `FLG0007` 与
+    /// 小写写法指向**同一个存储位**，天然大小写不敏感。
+    ///
+    /// 本移植的变量表是 `HashMap<String, i64>`、以**名字**为键，
+    /// 所以大小写会分裂成两个键。这里先查规范名（全小写），
+    /// 查不到再退回**脚本原样的写法** —— 这样
+    /// 「`FLG0007 = 1` 之后读 `FLG0007`」这种自洽写法能拿到 1，
+    /// 与原版一致。真实数据里 7893 个变量 token **全是小写**
+    /// （实测 `distinct uppercase: 0`），所以这条回退只是防御。
+    ///
+    /// ⚠ 残留差异：`FLG0007 = 1` 之后读 `flg0007`（跨大小写）只有 Rust 会读到 0。
+    /// 原版两者同址。真实数据不存在这种写法，故不为此改变量表键策略。
+    fn resolve_var_word(&self, s: &str) -> Option<i64> {
+        let lower = s.to_ascii_lowercase();
+        // flgNNNN：位图取 1 位（`sub_41DBD0` @ `0x41DBD0`）
+        if let Some(rest) = lower.strip_prefix("flg") {
+            // 原版 `atoi(a2 + 3)` 不做严格校验，但这里要求是纯数字才认，
+            // 免得把 `flgXXX` 这类非变量词当 0 号 flag。
+            let idx: usize = rest.parse().ok()?;
+            return Some(self.var_canonical(&format!("flg{idx:04}"), s) & 1);
+        }
+        // b2/b4/b8：位域取 N 位（`sub_41DCD0` @ `0x41DCD0`）
+        for (prefix, bits) in [("b2", 2u32), ("b4", 4), ("b8", 8)] {
+            if let Some(rest) = lower.strip_prefix(prefix) {
+                let idx: usize = rest.parse().ok()?;
+                let mask = (1i64 << bits) - 1;
+                return Some(self.var_canonical(&format!("{prefix}{idx:03}"), s) & mask);
+            }
+        }
+        // wNNN：3 位数字（原版要求**恰好** 3 位，`0x41DF9F` 的 `cmp v11,3`）
+        if lower.starts_with('w') && lower.len() == 4 {
+            let digits = &lower[1..];
+            if digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(self.var_canonical(&format!("w{digits}"), s));
+            }
+        }
+        None
+    }
+
+    /// 按规范名取值；规范名没被赋过值时退回脚本原样写法。
+    ///
+    /// 见 [`Vm::resolve_var_word`] 的「关于大小写」。
+    fn var_canonical(&self, canonical: &str, as_written: &str) -> i64 {
+        self.vars
+            .get(canonical)
+            .or_else(|| self.vars.get(as_written))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 /// 取第 `idx` 个实参的**原文**（保留前导零，如 `020`）。
