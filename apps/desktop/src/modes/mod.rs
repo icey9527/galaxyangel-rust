@@ -71,6 +71,27 @@ pub(crate) mod ui;
 pub(crate) mod router;
 pub(crate) mod title;
 
+// 原版最小的 5 个场景类（对象 24~32 字节，`sub_405C70` 的 case
+// 5/6/9/15/16）。它们的构造函数只做「装 vtable + 清指针」，行为全在
+// vtable 槽里，所以共用一份舞台 [`minimal`]：
+//
+// | 模块 | 类型号 | 对象大小 | 构造函数 | vtable |
+// |---|---:|---:|---|---|
+// | [`gameover`] | 17 | 24 B | `0x40E550` | `0x4D3CD4` |
+// | [`chaptertitle`] | 7 | 28 B | `0x40C1D0` | `0x4D391C` |
+// | [`menu`] | 16 | 28 B | `0x412740` | `0x4D3E84` |
+// | [`eyecatch`] | 6 | 32 B | `0x40DF40` | `0x4D3C34` |
+// | [`param`] | 10 | 32 B | `0x413510` | `0x4D3FD8` |
+//
+// 与 `title` / `router` 一样**不进 `cfg(feature = "debug-tools")`**：
+// 它们是游戏流程的一部分（游戏结束、章节过场、暂停菜单），不是调试旋钮。
+pub(crate) mod chaptertitle;
+pub(crate) mod eyecatch;
+pub(crate) mod gameover;
+pub(crate) mod menu;
+pub(crate) mod minimal;
+pub(crate) mod param;
+
 use crate::assets::LoadError;
 use crate::ui_layout::{self, DrawOrder, UiError, UiLoadReport};
 
