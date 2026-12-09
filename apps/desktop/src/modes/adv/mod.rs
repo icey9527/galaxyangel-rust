@@ -1146,6 +1146,25 @@ struct AdvScene {
     /// 当前是否处于 Backlog 回顾态（原版 `[adv+0x130] == 0x10`）。
     in_backlog: bool,
     font: Option<fmt_font::SystemFont>,
+    /// Backlog 里「大字」行用的字体（原版 `AdvScene+0x25D4` 那个 40 px HFONT）。
+    ///
+    /// # 为什么必须**另存一份**而不是放大 `font`
+    ///
+    /// 原版是两个独立的 `CreateFontA` 句柄，字高分别 20 / 40：
+    ///
+    /// ```text
+    /// 004227D3  MulDiv(72, 96, 15)  → 20 px  → [scene + 0x25D0]   小号
+    /// 004227DF  MulDiv(72, 96, 30)  → 40 px  → [scene + 0x25D4]   大号
+    /// ```
+    ///
+    /// `SystemFont` 是**按 cell_height 校准**的（`ascent - descent` 缩放，
+    /// 见 `fmt_font::SystemFont::load`），字形的 advance、基线位置、抗锯齿
+    /// 覆盖率全都不一样。拿 20 px 的字形乘 2 画出来既不是 40 px 的 hit 也不对
+    /// （位图会被硬拉伸，边缘锯齿翻倍）—— 所以必须真加载一份 40 px 的。
+    ///
+    /// `None` = 大号字体没加载出来（字体缺失）。此时大字行降级为小号画，
+    /// 不 panic、不空白 —— 与 [`Self::font`] 的降级策略一致。
+    font_big: Option<fmt_font::SystemFont>,
     driver: adv_driver::AdvDriver,
     /// 说话人编号 → 人名。`None` = 名表没读到，文字层退回 `#n` 占位。
     ///
@@ -1666,6 +1685,15 @@ impl AdvScene {
     ) -> Self {
         let runtime_config = RuntimeConfig::default();
         let typing = Typewriter::new(runtime_config.text_speed);
+        // 大号字体（原版 `[scene + 0x25D4]` 的 40 px HFONT，`0x004227DF`）。
+        //
+        // 从**同一个文件**再加载一份校准到 `BIG_CELL_HEIGHT` 的实例，
+        // 而不是给 `AdvScene::new` 加参数：这样既不用改 4 个调用点，
+        // 也不会让「字体没加载出来」这一个失败原因变成两处判断。
+        // `font` 为 `None` 时这里必然是 `None`，降级语义天然一致。
+        let font_big = font
+            .as_ref()
+            .and_then(|f| fmt_font::SystemFont::load(f.path(), fmt_font::BIG_CELL_HEIGHT).ok());
         let mut scene = Self {
             layout,
             game_mode,
@@ -1686,6 +1714,7 @@ impl AdvScene {
             mouse_pos: None,
             cursor_tex: std::collections::HashMap::new(),
             font,
+            font_big,
             driver,
             speakers,
             typing,
@@ -3484,13 +3513,28 @@ impl AdvScene {
         let canvas = if self.in_backlog {
             let mut backlog_state = state.clone();
             backlog_state.dialogue_kind = "0".to_string();
-            backlog_state.lines = self.backlog.visible_lines();
+            // 逐行档位与文本**同源取一次**：`visible_lines_styled` 和
+            // `visible_lines` 走同一段游标遍历，只是前者多带一个 `FontSize`。
+            // 分两次调会让「文本」和「档位」各走一遍游标，将来任何一处改动
+            // 都可能让两者错位（行错一格 = 整页字号全串行）。
+            let styled = self.backlog.visible_lines_styled();
+            let sizes: Vec<bool> = styled.iter().map(|(_, s)| s.bit()).collect();
+            backlog_state.lines = styled.into_iter().map(|(t, _)| t).collect();
             backlog_state.speaker = None;
             backlog_state.finished = false;
             let counts = adv_text::page_line_counts(&backlog_state);
             let mut backlog_typing = Typewriter::new(TypeSpeed::Fast);
             backlog_typing.start_page(&counts);
-            adv_text::render_adv_layer_typed(font, &backlog_state, &backlog_typing, None)
+            // 原版这里逐行 `SetFont` + `ResetText`（`0x00425FE3`-`0x0042602C`），
+            // 所以传 `sizes` 走逐行字体选择；对白页那条分支不接受逐行字号。
+            adv_text::render_adv_layer_typed_sized(
+                font,
+                self.font_big.as_ref(),
+                &backlog_state,
+                &backlog_typing,
+                None,
+                &sizes,
+            )
         } else {
             let mut c = adv_text::render_adv_layer_typed(
                 font,

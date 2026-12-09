@@ -195,6 +195,41 @@ pub fn body_lines(state: &AdvState) -> Vec<layout::Line> {
     lines
 }
 
+/// 把「**每个 `state.lines` 项**的字号」展开成「**每一折行**的字号」。
+///
+/// # 为什么必须做这一步（而不是直接按行号索引）
+///
+/// [`body_lines`] 会把 `state.lines` 里的每一项**再 wrap 一次**（一项可能
+/// 折成 2~3 行）。原版的行槽是**折行后**的粒度（17 个文本对象对应 17 个
+/// 折行槽），而 backlog 的「每槽 1 bit 大字」也是**按折行槽**记的
+/// （`0x426500` 的下标就是折行槽号 `edi`）。
+///
+/// 但调用方拿到的 `sizes` 是按 `state.lines` 的项给的（一行台词一项）。
+/// 若直接用行号索引 `sizes`，任何一次折行都会让后续所有行的档位**串行**。
+/// 这里按与 [`body_lines`] **完全相同的循环**展开，保证两者逐步对齐。
+///
+/// # 与 [`body_lines`] 的耦合
+///
+/// 两处必须用同一套 `take(line_cap)` / `append(wrap(..))` / `truncate(line_cap)`。
+/// 改一处不改另一处，就会让字号和文本错位 —— 这正是
+/// `page_line_counts` 与 `body_lines` 之间的同款约束。
+fn body_line_sizes(state: &AdvState, sizes: &[bool]) -> Vec<bool> {
+    let dl = crate::adv_driver::DialogueLayout::for_kind(&state.dialogue_kind);
+    let mut rows = Vec::new();
+    for (i, text) in state.lines.iter().take(dl.line_cap).enumerate() {
+        let big = sizes.get(i).copied().unwrap_or(false);
+        let wrapped = layout::wrap(text, layout::LINE_BYTES);
+        for _ in &wrapped {
+            rows.push(big);
+        }
+        if rows.len() >= dl.line_cap {
+            break;
+        }
+    }
+    rows.truncate(dl.line_cap);
+    rows
+}
+
 /// 当前对白**每行的可见字数**（转义已剔除），交给 [`Typewriter`] 用。
 ///
 /// 与 [`body_lines`] 走同一个 wrap，所以两边的行划分一定一致。
@@ -226,6 +261,65 @@ pub fn render_adv_layer_typed(
     typing: &Typewriter,
     speakers: Option<&crate::speakers::SpeakerNames>,
 ) -> Canvas {
+    // 正式对白页**没有**逐行字号：整页统一走小号。
+    //
+    // 这不是简化 —— 原版对白页的 17 个文本对象同样从不用大字 HFONT，
+    // 只有 backlog（历史回顾）那一路才按 `AdvScene+0xF048` 的每槽 1 bit
+    // 逐行选字体（`0x00425FEB`-`0x00426031`，见 [`render_adv_layer_typed_sized`]）。
+    // `\FontSize` 在 313 份剧本里出现 **0 次**，所以这条分支在实战里恒为小号。
+    render_adv_layer_typed_sized(font, None, state, typing, speakers, &[])
+}
+
+/// 带**逐行字号**的版本：backlog（历史回顾）用。
+///
+/// # 为什么必须有这个版本（而不是整页统一放大）
+///
+/// 原版 `0x425FA0` 的渲染循环**逐行**做「读位 → 选 HFONT → `SetFont` → `ResetText`」：
+///
+/// ```text
+/// 00425FEB  cmp      edi, 0x64                       ; 槽号 >= 100 ⇒ 回绕到 0
+/// 00425FF2  push     edi
+/// 00425FF3  mov      ecx, esi
+/// 00425FF5  call     0x426500                        ; 读第 edi 槽的属性位
+/// 00425FFA  mov      eax, dword ptr [esi + eax*4 + 0x25D0] ; [小号|大号] HFONT
+/// 00426001  mov      ecx, dword ptr [esi + 0x24]     ; CGMan*
+/// 00426005  call     dword ptr [0x4D307C]            ; CGMan::SetFont(hfont)
+/// 00426016  lea      edx, [esi + ecx*4 + 0x26BC]     ; 该槽文本（stride 0x204）
+/// 00426022  call     ebp                             ; [0x4D3078] = CGMan::ResetText
+/// 00426028  add      ebx, 4                          ; 下一个句柄（[esi+0x2668] 起）
+/// 0042602B  inc      edi                            ; 下一槽
+/// 00426031  jne      0x425FEB                        ; ↑ 循环体首
+/// ```
+///
+/// `SetFont`（`0x00426005`）在 `ResetText`（`0x00426022`）**之前**、
+/// 且两者都在循环体内 —— 所以同一屏里「小字行、大字行、小字行」
+/// 是原版支持的真实状态。整页统一（全小或全大）**不等价**。
+///
+/// 循环结束后 `0x00426043`-`0x0042605F` 把**剩余**行用 `0x4EBE0C`
+/// （空串）清掉，那一段**不**调 `SetFont` —— 清空不需要字体。
+///
+/// # 行距**不**随字号变（这是原版行为，不是遗漏）
+///
+/// 17 个文本对象的 y 在**创建时**就定死了（`y = 0x64 + i*0x18`，
+/// 即 100 + 24i），此后 `0x425FA0` 全程从不写坐标 —— 它只调
+/// `SetFont` 与 `ResetText`。所以原版就是把 40 px 的字形塞进 24 px 的
+/// 固定行槽里，相邻大字行会重叠。这里照抄，不"修正"。
+///
+/// # 参数
+///
+/// * `big` —— 大号字体（`BIG_CELL_HEIGHT`）。`None` 时所有行退回 `font`
+///   （等价于原版**没有**大号 HFONT 的降级，不会 panic）。
+/// * `sizes` —— 每行是否用大字，`true` = 大字。**下标是 `state.lines` 的项号
+///   （折行前），不是折行后的行号** —— [`body_line_sizes`] 负责把它展开到
+///   与 [`body_lines`] 相同的行划分上。短于 `state.lines` 时缺的按小字。
+pub fn render_adv_layer_typed_sized(
+    font: &SystemFont,
+    big: Option<&SystemFont>,
+    state: &AdvState,
+    typing: &Typewriter,
+    speakers: Option<&crate::speakers::SpeakerNames>,
+    sizes: &[bool],
+) -> Canvas {
     let mut canvas = Canvas::new(SCREEN_WIDTH, SCREEN_HEIGHT);
 
     if state.finished {
@@ -234,7 +328,8 @@ pub fn render_adv_layer_typed(
 
     let dl = crate::adv_driver::DialogueLayout::for_kind(&state.dialogue_kind);
     let lines = body_lines(state);
-    draw_body_lines_typed(&mut canvas, font, &lines, typing, dl);
+    let rows = body_line_sizes(state, sizes);
+    draw_body_lines_typed(&mut canvas, font, big, &lines, typing, dl, &rows);
 
     // 说话人名字：原版在 (172, 349)，不参与逐字。
     //
@@ -269,13 +364,21 @@ pub fn render_adv_layer_typed(
 fn draw_body_lines_typed(
     canvas: &mut Canvas,
     font: &SystemFont,
+    big: Option<&SystemFont>,
     lines: &[layout::Line],
     typing: &Typewriter,
     dl: crate::adv_driver::DialogueLayout,
+    sizes: &[bool],
 ) -> usize {
     let mut drawn = 0usize;
 
     for (row, line) in lines.iter().enumerate() {
+        // 逐行选字体 —— 对应 0x00425FF8 的 `[esi + eax*4 + 0x25D0]`。
+        // `big` 缺失（字体加载失败）时降级为小号，不 panic、不画空白。
+        let f = match (sizes.get(row).copied().unwrap_or(false), big) {
+            (true, Some(b)) => b,
+            _ => font,
+        };
         let y = dl.line_y(row) as i32;
         let mut x = dl.x as i32;
         let mut index = 0usize;
@@ -284,12 +387,12 @@ fn draw_body_lines_typed(
             for ch in run.text.chars() {
                 let alpha = typing.alpha(row, index);
                 if alpha > 0 {
-                    if let Some(bmp) = font.rasterize_supersampled(ch, SUPERSAMPLE) {
+                    if let Some(bmp) = f.rasterize_supersampled(ch, SUPERSAMPLE) {
                         draw_glyph_alpha(canvas, &bmp, x, y, color, alpha, DRAW_SCALE);
                         drawn += 1;
                     }
                 }
-                x += (font.advance(ch) * DRAW_SCALE).round() as i32;
+                x += (f.advance(ch) * DRAW_SCALE).round() as i32;
                 index += 1;
             }
         }
@@ -901,5 +1004,254 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 逐行字号（backlog 专用，`0x00425FE3`-`0x0042602C`）
+    // ------------------------------------------------------------------
+
+    /// 大号字体；系统字体缺失或加载失败时跳过（不制造假失败）。
+    fn font_big() -> Option<SystemFont> {
+        let path = fmt_font::font::find_heiti()?;
+        SystemFont::load(path, fmt_font::BIG_CELL_HEIGHT).ok()
+    }
+
+    /// 空 `sizes` 时，带逐行字号的路径必须与不带字号的路径**逐像素相同**。
+    ///
+    /// 这是「加这条分支没有偷偷改动对白页渲染」的最强保证：对白页走
+    /// [`render_adv_layer_typed`]（内部传 `sizes = &[]`），而这条测试直接
+    /// 传空切片，两条路必须落到同一批像素。
+    #[test]
+    fn empty_sizes_matches_unsized_render() {
+        let Some(font) = font() else { return };
+        let state = AdvState {
+            lines: vec!["普通一行台词".into(), "第二行".into()],
+            ..Default::default()
+        };
+        let mut tw = Typewriter::new(TypeSpeed::Normal);
+        tw.start_page(&page_line_counts(&state));
+        tw.skip_page();
+
+        let plain = render_adv_layer_typed(&font, &state, &tw, None);
+        let sized = render_adv_layer_typed_sized(&font, None, &state, &tw, None, &[]);
+        assert_eq!(plain.pixels, sized.pixels, "空 sizes 必须逐像素相同");
+    }
+
+    /// 全 `false` 的 `sizes` 也必须与不带字号时逐像素相同 —— 即使**传了大号字体**。
+    ///
+    /// 前者证明「默认值没变」，后者证明「有大号字体但该行不用时，不会误用」。
+    #[test]
+    fn all_small_sizes_ignore_big_font() {
+        let Some(font) = font() else { return };
+        let state = AdvState {
+            lines: vec!["小字行".into(), "也是小字".into()],
+            ..Default::default()
+        };
+        let mut tw = Typewriter::new(TypeSpeed::Normal);
+        tw.start_page(&page_line_counts(&state));
+        tw.skip_page();
+
+        let plain = render_adv_layer_typed(&font, &state, &tw, None);
+        let sized = render_adv_layer_typed_sized(&font, None, &state, &tw, None, &[false, false]);
+        assert_eq!(plain.pixels, sized.pixels, "全小字必须逐像素相同");
+
+        let Some(big) = font_big() else { return };
+        let with_big = render_adv_layer_typed_sized(
+            &font,
+            Some(&big),
+            &state,
+            &tw,
+            None,
+            &[false, false],
+        );
+        assert_eq!(
+            plain.pixels, with_big.pixels,
+            "传了大号字体但 sizes 全 false 时，不得用大号"
+        );
+    }
+
+    /// **核心断言**：同一页里「小字行 + 大字行」的行数墨迹必须**多于**两行全小字。
+    ///
+    /// # 为什么这样判据，而不是直接比像素
+    ///
+    /// 40 px 与 20 px 是同一套字形缩放两倍，像素级比对没有可预期的常量。
+    /// 但「大字行占的墨迹更多」是稳健的：覆盖率面积随字号平方增长，
+    /// 而两行文本相同、行槽位置相同（原版就不改行距），所以只差字号。
+    ///
+    /// 如果逐行字号**没接上**（比如实现退回整页统一），两种渲染会完全相同，
+    /// 这条就红。
+    #[test]
+    fn per_line_large_font_paints_more_ink_on_that_row() {
+        let Some(font) = font() else { return };
+        let Some(big) = font_big() else { return };
+
+        let state = AdvState {
+            lines: vec!["小字第一行".into(), "大字第二行".into()],
+            ..Default::default()
+        };
+        let mut tw = Typewriter::new(TypeSpeed::Normal);
+        tw.start_page(&page_line_counts(&state));
+        tw.skip_page();
+
+        let all_small =
+            render_adv_layer_typed_sized(&font, Some(&big), &state, &tw, None, &[false, false]);
+        let mixed =
+            render_adv_layer_typed_sized(&font, Some(&big), &state, &tw, None, &[false, true]);
+
+        // 只统计**第二行**的行槽（原版 `0x00422D81` 之后不再改 y，
+        // 所以大字行仍然画在 `dl.line_y(1)` 的位置上）。
+        let dl = crate::adv_driver::DialogueLayout::for_kind("1");
+        let y1 = dl.line_y(1);
+        let row_ink = |c: &Canvas| -> usize {
+            let mut n = 0;
+            for y in y1..(y1 + dl.line_height).min(SCREEN_HEIGHT) {
+                for x in 0..SCREEN_WIDTH {
+                    if c.get(x, y).is_some_and(|p| p[3] > 0) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        let small_row = row_ink(&all_small);
+        let big_row = row_ink(&mixed);
+        assert!(small_row > 0, "第二行小字应当有墨迹，实际 {small_row}");
+        assert!(
+            big_row > small_row,
+            "第二行改用大字后墨迹必须更多：大字 {big_row} 应 > 小字 {small_row}"
+        );
+
+        // 反向对照：第一行始终保持小字，两种渲染在该行槽内应当一致。
+        let y0 = dl.line_y(0);
+        let row0_ink = |c: &Canvas| -> usize {
+            let mut n = 0;
+            for y in y0..(y0 + dl.line_height).min(SCREEN_HEIGHT) {
+                for x in 0..SCREEN_WIDTH {
+                    if c.get(x, y).is_some_and(|p| p[3] > 0) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        assert_eq!(
+            row0_ink(&all_small),
+            row0_ink(&mixed),
+            "第一行档位没变，墨迹不应改变 —— 变了说明逐行选择串行了"
+        );
+    }
+
+    /// 大号字体缺失（`big = None`）时 `sizes` 里的 `true` 必须**降级为小号**，
+    /// 不能 panic、也不能画空白。
+    #[test]
+    fn missing_big_font_degrades_to_small_without_panic() {
+        let Some(font) = font() else { return };
+        let state = AdvState {
+            lines: vec!["降级测试行".into()],
+            ..Default::default()
+        };
+        let mut tw = Typewriter::new(TypeSpeed::Normal);
+        tw.start_page(&page_line_counts(&state));
+        tw.skip_page();
+
+        let plain = render_adv_layer_typed(&font, &state, &tw, None);
+        let degraded = render_adv_layer_typed_sized(&font, None, &state, &tw, None, &[true]);
+        assert_eq!(
+            plain.pixels, degraded.pixels,
+            "大号字体缺失时必须退回小号逐像素一致"
+        );
+        let painted = degraded.pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert!(painted > 50, "降级后仍然要画出字，实际 {painted}");
+    }
+
+    /// `sizes` 比行数短时，多出来的行按小字处理（不 panic、不越界）。
+    #[test]
+    fn short_sizes_treats_missing_rows_as_small() {
+        let Some(font) = font() else { return };
+        let Some(big) = font_big() else { return };
+        let state = AdvState {
+            lines: vec!["第一行".into(), "第二行".into()],
+            ..Default::default()
+        };
+        let mut tw = Typewriter::new(TypeSpeed::Normal);
+        tw.start_page(&page_line_counts(&state));
+        tw.skip_page();
+
+        let short = render_adv_layer_typed_sized(&font, Some(&big), &state, &tw, None, &[true]);
+        let all_small =
+            render_adv_layer_typed_sized(&font, Some(&big), &state, &tw, None, &[false, false]);
+
+        // 第一行是大字，所以整页墨迹必须多于全小字
+        let ink = |c: &Canvas| c.pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert!(
+            ink(&short) > ink(&all_small),
+            "第一行所谓大字应当生效：{} 应 > {}",
+            ink(&short),
+            ink(&all_small)
+        );
+    }
+
+    /// **关键不变量**：一项歌词折成多行时，档位必须跟着**该项**走，不得串行。
+    ///
+    /// # 这条测试挡的是什么
+    ///
+    /// [`body_lines`] 会把每个 `state.lines[i]` 再 wrap。如果
+    /// [`body_line_sizes`] 偷懒直接按折行后的行号去索引 `sizes`，
+    /// 那么「第 0 项折成 2 行」之后，第 1 项就会拿到 `sizes[1]`
+    /// 而它本该拿 `sizes[1]`…… 看起来对 —— 但只要有一项折行，
+    /// 后面的**全部**错一位。这条用「一项折成多行 + 最后一项是大字」
+    /// 把这个错误逼出来：正确实现下大字只落在**最后那个折行槽**。
+    #[test]
+    fn wrapped_item_keeps_its_own_size() {
+        let Some(font) = font() else { return };
+        let Some(big) = font_big() else { return };
+
+        // 23 个「あ」在 46 字节规则下正好折成 2 行（每字 2 字节）。
+        // 于是 state.lines 有 2 项 → 折行后有 3 行。
+        let long = "あ".repeat(23);
+        let state = AdvState {
+            lines: vec![long, "小字末行".into()],
+            dialogue_kind: "0".to_string(),
+            ..Default::default()
+        };
+        let lines = body_lines(&state);
+        assert!(lines.len() >= 3, "前置条件：第一项应当折成多行，实得 {}", lines.len());
+
+        // 展开结果必须与 fold 出来的行数一一对应，且**最后一项**的档位
+        // 只落在它自己那几行上。
+        let rows = body_line_sizes(&state, &[false, true]);
+        assert_eq!(rows.len(), lines.len(), "展开后的档位数必须等于折行数");
+        let n_first = lines.len() - 1; // 假设末项折成 1 行
+        for (i, big_here) in rows.iter().enumerate() {
+            if i + 1 == rows.len() {
+                assert!(*big_here, "末行（第二项）应当是大字");
+            } else {
+                assert!(
+                    !*big_here,
+                    "第 {i} 行属于第一项（小字），不得被末项的大字串到"
+                );
+            }
+        }
+        let _ = n_first;
+        let _ = (&font, &big);
+    }
+
+    /// `body_line_sizes` 在 `sizes` 为空时必须全 `false`，且长度与 [`body_lines`] 相同。
+    #[test]
+    fn body_line_sizes_matches_body_lines_length() {
+        let state = AdvState {
+            lines: vec![
+                "短行".into(),
+                "あ".repeat(23),
+                "第三个".into(),
+                "第四".into(),
+            ],
+            dialogue_kind: "0".to_string(),
+            ..Default::default()
+        };
+        let n = body_lines(&state).len();
+        let empty = body_line_sizes(&state, &[]);
+        assert_eq!(empty.len(), n, "空 sizes 展开后仍须与折行数一致");
+        assert!(empty.iter().all(|b| !*b), "空 sizes 必须全小字");
     }
 }

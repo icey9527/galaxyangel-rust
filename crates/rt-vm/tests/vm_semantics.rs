@@ -1752,3 +1752,233 @@ fn se_gate_arg2_defaults_to_1_and_parses_0() {
         }
     );
 }
+
+
+// ----------------------------------------------------------------------
+// 跨文件 call / return（`<XXXX->IDSyyyy`）
+// ----------------------------------------------------------------------
+
+/// 跨文件 `<` 调用之后，被调场景的 `}/` 必须**弹回原文件的 call 之后**。
+///
+/// # 原版依据（帧结构 + 装载器都不碰栈）
+///
+/// `sub_41F1D0`（`0x41F1D0`，`<` 的 handler）在换 buffer **之前**压帧：
+///
+/// ```asm
+/// 0041F1xx  strcpy(帧+0, this+1500)      ; 返回文件名
+/// 0041F1xx  mov [帧+264], [this+1768]    ; 返回偏移
+/// 0041F1xx  mov [帧+268], [this+1764]    ; 旧 buffer 基址
+/// 0041F1xx  mov [帧+536], [this+1772]    ; 旧 buffer 末尾
+/// 0041F1xx  ++[this+0xB00]               ; 深度 +1
+/// 0041F1xx  call sub_41F0A0              ; ← 尾调 `>` 的装载
+/// ```
+///
+/// 装载器 `sub_42B3A0`（`0x42B3A0`）只按名字查缓存 / `LoadToCMem` 追加记录，
+/// **完全不碰** `+0xB00` 与帧数组 ⇒ 换完 buffer 帧仍然有效。
+///
+/// ⇒ 「换 buffer 会丢返回点」是实现 bug，不是引擎限制。
+///
+/// # 反向锚（这条测试会因哪些错误实现而失败）
+///
+/// * 跨文件 call 不压帧 ⇒ `lib` 的 `}/` 弹空栈 ⇒ 落到「同文件下一场景」，
+///   `AFTER_CALL` 永远不出现；
+/// * `start()` 清调用栈 ⇒ 同上（这正是修复前的实际症状）；
+/// * `}/` 在栈非空时**不**弹帧 ⇒ 停在 `LIB` 里出不来。
+#[test]
+fn cross_file_call_returns_to_the_caller() {
+    // A 调用 B 的 IDS0100，返回后必须接着播 AFTER_CALL
+    const A: &str = "IDS0001:{\r\n\
+                     @1(\r\nBEFORE_CALL\r\n@@)\r\n\
+                     <0100->IDS0100\r\n\
+                     @1(\r\nAFTER_CALL\r\n@@)\r\n\
+                     }/\r\n";
+    // B 的 IDS0100 以 `}/` 结束（= 场景结束 = 返回），后面**还有**一个场景，
+    // 用来证明「弹回调用者」而不是「落到同文件下一个场景」。
+    const B: &str = "IDS0100:{\r\n\
+                     @1(\r\nINSIDE_LIB\r\n@@)\r\n\
+                     }/\r\n\
+                     IDS0101:{\r\n\
+                     @1(\r\nNEXT_SCENE_NOT_CALLER\r\n@@)\r\n\
+                     }/\r\n";
+
+    let mut vm = Vm::new(scn_parser::parse(A).unwrap());
+    vm.add_script("0100", scn_parser::parse(B).unwrap());
+    vm.start("IDS0001").unwrap();
+
+    let acts = run_all(&mut vm);
+    let texts: Vec<String> = dialogues(&acts).into_iter().flatten().collect();
+    assert_eq!(
+        texts,
+        vec![
+            "BEFORE_CALL".to_string(),
+            "INSIDE_LIB".to_string(),
+            "AFTER_CALL".to_string(),
+        ],
+        "跨文件调用必须返回调用点，而不是落穿到被调脚本的下一个场景"
+    );
+    assert_eq!(
+        vm.call_depth(),
+        0,
+        "返回之后调用栈必须清空（否则后续 `}}/` 会弹到错的地方）"
+    );
+    assert!(
+        !texts.contains(&"NEXT_SCENE_NOT_CALLER".to_string()),
+        "不许把被调脚本的下一个场景当成返回点"
+    );
+}
+
+/// 跨文件调用在**没装载目标脚本**时，压的帧必须留住：
+/// 上层装好脚本继续跑之后，仍然要能返回调用点。
+///
+/// 引擎里「压帧」与「换 buffer」是两件事（`0x41F1D0` 先压帧再调
+/// `sub_41F0A0`），所以「先交出控制权、稍后装载」这个分解是合法的。
+#[test]
+fn cross_file_call_keeps_frame_across_deferred_load() {
+    const A: &str = "IDS0001:{\r\n\
+                     @1(\r\nBEFORE_CALL\r\n@@)\r\n\
+                     <0100->IDS0100\r\n\
+                     @1(\r\nAFTER_CALL\r\n@@)\r\n\
+                     }/\r\n";
+    const B: &str = "IDS0100:{\r\n\
+                     @1(\r\nINSIDE_LIB\r\n@@)\r\n\
+                     }/\r\n";
+
+    let mut vm = Vm::new(scn_parser::parse(A).unwrap());
+    vm.start("IDS0001").unwrap();
+    assert!(matches!(vm.step().unwrap(), Action::Dialogue { .. }));
+    match vm.step().unwrap() {
+        Action::SceneChange { file, target } => {
+            assert_eq!(file.as_deref(), Some("0100"));
+            assert_eq!(target, "IDS0100");
+        }
+        other => panic!("应当是 SceneChange，实际 {other:?}"),
+    }
+    // 交出控制权的那一刻，返回帧**已经**压好了（原版就是这个顺序）
+    assert_eq!(
+        vm.call_depth(),
+        1,
+        "跨文件 call 在交出控制权之前就应压好返回帧（`0x41F1D0` 先压帧再换 buffer）"
+    );
+
+    // 上层装载目标脚本，用 `start_continuing` 接着跑（保留帧）
+    vm.add_script("0100", scn_parser::parse(B).unwrap());
+    vm.start_continuing("IDS0100").unwrap();
+    assert_eq!(vm.call_depth(), 1, "`start_continuing` 不许清掉返回帧");
+
+    let acts = run_all(&mut vm);
+    let texts: Vec<String> = dialogues(&acts).into_iter().flatten().collect();
+    assert_eq!(
+        texts,
+        vec![
+            "INSIDE_LIB".to_string(),
+            "AFTER_CALL".to_string()
+        ],
+        "被调脚本结束之后必须弹回调用点"
+    );
+    assert_eq!(vm.call_depth(), 0);
+}
+
+/// `start()`（新上下文）必须清调用栈，`start_continuing()`（换 buffer）必须不清。
+///
+/// 这两处的机器码依据不同，不能混：
+///
+/// * 构造器 `0x41BF8E`：`mov [esi+0xB00], edx`（edx = 0）—— **清零**；
+/// * `\exit` `0x4204BD`：`mov [ebp+0xB00], edi`（edi = 0）—— **清零**；
+/// * 换 buffer `sub_42B3A0`：函数体内没有 `+0xB00` 访问 —— **不清**。
+#[test]
+fn start_clears_stack_but_start_continuing_keeps_it() {
+    const A: &str = "IDS0001:{\r\n\
+                     <L0001\r\n\
+                     /\r\n\
+                     :L0001\r\n\
+                     @1(\r\nIN\r\n@@)\r\n\
+                     /\r\n\
+                     }/\r\n";
+
+    // `start` = 新上下文 ⇒ 清栈
+    let mut vm = Vm::new(scn_parser::parse(A).unwrap());
+    vm.start("IDS0001").unwrap();
+    assert_eq!(vm.call_depth(), 0, "刚 start 完，栈必须是空的");
+
+    // 压一帧，再用 `start` 重来 ⇒ 应被清掉
+    let mut vm2 = Vm::new(scn_parser::parse(A).unwrap());
+    vm2.start("IDS0001").unwrap();
+    vm2.step().unwrap(); // 走完 `<L0001`，已压帧
+    assert_eq!(vm2.call_depth(), 1);
+    vm2.start("IDS0001").unwrap();
+    assert_eq!(
+        vm2.call_depth(),
+        0,
+        "`start` 代表新上下文（构造器 `0x41BF8E` / `\\exit` `0x4204BD`），必须清栈"
+    );
+
+    // 同样的情形用 `start_continuing` ⇒ 保留
+    let mut vm3 = Vm::new(scn_parser::parse(A).unwrap());
+    vm3.start("IDS0001").unwrap();
+    vm3.step().unwrap();
+    assert_eq!(vm3.call_depth(), 1);
+    vm3.start_continuing("IDS0001").unwrap();
+    assert_eq!(
+        vm3.call_depth(),
+        1,
+        "`start_continuing` 代表换 buffer（`sub_42B3A0` 不碰 `+0xB00`），必须保留帧"
+    );
+}
+
+/// `\exit` 必须**释放调用帧栈**（原版 `0x4204AF` / `0x4204B7` / `0x4204BD`）。
+///
+/// # 这条在防什么
+///
+/// 修复前，`<9999->IDS2100` 这类跨文件调用落到 `\exit` 之后，
+/// 那个「陈旧的返回帧」还活着，被后续 `}/` 弹出来就能把控制流
+/// 搬回**已经离开的**脚本。原版 `sub_420460` 在快照之后立刻
+/// `free(帧数组)` + 深度清零，就是为了堵这条路。
+///
+/// 所以 `\exit` 之后即使再写 `}/`，也只能「落到下一个 ID 行」或
+/// 「整份脚本结束」，**绝不能**返回调用点。
+#[test]
+fn exit_releases_the_call_stack() {
+    // A 调用 B；B 里 `\exit(2)` 之后是 `}/`。
+    // 若 `\exit` 没清栈，那个 `}/` 会弹回 A 的 AFTER_CALL。
+    const A: &str = "IDS0001:{\r\n\
+                     <0100->IDS0100\r\n\
+                     @1(\r\nAFTER_CALL_MUST_NOT_APPEAR\r\n@@)\r\n\
+                     }/\r\n";
+    const B: &str = "IDS0100:{\r\n\
+                     @1(\r\nINSIDE_LIB\r\n@@)\r\n\
+                     \\Exit(2)\r\n\
+                     }/\r\n";
+
+    let mut vm = Vm::new(scn_parser::parse(A).unwrap());
+    vm.add_script("0100", scn_parser::parse(B).unwrap());
+    vm.start("IDS0001").unwrap();
+    // 目标脚本已装载 ⇒ `<` 走 `Resolution::Local`，压帧后直接进去。
+    let first = vm.step().unwrap();
+    assert!(
+        matches!(first, Action::Dialogue { .. }),
+        "第一条指令 `<0100->IDS0100` 执行后应当直接进被调场景，got {first:?}"
+    );
+    assert_eq!(vm.call_depth(), 1, "`<0100->IDS0100` 应压一帧");
+
+    let mut acts = run_all(&mut vm);
+    acts.insert(0, first);
+    let texts: Vec<String> = dialogues(&acts).into_iter().flatten().collect();
+    assert!(
+        texts.contains(&"INSIDE_LIB".to_string()),
+        "被调场景应当执行，实际 {texts:?}"
+    );
+    assert!(
+        !texts.contains(&"AFTER_CALL_MUST_NOT_APPEAR".to_string()),
+        "`\\exit` 之后不许弹回调用点（原版 `0x4204BD` 已把深度清零），实际 {texts:?}"
+    );
+    assert_eq!(
+        vm.call_depth(),
+        0,
+        "`\\exit` 执行完，调用栈必须已被释放"
+    );
+    // `\Exit` 动作确实产出了（不是被静默吞掉）
+    assert!(
+        acts.iter().any(|a| matches!(a, Action::Exit { n: 2 })),
+        "应当产出 `Action::Exit {{ n: 2 }}`，实际 {acts:?}"
+    );
+}

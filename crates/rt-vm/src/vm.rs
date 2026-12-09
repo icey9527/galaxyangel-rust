@@ -349,6 +349,47 @@ impl Vm {
         self.start(&first.qualified())
     }
 
+    /// 装载完**另一份脚本**之后接着跑：同 [`Vm::start`]，但**不清调用栈**。
+    ///
+    /// # 为什么需要单开一个方法（而不是直接改 `start`）
+    ///
+    /// 原版换 buffer 的两条路都**不碰**调用深度 `this+0xB00`：
+    ///
+    /// | 路径 | 函数 | 是否改深度 |
+    /// |---|---|---|
+    /// | `>XXXX->IDSyyyy`（goto） | `sub_41F0A0` `0x41F0A0` | **不改**（该函数体内没有 `+0xB00` 访问） |
+    /// | `<XXXX->IDSyyyy`（call） | `sub_41F1D0` `0x41F1D0` → 尾调 `sub_41F0A0` | 先 `++[+0xB00]` 再换 buffer |
+    /// | 换 buffer 本体 | `sub_42B3A0` `0x42B3A0` | **不改**（只按名字查缓存 / `LoadToCMem` 追加一条 276 字节记录） |
+    ///
+    /// 帧里存的就是「返回文件名（+0）+ 返回偏移（+264）+ 旧 buffer 基址（+268）
+    /// + 旧 buffer 末尾（+536）」—— 正因为装载器**不释放旧 buffer**，
+    /// 返回时才能把三者一起还原。所以跨文件调用返回是**引擎支持的正常路径**。
+    ///
+    /// 而 [`Vm::start`] 的「清空调用栈」对应的是**新建上下文**：
+    /// 构造器 `0x41BF8E`（`mov [esi+0xB00], edx`，edx=0）与
+    /// `\exit` 的 `0x4204BD`。**换 buffer 不属于这一类**。
+    ///
+    /// # 与 [`Vm::start`] 的唯一差别
+    ///
+    /// 保留 `call_stack`（其余 `current`/`pc`/`pending_inline`/`speaker`/
+    /// `exit_latched`/`state` 的处理完全相同）。`speaker` 也不该被清：
+    /// 原版 `\Speaker` 存在 ADV 对象上，换 buffer 不重置它。
+    pub fn start_continuing(&mut self, scene_id: &str) -> Result<()> {
+        let key = self
+            .resolve_scene(scene_id)
+            .ok_or_else(|| VmError::SceneNotFound {
+                id: scene_id.to_string(),
+                available: self.nearby_scene_ids(scene_id),
+            })?;
+        self.current = Some(key);
+        self.pc = 0;
+        // ★ 这里**不** `call_stack.clear()`：跨文件 call 压的帧必须活着，
+        // 被调场景的 `}/` 才能弹回原文件的「call 的下一条」。
+        self.pending_inline.clear();
+        self.state = RunState::Running;
+        Ok(())
+    }
+
     /// 当前场景主键。
     pub fn current_scene_key(&self) -> Option<&SceneKey> {
         self.current.as_ref()
@@ -648,9 +689,54 @@ impl Vm {
                             self.pc = pc;
                         }
                         Resolution::OtherFile { file, scene } => {
-                            // 跨文件 call：引擎会压帧 + 换 buffer，返回时 buffer 也能还原。
-                            // 只装了一份脚本时没法返回 ⇒ 交出控制权，并**保留调用栈**，
-                            // 让上层装载新脚本后能接着跑。
+                            // 跨文件 call：引擎**先压帧、再换 buffer**。
+                            //
+                            // `sub_41F1D0`（`0x41F1D0`，`<` 的 handler）整条函数
+                            // 就在干这件事，末尾 `call 0x41F0A0` 尾调 `>` 的装载：
+                            //
+                            // ```asm
+                            // 0041F268  lea  edi, [ebx+0x5DC]        ; 当前文件名（this+1500）
+                            // 0041F280  rep movsd / 0041F287 rep movsb
+                            //                                  ; → 拷进帧 +0（53 dword + tail）
+                            // 0041F289  mov  ecx, [ebx+0x6E8]
+                            // 0041F28F  mov  [edx+0x108], ecx        ; 帧 +264 = 返回偏移
+                            // 0041F295  mov  eax, [ebx+0x6E4]
+                            // 0041F29B  mov  [edx+0x10C], eax        ; 帧 +268 = buffer 基址
+                            // 0041F2A1  mov  ecx, [ebx+0x6EC]
+                            // 0041F2A7  mov  [edx+0x218], ecx        ; 帧 +536 = buffer 末尾
+                            // 0041F2AD  mov  eax, [ebx+0xB00]        ; 旧深度
+                            // 0041F2B3  inc  eax
+                            // 0041F2B6  mov  [ebx+0xB00], eax        ; ★ 深度 +1
+                            // 0041F2BC  call 0x41F0A0                ; ★ 再走 `>` 的装载
+                            // ```
+                            //
+                            // 而装载器 `sub_42B3A0`（`0x42B3A0`）**完全不碰调用栈**
+                            // —— 它只按名字找已缓存的 buffer，找不到就 `LoadToCMem`
+                            // 追加一条 276 字节记录。所以换 buffer 之后，
+                            // 帧里的「返回文件 + 返回偏移」仍然有效，`}/` 一弹就回去。
+                            //
+                            // ⚠ **旧实现这里没压帧**（只在注释里写了「保留调用栈」），
+                            // 于是 `<9999->IDS2100` 之后 9999 的 `}/` 弹空栈 →
+                            // 掉进「同文件下一个场景」→ 一路落穿到别人的 `\exit`
+                            // → 把陈旧状态带回来。实测 `0110.scn` 的
+                            // `L1030: <9999->IDS2100` 就是这么丢掉返回点的。
+                            //
+                            // 只装了一份脚本时当然没法真跳过去 ⇒ 交出控制权；
+                            // 帧已经压好，上层装载后用 [`Vm::start_continuing`]
+                            // 接着跑即可。
+                            if self.call_stack.len() >= self.limits.max_call_depth {
+                                return Err(VmError::CallDepthExceeded {
+                                    limit: self.limits.max_call_depth,
+                                    scene: self
+                                        .current
+                                        .as_ref()
+                                        .map_or_else(String::new, SceneKey::qualified),
+                                });
+                            }
+                            self.call_stack.push(Frame {
+                                scene: self.current.clone().unwrap_or(start_key.clone()),
+                                pc: self.pc + 1,
+                            });
                             self.state = RunState::AwaitingLoad;
                             self.stats.scene_changes += 1;
                             return Ok(Action::SceneChange {
@@ -1222,6 +1308,25 @@ impl Vm {
                 let n = exit_arg_u8(args);
                 // 原版 `sub_420460` 无条件置本场景已 Exit 闩锁 `this+946 = 1`。
                 self.exit_latched = true;
+                // ★ 原版 `sub_420460` 同时**释放整个调用帧栈**并把深度清零：
+                //
+                // ```asm
+                // 0042049F  mov  eax, [ebp+0xAFC]      ; 帧数组基址
+                // 004204AA  cmp  eax, edi / je 0x4204C3 ; edi == 0
+                // 004204AF  push eax / call 0x403300   ; ← free(帧数组)
+                // 004204B7  mov  [ebp+0xAFC], edi      ; 帧数组指针 = NULL
+                // 004204BD  mov  [ebp+0xB00], edi      ; ★ 深度 = 0
+                // ```
+                //
+                // 也就是说 `\exit` 之后**不再有调用者**：脚本后续就算再写一个
+                // `}/`，原版也只会走 `sub_41EF20`（落到下一个 `ID` 行），
+                // 而**不会**弹回外层调用点。
+                //
+                // ⚠ 不在这里清栈的后果：`<9999->IDS2100` 之类的跨文件调用
+                // 一旦落到 `\exit`，那个「陈旧帧」会被后续 `}/` 弹出来，
+                // 把控制流带回**已经离开的**脚本 —— 正是任务书里说的
+                // 「把陈旧 frame 弹回 0110」。
+                self.call_stack.clear();
                 // `docs/30` §2.4 / §7：仅 `n == 4` 时读取 `w004` / `w005` 写结局旗标。
                 if n == 4 {
                     match self.var("w004") {

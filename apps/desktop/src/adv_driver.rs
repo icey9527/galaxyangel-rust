@@ -657,7 +657,28 @@ pub struct AdvDriver {
     /// 状态 14 门控：当前正停在选择支等待 `choose()` 提交，期间 `advance()` 幂等返回 `Choices`。
     awaiting_choice: bool,
     /// `\Exit(5)` 延迟章节跳转标志：不打断当前块内后续指令，待 `Action::Finished` 时再跳往 `w101`。
+    ///
+    /// ⚠ 这是**瞬时的**（`Action::Finished` 一进来就 `take` 掉），
+    /// 所以它不能用来回答「刚才那个 `\Exit` 到底算不算换章节」——
+    /// 要看 [`Self::last_chapter_jump_n`]。
     pending_chapter_jump: bool,
+    /// 最近一次**被判定为「要换章节」**的 `\Exit(n)` 的 `n`（诊断用，粘性）。
+    ///
+    /// # 为什么需要它（与 `pending_chapter_jump` 的区别）
+    ///
+    /// `pending_chapter_jump` 是**行动指令**：置起来 → `Action::Finished` 时
+    /// 兑现 → 立刻清零。同一次 `advance()` 里就完成了「置位 → 消费」，
+    /// 外部看不到。
+    ///
+    /// 而「判据 [`exit_requests_next_chapter`] 有没有写对」这件事，
+    /// 只能靠**观测**来钉。两者混用一个字段的后果是：判据写错（只认 `n == 5`）
+    /// 和判据对但表查不到，对外表现完全一样（都以 `End` 收尾）——
+    /// 变异测试实测过，只看外部行为的测试**仍然绿**。
+    ///
+    /// 所以另存一个**粘性**字段：`\Exit(n)` 判据为真时写 `Some(n)`，
+    /// 判据为假时**不动**（保留上一次，便于回溯「最近一次换章是哪来的」）。
+    /// 只读访问器是 [`AdvDriver::last_chapter_jump_n`]。
+    last_chapter_jump_n: Option<u8>,
     /// 剧本表 `id.tbl`（`IDSxxxx` → `.scn` 文件名）。
     ///
     /// `None` = 表没读到（容器缺 `id.tbl`、或名字表不在）。这时跨文件跳转
@@ -764,6 +785,7 @@ impl AdvDriver {
             pending_font_color: None,
             awaiting_choice: false,
             pending_chapter_jump: false,
+            last_chapter_jump_n: None,
             scenario,
             assets,
             script_name: String::new(),
@@ -1237,27 +1259,66 @@ impl AdvDriver {
                     //
                     // `w101` 是**脚本自己写进去的**下一场景号，不是我们猜的。
                     //
-                    // # `n` 的实际语义与移植折中（`docs/30-Exit参数.md` §0-§4）
+                    // # `n` 的实际语义与移植折中（`docs/78-exit参数语义.md`）
                     //
-                    // **`n` 不是 director 类型号**；`sub_420460` 内部分支仅检查
-                    // `n == 4`（写 `ending_flags_3c` / `ending_flags_38`），
-                    // `n ∈ {1, 2, 5}` 在 `sub_420460` 中无分支，差异在脚本预先写入的
-                    // `w010` / `w101` / `w098` / `w102`：
+                    // **`n` 不是「下一场景号」，也不是 `sub_420460` 里的分支条件**；
+                    // `sub_420460` 内部分支仅检查 `n == 4`（写 `ending_flags_3c`
+                    // / `ending_flags_38`）。`n` 真正的作用在下一层
+                    // `AdvScene::Update` 的 case 15（`0x42363F`）：
                     //
-                    // | n | `sub_420460` 行为 | 脚本侧常见上下文 | 本移植折中 |
+                    // ```asm
+                    // 0042364C  mov  eax, [ebp+0x214]        ; eax = n
+                    // 00423652  dec  eax ; cmp eax, 4 ; ja default
+                    // 00423658  jmp  dword ptr [eax*4+0x4237A0]  ; ★ n ∈ 1..5 分派
+                    // ```
+                    //
+                    // 跳表 `0x4237A0` 实测（直接读 PE 文件 `0x237A0` 处 5 个 dword）：
+                    //
+                    // | n | 表项 | 落到 | `ecx`（director type） | `eax`（payload） |
+                    // |---|---|---|---|---|
+                    // | 1 | `0x42365F` | `mov ecx,5` | 5 | 0 |
+                    // | 2 | `0x423666` | `mov ecx,2` + `mov ax,[ebp+0x25A4]` | 2 | 16 位字段 |
+                    // | 3 | `0x42368D` | `mov ecx,1`（= `ja` 的默认分支） | 1 | 0 |
+                    // | 4 | `0x423686` | `mov ecx,8` | 8 | 0 |
+                    // | 5 | `0x423676` | `mov ecx,6` + `mov ax,[ebp+0x25A4]` | 6 | 16 位字段 |
+                    //
+                    // 结论：**`n` 只决定「换哪个 director（界面类型）」，不决定
+                    // 下一份脚本**。下一份脚本是 `w101`，走的是另一条链：
+                    // `sub_42B730`（`0x42B7DC` 判请求 payload 为 0）→
+                    // `sub_41C250`（`0x41C2C8` 把 `w101` 存进 `this+0x5D8`；
+                    // `0x41C34F`/`0x41C35A` 组 `ID_%04d`）→ `id.tbl` 的 `FILENAME`。
+                    //
+                    // 我们没有 director 框架 ⇒ 唯一可观察的差别就只剩
+                    // 「换到 `w101` 指向的下一份脚本」。
+                    //
+                    // # 为什么只让 n ∈ {2,5} 触发（数据说了算）
+                    //
+                    // 全库 107 处 `\exit` 的前置变量统计：
+                    //
+                    // | n | 次数 | 同块内写过 `w101` | 是否本文件最后一个场景 |
                     // |---|---|---|---|
-                    // | 1 | 仅快照 + 闩锁 | `w004=2`、`\TimeSet`、`w010` | 暂不切（继续跑完） |
-                    // | 2 | 仅快照 + 闩锁 | `<9998->IDS31xx`、`w101` | 暂不切（继续跑完） |
-                    // | 4 | 写 `+0x3C`/`+0x38` 结局旗标 | `w004` / `w005` | VM 已记录旗标；回标题由上层处理 |
-                    // | 5 | 仅快照 + 闩锁 | `w102`/`w098`/`w004`/`w101` | ✅ 切到 `w101`（防章末卡死） |
+                    // | 1 | 26 | **0 / 26** | 26 / 26 |
+                    // | 2 | 25 | **25 / 25** | 21 / 25 |
+                    // | 3 | 0 | — | — |
+                    // | 4 | 2 | **0 / 2** | 2 / 2 |
+                    // | 5 | 54 | **54 / 54** | 43 / 54 |
                     //
-                    // ⚠ **已知偏离（`this+946` 闩锁）**：原版 `sub_420460` 无条件置
-                    // `this+946 = 1`，`sub_421FE0` 见此闩锁会抑制后续常规对白推进；
-                    // 本移植目前仍允许 `advance()` 继续推进后续对白（由
-                    // `exit_does_not_swallow_the_dialogue_after_it` /
-                    // `exit_5_does_not_swallow_the_ending_scene` 钉住）。
-                    if n == 5 {
+                    // 而 79 个 `w101` 值**全部**能在 `id.tbl` 的 800 个键里查到
+                    // （`by_number` → `ID_%04d`），跳转目标完全确定。
+                    //
+                    // - `n ∈ {2,5}`：脚本明确给了下一份脚本 ⇒ 跳（修 25 条断链）；
+                    // - `n == 1`：26/26 从未写 `w101`，此时 `w101` 是**上一章的
+                    //   残值**（或 0）。拿它跳转等于把玩家丢到不相干的剧本，
+                    //   比不跳更糟 ⇒ 保持「继续跑到本文件自然结束」。
+                    //   `n` 对应 director type 5（地图/日程界面），我们没实现。
+                    // - `n == 4`：`sub_420460` 里唯一有分支的取值，写结局旗标，
+                    //   属「播完影片回标题」；两条数据的后文一条是
+                    //   `>0000->IDS0001`（回新游戏）、一条直接 `}/`。
+                    //   跳 `w101` 会把结局截断 ⇒ 保持原样。
+                    if exit_requests_next_chapter(n) {
                         self.pending_chapter_jump = true;
+                        // 粘性记录（诊断/测试用，见字段文档）
+                        self.last_chapter_jump_n = Some(n);
                     }
                     // 不 return：继续取指，脚本照常往下走。
                 }
@@ -1614,7 +1675,12 @@ impl AdvDriver {
                 // 详见 [`crate::modes::adv::scenario`] 的模块文档。
                 Action::SceneChange { file, target } => {
                     let file = file.unwrap_or_default();
-                    self.jump_to_script(&file, &target);
+                    // ★ 这是 `>` / `<` 的跨文件场景切换，**不是**新上下文：
+                    // 原版 `sub_42B3A0` 换 buffer 时不动调用深度 `this+0xB00`，
+                    // 所以 `<9999->IDS2100` 压的返回帧要继续活着
+                    // （被调场景 `}/` 才能弹回本次 call 的下一条）。
+                    // 用 `start` 会清栈 ⇒ 返回点丢失、落穿后续场景。
+                    self.jump_to_script_continuing(&file, &target);
                 }
             }
             // 阻塞性效果（`\gFade`）在这一步就把控制权交出去。
@@ -1656,6 +1722,29 @@ impl AdvDriver {
     /// 看起来像「剧情正常结束」。所以失败时把脚本**追加**进去（`add_script`
     /// 不破坏已有场景），让后续还能继续查，而不是假装结束了。
     fn jump_to_script(&mut self, file: &str, target: &str) {
+        self.jump_to_script_impl(file, target, false);
+    }
+
+    /// 同 [`Self::jump_to_script`]，但**保留调用栈**（跨文件 `>`/`<` 的场景切换）。
+    ///
+    /// # 为什么要分两种（机器码依据）
+    ///
+    /// 原版换 buffer（`sub_42B3A0` `0x42B3A0`）**从不**碰调用深度
+    /// `this+0xB00`，所以 `<9999->IDS2100` 压的那一帧在换完文件之后仍然有效，
+    /// 被调场景的 `}/` 会把它弹回 `0110.scn` 的「call 的下一条」。
+    ///
+    /// 而真正会清零深度的是另外两处：
+    ///
+    /// - `\exit`：`sub_420460` 的 `0x4204AF`（`free` 帧数组）+
+    ///   `0x4204B7`（指针置 0）+ `0x4204BD`（`mov [ebp+0xB00], 0`）；
+    /// - 构造器：`0x41BF8E`。
+    ///
+    /// ⇒ **场景切换保留帧，章节跳转清空帧**。
+    fn jump_to_script_continuing(&mut self, file: &str, target: &str) {
+        self.jump_to_script_impl(file, target, true);
+    }
+
+    fn jump_to_script_impl(&mut self, file: &str, target: &str, continuing: bool) {
         // ① 决定文件名：`id.tbl` 优先
         //
         // `resolve_filename` 负责把 `01X0.scn` 这种**通配符**形态换成真实文件名
@@ -1716,7 +1805,14 @@ impl AdvDriver {
         // 被当成不同脚本，`resolve` 的跨文件判定就会错。
         let script_id = name.trim_end_matches(".scn").trim_end_matches(".SCN");
         self.vm.add_script(script_id, script);
-        match self.vm.start(target) {
+        // ★ 场景切换用 `start_continuing`（保留跨文件 call 压的帧），
+        // 章节跳转用 `start`（`\exit` 已经按 `0x4204BD` 清过栈，这里保持一致）。
+        let started = if continuing {
+            self.vm.start_continuing(target)
+        } else {
+            self.vm.start(target)
+        };
+        match started {
             Ok(()) => {
                 self.script_name = name.clone();
                 self.jumps.push(target.to_owned());
@@ -1861,6 +1957,37 @@ impl AdvDriver {
         &self.jumps
     }
 
+    /// 当前是否已经判定「这一处 `\Exit` 要换章节」（等 `Action::Finished` 兑现）。
+    ///
+    /// ⚠ 这是**瞬时**的：`Action::Finished` 一进来就被消费。所以刚 `advance()`
+    /// 完一次就查它，通常已经是 `false`。要问「这个 `\Exit` 算不算换章节」，
+    /// 用 [`Self::last_chapter_jump_n`]（粘性）。
+    ///
+    /// # 为什么要把这两个内部量暴露出来
+    ///
+    /// 判据 [`exit_requests_next_chapter`] 是「`n` 会不会换章节」的**唯一**
+    /// 决定点，但它的效果被两件事挡住了：
+    ///
+    /// 1. 真的跳转要等 `Action::Finished`（脚本跑完当前文件）才发生；
+    /// 2. 跳转还要能查到 `id.tbl`、读到文件 —— 跑测试时这两样常常没有。
+    ///
+    /// 于是「判据写错了（只认 `n == 5`）」和「判据对但表查不到」
+    /// 在**外部行为上完全一样**（都以 `End` 收尾）。变异测试踩到了这个坑：
+    /// 把判据改回 `matches!(n, 5)`，只看外部行为的测试**仍然绿**。
+    ///
+    /// 所以把中间量开成只读访问器，让测试能直接钉住判据。
+    pub fn pending_chapter_jump(&self) -> bool {
+        self.pending_chapter_jump
+    }
+
+    /// 最近一次**被判定为要换章节**的 `\Exit(n)` 的 `n`（粘性，诊断用）。
+    ///
+    /// `None` = 整条链里还没遇到过会换章节的 `\Exit`。
+    /// 判据见 [`exit_requests_next_chapter`]（`n ∈ {2, 5}`）。
+    pub fn last_chapter_jump_n(&self) -> Option<u8> {
+        self.last_chapter_jump_n
+    }
+
     /// 当前停在哪个场景（`脚本名#场景键`，例如 `0110#IDS0101`）。
     ///
     /// # 为什么需要它（诊断用，只读）
@@ -2001,36 +2128,61 @@ fn parse_time_minutes(raw: &str) -> Option<i32> {
     Some(sign * mins)
 }
 
+/// 该 `n` 是否**会让 ADV 换到下一份脚本**（= 读 `w101` 走 `id.tbl`）。
+///
+/// # 判据（机器码 + 全库数据双证）
+///
+/// 机器码：`n` 在 `AdvScene::Update` case 15（`0x42363F`）里经跳表
+/// `0x4237A0` 只用来选 **director type**；下一份脚本由 `sub_42B730` →
+/// `sub_41C250`（`0x41C2C8` 存 `w101`，`0x41C35A` 组 `ID_%04d`）决定，
+/// 与 `n` 的值无关。详见 `Action::Exit` 分支里的注释。
+///
+/// 数据：`w101` 的写入率是按 `n` 分裂的 ——
+///
+/// | n | 次数 | 同块内写过 `w101` |
+/// |---|---|---|
+/// | 1 | 26 | 0 |
+/// | 2 | 25 | **25** |
+/// | 4 | 2 | 0 |
+/// | 5 | 54 | **54** |
+///
+/// 所以「有下一份脚本可跳」的只有 `n ∈ {2, 5}`。其余取值的 `w101` 是**残值**，
+/// 拿它跳转会把玩家丢到不相干的剧本上（比不跳更糟）。
+///
+/// `n == 4` 另有明确语义：`sub_420460` 里唯一有分支的取值，
+/// 写结局旗标（`0x42060A`..`0x42065A` 按 `w004` 置 `game+0x3C` 的位），
+/// 属「影片收尾 → 回标题」，不是换章节。
+pub const fn exit_requests_next_chapter(n: u8) -> bool {
+    matches!(n, 2 | 5)
+}
+
 /// 把 `\Exit(n)` 的 `n` 翻成人话，**只用于调试输出**。
 ///
-/// # 这张表来自 `docs/78` §8，不是猜的
+/// # 这张表来自 `docs/78` §8 + `0x42363F` 的跳表 `0x4237A0`（直接读 PE 文件）
 ///
-/// | `n` | 全库次数 | director type | 语义 | 证据强度 |
+/// | `n` | 全库次数 | director type | 语义 | 本移植 |
 /// |---|---:|---|---|---|
-/// | 1 | 26 | 5 | 时间推进 + 记下一场景 | 映射确证；画面语义未确认 |
-/// | 2 | 25 | 2 | 跨场景移交（`IDS31xx`）| 映射确证；画面语义未确认 |
-/// | 3 | **0**（数据里没有）| 1（默认分支）| — | 代码存在，数据 0 次 |
-/// | 4 | 2 | 8 | 影片收尾 → 回标题 | 映射确证；语义强推断 |
-/// | 5 | 54 | 6 | 章节推进 | 映射确证；画面语义未确认 |
+/// | 1 | 26 | 5 | 时间/日程推进（map）| 不跳（26/26 不写 `w101`）|
+/// | 2 | 25 | 2 | 跨场景移交（slg）| ✅ 跳 `w101` |
+/// | 3 | **0**（数据里没有）| 1（= `ja` 默认分支）| — | 同 default |
+/// | 4 | 2 | 8 | 影片收尾 → 回标题 | 不跳（写结局旗标）|
+/// | 5 | 54 | 6 | 章节推进（eyecatch）| ✅ 跳 `w101` |
 ///
-/// # ⚠ 这只是「翻译」，不是「实现」
+/// # ⚠ 这只是「翻译」，不是「实现 director」
 ///
-/// 本移植**没有实现 director 切换**。这个函数只让日志可读，
-/// 让「这里发生了 `\Exit(5)`」在控制台可见 —— 方便将来真有场景触发时
-/// 立刻知道是哪个 `n`，而不是靠回头翻脚本猜。
-///
-/// **不要**把这里的文字当成「我们已经支持章节推进了」。
+/// 本移植**没有实现 director 切换**（eyecatch / slg / map / title 四种界面）。
+/// 这个函数只让日志可读，**不要**把这里的文字当成
+/// 「我们已经支持章节推进了」—— 支持的是「换到 `w101` 指向的那份脚本」。
 pub fn exit_n_meaning(n: u8) -> &'static str {
     match n {
-        1 => "时间推进（director 5 / map）—— 未实现：map 场景我们没有",
-        2 => "跨场景移交（director 2 / slg）—— 未实现：slg 场景我们没有",
+        1 => "时间推进（director 5 / map）—— 未实现：26/26 处脚本都没写 w101，跳会踩残值",
+        2 => "跨场景移交（director 2 / slg）—— 已实现「切到 w101」",
         3 => "default 分支（director 1 / adv）—— 数据里 0 次",
-        4 => "影片收尾 → 回标题（director 8 / title）—— 未实现：需换 director",
-        5 => "章节推进（director 6 / eyecatch）—— ✅ 已实现「切到 w101」",
+        4 => "影片收尾 → 回标题（director 8 / title）—— 未实现：写结局旗标，需换 director",
+        5 => "章节推进（director 6 / eyecatch）—— 已实现「切到 w101」",
         _ => "超出 1..=5，走 default 分支（director 1）—— 未实现",
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2221,9 +2373,34 @@ mod tests {
         //
         // 改动前后都用同一份数据跑出来的同一条轨迹，因此它同时是
         // 「优化没改变行为」的**存档基线**。
+        //
+        // # 为什么是这条轨迹（2026-12 跨文件 call/return 修复后更新）
+        //
+        // 修复前这里记的是 `IDS0100,IDS0101,IDS2100,IDS3000` —— 那条轨迹
+        // **本身就是 bug 的产物**：`0110.scn` 的 `IDS0101` 里
+        // `<9999->IDS2100` 是**跨文件调用**，返回点应当是紧随其后的
+        // `@(ss` 三选项块（`L1031`）。旧实现换 buffer 时丢掉返回帧，
+        // 于是 9999 的 `}/` 弹空栈 → 落穿到 9998 的 `IDS3000` → 整段
+        // 选项剧情被跳过。
+        //
+        // 引擎依据：`sub_41F1D0`（`0x41F1D0`）先压帧再调 `sub_41F0A0` 装载，
+        // 而装载器 `sub_42B3A0`（`0x42B3A0`）不碰调用深度 `this+0xB00`。
+        //
+        // 现在轨迹如下（每一步都能在数据里指认出来）：
+        //
+        // | 步 | 来源 | 说明 |
+        // |---|---|---|
+        // | `IDS0100` | `0000.scn` | `>0100->IDS0100` 新游戏入口 |
+        // | `IDS0101` | `0110.scn` | `>0110->IDS0101` |
+        // | `IDS2100` | `9999.scn` | `0110.scn` 里的 `<9999->IDS2100`（**call**）|
+        // | `IDS0102` | `0120.scn` | 返回后走到章末 `w101=0102` + `\exit(5)` |
+        // | `IDS3012` | `9997.scn` | `0120.scn` 里的 `<9997->IDS3012`（**call**，教学关）|
+        // | `IDS0103` | `0130.scn` | 返回后 `0120.scn` 的 `>0130->IDS0103` |
+        //
+        // 两次 call 都成功返回是关键：它们证明返回点没被丢。
         assert_eq!(
-            jumps, "JUMPS|IDS0100,IDS0101,IDS2100,IDS3000",
-            "新游戏链路应为 0000.scn → IDS0100 → IDS0101 → IDS2100 → IDS3000（见 docs/82 §4.2）"
+            jumps, "JUMPS|IDS0100,IDS0101,IDS2100,IDS0102,IDS3012,IDS0103",
+            "新游戏链路应为 0000.scn → 0110.scn → 9999.scn(调用) → 0120.scn → 9997.scn(调用) → 0130.scn"
         );
     }
 
@@ -2633,6 +2810,228 @@ mod tests {
         );
         // 脚本确实走完了，不是假装走完。
         assert!(d.state().finished, "收尾后 finished 必须为真");
+    }
+
+    ///
+    /// # 这条在防什么
+    ///
+    /// `sub_420460` 内部只对 `n == 4` 分支（写结局旗标），`n ∈ {1,2,5}`
+    /// 在那里**完全同构**（都是「快照 + 置闩锁 + 返回 1」）。真正区分
+    /// `n` 的是下一层 `AdvScene::Update` 的 case 15（`0x42363F`），
+    /// 而它只决定 **director 类型**：
+    ///
+    /// ```asm
+    /// 0042364C  mov eax, [ebp+0x214]                 ; n
+    /// 00423652  dec eax ; cmp eax, 4 ; ja 0x42368D   ; 越界 → ecx = 1
+    /// 00423658  jmp dword ptr [eax*4 + 0x4237A0]     ; n ∈ 1..5
+    /// 0042365F  mov ecx, 5                           ; n=1 → director 5
+    /// 00423666  mov ecx, 2 ; mov ax,[ebp+0x25A4]     ; n=2 → director 2
+    /// 00423676  mov ecx, 6 ; mov ax,[ebp+0x25A4]     ; n=5 → director 6
+    /// 00423686  mov ecx, 8                           ; n=4 → director 8
+    /// ```
+    ///
+    /// 下一份**脚本**是另一条链：`sub_42B730`（`0x42B7DC` 判 payload 非 0）
+    /// → `sub_41C250`（`0x41C2C8` 存 `w101` 到 `this+0x5D8`，
+    /// `0x41C34F`/`0x41C35A` 组 `ID_%04d`）→ `id.tbl` 的 `FILENAME`。
+    /// **这条链与 `n` 无关** ⇒ `\Exit(2)` 和 `\Exit(5)` 一样会换章节。
+    ///
+    /// 数据侧：25 处 `\Exit(2)` 的 `w101` 写入率是 **25/25**。
+    /// 修复前这 25 条章节边全部断在「继续跑完本文件」。
+    ///
+    /// # 构造
+    ///
+    /// 与 `exit_5_jumps_to_w101_chapter` 完全同构，只把 `\Exit(5)` 换成
+    /// `\Exit(2)`。两者的**唯一**差别应当是 director 类型，不是「跳不跳」。
+    #[test]
+    fn exit_2_jumps_to_w101_chapter_like_exit_5() {
+        let src = concat!(
+            "IDS0001:{\n",
+            "w101 = 2\n",
+            "\\Exit(2)\n",
+            "}/",
+        );
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+
+        let a1 = d.advance().expect("应能推进");
+        assert!(
+            matches!(a1, Advance::Exit { n: 2 }),
+            "应当先报 `Advance::Exit {{ n: 2 }}`，got {a1:?}"
+        );
+
+        // ★ 核心断言：`n == 2` 必须**真的被判据认成「要换章节」**。
+        //
+        // # 为什么必须看 `last_chapter_jump_n`（这是变异测试逼出来的）
+        //
+        // 第一版这条测试只断言「不 Stalled + 收尾成 End」。做变异验证时
+        // 把判据改回 `matches!(n, 5)`（= 修复前的 bug），测试**仍然绿** ——
+        // 因为 `w101 = 2` 在无 `id.tbl` 的环境下本来就查不到，
+        // 无论跳不跳都会以 `End` 收尾。**「没跳」和「跳了但失败」看起来一样。**
+        //
+        // `last_chapter_jump_n` 是粘性的（不会被 `Action::Finished` 消费掉），
+        // 所以它如实记录了「这个 `\Exit` 有没有过判据」。
+        assert_eq!(
+            d.last_chapter_jump_n(),
+            Some(2),
+            "`\\Exit(2)` 必须被认成「要换章节」。修复前这里只认 `n == 5`，\
+             `last_chapter_jump_n` 会一直是 `None` —— \
+             25 处真实 `\\Exit(2)` 的章节边就是这样断掉的。"
+        );
+
+        // 然后再验「跳不出去也必须收尾，而不是卡死」。
+        let (a2, _events) = advance_skipping_events(&mut d);
+        assert!(
+            !matches!(a2, Advance::Stalled { .. }),
+            "`\\Exit(2)` 之后绝不能 Stalled，got {a2:?}"
+        );
+        assert!(
+            matches!(a2, Advance::End),
+            "w101 查不到表时应当如实收尾（End），而不是卡住；got {a2:?}"
+        );
+        assert!(d.state().finished, "收尾后 finished 必须为真");
+        // 收尾之后粘性记录仍在（它是诊断量，不该被任何流程清掉）
+        assert_eq!(
+            d.last_chapter_jump_n(),
+            Some(2),
+            "`last_chapter_jump_n` 是粘性的，收尾后不该丢"
+        );
+    }
+
+    /// `\Exit(5)` 同样要被认成「要换章节」—— 与上面那条构成对照，
+    /// 保证判据不是「给 `n == 2` 开的后门」。
+    #[test]
+    fn exit_5_also_sets_the_chapter_jump_flag() {
+        let src = concat!("IDS0001:{\n", "w101 = 2\n", "\\Exit(5)\n", "}/");
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        assert!(matches!(d.advance().unwrap(), Advance::Exit { n: 5 }));
+        assert_eq!(
+            d.last_chapter_jump_n(),
+            Some(5),
+            "`\\Exit(5)` 必须被认成「要换章节」"
+        );
+    }
+
+    /// `\Exit(1)` / `\Exit(4)` **不得**被认成「要换章节」。
+    ///
+    /// 数据依据：26 处 `\Exit(1)` 与 2 处 `\Exit(4)` 的 `w101` 写入率都是 **0**，
+    /// 拿残值跳转会把玩家丢到不相干的剧本上。这条钉住「判据没被放宽成
+    /// 『凡是 `\Exit` 都跳』」。
+    #[test]
+    fn exit_1_and_4_do_not_request_a_chapter_jump() {
+        for n in [1u8, 4] {
+            let src = format!("IDS0001:{{\nw101 = 1034\n\\Exit({n})\n}}/");
+            let script = scn_parser::parse(&src).expect("应能解析");
+            let mut d = AdvDriver::new(script);
+            d.start_first().expect("应能启动");
+            let a = d.advance().expect("应能推进");
+            assert!(
+                matches!(a, Advance::Exit { n: got } if got == n),
+                "应当报 `Advance::Exit {{ n: {n} }}`，got {a:?}"
+            );
+            assert_eq!(
+                d.last_chapter_jump_n(),
+                None,
+                "`\\Exit({n})` 的数据里 0 处写 `w101`，不许被认成「要换章节」\
+                 （否则会拿上一章的残值把玩家丢到不相干的剧本）"
+            );
+        }
+    }
+
+    /// `\Exit(2)` 在**真实数据**里真的能换到 `w101` 指向的脚本。
+    ///
+    /// # 为什么必须有这一条
+    ///
+    /// 上面那条用构造脚本，只能证明「代码路径通了」。真实数据里
+    /// `\Exit(2)` 的上下文和 `\Exit(5)` 不一样（25 处里有 4 处**不是**
+    /// 本文件最后一个场景，后面还跟着 `>NNNN->IDSxxxx`）——
+    /// 只有端到端跑一遍才能确认「跳过去之后确实到了 w101 那份脚本」。
+    ///
+    /// `1120.scn` 是 `\Exit(2)` 的一处实例：`<9998->IDS3120` 之后
+    /// `w101 = 1103` → `ID_1103` → `1130.scn` 的 `IDS1103`。
+    ///
+    /// 无资源目录时跳过（与既有真实数据测试同一策略）。
+    #[test]
+    fn exit_2_reaches_w101_chapter_in_real_data() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let Ok(table) = crate::modes::adv::scenario::ScenarioTable::load(&assets) else {
+            eprintln!("跳过：读不到 id.tbl");
+            return;
+        };
+        // 先从数据确认这处 `\Exit(2)` 的 `w101` 值，再反查文件名 ——
+        // 不硬编码 `1130.scn`（表里 800 条有 40 条不是「取数字拼 .scn」）。
+        let Some(entry) = table.by_number(1103) else {
+            eprintln!("跳过：id.tbl 里没有 ID_1103");
+            return;
+        };
+        assert_eq!(entry.code, "IDS1103", "ID_1103 的 CODE 变了，需重查这条测试");
+        assert_eq!(entry.filename, "1130.scn");
+
+        let Ok(bytes) = assets.read_hash(nametable::filehash("1120.scn")) else {
+            eprintln!("跳过：读不到 1120.scn");
+            return;
+        };
+        let Ok(script) = scn_parser::parse_bytes(&bytes) else {
+            eprintln!("跳过：1120.scn 解析失败");
+            return;
+        };
+
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("1120.scn 应能启动");
+
+        // 一路推进到出现 `\Exit(2)` 的那次章节跳转。
+        // 上限给足：1120.scn 前面有一整段剧情 + `<9998->IDS3120` 的子程序。
+        let mut saw_exit_2 = false;
+        for _ in 0..2000 {
+            match d.advance() {
+                Ok(Advance::NextLine) => {}
+                Ok(Advance::Choices(opts)) => {
+                    assert!(!opts.is_empty(), "选项不该为空");
+                    // 选最后一项：与 `run_chain` 同一策略（退出型选项在末尾）
+                    d.choose(opts.len() - 1).expect("选项下标应有效");
+                }
+                Ok(Advance::Exit { n }) => {
+                    if n == 2 {
+                        saw_exit_2 = true;
+                        break;
+                    }
+                }
+                Ok(Advance::End) => break,
+                Ok(_) => {}
+                Err(e) => panic!("推进出错：{e}"),
+            }
+        }
+        assert!(
+            saw_exit_2,
+            "1120.scn 里应当走到 `\\Exit(2)`（数据里确实有一处），实际没遇到"
+        );
+
+        // 跳到 w101 指向的场景。`Exit` 之后驱动层还要跑完当前场景才会切，
+        // 所以继续推进直到跳转链变长或结束。
+        let before = d.jumps().len();
+        for _ in 0..200 {
+            match d.advance() {
+                Ok(Advance::End) | Ok(Advance::Stalled { .. }) => break,
+                Ok(_) => {}
+                Err(e) => panic!("推进出错：{e}"),
+            }
+            if d.jumps().len() > before {
+                break;
+            }
+        }
+
+        let jumps = d.jumps();
+        assert!(
+            jumps.iter().any(|j| j == "IDS1103"),
+            "`\\Exit(2)`（w101=1103）之后应当跳到 IDS1103（1130.scn），\
+             实际跳转链：{jumps:?}。若为空或停在别的场景，说明 `n == 2` \
+             没触发章节跳转（修复前就是这样：只认 `n == 5`）。"
+        );
     }
 
     // ------------------------------------------------- `\Exit` 不终止脚本
@@ -3624,6 +4023,7 @@ mod dialogue_layout_tests {
 mod exit_observability_tests {
     use super::{exit_n_meaning, AdvDriver, AdvState};
     use super::Advance;
+    use super::exit_requests_next_chapter;
 
     /// 把脚本跑起来，返回 (最后一次 advance 结果, 驱动)。
     fn run(src: &str) -> (Advance, AdvDriver) {
@@ -3667,18 +4067,37 @@ mod exit_observability_tests {
                 "n={n} 的翻译必须如实标注实现状态，实际: {m}"
             );
         }
-        // `n==5` 是 P0 实现过的那个：必须明确说「已实现」。
-        assert!(
-            exit_n_meaning(5).contains("已实现"),
-            "`\\Exit(5)` 的章节跳转已实现，文案必须如实标注；实际: {}",
-            exit_n_meaning(5)
-        );
+        // `n ∈ {2,5}` 是**真的实现了章节跳转**的两个取值
+        // （`exit_requests_next_chapter`），文案必须明确说「已实现」。
+        //
+        // `n == 2` 是这一轮补上的：全库 25 处 `\exit(2)` 的 `w101` 写入率是
+        // **25/25**，而修复前 `advance()` 只对 `n == 5` 触发跳转，
+        // 于是这 25 处全部走成「继续跑完本文件」—— 25 条章节边断在这里。
+        for n in [2u8, 5] {
+            assert!(
+                exit_n_meaning(n).contains("已实现"),
+                "n={n} 的章节跳转已实现，文案必须如实标注；实际: {}",
+                exit_n_meaning(n)
+            );
+        }
         // 其余几个**没**实现，不许声称已实现（这是防「过度声称」的那一半）。
-        for n in [1u8, 2, 3, 4] {
+        //
+        // `n == 1`（26 处）与 `n == 4`（2 处）的 `w101` 写入率都是 **0**，
+        // 拿残值跳转会把玩家丢到不相干的剧本上 ⇒ 故意不跳，也不许说已实现。
+        for n in [1u8, 3, 4] {
             assert!(
                 !exit_n_meaning(n).contains("已实现"),
                 "n={n} 尚未实现，文案不许声称「已实现」；实际: {}",
                 exit_n_meaning(n)
+            );
+        }
+        // `exit_requests_next_chapter` 是唯一判据，钉住它的取值集合：
+        // 改 `exit_n_meaning` 的文案而忘了改判据（或反过来）会立刻红。
+        for n in 0u8..=8 {
+            assert_eq!(
+                exit_requests_next_chapter(n),
+                n == 2 || n == 5,
+                "n={n} 的 `exit_requests_next_chapter` 与文档约定不符"
             );
         }
     }
@@ -3811,6 +4230,7 @@ mod exit_observability_tests {
 mod playability_e2e_tests {
     use super::AdvDriver;
     use super::Advance;
+    use super::exit_requests_next_chapter;
 
     /// 一次完整跑完的结果。字段名就是判据名。
     #[derive(Debug, Default)]
@@ -3941,7 +4361,10 @@ mod playability_e2e_tests {
                 }
                 Ok(Advance::Transition { .. }) | Ok(Advance::Wait { .. }) => run = 0,
                 Ok(Advance::Exit { n }) => {
-                    if n == 5 {
+                    // 用 `exit_requests_next_chapter` 而不是硬编码 `n == 5`：
+                    // 它会换章节的取值是 `{2, 5}`（见该函数的文档），
+                    // 只数 `n == 5` 会漏掉 25 处 `\exit(2)`。
+                    if exit_requests_next_chapter(n) {
                         r.chapter_switches += 1;
                     }
                     run = 0;
