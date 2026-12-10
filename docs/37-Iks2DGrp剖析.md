@@ -1166,6 +1166,48 @@ int __thiscall CGRatObj_update(void *this, int deltaMs)
 
 **这跟打字机是同一套时间模型**：毫秒累积器，不是 Windows 定时器。
 
+#### 7.3.1 ★ 播放头钳位点 = `fade_in`，不是 `fade_out`（2026-12-10 补）
+
+`sub_62094A10` 里两处相关的**独立**函数，过去混淆过，这里分清：
+
+| 符号 | 作用 | 关键机器码 |
+|---|---|---|
+| `sub_62094A10` | RAT 对象每帧推进（vtable `+0x28`） | `test byte [esi+7Ch],8 / jz` |
+| `sub_620947B0` | `SetEffect(e)` 状态机（装载尾 `call [eax+14h]` 会调它） | `e==1`: `flags=(flags&0xFFFFFFE7)\|3`；`e==2`: `flags=(flags&0xFFFFFFF4)\|0x10`，`+0xA0 = +0x98` |
+| `sub_620942D0` | RAT 对象装载/初始化（设置 `.rat` 头字段） | 装载尾 `push 1;push 0;push 0;push 0; call [eax+14h]` ⇒ `SetEffect(1)` |
+
+**推进逻辑（`sub_62094A10`，asm 行 37445 / 37552-37560 / 37684-37689）：**
+
+```text
+37445: test byte [esi+7Ch],8 ; jz     ← flags bit3（淡入完成）置位 ⇒ 整段
+                                         effect 播放头逻辑【跳过】，值冻结
+37552: test al,2                      ← bit1（正在播）
+       cmp  edx,[esi+98h]             ← 播放头+ticks >= fade_in(+0x98)
+       or   al,4                      ← 置 bit2
+       ⇒ 钳在 fade_in
+37684: test al,4 / and al,0FBh
+       or   al,8                      ← 到 fade_in 终点 ⇒ 置 bit3（淡入完成）
+                                         + PostMessage(0x4845)
+37567: mov ecx,[esi+9Ch]              ← +0x9C = fade_out
+       ⇒ 播放头 == fade_out 才 Show(0) 隐藏（这才是淡出段的终点）
+```
+
+**双时间轴（asm 行 37527 / 37660）：**
+
+| 字段 | 谁吃 | 行为 |
+|---|---|---|
+| `+0xA4` | `state & 8` 的对象 | 按 `frame` 取模、**永远在动**（循环/闪烁段） |
+| `+0xA0` | 其余对象 | 淡入钳 `fade_in`、淡出钳 `fade_out`、完成后冻结 |
+
+**⇒ 结论：`\RatShow` 之后播放头应停在 `fade_in`（静止帧）并冻结；
+`fade_out` 段只有 `\RatClear`（`SetEffect(2)`，它把 `+0xA0` 重置回 `+0x98`）
+之后才开始播。**
+
+移植侧曾把上限错写成 `end_tick()`（= `fade_out`），后果是播放头冲过静止帧、
+一路播进作者写的淡出段，最终停在 alpha=0 的一帧 —— 表现为「叠加层闪一下就
+永久消失」。踩坑实例与修复见 `docs/DSH-往来` 与 `crates/fmt-rat` 的
+`Rat::rest_tick()`。
+
 ### 7.4 进度 / 淡入淡出 / 循环
 
 | 字段 | 含义 | 证据 |
