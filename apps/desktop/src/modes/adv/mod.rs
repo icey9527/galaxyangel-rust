@@ -979,37 +979,84 @@ fn upload_or_reuse_text_tex(
 ///
 /// 为什么不用浮点 `elapsed_ms` 参与比较：浮点相等本来是坏味道，
 /// 而且它**恒在变**，等于把缓存彻底废掉。
+///
+/// # ⚠ 逐行字数必须覆盖**整页**（2026-12-11 事故）
+///
+/// 这里曾经是 `(u8, u8, u8)` —— 只记前 3 行，理由是「原版正文最多 3 行」。
+/// 那条理由对 `@1(`（`line_cap = 3`）成立，对 **`@0(` 旁白（`line_cap = 17`）
+/// 不成立**：第 3 行打完后 key 就恒定了，第 4 行起每推进一个字符都判「不脏」，
+/// 于是一直复用第 3 行打完那一刻的贴图 —— 玩家看到的是
+/// **「前三行有打字机，第 4 行起整行瞬间出现」**。
+///
+/// 定帧诊断（9 行旁白、16 ms/帧）：打字机本身推进正常，每行约 32 帧；
+/// 但内容变化 71 帧里只有 32 帧 key 变了，**48 帧内容变了而 key 没变**。
+/// 结论：病不在打字机时序（`typewriter.rs`），而在这条缓存键的**行覆盖**。
+///
+/// 回归测试：[`dirty_tracking_tests::narration_lines_keep_redrawing_past_three`]。
+///
+/// # 已知取舍：淡入（alpha）不参与比较
+///
+/// 影响像素的还有「第 j 个字露到几成」（[`Typewriter::alpha`]），它**不**在
+/// 快照里。于是当前行的**最后几个字**在行内最后一次刷新之后，最多会定格
+/// `fade_ms`（正常档 `1500/8 = 187 ms`）才随「本行完成」一起跳亮。
+///
+/// 这是**刻意**保留的粒度，不是又一处漏项：
+///
+/// * 把 alpha 折进来会让淡入期的重画频率约翻倍（187 ms 的淡入与 47 ms 的
+///   露字节奏不同步），而缓存存在的意义就是打字之外那大段空闲；
+/// * 玩家把第 0~2 行描述成「**有**打字机效果」，而这三行一直只按可见字数
+///   刷新 —— 也就是说这个粒度就是验收水准。这次只修行覆盖（3 行 → 整页），
+///   其余保持不变，既不引入新分歧，也不用为了更细推翻缓存。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct TypeProgress {
     /// `PagePhase`（`Idle` / `Typing` / `WaitConfirm`）。
     phase: crate::adv_text::typewriter::PagePhase,
     /// 当前正在打的第几行。
     current_line: usize,
-    /// 逐行已露出的字数。
+    /// 逐行已露出的字数，**覆盖整页**（长度见 [`MAX_TRACKED_LINES`]）。
     ///
-    /// 最多 3 行（原版正文行数上限），所以 `(u8,u8,u8)` 够用，
-    /// 且不分配 —— 这一项每帧都要算一次，不能 `Vec`。
-    visible: (u8, u8, u8),
+    /// 固定长数组：这一项每帧都要算一次，不能 `Vec`（分配 + 比较都太贵）。
+    visible: [u8; MAX_TRACKED_LINES],
+    /// 行数超过 [`MAX_TRACKED_LINES`] 时，多出来的行折进来的校验位。
+    ///
+    /// 正常版式恒为 0（现有最大版式就是 [`MAX_TRACKED_LINES`] 行）。
+    /// 留着是为了「万一截断也仍然反映变化」—— 不再给第二次静默漏项留门。
+    overflow: u64,
 }
+
+/// 打字机快照里逐行跟踪的字数最多记多少行。
+///
+/// 取 [`DialogueLayout::NARRATION`](crate::adv_driver::DialogueLayout::NARRATION)
+/// 的 `line_cap`（`@0(` 旁白 = 17），因为它是所有版式里最大的那个。
+///
+/// **不要写死字面量、更不能退回「正文只有 3 行」**：写死 3 正是上面那段
+/// 事故注释记下的 bug。`tracked_lines_covers_every_layout` 会把本常量与
+/// 两个版式的 `line_cap` 对齐 —— 将来谁把旁白上限改到 18，先红的是那条测试，
+/// 而不是让第 18 行重新静默失效。
+const MAX_TRACKED_LINES: usize = crate::adv_driver::DialogueLayout::NARRATION.line_cap;
 
 impl TypeProgress {
     /// 从打字机取一份快照。
     ///
-    /// 超过 3 行时只取前 3 行：原版正文最多 3 行
-    /// （`adv_text::layout::MAX_BODY_LINES`），第 4 行起本来就不画。
+    /// 逐行取**全部**行的可见字数（不是前 3 行）。行数超出
+    /// [`MAX_TRACKED_LINES`] 时，多余行折进 [`Self::overflow`]，保证
+    /// 「内容变了 key 一定变」这条性质在截断发生时也成立。
     fn of(typing: &Typewriter) -> Self {
-        let n = typing.line_count();
-        let at = |i: usize| {
-            if i < n {
-                typing.visible(i).min(255) as u8
-            } else {
-                0
+        let mut visible = [0u8; MAX_TRACKED_LINES];
+        let mut overflow = 0u64;
+        for i in 0..typing.line_count() {
+            let n = typing.visible(i).min(255) as u8;
+            match visible.get_mut(i) {
+                Some(slot) => *slot = n,
+                // `+1` 让「0 字」也参与混洗，避免全 0 行与「没有这些行」同值。
+                None => overflow = overflow.wrapping_mul(31).wrapping_add(u64::from(n) + 1),
             }
-        };
+        }
         Self {
             phase: typing.phase(),
             current_line: typing.current_line(),
-            visible: (at(0), at(1), at(2)),
+            visible,
+            overflow,
         }
     }
 }
@@ -5043,6 +5090,145 @@ mod dirty_tracking_tests {
         let mut b = AdvState::default();
         b.finished = true;
         assert_ne!(a, b, "finished 变了必须判为不同");
+    }
+
+    /// **回归钉（2026-12-11 事故）**：旁白第 4 行起也必须让快照变。
+    ///
+    /// # 玩家症状
+    ///
+    /// 「旁白那个对话框，前三行有打字机效果，后面就没有了」——
+    /// 文字都显示出来了，只是第 4 行起**整行瞬间出现**。
+    ///
+    /// # 成因
+    ///
+    /// 快照当时只记前 3 行的可见字数（`(u8,u8,u8)`），而 `@0(` 旁白的
+    /// `line_cap` 是 17。第 3 行打完之后快照恒定 ⇒ 逐字过程中每帧都判「不脏」
+    /// ⇒ 复用第 3 行打完那一刻的贴图 ⇒ 后面的行进不了画面，直到某行打完
+    /// （`current_line` 变化）才刷一次 —— 那一次刷出来的就是整行文字。
+    ///
+    /// # 判据为什么用「逐行」而不是「key 变了就算」
+    ///
+    /// 只用 `current_line` 也会周期性变（每次换行），所以「key 有时会变」
+    /// 抓不住这个 bug。可观察性质是：**某一行的可见字数变了，这一帧就必须重画**。
+    /// 少了它，玩家看到的就是上一帧的旧画面。
+    #[test]
+    fn narration_lines_keep_redrawing_past_three() {
+        use crate::adv_text::typewriter::PagePhase;
+
+        let mut t = Typewriter::new(TypeSpeed::Normal);
+        let counts = [8usize; 9]; // 9 行旁白（`@0(` 的实际形状）
+        t.start_page(&counts);
+        let n = counts.len();
+
+        let mut prev_key = TypeProgress::of(&t);
+        let mut prev_vis: Vec<usize> = (0..n).map(|i| t.visible(i)).collect();
+        // 第 4 行（下标 3）打字期间出现过多少个**不同**的快照
+        let mut line4_snapshots = 0usize;
+        let mut last_line4_key = TypeProgress::of(&t);
+        let mut frames = 0u32;
+
+        while t.phase() == PagePhase::Typing && frames < 600 {
+            t.update(0.016);
+            frames += 1;
+
+            let key = TypeProgress::of(&t);
+            let vis: Vec<usize> = (0..n).map(|i| t.visible(i)).collect();
+            if vis != prev_vis {
+                let row = (0..n)
+                    .find(|&i| vis[i] != prev_vis[i])
+                    .expect("有差异就必然找得到行");
+                assert_ne!(
+                    key, prev_key,
+                    "第 {row} 行（第 {} 行）的可见字数 {} → {} 变了，但快照没变 ——\n\
+                     这一帧会复用旧贴图，玩家看到的是「整行瞬间出现」。\n\
+                     快照的逐行字数必须覆盖整页（见 `MAX_TRACKED_LINES`）。",
+                    row + 1,
+                    prev_vis[row],
+                    vis[row]
+                );
+            }
+            if t.current_line() == 3 && key != last_line4_key {
+                line4_snapshots += 1;
+                last_line4_key = key;
+            }
+            prev_key = key;
+            prev_vis = vis;
+        }
+
+        assert_eq!(t.phase(), PagePhase::WaitConfirm, "9 行旁白应当播完");
+        assert!(
+            line4_snapshots >= 8,
+            "第 4 行打字期间只产生了 {line4_snapshots} 个不同快照 —— \
+             8 个字应当至少逐字刷新 8 次；太少就说明它接近「瞬间出现」"
+        );
+    }
+
+    /// 快照的逐行覆盖必须够到**所有**版式的行数上限。
+    ///
+    /// 这条测试是上一场事故的护栏：`MAX_TRACKED_LINES` 一旦小于某个版式的
+    /// `line_cap`（有人把旁白从 17 行改到 18 行、或把这个常量改小回去），
+    /// 那个版式的尾部行就会重新「整行瞬间出现」—— 而**其他测试全绿**。
+    #[test]
+    fn tracked_lines_covers_every_layout() {
+        let narration = crate::adv_driver::DialogueLayout::NARRATION.line_cap;
+        let talk = crate::adv_driver::DialogueLayout::TALK.line_cap;
+        assert!(
+            MAX_TRACKED_LINES >= narration.max(talk),
+            "快照只逐行记 {MAX_TRACKED_LINES} 行，但版式最大是 \
+             旁白 {narration} / 对白 {talk} 行 —— 多出来的行逐字过程中不刷新"
+        );
+        assert_eq!(
+            MAX_TRACKED_LINES, narration,
+            "行覆盖应当跟着最大的版式（旁白）走，不是写死字面量"
+        );
+    }
+
+    /// 行数**真的**超过上限时，快照仍然必须反映变化（截断不许静默）。
+    ///
+    /// 现有版式到不了这里，所以用 `start_page` 造一页超长台词来覆盖
+    /// `TypeProgress::overflow` 那条分支。没有这条测试，那段折叠逻辑就是
+    /// 「写了但没人验证」—— 与本次事故同一个毛病。
+    #[test]
+    fn lines_past_the_tracked_cap_still_change_key() {
+        use crate::adv_text::typewriter::PagePhase;
+
+        let mut t = Typewriter::new(TypeSpeed::Normal);
+        let counts = vec![4usize; MAX_TRACKED_LINES + 2];
+        t.start_page(&counts);
+        let n = t.line_count();
+        assert!(
+            n > MAX_TRACKED_LINES,
+            "本测试要求行数超过上限（{n} vs {MAX_TRACKED_LINES}）"
+        );
+
+        let mut prev_key = TypeProgress::of(&t);
+        let mut prev_vis: Vec<usize> = (0..n).map(|i| t.visible(i)).collect();
+        let mut overflow_changes = 0usize;
+        let mut frames = 0u32;
+
+        while t.phase() == PagePhase::Typing && frames < 3000 {
+            t.update(0.05);
+            frames += 1;
+            let key = TypeProgress::of(&t);
+            let vis: Vec<usize> = (0..n).map(|i| t.visible(i)).collect();
+            if vis != prev_vis {
+                let row = (0..n).find(|&i| vis[i] != prev_vis[i]).unwrap();
+                assert_ne!(
+                    key, prev_key,
+                    "超出上限的第 {row} 行变了但快照没变 —— 截断被静默吞掉了"
+                );
+                if row >= MAX_TRACKED_LINES {
+                    overflow_changes += 1;
+                }
+            }
+            prev_key = key;
+            prev_vis = vis;
+        }
+
+        assert!(
+            overflow_changes >= 2,
+            "没测到超出上限那些行的变化（只有 {overflow_changes} 次）"
+        );
     }
 }
 

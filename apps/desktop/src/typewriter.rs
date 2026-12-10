@@ -396,7 +396,11 @@ pub enum PagePhase {
     WaitConfirm,
 }
 
-/// 一页台词（最多 [`fmt_font::layout::BODY_LINE_COUNT`] 行）的打字机。
+/// 一页台词的打字机。
+///
+/// **行数上限不在这里** —— 由调用方按版式给 `counts`（[`Typewriter::start_page`]）：
+/// `@1(` 对白 3 行，`@0(` 旁白 17 行（见 `adv_driver::DialogueLayout`）。
+/// `lines.len()` 恒等于 `counts.len()`，本类型不自己截断。
 ///
 /// 契约只有三条：
 ///
@@ -1081,6 +1085,60 @@ mod tests {
             "当前行仍按正常档走，实际 {}",
             tw.visible(0)
         );
+    }
+
+    /// **回归钉（2026-12-11 事故）**：第 4 行起也必须逐字打，不能构造即 `Done`。
+    ///
+    /// # 为什么要单独钉「第 4 行以后」
+    ///
+    /// 玩家报告「旁白前三行有打字机，后面瞬间出现」。排障时有两个候选病因，
+    /// 这条测试负责把**打字机这一侧**钉死：
+    ///
+    /// * 若 [`LineTyping::new`] 让普通行构造即 `Done`（`count == 0` /
+    ///   `duration_ms == 0` 之外的条件放宽了），[`Typewriter::update`] 的
+    ///   `while` 会把它当空行跳过，`visible` 从 0 直接跳到满；
+    /// * 若某处把行时长算成 0（速度档映射坏了），同上。
+    ///
+    /// 两者都会让「某一行的逐字过程」整段消失。判据：9 行旁白里**每一行**
+    /// （含第 4~9 行）打完前都必须出现过 `0 < visible < count` 的中间态，
+    /// 且至少 3 个 —— 整行瞬间出现的行这里会是 0。
+    ///
+    /// 注：本次事故的**真因不在本文件**，而在 `modes/adv` 的文字贴图缓存键
+    /// 只记前 3 行（见那里 `TypeProgress` 的注释）。这条测试留着是为了
+    /// 下次有人往「构造即完成」那条路走时立刻红，而不是又一轮玩家实测才发现。
+    #[test]
+    fn every_line_types_character_by_character_including_past_third() {
+        let mut tw = Typewriter::new(TypeSpeed::Normal);
+        let counts = [8usize; 9];
+        tw.start_page(&counts);
+
+        let n = counts.len();
+        let mut intermediate = [0usize; 9];
+        let mut prev: Vec<usize> = (0..n).map(|i| tw.visible(i)).collect();
+        let mut frames = 0u32;
+
+        while tw.phase() == PagePhase::Typing && frames < 600 {
+            tw.update(FRAME);
+            frames += 1;
+            for i in 0..n {
+                let v = tw.visible(i);
+                if v > 0 && v < counts[i] && v != prev[i] {
+                    intermediate[i] += 1;
+                }
+                prev[i] = v;
+            }
+        }
+
+        assert_eq!(tw.phase(), PagePhase::WaitConfirm, "9 行旁白应当播完");
+        for i in 0..n {
+            assert!(
+                intermediate[i] >= 3,
+                "第 {} 行只观察到 {} 个逐字中间态 —— 它是整行瞬间出现的，\
+                 不是逐字打出来的（构造即 Done 或行时长为 0 都会这样）",
+                i + 1,
+                intermediate[i]
+            );
+        }
     }
 
     #[test]
