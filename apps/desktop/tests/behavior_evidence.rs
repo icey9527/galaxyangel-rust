@@ -974,8 +974,8 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:2982",
-        what: "ADV 选项框：Click → 按 `SEL_BAR1_SIZE` 矩形命中测试选中并确认第 `k` 项（原版为 `0x401F00` `PtCanClick` 命中）",
+        location: "apps/desktop/src/modes/adv/mod.rs:3029",
+        what: "ADV 选项框：Click → 按 `SEL_BAR2_SIZE`（375×25 红条）矩形命中测试选中并确认第 `k` 项（原版 `0x402070`→`0x401DB0` 取 `this[18][idx]` 的 `CGMan::GetRect`；`this[18]`=`SEL_BAR2`）",
         evidence: Evidence::MachineCode {
             doc: "32-选项框.md",
             line: 22,

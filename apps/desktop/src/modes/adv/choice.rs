@@ -21,10 +21,10 @@
 //! | 窗口切换阈值 | `n <= 3` → `SEL_WIN1`，否则 `SEL_WIN2` | `0x42863C cmp eax,3` / `0x428644 jle` |
 //! | 窗口矩形 | `SEL_WIN1` = (117,144) 406×116；`SEL_WIN2` = (117,119) 406×166 | `docs/11` §5（读 `.t32` 头） |
 //! | 行距 | n=2→35、3→28、4→30、5→25（**无公式**） | `0x427B8F`–`0x427E1F` 常量表 |
-//! | 高亮条 `SEL_BAR2` | `pasel.t32` 375×25，x=139，整框**只有一个**，跟着光标走 | `0x42803B` `OpenGObj(...,0)` |
-//! | 背景条 `SEL_BAR1` | `pasbar.t32` 360×20，x=136，**每行一个**，位置固定 | `0x427FC9` `OpenGObj(...,1)` |
-//! | 文本 | x=160，`y = 行锚点 - 1` | 常量表「文本层」 |
-//! | 背景条 y | `y = 行锚点 - 3` | 常量表「背景层」 |
+//! | 高亮条 `SEL_BAR2` | `pasel.t32` 375×25（红色实心条），x=136，`y = 锚点 - 3` | `0x42803B` `OpenGObj(...,0)` + `0x428183` `Move(136,189)` |
+//! | 背景条 `SEL_BAR1` | `pasbar.t32` 360×20（只有一条淡青下划线），x=139，`y = 锚点` | `0x427FC9` `OpenGObj(...,1)` + `0x42816E` `Move(139,192)` |
+//! | 文本 | x=160，`y = 行锚点 - 1`（**行顶**，不是基线） | 常量表「文本层」；`0x4281DF` `CreateTextObj` 的实参 |
+//! | 居中判据 | 文字 20px 在 25px 红条里居中：`锚点+9.0` vs `锚点+9.5` | 见 [`Y_HIGHLIGHT_OFFSET`] 的换算 |
 //! | 选中色 | `\c(4)` = 黄色（`Font.tbl` 色表第 4 项 = `0xFFFF00`） | `sub_4289B0` `0x428B05` 的 `"\c(4)%s\c(0)"` |
 //!
 //! ## 为什么 n>3 换窗口不是「美学选择」
@@ -53,11 +53,11 @@
 //!    本模块把 n **钳到 5**（与「原版直接丢弃多余项」一致），并用
 //!    [`ChoiceLayout::overflow`] 把「脚本给了几项、丢掉几项」如实报出去 ——
 //!    **不猜第 6/7 项的 y**。见 `more_than_five_options_are_clamped` 测试。
-//! 3. **文本层的 x**：常量表「文本层」是 `x=160`，但 `docs/32` §5 指出
-//!    `CGMan::CreateTextObj` 的两个 int 实参取的是**背景层**那对坐标
-//!    （`(136, 锚点-3)`），两处说法不一致。本模块用常量表的 `x=160`
-//!    （它是 5 组 × 5 行 × 3 层共 90 个值里的一格，逐值可核），
-//!    另一说列在此处备查。**这一条仍是未确认**。
+//! 3. ~~文本层的 x~~ **已于 2026-12-11 结案**：`docs/32` §5 说
+//!    `CreateTextObj` 的实参是**背景层**坐标 `(136, 锚点-3)`，那是伪 C 的误读。
+//!    逐条读 `0x4281C5`–`0x4281DF` 的字节可见两个 int 实参都落在**文本层指针**
+//!    `v33` 上（`*(_DWORD *)&v6[v10]` = `v33[0]`、`*(_DWORD *)((char *)v7 + v9)`
+//!    = `v33[1]`），即 `(160, 锚点-1)`。§5 那段警告作废，`docs/32` §14 已更正。
 //! 4. **选中行文字是不是黄色**：`\c(4)` 只在 `sub_4289B0` 写**履历/存档文本**时
 //!    被证实；「选中那一行当场显示成黄色」是 `docs/32` §13 的**中等置信推测**。
 //!    本模块按它实现（[`SELECTED_COLOR_INDEX`]），并把它标成推测。
@@ -95,27 +95,83 @@ use fmt_font::render::color_for_index;
 /// 二是让调用方能把「脚本给了 7 项」这件事报出去（[`ChoiceLayout::overflow`]）。
 pub const MAX_OPTIONS: usize = 5;
 
-/// 高亮条层的 x（`SEL_BAR2`，`pasel.t32`）。5 组 × 5 行**全是 139**。
-pub const X_HIGHLIGHT: i32 = 139;
+/// 高亮条层的 x（`SEL_BAR2`，`pasel.t32`）。5 组 × 5 行**全是 136**。
+///
+/// ⚠ 2026-12-11 更正：`docs/32` §3.2 把 3 张表按「高亮 / 文本 / 背景」命名，
+/// 但**没有核过哪张表喂给哪个 GObj**。IDA 复核 `sub_427B70`（见 §14）：
+///
+/// ```asm
+/// ; n=1 的 case（0x4280BE），三张表按「A / B / C」分到三个局部指针
+/// 4280be  lea edx, [esp+0x48]      ; 表 A = (139,192)  → [esp+0x18]
+/// 4280c2  lea eax, [esp+0x50]      ; 表 B = (160,191)  → [esp+0x10]
+/// 4280ce  lea edi, [esp+0x58]      ; 表 C = (136,189)  → edi
+/// ; 两次 Move（__thiscall，参数自右向左压栈；push 会改 esp，注意偏移）
+/// 42814e  mov eax, [esp+0x18]      ; 表 A
+/// 428158  push 1 / 428166 push ecx / 428167 push edx
+/// 428162  mov eax, [esp+0x28]      ; esp 已 -4 ⇒ 实取 [esp0+0x24] = v38
+/// 42816e  call Move                ; Move(man, *v38, 139, 192, 1)
+/// 428170  mov edx, [edi+4]         ; 表 C 的 y
+/// 428173  mov ecx, [esp+0x28]      ; v39
+/// 428183  call Move                ; Move(man, *v39, 136, 189, 1)
+/// ; v38 = "SEL_BAR1" 键 OpenGObj(..., 1) 的结果（0x427FC9 段）
+/// ; v39 = "SEL_BAR2" 键 OpenGObj(..., 0) 的结果（0x42803B 段）
+/// ```
+///
+/// 即 **`SEL_BAR1`（`pasbar.t32`，360×20）吃表 A（x=139）**，
+/// **`SEL_BAR2`（`pasel.t32`，375×25，红色选中条）吃表 C（x=136）**。
+/// 解码两张贴图的像素也能独立佐证：`pasel.t32` 是实心暗红（`R=152,G=43,B=23,A=217`），
+/// `pasbar.t32` 只有一条淡青色下划线（透明率 91%），红色高亮条不可能是后者。
+pub const X_HIGHLIGHT: i32 = 136;
 
 /// 文本层的 x。理由同上：全表恒定 160（另见模块文档「未确认」第 3 条）。
 pub const X_TEXT: i32 = 160;
 
-/// 背景条层的 x（`SEL_BAR1`，`pasbar.t32`）。全表恒定 136。
-pub const X_BACKGROUND: i32 = 136;
+/// 背景条层的 x（`SEL_BAR1`，`pasbar.t32`）。全表恒定 139。
+pub const X_BACKGROUND: i32 = 139;
 
 /// 文本层相对「行锚点」的 y 偏移：`文本_y = 锚点_y - 1`。
 ///
 /// 三层共用同一个行锚点，各自只差一个贴图基线（`docs/32` §3.2 规律 2）。
+/// 原版 `CGMan::CreateTextObj` 的第 2 个 int 实参**就是表 B 的 y**
+/// （`4281c5`/`4281cd`：`*(_DWORD *)&v6[v10]` / `*(_DWORD *)((char *)v7 + v9)`
+/// 都指向表 B），所以这条不是拟合出来的，是实参本身。
+///
+/// 它的语义是**文字行顶**、不是基线：`docs/12` §3.4 已核
+/// `基线 = 字体表项 +80(tmAscent) + 起始Y`，`fmt-font` 的 `GlyphBitmap::top`
+/// 也是「相对行顶」（`font.rs` 注释「定位在 (0, ascent)」）。
 pub const Y_TEXT_OFFSET: i32 = -1;
 
-/// 背景条层相对行锚点的 y 偏移：`背景_y = 锚点_y - 3`。
-pub const Y_BACKGROUND_OFFSET: i32 = -3;
+/// 高亮条层相对行锚点的 y 偏移：`高亮_y = 锚点_y - 3`。
+///
+/// 25 高的红条比 20 高的文字高 5px，上下各让 2（向下取整），所以取 `-3`：
+///
+/// ```text
+/// 红条   [锚点-3, 锚点+22)   25px   中心 锚点+9.5
+/// 文字   [锚点-1, 锚点+19)   20px   中心 锚点+9.0    ← 差 0.5px，即「居中」
+/// ```
+///
+/// 对齐测试 [`tests::choice_text_is_centered_within_the_red_sel_bar2`] 就是钉这条。
+pub const Y_HIGHLIGHT_OFFSET: i32 = -3;
+
+/// 背景条层相对行锚点的 y 偏移：`背景_y = 锚点_y + 0`。
+///
+/// `pasbar.t32` 只有最底一行有像素（下划线），所以它贴的是**行底**：
+/// 条顶 = 锚点，下划线落在 `锚点+19`，和文字最后一行（`锚点+18`）齐平。
+pub const Y_BACKGROUND_OFFSET: i32 = 0;
 
 /// `SEL_BAR1`（`pasbar.t32`）尺寸，读 `.t32` 头实测（`docs/32` §1）。
 pub const SEL_BAR1_SIZE: (u32, u32) = (360, 20);
 /// `SEL_BAR2`（`pasel.t32`）尺寸，读 `.t32` 头实测（`docs/32` §1）。
 pub const SEL_BAR2_SIZE: (u32, u32) = (375, 25);
+
+/// 选项文字的字号（= `BODY_CELL_HEIGHT`；`docs/39` 已核 `MulDiv(15,96,72) = 20`）。
+///
+/// 选项文本是 `CGMan::CreateTextObj` 直接建的 20px 文本对象（`docs/32` §5），
+/// 用**行顶**定位（`docs/12` §3.4：`基线 = tmAscent + 起始Y`），
+/// 所以在屏幕上的纵向跨度是 `[text_y, text_y + 20)`。
+///
+/// 它是「文字是否在 25px 红条里居中」这条判据的另一半 —— 没有它就算不出版心。
+pub const CHOICE_TEXT_HEIGHT: i32 = 20;
 
 /// 选中行文字用的色号：`\c(4)`。
 ///
@@ -223,22 +279,23 @@ impl ChoiceWindow {
 ///
 /// # 为什么只存锚点 y
 ///
-/// 三层（高亮条 / 文本 / 背景条）的 x 分别恒为 139 / 160 / 136，y 分别是
-/// `锚点` / `锚点-1` / `锚点-3` —— 这是 `docs/32` §3.2 的「规律 2」，
-/// 全 5 档 × 每档所有行无一例外。把三个 y 都存下来就等于把同一个事实写三遍，
-/// 改一处忘两处。所以只存锚点，另外两个由方法算。
+/// 三层（高亮条 `SEL_BAR2` / 文本 / 背景条 `SEL_BAR1`）的 x 分别恒为
+/// 136 / 160 / 139，y 分别是 `锚点-3` / `锚点-1` / `锚点` —— 这是
+/// `docs/32` §3.2 的「规律 2」+ §14 的层归属更正，全 5 档 × 每档所有行无一例外。
+/// 把三个 y 都存下来就等于把同一个事实写三遍，改一处忘两处。所以只存锚点，
+/// 另外两个由方法算。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChoiceRow {
     /// 行下标（0 起）
     pub index: usize,
-    /// 行锚点 y（= 高亮条层的 y，屏幕坐标）
+    /// 行锚点 y（三层共同基准，屏幕坐标）
     pub anchor_y: i32,
 }
 
 impl ChoiceRow {
-    /// 高亮条 `SEL_BAR2` 该行的左上角 `(x, y)`。
+    /// 高亮条 `SEL_BAR2` 该行的左上角 `(x, y)`（`y = 锚点 - 3`）。
     pub const fn highlight_pos(self) -> (i32, i32) {
-        (X_HIGHLIGHT, self.anchor_y)
+        (X_HIGHLIGHT, self.highlight_y())
     }
 
     /// 文本该行的绘制原点 `(x, y)`（`text_y = 锚点 - 1`）。
@@ -249,12 +306,17 @@ impl ChoiceRow {
         (X_TEXT, self.text_y())
     }
 
-    /// 背景条 `SEL_BAR1` 该行的左上角 `(x, y)`（`y = 锚点 - 3`）。
+    /// 背景条 `SEL_BAR1` 该行的左上角 `(x, y)`（`y = 锚点 + 0`）。
     pub const fn background_pos(self) -> (i32, i32) {
         (X_BACKGROUND, self.background_y())
     }
 
-    /// 文本行 y（屏幕坐标）。
+    /// 高亮条 y（屏幕坐标）。25px 红条的**贴图顶边**。
+    pub const fn highlight_y(self) -> i32 {
+        self.anchor_y + Y_HIGHLIGHT_OFFSET
+    }
+
+    /// 文本行 y（屏幕坐标）。是**文字行顶**（基线 = 行顶 + 字体 tmAscent）。
     pub const fn text_y(self) -> i32 {
         self.anchor_y + Y_TEXT_OFFSET
     }
@@ -403,19 +465,26 @@ impl ChoiceLayout {
         self.rows.get(i).map(|r| r.highlight_pos())
     }
 
-    /// 鼠标命中：`(x, y)` 落在第几行的**背景条矩形**里。
+    /// 鼠标命中：`(x, y)` 落在第几行的**命中矩形**里。
     ///
-    /// # 为什么是「背景条矩形」而不是「文本矩形」
+    /// # 命中矩形 = `SEL_BAR2`（375×25 红条）的矩形
     ///
     /// `docs/10` §1 第 4 行（`:22`）给的判据是
-    /// 「鼠标命中走**对象矩形** + **索引顺序 = 优先级**」，而 `docs/10` §5
-    /// （`:557`）进一步说命中对象是「该选项当前显示的**文本对象**」。
+    /// 「鼠标命中走**对象矩形** + **索引顺序 = 优先级**」。具体是哪个对象，
+    /// `sub_402070` 给了唯一答案（`0x402070`）：
     ///
-    /// 两者在本模块里落到同一个矩形：`SEL_BAR1` 是每行一张的**背景条**
-    /// （`360×20`），`row.text_pos()` 的 y 与 `row.background_pos()` 的 y
-    /// 同源（都来自同一行锚点），文本宽度永远不超过条宽 ——
-    /// 而原版 `GetClickedIndex` 取的是**控件矩形**，不是字形包围盒。
-    /// 所以用背景条矩形命中，既覆盖文本所在区域，又与「控件矩形」一致。
+    /// ```c
+    /// sub_401DB0(idx, &rc, 0);          // 0x401DB0：CGMan::GetRect(this[11], this[18][idx])
+    /// return rc.left <= pt->x && pt->x < rc.right && rc.top <= pt->y && pt->y < rc.bottom;
+    /// ```
+    ///
+    /// `this[18]` = `sub_427B70` 里 `CopyGObj(*v39, 0)` 那一族，而 `*v39` 是
+    /// **"SEL_BAR2" 键**开出来的对象（`0x42803B`），即 `pasel.t32` 375×25，
+    /// 摆位用表 C `(136, 锚点-3)`。所以命中矩形 = **红条矩形**，不是背景条。
+    ///
+    /// ⚠ 2026-12-11 更正：这里原先用 `SEL_BAR1_SIZE`（360×20）@ `background_pos()`，
+    /// 与汇编不符（对象错了、位置也跟着错）。改坐标后必须同步改命中，
+    /// 否则「红条画在哪」和「点哪算选中」会差 3px（上沿）/3px（左沿）。
     ///
     /// # 为什么要 `count`
     ///
@@ -424,14 +493,15 @@ impl ChoiceLayout {
     ///
     /// # `y` 开区间
     ///
-    /// 上闭下开 `[y, y+h)`：相邻两行之间没有缝（行距恰好 20 的整数倍时），
+    /// 上闭下开 `[y, y+h)`：n=5 时行距 25 = 条高 25，相邻两行贴边，
     /// 用闭区间会让边界像素同时命中两行，取到哪一个取决于遍历顺序 ——
-    /// 那是不可预期的，所以要排除掉。
+    /// 那是不可预期的，所以要排除掉。（n=2/3/4 的行距比 25 大，
+    /// 行间留缝，缝里不命中任何行 —— 原版 `sub_401F00` 在缝里同样返回 -1。）
     pub fn hit_test(&self, count: usize, x: f32, y: f32) -> Option<usize> {
         let n = self.count.min(count);
-        let (bw, bh) = SEL_BAR1_SIZE;
+        let (bw, bh) = SEL_BAR2_SIZE;
         self.rows.iter().take(n).find_map(|row| {
-            let (rx, ry) = row.background_pos();
+            let (rx, ry) = row.highlight_pos();
             let x0 = rx as f32;
             let y0 = ry as f32;
             (x >= x0 && x < x0 + bw as f32 && y >= y0 && y < y0 + bh as f32).then_some(row.index)
@@ -445,13 +515,33 @@ impl ChoiceLayout {
     /// | 层 | priority | 数量 |
     /// |---|---|---|
     /// | 窗口底图 | `0x1110` | 1 |
-    /// | 背景条 `SEL_BAR1` | `0x1111` | n（每行一个） |
+    /// | 背景条 `SEL_BAR1` | `0x1111` | n（每行一个，**光标行不画**） |
     /// | 高亮条 `SEL_BAR2` | `0x1112` | 1（只有光标行） |
     /// | 文本 | `0xF000` | n（在 `labels` 里，永远最后画） |
     ///
     /// 这就是 `docs/32` §1/§4 的两条 priority 结论的落地：高亮条压在背景条上、
     /// 文本压在两者之上。`labels` 单独成一个列表而不是塞进 `sprites`，
     /// 是因为文本**没有贴图**，走的是另一条绘制路径。
+    ///
+    /// # 光标行为什么不画 `SEL_BAR1`
+    ///
+    /// `sub_402130`（`0x402130`，逐行刷新可见性）有明显的两支：
+    ///
+    /// ```c
+    /// if ( row != this[14] || (flags[row] & 4) ) {      // A 支：非选中行 / 禁用行
+    ///     Show(man, this[17][row], v13 == 0 ? vis : 0); //   SEL_BAR1 显示
+    ///     Show(man, this[18][row], 0);                  //   SEL_BAR2 隐藏
+    /// } else {                                          // B 支：选中且启用
+    ///     Show(man, this[17][row], (flags[row] & 0x10) ? vis : 0); // SEL_BAR1 隐藏
+    ///     Show(man, this[18][row], vis);                //   SEL_BAR2 显示
+    /// }
+    /// ```
+    ///
+    /// 真实行的 `flags` 恒为 0（`sub_427B70` 先把 `flags[0..count+4]` 全清 0，
+    /// 只有第 `count`/`count+1`/`count+3` 三个人造项才写 `0x80000000`/`8`/`4`），
+    /// 所以 `flags[row] & 0x10 == 0` ⇒ **选中行的 `SEL_BAR1` 一定是隐藏的**。
+    /// 这也符合贴图内容：`pasbar.t32` 只有一条淡青色下划线，红色高亮条
+    /// 盖上去以后那根线还从 alpha 217 的红条里透出来 —— 那是复刻里多出来的东西。
     ///
     /// # `cursor`
     ///
@@ -481,8 +571,14 @@ impl ChoiceLayout {
                 row: None,
             });
 
-            // ② 每行的背景条（固定不动；原版 `OpenGObj(..., 1)` 独立实例 → 每行一份）
+            // ② 每行的背景条（固定不动；原版 `CopyGObj(*v38, 1)` → 每行一份）
+            //
+            // 光标行**不画**：`sub_402130` B 支把选中行的 `SEL_BAR1` 明确隐藏
+            // （见上方「光标行为什么不画 SEL_BAR1」）。
             for row in self.rows.iter().take(n) {
+                if cursor == Some(row.index) {
+                    continue;
+                }
                 let (x, y) = row.background_pos();
                 sprites.push(ChoiceSprite {
                     layer: ChoiceLayer::Background,
@@ -495,11 +591,12 @@ impl ChoiceLayout {
                 });
             }
 
-            // ③ 唯一那条高亮条，只出现在光标行（原版 `OpenGObj(..., 0)` 共享实例）
+            // ③ 唯一那条高亮条，只出现在光标行（原版 `CopyGObj(*v39, 0)`）
             //
-            // 原版是「一条」而不是「每行一条」：`sub_402750` 每帧把**同一个**
-            // 对象移动到当前项的位置（`docs/32` §4/§6.3）。这里照抄成 1 个 sprite，
-            // 位置取光标行的目标坐标。
+            // 原版给每行都复制了一份 `SEL_BAR2`，但 `sub_402130` A/B 两支把
+            // 非光标行的全部 `Show(..., 0)` 隐藏，屏幕上同时只有光标行那一条
+            // 可见 —— 所以这里按「1 个 sprite」出图等价，位置取光标行的目标
+            // `(136, 锚点-3)`（表 C；见 [`X_HIGHLIGHT`] 的更正说明）。
             if let Some(k) = cursor {
                 let (x, y) = self.highlight_target(k).unwrap_or((X_HIGHLIGHT, 0));
                 sprites.push(ChoiceSprite {
@@ -890,10 +987,15 @@ mod tests {
         }
     }
 
-    /// 三层坐标换算：x 恒为 139/160/136，文本 `y=锚点-1`、背景 `y=锚点-3`。
+    /// 三层坐标换算：x 恒为 136/160/139，高亮 `y=锚点-3`、文本 `y=锚点-1`、背景 `y=锚点`。
     ///
-    /// 这是 `docs/32` §3.2 的「规律 1 和 2」：x 与选项数无关，
-    /// 三层共享同一个行锚点。全 5 档 × 所有行逐一验算，不抽样。
+    /// 这是 `docs/32` §3.2 的「规律 1 和 2」+ §14 的层归属更正：
+    /// x 与选项数无关，三层共享同一个行锚点。全 5 档 × 所有行逐一验算，不抽样。
+    ///
+    /// ⚠ 2026-12-11 更正：原先高亮 x 写 139、背景 x 写 136，是把表 A（139）当成了
+    /// `SEL_BAR2`。IDA 复核 `0x42816E` / `0x428183` 两次 `Move` 的实参 + 解码两张
+    /// 贴图像素（`pasel` 是红色实心、`pasbar` 只有下划线），双重证据见
+    /// [`X_HIGHLIGHT`] 的文档。
     #[test]
     fn layer_offsets_and_x_are_constant_across_all_n() {
         for n in 1..=MAX_OPTIONS {
@@ -901,8 +1003,8 @@ mod tests {
             for row in l.rows() {
                 assert_eq!(
                     row.highlight_pos(),
-                    (139, row.anchor_y),
-                    "n={n} 行{} 的高亮条坐标",
+                    (136, row.anchor_y - 3),
+                    "n={n} 行{} 的高亮条坐标（x=136，y=锚点-3）",
                     row.index
                 );
                 assert_eq!(
@@ -913,17 +1015,107 @@ mod tests {
                 );
                 assert_eq!(
                     row.background_pos(),
-                    (136, row.anchor_y - 3),
-                    "n={n} 行{} 的背景条坐标（y=锚点-3）",
+                    (139, row.anchor_y),
+                    "n={n} 行{} 的背景条坐标（x=139，y=锚点）",
                     row.index
                 );
+                assert_eq!(row.highlight_y(), row.anchor_y - 3);
                 assert_eq!(row.text_y(), row.anchor_y - 1);
-                assert_eq!(row.background_y(), row.anchor_y - 3);
+                assert_eq!(row.background_y(), row.anchor_y);
             }
         }
+
+        // n=1 的**绝对坐标**必须等于反编译常量表的原值（0x427B8F 段的三张表）：
+        //   表 C = 高亮条 (136, 189) / 表 B = 文本 (160, 191) / 表 A = 背景条 (139, 192)
+        // 这条钉的是「层 ↔ 表」的对应关系 —— 如果有人把三个 x 再对调回去，这里必红。
+        let one = ChoiceLayout::new(1);
+        let row = one.row(0).expect("n=1 有且只有一行");
+        assert_eq!(row.highlight_pos(), (136, 189), "n=1 高亮条 = 表 C 原值");
+        assert_eq!(row.text_pos(), (160, 191), "n=1 文本 = 表 B 原值");
+        assert_eq!(row.background_pos(), (139, 192), "n=1 背景条 = 表 A 原值");
+
         // 贴图尺寸也一并钉住（`.t32` 头实测）
         assert_eq!(SEL_BAR1_SIZE, (360, 20));
         assert_eq!(SEL_BAR2_SIZE, (375, 25));
+        assert_eq!(CHOICE_TEXT_HEIGHT, 20);
+    }
+
+    /// **对齐铁律**：20px 的文字必须落在 25px 的红色 `SEL_BAR2` 里、且垂直居中（±1px）。
+    ///
+    /// # 这条测试为什么存在
+    ///
+    /// 玩家实测：选项文字**贴着红色高亮条的上沿**，条下方空出一截（红条在第 1 行、
+    /// 第 2 行都一样偏）。根因不是美术，而是本模块把两张条的坐标表配错了：
+    /// 红条 375×25（`SEL_BAR2`）被摆在 `(139, 锚点)` —— 跨度 `[锚点, 锚点+25)`，
+    /// 中心 `锚点+12.5`；而文字 20px 在 `[锚点-1, 锚点+19)`，中心 `锚点+9`。
+    /// 文字因此比条心高了 **3.5px**，看起来就是「贴上沿、下面空」。
+    ///
+    /// 正确的原版关系（`docs/32` §3.2 + §14）：红条 `[锚点-3, 锚点+22)`，中心
+    /// `锚点+9.5`；文字中心 `锚点+9` —— 差 0.5px，即**居中**（原版取整向下）。
+    ///
+    /// # 判据用「2×中心」避免浮点
+    ///
+    /// `中心 = 顶 + 高/2` → 比较 `2*中心 = 2*顶 + 高`。差 1px 的容差 ⇒
+    /// `|2*条心 - 2*文字心| <= 2`。（当前实数差 0.5px ⇒ 2×差 = 1。）
+    #[test]
+    fn choice_text_is_centered_within_the_red_sel_bar2() {
+        for n in 1..=MAX_OPTIONS {
+            let l = ChoiceLayout::new(n);
+            for row in l.rows() {
+                let (bar_x, bar_y) = row.highlight_pos();
+                let bar_h = SEL_BAR2_SIZE.1 as i32; // 25
+                let bar_bottom = bar_y + bar_h; // 开区间下沿
+                let text_top = row.text_y();
+                let text_bottom = text_top + CHOICE_TEXT_HEIGHT; // 20
+
+                // ① 文字必须整块落在红条**可见范围**内（贴图 25 行全有像素，见像素解码）
+                assert!(
+                    text_top >= bar_y,
+                    "n={n} 行{}：文字顶 {text_top} 跑到红条上沿 {bar_y} 上面去了",
+                    row.index
+                );
+                assert!(
+                    text_bottom <= bar_bottom,
+                    "n={n} 行{}：文字底 {text_bottom} 超出红条下沿 {bar_bottom}",
+                    row.index
+                );
+
+                // ② 垂直居中，容差 ±1px（用 2×中心比较，全整数）
+                let bar_center2 = bar_y + bar_bottom;
+                let text_center2 = text_top + text_bottom;
+                let delta2 = (bar_center2 - text_center2).abs();
+                assert!(
+                    delta2 <= 2,
+                    "n={n} 行{}：文字相对红条不居中（文字心 {text_center2}/2 vs 条心 \
+                     {bar_center2}/2，差 {}px，容差 1px）；\
+                     红条 (x={bar_x}, y={bar_y}, {bar_h}px)，文字 (x={}, y={text_top}, \
+                     {CHOICE_TEXT_HEIGHT}px)",
+                    row.index,
+                    delta2 as f32 / 2.0,
+                    row.text_pos().0,
+                );
+            }
+        }
+    }
+
+    /// 反向守护：**旧的错误摆法必须被上面那条测试判红**。
+    ///
+    /// 直接构造「红条摆在 (139, 锚点)」这个历史错误的矩形，算一遍居中度，
+    /// 断言它超差 —— 这样如果有人把常量改回去，不只 centering 测试会红，
+    /// 这条也会指出「这不是能容忍的偏差，而是 3px 级」。
+    #[test]
+    fn the_old_wrong_highlight_offset_is_detectably_off_center() {
+        let l = ChoiceLayout::new(2);
+        let row = l.row(0).expect("n=2 有两行");
+        let old_bar_y = row.anchor_y; // 旧实现：高亮条 y = 锚点
+        let bar_center2 = old_bar_y + (old_bar_y + SEL_BAR2_SIZE.1 as i32);
+        let text_center2 = row.text_y() + (row.text_y() + CHOICE_TEXT_HEIGHT);
+        let delta2 = (bar_center2 - text_center2).abs();
+        assert!(
+            delta2 > 2,
+            "若旧摆法（红条 y=锚点）仍在容差内，说明居中判据根本钉不住错位"
+        );
+        assert_eq!(delta2, 7, "旧摆法的偏差应为 3.5px（2×中心差 7）");
     }
 
     /// 窗口局部坐标对照 `docs/32` §3.3 的表。
@@ -948,14 +1140,16 @@ mod tests {
 
         // 每档**实际用的**窗口都装得下自己的内容。
         //
-        // 内容高 = 行数间距之和 + 背景条高 = `(n-1)*行距 + 20`。这是常量表与
-        // `.t32` 头尺寸两者直接相减，不是推断。实测就三档：
+        // 内容高 = 行数间距之和 + **红条高（`SEL_BAR2` 25）** =
+        // `(n-1)*行距 + 25`。一行里最高的层就是红色高亮条（`pasel` 25 高，
+        // 且从 `锚点-3` 起），背景条 20 高、文字 20 高都更矮，所以取 25。
+        // 这是常量表与 `.t32` 头尺寸两者直接相减，不是推断。实测就三档：
         //
         // ```text
-        // n=1  20  <= 116 (WIN1)
-        // n=3  2*28+20 = 76  <= 116 (WIN1)
-        // n=4  3*30+20 = 110 <= 166 (WIN2)
-        // n=5  4*25+20 = 120 <= 166 (WIN2)
+        // n=1  25  <= 116 (WIN1)
+        // n=3  2*28+25 = 81  <= 116 (WIN1)
+        // n=4  3*30+25 = 115 <= 166 (WIN2)
+        // n=5  4*25+25 = 125 <= 166 (WIN2)
         // ```
         //
         // ⚠ `docs/32` §1 里「4 行用 WIN1 会溢出」那句（`110 + 顶部留白 > 116`）
@@ -963,7 +1157,7 @@ mod tests {
         // 逆向出来的量，把它写进断言就等于替文档背书。
         for n in 1..=MAX_OPTIONS {
             let l = ChoiceLayout::new(n);
-            let content = (n as i32 - 1) * l.row_spacing() + SEL_BAR1_SIZE.1 as i32;
+            let content = (n as i32 - 1) * l.row_spacing() + SEL_BAR2_SIZE.1 as i32;
             let window_height = l.window().size().1 as i32;
             assert!(
                 content <= window_height,
@@ -1082,7 +1276,11 @@ mod tests {
 
     // ---------------------------------------------------------------- 绘制计划
 
-    /// 绘制计划的构成与顺序：窗口 1 + 背景条 n + 高亮条 1 + 文本 n。
+    /// 绘制计划的构成与顺序：窗口 1 + 背景条（n，光标行除外）+ 高亮条 1 + 文本 n。
+    ///
+    /// ⚠ 光标行的 `SEL_BAR1` 不画：`sub_402130` B 支对「选中且启用」的行明确
+    /// `Show(..., 0)` 隐藏背景条（真实行 `flags==0`，`flags & 0x10` 不成立），
+    /// 见 [`ChoiceLayout::draw_plan`] 的「光标行为什么不画 SEL_BAR1」。
     #[test]
     fn draw_plan_has_one_window_one_bar_per_row_and_one_highlight() {
         for n in 1..=MAX_OPTIONS {
@@ -1093,8 +1291,8 @@ mod tests {
             assert_eq!(plan.count_layer(ChoiceLayer::Window), 1, "n={n} 窗口底图");
             assert_eq!(
                 plan.count_layer(ChoiceLayer::Background),
-                n,
-                "n={n} 背景条每行一个"
+                n - 1,
+                "n={n} 背景条：光标行（0）不画，其余 n-1 行各一条"
             );
             assert_eq!(
                 plan.count_layer(ChoiceLayer::Highlight),
@@ -1114,8 +1312,8 @@ mod tests {
             assert_eq!((win.width, win.height), l.window().size());
             assert_eq!(win.row, None, "窗口不属于任何一行");
 
-            // 每行背景条的位置 = 版式给的坐标，且每行恰好一条
-            for row in l.rows() {
+            // 非光标行：位置 = 版式给的坐标，每行恰好一条
+            for row in l.rows().iter().filter(|r| r.index != 0) {
                 let bars: Vec<&ChoiceSprite> = plan
                     .sprites
                     .iter()
@@ -1130,12 +1328,22 @@ mod tests {
                     "背景条尺寸取 .t32 头实测值"
                 );
             }
+            // 光标行：一条背景条都不该有（`sub_402130` B 支隐藏）
+            assert_eq!(
+                plan.sprites
+                    .iter()
+                    .filter(|s| s.layer == ChoiceLayer::Background && s.row == Some(0))
+                    .count(),
+                0,
+                "n={n} 光标行 0 的背景条必须被隐藏"
+            );
         }
     }
 
-    /// 高亮条只有 1 条，且跟着光标行移动（`sub_402750` 的语义）。
+    /// 高亮条只有 1 条，且跟着光标行移动（`sub_402130` A/B 两支的净效果）。
     #[test]
-    fn highlight_follows_the_cursor_row() {        let options = opts(4);
+    fn highlight_follows_the_cursor_row() {
+        let options = opts(4);
         let l = ChoiceLayout::new(4);
         for cursor in 0..4 {
             let plan = l.draw_plan(&options, Some(cursor));
@@ -1143,11 +1351,16 @@ mod tests {
             assert_eq!(hl.resource, SEL_BAR2_RESOURCE);
             assert_eq!((hl.width, hl.height), SEL_BAR2_SIZE);
             assert_eq!(hl.row, Some(cursor), "高亮条必须落在光标行");
+            // ⚠ 2026-12-11：原先钉的是 `(X_HIGHLIGHT, row_y)`，等于把「红条摆在
+            // 行锚点上」这个**错位 3px 的坏摆法**写进了测试。修正后红条的 y 是
+            // `锚点 + Y_HIGHLIGHT_OFFSET(-3)` —— 只有这样才能让 20px 字在 25px
+            // 条里居中（见 `choice_text_is_centered_within_the_red_sel_bar2`）。
             assert_eq!(
                 (hl.x, hl.y),
-                (X_HIGHLIGHT, l.row_y(cursor)),
-                "高亮条位置 = (139, 该行锚点)"
+                (X_HIGHLIGHT, l.row_y(cursor) + Y_HIGHLIGHT_OFFSET),
+                "高亮条位置 = (136, 该行锚点 - 3)"
             );
+            assert_eq!((hl.x, hl.y), l.row(cursor).unwrap().highlight_pos());
         }
 
         // 没光标 → 不画高亮条（原版 this[14] == -1 的初态）
@@ -1222,8 +1435,8 @@ mod tests {
         let plan = l.draw_plan(&opts(3), Some(2));
         assert_eq!(
             plan.count_layer(ChoiceLayer::Background),
-            3,
-            "只画给得出的 3 行"
+            2,
+            "只画给得出的 3 行，且光标行 2 的那条背景条被隐藏（3-1=2）"
         );
         assert_eq!(plan.labels.len(), 3);
         assert_eq!(plan.count_layer(ChoiceLayer::Highlight), 1);
@@ -1232,6 +1445,11 @@ mod tests {
         // 光标落在版式有、文本没有的那一行（4）：按「无选中」处理
         let plan = l.draw_plan(&opts(3), Some(4));
         assert_eq!(plan.count_layer(ChoiceLayer::Highlight), 0);
+        assert_eq!(
+            plan.count_layer(ChoiceLayer::Background),
+            3,
+            "没有有效光标 ⇒ 每行都画背景条"
+        );
     }
 
     // ---------------------------------------------------------------- 缓动
@@ -1276,25 +1494,29 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // hit_test：鼠标命中（`docs/10` §1/§5）
+    // hit_test：鼠标命中（`docs/10` §1/§5，`sub_402070`/`sub_401DB0`）
     // -----------------------------------------------------------------
 
-    /// 每行的背景条矩形都要能命中到**那一行自己的下标**。
+    /// 每行的**命中矩形**（375×25 红条）都要命中到**那一行自己的下标**。
     ///
     /// 这条是「鼠标移到选项上要出高亮条」的地基：命中错了就会高亮错行。
+    ///
+    /// ⚠ 命中对象是 `SEL_BAR2`（红条）而不是 `SEL_BAR1`：`sub_402070` 走
+    /// `sub_401DB0` → `CGMan::GetRect(this[11], this[18][idx])`，`this[18]` 就是
+    /// `SEL_BAR2` 那一族（见 [`ChoiceLayout::hit_test`] 的文档）。
     #[test]
     fn hit_test_maps_each_row_rect_to_its_own_index() {
         for n in 1..=5usize {
             let l = ChoiceLayout::new(n);
             for i in 0..n {
                 let row = l.row(i).expect("版式行必须存在");
-                let (rx, ry) = row.background_pos();
+                let (rx, ry) = row.highlight_pos();
                 // 取矩形内两个点：左上角内 1px、右下角内 1px
                 for (x, y) in [
                     (rx as f32 + 1.0, ry as f32 + 1.0),
                     (
-                        rx as f32 + SEL_BAR1_SIZE.0 as f32 - 1.0,
-                        ry as f32 + SEL_BAR1_SIZE.1 as f32 - 1.0,
+                        rx as f32 + SEL_BAR2_SIZE.0 as f32 - 1.0,
+                        ry as f32 + SEL_BAR2_SIZE.1 as f32 - 1.0,
                     ),
                 ] {
                     assert_eq!(
@@ -1303,6 +1525,34 @@ mod tests {
                         "n={n} 第 {i} 行矩形内 ({x},{y}) 应命中第 {i} 行"
                     );
                 }
+            }
+        }
+    }
+
+    /// 命中矩形必须**盖住文字**：文字左上角那一点要能点中那一行。
+    ///
+    /// 这是「看到的那一行 = 点得到的那一行」的直接判据 —— 红条比文字宽（375 vs
+    /// 文本层起于 160），如果哪天有人把命中矩形换回 360×20 的 `SEL_BAR1`，
+    /// 文字左端 `x=160` 仍在范围内、但 `y` 会从红条上沿的 `锚点-3` 变成 `锚点`，
+    /// 这条就会把「贴着上沿那 3px 点不中」抓出来。
+    #[test]
+    fn hit_test_covers_the_text_top_edge() {
+        for n in 1..=MAX_OPTIONS {
+            let l = ChoiceLayout::new(n);
+            for i in 0..n {
+                let row = l.row(i).expect("版式行必须存在");
+                let (tx, ty) = row.text_pos();
+                assert_eq!(
+                    l.hit_test(n, tx as f32, ty as f32),
+                    Some(i),
+                    "n={n} 第 {i} 行：文字左上角 ({tx},{ty}) 必须可命中"
+                );
+                // 文字行底那一行（20px 字 ⇒ 最后一行像素是 ty+19）
+                assert_eq!(
+                    l.hit_test(n, tx as f32, (ty + CHOICE_TEXT_HEIGHT - 1) as f32),
+                    Some(i),
+                    "n={n} 第 {i} 行：文字底边必须可命中"
+                );
             }
         }
     }
@@ -1316,8 +1566,8 @@ mod tests {
         let l = ChoiceLayout::new(5);
         // 第 0 行矩形下方 1px：要么是缝（None），要么是第 1 行（Some(1)），
         // 绝不是第 0 行
-        let (_, ry0) = l.row(0).unwrap().background_pos();
-        let below = ry0 as f32 + SEL_BAR1_SIZE.1 as f32;
+        let (_, ry0) = l.row(0).unwrap().highlight_pos();
+        let below = ry0 as f32 + SEL_BAR2_SIZE.1 as f32;
         let hit = l.hit_test(5, X_HIGHLIGHT as f32, below);
         assert_ne!(hit, Some(0), "第 0 行矩形下方不该再命中第 0 行");
         if let Some(k) = hit {
@@ -1332,7 +1582,7 @@ mod tests {
     fn hit_test_respects_count_not_layout_count() {
         let l = ChoiceLayout::new(5);
         let row3 = l.row(3).unwrap();
-        let (rx, ry) = row3.background_pos();
+        let (rx, ry) = row3.highlight_pos();
         let x = rx as f32 + 1.0;
         let y = ry as f32 + 1.0;
         // 版式有 5 行，但只有 3 个选项 → 第 3 行不该被命中
@@ -1344,15 +1594,14 @@ mod tests {
     #[test]
     fn hit_test_rejects_outside_points() {
         let l = ChoiceLayout::new(3);
-        let (rx, ry) = l.row(0).unwrap().background_pos();
+        let (rx, ry) = l.row(0).unwrap().highlight_pos();
         for (x, y) in [
-            (rx as f32 - 1.0, ry as f32 + 1.0),                       // 左外
-            (rx as f32 + 1.0, ry as f32 - 1.0),                       // 上外
-            (rx as f32 + 1.0, ry as f32 + SEL_BAR1_SIZE.1 as f32 + 100.0), // 下远
+            (rx as f32 - 1.0, ry as f32 + 1.0), // 左外
+            (rx as f32 + 1.0, ry as f32 - 1.0), // 上外
+            (rx as f32 + 1.0, ry as f32 + SEL_BAR2_SIZE.1 as f32 + 100.0), // 下远
         ] {
             let hit = l.hit_test(3, x, y);
             assert_ne!(hit, Some(0), "({x},{y}) 不该命中第 0 行");
         }
     }
-
 }
