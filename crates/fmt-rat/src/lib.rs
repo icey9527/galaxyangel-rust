@@ -464,12 +464,49 @@ impl Rat {
     ///
     /// 这就是反编译里的兜底逻辑（`if (!v8) this[39] = v7 - 1;`）。
     /// `frame == 0` 的畸形数据返回 0，不 panic。
+    ///
+    /// # ⚠ 它**不是**「`.rat` 自己停住的那一帧」
+    ///
+    /// 机器码（`Iks2DGrp.dll` `CGRatObj::Update` = `sub_62094A10`，`0x62094C2B`）里
+    /// `+0x9C`（= `fade_out`）只是 **effect 播放头在「淡出段」里的上限**：
+    /// 播放头走到它时对象调 `Show(0)` 隐藏（`0x62094BD4`）。
+    /// 「显示中停住的那一帧」是 [`Rat::rest_tick`]（= `fade_in`）。
+    ///
+    /// 所以本 crate 的两个 tick 各有各的用处，别混：
+    /// * 标题/过场这类「播到底」的场景 → [`Rat::end_tick`]
+    /// * ADV 里 `\RatShow` 之后的静止画面 → [`Rat::rest_tick`]
     pub fn end_tick(&self) -> u32 {
         if self.fade_out != 0 {
             u32::from(self.fade_out)
         } else {
             self.frame.saturating_sub(1)
         }
+    }
+
+    /// 静止帧 tick：`fade_in` —— effect 播放头**钳住并冻结**的那一帧。
+    ///
+    /// # 机器码依据（`Iks2DGrp.dll` `sub_62094A10`）
+    ///
+    /// ```asm
+    /// ; 0x62094BA6：bit1（正在淡入）置位时
+    /// mov  edx, [esi+0A0h]   ; effect 播放头
+    /// mov  ecx, [esi+98h]    ; ★ +0x98 = fade_in（装载时从 .rat 头 0x0C 拷来）
+    /// add  edx, edi          ; + 本帧 tick 数
+    /// cmp  edx, ecx
+    /// jl   loc_62094C2B      ; 还没到 → 继续推进
+    /// or   al, 4             ; 到点 → 置 bit2（下一帧转成 bit3「冻结」）
+    /// mov  [esi+0A0h], ecx   ; ★ 播放头钳在 fade_in
+    /// ```
+    ///
+    /// `0x62094D00..0x62094D32` 再把 bit2 换成 bit3 + `PostMessage(0x4845)`
+    /// （`RAT_EFFECT_FINISHED`）；`0x62094A8B` 处 `test byte [esi+7Ch],8 / jz`
+    /// 说明 bit3 置位后**整段 effect 播放头逻辑被跳过** —— 也就是
+    /// `state & 8 == 0` 的对象从这一刻起**不再采样关键帧**，值冻在 `fade_in`。
+    ///
+    /// 【数据现状】全部 958 个 `.rat` 载荷里 `fade_in <= end_tick`（958/958，
+    /// 实测脚本 `_tmp/fix-rat/fade_ranges.py`），所以这个值不会越过淡出段上限。
+    pub fn rest_tick(&self) -> u32 {
+        u32::from(self.fade_in)
     }
 
     /// 每帧毫秒数（反编译：`1000 / fps`）。
