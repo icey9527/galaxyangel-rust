@@ -1905,6 +1905,20 @@ impl AdvScene {
         let mut base = self.button_states;
         base.apply_auto(self.auto_mode);
         base.apply_rat_busy(self.rat_busy());
+        // Backlog 打开时 C 组 `↑`/`↓` 到边要**变灰**（`flags & 4` → 显 `b` 图）。
+        //
+        // `docs/93` §4.4 第 3 步：原版一进 Backlog 就把 `↓`（游标已停在最新端）
+        // 置 `4`，`↑` 按「历史是否超过 1 页」置 `0x40` 或 `4`；滚动时同步更新。
+        // `docs/93` §3.2 的显隐矩阵：`flags & 4` 的槽位隐藏 `normal`/`f`、显示 `b`。
+        //
+        // 之前这两个槽恒 `Normal` ⇒ 玩家看到的是「两颗箭头一直是亮的，但按了不动」，
+        // 与报告里「Backlog 上面的按钮显示不对」对得上。
+        //
+        // 判据用**只读** `can_prev`/`can_next`：每帧都会走到这里，
+        // 拿 `prev()/next()` 去试探会把游标每帧挪一行。
+        if self.in_backlog {
+            base.apply_backlog_edges(self.backlog.can_prev(), self.backlog.can_next());
+        }
         match self.buttons.as_ref() {
             Some(set) => ui_buttons::ButtonStates::with_hover_adv(
                 set,
@@ -7285,6 +7299,37 @@ mod tests {
         assert_eq!(scene.typing.speed(), TypeSpeed::Fast);
     }
 
+    /// 滚轮：上滚打开 Backlog、Backlog 里下滚往回翻。
+    ///
+    /// # 为什么这条要测
+    ///
+    /// 这是**移植侧扩展**（原版 ADV 的滚轮链在 `0x004181A6` 就被恒 0 的闸门挡死，
+    /// 见 [`InputEvent::Wheel`] 分支的长注释），所以没有任何机器码行为可以"顺带覆盖"它。
+    /// 而它的实际使用者是玩家 —— 一旦 `wheel_to_lines` 的符号约定改了，症状是
+    /// 「滚轮完全没反应」，静默失败、不报错。
+    ///
+    /// 判据分两半：**上滚**在非 Backlog 时打开、在 Backlog 里翻页；
+    /// **下滚**在非 Backlog 时什么都不做（不能推进台词）。
+    #[test]
+    fn wheel_up_opens_backlog_and_wheel_down_never_advances_text() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n@1(\nLine 2\n@@)\n}/");
+
+        // 非 Backlog 时下滚：不推进（原版就没有滚轮推进这一路）
+        let pages_before = scene.pages_shown;
+        scene.handle(InputEvent::Wheel { delta: -1 });
+        assert_eq!(scene.pages_shown, pages_before, "下滚不许推进台词");
+        assert!(!scene.in_backlog, "下滚不许打开 Backlog");
+
+        // 上滚 = 打开 Backlog（与 PageUp 同一条 `open_backlog`）
+        scene.handle(InputEvent::Wheel { delta: 1 });
+        assert!(scene.in_backlog, "上滚必须打开 Backlog");
+
+        // 补充两页历史后，Backlog 里上滚 = 翻页（`backlog.prev`）
+        scene.handle(InputEvent::Wheel { delta: -1 });
+        assert!(scene.in_backlog, "下滚不许把 Backlog 关掉");
+        // 只有两行时游标已在两端，`next()` 不动，这里只验证"不关闭"
+    }
+
     #[test]
     fn backlog_open_scroll_and_esc_close_gate_adv_advance() {
         let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n@1(\nLine 2\n@@)\n}/");
@@ -7367,6 +7412,156 @@ mod tests {
         assert!(
             bottom < 461,
             "Backlog 整页不得溢出 `BS_WIN`（底边 461），实际最低墨迹 y={bottom}"
+        );
+    }
+
+    /// ★「Backlog 上面的按钮显示不对」—— C 组 `↑`/`↓` 到边必须**变灰**（禁用态）。
+    ///
+    /// # 玩家症状
+    ///
+    /// 一进 Backlog，三颗按钮全是**亮的**：可是 `↓` 已经在最新端、`↑` 在一页以内
+    /// 也翻不动 —— 按了没反应，看起来就是「显示不对」。
+    ///
+    /// # 原版行为（机器码）
+    ///
+    /// `docs/93` §4.4 第 3 步（`sub_425BA0` `0x00425C9A..0x00425D38`）：
+    /// 进 Backlog 时把 `flags[2]`（`↓`）置 `4`，`flags[1]`（`↑`）按
+    /// 「历史是否超过 1 页」置 `0x40` 或 `4`；`ShowSlot`（`0x00402130`）对
+    /// `flags & 4` 的槽位隐藏 `normal`/`f`、显示 `b`（`docs/93` §3.2）。
+    ///
+    /// 这里从**玩家动作**出发验证：`PageUp` 开 Backlog → 看按钮状态 → 往上翻 → 再看。
+    #[test]
+    fn backlog_edges_turn_c_group_arrows_disabled() {
+        // ① 只有 2 行（一页）：↑ 和 ↓ 都不可滚 ⇒ 两颗都禁用
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n@1(\nLine 2\n@@)\n}/");
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog);
+        let visible = scene.button_visibility();
+        assert_eq!(
+            visible,
+            ui_buttons::Visible {
+                a: false,
+                b: false,
+                c: true,
+            }
+        );
+        let states = scene.button_states(visible);
+        assert_eq!(
+            states.get(ui_buttons::Group::C, ui_buttons::Icon::Up),
+            ui_buttons::State::Disabled,
+            "一页历史 ⇒ ↑ 不可滚 ⇒ 原版 `flags[1] = 4`（显 `pabtn22b` 灰图）"
+        );
+        assert_eq!(
+            states.get(ui_buttons::Group::C, ui_buttons::Icon::Down),
+            ui_buttons::State::Disabled,
+            "游标停在最新端 ⇒ ↓ 不可滚 ⇒ 原版 `flags[2] = 4`（显 b 灰图）"
+        );
+        assert_eq!(
+            states.get(ui_buttons::Group::C, ui_buttons::Icon::Back),
+            ui_buttons::State::Normal,
+            "↰ 是退出 Backlog，任何时候都可用（表里也没有它的 b 态）"
+        );
+
+        // ② 多页历史：↑ 可用（常态亮），↓ 仍禁用
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        for i in 0..40 {
+            scene.backlog.push(&[format!("行{i}")]);
+        }
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog);
+        let states = scene.button_states(scene.button_visibility());
+        assert_eq!(
+            states.get(ui_buttons::Group::C, ui_buttons::Icon::Up),
+            ui_buttons::State::Normal,
+            "历史超过一页 ⇒ ↑ 可滚 ⇒ 常态亮（原版 `flags[1] = 0x40`）"
+        );
+        assert_eq!(
+            states.get(ui_buttons::Group::C, ui_buttons::Icon::Down),
+            ui_buttons::State::Disabled,
+            "刚打开时 ↓ 一定禁用（游标在最新端）"
+        );
+
+        // ③ 往上翻一格：↓ 立刻变回可用
+        scene.handle(InputEvent::BacklogPrev);
+        let states = scene.button_states(scene.button_visibility());
+        assert_eq!(
+            states.get(ui_buttons::Group::C, ui_buttons::Icon::Down),
+            ui_buttons::State::Normal,
+            "往上翻一格之后 ↓ 就可滚了（原版滚动时同步清 `flags[2]` 的位 4）"
+        );
+
+        // ④ 一直翻到最旧端：↑ 变禁用
+        for _ in 0..80 {
+            if !scene.backlog.can_prev() {
+                break;
+            }
+            scene.handle(InputEvent::BacklogPrev);
+        }
+        let states = scene.button_states(scene.button_visibility());
+        assert_eq!(
+            states.get(ui_buttons::Group::C, ui_buttons::Icon::Up),
+            ui_buttons::State::Disabled,
+            "翻到最旧端之后 ↑ 必须禁用（原版 `flags[1]` 再置回 4）"
+        );
+    }
+
+    /// C 组按钮的**绘制**：到边时画的是 `b` 图（`id=27`），不是常态（`id=22`）。
+    ///
+    /// 这条补上「状态对了但画错图」的空档：`adv_button_visibility` / `button_states`
+    /// 都只到「要哪个态」，真正决定屏幕上那张图的是 [`ui_buttons::ButtonPlan`]。
+    /// 这里用一套假资源接进 [`AdvScene::emit_button_sprites`]，看它实际取了哪张。
+    #[test]
+    fn backlog_c_group_sprite_picks_b_texture_at_the_edge() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        for i in 0..40 {
+            scene.backlog.push(&[format!("行{i}")]);
+        }
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog);
+
+        // 只装 C 组用到的 5 个下标（20/21/22 + 26/27 两个 b 态）。
+        // 位置照抄 T32 头（`real_headers_match_documented_geometry` 已钉）。
+        let mut set = ui_buttons::ButtonSet::default();
+        for (id, name, x, y) in [
+            (20u32, "pabtn21.t32", 566i32, 412i32),
+            (21, "pabtn23.t32", 566, 342),
+            (22, "pabtn22.t32", 566, 370),
+            (26, "pabtn22b.t32", 566, 342),
+            (27, "pabtn23b.t32", 566, 370),
+        ] {
+            set.insert_for_test(id, name, x, y, 6416);
+            // 纹理句柄用 `Adv.tbl` 下标当 id，方便下面反查「画的是哪一张」。
+            scene
+                .button_tex
+                .insert(name.to_owned(), rt_gfx::TextureId(id));
+        }
+        scene.buttons = Some(set);
+
+        let mut sprites = Vec::new();
+        scene.emit_ui_overlay_sprites(&mut sprites);
+        let has = |id: u32| {
+            sprites
+                .iter()
+                .any(|s| s.texture == rt_gfx::TextureId(id))
+        };
+
+        assert!(has(20), "↰ 常态必须画");
+        assert!(has(21), "↑ 可滚 ⇒ 画常态 `id=21`");
+        assert!(has(27), "↓ 在最新端 ⇒ 必须画禁用态 `id=27` 那张 b 图");
+        assert!(
+            !has(22),
+            "↓ 的常态图（id=22）在这一帧不该出现 —— 出现就说明状态没生效"
+        );
+        assert!(!has(26), "↑ 可滚，不该画它的禁用态");
+
+        let down = sprites
+            .iter()
+            .find(|s| s.texture == rt_gfx::TextureId(27))
+            .expect("禁用态 ↓ 的 sprite");
+        assert_eq!(
+            (down.x, down.y),
+            (566.0, 370.0),
+            "禁用态的位置来自 `id=27` 的 T32 头，与常态同一格"
         );
     }
 

@@ -355,6 +355,64 @@ impl Backlog {
         self.read != old
     }
 
+    /// 向上翻**还会不会动**（只读，不改游标）—— C 组 `↑` 按钮的禁用判据。
+    ///
+    /// # 为什么要单独一个只读谓词，而不是「调一次 `prev()` 看返回值」
+    ///
+    /// 因为 `prev()` 会移动游标。按钮状态是**每帧**都要重算的
+    /// （`AdvScene::button_states` → `push_buttons`），拿它去试探就会
+    /// 每帧翻一行 —— 玩家看到的画面会自己滚动。
+    ///
+    /// # 与原版判据的对应
+    ///
+    /// `docs/93` §4.4 第 3 步：进入 Backlog 时 `↑` 槽 `flags[1]` 按
+    /// 「历史是否超过 1 页」置 `0x40`（可滚 + 长按连发）或 `4`（禁用，显 `pabtn22b`）。
+    /// 等价说法就是「`prev()` 还能不能前进一格」，所以这里与 [`Backlog::prev`]
+    /// 的边界判断**必须逐步一致**（有 `can_prev_next_agree_with_real_moves` 钉住）。
+    pub(crate) fn can_prev(&self) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let old = self.read;
+        let next = if old == 0 {
+            if self.wrapped {
+                Self::RING - 1
+            } else {
+                0
+            }
+        } else {
+            old - 1
+        };
+        if self.wrapped && next == self.write {
+            return false;
+        }
+        next != old
+    }
+
+    /// 向下翻**还会不会动**（只读，不改游标）—— C 组 `↓` 按钮的禁用判据。
+    ///
+    /// 进入 Backlog 时游标已经停在最新一端，所以原版 `flags[2]` 一进来就是 `4`
+    /// （`docs/93` §4.4 第 3 步）⇒ 玩家看到的 `↓` 是**灰的**
+    /// （`pabtn23b`）。边界判断与 [`Backlog::next`] 逐步一致。
+    pub(crate) fn can_next(&self) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let old = self.read;
+        let cand = (old + 1) % Self::RING;
+        if cand == self.write {
+            return false;
+        }
+        if self.wrapped {
+            if self.write == (cand + VISIBLE_LINES) % Self::RING {
+                return false;
+            }
+        } else if self.write <= cand + VISIBLE_LINES {
+            return false;
+        }
+        cand != old
+    }
+
     /// 向下翻一行（`sub_425A70`，PageDown）。
     ///
     /// 移动成功返回 `true`；到达 `write` 或 `read + 17` 底部边界时保持不动并返回 `false`。
@@ -754,5 +812,112 @@ mod tests {
         );
         // 槽步进 0x204 = 516 比文本缓冲多 4 B（原版 wsprintfA 溢出余量，非字段）
         assert_eq!(0x204 - SLOT_TEXT_BYTES, 4);
+    }
+
+    /// `can_prev` / `can_next` 必须与 `prev()` / `next()` **逐步一致**，且不许动游标。
+    ///
+    /// # 为什么必须单独钉这一条
+    ///
+    /// 这两个谓词是 C 组 `↑`/`↓` 的**禁用判据**（`docs/93` §4.4 的
+    /// `flags[1]`/`flags[2]` 置 `4`）。它们与真实移动函数是**两段独立代码**，
+    /// 一旦边界判断抄错一格，症状是「箭头灰着但还能翻」或「箭头亮着但按了不动」——
+    /// 两种都不会崩，只会被玩家看成「按钮显示不对」。
+    ///
+    /// 所以这里不只测「到端为 false」，而是**走遍整条游标轨道**：
+    /// 每一格都拿谓词与真实 `prev()`/`next()` 的返回值比对，
+    /// 并且每次比对前后断言 `read` 没被动过（谓词必须是纯函数式的）。
+    #[test]
+    fn can_prev_next_agree_with_real_moves() {
+        // 覆盖：不足一页 / 恰好一页 / 超一页 / 刚好回绕 / 回绕后
+        for n in [1usize, 2, 17, 18, 19, 40, 99, 101, 140] {
+            let mut bl = Backlog::new();
+            for i in 0..n {
+                bl.push_line(&format!("L{i}"));
+            }
+            assert!(bl.open(), "n={n} 有内容就必须能打开");
+
+            let mut steps = 0usize;
+            loop {
+                let read = bl.read;
+                // ① 谓词是只读的
+                let can_prev = bl.can_prev();
+                assert_eq!(bl.read, read, "n={n} can_prev 不许移动游标");
+                let can_next = bl.can_next();
+                assert_eq!(bl.read, read, "n={n} can_next 不许移动游标");
+
+                // ② 与真实移动的返回值一致
+                let mut a = bl.clone();
+                let moved_prev = a.prev();
+                assert_eq!(
+                    moved_prev, can_prev,
+                    "n={n} read={read}：can_prev()={can_prev} 但 prev()={moved_prev}"
+                );
+                if moved_prev {
+                    assert_ne!(a.read, read, "prev() 报成功就必须真的动了");
+                } else {
+                    assert_eq!(a.read, read, "prev() 报失败就不许动");
+                }
+
+                let mut b = bl.clone();
+                let moved_next = b.next();
+                assert_eq!(
+                    moved_next, can_next,
+                    "n={n} read={read}：can_next()={can_next} 但 next()={moved_next}"
+                );
+                if moved_next {
+                    assert_ne!(b.read, read, "next() 报成功就必须真的动了");
+                } else {
+                    assert_eq!(b.read, read, "next() 报失败就不许动");
+                }
+
+                // ③ 一路往上翻到最旧端为止
+                if can_prev {
+                    bl.prev();
+                    steps += 1;
+                    assert!(steps <= RING + 1, "n={n} 翻了 {steps} 步还没到头");
+                } else {
+                    break;
+                }
+            }
+
+            // 到最旧端之后：↑ 必须禁用，↓ 必须可用（除非只有一页）
+            assert!(!bl.can_prev(), "n={n} 翻到头之后 ↑ 必须禁用");
+            assert!(
+                bl.can_next() || n <= VISIBLE_LINES + 1,
+                "n={n} 翻到头之后 ↓ 应当可用（历史超过一页时）"
+            );
+        }
+    }
+
+    /// 进入 Backlog 时游标停在**最新端** ⇒ `↓` 必须立刻是禁用的。
+    ///
+    /// `docs/93` §4.4 第 3 步的 `flags[2] = 4`（`0x00425D38` 一带）就是这个事实：
+    /// 原版一进 Backlog 就把 `↓` 置灰（显 `pabtn23b`）。
+    #[test]
+    fn freshly_opened_backlog_cannot_scroll_down() {
+        for n in [5usize, 20, 60] {
+            let mut bl = Backlog::new();
+            for i in 0..n {
+                bl.push_line(&format!("L{i}"));
+            }
+            assert!(bl.open());
+            assert!(
+                !bl.can_next(),
+                "n={n}：刚打开时游标在最旧端的**对面**（最新端），↓ 必须禁用"
+            );
+            assert_eq!(bl.next(), false, "n={n}：↓ 在最新端不许移动");
+        }
+    }
+
+    /// 只有一页历史时 `↑` 也必须禁用（`docs/93` §4.4：「仅 1 页不可上滚，显 `pabtn22b`」）。
+    #[test]
+    fn single_page_history_cannot_scroll_up() {
+        let mut bl = Backlog::new();
+        for i in 0..VISIBLE_LINES {
+            bl.push_line(&format!("L{i}"));
+        }
+        assert!(bl.open());
+        assert!(!bl.can_prev(), "只有 1 页时 ↑ 必须禁用");
+        assert!(!bl.can_next(), "只有 1 页时 ↓ 也禁用（已在最新端）");
     }
 }

@@ -943,6 +943,49 @@ impl ButtonStates {
         }
     }
 
+    /// 按 Backlog 的「还能不能向上/向下翻」同步 C 组 `↑`/`↓` 的禁用态。
+    ///
+    /// # 依据（机器码，不是习惯）
+    ///
+    /// `docs/93` §4.4 第 3 步：进入 Backlog 时（`sub_425BA0` `0x00425C9A..0x00425D38`）
+    ///
+    /// * `flags[2]`（`↓`，游标已停在最新一端）置 **`4`**；
+    /// * `flags[1]`（`↑`）按「历史是否超过 1 页」置 **`0x40`** 或 **`4`**。
+    ///
+    /// 而 `ShowSlot`（`0x00402130`）对 `flags & 4` 的槽位**隐藏 `normal` / `f`、
+    /// 显示 `b`**（`docs/93` §3.2 的显隐矩阵）⇒ 玩家看到的是**变灰的箭头**
+    /// （`pabtn22b` / pabtn23b，对比度更低，见模块文档的像素统计）。
+    ///
+    /// # 修的是什么（玩家可见）
+    ///
+    /// 之前这两个槽**永远**是 `Normal`：一进 Backlog 两颗箭头都是亮的、可点的，
+    /// 但按下去不动（游标已在端上），看起来就是「按钮显示不对」。
+    ///
+    /// # 参数
+    ///
+    /// 传的是 `Backlog::can_prev` / `Backlog::can_next`（`modes/adv/backlog.rs`）的
+    /// **只读**结果 —— 不要在这里试探着调 `prev()`/`next()`，那会每帧移动游标。
+    pub fn apply_backlog_edges(&mut self, can_prev: bool, can_next: bool) {
+        self.set(
+            Group::C,
+            Icon::Up,
+            if can_prev {
+                State::Normal
+            } else {
+                State::Disabled
+            },
+        );
+        self.set(
+            Group::C,
+            Icon::Down,
+            if can_next {
+                State::Normal
+            } else {
+                State::Disabled
+            },
+        );
+    }
+
     /// 根据鼠标位置计算各槽悬停态（`ShowSlot` `0x00402130`）。
     ///
     /// 依据 `docs/93-BC组按钮显示条件逆向.md` §3.2：`0x00402130` 在未禁用槽位命中悬停
@@ -1655,6 +1698,98 @@ mod tests {
     }
 
     // ------------------------------------------------------- 状态机
+
+    /// ★ Backlog 到边时 C 组 `↑`/`↓` 必须切到 `b` 图（变灰），而且**不可点**。
+    ///
+    /// # 依据
+    ///
+    /// * `docs/93` §4.4 第 3 步：进 Backlog 时 `flags[2]`（`↓`，游标停在最新端）
+    ///   置 `4`；`flags[1]`（`↑`）按「历史是否超过 1 页」置 `0x40` 或 `4`；
+    /// * `docs/93` §3.2 的 `ShowSlot`（`0x00402130`）显隐矩阵：
+    ///   `flags & 4` ⇒ 隐藏 `normal`/`f`、**显示 `b`**，且命中测试跳过该槽。
+    ///
+    /// # 这条测试守的是什么
+    ///
+    /// 之前这两个槽恒 `Normal`，玩家看到「两颗箭头一直亮着、按了不动」。
+    /// 只测状态机（`apply_backlog_edges` 改没改状态）不够 —— 还得证明
+    /// **画出来的 `id` 是 `b` 那一张、位置没挪**，否则「状态对了但画错图」照样看不出来。
+    ///
+    /// 用真实资源（`Adv.tbl` + `dat`）跑，所以 `id → 贴图名` 的映射不是自己编的。
+    #[test]
+    fn backlog_edges_paint_b_textures_and_block_hits() {
+        let Some((_assets, set)) = real() else { return };
+        let visible = Visible::NONE.with(Group::C, true);
+
+        // ① 两端都不可滚：↑ ↓ 都禁用
+        let mut states = ButtonStates::all_normal();
+        states.apply_backlog_edges(false, false);
+        assert_eq!(states.get(Group::C, Icon::Up), State::Disabled);
+        assert_eq!(states.get(Group::C, Icon::Down), State::Disabled);
+
+        let plan = ButtonPlan::build_adv(&set, &states, visible, false);
+        assert_eq!(plan.count_group(Group::C), 3, "禁用不是隐藏，三个槽都还在画");
+
+        let up = plan.find(Group::C, Icon::Up).expect("↑ 槽必须画");
+        assert_eq!(up.id, 26, "↑ 的禁用态 = `Adv.tbl[26]`");
+        assert_eq!(up.state, State::Disabled, "sprite 必须报实际画的态");
+        assert_eq!((up.x, up.y), (566, 342), "禁用态不换位置");
+
+        let down = plan.find(Group::C, Icon::Down).expect("↓ 槽必须画");
+        assert_eq!(down.id, 27, "↓ 的禁用态 = `Adv.tbl[27]`");
+        assert_eq!(down.state, State::Disabled);
+        assert_eq!((down.x, down.y), (566, 370));
+
+        // 禁用的是 `b` 图，不是常态：资源名必须换掉
+        let up_normal = set
+            .get(21)
+            .expect("↑ 常态 pabtn23 必须载入")
+            .resource
+            .to_owned();
+        let down_normal = set
+            .get(22)
+            .expect("↓ 常态 pabtn22 必须载入")
+            .resource
+            .to_owned();
+        assert_ne!(up.resource, up_normal, "↑ 禁用态不能还是常态那张图");
+        assert_ne!(down.resource, down_normal, "↓ 禁用态不能还是常态那张图");
+
+        // ↰ 没有 `b` 态（表里就 4 个 b：9/19/26/27）⇒ 永远画常态
+        let back = plan.find(Group::C, Icon::Back).expect("↰ 槽必须画");
+        assert_eq!(back.id, 20);
+        assert_eq!(back.state, State::Normal);
+
+        // ② `flags & 4` 的槽不参与命中（原版隐藏 normal/f，`PtCanClick` 打不中）
+        assert!(
+            hit_test(&plan, 570.0, 345.0).is_none(),
+            "禁用的 ↑ 不许被点到（否则箭头灰着却还能翻）"
+        );
+        assert!(
+            hit_test(&plan, 570.0, 373.0).is_none(),
+            "禁用的 ↓ 不许被点到"
+        );
+        assert!(
+            hit_test(&plan, 570.0, 418.0).is_some_and(|h| h.icon == Icon::Back),
+            "↰ 必须仍然可点"
+        );
+
+        // ③ 只禁 ↓（已滚上去、还能继续上翻）：↑ 必须回到常态可点
+        let mut s2 = ButtonStates::all_normal();
+        s2.apply_backlog_edges(true, false);
+        let plan2 = ButtonPlan::build_adv(&set, &s2, visible, false);
+        let up2 = plan2.find(Group::C, Icon::Up).expect("↑ 槽");
+        assert_eq!(up2.id, 21, "可滚时 ↑ 回到常态 `Adv.tbl[21]`");
+        assert_eq!(up2.state, State::Normal);
+        assert_eq!((up2.x, up2.y), (566, 342));
+        assert_eq!(
+            plan2.find(Group::C, Icon::Down).expect("↓ 槽").id,
+            27,
+            "↓ 仍禁用"
+        );
+        assert!(
+            hit_test(&plan2, 570.0, 345.0).is_some_and(|h| h.icon == Icon::Up),
+            "可滚时 ↑ 必须可点"
+        );
+    }
 
     /// 状态机：置态、缺态拒绝、悬停/按下/抬起、整组复位。
     #[test]
