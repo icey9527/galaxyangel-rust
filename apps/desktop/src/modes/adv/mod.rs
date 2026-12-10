@@ -1593,6 +1593,21 @@ struct ChoiceState {
     options: Vec<String>,
     /// 当前高亮行。`None` = 还没落定（原版初态 `this[14] == -1`）。
     cursor: Option<usize>,
+    /// 当前高亮是**谁设的**：鼠标还是键盘。
+    ///
+    /// # 为什么必须区分（用户实测，2026-12-10）
+    ///
+    /// > 「如果是键盘触发的这个条，不会消失；如果是鼠标触发的，离开鼠标它会消失。
+    /// >  主机游戏这个选择框条是点方向键操控的，而电脑游戏一般通过鼠标操作，
+    /// >  移开鼠标之后就不会变红了」
+    ///
+    /// 也就是说**两种输入共享同一个 `cursor`，但清理规则相反**：
+    /// * 键盘设的 → 鼠标移开也**保留**（否则玩家用方向键选好的行会被路过鼠标抹掉）
+    /// * 鼠标设的 → 指针离开选项矩形就**取消**（否则红条会粘在最后划过的那一行）
+    ///
+    /// 这一条在 `docs/10` §5 里没有直证（那里只讲命中判据），
+    /// 是玩家实机反馈补上的语义，所以单独记在这里。
+    cursor_from_mouse: bool,
 }
 
 /// 按版式决定 `TELOP_WIN` / `TALK_WIN` / `FACE_WIN` 三个窗口的显隐。
@@ -2811,6 +2826,7 @@ impl AdvScene {
                 if count > 0 {
                     let cur = state.cursor.unwrap_or(0);
                     state.cursor = Some(if cur == 0 { count - 1 } else { cur - 1 });
+                    state.cursor_from_mouse = false; // 键盘设的：鼠标移开也保留
                     self.choice_dirty = true;
                     println!("  [选项框] 光标 → 第 {} 项", state.cursor.unwrap_or(0) + 1);
                 }
@@ -2820,6 +2836,7 @@ impl AdvScene {
                 if count > 0 {
                     let cur = state.cursor.unwrap_or(0);
                     state.cursor = Some((cur + 1) % count);
+                    state.cursor_from_mouse = false; // 键盘设的：鼠标移开也保留
                     self.choice_dirty = true;
                     println!("  [选项框] 光标 → 第 {} 项", state.cursor.unwrap_or(0) + 1);
                 }
@@ -2833,6 +2850,7 @@ impl AdvScene {
                 match state.cursor {
                     None => {
                         state.cursor = Some(0);
+                        state.cursor_from_mouse = false; // 键盘落定：保留
                         self.choice_dirty = true;
                     }
                     Some(k) => {
@@ -2873,18 +2891,32 @@ impl AdvScene {
             // 同 `handle()` 开头那条注释。返回 `true` 会把它挡在后面的
             // 指针层/按钮悬停判定之外。
             //
-            // # ⚠ 移出选项框时**不清** `cursor`
+            // # ⚠ 移开时**只清鼠标设的**，不动键盘设的
             //
-            // 原版每帧用 `GetClickedIndex` 刷新 `this[14]`，未命中会写 `-1`
-            // ⇒ 理论上移开鼠标会取消高亮。但**这一条没有直证**（`docs/10` §5
-            // 只说了命中判据，没说未命中时的写入）。这里选择「只置、不清」：
-            // 清掉会把玩家用键盘选好的那行也一起取消，副作用比保留更大。
-            // 若将来查到原版确实写 `-1`，在这里补一句 `else { cursor = None }` 即可。
+            // 用户实测给的规则（原话）：
+            // > 「如果是键盘触发的这个条，不会消失；如果是鼠标触发的，
+            // >  离开鼠标它会消失」
+            //
+            // 所以这里必须看 `cursor_from_mouse`：
+            // * 命中 → 置 `cursor` 并标成鼠标来源；
+            // * 未命中且当前是**鼠标**设的 → 清掉（红条跟着指针离开）；
+            // * 未命中但当前是**键盘**设的 → **保持**（别把玩家用方向键选好的行抹掉）。
             InputEvent::PointerMove { x, y } => {
-                if let Some(k) = state.layout.hit_test(count, x, y) {
-                    if state.cursor != Some(k) {
-                        state.cursor = Some(k);
-                        self.choice_dirty = true;
+                match state.layout.hit_test(count, x, y) {
+                    Some(k) => {
+                        if state.cursor != Some(k) || !state.cursor_from_mouse {
+                            state.cursor = Some(k);
+                            state.cursor_from_mouse = true;
+                            self.choice_dirty = true;
+                        }
+                    }
+                    None => {
+                        // 只有鼠标设的才清 —— 键盘选中的行不能被路过的指针取消
+                        if state.cursor_from_mouse {
+                            state.cursor = None;
+                            state.cursor_from_mouse = false;
+                            self.choice_dirty = true;
+                        }
                     }
                 }
                 false
@@ -3097,6 +3129,7 @@ impl AdvScene {
                 layout,
                 options: options.clone(),
                 cursor: None,
+                cursor_from_mouse: false,
             });
             self.choice_dirty = true;
             // 选项框不重置对白页（`sub_4203B0` 不清正文），不能设 `pending_page = true`，
