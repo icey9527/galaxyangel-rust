@@ -291,16 +291,31 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
+        // ⚠ 2026-12-10 右键语义改写（`ToggleUi` → 独立的 `PointerCancel`）。
+        //
+        // 台账按设计对着 **HEAD** 跑（见文件头的「仓储扫描基础设施」），所以
+        // `location` 仍然是改造前的行号。**提交时必须重排一遍**：
+        //   · `crates/rt-gfx/src/input.rs` 的 `location`（`BEHAVIORS` +
+        //     `PAGE_KEY_EDGE_SITES`）全部因枚举 / 文档加长而下移；
+        //   · `apps/desktop/src/modes/adv/mod.rs` 的条目因新增
+        //     `set_auto_off` / `handle_pointer_cancel` 而下移；
+        //   · 另需**新增**一条台账，记 ADV 侧的消费分支
+        //     （`handle()` 里的 `InputEvent::PointerCancel => self.handle_pointer_cancel()`，
+        //     改造后在工作区第 2410 行；扫描器要求它必须登记，
+        //     否则 `scanned_sites_are_all_registered` 会红）。
         location: "crates/rt-gfx/src/input.rs:699",
-        what: "鼠标右键按下 → InputEvent::ToggleUi（切换 UI 显隐，与空格同调 0x42B010；原版 ADV 右键抬起走 0x423E30）",
+        what: "鼠标右键按下 → InputEvent::PointerCancel（原版 `sub_423E30` 的按状态分派：\
+               ① 状态 16(Backlog) → 退 Backlog；② 状态 5..8 且自动播页开着 → 只关自动；\
+               ③ 否则切 UI 显隐。旧的 `ToggleUi` 映射跳过了 ①②，\
+               于是 Backlog 里按右键会隐藏 UI 而不是返回）",
         // 这条曾经是 `MouseButton::Right => Some(InputEvent::Cancel)`（编造），
-        // 随后一度改成 `None`（`docs/63` §2.5 只追了 `0x423D10` 单链而漏追 `CGMan::OnRButtonDown`）。
-        // 用户实机实测 + `docs/92` §3.2 / `docs/93` §4.3 复核确认：
-        // ADV 右键抬起经 `0x404A10 -> 0x42BAA0 -> 0x423E30` 调用 `0x42B010` 切换 UI 显隐
-        // （与空格 / ✕ 按钮同功能，绝非 `Cancel`/Esc）。下面 `right_click_must_not_be_cancel` 仍守住不产出 Cancel。
+        // 随后一度改成 `None`（`docs/63` §2.5 只追了 `0x423D10` 单链而漏追 `CGMan::OnRButtonDown`），
+        // 再后来改成 `ToggleUi`（实机观察只覆盖了常规对白那一个分支）。
+        // 2026-12-10 用 `sub_423E30` 的伪 C + 汇编定案，完整分派见
+        // `docs/63` §十；下面 `right_click_must_not_be_cancel` 仍守住不产出 Cancel。
         evidence: Evidence::MachineCode {
-            doc: "92-CGMan按钮系统逆向.md",
-            line: 281,
+            doc: "63-鼠标右键语义.md",
+            line: 766,
             addr: "0x423E30",
         },
     },
@@ -2855,8 +2870,9 @@ fn action_unverified_entries_explain_themselves() {
 }
 /// **右键不许再被映射成 `Cancel`。**
 ///
-/// 这是本次审计的起因本身，钉死成断言：`docs/63` 用机器码证明原版 ADV 里
-/// 右键什么都不做，谁把它改回 `Some(InputEvent::Cancel)`，这里立刻红。
+/// 这是本次审计的起因本身，钉死成断言：右键有自己的链（`sub_423E30`，
+/// 见 `docs/63` §十），谁把它改回 `Some(InputEvent::Cancel)`，这里立刻红。
+/// （右键专用的 `PointerCancel` 不是 `Cancel`，下面会把事件名剔掉再判。）
 ///
 /// 检查的是**源码文本**而不是运行期行为，因为要连「加回去」这个动作本身也拦住。
 #[test]
@@ -2871,6 +2887,11 @@ fn right_click_must_not_be_cancel() {
         };
         let tail = &code[pos + "MouseButton::Right".len()..];
         // 取这一行的箭头右边，看它是不是 Cancel
+        //
+        // ⚠ 2026-12-10：新增了右键专用事件 `PointerCancel`，名字里含 `Cancel`。
+        // 先把事件名剔掉再判，否则**正确的**写法也会让这条误报。
+        // 判据仍然是「右键右箭头后出现 `Cancel` 这个事件」，不是放宽。
+        let tail = tail.replace("PointerCancel", "");
         if tail.contains("Cancel") {
             hits.push(format!("input.rs:{}", i + 1));
         }
@@ -2878,9 +2899,9 @@ fn right_click_must_not_be_cancel() {
     assert!(
         hits.is_empty(),
         "右键又被映射成 Cancel 了：{}。\
-         \ndocs/63 §2.5 用机器码证明原版 ADV 里右键什么都不做：\
-         \n状态机 0x423D10 的门要求 wParam ∈ {{0x21,0x22}}，而右键的 wParam 是 MK_RBUTTON(0x0002)。\
-         \n正确写法是 `MouseButton::Right => None`。",
+         \n原版 ADV 的右键走 `sub_423E30`（`0x4D4650`(+0x90) → `sub_42BAA0`）：\
+         \n状态 16(Backlog) → 退 Backlog；状态 5..8 → 自动播页开着就只关自动，否则切 UI 显隐。\
+         \n正确写法是 `MouseButton::Right => Some(InputEvent::PointerCancel)`（见 `docs/63` §十）。",
         hits.join(", ")
     );
 }
@@ -2893,8 +2914,14 @@ fn right_click_must_not_be_cancel() {
 fn known_fabrications_are_not_marked_proven() {
     let mut bad = Vec::new();
     for b in BEHAVIORS.iter().chain(ADV_A_GROUP_CLICK_ACTIONS).chain(PAGE_KEY_EDGE_SITES) {
-        // 任何「右键 + Cancel」组合都必须是没有证据的
-        if b.what.contains("右键") && b.what.contains("Cancel") && b.evidence.proven() {
+        // 任何「右键 + Cancel」组合都必须是没有证据的。
+        //
+        // ⚠ 2026-12-10：右键现在有**自己的**事件 `PointerCancel`，名字里含 `Cancel`。
+        // 这条检查的本意是「不许把右键标成 **`Cancel`（Esc 的级联）**」，
+        // 所以先剔掉新事件名再判 —— 否则**正确的**台账会误报。
+        // 判据没有放宽：「右键 → Cancel」照样红。
+        let text = b.what.replace("PointerCancel", "");
+        if text.contains("右键") && text.contains("Cancel") && b.evidence.proven() {
             bad.push(format!(
                 "{}（{}）把「右键 → Cancel」标成了有证据（{}）",
                 b.location,

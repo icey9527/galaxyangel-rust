@@ -68,7 +68,11 @@ pub enum InputEvent {
     /// [A] 原版空格是「切换 UI 显隐」，不是推进对白。
     /// 见 [`InputEvent::ToggleUi`] 的注释与 `docs/31-输入映射.md` §3.1。
     Confirm,
-    /// 取消：右键 / Esc 短按。
+    /// 取消：**Esc 短按**。
+    ///
+    /// ⚠ **右键不在这里** —— 右键走 [`InputEvent::PointerCancel`]。
+    /// 两者第一步相同（Backlog 开着都先退 Backlog），但 Esc 的级联最后一步是
+    /// **进菜单**，右键是**切 UI 显隐**，合并成一个事件必然错一种。
     ///
     /// 注意 Esc 是否还兼作「退出」由 [`App::exit_on_escape`](crate::App::exit_on_escape)
     /// 决定：默认 `true` 保持旧行为（Esc 直接退出），关掉后 Esc 才只发本事件。
@@ -104,6 +108,43 @@ pub enum InputEvent {
     ///
     /// 即「把 `ui_enabled` 取反再设置」—— 标准的显示/隐藏切换。
     ToggleUi,
+    /// **鼠标右键**：原版 `sub_423E30` 的「按状态分派」事件。
+    ///
+    /// # 为什么**不能**复用 [`InputEvent::Cancel`]（也不能复用 `ToggleUi`）
+    ///
+    /// Esc 与右键的投递链是**两条不同的虚表槽**：
+    ///
+    /// * Esc（`WM_KEYDOWN`）→ `0x4239D0` → `0x423C02` 的四级级联；
+    /// * 右键（`WM_RBUTTONUP`）→ ADV 虚表槽 `0x4D4650`（`+0x90`）→ `sub_42BAA0`
+    ///   → `sub_423E30`。
+    ///
+    /// 两者**只有第一步相同**，后面每一步都不一样：
+    ///
+    /// | 判据（按原版顺序先到先得） | Esc `0x423C02` | 右键 `0x423E30` |
+    /// |---|---|---|
+    /// | ① `adv+0x130 == 0x10`（Backlog 开着） | 关 Backlog，ret | 关 Backlog，ret（`sub_425DA0`） |
+    /// | ② UI 关着（`adv+0xF148 == 0`） | **打开 UI**，ret | ——（并入 ④：状态 5..8 时置 1） |
+    /// | ③ 自动播页开着 | 关自动，ret | **仅当 UI 也开着**：关自动，ret（`0x00423E6C`） |
+    /// | ④ 其余 | **进菜单**（`adv+0x13C = 1`，切 menu 场景） | **状态 5..8 才切 UI 显隐**；其余直接返回 |
+    ///
+    /// ⇒ 合并成一个事件必然错一种：
+    ///
+    /// * 若右键发 [`InputEvent::Cancel`]：常规对白里按右键会**弹出暂停菜单**；
+    /// * 若右键发 [`InputEvent::ToggleUi`]（本 crate 2026-12 之前的写法）：
+    ///   Backlog 开着时按右键会**直接隐藏 UI**、而不是退出 Backlog ——
+    ///   这正是玩家报的「上面点右键会直接把它隐藏掉，而不会返回」。
+    ///
+    /// # 名字的来历
+    ///
+    /// 原版没有「事件名」，`PointerCancel` 是移植侧取的：
+    /// `Pointer` 标输入来源（鼠标指针，区别于键盘的 Esc），
+    /// `Cancel` 标它与 Esc 共享第 ① 步「先退出最上层」，
+    /// 但**不是同一个语义** —— 分派之后完全不同，所以必须是独立变体。
+    ///
+    /// 逐模式消费见 `apps/desktop/src/modes/adv/mod.rs` 的 `handle_pointer_cancel`
+    /// （照抄 `sub_423E30` 的伪 C）。证据：`docs/63-鼠标右键语义.md` §十、
+    /// `docs/31-输入映射.md` §3.2。
+    PointerCancel,
     /// 切换自动播放 —— 原版的 **A** 键。
     ///
     /// # 原版证据
@@ -232,6 +273,7 @@ impl InputEvent {
         "Left",
         "Right",
         "ToggleUi",
+        "PointerCancel",
         "ToggleAuto",
         "BacklogPrev",
         "BacklogNext",
@@ -255,6 +297,7 @@ impl InputEvent {
             Self::Left => "Left",
             Self::Right => "Right",
             Self::ToggleUi => "ToggleUi",
+            Self::PointerCancel => "PointerCancel",
             Self::ToggleAuto => "ToggleAuto",
             Self::BacklogPrev => "BacklogPrev",
             Self::BacklogNext => "BacklogNext",
@@ -567,26 +610,49 @@ pub fn key_to_input(
 /// 鼠标键 → 语义事件。`cursor` 是窗口物理像素坐标，`vp` 是当前视口。
 ///
 /// * 左键 → [`InputEvent::Click`]；**落在黑边上不产生事件**（`None`）
-/// * 右键 → [`InputEvent::ToggleUi`]（隐藏/显示对话框），**与空格同功能**
+/// * 右键 → [`InputEvent::PointerCancel`]（ADV 里按状态分派：退 Backlog / 关自动 / 切 UI）
 /// * 其余键（中键/侧键）→ `None`
 ///
 /// 抬起一律返回 `None`：与键盘同理，本作只在按下时触发。
 ///
-/// # 🔴 右键 = 隐藏对话框（2026-12 用户实机实测，**推翻**旧结论）
+/// # 🔴 右键 = `sub_423E30` 的按状态分派（2026-12-10 机器码定案）
 ///
-/// ## 现在的结论
+/// 投递链：ADV 虚表槽 `0x4D4650`（`+0x90`）→ `sub_42BAA0` → `sub_423E30`。
+/// `sub_423E30` 的伪 C（`reverse/ida_pseudo/GA_chs_window.c` 的 `sub_423E30` 段）：
 ///
-/// **右键 = 空格 = ✕ 按钮 = 切换对话框显隐。** 按一下隐藏，再按一下恢复。
+/// ```c
+/// v4 = *(_DWORD *)(this + 304);                 // adv+0x130 主状态
+/// if ( v4 == 16 ) return sub_425DA0(this);      // ① Backlog → 退出 Backlog
+/// if ( v4 >= 5 && v4 <= 8 ) {                   // ② 可交互正文态
+///     if ( *(_BYTE *)(this + 61768) ) {         //    ui_visible（adv+0xF148）
+///         v6 = 0;
+///         // auto 原文是 `*(*(*(this+4)+776)+744)`，即 `GameData+744`
+///         if ( *(_DWORD *)(*(_DWORD *)(*(_DWORD *)(this + 4) + 776) + 744) )
+///             return sub_426540(0);             //    自动开着 → **只关自动**
+///     } else v6 = 1;                            //    UI 关着 → 打开
+///     return sub_42B010(this, v6);              //    切 UI 显隐
+/// }
+/// return v4;                                    // ③ 其余状态什么都不做
+/// ```
 ///
-/// 证据：用户实机操作后指出（逐字）：
+/// ⇒ 产出 [`InputEvent::PointerCancel`]，**不是** `ToggleUi`，**不是** `Cancel`。
+/// 三者为什么必须分开（Esc 与右键只有第 ① 步相同、最后一步一个是「进菜单」
+/// 一个是「切 UI」）见 [`InputEvent::PointerCancel`] 的对照表；
+/// 逐模式消费见 `apps/desktop/src/modes/adv/mod.rs` 的 `handle_pointer_cancel`。
+///
+/// ## 用户实机实测说的是「其中一个分支」
+///
+/// 用户 2026-12 操作后指出（逐字）：
 ///
 /// > 「自动是能点的，x，和右键一样是……隐藏对话框的……和空格是同一个」
 ///
-/// ⇒ 产出 [`InputEvent::ToggleUi`] 而不是 [`InputEvent::Cancel`]。
-/// **不要产出 `Cancel`** —— 那是 Esc，走的是四级级联（关 backlog / 开 UI /
-/// 关自动 / 进菜单），语义完全不同。右键只是显隐开关。
+/// 在**常规对白**（状态 5..8、UI 开着、自动关着）下这句完全成立 ——
+/// 那正是 `sub_42B010(this, 0)` 那一支。但它只覆盖了分派里的**一个分支**：
+/// Backlog（状态 16）与自动播页开着时，右键先做的不是隐藏 UI。
+/// 把这段实机观察升格成「右键 = ToggleUi」就丢掉了前面两步，
+/// 于是 Backlog 里按右键变成「隐藏 UI 而不是返回」（玩家 2026-12-10 报的 bug）。
 ///
-/// ## 旧结论为什么错了（下面是失效的推理，保留供追溯）
+/// ## 更早的结论（「右键什么都不做」）为什么错了（失效推理，保留供追溯）
 ///
 /// 下面的「理由一/二/三」论证的是「`WM_RBUTTONDOWN` 的 `wParam` 够不到
 /// `0x423D10` 状态机要求的键码」。**那个论证本身没错，但它只覆盖了一条通道。**
@@ -689,14 +755,17 @@ pub fn button_to_input(
             let (x, y) = vp.to_game(px, py)?;
             Some(InputEvent::Click { x, y })
         }
-        // 右键 = 隐藏/显示对话框，**与空格、✕ 按钮同功能**。
+        // 右键 = 原版 `sub_423E30`（虚表 `0x4D4650`(+0x90) → `sub_42BAA0` → `0x423E30`）。
         //
-        // 用户实机实测（2026-12）：「x，和右键一样是……隐藏对话框的……和空格是同一个」
-        // ⇒ 产出 `ToggleUi`，不是 `Cancel`。
+        // 顺序照抄 `sub_423E30`：Backlog(状态 16) 开着 → 退出 Backlog（`sub_425DA0`）；
+        // 状态 5..8 且 UI 开着且自动播页开着 → 只关自动（`sub_426540(0)`）；
+        // 否则切 UI 显隐（`sub_42B010(ui_visible ? 0 : 1)`）。
+        // ⇒ 产出 `PointerCancel`。
         //
-        // ⚠ `Cancel` 是 Esc 的语义（四级级联），右键**不要**用它。
-        // 详细的反汇编与旧结论失效的原因见上方 `button_to_input` 的文档。
-        MouseButton::Right => Some(InputEvent::ToggleUi),
+        // ⚠ **不要**改回 `ToggleUi`：Backlog 里按右键会隐藏 UI 而不是返回
+        // （2026-12 玩家报的正是这个）；也**不要**用 `Cancel`：那是 Esc，
+        // 最后一步是进菜单。对照表见 [`InputEvent::PointerCancel`]。
+        MouseButton::Right => Some(InputEvent::PointerCancel),
         _ => None,
     }
 }
@@ -756,6 +825,7 @@ mod tests {
             InputEvent::Left,
             InputEvent::Right,
             InputEvent::ToggleUi,
+            InputEvent::PointerCancel,
             InputEvent::ToggleAuto,
             InputEvent::BacklogPrev,
             InputEvent::BacklogNext,
@@ -1360,9 +1430,9 @@ mod tests {
             ),
             None
         );
-        // 右键 = **切换对话框显隐**（= 空格 = ✕ 按钮）。
+        // 右键 = **`sub_423E30` 的按状态分派**（退 Backlog / 关自动 / 切 UI）。
         //
-        // # 这条断言改过两次，两次的原因都值得记
+        // # 这条断言改过三次，每次的原因都值得记
         //
         // ① 最初断言 `Some(InputEvent::Cancel)` —— 把右键当成 Esc。
         //    那个映射**没有任何证据**，`docs/63` 用机器码证明它不可达。
@@ -1372,18 +1442,26 @@ mod tests {
         //    **那个论证没错，但只覆盖了一条通道**：`0x4049C0` 里还有
         //    `CGMan::OnRButtonDown`（IAT `0x4D30C8`），旧结论从未追进它内部。
         //
-        // ③ 现在断言 `ToggleUi`。证据是**用户实机实测**（2026-12）：
+        // ③ 随后断言 `ToggleUi`。依据是**用户实机实测**（2026-12）：
         //    「x，和右键一样是……隐藏对话框的……和空格是同一个」。
-        //    实机证据 > 不完整的静态推理。
+        //    实机观察本身没错，但它只覆盖了常规对白那**一个分支**。
         //
-        // ⚠ 特别注意断言的是 `ToggleUi` **而不是 `Cancel`**：
-        //    `Cancel` 走 Esc 的四级级联（关 backlog / 开 UI / 关自动 / 进菜单），
-        //    右键只是显隐开关，语义完全不同。这条区分是本断言的**主要目的**。
+        // ④ 现在断言 `PointerCancel`。依据是 `sub_423E30` 的伪 C + 汇编
+        //    （`0x423E30`：`mov eax,[ecx+130h]` / `cmp eax,10h` / `jnz` /
+        //    `call sub_425DA0` / `retn 0Ch`）：状态 16（Backlog）时右键是
+        //    **退出 Backlog**，不是隐藏 UI。玩家 2026-12-10 报的
+        //    「上面点右键会直接把它隐藏掉，而不会返回」就是 ③ 漏掉的那一步。
+        //
+        // ⚠ 这条断言的**主要目的**是两个「不是」：
+        //    * 不是 `Cancel`（Esc 四级级联，最后一步是进菜单）；
+        //    * 不是 `ToggleUi`（只有状态 5..8 且非 Backlog/自动 才等价于它）。
+        //    任何一个「改回去」都会让这条测试变红（变异测试要求）。
         assert_eq!(
             button_to_input(MouseButton::Right, ElementState::Pressed, None, vp),
-            Some(InputEvent::ToggleUi),
-            "右键 = 空格 = ✕ = 切换对话框显隐（用户实机实测 2026-12）；\
-             不得产出 Cancel —— 那是 Esc 的四级级联，语义不同"
+            Some(InputEvent::PointerCancel),
+            "右键 = `sub_423E30` 按状态分派（2026-12-10 机器码定案）；\
+             不得产出 ToggleUi（Backlog 里会隐藏 UI 而不是返回），\
+             也不得产出 Cancel（那是 Esc 的四级级联）"
         );
         // 右键与指针位置无关：给不给坐标都产出同一个事件
         assert_eq!(
@@ -1393,9 +1471,22 @@ mod tests {
                 Some((400.0, 240.0)),
                 vp
             ),
-            Some(InputEvent::ToggleUi),
+            Some(InputEvent::PointerCancel),
             "右键的行为与指针位置无关"
         );
+        // 定点反向断言：右键**不得**退化成 Esc 或空格的两个旧映射。
+        //
+        // 上面 `assert_eq!` 已经排除了它们，但仍然单独写一遍：
+        // 一旦有人把映射改回去，报错信息里要能一眼看出「改回去的是哪一个」，
+        // 而不是只看到「期望 PointerCancel，实际 ToggleUi/Cancel」。
+        for wrong in [InputEvent::Cancel, InputEvent::ToggleUi] {
+            assert_ne!(
+                button_to_input(MouseButton::Right, ElementState::Pressed, None, vp),
+                Some(wrong),
+                "右键**不是** {wrong:?}：两者与原版 `sub_423E30` 的分派链不同步\
+                 （详见 `InputEvent::PointerCancel` 的对照表）"
+            );
+        }
         // 抬起仍然不产出事件（本作只在按下时触发）
         assert_eq!(
             button_to_input(MouseButton::Right, ElementState::Released, None, vp),

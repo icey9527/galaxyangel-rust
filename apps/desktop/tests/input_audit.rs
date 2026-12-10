@@ -102,6 +102,14 @@ pub const INPUT_EVENT_COVERAGE: &[(&str, Status)] = &[
         Status::Elsewhere("handle_choice_key: 选项右移（与 Down 等价）"),
     ),
     ("ToggleUi", Status::Handled),
+    // 右键：原版 `sub_423E30` 的**按状态分派**（退 Backlog / 关自动 / 切 UI）。
+    //
+    // ⚠ 这个变体是 2026-12-10 从 `ToggleUi` 里拆出来的：右键**不能**复用
+    // `ToggleUi`（会跳过「状态 16 → 退 Backlog」那一步，玩家报的
+    // 「上面点右键会直接把它隐藏掉，而不会返回」就是这个），
+    // 也**不能**复用 `Cancel`（Esc 级联最后一步是进菜单，右键是切 UI）。
+    // 对照表见 `rt_gfx::InputEvent::PointerCancel` 的文档。
+    ("PointerCancel", Status::Handled),
     ("ToggleAuto", Status::Handled),
     // ★ 这一条是本文件诞生的直接原因。原版四级级联见 `handle_cancel`。
     ("Cancel", Status::Handled),
@@ -410,6 +418,98 @@ fn cancel_goes_through_the_original_cascade() {
             ADV_MOD_RS.contains(landmark),
             "`handle_cancel()` 的注释里丢了机器码锚点 `{landmark}` —— \
              那是这四级级联的唯一证据来源，丢了以后没人能复核"
+        );
+    }
+}
+
+/// 右键必须产出自己的事件（`PointerCancel`）并交给 `sub_423E30` 的分派函数。
+///
+/// # 为什么这条在 `input_audit` 里（而不是只靠 `rt-gfx` 的单元测试）
+///
+/// `rt-gfx` 那条测的是「映射函数产出什么」，这条测的是**接线**：
+/// 映射改了、但 ADV 没有消费者（或又落回 `ToggleUi`），
+/// 玩家看到的就是「右键还是隐藏 UI」。两者缺一都会漏。
+///
+/// **变异测试**：把 `input.rs` 的
+/// `MouseButton::Right => Some(InputEvent::PointerCancel)` 改回 `ToggleUi`，
+/// 本测试立刻变红。
+#[test]
+fn right_click_has_its_own_event_and_goes_through_the_state_machine() {
+    assert!(
+        INPUT_RS.contains("MouseButton::Right => Some(InputEvent::PointerCancel)"),
+        "右键必须产出 `PointerCancel`（原版 `sub_423E30` 的按状态分派）。\n\
+         改回 `ToggleUi` 会让 Backlog 里按右键隐藏 UI 而不是返回 —— \
+         2026-12-10 玩家报的就是这个。"
+    );
+    // ⚠ 反向断言**只能看代码行**：`input.rs` 的注释里保留了历史映射的原文
+    // （「这里曾经写的是 `MouseButton::Right => Some(InputEvent::Cancel)`」），
+    // 直接 `INPUT_RS.contains(...)` 会被那段历史说明喂饱 —— 正是这个文件的
+    // 扫描器在别处已经踩过的坑（见 `behavior_evidence.rs` 的 `code_only`）。
+    let right_arms: Vec<&str> = INPUT_RS
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .filter(|l| l.contains("MouseButton::Right =>"))
+        .collect();
+    assert_eq!(
+        right_arms.len(),
+        1,
+        "`button_to_input` 里应当**有且只有一处** `MouseButton::Right =>`，实际：{right_arms:?}"
+    );
+    assert!(
+        right_arms[0].contains("InputEvent::PointerCancel"),
+        "右键映射必须是 `PointerCancel`，实际那一行是：{}",
+        right_arms[0].trim()
+    );
+    for wrong in ["InputEvent::ToggleUi", "InputEvent::Cancel"] {
+        assert!(
+            !right_arms[0].contains(wrong),
+            "右键映射不得退回 `{wrong}`：\n\
+             · `ToggleUi` 会跳过 `sub_423E30` 的第 ① 步（状态 16 → 退 Backlog）；\n\
+             · `Cancel` 是 Esc 的四级级联（`0x423C02`），最后一步是进菜单。"
+        );
+    }
+    assert!(
+        ADV_MOD_RS.contains("InputEvent::PointerCancel => self.handle_pointer_cancel()"),
+        "ADV 必须把 `PointerCancel` 交给 `handle_pointer_cancel()`（照抄 `sub_423E30`）"
+    );
+
+    // 分派顺序：Backlog → 「状态 5..8」闸门 → UI / 自动。顺序错了语义就错。
+    let start = ADV_MOD_RS
+        .find("fn handle_pointer_cancel")
+        .expect("`modes/adv/mod.rs` 里没有 `handle_pointer_cancel` —— 右键的分派被删了？");
+    let rest = &ADV_MOD_RS[start..];
+    let end = rest.find("\n    fn ").unwrap_or(rest.len());
+    let body = &rest[..end];
+
+    let backlog = body
+        .find("if self.in_backlog")
+        .expect("`handle_pointer_cancel` 缺第 ① 步：Backlog 开着 → 退出 Backlog（`sub_425DA0`）");
+    let state_gate = body
+        .find("if !self.in_adv_interactive_state()")
+        .expect("`handle_pointer_cancel` 缺「状态 5..8」闸门 —— 其余状态原版直接 return");
+    let ui = body
+        .find("if self.ui_visible")
+        .expect("`handle_pointer_cancel` 缺 UI 可见性分支（`sub_42B010`）");
+    assert!(
+        backlog < state_gate && state_gate < ui,
+        "右键分派顺序必须是：① 退 Backlog → ② 状态 5..8 闸门 → ③ 切 UI。\n\
+         顺序一换就不是 `sub_423E30` 了（例如先判 UI 就会在 Backlog 里隐藏 UI）"
+    );
+    assert!(
+        body.contains("set_auto_off"),
+        "自动播页开着时右键必须**只关自动**（`0x00423E6C` 的 `call sub_426540(0)`）"
+    );
+    assert!(
+        !body.contains("set_ui_visible(!self.ui_visible)"),
+        "`handle_pointer_cancel` 里不许出现 `set_ui_visible(!self.ui_visible)` —— \
+         那是 `ToggleUi` 的写法，会把「退 Backlog / 关自动」两前置步骤吞掉"
+    );
+    // 机器码锚点：这是整条链的唯一证据来源，丢了以后没人能复核。
+    for landmark in ["0x4D4650", "0x423E30", "sub_425DA0", "sub_426540", "sub_42B010"] {
+        assert!(
+            ADV_MOD_RS.contains(landmark),
+            "`handle_pointer_cancel` 的文档里丢了机器码锚点 `{landmark}` —— \
+             右键语义的唯一证据来源就是它，丢了以后没人能复核"
         );
     }
 }

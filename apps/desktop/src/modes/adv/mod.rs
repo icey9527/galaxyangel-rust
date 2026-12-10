@@ -2400,6 +2400,14 @@ impl AdvScene {
             // ⚠ **这四步是「先到先得」**：只要某一级命中就 `ret`，不会继续往下走。
             // 所以「按一次 Esc 同时关了 backlog 又关了自动」在原版里不会发生。
             InputEvent::Cancel => self.handle_cancel(),
+            // 右键 = 原版 `sub_423E30`（虚表 `0x4D4650`(+0x90) → `sub_42BAA0` → `0x423E30`）。
+            //
+            // ⚠ **不是** `Cancel`：Esc 那条（`0x423C02`）级联到最后一步是**进菜单**，
+            //    右键最后一步是**切 UI 显隐**；两者只有第 ① 步（退 Backlog）相同。
+            // ⚠ **也不是** `ToggleUi`：那样会跳过「状态 16 → 退 Backlog」这一步，
+            //    Backlog 里按右键就变成「隐藏 UI 而不是返回」（玩家 2026-12-10 报的 bug）。
+            // 分派照抄 `sub_423E30`，见 [`Self::handle_pointer_cancel`]。
+            InputEvent::PointerCancel => self.handle_pointer_cancel(),
             // 滚轮：原版 `IksApp!MsgProc` (`0x620E1410` `case 0x20A`) → `0x4048E0` →
             // ADV 场景 `vtable[+0x54]` (`0x418140`) → `0x418180` → `0x44DFA0`
             // （`0x418140` 只把 `zDelta` 登记进 `+0x3a58/+0x3a60`，下一帧 `0x418180` 消费）。
@@ -2520,9 +2528,7 @@ impl AdvScene {
 
         // ③ 自动模式开着 → 关掉它，到此为止。
         if self.auto_mode {
-            self.auto_mode = false;
-            self.auto_left_ms = None;
-            self.button_states.apply_auto(false);
+            self.set_auto_off();
             println!("  [Esc] 关闭自动播页（原版 `0x423C4A`）");
             return;
         }
@@ -2549,6 +2555,118 @@ impl AdvScene {
         self.auto_left_ms = None;
         self.menu_open = true;
         self.menu.request_open();
+    }
+
+    /// 关掉自动播页（原版 `sub_426540(0)`）。
+    ///
+    /// 两个调用点共用这一份实现，**不许各写一份**（拆开必然漂移）：
+    /// * Esc 级联第 ③ 步 `0x423C4A`（[`Self::handle_cancel`]）；
+    /// * 右键在「UI 开着且自动开着」时 `0x00423E6C`（[`Self::handle_pointer_cancel`]）。
+    ///
+    /// 关自动时同时清掉残余倒计时（`0x426572 call sub_4266C0`）并复位 Auto 按钮态。
+    fn set_auto_off(&mut self) {
+        self.auto_mode = false;
+        self.auto_left_ms = None;
+        self.button_states.apply_auto(false);
+    }
+
+    /// 右键的状态分派 —— 原版 `sub_423E30` @ `0x423E30`（严格照抄）。
+    ///
+    /// # 机器码
+    ///
+    /// 投递链：ADV 虚表槽 `0x4D4650`（`+0x90`）→ `sub_42BAA0`
+    /// （`add ecx,0x3538; call 0x423E30; ret 0xC`）→ `sub_423E30`。
+    ///
+    /// 汇编确认（`0x423E30`，函数体范围 `00423E30..00423E7E`，78 字节，取自
+    /// `reverse/ida_pseudo/GA_chs_window.c` 的函数头）。**只写两个有出处的地址**：
+    /// 入口 `0x423E30`，以及 `docs/95` §3 记录过的读点 `0x00423E6C`；
+    /// 其余指令不逐个报相邻偏移，免得编造。
+    ///
+    /// ```text
+    /// 0x423E30  mov  eax, [ecx+130h]     ; adv+0x130 主状态
+    ///           cmp  eax, 10h            ; 状态 16(Backlog)?
+    ///           jnz  <看 5..8>
+    ///           call sub_425DA0          ; ① → 退出 Backlog，返回
+    /// <看 5..8>  ; v4 >= 5 && v4 <= 8 才继续，否则直接返回
+    ///           ...
+    /// 0x00423E6C  call sub_426540(0)     ; ② 自动播页开着 → 只关自动（docs/95 §3 读点）
+    ///           call sub_42B010(this,v6) ; ③ 否则切 UI 显隐
+    ///           retn 0Ch
+    /// ```
+    ///
+    /// 等价伪 C（`reverse/ida_pseudo/GA_chs_window.c` 的 `sub_423E30` 段；
+    /// 其中 `auto` 原文是 `*(*(*(this+4)+776)+744)`，即 `GameData+744` 自动播页标志）：
+    ///
+    /// ```c
+    /// v4 = *(_DWORD *)(this + 304);                 // adv+0x130
+    /// if ( v4 == 16 ) return sub_425DA0(this);      // ① Backlog → 退出 Backlog
+    /// if ( v4 >= 5 && v4 <= 8 ) {                   // ② 可交互正文态
+    ///     if ( *(_BYTE *)(this + 61768) ) {         //    adv+0xF148 = ui_visible
+    ///         v6 = 0;
+    ///         if ( auto ) return sub_426540(0);     //    自动开着 → 只关自动
+    ///     } else v6 = 1;                            //    UI 关着 → 打开
+    ///     return sub_42B010(this, v6);              //    切 UI 显隐
+    /// }
+    /// return v4;                                    // ③ 其余状态什么都不做
+    /// ```
+    ///
+    /// # 🔴 这一条修的是什么（玩家 2026-12-10 报告）
+    ///
+    /// > 「上面点右键会直接把它隐藏掉，而不会返回」
+    ///
+    /// 旧实现把右键直接当成 `ToggleUi`（=`sub_42B010`），**跳过了第 ① 步**：
+    /// Backlog 里按右键于是变成「隐藏 UI」，Backlog 本身还开着（只是连同 UI 一起藏了），
+    /// 玩家按不回上一屏。第 ① 步是 `sub_423E30` 的**第一条** `cmp`，
+    /// 不能靠「反正都是隐藏 UI」蒙过去。
+    ///
+    /// # 「状态 5..8」在本状态机里怎么判
+    ///
+    /// 原版 `adv+0x130` 是演出状态码（`\exit(n)` 写进去的那个字段，见 `docs/70` §二），
+    /// 5/6/8 走 VK 分派、7 走空格专属路径 —— 这四个就是「ADV 正文可交互」。
+    /// 我们没有那套编号，等价判据是 [`Self::in_adv_interactive_state`]：
+    ///
+    /// * `GameMode::Story` + 脚本未结束 ⇒ 处于 5..8；
+    /// * `ShipWalk` / `Battle` / `Cutscene` 在原版是**另外的场景类**
+    ///   （Class A `0x0040ED80` 等），根本没有 `sub_423E30` 这条链 ⇒ 不进分派；
+    /// * `st.finished`（脚本 `\exit` 之后）⇒ 原版状态 ≥ 9，右键什么都不做。
+    fn handle_pointer_cancel(&mut self) {
+        // ① Backlog 开着 → 退出 Backlog（`sub_425DA0`），**UI 保持可见**。
+        //
+        // 这一条先于任何 UI 判断：Backlog 是「上一屏」的回顾层，
+        // 右键在这里的语义是「返回」，不是「隐藏 UI」。
+        if self.in_backlog {
+            self.close_backlog();
+            println!("  [右键] 退出 Backlog（sub_425DA0）");
+            return;
+        }
+
+        // ② 不在状态 5..8 ⇒ 原版直接 `return v4`，什么都不做。
+        if !self.in_adv_interactive_state() {
+            return;
+        }
+
+        // ③ UI 开着：自动播页也开着时**先关自动并返回**（`0x00423E6C`），
+        //    否则才隐藏 UI（伪 C 的 `v6 = 0`）。
+        if self.ui_visible {
+            if self.auto_mode {
+                self.set_auto_off();
+                println!("  [右键] 自动播页开着 → 先关自动（sub_426540(0)，0x00423E6C）");
+                return;
+            }
+            self.set_ui_visible(false);
+            println!("  [右键] 隐藏 UI（sub_42B010(0)）");
+        } else {
+            // ④ UI 关着 → 打开（伪 C 的 `else v6 = 1`）。
+            self.set_ui_visible(true);
+            println!("  [右键] 显示 UI（sub_42B010(1)）");
+        }
+    }
+
+    /// 「原版 `adv+0x130 ∈ {5,6,7,8}`」在本状态机里的等价判据。
+    ///
+    /// 推导见 [`Self::handle_pointer_cancel`] 的「状态 5..8 怎么判」一节。
+    fn in_adv_interactive_state(&self) -> bool {
+        self.game_mode == GameMode::Story && !self.driver.state().finished
     }
 
     /// 「推进一页」的统一入口（回车 / 左键点空白处 都走这里）。
@@ -2616,7 +2734,8 @@ impl AdvScene {
     ///    逆绘制序原语），从而与标题/菜单的 `.rat` 按钮统一命中语义。
     ///
     /// * **Auto 按钮（A/B 组）**：切换自动模式（与键盘 `A` 共用 `toggle_auto`）；
-    /// * **✕ 按钮（A/B 组）**：切换 UI 显隐（与空格 `ToggleUi` / 右键 `0x423E30` 同功能）；
+    /// * **✕ 按钮（A/B 组）**：切换 UI 显隐（与空格 `ToggleUi` 同一个 `sub_42B010`；
+    ///   右键只在「状态 5..8 且非 Backlog/非自动」时才走到同一步，见 [`Self::handle_pointer_cancel`]）；
     /// * **↕（A/B 组）与 C 组**：Backlog 未实现，明确打日志不静默吞掉。
     fn handle_button_click(&mut self, x: f32, y: f32) -> bool {
         // 命中区与可见性来自 `self.button_visibility()`（包含 `ui_visible` / `game_mode` / `@0(` vs `@1(`）：
@@ -2671,7 +2790,8 @@ impl AdvScene {
                 self.toggle_auto();
                 self.button_states.apply_auto(self.auto_mode);
             }
-            // ✕（A/B 组 `slot 3`，`0x00424E8B`）→ 切换 UI 显隐（与空格/右键同功能）。
+            // ✕（A/B 组 `slot 3`，`0x00424E8B`）→ 切换 UI 显隐（与空格同一个 `sub_42B010`；
+            // 右键要先过 `sub_423E30` 的状态分派，见 `handle_pointer_cancel`）。
             (Group::A | Group::B, Icon::Close) => {
                 self.set_ui_visible(!self.ui_visible);
                 println!(
@@ -7078,5 +7198,118 @@ mod tests {
             scene.mouse_pos.is_none(),
             "指针离开窗口后 mouse_pos 必须清零，不能残留在旧位置"
         );
+    }
+
+    // =================================================================
+    // 右键（`sub_423E30`）：**按状态分派** —— 不是「切 UI」的同义词
+    // =================================================================
+    //
+    // 这五条一起钉住 `sub_423E30` 的分派顺序。缺任何一条都会让「右键 = ToggleUi」
+    // 那个错映射的某一部分重新可用（尤其第 ① 条：Backlog 里右键必须**返回**）。
+
+    /// ① Backlog 里按右键 = **退出 Backlog**，且 **UI 仍可见**。
+    ///
+    /// 玩家 2026-12-10 报的原话：「上面点右键会直接把它隐藏掉，而不会返回」。
+    /// 旧实现（右键 → `ToggleUi`）在这里会 `ui_visible = false` 而 `in_backlog`
+    /// 仍为 `true` —— 两条断言都会红，所以这是那个 bug 的定点回归测试。
+    #[test]
+    fn right_click_in_backlog_closes_it_and_keeps_ui_visible() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n}/");
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog, "测试前提：BacklogPrev 必须能打开 Backlog");
+
+        scene.handle(InputEvent::PointerCancel);
+
+        assert!(
+            !scene.in_backlog,
+            "Backlog 里右键必须**退出 Backlog**（`sub_425DA0`），不是隐藏 UI"
+        );
+        assert!(
+            scene.ui_visible,
+            "退出 Backlog 不得顺手隐藏 UI —— 那是 `ToggleUi` 的行为，\n\
+             玩家报的「点右键会直接把它隐藏掉，而不会返回」正是这一条"
+        );
+    }
+
+    /// ② 常规对白按右键 = 隐藏 UI（`sub_42B010(0)`）。
+    #[test]
+    fn right_click_in_dialogue_hides_ui() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n}/");
+        assert!(scene.ui_visible, "测试前提：进 ADV 时 UI 默认可见");
+        scene.handle(InputEvent::PointerCancel);
+        assert!(
+            !scene.ui_visible,
+            "常规对白（状态 5..8、自动关着）里右键 = 隐藏 UI（`sub_42B010(0)`）"
+        );
+    }
+
+    /// ③ UI 已隐藏时按右键 = **显示 UI**（伪 C 的 `else v6 = 1`）。
+    #[test]
+    fn right_click_with_ui_hidden_shows_it_again() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n}/");
+        scene.handle(InputEvent::PointerCancel);
+        assert!(!scene.ui_visible);
+
+        scene.handle(InputEvent::PointerCancel);
+        assert!(
+            scene.ui_visible,
+            "UI 关着时右键必须重新打开 UI（`sub_423E30` 的 `else v6 = 1` 分支）"
+        );
+    }
+
+    /// ④ 自动播页开着时按右键 = **只关自动**并返回，UI 保持可见（`0x00423E6C`）。
+    #[test]
+    fn right_click_with_auto_on_only_turns_auto_off() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n}/");
+        scene.handle(InputEvent::ToggleAuto);
+        assert!(scene.auto_mode, "测试前提：A 必须能打开自动播页");
+        scene.typing.skip_page();
+        scene.tick(0.1);
+        assert!(
+            scene.auto_left_ms.is_some(),
+            "测试前提：自动播页倒计时应当已经启动"
+        );
+
+        scene.handle(InputEvent::PointerCancel);
+
+        assert!(
+            !scene.auto_mode,
+            "自动播页开着时右键**只关自动**（`sub_426540(0)`），UI 不动"
+        );
+        assert!(
+            scene.ui_visible,
+            "关自动那一支是 `return sub_426540(0)`，**不**走到切 UI"
+        );
+        assert!(
+            scene.auto_left_ms.is_none(),
+            "关自动必须清掉残余倒计时（`0x426572 call sub_4266C0`）"
+        );
+
+        // 自动关掉之后再按一次，才轮到「隐藏 UI」。
+        scene.handle(InputEvent::PointerCancel);
+        assert!(!scene.ui_visible);
+    }
+
+    /// ⑤ 不在状态 5..8 时右键什么都不做（伪 C 末尾的 `return v4`）。
+    ///
+    /// 用 `GameMode::ShipWalk` 代表「原版别的场景类」：那些类根本没有
+    /// `sub_423E30` 这条链（Class A `0x0040ED80`），所以右键不该产生任何变化。
+    #[test]
+    fn right_click_outside_adv_interactive_state_does_nothing() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n}/");
+        scene.game_mode = GameMode::ShipWalk;
+        assert!(
+            !scene.in_adv_interactive_state(),
+            "测试前提：ShipWalk 不属于 ADV 的 5..8 可交互状态"
+        );
+
+        scene.handle(InputEvent::PointerCancel);
+
+        assert!(
+            scene.ui_visible,
+            "不在状态 5..8 时右键什么都不做，绝不能切 UI"
+        );
+        assert!(!scene.auto_mode);
+        assert!(!scene.in_backlog);
     }
 }

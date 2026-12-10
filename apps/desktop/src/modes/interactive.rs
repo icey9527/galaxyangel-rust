@@ -200,8 +200,12 @@ impl DemoState {
                 self.skipping = held;
                 println!("快进 {}", if held { "按住" } else { "松开" });
             }
-            InputEvent::Cancel => {
-                // 右键 / Esc：全部恢复可见，**不退出**
+            // 右键 / Esc：全部恢复可见，**不退出**。
+            //
+            // 右键在 ADV 里是 `sub_423E30` 的按状态分派（退 Backlog / 关自动 / 切 UI），
+            // 本演示没有那套状态机，沿用「恢复全部可见」这个最接近的可见行为。
+            // 事件本身必须与 Esc 的 `Cancel` 分开，理由见 `rt_gfx::InputEvent::PointerCancel`。
+            InputEvent::Cancel | InputEvent::PointerCancel => {
                 for w in &mut self.layout.windows {
                     w.visible = true;
                 }

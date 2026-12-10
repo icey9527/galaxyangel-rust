@@ -3643,6 +3643,12 @@ impl SceneState {
             InputEvent::ToggleUi => {
                 println!("空格 = 切换 UI 显隐（原版语义，见 docs/31 §3.1）；本模式无 UI 层可切");
             }
+            InputEvent::PointerCancel => {
+                // 右键在 ADV 是 `sub_423E30` 的状态分派（退 Backlog / 关自动 / 切 UI）。
+                // 标题是**另一个场景类**，没有那套 `adv+0x130` 状态机，也没有对话框 UI 可切，
+                // 所以这里只记一笔、不改任何状态 —— 不冒充成空格或 Esc。
+                println!("右键：标题模式没有 ADV 的 Backlog / 自动播页 / 对话框状态机，忽略");
+            }
             InputEvent::ToggleAuto => println!("自动模式：本模式无对白，忽略"),
             InputEvent::SkipHeld(held) => {
                 println!("快进 {}", if held { "按住" } else { "松开" });
