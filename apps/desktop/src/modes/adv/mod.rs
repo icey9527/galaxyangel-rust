@@ -2842,20 +2842,52 @@ impl AdvScene {
                 true
             }
             InputEvent::Click { x, y } => {
-                let hit = state.layout.rows().iter().take(count).find_map(|row| {
-                    let (rx, ry) = row.background_pos();
-                    let (rw, rh) = choice::SEL_BAR1_SIZE;
-                    (x >= rx as f32
-                        && x < (rx + rw as i32) as f32
-                        && y >= ry as f32
-                        && y < (ry + rh as i32) as f32)
-                        .then_some(row.index)
-                });
+                // 命中逻辑与 `PointerMove` 共用 `ChoiceLayout::hit_test`：
+                // 「高亮的那一行」必须就是「点下去会选中的那一行」，
+                // 两边各写一份迟早会漂（`docs/10` §5 `:557`）。
+                let hit = state.layout.hit_test(count, x, y);
                 if let Some(k) = hit {
                     state.cursor = Some(k);
                     self.confirm_choice(k);
                 }
                 true
+            }
+            // 鼠标悬停 → 光标跟随（`docs/10` §1 `:22`：
+            // 「鼠标命中走**对象矩形** + **索引顺序 = 优先级**」）。
+            //
+            // # 为什么必须补这一条
+            //
+            // 用户实测：「用键盘可以调出条，但是鼠标都不行」—— 上/下键能移动
+            // 高亮条，鼠标划过选项却毫无反应。根因是这里原先只有
+            // `Up`/`Down`/`Confirm`/`Click`，**没有 `PointerMove`**，
+            // 于是鼠标永远不改 `cursor`，而 `draw_plan` 只按 `cursor` 画高亮条。
+            //
+            // 命中的矩形与 `Click` 用的是同一套（`ChoiceLayout::hit_test`），
+            // 保证「看到高亮的那一行」与「点下去会被选中的那一行」一致 ——
+            // 这是 `docs/10` §5 `:557`「点中的对象 == 该选项当前显示的对象」
+            // 的直接要求。原先 `Click` 里那套内联命中逻辑已抽进 `hit_test`。
+            //
+            // # 返回 `false`（不消费事件）
+            //
+            // `PointerMove` 是**指针位置的观测值**，不是「给某一层的输入」——
+            // 同 `handle()` 开头那条注释。返回 `true` 会把它挡在后面的
+            // 指针层/按钮悬停判定之外。
+            //
+            // # ⚠ 移出选项框时**不清** `cursor`
+            //
+            // 原版每帧用 `GetClickedIndex` 刷新 `this[14]`，未命中会写 `-1`
+            // ⇒ 理论上移开鼠标会取消高亮。但**这一条没有直证**（`docs/10` §5
+            // 只说了命中判据，没说未命中时的写入）。这里选择「只置、不清」：
+            // 清掉会把玩家用键盘选好的那行也一起取消，副作用比保留更大。
+            // 若将来查到原版确实写 `-1`，在这里补一句 `else { cursor = None }` 即可。
+            InputEvent::PointerMove { x, y } => {
+                if let Some(k) = state.layout.hit_test(count, x, y) {
+                    if state.cursor != Some(k) {
+                        state.cursor = Some(k);
+                        self.choice_dirty = true;
+                    }
+                }
+                false
             }
             _ => false,
         }

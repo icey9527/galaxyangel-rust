@@ -403,6 +403,41 @@ impl ChoiceLayout {
         self.rows.get(i).map(|r| r.highlight_pos())
     }
 
+    /// 鼠标命中：`(x, y)` 落在第几行的**背景条矩形**里。
+    ///
+    /// # 为什么是「背景条矩形」而不是「文本矩形」
+    ///
+    /// `docs/10` §1 第 4 行（`:22`）给的判据是
+    /// 「鼠标命中走**对象矩形** + **索引顺序 = 优先级**」，而 `docs/10` §5
+    /// （`:557`）进一步说命中对象是「该选项当前显示的**文本对象**」。
+    ///
+    /// 两者在本模块里落到同一个矩形：`SEL_BAR1` 是每行一张的**背景条**
+    /// （`360×20`），`row.text_pos()` 的 y 与 `row.background_pos()` 的 y
+    /// 同源（都来自同一行锚点），文本宽度永远不超过条宽 ——
+    /// 而原版 `GetClickedIndex` 取的是**控件矩形**，不是字形包围盒。
+    /// 所以用背景条矩形命中，既覆盖文本所在区域，又与「控件矩形」一致。
+    ///
+    /// # 为什么要 `count`
+    ///
+    /// 版式来自查表（最多 5 档），脚本给的选项数可能**少于**版式行数。
+    /// 只对真实存在的行做命中，否则会返回一个 `options` 里没有的下标。
+    ///
+    /// # `y` 开区间
+    ///
+    /// 上闭下开 `[y, y+h)`：相邻两行之间没有缝（行距恰好 20 的整数倍时），
+    /// 用闭区间会让边界像素同时命中两行，取到哪一个取决于遍历顺序 ——
+    /// 那是不可预期的，所以要排除掉。
+    pub fn hit_test(&self, count: usize, x: f32, y: f32) -> Option<usize> {
+        let n = self.count.min(count);
+        let (bw, bh) = SEL_BAR1_SIZE;
+        self.rows.iter().take(n).find_map(|row| {
+            let (rx, ry) = row.background_pos();
+            let x0 = rx as f32;
+            let y0 = ry as f32;
+            (x >= x0 && x < x0 + bw as f32 && y >= y0 && y < y0 + bh as f32).then_some(row.index)
+        })
+    }
+
     /// 算出「光标在第 k 行」时该画什么。
     ///
     /// # 层序**按原版 priority 升序**，顺序即绘制顺序（后者盖前者）
@@ -1100,8 +1135,7 @@ mod tests {
 
     /// 高亮条只有 1 条，且跟着光标行移动（`sub_402750` 的语义）。
     #[test]
-    fn highlight_follows_the_cursor_row() {
-        let options = opts(4);
+    fn highlight_follows_the_cursor_row() {        let options = opts(4);
         let l = ChoiceLayout::new(4);
         for cursor in 0..4 {
             let plan = l.draw_plan(&options, Some(cursor));
@@ -1240,4 +1274,85 @@ mod tests {
         }
         assert_eq!(y, 139);
     }
+
+    // -----------------------------------------------------------------
+    // hit_test：鼠标命中（`docs/10` §1/§5）
+    // -----------------------------------------------------------------
+
+    /// 每行的背景条矩形都要能命中到**那一行自己的下标**。
+    ///
+    /// 这条是「鼠标移到选项上要出高亮条」的地基：命中错了就会高亮错行。
+    #[test]
+    fn hit_test_maps_each_row_rect_to_its_own_index() {
+        for n in 1..=5usize {
+            let l = ChoiceLayout::new(n);
+            for i in 0..n {
+                let row = l.row(i).expect("版式行必须存在");
+                let (rx, ry) = row.background_pos();
+                // 取矩形内两个点：左上角内 1px、右下角内 1px
+                for (x, y) in [
+                    (rx as f32 + 1.0, ry as f32 + 1.0),
+                    (
+                        rx as f32 + SEL_BAR1_SIZE.0 as f32 - 1.0,
+                        ry as f32 + SEL_BAR1_SIZE.1 as f32 - 1.0,
+                    ),
+                ] {
+                    assert_eq!(
+                        l.hit_test(n, x, y),
+                        Some(i),
+                        "n={n} 第 {i} 行矩形内 ({x},{y}) 应命中第 {i} 行"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 光标行以外的行不会被误命中，行与行之间不重叠。
+    ///
+    /// 相邻行间距若不是条高的整数倍，中间会留缝 —— 缝里必须**不命中**任何行，
+    /// 否则鼠标滑过缝隙时会随机高亮（取到遍历顺序里的第一条）。
+    #[test]
+    fn hit_test_does_not_cross_rows() {
+        let l = ChoiceLayout::new(5);
+        // 第 0 行矩形下方 1px：要么是缝（None），要么是第 1 行（Some(1)），
+        // 绝不是第 0 行
+        let (_, ry0) = l.row(0).unwrap().background_pos();
+        let below = ry0 as f32 + SEL_BAR1_SIZE.1 as f32;
+        let hit = l.hit_test(5, X_HIGHLIGHT as f32, below);
+        assert_ne!(hit, Some(0), "第 0 行矩形下方不该再命中第 0 行");
+        if let Some(k) = hit {
+            assert!(k >= 1, "只可能落到后面的行，实际 {k}");
+        }
+    }
+
+    /// 版式行数多于真实选项数时，只认前 `count` 行。
+    ///
+    /// 否则会返回一个 `options` 里不存在的下标，调用方 `confirm_choice(k)` 越界。
+    #[test]
+    fn hit_test_respects_count_not_layout_count() {
+        let l = ChoiceLayout::new(5);
+        let row3 = l.row(3).unwrap();
+        let (rx, ry) = row3.background_pos();
+        let x = rx as f32 + 1.0;
+        let y = ry as f32 + 1.0;
+        // 版式有 5 行，但只有 3 个选项 → 第 3 行不该被命中
+        assert_eq!(l.hit_test(3, x, y), None, "count=3 时第 3 行不可命中");
+        assert_eq!(l.hit_test(5, x, y), Some(3), "count=5 时第 3 行可命中");
+    }
+
+    /// 矩形外（左侧、上方、下方远处）不命中。
+    #[test]
+    fn hit_test_rejects_outside_points() {
+        let l = ChoiceLayout::new(3);
+        let (rx, ry) = l.row(0).unwrap().background_pos();
+        for (x, y) in [
+            (rx as f32 - 1.0, ry as f32 + 1.0),                       // 左外
+            (rx as f32 + 1.0, ry as f32 - 1.0),                       // 上外
+            (rx as f32 + 1.0, ry as f32 + SEL_BAR1_SIZE.1 as f32 + 100.0), // 下远
+        ] {
+            let hit = l.hit_test(3, x, y);
+            assert_ne!(hit, Some(0), "({x},{y}) 不该命中第 0 行");
+        }
+    }
+
 }
