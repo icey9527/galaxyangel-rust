@@ -3522,6 +3522,65 @@ impl AdvScene {
     ///
     /// 调用方是 [`Self::sprites`]（它负责补上指针）。**不要**直接调用本函数，
     /// 否则会漏掉指针层。
+    /// Backlog 那一页的**文字画布**（17 行，`BS_WIN` 内 `(92, 36)` 起）。
+    ///
+    /// # 为什么单独抽成一个函数
+    ///
+    /// 两个理由，一个测试一个语义：
+    ///
+    /// 1. **可测**：这条路径以前只在 `build_sprites` 里、必须挂着 GPU 渲染器才能碰到，
+    ///    结果「Backlog 借用了旁白版式」这种一眼能看的错误只能靠真机截图发现。
+    ///    抽出来以后 `cargo test` 就能钉住首行落在 `y≈36`（见 `backlog_text_starts_at_y_36`）。
+    /// 2. **版式归属清楚**：这个函数**只**画 Backlog，所以
+    ///    [`adv_driver::DialogueLayout::BACKLOG`] 是写死在这里的事实，
+    ///    而不是「某个 `kind` 字符串顺便映射过来」的结果。
+    ///
+    /// # 与原版的对应
+    ///
+    /// | 原版 | 这里 |
+    /// |---|---|
+    /// | `sub_425BA0` 算 `read` 游标、可见 17 行 | `Backlog::visible_lines_styled` |
+    /// | `sub_425FA0` 逐行 `SetFont` + `ResetText`（**不写坐标**） | `render_adv_layer_typed_sized_with_layout(.., BACKLOG)` |
+    /// | 17 个文本对象的坐标 `(92, 36)+24i`（`0x00422E4B`/`0x00422E56`） | `DialogueLayout::BACKLOG` |
+    ///
+    /// 注意 Backlog 是**整页瞬时显示**：`TypeSpeed::Fast` ⇒ `total_ms == 0`
+    /// ⇒ 每个字 alpha 恒 255，不是逐字对象。用 `Typewriter` 只是复用
+    /// 「这一页已打完」这个状态容器，别把它当成打字机接线。
+    fn backlog_text_canvas(&self, font: &fmt_font::SystemFont) -> fmt_font::render::Canvas {
+        // 版式是**另一组**文本对象的属性（`[adv+0x2668..]`），不是块类型码。
+        // 详见 [`adv_driver::DialogueLayout::BACKLOG`] 的机器码。
+        let backlog_layout = adv_driver::DialogueLayout::BACKLOG;
+        let mut backlog_state = self.driver.state().clone();
+        // 逐行档位与文本**同源取一次**：`visible_lines_styled` 和
+        // `visible_lines` 走同一段游标遍历，只是前者多带一个 `FontSize`。
+        // 分两次调会让「文本」和「档位」各走一遍游标，将来任何一处改动
+        // 都可能让两者错位（行错一格 = 整页字号全串行）。
+        let styled = self.backlog.visible_lines_styled();
+        let sizes: Vec<bool> = styled.iter().map(|(_, s)| s.bit()).collect();
+        backlog_state.lines = styled.into_iter().map(|(t, _)| t).collect();
+        backlog_state.speaker = None;
+        backlog_state.finished = false;
+        // ⚠ `backlog_state.dialogue_kind` 故意**不动**：Backlog 不是脚本块，
+        // 没有「块类型码」这种东西（它是模态回顾层）。下面两处都走
+        // `*_with_layout`，不读这个字段。修之前这里伪造 `dialogue_kind = "0"`
+        // 去借旁白版式，于是整页画低 64 px、末行 `100+24*16=484`
+        // 溢出 `BS_WIN`（`y=7..461`）—— 见 `docs/72` §3.2.3。
+        let counts = adv_text::page_line_counts_with_layout(&backlog_state, backlog_layout);
+        let mut backlog_typing = Typewriter::new(TypeSpeed::Fast);
+        backlog_typing.start_page(&counts);
+        // 原版这里逐行 `SetFont` + `ResetText`（`0x00425FE3`-`0x0042602C`），
+        // 所以传 `sizes` 走逐行字体选择；对白页那条分支不接受逐行字号。
+        adv_text::render_adv_layer_typed_sized_with_layout(
+            font,
+            self.font_big.as_ref(),
+            &backlog_state,
+            &backlog_typing,
+            None,
+            &sizes,
+            backlog_layout,
+        )
+    }
+
     fn build_sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
         // 层序（`docs/33` §6.6，代码 `0x426978`）：
         //
@@ -3756,30 +3815,10 @@ impl AdvScene {
         self.backlog_cache_key = backlog_key;
 
         let canvas = if self.in_backlog {
-            let mut backlog_state = state.clone();
-            backlog_state.dialogue_kind = "0".to_string();
-            // 逐行档位与文本**同源取一次**：`visible_lines_styled` 和
-            // `visible_lines` 走同一段游标遍历，只是前者多带一个 `FontSize`。
-            // 分两次调会让「文本」和「档位」各走一遍游标，将来任何一处改动
-            // 都可能让两者错位（行错一格 = 整页字号全串行）。
-            let styled = self.backlog.visible_lines_styled();
-            let sizes: Vec<bool> = styled.iter().map(|(_, s)| s.bit()).collect();
-            backlog_state.lines = styled.into_iter().map(|(t, _)| t).collect();
-            backlog_state.speaker = None;
-            backlog_state.finished = false;
-            let counts = adv_text::page_line_counts(&backlog_state);
-            let mut backlog_typing = Typewriter::new(TypeSpeed::Fast);
-            backlog_typing.start_page(&counts);
-            // 原版这里逐行 `SetFont` + `ResetText`（`0x00425FE3`-`0x0042602C`），
-            // 所以传 `sizes` 走逐行字体选择；对白页那条分支不接受逐行字号。
-            adv_text::render_adv_layer_typed_sized(
-                font,
-                self.font_big.as_ref(),
-                &backlog_state,
-                &backlog_typing,
-                None,
-                &sizes,
-            )
+            // Backlog 的文字层整块搬进 [`Self::backlog_text_canvas`]：
+            // 那里显式用 `DialogueLayout::BACKLOG`（`(92, 36)`），
+            // 不再靠伪造 `dialogue_kind = "0"` 去借旁白版式。
+            self.backlog_text_canvas(font)
         } else {
             let mut c = adv_text::render_adv_layer_typed(
                 font,
@@ -7275,6 +7314,60 @@ mod tests {
         scene.handle(InputEvent::Cancel);
         assert!(!scene.in_backlog);
         assert!(scene.auto_mode, "Esc 第 ① 级关闭 Backlog 后不得穿透关闭 Auto");
+    }
+
+    /// ★ **接线钉**：Backlog 的文字层必须用 `DialogueLayout::BACKLOG`，
+    /// 不是旁白版式（`NARRATION`）。
+    ///
+    /// # 这条测试守的是什么
+    ///
+    /// Backlog 的 17 行文本是**另一组**对象（`[adv+0x2668..]`），首行 `y=36`；
+    /// 旁白那组是 `[adv+0x2614..]`、首行 `y=100`。修之前
+    /// [`AdvScene::backlog_text_canvas`] 的祖先代码伪造 `dialogue_kind = "0"`
+    /// 去借旁白版式 ⇒ 整页画低 64 px、末行溢出 `BS_WIN`。
+    ///
+    /// 判据只看**像素**：首行墨迹必须在 `36..=66`，整页最低墨迹 < 461（`BS_WIN` 底边）。
+    /// 谁把这个函数里的 `DialogueLayout::BACKLOG` 改回去，这条立刻红 ——
+    /// 与 `adv_driver` 里那条「变异测试」同一目标，但这一条钉的是**接线**本身
+    /// （`adv_driver` 只能证明常量写对了，不能证明有人用它）。
+    #[test]
+    fn backlog_text_canvas_uses_bs_win_top_not_narration_top() {
+        // 字体加载失败就跳过（不制造假失败），与 `adv_text` 的测试同款做法。
+        let Some(font) = fmt_font::font::find_heiti()
+            .and_then(|p| fmt_font::SystemFont::load(p, fmt_font::BODY_CELL_HEIGHT).ok())
+        else {
+            return;
+        };
+
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        for i in 0..20 {
+            scene.backlog.push(&[format!("行{i}")]);
+        }
+        assert!(scene.backlog.open(), "推过内容就必须能打开 Backlog");
+        scene.in_backlog = true;
+
+        let canvas = scene.backlog_text_canvas(&font);
+
+        let ink_at = |y: u32| {
+            (0..SCREEN_WIDTH).any(|x| canvas.get(x, y).unwrap_or([0; 4])[3] > 0)
+        };
+        let top = (0..SCREEN_HEIGHT).find(|&y| ink_at(y)).expect("Backlog 必须画出字");
+        assert!(
+            (36..=66).contains(&top),
+            "Backlog 首行必须落在 `BS_WIN` 版式的 y≈36（机器码 `0x00422E4B mov edi,0x24`），\
+             实际最上面的墨迹在 y={top} —— 若在 100 附近，说明又被伪造成 `@0(` 旁白版式了"
+        );
+
+        // `BS_WIN`（`pabwin.t32`）矩形 x=61 y=7 w=523 h=454 ⇒ 底边 y=461。
+        // Backlog 的 17 行行盒底是 444，所以最低墨迹必须严格小于 461。
+        let bottom = (0..SCREEN_HEIGHT)
+            .rev()
+            .find(|&y| ink_at(y))
+            .expect("Backlog 必须画出字");
+        assert!(
+            bottom < 461,
+            "Backlog 整页不得溢出 `BS_WIN`（底边 461），实际最低墨迹 y={bottom}"
+        );
     }
 
     #[test]

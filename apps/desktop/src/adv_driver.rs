@@ -93,6 +93,63 @@ impl DialogueLayout {
         name_bar: false,
     };
 
+    /// Backlog（历史回顾）17 行版式：`BS_WIN` 内 `(92, 36)` 起，行距 24。
+    ///
+    /// # 与 [`Self::NARRATION`] 是**两套**文本对象（不是同一组）
+    ///
+    /// 构造期 `sub_422700`（`0x00422700`）在**同一个函数里连建两组** 17 个文本对象。
+    /// 两组的 x / y 起点完全不同，只有「17 个 + 步长 24」是一样的：
+    ///
+    /// ```text
+    /// ; ① 旁白 TELOP_WIN 那组（句柄存 [adv+0x2614..]，x=0x60 y=0x64 起）
+    /// 00422D69  mov  esi, 0x64              ; y = 100
+    /// 00422D6E  lea  edi, [ebp+0x2614]      ; 17 行句柄数组
+    /// 00422D79  push esi                    ;   y
+    /// 00422D7A  push 0x60                   ;   x = 96   ★
+    /// 00422D98  push 0xF000                 ;   Show(priority)
+    /// 00422DA0  add  esi, 0x18              ; y += 24
+    /// 00422DA6  cmp  esi, 0x1FC             ; < 508 ⇒ 17 行
+    ///
+    /// ; ② Backlog BS_WIN 那组（句柄存 [adv+0x2668..]，x=0x5c y=0x24 起）
+    /// 00422E37  lea  esi, [ebp+0x2664]      ; BS_WIN 句柄槽，下一项 +0x2668 就是首行
+    /// 00422E4B  mov  edi, 0x24              ; y = 36   ★
+    /// 00422E55  push edi                    ;   y
+    /// 00422E56  push 0x5C                   ;   x = 92   ★
+    /// 00422E63  mov  dword ptr [esi+4], eax ;   存进 +0x2668..（esi 每轮 +4）
+    /// 00422E77  push 0xF000                 ;   Show(priority)
+    /// 00422E7F  add  edi, 0x18              ; y += 24
+    /// 00422E85  cmp  edi, 0x1BC             ; < 444 ⇒ 17 行（36 + 24*16 = 420）
+    /// ```
+    ///
+    /// # 为什么坐标必须在这里定，而不是绘制时算
+    ///
+    /// 渲染器 `sub_425FA0` 只做「读位 → `SetFont` → `ResetText`」，
+    /// **全程不写坐标**（那一组句柄由 `00425FDD lea ebx,[esi+0x2668]` 取），
+    /// 所以 `(92, 36) + 24i` 是构造期就定死的**版式常量**，
+    /// 运行时换版式 = 换一组对象，不存在「同一组对象改坐标」的路径。
+    ///
+    /// # 与 `NARRATION` 混用的后果（玩家可见）
+    ///
+    /// 复用旁白版式 ⇒ 首行画在 `y=100`（低 64 px），末行 `y=484`。
+    /// 而 `BS_WIN`（`pabwin.t32`）矩形是 `x=61 y=7 w=523 h=454`
+    /// （`docs/11` §6.2）⇒ 底边 `y=461`：
+    ///
+    /// * `y0=36` 版式：末行 420，行盒底 444 ≤ 461 ✔ 全 17 行都在窗内
+    /// * `y0=100` 版式：末行 484，行盒底 508 > 461 且 > 480 ✘ 溢出窗与画布
+    ///
+    /// # 不要套打字机
+    ///
+    /// 原版 Backlog 是整页瞬时显示（`ResetText(..., 0)` 的「时长 0 → 一步全显」
+    /// 分支，见 [`crate::typewriter::TypeSpeed::Fast`]）。这里的 17 行**不是**
+    /// 逐字对象，别因为「行数一样」就复用对白的 [`crate::typewriter::Typewriter`]。
+    pub const BACKLOG: Self = Self {
+        line_cap: 17,
+        x: 92,
+        y0: 36,
+        line_height: 24,
+        name_bar: false,
+    };
+
     /// 按块头类型码选版式。
     ///
     /// `kind` 是 `@` 与 `(` 之间的原文（`"0"` / `"1"` / …）。
@@ -106,6 +163,16 @@ impl DialogueLayout {
     /// 万一将来出现别的数字（exe 里 `@2(`/`@3(` 是 0 次），
     /// 落到 `TALK` 是**保守**选择：3 行版式是最常见的那种，
     /// 画错也只会少显示几行，不会把正常台词画到屏幕外。
+    ///
+    /// # [`Self::BACKLOG`] **不经过这里**
+    ///
+    /// Backlog 不是一种块类型码，它是**另一组已存在的文本对象**
+    /// （`[adv+0x2668..]`，坐标构造期就定死）。所以别给它编一个
+    /// `kind` 字符串塞进本函数 —— 那会让「脚本块类型」和「回顾层」
+    /// 两个语义混在一个 `&str` 上，而这正是上一轮 `@0(` 被 Backlog
+    /// 复用、Backlog 顺手复用旁白 `(96, 100)` 的原因。
+    /// 调用方显式传 [`Self::BACKLOG`]（见 `modes/adv/mod.rs` 的
+    /// `adv_text::*_with_layout` 调用点）。
     pub fn for_kind(kind: &str) -> Self {
         if kind == "0" {
             Self::NARRATION
@@ -4782,6 +4849,218 @@ mod dialogue_layout_tests {
         // 直接写数值而不是引用 `rt_gfx::SCREEN_HEIGHT`：这个测试要表达的是
         // 「484 >= 480」这个算术事实，引用常量反而看不出问题。
         480
+    }
+
+    // ─────────────────────────────── Backlog 17 行版式（`BS_WIN` 内）
+
+    /// 「Backlog 版式的绝对原值」写成**一份可复用判据**。
+    ///
+    /// 返回空 = 合格；非空 = 每一行说明破了哪条。
+    ///
+    /// # 为什么抽成判据、而不是把断言散在测试里
+    ///
+    /// 因为要拿它做**变异测试**：同一份判据既跑真常量（必须空），也跑
+    /// 「复用 `NARRATION` 的变异体」（必须非空）。判据和断言各写一份的话，
+    /// 变异测试就退化成「再抄一遍期望值」，抓不到「判据本身写松了」。
+    fn backlog_layout_violations(dl: &DialogueLayout) -> Vec<String> {
+        let mut v = Vec::new();
+        if dl.x != 92 {
+            v.push(format!(
+                "x 应为 92（`0x00422E56 push 0x5C`），实际 {}",
+                dl.x
+            ));
+        }
+        if dl.y0 != 36 {
+            v.push(format!(
+                "y0 应为 36（`0x00422E4B mov edi,0x24`），实际 {}",
+                dl.y0
+            ));
+        }
+        if dl.line_cap != 17 {
+            v.push(format!(
+                "line_cap 应为 17（(0x1BC-0x24)/0x18），实际 {}",
+                dl.line_cap
+            ));
+        }
+        if dl.line_height != 24 {
+            v.push(format!(
+                "line_height 应为 24（`0x00422E7F add edi,0x18`），实际 {}",
+                dl.line_height
+            ));
+        }
+        if dl.name_bar {
+            v.push("Backlog 不该有名字条（渲染器只 SetFont/ResetText）".to_owned());
+        }
+        // 第 16 行 y 是 `y0 + 24*16` 的必然结果，但**必须单独钉 420 这个绝对值**：
+        // 只看 y0/line_height 的话，「y0=36 但行距写成 23」这类错会漏。
+        if dl.line_y(dl.line_cap - 1) != 420 {
+            v.push(format!(
+                "第 16 行 y 应为 420（36 + 24*16），实际 {}",
+                dl.line_y(dl.line_cap - 1)
+            ));
+        }
+        v
+    }
+
+    /// `BACKLOG` 必须逐项等于机器码原值 —— **绝对数**，不是「和谁不一样」。
+    ///
+    /// # 机器码（本次逐条复核，`tools/disasm.py 0x422E40 -n 40`）
+    ///
+    /// ```text
+    /// 00422E37  lea  esi, [ebp+0x2664]      ; BS_WIN 句柄槽；+0x2668 起是首行
+    /// 00422E4B  mov  edi, 0x24              ; y = 36
+    /// 00422E55  push edi                    ;   y
+    /// 00422E56  push 0x5C                   ;   x = 92
+    /// 00422E77  push 0xF000                 ;   Show(priority)
+    /// 00422E7F  add  edi, 0x18              ; y += 24
+    /// 00422E85  cmp  edi, 0x1BC             ; < 444
+    /// ```
+    ///
+    /// `(0x1BC - 0x24) / 0x18 = 17` ⇒ 17 行，末行 `y = 420`。
+    #[test]
+    fn backlog_layout_matches_machine_code() {
+        let bad = backlog_layout_violations(&DialogueLayout::BACKLOG);
+        assert!(
+            bad.is_empty(),
+            "`DialogueLayout::BACKLOG` 与机器码不符：{bad:#?}"
+        );
+
+        // 判据函数是给变异测试复用的；这里的断言负责**可读性**。
+        let dl = DialogueLayout::BACKLOG;
+        assert_eq!(dl.x, 92, "Backlog x = 0x5C = 92");
+        assert_eq!(dl.y0, 36, "Backlog 首行 y = 0x24 = 36");
+        assert_eq!(dl.line_cap, 17, "Backlog 一屏 17 行");
+        assert_eq!(dl.line_height, 24, "Backlog 行距 0x18 = 24");
+        assert_eq!(dl.line_y(16), 420, "第 17 行 y = 36 + 24*16 = 420");
+        assert!(!dl.name_bar, "Backlog 不画名字条");
+    }
+
+    /// Backlog 的 y 序列必须精确：36, 60, …, 420。
+    #[test]
+    fn backlog_y_sequence_is_exact() {
+        let dl = DialogueLayout::BACKLOG;
+        let ys: Vec<u32> = (0..dl.line_cap).map(|i| dl.line_y(i)).collect();
+        assert_eq!(
+            ys,
+            vec![
+                36, 60, 84, 108, 132, 156, 180, 204, 228, 252, 276, 300, 324, 348, 372, 396, 420
+            ],
+            "17 行的 y 序列必须是 36 + 24*i"
+        );
+        assert_eq!(ys.len(), 17);
+        assert_eq!(ys[0], 36);
+        assert_eq!(ys[16], 420);
+    }
+
+    /// **两套文本对象**：`BACKLOG` 与 `NARRATION` 不许相等。
+    ///
+    /// 它们都是 17 行 —— 这正是最容易「顺手复用」的陷阱：
+    /// 行数一样、步长一样，只有 `x`/`y0` 不同（`(92,36)` vs `(96,100)`）。
+    /// 但 exe 里它们是 `sub_422700` 里**两组独立对象**
+    /// （`[adv+0x2614..]` 与 `[adv+0x2668..]`），坐标各自定死。
+    /// 复用一次，就是整页画低 64 px（玩家症状：Backlog 第一行掉进标题栏）。
+    #[test]
+    fn backlog_and_narration_are_two_distinct_sets_of_text_objects() {
+        assert_ne!(
+            DialogueLayout::BACKLOG,
+            DialogueLayout::NARRATION,
+            "Backlog 与旁白是两组文本对象，版式参数不得相等"
+        );
+        assert_ne!(DialogueLayout::BACKLOG.x, DialogueLayout::NARRATION.x);
+        assert_ne!(DialogueLayout::BACKLOG.y0, DialogueLayout::NARRATION.y0);
+    }
+
+    /// ★ **变异测试**：把 `BACKLOG` 改回「复用 `NARRATION`」（92→96, 36→100）必须变红。
+    ///
+    /// 判据复用 [`backlog_layout_violations`]，所以这不是「再抄一遍期望值」，
+    /// 而是「真的把变异体喂进同一条判据里」。
+    ///
+    /// 记一下**实际做过的变异验证**：把
+    /// `pub const BACKLOG: Self = Self { .. }` 临时改成
+    /// `pub const BACKLOG: Self = Self::NARRATION;` 之后，
+    /// `backlog_layout_matches_machine_code` / `backlog_y_sequence_is_exact` /
+    /// `backlog_rows_fit_inside_bs_win` 以及渲染层的
+    /// `backlog_layout_starts_near_y_36_...` 全部变红；改回来全绿。
+    #[test]
+    fn mutation_backlog_reusing_narration_is_caught() {
+        // 变异体 ①：字面就是把 `BACKLOG` 写成 `NARRATION`。
+        let alias = DialogueLayout::NARRATION;
+        let bad = backlog_layout_violations(&alias);
+        assert!(
+            !bad.is_empty(),
+            "把 BACKLOG 写成 NARRATION 之后，判据竟然还是空的 —— 判据写松了"
+        );
+        assert!(
+            bad.iter().any(|s| s.contains("92")),
+            "x=96 必须被抓到（实际违反项：{bad:#?}）"
+        );
+        assert!(
+            bad.iter().any(|s| s.contains("36")),
+            "y0=100 必须被抓到（实际违反项：{bad:#?}）"
+        );
+        assert!(
+            bad.iter().any(|s| s.contains("420")),
+            "第 16 行 484 必须被抓到（实际违反项：{bad:#?}）"
+        );
+
+        // 变异体 ②：只把 y0 借成旁白的 100，x 还是 92 —— 也必须红。
+        // （只改一半是最容易「看起来对」的变异，必须单独覆盖。）
+        let half = DialogueLayout {
+            y0: 100,
+            ..DialogueLayout::BACKLOG
+        };
+        assert!(
+            !backlog_layout_violations(&half).is_empty(),
+            "只把 y0 改成 100 也必须红"
+        );
+    }
+
+    /// ★ Backlog 17 行**不溢出 `BS_WIN`**：末行行盒底 444 ≤ 窗底 461。
+    ///
+    /// `BS_WIN` 矩形 = `x=61 y=7 w=523 h=454`（`docs/11` §6.2）⇒ `y ∈ 7..=461`。
+    ///
+    /// `444` 这个数不是巧合：它正是构造循环的边界 `cmp edi, 0x1BC`。
+    /// 也就是说「机器码算出来的 17 行」和「窗口放得下的 17 行」是同一个数 ——
+    /// 旁白版式（`y0=100`）末行盒底 508 则两头都超（窗 461 / 画布 480）。
+    #[test]
+    fn backlog_rows_fit_inside_bs_win() {
+        // 数值直接写死（不引用 Rust 侧常量）：这条测试要表达的是
+        // 「36 + 24*16 = 420，420 + 24 = 444 ≤ 7 + 454 = 461」这个算术事实。
+        const BS_WIN_Y: u32 = 7;
+        const BS_WIN_H: u32 = 454;
+        const BS_WIN_BOTTOM: u32 = BS_WIN_Y + BS_WIN_H; // 461
+        const SCREEN_H: u32 = 480;
+
+        let dl = DialogueLayout::BACKLOG;
+        let last_top = dl.line_y(dl.line_cap - 1);
+        assert_eq!(last_top, 420, "末行 y = 36 + 24*16");
+        let box_bottom = last_top + dl.line_height;
+        assert_eq!(
+            box_bottom, 444,
+            "444 = 0x1BC，正是 `cmp edi,0x1BC` 的边界 —— 版式与机器码自洽"
+        );
+        assert!(
+            box_bottom <= BS_WIN_BOTTOM,
+            "17 行行盒底 {box_bottom} 必须 ≤ BS_WIN 底边 {BS_WIN_BOTTOM}"
+        );
+        assert!(
+            box_bottom <= SCREEN_H,
+            "17 行行盒底 {box_bottom} 也必须落在 {SCREEN_H} 高的画布内"
+        );
+
+        // 反证（这就是上一版的真实 bug）：复用旁白版式会两头都溢出。
+        let nar = DialogueLayout::NARRATION;
+        let nar_box_bottom = nar.line_y(nar.line_cap - 1) + nar.line_height; // 508
+        assert_eq!(nar_box_bottom, 508, "100 + 24*16 + 24");
+        assert!(
+            nar_box_bottom > BS_WIN_BOTTOM,
+            "旁白版式的末行盒底 {nar_box_bottom} 超出 BS_WIN 底边 {BS_WIN_BOTTOM} —— \
+             这正是 Backlog 误用 NARRATION 时玩家看到的溢出"
+        );
+        assert!(
+            nar_box_bottom > SCREEN_H,
+            "旁白版式末行还超出画布（{nar_box_bottom} > {SCREEN_H}）"
+        );
     }
 }
 

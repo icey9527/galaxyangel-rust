@@ -182,7 +182,25 @@ fn draw_speaker_name(canvas: &mut Canvas, font: &SystemFont, name: &str) {
 /// 所以不会漂。**如果只改一处**，会出现「数据层有 9 行、渲染层只画 3 行」
 /// 或反过来 —— 前者让玩家看不到旁白，后者让打字机永远打不完。
 pub fn body_lines(state: &AdvState) -> Vec<layout::Line> {
-    let dl = crate::adv_driver::DialogueLayout::for_kind(&state.dialogue_kind);
+    body_lines_with_layout(state, layout_for_state(state))
+}
+
+/// [`body_lines`] 的显式版式版本 —— 给 **Backlog** 用。
+///
+/// # 为什么需要显式传版式（而不是从 `state.dialogue_kind` 推）
+///
+/// Backlog 的行数与 [`DialogueLayout::NARRATION`](crate::adv_driver::DialogueLayout::NARRATION)
+/// 一样是 17，但**坐标是另一套**（`(92, 36)` vs `(96, 100)`）。
+/// 它既不是 `@0(` 也不是 `@1(`，所以没有任何 `kind` 字符串能表达它 ——
+/// 上一轮就是靠把 `dialogue_kind` 伪造成 `"0"` 来「借用」旁白版式，
+/// 结果整页画低 64 px、溢出 `BS_WIN`。
+///
+/// 版式是**数据**，不是从这个 `&str` 里猜出来的：调用方知道自己在画什么，
+/// 就由调用方把 [`DialogueLayout`](crate::adv_driver::DialogueLayout) 传进来。
+pub fn body_lines_with_layout(
+    state: &AdvState,
+    dl: crate::adv_driver::DialogueLayout,
+) -> Vec<layout::Line> {
     let mut lines = Vec::new();
     for text in state.lines.iter().take(dl.line_cap) {
         let mut wrapped = layout::wrap(text, layout::LINE_BYTES);
@@ -193,6 +211,15 @@ pub fn body_lines(state: &AdvState) -> Vec<layout::Line> {
     }
     lines.truncate(dl.line_cap);
     lines
+}
+
+/// 从 `state.dialogue_kind` 取版式 —— 这是**脚本块**（`@0(`/`@1(`）的唯一入口。
+///
+/// Backlog 不走这里：它没有块类型码，版式由调用方显式给
+/// （见 [`body_lines_with_layout`]）。把 Backlog 也塞进本函数，
+/// 就等于又把「回顾层」当成一种块类型去猜。
+fn layout_for_state(state: &AdvState) -> crate::adv_driver::DialogueLayout {
+    crate::adv_driver::DialogueLayout::for_kind(&state.dialogue_kind)
 }
 
 /// 把「**每个 `state.lines` 项**的字号」展开成「**每一折行**的字号」。
@@ -214,7 +241,18 @@ pub fn body_lines(state: &AdvState) -> Vec<layout::Line> {
 /// 改一处不改另一处，就会让字号和文本错位 —— 这正是
 /// `page_line_counts` 与 `body_lines` 之间的同款约束。
 fn body_line_sizes(state: &AdvState, sizes: &[bool]) -> Vec<bool> {
-    let dl = crate::adv_driver::DialogueLayout::for_kind(&state.dialogue_kind);
+    body_line_sizes_with_layout(state, sizes, layout_for_state(state))
+}
+
+/// [`body_line_sizes`] 的显式版式版本 —— 与 [`body_lines_with_layout`] 配对。
+///
+/// 两处必须看到**同一个** `dl`：行数上限不同会让 `body_lines` 与
+/// `body_line_sizes` 的循环提前/推后 break，字号就整体串行。
+fn body_line_sizes_with_layout(
+    state: &AdvState,
+    sizes: &[bool],
+    dl: crate::adv_driver::DialogueLayout,
+) -> Vec<bool> {
     let mut rows = Vec::new();
     for (i, text) in state.lines.iter().take(dl.line_cap).enumerate() {
         let big = sizes.get(i).copied().unwrap_or(false);
@@ -238,7 +276,19 @@ fn body_line_sizes(state: &AdvState, sizes: &[bool]) -> Vec<bool> {
     reason = "打字机逻辑已完成，接线点在 modes/adv.rs（不在本任务写权限内），见 typewriter 模块文档的接线清单"
 )]
 pub fn page_line_counts(state: &AdvState) -> Vec<usize> {
-    body_lines(state)
+    page_line_counts_with_layout(state, layout_for_state(state))
+}
+
+/// [`page_line_counts`] 的显式版式版本。
+///
+/// Backlog 的「每行字数」必须与它**自己的**版式（[`DialogueLayout::BACKLOG`]）
+/// 用同一个 `line_cap` 算，否则打字机会按旁白的 17 行去切页 ——
+/// 行数碰巧也都是 17，所以这条错**不会自己暴露**，只会让行划分和绘制错位。
+pub fn page_line_counts_with_layout(
+    state: &AdvState,
+    dl: crate::adv_driver::DialogueLayout,
+) -> Vec<usize> {
+    body_lines_with_layout(state, dl)
         .iter()
         .map(|l| l.text().chars().count())
         .collect()
@@ -320,15 +370,45 @@ pub fn render_adv_layer_typed_sized(
     speakers: Option<&crate::speakers::SpeakerNames>,
     sizes: &[bool],
 ) -> Canvas {
+    render_adv_layer_typed_sized_with_layout(
+        font,
+        big,
+        state,
+        typing,
+        speakers,
+        sizes,
+        layout_for_state(state),
+    )
+}
+
+/// [`render_adv_layer_typed_sized`] 的显式版式版本 —— **Backlog 走这条**。
+///
+/// # 版式不从这个 `state` 里猜
+///
+/// 上面的包装用 `state.dialogue_kind` 选版式，那是给**脚本块**用的。
+/// Backlog 没有块类型码，硬要表达它就被迫伪造一个 `kind`（上一轮伪造
+/// `"0"` → 借用旁白 `(96, 100)` → 整页溢出 `BS_WIN`）。
+///
+/// 这里由调用方显式给 `dl`，与 [`render_adv_layer_typed_sized`] 的
+/// 唯一区别就是「版式从哪来」；字重、逐行字号、名字条判据全部沿用，
+/// 所以 Backlog 的「每槽 1 bit 大字」（`docs/re_map/…S2-1b`）不会丢。
+pub fn render_adv_layer_typed_sized_with_layout(
+    font: &SystemFont,
+    big: Option<&SystemFont>,
+    state: &AdvState,
+    typing: &Typewriter,
+    speakers: Option<&crate::speakers::SpeakerNames>,
+    sizes: &[bool],
+    dl: crate::adv_driver::DialogueLayout,
+) -> Canvas {
     let mut canvas = Canvas::new(SCREEN_WIDTH, SCREEN_HEIGHT);
 
     if state.finished {
         return canvas;
     }
 
-    let dl = crate::adv_driver::DialogueLayout::for_kind(&state.dialogue_kind);
-    let lines = body_lines(state);
-    let rows = body_line_sizes(state, sizes);
+    let lines = body_lines_with_layout(state, dl);
+    let rows = body_line_sizes_with_layout(state, sizes, dl);
     draw_body_lines_typed(&mut canvas, font, big, &lines, typing, dl, &rows);
 
     // 说话人名字：原版在 (172, 349)，不参与逐字。
@@ -954,6 +1034,108 @@ mod tests {
         assert!(
             (384..=414).contains(&talk),
             "`@1(` 首行应当从 y=384 附近开始，实际最上面的墨迹在 y={talk}"
+        );
+    }
+
+    // ------------------------------------------- Backlog 版式（`BS_WIN` 内）
+
+    /// 同一份文本：`BACKLOG` 版式首行落在 **y≈36**，`NARRATION` 落在 **y≈100**。
+    ///
+    /// # 为什么两条都要测
+    ///
+    /// 只测 Backlog 那一条的话，「版式参数被忽略、永远画同一个位置」也能通过
+    /// （只要那个位置恰好是 36）。两条一起测才排除了「参数没传进去」这种失败：
+    /// 同一个 `state`（`dialogue_kind` 故意给 `"1"`，与两种版式都无关）、
+    /// 同一份文本、只换 `dl`，墨迹必须跟着 `dl` 走。
+    ///
+    /// # 为什么用 `TypeSpeed::Fast`
+    ///
+    /// Backlog 是整页瞬时显示（`ResetText(..., 0)` 的「时长 0 → 一步全显」），
+    /// 用快档才能在第一帧就把 17 行全打出来。这里**不是**在给 Backlog 接打字机。
+    #[test]
+    fn backlog_layout_starts_near_y_36_and_narration_near_y_100() {
+        let Some(font) = font() else { return };
+        let state = AdvState {
+            lines: vec!["行0".to_owned()],
+            // 故意不是 "0"：版式只由 `dl` 参数决定，不能被 `dialogue_kind` 左右。
+            dialogue_kind: "1".to_owned(),
+            ..Default::default()
+        };
+
+        let top_ink = |dl: crate::adv_driver::DialogueLayout| -> Option<u32> {
+            let mut tw = Typewriter::new(TypeSpeed::Fast);
+            tw.start_page(&page_line_counts_with_layout(&state, dl));
+            let c = render_adv_layer_typed_sized_with_layout(
+                &font, None, &state, &tw, None, &[], dl,
+            );
+            (0..SCREEN_HEIGHT).find(|&y| {
+                (0..SCREEN_WIDTH).any(|x| c.get(x, y).unwrap_or([0; 4])[3] > 0)
+            })
+        };
+
+        let backlog = top_ink(crate::adv_driver::DialogueLayout::BACKLOG)
+            .expect("Backlog 版式必须画出东西");
+        assert!(
+            (36..=66).contains(&backlog),
+            "Backlog 首行必须从 y=36 附近起（机器码 `0x00422E4B mov edi,0x24`），\
+             实际最上面的墨迹在 y={backlog}"
+        );
+
+        let narration = top_ink(crate::adv_driver::DialogueLayout::NARRATION)
+            .expect("旁白版式必须画出东西");
+        assert!(
+            (100..=130).contains(&narration),
+            "同一份文本换成旁白版式必须落到 y=100 附近，实际 y={narration} —— \
+             两条不该相同"
+        );
+        assert!(
+            backlog < narration,
+            "Backlog 版式必须比旁白版式**高**（36 < 100）；现在 {backlog} vs {narration}"
+        );
+    }
+
+    /// Backlog 17 行**不许画到 `BS_WIN` 底边（y=461）以下**；旁白版式会。
+    ///
+    /// 这是「不溢出」的**像素级**判据，与 `adv_driver` 里那条算术判据互补：
+    /// 那边钉参数，这边钉「参数真的影响到了像素」。
+    #[test]
+    fn backlog_seventeen_rows_stay_above_bs_win_bottom() {
+        let Some(font) = font() else { return };
+        // 17 行短文本 ⇒ 每个 `lines` 项折行后正好 1 行 ⇒ 17 个行槽全用满。
+        let state = AdvState {
+            lines: (0..17).map(|i| format!("行{i}")).collect(),
+            ..Default::default()
+        };
+
+        let ink_bottom = |dl: crate::adv_driver::DialogueLayout| -> u32 {
+            let mut tw = Typewriter::new(TypeSpeed::Fast);
+            tw.start_page(&page_line_counts_with_layout(&state, dl));
+            let c = render_adv_layer_typed_sized_with_layout(
+                &font, None, &state, &tw, None, &[], dl,
+            );
+            (0..SCREEN_HEIGHT)
+                .rev()
+                .find(|&y| {
+                    (0..SCREEN_WIDTH).any(|x| c.get(x, y).unwrap_or([0; 4])[3] > 0)
+                })
+                .expect("应当画出了墨迹")
+        };
+
+        // BS_WIN（`pabwin.t32`）矩形 = x=61 y=7 w=523 h=454 ⇒ 底边 y=461。
+        const BS_WIN_BOTTOM: u32 = 7 + 454;
+
+        let backlog = ink_bottom(crate::adv_driver::DialogueLayout::BACKLOG);
+        assert!(
+            backlog < BS_WIN_BOTTOM,
+            "Backlog 17 行不得画到 BS_WIN 底边 y={BS_WIN_BOTTOM} 以下，实际最低墨迹 y={backlog}"
+        );
+
+        // 反证：复用旁白版式（上一版的 bug）必须越过窗底 —— 否则上一条断言是空的。
+        let narration = ink_bottom(crate::adv_driver::DialogueLayout::NARRATION);
+        assert!(
+            narration >= BS_WIN_BOTTOM,
+            "旁白版式（y0=100）本应溢出 BS_WIN（末行 y=484），实际最低墨迹 y={narration}，\
+             说明对照失效了"
         );
     }
 
