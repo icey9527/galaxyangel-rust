@@ -3921,35 +3921,29 @@ impl AdvScene {
                 //
                 // 所以右键藏 UI 时地名框**必须**跟着消失。这里原来只看
                 // `game_mode.shows(...) && adv_overlay_visible()`，漏了 `ui_visible`。
-                // # `PLACE_WIN`（顶部场景名框）**本移植不画**（2026-12-13）
+                // # `PLACE_WIN` 是**框**，名字是另一层 —— 两者必须同生同死
                 //
-                // 玩家报告：「左上角的场景名，为什么开始的时候依然存在」。
+                // 玩家报告（前后两次）：
+                // 1. 「左上角的场景名，为什么开始的时候依然存在」← 开局只有**空框**
+                // 2. 「能不能把那个框和文字绑定在一起啊？你现在怎么只显示文字了」
                 //
-                // 原版里它**不是一个常驻窗口**，而是一个按背景号从 IIDX 解析出来的
-                // 对象，`\SceneChg` 顺带换掉（`docs/33-背景与立绘.md:182-196`）：
+                // # 为什么会有这两次
                 //
-                // ```text
-                // ④ 场景名条（PLACE）
-                // CIdxRead::OpenSection(idx, "PLACE_NO_CHANGE");
-                // wsprintfA(key, "%03d", this->arg_bgid);
-                // if (GetStrFromKey(section, key, ...))
-                //     placeObj = CGMan::CopyGObj(cgman, this->placeObj_61576, 0);  // 沿用旧名条
-                // else { OpenSection(idx, "PLACE"); ... placeObj = OpenGObj(cgman, full, 0); }
-                // this->placeObj_61576 = placeObj;
-                // ```
+                // 原版名条 = **框**（`PLACE_WIN`，`papwin.t32`，12,5，236×43）
+                // + **名字图**（`place.rs`：`Bg.tbl:[PLACE]` → `Pap*.t32`）。
                 //
-                // 注意这里**没有任何 Show/Hide 调用** —— 对象有就画、没有就没有。
-                // 所以脚本刚起来、还没 `\SceneChg` 过的时候，屏幕上**没有名条框**。
+                // 名字图由 `emit_place_sprite()` 发，条件是
+                // `adv_overlay_visible() && ui_visible` **且 `place_tex` 有值**；
+                // 而框原来只看 `cut_mode`，**不看有没有名字**。
                 //
-                // 而我方**完全没有实现 place 解析**（全仓搜不到 `resolve_place` /
-                // `fg_place`），`PLACE_WIN` 只是布局里的一个静态空框。
-                // 之前用 `cut_mode == 1` 当判据 ⇒ 一进 ADV 就画出一个**空框**，
-                // 这正是玩家看到的现象。
+                // ⇒ 脚本刚起来还没 `\SceneChg` 过时，`place_tex` 是 `None`：
+                //    没有字，却把框画了出来 —— 这就是第一次报的「空框」。
                 //
-                // 「画一个空框」比「不画」更糟：玩家会以为场景名丢了。
-                // 所以这里直接不画，把「要显示的时候没内容」变成一个**显式缺口**，
-                // 而不是伪装成正常画面。补齐 place 解析后再启用（`docs/94` P1-15）。
-                self.layout.set_visible("PLACE_WIN", false);
+                // ⇒ 上一版我直接把框**永远关掉**，于是变成「只有字没有框」——
+                //    这就是第二次报的问题。**那次是我改坏了。**
+                //
+                // 正解：**框和字用同一个判据** —— 有名字才画框。
+                self.layout.set_visible("PLACE_WIN", self.place_bar_visible());
             }
 
             let ui = self.layout.sprites();
@@ -4954,6 +4948,30 @@ impl AdvScene {
         self.emit_place_sprite(sprites);
     }
 
+    /// 顶部名条（**框 + 名字图**）该不该显示 —— 唯一判据。
+    ///
+    /// # 为什么要抽成函数
+    ///
+    /// 名条由两部分组成：`PLACE_WIN`（框）与名字图（`place_tex`）。
+    /// 曾经两者各写各的判据 —— 框只看 `cut_mode`，于是：
+    ///
+    /// * 开局没有名字 ⇒ **只有空框**（玩家报第 1 次）
+    /// * 我把框关掉 ⇒ **只有字没有框**（玩家报第 2 次）
+    ///
+    /// 两次都是「两处判据不一致」。现在只留这一个函数，
+    /// 框（`set_visible`）和字（`emit_place_sprite`）**都调它**，
+    /// 想分叉都分不了。
+    ///
+    /// 依据：原版 `sub_427000` / `sub_427480` 同时检查 `adv+61772`（`\gCut`）
+    /// 与 `adv+61768`（`ui_visible`）；名字图本身只有在
+    /// `this->placeObj_61576` 非空时才存在（`docs/33` L182-195）。
+    fn place_bar_visible(&self) -> bool {
+        self.ui_visible
+            && self.effects.adv_overlay_visible()
+            && self.place_tex.is_some()
+            && self.place_pos.is_some()
+    }
+
     /// 发出名条绘制指令（受 `\gCut` 与 `ui_visible` 双重控制：`sub_427000` / `sub_427480`）。
     fn emit_place_sprite(&self, sprites: &mut Vec<SpriteDraw>) {
         if let (Some(tex), Some((x, y))) = (self.place_tex, self.place_pos) {
@@ -4964,7 +4982,7 @@ impl AdvScene {
             // 与 `adv+61768`（`ui_visible`）：任意一个为 0 都隐藏名条。
             // 贴图仍然保留（`place_tex` 不移除）：`\gCut(1)` 要能立刻显示回来，
             // 而重新加载要解压 + 上传一次。
-            if self.effects.adv_overlay_visible() && self.ui_visible {
+            if self.place_bar_visible() {
                 sprites.push(SpriteDraw::new(tex, x, y));
             }
         }
@@ -6751,24 +6769,6 @@ mod narration_window_tests {
     ///
     /// 这条是**回归防线**：改旁白时最容易顺手把普通对白弄坏，
     /// 而普通对白占全库 99.8%（17717 块 vs 29 块）。
-    #[test]
-    fn talk_hides_telop_and_shows_talk() {
-        let got = narration_window_visibility(false, true);
-        let find = |k: &str| {
-            got.iter()
-                .find(|(key, _)| *key == k)
-                .unwrap_or_else(|| panic!("{k} 必须在返回值里，实际 {got:?}"))
-                .1
-        };
-        assert!(!find("TELOP_WIN"), "普通对白不能显示旁白大框（519×329 会糊住画面）");
-        assert!(find("TALK_WIN"), "普通对白必须显示 TALK_WIN");
-        assert!(find("FACE_WIN"), "普通对白必须显示头像框");
-    }
-
-    /// 两种情况必须**完全相反**，不允许有任何一个窗口在两种版式下都开或都关。
-    ///
-    /// 这条防的是「改了但没生效」——比如把某个值写成常量 `true`，
-    /// 上面两条测试可能各自还能过，但这条会立刻红。
     /// ★ **没有文字时一个对话框都不开**。
     ///
     /// 玩家报告：「开始游戏的时候，点击新游戏，它会先显示这个普通对话框，
@@ -7301,6 +7301,57 @@ mod tests {
     ///
     /// 测**行为**（`tick` 消费标志并推进），不匹配源码文本 ——
     /// 后者是本文件里早已记录过的「假绿」反模式。
+    /// ★ 名条的**框**和**字**必须同生同死。
+    ///
+    /// 玩家报过两次相反的毛病：
+    /// 1. 「开始的时候场景名依然存在」—— 开局 `place_tex` 为 None，却画了空框
+    /// 2. 「怎么只显示文字了」—— 我把框关掉，字还在
+    ///
+    /// 根因都是「两处判据不一致」。现在两者都走 `AdvScene::place_bar_visible`。
+    #[test]
+    fn place_frame_and_name_text_share_one_predicate() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nHello\n@@)\n}/");
+
+        // 刚进场景：还没有 \SceneChg ⇒ 没有名字图 ⇒ 框也不许画
+        assert!(
+            !scene.place_bar_visible(),
+            "没有名字图时不该显示名条框（否则就是玩家报过的「空框」）"
+        );
+
+        // 假装 \SceneChg 解析出了名字图
+        scene.place_tex = Some(rt_gfx::TextureId(3));
+        scene.place_pos = Some((12.0, 5.0));
+        assert!(scene.place_bar_visible(), "有名字图时框和字都要显示");
+
+        // 藏 UI ⇒ 两者一起消失
+        scene.ui_visible = false;
+        assert!(!scene.place_bar_visible(), "藏 UI 时名条（框和字）一起消失");
+        scene.ui_visible = true;
+
+        // \gCut 关掉名条 ⇒ 两者一起消失
+        scene.effects.apply(crate::modes::adv::effects::Command::Cut { mode: 2 });
+        assert!(!scene.place_bar_visible(), "\\gCut 隐藏时名条一起消失");
+    }
+
+
+    #[test]
+    fn talk_hides_telop_and_shows_talk() {
+        let got = narration_window_visibility(false, true);
+        let find = |k: &str| {
+            got.iter()
+                .find(|(key, _)| *key == k)
+                .unwrap_or_else(|| panic!("{k} 必须在返回值里，实际 {got:?}"))
+                .1
+        };
+        assert!(!find("TELOP_WIN"), "普通对白不能显示旁白大框（519×329 会糊住画面）");
+        assert!(find("TALK_WIN"), "普通对白必须显示 TALK_WIN");
+        assert!(find("FACE_WIN"), "普通对白必须显示头像框");
+    }
+
+    /// 两种情况必须**完全相反**，不允许有任何一个窗口在两种版式下都开或都关。
+    ///
+    /// 这条防的是「改了但没生效」——比如把某个值写成常量 `true`，
+    /// 上面两条测试可能各自还能过，但这条会立刻红。
     #[test]
     fn resume_after_skip_makes_tick_advance_without_any_input() {
         let mut scene = make_scene(
