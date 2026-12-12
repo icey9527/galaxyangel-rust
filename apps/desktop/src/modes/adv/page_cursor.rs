@@ -73,6 +73,49 @@ pub(crate) fn wait_cursor_pos(line: usize) -> (f32, f32) {
     )
 }
 
+/// ★ **普通台词**（`@1(`）的 `▼` 坐标：**固定，不随行号移动**。
+///
+/// # 为什么两套版式的坐标不同
+///
+/// 原版的 `▼` 定位分成两条互斥的路径，可达性在汇编里是确定的
+/// （`docs/57` §7.7.1）：
+///
+/// ```text
+/// 00424A4B  cmp  al, bl          ; al = ([adv+0x2598] != 0) ? 1 : 0
+/// 00424A53  je   0x424b60        ; al==0（旁白）→ 0x424B60 → 0x424C1D
+/// 00424A5B  ja   0x424b16        ; al!=0（普通台词）→ 0x424B16
+/// ```
+///
+/// - `0x424C1D` 那段算完 `attr[0]` 之后**接着 `Move`** 到
+///   `(314, 24*行号 + 100)` —— 旁白每行都移动。
+/// - `0x424B16` 那段开头与 `0x424C1D` **逐字节相同**（都 Show `▼`），
+///   但结尾是 `mov [adv+0x134],3` + `ret` —— **不 Move**。
+///
+/// 所以普通台词的 `▼` 停在 **`.tan` 头里写的位置**，而旁白的头位置
+/// （`patcsr.tan` 是 `(1,0)`）永远看不到、被逐行 `Move` 覆盖。
+/// 两个资源头部位置的差异正是这么来的，不是随手写的：
+/// `pacsr.tan` 的 `(593,460)` 恰好在台词三行（`y=384/408/432`）下方。
+///
+/// 参数 `header` 是 `.tan` 文件头里的 `(x, y)`（[`fmt_tan::Tan::pos`]）。
+pub(crate) fn talk_cursor_pos(header: (i32, i32)) -> (f32, f32) {
+    (header.0 as f32, header.1 as f32)
+}
+
+/// `▼` 坐标的**路由**：旁白逐行移动、普通台词固定。抽成纯函数是为了可测。
+///
+/// `narration` = 当前是不是 `@0(` 版式；`header` = 这张 `.tan` 的头位置。
+/// `header` 为 `None`（资源没加载成功）时退回逐行公式 —— 至少画在屏幕内。
+pub(crate) fn cursor_pos(
+    narration: bool,
+    line: usize,
+    header: Option<(i32, i32)>,
+) -> (f32, f32) {
+    match (narration, header) {
+        (false, Some(h)) => talk_cursor_pos(h),
+        _ => wait_cursor_pos(line),
+    }
+}
+
 /// 「等待点击」光标的状态。
 ///
 /// 只做三件事：**懒加载**（第一次要显示时读容器 + 上传）、**推进时间轴**、
@@ -82,6 +125,11 @@ pub(crate) fn wait_cursor_pos(line: usize) -> (f32, f32) {
 pub(crate) struct PageCursor {
     /// 已加载的动画，按资源名分组（普通对话 1 张、旁白 1 张，最多 2 张）。
     loaded: BTreeMap<String, TanAnim<TanFrame>>,
+    /// 每张资源的 `.tan` 头部坐标 `(x, y)`。
+    ///
+    /// **普通台词的 `▼` 就用这个值**（原版不 Move，见 [`talk_cursor_pos`]）；
+    /// 旁白虽然也存着，但每次都被 [`wait_cursor_pos`] 算出的坐标覆盖。
+    header_pos: BTreeMap<String, (i32, i32)>,
     /// 加载失败的资源名 —— 记下来，避免每帧重读容器再失败一次。
     failed: BTreeSet<String>,
     /// 上一帧是否在闪（= 上一帧 `show_page_cursor()` 为真且动画已加载）。
@@ -136,8 +184,9 @@ impl PageCursor {
             return false;
         }
         match load_one(assets, renderer, name) {
-            Some(anim) => {
+            Some((anim, pos)) => {
                 self.loaded.insert(name.to_owned(), anim);
+                self.header_pos.insert(name.to_owned(), pos);
                 true
             }
             None => {
@@ -165,6 +214,11 @@ impl PageCursor {
         }
     }
 
+    /// 这张 `▼` 资源的 `.tan` 头部坐标（普通台词用它做固定位置）。
+    pub(crate) fn header_pos(&self, name: &str) -> Option<(i32, i32)> {
+        self.header_pos.get(name).copied()
+    }
+
     /// 当前该画的那一帧；没加载 / 时间轴坏了给 `None`。
     pub(crate) fn current(&self, name: &str) -> Option<&TanFrame> {
         self.loaded.get(name).and_then(|a| a.current_frame())
@@ -181,7 +235,11 @@ impl PageCursor {
 ///
 /// 返回 `None` = 读不到 / 不是 `TAN ` / 某帧解不开。**不 panic**：
 /// ▼ 属于提示层，缺了只是不闪，剧情照常推进。
-fn load_one(assets: &Assets, renderer: &mut Renderer, name: &str) -> Option<TanAnim<TanFrame>> {
+fn load_one(
+    assets: &Assets,
+    renderer: &mut Renderer,
+    name: &str,
+) -> Option<(TanAnim<TanFrame>, (i32, i32))> {
     if !name.to_ascii_lowercase().ends_with(".tan") {
         return None;
     }
@@ -196,7 +254,7 @@ fn load_one(assets: &Assets, renderer: &mut Renderer, name: &str) -> Option<TanA
             size: (surf.width, surf.height),
         });
     }
-    TanAnim::new(frames, tan.steps)
+    TanAnim::new(frames, tan.steps).map(|anim| (anim, tan.pos))
 }
 
 #[cfg(test)]
@@ -219,6 +277,74 @@ mod tests {
         let (x, y) = wait_cursor_pos(usize::MAX);
         assert_eq!(x, 314.0);
         assert!(y.is_finite() && y >= 484.0, "异常行号应当饱和而不是回绕：{y}");
+    }
+
+    /// ★ 两套版式的 `▼` 坐标**不同**：旁白逐行移动、普通台词固定。
+    ///
+    /// 这是玩家报告的「闪烁图标怪怪的 / 是不是有两种坐标」的回归测试。
+    /// 机器码依据（`docs/57` §7.7.1）：
+    /// - 旁白：`0x424C1D` 段结尾 `Move(314, 24*行号+100)`
+    /// - 普通台词：`0x424B16` 段只 Show 不 Move ⇒ 停在 `.tan` 头位置
+    #[test]
+    fn talk_cursor_is_fixed_at_the_header_while_narration_moves_per_line() {
+        // 普通台词：`pacsr.tan` 头里的真值（`docs/57` §2 实测），任何行号都不变
+        let header = (593, 460);
+        assert_eq!(talk_cursor_pos(header), (593.0, 460.0));
+        // 关键：普通台词的坐标函数**根本不接受行号**，所以三行全在同一处。
+        // 如果哪天有人把它改成「行号 → 坐标」，编译期就会红（少一个实参）。
+        assert_eq!(talk_cursor_pos((593, 460)), talk_cursor_pos((593, 460)));
+
+        // 旁白：同样的行号会给出**完全不同**的坐标
+        assert_eq!(wait_cursor_pos(0), (314.0, 100.0));
+        assert_eq!(wait_cursor_pos(16), (314.0, 484.0));
+
+        // 两套坐标必须真的不同 —— 否则「分两套」这件事就没意义了
+        assert_ne!(
+            talk_cursor_pos(header),
+            wait_cursor_pos(0),
+            "普通台词与旁白的 ▼ 必须落在不同位置"
+        );
+    }
+
+    /// ★ 路由测试：同样的 `line` 与 `header`，两种版式必须给出**不同**坐标。
+    ///
+    /// 这条是变异测试的靶子 —— 把 [`cursor_pos`] 里的 `narration` 判断写反、
+    /// 或让普通台词也走 `wait_cursor_pos`，它就会红。
+    #[test]
+    fn routing_sends_talk_to_header_and_narration_to_formula() {
+        let header = (593, 460);
+        // 普通台词：不论行号多少，永远是头位置
+        for line in 0..3 {
+            assert_eq!(
+                cursor_pos(false, line, Some(header)),
+                (593.0, 460.0),
+                "普通台词第 {line} 行应固定在头位置"
+            );
+        }
+        // 旁白：随行号移动，且**不**用头位置
+        assert_eq!(cursor_pos(true, 0, Some(header)), (314.0, 100.0));
+        assert_eq!(cursor_pos(true, 7, Some(header)), (314.0, 268.0));
+        assert_ne!(cursor_pos(true, 0, Some(header)), (593.0, 460.0));
+
+        // 头位置缺失时退回逐行公式（普通台词也不 panic、不画到屏幕外）
+        assert_eq!(cursor_pos(false, 2, None), (314.0, 148.0));
+    }
+
+    /// 真 `pacsr.tan` / `patcsr.tan` 的头部坐标：两者**本来就不同**，
+    /// 这正是「普通台词用头位置、旁白用公式」能成立的前提。
+    #[test]
+    fn real_tan_headers_differ_which_is_why_two_paths_exist() {
+        let pacsr = fmt_tan::Tan::parse(&real_tan("pacsr.tan").expect("pacsr.tan 可读"))
+            .expect("pacsr.tan 可解析")
+            .pos;
+        let patcsr = fmt_tan::Tan::parse(&real_tan("patcsr.tan").expect("patcsr.tan 可读"))
+            .expect("patcsr.tan 可解析")
+            .pos;
+        // 普通台词（A 组）用 pacsr.tan
+        assert_eq!(pacsr, (593, 460), "pacsr.tan 头位置");
+        // 旁白（B 组）用 patcsr.tan —— (1,0) 只是占位，永远被逐行 Move 覆盖
+        assert_eq!(patcsr, (1, 0), "patcsr.tan 头位置");
+        assert_ne!(pacsr, patcsr);
     }
 
     /// 没加载时 `blinking()` 恒 `false`：`busy()` 不能因为「可能会闪」而空转。

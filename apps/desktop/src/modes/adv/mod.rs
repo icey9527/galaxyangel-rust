@@ -1931,6 +1931,32 @@ impl AdvScene {
         self.typing.current_line()
     }
 
+    /// `▼` 这一帧的屏幕坐标 —— **按版式分两套**（`docs/57` §7.7.1）。
+    ///
+    /// | 版式 | 坐标 | 依据 |
+    /// |---|---|---|
+    /// | 旁白 `@0(` | `(314, 24*行号 + 100)`，**每行移动** | `0x424C1D` 段结尾 `call 0x402370` |
+    /// | 普通台词 `@1(` | **`.tan` 头里的固定位置**（`pacsr.tan` = `(593,460)`），**不移动** | `0x424B16` 段只 Show 不 Move |
+    ///
+    /// 可达性是确定的（`0x424A4B` 的 `cmp al,bl` / `je 0x424b60` 决定走哪条），
+    /// 不是推测：普通台词分支在 `0x424B16` 置 `[adv+0x134]=3` 后直接 `ret`，
+    /// 全汇编**没有任何**普通台词专用的 `Move` 调用。
+    fn page_cursor_pos(&self, resource: &str) -> (f32, f32) {
+        page_cursor::cursor_pos(
+            self.dialogue_is_narration(),
+            self.page_cursor_line(),
+            self.page_cursor.header_pos(resource),
+        )
+    }
+
+    /// 当前对白块是不是旁白版式（`@0(`）。
+    ///
+    /// 与 [`Self::page_cursor_resource`] 的 A/B 组判据同源：`@1(` 走 A 组（普通台词）、
+    /// `@0(` 走 B 组（旁白）。
+    fn dialogue_is_narration(&self) -> bool {
+        self.driver.state().dialogue_kind == "0"
+    }
+
     /// 这一帧该用哪张 `▼` 资源（普通对话 `pacsr.tan` / 旁白 `patcsr.tan`）。
     ///
     /// # 为什么从表里查而不是写死文件名
@@ -4497,7 +4523,7 @@ impl AdvScene {
         let Some(frame) = self.page_cursor.current(&resource) else {
             return;
         };
-        let (x, y) = page_cursor::wait_cursor_pos(self.page_cursor_line());
+        let (x, y) = self.page_cursor_pos(&resource);
         let (w, h) = frame.size;
         sprites.push(SpriteDraw {
             // 每帧尺寸可能不同（`.tan` 里每帧是一张独立 T32），所以显式给 size，
