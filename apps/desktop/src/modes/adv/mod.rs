@@ -2263,10 +2263,22 @@ impl AdvScene {
             && !self.menu.is_open()
             && !self.state_ended
         {
+            // ★ **补全文字与推进分在两帧**。
+            //
+            // 玩家报告：「Ctrl 阶段原版应该是会显示文字的，我们现在不显示；
+            // 它好像是跳过的地方快速显示成目标文字，也就是没有打字机效果」。
+            //
+            // 之前的写法是同一帧里先 `skip_page()` 再 `advance()` ——
+            // 本页文字刚被补全，同一帧就又推进到下一页，于是**这一页的文字
+            // 从来没有被画出来过**（`diag-perf` 记录的 `skip=1 / adv=0 / dirty=0`
+            // 那 715 帧就是这种「画面一个像素都不动」的状态）。
+            //
+            // 原版是「跳过打字机、照常显示目标文字」：一页文字补全后至少存在一帧，
+            // 下一帧才推进。所以这里改成 `else` —— 补全这一帧只负责显示，
+            // 推进留到下一帧。
             if !self.typing.is_page_done() {
                 self.typing.skip_page();
-            }
-            if self.typing.is_page_done() {
+            } else {
                 self.advance();
             }
         } else {
@@ -7083,8 +7095,12 @@ mod tests {
         assert_eq!(scene.driver.state().lines, vec!["Page 2".to_owned()]);
     }
 
+    /// Ctrl 快进时每页占**两帧**：第 1 帧补全并显示整页，第 2 帧推进。
+    ///
+    /// （旧名字叫 `skip_held_advances_one_page_per_frame`，断言「每帧推进一页」——
+    /// 那正是「文字从来没被显示过」的 bug 行为本身，已按玩家报告更正。）
     #[test]
-    fn skip_held_advances_one_page_per_frame() {
+    fn skip_held_advances_one_page_per_two_frames() {
         let mut scene = make_scene(
             "IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n@1(\nPage 3\n@@)\n@1(\nPage 4\n@@)\n}/",
         );
@@ -7094,18 +7110,58 @@ mod tests {
         assert!(scene.typing.is_page_done());
         assert!(scene.busy(), "SkipHeld(true) 期间 busy() 必须保活帧循环");
 
-        // 之后每帧 tick(0.016) 推进一屏
-        scene.tick(0.016);
+        // 每页两帧：补全文字（不推进）→ 下一帧推进
+        scene.tick(0.016); // 第 1 页已显示完 → 推进到第 2 页（第 2 页开始打字）
         assert_eq!(scene.pages_shown, 2);
         assert_eq!(scene.driver.state().lines, vec!["Page 2".to_owned()]);
 
-        scene.tick(0.016);
-        assert_eq!(scene.pages_shown, 3);
-        assert_eq!(scene.driver.state().lines, vec!["Page 3".to_owned()]);
+        scene.tick(0.016); // 补全第 2 页文字，**不推进**
+        assert_eq!(scene.pages_shown, 2, "补全帧不许推进");
+        assert!(scene.typing.is_page_done(), "第 2 页的文字必须被补全并显示");
 
-        scene.tick(0.016);
+        scene.tick(0.016); // 第 2 页已显示过 → 推进
+        assert_eq!(scene.pages_shown, 3);
+
+        scene.tick(0.016); // 补全第 3 页
+        assert_eq!(scene.pages_shown, 3, "补全帧不许推进");
+
+        scene.tick(0.016); // 推进
         assert_eq!(scene.pages_shown, 4);
-        assert_eq!(scene.driver.state().lines, vec!["Page 4".to_owned()]);
+    }
+
+    /// ★ Ctrl 快进时，**每一页的文字必须先显示出来**，下一帧才推进。
+    ///
+    /// 玩家报告：「Ctrl 阶段原版应该是会显示文字的，我们现在不显示；
+    /// 它好像是跳过的地方快速显示成目标文字，也就是没有打字机效果」。
+    ///
+    /// 旧实现在同一帧里 `skip_page()` + `advance()`，本页文字刚补全就被推进掉，
+    /// **一次都没被画出来**。这条测试就是钉住「补全与推进分两帧」。
+    #[test]
+    fn skip_held_shows_the_whole_page_before_advancing() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n@1(\nPage 3\n@@)\n}/",
+        );
+        // 让第 1 页处于「打字机还没打完」的状态
+        scene.typing.start_page(&[5]);
+        assert!(!scene.typing.is_page_done(), "前置：本页应当还没打完");
+        scene.skip_held = true;
+        scene.driver.set_skip_held(true);
+        let before = scene.pages_shown;
+
+        // 第 1 帧：只把本页文字补全，**不推进**
+        scene.tick(0.016);
+        assert!(
+            scene.typing.is_page_done(),
+            "快进帧必须把本页文字补全（这就是「显示目标文字」）"
+        );
+        assert_eq!(
+            scene.pages_shown, before,
+            "补全文字的这一帧不许推进 —— 否则这一页的文字从来没被画过"
+        );
+
+        // 第 2 帧：本页已显示过，这才推进
+        scene.tick(0.016);
+        assert_eq!(scene.pages_shown, before + 1, "下一帧才推进");
     }
 
     #[test]
