@@ -1698,7 +1698,22 @@ struct ChoiceState {
 ///
 /// ⚠ **按钮栏不在这里**：它是控制层，跟 `ui_visible` 走，不跟版式走。
 /// 旁白页长达 17 行，若按钮跟着藏掉，玩家点不到 ✕（切换 UI 显隐）⇒ 死锁。
-fn narration_window_visibility(narration: bool) -> [(&'static str, bool); 3] {
+fn narration_window_visibility(narration: bool, has_lines: bool) -> [(&'static str, bool); 3] {
+    // ★ **没有文字就一个对话框都不开**。
+    //
+    // 玩家报告：「开始游戏的时候，点击新游戏，它会先显示这个普通对话框，
+    // 然后里面又没有文字，然后再显示旁白对话，就显得特别诡异」。
+    //
+    // 根因：显隐只看 `dialogue_kind`，而场景刚起来、第一屏还没解析出来时
+    // `dialogue_kind` 还是默认的 `"1"`（普通台词）⇒ 先画出一个空的 `TALK_WIN`，
+    // 等第一个 `@0(` 块到了再换成 `TELOP_WIN`。
+    //
+    // 原版是「有话要说时才开窗口」：`TELOP_WIN` 虽在构造期就 `OpenGObj`
+    // （`0x422D51`），但那是建对象，不是摆上渲染列表 —— 可见性仍由脚本推进驱动。
+    // 我们这里用「本屏有没有行」做等价判据。
+    if !has_lines {
+        return [("TELOP_WIN", false), ("TALK_WIN", false), ("FACE_WIN", false)];
+    }
     [
         ("TELOP_WIN", narration),
         ("TALK_WIN", !narration),
@@ -3837,16 +3852,18 @@ impl AdvScene {
             // 注：此前曾误以为 `+0xF148` 全文只有 1 处读取、`TELOP_WIN` 无显隐闸门；
             // 后续 `docs/93` §4.2 已确认 `sub_42B0D0 / sub_42B210 / sub_427480` 三处均以
             // `[adv+0xF148]` 为条件闸门（与 `self.ui_visible` 一致），`TELOP_WIN` 仍由版式 `@0(` 决定。
-            let narration = self.driver.state().dialogue_kind == "0";
+            let st = self.driver.state();
+            let narration = st.dialogue_kind == "0";
+            let has_lines = !st.lines.is_empty();
             if self.in_backlog {
                 self.layout.set_visible("BS_WIN", true);
-                for (key, _) in narration_window_visibility(narration) {
+                for (key, _) in narration_window_visibility(narration, has_lines) {
                     self.layout.set_visible(key, false);
                 }
                 self.layout.set_visible("PLACE_WIN", false);
             } else {
                 self.layout.set_visible("BS_WIN", false);
-                for (key, visible) in narration_window_visibility(narration) {
+                for (key, visible) in narration_window_visibility(narration, has_lines) {
                     self.layout.set_visible(key, visible);
                 }
                 self.layout.set_visible(
@@ -6595,7 +6612,7 @@ mod narration_window_tests {
     /// 旁白：`TELOP_WIN` 开，`TALK_WIN` / `FACE_WIN` 关。
     #[test]
     fn narration_shows_telop_and_hides_talk() {
-        let got = narration_window_visibility(true);
+        let got = narration_window_visibility(true, true);
         assert_eq!(got.len(), 3, "必须管三个窗口");
         let find = |k: &str| {
             got.iter()
@@ -6618,7 +6635,7 @@ mod narration_window_tests {
     /// 而普通对白占全库 99.8%（17717 块 vs 29 块）。
     #[test]
     fn talk_hides_telop_and_shows_talk() {
-        let got = narration_window_visibility(false);
+        let got = narration_window_visibility(false, true);
         let find = |k: &str| {
             got.iter()
                 .find(|(key, _)| *key == k)
@@ -6634,10 +6651,28 @@ mod narration_window_tests {
     ///
     /// 这条防的是「改了但没生效」——比如把某个值写成常量 `true`，
     /// 上面两条测试可能各自还能过，但这条会立刻红。
+    /// ★ **没有文字时一个对话框都不开**。
+    ///
+    /// 玩家报告：「开始游戏的时候，点击新游戏，它会先显示这个普通对话框，
+    /// 然后里面又没有文字，然后再显示旁白对话，就显得特别诡异」。
+    ///
+    /// 根因就是这里：场景刚起来、第一屏还没解析出来时 `dialogue_kind`
+    /// 还是默认 `"1"`，会把空的 `TALK_WIN` 画出来。
+    #[test]
+    fn no_lines_means_no_dialogue_window_at_all() {
+        for narration in [true, false] {
+            let got = narration_window_visibility(narration, false);
+            assert!(
+                got.iter().all(|(_, v)| !v),
+                "没有文字时不该开任何对话框（narration={narration}），实际 {got:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_two_layouts_are_exact_opposites() {
-        let narr = narration_window_visibility(true);
-        let talk = narration_window_visibility(false);
+        let narr = narration_window_visibility(true, true);
+        let talk = narration_window_visibility(false, true);
         for (i, (k, n)) in narr.iter().enumerate() {
             assert_eq!(*k, talk[i].0, "两种版式的窗口顺序必须一致，否则调用方会错位");
             assert_ne!(
