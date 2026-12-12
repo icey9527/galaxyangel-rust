@@ -1274,6 +1274,21 @@ struct AdvScene {
     ui_end: usize,
     /// 需要重新开始一页（新台词进来时置位）。
     pending_page: bool,
+    /// 「跳过类」指令（`\movie` 等）跳过后**下一帧自动继续**。
+    ///
+    /// # 为什么需要它
+    ///
+    /// 玩家报告：「进入游戏之后，我需要再点一下才能显示第 1 句话」。
+    /// 根因：开场脚本是 `\movie` × 2（OP 影片），我们跳过；跳过后若只是
+    /// `pending_page = true` 就返回，**没有任何东西再驱动 `advance()`**
+    /// —— 脚本停在那里，只能等玩家点击才继续。
+    ///
+    /// 原版此时是影片播完自动往下走，所以不能等输入。
+    ///
+    /// 置位后由 `tick()` 消费：清标志 + 调一次 `advance()`。
+    /// 用标志而不是当场递归，是为了把连续多段 `\movie` 摊到多帧，
+    /// 不在栈上堆积（同时避免快进时每页一次递归 + 一次 `println!`）。
+    resume_after_skip: bool,
     /// 资源统一入口。背景是**按场景切换**才读一次的，所以要留着它
     /// （`Assets::open_default` 会打开 200 个容器，不能每换一次背景重开）。
     ///
@@ -1815,6 +1830,7 @@ impl AdvScene {
             choice_cache_key: None,
             ui_end: 0,
             pending_page: false,
+            resume_after_skip: false,
             assets,
             bg_table,
             bg_tex: None,
@@ -2231,6 +2247,15 @@ impl AdvScene {
         // "按一次键"而加速时间轴。
         self.effects.set_time_scale_clamp(self.skip_held || self.runtime_config.skip_transitions);
         self.effects.tick(dt * 1000.0);
+
+        // 「跳过类」指令（`\movie`）之后的自动续跑 —— 见 `resume_after_skip` 的字段文档。
+        //
+        // 放在这里：此时本帧的 dt 已经算过、效果层已推进，
+        // 而 `wait_left` / `transition_pending` 的清理还没做，
+        // 由 `advance()` 出来的新状态照常走后面的流程。
+        if std::mem::take(&mut self.resume_after_skip) {
+            self.advance();
+        }
 
         // Ctrl 快进按住时无条件解除 `\Wait` 与阻塞性过渡（`0x41F5E0` / `0x424C5x`）。
         if self.skip_held
@@ -3556,7 +3581,7 @@ impl AdvScene {
             //
             // 改成不递归后，下一个 `tick()` 会照常调 `advance()` 继续，
             // 语义与「跳过影片、继续往下」完全一致，只是把工作摊到下一帧。
-            self.pending_page = true;
+            self.resume_after_skip = true;
             return;
         }
         // ★ `End`：脚本演完了。
@@ -7173,6 +7198,34 @@ mod tests {
 
         scene.tick(0.016); // 推进
         assert_eq!(scene.pages_shown, 4);
+    }
+
+    /// ★ 跳过 `\movie` 后必须**自动继续**，不能让脚本停在那儿等玩家点击。
+    ///
+    /// 玩家报告：「进入游戏之后，我需要再点一下才能显示第 1 句话」。
+    /// 开场脚本是 `\movie` × 2（OP 影片），我们跳过；跳过后只置标志、
+    /// 没人再驱动 `advance()` 就停住了 —— 而原版是影片播完自动往下走。
+    ///
+    /// 测**行为**（`tick` 消费标志并推进），不匹配源码文本 ——
+    /// 后者是本文件里早已记录过的「假绿」反模式。
+    #[test]
+    fn resume_after_skip_makes_tick_advance_without_any_input() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n@1(\nPage 3\n@@)\n}/",
+        );
+        scene.typing.skip_page();
+        let before = scene.pages_shown;
+
+        // 模拟「刚刚跳过一个 \movie」
+        scene.resume_after_skip = true;
+        scene.tick(0.016);
+
+        assert!(!scene.resume_after_skip, "标志必须被 tick 消费掉");
+        assert_eq!(
+            scene.pages_shown,
+            before + 1,
+            "跳过后必须自动推进，不能停在影片处等玩家点击"
+        );
     }
 
     /// ★ Ctrl 快进时，**每一页的文字必须先显示出来**，下一帧才推进。
