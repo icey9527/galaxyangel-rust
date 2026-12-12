@@ -342,6 +342,7 @@ dependencies = [
  "fmt-image",
  "fmt-rat",
  "fmt-save",
+ "fmt-tan",
  "fmt-tbl",
  "nametable",
  "rt-gfx",
@@ -473,6 +474,10 @@ version = "0.1.0"
 dependencies = [
  "fmt-hub",
 ]
+
+[[package]]
+name = "fmt-tan"
+version = "0.1.0"
 
 [[package]]
 name = "fmt-tbl"

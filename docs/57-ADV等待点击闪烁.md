@@ -578,6 +578,11 @@ id 0 的完整原文（0x4021A3–0x4021E6），那段多出来的 `and eax,0x10
    实测 `+0x04` 是 4 字节小端 flags（`0x01020500` / `0x01020D02`），而 `00 05 02 01` 只是它的
    字节序列被按顺序念了出来，并非"在字节 4–7 上的独立字段"。建议按本文 §6 更正，但**我没有改那个文件**
    （本次任务只允许写本文）。
+6. **`▼` 的 y 落在「最后一行」还是「再下一行」**：§4.1 的公式 `y = 24*行号 + 100` 是确定的，
+   但进等待态那一刻 `[adv+0x2658]` 停在哪个值没逐指令确认（`0x424B60` 是
+   `cmp 行号, [adv+0x2660]` / `ja 0x424C1D`，即"行号超过页行数"才进这一支，
+   所以它有可能已经越过最后一行一位）。移植侧取的是**打字机的当前行号原值**
+   （`Typewriter::current_line()`，见 §9），差 24 px。真机截图一对就能定。
 
 ---
 
@@ -594,3 +599,59 @@ python target\d.py D:\ga\Iks2DGrp.dll 0x6209A290 -n 111 --raw  # TAN Draw / 节�
 
 耗时/体积：`.text` 内查不到 4384/4386/6416/6418/4385/6417 的立即数，
 所以这些数字**只能**从资源头取，不能从代码推。
+
+---
+
+## 9. 移植落点（Rust，2026-12）
+
+本节只记「结论落到哪个文件/哪个函数」，**不改变 §1–§7 的任何结论**。
+
+### 9.1 格式与时间轴：`crates/fmt-tan`
+
+`TAN ` 的解析（头部、两张偏移表、序列块、帧偏移表末项强制改文件总长）与换帧规则
+（§3.1 那三条机器码）从 `apps/desktop/src/modes/title/load.rs` 提到 **`crates/fmt-tan`**：
+
+| 项 | 位置 | 说明 |
+|---|---|---|
+| `Tan::parse` | `crates/fmt-tan/src/lib.rs` | 纯解析，帧以字节切片借出（**不依赖 GPU**） |
+| `TanAnim<F>` | 同上 | `step_idx` / `remaining_ms` + `advance(dt_ms)`，与 §3.1 逐条对应（含「严格负数才换帧」） |
+| `TanFrame<Id>` | 同上 | 帧内容的泛型外壳（标题/ADV 都填 `TextureId`） |
+| 标题画面 | `modes/title/load.rs` | 改用共享版，行为零变化（原有测试全绿） |
+| ADV 的 ▼ | `modes/adv/page_cursor.rs` | 同一份播放器，`dt` 来自 `AdvScene::tick` |
+
+**泛型而不是两套实现**：`fmt-tan` 不依赖 `rt-gfx`，帧句柄由调用方的 `F` 决定；
+上传（`Renderer::upload`）留在各自的加载函数里。
+
+### 9.2 ADV 的接线
+
+| 关注点 | 位置 |
+|---|---|
+| 何时显示 | `AdvScene::show_page_cursor`（**判据没有改动**：backlog / 菜单 / 选项框 / UI 隐藏 / 打字完） |
+| 用哪张资源 | `AdvScene::page_cursor_resource`：查 `Adv.tbl` 的 A 组 id 0/4（`pacsr.tan`）与 B 组 id 10/14（`patcsr.tan`），走 `ui_buttons::ButtonSet::resource_of` —— **文件名不写死** |
+| 画哪一帧 | `AdvScene::push_page_cursor`（在按钮栏之后、文字层之前 push；`priority` 6416 高于 `TALK_WIN` 4368 / `TELOP_WIN` 6400、低于文字层 0xF000） |
+| 落在哪 | `page_cursor::wait_cursor_pos(Typewriter::current_line())` = `(0x13A, 24*行号 + 0x64)`（§4.1） |
+| 时间轴推进 | `AdvScene::tick`，**只在 `show_page_cursor()` 为真时推进**（原版没 Show 就不换帧，§3.1） |
+| 保活帧循环 | `AdvScene::busy` 里的 `page_cursor.blinking()`（不保活 ⇒ 动画冻在某一帧） |
+
+### 9.3 为什么原来「一帧都没有」
+
+旧的 `ui_buttons::PAGE_CURSOR_SLOTS` 把 `pacsr.tan` 当 A/B 组第 4 个**静态槽**，
+但 `ButtonSet::load` 只认 `T32 ` 头，`is_t32_name` 把 0/4/10/14（连同 8/18）全部记进
+`skipped` —— 于是 `plan` 里那个槽的 `id_or_fallback` 拿不到贴图，**一次都没画出来**。
+所以本次不是「把静态图换成动画」，而是「把这条槽真正接上它自己的资源与时间轴」。
+
+### 9.4 验证（可复现）
+
+```bash
+cargo test -p fmt-tan                                        # 解析 + 播放器（合成字节）
+cargo test -p desktop --bin desktop --offline page_cursor    # 真 pacsr.tan / patcsr.tan
+cargo test -p desktop --bin desktop --offline page_cursor_wiring
+```
+
+真字节断言（不写死数字，全部来自解析结果）：
+
+* `pacsr.tan` / `patcsr.tan`：10 帧、15×7、`priority` `0x1910`、首帧前 150 ms、15 帧 × 50 ms = 900 ms；
+* 帧号序列 `[0,1,2,3,4,5,6,7,8,7,6,5,4,3,2,1]`（条目 0 = 首帧前等待）；
+* **900 ms 逐 50 ms 采样** = `[0,0,0,1,2,3,4,5,6,7,8,7,6,5,4,3,2,1]`（往复，不是单向循环）；
+* 逐帧 alpha 总量严格递减（§2「逐帧变淡」的量化），第 9 帧全透明；
+* 变异验证：把往复改成单向循环 / 把 50 ms 改成 100 ms，上述断言**都会红**。

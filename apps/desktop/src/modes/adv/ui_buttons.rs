@@ -608,8 +608,33 @@ impl ButtonSet {
     }
 
     /// 某个下标载入结果。
+    ///
+    /// ⚠ `.tan`（id 0/4/10/14/8/18）**不在这里** —— 它们没有 `T32 ` 头，
+    /// 被记进 [`Self::skipped`]。想知道「表里那一项叫什么」请用
+    /// [`Self::resource_of`]。
     pub fn get(&self, id: u32) -> Option<&ButtonAsset> {
         self.assets.get(&id)
+    }
+
+    /// `Adv.tbl` 里某个下标**原样的资源名**，不管它能不能当 `T32` 载入。
+    ///
+    /// # 为什么需要它
+    ///
+    /// 翻页光标 `pacsr.tan` / `patcsr.tan` 是 **TAN 动画**（`docs/57`），
+    /// 它进不了 [`Self::assets`]（那里只放有 `T32 ` 头的按钮），
+    /// 但「A 组的第 4 个槽是哪个文件」这个事实仍然**只有表说了算**。
+    /// 让调用方自己写 `"pacsr.tan"` 就把文件名焊死在代码里了。
+    ///
+    /// 这里把两处索引合成一个答案：成功载入的取 [`ButtonAsset::resource`]，
+    /// 跳过的（`.tan`）取 [`SkippedId::resource`]。
+    pub fn resource_of(&self, id: u32) -> Option<&str> {
+        if let Some(asset) = self.assets.get(&id) {
+            return Some(asset.resource.as_str());
+        }
+        self.skipped
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.resource.as_str())
     }
 
     /// 载入成功的按钮数。
@@ -2245,6 +2270,36 @@ mod tests {
                 skipped.resource
             );
         }
+    }
+
+    /// `resource_of` 必须能拿到**没被当作 T32 载入**的那几张（翻页光标 `.tan`）。
+    ///
+    /// 这是 [`super::page_cursor`] 的数据来源：ADV 的 ▼ 不能把文件名写死在代码里，
+    /// 只能问表。这条同时钉住 A/B 两组光标槽的下标 → 资源名映射（`docs/57` §2）。
+    #[test]
+    fn resource_of_covers_skipped_tan_ids() {
+        let Some((_assets, set)) = real() else { return };
+        // A 组（普通对话）第 4 槽 = id 0/4，B 组（旁白）第 4 槽 = id 10/14
+        for id in [0u32, 4] {
+            assert_eq!(
+                set.resource_of(id),
+                Some("pacsr.tan"),
+                "A 组光标槽 id {id} 必须是 pacsr.tan"
+            );
+            assert!(set.get(id).is_none(), "它没有 T32 头，不该进 assets");
+        }
+        for id in [10u32, 14] {
+            assert_eq!(
+                set.resource_of(id),
+                Some("patcsr.tan"),
+                "B 组光标槽 id {id} 必须是 patcsr.tan"
+            );
+            assert!(set.get(id).is_none(), "它没有 T32 头，不该进 assets");
+        }
+        // 正常 T32 也要走同一条查询路径
+        assert_eq!(set.resource_of(1), Some("pabtn03.t32"));
+        // 表里没有的下标 → None（不许编一个名字）
+        assert_eq!(set.resource_of(9999), None);
     }
 
     /// 真实几何：三个等效说法必须互相对得上 ——

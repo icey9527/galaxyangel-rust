@@ -119,6 +119,13 @@ mod face;
 // 逆向结论与取舍全在 `menu.rs` 的模块文档里。
 mod backlog;
 mod menu;
+// 「等待点击」的 ▼ 闪烁三角（`pacsr.tan` / `patcsr.tan`）。
+//
+// 之前它只是 A/B 组的第 4 个**静态槽**（`ui_buttons::PAGE_CURSOR_SLOTS`），
+// 而 `ButtonSet::load` 只认 `T32 ` 头、把所有 `.tan` 记进 `skipped` ——
+// 于是那个槽一次都没画出来过。`docs/57` 已经把它的节奏与位置逆完了，
+// 这里改成 TAN 播放器：按 `dt` 换帧 + 按当前行号定位。
+mod page_cursor;
 mod place;
 mod portrait;
 mod progress;
@@ -1413,6 +1420,15 @@ struct AdvScene {
     /// 位置与 `pabtn03/02/01` 的 T32 头逐一吻合）。B/C 组何时显示**未确认**，
     /// 所以不画 —— 宁可少画也不猜。
     buttons: Option<ui_buttons::ButtonSet>,
+    /// `▼`「等待点击」闪烁三角（`docs/57`，资源 `pacsr.tan` / `patcsr.tan`）。
+    ///
+    /// 打字机放完、当前行还没被点掉时按 900 ms 一次往复闪（`docs/57` §3）。
+    /// 时间轴与换帧规则在 [`page_cursor`]（复用 `fmt-tan` 那一份），
+    /// 这里只持有它并在两处调它：[`Self::tick`] 推进、[`Self::push_page_cursor`] 画。
+    ///
+    /// 「什么时候该显示」**不在这里判** —— 仍然是 [`Self::show_page_cursor`]，
+    /// 所以 backlog / 菜单 / 选项框 / UI 隐藏这些既有判据一条都没放宽。
+    page_cursor: page_cursor::PageCursor,
     /// A/B/C 按钮槽当前视觉态（含 `Auto` 开关态 `8/0`，见 `sub_426540`）。
     button_states: ui_buttons::ButtonStates,
     /// 自绘鼠标指针的表（`SLGF_32.tbl:[Cursor]`，5 组 × 2 态共 10 张图）。
@@ -1807,6 +1823,7 @@ impl AdvScene {
             button_tex: std::collections::HashMap::new(),
             rat_layer,
             buttons,
+            page_cursor: page_cursor::PageCursor::new(),
             button_states: ui_buttons::ButtonStates::all_normal(),
             effects: effects::Effects::new(),
             overlay_tex: [None; 8],
@@ -1895,6 +1912,55 @@ impl AdvScene {
             && !st.finished
             && !st.lines.is_empty()
             && self.typing.is_page_done()
+    }
+
+    /// `▼` 该落在第几行（原版 `[adv+0x2658]`，`docs/57` §4.1）。
+    ///
+    /// # 为什么直接用 `Typewriter::current_line()`
+    ///
+    /// 原版这个字段就是打字机的「当前行号」（`this+0x2614` 那组 17 行文本对象的
+    /// 下标，`Typewriter` 的文档里写的就是 `*(this+9816)` = `+0x2658`），
+    /// 所以**不做任何偏移或夹取** —— 偏移量在这里算一遍就等于把原版公式改掉了。
+    /// `y = 24*行号 + 100` 的换算在 [`page_cursor::wait_cursor_pos`]。
+    ///
+    /// ⚠ 待真机核对：本移植的 `current_line()` 在整页打完时等于**行数**
+    /// （越界一位，见 `Typewriter::current_line` 的文档）。若实机截图显示
+    /// `▼` 比正文低了整整一行，那就是原版在进入等待态时下标停在最后一行 ——
+    /// 那时只需改本函数一行，别去动位置公式。
+    fn page_cursor_line(&self) -> usize {
+        self.typing.current_line()
+    }
+
+    /// 这一帧该用哪张 `▼` 资源（普通对话 `pacsr.tan` / 旁白 `patcsr.tan`）。
+    ///
+    /// # 为什么从表里查而不是写死文件名
+    ///
+    /// `Adv.tbl` 的 `ADV` 段决定了 A 组第 4 槽（id 0/4）与 B 组第 4 槽（id 10/14）
+    /// 各是什么文件（`docs/57` §2 的实测前 10 条：`0/4 = pacsr.tan`）。
+    /// 换高清 mod 时表会变，这里跟着变；坐标/尺寸仍然全部来自 `.tan` 头。
+    ///
+    /// 当前可见的那一组决定用哪张：`@1(` 走 A 组（普通对话）、`@0(` 走 B 组（旁白），
+    /// 与 [`Self::button_visibility`] 是同一个判据，所以「普通对话与旁白都闪」。
+    fn page_cursor_resource(&self) -> Option<String> {
+        let set = self.buttons.as_ref()?;
+        let visible = self.button_visibility();
+        for group in [ui_buttons::Group::A, ui_buttons::Group::B] {
+            if !visible.of(group) {
+                continue;
+            }
+            let Some(def) = ui_buttons::slot_def(group, ui_buttons::Icon::PageCursor) else {
+                continue;
+            };
+            let Some(id) = def.id(ui_buttons::State::Normal) else {
+                continue;
+            };
+            if let Some(name) = set.resource_of(id) {
+                return Some(name.to_owned());
+            }
+        }
+        // 表里一个 ▼ 槽都没有（表坏了）：不画。
+        // 「宁可少画也不猜文件名」——与 B/C 组按钮的取舍一致。
+        None
     }
 
     /// 当前帧各按钮槽的视觉状态（`ShowSlot` `0x00402130` 悬停切 `f` 态 + `Auto` 开态 `sub_426540` + `Close` 禁用态）。
@@ -2101,6 +2167,20 @@ impl AdvScene {
             // 只在真有槽到点时打一行，避免每帧刷屏
             println!("  .rat 动画到点（原版此处会解除脚本挂起，见 rat_layer 模块文档）");
         }
+
+        // 「等待点击」的 ▼ 闪烁（`docs/57` §3）。
+        //
+        // # 为什么也放 `tick` 而不是 `sprites()`
+        //
+        // 同立绘淡入 / `.rat` / `effects`：`sprites()` 会被输入事件额外调一次，
+        // 在那里面推进会让「按一次键」多吃掉一段动画时间。
+        //
+        // # 为什么只有 `show_page_cursor()` 为真才推进
+        //
+        // 原版的换帧发生在 TAN 的 Draw 里（`0x6209A290`）：对象没上渲染列表就不会走，
+        // 重新显示时从原来那一帧继续 —— 不是从头开始，也不是在背后空转（§3.1）。
+        let cursor_visible = self.show_page_cursor();
+        self.page_cursor.tick(ms, cursor_visible);
 
         // 画面效果推进（`\gFade` 的 alpha 斜坡、`\gFlash` 的 50 ms 节拍、
         // `\gShakeStart` 的换偏移周期、`\SceneChg` 的 600 ms 淡入）。
@@ -3221,6 +3301,19 @@ impl AdvScene {
             || self.shot_pending
             // 自动播页倒计时中（或等待语音播完以启动计时）必须保活帧循环。
             || self.auto_busy()
+            // 「等待点击」的 ▼ 在闪就必须保活帧循环。
+            //
+            // 它与 `tick()` 里那次 `page_cursor.tick(...)` **必须成对存在**：
+            // 只推进不保活 ⇒ 打完整页后帧循环进入 Wait，▼ 停在某一帧（看起来又"不闪了"）；
+            // 只保活不推进 ⇒ 白白空转 CPU 且画面不变。
+            //
+            // 判据用 `blinking()`（= 上一帧真的在闪），不是 `show_page_cursor()`：
+            // 前者要求「动画已经加载成功」，否则资源缺失时会永远 busy。
+            //
+            // 代价（如实记）：等玩家点击期间会持续逐帧重画（原版也是连续帧循环，
+            // 这是「会闪的东西」的必然代价）。文字层有缓存键、不会重新栅格化，
+            // 所以这里花的是 sprite 提交与一次 Present，不是重排版。
+            || self.page_cursor.blinking()
             // Ctrl 按住快进时每帧推进一屏，必须保活帧循环。
             || (self.skip_held && self.choice.is_none())
     }
@@ -3727,6 +3820,9 @@ impl AdvScene {
 
             // 按钮栏（A/B 组或 Backlog C 组）。
             self.push_buttons(&mut sprites, renderer);
+
+            // 「等待点击」的 ▼ 闪烁三角：压在按钮栏之上、文字层之下（`docs/57`）。
+            self.push_page_cursor(&mut sprites, renderer);
         } else {
             // UI 关着时窗口精灵一个都不画，但 `ui_end` 必须归零 ——
             // 它被用作「文字层在 sprite 列表里的起始下标」，
@@ -4336,9 +4432,15 @@ impl AdvScene {
         // 先把这一帧要用的 `(resource, x, y)` 收集出来 ——
         // `plan` 借着 `self.buttons`，而下面上传要可变借 `self.button_tex`
         // 与 `self.assets`，Rust 不允许同时。收集一次就解开了。
+        //
+        // ⚠ 翻页光标（`Icon::PageCursor`）**在这里被剔除**：它不是静态贴图，
+        // 而是 10 帧 `.tan` 动画，由 [`Self::push_page_cursor`] 按 `docs/57` 的
+        // 时间轴另画。`build_adv` 仍然会把那个槽算进 `plan`（并有它自己的测试），
+        // 所以这里显式过滤，避免将来 `.tan` 真能载入时**同一帧画两遍**。
         let wanted: Vec<(String, i32, i32)> = plan
             .sprites
             .iter()
+            .filter(|s| s.icon != ui_buttons::Icon::PageCursor)
             .map(|s| (s.resource.to_string(), s.x, s.y))
             .collect();
 
@@ -4364,6 +4466,49 @@ impl AdvScene {
             };
             sprites.push(SpriteDraw::new(tex, x as f32, y as f32));
         }
+    }
+
+    /// 画「等待点击」的 ▼ 闪烁三角（`docs/57`）。
+    ///
+    /// # 和按钮栏的关系
+    ///
+    /// 它在原版是 ADV 选择器 **item 0** 的一张独立 `CGObj`（`pacsr.tan`），
+    /// 不是按钮贴图的一部分：`sub_402130` 按 `attr[0]` 的 bit31 显隐它，
+    /// 打字机放完时 `attr[0] = 0x80`，玩家点掉后写回 `0x80000000`（`docs/57` §4.1）。
+    ///
+    /// 进 `ui_buttons::ButtonPlan` 的那条路走不通 —— `ButtonSet::load` 只认 `T32 `
+    /// 头，所有 `.tan` 都被记成 `skipped`（所以那个槽一次都没画出来过）。
+    /// 这里单独走 TAN 播放器，位置按行号算（`docs/57` §4.1），
+    /// 层序仍然由 push 顺序定：**在按钮栏之后、文字层之前**
+    /// （`priority` 6416 高于 `TALK_WIN` 4368 / `TELOP_WIN` 6400，低于文字层 0xF000）。
+    fn push_page_cursor(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+        if !self.show_page_cursor() {
+            return;
+        }
+        let Some(resource) = self.page_cursor_resource() else {
+            return;
+        };
+        let Some(assets) = self.assets.as_ref() else {
+            return;
+        };
+        if !self.page_cursor.ensure(assets, renderer, &resource) {
+            return;
+        }
+        let Some(frame) = self.page_cursor.current(&resource) else {
+            return;
+        };
+        let (x, y) = page_cursor::wait_cursor_pos(self.page_cursor_line());
+        let (w, h) = frame.size;
+        sprites.push(SpriteDraw {
+            // 每帧尺寸可能不同（`.tan` 里每帧是一张独立 T32），所以显式给 size，
+            // 不用 `SpriteDraw::new` 的「取贴图自身尺寸」——两者此刻相等，
+            // 但显式写出来让「尺寸来自这一帧的头」这件事不会被未来的改动悄悄破坏。
+            size: Some((w as f32, h as f32)),
+            ..SpriteDraw::new(frame.id, x, y)
+        });
+        // 告诉状态机「这一帧真的画了 ▼」：`busy()` 靠它保活帧循环，
+        // 否则动画会在懒加载成功的那一帧冻住（见 `PageCursor::mark_shown` 的文档）。
+        self.page_cursor.mark_shown();
     }
 
     #[cfg(test)]
@@ -5417,10 +5562,11 @@ mod busy_tests {
             "shot_pending（截图已请求、等待下一帧 flush_shot 落盘）",
             "auto_busy()（自动播页倒计时或等待语音结束）",
             "skip_held（Ctrl 按住快进，每帧推进一屏）",
+            "page_cursor.blinking()（▼ 等待点击闪烁，`.tan` 帧按 dt 推进）",
         ];
         assert_eq!(
             time_driven.len(),
-            9,
+            10,
             "时间驱动状态的清单变了？{}",
             "如果你新增了一项，请同时确认它被 busy() 覆盖，然后更新这个数"
         );
@@ -7785,5 +7931,139 @@ mod tests {
         );
         assert!(!scene.auto_mode);
         assert!(!scene.in_backlog);
+    }
+}
+#[cfg(test)]
+mod page_cursor_wiring_tests {
+    //! 「等待点击」的 ▼ 在 ADV 里的**接线**：用哪张资源、落在哪一行、何时保活帧循环。
+    //!
+    //! 节奏与像素证据在 [`super::page_cursor`] 的测试里（真 `pacsr.tan` 字节）；
+    //! 这里关心的是另一半：**表 → 资源 → 位置**这条线有没有接对。
+    //!
+    //! # 为什么必须测「两组各用哪张资源」
+    //!
+    //! 用户报告的是「普通对话和旁白都有」这个 ▼。A 组（`@1(`）与 B 组（`@0(`）
+    //! 的翻页光标槽指向**两张不同的文件**（`Adv.tbl` id 0/4 = `pacsr.tan`、
+    //! id 10/14 = `patcsr.tan`，`docs/57` §2/§5.1），只接一组的话
+    //! 旁白就会「不闪」—— 而那正是这条报告的组成之一。
+
+    use super::*;
+
+    /// 用 `src` 建场景，并挂上给定的按钮表。
+    fn scene_with_buttons(src: &str, buttons: Option<ui_buttons::ButtonSet>) -> AdvScene {
+        let script = scn_parser::parse(src).expect("测试脚本应能解析");
+        let mut driver = adv_driver::AdvDriver::new(script);
+        driver.start_first().expect("测试脚本应能启动");
+        let initial_adv = driver.advance().expect("首屏 advance 应成功");
+        let layout = ui_layout::UiLayout {
+            windows: Vec::new(),
+            missing: Vec::new(),
+        };
+        let exit_handle = rt_gfx::App::new("test", (1, 1)).exit_handle();
+        AdvScene::new(
+            layout,
+            GameMode::Story,
+            None,
+            driver,
+            None,
+            None,
+            None,
+            None,
+            None,
+            rat_layer::RatLayer::new(),
+            buttons,
+            None,
+            exit_handle,
+            initial_adv,
+        )
+    }
+
+    /// 真实 `Adv.tbl` 载出来的按钮表；数据目录不可用时跳过。
+    fn real_buttons() -> Option<ui_buttons::ButtonSet> {
+        let assets = assets_source::Assets::open_default().ok()?;
+        ui_buttons::ButtonSet::load_default(&assets).ok()
+    }
+
+    /// 普通对话（`@1(`）用 `pacsr.tan`，旁白（`@0(`）用 `patcsr.tan`。
+    #[test]
+    fn dialogue_uses_pacsr_and_narration_uses_patcsr() {
+        let Some(set) = real_buttons() else {
+            println!("跳过：找不到 Adv.tbl 所在的数据目录");
+            return;
+        };
+
+        // ── 普通对话：A 组 ──
+        let mut talk = scene_with_buttons("IDS0001:{\n@1(\n普通对白\n@@)\n}/", Some(set.clone()));
+        assert_eq!(talk.driver.state().dialogue_kind, "1", "`@1(` 是对白");
+        assert!(
+            talk.button_visibility().of(ui_buttons::Group::A),
+            "对白必须走 A 组"
+        );
+        talk.typing.skip_page();
+        assert!(talk.show_page_cursor(), "打字机放完 → ▼ 该显示");
+        assert_eq!(
+            talk.page_cursor_resource().as_deref(),
+            Some("pacsr.tan"),
+            "对白的 ▼ 是 pacsr.tan（Adv.tbl id 0/4）"
+        );
+
+        // ── 旁白：B 组 ──
+        let mut narration =
+            scene_with_buttons("IDS0001:{\n@0(\n旁白台词\n@@)\n}/", Some(set));
+        assert_eq!(narration.driver.state().dialogue_kind, "0", "`@0(` 是旁白");
+        assert!(
+            narration.button_visibility().of(ui_buttons::Group::B),
+            "旁白必须走 B 组"
+        );
+        narration.typing.skip_page();
+        assert!(narration.show_page_cursor(), "旁白打完字同样该显示 ▼");
+        assert_eq!(
+            narration.page_cursor_resource().as_deref(),
+            Some("patcsr.tan"),
+            "旁白的 ▼ 是 patcsr.tan（Adv.tbl id 10/14）"
+        );
+    }
+
+    /// ▼ 的行号就是打字机的当前行号（原版 `[adv+0x2658]`），坐标按 §4.1 换算。
+    #[test]
+    fn cursor_line_tracks_the_typewriter() {
+        let mut scene = scene_with_buttons("IDS0001:{\n@1(\n一句普通对白\n@@)\n}/", None);
+        assert_eq!(scene.page_cursor_line(), 0, "还没开始打：第 0 行");
+        assert_eq!(
+            page_cursor::wait_cursor_pos(scene.page_cursor_line()),
+            (314.0, 100.0),
+            "第 0 行 → (314, 100)"
+        );
+        scene.typing.skip_page();
+        // 打完时 `current_line()` 等于行数（本页 1 行 ⇒ 1），与原版那个
+        // 「越界一位」的下标语义一致 —— 位置随之落到下一行。
+        assert_eq!(scene.page_cursor_line(), scene.typing.current_line());
+        assert_eq!(
+            page_cursor::wait_cursor_pos(scene.page_cursor_line()),
+            (314.0, 124.0)
+        );
+    }
+
+    /// 资源没加载出来时**不许**让 `busy()` 永远为真（否则帧循环空转）。
+    ///
+    /// `busy()` 里的那一项用的是 `page_cursor.blinking()`（= 真的画上了），
+    /// 不是 `show_page_cursor()`（可能想显示但资源缺失）。
+    #[test]
+    fn missing_animation_never_keeps_the_frame_loop_alive() {
+        let mut scene = scene_with_buttons("IDS0001:{\n@1(\n一句普通对白\n@@)\n}/", None);
+        scene.typing.skip_page();
+        assert!(scene.show_page_cursor(), "前提：这一帧「想」显示 ▼");
+        assert!(
+            !scene.page_cursor.is_loaded(),
+            "单测里没有 Renderer，动画不该被加载"
+        );
+        assert!(
+            !scene.page_cursor.blinking(),
+            "没加载出来的动画不算「在闪」"
+        );
+        assert!(
+            !scene.busy(),
+            "打完字且没有在闪的东西时 busy() 必须为 false（帧循环该休息）"
+        );
     }
 }

@@ -1,0 +1,7 @@
+[package]
+name = "fmt-tan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "TAN 多帧动画：头像/光标的 10 帧序列解析 + 时长表驱动的播放器（纯内存，零外部依赖）"

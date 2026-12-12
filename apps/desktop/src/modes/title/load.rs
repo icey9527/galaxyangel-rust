@@ -36,38 +36,17 @@ pub(super) const NON_TEXTURE_EXTENSIONS: [&str; 0] = [];
 pub(super) const BUTTON_VARIANT_SUFFIXES: [char; 3] = ['f', 'l', 'b'];
 
 /// `.tan` 多帧动画的一帧（对应 `CGTanObj` 帧表里的一个 `CGT32Obj`）。
-pub(super) struct TanFrame {
-    pub(super) id: TextureId,
-    pub(super) size: (u32, u32),
-}
+///
+/// 类型本体在 [`fmt_tan`]（`docs/57` §6 的格式解析 + §3.1 的换帧规则），
+/// 标题与 ADV **共用同一份**；这里只把帧内容固定成「已上传的贴图句柄 + 尺寸」。
+pub(super) type TanFrame = fmt_tan::TanFrame<TextureId>;
 
 /// `.tan` 多帧动画状态（对应 `CGTanObj`，`0x62099DE0` + `0x6209A290`）。
-pub(super) struct TanAnim {
-    pub(super) frames: Vec<TanFrame>,
-    /// 默认时间轴的 `(frame_idx, duration_ms)` 序列。
-    pub(super) steps: Vec<(usize, u32)>,
-    pub(super) step_idx: usize,
-    pub(super) remaining_ms: i32,
-}
-
-impl TanAnim {
-    pub(super) fn advance(&mut self, dt_ms: u32) {
-        if dt_ms == 0 || self.steps.is_empty() || self.frames.len() <= 1 {
-            return;
-        }
-        self.remaining_ms -= dt_ms as i32;
-        while self.remaining_ms < 0 {
-            self.step_idx = (self.step_idx + 1) % self.steps.len();
-            let dur = self.steps[self.step_idx].1 as i32;
-            self.remaining_ms += dur.max(1);
-        }
-    }
-
-    pub(super) fn current_frame(&self) -> Option<&TanFrame> {
-        let &(frame_idx, _) = self.steps.get(self.step_idx)?;
-        self.frames.get(frame_idx)
-    }
-}
+///
+/// 时间轴（`steps`）、当前项（`step_idx`）、剩余毫秒（`remaining_ms`）与换帧规则
+/// 全在 [`fmt_tan::TanAnim`] 里 —— 那是 `docs/57` §3.1 的唯一实现，
+/// 标题画面与 ADV 的等待点击光标都用它，**不许**在这里另写一份。
+pub(super) type TanAnim = fmt_tan::TanAnim<TanFrame>;
 
 /// 一个已装好的 `.rat` 场景：描述表 + 名称→尺寸表 + 名称→GPU 句柄。
 pub(super) struct LoadedScene {
@@ -153,7 +132,7 @@ impl LoadedScene {
         out.extend(self.ids.iter().flatten().copied());
         out.extend(self.variant_ids.values().map(|&(id, _, _)| id));
         for anim in self.tan_anims.values() {
-            out.extend(anim.frames.iter().map(|f| f.id));
+            out.extend(anim.frames().iter().map(|f| f.id));
         }
     }
 
@@ -276,48 +255,11 @@ fn load_tan_anim(assets: &Assets, renderer: &mut Renderer, name: &str) -> Option
         return None;
     }
     let bytes = assets.read_path(name).ok()?;
-    if bytes.len() < 40 || &bytes[0..4] != b"TAN " {
-        return None;
-    }
-    let u32_at = |off: usize| -> Option<u32> {
-        bytes
-            .get(off..off + 4)
-            .and_then(|s| s.try_into().ok())
-            .map(u32::from_le_bytes)
-    };
-    let n_tl = u32_at(8)? as usize;
-    let n_fr = u32_at(12)? as usize;
-    let def_tl = u32_at(16)? as usize;
-    if n_fr <= 1 || n_tl == 0 || def_tl >= n_tl {
-        return None;
-    }
-    let tl_off = u32_at(40 + 4 * def_tl)? as usize;
-    let step_count = u32_at(tl_off)? as usize;
-    if step_count == 0 {
-        return None;
-    }
-    let mut steps = Vec::with_capacity(step_count);
-    for k in 0..step_count {
-        let f_idx = u32_at(tl_off + 8 + 8 * k)? as usize;
-        let dur_ms = u32_at(tl_off + 12 + 8 * k)?;
-        steps.push((f_idx.min(n_fr - 1), dur_ms));
-    }
-    let fr_table = 40 + 4 * n_tl;
-    let mut fr_offsets = Vec::with_capacity(n_fr + 1);
-    for i in 0..n_fr {
-        fr_offsets.push(u32_at(fr_table + 4 * i)? as usize);
-    }
-    // `sub_62099DE0` (`0x6209A01D`): 帧偏移表末项在文件里可能是占位值，运行时固定写为文件总长。
-    fr_offsets.push(bytes.len());
-
-    let mut frames = Vec::with_capacity(n_fr);
-    for i in 0..n_fr {
-        let start = fr_offsets[i];
-        let end = fr_offsets[i + 1];
-        if start >= end || end > bytes.len() {
-            return None;
-        }
-        let slice = &bytes[start..end];
+    // 格式解析（头部 + 两张偏移表 + 序列块）在 `fmt-tan` 里，
+    // 这里只做「把每一帧的字节解成 Surface 再上传」这一件需要 GPU 的事。
+    let tan = fmt_tan::Tan::parse(&bytes).ok()?;
+    let mut frames = Vec::with_capacity(tan.frames.len());
+    for slice in &tan.frames {
         let surf = fmt_image::Surface::decode(slice).ok()?;
         let id = renderer.upload(&surf);
         frames.push(TanFrame {
@@ -325,13 +267,7 @@ fn load_tan_anim(assets: &Assets, renderer: &mut Renderer, name: &str) -> Option
             size: (surf.width, surf.height),
         });
     }
-    let initial_ms = steps[0].1 as i32;
-    Some(TanAnim {
-        frames,
-        steps,
-        step_idx: 0,
-        remaining_ms: initial_ms,
-    })
+    TanAnim::new(frames, tan.steps)
 }
 
 fn decode_one(

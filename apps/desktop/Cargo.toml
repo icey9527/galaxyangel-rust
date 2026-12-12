@@ -55,6 +55,9 @@ fmt-hub.workspace = true
 fmt-tbl.workspace = true
 nametable.workspace = true
 fmt-image.workspace = true
+# `.tan` 多帧动画（标题按钮的 `l` 态、ADV 等待点击的 ▼）。
+# 格式解析 + 时长表播放器都在这个 crate 里，标题与 ADV **共用同一份**实现。
+fmt-tan.workspace = true
 # `AssetSource` trait —— 所有资源读取都应经过它，为将来的 mod 覆盖层留口
 asset-source.workspace = true
 # 窗口与 GPU 渲染。只有窗口模式才用到；`--headless` 不走这条路。
