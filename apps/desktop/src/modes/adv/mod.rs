@@ -3921,12 +3921,35 @@ impl AdvScene {
                 //
                 // 所以右键藏 UI 时地名框**必须**跟着消失。这里原来只看
                 // `game_mode.shows(...) && adv_overlay_visible()`，漏了 `ui_visible`。
-                self.layout.set_visible(
-                    "PLACE_WIN",
-                    self.ui_visible
-                        && self.game_mode.shows("PLACE_WIN")
-                        && self.effects.adv_overlay_visible(),
-                );
+                // # `PLACE_WIN`（顶部场景名框）**本移植不画**（2026-12-13）
+                //
+                // 玩家报告：「左上角的场景名，为什么开始的时候依然存在」。
+                //
+                // 原版里它**不是一个常驻窗口**，而是一个按背景号从 IIDX 解析出来的
+                // 对象，`\SceneChg` 顺带换掉（`docs/33-背景与立绘.md:182-196`）：
+                //
+                // ```text
+                // ④ 场景名条（PLACE）
+                // CIdxRead::OpenSection(idx, "PLACE_NO_CHANGE");
+                // wsprintfA(key, "%03d", this->arg_bgid);
+                // if (GetStrFromKey(section, key, ...))
+                //     placeObj = CGMan::CopyGObj(cgman, this->placeObj_61576, 0);  // 沿用旧名条
+                // else { OpenSection(idx, "PLACE"); ... placeObj = OpenGObj(cgman, full, 0); }
+                // this->placeObj_61576 = placeObj;
+                // ```
+                //
+                // 注意这里**没有任何 Show/Hide 调用** —— 对象有就画、没有就没有。
+                // 所以脚本刚起来、还没 `\SceneChg` 过的时候，屏幕上**没有名条框**。
+                //
+                // 而我方**完全没有实现 place 解析**（全仓搜不到 `resolve_place` /
+                // `fg_place`），`PLACE_WIN` 只是布局里的一个静态空框。
+                // 之前用 `cut_mode == 1` 当判据 ⇒ 一进 ADV 就画出一个**空框**，
+                // 这正是玩家看到的现象。
+                //
+                // 「画一个空框」比「不画」更糟：玩家会以为场景名丢了。
+                // 所以这里直接不画，把「要显示的时候没内容」变成一个**显式缺口**，
+                // 而不是伪装成正常画面。补齐 place 解析后再启用（`docs/94` P1-15）。
+                self.layout.set_visible("PLACE_WIN", false);
             }
 
             let ui = self.layout.sprites();
