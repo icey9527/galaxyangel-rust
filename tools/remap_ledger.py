@@ -17,8 +17,9 @@
 
 ## 它**不**做什么
 
-`NON_BEHAVIOR_SITES` 是 `(&str, &str)` 元组，不是 `location:` 字段，
-本脚本**不处理**，需要手工改。这一点已经坑了四次，见下面这条断言。
+`NON_BEHAVIOR_SITES` 是 `(&str, &str)` 元组，早期版本只认 `location:` 字段，
+导致元组里的行号每次都要手工改（踩了五次）。现在统一按 `"路径:行号"`
+这个形状匹配，两种写法一起搬。
 """
 
 import difflib
@@ -60,13 +61,12 @@ for f in files:
             print("LOST", f, ln); return mo.group(0)
         if nl != ln: changed += 1
         return mo.group(1) + str(nl) + chr(34)
-    s = re.sub(r'(location: "' + re.escape(f) + r':)(\d+)"', repl, s)
+    # 同时处理两种写法：
+    #   1. `location: "path:123"`          —— BEHAVIORS 里的字段
+    #   2. `        "path:123", "理由"`    —— NON_BEHAVIOR_SITES 里的元组
+    # 早期只认第 1 种，元组那行每次都要手工改（踩了五次）。
+    s = re.sub(r'("' + re.escape(f) + r':)(\d+)"', repl, s)
 print("条目", total, "漂移", changed)
 io.open(ps,'w',encoding='utf-8',newline='\n').write(s)
 
-# ---- 元组提醒（坑了四次）----
-if 'NON_BEHAVIOR_SITES' in s:
-    print()
-    print("⚠  NON_BEHAVIOR_SITES 里的 (\"路径:行号\", \"理由\") 元组本脚本**没有处理**，")
-    print("⚠  `cargo test --test behavior_evidence` 若报『扫描器找到 N 处键鼠映射，台账里没有登记』，")
-    print("⚠  就是这里 —— 手工把那个行号改掉。")
+
