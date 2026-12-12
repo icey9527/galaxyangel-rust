@@ -295,6 +295,25 @@ impl VoiceChannel {
         }
     }
 
+    /// **非阻塞**回收：线程已经结束就 `join` 并交出报告，否则 `None` 原样返回自己。
+    ///
+    /// 用于「打断语音但不想卡渲染线程」——见 [`AdvAudio::stop_voice_nonblocking`]。
+    pub fn try_join(mut self) -> Result<Option<PlayReport>, VoiceChannel> {
+        let finished = self
+            .handle
+            .as_ref()
+            .map(|h| h.is_finished())
+            .unwrap_or(true);
+        if !finished {
+            return Err(self);
+        }
+        match self.handle.take() {
+            // 线程 panic 时没有报告可给：算作已回收（不算失败 —— 语音是提示层）。
+            Some(h) => Ok(h.join().unwrap_or_else(|_| Err("播放线程 panic 了".to_owned())).ok()),
+            None => Ok(None),
+        }
+    }
+
     /// 不等：只置标志。用于「要收好几路，先一起置位再一起等」。
     fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -349,6 +368,12 @@ pub struct ChannelSet {
     current_bgm_id: Option<u32>,
     /// 当前语音。
     voice: Option<VoiceChannel>,
+    /// 已经 `request_stop` 但**还没收完**的语音（淡出中）。
+    ///
+    /// 打断语音时**不 join**，否则渲染线程要等一次 100 ms 淡出
+    /// （实测占重帧 96%，见 `_tmp/diag-perf/PERF-REPORT.md`）。
+    /// 这些通道在下一次 `play_voice`/`poll` 时顺带 `try_join` 回收。
+    dying_voice: Vec<VoiceChannel>,
     /// **固定的 7 个音效槽**（下标 0..7 对应原版槽号 1..7）。
     ///
     /// # 为什么是定长数组而不是 `Vec`
@@ -455,6 +480,7 @@ impl ChannelSet {
             bgm: None,
             current_bgm_id: None,
             voice: None,
+            dying_voice: Vec::new(),
             // `[None; 7]` 要求 `Option<VoiceChannel>: Copy`，`VoiceChannel` 不是。
             // 用 `std::array::from_fn` 逐个生成，语义一样且不要求 `Copy`。
             se: std::array::from_fn(|_| None),
@@ -847,16 +873,39 @@ impl ChannelSet {
 
     /// 停当前语音（打断）。
     fn stop_voice(&mut self) {
+        // 先把上一轮淡出的收掉（非阻塞：只捡已经结束的）。
+        self.reap_dying_voice();
         if let Some(ch) = self.voice.take() {
-            match ch.stop() {
-                Ok(r) => {
+            // ★ **只置停止标志，不等线程收尾**。
+            //
+            // 原版的语音槽只有一个（`sub_41FBE0`），换句时直接换，不等旧的那条
+            // 播完/淡完。我们早期版本调 `stop()` 会 `join()` 等待 100 ms 淡出，
+            // 而 `\Voice` 在 Ctrl 快进时**每推进一页就触发一次** —— 实测占重帧
+            // 115ms 的 **96%**，把快进压到 1.3~2.8 页/秒（`diag-perf` 报告）。
+            //
+            // 改成置标志后线程自己在后台淡出退出，渲染线程立刻返回。
+            ch.request_stop();
+            self.dying_voice.push(ch);
+        }
+    }
+
+    /// 回收已经结束的「淡出中」语音（**非阻塞**）。
+    ///
+    /// `try_join` 在线程还没结束时把通道原样还回来，这里再放回列表。
+    fn reap_dying_voice(&mut self) {
+        let mut still: Vec<VoiceChannel> = Vec::with_capacity(self.dying_voice.len());
+        for ch in std::mem::take(&mut self.dying_voice) {
+            match ch.try_join() {
+                Ok(Some(r)) => {
                     self.finished += 1;
                     self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
                     self.reports.push(("VOICE(打断)".to_owned(), r));
                 }
-                Err(e) => self.failures.push(format!("停语音: {e}")),
+                Ok(None) => {}
+                Err(back) => still.push(back),
             }
         }
+        self.dying_voice = still;
     }
 
     /// 把已经自己播完的 SE 槽收出来（不进 `reports` 就永远看不到数字）。
@@ -936,6 +985,19 @@ impl ChannelSet {
         }
         self.stop_voice();
         self.stop_bgm();
+        // 关停时把「淡出中」的语音也等完 —— 平时打断是非阻塞的（见 `stop_voice`），
+        // 但退出这里是唯一能安全等待的时机，否则报告会丢、线程可能活过进程。
+        for ch in std::mem::take(&mut self.dying_voice) {
+            ch.request_stop();
+            match ch.stop() {
+                Ok(r) => {
+                    self.finished += 1;
+                    self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
+                    self.reports.push(("VOICE(打断)".to_owned(), r));
+                }
+                Err(e) => self.failures.push(format!("停语音: {e}")),
+            }
+        }
         self.current_bgm_id = None;
     }
 
@@ -1947,6 +2009,7 @@ mod tests {
                 bgm: None,
                 current_bgm_id: None,
                 voice: None,
+                dying_voice: Vec::new(),
                 se: std::array::from_fn(|_| None),
                 pending_bgm_fade_in_ms: 0,
                 gains: Gains::DEFAULT,
@@ -1980,6 +2043,54 @@ mod tests {
         assert_eq!(set.reports.len(), 1, "已结束的 BGM 必须记一条收尾报告");
         assert_eq!(set.reports[0].0, "BGM(自然结束)");
         assert_eq!(set.counts().1, 1);
+    }
+
+    /// ★ `stop_voice` **不许阻塞**等线程收尾（Ctrl 快进卡顿的根因）。
+    ///
+    /// 原版语音槽只有一个（`sub_41FBE0`），换句直接换、不等旧的淡完。
+    /// 早期实现调 `stop()` → `join()` 等一次 100ms 淡出，而 `\Voice` 在 Ctrl
+    /// 快进时每推进一页触发一次 —— 实测占重帧 **96%**（`diag-perf` 报告）。
+    #[test]
+    fn stop_voice_does_not_block_on_the_dying_thread() {
+        let mut set = ChannelSet::dummy_empty_for_test();
+        // 这句语音不会自己结束，只有收到 stop 才退出 —— 阻塞实现会一直等它。
+        set.voice = Some(VoiceChannel::dummy_for_test("VOICE slow.wav", false));
+
+        let t0 = std::time::Instant::now();
+        set.play_voice("next");
+        let dt = t0.elapsed();
+
+        // 旧实现要等 100ms 淡出；新实现在毫秒级返回。
+        // 阈值取 50ms：远小于 100ms，又留足了解释器/CI 抖动余量。
+        assert!(
+            dt < std::time::Duration::from_millis(50),
+            "打断语音必须非阻塞，实际耗时 {dt:?}"
+        );
+        // 旧通道被移进 dying 列表，等它自己收尾
+        assert_eq!(set.dying_voice.len(), 1, "被打断的语音应进入待回收列表");
+        // 不断言 `set.voice.is_some()`：`dummy_empty_for_test` 没有真实音频容器，
+        // `spawn` 会失败（这是预期）。这条测的是「打断不阻塞」，不是「能起播」。
+    }
+
+    /// 已经结束的「淡出中」通道会被 `reap_dying_voice` 收掉，报告不丢。
+    #[test]
+    fn dying_voice_is_reaped_once_finished() {
+        let mut set = ChannelSet::dummy_empty_for_test();
+        // 一置 stop 就立刻结束的假线程
+        let quick = VoiceChannel::dummy_for_test("VOICE quick.wav", true);
+        quick.request_stop();
+        set.dying_voice.push(quick);
+
+        // 线程刚 spawn 完不一定已经退出（`is_finished` 有调度延迟），
+        // 所以按真实调用节奏轮询几次 —— `reap_dying_voice` 本来就是每帧会调的。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while !set.dying_voice.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            set.reap_dying_voice();
+        }
+
+        assert!(set.dying_voice.is_empty(), "已结束的通道必须被回收");
+        assert_eq!(set.counts().1, 1, "回收时要保留播放报告");
     }
 
     #[test]
