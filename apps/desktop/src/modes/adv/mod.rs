@@ -3909,9 +3909,23 @@ impl AdvScene {
                 for (key, visible) in narration_window_visibility(narration, has_lines) {
                     self.layout.set_visible(key, visible);
                 }
+                // `PLACE_WIN`（地名框 / 顶部场景名）也在 **ADV UI 总开关**里。
+                //
+                // `sub_410BE0(this, show)`（`0x410BE0`）= ADV UI 总开关，按固定块开关：
+                // ```text
+                // this+4692 (BG) -> this+4732..4736 (2 个) -> this+4740..4756 (8 个)
+                //                             ^^^^^^^^ 其中 +4732 = PLACE_WIN、+4736 = PLACE
+                // -> this+4700..4728 (8 个)
+                // ```
+                // （`docs/10-UI交互逻辑.md:428-433`）
+                //
+                // 所以右键藏 UI 时地名框**必须**跟着消失。这里原来只看
+                // `game_mode.shows(...) && adv_overlay_visible()`，漏了 `ui_visible`。
                 self.layout.set_visible(
                     "PLACE_WIN",
-                    self.game_mode.shows("PLACE_WIN") && self.effects.adv_overlay_visible(),
+                    self.ui_visible
+                        && self.game_mode.shows("PLACE_WIN")
+                        && self.effects.adv_overlay_visible(),
                 );
             }
 
@@ -3988,11 +4002,20 @@ impl AdvScene {
         }
 
         // UI 关着就到此为止 —— 台词文字属于信息层，不画。
+        //
+        // ⚠ **但全屏遮罩必须照画**：原版那个全屏矩形（`adv+61780`）
+        // 不在 `sub_427480` / `sub_42B010`（`sub_410BE0`）的显隐清单里，
+        // 即「藏 UI 不影响 `\gFade` / `\gFlash` 的遮罩」。
+        // `\gFade` 是**阻塞**的（脚本会停在原地等它演完），如果这时玩家正好
+        // 按右键藏了 UI，遮罩不画就成了「画面完全静止、什么都看不到」。
         if !self.ui_visible {
+            self.push_overlay(&mut sprites, renderer);
             return sprites;
         }
 
         let Some(font) = self.font.as_ref() else {
+            // 同理：没有字体只是不画文字，遮罩照画。
+            self.push_overlay(&mut sprites, renderer);
             return sprites;
         };
 
