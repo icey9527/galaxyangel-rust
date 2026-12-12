@@ -688,7 +688,7 @@ impl ChannelSet {
                     self.finished += 1;
                     self.frames_total
                         .fetch_add(r.frames, Ordering::Relaxed);
-                    self.reports.push(("BGM(停止)".to_owned(), r));
+                    self.push_report("BGM(停止)", r);
                 }
                 Err(e) => self.failures.push(format!("停 BGM: {e}")),
             }
@@ -792,7 +792,7 @@ impl ChannelSet {
             Ok(r) => {
                 self.finished += 1;
                 self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
-                self.reports.push((label, r));
+                self.push_report(label, r);
             }
             Err(e) => self.failures.push(format!("{label}: {e}")),
         }
@@ -871,6 +871,25 @@ impl ChannelSet {
         }
     }
 
+    /// 记一条播放报告，**保持有上界**。
+    ///
+    /// # 为什么需要上界
+    ///
+    /// Ctrl 快进时每页都可能触发 `\Voice`，打断/自然播完各记一条；
+    /// 长时间快进会累积成千上万条。这些报告只在关停时消费一次，
+    /// 中间过程没有任何人读 —— 无界增长纯粹是内存浪费。
+    ///
+    /// 只保留最近 [`MAX_REPORTS`] 条（旧报告对排查没有价值，
+    /// 出问题时要看的是「最近的」）。
+    fn push_report(&mut self, label: impl Into<String>, r: PlayReport) {
+        const MAX_REPORTS: usize = 256;
+        if self.reports.len() >= MAX_REPORTS {
+            // 一次丢一半，避免每条都做 O(n) 的 remove(0)
+            self.reports.drain(..MAX_REPORTS / 2);
+        }
+        self.reports.push((label.into(), r));
+    }
+
     /// 停当前语音（打断）。
     fn stop_voice(&mut self) {
         // 先把上一轮淡出的收掉（非阻塞：只捡已经结束的）。
@@ -899,7 +918,7 @@ impl ChannelSet {
                 Ok(Some(r)) => {
                     self.finished += 1;
                     self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
-                    self.reports.push(("VOICE(打断)".to_owned(), r));
+                    self.push_report("VOICE(打断)", r);
                 }
                 Ok(None) => {}
                 Err(back) => still.push(back),
@@ -927,7 +946,7 @@ impl ChannelSet {
                 Ok(r) => {
                     self.finished += 1;
                     self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
-                    self.reports.push((label, r));
+                    self.push_report(label, r);
                 }
                 Err(e) => self.failures.push(format!("{label}: {e}")),
             }
@@ -950,7 +969,7 @@ impl ChannelSet {
                 } else {
                     "BGM(换曲)"
                 };
-                self.reports.push((label.to_owned(), r));
+                self.push_report(label, r);
             }
             Err(e) => {
                 let prefix = if was_finished {
@@ -993,7 +1012,7 @@ impl ChannelSet {
                 Ok(r) => {
                     self.finished += 1;
                     self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
-                    self.reports.push(("VOICE(打断)".to_owned(), r));
+                    self.push_report("VOICE(打断)", r);
                 }
                 Err(e) => self.failures.push(format!("停语音: {e}")),
             }
@@ -2043,6 +2062,35 @@ mod tests {
         assert_eq!(set.reports.len(), 1, "已结束的 BGM 必须记一条收尾报告");
         assert_eq!(set.reports[0].0, "BGM(自然结束)");
         assert_eq!(set.counts().1, 1);
+    }
+
+    /// ★ 播放报告**必须有上界**：快进时每页都可能产生一条，长时间快进会累积很多。
+    #[test]
+    fn reports_stay_bounded() {
+        let mut set = ChannelSet::dummy_empty_for_test();
+        let report = || PlayReport {
+            sample_rate: 44100,
+            fact_frames: None,
+            block_count: 1,
+            buffers: 0,
+            bytes: 0,
+            frames: 1,
+            passes: 1,
+            wall_secs: 0.0,
+            pool_bytes: 0,
+            mem: super::super::meter::MemSample::default(),
+            call_report: None,
+        };
+        for i in 0..5000 {
+            set.push_report(format!("VOICE {i}"), report());
+        }
+        assert!(
+            set.reports.len() <= 256,
+            "报告数必须有上界，实际 {}",
+            set.reports.len()
+        );
+        // 保留的是**最近**的：最后一条必须在
+        assert_eq!(set.reports.last().unwrap().0, "VOICE 4999");
     }
 
     /// ★ `stop_voice` **不许阻塞**等线程收尾（Ctrl 快进卡顿的根因）。

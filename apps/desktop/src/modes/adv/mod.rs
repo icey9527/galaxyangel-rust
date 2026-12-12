@@ -3392,13 +3392,13 @@ impl AdvScene {
         // 生效，淡变被瞬间覆盖 —— 表现就是"淡入淡出完全看不到"。
         if let adv_driver::Advance::Transition { ms } = adv {
             if self.runtime_config.skip_transitions {
-                println!("  [画面过渡] 跳过 {ms} ms（skip_transitions 开启，立即通过）");
+                if !self.skip_held { println!("  [画面过渡] 跳过 {ms} ms（skip_transitions 开启，立即通过）"); }
                 self.advance();
                 return;
             }
             self.transition_pending = true;
             self.transition_left = ms as f32;
-            println!("  [画面过渡] 脚本暂停 {ms} ms（原版此处不取指）");
+            if !self.skip_held { println!("  [画面过渡] 脚本暂停 {ms} ms（原版此处不取指）"); }
             return;
         }
         // `\Wait(t)`：纯停顿。与上面的过渡**分开处理**（判据不同，
@@ -3410,7 +3410,7 @@ impl AdvScene {
             self.wait_left = ms as f32;
             // 停在原地：不设 `pending_page`、不调 `begin_page()` ——
             // 画面保持当前这一屏，只是不动。
-            println!("  [停顿] \\Wait {ms} ms（原版此处脚本暂停、画面静止）");
+            if !self.skip_held { println!("  [停顿] \\Wait {ms} ms（原版此处脚本暂停、画面静止）"); }
             return;
         }
         // 选项框：进入选择模式，**不**当作普通台词页处理。
@@ -3529,8 +3529,19 @@ impl AdvScene {
         // 与 `Exit` 同理会落到兜底翻页。这里显式接住并**明说跳过** ——
         // 「少了一段动画」和「这里有个 bug」在日志里必须能分辨。
         if let adv_driver::Advance::Movie { n } = adv {
-            println!("  [影片] \\movie({n}) → 跳过（本移植不实现 MPEG 解码）");
-            self.advance();
+            if !self.skip_held {
+                println!("  [影片] \\movie({n}) → 跳过（本移植不实现 MPEG 解码）");
+            }
+            // ★ **不递归**：置一个「本帧已因跳过影片而推进过」的标记，返回。
+            //
+            // 原来这里直接 `self.advance()` 递归 —— 虽然没有可证的无限递归
+            // （每次入口 `driver.advance()` 都会消耗一条指令），但连续多段
+            // `\movie` 会把栈堆起来。更重要的是：**快进时这条路径每页都会走**，
+            // 递归 + 每条一次 `println!` 在长时间快进下会放大成可观的栈与 I/O。
+            //
+            // 改成不递归后，下一个 `tick()` 会照常调 `advance()` 继续，
+            // 语义与「跳过影片、继续往下」完全一致，只是把工作摊到下一帧。
+            self.pending_page = true;
             return;
         }
         // ★ `End`：脚本演完了。
