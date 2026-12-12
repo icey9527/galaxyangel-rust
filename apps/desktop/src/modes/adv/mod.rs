@@ -2686,7 +2686,25 @@ impl AdvScene {
     }
 
     fn open_backlog(&mut self) {
-        if self.in_backlog || !self.ui_visible || self.menu.is_open() || self.choice.is_some() {
+        // # 选项态（原版状态 6）**允许**打开 Backlog
+        //
+        // 这里原来有 `|| self.choice.is_some()` 一项，**没有任何机器码依据**，
+        // 而且与本仓 `docs/93:261/268` 冲突。原版：
+        //
+        // ```text
+        // 00425BA4 mov edx,[esi+0x130]
+        // 00425BAA cmp edx,5      ; je  0x425BB8
+        // 00425BAF cmp edx,6      ; ★ 状态 6（选项态）也放行
+        // 00425BB2 jne 0x425D6E   ; 否则直接 return
+        // ```
+        //
+        // 三条输入路径都能在状态 6 打开：KEYDOWN `0x00423D66`、
+        // KEYUP `0x00423B01`、滚轮 `0x004239AD`。
+        //
+        // 最硬的旁证：**退出 Backlog 时专门分支恢复选项栏** ——
+        // `0x00425DBC mov eax,[esi+0x158]`（`+0x158` 就是选项栏）→ `mov [esi+0x148],eax`。
+        // 若状态 6 不许进，这段就是死代码。
+        if self.in_backlog || !self.ui_visible || self.menu.is_open() {
             return;
         }
         if self.backlog.open() {
@@ -3935,10 +3953,39 @@ impl AdvScene {
 
         // 选项框：UI 之上、文字层之下（文字最后画，压在所有贴图上）。
         //
-        // ⚠ UI 关着时**选项框仍然要画**：原版藏 UI 是「看画面」用的，
-        // 而选项框是必须回答的交互，藏掉玩家就没法继续了。
-        // 这条是**推断**（未逐项逆 `sub_42B010` 的对象清单），记在 `docs/58`。
-        self.push_choice(&mut sprites, renderer);
+        // # 藏 UI 时选项框**一起消失**（原版行为，2026-12-13 更正）
+        //
+        // 这里原来写着「UI 关着时选项框仍然要画」，并注明**这是推断**。
+        // 逆完之后推断是**错的** —— 选项框就是 UI 的一部分：
+        //
+        // ```text
+        // 00423E30 (右键 sub_423E30)  状态 5..8（含 6=选项态）→ call 0x42B010(this,0)
+        // 0042B034 mov [esi+0xf148], al       ; ★ 写 UI 可见标志
+        // 0042B09B call 0x427480
+        // 0042756D call 0x42B210
+        // 0042B235 cmp esi,6 / je 0x42B267   ; 选项态分支
+        // 0042B272 call 0x4020D0             ; ShowAll(0)
+        // 004020D0 ShowAll: 遍历 bg 层(0x004020E9) + 槽位(0x00402110 ShowSlot)
+        // ```
+        //
+        // 而**选项框就是这套按钮栏**：`SEL_WIN` 是它的 bg[0]
+        // （`0x004286D7 mov [edx],eax`，num_bg = 选项数+1，`0x00427F99`），
+        // `[adv+0x148]=[adv+0x158]`（`0x0042872C/0x00428732`）。
+        // 所以 `ShowAll(0)` 会把 `SEL_WIN1/2` 与 `SEL_BAR1/2` 一起关掉。
+        //
+        // 旁证 `docs/93:199`：「最后调用 `sub_427480(new_state)` 同步隐藏或恢复
+        // 全部文本框与 A/B/C/**选项按钮**」。
+        //
+        // 另有一条「要么全藏、要么全不藏」的闸门：`sub_42B010` 在 `0x0042B021`
+        // 先查 `sub_42A360(0x10)`，只要有活跃的 `.rat`/`.tan` 槽就整体拒绝切换。
+        // 进 Backlog 时选项框也要消失：原版 `sub_425BA0` 在 `0x00425C70` 调
+        // `0x401C80 (Deactivate)` → 内部 `ShowAll(0)` 停用旧栏，再把
+        // `[adv+0x148]` 换成 `[adv+0x154]`（C 组，`0x00425C86`）；
+        // 退出时 `0x00425DBC` 用 `[adv+0x158]` 把选项栏恢复回来。
+        // 我方 `choice` 一直保留着，靠这个门控实现「藏起来 / 再显示」。
+        if self.ui_visible && !self.in_backlog {
+            self.push_choice(&mut sprites, renderer);
+        }
 
         // UI 关着就到此为止 —— 台词文字属于信息层，不画。
         if !self.ui_visible {
@@ -7292,6 +7339,38 @@ mod tests {
         assert_eq!(scene.transition_left, 0.0);
         assert_eq!(scene.pages_shown, 2);
         assert_eq!(scene.driver.state().lines, vec!["Page 2".to_owned()]);
+    }
+
+    /// ★ 选项框期间**可以**打开 Backlog（原版状态 6 放行）。
+    ///
+    /// 维护者报告：「我记得选项的时候，应该是能调出 backlog」。
+    /// 原版 `sub_425BA0` 的闸门 `0x00425BAA cmp 5` / **`0x00425BAF cmp 6`**
+    /// 明确接受状态 6（选项态）；退出时 `0x00425DBC` 还专门用
+    /// `[adv+0x158]`（选项栏）恢复 —— 若不许进，那段是死代码。
+    ///
+    /// 我方原来有 `|| self.choice.is_some()` 的禁令，无机器码依据，已删。
+    #[test]
+    fn backlog_can_be_opened_while_a_choice_is_pending() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@(ss\n\\SelStart(0)\nOptA\nOptB\n@)ss\n@1(\nAfter\n@@)\n}/",
+        );
+        assert!(scene.choice.is_some(), "前置：应当处在选项态");
+        // 原版要求历史非空才允许打开（`0x00425BB8..0x00425BDC`），先放一条
+        scene.backlog.push(&["前一句".to_owned()]);
+
+        scene.handle(InputEvent::BacklogPrev);
+
+        assert!(
+            scene.in_backlog,
+            "选项态下 PageUp 必须能打开 Backlog（原版 0x00425BAF cmp 6）"
+        );
+        // 选项本身不能因此丢掉 —— 退出 Backlog 后还要接着选
+        assert!(scene.choice.is_some(), "进 Backlog 不应丢弃待选项");
+
+        // 退出走右键（`sub_423E30` 第一步：在 Backlog 就退出），不是再按 PageUp
+        scene.handle(InputEvent::PointerCancel);
+        assert!(!scene.in_backlog, "右键应退出 Backlog");
+        assert!(scene.choice.is_some(), "退出后选项仍在，可以接着选");
     }
 
     #[test]

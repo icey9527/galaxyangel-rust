@@ -82,14 +82,39 @@ impl RuntimeConfig {
     /// 字段映射对应 `0x004055D0` 与 `0x004D39F8`：
     /// - `unknown_00[0]` (`+0x00`) → `text_speed`（`TypeSpeed::from_setting`：`1→Normal, 2→Slow, 其他→Fast`）
     /// - `unknown_00[1]` (`+0x04`) → `auto_speed`（`13→2(Slow), 14→1(Normal), 15→0(Fast)`）
-    /// - `unknown_00[2]` (`+0x08`) → `skip_transitions`（`!= 0` 为开启）
+    /// - `unknown_00[2]` (`+0x08`) → `skip_transitions`（**`== 0` 为开启**，极性见下）
+    ///
+    /// # ⚠ 这一项的极性曾经写反（2026-12-13 修）
+    ///
+    /// 原版钳制器 `sub_427AA0`（`0x00427AA0`）的 IDA 反编译：
+    ///
+    /// ```c
+    /// qmemcpy(v4, *(const void **)(v2 + 776), 0x38);  // GameData+0x00..0x37 = 设置档前 0x38 字节
+    /// if ( !v4[2] ) return 1;                          // ★ config+0x08 == 0 → 1 ms（关动画）
+    /// if ( (unsigned __int16)GetAsyncKeyState(17) >> 8 ) return 1;   // Ctrl → 1 ms
+    /// if ( a2 <= 1 ) return 1;
+    /// return a2;                                       // 正常时长
+    /// ```
+    ///
+    /// 汇编锚点 `0x00427B1E / 0x00427B23 / 0x00427B26`（`je 0x427B41` → `mov eax,1`）。
+    /// 写入侧闭环：`0x004055F8 rep movsd 0xe`（ApplyConfig 把设置档 `+0x00..+0x37`
+    /// 原样拷进 `GameData+0x00`），所以 `GameData+0x08` 就是设置档 `+0x08`。
+    ///
+    /// ⇒ **`0` = 关动画（1 ms），`1` = 正常播放**。而真实设置档
+    /// `unknown_00 = [1,1,1]`（`docs/52:192-194`、`gas1.rs:215` 的默认值）
+    /// ⇒ **原版默认「动画开」**。
+    ///
+    /// 写反的后果（这就是「进新游戏没有那段黑色渐变」的根因）：
+    /// 我方恒为 `true` ⇒ `mod.rs` 的 `Transition` 直接 `advance()` 不等待，
+    /// 且 `effects.rs` 把淡变总时长钳成 **1 ms** —— 5 秒的 `\gfade(1,0,5.0)`
+    /// 只剩一帧，玩家什么也看不到。
     /// - `tex_depth` (`+0x0C`) → `tex_depth`（`16` / `32`）
     /// - `unknown_10` (`+0x10`) → `effect_level`（`2` / `1` / `0`）
     pub(crate) fn from_gas(g: &fmt_save::GasSettings) -> Self {
         Self {
             text_speed: crate::adv_text::typewriter::TypeSpeed::from_setting(g.unknown_00[0]),
             auto_speed: AutoSpeed::from_config(g.unknown_00[1]),
-            skip_transitions: g.unknown_00[2] != 0,
+            skip_transitions: g.unknown_00[2] == 0,
             tex_depth: g.tex_depth,
             effect_level: g.unknown_10,
         }
@@ -104,25 +129,25 @@ mod tests {
     fn runtime_config_from_gas_matches_4d39f8_table() {
         let mut g = fmt_save::GasSettings::default();
         g.unknown_00[1] = 2; // button 13 -> Slow (2500ms)
-        g.unknown_00[2] = 0; // button 16 -> off
+        g.unknown_00[2] = 0; // button 16 -> off ⇒ **跳过过渡**（极性：0=关动画）
         g.tex_depth = 16; // button 18 -> 16-bit
         g.unknown_10 = 2; // button 20 -> high effect
 
         let cfg = RuntimeConfig::from_gas(&g);
         assert_eq!(cfg.auto_speed, AutoSpeed::Slow);
         assert_eq!(cfg.auto_speed.delay_ms(), 2500.0);
-        assert!(!cfg.skip_transitions);
+        assert!(cfg.skip_transitions, "unknown_00[2]==0 应表示「关动画」= 跳过过渡");
         assert_eq!(cfg.tex_depth, 16);
         assert_eq!(cfg.effect_level, 2);
 
         g.unknown_00[1] = 1; // button 14 -> Normal (1500ms)
-        g.unknown_00[2] = 1; // button 17 -> on
+        g.unknown_00[2] = 1; // button 17 -> on ⇒ **正常播放过渡**
         g.tex_depth = 32; // button 19 -> 32-bit
         g.unknown_10 = 0; // button 22 -> low effect
         let cfg = RuntimeConfig::from_gas(&g);
         assert_eq!(cfg.auto_speed, AutoSpeed::Normal);
         assert_eq!(cfg.auto_speed.delay_ms(), 1500.0);
-        assert!(cfg.skip_transitions);
+        assert!(!cfg.skip_transitions, "unknown_00[2]==1 应表示「动画开」");
         assert_eq!(cfg.tex_depth, 32);
         assert_eq!(cfg.effect_level, 0);
 
