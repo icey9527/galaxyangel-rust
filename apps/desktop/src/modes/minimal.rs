@@ -56,7 +56,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use rt_gfx::{App, InputEvent, Renderer, SpriteDraw, TextureId, SCREEN_HEIGHT, SCREEN_WIDTH};
-use rt_rat_scene::{collect_textures, plan_frame, RatButtonManager, TextureTable, NOTIFY_MASK};
+use rt_rat_scene::{
+    collect_textures, plan_frame, plan_frame_with_prm, PrmTable, RatButtonManager, TextureTable,
+    NOTIFY_MASK,
+};
 
 use crate::assets_source::Assets;
 
@@ -74,6 +77,12 @@ struct Layer {
     ids: Vec<Option<TextureId>>,
     /// 与 `ids` 同下标：是否加法混合（`Header::is_additive`）。
     additive: Vec<bool>,
+    /// `.prm` 全屏实色图元表（几何 + 混合位；颜色每帧跟 `.rat` 关键帧走）。
+    ///
+    /// 与 [`crate::modes::title::load::LoadedScene::prm`] 同一个类型、同一个理由：
+    /// `.prm` 没有像素数据，不能解成「1×1 常量色贴图」—— 那样淡入淡出的黑场
+    /// 永远是同一个颜色（`docs/98` §3）。
+    prm: PrmTable,
     tick: u32,
     /// 毫秒累加器的余数（原版 `CGRatObj +0xA8`）。
     remainder_ms: u32,
@@ -81,9 +90,23 @@ struct Layer {
 
 impl Layer {
     fn sprites(&self) -> Vec<SpriteDraw> {
-        let plan = plan_frame(&self.rat, self.tick, &self.table);
+        let plan = plan_frame_with_prm(&self.rat, self.tick, &self.table, &self.prm);
         let mut out = Vec::with_capacity(plan.quads.len());
         for quad in plan.visible_quads() {
+            // `.prm` 分支必须在查 `ids` 之前：它没有贴图句柄（见 `docs/98` §3）
+            if let Some(fill) = quad.solid {
+                let [_, r, g, b] = quad.argb().to_be_bytes();
+                out.push(
+                    SpriteDraw::solid(
+                        quad.dest.x as f32,
+                        quad.dest.y as f32,
+                        (quad.dest.w as f32, quad.dest.h as f32),
+                        [r, g, b, quad.alpha],
+                    )
+                    .with_additive(fill.additive),
+                );
+                continue;
+            }
             let Some(Some(id)) = self.ids.get(quad.texture) else {
                 continue;
             };
@@ -171,8 +194,11 @@ impl RatStage {
             let mut table = TextureTable::with_capacity(names.len());
             let mut ids = Vec::with_capacity(names.len());
             let mut additive = Vec::with_capacity(names.len());
+            // `.prm` 先建表：它不是贴图，几何与混合位来自文件本身
+            // （名字后缀只认一处：`crate::modes::collect_prms`）
+            let (prm, _priorities) = crate::modes::collect_prms(assets, &names);
             for name in &names {
-                match decode_texture(assets, name, &rat) {
+                match decode_texture(assets, name) {
                     // 尺寸以**贴图自己的头**为准：`plan_frame` 的 dest.w/h 是
                     // 「贴图宽高 × stretch%」，填错了位置就全错
                     Ok(Some((w, h, add, surface))) => {
@@ -220,6 +246,7 @@ impl RatStage {
                 table,
                 ids,
                 additive,
+                prm,
                 tick: 0,
                 remainder_ms: 0,
             });
@@ -401,6 +428,7 @@ impl RatStage {
                 table: table.clone(),
                 ids,
                 additive: vec![false; tex_count],
+                prm: PrmTable::new(),
                 tick: 0,
                 remainder_ms: 0,
             });
@@ -411,42 +439,48 @@ impl RatStage {
             ctrl_held: false,
         }
     }
+
+    /// 测试用：把一份真实的 `.prm` 表挂到第 `layer` 层上（不碰 GPU）。
+    ///
+    /// 存在的理由：`.prm` 的几何/混合位来自**文件字节**，而 [`Self::for_test`]
+    /// 只能给 `.rat` 与贴图表。要验证「颜色跟关键帧走」，必须让真实解析出来的
+    /// 表进到链条里，否则测的只是「空表时 .prm 不可见」。
+    #[cfg(test)]
+    pub(crate) fn set_prm_for_test(&mut self, layer: usize, prm: PrmTable) {
+        self.layers[layer].prm = prm;
+    }
 }
 
 // ---------------------------------------------------------------------------
-// 贴图解码（`.prm` 特例 + 普通 T32/TBM）
+// 贴图解码
 // ---------------------------------------------------------------------------
 
-/// 解一张贴图。`Ok(None)` = 本来就不是贴图，`Err` = 真错误。
+/// 解一张贴图。`Ok(None)` = 本来就不是贴图（`.prm` / `.tan`），`Err` = 真错误。
 ///
-/// `.prm` 的处理与 `title::load::decode_prm`（`modes/title/load.rs`）**逐字节一致**：
-/// `.prm` 是 `CGPrmObj`（72 字节，`Iks2DGrp.dll` `0x62091970`），没有像素数据，
-/// 只有一个矩形 + 一个颜色；颜色取自 `.rat` 里同名对象**首帧的 `diffuse`**
-/// （低 24 位 = RGB）。不做这一步的话 `.prm` 对象会以 0 面积出现，
-/// 整块全屏特效直接消失（5 张场景里各有一张）。
+/// `.prm` **不是贴图**：它是 `CPRMObj`（72 字节，`Iks2DGrp.dll` `0x62091970`），
+/// 只有顶点 + 混合位，颜色每个 tick 由 `.rat` 关键帧灌进来。所以这里返回 `None`，
+/// 几何/混合位在 [`RatStage::load_with_assets`] 里进 [`PrmTable`]，
+/// 颜色每帧由 [`plan_frame_with_prm`] 取（`docs/98` §3）。
+///
+/// 以前这里解成「1×1 纯色 Surface + 文件里的 640×480」—— 那张图的颜色取自
+/// `.rat` **首帧**，一旦上传就固定了，全屏淡入淡出永远不变色（实际症状）。
 fn decode_texture(
     assets: &Assets,
     name: &str,
-    rat: &fmt_rat::Rat,
 ) -> Result<Option<(u32, u32, bool, fmt_image::Surface)>, String> {
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
-    // `.tan` 是时间轴动画，本模块不处理（见模块文档）
-    if ext == "tan" {
+    // `.tan` 是时间轴动画，本模块不处理（见模块文档）；
+    // `.prm` 是实色图元，几何/混合位走 `PrmTable`，颜色走关键帧
+    if ext == "tan" || ext == "prm" {
         return Ok(None);
     }
 
     let bytes = assets
         .read_path(name)
         .map_err(|e| format!("容器里找不到它（{e}）"))?;
-
-    if ext == "prm" {
-        let (w, h, surface) = decode_prm(&bytes, prm_rgb_from_rat(rat, name))?;
-        // `.prm` 是纯色矩形，不走加法混合
-        return Ok(Some((w, h, false, surface)));
-    }
 
     let header = fmt_image::Header::parse(&bytes).map_err(|e| format!("头解析失败：{e}"))?;
     let surface = fmt_image::Surface::decode(&bytes).map_err(|e| format!("像素解码失败：{e}"))?;
@@ -456,50 +490,6 @@ fn decode_texture(
         header.is_additive(),
         surface,
     )))
-}
-
-/// 从 `.rat` 中找同名对象首帧 `diffuse` 的 RGB（`CGPrmObj` 的填充色）。
-fn prm_rgb_from_rat(rat: &fmt_rat::Rat, name: &str) -> (u8, u8, u8) {
-    let diffuse = rat
-        .objects()
-        .iter()
-        .find(|o| o.name.eq_ignore_ascii_case(name))
-        .and_then(|o| o.keys.first())
-        .map(|k| k.diffuse)
-        .unwrap_or(0);
-    (
-        ((diffuse >> 16) & 0xFF) as u8,
-        ((diffuse >> 8) & 0xFF) as u8,
-        (diffuse & 0xFF) as u8,
-    )
-}
-
-/// 解 `.prm`，返回 `(宽, 高, 1×1 纯色 surface)`。
-///
-/// 宽高取自 `0x18..0x28` 的矩形差 `(x1-x0, y1-y0)`，颜色由
-/// [`prm_rgb_from_rat`] 给。
-fn decode_prm(bytes: &[u8], rgb: (u8, u8, u8)) -> Result<(u32, u32, fmt_image::Surface), String> {
-    if bytes.len() < 0x28 {
-        return Err(format!(".prm 长度不足（{} < 40）", bytes.len()));
-    }
-    if &bytes[0..4] != b"PRM " {
-        return Err(".prm 魔数不是 PRM ".to_owned());
-    }
-    let i32_at = |off: usize| {
-        i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-    };
-    let (x0, y0, x1, y1) = (i32_at(0x18), i32_at(0x1C), i32_at(0x20), i32_at(0x24));
-    let width = x1.saturating_sub(x0).max(1) as u32;
-    let height = y1.saturating_sub(y0).max(1) as u32;
-    Ok((
-        width,
-        height,
-        fmt_image::Surface {
-            width: 1,
-            height: 1,
-            pixels: vec![rgb.0, rgb.1, rgb.2, 255],
-        },
-    ))
 }
 
 // ---------------------------------------------------------------------------

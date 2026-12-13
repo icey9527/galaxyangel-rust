@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use rt_gfx::{InputEvent, Renderer, SpriteDraw, TextureId, SCREEN_HEIGHT, SCREEN_WIDTH};
 use rt_rat_scene::{
-    click_sound_index, plan_frame, plan_frame_dual, FocusChange, RatButtonManager, SceneQuad,
-    VisualAvailability, NOTIFY_HOVER_SOUND,
+    click_sound_index, plan_frame, plan_frame_dual, plan_frame_dual_with_prm, FocusChange,
+    RatButtonManager, SceneQuad, VisualAvailability, NOTIFY_HOVER_SOUND,
 };
 
 use crate::audio::sys_sfx::SysSfx;
@@ -4010,6 +4010,18 @@ impl SceneState {
 /// `tick` 由调用方给（底部栏用**主场景**的 `tick`：两张 `.rat` 是同一个
 /// 界面的两层，原版由同一个 `Update` 推进；用各自的 `rest_tick` 会让
 /// 悬停命中矩形与画出来的位置错开）。
+///
+/// # `.prm` 分支为什么必须在查 `ids` **之前**
+///
+/// `.prm` 没有贴图句柄（`ids[quad.texture] == None`），走的是
+/// [`SpriteDraw::solid`]。若先查 `ids` 再分流，`.prm` 会被 `else { continue }`
+/// 整条跳过 —— 表现是「全屏黑场/加法白光彻底消失」而不是「颜色不对」。
+///
+/// 颜色取 [`SceneQuad::argb`]（`AARRGGBB`）：A 来自该 tick 的 `.rat` 关键帧，
+/// RGB 来自同一个 `diffuse`（`docs/98` §3）。**不要再 `.with_alpha()`** ——
+/// `SpriteDraw::solid` 的 A 与 `alpha` 是相乘关系，叠一次就变成双重淡出。
+/// 混合位取 `SolidFill.additive`（`.prm` 文件头 `state & 0x2`），
+/// **不**看贴图表里的 `additive_textures`（那是 T32/TBM 判据，与 `.prm` 无关）。
 fn push_scene_sprites(
     out: &mut Vec<(u32, usize, SpriteDraw)>,
     scene: &LoadedScene,
@@ -4017,17 +4029,39 @@ fn push_scene_sprites(
     effect_tick: u32,
     loop_tick: u32,
 ) {
-    let plan = plan_frame_dual(&scene.rat, effect_tick, loop_tick, &scene.table);
+    let plan = plan_frame_dual_with_prm(
+        &scene.rat,
+        effect_tick,
+        loop_tick,
+        &scene.table,
+        &scene.prm,
+    );
     for quad in plan.visible_quads() {
-        let Some(Some(base_id)) = scene.ids.get(quad.texture) else {
-            continue;
-        };
         let tex_name = scene.object_texture_name(quad.source_object);
         let prio = tex_name
             .and_then(|n| scene.priority_of(n))
             .unwrap_or(scene.rat.priority);
-        let additive = tex_name.is_some_and(|n| scene.is_additive(n));
         let seq = out.len();
+        // ---- `.prm`：无贴图的实色四边形（颜色跟 `.rat` 关键帧走）----
+        if let Some(fill) = quad.solid {
+            let [_, r, g, b] = quad.argb().to_be_bytes();
+            out.push((
+                prio,
+                seq,
+                SpriteDraw::solid(
+                    quad.dest.x as f32,
+                    quad.dest.y as f32,
+                    (quad.dest.w as f32, quad.dest.h as f32),
+                    [r, g, b, quad.alpha],
+                )
+                .with_additive(fill.additive),
+            ));
+            continue;
+        }
+        let Some(Some(base_id)) = scene.ids.get(quad.texture) else {
+            continue;
+        };
+        let additive = tex_name.is_some_and(|n| scene.is_additive(n));
         let (id, w, h, dx, dy) = overlay_button_draw(scene, buttons, quad).unwrap_or_else(|| {
             if let Some(frame) = tex_name.and_then(|n| scene.current_tan_frame(n)) {
                 (frame.id, quad.dest.w, quad.dest.h, 0.0, 0.0)

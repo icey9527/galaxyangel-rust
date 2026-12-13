@@ -683,4 +683,75 @@ mod tests {
             .is_none());
         assert_eq!(state.pending(), None);
     }
+
+    /// `.prm` 遮罩在**最小模式底座**（[`RatStage`]）里也必须跟 `.rat` 关键帧走。
+    ///
+    /// # 为什么这条不能只在 `title` 里测
+    ///
+    /// `gameover` / `chaptertitle` / `menu` / `eyecatch` / `param` 五个模式画的全是
+    /// [`RatStage::sprites`]（`modes/minimal.rs`），它和 `title` 是**两份**独立的
+    /// `plan` 调用。只接 `title` 的话，这五个界面的全屏黑场仍然是常量色。
+    ///
+    /// 用真实 `pqscr00.rat`（MENU）+ 真实 `pqeff00.prm`：遮罩关键帧 A 是
+    /// `0 → 0x7F → 0x7F → 0x1F → 0`（`tools/probe_rat.py --name pqscr00.rat`）。
+    #[test]
+    fn prm_mask_follows_the_real_keyframes_in_the_minimal_stage() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            return;
+        };
+        // 每次重建舞台：`RatStage` 不实现 `Clone`，而 tick 只能往前走
+        let make_stage = || -> RatStage {
+            let raw = assets
+                .read_path("pqscr00.rat")
+                .expect("pqscr00.rat 必须在容器里");
+            let rat = fmt_rat::Rat::parse(&raw).expect("pqscr00.rat 必须能解析");
+            let names = rt_rat_scene::collect_textures(&rat);
+            let mut table = TextureTable::with_capacity(names.len());
+            for name in &names {
+                let header = assets
+                    .read_path(name)
+                    .ok()
+                    .and_then(|b| fmt_image::Header::parse(&b).ok());
+                match header {
+                    Some(h) => {
+                        table.insert(name, h.width, h.height);
+                    }
+                    // `.prm` 没有头部：几何由 `PrmTable` 给（`collect_prms` 从文件字节建）
+                    None => {
+                        table.insert(name, 0, 0);
+                    }
+                }
+            }
+            let (prm, _) = crate::modes::collect_prms(&assets, &names);
+            assert_eq!(prm.len(), 1, "pqscr00.rat 只有一张 `.prm`");
+            let mut stage = RatStage::for_test("pqscr00.rat", rat, table);
+            stage.set_prm_for_test(0, prm);
+            stage
+        };
+
+        // pqscr00 fps = 60 → 每帧 16 ms。
+        // 取两个**不同**的关键帧值（0x7F / 0x1F）：常量色的写法只可能过一个。
+        for (frames, expect) in [(6u32, 0x7Fu8), (18, 0x1Fu8)] {
+            let mut stage = make_stage();
+            stage.advance(frames * 16, false);
+            assert_eq!(stage.tick(), frames, "前提：tick 推进到第 {frames} 帧");
+            let sprites = stage.sprites();
+            let solids: Vec<_> = sprites.iter().filter(|s| s.solid.is_some()).collect();
+            assert_eq!(
+                solids.len(),
+                1,
+                "t={frames} 必须画出 `pqeff00.prm`（实际 {} 个纯色四边形，共 {} 个精灵）",
+                solids.len(),
+                sprites.len()
+            );
+            let mask = solids[0];
+            assert_eq!(
+                mask.solid,
+                Some([0, 0, 0, expect]),
+                "t={frames} 的遮罩色必须取该 tick 的关键帧（0x{expect:02X}000000），不是常量"
+            );
+            assert_eq!(mask.size, Some((640.0, 480.0)));
+            assert!(!mask.additive, "菜单遮罩不是加法混合");
+        }
+    }
 }

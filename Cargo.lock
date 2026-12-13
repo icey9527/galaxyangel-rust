@@ -340,6 +340,7 @@ dependencies = [
  "fmt-font",
  "fmt-hub",
  "fmt-image",
+ "fmt-prm",
  "fmt-rat",
  "fmt-save",
  "fmt-tan",

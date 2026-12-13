@@ -91,6 +91,28 @@ B 组 `+9744`（`TELOP_WIN` + 17 行）。两组**互斥**，判据 `adv+9676`�
 - 106/106 个 `.prm` 的 `.rat` state 都是 `0x3010` ⇒ 永远走关键帧色；
   `+0x0C` 的常量色（`0x7FFFFFFF`）在发行数据里**永不生效**
 - `poeff09.prm`（CONFIG）是 **obj0 的黑底板**，不是误画出来的遮罩
+- **`+0x08` 就是绘制优先级**（见 §3.1）—— 不是「辅助字段」，也不是对象下标
+
+### 3.1 `.prm` 的绘制顺序 = 文件头 `+0x08` 升序（2026-12-14 补，机器码）
+
+| 环节 | 机器码 | 事实 |
+|---|---|---|
+| 打开 | `CPRMObj::Open` `0x62091970` | `this->right |= *(v5+4)`（`+0x08` flags）；**`this->bottom = *(v5+8)`**（`+0x0C`）；`this` 是 `tagRECT*`，`right`=`+0x08`、`bottom`=`+0x0C` |
+| 容器 | 红黑树（节点 0x14 字节，键 = `CGObj*`） | 比较器 `sub_6208BC20`：先比 `+0x0C`，再比 `+0x2C`，最后比对象指针 |
+| 绘制 | `sub_6208DA00` | 从 `_Myhead->left` 起**按树中序**走，对每个对象调 vtable `+0x38`（`CGObj::Render` `0x6208DBA0`，无 depth test） |
+
+⇒ 原版**按优先级升序**绘制，`.prm` 的优先级来自**文件头 `+0x08`**
+（`fmt-prm` 里目前叫 `aux`，实为 CGObj 的 `+0x0C`）。
+
+实测值（直接读容器）：`pqeff00.prm`=`0xE000` < `pqbase.t32`=`0xE002` < `pqbtn00.t32`=`0xE100`；
+`pteff01.prm`=`0x8200`，而 `ptbase.tbm`=`0x8000`、`pteff03.t32`=`0x8108`、`ptbtn00.t32`=`0x8110`
+—— **TITLE 的加法白光优先级比按钮高**，所以它排在按钮之上。这不是我们的 bug：
+按上表机器码，原版也这样排；而且两者在时间轴上**从不共存**
+（白光 `t>=50` 已淡到 A=0，按钮 `t>=51` 才亮）。
+
+~~「按对象列表下标绘制（obj0 最底）」~~ 这条旧结论**已撤回**：它与
+`sub_6208BC20` / `sub_6208DA00` 的树序绘制矛盾；发行数据里它之所以看起来成立，
+是因为同一张 `.rat` 内各贴图头部的 `0x08` 恰好随下标单调递增。
 
 ## 4. 我方实现对照
 
@@ -98,8 +120,16 @@ B 组 `+9744`（`TELOP_WIN` + 17 行）。两组**互斥**，判据 `adv+9676`�
 |---|---|---|
 | 切场淡出 600ms → 换图 → 淡入 600ms，两段期脚本停住 | `SceneFadeOut/SceneFadeIn` + `SceneSwap` 独立状态机 | ✅ 已实现（未做真机画面验收） |
 | 窗口显隐 = 锁存位 `adv+9677` | `AdvScene::text_latched` | ✅ 已实现 |
-| `.prm` 产出全屏实色图元、颜色跟关键帧 | `crates/fmt-prm` + `PrmTable` + `SceneQuad::solid` | ✅ 基础设施完成；**接线到各界面未做** |
-| 按对象列表下标绘制（obj0 最底） | `title/state.rs` 仍按贴图头 `0x08` 当 priority 升序 | ⚠ 未改（接线时处理） |
+| `.prm` 产出全屏实色图元、颜色跟关键帧 | `crates/fmt-prm` + `PrmTable` + `SceneQuad::solid` → `SpriteDraw::solid` | ✅ **已接线**（`modes::collect_prms`；`title/state.rs` / `minimal.rs` / `adv/menu.rs` 三处绘制路径） |
+| 按优先级（`+0x08`）升序绘制 | `title/state.rs` 按「`.rat` 关键帧/贴图头 `0x08`」升序，`.prm` 的 `+0x08` 由 `modes::collect_prms` 录进 `priorities` | ✅ 与 §3.1 一致 |
+
+接线后的单测（`cargo test -p desktop --bin desktop`）：
+`prm_color_follows_the_real_rat_keyframes`（逐 tick 断言 `pqeff00.prm` 的
+`0x00→0x7F→0x7F→0x1F→0x00`）、`prm_enters_the_sprite_list_even_without_a_texture_handle`、
+`title_additive_prm_flash_keeps_its_additive_blend`、
+`prm_draw_order_follows_the_priority_field`、
+`menu_mask_is_submitted_as_a_keyframed_solid_quad`、
+`prm_mask_follows_the_real_keyframes_in_the_minimal_stage`。
 
 ## 5. 未验证 / 查不到
 
@@ -108,4 +138,10 @@ B 组 `+9744`（`TELOP_WIN` + 17 行）。两组**互斥**，判据 `adv+9676`�
 - `sub_429C40` 的淡出起点是否真的取「当前遮罩 alpha」：**未逆到**，我方按此实现并标注为约定。
 - `sub_424420` 内部除了 `0x424431` 之外的分支未逐条核对。
 - `sub_62095B70` 如何把 `.rat` 记录的 state OR 进子对象 `+0x08`：只到调用点，内部未核。
-- obj0 最底 / 按列表下标升序：`[推断]`（依据是只有这个顺序才能解释 CONFIG 面板可见），未截图验证。
+- `CGObj+0x2C`（比较器第二关键字）的语义**未核**：我方没有对应字段，同优先级时按
+  「提交顺序」而不是「对象指针大小」排 —— 这是**约定**，不是机器码结论。
+  发行数据里同优先级的情况极少，且指针大小通常随分配顺序增长，两者通常一致。
+- `CPRMObj::Open` 里 `+0x08 → CGObj+0x0C` 是**赋值**（`this->bottom = *(v5+8)`）而不是 OR
+  —— 所以 `.prm` 的优先级完全由文件决定，与 `.rat` 的 `priority` 无关（TITLE 是
+  `0x8200` vs `0x8202`，数值接近但不是同一个数）。
+- 未做真机截图验收（本任务禁止启动游戏进程），全部结论来自机器码 + 单测。

@@ -291,6 +291,17 @@ pub const ALLOWED: &[AllowEntry] = &[
         reason: "与 `{name}.wav` 同一处的幂等判断：名字已经带 `.wav` 就不再补一遍。",
     },
     AllowEntry {
+        literal: ".prm",
+        kind: Kind::Extension,
+        source: "格式约定：全屏实色图元（`CPRMObj`）的键以 `.prm` 结尾（`docs/98` §3）",
+        reason: "全仓**只有一处**：`modes::collect_prms` 用 `ends_with(\".prm\")`\
+                 把「该不该走 `fmt-prm` 解析器」分流出来（`title::load` /\
+                 `minimal` / `adv::menu` 三处都调它，不再各写一份）。\
+                 作用对象是 `.rat` 对象表给的运行期字符串，不是资源身份 ——\
+                 具体是哪一张（`pqeff00.prm` / `pteff01.prm` / `poeff09.prm` …）\
+                 仍然只由 `.rat` 的 `collect_textures` 决定。",
+    },
+    AllowEntry {
         literal: ".pak",
         kind: Kind::Extension,
         source: "格式约定：容器文件名是 `gadat{编号:03}.pak`",

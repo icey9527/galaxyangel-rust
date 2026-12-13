@@ -1229,6 +1229,7 @@ fn sprites_switch_to_the_focused_variant_and_fall_back_when_missing() {
         textures: Vec::new(),
         variant_ids: focus_only,
         priorities: BTreeMap::new(),
+        prm: rt_rat_scene::PrmTable::new(),
         origins: BTreeMap::new(),
         tan_anims: BTreeMap::new(),
         additive_textures: Default::default(),
@@ -1281,6 +1282,7 @@ fn sprites_switch_to_the_focused_variant_and_fall_back_when_missing() {
         textures: Vec::new(),
         variant_ids: both,
         priorities: BTreeMap::new(),
+        prm: rt_rat_scene::PrmTable::new(),
         origins: BTreeMap::new(),
         tan_anims: BTreeMap::new(),
         additive_textures: Default::default(),
@@ -1448,6 +1450,7 @@ fn real_title_scene_switches_to_focus_texture_on_hover() {
         textures: Vec::new(),
         variant_ids,
         priorities: BTreeMap::new(),
+        prm: rt_rat_scene::PrmTable::new(),
         origins: BTreeMap::new(),
         tan_anims: BTreeMap::new(),
         additive_textures: Default::default(),
@@ -1590,6 +1593,7 @@ fn synthetic_scene_with_buttons_state(button_state: u32) -> super::load::LoadedS
         textures: Vec::new(),
         variant_ids,
         priorities: BTreeMap::new(),
+        prm: rt_rat_scene::PrmTable::new(),
         origins: BTreeMap::new(),
         tan_anims: BTreeMap::new(),
         additive_textures: Default::default(),
@@ -1920,6 +1924,7 @@ fn synthetic_loaded_scene(name: &str, button_ids: &[i32]) -> super::load::Loaded
         textures: Vec::new(),
         variant_ids,
         priorities: BTreeMap::new(),
+        prm: rt_rat_scene::PrmTable::new(),
         origins: BTreeMap::new(),
         tan_anims: BTreeMap::new(),
         additive_textures: Default::default(),
@@ -3034,4 +3039,301 @@ fn go_title_dialog_cancel_has_non_empty_target() {
     state.push_history_for_test("pfscr00.rat");
     state.request_cancel();
     assert_ne!(state.pending_jump_for_test(), Some(""));
+}
+
+// ---------------------------------------------------------------------------
+// `.prm` 全屏实色图元的接线（`docs/98` §3）
+// ---------------------------------------------------------------------------
+//
+// 这四条测的是**接线**，不是格式解析（那是 `fmt-prm` 的 `real_data.rs`）。
+// 接线前 `.prm` 被解成「1×1 常量色贴图 + 文件里的 640×480」，于是：
+// * 黑场永远不渐变（常量色）；
+// * 一旦 `.prm` 不再产出贴图句柄，`push_scene_sprites` 的 `ids` 查表会把它
+//   整条 `continue` 掉（表现是「全屏特效彻底消失」）。
+//
+// 所以这里的断言全部落在「最终提交给渲染器的 `SpriteDraw`」上。
+
+/// `SpriteDraw::solid` 给纯色四边形填的哨兵句柄（见 `rt_gfx::SpriteDraw::solid`）。
+const SOLID_SENTINEL: u32 = u32::MAX;
+
+/// 不碰 GPU，用真实容器里的 `.rat` 拼一个 `LoadedScene`。
+///
+/// 与 [`super::load::load_scene_with_assets`] 的差别只有一处：**不上传贴图**
+/// （`ids` 用递增假句柄）。这正是让「`.prm` 进了精灵列表」可以被单测断言的关键 ——
+/// 断言的是提交出去的句柄，不是屏幕像素。
+///
+/// `.prm` 的槽位**故意给 `None`**：与真实加载器一致（它没有贴图），
+/// 这样「先查 `ids` 再分流」的错误写法会立刻让 `.prm` 精灵消失。
+fn real_scene(assets: &Assets, rat_name: &str) -> super::load::LoadedScene {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use rt_gfx::TextureId;
+
+    use crate::modes::collect_prms;
+
+    let raw = assets
+        .read_path(rat_name)
+        .unwrap_or_else(|e| panic!("读不到 {rat_name}：{e}"));
+    let rat = fmt_rat::Rat::parse(&raw).unwrap_or_else(|e| panic!("{rat_name} 解析失败：{e}"));
+    let names = rt_rat_scene::collect_textures(&rat);
+    let (prm, prm_priorities) = collect_prms(assets, &names);
+
+    let mut table = TextureTable::with_capacity(names.len());
+    let mut ids = Vec::with_capacity(names.len());
+    let mut priorities = BTreeMap::new();
+    let mut additive_textures = BTreeSet::new();
+    for (i, name) in names.iter().enumerate() {
+        let lower = name.to_ascii_lowercase();
+        let is_prm = lower.ends_with(".prm");
+        ids.push(if is_prm {
+            None
+        } else {
+            Some(TextureId(1000 + i as u32))
+        });
+        match assets
+            .read_path(name)
+            .ok()
+            .and_then(|b| fmt_image::Header::parse(&b).ok())
+        {
+            Some(header) if !is_prm => {
+                table.insert(name, header.width, header.height);
+                priorities.insert(lower.clone(), header.priority);
+                if header.is_additive() {
+                    additive_textures.insert(lower);
+                }
+            }
+            // `.prm` 没有头部：尺寸占位 0（几何由 `PrmTable` 给）
+            _ => {
+                table.insert(name, 0, 0);
+            }
+        }
+    }
+    priorities.extend(prm_priorities);
+
+    super::load::LoadedScene {
+        name: rat_name.to_owned(),
+        rat,
+        table,
+        ids,
+        textures: Vec::new(),
+        variant_ids: BTreeMap::new(),
+        priorities,
+        prm,
+        origins: BTreeMap::new(),
+        tan_anims: BTreeMap::new(),
+        additive_textures,
+    }
+}
+
+/// 真实资源可用时给一个 [`Assets`]（不可用就跳过整条测试）。
+fn real_assets() -> Option<Assets> {
+    if !assets_available() {
+        return None;
+    }
+    Assets::open_default().ok()
+}
+
+/// 这一帧提交出去的**纯色**四边形（`.prm`）。
+fn solid_sprites(sprites: &[rt_gfx::SpriteDraw]) -> Vec<&rt_gfx::SpriteDraw> {
+    sprites.iter().filter(|s| s.solid.is_some()).collect()
+}
+
+/// ★ **核心回归靶子**：`.prm` 的颜色必须逐 tick 跟着 `.rat` 关键帧走。
+///
+/// 用真实 `pqscr00.rat`（MENU）的 obj0 `pqeff00.prm`：它的 5 个关键帧是
+/// `t=0 → 0x00`、`t=6 → 0x7F`、`t=13 → 0x7F`、`t=18 → 0x1F`、`t=22 → 0x00`
+/// （`diffuse` 的 A 通道，`tools/probe_rat.py --name pqscr00.rat` 实测）。
+///
+/// # 变异验证
+///
+/// 把颜色改回「加载期固定的常量色」（接线前那张 1×1 贴图的做法），
+/// 这条会红：常量色只可能在**一个** tick 上碰巧等于期望值。
+#[test]
+fn prm_color_follows_the_real_rat_keyframes() {
+    let Some(assets) = real_assets() else { return };
+
+    // tick → 期望的颜色（None = 这一帧不该提交）。RGB 恒为黑：这层遮罩是纯黑压暗
+    for (tick, expect) in [
+        (0u32, None),
+        (6, Some([0u8, 0, 0, 0x7F])),
+        (13, Some([0, 0, 0, 0x7F])),
+        (18, Some([0, 0, 0, 0x1F])),
+        (22, None),
+    ] {
+        let scene = real_scene(&assets, "pqscr00.rat");
+        let sprites = super::state::SceneState::new(scene, Some(tick), false).sprites();
+        let solids = solid_sprites(&sprites);
+        match expect {
+            None => assert!(
+                solids.is_empty(),
+                "t={tick}：`pqeff00.prm` 的关键帧 A 是 0，不该提交任何纯色四边形（实际 {}）",
+                solids.len()
+            ),
+            Some(rgba) => {
+                assert_eq!(solids.len(), 1, "t={tick}：场景里只有一张 `.prm`");
+                let s = solids[0];
+                assert_eq!(
+                    s.solid,
+                    Some(rgba),
+                    "t={tick}：颜色必须取该 tick 的关键帧 `diffuse`，不是常量"
+                );
+                // `SpriteDraw::solid` 的 A 与 `alpha` 是**相乘**关系：
+                // 颜色里已经带 A，就不能再 `.with_alpha()` 一遍（会二次淡出）
+                assert_eq!(s.alpha, 255, "t={tick}：纯色四边形不得再乘一层 alpha");
+                assert_eq!(
+                    (s.x, s.y, s.size),
+                    (0.0, 0.0, Some((640.0, 480.0))),
+                    "t={tick}：几何来自 `pqeff00.prm` 的顶点（写死的 640×480）"
+                );
+                assert!(
+                    !s.additive,
+                    "t={tick}：菜单遮罩不是加法混合（state & 2 == 0）"
+                );
+            }
+        }
+    }
+}
+
+/// `.prm` 必须**真的进精灵列表** —— 哪怕它的贴图槽位是 `None`。
+///
+/// 接线前的陷阱写法是先 `let Some(Some(id)) = scene.ids.get(quad.texture)` 再分流；
+/// `.prm` 没有句柄，于是被 `continue` 静默丢掉（画面：全屏特效消失）。
+/// 这条把「槽位是 None 但精灵必须存在」钉住。
+#[test]
+fn prm_enters_the_sprite_list_even_without_a_texture_handle() {
+    let Some(assets) = real_assets() else { return };
+    let scene = real_scene(&assets, "pqscr00.rat");
+
+    // 前提：`.prm` 的贴图槽位确实是 `None`（否则这条测试测不到那个陷阱）
+    let prm_slot = scene
+        .table
+        .get("pqeff00.prm")
+        .expect("表里必须有这张 .prm 的名字槽位");
+    assert_eq!(
+        scene.ids.get(prm_slot).copied().flatten(),
+        None,
+        "`.prm` 不该有贴图句柄"
+    );
+    assert!(
+        scene.prm.get("pqeff00.prm").is_some(),
+        "前提：`PrmTable` 里有它"
+    );
+
+    let sprites = super::state::SceneState::new(real_scene(&assets, "pqscr00.rat"), Some(13), false)
+        .sprites();
+    let solids = solid_sprites(&sprites);
+    assert_eq!(
+        solids.len(),
+        1,
+        "`pqeff00.prm` 在 t=13 必须被画出来（实际 {} 个纯色四边形，总共 {} 个精灵）",
+        solids.len(),
+        sprites.len()
+    );
+    assert_eq!(
+        solids[0].texture.0, SOLID_SENTINEL,
+        "纯色四边形不采样贴图，句柄是哨兵值"
+    );
+    // 同一帧里按钮等贴图精灵仍然照常提交（分流不能把整条路径吞掉）
+    assert!(
+        sprites.iter().any(|s| s.solid.is_none()),
+        "t=13 的按钮必须还在列表里"
+    );
+}
+
+/// 加法混合位（`.prm` 文件头 `state & 0x2`）必须一路传到 `SpriteDraw.additive`。
+///
+/// 用真实 `ptscr00.rat`（TITLE）的 obj2 `pteff01.prm`：`state = 0x0100_0002`，
+/// 是全仓**唯一**带加法位的 `.prm`（`fmt-prm/tests/real_data.rs` 已钉格式层）。
+///
+/// 漏这一位的症状是「加法白光画成黑块」—— `docs/98` §3 与
+/// `Iks2DGrp.c:11826-11829` 的 `DESTBLEND = state&2 ? ONE : INVSRCALPHA`。
+#[test]
+fn title_additive_prm_flash_keeps_its_additive_blend() {
+    let Some(assets) = real_assets() else { return };
+
+    // t=10 时关键帧 A = 0xFF（`pteff01.prm`：0→FF、10→FF、25→A0、50→00）
+    let sprites =
+        super::state::SceneState::new(real_scene(&assets, "ptscr00.rat"), Some(10), false).sprites();
+    let solids = solid_sprites(&sprites);
+    assert_eq!(solids.len(), 1, "TITLE 场景只有一张 `.prm`（obj2）");
+    let flash = solids[0];
+    assert_eq!(
+        flash.solid,
+        Some([0xFF, 0xFF, 0xFF, 0xFF]),
+        "t=10 是白光全亮（关键帧 `diffuse` = 0xFFFFFFFF）"
+    );
+    assert!(
+        flash.additive,
+        "`pteff01.prm` 的 state & 0x2 必须传到 SpriteDraw，否则白光会画成黑块"
+    );
+
+    // 同一张 `.prm` 在 t=60 已经淡到 A=0：这是「颜色跟 tick 走」的另一个方向
+    let late =
+        super::state::SceneState::new(real_scene(&assets, "ptscr00.rat"), Some(60), false).sprites();
+    assert!(
+        solid_sprites(&late).is_empty(),
+        "t=60 时白光已经淡到全透明，不该再提交"
+    );
+    // 按钮这时候才亮起来 —— 说明 `.prm` 与按钮各自的时间轴都接对了
+    assert!(
+        late.iter().any(|s| s.texture.0 != SOLID_SENTINEL),
+        "t=60 按钮必须可见"
+    );
+}
+
+/// 绘制顺序 = **优先级升序**，不是「对象数组下标顺序」。
+///
+/// # 为什么是优先级（机器码依据）
+///
+/// * `CPRMObj::Open`（`Iks2DGrp.dll 0x62091970`）把 `.prm` 文件头 `+0x08`
+///   **赋给** `CGObj+0x0C`（`this->bottom = *(v5 + 8)`，`this` 是 `tagRECT*`）。
+/// * `CGMan` 的对象容器是红黑树，比较器 `sub_6208BC20` 依次比
+///   `+0x0C`、`+0x2C`、对象指针。
+/// * 渲染循环 `sub_6208DA00` 从 `_Myhead->left` 起沿树中序遍历，
+///   对每个对象调 vtable `+0x38`（`CGObj::Render 0x6208DBA0`，无 depth test）。
+///
+/// ⇒ `.prm` 的绘制优先级来自**文件头 `+0x08`**（`fmt_prm` 里叫 `aux`），
+/// 所以 `LoadedScene::priorities` 必须把它录进去。漏了它会退回
+/// `rat.priority`（TITLE 是 `0x8202`）—— 数值接近但**不是同一个数**，
+/// 所以下面既钉数值、也钉「改这个数，顺序就变」。
+///
+/// # 为什么不按对象下标
+///
+/// 同一张 `.rat` 内，各对象贴图头部的 `0x08` 恰好随下标单调递增，
+/// 于是「按下标」与「按优先级」在绝大多数真实数据上结果相同；
+/// 但 `pteff01.prm`（`0x8200`）比按钮 `ptbtn00.t32`（`0x8110`）大，
+/// 两者会给出相反的顺序。原版取优先级（见上），这里也取优先级。
+#[test]
+fn prm_draw_order_follows_the_priority_field() {
+    let Some(assets) = real_assets() else { return };
+    let mut scene = real_scene(&assets, "ptscr00.rat");
+    assert_eq!(
+        scene.priority_of("pteff01.prm"),
+        Some(0x8200),
+        "`.prm` 的优先级必须来自文件头 +0x08，而不是 rat.priority（0x8202）"
+    );
+
+    // t=10：`ptbase`(0x8000) → `pteff03`(0x8108) → `pteff01.prm`(0x8200)
+    let ids_at = |scene: super::load::LoadedScene| -> Vec<u32> {
+        super::state::SceneState::new(scene, Some(10), false)
+            .sprites()
+            .iter()
+            .map(|s| s.texture.0)
+            .collect()
+    };
+    let before = ids_at(real_scene(&assets, "ptscr00.rat"));
+    assert_eq!(
+        before.last().copied(),
+        Some(SOLID_SENTINEL),
+        "优先级 0x8200 最高 → 白光排最后（最上层），实际顺序 {before:?}"
+    );
+
+    // 把 `.prm` 的优先级压到最低：它必须换到最前面（最后画 → 最上层）
+    scene.priorities.insert("pteff01.prm".to_owned(), 1);
+    let after = ids_at(scene);
+    assert_eq!(
+        after.first().copied(),
+        Some(SOLID_SENTINEL),
+        "顺序必须由优先级决定，实际 {after:?}"
+    );
 }

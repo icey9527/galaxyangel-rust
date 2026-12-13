@@ -143,8 +143,8 @@
 
 use rt_gfx::{InputEvent, Renderer, SpriteDraw};
 use rt_rat_scene::{
-    click_sound_index, collect_textures, plan_frame, FocusChange, RatButtonManager, TextureTable,
-    VisualAvailability, NOTIFY_HOVER_SOUND,
+    click_sound_index, collect_textures, plan_frame, plan_frame_with_prm, FocusChange, PrmTable,
+    RatButtonManager, TextureTable, VisualAvailability, NOTIFY_HOVER_SOUND,
 };
 
 use crate::assets_source::Assets;
@@ -268,9 +268,6 @@ pub(super) enum MenuEvent {
 /// `Iks2DGrp!0x62094AAA` 单次 `Update` 最多步进 3 帧（`cmp edi, 3`）。
 const MAX_STEPS_PER_TICK: u32 = 3;
 
-/// `pqeff00.prm` 4 顶点全屏纯黑遮罩（`docs/95` §1.3）。
-const MENU_MASK_PRM: &str = "pqeff00.prm";
-
 /// 菜单动画阶段（`docs/95` §1.3：`SetEffect(1)` 入场 → 停驻 → `SetEffect(2)` 退场）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuPhase {
@@ -292,6 +289,17 @@ struct MenuScene {
     ids: Vec<Option<rt_gfx::TextureId>>,
     /// 与 [`ids`] 同下标：是否启用加法混合（`Header::is_additive`）
     additive: Vec<bool>,
+    /// `.prm` 全屏实色图元表（几何 + 混合位；颜色每帧取 `.rat` 关键帧）。
+    ///
+    /// `pqeff00.prm` 就是靠它压暗背景的：`plan_frame_with_prm` 每帧给出
+    /// 一个 640×480 的实色四边形，颜色 = `pqscr00.rat` obj0 当帧的 `diffuse`
+    /// （`AARRGGBB`）。
+    ///
+    /// 以前这里是 [`load_prm_mask`] 那条特例：按名字硬编码 640×480、上传一张
+    /// 1×1 **纯黑**贴图。`alpha` 一直是关键帧给的（所以 0→0x7F→0 看起来是对的），
+    /// 但颜色本身与 `.rat` 脱钩，而且「哪张 `.prm` 是遮罩」这件事被写死成了一个名字。
+    /// 现在它与别的对象走**同一条**判据：`.rat` 引用谁就画谁。
+    prm: PrmTable,
     /// 按钮四态变体贴图（`%sf` / `%sl` / `%sb`）。
     ///
     /// 键：`(base 贴图名小写, 变体后缀)`——与 `title::load::LoadedScene::variant_ids`
@@ -379,10 +387,30 @@ impl MenuScene {
     /// 再取对应的 `%sf` / `%sl` / `%sb` 变体（[`Self::button_draw`]）。
     /// 变体在容器里不存在时**回退常态** —— 这不是「兜底代码」，而是原版行为：
     /// `OpenGObj` 找不到就把该态降级（`docs/97` §1.2 的三次 `test eax, eax / je`）。
+    ///
+    /// # `.prm` 遮罩（`pqeff00.prm`）
+    ///
+    /// 它没有贴图句柄，必须在查 `ids` 之前分流出 [`SpriteDraw::solid`]：
+    /// 颜色 = 该 tick 关键帧的 `AARRGGBB`（[`rt_rat_scene::SceneQuad::argb`]），
+    /// 混合位取 `SolidFill.additive`。菜单遮罩**不是**加法混合（它要压暗背景），
+    /// 那一位直接来自 `pqeff00.prm` 的 `state & 0x2`（= 0），不经过任何猜测。
     fn sprites(&self) -> Vec<SpriteDraw> {
-        let plan = plan_frame(&self.rat, self.tick, &self.table);
+        let plan = plan_frame_with_prm(&self.rat, self.tick, &self.table, &self.prm);
         let mut out = Vec::with_capacity(plan.quads.len());
         for quad in plan.visible_quads() {
+            if let Some(fill) = quad.solid {
+                let [_, r, g, b] = quad.argb().to_be_bytes();
+                out.push(
+                    SpriteDraw::solid(
+                        quad.dest.x as f32,
+                        quad.dest.y as f32,
+                        (quad.dest.w as f32, quad.dest.h as f32),
+                        [r, g, b, quad.alpha],
+                    )
+                    .with_additive(fill.additive),
+                );
+                continue;
+            }
             let Some(Some(base_id)) = self.ids.get(quad.texture) else {
                 continue;
             };
@@ -1089,15 +1117,10 @@ fn load_menu(
     let mut table = TextureTable::with_capacity(names.len());
     let mut ids = Vec::with_capacity(names.len());
     let mut additive = Vec::with_capacity(names.len());
+    // `.prm` 先建表：几何/混合位来自文件，颜色每帧由 `.rat` 关键帧驱动
+    // （名字后缀只认一处：`crate::modes::collect_prms`）
+    let (prm, _) = crate::modes::collect_prms(assets, &names);
     for name in &names {
-        if name.eq_ignore_ascii_case(MENU_MASK_PRM) {
-            if let Some((w, h, id)) = load_prm_mask(assets, renderer, name) {
-                table.insert(name, w, h);
-                ids.push(Some(id));
-                additive.push(false);
-                continue;
-            }
-        }
         match load_texture(assets, renderer, name) {
             Ok(Some((w, h, id, add))) => {
                 table.insert(name, w, h);
@@ -1226,30 +1249,11 @@ fn load_menu(
         table,
         ids,
         additive,
+        prm,
         variant_ids,
         button_mgr,
     };
     Ok((scene, buttons))
-}
-
-/// 解析 `pqeff00.prm`（`CPRMObj` `"PRM "` 640×480 全屏黑色遮罩，见 `docs/95` §1.3）
-/// 并上传 1×1 纯黑纹理交由 `plan_frame` 插值驱动 alpha。
-fn load_prm_mask(
-    assets: &Assets,
-    renderer: &mut Renderer,
-    name: &str,
-) -> Option<(u32, u32, rt_gfx::TextureId)> {
-    let bytes = assets.read_path(name).ok()?;
-    if !bytes.starts_with(b"PRM ") {
-        return None;
-    }
-    let black = fmt_image::Surface {
-        width: 1,
-        height: 1,
-        pixels: vec![0, 0, 0, 255],
-    };
-    let id = renderer.upload(&black);
-    Some((rt_gfx::SCREEN_WIDTH, rt_gfx::SCREEN_HEIGHT, id))
 }
 
 /// 按名字取一张贴图、解码、上传。`Ok(None)` = 本来就不是贴图（不是错误）。
@@ -1500,8 +1504,8 @@ mod tests {
                 },
             );
         }
-        let additive = vec![false; ids.len()];
-        MenuScene {
+       let additive = vec![false; ids.len()];
+       MenuScene {
             exit_end: rat.end_tick().max(rest),
             enter_end: rest,
             phase: MenuPhase::Ready,
@@ -1509,6 +1513,9 @@ mod tests {
             table,
             ids,
             additive,
+            // `.prm` 表用**真实字节**建：遮罩的几何/混合位就在 `pqeff00.prm` 里，
+            // 颜色每帧由 `pqscr00.rat` obj0 的关键帧决定（不需要 GPU）
+            prm: crate::modes::collect_prms(assets, &names).0,
             variant_ids,
             ms_per_frame: 16,
             tick: rest,
@@ -1756,12 +1763,16 @@ mod tests {
         scene.enter_end = u32::from(scene.rat.fade_in);
         scene.exit_end = scene.rat.end_tick();
         scene.phase = MenuPhase::Entering;
-        // 给 pqeff00.prm 填入 640x480 模拟 load_prm_mask 后的几何表
-        scene.table.insert(MENU_MASK_PRM, 640, 480);
 
-        // t=0 时遮罩 alpha=0（全透明），按钮 stretch=(150,0) 不可见
-        let plan0 = plan_frame(&scene.rat, scene.tick, &scene.table);
+        // t=0 时遮罩 alpha=0（全透明），按钮 stretch=(150,0) 不可见。
+        // 几何来自 `pqeff00.prm` 的顶点（所以必须走 `plan_frame_with_prm`）
+        let plan0 = plan_frame_with_prm(&scene.rat, scene.tick, &scene.table, &scene.prm);
         assert_eq!(plan0.quads[0].alpha, 0);
+        assert_eq!(
+            plan0.quads[0].solid,
+            Some(rt_rat_scene::SolidFill { additive: false }),
+            "pqeff00.prm 不是加法混合（state & 2 == 0）"
+        );
 
         // 推进入场动画到 t=11（每步上限 3 帧 → 需要多帧）
         for _ in 0..10 {
@@ -1771,7 +1782,7 @@ mod tests {
         assert_eq!(scene.phase, MenuPhase::Ready);
 
         // t=11 时 pqeff00.prm 遮罩 640x480 alpha=127，按钮 100% 展开
-        let plan11 = plan_frame(&scene.rat, scene.tick, &scene.table);
+        let plan11 = plan_frame_with_prm(&scene.rat, scene.tick, &scene.table, &scene.prm);
         assert_eq!(
             plan11.quads[0].dest,
             rt_rat_scene::Rect::new(0, 0, 640, 480)
@@ -1799,8 +1810,75 @@ mod tests {
         }
         assert!(closed, "退场到 fade_out=23 时必须通知关闭菜单");
         assert_eq!(scene.tick, 23);
-        let plan23 = plan_frame(&scene.rat, scene.tick, &scene.table);
+        let plan23 = plan_frame_with_prm(&scene.rat, scene.tick, &scene.table, &scene.prm);
         assert_eq!(plan23.quads[0].alpha, 0, "退场结束遮罩应淡回 0");
+    }
+
+    /// MENU 的 `pqeff00.prm` 遮罩必须作为**纯色四边形**提交，颜色逐 tick 跟关键帧走。
+    ///
+    /// # 这条与前一条的区别
+    ///
+    /// 前一条断言的是 `plan`（`SceneQuad`）里的 alpha；这一条断言的是
+    /// **最终交给渲染器的 `SpriteDraw`** —— 也就是「颜色真的走到了顶点色」。
+    /// 接线前这里是一张 1×1 纯黑贴图：`SpriteDraw.texture` 有个真句柄、`solid` 是
+    /// `None`，黑场的浓度只能靠 `alpha` 变，而颜色永远是纯黑 —— 谁也没接上
+    /// 「关键帧 `diffuse` 的 RGB」这条路。
+    ///
+    /// 关键帧（`tools/probe_rat.py --name pqscr00.rat` obj0）：
+    /// `t=0 → 0x00`、`t=6 → 0x7F`、`t=13 → 0x7F`、`t=18 → 0x1F`、`t=22 → 0x00`。
+    #[test]
+    fn menu_mask_is_submitted_as_a_keyframed_solid_quad() {
+        let Some(assets) = real_assets() else { return };
+        let mut scene = scene_without_gpu(&assets, 10);
+        scene.enter_end = u32::from(scene.rat.fade_in);
+        scene.exit_end = scene.rat.end_tick();
+
+        for (tick, expect) in [
+            (0u32, None),
+            (6, Some([0u8, 0, 0, 0x7F])),
+            (13, Some([0, 0, 0, 0x7F])),
+            (18, Some([0, 0, 0, 0x1F])),
+            (22, None),
+        ] {
+            scene.tick = tick;
+            let sprites = scene.sprites();
+            let solids: Vec<_> = sprites.iter().filter(|s| s.solid.is_some()).collect();
+            match expect {
+                None => assert!(
+                    solids.is_empty(),
+                    "t={tick}：遮罩 A=0，不该提交纯色四边形（实际 {}）",
+                    solids.len()
+                ),
+                Some(rgba) => {
+                    assert_eq!(solids.len(), 1, "t={tick}：菜单只有一张 `.prm`");
+                    let mask = solids[0];
+                    assert_eq!(
+                        mask.solid,
+                        Some(rgba),
+                        "t={tick}：遮罩色必须来自 `pqscr00.rat` obj0 的关键帧"
+                    );
+                    assert_eq!(mask.alpha, 255, "t={tick}：颜色已带 A，不得再乘 alpha");
+                    assert_eq!(
+                        (mask.x, mask.y, mask.size),
+                        (0.0, 0.0, Some((640.0, 480.0))),
+                        "t={tick}：几何来自 `pqeff00.prm` 的顶点"
+                    );
+                    assert_eq!(
+                        mask.texture.0,
+                        u32::MAX,
+                        "t={tick}：纯色四边形不采样贴图（哨兵句柄）"
+                    );
+                }
+            }
+            // `scene_without_gpu` 的贴图句柄全是 `None`（它只为命中测试造几何），
+            // 所以这里唯一该出现的精灵就是遮罩本身 —— 它**必须**活过 `ids` 检查，
+            // 这正是「先查句柄再分流」那个错误写法的对照。
+            assert_eq!(
+                sprites.len(),
+                solids.len(),
+                "t={tick}：句柄全为 None 时只该剩下纯色四边形"
+            );
+        }
     }
 
     #[test]
@@ -1852,6 +1930,7 @@ mod tests {
             table,
             ids: vec![None],
             additive: vec![false],
+            prm: PrmTable::new(),
             variant_ids: std::collections::BTreeMap::new(),
             button_mgr,
         };

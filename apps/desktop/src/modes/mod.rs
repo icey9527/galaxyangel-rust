@@ -129,6 +129,55 @@ pub(crate) fn report_load_error(e: &LoadError, name: &str) {
     }
 }
 
+/// 从一批名字里认出 `.prm`，建出「图元表 + 名字 → 绘制优先级」。
+///
+/// # 为什么放在这里
+///
+/// 标题（[`title::load`]）、最小模式底座（[`minimal`]）、ADV 菜单（`adv::menu`）
+/// 三处都要建同一张表。按本模块的约定，「跨两个以上模式共用的东西」放这里，
+/// **不重复实现三份**；`.prm` 这个后缀因此全仓只写一次。
+///
+/// # 为什么优先级也要一起返回
+///
+/// 原版 `CPRMObj::Open`（`Iks2DGrp.dll 0x62091970`）把 `.prm` 文件头 `+0x08`
+/// **赋给** CGObj 的 `+0x0C`（`this->bottom = *(v5 + 8)`，`this` 是 `tagRECT*`），
+/// 而 `CGMan` 的对象容器是红黑树、比较器 `sub_6208BC20` 先比 `+0x0C`
+/// 再比 `+0x2C` 最后比对象指针，渲染循环 `sub_6208DA00` 按树中序遍历。
+///
+/// ⇒ **绘制顺序是优先级升序**，`.prm` 的优先级就在文件头里。所以它必须被
+/// 录进「名字 → 优先级」这张表，与 T32/TBM 头部 `+0x08` 走同一条路；
+/// 漏掉它就退回 `.rat` 自己的 `priority`（数值接近但不是同一个数，
+/// 顺序在边界情况下会错）。
+///
+/// 返回的条目顺序与 `names` 无关（`BTreeMap`）；**名字查不到 / 解不开的 `.prm`
+/// 不进表**，那种图元画不出来，`plan` 里会退化成不可见占位 —— 不猜几何。
+pub(crate) fn collect_prms(
+    assets: &crate::assets_source::Assets,
+    names: &[String],
+) -> (
+    rt_rat_scene::PrmTable,
+    std::collections::BTreeMap<String, u32>,
+) {
+    let mut table = rt_rat_scene::PrmTable::new();
+    let mut priorities = std::collections::BTreeMap::new();
+    for name in names {
+        if !name.to_ascii_lowercase().ends_with(".prm") {
+            continue;
+        }
+        let Ok(bytes) = assets.read_path(name) else {
+            continue;
+        };
+        let Ok(prm) = fmt_prm::parse(&bytes) else {
+            continue;
+        };
+        // `insert` 返回 `false` = 画不出来（非三角带 / 退化几何），那就不进表
+        if table.insert(name, &prm) {
+            priorities.insert(name.to_ascii_lowercase(), prm.aux);
+        }
+    }
+    (table, priorities)
+}
+
 /// 读取诊断截图目录 `GA_SHOT_DIR`。未设或空白则返回 `None`（玩家路径零开销）。
 ///
 /// # 开关的读取点在别处

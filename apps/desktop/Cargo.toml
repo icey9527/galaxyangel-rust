@@ -71,6 +71,9 @@ fmt-font.workspace = true
 # `--title` / `--scene` 用到；其余模式不动这条路。
 fmt-rat.workspace = true
 rt-rat-scene.workspace = true
+# `.prm` 全屏实色图元（`CPRMObj`）：解析在 `fmt-prm`，**接线**在这一层
+# （`PrmTable` → `SceneQuad::solid` → `SpriteDraw::solid`）。见 `docs/98` §3。
+fmt-prm.workspace = true
 # 音频格式层：RIFF 解析 + IMA ADPCM 流式解码。
 # **只在这里被引用**（`src/audio/`），且只用 `BlockReader` 流式接口，
 # 不用 `decode_all_mono`（那个整块解，违背流式铁律）。

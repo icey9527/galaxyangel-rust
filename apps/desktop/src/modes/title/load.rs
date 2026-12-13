@@ -21,12 +21,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rt_gfx::{Renderer, TextureId};
-use rt_rat_scene::{collect_textures, variant_name, TextureTable};
+use rt_rat_scene::{collect_textures, variant_name, PrmTable, TextureTable};
 
 use crate::assets_source::Assets;
+use crate::modes::collect_prms;
 
-/// 不是贴图的扩展名（目前为空：`.prm` 已由 [`decode_prm`] 原生解析，
-/// `.tan` 由 [`decode_one_for_rat`] 解码首帧）。
+/// 不是贴图的扩展名（目前为空：`.prm` 不是贴图但由 [`collect_prms`] 单独解析，
+/// `.tan` 由 [`load_tan_anim`] 解码全部帧）。
 pub(super) const NON_TEXTURE_EXTENSIONS: [&str; 0] = [];
 
 /// 按钮四态变体要额外尝试的后缀（顺序 = `docs/97` §1.1 的 `Focus` / `Locked` / `Blocked`）。
@@ -73,6 +74,32 @@ pub(super) struct LoadedScene {
     pub(super) variant_ids: BTreeMap<(String, char), (TextureId, u32, u32)>,
     /// 各贴图头部的绘制优先级（`0x08` u32 LE，小写名为键；`CGMan` 按升序绘制）。
     pub(super) priorities: BTreeMap<String, u32>,
+    /// `.prm` 全屏实色图元表（名字 → 顶点包围盒 + 混合位）。
+    ///
+    /// # 它为什么不是 `ids` 里的一个句柄
+    ///
+    /// `.prm` **没有像素数据**（原版 `CPRMObj`：一组顶点 + 每个 tick 由 `.rat`
+    /// 关键帧灌进来的顶点色，见 `docs/98` §3）。所以它不能上传成贴图。
+    ///
+    /// 接线前这里用「1×1 纯色 Surface」冒充，**能画**，但有四处不对：
+    ///
+    /// 1. RGB 在加载期被固定成该对象**首帧**的 `diffuse`。发行数据的 38393 对相邻
+    ///    关键帧 RGB 从未变化（`SceneQuad::tint` 的注释），所以这一条碰巧看不出来 ——
+    ///    但它是「颜色不跟 tick 走」的结构性错误，一旦有 RGB 变化的数据就会错；
+    /// 2. 每张 `.prm` 多上传一张 1×1 贴图（106 个 `.prm` 就是 106 张废贴图）；
+    /// 3. 混合位靠 `is_additive_texture` 读「贴图头 `+0x04`」得来，而 `.prm` 的
+    ///    `+0x04` 是 `state` —— 数值上与 `state & 0x2` 同源，属于**巧合**能对上，
+    ///    不是同一条判据；
+    /// 4. `adv/menu.rs` 另外写了一条「按名字特判 + 硬编码 640×480」的路径。
+    ///
+    /// 现在颜色只有一处真相：该 tick 关键帧的 `AARRGGBB`。
+    ///
+    /// 本表只存**不随 tick 变**的东西（局部几何 + 混合位）；颜色每帧从
+    /// `.rat` 关键帧拿（[`rt_rat_scene::SceneQuad::argb`]）。
+    ///
+    /// 加载期由 [`collect_prms`] 填，绘制期交给
+    /// [`rt_rat_scene::plan_frame_dual_with_prm`]。
+    pub(super) prm: PrmTable,
     /// 各贴图头部的位置偏移（`0x0C, 0x10` i32 LE，小写名为键；用于 `%sf`/`%sl`/`%sb` 变体相对常态图的像素偏移）。
     pub(super) origins: BTreeMap<String, (i32, i32)>,
     /// 多帧 `.tan` 动画表（key = 小写资源名，如 `pxbtn01b.tan`）。
@@ -185,53 +212,6 @@ impl std::fmt::Display for SceneError {
 
 impl std::error::Error for SceneError {}
 
-/// 从 `.rat` 中查找同名对象的首帧 RGB（`diffuse & 0x00FFFFFF`），找不到或无关键帧时默认黑色。
-fn prm_rgb_from_rat(rat: Option<&fmt_rat::Rat>, name: &str) -> (u8, u8, u8) {
-    let Some(rat) = rat else {
-        return (0, 0, 0);
-    };
-    let diffuse = rat
-        .objects()
-        .iter()
-        .find(|o| o.name.eq_ignore_ascii_case(name))
-        .and_then(|o| o.keys.first())
-        .map(|k| k.diffuse)
-        .unwrap_or(0);
-    let r = ((diffuse >> 16) & 0xFF) as u8;
-    let g = ((diffuse >> 8) & 0xFF) as u8;
-    let b = (diffuse & 0xFF) as u8;
-    (r, g, b)
-}
-
-/// 解码 `.prm`（`CGPrmObj`，72 字节；对应 `Iks2DGrp.dll` `0x62091970`）。
-///
-/// 返回 `(width, height, priority, surface)`：其中 `(width, height)` 取自 `0x18..0x28`
-/// 的矩形 `(x1 - x0, y1 - y0)`，而 `surface` 是 1×1 的纯色纹理（由 `.rat` 首帧 RGB 决定）。
-pub(super) fn decode_prm(
-    bytes: &[u8],
-    rgb: (u8, u8, u8),
-) -> Result<(u32, u32, u32, fmt_image::Surface), String> {
-    if bytes.len() < 0x28 {
-        return Err(format!(".prm 长度不足（{} < 40）", bytes.len()));
-    }
-    if &bytes[0..4] != b"PRM " {
-        return Err(".prm 魔数不是 PRM ".to_owned());
-    }
-    let priority = u32::from_le_bytes([bytes[0x08], bytes[0x09], bytes[0x0A], bytes[0x0B]]);
-    let x0 = i32::from_le_bytes([bytes[0x18], bytes[0x19], bytes[0x1A], bytes[0x1B]]);
-    let y0 = i32::from_le_bytes([bytes[0x1C], bytes[0x1D], bytes[0x1E], bytes[0x1F]]);
-    let x1 = i32::from_le_bytes([bytes[0x20], bytes[0x21], bytes[0x22], bytes[0x23]]);
-    let y1 = i32::from_le_bytes([bytes[0x24], bytes[0x25], bytes[0x26], bytes[0x27]]);
-    let width = x1.saturating_sub(x0).max(1) as u32;
-    let height = y1.saturating_sub(y0).max(1) as u32;
-    let surface = fmt_image::Surface {
-        width: 1,
-        height: 1,
-        pixels: vec![rgb.0, rgb.1, rgb.2, 255],
-    };
-    Ok((width, height, priority, surface))
-}
-
 /// 按名字取一张贴图的尺寸与像素，填进表并上传。
 ///
 /// 返回 `Ok(None)` = **本来就不是贴图**（`.tan` 非动画帧等），不是错误；
@@ -270,17 +250,18 @@ fn load_tan_anim(assets: &Assets, renderer: &mut Renderer, name: &str) -> Option
     TanAnim::new(frames, tan.steps)
 }
 
+/// 读一张贴图并解码成 `(宽, 高, 优先级, 像素)`；`Ok(None)` = **本来就不是贴图**。
+///
+/// `.prm` 在这里一律返回 `None`：它不是贴图，几何与混合位由 [`collect_prms`]
+/// 建表、颜色每帧从 `.rat` 关键帧取。
+///
+/// 以前这里解成「1×1 纯色 + 640×480 尺寸」：那个颜色在**加载期**就定死了
+/// （该对象首帧 `diffuse` 的 RGB），tick 只影响 alpha。发行数据的 RGB 恰好从不变化，
+/// 所以肉眼看不出来 —— 但那是巧合，不是「颜色跟着关键帧走」。
+/// 见 `docs/98` §3 与 [`LoadedScene::prm`] 列的四点。
 fn decode_one(
     assets: &Assets,
     name: &str,
-) -> Result<Option<(u32, u32, u32, fmt_image::Surface)>, String> {
-    decode_one_for_rat(assets, name, None)
-}
-
-fn decode_one_for_rat(
-    assets: &Assets,
-    name: &str,
-    rat: Option<&fmt_rat::Rat>,
 ) -> Result<Option<(u32, u32, u32, fmt_image::Surface)>, String> {
     let ext = name
         .rsplit_once('.')
@@ -289,15 +270,14 @@ fn decode_one_for_rat(
     if NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()) {
         return Ok(None);
     }
+    // `.prm` 在读字节**之前**就分流：它不是贴图，任何 T32/TBM 解码路径都不该碰它
+    if ext == "prm" {
+        return Ok(None);
+    }
 
     let bytes = assets
         .read_path(name)
         .map_err(|e| format!("容器里找不到它（{e}）"))?;
-
-    if ext == "prm" {
-        let rgb = prm_rgb_from_rat(rat, name);
-        return decode_prm(&bytes, rgb).map(Some);
-    }
 
     let (img_slice, tan_prio) = if ext == "tan" {
         if bytes.len() > 0x40 && &bytes[0..4] == b"TAN " {
@@ -348,16 +328,7 @@ fn load_one(
     renderer: &mut Renderer,
     name: &str,
 ) -> Result<Option<(u32, u32, u32, TextureId)>, String> {
-    load_one_for_rat(assets, renderer, name, None)
-}
-
-fn load_one_for_rat(
-    assets: &Assets,
-    renderer: &mut Renderer,
-    name: &str,
-    rat: Option<&fmt_rat::Rat>,
-) -> Result<Option<(u32, u32, u32, TextureId)>, String> {
-    let Some((width, height, priority, surface)) = decode_one_for_rat(assets, name, rat)? else {
+    let Some((width, height, priority, surface)) = decode_one(assets, name)? else {
         return Ok(None);
     };
     // 尺寸以**贴图自己的头**为准：`plan_frame` 的 dest.w/h 是
@@ -496,12 +467,14 @@ pub(super) fn load_scene_with_assets(
     let mut priorities = BTreeMap::new();
     let mut origins = BTreeMap::new();
     let mut additive_textures = BTreeSet::new();
+    // `.prm` 不是贴图：几何/混合位进 `PrmTable`，优先级进 `priorities`（见 [`collect_prms`]）
+    let (prm, prm_priorities) = collect_prms(&assets, &names);
 
     for tex_name in &names {
         if is_additive_texture(&assets, tex_name) {
             additive_textures.insert(tex_name.to_ascii_lowercase());
         }
-        match load_one_for_rat(&assets, renderer, tex_name, Some(&rat)) {
+        match load_one(&assets, renderer, tex_name) {
             Ok(Some((w, h, prio, id))) => {
                 table.insert(tex_name, w, h);
                 ids.push(Some(id));
@@ -568,6 +541,8 @@ pub(super) fn load_scene_with_assets(
         }
     }
 
+    priorities.extend(prm_priorities);
+
     Ok(LoadedScene {
         name: name.to_owned(),
         rat,
@@ -576,6 +551,7 @@ pub(super) fn load_scene_with_assets(
         textures,
         variant_ids,
         priorities,
+        prm,
         origins,
         tan_anims,
         additive_textures,
@@ -644,33 +620,94 @@ mod tests {
         assert!(variant_names_for("ptbtn00").is_empty());
     }
 
-    /// `.prm` 不再被当作非贴图跳过，而是由 `decode_prm` 原生解析矩形、优先级与 1×1 颜色表面。
-    #[test]
-    fn decode_prm_parses_layout_and_color() {
-        for name in ["pteff01.prm", "pteef02.prm", "PTEFF01.PRM"] {
-            let ext = name
-                .rsplit_once('.')
-                .map(|(_, e)| e.to_ascii_lowercase())
-                .unwrap_or_default();
-            assert!(!NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()), "{name}");
+    /// 有没有真实资源（没有就跳过整组，与 `title/tests.rs` 的 `assets_available` 同一判据）。
+    fn assets() -> Option<Assets> {
+        if !fmt_hub::data_dir().is_dir() {
+            return None;
         }
+        Assets::open_default().ok()
+    }
 
-        let mut buf = vec![0u8; 72];
-        buf[0..4].copy_from_slice(b"PRM ");
-        buf[0x08..0x0C].copy_from_slice(&42u32.to_le_bytes());
-        buf[0x18..0x1C].copy_from_slice(&0i32.to_le_bytes());
-        buf[0x1C..0x20].copy_from_slice(&0i32.to_le_bytes());
-        buf[0x20..0x24].copy_from_slice(&640i32.to_le_bytes());
-        buf[0x24..0x28].copy_from_slice(&480i32.to_le_bytes());
+    /// `.prm` **不是贴图**：`decode_one` 必须在读字节之前就返回 `None`。
+    ///
+    /// # 这条钉住什么
+    ///
+    /// 接线前 `.prm` 被解成「1×1 纯色 Surface + 640×480 尺寸」，颜色取自
+    /// `.rat` **首帧** —— 那张贴图一旦上传，颜色就永远是常量，黑场不会随关键帧
+    /// 渐变。这条断言要求 `.prm` 连「可解码的贴图」都不算（**在 `read_path`
+    /// 之前就分流**，所以随便一个不存在的 `.prm` 名字也必须 `Ok(None)` 而不是 `Err`）。
+    #[test]
+    fn prm_is_never_decoded_as_a_texture() {
+        let Some(assets) = assets() else { return };
+        for name in ["pteff01.prm", "PTEFF01.PRM", "does_not_exist.prm"] {
+            let got = decode_one(&assets, name).expect("`.prm` 不该进任何贴图解码路径");
+            assert!(
+                got.is_none(),
+                "{name} 必须被当成「不是贴图」，而不是 1×1 常量色"
+            );
+        }
+        // 反证：真实贴图仍然照常解出来（这条防止「把整条贴图路径也砍了」）
+        let (w, h, _prio, surf) = decode_one(&assets, "ptbase.tbm")
+            .expect("ptbase.tbm 必须能读")
+            .expect("ptbase.tbm 是贴图");
+        assert_eq!((w, h), (640, 480));
+        assert_eq!((surf.width, surf.height), (640, 480));
+    }
 
-        let (w, h, prio, surface) = decode_prm(&buf, (255, 255, 255)).expect("valid prm");
-        assert_eq!((w, h, prio), (640, 480, 42));
-        assert_eq!(surface.width, 1);
-        assert_eq!(surface.height, 1);
-        assert_eq!(surface.pixels, vec![255, 255, 255, 255]);
+    /// `collect_prms` 用真实 `.prm` 建表：几何 640×480、混合位、**文件头 `+0x08` 的优先级**。
+    ///
+    /// 三个样本的 `state`/`+0x08` 各不相同（`fmt-prm` 的 `real_data.rs` 已逐字段钉过），
+    /// 这里钉的是**接线层怎么用它们**：
+    ///
+    /// | 文件 | `+0x08`（= 绘制优先级） | `state & 2` |
+    /// |---|---|---|
+    /// | `pqeff00.prm`（MENU 遮罩） | `0xE000` = 57344 | 否 |
+    /// | `pteff01.prm`（TITLE 加法白光） | `0x8200` = 33280 | **是** |
+    /// | `poeff09.prm`（CONFIG 黑底板） | `0xA000` = 40960 | 否 |
+    #[test]
+    fn collect_prms_builds_the_table_and_the_priority_map() {
+        let Some(assets) = assets() else { return };
+        let names: Vec<String> = ["pqeff00.prm", "pteff01.prm", "poeff09.prm", "ptbase.tbm"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let (table, priorities) = collect_prms(&assets, &names);
 
-        assert!(decode_prm(&buf[..16], (0, 0, 0)).is_err());
-        buf[0..4].copy_from_slice(b"BAD!");
-        assert!(decode_prm(&buf, (0, 0, 0)).is_err());
+        assert_eq!(table.len(), 3, "非 `.prm` 名字不该进表：{:?}", table.names().collect::<Vec<_>>());
+        assert_eq!(priorities.len(), 3, "每个画得出来的 `.prm` 都要有优先级");
+        for (name, prio) in [
+            ("pqeff00.prm", 0xE000u32),
+            ("pteff01.prm", 0x8200),
+            ("poeff09.prm", 0xA000),
+        ] {
+            let q = table.get(name).unwrap_or_else(|| panic!("{name} 必须在表里"));
+            assert_eq!(
+                (q.local.x, q.local.y, q.local.w, q.local.h),
+                (0, 0, 640, 480),
+                "{name} 的几何来自文件里的顶点"
+            );
+            assert_eq!(
+                priorities.get(&name.to_ascii_lowercase()).copied(),
+                Some(prio),
+                "{name} 的绘制优先级 = 文件头 +0x08（CPRMObj::Open 把它写进 CGObj+0x0C）"
+            );
+        }
+        // 混合位只跟着 `state & 2` 走，与优先级无关（正交的两个字段）
+        assert!(table.get("pteff01.prm").expect("在表里").additive);
+        assert!(!table.get("pqeff00.prm").expect("在表里").additive);
+        assert!(!table.get("poeff09.prm").expect("在表里").additive);
+    }
+
+    /// 容器里没有 / 不是三角带的 `.prm` 只是「不进表」，不是错误、更不猜几何。
+    #[test]
+    fn collect_prms_skips_undrawable_names_without_guessing() {
+        let Some(assets) = assets() else { return };
+        let names: Vec<String> = ["missing.prm", "not_a_prm.t32", "ptbase.tbm"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let (table, priorities) = collect_prms(&assets, &names);
+        assert!(table.is_empty(), "这三条都不该进表");
+        assert!(priorities.is_empty(), "没进表就没有优先级");
     }
 }
