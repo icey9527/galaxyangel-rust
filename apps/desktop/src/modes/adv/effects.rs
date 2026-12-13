@@ -105,19 +105,66 @@ pub enum Command {
     },
     /// `\gShakeOff()`：停止抖动并复位坐标。**不阻塞**。
     ShakeOff,
-    /// `\SceneChg` 的黑场/白场过渡：新背景从整片 `color` 淡入到透明，600 ms。
+    /// `\SceneChg` 的**淡出**半程：遮罩从当前 alpha 涨到整片 `color`，600 ms。
     ///
-    /// 由驱动层把 `transition ∈ {1,2}` 换算过来（`1` → 黑、`2` → 白，
-    /// 依据 `sub_424010` 的 `sub_429C40(0, 600, v2 == 2)`：第 4 参在
-    /// `transition == 2` 时是 `1`，而 `1` 在白场色表里）。
+    /// # 机器码（`[ASM-VERIFIED]`）
     ///
-    /// ⚠ **与原版的差别（未确认）**：原版 `transition 1/2` 会先淡出
-    /// 600 ms、换图、再淡入 600 ms（`sub_424010` 起淡出，`sub_424070` 起
-    /// 淡入，两处都是 `sub_427AA0(600)`）。这里**只做可见的淡入那一半**，
-    /// 不做"换图前先黑屏 600 ms" —— 因为我们换图是即时的，加一段
-    /// "先盖住旧图"的等待会让换背景多停 600 ms，而这段时间没有被验证过。
-    /// 宁可少做一个半程，也不编一个时序。
-    SceneFade { color: i32 },
+    /// ```asm
+    /// 0042404D  push 600            ; sub_427AA0(600) → 时长
+    /// 00424057  call 0x429c40       ; SetEffect(1, dur, white) = 淡出
+    /// ```
+    ///
+    /// `sub_424010` 把引擎子状态 `adv+304` 置 2、`adv+308` 置 2 之后起这一段；
+    /// **这一段不碰文字槽、不碰窗口**（全程没有 `sub_425370` / `sub_427480`），
+    /// 所以旧对话框与旧台词跟着一起淡黑。
+    ///
+    /// 颜色由驱动层换算（`1` → 黑、`2` → 白，依据 `sub_429C40(0, 600, v2 == 2)`
+    /// 的第 4 参：`transition == 2` 时是 `1`，而 `1` 在色表里是白）。
+    ///
+    /// # 为什么起点取「当前 alpha」而不是 0
+    ///
+    /// 原版淡变与闪屏**共用同一个全屏矩形**（`adv+61780`，见模块文档），
+    /// 而 `\SceneChg` 之前常常先有一条 `\gFade(0,…)` 把画面淡到全黑
+    /// （`docs/48abc` §1.2 的 `\gFade(0,…) → \SceneChg → \gFade(1,…)` 配对）。
+    /// 若淡出**硬从 0 起**，那一帧会把已经全黑的画面"闪回"到旧背景可见
+    /// 再重新变黑 —— 原版对同一个对象再调 `SetEffect(1)` 不会这样。
+    /// 所以这里从当前 alpha 起（`None` ⇒ 0），颜色仍按本次 `\SceneChg` 折算。
+    SceneFadeOut { color: i32 },
+    /// `\SceneChg` 的**淡入**半程：遮罩从整片不透明退到透明，600 ms。
+    ///
+    /// # 机器码（`[ASM-VERIFIED]`）
+    ///
+    /// ```asm
+    /// 00424401  push 600            ; sub_427AA0(600)
+    /// 0042440B  call 0x429c40       ; SetEffect(2, dur, v22) = 淡入
+    /// ```
+    ///
+    /// 它排在 `sub_424070` 的**第 8 步**：换图（`0x424353`）与清槽藏窗
+    /// （`0x42433C → 0x425370(0)`）都已经做完之后。所以淡入期间
+    /// **屏幕上既没有对话框也没有字**，要等下一条文本块到达
+    /// （`0x42495F` 的 `sub_427480(1)`）才「框 + 字同帧出现」。
+    SceneFadeIn { color: i32 },
+}
+
+/// 淡变的种类 —— 决定「到点之后做什么」。
+///
+/// # 为什么需要它
+///
+/// [`Effects::tick`] 在淡**出**到点时会把遮罩留在整片不透明（原版那个全屏
+/// 矩形没被 `CloseGObj`）。对 `\gFade(0,…)` 来说这就是终点；但对
+/// `\SceneChg` 的淡出半程来说，**到点才是换图的时机**
+/// （`0x424431`：淡出完 → `adv+308 = 3` → `sub_424070`）。
+/// 两者共用同一个 [`Overlay::Fade`]，所以必须有一个字段区分它们，
+/// 否则表现层无法知道「这一次淡到黑之后该不该换图」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FadeKind {
+    /// `\gFade` / `\gFlash` 的普通淡变。
+    Plain,
+    /// `\SceneChg` 的淡出半程（`0x424057`）。到 255 后置
+    /// [`Effects::take_scene_fade_out_reached_black`] 的锁存位。
+    SceneOut,
+    /// `\SceneChg` 的淡入半程（`0x42440B`）。
+    SceneIn,
 }
 
 /// 全屏遮罩当前状态。
@@ -137,6 +184,8 @@ enum Overlay {
         total: f32,
         /// 已播（毫秒）。
         elapsed: f32,
+        /// 这一段的来源（`\gFade` / `\SceneChg` 淡出 / 淡入）。
+        kind: FadeKind,
     },
     /// 闪屏进行中。
     Flash {
@@ -199,6 +248,19 @@ pub struct Effects {
     rng: u32,
     /// `sub_427AA0` 时长钳制（Ctrl 快进或关闭动画时，非零淡变/闪屏时长折为 1 ms）。
     time_scale_clamp: bool,
+    /// 「`\SceneChg` 的淡出已经走到整片不透明」的**一次性锁存位**。
+    ///
+    /// # 为什么是一个锁存位，而不是让表现层去读 `overlay()`
+    ///
+    /// 表现层要知道的是「**刚刚**那一下淡到点了吗」这个**边沿**，不是
+    /// 「现在是不是黑着」这个电平 —— 淡出到点之后遮罩会一直留着（原版不
+    /// `CloseGObj`），拿电平判会在之后的每一帧都判成「刚到点」，于是换图
+    /// 与淡入被反复重放。所以由 [`Effects::tick`] 在到点那一帧置位，
+    /// 表现层用 [`Effects::take_scene_fade_out_reached_black`] 取走并清零。
+    ///
+    /// 依据：`0x424420` → `0x424431`（`adv+308 = 3`）。原版是**定时器回调**
+    /// `sub_424420` 置的子状态，同样只发生一次。
+    scene_out_reached_black: bool,
 }
 
 impl Default for Effects {
@@ -223,7 +285,30 @@ impl Effects {
             shake: None,
             rng: seed | 1,
             time_scale_clamp: false,
+            scene_out_reached_black: false,
         }
+    }
+
+    /// `\SceneChg` 两段淡变的时长（毫秒）。
+    ///
+    /// `sub_424010`（淡出）与 `sub_424070`（淡入）都写死 `sub_427AA0(600)`。
+    /// Ctrl 快进 / 关动画时 `sub_427AA0` 把它钳到 1 ms
+    /// （见 [`Self::time_scale_clamp`]）。
+    fn scene_fade_ms(&self) -> f32 {
+        if self.time_scale_clamp {
+            1.0
+        } else {
+            SCENE_FADE_MS
+        }
+    }
+
+    /// 取走「`\SceneChg` 淡出到点」的锁存位（取走即清零）。
+    ///
+    /// ⚠ **无论当前有没有切场在等，都必须取走**：表现层每一帧无条件调它，
+    /// 若只在「有切场在等」时才取，残留的锁存位会让**下一次**切场在
+    /// 淡出刚开始的第一帧就误判成「已经全黑」⇒ 直接换图、淡出被整段跳过。
+    pub fn take_scene_fade_out_reached_black(&mut self) -> bool {
+        std::mem::take(&mut self.scene_out_reached_black)
     }
 
     /// 设置 `sub_427AA0` 时长钳制（`true` 时所有非零淡变与闪屏半拍时长折为 1 ms）。
@@ -258,6 +343,7 @@ impl Effects {
                     to: if fade_in { 0.0 } else { 255.0 },
                     total,
                     elapsed: 0.0,
+                    kind: FadeKind::Plain,
                 });
             }
             Command::Cut { mode } => {
@@ -310,25 +396,35 @@ impl Effects {
                 // 基准坐标。**幂等** —— 本来没在抖时只做"复位到 0"。
                 self.shake = None;
             }
-            Command::SceneFade { color } => {
-                // 新背景从整片 `color` 淡入到透明。原版 `sub_424070` 走的就是
-                // `sub_429C40(1, 600, v22)` —— 淡入分支，时长 600 ms。
+            Command::SceneFadeOut { color } => {
+                // `0x424057` 的 `sub_429C40(0, 600, …)` = SetEffect(1)：淡出。
                 //
-                // 600 ms 是 `sub_424010`/`sub_424070` 里写死的实参
-                // （`sub_427AA0(600)`），不是猜的；但"关动画/Ctrl 时缩到 1 ms"
-                // 的钳制（`sub_427AA0` 的另外两个分支）这里没做 ——
-                // 那需要读配置与按键状态，属于表现层的后续工作。
-                let total = if self.time_scale_clamp {
-                    1.0
-                } else {
-                    SCENE_FADE_MS
-                };
+                // 起点取**当前 alpha**（见 [`Command::SceneFadeOut`] 的说明）：
+                // 原版共用一个全屏矩形，`\gFade(0,…)` 已经把它淡到全黑时，
+                // 再调 SetEffect(1) 不该让它"闪回"到旧背景可见。
+                let from = self.overlay().map_or(0.0, |(_, a, _)| a as f32);
+                self.overlay = Some(Overlay::Fade {
+                    color: color_index(color),
+                    from,
+                    to: 255.0,
+                    total: self.scene_fade_ms(),
+                    elapsed: 0.0,
+                    kind: FadeKind::SceneOut,
+                });
+            }
+            Command::SceneFadeIn { color } => {
+                // `0x42440B` 的 `sub_429C40(1, 600, v22)` = SetEffect(2)：淡入。
+                //
+                // 起点固定 255：这一次调用发生在「淡出到点」之后（表现层
+                // [`Effects::take_scene_fade_out_reached_black`] 拿到锁存位才调），
+                // 那一刻遮罩必然是整片不透明。
                 self.overlay = Some(Overlay::Fade {
                     color: color_index(color),
                     from: 255.0,
                     to: 0.0,
-                    total,
+                    total: self.scene_fade_ms(),
                     elapsed: 0.0,
+                    kind: FadeKind::SceneIn,
                 });
             }
         }
@@ -348,6 +444,10 @@ impl Effects {
         // 与"继续淡"共用同一个出口，避免在 `&mut` 借用里再去读
         // `self.overlay`（那正是借用检查器不允许的）。
         if let Some(ov) = self.overlay.take() {
+            // 淡出到点时置位的一次性锁存（见 `scene_out_reached_black`）。
+            // 用局部 `bool` 而不是在 match 臂里直接写 `self` —— 那个位置正处在
+            // `self.overlay = match ov {..}` 的右侧，再借 `self` 会撞借用检查。
+            let mut scene_out_done = false;
             self.overlay = match ov {
                 Overlay::Fade {
                     color,
@@ -355,7 +455,14 @@ impl Effects {
                     to,
                     total,
                     elapsed,
+                    kind,
                 } => {
+                    // 这一帧**之前**是否已经到点。淡出到点后遮罩会留在原位
+                    // （`from == to == 255`、`elapsed == total`），之后的每一帧
+                    // 都会再次进入下面这个 `elapsed >= total` 分支 ——
+                    // 锁存位只在「第一次」到点时置，否则它每帧都为真，
+                    // 换图与淡入会被反复重放。
+                    let already_done = elapsed >= total;
                     let elapsed = elapsed + dt_ms;
                     if elapsed >= total {
                         // 到点：淡变是"一次性演完"，没有循环。
@@ -367,12 +474,20 @@ impl Effects {
                             // 原版那个全屏矩形没有关闭，要等下一次 `\gFade`
                             // 或 `\gFlash` 才 `CloseGObj`。所以保留一个
                             // "已到终点"的状态，`overlay()` 仍报 255。
+                            //
+                            // ★ `\SceneChg` 的淡出半程在这里交出「可以换图了」
+                            // （原版 `0x424420` → `0x424431`：淡出完 ⇒
+                            // `adv+308 = 3` ⇒ 下一次引擎 tick 进 `sub_424070`）。
+                            if kind == FadeKind::SceneOut && !already_done {
+                                scene_out_done = true;
+                            }
                             Some(Overlay::Fade {
                                 color,
                                 from: to,
                                 to,
                                 total,
                                 elapsed: total,
+                                kind,
                             })
                         }
                     } else {
@@ -382,6 +497,7 @@ impl Effects {
                             to,
                             total,
                             elapsed,
+                            kind,
                         })
                     }
                 }
@@ -416,6 +532,9 @@ impl Effects {
                     })
                 }
             };
+            if scene_out_done {
+                self.scene_out_reached_black = true;
+            }
         }
 
         // 抖动：先把状态取出来（`Option::take`），算完再放回去。
@@ -467,6 +586,7 @@ impl Effects {
                 to,
                 total,
                 elapsed,
+                ..
             } => {
                 let t = if *total <= 0.0 {
                     1.0
@@ -586,9 +706,9 @@ impl Effects {
 
 /// `\SceneChg` 过渡淡变的时长（毫秒）。
 ///
-/// `sub_424010` 与 `sub_424070` 都写死 `sub_427AA0(600)`。
-/// 放成常量而不是散在两处，是为了让"改 600"只有一处需要改
-/// （`sub_427AA0` 的 `config[2]` / Ctrl 钳制尚未实现，见 `Command::SceneFade`）。
+/// `sub_424010`（淡出）与 `sub_424070`（淡入）都写死 `sub_427AA0(600)`。
+/// 放成常量而不是散在两处，是为了让"改 600"只有一处需要改；
+/// Ctrl 快进 / 关动画的 1 ms 钳制在 [`Effects::scene_fade_ms`]。
 const SCENE_FADE_MS: f32 = 600.0;
 
 /// 闪屏的半个节拍（毫秒）：50 ms 淡出 + 50 ms 淡入 = 一次闪 100 ms。
@@ -905,9 +1025,9 @@ mod tests {
     }
 
     #[test]
-    fn scene_fade_goes_from_opaque_black_to_transparent_over_600ms() {
+    fn scene_fade_in_goes_from_opaque_black_to_transparent_over_600ms() {
         let mut fx = Effects::new();
-        fx.apply(Command::SceneFade { color: 0 });
+        fx.apply(Command::SceneFadeIn { color: 0 });
         assert_eq!(fx.overlay().unwrap().1, 255, "换背景时先整片盖住");
         advance_time(&mut fx, 300.0);
         let mid = fx.overlay().expect("淡变中应当有遮罩").1;
@@ -923,8 +1043,95 @@ mod tests {
     fn scene_fade_transition_2_is_white() {
         // `sub_424010` 的 `sub_429C40(0, 600, v2 == 2)`：transition 2 → 颜色 1 = 白
         let mut fx = Effects::new();
-        fx.apply(Command::SceneFade { color: 1 });
+        fx.apply(Command::SceneFadeOut { color: 1 });
         assert_eq!(fx.overlay().unwrap().0, [255, 255, 255]);
+    }
+
+    /// ★ `\SceneChg` 的淡出**从当前 alpha 起**，不会把已经全黑的画面"闪回"。
+    ///
+    /// # 为什么这条必须有
+    ///
+    /// 语料最常见的切场形态是 `\gFade(0,…) → \SceneChg(1,…) → \gFade(1,…)`
+    /// （`docs/48abc` §1.2）。`\gFade(0,…)` 演完之后遮罩**留在 255**
+    /// （原版不 `CloseGObj`），紧接着的 `\SceneChg` 若把淡出起点硬写成 0，
+    /// 那一帧画面就会从全黑跳回「旧背景可见」，再重新淡到黑 ——
+    /// 表现为切场前闪一下，原版没有这个现象（同一个全屏对象只被改写参数）。
+    #[test]
+    fn scene_fade_out_starts_from_the_current_overlay_alpha() {
+        let mut fx = Effects::new();
+        fx.apply(Command::Fade {
+            fade_in: false,
+            color: 0,
+            ms: 100,
+        });
+        advance_time(&mut fx, 200.0);
+        assert_eq!(fx.overlay().map(|(_, a, _)| a), Some(255), "前提：先全黑");
+
+        fx.apply(Command::SceneFadeOut { color: 1 });
+        assert_eq!(
+            fx.overlay().map(|(_, a, _)| a),
+            Some(255),
+            "淡出的起点必须是当前 alpha（255），不是 0 —— 否则画面会闪回旧背景"
+        );
+        // 颜色按本次 `\SceneChg` 折算（transition 2 ⇒ 白），不是沿用上一次
+        assert_eq!(fx.overlay().unwrap().0, [255, 255, 255]);
+    }
+
+    /// ★ 淡出到点置一次性锁存，取走即清零。
+    ///
+    /// 表现层靠它决定「什么时候换图」（`0x424431`）。若它每帧都为真，
+    /// 换图与淡入会被反复重放；若它取走后还能再读，同一次切场会换两次图。
+    #[test]
+    fn scene_fade_out_latches_reached_black_exactly_once() {
+        let mut fx = Effects::new();
+        fx.apply(Command::SceneFadeOut { color: 0 });
+        // 淡出过程中：不许报「到黑」
+        advance_time(&mut fx, 300.0);
+        assert!(
+            !fx.take_scene_fade_out_reached_black(),
+            "淡出走到一半就报「到黑」⇒ 会提前换图（画面在灰的时候突然换背景）"
+        );
+        // 到点：报一次
+        advance_time(&mut fx, 400.0);
+        assert_eq!(fx.overlay().map(|(_, a, _)| a), Some(255));
+        assert!(
+            fx.take_scene_fade_out_reached_black(),
+            "淡出到点必须报「到黑」—— 这是 `0x424431` 的等价物"
+        );
+        // 取走之后不许重复报
+        assert!(
+            !fx.take_scene_fade_out_reached_black(),
+            "锁存位取走即清零：否则之后的每一帧都会再换一次图"
+        );
+        // 遮罩仍然留着（原版不 CloseGObj），但它不再报「刚到黑」
+        advance_time(&mut fx, 100.0);
+        assert_eq!(
+            fx.overlay().map(|(_, a, _)| a),
+            Some(255),
+            "淡出到点后遮罩必须留在整片不透明"
+        );
+        assert!(!fx.take_scene_fade_out_reached_black());
+    }
+
+    /// `\gFade` 的淡出**不许**点亮 `\SceneChg` 的「到黑」锁存。
+    ///
+    /// 两者共用同一个 [`Overlay::Fade`]，判据只能靠 [`FadeKind`]。
+    /// 若把 `Plain` 也算成「到黑」，每一次 `\gfade(0,…)` 都会让下一次
+    /// 切场跳过淡出直接换图。
+    #[test]
+    fn plain_fade_out_does_not_latch_the_scene_swap() {
+        let mut fx = Effects::new();
+        fx.apply(Command::Fade {
+            fade_in: false,
+            color: 0,
+            ms: 100,
+        });
+        advance_time(&mut fx, 200.0);
+        assert_eq!(fx.overlay().map(|(_, a, _)| a), Some(255), "前提：已经全黑");
+        assert!(
+            !fx.take_scene_fade_out_reached_black(),
+            "`\\gFade` 的淡出不是切场，不许点亮换图锁存（否则下一次切场会跳过淡出）"
+        );
     }
 
     #[test]
@@ -974,10 +1181,22 @@ mod tests {
         assert!(!fx.fade_running(), "钳制到 1 ms 后，1 ms 即结束");
         assert_eq!(fx.overlay(), None);
 
-        fx.apply(Command::SceneFade { color: 1 });
+        fx.apply(Command::SceneFadeIn { color: 1 });
         assert!(fx.overlay().is_some());
         fx.tick(1.0);
-        assert_eq!(fx.overlay(), None, "SceneFade 钳制后 1 ms 即结束");
+        assert_eq!(fx.overlay(), None, "SceneFadeIn 钳制后 1 ms 即结束");
+
+        // 淡出方向同样被钳制，而且钳到 1 ms 时**一次 tick 就到点**
+        // —— 这是 Ctrl 快进下切场不会卡在半黑的关键。
+        fx.apply(Command::SceneFadeOut { color: 0 });
+        assert!(fx.overlay().is_some());
+        fx.tick(1.0);
+        assert_eq!(
+            fx.overlay().map(|(_, a, _)| a),
+            Some(255),
+            "SceneFadeOut 钳制后 1 ms 即整片不透明"
+        );
+        assert!(fx.take_scene_fade_out_reached_black());
 
         fx.apply(Command::Flash {
             color: 1,

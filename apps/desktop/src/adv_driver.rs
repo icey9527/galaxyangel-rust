@@ -213,6 +213,11 @@ pub enum Advance {
     /// 这条区别有回归测试。
     Transition {
         /// 过渡时长（毫秒）。
+        ///
+        /// `\gFade` ⇒ 脚本写的秒数 × 1000；
+        /// `\SceneChg(1|2,…)` ⇒ [`SCENE_TRANSITION_MS`]` * 2` = 1200
+        /// （淡出 600 与淡入 600 两段，依据 `0x424082`/`0x424088` 的
+        /// `adv+308 ∈ {1,3}` 守卫；瞬切不产生本变体）。
         ms: u32,
     },
     /// 脚本要求**纯停顿** `\Wait(t)`：画面不动，只是等 t 秒。
@@ -362,6 +367,13 @@ pub enum Advance {
 
 /// `\SceneChg(...)` 里本层要用的三个值。
 ///
+/// # 过渡时长（常量 [`SCENE_TRANSITION_MS`]）
+///
+/// 过渡种类 `1` / `2` 是**两段**各 600 ms 的黑场/白场（淡出 + 淡入），
+/// 合计 1200 ms；`3` 及其它值是瞬切（0 ms）。机器码见
+/// [`Action::SceneChg`] 分支里的注释（`0x424043` / `0x424057` /
+/// `0x424431` / `0x42440B`）。
+///
 /// # 为什么只留这三个
 ///
 /// 原语是 7 个实参，`docs/33` §3 已逐参逆向。本任务只做到「换背景图」，
@@ -390,6 +402,19 @@ pub struct SceneChange {
     /// 背景左上角 Y（`\SceneChg` 第 4 参）。
     pub y: i32,
 }
+
+/// `\SceneChg` **单段**淡变的时长（毫秒）。
+///
+/// `sub_424010`（淡出）与 `sub_424070`（淡入）各调一次
+/// `sub_427AA0(600)`，所以整段过渡是 `2 * 600 = 1200` ms ——
+/// 这 1200 ms 就是 `pending_blocking` 要卡住的时长
+/// （`adv+308` 在这期间是 2 / 4，都不满足 `0x424082/0x424088` 的
+/// `∈ {1, 3}`，脚本取不到指）。
+///
+/// 与 `modes/adv/effects.rs` 的 `SCENE_FADE_MS` 是**同一个 600**
+/// （那边是时间轴，这边是阻塞预算）；两处都写死 600 是因为原版
+/// 两次调用的实参都是字面量 600，不是同一个配置项。
+pub const SCENE_TRANSITION_MS: u32 = 600;
 
 /// 把一个实参原文解析成整数。
 ///
@@ -827,8 +852,16 @@ pub struct AdvDriver {
     audio: Option<AudioDriver>,
     /// 一条**阻塞性**效果（`\gFade` / `\SceneChg` 淡变）的待报时长。
     ///
-    /// 由 `advance()` 的循环体在遇到 `\gFade` 时置位，循环**随即返回**
-    /// [`Advance::Transition`] —— 这就是「脚本在这一步停住」的等价物。
+    /// 由 `advance()` 的循环体在遇到 `\gFade` 或 `\SceneChg(1|2,…)` 时置位，
+    /// 循环**随即返回** [`Advance::Transition`] —— 这就是「脚本在这一步停住」
+    /// 的等价物。
+    ///
+    /// * `\gFade` ⇒ 它自己的 `ms`；
+    /// * `\SceneChg(1|2,…)` ⇒ [`SCENE_TRANSITION_MS`]` * 2`（淡出 600 + 淡入 600，
+    ///   依据 `0x424082`/`0x424088` 的守卫：淡出期 `adv+308 = 2`、
+    ///   淡入期 `= 4`，都不在 `{1, 3}` 里 ⇒ 换图分支不执行、脚本取不到指）。
+    ///
+    /// `\SceneChg(3,…)`（瞬切）**不置位** —— `adv+308` 直接是 1，守卫立刻放行。
     ///
     /// 为什么用字段而不是直接 `return`：`\gFade` 之前在同一个 `match` 分支里
     /// 排队效果、`side_effects += 1`，这些都要先做完；而且返回点集中在一处
@@ -1329,8 +1362,9 @@ impl AdvDriver {
     /// * 状态码 **0**：`\Bgm` `\Voice` `\Se` `\Speaker` `\TimeSet` `\TimeAdd`
     ///   `\TimeCheck` `\SaveLabel` `\GetRand` `\RandJump` `\CalcForm` `\SelNum`
     ///   `\FontColor` `\ICatch` `\SeStateChg` —— 同帧连吃，现有实现已经正确。
-    /// * `\gFade`(5/6)：走 [`Self::pending_blocking`] → [`Advance::Transition`]，
-    ///   它比「吃一帧」多一层语义（要等淡变演完），不能降级成 `FrameCost`。
+    /// * `\gFade`(5/6) 与 `\SceneChg(1|2,…)`：走 [`Self::pending_blocking`] →
+    ///   [`Advance::Transition`]，它比「吃一帧」多一层语义（要等淡变演完），
+    ///   不能降级成 `FrameCost`。
     /// * `\Exit`(15) / `\movie`(13) / `\SelStart`(14) / `\SceneChg`(1)：分别走
     ///   `pending_exit` / `pending_movie` / `Advance::Choices` / 场景切换。
     ///   它们的「吃一帧」语义与这些既有路径交织（`\Exit` 后面还常跟着整段剧情），
@@ -1755,25 +1789,52 @@ impl AdvDriver {
                     // 把原版锁存位 `adv+9677` 的「先清 0」那一步跟上来
                     // （`0x42537A`；理由见 [`AdvState::scene_chg_seq`]）。
                     self.state.scene_chg_seq = self.state.scene_chg_seq.wrapping_add(1);
-                    // 过渡种类 1/2 会产生一段 600 ms 的淡变，**但它不阻塞脚本**：
+                    // ★ 过渡种类 1/2 = **两段各 600 ms**（淡出 + 淡入），
+                    // 而且这两段期间**脚本确实被卡住**。
                     //
-                    //   原版 `sub_424010`（换背景前）起淡出后立刻 `return 0`，
-                    //   `sub_424070` 在同一引擎帧里换图并起淡入 —— 脚本侧
-                    //   `\SceneChg` 的 handler 返回 1，`sub_421D00` 也只 `return 0`
-                    //   而不推进取指。**但推进由引擎子状态 2→1→4 自己接管**，
-                    //   与 `\gFade` 那条"停在同一个指令上"的阻塞不是一回事。
+                    // # 机器码（`[ASM-VERIFIED]`，2026-12 更正）
                     //
-                    // 所以这里**只排队淡变、不置 `pending_blocking`** ——
-                    // 让脚本继续往下跑，画面自己淡。这也符合语料：
-                    // `\SceneChg` 后面紧跟 `\gFade(1,…)` 的配对（`docs/48abc` §1.2）
-                    // 只有在 `\SceneChg` 不阻塞时才可能成立。
+                    // ```asm
+                    // ; ── 第一段：sub_424010（\SceneChg 的 handler 调它）────────
+                    // 00424015  call 0x423ff0              ; adv+304 = 2（换图阶段）
+                    // 00424043  mov dword ptr [ebx+0x134], 2  ; adv+308 = 2  ← 淡出中
+                    // 0042404D  push 600 / call 0x427aa0   ; 时长 600
+                    // 00424057  call 0x429c40              ; SetEffect(1) = 淡出
+                    // 00424060  mov …, 1                   ; else 分支：adv+308 = 1（瞬切）
+                    // ; ── 淡出完：定时器回调 sub_424420 ───────────────────────
+                    // 00424431  mov dword ptr [ebx+0x134], 3  ; adv+308 = 3
+                    // ; ── sub_424070 的守卫：只认 1 或 3 ──────────────────────
+                    // 00424082  cmp dword ptr [ebx+0x134], 3
+                    // 00424088  cmp dword ptr [ebx+0x134], 1
+                    // 004243F7  mov dword ptr [ebx+0x134], 4  ; adv+308 = 4  ← 淡入中
+                    // 0042440B  call 0x429c40              ; SetEffect(2) = 淡入
+                    // ```
+                    //
+                    // `adv+304 == 2` 的整个换图流程（`sub_423550` → `sub_424070`）
+                    // 只在 `adv+308 ∈ {1, 3}` 时才执行。而淡出期 `= 2`、
+                    // 淡入期 `= 4` —— **两个值都不在 {1,3} 里**，所以在这
+                    // 1200 ms 内引擎**一次都不会进换图分支**，脚本自然也没有
+                    // 机会往下取指：`\SceneChg` 的 handler 返回 1、
+                    // `sub_421D00` 的 `case '\\'` 直接 `return 0`。
+                    //
+                    // ⇒ 所以这里排**淡出**（不是"淡入"）并置 `pending_blocking
+                    // = 1200 ms`：表现层把它当 `\gFade` 同样的阻塞，
+                    // 到点之前不取指。旧实现写的是"不阻塞、只做淡入半程"，
+                    // 那条注释的依据（"adv+308 的推进由子状态自己接管"）本身
+                    // 没错，但它推出来的结论错了 —— 子状态 2/4 期间**恰恰
+                    // 是脚本取不到的时段**，不是"脚本照跑、画面自己淡"。
                     if transition == 1 || transition == 2 {
-                        self.state.effects.push(EffectCommand::SceneFade {
+                        self.state.effects.push(EffectCommand::SceneFadeOut {
                             // `sub_424010` / `sub_424070` 的 `sub_429C40(0|1, 600, v2 == 2)`：
                             // 第 4 参 = `transition == 2` ⇒ 2 走白场色表（1 = 白）。
                             color: if transition == 2 { 1 } else { 0 },
                         });
+                        // 两段淡变各 600 ms（`sub_427AA0(600)` 被调了两次）。
+                        self.pending_blocking = Some(SCENE_TRANSITION_MS * 2);
                     }
+                    // transition == 3（以及原版 else 分支的其它值）是**瞬切**：
+                    // 不排任何淡变、不阻塞，同帧完成「清槽藏窗 + 9677 = 1」
+                    // （`0x42439C`）。
                     self.side_effects += 1;
                 }
                 // 其余五条纯画面特效（`\gFade` 全屏色块淡变且**阻塞**、
@@ -4133,17 +4194,50 @@ mod tests {
         );
     }
 
-    /// `\SceneChg` 的过渡种类要存进状态，并且**排一段淡变但不阻塞**。
+    /// ★ `\SceneChg(1|2,…)` **阻塞脚本 1200 ms**（淡出 600 + 淡入 600）。
     ///
-    /// # 为什么它不阻塞
+    /// # 旧名字与旧断言错在哪（本条是改写，不是新写）
     ///
-    /// 原版 `\SceneChg` 的 handler 返回 1，`sub_421D00` 同样 `return 0` ——
-    /// 但推进由**引擎子状态** 2→1→4 自己接管（`sub_424070` 换图 + 起淡入），
-    /// 与 `\gFade` 那条"停在同一条指令上"的阻塞不是一回事。
-    /// 语料佐证：`\gFade(0,…)` → `\SceneChg` → `\gFade(1,…)` 这种配对
-    /// 只有在 `\SceneChg` 不阻塞时才成立（`docs/48abc` §1.2 的样本）。
+    /// 旧名 `scene_chg_queues_a_600ms_fade_without_blocking`，断言「一次
+    /// `advance()` 直接拿到 `NextLine`」。它的结论**错了**，错在把
+    /// 「推进由引擎子状态接管」读成了「脚本照跑、画面自己淡」。
+    ///
+    /// # 正确的机器码依据（`[ASM-VERIFIED]`）
+    ///
+    /// ```asm
+    /// ; handler 侧（sub_424010）
+    /// 00424015  call 0x423ff0                    ; adv+304 = 2
+    /// 00424043  mov dword ptr [ebx+0x134], 2     ; adv+308 = 2  ← 淡出中
+    /// 0042404D  push 600 / call 0x427aa0
+    /// 00424057  call 0x429c40                    ; SetEffect(1) 淡出
+    /// ; 淡出完（定时器回调 sub_424420）
+    /// 00424431  mov dword ptr [ebx+0x134], 3     ; adv+308 = 3
+    /// ; 换图阶段 sub_424070 的**守卫**
+    /// 00424082  cmp dword ptr [ebx+0x134], 3     ; 必须 == 3
+    /// 00424088  cmp dword ptr [ebx+0x134], 1     ; 或 == 1（瞬切）
+    /// ; 淡入段
+    /// 004243F7  mov dword ptr [ebx+0x134], 4     ; adv+308 = 4  ← 淡入中
+    /// 0042440B  call 0x429c40                    ; SetEffect(2) 淡入
+    /// ```
+    ///
+    /// `adv+304 == 2` 的整个换图流程（`sub_423550` → `sub_424070`）**只在
+    /// `adv+308 ∈ {1, 3}` 时执行**。而淡出期 `= 2`、淡入期 `= 4` ——
+    /// 两个值都不在 `{1, 3}` 里，所以这 1200 ms 里引擎一次都进不去换图分支，
+    /// 脚本也就一次都取不到指（`sub_421D00` 的 `case '\\'` 直接 `return 0`，
+    /// 之后没有任何一条路径把 `adv+308` 改成 1/3 以外可推进的值）。
+    ///
+    /// ⇒ 「不阻塞」在这条路径上是**错的**：淡出的作用正是让脚本停住、
+    /// 让旧框旧字跟着一起淡黑。所以驱动层排的是**淡出**并置
+    /// `pending_blocking = 2 * 600`。
+    ///
+    /// # 顺带钉住的两件事
+    ///
+    /// 1. 排的是 `SceneFadeOut`（不是"淡入"）—— 顺序错了玩家会看到
+    ///    「新背景先出、再黑一下」。
+    /// 2. 瞬切（`transition == 3`）**什么都不排、也不阻塞** ——
+    ///    原版 `0x42439C` 那条分支连 `SetEffect` 都不调。
     #[test]
-    fn scene_chg_queues_a_600ms_fade_without_blocking() {
+    fn scene_chg_blocks_the_script_for_the_full_two_stage_fade() {
         for (transition, want_color) in [(1i32, 0i32), (2, 1), (3, -1)] {
             let src = format!(
                 "IDS0001:{{\n\\SceneChg({transition},5,0,0,0,0,0)\n@1(\n  台词\n@@)\n}}/"
@@ -4151,23 +4245,56 @@ mod tests {
             let script = scn_parser::parse(&src).expect("应能解析");
             let mut d = AdvDriver::new(script);
             d.start_first().expect("应能启动");
-            assert!(
-                matches!(d.advance().expect("应能推进"), Advance::NextLine),
-                "`\\SceneChg({transition})` 不该阻塞"
-            );
+            let first = d.advance().expect("应能推进");
             assert_eq!(d.state().transition, Some(transition));
-            // 过渡种类 1/2 排一段 600 ms 淡变；3（瞬切）什么都不排。
             if want_color >= 0 {
+                // ── 黑场 / 白场：两段各 600 ms，淡出期与淡入期脚本都停住 ──
+                match first {
+                    Advance::Transition { ms } => assert_eq!(
+                        ms,
+                        2 * SCENE_TRANSITION_MS,
+                        "transition {transition} 必须阻塞**两段**淡变（2 × 600），\
+                         只卡一段会让淡入期间就吐出下一屏台词"
+                    ),
+                    other => panic!(
+                        "`\\SceneChg({transition})` 处在淡出期（adv+308 = 2，\
+                         不在守卫 {{0x424082/0x424088}} 要的 {{1,3}} 里），\
+                         脚本必须停住，实际 {other:?}",
+                    ),
+                }
                 assert_eq!(
                     d.state().effects,
-                    vec![EffectCommand::SceneFade { color: want_color }],
-                    "transition {transition} 应当排一段 {} 色的 600 ms 淡变",
+                    vec![EffectCommand::SceneFadeOut { color: want_color }],
+                    "transition {transition} 必须排**淡出**（SetEffect(1) @0x424057），\
+                     并带上 {} 色",
                     if want_color == 1 { "白" } else { "黑" }
                 );
+                // ★ 「脚本确实被卡住」的**内容侧**证据：紧跟的 @1 台词没被吃掉
+                assert!(
+                    d.state().lines.is_empty(),
+                    "淡出期不许把后面的 @1 文本块取出来 —— 那正是旧实现\
+                     「不阻塞」的表现（旧框旧字还没淡黑就换成了新一屏）"
+                );
+                // 淡变演完之后才继续取指
+                assert!(
+                    matches!(d.advance().expect("应能推进"), Advance::NextLine),
+                    "过渡结束之后脚本必须自己继续走"
+                );
+                assert!(
+                    !d.state().lines.is_empty(),
+                    "过渡结束之后必须真给出下一屏内容（`lines` 不许为空），实际 {:?}",
+                    d.state().lines
+                );
             } else {
+                // ── 瞬切：同帧完成，不排淡变、不阻塞 ──
+                assert!(
+                    matches!(first, Advance::NextLine),
+                    "transition {transition} 是瞬切（adv+308 直接 = 1 ⇒ 守卫立刻放行），\
+                     应当同帧给出台词"
+                );
                 assert!(
                     d.state().effects.is_empty(),
-                    "transition {transition} 是瞬切，不该排淡变"
+                    "transition {transition} 是瞬切，不该排任何淡变（`0x42439C` 分支不调 SetEffect）"
                 );
             }
         }
@@ -4210,7 +4337,12 @@ mod tests {
         );
         assert_eq!(d.state().transition, Some(3));
 
-        assert!(matches!(d.advance().expect("应能推进"), Advance::NextLine));
+        // 第二条是**黑场**（transition 1）⇒ 这一次 `advance()` 交出的是阻塞性
+        // 过渡（两段各 600 ms），不是内容 —— 序号照样只涨 1。
+        match d.advance().expect("应能推进") {
+            Advance::Transition { ms } => assert_eq!(ms, 2 * SCENE_TRANSITION_MS),
+            other => panic!("`\\SceneChg(1,…)` 必须报阻塞性 Transition，实际 {other:?}"),
+        }
         assert_eq!(d.state().scene_chg_seq, 2, "第二条 \\SceneChg ⇒ 序号 2");
         assert_eq!(d.state().transition, Some(1));
 

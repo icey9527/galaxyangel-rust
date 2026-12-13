@@ -1260,6 +1260,16 @@ struct AdvScene {
     /// 连续多帧 `transition` 都是 `Some(3)`，靠值比较会把锁存位**每帧重置一次**
     /// （于是 `\SceneChg` → `\Wait` 那段里锁存位在第一帧就被抹掉）。
     seen_scene_chg_seq: u64,
+    /// ★ 切场「换图」的独立状态机（`Some` = 淡出还没走完，画面仍是旧背景）。
+    ///
+    /// 依据与「为什么不能挂在 `transition_pending` 上」见 [`SceneSwap`] 的文档。
+    /// 置位点：[`Self::sync_scene_chg_latch`]（`transition ∈ {1,2}`）；
+    /// 消费点：[`Self::sync_scene_swap`]（`Effects` 报「淡出到黑」那一帧）。
+    ///
+    /// ⚠ **不放进 `tick()` 的 `skip_held` 清理名单**（那里清
+    /// `transition_pending` / `transition_left` / `wait_left`）。
+    /// 它必须由自己的驱动源结束，否则 Ctrl 快进时背景永不切换。
+    scene_swap: Option<SceneSwap>,
     /// 自动播页（原版 `GameData+744`，`docs/31` §3.1）。
     ///
     /// `A` 键切换（`0x423BF7 call sub_426540`），`Esc` 会把它关掉
@@ -1437,6 +1447,21 @@ struct AdvScene {
     /// 用 `Option<SceneChange>` 而不是只存 `bg_id`，因为坐标变化也算换图
     /// （`docs/33` §2.3：`CGMan::Move(obj, arg3, arg4, 1)`）。
     bg_shown: Option<adv_driver::SceneChange>,
+    /// 背景**贴图里**现在装的是哪一条 `\SceneChg`（「已加载」而非「该显示」）。
+    ///
+    /// # 为什么与 `bg_shown` 分开存
+    ///
+    /// 切场时这两者**故意不同步**：`\SceneChg(1|2,…)` 到达时
+    /// [`Self::scene_swap`] 就把换图**推迟**到淡出走到全黑那一刻
+    /// （原版 `0x424353` 在 `sub_424070` 里，而 `sub_424070` 只在
+    /// `adv+308 ∈ {1,3}` 时执行）—— 也就是说 `bg_shown` 的写入时机
+    /// 与「贴图什么时候真的重传」是两件事。
+    ///
+    /// 拆开之后：`bg_shown` 由切场状态机（或瞬切时的立即采纳）写，
+    /// `bg_loaded` 只在 [`Self::push_background`] 真正重传贴图时写。
+    /// 重传判据是 `bg_shown != bg_loaded` —— 若两者合成一个字段，
+    /// 表现层就再也分不清「该换图了」与「图已经在贴图里了」。
+    bg_loaded: Option<adv_driver::SceneChange>,
     /// `Face.tbl` 解析结果。`None` = 表读不到，头像层整体降级（旧行为：空框）。
     face_table: Option<face::FaceTable>,
     /// 小头像的解码缓存（号 → 画布）。同一个人连续说话时不再重复解压解码。
@@ -1886,6 +1911,38 @@ fn narration_window_visibility(narration: bool, text_latched: bool) -> [(&'stati
     ]
 }
 
+/// `\SceneChg(1|2,…)` 的「换图」要等淡出走到全黑才做 —— 这个结构就是那段等待。
+///
+/// # 为什么必须是一个**独立状态机**，不能挂在 `transition_pending` 上
+///
+/// 原版换图的时机是「淡出定时器回调把 `adv+308` 写成 3」（`0x424431`），
+/// 而驱动侧走的是**引擎子状态**（`adv+304/308`），与「脚本这一帧取不取指」
+/// 是同一件事的两面。我们这边的对应物却有两个独立标志：
+///
+/// | 标志 | 语义 | 谁清它 |
+/// |---|---|---|
+/// | `transition_pending` | 「脚本在等这段过渡」 | `tick()` 到点清；**按住 Ctrl 时无条件清**（`0x41F5E0` 的等价物） |
+/// | `scene_swap` | 「画面还停在旧背景，等淡出到黑就换图」 | **只有 `Effects` 的淡出到点**（`sync_scene_swap`） |
+///
+/// 如果把换图挂在 `transition_pending` 上，**按住 Ctrl 快进**就会出现：
+/// `transition_pending` 被每帧清掉 ⇒ 那个「到点换图」的分支永远等不到 ⇒
+/// **背景永远不切换**（画面冻在旧图上，脚本却一路往下跑）。
+/// 这是 `docs/01` 事故 7 的同一形状：*判据混用 ⇒ 死锁*。
+///
+/// 所以换图有**自己的驱动源**：`Effects::take_scene_fade_out_reached_black()`
+/// （淡出到点的边沿），并且 `scene_swap.is_some()` 被列进
+/// [`AdvScene::busy`] —— 帧循环不会在等待期间睡着。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SceneSwap {
+    /// 紧接着的淡入半程用哪个颜色索引（`sub_424070` 的 `v22`：
+    /// `transition == 2` ⇒ `1`（白）/ 其它 ⇒ `0`（黑））。
+    ///
+    /// 存下来而不是在换图那一刻重新读 `state.transition`：`transition` 是
+    /// **粘性**的，Ctrl 快进下脚本可能已经消费了下一条 `\SceneChg`，
+    /// 那一刻读到的值属于**新的**那一条，颜色会串。
+    fade_color: i32,
+}
+
 /// 由 `AdvScene` 运行时字段解析当前 A/B/C 按钮组可见性（`docs/93-BC组按钮显示条件逆向.md`）。
 fn adv_button_visibility(
     mode: GameMode,
@@ -1957,6 +2014,7 @@ impl AdvScene {
             text_latched: false,
             text_seen: false,
             seen_scene_chg_seq: 0,
+            scene_swap: None,
             auto_mode: false,
             auto_speed: runtime_config.auto_speed,
             runtime_config,
@@ -1989,6 +2047,7 @@ impl AdvScene {
             bg_table,
             bg_tex: None,
             bg_shown: None,
+            bg_loaded: None,
             face_table,
             faces: face::MinifaceCache::new(),
             face_tex: None,
@@ -2388,13 +2447,136 @@ impl AdvScene {
             return;
         }
         self.seen_scene_chg_seq = seq;
+        // ★ 黑场 / 白场（`transition ∈ {1,2}`）：清字与藏窗**不是现在**做的。
+        //
+        // # 机器码依据（`[ASM-VERIFIED]`）
+        //
+        // 淡出那一段 `sub_424010`（`0x424010`–`0x424060`）**全程没有**
+        // `sub_425370` / `sub_427480` 的调用 —— 它只做三件事：
+        //
+        // ```asm
+        // 00424015  call 0x423ff0                 ; adv+304 = 2
+        // 00424043  mov dword ptr [ebx+0x134], 2  ; adv+308 = 2（淡出中）
+        // 00424057  call 0x429c40                 ; SetEffect(1) 淡出 600 ms
+        // ```
+        //
+        // 清槽藏窗（`0x42433C → 0x425370(0) → 0x42537A`，即 `9677 = 0`）排在
+        // `sub_424070` 的**第 4 步**，而 `sub_424070` 只在淡出**完之后**
+        // （`adv+308 = 3`，`0x424431`）才被调用 —— 所以那 600 ms 里
+        // **旧框与旧台词仍然在画**，只是跟着全屏遮罩一起变黑。
+        //
+        // ⇒ 这里**不清** `text_latched`，只登记「淡出完就换图」。
+        // 清槽与换图由 [`Self::sync_scene_swap`] 在淡出到黑那一刻一起做。
+        if matches!(transition, Some(1) | Some(2)) {
+            if self.runtime_config.skip_transitions {
+                // # 「关闭动画」这条调试/设置路径（`sub_427AA0` 把两段都折成 1 ms）
+                //
+                // 折成 1 ms 之后「淡出到黑」这个边沿几乎不可能被观察到
+                // （脚本在同一帧就连锁地走到底，甚至直接 `End`），
+                // 若还等它，画面会**永久停在旧背景**上。
+                // 所以这里一次做完三步：换图 + 清槽 + 不排淡入。
+                //
+                // ⚠ 如实标注：这条分支**没有**真机画面验收，只保证不卡在旧图。
+                self.scene_swap = None;
+                self.bg_shown = self.driver.state().scene_chg;
+                self.text_latched = false;
+            } else {
+                self.scene_swap = Some(SceneSwap {
+                    // `sub_424070` 的 `v22`：`transition == 2` ⇒ 1（白），否则 0（黑）。
+                    fade_color: if transition == Some(2) { 1 } else { 0 },
+                });
+            }
+            return;
+        }
+        // 以下保持既有语义（瞬切与其它取值）：
         // `0x42537A`：切场清字 → 锁存位清零（同一次调用里「清 17/3 槽 + 藏窗」）。
+        self.scene_swap = None;
         self.text_latched = false;
         // `0x42439C`：`transition == 3`（瞬切）强制置位。
         // 唯一分歧：还没出现过文字时不摆空框，见 `text_seen` 的文档。
         if transition == Some(3) && self.text_seen {
             self.text_latched = true;
         }
+    }
+
+    /// ★ 切场「换图」状态机：淡出走到全黑的那一帧，按原版顺序做三件事。
+    ///
+    /// # 原版 `sub_424070`（只列与我们相关的三步，顺序就是指令顺序）
+    ///
+    /// ```asm
+    /// ; ── 第 4 步：清槽 + 藏窗（9677 = 0）──
+    /// 0042433C  call 0x425370                     ; sub_425370(0)
+    /// 0042537A  mov  byte ptr [esi+0x25cd], 0     ; 9677 = 0 ⇒ 窗口全藏
+    /// 00425460  call 0x427480                     ; 立刻重算一次显隐
+    /// ; ── 第 5 步：换 +0xf07c(BG) / +0xf088(PLACE) ──
+    /// 00424353  …                                 ; 换背景
+    /// 00424371  …                                 ; 换名条
+    /// ; ── 第 8 步：起淡入 ──
+    /// 004243F7  mov dword ptr [ebx+0x134], 4      ; adv+308 = 4（淡入中）
+    /// 0042440B  call 0x429c40                     ; SetEffect(2) 淡入 600 ms
+    /// ```
+    ///
+    /// # ⚠ 为什么这个函数**不能**挂在 `transition_pending` 上
+    ///
+    /// `tick()` 里那一段 `if self.skip_held { … transition_pending = false; }`
+    /// 会在 Ctrl 快进的**每一帧**把过渡标志清掉（这是 `0x41F5E0` 的等价物：
+    /// 按住 Ctrl 时 `\Wait` / 阻塞性过渡都不等）。若换图依赖那个标志被观察到
+    /// 「到点」，按住 Ctrl 就永远等不到 ⇒ **背景永远不切换**（画面冻在旧图，
+    /// 脚本却一路往下跑）。这就是 `docs/01` 事故 7 的同一形状。
+    ///
+    /// 所以本函数的驱动源是
+    /// [`effects::Effects::take_scene_fade_out_reached_black`]
+    /// —— 淡出自己走到全黑这个**边沿**，与脚本推进完全解耦；
+    /// 同时 `scene_swap.is_some()` 进了 [`Self::busy`]，帧循环不会睡过去。
+    fn sync_scene_swap(&mut self) {
+        // ⚠ **无条件取走**锁存位（见 `take_scene_fade_out_reached_black` 的说明）：
+        // 若只在「有切场在等」时才取，残留的锁存位会让下一次切场在第一帧
+        // 就误判成「已经全黑」，整段淡出被跳过。
+        let reached_black = self.effects.take_scene_fade_out_reached_black();
+        let Some(swap) = self.scene_swap else {
+            return;
+        };
+        if !reached_black {
+            return;
+        }
+        self.scene_swap = None;
+        // ⚠ 下面 ① / ② 的**先后**与原版相反（原版是先清槽藏窗 `0x42433C`
+        // 再换指针 `0x424353`）。这一帧里不会发生任何绘制，两者之间也
+        // 没有任何可观察的状态，所以顺序不影响画面；这里按「先换图再清槽」
+        // 写是为了让三步读起来是「换图 → 清槽 → 淡入」这个玩家看得见的顺序。
+        // ① 换图（`0x424353` / `0x424371`）。
+        //    名条也随之切换：`push_place` 读的是 `bg_shown`，所以这一行同时
+        //    把名条换掉 —— 与 `0x424371` 换 `+0xf088(PLACE)` 是同一批。
+        self.bg_shown = self.driver.state().scene_chg;
+        // ② 清槽藏窗（`0x42537A` 的 `9677 = 0` + `0x425460` 的 `sub_427480(1)`）。
+        //    锁存位清零之后 `dialogue_window_visibility` 三个窗全关，
+        //    文字层也一个字都不画（槽已清空）。
+        self.text_latched = false;
+        // ③ 起淡入（`0x42440B` 的 SetEffect(2)，600 ms）。
+        self.effects.apply(effects::Command::SceneFadeIn {
+            color: swap.fade_color,
+        });
+    }
+
+    /// 这一帧该不该画**台词文字层**（原版「文字槽里有没有字」的等价物）。
+    ///
+    /// # 为什么单独一个方法
+    ///
+    /// 判据在 `sprites()` 里用，而 `sprites()` 要 `&mut Renderer`、单测跑不了。
+    /// 抽出来之后 [`scene_order_latch_tests`] 能直接问「这一帧画不画字」——
+    /// 否则「切场后旧台词还挂在新背景上」这种错误整批测试是假绿的。
+    ///
+    /// # 判据来源
+    ///
+    /// 原版切场时 `sub_425370(0)` 会把 17 槽（`+0x2614`）或 3 槽（`+0x2604`）
+    /// 的字符串**清空**（`0x42540B..0x425429` / `0x4253CA..`），渲染循环遍历到
+    /// 空串自然一个字都不画 —— 与我们「锁存位为 0 ⇒ 不画文字层」等价，
+    /// 因为 `adv+9677` 就是「槽里有字吗」的锁存。
+    ///
+    /// Backlog 例外：回顾态画的是另一张画布（`BS_WIN`），与文字槽无关，
+    /// 且进 Backlog 时脚本冻结、不可能发生切场。
+    fn text_layer_visible(&self) -> bool {
+        self.in_backlog || self.text_latched
     }
 
     /// 这一帧三个对话框窗口（`TELOP_WIN` / `TALK_WIN` / `FACE_WIN`）的显隐。
@@ -2523,6 +2705,17 @@ impl AdvScene {
         self.effects.set_time_scale_clamp(self.skip_held || self.runtime_config.skip_transitions);
         self.effects.tick(dt * 1000.0);
 
+        // ★ 切场「换图」（`sub_424070`）：淡出走到全黑那一刻才换背景 + 清槽 + 起淡入。
+        //
+        // # ⚠ 调用点位置是**故意的**，改它之前先读 [`Self::sync_scene_swap`] 的文档
+        //
+        // 必须在 `effects.tick()` **之后**（锁存位是 `tick` 里置的），
+        // 并且必须在下面那段 `transition_pending` 判断**之前/之外** ——
+        // 后者在 Ctrl 快进时会被整段清掉（`skip_held`），换图一旦挂在它上面
+        // 就会「按住 Ctrl 时背景永不切换」（`docs/01` 事故 7 的同一形状）。
+        // 这里是一个**无条件、每帧都跑**的独立状态机，驱动源只有效果层的时间轴。
+        self.sync_scene_swap();
+
         // 「跳过类」指令（`\movie`）之后的自动续跑 —— 见 `resume_after_skip` 的字段文档。
         //
         // 放在这里：此时本帧的 dt 已经算过、效果层已推进，
@@ -2562,12 +2755,17 @@ impl AdvScene {
         }
 
         // 阻塞性过渡的等待。到点了才允许 `advance()` 继续 —— 这是
-        // 原版 `\gFade` "脚本停住"的等价物（见 `transition_left` 的字段文档）。
+        // 原版 `\gFade` / `\SceneChg(1|2,…)` "脚本停住"的等价物
+        // （见 `transition_left` 的字段文档）。
         //
-        // 判据用 `transition_left` 而不是 `effects.fade_running()`：
-        // 后者对 `\SceneChg` 的 600 ms 淡变也返回 `true`，而那段**不该**
-        // 阻塞脚本（`\SceneChg` 只排队不置 `pending_blocking`，见 `advance()`）。
-        // 两者都到点才算完：`&&` 保证掉帧时不会出现"脚本走了、画面还在淡"。
+        // 判据用 `transition_left` **且** `!effects.fade_running()`：
+        // 前者是驱动层报上来的预算（`\gFade` 的 ms / `\SceneChg` 的 1200），
+        // 后者是效果层自己的时间轴。两者都到点才算完：`&&` 保证掉帧时
+        // 不会出现"脚本走了、画面还在淡"。
+        //
+        // ⚠ `\SceneChg(1|2,…)` 现在**也会**置 `pending_blocking`（1200 ms）：
+        // 原版 `sub_424070` 的守卫 `0x424082/0x424088` 要求 `adv+308 ∈ {1,3}`，
+        // 而淡出期 `= 2`、淡入期 `= 4` ⇒ 那 1200 ms 里脚本确实取不到指。
         if self.transition_pending && !self.in_backlog {
             self.transition_left -= dt * 1000.0;
             if self.transition_left <= 0.0 && !self.effects.fade_running() {
@@ -3716,6 +3914,11 @@ impl AdvScene {
             // 教训：`busy()` 的每一项都要问「**它自己的推进源**是不是被
             // `animate` 控制的」。是，就必须列进来；光看「有没有动画」会漏。
             || self.transition_pending
+            // ★ 切场在等淡出到黑（要换图）。推进源是 `Effects` 的淡出时间轴，
+            // 与 `transition_pending` **无关** —— 后者会被 Ctrl 快进清掉
+            // （`skip_held` 那段），而换图不能被跳过，否则画面冻在旧背景上。
+            // 见 [`Self::sync_scene_swap`] 的文档。
+            || self.scene_swap.is_some()
             || self.effects.fade_running()
             || !self.rat_layer.active_slots().is_empty()
             || !self.typing.is_page_done()
@@ -4504,6 +4707,19 @@ impl AdvScene {
             // 那里显式用 `DialogueLayout::BACKLOG`（`(92, 36)`），
             // 不再靠伪造 `dialogue_kind = "0"` 去借旁白版式。
             self.backlog_text_canvas(font)
+        } else if !self.text_layer_visible() {
+            // ★ 切场「清槽」的等价物（`0x42433C → 0x425370(0) → 0x42537A`）。
+            //
+            // 原版把 17 槽（TELOP）或 3 槽（TALK）里的字符串**清空**，
+            // 之后渲染循环遍历到空串自然一个字都不画。我们是「锁存位为 0
+            // ⇒ 文字层整张空画布」—— 判据同源（`adv+9677` 就是「槽里有字吗」）。
+            //
+            // 为什么不能只靠 `dialogue_window_visibility` 藏框：框是底板，
+            // 文字层是**另一次**绘制。只藏框会让「无框但有字」——正是
+            // 玩家报过的「切场后旧台词还挂在新背景上」。反过来，
+            // 淡入期间（`text_latched == 0`）也必须是这张空画布，
+            // 才符合「屏幕上无框无字，等下一条文本块到达框和字同帧出现」。
+            fmt_font::Canvas::new(SCREEN_WIDTH, SCREEN_HEIGHT)
         } else {
             let mut c = adv_text::render_adv_layer_typed(
                 font,
@@ -4646,10 +4862,14 @@ impl AdvScene {
     ///
     /// # 什么时候重新加载
     ///
-    /// `driver.state().scene_chg` 变了才换图。判据用 `Copy` 的
-    /// [`adv_driver::SceneChange`] 整体比较，而不是只比 `bg_id` ——
-    /// 原版同一张图换坐标也是合法的 `\SceneChg`（`docs/33` §2.3 的
+    /// `bg_shown`（这一帧该显示哪一张）变了、且贴图里装的不是它时才换图。
+    /// 判据用 `Copy` 的 [`adv_driver::SceneChange`] 整体比较，而不是只比
+    /// `bg_id` —— 原版同一张图换坐标也是合法的 `\SceneChg`（`docs/33` §2.3 的
     /// `CGMan::Move(obj, arg3, arg4, 1)` 每次都会调）。
+    ///
+    /// ⚠ `bg_shown` **不是**「驱动里最新的 `\SceneChg`」：黑场/白场切场
+    /// （`transition ∈ {1,2}`）期间它仍是旧图，由
+    /// [`Self::sync_scene_swap`] 在淡出到全黑那一刻才改写。见字段文档。
     ///
     /// # 为什么整张图只在切换时上传一次
     ///
@@ -4664,11 +4884,27 @@ impl AdvScene {
         renderer: &mut Renderer,
         shake: (i32, i32),
     ) {
-        let want = self.driver.state().scene_chg;
+        // ── ① 采纳新背景（原版 `0x424353` 换 `+0xf07c`）────────────────────
+        //
+        // **没有**切场在等淡出时立刻跟随驱动：首次出现、瞬切（`transition == 3`）、
+        // 以及没有过渡的换图都在这里一帧到位。
+        //
+        // 有切场在等时**不采纳** —— 那一段由 [`Self::sync_scene_swap`] 在淡出
+        // 走到全黑那一刻写 `bg_shown`。原版同理：`0x424353` 在 `sub_424070` 里，
+        // 而 `sub_424070` 只在 `adv+308 ∈ {1,3}` 时执行（淡出期是 2），
+        // 所以淡出那 600 ms 里背景**还是旧的**，只是被整片遮罩盖住变黑。
+        if self.scene_swap.is_none() {
+            self.bg_shown = self.driver.state().scene_chg;
+        }
 
-        // 换了（含首次出现）就重新取图
-        if want != self.bg_shown {
-            self.bg_shown = want;
+        // ── ② 贴图里装的不是这一张就重传 ──────────────────────────────
+        //
+        // 判据用 `bg_loaded`（贴图内容）而不是 `driver.state().scene_chg`：
+        // 采纳只决定「该显示哪一张」，重传才决定「贴图里是哪一张」。
+        // 两者分开之后，切场可以在淡出期间只改前者、到全黑时才让后者跟上。
+        if self.bg_shown != self.bg_loaded {
+            self.bg_loaded = self.bg_shown;
+            let want = self.bg_loaded;
             // **不清 `bg_tex`**：句柄要跨背景保留，才能用 `update_texture`
             // 原地覆盖同一张贴图（否则每次都 `upload` 就泄漏，理由见下面
             // `Ok(img)` 分支的注释）。
@@ -4768,7 +5004,7 @@ impl AdvScene {
             //
             // 这里在绘制时叠加偏移而不是改 `bg_shown`：基准坐标是脚本状态，
             // 偏移是瞬时表现，混进 `bg_shown` 会让
-            // 「`bg_shown != want` 就重载图」那条判据每帧都成立，
+            // 「`bg_shown != bg_loaded` 就重载图」那条判据每帧都成立，
             // 于是每帧都解压一张 1.2 MB 的背景。
             sprites.push(SpriteDraw::new(
                 tex,
@@ -5378,7 +5614,11 @@ impl AdvScene {
     /// 名条不该重取 —— 两者判据本来就不同。
     fn push_place(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
         let state = self.driver.state();
-        let bg_id = state.scene_chg.map(|sc| sc.bg_id).or(state.block_open);
+        // 名条跟**已显示的背景**走，而不是跟驱动里最新的 `\SceneChg` 走：
+        // 原版换名条是 `sub_424070` 的第 5 步（`0x424371` 换 `+0xf088`），
+        // 与换背景（`0x424353`）是**同一批**、同一个时机。
+        // 用 `driver.state().scene_chg` 会让黑场切场时「新地名条先出、背景还是旧的」。
+        let bg_id = self.bg_shown.map(|sc| sc.bg_id).or(state.block_open);
         if bg_id != self.place_shown {
             self.place_shown = bg_id;
             let Some(bg_id) = bg_id else { return };
@@ -6254,10 +6494,11 @@ mod busy_tests {
             "skip_held（Ctrl 按住快进，每帧推进一屏）",
             "page_cursor.blinking()（▼ 等待点击闪烁，`.tan` 帧按 dt 推进）",
             "auto_layer.animating()（Auto 按钮 l 层 `.tan` 帧按 dt 推进）",
+            "scene_swap.is_some()（切场等淡出到黑再换图，驱动源是效果层时间轴）",
         ];
         assert_eq!(
             time_driven.len(),
-            11,
+            12,
             "时间驱动状态的清单变了？{}",
             "如果你新增了一项，请同时确认它被 busy() 覆盖，然后更新这个数"
         );
@@ -6267,6 +6508,10 @@ mod busy_tests {
             "auto_layer.animating()",
             "page_cursor.blinking()",
             "rat_layer.active_slots()",
+            // ★ 切场换图：它**不是**动画（淡出演完画面就静止在全黑），
+            // 所以「画面在不在动」这条直觉判据抓不到它。漏了就是
+            // 「按住 Ctrl 时背景永不切换」（见 `sync_scene_swap` 的文档）。
+            "scene_swap.is_some()",
         ] {
             assert!(
                 time_driven.iter().any(|line| line.contains(must)),
@@ -7305,6 +7550,25 @@ mod narration_window_tests {
 }
 
 #[cfg(test)]
+impl AdvScene {
+    /// 单测专用：按 ~60 fps（16 ms 一帧）推进 `ms` 毫秒。
+    ///
+    /// # 为什么按帧推进，而不是一次传一大段 `dt`
+    ///
+    /// `tick()` 里有多处「到点才做一件事」的分支（淡出到点换图、过渡到点
+    /// 恢复取指、`\Wait` 到点推进）。一次性传 600 ms 会让这些分支只走一次，
+    /// 掩盖掉真实帧序列里的时序错误；而 16 ms 一帧正是 `on_frame` 的实际节奏。
+    fn tick_ms(&mut self, ms: f32) {
+        let mut left = ms;
+        while left > 0.0 {
+            let step = left.min(16.0);
+            self.tick(step / 1000.0);
+            left -= step;
+        }
+    }
+}
+
+#[cfg(test)]
 mod scene_order_latch_tests {
     //! 切场时「谁先谁后」：锁存位 [`AdvScene::text_latched`]（原版 `adv+9677`）。
     //!
@@ -7424,21 +7688,52 @@ mod scene_order_latch_tests {
         );
     }
 
-    /// ★ 黑场/白场切场（`transition ∈ {1,2}`）清字后旁白框**消失**。
+    /// ★ 黑场/白场切场（`transition ∈ {1,2}`）：淡出期旧框**还在**，
+    /// 到全黑那一刻才清槽藏窗并换图，淡入期无框无字。
     ///
-    /// 原版 `0x42433C → 0x425370(0) → 0x42537A` 把 `adv+9677` 清 0，
-    /// 并且 `0x425460` 立刻 `sub_427480(1)` 把所有窗口藏掉。
-    /// 在 1/2 这条路径上**没有任何地方**把 9677 再置回来 ——
-    /// 要等 600 ms 淡出 + 换图 + 600 ms 淡入之后，下一条文本块
-    /// 才在 `0x424630` 置 1。
+    /// # 原版时序（`[ASM-VERIFIED]`，逐段列地址）
     ///
-    /// 所以「切场 → 旁白框还在」是明确的 bug（玩家看到的就是这个）。
+    /// ```asm
+    /// ; ── 淡出段：sub_424010（0x424010 … 0x424060）──
+    /// 00424015  call 0x423ff0                 ; adv+304 = 2
+    /// 00424043  mov dword ptr [ebx+0x134], 2  ; adv+308 = 2（淡出中）
+    /// 00424057  call 0x429c40                 ; SetEffect(1) 600 ms
+    ///                 ← ★ 这一段**没有** sub_425370 / sub_427480 调用
+    /// ; ── 淡出完：定时器回调 sub_424420 ──
+    /// 00424431  mov dword ptr [ebx+0x134], 3  ; adv+308 = 3
+    /// ; ── sub_424070：换图阶段（守卫 0x424082/0x424088 要求 308 ∈ {1,3}）──
+    /// 0042433C  call 0x425370                 ; sub_425370(0)
+    /// 0042537A  mov byte ptr [esi+0x25cd], 0  ; ★ adv+9677 = 0（清槽 + 藏窗）
+    /// 00425460  call 0x427480                 ; 立刻重算一次显隐
+    /// 00424353  …                             ; ★ 换 +0xf07c（新背景）
+    /// 004243F7  mov dword ptr [ebx+0x134], 4  ; adv+308 = 4（淡入中）
+    /// 0042440B  call 0x429c40                 ; SetEffect(2) 600 ms
+    /// ```
+    ///
+    /// ⇒ 玩家看到的是四段：**旧框旧字跟着淡黑 → 全黑无框 → 新图淡入仍无框
+    /// → 下一条文本块到达时框和字同帧出现**（`0x42495F` 的 `sub_427480(1)`）。
+    ///
+    /// # 这条测试以前钉的是错的
+    ///
+    /// 旧版本在 `advance()` 之后**立刻**断言 `!text_latched`。那等于要求
+    /// 「淡出期一开始框就没了」—— 而原版淡出段根本不碰文字槽。
+    /// 旧断言其实是被「驱动层不阻塞、换图即时」的旧实现凑巧满足的。
+    /// 现在驱动层按 `0x424082/0x424088` 的守卫停住 1200 ms，
+    /// 旧断言就不再成立 —— **错的是旧断言，不是新实现**。
+    ///
+    /// 断言分成四段，对应四个可观察的时刻（缺一段就漏一种时序 bug）：
+    /// 1. 淡出期：锁存位**仍为真**、三个窗口**仍开**、背景**仍是旧图**
+    /// 2. 到黑：锁存位清 0、三窗全关
+    /// 3. 换图：`bg_shown` 变成新 BG（驱动里早就写好了，但表现层推迟采纳）
+    /// 4. 淡入期：仍无框无字，脚本也不推进
     #[test]
     fn scene_change_clears_the_latch_and_hides_the_box() {
         let mut scene = make_scene(
             "IDS0001:{\n@0(\n旁白一\n@@)\n\\SceneChg(1,699,0,0,0,0,0)\n\\Wait(0.3)\n@0(\n旁白二\n@@)\n}/",
         );
         assert!(scene.text_latched, "前提：首屏锁存位为真");
+        assert!(window_shown(&scene, "TELOP_WIN"), "前提：首屏旁白框在");
+        assert_eq!(scene.bg_shown, None, "前提：首屏还没有背景");
 
         let seq_before = scene.driver.state().scene_chg_seq;
         scene.advance();
@@ -7449,15 +7744,348 @@ mod scene_order_latch_tests {
             "前提：这一次 advance 必须真的消费了一条 \\SceneChg"
         );
         assert_eq!(scene.driver.state().transition, Some(1));
+        // 驱动层已经把新背景写进状态了 —— 但表现层还没采纳（见下面第 3 段）。
+        assert_eq!(
+            scene.driver.state().scene_chg.map(|sc| sc.bg_id),
+            Some(699),
+            "前提：驱动层必须立刻记下新 BG 号"
+        );
+        assert!(
+            scene.transition_pending,
+            "`\\SceneChg(1,…)` 必须进入阻塞性过渡（两段 600 ms）—— \
+             守卫 0x424082/0x424088 只在 adv+308 ∈ {{1,3}} 时放行，\
+             淡出期是 2、淡入期是 4，脚本取不到指"
+        );
+
+        // ── 段 1：淡出期（旧框旧字跟着淡黑）─────────────────────────────
+        assert!(
+            scene.text_latched,
+            "淡出 600 ms 期间锁存位**必须仍为真**：`sub_424010` 全程没有 \
+             `sub_425370` 调用（清槽排在 `sub_424070` 第 4 步，要等淡出完）—— \
+             清零太早会让旧框在淡出中途就消失"
+        );
+        assert!(
+            window_shown(&scene, "TELOP_WIN"),
+            "淡出期旁白框必须还在（它要跟着一起变黑）"
+        );
+        assert_eq!(
+            scene.bg_shown, None,
+            "淡出期背景必须还是旧图：换图 `0x424353` 在 `sub_424070` 里，\
+             而 `sub_424070` 在淡出完（`0x424431` 置 308 = 3）之前根本不会执行"
+        );
+        assert!(
+            scene.scene_swap.is_some(),
+            "必须登记「淡出完就换图」，否则 Ctrl 快进清掉 transition_pending 后没人换图"
+        );
+
+        // 效果层要真的开始淡出：单测里没有 `Renderer`，`sprites()` 不会被调用，
+        // 所以手动把驱动排队的指令交给 `Effects`（同 `ctrl_press_during_the_fade_*`）。
+        drain_effects(&mut scene);
+        assert!(scene.effects.fade_running(), "前提：淡出真的开始了");
+
+        // 走到 300 ms：仍在淡出中，一切照旧。
+        scene.tick_ms(300.0);
+        assert!(scene.text_latched && window_shown(&scene, "TELOP_WIN"));
+        assert!(
+            scene.text_layer_visible(),
+            "淡出期旧台词必须还在画（它要跟着框一起变黑）"
+        );
+        assert_eq!(scene.bg_shown, None, "淡出走到一半不许换图");
+
+        // ── 段 2 + 段 3：到全黑 ⇒ 清槽藏窗 + 换图 + 起淡入 ────────────────
+        scene.tick_ms(320.0); // 累计 620 ms > 600 ms
         assert!(
             !scene.text_latched,
-            "黑场切场必须把锁存位清 0（`0x42537A`）—— 1/2 这条路径上没人把它置回来"
+            "到全黑必须把锁存位清 0（`0x42537A`）—— 1/2 这条路径上没人把它\
+             置回来，要等下一条文本块在 `0x424630` 置 1"
         );
         for key in ["TELOP_WIN", "TALK_WIN", "FACE_WIN"] {
             assert!(
                 !window_shown(&scene, key),
-                "{key} 在切场清字后必须藏起来（`0x425460` 的 `sub_427480(1)`）"
+                "{key} 在清槽藏窗后必须藏起来（`0x425460` 的 `sub_427480(1)`）"
             );
+        }
+        assert_eq!(
+            scene.bg_shown.map(|sc| sc.bg_id),
+            Some(699),
+            "到全黑必须换图（`0x424353`）—— 这是「背景永远不切换」那个死锁的正面证据"
+        );
+        assert!(
+            scene.scene_swap.is_none(),
+            "换完图状态机必须清零，否则 `busy()` 永远为真、帧循环空转"
+        );
+        assert!(scene.effects.fade_running(), "换图之后必须起淡入（`0x42440B`）");
+
+        // ── 段 4：淡入期屏幕上无框无字，脚本也不许推进 ───────────────────
+        let pages_before = scene.pages_shown;
+        let lines_before = scene.driver.state().lines.clone();
+        scene.tick_ms(400.0); // 仍在 1200 ms 的阻塞窗口内
+        assert!(
+            !scene.text_latched && !window_shown(&scene, "TELOP_WIN"),
+            "淡入期间必须仍然无框（框要等下一条文本块）"
+        );
+        assert!(
+            !scene.text_layer_visible(),
+            "淡入期间文字层必须一个字都不画 —— 只藏框不藏字就是\
+             「无框但有字」，玩家会看到旧台词浮在新背景上"
+        );
+        assert_eq!(
+            scene.pages_shown, pages_before,
+            "淡入期间脚本不许推进（`{}` → `{}`）：adv+308 = 4 不在守卫要的 {{1,3}} 里",
+            pages_before, scene.pages_shown
+        );
+        assert_eq!(
+            scene.driver.state().lines,
+            lines_before,
+            "淡入期间 `state.lines` 不许变 —— 否则就是「无框但有字」"
+        );
+    }
+
+    /// ★ 淡入期间脚本**完全不推进**，而且 1200 ms 之后**自己会恢复**。
+    ///
+    /// # 两半缺一不可
+    ///
+    /// 前半（`pages_shown` 不涨、`state.lines` 不变）证明「淡入期确实被卡住」；
+    /// 后半（越过 1200 ms 之后真的推进了）证明这叫**阻塞**而不是**死锁**。
+    /// 只断言前半的话，一个「永远不推进」的实现也能通过 —— 那正是
+    /// `docs/01` 事故 7 的形状。
+    ///
+    /// # 依据
+    ///
+    /// `sub_424070` 的守卫 `0x424082` / `0x424088` 要求 `adv+308 ∈ {1,3}`：
+    /// 淡入期 `adv+308 = 4`（`0x4243F7`）⇒ 整个换图流程一次都不执行，
+    /// 脚本取不到指。只有淡入演完（`sub_424420` 的定时器把 308 归到可推进态）
+    /// 才会继续。两段各 600 ms，所以总预算是 1200 ms。
+    #[test]
+    fn fade_in_period_does_not_advance_the_script() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@0(\n旁白一\n@@)\n\\SceneChg(1,705,0,0,0,0,0)\n@0(\n旁白二\n@@)\n}/",
+        );
+        scene.advance();
+        drain_effects(&mut scene);
+
+        // 走到淡入期（越过淡出 600 ms，但远未到 1200 ms）。
+        scene.tick_ms(700.0);
+        assert!(
+            scene.bg_shown.is_some(),
+            "前提：淡出已经到点、图已经换过（否则不是在测淡入期）"
+        );
+        assert!(scene.transition_pending, "前提：1200 ms 预算还没走完");
+        let pages_before = scene.pages_shown;
+        let lines_before = scene.driver.state().lines.clone();
+
+        // 再走 400 ms（累计 1100 ms < 1200 ms）：这一段是淡入。
+        let mut cursor_moved = false;
+        for _ in 0..25 {
+            scene.tick(0.016);
+            if scene.bg_shown != scene.driver.state().scene_chg {
+                cursor_moved = true;
+            }
+        }
+        assert!(
+            !cursor_moved,
+            "前提：淡入期间表现层不许再换图（换图只在淡出到点时发生一次）"
+        );
+        assert_eq!(
+            scene.pages_shown, pages_before,
+            "淡入期间 `pages_shown` 不许涨（`{}` → `{}`）：adv+308 = 4 不在守卫 {{1,3}} 里",
+            pages_before, scene.pages_shown
+        );
+        assert_eq!(
+            scene.driver.state().lines,
+            lines_before,
+            "淡入期间 `state.lines` 不许变 —— 否则「无框但有字」就是从这里来的"
+        );
+        assert!(
+            !scene.text_layer_visible(),
+            "淡入期间文字层必须空（清槽之后还没有新文字）"
+        );
+
+        // ── 后半：越过 1200 ms 必须自己恢复推进（阻塞 ≠ 死锁）────────────
+        scene.tick_ms(300.0); // 累计 ≈ 1400 ms
+        assert!(
+            scene.pages_shown > pages_before,
+            "两段淡变演完之后脚本必须自己继续走（`{}` → `{}`）—— \
+             否则这是死锁而不是阻塞",
+            pages_before, scene.pages_shown
+        );
+        assert!(
+            scene.text_latched && window_shown(&scene, "TELOP_WIN"),
+            "下一块文本块到达时，锁存位与框必须同帧回来（`0x424630` + `0x42495F`）"
+        );
+    }
+
+    /// ★ 瞬切（`transition == 3`）**不产生任何 SceneFade**。    ///
+    /// # 机器码依据（`[ASM-VERIFIED]`）
+    ///
+    /// ```asm
+    /// 00424043  …                             ; trans ∈ {1,2} 才走这条（置 308 = 2 + SetEffect(1)）
+    /// 00424060  mov …, 1                      ; ★ else 分支：adv+308 = 1（瞬切），**不调 SetEffect**
+    /// 0042439C  mov byte ptr [ebx+0x25cd], 1  ; trans == 3：强制置 1
+    /// 004243AA  mov dword ptr [ebx+0x134], 0  ; adv+308 = 0（立刻可推进）
+    /// ```
+    ///
+    /// 瞬切是**同帧**完成的：不排队淡出、不阻塞、不经过「等淡出到黑再换图」。
+    /// 若给它也排一段 `SceneFadeOut`，玩家会看到「瞬切变成 1.2 秒黑场」——
+    /// 而全库 891/1306 次 `\SceneChg` 是瞬切，那样会把绝大多数切场变成黑场。
+    #[test]
+    fn instant_transition_queues_no_scene_fade() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@0(\n旁白一\n@@)\n\\SceneChg(3,062,0,0,0,0,0)\n\\Wait(0.3)\n@0(\n旁白二\n@@)\n}/",
+        );
+        assert!(scene.text_latched, "前提：首屏有字");
+        let seq_before = scene.driver.state().scene_chg_seq;
+
+        scene.advance();
+
+        assert_eq!(
+            scene.driver.state().scene_chg_seq,
+            seq_before + 1,
+            "前提：必须真的消费了一条 \\SceneChg"
+        );
+        assert_eq!(scene.driver.state().transition, Some(3));
+        assert!(
+            scene.driver.state().effects.is_empty(),
+            "瞬切不许排队任何画面效果（`0x424060` 的 else 分支不调 `sub_429C40`），\
+             实际 {:?}",
+            scene.driver.state().effects
+        );
+        assert!(
+            scene.scene_swap.is_none(),
+            "瞬切不经过「等淡出到黑再换图」那条路"
+        );
+        assert!(
+            !scene.transition_pending,
+            "瞬切不阻塞脚本（`0x4243AA` 直接把 adv+308 置 0）"
+        );
+    }
+
+    /// ★ 背景换图的**边沿**：淡出没走完之前 `bg_shown` 一直是旧图。
+    ///
+    /// 与 [`scene_change_clears_the_latch_and_hides_the_box`] 的段 1/3 配对，
+    /// 单独列出是因为它钉的是**背景层**（另一组字段）：
+    /// `bg_shown` 与 `driver.state().scene_chg` 在淡出期**故意不同步**。
+    #[test]
+    fn background_swap_happens_only_after_the_fade_out_finishes() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@1(\n台词一\n@@)\n\\SceneChg(1,701,0,0,0,0,0)\n@1(\n台词二\n@@)\n}/",
+        );
+        scene.advance();
+        drain_effects(&mut scene);
+        assert_eq!(
+            scene.driver.state().scene_chg.map(|s| s.bg_id),
+            Some(701),
+            "前提：驱动层已经记下新 BG"
+        );
+
+        // 淡出未走完：表现层仍是旧图（这里首屏没有背景，所以是 None）
+        for _ in 0..30 {
+            scene.tick(0.016); // 480 ms，还没到 600
+            assert_eq!(
+                scene.bg_shown, None,
+                "淡出没走完就换图 ⇒ 玩家会看到「背景先跳、黑幕后到」"
+            );
+        }
+        // 越过 600 ms
+        scene.tick_ms(200.0);
+        assert_eq!(
+            scene.bg_shown.map(|s| s.bg_id),
+            Some(701),
+            "淡出到全黑必须换图（`0x424353`）"
+        );
+    }
+
+    /// ★ 安全网：**按住 Ctrl（`skip_held`）时切场仍然会换图**。
+    ///
+    /// # 为什么必须有这一条（死锁形状）
+    ///
+    /// `tick()` 里那段 `if self.skip_held { transition_pending = false; … }`
+    /// 是 `0x41F5E0` 的等价物：按住 Ctrl 时 `\Wait` 与阻塞性过渡都不等。
+    /// 若「换图」挂在 `transition_pending` 上（或挂在「过渡到点」那个分支里），
+    /// Ctrl 每帧清一次，「到点」永远观察不到 ⇒ **背景永远不切换**，
+    /// 脚本却一路往下跑 —— 画面冻在旧图上。
+    ///
+    /// 这是 `docs/01` 事故 7 的同一形状：**判据混用 ⇒ 死锁**。
+    ///
+    /// # 它为什么真的能防住
+    ///
+    /// 1. 把 `skip_held` 置真并**跑满**一整个 1200 ms 窗口：这期间
+    ///    `transition_pending` 会被清掉几十次。下面**显式断言它确实被清**，
+    ///    否则「Ctrl 没生效」会让本测试变成假绿（只绿不测）；
+    /// 2. 换图的唯一驱动源是 `Effects::take_scene_fade_out_reached_black()`
+    ///    （淡出边沿），与 `transition_pending` 没有任何关系；
+    /// 3. 断言落在 `bg_shown` 这个**生产代码真的会写**的字段上 ——
+    ///    `sync_scene_swap` 写它、`push_background` 读它，不是测试自造的量；
+    /// 4. `scene_swap` 与 `bg_shown` 的组合能区分「换图了」与「只是清了标志」：
+    ///    只有前者会让 `bg_shown` 变成新 BG。
+    #[test]
+    fn ctrl_skip_still_swaps_the_background_after_the_fade_out() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@1(\n台词一\n@@)\n\\SceneChg(1,703,0,0,0,0,0)\n@1(\n台词二\n@@)\n@1(\n台词三\n@@)\n}/",
+        );
+        // 玩家按下 Ctrl。直接置位而不是走 `handle(SkipHeld(true))`：
+        // 那条路径会先推进一屏，掩盖本测试要钉的 **tick** 路径
+        // （与 `ctrl_hold_with_idle_typewriter_advances_on_tick` 同一取舍）。
+        scene.skip_held = true;
+        scene.driver.set_skip_held(true);
+
+        scene.advance();
+        drain_effects(&mut scene);
+        assert!(
+            scene.scene_swap.is_some(),
+            "前提：切场必须已经登记「等淡出换图」（否则本测试什么也没测）"
+        );
+        assert_eq!(scene.driver.state().scene_chg.map(|s| s.bg_id), Some(703));
+
+        // 跑 200 ms。Ctrl 下淡出被 `sub_427AA0` 的钳制折到 1 ms，
+        // 所以远够；同时 transition_pending 会被 tick 每帧清掉。
+        let mut cleared = false;
+        for _ in 0..13 {
+            scene.tick(0.016);
+            if !scene.transition_pending {
+                cleared = true;
+            }
+        }
+        assert!(
+            cleared,
+            "前提：Ctrl 必须真的把 transition_pending 清掉 —— 否则本测试没复现死锁现场"
+        );
+        assert_eq!(
+            scene.bg_shown.map(|s| s.bg_id),
+            Some(703),
+            "★ 按住 Ctrl 切场也必须换图。换图若挂在 `transition_pending` 上，\
+             Ctrl 每帧清它 ⇒ 换图永远等不到 ⇒ 画面冻在旧图、脚本却继续跑\
+             （docs/01 事故 7 的同一形状）"
+        );
+        assert!(
+            scene.scene_swap.is_none(),
+            "换完图状态机必须清零（否则 `busy()` 永远为真）"
+        );
+        assert!(
+            !scene.transition_pending,
+            "Ctrl 快进下过渡不许继续卡着脚本"
+        );
+    }
+
+    /// 把驱动排队的画面效果交给效果层（单测里没有 `Renderer`，`sprites()` 不跑）。
+    ///
+    /// 与 `ctrl_press_during_the_fade_actually_advances` 用的是同一条路径，
+    /// 而且**顺序与 `sprites()` 一致**：
+    ///
+    /// ```text
+    /// sprites(): effects.set_time_scale_clamp(skip_held || skip_transitions)
+    ///            → for cmd in driver.drain_effects() { effects.apply(cmd) }
+    /// ```
+    ///
+    /// 先同步钳制位再 apply 是必须的：Ctrl 快进下 `sub_427AA0` 会把 600 ms
+    /// 折成 1 ms，若顺序反了，淡出会以 600 ms 的时长排进去，
+    /// 「Ctrl 下切场很快通过」就复现不出来。
+    fn drain_effects(scene: &mut AdvScene) {
+        scene
+            .effects
+            .set_time_scale_clamp(scene.skip_held || scene.runtime_config.skip_transitions);
+        for cmd in scene.driver.drain_effects() {
+            scene.effects.apply(cmd);
         }
     }
 
