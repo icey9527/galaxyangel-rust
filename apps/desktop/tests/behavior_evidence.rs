@@ -1087,7 +1087,7 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 四、ADV 菜单（`apps/desktop/src/modes/adv/menu.rs`）
     // =====================================================================
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:876",
+        location: "apps/desktop/src/modes/adv/menu.rs:904",
         what: "菜单：Up / Left / BacklogPrev → 选中项上移",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -1096,7 +1096,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:880",
+        location: "apps/desktop/src/modes/adv/menu.rs:908",
         what: "菜单：Down / Right / BacklogNext → 选中项下移",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -1105,14 +1105,14 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:884",
+        location: "apps/desktop/src/modes/adv/menu.rs:912",
         what: "菜单：Wheel → 选中项上下移动",
         evidence: Evidence::Unverified {
             reason: "滚轮在原版确实被消费（docs/39:1103 的 0x004048A0），但「在菜单里滚轮 = 移动选中项」这一步没有任何文档把两者绑起来。docs/31:448 的菜单键位表只列了 Tab/Shift+Tab/Enter/Esc/方向，没提滚轮，所以这一步是移植侧补的。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:889",
+        location: "apps/desktop/src/modes/adv/menu.rs:917",
         what: "菜单：Confirm → 执行当前选中项",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -1121,7 +1121,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:896",
+        location: "apps/desktop/src/modes/adv/menu.rs:924",
         what: "菜单：PointerMove → 委托 `RatButtonManager::on_mouse_move_reported`（独占模式下 `PtCanClick` 逆序更新焦点切 `%sf` 并播悬停音 `ses_0001.wav`）",
         evidence: Evidence::MachineCode {
             doc: "97-2D界面虚表与音效高亮逆向.md",
@@ -1130,7 +1130,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:904",
+        location: "apps/desktop/src/modes/adv/menu.rs:932",
         what: "菜单：PointerLeave → 返回 `MenuEvent::Ignored`（外层已同步清零 `mouse_pos`）",
         evidence: Evidence::MachineCode {
             doc: "55-鼠标指针语义.md",
@@ -1139,7 +1139,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:907",
+        location: "apps/desktop/src/modes/adv/menu.rs:935",
         what: "菜单：Click → 委托 `RatButtonManager`（独占模式 + `PtCanClick` 逆序命中 `91..95`）执行，播确认音 `ses_0003.wav`，点空白处忽略",
         evidence: Evidence::MachineCode {
             doc: "92-CGMan按钮系统逆向.md",
@@ -1148,7 +1148,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:933",
+        location: "apps/desktop/src/modes/adv/menu.rs:961",
         what: "菜单：Esc → 触发 `SetEffect(2)` 退场动画（`t=11..23`）后关闭菜单并恢复 ADV（不播 `PlaySysSE(2)`）",
         evidence: Evidence::MachineCode {
             doc: "95-菜单动画与存取档按钮逆向.md",
@@ -1166,8 +1166,11 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:272",
-        what: "菜单：加载 `pqeff00.prm` 640×480 半透明黑遮罩并随 `.rat` 关键帧插值 alpha（0→127→0），按钮按 `visual_for` 切 `%sf`",
+        // 原来指向 `MENU_MASK_PRM` 常量 + `load_prm_mask`（已删）。
+        // 现在遮罩不再是「按名字特判 + 硬编码 640×480」的一张贴图，而是
+        // `.prm` 引用解析出的纯色四边形；改指这条分流本身（`quad.solid`）。
+        location: "apps/desktop/src/modes/adv/menu.rs:401",
+        what: "菜单：`pqeff00.prm` 640×480 半透明黑遮罩，颜色/alpha 取自 `.rat` 关键帧（0→127→0），以纯色四边形提交（`SceneQuad::argb()` + `SolidFill.additive`）",
         evidence: Evidence::MachineCode {
             doc: "95-菜单动画与存取档按钮逆向.md",
             line: 155,
@@ -1175,7 +1178,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:961",
+        location: "apps/desktop/src/modes/adv/menu.rs:989",
         what: "菜单：`select` 越界时**回绕**（首尾相接）",
         evidence: Evidence::Unverified {
             reason: "menu.rs 自己在注释里写「越界是否回绕没有直接证据」，然后按手感做了回绕。docs/31:412-417 的 sub_410AF0 反汇编只证明方向键调用 sub_402670/sub_4026E0，没有交代列表末端的行为。",
@@ -1734,7 +1737,7 @@ pub const PAGE_KEY_EDGE_SITES: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/minimal.rs:652",
+        location: "apps/desktop/src/modes/minimal.rs:642",
         what: "5 个模式共用：按住 `SkipHeld` 时帧推进 ×10（原版 `GetAsyncKeyState(17)` 判 Ctrl）",
         evidence: Evidence::MachineCode {
             doc: "98-最小模式辅助函数建档.md",
@@ -1872,7 +1875,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "9fb3fd8";
+pub const LEDGER_BASELINE_COMMIT: &str = "42a1d94";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {
@@ -2086,7 +2089,10 @@ const EXTRA_BEHAVIOR_MARKERS: &[&str] = &[
     "hit.icon",           // adv（A/B 组 ↕ / C 组未实现点击日志分派）
     "tick_auto_advance",  // adv（auto_mode 计时器推进）
     "shot_pending",       // adv（GA_SHOT_DIR 保活 1 帧写盘）
-    "MENU_MASK_PRM",      // adv/menu（pqeff00.prm 遮罩）
+    // 原来是 `MENU_MASK_PRM`（按名字特判 + 硬编码 640×480 的一张 1×1 贴图）。
+    // `.prm` 接线后那条路径已删，遮罩改为 `.rat` 引用解析出的纯色四边形，
+    // 落点是 `sprites()` 里查 `ids` **之前**的那条分流。
+    "quad.solid",         // adv/menu（pqeff00.prm 遮罩 → SpriteDraw::solid）
     "saveload_button_target", // router（pfscr00/pfscr10 按钮 210..242 分发）
     // ---- 2026-12（Step 3 Batch 3 / e98d7a1）新增 ----
     "in_backlog",            // adv（Esc ① 关闭 backlog）
