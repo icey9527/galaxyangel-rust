@@ -48,6 +48,57 @@ pub(super) fn rest_tick_for(scene_name: &str, rat: &fmt_rat::Rat, table: &Textur
     best_visible_tick(rat, table)
 }
 
+/// **入场动画是否还没播完** —— 原版在这段时间里把按钮管理器整个禁掉。
+///
+/// # 机器码依据（`Iks2DGrp.dll`，两个**不同**的调用点，不要合并成一个 `busy`）
+///
+/// 入场禁用（`SetEffect(1)`）：
+/// * `CGRatObj::Open`（`0x620942D0`）在末尾 `0x62094767..0x6209477F` 把本对象
+///   的虚表槽 `[eax+0x14]` 当 `SetEffect(this, 1, 0, 0, 0, 0)` 调一次
+///   （`push 0 ×4 / push 1 / mov ecx, ebp / call [eax+0x14]`，`retn 14h` = 5 个实参）；
+/// * `SetEffect(1)` 分支（`0x62094812..0x62094848`）把 `[esi+0x7C]` 清 `0x18` 再置 `0x03`、
+///   把 `tick`（`+0xA0`）归 0，然后 `0x62094847 push 0` → `0x62094848 call 0x62092F60`，
+///   `ecx = [esi+0x88]` 是按钮管理器 —— 实参 `0` = **禁用**；
+/// * `sub_62092F60(1)` 走 `or al,1` + `sub_62092D50` + `sub_620932A0`（把管理器挂回
+///   全局焦点链、逐按钮重算焦点），实参 `0` 走 `sub_62093AE0` + `sub_62092E20` +
+///   `and al,0FEh`（摘掉 + 清焦点）。所以禁用期**鼠标悬停/点击/键盘导航都不产生焦点**。
+///
+/// 入场解禁（`Update`，同一段逻辑的另一端）：
+/// * `CGRatObj::Update`（`0x62094A10`）在 `0x62094BB5..0x62094BD2` 判
+///   `tick + step >= [esi+0x98]`；`[esi+0x98]` 由 `Open` 从 `.rat` 头 `+0x0C` 读入
+///   （`0x62094349..0x620943C3`）—— **就是 `fade_in`**。到了就把 tick 钳到 `fade_in`、
+///   置停驻位 `0x04`；
+/// * 紧接着 `0x62094D03 test al,4` → `0x62094D11 push 1` → `0x62094D16 call 0x62092F60`
+///   = **解禁**，再 `0x62094D44 PostMessageA(hWnd, 0x4845, objHandle, 0)`。
+///
+/// 退场是**另一个**调用点（`SetEffect(2)`，`0x620947B0` 分支：`[esi+0xA0] = [esi+0x98]`
+/// 直接跳到 `fade_in`、`and ecx,0FFFFFFF4h` / `or ecx,10h`，再 `push 0` →
+/// `call 0x62092F60` 又禁一次），所以本函数只回答「入场」，退场另有
+/// `fading_out` 那道门（见 `SceneState::click_button` 顶部）。
+///
+/// # 为什么终点是 `rest_tick` 而不是某个毫秒常量
+///
+/// 原版的终点是 `.rat` 头的 `fade_in`，而 [`rest_tick_for`] 对一般场景返回的
+/// 正是 `fade_in`（`fade_in` 为 0 或畸形数据时才回退到「最完整的一帧」）。
+/// 本移植的入场时间轴在 `rest_tick` 封顶（`SceneState::advance_by`），所以
+/// 「tick 到了 `rest_tick`」= 「原版跑到 `fade_in`」。各界面实测
+/// （`tools/probe_rat.py`）：CONFIG `poscr01..04` = 27（≈450ms）、
+/// SAVELOAD `pfscr00/pfscr10` = 17（≈283ms）、DIALOG `pdscr00..05` = 12（≈200ms）、
+/// ALBUM `pxscr02` = 55 / 分类页 `pxscr03..08` = 52 / `pxscr09` = 48。
+///
+/// ⚠ **TITLE 是唯一例外**：`ptscr00.rat` 的 `fade_in` 是 60，但
+/// [`TITLE_REST_TICK`] 钉在 59（五个按钮在 59 全部不透明），所以标题的入场门禁
+/// 比原版早**一帧**（≈16ms）打开。这是既有 `TITLE_REST_TICK` 特判带来的
+/// **已知偏差**，不是新引入的：改成 60 就必须让入场定格帧从 59 变 60，
+/// 那会改变标题菜单的稳定截图，超出本次门禁修复的范围。
+///
+/// 返回 `true` = 此刻按钮管理器应当处于「禁用」状态（`sub_62092F60(0)` 的效果）。
+pub(super) fn entrance_in_progress(play_anims: bool, tick: u32, rest_tick: u32) -> bool {
+    // 没开动画（`--scene` 的定格预览、单测默认构造）时没有「入场期」可言，
+    // 场景一上来就处在静止帧 —— 与 `rest_tick_for` 的构造保持一致。
+    play_anims && tick < rest_tick
+}
+
 /// 一层 `.rat` 的**退场终点** tick。
 ///
 /// `Rat::end_tick()` 已经是「`fade_out` 非 0 就用它，为 0 才退到 `frame-1`」；

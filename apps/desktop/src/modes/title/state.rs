@@ -1431,6 +1431,21 @@ impl SceneState {
         self.fading_out
     }
 
+    /// 入场动画是否还没播完 —— 原版此时按钮管理器被**禁用**（`SetEffect(1)`）。
+    ///
+    /// 判据与出处全在 [`super::anim::entrance_in_progress`]（含机器码：
+    /// 禁用 `0x62094847 push 0` → `0x62094848 call 0x62092F60`；
+    /// 解禁 `0x62094D11 push 1` → `0x62094D16 call 0x62092F60`，触发条件是
+    /// `tick` 追平 `.rat` 头的 `fade_in`，即本移植的 `rest_tick`）。
+    ///
+    /// **不要**把它和 [`Self::is_fading_out`] 合并成一个模糊的 `busy`：
+    /// 原版是两处不同的调用点 —— 入场在 `SetEffect(1)` 里禁、到 `fade_in` 才启
+    /// （`0x62094D00..0x62094D44`），退场另走 `SetEffect(2)`（`0x620947B0` 分支）
+    /// 再禁一次。合并之后「入场还没起来就放行退场门禁」这类错会被掩盖。
+    pub(super) fn entrance_in_progress(&self) -> bool {
+        super::anim::entrance_in_progress(self.play_anims, self.tick, self.rest_tick)
+    }
+
     pub(super) fn in_modal(&self) -> bool {
         self.modal.is_some()
     }
@@ -2079,6 +2094,14 @@ impl SceneState {
     /// （`docs/01` 事故 7 的形状）。[`RatButtonManager::focus_button`] 返回
     /// [`FocusChange`]，`should_play_hover()` 就是「该不该播 `ses_0001.wav`」。
     pub(super) fn select(&mut self, delta: isize) {
+        // 入场期连焦点都拿不到：原版的方向键导航是
+        // `0x620934C0(dir)` → 在管理器的**焦点链**上找下一个 `CanFocus` 按钮，
+        // 而入场期管理器被 `sub_62092F60(btnmgr, 0)` 摘掉了
+        // （`sub_62093AE0` / `sub_62092E20`），链是空的 ⇒ 移动无效。
+        // 这里用同一道门挡住键盘游标，避免「画面还没亮、选中项已经在跳」。
+        if self.entrance_in_progress() {
+            return;
+        }
         // 鉴赏界面：键盘游标在**两张 `.rat` 的按钮**之间走 ——
         // 底部栏 `pxscr00.rat`（`195..200`）与主场景（`180..194`）两个管理器。
         // 两者各自管自己的焦点（`docs/97` §4.2 的 `0x7400` 才把它们连起来），
@@ -2213,6 +2236,19 @@ impl SceneState {
     /// 抽成独立方法（而不是写在 `handle` 里）是为了它能被单测直接调 ——
     /// `handle` 要 `&mut Renderer`，而这条路径其实一点 GPU 都不需要。
     pub(super) fn pointer_move(&mut self, x: f32, y: f32) {
+        // 退场期：`SetEffect(2)`（`0x620947B0` 第二分支）在跳 tick 之后
+        // 也调了一次 `sub_62092F60(btnmgr, 0)`（`push 0`），所以淡出期间
+        // 悬停同样不该切 `%sf` / 不该发 `0x484A(0,0)`。
+        if self.fading_out {
+            return;
+        }
+        // 入场期：按钮管理器在全局焦点链上被摘掉（`sub_62093AE0` +
+        // `sub_62092E20`，入口 `0x62094848` 的 `sub_62092F60(btnmgr, 0)`），
+        // 所以悬停既不切 `%sf` 也不发 `0x484A(0,0)`。解禁点见
+        // [`super::anim::entrance_in_progress`]。
+        if self.entrance_in_progress() {
+            return;
+        }
         let plan = plan_frame(&self.scene.rat, self.tick, &self.scene.table);
         let change = self
             .button_mgr
@@ -2248,6 +2284,14 @@ impl SceneState {
         let Some(bar) = self.album_bar.as_mut() else {
             return;
         };
+        // 底部栏是**自己的** `CGRatObj`（`pxscr00.rat`），所以入场门禁按它自己的
+        // `fade_in`（实测 55）算，不跟主场景走：分类页 `pxscr03..08` 的 `fade_in`
+        // 是 52，主场景先解禁而底栏还在入场 —— 这时底栏不该响应悬停。
+        // 判据与原版同一个（`SetEffect(1)` 禁 / `fade_in` 启），只是各自算。
+        if super::anim::entrance_in_progress(self.play_anims, bar.tick, bar.rest_tick) {
+            bar.buttons.clear_focus();
+            return;
+        }
         let tick = bar.tick;
         // 底部栏使用自己的独立时间轴 `bar.tick`（与绘制同步，换页时不退场）。
         let plan = plan_frame(&bar.scene.rat, tick, &bar.scene.table);
@@ -2389,6 +2433,17 @@ impl SceneState {
     /// 那会把「还没查清」伪装成「已经做完」。
     pub(super) fn confirm(&mut self) {
         if self.fading_out {
+            return;
+        }
+        // 入场期不响应回车/快捷键：原版此时按钮管理器被 `sub_62092F60(btnmgr, 0)`
+        // 摘掉（`0x62094848`），键盘导航（`0x620934C0` → `SetFocus`）连焦点都拿不到，
+        // 自然也没有「确认当前选中项」这一步。禁用期结束于该 `.rat` 的 `fade_in`
+        // （`0x62094D11..0x62094D16` 解禁），本移植取 `rest_tick`。
+        if self.entrance_in_progress() {
+            println!(
+                "回车 —— 入场动画还没播完（t={}/{}），按钮管理器仍禁用，忽略",
+                self.tick, self.rest_tick
+            );
             return;
         }
         // 鉴赏界面：底部栏的按钮不在 `self.buttons` 里（它属于另一张 `.rat`），
@@ -3592,6 +3647,20 @@ impl SceneState {
         if self.fading_out {
             return;
         }
+        // 入场期（`SetEffect(1)` → `0x62094848 call 0x62092F60(btnmgr, 0)`）：
+        // 按钮管理器被禁用，点哪儿都不该有反应 —— 不换焦点、不响悬停/确认音、
+        // 不动键盘游标。解禁点是同一个 `.rat` 的 `fade_in`
+        // （`0x62094D16 call 0x62092F60(btnmgr, 1)`），本移植取 `rest_tick`。
+        //
+        // ⚠ 这与上面那道 `fading_out` 是**两个**门：原版分别在 `SetEffect(1)` 与
+        // `SetEffect(2)` 里各禁一次（两个地址），不能合并成一个 `busy`。
+        if self.entrance_in_progress() {
+            println!(
+                "点击 ({x:.0}, {y:.0}) —— 入场动画还没播完（t={}/{}），按钮管理器仍禁用，忽略",
+                self.tick, self.rest_tick
+            );
+            return;
+        }
         // 放大看图：画面上只剩 CG 与（隐藏的）底部栏，点哪儿都是「退出这一层」。
         //
         // 原版在放大态由 CG 子页面对象自己收消息（`ALBUM::OnMsg` 先转给
@@ -3672,6 +3741,11 @@ impl SceneState {
         let Some(bar) = self.album_bar.as_mut() else {
             return false;
         };
+        // 与悬停同一个门：底部栏还在播自己的 `SetEffect(1)`（`fade_in` = 55，
+        // 分类页主场景只有 52）时，它的按钮管理器仍被禁用，点了也不生效。
+        if super::anim::entrance_in_progress(self.play_anims, bar.tick, bar.rest_tick) {
+            return false;
+        }
         let tick = bar.tick;
         // 时间轴与绘制、悬停三处必须用**同一个** `bar.tick`（理由见 `pointer_move_album_bar`）。
         let plan = plan_frame(&bar.scene.rat, tick, &bar.scene.table);
@@ -3711,6 +3785,14 @@ impl SceneState {
             return PendingResult::Nothing;
         };
         if modal.fading_out {
+            self.modal = Some(modal);
+            return self.apply_pending(renderer);
+        }
+        // 弹窗自己的入场（`pdscr00..05.rat`，`fade_in` = 12 ≈ 200ms）：
+        // 模态是一个**独立的** `CGRatObj`，`SetEffect(1)` 期间同样
+        // `sub_62092F60(btnmgr, 0)`，所以它有自己的门禁，结束于自己的 `fade_in`。
+        // 只挡输入、不推进别的状态；`apply_pending` 仍要跑（换场可能排在队列里）。
+        if modal.entrance_in_progress() {
             self.modal = Some(modal);
             return self.apply_pending(renderer);
         }
@@ -4110,6 +4192,25 @@ impl SceneState {
     ) {
         self.album_bar = Some(self.new_album_bar(scene, mask, Vec::new(), Vec::new()));
         self.audio_silent = true;
+    }
+
+    /// 鉴赏底部栏按钮管理器的焦点（测试用：底栏按钮不在 `self.buttons` 里，
+    /// 没有 [`Self::focused_button_for_test`] 那种统一读法）。
+    pub(super) fn album_bar_focus_for_test(&self) -> Option<i32> {
+        self.album_bar.as_ref().and_then(|b| b.buttons.focused_id())
+    }
+
+    /// 鉴赏底部栏自己的入场门禁（测试用：`pxscr00.rat` 的 `fade_in` = 55，
+    /// 与主场景分类页的 52 / 48 不是一个数）。
+    pub(super) fn album_bar_entrance_in_progress_for_test(&self) -> bool {
+        match self.album_bar.as_ref() {
+            Some(bar) => super::anim::entrance_in_progress(
+                self.play_anims,
+                bar.tick,
+                bar.rest_tick,
+            ),
+            None => false,
+        }
     }
 
     /// 界面退场的切换点（测试用：`apply_pending` 要 GPU，而这条判据是纯数据）。

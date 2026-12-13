@@ -1847,6 +1847,25 @@ fn layer2_dir(tag: &str) -> std::path::PathBuf {
 /// `button_ids` 决定有哪些按钮、各自在哪一行 —— 布局按
 /// `(x, y) = (40, 10 + 40 * i)`、尺寸 `80x30`，与真实 `.rat` 的坐标量级一致。
 fn synthetic_loaded_scene(name: &str, button_ids: &[i32]) -> super::load::LoadedScene {
+    // `fade_in = 1` / `fade_out = 5`：绝大多数测试不在乎进退场节点，
+    // 只在乎「有一张能走完全部按钮逻辑的场景」。要钉时序的用例走
+    // [`synthetic_scene_with_header`] 显式给真实头字段。
+    synthetic_scene_with_header(name, 10, 1, 5, button_ids)
+}
+
+/// 造一张**头部时序可控**且带按钮的合成场景（不上传 GPU，句柄用假 id）。
+///
+/// 与 [`synthetic_loaded_scene`] 的唯一区别是 `.rat` 头的 `frame` /
+/// `fade_in` / `fade_out` 能按真实数据填 —— 入场门禁的终点就是
+/// `fade_in`（见 [`super::anim::entrance_in_progress`]），所以钉这条判据的
+/// 用例必须能造出真实的 `fade_in`（27 / 17 / 12 / 55 / 52 / 48 / 60）。
+fn synthetic_scene_with_header(
+    name: &str,
+    frame: u32,
+    fade_in: u16,
+    fade_out: u16,
+    button_ids: &[i32],
+) -> super::load::LoadedScene {
     use std::collections::BTreeMap;
 
     use rt_gfx::TextureId;
@@ -1858,9 +1877,9 @@ fn synthetic_loaded_scene(name: &str, button_ids: &[i32]) -> super::load::Loaded
     b.extend_from_slice(b"RAT ");
     b.extend_from_slice(&60u16.to_le_bytes()); // fps
     b.extend_from_slice(&0u16.to_le_bytes()); // state16
-    b.extend_from_slice(&10u32.to_le_bytes()); // frame
-    b.extend_from_slice(&1u16.to_le_bytes()); // fade_in
-    b.extend_from_slice(&5u16.to_le_bytes()); // fade_out
+    b.extend_from_slice(&frame.to_le_bytes()); // frame
+    b.extend_from_slice(&fade_in.to_le_bytes()); // fade_in
+    b.extend_from_slice(&fade_out.to_le_bytes()); // fade_out
     b.extend_from_slice(&0u32.to_le_bytes()); // priority
     b.extend_from_slice(&(obj_count as u32).to_le_bytes());
 
@@ -3645,5 +3664,355 @@ fn album_exit_mask_is_fully_black_at_the_switch_frame() {
         mask_alpha(&state.sprites()),
         Some(255),
         "切场那一帧 pxeff00.prm 必须全黑（α=255），标题才接着从黑里淡入"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 入场门禁（`SetEffect(1)` 期间按钮管理器被禁用）
+// ---------------------------------------------------------------------------
+//
+// 原版两个**不同**的调用点（不要合并成一个 `busy`）：
+//
+// * 入场禁用：`CGRatObj::Open`（`0x620942D0`）末尾 `0x6209477F` 虚拟调
+//   `SetEffect(1)`，该分支在 `0x62094847 push 0` / `0x62094848 call 0x62092F60`
+//   （`ecx = [esi+0x88]` = 按钮管理器）—— 实参 0 = 禁用；
+// * 入场解禁：`Update`（`0x62094A10`）在 `0x62094BB5..0x62094BD2` 判
+//   `tick + step >= [esi+0x98]`（`Open` 从 `.rat` 头 `+0x0C` 读入的 `fade_in`），
+//   钳位到 `fade_in` 后 `0x62094D11 push 1` / `0x62094D16 call 0x62092F60`；
+// * 退场再禁一次：`SetEffect(2)`（`0x620947B0` 第二分支）把 tick 直接跳到
+//   `fade_in`，`and ecx,0FFFFFFF4h` / `or ecx,10h`，随后 `push 0` →
+//   `call 0x62092F60`。
+//
+// 所以「入场没播完」的唯一判据是**该界面主 `.rat` 的 `fade_in`**——
+// 本移植的入场时间轴停在 `rest_tick`，而 `rest_tick_for` 对这四个子系统
+// 返回的正是 `fade_in`；TITLE 是唯一例外（定格钉在 59，`fade_in` 是 60）。
+
+/// 各界面真实的入场终点：`(场景名, frame, fade_in, fade_out, 按钮, 入场终点)`。
+///
+/// `frame` / `fade_in` / `fade_out` 全部来自 `tools/probe_rat.py` 的实测输出
+/// （`fade_in` 同时由 [`entry_end_tick_is_each_interfaces_real_fade_in`] 在
+/// 真实容器上复核）。
+fn entry_gate_cases() -> [(&'static str, u32, u16, u16, [i32; 3], u32); 5] {
+    [
+        // CONFIG `poscr01..04.rat`：fade_in 27 ≈ 450ms
+        ("poscr01.rat", 60, 27, 55, [10, 11, 12], 27),
+        // ALBUM 选人页 `pxscr02.rat`：fade_in 55
+        ("pxscr02.rat", 180, 55, 70, [180, 181, 182], 55),
+        // SAVELOAD `pfscr00/pfscr10.rat`：fade_in 17 ≈ 283ms
+        ("pfscr00.rat", 180, 17, 50, [222, 223, 224], 17),
+        // DIALOG `pdscr00..05.rat`：fade_in 12 ≈ 200ms
+        ("pdscr00.rat", 60, 12, 20, [110, 111, 112], 12),
+        // TITLE `ptscr00.rat`：fade_in 60，定格却是 59（见下一条测试）
+        ("ptscr00.rat", 300, 60, 120, [1, 2, 3], 59),
+    ]
+}
+
+/// 纯判据的边界：`play_anims` 决定「有没有入场期」，`tick < rest_tick` 决定
+/// 「播完没有」。这条同时钉住「不会一挡到底」（`fade_in` 那一刻必须开）。
+#[test]
+fn entrance_gate_boundary_opens_exactly_at_the_entry_end_tick() {
+    use super::anim::entrance_in_progress;
+
+    // `--scene` 的定格预览没有入场期（场景一上来就在静止帧）
+    assert!(!entrance_in_progress(false, 0, 27), "没开动画时没有入场门禁");
+    // 入场中：t = 0..fade_in-1 全拦
+    assert!(entrance_in_progress(true, 0, 27));
+    assert!(entrance_in_progress(true, 26, 27));
+    // 到达 fade_in 就解禁（不能写成 `<=`，那会多挡一帧）
+    assert!(!entrance_in_progress(true, 27, 27), "t=fade_in 必须已经解禁");
+    assert!(!entrance_in_progress(true, 80, 27), "t>fade_in 当然解禁");
+    // 畸形数据（fade_in 0 ⇒ rest_tick 兜底 0）不会把门永久关死
+    assert!(!entrance_in_progress(true, 0, 0), "fade_in=0 时不许永久禁用");
+}
+
+/// ★ 核心靶子：入场没播完时**点击 / 悬停 / 回车 / 方向键全都不生效**，
+/// 播完之后同样的操作立刻生效（每个界面各一条，用真实的 `fade_in`）。
+///
+/// # 变异验证
+///
+/// 去掉任一处门禁（`click_button` / `confirm` / `pointer_move` / `select`）⇒
+/// 对应的那条断言变红；把门禁写成「永远关闭」⇒ 后半段「播完后必须生效」变红。
+#[test]
+fn entrance_gate_blocks_click_hover_confirm_and_cursor_until_fade_in() {
+    use super::state::SceneState;
+
+    for (name, frame, fade_in, fade_out, ids, entry_end) in entry_gate_cases() {
+        let scene = synthetic_scene_with_header(name, frame, fade_in, fade_out, &ids);
+        let mut state = SceneState::new(scene, None, true).with_silent_audio();
+        state.attach_silent_sfx_for_test();
+
+        assert_eq!(state.tick_for_test(), 0, "{name}：入场应当从 t=0 起播");
+        assert_eq!(
+            state.rest_tick_for_test(),
+            entry_end,
+            "{name}：入场终点必须来自该 .rat 的 fade_in（{fade_in}），不是毫秒常量"
+        );
+        assert!(state.entrance_in_progress(), "{name}：t=0 时入场还没播完");
+
+        // ---- 入场期：四种输入全部不生效 ----
+        let before = state.sfx_play_counts_for_test();
+        state.click_button_for_test(60.0, 20.0);
+        assert_eq!(
+            state.selected_button_for_test(),
+            Some(ids[0]),
+            "{name}：入场期点按钮连选中项都不许动"
+        );
+        state.select(1);
+        assert_eq!(
+            state.selected_button_for_test(),
+            Some(ids[0]),
+            "{name}：入场期方向键不许移动键盘游标"
+        );
+        state.pointer_move(60.0, 60.0);
+        assert_eq!(
+            state.focused_button_for_test(),
+            None,
+            "{name}：入场期悬停不许切焦点（%sf）"
+        );
+        state.confirm();
+        assert_eq!(
+            state.sfx_play_counts_for_test(),
+            before,
+            "{name}：入场期不许响悬停/确认音"
+        );
+        assert_eq!(state.pending_jump_for_test(), None, "{name}：入场期不许排换场");
+        assert!(!state.take_exit_request(), "{name}：入场期不许请求退出");
+        assert!(
+            !state.take_new_game_request(),
+            "{name}：入场期不许请求新游戏"
+        );
+
+        // ---- 推进到该界面的入场终点：同样的操作必须立刻生效 ----
+        let mut guard = 0;
+        while state.tick_for_test() < entry_end {
+            state.advance_by(1.0 / 60.0);
+            guard += 1;
+            assert!(guard < 1000, "{name}：时间轴没有推进（死循环）");
+        }
+        assert_eq!(state.tick_for_test(), entry_end);
+        assert!(
+            !state.entrance_in_progress(),
+            "{name}：t={entry_end} 应当已经解禁"
+        );
+
+        state.pointer_move(60.0, 60.0);
+        assert_eq!(
+            state.focused_button_for_test(),
+            Some(ids[1]),
+            "{name}：入场播完后悬停必须生效"
+        );
+        assert_eq!(
+            state.selected_button_for_test(),
+            Some(ids[1]),
+            "{name}：入场播完后悬停要带走选中项"
+        );
+
+        state.click_button_for_test(60.0, 20.0);
+        assert_eq!(
+            state.selected_button_for_test(),
+            Some(ids[0]),
+            "{name}：入场播完后点击必须生效"
+        );
+        assert!(
+            state.sfx_play_counts_for_test().1 >= 1,
+            "{name}：点击必须真的走到 confirm（播确认音）"
+        );
+    }
+}
+
+/// 退场期仍然挡：改入场门禁时**不许**把退场那道门弄丢。
+///
+/// 原版退场是另一个调用点（`SetEffect(2)`，`0x620947B0` 第二分支：tick 跳到
+/// `fade_in`、`or 0x10`、再 `push 0` → `call 0x62092F60`），所以这里在
+/// **入场已经播完**（`!entrance_in_progress`）之后再起退场，验证挡输入的是
+/// 另一道门而不是入场门。
+#[test]
+fn exit_gate_still_blocks_input_after_the_entrance_finished() {
+    use super::state::SceneState;
+
+    // ALBUM 选人页 `pxscr02.rat`：fade_in 55 / fade_out 70
+    let scene = synthetic_scene_with_header("pxscr02.rat", 180, 55, 70, &[180, 181, 182]);
+    let mut state = SceneState::new(scene, None, true).with_silent_audio();
+    state.attach_silent_sfx_for_test();
+    let mut guard = 0;
+    while state.tick_for_test() < 55 {
+        state.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 1000, "时间轴没有推进（死循环）");
+    }
+    assert!(
+        !state.entrance_in_progress(),
+        "前提：入场已经播完，此刻只剩退场那道门"
+    );
+
+    assert!(state.select_button_for_test(181), "合成场景应当有按钮 181");
+    state.begin_fade_out_for_test();
+    assert!(state.is_fading_out(), "前提：退场已经开始（SetEffect(2)）");
+
+    let before = state.sfx_play_counts_for_test();
+    state.click_button_for_test(60.0, 20.0); // 点在按钮 180 上
+    assert_eq!(
+        state.selected_button_for_test(),
+        Some(181),
+        "退场期点击不许改选中项"
+    );
+    state.pointer_move(60.0, 60.0);
+    assert_eq!(
+        state.focused_button_for_test(),
+        None,
+        "退场期悬停不许切焦点"
+    );
+    state.confirm();
+    assert_eq!(
+        state.sfx_play_counts_for_test(),
+        before,
+        "退场期不许响确认音"
+    );
+    assert_eq!(state.pending_jump_for_test(), None, "退场期不许排新换场");
+}
+
+/// DIALOG 的模态是一个**独立的** `CGRatObj`：它有自己的入场门禁
+/// （`pdscr00..05.rat` 的 `fade_in` = 12），结束点不跟父场景走。
+///
+/// 构造方式与 `apply_pending` 里造模态那一行同形
+/// （`SceneState::new(loaded, None, self.play_anims)`），所以这条钉住的就是
+/// `handle_modal_input` 里那道门所看的判据。
+#[test]
+fn dialog_modal_has_its_own_entrance_gate_at_fade_in_12() {
+    use super::state::SceneState;
+
+    let mut modal = SceneState::new(
+        synthetic_scene_with_header("pdscr00.rat", 60, 12, 20, &[110, 111]),
+        None,
+        true,
+    )
+    .with_silent_audio();
+    modal.attach_silent_sfx_for_test();
+    assert_eq!(modal.rest_tick_for_test(), 12);
+    assert!(modal.entrance_in_progress(), "模态 t=0：按钮管理器仍被禁用");
+    for _ in 0..11 {
+        modal.advance_by(1.0 / 60.0);
+    }
+    assert_eq!(modal.tick_for_test(), 11);
+    assert!(modal.entrance_in_progress(), "t=11 < 12 仍然禁用");
+    modal.advance_by(1.0 / 60.0);
+    assert_eq!(modal.tick_for_test(), 12);
+    assert!(!modal.entrance_in_progress(), "t=fade_in(12) 解禁");
+    modal.click_button_for_test(60.0, 20.0);
+    assert_eq!(
+        modal.selected_button_for_test(),
+        Some(110),
+        "模态解禁之后「是/否」必须能点"
+    );
+}
+
+/// ALBUM 的底部栏是**另一张 `.rat`**（`pxscr00.rat`，`fade_in` = 55），
+/// 分类页主场景只有 52 / 48 —— 主场景先解禁的那 3 帧里底栏还不该响应。
+///
+/// 若把底栏的门禁写成「跟主场景的 `rest_tick` 走」，本条会红。
+#[test]
+fn album_bar_entrance_gate_is_its_own_fade_in_not_the_main_scenes() {
+    // 分类页 `pxscr03.rat` = 52（主场景，没有按钮）；底栏 `pxscr00.rat` = 55
+    let mut state = album_state_with_layers(
+        synthetic_scene_with_header("pxscr03.rat", 180, 52, 67, &[]),
+        synthetic_scene_with_header("pxscr00.rat", 180, 55, 105, &[195, 196, 197]),
+        None,
+    );
+    let mut guard = 0;
+    while state.tick_for_test() < 52 {
+        state.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 1000, "时间轴没有推进（死循环）");
+    }
+    assert!(
+        !state.entrance_in_progress(),
+        "前提：主场景（52）已经解禁"
+    );
+    assert!(
+        state.album_bar_entrance_in_progress_for_test(),
+        "前提：底栏（55）还在入场"
+    );
+    state.pointer_move(60.0, 20.0);
+    assert_eq!(
+        state.album_bar_focus_for_test(),
+        None,
+        "底栏还在播 SetEffect(1)（t<55），悬停不许切焦点"
+    );
+
+    // 主场景已经停在 52（`playing = false`），但底栏有**自己**的时间轴，
+    // 它还在往 55 走 —— 所以这里必须盯底栏的入场状态，不能盯主场景的 tick。
+    guard = 0;
+    while state.album_bar_entrance_in_progress_for_test() {
+        state.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 1000, "底栏时间轴没有推进（死循环）");
+    }
+    assert!(!state.album_bar_entrance_in_progress_for_test());
+    state.pointer_move(60.0, 20.0);
+    assert_eq!(
+        state.album_bar_focus_for_test(),
+        Some(195),
+        "底栏播完（fade_in=55）后悬停必须生效"
+    );
+}
+
+/// 判据同源：入场终点必须是**真实** `.rat` 头的 `fade_in`（不是手写常量）。
+///
+/// 这条同时是 [`entry_gate_cases`] 里那组数字的来源复核 —— 若容器里的
+/// `.rat` 头变了（或有人改了 `rest_tick_for`），两条会一起变红。
+#[test]
+fn entry_end_tick_is_each_interfaces_real_fade_in() {
+    let Some(assets) = real_assets() else { return };
+
+    let cases = [
+        // CONFIG
+        ("poscr01.rat", 27u32),
+        ("poscr02.rat", 27),
+        ("poscr03.rat", 27),
+        ("poscr04.rat", 27),
+        // ALBUM：选人页 / 底栏 = 55，分类页 = 52，pxscr09 = 48
+        //
+        // `pxscr01.rat`（`pxeff00.prm` 全屏淡入淡出遮罩）**不在这里**：
+        // 它没有按钮，`rest_tick_for` 会因为「`fade_in` 那一帧不可见」退回 0，
+        // 而它画哪一帧由主场景的 tick 决定 —— 与本门禁无关，别把两件事混在一条里。
+        ("pxscr02.rat", 55),
+        ("pxscr00.rat", 55),
+        ("pxscr03.rat", 52),
+        ("pxscr09.rat", 48),
+        // SAVELOAD
+        ("pfscr00.rat", 17),
+        ("pfscr10.rat", 17),
+        // DIALOG
+        ("pdscr00.rat", 12),
+        ("pdscr03.rat", 12),
+        ("pdscr05.rat", 12),
+    ];
+    for (name, fade_in) in cases {
+        let scene = real_scene(&assets, name);
+        assert_eq!(
+            u32::from(scene.rat.fade_in),
+            fade_in,
+            "{name} 的 .rat 头 fade_in（tools/probe_rat.py 实测）"
+        );
+        assert_eq!(
+            super::anim::rest_tick_for(name, &scene.rat, &scene.table),
+            fade_in,
+            "{name}：入场终点必须是它自己的 fade_in（{fade_in}）"
+        );
+    }
+
+    // TITLE：`ptscr00.rat` 的 fade_in 是 60，但定格钉在 59（`TITLE_REST_TICK`）。
+    // 所以标题的入场门禁比原版**早一帧**（≈16ms）开 —— 这是既有特判带来的
+    // 已知偏差，如实钉在这里，不许当成「有机器码依据的 59」。
+    let title = real_scene(&assets, "ptscr00.rat");
+    assert_eq!(
+        u32::from(title.rat.fade_in),
+        60,
+        "ptscr00.rat 的 fade_in 实测 60"
+    );
+    assert_eq!(
+        super::anim::rest_tick_for("ptscr00.rat", &title.rat, &title.table),
+        59,
+        "TITLE 的入场终点是 59（TITLE_REST_TICK 特判），比原版 fade_in 早一帧"
     );
 }
