@@ -769,15 +769,29 @@ pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
             sprites
         }))
         .on_input(Box::new(
-            move |event: InputEvent, renderer: &mut Renderer| {
+            move |event: InputEvent, _renderer: &mut Renderer| {
                 let mut slot = input_shared.borrow_mut();
-                match slot.as_mut() {
-                    Some(scene) => {
-                        scene.handle(event);
-                        scene.sprites(renderer)
-                    }
-                    None => Vec::new(),
+                if let Some(scene) = slot.as_mut() {
+                    scene.handle(event);
                 }
+                // ★ **不要在这里建精灵列表**（返回值下面明确丢弃）。
+                //
+                // 本 builder **总是**同时注册 `on_frame`，而输入回调的返回值
+                // 只在「没注册 `on_frame`」时参与绘制 —— 也就是说这里算出来的
+                // 列表**每一个字节都是白算的**。
+                //
+                // 代价（`_tmp/diag-perf/PERF-REPORT.md` §C 实测）：
+                // 一次 Backlog 翻页在这里额外做一遍**整页 17 行重栅格化**，
+                // **3.92 ms 栅格化 + 0.57 ms unpremultiply + 0.13 ms 上传 ≈ 4.6 ms**
+                // —— 正好卡在 60 fps 的 16.7 ms 预算里，是玩家报「Backlog 滚动
+                // 不流畅」的主因之一。
+                //
+                // 指针不会丢：`sprites()` 的最后一行就是 `push_cursor`（见该函数）。
+                //
+                // ⚠ 将来若真的去掉 `on_frame`、改由输入回调出帧，
+                // 必须把这里的返回值还原成完整的 `sprites()` 结果 ——
+                // 那时它会重新变成唯一绘制路径。
+                Vec::new()
             },
         ))
         .on_frame(Box::new(move |dt: f32, renderer: &mut Renderer| {
