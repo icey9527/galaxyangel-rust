@@ -3312,11 +3312,23 @@ impl SceneState {
             self.pending = None;
             self.flush_pending_config_save();
             self.flush_pending_config_revert();
-            self.exit_requested = true;
             if was_new_game {
                 // 淡出播完了，这才是「新游戏」真正生效的时刻。
+                //
+                // ⚠ **不许**置 `exit_requested`，也**不许**在这里释放贴图。
+                //
+                // 帧回调的判据是 `if take_exit_request() { exiter.request_exit(); }
+                // else if take_new_game_request() { PhaseTransition::StartAdv { .. } }`
+                // —— 两者是 `else if`。第一版这里把两个标志都置了，于是命中的是
+                // 关窗分支：`StartAdv` 永远走不到，窗口关了而 `saw_new_game`
+                // 还是 false ⇒ 结局判成 `Quit` ⇒ **玩家看到的是「点新游戏直接闪退」**。
+                //
+                // 新游戏的正确收尾是「同窗无缝切到 ADV」：
+                // `StartAdv` 分支自己会调 `state.release_gpu(renderer)` 释放贴图。
                 self.new_game_requested = true;
+                return PendingResult::Nothing;
             }
+            self.exit_requested = true;
             let mut ids = Vec::new();
             self.collect_all_texture_ids(&mut ids);
             for id in ids {
