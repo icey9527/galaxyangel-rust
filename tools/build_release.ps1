@@ -51,34 +51,44 @@ if (-not (Test-Path $exe)) {
     exit 1
 }
 
-# 3) **核心检查**：exe 的修改时间必须晚于 HEAD 提交时间。
+# 3) **核心检查**：exe 必须比「影响二进制的最后一次改动」新。
 #
-# 这里比的是「工作区最后一次改动」，不是 HEAD —— 因为有未提交改动时，
-# 二进制同样应该比改动新。两者取较晚的一个。
+# ❗ 只比 HEAD 提交时间是错的：提交一条纯测试/文档的改动也会让 HEAD 变新，
+# 于是脚本永远报「过期」，真过期时反而会被当成噪音忽略 —— 那正好毁掉它存在的意义。
+#
+# 所以只统计**真的会改变二进制**的路径：
+#   apps/*/src/**      （桌面端 binary 的源码；测试不算）
+#   crates/*/src/**    （被它依赖的库）
+#   Cargo.toml/lock    （依赖与 profile）
+$binPaths = @(':(glob)apps/*/src/**', ':(glob)crates/*/src/**', 'Cargo.toml', 'Cargo.lock')
+
 $exeTime = (Get-Item $exe).LastWriteTime
 
-$headTime = git log -1 --format=%cI | ForEach-Object { [DateTimeOffset]::Parse($_) }
-# 工作区里最新的改动时间（只看被跟踪的文件）
-$dirtyFiles = git diff --name-only HEAD
+# 3a) 这些路径上最后一次**提交**的时间
+$lastCommitTs = git log -1 --format=%ct -- $binPaths
+$codeCommitTime = if ($lastCommitTs) {
+    [DateTimeOffset]::FromUnixTimeSeconds([int64]$lastCommitTs).LocalDateTime
+} else { [datetime]::MinValue }
+$lastCommitDesc = git log -1 --format='%h %s' -- $binPaths
+
+# 3b) 这些路径上**未提交**改动的最新 mtime（有脏文件时二进制同样该比它新）
+$dirtyFiles = @(git diff --name-only HEAD -- $binPaths)
 $worktreeTime = $null
-if ($dirtyFiles) {
-    foreach ($f in $dirtyFiles) {
-        if (Test-Path $f) {
-            $t = (Get-Item $f).LastWriteTime
-            if (-not $worktreeTime -or $t -gt $worktreeTime) { $worktreeTime = $t }
-        }
+foreach ($f in $dirtyFiles) {
+    if (Test-Path $f) {
+        $t = (Get-Item $f).LastWriteTime
+        if (-not $worktreeTime -or $t -gt $worktreeTime) { $worktreeTime = $t }
     }
 }
 
-$headLocal = $headTime.LocalDateTime
-$newest = $headLocal
+$newest = $codeCommitTime
 if ($worktreeTime -and $worktreeTime -gt $newest) { $newest = $worktreeTime }
 
 Write-Host ''
-Write-Host ("  exe   : {0:yyyy-MM-dd HH:mm:ss}" -f $exeTime)
-Write-Host ("  HEAD  : {0:yyyy-MM-dd HH:mm:ss}  {1}" -f $headLocal, (git log -1 --format='%h %s'))
+Write-Host ("  exe        : {0:yyyy-MM-dd HH:mm:ss}" -f $exeTime)
+Write-Host ("  代码提交   : {0:yyyy-MM-dd HH:mm:ss}  {1}" -f $codeCommitTime, $lastCommitDesc)
 if ($worktreeTime) {
-    Write-Host ("  工作区: {0:yyyy-MM-dd HH:mm:ss}  （{1} 个文件有未提交改动）" -f $worktreeTime, (@($dirtyFiles).Count))
+    Write-Host ("  未提交改动 : {0:yyyy-MM-dd HH:mm:ss}  （{1} 个影响二进制的文件）" -f $worktreeTime, $dirtyFiles.Count)
 }
 
 if ($exeTime -ge $newest) {
