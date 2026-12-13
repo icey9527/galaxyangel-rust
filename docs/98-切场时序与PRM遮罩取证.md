@@ -174,3 +174,40 @@ ALBUM 由三层 `.rat` 叠成，`fade_out` 各不相同：
 入场侧核查：本实现每层各自 tick 到自己的 `rest_tick`，**没有共享切换点**；
 ALBUM 三层 `fade_in` 同为 55（分类页 52/48，遮罩在 t=15 已全透明），
 取 max 的可见差异为 0，故入场侧不改。
+
+## 7. 按钮管理器禁用/启用（入场期屏蔽点击）
+
+原版入场期「点了没反应」不是靠界面自己判，而是**引擎级摘掉按钮管理器里的链**：
+
+| 符号 | 地址 | 职责 |
+|---|---|---|
+| `sub_62092F60` | `0x62092F60` | 按钮管理器开关总入口；实参 `0`=禁用、`1`=启用 |
+| `sub_62093AE0` | `0x62093AE0` | 禁用路径：按控件摘链 |
+| `sub_62092E20` | `0x62092E20` | 禁用路径：清焦点 / 摘链的另一半 |
+| `sub_62092D50` | `0x62092D50` | 启用路径：把控件挂回链 |
+| `sub_620932A0` | `0x620932A0` | 启用路径：恢复焦点能力的另一半 |
+
+调用链：
+
+```text
+CGRatObj::Open 0x620942D0
+  0x62094767..0x6209477F  push 0x4 / push 1 / call [eax+0x14]   ; 自动 SetEffect(this,1,0,0,0,0)
+SetEffect(1) 分支 …
+  0x6209481F..0x62094848  and 0xFFFFFFE7 / or 3 / [+0xA0]=0 / push 0
+                          → call 0x62092F60（ecx = [esi+0x88] 按钮管理器）  ; 禁用
+CGRatObj::Update …
+  0x62094BB5..0x62094BD2  判 tick+step >= [esi+0x98]（.rat 头 +0x0C = fade_in）
+  0x62094D11 push 1 / 0x62094D16 call 0x62092F60                            ; 启用
+  0x62094D44 PostMessageA(0x4845)
+```
+
+**退场是另一个调用点**（`0x620947B0` 第二分支：tick 跳到 `fade_in`、`or 0x10`、
+`push 0` → 再禁一次）—— 所以实现里入场门与退场门是**两道独立判据**，
+不能合并成一个模糊的 `busy`。
+
+我方对应：`apps/desktop/src/modes/title/anim.rs::entrance_in_progress`
+（`play_anims && tick < rest_tick`），在 `click_button` / `confirm` /
+`pointer_move` / `select` 四个调用点各判一次；终点取各界面主 `.rat` 的 `fade_in`
+（CONFIG 27 / ALBUM 55、分类页 52·48 / SAVELOAD 17 / DIALOG 12 / TITLE 59）。
+TITLE 的 59 是既有 `TITLE_REST_TICK` 特判，比原版 `fade_in=60` 早一帧（约 16ms），
+**已知偏差，不是机器码依据**。
