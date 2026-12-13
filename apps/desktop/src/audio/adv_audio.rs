@@ -890,6 +890,36 @@ impl ChannelSet {
         self.reports.push((label.into(), r));
     }
 
+    /// 对白块边界的语音释放（原版 `0x421D83..0x421DBB`）。
+    ///
+    /// # 为什么必须有这一步
+    ///
+    /// `play_voice`（`sub_41FBE0`）自己会先停旧语音，但它**只在有 `\Voice` 时**被调。
+    /// 主角这类**没有配音**的台词根本没有 `\Voice` —— 于是上一句的语音会一直播下去。
+    ///
+    /// 原版的做法与「本句有没有 `\Voice`」无关：`@` 块交出后子状态置 3
+    /// （`0x421F23`），**玩家推进到下一页的那一刻**（下一帧 `adv+2820 == 3` 的分支）
+    /// 无条件走一次 `0x421D83`：
+    ///
+    /// ```text
+    /// 0x421D83  mov eax,[esi+0x3a8] / test / je 跳过   ; 句柄空则什么都不做
+    /// 0x421D91  call [0x4d3344]  ; CDS::IsPlaying
+    /// 0x421D99  je 0x421dab      ; 没在播 → 不调 StopWave
+    /// 0x421DA5  call [0x4d333c]  ; CDS::StopWave   ← 真打断声卡输出
+    /// 0x421DB5  call [0x4d334c]  ; CDS::CloseWave  ← 句柄非空即无条件
+    /// 0x421DBB  mov [esi+0x3a8], 0
+    /// ```
+    ///
+    /// 注意顺序：**先判 `IsPlaying` 再决定要不要 `StopWave`**，但 `CloseWave`
+    /// 与清句柄是无条件的 —— 所以「已经播完的语音」也会在这里被彻底回收。
+    ///
+    /// ⚠ **不要**改成阻塞的 `stop()`：`diag-perf` 实测旧写法（`join()` 等 100 ms
+    /// 淡出）在 Ctrl 快进时占重帧的 96%。这里沿用 `stop_voice` 的非阻塞语义
+    /// （只置停止标志，线程自己在后台淡出退出）。
+    pub fn release_voice_at_page_break(&mut self) {
+        self.stop_voice();
+    }
+
     /// 停当前语音（打断）。
     fn stop_voice(&mut self) {
         // 先把上一轮淡出的收掉（非阻塞：只捡已经结束的）。

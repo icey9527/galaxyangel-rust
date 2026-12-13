@@ -867,6 +867,21 @@ pub struct AdvDriver {
     /// 排队效果、`side_effects += 1`，这些都要先做完；而且返回点集中在一处
     /// 更容易看出「谁阻塞谁不阻塞」。
     pending_blocking: Option<u32>,
+    /// 「下一帧要释放语音槽」—— 原版 `adv+2820 == 3` 的那条分支（`0x421D83`）。
+    ///
+    /// # 为什么是「下一帧」而不是「本帧立刻」
+    ///
+    /// 脚本里 `\Voice` 在 `@` 块**之前**（语料实测 `\Speaker → \Face → \Voice → @0(`），
+    /// 若在消费 `Action::Dialogue` 的**同一帧**就释放，刚起播的语音会被立刻掐断。
+    ///
+    /// 原版的时序是：`@` handler 交出页面并置 `adv+2820 = 3`（`0x421F23`）→
+    /// 本帧停止取指 → **玩家推进到下一页时**，VM 再次进场，`switch(+0xB04)` 命中
+    /// 状态 3 → 走 `0x421D83` 释放语音槽 → 子状态回 1 → 清 17 槽。
+    ///
+    /// 所以这个标志的语义是「上一页已经交出，下一次取指前先释放语音」。
+    /// 它**与「本句有没有 `\Voice`」无关** —— 这正是主角（无配音）那些台词
+    /// 必须依赖的路径：`play_voice` 只在有 `\Voice` 时才会停旧的。
+    voice_release_pending: bool,
     /// 「快进键按住」的**外部输入**（原版 `GetAsyncKeyState(0x11)` = Ctrl）。
     ///
     /// # 为什么这个状态在驱动里
@@ -1053,6 +1068,7 @@ impl AdvDriver {
             unimplemented: std::collections::BTreeMap::new(),
             audio: None,
             pending_blocking: None,
+            voice_release_pending: false,
             skip_held: false,
             pending_exit: None,
             pending_movie: None,
@@ -1414,6 +1430,15 @@ impl AdvDriver {
         if self.awaiting_choice {
             return Ok(Advance::Choices(self.state.choices.clone()));
         }
+        // 上一页已交出，取指前先释放语音槽（原版 `adv+2820 == 3` 的 `0x421D83`）。
+        //
+        // 放在 `loop` **之前**：一页只释放一次，且必须在读到下一页的 `\Voice`
+        // 之前完成 —— 否则「没配音的台词」会让上一条语音一直播下去。
+        if std::mem::take(&mut self.voice_release_pending) {
+            if let Some(ch) = self.audio_mut() {
+                ch.release_voice_at_page_break();
+            }
+        }
         loop {
             let conds_false_before = self.vm.stats().conds_false;
             let action = match self.vm.step() {
@@ -1458,6 +1483,15 @@ impl AdvDriver {
                     lines,
                     kind,
                 } => {
+                    // 这一页交出去了 ⇒ 下一次取指前要释放语音槽。
+                    //
+                    // 原版：`@` handler `0x421F23` 置 `adv+2820 = 3` 并 `return 9`，
+                    // 下一帧走 `0x421D83`（`IsPlaying → StopWave → CloseWave → 句柄清零`）。
+                    // 回合内**不能**立刻停：本句的 `\Voice` 在 `@` 之前就已经起播。
+                    //
+                    // 与「本句有没有 `\Voice`」无关 —— 主角（无配音）那些台词
+                    // 正是靠这一步才不会留着上一条语音。
+                    self.voice_release_pending = true;
                     if let Some(n) = speaker {
                         self.state.speaker = Some(n);
                     }
@@ -4603,6 +4637,56 @@ mod wait_tests {
         let mut d = AdvDriver::new(script);
         d.start_first().expect("应能启动");
         d
+    }
+
+    /// ★ 无 `\Voice` 的台词也必须停掉上一条语音（原版 `0x421D83`）。
+    ///
+    /// # 钉住的是「时机」，不是「会不会停」
+    ///
+    /// 脚本里 `\Voice` 在 `@` 块**之前**起播。若在消费 `Action::Dialogue`
+    /// 的**同一帧**就释放，刚起播的语音会被立刻掐断 —— 那会把所有**有配音**的
+    /// 台词变成静音，比原 bug 更糟。
+    ///
+    /// 原版的时序是「`@` 交出页面（`0x421F23` 置 `adv+2820 = 3`）→ 本帧停止取指
+    /// → **下一次取指前**走 `0x421D83` 释放」。所以这里要断言：
+    /// ① 消费完对白块的那一帧**只是排除了释放请求**；② 下一次 `advance()` 才按键。
+    #[test]
+    fn dialogue_block_schedules_a_voice_release_for_the_next_instruction() {
+        let mut d = driver_for(
+            "IDS0001:{\n\\Voice(GAE01002,0)\n@1(\nLine\n@@)\n\\Face(101,141,0,107)\n@1(\nLine2\n@@)\n}/",
+        );
+
+        // ① `\Voice` + `@1(...)` 在同一帧里吃掉（两者状态码都是 0 / 对白块交出）
+        match d.advance().expect("应能推进") {
+            Advance::NextLine => {}
+            other => panic!("第一页应当直接出来，实际 {other:?}"),
+        }
+        assert_eq!(d.state().speaker.is_some(), false);
+        assert!(
+            d.voice_release_pending,
+            "对白块交出后**必须**排一个语音释放请求（原版 0x421F23 置 3 ⇒ 下一帧 0x421D83）"
+        );
+
+        // ② 下一次取指前释放，且只释放一次。
+        //    `\Face` 是帧成本指令，所以这一帧只会打住，不会吃掉后面的 `@1(Line2)`
+        match d.advance().expect("应能推进") {
+            Advance::FrameCost { code, .. } => assert_eq!(code, 17, "`\\Face` 状态码 17"),
+            other => panic!("`\\Face` 应打住本帧，实际 {other:?}"),
+        }
+        assert!(
+            !d.voice_release_pending,
+            "释放请求必须在取指前被取走（不能留到下一帧再停一次）"
+        );
+
+        // ③ 第二页**没有** `\Voice`（主角这类无配音台词）也要再排一次
+        match d.advance().expect("应能推进") {
+            Advance::NextLine => {}
+            other => panic!("第二页应当出来，实际 {other:?}"),
+        }
+        assert!(
+            d.voice_release_pending,
+            "★ 无 `\\Voice` 的台词同样要排释放 —— 否则上一条语音会一直播下去"
+        );
     }
 
     /// `\Wait` 必须让 `advance()` 返回 [`Advance::Wait`]，而不是当成无操作跳过。
