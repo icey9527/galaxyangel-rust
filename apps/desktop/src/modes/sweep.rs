@@ -189,6 +189,12 @@ struct Report {
     ///
     /// 与 `unimplemented` 分开的理由同 [`Self::exits`]。
     movies: usize,
+    /// 帧成本指令的次数（原版状态码非 0 ⇒ 每条吃 1 帧，见 `Advance::FrameCost`）。
+    ///
+    /// 它不是「未实现」也不是「停顿」：指令的**效果已经全部做完了**，
+    /// 只是原版会让脚本**下一帧**才继续取指。单独计数是为了让一次
+    /// `--sweep` 就能回答「这条改动让全库多了多少帧」。
+    frame_costs: usize,
     detail: String,
 }
 
@@ -210,6 +216,7 @@ fn run_script(name: &str, pak: u32, script: scn_parser::Script) -> Report {
         exits: 0,
         first_exit_n: None,
         movies: 0,
+        frame_costs: 0,
         detail: String::new(),
     };
 
@@ -311,6 +318,15 @@ fn run_script(name: &str, pak: u32, script: scn_parser::Script) -> Report {
             // 只是有一段动画没播。计数让「哪些脚本本该有 OP」可查。
             Ok(Advance::Movie { .. }) => {
                 report.movies += 1;
+            }
+            // 帧成本指令（原版状态码非 0 的 `\`，见 `Advance::FrameCost`）。
+            //
+            // sweep 没有帧、也不用等：它只关心「脚本能不能走到头、内容丢没丢」。
+            // 但**必须计数**，而且必须单独计数 —— 这条数是这次对齐
+            // 「原版每条非 0 状态码指令吃 1 帧」的直接证据：
+            // 全库脚本的帧成本总数 = 原版比旧实现多花的总帧数。
+            Ok(Advance::FrameCost { .. }) => {
+                report.frame_costs += 1;
             }
             Ok(Advance::Stalled {
                 why,
@@ -492,6 +508,7 @@ pub fn sweep(limit: Option<usize>, verbose: bool) -> std::process::ExitCode {
                     exits: 0,
                     first_exit_n: None,
                     movies: 0,
+                    frame_costs: 0,
                     detail: format!("解析失败: {e}"),
                 });
                 continue;
@@ -504,7 +521,7 @@ pub fn sweep(limit: Option<usize>, verbose: bool) -> std::process::ExitCode {
             // 让历史日志的 diff 全部失效。追加一列只影响新日志。
             let gap: usize = r.unimplemented.values().sum();
             println!(
-                "  {:24} pak{:3}  {:6}  场景{:3}  对白{:6}  选项{:3}  副作用{:5}  未实现{:5}  {}",
+                "  {:24} pak{:3}  {:6}  场景{:3}  对白{:6}  选项{:3}  副作用{:5}  未实现{:5}  帧成本{:5}  {}",
                 r.name,
                 r.pak,
                 r.outcome.label(),
@@ -513,6 +530,7 @@ pub fn sweep(limit: Option<usize>, verbose: bool) -> std::process::ExitCode {
                 r.choices,
                 r.side_effects,
                 gap,
+                r.frame_costs,
                 r.detail
             );
         }
@@ -594,6 +612,19 @@ pub fn sweep(limit: Option<usize>, verbose: bool) -> std::process::ExitCode {
         .filter(|r| !r.unimplemented.is_empty())
         .count();
     let total_side_effects: usize = reports.iter().map(|r| r.side_effects).sum();
+    let total_frame_costs: usize = reports.iter().map(|r| r.frame_costs).sum();
+
+    // 帧成本指令总数：原版 `sub_420A00` 里状态码非 0 的 `\` 指令
+    // **每条让脚本多吃 1 帧**（`0x421EC4 jne 0x421D4F`，见 `Advance::FrameCost`）。
+    //
+    // 所以这个数就是「这次对齐让全库多了多少帧」—— 它是与 `side_effects`
+    // **不相干**的第二个口径：后者数「执行了几条指令」，前者数
+    // 「其中几条要等下一帧」。两条都印，任何一次 `--sweep` 都能直接对比。
+    println!();
+    println!("=== 取指预算（原版状态码让帧）===");
+    println!(
+        "  帧成本指令       {total_frame_costs:6} 次（每条让脚本多吃 1 帧，故全库多 {total_frame_costs} 帧）"
+    );
 
     if !unimplemented_total.is_empty() {
         // 按次数降序，次数相同按名字升序（保证输出可复现，

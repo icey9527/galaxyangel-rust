@@ -208,7 +208,9 @@ pub enum Advance {
     /// 表现层要么等它跑完再调 `advance()`，要么（想快进时）直接忽略。
     ///
     /// 反例：`\gCut` / `\gFlash` / `\gShake*` **不会**产生这个变体 ——
-    /// 它们不阻塞，脚本同一帧继续往下跑。这条区别有回归测试。
+    /// 它们不阻塞到「效果演完」，脚本下一帧就继续。但它们**会**产生
+    /// [`Self::FrameCost`]（原版状态码 8/2/3/4 都非 0 ⇒ 吃 1 帧）。
+    /// 这条区别有回归测试。
     Transition {
         /// 过渡时长（毫秒）。
         ms: u32,
@@ -246,6 +248,51 @@ pub enum Advance {
     Wait {
         /// 要停顿的时长（毫秒）。
         ms: u32,
+    },
+    /// 这条 `\` 指令**用掉了本帧的取指预算**：本帧到此为止，下一帧再来。
+    ///
+    /// # 为什么要这个变体（原版机器码）
+    ///
+    /// `sub_421D00` @ `0x421D00` 每帧只被调 **1 次**，内部是无上限的
+    /// `while(1)` 取指循环（回边 `0x421EFE → 0x421DE6`）。真正的节流器
+    /// **不是**「每帧一条」，而是**每条 `\` 指令返回的状态码**
+    /// （`sub_420A00` 的 37 路分派）：
+    ///
+    /// ```asm
+    /// 0x421EC4  test eax, eax
+    /// 0x421EC6  jne  0x421D4F        ; ★ 状态码非 0 ⇒ 本帧不再取指
+    /// ```
+    ///
+    /// 也就是说：状态码 **0** 的指令（`\Bgm` `\Voice` `\Se` `\Speaker`
+    /// `\TimeSet` `\TimeAdd` `\TimeCheck` `\SaveLabel` `\GetRand` `\RandJump`
+    /// `\CalcForm` `\SelNum` `\FontColor` `\ICatch` `\SeStateChg`）同帧连吃；
+    /// 状态码**非 0** 的指令（`\Face`=17 `\FontSize`=10 `\gCut`=8 …）
+    /// 每条**吃掉 1 帧**。完整状态码表见 `_tmp/rev-fetch-budget/CONCLUSION.md`
+    /// 与 `docs/94` 的 P1-17 小节。
+    ///
+    /// # 我们这边原来错在哪
+    ///
+    /// `advance_inner()` 以前对这些指令只做 `side_effects += 1` 然后 `continue`，
+    /// 于是一句台词前的 `\Speaker`(0) + `\Face`(**1 帧**) + `\Voice`(0)
+    /// 在移植里 **0 帧**、原版 **1 帧**。一整段纯对话累积下来，
+    /// 玩家感知就是「按住 Ctrl 比原版快很多」。
+    ///
+    /// # 本变体的语义：**只报告事实，不改变任何显示状态**
+    ///
+    /// 驱动层已经把那一条指令的**全部效果**做完了（状态写好了、效果排队了、
+    /// `side_effects` 加了），只是**不再取指**。
+    ///
+    /// 所以表现层收到它必须**什么都不做**：不 `begin_page()`、不动文字、
+    /// 不推进页 —— 下一帧照常调 `advance()` 继续（见
+    /// `modes::adv::AdvScene::apply_advance` 的 `FrameCost` 分支）。
+    ///
+    /// ⚠ 这**不是**「每帧取指上限」。原版没有配额：一帧里状态码全 0 的
+    /// 指令想连吃多少就吃多少，遇到第一条非 0 才停。
+    FrameCost {
+        /// 该指令在原版 `sub_420A00` 里返回的状态码（非 0 ⇒ 吃一帧）。
+        code: u8,
+        /// 指令名（`Face` / `FontSize` / `gCut` …），诊断与测试用。
+        instr: &'static str,
     },
     /// 脚本结束。
     End,
@@ -1237,6 +1284,79 @@ impl AdvDriver {
         Ok(outcome)
     }
 
+    /// 这条指令在原版 `sub_420A00` 里返回的**非 0 状态码**（= 吃 1 帧），
+    /// 状态码 0 返回 `None`（= 同帧连吃）。
+    ///
+    /// # 这张表是**逐 case 机器码**抄下来的，不是猜的
+    ///
+    /// `sub_420A00` @ `0x420A00` 是 `\` 指令的 37 路分派（表 `0x420E1C`），
+    /// 每个 case 返回一个状态码。`sub_421D00` 在 `0x421EC4` 用
+    /// `test eax,eax / jne 0x421D4F` 判它：非 0 ⇒ **本帧不再取指**。
+    ///
+    /// | 码 | 指令 | 表里的返回点 |
+    /// |---|---|---|
+    /// | 17 | `\Face` | `0x420D09` |
+    /// | 10 | `\FontSize` | `0x420C05` |
+    /// | 8 | `\gCut` | `0x420B56` |
+    /// | 2 | `\gFlash` | `0x420ACD` |
+    /// | 3 | `\gShakeStart` | `0x420AE8` |
+    /// | 4 | `\gShakeOff` | `0x420AF4`（无条件） |
+    /// | 7 | `\bMove` | `0x420B3B` |
+    /// | 22 / 24 / 23 | `\RatShow` / `\RatWait` / `\RatClear` | `0x420D60` / `0x420D7B` / `0x420D92` |
+    /// | 26 | `\FontClear` | `0x420DB5`（无条件） |
+    /// | 25 | `\Chapter` | `0x420DA9` |
+    /// | 27 | `\SaveEnable` | `0x420DCC` |
+    /// | 19 | `\ParamWin` | `0x420D35`（无条件） |
+    /// | 16 | `\ItemWin` | `0x420CEE` |
+    ///
+    /// # 故意**不**在这里的指令（各有各的理由）
+    ///
+    /// * 状态码 **0**：`\Bgm` `\Voice` `\Se` `\Speaker` `\TimeSet` `\TimeAdd`
+    ///   `\TimeCheck` `\SaveLabel` `\GetRand` `\RandJump` `\CalcForm` `\SelNum`
+    ///   `\FontColor` `\ICatch` `\SeStateChg` —— 同帧连吃，现有实现已经正确。
+    /// * `\gFade`(5/6)：走 [`Self::pending_blocking`] → [`Advance::Transition`]，
+    ///   它比「吃一帧」多一层语义（要等淡变演完），不能降级成 `FrameCost`。
+    /// * `\Exit`(15) / `\movie`(13) / `\SelStart`(14) / `\SceneChg`(1)：分别走
+    ///   `pending_exit` / `pending_movie` / `Advance::Choices` / 场景切换。
+    ///   它们的「吃一帧」语义与这些既有路径交织（`\Exit` 后面还常跟着整段剧情），
+    ///   本轮**不动**，留给后续单独对齐（见交付说明）。
+    fn frame_cost_of(action: &Action) -> Option<Advance> {
+        let (code, instr) = match action {
+            Action::ShowFace { .. } => (17, "Face"),
+            Action::FontSize { .. } => (10, "FontSize"),
+            Action::GCut { .. } => (8, "gCut"),
+            Action::GFlash { .. } => (2, "gFlash"),
+            Action::GShakeStart { .. } => (3, "gShakeStart"),
+            Action::GShakeOff => (4, "gShakeOff"),
+            Action::BMove { .. } => (7, "bMove"),
+            Action::Chapter { .. } => (25, "Chapter"),
+            Action::ItemWin { .. } => (16, "ItemWin"),
+            Action::ParamWin => (19, "ParamWin"),
+            Action::SaveEnable { .. } => (27, "SaveEnable"),
+            // `\RatShow` / `\RatWait` / `\RatClear` / `\FontClear` 走的是
+            // `Action::Other`（`rt-vm` 没有给它们专用变体，见 `vm.rs` 的
+            // `is_known_command` 兜底）。只能按**指令名**认。
+            Action::Other { name, .. } => {
+                if name.eq_ignore_ascii_case("RATSHOW") {
+                    (22, "RatShow")
+                } else if name.eq_ignore_ascii_case("RATWAIT") {
+                    (24, "RatWait")
+                } else if name.eq_ignore_ascii_case("RATCLEAR") {
+                    (23, "RatClear")
+                } else if name.eq_ignore_ascii_case("FONTCLEAR") {
+                    (26, "FontClear")
+                } else {
+                    // `\movie`(13) 在这里被排除：它走 `pending_movie`。
+                    // 其余 `Other` 要么状态码 0（`\ICatch` / `\SelNum` …），
+                    // 要么是未登记指令 —— 都不吃帧。
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        Some(Advance::FrameCost { code, instr })
+    }
+
     /// 真正的取指循环（`advance()` 的内层）。
     fn advance_inner(&mut self) -> rt_vm::Result<Advance> {
         if self.state.finished {
@@ -1266,6 +1386,13 @@ impl AdvDriver {
                     });
                 }
             };
+            // ★ 原版「状态码非 0 ⇒ 本帧不再取指」的等价物（见 [`Advance::FrameCost`]）。
+            //
+            // 必须在 `match action` **之前**算出来：`match` 会把 `action` 移走。
+            // 而**返回**必须在 `match` **之后** —— 那一条指令的状态写入、
+            // 效果排队、`side_effects += 1` 都还得做完，顺序与原版一致
+            // （`sub_420A00` 先执行 handler、再由 `0x421EC4` 判状态码）。
+            let frame_cost = Self::frame_cost_of(&action);
             match action {
                 // `kind` 是块头类型码（`@0` / `@1` / …）。
                 //
@@ -1931,6 +2058,20 @@ impl AdvDriver {
                     // 用 `start` 会清栈 ⇒ 返回点丢失、落穿后续场景。
                     self.jump_to_script_continuing(&file, &target);
                 }
+            }
+            // ★ 状态码非 0 ⇒ **本帧到此为止**（原版 `0x421EC4 jne 0x421D4F`）。
+            //
+            // 放在 `match` 之后、`pending_blocking` 之前：
+            // * 状态写入与效果排队都已经做完（与 `\gFade` 那条同一条原则：
+            //   「指令已经执行完，但下一帧才继续取指」）；
+            // * 两者互斥（`\gFade` 不在 [`Self::frame_cost_of`] 表里），
+            //   所以先后顺序不改变任何结果，只是让「吃一帧」这条更基础、
+            //   更早生效。
+            //
+            // ⚠ 这里**不是**「每帧取指上限」：上面循环里状态码 0 的指令
+            // 仍然想连吃多少就吃多少，只有非 0 才停（原版无配额）。
+            if let Some(fc) = frame_cost {
+                return Ok(fc);
             }
             // 阻塞性效果（`\gFade`）在这一步就把控制权交出去。
             //
@@ -2637,6 +2778,31 @@ mod tests {
         }
     }
 
+    /// 推进一次，**跳过帧成本**（原版状态码非 0 ⇒ 每条吃 1 帧的指令），
+    /// 拿到真正的下一屏内容。
+    ///
+    /// # 为什么需要它（以及为什么它不会掩盖节拍）
+    ///
+    /// 2026-12 之前驱动层把 `\Face` / `\gCut` / `\Chapter` … 这些「吃 1 帧」
+    /// 的指令**同帧连吃**，所以「一次 `advance()` = 一屏对白」这个等式在当时
+    /// 成立，一批测试也是按它写的。对齐原版之后那个等式**不再成立**
+    /// （原版本来也不成立：`0x421EC4 jne 0x421D4F`）。
+    ///
+    /// 这些测试关心的是**内容**（立绘槽、效果参数、台词文本），不是节拍，
+    /// 所以用本助手跳过帧成本。
+    ///
+    /// ⚠ **节拍本身另有测试钉住**（`mod frame_cost_tests`），
+    /// 而且钉的是「一次 `advance()` 只消费一条」—— 本助手不参与那里。
+    fn advance_content(d: &mut AdvDriver) -> Advance {
+        loop {
+            let (a, _events) = advance_skipping_events(d);
+            if matches!(a, Advance::FrameCost { .. }) {
+                continue;
+            }
+            return a;
+        }
+    }
+
     // ══════════════════════════════════════════════════════════════════
     // 「优化不改变行为」的证明（`docs/82` §4）
     //
@@ -2721,6 +2887,12 @@ mod tests {
                 // —— 而它存在的全部意义就是「逐项比对、一个都不能漏」。
                 Ok(Advance::Exit { n }) => out.push(format!("EXIT|{n}")),
                 Ok(Advance::Movie { n }) => out.push(format!("MOVIE|{n}")),
+                // 帧成本也要纳入比对：它是「这条链里有多少条指令吃帧」的直接
+                // 记录。两条路径若在这里分叉（例如一边多读了一条指令），
+                // 这个测试存在的意义就是逐项比出来。
+                Ok(Advance::FrameCost { code, instr }) => {
+                    out.push(format!("FRAME|{code}|{instr}"))
+                }
                 Ok(Advance::End) => {
                     out.push("END".to_owned());
                     break;
@@ -2890,6 +3062,10 @@ mod tests {
                 // 编译器会在这里挡住（E0004）。
                 Ok(Advance::Exit { .. }) => {}
                 Ok(Advance::Movie { .. }) => {}
+                // 帧成本：这条指令吃掉了这一帧，脚本下一帧继续。
+                // 这个测试没有帧循环（它就是「一直 advance 到停」），
+                // 所以直接跳过 —— 但**必须单独一支**（理由同上）。
+                Ok(Advance::FrameCost { .. }) => {}
                 Ok(Advance::End) => {
                     stopped = "End".to_owned();
                     break;
@@ -3650,8 +3826,11 @@ mod tests {
         let mut d = AdvDriver::new(script);
         d.start_first().expect("应能启动");
 
-        // 第一屏：`\Face` 的两槽应该都记下来
-        d.advance().expect("应能推进");
+        // 第一屏：`\Face` 先吃掉一帧（状态码 17），状态在那一帧里就写好了
+        assert!(matches!(
+            d.advance().expect("\\Face 吃一帧"),
+            Advance::FrameCost { code: 17, .. }
+        ));
         assert_eq!(
             d.state().portrait_slots,
             [Some(141), None, Some(107)],
@@ -3659,7 +3838,14 @@ mod tests {
         );
         assert_eq!(d.state().face_id, Some(101), "arg1 仍进 MINIFACE");
 
+        // 第 1 句台词（`\Face` 之后的第一个 `@` 块）
+        assert!(matches!(
+            d.advance().expect("第一句"),
+            Advance::NextLine
+        ));
+
         // 第二屏：`\SceneChg(...,0,0,0)` → 三槽必须**被清空**
+        // （`\SceneChg` 本轮没动，仍与第二句台词在同一次 advance 里）
         d.advance().expect("应能推进");
         assert_eq!(
             d.state().portrait_slots,
@@ -3835,26 +4021,55 @@ mod tests {
         assert!(!d.state().lines.is_empty());
     }
 
-    /// `\gCut` **不许**阻塞：它后面紧跟的台词必须在同一次 `advance()` 里出来。
+    /// `\gCut` **不许**阻塞到「效果演完」：它不吃掉后面的**内容**。
     ///
     /// 与上面那条正好相反，所以两条测试必须**分开**写 ——
     /// 把两者合并成一个"效果类指令"分支，就会丢掉这个区别。
+    ///
+    /// # 2026-12 修正：它**吃 1 帧**，但不阻塞内容
+    ///
+    /// 原版 `\gCut` 的状态码是 **8**（非 0）⇒ `sub_421D00` 在 `0x421EC4`
+    /// 判非 0 后 `return 0`，**本帧不再取指**。所以「紧跟的台词」不是
+    /// 同一帧出来，而是**下一帧**出来。
+    ///
+    /// 旧断言（`matches!(advance(), NextLine)`）把「不阻塞」错记成了
+    /// 「同帧连吃」—— 那正好是玩家报的「纯对话段比原版快」的根因，
+    /// 所以改的是**断言**，不是实现。
     #[test]
-    fn g_cut_does_not_block_and_returns_the_next_line() {
+    fn g_cut_does_not_block_the_content_but_costs_one_frame() {
         let src = "IDS0001:{\n\\gCut(2)\n@1(\n  台词\n@@)\n}/";
         let script = scn_parser::parse(src).expect("应能解析");
         let mut d = AdvDriver::new(script);
         d.start_first().expect("应能启动");
+        // 第一次：只执行 `\gCut`，效果已排队，状态码 8 ⇒ 本帧打住。
+        match d.advance().expect("应能推进") {
+            Advance::FrameCost { code, .. } => assert_eq!(code, 8, "`\\gCut` 状态码是 8"),
+            other => panic!("`\\gCut` 必须报 FrameCost，实际 {other:?}"),
+        }
+        assert_eq!(
+            d.state().effects,
+            vec![EffectCommand::Cut { mode: 2 }],
+            "效果在**同一次** advance 里就排好了（只是不再取指）"
+        );
+        assert!(d.state().lines.is_empty(), "这一帧不该有台词");
+
+        // 第二次：台词出来 —— 内容是「下一帧」，不是「同帧」。
         assert!(
             matches!(d.advance().expect("应能推进"), Advance::NextLine),
-            "`\\gCut` 不该阻塞，应当直接给出台词"
+            "`\\gCut` 不该吃掉后面的内容，下一帧就该给出台词"
         );
-        assert_eq!(d.state().effects, vec![EffectCommand::Cut { mode: 2 }]);
     }
 
-    /// `\gFlash` / `\gShakeStart` / `\gShakeOff` 都不阻塞，且参数原样排队。
+    /// `\gFlash` / `\gShakeStart` / `\gShakeOff` 都**不阻塞内容**，且参数原样排队。
+    ///
+    /// # 2026-12 修正：三条各吃 1 帧（状态码 2 / 3 / 4）
+    ///
+    /// 原版 `sub_420A00` 给它们的状态码分别是 2 / 3 / 4，全部非 0 ⇒
+    /// `0x421EC4 jne 0x421D4F` 让脚本**本帧不再取指**。
+    /// 旧断言「一次 `advance()` 走到台词」把「不阻塞」错记成「同帧连吃」，
+    /// 这正是玩家报的「纯对话段比原版快」的根因，所以改**断言**不改实现。
     #[test]
-    fn flash_and_shake_do_not_block_and_keep_their_parameters() {
+    fn flash_and_shake_cost_one_frame_each_and_keep_their_parameters() {
         let src = "IDS0001:{\n\
                    \\gFlash(1,2,1)\n\
                    \\gShakeStart(32,32,0,0.5)\n\
@@ -3863,9 +4078,22 @@ mod tests {
         let script = scn_parser::parse(src).expect("应能解析");
         let mut d = AdvDriver::new(script);
         d.start_first().expect("应能启动");
+        // 一条一帧：3 条效果指令 ⇒ 3 次 FrameCost（状态码 2 / 3 / 4）。
+        for want in [2u8, 3, 4] {
+            match d.advance().expect("应能推进") {
+                Advance::FrameCost { code, .. } => {
+                    assert_eq!(code, want, "状态码必须与 `sub_420A00` 一致")
+                }
+                other => panic!("这三条都必须报 FrameCost（期望码 {want}），实际 {other:?}"),
+            }
+            // 每一帧结束时，该条效果已经排好
+            assert!(!d.state().effects.is_empty(), "效果必须在同一次 advance 里排队");
+        }
+
+        // 第 4 次才轮到台词 —— 内容是「下一帧」，不是「同帧」。
         assert!(
-            matches!(d.advance().expect("应能推进"), Advance::NextLine),
-            "这三条都不阻塞，应当一次走到台词"
+            matches!(advance_content(&mut d), Advance::NextLine),
+            "三条效果都不吞内容，最后应当给出台词"
         );
         assert_eq!(
             d.state().effects,
@@ -4255,6 +4483,215 @@ mod wait_tests {
     }
 }
 
+/// 「状态码让帧」——原版 `sub_421D00` 取指预算的 1:1 对齐。
+///
+/// # 这个模块守护什么（原版机器码）
+///
+/// `sub_421D00` @ `0x421D00` **每帧只被调 1 次**，进去后是无上限的 `while(1)`
+/// 取指循环（回边 `0x421EFE → 0x421DE6`）。节流器不是「每帧一条」，而是
+/// **每条 `\` 指令的状态码**（`sub_420A00` 的 37 路分派）：
+///
+/// ```asm
+/// 0x421EC4  test eax, eax
+/// 0x421EC6  jne  0x421D4F        ; 非 0 ⇒ 本帧不再取指
+/// ```
+///
+/// 所以本模块钉三件事：
+///
+/// 1. 状态码**非 0** 的指令 ⇒ `advance()` **只消费这一条**就返回
+///    [`Advance::FrameCost`]（本帧打住）；
+/// 2. 状态码 **0** 的指令 ⇒ **同帧连吃**（原版没有配额，一帧想取多少取多少）；
+/// 3. `@` 对白块 ⇒ 仍然**一帧一条**（`0x421F0A`：`state=3`、`return 9`）。
+///
+/// # 为什么它是「玩家可感知」的
+///
+/// 改动前驱动层把这些非 0 状态码的指令**同帧连吃**，于是一句台词前的
+/// `\Speaker`(0) + `\Face`(**1 帧**) + `\Voice`(0) 在移植里 0 帧、原版 1 帧。
+/// 纯对话段一整段累积下来，玩家感知就是「按住 Ctrl 比原版快好几倍」。
+///
+/// 状态码表出处：`_tmp/rev-fetch-budget/CONCLUSION.md`（逐 case 机器码）
+/// 与 `docs/94` 的 P1-17 小节。
+#[cfg(test)]
+mod frame_cost_tests {
+    use super::*;
+
+    fn driver_for(src: &str) -> AdvDriver {
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d
+    }
+
+    /// ★ 硬指标 1：遇到帧成本指令时 `advance()` **只消费这一条**就返回。
+    ///
+    /// 脚本刻意写成 `\Face` → `\FontSize` → 对白：两者都是非 0 状态码，
+    /// 所以必须是「一帧一条」，第三条指令才轮到对白。
+    /// 若哪天有人把 `continue` 加回去（同帧连吃），这里第二次 `advance()`
+    /// 就会直接返回 `NextLine`，测试立刻红。
+    #[test]
+    fn frame_cost_instruction_stops_the_frame_after_one_instruction() {
+        let mut d = driver_for(
+            "IDS0001:{\n\\Face(101,141,0,107)\n\\FontSize(16)\n@1(\nLine\n@@)\n}/",
+        );
+
+        // ① 只有 `\Face`（状态码 17）
+        match d.advance().expect("应能推进") {
+            Advance::FrameCost { code, instr } => {
+                assert_eq!(code, 17, "`\\Face` 的状态码是 17（0x420D09）");
+                assert_eq!(instr, "Face");
+            }
+            other => panic!("`\\Face` 必须让本帧打住，实际 {other:?}"),
+        }
+        assert_eq!(
+            d.state().face_id,
+            Some(101),
+            "状态写入发生在**同一帧**里（原版先执行 handler、再判状态码）"
+        );
+        assert!(d.state().lines.is_empty(), "本帧不该取到对白");
+        assert!(!d.state().waiting, "帧成本不是「等待玩家」，是「本帧不取指」");
+
+        // ② 只有 `\FontSize`（状态码 10）—— 证明上一条真的让帧了
+        match d.advance().expect("应能推进") {
+            Advance::FrameCost { code, instr } => {
+                assert_eq!(code, 10, "`\\FontSize` 的状态码是 10（0x420C05）");
+                assert_eq!(instr, "FontSize");
+            }
+            other => panic!("`\\FontSize` 必须让本帧打住（一帧一条），实际 {other:?}"),
+        }
+        assert!(d.state().lines.is_empty(), "两条指令吃掉两帧，对白还在后面");
+
+        // ③ 第三条才轮到对白
+        assert!(
+            matches!(d.advance().expect("应能推进"), Advance::NextLine),
+            "帧成本指令吃满后，对白必须在接下来这一帧出来"
+        );
+        assert_eq!(d.state().lines, vec!["Line".to_owned()]);
+        assert_eq!(d.side_effects, 2, "两条帧成本指令都算副作用（口径不变）");
+    }
+
+    /// 状态码表逐条钉住 —— 表错一位，全库节奏就整体偏快/偏慢。
+    ///
+    /// 期望值来自 `sub_420A00` 的**逐 case 机器码**（见 `Advance::FrameCost`
+    /// 与 [`super::AdvDriver::frame_cost_of`] 的文档表）。
+    #[test]
+    fn frame_cost_codes_match_the_machine_code_table() {
+        // (脚本文本, 状态码, 指令名)
+        let table: &[(&str, u8, &str)] = &[
+            ("\\Face(101,141,0,107)", 17, "Face"),
+            ("\\FontSize(16)", 10, "FontSize"),
+            ("\\gCut(2)", 8, "gCut"),
+            ("\\gFlash(1,2,1)", 2, "gFlash"),
+            ("\\gShakeStart(32,32,0,0.5)", 3, "gShakeStart"),
+            ("\\gShakeOff()", 4, "gShakeOff"),
+            ("\\bMove(1,2,3)", 7, "bMove"),
+            ("\\RatShow(0,1,2)", 22, "RatShow"),
+            ("\\RatWait(0)", 24, "RatWait"),
+            ("\\RatClear(0)", 23, "RatClear"),
+            ("\\FontClear", 26, "FontClear"),
+            ("\\Chapter(3)", 25, "Chapter"),
+            ("\\SaveEnable(1)", 27, "SaveEnable"),
+            ("\\ParamWin", 19, "ParamWin"),
+            ("\\ItemWin(1)", 16, "ItemWin"),
+        ];
+
+        for (line, want_code, want_instr) in table {
+            let src = format!("IDS0001:{{\n{line}\n@1(\nLine\n@@)\n}}/");
+            let mut d = driver_for(&src);
+            match d.advance().expect("应能推进") {
+                Advance::FrameCost { code, instr } => {
+                    assert_eq!(code, *want_code, "`{line}` 的状态码必须与 `sub_420A00` 一致");
+                    assert_eq!(instr, *want_instr, "`{line}` 的指令名（诊断用）");
+                }
+                other => panic!(
+                    "`{line}` 的状态码是 {want_code}（非 0）⇒ 必须报 FrameCost，实际 {other:?}"
+                ),
+            }
+            assert!(
+                d.state().lines.is_empty(),
+                "`{line}` 吃掉了本帧，对白不许泄漏到同一次 advance"
+            );
+            assert_eq!(d.side_effects, 1, "`{line}` 仍要计入 side_effects（口径不变）");
+        }
+    }
+
+    /// ★ 硬指标 2：状态码 **0** 的指令仍然**同帧连吃**。
+    ///
+    /// 原版没有配额：`\Speaker` / `\Bgm` / `\Se` / `\TimeSet` … 状态码全是 0，
+    /// 同一帧里想连吃多少条就吃多少条，直到遇到非 0 才停。
+    ///
+    /// 这条防的是「顺手加个每帧上限」—— 那会让**全局**变慢，
+    /// 与「按状态码让帧」是两回事（`docs/94` P1-17 明确排除）。
+    ///
+    /// ⚠ `\Speaker` 不产生 `Action`（`rt-vm` 在 `vm.rs` 里直接
+    /// `self.speaker = ...; return Ok(None)`，与原版 `sub_4203F0` 只写
+    /// `[+0x…]`、状态码 0 一致），所以它不计入 `side_effects` ——
+    /// 下面数的是**产生动作**的那 4 条。
+    #[test]
+    fn status_zero_instructions_still_run_in_the_same_frame() {
+        let src = "IDS0001:{\n\
+                   \\Speaker(7)\n\
+                   \\Bgm(1,3,3,0.0,0.0)\n\
+                   \\Se(1,5,1)\n\
+                   \\TimeSet(12:30)\n\
+                   \\TimeAdd(0:45)\n\
+                   @1(\nLine\n@@)\n}/";
+        let mut d = driver_for(src);
+        assert!(
+            matches!(d.advance().expect("应能推进"), Advance::NextLine),
+            "状态码 0 的指令必须同帧吃完，然后直接给对白"
+        );
+        assert_eq!(
+            d.side_effects, 4,
+            "4 条产生动作的状态码 0 指令都在**同一次** advance 里执行完了（没有配额）"
+        );
+        assert_eq!(d.state().speaker, Some(7), "\\Speaker 已生效");
+        assert_eq!(
+            d.state().time_minutes,
+            Some(13 * 60 + 15),
+            "\\TimeSet(12:30) + \\TimeAdd(0:45) 同帧累加 = 13:15"
+        );
+        assert_eq!(d.state().lines, vec!["Line".to_owned()]);
+    }
+
+    /// ★ 硬指标 3：`@` 对白块仍然**一帧一条**。
+    ///
+    /// 原版 `0x421F0A` 把 `state` 置 3 并 `return 9`（非 0）⇒ 本帧打住。
+    /// 这条是既有行为，列在这里是为了让「标准让帧」与「对白块让帧」
+    /// 两种原因都有测试，改任何一边都会红。
+    #[test]
+    fn dialogue_blocks_stay_one_per_frame() {
+        let src = "IDS0001:{\n@1(\nFirst\n@@)\n@1(\nSecond\n@@)\n}/";
+        let mut d = driver_for(src);
+        for want in ["First", "Second"] {
+            assert!(
+                matches!(d.advance().expect("应能推进"), Advance::NextLine),
+                "每个 `@` 块必须一帧一条"
+            );
+            assert_eq!(d.state().lines, vec![want.to_owned()]);
+        }
+    }
+
+    /// 帧成本**不改变**「这一条指令的效果」：效果/状态在该帧里就落定了。
+    ///
+    /// 若把「让帧」实现成「把指令留到下一帧再执行」，那么 `\gFade` 之后
+    /// 紧跟的 `\SceneChg`、或 `\Face` 之后的立绘淡入都会晚一帧 ——
+    /// 那是另一种走样（原版 `sub_420A00` 先执行 handler、再返回状态码）。
+    #[test]
+    fn frame_cost_does_not_delay_the_instruction_itself() {
+        let src = "IDS0001:{\n\\gCut(3)\n@1(\nLine\n@@)\n}/";
+        let mut d = driver_for(src);
+        assert!(matches!(
+            d.advance().expect("应能推进"),
+            Advance::FrameCost { code: 8, .. }
+        ));
+        assert_eq!(
+            d.state().effects,
+            vec![EffectCommand::Cut { mode: 3 }],
+            "效果必须在这一帧就排好，而不是「下一帧再执行这条指令」"
+        );
+    }
+}
+
 /// `\Wait` 快进（Ctrl）语义、`\Chapter` 三态、`\Movie` 位图、`unimplemented` 有界键。
 ///
 /// # 这个模块守护什么
@@ -4451,7 +4888,17 @@ mod machine_code_semantics_tests {
     #[test]
     fn second_chapter_does_not_overwrite_the_first() {
         let mut d = driver_for("IDS0001:{\n\\Chapter(3)\n\\Chapter(9)\n@1(\n  LINE\n@@)\n}/");
-        let _ = d.advance().expect("应能推进");
+        // 节奏（2026-12 对齐）：`\Chapter` 的状态码是 25（非 0）⇒ **每条吃 1 帧**，
+        // 所以两条 `\Chapter` 要两次 `advance()` 才都执行完
+        // （原版 `0x421EC4 jne 0x421D4F` 就是这么分帧的）。
+        assert!(matches!(
+            d.advance().expect("应能推进"),
+            Advance::FrameCost { code: 25, .. }
+        ));
+        assert!(matches!(
+            d.advance().expect("应能推进"),
+            Advance::FrameCost { code: 25, .. }
+        ));
         assert_eq!(
             d.state().chapter_title,
             Some(3),
@@ -5326,6 +5773,13 @@ mod playability_e2e_tests {
         max_next_line_run: usize,
         /// 最后 3 屏的文本（用于「最后一句有没有重复」）。
         tail_lines: Vec<String>,
+        /// `Advance::FrameCost` 的次数 = 原版「状态码非 0 ⇒ 每条吃 1 帧」
+        /// 的 `\` 指令条数。
+        ///
+        /// 它衡量的是**节奏**（每条让脚本多走一帧），不是内容：
+        /// `frame_costs / dialogue_screens` 就是「平均每屏对白多花几帧」。
+        /// 2026-12 对齐取指预算前后，唯一会变的数字就是它（其余判据不变）。
+        frame_costs: usize,
     }
 
     /// 跑一条链到 `End`。无资源时返回 `None`（CI 上跳过，与既有测试同一策略）。
@@ -5433,6 +5887,14 @@ mod playability_e2e_tests {
                     run = 0;
                 }
                 Ok(Advance::Movie { .. }) => run = 0,
+                // 帧成本：吃掉了这一帧，脚本下一帧继续。它**不打断**
+                // 「连续 NextLine」的计数吗？—— 打断。连续计数衡量的是
+                // 「连着一屏接一屏、中间没有任何让帧」，而帧成本正是
+                // 让帧，所以与 `Transition` / `Wait` 一样把 `run` 归零。
+                Ok(Advance::FrameCost { .. }) => {
+                    r.frame_costs += 1;
+                    run = 0;
+                }
                 Ok(Advance::End) => {
                     r.stopped = "End".to_owned();
                     break;
@@ -5600,10 +6062,22 @@ mod playability_e2e_tests {
         d.start_first().expect("应能启动");
         assert_eq!(d.state().block_open, Some(1));
 
-        d.advance().expect("第一句");
+        // `\Face` 的状态码是 17（非 0）⇒ 它单独吃掉一帧（2026-12 对齐）。
+        // 状态写入在**同一帧里就完成了**，只是不再取指 —— 所以这里
+        // `portrait_fade` / `portrait_slots` 在 FrameCost 之后已经是新值。
+        assert!(matches!(
+            d.advance().expect("\\Face 吃一帧"),
+            Advance::FrameCost { code: 17, .. }
+        ));
         assert!(d.state().portrait_fade, "\\Face 更新立绘应开启淡入");
         assert_eq!(d.state().portrait_slots, [Some(141), None, None]);
 
+        // 第二次才拿到第 1 句台词（`\Face` 已经在上一次里吃掉了一帧）
+        d.advance().expect("第一句");
+        assert!(d.state().portrait_fade, "\\Face 的淡入标记要留到第 1 句台词");
+
+        // `\SceneChg` 状态码 1（非 0），但它的「让帧」由既有路径承担，
+        // 本轮**没有**改动它 —— 它照旧在同一次 `advance()` 里一路跑到台词 2。
         d.advance().expect("第二句");
         assert!(!d.state().portrait_fade, "\\SceneChg 设置立绘不应淡入");
         assert_eq!(d.state().portrait_slots, [Some(223), None, None]);

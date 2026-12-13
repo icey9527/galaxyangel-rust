@@ -1314,6 +1314,40 @@ struct AdvScene {
     /// 用标志而不是当场递归，是为了把连续多段 `\movie` 摊到多帧，
     /// 不在栈上堆积（同时避免快进时每页一次递归 + 一次 `println!`）。
     resume_after_skip: bool,
+    /// 「上一帧的取指预算被一条帧成本指令用掉了」——**下一帧继续取指**。
+    ///
+    /// # 这是什么
+    ///
+    /// 驱动层现在如实复刻原版 `sub_421D00` 的节流器：`\` 指令的状态码非 0
+    /// （`\Face`=17 / `\FontSize`=10 / `\gCut`=8 …）⇒ **本帧不再取指**
+    /// （`0x421EC4 jne 0x421D4F`），下一帧再来。驱动层用
+    /// [`adv_driver::Advance::FrameCost`] 把这件事实报上来。
+    ///
+    /// # 为什么表现层需要一个标志来「继续」
+    ///
+    /// 原版的帧循环是**常转**的（`CIslDraw::Update` 每帧调一次
+    /// `sub_421D00`），所以「本帧打住」天然由下一帧接上。
+    /// 我们的帧循环是**事件驱动**的：`busy()` 为假就进 `Wait` 等人按键。
+    /// 若收到 `FrameCost` 之后什么都不做、也不保活帧循环，那么：
+    ///
+    /// ```text
+    /// 玩家按 Space → advance() 返回 FrameCost（\Face 吃掉了这一帧）
+    ///   → 画面不变、busy() == false → 帧循环睡着
+    ///   → 玩家必须**再按一次**才看到这句台词
+    /// ```
+    ///
+    /// 也就是「一句台词按两下」。那不是原版行为 —— 原版玩家只按一下，
+    /// 多出来的那一帧是**时间**走掉的，不是玩家按掉的。
+    ///
+    /// 所以：置位后 [`Self::busy`] 保持为真（帧循环不停），
+    /// 由 [`Self::tick`] 消费（清标志 + 调一次 `advance()`），
+    /// 与 [`Self::resume_after_skip`] 同一个形状。
+    ///
+    /// ⚠ **一帧只推进一次**：`tick` 里消费本标志后直接 `return`，
+    /// 不让同一帧的其它 `advance()` 调用点（过渡到点 / 停顿到点 /
+    /// Ctrl 快进 / 自动播页）再推进一次 —— 那是「一帧吃两条指令」，
+    /// 正是原版 `sub_421D00` 每帧只进一次所禁止的。
+    frame_cost_pending: bool,
     /// 资源统一入口。背景是**按场景切换**才读一次的，所以要留着它
     /// （`Assets::open_default` 会打开 200 个容器，不能每换一次背景重开）。
     ///
@@ -1866,6 +1900,7 @@ impl AdvScene {
             ui_end: 0,
             pending_page: false,
             resume_after_skip: false,
+            frame_cost_pending: false,
             assets,
             bg_table,
             bg_tex: None,
@@ -2313,6 +2348,22 @@ impl AdvScene {
             self.advance();
         }
 
+        // ★ 上一帧的取指预算被一条帧成本指令用掉了（`\Face` / `\gCut` …）：
+        // 这一帧接着取指。**这是原版「本帧打住、下一帧再来」的下一帧。**
+        //
+        // # 为什么直接 `return`
+        //
+        // 下面还有 4 个 `advance()` 调用点（过渡到点 / 停顿到点 /
+        // Ctrl 快进 / 自动播页）。若本帧已经为帧成本推进过一次，再让它们
+        // 推进一次就是「**一帧吃两条指令**」—— 原版 `sub_421D00` 每帧只被
+        // 调一次，这条正是它的等价物。所以本帧到此为止：
+        // 打字机 / 特效 / ▼ 光标的时间轴已经在本函数前半段推进过了，
+        // 剩下的 `advance()` 相关逻辑留到下一帧（一帧之后，不是一次按键之后）。
+        if std::mem::take(&mut self.frame_cost_pending) {
+            self.advance();
+            return;
+        }
+
         // Ctrl 快进按住时无条件解除 `\Wait` 与阻塞性过渡（`0x41F5E0` / `0x424C5x`）。
         if self.skip_held
             && !self.in_backlog
@@ -2370,9 +2421,35 @@ impl AdvScene {
             // 那 715 帧就是这种「画面一个像素都不动」的状态）。
             //
             // 原版是「跳过打字机、照常显示目标文字」：一页文字补全后至少存在一帧，
-            // 下一帧才推进。所以这里改成 `else` —— 补全这一帧只负责显示，
-            // 推进留到下一帧。
-            if !self.typing.is_page_done() {
+            // 下一帧才推进。所以这里用 `phase == Typing` 作判据 —— 补全这一帧
+            // 只负责显示，推进留到下一帧。
+            //
+            // # 🔴 判据必须是 `phase == Typing`，不能是 `!is_page_done()`
+            //
+            // 玩家报告（2026-12）：「**他正在渐变的时候，我就点 Ctrl，
+            // 会直接导致游戏卡死**」。
+            //
+            // 根因就在这两个函数的**判据口径不闭合**：
+            //
+            // ```text
+            // is_page_done()  == (phase == WaitConfirm)
+            // skip_page()     : if phase != Typing { return }   ← 非 Typing 什么都不做
+            // ```
+            //
+            // `PagePhase::Idle`（**还没开页**）时：`is_page_done()` 为假、
+            // `skip_page()` 直接 return ⇒ **状态一格都不变** ⇒ 下一帧
+            // 条件与这一帧完全相同 ⇒ 按住 Ctrl 时每帧只调一次空转的
+            // `skip_page()`，**永远不调 `advance()`** ⇒ 画面与脚本一起卡死。
+            //
+            // 渐变（`\gFade`）期间正好没有页在打（`transition_pending` 为真、
+            // 打字机停在 Idle），所以「渐变时点 Ctrl」必现。
+            //
+            // 正确判据只有一句：**真的在打字才补全，否则必须推进**。
+            // 于是 Idle / WaitConfirm / 其它任何非 Typing 相位都会走到
+            // `advance()`，不存在「什么都不做」的第三种可能。
+            // （`WaitConfirm` 时行为与旧代码**逐字节相同**：仍然推进，
+            // 「每页至少显示一帧」的语义没有丢。）
+            if self.typing.phase() == crate::adv_text::typewriter::PagePhase::Typing {
                 self.typing.skip_page();
             } else {
                 self.advance();
@@ -2985,7 +3062,18 @@ impl AdvScene {
         }
         // 手动翻页 / 跳过打字时清零自动播页残余计时器（原版 `0x00424F5C -> sub_4266C0`）。
         self.auto_left_ms = None;
-        if !self.typing.is_page_done() {
+        // 🔴 判据与 `tick()` 的 Ctrl 分支**必须同口径**：`phase == Typing`。
+        //
+        // 用 `!is_page_done()` 会漏掉 `PagePhase::Idle`（还没开页）：
+        // `skip_page()` 在非 `Typing` 相位直接 `return`，于是这一下按键
+        // **什么都不做**。渐变（`\gFade`）期间打字机正是 Idle ——
+        // 玩家报告「渐变的时候点 Ctrl 会卡死」，现场就是这条路径
+        // （`InputEvent::SkipHeld(true)` → 本函数 → 空转）。
+        //
+        // 改成 `phase == Typing` 之后：Idle / WaitConfirm / 任何非 Typing
+        // 相位都落到 `advance()`，不存在「按了没反应」的第三种可能。
+        // `WaitConfirm` 时行为与旧代码逐字节相同。
+        if self.typing.phase() == crate::adv_text::typewriter::PagePhase::Typing {
             // 原版：按键跳过本页**所有**剩余行，不是只跳当前行。
             self.typing.skip_page();
         } else {
@@ -3475,6 +3563,13 @@ impl AdvScene {
             || self.auto_layer.animating()
             // Ctrl 按住快进时每帧推进一屏，必须保活帧循环。
             || (self.skip_held && self.choice.is_none())
+            // 帧成本指令（`\Face` / `\gCut` …）把本帧用掉了，下一帧必须继续取指。
+            //
+            // 与 `tick()` 里那个 `std::mem::take(&mut self.frame_cost_pending)`
+            // **必须成对存在**：只推进不保活 ⇒ 帧循环睡着，玩家得再按一次
+            // 才看到台词（「一句台词按两下」）；只保活不推进 ⇒ 空转 CPU
+            // 且脚本永远停在原地。
+            || self.frame_cost_pending
     }
 
     /// 问驱动要下一屏台词。
@@ -3492,6 +3587,11 @@ impl AdvScene {
         if self.state_ended {
             return;
         }
+        // 一旦问驱动要下一屏，上一帧的「帧成本待续」就已经被消费掉了。
+        //
+        // 放在这里而不是只在 `tick()` 里 `take()`：玩家按 Space 触发的那条
+        // 路径也走本函数，清掉它才不会出现「标志残留 ⇒ 下一帧多推一次」。
+        self.frame_cost_pending = false;
         match self.driver.advance() {
             Ok(adv) => self.apply_advance(adv),
             Err(e) => eprintln!("推进失败：{e}"),
@@ -3500,6 +3600,37 @@ impl AdvScene {
 
     /// 把一条 `adv_driver::Advance` 落到运行期状态（首屏初始化与后续推进共用）。
     fn apply_advance(&mut self, adv: adv_driver::Advance) {
+        // ★ 帧成本：原版这条 `\` 指令的状态码非 0 ⇒ **本帧不再取指**
+        // （`0x421EC4 jne 0x421D4F`，见 `Advance::FrameCost`）。
+        //
+        // # 这里必须**什么都不做**
+        //
+        // 驱动层已经把那条指令的全部效果做完了（`\Face` 的立绘槽、
+        // `\gCut` 的效果队列、`side_effects += 1` …），它只是**没有继续取指**。
+        // 所以表现层这一帧：
+        //
+        // * **不**置 `pending_page`（不重开一页）
+        // * **不**调 `begin_page()`（不重打当前页）
+        // * **不**动 `auto_left_ms`（自动播页的倒计时不该被这 1 帧清零重启）
+        // * **不**改 `state.lines` / 打字机
+        //
+        // 只置 `frame_cost_pending`，让 `tick()` 下一帧接着推进。
+        //
+        // # 为什么放在函数**最前面**（连 `auto_left_ms = None` 之前）
+        //
+        // `auto_left_ms = None` 是「有新东西到了，重开计时」，而帧成本
+        // **不是**新东西 —— 它连一屏都没翻。若在它之后清计时，自动播页会
+        // 变成「每条 `\Face` 都重新等满一个 delay」，比原版慢一个数量级。
+        //
+        // # 落进兜底会怎样（与 `End` / `Stalled` 那个坑同形）
+        //
+        // 兜底是 `pending_page = true; begin_page();` —— 用**同一份**
+        // `state.lines` 重开打字机，玩家会看到当前台词**重打一遍**，
+        // 而这正是 `Exit` / `Movie` 曾经漏接时的症状。
+        if let adv_driver::Advance::FrameCost { .. } = adv {
+            self.frame_cost_pending = true;
+            return;
+        }
         self.auto_left_ms = None;
         // 阻塞性画面过渡（`\gFade` / `\SceneChg` 淡变）：
         // 原版这时脚本**停住**，等过渡演完才继续。
@@ -7067,7 +7198,19 @@ mod initial_advance_tests {
         let script = scn_parser::parse(src).expect("测试脚本应能解析");
         let mut driver = adv_driver::AdvDriver::new(script);
         driver.start_first().expect("测试脚本应能启动");
-        let initial_adv = driver.advance().expect("首屏 advance 应成功");
+        // ★ 首屏 advance 要**跳过帧成本**（原版状态码非 0 的 `\` 指令，每条吃 1 帧）。
+        //
+        // 这些测试关心的是画面/状态，不是节拍。而 `\Face` / `\gCut` 之类
+        // 首屏就出现的指令现在会让第一次 `advance()` 只返回
+        // `Advance::FrameCost`（正文还没出来）—— 于是「首屏构造完就有台词」
+        // 这个前提交给 `AdvScene` 的话，一批渲染测试会拿空台词去画。
+        //
+        // ⚠ 节拍本身由 `frame_cost_tests`（驱动层）与
+        // `modes::adv::tests` 的 frame-cost / Ctrl 卡死测试（表现层）单独钉住。
+        let mut initial_adv = driver.advance().expect("首屏 advance 应成功");
+        while matches!(initial_adv, adv_driver::Advance::FrameCost { .. }) {
+            initial_adv = driver.advance().expect("跳过帧成本后应能继续推进");
+        }
         let layout = ui_layout::UiLayout {
             windows: Vec::new(),
             missing: Vec::new(),
@@ -7193,7 +7336,19 @@ mod tests {
         let script = scn_parser::parse(src).expect("测试脚本应能解析");
         let mut driver = adv_driver::AdvDriver::new(script);
         driver.start_first().expect("测试脚本应能启动");
-        let initial_adv = driver.advance().expect("首屏 advance 应成功");
+        // ★ 首屏 advance 要**跳过帧成本**（原版状态码非 0 的 `\` 指令，每条吃 1 帧）。
+        //
+        // 这些测试关心的是画面/状态，不是节拍。而 `\Face` / `\gCut` 之类
+        // 首屏就出现的指令现在会让第一次 `advance()` 只返回
+        // `Advance::FrameCost`（正文还没出来）—— 于是「首屏构造完就有台词」
+        // 这个前提交给 `AdvScene` 的话，一批渲染测试会拿空台词去画。
+        //
+        // ⚠ 节拍本身由 `frame_cost_tests`（驱动层）与
+        // `modes::adv::tests` 的 frame-cost / Ctrl 卡死测试（表现层）单独钉住。
+        let mut initial_adv = driver.advance().expect("首屏 advance 应成功");
+        while matches!(initial_adv, adv_driver::Advance::FrameCost { .. }) {
+            initial_adv = driver.advance().expect("跳过帧成本后应能继续推进");
+        }
         let layout = ui_layout::UiLayout {
             windows: Vec::new(),
             missing: Vec::new(),
@@ -8528,6 +8683,190 @@ mod tests {
         );
         assert!(!scene.auto_mode);
         assert!(!scene.in_backlog);
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // ① `Advance::FrameCost`：表现层必须**什么都不做**，下一帧继续
+    // ══════════════════════════════════════════════════════════════════
+
+    /// 收到 `FrameCost` 时，这一帧**不许**翻页、不许重开页、不许清自动计时。
+    ///
+    /// # 为什么这条必须在表现层钉（驱动层已经钉过「只消费一条」）
+    ///
+    /// 驱动层报的是「本帧的取指预算被 `\Face` 用掉了」。表现层若照
+    /// 兜底路径走（`pending_page = true; begin_page();`），症状是
+    /// **当前台词重打一遍**（`End` / `Stalled` / `Exit` 都踩过同一个坑）。
+    ///
+    /// 这里直接调 `apply_advance(FrameCost)`：它必须保持
+    /// `pending_page == false`、`pages_shown` 不变、`auto_left_ms` 不清零，
+    /// 并且把 `frame_cost_pending` 置起来（否则帧循环会睡着，玩家得再按一次）。
+    #[test]
+    fn frame_cost_does_nothing_but_asks_for_one_more_frame() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n}/");
+        scene.typing.skip_page();
+        assert_eq!(scene.pages_shown, 1);
+        // 假装自动播页正在倒计时：帧成本**不是**新内容，不该清零它
+        scene.auto_left_ms = Some(900.0);
+        let lines_before = scene.driver.state().lines.clone();
+        let effects_before = scene.driver.side_effects;
+
+        scene.apply_advance(adv_driver::Advance::FrameCost {
+            code: 17,
+            instr: "Face",
+        });
+
+        assert!(!scene.pending_page, "帧成本不许置 pending_page");
+        assert_eq!(scene.pages_shown, 1, "帧成本不许翻页");
+        assert_eq!(
+            scene.driver.state().lines,
+            lines_before,
+            "帧成本不许改当前台词"
+        );
+        assert_eq!(
+            scene.driver.side_effects, effects_before,
+            "帧成本自身不取指、不执行指令（那一条已经在驱动层那一次 advance 里做完了）"
+        );
+        assert_eq!(
+            scene.auto_left_ms,
+            Some(900.0),
+            "帧成本不是新内容，不该清零自动播页倒计时"
+        );
+        assert!(
+            scene.frame_cost_pending,
+            "必须置 pending 标志，让 tick() 下一帧继续取指"
+        );
+        assert!(scene.busy(), "pending 期间 busy() 必须为 true，否则帧循环睡着");
+    }
+
+    /// `frame_cost_pending` 由 `tick()` 消费：下一帧自动推进一屏，无需输入。
+    ///
+    /// # 不这么做会怎样（原版 vs 我们的帧循环形状）
+    ///
+    /// 原版帧循环常转，「本帧打住」由下一帧自然接上。我们的 `busy()`
+    /// 为假就休眠，所以「玩家按 Space → 只吃了一条 `\Face` → 画面没变
+    /// → 帧循环睡着」= **一句台词要按两下**。这条测试钉住「一次按键、
+    /// 一帧之后自己继续」。
+    #[test]
+    fn frame_cost_pending_is_consumed_by_the_next_tick() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n}/");
+        scene.typing.skip_page();
+        assert_eq!(scene.pages_shown, 1);
+        scene.frame_cost_pending = true;
+
+        scene.tick(0.016);
+
+        assert!(
+            !scene.frame_cost_pending,
+            "tick() 必须把标志消费掉（否则下一帧还会再推一次）"
+        );
+        assert_eq!(
+            scene.pages_shown, 2,
+            "tick() 必须把脚本推进一屏（这就是原版「下一帧再来」）"
+        );
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // ② 玩家报告：**渐变期间点 Ctrl 卡死**
+    // ══════════════════════════════════════════════════════════════════
+
+    /// ★ 卡死现场：首屏是阻塞性淡变时按 Ctrl，**脚本必须真的往前走**。
+    ///
+    /// # 根因（判据口径不闭合）
+    ///
+    /// ```text
+    /// is_page_done() == (phase == WaitConfirm)
+    /// skip_page()    : if phase != Typing { return }   ← 非 Typing 什么都不做
+    /// ```
+    ///
+    /// 淡变期间没有页在打 ⇒ 打字机停在 `Idle` ⇒ `!is_page_done()` 为真
+    /// ⇒ 走 `skip_page()` ⇒ **空转** ⇒ 状态一格不变 ⇒ 每帧重复 ⇒ 永久卡死。
+    /// 玩家原话：「他正在渐变的时候，我就点 Ctrl，会直接导致游戏卡死」。
+    #[test]
+    fn ctrl_press_during_the_fade_actually_advances() {
+        let mut scene = make_scene("IDS0001:{\n\\gFade(0,0,0.5)\n@1(\nFirst line\n@@)\n}/");
+        for cmd in scene.driver.drain_effects() {
+            scene.effects.apply(cmd);
+        }
+        assert!(scene.transition_pending, "前提：首屏应当处于过渡等待");
+        assert_eq!(
+            scene.typing.phase(),
+            crate::adv_text::typewriter::PagePhase::Idle,
+            "前提：过渡期间没有页在打，打字机必须是 Idle（这就是卡死现场）"
+        );
+        assert_eq!(scene.pages_shown, 0);
+
+        // 玩家在渐变期间按下 Ctrl。
+        scene.handle(InputEvent::SkipHeld(true));
+
+        assert!(
+            scene.pages_shown >= 1,
+            "渐变期间按 Ctrl 必须让脚本前进（旧实现这里是空转 ⇒ 永久卡死）"
+        );
+        assert!(
+            scene.pages_shown >= 1 && !scene.driver.state().lines.is_empty(),
+            "第 1 句台词必须取到"
+        );
+    }
+
+    /// ★ 按住 Ctrl **且打字机处于 `Idle`** 时，`tick()` 必须让脚本前进。
+    ///
+    /// 这是上一条的「帧循环」版本：不依赖那次按键的副作用，只靠每帧一次
+    /// 的 `tick()`。旧实现在这条路径上**永远不调 `advance()`**
+    /// （`!is_page_done()` 为真 → `skip_page()` 空转 → 状态不变 → 每帧重复）。
+    #[test]
+    fn ctrl_hold_with_idle_typewriter_advances_on_tick() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n@1(\nPage 3\n@@)\n@1(\nPage 4\n@@)\n}/",
+        );
+        // 直接置位而不是走 `handle(SkipHeld(true))`：那条路径自己也会推进一屏
+        // （`advance_from_input` 同口径修复），会掩盖本测试要钉的 **tick** 路径。
+        scene.skip_held = true;
+        scene.driver.set_skip_held(true);
+        // 把打字机强行退回 Idle（= 「还没开页」这个相位，渐变期间就是这个状态）。
+        scene.typing = Typewriter::new(TypeSpeed::Normal);
+        assert_eq!(
+            scene.typing.phase(),
+            crate::adv_text::typewriter::PagePhase::Idle
+        );
+        assert!(!scene.typing.is_page_done(), "前提：旧实现会在这里空转");
+        let before = scene.pages_shown;
+
+        scene.tick(0.016);
+
+        assert!(
+            scene.pages_shown > before,
+            "Ctrl 按住 + 打字机 Idle 时必须推进（before={before}, after={}）",
+            scene.pages_shown
+        );
+        assert!(scene.busy(), "按住 Ctrl 期间帧循环必须保活");
+    }
+
+    /// 反例：**真的在打字**（`Typing`）时，Ctrl 只补全本页，不许同帧推进。
+    ///
+    /// 「每页至少显示一帧」是 `diag-perf` 那次事故（画面一个像素都不动）
+    /// 换来的语义，不能被卡死修复顺手破坏。
+    #[test]
+    fn ctrl_while_typing_only_completes_the_page() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n}/");
+        assert_eq!(
+            scene.typing.phase(),
+            crate::adv_text::typewriter::PagePhase::Typing,
+            "前提：正常速度下第 1 页应当正在打字"
+        );
+        scene.handle(InputEvent::SkipHeld(true));
+        assert_eq!(scene.pages_shown, 1, "按键这一下只补全，不推进");
+        let pages_after_press = scene.pages_shown;
+
+        scene.tick(0.016);
+
+        assert_eq!(
+            pages_after_press, 1,
+            "补全发生在按键那一帧，tick 这一帧才轮到推进"
+        );
+        assert_eq!(
+            scene.pages_shown, 2,
+            "Typing → WaitConfirm → 下一帧推进（既有语义不能变）"
+        );
     }
 }
 #[cfg(test)]

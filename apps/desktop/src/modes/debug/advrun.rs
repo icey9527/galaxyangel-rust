@@ -399,6 +399,9 @@ fn kind_of(adv: &Advance) -> &'static str {
         Advance::Exit { .. } => "Exit",
         Advance::Movie { .. } => "Movie",
         Advance::Stalled { .. } => "Stalled",
+        // 原版状态码非 0 的指令把本帧用掉了：日志里必须如实显示，
+        // 否则「这一轮什么都没演」看起来像驱动卡住了。
+        Advance::FrameCost { .. } => "FrameCost",
     }
 }
 
@@ -413,6 +416,11 @@ fn detail_of(adv: &Advance) -> String {
         Advance::Exit { n } => format!("n={n}（{}）", exit_meaning(*n)),
         Advance::Movie { n } => format!("影片 {n}（跳过：不实现 MPEG 解码）"),
         Advance::Stalled { why, .. } => why.chars().take(70).collect(),
+        // `\Face` / `\FontSize` … 原版每条吃 1 帧；把状态码打出来，
+        // 这样「一帧一条」的节奏可以直接从 `--advrun` 日志里数。
+        Advance::FrameCost { code, instr } => {
+            format!("{instr}（原版状态码 {code} ⇒ 本帧不再取指）")
+        }
     }
 }
 
