@@ -277,10 +277,12 @@ pub const ALLOWED: &[AllowEntry] = &[
         literal: ".tan",
         kind: Kind::Extension,
         source: "格式约定：多帧 TAN 动画的键以 `.tan` 结尾（`docs/57` §6）",
-        reason: "`title::load::load_tan_anim` 与 `adv::page_cursor::load_one` 都用\
+        reason: "`title::load::load_tan_anim`、`adv::page_cursor::load_one` 与\
+                 `adv::auto_layer::load_one` 都用\
                  `ends_with(\".tan\")` 判断「这个名字该不该走 TAN 解析器」。\
                  作用对象是 `Adv.tbl` / `.rat` 给的运行期字符串，不是资源身份 ——\
-                 具体是哪一张（`pacsr.tan` / `patcsr.tan`）仍然只由表决定。",
+                 具体是哪一张（`pacsr.tan` / `patcsr.tan` / `pabtn03l.tan` / `pabtn13l.tan`）\
+                 仍然只由表决定。",
     },
     AllowEntry {
         literal: ".wav",

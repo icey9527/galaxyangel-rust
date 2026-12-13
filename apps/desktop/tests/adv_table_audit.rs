@@ -302,61 +302,52 @@ Record {
         name: "pabtn23b.t32",
         status: Status::Loaded,
     },
-    // ===== 6 个 TAN：格式未逆，明确不做 =====
+    // ===== 6 个 TAN：走 TAN 播放器（`crates/fmt-tan` 解格式，不画静态帧）=====
+    //
+    // # 这段为什么改过（旧文字写的是「格式未逆，明确不做」）
+    //
+    // `TAN ` 格式早已逆开（`docs/57` §6 逐字节 + 机器码双验，实现是
+    // `crates/fmt-tan` 的 `Tan::parse` / `TanAnim`），而且有两处调用方真的把它画出来：
+    //
+    // * `adv::page_cursor`（`▼` 等待点击闪烁）—— id 0/4（`pacsr.tan`）、
+    //   id 10/14（`patcsr.tan`）；
+    // * `adv::auto_layer`（`Auto` 按钮的 `l` 动画层）—— id 8（`pabtn03l.tan`）、
+    //   id 18（`pabtn13l.tan`），对应 `docs/93` §3.2 显隐矩阵里的 `+0x50` 槽。
+    //
+    // 所以这 6 条**不再是 `Unimplemented`**。为什么也不标 `Implemented`：
+    // 本文件对 `Implemented` 的判据是「下标出现在 `ui_buttons.rs` 槽位表的
+    // `ids: [...]` 里」，而 `.tan` 根本不进那张表（`ButtonSet::load` 只收 `T32 `
+    // 头，`.tan` 记进 `skipped`）—— 它们的驱动在 TAN 播放器里。
+    // 标 `Loaded` 是如实的：**有代码按表读到它、并且画出来了**，只是不经过槽位表。
     Record {
         id: 0,
         name: "pacsr.tan",
-        status: Status::Unimplemented(
-            "`TAN ` 格式未逆（magic `TAN `，30052 字节）。`ui_buttons` 的 \
-             `skipped()` 会带原因列出，不静默丢。名字看是 cursor 类资源，\
-             与 `docs/55` 的 CD3DCursor 可能相关 —— 需要先逆 TAN 容器格式",
-        ),
+        status: Status::Loaded,
     },
     Record {
         id: 4,
         name: "pacsr.tan",
-        status: Status::Unimplemented(
-            "`TAN ` 格式未逆，与 id=0 重复引用同一 `pacsr.tan`。\
-             原版为什么两个下标指同一文件未确认（可能一个是常态指针、一个是高亮态，\
-             但 TAN 内部帧数才能说明）—— 需要先逆 TAN 容器格式",
-        ),
+        status: Status::Loaded,
     },
     Record {
         id: 8,
         name: "pabtn03l.tan",
-        status: Status::Unimplemented(
-            "`TAN ` 格式未逆。名字里的 `l` 疑似 light/lit（另一种显示态）。\
-             `docs/56` 记了观察到的头部字段（`0x0C` = 帧数，与内嵌 `T32 ` 个数相等；\
-             `0x14` priority 夹在常态与 f 之间），但**未逐字段验证、不能当规格用**。\
-             `blink` 代理正在查这个",
-        ),
+        status: Status::Loaded,
     },
     Record {
         id: 10,
         name: "patcsr.tan",
-        status: Status::Unimplemented(
-            "`TAN ` 格式未逆（magic `TAN `，30052 字节）。名字看是 talk 界面的 cursor，\
-             与 `docs/55` 的 `CD3DCursor` 路径可能相关 —— 但指针用的是 `pcsr*.t32`\
-             （见 `docs/55`），`patcsr` 的用途未确认。必须先逆 TAN 容器格式",
-        ),
+        status: Status::Loaded,
     },
     Record {
         id: 14,
         name: "patcsr.tan",
-        status: Status::Unimplemented(
-            "`TAN ` 格式未逆，与 id=10 重复引用同一 `patcsr.tan`。\
-             两个下标指同一文件的原因同 id=4 那条，未确认",
-        ),
+        status: Status::Loaded,
     },
     Record {
         id: 18,
         name: "pabtn13l.tan",
-        status: Status::Unimplemented(
-            "`TAN ` 格式未逆。`pabtn13l` 对应 B 组的 `Auto` 按钮，\
-             与 `pabtn03l`（A 组 Auto）是同一功能的两个位置。\
-             名字里的 `l` 疑似 light/lit（另一种显示态），但 TAN 内部帧数才能说明。\
-             必须先逆 TAN 容器格式 —— `blink` 代理正在查",
-        ),
+        status: Status::Loaded,
     },
 ];
 
@@ -555,23 +546,54 @@ fn unimplemented_records_explain_themselves() {
     }
 }
 
-/// 6 个 TAN 必须**全部**标成 Unimplemented，不能悄悄变成 Loaded。
+/// 6 条 `.tan` 必须**走 TAN 播放器**（`Loaded`），且下标集合不许偷偷变。
 ///
-/// `.tan` 格式没逆，如果哪天它被标成 Loaded，说明有人「加载了但不知道是什么」——
-/// 那是自欺。要么逆开格式，要么老实标未实现。
+/// # 这条为什么从「必须 Unimplemented」翻过来
+///
+/// 旧版本写的是「`.tan` 格式没逆，标成 Loaded 就是自欺」。那句话在当时是对的：
+/// 没有任何代码能画 `.tan`。现在两件事都成立了 ——
+///
+/// 1. 格式逆开了（`docs/57` §6，实现 `crates/fmt-tan`，自带真数据单测）；
+/// 2. 有两个调用方在画：`adv::page_cursor`（▼，id 0/4/10/14）与
+///    `adv::auto_layer`（Auto 的 `l` 层，id 8/18）。
+///
+/// 所以判据反过来：**这 6 条不许再是 `Unimplemented`**（那才是过期记录）。
+/// 同时钉住「哪 6 个下标」—— 将来若有人多标/少标一条 `.tan`，
+/// 或者把某个下标指到别的文件，这条会红，逼他回来看这里的两条调用链。
 #[test]
-fn tan_records_stay_unimplemented_until_format_is_reversed() {
+fn tan_records_are_loaded_by_a_tan_player() {
     let tans: Vec<&Record> = ADV_TABLE_COVERAGE
         .iter()
         .filter(|r| r.name.ends_with(".tan"))
         .collect();
     assert_eq!(tans.len(), 6, "应有 6 个 `.tan` 记录，实际 {}", tans.len());
-    for r in tans {
+
+    let ids: BTreeSet<u32> = tans.iter().map(|r| r.id).collect();
+    assert_eq!(
+        ids,
+        BTreeSet::from([0u32, 4, 8, 10, 14, 18]),
+        "`.tan` 下标集合变了？这几个正是 `Adv.tbl` 的 6 条 TAN 记录"
+    );
+
+    for r in &tans {
         assert!(
-            matches!(r.status, Status::Unimplemented(_)),
-            "`{}` 是 `.tan` 格式（未逆），不能标成 {:?}",
+            !matches!(r.status, Status::Unimplemented(_)),
+            "`{}`（id {}）已经有 TAN 播放器在画了（`page_cursor` / `auto_layer`），\
+             不该再标 Unimplemented",
             r.name,
-            r.status
+            r.id
+        );
+    }
+
+    // 两个 `l` 层（Auto）与四个 ▼（翻页光标）各自指向不同的资源族 ——
+    // 混了指错文件就是「Auto 按钮上闪出 ▼」这种玩家一眼能看出来的错。
+    let auto_l: Vec<&&Record> = tans.iter().filter(|r| r.id == 8 || r.id == 18).collect();
+    assert_eq!(auto_l.len(), 2);
+    for r in auto_l {
+        assert!(
+            r.name.starts_with("pabtn") && r.name.ends_with("l.tan"),
+            "`Auto` 的 `l` 层应当是 `pabtnNNl.tan`，实际 {}",
+            r.name
         );
     }
 }

@@ -401,6 +401,28 @@ pub const PAGE_CURSOR_SLOTS: [SlotDef; 2] = [
     },
 ];
 
+/// `Auto` 槽的 `l` 动画层（`.tan`）在 `Adv.tbl` 里的下标：A 组 `8`、B 组 `18`。
+///
+/// # 依据（机器码 + 表，不是猜的）
+///
+/// * `docs/93` §4.3：建 A/B 两栏时 `slot 1`（`Auto`）的第 4 张图取 `+0x50`
+///   （`l` 槽）——A 组 `Adv.tbl[8]`、B 组 `Adv.tbl[18]`。建栏循环
+///   （`0x00425877` / `0x004258BF` 两轮、`base + 8`）还把这几个下标直接验过：
+///   「`0..3`/`4..7`/`8`/`9` 与 `10..13`/`14..17`/`18`/`19`」。
+/// * `docs/57` §2 的表里是实测名字：`Adv.tbl[8] = pabtn03l.tan`、
+///   `Adv.tbl[18] = pabtn13l.tan`（`python tools/iidx_dump.py dump Adv.tbl` 可复核）。
+///
+/// `C` 组没有 `Auto` 槽、也没有 `l` 图 —— 返回 `None`，不编一个下标出来。
+///
+/// ⚠ **这里只有下标**：具体文件名由 [`ButtonSet::resource_of`] 从表里取。
+pub const fn auto_loop_layer_id(group: Group) -> Option<u32> {
+    match group {
+        Group::A => Some(8),
+        Group::B => Some(18),
+        Group::C => None,
+    }
+}
+
 /// 按 (组, 图标) 找槽位定义。
 ///
 /// 返回**值**而不是引用：`SLOTS` 是 `const`，每次使用都会物化一份临时值，
@@ -479,10 +501,12 @@ impl ButtonAsset {
     }
 }
 
-/// 一个「表里有、但我们没接」的下标及原因。
+/// 一个「`Adv.tbl` 里有、但**不走这条路**画」的下标及原因。
 ///
-/// 存在的理由：`l` 变体（`.tan`）是**已知存在但格式不同**，必须能被看见，
-/// 而不是静默消失（`docs/01` §4.1 第 4 条：降级路径要有，不能 panic、不能静默）。
+/// 目前只有 6 条 `.tan`：`ButtonSet` 只收「一张静态图 = 一个 `T32 ` 头」的资源，
+/// 而 `.tan` 是多帧动画，由 `page_cursor`（▼）与 `auto_layer`（`Auto` 的 `l` 层）
+/// 各自的 TAN 播放器画。仍然列出来是为了**可诊断**：表里有、这里没有的东西
+/// 不许静默消失（`docs/01` §4.1 第 4 条：降级路径要有，不能 panic、不能静默）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkippedId {
     /// `Adv.tbl` 下标
@@ -545,12 +569,18 @@ impl ButtonSet {
                 });
                 continue;
             }
-            // `.tan` 是另一种容器格式（`TAN `），本任务不实现 —— 明确记录后跳过。
+            // `.tan` 是另一种容器格式（`TAN `）：它没有 `T32 ` 头，进不了
+            // `ButtonSet::assets`（那里面只放「一张静态图 = 一个 T32 头」）。
+            // 但它**不是**「没人管」：`▼` 翻页光标由 `page_cursor` 画、
+            // `Auto` 的 `l` 亮态层由 `auto_layer` 画，两者都按表里的下标取名字。
+            // 这里仍然记进 `skipped`，是为了让「表里有、这条路不画」这件事
+            // 可被诊断（`docs/01` §4.1：降级路径要有，不能 panic、不能静默）。
             if !is_t32_name(&name) {
                 set.skipped.push(SkippedId {
                     id,
                     resource: name,
-                    reason: "TAN 变体（magic `TAN `），格式未逆、本任务不实现",
+                    reason: "TAN 变体（magic `TAN `）：无 T32 头，不进静态表；\
+                             由 page_cursor / auto_layer 的 TAN 播放器按表下标绘制",
                 });
                 continue;
             }
@@ -848,6 +878,8 @@ impl Visible {
 /// | 悬停进入/离开 | [`Self::hover`] / [`Self::unhover`] | 进入 → `Focus`，离开 → `Normal` |
 /// | 按下/抬起 | [`Self::press`] / [`Self::release`] | 抬起回 `Normal`（不回 `Focus`，因为「抬起时指针还在不在按钮上」本模块不知道） |
 /// | 整组/全部复位 | [`Self::reset_group`] / [`Self::reset_all`] | 关组时调用，避免「下次打开还是按下态」 |
+/// | Auto 开关 | [`Self::apply_auto`] | 开 = `flags 8`（常态图 + `l` 动画层），关 = `0` |
+/// | `l` 层可不可见 | [`Self::auto_loop_visible`] | `flags & 0x08` 且该槽不在 `Focus`（悬停）态 |
 ///
 /// `hover`/`press` 只描述**状态转移**，不描述语义：`f` 到底是不是悬停、`b` 是不是
 /// 按下，都还没证据（见模块文档未确认清单）。
@@ -855,6 +887,17 @@ impl Visible {
 pub struct ButtonStates {
     states: [State; SLOT_COUNT],
     page_cursor: [State; 2],
+    /// `Auto` 槽 `l` 动画层的显示位（原版 `flags[slot 1] & 0x08`）。
+    ///
+    /// `[0] = A 组`、`[1] = B 组`。**不是**第四个 [`State`]：原版它是 `flags`
+    /// 的**一位**，与 `normal`/`f`/`b` 那三个图元槽并列而不是互斥
+    /// （`docs/93` §3.1 的 `+0x50` 与 §3.2 的显隐矩阵）。`Auto` 开启时
+    /// 程序写 `flags = 8`（`0x004247EC`），这一位就是「非悬停时把 `l` 也画出来」。
+    ///
+    /// 与 [`State`] 的耦合只有一处，见 [`Self::auto_loop_visible`]：
+    /// 悬停（`State::Focus`）时原版走的是 `flags & 0x02` 分支，而 `Auto` 没有
+    /// 那一位 ⇒ `l` 隐藏。
+    auto_loop: [bool; 2],
 }
 
 impl Default for ButtonStates {
@@ -864,11 +907,12 @@ impl Default for ButtonStates {
 }
 
 impl ButtonStates {
-    /// 9 个槽全部常态。**这是 debug 起点，不是原版初态结论。**
+    /// 9 个槽全部常态、`l` 层全隐藏。**这是 debug 起点，不是原版初态结论。**
     pub const fn all_normal() -> Self {
         Self {
             states: [State::Normal; SLOT_COUNT],
             page_cursor: [State::Normal; 2],
+            auto_loop: [false; 2],
         }
     }
 
@@ -932,13 +976,24 @@ impl ButtonStates {
     }
 
     /// 整组回到常态（关组/换场景时调用）。
+    ///
+    /// `l` 动画层一起清掉：`flags[i]` 归零时原版 `ShowSlot` 对 `+0x50` 恒取 0
+    /// （`docs/93` §3.2 矩阵的「非悬停 ⇒ `(flags & 0x08) ? 显示 : 0`」）。
+    /// 调用方若仍需「Auto 开」的样子，随后调 [`Self::apply_auto`] 恢复即可 ——
+    /// [`super::AdvScene::button_states`] 每帧都会这么做，所以不会留在错的状态。
     pub fn reset_group(&mut self, group: Group) {
         for icon in group_icons(group) {
             self.states[Self::index(group, icon)] = State::Normal;
         }
         match group {
-            Group::A => self.page_cursor[0] = State::Normal,
-            Group::B => self.page_cursor[1] = State::Normal,
+            Group::A => {
+                self.page_cursor[0] = State::Normal;
+                self.auto_loop[0] = false;
+            }
+            Group::B => {
+                self.page_cursor[1] = State::Normal;
+                self.auto_loop[1] = false;
+            }
             Group::C => {}
         }
     }
@@ -950,11 +1005,67 @@ impl ButtonStates {
         }
     }
 
-    /// 根据自动播页开关同步 A/B 组 `Auto` 按钮视觉态（`sub_426540` `LABEL_8`：开=`8`/`Focus`，关=`0`/`Normal`）。
+    /// 根据自动播页开关同步 A/B 组 `Auto` 按钮视觉态（原版写 `flags[1] = on ? 8 : 0`）。
+    ///
+    /// # 原版做什么（机器码）
+    ///
+    /// * `0x004247EC`（进对白/旁白块）与 `0x004265BE`（开关切换）：
+    ///   `flags[1] = (on) ? 8 : 0`；
+    /// * `0x00402341`（`ShowSlot` `0x00402130` 的**非悬停**分支）：
+    ///   `flags & 0x08` ⇒ 显示 `l` 动画层（`+0x50`）；
+    /// * 悬停分支只认 `flags & 0x02`（`0x00402277`），而 `Auto` 拿的是 `8`
+    ///   ⇒ **悬停时 `l` 隐藏、改显 `f`**；移开鼠标又恢复播放 `.tan`
+    ///   （`docs/93` §3.2 末尾「关键动画细节」、`docs/95` §3）。
+    ///
+    /// 所以「Auto 开」= **常态图 + `l` 动画层**，`f` 只在悬停时出现。
+    ///
+    /// # 修的是什么（玩家可见）
+    ///
+    /// 旧实现把「开」直接写成 [`State::Focus`] ⇒ 未悬停时画的是 `f` 图
+    /// （发亮/变色的那一张），而原版此刻画的是 `normal` + 循环播放的 `l`
+    /// （`pabtn03l.tan` / `pabtn13l.tan`）。玩家报告「自动播放的按钮，显示状态
+    /// 不对啊……他不是变成红色的」就是这一条。
+    ///
+    /// # 为什么显式写回 [`State::Normal`]
+    ///
+    /// `flags` 里既没有 `0x02` 也没有任何 `f` 位：开 Auto **不改变**常态图，
+    /// 只是把 `l` 挂上去。所以这里既设 `l` 位、又把状态拨回 `Normal` ——
+    /// 哪怕别的路径（旧版本遗留、将来的键盘导航）把 Auto 写成过 `Focus`，
+    /// 这一步也负责纠正。
     pub fn apply_auto(&mut self, on: bool) {
-        let state = if on { State::Focus } else { State::Normal };
-        self.set(Group::A, Icon::Auto, state);
-        self.set(Group::B, Icon::Auto, state);
+        // `flags[1] = on ? 8 : 0`（`0x004247EC`）。8 只带「非悬停显示 l」这一位。
+        self.auto_loop = [on, on];
+        self.set(Group::A, Icon::Auto, State::Normal);
+        self.set(Group::B, Icon::Auto, State::Normal);
+    }
+
+    /// `Auto` 槽的 `l` 动画层这一帧可不可见（`ShowSlot` 的 `+0x50` 分支）。
+    ///
+    /// # 依据（`docs/93` §3.2 的显隐矩阵 + §4.3 的 `flags` 写法）
+    ///
+    /// ```text
+    /// 正常且非悬停： l = (flags & 0x08) ? 显示 : 0      ← 0x00402341
+    /// 正常且悬停：   l = (flags & 0x02) ? 显示 : 0      ← 0x00402277
+    /// Auto 开启时 flags = 8（不含 0x02）                ← 0x004247EC
+    /// ```
+    ///
+    /// ⇒ `l` 只在「`l` 位为真 **且** 该槽不在悬停态」时可见。
+    ///
+    /// 「悬停态」用 `State::Focus` 表达（[`Self::hover`] 写的那个态）——
+    /// 也就是说**判据不是调用方传进来的鼠标坐标**，而是这一帧真正会画的那张图。
+    /// 这样 `l` 与 `f` 天然互斥：不会出现「悬停时两层一起画」的重影，
+    /// 也不会出现「鼠标移开后忘了恢复 `l`」。
+    pub const fn auto_loop_visible(&self, group: Group) -> bool {
+        let flag = match group {
+            Group::A => self.auto_loop[0],
+            Group::B => self.auto_loop[1],
+            Group::C => false,
+        };
+        if !flag {
+            return false;
+        }
+        // 悬停（`f` 态）时原版走 `flags & 0x02` 分支，Auto 没有那一位 ⇒ 隐藏。
+        !matches!(self.get(group, Icon::Auto), State::Focus)
     }
 
     /// 根据 `.rat`/`.tan` 动画忙碌态同步 A/B 组 `Close` 按钮禁用态（`0x004247BD`：`sub_42A360(0x10)` 为真时 `flags[3] = 4`，切 `b` 图且禁点）。
@@ -3208,37 +3319,179 @@ mod tests {
         assert_eq!(hidden_hover.get(Group::A, Icon::Auto), State::Normal);
     }
 
+    /// ★ **决策**：`Auto` 开 = `normal` + `l` 动画层；`Auto` 关 = 只有 `normal`。
+    ///
+    /// # 这条钉住哪个决策
+    ///
+    /// 玩家报告「自动播放的按钮，显示状态不对啊……他不是变成红色的」。
+    /// 旧实现把「开」写成 [`State::Focus`]（= 画 `f` 图），而原版开 Auto 时
+    /// `flags = 8`（`0x004247EC`）：**常态图不变**，只是多画一层 `l` 动画
+    /// （`docs/93` §3.2 矩阵：非悬停 ⇒ `l = (flags & 8) ? 显示 : 0`）。
+    ///
+    /// 变异靶子：
+    /// * 把 `apply_auto` 改回 `State::Focus` → 「状态是 Normal」这两条红；
+    /// * 把 `auto_loop` 恒置 `false` → 「`l` 可见」这两条红。
     #[test]
-    fn auto_on_writes_button_state_8_and_off_writes_0() {
+    fn auto_on_is_normal_plus_loop_layer_and_off_is_normal_only() {
         let mut states = ButtonStates::all_normal();
         assert_eq!(states.get(Group::A, Icon::Auto), State::Normal);
         assert_eq!(states.get(Group::B, Icon::Auto), State::Normal);
+        assert!(!states.auto_loop_visible(Group::A), "关着的时候没有 l 层");
+        assert!(!states.auto_loop_visible(Group::B), "关着的时候没有 l 层");
 
-        // sub_426540 LABEL_8: on -> 写 8 (Focus 态)
+        // `flags[1] = 8`：常态图 + l 层，**不是** f 图。
         states.apply_auto(true);
-        assert_eq!(states.get(Group::A, Icon::Auto), State::Focus);
-        assert_eq!(states.get(Group::B, Icon::Auto), State::Focus);
+        assert_eq!(
+            states.get(Group::A, Icon::Auto),
+            State::Normal,
+            "Auto 开启时画的仍是常态图（f 只在悬停时出现）"
+        );
+        assert_eq!(states.get(Group::B, Icon::Auto), State::Normal);
+        assert!(states.auto_loop_visible(Group::A), "A 组开 → 画 l 层");
+        assert!(states.auto_loop_visible(Group::B), "B 组开 → 画 l 层");
+        // 别的槽一位都不许动（`flags` 是**逐槽**的）。
         assert_eq!(states.get(Group::A, Icon::Close), State::Normal);
         assert_eq!(states.get(Group::A, Icon::Toggle), State::Normal);
+        assert!(!states.auto_loop_visible(Group::C), "C 组没有 Auto 槽，也就没有 l 层");
 
-        // sub_426540 LABEL_8: off -> 写 0 (Normal 态)
+        // `flags[1] = 0`：回到只有常态图。
         states.apply_auto(false);
         assert_eq!(states.get(Group::A, Icon::Auto), State::Normal);
         assert_eq!(states.get(Group::B, Icon::Auto), State::Normal);
+        assert!(!states.auto_loop_visible(Group::A), "关掉后 l 层必须消失");
+        assert!(!states.auto_loop_visible(Group::B));
     }
 
+    /// ★ **决策**：悬停到 `Auto` 上 ⇒ 切 `f` 图、`l` 层隐藏；移开 ⇒ `f` 消失、
+    /// `l` 层恢复。
+    ///
+    /// 依据 `docs/93` §3.2：悬停分支只认 `flags & 0x02`（`0x00402277`），
+    /// 而 Auto 开时写的是 `8` ⇒ 悬停时 `l` 必隐藏、改显 `f`；
+    /// 原文还补了一句「鼠标移开后恢复播放 `.tan` 动画」。
+    ///
+    /// 这条同时钉住「别让两套机制打架」：悬停是**叠加**在 base 上的
+    /// （[`ButtonStates::with_hover_from`]），既不能把 base 的 `l` 位抹掉，
+    /// 也不能让 `l` 和 `f` 同帧都画出来。
     #[test]
-    fn with_hover_from_preserves_auto_on_state() {
+    fn hovering_auto_switches_to_focus_and_hides_the_loop_layer() {
+        let set = synthetic_button_set();
+        let vis_a = Visible::for_adv(GameMode::Story, true, false, false, true, false);
+        let mut base = ButtonStates::all_normal();
+        base.apply_auto(true);
+        assert!(base.auto_loop_visible(Group::A), "前置：开着的时候 l 在播");
+
+        // A 组 Auto 的矩形是 (534,357) 40×23，取中心 (554,368.5) 悬停。
+        let hovered = ButtonStates::with_hover_from(&set, vis_a, Some((554.0, 368.5)), base);
+        assert_eq!(
+            hovered.get(Group::A, Icon::Auto),
+            State::Focus,
+            "悬停时必须切到 f 图"
+        );
+        assert!(
+            !hovered.auto_loop_visible(Group::A),
+            "悬停时 l 层必须被 Show(0) 隐藏（悬停分支只认 flags & 0x02）"
+        );
+
+        // 鼠标移开（不给坐标 = 没悬停）：回到「常态图 + l 层」。
+        let moved_away = ButtonStates::with_hover_from(&set, vis_a, None, base);
+        assert_eq!(moved_away.get(Group::A, Icon::Auto), State::Normal);
+        assert!(
+            moved_away.auto_loop_visible(Group::A),
+            "移开后必须恢复播放 .tan（docs/93 §3.2 原文）"
+        );
+
+        // 悬停/离开都是逐帧重算的：同一份 base 反复叠加不许「漏掉」l 位。
+        for _ in 0..3 {
+            let h = ButtonStates::with_hover_from(&set, vis_a, Some((554.0, 368.5)), base);
+            let u = ButtonStates::with_hover_from(&set, vis_a, None, base);
+            assert!(!h.auto_loop_visible(Group::A));
+            assert!(u.auto_loop_visible(Group::A), "反复悬停/移开之后 l 位仍在");
+        }
+    }
+
+    /// ★ **决策**：悬停在**别的**按钮上不许打断 `l` 动画。
+    ///
+    /// 玩家最容易看到的一种错：「鼠标移到 ✕ 上，Auto 突然不闪了」。
+    /// 原版 `flags` 是逐槽的，悬停别处写的是别处的 `+0x38`，
+    /// 与 Auto 的 `flags & 8` 无关（`docs/93` §3.2）。
+    #[test]
+    fn hovering_another_button_keeps_the_auto_loop_layer_running() {
         let set = synthetic_button_set();
         let vis_a = Visible::for_adv(GameMode::Story, true, false, false, true, false);
         let mut base = ButtonStates::all_normal();
         base.apply_auto(true);
 
-        // 鼠标悬停在 Close (608, 368) 上时，Auto 必须继续保持 Focus，不能被抹回 Normal
-        let hovered = ButtonStates::with_hover_from(&set, vis_a, Some((608.0, 368.0)), base);
-        assert_eq!(hovered.get(Group::A, Icon::Auto), State::Focus);
-        assert_eq!(hovered.get(Group::A, Icon::Close), State::Focus);
-        assert_eq!(hovered.get(Group::A, Icon::Toggle), State::Normal);
+        // A 组 ✕ 的矩形是 (597,357) 23×23，取中心 (608.5, 368.5)。
+        let on_close = ButtonStates::with_hover_from(&set, vis_a, Some((608.5, 368.5)), base);
+        assert_eq!(on_close.get(Group::A, Icon::Close), State::Focus);
+        assert_eq!(
+            on_close.get(Group::A, Icon::Auto),
+            State::Normal,
+            "悬停别处不改 Auto 的常态图"
+        );
+        assert!(
+            on_close.auto_loop_visible(Group::A),
+            "悬停 ✕ 不该把 Auto 的 l 动画停掉"
+        );
+
+        // 关掉 Auto 之后，悬停别处也不能凭空冒出 l 层。
+        let mut off = ButtonStates::all_normal();
+        off.apply_auto(false);
+        let off_hover = ButtonStates::with_hover_from(&set, vis_a, Some((608.5, 368.5)), off);
+        assert!(!off_hover.auto_loop_visible(Group::A));
+    }
+
+    /// `l` 层的下标来自 `Adv.tbl`：A 组 `8`、B 组 `18`，且这两条真的是 `.tan`。
+    ///
+    /// # 这条钉住什么
+    ///
+    /// `docs/93` §4.3 的机器码给了「`+0x50` 取 `base + 8`」，而**具体是哪两个
+    /// 下标**必须与真实表对上 —— 写错一位就会给 Auto 挂上翻页光标或 ✕ 的动画。
+    /// 所以这里既查 [`auto_loop_layer_id`]，也查 `ButtonSet::load_default` 从表里
+    /// 读出来的资源名（`pabtn03l.tan` / `pabtn13l.tan`），而不是相信任何常量。
+    ///
+    /// 数据目录不存在时静默跳过（与其他 `real()` 测试同一约定）。
+    #[test]
+    fn auto_loop_layer_ids_point_at_the_real_l_tan_in_the_table() {
+        assert_eq!(auto_loop_layer_id(Group::A), Some(8));
+        assert_eq!(auto_loop_layer_id(Group::B), Some(18));
+        assert_eq!(auto_loop_layer_id(Group::C), None, "C 组没有 Auto 槽");
+
+        let Some((_, set)) = real() else {
+            println!("跳过：找不到 Adv.tbl 所在的数据目录");
+            return;
+        };
+        for (group, want) in [
+            (Group::A, "pabtn03l.tan"),
+            (Group::B, "pabtn13l.tan"),
+        ] {
+            let id = auto_loop_layer_id(group).expect("A/B 组都有 l 层下标");
+            let got = set
+                .resource_of(id)
+                .unwrap_or_else(|| panic!("Adv.tbl 里应有下标 {id}"));
+            assert_eq!(
+                got, want,
+                "{group:?} 组的 Auto l 层下标 {id} 在表里应当叫 {want}"
+            );
+            assert!(got.ends_with(".tan"), "{want} 必须是 TAN 动画，不是静态 T32");
+            // `l` 层不走 `ButtonSet::assets`（那里只收 `T32 ` 头），必须记在 skipped ——
+            // 否则「加载了但没画」这件事会被静默吞掉。
+            assert!(
+                set.get(id).is_none(),
+                "下标 {id} 是 .tan，不该被当成 T32 载入"
+            );
+            assert!(
+                set.skipped().iter().any(|s| s.id == id),
+                "下标 {id} 必须出现在 skipped 里（可诊断性）"
+            );
+            // 而「Auto 的常态图」是另一个下标，两者不许混。
+            let normal = slot_def(group, Icon::Auto).expect("Auto 槽必须有定义");
+            assert_ne!(
+                normal.id(State::Normal),
+                Some(id),
+                "l 层下标不能等于 Auto 的常态图下标"
+            );
+        }
     }
 
     #[test]

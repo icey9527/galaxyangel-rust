@@ -126,6 +126,17 @@ mod menu;
 // 于是那个槽一次都没画出来过。`docs/57` 已经把它的节奏与位置逆完了，
 // 这里改成 TAN 播放器：按 `dt` 换帧 + 按当前行号定位。
 mod page_cursor;
+// `Auto` 按钮的 `l` 动画层（`pabtn03l.tan` / `pabtn13l.tan`）。
+//
+// 原版按钮每个槽位有四个图元槽：`normal` `+0x44` / `f` `+0x48` / `b` `+0x4C` /
+// **`l` `+0x50`**（`docs/93` §3.1）。`Auto` 开启时 `flags = 8`（`0x004247EC`），
+// `ShowSlot` 在**非悬停**状态把 `l` 一起显示 —— 所以玩家看到的是「常态图 +
+// 一层循环播放的亮态动画」，悬停才换 `f`（`docs/93` §3.2）。
+//
+// 之前两件事一起错：`apply_auto` 把「开」写成了 `f` 态，且 `.tan` 在
+// `ButtonSet::load` 里一律进 `skipped`（那条路径只认 `T32 ` 头）⇒ `l` 一次没画过。
+// 玩家报告「自动播放的按钮，显示状态不对」就是这两条叠加。
+mod auto_layer;
 mod place;
 mod portrait;
 mod progress;
@@ -1458,6 +1469,16 @@ struct AdvScene {
     /// 「什么时候该显示」**不在这里判** —— 仍然是 [`Self::show_page_cursor`]，
     /// 所以 backlog / 菜单 / 选项框 / UI 隐藏这些既有判据一条都没放宽。
     page_cursor: page_cursor::PageCursor,
+    /// `Auto` 按钮的 `l` 动画层（`pabtn03l.tan` / `pabtn13l.tan`，`docs/93` §3.2）。
+    ///
+    /// 「什么时候该显示」**不在这里判** —— 判据是
+    /// `ui_buttons::ButtonStates::auto_loop_visible`（`ShowSlot` 矩阵的唯一实现），
+    /// 由 [`Self::auto_layer_targets`] 把它翻成「这一帧画哪张 `.tan`」。
+    /// 本字段只负责三件事：懒加载、按 `dt` 推进时间轴、报出当前该画哪一帧。
+    ///
+    /// 层序：`.tan` 头里的 priority（4385 / 6417）正好夹在 `normal`(+0) 与
+    /// `f`(+2) 之间，所以画在按钮栏之后、`▼` 之前就等价于「盖在常态图上」。
+    auto_layer: auto_layer::AutoLayer,
     /// A/B/C 按钮槽当前视觉态（含 `Auto` 开关态 `8/0`，见 `sub_426540`）。
     button_states: ui_buttons::ButtonStates,
     /// 自绘鼠标指针的表（`SLGF_32.tbl:[Cursor]`，5 组 × 2 态共 10 张图）。
@@ -1869,6 +1890,7 @@ impl AdvScene {
             rat_layer,
             buttons,
             page_cursor: page_cursor::PageCursor::new(),
+            auto_layer: auto_layer::AutoLayer::new(),
             button_states: ui_buttons::ButtonStates::all_normal(),
             effects: effects::Effects::new(),
             overlay_tex: [None; 8],
@@ -2252,6 +2274,26 @@ impl AdvScene {
         // 重新显示时从原来那一帧继续 —— 不是从头开始，也不是在背后空转（§3.1）。
         let cursor_visible = self.show_page_cursor();
         self.page_cursor.tick(ms, cursor_visible);
+
+        // `Auto` 按钮的 `l` 动画层（`pabtn03l.tan` / `pabtn13l.tan`，`docs/93` §3.2）。
+        //
+        // # 时钟（⚠ **约定，非机器码**）
+        //
+        // 原版的换帧发生在 `CGTanObj` 的绘制里（`0x6209A290`，`docs/57` §3.1）：
+        // 每次被画一次就把经过的毫秒数减掉。这里给它的就是这个 `ms`（页面全局
+        // `dt`，与立绘淡入 / `.rat` / ▼ 翻页光标 / `\gFade` 同一个值）。
+        // **「按钮上的 `.tan` 用的是哪一路时钟」没有逆到** —— `docs/93` / `docs/57`
+        // / `crates/fmt-tan` 里都没有记录。取「页面全局 tick」是约定：
+        // 将来若确认原版给它的是独立定时器，只改这一行的实参来源即可。
+        //
+        // # 为什么只在可见时推进
+        //
+        // 同 ▼：对象没被 `Show` 上渲染列表就不会走（`0x6209A290` 的前提）。
+        // 隐藏期间冻住、重新显示从原来那一帧继续 —— 见 `auto_layer::AutoLayer::tick`。
+        let loop_visible = !self
+            .auto_layer_targets(self.button_visibility())
+            .is_empty();
+        self.auto_layer.tick(ms, loop_visible);
 
         // 画面效果推进（`\gFade` 的 alpha 斜坡、`\gFlash` 的 50 ms 节拍、
         // `\gShakeStart` 的换偏移周期、`\SceneChg` 的 600 ms 淡入）。
@@ -3424,6 +3466,13 @@ impl AdvScene {
             // 这是「会闪的东西」的必然代价）。文字层有缓存键、不会重新栅格化，
             // 所以这里花的是 sprite 提交与一次 Present，不是重排版。
             || self.page_cursor.blinking()
+            // `Auto` 按钮的 `l` 动画层在播就必须保活帧循环。
+            //
+            // 与 `tick()` 里那次 `auto_layer.tick(...)` 成对：只推进不保活 ⇒
+            // `l` 停在第 0 帧（看起来就是「Auto 开了但按钮没变化」）；
+            // 只保活不推进 ⇒ 白转 CPU。判据用 `animating()`（上一帧真的画了），
+            // 不是「Auto 开着」—— 资源缺失时不能永远 busy。
+            || self.auto_layer.animating()
             // Ctrl 按住快进时每帧推进一屏，必须保活帧循环。
             || (self.skip_held && self.choice.is_none())
     }
@@ -3974,6 +4023,10 @@ impl AdvScene {
 
             // 按钮栏（A/B 组或 Backlog C 组）。
             self.push_buttons(&mut sprites, renderer);
+
+            // `Auto` 按钮的 `l` 动画层：压在常态图之上（`.tan` 头 priority 4385/6417，
+            // 正好夹在 `normal` 4384/6416 与 `f` 4386/6418 之间），悬停时不画（改显 `f`）。
+            self.push_auto_layer(&mut sprites, renderer);
 
             // 「等待点击」的 ▼ 闪烁三角：压在按钮栏之上、文字层之下（`docs/57`）。
             self.push_page_cursor(&mut sprites, renderer);
@@ -4657,6 +4710,97 @@ impl AdvScene {
                 }
             };
             sprites.push(SpriteDraw::new(tex, x as f32, y as f32));
+        }
+    }
+
+    /// 这一帧该画哪些 `Auto` 的 `l` 动画层（纯数据：组 + `Adv.tbl` 给的文件名）。
+    ///
+    /// # 判据（全部来自 `docs/93` §3.2 的 `ShowSlot` 显隐矩阵）
+    ///
+    /// 1. 组可见（`button_visibility()`，与按钮本体同源）；
+    /// 2. `flags & 0x08` —— 即 `Auto` 开启（[`ui_buttons::ButtonStates::apply_auto`]
+    ///    写的那一位，机器码 `0x004247EC`）；
+    /// 3. 该槽**不在悬停态** —— 悬停分支只认 `flags & 0x02`，Auto 没有那一位。
+    ///
+    /// 第 2、3 条合并成 [`ui_buttons::ButtonStates::auto_loop_visible`] 一个判据，
+    /// 这里不复制一份（否则「悬停隐藏 `l`」会有两处实现，改一处忘一处）。
+    ///
+    /// 文件名**只从表里取**（[`ui_buttons::ButtonSet::resource_of`]）：
+    /// `Adv.tbl[8] = pabtn03l.tan`、`Adv.tbl[18] = pabtn13l.tan`
+    /// （`docs/57` §2 实测；下标映射见 [`ui_buttons::auto_loop_layer_id`]）。
+    /// 表里没有那条记录时**什么都不画** —— 不猜文件名（与本模块其他资源同一条规矩）。
+    fn auto_layer_targets(
+        &self,
+        visible: ui_buttons::Visible,
+    ) -> Vec<(ui_buttons::Group, String)> {
+        let mut out = Vec::new();
+        let Some(set) = self.buttons.as_ref() else {
+            return out;
+        };
+        let states = self.button_states(visible);
+        for group in [ui_buttons::Group::A, ui_buttons::Group::B] {
+            if !visible.of(group) || !states.auto_loop_visible(group) {
+                continue;
+            }
+            let Some(id) = ui_buttons::auto_loop_layer_id(group) else {
+                continue;
+            };
+            let Some(resource) = set.resource_of(id) else {
+                continue;
+            };
+            out.push((group, resource.to_owned()));
+        }
+        out
+    }
+
+    /// 画 `Auto` 按钮的 `l` 动画层（`pabtn03l.tan` / `pabtn13l.tan`）。
+    ///
+    /// # 为什么单独一层，而不是塞进 `ButtonPlan`
+    ///
+    /// `ui_buttons::ButtonPlan` 只认有 `T32 ` 头的静态贴图（[`ui_buttons::ButtonSet`]
+    /// 的 `assets`），`.tan` 全部在 `skipped` 里 —— 那条路一次也画不出来
+    /// （`▼` 翻页光标踩过同一个坑，见 [`Self::push_page_cursor`]）。
+    ///
+    /// # 位置与层序
+    ///
+    /// 位置取 `.tan` 头里的 `(x, y)`：`pabtn03l` = (534,357)、`pabtn13l` = (475,395)，
+    /// 与 Auto 的 `normal` 图**完全重合**（`auto_layer` 的
+    /// `real_loop_layer_sits_on_the_auto_button_…` 拿真实字节验过）。
+    /// 层序由 push 顺序定：**在按钮栏之后**（所以盖在 `normal` 上）、
+    /// 在 `▼` 与文字层之前。`.tan` 头 priority 4385 / 6417 也正说明它该夹在
+    /// `normal`(+0) 与 `f`(+2) 之间 —— 悬停时它本来就不画，所以不会盖住 `f`。
+    fn push_auto_layer(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+        let targets = self.auto_layer_targets(self.button_visibility());
+        if targets.is_empty() {
+            return;
+        }
+        let Some(assets) = self.assets.as_ref() else {
+            return;
+        };
+        let mut drew_any = false;
+        for (_group, resource) in targets {
+            if !self.auto_layer.ensure(assets, renderer, &resource) {
+                continue;
+            }
+            let (Some(frame), Some((x, y))) = (
+                self.auto_layer.current(&resource),
+                self.auto_layer.header_pos(&resource),
+            ) else {
+                continue;
+            };
+            // 每帧尺寸可能不同（`.tan` 里每帧是一张独立 T32），显式给 size ——
+            // 与 `push_page_cursor` 同一个理由：别让「尺寸来自这一帧的头」被改坏。
+            let (w, h) = frame.size;
+            sprites.push(SpriteDraw {
+                size: Some((w as f32, h as f32)),
+                ..SpriteDraw::new(frame.id, x as f32, y as f32)
+            });
+            drew_any = true;
+        }
+        if drew_any {
+            // 告诉状态机「这一帧真的画了 l 层」：`busy()` 靠它保活帧循环，
+            // 否则动画会在懒加载成功的那一帧冻住（见 `AutoLayer::mark_shown`）。
+            self.auto_layer.mark_shown();
         }
     }
 
@@ -5779,13 +5923,27 @@ mod busy_tests {
             "auto_busy()（自动播页倒计时或等待语音结束）",
             "skip_held（Ctrl 按住快进，每帧推进一屏）",
             "page_cursor.blinking()（▼ 等待点击闪烁，`.tan` 帧按 dt 推进）",
+            "auto_layer.animating()（Auto 按钮 l 层 `.tan` 帧按 dt 推进）",
         ];
         assert_eq!(
             time_driven.len(),
-            10,
+            11,
             "时间驱动状态的清单变了？{}",
             "如果你新增了一项，请同时确认它被 busy() 覆盖，然后更新这个数"
         );
+        // 逐项点名「必须出现过」：只钉长度的话，删掉 `auto_layer` 再加一条
+        // 无关的字符串仍然会绿 —— 那就失去护栏意义了。
+        for must in [
+            "auto_layer.animating()",
+            "page_cursor.blinking()",
+            "rat_layer.active_slots()",
+        ] {
+            assert!(
+                time_driven.iter().any(|line| line.contains(must)),
+                "清单里必须有 `{must}`：它是 dt 驱动的，漏了就会「只推进不保活」\
+                 ⇒ 动画冻在某一帧（`docs/01` 事故 7 的形状）"
+            );
+        }
     }
 
     /// `tick_countdown` 与 `busy()` 的耦合：倒计时未完时 `busy()` 必须为真。
@@ -7636,24 +7794,92 @@ mod tests {
     fn auto_toggle_and_cancel_update_button_states() {
         let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n}/");
         let vis = ui_buttons::Visible::TALK_BAR;
-        assert_eq!(
-            scene.button_states(vis).get(ui_buttons::Group::A, ui_buttons::Icon::Auto),
-            ui_buttons::State::Normal
+        let auto_state = |scene: &AdvScene| {
+            scene
+                .button_states(vis)
+                .get(ui_buttons::Group::A, ui_buttons::Icon::Auto)
+        };
+        assert_eq!(auto_state(&scene), ui_buttons::State::Normal);
+        assert!(
+            !scene.button_states(vis).auto_loop_visible(ui_buttons::Group::A),
+            "没开 Auto 时不该有 l 层"
         );
 
         scene.handle(InputEvent::ToggleAuto);
         assert!(scene.auto_mode);
+        // 机器码 `0x004247EC`：开 = `flags 8` ⇒ **常态图 + l 层**，不是 f 图。
         assert_eq!(
-            scene.button_states(vis).get(ui_buttons::Group::A, ui_buttons::Icon::Auto),
-            ui_buttons::State::Focus
+            auto_state(&scene),
+            ui_buttons::State::Normal,
+            "Auto 开启时画的是常态图（旧实现错写成 Focus，即 f 图）"
+        );
+        assert!(
+            scene.button_states(vis).auto_loop_visible(ui_buttons::Group::A),
+            "Auto 开启且未悬停 ⇒ l 动画层必须可见"
         );
 
         scene.handle(InputEvent::Cancel);
         assert!(!scene.auto_mode);
-        assert_eq!(
-            scene.button_states(vis).get(ui_buttons::Group::A, ui_buttons::Icon::Auto),
-            ui_buttons::State::Normal
+        assert_eq!(auto_state(&scene), ui_buttons::State::Normal);
+        assert!(
+            !scene.button_states(vis).auto_loop_visible(ui_buttons::Group::A),
+            "关掉 Auto 后 l 层必须不可见"
         );
+    }
+
+    /// ★ **决策**：场景这一帧到底会画哪张 `l` 层 —— A 组 `pabtn03l.tan`。
+    ///
+    /// # 这条钉住什么
+    ///
+    /// 1. Auto 关 → **一张都不画**（不是「画了透明的」）；
+    /// 2. Auto 开且未悬停 → 画**表里给的那张**（这里用合成的 `ButtonSet` 造表项，
+    ///    因为真实表在 CI 上可能不存在；资源身份仍由下标 8 决定）；
+    /// 3. Auto 开但鼠标悬停在 Auto 上 → 这一帧**不画** `l`（改显 `f`，见
+    ///    `ui_buttons` 的 `hovering_auto_switches_to_focus_and_hides_the_loop_layer`）。
+    ///
+    /// 变异靶子：把 `auto_layer_targets` 里的 `auto_loop_visible` 换成
+    /// 「只看 auto 开没开」→ 第 3 条红；忘了 `visible.of(group)` → 隐藏组也会画。
+    #[test]
+    fn auto_layer_targets_follow_auto_on_and_hover() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n}/");
+        // 合成表：Auto 的 normal/f（1/5）+ l 层（8）。几何用 `docs/80` §1.1 的实测值。
+        let mut set = ui_buttons::ButtonSet::default();
+        set.insert_for_test(1, "pabtn03.t32", 534, 357, 4384);
+        set.insert_for_test(5, "pabtn03f.t32", 534, 357, 4386);
+        set.insert_for_test(8, "pabtn03l.tan", 534, 357, 4385);
+        scene.buttons = Some(set);
+        let vis = ui_buttons::Visible::TALK_BAR;
+
+        assert!(
+            scene.auto_layer_targets(vis).is_empty(),
+            "Auto 关闭时不该画 l 层"
+        );
+
+        scene.handle(InputEvent::ToggleAuto);
+        assert_eq!(
+            scene.auto_layer_targets(vis),
+            vec![(ui_buttons::Group::A, "pabtn03l.tan".to_string())],
+            "A 组 Auto 开启且未悬停 ⇒ 画表里下标 8 那张 .tan"
+        );
+
+        // 鼠标停在 Auto 上（合成表 `insert_for_test` 的矩形是 16×16，
+        // 所以取 (534,357) 左上角内侧的 (540,362)）⇒ 切 f、l 隐藏。
+        scene.mouse_pos = Some((540.0, 362.0));
+        assert!(
+            scene.auto_layer_targets(vis).is_empty(),
+            "悬停 Auto 时 l 层必须隐藏（悬停分支只认 flags & 0x02）"
+        );
+
+        // 鼠标移到别处（✕ 之外的空地）⇒ l 层恢复。
+        scene.mouse_pos = Some((200.0, 200.0));
+        assert_eq!(
+            scene.auto_layer_targets(vis).len(),
+            1,
+            "鼠标移开后 l 层恢复播放"
+        );
+
+        // 组不可见时也不画（UI 隐藏 / 版式切走）。
+        assert!(scene.auto_layer_targets(ui_buttons::Visible::NONE).is_empty());
     }
 
     #[test]
