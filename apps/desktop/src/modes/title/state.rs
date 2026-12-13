@@ -21,7 +21,7 @@ use super::{
     dialog::{DialogAction, DialogKind, DialogResolution, PendingDialog},
     DEFAULT_TITLE_SCENE,
 };
-use super::anim::{initial_tick, rest_tick_for};
+use super::anim::{initial_tick, layer_fade_out_tick, rest_tick_for};
 use super::config::gas1_io;
 use super::config::preview::ConfigPreviewAudio;
 use super::config::state::{ConfigOutcome, ConfigSession};
@@ -101,7 +101,11 @@ pub(super) struct SceneState {
     play_anims: bool,
     /// 当前是否正在播退场动画（`rest_tick..=fade_out_target`）。
     fading_out: bool,
-    /// 退场动画结束 tick（`= rat.fade_out.max(rest_tick)`）。
+    /// **主场景**自己的退场终点 tick（`.rat` 头 `fade_out`，为 0 时退到
+    /// `frame-1`，见 [`fmt_rat::Rat::end_tick`]）。
+    ///
+    /// ⚠ 它不是「界面的切换点」：多图层界面（`ALBUM` 的底栏 + 遮罩）必须等
+    /// **最慢的那一层**播完，判据在 [`SceneState::exit_fade_tick`]。
     fade_out_target: u32,
     /// 开窗时刻，用来按墙钟重采 tick
     pub(super) started: Option<Instant>,
@@ -428,6 +432,19 @@ enum PendingJump {
     ///   另一个子页 —— 若压栈，按 `Esc` 会先回到上一分类而不是选人页；
     /// * 写盘后回存档界面：`SAVELOAD` 的上下级不变，只是重载。
     Replace(String),
+}
+
+impl PendingJump {
+    /// 目标场景名（三个方向都有，判「这一跳是离开还是页内换图」用）。
+    ///
+    /// 见 [`SceneState::album_exit_in_progress`]：`Push` / `Pop` / `Replace`
+    /// 的**方向**决定历史栈怎么动，而「联动层要不要一起退场」只取决于
+    /// 目标还是不是同一个界面 —— 两件事分开问，才不用在每个调用点重复判。
+    fn target(&self) -> &str {
+        match self {
+            Self::Push(name) | Self::Pop(name) | Self::Replace(name) => name,
+        }
+    }
 }
 
 /// [`PendingJump`] 的三个方向（搬出字符串之后剩下的那半个）。
@@ -1058,8 +1075,6 @@ impl SceneState {
                 return;
             }
         };
-        let mut buttons = RatButtonManager::from_rat_filtered(&scene.rat, |o| o.button_id >= 1);
-        apply_visual_availability(&scene, &mut buttons);
         // 遮罩 `pxscr01.rat`（`Album.tbl:BASE #1`）可选：没有它照样画底部栏。
         let mask_name = self
             .album
@@ -1097,31 +1112,58 @@ impl SceneState {
             }
             Err(_) => (Vec::new(), Vec::new()),
         };
+        let bar = self.new_album_bar(scene, mask, bgm_digits, page_digits);
         println!(
             "  [ALBUM] 底部栏 {base}（{} 个按钮{}）",
-            buttons.num_buttons(),
-            if mask.is_some() { "，遮罩已叠" } else { "" }
+            bar.buttons.num_buttons(),
+            if bar.mask.is_some() {
+                "，遮罩已叠"
+            } else {
+                ""
+            }
         );
-        let bar_rest = rest_tick_for(&scene.name, &scene.rat, &scene.table);
-        let (bar_tick, bar_playing) = if self.play_anims {
-            (0, true)
-        } else {
-            (bar_rest, false)
-        };
+        self.album_bar = Some(bar);
+    }
+
+    /// 把「已加载的底部栏 + 可选遮罩」装成 [`AlbumBar`]（含它自己的时间轴与按钮态）。
+    ///
+    /// # 为什么抽成一处
+    ///
+    /// 真实加载路径（[`Self::prepare_album_bar`]）与 `#[cfg(test)]` 的
+    /// [`Self::attach_album_bar_for_test`] 必须装出**同一份**时间轴与按钮状态 ——
+    /// 各写一遍的话，测试钉住的就不是真实路径（`docs/01` 事故 7）。
+    /// 曲号/页码/缩略图缓存由调用方填（真实路径要读容器，测试给空表）。
+    fn new_album_bar(
+        &self,
+        scene: LoadedScene,
+        mask: Option<LoadedScene>,
+        bgm_digits: Vec<(TextureId, u32, u32, u32)>,
+        page_digits: Vec<(TextureId, u32, u32, u32)>,
+    ) -> AlbumBar {
+        let mut buttons = RatButtonManager::from_rat_filtered(&scene.rat, |o| o.button_id >= 1);
+        apply_visual_availability(&scene, &mut buttons);
         // `sub_40A6C0` + `sub_62093050`: 初始停止态 197(Stop) 禁用（`%sb`），
         // 196(Play/Pause) 在暂停态 `%sb`（`pxbtn01b.tan`）下仍可点击恢复播放。
         buttons.set_clickable_when_disabled(196, true);
         buttons.enable_button(197, false);
-        self.album_bar = Some(AlbumBar {
+        // 底栏有自己的静止 tick 与退场终点（`pxscr00.rat`: 55 / 105）。
+        // 它**不跟**主场景的 `rest_tick`：原版两层各是一个 `CGRatObj`。
+        let rest_tick = rest_tick_for(&scene.name, &scene.rat, &scene.table);
+        let (tick, playing) = if self.play_anims {
+            (0, true)
+        } else {
+            (rest_tick, false)
+        };
+        AlbumBar {
             scene,
             buttons,
             mask,
             bgm_digits,
             bgm_thumbs: std::collections::BTreeMap::new(),
-            tick: bar_tick,
-            rest_tick: bar_rest,
+            tick,
+            rest_tick,
             elapsed_secs: 0.0,
-            playing: bar_playing,
+            playing,
             page_digits,
             page_thumbs: std::collections::BTreeMap::new(),
             bgm_fade_secs: 0.2,
@@ -1132,7 +1174,7 @@ impl SceneState {
             prev_page_thumbs: Vec::new(),
             page_revealed: !self.play_anims,
             page_reveal_secs: if self.play_anims { 0.0 } else { 0.2 },
-        });
+        }
     }
 
     /// 懒加载当前相册分类页的 6 格缩略图（`THUMB` 如 `pxt2_01.tbm`），按贴图名缓存。
@@ -1616,6 +1658,9 @@ impl SceneState {
                 self.album_zoom = Some(zoom);
             }
         }
+        // 「这一跳是离开鉴赏」要在借 `album_bar` 之前算好：`album_exit_in_progress`
+        // 借的是整个 `self`，和 `self.album_bar.as_mut()` 的借用不能共存。
+        let album_exit = self.fading_out && self.album_exit_in_progress();
         if let Some(bar) = self.album_bar.as_mut() {
             bar.bgm_fade_secs = (bar.bgm_fade_secs + dt.max(0.0)).min(0.2);
             if bar.bgm_fade_secs >= 0.2 {
@@ -1626,7 +1671,10 @@ impl SceneState {
                 bar.prev_page_thumbs.clear();
             }
             if self.fading_out {
-                if self.pending.as_ref().is_some_and(|p| matches!(p, PendingJump::Pop(_))) {
+                // BGM 曲名/曲号也是界面外壳：只有「离开鉴赏」才跟着退场，
+                // 页内换图／换分类时它必须留在底栏上（`sub_409A50` 的 200ms
+                // 淡出只在整层退场时发生）。判据与底栏、遮罩**同一条**。
+                if album_exit {
                     bar.bgm_reveal_secs = (bar.bgm_reveal_secs - dt.max(0.0)).max(0.0);
                 }
                 bar.page_reveal_secs = (bar.page_reveal_secs - dt.max(0.0)).max(0.0);
@@ -1647,19 +1695,11 @@ impl SceneState {
                 }
             }
             bar.scene.advance_tan_anims(dt_ms);
-            if self.fading_out
-                && super::album::is_album_scene(&self.scene.name)
-                && self
-                    .pending
-                    .as_ref()
-                    .is_some_and(|p| matches!(p, PendingJump::Pop(_)))
-            {
-                let raw_fade_out = bar.scene.rat.fade_out as u32;
-                let bar_fade_out = if raw_fade_out == 0 {
-                    bar.scene.rat.frame.saturating_sub(1).max(bar.rest_tick)
-                } else {
-                    raw_fade_out.max(bar.rest_tick)
-                };
+            if album_exit {
+                // 底栏自己也有一份 `fade_out`（`pxscr00.rat` = 105），按
+                // `SetEffect(2)` 的语义播到它为止 —— 与 [`Self::exit_fade_tick`]
+                // 是同一份数据的两个读者，不是两个判据。
+                let bar_fade_out = layer_fade_out_tick(&bar.scene.rat, bar.rest_tick);
                 let ms_per_frame = bar.scene.rat.millis_per_frame().unwrap_or(16).max(1);
                 bar.elapsed_secs += dt.max(0.0);
                 let ticks = (bar.elapsed_secs * 1000.0) / ms_per_frame as f32;
@@ -1696,8 +1736,11 @@ impl SceneState {
         } else {
             0
         };
+        // 退场时的时间轴上限 = 界面切换点（所有联动层里最大的 `fade_out`）：
+        // 遮罩 `pxscr01` 与主场景共用这条时间轴（见 [`Self::sprites`]），
+        // 只放到主场景自己的 70 会让它停在 27% 的黑度上。
         let cap = if self.fading_out {
-            self.fade_out_target
+            self.exit_fade_tick()
         } else {
             self.rest_tick
         };
@@ -1926,6 +1969,11 @@ impl SceneState {
                 }
                 if let Some(mask) = bar.mask.as_ref() {
                     let idle_mask_mgr = RatButtonManager::from_rat_filtered(&mask.rat, |_| false);
+                    // 遮罩**没有自己的时间轴**：它与主场景共用 `self.tick`
+                    // （原版由同一个 `CGRatObj::Update` 推进两层，见 `docs/98` §3）。
+                    // 它的退场终点 `fade_out` = 105 由 [`Self::exit_fade_tick`]
+                    // 算进界面切换点 —— 所以这里拿到的 tick 会一直走到 105，
+                    // `pxeff00.prm` 的 α 才会在切场那帧到 255（全黑）。
                     push_scene_sprites(&mut items, mask, &idle_mask_mgr, self.tick, self.loop_tick);
                 }
             }
@@ -3193,16 +3241,103 @@ impl SceneState {
         self.pending_exit
     }
 
+    /// 本界面此刻是不是正在「离开鉴赏」的退场里（主场景 → **非** `pxscrNN` 目标）。
+    ///
+    /// # 为什么判据是「目标的 `.rat`」而不是「底栏在不在」
+    ///
+    /// 页内换图（`pxscr02 → pxscr03`，按钮 `180..185` / 翻页）在主场景上也是
+    /// 同一套淡出，但底部栏与全屏遮罩是**界面外壳**：原版换页时它们常驻
+    /// （`docs/97` §4.2 的 `0x7400` 只切显隐，没有 `SetEffect(2)`），
+    /// 只有真正退出鉴赏才会被 `0x40B1C0` 一起发退场。
+    ///
+    /// 所以这条判据只回答「这一跳是离开还是页内换图」，数值本身在
+    /// [`Self::exit_fade_tick`] 里从**已加载的层**算。
+    fn album_exit_in_progress(&self) -> bool {
+        super::album::is_album_scene(&self.scene.name)
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|jump| !super::album::is_album_scene(jump.target()))
+    }
+
+    /// 退场的**切换点**：本界面所有联动层里最大的 `fade_out` tick。
+    ///
+    /// # 原版依据（机器码，不是猜测）
+    ///
+    /// 鉴赏退出（按钮 `200` = `0xC8`）在 `0x40B44C` 处 `cmp edi,0xc8`，命中后
+    /// `0x40B47F call 0x40B1C0`；`0x40B1C0` 的循环体 `0x40B1E8`..`0x40B1FD`
+    /// 对 `this+0x14` 向量里**每个对象句柄**逐个 `push 0 / push 0 / push 0 /
+    /// push 2 / push 句柄`，再 `call [0x4D30B8]`（= `SetEffect(句柄, 2, 0, 0, 0)`）。
+    /// ⇒ 每一层按**自己的** `.rat` `fade_out` 退场，切场必须等最慢的那层播完。
+    ///
+    /// 实测 ALBUM 三层（`tools/probe_rat.py`）：
+    /// `pxscr02` 70 / `pxscr00` 105 / `pxscr01` 105 ⇒ 切换点 **105**。
+    /// 之前取主场景自己的 70，于是切场那帧遮罩 `pxeff00.prm` 的 α 只到
+    /// **70/255 ≈ 27%**，接着标题从 tick 0 起（`pteff01` α=FF）——
+    /// 玩家看到的就是「还没淡完就硬切到全黑」。
+    ///
+    /// # 为什么不是硬编码
+    ///
+    /// 数值全部来自**已加载的层**：底部栏 `bar.scene.rat` 与遮罩 `bar.mask.rat`
+    /// 各自的 `end_tick()`（= `fade_out`，为 0 时退到 `frame-1`）。
+    /// 少了任何一层（遮罩读不到 / 底栏没加载 / 不是鉴赏界面）就自动退回主场景，
+    /// 单层界面因此**行为完全不变**。
+    fn exit_fade_tick(&self) -> u32 {
+        let own = self.fade_out_target;
+        // 只有**真的在画**的层才参与：放大看图时底栏与遮罩被 `0x7400(4)` 隐藏，
+        // 它们不画，也就不该把界面切换点拖到 105。
+        if !self.album_exit_in_progress() || !self.album_bar_visible() {
+            return own;
+        }
+        let Some(bar) = self.album_bar.as_ref() else {
+            return own;
+        };
+        let mut tick = own.max(layer_fade_out_tick(&bar.scene.rat, bar.rest_tick));
+        if let Some(mask) = bar.mask.as_ref() {
+            // 遮罩没有自己的时间轴（它与主场景共用 `self.tick`，见 [`Self::sprites`]），
+            // 所以这里只需要它的 `fade_out`：`end_tick()` 已经是那个值。
+            tick = tick.max(mask.rat.end_tick());
+        }
+        tick
+    }
+
+    /// 退场还没播完 —— `apply_pending` 那两道门禁的**唯一**判据。
+    ///
+    /// 「退出窗口 / 新游戏」与「换场」两条路本来各写了一遍
+    /// `play_anims && fade_out_target > rest_tick && tick < fade_out_target`；
+    /// 现在终点换成 [`Self::exit_fade_tick`]，判据收在一处，
+    /// 免得两边对「等谁播完」给出不同答案。
+    fn waiting_for_exit_fade(&self) -> bool {
+        let exit_tick = self.exit_fade_tick();
+        self.play_anims && exit_tick > self.rest_tick && self.tick < exit_tick
+    }
+
+    /// 起播退场：把时间轴从静止帧往后放，并把毫秒累加器**锚到当前 tick**。
+    ///
+    /// 三个入口（退出 / 新游戏 / 换场）原本各抄了一份这四行；抽出来之后
+    /// 「退场从哪一帧起播」只有一处定义（`docs/01` 事故 7 的
+    /// 「同一判据写两遍」）。幂等：已经在退场里就什么都不做。
+    fn begin_fade_out(&mut self) {
+        if self.fading_out {
+            return;
+        }
+        self.fading_out = true;
+        self.playing = true;
+        self.tick = self.tick.max(self.rest_tick);
+        let ms_per_frame = self.scene.rat.millis_per_frame().unwrap_or(16).max(1);
+        self.elapsed_secs = (self.tick as f32) * (ms_per_frame as f32) / 1000.0;
+    }
+
     /// 该不该先播「标题收场淡出」到黑帧，再执行动作。
     ///
     /// 三个入口共用同一个判据：退出（[`Self::request_exit_with_fade`]）、
     /// 新游戏（[`Self::request_new_game_with_fade`]）、换场（`PendingJump`）。
     ///
-    /// `fade_out_target` 是 `.rat` 头里的 `fade_out` 对应的 tick，标题那张
-    /// **就是全黑帧**（`mod.rs` 顶部注释）；`rest_tick` 是「正常静止画面」的 tick。
-    /// 只有 `fade_out_target` 在 `rest_tick` 之后才有得播。
+    /// 判据取 [`Self::exit_fade_tick`]（= 所有联动层里最大的 `fade_out`）：
+    /// 只要**还有任何一层**没播完，就必须先播完再切。
+    /// `rest_tick` 是「正常静止画面」的 tick，退场终点必须排在它之后才有得播。
     fn should_fade_to_black(&self) -> bool {
-        self.play_anims && self.fade_out_target > self.rest_tick
+        self.play_anims && self.exit_fade_tick() > self.rest_tick
     }
 
     /// 「新游戏」也要先播淡出再走 —— 与 [`Self::request_exit_with_fade`] 同一条通道。
@@ -3215,13 +3350,7 @@ impl SceneState {
         if self.should_fade_to_black() {
             self.pending_exit = true;
             self.pending_new_game = true;
-            if !self.fading_out {
-                self.fading_out = true;
-                self.playing = true;
-                self.tick = self.tick.max(self.rest_tick);
-                let ms_per_frame = self.scene.rat.millis_per_frame().unwrap_or(16).max(1);
-                self.elapsed_secs = (self.tick as f32) * (ms_per_frame as f32) / 1000.0;
-            }
+            self.begin_fade_out();
         } else {
             // 数据里没有可播的淡出帧：直接生效（与原来行为一致，不会卡死）
             self.exit_requested = true;
@@ -3232,13 +3361,7 @@ impl SceneState {
     fn request_exit_with_fade(&mut self) {
         if self.should_fade_to_black() {
             self.pending_exit = true;
-            if !self.fading_out {
-                self.fading_out = true;
-                self.playing = true;
-                self.tick = self.tick.max(self.rest_tick);
-                let ms_per_frame = self.scene.rat.millis_per_frame().unwrap_or(16).max(1);
-                self.elapsed_secs = (self.tick as f32) * (ms_per_frame as f32) / 1000.0;
-            }
+            self.begin_fade_out();
         } else {
             self.exit_requested = true;
         }
@@ -3301,10 +3424,7 @@ impl SceneState {
             }
         }
         if self.pending_exit {
-            if self.play_anims
-                && self.fade_out_target > self.rest_tick
-                && self.tick < self.fade_out_target
-            {
+            if self.waiting_for_exit_fade() {
                 return PendingResult::Nothing;
             }
             self.pending_exit = false;
@@ -3340,17 +3460,14 @@ impl SceneState {
             return PendingResult::Nothing;
         };
         // `CGRatObj::SetEffect(2)` (`0x620947B0`): 退场从 `fade_in` 跳起，播至 `fade_out`
-        if self.play_anims && self.fade_out_target > self.rest_tick {
-            if !self.fading_out {
-                self.fading_out = true;
-                self.playing = true;
-                self.tick = self.tick.max(self.rest_tick);
-                let ms_per_frame = self.scene.rat.millis_per_frame().unwrap_or(16).max(1);
-                self.elapsed_secs = (self.tick as f32) * (ms_per_frame as f32) / 1000.0;
-            }
-            if self.tick < self.fade_out_target {
-                return PendingResult::Nothing;
-            }
+        //
+        // 终点取 [`Self::exit_fade_tick`]（所有联动层里最大的 `fade_out`），
+        // 不是主场景自己的：`ALBUM` 退出时遮罩 `pxscr01` 要播到 105 才全黑。
+        if self.play_anims && self.exit_fade_tick() > self.rest_tick {
+            self.begin_fade_out();
+        }
+        if self.waiting_for_exit_fade() {
+            return PendingResult::Nothing;
         }
         let Some(jump) = self.pending.take() else {
             return PendingResult::Nothing;
@@ -3982,6 +4099,33 @@ impl SceneState {
         )));
     }
 
+    /// 手工挂上鉴赏底部栏 + 遮罩（测试用：真实路径要读容器 + 上传贴图）。
+    ///
+    /// 走的是真实构造函数 [`Self::new_album_bar`]，所以时间轴初始化
+    /// （`tick` / `rest_tick` / `playing`）与开窗时**完全一致**。
+    pub(super) fn attach_album_bar_for_test(
+        &mut self,
+        scene: LoadedScene,
+        mask: Option<LoadedScene>,
+    ) {
+        self.album_bar = Some(self.new_album_bar(scene, mask, Vec::new(), Vec::new()));
+        self.audio_silent = true;
+    }
+
+    /// 界面退场的切换点（测试用：`apply_pending` 要 GPU，而这条判据是纯数据）。
+    pub(super) fn exit_fade_tick_for_test(&self) -> u32 {
+        self.exit_fade_tick()
+    }
+
+    /// 起播退场（测试用：与 `apply_pending` 的换场分支调的是**同一个**方法）。
+    pub(super) fn begin_fade_out_for_test(&mut self) {
+        self.begin_fade_out();
+    }
+
+    /// 当前是否还在等退场播完（测试用：`apply_pending` 里那道门禁的判据）。
+    pub(super) fn waiting_for_exit_fade_for_test(&self) -> bool {
+        self.waiting_for_exit_fade()
+    }
 }
 
 impl SceneState {

@@ -48,6 +48,23 @@ pub(super) fn rest_tick_for(scene_name: &str, rat: &fmt_rat::Rat, table: &Textur
     best_visible_tick(rat, table)
 }
 
+/// 一层 `.rat` 的**退场终点** tick。
+///
+/// `Rat::end_tick()` 已经是「`fade_out` 非 0 就用它，为 0 才退到 `frame-1`」；
+/// 这里再抬到该层的静止 tick `rest_tick` —— 否则「退场」会出现终点在起点之前
+/// 的情况（`fade_out < fade_in` 的畸形数据），tick 永远追不上终点。
+///
+/// # 为什么是「每层各算一遍」
+///
+/// 原版退场（按钮 `200` → `0x40B44C` 判 `cmp edi,0xc8` → `0x40B47F`
+/// `call 0x40B1C0`）对 `CGMan` 里的**每个对象句柄**各发一次
+/// `SetEffect(句柄, 2, 0, 0, 0)`（机器码 `0x40B1E8`..`0x40B1FD`：
+/// `push 0 / 0 / 0 / 2 / 句柄` 后 `call [0x4D30B8]`），
+/// 所以**每层按自己的 `fade_out` 播**，界面级切换点要等最慢的那层。
+pub(super) fn layer_fade_out_tick(rat: &fmt_rat::Rat, rest_tick: u32) -> u32 {
+    rat.end_tick().max(rest_tick)
+}
+
 /// 扫遍 `0..=end_tick`，返回「最像完整画面」的 tick。
 ///
 /// 三级比较（越靠前越优先）：

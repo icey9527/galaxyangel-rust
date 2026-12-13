@@ -3337,3 +3337,313 @@ fn prm_draw_order_follows_the_priority_field() {
         "顺序必须由优先级决定，实际 {after:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 多图层界面的**退场切换点**（ALBUM 三层；原版 `0x40B1C0` 逐对象 `SetEffect(2)`）
+// ---------------------------------------------------------------------------
+//
+// 玩家报的症状：「渐变/过场有 bug —— 还没淡完就硬切到全黑」。
+//
+// 原版退出鉴赏（按钮 `200` = `0xC8`）：`0x40B44C` 判 `cmp edi,0xc8`，命中后
+// `0x40B47F call 0x40B1C0`；`0x40B1C0` 的循环体 `0x40B1E8`..`0x40B1FD` 对
+// `this+0x14` 向量里**每个对象句柄**逐个 `push 0 / push 0 / push 0 / push 2 /
+// push 句柄`，再 `call [0x4D30B8]`（= `SetEffect(句柄, 2, 0, 0, 0)`）。
+// ⇒ 每层按**自己的** `fade_out` 退场，界面切换点必须等最慢的那层播完。
+//
+// 实测三层（`tools/probe_rat.py`）：`pxscr02` 70 / `pxscr00` 105 / `pxscr01` 105。
+// 取主场景自己的 70 ⇒ 切场那帧遮罩只黑到 `70/255 ≈ 27%`
+// （`pxeff00.prm` 的 t=70 采样：`t=63 → 0x00`、`t=79 → 0xA0`，插值出 α = 70），
+// 接着标题从 tick 0 起（`pteff01` α=FF）⇒ 玩家看到的就是「硬切」。
+
+/// 鉴赏用的最小 `Album.tbl`：1 个分类（`pxscr03.rat`）、0 首 BGM。
+///
+/// 不读容器：本组测的是**时间轴判据**，与 `Album.tbl` 的字节无关。
+fn album_table_for_fade() -> super::album::AlbumTable {
+    use super::album::table::AlbumCategory;
+
+    super::album::AlbumTable::from_parts(
+        vec![AlbumCategory {
+            segment: "MIL".to_owned(),
+            parts: "MIL%03d".to_owned(),
+            page_rat: "pxscr03.rat".to_owned(),
+            entries: Vec::new(),
+        }],
+        Vec::new(),
+    )
+}
+
+/// 造一张「一层、`fade_in` / `fade_out` 可控」的场景（不上传 GPU、不读容器）。
+///
+/// 只为了钉 [`super::state::SceneState::exit_fade_tick`] 的判据：三层各自的
+/// `fade_out` 必须是**从数据里读出来的**，所以这里能随手造出真实数据里
+/// 不存在的组合（如 `70 / 105 / 110`）—— 若实现把 105 写死，测试立刻变红。
+fn scene_with_fade(name: &str, fade_in: u16, fade_out: u16, tex: &str) -> super::load::LoadedScene {
+    use std::collections::BTreeMap;
+
+    use rt_gfx::TextureId;
+
+    use super::load::LoadedScene;
+
+    let mut b = Vec::new();
+    b.extend_from_slice(b"RAT ");
+    b.extend_from_slice(&60u16.to_le_bytes()); // fps
+    b.extend_from_slice(&0u16.to_le_bytes()); // state16
+    b.extend_from_slice(&180u32.to_le_bytes()); // frame
+    b.extend_from_slice(&fade_in.to_le_bytes());
+    b.extend_from_slice(&fade_out.to_le_bytes());
+    b.extend_from_slice(&0xE101u32.to_le_bytes()); // priority
+    b.extend_from_slice(&1u32.to_le_bytes()); // num_objects
+    let mut rec = [0u8; 32];
+    rec[..tex.len()].copy_from_slice(tex.as_bytes());
+    b.extend_from_slice(&rec);
+    b.extend_from_slice(&(-1i32).to_le_bytes()); // lParent
+    b.extend_from_slice(&(-1i32).to_le_bytes()); // lMaster
+    b.extend_from_slice(&0x3000u32.to_le_bytes()); // state
+    b.extend_from_slice(&(-1i32).to_le_bytes()); // buttonID
+    b.extend_from_slice(&0i32.to_le_bytes()); // centerX
+    b.extend_from_slice(&0i32.to_le_bytes()); // centerY
+
+    // 一条关键帧：满屏、A=FF（时间轴位置不影响本组判据）
+    b.extend_from_slice(&0u32.to_le_bytes()); // owner
+    b.extend_from_slice(&1u32.to_le_bytes()); // keyCount
+    let mut key = [0u8; 40];
+    key[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // diffuse A=255
+    key[20..24].copy_from_slice(&100i32.to_le_bytes()); // stretchX
+    key[24..28].copy_from_slice(&100i32.to_le_bytes()); // stretchY
+    b.extend_from_slice(&key);
+
+    let mut table = TextureTable::new();
+    table.insert(tex, 640, 480);
+    LoadedScene {
+        name: name.to_owned(),
+        rat: fmt_rat::Rat::parse(&b).expect("合成 RAT 必须合法"),
+        table,
+        ids: vec![Some(TextureId(7))],
+        textures: Vec::new(),
+        variant_ids: BTreeMap::new(),
+        priorities: BTreeMap::new(),
+        prm: rt_rat_scene::PrmTable::new(),
+        origins: BTreeMap::new(),
+        tan_anims: BTreeMap::new(),
+        additive_textures: Default::default(),
+    }
+}
+
+/// 鉴赏 + 三层（主场景 / 底栏 / 遮罩）都挂好的状态。
+fn album_state_with_layers(
+    main: super::load::LoadedScene,
+    bar: super::load::LoadedScene,
+    mask: Option<super::load::LoadedScene>,
+) -> super::state::SceneState {
+    let mut state = super::state::SceneState::new(main, None, true).with_silent_audio();
+    state.attach_album_for_test(super::album::AlbumState::new(album_table_for_fade()));
+    state.attach_album_bar_for_test(bar, mask);
+    state
+}
+
+/// 把「离开鉴赏」这一步排进队列（`Esc` 在选人页 = `ExitToTitle` → `Pop(标题)`）。
+fn queue_album_exit(state: &mut super::state::SceneState) {
+    state.push_history_for_test(super::DEFAULT_TITLE_SCENE);
+    state.request_cancel();
+}
+
+/// 这一帧提交出去的全屏纯色图元的 α（= 遮罩黑度）。没有纯色图元时 `None`。
+fn mask_alpha(sprites: &[rt_gfx::SpriteDraw]) -> Option<u8> {
+    let solids = solid_sprites(sprites);
+    assert!(
+        solids.len() <= 1,
+        "本组场景里只有遮罩一张 `.prm`，实际 {}",
+        solids.len()
+    );
+    solids
+        .first()
+        .map(|s| s.solid.map(|c| c[3]).unwrap_or(s.alpha))
+}
+
+/// ★ **核心靶子**：退场切换点 = **联动层里最大的 `fade_out`**，不是主场景自己的。
+///
+/// # 变异验证（两条都试过）
+///
+/// * `exit_fade_tick` 改回 `self.fade_out_target`（主场景 70）⇒ 本条红（110 ≠ 70）；
+/// * 把答案写死成真实数据的 105 ⇒ 下面「遮罩 110」那段红（105 ≠ 110）。
+#[test]
+fn album_exit_switch_point_is_the_slowest_linked_layer() {
+    // 主场景 70 / 底栏 105 / 遮罩 **110** —— 遮罩故意不是 105，
+    // 这样「取最大值」与「写死 105」会给出不同答案。
+    let mut state = album_state_with_layers(
+        scene_with_fade("pxscr02.rat", 55, 70, "main.t32"),
+        scene_with_fade("pxscr00.rat", 55, 105, "bar.t32"),
+        Some(scene_with_fade("pxscr01.rat", 55, 110, "mask.t32")),
+    );
+    assert_eq!(
+        state.rest_tick_for_test(),
+        55,
+        "前提：三层都静止在 fade_in=55"
+    );
+    queue_album_exit(&mut state);
+    assert_eq!(
+        state.pending_jump_for_test(),
+        Some(super::DEFAULT_TITLE_SCENE),
+        "前提：Esc 在选人页排的是「回标题」这一跳"
+    );
+    assert_eq!(
+        state.exit_fade_tick_for_test(),
+        110,
+        "切换点必须是三层里最大的 fade_out（遮罩 110），不是主场景自己的 70"
+    );
+
+    // 遮罩比底栏快 ⇒ 切换点落回底栏的 105（仍然不是主场景的 70）
+    let mut faster_mask = album_state_with_layers(
+        scene_with_fade("pxscr02.rat", 55, 70, "main.t32"),
+        scene_with_fade("pxscr00.rat", 55, 105, "bar.t32"),
+        Some(scene_with_fade("pxscr01.rat", 55, 100, "mask.t32")),
+    );
+    queue_album_exit(&mut faster_mask);
+    assert_eq!(
+        faster_mask.exit_fade_tick_for_test(),
+        105,
+        "遮罩改成 100 之后，最慢的换成底栏（105）"
+    );
+
+    // 底栏也不是 105 ⇒ 两个数都必须**从数据里读**（写死其中任何一个都会被这条抓住）
+    let mut slow_bar = album_state_with_layers(
+        scene_with_fade("pxscr02.rat", 55, 70, "main.t32"),
+        scene_with_fade("pxscr00.rat", 55, 120, "bar.t32"),
+        Some(scene_with_fade("pxscr01.rat", 55, 100, "mask.t32")),
+    );
+    queue_album_exit(&mut slow_bar);
+    assert_eq!(
+        slow_bar.exit_fade_tick_for_test(),
+        120,
+        "底栏 120 / 遮罩 100 ⇒ 120；写死 105 会在这里变红"
+    );
+
+    // 页内换图（选人页 → 分类页 `pxscr03.rat`）：底栏与遮罩是界面外壳，
+    // 原版换页时**不退场**，所以切换点还是主场景自己的 70
+    let mut page_switch = album_state_with_layers(
+        scene_with_fade("pxscr02.rat", 55, 70, "main.t32"),
+        scene_with_fade("pxscr00.rat", 55, 105, "bar.t32"),
+        Some(scene_with_fade("pxscr01.rat", 55, 105, "mask.t32")),
+    );
+    page_switch.on_album_button_for_test(180);
+    assert_eq!(
+        page_switch.pending_jump_for_test(),
+        Some("pxscr03.rat"),
+        "前提：180 走的是页内换图（Replace）"
+    );
+    assert_eq!(
+        page_switch.exit_fade_tick_for_test(),
+        70,
+        "页内换图不该等底栏 / 遮罩（它们常驻不退场），否则翻页要多黑 1.75 秒"
+    );
+
+    // 单层界面（没有联动层）：切换点就是自己的 `fade_out`，行为不变
+    let mut single =
+        super::state::SceneState::new(scene_with_fade("pqscr00.rat", 10, 40, "a.t32"), None, true)
+            .with_silent_audio();
+    single.request_cancel();
+    assert_eq!(
+        single.exit_fade_tick_for_test(),
+        40,
+        "没有联动层时取主场景自己的 fade_out"
+    );
+    assert!(
+        single.waiting_for_exit_fade_for_test(),
+        "40 > rest(10) ⇒ 该等退场播完"
+    );
+}
+
+/// ★ 玩家可见症状：遮罩在**切换点那一帧**必须已经全黑（α = 255），不是 27%。
+///
+/// 用真实 `ALBUM` 三层（`pxscr02` 70 / `pxscr00` 105 / `pxscr01` 105）跑一遍：
+///
+/// * ① 旧的切换点 `t=70`：`pxeff00.prm` 的 α 只有 70（≈27%）—— 这就是玩家
+///   看到的「还没淡完」；
+/// * ② 新的切换点 `t=105`：全屏纯黑 α = 255，标题才有得接着淡入。
+///
+/// # 变异验证
+///
+/// 把时间轴上限 / 切换点改回主场景的 70（`advance_by` 的 `cap` 或
+/// `apply_pending` 的门禁），② 会拿到 70 而不是 255 ⇒ 本条红。
+#[test]
+fn album_exit_mask_is_fully_black_at_the_switch_frame() {
+    use super::state::SceneState;
+
+    let Some(assets) = real_assets() else { return };
+    let fade_out_of = |name: &str| -> u16 {
+        fmt_rat::Rat::parse(&assets.read_path(name).expect("容器里应有这张 .rat"))
+            .expect(".rat 必须能解析")
+            .fade_out
+    };
+    assert_eq!(
+        (
+            fade_out_of("pxscr02.rat"),
+            fade_out_of("pxscr00.rat"),
+            fade_out_of("pxscr01.rat")
+        ),
+        (70, 105, 105),
+        "前提：这是 ALBUM 三层的真实 fade_out（tools/probe_rat.py 实测）"
+    );
+
+    // ---- ① 旧切换点那一帧：遮罩只黑到 27% ----
+    let mut old =
+        SceneState::new(real_scene(&assets, "pxscr02.rat"), Some(70), false).with_silent_audio();
+    old.attach_album_for_test(super::album::AlbumState::new(album_table_for_fade()));
+    old.attach_album_bar_for_test(
+        real_scene(&assets, "pxscr00.rat"),
+        Some(real_scene(&assets, "pxscr01.rat")),
+    );
+    assert_eq!(
+        mask_alpha(&old.sprites()),
+        Some(70),
+        "t=70 的 pxeff00.prm α = 70（≈27%）：玩家看到的是「没淡完就切」"
+    );
+
+    // ---- ② 走完整段退场：时间轴到 105，遮罩全黑 ----
+    let mut state = album_state_with_layers(
+        real_scene(&assets, "pxscr02.rat"),
+        real_scene(&assets, "pxscr00.rat"),
+        Some(real_scene(&assets, "pxscr01.rat")),
+    );
+    queue_album_exit(&mut state);
+    assert_eq!(
+        state.exit_fade_tick_for_test(),
+        105,
+        "前提：联动层最慢的是 105"
+    );
+    state.begin_fade_out_for_test();
+    assert_eq!(state.tick_for_test(), 55, "退场从静止帧 55 起播");
+
+    // 旧的切换点（70）上必须**还在等** —— 提前切就是玩家报的那个 bug
+    let mut guard = 0;
+    while state.tick_for_test() < 70 {
+        state.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 600, "时间轴没有推进（死循环）");
+    }
+    assert!(
+        state.waiting_for_exit_fade_for_test(),
+        "t≈70 时主场景已播完、遮罩才 27%，必须继续等（不能提前切场）"
+    );
+    let soft = mask_alpha(&state.sprites());
+    assert!(
+        soft.is_some_and(|a| a < 255),
+        "此刻遮罩还没全黑（这正是「硬切」的成因），实际 {soft:?}"
+    );
+
+    // 一直推进到不动为止（上限 = 105）
+    for _ in 0..600 {
+        state.advance_by(1.0 / 60.0);
+    }
+    assert_eq!(
+        state.tick_for_test(),
+        105,
+        "时间轴要走到最慢那层的 fade_out（105），而不是主场景的 70"
+    );
+    assert!(!state.waiting_for_exit_fade_for_test(), "到 105 就该切场了");
+    assert_eq!(
+        mask_alpha(&state.sprites()),
+        Some(255),
+        "切场那一帧 pxeff00.prm 必须全黑（α=255），标题才接着从黑里淡入"
+    );
+}
