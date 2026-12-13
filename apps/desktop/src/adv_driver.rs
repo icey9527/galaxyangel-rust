@@ -667,6 +667,21 @@ pub struct AdvState {
     ///
     /// `None` = 还没遇到过 `\SceneChg`。
     pub transition: Option<i32>,
+    /// **已消费的 `\SceneChg` 条数**（单调递增，只增不减）。
+    ///
+    /// # 为什么要有它
+    ///
+    /// 表现层要复刻原版锁存位 `adv+9677`：一条 `\SceneChg` 进来时**必须先清 0**
+    /// （`0x42537A`，`sub_425370(0)`），而 [`Self::transition`] 是**粘性**的 ——
+    /// `Some(3)` 会一直留到下一次 `\SceneChg`。靠「比较 `transition` 有没有变」
+    /// 判断「这一帧有没有新的 `\SceneChg`」必然误判：瞬切之后每一帧都判成「有」，
+    /// 于是锁存位被反复清零（`\SceneChg` → `\Wait` 那一段正好暴露）。
+    ///
+    /// 计数器没有这个问题：同一条 `\SceneChg` 只让序号 +1 一次。
+    /// 语义上它就是「原版 `sub_424070` 被调用了一次」的可观察痕迹。
+    ///
+    /// `Default` = 0（还没遇到过 `\SceneChg`）。
+    pub scene_chg_seq: u64,
     /// 待播放的画面效果队列（`\gFade` / `\gCut` / `\gFlash` / `\gShake*`）。
     ///
     /// 与 [`Self::rat_commands`] 同一条边界：驱动层「不碰文件、不碰 GPU」，
@@ -1736,6 +1751,10 @@ impl AdvDriver {
                     self.state.portrait_fade = false;
                     // 过渡种类：留给表现层决定怎么换（黑场 600 ms / 白场 600 ms / 瞬切）。
                     self.state.transition = Some(transition);
+                    // ★ 「又消费了一条 `\SceneChg`」—— 表现层靠这个单调计数
+                    // 把原版锁存位 `adv+9677` 的「先清 0」那一步跟上来
+                    // （`0x42537A`；理由见 [`AdvState::scene_chg_seq`]）。
+                    self.state.scene_chg_seq = self.state.scene_chg_seq.wrapping_add(1);
                     // 过渡种类 1/2 会产生一段 600 ms 的淡变，**但它不阻塞脚本**：
                     //
                     //   原版 `sub_424010`（换背景前）起淡出后立刻 `return 0`，
@@ -4152,6 +4171,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `scene_chg_seq` 每条 `\SceneChg` **只涨 1 次**，且是单调的。
+    ///
+    /// # 为什么不能省掉这条
+    ///
+    /// 表现层用这个计数器判断「这一帧有没有**新的** `\SceneChg`」，
+    /// 从而复刻原版锁存位 `adv+9677` 的「先清 0」那一步（`0x42537A`）。
+    /// 若计数器写错（漏涨 / 涨两次 / 每帧都涨），锁存位的时序就跟着错，
+    /// 而那种错误在画面上的表现是「旁白框偶尔闪掉」，极难复现。
+    ///
+    /// 这里钉三件事：
+    /// 1. 初始为 0（= 还没遇到过 `\SceneChg`）；
+    /// 2. 每消费一条 `\SceneChg` 恰好 +1（两次 `\SceneChg` ⇒ 2）；
+    /// 3. `transition` 是**粘性**的、`scene_chg_seq` 不是 ——
+    ///    这正是必须用计数器而不是比较 `transition` 的理由。
+    #[test]
+    fn scene_chg_seq_counts_each_directive_once() {
+        let src = "IDS0001:{\n@1(\n前\n@@)\n\\SceneChg(3,5,0,0,0,0,0)\n@1(\n中\n@@)\n\\SceneChg(1,6,0,0,0,0,0)\n@1(\n后\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        assert_eq!(d.state().scene_chg_seq, 0, "还没遇到 \\SceneChg 时必须是 0");
+
+        assert!(matches!(d.advance().expect("应能推进"), Advance::NextLine));
+        assert_eq!(
+            d.state().scene_chg_seq,
+            0,
+            "第一屏只有 @1 文本块，还没遇到 \\SceneChg"
+        );
+
+        assert!(matches!(d.advance().expect("应能推进"), Advance::NextLine));
+        assert_eq!(
+            d.state().scene_chg_seq,
+            1,
+            "第一条 \\SceneChg ⇒ 序号 1（表现层据此把锁存位清 0 一次）"
+        );
+        assert_eq!(d.state().transition, Some(3));
+
+        assert!(matches!(d.advance().expect("应能推进"), Advance::NextLine));
+        assert_eq!(d.state().scene_chg_seq, 2, "第二条 \\SceneChg ⇒ 序号 2");
+        assert_eq!(d.state().transition, Some(1));
+
+        // 再推进一步（没有 `\SceneChg`）—— 序号**不许**自己涨。
+        // 若这里变了，表现层会把「同一条切场」当成新的，锁存位被反复清零。
+        let before = d.state().scene_chg_seq;
+        for _ in 0..3 {
+            let _ = d.advance();
+        }
+        assert_eq!(
+            d.state().scene_chg_seq,
+            before,
+            "没有新的 \\SceneChg 时序号必须冻住 —— 否则锁存位每帧被清一次"
+        );
     }
 
     /// `\SceneChg` 的立绘三槽仍然写进状态 —— 回归钉子。

@@ -1187,6 +1187,79 @@ struct AdvScene {
     ///
     /// 我们默认 `true`：原版进 ADV 时 UI 是开着的。
     ui_visible: bool,
+    /// ★ **文字/窗口的锁存位** = 原版 `adv+9677`（`this+0x25CD`）。
+    ///
+    /// # 它是什么（`[ASM-VERIFIED]`，`_tmp/rev-scene-order/memory_scene_order.md`）
+    ///
+    /// 原版决定「对话框显不显示」的**不是**「这一屏有没有字」，而是这一个字节。
+    /// `sub_427480`（`0x427480`）里：
+    ///
+    /// ```asm
+    /// 0042757F  mov  al, byte ptr [esp + 0x18]   ; a2（调用点传 1）
+    /// 00427583  test al, al
+    /// 00427585  je   0x427593
+    /// 00427587  mov  dl, byte ptr [esi + 0x25cd] ; ★ v23 = adv+9677
+    /// 0042758D  mov  byte ptr [esp + 0x18], dl
+    /// 00427591  jmp  0x427598
+    /// 00427593  mov  byte ptr [esp + 0x18], 0    ; a2 == 0 ⇒ 全藏
+    /// ```
+    ///
+    /// 别处（`0x42495F` / `0x4243B4` / `0x425460` …）都对 `adv+9677` 做同样的事。
+    ///
+    /// # 为什么必须锁存，而不是每帧看 `lines` 非空
+    ///
+    /// 玩家报告：「旁白这个框在原版切换场景的时候，谁先谁后和原版的逻辑不太一样」。
+    ///
+    /// 旧实现用 `!st.lines.is_empty()` 当判据 —— 那是**瞬时**状态，而原版是**锁存**：
+    ///
+    /// | 原版写 `adv+9677` 的地方 | 值 | 语义 |
+    /// |---|---|---|
+    /// | `0x42537A`（`sub_425370(0)`，切场清字那次调用） | `0` | 切场后**先藏窗** |
+    /// | `0x42439C`（`transition == 3` 收尾） | `1` | **瞬切强制置位** ⇒ 空框立刻回来 |
+    /// | `0x424630` / `0x42469D` / `0x42473F`（文本块填槽） | `1` | 有字才有框 |
+    /// | `0x4276E6`（`\gFade` case 6：`sub_425370([+0x25CD])`） | **自身** | 清槽但**保持**锁存 |
+    ///
+    /// 判据换成它之后，「切场 → 藏窗；文本块到 → 框+字同帧出现」这条时序才对得上
+    /// （`\SceneChg` 与后面第一条文本块之间还夹着 `\Wait` / `\gFade` 的脚本，
+    /// 旧实现在那一段里会拿**上一屏的旧文字**继续画在框里）。
+    text_latched: bool,
+    /// 是否**已经有文字填进过槽**（`0x424630` 那一路走过至少一次）。
+    ///
+    /// # 只为一件事存在：保住「开局不闪空 `TALK_WIN`」那条已被玩家认可的分歧
+    ///
+    /// 原版在 `\SceneChg` 里 `transition == 3` 时**无条件** `adv+9677 = 1`
+    /// （`0x42439C: mov byte ptr [ebx + 0x25cd], 1`，上面没有别的条件）。
+    /// 而新游戏的剧本 `0110.scn`（`gadat001.pak`，hash `34671A01`）开头恰好是：
+    ///
+    /// ```text
+    /// \gfade(0,0,0.5)          ← 500 ms 淡出（阻塞脚本）
+    /// \movie(2) / \movie(1)    ← OP
+    /// \gCut(2)
+    /// \SceneChg(3,062,0,0,0,0,0)   ← ★ 瞬切，此时还**一个字都没有**
+    /// \gfade(1,0,5.0)          ← ★ 5 秒淡入，脚本被卡住 5000 ms
+    /// \Speaker(094) / \Face(000,0,0,0) / \Voice(GA101001,3)
+    /// @0( …旁白… )
+    /// ```
+    ///
+    /// 照搬「瞬切无条件置 1」⇒ 那 5 秒里会画出**一个空 `TALK_WIN`**
+    /// （`adv+2598 == 0` ⇒ `9676 == 0` ⇒ 选 `+9716` 组），
+    /// 然后文本块到达又切成 `TELOP_WIN` —— 正是玩家当初报的
+    /// 「先显示这个普通对话框，然后里面又没有文字，然后再显示旁白对话」。
+    ///
+    /// ⇒ 所以这里保留那条**已知的、被玩家明确要求过的**表现层分歧：
+    /// **还没出现过文字时，不因为瞬切而摆空框**。它是 `docs/01` 的 C 类
+    /// （表现层便利/改善），不是「还没实现」。
+    ///
+    /// ⚠ 一旦某块文字填过槽（`text_seen == true`），下面
+    /// [`Self::sync_scene_chg_latch`] 就**完全按原版**执行 —— 瞬切必置位。
+    text_seen: bool,
+    /// 已经同步到 [`Self::text_latched`] 的 `\SceneChg` 序号
+    /// （配 [`adv_driver::AdvState::scene_chg_seq`] 用）。
+    ///
+    /// 用**单调计数器**而不是「每帧比对 `state.transition`」：同一个瞬切之后
+    /// 连续多帧 `transition` 都是 `Some(3)`，靠值比较会把锁存位**每帧重置一次**
+    /// （于是 `\SceneChg` → `\Wait` 那段里锁存位在第一帧就被抹掉）。
+    seen_scene_chg_seq: u64,
     /// 自动播页（原版 `GameData+744`，`docs/31` §3.1）。
     ///
     /// `A` 键切换（`0x423BF7 call sub_426540`），`Esc` 会把它关掉
@@ -1782,8 +1855,8 @@ struct ChoiceState {
 ///
 /// ⚠ **按钮栏不在这里**：它是控制层，跟 `ui_visible` 走，不跟版式走。
 /// 旁白页长达 17 行，若按钮跟着藏掉，玩家点不到 ✕（切换 UI 显隐）⇒ 死锁。
-fn narration_window_visibility(narration: bool, has_lines: bool) -> [(&'static str, bool); 3] {
-    // ★ **没有文字就一个对话框都不开**。
+fn narration_window_visibility(narration: bool, text_latched: bool) -> [(&'static str, bool); 3] {
+    // ★ **锁存位为 0 时一个对话框都不开**。
     //
     // 玩家报告：「开始游戏的时候，点击新游戏，它会先显示这个普通对话框，
     // 然后里面又没有文字，然后再显示旁白对话，就显得特别诡异」。
@@ -1792,10 +1865,18 @@ fn narration_window_visibility(narration: bool, has_lines: bool) -> [(&'static s
     // `dialogue_kind` 还是默认的 `"1"`（普通台词）⇒ 先画出一个空的 `TALK_WIN`，
     // 等第一个 `@0(` 块到了再换成 `TELOP_WIN`。
     //
-    // 原版是「有话要说时才开窗口」：`TELOP_WIN` 虽在构造期就 `OpenGObj`
-    // （`0x422D51`），但那是建对象，不是摆上渲染列表 —— 可见性仍由脚本推进驱动。
-    // 我们这里用「本屏有没有行」做等价判据。
-    if !has_lines {
+    // 原版的判据是**锁存位** `adv+9677`（`0x427587`，见 [`AdvScene::text_latched`]）：
+    // `TELOP_WIN` 虽在构造期就 `OpenGObj`（`0x422D51`），但那是建对象，
+    // 不是摆上渲染列表 —— 上不上渲染列表由这个位决定。
+    //
+    // # 参数名就是证据：这里收的是**锁存位**，不是「本屏有没有行」
+    //
+    // 旧签名是 `has_lines: bool`，调用方每帧传 `!st.lines.is_empty()` ——
+    // 那是**瞬时**量。原版是锁存：切场清字时置 0（`0x42537A`），
+    // 文本块填槽时置 1（`0x424630`），瞬切收尾强制置 1（`0x42439C`）。
+    // 两种判据在「`\SceneChg` 与下一条文本块之间夹着 `\Wait` / `\gFade`」时
+    // 会给出**相反**的结果，那正是玩家看到的时序差。
+    if !text_latched {
         return [("TELOP_WIN", false), ("TALK_WIN", false), ("FACE_WIN", false)];
     }
     [
@@ -1873,6 +1954,9 @@ impl AdvScene {
             layout,
             game_mode,
             ui_visible: true,
+            text_latched: false,
+            text_seen: false,
+            seen_scene_chg_seq: 0,
             auto_mode: false,
             auto_speed: runtime_config.auto_speed,
             runtime_config,
@@ -2140,6 +2224,21 @@ impl AdvScene {
         if !st.lines.is_empty() && !st.finished {
             self.backlog.push(&st.lines);
         }
+        // ★ 文本块填槽 ⇒ 锁存位置 1（原版 `0x424630` / `0x42469D` / `0x42473F`）。
+        //
+        // 这三处都是「某个文本槽真的被写进了字符串」之后立刻置位：
+        // ```asm
+        // 0x00424630  mov  byte ptr [esi + 0x25cd], 1   ; 17 行组（TELOP，+0x2614 起）
+        // 0x0042469D  mov  byte ptr [esi + 0x25cd], 1   ; 3 行组（TALK，+0x2604 起）
+        // 0x0042473F  mov  byte ptr [esi + 0x25cd], 1   ; 另一条填槽路径
+        // ```
+        // 所以判据是「这一屏**真有行**」，空页不置位 —— 与旧实现里
+        // `!st.lines.is_empty()` 那一半的意图一致，只是现在**写进锁存位**，
+        // 不再每帧重算。
+        if !st.lines.is_empty() {
+            self.text_seen = true;
+            self.text_latched = true;
+        }
         self.typing.start_page(&counts);
         self.pending_page = false;
         // 页计数：截图的「每 N 页一张」与「这一页是否已经截过」都以它为准。
@@ -2228,6 +2327,91 @@ impl AdvScene {
             }
             Err(e) => println!("  [截图] {e}"),
         }
+    }
+
+    /// 把「驱动层刚消费了一条 `\SceneChg`」这件事落到锁存位上。
+    ///
+    /// # 原版对照（`[ASM-VERIFIED]`）
+    ///
+    /// `sub_424070`（`\SceneChg` 的换图 handler，`0x424070`）里，清字与藏窗是
+    /// **同一次调用**：
+    ///
+    /// ```asm
+    /// 00424339  push edi                    ; edi = 0
+    /// 0042433A  mov  ecx, ebx
+    /// 0042433C  call 0x425370               ; sub_425370(0)
+    /// --- sub_425370 ---
+    /// 0042537A  mov  byte ptr [esi + 0x25cd], al   ; ★ adv+9677 = 0（锁存位清零）
+    /// 00425380  mov  eax, dword ptr [esi + 0x2598]
+    /// 00425386  test eax, eax
+    /// 00425388  je   0x4253ec               ; +2598 == 0 ⇒ 清 3 槽（+0x2604..）
+    /// ...                                     ; 否则清 17 槽（+0x2614..）
+    /// 00425460  call 0x427480               ; ★ 再算一次显隐（此时全藏）
+    /// ```
+    ///
+    /// 然后按 `adv+0x214`（过渡种类）分叉：
+    ///
+    /// ```asm
+    /// 00424390  jbe  0x4243a3               ; == 0 ⇒ 什么都不做
+    /// 00424392  cmp  eax, 2
+    /// 00424395  jbe  0x4243e7               ; ★ 1 / 2 ⇒ 走淡出→换图→淡入
+    /// 00424397  cmp  eax, 3
+    /// 0042439A  jne  0x4243a3
+    /// 0042439C  mov  byte ptr [ebx + 0x25cd], 1    ; ★ trans == 3：强制置 1
+    /// 004243A5  call 0x423fd0               ;（恢复取指）
+    /// 004243AA  mov  dword ptr [ebx + 0x134], edi  ; adv+308 = 0
+    /// 004243B0  push 1
+    /// 004243B4  call 0x427480               ; ★ 再算一次显隐 ⇒ 空框立刻回来
+    /// ```
+    ///
+    /// ⇒ **瞬切时玩家根本看不到旁白框消失**（清完立刻又被置位）。
+    ///
+    /// # 唯一的分歧：还没出现过文字时不做「瞬切强制置位」
+    ///
+    /// 见 [`Self::text_seen`] —— 新游戏 `0110.scn` 是
+    /// `\SceneChg(3,062,…)` 紧跟 5 秒阻塞淡入、之后才有第一块旁白，
+    /// 无条件置位会让那 5 秒里挂一个空 `TALK_WIN`（玩家明确报过的毛病）。
+    ///
+    /// # 为什么用序号而不是「比较 `state.transition`」
+    ///
+    /// `transition` 是**粘性**的（`Some(3)` 会一直留到下一次 `\SceneChg`）。
+    /// 靠比较值判断「这一帧有没有新的 `\SceneChg`」会在瞬切后的每一帧都判成「有」，
+    /// 于是 `\SceneChg` → `\Wait` 那一段里锁存位被反复清零。
+    /// [`adv_driver::AdvState::scene_chg_seq`] 每消费一条 `\SceneChg` 加一，
+    /// 单调递增，能精确区分「同一条」与「下一条」。
+    fn sync_scene_chg_latch(&mut self) {
+        let (seq, transition) = {
+            let st = self.driver.state();
+            (st.scene_chg_seq, st.transition)
+        };
+        if seq == self.seen_scene_chg_seq {
+            return;
+        }
+        self.seen_scene_chg_seq = seq;
+        // `0x42537A`：切场清字 → 锁存位清零（同一次调用里「清 17/3 槽 + 藏窗」）。
+        self.text_latched = false;
+        // `0x42439C`：`transition == 3`（瞬切）强制置位。
+        // 唯一分歧：还没出现过文字时不摆空框，见 `text_seen` 的文档。
+        if transition == Some(3) && self.text_seen {
+            self.text_latched = true;
+        }
+    }
+
+    /// 这一帧三个对话框窗口（`TELOP_WIN` / `TALK_WIN` / `FACE_WIN`）的显隐。
+    ///
+    /// # 为什么单独一个方法而不是写在 `sprites()` 里
+    ///
+    /// `sprites()` 要 `&mut Renderer`，单测跑不了 —— 把判据留在里面等于
+    /// 「决策不可测」。抽出来之后 [`scene_order_latch_tests`] 能直接问
+    /// 「这一帧框开没开」，而且**改判据（比如换回 `!st.lines.is_empty()`）
+    /// 会让那组测试立刻红**，不是假绿。
+    ///
+    /// 判据只有两条输入：
+    /// * `narration` —— 本屏版式（`dialogue_kind == "0"`），决定 A/B 两组选哪组；
+    /// * [`Self::text_latched`] —— 原版 `adv+9677` 锁存位，决定**开不开**。
+    fn dialogue_window_visibility(&self) -> [(&'static str, bool); 3] {
+        let narration = self.driver.state().dialogue_kind == "0";
+        narration_window_visibility(narration, self.text_latched)
     }
 
     /// 每帧推进。
@@ -3600,6 +3784,16 @@ impl AdvScene {
 
     /// 把一条 `adv_driver::Advance` 落到运行期状态（首屏初始化与后续推进共用）。
     fn apply_advance(&mut self, adv: adv_driver::Advance) {
+        // ★ 先同步「切场锁存位」：一条 `\SceneChg` 的 handler（`sub_424070`）
+        // 原版在**同一次调用**里做「置 0 → 清槽 → 藏窗 →（瞬切则）置 1 → 再算显隐」，
+        // 而我们的驱动层 `advance_inner` 是个循环，会在**同一次 `advance()`** 里
+        // 接着消费后面的指令（典型是紧跟的 `@0(`/`@1(` 文本块或其他 `\` 指令）。
+        //
+        // 放在最前面（连 `FrameCost` 判断之前）的理由：
+        // `\SceneChg` 后面紧跟的若是帧成本指令（`\Face` / `\gCut`），
+        // `advance()` 会返回 `FrameCost` 并**不重开页**，但切场那一步确实已经发生了
+        // —— 此时锁存位必须已经是「清过了」的状态，否则那一帧还画着旧框。
+        self.sync_scene_chg_latch();
         // ★ 帧成本：原版这条 `\` 指令的状态码非 0 ⇒ **本帧不再取指**
         // （`0x421EC4 jne 0x421D4F`，见 `Advance::FrameCost`）。
         //
@@ -4089,18 +4283,23 @@ impl AdvScene {
             // 注：此前曾误以为 `+0xF148` 全文只有 1 处读取、`TELOP_WIN` 无显隐闸门；
             // 后续 `docs/93` §4.2 已确认 `sub_42B0D0 / sub_42B210 / sub_427480` 三处均以
             // `[adv+0xF148]` 为条件闸门（与 `self.ui_visible` 一致），`TELOP_WIN` 仍由版式 `@0(` 决定。
-            let st = self.driver.state();
-            let narration = st.dialogue_kind == "0";
-            let has_lines = !st.lines.is_empty();
+            // ★ 判据是**锁存位** `adv+9677`（`0x427587`），不是 `!st.lines.is_empty()`。
+            // 见 [`Self::text_latched`]。旧实现在这里每帧重算瞬时量，于是
+            // 「切场 → 藏窗」这一步被下一帧的旧 `lines` 顶掉了。
+            //
+            // 判据落在一个**可测的**方法上（[`Self::dialogue_window_visibility`]）：
+            // 这一段需要 GPU 才能跑到，把决策抽出去才钉得住
+            // （否则「换回 `has_lines`」这种变异整批测试是假绿的）。
+            let windows = self.dialogue_window_visibility();
             if self.in_backlog {
                 self.layout.set_visible("BS_WIN", true);
-                for (key, _) in narration_window_visibility(narration, has_lines) {
+                for (key, _) in windows {
                     self.layout.set_visible(key, false);
                 }
                 self.layout.set_visible("PLACE_WIN", false);
             } else {
                 self.layout.set_visible("BS_WIN", false);
-                for (key, visible) in narration_window_visibility(narration, has_lines) {
+                for (key, visible) in windows {
                     self.layout.set_visible(key, visible);
                 }
                 // `PLACE_WIN`（地名框 / 顶部场景名）也在 **ADV UI 总开关**里。
@@ -7102,6 +7301,296 @@ mod narration_window_tests {
                  这等于该窗口的显隐不受版式影响，那这个函数就没有意义"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod scene_order_latch_tests {
+    //! 切场时「谁先谁后」：锁存位 [`AdvScene::text_latched`]（原版 `adv+9677`）。
+    //!
+    //! # 这组测试钉的是哪几条决策
+    //!
+    //! | 测试 | 钉住的决策 | 原版地址 |
+    //! |---|---|---|
+    //! | `instant_transition_keeps_the_narration_box` | 瞬切（`transition == 3`）收尾**强制置位** ⇒ 空框立刻回来，玩家看不到旁白框消失 | `0x42439C` |
+    //! | `scene_change_clears_the_latch_and_hides_the_box` | 切场清字时**清 0** ⇒ 下一条文本块到达前旁白框是藏的 | `0x42537A` |
+    //! | `a_gfade_never_touches_the_latch` | `\gFade` case 6 是 `sub_425370([+0x25CD])`，**透传自身**，不改变锁存位 | `0x4276DD` / `0x4276E6` |
+    //! | `opening_scene_change_does_not_flash_an_empty_talk_win` | 还没出现过文字时**不**因为瞬切摆空框（保 `0110.scn` 那条被玩家认可的分歧） | `0x42439C`（有意偏离） |
+    //!
+    //! # 为什么不测 `sprites()` 的 `set_visible`
+    //!
+    //! `sprites()` 要 GPU。这里的判据是 `narration_window_visibility(narration, latch)`
+    //! —— `sprites()` 里就是拿同一个锁存位调同一个函数（见那里的注释），
+    //! 所以测这个返回值等价于测「这一帧窗口开没开」，且不需要渲染器。
+
+    use super::*;
+
+    /// 建一个最小可跑的 `AdvScene`（同 `initial_advance_tests::make_scene`）。
+    fn make_scene(src: &str) -> AdvScene {
+        let script = scn_parser::parse(src).expect("测试脚本应能解析");
+        let mut driver = adv_driver::AdvDriver::new(script);
+        driver.start_first().expect("测试脚本应能启动");
+        let mut initial_adv = driver.advance().expect("首屏 advance 应成功");
+        while matches!(initial_adv, adv_driver::Advance::FrameCost { .. }) {
+            initial_adv = driver.advance().expect("跳过帧成本后应能继续推进");
+        }
+        let layout = ui_layout::UiLayout {
+            windows: Vec::new(),
+            missing: Vec::new(),
+        };
+        let exit_handle = rt_gfx::App::new("test", (1, 1)).exit_handle();
+        AdvScene::new(
+            layout,
+            GameMode::Story,
+            None,
+            driver,
+            None,
+            None,
+            None,
+            None,
+            None,
+            rat_layer::RatLayer::new(),
+            None,
+            None,
+            exit_handle,
+            initial_adv,
+        )
+    }
+
+    /// 按 `sprites()` 的口径算「这一帧某个对话框窗口开没开」。
+    ///
+    /// ★ 走的是**生产代码那一个判据** [`AdvScene::dialogue_window_visibility`]，
+    /// 不在这里重算 —— 否则「`sprites()` 里的判据被改回瞬时量」这种变异
+    /// 整组测试是假绿的（`docs/01` 规则 10/21）。
+    fn window_shown(scene: &AdvScene, key: &str) -> bool {
+        scene
+            .dialogue_window_visibility()
+            .iter()
+            .find(|(k, _)| *k == key)
+            .unwrap_or_else(|| panic!("{key} 必须在返回值里"))
+            .1
+    }
+
+    /// ★ 瞬切（`transition == 3`）之后旁白框**不消失**。
+    ///
+    /// # 原版时序（`sub_424070`，`0x424390`–`0x4243B4`）
+    ///
+    /// ```text
+    /// 0x42433C  call sub_425370(0)   ← 清字 + 藏窗（9677 = 0）
+    /// 0x42439C  mov  [ebx+0x25cd],1  ← ★ 强制置 1（trans == 3）
+    /// 0x4243B4  call sub_427480(1)   ← 再算一次显隐 ⇒ 空框立刻回来
+    /// ```
+    ///
+    /// 两条指令之间只有 8 条指令、**没有一帧**。所以玩家在瞬切时
+    /// 根本看不到旁白框消失（全库 891/1306 次 `\SceneChg` 是瞬切）。
+    ///
+    /// 这里用 `\Wait(0.3)` 把「下一条文本块」推到 300 ms 之后 ——
+    /// 于是这段窗口就是「只有锁存位、没有新文字」的那一段。
+    /// 若把判据换回 `!st.lines.is_empty()`，这条会**假绿**（旧 `lines` 还在），
+    /// 所以下面同时断言 `text_latched` 本身和 `scene_chg_seq` 真的涨过。
+    #[test]
+    fn instant_transition_keeps_the_narration_box() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@0(\n旁白一\n@@)\n\\SceneChg(3,062,0,0,0,0,0)\n\\Wait(0.3)\n@0(\n旁白二\n@@)\n}/",
+        );
+        // 首屏：旁白块填槽 ⇒ 锁存位置 1（`0x424630`）。
+        assert!(scene.text_latched, "首屏有旁白文字 ⇒ 锁存位必须为真");
+        assert!(window_shown(&scene, "TELOP_WIN"), "首屏旁白框必须在");
+
+        let seq_before = scene.driver.state().scene_chg_seq;
+        scene.advance();
+
+        assert_eq!(
+            scene.driver.state().scene_chg_seq,
+            seq_before + 1,
+            "前提：这一次 advance 必须真的消费了一条 \\SceneChg（否则本测试什么也没测）"
+        );
+        assert_eq!(
+            scene.driver.state().transition,
+            Some(3),
+            "前提：这条 \\SceneChg 必须是瞬切"
+        );
+        assert!(
+            scene.text_latched,
+            "瞬切收尾必须强制置位（`0x42439C`）—— 否则玩家会看到旁白框闪掉"
+        );
+        assert!(
+            window_shown(&scene, "TELOP_WIN"),
+            "瞬切后旁白框必须立刻回来（原版 `0x4243B4` 的 `sub_427480(1)`）"
+        );
+        assert!(
+            !window_shown(&scene, "TALK_WIN"),
+            "版式没变（还是 @0 旁白）⇒ TALK_WIN 必须仍然藏着"
+        );
+    }
+
+    /// ★ 黑场/白场切场（`transition ∈ {1,2}`）清字后旁白框**消失**。
+    ///
+    /// 原版 `0x42433C → 0x425370(0) → 0x42537A` 把 `adv+9677` 清 0，
+    /// 并且 `0x425460` 立刻 `sub_427480(1)` 把所有窗口藏掉。
+    /// 在 1/2 这条路径上**没有任何地方**把 9677 再置回来 ——
+    /// 要等 600 ms 淡出 + 换图 + 600 ms 淡入之后，下一条文本块
+    /// 才在 `0x424630` 置 1。
+    ///
+    /// 所以「切场 → 旁白框还在」是明确的 bug（玩家看到的就是这个）。
+    #[test]
+    fn scene_change_clears_the_latch_and_hides_the_box() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@0(\n旁白一\n@@)\n\\SceneChg(1,699,0,0,0,0,0)\n\\Wait(0.3)\n@0(\n旁白二\n@@)\n}/",
+        );
+        assert!(scene.text_latched, "前提：首屏锁存位为真");
+
+        let seq_before = scene.driver.state().scene_chg_seq;
+        scene.advance();
+
+        assert_eq!(
+            scene.driver.state().scene_chg_seq,
+            seq_before + 1,
+            "前提：这一次 advance 必须真的消费了一条 \\SceneChg"
+        );
+        assert_eq!(scene.driver.state().transition, Some(1));
+        assert!(
+            !scene.text_latched,
+            "黑场切场必须把锁存位清 0（`0x42537A`）—— 1/2 这条路径上没人把它置回来"
+        );
+        for key in ["TELOP_WIN", "TALK_WIN", "FACE_WIN"] {
+            assert!(
+                !window_shown(&scene, key),
+                "{key} 在切场清字后必须藏起来（`0x425460` 的 `sub_427480(1)`）"
+            );
+        }
+    }
+
+    /// `\gFade` **不许**动锁存位（原版 case 6 传的是「自身」）。
+    ///
+    /// # 机器码（`[ASM-VERIFIED]`）
+    ///
+    /// ```asm
+    /// 004276DD  mov  dl, byte ptr [ebp + 0x25cd]   ; ★ 取当前锁存值
+    /// 004276E3  mov  ecx, ebp
+    /// 004276E5  push edx
+    /// 004276E6  call 0x425370                     ; ★ sub_425370(当前值)
+    /// ```
+    ///
+    /// `sub_425370` 会把实参写回 `adv+0x25CD`（`0x42537A`）—— 传「自身」
+    /// 等于**不改**。它改的只是 17/3 个文字槽 + 窗口显隐的重算。
+    ///
+    /// 这条测试的价值：防止将来有人把 `\gFade` 也当成「切场」顺手清锁存位
+    /// （那会让每一次淡出都把对话框弄没）。
+    #[test]
+    fn a_gfade_never_touches_the_latch() {
+        let mut scene =
+            make_scene("IDS0001:{\n@1(\n台词一\n@@)\n\\gFade(0,0,0.5)\n@1(\n台词二\n@@)\n}/");
+        assert!(scene.text_latched, "前提：首屏有台词 ⇒ 锁存位为真");
+
+        scene.advance();
+
+        assert!(
+            scene.transition_pending && scene.transition_left == 500.0,
+            "前提：这一次 advance 必须真的消费了一条 \\gFade(0,0,0.5)（否则本测试什么也没测）"
+        );
+        assert!(
+            scene.text_latched,
+            "\\gFade 的 case 6 是 `sub_425370([+0x25CD])` —— 透传自身，锁存位必须原封不动"
+        );
+        assert!(
+            window_shown(&scene, "TALK_WIN"),
+            "淡出期间普通对话框必须还在（原版只清槽、不动锁存位）"
+        );
+    }
+
+    /// ★ 开局：**瞬切 + 还没出现过文字 ⇒ 不摆空框**（有意偏离原版）。
+    ///
+    /// # 这不是猜测，是新游戏剧本的原文
+    ///
+    /// `0110.scn`（`gadat001.pak`，hash `34671A01`，解出 21929 B）开头：
+    ///
+    /// ```text
+    /// \gfade(0,0,0.5)              ← 500 ms 淡出（阻塞脚本）
+    /// \movie(2)
+    /// \movie(1)
+    /// \gCut(2)
+    /// \SceneChg(3,062,0,0,0,0,0)  ← ★ 瞬切，此时一个字都还没有
+    /// \gfade(1,0,5.0)              ← ★ 5000 ms 淡入，脚本被卡住 5 秒
+    /// \Speaker(094)
+    /// \Face(000,0,0,0)
+    /// \Voice(GA101001,3)
+    /// @0( …旁白… )
+    /// ```
+    ///
+    /// 原版 `0x42439C` 在 `transition == 3` 时**无条件**置 1 ⇒ 那 5 秒里
+    /// 会挂一个**空 `TALK_WIN`**（`adv+2598 == 0` ⇒ `9676 == 0` ⇒ 选 `+9716` 组），
+    /// 然后旁白块到达又换成 `TELOP_WIN`。那正是玩家当初报的
+    /// 「先显示这个普通对话框，然后里面又没有文字，然后再显示旁白对话」。
+    ///
+    /// 维护者据此做了一条**表现层改善**并已获玩家认可，这里把它钉成回归防线：
+    /// 只要 [`AdvScene::text_seen`] 还是 `false`，瞬切就**不**置位。
+    #[test]
+    fn opening_scene_change_does_not_flash_an_empty_talk_win() {
+        // 逐字取自 `0110.scn` 的开头（只删掉了 OP 之后那两条 `\movie`）。
+        let mut scene = make_scene(
+            "IDS0001:{\n\\gfade(0,0,0.5)\n\\gCut(2)\n\\SceneChg(3,062,0,0,0,0,0)\n\\gfade(1,0,5.0)\n\\Speaker(094)\n\\Face(000,0,0,0)\n@0(\n旁白\n@@)\n}/",
+        );
+        // 500 ms 淡出把首屏吃掉了：此时一个字都没有。
+        assert!(
+            scene.driver.state().lines.is_empty(),
+            "前提：首屏只有 \\gfade，没有文字"
+        );
+        assert!(!scene.text_seen, "前提：还没有任何文字填过槽");
+
+        // 淡出结束 → 继续取指（先 `\gCut(2)` 吃掉一帧，再 `\SceneChg(3,…)`，
+        // 然后撞上 5000 ms 的 `\gfade(1,…)`）。
+        //
+        // 用 20 ms 的小步进而不是一次 0.55 s：`\gCut` 是帧成本指令
+        // （`Advance::FrameCost`），一次 `tick` 只推进一步取指。
+        for _ in 0..60 {
+            if scene.driver.state().scene_chg_seq == 1 {
+                break;
+            }
+            scene.tick(0.02);
+        }
+
+        assert_eq!(
+            scene.driver.state().scene_chg_seq,
+            1,
+            "前提：\\SceneChg 必须已经被消费（否则本测试什么也没测）"
+        );
+        assert_eq!(
+            scene.driver.state().transition,
+            Some(3),
+            "前提：这条 \\SceneChg 确实是瞬切"
+        );
+        assert!(
+            scene.transition_pending,
+            "前提：\\gfade(1,0,5.0) 必须把脚本卡住（否则玩家看不到那 5 秒）"
+        );
+        assert!(
+            !scene.text_latched,
+            "还没出现过文字 ⇒ 瞬切也不许置位（这是登记在案的、有意偏离原版的一条）"
+        );
+        for key in ["TELOP_WIN", "TALK_WIN", "FACE_WIN"] {
+            assert!(
+                !window_shown(&scene, key),
+                "{key} 不许在开局 5 秒淡入里露出来 —— 那就是「空 TALK_WIN」那个老 bug"
+            );
+        }
+
+        // 5 秒淡入走完 → `\Speaker` / `\Face` / `\Voice`（帧成本）→ 旁白块到达
+        // ⇒ 框和字同帧出现。同样用小步进：帧成本指令一次只让一帧取指。
+        for _ in 0..800 {
+            if scene.text_seen {
+                break;
+            }
+            scene.tick(0.02);
+        }
+        assert!(
+            scene.text_seen && scene.text_latched,
+            "旁白块填槽后锁存位必须置 1（`0x424630`）"
+        );
+        assert!(
+            window_shown(&scene, "TELOP_WIN"),
+            "旁白块到达后旁白框必须出现"
+        );
     }
 }
 
