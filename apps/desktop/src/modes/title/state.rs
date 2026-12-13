@@ -164,6 +164,21 @@ pub(super) struct SceneState {
     exit_requested: bool,
     /// `sub_41ACE0`: 正在播 `SetEffect(2)` 退场动画，播完后置 `exit_requested`。
     pending_exit: bool,
+    /// 「新游戏」的淡出已在进行中。
+    ///
+    /// # 为什么需要这个字段（玩家报的 bug）
+    ///
+    /// 玩家：「点新游戏会突然变黑；点读档/设置/鉴赏都是逐渐变黑的」。
+    ///
+    /// 原因是**只有新游戏绕过了淡出**：
+    ///
+    /// * 退出 —— `request_exit_with_fade()`：先 `pending_exit = true`，
+    ///   把标题 `.rat` 播到 `fade_out_target`（那是**全黑帧**，见 `mod.rs` 顶部注释）
+    /// * 读档/设置/鉴赏 —— `PendingJump`：同样先播到 `fade_out_target`（本函数下方）
+    /// * **新游戏 —— 只置了个 `new_game_requested`，当场结束，一帧淡出都没有**
+    ///
+    /// 这里把它并进同一条淡出通道：先播黑，播完再置 `new_game_requested`。
+    pending_new_game: bool,
 
     /// 玩家按了「新游戏」按钮没有。
     ///
@@ -628,6 +643,7 @@ impl SceneState {
             history: Vec::new(),
             exit_requested: false,
             pending_exit: false,
+            pending_new_game: false,
             new_game_requested: false,
             pending_dialog: None,
             config: None,
@@ -2407,8 +2423,10 @@ impl SceneState {
                 );
             }
             ConfirmAction::NewGame => {
-                println!("             → 新游戏（关闭标题画面，进入 ADV 第一句 0000.scn）");
-                self.new_game_requested = true;
+                println!(
+                    "             → 新游戏（先播标题淡出，播到黑帧再进 ADV 第一句 0000.scn）"
+                );
+                self.request_new_game_with_fade();
             }
             ConfirmAction::SameScene => {
                 println!("             （已经是这张场景，不重复加载）");
@@ -3175,8 +3193,44 @@ impl SceneState {
         self.pending_exit
     }
 
+    /// 该不该先播「标题收场淡出」到黑帧，再执行动作。
+    ///
+    /// 三个入口共用同一个判据：退出（[`Self::request_exit_with_fade`]）、
+    /// 新游戏（[`Self::request_new_game_with_fade`]）、换场（`PendingJump`）。
+    ///
+    /// `fade_out_target` 是 `.rat` 头里的 `fade_out` 对应的 tick，标题那张
+    /// **就是全黑帧**（`mod.rs` 顶部注释）；`rest_tick` 是「正常静止画面」的 tick。
+    /// 只有 `fade_out_target` 在 `rest_tick` 之后才有得播。
+    fn should_fade_to_black(&self) -> bool {
+        self.play_anims && self.fade_out_target > self.rest_tick
+    }
+
+    /// 「新游戏」也要先播淡出再走 —— 与 [`Self::request_exit_with_fade`] 同一条通道。
+    ///
+    /// 玩家报告：「点新游戏会突然变黑；读档/设置/鉴赏都是逐渐变黑的」。
+    /// 那三个按钮走 `PendingJump`（会先播到 `fade_out_target` 黑帧），
+    /// 退出走 `request_exit_with_fade`（同样先播黑），
+    /// **只有新游戏当场结束**——所以只有它看起来是「突然变黑」。
+    fn request_new_game_with_fade(&mut self) {
+        if self.should_fade_to_black() {
+            self.pending_exit = true;
+            self.pending_new_game = true;
+            if !self.fading_out {
+                self.fading_out = true;
+                self.playing = true;
+                self.tick = self.tick.max(self.rest_tick);
+                let ms_per_frame = self.scene.rat.millis_per_frame().unwrap_or(16).max(1);
+                self.elapsed_secs = (self.tick as f32) * (ms_per_frame as f32) / 1000.0;
+            }
+        } else {
+            // 数据里没有可播的淡出帧：直接生效（与原来行为一致，不会卡死）
+            self.exit_requested = true;
+            self.new_game_requested = true;
+        }
+    }
+
     fn request_exit_with_fade(&mut self) {
-        if self.play_anims && self.fade_out_target > self.rest_tick {
+        if self.should_fade_to_black() {
             self.pending_exit = true;
             if !self.fading_out {
                 self.fading_out = true;
@@ -3254,10 +3308,15 @@ impl SceneState {
                 return PendingResult::Nothing;
             }
             self.pending_exit = false;
+            let was_new_game = std::mem::take(&mut self.pending_new_game);
             self.pending = None;
             self.flush_pending_config_save();
             self.flush_pending_config_revert();
             self.exit_requested = true;
+            if was_new_game {
+                // 淡出播完了，这才是「新游戏」真正生效的时刻。
+                self.new_game_requested = true;
+            }
             let mut ids = Vec::new();
             self.collect_all_texture_ids(&mut ids);
             for id in ids {
