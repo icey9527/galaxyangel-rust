@@ -3,7 +3,7 @@
 //! 几何与顺序的测试留在各自模块里（`plan.rs` / `table.rs` / `text.rs`），
 //! 这里只覆盖「不依赖 RAT 解析」的那部分。
 
-use crate::{Rect, ScenePlan, SceneQuad, SCREEN_HEIGHT, SCREEN_WIDTH};
+use crate::{Rect, ScenePlan, SceneQuad, SolidFill, SCREEN_HEIGHT, SCREEN_WIDTH};
 
 #[test]
 fn screen_constants_are_the_game_resolution() {
@@ -64,6 +64,7 @@ fn scene_quad_area_multiplies_in_u64() {
         dest: Rect::new(0, 0, 640, 480),
         alpha: 255,
         tint: 0,
+        solid: None,
         visible: true,
         source_object: 0,
     };
@@ -83,6 +84,7 @@ fn visible_quads_filters_but_keeps_order() {
         dest: Rect::new(obj as i32, 0, 10, 10),
         alpha: if visible { 255 } else { 0 },
         tint: 0,
+        solid: None,
         visible,
         source_object: obj,
     };
@@ -100,4 +102,45 @@ fn empty_plan_has_nothing() {
     assert!(p.textures.is_empty());
     assert_eq!(p.visible_quads().count(), 0);
     assert_eq!(p.references_to("x"), 0);
+}
+
+/// `argb()` 必须是「`alpha` 与 `tint` 拼回去」—— 它是实色四边形提交给渲染层的颜色。
+///
+/// 这条同时钉住「同一个量只存一处」：若哪天有人往 `SceneQuad` 再加一个
+/// `color` 字段，这里会强迫他说清楚两者谁说了算。
+#[test]
+fn argb_joins_alpha_and_tint_without_a_second_source_of_truth() {
+    let q = SceneQuad {
+        texture: 0,
+        dest: Rect::new(0, 0, 640, 480),
+        alpha: 0x7F,
+        tint: 0x00AB_CDEF,
+        solid: Some(SolidFill { additive: false }),
+        visible: true,
+        source_object: 0,
+    };
+    assert_eq!(q.argb(), 0x7FAB_CDEF);
+
+    // tint 里若混进了 alpha 位也不该被双算（本层恒只存低 24 位，这里是防御性断言）
+    let dirty = SceneQuad {
+        tint: 0xFFAB_CDEF,
+        ..q
+    };
+    assert_eq!(dirty.argb(), 0x7FAB_CDEF);
+}
+
+/// 贴图四边形的 `solid` 恒为 `None` —— 「实色」是特例，不是默认。
+#[test]
+fn solid_fill_defaults_to_none() {
+    assert!(!SolidFill::default().additive);
+    let q = SceneQuad {
+        texture: 0,
+        dest: Rect::zero(),
+        alpha: 255,
+        tint: 0,
+        solid: None,
+        visible: false,
+        source_object: 0,
+    };
+    assert!(q.solid.is_none());
 }

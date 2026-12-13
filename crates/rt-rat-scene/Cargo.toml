@@ -4,12 +4,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "RAT 场景合成层：把 .rat 描述表 + 贴图尺寸变成一帧的四边形绘制计划（纯计算，零外部依赖）"
+description = "RAT 场景合成层：把 .rat 描述表 + 贴图尺寸 + .prm 几何变成一帧的四边形绘制计划（纯计算，只依赖 fmt-rat / fmt-prm）"
 
 [dependencies]
-# 唯一的生产依赖：本层只是给 fmt-rat 的「对象表 + 轨道」加上渲染语义，
-# 不解析任何字节、不碰容器、不碰像素。
+# 生产依赖只有两个**格式** crate：本层只是给 fmt-rat 的「对象表 + 轨道」加上渲染语义，
+# 不解析任何字节、不碰容器、不碰像素（`.prm` 的字节由 fmt-prm 解析，本层只读结果）。
 fmt-rat.workspace = true
+# `.prm`（无贴图实色图元）的字段语义在 fmt-prm 里：本层只读它的
+# `state & 0x2`（加法混合）与顶点包围盒，不自己解析字节（那是格式层的事）。
+fmt-prm.workspace = true
 
 [dev-dependencies]
 # 仅测试用：真实数据回归要从容器里取 RAT 与贴图载荷（tests/real_data.rs）。

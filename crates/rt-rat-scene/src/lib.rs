@@ -44,6 +44,7 @@
 //! | 场景结束时刻 | **[A]** 用 [`fmt_rat::Rat::end_tick`] | `fade_out == 0` 时兜底 `frame - 1` |
 //! | `center_x/y` 的用途 | **[A]** 本层**不用**它 | 它是**旋转中心**（纹理局部坐标）；忽略旋转后它不参与几何。**绝不**把它当 `w/2` 用 |
 //! | 颜色（RGB） | **[A]** 本层不传 | `diffuse` 的 RGB 实测 38393 对相邻帧里**从未变化**，且 `rt-gfx::Vertex` 没有颜色属性；`SceneQuad` 只带 alpha，见 [`SceneQuad::tint`] |
+//! | `.prm`（无贴图实色图元） | **[A]** 已处理 | `state & 0x2` 决定加法混合、顶点包围盒决定矩形；**几何与混合位来自 `fmt-prm`**，本层不猜。见 [`PrmTable`] / [`SceneQuad::solid`] |
 //!
 //! # 坐标约定
 //!
@@ -55,6 +56,10 @@
 //!              size: Some((q.dest.w as f32, q.dest.h as f32)),
 //!              uv: [0.0, 0.0, 1.0, 1.0] }
 //! ```
+//!
+//! 唯一的例外是 [`SceneQuad::solid`] 为 `Some` 的**实色四边形**（`.prm`）：
+//! 那时没有可采样的贴图，渲染层应当用 [`SceneQuad::argb`] 直接填充 `dest`，
+//! 并按 [`SolidFill::additive`] 选加法混合。语义与理由见 [`plan_frame_with_prm`]。
 //!
 //! # 快速上手
 //!
@@ -104,7 +109,10 @@ pub use buttons::{
     VisualAvailability, NOTIFY_CLICK_SOUND_1, NOTIFY_CLICK_SOUND_2, NOTIFY_HOVER_SOUND,
     NOTIFY_MASK,
 };
-pub use plan::{plan_frame, plan_frame_dual, plan_quads, plan_quads_dual, scaled_side};
+pub use plan::{
+    plan_frame, plan_frame_dual, plan_frame_dual_with_prm, plan_frame_with_prm, plan_quads,
+    plan_quads_dual, plan_quads_dual_with_prm, plan_quads_with_prm, scaled_side, PrmQuad, PrmTable,
+};
 pub use table::TextureTable;
 pub use text::{collect_textures, pixel_source};
 
@@ -218,6 +226,20 @@ pub struct SceneQuad {
     ///
     /// 恒为 `0x00FFFFFF` 时表示「不染色」，这是绝大多数情况。
     pub tint: u32,
+    /// **实色填充**参数：`Some` 表示这个四边形不采样任何贴图，而是用
+    /// [`SceneQuad::argb`] 的颜色直接填满 `dest`。
+    ///
+    /// 目前唯一的来源是 `.prm`（原版 `CPRMObj`：一组顶点 + 每个 tick 由 `.rat`
+    /// 关键帧灌进来的顶点色）。**其余所有对象都是 `None`** —— 它们按贴图画。
+    ///
+    /// 为什么用一个显式字段而不是「`texture` 指到一张 1×1 白图」：
+    /// 后者要靠调用方自觉去上传/复用那张白图，而且「这张图是白的」这件事
+    /// 一旦在某个界面配错，画面会**静默**变色；显式字段错了则是编译/测试期就露。
+    ///
+    /// 注意 `texture` 字段在实色四边形上**仍然指向该 `.prm` 的名字槽位**
+    /// （[`ScenePlan::textures`] 里那条），这样 `references_to` / 诊断信息不会因为
+    /// 「它不是贴图」而断链；渲染层看到 `solid.is_some()` 就该忽略它。
+    pub solid: Option<SolidFill>,
     /// 这一帧到底该不该画。
     ///
     /// `alpha == 0` 或面积为 0 时为 `false`。**仍然保留在 `quads` 里**：
@@ -238,6 +260,31 @@ impl SceneQuad {
     pub const fn area(&self) -> u64 {
         self.dest.w as u64 * self.dest.h as u64
     }
+
+    /// 这个四边形要填充的颜色 `AARRGGBB`。
+    ///
+    /// 恒等于「`alpha << 24 | tint`」——因为 A 与 RGB 在本结构里**分开存**
+    /// （见 [`SceneQuad::tint`] 的说明），这里只是把两半拼回去给渲染层/测试用，
+    /// 不新增第二个真相。
+    ///
+    /// 对贴图四边形它没有「直接填充」的用途（那时要采样贴图），
+    /// 但对 `.prm` 实色四边形它**就是**要提交的顶点色。
+    pub const fn argb(&self) -> u32 {
+        (self.alpha as u32) << 24 | (self.tint & 0x00FF_FFFF)
+    }
+}
+
+/// 实色填充（无贴图）的参数。
+///
+/// 颜色本身不在这里：RGB 在 [`SceneQuad::tint`]、A 在 [`SceneQuad::alpha`]，
+/// 用 [`SceneQuad::argb`] 拼回来 —— 「同一个量只存一处」是本 crate 的既有约定
+/// （见 [`SceneQuad::tint`] 的文档）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SolidFill {
+    /// 是否加法混合（`DESTBLEND = D3DBLEND_ONE`），来自 `.prm` 头 `state & 0x2`。
+    ///
+    /// 非加法时是标准的 `INVSRCALPHA`（`flags & 2 == 0`）。
+    pub additive: bool,
 }
 
 /// 一个 `.rat` 场景在某一时刻的完整绘制计划。

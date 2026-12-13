@@ -23,6 +23,7 @@ fmt-hub = { path = "crates/fmt-hub" }
 fmt-tbl = { path = "crates/fmt-tbl" }
 fmt-image = { path = "crates/fmt-image" }
 fmt-tan = { path = "crates/fmt-tan" }
+fmt-prm = { path = "crates/fmt-prm" }
 fmt-audio = { path = "crates/fmt-audio" }
 fmt-rat = { path = "crates/fmt-rat" }
 rt-rat-scene = { path = "crates/rt-rat-scene" }

@@ -464,6 +464,8 @@ pub struct Renderer {
     textures: Vec<Option<GpuTexture>>,
     /// 已释放可复用的 `textures` 下标池，防止长会话或频繁切屏时槽位无限增长。
     free_slots: Vec<u32>,
+    /// 纯色四边形共用的 1×1 白贴图句柄（延迟创建，见 [`Self::solid_texture`]）。
+    white_texture: Option<TextureId>,
 
     /// `begin_frame` 里拿到的帧资源，`end_frame` 消费掉
     frame: Option<FrameTarget>,
@@ -717,6 +719,7 @@ impl Renderer {
             batches: Vec::new(),
             textures: Vec::new(),
             free_slots: Vec::new(),
+            white_texture: None,
             frame: None,
             capture_pending: false,
             last_capture: None,
@@ -807,6 +810,12 @@ impl Renderer {
 
     /// 释放一张已上传的贴图并回收槽位（幂等：无效或已释放的句柄安全忽略）。
     pub fn free_texture(&mut self, id: TextureId) {
+        // 纯色四边形共用的 1×1 白图是渲染器自己持有的，**不回收**：
+        // 它被误释放之后 [`Self::draw_solid`] 会静默什么都不画（贴图槽位查不到就跳过），
+        // 那种失败没有报错、只有「某个黑遮罩凭空消失」。宁可漏释放 1 个像素。
+        if Some(id) == self.white_texture {
+            return;
+        }
         let idx = id.0 as usize;
         if let Some(slot) = self.textures.get_mut(idx) {
             if slot.take().is_some() {
@@ -975,6 +984,53 @@ impl Renderer {
     /// 贴图自身的 alpha 仍然保留。未来的选中态高亮、整体淡出都走这里。
     pub fn draw_uv_tinted(&mut self, id: TextureId, dest: Rect, uv: [f32; 4], tint: [f32; 4]) {
         self.draw_uv_tinted_blend(id, dest, uv, tint, BlendMode::Alpha);
+    }
+
+    /// 取「纯色四边形共用的 1×1 白贴图」句柄，**第一次调用时**才创建。
+    ///
+    /// # 为什么用 1×1 白图，而不是新加一条管线
+    ///
+    /// 原版 `.prm` 画出来是纯色，原因正是「它没有纹理名 → 材质 stage 采到空闲纹理
+    /// （D3D 语义 = 纯白）→ `MODULATE(白, 顶点色) = 顶点色`」。
+    /// 用同一套「白图 × 顶点色」在 GPU 上复现它，**不需要**新管线、新 bind group
+    /// 或新 shader：已有的 tint 通道（顶点色，[`Vertex::color`]）一直在干这件事。
+    ///
+    /// 与 [`Self::upload`] 造出来的贴图一样，它占一个真实槽位；调用方**不要**去
+    /// 释放它（也没有办法拿到它的所有权），换场时它会一直留着 —— 1×1 的代价可以忽略。
+    pub fn solid_texture(&mut self) -> TextureId {
+        if let Some(id) = self.white_texture {
+            return id;
+        }
+        let surf = fmt_image::Surface {
+            width: 1,
+            height: 1,
+            pixels: vec![255, 255, 255, 255],
+        };
+        let id = self.upload(&surf);
+        self.white_texture = Some(id);
+        id
+    }
+
+    /// 画一个**无贴图**的实色四边形（`.prm` 的等价物）。
+    ///
+    /// * `dest` —— 目标矩形（游戏坐标，由 `rt-rat-scene` 的 `SceneQuad::dest` 直接搬来）
+    /// * `rgba` —— 各项 `0..=255` 的颜色。**这里接受的已经是最终 alpha**；
+    ///   「颜色 A × `SpriteDraw::alpha`」的相乘发生在 `window.rs` 的绘制循环里。
+    /// * `blend` —— [`BlendMode::Alpha`]（`INVSRCALPHA`）或 [`BlendMode::Additive`]
+    ///   （`DESTBLEND = ONE`，`.prm` 的 `state & 0x2`）。
+    ///
+    /// 顶点色是「纯白贴图 × rgba」，与贴图路线的 tint 走同一条通道，
+    /// 所以**顺序与批次合并规则完全不变**：连续两个同色/不同色的纯色四边形
+    /// 会共用同一个批次（它们用的是同一张白贴图）。
+    pub fn draw_solid(&mut self, dest: Rect, rgba: [u8; 4], blend: BlendMode) {
+        let id = self.solid_texture();
+        let tint = [
+            f32::from(rgba[0]) / 255.0,
+            f32::from(rgba[1]) / 255.0,
+            f32::from(rgba[2]) / 255.0,
+            alpha_to_factor(rgba[3]),
+        ];
+        self.draw_uv_tinted_blend(id, dest, [0.0, 0.0, 1.0, 1.0], tint, blend);
     }
 
     fn draw_uv_tinted_blend(

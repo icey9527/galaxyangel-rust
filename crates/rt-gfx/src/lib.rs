@@ -13,6 +13,11 @@
 //!   [`fmt_image::Header`] 读出来再传进来）；
 //! * 不做 UI 布局（那是 `docs/10` / `docs/11` 的规则）。
 //!
+//! 唯一的例外是**无贴图纯色四边形**（原版 `.prm` 的 `CPRMObj`）：
+//! 它没有纹理，只有顶点与颜色。这类图元走 [`Renderer::draw_solid`] /
+//! [`SpriteDraw::solid`] —— 实现方式是「1×1 白贴图 × 顶点色」，
+//! 与贴图路线共用同一条管线、同一条 tint 通道，**没有第二条渲染路径**。
+//!
 //! # 坐标
 //!
 //! 全部用**逻辑坐标**（游戏坐标），原点左上、Y 向下 —— 与原版 D3D8 的 2D 习惯一致。
@@ -93,7 +98,9 @@ pub mod window;
 pub use clock::{AutoPageSpeed, AutoPageTimer, Deadline};
 pub use input::{to_game_coords, InputEvent, Viewport};
 pub use repeat::{KeyRepeat, RepeatKey, REPEAT_DELAY_MS, REPEAT_INTERVAL_MS};
-pub use renderer::{CapturedFrame, RenderError, Renderer, TextureId, Vertex, ViewTransform};
+pub use renderer::{
+    BlendMode, CapturedFrame, Rect, RenderError, Renderer, TextureId, Vertex, ViewTransform,
+};
 pub use window::{App, FrameFn, InputFn, SetupFn, SpriteDraw};
 
 /// 原版画面的**默认**逻辑分辨率（`docs/11` §6 的矩形都对得上 640×480）。

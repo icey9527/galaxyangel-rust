@@ -143,6 +143,22 @@ pub struct SpriteDraw {
     pub alpha: u8,
     /// 是否使用加法混合（`BlendMode::Additive`，对应 `Iks2DGrp.c:11829` `flags & 2 != 0`）。
     pub additive: bool,
+    /// **无贴图纯色填充**：`Some([R, G, B, A])` 时忽略 [`SpriteDraw::texture`] 与
+    /// [`SpriteDraw::uv`]，用这个颜色填满 `(x, y, size)`。
+    ///
+    /// # 它对应什么
+    ///
+    /// `.prm`（原版 `CPRMObj`）：一组顶点 + 每个 tick 由 `.rat` 灌进来的顶点色，
+    /// **没有纹理名**。D3D 侧的材质 stage 是 `COLORARG1 = TEXTURE`，采到的是
+    /// 空闲纹理（语义上等于纯白），所以 `MODULATE(TEXTURE, DIFFUSE) == DIFFUSE` ——
+    /// 纯色就是这么来的（`_tmp/rev-prm-overlay/SPEC-prm.md` §4）。
+    ///
+    /// # 不透明度
+    ///
+    /// 最终 A = `颜色.A * alpha / 255`。两者都给 alpha 时**相乘**而不是二选一：
+    /// 调用方要么只给颜色里的 A（`alpha` 保持 255），要么只给 `alpha`
+    /// （颜色 A 给 255），要么两者都给 —— 三种都自洽，没有「哪一处被静默忽略」。
+    pub solid: Option<[u8; 4]>,
 }
 
 impl SpriteDraw {
@@ -156,6 +172,7 @@ impl SpriteDraw {
             uv: [0.0, 0.0, 1.0, 1.0],
             alpha: u8::MAX,
             additive: false,
+            solid: None,
         }
     }
 
@@ -188,6 +205,29 @@ impl SpriteDraw {
             uv: [u0, v0, u1, v1],
             alpha: u8::MAX,
             additive: false,
+            solid: None,
+        }
+    }
+
+    /// 构造一个**无贴图**的纯色四边形（`.prm` 的等价物）。
+    ///
+    /// `size` 必须显式给：没有贴图就没人能回答「原尺寸是多少」。
+    /// `rgba[3]` 可以直接放关键帧的 alpha（此时不要再 `.with_alpha()` 一遍，
+    /// 否则会相乘 —— 这是刻意的语义，见 [`SpriteDraw::solid`] 字段的说明）。
+    ///
+    /// 加法混合用 `.with_additive(true)` 挂上去（`.prm` 的 `state & 0x2`）。
+    pub fn solid(x: f32, y: f32, size: (f32, f32), rgba: [u8; 4]) -> Self {
+        Self {
+            // 纯色四边形不采样贴图；这个句柄只是一个不可能被用在真实纹理上的哨兵。
+            // `Renderer::free_texture` 对越界句柄是幂等的，误传也不会污染槽位池。
+            texture: TextureId(u32::MAX),
+            x,
+            y,
+            size: Some(size),
+            uv: [0.0, 0.0, 1.0, 1.0],
+            alpha: u8::MAX,
+            additive: false,
+            solid: Some(rgba),
         }
     }
 
@@ -206,6 +246,18 @@ impl SpriteDraw {
         self.additive = additive;
         self
     }
+}
+
+/// 纯色四边形的最终不透明度：`颜色.A * alpha / 255`。
+///
+/// 两处 alpha 同时存在时**相乘**而不是二选一：它们语义不同 ——
+/// [`SpriteDraw::alpha`] 是「整体再淡一点」（`.rat` 关键帧的 A），
+/// 颜色里的 A 是「这个纯色本身多不透明」。
+///
+/// `255`（默认值）恒等于「不参与运算」（`a * 255 / 255 == a`），
+/// 所以只用其中一处也正确 —— 这条性质由 `combine_alpha_is_identity_for_255` 钉住。
+fn combine_alpha(color_a: u8, alpha: u8) -> u8 {
+    (u16::from(color_a) * u16::from(alpha) / 255) as u8
 }
 
 /// 渲染器就绪后的回调：上传贴图、返回要画什么。
@@ -1484,11 +1536,30 @@ impl ApplicationHandler for App {
                 for sprite in &self.sprites {
                     let (gw, gh) = match sprite.size {
                         Some(sz) => sz,
-                        None => match renderer.texture_size(sprite.texture) {
-                            Some((tw, th)) => (tw as f32, th as f32),
-                            None => continue,
+                        None => match sprite.solid {
+                            // 纯色四边形没有「贴图自身尺寸」可问：`size` 必须显式给
+                            Some(_) => continue,
+                            None => match renderer.texture_size(sprite.texture) {
+                                Some((tw, th)) => (tw as f32, th as f32),
+                                None => continue,
+                            },
                         },
                     };
+                    let blend = if sprite.additive {
+                        crate::renderer::BlendMode::Additive
+                    } else {
+                        crate::renderer::BlendMode::Alpha
+                    };
+                    // 无贴图纯色四边形（`.prm`）：颜色 A 与 `alpha` 相乘后交给渲染器，
+                    // 渲染器用一张 1×1 白贴图 × 顶点色画出纯色（不需要新管线）。
+                    if let Some([r, g, b, a]) = sprite.solid {
+                        renderer.draw_solid(
+                            crate::renderer::Rect::new(sprite.x, sprite.y, gw, gh),
+                            [r, g, b, combine_alpha(a, sprite.alpha)],
+                            blend,
+                        );
+                        continue;
+                    }
                     // 用 `draw_uv_alpha` 而不是 `draw`，这样 `SpriteDraw::clipped`
                     // 设置的 UV 子区域才会生效（全图时 uv 就是 0..1，等价），
                     // 且 `SpriteDraw::with_alpha` 设的透明度才会落到顶点上
@@ -1498,11 +1569,7 @@ impl ApplicationHandler for App {
                         crate::renderer::Rect::new(sprite.x, sprite.y, gw, gh),
                         sprite.uv,
                         sprite.alpha,
-                        if sprite.additive {
-                            crate::renderer::BlendMode::Additive
-                        } else {
-                            crate::renderer::BlendMode::Alpha
-                        },
+                        blend,
                     );
                 }
                 renderer.end_frame();
@@ -2497,5 +2564,57 @@ mod tests {
         assert!(c.queue((150.0, 220.0)));
         c.clear_pending();
         assert_eq!(c.take(), None);
+    }
+
+    // ------------------------------------------------ 无贴图纯色四边形（.prm）
+
+    /// `255` 必须精确等于「不参与运算」—— 这条决定了两处 alpha 能否安全共存。
+    ///
+    /// 若将来有人把它改成「四舍五入」或「相加钳位」，只给其中一处 alpha 的
+    /// 调用点就会整体变亮/变暗，而画面错了不会报错。
+    #[test]
+    fn combine_alpha_is_identity_for_255() {
+        for a in [0u8, 1, 63, 127, 128, 200, 254, 255] {
+            assert_eq!(combine_alpha(a, 255), a, "alpha=255 时颜色 A 原样通过");
+            assert_eq!(combine_alpha(255, a), a, "颜色 A=255 时 alpha 原样通过");
+        }
+        // 两端：任一处为 0 就是全透明；两处都满就是全不透明
+        assert_eq!(combine_alpha(0, 255), 0);
+        assert_eq!(combine_alpha(255, 0), 0);
+        assert_eq!(combine_alpha(255, 255), 255);
+        // 两处都给一半 → 四分之一（乘性语义，不是「取较小值」）
+        assert_eq!(combine_alpha(128, 128), 64);
+    }
+
+    /// `SpriteDraw::solid` 必须把「颜色 + 显式尺寸」一次给全，且默认不加法混合。
+    #[test]
+    fn solid_sprite_carries_color_and_explicit_size() {
+        let s = SpriteDraw::solid(0.0, 0.0, (640.0, 480.0), [0, 0, 0, 0x7F]);
+        assert_eq!(s.solid, Some([0, 0, 0, 0x7F]), "颜色原样保留（AARRGGBB 的 A 在这里）");
+        assert_eq!(s.size, Some((640.0, 480.0)), "没有贴图就必须显式给尺寸");
+        assert_eq!((s.x, s.y), (0.0, 0.0));
+        assert_eq!(
+            s.alpha,
+            u8::MAX,
+            "默认 alpha 满：颜色里的 A 才是这一帧真正的透明度"
+        );
+        assert!(!s.additive, "默认非加法（.prm 的 state & 0x2 == 0）");
+        // 哨兵句柄不能撞上任何真实贴图槽：u32::MAX 永远越界，free_texture 对它幂等
+        assert_eq!(s.texture, TextureId(u32::MAX));
+
+        // 加法混合（.prm 的 state & 0x2）用 builder 挂
+        let add = s.with_additive(true);
+        assert!(add.additive);
+        assert_eq!(add.solid, s.solid, "加法混合不改变颜色本身");
+    }
+
+    /// 有贴图的 sprite 必须保持 `solid == None` —— 「纯色」是特例，不是默认。
+    #[test]
+    fn textured_sprites_have_no_solid_payload() {
+        assert_eq!(SpriteDraw::new(TextureId(3), 1.0, 2.0).solid, None);
+        assert_eq!(
+            SpriteDraw::clipped(TextureId(3), 0.0, 0.0, (10, 10), (0, 0, 10, 10), (10, 10)).solid,
+            None
+        );
     }
 }

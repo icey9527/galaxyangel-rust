@@ -1,0 +1,15 @@
+[package]
+name = "fmt-prm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PRM 纯色图元：`.prm` 头 + 顶点（无贴图实色四边形）的解析（纯内存，零依赖）"
+
+[dependencies]
+
+[dev-dependencies]
+# 仅测试用：真实数据回归要从容器里取 `.prm` 载荷（tests/real_data.rs）。
+fmt-hub.workspace = true
+# 仅测试用：文件名 → 容器 hash。
+nametable.workspace = true

@@ -6,8 +6,11 @@
 
 use fmt_rat::Rat;
 
-use super::{plan_frame, plan_frame_dual, plan_quads, plan_quads_dual, scaled_side};
-use crate::{Rect, TextureTable};
+use super::{
+    plan_frame, plan_frame_dual, plan_frame_with_prm, plan_quads, plan_quads_dual, scaled_side,
+    PrmTable,
+};
+use crate::{Rect, SolidFill, TextureTable};
 
 /// 一个手工构造对象记录的全部可变字段。
 ///
@@ -23,6 +26,8 @@ struct Obj<'a> {
     /// 关键帧上的缩放百分比
     stretch: (i32, i32),
     diffuse: u32,
+    /// 对象记录里的 `(center_x, center_y)`（缩放锚点/旋转中心）
+    center: (i32, i32),
 }
 
 impl<'a> Obj<'a> {
@@ -35,6 +40,8 @@ impl<'a> Obj<'a> {
             pt: (0, 0),
             stretch: (100, 100),
             diffuse: 0xFFFF_FFFF,
+            // 故意填一个「绝不可能等于 w/2」的值，用来证明它不参与矩形放置
+            center: (7, 9),
         }
     }
 
@@ -53,6 +60,12 @@ impl<'a> Obj<'a> {
     /// 指定 diffuse。
     fn diffuse(mut self, d: u32) -> Self {
         self.diffuse = d;
+        self
+    }
+
+    /// 指定缩放锚点 `(center_x, center_y)`。
+    fn center(mut self, x: i32, y: i32) -> Self {
+        self.center = (x, y);
         self
     }
 
@@ -93,9 +106,9 @@ fn build(objs: &[Obj<'_>]) -> Rat {
         b.extend_from_slice(&o.master.to_le_bytes());
         b.extend_from_slice(&0x3000u32.to_le_bytes()); // state
         b.extend_from_slice(&(-1i32).to_le_bytes()); // buttonID
-                                                     // center 故意填一个「绝不可能等于 w/2」的值，用来证明它不参与几何
-        b.extend_from_slice(&(7i32).to_le_bytes());
-        b.extend_from_slice(&(9i32).to_le_bytes());
+        // 默认的 center 故意填一个「绝不可能等于 w/2」的值，用来证明它不参与几何
+        b.extend_from_slice(&o.center.0.to_le_bytes());
+        b.extend_from_slice(&o.center.1.to_le_bytes());
     }
     // 关键帧轨道（每对象 1 帧）
     for (i, o) in objs.iter().enumerate() {
@@ -450,4 +463,259 @@ fn plan_frame_dual_routes_state_bit_3_to_loop_tick_and_others_to_effect_tick() {
     assert_eq!(plan.quads.len(), 2);
     assert_eq!(plan.quads[0].dest, Rect::new(25, 50, 16, 16));
     assert_eq!(plan.quads[1].dest, Rect::new(225, 300, 32, 32));
+}
+
+// ---------------------------------------------------------------- .prm（无贴图实色图元）
+
+/// 拼一个 `.prm`：magic + 5 个 u32 头字段 + rect + 顶点表（`size = 0x28 + 8*N`）。
+///
+/// # 为什么这里**再写一遍**构造代码，而不复用 `fmt-prm` 测试里的 builder
+///
+/// 这条测试要证明的是「合成层吃的是**真正被 parse 过**的文件字节」，
+/// 不是「两个模块共用一份可能一起写错的字节布局」。两边各写一遍，
+/// 只要有一边把字段顺序记错了，测试立刻红 —— 这正是我们要的。
+fn prm_bytes(state: u32, rect: (i32, i32, i32, i32), verts: &[(i32, i32)], prim_type: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PRM ");
+    out.extend_from_slice(&state.to_le_bytes());
+    out.extend_from_slice(&0x0000_E000u32.to_le_bytes()); // aux
+    out.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes()); // static diffuse
+    out.extend_from_slice(&prim_type.to_le_bytes());
+    out.extend_from_slice(&(verts.len() as u32).to_le_bytes());
+    out.extend_from_slice(&rect.0.to_le_bytes());
+    out.extend_from_slice(&rect.1.to_le_bytes());
+    out.extend_from_slice(&rect.2.to_le_bytes());
+    out.extend_from_slice(&rect.3.to_le_bytes());
+    for (x, y) in verts {
+        out.extend_from_slice(&x.to_le_bytes());
+        out.extend_from_slice(&y.to_le_bytes());
+    }
+    assert_eq!(out.len(), 0x28 + 8 * verts.len());
+    out
+}
+
+/// 发行数据里 `.prm` 的真实几何：`(0,0)(640,0)(0,480)(640,480)`、rect 640×480、类型 5。
+fn fullscreen_prm(state: u32) -> Vec<u8> {
+    prm_bytes(
+        state,
+        (0, 0, 640, 480),
+        &[(0, 0), (640, 0), (0, 480), (640, 480)],
+        5,
+    )
+}
+
+/// 把字节**真解析一遍**再装表（`PrmTable::insert` 会拒绝画不出来的文件）。
+fn prm_table(name: &str, bytes: &[u8]) -> PrmTable {
+    let mut t = PrmTable::new();
+    let prm = fmt_prm::parse(bytes).expect("测试用的 .prm 必须合法");
+    assert!(t.insert(name, &prm), "{name} 应该能进表");
+    t
+}
+
+/// **本次任务的核心回归靶子**：`.prm` 对象必须产出 1 个全屏实色四边形。
+///
+/// # 变异检验
+///
+/// 把 `plan_quads_dual_with_prm` 里的 `.prm` 分支删掉（退回「`.prm` 不是贴图，
+/// 所以不产出四边形」那个旧行为），这条测试**立刻变红**：
+/// `solid` 会变成 `None`、`dest` 会退化成面积 0、`visible` 会变成 `false`。
+/// 这就是「不再整个丢掉 `.prm`」这件事的可执行判据。
+#[test]
+fn prm_object_produces_one_fullscreen_solid_quad() {
+    let rat = build(&[Obj::plain("mask.prm").diffuse(0x7F00_0000)]);
+    let prms = prm_table("mask.prm", &fullscreen_prm(0x0100_0100));
+
+    // 贴图表里没有 mask.prm（它不是贴图），几何必须完全来自 .prm 文件
+    let plan = plan_frame_with_prm(&rat, 0, &TextureTable::new(), &prms);
+    assert_eq!(plan.quads.len(), 1, "一个 .prm 对象产出一条 quad");
+    let q = &plan.quads[0];
+    assert_eq!(q.source_object, 0);
+    assert_eq!(
+        q.dest,
+        Rect::new(0, 0, 640, 480),
+        "几何来自文件顶点（640×480 写死在 .prm 里），不是贴图尺寸"
+    );
+    assert_eq!(q.alpha, 0x7F, "alpha 来自该 tick 的关键帧 diffuse 高字节");
+    assert_eq!(q.tint, 0x000000, "RGB 也来自关键帧（这里全黑）");
+    assert_eq!(q.argb(), 0x7F00_0000, "AARRGGBB 拼回来是 50% 黑");
+    assert_eq!(
+        q.solid,
+        Some(SolidFill { additive: false }),
+        "实色填充：不带加法位"
+    );
+    assert!(q.visible, "alpha != 0 且面积 != 0 → 必须画");
+    // 名字槽位仍然指得回 .prm，诊断链不断
+    assert_eq!(plan.textures[q.texture], "mask.prm");
+}
+
+/// **变异靶子（反向）**：不传 `PrmTable` 时，`.prm` 必须退回旧行为。
+///
+/// 这条钉住的是「既有调用点一行都不用改」：`apps/desktop` 现在就是靠贴图表里
+/// 塞一个 640×480 的兜底尺寸来画 `.prm` 的，若本层改成「不传表也硬算 640×480」，
+/// 那些地方会突然多画一张实色黑图。
+#[test]
+fn prm_without_a_table_keeps_the_old_invisible_placeholder() {
+    let rat = build(&[Obj::plain("mask.prm").at(10, 10)]);
+    let plan = plan_frame(&rat, 0, &TextureTable::new());
+    assert_eq!(plan.quads.len(), 1, "仍要留一条（不能静默丢对象）");
+    let q = &plan.quads[0];
+    assert_eq!(q.solid, None, "没有 .prm 表 → 不是实色图元");
+    assert_eq!(q.dest, Rect::new(10, 10, 0, 0), "尺寸未知 → 面积 0，位置保留");
+    assert!(!q.visible);
+}
+
+/// `.prm` 的加法混合位（`state & 0x2`）必须一路传到四边形上。
+///
+/// 原版 `0x6208DCxx`：`DESTBLEND = flags & 2 ? ONE : INVSRCALPHA`。
+/// 漏掉这一位，`pteff01.prm`（标题的加法白光）会被画成黑块。
+#[test]
+fn prm_additive_bit_reaches_the_quad() {
+    let rat = build(&[
+        Obj::plain("normal.prm"),
+        Obj::plain("additive.prm"),
+        Obj::plain("plain.t32"),
+    ]);
+    let mut prms = PrmTable::new();
+    prms.insert(
+        "normal.prm",
+        &fmt_prm::parse(&fullscreen_prm(0x0100_0100)).unwrap(),
+    );
+    prms.insert(
+        "additive.prm",
+        &fmt_prm::parse(&fullscreen_prm(0x0100_0002)).unwrap(),
+    );
+    let tb = table(&[("plain.t32", 8, 8)]);
+
+    let plan = plan_frame_with_prm(&rat, 0, &tb, &prms);
+    assert_eq!(
+        plan.quads[0].solid,
+        Some(SolidFill { additive: false }),
+        "state & 0x2 == 0 → INVSRCALPHA"
+    );
+    assert_eq!(
+        plan.quads[1].solid,
+        Some(SolidFill { additive: true }),
+        "state & 0x2 != 0 → DESTBLEND = ONE（加法混合）"
+    );
+    assert_eq!(plan.quads[2].solid, None, "普通贴图不带实色填充");
+}
+
+/// **obj0 在最底**：顺序就是对象数组下标，`.prm` 不因为「是特效」被挪到顶层。
+///
+/// `poeff09.prm` 作 CONFIG 黑底板的前提：它在 `poscr01.rat` 里是 obj0，
+/// 后面 obj1 的面板必须盖在它上面。
+#[test]
+fn prm_quad_keeps_its_object_list_position() {
+    let rat = build(&[
+        Obj::plain("back.prm"),
+        Obj::plain("panel.tbm"),
+        Obj::plain("front.prm"),
+    ]);
+    let mut prms = PrmTable::new();
+    prms.insert(
+        "back.prm",
+        &fmt_prm::parse(&fullscreen_prm(0x0100_0100)).unwrap(),
+    );
+    prms.insert(
+        "front.prm",
+        &fmt_prm::parse(&fullscreen_prm(0x0100_0100)).unwrap(),
+    );
+    let tb = table(&[("panel.tbm", 100, 50)]);
+
+    let plan = plan_frame_with_prm(&rat, 0, &tb, &prms);
+    let order: Vec<usize> = plan.quads.iter().map(|q| q.source_object).collect();
+    assert_eq!(order, [0, 1, 2], "严格按数组顺序，不排序");
+    assert!(
+        plan.quads[0].solid.is_some(),
+        "obj0 的 .prm 必须排在最前（最底层），它盖不到后面的面板"
+    );
+    assert_eq!(
+        plan.quads[1].solid, None,
+        "obj1 的面板排在 .prm 之后 → 画在它上面"
+    );
+}
+
+/// 几何来自**文件**：换一组顶点就换一组矩形，不是「.prm 一律 640×480」。
+#[test]
+fn prm_geometry_comes_from_the_file_bytes() {
+    let rat = build(&[Obj::plain("small.prm")]);
+    let bytes = prm_bytes(
+        0x0100_0100,
+        (10, 20, 110, 220),
+        &[(10, 20), (110, 20), (10, 220), (110, 220)],
+        5,
+    );
+    let prms = prm_table("small.prm", &bytes);
+    let plan = plan_frame_with_prm(&rat, 0, &TextureTable::new(), &prms);
+    assert_eq!(plan.quads[0].dest, Rect::new(10, 20, 100, 200));
+}
+
+/// `.prm` 与贴图共用**同一套**对象变换（`pt` / `center` / `stretch`）。
+#[test]
+fn prm_follows_the_same_object_transform_as_textures() {
+    let rat = build(&[Obj::plain("mask.prm").at(10, 20).scale(50, 50).center(320, 240)]);
+    let prms = prm_table("mask.prm", &fullscreen_prm(0x0100_0100));
+    let plan = plan_frame_with_prm(&rat, 0, &TextureTable::new(), &prms);
+    // x = pt_x + center_x*(100-50)/100 + 0*50/100 = 10 + 160 = 170
+    // y = 20 + 240*0.5 + 0 = 140；w = 640*50% = 320；h = 480*50% = 240
+    assert_eq!(plan.quads[0].dest, Rect::new(170, 140, 320, 240));
+}
+
+/// 淡到 `alpha == 0` 的 `.prm` 仍然留在列表里、但不可见（与贴图同一判据）。
+#[test]
+fn prm_with_zero_alpha_is_listed_but_invisible() {
+    let rat = build(&[Obj::plain("mask.prm").diffuse(0x00FF_FFFF)]);
+    let prms = prm_table("mask.prm", &fullscreen_prm(0x0100_0100));
+    let plan = plan_frame_with_prm(&rat, 0, &TextureTable::new(), &prms);
+    assert_eq!(plan.quads.len(), 1);
+    assert_eq!(plan.quads[0].alpha, 0);
+    assert!(plan.quads[0].solid.is_some(), "仍然是实色图元，只是这一帧全透明");
+    assert!(!plan.quads[0].visible, "alpha == 0 不提交顶点");
+}
+
+/// 画不出来的 `.prm`（非三角带 / 退化几何）**不进表**，也不会假装成 640×480。
+#[test]
+fn unsupported_prm_files_are_rejected_instead_of_guessed() {
+    // 1) 图元类型不是 TRIANGLESTRIP
+    let quad_not_strip = prm_bytes(
+        0x0100_0100,
+        (0, 0, 640, 480),
+        &[(0, 0), (640, 0), (0, 480), (640, 480)],
+        4,
+    );
+    let mut t = PrmTable::new();
+    assert!(
+        !t.insert("x.prm", &fmt_prm::parse(&quad_not_strip).unwrap()),
+        "非三角带不画"
+    );
+    assert!(t.is_empty());
+
+    // 2) 退化几何（四个点都在同一条竖线上）
+    let degenerate = prm_bytes(
+        0x0100_0100,
+        (0, 0, 0, 480),
+        &[(5, 0), (5, 100), (5, 200), (5, 480)],
+        5,
+    );
+    assert!(!t.insert("y.prm", &fmt_prm::parse(&degenerate).unwrap()));
+    assert!(t.is_empty());
+
+    // 退化成「普通对象 + 无尺寸」而不是被硬塞一个全屏矩形
+    let rat = build(&[Obj::plain("x.prm")]);
+    let plan = plan_frame_with_prm(&rat, 0, &TextureTable::new(), &t);
+    assert_eq!(plan.quads[0].solid, None);
+    assert!(!plan.quads[0].visible);
+}
+
+/// `PrmTable` 按小写名查，且重复登记只留一条（与 `TextureTable` 同一约定）。
+#[test]
+fn prm_table_lookup_is_case_insensitive() {
+    let rat = build(&[Obj::plain("PTEFF01.PRM")]);
+    let prms = prm_table("PTEFF01.PRM", &fullscreen_prm(0x0100_0002));
+    assert_eq!(prms.get("pteff01.prm").map(|q| q.additive), Some(true));
+    assert_eq!(prms.get("PTEFF01.PRM").map(|q| q.additive), Some(true));
+    assert_eq!(prms.len(), 1);
+    // 对象名大小写与表不同也能命中（容器侧同样大小写不敏感）
+    let plan = plan_frame_with_prm(&rat, 0, &TextureTable::new(), &prms);
+    assert!(plan.quads[0].solid.is_some());
 }

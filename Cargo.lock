@@ -460,6 +460,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fmt-prm"
+version = "0.1.0"
+dependencies = [
+ "fmt-hub",
+ "nametable",
+]
+
+[[package]]
 name = "fmt-rat"
 version = "0.1.0"
 dependencies = [
@@ -1445,6 +1453,7 @@ version = "0.1.0"
 dependencies = [
  "fmt-hub",
  "fmt-image",
+ "fmt-prm",
  "fmt-rat",
  "nametable",
 ]

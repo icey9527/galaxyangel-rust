@@ -11,7 +11,10 @@
 use std::path::PathBuf;
 
 use fmt_hub::{data_dir, HubArchive};
-use rt_rat_scene::{collect_textures, plan_frame, plan_quads, Rect, TextureTable};
+use rt_rat_scene::{
+    collect_textures, plan_frame, plan_frame_with_prm, plan_quads, PrmTable, Rect, SolidFill,
+    TextureTable,
+};
 
 /// `.rat` 只出现在这两个容器里（`docs/28` §2）；本测试只读 32 位版。
 const RAT_PAK: u32 = 32;
@@ -54,6 +57,27 @@ fn build_table(arch: &HubArchive, rat: &fmt_rat::Rat) -> TextureTable {
         table.insert(&name, hdr.width, hdr.height);
     }
     table
+}
+
+/// 按 `collect_textures` 的名字逐个查真实 `.prm`，填出 [`PrmTable`]。
+///
+/// 非 `.prm` 的名字**故意不问**：`.prm` 表只回答「这一条是实色图元、几何多大、
+/// 加不加法混合」，把 `.t32` 也塞进来只会让「谁该画成实色」变模糊。
+fn build_prm_table(arch: &HubArchive, rat: &fmt_rat::Rat) -> PrmTable {
+    let mut prms = PrmTable::new();
+    for name in collect_textures(rat) {
+        if !name.to_ascii_lowercase().ends_with(".prm") {
+            continue;
+        }
+        let Some(payload) = load(arch, &name) else {
+            continue;
+        };
+        let Ok(prm) = fmt_prm::parse(&payload) else {
+            continue;
+        };
+        prms.insert(&name, &prm);
+    }
+    prms
 }
 
 // ---------------------------------------------------------------- 1. 标题菜单：alpha 时序
@@ -363,5 +387,199 @@ fn quad_widths_are_really_texture_widths_times_stretch() {
             rt_rat_scene::scaled_side(th, key.stretch_y),
         );
         assert_eq!(q.dest, expect, "{} 的目标矩形", obj.name);
+    }
+}
+
+// ---------------------------------------------------------------- 7. `.prm` 实色图元
+
+/// **CONFIG 的黑底板**：`poeff09.prm` 是 `poscr01.rat` 的 **obj0**（列表最底层），
+/// 后面 obj1 的 `pobase.tbm` 面板画在它上面。
+///
+/// 这条同时钉住三件事：
+/// 1. `.prm` 不再是 0 面积/不可见 —— 它产出一个 **640×480 的实色四边形**；
+/// 2. 颜色来自 `.rat` 关键帧（`FF000000` = 常亮不透明黑），不是 `.prm` 的静态色；
+/// 3. 顺序仍是对象数组下标（obj0 最底），**没有**把 `.prm` 挪到顶层。
+#[test]
+fn poscr01_config_black_backplate_is_obj0() {
+    let Some(dir) = dat_dir() else { return };
+    let arch = HubArchive::open(&dir, RAT_PAK).unwrap();
+    let rat = rat(&arch, "poscr01.rat").expect("poscr01.rat 必须在 gadat032 里");
+    let table = build_table(&arch, &rat);
+    let prms = build_prm_table(&arch, &rat);
+
+    assert_eq!(rat.objects()[0].name, "poeff09.prm", "obj0 就是那张黑底板");
+    // 两张 .prm：obj0 的常亮黑底板 + obj35 的退场全屏黑幕（t=28..52 才淡起来）
+    assert_eq!(prms.len(), 2);
+    assert!(prms.get("poeff09.prm").is_some());
+    assert!(prms.get("poeff00.prm").is_some());
+
+    let plan = plan_frame_with_prm(&rat, rat.rest_tick(), &table, &prms);
+    let q = &plan.quads[0];
+    assert_eq!(q.source_object, 0, "第一条 quad 就是 obj0");
+    assert_eq!(q.dest, Rect::new(0, 0, 640, 480), "几何来自 .prm 文件的顶点");
+    assert_eq!(q.argb(), 0xFF00_0000, "关键帧 diffuse = FF000000");
+    assert_eq!(q.solid, Some(SolidFill { additive: false }));
+    assert!(q.visible, "常亮不透明黑 → 必须画");
+
+    // obj1 的面板紧跟在黑底板之后 → 它是画在黑底之上的
+    let panel = plan
+        .quads
+        .iter()
+        .find(|q| q.source_object == 1)
+        .expect("obj1 的 quad");
+    assert_eq!(panel.solid, None, "pobase.tbm 是普通贴图");
+    assert_eq!(rat.objects()[1].name, "pobase.tbm");
+
+    // obj35 的 poeff00.prm 是**退场黑幕**：静止段（t<=28）全透明，t=39 半黑、t=52 全黑。
+    // 它在列表末尾 → 一旦不透明就会盖住整个 CONFIG 画面，正是「离开界面」想要的。
+    let fade = |t: u32| {
+        plan_frame_with_prm(&rat, t, &table, &prms)
+            .quads
+            .iter()
+            .find(|q| q.source_object == 35)
+            .copied()
+            .expect("obj35 的 quad")
+    };
+    assert_eq!(fade(rat.rest_tick()).argb(), 0x0000_0000, "静止段全透明");
+    assert!(!fade(rat.rest_tick()).visible);
+    assert_eq!(fade(39).argb(), 0xB200_0000, "t=39 淡到 70% 黑");
+    assert_eq!(fade(52).argb(), 0xFF00_0000, "t=52 全黑 → 可以切场");
+    assert!(fade(52).visible);
+    // 顺序：黑幕在 obj35 自己的下标位置上（它后面的 obj36..43 是标题/底栏装饰，
+    // 原版也是它们盖在退场黑幕之上）—— 不把它挪到顶层。
+    let order: Vec<usize> = plan.quads.iter().map(|q| q.source_object).collect();
+    let mut sorted = order.clone();
+    sorted.sort_unstable();
+    assert_eq!(order, sorted, "顺序严格按对象下标");
+}
+
+/// **TITLE 的加法白光**：`pteff01.prm` 带 `state & 0x2`（`DESTBLEND = ONE`），
+/// 且这个 t 的颜色是 `FFFFFFFF`。加法位必须一路传到四边形上。
+#[test]
+fn ptscr00_pteff01_is_an_additive_white_flash() {
+    let Some(dir) = dat_dir() else { return };
+    let arch = HubArchive::open(&dir, RAT_PAK).unwrap();
+    let rat = rat(&arch, "ptscr00.rat").expect("ptscr00.rat 必须在 gadat032 里");
+    let table = build_table(&arch, &rat);
+    let prms = build_prm_table(&arch, &rat);
+
+    let idx = rat
+        .object_index("pteff01.prm")
+        .expect("ptscr00 引用了 pteff01.prm");
+    let plan = plan_frame_with_prm(&rat, 0, &table, &prms);
+    let q = plan
+        .quads
+        .iter()
+        .find(|q| q.source_object == idx)
+        .expect("pteff01.prm 的 quad");
+    assert_eq!(q.dest, Rect::new(0, 0, 640, 480));
+    assert_eq!(q.argb(), 0xFFFF_FFFF, "t=0 的关键帧是 FFFFFFFF");
+    assert_eq!(
+        q.solid,
+        Some(SolidFill { additive: true }),
+        "state & 0x2 → 加法混合（漏掉它会把这张白光画成黑块）"
+    );
+    assert!(q.visible);
+
+    // 不传 .prm 表时**退回旧行为**（不可见占位）—— 这是「既有调用点不用改」的证据
+    let legacy = plan_frame(&rat, 0, &table);
+    let lq = legacy
+        .quads
+        .iter()
+        .find(|q| q.source_object == idx)
+        .unwrap();
+    assert_eq!(lq.solid, None);
+    assert!(!lq.visible);
+    assert!(lq.dest.is_empty());
+}
+
+/// **MENU 的压暗遮罩**：`0x00 → 0x7F → 0x1F → 0x00` 全部来自 `.rat` 关键帧。
+///
+/// `docs/95` §1.3 已实证：入场 `0..11` 帧里 `pqeff00.prm` 的 `diffuse` 由
+/// `0x00000000` 渐黑至 `0x7F000000`，退场再淡回 0。这条把「渐变编码在关键帧里」
+/// 钉在**合成层的输出**上（而不是直接读 `fmt-rat` 的采样），
+/// 顺手挡住「以为 `SetEffect`/`.prm` 里带 alpha」的误读。
+#[test]
+fn pqscr00_mask_alpha_comes_from_rat_keyframes() {
+    let Some(dir) = dat_dir() else { return };
+    let arch = HubArchive::open(&dir, RAT_PAK).unwrap();
+    let rat = rat(&arch, "pqscr00.rat").expect("pqscr00.rat 必须在 gadat032 里");
+    let table = build_table(&arch, &rat);
+    let prms = build_prm_table(&arch, &rat);
+
+    assert_eq!(rat.objects()[0].name, "pqeff00.prm");
+    let mask = |t: u32| {
+        plan_frame_with_prm(&rat, t, &table, &prms)
+            .quads
+            .iter()
+            .find(|q| q.source_object == 0)
+            .copied()
+            .expect("obj0 的遮罩 quad")
+    };
+
+    assert_eq!(mask(0).argb(), 0x0000_0000, "t=0 全透明黑");
+    assert!(!mask(0).visible, "alpha == 0 不画");
+    assert_eq!(mask(6).argb(), 0x7F00_0000, "t=6 淡到 50% 黑");
+    assert!(mask(6).visible);
+    assert_eq!(mask(13).argb(), 0x7F00_0000, "t=13 保持 50%");
+    assert_eq!(mask(18).argb(), 0x1F00_0000, "t=18 已开始淡出");
+    assert_eq!(mask(22).argb(), 0x0000_0000, "t=22 完全淡出");
+    assert!(!mask(22).visible);
+
+    // 全程几何不变：遮罩不缩放、不移动（`state`/alpha 与几何是正交的两件事）
+    for t in [0u32, 6, 13, 18, 22] {
+        assert_eq!(mask(t).dest, Rect::new(0, 0, 640, 480), "t={t}");
+        assert_eq!(mask(t).solid, Some(SolidFill { additive: false }));
+    }
+}
+
+/// 真实数据里「每一个 `.prm` 对象都产出一条实色四边形，且没有别的对象被误判成实色」。
+///
+/// 这是「不再整个丢掉 `.prm`」在全量样本上的判据：少一条就意味着某个界面的
+/// 遮罩/底板凭空消失，多一条则意味着某张普通贴图被画成了纯色块。
+#[test]
+fn every_prm_object_yields_a_solid_quad_and_nothing_else_does() {
+    let Some(dir) = dat_dir() else { return };
+    let arch = HubArchive::open(&dir, RAT_PAK).unwrap();
+
+    for name in [
+        "ptscr00.rat",  // TITLE：底色 + 加法白光
+        "pqscr00.rat",  // MENU：压暗遮罩
+        "poscr01.rat",  // CONFIG：黑底板
+        "pkscr01.rat",  // 章节标题：pkeff00.prm
+        "pxscr00.rat",  // ALBUM：底栏
+        "pxscr01.rat",  // ALBUM：pxeff00.prm 遮罩
+    ] {
+        let rat = rat(&arch, name).unwrap_or_else(|| panic!("{name} 必须能解析"));
+        let table = build_table(&arch, &rat);
+        let prms = build_prm_table(&arch, &rat);
+        let plan = plan_frame_with_prm(&rat, rat.rest_tick(), &table, &prms);
+
+        let prm_objects: Vec<usize> = rat
+            .objects()
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.extension().as_deref() == Some("prm"))
+            .map(|(i, _)| i)
+            .collect();
+        let solid_objects: Vec<usize> = plan
+            .quads
+            .iter()
+            .filter(|q| q.solid.is_some())
+            .map(|q| q.source_object)
+            .collect();
+        assert_eq!(
+            solid_objects, prm_objects,
+            "{name}：实色四边形的集合必须正好等于 .prm 对象的集合"
+        );
+
+        for q in plan.quads.iter().filter(|q| q.solid.is_some()) {
+            assert_eq!(
+                q.dest,
+                Rect::new(0, 0, 640, 480),
+                "{name} 的 {} 是全屏图元",
+                rat.objects()[q.source_object].name
+            );
+        }
     }
 }
