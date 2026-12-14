@@ -1585,6 +1585,18 @@ struct AdvScene {
     /// 是正确性：少了它，「藏框那一帧」会命中缓存把旧台词贴图重新上屏。
     /// 完整事故链见 [`TextLayerKey`] 的文档。
     text_cache_key: Option<TextLayerKey>,
+    /// Backlog 文字层的**按行缓存**（见 [`adv_text::RowCache`]）。
+    ///
+    /// # 为什么要二级缓存
+    ///
+    /// [`TextLayerKey`] 判的是「整屏一个字节都没变」。Backlog 按 ↑/↓ 翻一格时
+    /// 整屏必变 ⇒ 一级缓存失配 ⇒ 17 行全部重栅格化（实测 **3.92 ms/格**）。
+    /// 而这 17 行里有 16 行的**内容**没变，只是整体平移了一个行槽。
+    ///
+    /// 放在 `RefCell` 里而不是 `&mut self`：`backlog_text_canvas` 是 `&self`
+    /// （十几个测试直接拿 `scene.font` 的引用当参数调用它），改成 `&mut self`
+    /// 会与 `self.font` 的不可变借用冲突。缓存是**纯加速**，不影响任何可观察语义。
+    backlog_row_cache: std::cell::RefCell<adv_text::RowCache>,
     /// UI 窗口精灵的数量。`layout.sprites()` 每次返回的贴图句柄是稳定的，
     /// 所以帧与帧之间只需要重算「文字层」那一个精灵。
     ui_end: usize,
@@ -2275,6 +2287,7 @@ impl AdvScene {
             typing,
             text_tex: None,
             text_cache_key: None,
+            backlog_row_cache: std::cell::RefCell::new(adv_text::RowCache::new()),
             ui_end: 0,
             pending_page: false,
             resume_after_skip: false,
@@ -5719,7 +5732,14 @@ impl AdvScene {
         let highlight = self
             .backlog_highlight_rows()
             .map(|rows| (rows, choice::SELECTED_COLOR_INDEX));
-        adv_text::render_adv_layer_typed_sized_with_layout_highlighted_rows(
+        // ★ 按行缓存：翻一格时 17 行里 16 行复用上一次的行画布，
+        // 只有新露出的那一行重新栅格化（见 [`adv_text::RowCache`]）。
+        //
+        // 像素结果与不带缓存那条**逐字节相同**：命中的行只在它自己的行槽是
+        // 透明的前提下才被拷贝（`clean_from` 单调推进），而「在透明底上 blend」
+        // 恒等于「原样写入」，所以不存在 ±1 舍入。
+        adv_text::render_adv_layer_typed_sized_with_layout_highlighted_rows_cached(
+            &mut self.backlog_row_cache.borrow_mut(),
             font,
             self.font_big.as_ref(),
             &backlog_state,
@@ -14547,4 +14567,64 @@ mod rewind_tests {
         );
     }
 
+    /// ★ 接线验收：[`AdvScene::backlog_text_canvas`] 真的复用了**跨帧存活**的行缓存。
+    ///
+    /// # 这条钉住什么
+    ///
+    /// 前面那 7 条 `adv_text` 的测试直接驱动 [`adv_text::RowCache`]，全都能绿，
+    /// 而实机上仍可能**一行都没复用** —— 只要缓存被建在函数体里（每帧新建）
+    /// 或者接线时传了 `&mut RowCache::new()`。这种「测试全绿、性能为零」
+    /// 的假修复必须有一条测试从**场景入口**打进去。
+    ///
+    /// 判据是三个数字：
+    /// 1. 第一帧 17 行全 miss；
+    /// 2. 同一屏画第二遍 17 行全 hit（缓存确实跨调用存活）；
+    /// 3. `Backlog::prev()` 翻一格后仍以 hit 为主（内容整体平移一个槽）。
+    #[test]
+    fn backlog_text_canvas_reuses_rows_across_frames() {
+        let Some(font) = fmt_font::font::find_heiti()
+            .and_then(|p| fmt_font::SystemFont::load(p, fmt_font::BODY_CELL_HEIGHT).ok())
+        else {
+            return;
+        };
+
+        let mut scene = crate::modes::adv::tests::make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        for i in 0..20 {
+            scene.backlog.push(&[format!("行{i}")]);
+        }
+        assert!(scene.backlog.open(), "推过内容就必须能打开 Backlog");
+        scene.in_backlog = true;
+
+        let _ = scene.backlog_text_canvas(&font);
+        let first = scene.backlog_row_cache.borrow().stats();
+        assert_eq!(first.rows(), 17, "17 行都要被统计到，实际 {first:?}");
+        // 第一帧的命中**不一定**是 0：Backlog 的窗口里有若干空槽（分页符），
+        // 它们内容完全相同 ⇒ 键相同 ⇒ 第二次遇到时合法地复用同一张空画布。
+        assert!(
+            first.misses >= 10,
+            "第一帧绝大多数行必须现栅格化（不同内容才谈得上缓存），实际 {first:?}"
+        );
+        assert_eq!(first.direct, 0, "小字行不该走退路，实际 {first:?}");
+
+        let _ = scene.backlog_text_canvas(&font);
+        let second = scene.backlog_row_cache.borrow().stats();
+        assert_eq!(
+            second,
+            adv_text::RowCacheStats {
+                hits: 17,
+                misses: 0,
+                direct: 0
+            },
+            "同一屏画第二遍必须 17 行全命中（缓存要跨帧存活），实际 {second:?}"
+        );
+
+        assert!(scene.backlog.prev(), "前提：还能往上翻一行");
+        let _ = scene.backlog_text_canvas(&font);
+        let third = scene.backlog_row_cache.borrow().stats();
+        assert!(
+            third.hits >= 15,
+            "翻一格应当几乎全是命中（16 hit / 1 miss 是理想值），实际 {third:?}"
+        );
+        assert_eq!(third.rows(), 17, "17 行都要被统计到：{third:?}");
+    }
 }

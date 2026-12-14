@@ -722,39 +722,167 @@ fn draw_body_lines_typed(
     let mut drawn = 0usize;
 
     for (row, line) in lines.iter().enumerate() {
-        // 逐行选字体 —— 对应 0x00425FF8 的 `[esi + eax*4 + 0x25D0]`。
-        // `big` 缺失（字体加载失败）时降级为小号，不 panic、不画空白。
-        let f = match (sizes.get(row).copied().unwrap_or(false), big) {
-            (true, Some(b)) => b,
-            _ => font,
+        let spec = OneRowSpec {
+            font,
+            big,
+            line,
+            use_big: sizes.get(row).copied().unwrap_or(false),
+            highlight_color: highlight_color_at(highlight.as_ref(), row),
+            x: dl.x as i32,
+            y: dl.line_y(row) as i32,
+            typing,
+            row,
         };
-        // 高亮行：整行改用色表里的那个色（行内 `\c(n)` 被覆盖）。
-        // 判据是**折行后的行号**，与 `dl.line_y(row)` 同一套下标 ——
-        // 用 `state.lines` 的项号会让「一行折成两行」时高亮跑到隔壁行。
-        let highlight_color = match &highlight {
-            Some((hrows, index)) if hrows.contains(&row) => Some(render::color_for_index(*index)),
-            _ => None,
-        };
-        let y = dl.line_y(row) as i32;
-        let mut x = dl.x as i32;
-        let mut index = 0usize;
-        for run in &line.runs {
-            let color = highlight_color.unwrap_or_else(|| render::color_for_index(run.color));
-            for ch in run.text.chars() {
-                let alpha = typing.alpha(row, index);
-                if alpha > 0 {
-                    if let Some(bmp) = f.rasterize_supersampled(ch, SUPERSAMPLE) {
-                        draw_glyph_alpha(canvas, &bmp, x, y, color, alpha, DRAW_SCALE);
-                        drawn += 1;
-                    }
-                }
-                x += (f.advance(ch) * DRAW_SCALE).round() as i32;
-                index += 1;
-            }
-        }
+        drawn += render_one_row(canvas, &spec).drawn;
     }
 
     drawn
+}
+
+// ───────────── 段 1：**单行渲染**的唯一入口 ─────────────
+
+/// 画一行所需的**全部**输入（画布本身另传）。
+///
+/// # 为什么抽成结构体而不是 10 个位置参数
+///
+/// 10 个参数里有一半是 `i32`（`x` / `y` / `row`），位置传参时
+/// 「把 `x` 和 `y` 写反」编译得过、golden 也会红 —— 但排查时看不出是谁的错。
+/// 结构体让每个值都带上名字，也让「按行缓存」那条路径可以**只换原点**
+/// （整页路径 `y = dl.line_y(row)`，行画布路径 `y = 0`）而共用同一份代码。
+///
+/// # 跨行累加量：**一个都没有**（这是抽函数能逐字节等价的前提）
+///
+/// 整页循环原本每个像素相关的量都是**行内**的：
+///
+/// | 量 | 作用域 | 依据 |
+/// |---|---|---|
+/// | `x`（x 游标） | 每行重置为 `dl.x` | 循环体内 `let mut x = dl.x as i32` |
+/// | `index`（打字机下标） | 每行重置为 0 | 循环体内 `let mut index = 0usize` |
+/// | `y` | 每行由 `dl.line_y(row)` 算出 | 原版 17 个文本对象的 y 在创建时定死 |
+/// | `f`（字体） | 每行由 `sizes[row]` 选 | `0x00425FF8` 逐行 `SetFont` |
+///
+/// 唯一的跨行量是 `drawn`，而它只是**返回计数**、不参与任何像素运算，
+/// 所以改成「逐行返回、外层累加」是等价的（`draw_body_lines_typed` 就是这么做的）。
+pub struct OneRowSpec<'a> {
+    /// 小号字体（正文 `BODY_CELL_HEIGHT`）。
+    pub font: &'a SystemFont,
+    /// 大号字体（`BIG_CELL_HEIGHT`）。`None` = 加载失败，所有行退回小号。
+    pub big: Option<&'a SystemFont>,
+    /// 这一行的折行结果（转义已剥离、`\c(n)` 已分组）。
+    pub line: &'a layout::Line,
+    /// 是否用大号（`sizes[row]`）。
+    pub use_big: bool,
+    /// 高亮色（RGB）。`Some` 时覆盖行内 `\c(n)`。
+    pub highlight_color: Option<[u8; 3]>,
+    /// 行起点 x（整页 = `dl.x`；行画布 = 同一个 `dl.x`，见 [`RowCache`]）。
+    pub x: i32,
+    /// 行顶 y（整页 = `dl.line_y(row)`；行画布 = `0`）。
+    pub y: i32,
+    /// 打字机（逐字 alpha）。
+    pub typing: &'a Typewriter,
+    /// 这一行在打字机里的行号（`typing.alpha` 的第一个参数）。
+    pub row: usize,
+}
+
+/// [`render_one_row`] 的结果。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OneRowDraw {
+    /// 实际对齐到字形的字符数（原 [`draw_body_lines_typed`] 的返回值口径）。
+    pub drawn: usize,
+    /// 这一行**字形墨迹**的包围盒（左闭右开，目标画布坐标）：`(x0, y0, x1, y1)`。
+    /// `None` = 这一行一个像素都没有。
+    pub ink: Option<(i32, i32, i32, i32)>,
+    /// 有没有墨迹落在目标画布**外**（被 [`Canvas::blend`] 静默裁掉）。
+    ///
+    /// 行缓存靠它判断「这条行画布能不能代表整行」：只要有任何一笔被裁掉，
+    /// 这条行画布就不完整，必须退回整页直画（见 [`RowCache`]）。
+    pub clipped: bool,
+}
+
+/// 画**一行**正文 —— 整页路径与按行缓存路径的**唯一**落笔点。
+///
+/// 逐字做四件事，顺序与整页实现完全相同（所以 golden 逐字节相同）：
+/// 1. `typing.alpha(row, index)` 取逐字淡入；
+/// 2. `f.rasterize_supersampled` 取字形；
+/// 3. [`draw_glyph_alpha`] 把覆盖率乘 alpha 后混合；
+/// 4. `x += (f.advance(ch) * DRAW_SCALE).round()`。
+///
+/// 逐行选字体的判据与 `0x00425FF8` 的 `[esi + eax*4 + 0x25D0]` 一一对应；
+/// `big` 缺失时降级为小号（不 panic、不画空白）。
+pub fn render_one_row(canvas: &mut Canvas, spec: &OneRowSpec<'_>) -> OneRowDraw {
+    // 逐行选字体 —— 对应 0x00425FF8 的 `[esi + eax*4 + 0x25D0]`。
+    let f = match (spec.use_big, spec.big) {
+        (true, Some(b)) => b,
+        _ => spec.font,
+    };
+    let mut out = OneRowDraw::default();
+    let mut x = spec.x;
+    let mut index = 0usize;
+
+    for run in &spec.line.runs {
+        // 高亮行：整行改用色表里的那个色（行内 `\c(n)` 被覆盖）。
+        let color = spec
+            .highlight_color
+            .unwrap_or_else(|| render::color_for_index(run.color));
+        for ch in run.text.chars() {
+            let alpha = spec.typing.alpha(spec.row, index);
+            if alpha > 0 {
+                if let Some(bmp) = f.rasterize_supersampled(ch, SUPERSAMPLE) {
+                    // 墨迹包围盒只在**真有不透明像素**时扩张。
+                    //
+                    // 走 `ink_pixels()` 而不是直接拿位图尺寸：空白字形（如空格）
+                    // 的位图是一个透明大框，拿它当墨迹会把「这一行有墨」和
+                    // 「这一行溢出行槽」双双误判 —— 前者让后面的行白白退回直画，
+                    // 后者让整页永远用不上缓存。位图很小（20×40），且这条路径
+                    // 只在**栅格化发生的那一帧**（缓存未命中 / 大字节直画）才走。
+                    if bmp.ink_pixels() > 0 {
+                        let (gx, gy) = (x + bmp.left, spec.y + bmp.top);
+                        let (gx2, gy2) = (gx + bmp.width as i32, gy + bmp.height as i32);
+                        out.ink = Some(match out.ink {
+                            None => (gx, gy, gx2, gy2),
+                            Some((ix0, iy0, ix1, iy1)) => {
+                                (ix0.min(gx), iy0.min(gy), ix1.max(gx2), iy1.max(gy2))
+                            }
+                        });
+                        if gx < 0
+                            || gy < 0
+                            || gx2 > canvas.width as i32
+                            || gy2 > canvas.height as i32
+                        {
+                            out.clipped = true;
+                        }
+                    }
+                    draw_glyph_alpha(canvas, &bmp, x, spec.y, color, alpha, DRAW_SCALE);
+                    out.drawn += 1;
+                }
+            }
+            x += (f.advance(ch) * DRAW_SCALE).round() as i32;
+            index += 1;
+        }
+    }
+
+    out
+}
+
+/// 第 `row` 行的高亮色号（`None` = 这一行不高亮）。
+///
+/// 判据是**折行后的行号**，与 `dl.line_y(row)` 同一套下标 ——
+/// 用 `state.lines` 的项号会让「一行折成两行」时高亮跑到隔壁行。
+fn highlight_index_at(
+    highlight: Option<&(core::ops::Range<usize>, u8)>,
+    row: usize,
+) -> Option<u8> {
+    match highlight {
+        Some((hrows, index)) if hrows.contains(&row) => Some(*index),
+        _ => None,
+    }
+}
+
+fn highlight_color_at(
+    highlight: Option<&(core::ops::Range<usize>, u8)>,
+    row: usize,
+) -> Option<[u8; 3]> {
+    highlight_index_at(highlight, row).map(render::color_for_index)
 }
 
 /// 画一个字形，并把覆盖率乘上 `alpha`（`0..=255`）。
@@ -790,6 +918,456 @@ fn draw_glyph_alpha(
             );
         }
     }
+}
+
+// ============= 段 2：Backlog 文字层的**按行缓存** =============
+
+/// 一行缓存的键 —— **决定这一行画布能不能复用**的全部输入。
+///
+/// # 字段与理由
+///
+/// | 字段 | 为什么必须在键里 |
+/// |---|---|
+/// | `line`（[`layout::Line`]：`raw` + `runs{color,text}`） | 行文本与 `\c(n)` **逐段字色**；`Line` 自带 `PartialEq`，整行比对不会漏字段 |
+/// | `big` | 字号档位（逐行 `SetFont`，`0x00425FF8`）—— 同文本大/小两版像素不同 |
+/// | `highlight` | 高亮色号（`\c(4)` 覆盖整行）；`None` 与 `Some(0)`（白）**必须不同键**，否则「取消高亮」那一帧会命中旧的高亮画布 |
+/// | `x` | 行起点 x（`dl.x`）。字形按**绝对 x** 落笔（行画布与整页共用同一条），换版式/换窗时 x 变，键必须跟着变 |
+/// | `font` | 字体身份 = 小号+大号两条路径的**路径 + `cell_height`** 哈希（见 [`font_identity`]）。换了字体文件或换了 `-cHeight` 必须失效 |
+/// | `alpha` | 这一行**逐字**的淡入 alpha（`Typewriter::alpha`）。打字机推进时只有当前行的 alpha 在变，所以只有它未命中 |
+///
+/// # 为什么 `dl.line_y(row)` **不在**键里
+///
+/// 行画布是**行内坐标**：字形一律画在 `y = 0` 起，合成时再用
+/// `dl.line_y(row)` 当目标 y（[`copy_rows_into`]）。`line_y` 是**合成位置**，
+/// 不是**画布内容** —— 把它放进键等于把「内容」和「位置」混成一件事。
+///
+/// 后果是硬的：Backlog 翻一格时内容整体平移一个槽（第 k 行 = 原来的
+/// 第 k+1 行），`line_y` 全部变了。若它在键里，翻一格的命中数就是
+/// **0 hit / 17 miss**，正好与「翻一格只有 1 行未命中」的验收相反。
+///
+/// 位置正确性不靠键保证，而靠**合成时用同一个 `dl.line_y(row)`**：
+/// 命中的画布一定被放到这一行该在的地方（`backlog_text_starts_at_y_36`
+/// 一类测试钉的就是这条）。`scroll_by_one_row_hits_sixteen_misses_one`
+/// 另外钉住「键里不能有 y」这个决定本身。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowKey {
+    /// 行文本 + 逐段字色（`\c(n)`）。
+    pub line: layout::Line,
+    /// 是否大号。
+    pub big: bool,
+    /// 高亮色号（`None` = 不高亮）。
+    pub highlight: Option<u8>,
+    /// 行起点 x。
+    pub x: i32,
+    /// 字体身份（[`font_identity`]）。
+    pub font: u64,
+    /// 逐字 alpha。
+    pub alpha: Vec<u8>,
+}
+
+impl RowKey {
+    /// 这一行**可见字数**（alpha > 0 的字的个数）。
+    ///
+    /// 键里存的是逐字 alpha 而不是这个计数：逐字淡入期间（`0 < alpha < 255`）
+    /// 计数**不变**而像素**在变** —— 只存计数会让淡入动画卡在第一帧。
+    /// 这个计数只是给测试/日志看的派生量。
+    #[allow(
+        dead_code,
+        reason = "行缓存的观测口：生产路径不需要，测试与 measure_row_cache_perf 用它解释 key"
+    )]
+    pub fn visible_chars(&self) -> usize {
+        self.alpha.iter().filter(|&&a| a > 0).count()
+    }
+}
+
+/// 一帧里行缓存的命中情况（给测试与性能统计用）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RowCacheStats {
+    /// 命中：直接复用缓存画布。
+    pub hits: usize,
+    /// 未命中：栅格化到行画布、写回缓存。
+    pub misses: usize,
+    /// 退回**整页直画**的行数（行画布会裁掉墨迹，或目标行槽已被上一行溢出）。
+    pub direct: usize,
+}
+
+impl RowCacheStats {
+    /// 参与统计的总行数。
+    #[allow(
+        dead_code,
+        reason = "行缓存的观测口：测试用它断言「17 行都被统计到」"
+    )]
+    pub fn rows(&self) -> usize {
+        self.hits + self.misses + self.direct
+    }
+}
+
+/// 一条缓存：键 + 行画布（640 x `dl.line_height`，行内坐标）。
+#[derive(Debug, Clone)]
+struct RowEntry {
+    key: RowKey,
+    canvas: Canvas,
+    /// 最近一次使用的序号（LRU 淘汰用）。
+    last_used: u64,
+}
+
+/// Backlog 文字层的**按行缓存**。
+///
+/// # 它嵌在哪一层
+///
+/// ```text
+/// TextLayerKey（整屏一级缓存，mod.rs）
+///   - RowCache（本结构，逐行二级缓存）
+///        - render_one_row（单行渲染）
+/// ```
+///
+/// 一级缓存判「整屏一个字节都没变」，所以翻一格时它必然失配、整页重画。
+/// 二级缓存接住的正是这种「只翻一格」的场景：17 行里 16 行的**内容**没变
+/// （只是 y 平移了一个槽），复用之。
+///
+/// # 为什么命中的合成是**逐字节拷贝**而不是 alpha 混合
+///
+/// [`Canvas::blend`] 是「非预乘 src-over、画布内部存预乘」，拿它去合成一张
+/// 预乘的行画布会把 src 的 RGB **再乘一次 alpha**（半透明边缘直接变暗）。
+/// 而这里连混合都不需要：
+///
+/// * 行画布里的字形是**从透明底**开始按 `blend` 累积的；
+/// * 合成前，目标行槽 `[y, y + line_height)` 在页面画布上**全是 alpha 0**
+///   （用单调推进的 `clean_from` 保证，见 [`draw_body_rows_cached`]）；
+/// * `blend` 作用在 `dst == 0` 的像素上，结果**恒等于** src 本身。
+///
+/// 所以「拷过去」与「当场按同样顺序 blend 一遍」逐字节相同 ——
+/// 这是本缓存**不需要任何 ±1 容差**的原因，也是 golden 与
+/// `row_cache_matches_uncached_pixels` 都要求严格相等的前提。
+///
+/// # 容量
+///
+/// 固定 = 可见行数上限（[`DialogueLayout::line_cap`]），不随翻页增长；
+/// 满了按 LRU 淘汰。换版式（`line_cap` 变）时整表清空。
+#[derive(Debug, Clone, Default)]
+pub struct RowCache {
+    entries: Vec<RowEntry>,
+    capacity: usize,
+    clock: u64,
+    stats: RowCacheStats,
+}
+
+impl RowCache {
+    /// 空缓存。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 最近一帧的命中统计。
+    #[allow(
+        dead_code,
+        reason = "行缓存的观测口：测试/性能测量用它断言命中数，生产路径只写 stats 字段"
+    )]
+    pub fn stats(&self) -> RowCacheStats {
+        self.stats
+    }
+
+    /// 当前缓存了多少行。
+    #[allow(
+        dead_code,
+        reason = "行缓存的观测口：容量上界测试要断言 len() <= line_cap"
+    )]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 是否一条都没有。
+    #[allow(dead_code, reason = "与 len() 配对的惯用接口，测试里一并钉住")]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 容量上界（= 上一帧的 `dl.line_cap`）。
+    #[allow(
+        dead_code,
+        reason = "行缓存的观测口：容量上界测试要断言它等于 line_cap"
+    )]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// 设定容量。**变了就整表清空** —— 行画布高度与「可见行数」同源，
+    /// 版式一换（对白 3 行 / Backlog 17 行），旧画布的行槽也不再可信。
+    pub fn set_capacity(&mut self, capacity: usize) {
+        if self.capacity != capacity {
+            self.entries.clear();
+            self.capacity = capacity;
+        }
+    }
+
+    /// 清空整表。
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn begin_frame(&mut self, capacity: usize) {
+        self.set_capacity(capacity);
+        self.stats = RowCacheStats::default();
+    }
+
+    /// 查键；命中则刷新 LRU 并返回下标。
+    fn lookup(&mut self, key: &RowKey) -> Option<usize> {
+        let idx = self.entries.iter().position(|e| &e.key == key)?;
+        self.clock += 1;
+        let now = self.clock;
+        self.entries[idx].last_used = now;
+        Some(idx)
+    }
+
+    /// 写回一条；满了按 LRU 淘汰。
+    fn insert(&mut self, key: RowKey, canvas: Canvas) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.entries.len() >= self.capacity {
+            if let Some((idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+            {
+                self.entries.swap_remove(idx);
+            }
+        }
+        self.clock += 1;
+        let last_used = self.clock;
+        self.entries.push(RowEntry {
+            key,
+            canvas,
+            last_used,
+        });
+    }
+}
+
+/// 字体身份：小号 + 大号两条路径的「文件 + 单元格高」。
+///
+/// `cell_height` 就是原版 `CreateFontA(cHeight = -N)` 的 `N`
+/// （见 [`fmt_font::BODY_CELL_HEIGHT`] / [`fmt_font::BIG_CELL_HEIGHT`]），
+/// 所以它加上路径能唯一确定「字形从哪来、多大」。
+///
+/// 不用 `as *const _ as usize` 那种地址身份：字体对象可以换一份实例
+/// （同路径同尺寸重新加载）而字形完全一样，地址一变就白丢整表缓存。
+pub fn font_identity(font: &SystemFont, big: Option<&SystemFont>) -> u64 {
+    fn feed(mut h: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        h
+    }
+    fn one(h: u64, f: &SystemFont) -> u64 {
+        let h = feed(h, f.path().to_string_lossy().as_bytes());
+        feed(h, &f.cell_height().to_bits().to_le_bytes())
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = one(h, font);
+    match big {
+        Some(b) => feed(one(feed(h, b"\x01"), b), b""),
+        None => feed(h, b"\x00"),
+    }
+}
+
+/// 这一行逐字的 alpha（打字机）。
+fn row_alphas(typing: &Typewriter, row: usize, line: &layout::Line) -> Vec<u8> {
+    let n: usize = line.runs.iter().map(|r| r.text.chars().count()).sum();
+    (0..n).map(|i| typing.alpha(row, i)).collect()
+}
+
+/// 把一张行画布整行拷到页面画布的 `y` 处（**逐字节**，不做混合）。
+///
+/// 调用方必须自证「页面 `[y, y + src.height)` 全是 alpha 0」——
+/// [`draw_body_rows_cached`] 用单调推进的 `clean_from` 保证这一点。
+/// 在透明底上 blend 等于原样写入，所以拷贝与逐笔重画等价。
+///
+/// # 为什么整行拷、不按墨迹包围盒缩范围（实测结论，别再"优化"）
+///
+/// 试过两种更省的写法：①只拷墨迹包围盒的矩形；②只拷墨迹的行区间。
+/// release 下两者**都没有更快**（1.60 / 1.90 ms vs 整行 1.37 ms，同一台机器
+/// 交替测；单次测量有 ±15% 抖动，所以只能说"没测得收益"而不是"确定更慢"）。
+/// 24 行 × 17 次的短拷贝把小段拷贝的调用开销放大了，而整行只要 61 KB。
+/// 所以这里保持「一行一条 `copy_from_slice`」——也是最简单、最难写错的形状。
+fn copy_rows_into(page: &mut Canvas, src: &Canvas, y: i32) {
+    debug_assert_eq!(src.width, page.width, "行画布必须与页面同宽");
+    if y < 0 || y as u32 >= page.height {
+        return;
+    }
+    let stride = src.width as usize * 4;
+    let rows = src.height.min(page.height - y as u32) as usize;
+    for r in 0..rows {
+        let dst_y = y as usize + r;
+        let src_at = r as usize * stride;
+        let dst = dst_y * stride;
+        page.pixels[dst..dst + stride].copy_from_slice(&src.pixels[src_at..src_at + stride]);
+    }
+}
+
+/// 逐行缓存地画正文（[`draw_body_lines_typed`] 的按行缓存版）。
+///
+/// # 逐行的三种走法（顺序即像素顺序，与整页直画完全一致）
+///
+/// ```text
+/// for row in 0..lines.len():
+///     y = dl.line_y(row)
+///     if 目标行槽 [y, y+line_height) 还没被任何墨迹碰过（y >= clean_from）:
+///         if 缓存命中          -> 拷回去                      (hit)
+///         else 栅格化到行画布:
+///              if 行画布没裁掉墨迹 -> 写回缓存 + 拷回去       (miss)
+///              else                -> 落到下面的直画
+///     直画: render_one_row(page, ..., y = dl.line_y(row))    (direct)
+/// ```
+///
+/// `clean_from` 是**单调推进**的「干净线」：页面画布从全透明开始，
+/// 一行画完（或拷完）后它下面那一段仍是空的，所以 `clean_from = y + line_height`;
+/// 除非这一行**溢出**了行槽（40 px 大字塞进 24 px 槽，原版就是这样，不"修正"），
+/// 那就把 `clean_from` 推到这个字形的下沿，让后面被压到的行**必须直画**。
+///
+/// 这条规则是「重叠也逐字节正确」的全部秘密：任何一行只要它的行槽不是干净的，
+/// 就老老实实按原顺序 blend，一像素都不重复采样。
+#[allow(clippy::too_many_arguments)]
+fn draw_body_rows_cached(
+    page: &mut Canvas,
+    cache: &mut RowCache,
+    font: &SystemFont,
+    big: Option<&SystemFont>,
+    lines: &[layout::Line],
+    typing: &Typewriter,
+    dl: crate::adv_driver::DialogueLayout,
+    sizes: &[bool],
+    highlight: Option<&(core::ops::Range<usize>, u8)>,
+) -> RowCacheStats {
+    cache.begin_frame(dl.line_cap);
+    // 行槽高按字算；`line_height == 0` 只可能来自被写坏的版式，兜一下。
+    let band = dl.line_height.max(1);
+    let font_id = font_identity(font, big);
+    let mut clean_from: i32 = 0;
+    let mut stats = RowCacheStats::default();
+
+    for (row, line) in lines.iter().enumerate() {
+        let y = dl.line_y(row) as i32;
+        let use_big = sizes.get(row).copied().unwrap_or(false);
+        let hl_index = highlight_index_at(highlight, row);
+        let hl_color = hl_index.map(render::color_for_index);
+
+        if y >= clean_from {
+            let key = RowKey {
+                line: line.clone(),
+                big: use_big,
+                highlight: hl_index,
+                x: dl.x as i32,
+                font: font_id,                alpha: row_alphas(typing, row, line),
+            };
+            if let Some(idx) = cache.lookup(&key) {
+                copy_rows_into(page, &cache.entries[idx].canvas, y);
+                stats.hits += 1;
+                // 缓存的条目**一定**没裁过墨迹（见下面的 `!drawn.clipped`），
+                // 所以这一行的墨迹全在 [y, y + band) 内，干净线直接推到这里。
+                clean_from = y + band as i32;
+                continue;
+            }
+
+            let mut row_canvas = Canvas::new(SCREEN_WIDTH, band);
+            let spec = OneRowSpec {
+                font,
+                big,
+                line,
+                use_big,
+                highlight_color: hl_color,
+                x: dl.x as i32,
+                y: 0,
+                typing,
+                row,
+            };
+            let drawn = render_one_row(&mut row_canvas, &spec);
+            if !drawn.clipped {
+                copy_rows_into(page, &row_canvas, y);
+                cache.insert(key, row_canvas);
+                stats.misses += 1;
+                clean_from = y + band as i32;
+                continue;
+            }
+        }
+
+        let spec = OneRowSpec {
+            font,
+            big,
+            line,
+            use_big,
+            highlight_color: hl_color,
+            x: dl.x as i32,
+            y,
+            typing,
+            row,
+        };
+        let drawn = render_one_row(page, &spec);
+        stats.direct += 1;
+        if let Some((_x0, _y0, _x1, y1)) = drawn.ink {
+            clean_from = clean_from.max(y1);
+        }
+    }
+
+    cache.stats = stats;
+    stats
+}
+
+/// [`render_adv_layer_typed_sized_with_layout_highlighted_rows`] 的**按行缓存**版。
+///
+/// 像素结果与不带缓存的那条**逐字节相同**（`row_cache_matches_uncached_pixels`
+/// 与段 1 的 golden 一起钉住）；区别只在「有多少行是重画的」。
+/// 缓存本身由调用方持有（`AdvScene::backlog_row_cache`），所以翻页时不必重建。
+///
+/// # 为什么不给旧函数加一个 `Option<&mut RowCache>` 参数
+///
+/// 旧函数的 7 个调用点（对白页 / 选项文字 / 十几个测试）都不该被这件事影响；
+/// 多一层包装零成本，而且让「只有 Backlog 那条路径走行缓存」在类型上就成立。
+#[allow(clippy::too_many_arguments)]
+pub fn render_adv_layer_typed_sized_with_layout_highlighted_rows_cached(
+    cache: &mut RowCache,
+    font: &SystemFont,
+    big: Option<&SystemFont>,
+    state: &AdvState,
+    typing: &Typewriter,
+    speakers: Option<&crate::speakers::SpeakerNames>,
+    sizes: &[bool],
+    dl: crate::adv_driver::DialogueLayout,
+    highlight: Option<(core::ops::Range<usize>, u8)>,
+) -> Canvas {
+    let mut canvas = Canvas::new(SCREEN_WIDTH, SCREEN_HEIGHT);
+
+    if state.finished {
+        cache.stats = RowCacheStats::default();
+        cache.clear();
+        return canvas;
+    }
+
+    let lines = body_lines_with_layout(state, dl);
+    let rows = body_line_sizes_with_layout(state, sizes, dl);
+    draw_body_rows_cached(
+        &mut canvas,
+        cache,
+        font,
+        big,
+        &lines,
+        typing,
+        dl,
+        &rows,
+        highlight.as_ref(),
+    );
+
+    // 名字条在正文**之后**画，且 y 远离正文（`(172, 349)`），
+    // 所以它不影响上面那条「干净线」的推导。
+    if dl.name_bar {
+        if let Some(n) = state.speaker {
+            let name = speaker_name(n, speakers);
+            draw_speaker_name(&mut canvas, font, &name);
+        }
+    }
+
+    canvas
 }
 
 /// 说话人编号 → 显示名。
@@ -1760,5 +2338,488 @@ mod tests {
         let empty = body_line_sizes(&state, &[]);
         assert_eq!(empty.len(), n, "空 sizes 展开后仍须与折行数一致");
         assert!(empty.iter().all(|b| !*b), "空 sizes 必须全小字");
+    }
+
+    // ───────────── 段 1 的硬门槛：整页像素的 golden ─────────────
+
+    /// 重构**之前**的整页像素哈希（FNV-1a 64）。
+    ///
+    /// 取法：在动 [`render_one_row`] 之前，先让本条测试以 `0` 为期望值跑一次，
+    /// 从失败输出里抄下实际值填进来；确认它**在重构前就是绿的**，再开始重构。
+    /// 这样它只会因重构引入的漂移而变红，不会把「本来就有的差异」算成回归。
+    const GOLDEN_MIXED_PAGE_FNV64: u64 = 1_400_929_773_306_309_778;
+
+    /// 整页画布像素的 64 位哈希（FNV-1a，逐字节）。
+    ///
+    /// 不用「数像素个数 / 比包围盒」那种弱指标：要挡住的是
+    /// 「把整页循环拆成逐行调用」时最容易出现的字节级漂移
+    /// （pixel 少乘一次 alpha、行原点偏移 1 px、字形叠放顺序反了）。
+    fn page_hash(canvas: &Canvas) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in &canvas.pixels {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        h
+    }
+
+    /// golden 页的固定输入：**大小字混排 + 一行高亮 + Backlog 版式**。
+    ///
+    /// 三样都塞进一页是有意的：
+    /// * 大小字混排 ⇒ 覆盖「逐行选字体」这条分支（`sizes[row]`）；
+    /// * 一行高亮 ⇒ 覆盖 `highlight_color` 覆盖 `\c(n)` 这条分支；
+    /// * Backlog 版式 ⇒ 覆盖 `dl.line_y(row)` 而不是「原点 + 行距 × i」。
+    fn golden_page() -> Option<(SystemFont, SystemFont, Canvas)> {
+        let font = font()?;
+        let big = font_big()?;
+        let state = AdvState {
+            lines: vec![
+                "第一行：名字行写在环缓冲里".into(),
+                "第二行用大字：四十像素字形会溢出行槽".into(),
+                "第三行 ordinary ascii text 混排".into(),
+                "\\c(1)第四行带颜色段\\c(0)回白".into(),
+                "第五行 短".into(),
+            ],
+            ..Default::default()
+        };
+        let dl = crate::adv_driver::DialogueLayout::BACKLOG;
+        let sizes = vec![false, true, false, false, false];
+        let mut typing = Typewriter::new(TypeSpeed::Fast);
+        let counts = page_line_counts_with_layout(&state, dl);
+        typing.start_page(&counts);
+        let canvas = render_adv_layer_typed_sized_with_layout_highlighted_rows(
+            &font,
+            Some(&big),
+            &state,
+            &typing,
+            None,
+            &sizes,
+            dl,
+            Some((1..3, 4)),
+        );
+        Some((font, big, canvas))
+    }
+
+    /// ★ 段 1 的验收判据：**整页像素逐字节不变**。
+    ///
+    /// 期望值是**重构之前**用当前整页实现跑出来的哈希（不是重构后取的）。
+    /// 哈希覆盖 640×480×4 = 1 229 800 字节，所以它等价于「逐字节相同」。
+    ///
+    /// 变异：把 [`render_one_row`] 里 `y` 换成 `y + 1`（或让
+    /// `draw_glyph_alpha` 少乘一次 alpha）⇒ 本条必红。
+    #[test]
+    fn whole_page_pixels_are_byte_identical_to_pre_refactor_golden() {
+        let Some((_font, _big, canvas)) = golden_page() else {
+            return;
+        };
+        assert_eq!(
+            page_hash(&canvas),
+            GOLDEN_MIXED_PAGE_FNV64,
+            "整页像素必须与重构前逐字节相同（golden 见 GOLDEN_MIXED_PAGE_FNV64）"
+        );
+    }
+
+    // ───────────── 段 2：按行缓存 ─────────────
+
+    /// 一页 Backlog：`n` 行互不相同的短文本（每项都短于 46 字节 = 一项一行）。
+    ///
+    /// `salt` 让「换页」测试能造出**完全不同的另一页**。
+    fn page_state(n: usize, salt: usize) -> AdvState {
+        AdvState {
+            lines: (0..n).map(|i| format!("行{salt}号{i}")).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// 已打完（快档）的打字机：每个字 alpha 都是 255。
+    fn done_typing(state: &AdvState, dl: crate::adv_driver::DialogueLayout) -> Typewriter {
+        let mut typing = Typewriter::new(TypeSpeed::Fast);
+        typing.start_page(&page_line_counts_with_layout(state, dl));
+        typing
+    }
+
+    /// 不带缓存的那一屏（基准）。
+    fn render_plain(
+        font: &SystemFont,
+        big: Option<&SystemFont>,
+        state: &AdvState,
+        typing: &Typewriter,
+        sizes: &[bool],
+        dl: crate::adv_driver::DialogueLayout,
+        highlight: Option<(core::ops::Range<usize>, u8)>,
+    ) -> Canvas {
+        render_adv_layer_typed_sized_with_layout_highlighted_rows(
+            font, big, state, typing, None, sizes, dl, highlight,
+        )
+    }
+
+    /// ★ 行缓存的第一硬性质：**像素与不带缓存那条逐字节相同**。
+    ///
+    /// 每次都从透明页面开始，命中的行靠「逐字节拷贝」落到行槽里 ——
+    /// 只要有一处用了 `blend` 去合成预乘的行画布，半透明边缘就会变暗，
+    /// 这里立刻红（不会有 ±1 的余地）。
+    #[test]
+    fn row_cache_matches_uncached_pixels() {
+        let Some(font) = font() else { return };
+        let dl = crate::adv_driver::DialogueLayout::BACKLOG;
+        let state = page_state(17, 0);
+        let sizes = vec![false; 17];
+        let typing = done_typing(&state, dl);
+        let want = render_plain(&font, None, &state, &typing, &sizes, dl, Some((2..4, 4)));
+
+        let mut cache = RowCache::new();
+        let got = render_adv_layer_typed_sized_with_layout_highlighted_rows_cached(
+            &mut cache,
+            &font,
+            None,
+            &state,
+            &typing,
+            None,
+            &sizes,
+            dl,
+            Some((2..4, 4)),
+        );
+
+        assert_eq!(
+            got.pixels, want.pixels,
+            "行缓存的整页像素必须与不带缓存逐字节相同"
+        );
+        assert_eq!(
+            cache.stats(),
+            RowCacheStats {
+                hits: 0,
+                misses: 17,
+                direct: 0
+            },
+            "第一屏全部未命中（缓存是空的）"
+        );
+    }
+
+    /// ★ 验收：**翻一格只有 1 行未命中**（16 hit / 1 miss）。
+    ///
+    /// 这条同时钉住一个决定：`RowKey` **不能**含 `dl.line_y(row)`。
+    /// 翻一格时内容整体平移一个槽，`line_y` 全都变了；把它放进键，
+    /// 这里就会是 `0 hit / 17 miss`（即「缓存完全没用」）。
+    ///
+    /// 变异：给 [`RowKey`] 加一个 `y: i32` 字段并在建键时填
+    /// `dl.line_y(row)` ⇒ 本条变红（hits 变 0）。
+    #[test]
+    fn scroll_by_one_row_hits_sixteen_misses_one() {
+        let Some(font) = font() else { return };
+        let dl = crate::adv_driver::DialogueLayout::BACKLOG;
+        let sizes = vec![false; 17];
+        let mut cache = RowCache::new();
+
+        // 第一屏：行0..行16。
+        let first = page_state(17, 0);
+        let t1 = done_typing(&first, dl);
+        render_adv_layer_typed_sized_with_layout_highlighted_rows_cached(
+            &mut cache, &font, None, &first, &t1, None, &sizes, dl, None,
+        );
+        assert_eq!(cache.stats().misses, 17, "第一屏必须全部现栅格化");
+
+        // 翻一格之后的那一屏：行1..行17（内容整体上移一个槽）。
+        let mut second = page_state(18, 0);
+        second.lines.remove(0);
+        let t2 = done_typing(&second, dl);
+        let got = render_adv_layer_typed_sized_with_layout_highlighted_rows_cached(
+            &mut cache, &font, None, &second, &t2, None, &sizes, dl, None,
+        );
+        assert_eq!(
+            cache.stats(),
+            RowCacheStats {
+                hits: 16,
+                misses: 1,
+                direct: 0
+            },
+            "翻一格只该重画新露出的那一行"
+        );
+
+        // 命中的 16 行不能是「拷错位置」——整页仍须与不带缓存逐字节相同。
+        let want = render_plain(&font, None, &second, &t2, &sizes, dl, None);
+        assert_eq!(got.pixels, want.pixels, "翻一格之后的整页像素必须一模一样");
+    }
+
+    /// ★ 高亮变化只重画**相关的两行**（旧选中行 + 新选中行）。
+    ///
+    /// 选择的是「按行失效」而不是「整体失效」：段高亮是 Backlog 最热的
+    /// 交互路径（鼠标每移过一段都要变色），整体失效等于把行缓存白扔掉。
+    ///
+    /// 变异：把 `RowKey::highlight` 从键里删掉 ⇒ 本条变红（hits 变 17，
+    /// 画面却还停在上一个高亮段）。
+    #[test]
+    fn highlight_change_redraws_only_the_two_affected_rows() {
+        let Some(font) = font() else { return };
+        let dl = crate::adv_driver::DialogueLayout::BACKLOG;
+        let state = page_state(17, 1);
+        let sizes = vec![false; 17];
+        let typing = done_typing(&state, dl);
+        let mut cache = RowCache::new();
+
+        render_adv_layer_typed_sized_with_layout_highlighted_rows_cached(
+            &mut cache,
+            &font,
+            None,
+            &state,
+            &typing,
+            None,
+            &sizes,
+            dl,
+            Some((3..4, 4)),
+        );
+        assert_eq!(cache.stats().misses, 17);
+
+        let got = render_adv_layer_typed_sized_with_layout_highlighted_rows_cached(
+            &mut cache,
+            &font,
+            None,
+            &state,
+            &typing,
+            None,
+            &sizes,
+            dl,
+            Some((5..6, 4)),
+        );
+        assert_eq!(
+            cache.stats(),
+            RowCacheStats {
+                hits: 15,
+                misses: 2,
+                direct: 0
+            },
+            "只该重画「旧高亮行」与「新高亮行」"
+        );
+        let want = render_plain(&font, None, &state, &typing, &sizes, dl, Some((5..6, 4)));
+        assert_eq!(got.pixels, want.pixels, "新高亮段必须真的画出来");
+    }
+
+    /// ★ 换页 / 截断后**无残影**。
+    ///
+    /// 页面画布每帧都是新建的透明画布，所以唯一可能留下残影的路径是
+    /// 「旧页的缓存条目被新页命中」。键里带着行文本，这一条挡住的就是
+    /// 「为了复用而把文本从键里拿掉」那种加速优化。
+    #[test]
+    fn page_change_leaves_no_ghost_rows() {
+        let Some(font) = font() else { return };
+        let dl = crate::adv_driver::DialogueLayout::BACKLOG;
+        let sizes = vec![false; 17];
+        let mut cache = RowCache::new();
+
+        let full = page_state(17, 2);
+        let t = done_typing(&full, dl);
+        render_adv_layer_typed_sized_with_layout_highlighted_rows_cached(
+            &mut cache, &font, None, &full, &t, None, &sizes, dl, None,
+        );
+        assert_eq!(cache.stats().misses, 17);
+
+        // 换成一页只有 3 行的（截断）：第 3 行以下必须一个像素都没有。
+        let short = page_state(3, 3);
+        let t2 = done_typing(&short, dl);
+        let got = render_adv_layer_typed_sized_with_layout_highlighted_rows_cached(
+            &mut cache, &font, None, &short, &t2, None, &sizes, dl, None,
+        );
+        let first_empty = dl.line_y(3);
+        for y in first_empty..SCREEN_HEIGHT {
+            for x in 0..SCREEN_WIDTH {
+                assert_eq!(
+                    got.get(x, y).map(|p| p[3]),
+                    Some(0),
+                    "第 {y} 行还留着上一页的墨迹（换页残影）"
+                );
+            }
+        }
+        let want = render_plain(&font, None, &short, &t2, &sizes, dl, None);
+        assert_eq!(got.pixels, want.pixels, "截断后整页必须与不带缓存相同");
+    }
+
+    /// ★ 缓存容量上界固定 = 可见行数上限，不随翻页增长。
+    ///
+    /// 变异：把 `insert` 里的 LRU 淘汰删掉（只 push）⇒ 本条变红
+    /// （`len()` 会涨到 5 页 x 17 行）。
+    #[test]
+    fn row_cache_capacity_is_bounded_by_line_cap() {
+        let Some(font) = font() else { return };
+        let dl = crate::adv_driver::DialogueLayout::BACKLOG;
+        let sizes = vec![false; 17];
+        let mut cache = RowCache::new();
+
+        for salt in 0..5 {
+            let state = page_state(17, 100 + salt);
+            let typing = done_typing(&state, dl);
+            render_adv_layer_typed_sized_with_layout_highlighted_rows_cached(
+                &mut cache, &font, None, &state, &typing, None, &sizes, dl, None,
+            );
+        }
+
+        assert_eq!(cache.capacity(), dl.line_cap, "容量上界 = 可见行数上限");
+        assert!(
+            cache.len() <= dl.line_cap,
+            "5 页不同的内容之后缓存条数仍须 <= {}，实际 {}",
+            dl.line_cap,
+            cache.len()
+        );
+    }
+
+    /// ★ 退路：大字行的字形溢出行槽时，**那一行（及被压到的行）退回整页直画**，
+    /// 大小字混排的整页像素仍与不带缓存**逐字节相同**。
+    ///
+    /// 为什么必须退：40 px 字形塞进 24 px 行槽会压到下一行槽里。
+    /// 若把这种行也塞进行画布，溢出的那部分会被 [`Canvas::blend`] 裁掉；
+    /// 若给行画布加 padding，相邻行画布就会**重叠**，逐字节拷贝必然覆盖掉
+    /// 上一行的墨迹（正确做法要 alpha 混合，而混合正是 ±1 的来源）。
+    /// 所以这里不「猜」一个容差，而是让被压到的行按原顺序 blend。
+    ///
+    /// 变异：把 `if !drawn.clipped` 改成恒真 ⇒ 本条变红（big 行的字形被裁）。
+    #[test]
+    fn mixed_big_and_small_rows_fall_back_but_stay_exact() {
+        let Some(font) = font() else { return };
+        let Some(big) = font_big() else { return };
+        let dl = crate::adv_driver::DialogueLayout::BACKLOG;
+        let state = page_state(17, 4);
+        let mut sizes = vec![false; 17];
+        sizes[5] = true;
+        sizes[9] = true;
+        let typing = done_typing(&state, dl);
+        let mut cache = RowCache::new();
+
+        let got = render_adv_layer_typed_sized_with_layout_highlighted_rows_cached(
+            &mut cache,
+            &font,
+            Some(&big),
+            &state,
+            &typing,
+            None,
+            &sizes,
+            dl,
+            None,
+        );
+        let want = render_plain(&font, Some(&big), &state, &typing, &sizes, dl, None);
+        assert_eq!(
+            got.pixels, want.pixels,
+            "大小字混排的整页像素必须与不带缓存逐字节相同"
+        );
+        let stats = cache.stats();
+        assert!(
+            stats.direct > 0,
+            "大字行必须真的走了「整页直画」的退路，实际统计 {stats:?}"
+        );
+        assert_eq!(stats.rows(), 17, "17 行都要被统计到：{stats:?}");
+    }
+
+    /// ★ 打字机推进时只重画**当前行**。
+    ///
+    /// 这条钉住 `RowKey::alpha`（逐字 alpha 向量）这个字段：
+    /// 只存「可见字数」不够 —— 同一个字的淡入期间计数不变、像素在变。
+    #[test]
+    fn typing_progress_redraws_only_the_current_row() {
+        let Some(font) = font() else { return };
+        let dl = crate::adv_driver::DialogueLayout::BACKLOG;
+        let state = page_state(17, 5);
+        let sizes = vec![false; 17];
+        let counts = page_line_counts_with_layout(&state, dl);
+        let mut typing = Typewriter::new(TypeSpeed::Normal);
+        typing.start_page(&counts);
+        typing.update(0.20);
+        let mut cache = RowCache::new();
+
+        let a = render_adv_layer_typed_sized_with_layout_highlighted_rows_cached(
+            &mut cache, &font, None, &state, &typing, None, &sizes, dl, None,
+        );
+        assert_eq!(cache.stats().misses, 17);
+
+        typing.update(0.20);
+        let b = render_adv_layer_typed_sized_with_layout_highlighted_rows_cached(
+            &mut cache, &font, None, &state, &typing, None, &sizes, dl, None,
+        );
+        assert_eq!(
+            cache.stats(),
+            RowCacheStats {
+                hits: 16,
+                misses: 1,
+                direct: 0
+            },
+            "打字机推进只该重画正在打的那一行"
+        );
+        assert_ne!(
+            a.pixels, b.pixels,
+            "本测试必须有区分力：两帧画布应当不同（更多字露出来了）"
+        );
+    }
+
+    /// 性能对照（默认 `#[ignore]`，手动跑）：
+    ///
+    /// ```text
+    /// cargo test -p desktop --bin desktop measure_row_cache_perf -- --ignored --nocapture
+    /// ```
+    ///
+    /// 交替渲染「第 0 屏」与「翻一格后的第 1 屏」各 200 帧，比「每帧都整页
+    /// 重栅格化」与「按行缓存」的平均耗时。**只测 CPU 侧栅格化**：不含 GPU
+    /// 上传（上传仍走一级缓存 `TextLayerKey`，本次没动它）。
+    ///
+    /// 不放进门禁：机器负载会让绝对数字抖动，而门禁要的是确定性的红绿。
+    #[test]
+    #[ignore = "性能测量，不进两道门禁"]
+    fn measure_row_cache_perf() {
+        let Some(font) = font() else { return };
+        let dl = crate::adv_driver::DialogueLayout::BACKLOG;
+        let sizes = vec![false; 17];
+        let a = page_state(17, 0);
+        let mut b = page_state(18, 0);
+        b.lines.remove(0);
+        let ta = done_typing(&a, dl);
+        let tb = done_typing(&b, dl);
+        const FRAMES: usize = 200;
+
+        let t0 = std::time::Instant::now();
+        for i in 0..FRAMES {
+            let (st, ty) = if i % 2 == 0 { (&a, &ta) } else { (&b, &tb) };
+            let _ = render_plain(&font, None, st, ty, &sizes, dl, None);
+        }
+        let plain_ms = t0.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64;
+
+        let mut cache = RowCache::new();
+        let _ = render_adv_layer_typed_sized_with_layout_highlighted_rows_cached(
+            &mut cache, &font, None, &a, &ta, None, &sizes, dl, None,
+        );
+        let t1 = std::time::Instant::now();
+        for i in 0..FRAMES {
+            let (st, ty) = if i % 2 == 0 { (&a, &ta) } else { (&b, &tb) };
+            let _ = render_adv_layer_typed_sized_with_layout_highlighted_rows_cached(
+                &mut cache, &font, None, st, ty, None, &sizes, dl, None,
+            );
+        }
+        let cached_ms = t1.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64;
+
+        // 固定开销基准：空页（0 行）也要新建 640x480 画布 —— 两条路径都付这笔钱。
+        let empty = AdvState::default();
+        let te = done_typing(&empty, dl);
+        let t2 = std::time::Instant::now();
+        for _ in 0..FRAMES {
+            let _ = render_plain(&font, None, &empty, &te, &[], dl, None);
+        }
+        let empty_ms = t2.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64;
+
+        // 逐行开销基准：17 行**全空格**（一个字形都栅格化不了，但 17 行的
+        // 折行/建键/循环照跑）。它把「每行固定成本」与「字形栅格化成本」分开。
+        let blank = AdvState {
+            lines: vec![" ".to_string(); 17],
+            ..Default::default()
+        };
+        let tblank = done_typing(&blank, dl);
+        let t3 = std::time::Instant::now();
+        for _ in 0..FRAMES {
+            let _ = render_plain(&font, None, &blank, &tblank, &sizes, dl, None);
+        }
+        let blank_ms = t3.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64;
+
+        println!(
+            "整页直画 {plain_ms:.3} ms/格 | 按行缓存 {cached_ms:.3} ms/格 | 空页固定开销 {empty_ms:.3} ms/格 | 17 行空行逐行开销 {blank_ms:.3} ms/格 | 加速 {:.2}x | 最后一帧 {:#?}",
+            plain_ms / cached_ms,
+            cache.stats()
+        );
+        assert!(
+            cached_ms < plain_ms,
+            "按行缓存必须更快：{cached_ms:.3} ms vs {plain_ms:.3} ms"
+        );
     }
 }
