@@ -373,7 +373,8 @@ location: 提交那一轮的 handle_backlog_rewind 里 `InputEvent::Confirm => {
 - **纵向不是九宫格**：第三轮曾用「中间取 `y=12` 平铺」，那正是第四轮被维护者
   否掉的「竖杆」来源（见 §10.5）。
 
-### 10.2 几何：**每一行各一条、全部等宽**（第四轮改；第三轮是整段一条）
+### 10.2 几何：**整段一条、宽度恒定、高度随段**（第六轮定稿，§10.7；
+> 第五轮是「每行一条、等宽」，第四轮以前是「整段一条、宽度随文字」）
 
 `backlog::segment_bar_rects(rows, spans, DialogueLayout::BACKLOG)` →
 `Vec<BarRect>`（`bar_rect_for_row` 给出单行矩形）：
@@ -381,11 +382,11 @@ location: 提交那一轮的 handle_backlog_rewind 里 `InputEvent::Confirm => {
 | 量 | 来源 |
 |---|---|
 | `rows` | [`AdvScene::backlog_highlight_rows`]（悬停 = 整段；否则 = 键盘那一行） |
-| 行数 | **每行一条**：`rows` 里有字的行逐条产出，页尾空槽 / 纯转义行（`x1 == x2`）不画 |
+| 条数 | **整段恰好一条**：`rows` 里有字的行并成一条；页尾空槽 / 纯转义行（`x1 == x2`）既不画也不计高 |
 | `x` | **固定 88** = 文字列起点 92 − 4（左帽柔边不压字），与文字宽度无关 |
 | `w` | **固定 472** = 560 − 88（[`backlog::BAR_W`]，**唯一常量定义点**） |
-| `y` | 该行行盒上缘 `y0 + 24k`（`DialogueLayout::BACKLOG`） |
-| `h` | **行槽高 24**（不是段高；端帽回到原生比例） |
+| `y` | **第一个有字行**的行盒上缘 `y0 + 24·first`（`DialogueLayout::BACKLOG`） |
+| `h` | **有字行数 × 行槽高 24**（1 行 ⇒ 24、3 行 ⇒ 72；不含页尾空槽） |
 | 夹取 | 夹进 `BS_WIN`（`x 61..584`、`y 7..461`）；17 行 × 24 恒在窗内 |
 
 三者皆空（无悬停、无键盘选中）⇒ 红底与字色**都不出现**。
@@ -404,7 +405,7 @@ location: 提交那一轮的 handle_backlog_rewind 里 `InputEvent::Confirm => {
 
 ```text
 背景 → if ui_visible { BS_WIN 窗底 + C 组按钮 + ... }   （已有）
-     → push_backlog_highlight_bars(..)                  （★ 本函数：每行一条红底）
+     → push_backlog_highlight_bars(..)                  （★ 本函数：每段一条红底，§10.7）
      → match text_layer_action() { … 文字画布 … }         （已有）
      → push_above_text_layers(..)  （遮罩 / 菜单 / 回跳框）
 ```
@@ -417,17 +418,19 @@ Backlog 红底（第五轮起是 `SpriteDraw::solid` 圆角矩形，见 §10.6�
 
 | 测试 | 钉住 |
 |---|---|
-| `segment_bar_rects_are_one_per_text_row_and_all_the_same_width` | **每行一条** + `w` 全等 472 + `h` = 24（字面量断言，不引用常量） |
-| `segment_bar_rects_do_not_paint_the_blank_page_tail_slot` | 页尾空槽不画 |
+| `segment_bar_rects_are_one_per_segment_with_a_fixed_width` | **每段一条**（§10.7）+ `w` 恒 472 + `h` = 有字行数 × 24（字面量断言，不引用常量） |
+| `segment_bar_rects_do_not_count_the_blank_page_tail_slot` | 页尾空槽既不画也**不计入高度**（首个空槽在段首时同样不参与上缘） |
+| `two_adjacent_segments_get_two_separate_bars` | 相邻两段 ⇒ **两条**（24 / 48），不重叠、不合并成一条 h=72 |
+| `single_row_segment_still_gets_one_rounded_bar_of_height_24` | 单行段 ⇒ 一条 `472×24`、13 次 solid、四角仍圆 |
 | `segment_bar_rects_are_empty_when_the_segment_has_no_text` | 空槽段不画 / 空区间不画 / 越界行无字 |
 | `bar_column_clears_the_c_group_buttons_and_stays_inside_bs_win` | 17 行红底全在 `BS_WIN` 内、右缘 560 **不与 C 组按钮相交** |
 | `red_bar_sprites_are_all_solid_and_never_sample_the_pasel_texture` | ★ **不再引用 `pasel.t32`**：精灵全是 `solid`、`texture == TextureId(u32::MAX)`、颜色 `(152,43,23,217)` |
-| `bar_sprites_round_all_four_corners` | ★ 四角是圆的：`(x+1,y)` / `(x+1,y+h-1)` **无**像素，`(x+6,y)` **有**；右端同理 |
-| `bar_sprites_fill_the_middle_row_edge_to_edge` | ★ 中间是实心：`y=12` 整行 472 列一个不差；上下对称 |
-| `bar_sprites_use_one_big_quad_plus_two_radius_bands` | ★ 形状 = 中间 1 块 + 上下各 6 行 = **13 次 solid**；条带不重叠、不越界 |
+| `bar_sprites_round_all_four_corners` | ★ **h=72** 时四角仍是圆的：`(x+1,y)` / `(x+1,y+71)` **无**像素，`(x+6,y)` **有**；右端同理 |
+| `bar_sprites_fill_the_middle_row_edge_to_edge` | ★ 中间是实心：**h=72 时 `y+36`** 整行 472 列一个不差；上下对称 |
+| `bar_sprites_use_one_big_quad_plus_two_radius_bands` | ★ 形状 = 中间 1 块（`472×60`）+ 上下各 6 行 = **13 次 solid（与高度无关）**；条带不重叠、不越界 |
 | `bar_runs_clamp_the_radius_on_tiny_bars` | 零尺寸不画；矮/窄条把半径夹到 `h/2`、`w/2` 后不越界、不出负宽 |
-| `backlog_hovered_segment_gets_one_equal_width_bar_per_row` | 悬停整段 ⇒ 条数 = 有字行数、等宽 472、`y` 跟着行盒 |
-| `backlog_draws_no_red_bar_without_hover_or_selection` | 无选中 ⇒ 一条都没有（几何与精灵**双通道**为空）；单条高 24、13 个 solid |
+| `backlog_hovered_segment_gets_one_equal_width_bar_per_segment` | 悬停整段 ⇒ **1 条**、宽 472、`y` = 首个有字行行盒、`h` = 有字行数 × 24（本用例 72）、13 个 solid |
+| `backlog_draws_no_red_bar_without_hover_or_selection` | 无选中 ⇒ 一条都没有（几何与精灵**双通道**为空）；单行选中 = 1 条 h=24、13 个 solid；悬停整段 = 1 条、13 个 solid |
 | `backlog_red_bar_sprite_is_pushed_below_the_text_layer` | **sprite 顺序**：UI 之后、文字层之前，且 push 点唯一 |
 | `backlog_red_bar_render_path_uses_no_texture_at_all` | ★ 渲染路径里 `bar_src` / `bar_tex` / `ensure_bar_source` 已彻底消失 |
 
@@ -493,8 +496,8 @@ y ∈ [0, r)     → 每行 1 次，宽 472 - 2*inset(y)
 y ∈ [h-r, h)   → 同上，按镜像 y' = h-1-y 取内缩
 ```
 
-**绘制次数：`1 + 2*r` = 13 次/条**（半径 6）；一页 4 条 = **52 次/帧**
-（逐行画满 24 行要 96 次，所以采用「中间一整块 + 两端逐行」这个推荐形状）。
+**绘制次数：`1 + 2*r` = 13 次/条**（半径 6）—— ★ 与高度无关，见 §10.7
+（逐行画满 24 行要 24 次，所以采用「中间一整块 + 两端逐行」这个推荐形状）。
 
 #### 圆角半径与内缩算法
 
@@ -549,6 +552,64 @@ WCAG 相对亮度：黄字 `L = 0.9278`，红底 `L = 0.0847`（`152,43,23`）
 `BAR_TOP_ROW` / `BAR_BOTTOM_ROW` / `BAR_NATIVE_H` 与 `bar_src` / `bar_src_tried` /
 `bar_tex` / `ensure_bar_source`。
 选项框（`choice`）里 `SEL_BAR2` 仍照原版用这张贴图（`0x42803B`），**未动**。
+
+### 10.7 2026-12-15（第六轮）：维护者定稿「**整段一个圆角条**」（方案 B）
+
+第四轮的「每行一条」与第五轮的「固定 472 宽」被维护者合并成一条定稿口径：
+
+> 「**整段一个圆角条**」
+
+于是 `segment_bar_rects` 从「`rows` 里每行各一条」改回「**整段恰好一条**」，
+但**保留**第五轮的等宽决策 —— 两条决策分工明确：
+
+| 维护者要的 | 落在哪 |
+|---|---|
+| 「全都用同一种大小」 | **宽度**恒 `BAR_W` = 472（`BAR_X` 88 → `BAR_RIGHT` 560） |
+| 「整段一个圆角条」 | **条数**恒 1（不再每行一条） |
+| （随之而来） | **高度随段变**：`h = 有字行数 × 行槽高 24` |
+
+#### 几何（唯一的定义点：`backlog::segment_bar_rects`）
+
+| 量 | 值 | 来源 |
+|---|---|---|
+| 条数 | 1（整段并成一条） | 维护者定稿 |
+| `x` | `BAR_X` = 88 | 文字列 92 内缩 4 |
+| `w` | `BAR_W` = 472 | **恒定，不随文字变** |
+| `y` | 段内**第一个有字行**的行盒上缘 `36 + 24·first` | `bar_rect_for_row(first)` |
+| `h` | `24 × (last_text − first_text + 1)` | 有字行跨度；段内无空行 ⇒ 即「有字行数 × 24」 |
+
+#### 空槽怎么排除（本轮关键）
+
+环缓冲每页是 `[名字行][正文…][页尾空槽]`，空槽的 `span` 退化成 `(92, 92)`
+⇒ `x2 > x1` 不成立 ⇒ **既不当上缘锚点、也不计入高度**。
+若把空槽算进去，一条 2 行段就会多撑 24 px（红底比字长出小半截）。
+段内不会出现内部空行（`Backlog::visible_segments` 就是以空槽为界切段），
+所以「跨度」与「有字行数」在生产数据上恒等；实现取**跨度**是为了
+万一将来段内出现空行，也不会把最后一个有字行漏在红底外面。
+
+#### 绘制次数与形状
+
+一条红底仍是「中间一整块 + 上下各 6 行逐行内缩」= **13 次 `solid`，
+与高度无关**（`h=24` 是 13 次，`h=72` 也是 13 次；逐行画满 3 行段才是 72 次）。
+中段整块 = `472 × (h − 12)` ⇒ `h=72` 时是 `472×60`，从 `y + 6` 开始。
+半径仍 `BAR_RADIUS = 6`、仍夹到 `min(h/2, w/2)`；颜色、右缘 560、
+层序（文字之下）、「无选中不画」**全部不变**。
+
+#### 测试（本轮改写/新增）
+
+| 测试 | 钉住 |
+|---|---|
+| `segment_bar_rects_are_one_per_segment_with_a_fixed_width` | 3 行段 ⇒ **1 条**、`w` 472、`y=36+24·first`、`h=72`；单行段 ⇒ 1 条 h=24；**段尾空槽不算高** |
+| `segment_bar_rects_do_not_count_the_blank_page_tail_slot` | 空槽不计高（`h=48` 而非 72）；空槽在段首也不当上缘 |
+| `two_adjacent_segments_get_two_separate_bars` | 相邻两段 ⇒ 两条（24 / 48）、不重叠、也不合并成一条 h=72 |
+| `single_row_segment_still_gets_one_rounded_bar_of_height_24` | 单行段 4 个几何值是字面量、13 次 solid、四角仍圆、`y=12` 整行实心 |
+| `backlog_hovered_segment_gets_one_equal_width_bar_per_segment` | 场景级：悬停 3 行段 ⇒ 1 条 h=72、13 个 solid |
+| `bar_sprites_round_all_four_corners` / `bar_sprites_fill_the_middle_row_edge_to_edge` / `bar_sprites_use_one_big_quad_plus_two_radius_bands` | 像素判据全部改到 **h=72** 上验（四角 / `y+36` 整行实心 / 13 次、中块 472×60） |
+
+变异（实测见交付报告）：
+
+* `h` 改回「整段行数（含页尾空槽）」⇒ 上表前两条红；
+* 改回「每行一条」⇒ `backlog_hovered_…` 与 `backlog_draws_no_red_bar_…` 红。
 
 ---
 

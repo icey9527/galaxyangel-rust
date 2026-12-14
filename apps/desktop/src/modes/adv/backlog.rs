@@ -947,7 +947,7 @@ pub(crate) const BS_WIN_LEFT: i32 = 61;
 pub(crate) const BS_WIN_TOP: i32 = 7;
 pub(crate) const BS_WIN_BOTTOM: i32 = 461;
 
-// ─────────────── 每行一条红底（程序化圆角矩形，enhancement） ───────────────
+// ─────────────── 每段一条红底（程序化圆角矩形，enhancement） ───────────────
 
 /// ★ **红底的宽度是固定常量，绝不按文字拟合**。
 ///
@@ -956,9 +956,10 @@ pub(crate) const BS_WIN_BOTTOM: i32 = 461;
 /// > 「这个**框框为什么要限定大小**啊，**全都用同一种大小**，然后**圆角**不就行了」
 ///
 /// 旧实现把「整段」的文字并集 + 内边距拼成一块**宽窄随文字变**的大矩形，
-/// 而且那一块是 3 行高（名字行 + 2 行正文）⇒ `pasel.t32` 两端**按 25 px 高
-/// 设计的圆角/竖向高光**被纵向平铺 3 次，左端拉出一根竖直「杆」，
-/// 远看像拖拽手柄。现在改成：**每一行各画一条，全部同一尺寸**。
+/// 而且拼的时候切的是 `pasel.t32` 的像素 ⇒ 两端**按 25 px 高设计的圆角/
+/// 竖向高光**被纵向平铺，左端拉出一根竖直「杆」，远看像拖拽手柄。
+/// 现在的口径（维护者 2026-12-15 定稿，方案 B）：
+/// **整段恰好一条圆角条 —— 宽度恒定、高度随段变**（[`segment_bar_rects`]）。
 ///
 /// 宽度取 **Backlog 文字列的整列宽**：
 ///
@@ -1009,22 +1010,20 @@ impl BarRect {
     }
 }
 
-/// 第 `row` 个画布行该垫的那条红底 —— **尺寸全行一致，位置只由行号决定**。
+/// 第 `row` 个画布行**行盒**该垫的那条几何 —— 单个行槽，高度恒为行槽高。
 ///
-/// # 几何：一行一条，高度 = 行槽高
+/// # 几何：一行一槽
 ///
 /// | 量 | 值 | 来源 |
 /// |---|---|---|
 /// | `x` | [`BAR_X`] 88 | 文字列起点 92 内缩 4 |
 /// | `y` | `y0 + 24 * row` | [`crate::adv_driver::DialogueLayout::BACKLOG`] |
 /// | `w` | [`BAR_W`] 472 | **固定常量**（[`BAR_RIGHT`] − [`BAR_X`]） |
-/// | `h` | `line_height` 24 | 行槽高，**不是段高** |
+/// | `h` | `line_height` 24 | 行槽高 |
 ///
-/// 高度取行槽高（而不是「段高 + 上下内缩」）是有意的：每行一条、
-/// 每条都是**同一尺寸的圆角矩形**（维护者：「全都用同一种大小」），
-/// 端帽的圆角只有 6 px 半径（[`BAR_RADIUS`]），24 高时四角正好合拢；
-/// 一旦按段高（3 行 ≈ 72）画，圆角比例就变成「长条两端的两个小圆」，
-/// 不会再是一条「像选项那样的圆角条」。
+/// ★ 这只是**行盒**，不是最终红底：一条段红底的高度是「该段有字行数 × 24」，
+/// 由 [`segment_bar_rects`] 以**本函数的首行行盒**为上缘锚点、再把高度
+/// 撑到整段（见该函数）。
 ///
 /// 越出 `BS_WIN` 时按窗边夹一次（正常情况下恒不越界：`x ∈ 88..560`
 /// 落在 61..584，`y ∈ 36..444` 落在 7..461）。
@@ -1056,29 +1055,61 @@ pub(crate) fn bar_rect_for_row(
     })
 }
 
-/// 「当前高亮的行」该垫的红底：**每一行各一条**，`w`/`h` 全部相同。
+/// 「当前高亮的一个段」该垫的红底：**整段恰好一条**，宽度恒定、高度随段变。
 ///
-/// # 为什么按行而不是按段
+/// # 定稿口径（维护者 2026-12-15，方案 B）
 ///
-/// 维护者拿真机截图反馈「太丑」时，红底是**一整条跨 3 行的长条**：
-/// 宽度随文字宽窄变、两端的圆角被纵向平铺 3 次拉出两根竖杆。改成
-/// 「一行一条、尺寸全同」之后三个症状一次消失（见 [`bar_rect_for_row`]）。
+/// > 「**整段一个圆角条**」
 ///
-/// # 哪些行不画
+/// | 量 | 值 | 说明 |
+/// |---|---|---|
+/// | 条数 | **1**（`rows` 里所有有字的行并成一条） | 不是每行一条 |
+/// | `x` | [`BAR_X`] 88 | 恒定 |
+/// | `w` | [`BAR_W`] 472 | **宽度恒定、不随文字变** |
+/// | `y` | 该段**第一个有字行**的行盒上缘 | 36 + 24·first |
+/// | `h` | 有字行数 × 行槽高 24 | `h = 24`（1 行）、`72`（3 行）… |
 ///
-/// `spans[row]` 退化成 `x1 == x2` 的行（页尾空槽 / 纯转义行 / 越界行）
-/// **不画**：否则页尾那个空槽会空出一条没有字的红底。
+/// 所以同一页里两条不同段的红底**宽度一定相同、高度按各自的字行数变**
+/// ——「全都用同一种大小」指的是**宽度**，高度属于段本身。
 ///
-/// 没有悬停、也没有键盘选中时
-/// [`crate::modes::adv::AdvScene::backlog_highlight_rows`] 返回 `None`，
-/// 调用方根本不会调到这里；`rows` 为空 / 全是空行也返回空 `Vec`
-/// （维护者：「这个光标**应该是不存在**才对」）。
+/// # 空槽怎么排除（本轮关键）
+///
+/// 环缓冲里每一页都是 `[名字行][正文…][页尾空槽]`，空槽的 `span` 退化成
+/// `(92, 92)` ⇒ `x2 > x1` 不成立，**既不算上缘锚点、也不计入高度**。
+/// 若把空槽算进高度，一条 2 行段就会多撑 24 px（红底比字长出小半截）。
+///
+/// 段内**没有**内部空行（[`crate::modes::adv::Backlog::visible_segments`]
+/// 就是以空槽为界切段的，段内每个槽项都非空），所以「有字行数」恒等于
+/// 「首字行..末字行」的跨度；这里仍按**跨度**算高度，万一将来段内出现
+/// 空行，也不会出现「红底把最后一个有字行漏在外面」：
+///
+/// ```text
+/// h = (last_text_row + 1 - first_text_row) * 24
+/// ```
+///
+/// 段内全有字时它就等于 `有字行数 * 24`。
+///
+/// # 其余不变式
+///
+/// * `spans[row]` 越界（可见行比 `line_cap` 少）⇒ 那一行没有字；
+/// * 整段没有一行有字 ⇒ **一条都不画**（返回空 `Vec`）；
+/// * 红底一律夹进 `BS_WIN`（下缘 `BS_WIN_BOTTOM` 截断，绝不画到窗框外）；
+/// * 没有悬停、也没有键盘选中时
+///   [`crate::modes::adv::AdvScene::backlog_highlight_rows`] 返回 `None`，
+///   调用方根本不会调到这里（维护者：「这个光标**应该是不存在**才对」）。
 pub(crate) fn segment_bar_rects(
     rows: core::ops::Range<usize>,
     spans: &[(f32, f32)],
     layout: crate::adv_driver::DialogueLayout,
 ) -> Vec<BarRect> {
-    let mut out = Vec::new();
+    let line_h = layout.line_height as i32;
+    if line_h <= 0 {
+        return Vec::new();
+    }
+    // ① 找出这一段里「第一个有字行」与「最后一个有字行」。
+    //    空槽（`x2 == x1`）/ 越界行 / 纯转义行都不算有字。
+    let mut first_text: Option<usize> = None;
+    let mut last_text: Option<usize> = None;
     for row in rows {
         let Some(&(x1, x2)) = spans.get(row) else {
             continue;
@@ -1086,11 +1117,31 @@ pub(crate) fn segment_bar_rects(
         if !(x2 > x1) {
             continue;
         }
-        if let Some(rect) = bar_rect_for_row(row, layout) {
-            out.push(rect);
+        if first_text.is_none() {
+            first_text = Some(row);
         }
+        last_text = Some(row);
     }
-    out
+    let (Some(first_text), Some(last_text)) = (first_text, last_text) else {
+        return Vec::new();
+    };
+
+    // ② 上缘锚点 = 首字行的行盒（复用 [`bar_rect_for_row`]：`y`/`x`/`w` 同源）。
+    let Some(head) = bar_rect_for_row(first_text, layout) else {
+        return Vec::new();
+    };
+    // ③ 高度 = 有字行的跨度 × 行槽高（不含页尾空槽），再夹进 BS_WIN。
+    let text_rows = (last_text - first_text + 1) as i32;
+    let y2 = (head.y + line_h * text_rows).min(BS_WIN_BOTTOM);
+    if y2 <= head.y {
+        return Vec::new();
+    }
+    vec![BarRect {
+        x: head.x,
+        y: head.y,
+        w: head.w,
+        h: (y2 - head.y) as u32,
+    }]
 }
 
 /// 圆角半径（px）—— ★ **审美选择，不是逆向常数**。
@@ -1098,10 +1149,11 @@ pub(crate) fn segment_bar_rects(
 /// 原版**没有** Backlog 高亮这回事（整套红底是 enhancement，见 `docs/103`），
 /// 所以没有任何 `.t32` 头 / `.rat` 关键帧能给出这个数。取 6 的理由：
 ///
-/// * 行槽高 24 ⇒ 半径 = 高的 **1/4** 时四角合拢成一枚「胶囊」，再大就成椭圆；
+/// * 行槽高 24 ⇒ 半径 = 高的 **1/4** 时四角合拢成一枚「胶囊」，再大就成椭圆
+///   （段高 72 时半径仍取 6：两端是圆角，中段照旧拉直，不是「两个小圆」）；
 /// * 640×480 的 1:1 舞台上 6 px 就是 6 个物理像素，弧线肉眼可见但不抢戏；
-/// * 半径 6 的圆角条只有 `1 + 2*6 = 13` 次 `solid`，4 条 = 52 次/帧，
-///   远低于「逐行画 24 次」的 96 次。
+/// * 半径 6 的圆角条只有 `1 + 2*6 = 13` 次 `solid`，**与高度无关**
+///   —— 一段一条 ⇒ 通常 13 次/帧（逐行画满 3 行段是 72 次）。
 pub(crate) const BAR_RADIUS: i32 = 6;
 
 /// 红底填充色 `[R, G, B, A]`。
@@ -1151,13 +1203,14 @@ fn radius_inset(dy: i32, r: i32) -> i32 {
 /// # 形状：中间一整块 + 上下各 `radius` 行
 ///
 /// ```text
-/// y ∈ [r, h-r)         → 1 次 solid，整宽 w        （占总高 h-2r = 12/24）
+/// y ∈ [r, h-r)         → 1 次 solid，整宽 w        （占总高 h-2r：72 高时 60）
 /// y ∈ [0, r)           → 每行 1 次，宽 w-2*inset(y)
 /// y ∈ [h-r, h)         → 同上，按镜像 y' = h-1-y 取内缩
 /// ```
 ///
 /// ⇒ 一条红底 **`1 + 2*radius = 13` 次** `solid`（半径 6）。
-/// 这是推荐形状：逐行画满 24 行要 24 次，4 条就是 96 次；
+/// ★ **次数与高度无关**：一段一条 ⇒ 无论段是 1 行（24）还是 3 行（72），
+/// 都是 13 次；逐行画满 3 行段则是 72 次。
 /// 中段一整块之后只剩 `2*radius = 12` 次，且视觉上完全等价
 /// （中段本来就没有内缩）。
 ///
@@ -2089,7 +2142,7 @@ mod rewind_tests {
 
 }
 
-/// 每行一条红底的几何与像素拼图（`pasel.t32`，enhancement）。
+/// 红底的几何与像素拼图（`SpriteDraw::solid` 圆角矩形，enhancement）。
 ///
 /// 单独一个测试模块而不是塞进 `rewind_tests`：那边管的是回跳/选中状态，
 /// 这边管的是**画出来的矩形与像素**（普通单元测试，零 GPU、零资源）。
@@ -2097,86 +2150,155 @@ mod rewind_tests {
 mod bar_tests {
     use super::*;
 
-    // ───────── Backlog 每行一条红底（`pasel.t32`，enhancement） ─────────
+    // ───────── Backlog 每段一条红底（程序化圆角矩形，enhancement） ─────────
 
-    /// ★ 维护者要的形状：**同一段里每一行各一条红底，且所有红底完全等宽**。
+    /// ★ 维护者定稿（2026-12-15，方案 B）：**整段一个圆角条**。
     ///
-    /// 维护者原话：「这个框框为什么要限定大小啊，**全都用同一种大小**，
-    /// 然后**圆角**不就行了」。旧实现是整段一条（3 行高、宽窄随文字变），
-    /// 正是被这句话否掉的那个版本。
+    /// 两条决策叠在一起：
     ///
-    /// 钉住的三个决策（`472` / `24` / `88` **故意写成字面量**，不引用
-    /// `BAR_W` / `line_height` / `BAR_X`：引用等于「用常量断言常量」，
-    /// 把常量改掉测试照样绿，而这里要钉的恰恰是那三个**值**）：
-    ///
-    /// | 断言 | 决策 |
+    /// | 维护者原话 | 落成的形状 |
     /// |---|---|
-    /// | `w == 472` 每行都一样 | 宽度固定，**不按文字拟合** |
-    /// | `h == 24` | 高度 = 行槽高，**不是段高** |
-    /// | `x == 88` / `y = 36 + 24k` | 左缘固定、红底跟着行盒走 |
+    /// | 「全都用同一种大小」 | 宽度恒 472（**不按文字拟合**） |
+    /// | 「整段一个圆角条」 | **条数恒 1**（不是每行一条） |
+    /// | —— | 高度 = 有字行数 × 行槽高 24（**随段变**） |
+    ///
+    /// 钉住的四个值（`472` / `88` / `24` / `36` **故意写成字面量**，
+    /// 不引用 `BAR_W` / `BAR_X` / `line_height` / `y0`：引用等于「用常量
+    /// 断言常量」，把常量改掉测试照样绿，而这里要钉的恰恰是那几个**值**）。
+    ///
+    /// 变异：把「有字行数」改回「整段行数」⇒ 第 4 组（段尾空槽）那条红。
     #[test]
-    fn segment_bar_rects_are_one_per_text_row_and_all_the_same_width() {
+    fn segment_bar_rects_are_one_per_segment_with_a_fixed_width() {
         let dl = crate::adv_driver::DialogueLayout::BACKLOG;
         // 三行都有字，而且宽度差得很大（短行 140 vs 长行 560）：
-        // 旧实现会因此给出三块窄宽不一的并集，新实现必须三条**同样宽**。
+        // 宽度若跟着文字走，`w` 就会三样；现在必须恒 472。
         let mut spans = vec![(dl.x as f32, dl.x as f32); dl.line_cap];
         spans[2] = (92.0, 212.0);
         spans[3] = (92.0, 140.0);
         spans[4] = (92.0, 560.0);
         let bars = segment_bar_rects(2..5, &spans, dl);
-        assert_eq!(bars.len(), 3, "同一段里**每一行各一条**，不是整段一条");
-        for bar in &bars {
-            assert_eq!(bar.w, 472, "红底宽度必须是固定常量 472（等宽），不按文字拟合");
-            assert_eq!(
-                bar.h, 24,
-                "红底高度 = 行槽高 24（**不是段高** 72）—— 端帽才会是原生比例"
-            );
-            assert_eq!(bar.x, 88, "左缘固定：文字列起点 92 再内缩 4 px");
-        }
-        // 等宽 = 三条的 `w` 完全相同（上面逐条断言过了，这里再显式比一次，
-        // 免得哪天有人把 `w` 写成「以最长行为准」）。
-        assert!(
-            bars.iter().all(|b| b.w == bars[0].w),
-            "所有红底必须**完全等宽**：{bars:?}"
+        assert_eq!(
+            bars.len(),
+            1,
+            "整段一个圆角条：3 行有字 ⇒ **恰好 1 条**（不是 3 条）：{bars:?}"
         );
-        // 纵向：逐行落在行盒上（`y = 36 + 24k`），行与行之间无缝也无重叠。
-        let ys: Vec<i32> = bars.iter().map(|b| b.y).collect();
-        assert_eq!(ys, vec![36 + 24 * 2, 36 + 24 * 3, 36 + 24 * 4]);
-        for pair in bars.windows(2) {
-            assert_eq!(
-                pair[0].bottom(),
-                pair[1].y,
-                "相邻两行的红底必须严丝合缝（上一条的下缘 = 下一条的上缘）"
-            );
-        }
-        // 红底右缘：≤ 560（避让 C 组按钮）且不越过 `BS_WIN` 右边 584。
-        for bar in &bars {
-            assert!(bar.right() <= 560, "红底右缘必须避让 C 组按钮（x=566）：{bar:?}");
-            assert!(
-                bar.right() <= BS_WIN_RIGHT as i32,
-                "红底右缘不许越过 BS_WIN 右边 584：{bar:?}"
-            );
-        }
+        let bar = bars[0];
+        assert_eq!(bar.w, 472, "红底宽度必须是固定常量 472，不按文字拟合");
+        assert_eq!(bar.x, 88, "左缘固定：文字列起点 92 再内缩 4 px");
+        assert_eq!(bar.right(), 560, "右缘固定 560（避让 C 组按钮 566）");
+        assert_eq!(bar.y, 36 + 24 * 2, "上缘 = 第一个有字行的行盒上缘");
+        assert_eq!(bar.h, 72, "高度 = 3 行 × 行槽高 24（**随段变**，不是 24）");
+        assert_eq!(bar.bottom(), 36 + 24 * 5, "下缘 = 最后一个有字行的行盒下缘");
+
+        // 单行段 ⇒ 同样只有一条，h = 24（不是 0、也不是 48）。
+        let one = segment_bar_rects(4..5, &spans, dl);
+        assert_eq!(one.len(), 1, "单行段也是一条（一条都不许少）");
+        assert_eq!(
+            (one[0].y, one[0].h, one[0].w),
+            (36 + 24 * 4, 24, 472),
+            "单行段：y=132、h=24、w 仍恒 472"
+        );
+
+        // 段首/段尾的空槽都不参与上缘与高度（只按有字行算）。
+        let mut tail = vec![(dl.x as f32, dl.x as f32); dl.line_cap];
+        tail[6] = (92.0, 300.0);
+        tail[7] = (92.0, 300.0);
+        let two = segment_bar_rects(6..9, &tail, dl);
+        assert_eq!(two.len(), 1, "两行有字 + 一行空槽 ⇒ 还是一条");
+        assert_eq!(
+            (two[0].y, two[0].h),
+            (36 + 24 * 6, 48),
+            "h = 2 × 24 = 48 —— 空槽（第 8 行）不许把高度撑到 72"
+        );
     }
 
-    /// 页尾空槽**不画**红底：只按有字的行画。
+    /// 两个**相邻段** ⇒ **两条**，各自按自己的字行数算高，且既不重叠也不合并。
+    ///
+    /// 这是「整段一个圆角条」最容易出错的邻居情形：若把相邻两段的 rows
+    /// 并成一个区间，就会画成一条 h = 72 的大红底（两段被**合并**）；
+    /// 若按行画，会变成 3 条。正确 = 2 条，上一条下缘 == 下一条上缘。
+    ///
+    /// 变异：`segment_bar_rects` 里改成「返回 rows 里每一行各一条」⇒ 条数变 3 ⇒ 红。
+    #[test]
+    fn two_adjacent_segments_get_two_separate_bars() {
+        let dl = crate::adv_driver::DialogueLayout::BACKLOG;
+        let mut spans = vec![(dl.x as f32, dl.x as f32); dl.line_cap];
+        spans[2] = (92.0, 400.0); // 段 A：1 行
+        spans[3] = (92.0, 300.0); // 段 B：2 行
+        spans[4] = (92.0, 500.0);
+        // 生产调用方式就是「一次一段」：两段各调一次。
+        let a = segment_bar_rects(2..3, &spans, dl);
+        let b = segment_bar_rects(3..5, &spans, dl);
+        assert_eq!(a.len(), 1, "段 A 一条");
+        assert_eq!(b.len(), 1, "段 B 一条");
+        let (a, b) = (a[0], b[0]);
+        assert_eq!((a.y, a.h), (36 + 24 * 2, 24), "段 A：y=84、h=24");
+        assert_eq!((b.y, b.h), (36 + 24 * 3, 48), "段 B：y=108、h=48");
+        assert_eq!(a.w, b.w, "两条同宽（472）—— 宽度不随段变");
+        assert_eq!(a.right(), b.right(), "两条右缘都对齐 560");
+        assert!(
+            a.bottom() <= b.y,
+            "两条不许重叠：上一条下缘 {} 必须 ≤ 下一条上缘 {}",
+            a.bottom(),
+            b.y
+        );
+        assert_eq!(
+            a.h + b.h,
+            72,
+            "两条加起来正好是一个 3 行段的面积 —— 说明既没漏也没重"
+        );
+        assert!(
+            a.h != b.h,
+            "高度按各自的字行数算（24 / 48），不是「两条都取最大值」"
+        );
+        // 合并成一个区间就会得到 1 条 h=72：这里显式排除那种形状。
+        let merged = segment_bar_rects(2..5, &spans, dl);
+        assert_eq!(merged.len(), 1, "（对照）合并区间确实只出一条 h=72");
+        assert_eq!(merged[0].h, 72);
+        assert!(
+            merged[0].h != a.h,
+            "两条分开画的高度必须区别于合并后那一条"
+        );
+    }
+
+    /// 页尾空槽**不计入高度**：一条段红底只按有字的行撑高。
     ///
     /// 环缓冲里每一页都是 `[名字行][正文…][页尾空槽]`，空槽的 `span`
-    /// 退化成 `(92, 92)`。若把它也画上，玩家会看到「高亮带底下空出一条
-    /// 没有字的红底」。
+    /// 退化成 `(92, 92)`。★ 本轮关键：改成「整段一条」之后，高度是由
+    /// **有字行数**算出来的 —— 只要空槽被算进去，一条 2 行段就会多撑
+    /// 24 px（红底比字长出小半截）。
+    ///
+    /// 变异：把 `segment_bar_rects` 里 `if !(x2 > x1) { continue; }` 删掉
+    /// （空槽也当有字）⇒ `h` 从 48 变 72、上缘也可能被空槽顶高 ⇒ 本条红。
     #[test]
-    fn segment_bar_rects_do_not_paint_the_blank_page_tail_slot() {
+    fn segment_bar_rects_do_not_count_the_blank_page_tail_slot() {
         let dl = crate::adv_driver::DialogueLayout::BACKLOG;
         let mut spans = vec![(dl.x as f32, dl.x as f32); dl.line_cap];
         spans[5] = (92.0, 200.0);
         spans[6] = (92.0, 160.0);
-        // 第 7 行是页尾空槽：(92, 92)，不许画。
+        // 第 7 行是页尾空槽：(92, 92)，不许画、也不许算高。
         let bars = segment_bar_rects(5..8, &spans, dl);
-        assert_eq!(bars.len(), 2, "空槽不画 ⇒ 只有第 5、6 行两条");
+        assert_eq!(bars.len(), 1, "两行有字 ⇒ 一条（空槽不再额外出一条）");
+        let bar = bars[0];
+        assert_eq!((bar.y, bar.h), (36 + 24 * 5, 48), "y=156、h=48（2 × 24）");
         assert_eq!(
-            bars.last().expect("刚断言两条").bottom(),
+            bar.bottom(),
             dl.y0 as i32 + dl.line_height as i32 * 7,
-            "最后一条红底的底边只到第 6 行行盒下缘（36 + 24*7 = 204）"
+            "底边只到第 6 行行盒下缘（36 + 24*7 = 204）—— 空槽那 24 px 不许撑进来"
+        );
+        // 对照：整段行数（含空槽）会是 3 ⇒ 72。这里显式排除那 24 px。
+        assert_ne!(bar.h, 72, "高度若按整段行数算就会是 72");
+
+        // 空槽在段**首**时同理：不参与上缘锚点。
+        let mut head_blank = vec![(dl.x as f32, dl.x as f32); dl.line_cap];
+        head_blank[9] = (92.0, 200.0);
+        head_blank[10] = (92.0, 160.0);
+        let hb = segment_bar_rects(8..11, &head_blank, dl);
+        assert_eq!(hb.len(), 1);
+        assert_eq!(
+            (hb[0].y, hb[0].h),
+            (36 + 24 * 9, 48),
+            "首行是空槽 ⇒ 上缘锚到第 9 行，高度仍只算 2 行"
         );
     }
 
@@ -2259,13 +2381,34 @@ mod bar_tests {
 
     // ───────── ★ 程序化圆角矩形（不再切 `pasel.t32` 的像素，enhancement） ─────────
 
-    /// 一条**生产尺寸**的红底：`x = 88`、`w = 472`、`h = 24`。
+    /// 一条**生产尺寸的单行段**红底：`x = 88`、`w = 472`、`h = 24`。
     ///
-    /// 走生产函数 [`bar_rect_for_row`] 而不是手写 `BarRect`：几何若变了，
-    /// 下面所有像素断言跟着变，不会出现「测试还在验旧尺寸」。
+    /// 走生产函数 [`segment_bar_rects`]（与真机同一条路径），不是手写
+    /// `BarRect`：几何若变了，下面所有像素断言跟着变，不会出现
+    /// 「测试还在验旧尺寸」。
     fn prod_rect() -> BarRect {
         let dl = crate::adv_driver::DialogueLayout::BACKLOG;
-        bar_rect_for_row(0, dl).expect("第 0 行必须在 BS_WIN 内")
+        let mut spans = vec![(dl.x as f32, dl.x as f32); dl.line_cap];
+        spans[0] = (92.0, 500.0);
+        let bars = segment_bar_rects(0..1, &spans, dl);
+        assert_eq!(bars.len(), 1, "单行段 ⇒ 一条红底");
+        bars[0]
+    }
+
+    /// 一条**生产尺寸的三行段**红底：`x = 88`、`w = 472`、`h = 72`。
+    ///
+    /// 「整段一个圆角条」定稿之后，这才是一条红底最常见的尺寸（名字行 +
+    /// 2 行正文）。圆角 / 中间实心 / 13 次 solid 这三条像素判据都在它身上验
+    /// —— 高度变了，形状不能跟着变差。
+    fn prod_segment_rect() -> BarRect {
+        let dl = crate::adv_driver::DialogueLayout::BACKLOG;
+        let mut spans = vec![(dl.x as f32, dl.x as f32); dl.line_cap];
+        for row in 2..5 {
+            spans[row] = (92.0, 500.0);
+        }
+        let bars = segment_bar_rects(2..5, &spans, dl);
+        assert_eq!(bars.len(), 1, "三行段 ⇒ 一条红底");
+        bars[0]
     }
 
     /// 把红底精灵栅格化成 `w × h` 的**覆盖图**（单位：红底矩形内的像素）。
@@ -2288,6 +2431,30 @@ mod bar_tests {
             }
         }
         grid
+    }
+
+    /// ★ 单行段（键盘 ↑/↓ 选中一行）：仍是**一条**，`h = 24`，
+    /// 仍然 13 次 `solid`，四角照样圆 ——「高度随段变」不许把单行段画坏。
+    ///
+    /// 变异：把 `segment_bar_rects` 的最小高度写成 48（「至少两行」）
+    /// ⇒ `h` 断言红。
+    #[test]
+    fn single_row_segment_still_gets_one_rounded_bar_of_height_24() {
+        let rect = prod_rect();
+        assert_eq!(
+            (rect.x, rect.y, rect.w, rect.h),
+            (88, 36, 472, 24),
+            "单行段：x=88、y=36、w=472、h=24（四个值都是字面量）"
+        );
+        let sprites = bar_sprites(rect);
+        assert_eq!(sprites.len(), 13, "单行段也是 13 次 solid（与高度无关）");
+        let grid = coverage(&sprites, rect);
+        assert!(!grid[0][1], "(1,0) 没有像素 —— 单行段四角仍是圆的");
+        assert!(!grid[23][1], "(1,23) 没有像素");
+        assert!(grid[0][6], "(6,0) 有像素");
+        for x in 0..472 {
+            assert!(grid[12][x], "中间行（y=12）第 {x} 列必须有像素");
+        }
     }
 
     /// ★ **不再引用 `pasel.t32` 画红底** —— 源码结构 + 精灵两路一起钉。
@@ -2323,7 +2490,7 @@ mod bar_tests {
             "形状必须由 `SpriteDraw::solid` 程序化绘制"
         );
 
-        let rect = prod_rect();
+        let rect = prod_segment_rect();
         let sprites = bar_sprites(rect);
         assert!(!sprites.is_empty(), "一条红底必须至少有一个精灵");
         for s in &sprites {
@@ -2352,11 +2519,12 @@ mod bar_tests {
 
     /// ★ **四角是圆的**：最外一行的靠边处没有像素，内缩结束处必须有。
     ///
-    /// 判据（`radius = 6`，生产尺寸 `472×24`）：
+    /// 判据（`radius = 6`，**三行段**生产尺寸 `472×72` —— 高度变了，
+    /// 圆角必须仍是 6，不许被「按 h 比例缩放」掉）：
     ///
-    /// * `(x+1, y)` / `(x+1, y+h-1)` **没有**像素 —— 左端被圆角切掉；
-    /// * `(x+radius, y)` **有**像素 —— 弧线的水平切线落在这里；
-    /// * 右端同理：`(x+w-2, y)` 空、`(x+w-1-radius, y)` 有。
+    /// * `(x+1, y)` / `(x+1, y+h-1)` = `(x+1, y+71)` **没有**像素 —— 左端被圆角切掉；
+    /// * `(x+6, y)` **有**像素 —— 弧线的水平切线落在这里；
+    /// * 右端同理：`(x+w-2, y)` 空、`(x+w-1-6, y)` 有。
     ///
     /// ⚠ 半径 6 写成**字面量**而不是 `BAR_RADIUS`：要钉的是「半径的值」，
     /// 引用常量等于让「把半径改成 0」这件事测不出来。
@@ -2365,11 +2533,16 @@ mod bar_tests {
     /// ⇒ 四条「没有像素」断言一起红。
     #[test]
     fn bar_sprites_round_all_four_corners() {
-        let rect = prod_rect();
+        let rect = prod_segment_rect();
+        assert_eq!((rect.w, rect.h), (472, 72), "前提：三行段 472×72");
         let sprites = bar_sprites(rect);
         let grid = coverage(&sprites, rect);
         let px = |x: i32, y: i32| grid[y as usize][x as usize];
         let (w, h) = (rect.w as i32, rect.h as i32);
+
+        // h=72 时四角的具体坐标（字面量）：(1,0) / (1,71) 空，(6,0) 有。
+        assert!(!px(1, 0) && !px(1, 71), "h=72：(1,0) 与 (1,71) 都必须没有像素");
+        assert!(px(6, 0), "h=72：(6,0) 必须有像素（内缩 6 px 后圆弧开始）");
 
         for (x, y) in [(1, 0), (1, h - 1), (w - 2, 0), (w - 2, h - 1)] {
             assert!(
@@ -2391,22 +2564,23 @@ mod bar_tests {
         }
     }
 
-    /// ★ **中间是实心**：`y = 12`（行中）整行 472 列**一个不差**都有像素。
+    /// ★ **中间是实心**：`y = 36`（`h = 72` 的行中）整行 472 列**一个不差**都有像素。
     ///
     /// 这条同时钉住「中间一整块」这个推荐形状：中段由**一次**整宽 `solid`
-    /// 铺满（不是逐行内缩拼出来的，那样 24 px 高就要 24 次调用）。
+    /// 铺满（不是逐行内缩拼出来的，那样 72 px 高就要 72 次调用）。
     ///
     /// 变异：把中间那块改成 `BAR_RADIUS..h-BAR_RADIUS` 开区间（少画 2 行）
     /// ⇒ 本条红。
     #[test]
     fn bar_sprites_fill_the_middle_row_edge_to_edge() {
-        let rect = prod_rect();
+        let rect = prod_segment_rect();
+        assert_eq!(rect.h, 72, "前提：三行段 h=72 ⇒ 行中是 y+36");
         let grid = coverage(&bar_sprites(rect), rect);
         let w = rect.w as i32;
         for x in 0..w {
             assert!(
-                grid[12][x as usize],
-                "中间行（y=12）第 {x} 列必须有像素：红底中段是实心的"
+                grid[36][x as usize],
+                "中间行（y+36）第 {x} 列必须有像素：红底中段是实心的"
             );
         }
         // 上下对称：第 0 行与第 h-1 行的覆盖必须逐列相同（镜像内缩）。
@@ -2420,26 +2594,27 @@ mod bar_tests {
     }
 
     /// ★ 形状 = **中间一整块 + 上下各 `radius` 行**，共 `1 + 2*radius` 次
-    /// `solid`（半径 6 ⇒ 13 次/条，4 条 = 52 次/帧）。
+    /// `solid`（半径 6 ⇒ **13 次/条，与高度无关**：单行段 24 高、三行段
+    /// 72 高都是 13 次）。
     ///
     /// 三种错误实现会被这条挡住：
     ///
-    /// 1. 逐行画满 24 行（24 次/条）—— 次数断言红；
+    /// 1. 逐行画满 72 行（72 次/条）—— 次数断言红；
     /// 2. 每条带互相重叠（同色叠加在 alpha 217 下会变深）—— 面积断言红；
     /// 3. 画到矩形外（会把下一行的红底顶掉 / 盖住 C 组按钮）—— 越界断言红。
     ///
     /// 变异：`BAR_RADIUS` 改 8 ⇒ 次数变 17 ⇒ 本条红（同时圆角测试也会红）。
     #[test]
     fn bar_sprites_use_one_big_quad_plus_two_radius_bands() {
-        let rect = prod_rect();
+        let rect = prod_segment_rect();
         let sprites = bar_sprites(rect);
         assert_eq!(
             sprites.len(),
             13,
-            "半径 6 ⇒ 中间 1 块 + 上下各 6 行 = 13 次 solid（逐行画就是 24 次）"
+            "半径 6 ⇒ 中间 1 块 + 上下各 6 行 = 13 次 solid（逐行画就是 72 次）"
         );
 
-        // 中段那一块：整宽、高 h-2r = 12、从 y+r 开始。
+        // 中段那一块：整宽、高 h-2r = 60、从 y+r 开始。
         let big = sprites
             .iter()
             .find(|s| s.size.expect("solid 有尺寸").1 > 1.0)
@@ -2448,7 +2623,12 @@ mod bar_tests {
         assert_eq!(
             big.size.expect("有尺寸"),
             (rect.w as f32, (rect.h as i32 - 2 * 6) as f32),
-            "中间块 = 472 × 12"
+            "中间块 = 472 × 60（h=72 − 2×6）"
+        );
+        assert_eq!(
+            big.size.expect("有尺寸").1,
+            60.0,
+            "三行段的中间整块高 60（字面量）"
         );
         assert_eq!(big.y as i32, rect.y + 6, "中间块从 y + radius 开始");
 

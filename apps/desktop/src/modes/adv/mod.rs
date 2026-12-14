@@ -4115,7 +4115,8 @@ impl AdvScene {
         (canvas_row < dl.line_cap).then_some(canvas_row..canvas_row.saturating_add(1))
     }
 
-    /// 这一帧该垫的**每行一条**红底；空 = 一个像素都不画。
+    /// 这一帧该垫的红底 —— **每段恰好一条**（宽度恒定、高度随段变）；
+    /// 空 = 一个像素都不画。
     ///
     /// # 与 [`Self::backlog_highlight_rows`] 的关系
     ///
@@ -4124,26 +4125,31 @@ impl AdvScene {
     /// | 消费者 | 用它的方式 |
     /// |---|---|
     /// | [`Self::backlog_text_canvas`] | 把这几行的**字**染成选项选中色（`\c(4)`） |
-    /// | 本函数 | 给这几行**每行各一条**红底，垫在字下面 |
+    /// | 本函数 | 给这几行**并成一条**红底，垫在字下面 |
     ///
     /// 选项框的选中态就是这两条通道一起走（`pasel.t32` 红条 + `\c(4)` 文字），
     /// 维护者要的「和主界面那个按钮选择状态一样、更类似于选项」正是它
     /// （Backlog 这条红底现在**不切那张贴图**，改程序化圆角矩形，见
     /// [`backlog::bar_runs`]）。
     ///
-    /// # ★ 为什么是「每行一条、等宽」，而不是「整段一条」
+    /// # ★ 定稿：**整段一个圆角条**
     ///
-    /// 维护者拿真机截图反馈：
+    /// 维护者 2026-12-14：「这个**框框为什么要限定大小**啊，**全都用同一种大小**，
+    /// 然后**圆角**不就行了」⇒ 宽度改成固定常量 [`backlog::BAR_W`]，不再按文字拟合；
+    /// 紧接着 2026-12-15 定稿（方案 B）：「**整段一个圆角条**」⇒ 由「每行一条」
+    /// 合并回「**每段一条**」，宽度恒定、**高度随段变**
+    /// （`h = 该段有字行数 × 行槽高 24`，页尾空槽不计入）。
     ///
-    /// > 「**太丑了**，还有这个**框框为什么要限定大小**啊，**全都用同一种大小**，
-    /// > 然后**圆角**不就行了」
+    /// 两条决策的分工：
     ///
-    /// 旧实现是一整条跨 3 行的长条：宽窄随文字变，两端按 25 px 高设计的
-    /// 圆角被纵向平铺 3 次 ⇒ 左端拉出一根竖杆。现在改由
-    /// [`backlog::segment_bar_rects`] 给出**每行一条**，宽度全部取
-    /// [`backlog::BAR_W`]（固定常量，不按文字拟合），高度取行槽高 24。
+    /// | 维护者要的 | 落在哪 |
+    /// |---|---|
+    /// | 「同一种大小」 | **宽度**恒 472（[`backlog::BAR_W`]） |
+    /// | 「整段一个圆角条」 | **条数**恒 1（[`backlog::segment_bar_rects`]） |
+    /// | 「高度随段」 | `h = 有字行数 × 24` |
     ///
-    /// 返回 `Vec` 而不是 `Option`：一段可能有多行，每行一条。
+    /// 返回 `Vec` 而不是 `Option`：形状上「每段一条」也可以有 0 条
+    /// （没有悬停/选中时），保留 `Vec` 让调用方统一 extend。
     fn backlog_bar_rects(&self) -> Vec<backlog::BarRect> {
         if !self.in_backlog {
             return Vec::new();
@@ -5742,7 +5748,7 @@ impl AdvScene {
         )
     }
 
-    /// 把当前高亮行的红底（**程序化圆角矩形**，每行一条、等宽等高）
+    /// 把当前高亮段的红底（**程序化圆角矩形**，每段一条、宽度恒定）
     /// push 进精灵列表。
     ///
     /// # 层序：必须在**文字层之下**、Backlog 背景之上
@@ -5752,16 +5758,16 @@ impl AdvScene {
     ///
     /// ```text
     /// 背景 → BS_WIN 窗底 + C 组按钮（`if self.ui_visible` 块里已 push）
-    ///      → ★ 本函数：每行一条红底（圆角矩形，solid）
+    ///      → ★ 本函数：每段一条红底（圆角矩形，solid）
     ///      → 文字层画布（同一段文字，压在红底上）
     ///      → 遮罩 / 菜单 / 回跳弹窗（`push_above_text_layers`）
     /// ```
     ///
     /// # 形状与绘制次数
     ///
-    /// 一条红底 = **中间一整块 `472×12`** + 上下各 `BAR_RADIUS`(6) 行逐行内缩
-    /// ⇒ **13 次 `SpriteDraw::solid`**；一页 4 条 = 52 次/帧。
-    /// （逐行画满 24 行是 96 次，所以取「中间一整块」这个推荐形状。）
+    /// 一条红底 = **中间一整块 `472×(h-12)`** + 上下各 `BAR_RADIUS`(6) 行逐行内缩
+    /// ⇒ **13 次 `SpriteDraw::solid`，与高度无关**（1 行段 h=24 是 13 次，
+    /// 3 行段 h=72 也是 13 次）。悬停一个段 ⇒ 一共只有 13 个 solid 精灵。
     /// 形状见 [`backlog::bar_runs`]，颜色 [`backlog::BAR_FILL_RGBA`] 取自
     /// `pasel.t32` 纯色区的实测值 `(152, 43, 23, 217)`。
     ///
@@ -5780,14 +5786,15 @@ impl AdvScene {
     /// 抽出来是为了让单测能直接看到精灵本身：`push_backlog_highlight_bars`
     /// 所在的 `build_sprites` 路径要 `&mut Renderer`（真 GPU），而
     /// 「全是 `solid`、一个贴图句柄都没有」「四角是圆的」这些判据必须在
-    /// 离线单测里钉住。等宽等高由 [`backlog::BAR_W`] / 行槽高保证，
-    /// 这里再 `debug_assert` 一次，防止哪天有人按文字拟合宽度。
+    /// 离线单测里钉住。宽度由 [`backlog::BAR_W`] 保证（**高度随段变**，
+    /// 所以只断言 `w`），这里再 `debug_assert` 一次，
+    /// 防止哪天有人又把宽度按文字拟合。
     fn backlog_bar_sprites(&self) -> Vec<SpriteDraw> {
         let rects = self.backlog_bar_rects();
         if let Some(first) = rects.first() {
             debug_assert!(
-                rects.iter().all(|r| (r.w, r.h) == (first.w, first.h)),
-                "同一页里所有红底必须等宽等高（维护者：「全都用同一种大小」）：{rects:?}"
+                rects.iter().all(|r| r.w == first.w),
+                "同一页里所有红底必须等宽（维护者：「全都用同一种大小」）：{rects:?}"
             );
         }
         let mut sprites = Vec::new();
@@ -6054,7 +6061,7 @@ impl AdvScene {
         // 分派。「这一帧该不该上屏」不许在渲染代码里再写一遍 —— 写在这里单测
         // 就问不到，而 2026-12-14 那条「框先没、字后没」恰恰就藏在这里。
         //
-        // ★ Backlog 高亮红底（每行一条、等宽）：**必须**在文字层之前 push
+        // ★ Backlog 高亮红底（每段一条、等宽、高度随段）：**必须**在文字层之前 push
         // （红底在下、字在上）。
         // `rt-gfx` 逐条画、后画的覆盖先画的，所以「在文字层之前」就是「层序在下」。
         // 它同时也压在 BS_WIN 窗底与 C 组按钮之上 —— 那一票 UI 精灵在上面的
@@ -13330,23 +13337,24 @@ mod tests {
             "Typing → WaitConfirm → 下一帧推进（既有语义不能变）"
         );
     }
-    // ───────── ★ 每行一条红底（维护者：「全都用同一种大小」，然后圆角） ─────────
+    // ───────── ★ 每段一条红底（维护者定稿：「整段一个圆角条」） ─────────
 
-    /// ★ 悬停一段 ⇒ **每一行各一条**红底，全部同一尺寸、跟着行盒走。
+    /// ★ 悬停一段 ⇒ **恰好一条**红底：宽度恒定 472、高度随段（有字行数 × 24）。
     ///
     /// 期望值现场从 [`AdvScene::backlog_spans`] 与
     /// [`adv_text::canvas_row_range_of_items`] 算出来（与生产代码**同源**），
-    /// 但**宽度和高度不来自文字**：维护者说「框框为什么要限定大小」，
-    /// 所以 `w` 恒为 472（字面量断言）、`h` 恒为行槽高 24。
+    /// 但**宽度不来自文字**：维护者说「框框为什么要限定大小」⇒ `w` 恒 472
+    /// （字面量断言）。高度则来自段的**有字行数**：本用例每段 3 项
+    /// （名字行 + 2 行正文）⇒ `h = 3 × 24 = 72`。
     ///
-    /// 这条钉住：
-    /// 1. 段里有几行字 ⇒ 就有几条红底（不是整段一条）；
-    /// 2. 所有红底 `w` 完全相同 ⇒ 等宽（不按文字拟合）；
-    /// 3. 每条红底的 `y` = 该行行盒上缘 ⇒ 红底跟着行走，不会错开一格。
+    /// 这条钉住（方案 B 的三条一起）：
+    /// 1. 整段 ⇒ **1 条**（不是每行一条，也不是 0 条）；
+    /// 2. `w` 恒 472 ⇒ 等宽（不按文字拟合）；
+    /// 3. `y` = **第一个有字行**的行盒上缘、`h` = 有字行数 × 24。
     ///
-    /// 变异：把 `segment_bar_rects` 改回「整段一条并集」⇒ 第 1 条立刻红。
+    /// 变异：把 `segment_bar_rects` 改回「每行一条」⇒ 第 1 条断言计数变红。
     #[test]
-    fn backlog_hovered_segment_gets_one_equal_width_bar_per_row() {
+    fn backlog_hovered_segment_gets_one_equal_width_bar_per_segment() {
         let Some(font) = backlog_test_font() else {
             return;
         };
@@ -13380,28 +13388,41 @@ mod tests {
         let bars = scene.backlog_bar_rects();
         assert_eq!(
             bars.len(),
-            text_rows.len(),
-            "段里有几行字就必须有几条红底（不是整段一条）：rows={text_rows:?}"
+            1,
+            "整段一个圆角条：段里有 {} 行字，但红底只有 1 条：rows={text_rows:?}",
+            text_rows.len()
         );
-        // ★ 等宽断言：所有红底 `w` 完全相同（维护者「全都用同一种大小」）。
-        assert!(
-            bars.iter().all(|b| b.w == bars[0].w),
-            "所有红底必须完全等宽：{bars:?}"
+        let bar = bars[0];
+        assert_eq!(bar.w, 472, "红底宽度 = 固定常量 472（字面量，不引用 BAR_W）");
+        assert_eq!(bar.x, 88, "左缘固定 88（文字列 92 − 4）");
+        assert_eq!(bar.right(), 560, "右缘固定 560（避让 C 组按钮 566）");
+        assert_eq!(
+            bar.y,
+            dl.line_y(text_rows[0]) as i32,
+            "红底上缘 = **第一个有字行** {} 的行盒上缘（36 + 24*{}）",
+            text_rows[0],
+            text_rows[0]
         );
-        assert_eq!(bars[0].w, 472, "红底宽度 = 固定常量 472（字面量，不引用 BAR_W）");
-        for (bar, row) in bars.iter().zip(&text_rows) {
-            assert_eq!(
-                bar.h, 24,
-                "红底高度 = 行槽高 24（**不是段高**），行 {row}"
-            );
-            assert_eq!(
-                bar.y,
-                dl.line_y(*row) as i32,
-                "红底上缘 = 第 {row} 行的行盒上缘（36 + 24*row）"
-            );
-            assert_eq!(bar.x, 88, "左缘固定 88（文字列 92 − 4）");
-            assert_eq!(bar.right(), 560, "右缘固定 560（避让 C 组按钮 566）");
-        }
+        assert_eq!(
+            bar.h,
+            text_rows.len() as u32 * 24,
+            "红底高度 = 有字行数 {} × 行槽高 24（**随段变**），字面量断言 h=72",
+            text_rows.len()
+        );
+        assert_eq!(bar.h, 72, "本用例每段 3 行字（名字 + 2 行正文）⇒ h 必须是 72");
+        assert_eq!(
+            bar.bottom(),
+            dl.line_y(*text_rows.last().expect("至少两行")) as i32 + 24,
+            "红底下缘 = 最后一个有字行的行盒下缘（不多撑一行）"
+        );
+        // 一条红底 = 中间一整块 + 上下各 6 行 = **13 个 solid 精灵**，
+        // 与高度无关（h=72 也是 13，不是 72）。
+        let sprites = scene.backlog_bar_sprites();
+        assert_eq!(
+            sprites.len(),
+            13,
+            "半径 6 ⇒ 一条红底 13 次 solid（h=72 也一样，逐行画会是 72 次）"
+        );
     }
 
     /// 没有悬停、也没有键盘选中 ⇒ **一条红底都没有**；第一次按 ↓ 才有；
@@ -13433,13 +13454,13 @@ mod tests {
             "几何为空 ⇒ 精灵也必须为空（不许有「零号红底」兜底）"
         );
 
-        // 第一次按 ↓ 点亮「最新一处有字行」⇒ 红底只有那一行、那一条。
+        // 第一次按 ↓ 点亮「最新一处有字行」⇒ 键盘光标是**单行**：一条、h=24。
         scene.handle(InputEvent::Down);
         let bars = scene.backlog_bar_rects();
         assert_eq!(bars.len(), 1, "键盘选中只点亮一行 ⇒ 只有一条红底");
         assert_eq!(
             bars[0].h, 24,
-            "单行红底高 = 行槽高 24（**不是** 24+4 的段高）"
+            "单行段 h = 行槽高 24（1 行 × 24，不是 0，也不是 48）"
         );
         // 一条红底 = 中间一整块 + 上下各 6 行 = 13 个 solid 精灵。
         let one = scene.backlog_bar_sprites();
@@ -13455,7 +13476,7 @@ mod tests {
             "红底精灵必须全是 solid、没有贴图句柄（`pasel.t32` 已退出这条路径）"
         );
 
-        // 悬停到某段 ⇒ 那一段每行一条；红底从 1 条变成段内的行数。
+        // 悬停到某段 ⇒ 整段合成**一条**；高度按那段的有字行数变。
         let segs = scene.backlog_segments();
         let (page, first_item, last_item) = segs[1];
         let (x, y) = point_on_item(&scene, first_item);
@@ -13470,13 +13491,18 @@ mod tests {
         assert!(!scene.backlog_bar_rects().is_empty(), "悬停某段 ⇒ 必须画红底");
         assert_eq!(
             scene.backlog_bar_rects().len(),
-            want,
-            "悬停整段 ⇒ 每行一条（{want} 条）"
+            1,
+            "悬停整段 ⇒ **一整条**（段里有 {want} 行字，但不是 {want} 条）"
+        );
+        assert_eq!(
+            scene.backlog_bar_rects()[0].h,
+            want as u32 * 24,
+            "悬停整段 ⇒ 高度 = {want} 行 × 24"
         );
         assert_eq!(
             scene.backlog_bar_sprites().len(),
-            want * 13,
-            "悬停整段 ⇒ {want} 条 × 13 = {} 个 solid 精灵",
+            13,
+            "悬停整段 ⇒ **一条**红底 = 13 个 solid 精灵（不是 {} 个）",
             want * 13
         );
 
