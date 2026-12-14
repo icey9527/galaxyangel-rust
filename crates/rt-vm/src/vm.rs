@@ -456,6 +456,19 @@ impl Vm {
         };
     }
 
+    /// 当前随机数状态（`\GetRand` / `\RandJump` 的 xorshift 种子）。
+    ///
+    /// # 为什么需要读它（enhancement，非对齐原版）
+    ///
+    /// 维护者要求的 Backlog「回跳」要在**重放**时得到与当时相同的随机序列，
+    /// 否则跳回去之后 `\RandJump` 会走到另一条分支 —— 那不是时间倒流，
+    /// 是「换了一条世界线」。所以 [`Vm::set_rng_seed`] 的逆操作必须存在。
+    ///
+    /// 这是**新增功能**的接口，不属于原版行为：原版根本没有回跳。
+    pub const fn rng_seed(&self) -> u64 {
+        self.rng_state
+    }
+
     /// `\Exit(4)` 累积的结局旗标（原版 `game[776] + 0x3C`，位 1..=5 对应 `w004 = 1..=5`）。
     pub const fn ending_flags_3c(&self) -> u32 {
         self.ending_flags_3c
@@ -493,6 +506,18 @@ impl Vm {
     /// 全部变量（存档 / 调试用）。
     pub fn vars(&self) -> &HashMap<String, i64> {
         &self.vars
+    }
+
+    /// 变量表的可变引用（**enhancement，非对齐原版**）。
+    ///
+    /// Backlog「回跳」要把变量表整体覆盖成快照（`\Flag` 置位、`wNNNN` 计数、
+    /// 选项回填的 `flgNNNN` 全部还原）。逐条 `set_var` 做不到「删掉快照里
+    /// 没有的键」，所以需要整表替换的入口。
+    ///
+    /// ⚠ 只在**重放定位完成之后**用：覆盖后再 `start()` 会让脚本从
+    /// 一张与快照不一致的变量表起跑。
+    pub fn vars_mut(&mut self) -> &mut HashMap<String, i64> {
+        &mut self.vars
     }
 
     /// 当前是否处于「全角数字」模式（原版 `adv+0x0B08`，由 `\CalcForm(n)` 置）。

@@ -801,6 +801,73 @@ impl AdvState {
     }
 }
 
+/// 一页对白在**那一刻**的完整快照。
+///
+/// # ⚠ enhancement：这是**新增功能**，不是对齐原版
+///
+/// 原版《银河天使》**没有** Backlog 回跳。本结构与 [`AdvDriver::rewind_to`]
+/// 是维护者要求的「真正的时间倒流」：回到某一页时，`\Flag` 置位、道具/分支
+/// 变量、背景、立绘、字号色、`\gCut` 档位全部要还原成那一刻的样子。
+///
+/// 所以下面每个字段都要回答同一个问题：**「重放/覆盖之后，玩家的画面与
+/// 之后的分支会不会变？」** 只是「看着像」不够。
+///
+/// # 字段与来源的对应（没有凭空造的字段）
+///
+/// | 本结构 | 来源 | 覆盖了什么 |
+/// |---|---|---|
+/// | `state` | [`AdvDriver::state`] 的 `Clone` | **整份** [`AdvState`]：`scene_chg`（背景）、`face_id` / `portrait_slots`（立绘）、`speaker`、`lines`、`time_minutes`、`choices`、`effects` 队列… |
+/// | `vars` | [`rt_vm::Vm::vars`] | `\Flag` 置位（`flgNNNN`）、`wNNNN` 计数、选项回填 |
+/// | `rng_seed` | [`rt_vm::Vm::rng_seed`] | `\GetRand` / `\RandJump` 的随机序列 |
+/// | `scene_id` / `page_ordinal` | [`rt_vm::Vm::current_scene`] + 调用方页计数 | 重放定位 |
+/// | `font_large` | `Backlog::current_size` | `\FontSize(n)` 的「大字」开关 |
+/// | `font_color` | `AdvDriver::pending_font_color` | `\FontColor(n)` 的待注入字色 |
+/// | `awaiting_choice` | `AdvDriver::awaiting_choice` | 「正停在选项等待玩家」 |
+/// | `row_ordinal` | `Backlog::next_row_ordinal` | 本页第一行在历史里的绝对序号（「行 → 页」定位） |
+///
+/// # 故意**不**在快照里的东西（如实记录，不假装）
+///
+/// * **BGM / SE / 语音**：音频通道状态（`ChannelSet`）不属于 `AdvState`，
+///   回跳**不会**换歌。玩家会听到「画面倒流了但音乐没倒流」。
+/// * `\gCut` 的**档位**在 `effects::Effects`（表现层）里，不在 `AdvState`
+///   也不在驱动里 —— 所以本快照同样不含它（见交付报告里的缺口清单）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageSnapshot {
+    /// 快照时 VM 所在的脚本块（`Vm::current_scene()`）。`None` = 还没有场景。
+    pub scene_id: Option<String>,
+    /// 本块内第几页（0 起）—— 重放时推进到这一页就停。
+    pub page_ordinal: u32,
+    /// VM 的随机数状态（`\GetRand` / `\RandJump` 重放要同随机）。
+    pub rng_seed: u64,
+    /// VM 变量表的全量拷贝（按变量名排序，便于比对与打印）。
+    pub vars: Vec<(String, i64)>,
+    /// 整份画面状态。
+    pub state: AdvState,
+    /// Backlog 当前「大字体」标志（`\FontSize(n)` 的 `n != 0`）。
+    pub font_large: bool,
+    /// 待注入到下一句行首的 `\c(n)`（`\FontColor(n)`）。
+    pub font_color: Option<u8>,
+    /// 驱动当时是否停在「等玩家选选项」。
+    pub awaiting_choice: bool,
+    /// 本页第一行在 Backlog 历史里的绝对序号（`Backlog::next_row_ordinal`）。
+    pub row_ordinal: u64,
+}
+
+impl PageSnapshot {
+    /// 这一页的第一行文本（诊断/测试用；`None` = 空页）。
+    pub fn first_line(&self) -> Option<&str> {
+        self.state.lines.first().map(String::as_str)
+    }
+}
+
+/// 重放定位时允许的最大 `advance()` 次数。
+///
+/// 一个场景正常只有几十页，正常脚本连 100 次都用不到。给一个远大于
+/// 真实规模的硬上限，是为了让「快照里的 `page_ordinal` 永远到不了」
+/// （脚本被改过 / 前缀分支不同）表现为**明确错误**，而不是无限循环卡死
+/// 在玩家的点击回调里。
+pub const REPLAY_STEP_LIMIT: usize = 20_000;
+
 /// 驱动一个脚本的执行，并把动作累积成画面状态。
 pub struct AdvDriver {
     vm: Vm,
@@ -1198,6 +1265,164 @@ impl AdvDriver {
     /// 当前画面状态。
     pub fn state(&self) -> &AdvState {
         &self.state
+    }
+
+    /// 待注入到下一句行首的字色（`\FontColor(n)`）。
+    pub const fn pending_font_color(&self) -> Option<u8> {
+        self.pending_font_color
+    }
+
+    /// 是否正停在「等玩家选选项」。
+    pub const fn awaiting_choice(&self) -> bool {
+        self.awaiting_choice
+    }
+
+    /// 拍一份**页快照**（enhancement；原版没有回跳，所以也没有这个函数）。
+    ///
+    /// `page_ordinal` / `font_large` / `row_ordinal` 由调用方给：
+    ///
+    /// * `page_ordinal`：`AdvScene` 自己数的「本块第几页」；
+    /// * `font_large`：`Backlog::current_size().bit()` —— 字号档位存在
+    ///   Backlog 里（它是 `AdvScene+0x25CE` 的移植），不在驱动里；
+    /// * `row_ordinal`：`Backlog::next_row_ordinal()` —— 本页第一行的绝对序号。
+    ///
+    /// 驱动只负责「把手里有的整份搬出来」，不参与那些计数。
+    pub fn capture_page_snapshot(
+        &self,
+        page_ordinal: u32,
+        font_large: bool,
+        row_ordinal: u64,
+    ) -> PageSnapshot {
+        let mut vars: Vec<(String, i64)> =
+            self.vm.vars().iter().map(|(k, v)| (k.clone(), *v)).collect();
+        // 排序：快照要能逐字段比对与打印（`HashMap` 迭代序每次运行不同）。
+        vars.sort_by(|a, b| a.0.cmp(&b.0));
+        PageSnapshot {
+            // 用 [`AdvDriver::current_scene`]（`脚本#场景` 的限定形式）：裸场景键
+            // 在不同脚本间可能重名，重放时 `Vm::start` 会解析到**另一个** 场景。
+            scene_id: self.current_scene(),
+            page_ordinal,
+            rng_seed: self.vm.rng_seed(),
+            vars,
+            state: self.state.clone(),
+            font_large,
+            font_color: self.pending_font_color,
+            awaiting_choice: self.awaiting_choice,
+            row_ordinal,
+        }
+    }
+
+    /// 回到某一份页快照（enhancement）。
+    ///
+    /// # 流程（与维护者拍板的三条一一对应）
+    ///
+    /// ```text
+    /// ① 摘掉音频通道 ──────────→ 「静默推进」：重放的 \Bgm/\Se/\Voice 全部落空
+    /// ② 清瞬态字段 ───────────→ 上一轮的 \Exit/\movie 事件、语音释放、章节三态机
+    /// ③ 变量表整体覆盖 ───────→ \Flag / wNNNN / 选项回填全部回到那一刻
+    /// ④ set_rng_seed ────────→ 重放走同一条随机分支
+    /// ⑤ start(scene) + 推进到 page_ordinal 那页 ─→ 定位
+    /// ⑥ 用快照整体覆盖 AdvState → 防重放副作用残留（逐字段一致由测试钉住）
+    /// ⑦ 接回音频通道 ────────→ 之后的指令照常出声
+    /// ```
+    ///
+    /// # 为什么第 ⑥ 步不省
+    ///
+    /// 重放到同一页时，驱动**重新执行**了这段脚本的全部副作用（`side_effects`
+    /// 计数、`effects` 队列、`chapter_title`、`last_exit_n` …）。这些重复执行
+    /// 出来的值与快照**可能不同**（例如 `\gCut` 只入队一次、队列已被表现层取走）。
+    /// 只要有一项残留，玩家就会看到「画面倒流了但某个字段还是新的」。
+    /// 所以定位成功之后**整份覆盖**，把重放的作用严格限制在「VM 的 pc 与场景」。
+    ///
+    /// # 返回
+    ///
+    /// 实际重放的页数（`page_ordinal + 1`）。错误时返回人话原因，
+    /// 且**不保证**已经推进到哪儿 —— 调用方应按「失败就什么都不做」处理：
+    /// 本函数出错时会把 `AdvState` 留在错误现场（重放到一半），
+    /// 所以 [`crate::modes::adv::AdvScene`] 只在成功后才提交截断。
+    pub fn rewind_to(&mut self, snapshot: &PageSnapshot) -> Result<u32, String> {
+        let Some(scene) = snapshot.scene_id.as_deref() else {
+            return Err("快照没有场景 ID（拍快照时 VM 还没启动），不能回跳".to_owned());
+        };
+        // ① 静默：把音频通道摘下（期间的 \Bgm/\Se/\Voice 不发声）。
+        let audio = self.audio.take();
+        // ② 清瞬态。
+        self.deferred = None;
+        self.pending_exit = None;
+        self.pending_movie = None;
+        self.pending_blocking = None;
+        self.pending_chapter_jump = false;
+        self.voice_release_pending = false;
+        self.chapter_step = ChapterStep::Idle;
+        self.awaiting_choice = false;
+        self.pending_font_color = snapshot.font_color;
+        self.state = AdvState::default();
+        // ③ 变量表整体覆盖（不是逐条 set：快照里**没有**的键必须消失）。
+        {
+            let vars = self.vm.vars_mut();
+            vars.clear();
+            for (key, value) in &snapshot.vars {
+                vars.insert(key.clone(), *value);
+            }
+        }
+        // ④ 随机种子。
+        self.vm.set_rng_seed(snapshot.rng_seed);
+        // ⑤ 从场景开头重放。
+        if let Err(e) = self.vm.start(scene) {
+            self.audio = audio;
+            return Err(format!("回跳到 {scene} 失败：{e}"));
+        }
+        let target = snapshot.page_ordinal as i64;
+        let mut current: i64 = -1;
+        let mut steps = 0usize;
+        while current < target {
+            steps += 1;
+            if steps > REPLAY_STEP_LIMIT {
+                self.audio = audio;
+                return Err(format!(
+                    "重放 {scene} 超过 {REPLAY_STEP_LIMIT} 步仍未到第 {target} 页（当前第 {} 页）",
+                    current + 1
+                ));
+            }
+            match self.advance() {
+                Ok(Advance::NextLine) => current += 1,
+                // 重放中途遇到选项：按快照里回填的 `flgNNNN` 选回**同一条**分支。
+                Ok(Advance::Choices(options)) => {
+                    let Some(index) = (0..options.len())
+                        .find(|&i| self.vm.var(&format!("flg{i:04}")) == 1)
+                    else {
+                        self.audio = audio;
+                        return Err(format!(
+                            "重放 {scene} 时遇到 {} 个选项，但快照里没有对应的 flg 回填",
+                            options.len()
+                        ));
+                    };
+                    if let Err(e) = self.choose(index) {
+                        self.audio = audio;
+                        return Err(format!("重放选项失败：{e}"));
+                    }
+                }
+                Ok(Advance::End) => {
+                    self.audio = audio;
+                    return Err(format!(
+                        "重放 {scene} 只走到第 {} 页（目标第 {target} 页）就结束了",
+                        current + 1
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.audio = audio;
+                    return Err(format!("重放 {scene} 时 VM 报错：{e}"));
+                }
+            }
+        }
+        // ⑥ 整体覆盖成快照（防重放副作用残留）。
+        self.state = snapshot.state.clone();
+        self.awaiting_choice = snapshot.awaiting_choice;
+        self.pending_font_color = snapshot.font_color;
+        // ⑦ 接回音频。
+        self.audio = audio;
+        Ok((current + 1) as u32)
     }
 
     /// 可用场景 ID 列表。
@@ -6477,6 +6702,216 @@ mod playability_e2e_tests {
         assert!(
             d.state().lines[1].starts_with("\\c(3)"),
             "折行后的第二行也应继承 \\c(3)，got {:?}",
+            d.state().lines
+        );
+    }
+}
+
+/// Backlog「回跳」（★ enhancement：维护者新增功能，原版没有）—— 驱动层判据。
+///
+/// 本模块钉住三件事：
+///
+/// 1. 回跳之后 [`AdvState`] 与快照**逐字段相等**（背景 / 立绘 / 说话人 / 字号色）；
+/// 2. VM 变量（`\Flag` / `wNNNN`）与随机种子被还原（真倒流，不是「看着像」）；
+/// 3. 目标页到不了时**报错**而不是静默落在别的页。
+#[cfg(test)]
+mod rewind_tests {
+    use super::*;
+
+    /// 三页脚本，每页的状态都不同（说话人 / 背景 / 立绘 / 字色）。
+    ///
+    /// ⚠ 台词文本故意用 **ASCII**：脚本里的中日文要走 `codepage` 解码
+    /// （CP932/CP936 由运行期决定），单测里用它会让「文本内容断言」
+    /// 依赖代码页设置 —— 这批测试关心的是**状态还原**，不是代码页。
+    const SRC: &str = "IDS0001:{\n\
+\\Speaker(12)\n\\SceneChg(3,531,0,0,0,0,0)\n\\Face(101,141,0,107)\n\\FontColor(3)\n@1(\nPAGE-1\n@@)\n\
+\\Speaker(20)\n\\SceneChg(3,530,0,0,0,0,0)\n\\Face(102,11,22,33)\n\\FontColor(5)\n@1(\nPAGE-2\n@@)\n\
+@1(\nPAGE-3\n@@)\n}/";
+
+    fn driver() -> AdvDriver {
+        let script = scn_parser::parse(SRC).expect("测试脚本应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("测试脚本应能启动");
+        d
+    }
+
+    /// 继续往下读 `count` 页（跳过事件与帧成本）。
+    ///
+    /// `\Face` 等指令原版状态码非 0 ⇒ 每条吃一帧（[`Advance::FrameCost`]），
+    /// 所以「一次 advance = 一页」不成立，必须按 `NextLine` 数页。
+    ///
+    /// ⚠ 计数是**相对当前读位**的（不是绝对页号）：`AdvDriver` 没有「回到某页」
+    /// 的接口，测试只能从当前位置一页一页数。
+    fn pages(d: &mut AdvDriver, count: usize) {
+        let mut seen = 0usize;
+        for _ in 0..200 {
+            if seen >= count {
+                return;
+            }
+            match d.advance().expect("应能推进") {
+                Advance::NextLine => seen += 1,
+                Advance::End => panic!("脚本在读完第 {seen} / {count} 页前就结束了"),
+                _ => {}
+            }
+        }
+        panic!("推进 200 步仍未读满 {count} 页");
+    }
+
+    /// ★ 回跳之后 `AdvState` 必须与快照**逐字段相等**。
+    ///
+    /// 钉住的决策：维护者第一条「副作用一起回退」—— 背景（`scene_chg`）、
+    /// 立绘（`face_id` / `portrait_slots`）、说话人、字色全部回到那一刻。
+    ///
+    /// 变异：
+    /// - 把 `rewind_to` 结尾的 `self.state = snapshot.state.clone()` 删掉 ⇒
+    ///   本条变红（重放出来的 `scene_chg_seq` / `effects` 与快照不同）；
+    /// - 把整份覆盖改成「只覆盖 `lines`」⇒ 本条变红（背景停在第三页的 530）。
+    #[test]
+    fn rewind_restores_adv_state_field_by_field() {
+        let mut d = driver();
+        d.set_var("flg0001", 1);
+        d.set_var("w0007", 42);
+        pages(&mut d, 2);
+        let snap = d.capture_page_snapshot(1, true, 4);
+        let state_at_snapshot = d.state().clone();
+        assert_eq!(snap.state, state_at_snapshot, "快照必须存下整份状态");
+
+        // 继续往后读，并改掉一切能改的东西。
+        d.set_var("flg0001", 0);
+        d.set_var("flg0002", 1);
+        d.set_var("w0007", 99);
+        pages(&mut d, 1);
+        assert_ne!(d.state(), &state_at_snapshot, "第 3 页状态必须与第 2 页不同");
+
+        let replayed = d.rewind_to(&snap).expect("必须能回跳");
+        assert_eq!(replayed, 2, "回放到第 2 页（ordinal 1）⇒ 共 2 页");
+        assert_eq!(
+            d.state(),
+            &state_at_snapshot,
+            "回跳后 AdvState 必须与快照逐字段相等（整份 PartialEq）"
+        );
+        // 逐项点名：整份相等也怕将来有人给 AdvState 加字段后 PartialEq 漏掉。
+        assert_eq!(d.state().scene_chg, snap.state.scene_chg, "背景（\\SceneChg）");
+        assert_eq!(
+            d.state().scene_chg.map(|s| s.bg_id),
+            Some(530),
+            "背景必须回到第 2 页的 530（不是第 3 页/第 1 页）"
+        );
+        assert_eq!(d.state().face_id, snap.state.face_id, "小头像（\\Face arg1）");
+        assert_eq!(
+            d.state().portrait_slots, snap.state.portrait_slots,
+            "立绘三槽"
+        );
+        assert_eq!(d.state().speaker, snap.state.speaker, "说话人");
+        assert_eq!(
+            d.state().lines, snap.state.lines,
+            "这一屏台词必须回到那一刻"
+        );
+        // 字色：`\FontColor(n)` 的值在**下一句**到来时被烘进行首（`\c(n)`），
+        // 所以快照里已消费的值是 `None`；真正该还原的是「待注入值」本身。
+        assert_eq!(
+            d.pending_font_color(),
+            snap.font_color,
+            "待注入字色（\\FontColor）必须与快照一致"
+        );
+        assert!(
+            snap.state.lines.iter().any(|l| l.starts_with("\\c(5)")),
+            "第 2 页的字色必须已烘进行首（\\c(5)），实际 {:?}",
+            snap.state.lines
+        );
+        assert_eq!(d.var("flg0001"), 1, "\\Flag 置位必须还原");
+        assert_eq!(d.var("flg0002"), 0, "快照之后才置的旗标必须消失");
+        assert_eq!(d.var("w0007"), 42, "道具/计数变量必须还原");
+    }
+
+    /// ★ 随机种子必须还原 —— 否则回跳之后 `\RandJump` 会走到另一条分支。
+    ///
+    /// 钉住的决策：重放要「同一个世界线」。这条只有读 `vm.rng_seed()` 才能钉，
+    /// 外部行为（画面）看不出来。
+    #[test]
+    fn rewind_restores_rng_seed() {
+        let mut d = driver();
+        d.vm.set_rng_seed(0x1234_5678_9ABC_DEF0);
+        pages(&mut d, 1);
+        let snap = d.capture_page_snapshot(0, false, 0);
+        assert_eq!(snap.rng_seed, 0x1234_5678_9ABC_DEF0);
+        d.vm.set_rng_seed(7);
+        d.rewind_to(&snap).expect("必须能回跳");
+        assert_eq!(
+            d.vm.rng_seed(),
+            0x1234_5678_9ABC_DEF0,
+            "回跳后必须用同一随机种子重放"
+        );
+    }
+
+    /// 目标页到不了时必须**报错**，不能静默停在第 N 页就返回 Ok。
+    ///
+    /// 玩家可见症状（若静默兜底）：「点了回跳，画面回到了另一页」。
+    #[test]
+    fn rewind_to_unreachable_page_is_an_error() {
+        let mut d = driver();
+        pages(&mut d, 1);
+        let snapshot = d.capture_page_snapshot(9, false, 0);
+        let err = d
+            .rewind_to(&snapshot)
+            .expect_err("第 9 页不存在，必须报错");
+        assert!(
+            err.contains("只走到第"),
+            "错误信息必须能定位（说出走到了第几页），实际：{err}"
+        );
+    }
+
+    /// ★ 第 ⑥ 步「整份覆盖」必须**赢过重放**（不是靠重放恰好算对）。
+    ///
+    /// 钉住的决策：回跳的语义是「回到**快照**那一刻」，不是「回到重放出来的那一刻」。
+    /// 真实脚本里两者通常相等（同一份脚本 + 同一变量表 + 同一随机种子），
+    /// 所以这里人工把快照里的两个字段改成重放不可能产出的值：
+    /// `scene_chg.bg_id = 999`（脚本里没有这张背景）与 `time_minutes = 1234`
+    /// （脚本里没有 `\TimeSet`）。
+    ///
+    /// 若把 `rewind_to` 结尾的 `self.state = snapshot.state.clone()` 删掉（变异 C），
+    /// 重放会算出脚本里真实的 531 / `None`，本条立刻变红。这条同时证明
+    /// 「覆盖」不是「重放已经对了所以可以不写」的冗余代码。
+    #[test]
+    fn snapshot_override_wins_over_replayed_state() {
+        let mut d = driver();
+        pages(&mut d, 1);
+        let mut snapshot = d.capture_page_snapshot(0, false, 0);
+        snapshot.state.scene_chg = Some(SceneChange { bg_id: 999, x: 7, y: 8 });
+        snapshot.state.time_minutes = Some(1234);
+        d.rewind_to(&snapshot).expect("必须能回跳");
+        assert_eq!(
+            d.state().scene_chg,
+            snapshot.state.scene_chg,
+            "回跳落点必须是**快照**，不是重放算出来的那个"
+        );
+        assert_eq!(d.state().time_minutes, Some(1234));
+    }
+
+    /// 回跳之后**继续读**，下一页必须还是「被丢弃的那一页」——
+    /// 也就是 VM 的位置真的退回去了，而不只是状态被覆盖。
+    #[test]
+    fn after_rewind_reading_continues_from_the_next_page() {
+        let mut d = driver();
+        pages(&mut d, 1);
+        let snap = d.capture_page_snapshot(0, false, 0);
+        pages(&mut d, 2);
+        d.rewind_to(&snap).expect("必须能回跳");
+        let mut current = 0i64;
+        for _ in 0..200 {
+            match d.advance().expect("应能推进") {
+                Advance::NextLine => {
+                    current += 1;
+                    break;
+                }
+                Advance::End => panic!("回跳之后脚本直接结束了"),
+                _ => {}
+            }
+        }
+        assert_eq!(current, 1);
+        assert!(
+            d.state().lines.iter().any(|l| l.contains("PAGE-2")),
+            "回跳后应重新读到「PAGE-2」，实际 {:?}",
             d.state().lines
         );
     }

@@ -2720,6 +2720,14 @@ impl SceneState {
                 println!("             → 下一章（标题模式里没有章节推进，回标题）");
                 self.leave_via_history_or(DEFAULT_TITLE_SCENE.to_owned());
             }
+            DialogAction::RewindTo { .. } => {
+                // ★ enhancement（原版没有）：Backlog「回跳」只属于 ADV 场景。
+                //
+                // 标题模式拿到它说明**接线错了**（标题没有 Backlog），
+                // 所以这里明确说一句而不是静默忽略 —— 静默会让「点了是没反应」
+                // 变成查不出来的问题。
+                eprintln!("             → [DIALOG] RewindTo 只属于 ADV 的 Backlog，标题模式忽略");
+            }
         }
     }
 

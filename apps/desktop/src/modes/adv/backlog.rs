@@ -121,6 +121,9 @@
 
 #![allow(dead_code, reason = "Backlog 已实现，将在后续步骤接入 modes/adv/mod.rs")]
 
+use crate::adv_driver::PageSnapshot;
+
+
 /// 原版环形缓冲槽位数（`100 * 516 B` @ `this+9916`）。
 pub(crate) const RING: usize = 100;
 
@@ -220,6 +223,38 @@ pub(crate) struct Backlog {
     wrapped: bool,
     write: usize,
     read: usize,
+    /// **累计推入过的行数**（单调递增，永不回退）。
+    ///
+    /// # 为什么需要（enhancement，非对齐原版）
+    ///
+    /// 回跳要回答两个问题：「这一行在整个历史里排第几」（用来把
+    /// 单击的行映射到页快照）与「截断到这一行之后还剩几行」。
+    /// 原版的 `write`/`read`/`wrapped` 只描述**环内下标**，
+    /// 环回绕后下标会重复，无法区分「同一槽位的前后两圈」。
+    ///
+    /// 所以另存一个绝对序号：**最旧的一行**编号是
+    /// `total_rows - len()`，下标 `idx` 的绝对序号由
+    /// [`Backlog::ordinal_of_slot`] 换算。
+    total_rows: u64,
+    /// 与文本槽**并行**的页快照环（enhancement，非对齐原版）。
+    ///
+    /// # 容量与淘汰
+    ///
+    /// 与文本环同一个常量 [`RING`]（100），先进先出：第 101 页进来时
+    /// 最旧那一页的快照被丢弃 —— 与文本槽回绕是同一个节奏。
+    ///
+    /// # 为什么是「一页一条」而不是「一行一条」
+    ///
+    /// 一页对白在文本环里占 **2..n 个槽**（名字行 + 正文行 + 页尾空槽），
+    /// 而「回跳」的落点是**页**（脚本里的一屏），不是某一行。
+    /// 所以快照按页存，单击某一行时先换算成「它属于哪一页」。
+    ///
+    /// # 为什么不用「与文本槽同下标的数组」
+    ///
+    /// 那样每页要占好几格、且页首行的槽位在回绕时会被后面页的正文行覆盖，
+    /// 于是「这一格有没有快照」与「这一行是不是页首」两件事会纠缠在一起。
+    /// 用一条独立队列，`row_ordinal` 把页和行对上，回绕/截断都不会错位。
+    snapshots: std::collections::VecDeque<PageSnapshot>,
 }
 
 impl Default for Backlog {
@@ -240,6 +275,8 @@ impl Backlog {
             wrapped: false,
             write: 0,
             read: 0,
+            total_rows: 0,
+            snapshots: std::collections::VecDeque::with_capacity(Self::RING),
         }
     }
 
@@ -292,10 +329,48 @@ impl Backlog {
     /// 第 16 字节若正好是双字节字符的前半，就退到 15 —— 否则会写出一个坏尾字节，
     /// 渲染成 `U+FFFD`。真实名表最长 12 B（「对立的作业员」6 字），碰不到上限。
     pub(crate) fn push_page(&mut self, name: Option<&str>, lines: &[String]) {
+        self.push_page_inner(name, lines, None);
+    }
+
+    /// 推入一整页对白，**同时存一份页快照**（enhancement，非对齐原版）。
+    ///
+    /// 文本行为与 [`Backlog::push_page`] **一字不差**（同一个内层函数），
+    /// 唯一区别是这一页在快照环里占一格。
+    ///
+    /// # 时机
+    ///
+    /// 调用点就是 `AdvScene::begin_page` —— 与文本推入**同一个时机**，
+    /// 所以「第 N 行」与「第 M 页快照」永远来自同一次翻页，不会错配。
+    ///
+    /// # `snapshot.row_ordinal` 由谁填
+    ///
+    /// 调用方必须填 [`Backlog::next_row_ordinal`]（= 本页第一行的绝对序号）。
+    /// 这里**不替调用方改**它：快照是「那一刻的画面」，篡改它的定位字段
+    /// 就等于让「行 → 页」的映射与实际文本脱钩。
+    pub(crate) fn push_page_snapshotted(
+        &mut self,
+        name: Option<&str>,
+        lines: &[String],
+        snapshot: PageSnapshot,
+    ) {
+        self.push_page_inner(name, lines, Some(snapshot));
+    }
+
+    fn push_page_inner(
+        &mut self,
+        name: Option<&str>,
+        lines: &[String],
+        snapshot: Option<PageSnapshot>,
+    ) {
         // 与原版一致：整页没有正文时不进这条路径（原版 `0x00424F97 test al,al`
         // 取不到文本就 `je 0x4250EC`，只写页尾空槽；调用方在空页时本来也不会调）。
         if lines.is_empty() {
             return;
+        }
+        // 快照与文本**同一时机、同一页**：放在「确认这一页真有正文」之后，
+        // 「先存快照、再发现是空页」那种半截状态就不存在。
+        if let Some(snapshot) = snapshot {
+            self.store_snapshot(snapshot);
         }
         if let Some(name) = name {
             let name = gbk_name_prefix(name, NAME_BYTES);
@@ -389,10 +464,165 @@ impl Backlog {
 
     fn advance_write(&mut self) {
         self.write += 1;
+        self.total_rows = self.total_rows.saturating_add(1);
         if self.write >= Self::RING {
             self.write = 0;
             self.wrapped = true;
         }
+    }
+
+    // ───────────────────── 回跳（enhancement，非对齐原版）的支撑接口 ─────────────────────
+
+    /// 当前历史里有多少行（= 环内有效行数）。
+    pub(crate) fn len(&self) -> usize {
+        if self.wrapped {
+            Self::RING
+        } else {
+            self.write
+        }
+    }
+
+    /// **本页第一行**的绝对序号 —— 存快照时填进 [`PageSnapshot::row_ordinal`]。
+    pub(crate) fn next_row_ordinal(&self) -> u64 {
+        self.total_rows
+    }
+
+    /// 最旧那一行的绝对序号（空缓冲时等于 `total_rows`）。
+    pub(crate) fn oldest_ordinal(&self) -> u64 {
+        self.total_rows.saturating_sub(self.len() as u64)
+    }
+
+    /// 某个环内下标的**绝对序号**。
+    ///
+    /// 未回绕时下标即序号（起点 0）；回绕后最旧行在 `write`，所以
+    /// `(idx + RING - write) % RING` 是它在当前窗口里的第几行。
+    pub(crate) fn ordinal_of_slot(&self, idx: usize) -> Option<u64> {
+        if idx >= Self::RING || self.is_empty() {
+            return None;
+        }
+        let chrono = if self.wrapped {
+            (idx + Self::RING - self.write) % Self::RING
+        } else {
+            if idx >= self.write {
+                return None;
+            }
+            idx
+        };
+        Some(self.oldest_ordinal() + chrono as u64)
+    }
+
+    /// 第 `offset` 个**可见行**（0 = 游标所指那一行）的环内下标。
+    ///
+    /// 与 [`Backlog::visible_lines_styled`] 的遍历**同一套游标推进**，
+    /// 保证「玩家看到第几行」与「点第几行回跳到哪」不会差一格。
+    pub(crate) fn visible_slot_index(&self, offset: usize) -> Option<usize> {
+        if self.is_empty() || offset >= VISIBLE_LINES {
+            return None;
+        }
+        let idx = if self.wrapped {
+            (self.read + offset) % Self::RING
+        } else {
+            self.read + offset
+        };
+        if idx >= Self::RING || idx == self.write {
+            return None;
+        }
+        Some(idx)
+    }
+
+    /// 第 `offset` 个可见行的绝对序号。
+    pub(crate) fn ordinal_of_visible_offset(&self, offset: usize) -> Option<u64> {
+        self.ordinal_of_slot(self.visible_slot_index(offset)?)
+    }
+
+    /// 找到「包含这一行的那一页」的快照（`row_ordinal <= ordinal` 里最新的那条）。
+    ///
+    /// 返回 `None` = 这一页已经没有快照了（回绕淘汰 / 快照未存）。
+    /// 调用方**必须**把 `None` 当成「不能回跳」处理，不能兜底到别的页 ——
+    /// 那会让玩家点第 3 行却跳到第 1 页。
+    pub(crate) fn page_snapshot_at_or_before(&self, ordinal: u64) -> Option<&PageSnapshot> {
+        self.snapshots
+            .iter()
+            .rev()
+            .find(|snap| snap.row_ordinal <= ordinal)
+    }
+
+    /// 存一份页快照，满 [`RING`] 页就丢最旧的一页（与文本槽回绕同一节奏）。
+    fn store_snapshot(&mut self, snapshot: PageSnapshot) {
+        while self.snapshots.len() >= Self::RING {
+            self.snapshots.pop_front();
+        }
+        self.snapshots.push_back(snapshot);
+    }
+
+    /// 当前快照环里还剩几条（测试/诊断用）。
+    pub(crate) fn snapshot_count(&self) -> usize {
+        self.snapshots.len()
+    }
+
+    /// 当前快照环里全部页快照（按页的先后顺序，测试/诊断用）。
+    pub(crate) fn snapshots(&self) -> impl Iterator<Item = &PageSnapshot> {
+        self.snapshots.iter()
+    }
+
+    /// 历史按**时间顺序**展开（最旧 → 最新），带每行的字号位。
+    pub(crate) fn history(&self) -> Vec<(String, bool)> {
+        let n = self.len();
+        let mut out = Vec::with_capacity(n);
+        for chrono in 0..n {
+            let idx = if self.wrapped {
+                (self.write + chrono) % Self::RING
+            } else {
+                chrono
+            };
+            out.push((self.slots[idx].clone(), self.large_bits[idx]));
+        }
+        out
+    }
+
+    /// 截断历史：**保留**最旧起 `keep` 行，其余全丢（enhancement）。
+    ///
+    /// # 语义（与回跳配套）
+    ///
+    /// 玩家单击第 `k` 行（0 起）⇒ 保留 `0..=k` 共 `k+1` 行，
+    /// `k+1` 之后的行（也就是「那一句之后」）全部丢弃。
+    /// 这正是维护者拍板的第二条「历史截断」。
+    ///
+    /// # 为什么要重新排布，而不是只挪 `write`
+    ///
+    /// 环回绕后「保留前 keep 行」在环里是**两段**（尾部 + 头部）。
+    /// 只改 `write` 会让 `wrapped` 标志与真实行数脱钩（`wrapped == false`
+    /// 但最旧行不在 0 号槽），之后 `prev()`/`next()`/渲染全都会错位。
+    /// 所以这里按时间顺序把保留的行**重排进 0..keep**，把环恢复成
+    /// 「未回绕」的标准形态。行数上限 100，搬运成本可忽略。
+    ///
+    /// 绝对序号（`total_rows`）**不减**：截断只丢弃「未来」，不改变
+    /// 已发生行的编号，否则快照里的 `row_ordinal` 全部要重算。
+    ///
+    /// 返回实际保留的行数。
+    pub(crate) fn truncate_through(&mut self, keep: usize) -> usize {
+        let oldest = self.oldest_ordinal();
+        let all = self.history();
+        let keep = keep.min(all.len());
+        for i in 0..keep {
+            self.slots[i] = all[i].0.clone();
+            self.large_bits[i] = all[i].1;
+        }
+        for i in keep..Self::RING {
+            self.slots[i].clear();
+            self.large_bits[i] = false;
+        }
+        self.write = keep % Self::RING;
+        self.wrapped = keep >= Self::RING;
+        if self.wrapped {
+            self.write = 0;
+        }
+        self.read = 0;
+        // 快照环同步截断：只保留「页首行仍在这段历史里」的页。
+        // 上界是**保留区间的末端**（绝对序号），超过它的页整页都已被丢弃。
+        let end = oldest + keep as u64;
+        self.snapshots.retain(|snap| snap.row_ordinal < end);
+        keep
     }
 
     /// 打开 Backlog 并定位初始 `read` 游标（`sub_425BA0`）。
@@ -616,6 +846,50 @@ pub(crate) fn gbk_name_prefix(text: &str, max_bytes: usize) -> &str {
         used += width;
     }
     text
+}
+
+// ─────────────────────── 单击命中的行号（enhancement，非对齐原版） ───────────────────────
+
+/// `BS_WIN`（`pabwin.t32`）的矩形：`x=61 y=7 w=523 h=454`（`docs/11` §6.2）。
+///
+/// 行盒的**右边界**取它的右边（`61 + 523 = 584`）：Backlog 的 17 行文本对象
+/// 只给了起点 x（`0x00422E56 push 0x5C`），宽度由窗口决定，所以行盒的可点
+/// 区域就是「从文本起点到窗内右边」。
+pub(crate) const BS_WIN_RIGHT: f32 = 584.0;
+
+/// 把一次鼠标单击的 640×480 设计坐标换算成 Backlog 的**可见行号**（0 起）。
+///
+/// # 版式来源（不是另写一份常量）
+///
+/// 直接读 [`crate::adv_driver::DialogueLayout::BACKLOG`]：`x = 92`、`y0 = 36`、
+/// `line_height = 24`、`line_cap = 17`。这些值本身由
+/// `backlog_layout_matches_machine_code` 钉住（`0x00422E4B` / `0x00422E56`），
+/// 所以命中测试与真实绘制**共用同一组数**，不会「画在 36、点在 40」。
+///
+/// # 边界
+///
+/// 行盒是**左闭右开**的 `[y0 + 24k, y0 + 24k + 24)`，`x ∈ [92, 584)`：
+///
+/// * 点在行与行之间的缝隙上 —— 缝隙被算进**上一行**（行距恰等于行盒高，
+///   所以只在行盒下边界正好落在下一行起点时才有缝隙，实际不存在）
+/// * 点在 `y = 444`（第 16 行行盒下边界）或更低 —— **不算任何一行**
+/// * 点在 `x < 92`（窗左边距）或 `x >= 584`（窗右外）—— **不算任何一行**
+/// * `y` 为负数 / NaN —— 不算任何一行（`NaN` 的比较恒假，天然落空）
+pub(crate) fn row_at(x: f32, y: f32) -> Option<usize> {
+    let layout = crate::adv_driver::DialogueLayout::BACKLOG;
+    let x0 = layout.x as f32;
+    if !(x0..BS_WIN_RIGHT).contains(&x) {
+        return None;
+    }
+    let top = layout.y0 as f32;
+    if y < top {
+        return None;
+    }
+    let row = ((y - top) / layout.line_height as f32) as usize;
+    if row >= layout.line_cap {
+        return None;
+    }
+    Some(row)
 }
 
 #[cfg(test)]
@@ -1164,5 +1438,183 @@ mod tests {
         assert!(bl.open());
         assert!(!bl.can_prev(), "只有 1 页时 ↑ 必须禁用");
         assert!(!bl.can_next(), "只有 1 页时 ↓ 也禁用（已在最新端）");
+    }
+}
+
+/// Backlog「回跳」（★ enhancement：维护者新增功能，原版没有）的支撑判据。
+///
+/// 这里只测 [`Backlog`] 这一层：快照环回绕、行 → 页定位、截断、单击命中。
+/// 「真的倒流」在 `adv_driver::rewind_tests` 与 `modes::adv` 的集成测试里。
+#[cfg(test)]
+mod rewind_tests {
+    use super::*;
+    use crate::adv_driver::AdvState;
+
+    /// 造一份最小页快照（内容不重要，定位字段才是被测对象）。
+    fn snap(page_ordinal: u32, row_ordinal: u64) -> PageSnapshot {
+        PageSnapshot {
+            scene_id: Some("0110#IDS0101".to_owned()),
+            page_ordinal,
+            rng_seed: 0x1234,
+            vars: Vec::new(),
+            state: AdvState::default(),
+            font_large: false,
+            font_color: None,
+            awaiting_choice: false,
+            row_ordinal,
+        }
+    }
+
+    /// 推入一页（1 行正文 + 页尾空槽 = 2 个槽），并带一份页快照。
+    fn push_one(bl: &mut Backlog, page: u32) {
+        let row_ordinal = bl.next_row_ordinal();
+        let lines = vec![format!("P{page}")];
+        bl.push_page_snapshotted(None, &lines, snap(page, row_ordinal));
+    }
+
+    /// ★ 快照环与文本槽**同步回绕**：写 101 页之后第 1 页的快照必须被淘汰。
+    ///
+    /// 钉住的决策：快照容量与文本环同为 [`RING`]（100），先进先出。
+    ///
+    /// 变异：把 `store_snapshot` 里的 `while ... pop_front()` 删掉
+    /// （改成无限增长）⇒ 本条变红（`snapshot_count() == 101` 且首条是第 0 页）。
+    #[test]
+    fn snapshot_ring_wraps_in_step_with_text_ring() {
+        let mut bl = Backlog::new();
+        for page in 0..101u32 {
+            push_one(&mut bl, page);
+        }
+        assert!(bl.cursors().2, "文本环必须已经回绕");
+        assert_eq!(bl.len(), RING, "文本环保留最新 100 行");
+        assert_eq!(bl.snapshot_count(), RING, "快照环也只能留 100 页");
+        let kept: Vec<u32> = bl.snapshots().map(|s| s.page_ordinal).collect();
+        assert_eq!(kept.first().copied(), Some(1), "第 0 页的快照必须被淘汰");
+        assert_eq!(kept.last().copied(), Some(100), "最新一页必须在");
+        assert_eq!(kept.len(), RING);
+    }
+
+    /// 页快照的 `row_ordinal` 必须等于「本页第一行的绝对序号」。
+    ///
+    /// 每页 2 个槽（1 行正文 + 页尾空槽），所以第 N 页的首行序号是 `2N`。
+    /// 这条钉住的是「`next_row_ordinal()` 在**推入之前**取」—— 若在推入之后取，
+    /// 整条「行 → 页」映射会整体偏移，玩家点第 3 行会跳到下一页。
+    #[test]
+    fn snapshot_row_ordinals_point_at_each_page_first_row() {
+        let mut bl = Backlog::new();
+        for page in 0..3u32 {
+            push_one(&mut bl, page);
+        }
+        let rows: Vec<u64> = bl.snapshots().map(|s| s.row_ordinal).collect();
+        assert_eq!(rows, vec![0, 2, 4]);
+    }
+
+    /// ★ 行 → 页：单击第 0 行落到第 0 页，单击第 2 行落到第 1 页（页的**正文**行）。
+    #[test]
+    fn click_row_maps_to_its_page_snapshot() {
+        let mut bl = Backlog::new();
+        for page in 0..2u32 {
+            push_one(&mut bl, page);
+        }
+        assert!(bl.open());
+        // 第 0 行 = 第 0 页正文；第 1 行 = 第 0 页页尾空槽；第 2 行 = 第 1 页正文。
+        assert_eq!(bl.ordinal_of_visible_offset(0), Some(0));
+        assert_eq!(bl.ordinal_of_visible_offset(2), Some(2));
+        let p0 = bl
+            .page_snapshot_at_or_before(0)
+            .expect("第 0 行必须有页快照");
+        assert_eq!(p0.page_ordinal, 0);
+        let p1 = bl
+            .page_snapshot_at_or_before(2)
+            .expect("第 2 行必须有页快照");
+        assert_eq!(p1.page_ordinal, 1, "单击第 2 行必须落到第 1 页");
+    }
+
+    /// ★ 历史截断：跳回第 1 条（0 起第 0 行）⇒ 长度恰为 1，之后的都没了。
+    #[test]
+    fn truncate_keeps_exactly_the_clicked_row_and_before() {
+        let mut bl = Backlog::new();
+        for page in 0..3u32 {
+            push_one(&mut bl, page);
+        }
+        assert_eq!(bl.len(), 6, "3 页 × (1 行正文 + 1 空槽)");
+        let kept = bl.truncate_through(1);
+        assert_eq!(kept, 1);
+        assert_eq!(bl.len(), 1, "跳回第 1 条之后历史长度恰为 1");
+        assert_eq!(bl.history(), vec![("\\c(0)P0".to_owned(), false)]);
+        // 快照环同步：只剩第 0 页。
+        assert_eq!(bl.snapshot_count(), 1);
+        assert_eq!(
+            bl.snapshots().next().map(|s| s.page_ordinal),
+            Some(0),
+            "被截断的那些页的快照必须一起丢（否则确认后还能跳到一个不存在的未来）"
+        );
+    }
+
+    /// 回绕之后截断：保留区的行必须**按时间顺序**重排到 0..keep。
+    ///
+    /// 这是 `truncate_through` 必须重排而不是只挪 `write` 的原因 ——
+    /// 环回绕后「前 keep 行」在环里是两段，只挪游标会让 `wrapped` 与真实
+    /// 行数脱钩（`prev`/`next`/渲染全部错位）。
+    #[test]
+    fn truncate_after_wrap_repacks_in_chronological_order() {
+        let mut bl = Backlog::new();
+        for page in 0..60u32 {
+            push_one(&mut bl, page);
+        }
+        assert!(bl.cursors().2, "应有回绕");
+        let before = bl.history();
+        let kept = bl.truncate_through(5);
+        assert_eq!(kept, 5);
+        assert_eq!(bl.len(), 5);
+        assert!(!bl.cursors().2, "重排之后环回到未回绕形态");
+        assert_eq!(
+            bl.history(),
+            before[..5].to_vec(),
+            "保留的必须是**最旧**那 5 行，且顺序不变"
+        );
+    }
+
+    /// ★ 单击命中：第 0 行、第 16 行、行外四种边界。
+    ///
+    /// 版式常量来自 [`crate::adv_driver::DialogueLayout::BACKLOG`]
+    /// （`x=92 / y0=36 / 行距 24 / 17 行`），行盒右边界是 `BS_WIN` 右边 584。
+    ///
+    /// 变异：把 `row_at` 的 `row >= layout.line_cap` 去掉 ⇒ 第 16 行以下
+    /// 也会命中；把左右边界去掉 ⇒ 点在窗左边距也算一行。
+    #[test]
+    fn click_hit_test_covers_row_0_row_16_and_outside() {
+        // 第 0 行（左上角）
+        assert_eq!(row_at(92.0, 36.0), Some(0));
+        assert_eq!(row_at(92.5, 59.9), Some(0), "第 0 行的下边界内");
+        // 第 16 行（末行，y = 36 + 24*16 = 420）
+        assert_eq!(row_at(92.0, 420.0), Some(16));
+        assert_eq!(row_at(583.9, 443.9), Some(16), "末行下边界内");
+        // 行外的四种：x 太小 / x 太靠右 / y 在窗上方 / y 在末行之下
+        assert_eq!(row_at(91.9, 36.0), None, "BS_WIN 内左边距不算任何一行");
+        assert_eq!(row_at(584.0, 36.0), None, "BS_WIN 右边之外");
+        assert_eq!(row_at(300.0, 35.9), None, "第 0 行上方");
+        assert_eq!(row_at(300.0, 444.0), None, "末行下边界之外（17 行已满）");
+        assert_eq!(row_at(300.0, 480.0), None, "画布底部");
+        // y 是负数 / NaN 也不许 panic 或命中
+        assert_eq!(row_at(300.0, -1.0), None);
+        assert_eq!(row_at(f32::NAN, 36.0), None);
+    }
+
+    /// `push_page`（不带快照）与 `push_page_snapshotted` 的**文本行为必须一致**：
+    /// 快照只是多存一份，不许改变环里的行。
+    #[test]
+    fn snapshot_does_not_change_text_behaviour() {
+        let mut with = Backlog::new();
+        let mut without = Backlog::new();
+        let lines = vec!["A".to_owned(), "B".to_owned()];
+        for page in 0..3u32 {
+            let row = with.next_row_ordinal();
+            with.push_page_snapshotted(None, &lines, snap(page, row));
+            without.push_page(None, &lines);
+        }
+        assert_eq!(with.history(), without.history());
+        assert_eq!(with.cursors(), without.cursors());
+        assert_eq!(with.snapshot_count(), 3);
+        assert_eq!(without.snapshot_count(), 0, "不带快照的推入不占快照格");
     }
 }

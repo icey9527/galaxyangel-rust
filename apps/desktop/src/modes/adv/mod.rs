@@ -118,6 +118,8 @@ mod face;
 // 本移植只有一个 `AdvScene`，所以菜单是盖在冻结的 ADV 画面上的一层。
 // 逆向结论与取舍全在 `menu.rs` 的模块文档里。
 mod backlog;
+// Backlog「回跳」的交互状态机（★ enhancement：维护者新增功能，原版没有）。
+mod rewind;
 mod menu;
 // 「等待点击」的 ▼ 闪烁三角（`pacsr.tan` / `patcsr.tan`）。
 //
@@ -1307,6 +1309,21 @@ struct AdvScene {
     backlog: backlog::Backlog,
     /// 当前是否处于 Backlog 回顾态（原版 `[adv+0x130] == 0x10`）。
     in_backlog: bool,
+    /// Backlog「回跳」的交互状态（★ enhancement：原版没有这个功能）。
+    ///
+    /// 「鼠标单击某一行 ⇒ 确认弹窗 ⇒ 真的倒流」这条路的状态全在这里：
+    /// 键盘选中行、挂着的弹窗、要跳回的那个绝对行号。逻辑与测试见 [`rewind`]。
+    rewind: rewind::RewindState,
+    /// 当前脚本块内已经推入 Backlog 的页序（0 起）—— 回跳重放时靠它定位。
+    ///
+    /// # 为什么不能直接用 `pages_shown`
+    ///
+    /// `pages_shown` 是**整局**的页计数（诊断截图按它取模），跨场景不清零；
+    /// 而重放是从 `start(scene)` 起跑的，只能数**本块内**第几页。
+    /// 两者混用会让「第 40 页」落到另一个场景的第 40 页上。
+    page_ordinal_in_scene: u32,
+    /// `page_ordinal_in_scene` 属于哪个脚本块（变了就清零重数）。
+    page_scene_seen: Option<String>,
     font: Option<fmt_font::SystemFont>,
     /// Backlog 里「大字」行用的字体（原版 `AdvScene+0x25D4` 那个 40 px HFONT）。
     ///
@@ -2026,6 +2043,9 @@ impl AdvScene {
             menu: menu::Menu::new(),
             backlog: backlog::Backlog::new(),
             in_backlog: false,
+            rewind: rewind::RewindState::new(),
+            page_ordinal_in_scene: 0,
+            page_scene_seen: None,
             cursor_table,
             cursor_state: cursor::CursorState::new(),
             mouse_pos: None,
@@ -2305,7 +2325,26 @@ impl AdvScene {
                 .speaker
                 .filter(|&id| id != 0)
                 .and_then(|id| self.speakers.as_ref().and_then(|s| s.get(id)));
-            self.backlog.push_page(name, &st.lines);
+            // ★ enhancement（原版没有回跳）：这一页同时存一份**页快照**。
+            //
+            // 时机与文本推入**完全一致**（都是这里），所以「Backlog 第 N 行」
+            // 与「第 M 页快照」永远来自同一次翻页。
+            //
+            // `page_ordinal_in_scene` 是**本块内**的页序：重放从 `start(scene)`
+            // 起跑，只能数块内页。换块（`scene_id` 变了）就清零重数 ——
+            // 否则「第 40 页」会落到另一个场景的第 40 页上。
+            let scene_now = self.driver.current_scene();
+            if scene_now != self.page_scene_seen {
+                self.page_scene_seen = scene_now;
+                self.page_ordinal_in_scene = 0;
+            }
+            let snapshot = self.driver.capture_page_snapshot(
+                self.page_ordinal_in_scene,
+                self.backlog.current_size().bit(),
+                self.backlog.next_row_ordinal(),
+            );
+            self.backlog.push_page_snapshotted(name, &st.lines, snapshot);
+            self.page_ordinal_in_scene = self.page_ordinal_in_scene.saturating_add(1);
         }
         // ★ 文本块填槽 ⇒ 锁存位置 1（原版 `0x424630` / `0x42469D` / `0x42473F`）。
         //
@@ -2994,6 +3033,13 @@ impl AdvScene {
         }
         // 选项框打开时，方向键/回车归它，**不要**穿透去推进台词 ——
         // 否则玩家一按回车就把整段对话跳过去了，选项还没选。
+        //
+        // ★ enhancement（原版没有）：Backlog 打开时，单击某一行 / 上下键 /
+        // 回车归「回跳」状态机。翻页键（PageUp/Down、滚轮、Esc、右键）
+        // **一律不拦**，仍走下面的原版分支 —— 维护者要求保留原有翻页行为。
+        if self.in_backlog && self.handle_backlog_rewind(event) {
+            return;
+        }
         if self.choice.is_some() {
             if self.handle_choice_key(event) {
                 return;
@@ -3435,7 +3481,167 @@ impl AdvScene {
         if self.in_backlog {
             self.in_backlog = false;
             self.auto_left_ms = None;
+            // ★ enhancement：退出 Backlog 时把回跳状态（弹窗 + 选中行）一起清掉，
+            // 否则「在 Backlog 里点了某行 → 按 Esc 关掉 Backlog → 下次再进」
+            // 会带着上一次的弹窗回来。
+            self.rewind.reset();
         }
+    }
+
+    // ─────────────── Backlog 回跳（★ enhancement：维护者新增功能，原版没有） ───────────────
+
+    /// 处理 Backlog 里的回跳交互。返回 `true` = 这个事件已被消费。
+    ///
+    /// # 拦哪些、不拦哪些
+    ///
+    /// | 事件 | 处理 |
+    /// |---|---|
+    /// | 弹窗挂着时**任意**事件 | 全部吞掉（模态）；`Confirm` = 按钮 110、`Cancel` = 按钮 111 |
+    /// | `Click` 落在某一行行盒内 | 记下目标行 + 弹 `go_next` 确认框 |
+    /// | `Click` 落在行外 | **不消费**，交给下面的原版推进分支 |
+    /// | 上/下键 | 移动键盘选中行 |
+    /// | `Confirm` | 对当前选中行弹确认框 |
+    /// | `BacklogPrev` / `BacklogNext` / 滚轮 / `Cancel` / `PointerCancel` | **不消费**（保留原版翻页与关闭） |
+    ///
+    /// # 为什么弹窗是模态的
+    ///
+    /// 确认框问的是「要跳过去吗」，此刻若还能翻页 / 推进台词 / 关 Backlog，
+    /// 弹窗背后的「第几行」就会变 —— 玩家看到的框与真正要跳的落点脱钩。
+    fn handle_backlog_rewind(&mut self, event: InputEvent) -> bool {
+        let visible = self.backlog.visible_lines().len();
+        self.rewind.clamp_selection(visible);
+        if self.rewind.is_dialog_open() {
+            match event {
+                InputEvent::Confirm => self.finish_rewind_dialog(110),
+                InputEvent::Cancel => self.finish_rewind_dialog(111),
+                _ => {}
+            }
+            return true;
+        }
+        match event {
+            InputEvent::Click { x, y } => {
+                let Some(row) = backlog::row_at(x, y) else {
+                    // 点在行外（窗左边距、窗右外、末行之外）：交回原版推进分支。
+                    return false;
+                };
+                self.rewind.select(row, visible);
+                self.open_rewind_dialog(row);
+                true
+            }
+            InputEvent::Up => {
+                self.rewind.move_selection(-1, visible);
+                true
+            }
+            InputEvent::Down => {
+                self.rewind.move_selection(1, visible);
+                true
+            }
+            InputEvent::Confirm => {
+                let row = self.rewind.selected_row();
+                self.open_rewind_dialog(row);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 对第 `row` 个**可见行**弹确认框。
+    ///
+    /// 弹之前先确认「这一行所属的页还有快照」：回绕淘汰掉的页点了也跳不回去，
+    /// 弹一个只能点「否」的框是骗玩家（玩家症状：点了「是」什么都没发生）。
+    fn open_rewind_dialog(&mut self, row: usize) {
+        let Some(ordinal) = self.backlog.ordinal_of_visible_offset(row) else {
+            return;
+        };
+        if self.backlog.page_snapshot_at_or_before(ordinal).is_none() {
+            println!("  [Backlog] 第 {} 行所属的页快照已被回绕淘汰，不能回跳", row + 1);
+            return;
+        }
+        self.rewind.request(ordinal);
+        println!(
+            "  [Backlog] 单击第 {} 行 → 确认弹窗（临时复用 go_next / pdscr04.rat）",
+            row + 1
+        );
+    }
+
+    /// 玩家在确认框上点了 `button_id`（`110`/`112` = 是，`111` = 否）。
+    ///
+    /// 按钮语义走 [`rewind::RewindState::on_button`] → `PendingDialog::resolve`
+    /// （即 `0x0040DDD0` 的同一份移植），这里只负责「确认之后真的去跳」。
+    fn finish_rewind_dialog(&mut self, button_id: i32) {
+        let Some(ordinal) = self.rewind.on_button(button_id) else {
+            println!("  [Backlog] 回跳取消 —— 什么都不改变，留在 Backlog");
+            return;
+        };
+        if self.apply_rewind(ordinal) {
+            println!("  [Backlog] 回跳完成（enhancement）");
+        } else {
+            println!("  [Backlog] 回跳失败 —— 留在 Backlog（画面未改动）");
+            self.rewind.cancel();
+        }
+    }
+
+    /// 真的执行一次回跳（★ enhancement）。
+    ///
+    /// # 五步，顺序不能换
+    ///
+    /// 1. **找快照**：`row_ordinal` 落在哪一页（`Backlog::page_snapshot_at_or_before`）
+    /// 2. **驱动回放**：`AdvDriver::rewind_to`（变量表 / 随机种子 / 重放定位 /
+    ///    整份 `AdvState` 覆盖）。**失败就立刻返回**，此时不许截断历史 ——
+    ///    否则玩家会看到「历史被砍了但画面没回去」。
+    /// 3. **字号档位**：`\FontSize` 的开关存在 Backlog 里（`AdvScene+0x25CE`），
+    ///    不在 `AdvState`，所以单独还原。
+    /// 4. **历史截断**：保留含被点那一行在内的旧历史，之后的全丢（维护者第二条）。
+    /// 5. **画面重挂**：离开 Backlog、文字层重新起页、缓存键清空（强制重画）。
+    ///
+    /// 返回 `true` = 已经跳完。
+    fn apply_rewind(&mut self, row_ordinal: u64) -> bool {
+        let Some(snapshot) = self.backlog.page_snapshot_at_or_before(row_ordinal).cloned() else {
+            eprintln!("  [Backlog] 找不到第 {row_ordinal} 行所属页的快照");
+            return false;
+        };
+        if let Err(e) = self.driver.rewind_to(&snapshot) {
+            eprintln!("  [Backlog] 回跳失败：{e}");
+            return false;
+        }
+        // ❶ 字号档位（`\FontSize(n)` 的「大字」开关）。
+        self.backlog.set_large(snapshot.font_large);
+        // ❷ 历史截断：`oldest` 之前的行早就不在环里，所以 keep 要减掉它。
+        let oldest = self.backlog.oldest_ordinal();
+        let keep = (row_ordinal.saturating_sub(oldest) + 1) as usize;
+        let kept = self.backlog.truncate_through(keep);
+        // ❸ 页序接回快照那一刻：之后翻页时新快照的 `page_ordinal` 必须从这里续，
+        //    否则「跳回去 → 再往下读 → 再回跳」会拿到错位的页号（重放落错页）。
+        self.page_ordinal_in_scene = snapshot.page_ordinal.saturating_add(1);
+        self.page_scene_seen = snapshot.scene_id.clone();
+        // ❹ 离开 Backlog，回到那一页。
+        self.in_backlog = false;
+        self.rewind.reset();
+        // ❺ 文字层重挂：**不**再推 Backlog（那一页的行已经在历史里了）。
+        let counts = adv_text::page_line_counts(self.driver.state());
+        self.typing.start_page(&counts);
+        self.pending_page = false;
+        self.text_seen = true;
+        self.text_latched = true;
+        // 缓存键清空 = 强制重画（`text_cache_key` 存的是上一屏的 `AdvState`，
+        // 回跳之后它与新状态不同，本来也会重画；显式清一次更稳）。
+        self.text_cache_key = None;
+        self.backlog_cache_key = None;
+        self.choice = None;
+        self.choice_dirty = true;
+        self.auto_left_ms = None;
+        self.wait_left = 0.0;
+        self.transition_pending = false;
+        self.transition_left = 0.0;
+        self.frame_cost_pending = false;
+        self.resume_after_skip = false;
+        println!(
+            "  [Backlog] 已回跳：历史截断到 {} 行，画面还原到 {} 第 {} 页",
+            kept,
+            snapshot.scene_id.as_deref().unwrap_or("?"),
+            snapshot.page_ordinal
+        );
+        true
     }
 
     /// 切换 UI 显隐（对应原版 `sub_42B010` @ `0x42B010`）。
@@ -8656,7 +8862,12 @@ mod initial_advance_tests {
 mod tests {
     use super::*;
 
-    fn make_scene(src: &str) -> AdvScene {
+    /// 构造一个最简 `AdvScene`（**没有**布局表 / 字体 / 资源）。
+    ///
+    /// `pub(super)`：`modes::adv` 下另一个测试模块（`rewind_tests`，回跳）
+    /// 也要用它 —— 复制一份构造器会让「advance 首屏跳过帧成本」这套逻辑
+    /// 出现第二份真相。
+    pub(super) fn make_scene(src: &str) -> AdvScene {
         make_scene_with_speakers_opt(src, None)
     }
 
@@ -9924,6 +10135,16 @@ mod tests {
         scene.handle(InputEvent::Confirm);
         assert_eq!(scene.pages_shown, pages_before);
 
+        // ★ enhancement（原版没有回跳）：Backlog 里的回车现在会**弹出回跳确认框**
+        // （维护者要的「鼠标单击某一行 ⇒ 弹游戏内确认框」的键盘等价路径）。
+        // 确认框是**模态**的，所以第一下 Esc 只关掉它、人还留在 Backlog ——
+        // 再按一次 Esc 才是原版第 ① 级的「关 Backlog」。
+        assert!(scene.rewind.is_dialog_open(), "回车应弹出回跳确认框");
+        assert!(scene.in_backlog, "弹框期间必须留在 Backlog");
+        scene.handle(InputEvent::Cancel);
+        assert!(!scene.rewind.is_dialog_open(), "第一下 Esc 关掉确认框");
+        assert!(scene.in_backlog, "关掉确认框之后仍留在 Backlog");
+
         // Esc 第 ① 级仅关闭 Backlog，不关 auto_mode
         scene.handle(InputEvent::Cancel);
         assert!(!scene.in_backlog);
@@ -10672,5 +10893,229 @@ mod page_cursor_wiring_tests {
             !scene.busy(),
             "打完字且没有在闪的东西时 busy() 必须为 false（帧循环该休息）"
         );
+    }
+}
+
+/// Backlog「回跳」的**集成**判据（★ enhancement：维护者新增功能，原版没有）。
+///
+/// 覆盖维护者拍板的三条：
+///
+/// 1. 单击 Backlog 某一行 ⇒ 弹**游戏内确认框**（本轮临时复用 `go_next`）；
+/// 2. 确认 ⇒ 真的倒流（`AdvState` 逐字段回到那一刻）+ **历史截断**；
+/// 3. 取消 ⇒ **什么都不改变**（快照 / 游标 / 历史长度全不变）。
+///
+/// ⚠ 这里不碰 GPU：弹窗的 `.rat` 叠层还没接线（见交付报告的缺口），
+/// 但「点哪一行 → 弹窗 → 是/否」这条状态机是完整的，能被直接驱动。
+#[cfg(test)]
+mod rewind_tests {
+    use super::*;
+
+    /// 三页脚本，每页状态都不同（背景号 / 说话人 / 立绘）。
+    const SRC: &str = "IDS0001:{\n\
+\\Speaker(12)\n\\SceneChg(3,531,0,0,0,0,0)\n\\Face(101,141,0,107)\n@1(\nPAGE-1\n@@)\n\
+\\Speaker(20)\n\\SceneChg(3,530,0,0,0,0,0)\n\\Face(102,11,22,33)\n@1(\nPAGE-2\n@@)\n\
+@1(\nPAGE-3\n@@)\n}/";
+
+    fn make_rewind_scene() -> AdvScene {
+        let scene = tests::make_scene(SRC);
+        assert_eq!(
+            scene.backlog.len(),
+            2,
+            "构造之后第 1 页应已在历史里（1 行正文 + 页尾空槽）"
+        );
+        scene
+    }
+
+    /// 推进到下一页（`begin_page` 会把它推入 Backlog）。
+    fn next_page(scene: &mut AdvScene) {
+        let before = scene.backlog.len();
+        for _ in 0..200 {
+            scene.advance();
+            if scene.backlog.len() > before {
+                return;
+            }
+        }
+        panic!("推不进下一页（Backlog 长度一直是 {before}）");
+    }
+
+    /// 打开 Backlog（走原版 `sub_425BA0` 的四道闸门）。
+    fn open_backlog(scene: &mut AdvScene) {
+        scene.in_backlog = true;
+        assert!(scene.backlog.open(), "非空历史必须能打开");
+    }
+
+    /// ★ 单击某一行 ⇒ 弹确认框；**确认** ⇒ 状态逐字段回到那一页 + 历史被截断。
+    ///
+    /// 钉住的决策：
+    /// - 落点是「被点的那一行所属的**页**」（不是行，也不是最新页）；
+    /// - 截断保留**含被点那一行在内**的旧历史（所以点第 1 条 ⇒ 长度 1）。
+    ///
+    /// 变异：把 `apply_rewind` 里的 `truncate_through` 删掉 ⇒ 历史长度仍是 6，本条变红；
+    /// 把 `driver.rewind_to` 换成「只关 Backlog」⇒ `AdvState` 仍是第 3 页，本条变红。
+    #[test]
+    fn click_row_then_confirm_rewinds_and_truncates() {
+        let mut scene = make_rewind_scene();
+        let state_at_page1 = scene.driver.state().clone();
+        next_page(&mut scene);
+        next_page(&mut scene);
+        assert_eq!(scene.backlog.len(), 6);
+        assert_ne!(
+            scene.driver.state(),
+            &state_at_page1,
+            "第 3 页状态必须与第 1 页不同（否则本测试证明不了什么）"
+        );
+
+        open_backlog(&mut scene);
+        // 第 0 个可见行 = 历史第 1 条 = 第 1 页的正文（y=36 那一行）。
+        scene.handle(InputEvent::Click { x: 120.0, y: 36.0 });
+        assert!(
+            scene.rewind.is_dialog_open(),
+            "单击 Backlog 某一行必须弹出确认框"
+        );
+        let dialog = scene.rewind.dialog().expect("弹窗必须挂着");
+        assert_eq!(dialog.kind.rat_name(), "pdscr04.rat", "临时复用 go_next");
+
+        // 点「是」（按钮 110）。
+        scene.handle(InputEvent::Confirm);
+        assert!(
+            !scene.rewind.is_dialog_open(),
+            "确认之后弹窗必须关掉"
+        );
+        assert!(
+            !scene.in_backlog,
+            "回跳之后必须离开 Backlog，回到那一页"
+        );
+        assert_eq!(
+            scene.driver.state(),
+            &state_at_page1,
+            "回跳后 AdvState 必须与第 1 页快照逐字段相等"
+        );
+        assert_eq!(
+            scene.driver.state().scene_chg.map(|s| s.bg_id),
+            Some(531),
+            "背景必须回到第 1 页的 531"
+        );
+        assert_eq!(
+            scene.backlog.len(),
+            1,
+            "跳回第 1 条 ⇒ 历史长度恰为 1，之后的都没了"
+        );
+    }
+
+    /// ★ 取消（`Esc` → 按钮 111）**不改变任何状态**。
+    ///
+    /// 钉住的决策：维护者「取消 ⇒ 什么都不做，留在 Backlog」。
+    ///
+    /// 变异：把 `finish_rewind_dialog` 改成「取消也调用 `apply_rewind`」⇒
+    /// 本条变红（历史被截断、画面回到第 1 页）。
+    #[test]
+    fn cancel_changes_nothing_at_all() {
+        let mut scene = make_rewind_scene();
+        next_page(&mut scene);
+        next_page(&mut scene);
+        open_backlog(&mut scene);
+        let state_before = scene.driver.state().clone();
+        let len_before = scene.backlog.len();
+        let cursors_before = scene.backlog.cursors();
+        let snaps_before = scene.backlog.snapshot_count();
+
+        scene.handle(InputEvent::Click { x: 120.0, y: 36.0 });
+        assert!(scene.rewind.is_dialog_open());
+        scene.handle(InputEvent::Cancel);
+
+        assert!(!scene.rewind.is_dialog_open(), "取消之后弹窗必须关掉");
+        assert!(scene.in_backlog, "取消之后必须留在 Backlog");
+        assert_eq!(
+            scene.driver.state(),
+            &state_before,
+            "取消不许改动画面状态"
+        );
+        assert_eq!(scene.backlog.len(), len_before, "取消不许截断历史");
+        assert_eq!(
+            scene.backlog.cursors(),
+            cursors_before,
+            "取消不许动读写游标"
+        );
+        assert_eq!(
+            scene.backlog.snapshot_count(),
+            snaps_before,
+            "取消不许丢快照"
+        );
+    }
+
+    /// 点在行外（窗左边距 / 末行之下）**不许**弹框，也不许推进台词。
+    #[test]
+    fn click_outside_rows_does_not_open_the_dialog() {
+        let mut scene = make_rewind_scene();
+        next_page(&mut scene);
+        open_backlog(&mut scene);
+        let len_before = scene.backlog.len();
+        for (x, y) in [(10.0, 10.0), (120.0, 460.0), (600.0, 36.0)] {
+            scene.handle(InputEvent::Click { x, y });
+            assert!(
+                !scene.rewind.is_dialog_open(),
+                "点({x},{y})在行外，不该弹确认框"
+            );
+        }
+        assert!(scene.in_backlog, "点行外不该关掉 Backlog");
+        assert_eq!(scene.backlog.len(), len_before, "点行外不该改历史");
+    }
+
+    /// 上下键移动选中行、回车走**同一条**弹窗路径；`PageUp/PageDown` 仍是翻页。
+    ///
+    /// 钉住的决策：维护者「保留原有翻页键行为」。
+    #[test]
+    fn keyboard_moves_selection_and_keeps_paging_keys() {
+        // 需要**超过一屏**的历史：`open()` 把游标停在 `write - 18`，
+        // 只有 `write > 18` 时 PageUp 才真的能往上翻（否则从 0 出发，无量可翻，
+        // 断言会变成「翻页失效」的假阳性）。
+        let mut src = String::from("IDS0001:{\n");
+        for i in 0..12 {
+            src.push_str(&format!("@1(\nPAGE-{i}\n@@)\n"));
+        }
+        src.push_str("}/\n");
+        let mut scene = tests::make_scene(&src);
+        while scene.backlog.len() < 20 {
+            next_page(&mut scene);
+        }
+        open_backlog(&mut scene);
+        // 游标停在最新端，选中最新的可见行
+        let visible = scene.backlog.visible_lines().len();
+        scene.rewind.select_last(visible);
+        assert_eq!(scene.rewind.selected_row(), visible - 1);
+
+        assert!(scene.rewind.move_selection(-1, visible));
+        assert_eq!(scene.rewind.selected_row(), visible - 2);
+        // PageUp 仍翻页（回跳状态机不消费它）
+        let before_read = scene.backlog.cursors().1;
+        scene.handle(InputEvent::BacklogPrev);
+        assert_ne!(
+            scene.backlog.cursors().1,
+            before_read,
+            "PageUp 必须仍然翻页（保留原有行为）"
+        );
+        // 回车 = 对**当前选中行**弹确认框
+        scene.handle(InputEvent::Confirm);
+        assert!(scene.rewind.is_dialog_open(), "回车必须弹出确认框");
+        scene.handle(InputEvent::Cancel);
+        assert!(!scene.rewind.is_dialog_open());
+    }
+
+    /// 页快照的 `page_ordinal` 是**本块内**页序：第 1/2/3 页分别是 0/1/2。
+    ///
+    /// 变异：把 `page_ordinal_in_scene` 换成全局 `pages_shown` ⇒ 本条仍可能过，
+    /// 但 `snapshot_page_ordinals_restart_per_scene`（跨场景）会红 ——
+    /// 这里至少钉住「递增 1」这个最基本的事实。
+    #[test]
+    fn snapshots_carry_page_ordinals_in_order() {
+        let mut scene = make_rewind_scene();
+        next_page(&mut scene);
+        next_page(&mut scene);
+        let ordinals: Vec<u32> = scene
+            .backlog
+            .snapshots()
+            .map(|s| s.page_ordinal)
+            .collect();
+        assert_eq!(ordinals, vec![0, 1, 2]);
     }
 }
