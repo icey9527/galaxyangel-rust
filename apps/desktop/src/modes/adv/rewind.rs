@@ -47,8 +47,39 @@ pub(crate) const REWIND_RETURN_SCENE: &str = "";
 /// Backlog 回跳的交互状态。
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RewindState {
-    /// 键盘选中行（0 起，相对**可见窗口**顶部）。
-    selected_row: usize,
+    /// ★ **键盘显式选中**的可见行（0 起，相对可见窗口顶部）；`None` = 没有选中。
+    ///
+    /// # 本轮语义变更（维护者 2026-12-14）
+    ///
+    /// > 「这个光标**应该是不存在**才对，但是结果是**默认的**」
+    ///
+    /// 以前这里是非 `Option` 的 `usize`（默认 `0`），而 `open_backlog` 又把它
+    /// 置成「最新一句有字的行」⇒ **一进 Backlog 就有一行是亮的**，哪怕玩家
+    /// 既没悬停、也没按过方向键。玩家感知就是「光标是默认的/一直在」。
+    ///
+    /// 现在「没有选中」是一等状态。只有三件事能把它从 `None` 变成 `Some`：
+    ///
+    /// 1. **第一次按 ↑ / ↓**（落点 = [`Self::anchor`]，见 [`Self::move_selection`]）；
+    /// 2. 鼠标点中某一段的**文字**（[`Self::select`]，随后弹确认框）；
+    /// 3. 滚轮 / C 组 ↑↓ 翻页时把既有选中行钉回同一段
+    ///    （[`super::AdvScene::restore_backlog_anchor`]）。
+    ///
+    /// 打开 Backlog、`Esc` / 关窗、回跳完成都把它清回 `None`。
+    ///
+    /// 高亮的**另一个**来源是指针悬停（[`super::AdvScene`] 的 `hover_page`），
+    /// 不在本结构里：悬停是「待点击态」（整段），键盘选中是「回车/跳转落点」
+    /// （单行），两者不是同一个量，高亮时悬停优先。
+    selected: Option<usize>,
+    /// 键盘**起点**：打开 Backlog 时 = 最新一处有字行，**但不点亮**。
+    ///
+    /// 第一次按 ↑/↓ 才把它变成 [`Self::selected`]（维护者：「第一次按方向键
+    /// 才出现光标」）。为什么不干脆不记 —— 因为「第一次按键落在哪一行」
+    /// 必须确定：取最新的有字行 = 玩家在 Backlog 里最想回跳的位置。
+    ///
+    /// ⚠ **方向不参与**这次落点判定：从「没有光标」出发，按 ↑ 和按 ↓
+    /// 都先出现在起点行上，之后才逐行移动。否则按一下 ↓ 会直接跳到
+    /// 可见窗口最底下（往往就是分页空槽），玩家看到的仍是「没反应」。
+    anchor: Option<usize>,
     /// 弹窗挂着时的待确认目标 + 弹窗本身。
     pending: Option<Pending>,
 }
@@ -82,42 +113,79 @@ impl RewindState {
         self.pending.as_ref().map(|p| p.row_ordinal)
     }
 
-    /// 键盘选中行（0 起）。
-    pub(crate) fn selected_row(&self) -> usize {
-        self.selected_row
+    /// 键盘选中行（0 起）。`None` = **没有选中**（不画高亮、回车不弹框）。
+    pub(crate) fn selected_row(&self) -> Option<usize> {
+        self.selected
     }
 
-    /// 把选中行夹进 `[0, visible_len)`（Backlog 行数变了就调）。
+    /// 键盘起点（打开 Backlog 时记下的「最新一处有字行」，**不点亮**）。
+    pub(crate) fn anchor_row(&self) -> Option<usize> {
+        self.anchor
+    }
+
+    /// 把选中行 / 起点夹进 `[0, visible_len)`（Backlog 行数变了就调）。
+    ///
+    /// `visible_len == 0` ⇒ 两个量都清回 `None`（没有行可选）。
     pub(crate) fn clamp_selection(&mut self, visible_len: usize) {
-        self.selected_row = clamp_row(self.selected_row, visible_len);
+        if visible_len == 0 {
+            self.clear_selection();
+            return;
+        }
+        self.selected = self.selected.map(|row| clamp_row(row, visible_len));
+        self.anchor = self.anchor.map(|row| clamp_row(row, visible_len));
     }
 
-    /// 上下移动选中行，**跳过分页空槽**。返回**是否真的移动了**（到边不动）。
+    /// 上下移动选中行，**跳过分页空槽**。返回**是否真的改变了选中行**。
     ///
     /// `blank` 是每一可见行的「有没有字」（[`blank_rows`]）。跨过空槽是必须的：
     /// 空槽在画面上一个像素都没有，选中它时高亮**无处可画** ——
     /// 玩家会看到「按上/下键没反应」（维护者 2026-12-14 报的正是这个）。
+    ///
+    /// # 第一次按键：从「没有光标」变成「有光标」
+    ///
+    /// `selected == None` 时**方向不参与**判定：落点恒为 [`Self::anchor`]
+    /// （= 打开 Backlog 时记下的最新一处有字行，若历史变过则退到最近的有字行）。
+    /// 这一次算作「改变了状态」（屏幕上确实多出一行高亮），返回 `true`。
     pub(crate) fn move_selection(&mut self, delta: i32, blank: &[bool]) -> bool {
-        let Some(next) = step_row(blank, self.selected_row, delta) else {
+        if delta == 0 || blank.is_empty() {
+            return false;
+        }
+        let Some(from) = self.selected else {
+            let Some(row) = self
+                .anchor
+                .or_else(|| last_text_row(blank))
+                .and_then(|row| nearest_text_row(blank, row))
+            else {
+                return false;
+            };
+            self.selected = Some(row);
+            return true;
+        };
+        let Some(next) = step_row(blank, from, delta) else {
             // 到头了：夹进范围（历史变短时选中行可能越界），但**不**当成移动。
             self.clamp_selection(blank.len());
             return false;
         };
-        let moved = next != self.selected_row;
-        self.selected_row = next;
-        moved
+        self.selected = Some(next);
+        true
     }
 
-    /// 选中行复位到**最新一句有字的行**（打开 Backlog 时调）。返回落点行号。
+    /// 打开 Backlog 时调：把键盘**起点**记在最新一处有字行，但**不点亮任何行**。
     ///
-    /// ⚠ 不能简单取 `visible_len - 1`：`Backlog::push_page_inner` 在每页末尾
-    /// **补一个空槽**（原版 `0x004250EC` 的页尾分隔），所以最后一行经常是空串。
-    /// 选中它 = 一行字都不变色 ⇒ 玩家看到的是「打开 Backlog 没有高亮，
-    /// 点了某一行之后才出现」。
-    pub(crate) fn select_last(&mut self, blank: &[bool]) -> usize {
-        let row = last_text_row(blank).unwrap_or(0);
-        self.selected_row = clamp_row(row, blank.len());
-        self.selected_row
+    /// 返回起点行号（整页都是空槽时 `None`）。
+    ///
+    /// # ⚠ 这是上一轮 `select_last` 的语义变更（维护者要求）
+    ///
+    /// 旧版本在这里直接 `selected = 最新行` ⇒ 一打开就有一条高亮，
+    /// 玩家说「这个光标应该是不存在才对，但是结果是默认的」。
+    /// 现在只记起点、不点亮；第一次按 ↑/↓ 才点亮它。
+    ///
+    /// 起点**仍然不能取最后一个可见行**：`Backlog::push_page_inner` 在每页
+    /// 末尾补一个空槽（原版 `0x004250EC`），历史不足 17 行时最后一行就是空串。
+    pub(crate) fn arm_at_newest(&mut self, blank: &[bool]) -> Option<usize> {
+        self.selected = None;
+        self.anchor = last_text_row(blank);
+        self.anchor
     }
 
     /// 直接把选中行放到 `row`（单击命中之后调），并夹进可见范围。
@@ -126,7 +194,13 @@ impl RewindState {
     /// 可见行数（例如历史只有 3 行、却点到第 5 个行盒的位置），
     /// 不夹的话回车会指到一个不存在的行。
     pub(crate) fn select(&mut self, row: usize, visible_len: usize) {
-        self.selected_row = clamp_row(row, visible_len);
+        self.selected = (visible_len > 0).then(|| clamp_row(row, visible_len));
+    }
+
+    /// 清掉键盘选中与起点（回到「屏幕上不该有光标」）。弹窗不动。
+    pub(crate) fn clear_selection(&mut self) {
+        self.selected = None;
+        self.anchor = None;
     }
 
     /// 打开确认弹窗（玩家单击/回车了某一行）。
@@ -181,7 +255,7 @@ impl RewindState {
     /// 彻底清空（离开 Backlog / 回跳完成之后）。
     pub(crate) fn reset(&mut self) {
         self.pending = None;
-        self.selected_row = 0;
+        self.clear_selection();
     }
 }
 
@@ -195,6 +269,27 @@ fn clamp_row(row: usize, visible_len: usize) -> usize {
     } else {
         row.min(visible_len - 1)
     }
+}
+
+/// 把行号挪到**最近的有字行**（本身有字就原样返回）。
+///
+/// 起点（[`RewindState::anchor`]）是打开那一刻算出来的，之后历史可能变
+/// （新页推入会把起点那一格变成空槽）。方向键第一次点亮时必须保证落点
+/// **有字**，否则玩家看到的是「按了键但屏幕没变化」——空槽一个像素都没有。
+///
+/// 先朝更旧的方向找（玩家的下一个动作通常是往上翻），再朝新的方向找。
+fn nearest_text_row(blank: &[bool], row: usize) -> Option<usize> {
+    if blank.is_empty() {
+        return None;
+    }
+    let row = row.min(blank.len() - 1);
+    if !blank[row] {
+        return Some(row);
+    }
+    (0..row)
+        .rev()
+        .find(|r| !blank[*r])
+        .or_else(|| (row + 1..blank.len()).find(|r| !blank[*r]))
 }
 
 /// 一行的**可见文字**是否为空（只剩转义 / 空白）。
@@ -297,15 +392,15 @@ mod tests {
     ///
     /// 钉住的决策：维护者第三条「取消 ⇒ 什么都不做，留在 Backlog」。
     ///
-    /// 变异：把 [`RewindState::cancel`] 改成顺手 `selected_row = 0`
+    /// 变异：把 [`RewindState::cancel`] 改成顺手 `selected = None`
     /// 或清掉 `pending` 之外的东西 ⇒ 本条变红。
     #[test]
     fn cancel_changes_nothing() {
         let mut state = RewindState::new();
-        let blank = [false; 5];
-        state.select_last(&blank);
+        state.select(2, 5);
         state.request(9);
         let before_row = state.selected_row();
+        assert_eq!(before_row, Some(2), "前提：先真的选中一行");
         assert_eq!(state.on_button(111), None, "111 是取消，不该交出目标行");
         assert!(!state.is_dialog_open(), "取消之后弹窗必须关掉");
         assert_eq!(
@@ -341,22 +436,26 @@ mod tests {
         assert_eq!(state.pending_row_ordinal(), Some(1));
     }
 
-    /// 选中行：上到 0 停、下到 `visible_len - 1` 停，空历史恒 0。
+    /// 选中行：上到 0 停、下到 `visible_len - 1` 停；没有选中时按方向键
+    /// **先点亮起点**（最新一处有字行），空历史什么都不发生。
     #[test]
     fn selection_moves_stop_at_edges() {
         let mut state = RewindState::new();
         state.clamp_selection(0);
-        assert_eq!(state.selected_row(), 0);
+        assert_eq!(state.selected_row(), None, "空历史 ⇒ 没有选中行");
         assert!(!state.move_selection(-1, &[]), "空历史不能动");
+        assert_eq!(state.selected_row(), None);
 
         let blank = [false; 3];
-        state.select_last(&blank);
-        assert_eq!(state.selected_row(), 2);
+        state.arm_at_newest(&blank);
+        assert_eq!(state.selected_row(), None, "打开 Backlog 时不点亮任何行");
+        assert!(state.move_selection(-1, &blank), "第一次按方向键必须点亮起点");
+        assert_eq!(state.selected_row(), Some(2), "起点 = 最新一处有字行");
         assert!(!state.move_selection(1, &blank), "已是最新一行，向下不动");
         assert!(state.move_selection(-1, &blank));
-        assert_eq!(state.selected_row(), 1);
+        assert_eq!(state.selected_row(), Some(1));
         assert!(state.move_selection(-1, &blank));
-        assert_eq!(state.selected_row(), 0);
+        assert_eq!(state.selected_row(), Some(0));
         assert!(!state.move_selection(-1, &blank), "已在第 0 行，向上不动");
     }
 
@@ -380,33 +479,58 @@ mod tests {
             false, false, false, true, false, false, false, true,
         ];
         let mut state = RewindState::new();
-        assert_eq!(state.select_last(&blank), 6, "打开时必须落在最后一句有字的行");
+        assert_eq!(
+            state.arm_at_newest(&blank),
+            Some(6),
+            "起点必须是最新一处有字的行"
+        );
+        // 第一次按 ↑：只是**点亮起点**（还没有移动）。
+        assert!(state.move_selection(-1, &blank), "第一次按键点亮起点");
+        assert_eq!(state.selected_row(), Some(6));
         assert!(state.move_selection(-1, &blank));
-        assert_eq!(state.selected_row(), 5);
+        assert_eq!(state.selected_row(), Some(5));
         assert!(state.move_selection(-1, &blank));
-        assert_eq!(state.selected_row(), 4);
+        assert_eq!(state.selected_row(), Some(4));
         // 第 4 行的上一行是空槽 3 ⇒ 必须跨过去落到第 2 行。
         assert!(state.move_selection(-1, &blank), "空槽必须被跨过");
-        assert_eq!(state.selected_row(), 2, "落点必须是有字的第 2 行，不是空槽 3");
+        assert_eq!(state.selected_row(), Some(2), "落点必须是有字的第 2 行，不是空槽 3");
         // 反向同理：从 2 向下 ⇒ 跳过空槽 3 到 4。
         assert!(state.move_selection(1, &blank));
-        assert_eq!(state.selected_row(), 4, "向下也必须跨过空槽");
+        assert_eq!(state.selected_row(), Some(4), "向下也必须跨过空槽");
     }
 
-    /// ★ 打开 Backlog 的落点：**最后一句有字的行**，不是最后一个可见行。
+    /// ★ 打开 Backlog：**只记起点、不点亮**（维护者要求的新语义）。
     ///
-    /// 现场（维护者「点完之后才变色」）：历史不足 17 行时窗口末尾就是那个
-    /// 分页空槽，`visible_len - 1` 正好指着它 ⇒ 一进 Backlog 没有任何高亮。
+    /// > 「这个光标**应该是不存在**才对，但是结果是**默认的**」
     ///
-    /// 变异：把 [`RewindState::select_last`] 改回 `visible_len - 1` ⇒ 本条变红。
+    /// 旧语义（上一轮 `select_last`）：打开就把 `selected` 置成最新有字行
+    /// ⇒ 一进 Backlog 屏幕上就有一条默认高亮。
+    /// 新语义：`selected == None`、`anchor == 最新有字行`；
+    /// **第一次按 ↑/↓ 才点亮**，且落点必须是有字行（空槽不许被选中）。
+    ///
+    /// 变异：把 [`RewindState::arm_at_newest`] 改回「顺手 `self.selected = anchor`」
+    /// ⇒ 第一条 `assert_eq!(selected_row(), None)` 立刻变红。
+    /// 变异：把起点改回 `visible_len - 1` ⇒ 起点落在空槽 3 上，第三条变红。
     #[test]
-    fn select_last_lands_on_the_last_line_with_text() {
+    fn arm_at_newest_marks_the_start_without_lighting_it() {
         let blank = [false, false, false, true];
         let mut state = RewindState::new();
-        assert_eq!(state.select_last(&blank), 2);
-        assert_eq!(state.selected_row(), 2, "空槽 3 不许被选中");
-        // 全都是空槽（空历史）⇒ 落回 0，不 panic、不越界。
-        assert_eq!(state.select_last(&[true, true]), 0);
+        assert_eq!(state.arm_at_newest(&blank), Some(2), "起点 = 最新有字行");
+        assert_eq!(
+            state.selected_row(),
+            None,
+            "打开 Backlog 不许点亮任何行（维护者：「光标应该是不存在」）"
+        );
+        assert_eq!(state.anchor_row(), Some(2), "起点仍要记着，供第一次按键用");
+        // 第一次按 ↑ ⇒ 点亮起点行。
+        assert!(state.move_selection(-1, &blank));
+        assert_eq!(state.selected_row(), Some(2), "空槽 3 不许被选中");
+
+        // 全都是空槽（空历史）⇒ 没有起点，方向键什么都不发生。
+        state.clear_selection();
+        assert_eq!(state.arm_at_newest(&[true, true]), None);
+        assert!(!state.move_selection(-1, &[true, true]), "没有可点亮的行");
+        assert_eq!(state.selected_row(), None);
     }
 
     /// 空槽识别：只有转义 (`\c(0)`) 或空白的行算空，真文字不算。
@@ -428,21 +552,28 @@ mod tests {
     #[test]
     fn clamp_after_history_shrinks() {
         let mut state = RewindState::new();
-        state.select_last(&[false; 17]);
-        assert_eq!(state.selected_row(), 16);
+        state.arm_at_newest(&[false; 17]);
+        assert!(state.move_selection(-1, &[false; 17]));
+        assert_eq!(state.selected_row(), Some(16));
         state.clamp_selection(5);
-        assert_eq!(state.selected_row(), 4);
+        assert_eq!(state.selected_row(), Some(4));
     }
 
-    /// 复位（离开 Backlog / 回跳完成）把选中行与弹窗一起清掉。
+    /// 复位（离开 Backlog / 回跳完成）把选中行、起点与弹窗一起清掉。
+    ///
+    /// 变异：把 [`RewindState::reset`] 里的 `clear_selection()` 删掉 ⇒ 本条变红
+    /// （下次再进 Backlog 会带着上一次的光标回来）。
     #[test]
     fn reset_clears_dialog_and_selection() {
         let mut state = RewindState::new();
-        state.select_last(&[false; 4]);
+        state.arm_at_newest(&[false; 4]);
+        assert!(state.move_selection(1, &[false; 4]));
+        assert_eq!(state.selected_row(), Some(3));
         state.request(2);
         state.reset();
         assert!(!state.is_dialog_open());
-        assert_eq!(state.selected_row(), 0);
+        assert_eq!(state.selected_row(), None, "复位之后不许还点着一行");
+        assert_eq!(state.anchor_row(), None, "起点也要清掉");
         assert_eq!(state.pending_row_ordinal(), None);
     }
 }

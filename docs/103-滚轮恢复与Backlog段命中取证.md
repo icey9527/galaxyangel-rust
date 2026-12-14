@@ -264,3 +264,66 @@ for ch in 该行所有字符:
    ```
 
 ⚠ 提交那一轮还必须把 `LEDGER_BASELINE_COMMIT` 一起推进，否则「基准」仍指向旧的台账快照。
+
+---
+
+## 9. 2026-12-14（第二轮）：**没有选中就没有光标** + 空白点击的调用链核对
+
+### 9.1 Q1 结论：点 Backlog 空白**不会**推进台词，也不会关窗（但必须吞掉）
+
+维护者「点错了 ⇒ 光标是默认的」里，「点错了」被拆成两件事分别核对：
+
+| 猜测 | 实测（`8d86322`） |
+|---|---|
+| 点空白 ⇒ 落回原版推进分支 ⇒ **推进台词** | **不成立**。`advance_from_input` 首行 `if self.in_backlog \|\| self.choice.is_some() { return; }` 直接挡掉 |
+| 点空白 ⇒ **关掉 Backlog** | **不成立**。关闭只走 `Cancel` / C 组 ↰（`close_backlog`），与 `Click` 无关 |
+| 点空白 ⇒ 选中/弹框变了 | **不成立**。`b8962c8` 起 `backlog_hit` 落空即 `return true`（吞掉） |
+
+⇒ 调用链（`modes/adv/mod.rs`）：
+
+```text
+handle → if in_backlog && handle_backlog_rewind(event) { return; }   // ①
+       → Click: handle_button_click(..) / advance_from_input()        // ②③
+advance_from_input: if self.in_backlog { return; }                    // ④ 兜底门禁
+```
+
+所以「点错」的可观测症状其实是**高亮一直停在默认位置**（见 §9.2），不是脚本推进。
+即便如此，① 仍然必须 `return true`：否则同一次点击会被 ① 与 ③ 各判一次按钮命中，
+且「Backlog 是模态层」只剩 ④ 一道兜底。`click_on_blank_inside_the_backlog_advances_nothing`
+直接断言 `handle_backlog_rewind` 对空白点击返回 `true`（变异回 `false` ⇒ 红）。
+
+### 9.2 Q2：选中状态改成 `Option`（`selected` + `anchor`）
+
+| 量 | 位置 | 谁写 |
+|---|---|---|
+| `RewindState::selected: Option<usize>` | 键盘显式选中行 | 第一次 ↑/↓、点击文字、滚轮钉回 |
+| `RewindState::anchor: Option<usize>` | 键盘起点 = 最新一处**有字**行 | `open_backlog` 的 `arm_at_newest`，**不点亮** |
+| `AdvScene::hover_page: Option<u32>` | 指针悬停段 | 只有 `PointerMove` |
+
+高亮 = `hover_page`（整段）优先；否则 `selected`（单行）；**两者都 `None` ⇒ 不画高亮**。
+
+- 打开 Backlog：`arm_at_newest` 只记起点 ⇒ 屏幕零选中色；
+- 第一次按 ↑/↓：`selected = anchor`（方向不参与），之后才逐行移动；
+- 回车：`selected == None` ⇒ **不弹回跳框**（但仍吃掉事件，模态层不许穿透）；
+- `Esc` / 关窗 / 回跳完成：`reset()` 同时清 `selected` / `anchor` / 弹窗。
+
+三处「语义变更」（**不是删断言**，旧的「打开即高亮」被就地改成「打开无高亮」）：
+`select_last_lands_on_the_last_line_with_text` →
+`arm_at_newest_marks_the_start_without_lighting_it`；
+`backlog_highlight_is_visible_on_open_and_follows_the_arrow_keys` →
+`backlog_has_no_highlight_on_open_and_the_first_arrow_lights_the_newest_line`；
+`opening_the_backlog_puts_the_selection_on_the_newest_line` →
+`opening_the_backlog_leaves_no_selection_and_arms_the_newest_line`。
+
+### 9.3 台账（提交那一轮补）
+
+除 §8 那三条外，**再加一条**（位置取提交那一轮的真实行号）：
+
+```text
+what: "ADV/Backlog：没有指针悬停、也没有键盘选中时**不画任何高亮**；
+       第一次按 ↑/↓ 才点亮「最新一处有字行」；没有选中时回车不弹回跳框"
+evidence: Evidence::Unverified { reason: "原版没有 Backlog 回跳/高亮，纯 enhancement，见 docs/103 §9" }
+location: 提交那一轮的 handle_backlog_rewind 里 `InputEvent::Confirm => {` 行
+```
+
+同时推进 `LEDGER_BASELINE_COMMIT`。
