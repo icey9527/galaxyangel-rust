@@ -1322,7 +1322,7 @@ struct AdvScene {
     /// | `0x42537A`（`sub_425370(0)`，切场清字那次调用） | `0` | 切场后**先藏窗** |
     /// | `0x42439C`（`transition == 3` 收尾） | `1` | **瞬切强制置位** ⇒ 空框立刻回来 |
     /// | `0x424630` / `0x42469D` / `0x42473F`（文本块填槽） | `1` | 有字才有框 |
-    /// | `0x427719`（`\gFade(1,…)` **码 6**：`sub_427715` 里的 `mov byte [ebp+0x25cd], 0`） | `0` | **无条件清锁存位**（第三处写点，旧文档漏了；本仓库**尚未实现**码 6） |
+    /// | `0x427719`（`\gFade(1,…)` **码 6**：`sub_427715` 里的 `mov byte [ebp+0x25cd], 0`） | `0` | **无条件清锁存位**（第三处写点；由 [`Self::sync_text_clear_latch`] 消费 `adv_driver` 的 `text_clear_seq`） |
     /// | `0x4276E6`（**码 26 `\FontClear`**：`sub_425370([+0x25CD])`） | **自身** | 清槽但**保持**锁存 |
     ///
     /// ⚠ 这里以前把 `0x4276DD`/`0x4276E6` 记成「`\gFade` case 6」。机器码纠正：
@@ -1372,6 +1372,27 @@ struct AdvScene {
     /// 连续多帧 `transition` 都是 `Some(3)`，靠值比较会把锁存位**每帧重置一次**
     /// （于是 `\SceneChg` → `\Wait` 那段里锁存位在第一帧就被抹掉）。
     seen_scene_chg_seq: u64,
+    /// 已经同步到 [`Self::text_latched`] 的「清锁存位」序号
+    /// （配 [`adv_driver::AdvState::text_clear_seq`] 用）。
+    ///
+    /// # 谁在涨这个序号
+    ///
+    /// 只有 `\gFade(1,…)`（= `\gFade` 的第 1 参非 0 = 子命令**码 6**）。
+    /// 机器码：码 6 的 body 首条就是 `0x427719 mov byte [ebp+0x25cd], 0`
+    /// （无条件清锁存位），而码 5（`\gFade(0,…)`，`0x427768`）**整段没有**
+    /// 写 `+0x25cd` —— 所以「淡出（码 5）不动、淡入（码 6）清」。
+    ///
+    /// # 为什么用单调计数器（同 [`Self::seen_scene_chg_seq`] 的理由）
+    ///
+    /// `skip_transitions` 打开时 `apply_advance` 会**递归**接着取指
+    /// （过渡被折成 1 ms，同一帧就把后面的 `@` 块吃进来）。
+    /// 用「置一个 `clear_now` 布尔、消费时复位」的写法，会在
+    /// 「清 → 递归里新文本块置 1 → 外层再清」这种同一帧的两步之后
+    /// **把刚到的字抹掉**（玩家看到的是空白对话框）。
+    /// 序号让「消费到第几条」幂等：[`Self::sync_text_clear_latch`] 只在
+    /// 序号**变了**的那一次清，且清在 `begin_page()` **之前**，
+    /// 于是紧跟的文本块照常把锁存位重新置 1。
+    seen_text_clear_seq: u64,
     /// ★ 切场「换图」的独立状态机（`Some` = 淡出还没走完，画面仍是旧背景）。
     ///
     /// 依据与「为什么不能挂在 `transition_pending` 上」见 [`SceneSwap`] 的文档。
@@ -2143,6 +2164,7 @@ impl AdvScene {
             text_latched: false,
             text_seen: false,
             seen_scene_chg_seq: 0,
+            seen_text_clear_seq: 0,
             scene_swap: None,
             auto_mode: false,
             auto_speed: runtime_config.auto_speed,
@@ -2676,6 +2698,65 @@ impl AdvScene {
         }
     }
 
+    /// ★ 消费 `\gFade(1,…)`（码 6）的清锁存位请求：`text_latched = false`。
+    ///
+    /// # 原版（`[ASM-VERIFIED]`，`docs/98` §2 / §8）
+    ///
+    /// `\gFade` 的**第 1 个参数就是子命令码**，两个 body 完全不同：
+    ///
+    /// | 脚本 | 子命令码 | body | 对 `adv+9677` |
+    /// |---|---|---|---|
+    /// | `\gFade(0,…)` | **5** | `0x427768` | **不清**（整段没有写 `+0x25cd`） |
+    /// | `\gFade(1,…)` | **6** | `0x427715` | `0x427719 mov byte [ebp+0x25CD], 0` **无条件清 0** |
+    ///
+    /// 码 6 的 body 逐条：
+    ///
+    /// ```asm
+    /// 00427715  push 4
+    /// 00427719  mov  byte ptr [ebp + 0x25cd], 0   ; ★ 先清锁存位
+    /// 00427720  call 0x423ff0                     ; adv+304 = 4
+    /// 0042772F  mov  dword ptr [ebp+0x130], 4
+    /// 0042774D  call 0x429c40                     ; SetEffect(淡入, ms, 0)
+    /// 00427756  call 0x427480(1)                  ; 立刻重算显隐（此时全藏）
+    /// 0042775E  xor eax, eax ; ret                ; 返回 0 ⇒ 脚本本帧**不**打住
+    /// ```
+    ///
+    /// ⇒ 「**淡出（码 5）不动锁存位，淡入（码 6）清**」。
+    /// 记反了会得到「每一次淡出都把对话框弄没」（现由
+    /// `fontclear_code_26_and_gfade_5_never_touch_the_latch` 钉住）。
+    ///
+    /// # 为什么在 `apply_advance()` 里调，而不是只在 `tick()` 里比对
+    ///
+    /// `skip_transitions` 打开时（"关闭动画"设置），`\gFade` 的阻塞被折成
+    /// 1 ms，[`Self::apply_advance`] 的 `Transition` 分支会**递归**调用
+    /// [`Self::advance`] 接着取指 —— 于是**同一次 `advance()`** 里
+    /// 「`\gFade(1,…)` 清锁存」与「下一条 `@` 块置回 1」会相继发生。
+    /// 只有当清锁存排在这两步**之间**（= `apply_advance` 开头、任何
+    /// `begin_page()` 之前）时，顺序才与原版一致；若拖到下一帧 `tick()` 才清，
+    /// 刚到的台词会被抹掉（玩家看到空白对话框，且下一块文字到达前不会恢复）。
+    ///
+    /// # ⚠ 有意**不**伪造 `text_seen`
+    ///
+    /// [`Self::text_seen`] 的唯一消费者是 [`Self::sync_scene_chg_latch`] 里
+    /// 「瞬切是否强制摆空框」那一行（`0x42439C` 的**已登记表现层分歧**）。
+    /// 在这里把它置 `true` 只可能让那条分歧**提前失效**：
+    /// 锁存位本来为真时 `text_seen` 必然已经是 `true`（两者在
+    /// [`Self::begin_page`] 里同帧置位），所以能被这一步改到的情形
+    /// 只有「屏幕上本来没有字」—— 而那正是分歧要保护的开局（`0110.scn` 的
+    /// `\SceneChg(3,…)` + `\gfade(1,0,5.0)`）：伪造 `text_seen` 会让
+    /// **之后**的瞬切重新摆出一个空 `TALK_WIN`，也就是玩家当初报过的毛病。
+    fn sync_text_clear_latch(&mut self) {
+        let seq = self.driver.state().text_clear_seq;
+        if seq == self.seen_text_clear_seq {
+            return;
+        }
+        self.seen_text_clear_seq = seq;
+        // `0x427719 mov byte [ebp+0x25CD], 0`：无条件清 0。
+        // 文字层 (`text_layer_visible`) 与三个窗口 (`dialogue_window_visibility`)
+        // 都以它为准，所以一行就等价于原版紧跟着的 `sub_427480(1)` 重算。
+        self.text_latched = false;
+    }
+
     /// ★ 切场「换图」状态机：淡出走到全黑的那一帧，按原版顺序做三件事。
     ///
     /// # 原版 `sub_424070`（只列与我们相关的三步，顺序就是指令顺序）
@@ -2873,6 +2954,14 @@ impl AdvScene {
         if self.rewind_dialog.is_open() {
             self.rewind_dialog.tick(dt);
         }
+        // ★ `\gFade(1,…)`（码 6）的清锁存位：每帧比对一次序号。
+        //
+        // 正常情况下这里已经是空转 —— [`Self::apply_advance`] 在消费那条
+        // `\gFade` 的**同一帧**就清过了（那里才是与原版同序的位置）。
+        // 留在 `tick` 里是**兜底**：`AdvScene` 的任何新入口若绕过
+        // `apply_advance` 直接问驱动要过指令，锁存位不至于一直挂着旧值。
+        // 幂等（序号比对），所以正常情况下这一行的代价就是一次 `u64` 比较。
+        self.sync_text_clear_latch();
         if self.pending_page {
             self.begin_page();
         }
@@ -4668,6 +4757,13 @@ impl AdvScene {
         // `advance()` 会返回 `FrameCost` 并**不重开页**，但切场那一步确实已经发生了
         // —— 此时锁存位必须已经是「清过了」的状态，否则那一帧还画着旧框。
         self.sync_scene_chg_latch();
+        // ★ `\gFade(1,…)`（码 6）的清锁存位（`0x427719`）。
+        //
+        // 放在 `sync_scene_chg_latch()` 之后、`FrameCost` 判断之前：
+        // 两条写点的先后在原版里就是「切场清 0/置 1」→「码 6 清 0」，
+        // 而且**两处都是本帧就要落地的状态**（下一句还没取到）。
+        // 详见 [`Self::sync_text_clear_latch`] 的文档。
+        self.sync_text_clear_latch();
         // ★ 帧成本：原版这条 `\` 指令的状态码非 0 ⇒ **本帧不再取指**
         // （`0x421EC4 jne 0x421D4F`，见 `Advance::FrameCost`）。
         //
@@ -8275,7 +8371,11 @@ mod scene_order_latch_tests {
     //! |---|---|---|
     //! | `instant_transition_keeps_the_narration_box` | 瞬切（`transition == 3`）收尾**强制置位** ⇒ 空框立刻回来，玩家看不到旁白框消失 | `0x42439C` |
     //! | `scene_change_clears_the_latch_and_hides_the_box` | 切场清字时**清 0** ⇒ 下一条文本块到达前旁白框是藏的 | `0x42537A` |
-    //! | `fontclear_code_26_and_gfade_5_never_touch_the_latch` | 码 26 `\FontClear` 与 `\gFade(0,…)`（码 5）都是「清槽但不改锁存位」；会清 0 的是 `\gFade(1,…)`（码 6，`0x427719`，**尚未实现**） | `0x4276DD` / `0x4276E6`（码 26）、`0x427719`（码 6） |
+    //! | `fontclear_code_26_and_gfade_5_never_touch_the_latch` | 码 26 `\FontClear` 与 `\gFade(0,…)`（码 5）都是「清槽但不改锁存位」；会清 0 的是 `\gFade(1,…)`（码 6，`0x427719`） | `0x4276DD` / `0x4276E6`（码 26）、`0x427719`（码 6） |
+    //! | `gfade_code_6_clears_the_latch_and_the_box` | 码 6 `\gFade(1,…)` **清 0** ⇒ 淡变期间框/字都不上屏；下一条 `@` 块到达后重新置 1 | `0x427719` / `0x424630` |
+    //! | `gfade_code_5_never_touches_the_latch` | 码 5 `\gFade(0,…)` **不动**锁存位（最容易写反的一侧），且 `\gFade(0,0,1.0)` 仍返回 `Transition{1000}` | `0x427768` |
+    //! | `gfade_code_6_clears_once_per_directive_and_not_every_frame` | 每条码 6 恰好清一次；没有新的 `\gFade` 时**不许每帧清**（否则台词永不显示） | `0x427719` |
+    //! | `gfade_clear_happens_before_the_next_text_block_in_the_same_advance` | 同一次 `advance()` 里「先清 0、后填槽置 1」的顺序（`skip_transitions` 递归取指路径） | `0x427719` 是码 6 body 的**首条** |
     //! | `opening_scene_change_does_not_flash_an_empty_talk_win` | 还没出现过文字时**不**因为瞬切摆空框（保 `0110.scn` 那条被玩家认可的分歧） | `0x42439C`（有意偏离） |
     //!
     //! # 为什么不测 `sprites()` 的 `set_visible`
@@ -8977,8 +9077,9 @@ mod scene_order_latch_tests {
     /// 所以：**淡出（`\gFade(0,…)`）不藏框，淡入（`\gFade(1,…)`）藏框**。
     /// 记混会得出「`\gFade` 永不藏框」的错误结论。
     ///
-    /// **本仓库尚未实现码 6 的清锁存行为** —— 脚本关键字到子命令码的映射还没建，
-    /// 所以这里只记录事实，不顺手加一条没有调用者的分支（由下一个任务单独实现）。
+    /// **本函数只记录码 5 / 码 26 这一侧**；码 6 的清 0 已由
+    /// [`AdvScene::sync_text_clear_latch`] 实现，回归钉子是
+    /// `gfade_code_6_clears_the_latch_and_the_box`。
     ///
     /// 这条测试的价值：防止将来有人把淡出也当成「切场」顺手清锁存位
     /// （那会让每一次淡出都把对话框弄没）。
@@ -9112,6 +9213,200 @@ mod scene_order_latch_tests {
             window_shown(&scene, "TELOP_WIN"),
             "旁白块到达后旁白框必须出现"
         );
+    }
+    /// ★ **码 6 `\gFade(1,…)` 清锁存位** —— 逐条机器码见
+    /// [`AdvScene::sync_text_clear_latch`] 的文档（`0x427719`）。
+    ///
+    /// 这条钉的是**维修者实测报告的那条复现路径**：
+    ///
+    /// > 「这个过场效果也是经常导致，过场效果之类的和下一句话一起显示」
+    ///
+    /// 我方旧实现只排 alpha 斜坡、不动锁存位 ⇒ 淡变期间旧框旧字一直挂在
+    /// 遮罩下面，从黑里浮回来时甚至和下一句同帧出现。
+    ///
+    /// 三段断言刻意分成「清」「保持」「再置位」：
+    /// 1. 淡变开始 ⇒ 锁存位 0 ⇒ 三窗全关、文字层不画；
+    /// 2. 淡变走完 ⇒ 下一条 `@` 块到达 ⇒ 锁存位重新 1（**不许一清到底**）。
+    #[test]
+    fn gfade_code_6_clears_the_latch_and_the_box() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@1(\nL1\n@@)\n\\gFade(1,0,0.5)\n@1(\nL2\n@@)\n}/",
+        );
+        assert!(scene.text_latched, "前提：首屏有台词 ⇒ 锁存位为真");
+        assert!(window_shown(&scene, "TALK_WIN"), "前提：普通对话框在");
+
+        scene.advance();
+
+        assert!(
+            scene.transition_pending && scene.transition_left == 500.0,
+            "前提：这一次 advance 必须真的消费了一条 \\gFade(1,0,0.5)"
+        );
+        assert_eq!(
+            scene.driver.state().text_clear_seq,
+            1,
+            "码 6 ⇒ 驱动层必须登记一次清锁存请求（`0x427719`）"
+        );
+        assert!(
+            !scene.text_latched,
+            "`\\gFade(1,…)` 是码 6（`0x427719 mov byte [ebp+0x25CD],0`）—— \
+             淡入必须**清**锁存位，否则「过场效果和下一句话一起显示」"
+        );
+        assert!(
+            !window_shown(&scene, "TALK_WIN"),
+            "锁存位为 0 ⇒ 普通对话框必须已经藏起来（`sub_427480(1)` 重算）"
+        );
+        assert!(
+            !scene.text_layer_visible(),
+            "锁存位为 0 ⇒ 文字层当帧一个字都不许上屏"
+        );
+
+        // 淡变 500 ms 走完 → 脚本续跑 → 下一条 `@` 块到达。
+        scene.tick_ms(800.0);
+
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L2".to_string()],
+            "前提：淡变结束后必须真的取到下一句（否则下面测不到「再置位」）"
+        );
+        assert!(
+            scene.text_latched,
+            "下一条 `@` 块填槽 ⇒ 锁存位必须重新置 1（`0x424630`）——\
+             清锁存**不许**变成「一清到底」"
+        );
+        assert!(
+            window_shown(&scene, "TALK_WIN"),
+            "新台词到达 ⇒ 框和字同帧回来"
+        );
+    }
+
+    /// ★ **码 5 `\gFade(0,…)` 绝对不许清锁存位**（最容易写反的一侧）。
+    ///
+    /// 原版码 5 的 body（`0x427768`）**整段没有一处写 `+0x25CD`**：它只排
+    /// `SetEffect(淡出)`。所以「淡出藏框」是错的 —— 淡出时框和字**跟着一起
+    /// 变黑**（`docs/98` §1），不是先消失。
+    ///
+    /// 同时钉住**既有阻塞行为不许退化**：`\gFade(0,0,1.0)` 仍必须让
+    /// `advance()` 交出 `Transition { ms: 1000 }`（驱动层
+    /// `g_fade_blocks_he_script_and_queues_the_effect` 也钉了同一条）。
+    #[test]
+    fn gfade_code_5_never_touches_the_latch() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@1(\nL1\n@@)\n\\gFade(0,0,1.0)\n@1(\nL2\n@@)\n}/",
+        );
+        assert!(scene.text_latched, "前提：首屏有台词 ⇒ 锁存位为真");
+
+        scene.advance();
+
+        assert!(
+            scene.transition_pending && scene.transition_left == 1000.0,
+            "`\\gFade(0,0,1.0)` 仍必须返回 Transition{{1000}}（既有行为不许退化）"
+        );
+        assert_eq!(
+            scene.driver.state().text_clear_seq,
+            0,
+            "码 5（`0x427768`）整段没有写 `+0x25CD` ⇒ 驱动层不许登记清锁存请求"
+        );
+        assert!(
+            scene.text_latched,
+            "`\\gFade(0,…)` 是码 5 —— 淡出**不清**锁存位（会清 0 的只有码 6）"
+        );
+        assert!(
+            window_shown(&scene, "TALK_WIN"),
+            "淡出期间普通对话框必须还在（跟着遮罩一起变黑，不是先消失）"
+        );
+
+        // 淡出结束 → 下一条 `@` 块照常填槽。
+        scene.tick_ms(1300.0);
+        assert_eq!(scene.driver.state().lines, vec!["L2".to_string()]);
+        assert!(scene.text_latched, "码 5 不影响后续填槽置位");
+    }
+
+    /// ★ **每条 `\gFade(1,…)` 恰好清一次**，且清完之后的帧**不许**再清。
+    ///
+    /// 两个反例都要挡住：
+    /// * 「每帧都清」⇒ 下一条 `@` 块置回的 1 会在同帧/下一帧被抹掉，
+    ///   玩家看到**空白对话框**（且下一次按键之前不会恢复）；
+    /// * 「只清一次就一清到底」⇒ 第二次 `\gFade(1,…)` 不生效，
+    ///   第二次淡入仍然会和台词同屏。
+    #[test]
+    fn gfade_code_6_clears_once_per_directive_and_not_every_frame() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@1(\nL1\n@@)\n\\gFade(1,0,0.2)\n@1(\nL2\n@@)\n\\gFade(1,0,0.2)\n@1(\nL3\n@@)\n}/",
+        );
+
+        // ── 第一条：清一次 ──
+        scene.advance();
+        assert_eq!(scene.driver.state().text_clear_seq, 1, "第一条码 6 ⇒ 序号 1");
+        assert!(!scene.text_latched);
+        scene.tick_ms(400.0);
+        assert_eq!(scene.driver.state().lines, vec!["L2".to_string()]);
+        assert!(scene.text_latched, "下一条 `@` 块到达 ⇒ 重新置 1");
+
+        // ── 没有新的 `\gFade` 时，锁存位必须冻住 ──
+        // 若 `sync_text_clear_latch` 写成「每帧都清」，这里会掉成 false，
+        // 而画面上就是「台词明明取到了，框却是空的」。
+        for _ in 0..30 {
+            scene.tick(0.016);
+            assert!(
+                scene.text_latched,
+                "没有新的 `\\gFade(1,…)` 时锁存位必须保持为真 —— 否则就是「每帧都清」"
+            );
+        }
+
+        // ── 第二条：再清一次（序号 2）──
+        scene.advance();
+        assert_eq!(
+            scene.driver.state().text_clear_seq,
+            2,
+            "第二条码 6 ⇒ 序号 2（同一条指令不许重复计数，下一条必须计数）"
+        );
+        assert!(!scene.text_latched, "第二次 `\\gFade(1,…)` 必须照样清");
+        scene.tick_ms(400.0);
+        assert_eq!(scene.driver.state().lines, vec!["L3".to_string()]);
+        assert!(scene.text_latched, "第二次清完之后仍要能重新置 1");
+    }
+
+    /// ★ **同一帧里「先清、后填槽」的顺序**（`skip_transitions` 路径）。
+    ///
+    /// 「关闭动画」设置下 `\gFade` 的阻塞被折成 1 ms，
+    /// [`AdvScene::apply_advance`] 的 `Transition` 分支会**递归**接着取指 ——
+    /// 于是同一次 `advance()` 里「码 6 清锁存」与「下一条 `@` 块置回 1」
+    /// 相继发生。原版码 6 的清 0 排在 `sub_423FF0`/`SetEffect` **之前**
+    /// （`0x427719` 是 body 的**首条**），所以顺序必须是「先清后填」。
+    ///
+    /// # 为什么这条能挡住「只在 tick() 里比对」的写法
+    ///
+    /// 那种写法在这一帧结束时才清 ⇒ 刚取到的台词被抹掉，
+    /// 而**下一块文字到达之前不会恢复** ⇒ 空白对话框。
+    #[test]
+    fn gfade_clear_happens_before_the_next_text_block_in_the_same_advance() {
+        let mut scene =
+            make_scene("IDS0001:{\n@1(\nL1\n@@)\n\\gFade(1,0,1.0)\n@1(\nL2\n@@)\n}/");
+        scene.runtime_config.skip_transitions = true;
+
+        scene.advance();
+
+        assert_eq!(
+            scene.driver.state().text_clear_seq,
+            1,
+            "前提：码 6 必须已经被消费"
+        );
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L2".to_string()],
+            "前提：skip_transitions 下同一次 advance 必须已经取到下一块"
+        );
+        assert!(
+            scene.text_latched,
+            "顺序必须是「先清 0、后填槽置 1」—— 同一帧最后的状态是 1"
+        );
+        for _ in 0..10 {
+            scene.tick(0.016);
+            assert!(
+                scene.text_latched,
+                "同帧清完之后不许在后续帧被重复清掉（否则台词永远不显示）"
+            );
+        }
     }
 }
 

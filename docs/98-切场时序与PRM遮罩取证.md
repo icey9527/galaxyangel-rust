@@ -277,3 +277,60 @@ TITLE 的 59 是既有 `TITLE_REST_TICK` 特判，比原版 `fade_in=60` 早一�
 - `sub_41F520` = `sub_41F520`，`\gFade` 三参解析（模式 / 颜色 / 秒）
 - `sub_425370` = `0x425370`，清文字槽 + 写锁存位（参数即新锁存值）
 - `sub_4276DD` = `0x4276DD`，码 26 `\FontClear` body（`0x4276E6` 在其中）
+
+## 9. 我方接线（2026-12-14）：码 6 已实现，码 13/19/25 **故意不接**
+
+### 9.1 码 6 `\gFade(1,…)` ⇒ 清锁存位
+
+| 环节 | 实现 |
+|---|---|
+| 驱动层记账 | `adv_driver::AdvState::text_clear_seq: u64`，在 `Action::GFade` 分支里 `fade_in == true` 时 `wrapping_add(1)` |
+| 表现层落地 | `modes::adv::AdvScene::sync_text_clear_latch()`：序号变了 ⇒ `text_latched = false`（等价于 `0x427719` + 紧跟的 `sub_427480(1)` 重算） |
+| 调用点 | `apply_advance()` 开头（紧跟 `sync_scene_chg_latch()`）+ `tick()` 里一次幂等兜底 |
+
+**为什么调用点在 `apply_advance()` 而不是只放 `tick()`**：`skip_transitions`
+（"关闭动画"）下 `\gFade` 的阻塞被折成 1 ms，`apply_advance` 的 `Transition`
+分支会**递归**接着取指 —— 同一次 `advance()` 里「码 6 清 0」与「下一条 `@`
+块置 1」相继发生。原版清 0 是码 6 body 的**首条**指令（`0x427719`），所以
+顺序必须是「先清后填」；拖到下一帧 `tick()` 才清会把刚到的台词抹掉
+（空白对话框，且下一块文字到达前不恢复）。回归钉子：
+`gfade_clear_happens_before_the_next_text_block_in_the_same_advance`。
+
+**`text_seen` 有意不伪造**：它的唯一消费者是 `sync_scene_chg_latch` 里
+「瞬切是否强制摆空框」那一行（`0x42439C` 的已登记表现层分歧）。锁存位为真时
+`text_seen` 必然已经为真（`begin_page` 同帧置位），所以在这一步置 `true`
+只可能让那条分歧**提前失效** —— 开局 `0110.scn` 的
+`\SceneChg(3,…)` + `\gfade(1,0,5.0)` 之后再来一次瞬切就会摆出空 `TALK_WIN`。
+
+### 9.2 码 19 / 25 / 13 为什么**不**接
+
+| 码 | 原版 | 我方现状 | 结论 |
+|---|---|---|---|
+| 19 `\ParamWin` | `0x42901D call 0x425370(0)` 清 | `Action::ParamWin` 只 `side_effects += 1`，**参数窗一个像素都没实现** | **不接**：清了就是「对话框没了 + 参数窗也不存在」的空白屏 |
+| 25 `\Chapter` | `0x42909D call 0x425370(0)` 清 | 只写 `AdvState::chapter_title`；`modes/chaptertitle.rs::windowed_chaptertitle` 仍是 `#[allow(dead_code)]`，ADV 侧没有任何 `SceneRequest` 发出去 | **不接**：章节卡没接线，清了同样是一片空白 |
+| 13 `\Movie` | `0x429EC1 call 0x425370(0)` 清，然后挂起 ADV 播片 | **故意不实现 MPEG 解码**（`docs/94`）；只报到 `Advance::Movie` | **不接**：清了会得到「黑屏且没有影片」，比现状（留住上一屏）更糟 |
+
+三处的取舍都写在 `adv_driver.rs` 对应分支的注释里。将来补上参数窗 / 章节卡 /
+影片解码时，各加一行 `text_clear_seq += 1` 即可，表现层不用改。
+
+### 9.3 `SetEffect` 的第一个实参到底是什么意思（顺带澄清）
+
+码 6 的 body 是 `push 0 / push ms / push 1 / call 0x429c40`，即
+`sub_429C40(a1 = 1, ms, a3 = 0)`；码 5 是 `a1 = 0`。**`a1` 不是效果编号本身**，
+它在 `0x429E23`–`0x429E3A` 被换算成效果类型：
+
+```asm
+00429E23  mov  dl, byte ptr [esp + 0x48]   ; a1
+00429E2E  test dl, dl
+00429E37  setne cl
+00429E3A  inc  ecx                          ; a1 == 0 ⇒ 1（淡出）；a1 != 0 ⇒ 2（淡入）
+```
+
+交叉验证：`\SceneChg` 的**淡出**半程（`adv+308 = 2`）传 `a1 = 0`
+（`0x424053 push 0` / `0x424057 call`），**淡入**半程（`adv+308 = 4`）传 `a1 = 1`
+（`0x424407 push 1` / `0x42440B call`）。⇒ **`a1 = 0` 淡出、`a1 = 1` 淡入**。
+
+所以 `adv_driver::Action::GFade::fade_in`（`arg0 != 0`）这个字段名**方向是对的**
+（`\gFade(1,…)` = 淡入 = 遮罩从全黑退去），把码 6 读成 "SetEffect(1) ⇒ 淡出到黑"
+是把**第一个实参**和**换算后的效果类型号**混为一谈了。
+

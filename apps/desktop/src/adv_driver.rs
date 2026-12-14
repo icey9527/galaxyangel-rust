@@ -708,6 +708,44 @@ pub struct AdvState {
     ///
     /// `Default` = 0（还没遇到过 `\SceneChg`）。
     pub scene_chg_seq: u64,
+    /// **要求表现层清锁存位的次数**（单调递增，只增不减）。
+    ///
+    /// 原版锁存位 `adv+9677` 一共有 5 个写点（`docs/98` §2 的表）。其中
+    /// 「切场」那两处由 [`Self::scene_chg_seq`] 驱动；这里管的是**另一条**：
+    ///
+    /// ```asm
+    /// ; \gFade 的第 1 个参数就是子命令码（docs/98 §8），码 6 的 body 首条：
+    /// 00427715  push 4
+    /// 00427717  mov  ecx, ebp
+    /// 00427719  mov  byte ptr [ebp + 0x25cd], 0   ; ★ 无条件清 0
+    /// 00427720  call 0x423ff0                     ; adv+304 = 4
+    /// 0042772F  mov  dword ptr [ebp+0x130], 4
+    /// 0042774D  call 0x429c40                     ; SetEffect(淡入, ms, 0)
+    /// 00427756  call 0x427480(1)                  ; 立刻重算显隐（此时全藏）
+    /// 0042775E  xor eax, eax ; ret                ; 返回 0 ⇒ 本帧不打住
+    /// ```
+    ///
+    /// 对照码 5（= `\gFade(0,…)`，`0x427768`）：**整段 body 没有一处写
+    /// `+0x25cd`** —— 所以「淡出」不动锁存位，「淡入」才清。
+    ///
+    /// # 为什么用计数器而不是一个 `bool`
+    ///
+    /// 理由与 [`Self::scene_chg_seq`] 逐字相同：表现层可能在**同一次
+    /// `advance()`** 里既看到这条 `\gFade`、又看到紧跟其后的文本块
+    /// （`skip_transitions` 打开时 `apply_advance` 会递归继续取指）。
+    /// 用「清一次 → 标志位复位」的写法会漏掉第二个消费者；
+    /// 单调序号让「消费到第几条」这件事**幂等**：同一条只清一次，
+    /// 下一条 `@` 块到达时照常置 1，绝不会「一清到底」。
+    ///
+    /// ## ⚠ 只清「文本锁存」，**不动** `pending_blocking`
+    ///
+    /// 码 6 的 `xor eax,eax; ret` 返回 0 ⇒ 原版**本帧不打住**。
+    /// 我方 `\gFade` 的阻塞走的是另一条等价路径（`Advance::Transition`
+    /// 模拟原版「SetEffect 期间表现层接管」），两者互不相干：
+    /// 这里加计数**不许**顺手改 `pending_blocking`。
+    ///
+    /// `Default` = 0（还没遇到过会清锁存的 `\gFade`）。
+    pub text_clear_seq: u64,
     /// 待播放的画面效果队列（`\gFade` / `\gCut` / `\gFlash` / `\gShake*`）。
     ///
     /// 与 [`Self::rat_commands`] 同一条边界：驱动层「不碰文件、不碰 GPU」，
@@ -2181,6 +2219,19 @@ impl AdvDriver {
                     color,
                     ms,
                 } => {
+                    // ★ 码 6（`\gFade(1,…)`）= 清锁存位；码 5（`\gFade(0,…)`）**不清**。
+                    //
+                    // 机器码：码 6 的 body 首条就是 `0x427719 mov byte [ebp+0x25CD],0`；
+                    // 码 5（`0x427768`）整段没有任何一处写 `+0x25CD`。
+                    // 完整推导与「为什么第 1 个参数就是子命令码」见
+                    // [`AdvState::text_clear_seq`] 与 `docs/98` §2 / §8。
+                    //
+                    // 这里**只记账不执行**：驱动层不碰表现层的锁存位
+                    // （与 `scene_chg_seq` 同一条边界 —— 驱动只留「发生过」的痕迹，
+                    // 由 `modes/adv` 在 `apply_advance()` 开头把它落成 `text_latched = false`）。
+                    if fade_in {
+                        self.state.text_clear_seq = self.state.text_clear_seq.wrapping_add(1);
+                    }
                     self.state.effects.push(EffectCommand::Fade {
                         fade_in,
                         color,
@@ -2335,6 +2386,24 @@ impl AdvDriver {
                     //
                     // 章节号取**低 16 位**：`0x004290B0 mov ax, word [esi+0x214]`
                     // 是 16 位读，负数/超界值在机器码里就是这么截的。
+                    //
+                    // ★ **故意不加 `text_clear_seq`**（码 25 原版确实清锁存位）
+                    //
+                    // ```asm
+                    // 00429099  push 0
+                    // 0042909D  call 0x425370        ; 清 17/3 文字槽 + adv+9677 = 0
+                    // 004290A6  call 0x423ff0        ; adv+304 = 0xb（挂起 ADV，交给章节卡）
+                    // ```
+                    //
+                    // 它清得心安理得，是因为**下一帧屏幕上会出现章节卡**
+                    // （`sub_4290F0` 把场景四元组写成 `(7, …)` = 场景类型 7）。
+                    // 我方 `\Chapter` 只写了 [`AdvState::chapter_title`]，
+                    // 而 `modes/chaptertitle.rs` 的 `windowed_chaptertitle`
+                    // 至今是 `#[allow(dead_code)]`（**没有**从 ADV 接线），
+                    // 也没有任何 `SceneRequest` 会被它发出去 —— 清了锁存位就是
+                    // 「对话框没了 + 章节卡也没有」的空白屏，比现状更糟。
+                    // 所以**照旧不动锁存位**，等章节卡真正接线后再补这一句
+                    // （届时只需在这里加 `state.text_clear_seq += 1`）。
                     let n = (chapter as u32) & 0xFFFF;
                     if self.chapter_step == ChapterStep::Idle {
                         self.advance_chapter_step(); // Idle → Pending（发出 kind=7 请求）
@@ -2346,6 +2415,17 @@ impl AdvDriver {
                     }
                     self.side_effects += 1;
                 }
+                // ★ `\ParamWin`（码 19）原版同样 `push 0; call 0x425370`
+                // （`0x429019`–`0x42901D`，`sub_428FF0`）⇒ 清锁存位。
+                //
+                // 但本仓库**参数窗一个像素都没实现**（`Action::ParamWin` 在这里
+                // 只是 `side_effects += 1`，全仓没有任何渲染/数据消费者）。
+                // 照原版清锁存位的结果是「对话框消失 + 参数窗不存在」的空白屏 ——
+                // 那比现状（参数窗缺失、至少台词还在）更糟。
+                // 所以**不做**，等参数窗接线后再补。
+                //
+                // 同一组里 `\ItemWin`（码 16）/ `\SaveEnable`（码 27）等原版都不清
+                // 锁存位，保持原样即可。
                 Action::BMove { .. }
                 | Action::SaveLabel { .. }
                 | Action::ItemWin { .. }
@@ -2381,6 +2461,19 @@ impl AdvDriver {
                         // 「这里本该播 OP」并自己决定跳过还是留白。
                         //
                         // ⚠ **不实现 MPEG 解码**（独立大任务）。这里只报事实。
+                        //
+                        // ★ **故意不清文本锁存位**（与码 6 / 码 19 / 码 25 的取舍不同）
+                        //
+                        // 原版 `\movie` 的 handler `0x429EBB` 一进门就
+                        // `push 0; call 0x425370`（`0x429EC1`）⇒ 清空 17/3 个
+                        // 文字槽并把 `adv+9677` 清 0，然后才 `sub_423FF0(0xc)`
+                        // 挂起 ADV、让影片接管整屏。
+                        //
+                        // 而本仓库**故意不播影片**（`docs/94` 有记录：没有 MPEG
+                        // 解码，`\movie` 只报到 `Advance::Movie` 让调用方知道
+                        // 「这里本该播 OP」）。若照原版清锁存位，屏幕会变成
+                        // **黑屏且没有影片** —— 比现状（至少还留着上一屏画面）
+                        // 更糟。所以这条**不做**，`text_clear_seq` 也不加。
                         if name.eq_ignore_ascii_case("MOVIE") {
                             // `args` 是**实参原文**（`Vec<String>`，保留前导零），
                             // 不是 `Arg::Int` —— 所以这里自己解析。
@@ -4423,6 +4516,14 @@ mod tests {
         );
         // 台词还没出来 —— 脚本确实停住了
         assert!(d.state().lines.is_empty(), "阻塞期间不该有台词");
+        // 码 5 **不动**锁存位：表现层的清锁存序号必须还是 0
+        // （`0x427768` 整段没有写 `+0x25CD`；只有码 6 会清，见
+        // `text_clear_seq_counts_only_gfade_fade_in`）。
+        assert_eq!(
+            d.state().text_clear_seq,
+            0,
+            "`\\gFade(0,…)` 是码 5 —— 不许登记「清锁存位」"
+        );
 
         // 再推一次：这次才轮到台词
         assert!(matches!(
@@ -4687,6 +4788,77 @@ mod tests {
             d.state().scene_chg_seq,
             before,
             "没有新的 \\SceneChg 时序号必须冻住 —— 否则锁存位每帧被清一次"
+        );
+    }
+
+    /// `text_clear_seq` **只由 `\gFade(1,…)`（码 6）涨**，码 5 一动都不动。
+    ///
+    /// # 为什么要有这条
+    ///
+    /// 表现层靠这个计数器判断「这一帧有没有**新的**清锁存请求」，
+    /// 从而复刻原版 `0x427719 mov byte [ebp+0x25CD],0`。
+    /// 写成「`\gFade` 一律涨」会让每一次**淡出**都把对话框弄没
+    /// （原版码 5 的 body `0x427768` 整段没有写 `+0x25CD`）。
+    ///
+    /// 这里钉四件事：
+    /// 1. 初始为 0；
+    /// 2. 码 6 各涨 1（两条 ⇒ 2）；
+    /// 3. 码 5 **不涨**；
+    /// 4. 没有新的 `\gFade` 时序号冻住（它必须是「指令条数」，不是帧数）。
+    #[test]
+    fn text_clear_seq_counts_only_gfade_fade_in() {
+        let src = "IDS0001:{\n@1(\n前\n@@)\n\\gFade(1,0,0.2)\n@1(\n中\n@@)\n\\gFade(0,0,0.2)\n@1(\n中二\n@@)\n\\gFade(1,0,0.2)\n@1(\n后\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        assert_eq!(d.state().text_clear_seq, 0, "还没遇到 \\gFade(1,…) 时必须是 0");
+
+        assert!(matches!(d.advance().expect("应能推进"), Advance::NextLine));
+        assert_eq!(d.state().text_clear_seq, 0, "第一屏只有文本块");
+
+        // 第一条：码 6
+        match d.advance().expect("应能推进") {
+            Advance::Transition { ms } => assert_eq!(ms, 200),
+            other => panic!("`\\gFade(1,…)` 必须报阻塞性 Transition，实际 {other:?}"),
+        }
+        assert_eq!(
+            d.state().text_clear_seq,
+            1,
+            "码 6（`0x427715`）必须让序号 +1 —— 表现层据此清锁存位"
+        );
+
+        assert!(matches!(d.advance().expect("应能推进"), Advance::NextLine));
+        let frozen = d.state().text_clear_seq;
+
+        // 第二条：码 5（**不许**涨）
+        match d.advance().expect("应能推进") {
+            Advance::Transition { ms } => assert_eq!(ms, 200),
+            other => panic!("`\\gFade(0,…)` 必须报阻塞性 Transition，实际 {other:?}"),
+        }
+        assert_eq!(
+            d.state().text_clear_seq,
+            frozen,
+            "码 5（`0x427768`）整段没有写 `+0x25CD` ⇒ 序号**一动都不许动**"
+        );
+
+        assert!(matches!(d.advance().expect("应能推进"), Advance::NextLine));
+
+        // 第三条：又是码 6
+        match d.advance().expect("应能推进") {
+            Advance::Transition { .. } => {}
+            other => panic!("`\\gFade(1,…)` 必须报阻塞性 Transition，实际 {other:?}"),
+        }
+        assert_eq!(d.state().text_clear_seq, 2, "第二条码 6 ⇒ 序号 2");
+
+        // 没有新的 `\gFade` ⇒ 序号冻住（不许按帧涨）。
+        let before = d.state().text_clear_seq;
+        for _ in 0..3 {
+            let _ = d.advance();
+        }
+        assert_eq!(
+            d.state().text_clear_seq,
+            before,
+            "没有新的 \\gFade(1,…) 时序号必须冻住 —— 否则锁存位每帧被清一次"
         );
     }
 
