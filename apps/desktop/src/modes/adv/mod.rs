@@ -1101,6 +1101,103 @@ impl TypeProgress {
     }
 }
 
+/// 文字层的缓存键：决定「这一屏能不能整张复用上一帧那张贴图」的**全部输入**。
+///
+/// # 为什么是一个结构，而不是三个字段 + 一句 `||`
+///
+/// 这里原来是三个独立字段（`text_cache_key` / `choice_cache_key` /
+/// `backlog_cache_key`）加一句四路 `||`。那种写法每加一路输入要改三处
+/// （字段、`||` 链、写回点），**漏一处就是一类「某输入不刷新画面」的缺陷**。
+/// 收成一个结构之后 `PartialEq` 自动覆盖全字段，加输入只加一个字段。
+///
+/// # 为什么 `visible` 必须在键里（2026-12-14 维护者实测）
+///
+/// > 「这个对话没和对话框绑定啊，我每次快进的时候，它这个对话框都先消失，
+/// >  然后旁白文字才消失的。」
+///
+/// 触发链只有三步，缺一步都不成才：
+///
+/// 1. 切场淡出到黑 ⇒ [`AdvScene::sync_scene_swap`] 把 `text_latched` 清 0
+///    （`0x42537A`）⇒ 三个对话框窗口当帧全关；
+/// 2. **同帧** `AdvState` / `TypeProgress` 一个字节都没变：`\SceneChg` 的
+///    `scene_chg` 早几帧就变了，`lines` 要等下一块 `@`，而快进时打字机早已
+///    `skip_page()` ⇒ `TypeProgress` 恒定；
+/// 3. 键里没有可见性 ⇒ 缓存命中 ⇒ 上一屏**带旧台词**的贴图原样上屏。
+///
+/// ⇒ 玩家看到「框先没、字后没」。原版不可能出现这个形状：`sub_425370`
+/// （`0x425370`）在**同一次调用**里既清文字槽（17 条 `+0x2614` 或 3 条
+/// `+0x2604`）又写锁存位（`0x42537A mov byte ptr [..+0x25cd], 0`），
+/// 所以「清字」与「藏窗」永远同帧。6 个调用点：
+/// `0x42433C` / `0x4276E6` / `0x428F9D` / `0x42901D` / `0x42909D` / `0x429EC1`。
+///
+/// 另一半证据在翻页状态机 `0x421D30`–`0x421ED0`：它全程**不写** `0x25CD`、
+/// 也不调 `sub_425370` / `sub_427480` ⇒ 翻页（含 Ctrl 快进）**不藏框**，
+/// 只清 17 条文字槽（`0x41EF70`，`0x421DCD`）。也就是说「快进」本身不会
+/// 藏框 —— 藏框只发生在切场，而切场在原版里必然带上清字。
+///
+/// # 为什么正常速度下看不出这个 bug
+///
+/// 正常速度时打字机还在跑，`TypeProgress` 每帧都在变 ⇒ 键恒不同 ⇒ 每帧都
+/// 重画，反而走了「按当前可见性重算画布」那条正确路径。只有快进（打字机
+/// 已完、状态恒定）才会命中缓存，所以这个缺陷只在快进时显形。
+#[derive(Clone, Debug, PartialEq)]
+struct TextLayerKey {
+    /// 上一屏的整份显式状态（台词/说话人/版式/`finished` …）。
+    state: AdvState,
+    /// 打字机进度（帧间会变的那部分）。
+    progress: TypeProgress,
+    /// ★ 这一帧文字层该不该画（[`AdvScene::text_layer_visible`]）。
+    ///
+    /// 这一元是 2026-12-14 补的：没有它，`text_latched` 由真变假的那一帧
+    /// 与上一帧完全同键，缓存命中就把旧台词贴图重新上屏。
+    visible: bool,
+    /// 选项框：`(选项数, 光标)` —— 选项文字画在**同一张**画布上。
+    ///
+    /// 单独一元是因为「光标在哪一项」不属于 [`AdvState`]，它由玩家按键改变，
+    /// 而按键**不会**改 `AdvState`；不把它算进键里，按上下键光标会不动。
+    choice: Option<(usize, usize)>,
+    /// Backlog：`(是否在回顾, write, read, wrapped)`。
+    ///
+    /// 回顾态画的是另一张画布（`BS_WIN`），行内容由环缓冲读写游标唯一决定。
+    backlog: (bool, usize, usize, bool),
+}
+
+impl TextLayerKey {
+    /// 缓存命中判据：五路输入逐一比对。
+    ///
+    /// `state` 用**引用**比：命中是每帧都走的热路径，为比较复制一遍
+    /// `Vec<String>` 没有意义（快照只在真正要重画时才 `clone`）。
+    fn matches(
+        &self,
+        state: &AdvState,
+        progress: TypeProgress,
+        visible: bool,
+        choice: Option<(usize, usize)>,
+        backlog: (bool, usize, usize, bool),
+    ) -> bool {
+        self.visible == visible
+            && self.progress == progress
+            && self.choice == choice
+            && self.backlog == backlog
+            && self.state == *state
+    }
+}
+
+/// 本帧文字层要做什么。
+///
+/// 抽成显式三态是为了**能单测**：[`AdvScene::build_sprites`] 要
+/// `&mut Renderer`（真窗口），单测里造不出来；而「这一帧该不该上屏、
+/// 上哪张」正是这个缺陷的全部内容。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextLayerAction {
+    /// 一个字都不画（文字层不可见）。
+    Skip,
+    /// 复用上一帧那张贴图（本帧什么都没变）。
+    ReuseTexture,
+    /// 重画并上传。
+    Redraw,
+}
+
 /// 把一段倒计时推进一帧：返回 `(剩余毫秒, 是否到点)`。
 ///
 /// # 为什么抽成自由函数
@@ -1225,7 +1322,14 @@ struct AdvScene {
     /// | `0x42537A`（`sub_425370(0)`，切场清字那次调用） | `0` | 切场后**先藏窗** |
     /// | `0x42439C`（`transition == 3` 收尾） | `1` | **瞬切强制置位** ⇒ 空框立刻回来 |
     /// | `0x424630` / `0x42469D` / `0x42473F`（文本块填槽） | `1` | 有字才有框 |
-    /// | `0x4276E6`（`\gFade` case 6：`sub_425370([+0x25CD])`） | **自身** | 清槽但**保持**锁存 |
+    /// | `0x427719`（`\gFade(1,…)` **码 6**：`sub_427715` 里的 `mov byte [ebp+0x25cd], 0`） | `0` | **无条件清锁存位**（第三处写点，旧文档漏了；本仓库**尚未实现**码 6） |
+    /// | `0x4276E6`（**码 26 `\FontClear`**：`sub_425370([+0x25CD])`） | **自身** | 清槽但**保持**锁存 |
+    ///
+    /// ⚠ 这里以前把 `0x4276DD`/`0x4276E6` 记成「`\gFade` case 6」。机器码纠正：
+    /// 那段 body 属于**码 26 `\FontClear`**（不是 `\gFade` 的任何子命令）；
+    /// `\gFade` 的子命令码取自**第 1 个参数** —— `\gFade(0,…)` 是码 5
+    /// （`0x427768`，**不清**）、`\gFade(1,…)` 是码 6（`0x427715`，`0x427719`
+    /// 把锁存位**清 0**）。记混会得出「gFade 永不藏框」的错误结论。
     ///
     /// 判据换成它之后，「切场 → 藏窗；文本块到 → 框+字同帧出现」这条时序才对得上
     /// （`\SceneChg` 与后面第一条文本块之间还夹着 `\Wait` / `\gFade` 的脚本，
@@ -1369,7 +1473,9 @@ struct AdvScene {
     /// 不能每帧 `upload`：那会新建 Texture/Sampler/BindGroup 且旧的永不回收，
     /// 实测 387 张后就静默丢图（详见 `sprites()` 里的注释和 `docs/40`）。
     text_tex: Option<rt_gfx::TextureId>,
-    /// 上一帧**真的重画过的**那一屏内容。
+    /// 上一帧**真的画过的**那一屏（文字层的缓存键，见 [`TextLayerKey`]）。
+    ///
+    /// `None` = 还没有可复用的贴图 ⇒ 下一帧强制重画（回跳、换字体走这条）。
     ///
     /// # 为什么需要它（实机 54% CPU 的根因）
     ///
@@ -1386,26 +1492,20 @@ struct AdvScene {
     /// | 加缓存前 | **54.2%** | 239 MB |
     /// | 加缓存后 | 见 `docs/` 性能一节 | — |
     ///
-    /// # 为什么比的是「整份 `AdvState` + 打字机进度」而不是几个字段
+    /// # 为什么存的是**整份快照**而不是几个字段
     ///
     /// 「哪些字段会影响这一屏」是个**会变长的清单**：今天有 `lines`/`speaker`/
     /// `finished`，明天加 `\Color` 就得记得往清单里补一项 —— 漏了就是
     /// 「台词颜色变了但画面不更新」，而这类 bug 只在特定脚本上出现。
-    ///
-    /// [`AdvState`] 是 `PartialEq` 的，比对整份状态就不会漏。
-    /// 打字机进度用 `(phase, current_line, 逐行可见字数)` 表示 ——
-    /// 它是**帧间会变**的那部分，必须参与比较，否则打字过程中画面会冻住。
+    /// [`AdvState`] 是 `PartialEq` 的，整份比对就不会漏。
     ///
     /// 注意这里存的是**快照**（`Clone`），不是引用：`AdvState` 每帧都可能被
     /// `advance()` 改写，借用存不住。一屏几十字节，比 1.2 MB 便宜四个数量级。
-    text_cache_key: Option<(AdvState, TypeProgress)>,
-    backlog_cache_key: Option<(bool, usize, usize, bool)>,
-    /// 选项框上一次画进去时的样子（同上，选项文字也画在这张画布上）。
     ///
-    /// 单独一个是因为选项框的「光标在哪一项」不属于 [`AdvState`]，
-    /// 它由玩家按键改变，而按键**不会**改 `AdvState`。
-    /// 不把它算进 key 的话，按上下键光标会不动。
-    choice_cache_key: Option<(usize, usize)>,
+    /// ⚠ **可见性也在这份键里**（[`TextLayerKey::visible`]）—— 那不是性能项，
+    /// 是正确性：少了它，「藏框那一帧」会命中缓存把旧台词贴图重新上屏。
+    /// 完整事故链见 [`TextLayerKey`] 的文档。
+    text_cache_key: Option<TextLayerKey>,
     /// UI 窗口精灵的数量。`layout.sprites()` 每次返回的贴图句柄是稳定的，
     /// 所以帧与帧之间只需要重算「文字层」那一个精灵。
     ui_end: usize,
@@ -2070,8 +2170,6 @@ impl AdvScene {
             typing,
             text_tex: None,
             text_cache_key: None,
-            backlog_cache_key: None,
-            choice_cache_key: None,
             ui_end: 0,
             pending_page: false,
             resume_after_skip: false,
@@ -2656,6 +2754,63 @@ impl AdvScene {
     /// 且进 Backlog 时脚本冻结、不可能发生切场。
     fn text_layer_visible(&self) -> bool {
         self.in_backlog || self.text_latched
+    }
+
+    /// 本帧文字层该做什么，并把「画了什么」记账到 [`Self::text_cache_key`]。
+    ///
+    /// 三态见 [`TextLayerAction`]。判据顺序**不能换**：
+    ///
+    /// 1. **不可见** ⇒ [`TextLayerAction::Skip`] —— 连旧贴图都不许上屏；
+    /// 2. 可见、键相同、且贴图还在 ⇒ [`TextLayerAction::ReuseTexture`]；
+    /// 3. 其余 ⇒ [`TextLayerAction::Redraw`]。
+    ///
+    /// # 为什么第 1 步必须排在第 2 步之前（2026-12-14 的缺陷）
+    ///
+    /// 旧实现是「`text_dirty` 为假 ⇒ 复用旧贴图」，可见性**不在**判据里：
+    /// 快进时切场，`sync_scene_swap()` 把锁存位清 0（三窗当帧全关），
+    /// 而同帧 `AdvState` / `TypeProgress` 一个字节都没变 ⇒ 缓存命中 ⇒
+    /// 旧台词贴图照上屏 ⇒ 玩家看到「框先没、字后没」。详见 [`TextLayerKey`]。
+    ///
+    /// # 为什么 `Skip` 也要写回键
+    ///
+    /// 写回的快照里 `visible == false`，于是「重新可见」的那一帧**必然**
+    /// 对不上键 ⇒ 一定走 `Redraw`，不会把藏框前那张贴图捡回来。
+    /// 这就是「可见性参与比较」这条决策的可观测后果
+    /// （`latch_cleared_frame_is_not_pushed_and_recovery_redraws` 钉的是它）。
+    fn text_layer_action(&mut self) -> TextLayerAction {
+        let progress = TypeProgress::of(&self.typing);
+        let visible = self.text_layer_visible();
+        let (w, r, wr) = self.backlog.cursors();
+        let backlog = (self.in_backlog, w, r, wr);
+        let choice = self
+            .choice
+            .as_ref()
+            .map(|c| (c.options.len(), c.cursor.unwrap_or(usize::MAX)));
+        let hit = self
+            .text_cache_key
+            .as_ref()
+            .is_some_and(|k| k.matches(self.driver.state(), progress, visible, choice, backlog));
+
+        let action = if !visible {
+            // ★ 可见性闸门排在缓存之前 —— 这一行就是本缺陷的修复点。
+            TextLayerAction::Skip
+        } else if hit && self.text_tex.is_some() {
+            TextLayerAction::ReuseTexture
+        } else {
+            // 键没命中，**或**贴图丢了（`release_gpu` / 上传失败）都得重画：
+            // 只信键会让「键命中但没有贴图」变成永远不画。
+            TextLayerAction::Redraw
+        };
+        if action != TextLayerAction::ReuseTexture {
+            self.text_cache_key = Some(TextLayerKey {
+                state: self.driver.state().clone(),
+                progress,
+                visible,
+                choice,
+                backlog,
+            });
+        }
+        action
     }
 
     /// 这一帧三个对话框窗口（`TELOP_WIN` / `TALK_WIN` / `FACE_WIN`）的显隐。
@@ -3701,10 +3856,9 @@ impl AdvScene {
         self.pending_page = false;
         self.text_seen = true;
         self.text_latched = true;
-        // 缓存键清空 = 强制重画（`text_cache_key` 存的是上一屏的 `AdvState`，
+        // 缓存键清空 = 强制重画（[`TextLayerKey`] 存的是上一屏的快照，
         // 回跳之后它与新状态不同，本来也会重画；显式清一次更稳）。
         self.text_cache_key = None;
-        self.backlog_cache_key = None;
         self.choice = None;
         self.choice_dirty = true;
         self.auto_left_ms = None;
@@ -5161,122 +5315,115 @@ impl AdvScene {
             return sprites;
         }
 
-        let Some(font) = self.font.as_ref() else {
-            // 同理：没有字体只是不画文字，遮罩照画。
-            self.push_overlay(&mut sprites, renderer);
-            return sprites;
-        };
-
         // 文字层：把「已打出的字」画进一张 640×480 的 RGBA 画布，整个当一张贴图叠上去。
         //
-        // # 为什么用 `update_texture` 而不是每帧 `upload`
-        //
-        // 逐字淡入时这一层的像素**每帧都在变**。`Renderer::upload` 每次都新建
-        // `wgpu::Texture` + `Sampler` + `BindGroup`，旧的没有任何回收路径，
-        // 60 fps 下每秒堆 1.2 MB × 60 —— 实测跑到 387 张纹理后，
-        // 画面上就**再也看不到正文了**，而 CPU 侧一切正常（画布有 7462 个不透明像素、
-        // sprite 也确实在列表里）。这是「GPU 资源耗尽后静默丢图」，
-        // 排查它花的时间远超写这段代码的时间。
-        //
-        // 所以：第一帧 `upload` 建一张，之后每帧 `update_texture` 覆盖同一张。
-        //
-        // # 为什么要 `unpremultiply`
-        //
-        // [`fmt_font::Canvas`] 的 `blend` 求的是**预乘** alpha
-        // （`dst.rgb = color.rgb * src_a / 255 + dst.rgb * inv / 255`），
-        // 而 `rt-gfx` 的 sprite 管线用 `SrcAlpha/OneMinusSrcAlpha` 的**直通**混合。
-        // 预乘的像素再乘一次 alpha 会平方衰减 —— 白字 (255,255,255,255)
-        // 落下去只剩 ~199，而半透明的边缘字直接消失。
-        // UI 的 `T32` 贴图是直通的，所以它们一直正常，只有字体层会中招。
-        let st = self.driver.state();
-
-        // ── 脏检查：这一屏和上一屏一样就整个跳过 ──────────────────────────
-        //
-        // 跳过的是：新建画布 + 光栅化每个字 + 30.7 万像素的 `unpremultiply`
-        // + 1.2 MB 上传。空闲时这三件事**全是白做** —— 画面一个像素都不会变。
-        //
-        // 判据的两半都必须参与：
-        //   * `AdvState` —— 台词/说话人/立绘槽/`finished` 等，由脚本推进改变
-        //   * `TypeProgress` —— 打字进度，由时间推进改变
-        //   * `choice_cache_key` —— 选项光标，由玩家按键改变（**不改 `AdvState`**）
-        //
-        // 三者任一变化就重画。漏掉任一都会造成「某类输入不刷新画面」。
-        let progress = TypeProgress::of(&self.typing);
-        let choice_key = self
-            .choice
-            .as_ref()
-            .map(|c| (c.options.len(), c.cursor.unwrap_or(usize::MAX)));
-        let (w, r, wr) = self.backlog.cursors();
-        let backlog_key = Some((self.in_backlog, w, r, wr));
-        let text_dirty = self
-            .text_cache_key
-            .as_ref()
-            .is_none_or(|(cached_st, cached_prog)| cached_st != st || *cached_prog != progress)
-            || self.choice_cache_key != choice_key
-            || self.backlog_cache_key != backlog_key;
-
-        if !text_dirty {
-            // 没变化：复用上一帧那张贴图，**连 sprite 都不重建**
-            // （`text_tex` 一定是 `Some`，因为能进缓存就说明画过至少一次）。
-            if let Some(tex) = self.text_tex {
-                sprites.push(SpriteDraw::new(tex, 0.0, 0.0));
-            }
-            // 底下那两个「文字之上」的层仍然要走 —— 它们有自己独立的时间轴
-            // （`.rat` 第 5 档、全屏遮罩），不能因为文字没变就一起跳过。
-            self.push_rat_tier(rat_layer::Tier::AboveText, &mut sprites);
-            self.push_overlay(&mut sprites, renderer);
-            sprites.extend(self.menu.sprites());
-            // ★ 回跳确认框压在**所有东西**之上（含菜单 —— 两者不会同时开，
-            //   但顺序写死比「谁先谁后取决于调用点」更不容易出错）。
-            sprites.extend(self.rewind_dialog.sprites());
-            return sprites;
-        }
-        let state = st.clone();
-        self.text_cache_key = Some((state.clone(), progress));
-        self.choice_cache_key = choice_key;
-        self.backlog_cache_key = backlog_key;
-
-        let canvas = if self.in_backlog {
-            // Backlog 的文字层整块搬进 [`Self::backlog_text_canvas`]：
-            // 那里显式用 `DialogueLayout::BACKLOG`（`(92, 36)`），
-            // 不再靠伪造 `dialogue_kind = "0"` 去借旁白版式。
-            self.backlog_text_canvas(font)
-        } else if !self.text_layer_visible() {
-            // ★ 切场「清槽」的等价物（`0x42433C → 0x425370(0) → 0x42537A`）。
+        // 三态判据（含缓存键）全在 [`Self::text_layer_action`] 里，这里只按返回值
+        // 分派。「这一帧该不该上屏」不许在渲染代码里再写一遍 —— 写在这里单测
+        // 就问不到，而 2026-12-14 那条「框先没、字后没」恰恰就藏在这里。
+        match self.text_layer_action() {
+            // ── 不可见：一个字都不画 ───────────────────────────────────────
             //
-            // 原版把 17 槽（TELOP）或 3 槽（TALK）里的字符串**清空**，
-            // 之后渲染循环遍历到空串自然一个字都不画。我们是「锁存位为 0
-            // ⇒ 文字层整张空画布」—— 判据同源（`adv+9677` 就是「槽里有字吗」）。
+            // 这是原版清槽的等价物：`sub_425370` 把 17 槽（TELOP，`+0x2614`）或
+            // 3 槽（TALK，`+0x2604`）的字符串**清空**，渲染循环遍历到空串自然
+            // 一个字都不画。判据同源 —— `adv+9677` 本来就是「槽里有字吗」。
             //
             // 为什么不能只靠 `dialogue_window_visibility` 藏框：框是底板，
-            // 文字层是**另一次**绘制。只藏框会让「无框但有字」——正是
-            // 玩家报过的「切场后旧台词还挂在新背景上」。反过来，
-            // 淡入期间（`text_latched == 0`）也必须是这张空画布，
-            // 才符合「屏幕上无框无字，等下一条文本块到达框和字同帧出现」。
-            fmt_font::Canvas::new(SCREEN_WIDTH, SCREEN_HEIGHT)
-        } else {
-            let mut c = adv_text::render_adv_layer_typed(
-                font,
-                &state,
-                &self.typing,
-                self.speakers.as_ref(),
-            );
-            // 选项文字和台词画在**同一张**画布上（共用字形缓存、共用一次上传）。
-            // 先画台词再画选项：选项框出现时台词通常已经结束，真重叠时选项在上。
-            self.draw_choice_text(&mut c, font);
-            c
-        };
-        let surf = fmt_image::Surface {
-            width: canvas.width,
-            height: canvas.height,
-            pixels: unpremultiply(canvas.pixels),
-        };
-        let tex = upload_or_reuse_text_tex(&mut self.text_tex, &surf, renderer);
-        sprites.push(SpriteDraw::new(tex, 0.0, 0.0));
+            // 文字层是**另一次**绘制。只藏框会让「无框但有字」——正是玩家报过的
+            // 「切场后旧台词还挂在新背景上」。
+            //
+            // # 为什么这一支**不**上传空画布（原来是那样写的）
+            //
+            // 空画布的唯一作用是「覆盖掉贴图里的旧字」。既然不可见时整层都不进
+            // `sprites`，那张旧贴图就不可能被看到，覆盖它是白花 1.2 MB 上传；
+            // 更要紧的是它开了个口子：只要漏掉一次覆盖，旧字就漏回屏幕。
+            // 现在「不可见 ⇒ 不 push」是**唯一**的规则，不依赖任何上传。
+            TextLayerAction::Skip => {}
 
+            // ── 命中：复用上一帧那张贴图，连 sprite 都不重建 ────────────────
+            //
+            // 走到这里说明 [`Self::text_layer_action`] 已确认「本帧可见，且五路
+            // 输入与上一帧逐项相同」，所以那张贴图的内容就是本帧该有的内容。
+            TextLayerAction::ReuseTexture => {
+                if let Some(tex) = self.text_tex {
+                    sprites.push(SpriteDraw::new(tex, 0.0, 0.0));
+                }
+            }
+
+            // ── 重画：光栅化 → `unpremultiply` → 上传 ───────────────────────
+            //
+            // # 为什么用 `update_texture` 而不是每帧 `upload`
+            //
+            // 逐字淡入时这一层的像素**每帧都在变**。`Renderer::upload` 每次都新建
+            // `wgpu::Texture` + `Sampler` + `BindGroup`，旧的没有任何回收路径，
+            // 60 fps 下每秒堆 1.2 MB × 60 —— 实测跑到 387 张纹理后，
+            // 画面上就**再也看不到正文了**，而 CPU 侧一切正常（画布有 7462 个
+            // 不透明像素、sprite 也确实在列表里）。这是「GPU 资源耗尽后静默丢图」，
+            // 排查它花的时间远超写这段代码的时间。
+            //
+            // 所以：第一帧 `upload` 建一张，之后每帧 `update_texture` 覆盖同一张。
+            //
+            // # 为什么要 `unpremultiply`
+            //
+            // [`fmt_font::Canvas`] 的 `blend` 求的是**预乘** alpha
+            // （`dst.rgb = color.rgb * src_a / 255 + dst.rgb * inv / 255`），
+            // 而 `rt-gfx` 的 sprite 管线用 `SrcAlpha/OneMinusSrcAlpha` 的**直通**混合。
+            // 预乘的像素再乘一次 alpha 会平方衰减 —— 白字 (255,255,255,255)
+            // 落下去只剩 ~199，而半透明的边缘字直接消失。
+            // UI 的 `T32` 贴图是直通的，所以它们一直正常，只有字体层会中招。
+            TextLayerAction::Redraw => {
+                let Some(font) = self.font.as_ref() else {
+                    // 没有字体只是不画文字，遮罩照画（部署缺字体时的降级）。
+                    self.push_overlay(&mut sprites, renderer);
+                    return sprites;
+                };
+                let state = self.driver.state();
+                let canvas = if self.in_backlog {
+                    // Backlog 的文字层整块搬进 [`Self::backlog_text_canvas`]：
+                    // 那里显式用 `DialogueLayout::BACKLOG`（`(92, 36)`），
+                    // 不再靠伪造 `dialogue_kind = "0"` 去借旁白版式。
+                    self.backlog_text_canvas(font)
+                } else {
+                    let mut c = adv_text::render_adv_layer_typed(
+                        font,
+                        state,
+                        &self.typing,
+                        self.speakers.as_ref(),
+                    );
+                    // 选项文字和台词画在**同一张**画布上（共用字形缓存、共用一次
+                    // 上传）。先画台词再画选项：选项框出现时台词通常已经结束，
+                    // 真重叠时选项在上。
+                    self.draw_choice_text(&mut c, font);
+                    c
+                };
+                let surf = fmt_image::Surface {
+                    width: canvas.width,
+                    height: canvas.height,
+                    pixels: unpremultiply(canvas.pixels),
+                };
+                let tex = upload_or_reuse_text_tex(&mut self.text_tex, &surf, renderer);
+                sprites.push(SpriteDraw::new(tex, 0.0, 0.0));
+            }
+        }
+
+        // 文字层**之上**的那几层：三条路径都走这里（它们各有独立的时间轴）。
+        self.push_above_text_layers(&mut sprites, renderer);
+
+        sprites
+    }
+
+    /// 文字层**之上**的那几层：`.rat` 第 5 档、全屏遮罩、菜单、回跳确认框。
+    ///
+    /// # 为什么抽成一个函数
+    ///
+    /// 三条文字层路径（`Skip` / `ReuseTexture` / `Redraw`）**都**要画它们：
+    /// `.rat` 第 5 档与全屏遮罩各有一根独立的时间轴，不能因为台词没变就一起跳过；
+    /// 而 `ReuseTexture` 是热路径，漏了它就是「弹窗永远不出现」。
+    /// 以前这段在两个 `return` 分支里各抄一份，改一处漏一处；现在只有一个收尾点，
+    /// `build_sprites_appends_dialog_sprites_after_the_text_layer` 守着它。
+    fn push_above_text_layers(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
         // `.rat` 第 5 档：>= 61440 = **文字之上**（实测 385 条里没有这一档，
         // 保留是为了 priority 空间的完整性 —— 真出现时不必改代码）。
-        self.push_rat_tier(rat_layer::Tier::AboveText, &mut sprites);
+        self.push_rat_tier(rat_layer::Tier::AboveText, sprites);
 
         // 全屏遮罩（`\gFade` / `\gFlash` / `\SceneChg` 淡变）压在**所有东西之上**。
         //
@@ -5284,7 +5431,7 @@ impl AdvScene {
         // （`sub_429C40` / `sub_429660` 都写 `SetPriority(obj, 0xFFFF)`），
         // 而 `docs/33` §6.6 记的层级是「淡入遮罩 0xFFFF > UI 0xF000 > 立绘 > 背景」。
         // 所以它必须最后 push（菜单之后另算，见下）。
-        self.push_overlay(&mut sprites, renderer);
+        self.push_overlay(sprites, renderer);
 
         // 菜单盖在**最上面**。
         //
@@ -5316,8 +5463,6 @@ impl AdvScene {
         // `pdscr04.rat` 的 `priority = 61697`（`0xF001`），
         // 高于 UI 窗口的 `0xF000`（`docs/33` §6.6），所以它本来就该在最上层。
         sprites.extend(self.rewind_dialog.sprites());
-
-        sprites
     }
 
     /// 全屏遮罩：`\gFade` / `\gFlash` / `\SceneChg` 淡变的那一块色板。
@@ -8130,7 +8275,7 @@ mod scene_order_latch_tests {
     //! |---|---|---|
     //! | `instant_transition_keeps_the_narration_box` | 瞬切（`transition == 3`）收尾**强制置位** ⇒ 空框立刻回来，玩家看不到旁白框消失 | `0x42439C` |
     //! | `scene_change_clears_the_latch_and_hides_the_box` | 切场清字时**清 0** ⇒ 下一条文本块到达前旁白框是藏的 | `0x42537A` |
-    //! | `a_gfade_never_touches_the_latch` | `\gFade` case 6 是 `sub_425370([+0x25CD])`，**透传自身**，不改变锁存位 | `0x4276DD` / `0x4276E6` |
+    //! | `fontclear_code_26_and_gfade_5_never_touch_the_latch` | 码 26 `\FontClear` 与 `\gFade(0,…)`（码 5）都是「清槽但不改锁存位」；会清 0 的是 `\gFade(1,…)`（码 6，`0x427719`，**尚未实现**） | `0x4276DD` / `0x4276E6`（码 26）、`0x427719`（码 6） |
     //! | `opening_scene_change_does_not_flash_an_empty_talk_win` | 还没出现过文字时**不**因为瞬切摆空框（保 `0110.scn` 那条被玩家认可的分歧） | `0x42439C`（有意偏离） |
     //!
     //! # 为什么不测 `sprites()` 的 `set_visible`
@@ -8393,6 +8538,166 @@ mod scene_order_latch_tests {
         );
     }
 
+    /// ★ 锁存位由**真变假**的那一帧：文字层**不许**再把旧贴图上屏。
+    ///
+    /// # 这就是维护者报的那条（2026-12-14）
+    ///
+    /// > 「我每次快进的时候，它这个对话框都先消失，然后旁白文字才消失。」
+    ///
+    /// 精确形状：切场淡出到黑 ⇒ `sync_scene_swap()` 清锁存位（框当帧全关），
+    /// 而 **`AdvState` / `TypeProgress` 一个字节都没变**（快进时打字机早已
+    /// `skip_page()`；`lines` 要等下一块 `@`）⇒ 旧实现缓存命中 ⇒ 旧台词贴图
+    /// 重新上屏 ⇒ 文字比框晚若干帧才消失。
+    ///
+    /// 所以本测试的前置断言和被测断言**一样重要**：先证明「缓存本来会命中」
+    /// （同一输入相邻两帧是 `Redraw` → `ReuseTexture`），再证明「锁存位变了
+    /// 之后不再命中」—— 少了前者，一个「永远重画」的坏实现也能绿。
+    ///
+    /// 变异：把 [`AdvScene::text_layer_action`] 里的可见性闸门去掉（或把
+    /// `visible` 从 [`TextLayerKey`] 里删掉）⇒ 本条变红（`Skip` 变成
+    /// `ReuseTexture`，旧台词贴图重新上屏）。
+    #[test]
+    fn latch_cleared_frame_does_not_reuse_the_stale_text_texture() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@0(\n旁白一\n@@)\n\\SceneChg(1,699,0,0,0,0,0)\n\\Wait(0.3)\n@0(\n旁白二\n@@)\n}/",
+        );
+        // 快进形态：这一页早已打完（`skip_page()` 正是快进时打字机干的事）。
+        scene.typing.skip_page();
+        assert!(scene.text_layer_visible(), "前提：首屏有旁白 ⇒ 文字层可见");
+        // 单测里没有 `Renderer` ⇒ 上传不会发生。这里假装「上一帧已经有一张贴图」，
+        // 否则 `ReuseTexture` 这一支永远进不去，本测试就测不到缓存命中。
+        scene.text_tex = Some(rt_gfx::TextureId(0));
+
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::Redraw,
+            "前提：键还是空的 ⇒ 第一帧必须重画"
+        );
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::ReuseTexture,
+            "前提：同一输入的第二帧必须命中缓存（否则「不可见时不上屏」是废话 —— \
+             一个永远重画的实现也能满足它）"
+        );
+
+        // 切场：淡出到全黑那一刻清锁存位。
+        scene.advance();
+        drain_effects(&mut scene);
+        let progress_before = TypeProgress::of(&scene.typing);
+        let lines_before = scene.driver.state().lines.clone();
+        scene.tick_ms(620.0);
+        assert!(
+            !scene.text_latched && !scene.text_layer_visible(),
+            "前提：到全黑必须清锁存位（`0x42537A`）⇒ 文字层不可见"
+        );
+        assert_eq!(
+            TypeProgress::of(&scene.typing),
+            progress_before,
+            "前提：快进形态下 `TypeProgress` 必须恒定 —— 它会变的话，本测试就没复现\
+             「状态没变、只有可见性变了」那条路"
+        );
+        assert_eq!(
+            scene.driver.state().lines,
+            lines_before,
+            "前提：下一条 `@` 还没到 ⇒ 台词一个字都没换"
+        );
+
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::Skip,
+            "★ 锁存位由真变假那一帧，文字层不许再上屏：状态与打字进度都没变，\
+             只有可见性变了。旧实现让这一帧命中缓存，把上一屏带旧台词的贴图\
+             原样 push ⇒ 玩家看到「对话框先消失、旁白文字后消失」"
+        );
+    }
+
+    /// ★ 锁存位由**假变真**之后，文字必须回来（`Skip` 不是终点）。
+    ///
+    /// 与 [`latch_cleared_frame_does_not_reuse_the_stale_text_texture`] 配对：
+    /// 只测「藏起来」很容易写出一个「永远不画」的坏实现。这里走**真实的**
+    /// 恢复路径 —— 淡入 1200 ms 走完之后下一块 `@` 到达，锁存位与框同帧回来
+    /// （`0x424630` + `0x42495F`），文字层随重新可见而重画。
+    #[test]
+    fn text_layer_comes_back_after_the_latch_is_set_again() {
+        let mut scene = make_scene(
+            "IDS0001:{\n@0(\n旁白一\n@@)\n\\SceneChg(1,705,0,0,0,0,0)\n@0(\n旁白二\n@@)\n}/",
+        );
+        scene.typing.skip_page();
+        scene.text_tex = Some(rt_gfx::TextureId(0));
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::Redraw,
+            "前提：首屏必须真的画过一屏"
+        );
+
+        scene.advance();
+        drain_effects(&mut scene);
+        scene.tick_ms(620.0);
+        assert!(!scene.text_latched, "前提：到全黑已清锁存位");
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::Skip,
+            "前提：不可见期间文字层不上屏"
+        );
+
+        // 越过 1200 ms 的阻塞窗口：下一块 `@0(` 到达 ⇒ 锁存位重新置 1。
+        scene.tick_ms(700.0);
+        assert!(
+            scene.text_latched && scene.text_layer_visible(),
+            "前提：下一条文本块到达时锁存位必须回来（`0x424630`），实际 lines = {:?}",
+            scene.driver.state().lines
+        );
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::Redraw,
+            "★ 重新可见之后文字必须回来：`Skip` 是「这一相位不画」，不是「以后都不画」"
+        );
+    }
+
+    /// ★ **只有可见性变了**（`TypeProgress` 与 `AdvState` 都不变）也必须重画。
+    ///
+    /// 这条钉的是「`visible` 是 [`TextLayerKey`] 的第三元」这个决策本身：
+    /// 藏框那一帧的键写成 `visible = false`，于是「重新可见」这一帧必然失配
+    /// ⇒ `Redraw`。若把 `visible` 从键里删掉，这一刻会退化成 `ReuseTexture`，
+    /// 也就是把藏框前那张贴图**捡回来** —— 内容碰巧对得上，但「谁在这帧
+    /// 决定画面」就重新变成上一次绘制时的可见性，缺陷就会以别的形状回来。
+    #[test]
+    fn visibility_flip_alone_forces_a_redraw() {
+        let mut scene = make_scene("IDS0001:{\n@1(\n台词一\n@@)\n\\Wait(9.0)\n}/");
+        scene.typing.skip_page();
+        scene.text_tex = Some(rt_gfx::TextureId(0));
+        assert_eq!(scene.text_layer_action(), TextLayerAction::Redraw);
+        let state_before = scene.driver.state().clone();
+        let progress_before = TypeProgress::of(&scene.typing);
+
+        // ① 由真变假（等价于「下一帧被 sync_scene_swap 清了锁存位」）。
+        scene.text_latched = false;
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::Skip,
+            "不可见 ⇒ 不上屏"
+        );
+
+        // ② 由假变真。`AdvState` / `TypeProgress` 与 ① 之前**逐字节相同**。
+        scene.text_latched = true;
+        assert_eq!(
+            scene.driver.state(),
+            &state_before,
+            "前提：可见性之外的状态必须没变（否则测不到「只有可见性变了」）"
+        );
+        assert_eq!(
+            TypeProgress::of(&scene.typing),
+            progress_before,
+            "前提：打字进度必须没变 —— 正常速度下它每帧都变，反而是假绿"
+        );
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::Redraw,
+            "★ 可见性假→真必须重画：`visible` 参与键比较，藏框那帧的键就作废了。\
+             若删掉这个第三元，这里会变 `ReuseTexture`（把藏框前那张贴图捡回来）"
+        );
+    }
+
     /// ★ 淡入期间脚本**完全不推进**，而且 1200 ms 之后**自己会恢复**。
     ///
     /// # 两半缺一不可
@@ -8641,7 +8946,7 @@ mod scene_order_latch_tests {
         }
     }
 
-    /// `\gFade` **不许**动锁存位（原版 case 6 传的是「自身」）。
+    /// **码 26 `\FontClear`**（与 `\gFade(0,…)` 码 5）不许动锁存位。
     ///
     /// # 机器码（`[ASM-VERIFIED]`）
     ///
@@ -8655,26 +8960,62 @@ mod scene_order_latch_tests {
     /// `sub_425370` 会把实参写回 `adv+0x25CD`（`0x42537A`）—— 传「自身」
     /// 等于**不改**。它改的只是 17/3 个文字槽 + 窗口显隐的重算。
     ///
-    /// 这条测试的价值：防止将来有人把 `\gFade` 也当成「切场」顺手清锁存位
+    /// # 这段 body 属于**码 26 = `\FontClear`**，不是 `\gFade` 的任何子命令
+    ///
+    /// 它把 `adv+0x25CD` **原样写回**（`sub_425370` 内部
+    /// `0x42537A mov byte [..+0x25cd], dl`）⇒ 锁存位**不变**，只清 17/3 个文字槽
+    /// 并重算窗口显隐。旧注释把它记成「`\gFade` case 6」——**关键字指错了**，
+    /// 语义没记错（透传自身 ⇒ 不改）。
+    ///
+    /// # `\gFade` 的子命令码来自**第 1 个参数**
+    ///
+    /// | 脚本 | 子命令码 | body | 对 `adv+9677` |
+    /// |---|---|---|---|
+    /// | `\gFade(0,…)` | **5** | `0x427768` | **不清** |
+    /// | `\gFade(1,…)` | **6** | `0x427715` | `0x427719 mov byte [ebp+0x25CD], 0` **无条件清 0** |
+    ///
+    /// 所以：**淡出（`\gFade(0,…)`）不藏框，淡入（`\gFade(1,…)`）藏框**。
+    /// 记混会得出「`\gFade` 永不藏框」的错误结论。
+    ///
+    /// **本仓库尚未实现码 6 的清锁存行为** —— 脚本关键字到子命令码的映射还没建，
+    /// 所以这里只记录事实，不顺手加一条没有调用者的分支（由下一个任务单独实现）。
+    ///
+    /// 这条测试的价值：防止将来有人把淡出也当成「切场」顺手清锁存位
     /// （那会让每一次淡出都把对话框弄没）。
     #[test]
-    fn a_gfade_never_touches_the_latch() {
-        let mut scene =
-            make_scene("IDS0001:{\n@1(\n台词一\n@@)\n\\gFade(0,0,0.5)\n@1(\n台词二\n@@)\n}/");
-        assert!(scene.text_latched, "前提：首屏有台词 ⇒ 锁存位为真");
+    fn fontclear_code_26_and_gfade_5_never_touch_the_latch() {
+        // ① 码 26 `\FontClear`：清槽但锁存位原样。
+        let mut cleared =
+            make_scene("IDS0001:{\n@1(\n台词一\n@@)\n\\FontClear\n@1(\n台词二\n@@)\n}/");
+        assert!(cleared.text_latched, "前提：首屏有台词 ⇒ 锁存位为真");
+        cleared.advance();
+        assert!(
+            cleared.text_latched,
+            "码 26 `\\FontClear` 的 body 是 `sub_425370([+0x25CD])` —— 透传自身，\
+             锁存位必须原封不动（会清 0 的是 `\\gFade(1,…)` 的码 6：`0x427719`）"
+        );
+        assert!(
+            window_shown(&cleared, "TALK_WIN"),
+            "码 26 只清槽、不动锁存位 ⇒ 普通对话框必须还在"
+        );
 
-        scene.advance();
+        // ② 码 5 `\gFade(0,…)`（淡出）：同样不藏框。
+        let mut faded =
+            make_scene("IDS0001:{\n@1(\n台词一\n@@)\n\\gFade(0,0,0.5)\n@1(\n台词二\n@@)\n}/");
+        assert!(faded.text_latched, "前提：首屏有台词 ⇒ 锁存位为真");
+
+        faded.advance();
 
         assert!(
-            scene.transition_pending && scene.transition_left == 500.0,
+            faded.transition_pending && faded.transition_left == 500.0,
             "前提：这一次 advance 必须真的消费了一条 \\gFade(0,0,0.5)（否则本测试什么也没测）"
         );
         assert!(
-            scene.text_latched,
-            "\\gFade 的 case 6 是 `sub_425370([+0x25CD])` —— 透传自身，锁存位必须原封不动"
+            faded.text_latched,
+            "`\\gFade(0,…)` 是码 5（`0x427768`）—— 淡出**不清**锁存位"
         );
         assert!(
-            window_shown(&scene, "TALK_WIN"),
+            window_shown(&faded, "TALK_WIN"),
             "淡出期间普通对话框必须还在（原版只清槽、不动锁存位）"
         );
     }
@@ -11520,39 +11861,73 @@ mod rewind_tests {
         assert!(scene.in_backlog, "不许因为坐标撞上按钮就回跳");
     }
 
-    /// `build_sprites` 的两条返回路径都**必须**把弹窗精灵追加在最后。
+    /// 文字层的**每一条**路径收尾后都必须把弹窗精灵追加在最后。
     ///
     /// # 为什么测源码结构
     ///
     /// `build_sprites` 要 `&mut Renderer`（真窗口），单测里造不出来 ——
     /// 与 `script_end_tests` / `screenshot_tests` 同一个理由。而「漏了其中一条
-    /// 返回路径」正是最容易犯的错：`text_dirty == false` 的早退分支是缓存命中
-    /// 的热路径，弹窗几乎总在「文字没变」的那一帧，漏了它就等于**框永远不出现**。
+    /// 路径」正是最容易犯的错：`ReuseTexture`（缓存命中）是热路径，弹窗几乎
+    /// 总在「文字没变」的那一帧，漏了它就等于**框永远不出现**。
     ///
-    /// 变异：删掉任意一处 `sprites.extend(self.rewind_dialog.sprites());` ⇒ 本条变红。
+    /// # 结构变了，断言跟着变
+    ///
+    /// 修「框先没、字后没」时把原来两个 `return` 分支里的重复收尾收成了一个
+    /// `push_above_text_layers()`，所以这里从「数两处 `extend(rewind_dialog)`」
+    /// 改成数「收尾点唯一、且排在文字层分派**之后**」—— 后者更强：三条路径
+    /// 只要有一条提前 return 就会多出一个 `return sprites;`。
+    ///
+    /// 变异：把 `push_above_text_layers` 的调用挪到 `match` 之前、或删掉它、
+    /// 或在某个分支里提前 `return sprites;` ⇒ 本条变红。
     #[test]
-    fn build_sprites_appends_dialog_sprites_on_both_paths() {
+    fn build_sprites_appends_dialog_sprites_after_the_text_layer() {
         const SRC: &str = include_str!("mod.rs");
-        // 只扫**生产代码**：测试区里这个字面量本身也会被 `matches` 数进去，
+        // 只扫**生产代码**：测试区里这些字面量本身也会被 `matches` 数进去，
         // 那会让「删掉一个调用点」根本测不出来。
         let cut = SRC.find("#[cfg(test)]").expect("mod.rs 必须有测试区");
         let prod = &SRC[..cut];
-        let calls = prod
-            .matches("sprites.extend(self.rewind_dialog.sprites());")
-            .count();
-        assert_eq!(
-            calls, 2,
-            "`build_sprites` 有两条返回路径（脏 / 缓存命中），两条都要接弹窗"
-        );
-        let menu_at = prod
-            .rfind("sprites.extend(self.menu.sprites());")
+        let start = prod
+            .find("fn build_sprites(&mut self, renderer: &mut Renderer)")
+            .expect("`build_sprites` 必须还在");
+        let end = prod
+            .find("fn push_above_text_layers(")
+            .expect("收尾函数必须还在（它承载菜单 / 弹窗 / 遮罩的层序）");
+        let body = &prod[start..end];
+        let helper = &prod[end..];
+
+        // ① 收尾函数里：菜单先、弹窗后（priority 61697 > 0xF000）。
+        let menu_at = helper
+            .find("sprites.extend(self.menu.sprites());")
             .expect("菜单的追加点必须还在");
-        let dialog_at = prod
-            .rfind("sprites.extend(self.rewind_dialog.sprites());")
+        let dialog_at = helper
+            .find("sprites.extend(self.rewind_dialog.sprites());")
             .expect("弹窗的追加点必须还在");
         assert!(
             dialog_at > menu_at,
             "弹窗必须压在菜单之后（priority 61697 > 0xF000）"
+        );
+
+        // ② 收尾点唯一，且排在文字层三态分派**之后** ⇒ 三条路径都落到它。
+        const TAIL_CALL: &str = "self.push_above_text_layers(&mut sprites, renderer);";
+        assert_eq!(
+            body.matches(TAIL_CALL).count(),
+            1,
+            "文字层收尾点必须唯一：`Skip` / `ReuseTexture` / `Redraw` 共用它"
+        );
+        let call_at = body.find(TAIL_CALL).expect("刚数过一处");
+        let match_at = body
+            .find("match self.text_layer_action()")
+            .expect("文字层三态分派必须还在");
+        assert!(
+            call_at > match_at,
+            "收尾点必须在分派之后 —— 放在前面就等于 `ReuseTexture` 那条热路径不接弹窗"
+        );
+
+        // ③ 分派与收尾之间只允许「没有字体」那一个降级 `return sprites;`。
+        assert_eq!(
+            body[match_at..call_at].matches("return sprites;").count(),
+            1,
+            "文字层分派里除「没有字体」外不许再有提前返回 —— 每多一个都会绕过收尾点时序"
         );
     }
 
