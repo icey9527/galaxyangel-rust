@@ -169,7 +169,7 @@ use crate::modes::load_windows;
 use crate::speakers::SpeakerNames;
 // `typewriter` 模块挂在 `adv_text` 下（见 `adv_text.rs` 的 `#[path]` 说明），
 // 所以路径是 `adv_text::typewriter`，不是顶层 `crate::typewriter`。
-use crate::adv_text::typewriter::{TypeSpeed, Typewriter};
+use crate::adv_text::typewriter::{PagePhase, TypeSpeed, Typewriter};
 // `AdvState` 出现在 [`AdvScene::text_cache_key`] 的类型里 —— 脏检查要比整份状态。
 // 它已经是 `PartialEq`（见 `adv_driver::AdvState` 的文档），所以能用 `==`。
 use crate::adv_driver::AdvState;
@@ -2281,7 +2281,31 @@ impl AdvScene {
         let st = self.driver.state();
         let counts = adv_text::page_line_counts(st);
         if !st.lines.is_empty() && !st.finished {
-            self.backlog.push(&st.lines);
+            // ★ 说话人名字是**环缓冲里多推的一行小字**，不是名条
+            // （`(172,349)` 那张 `.t32` 只属于正文页，Backlog 没有它）。
+            //
+            // 推入点在 `sub_424F40`（`0x00424F5B` 起，子状态 3 → 4「这一页读完、
+            // 推进下一页」），两条门闩都照抄：
+            //
+            // ```asm
+            // 0x00424F9F mov  eax, dword ptr [ebp + 0x2598]   ; 说话人编号
+            // 0x00424FAD je   0x425034                        ; ① == 0（旁白）⇒ 跳过名字槽
+            // 0x00424FB3 lea  esi, [ebp + 0x341]              ; 名字串（17 B 缓冲）
+            // 0x00424FC0 repne scasb / 0x00424FC5 je 0x425034  ; ② strlen == 0 ⇒ 也跳过
+            // ```
+            //
+            // ⚠ 这里**不能**用 `adv_text::speaker_name()`：它对名表里没有的编号
+            // 回退成 `#n`（`speakers.rs` 的 `get_or_placeholder`），会把旁白写成
+            // 字面的 `#94`、把缺号写成 `#99`。原版门闩的语义是「**拿不到就不推**」，
+            // 所以这里用 `SpeakerNames::get`（返回 `Option`），拿不到就是 `None`。
+            //
+            // ⚠ 也**不是** `adv+0x2598 == 0 ⇒ 整页没有人名`：那个编号还会决定
+            // 正文框用哪一组窗口（`+0x9704`/`+0x9716`），与本函数无关。
+            let name = st
+                .speaker
+                .filter(|&id| id != 0)
+                .and_then(|id| self.speakers.as_ref().and_then(|s| s.get(id)));
+            self.backlog.push_page(name, &st.lines);
         }
         // ★ 文本块填槽 ⇒ 锁存位置 1（原版 `0x424630` / `0x42469D` / `0x42473F`）。
         //
@@ -3146,28 +3170,52 @@ impl AdvScene {
             // ADV 场景 `vtable[+0x54]` (`0x418140`) → `0x418180` → `0x44DFA0`
             // （`0x418140` 只把 `zDelta` 登记进 `+0x3a58/+0x3a60`，下一帧 `0x418180` 消费）。
             //
-            // # ⚠ 但这条链在 ADV 场景里**恒为死路** —— 本分支是**移植侧扩展**
+            // # ⚠ 2026-12-14 更正：`0x425BA0` **确实挂在滚轮消息表上**
             //
-            // `0x418180` 在调 `0x44DFA0` 前有三道非零闸门：
-            //   `0x004181A6: cmp dword ptr [esi + 0x31d8], edi`  ← ★ 恒为 0
+            // 本文早先写「滚轮结构上不可能开 Backlog」，**已作废**。依据：
+            //
+            // ```asm
+            // .rdata 0x004D4640 → 0x0042BA70   ; 消息表第 0 项
+            // 0x0042BA84 add  ecx, 0x3538      ; this = 场景 + 0x3538（消息分发对象）
+            // 0x0042BA8A call 0x423970         ; ← 滚轮分派
+            // ```
+            //
+            // 而 `sub_423970` 里（`ecx` = ADV 场景）：
+            //
+            // ```asm
+            // 0x00423970 mov  eax, [ecx + 0x130]    ; ADV 状态
+            // 0x00423976 add  eax, -5 / cmp eax, 0xb / ja 0x4239B2   ; 只处理 5..16
+            // 0x004239A5 cmp  word [esp + 8], 0     ; zDelta
+            // 0x004239AB jl   0x4239B2              ; ★ 只认 delta >= 0（往上滚）
+            // 0x004239AD call 0x425ba0             ; ← 正是 ToggleBacklog
+            // 0x0042398D cmp  word [esp + 8], 0     ; （状态 16 那一路）
+            // 0x00423995 call 0x425970             ;   上滚 = 上翻一行
+            // 0x0042399D call 0x425a70             ;   下滚 = 下翻一行
+            // ```
+            //
+            // ⇒ 滚轮在**状态 5..16** 时被映射成「开 Backlog / 翻一行」，与键盘同源。
+            //
+            // # 仍**查不到**的那一环：消息泵到底有没有把它派发到 ADV 场景
+            //
+            // `0x418180` 在调 `0x44DFA0`（共用滚动引擎）前有三道非零闸门：
+            //   `0x004181A6: cmp dword ptr [esi + 0x31d8], edi`  ← 恒为 0
             //   `0x004181AE: cmp dword ptr [esi + 0x31d4], edi`
             //   `0x004181B6: cmp dword ptr [esi + 0x224],  edi`
-            // 而 `[scene+0x31D8]` / `[scene+0x31D4]` 在**整个 EXE 里没有任何写入点**
-            // （全 6 个 asm 文件里 `0x31d8` 共 12 处，全是 `mov eax,[..]` 或
-            // `cmp [..],edi` 形态的**读**；不存在 `mov dword ptr [reg+0x31d8], src`）。
+            // 而 `[scene+0x31D8]` / `[scene+0x31D4]` 在全 EXE 里**没有写入点**
+            // （`0x31d8` 共 12 处，全是读或 `cmp [..],edi`）⇒ 那条**共用滚动引擎**
+            // 在 ADV 里确实恒死。
             //
-            // ⇒ 原版 ADV 下滚轮在 `0x004181A6` 就 `je 0x4181da` 返回
-            //   （`0x00418185: xor edi,edi` ⇒ `edi` 恒 0），`0x44DFA0` 不会被调用，
-            //   **滚轮在原版 ADV 里不产生任何可见效果**。
+            // 但 `0x4048E0` 之后到 `0x423970` 之间，消息泵是否真的把
+            // `WM_MOUSEWHEEL`（`0x20A`）派进 ADV 场景的这一槽，**目前查不到**
+            // （`IksApp` 里 `0x620F8B0E dw 20Ah` 只是消息表登记项，
+            // 没有找到「ADV 场景窗口注册该消息」的调用点，也没有实机按键录屏）。
+            // ⇒ 措辞定为：**已挂消息表，派发未证实**。
             //
-            // 所以下面这段「滚轮开/翻 Backlog」是**原版没接线、我们补的便利行为**，
-            // 不是对原版行为的还原。判定与完整证据见
+            // 所以下面这段「滚轮开/翻 Backlog」按「**可能**是原版行为」实现，
+            // 不再当成纯移植扩展：判据（只认上滚、状态 5..16）与机器码一致。
+            // 证据与分歧记录见
             // `docs/re_map/03-stage2_diffs/S2-1b-ADV驱动与Backlog与输入分发.md`
-            // 的 DIF-S2-1b-004「★ 2026-12-09 字节级复核」。
-            //
-            // 另一个独立佐证：没有任何 vtable 槽指向 `sub_425970`/`sub_425A70`
-            // （backlog 翻页），它们的调用点全在键盘/定时器路径上 —— 滚轮结构上
-            // 就不可能翻 Backlog。
+            // 的 DIF-S2-1b-004。
             InputEvent::Wheel { delta } => {
                 let steps = delta.unsigned_abs().min(20);
                 if delta > 0 {
@@ -3200,28 +3248,102 @@ impl AdvScene {
         }
     }
 
+    /// 打开 Backlog —— 照抄原版 `Adv::ToggleBacklog`（`sub_425BA0` @ `0x425BA0`）的
+    /// **四道闸门，按序短路**。
+    ///
+    /// # 机器码（`0x00425BA4..0x00425BF8`，逐条）
+    ///
+    /// ```asm
+    /// 0x00425BA4 mov  edx, [esi + 0x130]      ; ADV 状态机
+    /// 0x00425BAA cmp  edx, 5      / je  0x425BB8
+    /// 0x00425BAF cmp  edx, 6      / jne 0x425D6E   ; ① 只放行 5、6
+    /// 0x00425BB8 mov  al, [esi + 0x26ac]      ; ┐ 已回绕？
+    /// 0x00425BC2 mov  eax, [esi + 0x26b0]     ; │ write 游标
+    /// 0x00425BCC..0x00425BDC strlen(+0x26BC)  ; ┘ 槽 0 为空？（三者全空 ⇒ 空缓冲）
+    /// 0x00425BDC je   0x425D6E                ; ② Backlog 为空 ⇒ 不给开
+    /// 0x00425BE2 mov  al, [esi + 0xf148]      ; ③ UI 显示中？（= 我方 ui_visible）
+    /// 0x00425BE8 test al, al / je 0x425D6E
+    /// 0x00425BF0 mov  eax, [esi + 0xf14c]     ; ④ \gCut 档位
+    /// 0x00425BF6 test eax, eax / je 0x425D6E  ;    == 0 ⇒ 不给开
+    /// ```
+    ///
+    /// 只有这四条。`+0x158`（选项栏）只在**关闭**时用于恢复
+    /// （`0x00425DBC` → 见 [`Self::close_backlog`] 的注释）；
+    /// `+0x9677`（文本锁存位）、`+0xB04`（对白子状态）、`sub_42A360(16)`（过渡位）
+    /// 都**不参与**打开判定。
+    ///
+    /// # 闸门 ① 为什么必须换成 `adv_state()`
+    ///
+    /// 旧实现只有 `!ui_visible` / `menu.is_open()` 两条，**没有**状态白名单 ⇒
+    /// 状态 1–4、8、9–15（复位、逐字、`\gFade`、`\SceneChg`、过场演出）
+    /// 在移植版里**全都能开**，而原版全挡。这正是维护者说的「触发时间不一样」。
+    ///
+    /// [`Self::adv_state`] 的推导逐条对应机器码写入点，见该函数的文档。
+    ///
+    /// # 选项态（状态 6）放行：已经有闭环，不是推测
+    ///
+    /// 三条输入路径都能在状态 6 打开 Backlog：KEYDOWN `0x00423D66`、
+    /// KEYUP `0x00423B01`、滚轮 `0x004239AD`。两端互证：
+    ///
+    /// * **写入点** `sub_427B70` 尾（`0x004287D2 push 6` → `0x004287E0 sub_423FF0`）
+    ///   —— 选项栏显示中就是状态 6；
+    /// * **关闭恢复点** `0x00425DBC mov eax,[esi+0x158]`（`+0x158` = 选项栏）
+    ///   → `0x00425DC2 mov [esi+0x148],eax` —— 退出 Backlog 时**专门**把选项栏接回来。
+    ///   若状态 6 不许进，这段就是死代码。
+    ///
+    /// ⇒ 「选项时能调出 Backlog」这件事已闭环，不是靠一条禁令的对立面推出来的。
+    ///
+    /// # `menu.is_open()` 为什么仍然保留
+    ///
+    /// 它不是「新增护栏」，而是**状态 7 的唯一代理**：原版菜单态的写入点是
+    /// `sub_428B80` 尾（`0x00428D7F push 7 / 0x00428D8D call sub_423FF0`）。
+    /// 我方菜单不是独立场景（只是 `AdvScene` 上面的一层），没有 `adv+0x130`，
+    /// 所以由 [`Self::adv_state`] 用 `menu.is_open()` 顶替状态 7 —— 删了就漏挡菜单。
+    ///
+    /// # 闸门 ② 的「空缓冲」
+    ///
+    /// 原版是三个条件或起来（`+0x26AC ‖ +0x26B0 ‖ strlen(+0x26BC)`），
+    /// 我方 [`backlog::Backlog::is_empty`] 是同一判据（注释里已逐项对应）。
+    ///
+    /// # 闸门 ④ 是 `\gCut` 档位 `!= 0`，**不是**「叠加层可见」
+    ///
+    /// `+0xF14C` 与 `adv+61772` 是同一个字段（`sub_429930` `0x00429938`
+    /// `mov [ecx+0xf14c],eax`，伪 C `this[15443] = this[133]`，`15443*4 = 61772`）。
+    /// 名条/叠加层的判据是 `== 1`，而这里判的是 `!= 0` —— 对 `\gCut(2)` 结论**相反**：
+    ///
+    /// | `\gCut(n)` | 名条 `== 1` | Backlog `!= 0` |
+    /// |---:|---|---|
+    /// | `0` | 隐藏 | **挡掉** |
+    /// | `1` | 显示 | 放行 |
+    /// | `2` | 隐藏 | **放行** |
+    ///
+    /// 所以这里调 [`effects::Effects::cut_mode`] 拿原始档位，
+    /// **不能**拿 `place_bar_visible()` / `adv_overlay_visible()` 那种布尔化结果顶 ——
+    /// 那会把 `\gCut(2)` 错挡成「不能开」，而语料里 `\gCut(2)` 全部紧邻 `\SceneChg`
+    /// （换景专用），玩家感知就是「换景之后 Backlog 打不开」。
     fn open_backlog(&mut self) {
-        // # 选项态（原版状态 6）**允许**打开 Backlog
-        //
-        // 这里原来有 `|| self.choice.is_some()` 一项，**没有任何机器码依据**，
-        // 而且与本仓 `docs/93:261/268` 冲突。原版：
-        //
-        // ```text
-        // 00425BA4 mov edx,[esi+0x130]
-        // 00425BAA cmp edx,5      ; je  0x425BB8
-        // 00425BAF cmp edx,6      ; ★ 状态 6（选项态）也放行
-        // 00425BB2 jne 0x425D6E   ; 否则直接 return
-        // ```
-        //
-        // 三条输入路径都能在状态 6 打开：KEYDOWN `0x00423D66`、
-        // KEYUP `0x00423B01`、滚轮 `0x004239AD`。
-        //
-        // 最硬的旁证：**退出 Backlog 时专门分支恢复选项栏** ——
-        // `0x00425DBC mov eax,[esi+0x158]`（`+0x158` 就是选项栏）→ `mov [esi+0x148],eax`。
-        // 若状态 6 不许进，这段就是死代码。
-        if self.in_backlog || !self.ui_visible || self.menu.is_open() {
+        // ① 状态白名单：只有 5（一页显示完等推进）/ 6（选项栏显示中）放行
+        //    （`0x00425BA4..0x00425BB2`）。这一条同时覆盖了
+        //    `in_backlog`（本方 `adv_state() == 16`）与 `menu.is_open()`（== 7）。
+        if !matches!(self.adv_state(), 5 | 6) {
             return;
         }
+        // ② Backlog 非空（`0x00425BB8..0x00425BDC`）
+        if self.backlog.is_empty() {
+            return;
+        }
+        // ③ UI 显示中（`0x00425BE2..0x00425BEA`）—— 方向与原版一致：
+        //    `adv+0xF148` 为 0 表示「UI 关着」，关着就不给开。
+        if !self.ui_visible {
+            return;
+        }
+        // ④ `\gCut` 档位 != 0（`0x00425BF0..0x00425BF8`）—— 见函数文档的
+        //    「`!= 0` 不是 `== 1`」一节：`\gCut(2)` 必须放行。
+        if self.effects.cut_mode() == 0 {
+            return;
+        }
+        // 四条都过 ⇒ 才算游标。放在这里（而不是 ②）是为了让「游标副作用」
+        // 只发生在真的会进入时要（原版 `sub_425BA0` 也是过完闸门才动 `+0x26B4`）。
         if self.backlog.open() {
             self.in_backlog = true;
             self.auto_left_ms = None;
@@ -3231,6 +3353,84 @@ impl AdvScene {
         }
     }
 
+    /// 由现有表现层字段**推**出原版 `adv+0x130`（ADV 场景状态机）的档位。
+    ///
+    /// # 为什么是「推」而不是「真建一个状态机」
+    ///
+    /// 原版 `adv+0x130` 有 20+ 个写入点：`sub_423FF0(a2)` 是主要写口，
+    /// 全 EXE 共 **18** 处调用，实参 2/3/4/5/6/7/8/9/0xA/0xB/0xC/0xD/0xE/0xF/0x11/0x12；
+    /// 另有 9 处直接 `mov dword [reg+0x130], …`
+    /// （`0x4222CE` / `0x4226BF` / `0x423276` / `0x425D55` / `0x425E16` /
+    /// `0x42772F` / `0x427783` / `0x4292F5` / `0x42AA41`）。
+    /// 我方 ADV 的推进是**事件驱动**的（`Advance` 枚举 + 表现层布尔量），
+    /// 没有那个帧循环状态字。为一个**只用来做一次白名单判断**的量去重建整台状态机，
+    /// 是「制造两个真相」——迟早与原版写入点漂移。
+    ///
+    /// 所以这里只回答 [`Self::open_backlog`] 要问的那一个问题：
+    /// **「现在是不是 5 或 6」**。其余档位只保证「不是 5/6」，
+    /// 不假装能区分 9 与 12。
+    ///
+    /// # 推导规则（每条对应机器码写入点）
+    ///
+    /// | 推导值 | 我方判据 | 原版依据 |
+    /// |---:|---|---|
+    /// | `16` | `self.in_backlog` | `0x00425D55 mov dword [esi+0x130], 0x10`（`sub_425BA0` 开 Backlog 时） |
+    /// | `7` | `self.menu.is_open()` | `sub_428B80` 尾 `0x00428D7F push 7` → `0x00428D8D call sub_423FF0` |
+    /// | `6` | `self.choice.is_some()` | `sub_427B70` 尾 `0x004287D2 push 6` → `0x004287E0 call sub_423FF0` |
+    /// | `3` | 演出/过渡中 | `sub_4276E6`（`\gFade` 收尾）`0x00427783 mov dword [ebp+0x130], 3` |
+    /// | `5` | 有一页在（`typing.phase() != Idle`） | `sub_424530` 尾 `0x00424927 push 5` → `0x0042493B call sub_423FF0` |
+    /// | `1` | 其余 | 构造函数/复位 `0x004226BF mov dword [ebp+0x130], 1`（`0x00423276` 另写 0） |
+    ///
+    /// # ★ 为什么 `5` **不**要求 `typing.is_page_done()`
+    ///
+    /// 因为原版的 5 是在**推入本页正文之前**写下的：
+    ///
+    /// ```asm
+    /// 0x00424927 push 5
+    /// 0x00424929 mov  [ebp + 0x2658], ecx     ; 行游标
+    /// 0x00424931 mov  [ebp + 0x134], 1        ; 文本子状态 = 1（+0x134，**不是** +0x130）
+    /// 0x0042493B call sub_423FF0              ; ⇒ adv+0x130 = 5
+    /// 0x00424946 jne  0x42495B                ; a2 != 0 ⇒ 不推页
+    /// 0x0042494C mov  [ebp + 0x134], 2        ; 文本子状态 = 2（逐字）
+    /// 0x00424956 call sub_424F40              ; ← 这时才开始逐字显示
+    /// ```
+    ///
+    /// 也就是说，**逐字进行中状态就已经是 5**，5 覆盖「一页活着（逐字或等推进）」。
+    /// 若按「`is_page_done()` 才算 5」来写，逐字中会被判成 1/3 ⇒
+    /// **玩家在文字还在往外蹦时按 PageUp 就打不开**（原版是能开的），
+    /// 而这正是「有些时候不能触发」的反方向。
+    ///
+    /// # 为什么 `3` 这一档只覆盖「过渡/演出」
+    ///
+    /// `\gFade`（阻塞）与 `\SceneChg` 淡出会写 3/4；`.rat` 演出（`\RatShow`/`\RatWait`）
+    /// 在原版走 `sub_42A670` 那一套块级切场（状态 9–15）。
+    /// 「`\Wait(t)` 纯停顿」**不算**在这里：它不改 `adv+0x130`，
+    /// 停顿期间页还活着 ⇒ 仍是 5（原版此时也能开 Backlog）。
+    /// 「帧成本指令」（`\Face` / `\gCut`，下一帧继续取指）同样不改状态 ⇒ 也不算。
+    fn adv_state(&self) -> u32 {
+        if self.in_backlog {
+            return 16;
+        }
+        if self.menu.is_open() {
+            return 7;
+        }
+        if self.choice.is_some() {
+            return 6;
+        }
+        // 演出/过渡：阻塞淡变、切场淡出、`.rat` 动画。都只保证「不是 5/6」。
+        if self.transition_pending
+            || self.scene_swap.is_some()
+            || self.effects.fade_running()
+            || self.rat_busy()
+        {
+            return 3;
+        }
+        // 一页活着（逐字中或等推进）⇒ 5。`PagePhase::Idle` 表示还没开过页。
+        if self.typing.phase() != PagePhase::Idle {
+            return 5;
+        }
+        1
+    }
     fn close_backlog(&mut self) {
         if self.in_backlog {
             self.in_backlog = false;
@@ -4363,6 +4563,13 @@ impl AdvScene {
         let styled = self.backlog.visible_lines_styled();
         let sizes: Vec<bool> = styled.iter().map(|(_, s)| s.bit()).collect();
         backlog_state.lines = styled.into_iter().map(|(t, _)| t).collect();
+        // ★ 名字**不是名条**，而是环缓冲里多推的一行小字（见
+        // [`AdvScene::begin_page`] 与 `backlog::Backlog::push_page` 的机器码）。
+        //
+        // 所以这里必须继续置 `None`：Backlog 页**没有** `(172,349)` 那个名条
+        // （那张 `.t32` 是正文页 `sub_427000` / `sub_427480` 画的），
+        // 名字已经在 `visible_lines_styled()` 的第 0 行里了。
+        // 若把 `speaker` 传下去，只会让文字层在 Backlog 上再画一遍名条文字。
         backlog_state.speaker = None;
         backlog_state.finished = false;
         // ⚠ `backlog_state.dialogue_kind` 故意**不动**：Backlog 不是脚本块，
@@ -8450,6 +8657,20 @@ mod tests {
     use super::*;
 
     fn make_scene(src: &str) -> AdvScene {
+        make_scene_with_speakers_opt(src, None)
+    }
+
+    /// 带**说话人名表**的构造（`\Speaker(n)` → 名字行的端到端测试用）。
+    ///
+    /// 名字是在 `AdvScene::new` → `apply_advance` → `begin_page` 里推进环缓冲的，
+    /// 所以名表必须**在构造时**就挂上 —— 构造完再 `scene.speakers = Some(..)`
+    /// 只能影响**下一页**，首页就没有名字槽了（那会把「名字在正文之前」
+    /// 弱化成「第二页的名字在第二页正文之前」）。
+    fn make_scene_with_speakers(src: &str, speakers: SpeakerNames) -> AdvScene {
+        make_scene_with_speakers_opt(src, Some(speakers))
+    }
+
+    fn make_scene_with_speakers_opt(src: &str, speakers: Option<SpeakerNames>) -> AdvScene {
         let script = scn_parser::parse(src).expect("测试脚本应能解析");
         let mut driver = adv_driver::AdvDriver::new(script);
         driver.start_first().expect("测试脚本应能启动");
@@ -8476,7 +8697,7 @@ mod tests {
             GameMode::Story,
             None,
             driver,
-            None,
+            speakers,
             None,
             None,
             None,
@@ -8896,6 +9117,9 @@ mod tests {
             "IDS0001:{\n@(ss\n\\SelStart(0)\nOptA\nOptB\n@)ss\n@1(\nAfter\n@@)\n}/",
         );
         assert!(scene.choice.is_some(), "前置：应当处在选项态");
+        // 推导值必须是 6（`sub_427B70` 尾 `0x004287D2 push 6`），否则下面
+        // 「能开」只能说明白名单写宽了，不能说明状态 6 被放行。
+        assert_eq!(scene.adv_state(), 6, "选项栏显示中 ⇒ 原版状态 6");
         // 原版要求历史非空才允许打开（`0x00425BB8..0x00425BDC`），先放一条
         scene.backlog.push(&["前一句".to_owned()]);
 
@@ -8912,6 +9136,336 @@ mod tests {
         scene.handle(InputEvent::PointerCancel);
         assert!(!scene.in_backlog, "右键应退出 Backlog");
         assert!(scene.choice.is_some(), "退出后选项仍在，可以接着选");
+    }
+
+    // ==================================================================
+    // Backlog 的四道闸门（`sub_425BA0` `0x00425BA4..0x00425BF8`）
+    // ==================================================================
+
+    /// ★ `adv_state()` 的每一档都对应一个机器码写入点（推导表见函数文档）。
+    ///
+    /// 这条只钉**推导**，不钉「能不能开」—— 后者由下面几条按状态分测。
+    #[test]
+    fn adv_state_derivation_follows_machine_code_writes() {
+        // 5 = 一页活着（`sub_424530` 尾 `0x00424927 push 5` → `0x0042493B`）。
+        // ⚠ 逐字**中**也是 5：5 是在推入本页正文**之前**写的（`0x0042493B` 早于
+        // `0x00424956 call 0x424F40`），所以这里不要求 `is_page_done()`。
+        let scene = make_scene("IDS0001:{\n@1(\n一句够长的台词用来看逐字\n@@)\n}/");
+        assert!(!scene.typing.is_page_done(), "前置：应当还在逐字");
+        assert_eq!(scene.adv_state(), 5, "逐字中原版状态已经是 5");
+
+        // 6 = 选项栏显示中（`sub_427B70` 尾 `0x004287D2 push 6`）
+        let choice = make_scene("IDS0001:{\n@(ss\n\\SelStart(0)\nOptA\n@)ss\n@1(\nA\n@@)\n}/");
+        assert_eq!(choice.adv_state(), 6);
+
+        // 7 = 菜单（`sub_428B80` 尾 `0x00428D7F push 7`）
+        let mut menu = make_scene("IDS0001:{\n@1(\nA\n@@)\n}/");
+        menu.menu.request_open();
+        assert_eq!(menu.adv_state(), 7);
+
+        // 16 = Backlog 已开（`0x00425D55 mov dword [esi+0x130], 0x10`）
+        let mut opened = make_scene("IDS0001:{\n@1(\nA\n@@)\n}/");
+        opened.open_backlog();
+        assert!(opened.in_backlog, "前置：状态 5 应当能开");
+        assert_eq!(opened.adv_state(), 16);
+
+        // 3 = 演出/过渡（`sub_4276E6` `0x00427783 mov dword [ebp+0x130], 3`）
+        let mut fading = make_scene("IDS0001:{\n@1(\nA\n@@)\n}/");
+        fading.apply_advance(adv_driver::Advance::Transition { ms: 800 });
+        assert!(fading.transition_pending, "前置：过渡必须真的挂着（否则什么都没测）");
+        assert_eq!(fading.adv_state(), 3);
+
+        // 1 = 复位/还没开页（构造函数 `0x004226BF mov dword [ebp+0x130], 1`）
+        let mut idle = make_scene("IDS0001:{\n@1(\nA\n@@)\n}/");
+        idle.typing = Typewriter::new(TypeSpeed::Normal); // 回到 `PagePhase::Idle`
+        assert_eq!(idle.adv_state(), 1);
+    }
+
+    /// ★ 状态 5（一页显示完等推进）能开 —— 原版白名单的第一项。
+    #[test]
+    fn backlog_opens_in_state_five() {
+        let mut scene = make_scene("IDS0001:{\n@1(\n第一句\n@@)\n}/");
+        while !scene.typing.is_page_done() {
+            scene.tick(0.05);
+        }
+        assert_eq!(scene.adv_state(), 5);
+        assert!(!scene.backlog.is_empty(), "前置：首屏必须已经推入历史");
+
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog, "状态 5 必须能开（原版 `0x00425BAA cmp edx,5`）");
+    }
+
+    /// ★ 状态 7（菜单）不能开 —— 原版白名单**不含** 7。
+    ///
+    /// 我方没有 `adv+0x130`，状态 7 的代理是 `menu.is_open()`；
+    /// 这条同时钉住「代理没被删掉」：删了 `adv_state()` 的 7 分支，
+    /// 菜单开着时 `adv_state()` 会落到 5 ⇒ 这条立刻红。
+    #[test]
+    fn backlog_cannot_open_in_state_seven_menu() {
+        let mut scene = make_scene("IDS0001:{\n@1(\n第一句\n@@)\n}/");
+        while !scene.typing.is_page_done() {
+            scene.tick(0.05);
+        }
+        let before = scene.backlog.cursors();
+        scene.menu.request_open();
+        assert_eq!(scene.adv_state(), 7);
+
+        scene.handle(InputEvent::BacklogPrev);
+
+        assert!(!scene.in_backlog, "菜单态不得开 Backlog（原版白名单只有 5/6）");
+        assert_eq!(scene.backlog.cursors(), before, "被挡掉时不得动游标");
+    }
+
+    /// ★ 状态 16（已经在 Backlog 里）不能再「开」一次。
+    ///
+    /// 显式调 `open_backlog()`（而不是走 PageUp，那条在 Backlog 里是翻页），
+    /// 确保挡它的是**闸门 ①** 而不是「事件分派恰好没走这条路」。
+    #[test]
+    fn backlog_cannot_reopen_in_state_sixteen() {
+        let mut scene = make_scene("IDS0001:{\n@1(\n第一句\n@@)\n}/");
+        scene.open_backlog();
+        assert!(scene.in_backlog);
+        assert_eq!(scene.adv_state(), 16);
+        let cursors = scene.backlog.cursors();
+
+        scene.open_backlog();
+
+        assert!(scene.in_backlog, "仍然在 Backlog 里");
+        assert_eq!(
+            scene.backlog.cursors(),
+            cursors,
+            "重复 open 不得重算游标（原版 `0x00425BA4` 就把它挡在门外）"
+        );
+    }
+
+    /// ★ 过渡中不能开 —— 原版状态 3/4/9..15 全被挡（`\gFade` / `\SceneChg` 演出）。
+    #[test]
+    fn backlog_cannot_open_during_transition() {
+        let mut scene = make_scene("IDS0001:{\n@1(\n第一句\n@@)\n}/");
+        assert!(!scene.backlog.is_empty(), "前置：历史非空（否则测的是闸门 ②）");
+        scene.apply_advance(adv_driver::Advance::Transition { ms: 800 });
+        assert_eq!(scene.adv_state(), 3);
+
+        scene.handle(InputEvent::BacklogPrev);
+
+        assert!(!scene.in_backlog, "过渡演出中不得开 Backlog");
+        assert!(scene.transition_pending, "过渡仍然挂着（没被 open 顺手清掉）");
+    }
+
+    /// ★ 还没开页（状态 1/2：复位、块头解析中）不能开。
+    ///
+    /// 这条专门盯「白名单是不是真的按状态判」：把闸门 ① 退回成
+    /// `in_backlog || !ui_visible || menu.is_open()`（历史遗留形状）时，
+    /// 过渡那条会红，而**这条**会红在最直接的地方 —— 状态不是 5/6 时
+    /// 「历史非空 + UI 开着」并不足以放行。
+    #[test]
+    fn backlog_cannot_open_before_a_page_is_live() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        // 前置：历史非空、UI 开着、`\gCut` 默认 1 —— 其它三道闸门都满足。
+        scene.backlog.push(&["历史".to_owned()]);
+        scene.ui_visible = true;
+        // 把打字机退回「还没开过页」= 原版复位态 1（`0x004226BF`）。
+        scene.typing = Typewriter::new(TypeSpeed::Normal);
+        assert_eq!(scene.adv_state(), 1, "前置：状态必须是 1");
+
+        scene.open_backlog();
+
+        assert!(
+            !scene.in_backlog,
+            "状态 1 不在白名单里（原版 `0x00425BA4..0x00425BB2` 只认 5/6）"
+        );
+    }
+
+    /// ★ UI 关着不能开（`0x00425BE2..0x00425BEA`）—— 既有行为，不许退化。
+    #[test]
+    fn backlog_cannot_open_when_ui_is_hidden() {
+        let mut scene = make_scene("IDS0001:{\n@1(\n第一句\n@@)\n}/");
+        scene.set_ui_visible(false);
+        assert!(!scene.ui_visible);
+
+        scene.handle(InputEvent::BacklogPrev);
+
+        assert!(!scene.in_backlog, "UI 关着不得开 Backlog（原版 `adv+0xF148 == 0`）");
+    }
+
+    /// ★ 闸门 ④：`\gCut` 档位 **`!= 0`** 才放行 —— 不是 `== 1`。
+    ///
+    /// 三者必须分开验证，否则「用 `place_visible()` 顶」这个错误看不出来：
+    ///
+    /// | `\gCut` | 名条 | Backlog |
+    /// |---:|---|---|
+    /// | `0` | 隐藏 | **挡** |
+    /// | `1` | 显示 | 放行 |
+    /// | `2` | 隐藏 | **放行**（`2 != 0`） |
+    #[test]
+    fn backlog_gate_follows_gcut_nonzero_not_equals_one() {
+        let mk = || {
+            let mut s = make_scene("IDS0001:{\n@1(\n第一句\n@@)\n}/");
+            // 闸门 ② 要求历史非空；这一行同时保证测的是闸门 ④ 而不是 ②。
+            s.backlog.push(&["历史".to_owned()]);
+            s
+        };
+
+        // `\gCut(0)` ⇒ 挡掉（`0x00425BF6 test eax,eax / je 0x425d6e`）
+        let mut cut0 = mk();
+        cut0.effects.apply(effects::Command::Cut { mode: 0 });
+        cut0.handle(InputEvent::BacklogPrev);
+        assert!(
+            !cut0.in_backlog,
+            "`\\gCut(0)` ⇒ `adv+0xF14C == 0` ⇒ 原版挡掉（0x00425BF6）"
+        );
+
+        // `\gCut(1)` ⇒ 放行
+        let mut cut1 = mk();
+        cut1.effects.apply(effects::Command::Cut { mode: 1 });
+        cut1.handle(InputEvent::BacklogPrev);
+        assert!(cut1.in_backlog, "`\\gCut(1)` ⇒ 放行");
+
+        // `\gCut(2)` ⇒ 也放行（隐藏名条，但档位非 0）
+        let mut cut2 = mk();
+        cut2.effects.apply(effects::Command::Cut { mode: 2 });
+        assert!(
+            !cut2.place_bar_visible(),
+            "前置：`\\gCut(2)` 确实把名条藏了（`sub_427480` 只认 `== 1`）"
+        );
+        cut2.handle(InputEvent::BacklogPrev);
+        assert!(
+            cut2.in_backlog,
+            "`\\gCut(2)` ⇒ `2 != 0` ⇒ 原版**放行**；用 `place_visible()` 顶会在这里红"
+        );
+    }
+
+    // ==================================================================
+    // 名字行：环缓冲里多推的一行小字（`sub_424F40` `0x00424F9F..0x0042501E`）
+    // ==================================================================
+
+    /// ★ 端到端接线：真实 `\Speaker` → 名字行 → 正文（名字在**前**，且是小字体）。
+    ///
+    /// 钉住的决策：名字走**环缓冲**（`push_page`），不走名条；
+    /// 顺序是「名字 → 正文 → 页尾空槽」，字号恒 Small。
+    #[test]
+    fn backlog_pushes_speaker_name_line_before_the_dialogue() {
+        let scene = make_scene_with_speakers(
+            "IDS0001:{\n\\Speaker(001)\n@1(\nLine 1\n@@)\n}/",
+            SpeakerNames::from_pairs(&[(1, "塔克特")]),
+        );
+        assert_eq!(
+            scene.driver.state().speaker,
+            Some(1),
+            "前置：`\\Speaker(001)` 必须被驱动层记住，否则测的不是接线"
+        );
+        assert!(!scene.backlog.is_empty(), "前置：首屏已推入历史");
+
+        let styled = scene.backlog.visible_lines_styled();
+        assert_eq!(styled[0].0, "\\c(0)塔克特", "第一行必须是名字");
+        assert_eq!(
+            styled[0].1,
+            backlog::FontSize::Small,
+            "名字槽恒小字体（`0x00424FEC call 0x4264A0` 传常量 0）"
+        );
+        // ⚠ 台词用 ASCII：测试脚本字符串会被 `scn_parser` 按**原版代码页**重新解码，
+        // 直接写汉字会得到乱码（那是解析器的真实现，不是本测试要测的东西）。
+        // 名字来自 `SpeakerNames::from_pairs`，不过解析器，所以照样是 UTF-8 汉字。
+        assert_eq!(styled[1].0, "\\c(0)Line 1", "正文必须在名字之后");
+        assert_eq!(styled[2].0, "", "页尾空槽");
+
+        // 名字**不是**名条：`backlog_text_canvas` 里 `speaker` 被显式清空，
+        // 名字只以文本行的形式存在。
+        assert!(
+            scene.place_tex.is_none(),
+            "Backlog 的名字与名条贴图无关（`place_tex` 不得被名字路径写）"
+        );
+    }
+
+    /// ★ 旁白（没有 `\Speaker`）**不推**名字槽（`0x00424FAD je 0x425034`）。
+    #[test]
+    fn backlog_narration_has_no_name_line() {
+        let scene = make_scene_with_speakers(
+            "IDS0001:{\n@0(\nNarration\n@@)\n}/",
+            SpeakerNames::from_pairs(&[(1, "塔克特")]),
+        );
+        assert_eq!(scene.driver.state().speaker, None, "前置：旁白没有说话人");
+
+        let lines = scene.backlog.visible_lines();
+        assert_eq!(lines, vec!["\\c(0)Narration", ""], "不得多出名字槽");
+    }
+
+    /// ★ 名表里**查不到**的编号不推名字槽，更不许落成 `#n`。
+    ///
+    /// 若改用 `adv_text::speaker_name()`（`get_or_placeholder`），
+    /// 这里会看到 `\c(0)#9` —— 旁白会被写成 `#94`，缺号会被写成 `#99`。
+    #[test]
+    fn backlog_unknown_speaker_id_does_not_push_a_placeholder_name() {
+        let scene = make_scene_with_speakers(
+            "IDS0001:{\n\\Speaker(009)\n@1(\nLine 1\n@@)\n}/",
+            SpeakerNames::from_pairs(&[(1, "塔克特")]),
+        );
+        assert_eq!(scene.driver.state().speaker, Some(9), "前置：编号是 9");
+
+        let lines = scene.backlog.visible_lines();
+        assert_eq!(lines, vec!["\\c(0)Line 1", ""], "查不到 ⇒ 不推名字槽");
+        assert!(
+            !lines.iter().any(|l| l.contains('#')),
+            "Backlog 里不得出现 `#n` 占位：{lines:?}"
+        );
+    }
+
+    /// ★ `\Speaker(000)`（编号 0）等价于旁白：不推名字槽（`0x00424FAD`）。
+    #[test]
+    fn backlog_speaker_zero_is_treated_as_narration() {
+        let scene = make_scene_with_speakers(
+            "IDS0001:{\n\\Speaker(000)\n@1(\nLine 1\n@@)\n}/",
+            SpeakerNames::from_pairs(&[(0, "零号"), (1, "塔克特")]),
+        );
+        assert_eq!(scene.driver.state().speaker, Some(0), "前置：编号是 0");
+
+        let lines = scene.backlog.visible_lines();
+        assert_eq!(
+            lines,
+            vec!["\\c(0)Line 1", ""],
+            "编号 0 是旁白（原版 `test eax,eax / je`），即便名表里有 0 号也不推"
+        );
+    }
+
+    /// ★ `\Speaker(094)`（名表里是**单个 U+3000**，语义「旁白」）**仍然推**一槽空白名字行。
+    ///
+    /// # 为什么这是「照抄」而不是漏判
+    ///
+    /// 原版两个门闩是「编号 == 0」与「`strlen(name) == 0`」。`094` 的值在
+    /// `adv_sys.tbl` 里是 GBK `A1 A1` = `U+3000`，**字节长度 2 ≠ 0**
+    /// （`0x00424FC0 repne scasb` 数的是字节，不是「看起来空不空」）⇒
+    /// 原版会照推，画出来是一条**空白小字行**。
+    ///
+    /// 这条把那个决定钉住：想改成「U+3000 视为空」必须显式改测试，
+    /// 不能顺手把 `strlen` 换成「`trim()` 后为空」—— 那会让本行静默消失，
+    /// 也会连带把 `speakers.rs` 里 `decode_gbk` 不许用 `str::trim()` 的结论推翻。
+    #[test]
+    fn backlog_speaker_094_pushes_a_blank_small_line_like_the_original() {
+        let scene = make_scene_with_speakers(
+            "IDS0001:{\n\\Speaker(094)\n@0(\nNarration\n@@)\n}/",
+            SpeakerNames::from_pairs(&[(94, "\u{3000}")]),
+        );
+        assert_eq!(scene.driver.state().speaker, Some(94), "前置：编号是 94");
+
+        let styled = scene.backlog.visible_lines_styled();
+        assert_eq!(styled[0].0, "\\c(0)\u{3000}", "094 推的是全角空格那一行");
+        assert_eq!(styled[0].1, backlog::FontSize::Small, "仍是小字体");
+        assert_eq!(styled[1].0, "\\c(0)Narration", "正文紧随其后");
+    }
+
+    /// 名字太长时按 **GBK 字节** 截 16 落槽，且不切半个汉字（端到端）。
+    #[test]
+    fn backlog_name_is_gbk_byte_truncated_end_to_end() {
+        let scene = make_scene_with_speakers(
+            "IDS0001:{\n\\Speaker(007)\n@1(\nLine 1\n@@)\n}/",
+            SpeakerNames::from_pairs(&[(7, "一二三四五六七八九")]),
+        );
+        let lines = scene.backlog.visible_lines();
+        assert_eq!(
+            lines[0], "\\c(0)一二三四五六七八",
+            "18 GBK 字节的名字必须截到 16 B（8 个汉字），且不能留半个字"
+        );
+        assert!(!lines[0].contains('\u{FFFD}'), "不得出现替换字符");
     }
 
     #[test]

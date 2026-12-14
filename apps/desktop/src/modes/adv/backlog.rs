@@ -133,6 +133,28 @@ pub(crate) const VISIBLE_LINES: usize = 17;
 /// **不是字段**。见模块级文档「槽宽 516 B 的构成」。
 pub(crate) const SLOT_TEXT_BYTES: usize = 512;
 
+/// 说话人名字缓冲的**字节上限**（原版 `adv+0x341`，17 B，减 1 给 NUL ⇒ 名字最多 16 B）。
+///
+/// # 依据：17 B 是**逐个 dword + 末字节**搬出来的，不是猜的
+///
+/// ```asm
+/// 0x0042A894 lea  edx, [ebp + 0x341]      ; 目的 = AdvScene + 0x341（名字串）
+/// 0x0042A89C lea  ecx, [ebx + 0x1e9]      ; 源   = 状态记录 + 0x1E9
+/// 0x0042A8A3 mov  eax, [ecx]              ; ┐
+/// 0x0042A8AB mov  [edx], eax              ; │ 4 个 dword
+/// 0x0042A8B3 mov  eax, [ecx + 4]          ; │
+/// 0x0042A8B6 mov  [edx + 4], eax          ; │
+/// 0x0042A8B9 mov  eax, [ecx + 8]          ; │
+/// 0x0042A8BC mov  [edx + 8], eax          ; │
+/// 0x0042A8BF mov  eax, [ecx + 0xc]        ; │
+/// 0x0042A8C2 mov  [edx + 0xc], eax        ; ┘
+/// 0x0042A8C8 mov  byte [edx + 0x10], cl   ; + 1 字节 = **17 B 定长**
+/// ```
+///
+/// 同一根 17 B 在**查表侧**也是这个长度：`sub_4203F0` 里
+/// `0x00420444 push 0x11`（表取串的长度参数）。
+pub(crate) const NAME_BYTES: usize = 0x11 - 1;
+
 /// Backlog 一行的字号档位（原版 `AdvScene+0x25D0` / `+0x25D4` 两个 HFONT）。
 ///
 /// 原版只有两档，由每槽 1 bit 的属性（`AdvScene+0xF048`）选择：
@@ -226,18 +248,77 @@ impl Backlog {
         !self.wrapped && self.write == 0 && self.slots[0].is_empty()
     }
 
-    /// 推入一整页对白行（`sub_424F40:28533-28572`）：
-    /// 逐行加 `\c(0)` 前缀写入，并在末尾追加 1 个空行作为段落分隔。
-    pub(crate) fn push(&mut self, lines: &[String]) {
+    /// 推入一整页对白（`sub_424F40` 的「一页读完、推进下一页」分支）：
+    ///
+    /// ```text
+    /// [名字行（仅当有说话人且名字非空，恒小字体）]
+    /// [正文第 1 行] … [正文第 n 行]
+    /// [页尾空槽]
+    /// ```
+    ///
+    /// # 机器码（`sub_424F40`，`0x00424F5B` 起）
+    ///
+    /// ```asm
+    /// 0x00424F67 mov  dword ptr [ebp + 0x134], 4     ; 子状态 3 → 4（这一页读完）
+    /// 0x00424F71 cmp  eax, 0x11 / jge 0x4250EC       ; 行号 ≥ 17 ⇒ 只写页尾空槽
+    /// 0x00424F8F call 0x424490                       ; 取本页那一行文本
+    /// 0x00424F9F mov  eax, [ebp + 0x2598]            ; ★ 门闩 1：说话人编号
+    /// 0x00424FAD je   0x425034                       ;   == 0（旁白）⇒ 跳过名字槽
+    /// 0x00424FB3 lea  esi, [ebp + 0x341]             ; ★ 名字串（17 B 缓冲）
+    /// 0x00424FC5 je   0x425034                       ; ★ 门闩 2：strlen == 0 ⇒ 也跳过
+    /// 0x00424FEC call 0x4264A0                       ; SetLargeBit(write, 0) —— 恒小字体
+    /// 0x00424FFA push 0x4e3228                       ; 格式串 "\c(0)%s"（与正文同一个）
+    /// 0x00425013 call wsprintfA
+    /// 0x00425034 ...                                 ; 正文行循环
+    /// 0x00425087 call 0x4264A0                       ; 正文行的字号位取 [scene+0x25CE]
+    /// 0x004250EC ...                                 ; 页尾空槽（write++ 后清 512 B）
+    /// ```
+    ///
+    /// ⇒ 名字**不是**名条（`(172,349)` 那张 `.t32`），而是环缓冲里**多推的一行小字**。
+    /// 渲染侧因此一行都不用改：`sub_425FA0` 读槽时只看「文本 + 字号位」
+    /// （`0x00426016` 读槽文本、`0x00425FF5` 读字号位）。
+    ///
+    /// # 名字为空 / 查不到时**不推**
+    ///
+    /// 两个门闩是「编号为 0」与「名字串为空」，**不是**「名字查不到就写占位」。
+    /// 所以调用方传 `None`（没有 `\Speaker` / 编号查不到）时这里一行都不写 ——
+    /// 绝不能落成 `#0` 之类的人造文本（那会把旁白写成一整页 `#0`）。
+    ///
+    /// # 名字按 GBK **字节**截断
+    ///
+    /// 原版名字槽是 17 B 定长缓冲（[`NAME_BYTES`]），`wsprintfA` 不做长度保护，
+    /// 超过 16 B 的名字会溢出到槽外（原版缺陷，见 `DIF-S2-1b-011`）。
+    /// 这里照抄「最多 16 **字节**」这个事实，但**不切半个汉字**：
+    /// 第 16 字节若正好是双字节字符的前半，就退到 15 —— 否则会写出一个坏尾字节，
+    /// 渲染成 `U+FFFD`。真实名表最长 12 B（「对立的作业员」6 字），碰不到上限。
+    pub(crate) fn push_page(&mut self, name: Option<&str>, lines: &[String]) {
+        // 与原版一致：整页没有正文时不进这条路径（原版 `0x00424F97 test al,al`
+        // 取不到文本就 `je 0x4250EC`，只写页尾空槽；调用方在空页时本来也不会调）。
         if lines.is_empty() {
             return;
         }
+        if let Some(name) = name {
+            let name = gbk_name_prefix(name, NAME_BYTES);
+            if !name.is_empty() {
+                // `0x00424FEC call 0x4264A0` 恒传 0 ⇒ 名字槽**永远小字体**，
+                // 与 `\FontSize(1)` 之后的大字正文无关。
+                self.push_line_styled(name, FontSize::Small);
+            }
+        }
         for line in lines {
+            // 正文行的字号位取当前 `\FontSize`（`0x00425077 mov al,[ebp+0x25ce]`）。
             self.push_line(line);
         }
-        // 原版在整页推完后会额外写一个空槽分隔各页对白
+        // 原版在整页推完后会额外写一个空槽分隔各页对白（`0x004250EC` 区段）。
         self.slots[self.write].clear();
         self.advance_write();
+    }
+
+    /// 推入一整页对白行（**没有**说话人名字的一页）。
+    ///
+    /// 等价于 `push_page(None, lines)`，留给「旁白页」与只需正文的调用点/测试。
+    pub(crate) fn push(&mut self, lines: &[String]) {
+        self.push_page(None, lines);
     }
 
     /// 推入单行文本（`sub_424F40`：`wsprintfA(slot, "\\c(0)%s", text)` + `write` 前进与回绕）。
@@ -501,6 +582,42 @@ impl Backlog {
     }
 }
 
+/// 按**原版代码页字节数**截断名字，**保证不切半个双字节字符**。
+///
+/// # 为什么按字节而不是按字数
+///
+/// 原版名字槽是 17 B 定长缓冲（[`NAME_BYTES`] = 16 B 内容 + NUL），
+/// 长度限制的单位是**字节**：`sub_4203F0` 取表时 `0x00420444 push 0x11`
+/// 传的就是字节数，`0x0042A894` 那段 17 B 拷贝同样是字节。
+/// 按**字符数**截在纯汉字名字上就会溢出：16 个汉字 = 32 GBK 字节，
+/// 而缓冲只有 17 B（16 B 内容 + NUL）—— 这正是原版那个「溢出到下一槽」
+/// 缺陷（`DIF-S2-1b-011`）的来源之一。
+///
+/// # 为什么不用「先编码成 GBK 再按 16 字节硬切」
+///
+/// 硬切在双字节字符中间时会留下一个**孤立前导字节**，解码回来是 `U+FFFD`
+/// （玩家看到的是一格乱码方块）。这里的做法是「逐字符累加宽度，
+/// 放不下就整体跳过该字符」—— 结果等价于「最多 16 字节」，
+/// 但边界永远落在字符上。
+///
+/// # 宽度从哪来
+///
+/// [`codepage::CodePage::byte_width`]：CP936 下 ASCII 1 B、其余 2 B；
+/// CP932 下由 `encoding_rs` 实际编码长度决定。**没有第二套硬编码表** ——
+/// 行宽计数（`adv_text`）用的也是同一个函数，两处口径不会漂移。
+pub(crate) fn gbk_name_prefix(text: &str, max_bytes: usize) -> &str {
+    let cp = codepage::get();
+    let mut used = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let width = cp.byte_width(ch);
+        if used + width > max_bytes {
+            return &text[..idx];
+        }
+        used += width;
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,6 +751,134 @@ mod tests {
             bl.visible_lines(),
             vec!["\\c(0)第一句", "\\c(3)第二句", ""]
         );
+    }
+
+    // ------------------------------------------------------------------
+    // 名字行：环缓冲里多推的一行小字（`sub_424F40` `0x00424F9F..0x0042501E`）
+    // ------------------------------------------------------------------
+
+    /// ★ 名字行在**正文之前**，且**恒小字体**（即使当前 `\FontSize` 是大字）。
+    ///
+    /// 钉住的决策：`push_page(name, lines)` 的推入顺序 = 名字 → 正文 → 页尾空槽。
+    ///
+    /// 依据：
+    /// * `0x00424FEC call 0x4264A0` —— 名字槽 `SetLargeBit(write, 0)`，参数是常量 0；
+    /// * `0x00425077 mov al, [ebp + 0x25ce]` —— 正文槽才取 `\FontSize` 标志；
+    /// * `0x0042509F inc eax / mov [ebp + 0x26b0], eax` —— 名字推完才轮到正文，
+    ///   两者共用同一个 `write` 游标，所以顺序在数据里是**结构性的**。
+    #[test]
+    fn push_page_puts_small_font_name_line_before_body_lines() {
+        let mut bl = Backlog::new();
+        // 前置：当前字号是大字 —— 用来验证「名字不受它影响」。
+        bl.set_font_size(1);
+        assert_eq!(bl.current_size(), FontSize::Large);
+
+        bl.push_page(Some("塔克特"), &["第一句".to_owned()]);
+
+        // 槽 0 = 名字（小字），槽 1 = 正文（大字，继承当前标志），槽 2 = 页尾空槽。
+        assert_eq!(bl.cursors(), (3, 0, false));
+        assert_eq!(bl.slots[0], "\\c(0)塔克特", "名字槽用与正文同一个格式串");
+        assert_eq!(bl.large(0), FontSize::Small, "名字槽恒小字体（`0x00424FEC`）");
+        assert_eq!(bl.slots[1], "\\c(0)第一句");
+        assert_eq!(
+            bl.large(1),
+            FontSize::Large,
+            "正文字号仍由 `\\FontSize` 决定，不被名字槽牵连"
+        );
+        assert_eq!(bl.slots[2], "", "页尾空槽");
+
+        assert!(bl.open());
+        assert_eq!(
+            bl.visible_lines(),
+            vec!["\\c(0)塔克特", "\\c(0)第一句", ""],
+            "玩家在 Backlog 里看到的第一行必须是名字"
+        );
+    }
+
+    /// 旁白（`name == None`）**不推**名字槽 —— 与 `0x00424F9F` 那个 `je 0x425034` 同义。
+    #[test]
+    fn push_page_without_name_writes_no_name_slot() {
+        let mut bl = Backlog::new();
+        bl.push_page(None, &["旁白第一句".to_owned()]);
+
+        assert_eq!(bl.cursors(), (2, 0, false), "只有正文 + 页尾空槽");
+        assert_eq!(bl.slots[0], "\\c(0)旁白第一句", "首槽就是正文，没有名字占位");
+        assert_eq!(bl.slots[1], "");
+
+        // 空串与 `None` 等价（原版 `strlen(name) == 0` ⇒ 跳过）
+        let mut empty = Backlog::new();
+        empty.push_page(Some(""), &["旁白".to_owned()]);
+        assert_eq!(empty.cursors(), (2, 0, false), "空名字不得占槽");
+    }
+
+    /// ★ 名字按 **GBK 字节** 截 16，且**不切半个汉字**。
+    ///
+    /// 9 个汉字 = 18 GBK 字节 ⇒ 只能留 8 个（16 B）。
+    /// 若按字节硬切（16/17/18 之争里最容易犯的错），第 16 字节会是
+    /// 「八」的前导字节，解码回来变成 `U+FFFD` —— 玩家看到一格乱码。
+    #[test]
+    fn name_is_truncated_by_gbk_bytes_without_splitting_a_hanzi() {
+        // 纯汉字：18 B → 8 字（16 B）
+        let nine = "一二三四五六七八九";
+        assert_eq!(gbk_name_prefix(nine, NAME_BYTES), "一二三四五六七八");
+        assert_eq!(gbk_name_prefix(nine, NAME_BYTES).chars().count(), 8);
+
+        // 纯 ASCII：20 B → 16 字
+        assert_eq!(
+            gbk_name_prefix("ABCDEFGHIJKLMNOPQRST", NAME_BYTES),
+            "ABCDEFGHIJKLMNOP"
+        );
+
+        // 混合：ASCII 1 B + 汉字 2 B，边界正好卡在第 16 字节
+        assert_eq!(
+            gbk_name_prefix("AB一二三四五六七", NAME_BYTES),
+            "AB一二三四五六七",
+            "2 + 7*2 = 16 B，正好放得下，不得多截一个字"
+        );
+        assert_eq!(
+            gbk_name_prefix("AB一二三四五六七八", NAME_BYTES),
+            "AB一二三四五六七",
+            "再加一个字就是 18 B ⇒ 必须退到 16 B，且不能留下半个汉字"
+        );
+
+        // 真实名表最长的一条（12 B）不受影响
+        assert_eq!(gbk_name_prefix("对立的作业员", NAME_BYTES), "对立的作业员");
+
+        // 显式钉住「不切半个汉字」：截断结果的 GBK 字节数必须 ≤ 16，且能完整往返解码
+        let cut = gbk_name_prefix(nine, NAME_BYTES);
+        let encoded = codepage::get().encode(cut);
+        assert!(encoded.len() <= NAME_BYTES, "截断后 {} B", encoded.len());
+        assert_eq!(
+            codepage::get().decode(&encoded),
+            cut,
+            "截断结果必须能按原代码页完整往返（否则就是切在了汉字中间）"
+        );
+        assert!(!cut.contains('\u{FFFD}'), "不得产生替换字符");
+    }
+
+    /// 名字过长时**真实落槽**也被截断（不是只有自由函数对）。
+    #[test]
+    fn push_page_stores_the_truncated_name_in_the_slot() {
+        let mut bl = Backlog::new();
+        bl.push_page(Some("一二三四五六七八九"), &["正文".to_owned()]);
+        assert_eq!(
+            bl.slots[0], "\\c(0)一二三四五六七八",
+            "槽里必须是截到 16 B 的名字（8 个汉字）"
+        );
+    }
+
+    /// `push(lines)` = `push_page(None, lines)`：两个入口不得漂移。
+    #[test]
+    fn push_is_push_page_without_name() {
+        let mut a = Backlog::new();
+        let mut b = Backlog::new();
+        a.push(&["第一句".to_owned(), "第二句".to_owned()]);
+        b.push_page(None, &["第一句".to_owned(), "第二句".to_owned()]);
+        assert_eq!(a.cursors(), b.cursors());
+        assert_eq!(a.slots, b.slots);
+        for i in 0..RING {
+            assert_eq!(a.large(i), b.large(i), "槽 {i} 的字号位不得漂移");
+        }
     }
 
     // ------------------------------------------------------------------
