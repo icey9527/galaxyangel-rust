@@ -1,0 +1,1055 @@
+//! Backlog 回跳确认框（`pdscr04.rat`）的**加载 / 绘制 / 按钮热点**。
+//!
+//! # 这一层补的是哪个缺口
+//!
+//! `68b3edd` 只做了回跳的**状态机**（[`super::rewind`]：选中行、弹窗挂着、
+//! `110/111/112` 的语义），但**没有把框画出来** —— 玩家单击 Backlog 某一行之后
+//! 屏幕上看不到任何东西，只能靠回车/`Esc` 盲操作。本模块补上 `.rat` 叠层。
+//!
+//! # 照抄的是 [`super::menu::MenuScene`]，不是另起一套
+//!
+//! 「ADV 里叠一张 `.rat` + 按钮热点 + 命中测试」这件事 `menu.rs` 已经做完且
+//! 已被真机截图验证过。本模块与它是**同一条路**：
+//!
+//! | 环节 | 本模块 | `menu.rs` 对应物 |
+//! |---|---|---|
+//! | 解析 `.rat` | [`load_dialog`] | `load_menu` |
+//! | 贴图上传 | [`load_texture`] | `load_texture` |
+//! | `.prm` 实色叠加 | `crate::modes::collect_prms` + [`plan_frame_with_prm`] | 同 |
+//! | 每帧四边形 | [`DialogScene::sprites`] | `MenuScene::sprites` |
+//! | 按钮命中 | [`DialogScene::hit_test`]（`RatButtonManager`） | `MenuScene::hit_test` |
+//! | 入场/退场相位 | [`DialogPhase`] + [`DialogScene::advance`] | `MenuPhase::advance` |
+//!
+//! **不共享代码**（而是各存一份 `load_texture` / `NON_TEXTURE_EXTENSIONS`）
+//! 的理由与 `menu.rs` 里那两条注释相同：`super::rat_layer` 的同名函数是模块私有，
+//! 改它的可见性不在本任务写作用域内。两处要同步改的点已在注释里标出。
+//!
+//! # 资源：为什么走 `router` 而不是写死路径
+//!
+//! `pdscr04.rat` 是 `dialog.tbl` 的 `DIALOG:go_next`（`docs/97` §5.1），
+//! 真实路径要经 `ga_base.tbl → dialog.tbl → .rat` 三层跳。
+//! [`router::resolve`] 就是那条链（`--route` 与它共用同一份代码），
+//! 这里写死字符串只会让「路由说 `pdscr04`、实际画 `pdscr05`」这种错无从发现。
+//!
+//! # 弹窗类型仍是**临时复用** `go_next`
+//!
+//! 见 [`super::rewind`] 的模块文档：原版 6 种弹窗的文字烘在 `.t32` 里，
+//! 我方没有动态文本渲染，所以借 `go_next`（语义「要跳过去吗」）。
+//! [`super::rewind::REWIND_DIALOG_KIND`] 是唯一写死这个选择的地方，
+//! 本模块通过 [`variant_for`] 从它推出 `.rat`，**不再写第二份**。
+//!
+//! # 入场/退场动画：**照 `MenuScene` 的相位机做的**
+//!
+//! 不是「先直接显示」的简化版。`pdscr04.rat` 的 `fade_in = 12` / `fade_out = 20`
+//! （`tools/probe_rat.py --pak 32 --name pdscr04.rat` 实测），相位机与 `MenuScene`
+//! 同构：
+//!
+//! ```text
+//! Entering  t = 0..=12   拉伸 (100,0)→(100,100)，按钮**不可点**（原版 SetEffect(1) 期间禁用鼠标）
+//! Ready     t = 12       停驻，可点
+//! Exiting   t = 12..=20  收缩 (150,20)→(300,0)，播完自动关掉叠层
+//! ```
+//!
+//! ⚠ 与原版的差异（诚实标注）：原版的 `DIALOG` 是**独立子 `CGMan`**（`sub_40DA30`），
+//! 关掉时整个场景被拆掉；我方是叠层，退场动画因此画在**已回跳/仍在 Backlog**
+//! 的画面上。视觉结果接近，但生命周期不同 —— 不要拿它推理原版。
+//!
+//! # 按钮：`pdscr04.rat` 里只有 **110 / 111** 两个按钮对象
+//!
+//! `docs/97` §5.1 记的三个 ID（`110` 是 / `111` 否 / `112` 备用确认）是
+//! **6 张 `pdscrNN.rat` 共用的语义表**，但 `pdscr04.rat` 实测只有两个带
+//! `buttonID` 的对象（`obj1 = 110`、`obj2 = 111`，`obj0/obj3` 是底板与文字、
+//! `obj4` 是 `pdeff00.prm` 遮罩）。所以**命中测试只能返回 110/111**；
+//! `112` 的「也等于是」由 [`super::rewind::RewindState::on_button`] 覆盖
+//! （它走 `PendingDialog::resolve` → `decide_button`，与标题弹窗同一份语义）。
+//! 这不是缺口，是资源的真实形状 —— 有测试钉住（`dialogs_two_buttons_are_110_111`）。
+
+use std::collections::BTreeMap;
+
+use rt_gfx::{Renderer, SpriteDraw};
+use rt_rat_scene::{
+    collect_textures, plan_frame, plan_frame_with_prm, FocusChange, PrmTable, RatButtonManager,
+    TextureTable, VisualAvailability,
+};
+
+use crate::assets_source::Assets;
+use crate::modes::router::{self, DialogVariant, SceneRequest};
+use crate::modes::title::dialog::{DialogKind, CANCEL_BUTTON, CONFIRM_BUTTONS};
+
+use super::rewind;
+
+/// 不是贴图的扩展名 —— 它们是**特效参数**，`fmt-image` 解不出来。
+///
+/// 与 [`super::menu`] 里的同名常量是同一份名单（`.prm` / `.tan`，
+/// 见 `fmt-rat` 的 `Object::extension` 文档）。
+const NON_TEXTURE_EXTENSIONS: [&str; 2] = ["prm", "tan"];
+
+/// 按钮四态变体要额外尝试的后缀（顺序 = `docs/97` §1.1 的 `Focus` / `Locked` / `Blocked`）。
+///
+/// 与 [`super::menu::BUTTON_VARIANT_SUFFIXES`] 同一份名单 —— 改一处必须改另一处。
+const BUTTON_VARIANT_SUFFIXES: [char; 3] = ['f', 'l', 'b'];
+
+/// 回跳确认框认作的按钮 ID（`110` 是 / `111` 否 / `112` 备用确认）。
+///
+/// 表本身来自 `docs/97` §5.1 与 [`crate::modes::title::dialog`] 的
+/// [`CONFIRM_BUTTONS`] / [`CANCEL_BUTTON`] —— **不在这里重新写死 110/111/112**，
+/// 否则「弹窗按钮语义」就有了两份真相。
+pub(super) const DIALOG_BUTTON_IDS: [i32; 3] = [
+    CONFIRM_BUTTONS[0],
+    CANCEL_BUTTON,
+    CONFIRM_BUTTONS[1],
+];
+
+/// `Iks2DGrp!0x62094AAA` 单次 `Update` 最多步进 3 帧（与 `menu::MAX_STEPS_PER_TICK` 同源）。
+const MAX_STEPS_PER_TICK: u32 = 3;
+
+/// 这个 `buttonID` 是不是回跳确认框的按钮。
+fn is_dialog_button(id: i32) -> bool {
+    DIALOG_BUTTON_IDS.contains(&id)
+}
+
+/// 弹窗类型 → `router` 的 dialog 变体。
+///
+/// 两边各有一张表（`DialogKind::table_key` 与 `DialogVariant::ALL` 的键名），
+/// 用 **`dialog.tbl` 的键名**对上，而不是靠枚举声明顺序 —— 顺序一改，
+/// 后者会让 `go_next` 悄悄变成 `save`。
+fn variant_for(kind: DialogKind) -> Option<DialogVariant> {
+    DialogVariant::ALL
+        .iter()
+        .find(|(key, _, _)| *key == kind.table_key())
+        .map(|(_, variant, _)| *variant)
+}
+
+/// 确认框动画阶段（`SetEffect(1)` 入场 → 停驻 → `SetEffect(2)` 退场）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialogPhase {
+    /// 入场 `t = 0..=enter_end`（`pdscr04.rat` 为 `0..=12`）。动画期间按钮不可点。
+    Entering,
+    /// 停驻，响应鼠标点击。
+    Ready,
+    /// 退场 `t = enter_end..=exit_end`，播完自动把叠层关掉（防重入）。
+    Exiting,
+}
+
+/// 已加载好、贴图已在 GPU 上的回跳确认框 `.rat`。
+struct DialogScene {
+    /// 描述表
+    rat: fmt_rat::Rat,
+    /// 贴图名 → 尺寸
+    table: TextureTable,
+    /// 与 [`collect_textures`] 同下标：GPU 句柄
+    ids: Vec<Option<rt_gfx::TextureId>>,
+    /// 与 [`ids`] 同下标：是否启用加法混合（`Header::is_additive`）
+    additive: Vec<bool>,
+    /// `.prm` 全屏实色图元表（`pdeff00.prm` 压暗 Backlog 的那一层）。
+    prm: PrmTable,
+    /// 按钮四态变体贴图（`%sf` / `%sl` / `%sb`），键 `(base 名小写, 后缀)`。
+    variant_ids: BTreeMap<(String, char), (rt_gfx::TextureId, u32, u32, bool)>,
+    /// 每帧毫秒（`rat.millis_per_frame`），0 时按 16 兜底
+    ms_per_frame: u32,
+    /// 入场动画停驻 tick（`rat.fade_in` = 12）
+    enter_end: u32,
+    /// 退场动画结束 tick（`rat.end_tick()`，至少 `enter_end`）
+    exit_end: u32,
+    /// 当前播放阶段
+    phase: DialogPhase,
+    /// 当前 tick
+    tick: u32,
+    /// 毫秒累加余数 —— 与 `.rat` 的 `CGRatObj +0xA8` 同一套算法（见 [`super::rat_layer`]）
+    remainder_ms: u32,
+    /// 统一 `.rat` 按钮状态机（独占模式 + 四态变体）
+    button_mgr: RatButtonManager,
+}
+
+impl DialogScene {
+    /// 释放已上传到 GPU 的基础贴图与四态变体贴图。
+    fn release_gpu(&self, renderer: &mut Renderer) {
+        for id in self.ids.iter().flatten().copied() {
+            renderer.free_texture(id);
+        }
+        for &(id, _, _, _) in self.variant_ids.values() {
+            renderer.free_texture(id);
+        }
+    }
+
+    /// 推进 `dt` 秒。返回 `true` 表示退场动画刚播完，宿主应把叠层关掉。
+    fn advance(&mut self, dt: f32) -> bool {
+        if self.phase == DialogPhase::Ready {
+            return false;
+        }
+        self.remainder_ms += (dt.max(0.0) * 1000.0) as u32;
+        let steps = (self.remainder_ms / self.ms_per_frame).min(MAX_STEPS_PER_TICK);
+        self.remainder_ms %= self.ms_per_frame;
+        if steps == 0 {
+            return false;
+        }
+        match self.phase {
+            DialogPhase::Entering => {
+                self.tick = (self.tick + steps).min(self.enter_end);
+                if self.tick >= self.enter_end {
+                    self.phase = DialogPhase::Ready;
+                }
+                false
+            }
+            DialogPhase::Ready => false,
+            DialogPhase::Exiting => {
+                self.tick = (self.tick + steps).min(self.exit_end);
+                self.tick >= self.exit_end
+            }
+        }
+    }
+
+    /// 触发退场动画（`SetEffect(2)`）。
+    ///
+    /// 防重入：已在退场时不重置位置（与 `MenuScene::start_exit` 同一个守卫）。
+    fn start_exit(&mut self) {
+        if self.phase == DialogPhase::Exiting {
+            return;
+        }
+        self.phase = DialogPhase::Exiting;
+        self.tick = self.enter_end;
+        self.remainder_ms = 0;
+    }
+
+    /// 这一帧要画的精灵。
+    ///
+    /// `.prm`（`pdeff00.prm`）没有贴图句柄，必须分流出 [`SpriteDraw::solid`]：
+    /// 颜色 = 该 tick 关键帧的 `AARRGGBB`，混合位取 `SolidFill.additive`。
+    /// `obj4` 的关键帧实测是 `00000000 → 7F000000 → 7F000000 → 00000000`
+    /// （`docs/95` §1.3 记的是 `pqeff00.prm` 的同型做法），所以它是**压暗**
+    /// 而不是加亮 —— 混合位来自文件本身，不猜。
+    fn sprites(&self) -> Vec<SpriteDraw> {
+        let plan = plan_frame_with_prm(&self.rat, self.tick, &self.table, &self.prm);
+        let mut out = Vec::with_capacity(plan.quads.len());
+        for quad in plan.visible_quads() {
+            if let Some(fill) = quad.solid {
+                let [_, r, g, b] = quad.argb().to_be_bytes();
+                out.push(
+                    SpriteDraw::solid(
+                        quad.dest.x as f32,
+                        quad.dest.y as f32,
+                        (quad.dest.w as f32, quad.dest.h as f32),
+                        [r, g, b, quad.alpha],
+                    )
+                    .with_additive(fill.additive),
+                );
+                continue;
+            }
+            let Some(Some(base_id)) = self.ids.get(quad.texture) else {
+                continue;
+            };
+            let base_add = self.additive.get(quad.texture).copied().unwrap_or(false);
+            let (id, w, h, add) = self
+                .button_draw(quad)
+                .unwrap_or((*base_id, quad.dest.w, quad.dest.h, base_add));
+            out.push(SpriteDraw {
+                size: Some((w as f32, h as f32)),
+                ..SpriteDraw::new(id, quad.dest.x as f32, quad.dest.y as f32)
+                    .with_alpha(quad.alpha)
+                    .with_additive(add)
+            });
+        }
+        out
+    }
+
+    /// 这个四边形该用哪张贴图、画多大。返回 `None` = 用常态贴图与 `dest` 原尺寸。
+    ///
+    /// 判据链与 [`super::menu::MenuScene::button_draw`] 一模一样：
+    /// `buttonID < 0` → 常态；否则 `visual_for` 给后缀 → 查变体表。
+    /// 尺寸按**同一关键帧的 `stretch%`** 重算（`%sf` 是独立贴图，尺寸可以不同）。
+    fn button_draw(
+        &self,
+        quad: &rt_rat_scene::SceneQuad,
+    ) -> Option<(rt_gfx::TextureId, u32, u32, bool)> {
+        let obj = self.rat.objects().get(quad.source_object)?;
+        if obj.button_id < 0 {
+            return None;
+        }
+        let suffix = self.button_mgr.visual_for(obj.button_id).suffix()?;
+        let base_name =
+            &self.rat.objects()[rt_rat_scene::pixel_source(&self.rat, quad.source_object)].name;
+        if base_name.is_empty() {
+            return None;
+        }
+        let (id, vw, vh, add) = *self
+            .variant_ids
+            .get(&(base_name.to_ascii_lowercase(), suffix))?;
+        let key = self.rat.sample(quad.source_object, self.tick)?;
+        let (w, h) = (
+            rt_rat_scene::scaled_side(vw, key.stretch_x),
+            rt_rat_scene::scaled_side(vh, key.stretch_y),
+        );
+        Some((id, w, h, add))
+    }
+
+    /// 当前这一帧的按钮命中测试（`CGMan::PtCanClick` 的等价物）。
+    ///
+    /// 用**当前** `tick` 的矩形而不是最终定格帧：玩家点的是他此刻看到的东西。
+    fn hit_test(&self, x: f32, y: f32) -> Option<i32> {
+        let plan = plan_frame(&self.rat, self.tick, &self.table);
+        self.button_mgr.hit_test(&plan, &self.rat, x, y)
+    }
+
+    /// 鼠标点击：`down + move + up` 提交命中的按钮 ID（与 `MenuScene::click` 同路）。
+    fn click(&mut self, x: f32, y: f32) -> Option<i32> {
+        if self.phase == DialogPhase::Entering {
+            // 入场期间禁用鼠标点击（`docs/95` §1.3 `sub_62092F60(0)` 的同一条判据）
+            return None;
+        }
+        let plan = plan_frame(&self.rat, self.tick, &self.table);
+        self.button_mgr
+            .click_at(&plan, &self.rat, x, y, false)
+            .map(|c| c.button_id)
+    }
+}
+
+/// 入场动画的定格 tick：`0..=end_tick` 里「可见四边形最多、总缩放最接近 100%、
+/// 并列取最早」的那一帧。
+///
+/// 与 [`super::menu::rest_tick`] / `crate::modes::title::anim::best_visible_tick`
+/// 是**同一条规则**（都拿不到对方的私有函数，所以各存一份）。
+/// 规则本身是**启发式**：原版的停帧逻辑未逆向，这里只在 `fade_in == 0` 时兜底。
+fn rest_tick(rat: &fmt_rat::Rat, table: &TextureTable) -> u32 {
+    let mut best = (0u32, 0usize, i64::MAX);
+    for t in 0..=rat.end_tick() {
+        let plan = plan_frame(rat, t, table);
+        let visible: Vec<&rt_rat_scene::SceneQuad> = plan.visible_quads().collect();
+        let count = visible.len();
+        if count == 0 {
+            continue;
+        }
+        let deviation: i64 = visible
+            .iter()
+            .map(|q| match rat.sample(q.source_object, t) {
+                Some(k) => {
+                    i64::from((k.stretch_x - rt_rat_scene::PERCENT).abs())
+                        + i64::from((k.stretch_y - rt_rat_scene::PERCENT).abs())
+                }
+                None => 0,
+            })
+            .sum();
+        let better = count > best.1 || (count == best.1 && deviation < best.2);
+        if better {
+            best = (t, count, deviation);
+        }
+    }
+    best.0
+}
+
+// ---------------------------------------------------------------------------
+// 叠层本身（Open / Pending / Loaded）
+// ---------------------------------------------------------------------------
+
+/// 回跳确认框的叠层宿主。
+///
+/// # 为什么「请求」与「加载」分开
+///
+/// 触发点在 [`super::AdvScene::handle_backlog_rewind`] —— 那里**只有 `&mut self`，
+/// 没有 `Renderer`**，而加载 `.rat` 要上传贴图。所以点击只置
+/// [`Self::request_open`]，真正的解析/上传发生在拿到 GPU 的 [`Self::sync`]
+/// （由 `AdvScene::build_sprites` 每帧调用一次）。
+///
+/// 与 [`super::menu::Menu`] 的 `pending_open` / `sync` 是**同一个模式**：
+/// 「状态在输入里改，副作用在绘制前做」。
+#[derive(Default)]
+pub(super) struct RewindDialog {
+    /// 叠层**逻辑上开着**（含入场/退场动画期间）。
+    open: bool,
+    /// 已置位、但还没加载的打开请求。
+    pending_open: bool,
+    /// 已加载的 `.rat`。`None` = 还没加载，或加载失败，或已在退场后释放。
+    scene: Option<DialogScene>,
+}
+
+impl RewindDialog {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// 叠层是否还该被画 / 该吃掉输入。
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// 贴图是否真的在 GPU 上（诊断/测试用）。
+    #[cfg(test)]
+    fn is_loaded(&self) -> bool {
+        self.scene.is_some()
+    }
+
+    /// 请求打开（玩家已经弹出确认框）。重复请求无副作用。
+    ///
+    /// 若上一轮的 `.rat` 还挂着（`sync` 还没来得及释放），直接把相位机复位到
+    /// 入场第一帧 —— 否则第二次弹框会**从上一轮退场结束的那一帧**开始，
+    /// 看起来像「点了没反应」。
+    pub(super) fn request_open(&mut self) {
+        self.open = true;
+        if let Some(scene) = self.scene.as_mut() {
+            scene.phase = DialogPhase::Entering;
+            scene.tick = 0;
+            scene.remainder_ms = 0;
+            // 按钮焦点跟着回到「没有焦点」：上一轮的 `%sf` 高亮不该留到新框上。
+            scene.button_mgr.set_focus();
+            return;
+        }
+        self.pending_open = true;
+    }
+
+    /// 关掉（先播退场动画；播完由 [`Self::tick`] 收尾）。
+    ///
+    /// 幂等：重复调用不会把已经在退场的相位机拉回来。
+    pub(super) fn close(&mut self) {
+        match self.scene.as_mut() {
+            Some(scene) => scene.start_exit(),
+            None => {
+                // 还没加载（无 GPU / 资源缺）⇒ 没有动画可播，直接关。
+                self.open = false;
+                self.pending_open = false;
+            }
+        }
+    }
+
+    /// 立刻关掉（不播退场动画）。宿主关闭 Backlog 时用。
+    ///
+    /// ⚠ **不丢 `scene`**：贴图只能在拿到 `Renderer` 的那一帧释放，
+    /// 而这里（`handle` / `close_backlog`）没有 GPU。下一次 [`Self::sync`] 会看到
+    /// `!open && scene.is_some()` 并把它们释放掉；进程直接退出时由
+    /// [`Self::release_gpu`] 兜底。
+    pub(super) fn reset(&mut self) {
+        self.open = false;
+        self.pending_open = false;
+    }
+
+    /// 释放已上传的贴图（宿主 `release_gpu` / 换场景时用）。
+    pub(super) fn release_gpu(&mut self, renderer: &mut Renderer) {
+        if let Some(scene) = self.scene.take() {
+            scene.release_gpu(renderer);
+        }
+        self.open = false;
+        self.pending_open = false;
+    }
+
+    /// 若有待加载 / 该释放的，就现在做。返回 `true` = 状态变了。
+    ///
+    /// 加载失败**不静默**：打一行原因并把叠层关掉 —— 一个「点了行没反应」的
+    /// 确认框比一个「资源缺」的报错难查得多（与 [`super::menu::Menu::sync`] 同理）。
+    pub(super) fn sync(&mut self, assets: Option<&Assets>, renderer: &mut Renderer) -> bool {
+        // 退场播完（`tick` 已把 `open` 置 false）或宿主 `reset` 之后：
+        // **在这里**释放贴图。`tick` 拿不到 `Renderer`，所以释放放在这条唯一
+        // 有 GPU 的路径上，避免「关一次框漏 6 张图」。
+        if !self.open && self.scene.is_some() {
+            if let Some(scene) = self.scene.take() {
+                scene.release_gpu(renderer);
+            }
+            return true;
+        }
+        if !self.pending_open {
+            return false;
+        }
+        self.pending_open = false;
+
+        let Some(assets) = assets else {
+            eprintln!("  [Backlog] 资源入口不可用，回跳确认框无法显示");
+            self.open = false;
+            return true;
+        };
+
+        match load_dialog(assets, renderer) {
+            Ok(scene) => {
+                println!(
+                    "  [Backlog] 回跳确认框 {}：{} 个对象 / 按钮 {:?} / priority {}",
+                    rewind::REWIND_DIALOG_KIND.rat_name(),
+                    scene.rat.num_objects(),
+                    dialog_button_ids(&scene.rat),
+                    scene.rat.priority
+                );
+                self.scene = Some(scene);
+            }
+            Err(why) => {
+                eprintln!("  [Backlog] 回跳确认框加载失败：{why}");
+                eprintln!("         框不会出现（回车 / Esc 仍然可用）");
+                self.open = false;
+            }
+        }
+        true
+    }
+
+    /// 推进入场/退场动画；退场播完时把叠层关掉（贴图在 `sync` 里释放）。
+    pub(super) fn tick(&mut self, dt: f32) {
+        let exit_done = match self.scene.as_mut() {
+            Some(scene) => scene.advance(dt),
+            None => false,
+        };
+        if exit_done {
+            self.open = false;
+        }
+    }
+
+    /// 这一帧的精灵。宿主把它们**追加在最后**（= 压在最上层）。
+    pub(super) fn sprites(&self) -> Vec<SpriteDraw> {
+        match &self.scene {
+            Some(scene) => scene.sprites(),
+            None => Vec::new(),
+        }
+    }
+
+    /// 屏幕点命中了哪个按钮 → `buttonID`。`None` = 没命中任何按钮（点框外）。
+    ///
+    /// ⚠ 叠层还没加载（无 GPU）时恒 `None`：**绝不能**退化成「点哪里都算确认」。
+    /// 那种实现下点屏幕角落也会回跳（`menu.rs` 早先的实机 bug 就是它）。
+    pub(super) fn click(&mut self, x: f32, y: f32) -> Option<i32> {
+        let scene = self.scene.as_mut()?;
+        scene.click(x, y).filter(|id| is_dialog_button(*id))
+    }
+
+    /// 指针移动 → 更新按钮悬停焦点（`%sf` 高亮）。
+    pub(super) fn on_pointer_move(&mut self, x: f32, y: f32) -> FocusChange {
+        let Some(scene) = self.scene.as_mut() else {
+            return FocusChange::None;
+        };
+        let plan = plan_frame(&scene.rat, scene.tick, &scene.table);
+        scene
+            .button_mgr
+            .on_mouse_move_reported(&plan, &scene.rat, x, y, false)
+    }
+
+    /// 只装 `.rat` 几何、不上传贴图的叠层（单元测试专用）。
+    ///
+    /// 为什么测试要这个入口：`AdvScene` 的整合测试（`rewind_tests`）必须能
+    /// 「点弹窗按钮的矩形中心」，而那条路径要一个**已加载**的叠层 —— 但单测
+    /// 里没有 `Renderer`（真窗口）。所以给一个只建几何、句柄用假 `TextureId`
+    /// 的构造，让「点 110 / 111 的命中矩形 ⇒ 确认 / 取消」能端到端被测。
+    #[cfg(test)]
+    pub(super) fn attach_geometry_for_test(&mut self, assets: &Assets) {
+        self.open = true;
+        self.pending_open = false;
+        self.scene = Some(geometry_only_scene(assets));
+    }
+
+    /// 某个按钮**当前帧**命中矩形的中心（单元测试专用）。
+    #[cfg(test)]
+    pub(super) fn button_center_for_test(&self, button_id: i32) -> Option<(f32, f32)> {
+        button_centers(self.scene.as_ref()?).get(&button_id).copied()
+    }
+}
+
+/// `pdscr04.rat`（或任何被借用的弹窗 `.rat`）里带 `buttonID` 的对象编号。
+///
+/// 只用于日志与「资源的真实形状」自检 —— 命中测试由 `RatButtonManager` 做，
+/// 不经过这个函数。
+fn dialog_button_ids(rat: &fmt_rat::Rat) -> Vec<i32> {
+    rat.objects()
+        .iter()
+        .map(|o| o.button_id)
+        .filter(|id| *id >= 0)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// 加载
+// ---------------------------------------------------------------------------
+
+/// 解析 `dialog.tbl` 里 `REWIND_DIALOG_KIND` 那条的 `.rat` 并把贴图上传。
+fn load_dialog(assets: &Assets, renderer: &mut Renderer) -> Result<DialogScene, String> {
+    let variant = variant_for(rewind::REWIND_DIALOG_KIND).ok_or_else(|| {
+        format!(
+            "`{}` 对不上 router 的 dialog 变体表",
+            rewind::REWIND_DIALOG_KIND.table_key()
+        )
+    })?;
+    let path = router::resolve(SceneRequest::dialog(variant), None)
+        .map_err(|e| format!("路由 Dialog({variant:?}) 失败：{e}"))?;
+    let entry = path
+        .entry()
+        .ok_or_else(|| format!("路由结果不是容器内条目：{path:?}"))?;
+    let raw = assets
+        .read_path(entry)
+        .map_err(|e| format!("读不到 {entry}：{e}"))?;
+    let rat = fmt_rat::Rat::parse(&raw).map_err(|e| format!("{entry} 解析失败：{e}"))?;
+    if rat.num_objects() == 0 {
+        return Err(format!("{entry} 里一个对象都没有"));
+    }
+
+    let names = collect_textures(&rat);
+    let mut table = TextureTable::with_capacity(names.len());
+    let mut ids = Vec::with_capacity(names.len());
+    let mut additive = Vec::with_capacity(names.len());
+    // `.prm` 先建表：几何/混合位来自文件，颜色每帧由 `.rat` 关键帧驱动
+    let (prm, _) = crate::modes::collect_prms(assets, &names);
+    for name in &names {
+        match load_texture(assets, renderer, name) {
+            Ok(Some((w, h, id, add))) => {
+                table.insert(name, w, h);
+                ids.push(Some(id));
+                additive.push(add);
+            }
+            Ok(None) | Err(_) => {
+                table.insert(name, 0, 0);
+                ids.push(None);
+                additive.push(false);
+            }
+        }
+    }
+
+    // 按钮四态变体贴图（`%sf` / `%sl` / `%sb`）：与 `menu.rs` 完全同一套判据。
+    // 容器里没有的变体静默跳过（原版 `OpenGObj` 返回 NULL 时也只降级）。
+    let mut variant_ids: BTreeMap<(String, char), (rt_gfx::TextureId, u32, u32, bool)> =
+        BTreeMap::new();
+    for index in 0..rat.num_objects() {
+        if rat.objects()[index].button_id < 0 {
+            continue;
+        }
+        let base_name = rat.objects()[rt_rat_scene::pixel_source(&rat, index)]
+            .name
+            .clone();
+        if base_name.is_empty() {
+            continue;
+        }
+        for suffix in BUTTON_VARIANT_SUFFIXES {
+            let Some(variant_name) = rt_rat_scene::variant_name(&base_name, suffix) else {
+                continue;
+            };
+            if let Ok(Some((w, h, id, add))) = load_texture(assets, renderer, &variant_name) {
+                let slot = table.insert(&variant_name, w, h);
+                if slot == ids.len() {
+                    ids.push(Some(id));
+                    additive.push(add);
+                } else {
+                    if let Some(entry) = ids.get_mut(slot) {
+                        *entry = Some(id);
+                    }
+                    if let Some(entry) = additive.get_mut(slot) {
+                        *entry = add;
+                    }
+                }
+                variant_ids.insert((base_name.to_ascii_lowercase(), suffix), (id, w, h, add));
+            }
+        }
+    }
+
+    let mut button_mgr = RatButtonManager::from_rat_filtered(&rat, |o| is_dialog_button(o.button_id));
+    button_mgr.set_exclusive_mode(true);
+    button_mgr.set_focus();
+    for index in 0..rat.num_objects() {
+        let obj = &rat.objects()[index];
+        if obj.button_id < 0 {
+            continue;
+        }
+        let base_name = rat.objects()[rt_rat_scene::pixel_source(&rat, index)]
+            .name
+            .to_ascii_lowercase();
+        let has = |suffix: char| variant_ids.contains_key(&(base_name.clone(), suffix));
+        button_mgr.set_available_visuals(
+            obj.button_id,
+            VisualAvailability {
+                focus: has('f'),
+                lock: has('l'),
+                block: has('b'),
+            },
+        );
+    }
+
+    let enter_end = if rat.fade_in > 0 {
+        u32::from(rat.fade_in)
+    } else {
+        rest_tick(&rat, &table)
+    };
+    let exit_end = rat.end_tick().max(enter_end);
+
+    Ok(DialogScene {
+        enter_end,
+        exit_end,
+        phase: DialogPhase::Entering,
+        ms_per_frame: rat.millis_per_frame().unwrap_or(16).max(1),
+        tick: 0,
+        remainder_ms: 0,
+        rat,
+        table,
+        ids,
+        additive,
+        prm,
+        variant_ids,
+        button_mgr,
+    })
+}
+
+/// 按名字取一张贴图、解码、上传。`Ok(None)` = 本来就不是贴图（不是错误）。
+///
+/// 与 [`super::menu::load_texture`] 同一份逻辑（那边是模块私有函数）。
+fn load_texture(
+    assets: &Assets,
+    renderer: &mut Renderer,
+    name: &str,
+) -> Result<Option<(u32, u32, rt_gfx::TextureId, bool)>, String> {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()) {
+        return Ok(None);
+    }
+    let bytes = assets
+        .read_path(name)
+        .map_err(|e| format!("容器里找不到它（{e}）"))?;
+    let header = fmt_image::Header::parse(&bytes).map_err(|e| format!("头解析失败：{e}"))?;
+    let surface = fmt_image::Surface::decode(&bytes).map_err(|e| format!("像素解码失败：{e}"))?;
+    let id = renderer.upload(&surface);
+    Ok(Some((header.width, header.height, id, header.is_additive())))
+}
+
+// ---------------------------------------------------------------------------
+// 测试
+// ---------------------------------------------------------------------------
+
+/// 只装 `.rat` 几何、不上传贴图的场景。
+///
+/// 命中测试只需要 `plan_frame` 算出的 `dest` 矩形，不需要 GPU。句柄用自增的
+/// 假 `TextureId` 顶替（记录号即「第几张图」），于是「提交了哪几张」也能被
+/// 精确断言（`menu.rs` 的 `scene_without_gpu` 同法）。
+#[cfg(test)]
+fn geometry_only_scene(assets: &Assets) -> DialogScene {
+    let entry = rewind::REWIND_DIALOG_KIND.rat_name();
+    let raw = assets
+        .read_path(entry)
+        .unwrap_or_else(|e| panic!("{entry} 必须在容器里：{e}"));
+    let rat = fmt_rat::Rat::parse(&raw).expect(".rat 必须能解析");
+    let names = collect_textures(&rat);
+    let mut table = TextureTable::with_capacity(names.len());
+    let mut next_handle = 2000u32;
+    let mut ids = Vec::with_capacity(names.len());
+    let mut additive = Vec::with_capacity(names.len());
+    for name in &names {
+        let size = assets
+            .read_path(name)
+            .ok()
+            .and_then(|b| fmt_image::Header::parse(&b).ok())
+            .map(|h| (h.width, h.height))
+            .unwrap_or((0, 0));
+        table.insert(name, size.0, size.1);
+        if size.0 == 0 && size.1 == 0 {
+            // `.prm`（不是贴图）：`sprites()` 走 solid 分支，不查 ids
+            ids.push(None);
+            additive.push(false);
+        } else {
+            next_handle += 1;
+            ids.push(Some(rt_gfx::TextureId(next_handle)));
+            additive.push(false);
+        }
+    }
+    let mut button_mgr = RatButtonManager::from_rat_filtered(&rat, |o| is_dialog_button(o.button_id));
+    button_mgr.set_exclusive_mode(true);
+    button_mgr.set_focus();
+    let enter_end = u32::from(rat.fade_in).max(1);
+    let exit_end = rat.end_tick().max(enter_end);
+    DialogScene {
+        table,
+        ids,
+        additive,
+        prm: crate::modes::collect_prms(assets, &names).0,
+        variant_ids: BTreeMap::new(),
+        ms_per_frame: 16,
+        enter_end,
+        exit_end,
+        // 命中测试要的是**停驻帧**（入场期间按钮本来就不可点）
+        phase: DialogPhase::Ready,
+        tick: enter_end,
+        remainder_ms: 0,
+        rat,
+        button_mgr,
+    }
+}
+
+/// 弹窗的按钮几何：`buttonID → 命中矩形中心 (cx, cy)`。
+///
+/// 直接读 `plan_frame` —— 与 [`DialogScene::hit_test`] 用的是同一份几何，
+/// 所以「用弹窗的命中矩形」不是另算一个矩形。
+#[cfg(test)]
+fn button_centers(scene: &DialogScene) -> BTreeMap<i32, (f32, f32)> {
+    let plan = plan_frame(&scene.rat, scene.tick, &scene.table);
+    let mut out = BTreeMap::new();
+    for quad in plan.visible_quads() {
+        let Some(obj) = scene.rat.objects().get(quad.source_object) else {
+            continue;
+        };
+        if obj.button_id < 0 {
+            continue;
+        }
+        let d = quad.dest;
+        out.insert(
+            obj.button_id,
+            (
+                d.x as f32 + d.w as f32 / 2.0,
+                d.y as f32 + d.h as f32 / 2.0,
+            ),
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 真实资源；没有 `D:\ga` 时整组跳过（与 `menu.rs` 的取向一致）。
+    fn real_assets() -> Option<Assets> {
+        let dir = fmt_hub::data_dir();
+        if !dir.is_dir() {
+            return None;
+        }
+        Assets::open_default().ok()
+    }
+
+    /// 弹窗类型 → 路由变体必须**按 `dialog.tbl` 的键名**对上，不能靠声明顺序。
+    ///
+    /// 钉住的决策：`REWIND_DIALOG_KIND = DialogKind::GoNext` 是唯一写死弹窗类型
+    /// 的地方，`.rat` 名从它经 `router` 推出来。
+    ///
+    /// 变异：把 `variant_for` 改成按下标（`ALL[kind as usize]`）⇒ 本测试先红
+    /// （`Exit` 会推出 `exit` 但 `GoNext` 的键名对不上时也无法察觉），
+    /// 且 `dialog_route_is_pdscr04` 会画出 `pdscr00.rat`。
+    #[test]
+    fn variant_is_matched_by_table_key() {
+        for kind in DialogKind::ALL {
+            let variant = variant_for(kind).expect("6 种都必须能映射到路由变体");
+            let (key, _, id) = DialogVariant::ALL
+                .iter()
+                .find(|(_, v, _)| *v == variant)
+                .expect("变体必须在 ALL 里");
+            assert_eq!(*key, kind.table_key(), "{kind:?} 的键名必须与路由表一致");
+            assert_eq!(*id, kind.type_id(), "{kind:?} 的 type 号必须一致");
+            // 两张表各自都能推出 `.rat` 名（`NN = type - 1`，`docs/97` §5.1）
+            assert_eq!(format!("pdscr{:02}.rat", id - 1), kind.rat_name());
+        }
+    }
+
+    /// `go_next` 的路由必须落到 `pdscr04.rat`（`docs/97` §5.1 的那张表）。
+    #[test]
+    fn dialog_route_is_pdscr04() {
+        let Some(_assets) = real_assets() else {
+            return;
+        };
+        let variant = variant_for(rewind::REWIND_DIALOG_KIND).expect("go_next 必须能路由");
+        let path = router::resolve(SceneRequest::dialog(variant), None).expect("路由必须能解析");
+        assert_eq!(
+            path.entry(),
+            Some("pdscr04.rat"),
+            "回跳确认框临时复用 go_next ⇒ pdscr04.rat"
+        );
+    }
+
+    /// `pdscr04.rat` 里只有 **110 / 111** 两个按钮对象。
+    ///
+    /// 钉住的决策：`112`（备用确认）在语义表里存在（`CONFIRM_BUTTONS`），
+    /// 但这张 `.rat` 没有它的矩形 —— 所以**命中测试不可能返回 112**，
+    /// `112` 的「也等于是」只能由 `RewindState::on_button` 覆盖。
+    /// 这条测试把「资源的真实形状」写死，免得将来有人把
+    /// 「点 112 ⇒ 确认」当成「命中测试的职责」去补一个假矩形。
+    #[test]
+    fn dialogs_two_buttons_are_110_111() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let scene = geometry_only_scene(&assets);
+        let mut ids = dialog_button_ids(&scene.rat);
+        ids.sort_unstable();
+        assert_eq!(ids, vec![110, 111], "pdscr04.rat 只有 110/111 两个按钮对象");
+        assert!(
+            !ids.contains(&CONFIRM_BUTTONS[1]),
+            "112 不在这张 .rat 里（它是语义表里的备用确认，不是矩形）"
+        );
+        // 语义表仍然是三个 —— 两者是不同层面的东西，不能混。
+        assert_eq!(DIALOG_BUTTON_IDS, [110, 111, 112]);
+    }
+
+    /// ★ 弹窗打开时精灵列表里**必须有 `pdscr04.rat` 的四边形**（不是空列表）。
+    ///
+    /// 钉住的决策：这是「玩家单击 Backlog 行之后看不看得到框」的唯一判据。
+    /// 之前的缺口就是这里返回空列表（`.rat` 层根本没接）。
+    ///
+    /// 变异：把 `AdvScene::build_sprites` 里的 `sprites.extend(self.rewind_dialog.sprites())`
+    /// 删掉 ⇒ 场景级测试 `dialog_quads_are_drawn_when_open` 变红；
+    /// 把 [`DialogScene::sprites`] 改成 `Vec::new()` ⇒ 本条变红。
+    #[test]
+    fn sprites_contain_the_dialog_quads() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let scene = geometry_only_scene(&assets);
+        let sprites = scene.sprites();
+        // 停驻帧：底板 + 两个按钮 + 文字 = 4 张图，外加 1 个 `.prm` 实色遮罩。
+        assert_eq!(
+            sprites.len(),
+            5,
+            "停驻帧应提交 5 个四边形（4 贴图 + 1 prm 遮罩），实际 {}",
+            sprites.len()
+        );
+        // 两个按钮的贴图都必须在（`pdbtn00.t32` / `pdbtn01.t32`），
+        // 且尺寸是 `.rat` 里那张图的真实尺寸 112×37 按 stretch 100% 的结果。
+        let centers = button_centers(&scene);
+        assert_eq!(centers.len(), 2, "停驻帧必须有两个可点按钮");
+        for (id, (cx, cy)) in &centers {
+            assert_eq!(
+                scene.hit_test(*cx, *cy),
+                Some(*id),
+                "按钮 {id} 的中心 ({cx},{cy}) 必须命中它自己"
+            );
+        }
+        // `.prm` 遮罩：`t=12` 时 alpha = 0x7F（`00000000 → 7F000000 → 7F000000`），
+        // 不是加法混合。漏了它会让框后面**不压暗**（画面看起来"框飘在字上"）。
+        //
+        // 纯色四边形的最终不透明度是「颜色 A × `SpriteDraw::alpha` / 255」
+        // （`rt-gfx/src/window.rs` 的 `solid_alpha` 文档），`.rat` 的 A 走颜色那一半，
+        // 所以这里查的是 `solid[3]` 而不是 `alpha` 字段。
+        let solids: Vec<_> = sprites.iter().filter(|s| s.solid.is_some()).collect();
+        assert_eq!(solids.len(), 1, "`pdeff00.prm` 必须提交一个 640×480 实色四边形");
+        assert_eq!(solids[0].size, Some((640.0, 480.0)));
+        assert!(
+            !solids[0].additive,
+            "遮罩是压暗（`state & 0x2 == 0`），不能是加法混合"
+        );
+        assert_eq!(
+            solids[0].solid.expect("纯色四边形必须带颜色")[3],
+            0x7F,
+            "停驻帧的遮罩 A 必须是 0x7F"
+        );
+    }
+
+    /// ★ 点 110 ⇒ 确认；点 111 ⇒ 取消（用弹窗自己的命中矩形）。
+    ///
+    /// 钉住的决策：**按钮 → 结论**的映射来自 `docs/97` §5.1 的
+    /// `0x0040DDD0`（110/112 = `result 1`，111 = `result 2`），
+    /// 这里钉的是「命中测试真的把那一格交给哪个 ID」。
+    ///
+    /// 变异：把 `is_dialog_button` 的过滤去掉（允许任意 buttonID）⇒ 不影响；
+    /// 把 `button_mgr` 的过滤改成 `|_| true` ⇒ 也不会变红（这张 `.rat` 只有两个
+    /// 按钮）。真正会让它变红的是**把 110 与 111 的语义对调**（见场景级
+    /// `click_110_confirms_and_111_cancels`）。
+    #[test]
+    fn click_hits_the_button_own_rect() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let mut scene = geometry_only_scene(&assets);
+        let centers = button_centers(&scene);
+        for (id, (cx, cy)) in centers {
+            assert_eq!(
+                scene.click(cx, cy),
+                Some(id),
+                "点按钮 {id} 的中心必须返回 {id}"
+            );
+        }
+    }
+
+    /// ★ 点框外**不能**误触按钮（框外 = 底板之外的屏幕四角与按钮间隙）。
+    ///
+    /// 钉住的决策：原版点空白处什么都不发生（`0x4845` 是引擎命中测试之后才发的）。
+    /// 变异：把 [`DialogScene::click`] 改成「没有命中就返回 110」⇒ 本条变红。
+    #[test]
+    fn click_outside_the_frame_hits_nothing() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let mut scene = geometry_only_scene(&assets);
+        for (x, y) in [
+            (0.0, 0.0),
+            (639.0, 0.0),
+            (0.0, 479.0),
+            (639.0, 479.0),
+            (320.0, 470.0),
+        ] {
+            assert_eq!(
+                scene.click(x, y),
+                None,
+                "({x},{y}) 在框外，不能命中任何按钮"
+            );
+        }
+    }
+
+    /// 入场动画期间按钮**不可点**（`SetEffect(1)` 期间禁用鼠标）。
+    ///
+    /// 钉住的决策：照 `MenuScene` 的相位机做，不是「立即可点」的简化版；
+    /// `t=0` 时所有对象的 stretch 都是 `(100, 0)`（高度 0），
+    /// 这时点任何位置都不该触发。
+    ///
+    /// 变异：把 [`DialogScene::click`] 里 `DialogPhase::Entering` 的早退删掉 ⇒
+    /// 本条**可能**仍绿（矩形高度 0 也点不中）—— 所以这里同时断言相位机本身。
+    #[test]
+    fn entering_phase_is_not_clickable_and_settles_at_fade_in() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let mut scene = geometry_only_scene(&assets);
+        scene.phase = DialogPhase::Entering;
+        scene.tick = 0;
+        assert_eq!(scene.click(320.0, 240.0), None, "入场第一帧不可点");
+
+        // 推进到停驻：`fade_in = 12`，每帧 16 ms ⇒ 12 帧 ≈ 192 ms。
+        for _ in 0..40 {
+            if scene.advance(0.016) {
+                break;
+            }
+            if scene.phase == DialogPhase::Ready {
+                break;
+            }
+        }
+        assert_eq!(scene.phase, DialogPhase::Ready, "入场必须停在 Ready");
+        assert_eq!(scene.tick, scene.enter_end, "停驻 tick 必须是 fade_in");
+        // 到位之后能点。
+        let centers = button_centers(&scene);
+        let (&id, &(cx, cy)) = centers.iter().next().expect("必须有两个按钮");
+        assert_eq!(scene.click(cx, cy), Some(id));
+    }
+
+    /// 退场动画播完返回 `true`（宿主据此把叠层关掉）。
+    ///
+    /// 变异：把 `advance` 的 `Exiting` 分支恒返回 `false` ⇒ 叠层永远不关，
+    /// 回跳之后框还压在画面上（本条变红）。
+    #[test]
+    fn exit_finishes_after_fade_out() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let mut scene = geometry_only_scene(&assets);
+        scene.phase = DialogPhase::Ready;
+        scene.tick = scene.enter_end;
+        scene.start_exit();
+        assert_eq!(scene.phase, DialogPhase::Exiting);
+        let mut done = false;
+        for _ in 0..100 {
+            if scene.advance(0.016) {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "退场动画必须在 {} 帧内播完", scene.exit_end);
+        assert_eq!(scene.tick, scene.exit_end);
+    }
+
+    /// 叠层宿主：请求 → （无 GPU）关掉；`reset` 清干净；重复 `close` 无损。
+    #[test]
+    fn holder_open_close_reset_without_gpu() {
+        let mut dialog = RewindDialog::new();
+        assert!(!dialog.is_open());
+        dialog.request_open();
+        assert!(dialog.is_open(), "请求打开之后逻辑上就是开着的");
+        assert!(!dialog.is_loaded(), "还没加载（没有 GPU）");
+        dialog.tick(0.016);
+        assert!(dialog.is_open(), "没加载时 tick 不该把它关掉");
+        dialog.close();
+        assert!(!dialog.is_open(), "没加载时 close 直接关（没有动画可播）");
+        dialog.close(); // 幂等
+        dialog.request_open();
+        dialog.reset();
+        assert!(!dialog.is_open());
+        assert!(dialog.sprites().is_empty());
+    }
+
+    /// 点框外 / 没加载时，宿主 `click` 恒 `None`（**不兜底成确认**）。
+    #[test]
+    fn holder_click_returns_none_without_a_loaded_scene() {
+        let mut dialog = RewindDialog::new();
+        dialog.request_open();
+        assert_eq!(dialog.click(320.0, 240.0), None);
+        assert!(dialog.is_open(), "点一下不该把框关掉");
+    }
+}

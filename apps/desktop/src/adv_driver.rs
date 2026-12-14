@@ -851,6 +851,35 @@ pub struct PageSnapshot {
     pub awaiting_choice: bool,
     /// 本页第一行在 Backlog 历史里的绝对序号（`Backlog::next_row_ordinal`）。
     pub row_ordinal: u64,
+    /// ★ enhancement：快照那一刻在放的 **BGM 编号**（`adv_sound.tbl` 的
+    /// `ADV_BGM` 键；`None` = 没在放）。
+    ///
+    /// # 为什么是编号而不是曲名
+    ///
+    /// 重播的接口是 [`crate::audio::adv_audio::ChannelSet::play_bgm_with_fade`]，
+    /// 它吃的是**编号**（内部再查表 → `BGM_A16.wav`），而且「同号不重播」的
+    /// 去重也按编号（`sub_41F8C8` 的 `*(this+940) == arg1`）。
+    /// 存曲名的话，回跳时既认不出「是不是同一首」，也没有可传给重播接口的东西。
+    ///
+    /// # 为什么存在快照里而不是 `AdvState` 里
+    ///
+    /// 音频通道不属于 `AdvState`（见本文件上方「BGM / SE / 语音」那一段），
+    /// 它挂在 [`AdvDriver`] 的 `channels` 上 —— 所以快照顺手从那里取一份。
+    pub bgm: Option<u32>,
+    /// ★ enhancement：快照那一刻的 `\gCut` **原始档位**（`Effects::cut_mode()`，
+    /// 原版 `adv+0xF14C`）。
+    ///
+    /// # 为什么不是 `u32`
+    ///
+    /// [`crate::modes::adv::effects::Effects::cut_mode`] 的真实类型是 `i32`
+    /// （原版那根字段也是 `int`，写入点 `0x427783` 一类的 `mov` 都是 32 位有符号）。
+    /// 转成 `u32` 只会在「档位是负数」这种理论上可能的值上制造一次假映射。
+    ///
+    /// # 为什么由调用方传进来
+    ///
+    /// 与 `font_large` 同一个理由：档位存在**表现层**的 [`crate::modes::adv::effects`]
+    /// 里，驱动没有它，不该为了这个把 `Effects` 搬进驱动。
+    pub gcut: i32,
 }
 
 impl PageSnapshot {
@@ -858,6 +887,39 @@ impl PageSnapshot {
     pub fn first_line(&self) -> Option<&str> {
         self.state.lines.first().map(String::as_str)
     }
+
+    /// ★ enhancement：回跳之后 BGM 该怎么处理 —— **纯决策**，真正播放由调用方做。
+    ///
+    /// 抽成纯函数有两个理由：
+    ///
+    /// 1. 「同号不重播」这条判据必须能被**没有声卡**的单元测试钉住；
+    /// 2. 决策与执行分开之后，`AdvScene` 那边只剩三行 `match`，
+    ///    不会出现「BGM 该不该重播」在两处各写一遍。
+    ///
+    /// 语音**不参与**：原版换页就停语音（`acfec0b`），倒流之后那句语音
+    /// 已经不再对应画面 —— 所以回跳路径**只停不放**（见
+    /// `AdvScene::restore_audio_after_rewind`）。
+    pub fn bgm_restore(&self, current: Option<u32>) -> BgmRestore {
+        match (self.bgm, current) {
+            // 快照与现状同号：**不重播**。重播会让音乐每跳一次就从头再来，
+            // 而玩家感知到的是「回跳顺手把曲子重启了」。
+            (Some(want), Some(now)) if want == now => BgmRestore::Keep,
+            (Some(want), _) => BgmRestore::Play(want),
+            (None, Some(_)) => BgmRestore::Stop,
+            (None, None) => BgmRestore::Keep,
+        }
+    }
+}
+
+/// [`PageSnapshot::bgm_restore`] 的结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BgmRestore {
+    /// 现状就是快照那一刻的音乐 ⇒ 什么都不做（**不重播**）。
+    Keep,
+    /// 快照那一刻在放这一首 ⇒ 重播它。
+    Play(u32),
+    /// 快照那一刻没在放 ⇒ 停掉现在这首。
+    Stop,
 }
 
 /// 重放定位时允许的最大 `advance()` 次数。
@@ -1292,6 +1354,7 @@ impl AdvDriver {
         page_ordinal: u32,
         font_large: bool,
         row_ordinal: u64,
+        gcut: i32,
     ) -> PageSnapshot {
         let mut vars: Vec<(String, i64)> =
             self.vm.vars().iter().map(|(k, v)| (k.clone(), *v)).collect();
@@ -1309,6 +1372,14 @@ impl AdvDriver {
             font_color: self.pending_font_color,
             awaiting_choice: self.awaiting_choice,
             row_ordinal,
+            // 音频通道挂在驱动自己身上，所以「这一刻在放哪首」是它手里有的东西
+            // （`None` = 没开音频 / 没在放）。
+            bgm: self
+                .audio
+                .as_ref()
+                .and_then(|a| a.channels.as_ref())
+                .and_then(|c| c.current_bgm_id()),
+            gcut,
         }
     }
 
@@ -6772,7 +6843,7 @@ mod rewind_tests {
         d.set_var("flg0001", 1);
         d.set_var("w0007", 42);
         pages(&mut d, 2);
-        let snap = d.capture_page_snapshot(1, true, 4);
+        let snap = d.capture_page_snapshot(1, true, 4, 1);
         let state_at_snapshot = d.state().clone();
         assert_eq!(snap.state, state_at_snapshot, "快照必须存下整份状态");
 
@@ -6833,7 +6904,7 @@ mod rewind_tests {
         let mut d = driver();
         d.vm.set_rng_seed(0x1234_5678_9ABC_DEF0);
         pages(&mut d, 1);
-        let snap = d.capture_page_snapshot(0, false, 0);
+        let snap = d.capture_page_snapshot(0, false, 0, 1);
         assert_eq!(snap.rng_seed, 0x1234_5678_9ABC_DEF0);
         d.vm.set_rng_seed(7);
         d.rewind_to(&snap).expect("必须能回跳");
@@ -6851,7 +6922,7 @@ mod rewind_tests {
     fn rewind_to_unreachable_page_is_an_error() {
         let mut d = driver();
         pages(&mut d, 1);
-        let snapshot = d.capture_page_snapshot(9, false, 0);
+        let snapshot = d.capture_page_snapshot(9, false, 0, 1);
         let err = d
             .rewind_to(&snapshot)
             .expect_err("第 9 页不存在，必须报错");
@@ -6876,7 +6947,7 @@ mod rewind_tests {
     fn snapshot_override_wins_over_replayed_state() {
         let mut d = driver();
         pages(&mut d, 1);
-        let mut snapshot = d.capture_page_snapshot(0, false, 0);
+        let mut snapshot = d.capture_page_snapshot(0, false, 0, 1);
         snapshot.state.scene_chg = Some(SceneChange { bg_id: 999, x: 7, y: 8 });
         snapshot.state.time_minutes = Some(1234);
         d.rewind_to(&snapshot).expect("必须能回跳");
@@ -6894,7 +6965,7 @@ mod rewind_tests {
     fn after_rewind_reading_continues_from_the_next_page() {
         let mut d = driver();
         pages(&mut d, 1);
-        let snap = d.capture_page_snapshot(0, false, 0);
+        let snap = d.capture_page_snapshot(0, false, 0, 1);
         pages(&mut d, 2);
         d.rewind_to(&snap).expect("必须能回跳");
         let mut current = 0i64;
@@ -6914,5 +6985,54 @@ mod rewind_tests {
             "回跳后应重新读到「PAGE-2」，实际 {:?}",
             d.state().lines
         );
+    }
+
+    /// ★ 快照必须**如实**带上 `\gCut` 档位与 BGM 编号（enhancement）。
+    ///
+    /// `gcut` 由调用方传进来（它在表现层的 `Effects` 里，驱动没有）；
+    /// `bgm` 由驱动自己从音频通道取（`None` = 单测里没开音频）。
+    ///
+    /// 钉住的决策：两个字段都是「快照那一刻的事实」的搬运，驱动不推断、不兜底。
+    ///
+    /// 变异：把 `capture_page_snapshot` 里的 `gcut` 换成常量 `1`
+    /// ⇒ 本条变红（传 2 进去却读出 1）。
+    #[test]
+    fn snapshot_carries_gcut_and_bgm_from_the_capture_moment() {
+        let mut d = driver();
+        pages(&mut d, 1);
+        let snap = d.capture_page_snapshot(0, false, 0, 2);
+        assert_eq!(snap.gcut, 2, "`\\gCut` 档位必须原样进快照");
+        assert_eq!(
+            snap.bgm, None,
+            "没开音频（单测）⇒ 快照的 BGM 必须是 None，不许编一个编号"
+        );
+    }
+
+    /// ★ BGM 回跳的**决策表**（纯函数；真机播放由 `AdvScene` 执行）。
+    ///
+    /// 四条判据，每一条都对应一个玩家能听见的差别：
+    ///
+    /// | 快照 | 现状 | 结论 | 玩家感知 |
+    /// |---|---|---|---|
+    /// | 35 | 35 | `Keep` | 音乐**不**从头再来 |
+    /// | 35 | 39 | `Play(35)` | 音乐倒流回 35 |
+    /// | 35 | 无 | `Play(35)` | 回跳把音乐带回来 |
+    /// | 无 | 39 | `Stop` | 回跳到「没音乐」的那一刻 |
+    /// | 无 | 无 | `Keep` | 静音 |
+    ///
+    /// 变异：把 `(Some(want), Some(now)) if want == now => Keep` 这行删掉
+    /// ⇒ 第一行变成 `Play(35)`（音乐每次回跳都重启），本条变红。
+    #[test]
+    fn bgm_restore_matrix_never_restarts_the_same_track() {
+        let mut d = driver();
+        pages(&mut d, 1);
+        let mut snap = d.capture_page_snapshot(0, false, 0, 1);
+        snap.bgm = Some(35);
+        assert_eq!(snap.bgm_restore(Some(35)), BgmRestore::Keep);
+        assert_eq!(snap.bgm_restore(Some(39)), BgmRestore::Play(35));
+        assert_eq!(snap.bgm_restore(None), BgmRestore::Play(35));
+        snap.bgm = None;
+        assert_eq!(snap.bgm_restore(Some(39)), BgmRestore::Stop);
+        assert_eq!(snap.bgm_restore(None), BgmRestore::Keep);
     }
 }

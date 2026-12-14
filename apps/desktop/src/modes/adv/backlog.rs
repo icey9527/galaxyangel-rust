@@ -1462,6 +1462,10 @@ mod rewind_tests {
             font_color: None,
             awaiting_choice: false,
             row_ordinal,
+            // ★ enhancement：回跳快照新增的两个字段（BGM 编号 / `\gCut` 档位）。
+            // 这里的测试只关心游标与环回绕，所以取「没在放 BGM + 默认档位 1」。
+            bgm: None,
+            gcut: 1,
         }
     }
 

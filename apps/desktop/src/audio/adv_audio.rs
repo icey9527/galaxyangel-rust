@@ -529,6 +529,20 @@ impl ChannelSet {
         self.bgm.as_ref().map(VoiceChannel::label)
     }
 
+    /// 当前 BGM 的**编号**（`adv_sound.tbl` 的 `ADV_BGM` 键；`None` = 没在放）。
+    ///
+    /// # 为什么不能拿 [`Self::bgm_label`] 比对
+    ///
+    /// `bgm_label()` 给的是 `"BGM BGM_A16.wav"`（带前缀的**显示名**），
+    /// 而重播要的是 `play_bgm_with_fade(id)` 的**编号** —— 同一个文件可能被
+    /// 多个编号指向，用文件名当身份会在「35 与别的键都指向 A16」时认错。
+    ///
+    /// 唯一调用方是回跳快照（`PageSnapshot::bgm_restore`）：它要判断
+    /// 「回跳之后音乐该不该重播」（同号不重播，否则每跳一次音乐就从头再来）。
+    pub fn current_bgm_id(&self) -> Option<u32> {
+        self.current_bgm_id
+    }
+
     /// 当前语音的标签。
     pub fn voice_label(&self) -> Option<&str> {
         self.voice.as_ref().map(VoiceChannel::label)

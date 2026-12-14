@@ -120,6 +120,12 @@ mod face;
 mod backlog;
 // Backlog「回跳」的交互状态机（★ enhancement：维护者新增功能，原版没有）。
 mod rewind;
+// ★ enhancement：回跳确认框（`pdscr04.rat`）的加载 / 绘制 / 按钮热点。
+//
+// `rewind.rs` 只有状态机（选哪一行 / 弹窗开着 / 是还是否），**不碰 GPU**；
+// 「把框画出来 + 按钮能点」在 `rewind_dialog.rs`，照 `menu.rs` 的 `MenuScene` 做的。
+// 拆两个文件是因为前者能被无 GPU 的单元测试直接驱动，后者要真实资源。
+mod rewind_dialog;
 mod menu;
 // 「等待点击」的 ▼ 闪烁三角（`pacsr.tan` / `patcsr.tan`）。
 //
@@ -1314,6 +1320,12 @@ struct AdvScene {
     /// 「鼠标单击某一行 ⇒ 确认弹窗 ⇒ 真的倒流」这条路的状态全在这里：
     /// 键盘选中行、挂着的弹窗、要跳回的那个绝对行号。逻辑与测试见 [`rewind`]。
     rewind: rewind::RewindState,
+    /// 回跳确认框的 `.rat` 叠层（贴图 + 按钮热点）。
+    ///
+    /// 与 [`rewind`] 分开：「弹窗挂着吗 / 点的是哪个按钮」是**状态机**
+    /// （无 GPU 可测），「框画在哪、命中哪一格」是**渲染**（要 `Renderer`）。
+    /// 见 [`rewind_dialog`] 的模块文档。
+    rewind_dialog: rewind_dialog::RewindDialog,
     /// 当前脚本块内已经推入 Backlog 的页序（0 起）—— 回跳重放时靠它定位。
     ///
     /// # 为什么不能直接用 `pages_shown`
@@ -2044,6 +2056,7 @@ impl AdvScene {
             backlog: backlog::Backlog::new(),
             in_backlog: false,
             rewind: rewind::RewindState::new(),
+            rewind_dialog: rewind_dialog::RewindDialog::new(),
             page_ordinal_in_scene: 0,
             page_scene_seen: None,
             cursor_table,
@@ -2342,6 +2355,9 @@ impl AdvScene {
                 self.page_ordinal_in_scene,
                 self.backlog.current_size().bit(),
                 self.backlog.next_row_ordinal(),
+                // `\gCut` 档位存在表现层的 `Effects` 里（原版 `adv+0xF14C`），
+                // 驱动没有它 —— 与 `font_large` 同样由调用方搬进去。
+                self.effects.cut_mode(),
             );
             self.backlog.push_page_snapshotted(name, &st.lines, snapshot);
             self.page_ordinal_in_scene = self.page_ordinal_in_scene.saturating_add(1);
@@ -2691,6 +2707,16 @@ impl AdvScene {
             self.menu_open = self.menu.is_open();
             self.auto_left_ms = None;
             return;
+        }
+        // ★ 回跳确认框的入场/退场相位机。
+        //
+        // 与菜单同一条理由放进 `tick`：`sprites()` 会被输入事件额外调用一次
+        // （`on_input` 也调它），在那边推进会因为「点一下鼠标」而加速动画。
+        //
+        // 它**不属于** ADV 脚本时间轴：弹窗开着时 Backlog 本来就冻着
+        // （`in_backlog` 一开，打字机不再出字），所以这里只推相位机，不推别的。
+        if self.rewind_dialog.is_open() {
+            self.rewind_dialog.tick(dt);
         }
         if self.pending_page {
             self.begin_page();
@@ -3485,6 +3511,9 @@ impl AdvScene {
             // 否则「在 Backlog 里点了某行 → 按 Esc 关掉 Backlog → 下次再进」
             // 会带着上一次的弹窗回来。
             self.rewind.reset();
+            // 叠层同理：`.rat` 直接丢掉（不播退场动画 —— 框本来就不该在
+            // 一个已经关掉的 Backlog 上停留）。贴图由下一次 `sync` 释放。
+            self.rewind_dialog.reset();
         }
     }
 
@@ -3496,7 +3525,9 @@ impl AdvScene {
     ///
     /// | 事件 | 处理 |
     /// |---|---|
-    /// | 弹窗挂着时**任意**事件 | 全部吞掉（模态）；`Confirm` = 按钮 110、`Cancel` = 按钮 111 |
+    /// | 弹窗挂着时的 `Click` | **只**走弹窗的按钮命中（`110` / `111`），**不选行** |
+    /// | 弹窗挂着时的 `Confirm` / `Cancel` | 按钮 `110` / `111`（键盘等价路径） |
+    /// | 弹窗挂着时的**其它**事件 | 全部吞掉（模态） |
     /// | `Click` 落在某一行行盒内 | 记下目标行 + 弹 `go_next` 确认框 |
     /// | `Click` 落在行外 | **不消费**，交给下面的原版推进分支 |
     /// | 上/下键 | 移动键盘选中行 |
@@ -3507,11 +3538,35 @@ impl AdvScene {
     ///
     /// 确认框问的是「要跳过去吗」，此刻若还能翻页 / 推进台词 / 关 Backlog，
     /// 弹窗背后的「第几行」就会变 —— 玩家看到的框与真正要跳的落点脱钩。
+    ///
+    /// # ⚠ `Click` 的两重含义**必须按弹窗状态分开**
+    ///
+    /// | 弹窗 | 一次左键的含义 |
+    /// |---|---|
+    /// | 没开 | 「选中这一行」（`backlog::row_at` 行盒命中） |
+    /// | 开着 | 「点了框上的某个按钮」（`rewind_dialog` 的按钮矩形命中） |
+    ///
+    /// 两种命中用的是**两套完全不同的矩形**（Backlog 行盒 `x=92, y=36+24k`
+    /// vs `pdscr04.rat` 的按钮 `dest`），混在一起的症状是
+    /// 「点确认框的『是』顺带把背后的某一行也选了」——所以这里按状态硬分流，
+    /// 弹窗开着时**连行盒命中都不算数**（点框外 = 什么都不发生）。
     fn handle_backlog_rewind(&mut self, event: InputEvent) -> bool {
         let visible = self.backlog.visible_lines().len();
         self.rewind.clamp_selection(visible);
         if self.rewind.is_dialog_open() {
             match event {
+                // ★ 鼠标点框：**只**认弹窗自己的按钮矩形。点框外什么都不发生
+                // （原版 `0x4845` 是引擎做完命中测试之后才发的消息）。
+                InputEvent::Click { x, y } => {
+                    if let Some(id) = self.rewind_dialog.click(x, y) {
+                        self.finish_rewind_dialog(id);
+                    }
+                }
+                // 指针移动只更新按钮悬停焦点（`%sf` 高亮），不吃掉别的语义；
+                // `mouse_pos` 已在 `handle` 开头无条件更新过，自绘指针照常跟手。
+                InputEvent::PointerMove { x, y } => {
+                    self.rewind_dialog.on_pointer_move(x, y);
+                }
                 InputEvent::Confirm => self.finish_rewind_dialog(110),
                 InputEvent::Cancel => self.finish_rewind_dialog(111),
                 _ => {}
@@ -3558,9 +3613,14 @@ impl AdvScene {
             return;
         }
         self.rewind.request(ordinal);
+        // 请求把框画出来（真正的解析 + 贴图上传在下一帧的
+        // `RewindDialog::sync` —— 这里没有 `Renderer`，与菜单的 `pending_open`
+        // 同一个模式：「状态在输入里改，副作用在绘制前做」）。
+        self.rewind_dialog.request_open();
         println!(
-            "  [Backlog] 单击第 {} 行 → 确认弹窗（临时复用 go_next / pdscr04.rat）",
-            row + 1
+            "  [Backlog] 单击第 {} 行 → 确认弹窗 {}（临时复用 go_next）",
+            row + 1,
+            rewind::REWIND_DIALOG_KIND.rat_name()
         );
     }
 
@@ -3569,10 +3629,18 @@ impl AdvScene {
     /// 按钮语义走 [`rewind::RewindState::on_button`] → `PendingDialog::resolve`
     /// （即 `0x0040DDD0` 的同一份移植），这里只负责「确认之后真的去跳」。
     fn finish_rewind_dialog(&mut self, button_id: i32) {
+        let was_open = self.rewind.is_dialog_open();
         let Some(ordinal) = self.rewind.on_button(button_id) else {
+            // 取消 / 不是这个弹窗的按钮：两者都不回跳，但**只有前一种会关框**
+            // （`on_button` 对陌生按钮返回 `None` 且**保留**弹窗，见 `rewind`）。
+            // 用「刚才开着、现在关了」这个事实驱动叠层，避免再把 `match id` 写一遍。
+            if was_open && !self.rewind.is_dialog_open() {
+                self.rewind_dialog.close();
+            }
             println!("  [Backlog] 回跳取消 —— 什么都不改变，留在 Backlog");
             return;
         };
+        self.rewind_dialog.close();
         if self.apply_rewind(ordinal) {
             println!("  [Backlog] 回跳完成（enhancement）");
         } else {
@@ -3591,8 +3659,11 @@ impl AdvScene {
     ///    否则玩家会看到「历史被砍了但画面没回去」。
     /// 3. **字号档位**：`\FontSize` 的开关存在 Backlog 里（`AdvScene+0x25CE`），
     ///    不在 `AdvState`，所以单独还原。
-    /// 4. **历史截断**：保留含被点那一行在内的旧历史，之后的全丢（维护者第二条）。
-    /// 5. **画面重挂**：离开 Backlog、文字层重新起页、缓存键清空（强制重画）。
+    /// 4. **`\gCut` 档位**：名条/叠加层的显隐开关（`adv+0xF14C`）同样不在
+    ///    `AdvState` 里，是表现层 `Effects` 的字段 ⇒ 用快照里的原始档位覆盖。
+    /// 5. **音频**：BGM 跟着倒流（同号不重播）、语音**不回跳**（只停不放）。
+    /// 6. **历史截断**：保留含被点那一行在内的旧历史，之后的全丢（维护者第二条）。
+    /// 7. **画面重挂**：离开 Backlog、文字层重新起页、缓存键清空（强制重画）。
     ///
     /// 返回 `true` = 已经跳完。
     fn apply_rewind(&mut self, row_ordinal: u64) -> bool {
@@ -3606,18 +3677,25 @@ impl AdvScene {
         }
         // ❶ 字号档位（`\FontSize(n)` 的「大字」开关）。
         self.backlog.set_large(snapshot.font_large);
-        // ❷ 历史截断：`oldest` 之前的行早就不在环里，所以 keep 要减掉它。
+        // ❷ `\gCut` 档位（`adv+0xF14C`）：走与脚本同一条写入口
+        //    （`Effects::apply(Command::Cut)`），不再造一个只给回跳用的 setter ——
+        //    同一个字段两套写路径是「档位对不上」最容易出的形状。
+        self.effects
+            .apply(effects::Command::Cut { mode: snapshot.gcut });
+        // ❸ 音频：BGM 倒退、语音停掉（不动 `AdvState`，见 `restore_audio_after_rewind`）。
+        self.restore_audio_after_rewind(&snapshot);
+        // ❹ 历史截断：`oldest` 之前的行早就不在环里，所以 keep 要减掉它。
         let oldest = self.backlog.oldest_ordinal();
         let keep = (row_ordinal.saturating_sub(oldest) + 1) as usize;
         let kept = self.backlog.truncate_through(keep);
-        // ❸ 页序接回快照那一刻：之后翻页时新快照的 `page_ordinal` 必须从这里续，
+        // ❺ 页序接回快照那一刻：之后翻页时新快照的 `page_ordinal` 必须从这里续，
         //    否则「跳回去 → 再往下读 → 再回跳」会拿到错位的页号（重放落错页）。
         self.page_ordinal_in_scene = snapshot.page_ordinal.saturating_add(1);
         self.page_scene_seen = snapshot.scene_id.clone();
-        // ❹ 离开 Backlog，回到那一页。
+        // ❻ 离开 Backlog，回到那一页。
         self.in_backlog = false;
         self.rewind.reset();
-        // ❺ 文字层重挂：**不**再推 Backlog（那一页的行已经在历史里了）。
+        // ❼ 文字层重挂：**不**再推 Backlog（那一页的行已经在历史里了）。
         let counts = adv_text::page_line_counts(self.driver.state());
         self.typing.start_page(&counts);
         self.pending_page = false;
@@ -3642,6 +3720,35 @@ impl AdvScene {
             snapshot.page_ordinal
         );
         true
+    }
+
+    /// 回跳之后的音频收尾（★ enhancement）。
+    ///
+    /// # BGM：跟着倒流，但**同号不重播**
+    ///
+    /// 判据在 [`adv_driver::PageSnapshot::bgm_restore`]（纯决策，可无声卡测试），
+    /// 这里只执行。重播用 [`ChannelSet::play_bgm_with_fade`] —— `\Bgm` 那条
+    /// 正确入口（不带淡入参数 = 立即起播，与「倒流」的语义一致）。
+    ///
+    /// # 语音：**只停不放**
+    ///
+    /// 原版换页就停语音（`acfec0b` 的结论）。倒流之后那句语音对应的台词
+    /// 已经不在画面上，**重播它**（= 把语音也倒回去）是错的：
+    /// 玩家会听到一段与当前文本对不上的声音。所以这里只调
+    /// [`ChannelSet::release_voice_at_page_break`]（换页释放语音的同一个入口），
+    /// 不给语音留任何「回放」路径。
+    fn restore_audio_after_rewind(&mut self, snapshot: &adv_driver::PageSnapshot) {
+        let Some(ch) = self.driver.audio_mut() else {
+            return;
+        };
+        if ch.is_voice_playing() {
+            ch.release_voice_at_page_break();
+        }
+        match snapshot.bgm_restore(ch.current_bgm_id()) {
+            adv_driver::BgmRestore::Keep => {}
+            adv_driver::BgmRestore::Play(id) => ch.play_bgm_with_fade(id, None, None),
+            adv_driver::BgmRestore::Stop => ch.stop_bgm(),
+        }
     }
 
     /// 切换 UI 显隐（对应原版 `sub_42B010` @ `0x42B010`）。
@@ -4330,6 +4437,10 @@ impl AdvScene {
             || !self.typing.is_page_done()
             // 菜单开着时它自己也有入场/退场动画要推进。
             || self.menu.is_open()
+            // ★ 回跳确认框同理：`pdscr04.rat` 的 `fade_in = 12` / `fade_out = 20`
+            // 帧要逐帧推（`RewindDialog::tick`），不保活帧循环就会停在第一帧
+            // （全屏是一个 `stretch = (100, 0)` 的零高度矩形 = 「点了行什么都没出现」）。
+            || self.rewind_dialog.is_open()
             // 诊断截屏刚发过 `request_capture()`，至少多保活 1 帧让 `flush_shot` 落盘。
             || self.shot_pending
             // 自动播页倒计时中（或等待语音播完以启动计时）必须保活帧循环。
@@ -4830,6 +4941,13 @@ impl AdvScene {
             self.menu_open = self.menu.is_open();
         }
 
+        // 0c) 回跳确认框的加载点 —— 与菜单完全同一个模式。
+        //
+        // `open_rewind_dialog` 只置「请求打开」（那里没有 `Renderer`），
+        // 解析 `pdscr04.rat` + 上传贴图在这里；`close` 之后贴图的释放也在这里
+        // （`RewindDialog::sync` 的 `!open && scene.is_some()` 分支）。
+        self.rewind_dialog.sync(self.assets.as_ref(), renderer);
+
         // 画面效果指令（`\gFade` / `\gCut` / `\gFlash` / `\gShake*`）。
         //
         // 与 `.rat` 同一条理由：要 `&mut Renderer`，所以在 `sprites()` 里执行。
@@ -5108,6 +5226,9 @@ impl AdvScene {
             self.push_rat_tier(rat_layer::Tier::AboveText, &mut sprites);
             self.push_overlay(&mut sprites, renderer);
             sprites.extend(self.menu.sprites());
+            // ★ 回跳确认框压在**所有东西**之上（含菜单 —— 两者不会同时开，
+            //   但顺序写死比「谁先谁后取决于调用点」更不容易出错）。
+            sprites.extend(self.rewind_dialog.sprites());
             return sprites;
         }
         let state = st.clone();
@@ -5181,6 +5302,20 @@ impl AdvScene {
         // 就是压暗遮罩），但我们不画 `.prm`（语义未逆向，见 [`menu`] 模块文档），
         // 所以菜单后面是冻结的 ADV 画面 —— 不压暗。
         sprites.extend(self.menu.sprites());
+
+        // ★ 回跳确认框（`pdscr04.rat`）盖在最上面。
+        //
+        // # 为什么在**遮罩之后**
+        //
+        // 与菜单同一条理由：`pdeff00.prm`（弹窗自带的全屏压暗层）必须压在
+        // Backlog 与 ADV 的 `\gFade` 遮罩**之上**，否则一个还没淡完的 `\gFade`
+        // 会把刚弹出的确认框整个盖掉（症状：点了行，屏幕黑了，框没出来）。
+        //
+        // # 层序依据
+        //
+        // `pdscr04.rat` 的 `priority = 61697`（`0xF001`），
+        // 高于 UI 窗口的 `0xF000`（`docs/33` §6.6），所以它本来就该在最上层。
+        sprites.extend(self.rewind_dialog.sprites());
 
         sprites
     }
@@ -6331,6 +6466,10 @@ impl AdvScene {
         for s in self.menu.sprites() {
             renderer.free_texture(s.texture);
         }
+        // ★ 回跳确认框：**按已上传的句柄**释放，而不是按「这一帧画了哪几个四边形」。
+        // 退场结束时所有 stretch 都是 `(300, 0)`（零面积），`sprites()` 里那几张
+        // 贴图根本不会出现在列表里 —— 照菜单那样遍历 `sprites()` 会漏掉它们。
+        self.rewind_dialog.release_gpu(renderer);
     }
 }
 
@@ -10909,6 +11048,7 @@ mod page_cursor_wiring_tests {
 #[cfg(test)]
 mod rewind_tests {
     use super::*;
+    use crate::assets_source::Assets;
 
     /// 三页脚本，每页状态都不同（背景号 / 说话人 / 立绘）。
     const SRC: &str = "IDS0001:{\n\
@@ -11117,5 +11257,387 @@ mod rewind_tests {
             .map(|s| s.page_ordinal)
             .collect();
         assert_eq!(ordinals, vec![0, 1, 2]);
+    }
+
+    // ───────── 回跳确认框的**画面与按钮热点**（之前完全没接的那一层） ─────────
+
+    /// 真实资源；没有 `D:\ga` 时整组跳过（与 `menu.rs` 的取向一致）。
+    fn real_assets() -> Option<Assets> {
+        let dir = fmt_hub::data_dir();
+        if !dir.is_dir() {
+            return None;
+        }
+        Assets::open_default().ok()
+    }
+
+    /// 12 页脚本（Backlog 够 20+ 行，可见窗口 17 行 ⇒ `y = 36 + 24k` 的
+    /// 第 8 行也真的存在）。
+    fn many_pages_scene() -> AdvScene {
+        let mut src = String::from("IDS0001:{\n");
+        for i in 0..12 {
+            src.push_str(&format!("@1(\nPAGE-{i}\n@@)\n"));
+        }
+        src.push_str("}/\n");
+        let mut scene = tests::make_scene(&src);
+        while scene.backlog.len() < 20 {
+            next_page(&mut scene);
+        }
+        open_backlog(&mut scene);
+        scene
+    }
+
+    /// ★ 弹窗打开时**精灵列表里真的有 `pdscr04.rat` 的四边形**（不是空列表）。
+    ///
+    /// 这是本任务要补的缺口本身：`68b3edd` 只做了状态机，`sprites()` 里
+    /// 根本没有弹窗那一层 ⇒ 玩家单击行之后屏幕上看不到框。
+    ///
+    /// 钉住的决策：弹窗**开着**才有精灵，关着时列表必须是空的
+    /// （否则「框已经关了但还画在上面」会挡住 Backlog）。
+    ///
+    /// 变异：把 `RewindDialog::sprites` 改成 `Vec::new()` ⇒ 本条变红；
+    /// 把 `open_rewind_dialog` 里的 `request_open()` 删掉 ⇒ 本条变红。
+    #[test]
+    fn dialog_quads_appear_only_while_the_dialog_is_open() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let mut scene = make_rewind_scene();
+        next_page(&mut scene);
+        open_backlog(&mut scene);
+        // 弹窗还没开：叠层没有任何精灵。
+        assert!(
+            scene.rewind_dialog.sprites().is_empty(),
+            "弹窗没开时不许画任何东西"
+        );
+
+        scene.handle(InputEvent::Click { x: 120.0, y: 36.0 });
+        assert!(scene.rewind.is_dialog_open());
+        // 单测没有 `Renderer`，用只装几何的构造顶替（贴图句柄是假的，
+        // 但四边形列表与命中矩形都是真实的 `pdscr04.rat` 几何）。
+        scene.rewind_dialog.attach_geometry_for_test(&assets);
+        let sprites = scene.rewind_dialog.sprites();
+        assert_eq!(
+            sprites.len(),
+            5,
+            "`pdscr04.rat` 停驻帧 = 底板 + 两个按钮 + 文字 + `.prm` 遮罩，实际 {}",
+            sprites.len()
+        );
+        // 两个按钮的矩形中心都真的能点（几何与命中测试同源）。
+        for id in [110, 111] {
+            assert!(
+                scene.rewind_dialog.button_center_for_test(id).is_some(),
+                "按钮 {id} 必须有命中矩形"
+            );
+        }
+    }
+
+    /// ★ 点弹窗上的「是」（`110`）⇒ **真的回跳**（用弹窗自己的命中矩形）。
+    ///
+    /// 钉住的决策：`Click` 在弹窗开着时走按钮命中，而不是「点哪里都算确认」。
+    ///
+    /// 变异：把 `handle_backlog_rewind` 里弹窗分支的 `Click` 删掉 ⇒ 本条变红
+    /// （点了「是」什么都不会发生，框还挂着）。
+    #[test]
+    fn click_dialog_yes_button_110_rewinds() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let mut scene = make_rewind_scene();
+        // 第 1 页的状态要在**推进之前**抓（推进两页之后 `driver.state()` 已经是第 3 页）。
+        let state_at_page1 = scene.driver.state().clone();
+        next_page(&mut scene);
+        next_page(&mut scene);
+        open_backlog(&mut scene);
+        scene.handle(InputEvent::Click { x: 120.0, y: 36.0 });
+        assert!(scene.rewind.is_dialog_open());
+        scene.rewind_dialog.attach_geometry_for_test(&assets);
+
+        let (x, y) = scene
+            .rewind_dialog
+            .button_center_for_test(110)
+            .expect("110 是「是」按钮，必须有命中矩形");
+        scene.handle(InputEvent::Click { x, y });
+
+        assert!(
+            !scene.rewind.is_dialog_open(),
+            "点了「是」之后弹窗状态必须关掉"
+        );
+        assert!(!scene.in_backlog, "确认之后必须回跳到那一页");
+        assert_eq!(
+            scene.driver.state(),
+            &state_at_page1,
+            "点「是」必须真的倒流（不是只关掉框）"
+        );
+        assert_eq!(scene.backlog.len(), 1, "历史同样要截断到被点那一行");
+    }
+
+    /// ★ 点弹窗上的「否」（`111`）⇒ **只关框**，什么都不改变。
+    ///
+    /// 钉住的决策：维护者「取消 ⇒ 什么都不做，留在 Backlog」；
+    /// 鼠标与 `Esc` 走的是同一个 `finish_rewind_dialog(111)`。
+    ///
+    /// 变异：把 `handle_backlog_rewind` 弹窗分支里 `Click` 的 `button_id`
+    /// 写死成 `110` ⇒ 点「否」也会回跳，本条变红。
+    #[test]
+    fn click_dialog_no_button_111_only_closes_the_dialog() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let mut scene = make_rewind_scene();
+        next_page(&mut scene);
+        next_page(&mut scene);
+        open_backlog(&mut scene);
+        let state_before = scene.driver.state().clone();
+        let len_before = scene.backlog.len();
+
+        scene.handle(InputEvent::Click { x: 120.0, y: 36.0 });
+        scene.rewind_dialog.attach_geometry_for_test(&assets);
+        let (x, y) = scene
+            .rewind_dialog
+            .button_center_for_test(111)
+            .expect("111 是「否」按钮，必须有命中矩形");
+        scene.handle(InputEvent::Click { x, y });
+
+        assert!(!scene.rewind.is_dialog_open(), "点「否」之后状态机必须关掉");
+        assert!(scene.in_backlog, "点「否」之后必须留在 Backlog");
+        assert_eq!(scene.driver.state(), &state_before, "取消不许改画面状态");
+        assert_eq!(scene.backlog.len(), len_before, "取消不许截断历史");
+
+        // 叠层本身在退场动画播完之后关掉（`SetEffect(2)`，12..=19 帧）。
+        assert!(scene.rewind_dialog.is_open(), "退场动画还没播，叠层先留着");
+        for _ in 0..10 {
+            scene.tick(0.05);
+        }
+        assert!(
+            !scene.rewind_dialog.is_open(),
+            "退场动画播完（t = {}）叠层必须关掉",
+            0
+        );
+    }
+
+    /// ★ 按钮 `112`（备用确认）也等于是 —— 但**没有命中矩形**，走同一个入口。
+    ///
+    /// 钉住的决策：`docs/97` §5.1 的语义表里 `112` 与 `110` 同分支（`result = 1`），
+    /// 而 `pdscr04.rat` 实测只有 `110` / `111` 两个按钮对象 —— 所以 `112`
+    /// 只能由调用方按 ID 直接喂给 `finish_rewind_dialog`，命中测试永远不会
+    /// 返回它。这一条钉的是「语义仍然对」，并**明确**记录资源里没有它的矩形。
+    ///
+    /// 变异：把 `finish_rewind_dialog` 改成 `match button_id { 110 => …, _ => cancel }`
+    /// ⇒ 本条变红（`112` 会被当成取消）。
+    #[test]
+    fn confirm_button_112_is_yes_even_though_it_has_no_rect() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let mut scene = make_rewind_scene();
+        let state_at_page1 = scene.driver.state().clone();
+        next_page(&mut scene);
+        next_page(&mut scene);
+        open_backlog(&mut scene);
+        scene.handle(InputEvent::Click { x: 120.0, y: 36.0 });
+        scene.rewind_dialog.attach_geometry_for_test(&assets);
+        assert!(
+            scene.rewind_dialog.button_center_for_test(112).is_none(),
+            "`pdscr04.rat` 里没有 112 的按钮对象（不许为了测试补一个假矩形）"
+        );
+
+        scene.finish_rewind_dialog(112);
+        assert!(!scene.in_backlog, "112 是「备用确认」，必须回跳");
+        assert_eq!(scene.driver.state(), &state_at_page1);
+    }
+
+    /// ★ 弹窗开着时点**框外**：不误触按钮，也不许退化成「选中背后那一行」。
+    ///
+    /// 钉住的决策：两种 `Click` 语义按弹窗状态**硬分流**。框外 = 什么都不发生
+    /// （原版 `0x4845` 是引擎命中测试之后才发的消息）。
+    ///
+    /// 变异：把弹窗分支里 `self.rewind_dialog.click(x, y)` 的 `if let Some(id)`
+    /// 改成 `unwrap_or(110)` ⇒ 点框外也会回跳，本条变红。
+    #[test]
+    fn click_outside_the_dialog_frame_does_nothing() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let mut scene = make_rewind_scene();
+        next_page(&mut scene);
+        next_page(&mut scene);
+        open_backlog(&mut scene);
+        scene.handle(InputEvent::Click { x: 120.0, y: 36.0 });
+        scene.rewind_dialog.attach_geometry_for_test(&assets);
+        let row_before = scene.rewind.selected_row();
+        let state_before = scene.driver.state().clone();
+
+        for (x, y) in [(0.0, 0.0), (639.0, 479.0), (320.0, 470.0)] {
+            scene.handle(InputEvent::Click { x, y });
+            assert!(
+                scene.rewind.is_dialog_open(),
+                "点框外 ({x},{y}) 不许关掉弹窗"
+            );
+        }
+        assert_eq!(
+            scene.rewind.selected_row(),
+            row_before,
+            "弹窗开着时点框外不许改成「选中某一行」"
+        );
+        assert_eq!(scene.driver.state(), &state_before, "点框外不许回跳");
+        assert!(scene.in_backlog);
+    }
+
+    /// ★ 弹窗**没开**时，同一个坐标仍然只是「选中 Backlog 那一行」。
+    ///
+    /// 钉住的决策：路由看的是 `RewindState`（弹窗挂着吗），**不是**「叠层加载了没」。
+    /// 所以哪怕上一轮的 `.rat` 还挂在 GPU 上，弹窗没开时点其中任何一个坐标
+    /// 都只能选行 —— 否则「上次弹过框，这次点行就莫名回跳」。
+    ///
+    /// 变异：把 `handle_backlog_rewind` 的分流条件从 `self.rewind.is_dialog_open()`
+    /// 改成 `self.rewind_dialog.is_open()` ⇒ 本条变红（点击会直接命中按钮）。
+    #[test]
+    fn click_row_selects_when_the_dialog_is_closed() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let mut scene = many_pages_scene();
+        assert!(!scene.rewind.is_dialog_open());
+        // 模拟「上一轮留下的叠层」：加载好、但状态机说弹窗没开。
+        scene.rewind_dialog.attach_geometry_for_test(&assets);
+        let (bx, by) = scene
+            .rewind_dialog
+            .button_center_for_test(110)
+            .expect("110 必须有命中矩形");
+        let expected_row =
+            backlog::row_at(bx, by).expect("(bx,by) 落在某个 Backlog 行盒里（否则本测试无意义）");
+
+        scene.handle(InputEvent::Click { x: bx, y: by });
+        assert!(
+            scene.rewind.is_dialog_open(),
+            "弹窗没开时点行 ⇒ 只是「选中它 + 弹框」，不许直接确认"
+        );
+        assert_eq!(
+            scene.rewind.selected_row(),
+            expected_row,
+            "选中的必须是那一行"
+        );
+        assert!(scene.in_backlog, "不许因为坐标撞上按钮就回跳");
+    }
+
+    /// `build_sprites` 的两条返回路径都**必须**把弹窗精灵追加在最后。
+    ///
+    /// # 为什么测源码结构
+    ///
+    /// `build_sprites` 要 `&mut Renderer`（真窗口），单测里造不出来 ——
+    /// 与 `script_end_tests` / `screenshot_tests` 同一个理由。而「漏了其中一条
+    /// 返回路径」正是最容易犯的错：`text_dirty == false` 的早退分支是缓存命中
+    /// 的热路径，弹窗几乎总在「文字没变」的那一帧，漏了它就等于**框永远不出现**。
+    ///
+    /// 变异：删掉任意一处 `sprites.extend(self.rewind_dialog.sprites());` ⇒ 本条变红。
+    #[test]
+    fn build_sprites_appends_dialog_sprites_on_both_paths() {
+        const SRC: &str = include_str!("mod.rs");
+        // 只扫**生产代码**：测试区里这个字面量本身也会被 `matches` 数进去，
+        // 那会让「删掉一个调用点」根本测不出来。
+        let cut = SRC.find("#[cfg(test)]").expect("mod.rs 必须有测试区");
+        let prod = &SRC[..cut];
+        let calls = prod
+            .matches("sprites.extend(self.rewind_dialog.sprites());")
+            .count();
+        assert_eq!(
+            calls, 2,
+            "`build_sprites` 有两条返回路径（脏 / 缓存命中），两条都要接弹窗"
+        );
+        let menu_at = prod
+            .rfind("sprites.extend(self.menu.sprites());")
+            .expect("菜单的追加点必须还在");
+        let dialog_at = prod
+            .rfind("sprites.extend(self.rewind_dialog.sprites());")
+            .expect("弹窗的追加点必须还在");
+        assert!(
+            dialog_at > menu_at,
+            "弹窗必须压在菜单之后（priority 61697 > 0xF000）"
+        );
+    }
+
+    // ───────── 快照的两个缺口（★ Task B：BGM 与 `\gCut`） ─────────
+
+    /// ★ `\gCut` 档位必须跟着回跳一起还原（enhancement）。
+    ///
+    /// `\gCut` 决定名条 / `PLACE_WIN` 叠加层显不显示，而它**不在 `AdvState` 里**
+    /// （是表现层 `Effects` 的字段，原版 `adv+0xF14C`）—— 回跳只覆盖
+    /// `AdvState` 时，画面上「名条显不显示」会停在**跳之前**那一刻。
+    ///
+    /// 变异：删掉 `apply_rewind` 里的 `self.effects.apply(Command::Cut { .. })`
+    /// ⇒ 本条变红（档位停在 0）。
+    #[test]
+    fn gcut_mode_is_restored_by_rewind() {
+        let mut scene = make_rewind_scene();
+        // 第 1 页的快照是在 `make_rewind_scene` 里拍的（默认档位 1）；
+        // 这里把第 2 页的档位改成 2，再往后读一页改成 0 —— 三个值互不相同，
+        // 「停在跳之前那一刻」这条错法才不会与正确结果撞车。
+        scene
+            .effects
+            .apply(effects::Command::Cut { mode: 2 });
+        next_page(&mut scene);
+        let page2_row = scene
+            .backlog
+            .snapshots()
+            .find(|s| s.page_ordinal == 1)
+            .map(|s| s.row_ordinal)
+            .expect("第 2 页必须有快照");
+        assert_eq!(
+            scene
+                .backlog
+                .snapshots()
+                .find(|s| s.page_ordinal == 1)
+                .map(|s| s.gcut),
+            Some(2),
+            "第 2 页的快照必须记下当时的档位 2"
+        );
+        next_page(&mut scene);
+        scene
+            .effects
+            .apply(effects::Command::Cut { mode: 0 });
+        assert_eq!(scene.effects.cut_mode(), 0);
+
+        assert!(scene.apply_rewind(page2_row), "必须能回跳到第 2 页");
+        assert_eq!(
+            scene.effects.cut_mode(),
+            2,
+            "回跳之后 `\\gCut` 档位必须回到第 2 页那一刻（2），而不是停在 0"
+        );
+    }
+
+    /// ★ 语音**不回跳**：回跳路径只停语音，没有任何「重播语音」的调用。
+    ///
+    /// 原版换页就停语音（`acfec0b`），所以倒流之后那句语音已经不对应画面 ——
+    /// 重播它会让玩家听到一段与当前文本对不上的声音。
+    ///
+    /// 测源码结构的理由：这条判据的全部内容就是「有没有那条调用」，
+    /// 而 `ChannelSet` 要真声卡才能构造，单测里造不出来（与
+    /// `build_sprites_appends_dialog_sprites_on_both_paths` 同一个取向）。
+    ///
+    /// 变异：在 `restore_audio_after_rewind` 里加一句 `ch.play_voice(..)`
+    /// ⇒ 本条变红。
+    #[test]
+    fn rewind_audio_never_replays_voice() {
+        const SRC: &str = include_str!("mod.rs");
+        let start = SRC
+            .find("fn restore_audio_after_rewind")
+            .expect("回跳音频收尾函数必须还在");
+        let end = SRC[start..]
+            .find("\n    }\n")
+            .map(|i| start + i)
+            .expect("函数体必须能定位到结尾");
+        let body = &SRC[start..end];
+        assert!(
+            body.contains("release_voice_at_page_break"),
+            "回跳必须**停掉**正在播的语音（原版换页就停语音）"
+        );
+        assert!(
+            !body.contains("play_voice"),
+            "语音不许回跳 —— 回跳路径里不能出现任何重播语音的调用"
+        );
+        assert!(
+            body.contains("bgm_restore"),
+            "BGM 的判据必须走 `PageSnapshot::bgm_restore`（同号不重播），不许在这里再写一份"
+        );
     }
 }
