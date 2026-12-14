@@ -4,9 +4,9 @@ use super::*;
 
 // ---- 路由规则 ----
 
-/// 9 条已确定的路由，段/键必须与反编译里读的一致。
+/// 10 条已确定的路由，段/键必须与反编译里读的一致。
 #[test]
-fn rule_for_the_nine_confirmed_scenes() {
+fn rule_for_the_ten_confirmed_scenes() {
     let title = rule_for(SceneRequest::plain(SceneKind::Title)).unwrap();
     assert_eq!((title.section, title.key), ("TITLE", "TITLE"));
     assert_eq!(title.template, TemplateArg::None);
@@ -68,6 +68,25 @@ fn rule_for_the_nine_confirmed_scenes() {
     );
     assert_eq!((load.section, load.key), ("TEX32", "LOAD"));
 
+    // 存档（`docs/85` §2 + `docs/104` §4 #3）：与 `Load` **同子表、同段**，
+    // 只差一个键。ADV 暂停菜单按钮 92 的目标就是它。
+    let save = rule_for(SceneRequest::plain(SceneKind::Save)).unwrap();
+    let table = save.table.expect("save 必须套 SaveLoad.tbl");
+    assert_eq!(
+        (table.base_section, table.base_key),
+        ("BASE", "SAVELOAD"),
+        "存档与读档共用 BASE:SAVELOAD 指到的同一张子表"
+    );
+    assert_eq!((save.section, save.key), ("TEX32", "SAVE"));
+    assert_eq!(save.template, TemplateArg::None);
+    assert_eq!(save.second_level, None, "存档是一级间址，不是 Album 那种两级");
+    // 一对键不能指到同一张图：`LOAD`/`SAVE` 必须是两个不同的值。
+    assert_ne!(
+        (load.section, load.key),
+        (save.section, save.key),
+        "读写两个界面不能共用同一个键"
+    );
+
     // 鉴赏（`docs/85` §7）：两级间址。
     //
     // ```text
@@ -101,6 +120,7 @@ fn rule_for_the_nine_confirmed_scenes() {
         SceneRequest::plain(SceneKind::ChapterTitle),
         SceneRequest::plain(SceneKind::Eyecatch),
         SceneRequest::plain(SceneKind::Load),
+        SceneRequest::plain(SceneKind::Save),
     ] {
         assert_eq!(
             rule_for(req).unwrap().second_level,
@@ -151,6 +171,7 @@ fn every_rule_quotes_a_real_base_table_entry() {
         ("Eyecatch", SceneRequest::plain(SceneKind::Eyecatch)),
         ("GameOver", SceneRequest::plain(SceneKind::GameOver)),
         ("Dialog", SceneRequest::dialog(DialogVariant::Exit)),
+        ("Save", SceneRequest::plain(SceneKind::Save)),
     ];
     for (label, req) in cases {
         let rule = rule_for(req).unwrap();
@@ -188,17 +209,18 @@ fn dialog_without_variant_has_no_rule() {
     assert!(rule_for(SceneRequest::plain(SceneKind::Dialog)).is_none());
 }
 
-/// 10 条未确定的路由必须返回 `None`，将来查清了再逐条放开。
+/// 9 条未确定的路由必须返回 `None`，将来查清了再逐条放开。
 ///
 /// # 数量的变化
 ///
 /// 本来 12 条 → `Load` 查清（`docs/85` §5，`BASE:SAVELOAD → TEX32:LOAD`）→ 11 条
-/// → `Appendix` 查清（`docs/85` §7，两级间址）→ **10 条**。
+/// → `Appendix` 查清（`docs/85` §7，两级间址）→ 10 条
+/// → `Save` 查清（`docs/104` §4 #3，`TEX32:SAVE`，与 `Load` 同表同段）→ **9 条**。
 ///
 /// **这个数字再变小时，要同时改三处**：本测试、`rule_coverage_is_exactly_*`、
 /// 以及 `rule.rs` 顶部那张表 —— 否则三者会互相矛盾。
 #[test]
-fn the_ten_unresolved_scenes_have_no_rule_yet() {
+fn the_nine_unresolved_scenes_have_no_rule_yet() {
     for kind in [
         SceneKind::Adv,
         SceneKind::Slg,
@@ -207,7 +229,6 @@ fn the_ten_unresolved_scenes_have_no_rule_yet() {
         SceneKind::Movie,
         SceneKind::Param,
         SceneKind::New,
-        SceneKind::Save,
         SceneKind::Ending,
         SceneKind::Test,
     ] {
@@ -219,9 +240,9 @@ fn the_ten_unresolved_scenes_have_no_rule_yet() {
     }
 }
 
-/// 「有规则」的集合必须正好是那 9 个，不多不少。
+/// 「有规则」的集合必须正好是那 10 个，不多不少。
 #[test]
-fn rule_coverage_is_exactly_nine_scene_kinds() {
+fn rule_coverage_is_exactly_ten_scene_kinds() {
     let with_rules: Vec<SceneKind> = SCENE_KIND_TABLE
         .iter()
         .map(|(_, _, k)| *k)
@@ -242,11 +263,12 @@ fn rule_coverage_is_exactly_nine_scene_kinds() {
             SceneKind::ChapterTitle,
             SceneKind::Title,
             SceneKind::Load,
+            SceneKind::Save,
             SceneKind::Config,
             SceneKind::Appendix,
             SceneKind::Menu,
             SceneKind::GameOver,
         ],
-        "已确定的 9 条路由（按表顺序）"
+        "已确定的 10 条路由（按表顺序）"
     );
 }

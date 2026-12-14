@@ -226,8 +226,11 @@ fn load_route_resolves_to_a_real_rat() {
 
 /// `Load` 的 `SAVE` 同源兄弟：`SaveLoad.tbl:TEX32:SAVE` = `pfscr10.rat`。
 ///
-/// 这条不测路由（`Save` 场景还没规则），只确认表里那对键的另一半也对得上 ——
+/// 这条只直接读表确认那对键的另一半对得上 ——
 /// 如果哪天有人改了 `SAVELOAD` 的指向，这条会跟着红。
+///
+/// 路由本身（`SceneKind::Save` → `pfscr10.rat`）由
+/// [`save_route_resolves_to_a_real_rat`] 钉住。
 #[test]
 fn saveload_table_has_both_load_and_save_keys() {
     let Some(assets) = assets_or_skip() else {
@@ -239,6 +242,41 @@ fn saveload_table_has_both_load_and_save_keys() {
     let tbl = crate::resource_index::ResourceIndex::parse(&bytes).unwrap();
     assert_eq!(tbl.get("TEX32", "LOAD"), Some("dat\\gadat032.pak+pfscr00.rat"));
     assert_eq!(tbl.get("TEX32", "SAVE"), Some("dat\\gadat032.pak+pfscr10.rat"));
+}
+
+/// 存档界面：`BASE:SAVELOAD` → `SaveLoad.tbl:TEX32:SAVE` = `pfscr10.rat`
+/// （`docs/104` §4 #3）。
+///
+/// # 这条钉住的是什么
+///
+/// 补规则之前，ADV 暂停菜单按钮 92「存档」→ `SceneRequest::plain(SceneKind::Save)`
+/// → `router::resolve` → `NoRule(Save)`，玩家点存档**毫无反应**。
+///
+/// 与 `load_route_resolves_to_a_real_rat` 一样，同时断言**路径正确**与
+/// **文件真的在容器里** —— 只比字符串的话，规则里写个不存在的
+/// `pfscr11.rat` 也能绿。
+#[test]
+fn save_route_resolves_to_a_real_rat() {
+    let Some(assets) = assets_or_skip() else {
+        return;
+    };
+    let Ok(base) = open_base(&assets) else {
+        return;
+    };
+    let path = resolve_with_base(&assets, &base, SceneRequest::plain(SceneKind::Save), None)
+        .expect("save 路由必须能解析（不再是 NoRule）");
+    assert_eq!(path.entry(), Some("pfscr10.rat"), "存档界面底图");
+    assert_eq!(path.pak(), Some("gadat032.pak"));
+
+    // 读写两张底图必须是不同的文件：同键同图会让两个模式长得一模一样。
+    let load = resolve_with_base(&assets, &base, SceneRequest::plain(SceneKind::Load), None)
+        .expect("load 路由");
+    assert_ne!(load.entry(), path.entry(), "读档/存档不能解析到同一张 .rat");
+
+    // ★ 文件必须真的在。
+    let key = asset_source::AssetKey::path(path.entry().unwrap());
+    let size = assets.size(&key).expect("pfscr10.rat 必须真的存在于容器里");
+    assert!(size > 0, "解压后应为非空，实际 {size} 字节");
 }
 
 /// 章节模板：填 1..=11 必须得到 `pescr01..11.rat`。

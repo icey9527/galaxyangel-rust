@@ -1303,6 +1303,73 @@ mod tests {
         assert_eq!(action_for_button(95), Some(MenuAction::Close));
     }
 
+    /// **点「存档」（按钮 92）⇒ 真的能进到 `SAVELOAD` 的存档界面**。
+    ///
+    /// 链（全程不碰 GPU，与 `title/mod.rs` 的
+    /// `PhaseTransition::OpenAdvOverlay` 分支同一条）：
+    ///
+    /// ```text
+    /// buttonID 92 ─▶ MenuAction::Save
+    ///             ─▶ scene_request()  = SceneRequest{kind: Save}
+    ///             ─▶ router::resolve  = dat\gadat032.pak+pfscr10.rat
+    ///             ─▶ SaveLoadMode::from_scene_name("pfscr10.rat") = Save
+    /// ```
+    ///
+    /// # 这条钉住的是什么决策
+    ///
+    /// 补 `rule_for(Save)` 之前，这条链在第三步断掉：`RouteError::NoRule(Save)`，
+    /// `title/mod.rs` 只打一行「[叠层] 路由解析失败」然后**留在 ADV** ——
+    /// 玩家点「存档」毫无反应，且症状（什么都没发生）离原因（缺一条查表规则）
+    /// 隔了两层。所以这里一路断言到「认出来的模式是 Save」，而不是只断言
+    /// 「按钮 92 有动作」（那在上一条测试里已经成立，挡不住这个 bug）。
+    ///
+    /// 后面「扫 11 槽 → 点槽弹确认 → 写盘」由
+    /// `title::tests::saveload_save_mode_writes_a_real_save_file_after_confirmation`
+    /// 钉住（那份测试用的正是 `pfscr10.rat` + `with_save_dir` 临时目录）。
+    #[test]
+    fn save_button_reaches_the_saveload_save_screen() {
+        use crate::modes::router::{self, SceneKind};
+        use crate::modes::title::saveload::SaveLoadMode;
+
+        let action = action_for_button(92).expect("按钮 92 必须有动作");
+        assert_eq!(action, MenuAction::Save);
+        let request = action.scene_request().expect("「存档」有目标场景");
+
+        // 请求里的类型号必须是原版写进 `[app+796]` 的 13（`mov ..., 0Dh`）。
+        assert_eq!(request.kind, SceneKind::Save);
+        assert_eq!(request.kind.id(), 13, "存档场景号必须是 13");
+
+        // 没有资源目录（CI 上常见）时只验到「请求正确」为止：
+        // 这条链的前两跳是纯逻辑，本来就不依赖容器。
+        if !fmt_hub::data_dir().is_dir() {
+            return;
+        }
+
+        let path = match router::resolve(request, None) {
+            Ok(p) => p,
+            Err(e) => panic!("点「存档」不该报路由失败（缺 RouteRule），实际：{e}"),
+        };
+        let rat = path.entry().expect("必须返回一个容器内条目名");
+        assert_eq!(rat, "pfscr10.rat", "存档界面底图");
+        assert_eq!(path.pak(), Some("gadat032.pak"));
+
+        // 以这张 `.rat` 开场时，界面必须是 **Save** 模式 ——
+        // 否则会以读档模式打开（槽位 210..220、空槽禁用、返回 222），
+        // 玩家点「存档」却进了读档界面。
+        let mode = SaveLoadMode::from_scene_name(rat).expect("必须是存取档界面");
+        assert_eq!(mode, SaveLoadMode::Save);
+        assert_eq!(mode.slot_button_base(), 230, "存档槽位按钮基号 230");
+        assert_eq!(mode.return_button_id(), 242, "存档返回按钮 242");
+        assert_eq!(
+            mode.button_id_to_slot(230),
+            Some(0),
+            "230 → 槽 0（ga01.sav）"
+        );
+        assert_eq!(mode.button_id_to_slot(210), None, "存档模式不认读档的 210");
+        assert!(!mode.is_return_button(222), "存档模式不认 222 返回");
+        assert!(mode.is_return_button(242));
+    }
+
     #[test]
     fn button_ids_outside_91_to_95_are_unknown() {
         // 标题菜单用的是 1..5，**不能**串过来 —— 两张 .rat 的 buttonID 是两套编号。

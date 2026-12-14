@@ -119,7 +119,7 @@ impl RouteRule {
 
 /// 场景请求 → 路由规则。`None` = **这条路由尚未确定**，不是「没有资源」。
 ///
-/// # 已确定的 7 条 + `New` 的特殊性
+/// # 已确定的 10 条 + `New` 的特殊性
 ///
 /// | 类型 | 表 | 段:键 | 实测值 |
 /// |---|---|---|---|
@@ -130,6 +130,9 @@ impl RouteRule {
 /// | `GameOver` | `ga_base.tbl` | `TEX32:GAMEOVER` | `dat\gadat032.pak+pnscr00.rat` |
 /// | `ChapterTitle` | `ga_base.tbl` | `TEX32:CHAPTER` | `pkscr%02d.rat`（模板） |
 /// | `Eyecatch` | `EyeCatch.tbl` | `EYECATCH:EYECATCH` | `pescr%02d.rat`（模板） |
+/// | `Load` | `SaveLoad.tbl` | `TEX32:LOAD` | `dat\gadat032.pak+pfscr00.rat` |
+/// | `Save` | `SaveLoad.tbl` | `TEX32:SAVE` | `dat\gadat032.pak+pfscr10.rat` |
+/// | `Appendix` | `Album.tbl` | `ALBUM:ENTRY`（两级） | `pxscr02.rat` |
 ///
 /// # `New` 是**唯一一个没有 `.rat` 的场景类型**
 ///
@@ -167,23 +170,20 @@ impl RouteRule {
 ///
 /// # 仍未确定的
 ///
-/// `Slg` / `SlgResult` / `Map` / `Movie` / `Param` / `Load` / `Save` /
-/// `Appendix` / `Ending` / `Test` / `Adv`。
+/// `Slg` / `SlgResult` / `Map` / `Movie` / `Param` / `New` / `Ending` /
+/// `Test` / `Adv`（共 9 条）。
 ///
 /// 它们的资源**不是一张按名字查的 `.rat`**：`adv` 走脚本 + `Adv.tbl` 的窗口，
 /// `movie` 走 `Movie.tbl` 的容器号，`slg`/`map` 走各自的逻辑数据。
 ///
-/// 三个「差一点就能填」但**证据不足**的：
+/// `Save` 曾经也在这一列里，理由是「`ga_base.tbl` 的 `[SLG]` 段只有
+/// `LOAD_32`，看起来是战棋读档」。`docs/85` §2 查清了真正的线：
+/// `[BASE]:SAVELOAD` → `SaveLoad.tbl` 的 `TEX32` 段里 `LOAD`/`SAVE` 一对键。
+/// 现在 `Load`/`Save` 走**同一个子表、同一段**，只差一个键 ——
+/// 这也解释了为什么存档界面能直接复用 `title/saveload/` 的整套实现。
 ///
-/// * `Appendix`（按钮 4「鉴赏」）：`Album.tbl` 的 `[ALBUM]` 段有 8 个 `BASE`
-///   值（`pxscr02..09.rat`），还按 `ENTRY` 分成 `999`/`0` 两套。
-///   选哪一个**没有证据**。
-/// * `Load`（按钮 2「从存档载入」）：`ga_base.tbl` 的 `[SLG]` 段有
-///   `LOAD_32 = Dat\gadat032.pak+pzscr00.rat`，但它在 `SLG` 段里、
-///   且叫 `LOAD_*` 而不是 `*LOAD*`，看起来是**战棋读档**而不是标题菜单的读档。
-///   没有调用方证据，不能因为名字像就拿来用。
-/// * `Save` / `Ending` / `Test` / `Param` / `Slg` / `SlgResult` / `Map` /
-///   `Movie` / `Adv`：连候选都没有。
+/// 剩下 9 条里 `Param` / `Ending` / `Test` / `Slg` / `SlgResult` / `Map` /
+/// `Movie` 连候选都没有；`New` 是**确定没有** `.rat`（见上）。
 pub(crate) fn rule_for(request: SceneRequest) -> Option<RouteRule> {
     match request.kind {
         SceneKind::Title => Some(RouteRule::in_table(
@@ -250,6 +250,28 @@ pub(crate) fn rule_for(request: SceneRequest) -> Option<RouteRule> {
             "SAVELOAD",
             "TEX32",
             "LOAD",
+            TemplateArg::None,
+        )),
+        // 存档界面：与 `Load` **同一条子表、同一个段**，只差键 ——
+        // `SaveLoad.tbl:TEX32:SAVE` = `dat\gadat032.pak+pfscr10.rat`。
+        //
+        // 入口是 ADV 暂停菜单按钮 92（`sub_412C00` 跳表 `92 → 13`，
+        // 见 `modes::adv::menu::MENU_BUTTON_FORWARD`），
+        // 目标即本场景类型 `Save`(13)。
+        //
+        // 在补这条规则之前，按钮 92 从 `modes/adv/menu.rs` 一路走到
+        // `modes/title/mod.rs` 的 `PhaseTransition::OpenAdvOverlay`，
+        // 然后倒在 `router::resolve` 的 `NoRule(Save)` 上，只打一行
+        // 「[叠层] 路由解析失败」并留在 ADV —— 玩家点「存档」毫无反应。
+        // 现象与原因隔了两层，所以这里把因果写在规则旁边。
+        //
+        // 值本身早已实测（`docs/85` §2，`saveload_table_has_both_load_and_save_keys`
+        // 一直钉着这一对键），缺的只是这张映射表里的一个分支。
+        SceneKind::Save => Some(RouteRule::in_table(
+            "BASE",
+            "SAVELOAD",
+            "TEX32",
+            "SAVE",
             TemplateArg::None,
         )),
         // 鉴赏（按钮 4）：**两级间址**，见 `docs/85` §7。
