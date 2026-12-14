@@ -598,6 +598,47 @@ impl PortraitLayer {
         self.showing.get(slot).copied().flatten()
     }
 
+    /// ★ enhancement（回跳对账）：这一槽**保持不变** —— 贴图沿用，alpha 直接满。
+    ///
+    /// # 与 [`Self::loaded`] / [`Self::loaded_with_fade`] 的差别
+    ///
+    /// 那两个是「**刚加载成功**」的回执，淡入时长走 `next_fade_ms`；
+    /// 本函数是「**这一槽本来就对，什么都不用做**」，所以：
+    ///
+    /// 1. 顺手把 `requested` 也钉成同一个号 —— 回跳之后 `requested` 可能还停在
+    ///    **跳之前**那一刻，不钉的话下一帧 `observe_with_fade` 会把它当成
+    ///    「换了号」而重载，正是「回跳时所有立绘闪一下」的来源；
+    /// 2. `fade = 0` ⇒ [`Self::alpha`] 立刻 255。倒流不是登场，不该从 0 淡进来。
+    ///
+    /// 只在**贴图句柄确实还在**时才能调（判据在
+    /// [`crate::adv_driver::PageSnapshot::portrait_restore`] 的 `showing` 入参）。
+    pub fn keep_direct(&mut self, slot: usize, id: u32) {
+        if slot >= SLOT_COUNT {
+            return;
+        }
+        self.requested[slot] = Some(id);
+        self.loaded_with_fade(slot, id, 0.0);
+    }
+
+    /// ★ enhancement（回跳对账）：把这一槽的请求钉成 `target`，并要求**下次加载不淡入**。
+    ///
+    /// `target = None` 就是「清槽」（`Hide`）；`Some(id)` 是「等加载」（`Load`）。
+    /// 只改状态机，**不碰 GPU**：真正的上传仍由调用方在
+    /// `render_portrait` 里做，本函数只是把「请求 / 显示 / 淡入」三件事
+    /// 预先摆成**直显**的样子。
+    pub fn request_direct(&mut self, slot: usize, target: Option<u32>) {
+        if slot >= SLOT_COUNT {
+            return;
+        }
+        self.requested[slot] = target;
+        // 与 `observe_with_fade` 的「请求变了 ⇒ 手上那张不再匹配」同一语义：
+        // 拿到新的之前不该继续显示旧的。
+        self.showing[slot] = None;
+        self.fade_ms[slot] = 0.0;
+        self.fade_total_ms[slot] = 0.0;
+        self.next_fade_ms[slot] = 0.0;
+    }
+
     /// 这一帧所有该画的槽，按 priority 从下到上排好（直接照序 push 即可）。
     ///
     /// 返回 `(slot, id)`。

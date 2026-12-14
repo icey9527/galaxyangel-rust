@@ -866,10 +866,20 @@ impl AdvState {
 ///
 /// # 故意**不**在快照里的东西（如实记录，不假装）
 ///
-/// * **BGM / SE / 语音**：音频通道状态（`ChannelSet`）不属于 `AdvState`，
-///   回跳**不会**换歌。玩家会听到「画面倒流了但音乐没倒流」。
+/// * **立绘的 GPU 贴图句柄**（`rt_gfx::TextureId` / `portrait_tex` / `place_tex`）：
+///   句柄是**这一次进程**的分配结果，跨进程无意义，重放之后也不能再用。
+///   本结构里**结构上**没有任何句柄字段（见 `page_snapshot_has_no_gpu_handle`）。
+///   立绘的**状态**不需要新字段 —— 它已经在 `state.portrait_slots` 里
+///   （见 [`Self::portrait_restore`]）。
+/// * **名条 `PLACE`**：不是独立状态，它由**背景号**派生（`Bg.tbl:[PLACE]`，
+///   键是 `"%03d"` 的 BG 号，`docs/33` L182-195）—— 背景在 `state.scene_chg`
+///   里，名条就跟着回去，不需要单独记（详见 `docs/99`）。
+/// * **SE / 语音**：音频通道状态（`ChannelSet`）不属于 `AdvState`。BGM 已经
+///   用 [`Self::bgm`] 记了编号（`bgm_restore` 判 `Keep/Play/Stop`），但 SE 是
+///   **一次性事件**（放过了就没了，倒流重放它只会放出与画面无关的声音），
+///   语音同理（原版换页就停语音，`acfec0b`）⇒ 这两条**故意不记**。
 /// * `\gCut` 的**档位**在 `effects::Effects`（表现层）里，不在 `AdvState`
-///   也不在驱动里 —— 所以本快照同样不含它（见交付报告里的缺口清单）。
+///   也不在驱动里 —— 由调用方用 [`Self::gcut`] 顺手带进来。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageSnapshot {
     /// 快照时 VM 所在的脚本块（`Vm::current_scene()`）。`None` = 还没有场景。
@@ -927,6 +937,57 @@ impl PageSnapshot {
         self.state.lines.first().map(String::as_str)
     }
 
+    /// ★ enhancement：回跳之后**立绘三槽**该怎么处理 —— 每槽一个结论。
+    ///
+    /// # 判据为什么对着「画面上现在是谁」而不是「上一帧请求了谁」
+    ///
+    /// 立绘的**状态**（每槽的 FACE 号）本来就在快照里 —— 它是
+    /// [`AdvState::portrait_slots`]，随 `state` 整份进快照，所以这个函数
+    /// **不引入任何新字段**。真正要分开判的是**贴图**：
+    ///
+    /// * 「请求」是驱动要谁（`AdvState::portrait_slots`，脚本 `\Face` 写的）；
+    /// * 「显示」是 GPU 上真的画着谁（`portrait::PortraitLayer::showing` + 句柄）。
+    ///
+    /// 加载失败（`FACE` 表里有、容器里没有的那 32 个）时两者会不一致；
+    /// `release_gpu()` 之后句柄没了、`showing` 却还记着。对着「请求」判，
+    /// 这两种情形都会让回跳后**永久不画**（`observe` 判 Idle，永远不去重载）。
+    ///
+    /// 所以 `showing` 由调用方按**真实可画性**给：`showing[slot] = if 贴图句柄在 { 正在画谁 } else { None }`。
+    /// **句柄本身不进快照**（它是本次进程的分配结果），但「要不要重传」
+    /// 必须看它 —— 这就是「状态该记、句柄不该记」的分界线。
+    ///
+    /// # `Keep` 的两条含义（都要，缺一个就闪）
+    ///
+    /// 1. **不重载**：同号就不必重新读容器 + 解码 + 上传（立绘最大 912 KB，
+    ///    三槽同时重传是肉眼可见的白闪）——与 [`Self::bgm_restore`] 的
+    ///    `Keep`（同号不重播）同一个取向；
+    /// 2. **不重来淡入**：`Keep` 的槽 alpha 直接满（见
+    ///    `portrait::PortraitLayer::keep_direct`）。倒流不是登场。
+    ///
+    /// # 为什么不含 `portrait_fade`
+    ///
+    /// 快照里的 [`AdvState::portrait_fade`] 记的是「那一刻 `\Face` 带了淡入标记」。
+    /// 回跳**不用**它：`Load` 一律直显（`docs/33` §5.4 的 100 ms 淡入是
+    /// 「登场」语义，倒流不适用）。
+    pub fn portrait_restore(&self, showing: [Option<u32>; 3]) -> [PortraitRestore; 3] {
+        let mut out = [PortraitRestore::Keep; 3];
+        for (slot, item) in out.iter_mut().enumerate() {
+            // `0` 是「这一槽空着」的合法编码（见 `AdvState::portrait_slots`）。
+            let want = self.state.portrait_slots[slot].filter(|id| *id != 0);
+            let now = showing[slot].filter(|id| *id != 0);
+            *item = match (want, now) {
+                // 同一张已经画着 ⇒ 贴图与 alpha 都不动。
+                (Some(a), Some(b)) if a == b => PortraitRestore::Keep,
+                (Some(a), _) => PortraitRestore::Load(a),
+                // 该是空槽且现在画着人 ⇒ 卸掉（句柄留着复用，不是 `free_texture`）。
+                (None, Some(_)) => PortraitRestore::Hide,
+                // 空槽对空槽：本来就什么都不做。
+                (None, None) => PortraitRestore::Keep,
+            };
+        }
+        out
+    }
+
     /// ★ enhancement：回跳之后 BGM 该怎么处理 —— **纯决策**，真正播放由调用方做。
     ///
     /// 抽成纯函数有两个理由：
@@ -959,6 +1020,22 @@ pub enum BgmRestore {
     Play(u32),
     /// 快照那一刻没在放 ⇒ 停掉现在这首。
     Stop,
+}
+
+/// [`PageSnapshot::portrait_restore`] 的结论（**每槽一个**）。
+///
+/// 与 [`BgmRestore`] 同构：决策是纯的、可无声卡/无 GPU 测试，
+/// 真正的「读容器 → 解码 → 上传」留给调用方（`AdvScene::push_portraits`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortraitRestore {
+    /// 画面上**已经是**快照那一刻的那张（同号且贴图句柄还在）⇒
+    /// 贴图不动、alpha 直接满（**不重载、不重来淡入**）。
+    Keep,
+    /// 快照那一刻这一槽是空的 ⇒ 不再画。**不** `free_texture`：
+    /// 句柄留着，之后再上人时能 `update_texture` 原地覆盖。
+    Hide,
+    /// 快照那一刻这一槽是这张 ⇒ 去解析/上传它，**直显不淡入**。
+    Load(u32),
 }
 
 /// 重放定位时允许的最大 `advance()` 次数。
@@ -7066,6 +7143,128 @@ mod rewind_tests {
         assert_eq!(d.var("flg0001"), 1, "\\Flag 置位必须还原");
         assert_eq!(d.var("flg0002"), 0, "快照之后才置的旗标必须消失");
         assert_eq!(d.var("w0007"), 42, "道具/计数变量必须还原");
+    }
+
+    /// 造一份「立绘三槽是 `slots`」的快照（其余字段用真驱动拍）。
+    fn snapshot_with_slots(pages_ahead: usize, slots: [Option<u32>; 3]) -> PageSnapshot {
+        let mut d = driver();
+        pages(&mut d, pages_ahead.max(1));
+        let mut snap = d.capture_page_snapshot(0, false, 0, 1);
+        snap.state.portrait_slots = slots;
+        snap
+    }
+
+    /// ★ 回跳的立绘对账：**同一张已经画着 ⇒ Keep（不重载）**，其余按需换/卸。
+    ///
+    /// 钉住的决策（与 [`PageSnapshot::bgm_restore`] 的「同号不重播」同构）：
+    ///
+    /// * `showing` 与快照同号 ⇒ `Keep` —— 不重新读容器/解码/上传，
+    ///   否则三槽同时重传就是肉眼可见的白闪；
+    /// * 不同号 ⇒ `Load`；
+    /// * 快照是空槽而画面上有人 ⇒ `Hide`；
+    /// * 空槽对空槽 ⇒ `Keep`（本来就没事可做）。
+    ///
+    /// 变异：把 `(Some(a), Some(b)) if a == b => Keep` 那条删掉（落到
+    /// `(Some(a), _) => Load(a)`）⇒ 本条变红（同号也变成 `Load`）。
+    #[test]
+    fn portrait_restore_keeps_same_face_and_reloads_the_rest() {
+        let snap = snapshot_with_slots(1, [Some(141), None, Some(107)]);
+
+        // 画面上已经是同一张：一点也不该做（尤其不许重载）。
+        assert_eq!(
+            snap.portrait_restore([Some(141), None, Some(107)]),
+            [
+                PortraitRestore::Keep,
+                PortraitRestore::Keep,
+                PortraitRestore::Keep
+            ],
+            "同号必须 Keep（不重载）；空槽对空槽也是 Keep"
+        );
+
+        // 画面停在**跳之前**那一刻：槽0 换了人、槽1 多了一个人、槽2 卸掉了。
+        assert_eq!(
+            snap.portrait_restore([Some(223), Some(22), None]),
+            [
+                PortraitRestore::Load(141),
+                PortraitRestore::Hide,
+                PortraitRestore::Load(107)
+            ],
+            "该换的换、该卸的卸"
+        );
+    }
+
+    /// ★ 句柄不在了就必须重传 —— `Keep` 不许指向一个已经 `free_texture` 掉的句柄。
+    ///
+    /// 「快照里记**状态**」与「判 Keep 要看**句柄**」是两件事：
+    /// 号相同但贴图已经被 `release_gpu` 释放时，`showing` 由调用方按真实可画性
+    /// 给成 `None`，于是这里必须是 `Load`。若按「请求」而不是「可画性」判，
+    /// 这一槽会 `observe` 判 Idle、**永久不画**。
+    ///
+    /// 变异：把签名改成不看 `showing`（只比快照自己） ⇒ 本条变红。
+    #[test]
+    fn portrait_restore_reloads_when_handle_is_gone() {
+        let snap = snapshot_with_slots(1, [Some(141), Some(22), None]);
+        assert_eq!(
+            snap.portrait_restore([None, Some(22), None]),
+            [
+                PortraitRestore::Load(141),
+                PortraitRestore::Keep,
+                PortraitRestore::Keep
+            ],
+            "号相同但句柄没了 ⇒ 必须重传；句柄在的那一槽照旧 Keep"
+        );
+    }
+
+    /// ★ 快照里**结构上**不许出现 GPU 句柄（贴图只是本次进程的分配结果）。
+    ///
+    /// # 为什么要测源码结构
+    ///
+    /// 「字段类型里不许出现句柄」是一条**结构**约束，行为测试抓不到：
+    /// 只要有人给 `PageSnapshot` 加一个 `portrait_tex: [Option<TextureId>; 3]`，
+    /// 单测全绿、编译通过，而存档/跨进程语义已经错了。
+    /// 与 `modes::adv` 里 `rewind_audio_never_replays_voice` 同一个取向。
+    ///
+    /// 变异：给 `PageSnapshot` 加任一 `TextureId` 字段 ⇒ 本条变红。
+    #[test]
+    fn page_snapshot_has_no_gpu_handle() {
+        const SRC: &str = include_str!("adv_driver.rs");
+        // 逐字段看 `PageSnapshot` 的**定义区**（`pub struct PageSnapshot {` → `}`）。
+        // 只查 `pub xxx: T,` 这些**字段声明行**：字段的文档可以（也应该）写清
+        // 「句柄故意不在这里」，那不算持有句柄。
+        let start = SRC
+            .find("pub struct PageSnapshot {")
+            .expect("PageSnapshot 必须还在");
+        let end = SRC[start..]
+            .find("\n}\n")
+            .map(|i| start + i)
+            .expect("PageSnapshot 的定义必须能定位到结尾");
+        let def = &SRC[start..end];
+        let fields: Vec<&str> = def
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("pub ") && l.contains(':'))
+            .collect();
+        // 前提：真的解析到了字段（否则下面的循环是空转，测试等于没写）。
+        assert!(
+            fields.len() >= 10,
+            "应解析到 PageSnapshot 的十几个字段，实际只解析到 {} 个：{fields:?}",
+            fields.len()
+        );
+        for field in &fields {
+            // 逐个「句柄/像素」气味词：`tex` 一条就能抓住 `portrait_tex` /
+            // `place_tex` / `bg_tex`（现有 11 个字段里一个都不含 `tex`）。
+            for needle in ["tex", "gpu", "handle", "surface", "pixels", "rt_gfx"] {
+                assert!(
+                    !field.contains(needle),
+                    "字段 `{field}` 里出现了 `{needle}` —— 快照只记状态，不记句柄/像素"
+                );
+            }
+        }
+        // 立绘三槽的**状态**必须真的在结构里（不是靠「反正 `state` 里有」这种口头承诺）。
+        assert!(
+            fields.iter().any(|f| *f == "pub state: AdvState,"),
+            "立绘三槽（`AdvState::portrait_slots`）必须随整份 `AdvState` 进快照，实际字段 {fields:?}"
+        );
     }
 
     /// ★ 随机种子必须还原 —— 否则回跳之后 `\RandJump` 会走到另一条分支。

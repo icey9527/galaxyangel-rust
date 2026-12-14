@@ -1793,6 +1793,21 @@ struct AdvScene {
     /// 位置是**画面上这一槽的状态**，本来就该跟贴图放在一起，而不是跟解码缓存走。
     /// 所以加载成功时把位置记在这里，绘制时只读它 —— 也让绘制路径不必碰 `&Assets`。
     portrait_pos: [Option<(f32, f32)>; portrait::SLOT_COUNT],
+    /// ★ enhancement（回跳）：待应用的**立绘三槽对账结论**。
+    ///
+    /// # 为什么是「待应用」而不是在 `apply_rewind` 里就地做
+    ///
+    /// [`Self::apply_rewind`] 跑在**输入回调**里，手里没有 `Renderer`；
+    /// 而「换表情」要读容器 + 解码 + 上传。这与回跳确认框、`.rat` 指令
+    /// 完全同一个模式：**状态在输入里定，副作用在绘制前做**。
+    ///
+    /// # 判据不在这里
+    ///
+    /// `Keep / Hide / Load` 由
+    /// [`crate::adv_driver::PageSnapshot::portrait_restore`] 判（纯函数、可无 GPU 测试），
+    /// 这里只存结论并执行 —— 与 BGM 那半边（`bgm_restore` → `restore_audio_after_rewind`）
+    /// 同构，避免「同一表情要不要重载」在两处各写一份。
+    portrait_restore_pending: Option<[adv_driver::PortraitRestore; portrait::SLOT_COUNT]>,
     /// `.rat` 叠加层：`\RatShow` / `\RatClear` / `\RatWait` 的 16 槽表。
     ///
     /// 槽的状态机、tick 推进、按档分组的绘制列表全在 [`rat_layer`] 里，
@@ -2293,6 +2308,7 @@ impl AdvScene {
             portrait_tex: [None; portrait::SLOT_COUNT],
             portrait_layer: portrait::PortraitLayer::new(),
             portrait_pos: [None; portrait::SLOT_COUNT],
+            portrait_restore_pending: None,
             choice: None,
             choice_dirty: false,
             choice_tex: std::collections::HashMap::new(),
@@ -4401,8 +4417,10 @@ impl AdvScene {
     /// 4. **`\gCut` 档位**：名条/叠加层的显隐开关（`adv+0xF14C`）同样不在
     ///    `AdvState` 里，是表现层 `Effects` 的字段 ⇒ 用快照里的原始档位覆盖。
     /// 5. **音频**：BGM 跟着倒流（同号不重播）、语音**不回跳**（只停不放）。
-    /// 6. **历史截断**：保留含被点那一行在内的旧历史，之后的全丢（维护者第二条）。
-    /// 7. **画面重挂**：离开 Backlog、文字层重新起页、缓存键清空（强制重画）。
+    /// 6. **立绘三槽**：按快照对账（判据 [`adv_driver::PageSnapshot::portrait_restore`]）
+    ///    —— 这里只**记下结论**，真正换贴图在下一帧 `push_portraits`。
+    /// 7. **历史截断**：保留含被点那一行在内的旧历史，之后的全丢（维护者第二条）。
+    /// 8. **画面重挂**：离开 Backlog、文字层重新起页、缓存键清空（强制重画）。
     ///
     /// 返回 `true` = 已经跳完。
     fn apply_rewind(&mut self, row_ordinal: u64) -> bool {
@@ -4423,18 +4441,32 @@ impl AdvScene {
             .apply(effects::Command::Cut { mode: snapshot.gcut });
         // ❸ 音频：BGM 倒退、语音停掉（不动 `AdvState`，见 `restore_audio_after_rewind`）。
         self.restore_audio_after_rewind(&snapshot);
-        // ❹ 历史截断：`oldest` 之前的行早就不在环里，所以 keep 要减掉它。
+        // ❹ 立绘三槽：**状态**已经在 `AdvState` 里回来了（`portrait_slots`），
+        //    这里要对账的是**贴图**：该换的换、该卸的卸、同一张不重载。
+        //
+        //    `showing` 按「真实可画性」给（见 `portrait_restore` 的文档）：
+        //    句柄不在了就算这一槽没画人 —— 否则 `Keep` 会指向一张已经
+        //    `free_texture` 掉的句柄，画面**永久空缺**。
+        let showing = [0, 1, 2].map(|slot| {
+            if self.portrait_tex[slot].is_some() {
+                self.portrait_layer.drawable(slot)
+            } else {
+                None
+            }
+        });
+        self.portrait_restore_pending = Some(snapshot.portrait_restore(showing));
+        // ❺ 历史截断：`oldest` 之前的行早就不在环里，所以 keep 要减掉它。
         let oldest = self.backlog.oldest_ordinal();
         let keep = (row_ordinal.saturating_sub(oldest) + 1) as usize;
         let kept = self.backlog.truncate_through(keep);
-        // ❺ 页序接回快照那一刻：之后翻页时新快照的 `page_ordinal` 必须从这里续，
+        // ❻ 页序接回快照那一刻：之后翻页时新快照的 `page_ordinal` 必须从这里续，
         //    否则「跳回去 → 再往下读 → 再回跳」会拿到错位的页号（重放落错页）。
         self.page_ordinal_in_scene = snapshot.page_ordinal.saturating_add(1);
         self.page_scene_seen = snapshot.scene_id.clone();
-        // ❻ 离开 Backlog，回到那一页。
+        // ❼ 离开 Backlog，回到那一页。
         self.in_backlog = false;
         self.rewind.reset();
-        // ❼ 文字层重挂：**不**再推 Backlog（那一页的行已经在历史里了）。
+        // ❽ 文字层重挂：**不**再推 Backlog（那一页的行已经在历史里了）。
         let counts = adv_text::page_line_counts(self.driver.state());
         self.typing.start_page(&counts);
         self.pending_page = false;
@@ -6494,20 +6526,12 @@ impl AdvScene {
         renderer: &mut Renderer,
         shake: (i32, i32),
     ) {
-        // 1) 先把驱动这一帧给的三槽喂进状态机，决定每槽要做什么。
-        //
-        // `0` 的折叠在 `observe` 里做（`AdvState::portrait_slots` 在驱动层
-        // 已经把 `0` 折成 `None`，这里再折一次是无害的幂等操作 ——
-        // 「0 = 空槽」这条语义的**唯一实现**在 `portrait::is_visible_id`）。
-        let state = self.driver.state();
-        let actions = self
-            .portrait_layer
-            .observe_with_fade(state.portrait_slots, state.portrait_fade);
-        for (slot, action) in actions.iter().enumerate() {
+        // 1) 先把驱动这一帧的三槽（或回跳的对账结论）决定成「每槽做什么」。
+        for (slot, action) in self.portrait_actions().iter().enumerate() {
             match *action {
                 // 请求没变：沿用上一帧的贴图
                 portrait::SlotAction::Idle => {}
-                // 变成空槽：`observe` 已把 `showing` 清掉，末尾不会 push。
+                // 变成空槽：状态机里已把 `showing` 清掉，末尾不会 push。
                 // **不打日志**：三槽各自独立，0 是合法编码，
                 // 每句台词刷三行会把真正的告警淹掉。
                 portrait::SlotAction::Hide => {}
@@ -6516,8 +6540,62 @@ impl AdvScene {
                 }
             }
         }
-
         self.emit_portrait_sprites(sprites, shake);
+    }
+
+    /// 这一帧立绘三槽该做什么（**不碰 GPU**，[`Self::push_portraits`] 与测试共用）。
+    ///
+    /// # 两条路
+    ///
+    /// * **回跳之后的第一帧**：走 [`Self::portrait_restore_pending`] 的结论
+    ///   （判据在 [`adv_driver::PageSnapshot::portrait_restore`]）。三槽的
+    ///   「请求 / 显示 / 淡入」都在这里被摆成**直显**的样子：
+    ///   `Keep` 沿用贴图且 alpha 直接满、`Hide` 清槽、`Load` 等下一句
+    ///   `render_portrait` 上传新图。
+    /// * **平时**：把驱动这一帧给的三槽喂进
+    ///   [`portrait::PortraitLayer::observe_with_fade`]（`\Face` 带淡入、
+    ///   `\SceneChg` 直显）。
+    ///
+    /// # 为什么抽成独立函数
+    ///
+    /// `render_portrait` 要 `&mut Renderer`（真窗口才能构造），所以
+    /// [`Self::push_portraits`] 在单测里跑不起来。**判定**部分与**上传**部分
+    /// 拆开之后，「回跳后该换谁 / 该不该重载」就能在没有 GPU 的情形下钉住 ——
+    /// 与 `PageSnapshot::bgm_restore` 拆出来同一个理由。
+    fn portrait_actions(&mut self) -> [portrait::SlotAction; portrait::SLOT_COUNT] {
+        // `0` 的折叠在状态机里做（`AdvState::portrait_slots` 在驱动层
+        // 已经把 `0` 折成 `None`，这里再折一次是无害的幂等操作 ——
+        // 「0 = 空槽」这条语义的**唯一实现**在 `portrait::is_visible_id`）。
+        let state = self.driver.state();
+        let want = state.portrait_slots;
+        let fade_on_change = state.portrait_fade;
+        let Some(restore) = self.portrait_restore_pending.take() else {
+            return self.portrait_layer.observe_with_fade(want, fade_on_change);
+        };
+        let mut actions = [portrait::SlotAction::Idle; portrait::SLOT_COUNT];
+        for (slot, item) in restore.iter().enumerate() {
+            actions[slot] = match *item {
+                adv_driver::PortraitRestore::Keep => {
+                    if let Some(id) = want[slot] {
+                        // 同一张已经画着 ⇒ 贴图不动、alpha 直接满：
+                        // **不重载**（不白闪）+ **不重来淡入**（倒流不是登场）。
+                        self.portrait_layer.keep_direct(slot, id);
+                    }
+                    portrait::SlotAction::Idle
+                }
+                adv_driver::PortraitRestore::Hide => {
+                    self.portrait_layer.request_direct(slot, None);
+                    portrait::SlotAction::Hide
+                }
+                adv_driver::PortraitRestore::Load(face_id) => {
+                    // `request_direct` 同时把 `next_fade_ms` 置 0 ⇒ 随后的
+                    // `loaded()`（在 `render_portrait` 里）是**直显**。
+                    self.portrait_layer.request_direct(slot, Some(face_id));
+                    portrait::SlotAction::Load(face_id)
+                }
+            };
+        }
+        actions
     }
 
     /// 发出立绘三槽绘制指令（不受 `ui_visible` 与 `\gCut` 影响：隐藏 UI 只藏 UI 框，保留立绘）。
@@ -14527,6 +14605,332 @@ mod rewind_tests {
     }
 
     // ───────── 快照的两个缺口（★ Task B：BGM 与 `\gCut`） ─────────
+
+    // ───────── 快照缺口的第三半（★ 立绘三槽） ─────────
+
+    /// 模拟「GPU 层已经把 `ids` 画上去了」。
+    ///
+    /// 真路径是 [`AdvScene::render_portrait`]，它要 `&mut Renderer`
+    /// （`Renderer::new` 需要真窗口）⇒ 单测里造不出来。它成功之后做三件事：
+    /// 占一个贴图句柄、记下屏幕位置、告诉状态机「这一槽现在画的是它」。
+    /// 这里把这三件事照抄，让「回跳后该换 / 该卸 / 该不重载」能在**无 GPU**
+    /// 的情形下被钉住 —— 与 `PageSnapshot::bgm_restore` 拆出来同一个理由。
+    fn pretend_loaded(scene: &mut AdvScene, ids: [Option<u32>; 3]) {
+        pretend_loaded_with_fade(scene, ids, 0.0);
+    }
+
+    /// 同上，但把「正在淡入」也模拟出来（`fade_ms > 0` ⇒ alpha 还没到 255）。
+    fn pretend_loaded_with_fade(scene: &mut AdvScene, ids: [Option<u32>; 3], fade_ms: f32) {
+        for (slot, id) in ids.iter().enumerate() {
+            scene.portrait_tex[slot] = id.map(|_| rt_gfx::TextureId(slot as u32 + 1));
+            scene.portrait_pos[slot] = id.map(|_| (slot as f32 * 160.0, 0.0));
+            match id {
+                Some(id) => {
+                    // 真路径 `render_portrait` 成功之后的样子：请求 = 显示 = 这一张。
+                    scene.portrait_layer.keep_direct(slot, *id);
+                    scene
+                        .portrait_layer
+                        .loaded_with_fade(slot, *id, fade_ms);
+                }
+                None => scene.portrait_layer.request_direct(slot, None),
+            }
+        }
+    }
+
+    /// 这一帧有多少槽要**读容器/解码/上传**（= `SlotAction::Load`）。
+    fn load_count(actions: &[portrait::SlotAction; portrait::SLOT_COUNT]) -> usize {
+        actions
+            .iter()
+            .filter(|a| matches!(a, portrait::SlotAction::Load(_)))
+            .count()
+    }
+
+    /// 某页快照的 `row_ordinal`（回跳的落点）。
+    fn row_of_page(scene: &AdvScene, page_ordinal: u32) -> u64 {
+        scene
+            .backlog
+            .snapshots()
+            .find(|s| s.page_ordinal == page_ordinal)
+            .map(|s| s.row_ordinal)
+            .unwrap_or_else(|| panic!("第 {page_ordinal} 页必须有快照"))
+    }
+
+    /// 四页：第 1 页上人（`141 / - / 107`），第 2、3 页**立绘不变**，第 4 页换槽0 的人。
+    ///
+    /// 「2、3 页不变」是刻意安排的：它给出**唯一**能验证「同一表情不重载」的
+    /// 真实场景 —— 玩家在第 3 页往回到第 2 页时，画面上本来就该是同一个人。
+    const PORTRAIT_SRC: &str = "IDS0001:{\n\
+\\Face(101,141,0,107)\n@1(\nA-ONE\n@@)\n\
+@1(\nA-TWO\n@@)\n\
+@1(\nA-THREE\n@@)\n\
+\\Face(102,223,0,107)\n@1(\nB-FOUR\n@@)\n}/";
+
+    /// 第 1 页**三槽全空**（`\Face(101,0,0,0)`），第 2 页三槽全上人。
+    const EMPTY_PORTRAIT_SRC: &str = "IDS0001:{\n\
+\\Face(101,0,0,0)\n@1(\nNOBODY\n@@)\n\
+\\Face(102,11,22,33)\n@1(\nEVERYBODY\n@@)\n}/";
+
+    /// ★ 回跳到「某角色 A 表情」那一页 ⇒ 立绘恢复成 A 的表情（不是跳之前那一刻的）。
+    ///
+    /// 钉住的决策：回跳的落点是**那一页快照里的 `portrait_slots`**，不是
+    /// 「跳之前画面上是谁」。这条覆盖「该换的换」（槽0：223 → 141）与
+    /// 「同号不动」（槽2：两边都是 107）；「该卸的卸」在
+    /// `rewind_hides_portraits_that_were_hidden_on_that_page` 里。
+    ///
+    /// 变异：把 `PageSnapshot::portrait_restore` 的 `(Some(a), _) => Load(a)`
+    /// 改成 `Keep` ⇒ 本条变红（槽0 返回 `Idle`，旧图 223 继续挂着）。
+    ///
+    /// ⚠ 这条**不**钉「删掉回跳接线」：只删接线时，下一帧的
+    /// `observe_with_fade` 也会因为 `requested(223) != want(141)` 而返回
+    /// `Load(141)` —— 也就是说**数据层本来就能收敛**，缺的是「直显」与
+    /// 「对着真实可画性判」这两条（见
+    /// `rewind_same_face_does_not_reload_the_texture` /
+    /// `rewind_reloads_portrait_whose_texture_handle_was_dropped`）。
+    #[test]
+    fn rewind_restores_the_portrait_of_that_page() {
+        let mut scene = tests::make_scene(PORTRAIT_SRC);
+        assert_eq!(
+            scene.driver.state().portrait_slots,
+            [Some(141), None, Some(107)],
+            "前提：第 1 页的立绘是 `\\Face(101,141,0,107)`"
+        );
+        let page1_row = row_of_page(&scene, 0);
+        // 第 1 页上人，然后一路读到第 4 页（换槽0 的人 = 223）。
+        pretend_loaded(&mut scene, [Some(141), None, Some(107)]);
+        for _ in 0..3 {
+            next_page(&mut scene);
+        }
+        assert_eq!(
+            scene.driver.state().portrait_slots,
+            [Some(223), None, Some(107)],
+            "跳之前那一刻槽0 是 223"
+        );
+        pretend_loaded(&mut scene, [Some(223), None, Some(107)]);
+        assert_eq!(scene.portrait_layer.drawable(0), Some(223));
+
+        assert!(scene.apply_rewind(page1_row), "必须能回跳到第 1 页");
+        assert_eq!(
+            scene.driver.state().portrait_slots,
+            [Some(141), None, Some(107)],
+            "快照里的立绘状态必须整份回来（`AdvState` 一起覆盖）"
+        );
+        let actions = scene.portrait_actions();
+        assert_eq!(
+            actions[0],
+            portrait::SlotAction::Load(141),
+            "槽0 必须换成第 1 页的 141，而不是停在跳之前的 223"
+        );
+        assert_eq!(
+            scene.portrait_layer.drawable(0),
+            None,
+            "拿到 141 之前这一槽必须是空的（旧图不许继续挂着）"
+        );
+        assert_eq!(
+            actions[2],
+            portrait::SlotAction::Idle,
+            "槽2 两边都是 107 ⇒ 不重载"
+        );
+        // 上传是 `render_portrait` 的活（要 `&mut Renderer`）：这里模拟它的成功回执，
+        // 确认「画面上真的变成 A 的表情」。
+        scene.portrait_layer.loaded_with_fade(0, 141, 0.0);
+        assert_eq!(
+            scene.portrait_layer.drawable(0),
+            Some(141),
+            "回跳之后站着的必须是第 1 页那位（141）"
+        );
+        assert_ne!(
+            scene.portrait_layer.drawable(0),
+            Some(223),
+            "绝不能还是跳之前那一刻的人"
+        );
+    }
+
+    /// ★ 回跳到「立绘已隐藏」的那一页 ⇒ 回跳后立绘是隐藏的。
+    ///
+    /// 钉住的决策：快照里这一槽是 `None` ⇒ `Hide`（不画），但**不 `free_texture`**
+    /// —— 句柄是「有没有可复用的贴图」，不是「现在该不该画」（见字段
+    /// `portrait_tex` 的注释）。
+    ///
+    /// 变异：把 `portrait_restore` 的 `(None, Some(_)) => Hide` 改成 `Keep`
+    /// ⇒ 本条变红（三个人继续挂着）。
+    #[test]
+    fn rewind_hides_portraits_that_were_hidden_on_that_page() {
+        let mut scene = tests::make_scene(EMPTY_PORTRAIT_SRC);
+        assert_eq!(
+            scene.driver.state().portrait_slots,
+            [None, None, None],
+            "前提：第 1 页三槽全空"
+        );
+        let page1_row = row_of_page(&scene, 0);
+        next_page(&mut scene);
+        assert_eq!(
+            scene.driver.state().portrait_slots,
+            [Some(11), Some(22), Some(33)]
+        );
+        pretend_loaded(&mut scene, [Some(11), Some(22), Some(33)]);
+
+        assert!(scene.apply_rewind(page1_row), "必须能回跳到第 1 页");
+        let actions = scene.portrait_actions();
+        assert_eq!(
+            actions,
+            [
+                portrait::SlotAction::Hide,
+                portrait::SlotAction::Hide,
+                portrait::SlotAction::Hide
+            ],
+            "第 1 页三槽全空 ⇒ 三槽都该卸掉"
+        );
+        for slot in 0..portrait::SLOT_COUNT {
+            assert_eq!(
+                scene.portrait_layer.drawable(slot),
+                None,
+                "槽 {slot} 回跳后必须是隐藏的"
+            );
+            assert!(
+                scene.portrait_tex[slot].is_some(),
+                "槽 {slot} 只是不画，贴图句柄要留着复用（不是 free_texture）"
+            );
+        }
+    }
+
+    /// ★ 同一表情**不重载**：跨页回跳（立绘没变）时贴图加载次数是 0。
+    ///
+    /// 这是「回跳不许所有立绘闪一下白」的判据。立绘有 100 ms 淡入
+    /// （`portrait::FADE_MS`），三槽同时重传会看到明显的白闪。
+    ///
+    /// 判据对着**画面上已经画着的号**（`showing` + 句柄），不是「上一帧请求了谁」。
+    ///
+    /// 变异（两条都实测过）：
+    /// - 去掉 `portrait_restore` 里的同号分支 ⇒ 本条变红（加载次数 3）；
+    /// - 删掉 `apply_rewind` 里的回跳接线 ⇒ 本条变红（`alpha` 停在 0：
+    ///   下一帧的 `observe_with_fade` 判 Idle，**不会**把淡入收尾）。
+    #[test]
+    fn rewind_same_face_does_not_reload_the_texture() {
+        let mut scene = tests::make_scene(PORTRAIT_SRC);
+        // 故意让它在**淡入中**（alpha 还没到 255）：这样「回跳不许重来淡入」
+        // 才有可断言的内容。
+        pretend_loaded_with_fade(
+            &mut scene,
+            [Some(141), None, Some(107)],
+            portrait::FADE_MS,
+        );
+        // 走到第 3 页：中间没有 `\Face` ⇒ 立绘一直是 `141 / - / 107`。
+        next_page(&mut scene);
+        let page2_row = row_of_page(&scene, 1);
+        next_page(&mut scene);
+        assert_eq!(
+            scene.driver.state().portrait_slots,
+            [Some(141), None, Some(107)],
+            "前提：第 3 页的立绘与第 2 页相同"
+        );
+        assert_eq!(scene.portrait_layer.drawable(0), Some(141));
+        assert_eq!(
+            scene.portrait_layer.alpha(0),
+            0,
+            "前提：跳之前这一槽正在淡入"
+        );
+
+        assert!(scene.apply_rewind(page2_row), "必须能回跳到第 2 页");
+        let actions = scene.portrait_actions();
+        assert_eq!(
+            load_count(&actions),
+            0,
+            "同一表情必须一次都不重载，实际 {actions:?}"
+        );
+        assert_eq!(
+            scene.portrait_layer.drawable(0),
+            Some(141),
+            "不重载 ⇒ 那一张必须还在屏幕上（不许被清成空槽）"
+        );
+        assert_eq!(
+            scene.portrait_layer.alpha(0),
+            u8::MAX,
+            "不重载 ⇒ 也不许重来淡入（倒流不是登场），alpha 必须直接 255"
+        );
+    }
+
+    /// ★ 句柄掉了 ⇒ 回跳必须**重传**（否则这一槽永久空缺）。
+    ///
+    /// # 这条在钉什么
+    ///
+    /// 「快照记状态」与「判要不要重载」是两件事：号相同但贴图已经被
+    /// `release_gpu()` 释放时，若按「上一帧请求了谁」判，`observe` 会判 `Idle`
+    /// —— 这一槽**再也不会被画**（`emit_portrait_sprites` 见 `portrait_tex` 是
+    /// `None` 就 `continue`）。
+    ///
+    /// 所以 [`AdvScene::apply_rewind`] 把 `showing` 按**真实可画性**算
+    /// （`drawable ∩ 句柄还在`），句柄不在就当这一槽没画人 ⇒ `Load`。
+    ///
+    /// 变异：删掉 `apply_rewind` 里的回跳接线 ⇒ 本条变红（`Idle`，这一槽永远不画）。
+    #[test]
+    fn rewind_reloads_portrait_whose_texture_handle_was_dropped() {
+        let mut scene = tests::make_scene(PORTRAIT_SRC);
+        pretend_loaded(&mut scene, [Some(141), None, Some(107)]);
+        next_page(&mut scene);
+        let page2_row = row_of_page(&scene, 1);
+        next_page(&mut scene);
+        // `release_gpu()` 之后的样子：句柄被 free，状态机却还记着「这一槽画着 141」。
+        // 这种脱节在原代码里是真实存在的（`release_gpu` 只 free 句柄，不重置状态机）。
+        scene.portrait_tex[0] = None;
+        assert_eq!(
+            scene.portrait_layer.drawable(0),
+            Some(141),
+            "前提：状态机仍认为这一槽画着 141"
+        );
+
+        assert!(scene.apply_rewind(page2_row), "必须能回跳到第 2 页");
+        let actions = scene.portrait_actions();
+        assert_eq!(
+            actions[0],
+            portrait::SlotAction::Load(141),
+            "句柄没了就必须重传，不许判「没变」把这一槽永远留空"
+        );
+    }
+
+    /// ★ 不同表情必须换：换表情要 +1 次加载，且画面变成新的那位。
+    ///
+    /// 与上一条互为正反面：**只换该换的那一槽**（槽0），槽2 同号不能陪跑。
+    ///
+    /// 变异：把 `Load` 分支改成 `request_direct(slot, None)`（只清不清求新图）
+    /// ⇒ 本条变红（画面一直是空的）。
+    #[test]
+    fn rewind_different_face_reloads_exactly_once() {
+        let mut scene = tests::make_scene(PORTRAIT_SRC);
+        pretend_loaded(&mut scene, [Some(141), None, Some(107)]);
+        next_page(&mut scene);
+        let page2_row = row_of_page(&scene, 1);
+        for _ in 0..2 {
+            next_page(&mut scene);
+        }
+        // 第 4 页：`\Face(102,223,0,107)` ⇒ 槽0 换成 223，槽2 仍是 107。
+        pretend_loaded(&mut scene, [Some(223), None, Some(107)]);
+        assert_eq!(scene.portrait_layer.drawable(0), Some(223));
+
+        assert!(scene.apply_rewind(page2_row), "必须能回跳到第 2 页");
+        let actions = scene.portrait_actions();
+        assert_eq!(
+            load_count(&actions),
+            1,
+            "只有槽0 换了人 ⇒ 只许重载一次，实际 {actions:?}"
+        );
+        assert_eq!(
+            actions[0],
+            portrait::SlotAction::Load(141),
+            "要换回第 2 页的 141"
+        );
+        // 模拟 `render_portrait` 的成功回执（真上传要 `&mut Renderer`）。
+        scene.portrait_layer.loaded_with_fade(0, 141, 0.0);
+        assert_eq!(
+            scene.portrait_layer.drawable(0),
+            Some(141),
+            "画面必须变成 141"
+        );
+        assert_eq!(
+            scene.portrait_layer.alpha(0),
+            u8::MAX,
+            "换表情是**直显**（倒流不是登场）：alpha 直接 255，不许从 0 淡进来"
+        );
+    }
 
     /// ★ `\gCut` 档位必须跟着回跳一起还原（enhancement）。
     ///
