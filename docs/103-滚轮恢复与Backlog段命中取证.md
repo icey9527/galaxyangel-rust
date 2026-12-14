@@ -337,7 +337,12 @@ location: 提交那一轮的 handle_backlog_rewind 里 `InputEvent::Confirm => {
 > 「要和**主界面那个按钮选择状态是一样的**，更类似于**选项**」
 > 「如果那个区域能**变红**更好，**可能需要画图**？」
 
-### 10.1 路线：**九宫格贴图**（不是纯色块，也不是单行微缩）
+### 10.1 路线：**`pasel.t32` 贴图**（第三、四轮的历史路线 —— **第五轮已整条停用**，见 §10.6）
+
+> ⚠ **已废弃**：这张图左端是「禁止」图标、右端是斜切尖角，九宫格怎么切都
+> 不像圆角条。第五轮改成**程序化圆角矩形**（`SpriteDraw::solid`），
+> 只保留它的**颜色**。本节与 §10.5 是当时的取证记录，映射函数
+> `row_bar_surface` / 常量 `BAR_LEFT_CAP` 等**已删除**。
 
 `pasel.t32`（`gadat032.pak`，375×25）就是选项选中行那条红底 —— 与
 `choice` 模块的 `SEL_BAR2` **同一张资源**（复用
@@ -352,40 +357,46 @@ location: 提交那一轮的 handle_backlog_rewind 里 `InputEvent::Confirm => {
 | `x≈120..245` | 一道横向高光/渐变鼓包（R 从 152 爬到 254） | **绝不可**拉进中段 |
 | `x≈350..375` | 亮度回升 + 10 px 斜切收尾 | **右帽** |
 | `y=0` / `y=24` | alpha **255** 的不透明描边 | 上/下各 1 px，原样取 |
-| `y=1..23` | alpha 217 | 中间取 `y=12` 那一行平铺 |
+| `y=1..23` | alpha 217，而且**纵向是渐变**（R 152→254→152，绕 `y=12` 对称） | 第四轮起**近 1:1 逐行采样**（见 §10.5），不再「中间取一行平铺」 |
 
-映射（`backlog::nine_slice_bar`，逐像素拷贝、零插值）：
+映射（`backlog::row_bar_surface`，逐像素拷贝、零插值）：
 
 ```text
 列：x < 24         → 源 x
     x + 25 >= w    → 350 + (x - (w-25))     （右帽右侧对齐，斜切保留）
     其余           → 250 + ((x-24) % 100)   （100 px 周期平铺）
-行：y == 0 → 源 y=0 ；y == h-1 → 源 y=24 ；其余 → 源 y=12
+行：y == 0 → 源 y=0 ；y == h-1 → 源 y=24 ；其余 → 源 round(y*24/(h-1))
+    （h=24 ⇒ 逐行 1:1，只舍掉与上下同色的源第 12 行；见 §10.5）
 ```
 
 - 宽度不足时**截取不压缩**：`w <= 24` 取左帽前 `w` 列；`24 < w < 49` 右帽左移相接。
-- **没有**用「单行按 24/25 纵向微缩」那条许可：纵向三段本来就能拼任意高度
-  （中间行是纯色），微缩只会白丢一行描边。
+- **纵向不是九宫格**：第三轮曾用「中间取 `y=12` 平铺」，那正是第四轮被维护者
+  否掉的「竖杆」来源（见 §10.5）。
 
-### 10.2 几何：段文字矩形 + 内边距（与 `row_spans` 同源，不另算一套）
+### 10.2 几何：**每一行各一条、全部等宽**（第四轮改；第三轮是整段一条）
 
-`backlog::segment_bar_rect(rows, spans, DialogueLayout::BACKLOG)`：
+`backlog::segment_bar_rects(rows, spans, DialogueLayout::BACKLOG)` →
+`Vec<BarRect>`（`bar_rect_for_row` 给出单行矩形）：
 
 | 量 | 来源 |
 |---|---|
 | `rows` | [`AdvScene::backlog_highlight_rows`]（悬停 = 整段；否则 = 键盘那一行） |
-| 横向 | 该段**有字行** `spans[row] = (x1, x2)` 的并集（`adv_text::row_spans`，与绘制同一套 `advance` 累加） |
-| 纵向 | 首/末**有字**行的行盒 `y0 + 24k`，行高取自 `DialogueLayout::BACKLOG` |
-| 内边距 | 左右 **4 px**、上下 **2 px** —— **审美选择**，非逆向常数（见常量注释） |
-| 夹取 | 夹进 `BS_WIN`（`x 61..584`、`y 7..461`），夹完退化则不画 |
+| 行数 | **每行一条**：`rows` 里有字的行逐条产出，页尾空槽 / 纯转义行（`x1 == x2`）不画 |
+| `x` | **固定 88** = 文字列起点 92 − 4（左帽柔边不压字），与文字宽度无关 |
+| `w` | **固定 472** = 560 − 88（[`backlog::BAR_W`]，**唯一常量定义点**） |
+| `y` | 该行行盒上缘 `y0 + 24k`（`DialogueLayout::BACKLOG`） |
+| `h` | **行槽高 24**（不是段高；端帽回到原生比例） |
+| 夹取 | 夹进 `BS_WIN`（`x 61..584`、`y 7..461`）；17 行 × 24 恒在窗内 |
 
-页尾空槽（`spans` 退化成 `x1 == x2`）**不参与并集**，否则红底会往下多撑 24 px。
-三者皆 `None`（无悬停、无键盘选中）⇒ 红底与字色**都不出现**。
+三者皆空（无悬停、无键盘选中）⇒ 红底与字色**都不出现**。
 
-> 已知边界：大字（40 px）行按 46 **字节**折行，最长可顶到 `BS_WIN` 右边 584，
-> 此时红底右缘会与 C 组 `↑/↓` 按钮（`x=566..`）在 `y=342/370` 两行重叠。
-> 20 px 正文行的实际宽度上界约 552 < 566，**常规字号不重叠**。
-> 不复刻原版（原版没有这个高亮），也不再猜一个「按钮左缘」常量。
+> **红底右缘与 C 组按钮的关系（数字）**：C 组 `↰/↓/↑` 实测 `x=566`、23 宽
+> （`x ∈ 566..589`，y 分别 412 / 370 / 342）。红底右缘取 **560 = 566 − 6**，
+> 与三个按钮矩形**都不相交**（`bar_column_clears_the_c_group_buttons_and_stays_inside_bs_win`
+> 逐行验过）。560 是**避让值**，不是文字列右界；文字列的真右界仍是
+> `BS_WIN_RIGHT` = 584（`pabwin.t32` 窗口内沿），`backlog_spans` 也照旧夹到 584。
+> ⇒ 仅当 40 px 大字行按 46 字节折到上限时，墨迹可能越过红底右缘最多 24 px
+> （584 − 560），这是既有边界，常规 20 px 正文行（上界约 552）不会发生。
 
 ### 10.3 层序：push 顺序即层序（在文字之下）
 
@@ -393,31 +404,151 @@ location: 提交那一轮的 handle_backlog_rewind 里 `InputEvent::Confirm => {
 
 ```text
 背景 → if ui_visible { BS_WIN 窗底 + C 组按钮 + ... }   （已有）
-     → push_backlog_highlight_bar(..)                    （★ 本函数：红底）
+     → push_backlog_highlight_bars(..)                  （★ 本函数：每行一条红底）
      → match text_layer_action() { … 文字画布 … }         （已有）
      → push_above_text_layers(..)  （遮罩 / 菜单 / 回跳框）
 ```
 
 `rt-gfx` 逐条画、后画的覆盖先画的，所以「在文字层 match 之前 push」==
-「画在字下面」。与选项框同构：`SEL_BAR2` 贴图在下、文字画布在上。
+「画在字下面」。与选项框同构：选项框是 `SEL_BAR2` 贴图在下、文字画布在上；
+Backlog 红底（第五轮起是 `SpriteDraw::solid` 圆角矩形，见 §10.6）同样在下。
 
 ### 10.4 测试
 
 | 测试 | 钉住 |
 |---|---|
-| `segment_bar_rect_pads_the_segment_text_box_by_four_and_two` | 内边距 = 4/4/2/2（**字面量**断言，不引用常量） |
-| `segment_bar_rect_does_not_take_the_blank_page_tail_slot` | 页尾空槽不撑高 |
-| `segment_bar_rect_is_none_when_the_segment_has_no_text` | 空槽段不画 / 空区间不画 / 越界行无字 |
-| `nine_slice_bar_tiles_the_flat_region_and_never_stretches_the_highlight` | 中段逐列来自 `[250,350)`、整条不出现高光鼓包像素、上/下描边取 `y=0/24` |
-| `nine_slice_bar_truncates_a_narrow_segment_instead_of_squeezing_it` | 窄段截取不压缩 |
-| `nine_slice_bar_rejects_a_source_that_is_not_the_measured_one` | 源图尺寸不对不硬拼 |
-| `backlog_bar_rect_covers_the_hovered_segment_with_padding` | 段矩形 = `row_spans` 并集 + 4/2（与生产代码同源） |
-| `backlog_draws_no_red_bar_without_hover_or_selection` | 无选中 ⇒ 一条红底都没有；单行高 = 24+4 |
+| `segment_bar_rects_are_one_per_text_row_and_all_the_same_width` | **每行一条** + `w` 全等 472 + `h` = 24（字面量断言，不引用常量） |
+| `segment_bar_rects_do_not_paint_the_blank_page_tail_slot` | 页尾空槽不画 |
+| `segment_bar_rects_are_empty_when_the_segment_has_no_text` | 空槽段不画 / 空区间不画 / 越界行无字 |
+| `bar_column_clears_the_c_group_buttons_and_stays_inside_bs_win` | 17 行红底全在 `BS_WIN` 内、右缘 560 **不与 C 组按钮相交** |
+| `red_bar_sprites_are_all_solid_and_never_sample_the_pasel_texture` | ★ **不再引用 `pasel.t32`**：精灵全是 `solid`、`texture == TextureId(u32::MAX)`、颜色 `(152,43,23,217)` |
+| `bar_sprites_round_all_four_corners` | ★ 四角是圆的：`(x+1,y)` / `(x+1,y+h-1)` **无**像素，`(x+6,y)` **有**；右端同理 |
+| `bar_sprites_fill_the_middle_row_edge_to_edge` | ★ 中间是实心：`y=12` 整行 472 列一个不差；上下对称 |
+| `bar_sprites_use_one_big_quad_plus_two_radius_bands` | ★ 形状 = 中间 1 块 + 上下各 6 行 = **13 次 solid**；条带不重叠、不越界 |
+| `bar_runs_clamp_the_radius_on_tiny_bars` | 零尺寸不画；矮/窄条把半径夹到 `h/2`、`w/2` 后不越界、不出负宽 |
+| `backlog_hovered_segment_gets_one_equal_width_bar_per_row` | 悬停整段 ⇒ 条数 = 有字行数、等宽 472、`y` 跟着行盒 |
+| `backlog_draws_no_red_bar_without_hover_or_selection` | 无选中 ⇒ 一条都没有（几何与精灵**双通道**为空）；单条高 24、13 个 solid |
 | `backlog_red_bar_sprite_is_pushed_below_the_text_layer` | **sprite 顺序**：UI 之后、文字层之前，且 push 点唯一 |
+| `backlog_red_bar_render_path_uses_no_texture_at_all` | ★ 渲染路径里 `bar_src` / `bar_tex` / `ensure_bar_source` 已彻底消失 |
 
-变异（逐条变红，实测输出见交付报告）：`BAR_PAD_X` 4→2 / 九宫格中段起点
-`250`→`24` / 悬停音改成「一动就响」/ `backlog_highlight_rows()` 落空时兜底
-`0..1` / 把红底 push 挪到 `match` 之后。
+变异（逐条变红，实测输出见交付报告）：纵向中间行恒取 `y=12`（竖杆）/ 宽度按
+文字拟合 / 高度 24→28 / `BAR_RIGHT` 560→584（压按钮）/ `backlog_highlight_rows()`
+落空时兜底 `0..1` / 圆角内缩恒 0（直角）/ 半径 6→8（solid 次数 13→17）/
+悬停音改成「一动就响」/ 把红底 push 挪到 `match` 之后。
+
+### 10.5 2026-12-14（第四轮）：维护者说「**太丑了**」—— 红底改**每行一条、等宽、原生圆角**
+
+维护者拿真机截图：
+
+> 「**太丑了**，还有这个**框框为什么要限定大小**啊，**全都用同一种大小**，
+> 然后**圆角**不就行了」
+
+截图里红底是**一整条跨 3 行**的长条（名字行 + 2 行正文），三个症状：
+
+1. 宽度**按该段文字宽度拟合**（宽窄随文字变）；
+2. 端帽（`pasel.t32` 的圆角 + 竖向高光，按 **25 px 高**设计）被**纵向平铺 3 行**
+   ⇒ 两端各拉出一根竖直「杆」，看着像拖拽手柄；
+3. 有一行文字右边超出红底（分段宽度与文字宽度没对齐）。
+
+修法（本轮）：
+
+| 项 | 第三轮 | 第四轮 |
+|---|---|---|
+| 条数 | 整段 1 条 | **每行 1 条**（`segment_bar_rects`） |
+| 宽度 | 段内文字并集 ± 4 | **固定 472**（`BAR_X` 88 → `BAR_RIGHT` 560） |
+| 高度 | 段高 + 2+2 | **行槽高 24** |
+| 纵向采样 | 首/末行取 `0`/`24`，**中间恒取 `12`**（竖杆） | **近 1:1**：`round(y*24/(h-1))`；`h=24` ⇒ 舍掉源第 12 行 |
+| 右缘 | `BS_WIN_RIGHT` 584（压 C 组按钮） | **560**（避让按钮 566，留 6 px） |
+| 端帽 | 纵向平铺 | **只在原生比例下使用**（横向仍是左帽 24 + 平铺 + 右帽 25，不拉伸） |
+
+- 端帽纵向采样用的是**哪些行**：`h=24` 时 `y=0..11 → 源 0..11`、
+  `y=12..22 → 源 13..23`、`y=23 → 源 24`；**被舍掉的是源第 12 行**。
+  依据是实测：源第 11/12/13 行同色（`152,43,23`，纵向渐变平台），
+  舍掉它视觉无损，且舍完后最长「整行相同游程」= 2（未舍是 3），
+  满足「不存在连续 3 行完全相同」这条判据。
+- 相邻两行圆角之间**没有**出现难看锯齿，所以**没有**做「每行内缩 1 px」：
+  离线用真实 `pasel.t32` 像素按本映射叠了 4 行（`_tmp/fix-redbar-shape/preview_real.png`），
+  行与行之间是端帽自带的 1 px 亮描边相接，左帽圆角处只有 1 px 的透明缺口，
+  视觉上就是「一条一条的圆角条」，不需要再改几何。
+- 颜色/文字高亮不变：`choice::SELECTED_COLOR_INDEX` 的字色 + `pasel.t32` 的底。
+
+### 10.6 2026-12-14（第五轮）：**`pasel.t32` 根本不能用** —— 改程序化圆角矩形
+
+第四轮把这张图的真实像素按生产映射离线叠出来看（`_tmp/fix-redbar-shape/preview_real.png`）：
+
+* **左端是一个「禁止」图标**（圆圈 + 斜杠）；
+* **右端是斜切尖角**（不是圆角）；
+* 中间是纯色 `152,43,23`。
+
+⇒ 无论怎么切片都不像圆角条。维护者原话：「**圆角不就行了**」。所以本轮
+**彻底不用 `pasel.t32` 的形状**，只保留它的**颜色**。
+
+#### 形状：程序化圆角矩形（`SpriteDraw::solid`）
+
+`backlog::bar_runs(rect)` 把一条 `472×24` 的红底拆成实心色带：
+
+```text
+y ∈ [r, h-r)   → 1 次 solid，整宽 472              （h-2r = 12 行）
+y ∈ [0, r)     → 每行 1 次，宽 472 - 2*inset(y)
+y ∈ [h-r, h)   → 同上，按镜像 y' = h-1-y 取内缩
+```
+
+**绘制次数：`1 + 2*r` = 13 次/条**（半径 6）；一页 4 条 = **52 次/帧**
+（逐行画满 24 行要 96 次，所以采用「中间一整块 + 两端逐行」这个推荐形状）。
+
+#### 圆角半径与内缩算法
+
+* `BAR_RADIUS = 6`：**审美选择，不是逆向常数**（原版没有 Backlog 高亮）。
+  依据：行槽高 24 ⇒ 半径 = 高的 1/4 时四角合拢成一枚胶囊；6 px 在 640×480
+  的 1:1 舞台上就是 6 个物理像素。
+* 内缩 `inset(dy) = ceil(r - sqrt(r² - (r - dy)²))`，`dy` = 该端第几行（0 起）。
+  **整数内缩、不引入浮点抗锯齿**：`ceil` 保证弧线只往里收，不会有某行
+  比圆弧还宽把四角顶出去。半径 6 时的内缩序列：`6, 3, 2, 1, 1, 1`
+  （两端镜像）。
+* 半径先夹到 `min(h/2, w/2)`：矮条/窄条不会算出负宽（`bar_runs_clamp_the_radius_on_tiny_bars`）。
+
+#### 颜色来源
+
+`BAR_FILL_RGBA = [152, 43, 23, 217]` —— **取自 `pasel.t32` 纯色区实测值**
+（源 `x ∈ [250,350)`、`y = 12` 一带的众数，±1~2 抖动），不是拍脑袋挑的红。
+既然不再读资源，这 4 个字节就是一行常量 + 注释出处；若要跟着资源变，
+得先把「源图纯色区均值」变成构建期产物，本轮不做。
+
+#### 文字对比度（`choice::SELECTED_COLOR_INDEX` = 索引 4 = `(255,255,0)`）
+
+WCAG 相对亮度：黄字 `L = 0.9278`，红底 `L = 0.0847`（`152,43,23`）
+⇒ **对比度 ≈ 7.26 : 1**。
+
+红底 alpha 是 217，实际压上的是合成色，按背景两头估算：
+
+| 底下垫的 | 合成后底色 | 对比度 |
+|---|---|---|
+| 黑（Backlog 窗底最深的情况） | `(129,37,20)` | **8.86 : 1** |
+| 中灰 | `(148,56,39)` | **6.85 : 1** |
+| 白（最亮极限） | `(167,75,58)` | **5.28 : 1** |
+
+⇒ **够用**：最亮极限也有 5.28:1，高于 WCAG AA 正文 4.5:1，离 3:1 的
+「大字/图形」下限更远。**本轮不改颜色**；若将来要和原版选项行完全一致，
+可以再核一次原版 `\c(4)` 在真实 `pasel.t32` 上的观感，但没有可证据支持
+「必须换成别的颜色」。
+
+#### 测试（新增/改写）
+
+| 测试 | 钉住 |
+|---|---|
+| `red_bar_sprites_are_all_solid_and_never_sample_the_pasel_texture` | ★ 源码里不再有 `SEL_BAR2_RESOURCE` / `row_bar_surface`；精灵全是 `solid`、`texture == TextureId(u32::MAX)`；颜色 = `(152,43,23,217)` 字面量 |
+| `bar_sprites_round_all_four_corners` | ★ 四角切断/圆角起点（左右 × 上下） |
+| `bar_sprites_fill_the_middle_row_edge_to_edge` | ★ `y=12` 整行实心 + 上下对称 |
+| `bar_sprites_use_one_big_quad_plus_two_radius_bands` | ★ 13 次 solid、条带不重叠、不越界 |
+| `bar_runs_clamp_the_radius_on_tiny_bars` | 退化尺寸不越界、不出负宽 |
+| `backlog_red_bar_render_path_uses_no_texture_at_all` | ★ 渲染路径不再持有任何源图/贴图状态 |
+
+改动落点：`backlog::{BAR_RADIUS, BAR_FILL_RGBA, BarRun, bar_runs, bar_sprites}`，
+`AdvScene::{backlog_bar_sprites, push_backlog_highlight_bars}`；
+**删掉** `row_bar_surface` / `BAR_LEFT_CAP` / `BAR_FLAT` / `BAR_RIGHT_CAP` /
+`BAR_TOP_ROW` / `BAR_BOTTOM_ROW` / `BAR_NATIVE_H` 与 `bar_src` / `bar_src_tried` /
+`bar_tex` / `ensure_bar_source`。
+选项框（`choice`）里 `SEL_BAR2` 仍照原版用这张贴图（`0x42803B`），**未动**。
 
 ---
 

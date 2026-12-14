@@ -1738,23 +1738,6 @@ struct AdvScene {
     /// 选项框会反复开关，每开一次就 `upload` 会把 GPU 纹理耗光
     /// （`rt-gfx` 没有回收 API），所以按名字缓存、一生只 upload 一次。
     choice_tex: std::collections::HashMap<&'static str, rt_gfx::TextureId>,
-    /// Backlog 段高亮**红底**的源图（`pasel.t32`，375×25）解码结果。
-    ///
-    /// 与 [`Self::choice_tex`] 是同一张图（选项选中行的高亮条），但那边存的是
-    /// **整张上传后的贴图句柄**，而红底要按段的宽高现拼九宫格 —— 拼图需要
-    /// 源像素，所以这里另存一份解码结果（375×25 RGBA = 37 KB，一生一次）。
-    bar_src: Option<fmt_image::Surface>,
-    /// 是否已经尝试过解码 [`Self::bar_src`]。
-    ///
-    /// 缺资源时**不要每帧重试**（`read_path` + 解码 + 打印日志会变成热路径），
-    /// 试过一次就记住结论：`true` + `bar_src == None` = 这张图在容器里没有。
-    bar_src_tried: bool,
-    /// 拼好的红底贴图缓存：`(宽, 高, 句柄)`。
-    ///
-    /// 段换了（宽高变了）就 `free_texture` + 重新 `upload`；同尺寸只
-    /// `update_texture` 原地覆盖 —— 与 [`Self::text_tex`] 同一条理由：
-    /// 每帧新建贴图会把 GPU 纹理耗光（`rt-gfx` 没有回收 API 之外的路）。
-    bar_tex: Option<(u32, u32, rt_gfx::TextureId)>,
     /// Backlog 悬停音**决定要响**的次数（`docs/97` 口径：进入才响）。
     ///
     /// 为什么记一个数：听感不可断言，而 `SysSfx` 在单测里常常是 `None`。
@@ -2313,9 +2296,6 @@ impl AdvScene {
             choice: None,
             choice_dirty: false,
             choice_tex: std::collections::HashMap::new(),
-            bar_src: None,
-            bar_src_tried: false,
-            bar_tex: None,
             backlog_hover_sounds: 0,
             button_tex: std::collections::HashMap::new(),
             rat_layer,
@@ -4135,7 +4115,7 @@ impl AdvScene {
         (canvas_row < dl.line_cap).then_some(canvas_row..canvas_row.saturating_add(1))
     }
 
-    /// 这一帧该垫的**段整块高亮底**（红条）矩形；`None` = 一个像素都不画。
+    /// 这一帧该垫的**每行一条**红底；空 = 一个像素都不画。
     ///
     /// # 与 [`Self::backlog_highlight_rows`] 的关系
     ///
@@ -4144,24 +4124,35 @@ impl AdvScene {
     /// | 消费者 | 用它的方式 |
     /// |---|---|
     /// | [`Self::backlog_text_canvas`] | 把这几行的**字**染成选项选中色（`\c(4)`） |
-    /// | 本函数 | 把这几行的**并集**撑成一块红底，垫在字下面 |
+    /// | 本函数 | 给这几行**每行各一条**红底，垫在字下面 |
     ///
     /// 选项框的选中态就是这两条通道一起走（`pasel.t32` 红条 + `\c(4)` 文字），
-    /// 维护者要的「和主界面那个按钮选择状态一样、更类似于选项」正是它。
+    /// 维护者要的「和主界面那个按钮选择状态一样、更类似于选项」正是它
+    /// （Backlog 这条红底现在**不切那张贴图**，改程序化圆角矩形，见
+    /// [`backlog::bar_runs`]）。
     ///
-    /// # 为什么用 `spans` 而不是整行宽条
+    /// # ★ 为什么是「每行一条、等宽」，而不是「整段一条」
     ///
-    /// 段里每一行的字数不同（名字行常常只有两三个字），整行宽条会让
-    /// 短名字那一页顶出一条 492 px 的红带，明显不是「选中了这一句」。
-    /// 所以横向取该段所有有字行的**并集**（同 [`Self::backlog_spans`]，
-    /// 与绘制同源），纵向取首/末有字行的行盒。
-    fn backlog_bar_rect(&self) -> Option<backlog::BarRect> {
+    /// 维护者拿真机截图反馈：
+    ///
+    /// > 「**太丑了**，还有这个**框框为什么要限定大小**啊，**全都用同一种大小**，
+    /// > 然后**圆角**不就行了」
+    ///
+    /// 旧实现是一整条跨 3 行的长条：宽窄随文字变，两端按 25 px 高设计的
+    /// 圆角被纵向平铺 3 次 ⇒ 左端拉出一根竖杆。现在改由
+    /// [`backlog::segment_bar_rects`] 给出**每行一条**，宽度全部取
+    /// [`backlog::BAR_W`]（固定常量，不按文字拟合），高度取行槽高 24。
+    ///
+    /// 返回 `Vec` 而不是 `Option`：一段可能有多行，每行一条。
+    fn backlog_bar_rects(&self) -> Vec<backlog::BarRect> {
         if !self.in_backlog {
-            return None;
+            return Vec::new();
         }
-        let rows = self.backlog_highlight_rows()?;
+        let Some(rows) = self.backlog_highlight_rows() else {
+            return Vec::new();
+        };
         let spans = self.backlog_spans();
-        backlog::segment_bar_rect(rows, &spans, adv_driver::DialogueLayout::BACKLOG)
+        backlog::segment_bar_rects(rows, &spans, adv_driver::DialogueLayout::BACKLOG)
     }
 
     /// 记下本帧的悬停段，并在**进入另一段**时响一次悬停音。
@@ -5751,7 +5742,8 @@ impl AdvScene {
         )
     }
 
-    /// 把「当前高亮段」的红底（`pasel.t32` 九宫格）push 进精灵列表。
+    /// 把当前高亮行的红底（**程序化圆角矩形**，每行一条、等宽等高）
+    /// push 进精灵列表。
     ///
     /// # 层序：必须在**文字层之下**、Backlog 背景之上
     ///
@@ -5760,86 +5752,49 @@ impl AdvScene {
     ///
     /// ```text
     /// 背景 → BS_WIN 窗底 + C 组按钮（`if self.ui_visible` 块里已 push）
-    ///      → ★ 本函数：段高亮红底
+    ///      → ★ 本函数：每行一条红底（圆角矩形，solid）
     ///      → 文字层画布（同一段文字，压在红底上）
     ///      → 遮罩 / 菜单 / 回跳弹窗（`push_above_text_layers`）
     /// ```
     ///
-    /// 这也正是选项框的做法：`SEL_BAR2`（`pasel.t32`）贴图在下、
-    /// 文字画布在上（[`Self::push_choice`] 与 [`Self::draw_choice_text`]）。
+    /// # 形状与绘制次数
     ///
-    /// # 源图与缓存
+    /// 一条红底 = **中间一整块 `472×12`** + 上下各 `BAR_RADIUS`(6) 行逐行内缩
+    /// ⇒ **13 次 `SpriteDraw::solid`**；一页 4 条 = 52 次/帧。
+    /// （逐行画满 24 行是 96 次，所以取「中间一整块」这个推荐形状。）
+    /// 形状见 [`backlog::bar_runs`]，颜色 [`backlog::BAR_FILL_RGBA`] 取自
+    /// `pasel.t32` 纯色区的实测值 `(152, 43, 23, 217)`。
     ///
-    /// 源图用的是选项高亮条那张（[`choice::SEL_BAR2_RESOURCE`] = `pasel.t32`），
-    /// 不另开一份资源名。拼好的贴图按「宽 × 高」缓存：换段时宽高变了才重建，
-    /// 同尺寸只 `update_texture` —— 与 [`Self::text_tex`] 同一条理由
-    /// （每帧 `upload` 会把 GPU 纹理耗光）。
-    fn push_backlog_highlight_bar(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
-        let Some(rect) = self.backlog_bar_rect() else {
-            return;
-        };
-        let Some(surf) = self.ensure_bar_source().and_then(|src| {
-            backlog::nine_slice_bar(src, rect.w, rect.h)
-        }) else {
-            // 没有源图（容器里没这张图 / 解码失败）⇒ 不画。
-            // ⚠ 不退回「纯色块」：只有文字层变色的样子玩家已经看得到了，
-            // 多画一条来路不明的红带反而会掩盖资源缺失这个事实。
-            return;
-        };
-        let reused = match self.bar_tex {
-            Some((w, h, id)) if w == rect.w && h == rect.h => renderer.update_texture(id, &surf),
-            _ => {
-                if let Some((_, _, old)) = self.bar_tex.take() {
-                    renderer.free_texture(old);
-                }
-                false
-            }
-        };
-        let tex = if reused {
-            self.bar_tex.expect("刚判断过 Some").2
-        } else {
-            let id = renderer.upload(&surf);
-            self.bar_tex = Some((rect.w, rect.h, id));
-            id
-        };
-        sprites.push(SpriteDraw::new(tex, rect.x as f32, rect.y as f32));
+    /// # 为什么**彻底不用贴图**了
+    ///
+    /// `pasel.t32` 左端是「禁止」图标（圆圈 + 斜杠）、右端是斜切尖角
+    /// （`docs/103` §10.4），无论怎么九宫格切片都不像圆角条 —— 维护者要的
+    /// 「圆角」只能程序化画。纯色四边形连 GPU 纹理都不用上传，也顺带删掉了
+    /// 旧实现那套「解码源图 + 按宽高缓存 / 重建贴图」的状态（三个字段已随本轮移除）。
+    fn push_backlog_highlight_bars(&mut self, sprites: &mut Vec<SpriteDraw>) {
+        sprites.extend(self.backlog_bar_sprites());
     }
 
-    /// 惰性解码 [`Self::bar_src`]（`pasel.t32` 375×25），只试一次。
+    /// 本帧该画的红底精灵（**纯函数**：不碰 GPU、不碰容器、不碰动画状态）。
     ///
-    /// 缺资源时 `read_path` 会报错、解码会失败 —— 两者都**只打一行日志**，
-    /// 然后 `bar_src_tried = true` 把结论记住：这条路径在悬停期间是**每帧**
-    /// 都会走到的，每帧重读容器 + 重打日志会把「悬停」变成卡顿。
-    fn ensure_bar_source(&mut self) -> Option<&fmt_image::Surface> {
-        if !self.bar_src_tried {
-            self.bar_src_tried = true;
-            let decoded = {
-                let assets = self.assets.as_ref()?;
-                match assets.read_path(choice::SEL_BAR2_RESOURCE) {
-                    Ok(bytes) => match fmt_image::Surface::decode(&bytes) {
-                        Ok(surf) => {
-                            println!(
-                                "  Backlog 红底贴图 {} → {}×{}",
-                                choice::SEL_BAR2_RESOURCE,
-                                surf.width,
-                                surf.height
-                            );
-                            Some(surf)
-                        }
-                        Err(e) => {
-                            eprintln!("  Backlog 红底贴图解码失败：{e} → 不画红底");
-                            None
-                        }
-                    },
-                    Err(e) => {
-                        eprintln!("  Backlog 红底贴图取不到（{e}）→ 不画红底");
-                        None
-                    }
-                }
-            };
-            self.bar_src = decoded;
+    /// 抽出来是为了让单测能直接看到精灵本身：`push_backlog_highlight_bars`
+    /// 所在的 `build_sprites` 路径要 `&mut Renderer`（真 GPU），而
+    /// 「全是 `solid`、一个贴图句柄都没有」「四角是圆的」这些判据必须在
+    /// 离线单测里钉住。等宽等高由 [`backlog::BAR_W`] / 行槽高保证，
+    /// 这里再 `debug_assert` 一次，防止哪天有人按文字拟合宽度。
+    fn backlog_bar_sprites(&self) -> Vec<SpriteDraw> {
+        let rects = self.backlog_bar_rects();
+        if let Some(first) = rects.first() {
+            debug_assert!(
+                rects.iter().all(|r| (r.w, r.h) == (first.w, first.h)),
+                "同一页里所有红底必须等宽等高（维护者：「全都用同一种大小」）：{rects:?}"
+            );
         }
-        self.bar_src.as_ref()
+        let mut sprites = Vec::new();
+        for rect in rects {
+            sprites.extend(backlog::bar_sprites(rect));
+        }
+        sprites
     }
 
     fn build_sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
@@ -6099,10 +6054,11 @@ impl AdvScene {
         // 分派。「这一帧该不该上屏」不许在渲染代码里再写一遍 —— 写在这里单测
         // 就问不到，而 2026-12-14 那条「框先没、字后没」恰恰就藏在这里。
         //
-        // ★ Backlog 段高亮红底：**必须**在文字层之前 push（红底在下、字在上）。
+        // ★ Backlog 高亮红底（每行一条、等宽）：**必须**在文字层之前 push
+        // （红底在下、字在上）。
         // `rt-gfx` 逐条画、后画的覆盖先画的，所以「在文字层之前」就是「层序在下」。
         // 它同时也压在 BS_WIN 窗底与 C 组按钮之上 —— 那一票 UI 精灵在上面的
-        // `if self.ui_visible` 块里已经 push 完了（见 [`Self::push_backlog_highlight_bar`]）。
+        // `if self.ui_visible` 块里已经 push 完了（见 [`Self::push_backlog_highlight_bars`]）。
         //
         // 为什么不放进 `match` 的 `Redraw` 分支：`ReuseTexture` 是热路径
         // （文字没变时连贴图都不重建），红底若只跟着重画走，悬停换段时
@@ -6110,7 +6066,7 @@ impl AdvScene {
         // 所以放在这里只是让层序更直白，不改变每帧结果的正确性。
         // 反过来放在 `match` 之前还有个硬理由：`Skip`（文字层不画）时
         // 这里照样会 `return None`（`in_backlog` 为假），不会出现「只有红带没有字」。
-        self.push_backlog_highlight_bar(&mut sprites, renderer);
+        self.push_backlog_highlight_bars(&mut sprites);
         match self.text_layer_action() {
             // ── 不可见：一个字都不画 ───────────────────────────────────────
             //
@@ -13374,19 +13330,23 @@ mod tests {
             "Typing → WaitConfirm → 下一帧推进（既有语义不能变）"
         );
     }
-    // ───────── ★ 段高亮红底（enhancement：维护者要的「选项那种整块高亮底」） ─────────
+    // ───────── ★ 每行一条红底（维护者：「全都用同一种大小」，然后圆角） ─────────
 
-    /// 红底矩形 = **该段文字范围 + 内边距**（左/右 4、上/下 2）。
+    /// ★ 悬停一段 ⇒ **每一行各一条**红底，全部同一尺寸、跟着行盒走。
     ///
     /// 期望值现场从 [`AdvScene::backlog_spans`] 与
-    /// [`adv_text::canvas_row_range_of_items`] 算出来 —— 与生产代码**同源**
-    /// 而不是抄一组写死的数：真要把 `backlog_spans` 改成别的度量，
-    /// 这条会跟着变，但若 `segment_bar_rect` 自己少加/多加内边距，四条断言里
-    /// 对应的那一条立刻红。
+    /// [`adv_text::canvas_row_range_of_items`] 算出来（与生产代码**同源**），
+    /// 但**宽度和高度不来自文字**：维护者说「框框为什么要限定大小」，
+    /// 所以 `w` 恒为 472（字面量断言）、`h` 恒为行槽高 24。
     ///
-    /// 变异：`BAR_PAD_X` 改 2 / `BAR_PAD_Y` 改 0 ⇒ 左右或上下断言变红。
+    /// 这条钉住：
+    /// 1. 段里有几行字 ⇒ 就有几条红底（不是整段一条）；
+    /// 2. 所有红底 `w` 完全相同 ⇒ 等宽（不按文字拟合）；
+    /// 3. 每条红底的 `y` = 该行行盒上缘 ⇒ 红底跟着行走，不会错开一格。
+    ///
+    /// 变异：把 `segment_bar_rects` 改回「整段一条并集」⇒ 第 1 条立刻红。
     #[test]
-    fn backlog_bar_rect_covers_the_hovered_segment_with_padding() {
+    fn backlog_hovered_segment_gets_one_equal_width_bar_per_row() {
         let Some(font) = backlog_test_font() else {
             return;
         };
@@ -13411,53 +13371,46 @@ mod tests {
         let rows = adv_text::canvas_row_range_of_items(&items, first_item, last_item, dl)
             .expect("段必须能换算成画布行区间");
         let spans = scene.backlog_spans();
-        let mut left = f32::INFINITY;
-        let mut right = f32::NEG_INFINITY;
-        let mut first = None;
-        let mut last = 0usize;
-        for row in rows {
-            let (x1, x2) = spans[row];
-            if x2 > x1 {
-                first.get_or_insert(row);
-                last = row;
-                left = left.min(x1);
-                right = right.max(x2);
-            }
-        }
-        let first = first.expect("前提：这一段必须至少有一行字");
+        let text_rows: Vec<usize> = rows.filter(|row| spans[*row].1 > spans[*row].0).collect();
+        assert!(
+            text_rows.len() >= 2,
+            "前提：这一段至少两行字（名字行 + 正文），实际 {text_rows:?}"
+        );
 
-        let bar = scene.backlog_bar_rect().expect("悬停段必须有红底");
-        // ⚠ 内边距写成字面量（4 / 2）：引用 `backlog::BAR_PAD_X` 就成了
-        // 「用常量断言常量」，把常量改小测试仍绿 —— 要钉的是那个**值**。
+        let bars = scene.backlog_bar_rects();
         assert_eq!(
-            bar.x,
-            left.floor() as i32 - 4,
-            "红底左缘 = 段内最左字 − 4 px"
+            bars.len(),
+            text_rows.len(),
+            "段里有几行字就必须有几条红底（不是整段一条）：rows={text_rows:?}"
         );
-        assert_eq!(
-            bar.right(),
-            right.ceil() as i32 + 4,
-            "红底右缘 = 段内最右字 + 4 px"
+        // ★ 等宽断言：所有红底 `w` 完全相同（维护者「全都用同一种大小」）。
+        assert!(
+            bars.iter().all(|b| b.w == bars[0].w),
+            "所有红底必须完全等宽：{bars:?}"
         );
-        assert_eq!(
-            bar.y,
-            dl.line_y(first) as i32 - 2,
-            "红底上缘 = 首个有字行行盒上缘 − 2 px"
-        );
-        assert_eq!(
-            bar.bottom(),
-            dl.line_y(last) as i32 + dl.line_height as i32 + 2,
-            "红底下缘 = 末个有字行行盒下缘 + 2 px（页尾空槽不算）"
-        );
+        assert_eq!(bars[0].w, 472, "红底宽度 = 固定常量 472（字面量，不引用 BAR_W）");
+        for (bar, row) in bars.iter().zip(&text_rows) {
+            assert_eq!(
+                bar.h, 24,
+                "红底高度 = 行槽高 24（**不是段高**），行 {row}"
+            );
+            assert_eq!(
+                bar.y,
+                dl.line_y(*row) as i32,
+                "红底上缘 = 第 {row} 行的行盒上缘（36 + 24*row）"
+            );
+            assert_eq!(bar.x, 88, "左缘固定 88（文字列 92 − 4）");
+            assert_eq!(bar.right(), 560, "右缘固定 560（避让 C 组按钮 566）");
+        }
     }
 
-    /// 没有悬停、也没有键盘选中 ⇒ **一条红底都不画**；第一次按 ↓ 才有；
-    /// 指针移开文字又回到没有。
+    /// 没有悬停、也没有键盘选中 ⇒ **一条红底都没有**；第一次按 ↓ 才有；
+    /// 指针移开文字又回到「只有键盘那一行」。
     ///
-    /// 这是上一轮「默认高亮必须消失」在**红底这条通道**上的同一条判据
+    /// 这是「默认高亮必须消失」在**红底这条通道**上的同一条判据
     /// （文字变色的通道由 `backlog_has_no_highlight_on_open_…` 钉住）。
     ///
-    /// 变异：让 `backlog_bar_rect` 在 `backlog_highlight_rows()` 返回 `None`
+    /// 变异：让 `backlog_bar_rects` 在 `backlog_highlight_rows()` 返回 `None`
     /// 时兜底到「第 0 行」⇒ 第一条断言变红。
     #[test]
     fn backlog_draws_no_red_bar_without_hover_or_selection() {
@@ -13471,47 +13424,79 @@ mod tests {
         }
         scene.handle(InputEvent::BacklogPrev);
         assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
-        assert_eq!(
-            scene.backlog_bar_rect(),
-            None,
-            "刚打开：没有悬停、也没有键盘选中 ⇒ 一条红底都不画"
+        assert!(
+            scene.backlog_bar_rects().is_empty(),
+            "刚打开：没有悬停、也没有键盘选中 ⇒ 一条红底都没有"
+        );
+        assert!(
+            scene.backlog_bar_sprites().is_empty(),
+            "几何为空 ⇒ 精灵也必须为空（不许有「零号红底」兜底）"
         );
 
-        // 第一次按 ↓ 点亮「最新一处有字行」⇒ 红底只罩那一行。
+        // 第一次按 ↓ 点亮「最新一处有字行」⇒ 红底只有那一行、那一条。
         scene.handle(InputEvent::Down);
-        let dl = adv_driver::DialogueLayout::BACKLOG;
-        let bar = scene
-            .backlog_bar_rect()
-            .expect("第一次按 ↓ 点亮一行 ⇒ 必须有红底");
+        let bars = scene.backlog_bar_rects();
+        assert_eq!(bars.len(), 1, "键盘选中只点亮一行 ⇒ 只有一条红底");
         assert_eq!(
-            bar.h as i32,
-            dl.line_height as i32 + 4,
-            "单行红底高 = 行高 24 + 上下内边距 2+2"
+            bars[0].h, 24,
+            "单行红底高 = 行槽高 24（**不是** 24+4 的段高）"
+        );
+        // 一条红底 = 中间一整块 + 上下各 6 行 = 13 个 solid 精灵。
+        let one = scene.backlog_bar_sprites();
+        assert_eq!(
+            one.len(),
+            13,
+            "半径 6 ⇒ 一条红底 13 次 solid（逐行画就是 24 次）"
+        );
+        assert!(
+            one.iter()
+                .all(|s| s.solid == Some(backlog::BAR_FILL_RGBA)
+                    && s.texture == rt_gfx::TextureId(u32::MAX)),
+            "红底精灵必须全是 solid、没有贴图句柄（`pasel.t32` 已退出这条路径）"
         );
 
-        // 悬停到某段 ⇒ 有；移到文字的右边 ⇒ 没有（焦点变空，红底跟着消失）。
+        // 悬停到某段 ⇒ 那一段每行一条；红底从 1 条变成段内的行数。
         let segs = scene.backlog_segments();
-        let (page, first_item, _) = segs[1];
+        let (page, first_item, last_item) = segs[1];
         let (x, y) = point_on_item(&scene, first_item);
         scene.handle(InputEvent::PointerMove { x, y });
         assert_eq!(scene.hover_page, Some(page));
-        assert!(
-            scene.backlog_bar_rect().is_some(),
-            "悬停某段 ⇒ 必须画红底"
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        let (items, _) = scene.backlog_view();
+        let rows = adv_text::canvas_row_range_of_items(&items, first_item, last_item, dl)
+            .expect("段必须能换算成画布行区间");
+        let spans = scene.backlog_spans();
+        let want = rows.filter(|r| spans[*r].1 > spans[*r].0).count();
+        assert!(!scene.backlog_bar_rects().is_empty(), "悬停某段 ⇒ 必须画红底");
+        assert_eq!(
+            scene.backlog_bar_rects().len(),
+            want,
+            "悬停整段 ⇒ 每行一条（{want} 条）"
         );
+        assert_eq!(
+            scene.backlog_bar_sprites().len(),
+            want * 13,
+            "悬停整段 ⇒ {want} 条 × 13 = {} 个 solid 精灵",
+            want * 13
+        );
+
+        // 指针移开文字：焦点变空 ⇒ 红底退回键盘选中的那一行（仍是一条）。
         scene.handle(InputEvent::PointerMove {
             x: backlog::BS_WIN_RIGHT - 1.0,
             y,
         });
         assert_eq!(scene.hover_page, None);
-        // 此时键盘选中仍在 ⇒ 红底退回「那一行」，不是整段。
-        let back = scene
-            .backlog_bar_rect()
-            .expect("指针离开后键盘那一行仍在 ⇒ 红底还在");
+        let back = scene.backlog_bar_rects();
         assert_eq!(
-            back.h as i32,
-            dl.line_height as i32 + 4,
+            back.len(),
+            1,
             "指针离开文字后红底退回键盘选中的那一行"
+        );
+        assert_eq!(back[0].h, 24, "退回的那条同样是行槽高");
+        assert_eq!(
+            scene.backlog_bar_sprites().len(),
+            13,
+            "退回一条 ⇒ 同样只有 13 个 solid 精灵（不会残留上一段那些）"
         );
     }
 
@@ -13607,7 +13592,7 @@ mod tests {
     /// `build_sprites_appends_dialog_sprites_after_the_text_layer` 相同：
     /// 真正跑 `build_sprites` 要 GPU 渲染器，单测里造不出来。
     ///
-    /// 变异：把 `push_backlog_highlight_bar` 的调用挪到 `match` 之后
+    /// 变异：把 `push_backlog_highlight_bars` 的调用挪到 `match` 之后
     /// ⇒ 红带盖住文字 ⇒ 本条变红。
     #[test]
     fn backlog_red_bar_sprite_is_pushed_below_the_text_layer() {
@@ -13623,7 +13608,7 @@ mod tests {
             .expect("收尾函数必须还在");
         let body = &prod[start..end];
 
-        const BAR_CALL: &str = "self.push_backlog_highlight_bar(&mut sprites, renderer);";
+        const BAR_CALL: &str = "self.push_backlog_highlight_bars(&mut sprites);";
         assert_eq!(
             body.matches(BAR_CALL).count(),
             1,
@@ -13643,6 +13628,39 @@ mod tests {
         assert!(
             bar_at < text_at,
             "红底必须在**文字层之下**：放在 `match self.text_layer_action()` 之后 push 就会盖住字"
+        );
+    }
+
+    /// ★ Backlog 红底的**渲染路径不再碰任何贴图**（源码结构断言）。
+    ///
+    /// 三条通道一起钉（对应维护者「圆角不就行了」与「`pasel.t32` 根本不能用」）：
+    ///
+    /// 1. 生产代码里 `bar_src` / `bar_src_tried` / `bar_tex` 三个「解码 + 缓存
+    ///    源图/贴图」的字段必须**彻底消失**（旧实现靠它们做九宫格）；
+    /// 2. `ensure_bar_source`（唯一读 `SEL_BAR2_RESOURCE` 的地方）必须已删；
+    /// 3. 红底精灵确实由 `backlog::bar_sprites` 生成 —— 那函数只产出
+    ///    [`SpriteDraw::solid`]，一条贴图句柄都不给。
+    ///
+    /// 为什么用源码断言：真正跑 `build_sprites` 要 `&mut Renderer`（真 GPU），
+    /// 单测里造不出来；而「路径里还有没有贴图」是结构问题，看源码就够。
+    /// 至于「精灵本身是不是 solid」由
+    /// [`backlog::tests`] 的 `red_bar_sprites_are_all_solid_…` 逐字段断言。
+    ///
+    /// 变异：把 `bar_tex` 字段加回来 / 恢复 `ensure_bar_source` ⇒ 前两条红。
+    #[test]
+    fn backlog_red_bar_render_path_uses_no_texture_at_all() {
+        const SRC: &str = include_str!("mod.rs");
+        let cut = SRC.find("#[cfg(test)]").expect("mod.rs 必须有测试区");
+        let prod = &SRC[..cut];
+        for gone in ["bar_src", "bar_src_tried", "bar_tex", "ensure_bar_source"] {
+            assert!(
+                !prod.contains(gone),
+                "`{gone}` 必须已删：红底改成程序化 solid 后不再解码/缓存任何贴图"
+            );
+        }
+        assert!(
+            prod.contains("sprites.extend(backlog::bar_sprites(rect));"),
+            "红底精灵必须由 `backlog::bar_sprites` 生成（纯 solid）"
         );
     }
 }
