@@ -268,6 +268,75 @@ fn body_line_sizes_with_layout(
     rows
 }
 
+// ───────────── 两套行号之间的换算（Backlog 选中行/单击命中用） ─────────────
+
+/// **可见行下标**（`state.lines` / Backlog 环缓冲槽项号）→ **画布行下标**。
+///
+/// # 为什么必须有这个换算
+///
+/// [`body_lines_with_layout`] 会把 `state.lines` 里的**每一项再折一次行**
+/// （一项可能折成 2–3 行），而画布上的高亮、坐标 `dl.line_y(row)` 用的是
+/// **折行后**的下标。Backlog 的选中行、单击命中的行盒也是折行后的行号。
+///
+/// 数据层（`adv_driver::layout_lines_with_cap`）已经按同一个 46 字节规则折过
+/// 一次，所以**绝大多数**行「项号 == 画布行号」—— 但这不是恒等式：
+/// 任何绕过数据层折行的推入路径（选项行 / 道具行 / 测试里的 `push_line`）
+/// 只要超过 46 字节，两者就会错开，错的形状是「高亮画在**上面**一行」。
+///
+/// 所以这里不假设，直接按与 [`body_lines_with_layout`] **完全相同的循环**
+/// 数一遍折行数。两处循环必须同步改（与 `body_line_sizes_with_layout` 同一约束）。
+///
+/// 超出 `line_cap` 的项返回最后一行的下标（画布上不存在更靠下的行）。
+///
+/// 取证（为什么「恒等」是错的）见 `docs/101` §3.2。
+pub fn canvas_row_of_item(
+    lines: &[String],
+    item: usize,
+    dl: crate::adv_driver::DialogueLayout,
+) -> usize {
+    let mut row = 0usize;
+    for (i, text) in lines.iter().take(dl.line_cap).enumerate() {
+        if i == item {
+            return row.min(dl.line_cap.saturating_sub(1));
+        }
+        let wrapped = layout::wrap(text, layout::LINE_BYTES).len().max(1);
+        row += wrapped;
+        if row >= dl.line_cap {
+            break;
+        }
+    }
+    row.min(dl.line_cap.saturating_sub(1))
+}
+
+/// **画布行下标**（屏幕行盒）→ **可见行下标** —— [`canvas_row_of_item`] 的反函数。
+///
+/// 单击某一行时，`backlog::row_at` 交出的是**屏幕行盒**的编号（= 折行后的
+/// 画布行号）；而选中行状态记的是槽项号。没有这次换算，「一行折成两行」时
+/// 玩家点下面那一行、高亮会落在上面那一行。
+///
+/// 越界（`row >= line_cap` 或整页没有行）返回 `None`。
+pub fn item_of_canvas_row(
+    lines: &[String],
+    row: usize,
+    dl: crate::adv_driver::DialogueLayout,
+) -> Option<usize> {
+    if row >= dl.line_cap {
+        return None;
+    }
+    let mut start = 0usize;
+    for (i, text) in lines.iter().take(dl.line_cap).enumerate() {
+        let wrapped = layout::wrap(text, layout::LINE_BYTES).len().max(1);
+        if row < start + wrapped {
+            return Some(i);
+        }
+        start += wrapped;
+        if start > row {
+            break;
+        }
+    }
+    None
+}
+
 /// 当前对白**每行的可见字数**（转义已剔除），交给 [`Typewriter`] 用。
 ///
 /// 与 [`body_lines`] 走同一个 wrap，所以两边的行划分一定一致。
@@ -1413,6 +1482,56 @@ mod tests {
         );
     }
 
+    /// ★ 两套行号的换算：**槽项号 ↔ 画布行号**，折行时必须互逆。
+    ///
+    /// # 为什么必须存在（维护者 2026-12-14：「点完之后才变色」的第三层）
+    ///
+    /// Backlog 的选中行状态按**槽项号**记（环缓冲一项 = 一行台词），
+    /// 而画布高亮与屏幕行盒按**折行后**的行号。数据层已经折过一次行，
+    /// 所以正常台词两者相等 —— 但选项行 / 道具行 / 测试 `push_line` 绕过数据层，
+    /// 一旦超过 46 字节就会折成两行，高亮此时会画到**别人那一行**上。
+    ///
+    /// 变异：把 [`canvas_row_of_item`] 改成 `item`（恒等）⇒ 本条变红
+    /// （第 2 项会算成第 2 行，而它其实是第 3 行）。
+    /// 变异：把 [`item_of_canvas_row`] 改成 `Some(row)` ⇒ 本条变红
+    /// （折行尾巴会被判成下一项）。
+    #[test]
+    fn canvas_row_and_item_index_are_inverse_under_wrapping() {
+        let dl = crate::adv_driver::DialogueLayout::BACKLOG;
+        // 23 个双字节字符 = 46 字节 ⇒ 正好 1 行；40 个 = 80 字节 ⇒ 2 行。
+        let long = "あ".repeat(40);
+        let lines = vec![long, "短句一".to_owned(), "短句二".to_owned()];
+
+        assert_eq!(canvas_row_of_item(&lines, 0, dl), 0, "第 0 项从画布第 0 行开始");
+        assert_eq!(
+            canvas_row_of_item(&lines, 1, dl),
+            2,
+            "第 0 项折成 2 行 ⇒ 第 1 项在画布第 2 行"
+        );
+        assert_eq!(canvas_row_of_item(&lines, 2, dl), 3);
+
+        assert_eq!(item_of_canvas_row(&lines, 0, dl), Some(0));
+        assert_eq!(
+            item_of_canvas_row(&lines, 1, dl),
+            Some(0),
+            "画布第 1 行是第 0 项的**折行尾巴**，仍属第 0 项"
+        );
+        assert_eq!(item_of_canvas_row(&lines, 2, dl), Some(1));
+        assert_eq!(item_of_canvas_row(&lines, 3, dl), Some(2));
+        assert_eq!(
+            item_of_canvas_row(&lines, 9, dl),
+            None,
+            "末行之下没有任何一项（点这里不算任何一行）"
+        );
+
+        // 不折行时两者恒等（绝大多数真实台词的形状）。
+        let plain = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        for i in 0..plain.len() {
+            assert_eq!(canvas_row_of_item(&plain, i, dl), i);
+            assert_eq!(item_of_canvas_row(&plain, i, dl), Some(i));
+        }
+    }
+
     /// **关键不变量**：一项歌词折成多行时，档位必须跟着**该项**走，不得串行。
     ///
     /// # 这条测试挡的是什么
@@ -1458,7 +1577,6 @@ mod tests {
         let _ = (&font, &big);
     }
 
-    /// `body_line_sizes` 在 `sizes` 为空时必须全 `false`，且长度与 [`body_lines`] 相同。
     #[test]
     fn body_line_sizes_matches_body_lines_length() {
         let state = AdvState {

@@ -92,17 +92,32 @@ impl RewindState {
         self.selected_row = clamp_row(self.selected_row, visible_len);
     }
 
-    /// 上下移动选中行。返回**是否真的移动了**（到边不动）。
-    pub(crate) fn move_selection(&mut self, delta: i32, visible_len: usize) -> bool {
-        let next = clamp_row(move_row(self.selected_row, delta), visible_len);
+    /// 上下移动选中行，**跳过分页空槽**。返回**是否真的移动了**（到边不动）。
+    ///
+    /// `blank` 是每一可见行的「有没有字」（[`blank_rows`]）。跨过空槽是必须的：
+    /// 空槽在画面上一个像素都没有，选中它时高亮**无处可画** ——
+    /// 玩家会看到「按上/下键没反应」（维护者 2026-12-14 报的正是这个）。
+    pub(crate) fn move_selection(&mut self, delta: i32, blank: &[bool]) -> bool {
+        let Some(next) = step_row(blank, self.selected_row, delta) else {
+            // 到头了：夹进范围（历史变短时选中行可能越界），但**不**当成移动。
+            self.clamp_selection(blank.len());
+            return false;
+        };
         let moved = next != self.selected_row;
         self.selected_row = next;
         moved
     }
 
-    /// 选中行复位到**最新**一行（打开 Backlog 时调：保守做法是选最新那句）。
-    pub(crate) fn select_last(&mut self, visible_len: usize) {
-        self.selected_row = visible_len.saturating_sub(1);
+    /// 选中行复位到**最新一句有字的行**（打开 Backlog 时调）。返回落点行号。
+    ///
+    /// ⚠ 不能简单取 `visible_len - 1`：`Backlog::push_page_inner` 在每页末尾
+    /// **补一个空槽**（原版 `0x004250EC` 的页尾分隔），所以最后一行经常是空串。
+    /// 选中它 = 一行字都不变色 ⇒ 玩家看到的是「打开 Backlog 没有高亮，
+    /// 点了某一行之后才出现」。
+    pub(crate) fn select_last(&mut self, blank: &[bool]) -> usize {
+        let row = last_text_row(blank).unwrap_or(0);
+        self.selected_row = clamp_row(row, blank.len());
+        self.selected_row
     }
 
     /// 直接把选中行放到 `row`（单击命中之后调），并夹进可见范围。
@@ -182,10 +197,63 @@ fn clamp_row(row: usize, visible_len: usize) -> usize {
     }
 }
 
-/// 移动后的行号（未夹取；负数方向到 0 为止）。
-fn move_row(row: usize, delta: i32) -> usize {
-    let next = row as i64 + i64::from(delta);
-    next.max(0) as usize
+/// 一行的**可见文字**是否为空（只剩转义 / 空白）。
+///
+/// 用 `fmt_font::layout` 解析，而不是 `starts_with('\\')` 这种字符串判断：
+/// 环缓冲里的行是带 `\c(n)` 前缀的**原始串**（`0x004E3228` 的 `"\c(0)%s"`），
+/// 只有走一遍折行器才能拿到「真的一格字都没有」这个结论。
+fn is_blank_line(line: &str) -> bool {
+    fmt_font::layout::wrap(line, fmt_font::layout::LINE_BYTES)
+        .iter()
+        .all(|l| l.text().chars().all(char::is_whitespace))
+}
+
+/// 每一可见行「是不是分页空槽」。
+///
+/// # 为什么必须有这份表（维护者 2026-12-14：「点完之后才变色」）
+///
+/// `Backlog::push_page_inner` 在整页推完之后**额外清一个槽并前进游标**
+/// （原版 `0x004250EC` 区段），所以历史里每隔几行就有一个**空串槽**。
+/// `visible_lines()` 会把这些空槽原样交出来 —— 它们**看不到、点得到**。
+///
+/// 于是「取最后一个可见行」在高亮这件事上是错的：最后一行常常就是空的，
+/// 高亮落在空行上等于**没有高亮**。点击某一行（有字）之后才「突然有色」。
+///
+/// `blank` 与 [`RewindState::selected_row`] 用同一套下标（可见行号）。
+///
+/// 取证与三个连带的坑见 `docs/101` §3。
+pub(crate) fn blank_rows(lines: &[String]) -> Vec<bool> {
+    lines.iter().map(|l| is_blank_line(l)).collect()
+}
+
+/// 最后一个**有字**的可见行。整页都空（理论上不会）时返回 `None`。
+pub(crate) fn last_text_row(blank: &[bool]) -> Option<usize> {
+    blank.iter().rposition(|b| !*b)
+}
+
+/// 从 `from` 起朝 `delta` 方向找下一个**有字**的可见行（到边返回 `None`）。
+///
+/// 纯函数：不碰状态，所以「跨过空槽」「到边不动」「空历史」三条边界
+/// 都能在 `rewind.rs` 里直接钉住，不必靠 `AdvScene` 的场景测试去猜。
+pub(crate) fn step_row(blank: &[bool], from: usize, delta: i32) -> Option<usize> {
+    if delta == 0 || blank.is_empty() {
+        return None;
+    }
+    let step = i64::from(delta.signum());
+    let mut at = from as i64;
+    loop {
+        at += step;
+        if at < 0 {
+            return None;
+        }
+        let idx = at as usize;
+        if idx >= blank.len() {
+            return None;
+        }
+        if !blank[idx] {
+            return Some(idx);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -234,7 +302,8 @@ mod tests {
     #[test]
     fn cancel_changes_nothing() {
         let mut state = RewindState::new();
-        state.select_last(5);
+        let blank = [false; 5];
+        state.select_last(&blank);
         state.request(9);
         let before_row = state.selected_row();
         assert_eq!(state.on_button(111), None, "111 是取消，不该交出目标行");
@@ -278,23 +347,88 @@ mod tests {
         let mut state = RewindState::new();
         state.clamp_selection(0);
         assert_eq!(state.selected_row(), 0);
-        assert!(!state.move_selection(-1, 0), "空历史不能动");
+        assert!(!state.move_selection(-1, &[]), "空历史不能动");
 
-        state.select_last(3);
+        let blank = [false; 3];
+        state.select_last(&blank);
         assert_eq!(state.selected_row(), 2);
-        assert!(!state.move_selection(1, 3), "已是最新一行，向下不动");
-        assert!(state.move_selection(-1, 3));
+        assert!(!state.move_selection(1, &blank), "已是最新一行，向下不动");
+        assert!(state.move_selection(-1, &blank));
         assert_eq!(state.selected_row(), 1);
-        assert!(state.move_selection(-1, 3));
+        assert!(state.move_selection(-1, &blank));
         assert_eq!(state.selected_row(), 0);
-        assert!(!state.move_selection(-1, 3), "已在第 0 行，向上不动");
+        assert!(!state.move_selection(-1, &blank), "已在第 0 行，向上不动");
+    }
+
+    /// ★ 上下键**跨过分页空槽**（维护者 2026-12-14：「上/下键移动时不变色」）。
+    ///
+    /// # 现场
+    ///
+    /// `Backlog::push_page_inner` 每页末尾补一个空槽（`0x004250EC`），所以
+    /// 真实历史长这样：`[名牌, 行1, 行2, "", 名牌, 行3, 行4, ""]`。
+    /// 空槽在屏幕上**一个像素都没有** —— 选中它时高亮无处可画，
+    /// 玩家的感受就是「按了键但没变色」。
+    ///
+    /// 钉住的决策：方向键只落在**有字**的行上（空槽不可选）。
+    ///
+    /// 变异：把 [`RewindState::move_selection`] 换回 `clamp_row(move_row(..))`
+    /// （逐格移动、不跳空槽）⇒ 本条变红（从第 2 行按下会停在空槽上）。
+    #[test]
+    fn arrow_keys_skip_the_page_separator_slots() {
+        // 0..3 有字，3 是分页空槽，4..6 有字，7 又是空槽。
+        let blank = [
+            false, false, false, true, false, false, false, true,
+        ];
+        let mut state = RewindState::new();
+        assert_eq!(state.select_last(&blank), 6, "打开时必须落在最后一句有字的行");
+        assert!(state.move_selection(-1, &blank));
+        assert_eq!(state.selected_row(), 5);
+        assert!(state.move_selection(-1, &blank));
+        assert_eq!(state.selected_row(), 4);
+        // 第 4 行的上一行是空槽 3 ⇒ 必须跨过去落到第 2 行。
+        assert!(state.move_selection(-1, &blank), "空槽必须被跨过");
+        assert_eq!(state.selected_row(), 2, "落点必须是有字的第 2 行，不是空槽 3");
+        // 反向同理：从 2 向下 ⇒ 跳过空槽 3 到 4。
+        assert!(state.move_selection(1, &blank));
+        assert_eq!(state.selected_row(), 4, "向下也必须跨过空槽");
+    }
+
+    /// ★ 打开 Backlog 的落点：**最后一句有字的行**，不是最后一个可见行。
+    ///
+    /// 现场（维护者「点完之后才变色」）：历史不足 17 行时窗口末尾就是那个
+    /// 分页空槽，`visible_len - 1` 正好指着它 ⇒ 一进 Backlog 没有任何高亮。
+    ///
+    /// 变异：把 [`RewindState::select_last`] 改回 `visible_len - 1` ⇒ 本条变红。
+    #[test]
+    fn select_last_lands_on_the_last_line_with_text() {
+        let blank = [false, false, false, true];
+        let mut state = RewindState::new();
+        assert_eq!(state.select_last(&blank), 2);
+        assert_eq!(state.selected_row(), 2, "空槽 3 不许被选中");
+        // 全都是空槽（空历史）⇒ 落回 0，不 panic、不越界。
+        assert_eq!(state.select_last(&[true, true]), 0);
+    }
+
+    /// 空槽识别：只有转义 (`\c(0)`) 或空白的行算空，真文字不算。
+    #[test]
+    fn blank_rows_sees_through_color_escapes() {
+        let lines = vec![
+            String::new(),
+            "\\c(0)".to_owned(),
+            "   ".to_owned(),
+            "\\c(0)台词".to_owned(),
+        ];
+        assert_eq!(blank_rows(&lines), vec![true, true, true, false]);
+        assert_eq!(last_text_row(&blank_rows(&lines)), Some(3));
+        // 步进：从 3 向上，跨过两个空槽之后到不了任何有字的行 ⇒ None。
+        assert_eq!(step_row(&blank_rows(&lines), 3, -1), None);
     }
 
     /// 历史变短之后选中行必须被夹回范围内（否则回车会指到一个不存在的行）。
     #[test]
     fn clamp_after_history_shrinks() {
         let mut state = RewindState::new();
-        state.select_last(17);
+        state.select_last(&[false; 17]);
         assert_eq!(state.selected_row(), 16);
         state.clamp_selection(5);
         assert_eq!(state.selected_row(), 4);
@@ -304,7 +438,7 @@ mod tests {
     #[test]
     fn reset_clears_dialog_and_selection() {
         let mut state = RewindState::new();
-        state.select_last(4);
+        state.select_last(&[false; 4]);
         state.request(2);
         state.reset();
         assert!(!state.is_dialog_open());

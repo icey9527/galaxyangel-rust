@@ -866,8 +866,15 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
+        // ⚠ **位置与 `what` 一律按 HEAD（`cadddf1`）记**：本台账的扫描器读
+        // `git show HEAD:<path>`（见文件头「为什么源码一律从 HEAD 读」）。
+        // 2026-12-14 的改判（维护者实机：「还有滚动，为什么会触发？」）
+        // **已在工作区落地**：`InputEvent::Wheel` 变成纯 no-op，取证见
+        // `docs/100` §2。本会话禁止 commit，所以这一条暂时仍描述 HEAD 的行为；
+        // **提交那一轮必须把 `what` 改成「不改变任何状态」**，否则台账会比
+        // 代码晚一轮 —— 与「过时信息必须同步覆写」同一条纪律。
         location: "apps/desktop/src/modes/adv/mod.rs:3543",
-        what: "ADV：Wheel → 向上打开或上翻 Backlog，向下在 Backlog 内下翻（接入 `0x418140`/`0x44DFA0` 共用滚动引擎）",
+        what: "ADV：Wheel → 向上打开或上翻 Backlog，向下在 Backlog 内下翻（HEAD 口径；2026-12-14 工作区已改判为「不改变任何状态」，见 `docs/100` §2，待提交时同步）",
         evidence: Evidence::MachineCode {
             doc: "re_map/03-stage2_diffs/S2-1b-ADV驱动与Backlog与输入分发.md",
             // 269 → 459：本批向该文档 §0.1 插入了收口内容，整节前移。
