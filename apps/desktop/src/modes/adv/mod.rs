@@ -1159,7 +1159,13 @@ struct TextLayerKey {
     /// Backlog：`(是否在回顾, write, read, wrapped)`。
     ///
     /// 回顾态画的是另一张画布（`BS_WIN`），行内容由环缓冲读写游标唯一决定。
-    backlog: (bool, usize, usize, bool),
+    ///
+    /// ★ 第五元是**选中行**（`rewind::RewindState::selected_row`，0 起、
+    /// 相对可见窗口顶部）。加这一元是本轮「选中行变色」的核心靶子：
+    /// 上下键**只**改 `RewindState`，不改 `AdvState`、不改环缓冲游标、
+    /// 不改打字机进度 —— 少了这一元，按上下键时五路输入全都一模一样，
+    /// 缓存命中 ⇒ 复用上一帧那张画布 ⇒ **选中行永远不变色**。
+    backlog: (bool, usize, usize, bool, usize),
 }
 
 impl TextLayerKey {
@@ -1173,7 +1179,7 @@ impl TextLayerKey {
         progress: TypeProgress,
         visible: bool,
         choice: Option<(usize, usize)>,
-        backlog: (bool, usize, usize, bool),
+        backlog: (bool, usize, usize, bool, usize),
     ) -> bool {
         self.visible == visible
             && self.progress == progress
@@ -2862,7 +2868,9 @@ impl AdvScene {
         let progress = TypeProgress::of(&self.typing);
         let visible = self.text_layer_visible();
         let (w, r, wr) = self.backlog.cursors();
-        let backlog = (self.in_backlog, w, r, wr);
+        // 第五元 = 选中行（见 [`TextLayerKey::backlog`] 的文档）：
+        // 上下键改选中行时**没有**别的输入会变，这一元就是唯一的失效来源。
+        let backlog = (self.in_backlog, w, r, wr, self.rewind.selected_row());
         let choice = self
             .choice
             .as_ref()
@@ -3662,6 +3670,17 @@ impl AdvScene {
         // 只发生在真的会进入时要（原版 `sub_425BA0` 也是过完闸门才动 `+0x26B4`）。
         if self.backlog.open() {
             self.in_backlog = true;
+            // ★ 选中行复位到**最新一行**（`rewind::RewindState::select_last`）。
+            //
+            // 这一句原先是**漏的**：`select_last` 的文档写着「打开 Backlog 时调」，
+            // 但全仓只有测试调它，生产路径一次都没有 ⇒ 选中行停在 `0`，
+            // 也就是**可见窗口最上面那一页的旧台词**。配合本轮新加的
+            // 「选中行变色」，症状很直观：一进 Backlog，高亮条压在**最旧**
+            // 那一行上；玩家直接按回车/点确认，弹的是「要跳回这句吗」，
+            // 而那句是很久以前的话 —— 维护者第三条「感觉跳转有 bug」的
+            // 一个可复现来源。
+            let visible = self.backlog.visible_lines().len();
+            self.rewind.select_last(visible);
             self.auto_left_ms = None;
             self.wait_left = 0.0;
             self.transition_pending = false;
@@ -5149,7 +5168,25 @@ impl AdvScene {
         backlog_typing.start_page(&counts);
         // 原版这里逐行 `SetFont` + `ResetText`（`0x00425FE3`-`0x0042602C`），
         // 所以传 `sizes` 走逐行字体选择；对白页那条分支不接受逐行字号。
-        adv_text::render_adv_layer_typed_sized_with_layout(
+        //
+        // # ★ enhancement：选中行变色（维护者 2026-12-14 要求）
+        //
+        // 「跳转的时候要像选项一样，就是变色代表选中」。
+        //
+        // 选项框的选中态是**两条通道**：`pasel.t32`（375×25 的红色实心条）
+        // 垫在行下 + 文本 `\c(4)`（`choice::SELECTED_COLOR_INDEX`，
+        // `Font.tbl` 色表第 4 项 = `0x00FF_FF00`）。
+        //
+        // Backlog 行是**纯文字画布**（没有行底衬贴图对象），所以这里只走
+        // 第二条通道 —— 复用选项**同一个色号常量**，不另造颜色值：
+        // 红条要画在 Backlog 行盒上，需要一份 Backlog 专用的条贴图几何
+        // （`pasel.t32` 的 375×25 / x=136 是选项框版式的常量），尚未逆向，
+        // 不猜。见 `docs/99` §2。
+        //
+        // 行号口径：`sizes` / `styled` / `row_at` 全是**同一套可见行下标**
+        // （= 折行后的画布行号，`DialogueLayout::BACKLOG::line_y(row)`），
+        // 所以 `selected_row()` 可以直接当行号用。
+        adv_text::render_adv_layer_typed_sized_with_layout_highlighted(
             font,
             self.font_big.as_ref(),
             &backlog_state,
@@ -5157,6 +5194,7 @@ impl AdvScene {
             None,
             &sizes,
             backlog_layout,
+            Some((self.rewind.selected_row(), choice::SELECTED_COLOR_INDEX)),
         )
     }
 
@@ -10977,6 +11015,194 @@ mod tests {
         assert!(
             bottom < 461,
             "Backlog 整页不得溢出 `BS_WIN`（底边 461），实际最低墨迹 y={bottom}"
+        );
+    }
+
+    /// ★ **Backlog 选中行要用选项的选中色**（维护者 2026-12-14 的第二条）。
+    ///
+    /// # 维护者原话
+    ///
+    /// > 这个跳转的时候，要像**选项**一样，就是**变色代表选中**。
+    ///
+    /// # 复用的是哪一处
+    ///
+    /// 选项框选中行是 `choice::SELECTED_COLOR_INDEX`（`\c(4)`，
+    /// `Font.tbl` 色表第 4 项 = `0x00FF_FF00`）—— 与
+    /// [`crate::modes::adv::choice::ChoiceLayout::draw_plan`] 的
+    /// `label_runs(text, selected=true)` **同一个常量**，不是新造颜色。
+    ///
+    /// # 判据只看像素
+    ///
+    /// 选中行所在的行盒（`y = 36 + 24k`，`DialogueLayout::BACKLOG`）里必须出现
+    /// **该色号**的实色像素；把选中行挪走之后，那一行必须**恢复**成别的颜色
+    /// （正文的 `\c(0)` = 白）。
+    ///
+    /// 变异：把 `backlog_text_canvas` 里的 `Some((selected_row, …))` 换成 `None`
+    /// ⇒ 本条变红（两行颜色一样）。
+    /// 变异：把 `row_at` / `line_y` / `selected_row` 的行号口径换成
+    /// `state.lines` 项号 ⇒ 本条变红（高亮落在折行前的项上）。
+    #[test]
+    fn backlog_selected_row_takes_the_option_color_and_restores_when_it_moves() {
+        let Some(font) = fmt_font::font::find_heiti()
+            .and_then(|p| fmt_font::SystemFont::load(p, fmt_font::BODY_CELL_HEIGHT).ok())
+        else {
+            return; // 没装黑体就跳过（不制造假失败），与 `adv_text` 的测试同款
+        };
+
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        for i in 0..20 {
+            scene.backlog.push(&[format!("行{i}")]);
+        }
+        assert!(scene.backlog.open(), "推过内容就必须能打开 Backlog");
+        scene.in_backlog = true;
+        let visible = scene.backlog.visible_lines().len();
+        assert!(visible >= 3, "前提：至少要 3 行可见才能测「选中行挪走」");
+
+        // 选项的选中色（同一个常量 `choice::SELECTED_COLOR_INDEX`）。
+        let selected_rgb = fmt_font::render::color_for_index(choice::SELECTED_COLOR_INDEX);
+        let plain_rgb = fmt_font::render::color_for_index(0);
+        assert_ne!(
+            selected_rgb, plain_rgb,
+            "前提：选中色必须与正文色（`\\c(0)`）不同，否则「变色」无从谈起"
+        );
+
+        // 行盒：`DialogueLayout::BACKLOG` 的 `y0=36` / `line_height=24`。
+        let layout = adv_driver::DialogueLayout::BACKLOG;
+        let band = |row: usize| {
+            let top = layout.line_y(row) as u32;
+            (top..top.saturating_add(layout.line_height as u32))
+        };
+        let has_rgb = |canvas: &fmt_font::render::Canvas, row: usize, rgb: [u8; 3]| {
+            band(row).any(|y| {
+                (0..SCREEN_WIDTH).any(|x| {
+                    canvas
+                        .get(x, y)
+                        .is_some_and(|px| px[3] > 0 && [px[0], px[1], px[2]] == rgb)
+                })
+            })
+        };
+
+        // ① 选中第 2 行 ⇒ 第 2 行是选中色，第 0 行是正文色。
+        scene.rewind.select(2, visible);
+        assert_eq!(scene.rewind.selected_row(), 2);
+        let canvas = scene.backlog_text_canvas(&font);
+        assert!(
+            has_rgb(&canvas, 2, selected_rgb),
+            "选中的第 2 行必须画成选项的选中色 {selected_rgb:?}"
+        );
+        assert!(
+            has_rgb(&canvas, 0, plain_rgb),
+            "没选中的第 0 行必须还是正文色 {plain_rgb:?}"
+        );
+        assert!(
+            !has_rgb(&canvas, 0, selected_rgb),
+            "只有一个选中行 —— 第 0 行不许也变选中色"
+        );
+
+        // ② 把选中行挪到第 0 行 ⇒ 第 2 行**恢复**正文色，第 0 行变成选中色。
+        scene.rewind.select(0, visible);
+        let canvas = scene.backlog_text_canvas(&font);
+        assert!(
+            has_rgb(&canvas, 0, selected_rgb),
+            "选中挪到第 0 行之后，第 0 行必须变成选中色"
+        );
+        assert!(
+            !has_rgb(&canvas, 2, selected_rgb),
+            "第 2 行不再是选中行 ⇒ 必须恢复正文色（否则会留下一条『变色尾巴』）"
+        );
+        assert!(
+            has_rgb(&canvas, 2, plain_rgb),
+            "第 2 行恢复后必须画回正文色 {plain_rgb:?}"
+        );
+    }
+
+    /// ★ 打开 Backlog 时选中行必须落在**最新一行**（③ 的修复点之一）。
+    ///
+    /// # 修的是什么
+    ///
+    /// `rewind::RewindState::select_last` 的文档写着「打开 Backlog 时调」，
+    /// 但全仓只有测试调它 —— 生产路径一次都没有。于是 `selected_row` 停在
+    /// `0`（可见窗口**最上面**那一行 = 最旧的那句）：一进 Backlog，
+    /// 高亮压在旧台词上；玩家直接回车就弹「要跳回这句吗」，
+    /// 而那句是很久以前的话。这是维护者「感觉跳转有 bug」的一个可复现来源。
+    ///
+    /// 变异：把 `open_backlog` 里的 `self.rewind.select_last(visible)` 删掉 ⇒
+    /// 本条变红（`selected_row` 回到 0）。
+    #[test]
+    fn opening_the_backlog_puts_the_selection_on_the_newest_line() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        for i in 0..20 {
+            scene.backlog.push(&[format!("行{i}")]);
+        }
+        // 打开之前先把它弄脏：证明这句是**打开时**写的，不是构造函数默认值。
+        scene.rewind.select(3, 17);
+        assert_eq!(scene.rewind.selected_row(), 3);
+
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog, "前提：PageUp 必须真的打开 Backlog");
+        let visible = scene.backlog.visible_lines().len();
+        assert_eq!(
+            scene.rewind.selected_row(),
+            visible - 1,
+            "选中行必须是最后一个可见行（= 最新那句），不是最旧的第 0 行"
+        );
+    }
+
+    /// ★ **选中行变化必须让文字层缓存失效**（② 的核心靶子）。
+    ///
+    /// # 为什么单独一条
+    ///
+    /// 上下键**只**改 `rewind::RewindState::selected_row`，不动 `AdvState`、
+    /// 不动环缓冲 `(write, read, wrapped)`、不动打字机进度。
+    /// [`TextLayerKey`] 原先的四路输入全都不变 ⇒ 缓存命中 ⇒ 复用上一帧那张
+    /// 画布 ⇒ 玩家按上下键**看不到任何变化**（看起来像「选中行功能没做」）。
+    ///
+    /// 所以这一条先证明「同一输入的第二帧本来会命中」，再证明
+    /// 「选中行一变就不再命中」—— 少了前者，一个「永远重画」的坏实现也能绿。
+    ///
+    /// 变异：把 [`TextLayerKey::backlog`] 第五元（选中行）删掉 /
+    /// [`AdvScene::text_layer_action`] 里不传 `self.rewind.selected_row()` ⇒
+    /// 本条变红（`Redraw` 变成 `ReuseTexture`）。
+    #[test]
+    fn selection_change_invalidates_the_text_cache() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        for i in 0..20 {
+            scene.backlog.push(&[format!("行{i}")]);
+        }
+        assert!(scene.backlog.open());
+        scene.in_backlog = true;
+        let visible = scene.backlog.visible_lines().len();
+        assert!(visible >= 2, "前提：至少两行才能上下移动");
+        // 单测里没有 `Renderer` ⇒ 上传不会发生。假装上一帧已有一张贴图，
+        // 否则 `ReuseTexture` 这一支永远进不去。
+        scene.text_tex = Some(rt_gfx::TextureId(0));
+
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::Redraw,
+            "前提：键还是空的 ⇒ 第一帧必须重画"
+        );
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::ReuseTexture,
+            "前提：同一输入的第二帧必须命中缓存（否则「选中行参与键」这条测不到）"
+        );
+
+        // 选中行从 1 挪到 0：**除了这一元，五路输入一个都没变**。
+        scene.rewind.select(1, visible);
+        let _ = scene.text_layer_action(); // 把「选中 1」这一屏记进键
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::ReuseTexture,
+            "前提：选中行没动时仍命中"
+        );
+        let moved = scene.rewind.move_selection(-1, visible);
+        assert!(moved, "前提：第 1 行能往上挪到第 0 行");
+        assert_eq!(scene.rewind.selected_row(), 0);
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::Redraw,
+            "选中行变了 ⇒ 缓存键必须失配 ⇒ 必须重画（否则选中行永远不变色）"
         );
     }
 

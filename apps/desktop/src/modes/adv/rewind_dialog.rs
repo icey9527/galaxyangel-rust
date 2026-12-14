@@ -143,6 +143,34 @@ struct DialogScene {
     additive: Vec<bool>,
     /// `.prm` 全屏实色图元表（`pdeff00.prm` 压暗 Backlog 的那一层）。
     prm: PrmTable,
+    /// 贴图名（小写）→ **绘制优先级**（贴图/图元文件头 `+0x08`）。
+    ///
+    /// # 为什么这个表必须存在（这是「框被自己的压暗层盖住」的根因）
+    ///
+    /// 原版 `CGMan` 的对象容器是红黑树，比较器 `sub_6208BC20`（`Iks2DGrp.dll`）
+    /// 先比 `obj+0x0C`、再比 `obj+0x2C`、最后比对象指针；渲染循环
+    /// `sub_6208DA00` 按**树中序**（= 优先级升序）绘制。而 `obj+0x0C` 的来源是
+    /// **资源文件头 `+0x08`**：`.t32`/`.tbm` 走 `CGObj::Open`，`.prm` 走
+    /// `CPRMObj::Open`（`0x62091970`，`this->bottom = *(v5+8)`，`this` 是
+    /// `tagRECT*` ⇒ `right`=`+0x08`、`bottom`=`+0x0C`）。
+    ///
+    /// `pdscr04.rat` 的实测值（`_tmp/fix-rewind-visual/prio.py`，直读容器）：
+    ///
+    /// | 对象 | 文件 | 头 `+0x08` |
+    /// |---|---|---|
+    /// | obj0 | `pdbase.t32` | `0x0000F001` |
+    /// | obj1 | `pdbtn00.t32` | `0x0000F100` |
+    /// | obj2 | `pdbtn01.t32` | `0x0000F100` |
+    /// | obj3 | `pdmes04.t32` | `0x0000F100` |
+    /// | obj4 | `pdeff00.prm` | **`0x0000F000`** |
+    ///
+    /// ⇒ **压暗层优先级最低，原版最先画它**（垫在底板/按钮/文字**之下**），
+    /// 所以「四周压暗、框本身正常」。我方原先按对象数组下标画（obj4 最后），
+    /// 于是压暗层盖住了框自己 —— 这正是维护者报的「把弹窗也变暗了」。
+    ///
+    /// **证据等级：[A] 机器码 + 真实资源双证**（`docs/98` §3.1 有完整机器码表，
+    /// `title/state.rs::push_scene_sprites` 是同一方案的已验收先例）。
+    priorities: BTreeMap<String, u32>,
     /// 按钮四态变体贴图（`%sf` / `%sl` / `%sb`），键 `(base 名小写, 后缀)`。
     variant_ids: BTreeMap<(String, char), (rt_gfx::TextureId, u32, u32, bool)>,
     /// 每帧毫秒（`rat.millis_per_frame`），0 时按 16 兜底
@@ -220,11 +248,26 @@ impl DialogScene {
     /// 而不是加亮 —— 混合位来自文件本身，不猜。
     fn sprites(&self) -> Vec<SpriteDraw> {
         let plan = plan_frame_with_prm(&self.rat, self.tick, &self.table, &self.prm);
-        let mut out = Vec::with_capacity(plan.quads.len());
+        // 排序键与 `title/state.rs::push_scene_sprites` **完全同一套**：
+        // `(优先级, 提交序号, 精灵)` 按升序排 —— 见 [`Self::priorities`] 的文档。
+        // 同优先级时按提交顺序（原版次键是 `obj+0x2C`，我方约定用提交顺序，
+        // `docs/98` §5 已如实标注这一条是**约定**不是机器码结论）。
+        let mut items: Vec<(u32, usize, SpriteDraw)> = Vec::with_capacity(plan.quads.len());
         for quad in plan.visible_quads() {
+            let name = self
+                .rat
+                .objects()
+                .get(rt_rat_scene::pixel_source(&self.rat, quad.source_object))
+                .map(|o| o.name.to_ascii_lowercase());
+            let prio = name
+                .and_then(|n| self.priorities.get(&n).copied())
+                .unwrap_or(self.rat.priority);
+            let seq = items.len();
             if let Some(fill) = quad.solid {
                 let [_, r, g, b] = quad.argb().to_be_bytes();
-                out.push(
+                items.push((
+                    prio,
+                    seq,
                     SpriteDraw::solid(
                         quad.dest.x as f32,
                         quad.dest.y as f32,
@@ -232,7 +275,7 @@ impl DialogScene {
                         [r, g, b, quad.alpha],
                     )
                     .with_additive(fill.additive),
-                );
+                ));
                 continue;
             }
             let Some(Some(base_id)) = self.ids.get(quad.texture) else {
@@ -242,14 +285,19 @@ impl DialogScene {
             let (id, w, h, add) = self
                 .button_draw(quad)
                 .unwrap_or((*base_id, quad.dest.w, quad.dest.h, base_add));
-            out.push(SpriteDraw {
-                size: Some((w as f32, h as f32)),
-                ..SpriteDraw::new(id, quad.dest.x as f32, quad.dest.y as f32)
-                    .with_alpha(quad.alpha)
-                    .with_additive(add)
-            });
+            items.push((
+                prio,
+                seq,
+                SpriteDraw {
+                    size: Some((w as f32, h as f32)),
+                    ..SpriteDraw::new(id, quad.dest.x as f32, quad.dest.y as f32)
+                        .with_alpha(quad.alpha)
+                        .with_additive(add)
+                },
+            ));
         }
-        out
+        items.sort_by_key(|(prio, seq, _)| (*prio, *seq));
+        items.into_iter().map(|(_, _, s)| s).collect()
     }
 
     /// 这个四边形该用哪张贴图、画多大。返回 `None` = 用常态贴图与 `dest` 原尺寸。
@@ -574,14 +622,17 @@ fn load_dialog(assets: &Assets, renderer: &mut Renderer) -> Result<DialogScene, 
     let mut table = TextureTable::with_capacity(names.len());
     let mut ids = Vec::with_capacity(names.len());
     let mut additive = Vec::with_capacity(names.len());
-    // `.prm` 先建表：几何/混合位来自文件，颜色每帧由 `.rat` 关键帧驱动
-    let (prm, _) = crate::modes::collect_prms(assets, &names);
+    // `.prm` 先建表：几何/混合位来自文件，颜色每帧由 `.rat` 关键帧驱动。
+    // 它顺带给回「`.prm` 名 → 文件头 `+0x08`」——那**就是**绘制优先级
+    // （`CPRMObj::Open` 把它赋给 `CGObj+0x0C`，见 [`DialogScene::priorities`]）。
+    let (prm, mut priorities) = crate::modes::collect_prms(assets, &names);
     for name in &names {
         match load_texture(assets, renderer, name) {
-            Ok(Some((w, h, id, add))) => {
+            Ok(Some((w, h, id, add, prio))) => {
                 table.insert(name, w, h);
                 ids.push(Some(id));
                 additive.push(add);
+                priorities.insert(name.to_ascii_lowercase(), prio);
             }
             Ok(None) | Err(_) => {
                 table.insert(name, 0, 0);
@@ -609,7 +660,8 @@ fn load_dialog(assets: &Assets, renderer: &mut Renderer) -> Result<DialogScene, 
             let Some(variant_name) = rt_rat_scene::variant_name(&base_name, suffix) else {
                 continue;
             };
-            if let Ok(Some((w, h, id, add))) = load_texture(assets, renderer, &variant_name) {
+            if let Ok(Some((w, h, id, add, _prio))) = load_texture(assets, renderer, &variant_name)
+            {
                 let slot = table.insert(&variant_name, w, h);
                 if slot == ids.len() {
                     ids.push(Some(id));
@@ -668,6 +720,7 @@ fn load_dialog(assets: &Assets, renderer: &mut Renderer) -> Result<DialogScene, 
         ids,
         additive,
         prm,
+        priorities,
         variant_ids,
         button_mgr,
     })
@@ -676,11 +729,15 @@ fn load_dialog(assets: &Assets, renderer: &mut Renderer) -> Result<DialogScene, 
 /// 按名字取一张贴图、解码、上传。`Ok(None)` = 本来就不是贴图（不是错误）。
 ///
 /// 与 [`super::menu::load_texture`] 同一份逻辑（那边是模块私有函数）。
+///
+/// 返回值最后一项是**文件头 `+0x08`**（= 绘制优先级）。它必须和贴图一起回来：
+/// 单独再读一遍文件只为了一个 `u32` 会把「贴图解码失败但优先级读到了」这种
+/// 半成功状态制造出来（那时这张图根本画不出来，优先级也没意义）。
 fn load_texture(
     assets: &Assets,
     renderer: &mut Renderer,
     name: &str,
-) -> Result<Option<(u32, u32, rt_gfx::TextureId, bool)>, String> {
+) -> Result<Option<(u32, u32, rt_gfx::TextureId, bool, u32)>, String> {
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
@@ -694,7 +751,13 @@ fn load_texture(
     let header = fmt_image::Header::parse(&bytes).map_err(|e| format!("头解析失败：{e}"))?;
     let surface = fmt_image::Surface::decode(&bytes).map_err(|e| format!("像素解码失败：{e}"))?;
     let id = renderer.upload(&surface);
-    Ok(Some((header.width, header.height, id, header.is_additive())))
+    Ok(Some((
+        header.width,
+        header.height,
+        id,
+        header.is_additive(),
+        header.priority,
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -718,11 +781,14 @@ fn geometry_only_scene(assets: &Assets) -> DialogScene {
     let mut next_handle = 2000u32;
     let mut ids = Vec::with_capacity(names.len());
     let mut additive = Vec::with_capacity(names.len());
+    let mut priorities = BTreeMap::new();
     for name in &names {
-        let size = assets
+        let header = assets
             .read_path(name)
             .ok()
-            .and_then(|b| fmt_image::Header::parse(&b).ok())
+            .and_then(|b| fmt_image::Header::parse(&b).ok());
+        let size = header
+            .as_ref()
             .map(|h| (h.width, h.height))
             .unwrap_or((0, 0));
         table.insert(name, size.0, size.1);
@@ -734,6 +800,9 @@ fn geometry_only_scene(assets: &Assets) -> DialogScene {
             next_handle += 1;
             ids.push(Some(rt_gfx::TextureId(next_handle)));
             additive.push(false);
+            if let Some(h) = header {
+                priorities.insert(name.to_ascii_lowercase(), h.priority);
+            }
         }
     }
     let mut button_mgr = RatButtonManager::from_rat_filtered(&rat, |o| is_dialog_button(o.button_id));
@@ -741,11 +810,14 @@ fn geometry_only_scene(assets: &Assets) -> DialogScene {
     button_mgr.set_focus();
     let enter_end = u32::from(rat.fade_in).max(1);
     let exit_end = rat.end_tick().max(enter_end);
+    let (prm, prm_priorities) = crate::modes::collect_prms(assets, &names);
+    priorities.extend(prm_priorities);
     DialogScene {
         table,
         ids,
         additive,
-        prm: crate::modes::collect_prms(assets, &names).0,
+        prm,
+        priorities,
         variant_ids: BTreeMap::new(),
         ms_per_frame: 16,
         enter_end,
@@ -911,6 +983,72 @@ mod tests {
             solids[0].solid.expect("纯色四边形必须带颜色")[3],
             0x7F,
             "停驻帧的遮罩 A 必须是 0x7F"
+        );
+    }
+
+    /// ★ **压暗层必须排在框之前** —— 这是「弹窗被自己的压暗层盖住」的修复点。
+    ///
+    /// # 维护者症状
+    ///
+    /// > 退出游戏的背景遮罩是周围变暗、弹窗正常；你这个跳转的把弹窗也变暗了。
+    ///
+    /// # 原版为什么不会
+    ///
+    /// `CGMan` 的对象树比较器 `sub_6208BC20` 先比 `obj+0x0C`（= 资源文件头
+    /// `+0x08`，见 [`DialogScene::priorities`]），渲染循环 `sub_6208DA00`
+    /// 按树中序（优先级升序）画。`pdscr04.rat` / `pdscr00.rat` 两份资源的实测值
+    /// 完全一致：`pdeff00.prm` = `0x0000F000`，`pdbase.t32` = `0x0000F001`，
+    /// 按钮与文字 = `0x0000F100`。
+    ///
+    /// ⇒ **压暗层优先级最低 = 最先画 = 垫在底下**，框与文字在它上面 ⇒ 正常不暗。
+    /// 我方原先按对象数组下标画（`pdeff00.prm` 是 obj4，最后画）⇒ 压暗层
+    /// 盖住框自己。
+    ///
+    /// 钉住的决策：`sprites()` **按文件头优先级升序排序**，不是按对象下标。
+    ///
+    /// 变异：把 [`DialogScene::sprites`] 里的 `items.sort_by_key(...)` 删掉 ⇒
+    /// 本条变红（solid 落回最后一位）。
+    /// 变异：把 `priorities` 换成「按对象下标生成」⇒ 本条变红（数值对不上）。
+    #[test]
+    fn dim_layer_sorts_before_the_frame() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let scene = geometry_only_scene(&assets);
+
+        // ① 优先级来自**文件头 `+0x08`**，逐个对实测值。
+        assert_eq!(
+            scene.priorities.get("pdeff00.prm").copied(),
+            Some(0x0000_F000),
+            "`pdeff00.prm` 头 +0x08 实测 0x0000F000（压暗层优先级最低）"
+        );
+        assert_eq!(
+            scene.priorities.get("pdbase.t32").copied(),
+            Some(0x0000_F001),
+            "`pdbase.t32` 头 +0x08 实测 0x0000F001（底板比压暗层高 1）"
+        );
+        assert_eq!(
+            scene.priorities.get("pdmes04.t32").copied(),
+            Some(0x0000_F100),
+            "`pdmes04.t32` 头 +0x08 实测 0x0000F100（文字在压暗层之上）"
+        );
+
+        // ② 排序结果：实色四边形必须是**第一个**，且框的贴图全在它之后。
+        let sprites = scene.sprites();
+        let solid_at: Vec<usize> = sprites
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.solid.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            solid_at,
+            vec![0],
+            "压暗层（`pdeff00.prm`）必须排在所有框贴图**之前**，实际在 {solid_at:?}"
+        );
+        assert!(
+            sprites.len() > 1 && sprites[1..].iter().all(|s| s.solid.is_none()),
+            "压暗层之后必须全是贴图四边形（底板 / 按钮 / 文字）"
         );
     }
 

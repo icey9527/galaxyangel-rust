@@ -401,6 +401,38 @@ pub fn render_adv_layer_typed_sized_with_layout(
     sizes: &[bool],
     dl: crate::adv_driver::DialogueLayout,
 ) -> Canvas {
+    render_adv_layer_typed_sized_with_layout_highlighted(
+        font, big, state, typing, speakers, sizes, dl, None,
+    )
+}
+
+/// [`render_adv_layer_typed_sized_with_layout`] + **一行高亮**（Backlog 选中行用）。
+///
+/// `highlight = Some((row, color_index))` 时，第 `row` 行（**折行后**的行号，
+/// 与 [`DialogueLayout::line_y`] 同一套下标）的每个字形改用
+/// `color_index` 指定的 `Font.tbl` 色，行内原有的 `\c(n)` 被覆盖。
+///
+/// # 为什么单独开一个函数而不是给旧函数加参数
+///
+/// 旧函数的 5 个调用点（ADV 正文页 / 选项文字 / 其它）都不该被这件事影响，
+/// 加一个 `Option` 参数会让它们全部要改一行 `, None`。多一层包装零成本，
+/// 而且让「只有 Backlog 那条路径会高亮」在类型上就成立。
+///
+/// # 为什么高亮只改色、不改字体/透明度
+///
+/// 原版 `\c(n)` 的效果就是把该 run 的每个字形换成色表里的颜色
+/// （`fmt_font::render::color_for_index`）。打字机的逐字 alpha 与逐行字号
+/// 是**另一条**通道，两者互不影响 —— 高亮行照样要按打字机进度淡入。
+pub fn render_adv_layer_typed_sized_with_layout_highlighted(
+    font: &SystemFont,
+    big: Option<&SystemFont>,
+    state: &AdvState,
+    typing: &Typewriter,
+    speakers: Option<&crate::speakers::SpeakerNames>,
+    sizes: &[bool],
+    dl: crate::adv_driver::DialogueLayout,
+    highlight: Option<(usize, u8)>,
+) -> Canvas {
     let mut canvas = Canvas::new(SCREEN_WIDTH, SCREEN_HEIGHT);
 
     if state.finished {
@@ -409,7 +441,7 @@ pub fn render_adv_layer_typed_sized_with_layout(
 
     let lines = body_lines_with_layout(state, dl);
     let rows = body_line_sizes_with_layout(state, sizes, dl);
-    draw_body_lines_typed(&mut canvas, font, big, &lines, typing, dl, &rows);
+    draw_body_lines_typed(&mut canvas, font, big, &lines, typing, dl, &rows, highlight);
 
     // 说话人名字：原版在 (172, 349)，不参与逐字。
     //
@@ -449,6 +481,7 @@ fn draw_body_lines_typed(
     typing: &Typewriter,
     dl: crate::adv_driver::DialogueLayout,
     sizes: &[bool],
+    highlight: Option<(usize, u8)>,
 ) -> usize {
     let mut drawn = 0usize;
 
@@ -459,11 +492,18 @@ fn draw_body_lines_typed(
             (true, Some(b)) => b,
             _ => font,
         };
+        // 高亮行：整行改用色表里的那个色（行内 `\c(n)` 被覆盖）。
+        // 判据是**折行后的行号**，与 `dl.line_y(row)` 同一套下标 ——
+        // 用 `state.lines` 的项号会让「一行折成两行」时高亮跑到隔壁行。
+        let highlight_color = match highlight {
+            Some((hrow, index)) if hrow == row => Some(render::color_for_index(index)),
+            _ => None,
+        };
         let y = dl.line_y(row) as i32;
         let mut x = dl.x as i32;
         let mut index = 0usize;
         for run in &line.runs {
-            let color = render::color_for_index(run.color);
+            let color = highlight_color.unwrap_or_else(|| render::color_for_index(run.color));
             for ch in run.text.chars() {
                 let alpha = typing.alpha(row, index);
                 if alpha > 0 {
