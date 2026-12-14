@@ -1726,6 +1726,29 @@ struct AdvScene {
     /// 选项框会反复开关，每开一次就 `upload` 会把 GPU 纹理耗光
     /// （`rt-gfx` 没有回收 API），所以按名字缓存、一生只 upload 一次。
     choice_tex: std::collections::HashMap<&'static str, rt_gfx::TextureId>,
+    /// Backlog 段高亮**红底**的源图（`pasel.t32`，375×25）解码结果。
+    ///
+    /// 与 [`Self::choice_tex`] 是同一张图（选项选中行的高亮条），但那边存的是
+    /// **整张上传后的贴图句柄**，而红底要按段的宽高现拼九宫格 —— 拼图需要
+    /// 源像素，所以这里另存一份解码结果（375×25 RGBA = 37 KB，一生一次）。
+    bar_src: Option<fmt_image::Surface>,
+    /// 是否已经尝试过解码 [`Self::bar_src`]。
+    ///
+    /// 缺资源时**不要每帧重试**（`read_path` + 解码 + 打印日志会变成热路径），
+    /// 试过一次就记住结论：`true` + `bar_src == None` = 这张图在容器里没有。
+    bar_src_tried: bool,
+    /// 拼好的红底贴图缓存：`(宽, 高, 句柄)`。
+    ///
+    /// 段换了（宽高变了）就 `free_texture` + 重新 `upload`；同尺寸只
+    /// `update_texture` 原地覆盖 —— 与 [`Self::text_tex`] 同一条理由：
+    /// 每帧新建贴图会把 GPU 纹理耗光（`rt-gfx` 没有回收 API 之外的路）。
+    bar_tex: Option<(u32, u32, rt_gfx::TextureId)>,
+    /// Backlog 悬停音**决定要响**的次数（`docs/97` 口径：进入才响）。
+    ///
+    /// 为什么记一个数：听感不可断言，而 `SysSfx` 在单测里常常是 `None`。
+    /// 这个计数与「是否真的把 `play_hover()` 叫下去」解耦，测试才能同时钉住
+    /// 「跨段才响」和「同段内移动不响」两条判据（`docs/103` §11）。
+    backlog_hover_sounds: u32,
     /// 按钮贴图的 GPU 句柄缓存（**文件名 → 贴图**）。
     ///
     /// # 为什么按文件名而不是按 `Adv.tbl` 下标
@@ -2277,6 +2300,10 @@ impl AdvScene {
             choice: None,
             choice_dirty: false,
             choice_tex: std::collections::HashMap::new(),
+            bar_src: None,
+            bar_src_tried: false,
+            bar_tex: None,
+            backlog_hover_sounds: 0,
             button_tex: std::collections::HashMap::new(),
             rat_layer,
             buttons,
@@ -4095,6 +4122,59 @@ impl AdvScene {
         (canvas_row < dl.line_cap).then_some(canvas_row..canvas_row.saturating_add(1))
     }
 
+    /// 这一帧该垫的**段整块高亮底**（红条）矩形；`None` = 一个像素都不画。
+    ///
+    /// # 与 [`Self::backlog_highlight_rows`] 的关系
+    ///
+    /// 同一个「哪几行被高亮」的判据，两处消费：
+    ///
+    /// | 消费者 | 用它的方式 |
+    /// |---|---|
+    /// | [`Self::backlog_text_canvas`] | 把这几行的**字**染成选项选中色（`\c(4)`） |
+    /// | 本函数 | 把这几行的**并集**撑成一块红底，垫在字下面 |
+    ///
+    /// 选项框的选中态就是这两条通道一起走（`pasel.t32` 红条 + `\c(4)` 文字），
+    /// 维护者要的「和主界面那个按钮选择状态一样、更类似于选项」正是它。
+    ///
+    /// # 为什么用 `spans` 而不是整行宽条
+    ///
+    /// 段里每一行的字数不同（名字行常常只有两三个字），整行宽条会让
+    /// 短名字那一页顶出一条 492 px 的红带，明显不是「选中了这一句」。
+    /// 所以横向取该段所有有字行的**并集**（同 [`Self::backlog_spans`]，
+    /// 与绘制同源），纵向取首/末有字行的行盒。
+    fn backlog_bar_rect(&self) -> Option<backlog::BarRect> {
+        if !self.in_backlog {
+            return None;
+        }
+        let rows = self.backlog_highlight_rows()?;
+        let spans = self.backlog_spans();
+        backlog::segment_bar_rect(rows, &spans, adv_driver::DialogueLayout::BACKLOG)
+    }
+
+    /// 记下本帧的悬停段，并在**进入另一段**时响一次悬停音。
+    ///
+    /// # 口径：照主界面按钮的 `SetFocus`（`docs/97` §1.3）
+    ///
+    /// 主界面按钮的悬停音挂在 [`rt_rat_scene::buttons::FocusChange`] 上：
+    /// 「新获得焦点 ⇒ 播一次 `ses_0001.wav`」，「失去焦点（`Left`）不播」，
+    /// 「焦点没变不播」（`should_play_hover()`）。
+    ///
+    /// 这里没有 `CanFocus` 按钮链可走（Backlog 的段不是按钮），所以把同一
+    /// 口径套到「段号」这个焦点量上：**段号从 A 变成 B（或从无到有）⇒ 一次**；
+    /// 在同一段内逐行移动、以及指针移出文字（→ `None`）都**不响**。
+    /// 判据本身在 [`rewind::hover_enters_segment`]，这里只负责记账与播放。
+    fn note_backlog_hover(&mut self, page: Option<u32>) {
+        let entered = rewind::hover_enters_segment(self.hover_page, page);
+        self.hover_page = page;
+        if !entered {
+            return;
+        }
+        self.backlog_hover_sounds += 1;
+        if let Some(sfx) = self.sfx.as_mut() {
+            sfx.play_hover();
+        }
+    }
+
     /// 处理 Backlog 里的回跳交互。返回 `true` = 这个事件已被消费。
     ///
     /// # 拦哪些、不拦哪些
@@ -4212,7 +4292,9 @@ impl AdvScene {
             // 返回 `false`：指针位置还要往下传（`mouse_pos` 已在 `handle` 开头
             // 更新过，按钮悬停也要继续处理）。
             InputEvent::PointerMove { x, y } => {
-                self.hover_page = self.backlog_hit(x, y).map(|(page, _)| page);
+                // 悬停音是**进入段**的反馈（照主界面 `SetFocus` 口径），
+                // 同段内移动不重复响 —— 判据与播放都在 [`Self::note_backlog_hover`]。
+                self.note_backlog_hover(self.backlog_hit(x, y).map(|(page, _)| page));
                 false
             }
             // 指针离开画面 ⇒ 待点击态消失（维护者：「鼠标移开 ⇒ 消失」）。
@@ -5649,6 +5731,97 @@ impl AdvScene {
         )
     }
 
+    /// 把「当前高亮段」的红底（`pasel.t32` 九宫格）push 进精灵列表。
+    ///
+    /// # 层序：必须在**文字层之下**、Backlog 背景之上
+    ///
+    /// 调用点只有一处，在 [`Self::build_sprites`] 里、`match self.text_layer_action()`
+    /// **之前** —— `rt-gfx` 逐条画、后画的覆盖先画的，所以 push 顺序就是层序：
+    ///
+    /// ```text
+    /// 背景 → BS_WIN 窗底 + C 组按钮（`if self.ui_visible` 块里已 push）
+    ///      → ★ 本函数：段高亮红底
+    ///      → 文字层画布（同一段文字，压在红底上）
+    ///      → 遮罩 / 菜单 / 回跳弹窗（`push_above_text_layers`）
+    /// ```
+    ///
+    /// 这也正是选项框的做法：`SEL_BAR2`（`pasel.t32`）贴图在下、
+    /// 文字画布在上（[`Self::push_choice`] 与 [`Self::draw_choice_text`]）。
+    ///
+    /// # 源图与缓存
+    ///
+    /// 源图用的是选项高亮条那张（[`choice::SEL_BAR2_RESOURCE`] = `pasel.t32`），
+    /// 不另开一份资源名。拼好的贴图按「宽 × 高」缓存：换段时宽高变了才重建，
+    /// 同尺寸只 `update_texture` —— 与 [`Self::text_tex`] 同一条理由
+    /// （每帧 `upload` 会把 GPU 纹理耗光）。
+    fn push_backlog_highlight_bar(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+        let Some(rect) = self.backlog_bar_rect() else {
+            return;
+        };
+        let Some(surf) = self.ensure_bar_source().and_then(|src| {
+            backlog::nine_slice_bar(src, rect.w, rect.h)
+        }) else {
+            // 没有源图（容器里没这张图 / 解码失败）⇒ 不画。
+            // ⚠ 不退回「纯色块」：只有文字层变色的样子玩家已经看得到了，
+            // 多画一条来路不明的红带反而会掩盖资源缺失这个事实。
+            return;
+        };
+        let reused = match self.bar_tex {
+            Some((w, h, id)) if w == rect.w && h == rect.h => renderer.update_texture(id, &surf),
+            _ => {
+                if let Some((_, _, old)) = self.bar_tex.take() {
+                    renderer.free_texture(old);
+                }
+                false
+            }
+        };
+        let tex = if reused {
+            self.bar_tex.expect("刚判断过 Some").2
+        } else {
+            let id = renderer.upload(&surf);
+            self.bar_tex = Some((rect.w, rect.h, id));
+            id
+        };
+        sprites.push(SpriteDraw::new(tex, rect.x as f32, rect.y as f32));
+    }
+
+    /// 惰性解码 [`Self::bar_src`]（`pasel.t32` 375×25），只试一次。
+    ///
+    /// 缺资源时 `read_path` 会报错、解码会失败 —— 两者都**只打一行日志**，
+    /// 然后 `bar_src_tried = true` 把结论记住：这条路径在悬停期间是**每帧**
+    /// 都会走到的，每帧重读容器 + 重打日志会把「悬停」变成卡顿。
+    fn ensure_bar_source(&mut self) -> Option<&fmt_image::Surface> {
+        if !self.bar_src_tried {
+            self.bar_src_tried = true;
+            let decoded = {
+                let assets = self.assets.as_ref()?;
+                match assets.read_path(choice::SEL_BAR2_RESOURCE) {
+                    Ok(bytes) => match fmt_image::Surface::decode(&bytes) {
+                        Ok(surf) => {
+                            println!(
+                                "  Backlog 红底贴图 {} → {}×{}",
+                                choice::SEL_BAR2_RESOURCE,
+                                surf.width,
+                                surf.height
+                            );
+                            Some(surf)
+                        }
+                        Err(e) => {
+                            eprintln!("  Backlog 红底贴图解码失败：{e} → 不画红底");
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("  Backlog 红底贴图取不到（{e}）→ 不画红底");
+                        None
+                    }
+                }
+            };
+            self.bar_src = decoded;
+        }
+        self.bar_src.as_ref()
+    }
+
     fn build_sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
         // 层序（`docs/33` §6.6，代码 `0x426978`）：
         //
@@ -5905,6 +6078,19 @@ impl AdvScene {
         // 三态判据（含缓存键）全在 [`Self::text_layer_action`] 里，这里只按返回值
         // 分派。「这一帧该不该上屏」不许在渲染代码里再写一遍 —— 写在这里单测
         // 就问不到，而 2026-12-14 那条「框先没、字后没」恰恰就藏在这里。
+        //
+        // ★ Backlog 段高亮红底：**必须**在文字层之前 push（红底在下、字在上）。
+        // `rt-gfx` 逐条画、后画的覆盖先画的，所以「在文字层之前」就是「层序在下」。
+        // 它同时也压在 BS_WIN 窗底与 C 组按钮之上 —— 那一票 UI 精灵在上面的
+        // `if self.ui_visible` 块里已经 push 完了（见 [`Self::push_backlog_highlight_bar`]）。
+        //
+        // 为什么不放进 `match` 的 `Redraw` 分支：`ReuseTexture` 是热路径
+        // （文字没变时连贴图都不重建），红底若只跟着重画走，悬停换段时
+        // 文字画布必须变、红底才动 —— 而「文字没变、悬停变了」并不存在，
+        // 所以放在这里只是让层序更直白，不改变每帧结果的正确性。
+        // 反过来放在 `match` 之前还有个硬理由：`Skip`（文字层不画）时
+        // 这里照样会 `return None`（`in_backlog` 为假），不会出现「只有红带没有字」。
+        self.push_backlog_highlight_bar(&mut sprites, renderer);
         match self.text_layer_action() {
             // ── 不可见：一个字都不画 ───────────────────────────────────────
             //
@@ -13168,6 +13354,277 @@ mod tests {
             "Typing → WaitConfirm → 下一帧推进（既有语义不能变）"
         );
     }
+    // ───────── ★ 段高亮红底（enhancement：维护者要的「选项那种整块高亮底」） ─────────
+
+    /// 红底矩形 = **该段文字范围 + 内边距**（左/右 4、上/下 2）。
+    ///
+    /// 期望值现场从 [`AdvScene::backlog_spans`] 与
+    /// [`adv_text::canvas_row_range_of_items`] 算出来 —— 与生产代码**同源**
+    /// 而不是抄一组写死的数：真要把 `backlog_spans` 改成别的度量，
+    /// 这条会跟着变，但若 `segment_bar_rect` 自己少加/多加内边距，四条断言里
+    /// 对应的那一条立刻红。
+    ///
+    /// 变异：`BAR_PAD_X` 改 2 / `BAR_PAD_Y` 改 0 ⇒ 左右或上下断言变红。
+    #[test]
+    fn backlog_bar_rect_covers_the_hovered_segment_with_padding() {
+        let Some(font) = backlog_test_font() else {
+            return;
+        };
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        scene.font = Some(font);
+        for i in 0..3u32 {
+            scene
+                .backlog
+                .push_page(Some("姓名"), &[format!("行{i}"), format!("続き{i}")]);
+        }
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
+        let segs = scene.backlog_segments();
+        assert!(segs.len() >= 2, "前提：窗口里至少两段");
+        let (page, first_item, last_item) = segs[1];
+        let (x, y) = point_on_item(&scene, first_item);
+        scene.handle(InputEvent::PointerMove { x, y });
+        assert_eq!(scene.hover_page, Some(page), "前提：指到了第二段");
+
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        let (items, _) = scene.backlog_view();
+        let rows = adv_text::canvas_row_range_of_items(&items, first_item, last_item, dl)
+            .expect("段必须能换算成画布行区间");
+        let spans = scene.backlog_spans();
+        let mut left = f32::INFINITY;
+        let mut right = f32::NEG_INFINITY;
+        let mut first = None;
+        let mut last = 0usize;
+        for row in rows {
+            let (x1, x2) = spans[row];
+            if x2 > x1 {
+                first.get_or_insert(row);
+                last = row;
+                left = left.min(x1);
+                right = right.max(x2);
+            }
+        }
+        let first = first.expect("前提：这一段必须至少有一行字");
+
+        let bar = scene.backlog_bar_rect().expect("悬停段必须有红底");
+        // ⚠ 内边距写成字面量（4 / 2）：引用 `backlog::BAR_PAD_X` 就成了
+        // 「用常量断言常量」，把常量改小测试仍绿 —— 要钉的是那个**值**。
+        assert_eq!(
+            bar.x,
+            left.floor() as i32 - 4,
+            "红底左缘 = 段内最左字 − 4 px"
+        );
+        assert_eq!(
+            bar.right(),
+            right.ceil() as i32 + 4,
+            "红底右缘 = 段内最右字 + 4 px"
+        );
+        assert_eq!(
+            bar.y,
+            dl.line_y(first) as i32 - 2,
+            "红底上缘 = 首个有字行行盒上缘 − 2 px"
+        );
+        assert_eq!(
+            bar.bottom(),
+            dl.line_y(last) as i32 + dl.line_height as i32 + 2,
+            "红底下缘 = 末个有字行行盒下缘 + 2 px（页尾空槽不算）"
+        );
+    }
+
+    /// 没有悬停、也没有键盘选中 ⇒ **一条红底都不画**；第一次按 ↓ 才有；
+    /// 指针移开文字又回到没有。
+    ///
+    /// 这是上一轮「默认高亮必须消失」在**红底这条通道**上的同一条判据
+    /// （文字变色的通道由 `backlog_has_no_highlight_on_open_…` 钉住）。
+    ///
+    /// 变异：让 `backlog_bar_rect` 在 `backlog_highlight_rows()` 返回 `None`
+    /// 时兜底到「第 0 行」⇒ 第一条断言变红。
+    #[test]
+    fn backlog_draws_no_red_bar_without_hover_or_selection() {
+        let Some(font) = backlog_test_font() else {
+            return;
+        };
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        scene.font = Some(font);
+        for i in 0..3u32 {
+            scene.backlog.push_page(Some("姓名"), &[format!("行{i}")]);
+        }
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
+        assert_eq!(
+            scene.backlog_bar_rect(),
+            None,
+            "刚打开：没有悬停、也没有键盘选中 ⇒ 一条红底都不画"
+        );
+
+        // 第一次按 ↓ 点亮「最新一处有字行」⇒ 红底只罩那一行。
+        scene.handle(InputEvent::Down);
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        let bar = scene
+            .backlog_bar_rect()
+            .expect("第一次按 ↓ 点亮一行 ⇒ 必须有红底");
+        assert_eq!(
+            bar.h as i32,
+            dl.line_height as i32 + 4,
+            "单行红底高 = 行高 24 + 上下内边距 2+2"
+        );
+
+        // 悬停到某段 ⇒ 有；移到文字的右边 ⇒ 没有（焦点变空，红底跟着消失）。
+        let segs = scene.backlog_segments();
+        let (page, first_item, _) = segs[1];
+        let (x, y) = point_on_item(&scene, first_item);
+        scene.handle(InputEvent::PointerMove { x, y });
+        assert_eq!(scene.hover_page, Some(page));
+        assert!(
+            scene.backlog_bar_rect().is_some(),
+            "悬停某段 ⇒ 必须画红底"
+        );
+        scene.handle(InputEvent::PointerMove {
+            x: backlog::BS_WIN_RIGHT - 1.0,
+            y,
+        });
+        assert_eq!(scene.hover_page, None);
+        // 此时键盘选中仍在 ⇒ 红底退回「那一行」，不是整段。
+        let back = scene
+            .backlog_bar_rect()
+            .expect("指针离开后键盘那一行仍在 ⇒ 红底还在");
+        assert_eq!(
+            back.h as i32,
+            dl.line_height as i32 + 4,
+            "指针离开文字后红底退回键盘选中的那一行"
+        );
+    }
+
+    /// ★ 悬停音**只在进入某一段**时响一次；同段内移动、离开文字都不响。
+    ///
+    /// # 口径（照主界面按钮的 `SetFocus`）
+    ///
+    /// `0x62093A70` 的 `SetFocus` 才发 `0x484A(0,0)` → `PlaySysSE(0)`
+    /// （`ses_0001.wav`），`KillFocus` 不发（`docs/97` §1.3）。
+    /// 所以这里是「段号从 A 变成 B」才算一次，而不是「指针动一次响一次」。
+    ///
+    /// # 为什么用静音 `SysSfx` 而不是只听日志
+    ///
+    /// `SysSfx::open_with(Err(..))` 的 `per_kind` 计数**照常累加**，
+    /// 所以这条能同时断言「计数 = 2」与「走的确实是悬停入口
+    /// （`se_id = 0`），不是确认/取消」，且不碰声卡、不起线程。
+    ///
+    /// 变异：把 [`AdvScene::note_backlog_hover`] 里的
+    /// `hover_enters_segment` 换成「指针一动就响」⇒ 同段内那条断言变红。
+    #[test]
+    fn backlog_hover_sound_fires_only_when_entering_another_segment() {
+        let Some(font) = backlog_test_font() else {
+            return;
+        };
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        scene.font = Some(font);
+        scene.attach_sfx(Some(crate::audio::sys_sfx::SysSfx::open_with(Err(
+            "测试用：没有容器（per_kind 计数照走）".to_owned(),
+        ))));
+        for i in 0..3u32 {
+            scene
+                .backlog
+                .push_page(Some("姓名"), &[format!("行{i}"), format!("続き{i}")]);
+        }
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
+        assert_eq!(
+            scene.backlog_hover_sounds, 0,
+            "打开 Backlog 本身不响：还没有进入任何段"
+        );
+
+        let segs = scene.backlog_segments();
+        assert!(segs.len() >= 2, "前提：至少两段");
+        let (page_a, first_a, last_a) = segs[1];
+        let (x, y) = point_on_item(&scene, first_a);
+        scene.handle(InputEvent::PointerMove { x, y });
+        assert_eq!(scene.hover_page, Some(page_a));
+        assert_eq!(scene.backlog_hover_sounds, 1, "进入某一段 ⇒ 响一次");
+
+        // 同一段内换一行（名字行 → 正文行）：段号没变 ⇒ 不重复响。
+        assert!(last_a > first_a, "前提：这一段不止一行");
+        let (x2, y2) = point_on_item(&scene, last_a);
+        scene.handle(InputEvent::PointerMove { x: x2, y: y2 });
+        assert_eq!(scene.hover_page, Some(page_a), "同段内移动后仍是这一段");
+        assert_eq!(scene.backlog_hover_sounds, 1, "同段内移动不许重复响");
+
+        // 移出文字：焦点变空，按 `KillFocus` 口径不发音效。
+        scene.handle(InputEvent::PointerMove {
+            x: backlog::BS_WIN_RIGHT - 1.0,
+            y,
+        });
+        assert_eq!(scene.hover_page, None);
+        assert_eq!(
+            scene.backlog_hover_sounds, 1,
+            "离开文字不响（KillFocus 不发音效）"
+        );
+
+        // 进入另一段：再响一次。
+        let (page_b, first_b, _) = *segs
+            .iter()
+            .find(|s| s.0 != page_a)
+            .expect("前提：窗口里还有别的段");
+        let (bx, by) = point_on_item(&scene, first_b);
+        scene.handle(InputEvent::PointerMove { x: bx, y: by });
+        assert_eq!(scene.hover_page, Some(page_b), "前提：指到了另一段");
+        assert_eq!(scene.backlog_hover_sounds, 2, "进入另一段必须再响一次");
+
+        // 与真正播放入口对账：只走悬停那一路，一共 2 次。
+        let mut sfx = scene.take_sfx().expect("前提：上面挂了静音音效");
+        let counts = sfx.play_counts();
+        sfx.stop_all();
+        assert_eq!(
+            counts,
+            (2, 0, 0),
+            "只该走悬停入口（ses_0001.wav）两次，确认/取消一路都不许被叫到"
+        );
+    }
+
+    /// ★ 红底必须**在文字层之下**、Backlog 背景之上 —— push 顺序即层序。
+    ///
+    /// `rt-gfx` 逐条画、后画的覆盖先画的（`docs/33` §6.6 的同一套约定），
+    /// 所以「谁先 push」就是「谁在下」。这条用源码结构断言，理由与
+    /// `build_sprites_appends_dialog_sprites_after_the_text_layer` 相同：
+    /// 真正跑 `build_sprites` 要 GPU 渲染器，单测里造不出来。
+    ///
+    /// 变异：把 `push_backlog_highlight_bar` 的调用挪到 `match` 之后
+    /// ⇒ 红带盖住文字 ⇒ 本条变红。
+    #[test]
+    fn backlog_red_bar_sprite_is_pushed_below_the_text_layer() {
+        const SRC: &str = include_str!("mod.rs");
+        // 只扫生产代码：测试区里这些字面量本身也会被 `matches` 数进去。
+        let cut = SRC.find("#[cfg(test)]").expect("mod.rs 必须有测试区");
+        let prod = &SRC[..cut];
+        let start = prod
+            .find("fn build_sprites(&mut self, renderer: &mut Renderer)")
+            .expect("`build_sprites` 必须还在");
+        let end = prod
+            .find("fn push_above_text_layers(")
+            .expect("收尾函数必须还在");
+        let body = &prod[start..end];
+
+        const BAR_CALL: &str = "self.push_backlog_highlight_bar(&mut sprites, renderer);";
+        assert_eq!(
+            body.matches(BAR_CALL).count(),
+            1,
+            "红底的 push 点必须**唯一**（两处就会画出两条红带）"
+        );
+        let bar_at = body.find(BAR_CALL).expect("刚数过一处");
+        let text_at = body
+            .find("match self.text_layer_action()")
+            .expect("文字层三态分派必须还在");
+        let ui_at = body
+            .find("sprites.extend(ui);")
+            .expect("UI 精灵（BS_WIN 窗底 + C 组按钮）的 push 点必须还在");
+        assert!(
+            ui_at < bar_at,
+            "红底必须压在 Backlog 背景（BS_WIN 窗底/按钮）之上 —— 它是在 UI 之后 push 的"
+        );
+        assert!(
+            bar_at < text_at,
+            "红底必须在**文字层之下**：放在 `match self.text_layer_action()` 之后 push 就会盖住字"
+        );
+    }
 }
 #[cfg(test)]
 mod page_cursor_wiring_tests {
@@ -14089,4 +14546,5 @@ mod rewind_tests {
             "BGM 的判据必须走 `PageSnapshot::bgm_restore`（同号不重播），不许在这里再写一份"
         );
     }
+
 }

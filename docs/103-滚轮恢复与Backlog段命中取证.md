@@ -327,3 +327,116 @@ location: 提交那一轮的 handle_backlog_rewind 里 `InputEvent::Confirm => {
 ```
 
 同时推进 `LEDGER_BASELINE_COMMIT`。
+
+---
+
+## 10. 2026-12-14（第三轮）：把「只变字色」升级成 **选项那种整块高亮底**
+
+维护者：
+
+> 「要和**主界面那个按钮选择状态是一样的**，更类似于**选项**」
+> 「如果那个区域能**变红**更好，**可能需要画图**？」
+
+### 10.1 路线：**九宫格贴图**（不是纯色块，也不是单行微缩）
+
+`pasel.t32`（`gadat032.pak`，375×25）就是选项选中行那条红底 —— 与
+`choice` 模块的 `SEL_BAR2` **同一张资源**（复用
+[`choice::SEL_BAR2_RESOURCE`]，不新增资源名字面量）。
+
+探针实测（上一轮，`_tmp` 记录）：
+
+| 区域 | 内容 | 能否拼 |
+|---|---|---|
+| `x=0..24` | 抗锯齿圆角 + 竖向高光，alpha 217 | **左帽**，只用这一份 |
+| `x≈25..119` / `x≈250..349` | 纯色 `152,43,23,217`（逐像素 ±1~2 抖动） | 只有 `250..349` 用作**中段平铺源** |
+| `x≈120..245` | 一道横向高光/渐变鼓包（R 从 152 爬到 254） | **绝不可**拉进中段 |
+| `x≈350..375` | 亮度回升 + 10 px 斜切收尾 | **右帽** |
+| `y=0` / `y=24` | alpha **255** 的不透明描边 | 上/下各 1 px，原样取 |
+| `y=1..23` | alpha 217 | 中间取 `y=12` 那一行平铺 |
+
+映射（`backlog::nine_slice_bar`，逐像素拷贝、零插值）：
+
+```text
+列：x < 24         → 源 x
+    x + 25 >= w    → 350 + (x - (w-25))     （右帽右侧对齐，斜切保留）
+    其余           → 250 + ((x-24) % 100)   （100 px 周期平铺）
+行：y == 0 → 源 y=0 ；y == h-1 → 源 y=24 ；其余 → 源 y=12
+```
+
+- 宽度不足时**截取不压缩**：`w <= 24` 取左帽前 `w` 列；`24 < w < 49` 右帽左移相接。
+- **没有**用「单行按 24/25 纵向微缩」那条许可：纵向三段本来就能拼任意高度
+  （中间行是纯色），微缩只会白丢一行描边。
+
+### 10.2 几何：段文字矩形 + 内边距（与 `row_spans` 同源，不另算一套）
+
+`backlog::segment_bar_rect(rows, spans, DialogueLayout::BACKLOG)`：
+
+| 量 | 来源 |
+|---|---|
+| `rows` | [`AdvScene::backlog_highlight_rows`]（悬停 = 整段；否则 = 键盘那一行） |
+| 横向 | 该段**有字行** `spans[row] = (x1, x2)` 的并集（`adv_text::row_spans`，与绘制同一套 `advance` 累加） |
+| 纵向 | 首/末**有字**行的行盒 `y0 + 24k`，行高取自 `DialogueLayout::BACKLOG` |
+| 内边距 | 左右 **4 px**、上下 **2 px** —— **审美选择**，非逆向常数（见常量注释） |
+| 夹取 | 夹进 `BS_WIN`（`x 61..584`、`y 7..461`），夹完退化则不画 |
+
+页尾空槽（`spans` 退化成 `x1 == x2`）**不参与并集**，否则红底会往下多撑 24 px。
+三者皆 `None`（无悬停、无键盘选中）⇒ 红底与字色**都不出现**。
+
+> 已知边界：大字（40 px）行按 46 **字节**折行，最长可顶到 `BS_WIN` 右边 584，
+> 此时红底右缘会与 C 组 `↑/↓` 按钮（`x=566..`）在 `y=342/370` 两行重叠。
+> 20 px 正文行的实际宽度上界约 552 < 566，**常规字号不重叠**。
+> 不复刻原版（原版没有这个高亮），也不再猜一个「按钮左缘」常量。
+
+### 10.3 层序：push 顺序即层序（在文字之下）
+
+`build_sprites` 里唯一一处：
+
+```text
+背景 → if ui_visible { BS_WIN 窗底 + C 组按钮 + ... }   （已有）
+     → push_backlog_highlight_bar(..)                    （★ 本函数：红底）
+     → match text_layer_action() { … 文字画布 … }         （已有）
+     → push_above_text_layers(..)  （遮罩 / 菜单 / 回跳框）
+```
+
+`rt-gfx` 逐条画、后画的覆盖先画的，所以「在文字层 match 之前 push」==
+「画在字下面」。与选项框同构：`SEL_BAR2` 贴图在下、文字画布在上。
+
+### 10.4 测试
+
+| 测试 | 钉住 |
+|---|---|
+| `segment_bar_rect_pads_the_segment_text_box_by_four_and_two` | 内边距 = 4/4/2/2（**字面量**断言，不引用常量） |
+| `segment_bar_rect_does_not_take_the_blank_page_tail_slot` | 页尾空槽不撑高 |
+| `segment_bar_rect_is_none_when_the_segment_has_no_text` | 空槽段不画 / 空区间不画 / 越界行无字 |
+| `nine_slice_bar_tiles_the_flat_region_and_never_stretches_the_highlight` | 中段逐列来自 `[250,350)`、整条不出现高光鼓包像素、上/下描边取 `y=0/24` |
+| `nine_slice_bar_truncates_a_narrow_segment_instead_of_squeezing_it` | 窄段截取不压缩 |
+| `nine_slice_bar_rejects_a_source_that_is_not_the_measured_one` | 源图尺寸不对不硬拼 |
+| `backlog_bar_rect_covers_the_hovered_segment_with_padding` | 段矩形 = `row_spans` 并集 + 4/2（与生产代码同源） |
+| `backlog_draws_no_red_bar_without_hover_or_selection` | 无选中 ⇒ 一条红底都没有；单行高 = 24+4 |
+| `backlog_red_bar_sprite_is_pushed_below_the_text_layer` | **sprite 顺序**：UI 之后、文字层之前，且 push 点唯一 |
+
+变异（逐条变红，实测输出见交付报告）：`BAR_PAD_X` 4→2 / 九宫格中段起点
+`250`→`24` / 悬停音改成「一动就响」/ `backlog_highlight_rows()` 落空时兜底
+`0..1` / 把红底 push 挪到 `match` 之后。
+
+---
+
+## 11. 悬停音：照主界面 `SetFocus` 的口径
+
+- 主界面按钮：`SetFocus`（`0x62093A70`）才 `PostMessageA(hwnd, 0x484A, 0, 0)`
+  → `PlaySysSE(0)`（`ses_0001.wav`）；`KillFocus`（`0x62093AE0`）**不发**
+  （`docs/97` §1.3(1)(4)）。即
+  [`rt_rat_scene::buttons::FocusChange::should_play_hover`]：
+  「新获得焦点」才响，「焦点没变 / 变空」不响。
+- Backlog 的段不是按钮、没有 `CanFocus` 链，所以把「焦点」落到**段号**上：
+  [`rewind::hover_enters_segment(previous, current)`] ——
+  `None → Some(x)` 或 `Some(a) → Some(b)`（`a != b`）⇒ 响一次；
+  同段内换行、移出文字 ⇒ 不响。
+- 播放入口 [`crate::audio::sys_sfx::SysSfx::play_hover`]（`se_id = 0`），与
+  `menu` / `title` 走同一个命名入口，`play_counts()` 分得清三路。
+- 计数 [`AdvScene::backlog_hover_sounds`] 记「决定要响」的次数：`SysSfx` 在单测里
+  常常是 `None`，听感不可断言 —— 计数让「跨段才响一次」可测，另有一条用
+  `SysSfx::open_with(Err(..))` 的静音音效对账「真的只走了悬停入口 2 次」。
+
+测试：`backlog_hover_sound_fires_only_when_entering_another_segment`
+（进入 = 1 次；同段内移动仍 1；移出文字仍 1；进入另一段 = 2；`play_counts() == (2,0,0)`）。

@@ -84,6 +84,34 @@ pub(crate) struct RewindState {
     pending: Option<Pending>,
 }
 
+/// 指针从「上一段」移到「这一段」时，该不该响一次悬停音（`se_id = 0`）。
+///
+/// # 口径照搬主界面按钮的 `SetFocus`（`docs/97` §1.3）
+///
+/// 原版按钮的悬停音**不是**「鼠标在按钮上就持续响」，而是
+/// `SetFocus`（`0x62093A70`）里发 `PostMessageA(hwnd, 0x484A, 0, 0)` →
+/// `PlaySysSE(0)`（`ses_0001.wav`）；`KillFocus` **不发音效**。
+/// 也就是：
+///
+/// * 进入一个新焦点 ⇒ 响**一次**；
+/// * 焦点不变（在同一行上蹭来蹭去）⇒ **不响**；
+/// * 焦点变空（移出可点区域）⇒ **不响**（`KillFocus` 那一半）。
+///
+/// Backlog 的段不是按钮，没有 `CanFocus` 链，所以把「焦点」落到**段号**
+/// 这个量上：`Some(a) → Some(b)`（`a != b`）或 `None → Some(_)` 才算进入。
+/// `None → None` / `Some(_) → None` / `Some(a) → Some(a)` 都不响。
+///
+/// 为什么不直接复用 [`rt_rat_scene::buttons::FocusChange`]：它带的是
+/// **按钮 id**（`i32`），而段号是 `u32` 且「没有段」是 `None` —— 硬套一个
+/// 无关类型只会让「段」和「按钮」在类型层面假装同一件事。反正判据只有一行，
+/// 写在段语义的地方、加注释对齐口径，比借类型更清楚。
+pub(crate) fn hover_enters_segment(previous: Option<u32>, current: Option<u32>) -> bool {
+    match current {
+        None => false,
+        Some(page) => previous != Some(page),
+    }
+}
+
 /// 已单击/回车选定、等玩家在弹窗上点按钮的那一次回跳。
 #[derive(Debug, Clone)]
 struct Pending {

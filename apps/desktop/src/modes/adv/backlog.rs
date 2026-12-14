@@ -939,6 +939,217 @@ pub(crate) fn gbk_name_prefix(text: &str, max_bytes: usize) -> &str {
 /// 的命中矩形都不会越过它（见 [`row_at`]）。
 pub(crate) const BS_WIN_RIGHT: f32 = 584.0;
 
+/// `BS_WIN` 的另外三条边（同一张 `pabwin.t32` 的头：`x=61 y=7 w=523 h=454`）。
+///
+/// 红底矩形要夹在这四条边里 —— 它画的是**窗内的底衬**，越出窗就等于
+/// 画到了按钮栏/立绘上（`docs/103` §10）。
+pub(crate) const BS_WIN_LEFT: i32 = 61;
+pub(crate) const BS_WIN_TOP: i32 = 7;
+pub(crate) const BS_WIN_BOTTOM: i32 = 461;
+
+// ─────────────── 段高亮红底（`pasel.t32` 九宫格，enhancement） ───────────────
+
+/// 红底相对**段内文字矩形**的横向内边距（px）。
+///
+/// ⚠ 这是**审美选择**，不是逆向出来的常数：原版没有 Backlog 高亮这回事
+/// （回跳/高亮整套都是 enhancement，见 `docs/103`）。取 4 px 是因为
+/// 红条左右各露出一小圈底衬才像「选项那种整块高亮」，正好也把
+/// `pasel.t32` 左帽（24 px 抗锯齿圆角）最外侧那一两像素的柔边带出去，
+/// 不至于让圆角被字的墨迹压住。
+pub(crate) const BAR_PAD_X: i32 = 4;
+
+/// 上下内边距（px）。同样是**审美选择**。
+///
+/// 行高 24、字形实际高度约 20 ⇒ 上下各 2 px 就是「字在条子里居中」，
+/// 而且 `pasel.t32` 的上/下各 1 px 是 alpha 255 的不透明描边（y=0 / y=24），
+/// 留 2 px 才不会让描边紧贴字的顶/底。
+pub(crate) const BAR_PAD_Y: i32 = 2;
+
+/// 红底矩形（屏坐标，左上角 + 尺寸），单位整数像素（贴图必须整数尺寸）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BarRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl BarRect {
+    /// 右边界（开区间）
+    pub(crate) fn right(&self) -> i32 {
+        self.x + self.w as i32
+    }
+    /// 下边界（开区间）
+    pub(crate) fn bottom(&self) -> i32 {
+        self.y + self.h as i32
+    }
+}
+
+/// 「当前高亮的段」该垫一条多大的红底。
+///
+/// # 几何：段文字矩形 + 内边距（不另算一套度量）
+///
+/// * 横向：`spans[row]` 是此刻**真的画出来的字**的范围
+///   （[`crate::adv_text::body_row_spans`]，与绘制同一套 `advance` 累加），
+///   段 = 这些行的并集 ⇒ `[min x1, max x2)`；
+/// * 纵向：`rows` 里**有字**的首/末画布行，行盒取自
+///   [`crate::adv_driver::DialogueLayout::BACKLOG`]（`y0 + 24k`），
+///   所以「画在哪」与「红底垫在哪」不可能错开一格。
+///
+/// 没有字的行（页尾空槽 / 纯转义行，`spans[row]` 退化成 `x1 == x2`）
+/// **不参与并集**：否则页尾那个空槽会把红底往下多撑 24 px。
+///
+/// # 为什么 `None`
+///
+/// `rows` 为空 / 全是空行 ⇒ 没有「段」可垫 ⇒ 一个像素都不画。
+/// 没有悬停、也没有键盘选中时
+/// [`crate::modes::adv::AdvScene::backlog_highlight_rows`] 返回 `None`，
+/// 红底自然也不存在（维护者：「这个光标**应该是不存在**才对」）。
+///
+/// # 夹到 `BS_WIN`
+///
+/// 内边距加完可能越出 `pabwin.t32`（40 px 大字的一行本来就能顶到 584），
+/// 这里按窗口四条边夹一次 —— 夹完若退化（宽或高 <= 0）也不画。
+pub(crate) fn segment_bar_rect(
+    rows: core::ops::Range<usize>,
+    spans: &[(f32, f32)],
+    layout: crate::adv_driver::DialogueLayout,
+) -> Option<BarRect> {
+    let mut left = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    let mut first: Option<usize> = None;
+    let mut last = 0usize;
+    for row in rows {
+        let Some(&(x1, x2)) = spans.get(row) else {
+            continue;
+        };
+        // 没有字（页尾空槽 / 纯转义行）⇒ 不参与并集，也不撑高。
+        if !(x2 > x1) {
+            continue;
+        }
+        if first.is_none() {
+            first = Some(row);
+        }
+        last = row;
+        left = left.min(x1);
+        right = right.max(x2);
+    }
+    let first = first?;
+
+    let line_h = layout.line_height as i32;
+    let top = layout.y0 as i32 + line_h * first as i32;
+    let bottom = layout.y0 as i32 + line_h * (last as i32 + 1);
+
+    // 字形范围向外取整到像素，再各加内边距：这样「红底一定包住墨迹」，
+    // 不会因为 advance 是 f32 而漏掉右边缘那半个像素。
+    let x1 = left.floor() as i32 - BAR_PAD_X;
+    let x2 = right.ceil() as i32 + BAR_PAD_X;
+    let y1 = top - BAR_PAD_Y;
+    let y2 = bottom + BAR_PAD_Y;
+
+    let x1 = x1.max(BS_WIN_LEFT);
+    let x2 = x2.min(BS_WIN_RIGHT as i32);
+    let y1 = y1.max(BS_WIN_TOP);
+    let y2 = y2.min(BS_WIN_BOTTOM);
+    if x2 <= x1 || y2 <= y1 {
+        return None;
+    }
+    Some(BarRect {
+        x: x1,
+        y: y1,
+        w: (x2 - x1) as u32,
+        h: (y2 - y1) as u32,
+    })
+}
+
+/// `pasel.t32`（375×25）实测可用的三段横向切片，下标都是**源图像素列**。
+///
+/// 依据（`docs/103` §10 的探针表）：这张图**内部不均匀**，
+/// 整张拉伸会把 `x≈120..245` 那道横向高光鼓包和右侧斜切拉成一片糊。
+///
+/// | 名字 | 列范围 | 内容 |
+/// |---|---|---|
+/// | [`BAR_LEFT_CAP`] | `[0, 24)` | 抗锯齿圆角 + 竖向高光（唯一允许出现在左端的） |
+/// | [`BAR_FLAT`] | `[250, 350)` | 纯色 `152,43,23,217`（±1~2 抖动）⇒ **唯一可平铺段** |
+/// | [`BAR_RIGHT_CAP`] | `[350, 375)` | 亮度回升 + 10 px 斜切收尾 |
+pub(crate) const BAR_LEFT_CAP: (u32, u32) = (0, 24);
+pub(crate) const BAR_FLAT: (u32, u32) = (250, 350);
+pub(crate) const BAR_RIGHT_CAP: (u32, u32) = (350, 375);
+
+/// 纵向三段：上/下各 1 px 是 alpha 255 的不透明描边，中间取一行平铺。
+pub(crate) const BAR_TOP_ROW: u32 = 0;
+pub(crate) const BAR_MID_ROW: u32 = 12;
+pub(crate) const BAR_BOTTOM_ROW: u32 = 24;
+
+/// 把 `pasel.t32`（375×25）按**九宫格**拼成 `w × h` 的红底。
+///
+/// # 为什么必须九宫格，不许整张拉伸
+///
+/// 这张图是「选项那一行」的实心红条（375×25），**内部不均匀**：
+/// 左端是抗锯齿圆角 + 竖向高光，中段偏左有一道横向高光鼓包（R 从 152 爬到
+/// 254），右端亮度回升并以 10 px 斜切收尾。整张缩放到段宽（最短的一段只有
+/// 几十 px）会把圆角压成一条竖线、把斜切糊成噪点 —— 维护者要的是
+/// 「像选项那种整块高亮」，不是一块红色糊糊。
+///
+/// # 映射规则（逐像素拷贝，没有任何插值/缩放）
+///
+/// ```text
+/// 列：x < 24        → 源 x            （左帽，原样）
+///     x + 25 >= w   → 350 + (x-(w-25))（右帽，右侧对齐 ⇒ 斜切收尾保留）
+///     其余          → 250 + ((x-24) % 100)（中段**平铺**，周期 100）
+/// 行：y == 0        → 源 y=0          （1 px 不透明描边）
+///     y == h-1      → 源 y=24         （1 px 不透明描边）
+///     其余          → 源 y=12         （纯色行平铺，行高随意）
+/// ```
+///
+/// 宽度不够（`w <= 49`）时右帽左移与左帽相接，**只截取不压缩**；
+/// `w <= 24` 时直接截左帽的前 `w` 列。
+///
+/// 返回 `None`：源图不是实测的 375×25（或更小），或 `w`/`h` 为 0。
+pub(crate) fn nine_slice_bar(
+    src: &fmt_image::Surface,
+    w: u32,
+    h: u32,
+) -> Option<fmt_image::Surface> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if src.width < BAR_RIGHT_CAP.1 || src.height <= BAR_BOTTOM_ROW {
+        return None;
+    }
+    let (cap_l, cap_r) = (BAR_LEFT_CAP.1, BAR_RIGHT_CAP.1 - BAR_RIGHT_CAP.0);
+    let flat_len = BAR_FLAT.1 - BAR_FLAT.0;
+    let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+    for y in 0..h {
+        let sy = if y == 0 {
+            BAR_TOP_ROW
+        } else if y + 1 == h {
+            BAR_BOTTOM_ROW
+        } else {
+            BAR_MID_ROW
+        };
+        for x in 0..w {
+            let sx = if w <= cap_l || x < cap_l {
+                // 左帽；比左帽还窄时截前几列（绝不压缩圆角）。
+                x
+            } else if x + cap_r >= w {
+                // 右帽右侧对齐（含 `w` 刚好放下左右两帽的退化情形）。
+                BAR_RIGHT_CAP.0 + (x - (w - cap_r))
+            } else {
+                BAR_FLAT.0 + (x - cap_l) % flat_len
+            };
+            let si = ((sy as usize) * (src.width as usize) + (sx as usize)) * 4;
+            let di = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            pixels[di..di + 4].copy_from_slice(&src.pixels[si..si + 4]);
+        }
+    }
+    Some(fmt_image::Surface {
+        width: w,
+        height: h,
+        pixels,
+    })
+}
+
 /// 把一次鼠标单击的 640×480 设计坐标换算成 Backlog 的**可见行号**（0 起）。
 ///
 /// # 版式来源（不是另写一份常量）
@@ -1776,5 +1987,258 @@ mod rewind_tests {
         assert_eq!(with.cursors(), without.cursors());
         assert_eq!(with.snapshot_count(), 3);
         assert_eq!(without.snapshot_count(), 0, "不带快照的推入不占快照格");
+    }
+
+}
+
+/// 段高亮红底的几何与九宫格拼图（`pasel.t32`，enhancement）。
+///
+/// 单独一个测试模块而不是塞进 `rewind_tests`：那边管的是回跳/选中状态，
+/// 这边管的是**画出来的矩形与像素**（普通单元测试，零 GPU、零资源）。
+#[cfg(test)]
+mod bar_tests {
+    use super::*;
+
+    // ───────── Backlog 段高亮红底（`pasel.t32` 九宫格，enhancement） ─────────
+
+    /// 段高亮红底 = **该段文字矩形 + 内边距**（左/右 4、上/下 2）。
+    ///
+    /// 四个数各一条断言：任何一条变了（比如左右取 2、上下取 0），
+    /// 维护者看到的红条就会「贴字」或「离字太远」。
+    ///
+    /// 变异：`BAR_PAD_X` 改成别的值 / `segment_bar_rect` 用整行宽条
+    /// ⇒ 左右两条断言立刻红。
+    #[test]
+    fn segment_bar_rect_pads_the_segment_text_box_by_four_and_two() {
+        let dl = crate::adv_driver::DialogueLayout::BACKLOG;
+        // 第 2、3 行有字，宽度不同 —— 段矩形取并集 `[92, 212)`。
+        let mut spans = vec![(dl.x as f32, dl.x as f32); dl.line_cap];
+        spans[2] = (92.0, 212.0);
+        spans[3] = (92.0, 140.0);
+        let bar = segment_bar_rect(2..4, &spans, dl).expect("段里有字 ⇒ 必须有红底");
+        // ⚠ 这四条里的 `4` / `2` **故意写成字面量**，不引用 `BAR_PAD_X` /
+        // `BAR_PAD_Y`：引用了就等于「用常量断言常量」，把常量改成 2 / 0
+        // 测试照样绿。要钉住的恰恰是「内边距是 4 / 2 这个**值**」。
+        assert_eq!(bar.x, 92 - 4, "左内边距必须正好 4 px");
+        assert_eq!(bar.right(), 212 + 4, "右内边距必须正好 4 px");
+        assert_eq!(
+            bar.y,
+            (dl.y0 as i32 + dl.line_height as i32 * 2) - 2,
+            "上内边距必须正好 2 px（行盒上缘 36 + 24*2）"
+        );
+        assert_eq!(
+            bar.bottom(),
+            (dl.y0 as i32 + dl.line_height as i32 * 4) + 2,
+            "下内边距必须正好 2 px（末行行盒下缘 36 + 24*4）"
+        );
+    }
+
+    /// 页尾空槽**不撑高**红底：只按有字的行算并集。
+    ///
+    /// 环缓冲里每一页都是 `[名字行][正文…][页尾空槽]`，空槽的 `span`
+    /// 退化成 `(92, 92)`。若把它也算进并集，红条会往下多出整整 24 px ——
+    /// 玩家看到的是「高亮带底下空了一大截」。
+    #[test]
+    fn segment_bar_rect_does_not_take_the_blank_page_tail_slot() {
+        let dl = crate::adv_driver::DialogueLayout::BACKLOG;
+        let mut spans = vec![(dl.x as f32, dl.x as f32); dl.line_cap];
+        spans[5] = (92.0, 200.0);
+        spans[6] = (92.0, 160.0);
+        // 第 7 行是页尾空槽：(92, 92)，不许参与并集。
+        let bar = segment_bar_rect(5..8, &spans, dl).expect("段里有字 ⇒ 必须有红底");
+        assert_eq!(
+            bar.bottom(),
+            dl.y0 as i32 + dl.line_height as i32 * 7 + 2,
+            "空槽不参与并集：红底底边只到第 6 行行盒下缘（204）+ 2"
+        );
+    }
+
+    /// 全是空槽的一段 / 空区间 ⇒ **一条红底都不画**。
+    ///
+    /// 变异：把 `segment_bar_rect` 里 `if !(x2 > x1) { continue; }` 删掉
+    /// ⇒ 空槽也会给出 `x == 92` 的退化并集 ⇒ 本条变红（画出了一条空的红带）。
+    #[test]
+    fn segment_bar_rect_is_none_when_the_segment_has_no_text() {
+        let dl = crate::adv_driver::DialogueLayout::BACKLOG;
+        let spans = vec![(dl.x as f32, dl.x as f32); dl.line_cap];
+        assert_eq!(
+            segment_bar_rect(0..3, &spans, dl),
+            None,
+            "全是空槽的段不许画红底"
+        );
+        assert_eq!(segment_bar_rect(0..0, &spans, dl), None, "空区间没有段");
+        // 行号越出 spans 的长度（可见行比 17 少）⇒ 也不算有字。
+        let mut short = vec![(dl.x as f32, dl.x as f32); dl.line_cap];
+        short[0] = (92.0, 100.0);
+        assert_eq!(
+            segment_bar_rect(5..8, &short[..3], dl),
+            None,
+            "越界行没有 span ⇒ 没有字"
+        );
+    }
+
+    /// 造一张**和实测 `pasel.t32` 同构**的假源图（375×25），用可辨认标记
+    /// 取代真实像素，这样「拼出来的每一列到底来自源图哪一段」可以逐像素断言。
+    ///
+    /// | 源列 | R 通道标记 | 含义 |
+    /// |---|---|---|
+    /// | `< 24` | `x` 本身（0..23） | 左帽（圆角 + 竖向高光） |
+    /// | `24..120` | `0xDD` | 左帽与高光之间（**不可平铺**） |
+    /// | `120..246` | `0xBB` | 那道**横向高光鼓包**（**绝不许被拉进中段**） |
+    /// | `246..350` | `0xAA` | 纯色平铺区（实测 `152,43,23` 那一段） |
+    /// | `>= 350` | `0xE0 + (x-350)` | 右帽（亮度回升 + 斜切） |
+    ///
+    /// G 通道记「这一行是第几类行」：`y=0` → 1（上描边）、`y=24` → 2（下描边）、
+    /// 其余 → 0（中间平铺行）。
+    fn synthetic_pasel() -> fmt_image::Surface {
+        let (w, h) = (375u32, 25u32);
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let row_tag = if y == BAR_TOP_ROW {
+                1
+            } else if y == BAR_BOTTOM_ROW {
+                2
+            } else {
+                0
+            };
+            for x in 0..w {
+                let r = if x < BAR_LEFT_CAP.1 {
+                    x as u8
+                } else if x < 120 {
+                    0xDD
+                } else if x < 246 {
+                    0xBB
+                } else if x < BAR_FLAT.1 {
+                    0xAA
+                } else {
+                    0xE0 + (x - BAR_RIGHT_CAP.0) as u8
+                };
+                let i = ((y * w + x) * 4) as usize;
+                pixels[i] = r;
+                pixels[i + 1] = row_tag;
+                pixels[i + 2] = 0;
+                pixels[i + 3] = if row_tag == 0 { 217 } else { 255 };
+            }
+        }
+        fmt_image::Surface {
+            width: w,
+            height: h,
+            pixels,
+        }
+    }
+
+    fn pixel(s: &fmt_image::Surface, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * s.width + x) * 4) as usize;
+        [
+            s.pixels[i],
+            s.pixels[i + 1],
+            s.pixels[i + 2],
+            s.pixels[i + 3],
+        ]
+    }
+
+    /// 九宫格拼出来的红底：左右帽原样、**中段只许来自平铺区 `[250,350)`**、
+    /// 上/下各 1 px 描边、中间行取源 `y=12`。
+    ///
+    /// 这条同时排掉三种错误实现：
+    ///
+    /// 1. 整张拉伸（段宽 ≠ 375 时中段必然出现插值/非平铺像素）；
+    /// 2. 中段取 `x=120..245` 那道高光鼓包（会命中 `0xBB`）；
+    /// 3. 纵向整张缩放（上/下描边行不会是源 `y=0` / `y=24` 的原样）。
+    ///
+    /// 变异：把中段源起点从 `BAR_FLAT.0` 改成 `BAR_LEFT_CAP.1`（24）
+    /// ⇒ 中段像素变成 `0xDD`/`0xBB`，第二条断言立刻红。
+    #[test]
+    fn nine_slice_bar_tiles_the_flat_region_and_never_stretches_the_highlight() {
+        let src = synthetic_pasel();
+        let (w, h) = (200u32, 60u32);
+        let bar = nine_slice_bar(&src, w, h).expect("375×25 的源图必须能拼");
+        assert_eq!((bar.width, bar.height), (w, h));
+
+        // ① 左帽原样（源列 0..24），② 右帽右侧对齐（源列 350..375）。
+        assert_eq!(pixel(&bar, 0, 30)[0], 0, "最左一列必须是源 x=0");
+        assert_eq!(pixel(&bar, 23, 30)[0], 23, "第 24 列必须是源 x=23");
+        assert_eq!(
+            pixel(&bar, w - 1, 30)[0],
+            0xE0 + 24,
+            "最右一列必须是源 x=374（斜切收尾保留）"
+        );
+        assert_eq!(pixel(&bar, w - 25, 30)[0], 0xE0, "右帽左端 = 源 x=350");
+
+        // ③ ★ 中段**每一列**都必须来自平铺区（`0xAA`），绝不许是插值，
+        //    也绝不许把 `x=120..245` 那道高光鼓包（`0xBB`）拉进来。
+        for x in BAR_LEFT_CAP.1..(w - 25) {
+            assert_eq!(
+                pixel(&bar, x, 30)[0],
+                0xAA,
+                "中段第 {x} 列必须来自平铺区 [250,350)，不许插值/拉伸"
+            );
+        }
+        assert!(
+            bar.pixels.chunks(4).all(|p| p[0] != 0xBB),
+            "整条红底里一个高光鼓包像素都不许出现（说明没有被横向拉伸）"
+        );
+        // ④ 平铺周期 100：x=24 与 x=124 同源。
+        assert_eq!(
+            pixel(&bar, BAR_LEFT_CAP.1, 30),
+            pixel(&bar, BAR_LEFT_CAP.1 + 100, 30),
+            "中段必须是 100 px 周期的平铺"
+        );
+
+        // ⑤ 纵向：首/末 1 px 描边取源 y=0 / y=24，其余取 y=12。
+        assert_eq!(pixel(&bar, 30, 0)[1], 1, "上边 1 px 必须原样取源 y=0");
+        assert_eq!(pixel(&bar, 30, h - 1)[1], 2, "下边 1 px 必须原样取源 y=24");
+        assert_eq!(pixel(&bar, 30, 1)[1], 0, "第 2 行起取中间平铺行 y=12");
+        assert_eq!(pixel(&bar, 30, h - 2)[1], 0, "倒数第 2 行也是中间平铺行");
+        assert_eq!(pixel(&bar, 30, 0)[3], 255, "上描边 alpha 255");
+        assert_eq!(pixel(&bar, 30, 30)[3], 217, "中间行 alpha 217");
+    }
+
+    /// 段很窄时**截取**而不是压缩：`w <= 24` 取左帽前 `w` 列，
+    /// `24 < w < 49` 时右帽左移与左帽相接。
+    ///
+    /// 变异：把 `w <= cap_l` 那一支改成按比例缩放 `x * 375 / w`
+    /// ⇒ 第一条断言（源列 x 本身）立刻红。
+    #[test]
+    fn nine_slice_bar_truncates_a_narrow_segment_instead_of_squeezing_it() {
+        let src = synthetic_pasel();
+        // 比左帽还窄：只取左帽前 10 列，源列 == 输出列。
+        let tiny = nine_slice_bar(&src, 10, 28).expect("窄段也要能拼");
+        for x in 0..10 {
+            assert_eq!(
+                pixel(&tiny, x, 5)[0],
+                x as u8,
+                "窄段的第 {x} 列必须原样取源 x={x}（截取，不压缩）"
+            );
+        }
+        // 40 宽：左帽 24 + 右帽 16（右侧对齐 ⇒ 源 359..374）。
+        let narrow = nine_slice_bar(&src, 40, 28).expect("窄段也要能拼");
+        assert_eq!(pixel(&narrow, 23, 5)[0], 23, "左帽照旧到源 x=23");
+        assert_eq!(
+            pixel(&narrow, 24, 5)[0],
+            0xE0 + 9,
+            "右帽右侧对齐：第一列取源 x=359（不去拉伸圆角）"
+        );
+        assert_eq!(pixel(&narrow, 39, 5)[0], 0xE0 + 24, "最后一列仍是源 x=374");
+    }
+
+    /// 源图尺寸不对 / 宽高为 0 ⇒ 不拼（`None`），别硬拿别的图当红条。
+    #[test]
+    fn nine_slice_bar_rejects_a_source_that_is_not_the_measured_one() {
+        let small = fmt_image::Surface {
+            width: 350,
+            height: 25,
+            pixels: vec![0u8; 350 * 25 * 4],
+        };
+        assert_eq!(nine_slice_bar(&small, 100, 30), None, "源图不足 375 列");
+        let flat = fmt_image::Surface {
+            width: 375,
+            height: 20,
+            pixels: vec![0u8; 375 * 20 * 4],
+        };
+        assert_eq!(nine_slice_bar(&flat, 100, 30), None, "源图不够 25 行");
+        let ok = synthetic_pasel();
+        assert_eq!(nine_slice_bar(&ok, 0, 30), None, "宽度 0");
+        assert_eq!(nine_slice_bar(&ok, 100, 0), None, "高度 0");
     }
 }
