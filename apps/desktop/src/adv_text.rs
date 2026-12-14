@@ -268,6 +268,97 @@ fn body_line_sizes_with_layout(
     rows
 }
 
+// ───────────── 一行的**字形范围**（Backlog 的命中矩形与高亮范围用） ─────────────
+
+/// 一行文字在画布上的水平范围 —— **左闭右开** `[left, right)`，单位像素。
+///
+/// `has_text == false`（空行 / 纯转义行）时 `left == right`，
+/// 调用方应当把它当成「这一行一个像素都没有」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowSpan {
+    /// 行起点（恒等于 `dl.x`，与绘制一致）。
+    pub left: i32,
+    /// 行终点 = 起点 + 逐字 `advance` 之和。
+    pub right: i32,
+    /// 这一行有没有**可见字符**（空白字符不算）。
+    pub has_text: bool,
+}
+
+/// 逐行的字形范围 —— **与 [`draw_body_lines_typed`] 完全同一套 x 推进**。
+///
+/// # 度量口径（为什么必须与绘制同源）
+///
+/// 绘制循环里每个字符做的是：
+///
+/// ```text
+/// x += (f.advance(ch) * DRAW_SCALE).round() as i32;
+/// ```
+///
+/// 其中 `f` 是**该行**选中的字体（大字行走 `big`，其余走 `font`）。
+/// 本函数逐字复制这条式子 —— 不按「字数 × 平均宽度」估算，也不另挑一个
+/// 行宽常量。否则 Backlog 的高亮框/命中区与实际排版会**逐字累积错位**
+/// （半角字母、空格、标点的 advance 都不是全角宽度）。
+///
+/// # 与 `font.measure()` 的关系
+///
+/// [`SystemFont::measure`] 算的是 `Σ advance`（f32）后向上取整；
+/// 绘制走的是**逐字取整**再累加。两者在半角字多的时候会差几个像素 ——
+/// 差几像素恰好就是「点字尾点不到 / 点空白却选中」。
+/// 所以这里**不用** `measure()`，而是逐步复刻绘制。
+///
+/// # 参数
+///
+/// * `state` —— 行内容（**折行前**的槽项，本函数自己折）
+/// * `sizes` —— 每个**槽项**的字号位（[`body_line_sizes_with_layout`] 负责展开到折行行）
+pub fn body_row_spans(
+    font: &SystemFont,
+    big: Option<&SystemFont>,
+    state: &AdvState,
+    sizes: &[bool],
+    dl: crate::adv_driver::DialogueLayout,
+) -> Vec<RowSpan> {
+    let lines = body_lines_with_layout(state, dl);
+    let row_sizes = body_line_sizes_with_layout(state, sizes, dl);
+    row_spans(font, big, &lines, &row_sizes, dl)
+}
+
+/// [`body_row_spans`] 的「已经折好行」版本。
+///
+/// `lines` 必须是 [`body_lines_with_layout`] 的输出、`sizes` 是**折行后**的
+/// 逐行字号（[`body_line_sizes_with_layout`] 的输出），否则字号与行会串位。
+pub fn row_spans(
+    font: &SystemFont,
+    big: Option<&SystemFont>,
+    lines: &[layout::Line],
+    sizes: &[bool],
+    dl: crate::adv_driver::DialogueLayout,
+) -> Vec<RowSpan> {
+    let mut out = Vec::with_capacity(lines.len());
+    for (row, line) in lines.iter().enumerate() {
+        let f = match (sizes.get(row).copied().unwrap_or(false), big) {
+            (true, Some(b)) => b,
+            _ => font,
+        };
+        let left = dl.x as i32;
+        let mut x = left;
+        let mut has_text = false;
+        for run in &line.runs {
+            for ch in run.text.chars() {
+                if !ch.is_whitespace() {
+                    has_text = true;
+                }
+                x += (f.advance(ch) * DRAW_SCALE).round() as i32;
+            }
+        }
+        out.push(RowSpan {
+            left,
+            right: x,
+            has_text,
+        });
+    }
+    out
+}
+
 // ───────────── 两套行号之间的换算（Backlog 选中行/单击命中用） ─────────────
 
 /// **可见行下标**（`state.lines` / Backlog 环缓冲槽项号）→ **画布行下标**。
@@ -335,6 +426,49 @@ pub fn item_of_canvas_row(
         }
     }
     None
+}
+
+/// 槽项区间 `[first_item, last_item]` 占用的**画布行区间**（左闭右开）。
+///
+/// # 为什么需要（Backlog 高亮按「段」）
+///
+/// 维护者要的「段」是**一页**（名字行 + 正文若干行），而画布高亮的粒度是
+/// **折行后的行号**。两者之间隔着一次折行，所以必须按与
+/// [`body_lines_with_layout`] **同一个循环**数一遍，不能拿项号当行号，
+/// 也不能把「段内每项的折行数」假设成 1。
+///
+/// 返回 `None` = 区间落在可见行之外 / `last_item < first_item` / 没有这些项。
+pub fn canvas_row_range_of_items(
+    lines: &[String],
+    first_item: usize,
+    last_item: usize,
+    dl: crate::adv_driver::DialogueLayout,
+) -> Option<core::ops::Range<usize>> {
+    if last_item < first_item || last_item >= dl.line_cap {
+        return None;
+    }
+    let mut start = 0usize;
+    let mut begin: Option<usize> = None;
+    let mut end: Option<usize> = None;
+    for (i, text) in lines.iter().take(dl.line_cap).enumerate() {
+        let wrapped = layout::wrap(text, layout::LINE_BYTES).len().max(1);
+        if i == first_item {
+            begin = Some(start);
+        }
+        if i == last_item {
+            // 段尾 = 这一项的最后一行之后（不含页尾空槽 —— 空槽是**另一个槽项**）。
+            end = Some((start + wrapped).min(dl.line_cap));
+            break;
+        }
+        start += wrapped;
+        if start >= dl.line_cap {
+            break;
+        }
+    }
+    let begin = begin?;
+    // 段被行数上限截断（最后一项没走完）时，段尾就是画布底。
+    let end = end.unwrap_or(dl.line_cap).min(dl.line_cap);
+    (end > begin).then_some(begin..end)
 }
 
 /// 当前对白**每行的可见字数**（转义已剔除），交给 [`Typewriter`] 用。
@@ -502,6 +636,39 @@ pub fn render_adv_layer_typed_sized_with_layout_highlighted(
     dl: crate::adv_driver::DialogueLayout,
     highlight: Option<(usize, u8)>,
 ) -> Canvas {
+    render_adv_layer_typed_sized_with_layout_highlighted_rows(
+        font,
+        big,
+        state,
+        typing,
+        speakers,
+        sizes,
+        dl,
+        highlight.map(|(row, index)| (row..row.saturating_add(1), index)),
+    )
+}
+
+/// [`render_adv_layer_typed_sized_with_layout_highlighted`] 的**整段**版本。
+///
+/// `highlight = Some((rows, color_index))` 时，`rows`（**折行后**的行号区间，
+/// 左闭右开）里的每一行都改用 `color_index` 指定的色。
+///
+/// # 为什么是「区间」而不是「一串行号」
+///
+/// Backlog 的「段」在环缓冲里是**连续的一串槽**（名字行 + 正文第 1..n 行），
+/// 折行之后在画布上仍然是连续的若干行 ⇒ 区间就够，不必传 `Vec`。
+/// 传 `Vec` 会让「段不连续」变成一种**可表达**的状态，而它不该存在
+/// （维护者：「要分成段」—— 一页就是一段）。
+pub fn render_adv_layer_typed_sized_with_layout_highlighted_rows(
+    font: &SystemFont,
+    big: Option<&SystemFont>,
+    state: &AdvState,
+    typing: &Typewriter,
+    speakers: Option<&crate::speakers::SpeakerNames>,
+    sizes: &[bool],
+    dl: crate::adv_driver::DialogueLayout,
+    highlight: Option<(core::ops::Range<usize>, u8)>,
+) -> Canvas {
     let mut canvas = Canvas::new(SCREEN_WIDTH, SCREEN_HEIGHT);
 
     if state.finished {
@@ -550,7 +717,7 @@ fn draw_body_lines_typed(
     typing: &Typewriter,
     dl: crate::adv_driver::DialogueLayout,
     sizes: &[bool],
-    highlight: Option<(usize, u8)>,
+    highlight: Option<(core::ops::Range<usize>, u8)>,
 ) -> usize {
     let mut drawn = 0usize;
 
@@ -564,8 +731,8 @@ fn draw_body_lines_typed(
         // 高亮行：整行改用色表里的那个色（行内 `\c(n)` 被覆盖）。
         // 判据是**折行后的行号**，与 `dl.line_y(row)` 同一套下标 ——
         // 用 `state.lines` 的项号会让「一行折成两行」时高亮跑到隔壁行。
-        let highlight_color = match highlight {
-            Some((hrow, index)) if hrow == row => Some(render::color_for_index(index)),
+        let highlight_color = match &highlight {
+            Some((hrows, index)) if hrows.contains(&row) => Some(render::color_for_index(*index)),
             _ => None,
         };
         let y = dl.line_y(row) as i32;

@@ -1165,7 +1165,11 @@ struct TextLayerKey {
     /// 上下键**只**改 `RewindState`，不改 `AdvState`、不改环缓冲游标、
     /// 不改打字机进度 —— 少了这一元，按上下键时五路输入全都一模一样，
     /// 缓存命中 ⇒ 复用上一帧那张画布 ⇒ **选中行永远不变色**。
-    backlog: (bool, usize, usize, bool, usize),
+    /// 第六元是**悬停段号**（[`AdvScene::hover_page`]）。加这一元是本轮
+    /// 「鼠标悬停到某段 ⇒ 整段进入待点击态」的核心靶子：`PointerMove`
+    /// 只改悬停段、不改 `AdvState` / 游标 / 打字机/ 键盘选中行 ——
+    /// 少了这一元，移动鼠标时缓存命中 ⇒ 复用上一帧画布 ⇒ **悬停不变色**。
+    backlog: (bool, usize, usize, bool, usize, Option<u32>),
 }
 
 impl TextLayerKey {
@@ -1179,7 +1183,7 @@ impl TextLayerKey {
         progress: TypeProgress,
         visible: bool,
         choice: Option<(usize, usize)>,
-        backlog: (bool, usize, usize, bool, usize),
+        backlog: (bool, usize, usize, bool, usize, Option<u32>),
     ) -> bool {
         self.visible == visible
             && self.progress == progress
@@ -1451,6 +1455,36 @@ struct AdvScene {
     /// 「鼠标单击某一行 ⇒ 确认弹窗 ⇒ 真的倒流」这条路的状态全在这里：
     /// 键盘选中行、挂着的弹窗、要跳回的那个绝对行号。逻辑与测试见 [`rewind`]。
     rewind: rewind::RewindState,
+    /// ★ **指针悬停**在 Backlog 的哪一段（页号，来自
+    /// [`backlog::Backlog::page_of_visible_offset`]）。
+    ///
+    /// # 它只能由 `InputEvent::PointerMove` 写（维护者 2026-12-14）
+    ///
+    /// > 「选中状态指的是**鼠标拖拽到这个上面之后**……刷滚轮的时候是没有这个状态的」
+    ///
+    /// 所以这是一个**独立的量**，滚轮分支里只允许把它**清掉**、绝对不许设置它
+    /// （见 [`AdvScene::handle`] 的 `Wheel` 分支）。
+    ///
+    /// # 为什么存「段号」而不是「行号」
+    ///
+    /// 维护者要的是**段**（一页）作为一个整体进入待点击态（「更类似于选项」）。
+    /// 存段号还顺带解决滚轮的问题：滚轮只改环缓冲的 `read` 游标，段号是
+    /// **内容身份**、不随窗口滚动而变 —— 于是「刷滚轮时高亮跳到别的段」
+    /// 在数据结构层面就不成立。
+    hover_page: Option<u32>,
+    /// **键盘选中行当时所在的那一段**（页号）。
+    ///
+    /// # 为什么必须记（而不是每次从 `selected_row` 现算）
+    ///
+    /// `rewind::RewindState::selected_row` 是「相对可见窗口顶部」的下标，
+    /// 而滚轮 / PageUp / PageDown 改的是环缓冲的读游标 —— 同一个下标在滚动
+    /// 之后指向的是**另一句台词**。若高亮每次现算 `page_of(selected_row)`，
+    /// 滚一屏滚轮高亮就会跳到别的段。
+    ///
+    /// 记下段号之后，滚轮把光标钉回同一段
+    /// （[`AdvScene::backlog_anchor`] / [`AdvScene::restore_backlog_anchor`]），
+    /// 段被滚出窗口时高亮**整段消失**，而不是落到隔壁段上。
+    kb_page: Option<u32>,
     /// 回跳确认框的 `.rat` 叠层（贴图 + 按钮热点）。
     ///
     /// 与 [`rewind`] 分开：「弹窗挂着吗 / 点的是哪个按钮」是**状态机**
@@ -2184,6 +2218,8 @@ impl AdvScene {
             backlog: backlog::Backlog::new(),
             in_backlog: false,
             rewind: rewind::RewindState::new(),
+            hover_page: None,
+            kb_page: None,
             rewind_dialog: rewind_dialog::RewindDialog::new(),
             page_ordinal_in_scene: 0,
             page_scene_seen: None,
@@ -2870,7 +2906,14 @@ impl AdvScene {
         let (w, r, wr) = self.backlog.cursors();
         // 第五元 = 选中行（见 [`TextLayerKey::backlog`] 的文档）：
         // 上下键改选中行时**没有**别的输入会变，这一元就是唯一的失效来源。
-        let backlog = (self.in_backlog, w, r, wr, self.rewind.selected_row());
+        let backlog = (
+            self.in_backlog,
+            w,
+            r,
+            wr,
+            self.rewind.selected_row(),
+            self.hover_page,
+        );
         let choice = self
             .choice
             .as_ref()
@@ -3535,27 +3578,76 @@ impl AdvScene {
             // 没有找到「ADV 场景窗口注册该消息」的调用点，也没有实机按键录屏）。
             // ⇒ 措辞定为：**已挂消息表，派发未证实**。
             //
-            // # 🔴 2026-12-14 维护者实测：**ADV 里滚轮什么都不该发生**
+            // # ★ 2026-12-14 第二次改判：滚轮**照旧**开/翻 Backlog
             //
-            // 「还有滚动，为什么会触发？」—— 上一轮按「链条存在 ⇒ 行为成立」
-            // 实现了「上滚开 Backlog / 滚动翻页」，实机证明**是错的**。
+            // ## 上一轮改错了哪一条
             //
-            // 结论按这个优先级落地：
+            // 上一轮把维护者的「还有滚动，为什么会触发？」读成了
+            // 「滚轮不该有反应」⇒ 本分支被改成空实现。**读错了**。
+            // 维护者这一轮的原话是：
             //
-            // * 机器码只证明 `0x425BA0`（`ToggleBacklog`）**挂在滚轮消息表上**
-            //   （`.rdata 0x4D4640 → 0x42BA70 → 0x423970`，见本分支上面的长注释）；
-            // * 「消息泵把 `WM_MOUSEWHEEL`（`0x20A`）派进 ADV 场景这一槽」**没有证据**
-            //   —— `0x418180` 的三道非零闸门里 `[scene+0x31D8]` / `[scene+0x31D4]`
-            //   全 EXE 无写入点，那条共用滚动引擎在 ADV 里恒死；
-            // * 维护者实机：滚轮在 ADV 里**不产生任何可见效果**。
+            // > 「首先是**滚轮没法触发 backup（Backlog）了**……我说的是，
+            // >  在滚轮滚动这个界面的时候，**不触发跳转的光标**，明白吗？
+            // >  **不是说不触发滚轮**吗？」
             //
-            // ⇒ 「派发环节未成立」优先于「链条存在」。滚轮事件在 ADV 里**消费掉但
-            //   不改变任何状态**（不显式 return 也不让它落到后面的分支 —— 这里
-            //   已经是最后一个 `match`，没有后续分支）。
+            // ⇒ 他要的是「滚轮不许产生**待点击/悬停**态」（见
+            // [`AdvScene::hover_page`] 的文档），而**不是**「滚轮不许翻页」。
+            // 滚轮本身一直应该能开/翻 Backlog，上一轮把它一起砍掉了。
             //
-            // 证据与分歧记录见 `docs/101` §2（`docs/re_map/03-stage2_diffs/`
-            // 的 DIF-S2-1b-004 已按实机结论改判为「不触发」）。
-            InputEvent::Wheel { .. } => {}
+            // ## 机器码链条（成立，从未被推翻）
+            //
+            // ```asm
+            // .rdata 0x004D4640 → 0x0042BA70   ; 消息表第 0 项
+            // 0x0042BA84 add  ecx, 0x3538
+            // 0x0042BA8A call 0x423970         ; ← 滚轮分派（此处 ecx = ADV 场景）
+            // ```
+            //
+            // 而 `sub_423970` 里：
+            //
+            // ```asm
+            // 0x004239A5 cmp  word [esp + 8], 0
+            // 0x004239AB jl   0x4239B2          ; 只认 delta >= 0（往上滚）
+            // 0x004239AD call 0x425ba0          ; ← ToggleBacklog（没开就开）
+            // 0x0042398D cmp  word [esp + 8], 0 ; （已开的那一路）
+            // 0x00423995 call 0x425970          ;   上滚 = 上翻一行
+            // 0x0042399D call 0x425a70          ;   下滚 = 下翻一行
+            // ```
+            //
+            // 注意 `0x004239AD` 调的是**同一个** `ToggleBacklog`
+            // （`open_backlog` 照抄的 `0x425BA0`，含四道闸门），
+            // 所以「未打开时上滚 = 尝试打开（可能被闸门挡掉）」不是新逻辑。
+            //
+            // ⇒ 上一轮那段「`[scene+0x31D8]` 无写入点 ⇒ 派发不成立」的推理
+            // 只否掉了**共用滚动引擎** `0x418180` 那一条路，没有否定
+            // `0x423970` 这张**独立消息表**；而维护者实机证明它确实生效。
+            // 证据与分歧记录见 `docs/101` §2 与 `docs/103`。
+            //
+            // ## R2：滚轮**绝不**产生悬停态
+            //
+            // 这一行就是那条防线：滚轮只允许**清掉**悬停段，
+            // 永远不调 [`AdvScene::backlog_hit`]。
+            // `wheel_never_creates_a_hover_state` 钉住它。
+            InputEvent::Wheel { delta } => {
+                self.hover_page = None;
+                let steps = delta.unsigned_abs().min(20);
+                if delta > 0 {
+                    for _ in 0..steps {
+                        if !self.in_backlog {
+                            self.open_backlog();
+                        } else {
+                            let anchor = self.backlog_anchor();
+                            self.backlog.prev();
+                            self.restore_backlog_anchor(anchor);
+                        }
+                    }
+                } else if delta < 0 && self.in_backlog {
+                    for _ in 0..steps {
+                        let anchor = self.backlog_anchor();
+                        self.backlog.next();
+                        self.restore_backlog_anchor(anchor);
+                    }
+                }
+            }
             InputEvent::BacklogPrev => {
                 if !self.in_backlog {
                     self.open_backlog();
@@ -3687,6 +3779,10 @@ impl AdvScene {
             // 现在按 [`rewind::blank_rows`] 跳过分页空槽，落点是最后一句真台词。
             let blank = rewind::blank_rows(&self.backlog.visible_lines());
             self.rewind.select_last(&blank);
+            // 悬停态与「选中行所在段」都从零开始：刚打开时指针可能还停在
+            // 上一屏的某个位置上，但**没动过就不算悬停**（PointerMove 才会写）。
+            self.hover_page = None;
+            self.sync_backlog_page();
             self.auto_left_ms = None;
             self.wait_left = 0.0;
             self.transition_pending = false;
@@ -3791,6 +3887,10 @@ impl AdvScene {
     fn close_backlog(&mut self) {
         if self.in_backlog {
             self.in_backlog = false;
+            // 悬停态与「选中行所在段」不跨 Backlog 生命周期存活：
+            // 下次打开是新的一屏，沿用旧段号只会让第一帧就把某段点亮。
+            self.hover_page = None;
+            self.kb_page = None;
             self.auto_left_ms = None;
             // ★ enhancement：退出 Backlog 时把回跳状态（弹窗 + 选中行）一起清掉，
             // 否则「在 Backlog 里点了某行 → 按 Esc 关掉 Backlog → 下次再进」
@@ -3803,6 +3903,173 @@ impl AdvScene {
     }
 
     // ─────────────── Backlog 回跳（★ enhancement：维护者新增功能，原版没有） ───────────────
+
+    // ─────────── Backlog 的「段」（一页）几何：悬停、命中、高亮共用一套 ───────────
+
+    /// Backlog 可见窗口的**槽项文本** + 每项字号位。
+    ///
+    /// 与 [`Self::backlog_text_canvas`] 取数据的写法**一字不差**
+    /// （同一个 `visible_lines_styled`，一次遍历同时给出文本与档位）：
+    /// 若命中测试另取一份，两边任何一次改动都可能让「画在哪」与「点在哪」错开。
+    fn backlog_view(&self) -> (Vec<String>, Vec<bool>) {
+        let styled = self.backlog.visible_lines_styled();
+        let sizes = styled.iter().map(|(_, s)| s.bit()).collect();
+        (styled.into_iter().map(|(t, _)| t).collect(), sizes)
+    }
+
+    /// Backlog 每一**画布行**的字形水平范围 `(x1, x2)` —— 命中测试的唯一来源。
+    ///
+    /// # 度量与绘制**同源**
+    ///
+    /// 走 [`adv_text::body_row_spans`]，它内部逐字用的是
+    /// `x += (f.advance(ch) * DRAW_SCALE).round()` —— 与
+    /// [`adv_text::draw_body_lines_typed`] 的 x 推进是**同一套式子**，
+    /// 连「逐字取整再累加」这个细节都一样（`font.measure()` 是整段求和后取整，
+    /// 半角字多时会差几像素，所以不用它）。
+    ///
+    /// 空行（页尾空槽 / 纯转义行）得到 `(x1, x1)` 的空区间 ⇒ 点不到、也不会亮。
+    ///
+    /// 右边界额外夹到 [`backlog::BS_WIN_RIGHT`]（`BS_WIN` 的右边 584）：
+    /// 大字体的行按 46 **字节**折行，在 40 px 字号下会比窗口还宽，
+    /// 不夹的话命中区会伸出窗口、压到 C 组按钮上。
+    fn backlog_spans(&self) -> Vec<(f32, f32)> {
+        let Some(font) = self.font.as_ref() else {
+            // 没有字体 ⇒ 画面上一个字都没有 ⇒ 没有任何可点/可高的范围。
+            return Vec::new();
+        };
+        let (items, sizes) = self.backlog_view();
+        let mut state = self.driver.state().clone();
+        state.lines = items;
+        // 与 `backlog_text_canvas` 同款：Backlog 没有名条，名字已经是环里的一行。
+        state.speaker = None;
+        state.finished = false;
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        adv_text::body_row_spans(font, self.font_big.as_ref(), &state, &sizes, dl)
+            .into_iter()
+            .map(|span| {
+                let x1 = span.left as f32;
+                let x2 = if span.has_text {
+                    span.right.min(backlog::BS_WIN_RIGHT as i32) as f32
+                } else {
+                    // 没有字 ⇒ 空区间（不能拿「行起点」当宽度 0 的矩形去命中）。
+                    x1
+                };
+                (x1, x2)
+            })
+            .collect()
+    }
+
+    /// 可见窗口切成几段：`(段号, 首槽项, 尾槽项)`，空槽已剔除。
+    fn backlog_segments(&self) -> Vec<(u32, usize, usize)> {
+        let lines = self.backlog.visible_lines();
+        let blank = rewind::blank_rows(&lines);
+        self.backlog.visible_segments(&blank)
+    }
+
+    /// 段号 → `(首槽项, 尾槽项)`（只在**当前可见窗口**里找）。
+    fn backlog_segment_of(&self, page: u32) -> Option<(usize, usize)> {
+        self.backlog_segments()
+            .into_iter()
+            .find(|(p, _, _)| *p == page)
+            .map(|(_, first, last)| (first, last))
+    }
+
+    /// `(x, y)` 落在哪一段的**文字**上 ⇒ `(段号, 槽项号)`。
+    ///
+    /// # 顺序：先纵向行盒，再横向**字**，最后换成段号
+    ///
+    /// * 横向不用整行宽条 —— [`backlog::row_at`] 吃的是 [`Self::backlog_spans`]
+    ///   量出来的 `(x1, x2)`，行尾空白与 C 组按钮那一片都不算（R4）。
+    /// * 槽项号是「折行后的画布行」换回「环里的槽」，玩家点折行尾巴也算那一项。
+    fn backlog_hit(&self, x: f32, y: f32) -> Option<(u32, usize)> {
+        let spans = self.backlog_spans();
+        let row = backlog::row_at(x, y, &spans)?;
+        let (items, _) = self.backlog_view();
+        let item =
+            adv_text::item_of_canvas_row(&items, row, adv_driver::DialogueLayout::BACKLOG)?;
+        let page = self.backlog.page_of_visible_offset(item)?;
+        Some((page, item))
+    }
+
+    /// 把「键盘选中行所在段」记下来（每次选中行变化之后调）。
+    ///
+    /// 只在**选中行变化**时调，滚轮时**不**调这个量 —— 它正是
+    /// 「滚轮翻页后高亮仍停在原来那段」的依据。
+    fn sync_backlog_page(&mut self) {
+        self.kb_page = self
+            .backlog
+            .page_of_visible_offset(self.rewind.selected_row());
+    }
+
+    /// 选中行在它所属段里的**相对位置** —— 滚轮翻页前后用它把光标钉回同一段。
+    ///
+    /// 返回 `(段号, 段内偏移)`；没有选中段时 `None`。
+    fn backlog_anchor(&self) -> Option<(u32, usize)> {
+        let page = self.kb_page?;
+        let (first, last) = self.backlog_segment_of(page)?;
+        let row = self.rewind.selected_row();
+        // 选中行已经不在这一段里（段被滚出去过）⇒ 夹到段内，别把锚点算成负数。
+        Some((page, row.saturating_sub(first).min(last - first)))
+    }
+
+    /// 滚轮翻完一格之后：把选中行钉回**同一段**的同一相对位置。
+    ///
+    /// # 为什么必须做
+    ///
+    /// 滚轮改的是环缓冲的读游标 —— 同样的「窗口第 k 行」在滚动之后是**另一句**。
+    /// 不钉的话高亮会留在窗口的同一行、内容却换了 ⇒ 玩家看到的是
+    /// 「刷滚轮时高亮跳到别的段上」（维护者明确不要这个）。
+    ///
+    /// 段被整段滚出窗口时**什么都不做**：此时 [`Self::backlog_highlight_rows`]
+    /// 会因为「选中行不在 `kb_page` 段内」而不画高亮 —— 宁可不亮，
+    /// 也不许指到别的段上。
+    fn restore_backlog_anchor(&mut self, anchor: Option<(u32, usize)>) {
+        let Some((page, rel)) = anchor else {
+            return;
+        };
+        let Some((first, last)) = self.backlog_segment_of(page) else {
+            return;
+        };
+        let row = (first + rel).min(last);
+        let visible = self.backlog.visible_lines().len();
+        self.rewind.select(row, visible);
+        self.sync_backlog_page();
+    }
+
+    /// 这一帧该高亮哪几**画布行**（左闭右开）。
+    ///
+    /// # 两个来源，优先级明确
+    ///
+    /// | 来源 | 范围 | 何时生效 |
+    /// |---|---|---|
+    /// | [`Self::hover_page`] | **整段**（该页所有有字的行） | 指针真的停在某段文字上 |
+    /// | [`Self::kb_page`] | 单行（选中行） | 没有悬停时的键盘光标 |
+    ///
+    /// 维护者：「和主界面那个按钮选择状态是一样的」「更类似于选项」⇒
+    /// 悬停是**整段**变色的待点击态；而键盘上下键仍然是**逐行**光标
+    /// （上一轮已实现并被钉住）。两者不是同一个量，所以分开存：
+    /// 若合成一个量，滚轮翻页后那个量不变、内容却滚了 ⇒ 高亮指到别的段。
+    ///
+    /// `None` = 这一帧不画高亮（段被滚出窗口 / 槽项落在可见行之外）。
+    fn backlog_highlight_rows(&self) -> Option<core::ops::Range<usize>> {
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        let (items, _) = self.backlog_view();
+        if let Some(page) = self.hover_page {
+            let (first, last) = self.backlog_segment_of(page)?;
+            return adv_text::canvas_row_range_of_items(&items, first, last, dl);
+        }
+        let row = self.rewind.selected_row();
+        // 选中行必须仍在 `kb_page` 那一段里 —— 否则滚轮已经把它挤出窗口，
+        // 此时高亮指的会是**另一段**的行。
+        if let Some(page) = self.kb_page {
+            let (first, last) = self.backlog_segment_of(page)?;
+            if row < first || row > last {
+                return None;
+            }
+        }
+        let canvas_row = adv_text::canvas_row_of_item(&items, row, dl);
+        (canvas_row < dl.line_cap).then_some(canvas_row..canvas_row.saturating_add(1))
+    }
 
     /// 处理 Backlog 里的回跳交互。返回 `true` = 这个事件已被消费。
     ///
@@ -3862,34 +4129,58 @@ impl AdvScene {
         }
         match event {
             InputEvent::Click { x, y } => {
-                let Some(screen_row) = backlog::row_at(x, y) else {
-                    // 点在行外（窗左边距、窗右外、末行之外）：交回原版推进分支。
-                    return false;
+                // ① **按钮优先**（维护者：「我点击就旁边的两个按钮，结果都判断跳转了」）。
+                //
+                // Backlog 画面的 C 组按钮（`pabtn21/22/23`，↰ / ↑ / ↓）就在
+                // 文字区右侧：实测 `↑` 在 `x=566, y=342`、`↓` 在 `x=566, y=370`，
+                // 而第 12/13 行的行盒是 `y=324..348` / `348..372`、旧行盒宽到 `x=584`
+                // ⇒ **矩形本来就重叠**。旧实现先做行命中，于是点「↑」= 选中第 12 行
+                // 并弹回跳框。现在先问按钮（`hit_test` 用 T32 头的真实 `dest`），
+                // 命中就吃掉这次点击，绝不落到文字命中。
+                if self.handle_button_click(x, y) {
+                    return true;
+                }
+                // ② 再问**文字**：只有落在「字的范围」里才算选中某一段。
+                let Some((_, item)) = self.backlog_hit(x, y) else {
+                    // 行尾空白 / 行间空隙 / 窗左边距 / 末行之外 / 空槽：
+                    // 不选中、不弹框，也**不**交回「推进台词」（Backlog 里点击不推进）。
+                    return true;
                 };
-                // ★ 屏幕行盒（= **折行后**的画布行号）→ 槽项号。
+                // ★ 画布行（折行后）→ 槽项号：点折行尾巴也算那一项。
                 //
                 // `row_at` 量的是 `line_y(row)` 那一格，而 `selected_row` 记的是
                 // Backlog 环缓冲的槽项号。没折行时两者相等，一旦某行被折成两行
                 // 就会错位 —— 玩家点下面那一行、高亮出现在上面那一行。
-                let Some(row) = adv_text::item_of_canvas_row(
-                    &lines,
-                    screen_row,
-                    adv_driver::DialogueLayout::BACKLOG,
-                ) else {
-                    // 点到空白行盒（末行之下那一格）：不算任何一行，交回原版分支。
-                    return false;
-                };
-                self.rewind.select(row, visible);
-                self.open_rewind_dialog(row);
+                self.rewind.select(item, visible);
+                // 点击同时也算「选中了这一段」：键盘光标跟着落到这一项上，
+                // 弹窗取消后高亮仍停在这一段（与原版「选中行」的语义一致）。
+                self.sync_backlog_page();
+                self.open_rewind_dialog(item);
                 true
+            }
+            // ★ 悬停：**只有真实指针移动**能进入待点击态（R2 的反面）。
+            //
+            // 滚轮分支里永远不会调到这里，这是「刷滚轮没有这个状态」的保证。
+            // 返回 `false`：指针位置还要往下传（`mouse_pos` 已在 `handle` 开头
+            // 更新过，按钮悬停也要继续处理）。
+            InputEvent::PointerMove { x, y } => {
+                self.hover_page = self.backlog_hit(x, y).map(|(page, _)| page);
+                false
+            }
+            // 指针离开画面 ⇒ 待点击态消失（维护者：「鼠标移开 ⇒ 消失」）。
+            InputEvent::PointerLeave => {
+                self.hover_page = None;
+                false
             }
             InputEvent::Up => {
                 // 跨过分页空槽：空槽没有字，高亮落在它上面等于「按键没反应」。
                 self.rewind.move_selection(-1, &blank);
+                self.sync_backlog_page();
                 true
             }
             InputEvent::Down => {
                 self.rewind.move_selection(1, &blank);
+                self.sync_backlog_page();
                 true
             }
             InputEvent::Confirm => {
@@ -4433,10 +4724,16 @@ impl AdvScene {
                 self.close_backlog();
             }
             (Group::C, Icon::Up) => {
+                // 与滚轮同一个口径：翻完把键盘光标钉回**同一段**
+                // （否则高亮会留在窗口同一行、内容却换了 ⇒ 指到别的段）。
+                let anchor = self.backlog_anchor();
                 self.backlog.prev();
+                self.restore_backlog_anchor(anchor);
             }
             (Group::C, Icon::Down) => {
+                let anchor = self.backlog_anchor();
                 self.backlog.next();
+                self.restore_backlog_anchor(anchor);
             }
             // A/B 组 ↕（Backlog 入口 `0x00424EA8`）与 C 组：Backlog 尚未实现（P2），仅打日志。
             _ => {
@@ -5266,18 +5563,26 @@ impl AdvScene {
         // （`pasel.t32` 的 375×25 / x=136 是选项框版式的常量），尚未逆向，
         // 不猜。见 `docs/99` §2。
         //
-        // 行号口径：`selected_row()` 是**槽项号**（可见行下标），而高亮与
-        // `DialogueLayout::BACKLOG::line_y(row)` 用的是**折行后的画布行号**。
-        // 数据层已经按 46 字节折过一次行，所以绝大多数时候两者相等 ——
-        // 但任何绕过数据层折行的推入路径（选项行 / 测试 `push_line`）一旦超过
-        // 46 字节就会错开，症状是「高亮画在上面那一行」。
-        // 这里显式换算，不假设两者相等（[`adv_text::canvas_row_of_item`]）。
-        let highlight_row = adv_text::canvas_row_of_item(
-            &backlog_state.lines,
-            self.rewind.selected_row(),
-            backlog_layout,
-        );
-        adv_text::render_adv_layer_typed_sized_with_layout_highlighted(
+        // # 高亮范围（★ 2026-12-14 改成**整段**）
+        //
+        // 维护者：「这怎么只有一句啊，**要分成段**啊」「更类似于选项」。
+        //
+        // 一页在环缓冲里占多行（`[名字行] [正文第 1..n 行] [页尾空槽]`），
+        // 在画布上再折一次行 ⇒ 段的画布行区间由
+        // [`Self::backlog_highlight_rows`] 给出：
+        //
+        // * 指针悬停时 = **该页所有有字的行**（名字行与正文行同色）；
+        // * 没有悬停时 = 键盘选中行那**一行**（上一轮已钉住的逐行光标）。
+        //
+        // 行号口径不变，仍是**折行后的画布行号**（`dl.line_y(row)` 同一套下标）：
+        // `selected_row()` 是槽项号，数据层折过一次行，任何绕过数据层的推入
+        // （选项行 / 测试 `push_line`）一旦超过 46 字节两者就会错开。
+        // 换算仍走 [`adv_text::canvas_row_of_item`] / [`adv_text::canvas_row_range_of_items`]，
+        // 不假设两者相等。
+        let highlight = self
+            .backlog_highlight_rows()
+            .map(|rows| (rows, choice::SELECTED_COLOR_INDEX));
+        adv_text::render_adv_layer_typed_sized_with_layout_highlighted_rows(
             font,
             self.font_big.as_ref(),
             &backlog_state,
@@ -5285,7 +5590,7 @@ impl AdvScene {
             None,
             &sizes,
             backlog_layout,
-            Some((highlight_row, choice::SELECTED_COLOR_INDEX)),
+            highlight,
         )
     }
 
@@ -10983,70 +11288,436 @@ mod tests {
         assert_eq!(scene.typing.speed(), TypeSpeed::Fast);
     }
 
-    /// ★ 滚轮在 ADV 里**什么都不改变**（维护者 2026-12-14：「还有滚动，为什么会触发？」）。
+    /// ★ R1 恢复：滚轮**照旧**开 / 翻 Backlog。
     ///
-    /// # 这条测试为什么被**改判**（不是删断言，是反转）
+    /// # 这条测试为什么**又被改回来**（2026-12-14 第二轮）
     ///
-    /// 旧名字是 `wheel_up_opens_backlog_and_wheel_down_never_advances_text`，
-    /// 钉的是「上滚打开 Backlog / 在 Backlog 里翻页」。那套实现来自
-    /// 「`0x425BA0` 挂在滚轮消息表上 ⇒ 滚轮能开 Backlog」的**链条推理**，
-    /// 而链条最后一环（消息泵把 `WM_MOUSEWHEEL` 派进 ADV 场景）**始终没有证据**
-    /// ［`[scene+0x31D8]` / `[scene+0x31D4]` 无写入点，`0x418180` 的闸门恒死］。
+    /// 上一轮把它反转成「滚轮什么都不许做」，理由是把维护者的
+    /// 「还有滚动，为什么会触发？」读成了「滚轮不该有反应」。
+    /// 维护者这一轮直接纠正：
     ///
-    /// 维护者实机确认「ADV 里滚轮不该触发」⇒ 「派发环节未成立」优先于
-    /// 「链条存在」。所以断言整体反转：滚轮既不许开 Backlog、也不许翻页、
-    /// 也不许推进台词。
+    /// > 「首先是**滚轮没法触发 backup（Backlog）了**……我说的是，在滚轮滚动
+    /// >  这个界面的时候，**不触发跳转的光标**，明白吗？**不是说不触发滚轮**吗？」
     ///
-    /// 变异：把 [`AdvScene::handle`] 的 `InputEvent::Wheel` 分支改回
-    /// 「上滚 `open_backlog()`」⇒ 第一条断言立刻变红。
+    /// ⇒ 滚轮本身照旧消费（机器码链条 `.rdata 0x4D4640 → 0x42BA70 → sub_423970`
+    /// 成立，见 [`AdvScene::handle`] 的 `Wheel` 分支），上一轮被误判的是
+    /// **R2「刷滚轮不产生待点击态」**那一半。
+    ///
+    /// 变异：把 `InputEvent::Wheel` 分支改回 `{}`（上一轮的空实现）⇒
+    /// 第 ① 条「上滚必须打开 Backlog」立刻变红。
     #[test]
-    fn wheel_does_not_change_any_adv_state() {
-        let mut scene =
-            make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n@1(\nLine 2\n@@)\n@1(\nLine 3\n@@)\n}/");
-
-        // ① 未打开 Backlog：上滚 / 下滚都**不许**开 Backlog、不许推进台词。
+    fn wheel_up_opens_backlog_and_wheel_down_scrolls_it() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        // 造够长的历史：`open()` 会把读游标停到 `write - 18`，
+        // 于是两个方向都还有得翻（否则「翻不动」与「没实现」分不开）。
+        for page in 0..10u32 {
+            scene
+                .backlog
+                .push_page(Some("姓名"), &[format!("行{page}"), format!("続き{page}")]);
+        }
         let pages_before = scene.pages_shown;
-        for delta in [1, -1, 5, -5, 0] {
-            scene.handle(InputEvent::Wheel { delta });
-            assert!(
-                !scene.in_backlog,
-                "滚轮（delta={delta}）不许打开 Backlog：原版 ADV 里滚轮不触发"
-            );
-            assert_eq!(
-                scene.pages_shown, pages_before,
-                "滚轮（delta={delta}）不许推进台词"
-            );
+        assert!(!scene.in_backlog, "前提：一开始不在 Backlog 里");
+
+        // ① 未打开：上滚 = 开 Backlog（`0x004239AD call 0x425BA0`）。
+        scene.handle(InputEvent::Wheel { delta: 1 });
+        assert!(scene.in_backlog, "上滚必须打开 Backlog（0x004239AD）");
+        assert_eq!(scene.hover_page, None, "滚轮不许产生悬停态（R2）");
+        assert!(!scene.rewind.is_dialog_open(), "滚轮不许弹回跳框");
+        assert_eq!(scene.pages_shown, pages_before, "滚轮不许推进台词");
+
+        // ② 已打开：上滚 = 上翻一行（`0x00423995 call 0x425970`）。
+        let (_, read0, _) = scene.backlog.cursors();
+        scene.handle(InputEvent::Wheel { delta: 1 });
+        let (_, read1, _) = scene.backlog.cursors();
+        assert_eq!(read1 + 1, read0, "Backlog 里上滚必须上翻一行");
+        assert_eq!(scene.hover_page, None, "上翻之后仍然没有悬停态");
+
+        // ③ 下滚 = 下翻一行（`0x0042399D call 0x425A70`）。
+        scene.handle(InputEvent::Wheel { delta: -1 });
+        let (_, read2, _) = scene.backlog.cursors();
+        assert_eq!(read2, read0, "Backlog 里下滚必须下翻一行");
+        assert_eq!(scene.hover_page, None, "下翻之后仍然没有悬停态");
+        assert_eq!(scene.pages_shown, pages_before, "翻页也不许推进台词");
+
+        // ④ 未打开时的下滚：什么都不做（原版只认 delta >= 0 去开）。
+        scene.handle(InputEvent::Cancel);
+        assert!(!scene.in_backlog, "前提：Esc 关掉 Backlog");
+        let cursors_after_close = scene.backlog.cursors();
+        scene.handle(InputEvent::Wheel { delta: -1 });
+        assert!(!scene.in_backlog, "下滚不许把 Backlog 打开");
+        assert_eq!(
+            scene.backlog.cursors(),
+            cursors_after_close,
+            "未打开时下滚不许动游标"
+        );
+        assert_eq!(scene.pages_shown, pages_before, "下滚不许推进台词");
+    }
+
+    /// Backlog 里某一槽项的**文字点位**（行盒上缘之下 2 px、字范围内正中）。
+    fn point_on_item(scene: &AdvScene, item: usize) -> (f32, f32) {
+        let (items, _) = scene.backlog_view();
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        let row = adv_text::canvas_row_of_item(&items, item, dl);
+        let spans = scene.backlog_spans();
+        let (x1, x2) = spans[row];
+        assert!(x2 > x1, "前提：第 {row} 行必须有字（spans={spans:?}）");
+        (x1 + (x2 - x1) / 2.0, dl.line_y(row) as f32 + 2.0)
+    }
+
+    /// 一条有字的可见行的横向范围 `(x1, x2)` 与行盒 `(y1, y2)`。
+    fn row_span_and_band(scene: &AdvScene, row: usize) -> ((f32, f32), (f32, f32)) {
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        let spans = scene.backlog_spans();
+        // 行数可能少于 17（历史不够长）⇒ 越界的行盒当作「没有字」。
+        let (x1, x2) = spans
+            .get(row)
+            .copied()
+            .unwrap_or((dl.x as f32, dl.x as f32));
+        let y1 = dl.line_y(row) as f32;
+        ((x1, x2), (y1, y1 + dl.line_height as f32))
+    }
+
+    /// ★ R2：**滚轮不许产生「待点击/悬停」状态**，但滚轮本身照旧翻页。
+    ///
+    /// 维护者：
+    ///
+    /// > 「选中状态指的是**鼠标拖拽到这个上面之后**……**刷滚轮的时候是没有这个状态**的，
+    /// >  就是**普通拖拽的时候**，它是会有一个**待点击状态**」
+    ///
+    /// 判据分两半：`PointerMove` 到文字上 ⇒ 悬停态成立；同一场景里刷滚轮 ⇒
+    /// 悬停态**立刻消失**，而环缓冲游标**照样动**。
+    ///
+    /// 变异：把 `Wheel` 分支里的 `self.hover_page = None;` 删掉 ⇒
+    /// 滚轮之后悬停态还留着，本条变红。
+    #[test]
+    fn wheel_never_creates_a_hover_state() {
+        let Some(font) = backlog_test_font() else {
+            return;
+        };
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        scene.font = Some(font);
+        for page in 0..6u32 {
+            scene
+                .backlog
+                .push_page(Some("姓名"), &[format!("行{page}"), format!("続き{page}")]);
         }
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
+        assert_eq!(scene.hover_page, None, "刚打开时不许有悬停态");
+
+        // 真指针停在某段文字上 ⇒ 待点击态成立。
+        let segs = scene.backlog_segments();
+        assert!(!segs.is_empty(), "前提：窗口里至少有一段");
+        let (x, y) = point_on_item(&scene, segs[0].1);
+        scene.handle(InputEvent::PointerMove { x, y });
         assert!(
-            !scene.rewind.is_dialog_open(),
-            "滚轮也不许弹出回跳确认框"
+            scene.hover_page.is_some(),
+            "PointerMove 到文字上必须产生悬停态"
+        );
+        assert_eq!(scene.hover_page, Some(segs[0].0), "悬停的必须是被指到的那一段");
+
+        // 刷滚轮：待点击态消失，游标照旧动。
+        let before = scene.backlog.cursors();
+        scene.handle(InputEvent::Wheel { delta: 1 });
+        assert_eq!(scene.hover_page, None, "刷滚轮时必须没有待点击态（R2）");
+        assert_ne!(scene.backlog.cursors(), before, "滚轮本身必须仍然翻页（R1）");
+
+        // 再滚回来也一样：没有任何 PointerMove ⇒ 不会自己长出悬停态。
+        scene.handle(InputEvent::Wheel { delta: -1 });
+        assert_eq!(
+            scene.hover_page, None,
+            "滚轮往返一趟之后也不许有悬停态（没有任何 PointerMove）"
+        );
+    }
+
+    /// ★ R3：指针停在某段上 ⇒ **该段的所有行**都变色（不是只有一行）。
+    ///
+    /// 维护者：「这怎么**只有一句**啊，**要分成段**啊」「更类似于选项」。
+    ///
+    /// 一页在环缓冲里是 `[名字行] [正文…] [页尾空槽]` —— 名字行与正文行
+    /// **同属一段**，必须一起变色；页尾空槽没有字，不在范围里。
+    ///
+    /// 变异：把 [`AdvScene::backlog_highlight_rows`] 的悬停分支改成
+    /// 「只画段首那一行」（`first..first+1`）⇒ 本条变红（段内其余行不变色）。
+    #[test]
+    fn pointer_over_a_page_colors_every_row_of_that_page() {
+        let Some(font) = backlog_test_font() else {
+            return;
+        };
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        scene.font = Some(font);
+        for i in 0..3u32 {
+            scene
+                .backlog
+                .push_page(Some("姓名"), &[format!("行{i}"), format!("続き{i}")]);
+        }
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
+        let segs = scene.backlog_segments();
+        assert!(segs.len() >= 2, "前提：窗口里至少有两段，才有段边界可测");
+        // 挑**第二段**：避开窗口最上面那一行，「段首」与「第 0 行」才分得开。
+        let (page, first_item, last_item) = segs[1];
+        assert!(last_item > first_item, "前提：这一段不止一行（名字 + 正文）");
+        let (x, y) = point_on_item(&scene, first_item);
+        scene.handle(InputEvent::PointerMove { x, y });
+        assert_eq!(scene.hover_page, Some(page), "悬停的必须是被指到的那一段");
+
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        let (items, _) = scene.backlog_view();
+        let want: Vec<usize> =
+            adv_text::canvas_row_range_of_items(&items, first_item, last_item, dl)
+                .expect("段必须能换算成画布行区间")
+                .collect();
+        assert!(
+            want.len() >= 2,
+            "前提：这一段在画面上必须占至少两行（want={want:?}）"
         );
 
-        // ② 已打开 Backlog（走 PageUp 的正规入口）：滚轮**不许翻页**。
+        let font = scene.font.as_ref().expect("前提：上面已挂字体");
+        let canvas = scene.backlog_text_canvas(font);
+        let got = selected_color_rows(&canvas, dl.line_cap);
+        assert_eq!(
+            got, want,
+            "悬停某段时该段**所有有字的行**都必须变成选项的选中色"
+        );
+        // 段边界：相邻段一行都不许被带亮。
+        for (other_page, other_first, other_last) in &segs {
+            if *other_page == page {
+                continue;
+            }
+            for item in *other_first..=*other_last {
+                let cr = adv_text::canvas_row_of_item(&items, item, dl);
+                assert!(
+                    !got.contains(&cr),
+                    "第 {other_page} 段（画布行 {cr}）不许被悬停段 {page} 带亮"
+                );
+            }
+        }
+    }
+
+    /// ★ R4：命中范围是**字的范围**，不是整行宽条。
+    ///
+    /// 维护者：「**可点击空间太多了**吧」「我点击就旁边的两个按钮，结果都判断跳转了」。
+    ///
+    /// 判据：
+    ///
+    /// 1. 行尾右侧的空白（`x >= x2`，仍在旧行盒 `92..584` 之内）⇒ **不选中**；
+    /// 2. 窗左边距、末行之下 ⇒ **不选中**；
+    /// 3. 回到字上仍能选中（证明上面三次「没选中」不是全局失效）；
+    /// 4. 用同样坐标**单击** ⇒ 不弹回跳框、不推进台词。
+    ///
+    /// 变异：把 [`backlog::row_at`] 的横向判断删掉（退回整行宽条
+    /// `92..584`）⇒ 第 1 条那个 `x = x2 + 4` 会选中某段，本条变红。
+    #[test]
+    fn pointer_right_of_the_text_does_not_select() {
+        let Some(font) = backlog_test_font() else {
+            return;
+        };
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        scene.font = Some(font);
+        for i in 0..3u32 {
+            scene.backlog.push_page(Some("姓名"), &[format!("短{i}")]);
+        }
         scene.handle(InputEvent::BacklogPrev);
-        assert!(scene.in_backlog, "前提：PageUp 必须真的打开 Backlog");
-        let cursors_before = scene.backlog.cursors();
-        let lines_before = scene.driver.state().lines.clone();
-        let selection_before = scene.rewind.selected_row();
-        for delta in [1, -1, 3, -3] {
-            scene.handle(InputEvent::Wheel { delta });
+        assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
+        let segs = scene.backlog_segments();
+        assert!(segs.len() >= 2, "前提：至少两段");
+        let (page, first_item, _) = segs[1];
+        let (x, y) = point_on_item(&scene, first_item);
+        scene.handle(InputEvent::PointerMove { x, y });
+        assert_eq!(scene.hover_page, Some(page), "前提：字上确实能悬停");
+
+        let (items, _) = scene.backlog_view();
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        let row = adv_text::canvas_row_of_item(&items, first_item, dl);
+        let ((x1, x2), (y1, _)) = row_span_and_band(&scene, row);
+        assert!(
+            x2 < backlog::BS_WIN_RIGHT,
+            "前提：这一行没有占满整个窗口宽（否则「行尾空白」不存在）：x2={x2}"
+        );
+
+        // ① 行尾右侧的空白（仍在旧行盒 92..584 里）
+        scene.handle(InputEvent::PointerMove { x: x2 + 4.0, y: y1 + 2.0 });
+        assert_eq!(
+            scene.hover_page, None,
+            "点在行尾右侧空白不许选中（旧实现会整行命中）"
+        );
+        // ② 窗左边距
+        scene.handle(InputEvent::PointerMove { x: x1 - 2.0, y: y1 + 2.0 });
+        assert_eq!(scene.hover_page, None, "窗左边距不属于任何一段");
+        // ③ 最后一个行盒之下
+        let last_row = dl.line_cap - 1;
+        let (_, (ly1, ly2)) = row_span_and_band(&scene, last_row);
+        assert!(ly1 > y1, "前提：末行在下面");
+        scene.handle(InputEvent::PointerMove { x: x1 + 1.0, y: ly2 + 1.0 });
+        assert_eq!(scene.hover_page, None, "最后一个行盒之下不属于任何一段");
+
+        // ④ 回到字上仍然能选中。
+        scene.handle(InputEvent::PointerMove { x, y });
+        assert_eq!(scene.hover_page, Some(page), "回到字上必须能再次选中");
+
+        // ⑤ 单击行尾空白：不弹回跳框，也不推进台词。
+        let pages_before = scene.pages_shown;
+        let dialog_before = scene.rewind.is_dialog_open();
+        scene.handle(InputEvent::Click { x: x2 + 4.0, y: y1 + 2.0 });
+        assert_eq!(
+            scene.rewind.is_dialog_open(),
+            dialog_before,
+            "点行尾空白不许弹回跳确认框"
+        );
+        assert_eq!(scene.pages_shown, pages_before, "点行尾空白不许推进台词");
+    }
+
+    /// ★ R4 的另一半：**字和字中间也是可以点的**（矩形连续，不按字形挖洞）。
+    ///
+    /// 维护者：「用字来做判断……**字和字中间也是可以点的**」。
+    ///
+    /// 判据：`[x1, x2)` 之间**每一个整数像素**都命中同一段；
+    /// 而 `x < x1` / `x >= x2` 一个都不命中。这条同时排掉两种错误实现：
+    /// 「按字形 ink 逐字挖洞」（字缝会漏）与「整行宽条」（右侧会误中）。
+    ///
+    /// 变异：把 `row_at` 改成按字形包围盒逐字判断 ⇒ 字缝处返回 `None`，变红。
+    #[test]
+    fn click_between_two_glyphs_still_hits_the_segment() {
+        let Some(font) = backlog_test_font() else {
+            return;
+        };
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        scene.font = Some(font);
+        for i in 0..3u32 {
+            scene.backlog.push_page(Some("甲"), &[format!("乙丙丁{i}")]);
+        }
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
+        let segs = scene.backlog_segments();
+        // 取段内**正文那一行**（段首是说话人名，常常只有一两个字）。
+        let (page, _, body_item) = segs[1];
+        let (items, _) = scene.backlog_view();
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        let row = adv_text::canvas_row_of_item(&items, body_item, dl);
+        let ((x1, x2), (y1, _)) = row_span_and_band(&scene, row);
+        let y = y1 + 2.0;
+        assert!(x2 - x1 > 20.0, "前提：这一行有多个字（宽度 {}）", x2 - x1);
+
+        // 逐像素扫一遍：区间连续，没有洞。
+        let mut at = x1 as i32;
+        while (at as f32) < x2 {
+            scene.handle(InputEvent::PointerMove { x: at as f32, y });
             assert_eq!(
-                scene.backlog.cursors(),
-                cursors_before,
-                "Backlog 里滚轮（delta={delta}）不许翻页"
+                scene.hover_page,
+                Some(page),
+                "x={at} 在字的范围 [{x1}, {x2}) 内，必须能选中（字缝不许挖洞）"
             );
+            at += 1;
+        }
+        // 左右两侧一格都不算。
+        for x in [x1 - 1.0, x2] {
+            scene.handle(InputEvent::PointerMove { x, y });
             assert_eq!(
-                scene.rewind.selected_row(),
-                selection_before,
-                "Backlog 里滚轮（delta={delta}）不许移动选中行"
+                scene.hover_page, None,
+                "x={x} 在字的范围之外，不许选中（左 {x1} / 右 {x2}）"
             );
         }
-        assert!(scene.in_backlog, "滚轮不许把 Backlog 关掉");
-        assert_eq!(
-            scene.driver.state().lines,
-            lines_before,
-            "Backlog 里滚轮不许改脚本状态"
+    }
+
+    /// ★ 滚轮翻页后高亮**不许指到别的段**。
+    ///
+    /// 这是「悬停 vs 键盘选中」设计决定的直接后果：
+    ///
+    /// * `hover_page` 与 `kb_page` 都是**段号（内容身份）**，不是窗口行号；
+    /// * 滚轮只改环缓冲读游标 ⇒ 必须把键盘光标**钉回同一段**
+    ///   （[`AdvScene::backlog_anchor`] / [`AdvScene::restore_backlog_anchor`]）。
+    ///
+    /// 若像旧实现那样「高亮 = `page_of(selected_row)` 现算」，滚动之后同一个
+    /// 窗口行号指向另一句台词 ⇒ 高亮跳到别的段上。
+    ///
+    /// 变异：把 `restore_backlog_anchor` 的调用删掉 ⇒ 本条的
+    /// 「选中行仍落在同一段里」变红。
+    #[test]
+    fn wheel_scroll_keeps_the_highlight_pinned_to_its_page() {
+        let Some(font) = backlog_test_font() else {
+            return;
+        };
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        scene.font = Some(font);
+        for page in 0..8u32 {
+            scene
+                .backlog
+                .push_page(Some("姓名"), &[format!("行{page}"), format!("続き{page}")]);
+        }
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
+        // 选中光标放到**中间那一段的首项**上：这样「上翻一行」会把它挤出这一段
+        // （选最后一行的话，上翻之后同一行号仍落在本段里，测试就没区分力了）。
+        let segs = scene.backlog_segments();
+        assert!(segs.len() >= 3, "前提：至少三段才能取中间那段");
+        let (want_page, want_first, _) = segs[segs.len() / 2];
+        scene.rewind.select(want_first, scene.backlog.visible_lines().len());
+        scene.sync_backlog_page();
+        let page0 = scene.kb_page.expect("打开 Backlog 必须记下选中行所在段");
+        assert_eq!(page0, want_page, "前提：选中行确实落在中间那一段");
+        assert!(
+            scene.backlog_segment_of(page0).is_some(),
+            "前提：选中段必须在可见窗口里"
         );
+
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        // 滚之前先记住「高亮那一行上是哪句话」—— 这才是玩家看得见的不变量。
+        let row_before = scene.rewind.selected_row();
+        assert_eq!(
+            scene.backlog.page_of_visible_offset(row_before),
+            Some(page0),
+            "前提：滚之前选中行就在这一段里"
+        );
+        // 滚一格（上翻一行）：内容整体换了一行。
+        scene.handle(InputEvent::Wheel { delta: 1 });
+        assert_eq!(
+            scene.kb_page,
+            Some(page0),
+            "滚轮不许改变「选中行所在段」这个量（否则高亮会指到别的段）"
+        );
+        let (first, last) = scene
+            .backlog_segment_of(page0)
+            .expect("前提：这一段还在窗口里");
+        let row = scene.rewind.selected_row();
+        assert!(
+            (first..=last).contains(&row),
+            "滚轮之后选中行 {row} 必须仍落在段 {page0} 的 [{first}, {last}] 里"
+        );
+
+        // 高亮画在那一行上，且**不在**任何别的段上。
+        let hit_rows = scene
+            .backlog_highlight_rows()
+            .expect("滚轮之后高亮必须仍然有落点");
+        let (items, _) = scene.backlog_view();
+        let canvas_row = adv_text::canvas_row_of_item(&items, row, dl);
+        assert_eq!(
+            hit_rows,
+            canvas_row..canvas_row + 1,
+            "无悬停时高亮就是键盘选中行那一行"
+        );
+        assert_eq!(
+            scene.backlog.page_of_visible_offset(row),
+            Some(page0),
+            "滚轮之后**高亮那一行仍然属于原来那一段**（内容跟高亮一起走，\
+             不是高亮钉死在旧行号上）"
+        );
+        for (other_page, other_first, other_last) in scene.backlog_segments() {
+            if other_page == page0 {
+                continue;
+            }
+            for item in other_first..=other_last {
+                let cr = adv_text::canvas_row_of_item(&items, item, dl);
+                assert!(
+                    !hit_rows.contains(&cr),
+                    "高亮不许落在第 {other_page} 段（画布行 {cr}）上"
+                );
+            }
+        }
+
+        // 再滚回原处：段号不变，仍是同一段。
+        scene.handle(InputEvent::Wheel { delta: -1 });
+        assert_eq!(scene.kb_page, Some(page0), "滚回来也一样钉在同一段");
     }
 
     #[test]
@@ -11164,14 +11835,35 @@ mod tests {
     fn selected_color_rows(canvas: &fmt_font::render::Canvas, cap: usize) -> Vec<usize> {
         let layout = adv_driver::DialogueLayout::BACKLOG;
         let want = fmt_font::render::color_for_index(choice::SELECTED_COLOR_INDEX);
+        // ⚠ `Canvas::blend` 存的是**预乘 alpha**（`dst.rgb = color * a / 255`），
+        // 所以一个字覆盖不满的像素（覆盖率 < 255）存下来的 RGB 是 `color * a / 255`，
+        // 直接与 `want` 比会漏掉这些像素 —— 实测「行0」那一行恰好没有一个
+        // 覆盖率 = 255 的像素，于是「整段变色」被误判成漏一行。
+        // 这里先除回 alpha 再比（允许 ±1 的取整误差）。
+        let unpremultiply = |px: &[u8; 4]| {
+            let a = u32::from(px[3]);
+            if a == 0 {
+                return [0u8; 3];
+            }
+            [
+                ((u32::from(px[0]) * 255 + a / 2) / a) as u8,
+                ((u32::from(px[1]) * 255 + a / 2) / a) as u8,
+                ((u32::from(px[2]) * 255 + a / 2) / a) as u8,
+            ]
+        };
+        let near = |c: [u8; 3]| {
+            (0..3).all(|i| {
+                u8::abs_diff(c[i], want[i]) <= 1
+            })
+        };
         (0..cap.min(layout.line_cap))
             .filter(|row| {
                 let top = layout.line_y(*row) as u32;
                 (top..top.saturating_add(layout.line_height as u32)).any(|y| {
                     (0..SCREEN_WIDTH).any(|x| {
-                        canvas.get(x, y).is_some_and(|px| {
-                            px[3] > 0 && [px[0], px[1], px[2]] == want
-                        })
+                        canvas
+                            .get(x, y)
+                            .is_some_and(|px| px[3] > 0 && near(unpremultiply(&px)))
                     })
                 })
             })
@@ -12305,6 +12997,95 @@ mod page_cursor_wiring_tests {
             "打完字且没有在闪的东西时 busy() 必须为 false（帧循环该休息）"
         );
     }
+
+    /// ★ 点 Backlog 底栏按钮（C 组 ↑ / ↓ / ↰）⇒ 走翻页，**不触发回跳选中**。
+    ///
+    /// 维护者：「我点击就旁边的两个按钮，结果都判断**跳转**了」。
+    ///
+    /// # 两套矩形的实测关系（那条反馈的根因）
+    ///
+    /// | 矩形 | 来源 | 实测 |
+    /// |---|---|---|
+    /// | C 组 `↑` | `Adv.tbl[21]` = `pabtn22.t32` 的 `dest` | `x=566, y=342` |
+    /// | C 组 `↓` | `Adv.tbl[22]` = `pabtn23.t32` 的 `dest` | `x=566, y=370` |
+    /// | 旧行盒 | `x ∈ [92, 584)`、`y = 36 + 24k` | 第 12 行 `y=324..348`、第 13 行 `348..372` |
+    ///
+    /// ⇒ **两套矩形本来就重叠**（`x=566..584` 同时属于按钮与第 12/13 行）。
+    /// 唯一正确的顺序是「先按钮、后文字」，本测试钉住它。
+    ///
+    /// 变异：把 `handle_backlog_rewind` 的 `Click` 分支里那句
+    /// `if self.handle_button_click(x, y) { return true; }` 删掉 ⇒
+    /// 点 `↑` 会走文字命中并弹回跳框，本条变红。
+    #[test]
+    fn backlog_bottom_bar_button_pages_instead_of_jumping() {
+        let Some(set) = real_buttons() else {
+            println!("跳过：找不到 Adv.tbl 所在的数据目录");
+            return;
+        };
+        let mut scene = scene_with_buttons("IDS0001:{\n@1(\nLine 1\n@@)\n}/", Some(set));
+        for page in 0..10u32 {
+            scene
+                .backlog
+                .push_page(Some("姓名"), &[format!("行{page}"), format!("続き{page}")]);
+        }
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
+
+        // 从**真实**按钮表拿 C 组 ↑ 的矩形（不是手写常量）。
+        let visible = scene.button_visibility();
+        assert!(visible.of(ui_buttons::Group::C), "Backlog 里必须只显示 C 组");
+        let states = scene.button_states(visible);
+        let plan = ui_buttons::ButtonPlan::build_adv(
+            scene.buttons.as_ref().expect("前提：上面刚挂上按钮表"),
+            &states,
+            visible,
+            scene.show_page_cursor(),
+        );
+        let (ux, uy, uw, uh) = {
+            let up = plan
+                .find(ui_buttons::Group::C, ui_buttons::Icon::Up)
+                .expect("前提：C 组 ↑ 槽必须能载出贴图");
+            (
+                up.x as f32,
+                up.y as f32,
+                up.width as f32,
+                up.height as f32,
+            )
+        };
+        println!("  [矩形] C 组 ↑ = x={ux} y={uy} w={uw} h={uh}（旧行盒 x=92..584）");
+
+        let read_before = scene.backlog.cursors().1;
+        let page_before = scene.kb_page;
+        // 点按钮**正中**
+        scene.handle(InputEvent::Click {
+            x: ux + uw / 2.0,
+            y: uy + uh / 2.0,
+        });
+        assert!(
+            !scene.rewind.is_dialog_open(),
+            "点 Backlog 底栏按钮不许弹回跳确认框（「判断跳转」那条反馈）"
+        );
+        assert_eq!(
+            scene.backlog.cursors().1 + 1,
+            read_before,
+            "点 C 组 ↑ 必须上翻一行"
+        );
+        assert_eq!(scene.kb_page, page_before, "点按钮也不能把选中段挪走");
+
+        // 反证：**紧挨按钮左边**那一格既不是按钮、也不是字 ⇒ 什么都不做。
+        let gap_x = ux - 6.0;
+        let gap_y = uy + uh / 2.0;
+        let cor = scene.backlog.cursors();
+        scene.handle(InputEvent::Click {
+            x: gap_x,
+            y: gap_y,
+        });
+        assert!(
+            !scene.rewind.is_dialog_open(),
+            "点按钮与文字之间的空白不许弹回跳框"
+        );
+        assert_eq!(scene.backlog.cursors(), cor, "点空白不许翻页");
+    }
 }
 
 /// Backlog「回跳」的**集成**判据（★ enhancement：维护者新增功能，原版没有）。
@@ -12354,6 +13135,12 @@ mod rewind_tests {
     fn open_backlog(scene: &mut AdvScene) {
         scene.in_backlog = true;
         assert!(scene.backlog.open(), "非空历史必须能打开");
+        // ★ 2026-12-14 R4：行命中改成「只认字的范围」之后，点亮/点行都需要
+        // 字体来量宽度。没装黑体的机器上 `attach_font` 返回 false ⇒ 行命中
+        // 永远落空，这些测试就变成假失败 —— 所以统一在这里挂字体，
+        // 拿不到字体时由各测试的 `text_point(..)` 断言自然跳过。
+        let _ = attach_font(scene);
+        scene.sync_backlog_page();
     }
 
     /// ★ 单击某一行 ⇒ 弹确认框；**确认** ⇒ 状态逐字段回到那一页 + 历史被截断。
@@ -12550,6 +13337,7 @@ mod rewind_tests {
     /// 12 页脚本（Backlog 够 20+ 行，可见窗口 17 行 ⇒ `y = 36 + 24k` 的
     /// 第 8 行也真的存在）。
     fn many_pages_scene() -> AdvScene {
+
         let mut src = String::from("IDS0001:{\n");
         for i in 0..12 {
             src.push_str(&format!("@1(\nPAGE-{i}\n@@)\n"));
@@ -12561,6 +13349,32 @@ mod rewind_tests {
         }
         open_backlog(&mut scene);
         scene
+    }
+
+    /// 给场景挂上系统黑体 —— 行命中/悬停的几何**必须**有字体（没有字体就
+    /// 一个像素都不画，也就没有「字的范围」）。返回 `false` = 机器没装黑体。
+    fn attach_font(scene: &mut AdvScene) -> bool {
+        let Some(path) = fmt_font::font::find_heiti() else {
+            return false;
+        };
+        let Ok(font) = fmt_font::SystemFont::load(path, fmt_font::BODY_CELL_HEIGHT) else {
+            return false;
+        };
+        scene.font = Some(font);
+        true
+    }
+
+    /// Backlog 里**第一个有字的行**上的一点（行盒上缘之下 2 px、字范围正中）。
+    ///
+    /// R4 之后「行命中」只认字的范围，所以测试点必须真的落在字上。
+    fn text_point(scene: &AdvScene) -> Option<(f32, f32)> {
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        let segs = scene.backlog_segments();
+        let (_, first, _) = *segs.first()?;
+        let (items, _) = scene.backlog_view();
+        let row = adv_text::canvas_row_of_item(&items, first, dl);
+        let (x1, x2) = *scene.backlog_spans().get(row)?;
+        (x2 > x1).then_some((x1 + (x2 - x1) / 2.0, dl.line_y(row) as f32 + 2.0))
     }
 
     /// ★ 弹窗打开时**精灵列表里真的有 `pdscr04.rat` 的四边形**（不是空列表）。
@@ -12777,12 +13591,15 @@ mod rewind_tests {
         assert!(!scene.rewind.is_dialog_open());
         // 模拟「上一轮留下的叠层」：加载好、但状态机说弹窗没开。
         scene.rewind_dialog.attach_geometry_for_test(&assets);
-        let (bx, by) = scene
-            .rewind_dialog
-            .button_center_for_test(110)
-            .expect("110 必须有命中矩形");
-        let expected_row =
-            backlog::row_at(bx, by).expect("(bx,by) 落在某个 Backlog 行盒里（否则本测试无意义）");
+        if !attach_font(&mut scene) {
+            return; // 没装黑体就没有「字的范围」，跳过（不制造假失败）
+        }
+        // ★ 2026-12-14 R4：行命中现在只认**字的范围**，所以这里不能再指望
+        // 弹窗按钮坐标恰好落在某一行上。改成「取一个确实落在字上的点」，
+        // 仍然钉住本条的决策（路由看 `RewindState`，不看叠层加载没加载）。
+        let (bx, by) = text_point(&scene).expect("前提：窗口里必须有一行有字的行");
+        let (_, expected_row) =
+            scene.backlog_hit(bx, by).expect("前提：这个点必须在字上（否则本测试无意义）");
 
         scene.handle(InputEvent::Click { x: bx, y: by });
         assert!(

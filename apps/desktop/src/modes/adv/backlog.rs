@@ -255,6 +255,30 @@ pub(crate) struct Backlog {
     /// 于是「这一格有没有快照」与「这一行是不是页首」两件事会纠缠在一起。
     /// 用一条独立队列，`row_ordinal` 把页和行对上，回绕/截断都不会错位。
     snapshots: std::collections::VecDeque<PageSnapshot>,
+    /// 每个环槽属于**哪一段（页）** —— [`Backlog::page_seq`] 的编号。
+    ///
+    /// # 为什么另开一份，而不是从 `snapshots` 反推
+    ///
+    /// 「页」有两个用途、两套数据：
+    ///
+    /// | 用途 | 需要的标识 | 来源 |
+    /// |---|---|---|
+    /// | 回跳的落点 | 绝对序号 `row_ordinal` | [`Backlog::snapshots`] |
+    /// | **画面上哪几行是同一段**（高亮/命中） | 只需「同页」这个等价关系 | 本数组 |
+    ///
+    /// 高亮与命中**不该依赖快照存在**：`push` / `push_line`（测试与选项行、
+    /// 道具行走的路径）不存快照，但它们的行在画面上照样成段。
+    /// 若拿 `snapshots` 当段的来源，这些行就会「没有段」⇒ 悬停上去不变色。
+    ///
+    /// # 下标与槽位一一对应
+    ///
+    /// 与 [`Backlog::slots`] **同下标**（环内槽号），回绕时一起被覆盖。
+    slot_page: Vec<u32>,
+    /// 下一段（页）的编号，**只增不减**（回绕也不复用）。
+    ///
+    /// 不复用是刻意的：段号一旦复用，「滚轮翻页后把高亮钉回同一段」
+    /// 就会钉到另一段上（症状：刷一屏滚轮，高亮跳到别处）。
+    page_seq: u32,
 }
 
 impl Default for Backlog {
@@ -271,6 +295,8 @@ impl Backlog {
         Self {
             slots: vec![String::new(); Self::RING],
             large_bits: vec![false; Self::RING],
+            slot_page: vec![0; Self::RING],
+            page_seq: 0,
             current_large: false,
             wrapped: false,
             write: 0,
@@ -385,8 +411,15 @@ impl Backlog {
             self.push_line(line);
         }
         // 原版在整页推完后会额外写一个空槽分隔各页对白（`0x004250EC` 区段）。
+        //
+        // 页尾空槽**仍记在本页的段号上**（`slot_page` 在 `page_seq += 1` 之前写）：
+        // 空槽没有字，永远不会被高亮/命中，但它属于「上一页的尾巴」这件事
+        // 让「段」在环里保持连续 —— 下一行才是新段的第一个槽。
+        self.slot_page[self.write] = self.page_seq;
         self.slots[self.write].clear();
         self.advance_write();
+        // ★ 这一页结束：后面的行属于新的一段。
+        self.page_seq = self.page_seq.saturating_add(1);
     }
 
     /// 推入一整页对白行（**没有**说话人名字的一页）。
@@ -425,6 +458,8 @@ impl Backlog {
             format!("\\c(0){text}")
         };
         self.large_bits[self.write] = size.bit();
+        // 这一槽归属当前段（`push_page_inner` 在整页推完后才把 `page_seq` +1）。
+        self.slot_page[self.write] = self.page_seq;
         self.advance_write();
     }
 
@@ -553,6 +588,53 @@ impl Backlog {
             self.snapshots.pop_front();
         }
         self.snapshots.push_back(snapshot);
+    }
+
+    /// 第 `offset` 个**可见行**属于哪一段（页）—— 段号来自 [`Backlog::slot_page`]。
+    ///
+    /// 与 [`Backlog::ordinal_of_visible_offset`] 同一套游标推进，
+    /// 所以「画面上同一段」与「回跳到哪一页」看的是同一个窗口。
+    pub(crate) fn page_of_visible_offset(&self, offset: usize) -> Option<u32> {
+        let idx = self.visible_slot_index(offset)?;
+        self.slot_page.get(idx).copied()
+    }
+
+    /// 可见窗口里切成几段：`(段号, 首项号, 尾项号)`，**已剔除空槽**。
+    ///
+    /// # 判据
+    ///
+    /// * 空槽（[`crate::modes::adv::rewind::blank_rows`] 为 `true` 的行）不算任何一段
+    ///   —— 它们一个像素都没有，既不能悬停也不能点。
+    /// * 相邻两项**同段号**才并成一段；段号只增不减且页在环里连续，
+    ///   所以「同段号 ⇒ 同页」。
+    ///
+    /// # 为什么用 `&[bool]` 而不是自己再解析一遍 `\c(0)`
+    ///
+    /// 「有没有字」的解析只能有一处（[`rewind::blank_rows`](crate::modes::adv::rewind::blank_rows)），
+    /// 否则「高亮算空、翻页算有字」这类分歧会以「按了键没反应」的形式出现。
+    pub(crate) fn visible_segments(&self, blank: &[bool]) -> Vec<(u32, usize, usize)> {
+        let mut out: Vec<(u32, usize, usize)> = Vec::new();
+        for offset in 0..blank.len() {
+            if blank[offset] {
+                continue;
+            }
+            let Some(page) = self.page_of_visible_offset(offset) else {
+                continue;
+            };
+            match out.last_mut() {
+                Some((p, _, last)) if *p == page => *last = offset,
+                _ => out.push((page, offset, offset)),
+            }
+        }
+        out
+    }
+
+    /// 段号 → 该段在可见窗口里的 `(首项号, 尾项号)`（0 起、含两端）。
+    pub(crate) fn segment_of_page(&self, blank: &[bool], page: u32) -> Option<(usize, usize)> {
+        self.visible_segments(blank)
+            .into_iter()
+            .find(|(p, _, _)| *p == page)
+            .map(|(_, first, last)| (first, last))
     }
 
     /// 当前快照环里还剩几条（测试/诊断用）。
@@ -852,9 +934,9 @@ pub(crate) fn gbk_name_prefix(text: &str, max_bytes: usize) -> &str {
 
 /// `BS_WIN`（`pabwin.t32`）的矩形：`x=61 y=7 w=523 h=454`（`docs/11` §6.2）。
 ///
-/// 行盒的**右边界**取它的右边（`61 + 523 = 584`）：Backlog 的 17 行文本对象
-/// 只给了起点 x（`0x00422E56 push 0x5C`），宽度由窗口决定，所以行盒的可点
-/// 区域就是「从文本起点到窗内右边」。
+/// 文字的**绝对右上限**（`61 + 523 = 584`）：Backlog 的 17 行文本对象只给了
+/// 起点 x（`0x00422E56 push 0x5C`），而窗口的裁剪边在这里 —— 所以任何一行
+/// 的命中矩形都不会越过它（见 [`row_at`]）。
 pub(crate) const BS_WIN_RIGHT: f32 = 584.0;
 
 /// 把一次鼠标单击的 640×480 设计坐标换算成 Backlog 的**可见行号**（0 起）。
@@ -866,27 +948,45 @@ pub(crate) const BS_WIN_RIGHT: f32 = 584.0;
 /// `backlog_layout_matches_machine_code` 钉住（`0x00422E4B` / `0x00422E56`），
 /// 所以命中测试与真实绘制**共用同一组数**，不会「画在 36、点在 40」。
 ///
+/// # ★ 2026-12-14 维护者：「可点击空间太多了」—— 命中范围改成**字的范围**
+///
+/// 旧实现的行盒是**整行宽条** `x ∈ [92, 584)`，而 Backlog 的 C 组按钮
+/// （`pabtn22` `↑` / `pabtn23` `↓`，实测矩形 `x=566`、`y=342/370`）就落在这条
+/// 带子里 —— 玩家点「↑」被判成「点了第 12 行，准备跳转」。维护者的原话：
+/// 「我点击就旁边的两个按钮，结果都判断跳转了」。
+///
+/// 所以 `spans[row] = (x1, x2)` 由**调用方按真实排版量出来**（[`crate::adv_text::body_row_spans`]，
+/// 与绘制**同一套** `advance` 累加），本函数只做两件事：
+///
+/// 1. 纵向：落在哪一行的行盒里（`[y0 + 24k, y0 + 24k + 24)`）
+/// 2. 横向：`x` 是否落在**这一行的字**里 —— 左闭右开 `[x1, x2)`
+///
 /// # 边界
 ///
-/// 行盒是**左闭右开**的 `[y0 + 24k, y0 + 24k + 24)`，`x ∈ [92, 584)`：
-///
-/// * 点在行与行之间的缝隙上 —— 缝隙被算进**上一行**（行距恰等于行盒高，
-///   所以只在行盒下边界正好落在下一行起点时才有缝隙，实际不存在）
+/// * 字与字**中间**仍然可点（矩形连续，不按字形逐个挖洞）—— 维护者：
+///   「字和字中间也是可以点的」。
+/// * 行尾右侧的空白（`x >= x2`）**不算**这一行 —— 这是「可点击空间太多」的修法。
+/// * 空行（`x1 == x2`，页尾空槽/纯转义行）**永远点不到**。
 /// * 点在 `y = 444`（第 16 行行盒下边界）或更低 —— **不算任何一行**
-/// * 点在 `x < 92`（窗左边距）或 `x >= 584`（窗右外）—— **不算任何一行**
-/// * `y` 为负数 / NaN —— 不算任何一行（`NaN` 的比较恒假，天然落空）
-pub(crate) fn row_at(x: f32, y: f32) -> Option<usize> {
-    let layout = crate::adv_driver::DialogueLayout::BACKLOG;
-    let x0 = layout.x as f32;
-    if !(x0..BS_WIN_RIGHT).contains(&x) {
+/// * `y` 为负数 / `x`、`y` 为 NaN 或无穷 —— 不算任何一行
+///   （`NaN` 转 `usize` 会饱和成 0，不显式挡掉就会落到第 0 行）
+pub(crate) fn row_at(x: f32, y: f32, spans: &[(f32, f32)]) -> Option<usize> {
+    if !x.is_finite() || !y.is_finite() {
         return None;
     }
+    let layout = crate::adv_driver::DialogueLayout::BACKLOG;
     let top = layout.y0 as f32;
     if y < top {
         return None;
     }
     let row = ((y - top) / layout.line_height as f32) as usize;
     if row >= layout.line_cap {
+        return None;
+    }
+    let (x1, x2) = spans.get(row).copied()?;
+    // 右边界同时受窗口裁剪约束（超长行不会把命中区伸到窗口外/按钮上）。
+    let x2 = x2.min(BS_WIN_RIGHT);
+    if x < x1 || x >= x2 {
         return None;
     }
     Some(row)
@@ -1578,30 +1678,86 @@ mod rewind_tests {
         );
     }
 
-    /// ★ 单击命中：第 0 行、第 16 行、行外四种边界。
+    /// ★ 单击命中：纵向行盒 + **横向只认字的范围**。
     ///
     /// 版式常量来自 [`crate::adv_driver::DialogueLayout::BACKLOG`]
-    /// （`x=92 / y0=36 / 行距 24 / 17 行`），行盒右边界是 `BS_WIN` 右边 584。
+    /// （`x=92 / y0=36 / 行距 24 / 17 行`）。
     ///
-    /// 变异：把 `row_at` 的 `row >= layout.line_cap` 去掉 ⇒ 第 16 行以下
-    /// 也会命中；把左右边界去掉 ⇒ 点在窗左边距也算一行。
+    /// # 2026-12-14 改判（维护者：「可点击空间太多了」）
+    ///
+    /// 旧断言是「整行宽条 `x ∈ [92, 584)` 都算这一行」。现在 `row_at` 吃
+    /// 一份**逐行文字范围**（`(x1, x2)`，由绘制同源的 advance 累加得出），
+    /// 所以本测试里手造一份可辨认的 spans：
+    ///
+    /// | 行 | 字形范围 | 含义 |
+    /// |---|---|---|
+    /// | 全部 | `92 .. 92+200 = 292` | 一行 10 个汉字左右 |
+    /// | 第 5 行 | `92 .. 92`（空行） | 页尾空槽：点不到 |
+    ///
+    /// 变异：把横向判断 `x < x1 || x >= x2` 删掉（退回整行宽条）⇒
+    /// `row_at(400.0, 36.0)` 变成 `Some(0)`，本条变红；
+    /// 把 `row >= layout.line_cap` 去掉 ⇒ 第 16 行以下也命中，变红。
     #[test]
     fn click_hit_test_covers_row_0_row_16_and_outside() {
+        let spans: Vec<(f32, f32)> = (0..crate::adv_driver::DialogueLayout::BACKLOG.line_cap)
+            .map(|row| if row == 5 { (92.0, 92.0) } else { (92.0, 292.0) })
+            .collect();
         // 第 0 行（左上角）
-        assert_eq!(row_at(92.0, 36.0), Some(0));
-        assert_eq!(row_at(92.5, 59.9), Some(0), "第 0 行的下边界内");
+        assert_eq!(row_at(92.0, 36.0, &spans), Some(0));
+        assert_eq!(row_at(92.5, 59.9, &spans), Some(0), "第 0 行的下边界内");
+        assert_eq!(row_at(291.9, 36.0, &spans), Some(0), "字的右边界内（左闭右开）");
         // 第 16 行（末行，y = 36 + 24*16 = 420）
-        assert_eq!(row_at(92.0, 420.0), Some(16));
-        assert_eq!(row_at(583.9, 443.9), Some(16), "末行下边界内");
+        assert_eq!(row_at(92.0, 420.0, &spans), Some(16));
+        assert_eq!(row_at(200.0, 443.9, &spans), Some(16), "末行下边界内");
+        // ★ 字的范围之外：行尾右侧的空白不算这一行（旧实现会算）
+        assert_eq!(row_at(292.0, 36.0, &spans), None, "字的右边界是开区间");
+        assert_eq!(row_at(400.0, 36.0, &spans), None, "行尾空白（旧实现算第 0 行）");
+        assert_eq!(row_at(570.0, 36.0, &spans), None, "C 组按钮那一片不许被行盒吃掉");
+        // 空行（页尾空槽）：一个像素都没有 ⇒ 点不到
+        assert_eq!(row_at(120.0, 36.0 + 24.0 * 5.0, &spans), None, "空槽不可点");
         // 行外的四种：x 太小 / x 太靠右 / y 在窗上方 / y 在末行之下
-        assert_eq!(row_at(91.9, 36.0), None, "BS_WIN 内左边距不算任何一行");
-        assert_eq!(row_at(584.0, 36.0), None, "BS_WIN 右边之外");
-        assert_eq!(row_at(300.0, 35.9), None, "第 0 行上方");
-        assert_eq!(row_at(300.0, 444.0), None, "末行下边界之外（17 行已满）");
-        assert_eq!(row_at(300.0, 480.0), None, "画布底部");
+        assert_eq!(row_at(91.9, 36.0, &spans), None, "BS_WIN 内左边距不算任何一行");
+        assert_eq!(row_at(584.0, 36.0, &spans), None, "BS_WIN 右边之外");
+        assert_eq!(row_at(300.0, 35.9, &spans), None, "第 0 行上方");
+        assert_eq!(row_at(200.0, 444.0, &spans), None, "末行下边界之外（17 行已满）");
+        assert_eq!(row_at(200.0, 480.0, &spans), None, "画布底部");
         // y 是负数 / NaN 也不许 panic 或命中
-        assert_eq!(row_at(300.0, -1.0), None);
-        assert_eq!(row_at(f32::NAN, 36.0), None);
+        assert_eq!(row_at(200.0, -1.0, &spans), None);
+        assert_eq!(row_at(f32::NAN, 36.0, &spans), None);
+        assert_eq!(row_at(200.0, f32::NAN, &spans), None, "NaN 的 y 不许落到第 0 行");
+        // spans 不够长（行数比可见行少）⇒ 没有这一行
+        assert_eq!(row_at(200.0, 420.0, &spans[..3]), None);
+    }
+
+    /// ★ 段（页）划分：同一页的所有行并成一段，页尾空槽不算任何一段。
+    ///
+    /// 钉住的决策：高亮/命中的粒度是**段**（维护者：「要分成段」「更类似于选项」），
+    /// 而段的来源是每个槽的 `slot_page`，**不是**页快照
+    /// （`push` 不存快照，但它的行在画面上照样成段）。
+    ///
+    /// 变异：把 `push_line_styled` 的 `slot_page[write] = page_seq` 删掉 ⇒
+    /// 所有槽恒为段 0 ⇒ 三页并成一段，本条变红。
+    #[test]
+    fn visible_segments_group_one_page_and_skip_the_separator_slot() {
+        let mut bl = Backlog::new();
+        for page in 0..3u32 {
+            push_one(&mut bl, page);
+        }
+        assert!(bl.open());
+        let lines = bl.visible_lines();
+        let blank = crate::modes::adv::rewind::blank_rows(&lines);
+        assert_eq!(
+            blank,
+            vec![false, true, false, true, false, true],
+            "前提：每页一行正文 + 一个页尾空槽：{lines:?}"
+        );
+        assert_eq!(
+            bl.visible_segments(&blank),
+            vec![(0, 0, 0), (1, 2, 2), (2, 4, 4)],
+            "三段，每段只有那一个**有字**的槽（空槽被剔除）"
+        );
+        assert_eq!(bl.segment_of_page(&blank, 1), Some((2, 2)));
+        assert_eq!(bl.segment_of_page(&blank, 9), None, "不存在的段不许兜底到别的页");
     }
 
     /// `push_page`（不带快照）与 `push_page_snapshotted` 的**文本行为必须一致**：
