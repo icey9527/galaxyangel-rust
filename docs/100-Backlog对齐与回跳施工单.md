@@ -196,3 +196,22 @@ A/B 组 `↑` 按钮（`0x424EA8`）；关 = Esc（`0x423C02`）或右键（`sub
 - 每条判据要有地址；查不到就标 `[推断]` / 约定
 - 台账 `behavior_evidence` 21/21 不得退化
 - `cargo test -p desktop --bin desktop` 当前基线 **1031 passed**
+
+### 3.3 本轮新引用到的符号（Backlog 相关）
+
+| 符号 | 地址 | 职责 |
+|---|---|---|
+| `sub_425BA0` | `0x425BA0` | `Adv::ToggleBacklog`，四条闸门（§3.1） |
+| `sub_425DA0` | `0x425DA0` | 关闭 Backlog，还原 `+0x130` / `+0xF05C`，状态 6 时还原 `+0x148 = [+0x158]` |
+| `sub_424F40` | `0x424F40` | 推入一页到环缓冲（名字槽 → 正文 → 页尾空槽，§3.2） |
+| `sub_4264A0` | `0x4264A0` | 写该槽的字号位（`SetLargeBit`），名字槽恒传 0 |
+| `sub_425FA0` | `0x425FA0` | Backlog 渲染（读槽 `0x426016`，逐行 `CGMan::SetFont` + `ResetText`） |
+| `sub_4266C0` | `0x4266C0` | 打开时删自动播计时器 `+0x25E0` |
+| `sub_423FF0` | `0x423FF0` | 状态机写入口（`this[76] = a2; [+0x38][+16] = 0`），全 EXE 18 处调用 |
+| `sub_428B80` | `0x428B80` | 菜单打开，尾部 `push 7` → `sub_423FF0` |
+| `sub_427B70` | `0x427B70` | 选项栏显示，尾部 `push 6` → `sub_423FF0` |
+| `sub_4276E6` | `0x4276E6` | `\gFade` 收尾分支，`mov dword [ebp+0x130], 3`（演出态） |
+| `sub_429930` | `0x429930` | `\gCut(level)`，`mov [ecx+0xf14c], eax` —— 即闸门 ④ 的字段 |
+| `sub_42A670` | `0x42A670` | 块 → 场景应用：`[+0xF14C] = *(block+0x2444)`、名字 17 B 搬到 `scene+0x341` |
+| `sub_4203F0` | `0x4203F0` | `\Speaker(n)`：`wsprintfA("%03d")` → `adv_sys.tbl` 的 `SPEAKER` 段 |
+| `sub_427480` | `0x427480` | 按可见性重设三槽立绘 / 按钮 / 17 行文本（`0x4274B8` 读 `+0xF14C`） |
