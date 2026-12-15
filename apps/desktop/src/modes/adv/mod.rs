@@ -161,6 +161,15 @@ pub(crate) mod rat_layer;
 // 卡片在屏期间冻住 `tick` 的后半段」，而不是给 `SceneKind::ChapterTitle`
 // 加路由规则。
 mod chapter_card;
+// `\Exit(5)` 的**全屏** eyecatch（场景类型 6）。
+//
+// 与上一行 `chapter_card` 的形状相反：`\Exit(5)` 的请求是 `{type=6, sub=1, ...}`，
+// `sub=1` 在 `0x405C70` 里清空并重建节点链表（旧场景被清理），而 `\Chapter` 的
+// `sub=2` 才压栈。所以这里**不垫 ADV 底图**：`tick` 只推进过场、`sprites` 只返回
+// 过场四边形 + 指针；过场结束消费驱动层暂存的 deferred outcome，ADV 接着推进。
+//
+// 机器码与原版「等按钮 vs 我方自动播完」的取舍见 `eyecatch_scene` 模块文档。
+mod eyecatch_scene;
 // 剧本表 `id.tbl`：**`IDSxxxx` → `.scn` 文件名**的唯一来源。
 //
 // 两条路径都要它：
@@ -1439,6 +1448,21 @@ struct AdvScene {
     /// **单实例**：原版同时最多一个章节卡节点（ADV 冻着，脚本取不到下一条
     /// `\Chapter`，且 `adv+0x134` 到 2 之后 `0x429081 dec/je` 只释放不重发）。
     chapter_card: Option<chapter_card::ChapterCard>,
+    /// ★ `\Exit(5)` 的全屏 eyecatch（场景类型 6，**独立场景替换**语义）。
+    ///
+    /// 原版 `0x42363F` 对 `n == 5` 写请求 `{type=6, sub=1, stage=1, payload}`；
+    /// `sub=1`（`0x405FB8 cmp eax,1 / je 0x405FFA`）在 `0x405C70` 里清空并重建
+    /// 节点链表 —— 旧 ADV 场景被清理，新场景（eyecatch 自己的 CGMan）独占画面。
+    /// 我方单窗口没有场景栈，等价做法是：`Some` 时 `sprites` **只画过场**（不垫
+    /// ADV 底图）、`tick` 只推进过场（ADV 整帧冻结）、`busy` 保活帧循环。
+    ///
+    /// **单实例**：过场在屏时 ADV 不取指，不可能再取到第二条 `\Exit(5)`。
+    eyecatch: Option<eyecatch_scene::EyecatchScene>,
+    /// 已播完、等待下一次 `sprites()` / `release_gpu()` 释放 GPU 贴图的过场。
+    ///
+    /// `tick` 里没有 `Renderer`，所以不能当场 `free_texture`。不回收的话每过
+    /// 一章就泄漏一整张过场图的贴图（8 张/次 × 54 次 `\Exit(5)`）。
+    eyecatch_gc: Vec<eyecatch_scene::EyecatchScene>,
     /// `\Chapter` 的请求是否已经处理过。
     ///
     /// `AdvState::chapter_title` 是 `Option<u32>` 且**只写一次**（引擎侧
@@ -2295,6 +2319,8 @@ impl AdvScene {
             seen_text_clear_seq: 0,
             chapter_card: None,
             chapter_card_started: false,
+            eyecatch: None,
+            eyecatch_gc: Vec::new(),
             scene_swap: None,
             auto_mode: false,
             auto_speed: runtime_config.auto_speed,
@@ -3136,6 +3162,73 @@ impl AdvScene {
         sprites.extend(card.sprites());
     }
 
+    /// 把 `\Exit(5)` 的请求变成一张真的全屏 eyecatch。
+    ///
+    /// 三步，任何一步失败都**只放弃这张过场**（ADV 照常往前走）—— 缺一张图
+    /// 不该等于脚本卡死：
+    ///
+    /// 1. **章节号**：读驱动层 VM 变量 `w098`（脚本在 `\Exit(5)` 前写的章节号；
+    ///    全库 54 处里 44 处在同一脚本显式写 `w098 = 1..10`，另 10 处依赖同一 VM
+    ///    里上一份脚本留下的值）。`0` 按原版 Init `0x40E2DC` 的
+    ///    `req->+0x0C == 0 → 1` 兜底。**不写死章号、不另造通道**；
+    /// 2. **路由**：`modes::minimal::resolve_entry(SceneKind::Eyecatch, Some(chapter))`
+    ///    （`ga_base.tbl [TEX32] EYECATCH` → `EyeCatch.tbl` 的模板）。本文件与
+    ///    `eyecatch_scene.rs` 都**不出现 `.rat` 文件名**（有测试钉着）；
+    /// 3. **读 + 解析 `.rat`**（原版 `0x40E320 OpenGObj(buf, 1)`），记下
+    ///    [`eyecatch_scene::EyecatchScene`] —— 贴图上传留给 `sprites()`。
+    ///
+    /// 返回 `true` = 过场已接管（调用方必须立刻 `return`，不要递归 `advance()`；
+    /// 驱动层暂存的 deferred outcome 要等过场播完再消费）。
+    fn start_eyecatch(&mut self) -> bool {
+        let raw = self.driver.var("w098");
+        let chapter = eyecatch_scene::chapter_for_request(raw);
+        let entry = match eyecatch_scene::resolve_entry(chapter) {
+            Ok(entry) => entry,
+            Err(why) => {
+                eprintln!(
+                    "  [过场] w098={raw}（兜底后 {chapter}）的路由失败（这张过场跳过）：{why}"
+                );
+                return false;
+            }
+        };
+        let Some(assets) = self.assets.as_ref() else {
+            eprintln!("  [过场] 没有资源入口（这张过场跳过）");
+            return false;
+        };
+        let raw_bytes = match assets.read_path(&entry) {
+            Ok(raw) => raw,
+            Err(why) => {
+                eprintln!("  [过场] 读不到 {entry}（这张过场跳过）：{why}");
+                return false;
+            }
+        };
+        let rat = match fmt_rat::Rat::parse(&raw_bytes) {
+            Ok(rat) => rat,
+            Err(why) => {
+                eprintln!("  [过场] {entry} 解析失败（这张过场跳过）：{why}");
+                return false;
+            }
+        };
+        let eye = eyecatch_scene::EyecatchScene::new(chapter, entry.clone(), rat);
+        println!(
+            "  [过场] \\Exit(5) → 全屏 eyecatch：w098={raw}（兜底后 {chapter}）→ {entry}\
+             （入场 {} ms / 淡出 {} ms / 整段 {} ms，全部来自 .rat；ADV 冻结）",
+            eye.entry_ms(),
+            eye.exit_ms(),
+            eye.total_ms()
+        );
+        self.eyecatch = Some(eye);
+        true
+    }
+
+    /// 把播完的过场从 `eyecatch` 挪到 `eyecatch_gc`，等有 `Renderer` 时释放贴图。
+    fn retire_eyecatch(&mut self) {
+        if let Some(eye) = self.eyecatch.take() {
+            println!("  [过场] {} 播完（第 {} 章）", eye.entry(), eye.chapter());
+            self.eyecatch_gc.push(eye);
+        }
+    }
+
     fn tick(&mut self, dt: f32) {
         // 脚本已演完 / 已卡住：画面冻结在最后一帧，时间轴全部停住。
         //
@@ -3154,6 +3247,40 @@ impl AdvScene {
         // 两者必须一起改，否则会出现「busy 说不需要逐帧、但 tick 里有东西要推进」
         // 的卡死形状（`docs/01` 事故 7）。
         if self.state_ended {
+            return;
+        }
+        // ★ `\Exit(5)` 的全屏 eyecatch：推进它 / 播完回 ADV。
+        //
+        // 原版此刻新场景（eyecatch）已替换旧 ADV 场景：ADV 的 `Update` 不再被调，
+        // 一切时间轴（取指、打字机、立绘淡入、`\gFade`、`\Wait`、自动播页）
+        // 全停。这里在 `tick` 最前面整段接管，等价于「只有栈顶/新场景在 Update」。
+        //
+        // 播完的收尾：驱动层在 `advance()` 外层把 `Advance::Exit` 事件**先于**
+        // 真实结果交出（真实结果暂存 `deferred`）。过场期间我们**不**调
+        // `advance()`（`advance()` 开头也有 eyecatch 在屏就 return 的闸门），
+        // 于是过场一结束调一次 `advance()` 就拿到暂存的 deferred outcome：
+        // 通常是下一章第一屏对白（驱动层已在 `Action::Finished` 里按 `w101`
+        // 换好脚本），也可能是 `\Exit(5)` 同块后文的下一屏。绝不丢内容。
+        if self.eyecatch.is_some() {
+            let ms = (dt * 1000.0).max(0.0) as u32;
+            let finished = {
+                let eye = self
+                    .eyecatch
+                    .as_mut()
+                    .expect("刚判过 is_some，这里必有值");
+                eye.set_skip_held(self.skip_held);
+                eye.tick(ms);
+                eye.is_finished()
+            };
+            if !finished {
+                return;
+            }
+            // `tick` 没有 `Renderer`：把过场（连同它的 `RatScene` 贴图句柄）挪到
+            // `eyecatch_gc`，下一次 `sprites()` / `release_gpu()` 有 `Renderer` 时释放。
+            self.retire_eyecatch();
+            println!("  [过场] eyecatch 播完，回 ADV（脚本继续取指）");
+            // 消费 deferred outcome（驱动层的下一屏 / 后续事件）。
+            self.advance();
             return;
         }
         // ★ 章节标题卡（`\Chapter(n)`）：起卡 / 推卡 / 冻住 ADV。
@@ -3519,6 +3646,21 @@ impl AdvScene {
             // 不给 driver 同步的话 driver 会一直以为 Ctrl 还按着，
             // 之后所有 `\Wait` 都会被跳过）。
             self.driver.set_skip_held(false);
+        }
+        // ★ eyecatch 在屏：**所有**输入归过场，不穿透给 ADV。
+        //
+        // 机器码：过场 vtable `0x4D3C34` 的 `[13] OnKeyDown = 0x412700`（`ret 8`）
+        // 与 `[16] OnLButtonDown = 0x4126F0`（`ret 0xc`）都是空桩 —— 键盘与裸左键
+        // 在原版本来就不推进过场；原版的按钮 104..108 走 CGMan 按钮管理器 →
+        // `0x48AB`，本移植尚未接这 5 个按钮的场景请求。所以这里吞掉全部输入
+        // （ADV 冻结期间绝不能让 Confirm/Click 穿透去调 `advance()`），
+        // 只继续记账 Ctrl（过场 Update `0x40E07A..0x40E08C` 的 ×10 加速）。
+        if self.eyecatch.is_some() {
+            if let InputEvent::SkipHeld(held) = event {
+                self.skip_held = held;
+                self.driver.set_skip_held(held);
+            }
+            return;
         }
         // ★ 章节标题卡在屏：**所有**输入归卡片，不穿透给 ADV。
         //
@@ -5409,6 +5551,12 @@ impl AdvScene {
         if self.state_ended {
             return self.shot_pending;
         }
+        // ★ 全屏 eyecatch 在屏：它的全部时间轴（入场 / 淡出）靠 `tick(dt)` 推进，
+        // 与章节卡同一个理由 —— 不保活帧循环，过场会停在第一帧，而 ADV 又冻在
+        // 它后面（症状：整个游戏黑屏不动）。与 `tick()` 开头的 eyecatch 分支成对。
+        if self.eyecatch.is_some() {
+            return true;
+        }
         self.wait_left > 0.0
             // ★ 章节标题卡在屏：它的全部时间轴（入场 / 静止段 / 淡出）都靠
             // `tick(dt)` 推进，与 `\gFade` 的遮罩、菜单、回跳框同一条理由 ——
@@ -5494,6 +5642,13 @@ impl AdvScene {
         //
         // 而在 `state_ended` 之后停住，画面就冻结在最后一屏 ——
         // 这正是玩家对「演完了」的预期。
+        //
+        // ★ eyecatch 在屏时也停住：原版此刻只有过场场景的 `Update` 被调，
+        // 旧 ADV 整帧不跑（脚本不取指、deferred 不许提前消费）。`tick` 在
+        // 过场播完先 `retire_eyecatch()` 再调本函数，那时闸门才放行。
+        if self.eyecatch.is_some() {
+            return;
+        }
         if self.state_ended {
             return;
         }
@@ -5657,16 +5812,30 @@ impl AdvScene {
         // 它后面通常还有内容（全库 21/107 处如此，`gadat001#150`
         // 是整段片尾），所以必须继续问驱动要下一屏 —— 否则那些内容又丢了。
         //
-        // ⚠ 本层**不做**视觉切换（黑屏 / eyecatch 图）。那是另一个任务。
-        // 这里只保证「不静默」：说清楚发生了什么，然后继续推进。
+        // ★ 2026-12：`n == 5` 已接上**全屏 eyecatch**（见本分支与
+        // [`eyecatch_scene`]）。`n == 1 / 2` 的 director（type 5 `map` /
+        // type 2 `slg`）本仓没有实现，仍只报告、继续按 ADV 推进（不造假场景）。
         if let adv_driver::Advance::Exit { n } = adv {
             println!("  [章节] \\Exit({n}) → {}", exit_target_hint(n));
             if n == 5 {
-                // 场景已由驱动层切好（读 `w101` → 查 id.tbl → 换脚本）。
-                println!(
-                    "  [章节] 驱动层已切到下一场景；\
-                     本层不画过场（eyecatch），剧情直接往下演"
-                );
+                // ★ `\Exit(5)` → 全屏 eyecatch（场景类型 6，**独立场景替换**）。
+                //
+                // 原版 `0x4236A7` 写 `{type=6, sub=1, stage=1, payload}`；`sub=1`
+                // 在 `0x405C70` 里清空并重建节点链表（旧 ADV 被清理），而 `\Chapter`
+                // 的 `sub=2` 才是压栈叠加。所以这里起一张**独占画面**的过场并立刻
+                // `return` —— **不要**像旧实现那样立刻 `self.advance()`：
+                // 驱动层的真实结果（通常是下一章第一屏，已在 `Action::Finished`
+                // 里按 `w101` 换好脚本）已暂存在 `deferred`，要等过场播完由
+                // `tick` 的收尾调 `advance()` 取（见 `start_eyecatch` /
+                // `eyecatch_scene` 的模块文档）。
+                //
+                // 起不来（路由失败 / 无资源 / `.rat` 坏了）时 `start_eyecatch`
+                // 返回 false：这时才照旧 `self.advance()`，绝不因为缺一张图
+                // 把脚本永久冻住。
+                if self.start_eyecatch() {
+                    return;
+                }
+                println!("  [章节] eyecatch 起不来（见上），脚本继续按 ADV 下去");
             } else if n == 4 {
                 // ★ `\Exit(4)` → director 8（title）：回标题。
                 //
@@ -5847,10 +6016,35 @@ impl AdvScene {
     /// 而系统光标早就被关掉 —— 鼠标彻底消失）。所以把指针的 push 放在
     /// **外层**，让「指针最后」成为结构上不可破坏的约束，而不是一条注释。
     fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
-        let mut sprites = self.build_sprites(renderer);
-        // ★ 章节标题卡：压在 ADV **所有**层之上（含 `\gFade` 遮罩 / 菜单 /
-        // 回跳框），指针之下。层序依据见 [`chapter_card`] 模块文档。
-        self.push_chapter_card(&mut sprites, renderer);
+        // 回收已播完过场的 GPU 贴图：`tick` 没有 `Renderer`，只能在这里 `free_texture`。
+        for mut eye in self.eyecatch_gc.drain(..) {
+            for id in eye.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
+        let mut sprites = if self.eyecatch.is_some() {
+            // ★ 全屏 eyecatch 在屏：**不**画任何 ADV 层（不垫底图）。
+            //
+            // 原版 `\Exit(5)` 的请求是 `{type=6, sub=1, ...}`；`sub=1` 在
+            // `0x405C70` 清空并重建节点链表（旧 ADV 被清理），eyecatch 自己的
+            // CGMan 独占画面。所以这里**不**调 `build_sprites` —— 也就没有
+            // `\gFade` 遮罩、对话框、立绘等任何 ADV 层垫在下面。
+            let s = {
+                let eye = self
+                    .eyecatch
+                    .as_mut()
+                    .expect("刚判过 is_some，这里必有值");
+                eye.ensure_loaded(self.assets.as_ref(), renderer);
+                eye.sprites()
+            };
+            s
+        } else {
+            let mut sprites = self.build_sprites(renderer);
+            // ★ 章节标题卡：压在 ADV **所有**层之上（含 `\gFade` 遮罩 / 菜单 /
+            // 回跳框），指针之下。层序依据见 [`chapter_card`] 模块文档。
+            self.push_chapter_card(&mut sprites, renderer);
+            sprites
+        };
         // 指针压在所有东西之上，**必须是最后一行**。见 [`Self::push_cursor`]。
         self.push_cursor(&mut sprites, renderer);
         sprites
@@ -7639,6 +7833,17 @@ impl AdvScene {
         // 卡片刚淡出到 `Show(0)` 时一个四边形都不产出，照 `sprites()` 遍历必漏。
         if let Some(card) = self.chapter_card.as_mut() {
             for id in card.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
+        // ★ eyecatch：同样按 `RatScene` 记着的句柄释放（在屏的 + 已播完等 GC 的）。
+        if let Some(eye) = self.eyecatch.as_mut() {
+            for id in eye.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
+        for mut eye in self.eyecatch_gc.drain(..) {
+            for id in eye.drain_textures() {
                 renderer.free_texture(id);
             }
         }
@@ -15562,5 +15767,370 @@ mod chapter_card_overlay_tests {
             "章节卡必须在 `build_sprites`（全部 ADV 层）之后"
         );
         assert!(card < cursor, "章节卡必须在自绘指针之前（指针永远压顶）");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `\Exit(5)` → 全屏 eyecatch（场景类型 6，独立场景替换）
+// ---------------------------------------------------------------------------
+
+/// 这些测试钉住 [`AdvScene`] 与 [`eyecatch_scene::EyecatchScene`] 的**接线**：
+/// 「`\Exit(5)` 起过场（章号取 `w098`、资源走路由）/ 过场期冻住 ADV / 播完回 ADV 继续 /
+/// `\Exit(1)`、`\Exit(2)` 不伪造过场」。
+///
+/// 生产路径（路由 → 读 `.rat` → 建过场）在真数据上跑；没有窗口的测试环境里
+/// 用 [`eyecatch_scene::EyecatchScene::attach_gpu_free_scene`] 换上贴图句柄为空、
+/// **同一份 `.rat` 时间轴**的 `RatScene` —— 与 `chapter_card_overlay_tests` 同形。
+#[cfg(test)]
+mod eyecatch_scene_tests {
+    use super::*;
+
+    /// 复用 `adv::tests` 的场景构造器（`assets: None`）。
+    fn make_scene(src: &str) -> AdvScene {
+        super::tests::make_scene(src)
+    }
+
+    /// 带真资源入口的 `AdvScene`（生产路径起过场需要 `Assets` 读 `.rat`）。
+    ///
+    /// 与 `super::tests::make_scene` 只差 `assets: Some(...)` 一个字段。
+    fn make_scene_with_assets(src: &str, assets: crate::assets_source::Assets) -> AdvScene {
+        let script = scn_parser::parse(src).expect("测试脚本应能解析");
+        let mut driver = adv_driver::AdvDriver::new(script);
+        driver.start_first().expect("测试脚本应能启动");
+        let mut initial_adv = driver.advance().expect("首屏 advance 应成功");
+        while matches!(initial_adv, adv_driver::Advance::FrameCost { .. }) {
+            initial_adv = driver.advance().expect("跳过帧成本后应能继续推进");
+        }
+        let layout = ui_layout::UiLayout {
+            windows: Vec::new(),
+            missing: Vec::new(),
+        };
+        let exit_handle = rt_gfx::App::new("test", (1, 1)).exit_handle();
+        AdvScene::new(
+            layout,
+            GameMode::Story,
+            None,
+            driver,
+            None,
+            Some(assets),
+            None,
+            None,
+            None,
+            rat_layer::RatLayer::new(),
+            None,
+            None,
+            exit_handle,
+            initial_adv,
+        )
+    }
+
+    /// ★ `\Exit(5)` ⇒ 全屏 eyecatch 出现；章号来自 `w098`；资源来自路由。
+    ///
+    /// 顺带钉住上一条消息里核实过的驱动层事实：`Advance::Exit { n: 5 }` **交付时**
+    /// 驱动层已经同步跑完 `Action::Finished` → `jump_to_next_chapter`（典型
+    /// `\Exit(5) }/` 形态），驱动状态已是 deferred 的下一屏；但**显示层**还没开新页
+    /// —— 这正是过场要顶在中间、播完再消费 deferred 的原因。
+    ///
+    /// 无资源目录时跳过（与仓里其它 real_* 测试同约定）。
+    #[test]
+    fn exit_5_starts_eyecatch_from_route_and_freezes_then_resumes() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        // `w101 = 0` ⇒ 章节跳转会如实失败（End），不依赖某份真实下一章脚本；
+        // 同一块里 `\Exit(5)` 之后的 L2 会进 deferred，用来验证「播完继续」。
+        let src = concat!(
+            "IDS0001:{\n",
+            "@1(\nL1\n@@)\n",
+            "w098 = 3\n",
+            "w101 = 0\n",
+            "\\Exit(5)\n",
+            "@1(\nL2\n@@)\n",
+            "}/",
+        );
+        let mut scene = make_scene_with_assets(src, assets);
+        assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()], "前提：首屏是 L1");
+        assert!(scene.eyecatch.is_none(), "还没走到 `\\Exit(5)`，不该有过场");
+        let pages_before = scene.pages_shown;
+
+        // 推进一步：驱动层先报 `Advance::Exit { n: 5 }`（真实结果暂存 deferred）。
+        scene.advance();
+        let eye = scene
+            .eyecatch
+            .as_ref()
+            .expect("`\\Exit(5)` 必须起一张全屏 eyecatch（路由成功时）");
+        assert_eq!(eye.chapter(), 3, "章号必须来自脚本写的 `w098 = 3`，不是字面量");
+        let entry = eye.entry().to_owned();
+        let routed = crate::modes::minimal::resolve_entry(
+            crate::modes::router::SceneRequest::plain(crate::modes::router::SceneKind::Eyecatch),
+            Some(3),
+        )
+        .expect("`[TEX32] EYECATCH` 路由必须能填出第 3 章");
+        assert_eq!(entry, routed, "过场资源必须来自路由/表（不许写死 .rat 名字）");
+        assert!(
+            entry.contains("03"),
+            "第 3 章的模板结果应含章号 03，实际 {entry}"
+        );
+        // 驱动层此刻已经越过 `\Exit(5)` 并取到 deferred 的下一屏（同块后文 L2），
+        // 但显示层（AdvScene）还没开这一页 —— 过场顶在中间。
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L2".to_owned()],
+            "驱动层此时已经取到 deferred 的下一屏 L2（不是还停在 L1）"
+        );
+        assert_eq!(
+            scene.pages_shown, pages_before,
+            "过场开始时显示层还没开 L2 这一页（deferred 要等过场播完才消费）"
+        );
+
+        // 无窗口环境：同一份 `.rat`、贴图句柄为空（时间轴/相位与生产同一份代码）。
+        scene
+            .eyecatch
+            .as_mut()
+            .expect("刚断言过")
+            .attach_gpu_free_scene();
+
+        // ---- 过场期间：ADV 冻住（驱动/显示层都不动），输入不穿透 ----
+        let frozen_lines = scene.driver.state().lines.clone();
+        for _ in 0..30 {
+            scene.tick(0.016);
+            assert!(scene.eyecatch.is_some(), "过场（真 pescr03 的时长 > 1 s）不该 30 帧就结束");
+            assert!(scene.busy(), "过场在屏必须保活帧循环（否则时间轴停住 = 黑屏）");
+            assert_eq!(
+                scene.driver.state().lines, frozen_lines,
+                "过场在屏期间驱动层不许再取指（ADV 冻结）"
+            );
+            assert_eq!(
+                scene.pages_shown, pages_before,
+                "过场在屏期间不许开新页（deferred 不许提前消费）"
+            );
+        }
+        // 过场在屏时确认/点击/取消都归过场：ADV 不许被推进。
+        scene.handle(InputEvent::Confirm);
+        scene.handle(InputEvent::Cancel);
+        scene.handle(InputEvent::Click { x: 620.0, y: 470.0 });
+        assert_eq!(
+            scene.pages_shown, pages_before,
+            "过场期间 Confirm/Cancel/Click 不得穿透推进 ADV"
+        );
+        assert_eq!(scene.driver.state().lines, frozen_lines, "驱动层也不能被输入推进");
+        // 同上，闸门必须挡住「别人直接调 advance()」的路径（例如上一帧
+        // `resume_after_skip` / `frame_cost_pending` / Ctrl 快进留下的调用）。
+        // 没有 `advance()` 开头的 eyecatch 闸门，这一下就会把 deferred 的 L2
+        // 提前消费掉（过场还在屏上，台词已经在底下翻页）。
+        for _ in 0..5 {
+            scene.advance();
+        }
+        assert_eq!(
+            scene.pages_shown, pages_before,
+            "过场在屏时直接调 advance() 也必须被闸门挡住（deferred 不许提前消费）"
+        );
+        assert_eq!(
+            scene.driver.state().lines, frozen_lines,
+            "过场在屏时直接调 advance() 不许让驱动层再取指"
+        );
+
+        // ---- 自动播完 → 回 ADV 继续（消费 deferred outcome：L2 显示出来） ----
+        let mut frames = 0;
+        while scene.eyecatch.is_some() {
+            scene.tick(0.016);
+            frames += 1;
+            assert!(frames < 10_000, "过场必须能自己播完（否则 ADV 永久冻死）");
+        }
+        assert!(frames > 0);
+        assert!(
+            scene.pages_shown > pages_before,
+            "过场播完必须消费 deferred outcome（L2 这一页要开出来），\
+             而不是把真实结果丢了或永久停在旧页"
+        );
+        assert_eq!(scene.driver.state().lines, vec!["L2".to_owned()]);
+        assert!(!scene.state_ended, "过场结束后脚本应照常等着演 L2，不该被标成结束");
+    }
+
+    /// ★ `\Exit(5)` 事件**交付时**驱动层是否已经切好脚本：用真 `id.tbl` 验证。
+    ///
+    /// `w101 = 102` → `id.tbl` 的 `ID_0102` → 某份真实 `.scn`。`AdvScene::new`
+    /// 拿到 `initial_adv = Advance::Exit { n: 5 }` 时，过场已起、且 `driver.script_name()`
+    /// 已经是下一章的 `.scn` —— 证明 `:5665` 注释说的「场景已由驱动层切好（读 w101
+    /// → 查 id.tbl → 换脚本）」在典型形态下属实（但那只指脚本已换好，显示层还没换）。
+    #[test]
+    fn exit_5_delivery_has_already_switched_the_script_via_w101() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let Ok(table) = scenario::ScenarioTable::load(&assets) else {
+            eprintln!("跳过：读不到 id.tbl");
+            return;
+        };
+        let Some(entry) = table.by_number(102).cloned() else {
+            eprintln!("跳过：id.tbl 里没有 ID_0102");
+            return;
+        };
+        let Some(name) = table.resolve_filename(&entry, "") else {
+            eprintln!("跳过：ID_0102 的文件名解析不出");
+            return;
+        };
+        let src = concat!(
+            "IDS0001:{\n",
+            "w098 = 1\n",
+            "w101 = 102\n",
+            "\\Exit(5)\n",
+            "}/",
+        );
+        let scene = make_scene_with_assets(src, assets);
+        assert!(
+            scene.eyecatch.is_some(),
+            "`Advance::Exit {{ n: 5 }}` 到达时必须已起过场（initial_adv 路径）"
+        );
+        assert_eq!(scene.eyecatch.as_ref().unwrap().chapter(), 1, "w098 = 1");
+        assert_eq!(
+            scene.driver.script_name(),
+            name,
+            "Exit 事件交付时驱动层已按 w101=102 换好脚本（Action::Finished 内同步 jump_to_next_chapter）"
+        );
+        assert!(
+            scene.driver.jumps().iter().any(|j| j == &entry.code),
+            "跳转链里必须有 ID_0102 的 CODE {}，实际 {:?}",
+            entry.code,
+            scene.driver.jumps()
+        );
+    }
+
+    /// ★ `\Exit(1)` / `\Exit(2)`：**只报告、不造假过场**，脚本照现状继续取指。
+    ///
+    /// 机器码结论（docs/107）：`n=1 → type 5 = map`，`n=2 → type 2 = slg`（战斗），
+    /// 本仓两者都没有实现；只有 `n == 5` 走 type 6 eyecatch。这条钉住「没有为 1/2
+    /// 伪造 eyecatch、也没有让脚本停住」，防止将来有人把 `n == 5` 误放宽成别的判据。
+    #[test]
+    fn exit_1_and_exit_2_do_not_start_eyecatch_and_still_continue() {
+        for n in [1u8, 2u8] {
+            let src = format!(
+                "IDS0001:{{\n@1(\nL1\n@@)\n\\Exit({n})\n@1(\nL2\n@@)\n}}/"
+            );
+            let mut scene = make_scene(&src);
+            assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()], "前提：首屏 L1");
+            assert!(scene.eyecatch.is_none(), "`\\Exit({n})` 之前不该有过场");
+            let pages_before = scene.pages_shown;
+            scene.advance();
+            assert!(
+                scene.eyecatch.is_none(),
+                "`\\Exit({n})` 不是 type 6：绝不许起 eyecatch（本仓未实现 type 5/2，只报告）"
+            );
+            assert_eq!(
+                scene.driver.state().last_exit_n,
+                Some(n),
+                "驱动层照常记录 `\\Exit({n})`"
+            );
+            assert_eq!(
+                scene.driver.state().lines,
+                vec!["L2".to_owned()],
+                "`\\Exit({n})` 不终止脚本：仍在同一块内继续取到 L2（现状不改）"
+            );
+            assert!(
+                scene.pages_shown > pages_before,
+                "`\\Exit({n})` 之后 L2 这一页要照常开出来（旧行为不变）"
+            );
+        }
+    }
+
+    /// 结构护栏：生产代码里 `n == 5` 必须走 `start_eyecatch()` 并立刻 `return`。
+    ///
+    /// 变异验证：把 `if self.start_eyecatch() { return; }` 删掉 → 这条红。
+    #[test]
+    fn exit_branch_starts_eyecatch_only_for_five_and_returns() {
+        let src = include_str!("mod.rs");
+        let start = src
+            .find("if let adv_driver::Advance::Exit { n } = adv {")
+            .expect("`Exit` 分支必须在 mod.rs 里");
+        let body = &src[start..];
+        let body = &body[..body.find("if let adv_driver::Advance::Movie { n } = adv {").expect("下一条分支是 Movie")];
+        let five = body
+            .find("if n == 5 {")
+            .expect("必须先按 n == 5 分支");
+        let start_eye = body
+            .find("if self.start_eyecatch() {")
+            .expect("n == 5 必须调 start_eyecatch()");
+        let ret = body[start_eye..]
+            .find("return;")
+            .expect("start_eyecatch 成功后必须立刻 return（不许马上递归 advance 吞掉过场）");
+        assert!(five < start_eye, "start_eyecatch 必须在 n == 5 分支里");
+        assert!(
+            ret < 100,
+            "start_eyecatch 成功路径必须紧接着 return（实际相隔 {ret} 字节），\
+             等 tick 播完再消费 deferred"
+        );
+        // start_eyecatch 里章号必须来自驱动层变量 w098（不是字面量）
+        let fn_start = src
+            .find("fn start_eyecatch(&mut self) -> bool {")
+            .expect("start_eyecatch 必须存在");
+        let fn_body = &src[fn_start..];
+        let fn_body = &fn_body[..fn_body.find("\n    }\n").expect("函数体结束")];
+        assert!(
+            fn_body.contains("self.driver.var(\"w098\")"),
+            "章号必须读 AdvDriver::var(\"w098\")，不许写死或另造通道"
+        );
+        assert!(
+            !fn_body.contains(".rat\")") && !fn_body.contains("pescr"),
+            "start_eyecatch 不许出现 `.rat` 文件名字面量（资源走路由）"
+        );
+    }
+
+    /// 结构护栏：过场在屏时 `sprites()` **整段替换** ADV（不垫底图、不叠章节卡），
+    /// 指针仍压在最后。
+    ///
+    /// 变异验证：把 `if self.eyecatch.is_some()` 改成 `false`（或把 `eye.sprites()`
+    /// 换成 `build_sprites` + 叠过场）→ 这条红。
+    #[test]
+    fn eyecatch_sprites_replace_adv_instead_of_overlaying_it() {
+        let src = include_str!("mod.rs");
+        let start = src
+            .find("fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {")
+            .expect("`AdvScene::sprites` 必须在 mod.rs 里");
+        let body = &src[start..];
+        let body = &body[..body.find("\n    }\n").expect("函数体必须结束")];
+        let eye = body
+            .find("if self.eyecatch.is_some() {")
+            .expect("sprites 必须先判 eyecatch（整段替换 ADV）");
+        let build = body
+            .find("let mut sprites = self.build_sprites(renderer);")
+            .expect("ADV 的 build_sprites 必须在 else 分支里");
+        let card = body
+            .find("self.push_chapter_card(&mut sprites, renderer);")
+            .expect("章节卡必须在 build_sprites 之后");
+        let cursor = body
+            .rfind("self.push_cursor(&mut sprites, renderer);")
+            .expect("指针必须最后 push");
+        assert!(
+            eye < build,
+            "全屏过场的分支必须在 build_sprites 之前（过场在屏 ⇒ 走 eyecatch 分支，不 build ADV）"
+        );
+        assert!(build < card, "章节卡必须在 build_sprites 之后（ADV 正常路径）");
+        assert!(card < cursor, "指针必须在所有东西之后");
+        let eye_branch = &body[eye..build];
+        // 只看代码行：把注释剥掉（分支内的注释会**说明**「不调 build_sprites」，
+        // 直接 `contains("build_sprites")` 会把注释误当调用）。
+        let eye_code: String = eye_branch
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            eye_code.contains("eye.ensure_loaded"),
+            "过场分支必须按需上传过场贴图"
+        );
+        assert!(
+            eye_code.contains("eye.sprites()"),
+            "过场分支必须返回过场自己的四边形"
+        );
+        assert!(
+            !eye_code.contains("build_sprites"),
+            "过场分支里绝不许 build_sprites（原版 sub=1 销毁旧场景 ⇒ 不垫 ADV 底图）"
+        );
+        assert!(
+            !eye_code.contains("push_chapter_card"),
+            "过场分支里不许叠 ADV 的章节卡（两者不会同屏）"
+        );
     }
 }
