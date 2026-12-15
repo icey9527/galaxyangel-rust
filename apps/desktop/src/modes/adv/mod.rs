@@ -161,6 +161,14 @@ pub(crate) mod rat_layer;
 // 卡片在屏期间冻住 `tick` 的后半段」，而不是给 `SceneKind::ChapterTitle`
 // 加路由规则。
 mod chapter_card;
+// `\ParamWin`（`sub_428FF0` @ `0x428FF0`）压栈的参数窗覆盖层（场景类型 10）。
+//
+// 与 `chapter_card` 同形：原版请求 `{10, 2, 1, 0}` 的 `sub=2` 在
+// `sub_405C70` 里只决定「压栈」（不销毁 ADV），`sub_404B20` 每帧只推栈顶，
+// 所以参数窗在屏期间 ADV 整帧冻结，出栈后 ADV 从 `adv+0x130=10` 的子状态
+// 机恢复（`sub_428FF0` 态 1/态 2 → `sub_423FD0`）。资源走
+// `ga_base.tbl [TEX32] PARAM` → `param.tbl [PARAM]` 的 `PATH+BASE/BASE2`。
+mod param_win;
 // `\Exit(5)` 的**全屏** eyecatch（场景类型 6）。
 //
 // 与上一行 `chapter_card` 的形状相反：`\Exit(5)` 的请求是 `{type=6, sub=1, ...}`，
@@ -1448,6 +1456,17 @@ struct AdvScene {
     /// **单实例**：原版同时最多一个章节卡节点（ADV 冻着，脚本取不到下一条
     /// `\Chapter`，且 `adv+0x134` 到 2 之后 `0x429081 dec/je` 只释放不重发）。
     chapter_card: Option<chapter_card::ChapterCard>,
+    /// ★ `\ParamWin` 的参数窗覆盖层（场景类型 10，`sub=2` 压栈语义）。
+    ///
+    /// `Some` = 参数窗在屏：`tick` 只推进它（ADV 整帧冻结），`sprites` 把它
+    /// push 在 `build_sprites` + 章节卡之后、指针之前；`handle` 把全部输入
+    /// 交给它。出栈后回 `None`。
+    param_win: Option<param_win::ParamWindow>,
+    /// `\ParamWin` 的请求是否已经处理过（同 `chapter_card_started`：
+    /// `state.param_win` 只写一次，靠这个位防止同一条请求再起一个窗）。
+    param_win_started: bool,
+    /// 已出栈、等待下一次 `sprites()` / `release_gpu()` 释放 GPU 贴图的参数窗。
+    param_win_gc: Vec<param_win::ParamWindow>,
     /// ★ `\Exit(5)` 的全屏 eyecatch（场景类型 6，**独立场景替换**语义）。
     ///
     /// 原版 `0x42363F` 对 `n == 5` 写请求 `{type=6, sub=1, stage=1, payload}`；
@@ -2319,6 +2338,9 @@ impl AdvScene {
             seen_text_clear_seq: 0,
             chapter_card: None,
             chapter_card_started: false,
+            param_win: None,
+            param_win_started: false,
+            param_win_gc: Vec::new(),
             eyecatch: None,
             eyecatch_gc: Vec::new(),
             scene_swap: None,
@@ -3162,6 +3184,74 @@ impl AdvScene {
         sprites.extend(card.sprites());
     }
 
+    /// 这一帧该不该起一个参数窗。
+    ///
+    /// 与 [`Self::chapter_card_should_start`] 同一个闸门形状：
+    /// `state.param_win` 只写一次（原版 `adv+0x134` 到 2 后永不回 0），
+    /// 「已经起过」必须由 `param_win_started` 记，不能靠状态自己。
+    fn param_win_should_start(&self) -> bool {
+        self.driver.state().param_win && !self.param_win_started
+    }
+
+    /// 把 `\ParamWin` 的一次性请求变成在屏的参数窗覆盖层。
+    ///
+    /// 资源链（`docs/108` §A2/A3）：
+    /// `ga_base.tbl [TEX32] PARAM` → `param.tbl [PARAM]` → `PATH+BASE` /
+    /// `PATH+BASE2`。本函数与 `param_win.rs` 都**不出现文件名**。
+    ///
+    /// 任何一步失败都只放弃这个窗（ADV 照常往前走）—— 缺一层图不该等于脚本卡死。
+    fn start_param_win(&mut self) {
+        let Some(assets) = self.assets.as_ref() else {
+            eprintln!("  [参数窗] 没有资源入口（这个窗跳过）");
+            return;
+        };
+        let table = match param_win::resolve_param_table(assets) {
+            Ok(t) => t,
+            Err(why) => {
+                eprintln!("  [参数窗] param.tbl 路由失败（这个窗跳过）：{why}");
+                return;
+            }
+        };
+        let entries = [table.base.clone(), table.base2.clone()];
+        let mut rats: Vec<fmt_rat::Rat> = Vec::with_capacity(2);
+        for entry in &entries {
+            let raw = match assets.read_path(entry) {
+                Ok(raw) => raw,
+                Err(why) => {
+                    eprintln!("  [参数窗] 读不到 {entry}（这个窗跳过）：{why}");
+                    return;
+                }
+            };
+            match fmt_rat::Rat::parse(&raw) {
+                Ok(rat) => rats.push(rat),
+                Err(why) => {
+                    eprintln!("  [参数窗] {entry} 解析失败（这个窗跳过）：{why}");
+                    return;
+                }
+            }
+        }
+        let win = param_win::ParamWindow::new(entries, [rats[0].clone(), rats[1].clone()]);
+        println!(
+            "  [参数窗] \\ParamWin → {}+{}（入场 {} ms / 淡出 {} ms，全部来自 .rat；ADV 冻结等输入）",
+            win.entry(),
+            win.entry2(),
+            win.entry_ms(),
+            win.exit_ms()
+        );
+        self.param_win = Some(win);
+    }
+
+    /// 参数窗这一帧的精灵：压在 ADV 的所有层（含章节卡）之上、自绘指针之下。
+    ///
+    /// 原版参数窗是另一个场景节点、自带 CGMan；`sub=2` 压栈在后，顶点后写。
+    fn push_param_win(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+        let Some(win) = self.param_win.as_mut() else {
+            return;
+        };
+        win.ensure_loaded(self.assets.as_ref(), renderer);
+        sprites.extend(win.sprites());
+    }
+
     /// 把 `\Exit(5)` 的请求变成一张真的全屏 eyecatch。
     ///
     /// 三步，任何一步失败都**只放弃这张过场**（ADV 照常往前走）—— 缺一张图
@@ -3312,6 +3402,26 @@ impl AdvScene {
             }
             println!("  [章节卡] 第 {} 章播完，回 ADV（脚本恢复取指）", card.chapter());
             self.chapter_card = None;
+        }
+        // ★ `\ParamWin` 参数窗覆盖层（场景类型 10，`sub=2` 压栈）：
+        // 与章节卡同一条栈顶语义 —— 参数窗在屏期间 ADV **整帧不 Update**。
+        // 它**没有**章节卡那样的我方静止上界：原版就是无限等输入
+        // （关闭按钮 170 / 入场完成后的 Esc），Esc 随时可退所以不会死锁。
+        if self.param_win_should_start() {
+            self.param_win_started = true;
+            self.start_param_win();
+        }
+        if let Some(win) = self.param_win.as_mut() {
+            let ms = (dt * 1000.0).max(0.0) as u32;
+            win.tick(ms, self.skip_held);
+            if !win.is_finished() {
+                // 参数窗在屏：本帧到此为止（ADV 整帧冻结）。
+                return;
+            }
+            println!("  [参数窗] 参数窗出栈，回 ADV（脚本恢复取指）");
+            if let Some(finished) = self.param_win.take() {
+                self.param_win_gc.push(finished);
+            }
         }
         // 菜单开着时 ADV 时间轴**整个冻结**，只推进菜单自己的入场动画。
         //
@@ -3659,6 +3769,34 @@ impl AdvScene {
             if let InputEvent::SkipHeld(held) = event {
                 self.skip_held = held;
                 self.driver.set_skip_held(held);
+            }
+            return;
+        }
+        // ★ `\ParamWin` 参数窗在屏：全部输入归参数窗，不穿透给 ADV。
+        //
+        // 原版（`docs/108` §A3）：
+        // * `[13] OnKeyDown 0x414260`：`vk==27 && (flags&1)` 才合成
+        //   `0x48AB/170`（`flags&1` = 入场完成，见 `sub_414090(this,1)`）；
+        // * 按钮 170（`psscr00.rat`）经 CGMan 按钮管理器 → `0x48AB/170` →
+        //   `[26] OnMsg 0x414170` 淡出（**没有** `flags&1` 门槛）；
+        // * Ctrl（`GetAsyncKeyState(17)`）仍要记账：`0x41364C` 在入场段 ×10。
+        if self.param_win.is_some() {
+            match event {
+                InputEvent::Cancel => {
+                    if let Some(win) = self.param_win.as_mut() {
+                        win.press_escape();
+                    }
+                }
+                InputEvent::Click { x, y } => {
+                    if let Some(win) = self.param_win.as_mut() {
+                        win.click(x, y);
+                    }
+                }
+                InputEvent::SkipHeld(held) => {
+                    self.skip_held = held;
+                    self.driver.set_skip_held(held);
+                }
+                _ => {}
             }
             return;
         }
@@ -5563,6 +5701,9 @@ impl AdvScene {
             // 不保活帧循环，卡片会停在入场第一帧，而 ADV 又冻在它后面
             // （症状：整个游戏黑屏不动）。与 `tick()` 开头那段早退**成对存在**。
             || self.chapter_card.is_some()
+            // ★ 参数窗在屏：入场 / 淡出全靠 `tick(dt)` 推进；与 `tick` 里
+            // 那段早退成对存在（不保活 ⇒ 停在入场第一帧，ADV 又冻在它后面）。
+            || self.param_win.is_some()
             // 🔴 `transition_pending` 必须在这里，理由见函数文档「反例二」。
             //
             // 我第一版漏了它，实机表现是：**卡在淡变后的那一帧不动**。
@@ -5646,7 +5787,7 @@ impl AdvScene {
         // ★ eyecatch 在屏时也停住：原版此刻只有过场场景的 `Update` 被调，
         // 旧 ADV 整帧不跑（脚本不取指、deferred 不许提前消费）。`tick` 在
         // 过场播完先 `retire_eyecatch()` 再调本函数，那时闸门才放行。
-        if self.eyecatch.is_some() {
+        if self.eyecatch.is_some() || self.param_win.is_some() {
             return;
         }
         if self.state_ended {
@@ -6022,6 +6163,12 @@ impl AdvScene {
                 renderer.free_texture(id);
             }
         }
+        // 同上：已出栈的参数窗，下一次有 Renderer 时释放它的两层贴图。
+        for mut win in self.param_win_gc.drain(..) {
+            for id in win.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
         let mut sprites = if self.eyecatch.is_some() {
             // ★ 全屏 eyecatch 在屏：**不**画任何 ADV 层（不垫底图）。
             //
@@ -6043,6 +6190,8 @@ impl AdvScene {
             // ★ 章节标题卡：压在 ADV **所有**层之上（含 `\gFade` 遮罩 / 菜单 /
             // 回跳框），指针之下。层序依据见 [`chapter_card`] 模块文档。
             self.push_chapter_card(&mut sprites, renderer);
+            // ★ 参数窗（`sub=2` 后压栈的场景节点）压在章节卡之上、指针之下。
+            self.push_param_win(&mut sprites, renderer);
             sprites
         };
         // 指针压在所有东西之上，**必须是最后一行**。见 [`Self::push_cursor`]。
@@ -7833,6 +7982,17 @@ impl AdvScene {
         // 卡片刚淡出到 `Show(0)` 时一个四边形都不产出，照 `sprites()` 遍历必漏。
         if let Some(card) = self.chapter_card.as_mut() {
             for id in card.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
+        // ★ 参数窗：在屏的 + 已出栈等 GC 的，按两层 RatScene 记着的句柄释放。
+        if let Some(win) = self.param_win.as_mut() {
+            for id in win.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
+        for mut win in self.param_win_gc.drain(..) {
+            for id in win.drain_textures() {
                 renderer.free_texture(id);
             }
         }
@@ -15767,6 +15927,201 @@ mod chapter_card_overlay_tests {
             "章节卡必须在 `build_sprites`（全部 ADV 层）之后"
         );
         assert!(card < cursor, "章节卡必须在自绘指针之前（指针永远压顶）");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `\ParamWin` 的参数窗覆盖层（`modes::adv::param_win`，场景类型 10 / sub=2）
+// ---------------------------------------------------------------------------
+
+/// 这些测试钉住 [`AdvScene`] 与 [`param_win::ParamWindow`] 的接线：
+/// 「请求一次性 / 清锁存位 / 在屏时 ADV 整帧冻结 / Esc 或按钮 170 关闭后恢复 /
+/// 资源名来自 param.tbl / 层序在章节卡之上、指针之下」。
+///
+/// 没有 `Renderer`，所以用 [`param_win::ParamWindow::for_test`]（与生产路径同一份
+/// 相位机，只有贴图句柄为空）。
+#[cfg(test)]
+mod param_win_overlay_tests {
+    use super::*;
+    use crate::modes::adv::param_win::{self, Phase};
+
+    fn make_scene(src: &str) -> AdvScene {
+        super::tests::make_scene(src)
+    }
+
+    /// 装一个合成参数窗：两层 `.rat` 入场 20 tick / 淡出起点 44 tick（fps 60）。
+    fn install_window(scene: &mut AdvScene) {
+        let rat = crate::modes::minimal::synthetic_rat(&["psbase.tbm"], 140, 20, 44);
+        scene.param_win = Some(param_win::ParamWindow::for_test(
+            ["base.rat".to_owned(), "base2.rat".to_owned()],
+            [rat.clone(), rat],
+        ));
+        // 生产路径里这个位是 `tick` 置的（`start_param_win` 由它把关）。
+        scene.param_win_started = true;
+    }
+
+    /// 把脚本推到 `\ParamWin` 被消费（`state.param_win == true`）。
+    fn advance_to_param_win(scene: &mut AdvScene) {
+        for _ in 0..50 {
+            if scene.driver.state().param_win {
+                return;
+            }
+            scene.advance();
+        }
+        panic!("脚本里必须有 `\\ParamWin` 且必须被消费到");
+    }
+
+    /// 推帧直到参数窗入场完成（Armed）。
+    fn run_until_armed(scene: &mut AdvScene) {
+        for _ in 0..10_000 {
+            if scene
+                .param_win
+                .as_ref()
+                .is_some_and(|w| w.phase() == Phase::Armed)
+            {
+                return;
+            }
+            scene.tick(0.016);
+        }
+        panic!("参数窗入场必须能结束");
+    }
+
+    /// ★ 参数窗在屏期间：脚本**停住**、台词**不露出**、不自动结束（原版无限等输入）。
+    #[test]
+    fn paramwin_freezes_the_script_and_clears_the_latch() {
+        let mut scene =
+            make_scene("IDS0001:{\n@1(\nL1\n@@)\n\\ParamWin\n@1(\nL2\n@@)\n}/");
+        assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()]);
+        assert!(scene.text_latched, "前提：首屏锁存位为真");
+
+        advance_to_param_win(&mut scene);
+        assert!(
+            !scene.text_latched,
+            "`\\ParamWin` 走 `sub_425370(0)` ⇒ 锁存位必须被清（text_clear_seq）"
+        );
+        for (key, shown) in scene.dialogue_window_visibility() {
+            assert!(!shown, "锁存位清掉之后 {key} 不许再开（否则台词会露出来）");
+        }
+
+        install_window(&mut scene);
+        let pages_before = scene.pages_shown;
+        for _ in 0..40 {
+            scene.tick(0.016);
+            assert!(
+                scene.param_win.is_some(),
+                "原版参数窗没有超时（等按钮 170 / Esc），40 帧后必须还在"
+            );
+        }
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L1".to_owned()],
+            "参数窗在屏期间脚本必须停住（驱动不许取到 L2）"
+        );
+        assert_eq!(scene.pages_shown, pages_before, "参数窗期间不许开新页");
+        assert!(!scene.text_latched, "参数窗期间锁存位必须保持清 0");
+        assert!(scene.busy(), "参数窗在屏必须保活帧循环");
+    }
+
+    /// ★ 入场没完 Esc 无效；入场完后 Esc → 淡出 → 出栈 → 脚本恢复取 L2。
+    #[test]
+    fn escape_closes_the_window_and_the_script_resumes() {
+        let mut scene =
+            make_scene("IDS0001:{\n@1(\nL1\n@@)\n\\ParamWin\n@1(\nL2\n@@)\n}/");
+        advance_to_param_win(&mut scene);
+        install_window(&mut scene);
+        // 还没 tick 过：Entering，Esc 无效
+        scene.handle(InputEvent::Cancel);
+        assert_eq!(
+            scene.param_win.as_ref().map(|w| w.phase()),
+            Some(Phase::Entering),
+            "入场没完时 Esc 不许关窗（`0x41426C` 的 `flags & 1` 门槛）"
+        );
+        run_until_armed(&mut scene);
+        scene.handle(InputEvent::Cancel);
+        assert_eq!(
+            scene.param_win.as_ref().map(|w| w.phase()),
+            Some(Phase::Leaving),
+            "入场完成后 Esc 必须开始退场"
+        );
+        let mut frames = 0;
+        while scene.param_win.is_some() {
+            scene.tick(0.016);
+            frames += 1;
+            assert!(frames < 10_000, "淡出必须能结束");
+        }
+        // 出栈之后接着跑：`frame_cost_pending` 还在 ⇒ 下一帧取指拿到 L2。
+        for _ in 0..5 {
+            scene.tick(0.016);
+        }
+        assert!(
+            scene.driver.state().lines.iter().any(|l| l == "L2"),
+            "参数窗出栈之后脚本必须恢复推进（实际行：{:?}）",
+            scene.driver.state().lines
+        );
+        assert!(scene.text_latched, "恢复之后新台词必须重新点亮锁存位");
+    }
+
+    /// ★ 资源名来自 `param.tbl`，不是手写文件名；且真容器里两条都能读出来。
+    #[test]
+    fn paramwin_entries_come_from_the_table_not_a_literal() {
+        let source = include_str!("param_win.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("split 至少返回一段");
+        for (i, line) in production.lines().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !code.contains("psscr") && !code.contains("pspmb") && !code.contains("Psf%"),
+                "第 {} 行在代码里写死了参数窗资源名（必须从 param.tbl 取）：{line}",
+                i + 1
+            );
+        }
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            return;
+        };
+        let table = param_win::resolve_param_table(&assets)
+            .expect("ga_base.tbl [TEX32] PARAM → param.tbl [PARAM] 必须能解析");
+        for entry in [&table.base, &table.base2] {
+            let raw = assets
+                .read_path(entry)
+                .unwrap_or_else(|e| panic!("{entry} 必须能从容器里读出来：{e}"));
+            fmt_rat::Rat::parse(&raw).unwrap_or_else(|e| panic!("{entry} 必须能解析：{e}"));
+        }
+        assert_ne!(table.base, table.base2);
+    }
+
+    /// ★ 层序：参数窗 push 在 `build_sprites` 与章节卡之后、自绘指针之前
+    /// （原版 `sub=2` 后压栈的独立场景节点，顶点后写 ⇒ 盖住 ADV 与章节卡）。
+    #[test]
+    fn paramwin_is_pushed_above_the_chapter_card_and_below_the_cursor() {
+        let src = include_str!("mod.rs");
+        let start = src
+            .find("fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {")
+            .expect("`AdvScene::sprites` 必须在 mod.rs 里");
+        let body = &src[start..];
+        let body = &body[..body.find("\n    }\n").expect("函数体必须结束")];
+        let build = body
+            .find("let mut sprites = self.build_sprites(renderer);")
+            .expect("先建下层列表");
+        let card = body
+            .find("self.push_chapter_card(&mut sprites, renderer);")
+            .expect("章节卡必须在这里 push");
+        let param = body
+            .find("self.push_param_win(&mut sprites, renderer);")
+            .expect("参数窗必须在这里 push");
+        let cursor = body
+            .find("self.push_cursor(&mut sprites, renderer);")
+            .expect("指针必须最后 push");
+        assert!(build < card, "章节卡在 ADV 全部层之后");
+        assert!(
+            card < param,
+            "参数窗（sub=2 后压栈）必须压在章节卡之上"
+        );
+        assert!(param < cursor, "参数窗必须在自绘指针之前（指针永远压顶）");
     }
 }
 

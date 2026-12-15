@@ -937,6 +937,31 @@ impl RatScene {
         out
     }
 
+    /// 在**当前 effect/loop 播放头**的可见几何上做一次按钮命中测试，
+    /// 返回被点中的 `buttonID`（`docs/108` §A3：参数窗关闭按钮 = `0x414170`
+    /// 的 `0x48AB / wparam == 170`）。
+    ///
+    /// 判定完全复用 [`RatButtonManager`] 与 `plan_frame_dual_with_prm`
+    /// （= 原版 `CGMan::PtCanClick` 的移植），**不新造矩形规则**。
+    /// 与 `\RatShow` 的槽不同：参数窗是独立的场景节点，在这里直接问
+    /// 自己这一层就够了（原版也是 `0x48AB` 消息带 `wparam = 170`）。
+    pub(crate) fn click_button_at(&mut self, x: f32, y: f32) -> Option<i32> {
+        if self.hidden {
+            return None;
+        }
+        let plan = plan_frame_dual_with_prm(
+            &self.rat,
+            self.effect_tick,
+            self.loop_tick,
+            &self.table,
+            &self.prm,
+        );
+        let mut buttons = rt_rat_scene::RatButtonManager::from_rat(&self.rat);
+        buttons
+            .click_at(&plan, &self.rat, x, y, false)
+            .map(|commit| commit.button_id)
+    }
+
     /// 按 `delta_ms` 推进这一帧（`CGRatObj::Update` @ `sub_62094A10` 的等价物）。
     ///
     /// # 为什么是毫秒累积而不是「每帧 +1」
@@ -1707,6 +1732,27 @@ pub(crate) fn scene_without_gpu(rat: fmt_rat::Rat, entry: &str) -> RatScene {
         TextureTable::new(),
         Vec::new(),
         Vec::new(),
+        0,
+        entry.to_owned(),
+    )
+}
+
+/// 测试用：带真实尺寸表、但不传 GPU 句柄的 [`RatScene`]。
+///
+/// 给 `RatScene::click_button_at` 的命中测试用：`plan_frame` 需要贴图尺寸才
+/// 能算出 `dest` 矩形（`scene_without_gpu` 的空表会让所有四边形退化成 0 面积）。
+#[cfg(test)]
+pub(crate) fn scene_with_table_without_gpu(
+    rat: fmt_rat::Rat,
+    table: TextureTable,
+    entry: &str,
+) -> RatScene {
+    let n = table.len();
+    RatScene::new(
+        rat,
+        table,
+        vec![None; n],
+        vec![false; n],
         0,
         entry.to_owned(),
     )

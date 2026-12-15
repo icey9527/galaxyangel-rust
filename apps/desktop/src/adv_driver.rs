@@ -621,6 +621,16 @@ pub struct AdvState {
     ///
     /// `None` = 还没遇到过 `\Chapter`。
     pub chapter_title: Option<u32>,
+    /// ★ `\ParamWin` 已经发出过「压一个场景类型 10 的参数窗」请求。
+    ///
+    /// 原版 `sub_428FF0` @ `0x428FF0`（`docs/108`）只在 `adv+0x134 == 0` 时
+    /// 写 `[game+0x31c] = {10, 2, 1, 0}`；之后 `adv+0x134` 走到 2 就永不回 0，
+    /// 同一个 ADV 会话里的第二条 `\ParamWin` 只会再调一次 `sub_423FD0` 释放。
+    /// 所以和 [`Self::chapter_title`] 一样是**一次性**请求：这里记「有没有
+    /// 发出去过」，表现层用 `param_win_started` 做同样的闸门。
+    ///
+    /// 没有载荷（原版 `\ParamWin` 无参数），所以是 `bool` 而不是 `Option<u32>`。
+    pub param_win: bool,
     /// `\Movie(n)` 登记的**影片位图**（`[[game+0x308]] + 0x40` 起的 4 个 dword = 128 bit）。
     ///
     /// # 机器码（`sub_41FFC0` @ `0x41FFC0`，82 B）
@@ -1212,11 +1222,17 @@ pub struct AdvDriver {
     /// 判据为假时**不动**（保留上一次，便于回溯「最近一次换章是哪来的」）。
     /// 只读访问器是 [`AdvDriver::last_chapter_jump_n`]。
     last_chapter_jump_n: Option<u8>,
-    /// `\Chapter` 三态机的**当前态**（对应原版 `adv+0x134`）。
+    /// `\Chapter` / `\ParamWin` 覆盖层三态机的**当前态**（对应原版 `adv+0x134`）。
     ///
     /// 见 [`ChapterStep`]。`advance()` 在碰到 `Action::Chapter` 时把它推到
     /// [`ChapterStep::Shown`]（三态合并成一次原子请求），
     /// [`Self::chapter_step`] 可以让单测逐态推进。
+    ///
+    /// ⚠ 它**不是**「chapter 专用」：`docs/108` §A1 逐条核过，`sub_428FF0`
+    /// （`\ParamWin`，`0x428FF3`）与 `sub_429070`（`\Chapter`，`0x429073`）读写
+    /// 的都是同一个 `adv+0x134`，三档形状完全一致（`0` 发请求 / `1` 记 2 /
+    /// `2` 调 `sub_423FD0` 恢复）。所以 `\ParamWin` 也走这个字段、这个枚举，
+    /// 不另开一份 —— 同一会话里发过任意一条之后，另一条只会释放、不再压新节点。
     chapter_step: ChapterStep,
     /// 剧本表 `id.tbl`（`IDSxxxx` → `.scn` 文件名）。
     ///
@@ -2513,17 +2529,41 @@ impl AdvDriver {
                     }
                     self.side_effects += 1;
                 }
-                // ★ `\ParamWin`（码 19）原版同样 `push 0; call 0x425370`
-                // （`0x429019`–`0x42901D`，`sub_428FF0`）⇒ 清锁存位。
+                // ★ `\ParamWin`（码 19）：压一个**场景类型 10 的参数窗覆盖层**。
+                // `docs/108` §A1/A2 逐条机器码：
                 //
-                // 但本仓库**参数窗一个像素都没实现**（`Action::ParamWin` 在这里
-                // 只是 `side_effects += 1`，全仓没有任何渲染/数据消费者）。
-                // 照原版清锁存位的结果是「对话框消失 + 参数窗不存在」的空白屏 ——
-                // 那比现状（参数窗缺失、至少台词还在）更糟。
-                // 所以**不做**，等参数窗接线后再补。
+                // ```asm
+                // ; sub_428FF0 @ 0x428FF0（态 0）
+                // 00429019  push 0 / mov ecx,esi / call 0x425370
+                // 00429026  call 0x423FF0(10)              ; adv+0x130 = 10
+                // 00429045  [game+0x31c..] = (10,2,1,0)    ; sub=2 ⇒ 压栈覆盖层
+                // 00429055  [[adv+0x20]+8] = 4
+                // 0042905C  [adv+0x134] = 1
+                // ; sub_425370 首条 0042537A: mov byte [esi+0x25CD], 0
+                // ```
                 //
-                // 同一组里 `\ItemWin`（码 16）/ `\SaveEnable`（码 27）等原版都不清
-                // 锁存位，保持原样即可。
+                // 消费方 `sub_404B20` 把 4 个 dword 交给 `sub_405C70`；`case 10`
+                // 分配 0x20 字节并调 `0x413510`（**和独立 `param` 场景同一个类**），
+                // 而 `a2[1] == 2` 只决定「压栈」——ADV 节点保留、整帧冻结，
+                // 直到参数窗自己的 `req+8 = 5` 出栈。所以本仓库把它做成和
+                // 章节卡同形的**覆盖层**（`modes/adv/param_win.rs`），不是换场景。
+                //
+                // 三态与 `\Chapter` 共用 `adv+0x134`（见 [`Self::chapter_step`]）。
+                // 只有从 `Idle` 起步才发请求；已经发过就只释放、不重发。
+                Action::ParamWin => {
+                    if self.chapter_step == ChapterStep::Idle {
+                        self.advance_chapter_step(); // Idle → Pending（{10,2,1,0}）
+                        self.advance_chapter_step(); // Pending → Shown（参数窗接管）
+                        self.state.param_win = true;
+                        // `0x429019 push 0 / call 0x425370` → `0x42537A` 清锁存位；
+                        // 与 `\Chapter` / `\gFade(1,…)` 走同一条 `text_clear_seq` 管道。
+                        self.state.text_clear_seq = self.state.text_clear_seq.wrapping_add(1);
+                    } else {
+                        // 已发过：原版只调 `sub_423FD0` 释放，不压新窗。
+                        self.advance_chapter_step();
+                    }
+                    self.side_effects += 1;
+                }
                 // ★ `\TimeCheck(HH:MM, var)` —— **不是条件跳转**，也不是 HUD。
                 //
                 // # 机器码（`sub_4208D0` @ `0x004208D0`，98 字节，逐条核过）
@@ -2579,7 +2619,6 @@ impl AdvDriver {
                 Action::BMove { .. }
                 | Action::SaveLabel { .. }
                 | Action::ItemWin { .. }
-                | Action::ParamWin
                 | Action::SaveEnable { .. } => {
                     self.side_effects += 1;
                 }
@@ -5815,6 +5854,107 @@ mod machine_code_semantics_tests {
             "原版只在态 0 写请求，第二条 `\\Chapter` 不该覆盖章节号"
         );
         assert_eq!(d.side_effects, 2, "两条都算副作用");
+    }
+
+    // ------------------------------------------------------------ `\ParamWin` 一次性请求
+
+    /// `\ParamWin` 必须**清文字锁存位**并**发出一次性参数窗请求**（不再是 no-op）。
+    ///
+    /// 原版 `sub_428FF0` @ `0x428FF0` 态 0：`0x429019 push 0 / call 0x425370`
+    /// （`0x42537A mov byte [esi+0x25CD],0`）+ `0x429045 [game+0x31c..] = {10,2,1,0}`。
+    /// 指令状态码 19 ⇒ 吃 1 帧（`Advance::FrameCost { code: 19 }`）。
+    #[test]
+    fn paramwin_clears_the_latch_and_requests_the_window() {
+        let mut d = driver_for("IDS0001:{\n@1(\n  LINE\n@@)\n\\ParamWin\n@1(\n  AFTER\n@@)\n}/");
+        assert!(matches!(d.advance().expect("应能推进"), Advance::NextLine));
+        assert_eq!(d.state().text_clear_seq, 0, "只有文本块，还没清锁存");
+        assert!(!d.state().param_win, "还没遇到 `\\ParamWin`");
+
+        match d.advance().expect("应能推进") {
+            Advance::FrameCost { code, instr } => {
+                assert_eq!(code, 19, "`\\ParamWin` 的状态码是 19");
+                assert_eq!(instr, "ParamWin");
+            }
+            other => panic!("`\\ParamWin` 必须报 FrameCost(19)，实际 {other:?}"),
+        }
+        assert!(
+            d.state().param_win,
+            "`\\ParamWin` 必须发出一次性参数窗请求（state.param_win）"
+        );
+        assert_eq!(
+            d.state().text_clear_seq, 1,
+            "`0x429019 push 0 / call 0x425370` ⇒ 清锁存位（text_clear_seq += 1）"
+        );
+        assert_eq!(d.chapter_step(), ChapterStep::Shown, "三态合并到 Shown");
+        assert_eq!(d.side_effects, 1);
+
+        // 恢复后脚本继续：下一屏 AFTER
+        assert!(matches!(d.advance().expect("应能推进"), Advance::NextLine));
+        assert!(
+            d.state().lines.iter().any(|l| l.trim() == "AFTER"),
+            "恢复后下一屏应是 AFTER，实际 {:?}",
+            d.state().lines
+        );
+    }
+
+    /// 第二条 `\ParamWin` **不重发**（`adv+0x134` 已是 2 ⇒ 只释放），
+    /// `state.param_win` 不变、锁存序号不涨。
+    #[test]
+    fn second_paramwin_does_not_reissue_the_request() {
+        let mut d =
+            driver_for("IDS0001:{\n\\ParamWin\n\\ParamWin\n@1(\n  LINE\n@@)\n}/");
+        assert!(matches!(
+            d.advance().expect("应能推进"),
+            Advance::FrameCost { code: 19, .. }
+        ));
+        assert!(d.state().param_win);
+        assert_eq!(d.state().text_clear_seq, 1);
+        assert_eq!(d.chapter_step(), ChapterStep::Shown);
+        assert!(matches!(
+            d.advance().expect("应能推进"),
+            Advance::FrameCost { code: 19, .. }
+        ));
+        assert_eq!(
+            d.chapter_step(),
+            ChapterStep::Released,
+            "第二条只走 `sub_423FD0` 释放（Shown → Released）"
+        );
+        assert_eq!(
+            d.state().text_clear_seq, 1,
+            "第二条不重发请求 ⇒ 不重复清锁存"
+        );
+        assert_eq!(d.side_effects, 2, "两条都算副作用");
+    }
+
+    /// ★ `\Chapter` 与 `\ParamWin` **共用** `adv+0x134`（`chapter_step`）：
+    /// 同一会话里先 `\Chapter` 再 `\ParamWin`，参数窗**不会**再发请求
+    /// （原版 `sub_428FF0` 读到的已是 2 → 只调 `sub_423FD0`）。
+    #[test]
+    fn paramwin_after_chapter_does_not_reissue() {
+        let mut d = driver_for(
+            "IDS0001:{\n\\Chapter(3)\n\\ParamWin\n@1(\n  LINE\n@@)\n}/",
+        );
+        assert!(matches!(
+            d.advance().expect("应能推进"),
+            Advance::FrameCost { code: 25, .. }
+        ));
+        assert_eq!(d.state().chapter_title, Some(3));
+        assert_eq!(d.chapter_step(), ChapterStep::Shown);
+        let latch_after_chapter = d.state().text_clear_seq;
+        assert_eq!(latch_after_chapter, 1, "`\\Chapter` 已清一次锁存");
+
+        assert!(matches!(
+            d.advance().expect("应能推进"),
+            Advance::FrameCost { code: 19, .. }
+        ));
+        assert!(
+            !d.state().param_win,
+            "共用 adv+0x134：\\Chapter 之后 \\ParamWin 只释放，不发新窗"
+        );
+        assert_eq!(
+            d.state().text_clear_seq, latch_after_chapter,
+            "没有发新请求 ⇒ 不再清锁存"
+        );
     }
 
     // ------------------------------------------------------------ ③ `\Movie` 位图登记
