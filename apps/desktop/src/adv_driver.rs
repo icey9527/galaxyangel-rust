@@ -1062,8 +1062,268 @@ pub enum PortraitRestore {
 pub const REPLAY_STEP_LIMIT: usize = 20_000;
 
 /// 驱动一个脚本的执行，并把动作累积成画面状态。
+/// `sub_41E490`（`0x0041E490`）的**副作用镜像**：脚本变量写回 `SaveData`。
+///
+/// 原版把 `wNNN` 的赋值同时写进 `SaveData`（`engine[776] + 144`）：
+///
+/// | 变量 | `SaveData` 落点 | 语义 |
+/// |---|---|---|
+/// | `w098` | `head[0]` | 章节号 |
+/// | `w102` | `head[1]` | `SaveLoad.tbl` 标题键 |
+/// | `w101` | `head[2]` | 剧本号（读档时 `sub_41C250` 用它查 `id.tbl`） |
+/// | `w099` | `head[6]` | 见 `docs/112` |
+/// | `w100` | `head[5]`，并移位 `head[6]←旧head[5]`、`head[4]←旧head[3]`、`head[3]←分档` | 分档：4..7→0, 8..13→1, 14..20→2, 其它→3 |
+/// | `w024..w026` | `blob` u32[0..3] | 92B blob 前 12B |
+/// | `w103..w118` | `blob` u32[3..19] | 92B blob 的 12..76B |
+/// | `w027..w095` | `trailer` 的 6×48B 记录 | 分组/字段映射见 [`SaveMirror::apply_write`] |
+///
+/// 逐条来自 `sub_41E490` 的机器码（`0x41E5E0..0x41E9F2`）与伪 C，
+/// 取证写在 `docs/112-saveload原版对齐.md`。
+///
+/// # 限制（如实记录）
+///
+/// 通过「与上次同步值不同」来识别赋值，因此**同一变量重复赋同一个值**时
+/// 不会再次触发副作用。除 `w100`（历史移位）外所有字段的副作用都是幂等的，
+/// 所以唯一的近似是「同一帧内重复写相同 `w100`」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SaveMirror {
+    /// `SaveData+0x90`（= `GAP0+0x18` 的 7×u32）。
+    pub(crate) head28: [u32; 7],
+    /// `SaveData+0x27C`（= `GAP0` 记录块 `+0x16E` 后 92 字节 blob）。
+    pub(crate) blob: [u8; 92],
+    /// `GAP0` 记录块之后的 6×48B 记录（`sub_4161D0` 的向量）。
+    pub(crate) trailer_records: [[u8; 48]; 6],
+    /// 上次同步时各变量的值（用于识别赋值）。
+    seen: std::collections::BTreeMap<u16, i64>,
+}
+
+impl Default for SaveMirror {
+    fn default() -> Self {
+        Self {
+            head28: [0; 7],
+            blob: [0; 92],
+            trailer_records: [[0; 48]; 6],
+            seen: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl SaveMirror {
+    /// 空镜像（新游戏起点：`SaveData` 全零）。
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn blob_u32(&self, i: usize) -> u32 {
+        u32::from_le_bytes([
+            self.blob[i * 4],
+            self.blob[i * 4 + 1],
+            self.blob[i * 4 + 2],
+            self.blob[i * 4 + 3],
+        ])
+    }
+
+    pub(crate) fn put_blob_u32(&mut self, i: usize, v: u32) {
+        self.blob[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    pub(crate) fn record_get(&self, g: usize, j: usize) -> u32 {
+        let o = j * 4;
+        let r = &self.trailer_records[g];
+        u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]])
+    }
+
+    pub(crate) fn record_put(&mut self, g: usize, j: usize, v: u32) {
+        let o = j * 4;
+        self.trailer_records[g][o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// 一次变量写入的副作用（`sub_41E490`）。
+    ///
+    /// `value` 是 VM 的 `i64`，原版的 `a3` 是 32 位整数：这里按 `i32` 截断
+    /// 再当 `u32` 存（负值保留位型）。
+    ///
+    /// `w027..w095` 的映射（机器码 `0x41E818..0x41E9F2`）：
+    ///
+    /// | 变量 | 记录组 | 字段 `j` | 写入规则 |
+    /// |---|---|---|---|
+    /// | 27..37 | 0 | `n-27` | `j=0→r[0]`、`j=1→r[2]`、`j=2→r[1]+r[3] 差值累加`、`j=3→r[3]`、`j=4→r[5]`、`j=5→r[4]+r[6] 差值累加`、`j=6→r[6]`、`j=7→r[7]`、`j=8→r[9]`、`j=9→r[10]`、`j>=10→r[11]` |
+    /// | 38..48 / 49..59 / 60..70 / 71..81 | 1 / 2 / 3 / 4 | 同上，基址 `n-38 / n-49 / n-60 / n-71` |
+    /// | 82..88 | 5 | `j=n-82`（0..6） |
+    /// | 89..95 | 6 | `j=n-89`（0..6）——只在记录数 > 6 时写入；本实现按原版默认 6 条**丢弃** |
+    pub(crate) fn apply_write(&mut self, num: u16, value: i64) {
+        let a3 = value as i32 as u32;
+        match num {
+            24..=26 => {
+                let i = (num - 24) as usize;
+                self.put_blob_u32(i, a3);
+            }
+            27..=95 => {
+                let (g, j) = match num {
+                    27..=37 => (0usize, num - 27),
+                    38..=48 => (1, num - 38),
+                    49..=59 => (2, num - 49),
+                    60..=70 => (3, num - 60),
+                    71..=81 => (4, num - 71),
+                    82..=88 => (5, num - 82),
+                    _ => (6, num - 89),
+                };
+                if g >= 6 {
+                    // 原版默认 `vector` 只有 6 条（`g < count` 才写）→ 第 7 组丢弃。
+                    return;
+                }
+                match j {
+                    0 => self.record_put(g, 0, a3),
+                    1 => self.record_put(g, 2, a3),
+                    2 => {
+                        let old1 = self.record_get(g, 1);
+                        let old3 = self.record_get(g, 3);
+                        self.record_put(g, 1, a3);
+                        self.record_put(g, 3, a3.wrapping_sub(old1).wrapping_add(old3));
+                    }
+                    3 => self.record_put(g, 3, a3),
+                    4 => self.record_put(g, 5, a3),
+                    5 => {
+                        let old4 = self.record_get(g, 4);
+                        let old6 = self.record_get(g, 6);
+                        self.record_put(g, 4, a3);
+                        self.record_put(g, 6, a3.wrapping_sub(old4).wrapping_add(old6));
+                    }
+                    6 => self.record_put(g, 6, a3),
+                    7 => self.record_put(g, 7, a3),
+                    8 => self.record_put(g, 9, a3),
+                    9 => self.record_put(g, 10, a3),
+                    _ => self.record_put(g, 11, a3),
+                }
+            }
+            98 => self.head28[0] = a3,
+            99 => self.head28[6] = a3,
+            100 => {
+                let cat = match a3 {
+                    4..=7 => 0,
+                    8..=13 => 1,
+                    14..=20 => 2,
+                    _ => 3,
+                };
+                self.head28[6] = self.head28[5];
+                self.head28[5] = a3;
+                self.head28[4] = self.head28[3];
+                self.head28[3] = cat;
+            }
+            101 => self.head28[2] = a3,
+            102 => self.head28[1] = a3,
+            103..=118 => {
+                let i = 3 + (num - 103) as usize;
+                self.put_blob_u32(i, a3);
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_one(&mut self, num: u16, value: i64) {
+        let prev = self.seen.get(&num).copied().unwrap_or(0);
+        if value != prev {
+            self.seen.insert(num, value);
+            self.apply_write(num, value);
+        }
+    }
+
+    /// 观测到一次**脚本赋值**（来自 `rt_vm::Vm::take_assign_log`，按发生顺序）：
+    /// 不分「值是否变化」都重放副作用 —— 与原版 `sub_41E490` 每次赋值都执行一致。
+    pub(crate) fn observe_write(&mut self, num: u16, value: i64) {
+        self.seen.insert(num, value);
+        self.apply_write(num, value);
+    }
+
+    /// 从 VM 变量表同步所有被 `sub_41E490` 接管的变量。
+    pub(crate) fn sync_from_vars(&mut self, get: impl Fn(u16) -> i64) {
+        for n in 24..=26u16 {
+            self.sync_one(n, get(n));
+        }
+        for n in 27..=95u16 {
+            self.sync_one(n, get(n));
+        }
+        for n in 98..=102u16 {
+            self.sync_one(n, get(n));
+        }
+        for n in 103..=118u16 {
+            self.sync_one(n, get(n));
+        }
+    }
+
+    /// 读档时用 `GAP0` 初始化镜像（`head28` / `blob` / 6×48B 记录）。
+    pub(crate) fn seed_from_progress(&mut self, progress: &fmt_save::ProgressSave) {
+        self.head28 = progress.unknown_18;
+        self.blob = [0u8; 92];
+        self.trailer_records = [[0u8; 48]; 6];
+        if let Some(t) = progress.trailer() {
+            self.blob = t.blob;
+            for (g, rec) in t.records.iter().take(6).enumerate() {
+                self.trailer_records[g] = *rec;
+            }
+        }
+        self.seen.clear();
+        for (n, v) in self.vm_bindings() {
+            self.seen.insert(n, v);
+        }
+    }
+
+    /// 镜像 → VM 变量的反方向绑定（读档后恢复 `wNNN`）。
+    ///
+    /// `w027..w095` 的字段对应：`j=0→r[0]`, `1→r[2]`, `2→r[1]`, `3→r[3]`,
+    /// `4→r[5]`, `5→r[4]`, `6→r[6]`, `7→r[7]`, `8→r[9]`, `9→r[10]`, `10→r[11]`。
+    pub(crate) fn vm_bindings(&self) -> Vec<(u16, i64)> {
+        let mut out = Vec::with_capacity(89);
+        for i in 0..3usize {
+            out.push((24 + i as u16, self.blob_u32(i) as i64));
+        }
+        const FIELDS: [usize; 11] = [0, 2, 1, 3, 5, 4, 6, 7, 9, 10, 11];
+        for (g, start, count) in [
+            (0usize, 27u16, 11usize),
+            (1, 38, 11),
+            (2, 49, 11),
+            (3, 60, 11),
+            (4, 71, 11),
+            (5, 82, 7),
+            (6, 89, 7),
+        ] {
+            for j in 0..count {
+                let v = if g < 6 { self.record_get(g, FIELDS[j]) } else { 0 };
+                out.push((start + j as u16, v as i64));
+            }
+        }
+        out.push((98, self.head28[0] as i64));
+        out.push((99, self.head28[6] as i64));
+        out.push((100, self.head28[5] as i64));
+        out.push((101, self.head28[2] as i64));
+        out.push((102, self.head28[1] as i64));
+        for j in 0..16usize {
+            out.push((103 + j as u16, self.blob_u32(3 + j) as i64));
+        }
+        out
+    }
+
+}
+
+/// `wNNN`（恰好 4 字符：`w` + 3 位数字）→ 变量号；大小写不敏感（读/写侧都按小写存）。
+fn w_var_number(name: &str) -> Option<u16> {
+    let b = name.as_bytes();
+    if b.len() == 4
+        && (b[0] == b'w' || b[0] == b'W')
+        && b[1..].iter().all(|c| c.is_ascii_digit())
+    {
+        std::str::from_utf8(&b[1..]).ok()?.parse().ok()
+    } else {
+        None
+    }
+}
+
 pub struct AdvDriver {
     vm: Vm,
+    /// `sub_41E490` 的副作用镜像：脚本变量 `wNNN` → `SaveData`（`head28` / `blob` /
+    /// 6×48B 记录）。每次 `advance()` 回来时从 VM 变量表同步（见
+    /// [`Self::sync_save_mirror`] 与 `modes/adv/progress.rs` 的 `SaveMirror`）。
+    save_mirror: SaveMirror,
     state: AdvState,
     /// 已经消费掉多少条"副作用"动作（Bgm/Se/Face 等），用于统计。
     pub side_effects: usize,
@@ -1329,6 +1589,7 @@ impl AdvDriver {
             .and_then(|a| crate::modes::adv::scenario::ScenarioTable::load(a).ok());
         Self {
             vm: Vm::new(script),
+            save_mirror: SaveMirror::new(),
             state: AdvState::default(),
             side_effects: 0,
             unimplemented: std::collections::BTreeMap::new(),
@@ -1459,6 +1720,47 @@ impl AdvDriver {
             }
         }
         flg
+    }
+
+    /// 把 VM 变量表里的 `sub_41E490` 受管变量同步进 [`Self::save_mirror`]。
+    ///
+    /// 原版 `sub_41E490` 在脚本给 `wNNN` 赋值时同步回写 `SaveData`
+    /// （`w098`/`w102`/`w101` → `head28[0..=2]`、`w099`/`w100` → `head28[6]`/
+    /// `head28[5]` + 历史移位、`w024..026`/`w103..118` → 92B `blob`、
+    /// `w027..095` → 6×48B 记录）。`rt_vm` 的变量表独立于 `SaveData`，所以由
+    /// 这一层在每次 `advance()` 后补上相同的副作用。
+    ///
+    /// 判据是「与上次同步值不同」——除 `w100` 的重复同值写入外副作用都幂等。
+    pub fn sync_save_mirror(&mut self) {
+        let vm = &self.vm;
+        self.save_mirror.sync_from_vars(|n| vm.var(&format!("w{n:03}")));
+    }
+
+    /// 按顺序重放 `rt_vm` 记下的脚本赋值（`sub_41E490` 的 SaveData 副作用）。
+    ///
+    /// 每次 `vm.step()` 后调用：`step()` 内部会连续消化整段纯赋值，
+    /// 只靠最终变量表会丢掉「同一步里 `w100` 与 `w099` 谁先谁后」。
+    fn drain_assign_log(&mut self) {
+        for (name, value) in self.vm.take_assign_log() {
+            if let Some(n) = w_var_number(&name) {
+                self.save_mirror.observe_write(n, value);
+            }
+        }
+    }
+
+    /// 只读镜像（`snapshot_progress` 用：`SaveData::to_progress_save_with_mirror`）。
+    pub(crate) const fn save_mirror(&self) -> &SaveMirror {
+        &self.save_mirror
+    }
+
+    /// 读档后：用 `GAP0` 的 `head28` / `blob` / 6×48B 记录初始化镜像，
+    /// 并把 `wNNN` 写回 VM 变量表（原版里两者是同一块内存，读档后脚本读
+    /// `w101` 等变量看到的就是存档里的值）。
+    pub fn restore_save_mirror(&mut self, progress: &fmt_save::ProgressSave) {
+        self.save_mirror.seed_from_progress(progress);
+        self.save_mirror.vm_bindings().into_iter().for_each(|(n, v)| {
+            self.vm.set_var(&format!("w{n:03}"), v);
+        });
     }
 
     /// 当前画面状态。
@@ -1746,6 +2048,9 @@ impl AdvDriver {
 
         // ② 跑内层拿结果。
         let outcome = self.advance_inner()?;
+        // ②' 脚本这一步可能给 wNNN 赋了值：把 `sub_41E490` 的 SaveData 副作用补上
+        //（`w101`→剧本号 / `w102`→标题键 / `w098`→章节号 … 存档快照直接消费镜像）。
+        self.sync_save_mirror();
 
         // ③ 内层这一轮可能攒下了通知事件。有事件就**先报事件**，
         //    把真实结果暂存到 `deferred`，下一轮原样返回。
@@ -1887,12 +2192,19 @@ impl AdvDriver {
                             && self.vm.stats().conds_false > conds_false_before;
                     let msg = format!("{e}");
                     self.state.waiting = false;
+                    // `step()` 在报错前可能已经消化掉若干赋值：同样按顺序补上副作用，
+                    // 并把日志 drain 掉（别让上次失败的日志漏到下一次）。
+                    self.drain_assign_log();
                     return Ok(Advance::Stalled {
                         why: msg,
                         needs_preceding_state,
                     });
                 }
             };
+            // ★ `sub_41E490` 的副作用按**赋值发生顺序**生效（`w100` 会把
+            // `head[6]←head[5]`，之后 `w099` 才写 `head[6]`）。`vm.step()` 内部
+            // 连续消化整段纯赋值，所以必须消费它按顺序留下的赋值日志。
+            self.drain_assign_log();
             // ★ 原版「状态码非 0 ⇒ 本帧不再取指」的等价物（见 [`Advance::FrameCost`]）。
             //
             // 必须在 `match action` **之前**算出来：`match` 会把 `action` 移走。
@@ -7102,6 +7414,70 @@ mod playability_e2e_tests {
         assert_eq!(applied, 8);
         let exported = driver.export_save_flags();
         assert_eq!(exported, record.flg);
+    }
+
+    /// ★ 存档对齐（`sub_41E490`）：脚本给 `w098/w102/w101/w099/w100/w024/w103/w027`
+    /// 赋值后，`advance()` 回到调用方时镜像必须已带上同样的 `SaveData` 副作用。
+    /// 变异：把 `advance()` 里的 `self.sync_save_mirror();` 删掉 ⇒ 本条转红。
+    #[test]
+    fn save_mirror_tracks_w_vars_after_advance() {
+        let src = concat!(
+            "IDS0002:{\n",
+            "w098 = 3\nw102 = 35\nw101 = 400\nw100 = 11\nw099 = 18\n",
+            "w024 = 3\nw103 = 9\nw027 = 77\nw039 = 123456\n",
+            "\\Speaker(0)\n@1(\n  台词\n@@)\n}/",
+        );
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        let _ = d.advance();
+        let m = d.save_mirror();
+        assert_eq!(m.head28[0], 3, "w098 → head[0]");
+        assert_eq!(m.head28[1], 35, "w102 → head[1]");
+        assert_eq!(m.head28[2], 400, "w101 → head[2]");
+        assert_eq!(m.head28[6], 18, "w099 → head[6]");
+        assert_eq!(m.head28[5], 11, "w100 → head[5]");
+        assert_eq!(m.head28[3], 1, "w100=11 分档 1 → head[3]");
+        assert_eq!(m.blob[0], 3, "w024 → blob u32[0]");
+        assert_eq!(u32::from_le_bytes([m.blob[12], m.blob[13], m.blob[14], m.blob[15]]), 9, "w103 → blob u32[3]");
+        assert_eq!(u32::from_le_bytes([m.trailer_records[0][0], m.trailer_records[0][1], m.trailer_records[0][2], m.trailer_records[0][3]]), 77, "w027 → rec0 r[0]");
+        assert_eq!(u32::from_le_bytes([m.trailer_records[1][8], m.trailer_records[1][9], m.trailer_records[1][10], m.trailer_records[1][11]]), 123456, "w039 → rec1 r[2]");
+    }
+
+    /// ★ 读档：`GAP0`（head/blob/6×48B 记录）→ 镜像 seed → VM 变量 `wNNN`。
+    /// 原版里 `w101` 等与 `SaveData` 是同一块内存；Rust 的 `rt_vm` 变量表独立，
+    /// 所以读档后必须把它们写回，否则脚本的 `[ w101 == ... ]` 看到 0。
+    #[test]
+    fn restore_save_mirror_rebinds_vm_vars_from_gap0() {
+        let script = scn_parser::parse_bytes(b"").expect("空脚本应可解析");
+        let mut d = AdvDriver::new(script);
+        let mut trailer = fmt_save::gap0::ProgressTrailer::default();
+        trailer.blob[4] = 0x22; // blob u32[1] 的首字节（不是 blob[1]）
+        trailer.blob[12] = 0x44;
+        trailer.records[0][0] = 2;
+        trailer.records[0][4] = 20; // r[1] = 20（u32 小端，首字节在偏移 4）
+        trailer.records[1][8] = 0x40;
+        let progress = fmt_save::ProgressSave {
+            time: fmt_save::SaveTime::default(),
+            block1_len: 28,
+            unknown_18: [7, 75, 800, 2, 2, 0, 18],
+            record_len: 460,
+            record: fmt_save::ProgressRecord::default(),
+            after_record: trailer.to_bytes(),
+        };
+        d.restore_save_mirror(&progress);
+        assert_eq!(d.var("w098"), 7);
+        assert_eq!(d.var("w102"), 75);
+        assert_eq!(d.var("w101"), 800);
+        assert_eq!(d.var("w099"), 18);
+        assert_eq!(d.var("w100"), 0, "head[5]");
+        assert_eq!(d.var("w025"), 0x22, "blob u32[1]");
+        assert_eq!(d.var("w103"), 0x44, "blob u32[3]");
+        assert_eq!(d.var("w027"), 2, "rec0 r[0]");
+        assert_eq!(d.var("w028"), 0, "rec0 r[2]");
+        assert_eq!(d.var("w029"), 20, "rec0 r[1]");
+        assert_eq!(d.var("w039"), 0x40, "rec1 r[2]");
+        assert_eq!(d.save_mirror().head28, progress.unknown_18);
     }
 
     #[test]

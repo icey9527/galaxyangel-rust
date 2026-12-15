@@ -221,6 +221,17 @@ pub struct Vm {
     /// （`0 - 1 = 0xFFFF_FFFF`，无符号远大于 `0x62`）⇒ 默认槽 24 = 空操作。
     /// 所以 `\CalcForm` 的**唯一**效果就是 `[+0x0B08]` 这一次写。
     calc_form: bool,
+    /// 脚本赋值日志（按执行顺序）。
+    ///
+    /// `sub_41E490` 在脚本给 `wNNN` 赋值时会同步回写 `SaveData`
+    ///（`w098/w102/w101` → 存档头、`w100`/`w099` → 带历史移位的头字段、
+    /// `w024..026`/`w103..118` → 92B blob、`w027..095` → 6×48B 记录）。
+    /// 这个副作用**依赖赋值顺序**（例如同一步里 `w100` 后再 `w099`，
+    /// `head[6]` 最终是 `w099` 的值；反过来会被 `w100` 的移位覆盖）。
+    /// `Vm::step()` 会把纯赋值连续消化到下一个 `Action`，调用方只能看到最终
+    /// 变量表、看不到顺序，所以这里按发生顺序留一份日志，由上层 drain 后
+    /// 逐条重放原版副作用。默认不影响任何执行语义。
+    assign_log: Vec<(String, i64)>,
 }
 
 impl Vm {
@@ -254,6 +265,7 @@ impl Vm {
             exit_latched: false,
             pending_inline: VecDeque::new(),
             calc_form: false,
+            assign_log: Vec::new(),
         }
     }
 
@@ -556,6 +568,16 @@ impl Vm {
         &self.vars
     }
 
+    /// 取走自上次调用以来的脚本赋值 `(变量名, 值)`，**按执行顺序**。
+    ///
+    /// 只有 `Instr::Assign`（脚本里的 `wNNN = …` / `wNNN += …`）会记录；
+    /// 引擎侧 [`Vm::set_var`] / [`Vm::set_var_named`] / [`Vm::choose`] 不记录
+    ///（那些不经过原版 `sub_41E490`）。调用方每次 `step()` 后 drain 即可，
+    /// 日志不会无限增长。
+    pub fn take_assign_log(&mut self) -> Vec<(String, i64)> {
+        std::mem::take(&mut self.assign_log)
+    }
+
     /// 变量表的可变引用（**enhancement，非对齐原版**）。
     ///
     /// Backlog「回跳」要把变量表整体覆盖成快照（`\Flag` 置位、`wNNNN` 计数、
@@ -732,7 +754,8 @@ impl Vm {
                         }
                         other => self.eval(other),
                     };
-                    self.vars.insert(var, v);
+                    self.vars.insert(var.clone(), v);
+                    self.assign_log.push((var, v));
                     self.stats.assigns += 1;
                     self.pc += 1;
                 }
@@ -2112,6 +2135,41 @@ fn expand_dialogue_inline(block: &scn_parser::DialogueBlock) -> Option<Vec<Instr
 mod inline_cmd_tests {
     use super::*;
     use scn_parser::parse_bytes;
+
+    /// ★ 赋值日志按**发生顺序**记录：同一次 `step()` 里连续消化掉的纯赋值
+    /// 不能被合并成「最终变量表」。钉住 `w100` 后 `w099` 的顺序 —— 原版
+    /// `sub_41E490` 里 `w100` 会把 `head[6]←head[5]`，之后再写 `w099` 才
+    /// 落到 `head[6]`；反过来顺序结果不同。变异：把 `assign_log.push` 删掉
+    /// 或按变量名排序 ⇒ 本条转红。
+    #[test]
+    fn assign_log_preserves_order_within_one_step() {
+        let raw =
+            b"ID0001:{\r\nw100 = 11\r\nw099 = 18\r\nw101 = 400\r\n@1(\r\nhi\r\n@)\r\n}/\r\n";
+        let script = parse_bytes(raw).expect("parse ok");
+        let mut vm = Vm::new(script);
+        vm.start_first().unwrap();
+        let action = vm.step().unwrap();
+        assert!(matches!(action, Action::Dialogue { .. }));
+        let log: Vec<(String, i64)> = vm
+            .take_assign_log()
+            .into_iter()
+            .map(|(n, v)| (n.to_ascii_lowercase(), v))
+            .collect();
+        assert_eq!(
+            log,
+            vec![
+                ("w100".to_string(), 11),
+                ("w099".to_string(), 18),
+                ("w101".to_string(), 400),
+            ]
+        );
+        assert!(vm.take_assign_log().is_empty(), "drain 后日志必须清空（不无限涨）");
+        vm.set_var("w100", 1);
+        assert!(
+            vm.take_assign_log().is_empty(),
+            "引擎侧 set_var 不经过 sub_41E490，不得进日志"
+        );
+    }
 
     #[test]
     fn inline_backslash_commands_split_dialogue_in_order() {

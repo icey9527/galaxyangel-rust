@@ -127,11 +127,50 @@ impl SaveData {
     pub(crate) fn set_summary_index(&mut self, summary_index: u32) {
         self.head28[1] = summary_index;
     }
+
+    /// 把镜像合并进一份副本，再按 `sub_41BC30` 序列化（`snapshot_progress` 用）。
+    ///
+    /// `mirror` 覆盖 `head28` / `blob` / 6×48B 记录；`chapter` 只有在镜像里
+    /// **没有** `w098` 时才使用（原版 `head28[0]` 的唯一来源就是 `w098`）。
+    pub(crate) fn to_progress_save_with_mirror(
+        &self,
+        now: SaveTime,
+        chapter: Option<u32>,
+        flg: [u8; FLG_BYTES],
+        mirror: &SaveMirror,
+    ) -> ProgressSave {
+        let mut data = self.clone();
+        mirror.apply_to(&mut data);
+        let chapter = if data.head28[0] != 0 { None } else { chapter };
+        data.to_progress_save(now, chapter, flg)
+    }
+}
+
+use crate::adv_driver::SaveMirror;
+
+impl SaveMirror {
+
+    /// 把镜像写进 `SaveData`（只覆盖 `head28` / `blob` / 6×48B 记录）。
+    pub(crate) fn apply_to(&self, data: &mut SaveData) {
+        data.head28 = self.head28;
+        data.trailer.blob = self.blob;
+        if data.trailer.records.len() < 6 {
+            data.trailer
+                .records
+                .resize(6, [0u8; TRAILER_RECORD_SIZE]);
+        }
+        for (g, rec) in self.trailer_records.iter().enumerate() {
+            if g < data.trailer.records.len() {
+                data.trailer.records[g] = *rec;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adv_driver::SaveMirror;
 
     #[test]
     fn default_matches_sub_41bf00_invariants() {
@@ -208,5 +247,200 @@ mod tests {
         progress.after_record = vec![0; fmt_save::TRAILER_TAIL_LEN];
         let fallback = SaveData::from_progress(&progress);
         assert_eq!(fallback.trailer, ProgressTrailer::default());
+    }
+
+    /// 钉住 `sub_41E490` 的 head 区副作用：
+    /// w098→head[0]、w102→head[1]、w101→head[2]、w099→head[6]、
+    /// w100→head[5] + 历史移位 + 分档（4..7→0, 8..13→1, 14..20→2, 其它→3）。
+    #[test]
+    fn mirror_head_fields_follow_sub_41e490() {
+        let mut m = SaveMirror::new();
+        m.apply_write(98, 1);
+        m.apply_write(102, 10);
+        m.apply_write(101, 102);
+        assert_eq!(m.head28, [1, 10, 102, 0, 0, 0, 0]);
+
+        m.apply_write(100, 11);
+        assert_eq!(m.head28[3], 1, "w100=11 落在 8..=13 → 分档 1");
+        assert_eq!(m.head28[5], 11);
+        m.apply_write(100, 16);
+        assert_eq!(m.head28[3], 2, "w100=16 落在 14..=20 → 分档 2");
+        assert_eq!(m.head28[5], 16);
+        assert_eq!(m.head28[4], 1, "head[4] ← 旧 head[3]");
+        m.apply_write(100, 3);
+        assert_eq!(m.head28[3], 3, "w100=3 在范围外 → 分档 3");
+        m.apply_write(99, 19);
+        assert_eq!(
+            m.head28,
+            [1, 10, 102, 3, 2, 3, 19],
+            "真实样本 ga02 的 head 形状：w099 在最后写 head[6]"
+        );
+    }
+
+    /// 钉住 blob（w024..026→u32[0..3]、w103..118→u32[3..19]）与 6×48B 记录
+    /// 的字段映射/差值累加（`0x41E818..0x41E9F2`）。
+    #[test]
+    fn mirror_blob_and_trailer_follow_sub_41e490() {
+        let mut m = SaveMirror::new();
+        m.apply_write(24, 0x11);
+        m.apply_write(25, 0x22);
+        m.apply_write(26, 0x33);
+        m.apply_write(103, 0x44);
+        m.apply_write(118, 0x55);
+        assert_eq!(m.blob_u32(0), 0x11);
+        assert_eq!(m.blob_u32(1), 0x22);
+        assert_eq!(m.blob_u32(2), 0x33);
+        assert_eq!(m.blob_u32(3), 0x44, "w103 → blob u32[3]（不是 [0]）");
+        assert_eq!(m.blob_u32(18), 0x55, "w118 → blob u32[18]");
+
+        // group0：w027..w037 → j=0..10
+        m.apply_write(27, 2); // j=0 → r[0]
+        m.apply_write(28, 12); // j=1 → r[2]
+        m.apply_write(29, 20); // j=2 → r[3] = 20 - r[1](0) + r[3](0)=20; r[1]=20
+        m.apply_write(29, 25); // j=2 再写 → r[3] = 25 - 20 + 20 = 25（差值累加）
+        assert_eq!(m.record_get(0, 0), 2);
+        assert_eq!(m.record_get(0, 2), 12);
+        assert_eq!(m.record_get(0, 1), 25);
+        assert_eq!(m.record_get(0, 3), 25);
+        m.apply_write(31, 80); // j=4 → r[5]
+        m.apply_write(32, 100); // j=5 → r[6] += 100 - r[4](0)
+        m.apply_write(33, 130); // j=6 → r[6]
+        assert_eq!(m.record_get(0, 5), 80);
+        assert_eq!(m.record_get(0, 4), 100);
+        assert_eq!(m.record_get(0, 6), 130);
+        m.apply_write(34, 7); // j=7 → r[7]
+        m.apply_write(35, 9); // j=8 → r[9]
+        m.apply_write(36, 10); // j=9 → r[10]
+        m.apply_write(37, 11); // j=10 → r[11]
+        assert_eq!(m.record_get(0, 7), 7);
+        assert_eq!(m.record_get(0, 9), 9);
+        assert_eq!(m.record_get(0, 10), 10);
+        assert_eq!(m.record_get(0, 11), 11);
+        // group1：w039 (j=1) → r[2]
+        m.apply_write(39, 77);
+        assert_eq!(m.record_get(1, 2), 77);
+        // group6（w089..w095）在原版默认 6 条记录下丢弃
+        let before = m.trailer_records;
+        m.apply_write(89, 99);
+        assert_eq!(m.trailer_records, before, "group6 必须丢弃");
+        assert_eq!(m.record_get(0, 0), 2, "group6 不得落到 group0");
+    }
+
+    /// 存档字节往返：镜像 → `SaveData` → `ProgressSave::to_bytes` → 解析 →
+    /// 新镜像 seed → VM 绑定值一致。钉住「写出的 head/blob/records 原版能读回」。
+    #[test]
+    fn mirror_roundtrips_through_gap0_bytes_and_rebinds_vm() {
+        let mut m = SaveMirror::new();
+        m.apply_write(98, 3);
+        m.apply_write(102, 35);
+        m.apply_write(101, 400);
+        m.apply_write(100, 11);
+        m.apply_write(99, 18); // 原版顺序：w100 先把 head[6]←旧 head[5]，之后 w099 才写 head[6]
+        m.apply_write(24, 1);
+        m.apply_write(103, 0xABCD);
+        m.apply_write(27, 0x21);
+        m.apply_write(28, 0x22);
+        m.apply_write(39, 123456);
+
+        let now = SaveTime {
+            year: 2025,
+            month: 3,
+            day_of_week: 2,
+            day: 4,
+            hour: 20,
+            minute: 29,
+            second: 33,
+            millisecond: 957,
+        };
+        let data = SaveData::default();
+        let db = data.to_progress_save_with_mirror(now, Some(9), [0u8; FLG_BYTES], &m);
+        assert_eq!(db.unknown_18[0], 3, "镜像 head[0]=w098 优先于 chapter 参数");
+        assert_eq!(db.unknown_18[1], 35);
+        assert_eq!(db.unknown_18[2], 400);
+        let bytes = db.to_bytes();
+        let back = ProgressSave::parse(&bytes).expect("序列化结果必须能解析");
+        assert_eq!(back, db);
+        let tr = back.trailer().expect("默认 6 条记录 + 尾必须仍是结构化 trailer");
+        assert_eq!(tr.blob[0], 1);
+        assert_eq!(u32::from_le_bytes([tr.blob[12], tr.blob[13], tr.blob[14], tr.blob[15]]), 0xABCD);
+        assert_eq!(u32::from_le_bytes([tr.records[0][0], tr.records[0][1], tr.records[0][2], tr.records[0][3]]), 0x21);
+        assert_eq!(u32::from_le_bytes([tr.records[1][8], tr.records[1][9], tr.records[1][10], tr.records[1][11]]), 123456);
+
+        let mut seeded = SaveMirror::new();
+        seeded.seed_from_progress(&back);
+        let bind: std::collections::BTreeMap<u16, i64> = seeded.vm_bindings().into_iter().collect();
+        assert_eq!(bind[&98], 3);
+        assert_eq!(bind[&102], 35);
+        assert_eq!(bind[&101], 400);
+        assert_eq!(bind[&99], 18);
+        assert_eq!(bind[&100], 11);
+        assert_eq!(bind[&24], 1);
+        assert_eq!(bind[&103], 0xABCD);
+        assert_eq!(bind[&27], 0x21);
+        assert_eq!(bind[&28], 0x22);
+        assert_eq!(bind[&39], 123456);
+        // seed 之后再同步同样值不得二次触发（w100 历史移位不重复）
+        seeded.sync_from_vars(|n| bind.get(&n).copied().unwrap_or(0));
+        assert_eq!(seeded.head28, back.unknown_18);
+        assert_eq!(seeded.trailer_records[0], tr.records[0]);
+    }
+
+    /// `sync_from_vars` 只在变量变化时触发；同一值重复读不重复累加。
+    #[test]
+    fn sync_from_vars_is_change_driven() {
+        let mut m = SaveMirror::new();
+        let mut vars: std::collections::BTreeMap<u16, i64> = Default::default();
+        vars.insert(29, 20);
+        m.sync_from_vars(|n| vars.get(&n).copied().unwrap_or(0));
+        assert_eq!(m.record_get(0, 1), 20);
+        m.sync_from_vars(|n| vars.get(&n).copied().unwrap_or(0));
+        assert_eq!(m.record_get(0, 1), 20, "同值再同步不得改变");
+        vars.insert(29, 24);
+        m.sync_from_vars(|n| vars.get(&n).copied().unwrap_or(0));
+        assert_eq!(m.record_get(0, 1), 24);
+        assert_eq!(m.record_get(0, 3), 24, "r[3] = 24 - 20 + 20");
+        vars.insert(100, 11);
+        m.sync_from_vars(|n| vars.get(&n).copied().unwrap_or(0));
+        let h = m.head28;
+        m.sync_from_vars(|n| vars.get(&n).copied().unwrap_or(0));
+        assert_eq!(m.head28, h, "w100 未变化不得再次移位");
+    }
+    /// ★ 端到端：脚本跑出的镜像 → `ProgressSave` → `Save::encode`(Z0) →
+    /// `Save::decode` → 新 driver `restore_save_mirror` → 值与存盘前一致。
+    /// 钉住「我方写出的 GAP0 载荷可以被自己的读档路完整恢复」。
+    #[test]
+    fn mirrored_save_disk_roundtrip_restores_vm_vars() {
+        let src = concat!(
+            "IDS0003:{\n",
+            "w098 = 4\nw102 = 45\nw101 = 500\nw100 = 15\nw099 = 5\nw103 = 7\nw028 = 99\n",
+            "\\Speaker(0)\n@1(\n  台词\n@@)\n}/",
+        );
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d1 = crate::adv_driver::AdvDriver::new(script);
+        d1.start_first().expect("应能启动");
+        let _ = d1.advance();
+        let mut data = SaveData::default();
+        let flg = d1.export_save_flags();
+        let progress = data.to_progress_save_with_mirror(
+            fmt_save::SaveTime::default(),
+            None,
+            flg,
+            d1.save_mirror(),
+        );
+        let disk = fmt_save::Save::Progress(Box::new(progress.clone())).encode();
+        let decoded = fmt_save::Save::decode(&disk).expect("Z0+GAP0 解回");
+        let back = decoded.progress().expect("进度档");
+        assert_eq!(back.unknown_18, [4, 45, 500, 2, 0, 15, 5]);
+        data.load_from(back);
+
+        let script2 = scn_parser::parse_bytes(b"").expect("空脚本应可解析");
+        let mut d2 = crate::adv_driver::AdvDriver::new(script2);
+        d2.restore_save_mirror(back);
+        for (n, _) in d1.save_mirror().vm_bindings() {
+            assert_eq!(d2.var(&format!("w{n:03}")), d1.var(&format!("w{n:03}")), "w{n:03} 应往返一致");
+        }
+        assert_eq!(d2.var("w101"), 500);
+        assert_eq!(d2.var("w102"), 45);
+        assert_eq!(d2.var("w028"), 99);
     }
 }
