@@ -366,3 +366,5 @@ Doc-tests fmt_movie:             1 passed; 0 failed
 还原后全量重跑结果见上（1253 / 1246 passed / 0 failed / 7 ignored、行为台账 21、fmt-movie 全绿）。
 （注：变异窗口期间共享工作树里并行存档代理的在途编辑两次导致 `adv_driver.rs` 暂时编译不过，
 等其修好后完成的最终全量；与本任务改动无关。）
+
+> 符号索引：`sub_412FC0`（type 9 的 init）、`sub_4132C0`（update）、`sub_413400`（OnKeyDown / Esc）。
