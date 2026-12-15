@@ -93,7 +93,7 @@ pub fn parse_bytes(src: &[u8]) -> Result<Script, ParseError> {
 /// 这样非 ASCII 内容能被无损还原。传真正的 UTF-8 文本也能解析，
 /// 只是 [`crate::text::text_to_bytes`] 之后拿不回原始 GBK 字节。
 pub fn parse(src: &str) -> Result<Script, ParseError> {
-    let lines: Vec<&str> = split_lines(src);
+    let (lines, line_starts) = split_lines(src);
     let mut cur = Cursor { lines, pos: 0 };
     let mut scenes = Vec::new();
 
@@ -111,11 +111,12 @@ pub fn parse(src: &str) -> Result<Script, ParseError> {
                 let header_line = cur.pos + 1;
                 cur.pos += 1;
                 // depth = 0：场景顶层，由 `}/` 收尾并消费掉
-                let body = parse_body(&mut cur, 0)?;
+                let (body, stmt_lines) = parse_body(&mut cur, 0)?;
                 scenes.push(Scene {
                     id,
                     body,
                     line: header_line,
+                    stmt_lines,
                 });
             }
             None => {
@@ -127,6 +128,7 @@ pub fn parse(src: &str) -> Result<Script, ParseError> {
                 // 那样就是编造结构。如实保留成匿名场景，由统计看见。
                 let header_line = cur.pos + 1;
                 let mut body = Vec::new();
+                let mut stmt_lines = Vec::new();
                 while cur.pos < cur.lines.len() {
                     let l = cur.peek().unwrap_or_default();
                     let tt = l.trim();
@@ -134,7 +136,9 @@ pub fn parse(src: &str) -> Result<Script, ParseError> {
                         break;
                     }
                     if !tt.is_empty() {
+                        let l = cur.lineno();
                         body.push(parse_statement_single(&mut cur)?);
+                        stmt_lines.push(l);
                     } else {
                         cur.pos += 1;
                     }
@@ -143,6 +147,7 @@ pub fn parse(src: &str) -> Result<Script, ParseError> {
                     id: String::new(),
                     body,
                     line: header_line,
+                    stmt_lines,
                 });
             }
         }
@@ -151,37 +156,51 @@ pub fn parse(src: &str) -> Result<Script, ParseError> {
     // 空文件 / 全空行：不要造一个空场景
     scenes.retain(|s| !s.id.is_empty() || !s.body.is_empty());
 
-    Ok(Script { scenes })
+    Ok(Script {
+        scenes,
+        line_starts,
+        byte_len: src.chars().count(),
+    })
 }
 
 /// 按 `\n` 切行并去掉行尾 `\r`。
 ///
 /// 安全：GBK 尾字节范围 `0x40..=0xFE` 不含 `0x0A`、`0x0D`，
 /// 所以按字节切行不会把一个双字节字符劈开。
-fn split_lines(src: &str) -> Vec<&str> {
+fn split_lines(src: &str) -> (Vec<&str>, Vec<usize>) {
     let mut out = Vec::new();
-    let bytes = src.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\n' {
-            let mut end = i;
-            if end > start && bytes[end - 1] == b'\r' {
+    let mut starts = Vec::new();
+    // ⚠ 行首偏移必须是**原 `.scn` 字节口径**：`parse_bytes` 先把原始字节经
+    // `bytes_to_text` 做 Latin-1 逐字节映射，每个非 ASCII 字节在 Rust `String`
+    // 里占 **2** 个 UTF-8 字节，所以不能用 `src.as_bytes()` 的下标当字节偏移。
+    // 这里按 char 计数 —— Latin-1 映射下 1 char == 1 原始字节。
+    let mut str_start = 0usize; // 当前行在 src 里的 String 字节下标
+    let mut orig_start = 0usize; // 当前行的字节偏移（原口径）
+    let mut orig = 0usize; // 扫描到的字节偏移（原口径）
+    for (bi, ch) in src.char_indices() {
+        if ch == '\n' {
+            starts.push(orig_start);
+            let mut end = bi;
+            if end > str_start && src.as_bytes()[end - 1] == b'\r' {
                 end -= 1;
             }
-            out.push(&src[start..end]);
-            start = i + 1;
+            out.push(&src[str_start..end]);
+            orig += 1; // '\n' 本身
+            orig_start = orig;
+            str_start = bi + 1;
+        } else {
+            orig += 1;
         }
-        i += 1;
     }
-    if start < bytes.len() {
-        let mut end = bytes.len();
-        if end > start && bytes[end - 1] == b'\r' {
+    if str_start < src.len() {
+        starts.push(orig_start);
+        let mut end = src.len();
+        if end > str_start && src.as_bytes()[end - 1] == b'\r' {
             end -= 1;
         }
-        out.push(&src[start..end]);
+        out.push(&src[str_start..end]);
     }
-    out
+    (out, starts)
 }
 
 struct Cursor<'a> {
@@ -220,8 +239,12 @@ fn parse_scene_header(t: &str) -> Option<String> {
 ///
 /// `depth == 0`：场景顶层，`}/` 结束（并由调用方消费）。
 /// `depth >= 1`：条件块内部，`}` 结束（未消费，由调用方处理）。
-fn parse_body(cur: &mut Cursor<'_>, depth: usize) -> Result<Vec<Stmt>, ParseError> {
+fn parse_body(
+    cur: &mut Cursor<'_>,
+    depth: usize,
+) -> Result<(Vec<Stmt>, Vec<usize>), ParseError> {
     let mut out = Vec::new();
+    let mut out_lines = Vec::new();
     while cur.pos < cur.lines.len() {
         let line = cur.peek().unwrap_or_default();
         let t = line.trim();
@@ -236,45 +259,53 @@ fn parse_body(cur: &mut Cursor<'_>, depth: usize) -> Result<Vec<Stmt>, ParseErro
             if depth == 0 {
                 if t == "}/" {
                     cur.pos += 1;
-                    return Ok(out);
+                    return Ok((out, out_lines));
                 }
                 // 顶层的孤立 `}`：认不出，原样保留，不结束场景
                 out.push(Stmt::Raw(line.to_string()));
+                out_lines.push(cur.lineno());
                 cur.pos += 1;
                 continue;
             }
             // 条件块内部：`}` 与 `}/` 都当结束符（未消费）
             if t == "}" {
-                return Ok(out);
+                return Ok((out, out_lines));
             }
             // `}/` 出现在条件块里 —— 说明条件块少写了 `}`。不猜，按结束处理。
-            return Ok(out);
+            return Ok((out, out_lines));
         }
 
         if t == "@1(" || is_dialogue_open(t) {
+            out_lines.push(cur.lineno());
             out.push(parse_dialogue(cur)?);
             continue;
         }
         if t == "@(ss" {
+            out_lines.push(cur.lineno());
             out.push(parse_choice(cur)?);
             continue;
         }
         if t == "[" {
-            out.push(parse_condition(cur)?);
+            let (stmt, mut lines) = parse_condition(cur)?;
+            out_lines.append(&mut lines);
+            out.push(stmt);
             continue;
         }
         if t == "@)ss" || t == "@@)" {
             // 没有配对的收尾行：认不出，原样保留
+            out_lines.push(cur.lineno());
             out.push(Stmt::Raw(line.to_string()));
             cur.pos += 1;
             continue;
         }
         if t == "]/{" {
+            out_lines.push(cur.lineno());
             out.push(Stmt::Raw(line.to_string()));
             cur.pos += 1;
             continue;
         }
 
+        out_lines.push(cur.lineno());
         out.push(parse_statement_single(cur)?);
     }
 
@@ -286,7 +317,7 @@ fn parse_body(cur: &mut Cursor<'_>, depth: usize) -> Result<Vec<Stmt>, ParseErro
             "文件末尾缺少 `}/`",
         ))
     } else {
-        Ok(out)
+        Ok((out, out_lines))
     }
 }
 
@@ -563,7 +594,7 @@ fn parse_choice(cur: &mut Cursor<'_>) -> Result<Stmt, ParseError> {
 /// ⚠ 实测 1628 个条件块**内部都只有一行表达式**，没有 `&&` / `||` 的样本
 /// （docs/04 §4.4 已注明「不要假设支持」）。这里按「可能多行，用空格拼起来」
 /// 处理，多行时拼出来的表达式如果解析不了，会落到 [`Expr::Raw`]，不会硬套。
-fn parse_condition(cur: &mut Cursor<'_>) -> Result<Stmt, ParseError> {
+fn parse_condition(cur: &mut Cursor<'_>) -> Result<(Stmt, Vec<usize>), ParseError> {
     let open_line = cur.lineno();
     cur.pos += 1; // 吃掉 `[`
 
@@ -627,7 +658,7 @@ fn parse_condition(cur: &mut Cursor<'_>) -> Result<Stmt, ParseError> {
         )
     };
 
-    let body = parse_body(cur, 1)?;
+    let (body, body_lines) = parse_body(cur, 1)?;
 
     // 吃掉结尾的 `}`
     if let Some(l) = cur.peek() {
@@ -656,7 +687,10 @@ fn parse_condition(cur: &mut Cursor<'_>) -> Result<Stmt, ParseError> {
         ));
     }
 
-    Ok(Stmt::Cond { expr, body })
+    let mut stmt_lines = Vec::with_capacity(body_lines.len() + 1);
+    stmt_lines.push(open_line);
+    stmt_lines.extend(body_lines);
+    Ok((Stmt::Cond { expr, body }, stmt_lines))
 }
 
 // ----------------------------------------------------------------------
@@ -1664,5 +1698,61 @@ mod tests {
     fn lf_only_newlines_are_tolerated() {
         let script = parse("IDS0001:{\nw001 = 0\n}/\n").unwrap();
         assert_eq!(script.scenes[0].body.len(), 1);
+    }
+}
+
+/// 读档位置换算需要的两张表：行首字节偏移（`Script::line_starts`）与每条摊平
+/// 指令的源码行（`Scene::stmt_lines`）。见 `docs/114`。
+#[cfg(test)]
+mod position_tests {
+    use super::*;
+
+    const SRC: &str = "IDS1:{\r\nw1 = 1\r\n@1(\r\n中文\r\n@@)\r\n[\r\nw1 == 1\r\n]{\r\nw2 = 2\r\n}\r\n}/\r\n";
+
+    #[test]
+    fn line_starts_are_byte_offsets_into_the_original_script() {
+        let s = parse(SRC).unwrap();
+        assert_eq!(
+            s.line_starts,
+            vec![0, 8, 16, 21, 25, 30, 33, 42, 46, 54, 57],
+            "每行的偏移按 char 计（Latin-1 映射后 1 char = 1 个原字节；真 UTF-8 的「中文」是 2 char，不是 6 字节）"
+        );
+        assert_eq!(s.line_at_byte(0), Some(1));
+        assert_eq!(s.line_at_byte(8), Some(2), "第二行行首");
+        assert_eq!(s.line_at_byte(21), Some(4), "正文行首（中文）");
+        assert_eq!(s.line_at_byte(23), Some(4), "行内偏移仍归该行");
+        assert_eq!(s.line_at_byte(25), Some(5), "@@) 行首");
+        assert_eq!(s.line_at_byte(30), Some(6), "[ 行首");
+        assert_eq!(s.line_at_byte(100_000), None, "超出脚本末尾（byte_len）→ None，不偷偷夹到最后一行");
+        assert_eq!(s.line_at_byte(s.byte_len - 1), Some(11), "最后一个字节仍属最后一行");
+        assert_eq!(Script::default().line_at_byte(0), None, "空表返回 None");
+    }
+
+    #[test]
+    fn parse_bytes_with_gbk_reports_raw_byte_offsets() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"IDS1:{\r\nw1 = 1\r\n@1(\r\n");
+        raw.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4]); // GBK "中文"
+        raw.extend_from_slice(b"\r\n@@)\r\n}/\r\n");
+        let s = parse_bytes(&raw).unwrap();
+        assert_eq!(s.line_starts, vec![0, 8, 16, 21, 27, 32], "GBK 双字节各占 1 字节");
+        assert_eq!(s.line_at_byte(21), Some(4), "正文行首");
+        assert_eq!(s.line_at_byte(26), Some(4), "正文最后一个字节");
+        assert_eq!(s.line_at_byte(27), Some(5), "@@) 行首");
+    }
+
+    #[test]
+    fn stmt_lines_follow_program_order_including_condition_marker_and_nested_body() {
+        let s = parse(SRC).unwrap();
+        let sc = &s.scenes[0];
+        // 2 w1=1, 3 @1(, 6 '[' → JumpIfFalse, 9 w2=2
+        assert_eq!(sc.stmt_lines, vec![2, 3, 6, 9]);
+        assert_eq!(sc.line, 1);
+    }
+
+    #[test]
+    fn stmt_lines_cover_dialogue_and_choice_as_single_lines() {
+        let s = parse("IDS1:{\r\n@(ss\r\nA\r\nB\r\n@)ss\r\n@1(\r\nx\r\n@@)\r\n}/\r\n").unwrap();
+        assert_eq!(s.scenes[0].stmt_lines, vec![2, 6]);
     }
 }

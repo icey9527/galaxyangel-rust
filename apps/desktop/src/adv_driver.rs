@@ -1698,6 +1698,29 @@ impl AdvDriver {
         Ok(())
     }
 
+    /// 从某个场景的某一行开始（读档恢复，见 `docs/114`）。
+    ///
+    /// `line` 是源码行号（1 起）：`var2.pc` 经 `scn_parser::Script::line_at_byte`
+    /// 换算得到。`Vm::start_at_line` 取该场景里起始行号 `<= line` 的最后一条
+    /// 摊平指令；落在场景头（`IDSxxxx:{`）上时等价于 [`Self::start`]。
+    pub fn start_at_line(&mut self, scene_id: &str, line: usize) -> rt_vm::Result<()> {
+        self.vm.start_at_line(scene_id, line)?;
+        self.awaiting_choice = false;
+        self.pending_chapter_jump = false;
+        self.state.block_open = self.vm.current_scene().and_then(parse_block_no);
+        Ok(())
+    }
+
+    /// 当前 VM `pc` 对应的源码行号（读档落点 / 存盘 PC 写回用；未知时 `None`）。
+    pub fn current_line(&self) -> Option<usize> {
+        self.vm.current_line()
+    }
+
+    /// 当前 VM `pc`（场景内摊平指令下标）。
+    pub const fn pc(&self) -> usize {
+        self.vm.pc()
+    }
+
     /// 把 `GAP0` 进度档里的 2048 个 flag 位图写入 VM 变量表（`flg0000..flg2047`）。
     pub fn apply_save_flags(&mut self, record: &fmt_save::ProgressRecord) -> usize {
         let mut count = 0usize;
@@ -8105,5 +8128,181 @@ mod rewind_tests {
         snap.bgm = None;
         assert_eq!(snap.bgm_restore(Some(39)), BgmRestore::Stop);
         assert_eq!(snap.bgm_restore(None), BgmRestore::Keep);
+    }
+}
+
+/// 读档落点回归（`docs/114`）：钉住「大档按 var2 的文件名 + 字节 PC 续播、
+/// 小档从 `w101 → id.tbl` 的 CODE 场景块起播」，以及「不是从脚本第一个场景
+/// 重新开始」这条决策。
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    /// 有游戏数据吗（没有就跳过并打印）。
+    fn has_game_data() -> bool {
+        if crate::modes::adv::load_script_by_name("0000.scn").is_ok() {
+            true
+        } else {
+            println!("跳过：读不到游戏脚本（无游戏数据）");
+            false
+        }
+    }
+
+    /// 真实存档根目录：`GA_SAVE_DIR`，否则开发机的 `D:\ga`（只要 `save\ga01.sav` 在）。
+    fn save_root() -> Option<std::path::PathBuf> {
+        if let Some(v) = std::env::var_os("GA_SAVE_DIR") {
+            let p = std::path::PathBuf::from(v);
+            if p.join("save").is_dir() || p.join("save1").is_dir() {
+                return Some(p);
+            }
+        }
+        let dev = std::path::PathBuf::from(r"D:\ga");
+        if dev.join("save").join("ga01.sav").is_file() {
+            Some(dev)
+        } else {
+            println!("跳过：没有真实存档（设置 GA_SAVE_DIR 指向 save/save1 的父目录）");
+            None
+        }
+    }
+
+    fn decode_progress(path: &std::path::Path) -> fmt_save::ProgressSave {
+        let disk = std::fs::read(path).unwrap_or_else(|e| panic!("读 {} 失败：{e}", path.display()));
+        let save = fmt_save::Save::decode(&disk).unwrap_or_else(|e| panic!("解 {} 失败：{e}", path.display()));
+        match save {
+            fmt_save::Save::Progress(p) => *p,
+            fmt_save::Save::Settings(_) => panic!("{} 不是进度档", path.display()),
+        }
+    }
+
+    /// 推进到下一屏对白（跳过 `FrameCost` 这类「每条吃一帧」的指令）。
+    fn advance_to_page(d: &mut AdvDriver) -> String {
+        for _ in 0..40 {
+            let a = d.advance().expect("应能推进");
+            if matches!(a, Advance::FrameCost { .. }) {
+                continue;
+            }
+            if !d.state().lines.is_empty() {
+                return d.state().lines.join("\n");
+            }
+        }
+        panic!("40 次 advance 内没有出现对白页");
+    }
+
+    /// 原版 `sub_42B730` 的大档分支（`sub_41C920`）：`var2` 头的 filename + PC。
+    ///
+    /// 真实样本 `save/ga01.sav`：w101=102 → id.tbl 是 `0120.scn`，但 var2 写的是
+    /// `0130.scn @ 2473`（= 第 169 行 `\Speaker(099)`）。读档后第一屏应是「明白！」
+    /// （说话人 099），而不是从 `0130.scn` 开头或 `0120.scn` 重播。
+    #[test]
+    fn real_large_save_resumes_from_var2_filename_and_byte_pc() {
+        if !has_game_data() {
+            return;
+        }
+        let Some(root) = save_root() else { return };
+        let path = root.join("save").join("ga01.sav");
+        if !path.is_file() {
+            println!("跳过：{} 不存在", path.display());
+            return;
+        }
+        let progress = decode_progress(&path);
+        let state = fmt_save::ResumeState::parse(&progress.record.var2)
+            .expect("ga01 是带 var2 的 62385B 大档");
+        assert_eq!(state.script_name(), Some("0130.scn"), "var2 头的 +0x58 文件名");
+        assert_eq!(state.pc(), 2473, "var2 头的 +0x15C 字节 PC");
+        assert_eq!(progress.unknown_18[2], 102, "同一份档的 w101 指向的是另一个文件");
+        assert_eq!(progress.record.var1.len(), fmt_save::VAR1_SNAPSHOT_LEN, "var1 是 61124B 场景对象快照");
+
+        let script = crate::modes::adv::load_script_by_name("0130.scn").expect("0130.scn");
+        let line = script.line_at_byte(state.pc() as usize).expect("字节偏移 → 行号");
+        assert_eq!(line, 169, "2473 落在 0130.scn 第 169 行（\\Speaker(099)）");
+        let scene = script
+            .scenes
+            .iter()
+            .rev()
+            .find(|s| s.line <= line)
+            .expect("覆盖第 169 行的场景");
+        assert_eq!(scene.id, "IDS0103");
+        let first_scene = script.scenes.first().expect("至少一个场景").id.clone();
+
+        let mut d = AdvDriver::new(script.clone());
+        d.start_at_line(&scene.id, line).expect("从续播行启动");
+        assert_eq!(d.current_scene().as_deref(), Some("main#IDS0103"));
+        assert_eq!(d.pc(), 104, "起点 = 起始行号 <= 169 的最后一条摊平指令（pc=104）");
+        assert_eq!(d.current_line(), Some(169), "★ 起点不是场景头，而是 var2 的字节 PC 所在行");
+        assert_eq!(advance_to_page(&mut d), "明白！");
+        assert_eq!(d.state().speaker, Some(99), "说话人是 \\Speaker(099)");
+        assert_eq!(d.state().dialogue_kind, "1");
+
+        // 对照：同一份脚本若按旧逻辑 `start_first()` 起播，第一屏不是这条续播页。
+        let mut wrong = AdvDriver::new(script);
+        wrong.start_first().expect("start_first");
+        let wrong_page = advance_to_page(&mut wrong);
+        assert_ne!(wrong_page, "明白！", "从第一个场景重播会得到另一屏（否则本测试钉不住落点）");
+        let _ = first_scene;
+    }
+
+    /// 原版 `sub_42B730` 的小档分支（`sub_41C250`）：没有 var2 → w101 → id.tbl →
+    /// `SCE_OFFSET[CODE]` 指向的 `IDSxxxx:{` 场景块（不是文件头）。
+    ///
+    /// 真实样本 `save1/ga05.sav`：w101=241 → IDS0241 ∈ `0260.scn`（该场景头在 @2803），
+    /// 而 `0260.scn` 的第一个场景并不是 IDS0241。读档后第一屏应是 IDS0241 的开头。
+    #[test]
+    fn real_small_save_starts_at_code_scene_not_first_scene() {
+        if !has_game_data() {
+            return;
+        }
+        let Some(root) = save_root() else { return };
+        let path = root.join("save1").join("ga05.sav");
+        if !path.is_file() {
+            println!("跳过：{} 不存在", path.display());
+            return;
+        }
+        let progress = decode_progress(&path);
+        assert!(progress.record.var2.is_empty(), "save1/ga05 是不带 var2 的 881B 小档");
+        let plan = crate::modes::title::saveload::resume_plan(&progress).expect("应能定位");
+        assert_eq!(plan.script, "0260.scn");
+        assert_eq!(
+            plan.origin,
+            crate::modes::title::saveload::ResumeOrigin::SceneBlock {
+                scene_id: "IDS0241".to_owned(),
+                scene_no: 241
+            },
+            "小档起点 = w101 → id.tbl 的 CODE 场景块（= SCE_OFFSET[IDS0241] = 2803）"
+        );
+        assert!(plan.fallback.is_none(), "小档精确命中，不走章节首回退");
+
+        let script = crate::modes::adv::load_script_by_name(&plan.script).expect("0260.scn");
+        let first_scene = script.scenes.first().expect("至少一个场景").id.clone();
+        assert_ne!(first_scene, "IDS0241", "IDS0241 不是文件里的第一个场景（否则钉不住「不是 start_first」）");
+        // SCE_OFFSET 指向的场景头行
+        let scene = script
+            .scenes
+            .iter()
+            .find(|s| s.id == "IDS0241")
+            .expect("0260.scn 里应有 IDS0241 场景");
+        let header_offset = script
+            .line_starts
+            .get(scene.line.saturating_sub(1))
+            .copied()
+            .expect("场景头行偏移");
+
+        let mut d = AdvDriver::new(script.clone());
+        d.start("IDS0241").expect("从 CODE 场景起播");
+        assert_eq!(d.current_scene().as_deref(), Some("main#IDS0241"));
+        assert_eq!(d.pc(), 0, "VM 从该场景的第一条指令开始");
+        assert_eq!(d.current_line(), Some(scene.line + 1), "第一条指令在场景头下一行");
+        assert!(header_offset > 0, "IDS0241 的场景头不在文件头（SCE_OFFSET=2803）");
+        let page = advance_to_page(&mut d);
+        assert_eq!(
+            page,
+            "那好吧。\n塔克特，我现在说明一下现状与作战目标。\n你好好听着。",
+            "IDS0241 的开场第一屏"
+        );
+        assert_eq!(d.state().speaker, Some(7));
+
+        // 对照：旧逻辑 start_first()（文件第一个场景）给出的是完全不同的内容。
+        let mut wrong = AdvDriver::new(script);
+        wrong.start_first().expect("start_first");
+        assert_ne!(advance_to_page(&mut wrong), page, "从文件头起播会得到另一屏");
     }
 }

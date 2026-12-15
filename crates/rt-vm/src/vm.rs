@@ -378,6 +378,47 @@ impl Vm {
         self.start(&first.qualified())
     }
 
+    /// 从某个场景的**某一行**开始执行（读档恢复，见 `docs/114`）。
+    ///
+    /// `line` 是源码行号（1 起，来自 `scn_parser::Script::line_at_byte` 或
+    /// `SCE_OFFSET` 指向的场景头）。`pc` 取该场景摊平指令中起始行号
+    /// `<= line` 的**最后一条**；没有这样的指令（`line` 落在第一条语句之前，
+    /// 例如场景头 `IDSxxxx:{` 那一行）时 `pc = 0`，等价于 [`Vm::start`]。
+    ///
+    /// 其余状态处理与 [`Vm::start`] 完全相同（清调用栈 / 清说话人 / 保留变量）。
+    /// 依赖 `scn_parser` 放进 `Addr.line` 的真实行号；手工构造、没有行号的
+    /// 程序只会匹配到 `line != 0` 的指令，调用方应保证脚本来自解析器。
+    pub fn start_at_line(&mut self, scene_id: &str, line: usize) -> Result<()> {
+        let key = self
+            .resolve_scene(scene_id)
+            .ok_or_else(|| VmError::SceneNotFound {
+                id: scene_id.to_string(),
+                available: self.nearby_scene_ids(scene_id),
+            })?;
+        let pc = self
+            .scenes
+            .get(&key)
+            .map(|e| {
+                e.program
+                    .code
+                    .iter()
+                    .rposition(|a| a.line != 0 && a.line <= line)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        self.start(&key.qualified())?;
+        self.pc = pc;
+        Ok(())
+    }
+
+    /// 当前 `pc` 指向的指令的源码行号（1 起；未知/未启动时为 `None`）。
+    pub fn current_line(&self) -> Option<usize> {
+        let key = self.current.as_ref()?;
+        let entry = self.scenes.get(key)?;
+        let addr = entry.program.code.get(self.pc)?;
+        (addr.line != 0).then_some(addr.line)
+    }
+
     /// 装载完**另一份脚本**之后接着跑：同 [`Vm::start`]，但**不清调用栈**。
     ///
     /// # 为什么需要单开一个方法（而不是直接改 `start`）
@@ -2236,5 +2277,66 @@ mod inline_cmd_tests {
             }
         );
         assert_eq!(vm.step().unwrap(), Action::Finished);
+    }
+}
+
+#[cfg(test)]
+mod resume_at_line_tests {
+    use super::*;
+
+    fn script() -> scn_parser::Script {
+        scn_parser::parse(
+            "IDS1:{\r\nw1 = 1\r\n:L1\r\n@1(\r\nfirst\r\n@@)\r\nw2 = 2\r\n@1(\r\nsecond\r\n@@)\r\n}/\r\nIDS2:{\r\n@1(\r\nother\r\n@@)\r\n}/\r\n",
+        )
+        .expect("parse")
+    }
+
+    #[test]
+    fn start_at_line_maps_source_line_to_last_flattened_instruction_at_or_before() {
+        let s = script();
+        // IDS1 的摊平指令：0 w1(2) 1 L1(3) 2 @1(first,4) 3 w2(7) 4 @1(second,8)
+        let mut vm = Vm::new(s.clone());
+        vm.start_at_line("IDS1", 1).unwrap();
+        assert_eq!(vm.pc(), 0, "在首条语句之前的行（场景头）→ pc=0");
+        vm.start_at_line("IDS1", 7).unwrap();
+        assert_eq!(vm.pc(), 3, "第 7 行 w2 = 2 的指令下标");
+        assert_eq!(vm.current_line(), Some(7));
+        let a = vm.step().unwrap();
+        assert!(matches!(a, Action::Dialogue { .. }), "从第 7 行起播应直接到第二页：{a:?}");
+        assert_eq!(vm.var("w2"), 2, "第 7 行的赋值已执行");
+        assert_eq!(vm.var("w1"), 0, "第 2 行的赋值被跳过（证明不是从头起播）");
+        assert_eq!(vm.current_scene(), Some("IDS1"));
+    }
+
+    #[test]
+    fn start_at_line_inside_a_dialogue_block_resumes_at_that_page() {
+        let s = script();
+        let mut vm = Vm::new(s);
+        // 第 5 行是正文行 "first"，它没有独立指令；应回到第 4 行的 @1( 指令
+        vm.start_at_line("IDS1", 5).unwrap();
+        assert_eq!(vm.pc(), 2);
+        assert_eq!(vm.current_line(), Some(4));
+        match vm.step().unwrap() {
+            Action::Dialogue { lines, .. } => assert_eq!(lines, vec!["first".to_string()]),
+            a => panic!("expected first dialogue, got {a:?}"),
+        }
+    }
+
+    #[test]
+    fn start_at_line_can_pick_the_second_scene_of_a_multi_scene_file() {
+        let mut vm = Vm::new(script());
+        vm.start_at_line("IDS2", 13).unwrap();
+        assert_eq!(vm.current_scene(), Some("IDS2"));
+        assert_eq!(vm.pc(), 0);
+        match vm.step().unwrap() {
+            Action::Dialogue { lines, .. } => assert_eq!(lines, vec!["other".to_string()]),
+            a => panic!("expected IDS2 dialogue, got {a:?}"),
+        }
+    }
+
+    #[test]
+    fn start_at_line_unknown_scene_is_an_error() {
+        let mut vm = Vm::new(script());
+        assert!(vm.start_at_line("NOPE", 1).is_err());
     }
 }

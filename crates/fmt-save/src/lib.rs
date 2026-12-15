@@ -67,6 +67,7 @@
 
 pub mod gap0;
 pub mod gas1;
+pub mod resume;
 pub mod z0;
 
 #[cfg(test)]
@@ -82,6 +83,11 @@ pub use gap0::{
 pub use gas1::{
     Gas1, Gas1Error, GasSettings, DEFAULT_VOLUME_A, DEFAULT_VOLUME_B, DEFAULT_VOLUME_C, GAS1_MAGIC,
     TEX_DEPTH_32,
+};
+pub use resume::{
+    build_resume_header, ResumeFrame, ResumeState, RESUME_COUNT_OFFSET, RESUME_FILENAME_LEN,
+    RESUME_FILENAME_OFFSET, RESUME_FRAME_LEN, RESUME_HEADER_LEN, RESUME_PC_OFFSET,
+    VAR1_SNAPSHOT_LEN,
 };
 pub use z0::{Z0Error, Z0Header, Z0_HEADER_LEN, Z0_MAGIC};
 

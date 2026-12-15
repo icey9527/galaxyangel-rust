@@ -125,6 +125,14 @@ impl Program {
     pub fn compile(scene: &Scene) -> Self {
         let mut p = Program::default();
         p.emit_body(&scene.body);
+        // 读档恢复（docs/114）：`Scene::stmt_lines` 给出每条摊平指令对应的
+        // 源码起始行号（1 起），顺序与 `code` 一一对应。长度匹配时覆盖
+        // `Addr.line`（原来除 Dialogue/Choice 外全是 0，只能当日志用）。
+        if scene.stmt_lines.len() == p.code.len() {
+            for (addr, line) in p.code.iter_mut().zip(scene.stmt_lines.iter()) {
+                addr.line = *line;
+            }
+        }
         p
     }
 

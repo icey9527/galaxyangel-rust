@@ -130,7 +130,11 @@ mod tests {
         // 确保验收要求的签名都在
         let _: fn(&str) -> Result<Script, ParseError> = parse;
         let _: fn(&[u8]) -> Result<Script, ParseError> = parse_bytes;
-        let script = Script { scenes: vec![] };
+        let script = Script {
+            scenes: vec![],
+            line_starts: vec![],
+            byte_len: 0,
+        };
         let _: Vec<Scene> = script.scenes;
         let _ = Stmt::Label("L1".into());
         let _ = Stmt::Goto {

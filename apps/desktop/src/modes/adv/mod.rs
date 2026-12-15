@@ -428,6 +428,33 @@ fn pick_script(want: Option<&str>) -> Result<(u32, scn_parser::Script), String> 
     }
 }
 
+/// 读档续播落点（`docs/114`）：把 `saveload::ResumePlan` 落到解析后的脚本上。
+///
+/// 返回 `(scene_id, line)`：
+/// * `SceneBlock`（小档：`w101 → id.tbl` 的 `CODE` = `SCE_OFFSET[CODE]` 指向的场景头）
+///   ⇒ `(code, None)`，调用方 `Vm::start(code)` 从该场景第一条指令起播；
+/// * `SavedState`（大档：`var2` 头的字节 PC）⇒ `line = Script::line_at_byte(pc)`，
+///   场景 = 场景头行号 `<= line` 的最后一个（`(scene.id, Some(line))`），
+///   调用方 `Vm::start_at_line(scene, line)` 取行号 `<= line` 的最后一条指令；
+/// * `ChapterHead`（回退）或 PC 在脚本里定位不到 ⇒ `None`（调用方 `start_first()`）。
+///
+/// `--script` 覆盖脚本时由调用方先判断「是不是同一份脚本」，这里不做比较。
+pub(crate) fn resolve_resume_point(
+    plan: &crate::modes::title::saveload::ResumePlan,
+    parsed: &scn_parser::Script,
+) -> Option<(String, Option<usize>)> {
+    use crate::modes::title::saveload::ResumeOrigin;
+    match &plan.origin {
+        ResumeOrigin::SavedState { pc } => {
+            let line = parsed.line_at_byte(*pc as usize)?;
+            let scene = parsed.scenes.iter().rev().find(|s| s.line <= line)?;
+            Some((scene.id.clone(), Some(line)))
+        }
+        ResumeOrigin::SceneBlock { scene_id, .. } => Some((scene_id.clone(), None)),
+        ResumeOrigin::ChapterHead => None,
+    }
+}
+
 /// `--adv` 模式：真 UI + 真脚本 + 真台词。
 pub(crate) fn windowed_adv(script: Option<&str>, mode: GameMode) -> ExitCode {
     println!("=== GA 桌面壳 · ADV 实景（M3 整合）===");
@@ -5135,6 +5162,10 @@ impl AdvScene {
             // 用「刚才开着、现在关了」这个事实驱动叠层，避免再把 `match id` 写一遍。
             if was_open && !self.rewind.is_dialog_open() {
                 self.rewind_dialog.close();
+                // 弹窗开着时的 `PointerMove` 归弹窗（只更新它的按钮悬停焦点），
+                // 不会写 `hover_page`。关框后按指针**此刻**的位置重算一次，
+                // 否则高亮还留在弹窗打开前的旧段 / `selected_row` 那一行上。
+                self.resync_backlog_hover_to_pointer();
             }
             println!("  [Backlog] 回跳取消 —— 什么都不改变，留在 Backlog");
             return;
@@ -5145,7 +5176,35 @@ impl AdvScene {
         } else {
             println!("  [Backlog] 回跳失败 —— 留在 Backlog（画面未改动）");
             self.rewind.cancel();
+            self.resync_backlog_hover_to_pointer();
         }
+    }
+
+    /// 弹窗关掉、仍留在 Backlog 时：把「待点击态」重新对到指针**此刻**所在的段。
+    ///
+    /// # 为什么关框后必须重算（维护者 2026-12-15 截图）
+    ///
+    /// 弹窗开着时 [`Self::handle_backlog_rewind`] 把 `PointerMove` 全交给
+    /// `rewind_dialog.on_pointer_move`（只动弹窗按钮的悬停焦点），`hover_page`
+    /// **冻结**在开框那一刻的值（鼠标点开框时是所点那段；键盘回车开框、
+    /// 或滚轮清过悬停之后是 `None`）。若指针在弹窗开着期间移到了别段的红底上，
+    /// 关框（取消）后 `hover_page` 仍是旧值/`None`：
+    ///
+    /// * 旧值是所点那段 ⇒ 红底还亮在上面那段整段；
+    /// * 旧值是 `None` ⇒ 高亮回退到 `selected_row` 的**单行**（截图里行 4 那条）；
+    ///
+    /// 两种都是「鼠标已经在下面那段红底里，亮的却还是上面」。关框后用最新的
+    /// `mouse_pos` 重算一遍即可。`PointerLeave` 会把 `mouse_pos` 清掉 ⇒ 指针
+    /// 不在窗内时不会误亮。滚轮清悬停的语义（R2）不受影响：这里只在弹窗关闭
+    /// 这一条路径上调用，不挂在滚轮/键盘上。
+    fn resync_backlog_hover_to_pointer(&mut self) {
+        if !self.in_backlog {
+            return;
+        }
+        let Some((x, y)) = self.mouse_pos else {
+            return;
+        };
+        self.note_backlog_hover(self.backlog_hover_page(x, y));
     }
 
     /// 真的执行一次回跳（★ enhancement）。
@@ -8355,30 +8414,19 @@ impl AdvSession {
         // `false` = 无外壳，维持干净退出）。见 [`Exit4Policy`]。
         returns_to_title: bool,
     ) -> Result<Self, String> {
-        // 落点推导见 `saveload::script_for_save` 的模块文档：用
-        // `unknown_18[2]`（脚本变量 `w101` = 剧本号）→ `id.tbl` → `.scn`；
-        // 查不到就退到 `unknown_18[0]`（章节号）的章节首脚本。
+        // 读档落点（docs/114，原版 sub_42B730 的两条路）：
+        //   ① 大档带 var2 → sub_41C920：var2 头的**文件名 + 字节 PC** 直接续播
+        //      （save/ga01：w101=102→0120.scn，但 var2 是 0130.scn@2473）；
+        //   ② 小档 var2 为空 → sub_41C250：w101 → id.tbl → FILENAME / CODE，
+        //      从 CODE 场景块起播（= SCE_OFFSET[CODE] 指向的 `IDSxxxx:{`），
+        //      不是文件的第一个场景（save1/ga05：0260.scn 的 IDS0241 在 @2803）。
         //
-        // ⚠ **不用 `unknown_18[1]` 定位**：它是 `SaveLoad.tbl:[SAVELOAD]` 的
-        // 标题键（`w102`），只用于槽位界面的章节副标题显示。曾经按
-        // 「`[1]` = 章节×10+小节」推过脚本名，那个前提是错的（SAVELOAD 的
-        // 章节基址里没有 90，第 9 章是 100、第 10 章是 110；且 `[1]` 不唯一）。
-        //
-        // ⚠ 回退 / 失败**必须打印**。旧实现只用 `[0]` 拼 `{ch:02}00.scn`，
-        // 永远落在章节开头 —— 玩家存档「在第 1 次战斗之前」，读回来
-        // 却从第 1 章开头重播。静默回退正是那个 bug 看起来「能用」的原因。
-        //
-        // 失败时**不能**退回 `None`：`None` 会让下面 `pick_script(None)`
-        // 去开**新游戏的第一个脚本**，等于又一次「从第 1 章重新开始」——
-        // 同一个 bug 换了个触发条件。所以这里把失败原因拼进错误信息。
-        let save_script = match loaded_save.as_ref() {
+        // ⚠ `unknown_18[1]`（w102）仍不参与落点：它只是 SaveLoad.tbl 的标题键。
+        // ⚠ 回退 / 失败**必须打印**；定位不了必须 `Err`，不许静默落回新游戏脚本。
+        let save_plan = match loaded_save.as_ref() {
             None => None,
-            Some(s) => match crate::modes::title::saveload::script_of_save(&s.progress) {
-                Ok((name, None)) => Some(name),
-                Ok((name, Some(reason))) => {
-                    println!("  [读档落点] ⚠ 回退：{}", reason.describe());
-                    Some(name)
-                }
+            Some(s) => match crate::modes::title::saveload::resume_plan(&s.progress) {
+                Ok(plan) => Some(plan),
                 Err(reason) => {
                     println!("  [读档落点] ✗ 无法定位脚本：{}", reason.describe());
                     return Err(format!(
@@ -8389,8 +8437,49 @@ impl AdvSession {
                 }
             },
         };
+        if let Some(plan) = &save_plan {
+            println!("  [读档续播] {}", plan.origin.describe(&plan.script));
+            if let Some(reason) = &plan.fallback {
+                println!("  [读档落点] ⚠ 回退：{}", reason.describe());
+            }
+        }
+        let save_script = save_plan.as_ref().map(|p| p.script.clone());
         let want_script = script.or(save_script.as_deref());
         let (hash, parsed) = pick_script(want_script)?;
+
+        // 起点：仅当实际打开的脚本就是计划里那份时才用它的续播点
+        // （`--script` 覆盖脚本时，var2.pc 属于另一份脚本，不能用）。
+        let mut resume: Option<(Option<String>, Option<usize>)> = None;
+        if let Some(plan) = &save_plan {
+            let same_script = want_script.is_some_and(|w| {
+                w.eq_ignore_ascii_case(&plan.script)
+                    || format!("{w}.scn").eq_ignore_ascii_case(&plan.script)
+                    || w.rsplit('/')
+                        .next()
+                        .is_some_and(|b| b.eq_ignore_ascii_case(&plan.script))
+            });
+            if same_script {
+                match resolve_resume_point(plan, &parsed) {
+                    Some((scene, line)) => resume = Some((Some(scene), line)),
+                    None => {
+                        if let crate::modes::title::saveload::ResumeOrigin::SavedState { pc } =
+                            &plan.origin
+                        {
+                            println!(
+                                "  [读档续播] ⚠ var2 pc={pc} 在 {} 里换算不到有效行/场景 → 从头起播",
+                                plan.script
+                            );
+                        }
+                    }
+                }
+            } else {
+                println!(
+                    "  [读档续播] ⚠ 调用方覆盖了脚本（{} ≠ {}），忽略存档里的续播点",
+                    want_script.unwrap_or(""),
+                    plan.script
+                );
+            }
+        }
         let mut driver = adv_driver::AdvDriver::new(parsed);
         if let Some(ref loaded) = loaded_save {
             let restored = driver.apply_save_flags(&loaded.progress.record);
@@ -8407,7 +8496,15 @@ impl AdvSession {
             Ok(()) => println!("  音频：已开启（BGM / 音效 / 语音）"),
             Err(e) => println!("  音频：未开启（{e}）→ 静音运行，剧情照常"),
         }
-        driver.start_first().map_err(|e| e.to_string())?;
+        let start_result = match &resume {
+            Some((Some(scene), Some(line))) => driver.start_at_line(scene, *line),
+            Some((Some(scene), None)) => driver.start(scene),
+            _ => driver.start_first(),
+        };
+        if let Err(e) = start_result {
+            println!("  [读档续播] ⚠ 起点无法定位（{e}）→ 退回脚本第一个场景");
+            driver.start_first().map_err(|e| e.to_string())?;
+        }
         println!("脚本 hash: {hash:08X}，场景数 {}", driver.scene_ids().len());
 
         let initial_adv = driver.advance().map_err(|e| e.to_string())?;
@@ -12884,7 +12981,347 @@ mod tests {
         );
     }
 
+    /// 最小 `PageSnapshot`（只给「弹框能不能弹出来」用：`open_rewind_dialog`
+    /// 只检查「这一行所属的页还有没有快照」）。
+    fn fake_page_snapshot(
+        page_ordinal: u32,
+        row_ordinal: u64,
+    ) -> adv_driver::PageSnapshot {
+        adv_driver::PageSnapshot {
+            scene_id: Some("IDS0001:test".to_owned()),
+            page_ordinal,
+            rng_seed: 0,
+            vars: Vec::new(),
+            state: adv_driver::AdvState::default(),
+            font_large: false,
+            font_color: None,
+            awaiting_choice: false,
+            row_ordinal,
+            bgm: None,
+            gcut: 1,
+        }
+    }
+
+    /// 2026-12-15 维护者截图那一屏（真字体、5 页 18 槽 ⇒ 打开后可见 0..16）：
+    ///
+    /// ```text
+    ///  0 梅尔优 /  1 是呢，一点不错。 /  2 空
+    ///  3 兰花   /  4 然后喜欢的食物是……甜食一类的， /  5 所以说没错吧。 /  6 空
+    ///  7 梅尔优 /  8 嗯……具体来说，有可丽饼啊， /  9 冰淇淋啊…… / 10 空
+    /// 11 兰花   / 12 再让你这么说下去就没完没了了， / 13 总之就是甜食没错吧？ / 14 空
+    /// 15 塔克特 / 16 兰花，感觉你很了解梅尔优啊。 / （17 空，在 17 行窗口外）
+    /// ```
+    ///
+    /// 与真脚本 `0x36B2FF23`（`_tmp/fix-backlog-hover-jump/probe_real*.log` 的探针）
+    /// 逐行对过：槽号 = 页 0（梅尔优 1 行）0..=2、页 1（兰花 2 行）3..=6、
+    /// 页 2（梅尔优 2 行）7..=10、页 3（兰花 2 行）11..=14、页 4（塔克特 1 行）15..=17。
+    /// 真字体下名字「塔克特」宽只到 x≈152，正文行宽到 x≈372，红底恒 88..560。
+    ///
+    /// 每页带一张最小快照（只为 `open_rewind_dialog` 能过闸；回跳本身不是本条主角）。
+    /// 打开走 `rewind_tests::open_backlog` 同口径：`in_backlog=true` + `backlog.open()`
+    /// + 只记键盘起点、`hover_page=None`、`selected=None`。
+    fn screenshot_backlog_scene() -> Option<AdvScene> {
+        let font = backlog_test_font()?;
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
+        scene.font = Some(font);
+        scene.backlog = backlog::Backlog::new();
+        let pages: [(&str, &[&str]); 5] = [
+            ("梅尔优", &["是呢，一点不错。"]),
+            ("兰花", &["然后喜欢的食物是……甜食一类的，", "所以说没错吧。"]),
+            ("梅尔优", &["嗯……具体来说，有可丽饼啊，", "冰淇淋啊……"]),
+            (
+                "兰花",
+                &["再让你这么说下去就没完没了了，", "总之就是甜食没错吧？"],
+            ),
+            ("塔克特", &["兰花，感觉你很了解梅尔优啊。"]),
+        ];
+        for (i, (name, lines)) in pages.iter().enumerate() {
+            let ordinal = scene.backlog.next_row_ordinal();
+            let lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+            scene.backlog.push_page_snapshotted(
+                Some(name),
+                &lines,
+                fake_page_snapshot(i as u32, ordinal),
+            );
+        }
+        assert_eq!(scene.backlog.len(), 18, "前提：5 页共 18 槽");
+        scene.in_backlog = true;
+        assert!(scene.backlog.open(), "18 槽非空历史必须能打开");
+        let blank = rewind::blank_rows(&scene.backlog.visible_lines());
+        scene.rewind.arm_at_newest(&blank);
+        scene.hover_page = None;
+        scene.sync_backlog_page();
+
+        let lines = scene.backlog.visible_lines();
+        assert_eq!(lines.len(), 17, "前提：可见窗口 17 行");
+        assert_eq!(lines[0], "\\c(0)梅尔优");
+        assert_eq!(lines[3], "\\c(0)兰花");
+        assert_eq!(lines[4], "\\c(0)然后喜欢的食物是……甜食一类的，");
+        assert_eq!(lines[15], "\\c(0)塔克特");
+        assert_eq!(lines[16], "\\c(0)兰花，感觉你很了解梅尔优啊。");
+        let spans = scene.backlog_spans();
+        let (n1, n2) = spans[15];
+        assert!(
+            n2 < 200.0 && 266.0 >= n2,
+            "前提：名字行宽只到 {n2}，x=266 在字外（spans[15]=({n1},{n2})）"
+        );
+        assert_eq!(
+            scene.backlog_segments(),
+            vec![(0, 0, 1), (1, 3, 5), (2, 7, 9), (3, 11, 13), (4, 15, 16)],
+            "前提：5 段分界 = 截图的行分组"
+        );
+        Some(scene)
+    }
+
+    /// 维护者截图里的坐标：指针 (266,409) 在塔克特名字右侧、红底内。
+    ///
+    /// 本条走「单击行 4 → 取消 → **取消之后**再 PointerMove 到 (266,409)」。
+    /// ⚠ 这一条在修前就绿：取消后的 PointerMove 会正常写 `hover_page` ——
+    /// **它复现不出截图**。留下它是钉住「取消后指针移到最底页红底 ⇒
+    /// 悬停命中段 4、整页 15..17 一起亮、红底 396..444 高 48」这条原有正确行为。
+    /// 能产出截图那个「行 4 单行 + hover_page=None」状态的是
+    /// [`pointer_moved_while_rewind_dialog_is_open_is_rehovered_after_cancel`]。
+    #[test]
+    fn literal_pointer_move_after_cancel_hovers_the_bottom_page_name_right_side() {
+        let Some(mut scene) = screenshot_backlog_scene() else {
+            println!("跳过：本机没有可用的黑体（字范围几何算不出来）");
+            return;
+        };
+        let spans = scene.backlog_spans();
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        let segs = scene.backlog_segments();
+        assert_eq!(
+            segs.last().copied(),
+            Some((4, 15, 16)),
+            "前提：最底页 = 段 4，槽项 15..16；实际 {segs:?}"
+        );
+        let cursor = (266.0f32, 409.0f32);
+        assert_eq!(
+            scene.backlog_hover_page(cursor.0, cursor.1),
+            Some(4),
+            "核心：指针在塔克特名字右侧、红底内，必须命中最底页段 4；\
+             spans={spans:?} segs={segs:?} "
+        );
+
+        // ── 先单击行 4 的正文（不先 PointerMove，模拟键盘/静默定位后的单击）──
+        let (cx, _) = point_on_item(&scene, 4);
+        let (x1, x2) = spans[4];
+        let click_x = x1 + (x2 - x1) / 2.0;
+        assert!(cx > x1 && cx < x2);
+        let click_y = dl.line_y(4) as f32 + 2.0;
+        scene.handle(InputEvent::Click {
+            x: click_x,
+            y: click_y,
+        });
+        assert!(scene.rewind.is_dialog_open(), "前提：点行 4 必须弹出确认框");
+        assert_eq!(scene.rewind.selected_row(), Some(4));
+        // 取消（否）
+        scene.handle(InputEvent::Cancel);
+        assert!(!scene.rewind.is_dialog_open(), "取消后弹窗关闭");
+        assert!(scene.in_backlog, "取消后仍留在 Backlog");
+        assert_eq!(
+            scene.rewind.selected_row(),
+            Some(4),
+            "取消保留选中行（既有语义）"
+        );
+        assert_eq!(
+            scene.backlog_highlight_rows(),
+            Some(4..5),
+            "取消后、没有悬停时：高亮是 selected_row 的单行（正是截图里行 4 那条）"
+        );
+        assert_eq!(scene.backlog_bar_rects().len(), 1);
+        assert_eq!(
+            (scene.backlog_bar_rects()[0].y, scene.backlog_bar_rects()[0].h),
+            (dl.line_y(4) as i32, 24),
+            "单行高亮 = 行 4 一行高（24）"
+        );
+
+        // ── 指针移到最底页名字右侧：hover 必须接管，整页 2 个有字行一起亮 ──
+        scene.handle(InputEvent::PointerMove {
+            x: cursor.0,
+            y: cursor.1,
+        });
+        assert_eq!(
+            scene.hover_page,
+            Some(4),
+            "【截图场景】单击行 4→取消→指针移到行 15 名字右侧（红底内）：\
+             hover_page 必须变成塔克特页段 4，而不是 None！spans={spans:?} segs={segs:?}"
+        );
+        assert_eq!(
+            scene.backlog_highlight_rows(),
+            Some(15..17),
+            "高亮必须从行 4 的单行切到最底页 15..17（名字行 + 正文行），而不是继续留在行 4"
+        );
+        let bars = scene.backlog_bar_rects();
+        assert_eq!(bars.len(), 1, "整段一条红底");
+        assert_eq!(
+            (bars[0].x, bars[0].y, bars[0].w, bars[0].h),
+            (88, dl.line_y(15) as i32, 472, 48),
+            "红底 = 从塔克特名字行顶起、高 2 个有字行（48），宽 472"
+        );
+        assert!(
+            scene.backlog_hit(cursor.0, cursor.1).is_none(),
+            "前提：同一点点击命中仍只认字 ⇒ 仍是 None（点击不跟着放宽）"
+        );
+    }
+
+    /// ★ 复现 2026-12-15 维护者截图的状态（`hover_page` 落后于指针）：
+    ///
+    /// 键盘把 `selected_row` 走到行 4 ⇒ `hover_page` 仍是 `None` ⇒ 高亮只有行 4 单行；
+    /// 回车开框；**弹窗开着时** `PointerMove` 到 (266,409) —— 这一步只更新
+    /// `mouse_pos` 与弹窗按钮悬停，`hover_page` 冻结在 `None`；Esc 取消。
+    /// 关框那一刻画面上正是：指针在塔克特名字右侧红底内，红底却只在行 4（24 高）。
+    /// 修前此后若没有新的 `PointerMove` 就一直这样；修后关框时按 `mouse_pos` 重算 ⇒
+    /// `hover_page=Some(4)` ⇒ 高亮 15..17（整页两行），红底 y=396..444、h=48。
+    ///
+    /// 变异：删掉 `finish_rewind_dialog` 取消分支里的
+    /// `resync_backlog_hover_to_pointer()` ⇒ 取消后 `hover_page` 仍 `None`、高亮仍
+    /// 4..5，本条在「关框后必须重算」处变红。
+    #[test]
+    fn pointer_moved_while_rewind_dialog_is_open_is_rehovered_after_cancel() {
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        // ── 路径 A：键盘选中行 4 → 回车开框 → 弹窗开着时指针移到底页 → Esc ──
+        let Some(mut scene) = screenshot_backlog_scene() else {
+            println!("跳过：本机没有可用的黑体（字范围几何算不出来）");
+            return;
+        };
+        assert_eq!(scene.hover_page, None, "刚打开：没动过鼠标 ⇒ 无悬停");
+        assert_eq!(
+            scene.backlog_highlight_rows(),
+            None,
+            "刚打开：无高亮（光标不存在）"
+        );
+        let mut ups = 0;
+        while scene.rewind.selected_row() != Some(4) && ups < 40 {
+            scene.handle(InputEvent::Up);
+            ups += 1;
+        }
+        assert_eq!(scene.rewind.selected_row(), Some(4), "键盘光标应走到行 4");
+        assert_eq!(scene.hover_page, None, "方向键不许制造悬停态");
+        assert_eq!(
+            scene.backlog_highlight_rows(),
+            Some(4..5),
+            "截图里那条单行红底 = selected_row 的回退高亮"
+        );
+        let bars = scene.backlog_bar_rects();
+        assert_eq!(
+            (bars.len(), bars[0].x, bars[0].y, bars[0].w, bars[0].h),
+            (1, 88, dl.line_y(4) as i32, 472, 24),
+            "截图里的红底：行 4 一行高（24），宽 472"
+        );
+        scene.handle(InputEvent::Confirm);
+        assert!(
+            scene.rewind.is_dialog_open(),
+            "前提：对选中行 4 回车要能弹出确认框"
+        );
+        assert_eq!(scene.rewind.selected_row(), Some(4));
+        // 弹窗开着，指针移到塔克特名字右侧（红底内、字外）
+        scene.handle(InputEvent::PointerMove { x: 266.0, y: 409.0 });
+        assert!(scene.rewind.is_dialog_open(), "弹窗仍开着");
+        assert_eq!(
+            scene.mouse_pos,
+            Some((266.0, 409.0)),
+            "指针位置跟手（弹窗开着也记）"
+        );
+        assert_eq!(
+            scene.hover_page, None,
+            "弹窗开着时 PointerMove 归弹窗，不写 backlog 悬停"
+        );
+        assert_eq!(
+            scene.backlog_highlight_rows(),
+            Some(4..5),
+            "此刻画面 = 截图：行 4 单行亮着"
+        );
+        // Esc 取消（否）
+        scene.handle(InputEvent::Cancel);
+        assert!(!scene.rewind.is_dialog_open(), "取消后弹窗关闭");
+        assert!(scene.in_backlog, "取消后仍留在 Backlog");
+        assert_eq!(
+            scene.rewind.selected_row(),
+            Some(4),
+            "取消保留键盘选中行（既有语义）"
+        );
+        assert_eq!(
+            scene.hover_page,
+            Some(4),
+            "【截图根因】关框后必须按 mouse_pos=(266,409) 重算悬停 ⇒ 塔克特页段 4；\
+             修前这里还是 None ⇒ 高亮回退到 selected_row=行 4 单行，鼠标在下面红底里却亮在上面"
+        );
+        assert_eq!(
+            scene.backlog_highlight_rows(),
+            Some(15..17),
+            "重算后：最底页整页（名字行 15 + 正文行 16）一起亮"
+        );
+        let bars = scene.backlog_bar_rects();
+        assert_eq!(bars.len(), 1, "整段一条红底");
+        assert_eq!(
+            (bars[0].x, bars[0].y, bars[0].w, bars[0].h),
+            (88, dl.line_y(15) as i32, 472, 48),
+            "红底 = 从塔克特名字行顶起、高 2 个有字行（48）"
+        );
+        assert!(
+            scene.backlog_hit(266.0, 409.0).is_none(),
+            "点击命中仍只认字（不跟着放宽）"
+        );
+
+        // ── 路径 B：鼠标点行 4 开框 → 弹窗开着时指针移到底页 → 取消 ──
+        // 修前这里 hover_page 还冻结在所点那段（页 1）⇒ 关框后红底亮在上面那段整页
+        // （3 行、y=108..180），指针却在最底页红底（y=396..444）里。
+        let Some(mut scene) = screenshot_backlog_scene() else {
+            return;
+        };
+        let spans = scene.backlog_spans();
+        let click_x = (spans[4].0 + spans[4].1) / 2.0;
+        let click_y = dl.line_y(4) as f32 + 2.0;
+        scene.handle(InputEvent::PointerMove {
+            x: click_x,
+            y: click_y,
+        });
+        assert_eq!(scene.hover_page, Some(1), "悬停行 4 的正文 ⇒ 兰花页段 1");
+        scene.handle(InputEvent::Click {
+            x: click_x,
+            y: click_y,
+        });
+        assert!(scene.rewind.is_dialog_open(), "点行 4 弹框");
+        assert_eq!(scene.hover_page, Some(1), "开框时 hover_page 仍是所点那段");
+        scene.handle(InputEvent::PointerMove { x: 266.0, y: 409.0 });
+        assert_eq!(
+            scene.hover_page, Some(1),
+            "弹窗开着：指针移到底页也不会改 hover_page（修前冻结）"
+        );
+        assert_eq!(
+            scene.backlog_highlight_rows(),
+            Some(3..6),
+            "弹窗下面还亮着旧的整页 1"
+        );
+        scene.handle(InputEvent::Cancel);
+        assert!(!scene.rewind.is_dialog_open());
+        assert_eq!(
+            scene.hover_page, Some(4),
+            "关框后必须按 mouse_pos 重算 ⇒ 指针此刻在塔克特页段 4，而不是旧段 1"
+        );
+        assert_eq!(
+            scene.backlog_highlight_rows(),
+            Some(15..17),
+            "红底跟着指针落到最底页"
+        );
+        let bars = scene.backlog_bar_rects();
+        assert_eq!(
+            (bars.len(), bars[0].y, bars[0].h),
+            (1, dl.line_y(15) as i32, 48),
+            "关框后红底 = 塔克特页 396..444，而不是旧段 108..180"
+        );
+        // 修后：不点、不再动鼠标，直接回车也确认的是指针所在的塔克特页（亮什么确认什么）。
+        scene.handle(InputEvent::Confirm);
+        assert!(
+            scene.rewind.is_dialog_open(),
+            "重算后的悬停段可以回车确认"
+        );
+        scene.handle(InputEvent::Cancel);
+    }
+
     /// ★ R4 的另一半：**字和字中间也是可以点的**（矩形连续，不按字形挖洞）。
+    ///
     ///
     /// 维护者：「用字来做判断……**字和字中间也是可以点的**」。
     ///
@@ -17737,5 +18174,90 @@ mod movie_scene_tests {
             .find("self.driver.advance()")
             .expect("advance() 必须调 driver.advance()");
         assert!(gate < first_call, "movie 闸门必须在 driver.advance() 之前");
+    }
+}
+
+/// 读档续播落点（`docs/114`）：`ResumePlan` → `(scene, line)` 的换算。
+#[cfg(test)]
+mod resume_point_tests {
+    use super::*;
+    use crate::modes::title::saveload::{ResumeOrigin, ResumePlan};
+
+    const SRC: &str = "IDS1:{\r\nw1 = 1\r\n@1(\r\nfirst\r\n@@)\r\nw2 = 2\r\n@1(\r\nsecond\r\n@@)\r\n}/\r\nIDS2:{\r\n@1(\r\nother\r\n@@)\r\n}/\r\n";
+
+    fn plan(origin: ResumeOrigin) -> ResumePlan {
+        ResumePlan {
+            script: "synthetic.scn".to_owned(),
+            origin,
+            fallback: None,
+        }
+    }
+
+    #[test]
+    fn saved_state_pc_maps_to_line_in_the_covering_scene() {
+        let s = scn_parser::parse(SRC).unwrap();
+        // 第 7 行 "w2 = 2" 的行首偏移
+        let off = s.line_starts[6] as u32;
+        let (scene, line) = resolve_resume_point(
+            &plan(ResumeOrigin::SavedState { pc: off }),
+            &s,
+        )
+        .expect("可定位");
+        assert_eq!((scene.as_str(), line), ("IDS1", Some(7)));
+    }
+
+    #[test]
+    fn saved_state_pc_inside_a_text_line_snaps_to_its_line() {
+        let s = scn_parser::parse(SRC).unwrap();
+        // 第 5 行 "first" 的正文中间（行首 + 2）
+        let off = (s.line_starts[4] + 2) as u32;
+        let (scene, line) = resolve_resume_point(
+            &plan(ResumeOrigin::SavedState { pc: off }),
+            &s,
+        )
+        .expect("可定位");
+        assert_eq!((scene.as_str(), line), ("IDS1", Some(5)), "落在正文行内 → 该行，不跳场景");
+    }
+
+    #[test]
+    fn saved_state_pc_in_second_scene_picks_that_scene() {
+        let s = scn_parser::parse(SRC).unwrap();
+        let off = s.line_starts[11] as u32; // 第 12 行 IDS2:{ 的下一行
+        let (scene, line) = resolve_resume_point(
+            &plan(ResumeOrigin::SavedState { pc: off }),
+            &s,
+        )
+        .expect("可定位");
+        assert_eq!(scene, "IDS2");
+        assert_eq!(line, Some(12));
+    }
+
+    #[test]
+    fn scene_block_origin_starts_at_the_named_scene() {
+        let s = scn_parser::parse(SRC).unwrap();
+        let got = resolve_resume_point(
+            &plan(ResumeOrigin::SceneBlock {
+                scene_id: "IDS2".to_owned(),
+                scene_no: 2,
+            }),
+            &s,
+        );
+        assert_eq!(got, Some(("IDS2".to_owned(), None)), "小档：从 CODE 场景头起播");
+    }
+
+    #[test]
+    fn chapter_head_fallback_has_no_resume_point() {
+        let s = scn_parser::parse(SRC).unwrap();
+        assert_eq!(resolve_resume_point(&plan(ResumeOrigin::ChapterHead), &s), None);
+    }
+
+    #[test]
+    fn out_of_range_pc_is_none_not_a_panic() {
+        let s = scn_parser::parse(SRC).unwrap();
+        assert_eq!(
+            resolve_resume_point(&plan(ResumeOrigin::SavedState { pc: 100_000 }), &s),
+            None,
+            "超出脚本末尾的 PC 交给调用方回退 start_first"
+        );
     }
 }

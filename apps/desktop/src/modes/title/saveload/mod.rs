@@ -60,6 +60,7 @@ mod script_for_save;
 mod script_for_save_fs;
 #[cfg(test)]
 mod script_for_save_real;
+mod resume_plan;
 mod slots;
 pub(crate) mod text_format;
 
@@ -76,9 +77,10 @@ pub(crate) use io::{
 pub(crate) use slots::{default_save_dir, slot_file_name, SlotTable, SLOT_COUNT};
 pub(crate) use text_format::render_slots;
 
-// 读档落点：`ProgressSave::unknown_18` → 该跳哪个 `.scn`（见 `script_for_save` 模块文档）。
-// 模块名与函数同名，这里重导出成短名 `script_of_save` 给 `adv/mod.rs` 用。
-pub(crate) use script_for_save::script_for_save as script_of_save;
+// 读档续播落点（docs/114）：var2 文件名+字节 PC 优先，其次 w101 → id.tbl 的 CODE 场景块。
+// （旧的 `script_of_save` 重导出已删：adv/mod.rs 改用 `resume_plan`；
+//  `script_for_save` 本身仍是小档回退链的实现，被 `resume_plan` 调用。）
+pub(crate) use resume_plan::{resume_plan, ResumeOrigin, ResumePlan};
 
 impl SlotTable {
     /// 查找第一个空槽索引（`sub_4152D0`：`0x004152D0`），全满返回 `None`（原版返回 `-1`）。

@@ -22,6 +22,18 @@
 pub struct Script {
     /// 场景块，按文件里的出现顺序。
     pub scenes: Vec<Scene>,
+    /// 行首字节偏移表：`line_starts[i]` 是第 `i+1` 行行首在（去 BOM 后的）原始
+    /// 解压字节流里的偏移。
+    ///
+    /// 读档恢复用：原版存档的 `var2` 头里存的是**解压流字节偏移**
+    /// （`this+1768`，见 `docs/114`），要把它换算成我方 AST 的行号。
+    /// 由 [`crate::parser::parse`] 填写；手工构造的 `Script` 可以是空表。
+    pub line_starts: Vec<usize>,
+    /// 脚本的总字节数（与 `line_starts` 同一口径：Latin-1 映射下 = char 数）。
+    ///
+    /// `line_at_byte` 用它把「超出末尾」的偏移判成 `None`（坏档的 PC 不应被
+    /// 悄悄夹到最后一行去续播）。
+    pub byte_len: usize,
 }
 
 /// 一个场景块：`IDS0740:{ ... }/`。
@@ -38,6 +50,31 @@ pub struct Scene {
 
     /// 该场景在原文件里的起始行号（1 起）。
     pub line: usize,
+
+    /// 每条**摊平后指令**对应的源码起始行号（1 起），顺序与
+    /// `rt_vm::Program::compile` 生成的 `code` 完全一致。
+    ///
+    /// 条件块（`[` 行）产出一条 `JumpIfFalse`（记 `[` 那一行），随后是 body
+    /// 里各语句的行号；对白块记 `@1(` 那一行、选项块记 `@(ss` 那一行。
+    /// 读档时用「行号 → 指令下标」恢复执行位置（`docs/114`）。
+    pub stmt_lines: Vec<usize>,
+}
+
+impl Script {
+    /// 字节偏移 → 所在行号（1 起）。
+    ///
+    /// 偏移落在某行内（含行首）时返回该行；偏移小于第一行行首、
+    /// 或 `offset >= byte_len`（超出脚本末尾）、或 `line_starts` 为空时返回 `None`。
+    pub fn line_at_byte(&self, offset: usize) -> Option<usize> {
+        if self.line_starts.is_empty() || offset >= self.byte_len {
+            return None;
+        }
+        match self.line_starts.binary_search(&offset) {
+            Ok(i) => Some(i + 1),
+            Err(i) if i == 0 => None,
+            Err(i) => Some(i),
+        }
+    }
 }
 
 /// 语句。
