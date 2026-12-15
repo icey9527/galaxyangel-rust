@@ -644,6 +644,9 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
         OverlayToTitle {
             sfx: Option<crate::audio::sys_sfx::SysSfx>,
         },
+        /// ★ `\Exit(4)`（director 8 / title，`docs/78` §1.2、`docs/107`）：
+        /// ADV 阶段要求回标题 —— 同一窗口内换回 `GamePhase::Title`，**不退出进程**。
+        AdvToTitle,
     }
 
     fn pump_phase(
@@ -746,6 +749,12 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                 }
                 if let Some(request) = session.take_scene_request() {
                     PhaseTransition::OpenAdvOverlay { request }
+                } else if session.take_title_request() {
+                    // ★ `\Exit(4)` → director 8 (title)：脚本要求回标题。
+                    // 由下面的 `AdvToTitle` 分支换回 `GamePhase::Title`
+                    // （停 ADV 音频 + 释放贴图 + 标题已有初始化路径），
+                    // 而不是 `exit_handle.request_exit()`。
+                    PhaseTransition::AdvToTitle
                 } else {
                     let sprites = session.sprites(renderer);
                     if matches!(drive, PhaseDrive::Frame(_)) {
@@ -824,6 +833,7 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     exiter.clone(),
                     sfx,
                     loaded_save,
+                    true,
                 ) {
                     Ok(mut session) => {
                         let sprites = session.sprites(renderer);
@@ -985,6 +995,7 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     exiter.clone(),
                     sfx,
                     Some(loaded_save),
+                    true,
                 ) {
                     Ok(mut session) => {
                         let sprites = session.sprites(renderer);
@@ -1018,35 +1029,79 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     adv.release_gpu(renderer);
                 }
                 state.release_gpu(renderer);
-                match load_scene(DEFAULT_TITLE_SCENE, renderer) {
-                    Ok(loaded) => {
-                        report_scene(&loaded, None, true);
-                        let mut next_state = SceneState::new(loaded, None, true);
-                        next_state.enter_submode();
-                        if let Some(sfx) = sfx {
-                            next_state.attach_sfx(sfx);
-                        }
-                        next_state.started = Some(Instant::now());
-                        next_state.prepare_gpu(renderer);
-                        sync_cursor_scene(cursor, next_state.scene_name());
-                        let mut next_bgm = start_title_bgm();
-                        sync_title_bgm(&next_state, &mut next_bgm);
-                        let mut sprites = next_state.sprites();
-                        push_cursor(cursor, &mut sprites, renderer);
-                        anim.set(true);
-                        *slot = GamePhase::Title {
-                            state: next_state,
-                            bgm: next_bgm,
-                        };
-                        sprites
-                    }
-                    Err(e) => {
-                        eprintln!("回标题加载 {DEFAULT_TITLE_SCENE} 失败：{e}");
-                        report_sys_sfx(sfx);
-                        exiter.request_exit();
-                        Vec::new()
-                    }
+                // 旧阶段已清理完：走标题已有的初始化路径（两处回标题共用
+                // `enter_title`，不复制第二份）。
+                enter_title(slot, renderer, cursor, anim, exiter, sfx)
+            }
+            PhaseTransition::AdvToTitle => {
+                // ★ `\Exit(4)` → director 8 (title)：`GamePhase::Adv` → `GamePhase::Title`。
+                //
+                // 原版 `0x423686 mov ecx,8` 写 `{type=8, sub=1, stage=1, payload}`，
+                // 由主循环重建 `title` 节点（`0x41A2D0`，`docs/78` §1.2、`docs/107`）。
+                // 这里**不**调 `exiter.request_exit()`：进程继续，同一窗口回到标题。
+                //
+                // 旧 ADV 的收尾顺序（对称于 `OverlayToTitle` 的清理）：
+                // 1. 停 ADV 音频（`driver.shutdown_audio` → 语音/SE/BGM 全部停掉）；
+                // 2. 释放 ADV 占用的 GPU 贴图（`release_gpu`，含立绘/.rat/参窗过场 GC）；
+                // 3. 取走窗口级系统音效实例，原样交给新标题（不重开、不丢）。
+                // `adv` 在函数返回前离开作用域，最后一并 drop。
+                let GamePhase::Adv(mut adv) = std::mem::replace(slot, GamePhase::Empty) else {
+                    exiter.request_exit();
+                    return Vec::new();
+                };
+                adv.shutdown_audio();
+                adv.release_gpu(renderer);
+                let sfx = adv.take_sfx();
+                enter_title(slot, renderer, cursor, anim, exiter, sfx)
+            }
+        }
+    }
+
+    /// 从已清理完的 `GamePhase::Empty` 槽重新进入标题阶段。
+    ///
+    /// 两个入口共用：`OverlayToTitle`（GoTitle 确认后）与 `AdvToTitle`
+    /// （`\Exit(4)` 回标题）。走的是标题**已有**的初始化路径
+    /// （`load_scene(DEFAULT_TITLE_SCENE)` → `SceneState::new` → `enter_submode`
+    /// → `prepare_gpu` → `start_title_bgm`），与 `on_ready` 里的首次进入一致；
+    /// 不复制第二份初始化。
+    ///
+    /// 调用方负责先释放旧阶段的音频/贴图并把 `*slot` 置为 `GamePhase::Empty`；
+    /// `sfx` 是窗口级系统音效实例（`SysSfx` 没有 `Clone`，所以由调用方 `take()` 交来）。
+    fn enter_title(
+        slot: &mut GamePhase,
+        renderer: &mut Renderer,
+        cursor: &SharedCursor,
+        anim: &rt_gfx::window::AnimateHandle,
+        exiter: &rt_gfx::window::ExitHandle,
+        sfx: Option<crate::audio::sys_sfx::SysSfx>,
+    ) -> Vec<SpriteDraw> {
+        match load_scene(DEFAULT_TITLE_SCENE, renderer) {
+            Ok(loaded) => {
+                report_scene(&loaded, None, true);
+                let mut next_state = SceneState::new(loaded, None, true);
+                next_state.enter_submode();
+                if let Some(sfx) = sfx {
+                    next_state.attach_sfx(sfx);
                 }
+                next_state.started = Some(Instant::now());
+                next_state.prepare_gpu(renderer);
+                sync_cursor_scene(cursor, next_state.scene_name());
+                let mut next_bgm = start_title_bgm();
+                sync_title_bgm(&next_state, &mut next_bgm);
+                let mut sprites = next_state.sprites();
+                push_cursor(cursor, &mut sprites, renderer);
+                anim.set(true);
+                *slot = GamePhase::Title {
+                    state: next_state,
+                    bgm: next_bgm,
+                };
+                sprites
+            }
+            Err(e) => {
+                eprintln!("回标题加载 {DEFAULT_TITLE_SCENE} 失败：{e}");
+                report_sys_sfx(sfx);
+                exiter.request_exit();
+                Vec::new()
             }
         }
     }
@@ -1154,6 +1209,9 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
             report_sys_sfx(state.take_sfx());
         }
         GamePhase::Adv(session) => {
+            // 关窗时若还停在 ADV 阶段（玩家直接关窗）：同样收掉 ADV 音频再交还
+            // 系统音效 —— 与 `AdvToTitle` 的清理对称（BGM 不该随线程被硬砍）。
+            session.shutdown_audio();
             report_sys_sfx(session.take_sfx());
         }
         GamePhase::Overlay {

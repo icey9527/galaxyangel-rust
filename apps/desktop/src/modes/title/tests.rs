@@ -4016,3 +4016,184 @@ fn entry_end_tick_is_each_interfaces_real_fade_in() {
         "TITLE 的入场终点是 59（TITLE_REST_TICK 特判），比原版 fade_in 早一帧"
     );
 }
+
+// ---------------------------------------------------------------------------
+// `\Exit(4)` → director 8 / title：单窗口外壳 `GamePhase::Adv → GamePhase::Title`
+// ---------------------------------------------------------------------------
+//
+// 原版依据：`0x423686 mov ecx,8` 把导演目标写成 title（`docs/78` §1.2、
+// `docs/107` 的 `n → director type` 表）。这里不启动窗口 / 不建 Renderer
+// （CI 无 GPU），用源码结构钉住 `windowed_game` 的阶段接线。
+
+/// 从 `src` 里取出从 `start_marker` 起、到 `end_marker` 前的一段源码。
+fn slice_between<'a>(src: &'a str, start_marker: &str, end_marker: &str) -> &'a str {
+    let start = src
+        .find(start_marker)
+        .unwrap_or_else(|| panic!("找不到起始标记 {start_marker:?}"));
+    let tail = &src[start..];
+    let end = tail
+        .find(end_marker)
+        .unwrap_or_else(|| panic!("找不到结束标记 {end_marker:?}"));
+    &tail[..end]
+}
+
+/// ★ `\Exit(4)` 到达时，外壳的 Adv 阶段必须发 `PhaseTransition::AdvToTitle`
+/// （而不是 `exiter.request_exit()`）：同窗回标题，进程不退出。
+#[test]
+fn adv_exit_4_transitions_back_to_title_instead_of_requesting_exit() {
+    let src = include_str!("mod.rs");
+    let arm = slice_between(
+        src,
+        "GamePhase::Adv(session) => {",
+        "GamePhase::Overlay {",
+    );
+    let scene_request = arm
+        .find("session.take_scene_request()")
+        .expect("Adv 阶段仍要先消费菜单的场景请求（Load/Save/Config/Dialog）");
+    let title_request = arm
+        .find("session.take_title_request()")
+        .expect("Adv 阶段必须消费 `\\Exit(4)` 的回标题请求");
+    let transition = arm
+        .find("PhaseTransition::AdvToTitle")
+        .expect("回标题请求必须映射为 PhaseTransition::AdvToTitle");
+    assert!(
+        scene_request < title_request && title_request < transition,
+        "优先级：菜单场景请求 > 回标题请求 > 留在 ADV"
+    );
+    // 只看代码行（注释里会写「不要调 request_exit」来**说明**禁令，不能当违规）。
+    let code: String = arm
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !code.contains("request_exit"),
+        "Adv 阶段收到回标题请求后不得请求退出进程（`\\Exit(4)` 是回标题不是关窗）"
+    );
+}
+
+/// ★ `AdvToTitle` 的处理顺序：先停 ADV 音频 → 释放 GPU 贴图 → 取回窗口级系统音效
+/// → 走**同一份** `enter_title`（标题已有初始化路径）换回 `GamePhase::Title`。
+/// 并验证 `OverlayToTitle` 与 `AdvToTitle` 共用 `enter_title`，没有第二份初始化。
+#[test]
+fn adv_to_title_cleans_up_audio_and_gpu_then_reuses_the_title_entry_path() {
+    let src = include_str!("mod.rs");
+
+    let handler = slice_between(src, "PhaseTransition::AdvToTitle => {", "fn enter_title(");
+    let shutdown = handler
+        .find("adv.shutdown_audio()")
+        .expect("回标题前必须先停 ADV 音频（BGM / 语音 / SE）");
+    let release = handler
+        .find("adv.release_gpu(renderer)")
+        .expect("回标题前必须 release_gpu 释放 ADV 贴图");
+    let take_sfx = handler
+        .find("adv.take_sfx()")
+        .expect("窗口级系统音效实例要交给新标题（不重开）");
+    let enter = handler
+        .find("enter_title(")
+        .expect("旧阶段清理完必须走共用的标题初始化路径");
+    assert!(
+        shutdown < release && release < take_sfx && take_sfx < enter,
+        "清理顺序必须是 停音频 → 释放贴图 → 取系统音效 → enter_title"
+    );
+    assert!(
+        !handler.contains("AdvSession::start("),
+        "回标题不得重建 ADV 会话"
+    );
+
+    let helper = slice_between(src, "fn enter_title(", "let scene = DEFAULT_SCENE.to_owned();");
+    for must in [
+        "load_scene(DEFAULT_TITLE_SCENE, renderer)",
+        "SceneState::new(loaded, None, true)",
+        "next_state.enter_submode()",
+        "next_state.prepare_gpu(renderer)",
+        "start_title_bgm()",
+        "*slot = GamePhase::Title {",
+    ] {
+        assert!(
+            helper.contains(must),
+            "enter_title 必须走标题已有初始化路径（缺 {must:?}）"
+        );
+    }
+
+    // 两个回标题入口都调 `enter_title`：OverlayToTitle（GoTitle）与 AdvToTitle（\Exit(4)）。
+    let calls = src.matches("enter_title(slot, renderer, cursor, anim, exiter, sfx)").count();
+    assert_eq!(
+        calls, 2,
+        "应当恰有两个回标题入口共用 enter_title（实际 {calls} 处；不能复制第二份标题初始化）"
+    );
+}
+
+/// ★ 阶段机循环：Title --新游戏--> Adv --`\Exit(4)`--> AdvToTitle --> Title，
+/// 回到 Title 后仍能再次 `StartAdv`（不是一次性），且 `AdvSession::start`
+/// 必须把外壳策略 `returns_to_title = true` 传下去。
+#[test]
+fn windowed_game_phase_machine_can_cycle_adv_to_title_and_start_a_new_game_again() {
+    let src = include_str!("mod.rs");
+
+    // ① Title 阶段的「新游戏」/「读档」都发 StartAdv（原有路径，没被回标题改掉）。
+    let title_arm = slice_between(src, "GamePhase::Title { state, bgm } => {", "GamePhase::Adv(session) => {");
+    assert!(
+        title_arm.contains("state.take_new_game_request()"),
+        "Title 阶段必须仍能接收新游戏请求"
+    );
+    assert!(
+        title_arm.contains("PhaseTransition::StartAdv"),
+        "Title 阶段的新游戏仍走 PhaseTransition::StartAdv（回标题后能再进新游戏）"
+    );
+
+    // ② StartAdv 处理：新建 AdvSession 时传 returns_to_title = true，并写回 GamePhase::Adv。
+    let start_adv = slice_between(src, "PhaseTransition::StartAdv { loaded_save, sfx } => {", "PhaseTransition::OpenAdvOverlay { request } => {");
+    assert!(
+        start_adv.contains("AdvSession::start("),
+        "StartAdv 必须走 AdvSession::start"
+    );
+    assert!(
+        start_adv.contains("true,"),
+        "外壳里新建的 AdvSession 必须传 returns_to_title = true（否则 \\Exit(4) 仍会退出进程）"
+    );
+    assert!(
+        start_adv.contains("*slot = GamePhase::Adv(session)"),
+        "StartAdv 成功后必须进入 GamePhase::Adv"
+    );
+
+    // ③ OverlayLoadSave 也要用外壳策略（游戏内存档后读档的会话同样要能回标题）。
+    let load_save = slice_between(src, "PhaseTransition::OverlayLoadSave { loaded_save, sfx } => {", "PhaseTransition::OverlayToTitle { sfx } => {");
+    let load_start = load_save
+        .find("AdvSession::start(")
+        .expect("OverlayLoadSave 要新建 ADV 会话");
+    let load_tail = &load_save[load_start..];
+    let load_call_end = load_tail
+        .find(") {")
+        .expect("AdvSession::start 调用应闭合");
+    assert!(
+        load_tail[..load_call_end].contains("true,"),
+        "游戏内读档后新建的 AdvSession 也必须 returns_to_title = true"
+    );
+
+    // ④ AdvToTitle 的落点就是 Title 阶段（enter_title 写 *slot = GamePhase::Title），
+    // 回到 ① 的 Title 分支即可再次 StartAdv —— 闭环。
+    let helper = slice_between(src, "fn enter_title(", "let scene = DEFAULT_SCENE.to_owned();");
+    assert!(
+        helper.contains("*slot = GamePhase::Title {"),
+        "回标题必须落在 GamePhase::Title（之后才能再次 StartAdv）"
+    );
+}
+
+/// 结构护栏：关窗收尾时停在 Adv 阶段也要停 ADV 音频（与 `AdvToTitle` 对称），
+/// 不能只交还系统音效让 BGM 线程被硬砍。
+#[test]
+fn closing_the_window_during_adv_stops_adv_audio() {
+    let src = include_str!("mod.rs");
+    // 先限定在 `windowed_game` 函数体内（`windowed_title` 里也有 `let result = app.run();`）。
+    let game = slice_between(src, "pub(crate) fn windowed_game(", "fn track_cursor_coords(");
+    let tail = slice_between(game, "let result = app.run();", "match result {");
+    let adv_arm = slice_between(tail, "GamePhase::Adv(session) => {", "GamePhase::Overlay {");
+    assert!(
+        adv_arm.contains("session.shutdown_audio()"),
+        "关窗时若停在 ADV：必须先停 ADV 音频（BGM / 语音 / SE）"
+    );
+    let stop = adv_arm.find("session.shutdown_audio()").unwrap();
+    let sfx = adv_arm.find("session.take_sfx()").unwrap();
+    assert!(stop < sfx, "先停 ADV 音频再交还系统音效");
+}

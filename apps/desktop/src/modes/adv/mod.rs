@@ -1307,6 +1307,28 @@ fn exit_target_hint(n: u8) -> &'static str {
     }
 }
 
+/// `\Exit(4)`（director 8 / title）的出口策略 —— 由宿主在装配 `AdvScene` 时决定。
+///
+/// 原版 `0x423686 mov ecx,8` 把导演目标写成 `title`（`docs/78` §1.2、
+/// `docs/107` 的 `n → director type` 表），下一次主循环取 `[game+0x31c]`
+/// 交给 `0x405C70` 建 `title` 节点。Rust 侧没有场景栈，两个宿主的能力不同：
+///
+/// | 宿主 | 策略 | `\Exit(4)` 的效果 |
+/// |---|---|---|
+/// | `modes::title::windowed_game`（单窗口外壳） | [`Exit4Policy::ReturnToTitle`] | 置 `title_requested`，**不**调 `request_exit`；宿主在下一次 `pump_phase` 里把 `GamePhase::Adv` 换回 `GamePhase::Title` |
+/// | `modes::adv::windowed_adv`（`--adv` 独立跑，无标题外壳） | [`Exit4Policy::CleanExit`] | 维持原行为：`ExitHandle::request_exit()` 干净退出 |
+///
+/// **`AdvScene::new` 默认是 `CleanExit`**（所有既有单测与 `windowed_adv` 的行为
+/// 不变）；只有 `AdvSession::start(..., returns_to_title = true)` 才切到
+/// `ReturnToTitle`。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Exit4Policy {
+    /// 没有标题外壳：`\Exit(4)` 仍是干净退出（`windowed_adv` 的既有语义）。
+    CleanExit,
+    /// 在单窗口外壳里：`\Exit(4)` 只是「回标题」的阶段请求，进程不退出。
+    ReturnToTitle,
+}
+
 use settings::{AutoSpeed, RuntimeConfig};
 
 /// ADV 场景的运行时状态：UI 布局 + 驱动 + 打字机。
@@ -2028,6 +2050,14 @@ struct AdvScene {
     /// 每帧重置会让 60 fps 下永远减不完，表现为「卡住」——
     /// 与 `transition_left` 同一个坑，测试里钉住了。
     wait_left: f32,
+    /// `\Exit(4)`（回标题）由谁负责：见 [`Exit4Policy`]。默认 `CleanExit`
+    /// （`AdvScene::new` 的旧行为）；单窗口外壳用 `AdvSession::start(..., true)` 置位。
+    exit4_policy: Exit4Policy,
+    /// `ReturnToTitle` 策略下：脚本已经要求回标题、等宿主换阶段。
+    ///
+    /// 由 `AdvSession::take_title_request` 消费（`std::mem::take` ⇒ 只交一次）。
+    /// `CleanExit` 策略下恒为 `false`（那条路走 `exit_handle`）。
+    title_requested: bool,
     /// `\Exit(4)`（回标题）的干净退出句柄。
     ///
     /// # 为什么放在 `AdvScene` 里而不是让宿主闭包自己判
@@ -2317,6 +2347,47 @@ impl AdvScene {
         exit_handle: rt_gfx::window::ExitHandle,
         initial_adv: adv_driver::Advance,
     ) -> Self {
+        Self::new_with_exit4_policy(
+            layout,
+            game_mode,
+            font,
+            driver,
+            speakers,
+            assets,
+            bg_table,
+            face_table,
+            place_table,
+            rat_layer,
+            buttons,
+            cursor_table,
+            exit_handle,
+            initial_adv,
+            Exit4Policy::CleanExit,
+        )
+    }
+
+    /// [`Self::new`] 的完整形状：多一个 [`Exit4Policy`]（默认 `CleanExit`）。
+    ///
+    /// 策略必须在 `apply_advance(initial_adv)` **之前**定下来：若首屏就是
+    /// `\Exit(4)`，外壳会话不能在这一步先把 `request_exit` 置位。
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_exit4_policy(
+        layout: ui_layout::UiLayout,
+        game_mode: GameMode,
+        font: Option<fmt_font::SystemFont>,
+        driver: adv_driver::AdvDriver,
+        speakers: Option<SpeakerNames>,
+        assets: Option<assets_source::Assets>,
+        bg_table: Option<bg::BgTable>,
+        face_table: Option<face::FaceTable>,
+        place_table: Option<place::PlaceTable>,
+        rat_layer: rat_layer::RatLayer,
+        buttons: Option<ui_buttons::ButtonSet>,
+        cursor_table: Option<cursor::CursorTable>,
+        exit_handle: rt_gfx::window::ExitHandle,
+        initial_adv: adv_driver::Advance,
+        exit4_policy: Exit4Policy,
+    ) -> Self {
         let runtime_config = RuntimeConfig::default();
         let typing = Typewriter::new(runtime_config.text_speed);
         // 大号字体（原版 `[scene + 0x25D4]` 的 40 px HFONT，`0x004227DF`）。
@@ -2411,6 +2482,8 @@ impl AdvScene {
             transition_left: 0.0,
             transition_pending: false,
             wait_left: 0.0,
+            exit4_policy,
+            title_requested: false,
             exit_handle,
             state_ended: false,
             shot: ShotConfig::from_env(),
@@ -2456,6 +2529,14 @@ impl AdvScene {
         self.menu.close();
         self.menu_open = false;
         Some(req)
+    }
+
+    /// 取走「脚本已要求回标题」的阶段请求（`\Exit(4)`，`ReturnToTitle` 策略）。
+    ///
+    /// `std::mem::take` ⇒ 一次性；`CleanExit` 策略下恒为 `false`
+    /// （那条路走 `exit_handle.request_exit()`）。
+    fn take_title_request(&mut self) -> bool {
+        std::mem::take(&mut self.title_requested)
     }
 
     fn snapshot_progress(&self, now: fmt_save::SaveTime) -> fmt_save::ProgressSave {
@@ -3337,6 +3418,12 @@ impl AdvScene {
         // 两者必须一起改，否则会出现「busy 说不需要逐帧、但 tick 里有东西要推进」
         // 的卡死形状（`docs/01` 事故 7）。
         if self.state_ended {
+            return;
+        }
+        // ★ 已把「回标题」交给宿主（`\Exit(4)`）：本 ADV 阶段不再推进任何时间轴。
+        // 宿主随即会整段换回 `GamePhase::Title`（见 `title::windowed_game` 的
+        // `PhaseTransition::AdvToTitle`），旧节点此后只被清理。
+        if self.title_requested {
             return;
         }
         // ★ `\Exit(5)` 的全屏 eyecatch：推进它 / 播完回 ADV。
@@ -5689,6 +5776,14 @@ impl AdvScene {
         if self.state_ended {
             return self.shot_pending;
         }
+        // ★ 已请求回标题（`\Exit(4)`，`ReturnToTitle` 策略）：让宿主下一次
+        // `pump_phase` 还能被叫到并把阶段换成 `GamePhase::Title`。
+        //
+        // 与 `transition_pending` 同一个形状：「阶段交还还没完成」≠「有动画在跑」。
+        // 这里若判 false，帧循环停住，宿主永远收不到 `take_title_request()`。
+        if self.title_requested {
+            return true;
+        }
         // ★ 全屏 eyecatch 在屏：它的全部时间轴（入场 / 淡出）靠 `tick(dt)` 推进，
         // 与章节卡同一个理由 —— 不保活帧循环，过场会停在第一帧，而 ADV 又冻在
         // 它后面（症状：整个游戏黑屏不动）。与 `tick()` 开头的 eyecatch 分支成对。
@@ -5787,7 +5882,9 @@ impl AdvScene {
         // ★ eyecatch 在屏时也停住：原版此刻只有过场场景的 `Update` 被调，
         // 旧 ADV 整帧不跑（脚本不取指、deferred 不许提前消费）。`tick` 在
         // 过场播完先 `retire_eyecatch()` 再调本函数，那时闸门才放行。
-        if self.eyecatch.is_some() || self.param_win.is_some() {
+        // `title_requested`（`\Exit(4)` 已交给宿主换阶段）也在这里停住：
+        // 旧 ADV 会话不再取指，免得在宿主换阶段前又把后文演出来。
+        if self.eyecatch.is_some() || self.param_win.is_some() || self.title_requested {
             return;
         }
         if self.state_ended {
@@ -5980,30 +6077,35 @@ impl AdvScene {
             } else if n == 4 {
                 // ★ `\Exit(4)` → director 8（title）：回标题。
                 //
-                // # 做到哪一步、为什么不再往前
+                // 原版 `0x423686 mov ecx,8` 写 `{type=8, sub=1, stage=1, payload}`，
+                // 下一次主循环把 `title` 节点建出来（`docs/78` §1.2、
+                // `docs/107` 的 `n → director type` 表）。
                 //
-                // ✅ 请求**干净退出**（帧末由事件循环收尾）
-                // ✅ 明确告诉玩家为什么退出（不是崩溃）
-                // ❌ 不真的切到标题画面
+                // 表现层按持有者的能力分两条路（见 [`Exit4Policy`]）：
+                // * 单窗口外壳 `windowed_game`：置 `title_requested`、**不**调
+                //   `request_exit`。宿主在下一次 `pump_phase` 里把
+                //   `GamePhase::Adv` 换回 `GamePhase::Title` —— 停 ADV 音频、
+                //   `release_gpu` 释放贴图、走标题已有的初始化路径重新进主菜单。
+                // * 独立 `--adv`（`windowed_adv`，没有标题外壳）：维持原来的
+                //   干净退出（`ExitHandle::request_exit`，帧末由事件循环收尾）。
                 //
-                // 最后一条是硬限制：`EventLoop` 不能再造，
-                // 所以「当前进程内换场景」做不到；而「重启自身为
-                // `--title`」是 `main.rs` 里已记录的技术债（A′ 方案），
-                // 不在本层偷偷做。
-                //
-                // 效果对比：不改之前，玩家看完片尾会被**留在 ADV 画面里**，
-                // 进程不退出、画面不再推进，只能手动关窗 ——
-                // 表现为「通关了但游戏没反应」。
-                //
-                // ⚠ 请求发出后仍**继续推进**（不 `return`）：
-                // `\Exit` 不终止脚本，它后面可能还有收尾台词
-                // （全库 21/107 处如此）。交给事件循环在帧末退，
-                // 这一帧该演的内容照常演完。
-                println!(
-                    "  [章节] 请求回到标题 —— 本移植不实现场景切换，\
-                     改为干净退出（进程正常结束，不是崩溃）"
-                );
-                self.exit_handle.request_exit();
+                // ⚠ 外壳策略下**直接 `return`**：原版此刻是重建 title 节点，
+                // 旧 ADV 节点即将被清理，后面的指令不该再由这个会话执行。
+                // 独立 `--adv` 策略下保持旧行为：发出退出请求后继续 `advance()`。
+                match self.exit4_policy {
+                    Exit4Policy::ReturnToTitle => {
+                        println!("  [章节] \\Exit(4) → 回标题（同窗切回 Title 阶段，不退出进程）");
+                        self.title_requested = true;
+                        return;
+                    }
+                    Exit4Policy::CleanExit => {
+                        println!(
+                            "  [章节] \\Exit(4) → 回标题请求；独立 --adv 没有标题外壳，\
+                             改为干净退出（进程正常结束，不是崩溃）"
+                        );
+                        self.exit_handle.request_exit();
+                    }
+                }
             } else {
                 println!(
                     "  [章节] 该 director 类型本层未实现，\
@@ -8022,6 +8124,9 @@ impl AdvSession {
         exiter: rt_gfx::window::ExitHandle,
         sys_sfx: Option<crate::audio::sys_sfx::SysSfx>,
         loaded_save: Option<crate::modes::title::saveload::LoadedSaveGame>,
+        // `\Exit(4)` 是否交回标题阶段（`true` = 单窗口外壳 `windowed_game`；
+        // `false` = 无外壳，维持干净退出）。见 [`Exit4Policy`]。
+        returns_to_title: bool,
     ) -> Result<Self, String> {
         // 落点推导见 `saveload::script_for_save` 的模块文档：用
         // `unknown_18[2]`（脚本变量 `w101` = 剧本号）→ `id.tbl` → `.scn`；
@@ -8112,7 +8217,12 @@ impl AdvSession {
             .and_then(|a| ui_buttons::ButtonSet::load_default(a).ok());
         let cursor_table = assets.as_ref().and_then(cursor::load_table);
 
-        let mut scene = AdvScene::new(
+        let exit4_policy = if returns_to_title {
+            Exit4Policy::ReturnToTitle
+        } else {
+            Exit4Policy::CleanExit
+        };
+        let mut scene = AdvScene::new_with_exit4_policy(
             layout,
             mode,
             font,
@@ -8127,6 +8237,7 @@ impl AdvSession {
             cursor_table,
             exiter,
             initial_adv,
+            exit4_policy,
         );
         scene.attach_sfx(sys_sfx);
         if let Some(ref loaded) = loaded_save {
@@ -8187,6 +8298,21 @@ impl AdvSession {
 
     pub(crate) fn release_gpu(&mut self, renderer: &mut Renderer) {
         self.0.release_gpu(renderer);
+    }
+
+    /// 取走「脚本已要求回标题」的阶段请求（`\Exit(4)`，`ReturnToTitle` 策略）。
+    ///
+    /// 单窗口外壳的 `pump_phase` 在 `Adv` 阶段每拍 `tick`/`handle` 之后问一次：
+    /// 为真则走 `PhaseTransition::AdvToTitle`（换回 `GamePhase::Title`，进程不退出）。
+    /// `std::mem::take` ⇒ 一次性；`CleanExit` 策略下恒为 `false`。
+    pub(crate) fn take_title_request(&mut self) -> bool {
+        self.0.take_title_request()
+    }
+
+    /// 收掉本会话的全部 ADV 音频（BGM / 语音 / SE）——
+    /// `GamePhase::Adv → Title` 换阶段时由宿主动用（`\Exit(4)` 回标题 / 关窗收尾）。
+    pub(crate) fn shutdown_audio(&mut self) {
+        self.0.driver.shutdown_audio();
     }
 }
 
@@ -16486,6 +16612,274 @@ mod eyecatch_scene_tests {
         assert!(
             !eye_code.contains("push_chapter_card"),
             "过场分支里不许叠 ADV 的章节卡（两者不会同屏）"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `\Exit(4)` → director 8 / title：出口策略（外壳回标题 vs `--adv` 干净退出）
+// ---------------------------------------------------------------------------
+
+/// 钉住 `\Exit(4)` 的两条出口（[`Exit4Policy`]）：
+///
+/// * `ReturnToTitle`（`windowed_game` 单窗口外壳）：只置回标题请求、
+///   **不**请求进程退出、旧会话不再继续演后续台词（阶段交还宿主）；
+/// * `CleanExit`（`AdvScene::new` 的默认 = `--adv` 独立跑，也是全部既有单测的
+///   构造路径）：仍 `ExitHandle::request_exit()` 并照旧继续演后文；
+/// * 回标题请求是一次性的（`take_title_request`），且在新一局（新的 `AdvScene`）
+///   上可以再次发出 —— 外壳的阶段机不是「只能回标题一次」。
+#[cfg(test)]
+mod exit4_title_policy_tests {
+    use super::*;
+
+    /// 首屏 L1 → `\Exit(4)` → 同块后文 L2（`docs/78` 说 `\Exit` 不终止脚本）。
+    fn script() -> &'static str {
+        "IDS0001:{\n@1(\nL1\n@@)\n\\Exit(4)\n@1(\nL2\n@@)\n}/"
+    }
+
+    /// 与 `tests::make_scene` 同一套构造，只多一个 [`Exit4Policy`] 选择：
+    /// `None` = 调 `AdvScene::new`（`--adv` 的构造入口，默认 `CleanExit`）；
+    /// `Some(policy)` = 调 `new_with_exit4_policy`（外壳用 `ReturnToTitle`）。
+    /// 策略在 `apply_advance(initial_adv)` 之前就生效 —— 与生产同一条路径。
+    fn make_scene_with_policy(src: &str, policy: Option<Exit4Policy>) -> AdvScene {
+        let script = scn_parser::parse(src).expect("测试脚本应能解析");
+        let mut driver = adv_driver::AdvDriver::new(script);
+        driver.start_first().expect("测试脚本应能启动");
+        let mut initial_adv = driver.advance().expect("首屏 advance 应成功");
+        while matches!(initial_adv, adv_driver::Advance::FrameCost { .. }) {
+            initial_adv = driver.advance().expect("跳过帧成本后应能继续推进");
+        }
+        let layout = ui_layout::UiLayout {
+            windows: Vec::new(),
+            missing: Vec::new(),
+        };
+        let exit_handle = rt_gfx::App::new("test", (1, 1)).exit_handle();
+        match policy {
+            Some(policy) => AdvScene::new_with_exit4_policy(
+                layout,
+                GameMode::Story,
+                None,
+                driver,
+                None,
+                None,
+                None,
+                None,
+                None,
+                rat_layer::RatLayer::new(),
+                None,
+                None,
+                exit_handle,
+                initial_adv,
+                policy,
+            ),
+            None => AdvScene::new(
+                layout,
+                GameMode::Story,
+                None,
+                driver,
+                None,
+                None,
+                None,
+                None,
+                None,
+                rat_layer::RatLayer::new(),
+                None,
+                None,
+                exit_handle,
+                initial_adv,
+            ),
+        }
+    }
+
+    /// 独立 `--adv`（`windowed_adv` 走 `AdvScene::new` = `CleanExit`）：
+    /// `\Exit(4)` 仍走既有的「干净退出 + 继续演后文」路径。
+    ///
+    /// 变异验证：把 `Exit4Policy::CleanExit` 分支里的 `request_exit()` 删掉
+    /// （或把 `AdvScene::new` 的默认策略改成 `ReturnToTitle`）→ 这条红。
+    #[test]
+    fn exit_4_without_shell_still_requests_the_clean_exit() {
+        // `None` ⇒ 走 `windowed_adv` 同一条构造入口 `AdvScene::new`（默认 CleanExit）。
+        let mut scene = make_scene_with_policy(script(), None);
+        let pages_before = scene.pages_shown;
+        assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()], "前提：首屏是 L1");
+
+        scene.advance();
+
+        assert!(
+            scene.exit_handle.is_requested(),
+            "CleanExit（--adv 独立跑）下 `\\Exit(4)` 必须仍请求干净退出"
+        );
+        assert!(
+            !scene.title_requested,
+            "CleanExit 下不得产生外壳的回标题请求（没有标题阶段可回）"
+        );
+        assert!(
+            !scene.take_title_request(),
+            "CleanExit 下 `take_title_request()` 必须恒为 false"
+        );
+        assert!(
+            scene.pages_shown > pages_before,
+            "CleanExit 维持旧行为：`\\Exit` 不终止脚本，后面的 L2 照常开成一页"
+        );
+    }
+
+    /// ★ `windowed_game` 外壳（`ReturnToTitle`）：`\Exit(4)` 只发「回标题」请求，
+    /// **不**请求退出进程；并且旧会话停在原地，不再消费后续台词。
+    ///
+    /// 变异验证：把 `if n == 4` 的 `ReturnToTitle` 分支改回
+    /// `self.exit_handle.request_exit()` → 这条红。
+    #[test]
+    fn exit_4_in_shell_requests_return_to_title_not_process_exit() {
+        let mut scene = make_scene_with_policy(script(), Some(Exit4Policy::ReturnToTitle));
+        let pages_before = scene.pages_shown;
+        assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()], "前提：首屏是 L1");
+
+        scene.advance();
+
+        assert!(
+            !scene.exit_handle.is_requested(),
+            "外壳里的 `\\Exit(4)` 是回标题（director 8），绝不该请求退出进程"
+        );
+        assert!(
+            scene.title_requested,
+            "`\\Exit(4)` 必须置「回标题」阶段请求（等宿主换回 Title）"
+        );
+        assert_eq!(
+            scene.pages_shown, pages_before,
+            "阶段交还宿主后旧 ADV 会话不再开新页（L2 属于已被清理的旧节点）"
+        );
+        assert!(
+            scene.take_title_request(),
+            "宿主取一次必须拿到回标题请求"
+        );
+        assert!(
+            !scene.take_title_request(),
+            "回标题请求是一次性的（mem::take），不能取第二次"
+        );
+    }
+
+    /// ★ 阶段机循环：「新游戏 → ADV → `\Exit(4)` 回标题 → 再新游戏 → 再回标题」
+    /// 不是一次性的。
+    ///
+    /// 每一局都是一个**新的** `AdvSession`（`windowed_game` 的 `StartAdv` /
+    /// `OverlayLoadSave` 分支都 `AdvSession::start(..., true)`），所以这里连续
+    /// 造两局，验证第二局同样从第一页开始、同样能发回标题请求且同样不请求退出。
+    #[test]
+    fn shell_title_request_is_one_shot_and_repeatable_on_the_next_new_game() {
+        for round in 0..2 {
+            let mut scene = make_scene_with_policy(script(), Some(Exit4Policy::ReturnToTitle));
+            assert_eq!(
+                scene.pages_shown, 1,
+                "第 {} 局新游戏必须从第 1 页重新开始（不是复用上一局冻结的状态）",
+                round + 1
+            );
+            assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()]);
+            scene.advance();
+            assert!(
+                scene.take_title_request(),
+                "第 {} 局的 `\\Exit(4)` 也必须能请求回标题（阶段机可循环）",
+                round + 1
+            );
+            assert!(
+                !scene.exit_handle.is_requested(),
+                "第 {} 局回标题同样不得退出进程",
+                round + 1
+            );
+        }
+    }
+
+    /// 结构护栏：`busy()` 必须为「已请求回标题、还没被宿主取走」保活帧循环，
+    /// `tick()` / `advance()` 必须在同一状态停住旧 ADV 的时间轴。
+    ///
+    /// 缺了 `busy()` 这一项：帧循环停住 ⇒ 宿主下一次 `pump_phase` 不被叫到 ⇒
+    /// `take_title_request()` 永远没人来取（与 `transition_pending` 同一个坑）。
+    #[test]
+    fn pending_title_request_keeps_the_pump_alive_and_freezes_the_old_adv() {
+        let src = include_str!("mod.rs");
+
+        let busy_start = src
+            .find("fn busy(&self) -> bool {")
+            .expect("`AdvScene::busy` 必须存在");
+        let busy = &src[busy_start..];
+        let busy = &busy[..busy.find("\n    }\n").expect("busy 函数体必须结束")];
+        let gate = busy
+            .find("if self.title_requested {")
+            .expect("busy() 必须为待取的 `title_requested` 返回 true（阶段交还保活）");
+        let gate_tail = &busy[gate..];
+        assert!(
+            gate_tail[..gate_tail.find('}').expect("gate 必须闭合")].contains("return true"),
+            "busy() 的 title_requested 门必须是 `return true`（否则帧循环停住，宿主取不到请求）"
+        );
+        let ended = busy.find("if self.state_ended {").expect("state_ended 门");
+        let wait = busy.find("self.wait_left > 0.0").expect("动画 OR 链");
+        assert!(ended < gate && gate < wait, "title_requested 门在 state_ended 之后、OR 链之前");
+
+        let tick_start = src
+            .find("fn tick(&mut self, dt: f32) {")
+            .expect("`AdvScene::tick` 必须存在");
+        let tick = &src[tick_start..];
+        let tick = &tick[..tick.find("\n    }\n").expect("tick 函数体必须结束")];
+        let tick_gate = tick
+            .find("if self.title_requested {\n            return;\n        }")
+            .expect("tick() 必须在 title_requested 时停住旧 ADV 的时间轴");
+        assert!(
+            tick_gate < tick.find("self.eyecatch.is_some()").expect("eyecatch 分支"),
+            "title_requested 门必须在 tick 最前面（连 eyecatch/章节卡都不该再推进）"
+        );
+
+        let advance_start = src
+            .find("fn advance(&mut self) {")
+            .expect("`AdvScene::advance` 必须存在");
+        let advance = &src[advance_start..];
+        let advance = &advance[..advance.find("\n    }\n").expect("advance 函数体必须结束")];
+        assert!(
+            advance.contains("self.param_win.is_some() || self.title_requested"),
+            "advance() 必须在 title_requested 时不再问驱动要下一屏"
+        );
+    }
+
+    /// 结构护栏：`--adv` 独立跑的装配点（`windowed_adv`）没被改坏 ——
+    /// 仍用 `AdvScene::new`（默认 `CleanExit`），不走外壳的 `AdvSession::start`，
+    /// 也不自己消费 `take_title_request`。
+    #[test]
+    fn windowed_adv_keeps_the_default_clean_exit_constructor() {
+        let src = include_str!("mod.rs");
+
+        let start = src
+            .find("pub(crate) fn windowed_adv(")
+            .expect("`windowed_adv` 必须存在");
+        let body = &src[start..];
+        let body = &body[..body
+            .find("\n/// 起系统音效播放器（`PlaySysSE`）。")
+            .expect("windowed_adv 函数体结束")];
+        assert!(
+            body.contains("AdvScene::new("),
+            "windowed_adv 必须继续用默认的 `AdvScene::new`（== CleanExit）构造场景"
+        );
+        assert!(
+            !body.contains("new_with_exit4_policy"),
+            "windowed_adv 没有标题外壳，不得改走 ReturnToTitle 策略"
+        );
+        assert!(
+            !body.contains("AdvSession::start"),
+            "windowed_adv 是 `--adv` 独立路径，不得借用外壳的 AdvSession"
+        );
+        assert!(
+            !body.contains("take_title_request"),
+            "windowed_adv 不消费回标题请求（CleanExit 策略下它恒为 false）"
+        );
+
+        // `AdvScene::new` 包装器默认必须是 CleanExit。
+        let wrap = src
+            .find("fn new(\n        layout: ui_layout::UiLayout,")
+            .expect("`AdvScene::new` 包装器必须存在");
+        let wrap_tail = &src[wrap..];
+        let wrap_end = wrap_tail
+            .find("fn new_with_exit4_policy(")
+            .expect("`AdvScene::new_with_exit4_policy` 必须紧随其后");
+        assert!(
+            wrap_tail[..wrap_end].contains("Exit4Policy::CleanExit"),
+            "`AdvScene::new` 必须继续默认 `Exit4Policy::CleanExit`（--adv 与既有单测的行为不变）"
         );
     }
 }
