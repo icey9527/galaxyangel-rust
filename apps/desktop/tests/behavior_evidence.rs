@@ -1155,7 +1155,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/adv_driver.rs:2810",
+        location: "apps/desktop/src/adv_driver.rs:2861",
         what: "驱动层：跨文件跳转时把每次 `\\>` 的目标按序记进 `jumps`（**观测点**）",
         // ── 为什么这条的证据不指向测试自己 ────────────────────────────
         //
@@ -1991,7 +1991,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "2fad45b";
+pub const LEDGER_BASELINE_COMMIT: &str = "f8ee520";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {
