@@ -80,6 +80,8 @@ fmt-prm.workspace = true
 fmt-audio.workspace = true
 # 存档与配置格式：`Z0` + `GAS1`（设置） / `GAP0`（进度）。
 fmt-save.workspace = true
+# `\Movie(n)` 的全屏 MPEG-1 影片：PS 解复用 + 纯 Rust MPEG-1 视频解码 → RGBA8（docs/110）。
+fmt-movie.workspace = true
 
 # 音频播放后端：直接调系统 `waveOut`（winmm.dll），**不引入任何新依赖**。
 #

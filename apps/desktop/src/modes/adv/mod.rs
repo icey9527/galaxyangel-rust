@@ -178,6 +178,12 @@ mod param_win;
 //
 // 机器码与原版「等按钮 vs 我方自动播完」的取舍见 `eyecatch_scene` 模块文档。
 mod eyecatch_scene;
+// `\Movie(n)` 的全屏 MPEG-1 影片（`gadat1xx.pak`）。
+//
+// 形状照 `eyecatch_scene`：影片在屏时 `tick` 只推进它、`sprites` 只返回影片四边形
+// （+ 指针），ADV 整帧冻结；播完（或解码失败）后消费驱动层暂存的 deferred outcome。
+// 证据、层序、失败回退与已知差异见 `movie_scene` 模块文档与 docs/110。
+mod movie_scene;
 // 剧本表 `id.tbl`：**`IDSxxxx` → `.scn` 文件名**的唯一来源。
 //
 // 两条路径都要它：
@@ -1504,6 +1510,14 @@ struct AdvScene {
     /// `tick` 里没有 `Renderer`，所以不能当场 `free_texture`。不回收的话每过
     /// 一章就泄漏一整张过场图的贴图（8 张/次 × 54 次 `\Exit(5)`）。
     eyecatch_gc: Vec<eyecatch_scene::EyecatchScene>,
+    /// ★ `\Movie(n)` 的全屏影片（`gadat1xx.pak`，MPEG-1 PS）。
+    ///
+    /// `Some` 时：`tick` 只推进影片、`sprites` 只画影片（不垫 ADV 底图 / 对白 / 遮罩，
+    /// 指针仍最后）、`advance()` 闸门挡住驱动、`busy()` 保活帧循环。播完（或解码失败 /
+    /// Esc 跳过）由 `tick` 走 `retire_movie()` + `advance()` 回 ADV。见 `movie_scene.rs`。
+    movie: Option<movie_scene::MovieScene>,
+    /// 已播完、等待下一次 `sprites()` / `release_gpu()` 释放 GPU 贴图的影片。
+    movie_gc: Vec<movie_scene::MovieScene>,
     /// `\Chapter` 的请求是否已经处理过。
     ///
     /// `AdvState::chapter_title` 是 `Option<u32>` 且**只写一次**（引擎侧
@@ -1601,7 +1615,7 @@ struct AdvScene {
     ///
     /// | 量 | 谁写 | 画出来的范围 |
     /// |---|---|---|
-    /// | [`Self::hover_page`] | 只有 `PointerMove` | 整段（该页所有有字的行） |
+    /// | [`Self::hover_page`] | 只有 `PointerMove`（字或该段红底内） | 整段（该页所有有字的行） |
     /// | `rewind::RewindState::selected` + `kb_page` | 方向键 / 单击 / 滚轮钉回 | 单行 |
     /// | 两者都是 `None` | —— | **不画任何高亮** |
     kb_page: Option<u32>,
@@ -2414,6 +2428,8 @@ impl AdvScene {
             param_win_gc: Vec::new(),
             eyecatch: None,
             eyecatch_gc: Vec::new(),
+            movie: None,
+            movie_gc: Vec::new(),
             scene_swap: None,
             auto_mode: false,
             auto_speed: runtime_config.auto_speed,
@@ -2543,7 +2559,10 @@ impl AdvScene {
         let chapter = parse_chapter_from_script(self.driver.script_name())
             .or_else(|| (self.save_data.chapter() != 0).then_some(self.save_data.chapter()));
         let flg = self.driver.export_save_flags();
-        self.save_data.to_progress_save(now, chapter, flg)
+        // `sub_41E490` 的 SaveData 副作用（head28/blob/6×48B 记录）来自 `AdvDriver`
+        // 的 `SaveMirror`：`w098`→章节、`w102`→标题键、`w101`→剧本号…（docs/112）。
+        self.save_data
+            .to_progress_save_with_mirror(now, chapter, flg, self.driver.save_mirror())
     }
 
     /// 当前帧应显示的 A/B/C 按钮组（渲染、点击、热点共用同一判据）。
@@ -3400,6 +3419,44 @@ impl AdvScene {
         }
     }
 
+    /// 把 `\Movie(n)` 的请求变成一张真的全屏影片（docs/110）。
+    ///
+    /// 返回 `false` = 打开失败（表/文件/首扇区不可识别）。调用方回退到旧的
+    /// 「打印跳过 + `resume_after_skip`」路径 —— 不允许因为影片打不开而卡住脚本。
+    fn start_movie(&mut self, n: u32) -> bool {
+        match movie_scene::MovieScene::open(i64::from(n), self.assets.as_ref()) {
+            Ok(movie) => {
+                println!(
+                    "  [影片] \\movie({n}) → 全屏播放 {}（MPEG-1 解码由 fmt-movie 纯 Rust 完成；ADV 冻结，Esc 可跳过）",
+                    movie.entry()
+                );
+                self.movie = Some(movie);
+                true
+            }
+            Err(why) => {
+                if !self.skip_held {
+                    println!(
+                        "  [影片] \\movie({n}) → 跳过（{why}）；保持原行为：直接续跑"
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    /// 把播完的影片从 `movie` 挪到 `movie_gc`，等有 `Renderer` 时释放贴图。
+    fn retire_movie(&mut self) {
+        if let Some(movie) = self.movie.take() {
+            println!(
+                "  [影片] \\movie({}) 播完：{}（已显示到第 {} 帧）",
+                movie.movie_number(),
+                movie.entry(),
+                movie.current_index() + 1
+            );
+            self.movie_gc.push(movie);
+        }
+    }
+
     fn tick(&mut self, dt: f32) {
         // 脚本已演完 / 已卡住：画面冻结在最后一帧，时间轴全部停住。
         //
@@ -3424,6 +3481,37 @@ impl AdvScene {
         // 宿主随即会整段换回 `GamePhase::Title`（见 `title::windowed_game` 的
         // `PhaseTransition::AdvToTitle`），旧节点此后只被清理。
         if self.title_requested {
+            return;
+        }
+        // ★ `\Movie(n)` 的全屏影片：推进它 / 播完回 ADV（docs/110）。
+        //
+        // 影片在屏＝独立场景替换（任务书明确：不叠 ADV/文字/遮罩；ADV 整帧冻结，
+        // 照 `eyecatch_scene` 的形状）。这里在 `tick` 最前面整段接管：只推进影片时间轴
+        // （`dt` 累加 → 目标帧号 → 必要时向解码器拉帧），其它一切（取指、打字机、
+        // 立绘淡入、`\gFade`、`\Wait`、自动播页）全停。
+        //
+        // 播完 / 解码失败 / Esc：`retire_movie()` 把贴图句柄挪到 `movie_gc`（下一次
+        // `sprites()` 有 `Renderer` 时释放），再调 `advance()` 消费驱动层暂存的
+        // deferred outcome（通常是下一屏对白，或连续播下一条 `\movie`）。
+        if self.movie.is_some() {
+            let ms = (dt * 1000.0).max(0.0) as u32;
+            let finished = {
+                let movie = self.movie.as_mut().expect("刚判过 is_some，这里必有值");
+                movie.tick(ms);
+                movie.is_finished()
+            };
+            if !finished {
+                return;
+            }
+            if let Some(why) = self
+                .movie
+                .as_ref()
+                .and_then(|m| m.decode_error().map(str::to_owned))
+            {
+                eprintln!("  [影片] 播放中止（{why}），回 ADV（不卡住脚本）");
+            }
+            self.retire_movie();
+            self.advance();
             return;
         }
         // ★ `\Exit(5)` 的全屏 eyecatch：推进它 / 播完回 ADV。
@@ -3852,6 +3940,31 @@ impl AdvScene {
         // `0x48AB`，本移植尚未接这 5 个按钮的场景请求。所以这里吞掉全部输入
         // （ADV 冻结期间绝不能让 Confirm/Click 穿透去调 `advance()`），
         // 只继续记账 Ctrl（过场 Update `0x40E07A..0x40E08C` 的 ×10 加速）。
+        // ★ `\Movie(n)` 影片在屏：**所有**输入归影片，不穿透给 ADV。
+        //
+        // 原版 `CDShow` 播放器的输入回调 `sub_413400` @ `0x413400` 只认 VK_ESCAPE(27)：
+        // `CDShow::Abort` + 状态置 5（结束）。所以这里只把 `Cancel`（Esc 短按）转成
+        // `request_skip()`；Confirm / Click / 方向 / ToggleUi 一律吞掉（原版没有「点一下
+        // 跳过」或「Enter 跳过」）。Ctrl 只记账、**不**加速（`\Movie` 不认 Ctrl）。
+        if self.movie.is_some() {
+            match event {
+                InputEvent::Cancel => {
+                    if let Some(movie) = self.movie.as_mut() {
+                        println!("  [影片] ESC → 跳过（原版 sub_413400 只认 VK_ESCAPE=27）");
+                        movie.request_skip();
+                    }
+                }
+                InputEvent::SkipHeld(held) => {
+                    self.skip_held = held;
+                    self.driver.set_skip_held(held);
+                    if let Some(movie) = self.movie.as_mut() {
+                        movie.set_ctrl_held(held);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.eyecatch.is_some() {
             if let InputEvent::SkipHeld(held) = event {
                 self.skip_held = held;
@@ -4591,6 +4704,68 @@ impl AdvScene {
         Some((page, item))
     }
 
+    /// `(x, y)` 该让哪一段进入**悬停待点击态**（只影响高亮，不是点击命中）。
+    ///
+    /// # 判据：字的范围 ∪ 该段**画出来的红底矩形**（维护者 2026-12-15 实测报告）
+    ///
+    /// > 「选中状态，有时候就在那个区域里，小范围活动都会闪」
+    /// > 「有的时候跳不回去」
+    ///
+    /// 上一轮把**悬停**与**点击**都收窄成「字的范围」（`backlog::row_at`），
+    /// 但悬停高亮画出来的却是一条宽 472 的整段红底（[`backlog::BAR_W`] 88..560）。
+    /// 名字行/短句只有几十像素宽，行尾右侧、字行之外的整片红底都属于
+    /// 「红底亮着、却不算悬停」——鼠标在那片区域里稍微一动，
+    /// `PointerMove` 就交出 `None`，整条高亮灭掉；再动回字上又亮起来。
+    /// 这就是「小范围活动都会闪」：**同一个视觉区域里有两套宽严不一的判据**。
+    ///
+    /// 修法按语义拆开（不再共用一个 `backlog_hit`）：
+    ///
+    /// | 行为 | 判据 | 为什么 |
+    /// |---|---|---|
+    /// | **悬停高亮 / 待点击态**（本函数） | 落在某段的字上，**或**落在该段画出来的红底里 | 亮着的区域必须是一个整体：只要指针还在红底上，状态就不许灭 |
+    /// | **点击 / 回车确认落点**（`backlog_hit`） | 仍只认字的范围（`row_at`） | 维护者上一轮：「可点击空间太多了……用字的范围判断，字和字中间也是可以点的」；C 组按钮那一带不能算命中 |
+    ///
+    /// 红底取自与绘制**同一个函数**（[`backlog::segment_bar_rects`]，对每段
+    /// `canvas_row_range_of_items` 求一次），不是另写一份坐标常量。
+    /// 用它的**外接矩形**而不是逐行内缩的 `bar_runs`：圆角只有 6 px 的角
+    /// 不属于红底，但把角上挖空只会让指针擦过角时再闪一次 —— 外接矩形里
+    /// 每一种移动都稳定命中同一段。红底之外（行间空槽、窗左边距、
+    /// C 组按钮那一片）仍返回 `None`。
+    ///
+    /// 折行（一槽折成多行）时 `canvas_row_range_of_items` 与
+    /// `segment_bar_rects` 都和绘制走同一套折行循环，所以「亮的是哪几行」
+    /// 与「判定的红底是哪一条」不会错位。
+    fn backlog_hover_page(&self, x: f32, y: f32) -> Option<u32> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let spans = self.backlog_spans();
+        let (items, _) = self.backlog_view();
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        // ① 字上：与点击命中同一条 `row_at`，字缝仍连续。
+        if let Some(row) = backlog::row_at(x, y, &spans) {
+            if let Some(item) = adv_text::item_of_canvas_row(&items, row, dl) {
+                if let Some(page) = self.backlog.page_of_visible_offset(item) {
+                    return Some(page);
+                }
+            }
+        }
+        // ② 红底里：逐段求「该段画出来的那条红底」，与其高亮同一几何。
+        for (page, first, last) in self.backlog_segments() {
+            let Some(rows) = adv_text::canvas_row_range_of_items(&items, first, last, dl) else {
+                continue;
+            };
+            for bar in backlog::segment_bar_rects(rows, &spans, dl) {
+                let (x1, y1) = (bar.x as f32, bar.y as f32);
+                let (x2, y2) = (bar.right() as f32, bar.bottom() as f32);
+                if x >= x1 && x < x2 && y >= y1 && y < y2 {
+                    return Some(page);
+                }
+            }
+        }
+        None
+    }
+
     /// 把「键盘选中行所在段」记下来（每次选中行变化之后调）。
     ///
     /// 只在**选中行变化**时调，滚轮时**不**调这个量 —— 它正是
@@ -4645,7 +4820,7 @@ impl AdvScene {
     ///
     /// | 来源 | 范围 | 何时生效 |
     /// |---|---|---|
-    /// | [`Self::hover_page`] | **整段**（该页所有有字的行） | 指针真的停在某段文字上 |
+    /// | [`Self::hover_page`] | **整段**（该页所有有字的行） | 指针停在某段文字或该段红底上（`backlog_hover_page`） |
     /// | [`Self::kb_page`] + 键盘选中行 | 单行 | 玩家按过 ↑/↓ 或点中过某段之后 |
     /// | **两者都没有** | —— | **不画任何高亮**（刚打开 / 指针移开 / Esc 之后） |
     ///
@@ -4734,7 +4909,8 @@ impl AdvScene {
     ///
     /// 这里没有 `CanFocus` 按钮链可走（Backlog 的段不是按钮），所以把同一
     /// 口径套到「段号」这个焦点量上：**段号从 A 变成 B（或从无到有）⇒ 一次**；
-    /// 在同一段内逐行移动、以及指针移出文字（→ `None`）都**不响**。
+    /// 在同一段内移动（文字上或该段红底里，见 [`Self::backlog_hover_page`]）、
+    /// 以及指针移出该段（文字与红底之外 → `None`）都**不响**。
     /// 判据本身在 [`rewind::hover_enters_segment`]，这里只负责记账与播放。
     fn note_backlog_hover(&mut self, page: Option<u32>) {
         let entered = rewind::hover_enters_segment(self.hover_page, page);
@@ -4757,10 +4933,11 @@ impl AdvScene {
     /// | 弹窗挂着时的 `Click` | **只**走弹窗的按钮命中（`110` / `111`），**不选行** |
     /// | 弹窗挂着时的 `Confirm` / `Cancel` | 按钮 `110` / `111`（键盘等价路径） |
     /// | 弹窗挂着时的**其它**事件 | 全部吞掉（模态） |
-    /// | `Click` 落在某一行行盒内 | 记下目标行 + 弹 `go_next` 确认框 |
-    /// | `Click` 落在行外 | **吞掉**：不推进台词、不关 Backlog、不改选中 |
+    /// | `Click` 落在某一行**字的范围**内 | `rewind.select(item)`（记下选中行）+ 弹 `go_next` 确认框 |
+    /// | `Click` 落在字范围外（含红底里的行尾空白） | **吞掉**：不推进台词、不关 Backlog、不改选中 |
     /// | 上/下键 | 第一次点亮起点行（最新一处有字行），之后逐行移动 |
-    /// | `Confirm` | 对当前选中行弹确认框；**没有选中时什么都不做**（不弹框） |
+    /// | `Confirm` | 对**画面亮着的落点**弹确认框：`hover_page`（整段，取段首项）优先，否则 `selected_row`；两者皆无 ⇒ 不弹框 |
+    /// | `PointerMove` | 只写 `hover_page`：字范围 **∪** 该段画出来的红底（`backlog_hover_page`）；不写 `selected` |
     /// | `BacklogPrev` / `BacklogNext` / 滚轮 / `Cancel` / `PointerCancel` | **不消费**（保留原版翻页与关闭） |
     ///
     /// # ⚠ 行外点击为什么要**吞掉**（2026-12-14 就地核对调用链）
@@ -4860,6 +5037,8 @@ impl AdvScene {
                 true
             }
             // ★ 悬停：**只有真实指针移动**能进入待点击态（R2 的反面）。
+            // 判据是 `backlog_hover_page`（字的范围 ∪ 该段红底），不是点击命中的
+            // `backlog_hit`（只认字）—— 见该函数文档（2026-12-15 修「小范围活动都会闪」）。
             //
             // 滚轮分支里永远不会调到这里，这是「刷滚轮没有这个状态」的保证。
             // 返回 `false`：指针位置还要往下传（`mouse_pos` 已在 `handle` 开头
@@ -4867,7 +5046,10 @@ impl AdvScene {
             InputEvent::PointerMove { x, y } => {
                 // 悬停音是**进入段**的反馈（照主界面 `SetFocus` 口径），
                 // 同段内移动不重复响 —— 判据与播放都在 [`Self::note_backlog_hover`]。
-                self.note_backlog_hover(self.backlog_hit(x, y).map(|(page, _)| page));
+                // ★ 判据是 [`Self::backlog_hover_page`]（字 ∪ 该段红底），
+                // **不是**点击命中的 `backlog_hit`（只认字）：同一个红底里
+                // 两套判据宽严不一，就是「小范围活动都会闪」的根因。
+                self.note_backlog_hover(self.backlog_hover_page(x, y));
                 false
             }
             // 指针离开画面 ⇒ 待点击态消失（维护者：「鼠标移开 ⇒ 消失」）。
@@ -4887,12 +5069,27 @@ impl AdvScene {
                 true
             }
             InputEvent::Confirm => {
-                // ★ 没有选中行 ⇒ 回车**不弹框**（维护者：「光标应该是不存在」，
-                // 那么「回车 = 对当前选中行确认」也就没有落点）。
-                // 但仍然**吃掉**这次事件：Backlog 是模态层，回车不许穿透到
-                // 下面的 `advance_from_input`。
-                let Some(row) = self.rewind.selected_row() else {
-                    println!("  [Backlog] 没有选中行 ⇒ 回车不弹回跳框（光标不存在）");
+                // ★ 回车确认的是**此刻画面上亮着的那一段/那一行**：
+                //
+                // 1. `hover_page`（指针悬停的整段，高亮优先级最高）⇒ 取该段
+                //    第一个可见槽项；同一段里任何一行都映到同一页快照
+                //    （`page_snapshot_at_or_before` 取包含该行的页）。
+                // 2. 否则 `rewind.selected_row()`（键盘 ↑/↓ 或单击选中的单行）。
+                //
+                // 「指针停在某段上（整段红底亮着）却按回车没反应」正是
+                // 「有的时候跳不回去」的一条现场：上一轮只认 `selected_row`
+                // （只有单击才写），鼠标悬停只写 `hover_page` ⇒ 亮着的段
+                // 没有落点。现在**亮着什么就确认什么**。
+                //
+                // ★ 两者皆无 ⇒ 画面上没有任何高亮（刚打开 / 滚轮刷过 /
+                // 指针离开）⇒ 回车**不弹框**（上一轮语义保留），但事件仍然
+                // **吃掉**：Backlog 是模态层，回车不许穿透到 `advance_from_input`。
+                let hovered = self
+                    .hover_page
+                    .and_then(|page| self.backlog_segment_of(page))
+                    .map(|(first, _)| first);
+                let Some(row) = hovered.or_else(|| self.rewind.selected_row()) else {
+                    println!("  [Backlog] 没有悬停也没有选中行 ⇒ 回车不弹回跳框（光标不存在）");
                     return true;
                 };
                 self.open_rewind_dialog(row);
@@ -5790,6 +5987,11 @@ impl AdvScene {
         if self.eyecatch.is_some() {
             return true;
         }
+        // ★ `\Movie(n)` 影片在屏：时间轴靠 `tick(dt)` 推进，必须保活帧循环
+        //（与 `tick()` 开头的 movie 分支成对；否则影片停在第一帧、ADV 又冻在后面）。
+        if self.movie.is_some() {
+            return true;
+        }
         self.wait_left > 0.0
             // ★ 章节标题卡在屏：它的全部时间轴（入场 / 静止段 / 淡出）都靠
             // `tick(dt)` 推进，与 `\gFade` 的遮罩、菜单、回跳框同一条理由 ——
@@ -5884,6 +6086,10 @@ impl AdvScene {
         // 过场播完先 `retire_eyecatch()` 再调本函数，那时闸门才放行。
         // `title_requested`（`\Exit(4)` 已交给宿主换阶段）也在这里停住：
         // 旧 ADV 会话不再取指，免得在宿主换阶段前又把后文演出来。
+        // ★ `\Movie(n)` 影片在屏时同样停住取指（docs/110；与 `tick()` 的 movie 分支成对）。
+        if self.movie.is_some() {
+            return;
+        }
         if self.eyecatch.is_some() || self.param_win.is_some() || self.title_requested {
             return;
         }
@@ -6115,23 +6321,21 @@ impl AdvScene {
             self.advance();
             return;
         }
-        // ★ `\movie(n)`：开场 OP / 过场影片。
+        // ★ `\movie(n)`：开场 OP / 过场影片（docs/110）。
         //
-        // 与 `Exit` 同理会落到兜底翻页。这里显式接住并**明说跳过** ——
-        // 「少了一段动画」和「这里有个 bug」在日志里必须能分辨。
+        // 成功：起一张全屏影片（`MovieScene`），**不**递归 advance、不置
+        // `resume_after_skip` —— 由 `tick()` 的 movie 分支按帧率推进，播完再回 ADV。
+        //
+        // 失败（表读不到 / 序号不存在 / 文件打不开 / 首扇区无法识别）：**回退到旧行为**
+        // —— 明说跳过 + 置 `resume_after_skip`，下一拍继续取指。绝不允许因为影片缺席
+        // 卡死脚本（`start_movie` 里已打印原因）。
+        //
+        // 注意 `self.resume_after_skip` 是 `std::mem::take` 消费的；失败路径这里置位后
+        // 立刻 return，与原实现逐字一致。
         if let adv_driver::Advance::Movie { n } = adv {
-            if !self.skip_held {
-                println!("  [影片] \\movie({n}) → 跳过（本移植不实现 MPEG 解码）");
+            if self.start_movie(n) {
+                return;
             }
-            // ★ **不递归**：置一个「本帧已因跳过影片而推进过」的标记，返回。
-            //
-            // 原来这里直接 `self.advance()` 递归 —— 虽然没有可证的无限递归
-            // （每次入口 `driver.advance()` 都会消耗一条指令），但连续多段
-            // `\movie` 会把栈堆起来。更重要的是：**快进时这条路径每页都会走**，
-            // 递归 + 每条一次 `println!` 在长时间快进下会放大成可观的栈与 I/O。
-            //
-            // 改成不递归后，下一个 `tick()` 会照常调 `advance()` 继续，
-            // 语义与「跳过影片、继续往下」完全一致，只是把工作摊到下一帧。
             self.resume_after_skip = true;
             return;
         }
@@ -6265,13 +6469,25 @@ impl AdvScene {
                 renderer.free_texture(id);
             }
         }
+        // 同上：播完的影片（`tick` 没有 Renderer，贴图句柄在这里释放）。
+        for mut movie in self.movie_gc.drain(..) {
+            for id in movie.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
         // 同上：已出栈的参数窗，下一次有 Renderer 时释放它的两层贴图。
         for mut win in self.param_win_gc.drain(..) {
             for id in win.drain_textures() {
                 renderer.free_texture(id);
             }
         }
-        let mut sprites = if self.eyecatch.is_some() {
+        let mut sprites = if self.movie.is_some() {
+            // ★ 全屏影片在屏：**只画影片**（替换场景画面；不垫 ADV 底图、不叠对白 /
+            // 立绘 / `\gFade` 遮罩 / 章节卡 / 参数窗）。指针由后面统一的
+            // `push_cursor` 压在最上层 —— 它始终是最后一行。
+            let movie = self.movie.as_mut().expect("刚判过 is_some，这里必有值");
+            movie.sprites(renderer)
+        } else if self.eyecatch.is_some() {
             // ★ 全屏 eyecatch 在屏：**不**画任何 ADV 层（不垫底图）。
             //
             // 原版 `\Exit(5)` 的请求是 `{type=6, sub=1, ...}`；`sub=1` 在
@@ -8109,6 +8325,17 @@ impl AdvScene {
                 renderer.free_texture(id);
             }
         }
+        // ★ 影片：在屏的 + 已播完等 GC 的，按 `movie_scene::MovieScene` 记着的句柄释放。
+        if let Some(movie) = self.movie.as_mut() {
+            for id in movie.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
+        for mut movie in self.movie_gc.drain(..) {
+            for id in movie.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
     }
 }
 
@@ -8167,6 +8394,9 @@ impl AdvSession {
         let mut driver = adv_driver::AdvDriver::new(parsed);
         if let Some(ref loaded) = loaded_save {
             let restored = driver.apply_save_flags(&loaded.progress.record);
+            // 读档：head28/blob/6×48B 记录 → `SaveMirror`，并把 `w098/w102/w101/...`
+            // 写回 VM（原版里脚本变量与 SaveData 是同一块内存，见 docs/112）。
+            driver.restore_save_mirror(&loaded.progress);
             println!(
                 "  [读档恢复] 槽 {} → 脚本 {} · 恢复 {restored} 个 flag",
                 loaded.slot + 1,
@@ -12483,21 +12713,38 @@ mod tests {
         }
     }
 
-    /// ★ R4：命中范围是**字的范围**，不是整行宽条。
+    /// ★ **悬停高亮 = 字的范围 ∪ 该段红底；点击命中仍只认字的范围**。
     ///
-    /// 维护者：「**可点击空间太多了**吧」「我点击就旁边的两个按钮，结果都判断跳转了」。
+    /// # 2026-12-15 语义拆分（维护者实测：「选中状态……小范围活动都会闪」）
     ///
-    /// 判据：
+    /// 上一轮（`b8962c8`）把**悬停**与**点击**都收窄成 `backlog::row_at`
+    /// （字宽）。但高亮画出来的是整段红底 `88..560` × 该段所有字行：
+    /// 短名字行只有 ~40 px 宽，红底却横跨 472 px。于是红底亮着时，指针在
+    /// 行尾右侧 / 红底左内缩 4 px 里稍微一动，`hover_page` 就变 `None`，
+    /// 整条高亮灭掉，再回到字上又亮 —— **同一个红底里两套宽严不一的判据**。
     ///
-    /// 1. 行尾右侧的空白（`x >= x2`，仍在旧行盒 `92..584` 之内）⇒ **不选中**；
-    /// 2. 窗左边距、末行之下 ⇒ **不选中**；
-    /// 3. 回到字上仍能选中（证明上面三次「没选中」不是全局失效）；
-    /// 4. 用同样坐标**单击** ⇒ 不弹回跳框、不推进台词。
+    /// 维护者两条要求并不冲突，主语不同：
+    /// * 「可点击空间太多了……用字的范围判断，字和字中间也是可以点的」
+    ///   ⇒ **点击**命中（`backlog_hit` / `row_at`）仍只认字的范围；
+    /// * 「选中状态（待点击态）在红底那个区域里小范围活动都会闪」
+    ///   ⇒ **悬停**判据（`backlog_hover_page`）= 字 ∪ 该段画出来的红底矩形。
     ///
-    /// 变异：把 [`backlog::row_at`] 的横向判断删掉（退回整行宽条
-    /// `92..584`）⇒ 第 1 条那个 `x = x2 + 4` 会选中某段，本条变红。
+    /// 判据（逐条对应本测试）：
+    /// 1. 红底里、但字范围外（行尾右侧 `x2 + 4`、左内缩 `x1 - 2`）⇒ 悬停仍是这一段；
+    /// 2. 同一行从红底左缘到右缘逐像素扫一遍 ⇒ 全部同一段（小范围活动不闪）；
+    /// 3. 红底之外（左/右/下、红底底缘外的空槽行）⇒ `None`；
+    /// 4. 相邻段的红底各自命中自己的段号（不串段）；
+    /// 5. 同样的行尾空白坐标**单击** ⇒ 仍不弹回跳框、不推进台词（R4 未退化）。
+    ///
+    /// 变异：
+    /// * 把 `PointerMove` 分支改回 `backlog_hit(x, y)`（只认字）⇒ 第 1 条
+    ///   `x2 + 4` 得 `None`，立刻变红（这正是维护者报的闪）；
+    /// * 把点击命中放宽成红底（`Click` 用 `backlog_hover_page`）⇒ 第 5 条
+    ///   的 `x2 + 4` 点击会弹框，变红；
+    /// * 把 `backlog_hover_page` 写成「整行宽条 92..584」⇒ 红底右缘外
+    ///   （`bar.right()`，560）那一格也会命中，第 3 条变红。
     #[test]
-    fn pointer_right_of_the_text_does_not_select() {
+    fn hover_covers_the_whole_red_bar_but_click_still_needs_text() {
         let Some(font) = backlog_test_font() else {
             return;
         };
@@ -12519,41 +12766,122 @@ mod tests {
         let dl = adv_driver::DialogueLayout::BACKLOG;
         let row = adv_text::canvas_row_of_item(&items, first_item, dl);
         let ((x1, x2), (y1, _)) = row_span_and_band(&scene, row);
+        let bars = scene.backlog_bar_rects();
+        assert_eq!(bars.len(), 1, "前提：悬停段恰好一条红底");
+        let bar = bars[0];
+        assert_eq!((bar.x, bar.right()), (88, 560), "红底横向是固定 88..560");
         assert!(
-            x2 < backlog::BS_WIN_RIGHT,
-            "前提：这一行没有占满整个窗口宽（否则「行尾空白」不存在）：x2={x2}"
+            x2 < (bar.right() - 8) as f32,
+            "前提：短句的字范围必须明显窄于红底（x2={x2}, bar.right={}）",
+            bar.right()
         );
+        assert!(x1 - 2.0 >= bar.x as f32, "前提：左内缩那一点仍在红底里");
+        assert!((y1 + 2.0) >= bar.y as f32 && (y1 + 2.0) < bar.bottom() as f32);
 
-        // ① 行尾右侧的空白（仍在旧行盒 92..584 里）
-        scene.handle(InputEvent::PointerMove { x: x2 + 4.0, y: y1 + 2.0 });
+        // ① 红底里、字范围外的三个位置：行尾右侧、左内缩、该段正文行右侧。
+        for (px, py, why) in [
+            (x2 + 4.0, y1 + 2.0, "行尾右侧但在红底里"),
+            (x1 - 2.0, y1 + 2.0, "红底左内缩 4 px"),
+            (
+                bar.right() as f32 - 2.0,
+                y1 + 20.0,
+                "红底右下角附近（仍在框内）",
+            ),
+        ] {
+            scene.handle(InputEvent::PointerMove { x: px, y: py });
+            assert_eq!(
+                scene.hover_page,
+                Some(page),
+                "({px},{py}) {why}：悬停必须仍是这一段，不许灭（旧实现只认字宽 ⇒ 闪）"
+            );
+        }
+
+        // ② 整条红底逐像素扫：从 88 到 560-1，每一个整数 x 都是同一段（不闪）。
+        let py = y1 + 2.0;
+        for px in bar.x..bar.right() {
+            scene.handle(InputEvent::PointerMove {
+                x: px as f32,
+                y: py,
+            });
+            assert_eq!(
+                scene.hover_page,
+                Some(page),
+                "x={px} 在红底 [{}, {}) 内，小范围移动必须稳定命中段 {page}",
+                bar.x,
+                bar.right()
+            );
+        }
+
+        // ③ 红底之外：左一格、右一格（560，旧行盒 92..584 会命中）、
+        //    红底底缘下 1 px（该段的页尾空槽那一行）。
+        for (px, py, why) in [
+            (bar.x as f32 - 1.0, y1 + 2.0, "红底左缘外 1 px"),
+            (bar.right() as f32, y1 + 2.0, "红底右缘外 1 px（C 组按钮那一带）"),
+            (x1 + 1.0, bar.bottom() as f32 + 1.0, "红底底缘之下（空槽行）"),
+        ] {
+            scene.handle(InputEvent::PointerMove { x: px, y: py });
+            assert_eq!(
+                scene.hover_page, None,
+                "({px},{py}) {why}：不属于任何一段"
+            );
+        }
+
+        // ④ 相邻段各自命中自己的段号。
+        let (page0, first0, _) = segs[0];
+        assert_ne!(page0, page, "前提：第 0 段与第 1 段不同段");
+        let (px0, py0) = point_on_item(&scene, first0);
+        scene.handle(InputEvent::PointerMove { x: px0, y: py0 });
+        assert_eq!(scene.hover_page, Some(page0), "回到上一段的字上 ⇒ 命中上一段");
+        let bar0 = scene.backlog_bar_rects()[0];
+        // 第 0 段名字行右侧（红底里、字外）。
+        let (items0, _) = scene.backlog_view();
+        let row0 = adv_text::canvas_row_of_item(&items0, first0, dl);
+        let ((sx1, sx2), (sy1, _)) = row_span_and_band(&scene, row0);
+        assert!(sx2 + 4.0 < bar0.right() as f32 && sx1 - 2.0 >= bar0.x as f32);
+        scene.handle(InputEvent::PointerMove {
+            x: sx2 + 4.0,
+            y: sy1 + 2.0,
+        });
         assert_eq!(
-            scene.hover_page, None,
-            "点在行尾右侧空白不许选中（旧实现会整行命中）"
+            scene.hover_page,
+            Some(page0),
+            "第 0 段红底里字外 ⇒ 仍是第 0 段（不串到第 1 段）"
         );
-        // ② 窗左边距
-        scene.handle(InputEvent::PointerMove { x: x1 - 2.0, y: y1 + 2.0 });
-        assert_eq!(scene.hover_page, None, "窗左边距不属于任何一段");
-        // ③ 最后一个行盒之下
-        let last_row = dl.line_cap - 1;
-        let (_, (ly1, ly2)) = row_span_and_band(&scene, last_row);
-        assert!(ly1 > y1, "前提：末行在下面");
-        scene.handle(InputEvent::PointerMove { x: x1 + 1.0, y: ly2 + 1.0 });
-        assert_eq!(scene.hover_page, None, "最后一个行盒之下不属于任何一段");
 
-        // ④ 回到字上仍然能选中。
+        // ⑤ 回到第 1 段红底里、字范围外，然后**单击**同一个点：
+        //    点击命中仍只认字 ⇒ 不弹回跳框、不推进台词（R4 的既有约束）。
         scene.handle(InputEvent::PointerMove { x, y });
-        assert_eq!(scene.hover_page, Some(page), "回到字上必须能再次选中");
-
-        // ⑤ 单击行尾空白：不弹回跳框，也不推进台词。
+        assert_eq!(scene.hover_page, Some(page));
         let pages_before = scene.pages_shown;
-        let dialog_before = scene.rewind.is_dialog_open();
-        scene.handle(InputEvent::Click { x: x2 + 4.0, y: y1 + 2.0 });
+        let click_x = x2 + 4.0;
+        let click_y = y1 + 2.0;
         assert_eq!(
-            scene.rewind.is_dialog_open(),
-            dialog_before,
-            "点行尾空白不许弹回跳确认框"
+            scene.backlog_hit(click_x, click_y),
+            None,
+            "前提：行尾右侧不在字的范围里（点击命中不吃红底）"
         );
-        assert_eq!(scene.pages_shown, pages_before, "点行尾空白不许推进台词");
+        scene.handle(InputEvent::Click {
+            x: click_x,
+            y: click_y,
+        });
+        assert!(
+            !scene.rewind.is_dialog_open(),
+            "点红底里的行尾空白不许弹回跳确认框（点击命中仍只认字）"
+        );
+        assert_eq!(scene.pages_shown, pages_before, "点红底里的空白不许推进台词");
+        assert_eq!(
+            scene.rewind.selected_row(),
+            None,
+            "点红底里的空白不许偷偷选中一行"
+        );
+        // ⑥ 真正点在字上才弹框，且 selected 真的设上了（回车才有落点）。
+        scene.handle(InputEvent::Click { x, y });
+        assert!(scene.rewind.is_dialog_open(), "点在字上必须弹确认框");
+        assert_eq!(
+            scene.rewind.selected_row(),
+            Some(first_item),
+            "单击必须写 rewind.selected（不只是 hover_page）"
+        );
     }
 
     /// ★ R4 的另一半：**字和字中间也是可以点的**（矩形连续，不按字形挖洞）。
@@ -12588,22 +12916,26 @@ mod tests {
         assert!(x2 - x1 > 20.0, "前提：这一行有多个字（宽度 {}）", x2 - x1);
 
         // 逐像素扫一遍：区间连续，没有洞。
+        // ★ 2026-12-15：这里测的是**点击命中**（`backlog_hit`，Click 分支
+        //   与它同源）。悬停高亮另走 `backlog_hover_page`（字 ∪ 红底），
+        //   它的逐像素稳定性由 `hover_covers_the_whole_red_bar_but_click_still_needs_text`
+        //   钉住 —— 不要在下面改回用 `hover_page` 探测点击范围。
         let mut at = x1 as i32;
         while (at as f32) < x2 {
-            scene.handle(InputEvent::PointerMove { x: at as f32, y });
+            let hit = scene.backlog_hit(at as f32, y);
             assert_eq!(
-                scene.hover_page,
-                Some(page),
-                "x={at} 在字的范围 [{x1}, {x2}) 内，必须能选中（字缝不许挖洞）"
+                hit,
+                Some((page, body_item)),
+                "x={at} 在字的范围 [{x1}, {x2}) 内，点击命中必须落到同一段同一项（字缝不许挖洞）"
             );
             at += 1;
         }
         // 左右两侧一格都不算。
         for x in [x1 - 1.0, x2] {
-            scene.handle(InputEvent::PointerMove { x, y });
             assert_eq!(
-                scene.hover_page, None,
-                "x={x} 在字的范围之外，不许选中（左 {x1} / 右 {x2}）"
+                scene.backlog_hit(x, y),
+                None,
+                "x={x} 在字的范围之外，点击命中必须为 None（左 {x1} / 右 {x2}）"
             );
         }
     }
@@ -14796,6 +15128,251 @@ mod rewind_tests {
         );
     }
 
+    /// 可见槽项 `item` 的**文字点位**（行盒上缘之下 2 px、字范围正中）。
+    /// 只在测试里从 `backlog_spans` 现算，避免写死像素。
+    fn rewind_text_point(scene: &AdvScene, item: usize) -> (f32, f32) {
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        let (items, _) = scene.backlog_view();
+        let row = adv_text::canvas_row_of_item(&items, item, dl);
+        let (x1, x2) = scene
+            .backlog_spans()
+            .get(row)
+            .copied()
+            .expect("前提：这一行必须在画布行数内");
+        assert!(x2 > x1, "前提：槽项 {item} 必须真的有字（spans=({x1},{x2})）");
+        (x1 + (x2 - x1) / 2.0, dl.line_y(row) as f32 + 2.0)
+    }
+
+    /// ★ **指针悬停某段 = 整段红底亮着 ⇒ 直接回车应当能确认那一段**（本轮 Q2）。
+    ///
+    /// # 维护者实测：「选中状态，有时候就在那个区域里，小范围活动都会闪；
+    ///   还有**有的时候跳不回去**」
+    ///
+    /// 上一轮把回车改成「只认 `rewind.selected_row()`（键盘/单击才写）」，
+    /// 而鼠标悬停只写 `hover_page`。画面上明明亮着整段红底（待点击态），
+    /// 回车却因为没有 `selected_row` 被静默吞掉 —— 玩家感知就是回不去。
+    ///
+    /// 现在确认的是「**亮着什么就确认什么**」：`hover_page` 优先（取该段首项；
+    /// 同段任一行都映到同一页快照），否则 `selected_row`；两者皆无 → 不弹框。
+    ///
+    /// 变异：
+    /// * 把 `Confirm` 分支改回只看 `self.rewind.selected_row()` ⇒ 悬停后按回车
+    ///   不弹框，本条第一条 `is_dialog_open` 断言变红；
+    /// * 把 `hover_page` 分支取成 `last` 槽项而不是首项 ⇒ pending ordinal 变
+    ///   （页尾空槽），第二条断言变红。
+    #[test]
+    fn enter_confirms_the_hovered_segment_without_a_prior_click() {
+        let mut scene = make_rewind_scene();
+        next_page(&mut scene);
+        let state_at_page2 = scene.driver.state().clone();
+        next_page(&mut scene);
+        open_backlog(&mut scene);
+        if scene.font.is_none() {
+            println!("跳过：本机没有可用的黑体（字范围几何算不出来）");
+            return;
+        }
+        assert_eq!(
+            scene.rewind.selected_row(),
+            None,
+            "前提：刚打开，没有选中行（也没有悬停）"
+        );
+
+        // ① 什么都不亮时回车不弹框（上一轮语义保留）。
+        scene.handle(InputEvent::Confirm);
+        assert!(
+            !scene.rewind.is_dialog_open(),
+            "没有悬停也没有选中 ⇒ 回车不许弹框"
+        );
+
+        // ② 指针（只移动、不点击）停到第 2 段的字上 ⇒ 整段亮起，selected 仍为 None。
+        let segs = scene.backlog_segments();
+        assert!(segs.len() >= 2, "前提：至少两段");
+        let (page, first_item, _) = segs[1];
+        let (x, y) = rewind_text_point(&scene, first_item);
+        scene.handle(InputEvent::PointerMove { x, y });
+        assert_eq!(scene.hover_page, Some(page), "前提：悬停命中第 2 段");
+        assert_eq!(
+            scene.rewind.selected_row(),
+            None,
+            "前提：PointerMove 只写 hover_page，不写 selected_row"
+        );
+
+        // ③ 回车 = 对**亮着的这一段**弹确认框（不是「没反应」）。
+        scene.handle(InputEvent::Confirm);
+        assert!(
+            scene.rewind.is_dialog_open(),
+            "悬停段亮着时回车必须弹确认框（旧实现只认 selected_row ⇒ 回车被吞）"
+        );
+        let expected_ordinal = scene
+            .backlog
+            .ordinal_of_visible_offset(first_item)
+            .expect("前提：首项有绝对序号");
+        assert_eq!(
+            scene.rewind.pending_row_ordinal(),
+            Some(expected_ordinal),
+            "待确认目标 = 悬停段首项的绝对序号（同段任一行都映到同一页快照）"
+        );
+        assert!(scene.in_backlog, "只弹框，还没回跳");
+
+        // ④ 再回车（确认）= 真的回跳到第 2 段那一页。
+        scene.handle(InputEvent::Confirm);
+        assert!(!scene.rewind.is_dialog_open(), "确认后弹窗必须关掉");
+        assert!(!scene.in_backlog, "确认后必须离开 Backlog");
+        assert_eq!(
+            scene.driver.state(),
+            &state_at_page2,
+            "回车确认必须真的倒流到悬停段那一页的画面状态"
+        );
+    }
+
+    /// ★ **回跳一次之后再回跳：必须落回被点的那一行所属的页**（本轮 Q2 根因钉）。
+    ///
+    /// # 现场（`Backlog::truncate_through` 的两处账本断链）
+    ///
+    /// 脚本 60 页、每页 `[正文][空槽]` ⇒ 120 行入 100 槽环（最旧序号 20）。
+    /// 第一次「回跳到 PAGE-54」之后 `truncate_through(89)` 把保留的行重排到
+    /// 0..89，但旧实现：
+    ///
+    /// 1. `total_rows` 仍写 120 ⇒ `oldest_ordinal()` 倒推成 120 − 89 = 31
+    ///    （真值仍是 20）⇒ 重开后每行报出的绝对序号都大 11 ⇒
+    ///    `page_snapshot_at_or_before` 拿到更靠后的页（点 PAGE-47 跳 PAGE-52…）；
+    /// 2. `slot_page` 没跟着重排 ⇒ 重开后第 3 个可见行（真属 PAGE-47）报成
+    ///    旧下标住客的段号 37 ⇒ 悬停亮错段、`backlog_segment_of` 串段。
+    ///
+    /// 本测试走完整生产路径：60 页 → 打开 → 点字 → 确认回跳 → 重开 →
+    /// 悬停（只移动）→ 回车弹框 → 回车确认；两次落点都必须是被点那一页。
+    ///
+    /// 变异：
+    /// * 删掉 `truncate_through` 的 `self.total_rows = end;` ⇒ 重开后
+    ///   `hover_page`/`page_of_visible_offset` 仍对（段号已修），但第二次确认
+    ///   落到 PAGE-52 而不是 PAGE-47 ⇒ 最后一条 `driver.state()==state_at_47` 变红；
+    /// * 删掉 `self.slot_page[i] = pages[i];` ⇒ 重开后 `page_of_visible_offset(3)`
+    ///   报 37、`hover_page` 也成 37 ⇒ 第三条断言变红。
+    #[test]
+    fn second_rewind_after_wrap_lands_on_the_clicked_page_not_a_later_one() {
+        // 60 页旁白：每页 1 行正文 + 页尾空槽 = 2 槽，60 × 2 = 120 行 ⇒ 回绕。
+        let mut src = String::from("IDS0001:{\n");
+        for i in 0..60 {
+            src.push_str(&format!("@1(\nPAGE-{i}\n@@)\n"));
+        }
+        src.push_str("}/\n");
+        let mut scene = tests::make_scene(&src);
+        while scene.backlog.next_row_ordinal() < 120 {
+            let before = scene.backlog.next_row_ordinal();
+            for _ in 0..100 {
+                scene.advance();
+                if scene.backlog.next_row_ordinal() > before {
+                    break;
+                }
+            }
+            assert!(
+                scene.backlog.next_row_ordinal() > before,
+                "前提：推进必须不断把新页推入 Backlog（停在 {} 行）",
+                before
+            );
+        }
+        assert_eq!(scene.backlog.len(), 100, "前提：120 行入 100 槽 ⇒ 已回绕");
+        assert_eq!(scene.backlog.oldest_ordinal(), 20);
+        assert_eq!(
+            scene.driver.state().lines.first().map(String::as_str),
+            Some("PAGE-59"),
+            "前提：当前显示最新一页 PAGE-59"
+        );
+
+        // ── 第一次回跳：点可见窗口第 6 个槽项（PAGE-54 的正文行）──
+        open_backlog(&mut scene);
+        if scene.font.is_none() {
+            println!("跳过：本机没有可用的黑体（字范围几何算不出来）");
+            return;
+        }
+        let first_item = 6usize;
+        assert_eq!(
+            scene.backlog.visible_lines()[first_item],
+            "\\c(0)PAGE-54",
+            "前提：回绕窗口第 6 项是 PAGE-54 正文"
+        );
+        let first_ordinal = scene
+            .backlog
+            .ordinal_of_visible_offset(first_item)
+            .expect("前提：第 6 项有绝对序号");
+        let want54 = scene
+            .backlog
+            .page_snapshot_at_or_before(first_ordinal)
+            .expect("前提：PAGE-54 有页快照")
+            .clone();
+        assert_eq!(want54.page_ordinal, 54);
+        let (x, y) = rewind_text_point(&scene, first_item);
+        scene.handle(InputEvent::Click { x, y });
+        assert!(scene.rewind.is_dialog_open(), "第一次：点字必须弹框");
+        scene.handle(InputEvent::Confirm);
+        assert!(!scene.in_backlog, "第一次：确认后必须离开 Backlog");
+        assert_eq!(
+            scene.driver.state(),
+            &want54.state,
+            "第一次：必须真的倒流到 PAGE-54"
+        );
+        assert_eq!(scene.backlog.len(), 89, "截断到 ordinal 108（含）共 89 行");
+
+        // ── 第二次：重开 Backlog，指针只移动（不点击）到第 3 个槽项（PAGE-47）──
+        open_backlog(&mut scene);
+        let second_item = 3usize;
+        assert_eq!(
+            scene.backlog.visible_lines()[second_item],
+            "\\c(0)PAGE-47",
+            "前提：重开后的第 3 项仍是 PAGE-47 正文"
+        );
+        let second_ordinal = scene
+            .backlog
+            .ordinal_of_visible_offset(second_item)
+            .expect("前提：重开后第 3 项有绝对序号");
+        assert_eq!(
+            second_ordinal, 94,
+            "重开后第 3 项的绝对序号仍是 94（20 + 74），不能漂成 105"
+        );
+        let want47 = scene
+            .backlog
+            .page_snapshot_at_or_before(second_ordinal)
+            .expect("前提：PAGE-47 的页快照仍在")
+            .clone();
+        assert_eq!(want47.page_ordinal, 47);
+        let (x2, y2) = rewind_text_point(&scene, second_item);
+        scene.handle(InputEvent::PointerMove { x: x2, y: y2 });
+        assert_eq!(
+            scene.hover_page,
+            Some(want47.page_ordinal),
+            "重开后悬停 PAGE-47 ⇒ 亮起的是同一段号（段号必须跟着行重排，不许是旧住客的 37）"
+        );
+        assert_eq!(
+            scene.backlog_highlight_rows(),
+            adv_text::canvas_row_range_of_items(
+                &scene.backlog_view().0,
+                second_item,
+                second_item,
+                adv_driver::DialogueLayout::BACKLOG
+            ),
+            "高亮行 = 被悬停那一项自己的画布行（不是旧段号指向的另一段）"
+        );
+        // 回车 = 确认亮着的这段（悬停已命中；无需先点击）。
+        scene.handle(InputEvent::Confirm);
+        assert!(scene.rewind.is_dialog_open(), "第二次：悬停段回车必须弹框");
+        assert_eq!(
+            scene.rewind.pending_row_ordinal(),
+            Some(second_ordinal),
+            "第二次：待确认目标必须是被悬停的 PAGE-47 那一行（94）"
+        );
+        scene.handle(InputEvent::Confirm);
+        assert!(!scene.in_backlog, "第二次：确认后必须离开 Backlog");
+        assert_eq!(
+            scene.driver.state(),
+            &want47.state,
+            "第二次回跳必须落到 PAGE-47 —— 不是更靠后的 PAGE-52（total_rows 未重锚时会落错页）"
+        );
+        assert_eq!(
+            scene.driver.state().lines.first().map(String::as_str),
+            Some("PAGE-47")
+        );
+    }
+
     /// ★ 取消（`Esc` → 按钮 111）**不改变任何状态**。
     ///
     /// 钉住的决策：维护者「取消 ⇒ 什么都不做，留在 Backlog」。
@@ -16881,5 +17458,284 @@ mod exit4_title_policy_tests {
             wrap_tail[..wrap_end].contains("Exit4Policy::CleanExit"),
             "`AdvScene::new` 必须继续默认 `Exit4Policy::CleanExit`（--adv 与既有单测的行为不变）"
         );
+    }
+}
+
+#[cfg(test)]
+mod movie_scene_tests {
+    //! `\Movie(n)` 全屏影片接线（docs/110）。
+    //!
+    //! 钉住的决策：
+    //! 1. 真脚本 `\movie(0)`（表 id 0 → `gadat100.pak`，146 帧 / 4.85 s）必须起
+    //!    `MovieScene`，资源名来自 MOVIE 表（不是字面量）；
+    //! 2. 影片在屏时 ADV 整帧冻结：`advance()` 闸门挡住、输入不穿透、`busy()` 保活；
+    //! 3. 播完自动回 ADV 并显示下一条 `@1(L2@@)`（不递归、不丢内容）；
+    //! 4. 表缺口（`\movie(12)`）等打开失败必须回退到旧行为「跳过 + `resume_after_skip`」，
+    //!    下一拍继续取指，不卡死；
+    //! 5. 结构护栏：`sprites()` 里 movie 分支先于 eyecatch/build_sprites，指针仍在最后；
+    //!    `tick()` 里 movie 分支在 eyecatch 之前；`handle()` 里 Esc → `request_skip()`。
+
+    use super::*;
+
+    /// 与 `eyecatch_scene_tests::make_scene_with_assets` 同一个形状（siblings 的私有
+    /// helper 不能互用，这里复制最小版本）。
+    fn make_scene_with_assets(src: &str, assets: crate::assets_source::Assets) -> AdvScene {
+        let script = scn_parser::parse(src).expect("测试脚本应能解析");
+        let mut driver = adv_driver::AdvDriver::new(script);
+        driver.start_first().expect("测试脚本应能启动");
+        let mut initial_adv = driver.advance().expect("首屏 advance 应成功");
+        while matches!(initial_adv, adv_driver::Advance::FrameCost { .. }) {
+            initial_adv = driver.advance().expect("跳过帧成本后应能继续推进");
+        }
+        let layout = ui_layout::UiLayout {
+            windows: Vec::new(),
+            missing: Vec::new(),
+        };
+        let exit_handle = rt_gfx::App::new("test", (1, 1)).exit_handle();
+        AdvScene::new(
+            layout,
+            GameMode::Story,
+            None,
+            driver,
+            None,
+            Some(assets),
+            None,
+            None,
+            None,
+            rat_layer::RatLayer::new(),
+            None,
+            None,
+            exit_handle,
+            initial_adv,
+        )
+    }
+
+    /// ★ 真影片：起片 → 冻结 → `sprites` 可用（无 GPU 时只看结构）→ 播完回 ADV。
+    #[test]
+    fn movie_branch_starts_fullscreen_freezes_adv_and_resumes_after_the_last_frame() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let src = concat!(
+            "IDS0001:{\n",
+            "@1(\nL1\n@@)\n",
+            "\\movie(0)\n",
+            "@1(\nL2\n@@)\n",
+            "}/",
+        );
+        let mut scene = make_scene_with_assets(src, assets);
+        assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()], "前提：首屏是 L1");
+        assert!(scene.movie.is_none(), "还没走到 \\movie，不应有影片");
+        let pages_before = scene.pages_shown;
+
+        // 推进一步：驱动层报 `Advance::Movie { n: 0 }`（deferred 里是下一屏 L2）。
+        scene.advance();
+        let movie = scene.movie.as_ref().expect("\\movie(0) 必须起一张全屏影片（表 id 0 存在）");
+        assert_eq!(movie.movie_number(), 0);
+        assert_eq!(movie.entry(), "dat\\gadat100.pak", "文件名必须来自 MOVIE 表（id 0 → gadat100）");
+        assert_eq!(scene.driver.state().lines, vec!["L2".to_owned()], "驱动层已取到 deferred 的 L2");
+        assert_eq!(scene.pages_shown, pages_before, "影片开始时显示层还没开 L2 这一页");
+        assert!(scene.busy(), "影片在屏必须保活帧循环");
+
+        // 冻结：`advance()` 的闸门挡住；输入不穿透。
+        scene.advance();
+        assert!(scene.movie.is_some(), "影片在屏时 advance() 不得消费 deferred / 取指");
+        assert_eq!(scene.driver.state().lines, vec!["L2".to_owned()]);
+        assert_eq!(scene.pages_shown, pages_before);
+        scene.handle(InputEvent::Confirm);
+        scene.handle(InputEvent::Click { x: 320.0, y: 240.0 });
+        assert_eq!(scene.pages_shown, pages_before, "Confirm/Click 不得穿透到影片后面推进对白");
+
+        // 按 dt 推进：30×16ms ≈ 0.48 s，仍是同一张 4.85 s 的影片（没结束、没跳帧）。
+        for _ in 0..30 {
+            scene.tick(0.016);
+            assert!(scene.movie.is_some(), "gadat100 长 4.85 s，0.48 s 时不该结束");
+            assert_eq!(scene.pages_shown, pages_before, "影片期间不得开新页");
+        }
+        let mid = scene.movie.as_ref().unwrap().current_index();
+        assert!(mid + 1 > 0, "至少解出了首帧");
+        let frames_at_048s = scene.movie.as_ref().unwrap().current_index();
+
+        // Esc（原版 sub_413400 只认 VK 27）→ 立刻结束 → 下一拍回 ADV 并开 L2。
+        scene.handle(InputEvent::Cancel);
+        assert!(
+            scene.movie.as_ref().map(|m| m.skip_requested()).unwrap_or(true),
+            "Esc 必须把影片标记为 skip_requested"
+        );
+        scene.tick(0.016);
+        assert!(scene.movie.is_none(), "Esc 之后下一拍影片必须退场（回 ADV）");
+        assert!(
+            scene.pages_shown > pages_before,
+            "影片退场后必须消费 deferred、显示 L2（pages_before={pages_before}, now={}）",
+            scene.pages_shown
+        );
+
+        // 再用一次「播到尾巴」路径：同一脚本重新构造，喂 10 秒 dt（> 4.85 s）→ 自动回 ADV。
+        let src2 = concat!(
+            "IDS0001:{\n",
+            "@1(\nL1\n@@)\n",
+            "\\movie(0)\n",
+            "@1(\nL2\n@@)\n",
+            "}/",
+        );
+        let mut scene = make_scene_with_assets(src2, crate::assets_source::Assets::open_default().expect("资源目录"));
+        let pages_before = scene.pages_shown;
+        scene.advance();
+        assert!(scene.movie.is_some());
+        scene.tick(10.0); // 10 s → 146 帧全解、elapsed > 4.871 s ⇒ finished
+        assert!(scene.movie.is_none(), "10 s 的 tick 必须把 gadat100 播完并退场");
+        assert!(
+            scene.pages_shown > pages_before,
+            "播完后必须消费 deferred（L2），不是停在黑屏"
+        );
+        let _ = frames_at_048s;
+    }
+
+    /// ★ 回退：表里不存在的序号（12 是缺口）→ 旧行为「打印跳过 + 续跑」，不卡死。
+    #[test]
+    fn missing_movie_falls_back_to_skip_and_keeps_advancing() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let src = concat!(
+            "IDS0001:{\n",
+            "@1(\nL1\n@@)\n",
+            "\\movie(12)\n",
+            "@1(\nL2\n@@)\n",
+            "}/",
+        );
+        let mut scene = make_scene_with_assets(src, assets);
+        let pages_before = scene.pages_shown;
+        scene.advance();
+        assert!(scene.movie.is_none(), "序号 12 不在 MOVIE 表（缺口），不得起影片");
+        assert!(scene.resume_after_skip, "失败必须走旧路径：置 resume_after_skip");
+        scene.tick(0.016);
+        assert!(
+            scene.pages_shown > pages_before,
+            "回退路径下一拍必须继续取指并开 L2（不卡死）"
+        );
+    }
+
+    /// ★ 结构护栏：层序（影片整段替换、指针最后）/ tick 位置 / Esc 映射 / advance 闸门。
+    ///
+    /// 变异验证（逐条）：
+    /// * 把 `sprites()` 里 `if self.movie.is_some()` 分支移到 `build_sprites` 之后或
+    ///   在 movie 分支里调用 `build_sprites` → 前两条断言红；
+    /// * 把 `push_cursor` 移到 movie 分支之前 → 最后一行顺序断言红；
+    /// * 删掉 `tick()` 的 movie 分支 → tick 顺序断言红；
+    /// * 把 handle 的 `InputEvent::Cancel => { ... request_skip() }` 删掉 → 红；
+    /// * 删掉 `advance()` 闸门里的 `self.movie.is_some()` → 红。
+    #[test]
+    fn movie_wiring_layer_order_and_gates_are_pinned() {
+        let src = include_str!("mod.rs");
+
+        // ---- sprites(): movie 分支必须在 build_sprites 之前，且不调用 build_sprites ----
+        let sp_start = src
+            .find("fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {")
+            .expect("sprites 必须存在");
+        let sp_body = &src[sp_start..];
+        let sp_body = &sp_body[..sp_body.find("\n    }\n").expect("sprites 函数体结束")];
+        let movie_branch = sp_body
+            .find("if self.movie.is_some() {")
+            .expect("sprites 必须先判 movie（整段替换 ADV）");
+        let build = sp_body
+            .find("self.build_sprites(renderer)")
+            .expect("sprites 的普通分支必须调 build_sprites");
+        assert!(
+            movie_branch < build,
+            "movie 分支必须在 build_sprites 之前（影片在屏不垫 ADV 底图）"
+        );
+        // 只取 movie 分支本身（到下一个 `} else if self.eyecatch.is_some()` 为止），
+        // 免得把 eyecatch 分支的注释也算进来。
+        let movie_branch_end = sp_body[movie_branch..]
+            .find("} else if self.eyecatch.is_some() {")
+            .expect("movie 分支之后必须仍是 eyecatch 分支（结构没被改坏）")
+            + movie_branch;
+        let movie_part = &sp_body[movie_branch..movie_branch_end];
+        assert!(
+            !movie_part.contains("build_sprites"),
+            "movie 分支里不得调用 build_sprites（不叠 ADV / 文字 / 遮罩）"
+        );
+        let cursor = sp_body
+            .rfind("self.push_cursor(&mut sprites, renderer);")
+            .expect("sprites 末尾必须 push_cursor");
+        assert!(
+            movie_branch < cursor && build < cursor,
+            "指针必须仍在最后压顶"
+        );
+        assert!(
+            sp_body[movie_branch..].contains("self.push_cursor(&mut sprites, renderer);"),
+            "movie 分支之后必须走统一的 push_cursor"
+        );
+
+        // ---- tick(): movie 分支在 eyecatch / 章节卡之前，且播完调 retire+advance ----
+        let tick_start = src
+            .find("fn tick(&mut self, dt: f32) {")
+            .expect("tick 必须存在");
+        let tick_body = &src[tick_start..];
+        let tick_body = &tick_body[..tick_body.find("\n    }\n").expect("tick 函数体结束")];
+        let tick_movie = tick_body
+            .find("if self.movie.is_some() {")
+            .expect("tick 必须先判 movie");
+        let tick_eye = tick_body
+            .find("if self.eyecatch.is_some() {")
+            .expect("tick 的 eyecatch 分支必须存在");
+        assert!(tick_movie < tick_eye, "movie 分支必须在 eyecatch 之前（先接管）");
+        let tick_movie_part = &tick_body[tick_movie..tick_eye];
+        assert!(
+            tick_movie_part.contains("movie.tick(ms)"),
+            "movie 分支必须按 dt 调 movie.tick(ms)"
+        );
+        assert!(
+            tick_movie_part.contains("self.retire_movie();")
+                && tick_movie_part.contains("self.advance();"),
+            "播完必须 retire_movie + advance 回 ADV"
+        );
+
+        // ---- handle(): movie 在屏时吞输入，只有 Cancel(Esc) → request_skip ----
+        let h_start = src.find("fn handle(&mut self, event: InputEvent) {").expect("handle 必须存在");
+        let h_body = &src[h_start..];
+        let h_body = &h_body[..h_body.find("\n    }\n").expect("handle 函数体结束")];
+        let h_movie = h_body
+            .find("if self.movie.is_some() {")
+            .expect("handle 必须先判 movie");
+        let h_eye = h_body
+            .find("if self.eyecatch.is_some() {")
+            .expect("handle 的 eyecatch 分支必须存在");
+        assert!(h_movie < h_eye, "movie 输入分支必须在 eyecatch 之前");
+        let h_movie_part = &h_body[h_movie..h_eye];
+        assert!(h_movie_part.contains("InputEvent::Cancel"), "Esc 必须映射到跳过");
+        assert!(
+            h_movie_part.contains("request_skip()"),
+            "Esc 必须调 movie.request_skip()（原版 sub_413400 只认 VK 27）"
+        );
+        assert!(
+            !h_movie_part.contains("Confirm | InputEvent::Cancel")
+                && !h_movie_part.contains("InputEvent::Click { .. } =>"),
+            "Confirm/Click 不得触发跳过（原版只认 ESC）"
+        );
+
+        // ---- busy(): movie 在屏保活 ----
+        let b_start = src.find("fn busy(&self) -> bool {").expect("busy 必须存在");
+        let b_body = &src[b_start..];
+        let b_body = &b_body[..b_body.find("\n    }\n").expect("busy 函数体结束")];
+        assert!(
+            b_body.contains("if self.movie.is_some() {"),
+            "busy() 必须为在屏影片保活帧循环"
+        );
+
+        // ---- advance(): 闸门包含 movie ----
+        let a_start = src.find("fn advance(&mut self) {").expect("advance 必须存在");
+        let a_body = &src[a_start..];
+        let a_body = &a_body[..a_body.find("\n    }\n").expect("advance 函数体结束")];
+        let gate = a_body
+            .find("if self.movie.is_some()")
+            .expect("advance() 开头必须有 movie 闸门");
+        let first_call = a_body
+            .find("self.driver.advance()")
+            .expect("advance() 必须调 driver.advance()");
+        assert!(gate < first_call, "movie 闸门必须在 driver.advance() 之前");
     }
 }

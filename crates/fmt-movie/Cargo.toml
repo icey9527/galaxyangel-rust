@@ -1,0 +1,14 @@
+[package]
+name = "fmt-movie"
+version.workspace = true
+edition.workspace = true
+# 依赖的纯 Rust MPEG 解码器要求 rustc >= 1.95（本仓库实际工具链为 1.100）。
+rust-version = "1.95"
+license.workspace = true
+description = "游戏 gadat1xx.pak（MPEG-1 Program Stream）→ RGBA 帧的纯 Rust 解码层"
+
+[dependencies]
+# 纯 Rust MPEG-1 (ISO/IEC 11172-2) / MPEG-2 视频解码器（MIT）。
+# 可编译进二进制：不调外部 ffmpeg.exe、不链接系统 ffmpeg 库、不 spawn 子进程。
+# 之所以选它见 docs/110-影片播放与MPEG解码.md。
+oxideav-mpeg12video = "0.0.15"

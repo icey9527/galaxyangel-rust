@@ -32,3 +32,5 @@ fmt-font = { path = "crates/fmt-font" }
 rt-vm = { path = "crates/rt-vm" }
 rt-gfx = { path = "crates/rt-gfx" }
 fmt-save = { path = "crates/fmt-save" }
+# 影片：gadat1xx.pak（MPEG-1 PS）→ RGBA 帧。纯 Rust 解码器编进二进制（docs/110）。
+fmt-movie = { path = "crates/fmt-movie" }

@@ -678,21 +678,71 @@ impl Backlog {
     /// 所以这里按时间顺序把保留的行**重排进 0..keep**，把环恢复成
     /// 「未回绕」的标准形态。行数上限 100，搬运成本可忽略。
     ///
-    /// 绝对序号（`total_rows`）**不减**：截断只丢弃「未来」，不改变
-    /// 已发生行的编号，否则快照里的 `row_ordinal` 全部要重算。
+    /// # ★ 绝对序号必须重新锚定（修「回跳一次之后再回跳跳到别的页」）
+    ///
+    /// `total_rows` 是「**下一次推入**会拿到的绝对序号」，`oldest_ordinal()` 与
+    /// `ordinal_of_slot()` 都由它 **倒推**（`oldest = total_rows - len`）。
+    /// 截断把 **未来** 的行丢掉了（`len` 变小），却把 `total_rows` 留在
+    /// 「曾经推过多少行」—— 回绕后截断就会让倒推出来的最旧序号**往后错**：
+    ///
+    /// ```text
+    /// 60 页 × 2 行 = 120 行，环 100 ⇒ oldest=20；
+    /// 回跳到 ordinal 110（keep = 110 - 20 + 1 = 91）之后：
+    ///   真值：保留行仍是 absolute 20..110，下一行应是 111
+    ///   错值：total_rows 还写 120 ⇒ oldest = 120 - 91 = 29
+    ///         ⇒ 每一行报出来的序号都比真实值大 9
+    ///         ⇒ page_snapshot_at_or_before 拿到更靠后的页快照
+    ///         ⇒ 再回跳时落到别的页（玩家：「有的时候跳不回去」）
+    /// ```
+    ///
+    /// 所以截断后把 `total_rows` 重新锚回 `oldest + keep`：保留行的绝对序号
+    /// **一个都不变**（仍等于最旧序号 + 槽内时间序），但下一行从 `end` 续号；
+    /// 快照环同时在 `retain(row_ordinal < end)` 里丢掉了未来页，新页从 `end`
+    /// 开始编号不会与旧快照撞号。
+    ///
+    /// # ★ 段号 `slot_page` 必须跟着行一起搬（修「回跳之后高亮/命中串段」）
+    ///
+    /// `slots` / `large_bits` / `slot_page` 是**同下标的三份并行数组**。
+    /// 回绕后行在环里是两段，重排时只搬前两份、把 `slot_page` 留在原下标上，
+    /// 就等于给每一行重新贴了一张**别人家的段号**：
+    ///
+    /// * 回跳（`truncate_through`）之后段号不再随行 —— 相邻两行可能被认成
+    ///   两段、同一页的行可能被拆到两个段号里；
+    /// * 悬停/键盘高亮按「段号 → 第一段同号行」反查
+    ///   （[`crate::modes::adv::AdvScene::backlog_highlight_rows`] 走
+    ///   `backlog_segment_of`），于是高亮会落在**另一页**上或整个消失；
+    /// * 滚轮钉回同一段（`restore_backlog_anchor`）也拿 `segment_of_page`
+    ///   找落点，钉到的是错的行。
+    ///
+    /// 所以第三份数组与行**逐下标一起搬**；保留区之外的槽位清成 0（它们
+    /// 不会被 `visible_slot_index` 交出来，清掉只是让诊断值确定）。
+    /// `page_seq` 不回退：段号是「本局唯一」的内容身份，回退会让新页复用旧号。
     ///
     /// 返回实际保留的行数。
     pub(crate) fn truncate_through(&mut self, keep: usize) -> usize {
         let oldest = self.oldest_ordinal();
         let all = self.history();
         let keep = keep.min(all.len());
+        // `slot_page` 与 `history()` 同一套时间顺序遍历（最旧 → 最新）。
+        let pages: Vec<u32> = (0..all.len())
+            .map(|chrono| {
+                let idx = if self.wrapped {
+                    (self.write + chrono) % Self::RING
+                } else {
+                    chrono
+                };
+                self.slot_page[idx]
+            })
+            .collect();
         for i in 0..keep {
             self.slots[i] = all[i].0.clone();
             self.large_bits[i] = all[i].1;
+            self.slot_page[i] = pages[i];
         }
         for i in keep..Self::RING {
             self.slots[i].clear();
             self.large_bits[i] = false;
+            self.slot_page[i] = 0;
         }
         self.write = keep % Self::RING;
         self.wrapped = keep >= Self::RING;
@@ -704,6 +754,10 @@ impl Backlog {
         // 上界是**保留区间的末端**（绝对序号），超过它的页整页都已被丢弃。
         let end = oldest + keep as u64;
         self.snapshots.retain(|snap| snap.row_ordinal < end);
+        // ★ 保留行的绝对序号 = oldest + i（i = 重排后的槽下标）。
+        // `total_rows` 是「下一行的序号」= end；不重锚会让 oldest_ordinal()
+        // 倒推成 total_rows - len，整段保留行的序号全部漂移。
+        self.total_rows = end;
         keep
     }
 
@@ -2037,6 +2091,98 @@ mod rewind_tests {
             bl.history(),
             before[..5].to_vec(),
             "保留的必须是**最旧**那 5 行，且顺序不变"
+        );
+    }
+
+    /// ★ 回绕之后截断：**段号 `slot_page` 必须跟着行一起重排**（不能留在旧下标上）。
+    ///
+    /// 这是真实玩家的「读完 60 页 → 打开 Backlog → 回跳到中段 → 再打开」路径：
+    /// `truncate_through` 把保留的行按时间顺序搬回 0..keep，第三份并行数组
+    /// `slot_page` 若没搬，就会给重排后的每一行贴上**旧下标住客**的段号。
+    ///
+    /// 每页 `push_one` = 正文 + 页尾空槽（2 行），60 页 = 120 行 ⇒ 回绕后
+    /// 最旧行绝对序号 = 20。走到「打开 → 回跳到 ordinal 110」再重开：
+    /// 可见的仍是 ordinal 93..109，它们的真实段号是 `ordinal / 2`
+    /// （47..54）。变异：把 `truncate_through` 里 `self.slot_page[i] = pages[i];`
+    /// 删掉 ⇒ `page_of_visible_offset(1)` 变成 `Some(37)`（旧下标 74 的住客），
+    /// 第一条断言立刻变红；`visible_segments` 也会整体错成 37..44。
+    #[test]
+    fn truncate_after_wrap_repacks_segment_ids_with_the_rows() {
+        let mut bl = Backlog::new();
+        for page in 0..60u32 {
+            push_one(&mut bl, page);
+        }
+        assert!(bl.cursors().2, "前提：文本环必须已经回绕");
+        assert_eq!(bl.oldest_ordinal(), 20, "120 行、环 100 ⇒ 最旧行序号 20");
+        assert!(bl.open());
+        // 回跳落点：可见窗口第 8 行的绝对序号（由生产换算取得，不手写游标数学）。
+        let target_ordinal = bl
+            .ordinal_of_visible_offset(8)
+            .expect("前提：打开后有第 8 个可见行");
+        assert_eq!(target_ordinal, 110, "前提：回绕后第 8 行 = 绝对序号 110");
+        let oldest = bl.oldest_ordinal();
+        let keep = (target_ordinal - oldest + 1) as usize;
+        assert_eq!(bl.truncate_through(keep), 91, "只保留到被点那一行为止");
+        assert!(!bl.cursors().2, "重排之后环回到未回绕形态");
+        assert_eq!(
+            bl.oldest_ordinal(),
+            20,
+            "截断只丢未来：最旧行的绝对序号仍是 20（不能倒推成 total_rows - len = 29）"
+        );
+        assert_eq!(
+            bl.next_row_ordinal(),
+            111,
+            "下一行的绝对序号 = 保留区末端（被点行 110 的下一条），新快照从这里续号"
+        );
+
+        // 与生产同一条重开路径（`open()` 重新定位读游标）。
+        assert!(bl.open(), "截断后的历史必须还能打开");
+        let read = bl.cursors().1;
+        for offset in 0..17usize {
+            let ordinal = bl
+                .ordinal_of_visible_offset(offset)
+                .unwrap_or_else(|| panic!("重开后第 {offset} 个可见行必须有绝对序号"));
+            assert_eq!(
+                ordinal,
+                93 + offset as u64,
+                "重开后第 {offset} 个可见行是槽 {read} + {offset}，绝对序号仍是原值"
+            );
+            // 每页 2 行（正文在前、空槽在后）⇒ 页号 = ordinal / 2，段号与页号同序。
+            let page = (ordinal / 2) as u32;
+            assert_eq!(
+                bl.page_of_visible_offset(offset),
+                Some(page),
+                "重开后第 {offset} 个可见行（绝对序号 {ordinal}）的段号必须是 {page}，\
+                 不能是重排前住在同一下标上的旧段号"
+            );
+            // 奇数序号是本页的页尾空槽：真实文字为空。
+            if ordinal % 2 == 0 {
+                assert_eq!(bl.history()[read + offset].0, format!("\\c(0)P{page}"));
+            }
+        }
+        let lines = bl.visible_lines();
+        let blank = crate::modes::adv::rewind::blank_rows(&lines);
+        let segments = bl.visible_segments(&blank);
+        assert_eq!(
+            segments.len(),
+            8,
+            "重开后有字的行是 ordinal 94,96,…,108 共 8 行，每行各自成一页：{segments:?}"
+        );
+        assert_eq!(
+            segments.first().map(|s| s.0),
+            Some(47),
+            "首个有字段必须是 ordinal 94 所属的 47，不是旧下标住客的 37：{segments:?}"
+        );
+        assert_eq!(
+            segments.last().map(|s| s.0),
+            Some(54),
+            "最后一个有字段是 54（ordinal 108）：{segments:?}"
+        );
+        // 关键反例：旧实现下重开后第 1 个可见行（ordinal 94）的段号会错成 37。
+        assert_ne!(
+            bl.page_of_visible_offset(1),
+            Some(37),
+            "94 号行属于第 47 页；37 是重排前住在 74 号槽的旧行段号（错贴）"
         );
     }
 
