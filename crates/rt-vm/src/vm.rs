@@ -503,6 +503,54 @@ impl Vm {
         self.vars.insert(name.to_string(), v);
     }
 
+    /// 按**变量名**写值 —— 原版 `sub_41E490` @ `0x0041E490` 的写入侧。
+    ///
+    /// # 机器码
+    /// ```asm
+    /// 0041E49B  push 3 / push 0x4E2F48("flg") / push 变量名 / call 0x4A0960  ; _strnicmp
+    /// 0041E4CE  push 2 / push 0x4E2F44("b4")  / ...
+    /// 0041E4FD  push 2 / push 0x4E2F40("b2")  / ...
+    /// 0041E52C  push 2 / push 0x4E2F3C("b8")  / ...
+    /// ```
+    /// 四个前缀（`0x4E2F3C..0x4E2F48` 四条相邻 C 串：`b8` `b4` `b2` `flg`）逐个试，
+    /// 命中后 `atoi(名+前缀长)` 取下标再写存储；四条都不中就退到 `w###` 直接写，
+    /// 再不然**什么都不写**。
+    ///
+    /// 所以写侧认得的前缀集合与读侧 [`Vm::resolve_var_word`] **一一对应** ——
+    /// 这正是 `\TimeCheck` 能把结果码写进 `w004` / `flg0011` 的依据。
+    pub fn set_var_named(&mut self, name: &str, v: i64) {
+        let trimmed = name.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        // flgNNNN：位图，只写最低位，**保留同字节其它位**。
+        if let Some(rest) = lower.strip_prefix("flg") {
+            if let Ok(idx) = rest.parse::<usize>() {
+                let key = format!("flg{idx:04}");
+                let cur = self.var_canonical(&key, trimmed);
+                self.set_var(&key, (cur & !1) | (v & 1));
+                return;
+            }
+        }
+        // b8 / b4 / b2：位域，写 N 位、保留高位。
+        for (prefix, bits) in [("b8", 8u32), ("b4", 4), ("b2", 2)] {
+            if let Some(rest) = lower.strip_prefix(prefix) {
+                if let Ok(idx) = rest.parse::<usize>() {
+                    let key = format!("{prefix}{idx:03}");
+                    let cur = self.var_canonical(&key, trimmed);
+                    let mask = (1i64 << bits) - 1;
+                    self.set_var(&key, (cur & !mask) | (v & mask));
+                    return;
+                }
+            }
+        }
+        // wNNN：3 位数字，整值写（原版要求**恰好** 3 位，同读侧）。
+        if lower.starts_with('w')
+            && lower.len() == 4
+            && lower[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            self.set_var(&lower, v);
+        }
+    }
+
     /// 全部变量（存档 / 调试用）。
     pub fn vars(&self) -> &HashMap<String, i64> {
         &self.vars

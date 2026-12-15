@@ -2524,11 +2524,62 @@ impl AdvDriver {
                 //
                 // 同一组里 `\ItemWin`（码 16）/ `\SaveEnable`（码 27）等原版都不清
                 // 锁存位，保持原样即可。
+                // ★ `\TimeCheck(HH:MM, var)` —— **不是条件跳转**，也不是 HUD。
+                //
+                // # 机器码（`sub_4208D0` @ `0x004208D0`，98 字节，逐条核过）
+                // ```asm
+                // 004208DF  call 0x41F2D0                 ; 取 arg1 到 [esi+8F8h]
+                // 004208E4  mov al,[esi+8F8h] / mov cl,[esi+8F9h]      ; "HH"
+                // 004208F2  lea ebp,[esi+8F8h]            ; ★ 参数缓冲**指针**（此刻装 arg1）
+                // 00420913  call [0x4D33D8] = IsBadWritePtr(&本地时间,3)
+                // 0042091D  mov eax,[edi+308h] / add eax,278h          ; 游戏时钟 3 字节
+                // 00420928  mov cx,[eax] / mov dl,[eax+2]              ; 拷进本地 {day,h,m}
+                // 0042094A  lea edx,[esi+8FBh]                        ; arg1+3 = "MM"
+                // 00420950  lea eax,[eax+eax*2] / lea eax,[eax+eax*4]  ; 15*HH
+                // 00420957  lea edi,[ecx+eax*4]                       ; edi = MM + 60*HH（现时刻）
+                // 0042095A  call 0x4954EE(esi+8FBh) → atoi            ; MM 字面量
+                // 00420966  call 0x4954EE(arg1)      → atoi            ; HH 字面量
+                // 00420974  lea ebx,[ebx+ecx*4]                       ; ebx = MM + 60*HH（字面量）
+                // 00420979  call 0x41DE30                             ; 解析 arg2 到同一缓冲（变量名）
+                // 0042097E  cmp edi, ebx
+                // 00420984  push 1 / push ebp / call 0x41E490         ; 相等 → 1
+                // 00420996  push 2 / push ebp / call 0x41E490         ; 大于 → 2
+                // 004209A8  push 3 / push ebp / call 0x41E490         ; 小于 → 3
+                // ```
+                //
+                // ## 三个坑
+                // 1. **2 = 大于、3 = 小于**（`cmp edi,ebx` 后 `jbe` 落到 `push 3`，
+                //    所以「当前 < 字面量」写 3）。别按 1/2/3 的自然序写成 `if lt {2}`。
+                // 2. 只比 **HH*60+MM**，**完全不看 day** —— 跨天也只比一天内的时刻，
+                //    这是原版语义（`docs/51` §三）。
+                // 3. `ebp` 指向参数缓冲，`0x41DE30` 之后里面才是**变量名**；
+                //    时间那两位是在 `0x41DE30` **之前**读的。所以两个参数
+                //    位置固定：arg1=时间串、arg2=变量名。
+                //
+                // 真正的分支由脚本自己的 `[ w004 == 2 ]{ ... }` 做（全库 13 处
+                // `\TimeCheck` 全是这么用的）。
+                Action::TimeCheck { time, var } => {
+                    let now_min = self.state.time_minutes.unwrap_or(0);
+                    // 只取一天内的时刻；`rem_euclid` 让负值（`\TimeAdd(-0:15)`）也落在 0..1440。
+                    let now = i64::from(now_min.rem_euclid(24 * 60));
+                    // 原版走 `atoi`，解析失败即 0（`atoi("") == 0`），这里照抄。
+                    let literal = i64::from(parse_time_minutes(&time).unwrap_or(0));
+                    let code: i64 = if now == literal {
+                        1
+                    } else if now > literal {
+                        2
+                    } else {
+                        3
+                    };
+                    if let Some(name) = var.as_deref() {
+                        self.vm.set_var_named(name, code);
+                    }
+                    self.side_effects += 1;
+                }
                 Action::BMove { .. }
                 | Action::SaveLabel { .. }
                 | Action::ItemWin { .. }
                 | Action::ParamWin
-                | Action::TimeCheck { .. }
                 | Action::SaveEnable { .. } => {
                     self.side_effects += 1;
                 }
@@ -2550,10 +2601,10 @@ impl AdvDriver {
                         //
                         // # 为什么要单独接
                         //
-                        // 它和其它未实现指令（`\chapter` / `\TimeCheck` …）走的
+                        // 它和其它未实现指令（`\chapter` / `\ParamWin` …）走的
                         // 是同一条 `NotOurs` 路径 —— 计数进 `unimplemented` 就完了。
                         // 但 `\movie` 的缺失**玩家看得见**（开场 OP 没了），
-                        // 而 `\TimeCheck` 的缺失只是内部计时不精确。
+                        // 而 `\ParamWin` 的缺失只是少一个弹窗。
                         //
                         // 所以把它升级成 [`Advance::Movie`]：调用方至少能知道
                         // 「这里本该播 OP」并自己决定跳过还是留白。
@@ -5053,10 +5104,13 @@ mod tests {
     /// 真正落进 `Action::Other` 的是「在 `KNOWN_COMMANDS` 里、但没有专用动作」
     /// 的那 23 条：`TimeAdd` / `BMove` / `CalcForm` / `SelNum` / `SelStart` /
     /// `FontColor`（现已注入 `\c(n)`）/ `FontSize`（刻意空转）/ `Movie` / `SaveLabel` / `GetRand` / `RandJump` /
-    /// `Speaker` / `ItemWin` / `TimeSet` / `ICatch` / `ParamWin` / `TimeCheck` /
+    /// `Speaker` / `ItemWin` / `TimeSet` / `ICatch` / `ParamWin` /
     /// `RatShow` / `RatWait` / `RatClear` / `Chapter` / `FontClear` / `SaveEnable`。
     /// 其中 `RatShow` / `RatWait` / `RatClear` 已被 `RatCommand` 消化，
     /// 剩下 20 条是真正「记下来但没效果」的。
+    ///
+    /// ⚠ `\TimeCheck` 原先也在这张表里，**现已接线**成
+    /// [`Action::TimeCheck`] 并在驱动层写变量（`docs/106`），不再落 `Other`。
     ///
     /// # 这条防的是什么
     ///
@@ -6948,6 +7002,114 @@ mod playability_e2e_tests {
         d.start_first().expect("应能启动");
         d.advance().expect("推进");
         assert_eq!(d.state().time_minutes, Some(12 * 60 + 30 + 45));
+    }
+
+    /// `\TimeCheck` 的**三态编码**与写入目标。
+    ///
+    /// 钉住的决策（原版 `sub_4208D0` @ `0x004208D0`）：
+    /// * `cmp edi, ebx` 之后 `push 1` 是**相等**，`push 2` 是**大于**，`push 3` 是**小于**
+    ///   —— 2/3 的顺序与「相等/小于/大于」的自然序相反，写成
+    ///   `if lt { 2 }` 会让全库 13 处 `[ w004 == 2 ]` 全部走错支。
+    /// * 结果必须落进**第二个参数指定的变量名**（这里是 `w004`），
+    ///   而不是停在 Rust 侧的某个状态里。
+    #[test]
+    fn time_check_writes_one_two_three_into_named_var() {
+        for (time, check, expect) in [
+            ("12:19", "12:19", 1i64),
+            ("13:00", "12:19", 2),
+            ("11:59", "12:19", 3),
+        ] {
+            let src = format!(
+                "IDS0001:{{\n\\TimeSet({time})\n\\TimeCheck({check},w004)\n@1(\n  台词\n@@)\n}}/"
+            );
+            let script = scn_parser::parse(&src).expect("应能解析");
+            let mut d = AdvDriver::new(script);
+            d.start_first().expect("应能启动");
+            d.advance().expect("推进");
+            assert_eq!(
+                d.var("w004"),
+                expect,
+                "现时刻 {time} 与字面量 {check} 的比较结果码"
+            );
+        }
+    }
+
+    /// `\TimeCheck` 的结果是按**变量名**写的（原版 `sub_41E490` @ `0x41E490`），
+    /// 所以 `flgNNNN` 只落**最低位**、`wNNN` 才是整值。
+    ///
+    /// 钉住的决策：结果码 2 / 3 写进 `flg` 时分别得到 0 / 1 ——
+    /// 谁把 `set_var_named` 简化成「一律整值写 map」，这里会变成 2 / 3 而红。
+    #[test]
+    fn time_check_named_write_respects_flag_bit_semantics() {
+        let src = concat!(
+            "IDS0001:{\n",
+            "\\TimeSet(13:00)\n",
+            "\\TimeCheck(12:19,flg0011)\n",
+            "\\TimeCheck(14:00,flg0012)\n",
+            "\\TimeCheck(13:00,w004)\n",
+            "@1(\n  台词\n@@)\n",
+            "}/",
+        );
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d.advance().expect("推进");
+        // 13:00 > 12:19 ⇒ 2 ⇒ bit0 = 0
+        assert_eq!(d.var("flg0011"), 0, "结果码 2 的最低位是 0");
+        // 13:00 < 14:00 ⇒ 3 ⇒ bit0 = 1
+        assert_eq!(d.var("flg0012"), 1, "结果码 3 的最低位是 1");
+        // 相等 ⇒ 1 ⇒ 整值写进 w004
+        assert_eq!(d.var("w004"), 1);
+    }
+
+    /// `\TimeCheck` **只比 HH*60+MM，完全不看 day**（原版 `docs/51` §三）。
+    ///
+    /// 钉住的决策：`\TimeAdd` 的 1440 分钟进位会把时刻绕回次日，
+    /// 但比较仍按「一天内的时刻」算 —— 03:59 是 `00:00 + 3:59`，
+    /// 对 `12:19` 仍是「小于 ⇒ 3」。若有人把 day 也纳入比较，
+    /// 这里会变成 2（次日 03:59 晚于当日 12:19），测试即红。
+    #[test]
+    fn time_check_ignores_day_only_compares_hh_mm() {
+        let src = "IDS0001:{\n\\TimeSet(23:59)\n\\TimeAdd(4:00)\n\\TimeCheck(12:19,w004)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d.advance().expect("推进");
+        // 23:59 + 4:00 = 次日 03:59 ⇒ 3 字节时钟是 {day+1, 3, 59}
+        assert_eq!(d.state().time_minutes, Some(23 * 60 + 59 + 4 * 60));
+        assert_eq!(
+            d.var("w004"),
+            3,
+            "跨天后只比 HH*60+MM：03:59 < 12:19 ⇒ 3（day 不参与）"
+        );
+    }
+
+    /// `\TimeCheck` 是**写变量**、不是跳转 —— 真正的分支由脚本的 `[ ... ]{ }` 做。
+    ///
+    /// 钉住的决策：`w004 = 2` 时条件块**必须进**；`w004 = 3` 时**必须不进**。
+    /// 这就是全库 13 处 `\TimeCheck(...,w004)` + `[ w004 == 2 ]` 的
+    /// 「章节入口超时检查」原样行为。
+    #[test]
+    fn time_check_result_drives_if_block() {
+        for (time, expect_code, expect_branch) in [
+            ("13:00", 2i64, 1i64), // 晚于 12:19 ⇒ 2 ⇒ 进块
+            ("11:00", 3, 0),       // 早于 12:19 ⇒ 3 ⇒ 不进块
+            ("12:19", 1, 0),       // 相等 ⇒ 1 ⇒ 不进块
+        ] {
+            let src = format!(
+                "IDS0001:{{\r\n\\TimeSet({time})\r\n\\TimeCheck(12:19,w004)\r\n[\r\nw004 == 2\r\n]{{\r\nw005 = 1\r\n}}\r\n@1(\r\n后续对白\r\n@@)\r\n}}/\r\n"
+            );
+            let script = scn_parser::parse(&src).expect("应能解析");
+            let mut d = AdvDriver::new(script);
+            d.start_first().expect("应能启动");
+            d.advance().expect("推进");
+            assert_eq!(d.var("w004"), expect_code, "现时刻 {time} 的结果码");
+            assert_eq!(
+                d.var("w005"),
+                expect_branch,
+                "现时刻 {time}：条件块 w005 = 1 是否该进"
+            );
+        }
     }
 
     #[test]
