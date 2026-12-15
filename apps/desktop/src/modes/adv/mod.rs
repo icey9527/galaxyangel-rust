@@ -153,6 +153,14 @@ mod settings;
 // 给 `adv_driver` 用（那边把 `Action::Other` 解析成强类型排队），所以是
 // `pub(crate)` 而不是 `pub(super)`。
 pub(crate) mod rat_layer;
+// `\Chapter(n)` 的章节标题卡覆盖层（场景类型 7）。
+//
+// 它**不是**换场景：原版 `sub_405C70` 的 `case 7` 在 `a2[1] == 2` 时
+// 「把新节点压到场景栈顶」，`sub_404B20` 每帧只 `Update` 栈顶那一个 ——
+// ADV 场景因此整帧不动。所以这里实现成「ADV 之上的单实例覆盖层 +
+// 卡片在屏期间冻住 `tick` 的后半段」，而不是给 `SceneKind::ChapterTitle`
+// 加路由规则。
+mod chapter_card;
 // 剧本表 `id.tbl`：**`IDSxxxx` → `.scn` 文件名**的唯一来源。
 //
 // 两条路径都要它：
@@ -1408,6 +1416,35 @@ struct AdvScene {
     /// 序号**变了**的那一次清，且清在 `begin_page()` **之前**，
     /// 于是紧跟的文本块照常把锁存位重新置 1。
     seen_text_clear_seq: u64,
+    /// ★ 章节标题卡的覆盖层（`\Chapter(n)`，场景类型 7）。
+    ///
+    /// # 为什么是「覆盖层」而不是「场景」
+    ///
+    /// 原版 `sub_405C70` 的 `LABEL_37` 里：`v12 = a2[1]`，**只有 `== 1` 才销毁
+    /// 全部旧场景**（`(**v19)(v19, 1)`）。`\Chapter` 发的是 `(7, 2, 1, 章节号)`
+    /// —— `a2[1] == 2` ⇒ 新场景节点**压栈**，ADV 场景原地保留。
+    ///
+    /// 之后 `sub_404B20` 每帧只对**栈顶**节点调 `[3] Update`：
+    ///
+    /// ```asm
+    /// ; v5 = **(_DWORD **)(this + 784)              ; 栈顶节点
+    /// ; (**(v5 + 24) + 12)(*(v5 + 24), a2)          ; 只有它的 Update 被调
+    /// ```
+    ///
+    /// ⇒ 卡片在屏期间 ADV **整帧不推进**（不取指、不跑打字机、不跑 `\gFade`）。
+    /// 这就是 [`Self::tick`] 开头那段早退的依据，也是
+    /// `docs/re_map/.../S2B-2` 里「发起一次场景/切换」那句过度解读的反证。
+    ///
+    /// `Some` = 卡片在屏（`ChapterCard::is_finished()` 一旦为真就出栈）。
+    /// **单实例**：原版同时最多一个章节卡节点（ADV 冻着，脚本取不到下一条
+    /// `\Chapter`，且 `adv+0x134` 到 2 之后 `0x429081 dec/je` 只释放不重发）。
+    chapter_card: Option<chapter_card::ChapterCard>,
+    /// `\Chapter` 的请求是否已经处理过。
+    ///
+    /// `AdvState::chapter_title` 是 `Option<u32>` 且**只写一次**（引擎侧
+    /// `adv+0x134` 走到 2 就永不回 0，见 `adv_driver` 的 `second_chapter_*` 测试），
+    /// 所以「有没有见过」必须单独记一个位，否则卡片结束后同一帧会再起一张。
+    chapter_card_started: bool,
     /// ★ 切场「换图」的独立状态机（`Some` = 淡出还没走完，画面仍是旧背景）。
     ///
     /// 依据与「为什么不能挂在 `transition_pending` 上」见 [`SceneSwap`] 的文档。
@@ -2256,6 +2293,8 @@ impl AdvScene {
             text_seen: false,
             seen_scene_chg_seq: 0,
             seen_text_clear_seq: 0,
+            chapter_card: None,
+            chapter_card_started: false,
             scene_swap: None,
             auto_mode: false,
             auto_speed: runtime_config.auto_speed,
@@ -3016,7 +3055,87 @@ impl AdvScene {
         narration_window_visibility(narration, self.text_latched)
     }
 
-    /// 每帧推进。
+    /// 这一帧该不该起一张章节卡（「会不会叠第二张卡」的真正闸门）。
+    ///
+    /// 为什么单独抽出来：[`Self::start_chapter_card`] 要把 `.rat` 读进来、
+    /// 解析一遍，在没有 `Assets` 的环境（`cargo test`）里它什么都不做 ——
+    /// 于是「会不会重复起卡」这件事在测试里只能靠这条**纯判据**钉住。
+    fn chapter_card_should_start(&self) -> bool {
+        // `chapter_title` 只写一次（`adv+0x134` 到 2 之后永不回 0），
+        // 所以「已经起过」必须由 `chapter_card_started` 记，不能靠它自己。
+        self.driver.state().chapter_title.is_some() && !self.chapter_card_started
+    }
+
+    /// 把 `\Chapter(n)` 的请求变成一张真的章节卡。
+    ///
+    /// 三步，任何一步失败都**只放弃这张卡**（ADV 照常往前走）—— 覆盖层缺一张
+    /// 图不该等于脚本卡死：
+    ///
+    /// 1. **路由**：`ga_base.tbl` 的 `[TEX32] CHAPTER` 模板渲染出真实条目名
+    ///    （原版 `0x40C4E2 wsprintfA(buf, <CHAPTER 模板>, req->+12)`）；
+    /// 2. **读 + 解析 `.rat`**（原版 `0x40C4F2 OpenGObj(buf, 1)`）；
+    /// 3. 记下 [`chapter_card::ChapterCard`] —— 贴图上传留给 `sprites()`，
+    ///    与 `\RatShow` / 菜单 / 回跳框同一条「状态在 tick 改、GPU 副作用在绘制前做」。
+    ///
+    /// 这里**不写任何文件名**：`pkscr%02d.rat` 只在 `ga_base.tbl` 里，
+    /// 本文件与 `chapter_card.rs` 都只拿路由的结果（有测试钉着）。
+    fn start_chapter_card(&mut self) {
+        let Some(chapter) = self.driver.state().chapter_title else {
+            return;
+        };
+        let entry = match chapter_card::resolve_entry(chapter) {
+            Ok(entry) => entry,
+            Err(why) => {
+                eprintln!("  [章节卡] 第 {chapter} 章的路由失败（这张卡跳过）：{why}");
+                return;
+            }
+        };
+        let Some(assets) = self.assets.as_ref() else {
+            eprintln!("  [章节卡] 没有资源入口（这张卡跳过）");
+            return;
+        };
+        let raw = match assets.read_path(&entry) {
+            Ok(raw) => raw,
+            Err(why) => {
+                eprintln!("  [章节卡] 读不到 {entry}（这张卡跳过）：{why}");
+                return;
+            }
+        };
+        let rat = match fmt_rat::Rat::parse(&raw) {
+            Ok(rat) => rat,
+            Err(why) => {
+                eprintln!("  [章节卡] {entry} 解析失败（这张卡跳过）：{why}");
+                return;
+            }
+        };
+        let card = chapter_card::ChapterCard::new(chapter, entry.clone(), rat);
+        println!(
+            "  [章节卡] 第 {chapter} 章 → {entry}（入场 {} ms / 静止 {} ms / 淡出 {} ms，全部来自 .rat）",
+            card.entry_ms(),
+            card.hold_ms(),
+            card.exit_ms()
+        );
+        self.chapter_card = Some(card);
+    }
+
+    /// 章节卡这一帧的精灵：**压在 ADV 所有层之上**（含 `\gFade` 遮罩 / 菜单 /
+    /// 回跳框），指针之下。
+    ///
+    /// 层序依据见 [`chapter_card`] 的模块文档「层序」：原版卡片是**另一个
+    /// 场景节点**、另一个 `CGMan`，它的顶点后写 ⇒ 盖住 ADV 那个 `CGMan`
+    /// 里的全部对象（priority 只在同一个 `CGMan` 内排序）。
+    ///
+    /// 放在 [`Self::sprites`] 而不是 `build_sprites` 的末尾：`build_sprites`
+    /// 里有「没字体」这类提前 `return`，把卡片写进去就会被那些早退**静默漏掉**
+    /// （与自绘指针当初踩过的是同一个坑，见 [`Self::push_cursor`] 的文档）。
+    fn push_chapter_card(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+        let Some(card) = self.chapter_card.as_mut() else {
+            return;
+        };
+        card.ensure_loaded(self.assets.as_ref(), renderer);
+        sprites.extend(card.sprites());
+    }
+
     fn tick(&mut self, dt: f32) {
         // 脚本已演完 / 已卡住：画面冻结在最后一帧，时间轴全部停住。
         //
@@ -3036,6 +3155,36 @@ impl AdvScene {
         // 的卡死形状（`docs/01` 事故 7）。
         if self.state_ended {
             return;
+        }
+        // ★ 章节标题卡（`\Chapter(n)`）：起卡 / 推卡 / 冻住 ADV。
+        //
+        // # 为什么必须在 `tick` 的**最前面**（连菜单判断之前）
+        //
+        // 原版此刻场景栈顶是章节卡节点，`sub_404B20` 只 `Update` 它 ——
+        // ADV 场景的 `[3] Update` 一次都不被调。所以 ADV 的一切时间轴
+        // （取指、打字机、立绘淡入、`\gFade` 斜坡、`\Wait` 倒计时、自动播页）
+        // 都必须停在原地，而不只是「不再问驱动要下一条」。
+        //
+        // 顺序上还有一条硬约束：**起卡要早于 `pending_page` 的消费**。
+        // `\Chapter` 是帧成本指令（状态码 25）⇒ `advance()` 返回
+        // `Advance::FrameCost`，`frame_cost_pending` 被置位，**下一条文本块
+        // 还没取到**。卡片期间这段早退把 `frame_cost_pending` 原样留着，
+        // 于是卡片一出栈就接着取指 —— 与原版「卡片出栈 ⇒
+        // `sub_423FD0` 恢复取指 ⇒ 才抓到下一条 `@` 块」的顺序一致。
+        if self.chapter_card_should_start() {
+            self.chapter_card_started = true;
+            self.start_chapter_card();
+        }
+        if let Some(card) = self.chapter_card.as_mut() {
+            let ms = (dt * 1000.0).max(0.0) as u32;
+            card.set_skip_held(self.skip_held);
+            card.tick(ms);
+            if !card.is_finished() {
+                // 卡片在屏：本帧到此为止（ADV 场景整帧不 Update）。
+                return;
+            }
+            println!("  [章节卡] 第 {} 章播完，回 ADV（脚本恢复取指）", card.chapter());
+            self.chapter_card = None;
         }
         // 菜单开着时 ADV 时间轴**整个冻结**，只推进菜单自己的入场动画。
         //
@@ -3370,6 +3519,37 @@ impl AdvScene {
             // 不给 driver 同步的话 driver 会一直以为 Ctrl 还按着，
             // 之后所有 `\Wait` 都会被跳过）。
             self.driver.set_skip_held(false);
+        }
+        // ★ 章节标题卡在屏：**所有**输入归卡片，不穿透给 ADV。
+        //
+        // 原版此时场景栈顶是章节卡节点，窗口消息按栈顶的 vtable 派发：
+        //
+        // ```asm
+        // ; [13] OnKeyDown = 0x40C550   : Enter(0D) / Esc(1B) / Space(20)
+        // ;                                → if (flags & 1) flags |= 2
+        // ; [16] OnLButtonDown = 0x40C580: **不判 vk**，同样 if (flags&1) flags|=2
+        // ; [3]  Update = 0x40C2A0       : GetAsyncKeyState(17)（Ctrl）同一条判据
+        // ```
+        //
+        // 三处都带 `if (flags & 1)`（入场没完时按键无效），那层判断在
+        // [`chapter_card::ChapterCard::request_exit`] 里。
+        if self.chapter_card.is_some() {
+            match event {
+                InputEvent::Confirm | InputEvent::Cancel | InputEvent::ToggleUi
+                | InputEvent::Click { .. } => {
+                    if let Some(card) = self.chapter_card.as_mut() {
+                        card.request_exit();
+                    }
+                }
+                // Ctrl 的按住/松开必须继续记账 —— 原版 `0x40C2AA` 每帧轮询
+                // `GetAsyncKeyState(17)`，这里是它在事件循环里的等价物。
+                InputEvent::SkipHeld(held) => {
+                    self.skip_held = held;
+                    self.driver.set_skip_held(held);
+                }
+                _ => {}
+            }
+            return;
         }
         if self.menu.is_open() {
             // 系统音效实例**借给**菜单（`PlaySysSE` 挂在主窗口上，
@@ -5230,6 +5410,11 @@ impl AdvScene {
             return self.shot_pending;
         }
         self.wait_left > 0.0
+            // ★ 章节标题卡在屏：它的全部时间轴（入场 / 静止段 / 淡出）都靠
+            // `tick(dt)` 推进，与 `\gFade` 的遮罩、菜单、回跳框同一条理由 ——
+            // 不保活帧循环，卡片会停在入场第一帧，而 ADV 又冻在它后面
+            // （症状：整个游戏黑屏不动）。与 `tick()` 开头那段早退**成对存在**。
+            || self.chapter_card.is_some()
             // 🔴 `transition_pending` 必须在这里，理由见函数文档「反例二」。
             //
             // 我第一版漏了它，实机表现是：**卡在淡变后的那一帧不动**。
@@ -5663,6 +5848,9 @@ impl AdvScene {
     /// **外层**，让「指针最后」成为结构上不可破坏的约束，而不是一条注释。
     fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
         let mut sprites = self.build_sprites(renderer);
+        // ★ 章节标题卡：压在 ADV **所有**层之上（含 `\gFade` 遮罩 / 菜单 /
+        // 回跳框），指针之下。层序依据见 [`chapter_card`] 模块文档。
+        self.push_chapter_card(&mut sprites, renderer);
         // 指针压在所有东西之上，**必须是最后一行**。见 [`Self::push_cursor`]。
         self.push_cursor(&mut sprites, renderer);
         sprites
@@ -7447,6 +7635,13 @@ impl AdvScene {
         // 退场结束时所有 stretch 都是 `(300, 0)`（零面积），`sprites()` 里那几张
         // 贴图根本不会出现在列表里 —— 照菜单那样遍历 `sprites()` 会漏掉它们。
         self.rewind_dialog.release_gpu(renderer);
+        // ★ 章节标题卡：按 `RatScene` 记着的句柄释放（不是按这一帧画了哪几个）。
+        // 卡片刚淡出到 `Show(0)` 时一个四边形都不产出，照 `sprites()` 遍历必漏。
+        if let Some(card) = self.chapter_card.as_mut() {
+            for id in card.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
     }
 }
 
@@ -15074,5 +15269,298 @@ mod rewind_tests {
             "翻一格应当几乎全是命中（16 hit / 1 miss 是理想值），实际 {third:?}"
         );
         assert_eq!(third.rows(), 17, "17 行都要被统计到：{third:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `\Chapter(n)` 的章节卡覆盖层（`modes::adv::chapter_card`）
+// ---------------------------------------------------------------------------
+
+/// 这些测试钉住 [`AdvScene`] 与 [`chapter_card::ChapterCard`] 的**接线**：
+/// 「起卡 / 冻脚本 / 藏台词 / 播完续跑 / 不叠卡」。
+///
+/// 没有 `Renderer`（`cargo test` 里没有窗口），所以卡片用
+/// [`chapter_card::ChapterCard::for_test`] 装 —— 相位机与时长与生产路径
+/// **同一份代码**，只有贴图句柄为空。
+#[cfg(test)]
+mod chapter_card_overlay_tests {
+    use super::*;
+    use crate::modes::adv::chapter_card::{self, Phase};
+
+    /// 复用 `adv::tests` 里那份场景构造器（同一套 `AdvScene::new` 参数），
+    /// 不在这里再抄一遍 —— 抄一份就会在 `AdvScene::new` 加参数时漏改。
+    fn make_scene(src: &str) -> AdvScene {
+        super::tests::make_scene(src)
+    }
+
+    /// 造一张「入场 20 tick / 淡出起点 44 tick」的假卡（fps 60 ⇒ 16 ms/帧）。
+    fn install_card(scene: &mut AdvScene) {
+        let rat = crate::modes::minimal::synthetic_rat(&["pkbase00.tbm"], 183, 20, 44);
+        scene.chapter_card = Some(chapter_card::ChapterCard::for_test(
+            3,
+            "pkscr03.rat",
+            rat,
+        ));
+        // 生产路径里这个位是 `tick` 置的（`start_chapter_card` 由它把关），
+        // 测试里直接装卡，同样要置，否则 `tick` 会以为「还没见过」。
+        scene.chapter_card_started = true;
+    }
+
+    /// 把脚本推到 `\Chapter` 被消费为止（`Advance::FrameCost` 那一条）。
+    fn advance_to_chapter(scene: &mut AdvScene) {
+        for _ in 0..50 {
+            if scene.driver.state().chapter_title.is_some() {
+                return;
+            }
+            scene.advance();
+        }
+        panic!("脚本里必须有 `\\Chapter` 且必须被消费到");
+    }
+
+    /// 推帧直到卡片结束，返回推进的帧数。
+    fn run_card_until_done(scene: &mut AdvScene) -> usize {
+        for frame in 0..10_000 {
+            if scene.chapter_card.is_none() {
+                return frame;
+            }
+            scene.tick(0.016);
+        }
+        panic!("章节卡必须能自己结束（否则就是永久冻住脚本）");
+    }
+
+    /// ★ 卡片在屏期间：脚本**停住**、台词**不露出**。
+    ///
+    /// 两个判据分开断言，因为它们各自的变异点不同：
+    /// * 停脚本：`tick` 开头那段早退被删 ⇒ 驱动会继续取指（台词换掉）；
+    /// * 藏台词：驱动层漏掉 `text_clear_seq += 1`（`0x42537A` 清锁存位）
+    ///   ⇒ 上一句还挂着，卡片淡出时会被玩家看到。
+    #[test]
+    fn card_freezes_the_script_and_hides_the_dialogue() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nL1\n@@)\n\\Chapter(3)\n@1(\nL2\n@@)\n}/");
+        assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()], "前提：首屏是 L1");
+        assert!(scene.text_latched, "前提：首屏锁存位为真");
+
+        advance_to_chapter(&mut scene);
+        assert_eq!(scene.driver.state().chapter_title, Some(3));
+        assert!(
+            !scene.text_latched,
+            "`\\Chapter` = `sub_425370(0)`（`0x42537A mov byte [esi+0x25CD],0`）\
+             ⇒ 锁存位必须被清（复用 `text_clear_seq` 管道）"
+        );
+        for (key, shown) in scene.dialogue_window_visibility() {
+            assert!(!shown, "锁存位清掉之后 {key} 不许再开（否则台词会露出来）");
+        }
+
+        install_card(&mut scene);
+        let pages_before = scene.pages_shown;
+        for _ in 0..40 {
+            scene.tick(0.016);
+            assert!(
+                scene.chapter_card.is_some(),
+                "前提：这张假卡的入场 + 静止段长于 40 帧"
+            );
+        }
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L1".to_owned()],
+            "卡片在屏期间脚本必须停住（驱动不许取到 L2）"
+        );
+        assert_eq!(scene.pages_shown, pages_before, "卡片期间不许开新页");
+        assert!(!scene.text_latched, "卡片期间锁存位必须保持清 0");
+        assert!(scene.busy(), "卡片在屏必须保活帧循环（否则时间轴停住 = 黑屏）");
+    }
+
+    /// ★ 卡片播完 ⇒ 自动出栈、脚本恢复推进（不退化成一个永久停住的画面）。
+    #[test]
+    fn card_finishes_and_the_script_resumes() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nL1\n@@)\n\\Chapter(3)\n@1(\nL2\n@@)\n}/");
+        advance_to_chapter(&mut scene);
+        install_card(&mut scene);
+        let frames = run_card_until_done(&mut scene);
+        assert!(frames > 0, "卡片至少要占 1 帧");
+        // 出栈之后接着跑：`frame_cost_pending` 还在 ⇒ 下一帧取指拿到 L2。
+        for _ in 0..5 {
+            scene.tick(0.016);
+        }
+        assert!(
+            scene.driver.state().lines.iter().any(|l| l == "L2"),
+            "卡片结束之后脚本必须恢复推进（实际行：{:?}）",
+            scene.driver.state().lines
+        );
+        assert!(scene.text_latched, "恢复之后新台词必须重新点亮锁存位");
+    }
+
+    /// ★ 连写两条 `\Chapter` **不会叠两张卡**。
+    ///
+    /// 原版依据两条：①卡片在屏时 ADV 场景整帧不 `Update`（`sub_404B20` 只推栈顶），
+    /// 脚本根本取不到第二条；②`adv+0x134` 到 2 之后 `0x429081 dec/je`
+    /// 只释放、不重发请求（见 `adv_driver` 的 `second_chapter_does_not_overwrite_the_first`）。
+    #[test]
+    fn two_chapters_never_stack_two_cards() {
+        let mut scene =
+            make_scene("IDS0001:{\n\\Chapter(3)\n@1(\nL1\n@@)\n\\Chapter(9)\n@1(\nL2\n@@)\n}/");
+        advance_to_chapter(&mut scene);
+        install_card(&mut scene);
+        assert_eq!(scene.chapter_card.as_ref().map(|c| c.chapter()), Some(3));
+        run_card_until_done(&mut scene);
+        // 出栈之后再跑 300 帧（足够任何「第二条 \Chapter 起新卡」的路径发生）
+        for _ in 0..300 {
+            assert!(
+                !scene.chapter_card_should_start(),
+                "卡片出栈之后同一个 `\\Chapter` 不许再起一张卡（否则就是叠卡）"
+            );
+            scene.tick(0.016);
+            assert!(
+                scene.chapter_card.is_none(),
+                "同一张 ADV 会话里第二条 `\\Chapter` 不许再压一张卡（会叠卡）；\
+                 实际起的卡：{:?}",
+                scene.chapter_card.as_ref().map(|c| c.chapter())
+            );
+        }
+        assert_eq!(
+            scene.driver.state().chapter_title,
+            Some(3),
+            "章节号必须停在第一个（`sub_429070` 只对态 0 写请求）"
+        );
+    }
+
+    /// ★ 入场完成之前的按键**不许**退场（原版三处都先 `test al,1`），
+    /// 入场完成之后的回车**必须**退场。
+    #[test]
+    fn input_only_dismisses_after_the_entry_finished() {
+        let mut scene = make_scene("IDS0001:{\n\\Chapter(3)\n@1(\nL1\n@@)\n}/");
+        advance_to_chapter(&mut scene);
+        install_card(&mut scene);
+        scene.handle(InputEvent::Confirm);
+        let card = scene.chapter_card.as_ref().expect("卡片还在");
+        assert_eq!(
+            card.phase(),
+            Phase::Entering,
+            "入场没完时回车不许退场（`0x40C550` 有 `test al,1`）"
+        );
+        // 推到入场完成
+        let mut frames = 0;
+        while !scene
+            .chapter_card
+            .as_ref()
+            .is_some_and(|c| c.ready())
+        {
+            scene.tick(0.016);
+            frames += 1;
+            assert!(frames < 10_000, "入场必须能结束");
+        }
+        scene.handle(InputEvent::Confirm);
+        // `0x40C550` 只写 `flags |= 2`，真正的 `SetEffect(2)` 在 `0x40C2A0`
+        // （下一帧的 Update）里 —— 所以这里必须再推一帧才看得到淡出相位。
+        assert_eq!(
+            scene.chapter_card.as_ref().map(|c| c.phase()),
+            Some(Phase::Holding),
+            "按键本身只置位（`0x40C56A or al,2`），不该在 handle 里直接换相位"
+        );
+        scene.tick(0.016);
+        assert_eq!(
+            scene.chapter_card.as_ref().map(|c| c.phase()),
+            Some(Phase::Leaving),
+            "下一帧 Update（`0x40C2A0`）必须消费 bit1 并 `SetEffect(2)`"
+        );
+        run_card_until_done(&mut scene);
+    }
+
+    /// ★ 按住 Ctrl 也必须能把卡片推走（`0x40C2A0` 的 `GetAsyncKeyState(17)`），
+    /// 而且**不许**因此卡死 —— 这是 `docs/01` 事故 7 那条死锁安全网在卡片上的对应项。
+    #[test]
+    fn ctrl_dismisses_the_card_without_deadlock() {
+        let mut scene = make_scene("IDS0001:{\n\\Chapter(3)\n@1(\nL1\n@@)\n}/");
+        advance_to_chapter(&mut scene);
+        install_card(&mut scene);
+        scene.handle(InputEvent::SkipHeld(true));
+        let frames = run_card_until_done(&mut scene);
+        assert!(frames < 200, "Ctrl 应当立刻推走卡片，实际 {frames} 帧");
+        assert!(
+            !scene.skip_held || scene.chapter_card.is_none(),
+            "Ctrl 还按着时卡片也必须已经结束"
+        );
+    }
+
+    /// ★ 资源名来自路由（`ga_base.tbl [TEX32] CHAPTER`），**不是**手写文件名。
+    ///
+    /// 两段断言：
+    /// 1. 真容器可用时，`resolve_entry(3)` 必须等于 `modes::minimal::resolve_entry`
+    ///    对 `SceneKind::ChapterTitle` 的渲染结果，并且以 `03` 结尾；
+    /// 2. 源码里**不许**出现 `.rat` 文件名（`pkscr`）—— 变异点：有人「顺手」
+    ///    把模板抄成本地常量。
+    #[test]
+    fn chapter_card_entry_comes_from_the_router_not_a_literal() {
+        // 只看**生产代码**（`#[cfg(test)]` 之前的后半段是测试，里面允许出现
+        // 假条目名）；文档注释可以写模板名，那是在解释表格。
+        let source = include_str!("chapter_card.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("split 至少返回一段");
+        for (i, line) in production.lines().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !code.contains("pkscr"),
+                "第 {} 行在代码里写死了 `.rat` 名字（资源名必须走路由）：{line}",
+                i + 1
+            );
+        }
+        // 没有真容器（CI）时整条跳过 —— 与 `chaptertitle` 的 `real_route_*` 同约定。
+        if crate::assets_source::Assets::open_default().is_err() {
+            return;
+        }
+        let via_router = chapter_card::resolve_entry(3)
+            .expect("`[TEX32] CHAPTER` 模板必须能把第 3 章填出来");
+        let direct = crate::modes::minimal::resolve_entry(
+            crate::modes::router::SceneRequest::plain(
+                crate::modes::router::SceneKind::ChapterTitle,
+            ),
+            Some(3),
+        )
+        .expect("同一条路由");
+        assert_eq!(via_router, direct, "章节卡必须用与 CLI 模式同一条路由");
+        assert!(
+            via_router.ends_with("03.rat"),
+            "`pkscr%02d.rat` 的第 3 章必须渲染成 ……03.rat，实际 {via_router}"
+        );
+    }
+
+    /// ★ 层序：章节卡必须 push 在 `build_sprites` **之后**（= ADV 所有层之上，
+    /// 含文字层与 `\gFade` 遮罩）、自绘指针**之前**。
+    ///
+    /// 原版依据（`sub_405C70` 的 `LABEL_37`）：`req[1] == 2` ⇒ 章节卡作为**新场景
+    /// 节点压栈**、ADV 场景不被销毁；两个场景各有自己的 `CGMan`，而 priority
+    /// 只在同一个 `CGMan` 内排序 ⇒ 后建的场景整体盖住先建的。
+    ///
+    /// 这是**结构测试**（读 `mod.rs` 源码），与
+    /// `build_sprites_appends_dialog_sprites_after_the_text_layer` 同一手法：
+    /// 层序要靠 `Renderer` 才画得出来，而 `cargo test` 里没有窗口。
+    /// 变异点：把这一行挪到 `build_sprites` 里 ⇒ 会被「没字体」那条早退静默漏掉。
+    #[test]
+    fn card_is_pushed_above_every_adv_layer_and_below_the_cursor() {
+        let src = include_str!("mod.rs");
+        let start = src
+            .find("fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {")
+            .expect("`AdvScene::sprites` 必须在 mod.rs 里");
+        let body = &src[start..];
+        let body = &body[..body.find("\n    }\n").expect("函数体必须结束")];
+        let build = body
+            .find("let mut sprites = self.build_sprites(renderer);")
+            .expect("先建下层列表");
+        let card = body
+            .find("self.push_chapter_card(&mut sprites, renderer);")
+            .expect("章节卡必须在这里 push");
+        let cursor = body
+            .find("self.push_cursor(&mut sprites, renderer);")
+            .expect("指针必须最后 push");
+        assert!(
+            build < card,
+            "章节卡必须在 `build_sprites`（全部 ADV 层）之后"
+        );
+        assert!(card < cursor, "章节卡必须在自绘指针之前（指针永远压顶）");
     }
 }

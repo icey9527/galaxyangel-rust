@@ -206,7 +206,7 @@
 use std::collections::HashMap;
 
 use rt_gfx::{Renderer, SpriteDraw, TextureId};
-use rt_rat_scene::{collect_textures, plan_frame_dual, TextureTable};
+use rt_rat_scene::{collect_textures, plan_frame_dual_with_prm, PrmTable, TextureTable};
 
 use crate::assets_source::Assets;
 
@@ -737,6 +737,15 @@ pub struct RatScene {
     ids: Vec<Option<TextureId>>,
     /// 与 `ids` 同下标：是否启用加法混合（`Header::is_additive`）。
     additive: Vec<bool>,
+    /// `.prm`（无贴图实色图元）的几何 + 混合位。
+    ///
+    /// 空表 ⇒ 与改动前**逐字节相同**（`plan_frame_dual_with_prm` 的文档写明
+    /// 「没传 `PrmTable` 时 `.prm` 对象的行为与改动前完全一致」）。
+    ///
+    /// 为什么需要它：章节标题卡 `pkscrNN.rat` 里的 `pkeff00.prm` 就是那张
+    /// **全屏黑场**（`pkscr03.rat` 实测 `t=0 a=0xFF → t=35 0x00 → t=146 0x00
+    /// → t=157 0xB2 → t=170 0xFF`）。没有它，卡片的黑场整段缺失。
+    prm: PrmTable,
     /// `.rat` 头里的 priority —— 决定这一层插在哪（见 [`Tier`]）。
     priority: u32,
     /// 文件名（日志用）。
@@ -776,6 +785,7 @@ impl RatScene {
             table,
             ids,
             additive,
+            prm: PrmTable::new(),
             priority,
             name,
         };
@@ -808,13 +818,24 @@ impl RatScene {
     /// ```
     ///
     /// 注意 `+0xA4`（循环播放头）**不动** —— 循环对象照常转。
-    fn start_fade_out(&mut self) {
+    pub(crate) fn start_fade_out(&mut self) {
         self.effect_flags &= !(RAT_EFFECT_FORCE_ONE_TICK
             | RAT_EFFECT_PLAYING_IN
             | RAT_EFFECT_FROZEN);
         self.effect_flags |= RAT_EFFECT_HIDING;
         self.effect_tick = self.rat.rest_tick();
         self.remainder_ms = 0;
+    }
+
+    /// 交出这把 `.rat` 持有的全部 GPU 贴图句柄（窗口关闭 / 卡片出栈时调）。
+    ///
+    /// `rt-gfx` 的纹理没有 GC：谁 `upload` 谁负责 `free_texture`。
+    /// `\RatShow` 的槽复用路径为了不引入借用冲突直接丢弃 `RatScene`
+    /// （那是已知泄漏，见 `RatLayer::show` 的补注）；**章节标题卡不照抄这条**
+    /// —— 它的生命周期是全场景的，所以给一条显式回收路径。
+    pub(crate) fn drain_textures(&mut self) -> Vec<TextureId> {
+        self.hidden = true;
+        self.ids.drain(..).flatten().collect()
     }
 
     /// effect 播放头当前值（`+0xA0`）。测试与诊断用。
@@ -839,6 +860,15 @@ impl RatScene {
     #[allow(dead_code, reason = "诊断接口：钉住淡出终点语义")]
     pub fn is_hidden(&self) -> bool {
         self.hidden
+    }
+
+    /// 挂上 `.prm` 表（几何 + 混合位；颜色仍从 `.rat` 关键帧取）。
+    ///
+    /// 只有章节标题卡用它（[`scene_from_rat`]）。`\RatShow` 那条路径保持空表
+    /// —— 那是**有意的**：一次只改一条链路，别顺手改掉 614 次 `\RatShow`
+    /// 的画面（那里的 `.prm` 语义尚未逐张核对）。
+    pub(crate) fn set_prm(&mut self, prm: PrmTable) {
+        self.prm = prm;
     }
 
     /// `.rat` 头里的 priority。
@@ -867,9 +897,30 @@ impl RatScene {
             // `Show(0)` 之后原版这个对象不在渲染树里了 —— 一个四边形都不产出。
             return Vec::new();
         }
-        let plan = plan_frame_dual(&self.rat, self.effect_tick, self.loop_tick, &self.table);
+        let plan = plan_frame_dual_with_prm(
+            &self.rat,
+            self.effect_tick,
+            self.loop_tick,
+            &self.table,
+            &self.prm,
+        );
         let mut out = Vec::with_capacity(plan.quads.len());
         for quad in plan.visible_quads() {
+            // `.prm` 分支必须在查 `ids` 之前：它没有贴图句柄。
+            // 颜色来自 `.rat` 关键帧（`quad.argb()`），混合位来自 `.prm` 文件。
+            if let Some(fill) = quad.solid {
+                let [_, r, g, b] = quad.argb().to_be_bytes();
+                out.push(
+                    SpriteDraw::solid(
+                        quad.dest.x as f32,
+                        quad.dest.y as f32,
+                        (quad.dest.w as f32, quad.dest.h as f32),
+                        [r, g, b, quad.alpha],
+                    )
+                    .with_additive(fill.additive),
+                );
+                continue;
+            }
             let Some(Some(id)) = self.ids.get(quad.texture) else {
                 // 没上传（不是贴图 / 解不开）：visible 已是 false，
                 // 这里再挡一次，免得把拿不到的纹理提交上去
@@ -1587,6 +1638,78 @@ impl RatLayer {
     pub fn is_empty(&self) -> bool {
         self.slots.iter().all(|s| s.scene.is_none())
     }
+}
+
+// ---------------------------------------------------------------------------
+// 「不属于 16 槽表」的独立 `.rat` 场景（章节标题卡）
+// ---------------------------------------------------------------------------
+
+/// 把一张**已经解析好**的 `.rat` 装成 [`RatScene`]：收集贴图 → 解码 → 上传。
+///
+/// # 为什么不复用 [`RatLayer::show`]
+///
+/// 那张 16 槽表是 `ADV_RAT` 段（序号 → 文件名）的消费方，而章节标题卡的资源
+/// 来自另一条链路（`ga_base.tbl` 的 `[TEX32] CHAPTER`，由
+/// `modes::chaptertitle` 的路由渲染出来）。两者**资源来源**不同，
+/// 但**对象语义**相同（`CGRatObj` + `SetEffect(1)/(2)`），所以这里只复用
+/// [`RatScene`] 这一层，不复用槽管理。
+///
+/// 失败只可能发生在「读不到条目」；单张贴图坏掉按占位处理（与原版
+/// `OpenGObj` 部分失败的表现一致：那张图不画，其它照画）。
+pub(crate) fn scene_from_rat(
+    rat: fmt_rat::Rat,
+    assets: &Assets,
+    renderer: &mut Renderer,
+    entry: &str,
+) -> Result<RatScene, String> {
+    let priority = rat.priority;
+    let names = collect_textures(&rat);
+    let mut table = TextureTable::with_capacity(names.len());
+    let mut ids = Vec::with_capacity(names.len());
+    let mut additive = Vec::with_capacity(names.len());
+    // `.prm` 先建表：它不是贴图，几何与混合位来自文件本身（颜色每帧跟关键帧）。
+    let (prm, _priorities) = crate::modes::collect_prms(assets, &names);
+    for name in &names {
+        match load_texture(assets, renderer, name) {
+            Ok(Some((w, h, id, add))) => {
+                table.insert(name, w, h);
+                ids.push(Some(id));
+                additive.push(add);
+            }
+            // 本来就不是贴图（`.prm` / `.tan`）：占位成 0 面积，不塞假句柄。
+            Ok(None) => {
+                table.insert(name, 0, 0);
+                ids.push(None);
+                additive.push(false);
+            }
+            Err(why) => {
+                eprintln!("    {name}: {why}");
+                table.insert(name, 0, 0);
+                ids.push(None);
+                additive.push(false);
+            }
+        }
+    }
+    let mut scene = RatScene::new(rat, table, ids, additive, priority, entry.to_owned());
+    scene.set_prm(prm);
+    Ok(scene)
+}
+
+/// 不碰 GPU 的同形构造：贴图表与句柄都为空（时长/相位照常可测）。
+///
+/// 存在的理由与 [`RatLayer::prepare_for_test`] 相同：没有窗口的单元测试
+/// 必须能验证「入场多久、什么时候可以输入、淡出多久、什么时候隐藏」，
+/// 否则这些判据只能靠真机截图看，那就不是可复现的验证。
+#[cfg(test)]
+pub(crate) fn scene_without_gpu(rat: fmt_rat::Rat, entry: &str) -> RatScene {
+    RatScene::new(
+        rat,
+        TextureTable::new(),
+        Vec::new(),
+        Vec::new(),
+        0,
+        entry.to_owned(),
+    )
 }
 
 #[cfg(test)]
@@ -2758,4 +2881,50 @@ mod tests {
             "wait 清了 anim_flag，tick 不该到点（原版 test cl,cl / je 门控）"
         );
     }
+    /// ★ 章节标题卡的 `.prm` 黑场必须产出**实色四边形**，别被当贴图丢掉。
+    ///
+    /// `pkscr03.rat` 实测（`tools/probe_rat.py`）：obj1 = `pkeff00.prm`，
+    /// 全屏 640×480，关键帧 `t=0 a=0xFF → t=35 0x00 → t=146 0x00 →
+    /// t=157 0xB2 → t=170 0xFF` —— 那就是卡片的**入场/退场黑场**。
+    ///
+    /// ⚠ 采样点必须在**入场第一帧**（`effect_tick = 0`），不能在静止帧：
+    /// 静止段（`fade_in = 145`）它本来是全透明的（本测试第一版在静止帧断言，
+    /// 实测抓到 alpha=0 被 `visible_quads` 滤掉）。
+    ///
+    /// 条目名走路由，**不写死**（`no_unapproved_resource_literals` 的约束）。
+    #[test]
+    fn chapter_card_prm_becomes_a_solid_quad() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let entry = crate::modes::minimal::resolve_entry(
+            crate::modes::router::SceneRequest::plain(
+                crate::modes::router::SceneKind::ChapterTitle,
+            ),
+            Some(3),
+        )
+        .expect("`[TEX32] CHAPTER` 必须能填出第 3 章");
+        let raw = assets.read_path(&entry).expect("章节卡的 .rat 必须能读出来");
+        let rat = fmt_rat::Rat::parse(&raw).expect("章节卡的 .rat 必须能解析");
+        let names = collect_textures(&rat);
+        assert!(
+            names.iter().any(|n| n.ends_with(".prm")),
+            "前提：{entry} 里有 `.prm` 对象（实测 pkeff00.prm）"
+        );
+        let (prm, _priorities) = crate::modes::collect_prms(&assets, &names);
+        let mut scene = scene_without_gpu(rat, &entry);
+        scene.set_prm(prm);
+        let sprites = scene.sprites();
+        assert!(
+            sprites.iter().any(|s| s.solid.is_some()),
+            "入场第一帧必须有实色四边形（.prm 黑场）；实际 {} 个精灵里 0 个 solid",
+            sprites.len()
+        );
+        advance_until_frozen(&mut scene);
+        assert!(
+            !scene.sprites().iter().any(|s| s.solid.is_some()),
+            "静止帧的黑场关键帧 alpha 是 0，不许画出一个全屏黑块"
+        );
+    }
+
 }

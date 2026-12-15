@@ -612,7 +612,12 @@ pub struct AdvState {
     /// 驱动层是「指令进 → 结果出」，没有帧预算，也拿不到章节卡的生命周期，
     /// 所以三态在 [`AdvDriver`] 里**合并成一次原子请求**（见 `advance()` 的
     /// `Action::Chapter` 分支）；三态本身仍以 [`chapter_step`] 的形式逐态可测。
-    /// 表现层要挂章节卡就在这里读（`apps/desktop/src/modes/chaptertitle.rs` 已有实现）。
+    ///
+    /// 表现层的消费点在 `apps/desktop/src/modes/adv/chapter_card.rs`：它读到
+    /// 这个字段就把覆盖层挂到 ADV 之上，并在卡片在屏期间**整帧冻住** ADV
+    /// （原版 `sub_404B20` 只 `Update` 场景栈顶那一个节点）。
+    /// `modes/chaptertitle.rs` 是同一个场景类型 7 的 **CLI 窗口版**，两处共用
+    /// 路由与 `.rat` 语义，但生命周期不同（那边是独立进程、这里是一条覆盖层）。
     ///
     /// `None` = 还没遇到过 `\Chapter`。
     pub chapter_title: Option<u32>,
@@ -2464,28 +2469,44 @@ impl AdvDriver {
                     // 章节号取**低 16 位**：`0x004290B0 mov ax, word [esi+0x214]`
                     // 是 16 位读，负数/超界值在机器码里就是这么截的。
                     //
-                    // ★ **故意不加 `text_clear_seq`**（码 25 原版确实清锁存位）
+                    // ★ **清锁存位**（`text_clear_seq += 1`）。`[ASM-VERIFIED]`
                     //
                     // ```asm
                     // 00429099  push 0
-                    // 0042909D  call 0x425370        ; 清 17/3 文字槽 + adv+9677 = 0
+                    // 0042909D  call 0x425370        ; FontClear(0)
                     // 004290A6  call 0x423ff0        ; adv+304 = 0xb（挂起 ADV，交给章节卡）
+                    // ...
+                    // ; sub_425370 的头两条：
+                    // 00425370  mov al, byte ptr [esp+4]
+                    // 0042537A  mov byte ptr [esi+0x25cd], al   ; ★ 无条件清锁存位
                     // ```
                     //
-                    // 它清得心安理得，是因为**下一帧屏幕上会出现章节卡**
-                    // （`sub_4290F0` 把场景四元组写成 `(7, …)` = 场景类型 7）。
-                    // 我方 `\Chapter` 只写了 [`AdvState::chapter_title`]，
-                    // 而 `modes/chaptertitle.rs` 的 `windowed_chaptertitle`
-                    // 至今是 `#[allow(dead_code)]`（**没有**从 ADV 接线），
-                    // 也没有任何 `SceneRequest` 会被它发出去 —— 清了锁存位就是
-                    // 「对话框没了 + 章节卡也没有」的空白屏，比现状更糟。
-                    // 所以**照旧不动锁存位**，等章节卡真正接线后再补这一句
-                    // （届时只需在这里加 `state.text_clear_seq += 1`）。
+                    // 所以 `\Chapter` **确实**清 `adv+9677` —— 与 `\gFade(1,…)`
+                    // （码 6，`0x427719`）是同一处状态位。表现层复用同一条
+                    // [`AdvState::text_clear_seq`] 管道（`sync_text_clear_latch`），
+                    // **不另造一套清锁存机制**。
+                    //
+                    // 它清得心安理得，是因为紧接着屏幕会被章节卡盖住
+                    // （`[game+0x31c..] = (7, 2, 1, 章节号)` ⇒ `sub_405C70` 的
+                    // `case 7` 压一个覆盖层场景，见 `modes/adv/chapter_card.rs`）。
+                    //
+                    // ⚠ 另一件必须分清的事：`[[adv+0x20]+8] = 4`（`0x4290DA`）
+                    // **不是**清锁存那条路。`adv+0x20` 是 `sub_422560` 存进来的
+                    // **场景请求记录**指针（`sub_42B730` 里 `sub_422560(adv, a2,
+                    // …)`，`a2` = 导演节点里那份 28 字节请求），`+8` 是它的
+                    // **state 字段**（同一个字段 Init `0x40C310` 成功时写 3、
+                    // `0x40C590` 收尾时写 5）。而 `sub_404B20` 的 `switch
+                    // (*(v6+8))` 只对 `1`（重试 Init）与 `5`（出栈）分支，
+                    // 写到 4 在那里没有消费者 —— 它不是「藏文字」的机制。
                     let n = (chapter as u32) & 0xFFFF;
                     if self.chapter_step == ChapterStep::Idle {
                         self.advance_chapter_step(); // Idle → Pending（发出 kind=7 请求）
                         self.advance_chapter_step(); // Pending → Shown（覆盖层接管）
                         self.state.chapter_title = Some(n);
+                        // `0x0042909D call 0x425370`，其首条 `0x0042537A
+                        // mov byte [esi+0x25CD], 0` ⇒ 清文字/窗口锁存位。
+                        // 表现层按序号消费（`sync_text_clear_latch`）。
+                        self.state.text_clear_seq = self.state.text_clear_seq.wrapping_add(1);
                     } else {
                         // 已发出过：原版只释放，不重发。记一态前进（幂等）。
                         self.advance_chapter_step();
