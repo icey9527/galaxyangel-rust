@@ -12,3 +12,6 @@ description = "游戏 gadat1xx.pak（MPEG-1 Program Stream）→ RGBA 帧的纯 
 # 可编译进二进制：不调外部 ffmpeg.exe、不链接系统 ffmpeg 库、不 spawn 子进程。
 # 之所以选它见 docs/110-影片播放与MPEG解码.md。
 oxideav-mpeg12video = "0.0.15"
+# 纯数据 RGBA8 画布（零依赖）。播放器把解码帧存成 fmt_image::Surface 给 UI 层上传；
+# Surface 的定义在 fmt-image，fmt-movie 不依赖任何 GPU/窗口库。
+fmt-image = { path = "../fmt-image" }

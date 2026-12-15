@@ -4107,7 +4107,11 @@ fn adv_to_title_cleans_up_audio_and_gpu_then_reuses_the_title_entry_path() {
         "SceneState::new(loaded, None, true)",
         "next_state.enter_submode()",
         "next_state.prepare_gpu(renderer)",
-        "start_title_bgm()",
+        // BGM 起播不再无条件 `start_title_bgm()`：首进标题 / `\Exit(4)` 会先播
+        // LOGO_MOVIE（docs/113），影片在屏时不起 BGM；`sync_title_bgm` 在无影片时
+        // 仍走 `start_title_bgm()`（同一份实现）。
+        "sync_title_bgm(&next_state, &mut next_bgm)",
+        "next_state.start_logo_movie()",
         "*slot = GamePhase::Title {",
     ] {
         assert!(
@@ -4117,7 +4121,9 @@ fn adv_to_title_cleans_up_audio_and_gpu_then_reuses_the_title_entry_path() {
     }
 
     // 两个回标题入口都调 `enter_title`：OverlayToTitle（GoTitle）与 AdvToTitle（\Exit(4)）。
-    let calls = src.matches("enter_title(slot, renderer, cursor, anim, exiter, sfx)").count();
+    let calls = src
+        .matches("enter_title(slot, renderer, cursor, anim, exiter, sfx,")
+        .count();
     assert_eq!(
         calls, 2,
         "应当恰有两个回标题入口共用 enter_title（实际 {calls} 处；不能复制第二份标题初始化）"
@@ -4196,4 +4202,219 @@ fn closing_the_window_during_adv_stops_adv_audio() {
     let stop = adv_arm.find("session.shutdown_audio()").unwrap();
     let sfx = adv_arm.find("session.take_sfx()").unwrap();
     assert!(stop < sfx, "先停 ADV 音频再交还系统音效");
+}
+
+// ---------------------------------------------------------------------------
+// 标题 LOGO_MOVIE / 鉴赏 Movie 条目（docs/113）
+// ---------------------------------------------------------------------------
+//
+// 原版依据（docs/113）：
+// * `sub_41A470`（标题 init）：`req[3] == 0` ⇒ `this+28 |= 1`；读
+//   `title.tbl [TITLE] LOGO_MOVIE`（= 0）到 `this+40`（`0x41A65E`）。
+// * `sub_41A970`（标题 update，`0x41A9F3`）：第一次 update 写
+//   `{type=9, arg1=2, arg2=1, arg3=0x10000 | LOGO_MOVIE}` 并 `[req+8]=4`。
+// * `type 9` = movie director（ctor `0x412E30` / vtable `0x4D3F24` / init `0x412FC0`）：
+//   查 `movie.tbl` 的 id（低 16 位），全屏 `CDShow` 播放；Esc（`0x413400`，VK 27）跳过；
+//   播完（消息 `18502`）状态置 5 → 弹栈回到底下的 director。
+// * `OP_MOVIE`（`this+0x2A`）：`0x41A66F` 是唯一写点，全二进制无读者 ⇒ 不播。
+// * Album Movie 条目：`0x407E6B RequestScene(9, 2, 0x10000 | movie_id)`，id 直接是
+//   `movie.tbl` id（不是 ±1）。
+
+/// ① `title.tbl [TITLE] LOGO_MOVIE` 实测 0 → `movie.tbl` id 0 → `gadat100.pak`；
+/// `OP_MOVIE` 实测 2（只写不读）。真开 gadat100：640×480 @ 30000/1001，146 帧。
+#[test]
+fn real_title_tbl_logo_movie_is_zero_and_resolves_to_gadat100() {
+    let Some(assets) = real_assets() else {
+        return;
+    };
+    let ids = super::movie::read_title_movie_ids(&assets).expect("title.tbl 必须可读");
+    assert_eq!(
+        ids.logo_movie, 0,
+        "title.tbl [TITLE] LOGO_MOVIE 实测 0（gadat000.pak #20）"
+    );
+    assert_eq!(
+        ids.op_movie, 2,
+        "title.tbl [TITLE] OP_MOVIE 实测 2（只写 this+0x2A，不播）"
+    );
+    let (entry, path) =
+        super::movie::resolve_movie_file(Some(&assets), ids.logo_movie).expect("LOGO_MOVIE=0 必须在 MOVIE 表里");
+    assert_eq!(entry, "dat\\gadat100.pak", "LOGO_MOVIE=0 → movie.tbl id 0 → gadat100.pak");
+    assert!(path.is_file(), "解析出来的磁盘路径必须存在：{}", path.display());
+
+    // 真开一部（不建 GPU）：首帧 640×480 @ 30000/1001，按 dt 推进，4.871 s 播完。
+    let mut movie =
+        super::movie::TitleMovie::open(ids.logo_movie, Some(&assets), true).expect("gadat100 必须能打开");
+    assert!(movie.skippable(), "LOGO 请求 arg3 = 0x10000 | id ⇒ 高位非 0 ⇒ 允许 Esc");
+    assert!(!movie.is_finished());
+    assert_eq!(movie.frame_size(), None, "open 不预解码");
+    movie.tick(1);
+    assert_eq!(movie.frame_size(), Some((640, 480)), "首帧尺寸来自 sequence header");
+    assert_eq!(movie.fps(), (30000, 1001), "帧率来自 sequence header");
+    assert_eq!(movie.current_index(), 0);
+    movie.tick(1000);
+    assert_eq!(movie.current_index(), 30, "1001 ms × 30000/1001 → 第 30 帧（按 fps 取整，不是每 tick 一帧）");
+    movie.tick(3799);
+    assert!(!movie.is_finished(), "4800 ms < 146/29.97 = 4.871 s，不能提前结束");
+    movie.tick(101);
+    assert!(movie.is_finished(), "4901 ms ≥ 4.871 s ⇒ 播完");
+    assert_eq!(movie.current_index(), 145, "播完停在最后一帧（146 帧）");
+}
+
+/// ② 标题首进有 LOGO_MOVIE：在屏时**全屏替换**（不提交标题的 rat）、标题时间轴冻结；
+/// 播完自动回到标题（`movie_active() == false`，标题四边形重新提交）。
+#[test]
+fn real_title_logo_movie_takes_over_screen_then_returns_to_title_when_finished() {
+    let Some(assets) = real_assets() else {
+        return;
+    };
+    let scene = real_scene(&assets, "ptscr00.rat");
+    let mut state = super::state::SceneState::new(scene, None, false);
+    state.enter_submode();
+    assert!(
+        !state.movie_active(),
+        "构造 SceneState 不自动播：从鉴赏/设置返回标题（adopt_scene）不得重播 LOGO_MOVIE"
+    );
+    assert!(!state.sprites().is_empty(), "标题场景本身有可提交的四边形（tick=59）");
+
+    assert!(state.start_logo_movie(), "首进标题 director（req[3]==0）必须起 LOGO_MOVIE");
+    assert!(state.movie_active());
+    assert_eq!(
+        state.active_movie(),
+        Some((0, "dat\\gadat100.pak")),
+        "LOGO_MOVIE=0 → gadat100.pak（不是写死的文件名）"
+    );
+    assert!(!state.is_shot_ready(), "影片在屏时不算标题稳定帧（不截标题图）");
+    assert!(
+        state.sprites().is_empty(),
+        "影片在屏 = 全屏替换：标题 rat 的四边形一个都不许提交"
+    );
+    assert_eq!(state.tick_for_test(), 59, "影片在屏时标题 tick 冻结");
+
+    state.advance_by(1.0);
+    assert!(state.movie_active(), "1 s 时 gadat100（4.87 s）不该结束");
+    assert_eq!(state.tick_for_test(), 59, "影片在屏时标题 tick 仍冻结（不被 dt 推进）");
+
+    // 再给 4 s：累计 5 s > 146/29.97 = 4.871 s ⇒ 播完，丢掉影片回到标题。
+    state.advance_by(4.0);
+    assert!(!state.movie_active(), "播完必须自动回标题（不卡在影片里）");
+    assert!(state.is_shot_ready(), "回到标题后恢复稳定帧");
+    assert!(!state.sprites().is_empty(), "回到标题后必须重新提交标题的四边形");
+}
+
+/// ③ 影片在屏时只认 Esc（`sub_413400`）：Esc 立刻跳过回标题；Ctrl（`SkipHeld`）不跳过；
+/// 其余输入被吞掉（不穿透到底下的标题按钮）。
+#[test]
+fn real_title_logo_movie_only_esc_skips_and_other_input_is_swallowed() {
+    let Some(assets) = real_assets() else {
+        return;
+    };
+    let scene = real_scene(&assets, "ptscr00.rat");
+    let mut state = super::state::SceneState::new(scene, None, false);
+    state.enter_submode();
+    assert!(state.start_logo_movie());
+    state.advance_by(0.05);
+    assert!(state.movie_active());
+
+    // Ctrl 按住：原版 \\Movie 不认 Ctrl（sub_413400 只比较 27）→ 不跳过、不加速。
+    assert!(
+        !state.handle_movie_input(rt_gfx::InputEvent::SkipHeld(true)),
+        "Ctrl 不结束影片"
+    );
+    assert!(state.movie_active(), "Ctrl 按住后影片仍在屏");
+    // 确认键 / 方向键：被吞掉，不穿透到标题菜单（不换场、不退出）。
+    assert!(!state.handle_movie_input(rt_gfx::InputEvent::Confirm));
+    assert!(state.movie_active(), "Confirm 不得穿透标题菜单");
+    assert!(!state.handle_movie_input(rt_gfx::InputEvent::Down));
+    assert!(state.movie_active(), "方向键不得穿透标题菜单");
+    assert!(!state.take_exit_request(), "影片期间的输入不得请求关窗");
+
+    // Esc → 立刻跳过（request_skip → finished）→ 收掉影片回到标题。
+    assert!(
+        state.handle_movie_input(rt_gfx::InputEvent::Cancel),
+        "Esc 必须立刻跳过并回到标题"
+    );
+    assert!(!state.movie_active(), "Esc 跳过之后影片必须收掉");
+    assert!(!state.sprites().is_empty(), "回到标题后标题四边形恢复提交");
+}
+
+/// ④ 失败回退不卡死：`movie.tbl` 缺口序号 / 非法序号 / 没有资源入口 → `start_movie` 返回 false，
+/// 不建影片，标题照常可画可截图（与「没有影片」逐字一致）。
+#[test]
+fn title_movie_open_failure_falls_back_to_title_without_freezing() {
+    let Some(assets) = real_assets() else {
+        return;
+    };
+    let scene = real_scene(&assets, "ptscr00.rat");
+    let mut state = super::state::SceneState::new(scene, None, false);
+    state.enter_submode();
+
+    // 12 不在 MOVIE 表（缺口 12/13/25，docs/110 §1）→ 打不开 → 回退到标题。
+    assert!(!state.start_movie(12, "测试：缺口序号"), "缺口序号必须失败并回退");
+    assert!(!state.movie_active(), "失败时不得留下半开的影片");
+    assert!(!state.sprites().is_empty(), "失败回退：标题四边形照常提交，不卡死");
+    assert!(state.is_shot_ready(), "失败回退：标题仍是稳定可截图帧");
+
+    // 非法负序号 / 没有资源入口：同样 Err，不 panic。
+    assert!(!state.start_movie(-1, "测试：非法序号"));
+    assert!(!state.movie_active());
+    assert!(
+        super::movie::TitleMovie::open(0, None, true).is_err(),
+        "没有资源入口（Assets）必须 Err（回退「没有影片」）"
+    );
+    // 失败之后再试一部好影片仍然能起播（状态没被弄坏）。
+    assert!(state.start_movie(0, "测试：恢复"));
+    assert!(state.movie_active());
+    assert_eq!(state.active_movie(), Some((0, "dat\\gadat100.pak")));
+}
+
+/// ⑤ 鉴赏 Movie 条目：`AlbumAction::PlayMovie { movie_id }` 不再跳过 —— 按
+/// `RequestScene(9, 2, 0x10000 | movie_id)` 起全屏影片（id 直接是 `movie.tbl` id，不 ±1），
+/// 播完 / Esc 后回到原鉴赏页（`AlbumState` 保留）。
+#[test]
+fn real_album_play_movie_starts_full_screen_movie_and_returns_to_album() {
+    let Some(assets) = real_assets() else {
+        return;
+    };
+    // 真鉴赏场景（pxscr02.rat = SELECT 页）：enter_submode 读 Album.tbl 建 AlbumState。
+    let scene = real_scene(&assets, "pxscr02.rat");
+    let mut state = super::state::SceneState::new(scene, None, false);
+    state.enter_submode();
+    assert!(state.album_state().is_some(), "Album.tbl 读得到，鉴赏状态机必须建起来");
+
+    let (entry, _) = super::movie::resolve_movie_file(Some(&assets), 6).expect("MOVIE id 6 存在");
+    assert_eq!(entry, "dat\\gadat106.pak", "Album.tbl 的 MOVIE=6 直接是 movie.tbl id 6（不 +1/-1）");
+
+    // 走 apply_album_action(AlbumAction::PlayMovie { movie_id: 6, label: "MIL015" })。
+    assert!(state.play_album_movie_for_test(6, "MIL015"));
+    assert!(state.movie_active(), "Album PlayMovie 必须真的起影片，不再打印跳过");
+    assert_eq!(
+        state.active_movie(),
+        Some((6, "dat\\gadat106.pak")),
+        "movie_id 直接查 MOVIE 表（没有 ±1 偏移）"
+    );
+    assert!(state.album_state().is_some(), "影片压栈期间 AlbumState 必须保留");
+    assert!(state.sprites().is_empty(), "影片在屏：鉴赏页 + 底栏全部让位（全屏替换）");
+
+    // 未播完不提前回鉴赏。
+    state.advance_by(1.0);
+    assert!(state.movie_active(), "gadat106（>1 s）1 s 时不该结束");
+    // Esc 跳过 → 回鉴赏（AlbumState 仍在）。
+    assert!(state.handle_movie_input(rt_gfx::InputEvent::Cancel));
+    assert!(!state.movie_active());
+    assert!(state.album_state().is_some(), "Esc 回鉴赏后 AlbumState 仍在（页码/BGM 不丢）");
+    assert!(!state.sprites().is_empty(), "回到鉴赏后鉴赏页四边形恢复提交");
+
+    // 另一条 Album 条目 id（MOVIE=14 → gadat114），**播完**（不是 Esc）回原鉴赏页：
+    // 用最短的 gadat100（id 0）走完整「播完 → 回到鉴赏」路径，避免调试构建下
+    // 把一段上百秒的影片整段解码进单测。
+    assert!(state.play_album_movie_for_test(14, "MIL016"));
+    assert_eq!(state.active_movie(), Some((14, "dat\\gadat114.pak")), "MOVIE=14 → id 14 → gadat114");
+    assert!(state.handle_movie_input(rt_gfx::InputEvent::Cancel));
+    assert!(!state.movie_active());
+    assert!(state.play_album_movie_for_test(0, "短影片"));
+    assert!(state.movie_active());
+    state.advance_by(5.0);
+    assert!(!state.movie_active(), "播完必须回到鉴赏");
+    assert!(state.album_state().is_some(), "回到鉴赏后 AlbumState 仍在");
+    assert!(!state.sprites().is_empty(), "回到鉴赏后鉴赏页四边形恢复提交");
 }

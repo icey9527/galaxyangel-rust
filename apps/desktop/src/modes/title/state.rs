@@ -297,6 +297,12 @@ pub(super) struct SceneState {
     cached_assets: Option<std::sync::Arc<crate::assets_source::Assets>>,
     /// 窗口期复用的系统字库，避免每次刷新存档槽重读 `simhei.ttf`。
     cached_font: Option<fmt_font::SystemFont>,
+    /// 在屏的全屏影片（标题 `LOGO_MOVIE` / 鉴赏 `PlayMovie`）。
+    ///
+    /// 原版是 `type 9` director 压在标题 / 鉴赏 director 栈顶（`req[1]=2` =
+    /// 压栈，`0x405C70`）；在屏时只推进 / 只画 / 只响应 Esc，结束（播完 / 解码
+    /// 失败 / 跳过）后弹栈回到原界面。见 `super::movie` 模块文档与 docs/113。
+    movie: Option<super::movie::TitleMovie>,
 }
 
 /// 鉴赏底部栏（`pxscr00.rat`）的缓存。
@@ -691,6 +697,7 @@ impl SceneState {
             stale_textures: Vec::new(),
             cached_assets: None,
             cached_font: None,
+            movie: None,
         }
     }
 
@@ -945,6 +952,9 @@ impl SceneState {
 
     fn collect_all_texture_ids(&self, out: &mut Vec<TextureId>) {
         self.scene.collect_texture_ids(out);
+        if let Some(id) = self.movie.as_ref().and_then(|m| m.texture_id()) {
+            out.push(id);
+        }
         if let Some(bar) = &self.album_bar {
             bar.collect_texture_ids(out);
         }
@@ -1038,6 +1048,11 @@ impl SceneState {
     /// 由 `frame_sprites` 每帧调一次（场景名未变时是一次几句判断）。
     pub(super) fn prepare_gpu(&mut self, renderer: &mut Renderer) {
         self.flush_stale_textures(renderer);
+        // 影片在屏：只有影片贴图需要上传/更新（标题 / 鉴赏的叠加层全部让位）。
+        if let Some(movie) = self.movie.as_mut() {
+            let _ = movie.sprites(renderer);
+            return;
+        }
         if self.gpu_prepared {
             return;
         }
@@ -1450,6 +1465,166 @@ impl SceneState {
         self.modal.is_some()
     }
 
+    // -----------------------------------------------------------------
+    /// 当前是否有全屏影片在屏（标题 LOGO / 鉴赏 Movie）。
+    pub(super) fn movie_active(&self) -> bool {
+        self.movie.is_some()
+    }
+
+    /// 测试 / 诊断：在屏影片的 `(movie.tbl id, PATH+文件名)`。
+    pub(super) fn active_movie(&self) -> Option<(i64, &str)> {
+        self.movie
+            .as_ref()
+            .map(|m| (m.movie_id(), m.entry()))
+    }
+
+    /// 开一部全屏影片（`movie.tbl` id）。失败只打印并回退到「没有影片」，不卡死。
+    ///
+    /// 原版三个调用方都传 `{type=9, sub=2, stage=1, 0x10000 | movie_id}`：
+    /// * 标题 `LOGO_MOVIE`：`0x41A9F3`（`sub_41A970`）；
+    /// * 鉴赏 Movie 条目：`0x407E6B`（`RequestScene(9, 2, 0x10000 | movie_id)`）；
+    /// 高 16 位为 1 ⇒ `sub_412FC0` 把 `this+368` 置 1 ⇒ 允许 Esc（`sub_413400`）。
+    pub(super) fn start_movie(&mut self, movie_id: i64, reason: &str) -> bool {
+        let assets = self.ensure_assets();
+        match super::movie::TitleMovie::open(movie_id, assets.as_deref(), true) {
+            Ok(movie) => {
+                println!(
+                    "  [影片] {reason}：movie_id = {movie_id} → {}（全屏播放，Esc 可跳过；原版 type 9 director）",
+                    movie.entry()
+                );
+                self.movie = Some(movie);
+                true
+            }
+            Err(e) => {
+                println!(
+                    "  [影片] {reason}：movie_id = {movie_id} 播不了（{e}）→ 按「没有影片」继续（不卡死）"
+                );
+                false
+            }
+        }
+    }
+
+    /// 进入标题 director（首次启动 / `\Exit(4)`）时的 `LOGO_MOVIE`。
+    ///
+    /// 原版 `sub_41A470`：`req[3] == 0`（首进标题 / `\Exit(4)` 的 payload=0）⇒
+    /// `this+28 |= 1` ⇒ 第一次 update `0x41A970` 写
+    /// `{type=9, arg1=2, arg2=1, arg3=0x10000 | *(u16*)(this+40)}`。
+    /// `*(u16*)(this+40)` = `title.tbl [TITLE] LOGO_MOVIE`（实测 0 → `gadat100.pak`）。
+    ///
+    /// `OP_MOVIE`（`this+0x2A`）只写不读（全二进制唯一引用 `0x41A66F` 是写），
+    /// 所以本版原版**不播 OP_MOVIE**；这里读出只为记录/测试，不启动影片。
+    ///
+    /// 调用点只在「首进标题 / `\Exit(4)`」；从鉴赏 / 设置 / 读档返回标题
+    /// （原版 `RequestScene(8,1,1)` / `sub_41AD20`，payload≠0）不调用它。
+    pub(super) fn start_logo_movie(&mut self) -> bool {
+        let Some(assets) = self.ensure_assets() else {
+            println!("  [影片] LOGO_MOVIE：没有资源入口（Assets），按「没有影片」继续");
+            return false;
+        };
+        let ids = match super::movie::read_title_movie_ids(&assets) {
+            Ok(ids) => ids,
+            Err(e) => {
+                println!("  [影片] LOGO_MOVIE：读 title.tbl 失败（{e}），按「没有影片」继续");
+                return false;
+            }
+        };
+        println!(
+            "  [影片] 标题 director：LOGO_MOVIE = {}（0x41A9F3 使用），OP_MOVIE = {}（this+0x2A，无读者，不播）",
+            ids.logo_movie, ids.op_movie
+        );
+        if ids.logo_movie < 0 {
+            println!("  [影片] LOGO_MOVIE = {}（非法序号）→ 不播，直接显示标题", ids.logo_movie);
+            return false;
+        }
+        self.start_movie(ids.logo_movie, "标题 LOGO_MOVIE")
+    }
+
+    /// 影片结束（播完 / 解码失败 / Esc 跳过）→ 丢掉影片，贴图句柄挪进 `stale_textures`。
+    /// 返回是否刚刚收掉一部影片。
+    fn retire_movie_if_finished(&mut self) -> bool {
+        let finished = self
+            .movie
+            .as_ref()
+            .is_some_and(|m| m.is_finished());
+        if !finished {
+            return false;
+        }
+        if let Some(mut movie) = self.movie.take() {
+            if let Some(err) = movie.decode_error() {
+                println!(
+                    "  [影片] 播放中止（{err}），movie_id = {} → 回到原界面（不卡死）",
+                    movie.movie_id()
+                );
+            } else if movie.skip_requested() {
+                println!(
+                    "  [影片] Esc 跳过（原版 sub_413400）：movie_id = {}",
+                    movie.movie_id()
+                );
+            } else {
+                println!(
+                    "  [影片] 播完：movie_id = {}（{} 帧）→ 回到原界面",
+                    movie.movie_id(),
+                    movie.current_index() + 1
+                );
+            }
+            self.stale_textures.extend(movie.drain_textures());
+        }
+        true
+    }
+
+    /// 影片在屏时的输入路由（原版 `type 9` director 独占）。
+    ///
+    /// * `Cancel`（Esc = VK 27）→ `sub_413400`：`CDShow::Abort` + 状态 5 → 回原界面；
+    /// * `SkipHeld`（Ctrl）→ 原版影片只认 Esc，不加速（只记账打印）；
+    /// * 其余输入全部吞掉（不穿透到底下的标题 / 鉴赏按钮）。
+    ///
+    /// 返回 `true` = 这一下把影片收掉了（调用方负责 `prepare_gpu(renderer)` 同步贴图）。
+    pub(super) fn handle_movie_input(&mut self, event: InputEvent) -> bool {
+        if self.movie.is_none() {
+            return false;
+        }
+        match event {
+            InputEvent::Cancel => {
+                let skippable = self.movie.as_ref().is_some_and(|m| m.skippable());
+                if skippable {
+                    if let Some(movie) = self.movie.as_mut() {
+                        println!("  [影片] Esc → 跳过（原版 sub_413400 只认 VK_ESCAPE）");
+                        movie.request_skip();
+                    }
+                }
+            }
+            InputEvent::SkipHeld(held) => {
+                println!(
+                    "  [影片] Ctrl {}：原版影片只认 Esc，不加速",
+                    if held { "按住" } else { "松开" }
+                );
+            }
+            _ => {}
+        }
+        self.retire_movie_if_finished()
+    }
+
+    /// 测试钩子：走 `apply_album_action(AlbumAction::PlayMovie { .. })`（原版 Album 的
+    /// `0x407E6B` `RequestScene(9, 2, 0x10000 | movie_id)` 分支）。
+    /// 真实点击路径 `on_album_button → album.on_button → apply_album_action` 落到同一方法。
+    #[cfg(test)]
+    pub(super) fn play_album_movie_for_test(&mut self, movie_id: u32, label: &str) -> bool {
+        let Some(mut album) = self.album.take() else {
+            return false;
+        };
+        let keep = self.apply_album_action(
+            &mut album,
+            AlbumAction::PlayMovie {
+                movie_id,
+                label: label.to_owned(),
+            },
+        );
+        if keep {
+            self.album = Some(album);
+        }
+        keep
+    }
+
     /// 读档成功的数据包（宿主读一次就清位，与 [`Self::take_exit_request`] 同形）。
     pub(super) fn take_loaded_save(&mut self) -> Option<saveload::LoadedSaveGame> {
         self.loaded_save.take()
@@ -1631,6 +1806,17 @@ impl SceneState {
     /// 单调不减同样保留：`dt` 恒为正，但浮点误差理论上可能让
     /// `ticks` 算出比当前更小的值，`max` 挡住。
     pub(super) fn advance_by(&mut self, dt: f32) {
+        // 影片在屏（原版 `type 9` director 在栈顶）：标题 / 鉴赏的时间轴整帧冻结，
+        // 只推进影片自己的时间轴（`MoviePlayer::tick` 按 dt 累加、按 fps 取整）。
+        if self.movie.is_some() {
+            let dt_ms = (dt.max(0.0) * 1000.0).round() as u32;
+            if let Some(movie) = self.movie.as_mut() {
+                movie.tick(dt_ms);
+            }
+            // 播完 / 解码失败 / 跳过 ⇒ 下一拍（或本拍）回到原界面。
+            self.retire_movie_if_finished();
+            return;
+        }
         if let Some(modal) = self.modal.as_mut() {
             modal.advance_by(dt);
         }
@@ -1770,6 +1956,13 @@ impl SceneState {
     /// 先处理排队的换场，**再**推进时间轴：换场那一帧不该同时吃掉一个 `dt`，
     /// 否则新场景一出现就已经走了 1/60 秒（淡入会「跳」一下）。
     pub(super) fn frame_sprites(&mut self, dt: f32, renderer: &mut Renderer) -> Vec<SpriteDraw> {
+        // 影片在屏：不处理下面的 pending（原版影片 director 在栈顶，底下不取指），
+        // 只推影片、上传影片贴图、只画影片。
+        if self.movie.is_some() {
+            self.advance_by(dt);
+            self.prepare_gpu(renderer);
+            return self.sprites();
+        }
         match self.apply_pending(renderer) {
             PendingResult::Switched => return self.sprites_after_jump(),
             PendingResult::Freed => return Vec::new(),
@@ -1797,6 +1990,11 @@ impl SceneState {
     /// 这不是「兜底代码」，而是原版行为：`OpenGObj` 找不到就把该态降级
     /// （`docs/97` §1.2 的三次 `test eax, eax / je` 跳过分支）。
     pub(super) fn sprites(&self) -> Vec<SpriteDraw> {
+        // 影片在屏：全屏只有影片（原版 `type 9` 用 `CDShow` 的独立覆盖层；标题/鉴赏
+        // 的 rat 全部让位；贴图由 `prepare_gpu` 上传）。指针由宿主最后压上。
+        if let Some(movie) = self.movie.as_ref() {
+            return movie.quads();
+        }
         // Iks2DGrp `CGMan` 绘制规则（`sub_6208BC20` + `sub_6208DA00`）：
         // 每个可视对象按其头部 `0x08` 处的 `priority` **升序**绘制（无头部时回退 `rat.priority`），
         // 同 priority 按对象/场景加入顺序绘制。
@@ -3015,10 +3213,15 @@ impl SceneState {
                 }
             }
             AlbumAction::PlayMovie { movie_id, label } => {
-                // 本模块不解影片（`crate::modes::adv` 才有影片通路），但也不假装播了。
+                // 原版 `Album` 的 `0x407E6B`：`call RequestScene(9, 2, 0x10000 | movie_id)`
+                // （docs/97 §4.2 / docs/113 A3）。type 9 = movie director；sub=2 = 压栈
+                // （保留鉴赏 director），arg3 低 16 位 = `movie.tbl` id（**直接相等**）。
+                // `album` 状态机在 `on_album_button` 里 `self.album = Some(album)` 保留，
+                // 影片结束（播完 / Esc）后只需丢掉 `self.movie` 就回到原鉴赏页。
                 println!(
-                    "  [ALBUM] → Movie 条目 {label}（movie_id = {movie_id}）：影片斧未接到标题模式，本次跳过"
+                    "  [ALBUM] → Movie 条目 {label}（movie_id = {movie_id}）：RequestScene(9, 2, 0x10000 | {movie_id}) → 全屏播放"
                 );
+                self.start_movie(i64::from(movie_id), "ALBUM Movie");
             }
             AlbumAction::Bgm(event) => self.apply_album_bgm(event),
             AlbumAction::ExitToTitle => {
@@ -3890,6 +4093,17 @@ impl SceneState {
             return self.sprites();
         }
 
+        // 影片在屏（原版 `type 9` director 在栈顶，独占输入）：
+        // * 只认 Esc（VK 27）→ `sub_413400` `CDShow::Abort` + 状态 5 → 弹栈回原界面；
+        // * Ctrl（`SkipHeld`）原版 `\Movie` 不认，只打印、不加速；
+        // * 其余按键 / 指针 / 滚轮全部吞掉（不穿透到底下的标题 / 鉴赏）。
+        if self.movie.is_some() {
+            if self.handle_movie_input(event) {
+                self.prepare_gpu(renderer);
+            }
+            return self.sprites();
+        }
+
         match event {
             InputEvent::Up | InputEvent::Left => self.select(-1),
             InputEvent::Down | InputEvent::Right => self.select(1),
@@ -4028,7 +4242,7 @@ impl SceneState {
 
     /// 当前是否已到达可截图的稳定帧（见 [`is_stable_frame`]）。
     pub(super) fn is_shot_ready(&self) -> bool {
-        is_stable_frame(self.playing, self.tick, self.rest_tick)
+        !self.movie_active() && is_stable_frame(self.playing, self.tick, self.rest_tick)
     }
 }
 

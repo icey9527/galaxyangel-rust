@@ -39,7 +39,10 @@ use std::io::Read;
 use oxideav_mpeg12video::sequence_extension::ChromaFormat;
 use oxideav_mpeg12video::{DecodedFrame, SequenceDecoder};
 
+mod player;
 mod ps;
+
+pub use player::MoviePlayer;
 
 /// 从 reader 一次读取的块大小。
 const READ_CHUNK: usize = 32 * 1024;

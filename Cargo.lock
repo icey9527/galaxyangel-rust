@@ -465,6 +465,7 @@ dependencies = [
 name = "fmt-movie"
 version = "0.1.0"
 dependencies = [
+ "fmt-image",
  "oxideav-mpeg12video",
 ]
 

@@ -78,6 +78,9 @@ pub(crate) mod cursor_layer;
 pub(crate) mod dialog;
 mod label;
 mod load;
+/// 标题 LOGO / 鉴赏 Movie 的全屏影片层（`fmt_movie::MoviePlayer` 的 GPU 包装 +
+/// `movie.tbl` 查表）。`pub(crate)`：ADV 的 `movie_scene::MovieScene` 也复用它。
+pub(crate) mod movie;
 mod report;
 pub(crate) mod saveload;
 mod state;
@@ -257,11 +260,17 @@ pub(crate) fn windowed_title(
     //
     // 失败只打印、不阻断开窗：没有声卡的环境（CI、远程桌面）里
     // 标题画面本身仍然要能画出来。
-    let bgm = if scene == DEFAULT_SCENE {
-        start_title_bgm()
-    } else {
-        None
-    };
+    // 标题 BGM 何时起播由 `sync_title_bgm` 决定（原版 `0x41AB70` 只在标题 `.rat`
+    // 真正 Show 之后 / LOGO_MOVIE 播完回到标题后调用）：
+    // * `--tick N` 冻结预览不播 LOGO_MOVIE → BGM 照常；
+    // * 默认 `--title` 首进标题会先播 `LOGO_MOVIE`（`0x41A9F3`），**影片期间无 BGM**，
+    //   影片结束回到标题的那一帧才起标题 BGM。
+    // 所以这里不提前起播，全部交给 `on_frame` 里的 `sync_title_bgm`。
+    let play_logo_movie = scene == DEFAULT_SCENE && tick.is_none();
+    let bgm_shared: Rc<RefCell<Option<crate::audio::BackgroundBgm>>> =
+        Rc::new(RefCell::new(None));
+    let ready_bgm = Rc::clone(&bgm_shared);
+    let frame_bgm = Rc::clone(&bgm_shared);
 
     // 系统音效（悬停 / 确认 / 取消）：`PlaySysSE` 的移植（`docs/97` §2）。
     //
@@ -356,6 +365,11 @@ pub(crate) fn windowed_title(
             // `Album.tbl` / 11 槽扫描）。**必须在第一次 `sprites()` 之前**：
             // 否则第一帧的按钮锁定态 / 空槽禁用还没同步上去。
             state.enter_submode();
+            // 首次进入标题 director：原版 `sub_41A470`（req[3]==0 ⇒ flags|=1）→
+            // 第一次 update 请求 `{9,2,1,0x10000 | LOGO_MOVIE}` = `gadat100.pak`。
+            if play_logo_movie {
+                state.start_logo_movie();
+            }
 
             // 自绘光标层：`SLGF_32.tbl:[Cursor]` → 10 张图（`docs/55`）。
             //
@@ -384,10 +398,13 @@ pub(crate) fn windowed_title(
             // 与 `enter_submode` 拆成两步：这一步要 `&mut Renderer`，
             // 而那一步被单测直接调（没有 GPU）。
             state.prepare_gpu(renderer);
+            sync_title_bgm(&state, &mut ready_bgm.borrow_mut());
             let mut sprites = state.sprites();
             // 指针压在最上层（`docs/55` §4.1）。只在光标层建好时才 push ——
             // 没建好时系统光标是显示着的，画面不会没有指针。
-            push_cursor(&ready_cursor, &mut sprites, renderer);
+            if !state.movie_active() {
+                push_cursor(&ready_cursor, &mut sprites, renderer);
+            }
             // 状态要留给 on_input，所以先算一次绘制列表再存进去
             *ready_shared.borrow_mut() = Some(state);
             sprites
@@ -466,7 +483,12 @@ pub(crate) fn windowed_title(
                 // 但指针仍然要跟上 —— 两条路径给出的列表必须一致，
                 // 否则将来去掉 `on_frame` 时指针会少一层（这类差异极难查）。
                 let mut sprites = sprites;
-                push_cursor(&input_cursor, &mut sprites, renderer);
+                let movie_active = slot
+                    .as_ref()
+                    .is_some_and(|state| state.movie_active());
+                if !movie_active {
+                    push_cursor(&input_cursor, &mut sprites, renderer);
+                }
                 sprites
             },
         ))
@@ -493,12 +515,15 @@ pub(crate) fn windowed_title(
                     // 场景名没变就是一次字符串比较，不会每帧重读 `.rat`。
                     sync_cursor_scene(&frame_cursor, state.scene_name());
                     let mut sprites = state.frame_sprites(dt, renderer);
+                    sync_title_bgm(state, &mut frame_bgm.borrow_mut());
                     if let Some(shot) = title_shot.as_mut() {
                         shot.maybe_request(state.scene_name(), state.is_shot_ready(), renderer);
                     }
                     // 指针压在所有 sprite 之上（`docs/55` §4.1）。
                     // **必须是最后一行** —— 它是「绝对最上层」的唯一落地点。
-                    push_cursor(&frame_cursor, &mut sprites, renderer);
+                    if !state.movie_active() {
+                        push_cursor(&frame_cursor, &mut sprites, renderer);
+                    }
                     sprites
                 }
                 // 场景没加载成功：空列表 = 清屏，等价于「这一帧什么都不画」
@@ -511,7 +536,7 @@ pub(crate) fn windowed_title(
     // 关窗就停 BGM。`stop()` 会等后台线程在下一个缓冲边界退出（≤46 ms）
     // 并打印它播了多少 —— 不打印的话「有没有真的响」只能靠听，
     // 而验收的人未必在听得见的环境里。
-    if let Some(bgm) = bgm {
+    if let Some(bgm) = bgm_shared.borrow_mut().take() {
         report_bgm(bgm.stop());
     }
 
@@ -732,7 +757,11 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                         }
                         anim.set(true);
                     }
-                    push_cursor(cursor, &mut sprites, renderer);
+                    // 影片在屏：原版 `type 9` 的 `CD3DCursor::Show(0)`（`sub_41A970` 写
+                    // movie 请求前 / `sub_412E30` ctor）—— 指针隐藏；回到标题再显示。
+                    if !state.movie_active() {
+                        push_cursor(cursor, &mut sprites, renderer);
+                    }
                     sprites_out = sprites;
                     PhaseTransition::None
                 }
@@ -1031,7 +1060,9 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                 state.release_gpu(renderer);
                 // 旧阶段已清理完：走标题已有的初始化路径（两处回标题共用
                 // `enter_title`，不复制第二份）。
-                enter_title(slot, renderer, cursor, anim, exiter, sfx)
+                // GoTitle 对话框：原版 `0x40B3C0 RequestScene(8, 1, 1)` ⇒ req[3]=1
+                // ⇒ `sub_41A470` 不置 flags&1 ⇒ **不播** LOGO_MOVIE（直接进标题 + BGM）。
+                enter_title(slot, renderer, cursor, anim, exiter, sfx, false)
             }
             PhaseTransition::AdvToTitle => {
                 // ★ `\Exit(4)` → director 8 (title)：`GamePhase::Adv` → `GamePhase::Title`。
@@ -1052,7 +1083,9 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                 adv.shutdown_audio();
                 adv.release_gpu(renderer);
                 let sfx = adv.take_sfx();
-                enter_title(slot, renderer, cursor, anim, exiter, sfx)
+                // `\Exit(4)`：`0x4236A7` 写 `{type=8, sub=1, stage=1, payload=0}`
+                // ⇒ req[3]==0 ⇒ `sub_41A470` 置 flags&1 ⇒ 播 `LOGO_MOVIE`（gadat100）再回标题。
+                enter_title(slot, renderer, cursor, anim, exiter, sfx, true)
             }
         }
     }
@@ -1074,22 +1107,30 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
         anim: &rt_gfx::window::AnimateHandle,
         exiter: &rt_gfx::window::ExitHandle,
         sfx: Option<crate::audio::sys_sfx::SysSfx>,
+        play_logo_movie: bool,
     ) -> Vec<SpriteDraw> {
         match load_scene(DEFAULT_TITLE_SCENE, renderer) {
             Ok(loaded) => {
                 report_scene(&loaded, None, true);
                 let mut next_state = SceneState::new(loaded, None, true);
                 next_state.enter_submode();
+                if play_logo_movie {
+                    next_state.start_logo_movie();
+                }
                 if let Some(sfx) = sfx {
                     next_state.attach_sfx(sfx);
                 }
                 next_state.started = Some(Instant::now());
                 next_state.prepare_gpu(renderer);
                 sync_cursor_scene(cursor, next_state.scene_name());
-                let mut next_bgm = start_title_bgm();
+                // 影片在屏时 `sync_title_bgm` 不会起 BGM（原版 LOGO_MOVIE 播完才
+                // `sub_41AB70(this,1)` 起标题 BGM）；无影片 / 跳过 / 失败回退时立刻起。
+                let mut next_bgm = None;
                 sync_title_bgm(&next_state, &mut next_bgm);
                 let mut sprites = next_state.sprites();
-                push_cursor(cursor, &mut sprites, renderer);
+                if !next_state.movie_active() {
+                    push_cursor(cursor, &mut sprites, renderer);
+                }
                 anim.set(true);
                 *slot = GamePhase::Title {
                     state: next_state,
@@ -1115,7 +1156,9 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
     let input_phase = Rc::clone(&phase);
     let frame_phase = Rc::clone(&phase);
 
-    let mut initial_bgm = start_title_bgm();
+    // 首进标题会先播 LOGO_MOVIE（原版 req[3]==0）：BGM 推迟到影片播完由
+    // `sync_title_bgm` 起播（见 `enter_title` 里同样的说明）。
+    let mut initial_bgm: Option<crate::audio::BackgroundBgm> = None;
     let mut sys_sfx = Some(start_sys_sfx());
     let title_shot: Rc<RefCell<Option<TitleShot>>> = Rc::new(RefCell::new(TitleShot::from_env()));
     let input_shot = Rc::clone(&title_shot);
@@ -1155,6 +1198,8 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
             report_scene(&loaded, None, true);
             let mut state = SceneState::new(loaded, None, true);
             state.enter_submode();
+            // 首次进入标题 director：req[3]==0 ⇒ 播 LOGO_MOVIE（`0x41A9F3`）。
+            state.start_logo_movie();
             if let Some((assets, table)) = cursor_source.take() {
                 let mut layer = cursor_layer::CursorLayer::load(assets, table);
                 layer.sync_scene(state.scene_name());
@@ -1164,7 +1209,9 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
             state.started = Some(Instant::now());
             state.prepare_gpu(renderer);
             let mut sprites = state.sprites();
-            push_cursor(&ready_cursor, &mut sprites, renderer);
+            if !state.movie_active() {
+                push_cursor(&ready_cursor, &mut sprites, renderer);
+            }
             *ready_phase.borrow_mut() = GamePhase::Title {
                 state,
                 bgm: initial_bgm.take(),
@@ -1354,7 +1401,12 @@ fn start_sys_sfx() -> crate::audio::sys_sfx::SysSfx {
 /// 仍然要能看画面（CI 与远程桌面就是这样）。
 fn sync_title_bgm(state: &SceneState, bgm: &mut Option<crate::audio::BackgroundBgm>) {
     let on_title = state.scene_name().eq_ignore_ascii_case(DEFAULT_SCENE);
-    let leaving = !on_title || state.is_fading_out() || state.is_fading_out_to_exit();
+    // 影片在屏（LOGO_MOVIE / 鉴赏 Movie）：原版标题 BGM 要等影片播完回到标题才由
+    // `sub_41AB70(this,1)` 起播 —— 影片期间停掉标题 BGM。
+    let leaving = !on_title
+        || state.is_fading_out()
+        || state.is_fading_out_to_exit()
+        || state.movie_active();
     if leaving {
         if let Some(b) = bgm.take() {
             report_bgm(b.stop());
