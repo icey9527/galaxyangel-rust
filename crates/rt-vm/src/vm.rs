@@ -1361,11 +1361,13 @@ impl Vm {
             },
             // `\Se(slot, a, b, id)`：4 个参数。
             //
-            // 实测伪 C（`sub_41FD10` @ `0x41FD10`，见 `docs/50`）：
+            // 实测伪 C（`sub_41FD10` @ `0x41FD10`，见 `docs/50`、`docs/122`）：
             //   - arg1 = **槽号 1..7**，越界整体跳过（`if (v3 && v3 <= 7)`），
             //     不是钳位 —— 所以不能想当然夹到边界
+            //   - arg2 = 音量档位 / 闸门：`if (*(DWORD*)(this + 11840))` 非 0 才播，
+            //     否则只清槽；音量 = `sub_41FB00(level, 1)`（档位表 `dword_4D44D8`）
+            //   - arg3 = looping：`*(DWORD*)(this + 11844) == 1` 才 `PlayWave(..., 1, 0)`
             //   - arg4 = 音效号，类型是 **16 位 WORD**（`*(WORD*)(this+4*(3n+201))`）
-            //   - arg2 / arg3 语义未确认（见 `docs/50` §五）
             //
             // 这里**不再**回退到 arg1：arg1 是槽号，把它当音效号会放错声音，
             // 而且会掩盖「参数不足」这个真实错误。
@@ -1373,7 +1375,8 @@ impl Vm {
             "SE" => Action::PlaySe {
                 slot: self.resolve_arg(args, 0).unwrap_or(0) as u8,
                 id: self.resolve_arg(args, 3).unwrap_or(0) as u32,
-                gate: self.resolve_arg(args, 2).unwrap_or(1) as i32,
+                gate: self.resolve_arg(args, 1).unwrap_or(1) as i32,
+                looping: self.resolve_arg(args, 2).unwrap_or(0) != 0,
             },
             // `\SeStateChg(slot)`：1 个参数，**只清「正在播」标志，不停止声波**。
             //
@@ -2214,7 +2217,7 @@ mod inline_cmd_tests {
 
     #[test]
     fn inline_backslash_commands_split_dialogue_in_order() {
-        let raw = b"ID0001:{\r\n@1(\r\nhello\\Wait(30)world\r\n\\SE(1,0,1,42)\r\n@)\r\n}/\r\n";
+        let raw = b"ID0001:{\r\n@1(\r\nhello\\Wait(30)world\r\n\\SE(1,3,1,42)\r\n@)\r\n}/\r\n";
         let script = parse_bytes(raw).expect("parse ok");
         let mut vm = Vm::new(script);
         vm.start_first().unwrap();
@@ -2241,7 +2244,8 @@ mod inline_cmd_tests {
             Action::PlaySe {
                 slot: 1,
                 id: 42,
-                gate: 1,
+                gate: 3,
+                looping: true,
             }
         );
         assert_eq!(vm.step().unwrap(), Action::Finished);

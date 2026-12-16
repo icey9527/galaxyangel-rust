@@ -2665,10 +2665,20 @@ impl AdvDriver {
                     // 而「静音时它也涨」是既有行为，不能因为接了音频就变。
                     self.side_effects += 1;
                 }
-                Action::PlaySe { slot, id, gate } => {
+                Action::PlaySe {
+                    slot,
+                    id,
+                    gate,
+                    looping,
+                } => {
+                    // 原版 `sub_41FD10`：arg2（`gate`）= 音量档位兼闸门（0 只清槽）、
+                    // arg3（`looping`）= 是否 PlayWave 循环。这两条以前接反了：
+                    // gate 取的是 arg3、arg2 被丢 ⇒ `\Se(1,3,0,900)` 成了 gate=0，
+                    // 一次性音效被 clear_se_slot 吞掉不响（docs/122 §6）。
                     if let Some(ch) = self.audio_mut() {
                         if gate != 0 {
-                            ch.play_se(slot, id);
+                            // 与读档重播同一条音量档位表（`sub_41FB00`）与循环位。
+                            ch.play_se_restored(slot, id, gate.clamp(0, 255) as u8, looping);
                         } else {
                             ch.clear_se_slot(slot);
                         }
@@ -8960,6 +8970,57 @@ mod resume_tests {
         }
         // BGM 仍在（var2+0 = 37），且 SE 重播没有把 BGM 槽顶掉。
         assert_eq!(ch.current_bgm_id(), Some(37), "BGM 槽不受 SE 重播影响");
+        d.shutdown_audio();
+    }
+}
+
+/// `\Se(slot, volume, looping, id)` 的参数映射（`docs/122` §6）。
+///
+/// 原版 `sub_41FD10`：arg2 = 音量档位兼闸门（`this+11840`，0 只清槽）、arg3 = looping
+/// （`this+11844`）。旧映射把 arg3 当 gate、arg2 丢掉 ⇒ 真实脚本 `\Se(1,3,0,900)`
+/// 成了 gate=0 → `clear_se_slot` → **一次性音效永远不响**。这里钉住接线层的结果。
+#[cfg(test)]
+mod play_se_arg_tests {
+    use super::*;
+
+    fn driver_with_se(src: &str) -> Option<AdvDriver> {
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        if let Err(e) = d.enable_audio() {
+            println!("跳过：音频起不来（{e}）");
+            return None;
+        }
+        Some(d)
+    }
+
+    #[test]
+    fn script_se_with_volume_level_and_one_shot_really_starts_the_slot() {
+        // 真实脚本形态（`_tmp` 里解出的 .scn）：\Se(1,3,0,900)。
+        let src = "IDS0001:{\r\n\\Se(1,3,0,900)\r\n@1(\r\nhello\r\n@)\r\n}/\r\n";
+        let Some(mut d) = driver_with_se(src) else { return };
+        d.advance().expect("应能推进");
+        let ch = d.audio().expect("已开音频");
+        let label = ch
+            .se_slot_label(1)
+            .expect("槽 1 应被一次性 SE 占用：gate 必须取 arg2=3（音量档），不是 arg3=0");
+        assert!(label.starts_with("SE[1] "), "槽号不得错位：{label:?}");
+        assert_eq!(ch.se_slots_busy(), 1, "只该占槽 1");
+        d.shutdown_audio();
+    }
+
+    #[test]
+    fn script_se_with_zero_volume_still_only_clears_the_slot() {
+        // \Se(1,0,0,900)：arg2=0 ⇒ 原版闸门为假（this+11840 == 0）→ 只清槽不播。
+        let src = "IDS0001:{\r\n\\Se(1,0,0,900)\r\n@1(\r\nhello\r\n@)\r\n}/\r\n";
+        let Some(mut d) = driver_with_se(src) else { return };
+        d.advance().expect("应能推进");
+        let ch = d.audio().expect("已开音频");
+        assert!(
+            ch.se_slot_label(1).is_none(),
+            "音量档位 0 = 闸门关，不该起播（旧映射会把它当 gate=arg3 播放）"
+        );
+        assert_eq!(ch.se_slots_busy(), 0);
         d.shutdown_audio();
     }
 }

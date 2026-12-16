@@ -788,7 +788,7 @@ fn face_bgm_se_voice_map_to_their_real_argument_indices() {
         "BGM 编号取第 2 个实参（020 → BGM_A20.wav）"
     );
     assert!(
-        matches!(vm.step().unwrap(), Action::PlaySe { slot: 0, id: 12, gate: 0 }),
+        matches!(vm.step().unwrap(), Action::PlaySe { slot: 0, id: 12, gate: 0, looping: false }),
         "SE 编号取第 4 个实参；槽号取第 1 个实参（这里是 0，即原版会整体跳过的无效槽）"
     );
     match vm.step().unwrap() {
@@ -1718,12 +1718,15 @@ fn randjump_flag_and_label_agree() {
 }
 
 #[test]
-fn se_gate_arg2_defaults_to_1_and_parses_0() {
+fn se_volume_is_arg2_and_looping_is_arg3() {
+    // 原版 `sub_41FD10`（docs/122）：arg2 = 音量档位兼闸门（`this+11840`，0 只清槽）、
+    // arg3 = looping（`this+11844`）。真实脚本形如 `\Se(1,3,0,900)`（一次性、档位 3）。
     let mut vm = vm_of(
         "IDS0001:{\r\n\
          \\Se(1,0,0,900)\r\n\
-         \\Se(2,0,3,901)\r\n\
-         \\Se(3,0)\r\n\
+         \\Se(2,3,0,901)\r\n\
+         \\Se(3,3,1,902)\r\n\
+         \\Se(4,5)\r\n\
          }/\r\n",
     );
     vm.start("IDS0001").unwrap();
@@ -1732,7 +1735,8 @@ fn se_gate_arg2_defaults_to_1_and_parses_0() {
         Action::PlaySe {
             slot: 1,
             id: 900,
-            gate: 0
+            gate: 0,
+            looping: false
         }
     );
     assert_eq!(
@@ -1740,15 +1744,26 @@ fn se_gate_arg2_defaults_to_1_and_parses_0() {
         Action::PlaySe {
             slot: 2,
             id: 901,
-            gate: 3
+            gate: 3,
+            looping: false
         }
     );
     assert_eq!(
         vm.step().unwrap(),
         Action::PlaySe {
             slot: 3,
+            id: 902,
+            gate: 3,
+            looping: true
+        }
+    );
+    assert_eq!(
+        vm.step().unwrap(),
+        Action::PlaySe {
+            slot: 4,
             id: 0,
-            gate: 1
+            gate: 5,
+            looping: false
         }
     );
 }

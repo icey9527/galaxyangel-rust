@@ -142,11 +142,13 @@ pub enum Action {
         arg2: Option<i64>,
     },
 
-    /// 播放音效：`\Se(slot, a, gate, id)`。
+    /// 播放音效：`\Se(slot, gate, looping, id)`。
     ///
-    /// 语义已由伪 C 钉死（`sub_41FD10` @ `0x41FD10`，见 `docs/50`）：
+    /// 语义已由伪 C 钉死（`sub_41FD10` @ `0x41FD10`、`docs/50`、`docs/122`）：
     /// - `arg1` = **槽号 1..7**，越界**整体跳过**（不是钳位）
-    /// - `arg3` (`gate` / `this[11840]`) = `0` 时仅清槽不播；非 0（缺省 `1`）才播
+    /// - `arg2` (`gate` / `this[11840]`) = 音量档位；`0` 时仅清槽不播；非 0 才播
+    ///   （原版 `if (*(DWORD*)(this + 11840))` 闸门，随后 `sub_41FB00(level, 1)` 定音量）
+    /// - `arg3` (`looping` / `this[11844]`) = `1` 才 `PlayWave(..., 1, 0)` 循环，否则单次
     /// - `arg4` = 音效号，引擎里是 **16 位 WORD**
     ///
     /// 同一个槽内是「先停旧的、再放新的」—— 7 个槽就是 7 路并发声道，
@@ -156,8 +158,10 @@ pub enum Action {
         slot: u8,
         /// 音效号（取第 4 个实参）。
         id: u32,
-        /// 门控/音量档位（第 3 个实参 `args[2]`，缺省 `1`；`0` 表示仅清槽不播）。
+        /// 门控/音量档位（第 2 个实参 `args[1]`，缺省 `1`；`0` 表示仅清槽不播）。
         gate: i32,
+        /// 是否循环（第 3 个实参 `args[2]` 非 0）。
+        looping: bool,
     },
 
     /// 音效状态切换：`\SeStateChg(slot)`。
@@ -667,7 +671,12 @@ impl fmt::Display for Action {
                 if *enabled { "播" } else { "查询/停" }
             ),
             Self::PlayVoice { name, arg2 } => write!(f, "PlayVoice({name},{arg2:?})"),
-            Self::PlaySe { slot, id, gate } => write!(f, "PlaySe(槽{slot},{id},gate={gate})"),
+            Self::PlaySe {
+                slot,
+                id,
+                gate,
+                looping,
+            } => write!(f, "PlaySe(槽{slot},{id},vol={gate},looping={looping})"),
             Self::SeStateChg { slot } => write!(f, "SeStateChg(槽{slot})"),
             Self::Wait { ms } => write!(f, "Wait({ms}ms)"),
             Self::Choice { options } => write!(f, "Choice({} 项)", options.len()),
@@ -759,7 +768,12 @@ mod tests {
                 name: "GAE01002".into(),
                 arg2: Some(3),
             },
-            Action::PlaySe { slot: 1, id: 900, gate: 1 },
+            Action::PlaySe {
+                slot: 1,
+                id: 900,
+                gate: 1,
+                looping: false,
+            },
             Action::SeStateChg { slot: 1 },
             Action::Wait { ms: 1000 },
             Action::Choice { options: vec![] },
