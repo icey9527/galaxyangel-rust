@@ -467,13 +467,18 @@ impl EyecatchScene {
     ///
     /// 5 个按钮就是 `RatScene::sprites()` 里 `pebtn00..04.t32` 的四边形（`.rat` 的
     /// obj0..4，见模块文档）；`suppressed`（106 的 `Show(0)`，到下一 tick）时为空。
+    ///
+    /// ⚠ 绘制顺序**不**用 `RatScene::sprites()` 的文件对象序：`pescrNN.rat` 把 5 个
+    /// 按钮（obj0..4）排在全屏插画（obj6 `peyeNN.tbm`）**之前**，按文件序画会被
+    /// 插画整块盖住（命中照旧、按钮不可见 —— docs/129 的根因）。这里用
+    /// [`RatScene::sprites_for_eyecatch`]：插画底图最先、按钮面在其上、`.prm` 最后。
     pub(crate) fn sprites(&self) -> Vec<SpriteDraw> {
         if self.suppressed {
             return Vec::new();
         }
         self.scene
             .as_ref()
-            .map(RatScene::sprites)
+            .map(RatScene::sprites_for_eyecatch)
             .unwrap_or_default()
     }
 
@@ -588,7 +593,7 @@ pub(crate) fn resolve_entry(chapter: i64) -> Result<String, String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use rt_rat_scene::{plan_frame_dual_with_prm, PrmTable, TextureTable};
+    use rt_rat_scene::{collect_textures, plan_frame_dual_with_prm, PrmTable, TextureTable};
 
     /// 造一个形状可控的假 `.rat`。`synthetic_rat(names, frame, fade_in, fade_out)` 的
     /// 每帧毫秒按默认 fps 算，需要时再改 `fps`。
@@ -1202,6 +1207,160 @@ pub(crate) mod tests {
                 assert_eq!(mgr.hit_test(&plan, &rat, (r.x + r.w as i32) as f32, cy), None, "{entry}：{id} 右边界外");
             }
             assert_eq!(mgr.hit_test(&plan, &rat, 100.0, 100.0), None, "{entry}：空白处不命中");
+        }
+    }
+
+    /// ⑬b **真机不可见的根因回归（docs/129）**：按真实 GPU 路径的形状
+    /// （`collect_textures` 收名 → `load_texture` 读/解/上传 → `ids = Some(..)` →
+    /// `set_prm(collect_prms(..))`）装 `pescrNN.rat`，逐章核对：
+    ///
+    /// 1. `collect_textures` 收齐 5 个 `pebtn*.t32`（不是只收背景/去重掉按钮）；
+    /// 2. 5 个按钮的读字节 → `Header::parse` → `Surface::decode` 全部成功：172×36、
+    ///    alpha 非零像素过半 ⇒ 生产 `load_texture` 对它们不会走 `Err`/`Ok(None)`；
+    /// 3. 静止帧 `EyecatchScene::sprites()`（= `RatScene::sprites_for_eyecatch()`）
+    ///    里 **640×480 插画先画、5 个按钮面（172×36，alpha=FF）排在它之后**；
+    ///    未修正的 `RatScene::sprites()`（文件对象序）恰好相反 —— 插画在最后，
+    ///    会把按钮整块盖住（用户截图：背景 CG + 指针可见、5 按钮一个不剩、命中照旧）。
+    ///
+    /// 变异：把 `EyecatchScene::sprites()` 里的 `sprites_for_eyecatch` 改回
+    /// `RatScene::sprites` → 本测试红（见 docs/129 §6）。
+    #[test]
+    fn real_pescr_buttons_load_and_are_painted_above_the_illustration_at_rest() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        for chapter in 1i64..=10 {
+            let entry = resolve_entry(chapter).expect("路由");
+            let rat =
+                fmt_rat::Rat::parse(&assets.read_path(&entry).expect("读")).expect("解析");
+            let names = collect_textures(&rat);
+            // ① 名字收集：5 个按钮面（obj0..4，注意 pebtn01 在 pebtn00 之前）+ peline +
+            //    插画 peyeNN.tbm + peeff00.prm。去重按「像素来源」走，8 个对象各自独立。
+            assert_eq!(names.len(), 8, "{entry}：8 个对象 → 8 个像素来源名，实际 {names:?}");
+            assert_eq!(
+                names[..5].iter().map(String::as_str).collect::<Vec<_>>(),
+                vec![
+                    "pebtn01.t32",
+                    "pebtn00.t32",
+                    "pebtn02.t32",
+                    "pebtn03.t32",
+                    "pebtn04.t32"
+                ],
+                "{entry}：前 5 个像素来源必须是 5 个按钮贴图（collect_textures 不得丢它们）"
+            );
+            assert_eq!(names[5], "peline.t32", "{entry}：obj5");
+            assert!(names[6].ends_with(".tbm"), "{entry}：obj6 是全屏插画，实际 {}", names[6]);
+            assert_eq!(names[7], "peeff00.prm", "{entry}：obj7 是 .prm 黑场");
+            // ② `load_texture` 的无 GPU 前半段（读 → 头 → 解码）对 5 个按钮逐个成功。
+            for name in &names[..5] {
+                let bytes = assets
+                    .read_path(name)
+                    .unwrap_or_else(|e| panic!("{entry}：{name} 必须能从容器读出：{e}"));
+                let header = fmt_image::Header::parse(&bytes)
+                    .unwrap_or_else(|e| panic!("{entry}：{name} 头解析必须成功：{e}"));
+                assert_eq!((header.width, header.height), (172, 36), "{entry}：{name} 尺寸");
+                assert!(!header.is_additive(), "{entry}：{name} 是普通 alpha 混合（非加色）");
+                let surface = fmt_image::Surface::decode(&bytes)
+                    .unwrap_or_else(|e| panic!("{entry}：{name} 像素解码必须成功：{e}"));
+                assert_eq!((surface.width, surface.height), (172, 36), "{entry}：{name} 解码尺寸");
+                assert_eq!(surface.pixels.len(), 172 * 36 * 4, "{entry}：{name} RGBA 字节数");
+                let opaque = surface.pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
+                assert!(
+                    opaque > 172 * 36 / 2,
+                    "{entry}：{name} 解码后必须有非零 alpha 像素（实际 {opaque}/{}）",
+                    172 * 36
+                );
+            }
+            // ③ 真尺寸表 + 真 `peeff00.prm` + 非 None 句柄（= 上传成功的形状）。
+            let table = real_texture_table(&rat, &assets);
+            let (prm, _) = crate::modes::collect_prms(&assets, &names);
+            assert_eq!(prm.len(), 1, "{entry}：peeff00.prm 必须进 PrmTable");
+            assert!(prm.get("peeff00.prm").is_some(), "{entry}：PrmTable 键名");
+            let mut eye = EyecatchScene::new(chapter, entry.clone(), rat.clone());
+            eye.scene = Some(rat_layer::scene_like_gpu_without_upload(
+                rat.clone(),
+                table.clone(),
+                prm,
+                &entry,
+            ));
+            while !eye.is_at_rest() {
+                eye.tick(16);
+            }
+            assert_eq!(
+                eye.scene.as_ref().expect("已装").effect_tick(),
+                u32::from(rat.fade_in),
+                "{entry}：静止帧 = fade_in"
+            );
+            let bg_id = rt_gfx::TextureId(1000 + 6); // names[6] = peyeNN.tbm
+            let expected_buttons = [
+                (rt_gfx::TextureId(1000), 276.0f32),
+                (rt_gfx::TextureId(1001), 312.0),
+                (rt_gfx::TextureId(1002), 348.0),
+                (rt_gfx::TextureId(1003), 384.0),
+                (rt_gfx::TextureId(1004), 426.0),
+            ];
+            // 静止帧：插画 + `peline.t32`（t=95 alpha=0 → t=103 alpha=FF 的线性插值，
+            // t=102 得 223）+ 5 按钮；`peeff00.prm` 在 t=10..123 恒 0，不提交。
+            let sprites = eye.sprites();
+            let desc: Vec<String> = sprites
+                .iter()
+                .map(|s| format!("tex={:?} x={} y={} size={:?} alpha={} solid={:?}", s.texture, s.x, s.y, s.size, s.alpha, s.solid))
+                .collect();
+            assert_eq!(
+                sprites.len(),
+                7,
+                "{entry}：静止帧必须提交 1 枚插画 + peline + 5 枚按钮；实际 {desc:#?}"
+            );
+            // 第 0 枚：全屏插画（先画 = 在下面）。
+            assert_eq!(sprites[0].texture, bg_id, "{entry}：第一枚必须是插画 {desc:#?}");
+            assert_eq!((sprites[0].x, sprites[0].y), (0.0, 0.0), "{entry}");
+            assert_eq!(sprites[0].size, Some((640.0, 480.0)), "{entry}");
+            assert_eq!(sprites[0].alpha, 255, "{entry}");
+            assert!(sprites[0].solid.is_none(), "{entry}");
+            // 第 1 枚：peline 分隔线（非按钮贴图）—— 在插画之上、按钮之下。
+            assert_eq!(sprites[1].texture, rt_gfx::TextureId(1005), "{entry}：peline {desc:#?}");
+            assert_eq!((sprites[1].x, sprites[1].y), (460.0, 423.0), "{entry}：peline 位置");
+            assert_eq!(sprites[1].size, Some((153.0, 1.0)), "{entry}：peline 尺寸");
+            assert!(
+                sprites[1].alpha > 0 && sprites[1].alpha < 255,
+                "{entry}：peline 在 t=102 是插值中的半透明（实际 {}）",
+                sprites[1].alpha
+            );
+            assert!(sprites[1].solid.is_none(), "{entry}");
+            // 第 2..7 枚：5 个按钮面，压在插画之上（后画 = 在上面）。
+            for (i, (tex, y)) in expected_buttons.into_iter().enumerate() {
+                let s = &sprites[2 + i];
+                assert_eq!(s.texture, tex, "{entry}：按钮面 #{i} 顺序/句柄 {desc:#?}");
+                assert_eq!((s.x, s.y), (452.0, y), "{entry}：按钮面 #{i} 位置");
+                assert_eq!(s.size, Some((172.0, 36.0)), "{entry}：按钮面 #{i} 尺寸");
+                assert_eq!(s.alpha, 255, "{entry}：按钮面 #{i} 在 fade_in 静止帧 alpha=FF");
+                assert!(!s.additive, "{entry}：按钮面 #{i} 非加色");
+                assert!(s.solid.is_none(), "{entry}：按钮面 #{i} 不是 .prm 实色");
+                assert!(
+                    sprites.iter().position(|q| q.texture == bg_id).unwrap() < 2 + i,
+                    "{entry}：插画必须画在按钮面之前（否则会盖住按钮）"
+                );
+            }
+            // 对照（根因指纹）：未修正的通用 `RatScene::sprites()` = 文件对象序 →
+            // 先 5 个按钮、peline，最后才是 640×480 插画 ⇒ 真实 GPU 上插画盖住按钮。
+            let raw = eye.scene.as_ref().expect("已装").sprites();
+            assert_eq!(raw.len(), 7, "{entry}：通用路径同样 7 枚");
+            assert!(
+                raw[..5].iter().all(|s| s.size == Some((172.0, 36.0))),
+                "{entry}：文件序的前 5 枚是按钮（根因指纹）"
+            );
+            assert_eq!(
+                raw[6].texture, bg_id,
+                "{entry}：文件序把 640×480 插画排在最后 —— 这就是按钮被盖住的原因"
+            );
+            // 命中测试走 plan 几何，和绘制顺序无关：静止帧点 5 个按钮中心仍逐个命中。
+            for button in 104..=108 {
+                let (cx, cy) = real_button_center(&rat, &table, button);
+                assert!(
+                    eye.scene.as_mut().expect("已装").click_button_at(cx, cy) == Some(button),
+                    "{entry}：按钮 {button} 中心必须可命中（能点）"
+                );
+            }
         }
     }
 

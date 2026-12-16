@@ -909,7 +909,24 @@ impl RatScene {
     ///
     /// 用 [`plan_frame_dual`]：`state & 8 != 0` 的对象吃 [`Self::loop_tick`]，
     /// 其余吃 [`Self::effect_tick`]（`loc_62094B5B` / `loc_62094CBD` 两个采样点）。
+    ///
+    /// ⚠ 这是「文件对象数组顺序」的兜底序（原版是子对象 `CGMan` 里
+    /// `(priority=0, 指针)` 序，见 [`Self::sprites_for_eyecatch`] 的注释）。
+    /// eyecatch 的 `pescrNN.rat` 不能直接用这个顺序，要用
+    /// [`Self::sprites_for_eyecatch`]（docs/129）。
     pub fn sprites(&self) -> Vec<SpriteDraw> {
+        self.sprites_with_source()
+            .into_iter()
+            .map(|(_, sprite)| sprite)
+            .collect()
+    }
+
+    /// 本帧要画的四边形 + 产生它的 `.rat` 对象下标（`SceneQuad::source_object`）。
+    ///
+    /// 顺序 = `plan_frame_dual_with_prm` 的可见四边形顺序（即对象数组顺序）。
+    /// `sprites()` / `sprites_for_eyecatch()` 共用这一份「plan → SpriteDraw」换算，
+    /// 不各自复制一遍。
+    fn sprites_with_source(&self) -> Vec<(usize, SpriteDraw)> {
         if self.hidden {
             // `Show(0)` 之后原版这个对象不在渲染树里了 —— 一个四边形都不产出。
             return Vec::new();
@@ -927,7 +944,8 @@ impl RatScene {
             // 颜色来自 `.rat` 关键帧（`quad.argb()`），混合位来自 `.prm` 文件。
             if let Some(fill) = quad.solid {
                 let [_, r, g, b] = quad.argb().to_be_bytes();
-                out.push(
+                out.push((
+                    quad.source_object,
                     SpriteDraw::solid(
                         quad.dest.x as f32,
                         quad.dest.y as f32,
@@ -935,7 +953,7 @@ impl RatScene {
                         [r, g, b, quad.alpha],
                     )
                     .with_additive(fill.additive),
-                );
+                ));
                 continue;
             }
             let Some(Some(id)) = self.ids.get(quad.texture) else {
@@ -944,13 +962,83 @@ impl RatScene {
                 continue;
             };
             let additive = self.additive.get(quad.texture).copied().unwrap_or(false);
-            out.push(SpriteDraw {
-                size: Some((quad.dest.w as f32, quad.dest.h as f32)),
-                ..SpriteDraw::new(*id, quad.dest.x as f32, quad.dest.y as f32)
-                    .with_alpha(quad.alpha)
-                    .with_additive(additive)
-            });
+            out.push((
+                quad.source_object,
+                SpriteDraw {
+                    size: Some((quad.dest.w as f32, quad.dest.h as f32)),
+                    ..SpriteDraw::new(*id, quad.dest.x as f32, quad.dest.y as f32)
+                        .with_alpha(quad.alpha)
+                        .with_additive(additive)
+                },
+            ));
         }
+        out
+    }
+
+    /// **eyecatch（`pescrNN.rat`）专用绘制顺序**（docs/129）。
+    ///
+    /// # 为什么不直接用 [`Self::sprites`]
+    ///
+    /// 原版 `CGRatObj` 自己**不产顶点**：它把子对象都挂在 `this+0x8C` 的子 `CGMan`
+    /// 里（`CGRatObj::Load` 的非按钮对象 `CGMan::OpenGObj(child, …)` 与
+    /// `CGRatBtnMgr::AddButton` 里 `*(btnmgr+20)` 是同一个子 `CGMan`），
+    /// `CGRatObj::Render`（`sub_62094E20`）按 `CGMan::EnumGObj` 的树序逐个画。
+    /// 树序是 `(priority, +0x2C, 指针)` 升序（`sub_6208BC20`），而
+    /// `CGRatObj::Load` / `AddButton` 建子对象时**从没调用过 `SetPriority`**，
+    /// 所以所有子对象的 priority 恒为 0，原版实际是**堆指针序**。
+    /// 本移植拿不到指针序，[`Self::sprites`] 用 `.rat` 文件的对象数组序兜底
+    /// （docs/37 D1）。
+    ///
+    /// `pescrNN.rat` 的对象数组却把 5 个按钮面（obj0..4，`buttonID = 104..108`）
+    /// 排在**全屏插画（obj6，`peyeNN.tbm`）之前**：按文件序出精灵，
+    /// 640×480 的插画会把 5 个按钮整块盖住 —— 命中测试走 plan 的几何、不看绘制
+    /// 顺序，所以「能点、但看不见」（用户 2026-12-17 的真机截图）。
+    /// 原版 `fade_in` 时按钮管理器解禁（`sub_62092F60(btnmgr, 1)`），按钮可悬停、
+    /// 可点、有按下音效，说明它们该是压在插画上的菜单，不该被插画盖住
+    /// （docs/126 §1）。`state = 0x3002` 的低位 `0x2` 在 `AddButton` 里被
+    /// `a3 & 0x7000 | 0x11` 掩掉，DLL 里也没有任何地方读它（docs/92 §2 Q2），
+    /// 不是「不绘制」位。
+    ///
+    /// # 本函数给的顺序
+    ///
+    /// 1. **全屏不透明贴图**（`size >= 640×480` 且 `alpha == 255`，即插画底图）最先；
+    /// 2. 其余非按钮贴图（`peline.t32` 之类）按文件序；
+    /// 3. 按钮面（`buttonID >= 0`）按文件序，压在插画之上；
+    /// 4. `.prm` 实色图元（`peeff00.prm` 黑场）最后（文件序里它本来就在最后）。
+    ///
+    /// 只给 eyecatch 用：其它 `.rat` 界面（标题 / 暂停菜单 / 存读档…）仍走
+    /// [`Self::sprites`]，不在本改动范围内。
+    pub(crate) fn sprites_for_eyecatch(&self) -> Vec<SpriteDraw> {
+        /// 游戏客户区尺寸（640×480）。全屏插画按这个判定。
+        const SCREEN_W: f32 = 640.0;
+        const SCREEN_H: f32 = 480.0;
+        let objects = self.rat.objects();
+        let mut backdrop = Vec::new();
+        let mut others = Vec::new();
+        let mut buttons = Vec::new();
+        let mut solids = Vec::new();
+        for (source, sprite) in self.sprites_with_source() {
+            if sprite.solid.is_some() {
+                solids.push(sprite);
+            } else if objects
+                .get(source)
+                .is_some_and(|o| o.button_id >= 0)
+            {
+                buttons.push(sprite);
+            } else if sprite
+                .size
+                .is_some_and(|(w, h)| w >= SCREEN_W && h >= SCREEN_H)
+                && sprite.alpha == u8::MAX
+            {
+                backdrop.push(sprite);
+            } else {
+                others.push(sprite);
+            }
+        }
+        let mut out = backdrop;
+        out.extend(others);
+        out.extend(buttons);
+        out.extend(solids);
         out
     }
 
@@ -1895,6 +1983,53 @@ pub(crate) fn scene_with_table_without_gpu(
         0,
         entry.to_owned(),
     )
+}
+
+/// 测试用：**按真实 GPU 路径的形状**装一个 `RatScene`，只是不上传 GPU。
+///
+/// 与 [`scene_from_rat`] 的差别只有 `load_texture` 的最后一步 `renderer.upload`：
+/// 尺寸表、`ids` 的「哪些槽位是贴图（`Some`）/ 哪些不是（`None`）」、`additive`、
+/// `PrmTable` 都与生产路径同一形状 —— 贴图名按 [`collect_textures`] 的下标，
+/// 非贴图扩展名（`.prm` / `.tan`）给 `None`，其余给一个假句柄 `Some(TextureId(1000+i))`。
+///
+/// 为什么需要它：`scene_with_table_without_gpu` 把**所有** `ids` 都填 `None`，
+/// 于是 `RatScene::sprites()` 的 `let Some(Some(id)) = self.ids.get(quad.texture)`
+/// 把每个贴图四边形都 `continue` 掉了 —— 测 `Eye.sprites()` 时永远只剩空列表，
+/// 测不出「真实路径下谁被提交、按什么顺序提交」（docs/129）。
+#[cfg(test)]
+pub(crate) fn scene_like_gpu_without_upload(
+    rat: fmt_rat::Rat,
+    table: TextureTable,
+    prm: PrmTable,
+    entry: &str,
+) -> RatScene {
+    let priority = rat.priority;
+    let names = collect_textures(&rat);
+    assert_eq!(
+        names.len(),
+        table.len(),
+        "尺寸表必须与 collect_textures 同下标（{entry}）"
+    );
+    let mut ids = Vec::with_capacity(names.len());
+    let mut additive = Vec::with_capacity(names.len());
+    for name in &names {
+        let ext = name
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()) {
+            ids.push(None);
+            additive.push(false);
+        } else {
+            // 生产的 `load_texture` 在这里给 `renderer.upload(&surface)` 的句柄（`Some`）。
+            ids.push(Some(TextureId(1000 + ids.len() as u32)));
+            // additive 位来自 `Header::is_additive()`；pebtn*.t32 / peline.t32 / peyeNN.tbm 都不是加色。
+            additive.push(false);
+        }
+    }
+    let mut scene = RatScene::new(rat, table, ids, additive, priority, entry.to_owned());
+    scene.set_prm(prm);
+    scene
 }
 
 #[cfg(test)]
