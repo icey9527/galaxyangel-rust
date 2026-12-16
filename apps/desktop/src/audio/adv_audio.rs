@@ -469,6 +469,17 @@ impl Gains {
     };
 }
 
+/// 原版 SE 音量档位表 `dword_4D44D8`（`docs/122`）：`[4699, 1880, 940, 0, -940, -1880]`。
+///
+/// `sub_41FB00(this, level, 1)`（`0x41FB00`）= `clamp(配置块 SE 基增益 + 本表[clamp(level,5)], 0, 4700)`；
+/// 档位 3（脚本里 `\Se(1,3,0,id)` 的默认档）修正为 0，档位 4/5 更响（原版会夹到 0）。
+pub const SE_VOLUME_LEVEL_GAIN: [i32; 6] = [4699, 1880, 940, 0, -940, -1880];
+
+/// `sub_41FB00` 的档位修正部分（不含配置块的 SE 基增益）；`level > 5` 夹到 5。
+pub fn se_volume_level_gain(level: u8) -> i32 {
+    SE_VOLUME_LEVEL_GAIN[usize::from(level.min(5))]
+}
+
 impl ChannelSet {
     /// 打开表并准备通道（**不起任何声音**）。
     pub fn open() -> Result<Self, String> {
@@ -738,6 +749,27 @@ impl ChannelSet {
     /// 100ms 淡出，所以这里是「停」而不是「砍」。差别只在实现：
     /// 原版是把同一个句柄重新填数据，我们是把线程收掉再起一条。
     pub fn play_se(&mut self, slot: u8, id: u32) {
+        self.play_se_with_gain(slot, id, self.gains.se, false);
+    }
+
+    /// 读档重播一个 SE 槽 —— 原版 `sub_41C920` 的 `0x41D1E2`–`0x41D227`
+    /// （`OpenWave → sub_41FB00(vol,1) → CDS::SetVolume → CDS::PlayWave`）。
+    ///
+    /// * `volume`：槽 `+2` 的档位字节；原版 `sub_41FB00(this, level, 1)`，本端口
+    ///   以 `SE_VOLUME_LEVEL_GAIN[level.min(5)]` 叠加在运行时 SE 基增益（配置块
+    ///   +36，默认 658）之上；档位 3 → 修正 0，即与普通 `\Se` 同响度。
+    /// * `looping`：槽 `+4` 是否 `== 1`（`PlayWave(..., 1, 0)` 的循环位）。
+    ///
+    /// **调用方必须先按原版四项门卫过滤**（`SeSlot::replays_on_load`：
+    /// `id / looping / volume / active` 全非 0）；本函数不再重复检查，
+    /// 因为原版读档路径进门卫后是**无条件** `PlayWave`。
+    pub fn play_se_restored(&mut self, slot: u8, id: u32, volume: u8, looping: bool) {
+        let gain = self.gains.se.saturating_add(se_volume_level_gain(volume));
+        self.play_se_with_gain(slot, id, gain, looping);
+    }
+
+    /// `play_se` / `play_se_restored` 的共同实现：固定 1..=7 槽，先停旧再起新。
+    fn play_se_with_gain(&mut self, slot: u8, id: u32, gain: i32, looping: bool) {
         // ① 越界门卫：整体跳过。
         //
         // `slot` 是 `u8`，所以只需要判 `1..=7`（`0` 天然被排除）。
@@ -767,9 +799,9 @@ impl ChannelSet {
 
                 let req = PlayRequest {
                     key: AssetKey::path(&file),
-                    gain: self.gains.se,
+                    gain,
                     fade_in_ms: 0,
-                    looping: false, // SE 是单次
+                    looping, // 脚本 \Se 是单次；读档只有 looping 槽才循环
                     max_secs: None,
                     fade_out_ms: super::STOP_FADE_OUT_MS,
                 };
@@ -1257,6 +1289,18 @@ mod tests {
     // ------------------------------------------------------------ 真出声
 
     // ------------------------------------------------- 固定槽号语义（docs/50）
+
+    /// 原版 SE 音量档位表 `dword_4D44D8`（`docs/122`；`sub_41FB00` 的档位修正）。
+    #[test]
+    fn se_volume_level_gain_matches_original_table() {
+        assert_eq!(super::SE_VOLUME_LEVEL_GAIN, [4699, 1880, 940, 0, -940, -1880]);
+        assert_eq!(se_volume_level_gain(0), 4699);
+        assert_eq!(se_volume_level_gain(3), 0, "默认档 3 不加不减（= 运行时 SE 基增益）");
+        assert_eq!(se_volume_level_gain(4), -940);
+        assert_eq!(se_volume_level_gain(5), -1880);
+        assert_eq!(se_volume_level_gain(6), -1880, "level > 5 夹到 5（sub_41FB00 的 cmp eax,5）");
+        assert_eq!(se_volume_level_gain(255), -1880);
+    }
 
     /// **槽号越界 → 整体跳过**，不钳位、不借用别的槽。
     ///

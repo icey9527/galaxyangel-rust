@@ -1820,6 +1820,9 @@ impl AdvDriver {
     /// * 说话人：`var2+0x16C`（`this+904`），`sub_41C920` L22856 用它查说话人名；
     /// * BGM：`var2+0`（`this+470`），`sub_41C920` L22865-22879 读回后用
     ///   `ADV_BGM[槽]` 重播。
+    /// * SE：`var2+4` 起 7×12 B（`this+816`），`sub_41C920` L22883-22924 /
+    ///   `0x41D135`–`0x41D240`：四项门卫全非 0 的槽才 `OpenWave`+`SetVolume`
+    ///   +`PlayWave`（`docs/122`）。
     ///
     /// # 调用顺序
     ///
@@ -1841,6 +1844,22 @@ impl AdvDriver {
             if bgm != 0 {
                 if let Some(ch) = self.audio_mut() {
                     ch.play_bgm_with_fade(bgm as u32, None, None);
+                }
+            }
+            // SE 槽（`this+816` ← `var2+4` 起 7×12 B）：`sub_41C920` 在 BGM 之后
+            // 按槽 1..=7 逐槽判定（`0x41D135`–`0x41D240`）；`id / looping(+4) /
+            // volume(+2) / active(+8)` **四项全非 0** 才走 `OpenWave → SetVolume →
+            // PlayWave(looping==1)`。6 份真实大档没有任何槽过门（见 docs/122）。
+            if let Some(ch) = self.audio_mut() {
+                for (i, slot) in st.se_slots().iter().enumerate() {
+                    if slot.replays_on_load() {
+                        ch.play_se_restored(
+                            i as u8 + 1,
+                            u32::from(slot.id),
+                            slot.volume,
+                            slot.looping == 1,
+                        );
+                    }
                 }
             }
             // 说话人编号（`this+904`，字节 0x16C）
@@ -8812,5 +8831,135 @@ mod resume_tests {
         let mut wrong = AdvDriver::new(script);
         wrong.start_first().expect("start_first");
         assert_ne!(advance_to_page(&mut wrong), page, "从文件头起播会得到另一屏");
+    }
+
+    /// 按 `AdvSession::start` 的读档顺序建好 driver，**先开音频再 restore**
+    /// （原版 `sub_41C920` 在 BGM/SE 重播时 CDS 已就绪）。
+    fn driver_with_audio_after_load(progress: &fmt_save::ProgressSave) -> Option<AdvDriver> {
+        let state = fmt_save::ResumeState::parse(&progress.record.var2).expect("var2");
+        let script = crate::modes::adv::load_script_by_name(state.script_name()?).ok()?;
+        let line = script.line_at_byte(state.pc() as usize).expect("字节 PC → 行号");
+        let scene = script
+            .scenes
+            .iter()
+            .rev()
+            .find(|s| s.line <= line)
+            .expect("覆盖该行的场景")
+            .id
+            .clone();
+        let mut d = AdvDriver::new(script);
+        d.apply_save_flags(&progress.record);
+        d.restore_save_mirror(progress);
+        d.start_at_line(&scene, line).expect("从 PC 所在行启动");
+        if let Err(e) = d.enable_audio() {
+            println!("跳过：音频起不来（{e}）");
+            return None;
+        }
+        assert!(d.restore_saved_scene(progress), "var1 61124B 页区应可恢复");
+        Some(d)
+    }
+
+    /// **真档**：6 份 62385 B 大档的 7 个 SE 槽在原版门卫下**一个都不该重播**。
+    ///
+    /// `docs/122`：`sub_41C920` `0x41D149`–`0x41D170` 要求 `id / +4(looping) /
+    /// +2(volume) / +8(active)` 全非 0。真档里 3 份 84 B 全 0；另 3 份槽 0 有
+    /// `id/vol=3` 但 `looping=0、active=0`（`\SeStateChg` 已清占用位）⇒ 全部跳过。
+    #[test]
+    fn real_large_saves_restore_no_se_because_original_gate_fails() {
+        if !has_game_data() {
+            return;
+        }
+        let Some(root) = save_root() else { return };
+        let cases = [
+            ("save", "ga01.sav"),
+            ("save", "ga09.sav"),
+            ("save1", "ga02.sav"),
+            ("save1", "ga03.sav"),
+            ("save1", "ga07.sav"),
+            ("save1", "ga11.sav"),
+        ];
+        let mut checked = 0usize;
+        for (dir, name) in cases {
+            let path = root.join(dir).join(name);
+            if !path.is_file() {
+                println!("跳过：{} 不存在", path.display());
+                continue;
+            }
+            let progress = decode_progress(&path);
+            let state = fmt_save::ResumeState::parse(&progress.record.var2).expect("var2");
+            let slots = state.se_slots();
+            assert!(slots.iter().all(|s| !s.replays_on_load()), "{dir}/{name}: 真档无槽过门");
+            let Some(mut d) = driver_with_audio_after_load(&progress) else { return };
+            let ch = d.audio().expect("已开音频");
+            assert_eq!(
+                ch.se_slots_busy(),
+                0,
+                "{dir}/{name}: 原版四项门卫不通过 ⇒ 读档不得重播任何 SE 槽"
+            );
+            d.shutdown_audio();
+            checked += 1;
+        }
+        assert_eq!(checked, 6, "6 份大档都应走到 SE 门卫断言");
+    }
+
+    /// **合成 var2 槽**（复用真档 ga01 的 var1 页区）：只重播原版四项门卫全过的槽，
+    /// 槽号 = 下标 + 1，顺序按 1..=7，且 `looping == 1` 才循环播放。
+    ///
+    /// 7 个槽各差一个条件，逐条钉死原版机器码的四道 `test ... ; je skip`
+    /// （`0x41D149` id / `0x41D155` looping / `0x41D160` volume / `0x41D16B` active）。
+    #[test]
+    fn restore_saved_scene_replays_only_gate_passing_se_slots_in_order() {
+        if !has_game_data() {
+            return;
+        }
+        let Some(root) = save_root() else { return };
+        let path = root.join("save").join("ga01.sav");
+        if !path.is_file() {
+            println!("跳过：{} 不存在", path.display());
+            return;
+        }
+        let mut progress = decode_progress(&path);
+        let mut st = fmt_save::ResumeState::parse(&progress.record.var2).expect("var2");
+        let slot = |id: u16, volume: u8, looping: u32, active: u32| fmt_save::SeSlot {
+            id,
+            volume,
+            pad: 0,
+            looping,
+            active,
+        };
+        // 槽 1：四项全非 0（looping==1 ⇒ 循环）→ 重播
+        st.set_se_slot(0, &slot(10, 3, 1, 1));
+        // 槽 2：active=0（被 \SeStateChg 清过）→ 不重播
+        st.set_se_slot(1, &slot(10, 3, 1, 0));
+        // 槽 3：looping=2（非 0 但 != 1）→ 重播，且按原版 PlayWave(..., 0, 0) 播一次
+        st.set_se_slot(2, &slot(10, 3, 2, 1));
+        // 槽 4：looping=0（一次性播放留下的）→ 不重播
+        st.set_se_slot(3, &slot(10, 3, 0, 1));
+        // 槽 5：volume=0 → 不重播
+        st.set_se_slot(4, &slot(10, 0, 1, 1));
+        // 槽 6：id=0 → 不重播
+        st.set_se_slot(5, &slot(0, 3, 1, 1));
+        // 槽 7：四项全非 0、音量档位 2 → 重播
+        st.set_se_slot(6, &slot(10, 2, 1, 1));
+        progress.record.var2 = st.to_bytes();
+
+        let Some(mut d) = driver_with_audio_after_load(&progress) else { return };
+        let want = match d.audio().expect("已开音频").resolve_se_for_report(10) {
+            crate::audio::adv_audio::AdvSound::Se { file, .. } => file,
+            other => panic!("id 10 应解析成 SE 文件，实际 {other:?}"),
+        };
+        let ch = d.audio().expect("已开音频");
+        assert_eq!(ch.se_slots_busy(), 3, "只有槽 1 / 3 / 7 通过原版门卫");
+        for live in [1u8, 3, 7] {
+            let label = ch.se_slot_label(live).unwrap_or_else(|| panic!("槽 {live} 应被重播"));
+            assert!(label.contains(&want), "槽 {live} 标签 {label:?} 应含 {want}");
+            assert!(label.starts_with(&format!("SE[{live}]")), "槽号不得错位：{label:?}");
+        }
+        for dead in [2u8, 4, 5, 6] {
+            assert!(ch.se_slot_label(dead).is_none(), "槽 {dead} 门卫不通过，不该被占用");
+        }
+        // BGM 仍在（var2+0 = 37），且 SE 重播没有把 BGM 槽顶掉。
+        assert_eq!(ch.current_bgm_id(), Some(37), "BGM 槽不受 SE 重播影响");
+        d.shutdown_audio();
     }
 }

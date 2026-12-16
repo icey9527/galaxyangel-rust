@@ -531,3 +531,67 @@ fn large_saves_history_ring_parses_at_var1_9496() {
     }
     assert_eq!(checked, 6, "6 份 62385B 大档都应走到 history 断言");
 }
+
+// ---------------------------------------------------------------------------
+// 大存档：`var2+4` 的 7×12 B SE 槽（`docs/122`）
+// ---------------------------------------------------------------------------
+
+/// 6 份 62385 B 大档的 `var2+4..+88`（= 原版 `this+816` 的 7 个 SE 槽）逐字节。
+///
+/// 原版 `sub_41D340` 把 `this+816` 原样拷进 var2+4（`qmemcpy(&v47[1], this+816, 0x54)`），
+/// `sub_41FD10` 按槽写 `{u16 id; u8 vol; u8 pad; u32 loop; u32 active}`（`\Se` 的
+/// arg4 / arg2 / arg3 / 恒 1）。这里用真档钉住 6 份的值：
+/// 3 份全空；3 份槽 0 有 id+vol=3，但 loop=0、active=0（`\SeStateChg` 清过占用位）。
+#[test]
+fn large_saves_se_slots_match_var2_raw_bytes() {
+    let Some(files) = real_saves() else { return };
+    let mut checked = 0usize;
+    for path in &files {
+        let disk = std::fs::read(path).expect("读失败");
+        let save = Save::decode(&disk).expect("解析失败");
+        let Some(prog) = save.progress() else { continue };
+        if prog.record.var2.len() != fmt_save::RESUME_HEADER_LEN {
+            continue;
+        }
+        let dir = path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let key = format!("{}/{}", dir.unwrap_or_default(), name);
+        // 期望的前 12 B（槽 0）；其余 72 B 全 0。
+        let want_slot0: [u8; 12] = match key.as_str() {
+            "save/ga01.sav" | "save1/ga02.sav" | "save1/ga07.sav" => [0u8; 12],
+            "save/ga09.sav" => [0x18, 0x00, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0],
+            "save1/ga03.sav" => [0x1c, 0x00, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0],
+            "save1/ga11.sav" => [0x0a, 0x00, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0],
+            other => panic!("意外的 380B var2 大档：{other}"),
+        };
+        let raw = &prog.record.var2[4..88];
+        let mut want = [0u8; 84];
+        want[..12].copy_from_slice(&want_slot0);
+        assert_eq!(raw, &want[..], "{key}: var2+4..+88 必须等于真档字节");
+        let state = fmt_save::ResumeState::parse(&prog.record.var2).expect("380B var2");
+        let slots = state.se_slots();
+        assert_eq!(&slots[0].to_bytes(), &want_slot0, "{key}: 槽 0 解码 = 真档字节");
+        for i in 1..fmt_save::RESUME_SE_SLOT_COUNT {
+            assert_eq!(slots[i], fmt_save::SeSlot::default(), "{key}: 槽 {i} 全 0");
+        }
+        // 3 份有 id 的档也都过不了原版门卫（loop=0、active=0）⇒ 原版读档不重播。
+        assert!(
+            slots.iter().all(|s| !s.replays_on_load()),
+            "{key}: 6 份真档没有任何一个槽能在原版读档门卫下重播"
+        );
+        match key.as_str() {
+            "save/ga09.sav" => {
+                assert_eq!((slots[0].id, slots[0].volume, slots[0].looping, slots[0].active), (24, 3, 0, 0));
+            }
+            "save1/ga03.sav" => {
+                assert_eq!((slots[0].id, slots[0].volume, slots[0].looping, slots[0].active), (28, 3, 0, 0));
+            }
+            "save1/ga11.sav" => {
+                assert_eq!((slots[0].id, slots[0].volume, slots[0].looping, slots[0].active), (10, 3, 0, 0));
+            }
+            _ => {}
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 6, "6 份 62385B 大档都应走到 SE 槽断言");
+}

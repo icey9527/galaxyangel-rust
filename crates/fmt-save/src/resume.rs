@@ -142,6 +142,72 @@ pub const RESUME_SPEAKER_OFFSET: usize = 0x16C;
 pub const RESUME_DIALOGUE_FLAG_OFFSET: usize = 0x168;
 /// var2 头里解释器状态（`this+2820`）的偏移。
 pub const RESUME_VM_STATE_OFFSET: usize = 0x170;
+/// `var2` 头里 7 个 SE 槽的起始偏移（`&v65[1]`；`this+816`，`docs/122`）。
+pub const RESUME_SE_SLOTS_OFFSET: usize = 0x004;
+/// SE 槽个数（`sub_41C920` 的循环计数器 `v45 = 7`）。
+pub const RESUME_SE_SLOT_COUNT: usize = 7;
+/// 单个 SE 槽的字节数（`v32 += 6` 个 u16；`sub_41D340` 的 `0x54` = 7×12）。
+pub const RESUME_SE_SLOT_LEN: usize = 12;
+
+/// `var2+4` 起 7×12 B 的 SE 槽（`this+816`；`docs/122`）。
+///
+/// | 偏移 | 类型 | 字段 | 原版写入者（`sub_41FD10` 机器码） |
+/// |---|---|---|---|
+/// | `+0` | u16 | [`SeSlot::id`]：ADV_SE 表索引 | `*(WORD*)(this + 4*(3n+201)) = *(WORD*)(this+11848)`（`\Se` 的 arg4） |
+/// | `+2` | u8 | [`SeSlot::volume`]：音量档位 0..=5 | `*(BYTE*)(base+818) = *(BYTE*)(this+11840)`（`\Se` 的 arg2） |
+/// | `+3` | u8 | [`SeSlot::pad`]：对齐/未用（运行时不写，真实档恒 0） | — |
+/// | `+4` | u32 | [`SeSlot::looping`]：循环标志（`== 1` 时 `PlayWave(.., 1, 0)`） | `*(DWORD*)(base+820) = *(DWORD*)(this+11844)`（`\Se` 的 arg3） |
+/// | `+8` | u32 | [`SeSlot::active`]：槽占用标志（`\Se` 恒写 1，`\SeStateChg` 清 0） | `*(DWORD*)(base+824) = 1` |
+///
+/// `sub_41C920` 读档重播的门卫（`0x41D149`–`0x41D170`）要求 **四项全非 0**：
+/// `id != 0 && looping != 0 && volume != 0 && active != 0`。见 [`SeSlot::replays_on_load`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SeSlot {
+    /// `+0`：音效号（`ADV_SE` 表索引；0 = 空槽）。
+    pub id: u16,
+    /// `+2`：音量档位（0..=5；>5 在 `sub_41FB00` 里夹到 5）。
+    pub volume: u8,
+    /// `+3`：对齐/未用。
+    pub pad: u8,
+    /// `+4`：循环标志（`\Se` 的 arg3，`== 1` 时 `PlayWave(..., 1, 0)`）。
+    pub looping: u32,
+    /// `+8`：槽占用标志（`\Se` 写 1，`\SeStateChg` 清 0）。
+    pub active: u32,
+}
+
+impl SeSlot {
+    /// 从 12 B 原始字节解一个槽（小端）。
+    pub fn parse(raw: &[u8; RESUME_SE_SLOT_LEN]) -> Self {
+        Self {
+            id: u16::from_le_bytes([raw[0], raw[1]]),
+            volume: raw[2],
+            pad: raw[3],
+            looping: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            active: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+        }
+    }
+
+    /// 序列化成 12 B。
+    pub fn to_bytes(&self) -> [u8; RESUME_SE_SLOT_LEN] {
+        let mut out = [0u8; RESUME_SE_SLOT_LEN];
+        out[0..2].copy_from_slice(&self.id.to_le_bytes());
+        out[2] = self.volume;
+        out[3] = self.pad;
+        out[4..8].copy_from_slice(&self.looping.to_le_bytes());
+        out[8..12].copy_from_slice(&self.active.to_le_bytes());
+        out
+    }
+
+    /// 原版读档（`sub_41C920` `0x41D149`–`0x41D170`）是否重播这个槽。
+    ///
+    /// 四个 `test ... ; je skip`：`id`(u16) / `looping`(+4) / `volume`(u8 +2) /
+    /// `active`(+8) **全部非 0** 才 `OpenWave → SetVolume → PlayWave`。
+    /// 因此「只打了 `\SeStateChg` 的清了占用位」或「一次性播放（looping=0）」
+    /// 的槽在读档时**不会**重播 —— 6 份真实大档的槽都过不了这道门。
+    pub const fn replays_on_load(&self) -> bool {
+        self.id != 0 && self.looping != 0 && self.volume != 0 && self.active != 0
+    }
+}
 
 /// `var1+9496` 起 51628 B 的 Backlog 环形缓冲（`docs/120`）。
 ///
@@ -399,6 +465,30 @@ impl ResumeState {
         )
     }
 
+    /// 头里 `+0x004` 起 7×12 B 的 SE 槽（`this+816`，`docs/122`）。
+    ///
+    /// `sub_41C920` 的 `qmemcpy(this + 816, &v65[1], 0x54)`（`0x41CD75`：
+    /// `rep movsd` 21 dword）读回后，按 `0x41D135`–`0x41D240` 的 7 次循环
+    /// 逐槽判定 `replays_on_load()`；槽号 = 下标 + 1（1..=7）。
+    pub fn se_slots(&self) -> [SeSlot; RESUME_SE_SLOT_COUNT] {
+        let mut out = [SeSlot::default(); RESUME_SE_SLOT_COUNT];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let base = RESUME_SE_SLOTS_OFFSET + i * RESUME_SE_SLOT_LEN;
+            let raw: &[u8; RESUME_SE_SLOT_LEN] = self.header[base..base + RESUME_SE_SLOT_LEN]
+                .try_into()
+                .expect("7×12 B 全在 380 B 头内");
+            *slot = SeSlot::parse(raw);
+        }
+        out
+    }
+
+    /// 写回一个 SE 槽（存盘写方向 / 测试用）。
+    pub fn set_se_slot(&mut self, index: usize, slot: &SeSlot) {
+        assert!(index < RESUME_SE_SLOT_COUNT, "SE 槽下标 0..7");
+        let base = RESUME_SE_SLOTS_OFFSET + index * RESUME_SE_SLOT_LEN;
+        self.header[base..base + RESUME_SE_SLOT_LEN].copy_from_slice(&slot.to_bytes());
+    }
+
     /// BGM 槽 index 的写入口（存盘写方向用）。
     pub fn set_bgm_index(&mut self, index: u16) {
         self.header[0..2].copy_from_slice(&index.to_le_bytes());
@@ -513,6 +603,42 @@ mod tests {
         let mut st2 = back.clone();
         st2.set_bgm_index(37);
         assert_eq!(ResumeState::parse(&st2.to_bytes()).unwrap().bgm_index(), 37);
+    }
+
+    #[test]
+    fn se_slots_are_seven_twelve_byte_records_at_header_offset_4() {
+        // `sub_41D340`：qmemcpy(&v47[1], this+816, 0x54) → var2+4 起 7×12 B；
+        // `sub_41C920`：qmemcpy(this+816, &v65[1], 0x54) 后逐槽 4 个门卫。
+        let mut st = build_resume_header("0130.scn", 2473, &[]);
+        st.header[0..2].copy_from_slice(&37u16.to_le_bytes()); // BGM 紧邻在前
+        // 槽 0：`ga09.sav` 的真实字节 18 00 03 00 00000000 00000000
+        let ga09_raw: [u8; 12] = [0x18, 0x00, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
+        st.set_se_slot(0, &SeSlot::parse(&ga09_raw));
+        // 槽 6（最后一个，字节 4+6*12=76..88）：四项全非 0
+        let live = SeSlot { id: 0x1234, volume: 5, pad: 0, looping: 1, active: 1 };
+        st.set_se_slot(6, &live);
+        let bytes = st.to_bytes();
+        assert_eq!(&bytes[4..16], &ga09_raw, "槽 0 在 var2+4..+16，原样落盘");
+        assert_eq!(&bytes[76..88], &live.to_bytes(), "槽 6 在 var2+76..+88（7×12 的末尾）");
+        let back = ResumeState::parse(&bytes).unwrap();
+        let slots = back.se_slots();
+        assert_eq!(slots[0], SeSlot { id: 24, volume: 3, pad: 0, looping: 0, active: 0 },
+            "ga09 槽 0：id=24 vol=3 loop=0 active=0（\\SeStateChg 清过占用位）");
+        for (i, s) in slots.iter().enumerate().take(6).skip(1) {
+            assert_eq!(*s, SeSlot::default(), "槽 {i} 应为空（真实档 84 B 其余全 0）");
+        }
+        assert_eq!(slots[6], live);
+        assert_eq!(back.bgm_index(), 37, "SE 区起点 +4 不能碰到 +0 的 BGM u16");
+        // 门卫：四项全非 0 才重播（0x41D149 id / 0x41D155 loop / 0x41D160 vol / 0x41D16B active）
+        assert!(!slots[0].replays_on_load(), "loop=0、active=0 ⇒ 原版读档不重播");
+        assert!(slots[6].replays_on_load(), "四项全非 0 ⇒ 重播");
+        for (zero_off, name) in [(0usize, "id"), (2, "volume"), (4, "looping"), (8, "active")] {
+            let mut raw = live.to_bytes();
+            for b in &mut raw[zero_off..zero_off + if zero_off == 0 || zero_off == 2 { 2 } else { 4 }] {
+                *b = 0;
+            }
+            assert!(!SeSlot::parse(&raw).replays_on_load(), "清掉 {name} ⇒ 不重播");
+        }
     }
 
     #[test]
