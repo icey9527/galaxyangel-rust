@@ -891,6 +891,24 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
+        location: "apps/desktop/src/modes/adv/mod.rs:4105",
+        what: "ADV：\\movie 影片在屏时鼠标左键 Click → skippable 则 request_skip（原版 vtable[16] OnLButtonDown 0x413450，与 Esc 同一 skippable 门）",
+        evidence: Evidence::MachineCode {
+            doc: "124-Backlog整段点击高亮与影片左键跳过.md",
+            line: 94,
+            addr: "0x413450",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/title/state.rs:1624",
+        what: "标题/鉴赏影片在屏时鼠标左键 Click → skippable 则 request_skip（原版 vtable[16] OnLButtonDown 0x413450，与 Esc 同一 skippable 门）",
+        evidence: Evidence::MachineCode {
+            doc: "124-Backlog整段点击高亮与影片左键跳过.md",
+            line: 94,
+            addr: "0x413450",
+        },
+    },
+    Behavior {
         location: "apps/desktop/src/modes/adv/mod.rs:4176",
         what: "ADV：章节卡在屏时 Confirm / Cancel / ToggleUi 交给卡片（`request_exit`），不落到 ADV 推进",
         evidence: Evidence::MachineCode {
@@ -2000,30 +2018,54 @@ pub const NON_BEHAVIOR_SITES: &[(&str, &str)] = &[
      真正的按键行为在 `mod.rs:2231`（Confirm 推进）、`mod.rs:2311`（PointerMove）与 `mod.rs:2663`/`2670`（选项框方向键 Up/Down），\
      均已单独登记。",
     ),
-    // ---- 2026-12-16 标题/鉴赏影片单测里的输入事件（测试夹具，不是生产行为）----
+    // ---- 2026-12-17 docs/124：标题影片左键跳过 + 测试夹具里的输入事件（不是生产行为）----
     (
-        "apps/desktop/src/modes/title/tests.rs:4320",
-        "单测 real_title_logo_movie_only_esc_skips_and_other_input_is_swallowed：验证 SkipHeld（Ctrl）在影片在屏时被吞掉；测试代码，非生产行为。",
+        "apps/desktop/src/modes/title/tests.rs:4324",
+        "单测 real_title_logo_movie_esc_skips_and_confirm_direction_are_swallowed：验证 SkipHeld（Ctrl）在影片在屏时被吞掉；测试代码，非生产行为。",
     ),
     (
-        "apps/desktop/src/modes/title/tests.rs:4325",
-        "单测 real_title_logo_movie_only_esc_skips_and_other_input_is_swallowed：验证 Confirm 在影片在屏时被吞掉（不穿透标题）；测试夹具代码，非生产行为。",
+        "apps/desktop/src/modes/title/tests.rs:4329",
+        "单测 real_title_logo_movie_esc_skips_and_confirm_direction_are_swallowed：验证 Confirm 在影片在屏时被吞掉（不穿透标题）；测试夹具代码，非生产行为。",
     ),
     (
-        "apps/desktop/src/modes/title/tests.rs:4327",
-        "单测 real_title_logo_movie_only_esc_skips_and_other_input_is_swallowed：验证 Down 在影片在屏时被吞掉（不穿透标题）；测试夹具代码，非生产行为。",
+        "apps/desktop/src/modes/title/tests.rs:4331",
+        "单测 real_title_logo_movie_esc_skips_and_confirm_direction_are_swallowed：验证 Down 在影片在屏时被吞掉；测试夹具代码，非生产行为。",
     ),
     (
-        "apps/desktop/src/modes/title/tests.rs:4333",
-        "单测 real_title_logo_movie_only_esc_skips_and_other_input_is_swallowed：验证 Esc（Cancel）跳过影片回标题；测试夹具代码，非生产行为。",
+        "apps/desktop/src/modes/title/tests.rs:4337",
+        "单测 real_title_logo_movie_esc_skips_and_confirm_direction_are_swallowed：验证 Esc（Cancel）跳过影片回标题；测试夹具代码，非生产行为。",
     ),
     (
-        "apps/desktop/src/modes/title/tests.rs:4402",
-        "单测 real_album_play_movie_starts_full_screen_movie_and_returns_to_album：验证 Esc 跳过鉴赏影片回鉴赏；测试代码，非生产行为。",
+        "apps/desktop/src/modes/title/tests.rs:4366",
+        "单测 real_title_logo_movie_left_click_skips_and_unskippable_movie_ignores_click_and_esc：Confirm 不跳；测试夹具代码，非生产行为。",
     ),
     (
-        "apps/desktop/src/modes/title/tests.rs:4412",
-        "单测 real_album_play_movie_starts_full_screen_movie_and_returns_to_album：第二段影片 gadat114 按 Esc 跳过回鉴赏（测试夹具代码，非生产行为）。",
+        "apps/desktop/src/modes/title/tests.rs:4367",
+        "单测 real_title_logo_movie_left_click_skips_and_unskippable_movie_ignores_click_and_esc：Down 不跳；测试夹具代码，非生产行为。",
+    ),
+    (
+        "apps/desktop/src/modes/title/tests.rs:4368",
+        "单测 real_title_logo_movie_left_click_skips_and_unskippable_movie_ignores_click_and_esc：PointerCancel（右键）不跳；测试夹具代码，非生产行为。",
+    ),
+    (
+        "apps/desktop/src/modes/title/tests.rs:4374",
+        "单测 real_title_logo_movie_left_click_skips_and_unskippable_movie_ignores_click_and_esc：鼠标左键 Click 跳过 skippable 影片回标题；测试夹具代码，非生产行为。",
+    ),
+    (
+        "apps/desktop/src/modes/title/tests.rs:4391",
+        "单测 real_title_logo_movie_left_click_skips_and_unskippable_movie_ignores_click_and_esc：skippable=false 的影片 Click 不跳；测试夹具代码，非生产行为。",
+    ),
+    (
+        "apps/desktop/src/modes/title/tests.rs:4396",
+        "单测 real_title_logo_movie_left_click_skips_and_unskippable_movie_ignores_click_and_esc：skippable=false 的影片 Esc 不跳；测试夹具代码，非生产行为。",
+    ),
+    (
+        "apps/desktop/src/modes/title/tests.rs:4466",
+        "单测 real_album_play_movie_starts_full_screen_movie_and_returns_to_album：验证 Esc 跳过鉴赏影片回鉴赏；测试夹具代码，非生产行为。",
+    ),
+    (
+        "apps/desktop/src/modes/title/tests.rs:4476",
+        "单测 real_album_play_movie_starts_full_screen_movie_and_returns_to_album：第二段影片按 Esc 跳过回鉴赏；测试夹具代码，非生产行为。",
     ),
 ];
 
