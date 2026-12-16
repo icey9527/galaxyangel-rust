@@ -193,6 +193,58 @@ impl FontSize {
     }
 }
 
+/// ★ enhancement：**「这一行能不能回跳」的单一判据结论**（docs/123）。
+///
+/// 玩家在 Backlog 里悬停/点击/回车/确认弹窗/真正执行回跳，全部读这一个结论
+/// （[`Backlog::rewind_gate`]）。只有 [`RewindGate::Allow`] 才会：
+/// 红底 + `\c(4)` 选中色、悬停音、写 `hover_page`、允许键盘选中、弹确认框、
+/// 真正执行 [`crate::adv_driver::AdvDriver::rewind_to`]。
+///
+/// 三条拒绝理由互斥、按顺序判：
+///
+/// 1. [`Self::NoSnapshot`]：这一行所属的页没有快照（读档恢复出来的 100 行历史
+///    只有文本；或快照已被回绕淘汰）。
+/// 2. [`Self::CurrentPage`]：命中的是**最新一条快照** = 画面上正在显示的那一页。
+///    回跳过去画面不会变（`rewind_to` 重放到同一页 / `start_at_line` 停在同一行），
+///    玩家会觉得「点了没反应」——所以它不是可回跳目标。
+/// 3. [`Self::NoReplayBase`]：快照是旧页，但缺「场景 + 续播行」的回跳基准
+///    （[`PageSnapshot::has_rewind_base`]）。这类快照只可能来自手工构造或
+///    异常路径；放它进闸门会让玩家落到别的页。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RewindGate {
+    /// 可回跳：命中的页快照是旧页，并且带回跳基准。
+    Allow,
+    /// 没有页快照（读档恢复的历史行 / 快照已被回绕淘汰）。
+    NoSnapshot,
+    /// 命中的是当前正在显示的页（最新快照）。
+    CurrentPage,
+    /// 快照没有可用的回跳基准（缺场景或续播行）。
+    NoReplayBase,
+}
+
+impl RewindGate {
+    /// 这一行是不是可回跳目标。
+    pub(crate) fn is_allowed(self) -> bool {
+        matches!(self, Self::Allow)
+    }
+
+    /// 日志/测试用的人话原因（拒绝时打印，不许静默）。
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            Self::Allow => "可以回跳",
+            Self::NoSnapshot => {
+                "没有可用的页快照（读档恢复出来的历史行没有快照，或它所属的页已被回绕淘汰）"
+            }
+            Self::CurrentPage => {
+                "这是当前正在显示的页（最新快照），回跳过去画面不会变"
+            }
+            Self::NoReplayBase => {
+                "页快照没有可用的回跳基准（缺场景或续播行，不能保证落到那一页）"
+            }
+        }
+    }
+}
+
 /// ADV 历史回顾 100 行环形缓冲。
 ///
 /// 字段与原版对应关系：
@@ -653,10 +705,47 @@ impl Backlog {
     /// 调用方**必须**把 `None` 当成「不能回跳」处理，不能兜底到别的页 ——
     /// 那会让玩家点第 3 行却跳到第 1 页。
     pub(crate) fn page_snapshot_at_or_before(&self, ordinal: u64) -> Option<&PageSnapshot> {
+        self.snapshot_index_at_or_before(ordinal)
+            .map(|idx| &self.snapshots[idx])
+    }
+
+    /// 「包含这一行的页」在快照环里的下标（`row_ordinal <= ordinal` 的最后一条）。
+    fn snapshot_index_at_or_before(&self, ordinal: u64) -> Option<usize> {
         self.snapshots
             .iter()
-            .rev()
-            .find(|snap| snap.row_ordinal <= ordinal)
+            .rposition(|snap| snap.row_ordinal <= ordinal)
+    }
+
+    /// ★ enhancement：**唯一**的「这一行能不能回跳」判据（docs/123）。
+    ///
+    /// `ordinal` 是行的绝对序号（[`Self::ordinal_of_visible_offset`]）。
+    /// 输出 [`RewindGate`]；`hover_page`/`highlight`/`Click`/`Confirm`/
+    /// `open_rewind_dialog`/`apply_rewind` 全部只认这里的结论。
+    ///
+    /// 判定顺序（互斥）：
+    ///
+    /// 1. `at_or_before(ordinal)` 没有快照 ⇒ [`RewindGate::NoSnapshot`]；
+    /// 2. 命中的正是快照环里的**最新一条** ⇒ [`RewindGate::CurrentPage`]
+    ///    （= 画面上正在显示的这一页，跳过去是原地不动）；
+    /// 3. 快照缺回跳基准（[`PageSnapshot::has_rewind_base`]）⇒
+    ///    [`RewindGate::NoReplayBase`]；
+    /// 4. 否则 [`RewindGate::Allow`]。
+    ///
+    /// 「最新一条快照 = 当前页」在正常流程、回跳后、读档后都成立：
+    /// 每次 `begin_page` 推入的正是刚显示的那一页；回跳把未来快照截掉，
+    /// 落点那一页成为最新；读档后先没有快照（历史行全部 `NoSnapshot`），
+    /// 推进一次才按「恢复页 → 新页」的顺序补进来。
+    pub(crate) fn rewind_gate(&self, ordinal: u64) -> RewindGate {
+        let Some(idx) = self.snapshot_index_at_or_before(ordinal) else {
+            return RewindGate::NoSnapshot;
+        };
+        if idx + 1 == self.snapshots.len() {
+            return RewindGate::CurrentPage;
+        }
+        if !self.snapshots[idx].has_rewind_base() {
+            return RewindGate::NoReplayBase;
+        }
+        RewindGate::Allow
     }
 
     /// 存一份页快照，满 [`RING`] 页就丢最旧的一页（与文本槽回绕同一节奏）。
@@ -2048,6 +2137,8 @@ mod rewind_tests {
         PageSnapshot {
             scene_id: Some("0110#IDS0101".to_owned()),
             page_ordinal,
+            // ★ enhancement（docs/123）：带回跳基准的续播行。
+            resume_line: Some(1),
             rng_seed: 0x1234,
             vars: Vec::new(),
             state: AdvState::default(),
@@ -2363,6 +2454,99 @@ mod rewind_tests {
         assert_eq!(without.snapshot_count(), 0, "不带快照的推入不占快照格");
     }
 
+    /// ★ docs/123：`rewind_gate` 是**唯一**的「能不能回跳」判据 ——
+    /// 四类结论逐一钉住（`Allow` / `NoSnapshot` / `CurrentPage` / `NoReplayBase`）。
+    ///
+    /// 变异：
+    /// * 把 `idx + 1 == self.snapshots.len()` 这一句删掉（当前页也放行）⇒
+    ///   第 3 条（当前页 = `CurrentPage`）变红；
+    /// * 把 `has_rewind_base()` 判断删掉 ⇒ 缺基准那一类变红；
+    /// * 把「没有快照」改成兜底到最早一条 ⇒ `NoSnapshot` 变红。
+    #[test]
+    fn rewind_gate_is_the_single_predicate_for_all_four_verdicts() {
+        // ① 空历史 / 只有文本（读档恢复的历史行没有快照）⇒ NoSnapshot。
+        let mut empty = Backlog::new();
+        assert_eq!(empty.rewind_gate(0), RewindGate::NoSnapshot);
+        let mut text_only = Backlog::new();
+        text_only.push_line("读档恢复的历史行");
+        assert_eq!(
+            text_only.rewind_gate(0),
+            RewindGate::NoSnapshot,
+            "没有快照的历史行（读档恢复 / 回绕淘汰）一律 NoSnapshot"
+        );
+
+        // ② 三页都带快照（每页 1 行 + 页尾空槽 = 2 行，row_ordinal 0/2/4）。
+        let mut bl = Backlog::new();
+        for page in 0..3u32 {
+            let ordinal = bl.next_row_ordinal();
+            bl.push_page_snapshotted(
+                None,
+                &[format!("P{page}")],
+                snap(page, ordinal),
+            );
+        }
+        assert_eq!(bl.next_row_ordinal(), 6);
+        // 旧页（快照 0/1）⇒ Allow，段内两行结论相同。
+        assert_eq!(bl.rewind_gate(0), RewindGate::Allow, "旧页 0 的首行");
+        assert_eq!(bl.rewind_gate(1), RewindGate::Allow, "旧页 0 的页尾空槽行");
+        assert_eq!(bl.rewind_gate(2), RewindGate::Allow, "旧页 1 的首行");
+        assert_eq!(bl.rewind_gate(3), RewindGate::Allow, "旧页 1 的页尾空槽行");
+        // 最新快照（页 2）⇒ CurrentPage：画面上正在显示的那一页。
+        assert_eq!(bl.rewind_gate(4), RewindGate::CurrentPage, "当前页首行");
+        assert_eq!(bl.rewind_gate(5), RewindGate::CurrentPage, "当前页页尾空槽行");
+        // 同一页的所有行结论一致（段首/段中/空槽行）。
+        for row in [0u64, 1] {
+            assert!(bl.rewind_gate(row).is_allowed());
+        }
+        for row in [4u64, 5] {
+            assert!(!bl.rewind_gate(row).is_allowed());
+        }
+
+        // ③ 旧页但缺回跳基准 ⇒ NoReplayBase（当前页仍优先判 CurrentPage）。
+        let mut no_base = Backlog::new();
+        let mut without_line = snap(0, 0);
+        without_line.resume_line = None;
+        no_base.push_page_snapshotted(None, &["缺续播行".to_owned()], without_line);
+        let ordinal = no_base.next_row_ordinal();
+        no_base.push_page_snapshotted(None, &["当前页".to_owned()], snap(1, ordinal));
+        assert_eq!(
+            no_base.rewind_gate(0),
+            RewindGate::NoReplayBase,
+            "旧页但没有续播行 ⇒ 不可回跳"
+        );
+        assert_eq!(
+            no_base.rewind_gate(ordinal),
+            RewindGate::CurrentPage,
+            "当前页的判定优先于基准检查"
+        );
+
+        // ④ 回跳截断后：落点那一页变成最新快照 ⇒ 又成 CurrentPage；
+        //    更早的页仍是 Allow。
+        let kept = bl.truncate_through(3); // 保留 0..=2（页 0 全部 + 页 1 首行）
+        assert_eq!(kept, 3);
+        assert_eq!(bl.rewind_gate(0), RewindGate::Allow, "更早的页仍可回跳");
+        assert_eq!(
+            bl.rewind_gate(2),
+            RewindGate::CurrentPage,
+            "截断后落点页（页 1）成为最新快照 ⇒ 当前页"
+        );
+    }
+
+    /// `PageSnapshot::has_rewind_base` 的两项（场景 + 续播行）缺一不可。
+    #[test]
+    fn snapshot_needs_both_scene_and_resume_line_to_have_a_rewind_base() {
+        let base = snap(1, 2);
+        assert!(base.has_rewind_base());
+        let mut no_line = base.clone();
+        no_line.resume_line = None;
+        assert!(!no_line.has_rewind_base(), "缺续播行 ⇒ 没有基准");
+        let mut no_scene = base.clone();
+        no_scene.scene_id = None;
+        assert!(!no_scene.has_rewind_base(), "缺场景 ⇒ 没有基准");
+        let mut empty_scene = base;
+        empty_scene.scene_id = Some(String::new());
+        assert!(!empty_scene.has_rewind_base(), "空场景串 ⇒ 没有基准");
+    }
 }
 
 /// 红底的几何与像素拼图（`SpriteDraw::solid` 圆角矩形，enhancement）。

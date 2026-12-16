@@ -901,6 +901,24 @@ pub struct PageSnapshot {
     pub scene_id: Option<String>,
     /// 本块内第几页（0 起）—— 重放时推进到这一页就停。
     pub page_ordinal: u32,
+    /// ★ enhancement：拍快照那一刻 VM 的**续播行**（[`AdvDriver::current_line`]）。
+    ///
+    /// # 为什么需要（docs/123，统一成「读档那套」）
+    ///
+    /// 旧快照只有 `scene_id + page_ordinal`，回跳只能从场景起点**重放**、
+    /// 数 `NextLine` 到第 `page_ordinal` 页。读档是从 `var2.pc` 的中间行起的，
+    /// 我方把恢复页的 `page_ordinal` 数成 0 ⇒ 读档后新页的 `page_ordinal`
+    /// 与「从场景起点重放」的页序**对不上**（docs/120 §7.2 的遗留）。
+    ///
+    /// 读档路径的落位是 `var2.pc → line_at_byte → Vm::start_at_line(场景, 行)`。
+    /// 快照把同一根「续播行」记下来，回跳就**不需要重放**：恢复变量表 / 随机种子后
+    /// 直接 `start_at_line` 停到下一句的指令上，再用快照的 `state` 覆盖画面 ——
+    /// 与读档完全同构（`AdvSession::start` → `restore_saved_scene` 那一套）。
+    ///
+    /// `None` = 拍快照时 VM 的 pc 已在程序末尾 / 手工脚本没有行号：这类快照
+    /// 只能走旧式「从场景起点重放 `page_ordinal` 页」，**不进回跳闸门**
+    /// （[`Self::has_rewind_base`] 为 false ⇒ 不可点、不可悬停高亮）。
+    pub resume_line: Option<usize>,
     /// VM 的随机数状态（`\GetRand` / `\RandJump` 重放要同随机）。
     pub rng_seed: u64,
     /// VM 变量表的全量拷贝（按变量名排序，便于比对与打印）。
@@ -947,6 +965,20 @@ pub struct PageSnapshot {
 }
 
 impl PageSnapshot {
+    /// ★ enhancement：这份快照有没有**可用的回跳基准**（回跳单一判据的
+    /// 「重放基准」那一半；另一半「不是当前页」在
+    /// `Backlog::rewind_gate` 里判）。
+    ///
+    /// 判据只有一条：**有场景 + 有续播行**（`resume_line`）。
+    /// 这正是读档路径落位所需的两样东西（`scene + line → Vm::start_at_line`）。
+    /// 没有续播行的旧快照仍可被 [`AdvDriver::rewind_to`] 按旧式重放处理，
+    /// 但那是「测试/历史快照」的后备路径，**不能**作为玩家可点的回跳目标：
+    /// 读档后的 `page_ordinal` 基准不可靠（docs/120 §7.2），放它进闸门
+    /// 就会让玩家点了之后落到别的页。
+    pub fn has_rewind_base(&self) -> bool {
+        self.scene_id.as_deref().is_some_and(|s| !s.is_empty()) && self.resume_line.is_some()
+    }
+
     /// 这一页的第一行文本（诊断/测试用；`None` = 空页）。
     pub fn first_line(&self) -> Option<&str> {
         self.state.lines.first().map(String::as_str)
@@ -1948,6 +1980,9 @@ impl AdvDriver {
             // 在不同脚本间可能重名，重放时 `Vm::start` 会解析到**另一个** 场景。
             scene_id: self.current_scene(),
             page_ordinal,
+            // ★ 回跳直接落位用：VM 此刻 pc 指向的指令行 = 这一页之后要接着跑的那条。
+            // （`begin_page` 在 `advance()` 交出 `NextLine` 之后拍快照，pc 已在下一句。）
+            resume_line: self.current_line(),
             rng_seed: self.vm.rng_seed(),
             vars,
             state: self.state.clone(),
@@ -1990,10 +2025,23 @@ impl AdvDriver {
     ///
     /// # 返回
     ///
-    /// 实际重放的页数（`page_ordinal + 1`）。错误时返回人话原因，
+    /// 目标页的页数（`page_ordinal + 1`，1 起；直接落位分支也一样）。
+    /// 错误时返回人话原因，
     /// 且**不保证**已经推进到哪儿 —— 调用方应按「失败就什么都不做」处理：
     /// 本函数出错时会把 `AdvState` 留在错误现场（重放到一半），
     /// 所以 [`crate::modes::adv::AdvScene`] 只在成功后才提交截断。
+    ///
+    /// # ★ 统一成「读档那套」（docs/123）：有 `resume_line` 就不重放
+    ///
+    /// 读档（`AdvSession::start`）是 `var2.pc → line → Vm::start_at_line`
+    /// 直接把 VM 停到下一句，再把 `var1` 的画面状态覆盖上去。
+    /// 只要快照带 `resume_line`（[`PageSnapshot::resume_line`]），这里走**同一条**
+    /// 路径：不 `start(scene)` 从开头重放、不数 `page_ordinal`。于是
+    /// **读档后新页的回跳基准**也正确（`page_ordinal` 从 0 数还是从 40 数无关，
+    /// 位置只由「场景 + 续播行」决定）。返回值仍按接口约定给 `page_ordinal + 1`
+    /// （= 这一页是第几页，1 起）。
+    ///
+    /// 没有 `resume_line` 的旧式快照才落入下面的「从场景起点重放」后备路径。
     pub fn rewind_to(&mut self, snapshot: &PageSnapshot) -> Result<u32, String> {
         let Some(scene) = snapshot.scene_id.as_deref() else {
             return Err("快照没有场景 ID（拍快照时 VM 还没启动），不能回跳".to_owned());
@@ -2020,7 +2068,24 @@ impl AdvDriver {
         }
         // ④ 随机种子。
         self.vm.set_rng_seed(snapshot.rng_seed);
-        // ⑤ 从场景开头重放。
+        // ⑤ ★ 统一成读档那套：快照记了续播行 ⇒ 直接 `start_at_line` 落位，
+        //    不从场景开头重放（`page_ordinal` 在这个分支里不参与定位）。
+        if let Some(line) = snapshot.resume_line {
+            if let Err(e) = self.vm.start_at_line(scene, line) {
+                self.audio = audio;
+                return Err(format!("回跳到 {scene} 第 {line} 行失败：{e}"));
+            }
+            self.restored_page_pending = false;
+            // ⑥ 整体覆盖成快照（与读档后 restore_saved_scene 同一取向：
+            //    VM 位置由 start_at_line 给，画面由快照给）。
+            self.state = snapshot.state.clone();
+            self.awaiting_choice = snapshot.awaiting_choice;
+            self.pending_font_color = snapshot.font_color;
+            // ⑦ 接回音频。
+            self.audio = audio;
+            return Ok(snapshot.page_ordinal.saturating_add(1));
+        }
+        // ⑤' 旧式快照（无续播行）：从场景开头重放。
         if let Err(e) = self.vm.start(scene) {
             self.audio = audio;
             return Err(format!("回跳到 {scene} 失败：{e}"));
@@ -8356,7 +8421,10 @@ mod rewind_tests {
     fn rewind_to_unreachable_page_is_an_error() {
         let mut d = driver();
         pages(&mut d, 1);
-        let snapshot = d.capture_page_snapshot(9, false, 0, 1);
+        let mut snapshot = d.capture_page_snapshot(9, false, 0, 1);
+        // docs/123：带 `resume_line` 的快照走「读档那套」直接落位，`page_ordinal`
+        // 不参与定位 ⇒ 这里显式退到**旧式「从场景起点重放」后备路径**来验它的报错。
+        snapshot.resume_line = None;
         let err = d
             .rewind_to(&snapshot)
             .expect_err("第 9 页不存在，必须报错");
@@ -8364,6 +8432,95 @@ mod rewind_tests {
             err.contains("只走到第"),
             "错误信息必须能定位（说出走到了第几页），实际：{err}"
         );
+    }
+
+    /// ★ docs/123（C）：快照记下 VM 的**续播行**，回跳走「读档那套」
+    /// `start_at_line` 直接落位，不再从场景起点重放 —— 于是**读档后新页**
+    /// （`page_ordinal` 从读档点数起）也能正确回跳。
+    ///
+    /// 这里模拟读档：`start_at_line` 到第 2 页的指令行（= `docs/120` 里
+    /// `var2.pc → line_at_byte → start_at_line` 的落位），再把这一页的快照按
+    /// 我方旧口径记成 `page_ordinal = 0`（读档后从 0 数页）。
+    /// 旧式「从场景起点重放 0 页」会落在场景第 1 页（PAGE-1）；
+    /// 直接落位必须回到 PAGE-2。
+    ///
+    /// 变异：把 `rewind_to` 的 `if let Some(line) = snapshot.resume_line` 分支
+    /// 删掉（回退到只有重放）⇒ 本条落到 PAGE-1，变红。
+    #[test]
+    fn rewind_to_uses_recorded_resume_line_like_load_not_replayed_page_ordinal() {
+        let script = scn_parser::parse(SRC).expect("测试脚本应能解析");
+        let mut d = AdvDriver::new(script);
+        // SRC 第 13 行 = 第 2 页 `@1(`（见文件顶部的行号清单）。
+        d.start_at_line("IDS0001", 13)
+            .expect("从第 2 页的指令行起播（= 读档落位）");
+        assert!(matches!(d.advance().expect("应能推进"), Advance::NextLine));
+        assert!(
+            d.state().lines.iter().any(|l| l.contains("PAGE-2")),
+            "前提：start_at_line(13) 后第一页应是 PAGE-2，实际 {:?}",
+            d.state().lines
+        );
+        // 读档后从 0 数页：这份快照的 page_ordinal 是 0（旧式重放会落回场景第 1 页）。
+        let snap = d.capture_page_snapshot(0, false, 0, 1);
+        assert_eq!(
+            snap.resume_line,
+            Some(16),
+            "续播行 = 拍快照时 pc 指向的下一条指令行（PAGE-3 的 @1( 在第 16 行）"
+        );
+        assert!(snap.has_rewind_base(), "场景 + 续播行 ⇒ 有回跳基准");
+        // 继续读到 PAGE-3，改掉变量。
+        assert!(matches!(d.advance().expect("应能推进"), Advance::NextLine));
+        assert!(
+            d.state().lines.iter().any(|l| l.contains("PAGE-3")),
+            "前提：第二屏是 PAGE-3，实际 {:?}",
+            d.state().lines
+        );
+        d.set_var("flg0007", 1);
+
+        let pages_back = d.rewind_to(&snap).expect("带续播行的快照必须能回跳");
+        assert_eq!(pages_back, 1, "page_ordinal=0 ⇒ 返回 1（接口约定不变）");
+        assert!(
+            d.state().lines.iter().any(|l| l.contains("PAGE-2")),
+            "必须回到 PAGE-2（不是旧式重放的 PAGE-1）：{:?}",
+            d.state().lines
+        );
+        assert_eq!(d.state(), &snap.state, "整份状态 = 快照（与读档同一取向）");
+        assert_eq!(d.var("flg0007"), 0, "快照之后才设的变量必须消失");
+        // 回跳后继续读 ⇒ 还是 PAGE-3（VM 真的停在续播行上）。
+        assert!(matches!(d.advance().expect("应能推进"), Advance::NextLine));
+        assert!(
+            d.state().lines.iter().any(|l| l.contains("PAGE-3")),
+            "回跳后继续读还是 PAGE-3，实际 {:?}",
+            d.state().lines
+        );
+
+        // `page_ordinal` 在直接落位分支里完全不参与定位：改成 9 也照样落到 PAGE-2。
+        let mut distorted = snap.clone();
+        distorted.page_ordinal = 9;
+        assert!(
+            d.rewind_to(&distorted).is_ok(),
+            "有续播行 ⇒ 直接落位，不依赖 page_ordinal（不会报「走了 9 页还没到」）"
+        );
+        assert!(
+            d.state().lines.iter().any(|l| l.contains("PAGE-2")),
+            "distorted.page_ordinal=9 仍落到 PAGE-2，实际 {:?}",
+            d.state().lines
+        );
+    }
+
+    /// 快照的「回跳基准」= 场景 + 续播行，缺一不可（`has_rewind_base`）。
+    #[test]
+    fn has_rewind_base_requires_scene_and_resume_line() {
+        let mut d = driver();
+        pages(&mut d, 1);
+        let snap = d.capture_page_snapshot(0, false, 0, 1);
+        assert!(snap.resume_line.is_some(), "真脚本拍出的快照必须带续播行");
+        assert!(snap.has_rewind_base());
+        let mut no_line = snap.clone();
+        no_line.resume_line = None;
+        assert!(!no_line.has_rewind_base(), "缺续播行 ⇒ 无基准");
+        let mut no_scene = snap.clone();
+        no_scene.scene_id = None;
+        assert!(!no_scene.has_rewind_base(), "缺场景 ⇒ 无基准");
     }
 
     /// ★ 第 ⑥ 步「整份覆盖」必须**赢过重放**（不是靠重放恰好算对）。

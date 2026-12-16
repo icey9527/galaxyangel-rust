@@ -4628,8 +4628,11 @@ impl AdvScene {
             // 起点**仍然不能取最后一个可见行**：`Backlog::push_page_inner`
             // 在每页末尾补一个空槽（原版 `0x004250EC`），历史不足 17 行时
             // 窗口末尾正好就是那个空槽 —— 点亮它 = 屏幕上一个像素都不变色。
-            let blank = rewind::blank_rows(&self.backlog.visible_lines());
-            self.rewind.arm_at_newest(&blank);
+            // ★ docs/123：键盘起点与方向键**只落在可回跳的行**上
+            // （空槽 + 不可回跳行一起跳）：当前页的句子点不了，光标也不该
+            // 悄悄停在它上面（否则第一下 ↑ 看起来又「没反应」）。
+            let skip = self.backlog_skip_rows();
+            self.rewind.arm_at_newest(&skip);
             // 悬停态与「选中行所在段」都从零开始：刚打开时指针可能还停在
             // 上一屏的某个位置上，但**没动过就不算悬停**（PointerMove 才会写）。
             self.hover_page = None;
@@ -4825,6 +4828,60 @@ impl AdvScene {
             .map(|(_, first, last)| (first, last))
     }
 
+    /// ★ enhancement（docs/123）：可见行 `row`（槽项号）能不能回跳 ——
+    /// **唯一**的判据入口。
+    ///
+    /// 返回 `Ok(ordinal)` = 该行的绝对序号（可回跳）；`Err(reason)` = 不可回跳
+    /// 及人话原因（[`backlog::RewindGate`]）。判据本体是
+    /// [`backlog::Backlog::rewind_gate`]（纯数据层，可单测），这里只做
+    /// 「可见行偏移 → 绝对序号」的换算。**所有**消费方都走这里：
+    ///
+    /// | 消费方 | 用法 |
+    /// |---|---|
+    /// | [`Self::backlog_hover_page`] | 悬停候选段必须可回跳才写 `hover_page` |
+    /// | [`Self::backlog_highlight_rows`] | 高亮（红底 + 选中色）只给可回跳目标 |
+    /// | [`Self::backlog_skip_rows`] | 方向键光标跳过不可回跳行 |
+    /// | `Click` | 不可回跳 ⇒ 不选中、不弹框，只打印原因 |
+    /// | `Confirm` → [`Self::open_rewind_dialog`] | 同一判据，拒绝时打印原因 |
+    /// | [`Self::apply_rewind`] | 执行前再判一次（同一函数） |
+    fn backlog_rewind_verdict(&self, row: usize) -> Result<u64, backlog::RewindGate> {
+        let Some(ordinal) = self.backlog.ordinal_of_visible_offset(row) else {
+            return Err(backlog::RewindGate::NoSnapshot);
+        };
+        match self.backlog.rewind_gate(ordinal) {
+            backlog::RewindGate::Allow => Ok(ordinal),
+            reason => Err(reason),
+        }
+    }
+
+    /// 当前可见窗口里的段 `page` 是不是可回跳目标（取该段首项走同一判据）。
+    ///
+    /// 同一段的所有行都映到同一页快照，所以拿段首项代表整段即可。
+    fn backlog_page_rewindable(&self, page: u32) -> bool {
+        self.backlog_segment_of(page)
+            .is_some_and(|(first, _)| self.backlog_rewind_verdict(first).is_ok())
+    }
+
+    /// 本屏键盘光标要**跳过**的可见行：分页空槽 + 不可回跳的行（docs/123）。
+    ///
+    /// [`rewind::RewindState::arm_at_newest`] / `move_selection` 吃的就是这个
+    /// `blank` 表。把不可回跳的行也标成「跳过」之后：
+    ///
+    /// * 打开 Backlog 的键盘起点 = **最新的可回跳的一句**（倒数第二页的末行），
+    ///   而不是当前页那句点不了的；
+    /// * ↑/↓ 永远不会把光标停在不可回跳的行上（不会出现「按键了却不变色」）；
+    /// * 当前页的句子既不红、也不能被键盘选中、回车不弹框。
+    fn backlog_skip_rows(&self) -> Vec<bool> {
+        let lines = self.backlog.visible_lines();
+        let mut skip = rewind::blank_rows(&lines);
+        for (row, s) in skip.iter_mut().enumerate() {
+            if !*s && self.backlog_rewind_verdict(row).is_err() {
+                *s = true;
+            }
+        }
+        skip
+    }
+
     /// `(x, y)` 落在哪一段的**文字**上 ⇒ `(段号, 槽项号)`。
     ///
     /// # 顺序：先纵向行盒，再横向**字**，最后换成段号
@@ -4873,6 +4930,15 @@ impl AdvScene {
     /// 折行（一槽折成多行）时 `canvas_row_range_of_items` 与
     /// `segment_bar_rects` 都和绘制走同一套折行循环，所以「亮的是哪几行」
     /// 与「判定的红底是哪一条」不会错位。
+    ///
+    /// # ★ docs/123：只返回**可回跳**的段
+    ///
+    /// 悬停的几何判据（字 ∪ 该段画出来的红底）一个字都没改，但候选段还要
+    /// 过 [`Self::backlog_rewind_verdict`]：当前页（最新快照）、读档恢复出来的
+    /// 历史行、缺回跳基准的旧快照，**都不算悬停** —— 返回 `None` ⇒
+    /// 不写 `hover_page`、不播悬停音、不画红底/选中色（完全无变化，普通文字色）。
+    /// 这是维护者 2026-12-16 的截图要求：「当前所在的句子点不了，你就不让它
+    /// 变成红色的」。
     fn backlog_hover_page(&self, x: f32, y: f32) -> Option<u32> {
         if !x.is_finite() || !y.is_finite() {
             return None;
@@ -4884,12 +4950,15 @@ impl AdvScene {
         if let Some(row) = backlog::row_at(x, y, &spans) {
             if let Some(item) = adv_text::item_of_canvas_row(&items, row, dl) {
                 if let Some(page) = self.backlog.page_of_visible_offset(item) {
-                    return Some(page);
+                    return self.backlog_page_rewindable(page).then_some(page);
                 }
             }
         }
         // ② 红底里：逐段求「该段画出来的那条红底」，与其高亮同一几何。
         for (page, first, last) in self.backlog_segments() {
+            if !self.backlog_page_rewindable(page) {
+                continue;
+            }
             let Some(rows) = adv_text::canvas_row_range_of_items(&items, first, last, dl) else {
                 continue;
             };
@@ -4970,15 +5039,30 @@ impl AdvScene {
     /// `None` = 这一帧**不画高亮**：没有悬停、也没有键盘选中
     /// （维护者：「这个光标**应该是不存在**才对」），或段被滚出窗口 /
     /// 槽项落在可见行之外。
+    ///
+    /// # ★ docs/123：高亮只给**可回跳**的目标
+    ///
+    /// 两个来源（`hover_page` 段 / `selected_row` 行）都要过同一个判据
+    /// [`Self::backlog_rewind_verdict`]。不可回跳（当前页 / 无快照 / 缺基准）
+    /// ⇒ 返回 `None`：红底（[`Self::backlog_bar_rects`]）与文字选中色
+    /// （[`Self::backlog_text_canvas`]）一起消失。`selected_row` 即使被外部
+    /// 注入到当前页的一行，也不会从回退路径漏出红色。
     fn backlog_highlight_rows(&self) -> Option<core::ops::Range<usize>> {
         let dl = adv_driver::DialogueLayout::BACKLOG;
         let (items, _) = self.backlog_view();
         if let Some(page) = self.hover_page {
+            if !self.backlog_page_rewindable(page) {
+                return None;
+            }
             let (first, last) = self.backlog_segment_of(page)?;
             return adv_text::canvas_row_range_of_items(&items, first, last, dl);
         }
         // ★ 没有键盘选中 ⇒ **一行都不画**（本轮核心：默认高亮必须消失）。
         let row = self.rewind.selected_row()?;
+        // ★ 选中行必须可回跳（当前页 / 无快照 / 缺基准 ⇒ 一行都不画）。
+        if self.backlog_rewind_verdict(row).is_err() {
+            return None;
+        }
         // 选中行必须仍在 `kb_page` 那一段里 —— 否则滚轮已经把它挤出窗口，
         // 此时高亮指的会是**另一段**的行。
         if let Some(page) = self.kb_page {
@@ -5121,7 +5205,9 @@ impl AdvScene {
     fn handle_backlog_rewind(&mut self, event: InputEvent) -> bool {
         let lines = self.backlog.visible_lines();
         let visible = lines.len();
-        let blank = rewind::blank_rows(&lines);
+        // ★ docs/123：键盘光标只走**可回跳**的行（空槽 + 当前页/无快照/缺基准
+        // 的行一起跳过）。`blank` 在这里的语义 = 「方向键要跳过的行」。
+        let blank = self.backlog_skip_rows();
         self.rewind.clamp_selection(visible);
         if self.rewind.is_dialog_open() {
             match event {
@@ -5167,6 +5253,18 @@ impl AdvScene {
                 // `row_at` 量的是 `line_y(row)` 那一格，而 `selected_row` 记的是
                 // Backlog 环缓冲的槽项号。没折行时两者相等，一旦某行被折成两行
                 // 就会错位 —— 玩家点下面那一行、高亮出现在上面那一行。
+                //
+                // ★ docs/123：点字先过**回跳单一判据**。不可回跳（当前页 /
+                // 读档恢复行 / 缺基准）⇒ 不选中、不弹框、不改任何状态，
+                // 只打印一行原因（不许静默失败，也不许把不可跳的行点亮成红色）。
+                if let Err(reason) = self.backlog_rewind_verdict(item) {
+                    println!(
+                        "  [Backlog] 第 {} 行不能回跳：{}",
+                        item + 1,
+                        reason.describe()
+                    );
+                    return true;
+                }
                 self.rewind.select(item, visible);
                 // 点击同时也算「选中了这一段」：键盘光标跟着落到这一项上，
                 // 弹窗取消后高亮仍停在这一段（与原版「选中行」的语义一致）。
@@ -5197,6 +5295,7 @@ impl AdvScene {
             }
             InputEvent::Up => {
                 // 跨过分页空槽：空槽没有字，高亮落在它上面等于「按键没反应」。
+                // ★ docs/123：当前页等**不可回跳**的行也一起跳过（同一个 `blank` 表）。
                 self.rewind.move_selection(-1, &blank);
                 self.sync_backlog_page();
                 true
@@ -5237,22 +5336,25 @@ impl AdvScene {
         }
     }
 
-    /// 对第 `row` 个**可见行**弹确认框。
+    /// 对第 `row` 个**可见行**弹确认框。返回 `true` = 弹了。
     ///
-    /// 弹之前先确认「这一行所属的页还有快照」：回绕淘汰掉的页点了也跳不回去，
-    /// 弹一个只能点「否」的框是骗玩家（玩家症状：点了「是」什么都没发生）。
-    fn open_rewind_dialog(&mut self, row: usize) {
-        let Some(ordinal) = self.backlog.ordinal_of_visible_offset(row) else {
-            return;
+    /// # ★ docs/123：唯一判据
+    ///
+    /// 弹之前走 [`Self::backlog_rewind_verdict`]（= `Backlog::rewind_gate`）。
+    /// 拒绝原因分三种（当前页 / 无快照 / 缺回跳基准），每种都打印一行原因、
+    /// **不弹框**：弹一个确认了也跳不动（或跳了画面不变）的框是骗玩家。
+    fn open_rewind_dialog(&mut self, row: usize) -> bool {
+        let ordinal = match self.backlog_rewind_verdict(row) {
+            Ok(ordinal) => ordinal,
+            Err(reason) => {
+                println!(
+                    "  [Backlog] 第 {} 行不能回跳：{}",
+                    row + 1,
+                    reason.describe()
+                );
+                return false;
+            }
         };
-        if self.backlog.page_snapshot_at_or_before(ordinal).is_none() {
-            println!(
-                "  [Backlog] 第 {} 行没有可用的页快照（读档恢复出来的历史行没有快照，\
-                 或它所属的页已被回绕淘汰），不能回跳",
-                row + 1
-            );
-            return;
-        }
         self.rewind.request(ordinal);
         // 请求把框画出来（真正的解析 + 贴图上传在下一帧的
         // `RewindDialog::sync` —— 这里没有 `Renderer`，与菜单的 `pending_open`
@@ -5263,6 +5365,7 @@ impl AdvScene {
             row + 1,
             rewind::REWIND_DIALOG_KIND.rat_name()
         );
+        true
     }
 
     /// 玩家在确认框上点了 `button_id`（`110`/`112` = 是，`111` = 否）。
@@ -5342,6 +5445,18 @@ impl AdvScene {
     ///
     /// 返回 `true` = 已经跳完。
     fn apply_rewind(&mut self, row_ordinal: u64) -> bool {
+        // ★ docs/123：执行前再走一次**同一个**判据（`Backlog::rewind_gate`）。
+        // 弹窗能弹出来说明开框那一刻是 `Allow`；这里是最后一道闸 ——
+        // 若快照环/历史在这期间变了（或有人绕过弹窗直接调本函数），
+        // 不允许的目标一律不执行、不截断历史，并说出原因。
+        let gate = self.backlog.rewind_gate(row_ordinal);
+        if !gate.is_allowed() {
+            eprintln!(
+                "  [Backlog] 回跳被拒绝（第 {row_ordinal} 行）：{}",
+                gate.describe()
+            );
+            return false;
+        }
         let Some(snapshot) = self.backlog.page_snapshot_at_or_before(row_ordinal).cloned() else {
             eprintln!("  [Backlog] 找不到第 {row_ordinal} 行所属页的快照");
             return false;
@@ -12843,9 +12958,7 @@ mod tests {
         let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
         scene.font = Some(font);
         for page in 0..6u32 {
-            scene
-                .backlog
-                .push_page(Some("姓名"), &[format!("行{page}"), format!("続き{page}")]);
+            push_rewindable_page(&mut scene, Some("姓名"), &[format!("行{page}"), format!("続き{page}")]);
         }
         scene.handle(InputEvent::BacklogPrev);
         assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
@@ -12893,9 +13006,7 @@ mod tests {
         let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
         scene.font = Some(font);
         for i in 0..3u32 {
-            scene
-                .backlog
-                .push_page(Some("姓名"), &[format!("行{i}"), format!("続き{i}")]);
+            push_rewindable_page(&mut scene, Some("姓名"), &[format!("行{i}"), format!("続き{i}")]);
         }
         scene.handle(InputEvent::BacklogPrev);
         assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
@@ -12979,7 +13090,7 @@ mod tests {
         let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
         scene.font = Some(font);
         for i in 0..3u32 {
-            scene.backlog.push_page(Some("姓名"), &[format!("短{i}")]);
+            push_rewindable_page(&mut scene, Some("姓名"), &[format!("短{i}")]);
         }
         scene.handle(InputEvent::BacklogPrev);
         assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
@@ -13054,14 +13165,21 @@ mod tests {
             );
         }
 
-        // ④ 相邻段各自命中自己的段号。
-        let (page0, first0, _) = segs[0];
-        assert_ne!(page0, page, "前提：第 0 段与第 1 段不同段");
+        // ④ 相邻的另一**可回跳**段各自命中自己的段号。
+        // ★ docs/123：初始页来自这段只含 1 页的测试脚本，`capture_page_snapshot`
+        // 拍它时 VM pc 已在程序末尾 ⇒ `resume_line==None` ⇒ 没有回跳基准、
+        // 不可悬停（这正是「缺基准」那一类的现实例子）；所以挑下一段（segs[2]）
+        // 来验「相邻段不串」。
+        let (page0, first0, _) = *segs
+            .iter()
+            .find(|s| s.0 != page && scene.backlog_page_rewindable(s.0))
+            .expect("前提：窗口里还有另一段可回跳的段");
+        assert_ne!(page0, page, "前提：所挑的段与悬停段不同段");
         let (px0, py0) = point_on_item(&scene, first0);
         scene.handle(InputEvent::PointerMove { x: px0, y: py0 });
-        assert_eq!(scene.hover_page, Some(page0), "回到上一段的字上 ⇒ 命中上一段");
+        assert_eq!(scene.hover_page, Some(page0), "回到另一可回跳段的字上 ⇒ 命中那一段");
         let bar0 = scene.backlog_bar_rects()[0];
-        // 第 0 段名字行右侧（红底里、字外）。
+        // 那一段名字行右侧（红底里、字外）。
         let (items0, _) = scene.backlog_view();
         let row0 = adv_text::canvas_row_of_item(&items0, first0, dl);
         let ((sx1, sx2), (sy1, _)) = row_span_and_band(&scene, row0);
@@ -13073,7 +13191,7 @@ mod tests {
         assert_eq!(
             scene.hover_page,
             Some(page0),
-            "第 0 段红底里字外 ⇒ 仍是第 0 段（不串到第 1 段）"
+            "那一段红底里字外 ⇒ 仍是那一段（不串到相邻段）"
         );
 
         // ⑤ 回到第 1 段红底里、字范围外，然后**单击**同一个点：
@@ -13121,6 +13239,9 @@ mod tests {
         adv_driver::PageSnapshot {
             scene_id: Some("IDS0001:test".to_owned()),
             page_ordinal,
+            // ★ enhancement（docs/123）：视觉/命中测试的快照带一个可用的续播行
+            // （`has_rewind_base() == true`）。测试不确认回跳，所以不需要真场景。
+            resume_line: Some(1),
             rng_seed: 0,
             vars: Vec::new(),
             state: adv_driver::AdvState::default(),
@@ -13131,6 +13252,24 @@ mod tests {
             bgm: None,
             gcut: 1,
         }
+    }
+
+    /// ★ docs/123：追加一页**可回跳**的测试页 —— 文本行为与 `Backlog::push_page`
+    /// 相同，另带一份 `has_rewind_base() == true` 的页快照。
+    ///
+    /// 视觉/命中类测试用它代替裸 `push_page`（裸推没有快照 ⇒ 按新判据不可回跳
+    /// ⇒ 不红，这正是本轮要钉的新语义）。回跳端到端由 `rewind_tests` 的真脚本
+    /// （真 `capture_page_snapshot` → 真 `rewind_to`）覆盖，不靠这里的假快照。
+    fn push_rewindable_page(scene: &mut AdvScene, name: Option<&str>, lines: &[String]) {
+        let ordinal = scene.backlog.next_row_ordinal();
+        scene
+            .backlog
+            .push_page_snapshotted(name, lines, fake_page_snapshot(0, ordinal));
+    }
+
+    /// 同上，单行旁白页（`Backlog::push` 的可回跳替代）。
+    fn push_rewindable_line(scene: &mut AdvScene, line: &str) {
+        push_rewindable_page(scene, None, &[line.to_owned()]);
     }
 
     /// 2026-12-15 维护者截图那一屏（真字体、5 页 18 槽 ⇒ 打开后可见 0..16）：
@@ -13178,8 +13317,9 @@ mod tests {
         assert_eq!(scene.backlog.len(), 18, "前提：5 页共 18 槽");
         scene.in_backlog = true;
         assert!(scene.backlog.open(), "18 槽非空历史必须能打开");
-        let blank = rewind::blank_rows(&scene.backlog.visible_lines());
-        scene.rewind.arm_at_newest(&blank);
+        // ★ docs/123：与生产 `open_backlog` 同口径 —— 键盘起点跳过不可回跳的行。
+        let skip = scene.backlog_skip_rows();
+        scene.rewind.arm_at_newest(&skip);
         scene.hover_page = None;
         scene.sync_backlog_page();
 
@@ -13204,156 +13344,252 @@ mod tests {
         Some(scene)
     }
 
-    /// 维护者截图里的坐标：指针 (266,409) 在塔克特名字右侧、红底内。
+    /// ★ docs/123（2026-12-16 维护者截图复现）：**当前页（最新快照）不可回跳**。
     ///
-    /// 本条走「单击行 4 → 取消 → **取消之后**再 PointerMove 到 (266,409)」。
-    /// ⚠ 这一条在修前就绿：取消后的 PointerMove 会正常写 `hover_page` ——
-    /// **它复现不出截图**。留下它是钉住「取消后指针移到最底页红底 ⇒
-    /// 悬停命中段 4、整页 15..17 一起亮、红底 396..444 高 48」这条原有正确行为。
-    /// 能产出截图那个「行 4 单行 + hover_page=None」状态的是
-    /// [`pointer_moved_while_rewind_dialog_is_open_is_rehovered_after_cancel`]。
+    /// 截图：Backlog 最底页（段 4 = 当前正在显示的页）整段被画成红底红字，
+    /// 点它却不能跳。新语义：
+    ///
+    /// * 悬停当前页（字上 / 名字右侧红底内）⇒ `hover_page=None`：
+    ///   **不画红底、不染红字**、不响悬停音（完全无变化 —— 普通文字色）；
+    /// * 点当前页的字 ⇒ 不弹框、不选中、不改任何状态，只打印一行原因；
+    /// * 回车也不弹框；
+    /// * 旧页（段 3）照旧：悬停整段红底 + 选中色、点字弹框；
+    /// * 键盘光标也跳过当前页（第一次 ↑ 落在最新可回跳行 13）。
+    ///
+    /// 变异：删掉 `backlog_highlight_rows` / `backlog_hover_page` 里的闸门 ⇒
+    /// 当前页又变红，本条变红；删掉 Click 的 `backlog_rewind_verdict` 判断 ⇒
+    /// 点当前页会 `select` 并弹框，本条变红。
     #[test]
-    fn literal_pointer_move_after_cancel_hovers_the_bottom_page_name_right_side() {
+    fn screenshot_current_page_is_not_red_and_not_clickable() {
         let Some(mut scene) = screenshot_backlog_scene() else {
             println!("跳过：本机没有可用的黑体（字范围几何算不出来）");
             return;
         };
-        let spans = scene.backlog_spans();
         let dl = adv_driver::DialogueLayout::BACKLOG;
+        let spans = scene.backlog_spans();
         let segs = scene.backlog_segments();
         assert_eq!(
             segs.last().copied(),
             Some((4, 15, 16)),
-            "前提：最底页 = 段 4，槽项 15..16；实际 {segs:?}"
+            "前提：最底页 = 段 4（当前页），槽项 15..16；实际 {segs:?}"
         );
         let cursor = (266.0f32, 409.0f32);
+        // ── ① 单一判据：当前页每一行都是 `CurrentPage` ──
+        for row in 15..=16 {
+            assert_eq!(
+                scene.backlog_rewind_verdict(row),
+                Err(backlog::RewindGate::CurrentPage),
+                "当前页第 {row} 行的判据必须是 CurrentPage"
+            );
+        }
+        // ── ② 悬停当前页：字上 / 名字右侧红底内 ⇒ None，不红、不响 ──
         assert_eq!(
             scene.backlog_hover_page(cursor.0, cursor.1),
-            Some(4),
-            "核心：指针在塔克特名字右侧、红底内，必须命中最底页段 4；\
-             spans={spans:?} segs={segs:?} "
+            None,
+            "指针在塔克特名字右侧（旧红底内）也不许悬停当前页"
         );
-
-        // ── 先单击行 4 的正文（不先 PointerMove，模拟键盘/静默定位后的单击）──
-        let (cx, _) = point_on_item(&scene, 4);
-        let (x1, x2) = spans[4];
-        let click_x = x1 + (x2 - x1) / 2.0;
-        assert!(cx > x1 && cx < x2);
-        let click_y = dl.line_y(4) as f32 + 2.0;
-        scene.handle(InputEvent::Click {
-            x: click_x,
-            y: click_y,
-        });
-        assert!(scene.rewind.is_dialog_open(), "前提：点行 4 必须弹出确认框");
-        assert_eq!(scene.rewind.selected_row(), Some(4));
-        // 取消（否）
-        scene.handle(InputEvent::Cancel);
-        assert!(!scene.rewind.is_dialog_open(), "取消后弹窗关闭");
-        assert!(scene.in_backlog, "取消后仍留在 Backlog");
+        let bottom_text = point_on_item(&scene, 16);
         assert_eq!(
-            scene.rewind.selected_row(),
-            Some(4),
-            "取消保留选中行（既有语义）"
+            scene.backlog_hover_page(bottom_text.0, bottom_text.1),
+            None,
+            "指针在**当前页正文的字上**同样不许悬停"
         );
-        assert_eq!(
-            scene.backlog_highlight_rows(),
-            Some(4..5),
-            "取消后、没有悬停时：高亮是 selected_row 的单行（正是截图里行 4 那条）"
-        );
-        assert_eq!(scene.backlog_bar_rects().len(), 1);
-        assert_eq!(
-            (scene.backlog_bar_rects()[0].y, scene.backlog_bar_rects()[0].h),
-            (dl.line_y(4) as i32, 24),
-            "单行高亮 = 行 4 一行高（24）"
-        );
-
-        // ── 指针移到最底页名字右侧：hover 必须接管，整页 2 个有字行一起亮 ──
         scene.handle(InputEvent::PointerMove {
             x: cursor.0,
             y: cursor.1,
         });
-        assert_eq!(
-            scene.hover_page,
-            Some(4),
-            "【截图场景】单击行 4→取消→指针移到行 15 名字右侧（红底内）：\
-             hover_page 必须变成塔克特页段 4，而不是 None！spans={spans:?} segs={segs:?}"
+        assert_eq!(scene.hover_page, None, "当前页不写 hover_page");
+        assert_eq!(scene.backlog_highlight_rows(), None, "当前页没有高亮行");
+        assert!(
+            scene.backlog_bar_rects().is_empty(),
+            "当前页不画红底（docs/123：当前所在的句子点不了，就不让它变红）"
         );
+        assert!(scene.backlog_bar_sprites().is_empty(), "空红底 ⇒ 零 solid 精灵");
+        assert_eq!(scene.backlog_hover_sounds, 0, "当前页不播悬停音");
+        let font = scene.font.as_ref().expect("前提：截图场景已挂字体");
+        let canvas = scene.backlog_text_canvas(font);
+        assert!(
+            selected_color_rows(&canvas, dl.line_cap).is_empty(),
+            "当前页的文本层不许染 SELECTED_COLOR_INDEX（\\c(4) 红字）"
+        );
+        // 点击命中的几何仍是「只认字」：同一点 `backlog_hit` 仍落在这段（只被闸门挡掉）。
+        assert_eq!(
+            scene.backlog_hit(bottom_text.0, bottom_text.1),
+            Some((4, 16)),
+            "前提：点击几何没改（仍只认字），拒绝来自回跳判据而不是命中失败"
+        );
+        assert_eq!(
+            (spans[15].0, spans[15].1),
+            scene.backlog_spans()[15],
+            "前提：几何读数稳定"
+        );
+
+        // ── ③ 点当前页的字：不弹框、不选中、不改状态 ──
+        let state_before = scene.driver.state().clone();
+        let pages_before = scene.pages_shown;
+        let cursors_before = scene.backlog.cursors();
+        scene.handle(InputEvent::Click {
+            x: bottom_text.0,
+            y: bottom_text.1,
+        });
+        assert!(
+            !scene.rewind.is_dialog_open(),
+            "点当前页不许弹回跳确认框"
+        );
+        assert_eq!(
+            scene.rewind.selected_row(),
+            None,
+            "点当前页不许偷偷选中一行（不改变状态）"
+        );
+        assert_eq!(scene.driver.state(), &state_before, "点当前页不许改画面状态");
+        assert_eq!(scene.pages_shown, pages_before, "点当前页不许推进台词");
+        assert_eq!(scene.backlog.cursors(), cursors_before, "点当前页不许动游标");
+        assert!(scene.in_backlog, "点当前页仍留在 Backlog");
+        assert_eq!(scene.backlog_highlight_rows(), None, "点完仍不红");
+        // 回车同样不弹框。
+        scene.handle(InputEvent::Confirm);
+        assert!(
+            !scene.rewind.is_dialog_open(),
+            "没有悬停也没有可回跳选中 ⇒ 回车不弹框"
+        );
+        assert_eq!(scene.rewind.selected_row(), None);
+
+        // ── ④ 旧页（段 3：槽项 11..13）照旧：悬停整段红底 + 选中色 ──
+        let (ox, oy) = point_on_item(&scene, 11);
+        scene.handle(InputEvent::PointerMove { x: ox, y: oy });
+        assert_eq!(scene.hover_page, Some(3), "旧页仍可悬停（整段，段号 3）");
         assert_eq!(
             scene.backlog_highlight_rows(),
-            Some(15..17),
-            "高亮必须从行 4 的单行切到最底页 15..17（名字行 + 正文行），而不是继续留在行 4"
+            Some(11..14),
+            "旧页整段 3 行（名字 + 2 行正文）都高亮"
         );
         let bars = scene.backlog_bar_rects();
-        assert_eq!(bars.len(), 1, "整段一条红底");
+        assert_eq!(bars.len(), 1, "旧页整段一条红底（保持现状）");
         assert_eq!(
             (bars[0].x, bars[0].y, bars[0].w, bars[0].h),
-            (88, dl.line_y(15) as i32, 472, 48),
-            "红底 = 从塔克特名字行顶起、高 2 个有字行（48），宽 472"
+            (88, dl.line_y(11) as i32, 472, 72),
+            "红底几何 = 旧页整段（保持现状）"
+        );
+        let font = scene.font.as_ref().expect("前提：截图场景已挂字体");
+        let canvas = scene.backlog_text_canvas(font);
+        assert_eq!(
+            selected_color_rows(&canvas, dl.line_cap),
+            (11..14).collect::<Vec<_>>(),
+            "旧页悬停整段染选项选中色（\\c(4)）"
+        );
+        assert_eq!(scene.backlog_hover_sounds, 1, "进入可回跳的旧段才响一次悬停音");
+        // 点旧页的字 ⇒ 弹框（可跳的仍可点）。
+        let (bx, by) = point_on_item(&scene, 11);
+        scene.handle(InputEvent::Click { x: bx, y: by });
+        assert!(scene.rewind.is_dialog_open(), "旧页点字必须弹确认框");
+        assert_eq!(scene.rewind.selected_row(), Some(11));
+        scene.handle(InputEvent::Cancel);
+        assert!(scene.in_backlog && !scene.rewind.is_dialog_open());
+
+        // ── ⑤ 键盘光标也跳过当前页：第一次 ↑ 落在最新的可回跳行（段 3 末项 13）──
+        let Some(mut fresh) = screenshot_backlog_scene() else {
+            return;
+        };
+        assert_eq!(
+            fresh.rewind.anchor_row(),
+            Some(13),
+            "打开 Backlog 的键盘起点 = 最新的可回跳有字行（不是当前页的 16）"
+        );
+        fresh.handle(InputEvent::Up);
+        let row = fresh.rewind.selected_row().expect("第一次按↑必须点亮一行");
+        assert_eq!(row, 13, "第一次↑跳过不可回跳的当前页行 15..16");
+        assert_eq!(fresh.backlog_highlight_rows(), Some(13..14));
+        assert_eq!(fresh.backlog_bar_rects().len(), 1);
+        fresh.handle(InputEvent::Confirm);
+        assert!(
+            fresh.rewind.is_dialog_open(),
+            "可回跳的键盘选中行回车必须弹框"
+        );
+
+        // ── ⑥ 外部注入的 `selected_row` 落在当前页 ⇒ 也不许从回退路径漏红 ──
+        // （正常键盘光标已被 `backlog_skip_rows` 挡住；这里直接注入，专钉
+        // `backlog_highlight_rows` 里 selected_row 那一支的闸门。）
+        let Some(mut forced) = screenshot_backlog_scene() else {
+            return;
+        };
+        forced.rewind.select(16, 17);
+        forced.sync_backlog_page();
+        assert_eq!(
+            forced.rewind.selected_row(),
+            Some(16),
+            "前提：选中行被注入到当前页的正文行 16"
+        );
+        assert_eq!(
+            forced.backlog_highlight_rows(),
+            None,
+            "当前页的 selected_row 不许从回退路径漏出高亮"
         );
         assert!(
-            scene.backlog_hit(cursor.0, cursor.1).is_none(),
-            "前提：同一点点击命中仍只认字 ⇒ 仍是 None（点击不跟着放宽）"
+            forced.backlog_bar_rects().is_empty(),
+            "当前页的 selected_row 不许画红底"
+        );
+        let font = forced.font.as_ref().expect("前提：截图场景已挂字体");
+        let canvas = forced.backlog_text_canvas(font);
+        assert!(
+            selected_color_rows(&canvas, dl.line_cap).is_empty(),
+            "当前页的 selected_row 不许把文本染成 \\c(4)"
+        );
+        forced.handle(InputEvent::Confirm);
+        assert!(
+            !forced.rewind.is_dialog_open(),
+            "当前页的 selected_row 回车也不许弹框"
         );
     }
 
-    /// ★ 复现 2026-12-15 维护者截图的状态（`hover_page` 落后于指针）：
+    /// ★ 弹窗开着时 `PointerMove` 只更新弹窗/`mouse_pos`，`hover_page` 冻结在开框时；
+    /// 关框后必须按指针**此刻**的位置重算（docs/111 二轮修的那条，docs/123 保留）。
     ///
-    /// 键盘把 `selected_row` 走到行 4 ⇒ `hover_page` 仍是 `None` ⇒ 高亮只有行 4 单行；
-    /// 回车开框；**弹窗开着时** `PointerMove` 到 (266,409) —— 这一步只更新
-    /// `mouse_pos` 与弹窗按钮悬停，`hover_page` 冻结在 `None`；Esc 取消。
-    /// 关框那一刻画面上正是：指针在塔克特名字右侧红底内，红底却只在行 4（24 高）。
-    /// 修前此后若没有新的 `PointerMove` 就一直这样；修后关框时按 `mouse_pos` 重算 ⇒
-    /// `hover_page=Some(4)` ⇒ 高亮 15..17（整页两行），红底 y=396..444、h=48。
+    /// docs/123 之后重算的目标必须是**可回跳**的旧页：
+    /// * 指针在旧页 2 的文字上 ⇒ 取消后悬停旧页 2 整段（红底 3 行、y=line_y(7)、h=72）；
+    /// * 指针在当前页（最底页）⇒ 取消后 `hover_page=None`（当前页不可悬停），
+    ///   高亮退回既有的可回跳选中行（旧页 1 的行 4 单行），**当前页不红**。
     ///
     /// 变异：删掉 `finish_rewind_dialog` 取消分支里的
-    /// `resync_backlog_hover_to_pointer()` ⇒ 取消后 `hover_page` 仍 `None`、高亮仍
-    /// 4..5，本条在「关框后必须重算」处变红。
+    /// `resync_backlog_hover_to_pointer()` ⇒ 路径 A 取消后 `hover_page` 仍 `None`，
+    /// 本条在「关框后必须重算」处变红。
     #[test]
     fn pointer_moved_while_rewind_dialog_is_open_is_rehovered_after_cancel() {
         let dl = adv_driver::DialogueLayout::BACKLOG;
-        // ── 路径 A：键盘选中行 4 → 回车开框 → 弹窗开着时指针移到底页 → Esc ──
+        // ── 路径 A：键盘选中行 4（旧页 1）→ 回车开框 → 弹窗开着时指针移到旧页 2 → Esc ──
         let Some(mut scene) = screenshot_backlog_scene() else {
             println!("跳过：本机没有可用的黑体（字范围几何算不出来）");
             return;
         };
         assert_eq!(scene.hover_page, None, "刚打开：没动过鼠标 ⇒ 无悬停");
-        assert_eq!(
-            scene.backlog_highlight_rows(),
-            None,
-            "刚打开：无高亮（光标不存在）"
-        );
         let mut ups = 0;
         while scene.rewind.selected_row() != Some(4) && ups < 40 {
             scene.handle(InputEvent::Up);
             ups += 1;
         }
-        assert_eq!(scene.rewind.selected_row(), Some(4), "键盘光标应走到行 4");
+        assert_eq!(scene.rewind.selected_row(), Some(4), "键盘光标应走到旧页 1 的行 4");
         assert_eq!(scene.hover_page, None, "方向键不许制造悬停态");
         assert_eq!(
             scene.backlog_highlight_rows(),
             Some(4..5),
-            "截图里那条单行红底 = selected_row 的回退高亮"
+            "旧页 1 的键盘选中行（可回跳）仍单行高亮"
         );
         let bars = scene.backlog_bar_rects();
         assert_eq!(
             (bars.len(), bars[0].x, bars[0].y, bars[0].w, bars[0].h),
             (1, 88, dl.line_y(4) as i32, 472, 24),
-            "截图里的红底：行 4 一行高（24），宽 472"
+            "旧页 1 的单行红底（行 4，一行高 24），保持现状"
         );
         scene.handle(InputEvent::Confirm);
         assert!(
             scene.rewind.is_dialog_open(),
-            "前提：对选中行 4 回车要能弹出确认框"
+            "前提：对可回跳的选中行 4 回车要能弹出确认框"
         );
         assert_eq!(scene.rewind.selected_row(), Some(4));
-        // 弹窗开着，指针移到塔克特名字右侧（红底内、字外）
-        scene.handle(InputEvent::PointerMove { x: 266.0, y: 409.0 });
+        // 弹窗开着，指针移到旧页 2 的**文字**上（槽项 7）。
+        let (tx, ty) = point_on_item(&scene, 7);
+        scene.handle(InputEvent::PointerMove { x: tx, y: ty });
         assert!(scene.rewind.is_dialog_open(), "弹窗仍开着");
-        assert_eq!(
-            scene.mouse_pos,
-            Some((266.0, 409.0)),
-            "指针位置跟手（弹窗开着也记）"
-        );
+        assert_eq!(scene.mouse_pos, Some((tx, ty)), "指针位置跟手（弹窗开着也记）");
         assert_eq!(
             scene.hover_page, None,
             "弹窗开着时 PointerMove 归弹窗，不写 backlog 悬停"
@@ -13361,7 +13597,7 @@ mod tests {
         assert_eq!(
             scene.backlog_highlight_rows(),
             Some(4..5),
-            "此刻画面 = 截图：行 4 单行亮着"
+            "此刻画面仍停在旧页 1 的选中行 4"
         );
         // Esc 取消（否）
         scene.handle(InputEvent::Cancel);
@@ -13374,51 +13610,55 @@ mod tests {
         );
         assert_eq!(
             scene.hover_page,
-            Some(4),
-            "【截图根因】关框后必须按 mouse_pos=(266,409) 重算悬停 ⇒ 塔克特页段 4；\
-             修前这里还是 None ⇒ 高亮回退到 selected_row=行 4 单行，鼠标在下面红底里却亮在上面"
+            Some(2),
+            "【关框重算】指针此刻在旧页 2 的字上 ⇒ hover_page 必须变成段 2；\
+             修前这里还是 None ⇒ 画面上仍是旧页 1 的选中行"
         );
         assert_eq!(
             scene.backlog_highlight_rows(),
-            Some(15..17),
-            "重算后：最底页整页（名字行 15 + 正文行 16）一起亮"
+            Some(7..10),
+            "重算后：旧页 2 整段（名字 + 2 行正文）一起亮"
         );
         let bars = scene.backlog_bar_rects();
         assert_eq!(bars.len(), 1, "整段一条红底");
         assert_eq!(
             (bars[0].x, bars[0].y, bars[0].w, bars[0].h),
-            (88, dl.line_y(15) as i32, 472, 48),
-            "红底 = 从塔克特名字行顶起、高 2 个有字行（48）"
+            (88, dl.line_y(7) as i32, 472, 72),
+            "红底 = 旧页 2 整段（y=line_y(7)、h=72），不是旧段 1"
         );
-        assert!(
-            scene.backlog_hit(266.0, 409.0).is_none(),
-            "点击命中仍只认字（不跟着放宽）"
+        // 不点、不再动鼠标，直接回车确认的也是指针所在的旧页 2（亮什么确认什么）。
+        scene.handle(InputEvent::Confirm);
+        assert!(scene.rewind.is_dialog_open(), "重算后的悬停旧段可以回车确认");
+        assert_eq!(
+            scene.rewind.pending_row_ordinal(),
+            scene.backlog.ordinal_of_visible_offset(7),
+            "待确认目标 = 悬停旧页 2 段首项（槽项 7）"
         );
+        scene.handle(InputEvent::Cancel);
 
-        // ── 路径 B：鼠标点行 4 开框 → 弹窗开着时指针移到底页 → 取消 ──
-        // 修前这里 hover_page 还冻结在所点那段（页 1）⇒ 关框后红底亮在上面那段整页
-        // （3 行、y=108..180），指针却在最底页红底（y=396..444）里。
+        // ── 路径 B：鼠标点旧页 1 的行 4 开框 → 指针移到旧页 2 → 取消 ──
         let Some(mut scene) = screenshot_backlog_scene() else {
             return;
         };
         let spans = scene.backlog_spans();
-        let click_x = (spans[4].0 + spans[4].1) / 2.0;
-        let click_y = dl.line_y(4) as f32 + 2.0;
+        let old1 = point_on_item(&scene, 4);
+        assert!(old1.0 >= spans[4].0 && old1.0 < spans[4].1);
         scene.handle(InputEvent::PointerMove {
-            x: click_x,
-            y: click_y,
+            x: old1.0,
+            y: old1.1,
         });
-        assert_eq!(scene.hover_page, Some(1), "悬停行 4 的正文 ⇒ 兰花页段 1");
+        assert_eq!(scene.hover_page, Some(1), "悬停旧页 1 的行 4 ⇒ 段 1");
         scene.handle(InputEvent::Click {
-            x: click_x,
-            y: click_y,
+            x: old1.0,
+            y: old1.1,
         });
-        assert!(scene.rewind.is_dialog_open(), "点行 4 弹框");
+        assert!(scene.rewind.is_dialog_open(), "点旧页 1 弹框");
         assert_eq!(scene.hover_page, Some(1), "开框时 hover_page 仍是所点那段");
-        scene.handle(InputEvent::PointerMove { x: 266.0, y: 409.0 });
+        let (tx, ty) = point_on_item(&scene, 7);
+        scene.handle(InputEvent::PointerMove { x: tx, y: ty });
         assert_eq!(
             scene.hover_page, Some(1),
-            "弹窗开着：指针移到底页也不会改 hover_page（修前冻结）"
+            "弹窗开着：指针移走也不会改 hover_page（冻结）"
         );
         assert_eq!(
             scene.backlog_highlight_rows(),
@@ -13428,27 +13668,51 @@ mod tests {
         scene.handle(InputEvent::Cancel);
         assert!(!scene.rewind.is_dialog_open());
         assert_eq!(
-            scene.hover_page, Some(4),
-            "关框后必须按 mouse_pos 重算 ⇒ 指针此刻在塔克特页段 4，而不是旧段 1"
+            scene.hover_page, Some(2),
+            "关框后按 mouse_pos 重算 ⇒ 指针此刻在旧页 2，而不是旧段 1"
         );
         assert_eq!(
             scene.backlog_highlight_rows(),
-            Some(15..17),
-            "红底跟着指针落到最底页"
+            Some(7..10),
+            "红底跟着指针落到旧页 2"
         );
         let bars = scene.backlog_bar_rects();
         assert_eq!(
             (bars.len(), bars[0].y, bars[0].h),
-            (1, dl.line_y(15) as i32, 48),
-            "关框后红底 = 塔克特页 396..444，而不是旧段 108..180"
+            (1, dl.line_y(7) as i32, 72),
+            "关框后红底 = 旧页 2 整段，而不是旧段 1"
         );
-        // 修后：不点、不再动鼠标，直接回车也确认的是指针所在的塔克特页（亮什么确认什么）。
-        scene.handle(InputEvent::Confirm);
-        assert!(
-            scene.rewind.is_dialog_open(),
-            "重算后的悬停段可以回车确认"
-        );
+
+        // ── 路径 C：指针移到**当前页**（最底页名字右侧）→ 取消 ⇒ 不悬停当前页 ──
+        let Some(mut scene) = screenshot_backlog_scene() else {
+            return;
+        };
+        let spans = scene.backlog_spans();
+        let click_x = (spans[4].0 + spans[4].1) / 2.0;
+        let click_y = dl.line_y(4) as f32 + 2.0;
+        scene.handle(InputEvent::Click {
+            x: click_x,
+            y: click_y,
+        });
+        assert!(scene.rewind.is_dialog_open(), "点旧页 1 开框");
+        assert_eq!(scene.rewind.selected_row(), Some(4));
+        scene.handle(InputEvent::PointerMove { x: 266.0, y: 409.0 });
         scene.handle(InputEvent::Cancel);
+        assert_eq!(
+            scene.hover_page, None,
+            "当前页不可悬停：关框重算也不许把悬停落到最底页"
+        );
+        assert_eq!(
+            scene.backlog_highlight_rows(),
+            Some(4..5),
+            "高亮退回可回跳的旧选中行 4（单行）"
+        );
+        let bars = scene.backlog_bar_rects();
+        assert_eq!(
+            (bars.len(), bars[0].y, bars[0].h),
+            (1, dl.line_y(4) as i32, 24),
+            "红底只在旧页 1 的行 4，绝不在当前页 15..17"
+        );
     }
 
     /// ★ R4 的另一半：**字和字中间也是可以点的**（矩形连续，不按字形挖洞）。
@@ -13538,9 +13802,7 @@ mod tests {
         let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
         scene.font = Some(font);
         for i in 0..3u32 {
-            scene
-                .backlog
-                .push_page(Some("姓名"), &[format!("行{i}"), format!("続き{i}")]);
+            push_rewindable_page(&mut scene, Some("姓名"), &[format!("行{i}"), format!("続き{i}")]);
         }
         scene.handle(InputEvent::BacklogPrev);
         assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
@@ -13622,9 +13884,7 @@ mod tests {
         let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
         scene.font = Some(font);
         for i in 0..3u32 {
-            scene
-                .backlog
-                .push_page(Some("姓名"), &[format!("行{i}"), format!("続き{i}")]);
+            push_rewindable_page(&mut scene, Some("姓名"), &[format!("行{i}"), format!("続き{i}")]);
         }
         scene.handle(InputEvent::BacklogPrev);
         assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
@@ -13680,7 +13940,7 @@ mod tests {
     fn confirm_without_a_selection_does_not_open_the_dialog() {
         let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
         for i in 0..3u32 {
-            scene.backlog.push_page(Some("姓名"), &[format!("行{i}")]);
+            push_rewindable_page(&mut scene, Some("姓名"), &[format!("行{i}")]);
         }
         scene.handle(InputEvent::BacklogPrev);
         assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
@@ -13729,9 +13989,7 @@ mod tests {
         let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
         scene.font = Some(font);
         for page in 0..8u32 {
-            scene
-                .backlog
-                .push_page(Some("姓名"), &[format!("行{page}"), format!("続き{page}")]);
+            push_rewindable_page(&mut scene, Some("姓名"), &[format!("行{page}"), format!("続き{page}")]);
         }
         scene.handle(InputEvent::BacklogPrev);
         assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
@@ -13812,6 +14070,16 @@ mod tests {
     fn backlog_open_scroll_and_esc_close_gate_adv_advance() {
         let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n@1(\nLine 2\n@@)\n}/");
         assert!(!scene.backlog.is_empty(), "首屏加载后必须推入 Backlog");
+        // ★ docs/123：推进到第 2 页，让第 1 页成为**可回跳的旧页**。
+        // 只有当前页时没有任何可回跳目标（键盘起点为 None、回车不弹框）——
+        // 这是本轮的新语义，本条后面验的是「有选中行 ⇒ 回车弹框」的 Esc 级联。
+        for _ in 0..20 {
+            if scene.backlog.len() > 2 {
+                break;
+            }
+            scene.advance();
+        }
+        assert_eq!(scene.backlog.len(), 4, "前提：两页历史（各 1 行 + 分页空槽）");
         scene.handle(InputEvent::ToggleAuto);
         assert!(scene.auto_mode);
 
@@ -13998,7 +14266,7 @@ mod tests {
 
         let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
         for i in 0..20 {
-            scene.backlog.push(&[format!("行{i}")]);
+            push_rewindable_line(&mut scene, &format!("行{i}"));
         }
         assert!(scene.backlog.open(), "推过内容就必须能打开 Backlog");
         scene.in_backlog = true;
@@ -14101,7 +14369,7 @@ mod tests {
         let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
         // 真实推入路径（`push_page`）：每页末尾都会多一个空槽。
         for i in 0..2 {
-            scene.backlog.push_page(Some("姓名"), &[format!("行{i}"), format!("続き{i}")]);
+            push_rewindable_page(&mut scene, Some("姓名"), &[format!("行{i}"), format!("続き{i}")]);
         }
         scene.handle(InputEvent::BacklogPrev);
         assert!(scene.in_backlog, "前提：PageUp 必须真的打开 Backlog");
@@ -14126,15 +14394,32 @@ mod tests {
             "打开第一帧屏幕上不许有**任何**选中色像素，实际变了色的行 = {entry_hits:?}"
         );
 
-        // ② 第一次按 ↑：点亮**最新一处有字行**（空槽不可选）。
+        // ★ docs/123：初始页 + 两页快照里，最后一页 = 当前页（最新快照）⇒
+        // 它的行不可回跳，键盘必须跳过；起点 = **最新的可回跳有字行**。
+        let skip = scene.backlog_skip_rows();
+        let newest_text = rewind::last_text_row(&blank).expect("前提：历史里至少一句真台词");
+        assert!(
+            skip[newest_text],
+            "当前页的最新一句不可回跳 ⇒ 必须进 skip 表（否则第一次 ↑ 落在点不了的行上）"
+        );
+        let newest = (0..lines.len())
+            .rev()
+            .find(|&r| !skip[r])
+            .expect("前提：至少有一句可回跳的旧页台词");
+        assert_ne!(newest, newest_text, "前提：当前页的行确实被跳过了");
+
+        // ② 第一次按 ↑：点亮**最新一处可回跳的有字行**（空槽与当前页不可选）。
         scene.handle(InputEvent::Up);
         let row0 = scene.rewind.selected_row().expect("第一次按↑必须点亮一行");
         assert!(
             !blank[row0],
             "第一次按↑的落点必须是有字的行，不是分页空槽（实际第 {row0} 行是空槽）"
         );
-        let newest = rewind::last_text_row(&blank).expect("前提：历史里至少一句真台词");
-        assert_eq!(row0, newest, "第一次按↑必须落在**最新一处有字行**");
+        assert!(
+            !skip[row0],
+            "第一次按↑的落点必须可回跳（不能被当前页的句子接走）"
+        );
+        assert_eq!(row0, newest, "第一次按↑必须落在**最新一处可回跳的有字行**");
         let canvas = scene.backlog_text_canvas(&font);
         assert_eq!(
             selected_color_rows(&canvas, scene.backlog.visible_lines().len()),
@@ -14147,6 +14432,7 @@ mod tests {
         let row1 = scene.rewind.selected_row().expect("第二次按↑必须仍有一行选中");
         assert!(row1 < row0, "上键必须让选中行上移（{row0} → {row1}）");
         assert!(!blank[row1], "上键落点必须是有字的行，不是分页空槽");
+        assert!(!skip[row1], "上键落点必须是可回跳的行");
         let canvas = scene.backlog_text_canvas(&font);
         assert_eq!(
             selected_color_rows(&canvas, scene.backlog.visible_lines().len()),
@@ -14194,7 +14480,13 @@ mod tests {
         // 用「あ」（每种代码页都是 2 字节）而不是汉字：`\c(0)` 前缀不计行宽，
         // 40 个 = 80 字节 ⇒ 按 46 字节/行折成 2 行（23 + 17）。
         let long = "あ".repeat(40);
-        scene.backlog.push(&[long, "短句一".to_owned(), "短句二".to_owned()]);
+        // ★ docs/123：带快照的旧页（后面再推一页，让这一页不是当前页）。
+        push_rewindable_page(
+            &mut scene,
+            None,
+            &[long, "短句一".to_owned(), "短句二".to_owned()],
+        );
+        push_rewindable_line(&mut scene, "尾页");
         scene.in_backlog = true;
         let lines = scene.backlog.visible_lines();
         let layout = adv_driver::DialogueLayout::BACKLOG;
@@ -14242,10 +14534,10 @@ mod tests {
     /// 变异：把 `open_backlog` 里的 `arm_at_newest(&blank)` 删掉 ⇒ 本条的
     /// `anchor_row() == Some(newest)` 立刻变红（起点没记）。
     #[test]
-    fn opening_the_backlog_leaves_no_selection_and_arms_the_newest_line() {
+    fn opening_the_backlog_leaves_no_selection_and_arms_the_newest_rewindable_line() {
         let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
         for i in 0..20 {
-            scene.backlog.push(&[format!("行{i}")]);
+            push_rewindable_line(&mut scene, &format!("行{i}"));
         }
         // 打开之前先把它弄脏：证明这句是**打开时**写的，不是构造函数默认值。
         scene.rewind.select(3, 17);
@@ -14257,6 +14549,30 @@ mod tests {
         let blank = rewind::blank_rows(&lines);
         let newest_text_row = rewind::last_text_row(&blank)
             .expect("前提：历史里至少要有一句真台词");
+        // ★ docs/123：最新一句属于**当前页**（最新快照）—— 点不了、不红，
+        // 也不能被键盘光标选中（否则第一下 ↑ 又「没反应」）。
+        assert_eq!(
+            scene.backlog_rewind_verdict(newest_text_row),
+            Err(backlog::RewindGate::CurrentPage),
+            "前提：最新一句有字行就是当前页 ⇒ 不可回跳"
+        );
+        let skip = scene.backlog_skip_rows();
+        assert!(
+            skip[newest_text_row],
+            "不可回跳的当前页行必须被方向键跳过"
+        );
+        let newest_rewindable = (0..lines.len())
+            .rev()
+            .find(|&r| !skip[r])
+            .expect("前提：至少有一句可回跳的旧页台词");
+        assert_ne!(
+            newest_rewindable, newest_text_row,
+            "前提：最新的可回跳行必须早于当前页的最新一句（否则测不到「跳过当前页」）"
+        );
+        assert!(
+            scene.backlog_rewind_verdict(newest_rewindable).is_ok(),
+            "前提：键盘起点必须是可回跳的行"
+        );
         assert_eq!(
             scene.rewind.selected_row(),
             None,
@@ -14264,9 +14580,9 @@ mod tests {
         );
         assert_eq!(
             scene.rewind.anchor_row(),
-            Some(newest_text_row),
-            "键盘起点必须是**最新一句有字的行**，不是最旧的第 0 行；\
-             也不是最后一个可见行（那是每页末尾的分页空槽）"
+            Some(newest_rewindable),
+            "键盘起点必须是**最新的可回跳一句**：既不是最旧的第 0 行，\
+             也不是当前页那句点不了的，也不是分页空槽"
         );
         // 这一条同时钉住「这项历史里确实出现过空槽」—— 否则上面的
         // `newest_text_row` 与 `visible_len - 1` 恰好相等，测试就没区分力。
@@ -14278,8 +14594,12 @@ mod tests {
         scene.handle(InputEvent::Up);
         assert_eq!(
             scene.rewind.selected_row(),
-            Some(newest_text_row),
-            "第一次按↑必须点亮起点行（最新一句有字的行）"
+            Some(newest_rewindable),
+            "第一次按↑必须点亮起点行（最新一句可回跳的行）"
+        );
+        assert!(
+            scene.backlog_highlight_rows().is_some(),
+            "点亮的键盘起点必须真的画出高亮（可回跳 ⇒ 红底 + 选中色）"
         );
     }
 
@@ -15025,9 +15345,7 @@ mod tests {
         let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
         scene.font = Some(font);
         for i in 0..3u32 {
-            scene
-                .backlog
-                .push_page(Some("姓名"), &[format!("行{i}"), format!("続き{i}")]);
+            push_rewindable_page(&mut scene, Some("姓名"), &[format!("行{i}"), format!("続き{i}")]);
         }
         scene.handle(InputEvent::BacklogPrev);
         assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
@@ -15105,7 +15423,7 @@ mod tests {
         let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
         scene.font = Some(font);
         for i in 0..3u32 {
-            scene.backlog.push_page(Some("姓名"), &[format!("行{i}")]);
+            push_rewindable_page(&mut scene, Some("姓名"), &[format!("行{i}")]);
         }
         scene.handle(InputEvent::BacklogPrev);
         assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
@@ -15217,9 +15535,7 @@ mod tests {
             "测试用：没有容器（per_kind 计数照走）".to_owned(),
         ))));
         for i in 0..3u32 {
-            scene
-                .backlog
-                .push_page(Some("姓名"), &[format!("行{i}"), format!("続き{i}")]);
+            push_rewindable_page(&mut scene, Some("姓名"), &[format!("行{i}"), format!("続き{i}")]);
         }
         scene.handle(InputEvent::BacklogPrev);
         assert!(scene.in_backlog, "前提：PageUp 打开 Backlog");
@@ -15255,10 +15571,12 @@ mod tests {
         );
 
         // 进入另一段：再响一次。
+        // ★ docs/123：必须挑**另一段可回跳**的段（最早的初始页没有快照 → 不可悬停，
+        // 挑到它会得到 `hover_page=None` 的假失败）。
         let (page_b, first_b, _) = *segs
             .iter()
-            .find(|s| s.0 != page_a)
-            .expect("前提：窗口里还有别的段");
+            .find(|s| s.0 != page_a && scene.backlog_page_rewindable(s.0))
+            .expect("前提：窗口里还有别的**可回跳**段");
         let (bx, by) = point_on_item(&scene, first_b);
         scene.handle(InputEvent::PointerMove { x: bx, y: by });
         assert_eq!(scene.hover_page, Some(page_b), "前提：指到了另一段");
@@ -15633,8 +15951,9 @@ mod rewind_tests {
         // ★ 与生产 `AdvScene::open_backlog` 同口径：只记键盘起点、**不点亮**。
         // 这个 helper 绕过了四道闸门，不补这一句的话测试里的起点会是 `None`，
         // 与真机行为不一致（第一次按 ↑ 的落点就不对了）。
-        let blank = super::rewind::blank_rows(&scene.backlog.visible_lines());
-        scene.rewind.arm_at_newest(&blank);
+        // ★ docs/123：与生产同口径 —— 键盘起点跳过当前页等不可回跳的行。
+        let skip = scene.backlog_skip_rows();
+        scene.rewind.arm_at_newest(&skip);
         scene.sync_backlog_page();
     }
 
@@ -16021,25 +16340,34 @@ mod rewind_tests {
             next_page(&mut scene);
         }
         open_backlog(&mut scene);
-        // 游标停在最新端；键盘起点 = **最新一句有字的行**（分页空槽不可选，
-        // 见 `rewind::blank_rows`），但**不点亮**。
+        // 游标停在最新端；键盘起点 = **最新一句可回跳的有字行**
+        // （分页空槽 + 当前页＝最新快照的行都跳过），但**不点亮**。
         let lines = scene.backlog.visible_lines();
         let blank = super::rewind::blank_rows(&lines);
-        let newest = super::rewind::last_text_row(&blank).expect("必须有一句真台词");
+        let skip = scene.backlog_skip_rows();
+        let newest_text = super::rewind::last_text_row(&blank).expect("必须有一句真台词");
+        let newest = (0..lines.len())
+            .rev()
+            .find(|&r| !skip[r])
+            .expect("必须有一句可回跳的真台词");
+        assert!(
+            newest < newest_text,
+            "docs/123：当前页的有字行（{newest_text}）不可回跳，必须被跳过"
+        );
         assert_eq!(
             scene.rewind.selected_row(),
             None,
             "刚打开时不许有默认选中行"
         );
-        assert_eq!(scene.rewind.anchor_row(), Some(newest), "起点 = 最新有字行");
+        assert_eq!(scene.rewind.anchor_row(), Some(newest), "起点 = 最新可回跳有字行");
 
-        // 第一次上键：点亮起点（最新有字行）。
-        assert!(scene.rewind.move_selection(-1, &blank));
+        // 第一次上键：点亮起点（最新可回跳有字行）。
+        scene.handle(InputEvent::Up);
         assert_eq!(scene.rewind.selected_row(), Some(newest));
-        // 第二次上键：跳到**上一个有字的行**（跨过分页空槽）
-        let prev_text = super::rewind::step_row(&blank, newest, -1)
-            .expect("一屏之内必须有上一句真台词");
-        assert!(scene.rewind.move_selection(-1, &blank));
+        // 第二次上键：跳到**上一个可回跳有字的行**（跨过分页空槽）
+        let prev_text = super::rewind::step_row(&skip, newest, -1)
+            .expect("一屏之内必须有上一句可回跳的真台词");
+        scene.handle(InputEvent::Up);
         assert_eq!(scene.rewind.selected_row(), Some(prev_text));
         // PageUp 仍翻页（回跳状态机不消费它）
         let before_read = scene.backlog.cursors().1;
@@ -18803,5 +19131,177 @@ mod load_backlog_restore_tests {
             "\\gCut(0) ⇒ 第 ④ 道闸门挡死：即使有历史也开不了 Backlog"
         );
         assert!(!scene.backlog.is_empty(), "环明明非空，是闸门 ④ 挡掉的");
+    }
+
+    /// ★ docs/123（C）：「用通用代码，比如说用读档的」——
+    /// 读档后新页的快照记下 `resume_line`（= 读档落位的续播行），回跳走
+    /// `start_at_line` 直接落位；`docs/120 §7.2` 的「读档后新页 page_ordinal
+    /// 基准不可靠」遗留就此消掉（不用再从场景起点重放数页）。
+    ///
+    /// 用真实大档 ga01：读档 → 推进一页（恢复页 + 新页入环）→
+    /// 恢复页（旧页，page_ordinal=0）可回跳且落到**恢复页**（不是场景第 1 页）；
+    /// 继续读回原来的下一页；再推进一页后「读档后的新页」（page_ordinal=1）
+    /// 也能回跳回它自己并继续到原来的下一页。
+    ///
+    /// 变异：删掉 `rewind_to` 的 `resume_line` 分支（回退成只有重放）⇒
+    /// 回跳恢复页会落到场景第 0 页 / 回跳新页会落到场景第 1 页，本条变红；
+    /// 删掉 `capture_page_snapshot` 里的 `resume_line: self.current_line()` ⇒
+    /// 快照 `has_rewind_base()==false`、闸门 `NoReplayBase`，本条变红。
+    #[test]
+    fn real_save_after_load_new_pages_rewind_by_resume_line_not_page_ordinal() {
+        let Some(root) = real_save_root() else { return };
+        let path = root.join("save").join("ga01.sav");
+        if !path.is_file() {
+            println!("跳过：{} 不存在", path.display());
+            return;
+        }
+        let disk = std::fs::read(&path).expect("读存档失败");
+        let fmt_save::Save::Progress(progress) =
+            fmt_save::Save::decode(&disk).expect("解存档失败")
+        else {
+            return;
+        };
+        let Some((mut scene, restored_lines)) = scene_after_large_save_load(&progress) else {
+            return;
+        };
+        // ① 刚读档：没有快照（恢复出的 100 行历史全部 NoSnapshot）。
+        assert_eq!(scene.backlog.snapshot_count(), 0);
+        assert_eq!(
+            scene.backlog.rewind_gate(0),
+            backlog::RewindGate::NoSnapshot,
+            "读档恢复出来的历史行不可回跳"
+        );
+        assert_eq!(scene.backlog.rewind_gate(99), backlog::RewindGate::NoSnapshot);
+
+        // ② 推进一页：恢复页（延迟入环）+ 新页 入环。
+        let mut guard = 0;
+        while scene.driver.state().lines == restored_lines && guard < 200 {
+            scene.advance();
+            guard += 1;
+        }
+        assert!(guard < 200, "读档后应能推进到下一页");
+        let new1_lines = scene.driver.state().lines.clone();
+        assert_ne!(new1_lines, restored_lines, "新页必须与恢复页不同");
+        let snaps: Vec<adv_driver::PageSnapshot> = scene.backlog.snapshots().cloned().collect();
+        assert_eq!(snaps.len(), 2, "恢复页 + 新页各一条快照：{snaps:?}");
+        let restored_snap = snaps[0].clone();
+        let new1_snap = snaps[1].clone();
+        assert_eq!(restored_snap.row_ordinal, 100);
+        assert_eq!(restored_snap.page_ordinal, 0, "恢复页是本块第 0 页（读档点数起）");
+        assert_eq!(new1_snap.page_ordinal, 1, "读档后的新页是第 1 页");
+        assert!(
+            restored_snap.resume_line.is_some(),
+            "恢复页快照必须带续播行（= 读档落位的行）"
+        );
+        assert!(new1_snap.resume_line.is_some(), "读档后新页快照必须带续播行");
+        assert_eq!(
+            scene.backlog.rewind_gate(100),
+            backlog::RewindGate::Allow,
+            "恢复页已是旧页 ⇒ 可回跳（docs/120 §7.2 的遗留）"
+        );
+        assert_eq!(
+            scene.backlog.rewind_gate(new1_snap.row_ordinal),
+            backlog::RewindGate::CurrentPage,
+            "读档后的新页 = 当前页 ⇒ 不可回跳"
+        );
+        assert_eq!(
+            scene.backlog.rewind_gate(0),
+            backlog::RewindGate::NoSnapshot,
+            "恢复出来的 100 行历史仍然没有快照 ⇒ 不可回跳"
+        );
+
+        // ③ 回跳恢复页（page_ordinal=0）⇒ 画面/状态 = 恢复页，VM 停在读档的续播行。
+        let resume_snapshot_state = restored_snap.state.clone();
+        assert!(
+            scene.apply_rewind(100),
+            "恢复页必须能回跳（旧基准会错跳到场景第 1 页）"
+        );
+        assert!(!scene.in_backlog);
+        assert_eq!(
+            scene.driver.state().lines, restored_lines,
+            "落到恢复页，不是场景起点"
+        );
+        assert_eq!(
+            scene.driver.state(),
+            &resume_snapshot_state,
+            "整份状态 = 恢复页快照"
+        );
+        assert_eq!(scene.backlog.snapshot_count(), 1, "未来快照被截掉");
+
+        // ④ 回跳后继续读：下一页还是刚才的 new1（VM 从续播行继续）。
+        let mut guard = 0;
+        while scene.driver.state().lines == restored_lines && guard < 200 {
+            scene.advance();
+            guard += 1;
+        }
+        assert_eq!(
+            scene.driver.state().lines, new1_lines,
+            "回跳恢复页后继续读 = 原先的下一页"
+        );
+        // 读档后新页 1 的快照：row_ordinal = 101、page_ordinal = 1（从读档点续数）。
+        let new1_again = scene
+            .backlog
+            .snapshots()
+            .last()
+            .cloned()
+            .expect("推进到新页后应有最新快照");
+        assert_eq!(new1_again.page_ordinal, 1, "page_ordinal 从读档点 0 数到 1");
+        assert!(new1_again.resume_line.is_some(), "读档后新页的快照带续播行");
+        let new1_row = new1_again.row_ordinal;
+        assert_eq!(new1_row, 101, "截断后恢复页占 100，新页 1 从 101 起");
+        assert_eq!(
+            scene.backlog.rewind_gate(new1_row),
+            backlog::RewindGate::CurrentPage,
+            "新页 1 此刻是当前页 ⇒ 不可回跳"
+        );
+
+        // ⑤ 再推进一页，让「读档后的新页」（page_ordinal=1）成为旧页。
+        let mut guard = 0;
+        while scene.backlog.snapshot_count() < 3 && guard < 200 {
+            scene.advance();
+            guard += 1;
+        }
+        assert!(guard < 200, "应能推进到读档后的第二页");
+        assert_eq!(scene.backlog.snapshot_count(), 3, "恢复页 + 新页 1 + 新页 2");
+        let new2_lines = scene.driver.state().lines.clone();
+        assert_ne!(new2_lines, new1_lines, "第三屏应与第二屏不同");
+        let snaps: Vec<adv_driver::PageSnapshot> = scene.backlog.snapshots().cloned().collect();
+        assert_eq!(snaps.len(), 3, "恢复页 + 新页 1 + 新页 2：{snaps:?}");
+        let new1_again = snaps
+            .iter()
+            .find(|s| s.row_ordinal == new1_row)
+            .cloned()
+            .expect("读档后的新页 1 的快照");
+        assert_eq!(new1_again.page_ordinal, 1, "page_ordinal 从读档点 0 数到 1");
+        assert!(new1_again.resume_line.is_some());
+        assert_eq!(
+            scene.backlog.rewind_gate(new1_row),
+            backlog::RewindGate::Allow,
+            "读档后的新页成为旧页后必须可回跳（旧基准会把它当场景第 2 页）"
+        );
+        let want_state = new1_again.state.clone();
+        assert!(
+            scene.apply_rewind(new1_row),
+            "读档后的新页（page_ordinal=1）必须能按续播行回跳"
+        );
+        assert_eq!(
+            scene.driver.state(),
+            &want_state,
+            "落到读档后的新页，而不是场景第 2 页"
+        );
+        assert_eq!(
+            scene.driver.state().lines, new1_lines,
+            "回跳后画面 = 读档后的新页"
+        );
+        // ⑥ 回跳后再推进 ⇒ 还是 new2（VM 停在读档后新页的续播行上）。
+        let mut guard = 0;
+        while scene.driver.state().lines == new1_lines && guard < 200 {
+            scene.advance();
+            guard += 1;
+        }
+        assert_eq!(
+            scene.driver.state().lines, new2_lines,
+            "回跳读档后的新页后继续读 = 原先的下一页"
+        );
     }
 }
