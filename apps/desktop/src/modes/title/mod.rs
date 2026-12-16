@@ -944,6 +944,13 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                 state.enter_submode();
                 state.started = Some(Instant::now());
                 state.prepare_gpu(renderer);
+                // 游戏内 SAVELOAD（Load / Save）：一进来就停在静止帧并让槽位文字层
+                // 立刻可见 —— 与标题路径（`windowed_title` 的 `play = false` 定格）
+                // 一致。否则入场段只有背景 + 槽位按钮，窗口框/标题/返回键/槽位文字
+                // 全不可见，且入场门禁吞点击（docs/115）。
+                if matches!(request.kind, router::SceneKind::Load | router::SceneKind::Save) {
+                    state.finish_saveload_entrance();
+                }
                 sync_cursor_scene(cursor, state.scene_name());
                 let adv_sprites = if kind == OverlayKind::Dialog {
                     adv.sprites(renderer)

@@ -1684,6 +1684,29 @@ impl SceneState {
         self.slot_glyphs
     }
 
+    /// 槽位文字层此刻的 `(revealed, fade_secs)`（测试用：`None` = 还没上传过）。
+    ///
+    /// 与 `sprites()` 里 `push_overlays` 的判据同源：只有 `revealed == true`
+    /// 且 `fade_secs > 0` 时才会提交那张 640×480 的文字层。
+    #[cfg(test)]
+    pub(super) fn slot_text_state_for_test(&self) -> Option<(bool, f32)> {
+        self.slot_text.as_ref().map(|l| (l.revealed, l.fade_secs))
+    }
+
+    /// 测试用：按 `refresh_slot_text` 在入场起点（play_anims=true, tick=0）造出的
+    /// **同一形状**挂上槽位文字层（`revealed=false, fade_secs=0.0`）。
+    ///
+    /// 真实路径里这张贴图来自 `renderer.upload`（无 GPU 的测试造不出 Renderer），
+    /// 这里只替换那一步；层状态的两个字段与 `refresh_slot_text` 的 `None` 分支逐字相同。
+    #[cfg(test)]
+    pub(super) fn install_slot_text_layer_for_test(&mut self, texture: rt_gfx::TextureId) {
+        self.slot_text = Some(SlotTextLayer {
+            texture,
+            revealed: false,
+            fade_secs: 0.0,
+        });
+    }
+
     /// 播悬停音效（`se_id = 0` → `ses_0001.wav`）。
     ///
     /// 依据 `docs/97` §2.2：`SetFocus`（`0x62093A70`）在 `flags & 0x1000` 时
@@ -3462,6 +3485,46 @@ impl SceneState {
     /// 预设游戏内叠层退出时的目标去向（例如 `Dialog` 预设 `BackToParent`）。
     pub(super) fn set_overlay_exit_kind(&mut self, kind: Option<OverlayExit>) {
         self.overlay_exit_kind = kind;
+    }
+
+    /// 游戏内 `SAVELOAD` 叠层：一进来就停在静止帧，并让槽位文字层**立刻**可见。
+    ///
+    /// # 为什么叠层要跳过入场
+    ///
+    /// 标题路径（`windowed_title` 默认 `play = false`）用
+    /// [`initial_tick`](super::anim::initial_tick) 把 tick 直接钉在 `rest_tick`：
+    /// `pfscr10.rat`/`pfscr00.rat` 的 `pfwin`（窗口框）、`pfttl1`（标题）、
+    /// `pfbtn01`（返回键）在入场段（tick 0..17）里还不可见，`SlotTextLayer`
+    /// 也要等 `tick >= rest_tick` 才 `revealed`、再花 300ms 把 alpha 从 0 淡到 255。
+    ///
+    /// 游戏内叠层走 `SceneState::new(loaded, None, true)`（`play_anims = true`，tick 从 0 起）。
+    /// 如果照播入场，玩家刚点完「存档」看到的就是：`pfeff00.PRM` 全黑遮罩 → 只剩
+    /// `pfbase` 背景 + 11 个槽位按钮，窗口框/标题/返回键/槽位文字全都没有（tick≈8..17
+    /// 的入场帧），并且入场期间 `click_button` / `confirm` / `request_cancel` 的
+    /// 入场门禁把一切输入吞掉 —— 画面看起来像「只有背景按钮、闪一下」，点了也没反应。
+    ///
+    /// 所以叠层在 `prepare_gpu` 之后调用本函数：把 tick 顶到 `rest_tick`、停掉入场
+    /// 时间轴（`playing = false`），并把已上传的槽位文字层置成「已显现 + 满 alpha」。
+    /// 只影响入场；`play_anims` 仍为 `true`，退场（`SetEffect(2)` 淡出到
+    /// `exit_fade_tick`）与标题路径的定格态一致地保留。
+    ///
+    /// 调用点：[`super::windowed_game`] 的 `PhaseTransition::OpenAdvOverlay`
+    /// （`SceneKind::Load | SceneKind::Save`）。
+    pub(super) fn finish_saveload_entrance(&mut self) {
+        if self.tick < self.rest_tick {
+            self.tick = self.rest_tick;
+            self.playing = false;
+            let ms_per_frame = self.scene.rat.millis_per_frame().unwrap_or(16).max(1);
+            self.elapsed_secs =
+                (self.tick as f32) * (ms_per_frame as f32) / 1000.0;
+            // 循环对象（`state & 0x08`，如 pfbase / 光效）的播放头同样从静止帧起算：
+            // 它们只取决于 loop_tick，随后的 advance_by 会继续推进，不需要额外锚定。
+            self.loop_tick = self.loop_tick.min(self.scene.rat.frame.max(1) - 1);
+        }
+        if let Some(layer) = self.slot_text.as_mut() {
+            layer.revealed = true;
+            layer.fade_secs = 0.3;
+        }
     }
 
     /// 注入来自 `ADV` 的实时进度快照，供游戏内 `SAVELOAD` 写盘。
