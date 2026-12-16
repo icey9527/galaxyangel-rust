@@ -317,3 +317,22 @@ eyecatch_gc: Vec<eyecatch_scene::EyecatchScene>,  // 已播完、等有 Renderer
 | M8 | 去掉冻结时自动 `start_fade_out()` / 转 PlayingOut | `auto_playback_runs_fade_in_then_fade_out_and_finishes` **FAILED**（永不 Finished） |
 
 8/8 全被抓住。恢复后 `Get-FileHash` 与备份一致，最终全量 + 台账两门全绿。
+
+---
+
+## ⚠ 2026-12-17 更正/补齐（见 [docs/126](126-eyecatch过场按钮与等待输入.md)）
+
+本文 §A3 / §B 关于 eyecatch 的以下说法已被机器码复核**推翻**，历史正文保留不动、仅作存档：
+
+* 「`flags & 1` = 入场完成 → 自动 `SetEffect(2)` 播完」：错。`this+0x10` bit0 在整个类里只有
+  `0x40E45C`（按钮 **108**）写；入场到 `fade_in` 后**所有章**都停在静止帧**等按钮**，没有自动淡出。
+  第 1 章只在「按过 108 之后的下一 tick」才 `SetEffect(2)`（`0x40E00A cmp [eax+0xc],1 / jne`）；
+* 「`flags & 4` 之后永久拒收按钮」：错。每 tick 开头 `0x40DFF6 and edx,0xFFFFFFFB` 清掉，只在同一
+  Update 周期内拒收第二条 `0x48AB`（`0x40E43B`）；
+* 「未接 104..108 / 按钮取自 `peyeNN.tbm` 按钮表」：错。104..108 是 `.rat` obj0..4 的 `buttonID`
+  （`pebtn01/00/02/03/04.t32`，172×36，位置 452,276/312/348/384/426），命中经
+  `RatButtonManager`（`CGMan::PtCanClick` 的移植）；请求分别为
+  `{12,3,1,0}/{13,2,1,0}/{14,2,1,0}/{4,3,1,4}/{4,3,1,5}`；
+* Ctrl 只把 `dtms` ×10（`0x40E082..0x40E08C`），不触发出场；
+* 第 2..10 章 108 后的出口在静态代码里没有第二条路径；本次统一「108 → GoNext 框关闭回 eyecatch →
+  下一 tick `SetEffect(2)` → Finished → ADV」是**可玩性取舍**（不是原版结论），见 docs/126 §3。

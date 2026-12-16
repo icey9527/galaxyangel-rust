@@ -1237,9 +1237,15 @@ impl RatLayer {
 
     /// 是否有阻塞脚本推进的 `.rat` 动画正在等待到点（`anim_flag != 0`）。
     ///
-    /// 对应原版 `sub_429F20`/`sub_42A140` 调 `sub_423FF0(this, 18)` 阻塞脚本、
-    /// `sub_42A250` 到点时调 `sub_423FD0(this)` 解除等待的闸门。
-    #[allow(dead_code, reason = "Step 3 Batch 2 R2 接线前预留")]
+    /// 对应原版 `sub_429F20`/`sub_42A140` 调 `sub_423FF0(this, 18)` 阻塞脚本
+    /// （`adv+0x130 = 18`，见 `0x429F54` / `0x42A160`）、`sub_42A250` 到点时调
+    /// `sub_423FD0(this)` 解除等待的闸门（`adv+0x130 = 1` 并开取指闸门，
+    /// `0x423FD8`）。`\RatWait` 清 `0xF264`（`0x42A22D`）但不写状态。
+    ///
+    /// ★ 2026-12-17 起由 [`AdvScene::rat_blocking`] 用在 `adv_state()` 里：
+    /// Backlog 的白名单（原版只认状态 5/6）问的是「脚本是否被 rat 挂起」，
+    /// **不是**「槽里还有没有对象」（[`Self::active_slots`]，那是 `sub_42A360(0x10)`
+    /// 的语义，动画放完仍挂在屏上的槽照样算）。见 `docs/125`。
     pub(super) fn waiting(&self) -> bool {
         self.anim_flag != 0
     }
@@ -1348,6 +1354,14 @@ impl RatLayer {
             self.slots[idx].ceiling = 0;
             // 我们这边「放行」= 让 tick 认为已到点，见 `RatLayer::tick` 的
             // `advanced` 返回值。这里只清 ceiling，语义等价。
+            //
+            // ★ 2026-12-17：`sub_423FD0` 同时把 `adv+0x130` 写回 1、把脚本放行。
+            // 本移植把 `anim_flag` 当作「脚本是否被 rat 挂起」（`waiting()` →
+            // `AdvScene::rat_blocking()`）：若这里不清 0，资源缺失时
+            // `anim_flag` 会永远停在 1（`tick` 对没有 scene 的槽直接 `continue`），
+            // Backlog 就再也打不开。原版此刻状态已由 `sub_423FD0` 回到 1，
+            // 所以这里一并清掉 —— 这是「放行」的同义动作，不是新语义。
+            self.anim_flag = ANIM_FLAG_OFF;
         }
     }
 
@@ -1735,6 +1749,26 @@ pub(crate) fn scene_without_gpu(rat: fmt_rat::Rat, entry: &str) -> RatScene {
         0,
         entry.to_owned(),
     )
+}
+
+/// 测试用：不碰 GPU 地把一个槽装成「`.rat` 在屏」的状态。
+///
+/// 模拟 `\RatShow(槽, animate, …)` 的状态字：场景 = 合成 `.rat` 的空壳
+/// （[`scene_without_gpu`]）、`rat_id = 1`，[`RatLayer::begin_show`] 写
+/// `anim_flag` / `ceiling` / `counter = 0`。用于 `AdvScene::adv_state()` /
+/// `open_backlog()` 的判据测试（`docs/125`）。
+#[cfg(test)]
+impl RatLayer {
+    pub(crate) fn install_slot_for_test(&mut self, slot: u8, animate: bool) {
+        let idx = usize::from(slot);
+        if idx >= SLOT_COUNT {
+            return;
+        }
+        let rat = crate::modes::minimal::synthetic_rat(&["pkbase00.tbm"], 600, 20, 40);
+        self.slots[idx].scene = Some(scene_without_gpu(rat, "test"));
+        self.slots[idx].rat_id = 1;
+        self.begin_show(slot, animate);
+    }
 }
 
 /// 测试用：带真实尺寸表、但不传 GPU 句柄的 [`RatScene`]。

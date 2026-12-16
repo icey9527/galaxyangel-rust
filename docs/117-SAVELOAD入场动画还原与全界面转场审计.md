@@ -225,3 +225,15 @@ test result: ok. 1275 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; f
    - `apps/desktop/src/modes/title/tests.rs`：删 3 条旧 overlay 测试；加 5 条新测试 + `overlay_saveload_state` / `plain_layer_keys` 两个 helper
    - `docs/117-…md`（本文）；`docs/115-…md`（仅顶部横幅）
    - 未 commit / 未 push；未碰 `modes/adv/**`、`adv_driver.rs`、`crates/**`、`title/movie.rs`、`behavior_evidence.rs`。
+
+---
+
+## 注（2026-12-17，见 [docs/126](126-eyecatch过场按钮与等待输入.md)）
+
+* 行 114「eyecatch 过场：整段 PlayingIn → PlayingOut → 结束；`tick` 自动走 fade in → fade out →
+  Finished」是**旧实现**：原版入场到 `fade_in` 后停在静止帧等按钮 104..108，只有按 108 之后
+  （下一 tick）才转 `SetEffect(2)`；旧 `tick` 的自动淡出正是维护者报告「过场只显示背景然后突然
+  跳过」的原因。
+* 行 109「游戏内 GoTitle·GoNext 叠层」：`OpenAdvOverlay` 此前只把 `DialogVariant::GoTitle` 翻成
+  `pending_dialog`，GoNext 会落进 `enter_submode` 的 `ReturnToTitle` 兜底；docs/126 已补 GoNext →
+  `GoNext / DialogAction::GoNext`，并在 `perform_dialog_action` 的 overlay 分支回 `BackToParent`。

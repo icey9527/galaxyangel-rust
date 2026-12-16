@@ -2954,8 +2954,19 @@ impl SceneState {
                 self.back_to_saveload_scene(SaveLoadMode::Save);
             }
             DialogAction::GoNext => {
-                println!("             → 下一章（标题模式里没有章节推进，回标题）");
-                self.leave_via_history_or(DEFAULT_TITLE_SCENE.to_owned());
+                if self.overlay_mode {
+                    // ★ docs/126：游戏内叠层（`\Exit(5)` eyecatch 的 108 → dialog go_next）
+                    //   确认后回 suspended ADV —— 由 eyecatch 的 `next_requested`（原版
+                    //   `flags |= 1`）在下一 tick 转 `SetEffect(2)` → Finished → 消费
+                    //   deferred 继续 ADV。之前这条在 overlay 下走 `leave_via_history_or`
+                    //   设置 `pending` 而从不产生 `OverlayExit`（宿主永远等不到返回）。
+                    println!("             → 确认继续（叠层模式：淡出后回 ADV）");
+                    self.overlay_exit_kind = Some(OverlayExit::BackToParent);
+                    self.request_exit_with_fade();
+                } else {
+                    println!("             → 下一章（标题模式里没有章节推进，回标题）");
+                    self.leave_via_history_or(DEFAULT_TITLE_SCENE.to_owned());
+                }
             }
             DialogAction::RewindTo { .. } => {
                 // ★ enhancement（原版没有）：Backlog「回跳」只属于 ADV 场景。

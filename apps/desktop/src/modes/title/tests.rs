@@ -2909,6 +2909,82 @@ fn overlay_go_title_confirm_and_cancel_emit_expected_overlay_exit() {
 }
 
 #[test]
+fn overlay_go_next_confirm_and_cancel_both_return_to_suspended_adv() {
+    // ★ docs/126：`\Exit(5)` eyecatch 的按钮 108 → `{4,3,1,5}` dialog go_next。
+    //   overlay 模式下**确认与取消都回 suspended ADV**（BackToParent），不是回标题：
+    //   确认 → 回 ADV → eyecatch 的 next_requested（原版 flags|=1）在下一 tick 转
+    //   SetEffect(2) → Finished → 消费 deferred 继续 ADV；取消 → 直接回 eyecatch 静止帧
+    //   （原版 flags 已在按下 108 时置位，所以 eyecatch 之后照样会淡出，见 docs/126 §2）。
+    use super::dialog::{DialogAction, DialogKind};
+    use super::state::{OverlayExit, SceneState};
+
+    // 取消（Esc / 111）→ BackToParent
+    let mut cancel_state = SceneState::new(
+        synthetic_loaded_scene("pdscr04.rat", &[110, 111]),
+        None,
+        false,
+    )
+    .with_silent_audio();
+    cancel_state.set_overlay_mode(true);
+    cancel_state.set_pending_dialog(DialogKind::GoNext, DialogAction::GoNext, "");
+    cancel_state.enter_submode();
+    cancel_state.request_cancel();
+    assert_eq!(
+        cancel_state.take_overlay_exit(),
+        Some(OverlayExit::BackToParent),
+        "GoNext 取消 → 回 suspended ADV（BackToParent）"
+    );
+    assert_eq!(cancel_state.take_overlay_exit(), None, "只取一次");
+
+    // 确认（110）→ BackToParent（**不是** ToTitle，也不是去 load 标题场景）
+    let mut confirm_state = SceneState::new(
+        synthetic_loaded_scene("pdscr04.rat", &[110, 111]),
+        None,
+        false,
+    )
+    .with_silent_audio();
+    confirm_state.set_overlay_mode(true);
+    confirm_state.set_pending_dialog(DialogKind::GoNext, DialogAction::GoNext, "");
+    confirm_state.enter_submode();
+    confirm_state.select_button_for_test(110);
+    confirm_state.confirm();
+    assert_eq!(
+        confirm_state.take_overlay_exit(),
+        Some(OverlayExit::BackToParent),
+        "GoNext 确认 → 回 suspended ADV（eyecatch 随后自己淡出）"
+    );
+    assert_eq!(confirm_state.take_overlay_exit(), None, "只取一次");
+}
+
+/// 结构护栏（docs/126）：`OpenAdvOverlay` 必须把 `DialogVariant::GoNext` 翻成
+/// `pending_dialog = GoNext / DialogAction::GoNext`（之前只认 GoTitle，GoNext 会落进
+/// `enter_submode` 的兜底 ReturnToTitle → 确认反成回标题）。
+///
+/// 变异验证：删掉 `Some(router::DialogVariant::GoNext) => { ... }` 分支 → 这条红。
+#[test]
+fn open_adv_overlay_wires_go_next_to_a_pending_go_next_dialog() {
+    let src = include_str!("mod.rs");
+    let start = src
+        .find("router::SceneKind::Dialog => {")
+        .expect("OpenAdvOverlay 必须处理 SceneKind::Dialog");
+    let body = &src[start..];
+    let body = &body[..body.find("_ => {}\n                }").expect("Dialog 分支结束")];
+    assert!(
+        body.contains("Some(router::DialogVariant::GoTitle) =>"),
+        "GoTitle 分支仍在"
+    );
+    let g = body
+        .find("Some(router::DialogVariant::GoNext) =>")
+        .expect("docs/126：OpenAdvOverlay 必须显式接 DialogVariant::GoNext");
+    let branch = &body[g..];
+    assert!(
+        branch.contains("dialog::DialogKind::GoNext")
+            && branch.contains("dialog::DialogAction::GoNext"),
+        "GoNext 必须挂成 pending_dialog(GoNext, GoNext) —— 不许落到 enter_submode 的 ReturnToTitle 兜底"
+    );
+}
+
+#[test]
 fn overlay_save_snapshot_writes_real_flags_to_slot() {
     use super::dialog::{DialogAction, DialogKind, DialogResolution};
     use super::state::SceneState;

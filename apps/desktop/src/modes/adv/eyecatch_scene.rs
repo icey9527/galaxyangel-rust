@@ -1,48 +1,90 @@
 //! `\Exit(5)` 的全屏 eyecatch（场景类型 6）——**独立场景**语义。
 //!
+//! > **2026-12-17：`docs/126-eyecatch过场按钮与等待输入.md` 补齐了本文的按钮 / 等待输入 /
+//! > 退场语义。下面「原版是什么」一节已按机器码逐条复核并更正（旧版把 `flags & 1` 说成
+//! > 「入场完成」并据此加了自动淡出，是错的：`flags & 1` 只由按钮 108 置位）。**
+//!
 //! # 原版是什么（逐条机器码，2026-12 复核）
 //!
 //! | 项 | 地址 | 内容 |
 //! |---|---|---|
 //! | ctor | `0x40DF40` | vtable `0x4D3C34`，`+0x10/+0x14/+0x18/+0x1C = 0`，`+0x18 = -1` |
-//! | `[1]` Init | `0x40E0B0` | 读请求 `+0x0C`（章节号，0 兜底成 1，`0x40E2DC`）→ 路由 `EYECATCH` → `OpenGObj(buf, 1)`（`SetEffect(1)`） |
-//! | `[3]` Update | `0x40DFF0` | `flags & 1` 且 `req->+0x0C == 1` ⇒ `SetEffect(2)`；`flags & 2` ⇒ `Show`；`dt*1000`，Ctrl 按住 ×10（`0x40E07A` 的 `GetAsyncKeyState(17)` / `test eax, 0x8001` / `lea edi,[edi+edi*4]; shl edi,1`）；`UpdateObjects` |
+//! | `[1]` Init | `0x40E0B0` | 读请求 `+0x0C`（章节号，0 兜底成 1，`0x40E2DC`）→ 路由 `EYECATCH` → `OpenGObj(buf, 1)`（`SetEffect(1)`，并 `LoadButtons` 从 `.rat` 的 `buttonID` 建 104..108 五个按钮） |
+//! | `[3]` Update | `0x40DFF0` | 开头 `flags &= ~4`（`0x40DFF6`）；`flags & 1` → 清 bit0，且 `req->+0x0C == 1`（第 1 章）才 `SetEffect(2)`（`0x40E007..0x40E01F`）；`flags & 2` → 清 bit1 并 `Show(obj, 1)`（`0x40E025..0x40E062`）；`dt*1000`，Ctrl 按住 ×10（`0x40E07A` 的 `GetAsyncKeyState(17)` / `test eax, 0x8001` / `lea edi,[edi+edi*4]; shl edi,1`）；`UpdateObjects` |
 //! | `[13]` OnKeyDown | `0x412700` | `ret 8` —— **空桩，键盘不推进** |
 //! | `[16]` OnLButtonDown | `0x4126F0` | `ret 0xc` —— **空桩**；按钮由 CGMan 按钮管理器命中后发 `0x48AB` |
-//! | `[26]` OnMsg | `0x40E420` | `0x48AB`（按钮）：104=Load / 105=Save / 106=Config / 107=dialog go_title / 108=dialog go_next，全部置 `flags |= 4`；`0x4845` + `IsShow==0`：若最后按钮是 108 (`0x6C`) 则 `sub_40B210(1,1,0)` = 回 ADV |
+//! | `[26]` OnMsg | `0x40E420` | `0x48AB`（按钮）：`if (flags & 4) return`（`0x40E43B`）；`this+0x18 = wparam`；switch（`jpt_40E455` @ `0x40E504`）：104→`sub_40B210(12,3,0)`；105→`(13,2,0)`；106→`flags|=2` + `Show(obj,0)` + `(14,2,0)`；107→`(4,3,4)`；108→`flags|=1` + `(4,3,5)`；**默认分支同样 `flags|=4`**（`0x40E4D1`）。`0x4845` 且 `wparam == this+0x14` 且 `!IsShow` → `sub_40E400`：`if (this+0x18 == 108) sub_40B210(1,1,0)` = 回 ADV |
+//! | `0x40E400` | 0x40E400 | `cmp [ecx+0x18], 0x6C / jne ret` → `sub_40B210(1,1,0)` |
 //!
-//! ## 结论：原版**不自动播完**，它在等按钮
+//! ## 结论：原版**入场后不自动播完**，它在静止帧等按钮
 //!
 //! `OpenGObj(buf, 1)` = `SetEffect(1)`：effect 播放头 `0 → fade_in` 钳住并冻结
 //! （`CGRatObj::Update` = `sub_62094A10`，`0x62094BA6` 段）。到 `fade_in` 后
 //! `PostMessage(0x4845)` → `0x40E420` 的 `0x4845` 分支；`IsShow` 为真（对象还在屏上）
-//! ⇒ **不会**调 `sub_40E400`。`Update` 里只有 `req->+0x0C == 1`（第 1 章）会在
-//! `flags & 1` 时自动 `SetEffect(2)`（`0x40E007..0x40E01F`）；其余章节停在
-//! 静止帧，等鼠标点 104..108 任一按钮。键盘（`[13] = 0x412700`）与原始左键
-//! （`[16] = 0x4126F0`）都是空桩。docs/81 §2 也把它定性为「过场/眼捕画面」。
+//! ⇒ **不会**调 `sub_40E400`，也**不会**动 `flags`。
 //!
-//! # 我方做了什么、**哪些是保守取舍**
+//! **没有任何「入场完成 → SetEffect(2)」的路径**：`this+0x10` 的 bit0 在整个类里
+//! 只有 `0x40E45C`（按钮 **108**）一处写入（`or al,1`）。所以 Update 的
+//! `flags & 1` 分支语义是「按过 108 之后，下一 tick 才转淡出」；而且
+//! `req->+0x0C == 1` 的 `jne` 跳过了 `SetEffect(2)` 对其它章不执行。
+//! 在 `0x4845` 另一处（淡出播完、对象已被 `Show(0)`）才会走 `0x40E400`：
+//! 只有「最后按的是 108」才写 `{1,1,0}`（type 1 = ADV）回 ADV。
+//! **Ctrl 只把 `dtms` 乘 10**（`0x40E082..0x40E08C`），与 `SetEffect(2)` 无关。
+//! 键盘（`[13] = 0x412700`）与原始左键（`[16] = 0x4126F0`）都是空桩。
+//!
+//! `this+0x10` 位域：bit0 = 按过 108（`0x40E45C`）；bit1 = 106 让 rat `Show(0)`，
+//! 等下一 tick 的 `Show(obj,1)`（`0x40E465..0x40E473` / `0x40E025..0x40E062`）；
+//! bit2 = 本 tick 已接受过一条 `0x48AB`（`0x40E43B` 拒收同 tick 的第二条，
+//! **每 tick 开头 `0x40DFF6 and edx,0xFFFFFFFB` 清掉**）。旧文档「按下后永久拒收」是误读。
+//!
+//! ## 按钮从哪来（**不是** `peyeNN.tbm` / 独立按钮表）
+//!
+//! `pescr01..10.rat` 各 8 个对象：obj0..4 = `pebtn01/00/02/03/04.t32`（172×36，
+//! `state = 0x3002`，**`buttonID = 104..108`**），obj5 `peline.t32`，obj6 `peyeNN.tbm`
+//! （640×480 背景），obj7 `peeff00.prm`（全屏黑场）。原版 `CGRatObj::LoadButtons`
+//! （`0x62094460`）→ `CGRatBtnMgr::AddButton`（`0x62092710`）从 `.rat` 对象的 buttonID
+//! 建立按钮表（docs/92 §2 Q3/Q4）；**按钮的贴图就是 rat 自己的那 5 个四边形**，
+//! 由 `RatScene::sprites()` / `plan_frame_dual_with_prm` 按关键帧画（`fade_in` 时
+//! 5 个按钮 alpha 全 FF）。命中由 `RatScene::click_button_at`
+//! （`RatButtonManager::from_rat` + `click_at` = `CGMan::PtCanClick` 的移植）给出。
+//! 另：入场淡入期间引擎用全局 `g_mouse_flags` bit3 屏蔽所有按钮输入
+//! （`CGRatObj::Play` 置位、`CGRatObj::Update` 到稳态清零，docs/92 §2 Q3.1）——
+//! 所以本移植只在 `RatScene::is_frozen()`（= fade_in 完成）之后才把点击送进按钮表。
+//!
+//! # 我方做了什么
 //!
 //! * **全屏独立场景**：`\Exit(5)` 的请求是 `{type=6, sub=1, stage=1, payload}`；
 //!   `sub=1` 在 `0x405C70` 里走「清空并重建节点链表」（旧场景被清理/销毁），
 //!   不是 `\Chapter` 的 `sub=2` 压栈。所以这里**不垫 ADV 底图**：`AdvScene::tick`
 //!   只推进过场，`AdvScene::sprites` 只返回过场所画的四边形 + 指针。
-//! * **自动播完（保守选择，非机器码结论）**：原版停在 `fade_in` 等按钮 104..108；
-//!   本移植的 ADV 层还没有过场按钮 → 场景跳转的接线（按钮 104..108 的输出是
-//!   Load/Save/Config/Dialog，见 `modes::eyecatch::EyecatchOutcome`），若不自动
-//!   推进就是**永久冻住脚本**（`docs/01` 事故 7 的同一形状）。所以这里入场后
-//!   自动 `SetEffect(2)`（= `start_fade_out`）并走到 `.rat` 的 `end_tick()`。
-//!   这是为避免死锁的取舍，不是「原版自动播完」。
+//! * **停在静止帧等按钮**：`PlayingIn` 到达 `fade_in` 冻结后**不再自动** `SetEffect(2)`。
+//!   所有章都如此（第 1 章同样不自动）。`EyecatchScene::busy()` 在静止等待时为 `false`
+//!   （宿主 `anim.set(false)`，不空转；有入场/淡出/待处理退场/待重显时为 `true`）。
+//! * **点击 → 请求**：`AdvScene::handle` 的 eyecatch 分支把 `InputEvent::Click{x,y}`
+//!   交给 [`EyecatchScene::click`] → `RatScene::click_button_at` 得 buttonID →
+//!   [`EyecatchOutcome::from_button`] → [`EyecatchOutcome::request`] 存进
+//!   `pending_request`；宿主 `AdvSession::take_scene_request()` 取走并走
+//!   `OpenAdvOverlay`（与 ADV 暂停菜单的 Load/Save/Config 同一出口）。
+//!   106 同时置「下 tick 前隐藏 rat」（原版 `flags|=2` + `Show(0)`）；
+//!   108 同时置 `next_requested`（原版 `flags|=1`）；**任何**命中（含 104..108 之外
+//!   的 buttonID，原版默认分支）都置 `acted`（`flags|=4`），在 `tick` 开头清掉。
+//! * **108 → 退场**：`next_requested` 在 `tick` 里被消费 → `RatScene::start_fade_out()`
+//!   （= `SetEffect(2)`）→ 播到 `Show(0)`（`RatScene::is_hidden()`）→ `Phase::Finished`
+//!   → `AdvScene::tick` 的 eyecatch 分支 `retire_eyecatch()` + `advance()` 消费
+//!   `deferred`（下一章 / 同块后文）。**第 1 章与机器码一致**（`req+0x0C == 1` →
+//!   `SetEffect(2)`，`0x40E00A..0x40E01F`）；**第 2..10 章**：静态代码里只见这一处
+//!   `SetEffect(2)`、未见其它出口，本移植为可玩性统一走同一退场（取舍，见 docs/126）。
+//!   宿主侧：`DialogVariant::GoNext` 确认/取消都回到 suspended ADV（`BackToParent`），
+//!   随后本场景在下一 tick 消费 `next_requested` 开始淡出。
 //! * **时长全部来自 `.rat`**：入场 = `fade_in` tick，淡出 = `(end_tick - fade_in)` tick，
 //!   整段 = `end_tick` tick，乘 `1000 / fps`（`fmt_rat::Rat::millis_per_frame`）。
-//!   `end_tick` = `fade_out`（为 0 时 `frame - 1`）—— `fmt-rat` 的文档明确说
-//!   「标题/过场这类『播到底』的场景」用它。**没有任何毫秒常量**。
-//! * **Ctrl 加速 ×10**：照 `0x40E082` 的 `GetAsyncKeyState(17) & 0x8001` 分支。
-//! * **输入**：过场在屏时 `AdvScene::handle` 把所有输入吞掉（只继续记账 Ctrl，
-//!   让 ×10 生效）；原版键盘/裸左键是空桩，所以吞掉键盘不违背机器码。
-//!   **未做**：鼠标点中 104..108 写出 `{12,3,1,0}` / `{13,2,1,0}` / `{14,2,1,0}` /
-//!   `{4,3,1,4}` / `{4,3,1,5}` 后的场景切换（`modes::eyecatch::EyecatchOutcome`
-//!   已有这些四元组，ADR 层还没有把它们接进 `AdvSession::take_scene_request`）。
+//!   没有任何毫秒常量。
+//! * **Ctrl 加速 ×10**：照 `0x40E082` 的 `GetAsyncKeyState(17) & 0x8001` 分支；只加速，
+//!   不触发出场（机器码 `0x40E082..0x40E08C` 只改 `edi`）。
+//! * **键盘与裸点击**：原版 `[13]`/`[16]` 是空桩 ⇒ 非 `Click` 的输入全部吞掉（不穿透），
+//!   点不中按钮的 `Click` 也什么都不做。`PointerMove` 不跟踪悬停（eyecatch 的 rat 只有
+//!   `pebtn00..04.t32` 常态贴图，没有 `%sf` 悬停变体；原版 `CGRatObj` 建 `%sf%s` 时
+//!   `OpenGObj` 返回 NULL 即回退常态，见 docs/92 §2 Q3.4 / docs/97 §1.3）。
 //! * **章节号**：`AdvDriver::var("w098")`。数据侧全库 54 处 `\Exit(5)` 里 44 处在
 //!   同一脚本的 `\Exit(5)` 之前显式写 `w098 = 1..10`；另 10 处不写，依赖同一 VM
 //!   里上一份脚本留下的值。0 按原版 Init `0x40E2DC` 的 `req->+0x0C == 0 → 1`
@@ -50,20 +92,26 @@
 //! * **资源名**：一律经路由 `modes::minimal::resolve_entry(SceneRequest::plain(SceneKind::Eyecatch), Some(chapter))`
 //!   （`ga_base.tbl [TEX32] EYECATCH` → `EyeCatch.tbl [EYECATCH] EYECATCH` 的模板）。
 //!   生产代码里没有任何 `.rat` 文件名。
+//! * **未做/局限**：鼠标悬停 `%sf`（无变体贴图，原版也回退常态）；`flags & 2` 分支里的
+//!   `req->+0x0C & 8` 重进本章（没有写入者，原版看起来是死分支）；淡出开始后的按钮
+//!   （本移植 `PlayingOut/Finished` 不再接受点击）；`this+8` 请求的 `+8` 三态握手字段
+//!   未复刻（宿主用 `Option` 表达）。
 
 use rt_gfx::{Renderer, SpriteDraw, TextureId};
 
 use super::rat_layer::{self, RatScene};
 use crate::assets_source::Assets;
+use crate::modes::eyecatch::EyecatchOutcome;
+use crate::modes::router::SceneRequest;
 
 /// 过场的生命周期相位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
-    /// `SetEffect(1)`：`0 → fade_in`，到线冻结（原版此刻 `flags |= 1`、可接受按钮）。
+    /// `SetEffect(1)`：`0 → fade_in`，到线冻结；冻结后停在静止帧**等按钮**（所有章）。
     PlayingIn,
-    /// `SetEffect(2)`：`fade_in → fade_out`（我方自动转段；原版仅第 1 章自动、其余等按钮）。
+    /// `SetEffect(2)`：`fade_in → fade_out`（按过 108 之后才转段；原版仅第 1 章自走，见模块文档）。
     PlayingOut,
-    /// 走到 `end_tick()` 被 `Show(0)` 隐藏（原版此时第二个 `0x4845` → `req+8=5` 出栈）。
+    /// 走到 `end_tick()` 被 `Show(0)` 隐藏（原版此时第二个 `0x4845` → `req+8=5` 出栈 / 0x40E400）。
     Finished,
 }
 
@@ -102,6 +150,22 @@ pub(crate) struct EyecatchScene {
     ctrl_held: bool,
     /// 还没装上 `scene` 的帧数（见 [`MAX_FRAMES_WITHOUT_SCENE`]）。
     frames_without_scene: u32,
+    /// 原版 `this+0x10` bit0（`flags & 1`）：按钮 **108** 按过（`0x40E45C or al,1`）。
+    ///
+    /// 消费点：`tick` 开头（`0x40DFFE..0x40E01F`）→ 清 bit0 → `SetEffect(2)`。
+    next_requested: bool,
+    /// 原版 `this+0x10` bit1（`flags & 2`）：106 让 rat `Show(0)`（`0x40E468..0x40E473`），
+    /// 下一次 `tick` 的 `0x40E025..0x40E062` 分支把它清掉并重新 `Show(obj,1)`。
+    suppressed: bool,
+    /// 原版 `this+0x10` bit2（`flags & 4`）：本 tick 已接受过一条 `0x48AB`。
+    ///
+    /// `0x40E43B test al,4` 拒收同 tick 的第二条按钮消息；**每个 `tick` 开头
+    /// `0x40DFF6 and edx,0xFFFFFFFB` 把它清掉**（只在同一 Update 周期内有效）。
+    acted: bool,
+    /// 原版 `this+0x18`：最后按下的按钮号（ctor 写 `-1`，`0x40E44A` 写 `wparam`）。
+    last_button: i32,
+    /// 待宿主取走的场景请求（原版 `sub_40B210` 写到 `app+0x31C` 的四元组）。
+    pending_request: Option<SceneRequest>,
 }
 
 impl EyecatchScene {
@@ -117,6 +181,11 @@ impl EyecatchScene {
             phase: Phase::PlayingIn,
             ctrl_held: false,
             frames_without_scene: 0,
+            next_requested: false,
+            suppressed: false,
+            acted: false,
+            last_button: -1,
+            pending_request: None,
         }
     }
 
@@ -130,7 +199,7 @@ impl EyecatchScene {
         &self.entry
     }
 
-    /// 是否已经播完（可以回 ADV）。
+    /// 是否已经播完淡出（可以回 ADV）。
     pub(crate) fn is_finished(&self) -> bool {
         self.phase == Phase::Finished
     }
@@ -139,6 +208,54 @@ impl EyecatchScene {
     #[cfg(test)]
     pub(crate) fn phase(&self) -> Phase {
         self.phase
+    }
+
+    /// 原版 `this+0x18`：最后按下的按钮号（ctor 为 `-1`）。
+    #[cfg(test)]
+    pub(crate) fn last_button(&self) -> i32 {
+        self.last_button
+    }
+
+    /// 原版 `flags & 4` 的当前值（只在同一 tick 内为真，测试用）。
+    #[cfg(test)]
+    pub(crate) fn acted(&self) -> bool {
+        self.acted
+    }
+
+    /// 原版 `flags & 1` 是否还挂着（= 按过 108、下一 tick 要转淡出）。
+    #[cfg(test)]
+    pub(crate) fn next_requested(&self) -> bool {
+        self.next_requested
+    }
+
+    /// `RatScene` 是否已经停在 `fade_in` 静止帧（= `flags |= 1` 的等价「入场完成」状态）。
+    pub(crate) fn is_at_rest(&self) -> bool {
+        self.scene.as_ref().is_some_and(RatScene::is_frozen)
+    }
+
+    /// 是否还需要逐帧推进（宿主 `anim.set(adv.busy())` 的输入之一）。
+    ///
+    /// * 入场还没到 `fade_in` → `true`；
+    /// * 停在静止帧等按钮 → **`false`**（不空转 GPU；靠窗口输入唤醒）；
+    /// * 按过 108、`next_requested` 还挂着 → `true`（下一 tick 要转淡出）；
+    /// * 淡出中 → `true`；隐藏/结束 → `false`；
+    /// * 106 让 rat 暂时隐藏、下一 tick 要 `Show(1)` → `true`；
+    /// * 贴图还没装上（`scene == None`，异常兜底计时）→ `true`。
+    pub(crate) fn busy(&self) -> bool {
+        if self.phase == Phase::Finished {
+            return false;
+        }
+        let Some(scene) = self.scene.as_ref() else {
+            return true;
+        };
+        if self.acted || self.next_requested || self.suppressed {
+            return true;
+        }
+        match self.phase {
+            Phase::PlayingIn => !scene.is_frozen(),
+            Phase::PlayingOut => !scene.is_hidden(),
+            Phase::Finished => false,
+        }
     }
 
     /// 记下 Ctrl 是否按住（原版每帧 `GetAsyncKeyState(17)` 的等价物）。
@@ -164,7 +281,7 @@ impl EyecatchScene {
             .saturating_mul(self.per_frame_ms())
     }
 
-    /// 整段自动播放的时长：`end_tick` tick × 每帧毫秒。
+    /// 整段（入场 + 淡出）的时长：`end_tick` tick × 每帧毫秒。
     ///
     /// `end_tick` = `fade_out`（为 0 时 `frame - 1`，见 `fmt_rat::Rat::end_tick`）。
     /// 两个量都来自 `.rat` 文件头（`fps` / `frame` / `fade_out`），**不含毫秒常量**。
@@ -177,6 +294,26 @@ impl EyecatchScene {
         if self.phase == Phase::Finished {
             return;
         }
+        // ---- `0x40DFF6 and edx, 0xFFFFFFFB`：每个 tick 开头清 `flags & 4` ----
+        // 按钮消息的「已接受」标记只在同一个 Update 周期内有效；下一帧重新接受。
+        self.acted = false;
+        // ---- `0x40DFFE..0x40E004`：`if (flags & 1) { flags &= ~1; ... }` ----
+        if self.next_requested {
+            self.next_requested = false;
+            // `0x40E007..0x40E01F`：`if (*(req+0x0C) == 1) SetEffect(cman, obj, 2,0,0,0)`。
+            // 第 1 章与机器码逐条一致；第 2..10 章原版这里 `jne` 跳过（静态代码里没有
+            // 别的出口）——本移植为可玩性也在此转淡出，见模块文档与 docs/126。
+            if self.phase == Phase::PlayingIn {
+                if let Some(scene) = self.scene.as_mut() {
+                    scene.start_fade_out();
+                    self.phase = Phase::PlayingOut;
+                }
+            }
+        }
+        // ---- `0x40E025..0x40E062`：`if (flags & 2) { flags &= ~2; ... Show(obj,1); }` ----
+        if self.suppressed {
+            self.suppressed = false;
+        }
         // fps == 0 的畸形数据：原版会除零；这里**不许**变成永不结束的过场
         // （否则 ADV 被永久冻结 —— 比缺动画更糟）。
         if self.per_frame_ms() == 0 {
@@ -188,6 +325,7 @@ impl EyecatchScene {
             return;
         }
         // `0x40E07A..0x40E08C`：Ctrl 按住 ⇒ dt × 10（`lea edi,[edi+edi*4]; shl edi,1`）。
+        // 只改 dt（`edi`），不触发 SetEffect(2) —— 机器码里这一支没有调用。
         let dt = if self.ctrl_held {
             delta_ms.saturating_mul(10)
         } else {
@@ -197,12 +335,8 @@ impl EyecatchScene {
             Phase::PlayingIn => match self.scene.as_mut() {
                 Some(scene) => {
                     scene.advance(dt);
-                    // `0x4845` + `IsShow` 为真 ⇒ `flags |= 1`；下一步原版只在第 1 章
-                    // 自动 `SetEffect(2)`，我方对所有章节自动转段（保守取舍，见模块文档）。
-                    if scene.is_frozen() {
-                        scene.start_fade_out();
-                        self.phase = Phase::PlayingOut;
-                    }
+                    // 到 fade_in 冻结（`0x62094BD4` / `loc_62094D00`）后**停在这里等按钮**：
+                    // 原版 `flags & 1` 不是入场完成标志（只由 108 置位），这里不自动转段。
                 }
                 None => {
                     self.frames_without_scene = self.frames_without_scene.saturating_add(1);
@@ -229,6 +363,85 @@ impl EyecatchScene {
         }
     }
 
+    /// 这一帧的 rat 是否正被 106 的 `Show(0)` 隐藏（原版 `flags & 2` 直到下一 tick）。
+    #[cfg(test)]
+    pub(crate) fn hidden_by_config(&self) -> bool {
+        self.suppressed
+    }
+
+    /// 一个 `InputEvent::Click{x,y}`（`AdvScene::handle` 的 eyecatch 分支调）。
+    ///
+    /// 对应原版：`CGMan::OnLButtonUp` 命中按钮 → `PostMessage(0x48AB, buttonID)`
+    /// → `0x40E420`。命中测试完全复用 [`RatScene::click_button_at`]（真实 `.rat`
+    /// 的 `buttonID` + 当前帧 plan 的可见四边形，`CGMan::PtCanClick` 的移植）。
+    ///
+    /// 返回 `Some(outcome)` = 这次点击被按钮接收并产生请求（`pending_request` 同时置位），
+    /// `None` = 没命中 / 还在入场 / 本 tick 已拒收过一条 / rat 被 106 隐藏。
+    ///
+    /// 门禁：
+    /// * 只有 `PlayingIn` 且 `RatScene::is_frozen()`（入场淡入完成）才接 —— 原版
+    ///   `CGRatObj::Play`/`Update` 的 `g_mouse_flags` bit3 在淡入期间屏蔽全部按钮；
+    /// * `acted`（`flags & 4`）：同一 Update 周期内的第二条按钮消息在 `0x40E43B` 被拒；
+    /// * `suppressed`（`flags & 2`）：106 已 `Show(obj,0)`，对象不可见 ⇒ `PtCanClick` 不命中。
+    pub(crate) fn click(&mut self, x: f32, y: f32) -> Option<EyecatchOutcome> {
+        if self.phase != Phase::PlayingIn || self.acted || self.suppressed {
+            return None;
+        }
+        let scene = self.scene.as_mut()?;
+        if !scene.is_frozen() {
+            // fade_in 还没走完：引擎级按钮输入屏蔽（bit3）。
+            return None;
+        }
+        let button = scene.click_button_at(x, y)?;
+        self.on_button(button)
+    }
+
+    /// 一条 `0x48AB`（按钮消息）—— `0x40E420` 的 `0x48AB` 分支（命中后调用）。
+    ///
+    /// ```text
+    /// if (flags & 4) return;              ; 0x40E43B 同 tick 只收一条
+    /// this+0x18 = wparam;
+    /// switch (wparam) {
+    ///   104: sub_40B210(12,3,0); break;
+    ///   105: sub_40B210(13,2,0); break;
+    ///   106: flags |= 2; Show(obj,0); sub_40B210(14,2,0); break;
+    ///   107: sub_40B210(4,3,4); break;
+    ///   108: flags |= 1; sub_40B210(4,3,5); break;
+    ///   default: ;
+    /// }
+    /// flags |= 4;                         ; 0x40E4D1（默认分支也走这里）
+    /// ```
+    fn on_button(&mut self, button: i32) -> Option<EyecatchOutcome> {
+        // 只在 `click` 通过全部门禁（相位 / fade_in / acted / suppressed）后才会进来；
+        // `0x40E43B` 的「同 tick 只收一条」由 `click` 的 `acted` 判断承担。
+        self.last_button = button; // 0x40E44A：无条件记下 wparam（含未知按钮）
+        let outcome = EyecatchOutcome::from_button(button);
+        if let Some(o) = outcome {
+            match o {
+                EyecatchOutcome::Config => {
+                    // 0x40E465..0x40E473：or al,2 → flags；Show(cman, obj, 0)
+                    self.suppressed = true;
+                }
+                EyecatchOutcome::DialogGoNext => {
+                    // 0x40E45C：or al,1（下一 tick 的 Update 才消费 → SetEffect(2)）
+                    self.next_requested = true;
+                }
+                EyecatchOutcome::Load
+                | EyecatchOutcome::Save
+                | EyecatchOutcome::DialogGoTitle => {}
+            }
+            self.pending_request = Some(o.request());
+        }
+        self.acted = true; // 0x40E4D1 or al,4（默认分支也置位）
+        outcome
+    }
+
+    /// 取走待处理的场景请求（一次性；对应原版 `sub_40B210` 写 `app+0x31C` 后由
+    /// `0x404B20` 的 `0x404CAA` 取走并清零）。
+    pub(crate) fn take_request(&mut self) -> Option<SceneRequest> {
+        self.pending_request.take()
+    }
+
     /// 把 `.rat` 的贴图传上 GPU 并建出 [`RatScene`]（第一帧绘制时调一次）。
     ///
     /// 失败（资源读不到 / 解不开）**不冻脚本**：打一行日志，本过场直接结束。
@@ -251,7 +464,13 @@ impl EyecatchScene {
     }
 
     /// 这一帧要画的精灵（全屏过场：调用方**不得**垫 ADV 底图）。
+    ///
+    /// 5 个按钮就是 `RatScene::sprites()` 里 `pebtn00..04.t32` 的四边形（`.rat` 的
+    /// obj0..4，见模块文档）；`suppressed`（106 的 `Show(0)`，到下一 tick）时为空。
     pub(crate) fn sprites(&self) -> Vec<SpriteDraw> {
+        if self.suppressed {
+            return Vec::new();
+        }
         self.scene
             .as_ref()
             .map(RatScene::sprites)
@@ -277,6 +496,20 @@ impl EyecatchScene {
         eye
     }
 
+    /// 测试用：贴图尺寸表（无句柄）版本的过场 —— `click_button_at` / 命中矩形需要
+    /// 真实尺寸才能算出 `dest` 四边形（空表会让所有四边形退化成 0 面积）。
+    #[cfg(test)]
+    pub(crate) fn for_test_with_table(
+        chapter: i64,
+        entry: &str,
+        rat: fmt_rat::Rat,
+        table: rt_rat_scene::TextureTable,
+    ) -> Self {
+        let mut eye = Self::new(chapter, entry.to_owned(), rat.clone());
+        eye.scene = Some(rat_layer::scene_with_table_without_gpu(rat, table, entry));
+        eye
+    }
+
     /// 测试用：给一张**生产路径已经按路由建好**的过场挂上无 GPU 的 `RatScene`
     /// （同一份已解析的 `.rat`，只是没有贴图句柄）。
     ///
@@ -291,6 +524,55 @@ impl EyecatchScene {
             ));
         }
     }
+
+    /// 测试用：同上，但挂上**带尺寸表**的无句柄 `RatScene`，使按钮命中/四边形可算。
+    #[cfg(test)]
+    pub(crate) fn attach_gpu_free_scene_with_table(&mut self, table: rt_rat_scene::TextureTable) {
+        self.scene = Some(rat_layer::scene_with_table_without_gpu(
+            self.rat.clone(),
+            table,
+            &self.entry,
+        ));
+    }
+
+    /// 测试用：已解析的 `.rat`（只读；`AdvScene` 集成测试要拿它算按钮四边形）。
+    #[cfg(test)]
+    pub(crate) fn rat(&self) -> &fmt_rat::Rat {
+        &self.rat
+    }
+
+    /// 测试用：按真容器里的贴图头（`fmt_image::Header`）填一张尺寸表。
+    ///
+    /// 与生产 `rat_layer::scene_from_rat` 填的 `TextureTable` 同一批名字、同一批宽高；
+    /// 只跳过 `.prm` / `.tan`（不是贴图）。读不到/解不开按 0 面积占位（同生产）。
+    #[cfg(test)]
+    pub(crate) fn real_table(&self, assets: &Assets) -> rt_rat_scene::TextureTable {
+        let names = rt_rat_scene::collect_textures(&self.rat);
+        let mut table = rt_rat_scene::TextureTable::with_capacity(names.len());
+        for name in &names {
+            let ext = name
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == "prm" || ext == "tan" {
+                table.insert(name, 0, 0);
+                continue;
+            }
+            match assets
+                .read_path(name)
+                .ok()
+                .and_then(|bytes| fmt_image::Header::parse(&bytes).ok())
+            {
+                Some(h) => {
+                    table.insert(name, h.width, h.height);
+                }
+                None => {
+                    table.insert(name, 0, 0);
+                }
+            }
+        }
+        table
+    }
 }
 
 /// 解析「第 `chapter` 章过场」该用哪个容器条目。
@@ -304,8 +586,9 @@ pub(crate) fn resolve_entry(chapter: i64) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use rt_rat_scene::{plan_frame_dual_with_prm, PrmTable, TextureTable};
 
     /// 造一个形状可控的假 `.rat`。`synthetic_rat(names, frame, fade_in, fade_out)` 的
     /// 每帧毫秒按默认 fps 算，需要时再改 `fps`。
@@ -315,15 +598,119 @@ mod tests {
         EyecatchScene::for_test(3, "pescr03.rat", rat)
     }
 
-    /// 一直 tick（16 ms/帧）直到播完；返回帧数。
-    fn run_until_done(eye: &mut EyecatchScene) -> u32 {
-        let mut frames = 0;
-        while !eye.is_finished() {
-            eye.tick(16);
-            frames += 1;
-            assert!(frames < 100_000, "过场必须能自己结束（不许永久冻住 ADV）");
+    /// 真容器可用吗？（CI 上没有数据目录时 real_* 整组跳过。）
+    fn real_assets() -> Option<Assets> {
+        let dir = fmt_hub::data_dir();
+        if !dir.is_dir() {
+            return None;
         }
-        frames
+        Assets::open_default().ok()
+    }
+
+    /// 真实 `.rat` → 用真实贴图头填的尺寸表（不碰 GPU）。
+    ///
+    /// 与生产 `rat_layer::scene_from_rat` 的 `TextureTable` 逐格同值：只跳过 `.prm`，
+    /// 其余每个 `collect_textures` 的名字都读容器里的 `fmt_image::Header` 取宽高。
+    pub(crate) fn real_texture_table(rat: &fmt_rat::Rat, assets: &Assets) -> TextureTable {
+        let names = rt_rat_scene::collect_textures(rat);
+        let mut table = TextureTable::with_capacity(names.len());
+        for name in &names {
+            let ext = name
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == "prm" || ext == "tan" {
+                table.insert(name, 0, 0);
+                continue;
+            }
+            let bytes = assets
+                .read_path(name)
+                .unwrap_or_else(|e| panic!("{name} 必须能从容器读出：{e}"));
+            let header = fmt_image::Header::parse(&bytes)
+                .unwrap_or_else(|e| panic!("{name} 的贴图头必须能解析：{e}"));
+            table.insert(name, header.width, header.height);
+        }
+        table
+    }
+
+    /// 合成一张带 5 个按钮（104..108）的假过场：按钮对象 1..5，纹理 100×30。
+    ///
+    /// 沿用 `synthetic_rat_with_buttons` 的几何：对象 i（0 = peye01.tbm 背景）的
+    /// `pt_x = i*100, pt_y=0`，所以按钮 b（对象下标 b-103）的中心 =
+    /// `((b-103)*100 + 50, 15)`。
+    fn synthetic_with_buttons() -> (EyecatchScene, TextureTable) {
+        let names = [
+            "peye01.tbm",
+            "pebtn00.t32",
+            "pebtn01.t32",
+            "pebtn02.t32",
+            "pebtn03.t32",
+            "pebtn04.t32",
+        ];
+        let buttons: Vec<(usize, i32, u32)> = (1..6).map(|i| (i, 103 + i as i32, 0)).collect();
+        let rat = crate::modes::minimal::synthetic_rat_with_buttons(&names, &buttons, 170);
+        let mut table = TextureTable::new();
+        table.insert("peye01.tbm", 640, 480);
+        for n in &names[1..] {
+            table.insert(n, 100, 30);
+        }
+        let eye = EyecatchScene::for_test_with_table(3, "pescr03.rat", rat, table.clone());
+        (eye, table)
+    }
+
+    fn button_center(button: i32) -> (f32, f32) {
+        (((button - 103) * 100 + 50) as f32, 15.0)
+    }
+
+    /// 手搓一个 `.rat` 字节流（与 `modes::minimal::synthetic_rat_impl` 同一布局）——
+    /// 用来造 `fade_in` 较长（入场未完成）的合成过场。
+    fn raw_rat_with_fade_in(names: &[&str], button_ids: &[i32], frame: u32, fade_in: u16) -> fmt_rat::Rat {
+        assert_eq!(names.len(), button_ids.len());
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RAT ");
+        b.extend_from_slice(&60u16.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&frame.to_le_bytes());
+        b.extend_from_slice(&fade_in.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        for (i, name) in names.iter().enumerate() {
+            let mut rec = [0u8; 32];
+            rec[..name.len()].copy_from_slice(name.as_bytes());
+            b.extend_from_slice(&rec);
+            b.extend_from_slice(&(-1i32).to_le_bytes());
+            b.extend_from_slice(&(-1i32).to_le_bytes());
+            b.extend_from_slice(&0x3002u32.to_le_bytes());
+            b.extend_from_slice(&button_ids[i].to_le_bytes());
+            b.extend_from_slice(&0i32.to_le_bytes());
+            b.extend_from_slice(&0i32.to_le_bytes());
+        }
+        for i in 0..names.len() {
+            b.extend_from_slice(&(i as u32).to_le_bytes());
+            b.extend_from_slice(&frame.to_le_bytes());
+            for t in 0..frame {
+                let mut key = [0u8; 40];
+                key[0..4].copy_from_slice(&(t as i32).to_le_bytes());
+                key[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+                key[20..24].copy_from_slice(&100i32.to_le_bytes());
+                key[24..28].copy_from_slice(&100i32.to_le_bytes());
+                key[32..36].copy_from_slice(&((i as i32) * 100).to_le_bytes());
+                b.extend_from_slice(&key);
+            }
+        }
+        fmt_rat::Rat::parse(&b).expect("合成 RAT 必须合法")
+    }
+
+    /// 把合成过场推进到静止帧（fade_in = 1）。
+    fn settle(eye: &mut EyecatchScene) {
+        for _ in 0..10 {
+            if eye.is_at_rest() {
+                break;
+            }
+            eye.tick(16);
+        }
+        assert!(eye.is_at_rest(), "合成过场应在 fade_in=1 后冻结在静止帧");
     }
 
     /// ① 时长全部来自 `.rat`：改 `fade_out` / `frame` / `fps` 都改时长。
@@ -351,49 +738,300 @@ mod tests {
         assert_eq!(d.total_ms(), 145 * 33, "fps 30 ⇒ 1000/30 = 33 ms/帧");
     }
 
-    /// ② 从相位机看：先入场（冻结在 fade_in）→ 自动淡出 → 到 end_tick 隐藏 ⇒ Finished。
+    /// ② 入场到 `fade_in` 冻结后**停在静止帧等按钮**：长 tick 不自动淡出、不结束。
+    ///
+    /// 变异验证：把 `tick` 的 `PlayingIn` 分支改回 `if scene.is_frozen() { start_fade_out() }`
+    /// → 这条红（phase 变 PlayingOut / Finished）。
     #[test]
-    fn auto_playback_runs_fade_in_then_fade_out_and_finishes() {
-        let mut eye = eye_with(60, 170, 20, 44);
-        assert_eq!(eye.phase(), Phase::PlayingIn);
-        assert!(!eye.is_finished());
-        let mut saw_out = false;
-        let mut frames = 0;
-        while !eye.is_finished() {
+    fn waits_at_rest_forever_and_never_auto_plays_out() {
+        for chapter in [1i64, 2, 3, 5, 10] {
+            let mut rat = crate::modes::minimal::synthetic_rat(&["peye01.tbm"], 60, 20, 44);
+            rat.fps = 60;
+            let mut eye = EyecatchScene::for_test(chapter, "pescr03.rat", rat);
+            assert_eq!(eye.phase(), Phase::PlayingIn, "章 {chapter}");
+            for frame in 0..5000u32 {
+                eye.tick(16);
+                assert_eq!(
+                    eye.phase(),
+                    Phase::PlayingIn,
+                    "章 {chapter} 的第 {frame} 帧：静止帧等按钮期间不得自动转 PlayingOut"
+                );
+                assert!(!eye.is_finished(), "章 {chapter}：不得自动 Finished");
+            }
+            assert!(eye.is_at_rest(), "早已到 fade_in 静止帧");
+            assert_eq!(eye.last_button(), -1, "没按过任何按钮");
+            assert!(
+                !eye.busy(),
+                "章 {chapter}：静止等按钮时 busy 必须为 false（宿主 anim.set(false)，不空转）"
+            );
+            assert!(eye.take_request().is_none(), "静止时不该自己产出请求");
+        }
+    }
+
+    /// ③ 按 108（go_next）：请求 dialog go_next + `flags|=1`；下一 tick 才转淡出，
+    /// 走到 `end_tick` 隐藏 ⇒ Finished。
+    ///
+    /// 变异验证：删掉 `next_requested` 的处理（不调 `start_fade_out`）→ 永不结束；
+    /// 把 `from_button(108)` 映射错 → 请求断言红。
+    #[test]
+    fn go_next_108_requests_dialog_then_fades_out_and_finishes() {
+        for chapter in [1i64, 2, 5, 10] {
+            let (mut eye, _) = synthetic_with_buttons();
+            eye.chapter = chapter;
+            settle(&mut eye);
+            let (x, y) = button_center(108);
+            assert_eq!(
+                eye.click(x, y),
+                Some(EyecatchOutcome::DialogGoNext),
+                "章 {chapter}：点 108 应命中 DialogGoNext"
+            );
+            assert_eq!(eye.last_button(), 108, "this+0x18 = wparam");
+            assert!(eye.next_requested(), "108 置 flags|=1（0x40E45C）");
+            assert!(eye.acted(), "任何 0x48AB 都置 flags|=4");
+            let req = eye.take_request().expect("108 必须写出请求");
+            assert_eq!(req.kind, crate::modes::router::SceneKind::Dialog);
+            assert_eq!(
+                req.dialog,
+                Some(crate::modes::router::DialogVariant::GoNext),
+                "108 → {{4,3,1,5}} dialog go_next"
+            );
+            assert!(eye.take_request().is_none(), "请求取走一次就没了");
+            assert_eq!(eye.phase(), Phase::PlayingIn, "点击当帧不改相位（等下一 tick）");
+            assert!(eye.busy(), "next_requested 挂着时必须 busy，否则淡出永不开始");
+
+            eye.tick(16); // 这一 tick 开头清 acted / 消费 flags&1 → SetEffect(2)
+            assert!(!eye.next_requested(), "flags&1 已被消费（0x40E002）");
+            assert_eq!(eye.phase(), Phase::PlayingOut, "章 {chapter}：转 SetEffect(2) 淡出段");
+            assert!(eye.busy());
+            let mut frames = 0;
+            while !eye.is_finished() {
+                eye.tick(16);
+                frames += 1;
+                assert!(frames < 10_000, "淡出必须能走完（end_tick）");
+            }
+            assert_eq!(eye.phase(), Phase::Finished);
+            assert!(!eye.busy(), "结束后不保活");
+            assert!(frames > 10, "淡出段有真实长度（合成 rat frame=170），实际 {frames} 帧");
+        }
+    }
+
+    /// ④ 其它四个按钮：各自的请求四元组；除了 106/108 的 flags 副作用外，停在静止帧。
+    ///
+    /// | 按钮 | 结论 | SceneRequest | flags |
+    /// |---|---|---|---|
+    /// | 104 | Load | plain(Load) ← `{12,3,1,0}` | 只 `|=4` |
+    /// | 105 | Save | plain(Save) ← `{13,2,1,0}` | 只 `|=4` |
+    /// | 106 | Config | plain(Config) ← `{14,2,1,0}` | `|=2`（`Show(0)`，下一 tick 复原） |
+    /// | 107 | DialogGoTitle | dialog(GoTitle) ← `{4,3,1,4}` | 只 `|=4` |
+    #[test]
+    fn buttons_104_to_107_request_overlay_and_keep_the_eyecatch_at_rest() {
+        use crate::modes::router::SceneKind;
+        for (button, expect_kind, expect_dialog) in [
+            (104, SceneKind::Load, None),
+            (105, SceneKind::Save, None),
+            (106, SceneKind::Config, None),
+            (107, SceneKind::Dialog, Some(crate::modes::router::DialogVariant::GoTitle)),
+        ] {
+            let (mut eye, _) = synthetic_with_buttons();
+            settle(&mut eye);
+            let (x, y) = button_center(button);
+            let outcome = eye.click(x, y).unwrap_or_else(|| panic!("按钮 {button} 必须命中"));
+            assert_eq!(outcome.request().kind, expect_kind, "按钮 {button} 的类型");
+            assert_eq!(outcome.request().dialog, expect_dialog, "按钮 {button} 的 dialog");
+            assert_eq!(eye.last_button(), button);
+            let req = eye.take_request().expect("必须写出请求");
+            assert_eq!(req.kind, expect_kind);
+            assert_eq!(req.dialog, expect_dialog);
+            assert!(eye.busy(), "acted 还挂着 → busy（下一 tick 要清 acted / 复原隐藏）");
             eye.tick(16);
-            frames += 1;
-            assert!(frames < 10_000, "自动播放必须能结束");
-            match eye.phase() {
-                Phase::PlayingIn => assert!(!saw_out, "不能从淡出段回到入场段"),
-                Phase::PlayingOut => saw_out = true,
-                Phase::Finished => {}
+            assert_eq!(eye.phase(), Phase::PlayingIn, "按钮 {button} 不会让过场淡出");
+            assert!(!eye.is_finished());
+            assert!(eye.is_at_rest());
+            assert!(!eye.acted(), "tick 开头清 flags&4（0x40DFF6）");
+            assert!(!eye.busy(), "回到静止等按钮 → busy=false");
+            eye.tick(16);
+            assert_eq!(eye.phase(), Phase::PlayingIn, "再 tick 也不走");
+        }
+    }
+
+    /// ⑤ 106 Config 的原版副作用：`flags|=2` + `Show(obj,0)` → sprites 空；下一 tick 复原。
+    ///
+    /// 变异验证：去掉 `suppressed` 的置位 → sprites 非空断言红；去掉 tick 里的清位 →
+    /// 复原断言红。
+    #[test]
+    fn config_hides_the_rat_until_the_next_update_tick() {
+        let (mut eye, _) = synthetic_with_buttons();
+        settle(&mut eye);
+        let (x, y) = button_center(106);
+        assert_eq!(eye.click(x, y), Some(EyecatchOutcome::Config));
+        assert!(eye.hidden_by_config(), "106 置 flags|=2（0x40E468）");
+        assert!(
+            eye.sprites().is_empty(),
+            "Show(obj,0)（0x40E473）：隐藏期间一帧都不画"
+        );
+        // 隐藏期间再点也不命中（PtCanClick 跳过 hidden 对象）
+        assert_eq!(eye.click(50.0, 15.0), None, "Show(0) 期间按钮不可点");
+        assert!(eye.busy(), "下一 tick 要复原并 Show(1) → busy 保活一帧");
+        eye.tick(16);
+        assert!(!eye.hidden_by_config(), "0x40E025 分支清 flags&2 并 Show(obj,1)");
+        assert!(!eye.acted(), "同一 tick 开头已清 acted");
+        // 复原后同一按钮可以再点（原版只清 flags，不永久拒收）
+        assert_eq!(eye.click(x, y), Some(EyecatchOutcome::Config));
+    }
+
+    /// ⑥ `flags & 4`（acted）只在同一 Update 周期内拒收：同 tick 第二击被忽略，
+    /// 下一 tick 清掉后恢复可点。
+    ///
+    /// 变异验证：删掉 `on_button` 里的 `acted = true` 或 `click` 的 `acted` 判 →
+    /// 第二击拿到请求断言红。
+    #[test]
+    fn acted_rejects_a_second_button_only_within_the_same_update_tick() {
+        let (mut eye, _) = synthetic_with_buttons();
+        settle(&mut eye);
+        let (x104, y104) = button_center(104);
+        let (x108, y108) = button_center(108);
+        assert_eq!(eye.click(x104, y104), Some(EyecatchOutcome::Load));
+        assert!(eye.acted(), "0x40E4D1 置 flags|=4");
+        let req = eye.take_request().unwrap();
+        assert_eq!(req.kind, crate::modes::router::SceneKind::Load);
+        // 没 tick：第二条 0x48AB 在 0x40E43B 被拒
+        assert_eq!(eye.click(x108, y108), None, "同 tick 第二条按钮消息必须被拒");
+        assert!(eye.take_request().is_none(), "被拒的点击不写请求");
+        assert!(!eye.next_requested(), "被拒的 108 不许置 flags|=1");
+        assert_eq!(eye.last_button(), 104, "被拒的消息不更新 this+0x18");
+        // 下一 tick 开头 0x40DFF6 清 flags|=4 → 又能点
+        eye.tick(16);
+        assert!(!eye.acted(), "每 tick 开头清 flags&4");
+        assert_eq!(
+            eye.click(x108, y108),
+            Some(EyecatchOutcome::DialogGoNext),
+            "清掉 later 之后 108 重新可点"
+        );
+        assert!(eye.next_requested());
+        assert!(eye.take_request().is_some());
+    }
+
+    /// ⑦ 入场完成（`RatScene::is_frozen()`）之前点击无效：引擎 `g_mouse_flags` bit3 屏蔽。
+    ///
+    /// 注意合成 rat 的按钮在 t=0 就有 alpha FF（可见）——所以「点了没反应」只能来自
+    /// 「未到 fade_in」这道门，而不是几何不可见。变异验证：去掉 `is_frozen` 判断 → 红。
+    #[test]
+    fn clicks_are_ignored_until_fade_in_has_frozen() {
+        let names = [
+            "peye01.tbm",
+            "pebtn00.t32",
+            "pebtn01.t32",
+            "pebtn02.t32",
+            "pebtn03.t32",
+            "pebtn04.t32",
+        ];
+        let ids = [-1, 104, 105, 106, 107, 108];
+        let mut table = TextureTable::new();
+        table.insert("peye01.tbm", 640, 480);
+        for n in &names[1..] {
+            table.insert(n, 100, 30);
+        }
+        // fade_in = 40 tick：至少 40*16ms 才冻结。
+        let rat40 = raw_rat_with_fade_in(&names, &ids, 170, 40);
+        let mut eye = EyecatchScene::for_test_with_table(3, "pescr03.rat", rat40, table);
+        let (x, y) = button_center(108);
+        assert!(!eye.is_at_rest(), "前提：还没到 fade_in");
+        // 入场途中（未到 fade_in）点按钮：全部忽略。
+        let mut guard = 0;
+        while !eye.is_at_rest() {
+            assert_eq!(eye.click(x, y), None, "入场未完成时点击必须被吞");
+            eye.tick(16);
+            guard += 1;
+            assert!(guard < 200, "fade_in=40 必须在有限帧内到静止帧");
+        }
+        assert!(eye.is_at_rest(), "fade_in=40 应已到静止帧");
+        assert!(eye.take_request().is_none(), "入场期间没有产出任何请求");
+        assert!(!eye.next_requested());
+        // 到 rest 之后同一击点生效。
+        assert_eq!(eye.click(x, y), Some(EyecatchOutcome::DialogGoNext));
+    }
+
+    /// ⑧ 点在按钮外 / 点空白：无请求、不置 acted、不推进相位。
+    #[test]
+    fn clicking_outside_the_buttons_does_nothing() {
+        let (mut eye, _) = synthetic_with_buttons();
+        settle(&mut eye);
+        // 按钮占据 x=100..600, y=0..30 的五段（104..108 依次）；以下都不在其中：
+        for (x, y) in [
+            (0.0, 0.0),
+            (640.0, 400.0),
+            (50.0, 15.0),
+            (150.0, 100.0),
+            (650.0, 15.0),
+        ] {
+            assert_eq!(eye.click(x, y), None, "({x},{y}) 不在任何按钮上");
+            assert!(eye.take_request().is_none());
+            assert!(!eye.acted(), "没命中就没有 0x48AB，不置 flags|=4");
+            assert_eq!(eye.last_button(), -1);
+            assert_eq!(eye.phase(), Phase::PlayingIn);
+            eye.tick(16);
+            assert_eq!(eye.phase(), Phase::PlayingIn);
+        }
+    }
+
+    /// ⑨ Ctrl 只加速（×10），不触发退场：静止帧按住 Ctrl 长 tick 仍停在 PlayingIn。
+    ///
+    /// 变异验证：在 Ctrl 分支里加 `start_fade_out()` → 这条红。
+    #[test]
+    fn ctrl_only_speeds_up_and_never_starts_fade_out() {
+        // 入场阶段：Ctrl 让到达静止帧的帧数明显减少。
+        let mut plain = eye_with(60, 170, 100, 145);
+        let mut fast = eye_with(60, 170, 100, 145);
+        fast.set_skip_held(true);
+        let mut plain_frames = 0;
+        let mut fast_frames = 0;
+        for i in 1..=200 {
+            if !plain.is_at_rest() {
+                plain.tick(16);
+                plain_frames = i;
+            }
+            if !fast.is_at_rest() {
+                fast.tick(16);
+                fast_frames = i;
             }
         }
-        assert!(saw_out, "必须先经过 SetEffect(2) 淡出段再结束");
-        // 20 tick 入场 + 24 tick 淡出，每 tick 16ms，约 44~46 帧（首帧强制 1ms + 隐藏判定多 1 帧）。
-        assert!(
-            (40..=48).contains(&frames),
-            "整段应约等于 end_tick = 44 个 16ms 帧，实际 {frames} 帧"
-        );
-    }
-
-    /// ③ 按住 Ctrl 时 dt ×10（`0x40E082` / `0x40E089..0x40E08C`），帧数显著变少。
-    #[test]
-    fn ctrl_speeds_up_playback() {
-        let mut plain = eye_with(60, 170, 20, 44);
-        let plain_frames = run_until_done(&mut plain);
-
-        let mut fast = eye_with(60, 170, 20, 44);
-        fast.set_skip_held(true);
-        let fast_frames = run_until_done(&mut fast);
-
+        assert!(plain.is_at_rest() && fast.is_at_rest());
         assert!(
             fast_frames * 2 < plain_frames,
-            "Ctrl 应把过场加速约 10 倍：plain={plain_frames} fast={fast_frames}"
+            "Ctrl 应把入场加速约 10 倍：plain={plain_frames} fast={fast_frames}"
         );
+        // 到了静止帧之后，Ctrl 按住也不走。
+        for _ in 0..1000 {
+            fast.tick(16);
+        }
+        assert_eq!(fast.phase(), Phase::PlayingIn, "Ctrl 不触发 SetEffect(2)（0x40E082..0x40E08C 只改 edi）");
+        assert!(fast.is_at_rest());
+        assert!(!fast.busy());
+        // 淡出阶段：Ctrl 也加速（按 108 后）。
+        let (mut eye_plain, _) = synthetic_with_buttons();
+        settle(&mut eye_plain);
+        let (x, y) = button_center(108);
+        eye_plain.click(x, y);
+        let (mut eye_fast, _) = synthetic_with_buttons();
+        settle(&mut eye_fast);
+        eye_fast.click(x, y);
+        eye_fast.set_skip_held(true);
+        let mut pf = 0;
+        while !eye_plain.is_finished() {
+            eye_plain.tick(16);
+            pf += 1;
+            assert!(pf < 10_000);
+        }
+        let mut ff = 0;
+        while !eye_fast.is_finished() {
+            eye_fast.tick(16);
+            ff += 1;
+            assert!(ff < 10_000);
+        }
+        assert!(ff * 2 < pf, "Ctrl 应把淡出也加速约 10 倍：plain={pf} fast={ff}");
     }
 
-    /// ④ 畸形数据（fps == 0）不许把 ADV 永久冻住。
+    /// ⑩ 畸形数据（fps == 0）不许把 ADV 永久冻住。
     #[test]
     fn malformed_fps_zero_finishes_instead_of_hanging() {
         let mut eye = eye_with(0, 170, 20, 44);
@@ -401,7 +1039,7 @@ mod tests {
         assert!(eye.is_finished(), "fps==0 的 .rat 必须直接结束，而不是永不前进");
     }
 
-    /// ⑤ 章节号 0 → 1 兜底（`0x40E2DC`），非 0 原样。
+    /// ⑪ 章节号 0 → 1 兜底（`0x40E2DC`），非 0 原样。
     #[test]
     fn chapter_zero_falls_back_to_one_like_the_original_init() {
         assert_eq!(chapter_for_request(0), 1, "0 → 1（0x40E2DC）");
@@ -409,44 +1047,165 @@ mod tests {
         assert_eq!(chapter_for_request(7), 7, "非 0 原样");
     }
 
-    /// ⑥ 真数据：路由填出的第 3 章条目可读可解析，且时长等于文件头字段。
+    /// ⑫ 真数据：路由 + 头字段 + **按原版停在静止帧等按钮**（第 2..10 章 + 第 1 章）。
+    ///
+    /// 真 `pescr02..10`（含第 1 章）入场到 `fade_in` 后：长 tick 仍 `PlayingIn` / at rest，
+    /// busy=false；只有点 108 后才 PlayingOut → Finished。旧版「自动播完」claim 的对照。
     #[test]
-    fn real_route_and_pescr03_timeline_come_from_the_file() {
-        let Ok(assets) = Assets::open_default() else {
+    fn real_route_and_pescrNN_wait_for_buttons_instead_of_auto_finishing() {
+        let Some(assets) = real_assets() else {
             return; // 没有真容器（CI）：整条跳过，与其它 real_* 同约定
         };
-        let entry = resolve_entry(3).expect("`[TEX32] EYECATCH` 模板必须能填出第 3 章");
-        assert!(
-            entry.ends_with("03.rat"),
-            "模板填出来的条目应以 03.rat 结尾，实际 {entry}"
-        );
-        let raw = assets
-            .read_path(&entry)
-            .unwrap_or_else(|e| panic!("{entry} 必须能读出来：{e}"));
-        let rat = fmt_rat::Rat::parse(&raw).unwrap_or_else(|e| panic!("{entry} 必须能解析：{e}"));
-        let eye = EyecatchScene::new(3, entry.clone(), rat.clone());
-        let per_frame = 1000 / u32::from(rat.fps);
-        assert_eq!(eye.total_ms(), rat.end_tick() * per_frame);
-        assert!(
-            eye.total_ms() > 1000,
-            "{entry} 的整段时长不该短于 1 s（实际 {} ms）",
-            eye.total_ms()
-        );
-        // 真 pescr01 头：fps 60 / frame 170 / fade_in 102 / fade_out 145。
-        let entry1 = resolve_entry(1).expect("第 1 章路由");
+        let entry1 = resolve_entry(1).expect("`[TEX32] EYECATCH` 模板必须能填出第 1 章");
+        assert!(entry1.ends_with("01.rat"), "实际 {entry1}");
         let raw1 = assets.read_path(&entry1).expect("pescr01 可读");
         let rat1 = fmt_rat::Rat::parse(&raw1).expect("pescr01 可解析");
-        let eye1 = EyecatchScene::new(1, entry1.clone(), rat1.clone());
+        // 真 pescr01 头：fps 60 / frame 170 / fade_in 102 / fade_out 145。
         assert_eq!(rat1.fps, 60, "{entry1} fps");
         assert_eq!(rat1.frame, 170, "{entry1} frame");
         assert_eq!(rat1.fade_in, 102, "{entry1} fade_in");
         assert_eq!(rat1.fade_out, 145, "{entry1} fade_out");
-        assert_eq!(eye1.total_ms(), 145 * 16, "第 1 章整段 = fade_out × (1000/fps)");
+        let eye1 = EyecatchScene::new(1, entry1.clone(), rat1.clone());
+        let per_frame = 1000 / u32::from(rat1.fps);
+        assert_eq!(eye1.total_ms(), rat1.end_tick() * per_frame);
+        assert!(eye1.total_ms() > 1000, "{entry1} 整段 > 1 s");
         // 贴图句柄为空也能拼 sprites（空表时不可见，但不 panic）。
         assert!(eye1.sprites().is_empty(), "无 GPU 构造的空句柄列表必须产出空精灵");
+
+        for chapter in 1i64..=10 {
+            let entry = resolve_entry(chapter)
+                .unwrap_or_else(|e| panic!("第 {chapter} 章 EYECATCH 路由失败：{e}"));
+            let raw = assets
+                .read_path(&entry)
+                .unwrap_or_else(|e| panic!("{entry} 必须能读出来：{e}"));
+            let rat = fmt_rat::Rat::parse(&raw).unwrap_or_else(|e| panic!("{entry} 解析：{e}"));
+            let table = real_texture_table(&rat, &assets);
+            let (x108, y108) = real_button_center(&rat, &table, 108);
+            let mut eye = EyecatchScene::for_test_with_table(chapter, &entry, rat.clone(), table);
+            // 入场：16ms/帧，fade_in*16ms 左右到 rest。
+            let mut entry_frames = 0;
+            while !eye.is_at_rest() {
+                eye.tick(16);
+                entry_frames += 1;
+                assert!(entry_frames < 3000, "{entry} 入场必须能到 fade_in");
+            }
+            assert_eq!(entry_frames as u32, u32::from(rat.fade_in) + 1, "{entry} 入场帧数 ≈ fade_in (+1 首帧)");
+            assert_eq!(eye.phase(), Phase::PlayingIn, "{entry} 停在静止帧");
+            // 静止后再长 tick 5000 帧：不淡出、不结束、不 busy（不空转）。
+            for _ in 0..5000 {
+                eye.tick(16);
+            }
+            assert_eq!(eye.phase(), Phase::PlayingIn, "{entry}：长 tick 后仍停在静止帧（不再自动播完）");
+            assert!(!eye.is_finished(), "{entry}：不得自动 Finished");
+            assert!(!eye.busy(), "{entry}：静止等按钮时 busy=false");
+            assert!(eye.take_request().is_none(), "{entry}：静止时无请求");
+
+            // 真按钮表：hit → 108 的 dialog go_next，下一 tick 起淡出，走到 Finished。
+            assert_eq!(
+                eye.click(x108, y108),
+                Some(EyecatchOutcome::DialogGoNext),
+                "{entry} 点 108"
+            );
+            assert!(eye.next_requested(), "{entry} 108 置 flags|=1");
+            let req = eye.take_request().expect("108 请求");
+            assert_eq!(req.kind, crate::modes::router::SceneKind::Dialog);
+            assert_eq!(req.dialog, Some(crate::modes::router::DialogVariant::GoNext));
+            eye.tick(16);
+            assert_eq!(eye.phase(), Phase::PlayingOut, "{entry} 点 108 后下一 tick 转淡出");
+            let mut out_frames = 0;
+            while !eye.is_finished() {
+                eye.tick(16);
+                out_frames += 1;
+                assert!(out_frames < 10_000, "{entry} 淡出必须走完");
+            }
+            let expect_out = rat.end_tick().saturating_sub(u32::from(rat.fade_in));
+            assert!(
+                (out_frames as u32) <= expect_out + 2 && out_frames as u32 >= expect_out.saturating_sub(2),
+                "{entry} 淡出去 {expect_out} tick 左右，实际 {out_frames} 帧"
+            );
+        }
     }
 
-    /// ⑦ 结构护栏：生产代码里没有任何 `.rat` 文件名字面量（资源名只能来自路由）。
+    /// 真 `.rat` 在 `fade_in` 静止帧里按钮 `button` 的四边形中心（由真实贴图尺寸 +
+    /// 关键帧 + stretch 算出来；不是硬编码坐标）。
+    fn real_button_center(rat: &fmt_rat::Rat, table: &TextureTable, button: i32) -> (f32, f32) {
+        let rest = u32::from(rat.fade_in);
+        let plan = plan_frame_dual_with_prm(rat, rest, 0, table, &PrmTable::new());
+        let objs = rat.objects();
+        let q = plan
+            .visible_quads()
+            .into_iter()
+            .find(|q| objs[q.source_object].button_id == button)
+            .unwrap_or_else(|| panic!("真 .rat 静止帧里必须画出 buttonID={button} 的四边形"));
+        (
+            q.dest.x as f32 + q.dest.w as f32 / 2.0,
+            q.dest.y as f32 + q.dest.h as f32 / 2.0,
+        )
+    }
+
+    /// ⑬ 真数据 + 真实贴图尺寸表：5 个按钮四边形可见、位置/尺寸来自 `.rat` 关键帧，
+    /// `RatButtonManager` 的命中矩形与它逐格一致（不是硬编码坐标）。
+    #[test]
+    fn real_buttons_come_from_the_rat_quads_and_hit_test_matches() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        for chapter in 1i64..=10 {
+            let entry = resolve_entry(chapter).expect("路由");
+            let rat = fmt_rat::Rat::parse(&assets.read_path(&entry).expect("读")).expect("解析");
+            let table = real_texture_table(&rat, &assets);
+            let rest = u32::from(rat.fade_in);
+            let plan = plan_frame_dual_with_prm(&rat, rest, 0, &table, &PrmTable::new());
+            let objs = rat.objects();
+            let mut buttons = Vec::new();
+            for q in plan.visible_quads() {
+                let o = &objs[q.source_object];
+                if o.button_id >= 0 {
+                    buttons.push((o.button_id, q.dest, q.alpha, o.name.clone()));
+                }
+            }
+            buttons.sort_by_key(|b| b.0);
+            assert_eq!(
+                buttons.iter().map(|b| b.0).collect::<Vec<_>>(),
+                vec![104, 105, 106, 107, 108],
+                "{entry}：静止帧必须画出 5 个按钮对象（从 .rat 的 buttonID 来）"
+            );
+            // 贴图名来自 .rat 对象名（pebtn*.t32），不是运行时写死。
+            for (_, _, alpha, name) in &buttons {
+                assert!(alpha == &255, "{entry}：fade_in 时按钮 alpha 应为 FF（{name}）");
+                assert!(name.ends_with(".t32"), "{entry}：按钮贴图来自 .rat: {name}");
+            }
+            // 位置/尺寸：obj0..4 全部 172×36，x=452，y 依次 276/312/348/384/426。
+            let rects: Vec<(i32, i32, u32, u32)> = buttons
+                .iter()
+                .map(|(_, r, _, _)| (r.x, r.y, r.w, r.h))
+                .collect();
+            assert_eq!(
+                rects,
+                vec![
+                    (452, 276, 172, 36),
+                    (452, 312, 172, 36),
+                    (452, 348, 172, 36),
+                    (452, 384, 172, 36),
+                    (452, 426, 172, 36),
+                ],
+                "{entry}：5 个按钮的矩形来自 .rat 关键帧"
+            );
+            let mgr = rt_rat_scene::RatButtonManager::from_rat(&rat);
+            assert_eq!(mgr.num_buttons(), 5, "{entry}：CGRatObj::LoadButtons 建的按钮数");
+            assert_eq!(mgr.enum_button_ids(), vec![104, 105, 106, 107, 108]);
+            for (id, r, _, _) in &buttons {
+                let (cx, cy) = (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0);
+                assert_eq!(mgr.hit_test(&plan, &rat, cx, cy), Some(*id), "{entry}：中心命中 {id}");
+                // 边界：左边界内、右边界外（半开区间）
+                assert_eq!(mgr.hit_test(&plan, &rat, r.x as f32 + 0.5, cy), Some(*id), "{entry}：{id} 左边界");
+                assert_eq!(mgr.hit_test(&plan, &rat, (r.x + r.w as i32) as f32, cy), None, "{entry}：{id} 右边界外");
+            }
+            assert_eq!(mgr.hit_test(&plan, &rat, 100.0, 100.0), None, "{entry}：空白处不命中");
+        }
+    }
+
+    /// ⑭ 结构护栏：生产代码里没有任何 `.rat` 文件名字面量（资源名只能来自路由）。
     #[test]
     fn production_code_has_no_rat_filename_literal() {
         let source = include_str!("eyecatch_scene.rs");
@@ -464,6 +1223,30 @@ mod tests {
                 "第 {} 行在代码里写死了 `.rat` 名字（资源名必须走路由）：{line}",
                 i + 1
             );
+        }
+    }
+
+    /// ⑮ 结构护栏：生产代码里不出现 buttonID 104..108 的魔法数字（映射只经
+    /// `modes::eyecatch::EyecatchOutcome::from_button`）。
+    #[test]
+    fn production_code_does_not_hardcode_button_ids() {
+        let source = include_str!("eyecatch_scene.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("split 至少返回一段");
+        for (i, line) in production.lines().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            for id in ["104", "105", "106", "107", "108"] {
+                assert!(
+                    !code.contains(id),
+                    "第 {} 行出现按钮号 {id}（按钮→请求的映射只能在 EyecatchOutcome::from_button）：{line}",
+                    i + 1
+                );
+            }
         }
     }
 }

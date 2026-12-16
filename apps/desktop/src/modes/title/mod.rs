@@ -930,12 +930,28 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                         state.set_save_snapshot(snap);
                     }
                     router::SceneKind::Dialog => {
-                        if request.dialog == Some(router::DialogVariant::GoTitle) {
-                            state.set_pending_dialog(
-                                dialog::DialogKind::GoTitle,
-                                dialog::DialogAction::ReturnToTitle,
-                                DEFAULT_TITLE_SCENE,
-                            );
+                        match request.dialog {
+                            Some(router::DialogVariant::GoTitle) => {
+                                state.set_pending_dialog(
+                                    dialog::DialogKind::GoTitle,
+                                    dialog::DialogAction::ReturnToTitle,
+                                    DEFAULT_TITLE_SCENE,
+                                );
+                            }
+                            // ★ docs/126：`\Exit(5)` eyecatch 的按钮 108 → `{4,3,1,5}`
+                            //   （`0x40E45C`）。之前这里只认 GoTitle，GoNext 会落进
+                            //   `enter_submode` 的兜底 `ReturnToTitle`。确认/取消都由
+                            //   `apply_dialog_resolution` → `perform_dialog_action` 在
+                            //   overlay_mode 下置 `BackToParent`（回 suspended ADV，再由
+                            //   eyecatch 的 `next_requested` 转 SetEffect(2)→Finished→ADV）。
+                            Some(router::DialogVariant::GoNext) => {
+                                state.set_pending_dialog(
+                                    dialog::DialogKind::GoNext,
+                                    dialog::DialogAction::GoNext,
+                                    DEFAULT_TITLE_SCENE,
+                                );
+                            }
+                            _ => {}
                         }
                         state.set_overlay_exit_kind(Some(state::OverlayExit::BackToParent));
                     }

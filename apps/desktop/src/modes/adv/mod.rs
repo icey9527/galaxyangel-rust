@@ -1541,7 +1541,14 @@ struct AdvScene {
     /// `sub=1`（`0x405FB8 cmp eax,1 / je 0x405FFA`）在 `0x405C70` 里清空并重建
     /// 节点链表 —— 旧 ADV 场景被清理，新场景（eyecatch 自己的 CGMan）独占画面。
     /// 我方单窗口没有场景栈，等价做法是：`Some` 时 `sprites` **只画过场**（不垫
-    /// ADV 底图）、`tick` 只推进过场（ADV 整帧冻结）、`busy` 保活帧循环。
+    /// ADV 底图）、`tick` 只推进过场（ADV 整帧冻结）、`busy` **只在过场还在推进时**
+    /// 保活帧循环（docs/126：停在 `fade_in` 静止帧等按钮时 `busy=false`；按过按钮 /
+    /// 入场淡入 / 淡出中 / 106 的隐藏待复原 → `true`）。
+    ///
+    /// 按钮 104..108（`.rat` 的 obj0..4）的 `Click` 由 `handle` 的 eyecatch 分支交给
+    /// [`eyecatch_scene::EyecatchScene::click`]；产出的请求由 [`Self::take_scene_request`]
+    /// 经宿主 `OpenAdvOverlay` 变成 Load/Save/Config/Dialog 叠层，过场本身保留在原位
+    /// （`suspended_adv`），叠层回 `OverlayBackToAdv` 后继续 tick。
     ///
     /// **单实例**：过场在屏时 ADV 不取指，不可能再取到第二条 `\Exit(5)`。
     eyecatch: Option<eyecatch_scene::EyecatchScene>,
@@ -2353,16 +2360,23 @@ struct SceneSwap {
 }
 
 /// 由 `AdvScene` 运行时字段解析当前 A/B/C 按钮组可见性（`docs/93-BC组按钮显示条件逆向.md`）。
+///
+/// `text_latched` 是原版**锁存位** `adv+0x25CD`（[`AdvScene::text_latched`]），
+/// **不是** `!st.lines.is_empty()` 那个瞬时量。`\Chapter` / `\ParamWin` / 切场 /
+/// `\gFade(1,…)` 清锁存时旧 `st.lines` 还在，但原版 `sub_42B210` 的
+/// `show = visible_ui && [adv+0x25CD] != 0` 已经把整栏（含 Auto 层与 ▼ 光标）
+/// 藏掉 —— 见 `docs/125`。`in_backlog`（C 组）与 `in_choice`（6）是
+/// `sub_42B210` 跳过锁存的两个特殊分支，这里保持 `Visible::for_adv` 原样。
 fn adv_button_visibility(
     mode: GameMode,
     ui_visible: bool,
     in_backlog: bool,
     finished: bool,
-    has_lines: bool,
+    text_latched: bool,
     has_choice: bool,
     dialogue_kind: &str,
 ) -> ui_buttons::Visible {
-    let has_active_text = !finished && has_lines;
+    let has_active_text = !finished && text_latched;
     let narration = dialogue_kind == "0";
     ui_buttons::Visible::for_adv(
         mode,
@@ -2640,10 +2654,17 @@ impl AdvScene {
     }
 
     fn take_scene_request(&mut self) -> Option<crate::modes::router::SceneRequest> {
-        let req = self.menu_request.take()?;
-        self.menu.close();
-        self.menu_open = false;
-        Some(req)
+        if let Some(req) = self.menu_request.take() {
+            self.menu.close();
+            self.menu_open = false;
+            return Some(req);
+        }
+        // ★ `\Exit(5)` 过场按钮（docs/126）：`0x40E420` 的 `0x48AB` → `sub_40B210`
+        //   写四元组到 `app+0x31C`，这里等价于「取走并清零」。和暂停菜单的
+        //   Load/Save/Config/Dialog 走同一出口（宿主 `OpenAdvOverlay`）：eyecatch
+        //   仍在 `self.eyecatch` 里（suspend 在 suspended_adv 中），叠层关闭回 ADV 后
+        //   下一 tick 继续按原版状态推进（108 的淡出 / 106 的 Show(1) / acted 清零）。
+        self.eyecatch.as_mut().and_then(|eye| eye.take_request())
     }
 
     /// 取走「脚本已要求回标题」的阶段请求（`\Exit(4)`，`ReturnToTitle` 策略）。
@@ -2672,7 +2693,7 @@ impl AdvScene {
             self.ui_visible,
             self.in_backlog,
             st.finished,
-            !st.lines.is_empty(),
+            self.text_latched,
             self.choice.is_some(),
             &st.dialogue_kind,
         )
@@ -2682,15 +2703,34 @@ impl AdvScene {
         !self.rat_layer.active_slots().is_empty()
     }
 
+    /// 脚本当前是否被 `.rat` 动画阻塞 —— 原版 `adv+0x130 == 0x12`（18）的那一段。
+    ///
+    /// 判据是 **`anim_flag != 0`**（[`rat_layer::RatLayer::waiting`]）：
+    /// * `\RatShow(槽, 1, …)` / `\RatClear(槽, 1)` 的机器码先调 `sub_423FF0(this, 18)`
+    ///   （`adv+0x130 = 0x12`，同时关取指闸门）并把 `0xF264` 置 1；
+    /// * 每帧 `sub_42A250` 在 `ceiling <= counter` 时调 `sub_423FD0(this)`
+    ///   （`0x423FD8 mov [ecx+0x130], 1` 并开闸门）且清 `0xF264=0`；
+    /// * `\RatWait` 本身**不**写状态，只设槽 `ceiling` 并清 `0xF264`（死代码之外）。
+    ///
+    /// 所以「还挂在屏上的槽」不是阻塞判据：对象在动画放完后仍留在屏上（等
+    /// `\RatClear`），而状态已经回到 1 → 下一条文本块即 5，Backlog 可以开。
+    /// `sub_42A360(0x10)` 的「有活跃槽就拒绝切换 UI」另由 [`Self::rat_busy`] 表达
+    /// （它看的是槽里有没有 GObj、counter != 3），两者**不可混用**。见 `docs/125`。
+    fn rat_blocking(&self) -> bool {
+        self.rat_layer.waiting()
+    }
+
     fn show_page_cursor(&self) -> bool {
-        let st = self.driver.state();
         !self.in_backlog
             && self.ui_visible
             && !self.menu.is_open()
             && self.choice.is_none()
             && self.game_mode == GameMode::Story
-            && !st.finished
-            && !st.lines.is_empty()
+            && !self.driver.state().finished
+            // ★ 锁存位（`adv+0x25CD`）而不是 `!st.lines.is_empty()`：
+            // 原版 `flags[0]` 的置位条件是 `[adv+0x134] == 3 && [adv+0x25CD] != 0`
+            // （`0x00424B22..0x00424B4D`，见 docs/93 §4.3）。清锁存后 ▼ 必须消失。
+            && self.text_latched
             && self.typing.is_page_done()
     }
 
@@ -3681,7 +3721,7 @@ impl AdvScene {
             // `tick` 没有 `Renderer`：把过场（连同它的 `RatScene` 贴图句柄）挪到
             // `eyecatch_gc`，下一次 `sprites()` / `release_gpu()` 有 `Renderer` 时释放。
             self.retire_eyecatch();
-            println!("  [过场] eyecatch 播完，回 ADV（脚本继续取指）");
+            println!("  [过场] eyecatch 淡出结束（Show(0)），回 ADV（脚本继续取指）");
             // 消费 deferred outcome（驱动层的下一屏 / 后续事件）。
             self.advance();
             return;
@@ -4124,9 +4164,29 @@ impl AdvScene {
             return;
         }
         if self.eyecatch.is_some() {
-            if let InputEvent::SkipHeld(held) = event {
-                self.skip_held = held;
-                self.driver.set_skip_held(held);
+            // ★ docs/126：eyecatch 的按钮（104..108）在 `.rat` 的 obj0..4 里，由
+            //   CGMan 按钮管理器命中 → `PostMessage(0x48AB, buttonID)` → `0x40E420`。
+            //   这里把 `Click{x,y}` 交给 `EyecatchScene::click`（内部走
+            //   `RatScene::click_button_at` = `PtCanClick` 的移植）；命中的结论变成
+            //   `pending_request`，由宿主下一次 `take_scene_request()` 取走。
+            //   键盘 / 裸点击（点不中 104..108）是空桩（`0x412700` / `0x4126F0`）：
+            //   继续吞掉，不穿透给 ADV。Ctrl 只记账（`0x40E082` 的 ×10 加速）。
+            match event {
+                InputEvent::SkipHeld(held) => {
+                    self.skip_held = held;
+                    self.driver.set_skip_held(held);
+                }
+                InputEvent::Click { x, y } => {
+                    if let Some(eye) = self.eyecatch.as_mut() {
+                        if let Some(outcome) = eye.click(x, y) {
+                            println!(
+                                "  [过场] 按钮命中 → {outcome:?}（请求 {:?}；交宿主 OpenAdvOverlay）",
+                                outcome.request()
+                            );
+                        }
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -4733,8 +4793,14 @@ impl AdvScene {
     ///
     /// # 为什么 `3` 这一档只覆盖「过渡/演出」
     ///
-    /// `\gFade`（阻塞）与 `\SceneChg` 淡出会写 3/4；`.rat` 演出（`\RatShow`/`\RatWait`）
-    /// 在原版走 `sub_42A670` 那一套块级切场（状态 9–15）。
+    /// `\gFade`（阻塞）与 `\SceneChg` 淡出会写 3/4；`.rat` 演出里
+    /// `\RatShow(_,1,_)` / `\RatClear(_,1)` 调 `sub_423FF0(this, 18)` 把状态写成
+    /// **18（0x12）**并置 `0xF264=1`（`0x429F54` / `0x42A160`，机器码核对），
+    /// 到点后 `sub_42A250` 调 `sub_423FD0` 把状态写回 1 并清 `0xF264`
+    /// （`0x423FD8 mov dword ptr [ecx+0x130], 1`）。本项由 [`Self::rat_blocking`] 代理。
+    /// ⚠ `\RatWait` 本身**不**写状态（只设 ceiling 并清 `0xF264`，`docs/48d` §3.3），
+    /// 「`\RatWait` 阻塞」不是机器码事实；它紧跟在 `\RatShow(_,1,_)` 之后，
+    /// 阻塞来自那条 `RatShow` 置的状态 18 / `0xF264=1`。
     /// 「`\Wait(t)` 纯停顿」**不算**在这里：它不改 `adv+0x130`，
     /// 停顿期间页还活着 ⇒ 仍是 5（原版此时也能开 Backlog）。
     /// 「帧成本指令」（`\Face` / `\gCut`，下一帧继续取指）同样不改状态 ⇒ 也不算。
@@ -4749,7 +4815,13 @@ impl AdvScene {
             return 6;
         }
         // 演出/过渡：阻塞淡变、切场淡出、`.rat` 动画。都只保证「不是 5/6」。
-        if self.transition_in_progress() || self.rat_busy() {
+        //
+        // ★ `.rat` 这一项用 [`Self::rat_blocking`]（`anim_flag != 0` = 原版
+        //   `sub_423FF0(this, 18)` 到 `sub_423FD0` 之间的状态 18），**不是**
+        //   `rat_busy()`（`sub_42A360(0x10)` 的「槽里有对象」）：动画放完后
+        //   `.rat` 仍挂在屏上等 `\RatClear`，原版此时状态已回到 5 ⇒ Backlog
+        //   能开（2026-12-17 用户报告，`docs/125`）。
+        if self.transition_in_progress() || self.rat_blocking() {
             return 3;
         }
         // 一页活着（逐字中或等推进）⇒ 5。`PagePhase::Idle` 表示还没开过页。
@@ -6356,11 +6428,16 @@ impl AdvScene {
         if self.title_requested {
             return true;
         }
-        // ★ 全屏 eyecatch 在屏：它的全部时间轴（入场 / 淡出）靠 `tick(dt)` 推进，
-        // 与章节卡同一个理由 —— 不保活帧循环，过场会停在第一帧，而 ADV 又冻在
-        // 它后面（症状：整个游戏黑屏不动）。与 `tick()` 开头的 eyecatch 分支成对。
-        if self.eyecatch.is_some() {
-            return true;
+        // ★ 全屏 eyecatch 在屏：**只有还在推进时才保活帧循环**（docs/126）。
+        //   入场到 fade_in / 淡出到 end_tick 靠 `tick(dt)` 推进，所以那些阶段
+        //   `EyecatchScene::busy()` 为 true；但**停在静止帧等按钮时它是 false**
+        //   —— 宿主 `anim.set(false)` 进入等待输入，不再逐帧空转 GPU。
+        //   `acted`（按过按钮那一帧）、`next_requested`（108 已按、下一 tick 要转
+        //   淡出）、`suppressed`（106 的 Show(0)，下一 tick 要 Show(1)）都为 true，
+        //   所以回到 ADV 后一定还会被 tick 到一次去完成原版状态迁移。
+        //   与 `tick()` 开头的 eyecatch 分支成对。
+        if let Some(eye) = self.eyecatch.as_ref() {
+            return eye.busy();
         }
         // ★ `\Movie(n)` 影片在屏：时间轴靠 `tick(dt)` 推进，必须保活帧循环
         //（与 `tick()` 开头的 movie 分支成对；否则影片停在第一帧、ADV 又冻在后面）。
@@ -7230,7 +7307,13 @@ impl AdvScene {
 
             // 小头像 (FACE_WIN 4352) 与场景名条 (PLACE 4368) 必须压在按钮栏
             // (A 组 4384/4386、B 组 6416/6418) 之下，仅在非 Backlog 时绘制。
-            // 原版小头像只看 `\Face` 号，与 `@0(` 旁白版式无关（`sub_411480`）。
+            //
+            // ★ 小头像的显隐与 `FACE_WIN` 框**同一个判据**（[`Self::miniface_visible`]）：
+            // 原版 `sub_427480` 把 `TALK_WIN`(+0x25F4) / `FACE_WIN`(+0x25F8) /
+            // 小头像图对象(+0x25FC) 放进同一个 7 对象组（`this+9716` 起），
+            // 一起按 `visible_ui && arg_show && adv+0x25CD` 与 `dialogue_kind`
+            // (`adv+0x25CC`) 决定 Show/Hide（见 `docs/125`）。
+            // 旧注释说「只看 `\Face` 号，与 `@0(` 无关」与这条机器码矛盾，已更正。
             if !self.in_backlog {
                 self.push_miniface(&mut sprites, renderer);
                 self.push_place(&mut sprites, renderer);
@@ -8333,6 +8416,15 @@ impl AdvScene {
     }
 
     fn emit_miniface_sprite(&self, sprites: &mut Vec<SpriteDraw>, fallback_size: (u32, u32)) {
+        // ★ 与 `FACE_WIN` 框同生同死（原版 `sub_427480` 的 7 对象组，见 `docs/125`）。
+        //
+        // 这里只闸「上不上屏」；`\Face` 号的记账/加载（`face_layer.observe` +
+        // `render_miniface`）仍在 `push_miniface` 里照常做 —— 清锁存或旁白页藏框时
+        // 只是不 push，下一个应该显示的页面立刻能拿回同一张贴图。
+        // 变异点：删掉这几行 ⇒ `\Chapter` / 切场后旧小头像浮在无框的画面上。
+        if !self.miniface_visible() {
+            return;
+        }
         // 「画不画」只看状态机的 `drawable()`，**不看 `face_tex` 非不非空**
         let Some(_) = self.face_layer.drawable() else {
             return;
@@ -8464,6 +8556,33 @@ impl AdvScene {
                 sprites.push(SpriteDraw::new(tex, x, y));
             }
         }
+    }
+
+    /// 小头像（`FACE` 图层）这一帧该不该上屏 —— 与 `FACE_WIN` 框**同一个判据**。
+    ///
+    /// # 原版依据（`sub_427480` @ `0x427480`，`GA_chs_window.c:30199`）
+    ///
+    /// `sub_427480` 在 `adv+0x130 != 16`（非 Backlog）时分成两组：
+    /// * `adv+0x25CC != 0`（`@1(` 普通对白）⇒ 显示 **`this+9716` 起的 7 对象组**
+    ///   （`9716=TALK_WIN`、`9720=FACE_WIN`、`9724=小头像图对象`（`sub_426E40` 开）、
+    ///   `9728` 名条文字、`9732..9740` 三行对白文字），开关量是
+    ///   `v16 = (visible_ui && arg_show) ? [adv+0x25CD] : 0`；`9744` 起的 18 对象组全藏。
+    /// * `adv+0x25CC == 0`（`@0(` 旁白）⇒ 反过来：7 对象组（含 `FACE_WIN` 与小头像）全藏，
+    ///   `TELOP_WIN`+17 行（`9744..`）按锁存位显示。
+    ///
+    /// 所以小头像在**锁存位为 0**（`\Chapter` / `\ParamWin` / 切场 / `\gFade(1,…)`）时
+    /// 与 `FACE_WIN` 框一起被 `Show(0)`；在旁白页（`TELOP_WIN`）也不显示。
+    /// 这正与 [`Self::dialogue_window_visibility`] 里 `FACE_WIN` 那一格等价 ——
+    /// 所以直接取那一格，不另写一份判据（两处一旦分叉就是玩家报的「框没了头像还在」）。
+    fn miniface_visible(&self) -> bool {
+        if self.in_backlog {
+            // `sub_427480` 在 `adv+0x130 == 16`（Backlog）时根本不走文本框这一段；
+            // 调用方也已经不调 `push_miniface`。这里再挡一次，保证纯判据自洽。
+            return false;
+        }
+        self.dialogue_window_visibility()
+            .iter()
+            .any(|(key, shown)| *key == "FACE_WIN" && *shown)
     }
 
     /// 选项框：把 `choice::ChoiceDrawPlan` 的贴图 push 进 `sprites`，
@@ -15140,20 +15259,47 @@ mod tests {
         );
     }
 
+    /// ★ 2026-12-17 更正（`docs/125`）：旁白页（`@0(`）即便 `\Face(221)` 也不画小头像。
+    ///
+    /// # 旧断言错在哪
+    ///
+    /// 旧版写的是「旁白页若带 `\Face(221)` 仍应绘制小头像（`sub_411480`）」。
+    /// 但 `sub_411480` 操作的是**另一个类**的对象（`this+4708` / 状态 `this+4972`，
+    /// 不是 ADV 场景的 `adv+9724`）。ADV 的小头像图对象是 `adv+9724`，由 `\Face`
+    /// 链路 `sub_4266F0 → sub_426E40` 在 `0x426Fxx` 处 `OpenGObj` 写入。
+    ///
+    /// `sub_427480`（`GA_chs_window.c:30199`）在 `adv+0x130 != 0x10` 时按
+    /// `adv+0x25CC`（`this+9676`）分两组 Show/Hide：
+    /// * `!= 0`（`@1(` 对白）⇒ 7 对象组 `9716..9740`（`TALK_WIN`/`FACE_WIN`/`9724` 小头像/
+    ///   名条/3 行对白）按 `visible_ui && arg_show && [adv+0x25CD]` 显示，18 对象组（`TELOP_WIN`
+    ///   \+17 行）全藏；
+    /// * `== 0`（`@0(` 旁白）⇒ 反过来：**7 对象组（含小头像）全藏**，`TELOP_WIN`+17 行按锁存显示。
+    ///
+    /// 文本块入口 `sub_424530` 的尾部 `0x00424927 push 5` 之后就是
+    /// `call sub_427480(1)`（`GA_chs_window.c:28233`），所以旁白页一开始小头像就和
+    /// `FACE_WIN` 一起 `Show(0)`。判据统一在 [`AdvScene::miniface_visible`]。
     #[test]
-    fn narration_page_with_face_still_draws_miniface() {
+    fn narration_page_with_face_hides_miniface_with_face_win() {
         let mut scene = make_scene("IDS0001:{\n\\Face(221)\n@0(\n旁白台词\n@@)\n}/");
         assert_eq!(scene.driver.state().dialogue_kind, "0");
         scene.face_layer.observe(scene.driver.state().face_id);
         scene.face_layer.loaded(221);
         scene.face_tex = Some(rt_gfx::TextureId(100));
+        assert!(scene.text_latched, "前提：旁白页锁存为 1");
+        assert!(
+            !scene.miniface_visible(),
+            "旁白页：小头像与 FACE_WIN 框同隐（sub_427480 的 7 对象组在 adv+0x25CC==0 时全 Show(0)）"
+        );
 
         let mut sprites = Vec::new();
         scene.emit_ui_overlay_sprites(&mut sprites);
         assert!(
-            sprites.iter().any(|s| s.texture == rt_gfx::TextureId(100)),
-            "旁白页若带 \\Face(221) 仍应绘制小头像（sub_411480）"
+            !sprites.iter().any(|s| s.texture == rt_gfx::TextureId(100)),
+            "旁白页即便带 \\Face(221)，小头像也不得绘制（旧断言引用的 sub_411480 是另一个类的函数）"
         );
+        // `\Face` 的记账没被闸门破坏：请求仍在，只是此刻不上屏。
+        assert_eq!(scene.face_layer.requested(), Some(221));
+        assert_eq!(scene.face_layer.drawable(), Some(221));
     }
 
     #[test]
@@ -18069,7 +18215,7 @@ mod eyecatch_scene_tests {
     /// 带真资源入口的 `AdvScene`（生产路径起过场需要 `Assets` 读 `.rat`）。
     ///
     /// 与 `super::tests::make_scene` 只差 `assets: Some(...)` 一个字段。
-    fn make_scene_with_assets(src: &str, assets: crate::assets_source::Assets) -> AdvScene {
+    pub(super) fn make_scene_with_assets(src: &str, assets: crate::assets_source::Assets) -> AdvScene {
         let script = scn_parser::parse(src).expect("测试脚本应能解析");
         let mut driver = adv_driver::AdvDriver::new(script);
         driver.start_first().expect("测试脚本应能启动");
@@ -18161,11 +18307,16 @@ mod eyecatch_scene_tests {
         );
 
         // 无窗口环境：同一份 `.rat`、贴图句柄为空（时间轴/相位与生产同一份代码）。
+        // 尺寸表按真容器里的贴图头填（`pebtn*.t32` 172×36 等），这样按钮命中可算。
+        let table = {
+            let eye = scene.eyecatch.as_ref().expect("刚断言过");
+            eye.real_table(scene.assets.as_ref().expect("带 assets 构造"))
+        };
         scene
             .eyecatch
             .as_mut()
             .expect("刚断言过")
-            .attach_gpu_free_scene();
+            .attach_gpu_free_scene_with_table(table.clone());
 
         // ---- 过场期间：ADV 冻住（驱动/显示层都不动），输入不穿透 ----
         let frozen_lines = scene.driver.state().lines.clone();
@@ -18207,12 +18358,90 @@ mod eyecatch_scene_tests {
             "过场在屏时直接调 advance() 不许让驱动层再取指"
         );
 
-        // ---- 自动播完 → 回 ADV 继续（消费 deferred outcome：L2 显示出来） ----
+        // ---- docs/126：入场到 fade_in 后**停在静止帧等按钮**，不自动播完 ----
         let mut frames = 0;
-        while scene.eyecatch.is_some() {
+        while !scene.eyecatch.as_ref().expect("还在屏").is_at_rest() {
+            assert!(scene.busy(), "入场阶段（还没到 fade_in）必须保活帧循环");
             scene.tick(0.016);
             frames += 1;
-            assert!(frames < 10_000, "过场必须能自己播完（否则 ADV 永久冻死）");
+            assert!(frames < 10_000, "入场必须能到 fade_in 静止帧");
+            assert!(scene.eyecatch.is_some(), "入场没完不许结束过场");
+        }
+        assert!(scene.pages_shown == pages_before, "到静止帧时 deferred 仍未消费");
+        assert!(!scene.busy(), "停在静止帧等按钮 → busy=false（宿主 anim.set(false)）");
+        let rest_phase = scene.eyecatch.as_ref().unwrap().phase();
+        assert_eq!(rest_phase, eyecatch_scene::Phase::PlayingIn);
+        // 静止后长 tick 3000 帧（≈48 s）：不许自动淡出 / 不许自动回 ADV。
+        for _ in 0..3000 {
+            scene.tick(0.016);
+            assert!(scene.eyecatch.is_some(), "静止等按钮期间绝不许自动播完");
+        }
+        {
+            let eye = scene.eyecatch.as_ref().unwrap();
+            assert_eq!(eye.phase(), eyecatch_scene::Phase::PlayingIn, "仍在静止帧等按钮");
+            assert!(!eye.busy(), "仍然静止（不 busy）");
+        }
+        assert_eq!(scene.pages_shown, pages_before, "没按按钮 ⇒ deferred 仍未消费");
+        assert!(scene.take_scene_request().is_none(), "没按按钮 ⇒ 没有场景请求");
+
+        // ---- 真按钮表：点 108（真实的 buttonID，由 `.rat` obj4 给出）----
+        // 命中点由真实尺寸表 + `.rat` 关键帧算出的四边形中心（不是硬编码坐标）。
+        let (bx, by) = {
+            let eye = scene.eyecatch.as_ref().unwrap();
+            let rat = eye.rat().clone();
+            let plan = rt_rat_scene::plan_frame_dual_with_prm(
+                &rat,
+                u32::from(rat.fade_in),
+                0,
+                &table,
+                &rt_rat_scene::PrmTable::new(),
+            );
+            let quad = plan
+                .visible_quads()
+                .into_iter()
+                .find(|q| rat.objects()[q.source_object].button_id == 108)
+                .expect("fade_in 静止帧必须画出 buttonID=108 的按钮四边形");
+            (
+                quad.dest.x as f32 + quad.dest.w as f32 / 2.0,
+                quad.dest.y as f32 + quad.dest.h as f32 / 2.0,
+            )
+        };
+        scene.handle(InputEvent::Click { x: bx, y: by });
+        assert_eq!(
+            scene.pages_shown, pages_before,
+            "点击只写请求，不直接推进 ADV（要等 108 的退场播完）"
+        );
+        let request = scene
+            .take_scene_request()
+            .expect("eyecatch 的 108 必须经 AdvSession::take_scene_request 交出请求");
+        assert_eq!(request.kind, crate::modes::router::SceneKind::Dialog);
+        assert_eq!(
+            request.dialog,
+            Some(crate::modes::router::DialogVariant::GoNext),
+            "108 → {{4,3,1,5}} dialog go_next"
+        );
+        assert!(scene.take_scene_request().is_none(), "请求取走一次就没了（一次性）");
+        // 宿主此时会 `OpenAdvOverlay`（这里在 AdvScene 层直接模拟「叠层关闭回 suspended ADV」）：
+        // eyecatch 仍在原位、next_requested 挂着；回来后的第一 tick 才开始 SetEffect(2)。
+        {
+            let eye = scene.eyecatch.as_ref().unwrap();
+            assert!(eye.next_requested(), "108 置 flags|=1，等下一 tick 消费");
+            assert_eq!(eye.phase(), eyecatch_scene::Phase::PlayingIn, "还没 tick：相位未变");
+            assert!(scene.busy(), "next_requested 挂着 → 必须保活（否则淡出永不开始）");
+        }
+        // ---- 淡出 → Finished → 回 ADV（消费 deferred outcome：L2 显示出来） ----
+        scene.tick(0.016);
+        assert_eq!(
+            scene.eyecatch.as_ref().unwrap().phase(),
+            eyecatch_scene::Phase::PlayingOut,
+            "回来后的第一 tick：flags&1 被消费 → SetEffect(2)"
+        );
+        let mut frames = 0;
+        while scene.eyecatch.is_some() {
+            assert!(scene.busy(), "淡出段必须保活帧循环");
+            scene.tick(0.016);
+            frames += 1;
+            assert!(frames < 10_000, "点 108 之后过场必须能播完（否则 ADV 永久冻死）");
         }
         assert!(frames > 0);
         assert!(
@@ -19691,5 +19920,967 @@ mod load_backlog_restore_tests {
             scene.driver.state().lines, new2_lines,
             "回跳读档后的新页后继续读 = 原先的下一页"
         );
+    }
+}
+
+#[cfg(test)]
+mod transition_binding_tests {
+    //! 2026-12-17 维护者反馈（`docs/125-转场清锁存显隐绑定与rat挂屏Backlog.md`）：
+    //!
+    //! 1. 转场/章节卡/参数窗/`\gFade(1,…)` **清锁存**（`adv+0x25CD`）时，小头像、
+    //!    A/B 按钮栏（含 Auto `l` 动画层、▼ 翻页光标）必须跟文本框、文字一起隐藏；
+    //!    旧实现拿瞬时量 `!st.lines.is_empty()` 判按钮/▼、小头像只看 `\Face` 号，
+    //!    于是锁存清了、旧 `lines` 还在 ⇒ 框和字没了，头像和三枚按钮还浮着。
+    //! 2. RAT 动画放完、仍挂在屏上时，Backlog 必须能开（动画播放中不能）。
+    //!    旧 `adv_state()` 用 `rat_busy()`（槽里有没有对象）当阻塞判据，
+    //!    屏上留着 `.rat` 就永远开不了 Backlog。原版阻塞的是状态 18
+    //!    （`sub_423FF0(this, 18)` 置、`sub_423FD0` 清，即 `0xF264` = `anim_flag`）。
+    //!
+    //! # 全部走生产判据
+    //!
+    //! 这里不重算任何显隐公式：按钮走 `button_visibility()`、▼ 走 `show_page_cursor()`、
+    //! 小头像走 `miniface_visible()` / `emit_miniface_sprite()`、点击走
+    //! `handle_button_click()`（同一个 `button_visibility()`）、Backlog 走
+    //! `adv_state()` / `open_backlog()`。改回旧判据这些测试必须变红（变异见 docs/125）。
+
+    use super::*;
+
+    fn make_scene(src: &str) -> AdvScene {
+        super::tests::make_scene(src)
+    }
+
+    /// 合成按钮表：A 组 Auto/↕/✕ 的 normal/f + Auto 的 `l` 层（id 8）。
+    /// 资源身份由 `ui_buttons::auto_loop_layer_id(Group::A) == 8` 决定，
+    /// 与 `auto_layer_targets_follow_auto_on_and_hover` 用同一套合成表。
+    /// 每枚按钮 16×16（`insert_for_test` 的默认尺寸）。
+    fn install_buttons(scene: &mut AdvScene) {
+        let rows = [
+            (1u32, "pabtn03.t32", 4384u32),
+            (2, "pabtn04.t32", 4384),
+            (3, "pabtn05.t32", 4384),
+            (5, "pabtn03f.t32", 4386),
+            (6, "pabtn04f.t32", 4386),
+            (7, "pabtn05f.t32", 4386),
+            (8, "pabtn03l.tan", 4385),
+        ];
+        let mut set = ui_buttons::ButtonSet::default();
+        for (id, res, prio) in rows {
+            set.insert_for_test(id, res, 500 + id as i32 * 20, 400, prio);
+        }
+        scene.buttons = Some(set);
+        for (i, (_, res, _)) in rows.iter().enumerate() {
+            scene
+                .button_tex
+                .insert((*res).to_string(), rt_gfx::TextureId(200 + i as u32));
+        }
+    }
+
+    /// 装一张「状态机正在显示」的小头像（`showing = Some(1)` + 一张假贴图句柄）。
+    fn install_miniface(scene: &mut AdvScene) {
+        scene.face_layer.observe(Some(1));
+        scene.face_layer.loaded(1);
+        scene.face_tex = Some(rt_gfx::TextureId(90));
+        scene.face_pos = Some((10.0, 370.0));
+    }
+
+    fn emit_miniface_count(scene: &AdvScene) -> usize {
+        let mut sprites = Vec::new();
+        scene.emit_miniface_sprite(&mut sprites, (face::MINIFACE_WIDTH, face::MINIFACE_HEIGHT));
+        sprites.len()
+    }
+
+    fn emit_buttons_count(scene: &AdvScene) -> usize {
+        let mut sprites = Vec::new();
+        scene.emit_button_sprites(&mut sprites);
+        sprites.len()
+    }
+
+    // ── ① 按钮栏 / Auto 动画层 / ▼ 光标：锁存，不是瞬时 lines ───────────────
+
+    #[test]
+    fn pure_visibility_uses_latch_and_keeps_choice_and_backlog_branches() {
+        use ui_buttons::Visible;
+        // 普通对白：锁存 0 ⇒ 全隐；锁存 1 ⇒ A 组。
+        assert_eq!(
+            adv_button_visibility(GameMode::Story, true, false, false, false, false, "1"),
+            Visible::NONE,
+            "锁存 0 ⇒ 哪怕 finished=false/choice=false 也不许画按钮组"
+        );
+        assert_eq!(
+            adv_button_visibility(GameMode::Story, true, false, false, true, false, "1"),
+            Visible {
+                a: true,
+                b: false,
+                c: false
+            }
+        );
+        // 旁白：锁存 1 ⇒ B 组；锁存 0 ⇒ 无。
+        assert_eq!(
+            adv_button_visibility(GameMode::Story, true, false, false, true, false, "0"),
+            Visible {
+                a: false,
+                b: true,
+                c: false
+            }
+        );
+        assert_eq!(
+            adv_button_visibility(GameMode::Story, true, false, false, false, false, "0"),
+            Visible::NONE
+        );
+        // 选项态（`adv+0x130 == 6`）：`sub_42B210` 跳过锁存检查 ⇒ 锁存 0 也显示 A/B 尾槽。
+        for (kind, want) in [
+            (
+                "1",
+                Visible {
+                    a: true,
+                    b: false,
+                    c: false,
+                },
+            ),
+            (
+                "0",
+                Visible {
+                    a: false,
+                    b: true,
+                    c: false,
+                },
+            ),
+        ] {
+            assert_eq!(
+                adv_button_visibility(GameMode::Story, true, false, false, false, true, kind),
+                want,
+                "choice(6) 不看锁存（dialogue_kind={kind}）"
+            );
+        }
+        // Backlog（`adv+0x130 == 0x10`）：跳过锁存 ⇒ C 组。
+        for kind in ["0", "1"] {
+            assert_eq!(
+                adv_button_visibility(GameMode::Story, true, true, false, false, false, kind),
+                Visible {
+                    a: false,
+                    b: false,
+                    c: true
+                },
+                "Backlog(0x10) 不看锁存（dialogue_kind={kind}）"
+            );
+        }
+        // 玩家藏 UI：仍然 NONE（`visible_ui == 0`，优先于一切）。
+        assert_eq!(
+            adv_button_visibility(GameMode::Story, false, false, false, true, true, "1"),
+            Visible::NONE
+        );
+    }
+
+    /// ★ 锁存清 0、旧 `lines` 还在 ⇒ A 组三枚按钮 / Auto `l` 层 / ▼ 光标 / 点击命中 全没；
+    /// 锁存恢复 1 ⇒ 全回来（对照）。
+    #[test]
+    fn cleared_latch_hides_button_bar_auto_layer_and_page_cursor_while_lines_remain() {
+        use ui_buttons::Visible;
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n}/");
+        install_buttons(&mut scene);
+        scene.typing.skip_page();
+        scene.handle(InputEvent::ToggleAuto);
+        assert!(scene.auto_mode, "前提：Auto 已开");
+
+        // 对照：锁存 1 时一切都在。
+        assert!(scene.text_latched);
+        assert!(
+            !scene.driver.state().lines.is_empty(),
+            "前提：台词槽有字"
+        );
+        assert_eq!(
+            scene.button_visibility(),
+            Visible {
+                a: true,
+                b: false,
+                c: false
+            }
+        );
+        assert!(scene.show_page_cursor());
+        assert_eq!(
+            scene.auto_layer_targets(scene.button_visibility()),
+            vec![(ui_buttons::Group::A, "pabtn03l.tan".to_owned())],
+            "前提：锁存 1 时 Auto 的 l 层有目标"
+        );
+        assert_eq!(emit_buttons_count(&scene), 3, "前提：A 组三枚按钮都真的 push");
+
+        // 只清锁存 —— 旧 lines 一个字节都不动（`\Chapter` / `\ParamWin` / 切场 / `\gFade(1,…)` 的形状）。
+        scene.text_latched = false;
+        assert!(
+            !scene.driver.state().lines.is_empty(),
+            "前提：旧台词槽仍在（瞬时量没变）"
+        );
+        assert_eq!(
+            scene.button_visibility(),
+            Visible::NONE,
+            "锁存 0 ⇒ A/B 组全隐（原版 sub_42B210: visible_ui && adv+0x25CD != 0）"
+        );
+        assert!(
+            !scene.show_page_cursor(),
+            "锁存 0 ⇒ ▼ 必须消失（flags[0] 的置位要求 adv+0x25CD != 0）"
+        );
+        assert!(
+            scene.auto_layer_targets(scene.button_visibility()).is_empty(),
+            "锁存 0 ⇒ Auto l 动画层没有目标（组不可见）"
+        );
+        assert_eq!(
+            emit_buttons_count(&scene),
+            0,
+            "锁存 0 ⇒ 静态按钮一个都不 push"
+        );
+
+        // 同一位置点击不得命中：`handle_button_click` 用同一个 `button_visibility()`。
+        // Auto 合成按钮顶点 (520,400)、16×16 ⇒ 取 (524,404)。
+        scene.mouse_pos = Some((524.0, 404.0));
+        assert!(
+            !scene.handle_button_click(524.0, 404.0),
+            "锁存 0 时按钮不可命中（否则会点到看不见的 Auto）"
+        );
+        assert!(scene.auto_mode, "未命中不得把 Auto 关掉");
+
+        // 对照：锁存恢复 1 ⇒ 按钮栏 / Auto l 层 / ▼ 全回来。
+        scene.text_latched = true;
+        // 指针先移开 Auto（悬停时 l 层按原版隐藏、改显 f，别让它干扰对照）
+        scene.mouse_pos = Some((200.0, 200.0));
+        assert_eq!(
+            scene.button_visibility(),
+            Visible {
+                a: true,
+                b: false,
+                c: false
+            }
+        );
+        assert!(scene.show_page_cursor(), "锁存恢复 ⇒ ▼ 回来");
+        assert_eq!(
+            scene.auto_layer_targets(scene.button_visibility()).len(),
+            1,
+            "锁存恢复 ⇒ Auto l 层回来（auto_mode 本身没被清）"
+        );
+        assert_eq!(emit_buttons_count(&scene), 3, "锁存恢复 ⇒ 三枚按钮回来");
+        assert!(
+            scene.handle_button_click(524.0, 404.0),
+            "锁存恢复 ⇒ 同一位置点击命中 Auto"
+        );
+        assert!(!scene.auto_mode, "命中 Auto 后确实切换了 auto 状态");
+    }
+
+    // ── ② 小头像：与 FACE_WIN 框同生同死，且不破坏加载状态机 ──────────────
+
+    #[test]
+    fn miniface_sprite_follows_face_win_latch_and_keeps_loading_state() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nPage 1\n@@)\n}/");
+        install_miniface(&mut scene);
+        assert!(scene.text_latched);
+        assert!(scene.miniface_visible(), "锁存 1 的普通对白页：FACE_WIN 开");
+        assert_eq!(emit_miniface_count(&scene), 1, "锁存 1 ⇒ 小头像 sprite 上屏");
+
+        // 清锁存（旧 lines 仍在，状态机 showing 也还在）⇒ 不 push。
+        scene.text_latched = false;
+        assert!(
+            !scene.driver.state().lines.is_empty(),
+            "前提：台词槽仍在"
+        );
+        assert!(
+            !scene.miniface_visible(),
+            "锁存 0 ⇒ 小头像与 FACE_WIN 框同隐（原版 sub_427480 的 7 对象组）"
+        );
+        assert_eq!(
+            emit_miniface_count(&scene),
+            0,
+            "锁存 0 ⇒ 不 push 小头像 sprite（旧实现仍画 ⇒ 玩家报的「框没了头像还在」）"
+        );
+        // 加载状态机不受闸门影响：`\Face` 的记账/贴图都保留，恢复时立即可画。
+        assert_eq!(
+            scene.face_layer.drawable(),
+            Some(1),
+            "observe/loaded 的记账不得被显示闸门破坏"
+        );
+        assert!(
+            scene.face_tex.is_some(),
+            "贴图句柄跨隐藏保留（不因隐藏而丢）"
+        );
+
+        // 锁存恢复 ⇒ 同一张贴图立刻重新上屏。
+        scene.text_latched = true;
+        assert!(scene.miniface_visible());
+        assert_eq!(emit_miniface_count(&scene), 1, "锁存恢复 ⇒ 小头像回来");
+
+        // 旁白页（@0(）即便锁存为 1，FACE_WIN 也是藏的 ⇒ 小头像不显示（同一个判据）。
+        let mut narr = make_scene("IDS0001:{\n@0(\n旁白\n@@)\n}/");
+        install_miniface(&mut narr);
+        assert!(narr.text_latched, "前提：旁白页锁存为 1");
+        let face_win = narr
+            .dialogue_window_visibility()
+            .iter()
+            .find(|(key, _)| *key == "FACE_WIN")
+            .map(|(_, shown)| *shown)
+            .expect("FACE_WIN 必须在返回值里");
+        assert!(!face_win, "前提：旁白页 FACE_WIN 关");
+        assert!(!narr.miniface_visible(), "小头像判据 = FACE_WIN 那一格");
+        assert_eq!(
+            emit_miniface_count(&narr),
+            0,
+            "小头像与 FACE_WIN 框同生同死（旁白页不画）"
+        );
+    }
+
+    // ── ③ `\Chapter` 章节卡在屏：按钮 / ▼ / 小头像全不画；卡片结束恢复 ──────
+
+    #[test]
+    fn chapter_card_hides_buttons_cursor_and_miniface_then_restores_after_card() {
+        use ui_buttons::Visible;
+        let mut scene =
+            make_scene("IDS0001:{\n@1(\nL1\n@@)\n\\Chapter(3)\n@1(\nL2\n@@)\n}/");
+        install_buttons(&mut scene);
+        install_miniface(&mut scene);
+        scene.typing.skip_page();
+        scene.handle(InputEvent::ToggleAuto);
+        assert!(scene.auto_mode);
+
+        // 对照（卡片前）：A 组 + Auto l 层 + ▼ + 小头像全在。
+        assert_eq!(
+            scene.button_visibility(),
+            Visible {
+                a: true,
+                b: false,
+                c: false
+            }
+        );
+        assert!(scene.show_page_cursor());
+        assert_eq!(scene.auto_layer_targets(scene.button_visibility()).len(), 1);
+        assert_eq!(emit_miniface_count(&scene), 1);
+        assert_eq!(emit_buttons_count(&scene), 3);
+
+        // 把脚本推到 `\Chapter` 被消费（`Advance::FrameCost`）。
+        for _ in 0..50 {
+            if scene.driver.state().chapter_title.is_some() {
+                break;
+            }
+            scene.advance();
+        }
+        assert_eq!(scene.driver.state().chapter_title, Some(3), "前提：\\Chapter 已被消费");
+        assert!(
+            !scene.text_latched,
+            "\\Chapter = sub_425370(0)（0x42537A mov byte [esi+0x25CD],0）⇒ 锁存必须清 0"
+        );
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L1".to_owned()],
+            "前提：旧台词仍挂在 st.lines 上（旧判据 !st.lines.is_empty() 此刻仍为真）"
+        );
+
+        // 卡片起之前（advance 之后立即）就已经必须全隐。
+        assert_eq!(scene.button_visibility(), Visible::NONE);
+        assert!(!scene.show_page_cursor());
+        assert!(scene.auto_layer_targets(scene.button_visibility()).is_empty());
+        assert_eq!(emit_buttons_count(&scene), 0);
+        assert_eq!(emit_miniface_count(&scene), 0);
+
+        // 装上真卡的同形替身（合成 `.rat`，无 GPU）并推过入场+静止段。
+        let rat = crate::modes::minimal::synthetic_rat(&["pkbase00.tbm"], 183, 20, 44);
+        scene.chapter_card = Some(chapter_card::ChapterCard::for_test(
+            3,
+            "pkscr03.rat",
+            rat,
+        ));
+        scene.chapter_card_started = true;
+        for _ in 0..40 {
+            scene.tick(0.016);
+            assert!(scene.chapter_card.is_some(), "前提：40 帧卡还在屏");
+            assert!(!scene.text_latched, "卡片在屏锁存保持 0");
+            assert_eq!(
+                scene.button_visibility(),
+                Visible::NONE,
+                "卡片在屏：三枚按钮（含 Auto l 层）不得画出"
+            );
+            assert!(!scene.show_page_cursor(), "卡片在屏：▼ 不得画出");
+            assert!(
+                scene.auto_layer_targets(scene.button_visibility()).is_empty(),
+                "卡片在屏：Auto l 层不得画出"
+            );
+            assert_eq!(emit_buttons_count(&scene), 0, "卡片在屏：按钮 sprite 数 0");
+            assert!(
+                !scene.miniface_visible(),
+                "卡片在屏：小头像与 FACE_WIN 同隐"
+            );
+            assert_eq!(emit_miniface_count(&scene), 0, "卡片在屏：小头像 sprite 数 0");
+        }
+
+        // 推完卡片 → 新页 L2 到达 ⇒ 按钮栏 / ▼ / 小头像全回来。
+        let mut frames = 0;
+        while scene.chapter_card.is_some() && frames < 10_000 {
+            scene.tick(0.016);
+            frames += 1;
+        }
+        assert!(scene.chapter_card.is_none(), "卡片必须能自己结束");
+        for _ in 0..20 {
+            scene.tick(0.016);
+            if scene.driver.state().lines.iter().any(|l| l == "L2") && scene.text_latched {
+                break;
+            }
+        }
+        assert!(
+            scene.driver.state().lines.iter().any(|l| l == "L2"),
+            "卡片结束后脚本必须恢复推进（到 L2）；实际 {:?}",
+            scene.driver.state().lines
+        );
+        assert!(scene.text_latched, "新页到达 ⇒ 锁存重新置 1");
+        assert_eq!(
+            scene.button_visibility(),
+            Visible {
+                a: true,
+                b: false,
+                c: false
+            },
+            "卡片结束 ⇒ A 组按钮恢复"
+        );
+        scene.typing.skip_page();
+        assert!(scene.show_page_cursor(), "卡片结束 + 本页打完 ⇒ ▼ 恢复");
+        assert!(scene.auto_mode, "Auto 开关本身没被隐藏清掉");
+        assert_eq!(
+            scene.auto_layer_targets(scene.button_visibility()).len(),
+            1,
+            "卡片结束 ⇒ Auto l 层恢复"
+        );
+        assert_eq!(emit_buttons_count(&scene), 3, "卡片结束 ⇒ 三枚按钮恢复");
+        assert!(scene.miniface_visible(), "卡片结束 ⇒ 小头像判据恢复");
+        assert_eq!(emit_miniface_count(&scene), 1, "卡片结束 ⇒ 小头像恢复");
+    }
+
+    // ── ④ RAT 挂屏时的 Backlog：真阻塞判据是 anim_flag，不是槽里有对象 ──────
+
+    /// ★ `\RatShow(0,1,…)` 的动画**到点放行后**，槽还挂在屏上（`active_slots()` 非空）：
+    /// Backlog 必须能开；而 `rat_busy()`（`sub_42A360(0x10)`）仍然为真（另一条语义）。
+    #[test]
+    fn backlog_opens_after_rat_animation_ends_while_slot_stays_on_screen() {
+        use ui_buttons::Visible;
+        let mut scene = make_scene("IDS0001:{\n@1(\n第一句\n@@)\n}/");
+        scene.typing.skip_page();
+        assert_eq!(scene.adv_state(), 5, "前提：正常一页 = 5");
+        assert!(!scene.backlog.is_empty(), "前提：历史非空");
+
+        // 测试桩模拟 `\RatShow(0,1,73)`：槽 0 有场景 + anim_flag=1 + ceiling=1 + counter=0。
+        scene.rat_layer.install_slot_for_test(0, true);
+        assert!(
+            scene.rat_layer.active_slots().iter().any(|(s, _)| *s == 0),
+            "前提：槽 0 在屏"
+        );
+        assert!(scene.rat_busy(), "前提：rat_busy()（sub_42A360 语义）= 有活跃槽 = true");
+        assert!(
+            scene.rat_layer.waiting(),
+            "前提：anim_flag=1（原版 adv+0x130 = 18：sub_423FF0(this,18) 后尚未到点）"
+        );
+        assert_eq!(
+            scene.adv_state(),
+            3,
+            "动画未到点：adv_state 必须不是 5/6（不得白名单放行）"
+        );
+        scene.open_backlog();
+        assert!(
+            !scene.in_backlog,
+            "动画未到点时 Backlog 不得打开（原版状态 18 不在 5|6 白名单）"
+        );
+
+        // 推一帧：counter 1 >= ceiling 1 ⇒ sub_42A250 到点 ⇒ sub_423FD0 放行（state ← 1）
+        // 并清 0xF264；**对象仍留在屏上**（等 \RatClear）。
+        scene.tick(0.016);
+        assert!(
+            scene.rat_layer.active_slots().iter().any(|(s, _)| *s == 0),
+            "到点只放行脚本，.rat 仍挂在屏上继续播淡入（0x42A2D7 只清 RAT 号）"
+        );
+        assert!(
+            scene.rat_busy(),
+            "槽里仍有对象 ⇒ rat_busy() / sub_42A360(0x10) 语义必须保持 true（未改）"
+        );
+        assert!(
+            !scene.rat_layer.waiting(),
+            "到点后 0xF264=0（anim_flag 清掉）"
+        );
+        assert_eq!(scene.adv_state(), 5, "放行后页面状态回到 5");
+
+        // ★ 用户报告的主场景：动画放完、rat 挂在屏上 ⇒ Backlog 必须开。
+        scene.open_backlog();
+        assert!(
+            scene.in_backlog,
+            "动画放完且 .rat 仍挂屏 ⇒ Backlog 必须能开（旧实现被 rat_busy 永远挡住）"
+        );
+        assert_eq!(scene.adv_state(), 16, "进 Backlog 后状态 16");
+        assert_eq!(
+            scene.button_visibility(),
+            Visible {
+                a: false,
+                b: false,
+                c: true
+            },
+            "Backlog 可交互：C 组按钮可见（同一 button_visibility）"
+        );
+        // sub_42A360(0x10) 的另一条语义保持：有活跃槽时 toggle UI 仍被拒。
+        scene.set_ui_visible(false);
+        assert!(
+            scene.ui_visible,
+            "有活跃 rat 槽时 sub_42A360(0x10) 仍拒绝切换 UI（本次没改这条）"
+        );
+        // 关掉再开仍然可以（不是一次性侥幸）。
+        scene.close_backlog();
+        assert!(!scene.in_backlog);
+        assert_eq!(scene.adv_state(), 5, "关 Backlog 后页面仍是 5（rat 还在屏）");
+        scene.open_backlog();
+        assert!(scene.in_backlog, "rat 仍挂屏时关掉 Backlog 必须还能再开");
+    }
+
+    /// ★ `\RatShow(…, 0, …)` 不改状态 ⇒ 屏上有 rat 也能开；`\RatClear(_,1)` 淡出期间
+    /// 又写状态 18（anim_flag=1）⇒ 不能开；到点后又能开。
+    #[test]
+    fn rat_clear_fade_blocks_backlog_until_ceiling_reached_and_show_without_flag_never_blocks() {
+        let mut scene = make_scene("IDS0001:{\n@1(\n第一句\n@@)\n}/");
+        scene.typing.skip_page();
+
+        // `\RatShow(0, 0, …)`：参数 1 == 0 分支不调 sub_423FF0(18)（0x429F76 起）⇒ 状态不变。
+        scene.rat_layer.install_slot_for_test(0, false);
+        assert!(scene.rat_busy(), "槽里有对象");
+        assert!(!scene.rat_layer.waiting(), "flag=0 ⇒ anim_flag=0");
+        assert_eq!(scene.adv_state(), 5, "flag=0 的 RatShow 不阻塞脚本");
+        scene.open_backlog();
+        assert!(scene.in_backlog, "只是挂着一张 rat、没有动画在等 ⇒ Backlog 能开");
+        scene.close_backlog();
+
+        // `\RatClear(0, 1)`：counter=2、ceiling=3、anim_flag=1，并调 sub_423FF0(this,18)（0x42A160）。
+        scene.rat_layer.clear(0, true);
+        assert!(scene.rat_layer.waiting(), "淡出开始 ⇒ anim_flag=1");
+        assert_eq!(
+            scene.adv_state(),
+            3,
+            "\\RatClear(_,1) 期间原版状态 18 ⇒ 不在 5/6 白名单"
+        );
+        scene.open_backlog();
+        assert!(!scene.in_backlog, "rat 淡出动画中 Backlog 不得打开");
+
+        // 下一 tick：counter 2→3 >= ceiling 3 ⇒ 到点，sub_423FD0 放行。
+        scene.tick(0.016);
+        assert!(!scene.rat_layer.waiting(), "到点清 anim_flag");
+        assert_eq!(scene.adv_state(), 5, "到点后恢复页面状态");
+        scene.open_backlog();
+        assert!(scene.in_backlog, "淡出到点后（rat 仍可能还在淡出画面里）Backlog 能开");
+    }
+
+    /// `\RatWait` 按机器码**不**写状态、只设某槽 ceiling 并清 `0xF264` ⇒ 它本身不构成阻塞。
+    /// 这条钉住「阻塞来自 `\RatShow(_,1,_)` / `\RatClear(_,1)` 的 `sub_423FF0(18)`」。
+    #[test]
+    fn rat_wait_itself_clears_the_blocking_flag_per_machine_code() {
+        let mut scene = make_scene("IDS0001:{\n@1(\n第一句\n@@)\n}/");
+        scene.typing.skip_page();
+        scene.rat_layer.install_slot_for_test(0, true);
+        assert_eq!(scene.adv_state(), 3, "前提：RatShow(_,1,_) 后尚未到点");
+
+        // `\RatWait(0, 1)`：ceiling=3、anim_flag=0（0x42A22D mov byte [esi+0xF264],0）。
+        scene.rat_layer.wait(0, 1);
+        assert_eq!(scene.rat_layer.ceiling(0), 3, "wait 设该槽 ceiling = 3");
+        assert!(!scene.rat_layer.waiting(), "wait 清全局动画标志 0xF264");
+        assert_eq!(
+            scene.adv_state(),
+            5,
+            "\\RatWait 不写 adv+0x130（sub_42A1E0 全文没有写状态）⇒ 它本身不是阻塞"
+        );
+        scene.open_backlog();
+        assert!(
+            scene.in_backlog,
+            "anim_flag 已被 RatWait 清 0 ⇒ 按本移植的等价判据不阻塞"
+        );
+    }
+
+    /// 转场/淡变（`transition_in_progress`）仍然挡住 Backlog —— 与 rat 判据互不影响。
+    #[test]
+    fn transition_still_blocks_backlog_even_when_rat_is_done() {
+        let mut scene = make_scene("IDS0001:{\n@1(\n第一句\n@@)\n}/");
+        scene.typing.skip_page();
+        scene.rat_layer.install_slot_for_test(0, true);
+        scene.tick(0.016);
+        assert!(!scene.rat_layer.waiting(), "前提：rat 动画已到点、槽仍挂屏");
+        assert_eq!(scene.adv_state(), 5);
+
+        scene.apply_advance(adv_driver::Advance::Transition { ms: 800 });
+        assert!(scene.transition_in_progress(), "前提：过渡挂着");
+        assert_eq!(scene.adv_state(), 3, "转场中仍是 3（不得 5/6）");
+        scene.open_backlog();
+        assert!(!scene.in_backlog, "转场中 Backlog 必须仍打不开");
+        assert!(scene.transition_pending, "过渡没被 open 顺手清掉");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// docs/126：eyecatch 的按钮 104..108 → AdvScene::take_scene_request → 宿主 OpenAdvOverlay
+// ---------------------------------------------------------------------------
+
+/// 钉住 [`AdvScene`] 与过场按钮的**接线**（docs/126）：
+///
+/// * 真 `.rat` 的 104..108 命中 → [`crate::modes::eyecatch::EyecatchOutcome`] 的请求 →
+///   经 `AdvSession::take_scene_request()` 交出（与暂停菜单的 Load/Save/Config 同一出口）；
+/// * 点中之后过场仍在原位（宿主 `OpenAdvOverlay` 把它挂进 `suspended_adv`；叠层回
+///   `OverlayBackToAdv` 后继续 tick）；
+/// * 点空白 / 键盘 / 裸点击不产出请求、不推进；`acted` 只在同一 tick 内拒收第二击；
+/// * 第 1 章（用户 2026-12-17 报告：`gadat001.pak#29` 的 `w098 = 1`）与第 2..10 章
+///   一样停在静止帧等按钮；只有 108 之后才淡出 → Finished → `advance()` 消费 deferred。
+///
+/// 无 GPU：真资源入口 + `EyecatchScene::attach_gpu_free_scene_with_table`（贴图句柄为空、
+/// 同一份 `.rat`、按真容器贴图头填的尺寸表），命中/四边形走生产代码。
+#[cfg(test)]
+mod eyecatch_buttons_tests {
+    use super::eyecatch_scene_tests::make_scene_with_assets;
+    use super::*;
+    use rt_rat_scene::{PrmTable, TextureTable};
+
+    /// 起一张真资源过场（`\Exit(5)`，`w098 = chapter`），挂上带真实尺寸表、无句柄的
+    /// `RatScene`，推进到 `fade_in` 静止帧。返回 `(scene, table, pages_before)`。
+    fn scene_at_rest(chapter: i64) -> Option<(AdvScene, TextureTable, u32)> {
+        let assets = crate::assets_source::Assets::open_default().ok()?;
+        let src = format!(
+            concat!(
+                "IDS0001:{{\n",
+                "@1(\nL1\n@@)\n",
+                "w098 = {}\n",
+                "w101 = 0\n",
+                "\\Exit(5)\n",
+                "@1(\nL2\n@@)\n",
+                "}}/"
+            ),
+            chapter
+        );
+        let mut scene = make_scene_with_assets(&src, assets);
+        let pages_before = scene.pages_shown;
+        scene.advance();
+        assert!(scene.eyecatch.is_some(), "w098={chapter}：`\\Exit(5)` 必须起过场");
+        assert_eq!(
+            scene.eyecatch.as_ref().unwrap().chapter(),
+            chapter,
+            "章号进取自 `w098 = {chapter}`"
+        );
+        let table = {
+            let eye = scene.eyecatch.as_ref().unwrap();
+            eye.real_table(scene.assets.as_ref().expect("带 assets 构造"))
+        };
+        scene
+            .eyecatch
+            .as_mut()
+            .unwrap()
+            .attach_gpu_free_scene_with_table(table.clone());
+        let mut frames = 0;
+        while !scene.eyecatch.as_ref().unwrap().is_at_rest() {
+            scene.tick(0.016);
+            frames += 1;
+            assert!(frames < 5000, "w098={chapter}：入场必须能到静止帧");
+        }
+        assert_eq!(scene.pages_shown, pages_before, "静止帧时 deferred 还没消费");
+        Some((scene, table, pages_before))
+    }
+
+    /// 真 `.rat` 静止帧里按钮 `button` 的四边形中心（由真实尺寸表 + 关键帧 + stretch 算）。
+    fn center_of(scene: &AdvScene, table: &TextureTable, button: i32) -> (f32, f32) {
+        let eye = scene.eyecatch.as_ref().expect("过场在屏");
+        let rat = eye.rat().clone();
+        let rest = {
+            // 推进到 fade_in 静止帧的 effect_tick 一定是 rat.fade_in
+            u32::from(rat.fade_in)
+        };
+        let plan = rt_rat_scene::plan_frame_dual_with_prm(
+            &rat,
+            rest,
+            0,
+            table,
+            &PrmTable::new(),
+        );
+        let q = plan
+            .visible_quads()
+            .into_iter()
+            .find(|q| rat.objects()[q.source_object].button_id == button)
+            .unwrap_or_else(|| panic!("静止帧必须画出 buttonID={button} 的四边形"));
+        (
+            q.dest.x as f32 + q.dest.w as f32 / 2.0,
+            q.dest.y as f32 + q.dest.h as f32 / 2.0,
+        )
+    }
+
+    /// ★ 五个按钮逐个点：每个都经 `AdvScene::handle(Click)` → `take_scene_request()`
+    /// 交出**正确类型**的请求；点完过场仍在原地（只在 108 的下一 tick 才转淡出）。
+    ///
+    /// 变异验证：
+    /// * `EyecatchOutcome::from_button` 映射错 → 这里 kind/dialog 断言红；
+    /// * 删掉 `take_scene_request` 的 eyecatch 分支 → `expect("...交出请求")` 红；
+    /// * `handle` 的 eyecatch 分支不把 Click 交给 `eye.click` → 红。
+    #[test]
+    fn every_eyecatch_button_reaches_take_scene_request_with_the_right_kind() {
+        use crate::modes::router::{DialogVariant, SceneKind};
+        let cases: [(i32, SceneKind, Option<DialogVariant>); 5] = [
+            (104, SceneKind::Load, None),
+            (105, SceneKind::Save, None),
+            (106, SceneKind::Config, None),
+            (107, SceneKind::Dialog, Some(DialogVariant::GoTitle)),
+            (108, SceneKind::Dialog, Some(DialogVariant::GoNext)),
+        ];
+        for chapter in [1i64, 3, 9] {
+            for (button, kind, dialog) in cases {
+                let Some((mut scene, table, pages_before)) = scene_at_rest(chapter) else {
+                    return; // 没有资源目录：整条跳过（real_* 同约定）
+                };
+                assert!(scene.eyecatch.is_some());
+                assert!(!scene.busy(), "w098={chapter} 静止等按钮：busy=false");
+                // 过场在屏长 tick 也不走（不自动播完）。
+                for _ in 0..50 {
+                    scene.tick(0.016);
+                }
+                assert!(scene.eyecatch.is_some(), "长 tick 后仍在（等按钮）");
+                let (x, y) = center_of(&scene, &table, button);
+                scene.handle(InputEvent::Click { x, y });
+                let req = scene.take_scene_request().unwrap_or_else(|| {
+                    panic!("w098={chapter} 按钮 {button}：点击必须经 take_scene_request 交出请求")
+                });
+                assert_eq!(req.kind, kind, "w098={chapter} 按钮 {button} 的 SceneKind");
+                assert_eq!(req.dialog, dialog, "w098={chapter} 按钮 {button} 的 DialogVariant");
+                assert!(scene.take_scene_request().is_none(), "请求是一次性的（取走即清）");
+                assert!(
+                    scene.eyecatch.is_some(),
+                    "交出请求后过场仍在原位（宿主把它挂在 suspended_adv；不是立刻销毁）"
+                );
+                assert_eq!(
+                    scene.pages_shown, pages_before,
+                    "按钮请求不直接推进 ADV（要等叠层关闭 / 108 淡出播完）"
+                );
+                if button != 108 {
+                    // 叠层打开→关闭（OverlayBackToAdv）后：下一 tick 清 acted / 复原隐藏，
+                    // 过场回到静止等按钮。
+                    scene.tick(0.016);
+                    let eye = scene.eyecatch.as_ref().unwrap();
+                    assert_eq!(
+                        eye.phase(),
+                        eyecatch_scene::Phase::PlayingIn,
+                        "w098={chapter} 按钮 {button} 不应让过场淡出"
+                    );
+                    assert!(!eye.busy(), "回到静止等按钮 → busy=false（anim.set(false)）");
+                    // 再来一击仍然有效（不是永久 acted）。
+                    let (x2, y2) = center_of(&scene, &table, 107);
+                    scene.handle(InputEvent::Click { x: x2, y: y2 });
+                    let req2 = scene
+                        .take_scene_request()
+                        .expect("OverlayBackToAdv 之后过场仍在、还能再按别的按钮");
+                    assert_eq!(req2.kind, SceneKind::Dialog);
+                    assert_eq!(req2.dialog, Some(DialogVariant::GoTitle));
+                }
+            }
+        }
+    }
+
+    /// ★ 用户 2026-12-17 报告的那条链（`gadat001.pak#29`）：`w098 = 1` 的第 1 章过场
+    /// **入场后也不自动播完**；长 tick 仍停在静止帧（`busy=false`，不空转）；点 108 →
+    /// `take_scene_request` 交出 Dialog go_next → 下一 tick 起 `SetEffect(2)` → 淡出到
+    /// `Finished` → `advance()` 消费 deferred（L2 显示出来）。
+    #[test]
+    fn chapter_1_user_report_waits_for_buttons_and_advances_only_after_108() {
+        let Some((mut scene, table, pages_before)) = scene_at_rest(1) else {
+            return;
+        };
+        assert_eq!(scene.eyecatch.as_ref().unwrap().chapter(), 1);
+        // 入场完成后 2000 帧（≈32 s）不许自己走。
+        for frame in 0..2000 {
+            scene.tick(0.016);
+            assert_eq!(
+                scene.eyecatch.as_ref().unwrap().phase(),
+                eyecatch_scene::Phase::PlayingIn,
+                "第 1 章静止帧第 {frame} 帧：flags&1 只有 108 才会置位 → 不许自动 SetEffect(2)"
+            );
+            assert!(!scene.busy(), "静止等按钮时 anim.set(false)");
+            assert_eq!(scene.pages_shown, pages_before, "没按钮 ⇒ deferred 不消费");
+            assert!(scene.take_scene_request().is_none(), "静止时没有请求");
+        }
+        let (x, y) = center_of(&scene, &table, 108);
+        scene.handle(InputEvent::Click { x, y });
+        let req = scene.take_scene_request().expect("108 必须交出请求");
+        assert_eq!(
+            req,
+            crate::modes::router::SceneRequest::dialog(
+                crate::modes::router::DialogVariant::GoNext
+            ),
+            "108 → dialog(GoNext)（原版 sub_40B210(4,3,5)）"
+        );
+        assert!(scene.busy(), "next_requested 挂着 → 保活");
+        scene.tick(0.016);
+        assert_eq!(
+            scene.eyecatch.as_ref().unwrap().phase(),
+            eyecatch_scene::Phase::PlayingOut,
+            "下一 tick 消费 flags&1 → SetEffect(2)"
+        );
+        let mut frames = 0;
+        while scene.eyecatch.is_some() {
+            assert!(scene.busy(), "淡出中 busy=true");
+            scene.tick(0.016);
+            frames += 1;
+            assert!(frames < 10_000, "108 之后必须能淡出结束（否则 ADV 永久冻死）");
+        }
+        assert!(frames > 5, "真 pescr01 的淡出段有真实长度，实际 {frames} 帧");
+        assert!(scene.pages_shown > pages_before, "淡出结束 → advance() 消费 deferred（L2）");
+        assert_eq!(scene.driver.state().lines, vec!["L2".to_owned()]);
+        assert!(!scene.state_ended);
+    }
+
+    /// 点空白 / 键盘（Confirm/Cancel/方向）/ 滚轮：无请求、不推进、不结束。
+    /// 原版 `[13] OnKeyDown = 0x412700`、裸左键 `[16] = 0x4126F0` 都是空桩。
+    #[test]
+    fn clicks_outside_buttons_and_keyboard_produce_nothing() {
+        let Some((mut scene, _table, pages_before)) = scene_at_rest(3) else {
+            return;
+        };
+        for (x, y) in [(0.0, 0.0), (100.0, 100.0), (620.0, 470.0), (10.0, 300.0)] {
+            scene.handle(InputEvent::Click { x, y });
+            assert!(scene.take_scene_request().is_none(), "({x},{y}) 点空白：无请求");
+        }
+        for event in [
+            InputEvent::Confirm,
+            InputEvent::Cancel,
+            InputEvent::Up,
+            InputEvent::Down,
+            InputEvent::Left,
+            InputEvent::Right,
+            InputEvent::Wheel { delta: 1 },
+            InputEvent::PointerMove { x: 500.0, y: 300.0 },
+            InputEvent::PointerLeave,
+        ] {
+            scene.handle(event);
+            assert!(scene.take_scene_request().is_none(), "键盘/鼠标移动等不是按钮消息");
+        }
+        for _ in 0..500 {
+            scene.tick(0.016);
+        }
+        assert!(scene.eyecatch.is_some(), "空白点击/键盘不得推进或结束过场");
+        assert_eq!(scene.eyecatch.as_ref().unwrap().phase(), eyecatch_scene::Phase::PlayingIn);
+        assert_eq!(scene.pages_shown, pages_before);
+        assert!(!scene.busy());
+    }
+
+    /// `acted`（原版 `flags & 4`）只在同一个 Update 周期内拒收：点 104 后**不 tick**
+    /// 立刻点 105 → 被拒（无请求）；下一 tick 开头 `0x40DFF6` 清掉 → 105 可以再点。
+    #[test]
+    fn second_click_without_tick_is_ignored_then_works_after_tick() {
+        let Some((mut scene, table, _pages)) = scene_at_rest(3) else {
+            return;
+        };
+        let (x104, y104) = center_of(&scene, &table, 104);
+        let (x105, y105) = center_of(&scene, &table, 105);
+        scene.handle(InputEvent::Click { x: x104, y: y104 });
+        let first = scene.take_scene_request().expect("104 → Load 请求");
+        assert_eq!(first.kind, crate::modes::router::SceneKind::Load);
+        scene.handle(InputEvent::Click { x: x105, y: y105 });
+        assert!(
+            scene.take_scene_request().is_none(),
+            "同一 tick 的第二条按钮消息在 0x40E43B（test al,4）被拒"
+        );
+        assert!(
+            scene.eyecatch.as_ref().unwrap().acted(),
+            "flags&4 还挂着（等下一 tick 的 0x40DFF6 清掉）"
+        );
+        scene.tick(0.016);
+        assert!(!scene.eyecatch.as_ref().unwrap().acted(), "tick 开头清 flags&4");
+        scene.handle(InputEvent::Click { x: x105, y: y105 });
+        let second = scene.take_scene_request().expect("下一 tick 之后 105 → Save 请求");
+        assert_eq!(second.kind, crate::modes::router::SceneKind::Save);
+        assert_eq!(scene.eyecatch.as_ref().unwrap().phase(), eyecatch_scene::Phase::PlayingIn);
+    }
+
+    /// 叠层往返（AdvScene 层）：`take_scene_request` 交出 Load 请求后，过场仍在原位；
+    /// 模拟 `OpenAdvOverlay` 期间 ADV 不 tick，`OverlayBackToAdv` 恢复 suspended ADV 后：
+    /// 过场仍显示同一帧（`.rat` 还在、相位不变）、busy=false，再点 108 照常走完回 ADV。
+    #[test]
+    fn eyecatch_stays_alive_across_an_overlay_roundtrip() {
+        let Some((mut scene, table, pages_before)) = scene_at_rest(3) else {
+            return;
+        };
+        let (x104, y104) = center_of(&scene, &table, 104);
+        scene.handle(InputEvent::Click { x: x104, y: y104 });
+        assert_eq!(
+            scene.take_scene_request().map(|r| r.kind),
+            Some(crate::modes::router::SceneKind::Load)
+        );
+        // 叠层期间（宿主把 adv 挂进 suspended_adv，不调 tick/handle）：ADV 的过场没有被销毁。
+        assert!(scene.eyecatch.is_some(), "OpenAdvOverlay 期间过场仍挂在 AdvScene 上");
+        // 叠层关闭 → OverlayBackToAdv 把 suspended adv 放回：第一帧仍能画过场（不空白）。
+        let eye = scene.eyecatch.as_ref().unwrap();
+        assert!(eye.is_at_rest(), "仍是同一张 `.rat` 的静止帧");
+        assert_eq!(eye.phase(), eyecatch_scene::Phase::PlayingIn);
+        assert_eq!(eye.entry(), {
+            let e = eye.entry().to_owned();
+            e
+        });
+        // 回来后第一 tick：清 acted（还有 106 的隐藏），仍在静止帧。
+        scene.tick(0.016);
+        assert!(scene.eyecatch.is_some());
+        assert_eq!(scene.eyecatch.as_ref().unwrap().phase(), eyecatch_scene::Phase::PlayingIn);
+        assert!(!scene.busy());
+        assert_eq!(scene.pages_shown, pages_before, "叠层往返本身不推进脚本");
+        // 再按 108：照常走完淡出 → 回 ADV。
+        let (x108, y108) = center_of(&scene, &table, 108);
+        scene.handle(InputEvent::Click { x: x108, y: y108 });
+        assert_eq!(
+            scene.take_scene_request().map(|r| r.dialog),
+            Some(Some(crate::modes::router::DialogVariant::GoNext))
+        );
+        scene.tick(0.016);
+        let mut frames = 0;
+        while scene.eyecatch.is_some() {
+            scene.tick(0.016);
+            frames += 1;
+            assert!(frames < 10_000);
+        }
+        assert!(scene.pages_shown > pages_before, "淡出结束 → deferred 被消费");
+    }
+
+    /// 接入点结构护栏（变异：任一条被改掉都应红）：
+    ///
+    /// * `handle` 的 eyecatch 分支必须把 `InputEvent::Click{x,y}` 交给 `eye.click(x, y)`；
+    /// * `take_scene_request` 必须从 `self.eyecatch` 的 `take_request()` 取；
+    /// * `busy()` 的 eyecatch 分支必须是 `eye.busy()`（静止帧不保活）；
+    /// * `tick` 的 eyecatch 分支仍然 `retire_eyecatch() + advance()`。
+    #[test]
+    fn wiring_is_pinned_by_source_guards() {
+        let src = include_str!("mod.rs");
+        // handle：eyecatch 分支（从 `if self.eyecatch.is_some() {` 到下一个 `// ★ \`\\ParamWin\``）
+        let h_fn = src
+            .find("fn handle(&mut self, event: InputEvent)")
+            .expect("AdvScene::handle 必须存在");
+        let h_fn = &src[h_fn..];
+        let h_fn = &h_fn[..h_fn.find("\n    fn ").expect("handle 之后还有别的函数")];
+        let h = h_fn
+            .find("if self.eyecatch.is_some() {")
+            .expect("handle 的 eyecatch 分支必须存在");
+        let h = &h_fn[h..];
+        let h = &h[..h.find("// ★ `\\ParamWin` 参数窗在屏").expect("ParamWin 分支必须在后")];
+        assert!(h.contains("InputEvent::Click { x, y }"), "eyecatch 分支必须接 Click{{x,y}}");
+        assert!(h.contains("eye.click(x, y)"), "Click 必须交给 EyecatchScene::click（按钮命中）");
+        assert!(h.contains("InputEvent::SkipHeld(held)"), "Ctrl 仍要记账（×10 加速）");
+        assert!(
+            !h.contains("advance()") && !h.contains("driver.advance"),
+            "eyecatch 在屏时输入不得穿透推进 ADV"
+        );
+        // take_scene_request：eyecatch 的 take_request
+        let t = src
+            .find("fn take_scene_request(&mut self) -> Option<crate::modes::router::SceneRequest> {")
+            .expect("take_scene_request 必须存在");
+        let t = &src[t..];
+        let t = &t[..t.find("\n    }\n").expect("函数体结束")];
+        assert!(t.contains("self.menu_request.take()"), "暂停菜单请求仍先取");
+        assert!(
+            t.contains("self.eyecatch.as_mut().and_then(|eye| eye.take_request())"),
+            "eyecatch 请求必须经同一个 take_scene_request 出口"
+        );
+        // busy：eyecatch 分支返回 eye.busy()（不是无条件 true）
+        let b = src
+            .find("if let Some(eye) = self.eyecatch.as_ref() {\n            return eye.busy();")
+            .expect("busy() 的 eyecatch 分支必须返回 eye.busy()（静止帧 false）");
+        assert!(b > 0);
+        // tick：淡出结束 retire + advance
+        let k = src
+            .find("if self.eyecatch.is_some() {\n            let ms = (dt * 1000.0).max(0.0) as u32;")
+            .expect("tick 的 eyecatch 分支必须存在");
+        let k = &src[k..];
+        let k = &k[..k.find("// ★ 章节标题卡").expect("下一段是章节卡")];
+        assert!(k.contains("eye.tick(ms)"), "eyecatch 由 eye.tick 推进");
+        assert!(k.contains("self.retire_eyecatch()"), "淡出结束要 retire");
+        assert!(k.contains("self.advance()"), "淡出结束要消费 deferred");
     }
 }
