@@ -300,7 +300,7 @@ pub(super) struct SceneState {
     /// 在屏的全屏影片（标题 `LOGO_MOVIE` / 鉴赏 `PlayMovie`）。
     ///
     /// 原版是 `type 9` director 压在标题 / 鉴赏 director 栈顶（`req[1]=2` =
-    /// 压栈，`0x405C70`）；在屏时只推进 / 只画 / 只响应 Esc，结束（播完 / 解码
+    /// 压栈，`0x405C70`）；在屏时只推进 / 只画 / 只响应 Esc 与左键，结束（播完 / 解码
     /// 失败 / 跳过）后弹栈回到原界面。见 `super::movie` 模块文档与 docs/113。
     movie: Option<super::movie::TitleMovie>,
 }
@@ -1489,7 +1489,7 @@ impl SceneState {
         match super::movie::TitleMovie::open(movie_id, assets.as_deref(), true) {
             Ok(movie) => {
                 println!(
-                    "  [影片] {reason}：movie_id = {movie_id} → {}（全屏播放，Esc 可跳过；原版 type 9 director）",
+                    "  [影片] {reason}：movie_id = {movie_id} → {}（全屏播放，Esc / 左键可跳过；原版 type 9 director）",
                     movie.entry()
                 );
                 self.movie = Some(movie);
@@ -1501,6 +1501,26 @@ impl SceneState {
                 );
                 false
             }
+        }
+    }
+
+    /// 测试钩子：按指定的 `skippable` 开影片（生产入口恒传 `true`：请求高 16 位 = 1）。
+    ///
+    /// 只用于钉住「`[this+0x170] == 0` 的影片：左键与 Esc 都不许跳过」——
+    /// 与 `sub_413400` / `sub_413450` 的门一致。
+    #[cfg(test)]
+    pub(super) fn start_movie_with_skippable_for_test(
+        &mut self,
+        movie_id: i64,
+        skippable: bool,
+    ) -> bool {
+        let assets = self.ensure_assets();
+        match super::movie::TitleMovie::open(movie_id, assets.as_deref(), skippable) {
+            Ok(movie) => {
+                self.movie = Some(movie);
+                true
+            }
+            Err(_) => false,
         }
     }
 
@@ -1539,7 +1559,7 @@ impl SceneState {
         self.start_movie(ids.logo_movie, "标题 LOGO_MOVIE")
     }
 
-    /// 影片结束（播完 / 解码失败 / Esc 跳过）→ 丢掉影片，贴图句柄挪进 `stale_textures`。
+    /// 影片结束（播完 / 解码失败 / Esc 或左键跳过）→ 丢掉影片，贴图句柄挪进 `stale_textures`。
     /// 返回是否刚刚收掉一部影片。
     fn retire_movie_if_finished(&mut self) -> bool {
         let finished = self
@@ -1557,7 +1577,7 @@ impl SceneState {
                 );
             } else if movie.skip_requested() {
                 println!(
-                    "  [影片] Esc 跳过（原版 sub_413400）：movie_id = {}",
+                    "  [影片] 跳过（原版 sub_413400 / sub_413450）：movie_id = {}",
                     movie.movie_id()
                 );
             } else {
@@ -1574,9 +1594,15 @@ impl SceneState {
 
     /// 影片在屏时的输入路由（原版 `type 9` director 独占）。
     ///
-    /// * `Cancel`（Esc = VK 27）→ `sub_413400`：`CDShow::Abort` + 状态 5 → 回原界面；
-    /// * `SkipHeld`（Ctrl）→ 原版影片只认 Esc，不加速（只记账打印）；
-    /// * 其余输入全部吞掉（不穿透到底下的标题 / 鉴赏按钮）。
+    /// | 输入 | 原版（vtable `0x4D3F24`，docs/113/124） | 这里 |
+    /// |---|---|---|
+    /// | `Cancel`（Esc = VK 27） | `vtable[13]` OnKeyDown `0x413400`：`a2 == 27` 且 `[this+0x170] != 0` → `CDShow::Abort` + `Pause(0)` + 状态 5 | `skippable()` → `request_skip()` |
+    /// | `Click`（左键） | `vtable[16]` OnLButtonDown `0x413450`：**同一个** `[this+0x170] != 0` 门 → 同一套 `Abort` + `Pause(0)` + 状态 5（docs/124 更正 docs/113 的「不看 [+0x170]」） | `skippable()` → `request_skip()` |
+    /// | `SkipHeld`（Ctrl） | 两个回调都不认 Ctrl，不加速 | 只记账打印，不跳过 |
+    /// | 其余输入 | 空桩 / 不认 | 全部吞掉（不穿透到底下的标题 / 鉴赏按钮） |
+    ///
+    /// `this+0x170` = `HIWORD(req[3]) != 0`（`sub_412FC0` @ `0x412FE5..0x412FF1`）；
+    /// 标题 LOGO / 鉴赏 Movie 都传 `0x10000 | id` ⇒ `skippable() == true`。
     ///
     /// 返回 `true` = 这一下把影片收掉了（调用方负责 `prepare_gpu(renderer)` 同步贴图）。
     pub(super) fn handle_movie_input(&mut self, event: InputEvent) -> bool {
@@ -1588,14 +1614,27 @@ impl SceneState {
                 let skippable = self.movie.as_ref().is_some_and(|m| m.skippable());
                 if skippable {
                     if let Some(movie) = self.movie.as_mut() {
-                        println!("  [影片] Esc → 跳过（原版 sub_413400 只认 VK_ESCAPE）");
+                        println!(
+                            "  [影片] Esc → 跳过（原版 vtable[13] OnKeyDown sub_413400：VK_ESCAPE=27 且 [+0x170]!=0）"
+                        );
+                        movie.request_skip();
+                    }
+                }
+            }
+            InputEvent::Click { .. } => {
+                let skippable = self.movie.as_ref().is_some_and(|m| m.skippable());
+                if skippable {
+                    if let Some(movie) = self.movie.as_mut() {
+                        println!(
+                            "  [影片] 左键 → 跳过（原版 vtable[16] OnLButtonDown sub_413450，同 Esc 的 skippable 门 [+0x170]）"
+                        );
                         movie.request_skip();
                     }
                 }
             }
             InputEvent::SkipHeld(held) => {
                 println!(
-                    "  [影片] Ctrl {}：原版影片只认 Esc，不加速",
+                    "  [影片] Ctrl {}：原版影片不认 Ctrl，不加速",
                     if held { "按住" } else { "松开" }
                 );
             }
@@ -4094,7 +4133,9 @@ impl SceneState {
         }
 
         // 影片在屏（原版 `type 9` director 在栈顶，独占输入）：
-        // * 只认 Esc（VK 27）→ `sub_413400` `CDShow::Abort` + 状态 5 → 弹栈回原界面；
+        // * Esc（VK 27）→ `vtable[13]` OnKeyDown `sub_413400`、左键 → `vtable[16]`
+        //   OnLButtonDown `sub_413450`（docs/124）：同一个 `[this+0x170]` skippable
+        //   门 → `CDShow::Abort` + `Pause(0)` + 状态 5 → 弹栈回原界面；
         // * Ctrl（`SkipHeld`）原版 `\Movie` 不认，只打印、不加速；
         // * 其余按键 / 指针 / 滚轮全部吞掉（不穿透到底下的标题 / 鉴赏）。
         if self.movie.is_some() {

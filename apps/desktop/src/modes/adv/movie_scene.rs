@@ -6,8 +6,8 @@
 //! |---|---|---|
 //! | `\Movie(n)` 参数 | `MOVIE` 表序号（不是文件名） | `ga_base.tbl [BASE] MOVIE` → `dat\gadat000.pak+movie.tbl` 的 `MOVIE` 段；`id=n` 的值是 `gadat1NN.pak`，`PATH="dat\"` |
 //! | 播放器 | `CDShow`（DirectShow MPEG-I Splitter → MPEG Video/Audio Decoder → Video Renderer） | `fmt-movie`（纯 Rust `oxideav-mpeg12video` 编进二进制） |
-//! | 跳过键 | **只有 ESC（VK 27）**（`sub_413400` @ `0x413400`：`a2==27` → `CDShow::Abort`，状态置 5） | 本层把 `InputEvent::Cancel`（Esc 短按）转成 `request_skip()`，其余输入吞掉 |
-//! | Ctrl | 原版 `\Movie` **不受 Ctrl 加速**（只认 ESC） | 不计 Ctrl；按住 Ctrl 也不会跳过 |
+//! | 跳过键 | **ESC（VK 27）或左键按下**，同一个 skippable 门 `this+0x170`（= `HIWORD(req[3]) != 0`）：`vtable[13]` OnKeyDown `0x413400`（`a2==27`）与 `vtable[16]` OnLButtonDown `0x413450` 都先判 `[+0x170]`，再 `CDShow::Abort` + `Pause(0)` + 状态置 5（docs/124 更正 docs/113） | 本层把 `InputEvent::Cancel`（Esc 短按）与 `InputEvent::Click`（左键）转成 `request_skip()`（前提 `skippable()`），其余输入吞掉 |
+//! | Ctrl | 原版 `\Movie` **不受 Ctrl 加速**（`0x413400` / `0x413450` 只认 Esc / 左键） | 不计 Ctrl；按住 Ctrl 也不会跳过 |
 //! | 音频 | DirectShow MPEG Audio Decoder → Default DirectSound Device | MP2 解码已实现：`fmt-movie` 的 `MovieAudioDecoder`（纯 Rust `oxideav-mp2`）+ `MoviePlayer` 音频时钟；由 `MovieLayer` 接到 `audio::movie::MovieAudioOutput`（降混单声道 → waveOut；无设备/非 Windows 静音降级）。见 docs/119 |
 //! | 播完 | 播放器状态置 5 → ADV 的 deferred 继续 | `is_finished()` → `tick()` 里 `retire_movie()` + `advance()` |
 //!
@@ -119,17 +119,26 @@ impl MovieScene {
         self.layer.player().decode_error()
     }
 
-    /// Esc 请求跳过（`sub_413400` 只认 VK 27）。立即结束。
+    /// 是否允许跳过：原版 `this+0x170` = `HIWORD(req[3]) != 0`（`sub_412FC0` @ `0x412FE5..0x412FF1`）。
+    ///
+    /// `\movie(n)` 的请求恒为 `{9,2,1,n|0x10000}`（`0x429EEB..0x429EFD`，
+    /// docs/110/113）⇒ 高 16 位 = 1 ⇒ **恒可跳过**；Esc 与左键共用这一个门。
+    pub(crate) fn skippable(&self) -> bool {
+        true
+    }
+
+    /// Esc（`sub_413400`，VK 27）或左键（`sub_413450`，vtable[16] OnLButtonDown）
+    /// 请求跳过 —— 两者是同一个 skippable 门 + 同一套 `Abort`/状态 5。立即结束。
     pub(crate) fn request_skip(&mut self) {
         self.layer.request_skip();
     }
 
-    /// 是否收到过跳过请求。
+    /// 是否收到过跳过请求（Esc 或左键）。
     pub(crate) fn skip_requested(&self) -> bool {
         self.layer.player().skip_requested()
     }
 
-    /// 记下 Ctrl 是否按住。**不影响**播放速度：原版 `\Movie` 只认 ESC。
+    /// 记下 Ctrl 是否按住。**不影响**播放速度：原版 `\Movie` 不认 Ctrl。
     pub(crate) fn set_ctrl_held(&mut self, held: bool) {
         self.ctrl_held = held;
     }

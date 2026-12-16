@@ -4301,10 +4301,14 @@ fn real_title_logo_movie_takes_over_screen_then_returns_to_title_when_finished()
     assert!(!state.sprites().is_empty(), "回到标题后必须重新提交标题的四边形");
 }
 
-/// ③ 影片在屏时只认 Esc（`sub_413400`）：Esc 立刻跳过回标题；Ctrl（`SkipHeld`）不跳过；
-/// 其余输入被吞掉（不穿透到底下的标题按钮）。
+/// ③ 影片在屏时 Esc（`vtable[13]` OnKeyDown `0x413400`）立刻跳过回标题；
+/// Ctrl（`SkipHeld`）不跳过；Confirm / 方向键被吞掉（不穿透到底下的标题按钮）。
+///
+/// ★ docs/124：左键（`vtable[16]` OnLButtonDown `0x413450`，同一个 `[+0x170]`
+/// skippable 门）是另一条跳过入口 —— 见
+/// `real_title_logo_movie_left_click_skips_and_unskippable_movie_ignores_click_and_esc`。
 #[test]
-fn real_title_logo_movie_only_esc_skips_and_other_input_is_swallowed() {
+fn real_title_logo_movie_esc_skips_and_confirm_direction_are_swallowed() {
     let Some(assets) = real_assets() else {
         return;
     };
@@ -4335,6 +4339,66 @@ fn real_title_logo_movie_only_esc_skips_and_other_input_is_swallowed() {
     );
     assert!(!state.movie_active(), "Esc 跳过之后影片必须收掉");
     assert!(!state.sprites().is_empty(), "回到标题后标题四边形恢复提交");
+}
+
+/// ③b ★ docs/124：左键（`InputEvent::Click`）与原版 `vtable[16]` OnLButtonDown
+/// `0x413450` 对齐 —— 与 Esc **同一个** skippable 门（`this+0x170` =
+/// `HIWORD(req[3]) != 0`）→ `CDShow::Abort` + `Pause(0)` + 状态 5 → 回标题。
+///
+/// 同时钉住反例：`this+0x170 == 0`（skippable=false）时左键与 Esc 都**不许**跳过
+/// （`0x413450` 的 `result = *(_DWORD *)(this + 368); if (result)` 明确先判门）。
+///
+/// 变异：删掉 `handle_movie_input` 的 `InputEvent::Click` 分支 ⇒ 左键跳过断言变红；
+/// 去掉 `if skippable` 门 ⇒ 不可跳过影片的 Click/Esc 断言变红。
+#[test]
+fn real_title_logo_movie_left_click_skips_and_unskippable_movie_ignores_click_and_esc() {
+    let Some(assets) = real_assets() else {
+        return;
+    };
+    let scene = real_scene(&assets, "ptscr00.rat");
+    let mut state = super::state::SceneState::new(scene, None, false);
+    state.enter_submode();
+    assert!(state.start_logo_movie(), "LOGO_MOVIE 起播（skippable：0x10000 | id）");
+    state.advance_by(0.05);
+    assert!(state.movie_active());
+
+    // 其它输入仍吞掉：不跳过、不穿透（Confirm / 方向 / 右键）。
+    assert!(!state.handle_movie_input(rt_gfx::InputEvent::Confirm));
+    assert!(!state.handle_movie_input(rt_gfx::InputEvent::Down));
+    assert!(!state.handle_movie_input(rt_gfx::InputEvent::PointerCancel));
+    assert!(state.movie_active(), "Confirm/方向/右键不得跳过影片");
+    assert!(!state.take_exit_request(), "影片期间的输入不得请求关窗");
+
+    // ★ 左键 → 立刻跳过 → 收掉影片回到标题。
+    assert!(
+        state.handle_movie_input(rt_gfx::InputEvent::Click { x: 320.0, y: 240.0 }),
+        "左键必须立刻跳过并回到标题（原版 vtable[16] OnLButtonDown 0x413450）"
+    );
+    assert!(!state.movie_active(), "左键跳过之后影片必须收掉");
+    assert!(!state.sprites().is_empty(), "回到标题后标题四边形恢复提交");
+
+    // 反例：skippable=false（原版 req[3] 高 16 位 == 0 ⇒ this+0x170 == 0）。
+    let scene = real_scene(&assets, "ptscr00.rat");
+    let mut state = super::state::SceneState::new(scene, None, false);
+    state.enter_submode();
+    assert!(
+        state.start_movie_with_skippable_for_test(0, false),
+        "前提：gadat100 能以 skippable=false 打开"
+    );
+    state.advance_by(0.05);
+    assert!(state.movie_active());
+    assert!(
+        !state.handle_movie_input(rt_gfx::InputEvent::Click { x: 320.0, y: 240.0 }),
+        "skippable=false：左键不许跳过（0x413450 先判 [+0x170]）"
+    );
+    assert!(state.movie_active(), "skippable=false：左键之后影片仍在屏");
+    assert!(
+        !state.handle_movie_input(rt_gfx::InputEvent::Cancel),
+        "skippable=false：Esc 同样不许跳过（0x413400 先判 [+0x170]）"
+    );
+    assert!(state.movie_active(), "skippable=false：Esc 之后影片仍在屏");
+    state.advance_by(5.0);
+    assert!(!state.movie_active(), "不可跳过的影片播完仍要自动收掉（不卡死）");
 }
 
 /// ④ 失败回退不卡死：`movie.tbl` 缺口序号 / 非法序号 / 没有资源入口 → `start_movie` 返回 false，

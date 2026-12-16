@@ -1659,8 +1659,8 @@ struct AdvScene {
     ///
     /// | 量 | 谁写 | 画出来的范围 |
     /// |---|---|---|
-    /// | [`Self::hover_page`] | 只有 `PointerMove`（字或该段红底内） | 整段（该页所有有字的行） |
-    /// | `rewind::RewindState::selected` + `kb_page` | 方向键 / 单击 / 滚轮钉回 | 单行 |
+    /// | [`Self::hover_page`] | `PointerMove`（字或该段红底内）/ 单击命中 | 整段（该页所有有字的行） |
+    /// | `rewind::RewindState::selected` + `kb_page` | 方向键 / 单击 / 滚轮钉回 | 整段（选中行所属那一页，docs/124） |
     /// | 两者都是 `None` | —— | **不画任何高亮** |
     kb_page: Option<u32>,
     /// 回跳确认框的 `.rat` 叠层（贴图 + 按钮热点）。
@@ -4080,16 +4080,36 @@ impl AdvScene {
         // 只继续记账 Ctrl（过场 Update `0x40E07A..0x40E08C` 的 ×10 加速）。
         // ★ `\Movie(n)` 影片在屏：**所有**输入归影片，不穿透给 ADV。
         //
-        // 原版 `CDShow` 播放器的输入回调 `sub_413400` @ `0x413400` 只认 VK_ESCAPE(27)：
-        // `CDShow::Abort` + 状态置 5（结束）。所以这里只把 `Cancel`（Esc 短按）转成
-        // `request_skip()`；Confirm / Click / 方向 / ToggleUi 一律吞掉（原版没有「点一下
-        // 跳过」或「Enter 跳过」）。Ctrl 只记账、**不**加速（`\Movie` 不认 Ctrl）。
+        // 原版 `type 9` movie director（vtable `0x4D3F24`，docs/113/124）有**两个**
+        // 跳过入口，共用同一个 skippable 门 `this+0x170`（= `HIWORD(req[3]) != 0`，
+        // `sub_412FC0` @ `0x412FE5..0x412FF1`）：
+        // * `vtable[13]` OnKeyDown `0x413400`：`a2 == VK_ESCAPE(27)` 且 `[+0x170]` →
+        //   `CDShow::Abort` + `Pause(0)` + 状态 5；
+        // * `vtable[16]` OnLButtonDown `0x413450`：**不看键码**，只判 `[+0x170]` →
+        //   同一套 `CDShow::Abort` + `Pause(0)` + 状态 5。
+        // 所以这里把 `Cancel`（Esc 短按）与 `Click`（左键）都转成 `request_skip()`
+        // （前提 `movie.skippable()`；`\movie` 的请求恒为 `{9,2,1,n|0x10000}` ⇒ true）。
+        // Confirm / 方向 / ToggleUi / 右键一律吞掉（不穿透）；Ctrl 只记账、**不**加速。
         if self.movie.is_some() {
             match event {
                 InputEvent::Cancel => {
                     if let Some(movie) = self.movie.as_mut() {
-                        println!("  [影片] ESC → 跳过（原版 sub_413400 只认 VK_ESCAPE=27）");
-                        movie.request_skip();
+                        if movie.skippable() {
+                            println!(
+                                "  [影片] ESC → 跳过（原版 vtable[13] OnKeyDown sub_413400：VK_ESCAPE=27 且 [+0x170]!=0）"
+                            );
+                            movie.request_skip();
+                        }
+                    }
+                }
+                InputEvent::Click { .. } => {
+                    if let Some(movie) = self.movie.as_mut() {
+                        if movie.skippable() {
+                            println!(
+                                "  [影片] 左键 → 跳过（原版 vtable[16] OnLButtonDown sub_413450，同 Esc 的 skippable 门 [+0x170]）"
+                            );
+                            movie.request_skip();
+                        }
                     }
                 }
                 InputEvent::SkipHeld(held) => {
@@ -4889,6 +4909,13 @@ impl AdvScene {
     /// * 横向不用整行宽条 —— [`backlog::row_at`] 吃的是 [`Self::backlog_spans`]
     ///   量出来的 `(x1, x2)`，行尾空白与 C 组按钮那一片都不算（R4）。
     /// * 槽项号是「折行后的画布行」换回「环里的槽」，玩家点折行尾巴也算那一项。
+    ///
+    /// # ★ docs/124：它不再是点击/悬停的「命中门」
+    ///
+    /// 点击与悬停的命中判据已统一为 [`Self::backlog_segment_at`]（字 ∪ 该段红底）。
+    /// 本函数现在只负责「这个点如果落在字上，是哪一个槽项」—— 点击用它把
+    /// 折行/同页多行的落点细化到**点中的那一项**；落点在红底空白里时没有文字项，
+    /// 由调用方取该段首项。既有 R4 的「字内连续、字外不中」单测仍直接钉着它。
     fn backlog_hit(&self, x: f32, y: f32) -> Option<(u32, usize)> {
         let spans = self.backlog_spans();
         let row = backlog::row_at(x, y, &spans)?;
@@ -4899,9 +4926,12 @@ impl AdvScene {
         Some((page, item))
     }
 
-    /// `(x, y)` 该让哪一段进入**悬停待点击态**（只影响高亮，不是点击命中）。
+    /// `(x, y)` 的**几何命中**：落在哪一段的「字 ∪ 该段画出来的红底」上。
     ///
-    /// # 判据：字的范围 ∪ 该段**画出来的红底矩形**（维护者 2026-12-15 实测报告）
+    /// 只看几何，**不过回跳闸门**（[`Self::backlog_hover_page`] 与 `Click` 都先
+    /// 调本函数）；「能不能跳」由调用方统一走 [`Self::backlog_page_rewindable`]。
+    ///
+    /// # 判据：字的范围 ∪ 该段**画出来的红底矩形**（docs/124 起悬停与点击共用）
     ///
     /// > 「选中状态，有时候就在那个区域里，小范围活动都会闪」
     /// > 「有的时候跳不回去」
@@ -4913,12 +4943,19 @@ impl AdvScene {
     /// `PointerMove` 就交出 `None`，整条高亮灭掉；再动回字上又亮起来。
     /// 这就是「小范围活动都会闪」：**同一个视觉区域里有两套宽严不一的判据**。
     ///
-    /// 修法按语义拆开（不再共用一个 `backlog_hit`）：
+    /// 维护者当时的两条反馈并不冲突：
     ///
-    /// | 行为 | 判据 | 为什么 |
-    /// |---|---|---|
-    /// | **悬停高亮 / 待点击态**（本函数） | 落在某段的字上，**或**落在该段画出来的红底里 | 亮着的区域必须是一个整体：只要指针还在红底上，状态就不许灭 |
-    /// | **点击 / 回车确认落点**（`backlog_hit`） | 仍只认字的范围（`row_at`） | 维护者上一轮：「可点击空间太多了……用字的范围判断，字和字中间也是可以点的」；C 组按钮那一带不能算命中 |
+    /// * 「可点击空间太多了……用字的范围判断，字和字中间也是可以点的」⇒
+    ///   字与字之间的空隙必须连续命中（[`backlog::row_at`] 的矩形不走字形 ink），
+    ///   C 组按钮那一带不能算命中（按钮先判，红底右缘 560 < 按钮 566）；
+    /// * 「选中状态（待点击态）在红底那个区域里小范围活动都会闪」⇒
+    ///   亮着的区域必须是一个整体：只要指针还在红底上，状态就不许灭。
+    ///
+    /// ★ **docs/124（2026-12-17 维护者截图）**：上一条把**点击**收窄成「只认字」
+    /// 的约定被推翻了 ——「必须要点字才能跳……**要求不点字也可以挑，只要选中了
+    /// 就可以**」。现在**悬停与点击用同一个几何判据**（本函数），红底亮着的整片
+    /// 区域都能点；点字与点红底空白都走 [`Self::backlog_hover_page`] 同一个门。
+    /// `backlog_hit` 退化为「点中的是哪一项」的细化（见其文档）。
     ///
     /// 红底取自与绘制**同一个函数**（[`backlog::segment_bar_rects`]，对每段
     /// `canvas_row_range_of_items` 求一次），不是另写一份坐标常量。
@@ -4930,16 +4967,7 @@ impl AdvScene {
     /// 折行（一槽折成多行）时 `canvas_row_range_of_items` 与
     /// `segment_bar_rects` 都和绘制走同一套折行循环，所以「亮的是哪几行」
     /// 与「判定的红底是哪一条」不会错位。
-    ///
-    /// # ★ docs/123：只返回**可回跳**的段
-    ///
-    /// 悬停的几何判据（字 ∪ 该段画出来的红底）一个字都没改，但候选段还要
-    /// 过 [`Self::backlog_rewind_verdict`]：当前页（最新快照）、读档恢复出来的
-    /// 历史行、缺回跳基准的旧快照，**都不算悬停** —— 返回 `None` ⇒
-    /// 不写 `hover_page`、不播悬停音、不画红底/选中色（完全无变化，普通文字色）。
-    /// 这是维护者 2026-12-16 的截图要求：「当前所在的句子点不了，你就不让它
-    /// 变成红色的」。
-    fn backlog_hover_page(&self, x: f32, y: f32) -> Option<u32> {
+    fn backlog_segment_at(&self, x: f32, y: f32) -> Option<u32> {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
@@ -4950,15 +4978,12 @@ impl AdvScene {
         if let Some(row) = backlog::row_at(x, y, &spans) {
             if let Some(item) = adv_text::item_of_canvas_row(&items, row, dl) {
                 if let Some(page) = self.backlog.page_of_visible_offset(item) {
-                    return self.backlog_page_rewindable(page).then_some(page);
+                    return Some(page);
                 }
             }
         }
         // ② 红底里：逐段求「该段画出来的那条红底」，与其高亮同一几何。
         for (page, first, last) in self.backlog_segments() {
-            if !self.backlog_page_rewindable(page) {
-                continue;
-            }
             let Some(rows) = adv_text::canvas_row_range_of_items(&items, first, last, dl) else {
                 continue;
             };
@@ -4971,6 +4996,26 @@ impl AdvScene {
             }
         }
         None
+    }
+
+    /// `(x, y)` 该让哪一段进入**悬停待点击态**，也是点击命中的**同一个**判据。
+    ///
+    /// # ★ docs/123：只返回**可回跳**的段
+    ///
+    /// 几何判据是 [`Self::backlog_segment_at`]（字 ∪ 该段画出来的红底），
+    /// 候选段还要过 [`Self::backlog_page_rewindable`]：当前页（最新快照）、
+    /// 读档恢复出来的历史行、缺回跳基准的旧快照，**都不算命中** —— 返回 `None`
+    /// ⇒ 不写 `hover_page`、不播悬停音、不画红底/选中色（完全无变化，普通文字色）。
+    /// 这是维护者 2026-12-16 的截图要求：「当前所在的句子点不了，你就不让它
+    /// 变成红色的」。
+    ///
+    /// # ★ docs/124：点击命中 = 悬停命中
+    ///
+    /// `Click`（按钮优先之后）调的就是本函数；红底亮着的整片区域都能选中该段、
+    /// 弹回跳确认框（仍只认可回跳段）。`PointerMove` 写 `hover_page` 也走本函数。
+    fn backlog_hover_page(&self, x: f32, y: f32) -> Option<u32> {
+        let page = self.backlog_segment_at(x, y)?;
+        self.backlog_page_rewindable(page).then_some(page)
     }
 
     /// 把「键盘选中行所在段」记下来（每次选中行变化之后调）。
@@ -5027,13 +5072,20 @@ impl AdvScene {
     ///
     /// | 来源 | 范围 | 何时生效 |
     /// |---|---|---|
-    /// | [`Self::hover_page`] | **整段**（该页所有有字的行） | 指针停在某段文字或该段红底上（`backlog_hover_page`） |
-    /// | [`Self::kb_page`] + 键盘选中行 | 单行 | 玩家按过 ↑/↓ 或点中过某段之后 |
+    /// | [`Self::hover_page`] | **整段**（该页所有有字的行） | 指针停在某段文字或该段红底上（`backlog_hover_page`），或刚点过该段 |
+    /// | [`Self::kb_page`] + 键盘选中行 | **整段**（选中行所属那一页） | 玩家按过 ↑/↓ 或点中过某段之后 |
     /// | **两者都没有** | —— | **不画任何高亮**（刚打开 / 指针移开 / Esc 之后） |
     ///
     /// 维护者：「和主界面那个按钮选择状态是一样的」「更类似于选项」⇒
-    /// 悬停是**整段**变色的待点击态；而键盘上下键仍然是**逐行**光标
-    /// （上一轮已实现并被钉住）。两者不是同一个量，所以分开存：
+    /// 悬停是**整段**变色的待点击态。
+    ///
+    /// ★ **docs/124（2026-12-17 维护者截图）**：键盘选中 / 单击选中同样画**整段**
+    /// ——「为什么有时候他就会只选择下面这一部分」。上一轮「键盘上下键仍然是
+    /// 逐行光标（单行高亮）」的约定被推翻：截图里点中正文行时只有正文一行亮红、
+    /// 同属一页的名字行不亮。现在 `selected_row` 只保留**行粒度**（键盘光标落点 /
+    /// 滚轮锚点 / 点击细化到所点的槽项），高亮一律按它所属的段取整段范围
+    /// （名字行 + 正文行，与悬停分支同一个 `canvas_row_range_of_items`）。
+    /// 两者不是同一个量，所以分开存：
     /// 若合成一个量，滚轮翻页后那个量不变、内容却滚了 ⇒ 高亮指到别的段。
     ///
     /// `None` = 这一帧**不画高亮**：没有悬停、也没有键盘选中
@@ -5063,16 +5115,20 @@ impl AdvScene {
         if self.backlog_rewind_verdict(row).is_err() {
             return None;
         }
-        // 选中行必须仍在 `kb_page` 那一段里 —— 否则滚轮已经把它挤出窗口，
+        // ★ docs/124：选中行只决定**哪一段**高亮，范围仍是整段（名字 + 正文）。
+        // 段号优先取 `kb_page`（`sync_backlog_page` 在 select / ↑↓ / 滚轮钉回后写），
+        // 没有时（单测直接 `rewind.select`）用 `page_of_visible_offset(row)` 现算。
+        let page = match self.kb_page {
+            Some(page) => page,
+            None => self.backlog.page_of_visible_offset(row)?,
+        };
+        let (first, last) = self.backlog_segment_of(page)?;
+        // 选中行必须仍在这段里 —— 否则滚轮已经把它挤出窗口 / 行被别的段接走，
         // 此时高亮指的会是**另一段**的行。
-        if let Some(page) = self.kb_page {
-            let (first, last) = self.backlog_segment_of(page)?;
-            if row < first || row > last {
-                return None;
-            }
+        if row < first || row > last {
+            return None;
         }
-        let canvas_row = adv_text::canvas_row_of_item(&items, row, dl);
-        (canvas_row < dl.line_cap).then_some(canvas_row..canvas_row.saturating_add(1))
+        adv_text::canvas_row_range_of_items(&items, first, last, dl)
     }
 
     /// 这一帧该垫的红底 —— **每段恰好一条**（宽度恒定、高度随段变）；
@@ -5155,8 +5211,8 @@ impl AdvScene {
     /// | 弹窗挂着时的 `Click` | **只**走弹窗的按钮命中（`110` / `111`），**不选行** |
     /// | 弹窗挂着时的 `Confirm` / `Cancel` | 按钮 `110` / `111`（键盘等价路径） |
     /// | 弹窗挂着时的**其它**事件 | 全部吞掉（模态） |
-    /// | `Click` 落在某一行**字的范围**内 | `rewind.select(item)`（记下选中行）+ 弹 `go_next` 确认框 |
-    /// | `Click` 落在字范围外（含红底里的行尾空白） | **吞掉**：不推进台词、不关 Backlog、不改选中 |
+    /// | `Click` 落在某段**字 ∪ 该段红底**内（可回跳段） | `rewind.select(item)`（记下选中行）+ 弹 `go_next` 确认框；`hover_page` 立即设成该段 |
+    /// | `Click` 落在红底之外 | **吞掉**：不推进台词、不关 Backlog、不改选中 |
     /// | 上/下键 | 第一次点亮起点行（最新一处有字行），之后逐行移动 |
     /// | `Confirm` | 对**画面亮着的落点**弹确认框：`hover_page`（整段，取段首项）优先，否则 `selected_row`；两者皆无 ⇒ 不弹框 |
     /// | `PointerMove` | 只写 `hover_page`：字范围 **∪** 该段画出来的红底（`backlog_hover_page`）；不写 `selected` |
@@ -5195,7 +5251,7 @@ impl AdvScene {
     ///
     /// | 弹窗 | 一次左键的含义 |
     /// |---|---|
-    /// | 没开 | 「选中这一行」（`backlog::row_at` 行盒命中） |
+    /// | 没开 | 「选中这一段」（[`Self::backlog_hover_page`]：字 ∪ 该段红底） |
     /// | 开着 | 「点了框上的某个按钮」（`rewind_dialog` 的按钮矩形命中） |
     ///
     /// 两种命中用的是**两套完全不同的矩形**（Backlog 行盒 `x=92, y=36+24k`
@@ -5242,21 +5298,48 @@ impl AdvScene {
                 if self.handle_button_click(x, y) {
                     return true;
                 }
-                // ② 再问**文字**：只有落在「字的范围」里才算选中某一段。
-                let Some((_, item)) = self.backlog_hit(x, y) else {
-                    // 行尾空白 / 行间空隙 / 窗左边距 / 末行之外 / 空槽：
-                    // 不选中、不弹框，也**不**交回「推进台词」（Backlog 里点击不推进）。
+                // ② ★ docs/124：与悬停**同一个**命中判据 —— [`Self::backlog_hover_page`]
+                //    = 字的范围 ∪ 该段画出来的红底外接矩形，且只认可回跳段。
+                //    维护者 2026-12-17：「不点字也可以挑，只要选中了就可以」——
+                //    红底亮着的整片区域（行尾空白的名字右侧、正文右侧……）都能点。
+                let Some(page) = self.backlog_hover_page(x, y) else {
+                    // 红底之外（行间空槽、窗左边距、末行之下、C 组按钮一带）或
+                    // 不可回跳的段（当前页 / 无快照 / 缺基准）：不选中、不弹框。
+                    // 不可回跳的段这里补一行原因日志（与 docs/123 的诊断口径一致）。
+                    if let Some(hit_page) = self.backlog_segment_at(x, y) {
+                        if let Some((first, _)) = self.backlog_segment_of(hit_page) {
+                            if let Err(reason) = self.backlog_rewind_verdict(first) {
+                                println!(
+                                    "  [Backlog] 第 {} 段不能回跳：{}",
+                                    hit_page,
+                                    reason.describe()
+                                );
+                            }
+                        }
+                    }
+                    // 仍然**吞掉**：不交回「推进台词」（Backlog 里点击不推进）。
                     return true;
                 };
-                // ★ 画布行（折行后）→ 槽项号：点折行尾巴也算那一项。
-                //
-                // `row_at` 量的是 `line_y(row)` 那一格，而 `selected_row` 记的是
-                // Backlog 环缓冲的槽项号。没折行时两者相等，一旦某行被折成两行
-                // 就会错位 —— 玩家点下面那一行、高亮出现在上面那一行。
+                let Some((first, last)) = self.backlog_segment_of(page) else {
+                    return true;
+                };
+                // ★ 点的落点细化到槽项：点在字上 ⇒ 取 `backlog_hit` 给的那一项
+                //    （画布行 → 槽项，折行尾巴也算那一项）；点在红底里的空白
+                //    ⇒ 取该段首项。两者同属 `page`，回跳落点（那一页快照）一样。
+                let item = match self.backlog_hit(x, y) {
+                    Some((hit_page, item))
+                        if hit_page == page && item >= first && item <= last =>
+                    {
+                        item
+                    }
+                    _ => first,
+                };
                 //
                 // ★ docs/123：点字先过**回跳单一判据**。不可回跳（当前页 /
                 // 读档恢复行 / 缺基准）⇒ 不选中、不弹框、不改任何状态，
                 // 只打印一行原因（不许静默失败，也不许把不可跳的行点亮成红色）。
+                // （上面的 `backlog_hover_page` 已经带了同一个闸门；这里仍保留
+                //  一次 `backlog_rewind_verdict` 作为选好槽项后的最终判据。）
                 if let Err(reason) = self.backlog_rewind_verdict(item) {
                     println!(
                         "  [Backlog] 第 {} 行不能回跳：{}",
@@ -5269,12 +5352,15 @@ impl AdvScene {
                 // 点击同时也算「选中了这一段」：键盘光标跟着落到这一项上，
                 // 弹窗取消后高亮仍停在这一段（与原版「选中行」的语义一致）。
                 self.sync_backlog_page();
+                // 指针就在上面：立即把待点击态设成该段（不依赖先前是否收到过
+                // PointerMove）；高亮优先级最高，整段立刻可见。
+                self.hover_page = Some(page);
                 self.open_rewind_dialog(item);
                 true
             }
             // ★ 悬停：**只有真实指针移动**能进入待点击态（R2 的反面）。
-            // 判据是 `backlog_hover_page`（字的范围 ∪ 该段红底），不是点击命中的
-            // `backlog_hit`（只认字）—— 见该函数文档（2026-12-15 修「小范围活动都会闪」）。
+            // 判据是 `backlog_hover_page`（字的范围 ∪ 该段红底），与点击命中
+            // 是同一个函数（docs/124）—— 见该函数文档。
             //
             // 滚轮分支里永远不会调到这里，这是「刷滚轮没有这个状态」的保证。
             // 返回 `false`：指针位置还要往下传（`mouse_pos` 已在 `handle` 开头
@@ -5282,9 +5368,8 @@ impl AdvScene {
             InputEvent::PointerMove { x, y } => {
                 // 悬停音是**进入段**的反馈（照主界面 `SetFocus` 口径），
                 // 同段内移动不重复响 —— 判据与播放都在 [`Self::note_backlog_hover`]。
-                // ★ 判据是 [`Self::backlog_hover_page`]（字 ∪ 该段红底），
-                // **不是**点击命中的 `backlog_hit`（只认字）：同一个红底里
-                // 两套判据宽严不一，就是「小范围活动都会闪」的根因。
+                // ★ 判据是 [`Self::backlog_hover_page`]（字 ∪ 该段红底）：
+                // 与 Click 命中同一个函数，红底里不再有两套宽严不一的判据。
                 self.note_backlog_hover(self.backlog_hover_page(x, y));
                 false
             }
@@ -5311,7 +5396,8 @@ impl AdvScene {
                 // 1. `hover_page`（指针悬停的整段，高亮优先级最高）⇒ 取该段
                 //    第一个可见槽项；同一段里任何一行都映到同一页快照
                 //    （`page_snapshot_at_or_before` 取包含该行的页）。
-                // 2. 否则 `rewind.selected_row()`（键盘 ↑/↓ 或单击选中的单行）。
+                // 2. 否则 `rewind.selected_row()`（键盘 ↑/↓ 或单击选中的行；它只决定
+                //    高亮/确认落点属于哪一段，画面高亮同样是整段 —— docs/124）。
                 //
                 // 「指针停在某段上（整段红底亮着）却按回车没反应」正是
                 // 「有的时候跳不回去」的一条现场：上一轮只认 `selected_row`
@@ -5409,7 +5495,7 @@ impl AdvScene {
     /// 关框（取消）后 `hover_page` 仍是旧值/`None`：
     ///
     /// * 旧值是所点那段 ⇒ 红底还亮在上面那段整段；
-    /// * 旧值是 `None` ⇒ 高亮回退到 `selected_row` 的**单行**（截图里行 4 那条）；
+    /// * 旧值是 `None` ⇒ 高亮回退到 `selected_row` 所属的**整段**（行 4 属于旧页 1）；
     ///
     /// 两种都是「鼠标已经在下面那段红底里，亮的却还是上面」。关框后用最新的
     /// `mouse_pos` 重算一遍即可。`PointerLeave` 会把 `mouse_pos` 清掉 ⇒ 指针
@@ -6889,7 +6975,8 @@ impl AdvScene {
         // [`Self::backlog_highlight_rows`] 给出：
         //
         // * 指针悬停时 = **该页所有有字的行**（名字行与正文行同色）；
-        // * 没有悬停时 = 键盘选中行那**一行**（上一轮已钉住的逐行光标）。
+        // * 没有悬停时 = 键盘选中行**所属那一页的所有有字的行**（docs/124：
+        //   选中即整段；选中行本身只保留键盘光标 / 滚轮锚点的行粒度）。
         //
         // 行号口径不变，仍是**折行后的画布行号**（`dl.line_y(row)` 同一套下标）：
         // `selected_row()` 是槽项号，数据层折过一次行，任何绕过数据层的推入
@@ -13052,7 +13139,17 @@ mod tests {
         }
     }
 
-    /// ★ **悬停高亮 = 字的范围 ∪ 该段红底；点击命中仍只认字的范围**。
+    /// ★ **悬停命中 = 点击命中 = 字的范围 ∪ 该段画出来的红底**（docs/124）。
+    ///
+    /// # ⚠ docs/124 语义变更（2026-12-17 维护者截图）
+    ///
+    /// 本文下面「点击仍只认字」的旧约定已被推翻 —— 维护者：
+    /// 「必须要点字才能跳，你这个判定区域可不对啊……**要求不点字也可以挑，
+    /// 只要选中了就可以**」。现在 `Click`（按钮优先之后）与 `PointerMove`
+    /// 都调用 [`AdvScene::backlog_hover_page`]：同一个几何判据（字 ∪ 该段红底，
+    /// [`AdvScene::backlog_segment_at`]）+ 同一个可回跳闸门；红底亮着的整片
+    /// 区域都能点，点红底空白选中该段首项并弹框。`backlog_hit` 仍保留为
+    /// 「字内点中的是哪一项」的细化（以及 `click_between_two_glyphs...` 的几何单测）。
     ///
     /// # 2026-12-15 语义拆分（维护者实测：「选中状态……小范围活动都会闪」）
     ///
@@ -13062,7 +13159,7 @@ mod tests {
     /// 行尾右侧 / 红底左内缩 4 px 里稍微一动，`hover_page` 就变 `None`，
     /// 整条高亮灭掉，再回到字上又亮 —— **同一个红底里两套宽严不一的判据**。
     ///
-    /// 维护者两条要求并不冲突，主语不同：
+    /// 维护者当时两条要求（当时把主语分成悬停 / 点击两件事）：
     /// * 「可点击空间太多了……用字的范围判断，字和字中间也是可以点的」
     ///   ⇒ **点击**命中（`backlog_hit` / `row_at`）仍只认字的范围；
     /// * 「选中状态（待点击态）在红底那个区域里小范围活动都会闪」
@@ -13073,17 +13170,18 @@ mod tests {
     /// 2. 同一行从红底左缘到右缘逐像素扫一遍 ⇒ 全部同一段（小范围活动不闪）；
     /// 3. 红底之外（左/右/下、红底底缘外的空槽行）⇒ `None`；
     /// 4. 相邻段的红底各自命中自己的段号（不串段）；
-    /// 5. 同样的行尾空白坐标**单击** ⇒ 仍不弹回跳框、不推进台词（R4 未退化）。
+    /// 5. ★ docs/124：同样的行尾空白坐标**单击** ⇒ 选中该段并弹回跳框（不再是「仍不弹框」）；
+    ///    红底外的点击仍不弹框、不选中、不推进。
     ///
     /// 变异：
     /// * 把 `PointerMove` 分支改回 `backlog_hit(x, y)`（只认字）⇒ 第 1 条
     ///   `x2 + 4` 得 `None`，立刻变红（这正是维护者报的闪）；
-    /// * 把点击命中放宽成红底（`Click` 用 `backlog_hover_page`）⇒ 第 5 条
-    ///   的 `x2 + 4` 点击会弹框，变红；
+    /// * 把 `Click` 改回 `let Some((_, item)) = self.backlog_hit(x, y)`（只认字）
+    ///   ⇒ 第 5 条在红底空白 `x2 + 4` 点击后不弹框，变红；
     /// * 把 `backlog_hover_page` 写成「整行宽条 92..584」⇒ 红底右缘外
     ///   （`bar.right()`，560）那一格也会命中，第 3 条变红。
     #[test]
-    fn hover_covers_the_whole_red_bar_but_click_still_needs_text() {
+    fn hover_and_click_cover_the_whole_red_bar_and_click_opens_the_dialog() {
         let Some(font) = backlog_test_font() else {
             return;
         };
@@ -13164,6 +13262,25 @@ mod tests {
                 "({px},{py}) {why}：不属于任何一段"
             );
         }
+        // ③b ★ docs/124：红底外的**点击**同样不命中 —— 不弹框、不选中、不推进。
+        let pages_outside = scene.pages_shown;
+        for (px, py, why) in [
+            (bar.x as f32 - 1.0, y1 + 2.0, "红底左缘外 1 px"),
+            (bar.right() as f32, y1 + 2.0, "红底右缘外 1 px（C 组按钮那一带）"),
+            (x1 + 1.0, bar.bottom() as f32 + 1.0, "红底底缘之下（空槽行）"),
+        ] {
+            scene.handle(InputEvent::Click { x: px, y: py });
+            assert!(
+                !scene.rewind.is_dialog_open(),
+                "({px},{py}) {why}：红底外点击不许弹回跳框"
+            );
+            assert_eq!(
+                scene.rewind.selected_row(),
+                None,
+                "({px},{py}) {why}：红底外点击不许选中"
+            );
+        }
+        assert_eq!(scene.pages_shown, pages_outside, "红底外点击不许推进台词");
 
         // ④ 相邻的另一**可回跳**段各自命中自己的段号。
         // ★ docs/123：初始页来自这段只含 1 页的测试脚本，`capture_page_snapshot`
@@ -13194,8 +13311,8 @@ mod tests {
             "那一段红底里字外 ⇒ 仍是那一段（不串到相邻段）"
         );
 
-        // ⑤ 回到第 1 段红底里、字范围外，然后**单击**同一个点：
-        //    点击命中仍只认字 ⇒ 不弹回跳框、不推进台词（R4 的既有约束）。
+        // ⑤ ★ docs/124：回到第 1 段红底里、字范围外，然后**单击**同一个点：
+        //    点击命中 = 悬停命中 ⇒ 选中该段（红底空白没有文字项 ⇒ 段首项）并弹框。
         scene.handle(InputEvent::PointerMove { x, y });
         assert_eq!(scene.hover_page, Some(page));
         let pages_before = scene.pages_shown;
@@ -13204,23 +13321,37 @@ mod tests {
         assert_eq!(
             scene.backlog_hit(click_x, click_y),
             None,
-            "前提：行尾右侧不在字的范围里（点击命中不吃红底）"
+            "前提：行尾右侧不在字的范围里（`backlog_hit` 只认字；命中门已统一为 `backlog_hover_page`）"
+        );
+        assert_eq!(
+            scene.backlog_hover_page(click_x, click_y),
+            Some(page),
+            "前提：同一个点按悬停/点击统一的判据落在该段红底里"
         );
         scene.handle(InputEvent::Click {
             x: click_x,
             y: click_y,
         });
         assert!(
-            !scene.rewind.is_dialog_open(),
-            "点红底里的行尾空白不许弹回跳确认框（点击命中仍只认字）"
+            scene.rewind.is_dialog_open(),
+            "★ docs/124：点红底里的行尾空白必须弹回跳确认框（不再要求点在字上）"
         );
         assert_eq!(scene.pages_shown, pages_before, "点红底里的空白不许推进台词");
         assert_eq!(
             scene.rewind.selected_row(),
-            None,
-            "点红底里的空白不许偷偷选中一行"
+            Some(first_item),
+            "点红底空白 ⇒ 选中该段（无文字项时取段首项 first_item）"
         );
-        // ⑥ 真正点在字上才弹框，且 selected 真的设上了（回车才有落点）。
+        assert_eq!(scene.hover_page, Some(page), "点击后 hover_page = 该段（高亮立即可见）");
+        let bars = scene.backlog_bar_rects();
+        assert_eq!(
+            (bars.len(), bars[0].y, bars[0].h),
+            (1, bar.y, 48),
+            "点击后整段高亮：该段 2 行字（名字 + 1 行正文）× 24 = 48"
+        );
+        // ⑥ 取消后真正点在字上：同样弹框，selected = 点中的那一项（文字细化），hover 同段。
+        scene.handle(InputEvent::Cancel);
+        assert!(scene.in_backlog && !scene.rewind.is_dialog_open());
         scene.handle(InputEvent::Click { x, y });
         assert!(scene.rewind.is_dialog_open(), "点在字上必须弹确认框");
         assert_eq!(
@@ -13228,6 +13359,7 @@ mod tests {
             Some(first_item),
             "单击必须写 rewind.selected（不只是 hover_page）"
         );
+        assert_eq!(scene.hover_page, Some(page), "点字后 hover_page 同样是该段");
     }
 
     /// 最小 `PageSnapshot`（只给「弹框能不能弹出来」用：`open_rewind_dialog`
@@ -13353,12 +13485,14 @@ mod tests {
     ///   **不画红底、不染红字**、不响悬停音（完全无变化 —— 普通文字色）；
     /// * 点当前页的字 ⇒ 不弹框、不选中、不改任何状态，只打印一行原因；
     /// * 回车也不弹框；
-    /// * 旧页（段 3）照旧：悬停整段红底 + 选中色、点字弹框；
-    /// * 键盘光标也跳过当前页（第一次 ↑ 落在最新可回跳行 13）。
+    /// * 旧页（段 3）照旧：悬停整段红底 + 选中色、点字弹框；★ docs/124：点旧页
+    ///   红底空白也弹框（点击命中 = 悬停命中）；
+    /// * 键盘光标也跳过当前页（第一次 ↑ 落在最新可回跳行 13），高亮 = 该行
+    ///   所属的**整段** 11..14（docs/124：选中即整段）。
     ///
     /// 变异：删掉 `backlog_highlight_rows` / `backlog_hover_page` 里的闸门 ⇒
-    /// 当前页又变红，本条变红；删掉 Click 的 `backlog_rewind_verdict` 判断 ⇒
-    /// 点当前页会 `select` 并弹框，本条变红。
+    /// 当前页又变红，本条变红；删掉 Click 的 `backlog_hover_page`（可回跳闸门）
+    /// / `backlog_rewind_verdict` 判断 ⇒ 点当前页会 `select` 并弹框，本条变红。
     #[test]
     fn screenshot_current_page_is_not_red_and_not_clickable() {
         let Some(mut scene) = screenshot_backlog_scene() else {
@@ -13412,11 +13546,13 @@ mod tests {
             selected_color_rows(&canvas, dl.line_cap).is_empty(),
             "当前页的文本层不许染 SELECTED_COLOR_INDEX（\\c(4) 红字）"
         );
-        // 点击命中的几何仍是「只认字」：同一点 `backlog_hit` 仍落在这段（只被闸门挡掉）。
+        // 文字几何读数 `backlog_hit` 仍是「只认字」：同一点仍落在这段；现在
+        // 点击的命中门与悬停统一为 `backlog_hover_page`（字 ∪ 红底 + 可回跳闸门），
+        // 拒绝来自回跳判据而不是命中失败。
         assert_eq!(
             scene.backlog_hit(bottom_text.0, bottom_text.1),
             Some((4, 16)),
-            "前提：点击几何没改（仍只认字），拒绝来自回跳判据而不是命中失败"
+            "前提：文字几何读数没改（`backlog_hit` 仍只认字），拒绝来自回跳判据而不是命中失败"
         );
         assert_eq!(
             (spans[15].0, spans[15].1),
@@ -13446,6 +13582,18 @@ mod tests {
         assert_eq!(scene.backlog.cursors(), cursors_before, "点当前页不许动游标");
         assert!(scene.in_backlog, "点当前页仍留在 Backlog");
         assert_eq!(scene.backlog_highlight_rows(), None, "点完仍不红");
+        // ★ docs/124：点当前页**红底里的空白**（塔克特名字右侧）同样不选中不弹框。
+        scene.handle(InputEvent::Click {
+            x: cursor.0,
+            y: cursor.1,
+        });
+        assert!(
+            !scene.rewind.is_dialog_open(),
+            "点当前页红底空白不许弹回跳确认框（不可回跳 ⇒ 命中被闸门拒绝）"
+        );
+        assert_eq!(scene.rewind.selected_row(), None, "点当前页红底空白不许选中");
+        assert_eq!(scene.hover_page, None, "点当前页红底空白不许写 hover_page");
+        assert_eq!(scene.backlog_highlight_rows(), None, "点当前页红底空白后仍不红");
         // 回车同样不弹框。
         scene.handle(InputEvent::Confirm);
         assert!(
@@ -13498,8 +13646,17 @@ mod tests {
         fresh.handle(InputEvent::Up);
         let row = fresh.rewind.selected_row().expect("第一次按↑必须点亮一行");
         assert_eq!(row, 13, "第一次↑跳过不可回跳的当前页行 15..16");
-        assert_eq!(fresh.backlog_highlight_rows(), Some(13..14));
-        assert_eq!(fresh.backlog_bar_rects().len(), 1);
+        assert_eq!(
+            fresh.backlog_highlight_rows(),
+            Some(11..14),
+            "docs/124：键盘选中段 3 的行 13 ⇒ 整段 3 行（名字 11 + 正文 12、13）高亮"
+        );
+        let bars = fresh.backlog_bar_rects();
+        assert_eq!(
+            (bars.len(), bars[0].y, bars[0].h),
+            (1, dl.line_y(11) as i32, 72),
+            "整段红底：y=line_y(11)、h=3 行 × 24 = 72"
+        );
         fresh.handle(InputEvent::Confirm);
         assert!(
             fresh.rewind.is_dialog_open(),
@@ -13547,7 +13704,7 @@ mod tests {
     /// docs/123 之后重算的目标必须是**可回跳**的旧页：
     /// * 指针在旧页 2 的文字上 ⇒ 取消后悬停旧页 2 整段（红底 3 行、y=line_y(7)、h=72）；
     /// * 指针在当前页（最底页）⇒ 取消后 `hover_page=None`（当前页不可悬停），
-    ///   高亮退回既有的可回跳选中行（旧页 1 的行 4 单行），**当前页不红**。
+    ///   高亮退回既有的可回跳选中行所属**整段**（旧页 1 的 3..6，docs/124），**当前页不红**。
     ///
     /// 变异：删掉 `finish_rewind_dialog` 取消分支里的
     /// `resync_backlog_hover_to_pointer()` ⇒ 路径 A 取消后 `hover_page` 仍 `None`，
@@ -13570,14 +13727,14 @@ mod tests {
         assert_eq!(scene.hover_page, None, "方向键不许制造悬停态");
         assert_eq!(
             scene.backlog_highlight_rows(),
-            Some(4..5),
-            "旧页 1 的键盘选中行（可回跳）仍单行高亮"
+            Some(3..6),
+            "docs/124：旧页 1 的键盘选中行（可回跳）所属整段（3..6）高亮"
         );
         let bars = scene.backlog_bar_rects();
         assert_eq!(
             (bars.len(), bars[0].x, bars[0].y, bars[0].w, bars[0].h),
-            (1, 88, dl.line_y(4) as i32, 472, 24),
-            "旧页 1 的单行红底（行 4，一行高 24），保持现状"
+            (1, 88, dl.line_y(3) as i32, 472, 72),
+            "旧页 1 的整段红底（3 行字，h=72），不是行 4 的单行 24"
         );
         scene.handle(InputEvent::Confirm);
         assert!(
@@ -13596,8 +13753,8 @@ mod tests {
         );
         assert_eq!(
             scene.backlog_highlight_rows(),
-            Some(4..5),
-            "此刻画面仍停在旧页 1 的选中行 4"
+            Some(3..6),
+            "此刻画面仍停在旧页 1 的整段（选中行 4 所属段）"
         );
         // Esc 取消（否）
         scene.handle(InputEvent::Cancel);
@@ -13704,14 +13861,14 @@ mod tests {
         );
         assert_eq!(
             scene.backlog_highlight_rows(),
-            Some(4..5),
-            "高亮退回可回跳的旧选中行 4（单行）"
+            Some(3..6),
+            "高亮退回可回跳的旧选中行 4 所属的整段（3..6）"
         );
         let bars = scene.backlog_bar_rects();
         assert_eq!(
             (bars.len(), bars[0].y, bars[0].h),
-            (1, dl.line_y(4) as i32, 24),
-            "红底只在旧页 1 的行 4，绝不在当前页 15..17"
+            (1, dl.line_y(3) as i32, 72),
+            "红底只在旧页 1 整段（3 行），绝不在当前页 15..17"
         );
     }
 
@@ -13816,10 +13973,15 @@ mod tests {
         let ((x1, x2), (y1, _)) = row_span_and_band(&scene, row);
         assert!(tx > x1 && tx < x2, "前提：`point_on_item` 落在字的范围里");
 
-        // 五个**空白**点：行尾右侧、窗左边距、窗外右侧、末行之下、画面左上角。
+        // 五个**红底之外**的空白点：红底左缘外 1 px、右缘外 1 px（C 组按钮那一带）、
+        // 窗外右侧、末行之下、画面左上角。
+        //
+        // ★ docs/124：旧语义下「行尾右侧 / 红底左内缩」也算空白 —— 现在它们是
+        // **红底内**，是合法点击命中（选中该段 + 弹框），见
+        // `hover_and_click_cover_the_whole_red_bar_and_click_opens_the_dialog`。
         let blanks = [
-            (x2 + 4.0, y1 + 2.0),
-            (x1 - 2.0, y1 + 2.0),
+            (backlog::BAR_X as f32 - 1.0, y1 + 2.0),
+            (backlog::BAR_RIGHT as f32, y1 + 2.0),
             (600.0, ty),
             (tx, 460.0),
             (10.0, 10.0),
@@ -14031,16 +14193,26 @@ mod tests {
             "滚轮之后选中行 {row} 必须仍落在段 {page0} 的 [{first}, {last}] 里"
         );
 
-        // 高亮画在那一行上，且**不在**任何别的段上。
+        // ★ docs/124：高亮覆盖选中行所属的**整段**，且**不在**任何别的段上。
         let hit_rows = scene
             .backlog_highlight_rows()
             .expect("滚轮之后高亮必须仍然有落点");
         let (items, _) = scene.backlog_view();
         let canvas_row = adv_text::canvas_row_of_item(&items, row, dl);
+        let want_rows = adv_text::canvas_row_range_of_items(&items, first, last, dl)
+            .expect("选中段必须能换算成画布行区间");
+        assert!(
+            want_rows.len() >= 2,
+            "前提：每段 3 行字（名字 + 2 行正文）⇒ 整段高亮不止一行：{want_rows:?}"
+        );
+        assert!(
+            want_rows.contains(&canvas_row),
+            "选中行的画布行 {canvas_row} 必须在整段高亮 {want_rows:?} 里"
+        );
         assert_eq!(
             hit_rows,
-            canvas_row..canvas_row + 1,
-            "无悬停时高亮就是键盘选中行那一行"
+            want_rows,
+            "无悬停时高亮 = 键盘选中行所属的整段（docs/124：选中即整段，不是单行）"
         );
         assert_eq!(
             scene.backlog.page_of_visible_offset(row),
@@ -14346,8 +14518,11 @@ mod tests {
     /// 新断言：
     ///
     /// 1. 打开第一帧 ⇒ **零**个选中色像素（`selected_row() == None`）；
-    /// 2. 第一次按 ↑ ⇒ 恰好一行变色，且那行 = **最新一处有字行**（不是分页空槽）；
-    /// 3. 再按 ↑ ⇒ 颜色上移一行；按 ↓ ⇒ 回到原处。
+    /// 2. 第一次按 ↑ ⇒ 落点 = **最新一处可回跳有字行**（不是分页空槽），
+    ///    高亮 = **该行所属的那一整段**（docs/124：选中即整段，名字 + 正文）；
+    /// 3. 再按 ↑ ⇒ 选中行在同段内上移一行，整段高亮**不缩成单行**（仍是同一段）；
+    ///    按 ↓ ⇒ 选中行回到原处。继续 ↑ 跨到上一段 ⇒ 整段高亮换成上一段；
+    ///    按 ↓ 回到原段 ⇒ 整段高亮回到原段。
     ///
     /// # 上一轮那个「点完之后才变色」的根因仍然被钉着
     ///
@@ -14368,7 +14543,8 @@ mod tests {
         };
         let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n}/");
         // 真实推入路径（`push_page`）：每页末尾都会多一个空槽。
-        for i in 0..2 {
+        // ★ docs/124：3 页（每页 名字 + 2 行正文 + 空槽）⇒ 能跨段验证「整段高亮」。
+        for i in 0..3 {
             push_rewindable_page(&mut scene, Some("姓名"), &[format!("行{i}"), format!("続き{i}")]);
         }
         scene.handle(InputEvent::BacklogPrev);
@@ -14420,27 +14596,55 @@ mod tests {
             "第一次按↑的落点必须可回跳（不能被当前页的句子接走）"
         );
         assert_eq!(row0, newest, "第一次按↑必须落在**最新一处可回跳的有字行**");
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        // 选中行所属那一整段的画布行（与生产 `backlog_highlight_rows` 同源：
+        // 段 → `(first,last)` → `canvas_row_range_of_items`）。
+        let segment_canvas_rows = |scene: &AdvScene, row: usize| -> Vec<usize> {
+            let items = scene.backlog.visible_lines();
+            let page = scene
+                .backlog
+                .page_of_visible_offset(row)
+                .expect("前提：选中行属于某一段");
+            let (first, last) = scene
+                .backlog_segment_of(page)
+                .expect("前提：选中行所属的段必须在可见窗口里");
+            adv_text::canvas_row_range_of_items(&items, first, last, dl)
+                .expect("段必须能换算成画布行区间")
+                .collect()
+        };
+        let seg0 = segment_canvas_rows(&scene, row0);
+        assert_eq!(
+            seg0.len(),
+            3,
+            "前提：选中行所属段有 3 行字（名字 + 2 行正文），实际 {seg0:?}"
+        );
+        assert!(seg0.contains(&row0), "前提：选中行在整段范围里");
         let canvas = scene.backlog_text_canvas(&font);
         assert_eq!(
             selected_color_rows(&canvas, scene.backlog.visible_lines().len()),
-            vec![row0],
-            "第一次按↑之后**恰好一行**是选中色，且就是第 {row0} 行"
+            seg0,
+            "第一次按↑之后选中行所属的**整段**（含名字行）都是选中色，实际段 {seg0:?}"
         );
 
-        // ③ 再按 ↑：颜色上移一行（跨空槽）。
+        // ③ 再按 ↑：选中行在同一段内上移一行 ⇒ 整段高亮**不缩成单行**。
         scene.handle(InputEvent::Up);
         let row1 = scene.rewind.selected_row().expect("第二次按↑必须仍有一行选中");
         assert!(row1 < row0, "上键必须让选中行上移（{row0} → {row1}）");
         assert!(!blank[row1], "上键落点必须是有字的行，不是分页空槽");
         assert!(!skip[row1], "上键落点必须是可回跳的行");
+        let seg1 = segment_canvas_rows(&scene, row1);
+        assert_eq!(
+            seg1, seg0,
+            "前提：row1 仍在同一段（本次上移只移动选中行，没有跨段）"
+        );
         let canvas = scene.backlog_text_canvas(&font);
         assert_eq!(
             selected_color_rows(&canvas, scene.backlog.visible_lines().len()),
-            vec![row1],
-            "颜色必须跟着选中行走（上移之后只有第 {row1} 行是选中色）"
+            seg1,
+            "docs/124：同段内上移选中行后高亮仍是整段（不是只有第 {row1} 行）"
         );
 
-        // ④ 按 ↓：回到原处，颜色也跟着回去。
+        // ④ 按 ↓：回到原处，整段高亮还是原段。
         scene.handle(InputEvent::Down);
         assert_eq!(
             scene.rewind.selected_row(),
@@ -14450,8 +14654,58 @@ mod tests {
         let canvas = scene.backlog_text_canvas(&font);
         assert_eq!(
             selected_color_rows(&canvas, scene.backlog.visible_lines().len()),
-            vec![row0],
-            "下键之后颜色必须回到第 {row0} 行"
+            seg0,
+            "下键回到第 {row0} 行之后高亮仍是原段整段"
+        );
+
+        // ⑤ 继续 ↑ 直到选中行跨回上一段：整段高亮必须换成**上一段**，原段一行都不许亮。
+        let page0 = scene
+            .backlog
+            .page_of_visible_offset(row0)
+            .expect("前提：row0 属于某一段");
+        let mut ups = 0;
+        let row_prev = loop {
+            scene.handle(InputEvent::Up);
+            ups += 1;
+            let row = scene
+                .rewind
+                .selected_row()
+                .expect("继续按↑必须仍有选中行");
+            if scene.backlog.page_of_visible_offset(row) != Some(page0) {
+                break row;
+            }
+            assert!(ups < 10, "前提：几行之内必须能跨回上一段（ups={ups}）");
+        };
+        let prev_seg = segment_canvas_rows(&scene, row_prev);
+        assert_ne!(prev_seg, seg0, "跨段之后整段高亮必须换成上一段");
+        let canvas = scene.backlog_text_canvas(&font);
+        let got = selected_color_rows(&canvas, scene.backlog.visible_lines().len());
+        assert_eq!(
+            got, prev_seg,
+            "颜色必须跟着选中行**所在段**走：跨段后高亮 = 上一段整段 {prev_seg:?}，实际 {got:?}"
+        );
+        for r in &seg0 {
+            assert!(
+                !prev_seg.contains(r),
+                "旧段画布行 {r} 不许被新段高亮带亮（prev_seg={prev_seg:?}, old={seg0:?}）"
+            );
+        }
+
+        // ⑥ 再按 ↓ 回到原段：选中行回到 row0，整段高亮回到原段。
+        let mut downs = 0;
+        loop {
+            scene.handle(InputEvent::Down);
+            downs += 1;
+            if scene.rewind.selected_row() == Some(row0) {
+                break;
+            }
+            assert!(downs < 10, "前提：几行之内必须能按↓回到 row0（downs={downs}）");
+        }
+        let canvas = scene.backlog_text_canvas(&font);
+        assert_eq!(
+            selected_color_rows(&canvas, scene.backlog.visible_lines().len()),
+            seg0,
+            "按↓回到原段后整段高亮回到原段 {seg0:?}"
         );
     }
 
@@ -14510,10 +14764,42 @@ mod tests {
         scene.rewind.select(item, lines.len());
         let canvas = scene.backlog_text_canvas(&font);
         let hits = selected_color_rows(&canvas, layout.line_cap);
+        // ★ docs/124：选中即**整段**。选中行只决定「哪一段」，高亮范围是该段
+        // 全部折行后的画布行：长句折成的两行（0、1）+ 短句一（2）+ 短句二（3）。
+        let page = scene
+            .backlog
+            .page_of_visible_offset(item)
+            .expect("前提：选中项属于某一页");
+        let (first, last) = scene
+            .backlog_segment_of(page)
+            .expect("前提：选中项所属的段必须在可见窗口里");
         assert_eq!(
-            hits,
-            vec![canvas_row],
-            "选中第 {item} 项时颜色必须落在画布第 {canvas_row} 行（折行后的行号），实际 {hits:?}"
+            (first, last),
+            (2, 4),
+            "前提：选中项属于带折行长句的那一段（槽项 2..=4；0、1 是初始页）"
+        );
+        let want: Vec<usize> =
+            adv_text::canvas_row_range_of_items(&lines, first, last, layout)
+                .expect("整段必须能换算成画布行区间")
+                .collect();
+        // `make_scene` 的初始页（"Line 1" + 空槽）占了槽项 0、1；本段从槽项 2 起：
+        // 长句折成画布行 2、3，短句一 = 4（= `canvas_row`），短句二 = 5。
+        assert_eq!(
+            want,
+            vec![2, 3, 4, 5],
+            "前提：整段覆盖折行后的 4 个画布行（长句占 2、3，短句一在 4）"
+        );
+        assert_eq!(
+            canvas_row, 4,
+            "前提：短句一的画布行是 4 —— 长句折行把项号与画布行号错开 1 以上"
+        );
+        assert!(
+            hits.contains(&canvas_row),
+            "选中第 {item} 项的画布落点 {canvas_row}（折行后的行号）必须在高亮里，实际 {hits:?}"
+        );
+        assert_eq!(
+            hits, want,
+            "选中第 {item} 项时整段（含折行后的全部画布行）都必须是选中色，实际 {hits:?}"
         );
     }
 
@@ -15436,13 +15722,43 @@ mod tests {
             "几何为空 ⇒ 精灵也必须为空（不许有「零号红底」兜底）"
         );
 
-        // 第一次按 ↓ 点亮「最新一处有字行」⇒ 键盘光标是**单行**：一条、h=24。
+        // 第一次按 ↓ 点亮「最新一处可回跳有字行」⇒ **选中即整段**（docs/124）：
+        // 该行属于第 2 段（名字 + 1 行正文 = 2 行字）⇒ 一条、h=2×24=48。
         scene.handle(InputEvent::Down);
         let bars = scene.backlog_bar_rects();
-        assert_eq!(bars.len(), 1, "键盘选中只点亮一行 ⇒ 只有一条红底");
+        assert_eq!(bars.len(), 1, "键盘选中整段 ⇒ 只有一条红底");
+        let dl = adv_driver::DialogueLayout::BACKLOG;
+        let (items, _) = scene.backlog_view();
+        let sel_row = scene.rewind.selected_row().expect("前提：按过 ↓ 有选中行");
+        let sel_page = scene
+            .backlog
+            .page_of_visible_offset(sel_row)
+            .expect("前提：选中行属于某一段");
+        let (sel_first, sel_last) = scene
+            .backlog_segment_of(sel_page)
+            .expect("前提：选中段在可见窗口里");
+        let sel_rows: Vec<usize> =
+            adv_text::canvas_row_range_of_items(&items, sel_first, sel_last, dl)
+                .expect("选中段必须能换算成画布行区间")
+                .collect();
+        let spans = scene.backlog_spans();
+        let sel_text_rows = sel_rows
+            .iter()
+            .filter(|r| spans[**r].1 > spans[**r].0)
+            .count();
         assert_eq!(
-            bars[0].h, 24,
-            "单行段 h = 行槽高 24（1 行 × 24，不是 0，也不是 48）"
+            sel_text_rows, 2,
+            "前提：这一段有 2 行字（名字 + 1 行正文），选中行是它的正文行"
+        );
+        assert_eq!(
+            (bars[0].x, bars[0].y, bars[0].w, bars[0].h),
+            (88, dl.line_y(sel_rows[0]) as i32, 472, 48),
+            "选中行所属的**整段**红底：y=段首行、h=2 行字 × 24 = 48（不是单行 24）"
+        );
+        assert_eq!(
+            bars[0].h,
+            sel_text_rows as u32 * 24,
+            "红底高度 = 选中段有字行数 × 行槽高 24"
         );
         // 一条红底 = 中间一整块 + 上下各 6 行 = 13 个 solid 精灵。
         let one = scene.backlog_bar_sprites();
@@ -15460,15 +15776,16 @@ mod tests {
 
         // 悬停到某段 ⇒ 整段合成**一条**；高度按那段的有字行数变。
         let segs = scene.backlog_segments();
-        let (page, first_item, last_item) = segs[1];
+        let (page, first_item, last_item) = *segs
+            .iter()
+            .find(|s| s.0 == sel_page)
+            .expect("前提：键盘选中行所属的段在可见窗口里");
+        assert_eq!(page, sel_page, "前提：悬停的就是键盘选中行所在的那一段");
         let (x, y) = point_on_item(&scene, first_item);
         scene.handle(InputEvent::PointerMove { x, y });
         assert_eq!(scene.hover_page, Some(page));
-        let dl = adv_driver::DialogueLayout::BACKLOG;
-        let (items, _) = scene.backlog_view();
         let rows = adv_text::canvas_row_range_of_items(&items, first_item, last_item, dl)
             .expect("段必须能换算成画布行区间");
-        let spans = scene.backlog_spans();
         let want = rows.filter(|r| spans[*r].1 > spans[*r].0).count();
         assert!(!scene.backlog_bar_rects().is_empty(), "悬停某段 ⇒ 必须画红底");
         assert_eq!(
@@ -15488,7 +15805,7 @@ mod tests {
             want * 13
         );
 
-        // 指针移开文字：焦点变空 ⇒ 红底退回键盘选中的那一行（仍是一条）。
+        // 指针移开文字：焦点变空 ⇒ 红底退回键盘选中行所属的**整段**（仍是一条）。
         scene.handle(InputEvent::PointerMove {
             x: backlog::BS_WIN_RIGHT - 1.0,
             y,
@@ -15498,9 +15815,14 @@ mod tests {
         assert_eq!(
             back.len(),
             1,
-            "指针离开文字后红底退回键盘选中的那一行"
+            "指针离开文字后红底退回键盘选中行所属的那一段"
         );
-        assert_eq!(back[0].h, 24, "退回的那条同样是行槽高");
+        assert_eq!(
+            (back[0].y, back[0].h),
+            (bars[0].y, bars[0].h),
+            "退回的红底与选中段的整段红底几何相同（不是只亮选中行那一行）"
+        );
+        assert_eq!(back[0].h, 48, "退回的那条同样是整段（2 行字 × 24）");
         assert_eq!(
             scene.backlog_bar_sprites().len(),
             13,
@@ -18369,7 +18691,9 @@ mod movie_scene_tests {
     //! 4. 表缺口（`\movie(12)`）等打开失败必须回退到旧行为「跳过 + `resume_after_skip`」，
     //!    下一拍继续取指，不卡死；
     //! 5. 结构护栏：`sprites()` 里 movie 分支先于 eyecatch/build_sprites，指针仍在最后；
-    //!    `tick()` 里 movie 分支在 eyecatch 之前；`handle()` 里 Esc → `request_skip()`。
+    //!    `tick()` 里 movie 分支在 eyecatch 之前；`handle()` 里 Esc 与左键 → `request_skip()`
+    //!    （docs/124：原版 `0x413400` / `0x413450` 共用 `[this+0x170]` skippable 门），
+    //!    Confirm / 方向 / 右键仍吞掉。
 
     use super::*;
 
@@ -18446,8 +18770,17 @@ mod movie_scene_tests {
         assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()]);
         assert_eq!(scene.pages_shown, pages_before);
         scene.handle(InputEvent::Confirm);
-        scene.handle(InputEvent::Click { x: 320.0, y: 240.0 });
-        assert_eq!(scene.pages_shown, pages_before, "Confirm/Click 不得穿透到影片后面推进对白");
+        scene.handle(InputEvent::Up);
+        scene.handle(InputEvent::Down);
+        scene.handle(InputEvent::PointerCancel);
+        assert!(
+            scene.movie.as_ref().is_some_and(|m| !m.skip_requested()),
+            "Confirm/方向/右键不得触发影片跳过（docs/124：只有 Esc 与左键能跳过）"
+        );
+        assert_eq!(
+            scene.pages_shown, pages_before,
+            "Confirm/方向/右键不得穿透到影片后面推进对白"
+        );
 
         // 按 dt 推进：30×16ms ≈ 0.48 s，仍是同一张 4.85 s 的影片（没结束、没跳帧）。
         for _ in 0..30 {
@@ -18470,6 +18803,52 @@ mod movie_scene_tests {
         assert!(
             scene.pages_shown > pages_before,
             "影片退场后必须消费 deferred、显示 L2（pages_before={pages_before}, now={}）",
+            scene.pages_shown
+        );
+
+        // ★ docs/124：左键（`InputEvent::Click`）与 Esc 共用同一个 skippable 门
+        // （原版 `vtable[16]` OnLButtonDown `0x413450`）：点击 → skip_requested →
+        // 下一拍退场回 ADV、显示 L2。Confirm/方向/右键不跳（上面已断言）。
+        let src_click = concat!(
+            "IDS0001:{\n",
+            "@1(\nL1\n@@)\n",
+            "\\movie(0)\n",
+            "@1(\nL2\n@@)\n",
+            "}/",
+        );
+        let mut scene = make_scene_with_assets(
+            src_click,
+            crate::assets_source::Assets::open_default().expect("资源目录"),
+        );
+        let pages_before = scene.pages_shown;
+        scene.advance();
+        assert!(scene.movie.is_some(), "前提：\\movie(0) 起播 gadat100");
+        scene.tick(0.05);
+        let movie = scene.movie.as_ref().expect("前提：影片仍在屏");
+        assert!(
+            movie.skippable(),
+            "\\movie 的请求恒为 {{9,2,1,n|0x10000}} ⇒ HIWORD(req[3])!=0 ⇒ skippable()"
+        );
+        assert!(!movie.skip_requested(), "前提：还没人请求跳过");
+        assert_eq!(scene.pages_shown, pages_before, "前提：影片期间没开 L2");
+        scene.handle(InputEvent::Click { x: 320.0, y: 240.0 });
+        assert!(
+            scene
+                .movie
+                .as_ref()
+                .expect("点击只是置跳过请求，影片下一拍才退场")
+                .skip_requested(),
+            "★ 左键必须把影片标记为 skip_requested（原版 sub_413450）"
+        );
+        assert_eq!(
+            scene.pages_shown, pages_before,
+            "左键跳过不许**当场**穿透推进对白（仍由 tick 的退场路径回 ADV）"
+        );
+        scene.tick(0.016);
+        assert!(scene.movie.is_none(), "左键跳过之后下一拍影片必须退场（回 ADV）");
+        assert!(
+            scene.pages_shown > pages_before,
+            "左键跳过后必须消费 deferred、显示 L2（pages_before={pages_before}, now={}）",
             scene.pages_shown
         );
 
@@ -18696,7 +19075,7 @@ mod movie_scene_tests {
             "播完必须 retire_movie + advance 回 ADV"
         );
 
-        // ---- handle(): movie 在屏时吞输入，只有 Cancel(Esc) → request_skip ----
+        // ---- handle(): movie 在屏时吞输入；Cancel(Esc) 与 Click(左键) → request_skip ----
         let h_start = src.find("fn handle(&mut self, event: InputEvent) {").expect("handle 必须存在");
         let h_body = &src[h_start..];
         let h_body = &h_body[..h_body.find("\n    }\n").expect("handle 函数体结束")];
@@ -18710,13 +19089,22 @@ mod movie_scene_tests {
         let h_movie_part = &h_body[h_movie..h_eye];
         assert!(h_movie_part.contains("InputEvent::Cancel"), "Esc 必须映射到跳过");
         assert!(
-            h_movie_part.contains("request_skip()"),
-            "Esc 必须调 movie.request_skip()（原版 sub_413400 只认 VK 27）"
+            h_movie_part.contains("InputEvent::Click { .. }"),
+            "左键必须映射到跳过（docs/124：vtable[16] OnLButtonDown sub_413450）"
         );
         assert!(
-            !h_movie_part.contains("Confirm | InputEvent::Cancel")
-                && !h_movie_part.contains("InputEvent::Click { .. } =>"),
-            "Confirm/Click 不得触发跳过（原版只认 ESC）"
+            h_movie_part.contains("movie.skippable()"),
+            "Esc 与左键两条路径都要先过同一个 skippable 门（[this+0x170] = HIWORD(req[3]) != 0）"
+        );
+        assert_eq!(
+            h_movie_part.matches("request_skip()").count(),
+            2,
+            "Esc（原版 sub_413400）与左键（原版 sub_413450）两条路径都要调 movie.request_skip()"
+        );
+        assert!(
+            !h_movie_part.contains("InputEvent::Confirm")
+                && !h_movie_part.contains("InputEvent::PointerCancel"),
+            "Confirm/右键不得触发跳过（原版两个回调只认 VK 27 / 左键按下）"
         );
 
         // ---- busy(): movie 在屏保活 ----
