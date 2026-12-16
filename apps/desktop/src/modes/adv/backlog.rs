@@ -306,6 +306,83 @@ impl Backlog {
         }
     }
 
+    /// 从 `var1+9496` 的 history 区（[`fmt_save::SavedHistory`]，`docs/120`）
+    /// 恢复整个 Backlog 环。
+    ///
+    /// # 原版依据
+    ///
+    /// `sub_42A670` L32540 `qmemcpy(this+9900, var1+9496, 0xC9AC)`：原版读档
+    /// 把 100 槽环（`this+9916`、槽步进 516）、`wrapped/write/read`
+    /// （`this+9900/9904/9908`）和 100 位大字位（`this+61512`）整块拷回场景对象。
+    /// 这里就是那份数据的去处。
+    ///
+    /// # 恢复了什么
+    ///
+    /// * 100 个槽的文本（GBK → UTF-8；`\c(0)` / `\c(4)` 前缀与空槽原样保留）；
+    /// * 每槽 1 bit 的大字体属性（`this+0xF048`，13 B）；
+    /// * `wrapped` / `write` / `read`（`this+0x26AC / 0x26B0 / 0x26B4`）；
+    /// * 当前大字体开关（`this+9678` ← `var1+9289`，`sub_42A670` L32482）。
+    ///
+    /// `read` 只是按存档原样放进来；真正打开 Backlog 时 [`Backlog::open`]
+    /// 照 `sub_425BA0` 按 `write` 重算（存档里那个值不参与显示）。
+    ///
+    /// # 恢复不了的（enhancement，原版没有）
+    ///
+    /// * **页快照**（回跳用）：`var1` 的 history 区只有文本，没有变量表 / 页边界。
+    ///   所以快照环清空、`total_rows` 重锚成 `len()`（恢复出来的行绝对序号
+    ///   `0..len()`，最旧 = 0）。之后新推的页从 `row_ordinal = len()` 起编号，
+    ///   回跳仍能落到它们；恢复出来的旧行没有快照 ⇒
+    ///   `page_snapshot_at_or_before` 返回 `None` ⇒ 既有的
+    ///   `open_rewind_dialog` 判据按「没有快照」拒绝回跳（不会错跳到别的页）。
+    /// * **页段号**（`slot_page`，悬停/高亮分段用）：原版不存页号。按原版推页
+    ///   格式「名字行 + 正文行 + 页尾空槽」重建：空槽（判据复用
+    ///   [`super::rewind::blank_rows`]，只有 `\c(0)` / 空白也算空）结束一段，
+    ///   下一槽起新段。恢复的段没有快照（见上），所以只影响高亮、不影响回跳。
+    pub(crate) fn restore_saved(&mut self, saved: &fmt_save::SavedHistory, current_large: bool) {
+        let mut slots = vec![String::new(); Self::RING];
+        let mut large_bits = vec![false; Self::RING];
+        for (i, slot) in slots.iter_mut().enumerate() {
+            let raw = saved.slot(i);
+            if !raw.is_empty() {
+                *slot = fmt_font::gbk::decode_script_text(raw).0;
+            }
+            large_bits[i] = saved.is_large(i);
+        }
+        self.slots = slots;
+        self.large_bits = large_bits;
+        let declared_write = saved.write as usize;
+        self.wrapped = saved.wrapped || declared_write >= Self::RING;
+        self.write = declared_write % Self::RING;
+        self.read = (saved.read as usize) % Self::RING;
+        self.current_large = current_large;
+        self.snapshots.clear();
+        self.total_rows = self.len() as u64;
+        self.slot_page = vec![0; Self::RING];
+        let n = self.len();
+        let blank = super::rewind::blank_rows(&self.slots);
+        let mut seq: u32 = 0;
+        let mut last_idx = 0usize;
+        for chrono in 0..n {
+            let idx = if self.wrapped {
+                (self.write + chrono) % Self::RING
+            } else {
+                chrono
+            };
+            self.slot_page[idx] = seq;
+            last_idx = idx;
+            if blank[idx] {
+                seq = seq.saturating_add(1);
+            }
+        }
+        // 下一段（页）的编号：最后一行若不是空槽（没有页尾分隔），这一段的
+        // 编号已经被用掉，必须再 +1；否则 seq 正好是下一个可用号。
+        self.page_seq = if n > 0 && !blank[last_idx] {
+            seq.saturating_add(1)
+        } else {
+            seq
+        };
+    }
+
     /// 缓冲是否为空（对应 `sub_425BA0`: `!wrapped && write == 0 && slots[0].is_empty()`）。
     pub(crate) fn is_empty(&self) -> bool {
         !self.wrapped && self.write == 0 && self.slots[0].is_empty()
@@ -2850,5 +2927,114 @@ mod bar_tests {
             4,
             "4 px 高时半径夹到 2(= h/2)、中间块高 0 ⇒ 只剩 4 条行带"
         );
+    }
+}
+
+/// `var1+9496` 的 history 区 → [`Backlog::restore_saved`]（`docs/120`）。
+#[cfg(test)]
+mod restore_saved_tests {
+    use super::*;
+
+    fn saved(
+        slots: &[(usize, &[u8])],
+        wrapped: bool,
+        write: u32,
+        read: u32,
+    ) -> fmt_save::SavedHistory {
+        let mut all = vec![Vec::new(); RING];
+        for (i, text) in slots {
+            all[*i] = text.to_vec();
+        }
+        fmt_save::SavedHistory {
+            wrapped,
+            write,
+            read,
+            slots: all,
+            large_bits: [0u8; fmt_save::VAR1_HISTORY_BITS_LEN],
+        }
+    }
+
+    #[test]
+    fn restore_saved_round_trips_text_bits_cursors_and_builds_segments() {
+        let mut h = saved(
+            &[
+                (95, b"\\c(0)A"),
+                (96, b"\\c(0)B"),
+                (98, b"\\c(0)C"),
+                (99, b"\\c(0)D"),
+            ],
+            true,
+            95,
+            7,
+        );
+        // 字体位：槽 96 置位（13 B 的 byte 12 bit 0 = 96/8, 96%8）。
+        h.large_bits[12] = 1;
+        let mut b = Backlog::new();
+        b.restore_saved(&h, true);
+        assert_eq!(b.cursors(), (95, 7, true), "wrapped/write/read 原样恢复");
+        assert_eq!(b.len(), 100, "回绕后 len = RING");
+        assert_eq!(b.oldest_ordinal(), 0, "total_rows 重锚 = len（最旧行序号 0）");
+        assert_eq!(b.ordinal_of_slot(95), Some(0), "时间顺序最旧 = write");
+        assert_eq!(b.ordinal_of_slot(94), Some(99), "write 前一个是最后一行");
+        assert_eq!(b.large(96), FontSize::Large, "大字位来自 var1+51612 的 13 B");
+        assert_eq!(b.large(95), FontSize::Small);
+        assert_eq!(b.current_size(), FontSize::Large, "当前大字开关 = var1+9289");
+        assert_eq!(b.snapshot_count(), 0, "var1 没有页快照可恢复");
+        assert!(b.page_snapshot_at_or_before(0).is_none(), "恢复行没有快照 ⇒ 不能回跳");
+        let hist = b.history();
+        assert_eq!(hist.len(), 100);
+        assert_eq!(hist[0], ("\\c(0)A".to_owned(), false), "时间序首行 = 槽 95");
+        assert_eq!(hist[1], ("\\c(0)B".to_owned(), true), "时间序第 2 行 = 槽 96（大字位）");
+        assert_eq!(hist[2], (String::new(), false), "槽 97 空槽是页尾分隔");
+        assert_eq!(hist[3], ("\\c(0)C".to_owned(), false));
+        assert_eq!(hist[4], ("\\c(0)D".to_owned(), false));
+        assert_eq!(hist[99], (String::new(), false));
+        // 段号（enhancement）：空槽结束一段。95..=97 一段，98..=0 一段。
+        assert_eq!(b.slot_page[95], 0);
+        assert_eq!(b.slot_page[96], 0);
+        assert_eq!(b.slot_page[97], 0);
+        assert_eq!(b.slot_page[98], 1);
+        assert_eq!(b.slot_page[99], 1);
+        assert_eq!(b.slot_page[0], 1, "槽 0 是空槽（页尾分隔），仍记在上一段");
+        // 追加一行：写在 write=95（覆盖最旧的 A）；current_large=true ⇒ 大字位真。
+        b.push_line("E");
+        assert_eq!(b.cursors().0, 96);
+        assert_eq!(b.large(95), FontSize::Large);
+        assert_eq!(b.next_row_ordinal(), 101, "total_rows 100 → 101");
+        assert_eq!(b.ordinal_of_slot(95), Some(100), "新行绝对序号 = 100");
+        let after = b.history();
+        assert_eq!(after[0], ("\\c(0)B".to_owned(), true), "最旧行滚到槽 96");
+        assert_eq!(after[99], ("\\c(0)E".to_owned(), true), "新行在时间序末尾（槽 95）");
+    }
+
+    #[test]
+    fn restore_saved_without_wrap_uses_write_as_length_and_open_reads_from_zero() {
+        let h = saved(
+            &[(0, b"\\c(0)a"), (1, b"\\c(0)b"), (2, b"\\c(0) ")],
+            false,
+            3,
+            2,
+        );
+        let mut b = Backlog::new();
+        b.restore_saved(&h, false);
+        assert_eq!(b.cursors(), (3, 2, false));
+        assert_eq!(b.len(), 3);
+        assert!(!b.is_empty());
+        assert_eq!(b.next_row_ordinal(), 3);
+        assert_eq!(b.history().len(), 3);
+        assert_eq!(b.history()[2].0, "\\c(0) ", "只剩 \\c(0) 空白的槽也原样保留文本");
+        // 未回绕 open（sub_425BA0）：read = write.saturating_sub(18) = 0。
+        assert!(b.open());
+        assert_eq!(b.cursors().1, 0);
+        assert_eq!(
+            b.visible_lines(),
+            vec!["\\c(0)a".to_owned(), "\\c(0)b".to_owned(), "\\c(0) ".to_owned()]
+        );
+        // 只剩 \c(0)/空白的槽算空槽（rewind::blank_rows 同一判据）；它是页尾分隔，
+        // 仍属于上一段。
+        assert_eq!(b.slot_page[0], 0);
+        assert_eq!(b.slot_page[1], 0);
+        assert_eq!(b.slot_page[2], 0, "末尾的空白槽仍属于上一段");
+        assert!(b.page_seq >= 1, "page_seq 必须越过已用的段号（下一新页不复用 0）");
     }
 }

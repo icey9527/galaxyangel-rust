@@ -79,14 +79,14 @@ while ( this[442]/*PC*/ <= this[443]/*end*/ ) {
 | `+0x004` | 4 | `this+308`（写时被 `this+62060` 覆盖） | |
 | `+0x1FC` (=508) | 17×516 | `this+852` **文本页区**（记录 = 4 B flag + 512 B NUL 结尾 GBK 文本） | 6/6 大档页区 = 存盘时屏幕那一句 |
 | `+9280` | 4 | `this+9624` | |
-| `+9284` | 4 | `this+61772`（当前页号，样本恒 1；语义未定，不消费） | |
-| `+9288/+9289` | 1+1 | `this+9677/9678`（文本锁存位） | |
+| `+9284` | 4 | `this+61772` = `adv+0xF14C`：**`\gCut(n)` 档位**（不是「当前页号」；`docs/120` §2.5 更正，`sub_42A670` L32454 / `0x42A794`）。同时是 `open_backlog` 第 ④ 道闸门。**已消费**：`SavedSceneSnapshot::gcut_mode` → 构造 `AdvScene` 时 `Effects::apply(Command::Cut)`（`docs/120`） | 6/6 大档 = 1 |
+| `+9288/+9289` | 1+1 | `this+9677/9678`：`+9288` = 文本已填槽锁存位（`text_latched`，6/6 = 1）；`+9289` = **当前「大字体」开关**（`text_large`，6/6 = 0）。**已消费**：`text_large` → `Backlog::current_large`；`text_latched` 仅解析（恢复页 `begin_page` 会重算，`docs/120` §2.5） | 6/6 |
 | `+9292` | 4 | 小头像 MINIFACE 号（`sub_426E40`） | ga01=3、ga09=491、ga02=221、ga03=4、ga07=221、ga11=4 |
 | `+9296` | 4 | **背景 BG 号**（`this+536`，`sub_424010/424070` 用） | ga09=5（9360 第 2 行 `\SceneChg(3,5,…)`）、ga02=53（0140 第 9 行 `\SceneChg(1,053,…)`）、ga03/ga07/ga11=5（各自 `\SceneChg(…,5,…)`）；ga01=53（0130 自身无 SceneChg，沿用前文） |
 | `+9300/9304` | 4+4 | `this+540/544`（BG x/y） | 6/6 全 0 |
 | `+9312/9316/9320` | 4×3 | `this+548/552/556` 立绘三槽 | ga02=[0,223,0] 对 `\Face(221,0,223,0)`；ga03/ga11=[0,221,0]；ga01/ga09=[0,0,0] |
 | `+9344` | 4 | `this+62056`（`this+304` 的保存副本） | |
-| `+9496` | 0xC9AC | history/backlog 文本区 | 未消费（仍为空） |
+| `+9496` | 0xC9AC | **Backlog 环的整块拷贝**（`this+9900`：wrapped u8 / write u32 / read u32 / 100 槽 × 516 B，末 13 B 为 100 位「大字体」位图，与槽 99 的 4 B 余量重叠）。**已消费**：`docs/120`（`SavedHistory` → `Backlog::restore_saved`；读档后打开 Backlog 看到的就是这一环） | 6/6 大档 `wrapped=1`，`write/read` = (29,0)/(2,75)/(41,0)/(75,0)/(1,81)/(19,13)；非空槽 72/75/72/75/73/71；位图全 0 |
 
 ### 2.4 `var2` 头偏移更正（`docs/114` §4 的表少算了一个 dword）
 
@@ -134,9 +134,12 @@ while ( this[442]/*PC*/ <= this[443]/*end*/ ) {
   `push_background` 在 `scene_swap.is_none()` 时一帧采纳，立即换图，无过渡）。
 * 小头像：`var1+9292` → `state.face_id`；立绘三槽：`var1+9312/9316/9320` → `state.portrait_slots`。
 * BGM：`var2+0` 槽 → `ChannelSet::play_bgm_with_fade(idx, None, None)`。
-* **仍未还原**：`var2+2` 的 7×12 B SE 槽（重开 SE 未接）、`var1+9496` 的 history/backlog、
-  选项态（`@(ss` 列表在解释器 `this+2860`，不在 `var1`/`var2` 里）、`var1+9284`
-  page_index（语义未定）、`var1+188/228` 等其余场景字段；BGM 用无淡入
+* **后续已补**（`docs/120`）：`var1+9496` 的 history/backlog → `AdvScene::backlog`
+  （原样 100 槽；恢复页本身按原版时序延迟到玩家推进才入环）；`var1+9284`
+  （= `\gCut` 档位，原 docs/116 的「page_index」）→ `Effects::cut_mode`；
+  `var1+9289` 大字开关 → `Backlog::current_large`。
+* **仍未还原**：`var2+2` 的 7×12 B SE 槽（重开 SE 未接）、
+  选项态（`@(ss` 列表在解释器 `this+2860`，不在 `var1`/`var2` 里）、`var1+188/228` 等其余场景字段；BGM 用无淡入
   （原版 `sub_4033B0` + `sub_4034E0(this[225],0,0)` 的淡入参数未逐位复刻）。
 * 仅当读的是**大档**（`var2` 被解析为 `SavedState` 且脚本未被 `--script` 覆盖）时
   才恢复 `var1`；小档（`var1` 为空）仍走 `w101 → CODE 场景块` 起播。
@@ -188,7 +191,11 @@ while ( this[442]/*PC*/ <= this[443]/*end*/ ) {
 
 ## 7. 未修 / 缺口（如实）
 
-1. `var1` 的 history/backlog 区（`+9496`，0xC9AC）仍未消费：读档后回看仍为空。
+1. ~~`var1` 的 history/backlog 区（`+9496`，0xC9AC）仍未消费：读档后回看仍为空。~~
+   **已由 `docs/120-读档恢复Backlog历史.md` 消费**：`var1+9496` 的 100 槽环 →
+   `Backlog::restore_saved`（刚读档 `history()` 与 var1 环逐项相等；打开 Backlog
+   17 行与 var1 槽一致）；6 份大档真档测试通过。`var1+9284` 的「page_index」
+   一词亦系误认，实为 `\gCut` 档位（同 docs/120 §2.5）。
 2. `var2` 的 7×12 B SE 槽（`+2`）未重开；`var1` 里 `this+188/228` 区域中除
    上述已认字段以外的 UI/文本框状态未消费。
 3. 存盘仍不写 `var1/var2`（同 docs/114 §9.2）：我方存的档仍为小档，走 `w101`。

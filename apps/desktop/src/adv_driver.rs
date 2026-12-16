@@ -1468,6 +1468,13 @@ pub struct AdvDriver {
     /// 页以 [`Advance::NextLine`] 交出去、不取指（= 原版 `this+2820 == 3`
     /// 「页已交出」的状态），之后的 `advance()` 才从 PC 继续。
     restored_page_pending: bool,
+    /// `restore_saved_scene` 解析出的 `var1` 快照，留给表现层在构造
+    /// `AdvScene` 时播种 Backlog 环 / `\gCut` 档位（`docs/120`）。
+    ///
+    /// 这里只暂存一次；由 [`Self::take_restored_scene_snapshot`] 取走。
+    /// 驱动层自己不用它（不碰 VM），所以放这里只是「读档时解析一次，
+    /// 构造场景时再取」的传递通道，不制造第二份状态。
+    restored_scene_snapshot: Option<fmt_save::SavedSceneSnapshot>,
     /// 待注入到下一句对白行首的 `\c(n)`（由 `\FontColor(n)` 设置，匹配 `sub_41F650`）。
     pending_font_color: Option<u8>,
     /// 状态 14 门控：当前正停在选择支等待 `choose()` 提交，期间 `advance()` 幂等返回 `Choices`。
@@ -1613,6 +1620,7 @@ impl AdvDriver {
             pending_exit: None,
             deferred: None,
             restored_page_pending: false,
+            restored_scene_snapshot: None,
             pending_font_color: None,
             awaiting_choice: false,
             pending_chapter_jump: false,
@@ -1862,9 +1870,22 @@ impl AdvDriver {
                 y: 0,
             });
         }
+        // `var1+9496` 的 Backlog 环 + `var1+9284` 的 `\gCut` 档位 / `var1+9289`
+        // 的当前大字体开关：交给 `AdvScene` 构造时播种（`docs/120`）。
+        // `apply_advance(initial_adv)` 随后照常把恢复页本身追加进环。
+        self.restored_scene_snapshot = Some(snap);
         self.state.waiting = true;
         self.restored_page_pending = true;
         true
+    }
+
+    /// 取走 [`Self::restore_saved_scene`] 留下的 `var1` 快照（一次性）。
+    ///
+    /// `AdvScene::new_with_exit4_policy` 在 `apply_advance(initial_adv)` **之前**
+    /// 调它：先用 `var1+9496` 的 100 槽环播种 Backlog，再让初始那一页
+    /// （`begin_page`）按正常路径追加到环尾（`docs/120`）。
+    pub fn take_restored_scene_snapshot(&mut self) -> Option<fmt_save::SavedSceneSnapshot> {
+        self.restored_scene_snapshot.take()
     }
 
     /// 当前画面状态。
@@ -8647,6 +8668,85 @@ mod resume_tests {
         assert_eq!(d.current_line(), Some(71));
         assert_eq!(advance_to_page(&mut d), "战斗机？\n又是那些家伙啊。");
         assert_eq!(d.state().speaker, Some(7), "下一块由 71-73 行的 \\Speaker(007)/\\Face/\\Voice 决定");
+    }
+
+    /// `docs/120`：`var1+9496` 的 Backlog 环（0xC9AC B）在 `parse_scene_snapshot`
+    /// 里解析出来，并由 `restore_saved_scene` 一次性交给 `AdvScene` 播种。
+    ///
+    /// 6 份 62385B 大档逐一验证：`wrapped/write/read`（`this+9900/9904/9908`）、
+    /// 100 槽、时间顺序首条/末条文本（按 GBK 解码 = 存盘前已看过的台词）。
+    #[test]
+    fn real_large_saves_parse_history_ring_and_hand_it_to_the_adv_scene() {
+        if !has_game_data() {
+            return;
+        }
+        let Some(root) = save_root() else { return };
+        let cases = [
+            ("save", "ga01", 29u32, 0u32),
+            ("save", "ga09", 2, 75),
+            ("save1", "ga02", 41, 0),
+            ("save1", "ga03", 75, 0),
+            ("save1", "ga07", 1, 81),
+            ("save1", "ga11", 19, 13),
+        ];
+        let mut checked = 0usize;
+        for (dir, name, want_write, want_read) in cases {
+            let path = root.join(dir).join(format!("{name}.sav"));
+            if !path.is_file() {
+                println!("跳过：{} 不存在", path.display());
+                continue;
+            }
+            let progress = decode_progress(&path);
+            let script_name = fmt_save::ResumeState::parse(&progress.record.var2)
+                .expect("大档带 var2")
+                .script_name()
+                .expect("var2 文件名")
+                .to_owned();
+            let snap = fmt_save::parse_scene_snapshot(&progress.record.var1).expect("var1 61124B");
+            let h = &snap.history;
+            assert!(h.wrapped, "{name}: 6 份大档的 var1+9496+0 都是 1（回绕过）");
+            assert_eq!(h.write, want_write, "{name}: var1+9496+4 = this+9904 write");
+            assert_eq!(h.read, want_read, "{name}: var1+9496+8 = this+9908 read");
+            assert_eq!(h.slots.len(), 100, "{name}: 100 个 516B 环槽");
+            assert!(h.large_bits.iter().all(|&b| b == 0), "{name}: 6 份大档字体位全 0");
+            // 时间顺序（从 write 起绕一圈）跳过空槽后的首条 / 末条。
+            let order = h.chronological_indices();
+            let nonempty: Vec<usize> = order.iter().copied().filter(|&i| !h.slot(i).is_empty()).collect();
+            assert!(!nonempty.is_empty(), "{name}: 历史不能为空");
+            let first = fmt_font::gbk::decode_script_text(h.slot(nonempty[0])).0;
+            let last = fmt_font::gbk::decode_script_text(h.slot(*nonempty.last().unwrap())).0;
+            assert!(
+                first.starts_with("\\c(0)") || first.starts_with("\\c(4)"),
+                "{name}: 槽文本是原版已格式化的 Backlog 行，实际 {first:?}"
+            );
+            match name {
+                "ga01" => {
+                    assert_eq!(first, "\\c(0)佛特", "ga01 时间序首条有字 = 槽 30");
+                    assert_eq!(last, "\\c(0)各位，做好准备了吗？", "ga01 时间序末条有字 = 槽 27（存盘页尚未入环）");
+                }
+                "ga09" => {
+                    assert_eq!(first, "\\c(0)薄荷", "ga09 时间序首条有字 = 槽 2");
+                    assert_eq!(last, "\\c(0)估计那就是旗舰。", "ga09 时间序末条有字 = 槽 0");
+                }
+                "ga11" => {
+                    assert_eq!(first, "\\c(0)薄荷", "ga11 时间序首条有字 = 槽 20");
+                    assert_eq!(last, "\\c(0)这个嘛……", "ga11 时间序末条有字 = 槽 17");
+                }
+                _ => {}
+            }
+
+            // 驱动把同一份快照交给表现层（一次性）。
+            let (mut d, _line) = driver_after_large_save_load(&progress, &script_name);
+            let handed = d
+                .take_restored_scene_snapshot()
+                .expect("restore_saved_scene 应留下 var1 快照");
+            assert_eq!(handed.history, snap.history, "{name}: 交出的 history 与解析一致");
+            assert_eq!(handed.gcut_mode, 1, "{name}: var1+9284 = \\gCut 档位（样本恒 1）");
+            assert!(!handed.text_large, "{name}: var1+9289 = this+9678 当前大字开关（6 份样本 = 0）");
+            assert!(d.take_restored_scene_snapshot().is_none(), "{name}: 快照只能取一次");
+            checked += 1;
+        }
+        assert_eq!(checked, 6, "6 份 62385B 大档都应走到 history 断言");
     }
 
     /// 原版 `sub_42B730` 的小档分支（`sub_41C250`）：没有 var2 → w101 → id.tbl →

@@ -451,3 +451,83 @@ fn large_saves_have_no_extra_version_branch() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 大存档：`var1+9496` 的 Backlog 环形缓冲（`docs/120`）
+// ---------------------------------------------------------------------------
+
+/// 6 份 62385 B 大档的 `var1` 都带着 0xC9AC 的 Backlog 环（`sub_42ABD0` 整块拷
+/// `this+9900`）。这里只用**真实档**钉住：偏移/conut/回绕/空槽/说话人名行。
+#[test]
+fn large_saves_history_ring_parses_at_var1_9496() {
+    let Some(files) = real_saves() else { return };
+
+    let mut checked = 0usize;
+    for path in &files {
+        let disk = std::fs::read(path).expect("读失败");
+        let save = Save::decode(&disk).expect("解析失败");
+        let Some(prog) = save.progress() else { continue };
+        if prog.record.var1.len() != fmt_save::VAR1_SNAPSHOT_LEN {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let snap = fmt_save::parse_scene_snapshot(&prog.record.var1).expect("大档 var1 应能解析");
+        let h = &snap.history;
+        assert_eq!(h.slots.len(), 100, "{name}: 环槽恒 100 个");
+        assert!(h.wrapped, "{name}: 6 份大档都回绕过（var1+9496+0 = 1）");
+        assert!((h.write as usize) < 100, "{name}: write 是 0..100 的槽号");
+
+        // 按时间顺序（从 write 起绕一圈）数非空槽：空槽是页尾分隔符 + 一些只剩空白的行。
+        let nonempty: Vec<usize> = h
+            .chronological_indices()
+            .into_iter()
+            .filter(|&i| !h.slot(i).is_empty())
+            .collect();
+        let (want_write, want_read, want_nonempty) = match name.as_str() {
+            "ga01.sav" => (29u32, 0u32, 72usize),
+            "ga09.sav" => (2, 75, 75),
+            "ga02.sav" => (41, 0, 72),
+            "ga03.sav" => (75, 0, 75),
+            "ga07.sav" => (1, 81, 73),
+            "ga11.sav" => (19, 13, 71),
+            other => panic!("意外的 61124B var1 存档：{other}"),
+        };
+        assert_eq!(h.write, want_write, "{name}: this+9904 = write（下一条要写的槽）");
+        assert_eq!(h.read, want_read, "{name}: this+9908 = 存盘时 Backlog 阅读游标");
+        assert_eq!(nonempty.len(), want_nonempty, "{name}: 非空槽数");
+        assert!(!h.is_large(*nonempty.first().unwrap()), "{name}: 6 份大档字体位全 0");
+        assert!(h.large_bits.iter().all(|&b| b == 0), "{name}: 13 B 大字位全 0");
+
+        match name.as_str() {
+            "ga01.sav" => {
+                // 存盘页「那么，战斗开始！」还没进环（它还在 var1 页区里）；
+                // 环里最新一条是上一页的 `\c(0)各位，做好准备了吗？`（槽 27）。
+                assert_eq!(h.slot(30), b"\\c(0)\xB7\xF0\xCC\xD8", "槽 30 = `\\c(0)佛特`（时间序首条）");
+                assert_eq!(
+                    h.slot(27),
+                    b"\\c(0)\xB8\xF7\xCE\xBB\xA3\xAC\xD7\xF6\xBA\xC3\xD7\xBC\xB1\xB8\xC1\xCB\xC2\xF0\xA3\xBF",
+                    "槽 27 = `\\c(0)各位，做好准备了吗？`（时间序最后一条有字）"
+                );
+                assert!(h.slot(29).is_empty(), "槽 29（= write）是空的写入位置");
+                assert_eq!(nonempty.first(), Some(&30));
+                assert_eq!(nonempty.last(), Some(&27));
+            }
+            "ga09.sav" => {
+                assert_eq!(h.slot(2), b"\\c(0)\xB1\xA1\xBA\xC9", "槽 2 = `\\c(0)薄荷`");
+                assert_eq!(h.slot(0), b"\\c(0)\xB9\xC0\xBC\xC6\xC4\xC7\xBE\xCD\xCA\xC7\xC6\xEC\xBD\xA2\xA1\xA3",
+                    "槽 0 = `\\c(0)估计那就是旗舰。`（时间序最后一条有字）");
+                assert_eq!(nonempty.first(), Some(&2));
+                assert_eq!(nonempty.last(), Some(&0));
+            }
+            "ga11.sav" => {
+                assert_eq!(h.slot(20), b"\\c(0)\xB1\xA1\xBA\xC9", "槽 20 = `\\c(0)薄荷`");
+                assert_eq!(h.slot(17), b"\\c(0)\xD5\xE2\xB8\xF6\xC2\xEF\xA1\xAD\xA1\xAD", "槽 17 = `\\c(0)这个嘛……`");
+                assert_eq!(nonempty.first(), Some(&20));
+                assert_eq!(nonempty.last(), Some(&17));
+            }
+            _ => {}
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 6, "6 份 62385B 大档都应走到 history 断言");
+}

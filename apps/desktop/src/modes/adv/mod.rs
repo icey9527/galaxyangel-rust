@@ -1364,6 +1364,19 @@ enum Exit4Policy {
 
 use settings::{AutoSpeed, RuntimeConfig};
 
+/// 读档恢复页在 Backlog 里的「晚一拍入环」数据（`docs/120`）。
+///
+/// 原版读档 `sub_42A670` 只把 `var1+9496` 的环拷回、把 `var1+508` 的页区以
+/// state=2 显示（→ state=3）；**不会**把恢复页立刻推入历史环 ——
+/// `sub_424F40` 在 state==3（玩家推进这一页）时才 `wsprintf` 入环。
+/// 我方 `begin_page` 是「页一到达即推」，所以恢复页要在构造时先拍好
+/// 名字 / 行 / 页快照，等下一次 `begin_page`（= 玩家推进到下一页）之前再入环。
+struct DeferredBacklogPage {
+    name: Option<String>,
+    lines: Vec<String>,
+    snapshot: adv_driver::PageSnapshot,
+}
+
 /// ADV 场景的运行时状态：UI 布局 + 驱动 + 打字机。
 ///
 /// 放在一个结构体里，是因为 `on_ready` / `on_input` / `on_frame` 三个闭包
@@ -1598,6 +1611,10 @@ struct AdvScene {
     backlog: backlog::Backlog,
     /// 当前是否处于 Backlog 回顾态（原版 `[adv+0x130] == 0x10`）。
     in_backlog: bool,
+    /// 读档恢复页的延迟入环（`docs/120`）；`None` = 普通流程。
+    deferred_backlog_page: Option<DeferredBacklogPage>,
+    /// 下一次 `begin_page` 是否是读档恢复页的首次（它本身不立刻入环）。
+    restored_backlog_page_is_current: bool,
     /// Backlog「回跳」的交互状态（★ enhancement：原版没有这个功能）。
     ///
     /// 「鼠标单击某一行 ⇒ 确认弹窗 ⇒ 真的倒流」这条路的状态全在这里：
@@ -2416,7 +2433,7 @@ impl AdvScene {
         layout: ui_layout::UiLayout,
         game_mode: GameMode,
         font: Option<fmt_font::SystemFont>,
-        driver: adv_driver::AdvDriver,
+        mut driver: adv_driver::AdvDriver,
         speakers: Option<SpeakerNames>,
         assets: Option<assets_source::Assets>,
         bg_table: Option<bg::BgTable>,
@@ -2440,6 +2457,11 @@ impl AdvScene {
         let font_big = font
             .as_ref()
             .and_then(|f| fmt_font::SystemFont::load(f.path(), fmt_font::BIG_CELL_HEIGHT).ok());
+        // ★ 读档：`restore_saved_scene` 留下来的 `var1` 快照里有 Backlog 环
+        //   （`var1+9496`）与 `\gCut` 档位（`var1+9284`）。必须在
+        //   `apply_advance(initial_adv)` 之前播种：初始这一页随后由
+        //   `begin_page()` 按正常路径追加在恢复出来的历史之后（`docs/120`）。
+        let restored_snapshot = driver.take_restored_scene_snapshot();
         let mut scene = Self {
             layout,
             game_mode,
@@ -2469,6 +2491,8 @@ impl AdvScene {
             menu: menu::Menu::new(),
             backlog: backlog::Backlog::new(),
             in_backlog: false,
+            deferred_backlog_page: None,
+            restored_backlog_page_is_current: false,
             rewind: rewind::RewindState::new(),
             hover_page: None,
             kb_page: None,
@@ -2536,6 +2560,54 @@ impl AdvScene {
             pages_shown: 0,
             sfx: None,
         };
+        if let Some(snap) = &restored_snapshot {
+            scene.backlog.restore_saved(&snap.history, snap.text_large);
+            // `var1+9284` → `this+61772` = `adv+0xF14C`（`\gCut(n)` 档位，
+            // 不是 docs/116 猜的「当前页号」）。它同时是 `open_backlog` 的
+            // 第 ④ 道闸门（`cut_mode != 0`）：存档时 `\gCut(0)` 的话读档后
+            // 原版也不给开 Backlog。
+            scene
+                .effects
+                .apply(effects::Command::Cut {
+                    mode: snap.gcut_mode as i32,
+                });
+            // ★ 原版读档不会把恢复页立刻推入历史环（`sub_424F40` state 3→4 才推）；
+            //   先拍好它的名字 / 行 / 页快照，等下一次 `begin_page` 之前再入环。
+            let scene_now = scene.driver.current_scene();
+            if scene_now != scene.page_scene_seen {
+                scene.page_scene_seen = scene_now;
+                scene.page_ordinal_in_scene = 0;
+            }
+            let restored_name = scene
+                .driver
+                .state()
+                .speaker
+                .filter(|&id| id != 0)
+                .and_then(|id| scene.speakers.as_ref().and_then(|s| s.get(id)))
+                .map(str::to_owned);
+            let restored_lines = scene.driver.state().lines.clone();
+            let restored_page_snapshot = scene.driver.capture_page_snapshot(
+                scene.page_ordinal_in_scene,
+                scene.backlog.current_size().bit(),
+                scene.backlog.next_row_ordinal(),
+                scene.effects.cut_mode(),
+            );
+            scene.deferred_backlog_page = Some(DeferredBacklogPage {
+                name: restored_name,
+                lines: restored_lines,
+                snapshot: restored_page_snapshot,
+            });
+            scene.restored_backlog_page_is_current = true;
+            println!(
+                "  [读档恢复] var1 history：Backlog 环 {} 槽（wrapped={} write={} read={}），\\gCut={}，大字位={}",
+                snap.history.slots.len(),
+                snap.history.wrapped,
+                snap.history.write,
+                snap.history.read,
+                snap.gcut_mode,
+                snap.text_large,
+            );
+        }
         scene.apply_advance(initial_adv);
         scene
     }
@@ -2741,56 +2813,36 @@ impl AdvScene {
     /// 这里改用显式触发：驱动层每给出新的一屏就调本函数一次，
     /// 判据来自 `Advance::NextLine` 这个确定的事件，不是启发式。
     fn begin_page(&mut self) {
-        let st = self.driver.state();
-        let counts = adv_text::page_line_counts(st);
-        if !st.lines.is_empty() && !st.finished {
-            // ★ 说话人名字是**环缓冲里多推的一行小字**，不是名条
-            // （`(172,349)` 那张 `.t32` 只属于正文页，Backlog 没有它）。
-            //
-            // 推入点在 `sub_424F40`（`0x00424F5B` 起，子状态 3 → 4「这一页读完、
-            // 推进下一页」），两条门闩都照抄：
-            //
-            // ```asm
-            // 0x00424F9F mov  eax, dword ptr [ebp + 0x2598]   ; 说话人编号
-            // 0x00424FAD je   0x425034                        ; ① == 0（旁白）⇒ 跳过名字槽
-            // 0x00424FB3 lea  esi, [ebp + 0x341]              ; 名字串（17 B 缓冲）
-            // 0x00424FC0 repne scasb / 0x00424FC5 je 0x425034  ; ② strlen == 0 ⇒ 也跳过
-            // ```
-            //
-            // ⚠ 这里**不能**用 `adv_text::speaker_name()`：它对名表里没有的编号
-            // 回退成 `#n`（`speakers.rs` 的 `get_or_placeholder`），会把旁白写成
-            // 字面的 `#94`、把缺号写成 `#99`。原版门闩的语义是「**拿不到就不推**」，
-            // 所以这里用 `SpeakerNames::get`（返回 `Option`），拿不到就是 `None`。
-            //
-            // ⚠ 也**不是** `adv+0x2598 == 0 ⇒ 整页没有人名`：那个编号还会决定
-            // 正文框用哪一组窗口（`+0x9704`/`+0x9716`），与本函数无关。
-            let name = st
-                .speaker
-                .filter(|&id| id != 0)
-                .and_then(|id| self.speakers.as_ref().and_then(|s| s.get(id)));
-            // ★ enhancement（原版没有回跳）：这一页同时存一份**页快照**。
-            //
-            // 时机与文本推入**完全一致**（都是这里），所以「Backlog 第 N 行」
-            // 与「第 M 页快照」永远来自同一次翻页。
-            //
-            // `page_ordinal_in_scene` 是**本块内**的页序：重放从 `start(scene)`
-            // 起跑，只能数块内页。换块（`scene_id` 变了）就清零重数 ——
-            // 否则「第 40 页」会落到另一个场景的第 40 页上。
-            let scene_now = self.driver.current_scene();
-            if scene_now != self.page_scene_seen {
-                self.page_scene_seen = scene_now;
-                self.page_ordinal_in_scene = 0;
+        // 先把要用的三个量拷出来：下面的 `push_current_page_to_backlog()` 要
+        // `&mut self`，不能一边借着 `self.driver.state()` 一边调它。
+        let (counts, lines_nonempty, finished) = {
+            let st = self.driver.state();
+            (adv_text::page_line_counts(st), !st.lines.is_empty(), st.finished)
+        };
+        if lines_nonempty && !finished {
+            if self.restored_backlog_page_is_current {
+                // ★ 读档恢复页：原版此刻（`sub_424F40` state 2→3）只显示、不入环；
+                //   它的名字 / 行 / 页快照已在构造时拍成 `deferred_backlog_page`，
+                //   等玩家推进到下一页的下一次 `begin_page` 之前再推（对应原版
+                //   state 3→4 的 `sub_424F40` 推入，`docs/120`）。
+                self.restored_backlog_page_is_current = false;
+                let scene_now = self.driver.current_scene();
+                if scene_now != self.page_scene_seen {
+                    self.page_scene_seen = scene_now;
+                    self.page_ordinal_in_scene = 0;
+                }
+                self.page_ordinal_in_scene = self.page_ordinal_in_scene.saturating_add(1);
+            } else {
+                // 先把「上一页是读档恢复页」的延迟入环推掉（`docs/120`）。
+                if let Some(deferred) = self.deferred_backlog_page.take() {
+                    self.backlog.push_page_snapshotted(
+                        deferred.name.as_deref(),
+                        &deferred.lines,
+                        deferred.snapshot,
+                    );
+                }
+                self.push_current_page_to_backlog();
             }
-            let snapshot = self.driver.capture_page_snapshot(
-                self.page_ordinal_in_scene,
-                self.backlog.current_size().bit(),
-                self.backlog.next_row_ordinal(),
-                // `\gCut` 档位存在表现层的 `Effects` 里（原版 `adv+0xF14C`），
-                // 驱动没有它 —— 与 `font_large` 同样由调用方搬进去。
-                self.effects.cut_mode(),
-            );
-            self.backlog.push_page_snapshotted(name, &st.lines, snapshot);
-            self.page_ordinal_in_scene = self.page_ordinal_in_scene.saturating_add(1);
         }
         // ★ 文本块填槽 ⇒ 锁存位置 1（原版 `0x424630` / `0x42469D` / `0x42473F`）。
         //
@@ -2803,7 +2855,7 @@ impl AdvScene {
         // 所以判据是「这一屏**真有行**」，空页不置位 —— 与旧实现里
         // `!st.lines.is_empty()` 那一半的意图一致，只是现在**写进锁存位**，
         // 不再每帧重算。
-        if !st.lines.is_empty() {
+        if lines_nonempty {
             self.text_seen = true;
             self.text_latched = true;
         }
@@ -2815,6 +2867,65 @@ impl AdvScene {
         // 的「换了一屏内容」入口（打字机重新开始的那一点）。放在别处会漏掉
         // `Stalled` / `End` 那几条会调 `begin_page` 的路径。
         self.pages_shown = self.pages_shown.saturating_add(1);
+    }
+
+    /// 把当前屏（[`AdvDriver::state`] 的 `lines` / `speaker`）推入 Backlog 环，
+    /// 同时拍一份页快照（★ enhancement，原版没有回跳）。
+    ///
+    /// # 原版推入点：`sub_424F40`（`0x00424F5B` 起，子状态 3 → 4「这一页读完、
+    /// 推进下一页」），两条门闩都照抄
+    ///
+    /// ```asm
+    /// 0x00424F9F mov  eax, dword ptr [ebp + 0x2598]   ; 说话人编号
+    /// 0x00424FAD je   0x425034                        ; ① == 0（旁白）⇒ 跳过名字槽
+    /// 0x00424FB3 lea  esi, [ebp + 0x341]              ; 名字串（17 B 缓冲）
+    /// 0x00424FC0 repne scasb / 0x00424FC5 je 0x425034  ; ② strlen == 0 ⇒ 也跳过
+    /// ```
+    ///
+    /// ★ 说话人名字是**环缓冲里多推的一行小字**，不是名条（`(172,349)` 那张
+    /// `.t32` 只属于正文页，Backlog 没有它）。
+    ///
+    /// ⚠ 这里**不能**用 `adv_text::speaker_name()`：它对名表里没有的编号
+    /// 回退成 `#n`（`speakers.rs` 的 `get_or_placeholder`），会把旁白写成
+    /// 字面的 `#94`、把缺号写成 `#99`。原版门闩的语义是「**拿不到就不推**」，
+    /// 所以这里用 `SpeakerNames::get`（返回 `Option`），拿不到就是 `None`。
+    ///
+    /// ⚠ 也**不是** `adv+0x2598 == 0 ⇒ 整页没有人名`：那个编号还会决定
+    /// 正文框用哪一组窗口（`+0x9704`/`+0x9716`），与 Backlog 无关。
+    ///
+    /// # 页快照
+    ///
+    /// 时机与文本推入**完全一致**（都是这里），所以「Backlog 第 N 行」与
+    /// 「第 M 页快照」永远来自同一次翻页。`page_ordinal_in_scene` 是**本块内**的
+    /// 页序：重放从 `start(scene)` 起跑，只能数块内页；换块（`scene_id` 变了）
+    /// 就清零重数 —— 否则「第 40 页」会落到另一个场景的第 40 页上。
+    ///
+    /// 读档路径：恢复页本身延迟入环（见 [`DeferredBacklogPage`]），下一次
+    /// `begin_page` 先推它、再调本函数推新页。
+    fn push_current_page_to_backlog(&mut self) {
+        let st = self.driver.state();
+        if st.lines.is_empty() || st.finished {
+            return;
+        }
+        let name = st
+            .speaker
+            .filter(|&id| id != 0)
+            .and_then(|id| self.speakers.as_ref().and_then(|s| s.get(id)));
+        let scene_now = self.driver.current_scene();
+        if scene_now != self.page_scene_seen {
+            self.page_scene_seen = scene_now;
+            self.page_ordinal_in_scene = 0;
+        }
+        let snapshot = self.driver.capture_page_snapshot(
+            self.page_ordinal_in_scene,
+            self.backlog.current_size().bit(),
+            self.backlog.next_row_ordinal(),
+            // `\gCut` 档位存在表现层的 `Effects` 里（原版 `adv+0xF14C`），
+            // 驱动没有它 —— 与 `font_large` 同样由调用方搬进去。
+            self.effects.cut_mode(),
+        );
+        self.backlog.push_page_snapshotted(name, &st.lines, snapshot);
+        self.page_ordinal_in_scene = self.page_ordinal_in_scene.saturating_add(1);
     }
 
     /// 诊断截图：这一帧要不要存一张图，要就发请求。
@@ -5135,7 +5246,11 @@ impl AdvScene {
             return;
         };
         if self.backlog.page_snapshot_at_or_before(ordinal).is_none() {
-            println!("  [Backlog] 第 {} 行所属的页快照已被回绕淘汰，不能回跳", row + 1);
+            println!(
+                "  [Backlog] 第 {} 行没有可用的页快照（读档恢复出来的历史行没有快照，\
+                 或它所属的页已被回绕淘汰），不能回跳",
+                row + 1
+            );
             return;
         }
         self.rewind.request(ordinal);
@@ -18381,5 +18496,312 @@ mod resume_point_tests {
             None,
             "超出脚本末尾的 PC 交给调用方回退 start_first"
         );
+    }
+}
+
+/// 读档后恢复 Backlog（`docs/120`）：`var1+9496` 的 100 槽环 → `AdvScene::backlog`。
+///
+/// 与 `adv_driver::resume_tests` 的分工：那边钉「fmt-save 解出来的环 / 驱动交出
+/// 快照」，这边钉「`AdvScene::new` 播种 → `begin_page` 追加恢复页 → 真实
+/// `open_backlog()` 四道闸门 → `visible_lines()` 首条/末条与 var1 一致 →
+/// 回跳快照边界」。全部不碰 GPU（只用 `backlog` 列表 / `in_backlog`）。
+#[cfg(test)]
+mod load_backlog_restore_tests {
+    use super::*;
+
+    fn real_save_root() -> Option<std::path::PathBuf> {
+        if let Some(v) = std::env::var_os("GA_SAVE_DIR") {
+            let p = std::path::PathBuf::from(v);
+            if p.join("save").is_dir() || p.join("save1").is_dir() {
+                return Some(p);
+            }
+        }
+        let dev = std::path::PathBuf::from(r"D:\ga");
+        if dev.join("save").join("ga01.sav").is_file() {
+            Some(dev)
+        } else {
+            println!("跳过：没有真实存档（设置 GA_SAVE_DIR 指向 save/save1 的父目录）");
+            None
+        }
+    }
+
+    /// 与 `AdvSession::start` 相同的读档顺序：flag / mirror / start_at_line /
+    /// `restore_saved_scene` / `advance()`（首屏 = 恢复页）。
+    fn scene_after_large_save_load(
+        progress: &fmt_save::ProgressSave,
+    ) -> Option<(AdvScene, Vec<String>)> {
+        let resume = fmt_save::ResumeState::parse(&progress.record.var2).expect("大档带 var2");
+        let script_name = resume.script_name().expect("var2 文件名");
+        let Ok(script) = load_script_by_name(script_name) else {
+            println!("跳过：没有游戏脚本（{script_name} 不存在）");
+            return None;
+        };
+        let line = script
+            .line_at_byte(resume.pc() as usize)
+            .expect("var2 字节 PC → 行号");
+        let scene_id = script
+            .scenes
+            .iter()
+            .rev()
+            .find(|s| s.line <= line)
+            .expect("覆盖该行的场景")
+            .id
+            .clone();
+        let mut driver = adv_driver::AdvDriver::new(script);
+        driver.apply_save_flags(&progress.record);
+        driver.restore_save_mirror(progress);
+        driver
+            .start_at_line(&scene_id, line)
+            .expect("从 var2 PC 所在行启动 VM");
+        assert!(
+            driver.restore_saved_scene(progress),
+            "var1 页区 + history 应可恢复"
+        );
+        let initial_adv = driver.advance().expect("恢复页直接交出");
+        assert!(
+            matches!(initial_adv, adv_driver::Advance::NextLine),
+            "读档第一屏应是恢复页（不取指）"
+        );
+        let page_lines = driver.state().lines.clone();
+        assert!(!page_lines.is_empty(), "恢复页应有正文");
+        let layout = ui_layout::UiLayout {
+            windows: Vec::new(),
+            missing: Vec::new(),
+        };
+        let exit_handle = rt_gfx::App::new("test", (1, 1)).exit_handle();
+        let scene = AdvScene::new(
+            layout,
+            GameMode::Story,
+            None,
+            driver,
+            None, // speakers：名字槽不推；正文行照推（与测试脚本同款最小场景）
+            None,
+            None,
+            None,
+            None,
+            rat_layer::RatLayer::new(),
+            None,
+            None,
+            exit_handle,
+            initial_adv,
+        );
+        Some((scene, page_lines))
+    }
+
+    /// 6 份 62385B 大档：读档 → 播种 `var1+9496` 环 → `begin_page` 追加恢复页
+    /// → 打开 Backlog（`\gCut` 档取自 `var1+9284`）→ 17 行与 var1 环一致。
+    #[test]
+    fn real_large_saves_restore_backlog_ring_and_open_shows_saved_history() {
+        let Some(root) = real_save_root() else { return };
+        let cases = [
+            ("save", "ga01"),
+            ("save", "ga09"),
+            ("save1", "ga02"),
+            ("save1", "ga03"),
+            ("save1", "ga07"),
+            ("save1", "ga11"),
+        ];
+        let mut checked = 0usize;
+        for (dir, name) in cases {
+            let path = root.join(dir).join(format!("{name}.sav"));
+            if !path.is_file() {
+                println!("跳过：{} 不存在", path.display());
+                continue;
+            }
+            let disk = std::fs::read(&path).expect("读存档失败");
+            let fmt_save::Save::Progress(progress) =
+                fmt_save::Save::decode(&disk).expect("解存档失败")
+            else {
+                continue;
+            };
+            let snap = fmt_save::parse_scene_snapshot(&progress.record.var1).expect("var1 61124B");
+            let h = &snap.history;
+            assert!(h.wrapped, "{name}: 6 份大档都回绕过");
+            let Some((mut scene, page_lines)) = scene_after_large_save_load(&progress) else {
+                return;
+            };
+
+            // ① 刚读档：Backlog 环 = `var1+9496` 的 100 槽**原样**。
+            //    原版此时（`sub_424F40` state 2→3）只显示恢复页、**不**把它推入环
+            //    ⇒ 不追加（我方 `begin_page` 的「页到达即推」被推迟到推进之后）。
+            let write0 = h.write as usize % 100;
+            let ring_by_slot: Vec<(String, bool)> = (0..100)
+                .map(|i| {
+                    let text = if h.slot(i).is_empty() {
+                        String::new()
+                    } else {
+                        fmt_font::gbk::decode_script_text(h.slot(i)).0
+                    };
+                    (text, h.is_large(i))
+                })
+                .collect();
+            let expected_hist: Vec<(String, bool)> = h
+                .chronological_indices()
+                .into_iter()
+                .map(|i| ring_by_slot[i].clone())
+                .collect();
+            assert_eq!(
+                scene.backlog.history(),
+                expected_hist,
+                "{name}: 读档后 Backlog 环 = var1+9496 的 100 槽（原样，不追加恢复页）"
+            );
+            assert_eq!(
+                scene.backlog.cursors(),
+                (write0, h.read as usize % 100, true),
+                "{name}: (write, read, wrapped) 原样恢复（write=var1+9496+4）"
+            );
+            assert_eq!(
+                scene.backlog.snapshot_count(),
+                0,
+                "{name}: 原版读档只有文本；恢复行 0..100 没有页快照"
+            );
+            assert_eq!(
+                scene.backlog.next_row_ordinal(),
+                100,
+                "{name}: 绝对序号（恢复行 0..100，下一页从 100 起）"
+            );
+            assert!(
+                scene.backlog.page_snapshot_at_or_before(99).is_none(),
+                "{name}: 恢复出来的旧行没有快照 ⇒ 不能回跳（不会错跳到别页）"
+            );
+            assert_eq!(
+                scene.effects.cut_mode(),
+                snap.gcut_mode as i32,
+                "{name}: \\gCut 档位取自 var1+9284（不是默认值）"
+            );
+
+            // ② 真的走 open_backlog 的四道闸门（state=5 / 非空 / UI 可见 / cut_mode!=0）。
+            assert!(!scene.in_backlog);
+            scene.open_backlog();
+            assert!(
+                scene.in_backlog,
+                "{name}: 读档后应能打开 Backlog（\\gCut 从 var1+9284 恢复，没有把第 ④ 道闸门挡死）"
+            );
+            let vis = scene.backlog.visible_lines();
+            assert_eq!(vis.len(), 17, "{name}: 一屏 17 行（sub_425BA0 的初读游标 write-18）");
+            let read0 = (write0 + 100 - 18) % 100;
+            let expected_vis: Vec<String> = (0..17)
+                .map(|k| ring_by_slot[(read0 + k) % 100].0.clone())
+                .collect();
+            assert_eq!(
+                vis, expected_vis,
+                "{name}: visible_lines 与 var1 环（write-18 起 17 行）逐行一致"
+            );
+            // var1 原槽的直接对照（不经过 expected_vis）：首条 = 槽 read0、末条 = 槽 read0+16。
+            assert_eq!(
+                vis[0],
+                fmt_font::gbk::decode_script_text(h.slot(read0)).0,
+                "{name}: Backlog 首条 = var1+9496 槽 {read0} 的原文"
+            );
+            let last_slot = (read0 + 16) % 100;
+            assert_eq!(
+                vis[16],
+                fmt_font::gbk::decode_script_text(h.slot(last_slot)).0,
+                "{name}: Backlog 末条 = var1+9496 槽 {last_slot} 的原文"
+            );
+            let nonempty = vis.iter().filter(|t| !t.is_empty()).count();
+            assert!(nonempty > 0, "{name}: 打开 Backlog 有字（{nonempty} 行）");
+
+            // ③ 玩家推进一页（原版 `sub_424F40` state 3→4）：恢复页此时才入环
+            //    （正文行 `\c(0)…` + 页尾空槽 + 它的页快照），随后新页照常入环。
+            scene.close_backlog();
+            assert!(!scene.in_backlog, "{name}: close_backlog 应关闭 Backlog");
+            let mut guard = 0;
+            while scene.backlog.next_row_ordinal() == 100 && guard < 60 {
+                scene.advance();
+                guard += 1;
+            }
+            assert!(guard < 60, "{name}: 60 步内应推进到下一页（begin_page）");
+            let next_page_lines = scene.driver.state().lines.clone();
+            assert!(!next_page_lines.is_empty(), "{name}: 推进后应是一页新台词");
+            assert_ne!(next_page_lines, page_lines, "{name}: 推进后不再是恢复页");
+            let mut appended: Vec<String> = page_lines
+                .iter()
+                .map(|l| format!("\\c(0){l}"))
+                .collect();
+            appended.push(String::new());
+            let deferred_rows = appended.len();
+            for l in &next_page_lines {
+                appended.push(format!("\\c(0){l}"));
+            }
+            appended.push(String::new());
+            let mut after = ring_by_slot.clone();
+            for (k, text) in appended.iter().enumerate() {
+                after[(write0 + k) % 100] = (text.clone(), false);
+            }
+            let write_after = (write0 + appended.len()) % 100;
+            let expected_after: Vec<(String, bool)> = (0..100)
+                .map(|k| after[(write_after + k) % 100].clone())
+                .collect();
+            assert_eq!(
+                scene.backlog.history(),
+                expected_after,
+                "{name}: 推进一次后 = 恢复页 + 新页入环（原版 state 3→4 的推入时机）"
+            );
+            assert_eq!(
+                scene.backlog.next_row_ordinal(),
+                100 + appended.len() as u64,
+                "{name}: 恢复页 + 新页的绝对序号从 100 起续"
+            );
+            assert_eq!(
+                scene.backlog.snapshot_count(),
+                2,
+                "{name}: 恢复页与新页各一条页快照（回跳用，enhancement）"
+            );
+            let snaps: Vec<u64> = scene.backlog.snapshots().map(|s| s.row_ordinal).collect();
+            assert_eq!(
+                snaps,
+                vec![100, 100 + deferred_rows as u64],
+                "{name}: 快照 row_ordinal = 100 / 100+恢复页行数"
+            );
+            assert!(
+                scene.backlog.page_snapshot_at_or_before(99).is_none(),
+                "{name}: var1 恢复出来的旧行仍然没有快照"
+            );
+            assert!(
+                scene.backlog.page_snapshot_at_or_before(100).is_some(),
+                "{name}: 恢复页（row_ordinal=100）推入后有了自己的快照"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 6, "6 份 62385B 大档都应走到 Backlog 断言");
+    }
+
+    /// `var1+9284` 是 `\gCut(n)` 档位（`this+61772` = `adv+0xF14C`，`docs/120`
+    /// 更正 docs/116 的「当前页号」），同时是 `open_backlog` 的第 ④ 道闸门。
+    ///
+    /// 把真档 `ga01` 的 +9284 改成 0（`\gCut(0)`）：读档后 `cut_mode == 0`，
+    /// 即使 Backlog 环非空也开不了。变异：删掉 `new_with_exit4_policy` 里对
+    /// `effects` 的 Cut 恢复 ⇒ 默认 `Effects::cut_mode = 1` ⇒ 这条会红。
+    #[test]
+    fn restored_gcut_mode_zero_blocks_backlog_open_like_the_original_gate() {
+        let Some(root) = real_save_root() else { return };
+        let path = root.join("save").join("ga01.sav");
+        let Ok(disk) = std::fs::read(&path) else {
+            println!("跳过：{} 不存在", path.display());
+            return;
+        };
+        let fmt_save::Save::Progress(progress) =
+            fmt_save::Save::decode(&disk).expect("解存档失败")
+        else {
+            return;
+        };
+        let mut patched = (*progress).clone();
+        patched.record.var1
+            [fmt_save::VAR1_GCUT_MODE_OFFSET..fmt_save::VAR1_GCUT_MODE_OFFSET + 4]
+            .copy_from_slice(&0u32.to_le_bytes());
+        let snap = fmt_save::parse_scene_snapshot(&patched.record.var1).expect("var1");
+        assert_eq!(snap.gcut_mode, 0);
+        assert!(!snap.history.slot(30).is_empty(), "history 不受 +9284 改动影响");
+        let Some((mut scene, _lines)) = scene_after_large_save_load(&patched) else {
+            return;
+        };
+        assert_eq!(scene.effects.cut_mode(), 0, "var1+9284 恢复进 \\gCut 档位");
+        scene.open_backlog();
+        assert!(
+            !scene.in_backlog,
+            "\\gCut(0) ⇒ 第 ④ 道闸门挡死：即使有历史也开不了 Backlog"
+        );
+        assert!(!scene.backlog.is_empty(), "环明明非空，是闸门 ④ 挡掉的");
     }
 }

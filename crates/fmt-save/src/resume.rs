@@ -56,6 +56,29 @@
 //! var1+508`，L32486）。所以原版读档后的第一屏是**存盘时屏幕上那一页**
 //! （`var1+508` 的非空页）；字节 PC 指向 `@@)` 之后的下一条命令，是**玩家点
 //! 下一句时**才继续执行的位置。见 [`SavedSceneSnapshot`] 与 `docs/116`。
+//!
+//! # `var1+9496` 是 Backlog 环形缓冲（`0xC9AC` = 51628 B，`docs/120`）
+//!
+//! 两端都整块搬：`sub_42ABD0` `qmemcpy(v3 + 2374, this + 9900, 0xC9AC)`（2374×4
+//! = 9496），`sub_42A670` `qmemcpy(this + 9900, v8 + 9496, 0xC9AC)`。它**不是**
+//! 紧凑的「文本数组」，而是 ADV 场景对象的 100 槽环形 Backlog 原样落地：
+//!
+//! ```text
+//! +0x0000  u8          wrapped（回绕过置 1；`this+0x26AC`）
+//! +0x0001  u8[3]       对齐 / 未用（真实档 0）
+//! +0x0004  u32         write（下一条写入槽号 0..100；`this+0x26B0`）
+//! +0x0008  u32         read（存盘时阅读游标；`this+0x26B4`，开卷时 `sub_425BA0` 重算）
+//! +0x000C  u32         未识别（真实档 0）
+//! +0x0010  [516; 100]  槽 i 正文：[u8; 512] NUL 结尾的 GBK 文本（`\c(0)…`
+//!                      / 说话人名 `\c(4)…\c(0)`）+ [u8; 4] 溢出余量（不清零）
+//! +0xC99C  u8[13]      100 位「大字体」属性（`sub_4264A0` @ `this+0xF048`）；
+//!                      ★ 与槽 99 的 +512..+516 溢出余量**重叠**，并多出 9 B
+//! +0xC9A9  u8[3]       对齐 / 未用（真实档是未初始化垃圾，如 `ad 41 00`）
+//! ```
+//!
+//! 槽 = 512 B 文本 + 4 B 余量 = 516 B（`sub_424F40` 的 `shl idx,7; add idx,idx`）。
+//! 空槽（`"\c(0) "` 之类只剩空白的，或全 0 的页尾分隔槽）是原版的分页记号，
+//! **是有效历史内容**（Backlog 打开时按顺序渲染 17 行，空槽只占行号）。
 
 /// var2 固定头长度。
 pub const RESUME_HEADER_LEN: usize = 380;
@@ -80,14 +103,39 @@ pub const VAR1_PAGE_RECORD_LEN: usize = 516;
 pub const VAR1_PAGE_COUNT: usize = 17;
 /// 单页正文容量（字节，页记录内偏移 +4）。
 pub const VAR1_PAGE_TEXT_LEN: usize = 512;
-/// `var1+9284`：`this+61772`（存盘时的当前页号；`sub_42A670` L32452-32454）。
-pub const VAR1_PAGE_INDEX_OFFSET: usize = 9284;
+/// `var1+9284`：`this+61772` = `\gCut(n)` 的档位（`adv+0xF14C`，`docs/120` 更正：
+/// 旧文档叫它「当前页号」，实际是 `sub_429930` 写的 `[this+0xf14c]`；样本恒 1）。
+pub const VAR1_GCUT_MODE_OFFSET: usize = 9284;
 /// `var1+9292`：小头像 MINIFACE 号（`sub_426E40(*(v8+9292))`，L32455）。
 pub const VAR1_MINIFACE_OFFSET: usize = 9292;
 /// `var1+9296`：背景 BG 号（`this+536 ← *(v8+9296)`，L32463；`sub_424010/424070` 用它切背景）。
 pub const VAR1_BG_OFFSET: usize = 9296;
 /// `var1+9312/9316/9320`：立绘三槽（`this+548/552/556`，L32466-32468）。
 pub const VAR1_PORTRAIT_SLOTS_OFFSET: usize = 9312;
+/// `var1+9288`：`this+9677`（`adv+0x25CD`，文本已填槽的锁存位）。
+pub const VAR1_TEXT_LATCH_OFFSET: usize = 9288;
+/// `var1+9289`：`this+9678`（`adv+0x25CE`，当前「大字体」开关；下一条普通对白槽
+/// 的字体位取它，`sub_424F40` L28611）。
+pub const VAR1_CURRENT_LARGE_OFFSET: usize = 9289;
+/// `var1+9496`：Backlog 环形缓冲整块（`0xC9AC` = 51628 B；`docs/120`）。
+pub const VAR1_HISTORY_OFFSET: usize = 9496;
+/// Backlog 区长度（`sub_42A670` L32540 的 `0xC9AC`）。
+pub const VAR1_HISTORY_LEN: usize = 0xC9AC;
+/// Backlog 环槽数（`sub_4264A0` 的 `cmp ecx, 0x64` / `sub_425BA0` 的 `% 100`）。
+pub const VAR1_HISTORY_SLOTS: usize = 100;
+/// 单槽步进：`129 dword = 516 B`（`sub_424F40` `shl edi,7; add edi,edx` ×4）。
+pub const VAR1_HISTORY_SLOT_LEN: usize = 516;
+/// 单槽文本缓冲：`rep stosd` 清 `0x80` dword = 512 B（其后 4 B 是溢出余量）。
+pub const VAR1_HISTORY_TEXT_LEN: usize = 512;
+/// 槽数组在 history 区里的偏移（`this+9916` − `this+9900`）。
+pub const VAR1_HISTORY_SLOTS_OFFSET: usize = 16;
+/// 每槽 1 bit 的「大字体」属性在 history 区里的偏移（`this+61512` − `this+9900`）。
+///
+/// 注意它落在槽 99 的 +512..+516 溢出余量里（阴影 4 B）并向后延伸 9 B；原版
+/// 结构就是这样重叠的（`sub_4264A0` 的 `[eax+esi+0xf048]`），读的时候按 13 B 扫。
+pub const VAR1_HISTORY_BITS_OFFSET: usize = 51612;
+/// 每槽字体位的字节数（`ceil(100 / 8)`）。
+pub const VAR1_HISTORY_BITS_LEN: usize = 13;
 /// var2 头里说话人编号（`this+904`）的偏移。
 pub const RESUME_SPEAKER_OFFSET: usize = 0x16C;
 /// var2 头里对话块类型标志（`this+2844`，`@1(`=1 / `@0(`=0）的偏移。
@@ -95,7 +143,67 @@ pub const RESUME_DIALOGUE_FLAG_OFFSET: usize = 0x168;
 /// var2 头里解释器状态（`this+2820`）的偏移。
 pub const RESUME_VM_STATE_OFFSET: usize = 0x170;
 
-/// `var1` 61124 B 场景快照里读档第一屏要用的部分（`docs/116`）。
+/// `var1+9496` 起 51628 B 的 Backlog 环形缓冲（`docs/120`）。
+///
+/// 槽位语义与 `AdvScene` 的 Backlog 一一对应（本 crate 只交原始字节，不解码）：
+///
+/// | 本结构 | 原版 | 说明 |
+/// |---|---|---|
+/// | [`SavedHistory::wrapped`] | `this+9900` | 环回绕过 |
+/// | [`SavedHistory::write`] | `this+9904` | 下一条写入槽号（也等于「已写条数」，回绕后模 100） |
+/// | [`SavedHistory::read`] | `this+9908` | Backlog 阅读游标（`sub_425BA0` 开卷时按 write 重算） |
+/// | [`SavedHistory::slots`] | `this+9916` 起 100×516 | 槽正文（GBK 字节，NUL 截止） |
+/// | [`SavedHistory::large_bits`] | `this+61512` 起 13 B | 每槽 1 bit 大字体（`sub_4264A0` / `sub_426500`） |
+///
+/// 逻辑顺序：`wrapped == false` 时 `0..write`；`wrapped == true` 时从 `write`
+/// 起绕一圈（`write, write+1, …, 99, 0, …, write-1`）。槽文本是**原版已格式化**
+/// 的 Backlog 行：普通对白/正文 `\c(0)…`，说话人名/选项 `\c(4)…\c(0)`，页尾空槽。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SavedHistory {
+    /// `this+9900`：环是否回绕过（`!= 0`）。
+    pub wrapped: bool,
+    /// `this+9904`：`write` 游标 / 已写槽数（回绕后为下一条要写的槽号）。
+    pub write: u32,
+    /// `this+9908`：存盘时 Backlog 的阅读游标（`read`）。
+    pub read: u32,
+    /// 100 个环槽的正文（GBK 原始字节，到首个 NUL 为止；空槽为空 `Vec`）。
+    pub slots: Vec<Vec<u8>>,
+    /// 100 位「大字体」属性（LSB 在前：槽 `i` = `(bits[i/8] >> (i%8)) & 1`）。
+    pub large_bits: [u8; VAR1_HISTORY_BITS_LEN],
+}
+
+impl SavedHistory {
+    /// 第 `index` 个环槽（按槽号，不是时间顺序）的原始 GBK 文本；越界返回空。
+    pub fn slot(&self, index: usize) -> &[u8] {
+        self.slots.get(index).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// 第 `index` 个环槽的「大字体」位（`sub_426500` 的同一读法）。
+    pub fn is_large(&self, index: usize) -> bool {
+        index < VAR1_HISTORY_SLOTS
+            && (self.large_bits[index / 8] >> (index % 8)) & 1 != 0
+    }
+
+    /// 按时间顺序（最旧 → 最新）遍历槽号；与 `AdvScene` 的 Backlog 读法一致。
+    pub fn chronological_indices(&self) -> Vec<usize> {
+        let n = if self.wrapped {
+            VAR1_HISTORY_SLOTS
+        } else {
+            (self.write as usize).min(VAR1_HISTORY_SLOTS)
+        };
+        (0..n)
+            .map(|chrono| {
+                if self.wrapped {
+                    (self.write as usize + chrono) % VAR1_HISTORY_SLOTS
+                } else {
+                    chrono
+                }
+            })
+            .collect()
+    }
+}
+
+/// `var1` 61124 B 场景快照里读档第一屏要用的部分（`docs/116` + `docs/120`）。
 ///
 /// 文本页区：`sub_42A670` 把 `var1+508` 的 17×516 页区原样拷回 `this+852`
 /// （`qmemcpy(this+852, v8+508, 0x2244)`），所以存盘时屏幕上的**当前页**
@@ -113,8 +221,14 @@ pub struct SavedSceneSnapshot {
     pub miniface: u32,
     /// 立绘三槽（`var1+9312/9316/9320`；0 = 空槽）。
     pub portrait_slots: [u32; 3],
-    /// 存盘时当前页号（`var1+9284`）。
-    pub page_index: u32,
+    /// `\gCut(n)` 档位（`var1+9284` → `this+61772` = `adv+0xF14C`；`docs/120` 更正）。
+    pub gcut_mode: u32,
+    /// 文本已填槽锁存位（`var1+9288` → `this+9677` = `adv+0x25CD`）。
+    pub text_latched: bool,
+    /// 当前「大字体」开关（`var1+9289` → `this+9678` = `adv+0x25CE`）。
+    pub text_large: bool,
+    /// Backlog 环形缓冲（`var1+9496`，`0xC9AC` B）。
+    pub history: SavedHistory,
 }
 
 /// 解析 `var1`（61124 B 场景快照）里读档第一屏所需的字段（`docs/116` §2）。
@@ -138,6 +252,25 @@ pub fn parse_scene_snapshot(var1: &[u8]) -> Option<SavedSceneSnapshot> {
             pages.push(text[..end].to_vec());
         }
     }
+    let history = var1.get(VAR1_HISTORY_OFFSET..VAR1_HISTORY_OFFSET + VAR1_HISTORY_LEN)?;
+    let mut slots = Vec::with_capacity(VAR1_HISTORY_SLOTS);
+    for i in 0..VAR1_HISTORY_SLOTS {
+        let base = VAR1_HISTORY_SLOTS_OFFSET + i * VAR1_HISTORY_SLOT_LEN;
+        let text = history.get(base..base + VAR1_HISTORY_TEXT_LEN)?;
+        let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+        slots.push(text[..end].to_vec());
+    }
+    let mut large_bits = [0u8; VAR1_HISTORY_BITS_LEN];
+    large_bits.copy_from_slice(
+        history.get(VAR1_HISTORY_BITS_OFFSET..VAR1_HISTORY_BITS_OFFSET + VAR1_HISTORY_BITS_LEN)?,
+    );
+    let history = SavedHistory {
+        wrapped: history[0] != 0,
+        write: u32::from_le_bytes(history[4..8].try_into().ok()?),
+        read: u32::from_le_bytes(history[8..12].try_into().ok()?),
+        slots,
+        large_bits,
+    };
     Some(SavedSceneSnapshot {
         pages,
         bg_id: dword(VAR1_BG_OFFSET)?,
@@ -147,7 +280,10 @@ pub fn parse_scene_snapshot(var1: &[u8]) -> Option<SavedSceneSnapshot> {
             dword(VAR1_PORTRAIT_SLOTS_OFFSET + 4)?,
             dword(VAR1_PORTRAIT_SLOTS_OFFSET + 8)?,
         ],
-        page_index: dword(VAR1_PAGE_INDEX_OFFSET)?,
+        gcut_mode: dword(VAR1_GCUT_MODE_OFFSET)?,
+        text_latched: var1[VAR1_TEXT_LATCH_OFFSET] != 0,
+        text_large: var1[VAR1_CURRENT_LARGE_OFFSET] != 0,
+        history,
     })
 }
 
@@ -395,14 +531,68 @@ mod tests {
             .copy_from_slice(&223u32.to_le_bytes());
         v[VAR1_PORTRAIT_SLOTS_OFFSET + 8..VAR1_PORTRAIT_SLOTS_OFFSET + 12]
             .copy_from_slice(&0u32.to_le_bytes());
-        v[VAR1_PAGE_INDEX_OFFSET..VAR1_PAGE_INDEX_OFFSET + 4].copy_from_slice(&1u32.to_le_bytes());
+        v[VAR1_GCUT_MODE_OFFSET..VAR1_GCUT_MODE_OFFSET + 4].copy_from_slice(&1u32.to_le_bytes());
+        v[VAR1_TEXT_LATCH_OFFSET] = 1;
+        v[VAR1_CURRENT_LARGE_OFFSET] = 0;
         let snap = parse_scene_snapshot(&v).expect("61124 B 必须解析出快照");
         assert_eq!(snap.pages, vec![b"line-1".to_vec(), b"line-2".to_vec()]);
         assert_eq!(snap.bg_id, 53, "背景号来自 var1+9296");
         assert_eq!(snap.miniface, 3, "小头像号来自 var1+9292");
         assert_eq!(snap.portrait_slots, [0, 223, 0], "立绘三槽来自 var1+9312/9316/9320");
-        assert_eq!(snap.page_index, 1);
+        assert_eq!(snap.gcut_mode, 1, "var1+9284 是 \\gCut 档位（this+61772 = adv+0xF14C）");
+        assert!(snap.text_latched, "var1+9288 = this+9677（adv+0x25CD）");
+        assert!(!snap.text_large, "var1+9289 = this+9678（adv+0x25CE）");
+        assert_eq!(snap.history.slots.len(), VAR1_HISTORY_SLOTS, "history 区总有 100 个槽");
+        assert!(snap.history.slots.iter().all(Vec::is_empty), "全 0 的槽数组 ⇒ 100 个空槽");
+        assert!(!snap.history.wrapped && snap.history.write == 0 && snap.history.read == 0);
         assert!(parse_scene_snapshot(&[]).is_none(), "小档 var1 为空 ⇒ None");
         assert!(parse_scene_snapshot(&v[..VAR1_SNAPSHOT_LEN - 1]).is_none(), "长度不对 ⇒ None");
+    }
+
+    #[test]
+    fn var1_history_ring_is_parsed_at_the_original_offsets() {
+        // `docs/120`：var1+9496 起 0xC9AC = history 区。
+        //   +0 wrapped / +4 write / +8 read / +0x10 起 100×516 槽 / +51612 起 13 B 字体位。
+        let mut v = vec![0u8; VAR1_SNAPSHOT_LEN];
+        let h = VAR1_HISTORY_OFFSET;
+        v[h] = 1; // wrapped
+        v[h + 4..h + 8].copy_from_slice(&3u32.to_le_bytes()); // write = 3
+        v[h + 8..h + 12].copy_from_slice(&2u32.to_le_bytes()); // read = 2
+        let slot = |i: usize| h + VAR1_HISTORY_SLOTS_OFFSET + i * VAR1_HISTORY_SLOT_LEN;
+        // 槽 2：`\c(0)` + GBK "中"（D6 D0）
+        v[slot(2)..slot(2) + 7].copy_from_slice(b"\\c(0)\xD6\xD0");
+        v[slot(1)..slot(1) + 6].copy_from_slice(b"line-1");
+        // 槽 0 为空（页尾空槽）
+        // 字体位：槽 0 与槽 99 置 1（槽 99 的位在 13 B 的最后一位：byte 12 bit 3）
+        v[h + VAR1_HISTORY_BITS_OFFSET] = 0b0000_0001;
+        v[h + VAR1_HISTORY_BITS_OFFSET + 12] = 0b0000_1000;
+        // 槽 99 的 +512..+516 溢出余量与字体位的前 4 B 重叠：写 0x00 不能清掉位 ——
+        // 先放位，再看槽 99 的文本（不受影响，因为 99 = 512 B 文本 + 4 B 余量）
+        let snap = parse_scene_snapshot(&v).expect("61124 B 必须解析出快照");
+        let hist = &snap.history;
+        assert_eq!(hist.slots.len(), VAR1_HISTORY_SLOTS);
+        assert!(hist.wrapped, "wrapped 来自 var1+9496+0");
+        assert_eq!(hist.write, 3, "write 来自 +4（this+9904）");
+        assert_eq!(hist.read, 2, "read 来自 +8（this+9908）");
+        assert_eq!(hist.slot(1), b"line-1", "槽 1 = +0x10 + 1*516");
+        assert_eq!(hist.slot(2), b"\\c(0)\xD6\xD0", "槽 2 正文原样是 GBK 字节");
+        assert!(hist.slot(0).is_empty(), "槽 0 是空槽（页尾分隔）");
+        assert_eq!(hist.slot(99), b"", "槽 99 的 512 B 文本不受字体位重叠影响");
+        assert!(hist.is_large(0), "大字位 0 来自 +51612 的 bit0");
+        assert!(hist.is_large(99), "大字位 99 来自 +51612+12 的 bit3");
+        assert!(!hist.is_large(1));
+        assert!(!hist.is_large(100), "越界槽号返回 false（sub_426500 的 cmp 0x64）");
+        // 时间顺序：wrapped=true → write=3 起绕一圈：3,4,…,99,0,1,2
+        let order = hist.chronological_indices();
+        assert_eq!(order.len(), 100);
+        assert_eq!(order[0], 3);
+        assert_eq!(order[96], 99);
+        assert_eq!(order[97], 0);
+        assert_eq!(order[99], 2);
+        // 未回绕：只走 0..write
+        let mut h2 = hist.clone();
+        h2.wrapped = false;
+        h2.write = 2;
+        assert_eq!(h2.chronological_indices(), vec![0, 1]);
     }
 }
