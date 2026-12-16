@@ -16,7 +16,7 @@
 //! |---|---|
 //! | `CDShow::Load` 失败 / `Play` 失败 → 状态 5 | `open` / `tick` 出错 → `finished=true` + `decode_error` |
 //! | `sub_413400`：`a2 == 27`（VK_ESCAPE）→ `CDShow::Abort` + 状态 5 | [`MoviePlayer::request_skip`] |
-//! | `CDShow` 播放结束（消息 `18502`）→ 状态 5 | `tick` 到达总时长 → `finished=true` |
+//! | `CDShow` 播放结束（整条流 `EC_COMPLETE` → 消息 `18502`）→ 状态 5 | 视频到末帧后停在最后一帧等音频尾奏；**视频 END 且音频 END** → `finished=true` |
 //! | 影片编号在 `req[3]` 高 16 位非 0 时才允许 Esc | 调用方只在 `arg3 & 0x10000 != 0` 时把 Esc 转给 `request_skip` |
 //!
 //! # 音频时钟（docs/119）
@@ -30,8 +30,13 @@
 //! * 调用方每次 `tick` 后用 [`MoviePlayer::take_audio_pcm`] 取走新增的交错 i16 PCM
 //!   （`audio_emitted_samples()` 是累计发出去的每声道采样帧数）；
 //! * 音频位流解完（`audio_total` 已知）后 `clock` / `emitted` 都封顶在总采样帧数；
-//! * `finished`（播完/解码失败）→ [`AudioState::Finished`]，[`MoviePlayer::request_skip`]
-//!   → [`AudioState::Skipped`]；两种情况下 `pending` PCM 都立刻清空、之后再 `tick` 不再出 PCM。
+//! * 视频到末帧（或解出错）后**不立刻 finished**：`surface` 保持最后一帧，`tick` 继续按墙钟
+//!   出音频尾奏；直到音频总长也走完、所有 PCM 都已被 `take_audio_pcm` 取走，
+//!   才置 `finished` + [`AudioState::Finished`]（原版 `CDShow::MovieWork` 的
+//!   `IMediaEvent::GetEvent` 收到整图 `EC_COMPLETE` 才回 18502，见 docs/121）。
+//!   没有音轨 / 音轨失败时行为不变：视频完即结束。
+//! * [`MoviePlayer::request_skip`] → [`AudioState::Skipped`]：立即结束、`pending` PCM 清空；
+//!   自然播完后 `pending` 也已为空（最后一个采样必须在 finished 之前被取走）。
 //!   **输出设备侧的停止**（waveOut Reset / 停线程）在 `apps/desktop` 的 `MovieLayer` 里做。
 
 use std::fs::File;
@@ -86,6 +91,9 @@ pub struct MoviePlayer {
     fps_den: u32,
     /// 已播完 / 失败终止 / 被跳过。`tick()` 不再做事。
     finished: bool,
+    /// 视频轨是否已到末帧（含解码出错）。到末帧后 surface 保持最后一帧，
+    /// 音频尾奏由 [`Self::tick`] / [`Self::finish_if_audio_drained`] 继续推进。
+    video_done: bool,
     /// 已对解码器调用过 EOF 之后返回 `None`，不再拉帧。
     eof: bool,
     /// 播放中不可恢复的错误（只用于日志）。
@@ -126,9 +134,9 @@ impl MoviePlayer {
         let file = File::open(path)?;
         let reader = BufReader::with_capacity(256 * 1024, file);
         let decoder = MovieDecoder::new(reader)?;
-        let audio = File::open(path).ok().and_then(|f| {
-            MovieAudioDecoder::new(BufReader::with_capacity(64 * 1024, f)).ok()
-        });
+        let audio = File::open(path)
+            .ok()
+            .and_then(|f| MovieAudioDecoder::new(BufReader::with_capacity(64 * 1024, f)).ok());
         let audio_state = if audio.is_some() {
             AudioState::Ready
         } else {
@@ -144,6 +152,7 @@ impl MoviePlayer {
             fps_num: 0,
             fps_den: 0,
             finished: false,
+            video_done: false,
             eof: false,
             decode_error: None,
             skip_requested: false,
@@ -292,7 +301,7 @@ impl MoviePlayer {
     }
 
     /// 取走自上次调用以来新解出的 PCM（**交错 i16**：`L R L R …`，声道数见
-    /// [`Self::audio_info`]）。停止（播完/跳过/失败）后恒为空。
+    /// [`Self::audio_info`]）。自然播完 / 跳过 / 失败后恒为空。
     pub fn take_audio_pcm(&mut self) -> Vec<i16> {
         std::mem::take(&mut self.pending_pcm)
     }
@@ -301,7 +310,11 @@ impl MoviePlayer {
     ///
     /// 只在 `target > current_index` 时才向解码器要帧；一帧解出后立即替换 `surface`。
     /// `dt` 为 0 不会多解帧。随后按音频时钟把 PCM 解到 `clock + AUDIO_LEAD_SAMPLES`
-    /// 放进 `pending`（`take_audio_pcm` 取走）；`finished` 则音轨停在 `Finished`。
+    /// 放进 `pending`（`take_audio_pcm` 取走）。
+    ///
+    /// 视频到末帧后**保持最后一帧继续 `tick`**，音频尾奏照常按墙钟解出；只有
+    /// 「视频 END 且音频 END（含累计发出、待取 PCM 已取空）」才置 `finished`。
+    /// 没有音轨 / 音轨解码失败时，视频 END 即结束（不会冻住宿主）。
     pub fn tick(&mut self, delta_ms: u32) {
         if self.finished {
             return;
@@ -334,17 +347,59 @@ impl MoviePlayer {
                 break;
             }
         }
-        if let Some(total) = self.total_frames {
-            if target >= total {
-                self.finished = true;
-            }
-        }
-        if self.finished {
-            // 影片结束：音轨立刻停在「已结束」，未取走的 PCM 作废。
+        let video_done = self.total_frames.is_some_and(|total| target >= total);
+        self.video_done = video_done;
+        // 视频已经停在最后一帧时也要继续出音频尾奏；pump_audio 自己会处理 EOF / 失败。
+        self.pump_audio();
+        if video_done && self.audio_has_finished() {
+            // 自然结束：此时全部 PCM 已发出且已被取走（pending 为空）。
+            self.finished = true;
             self.stop_audio(AudioState::Finished);
+        }
+    }
+
+    /// 供把 PCM 取走的调用方（`MovieLayer`）在 [`Self::tick`] 之后调用：
+    /// 若视频已到末帧、音频已到尾、`pending` 也刚被取空，就在**同一拍**完成自然收尾。
+    ///
+    /// 为什么不在 [`Self::tick`] 里直接判：`tick` 生成的最后一批 PCM 还要由调用方
+    /// `take_audio_pcm()` 取走；取走之后才知道尾奏没有丢。纯 `MoviePlayer` 调用方
+    /// 可以下一拍 `tick(0)`，效果相同。
+    pub fn finish_if_audio_drained(&mut self) {
+        if self.finished {
             return;
         }
-        self.pump_audio();
+        if self.video_done && self.audio_has_finished() {
+            self.finished = true;
+            self.stop_audio(AudioState::Finished);
+        }
+    }
+
+    /// 音轨是否已经完整播完（自然结束判定；`video_done` 为真后才会被采用）。
+    ///
+    /// * 无音轨 / 空音轨 / 解码失败 ⇒ 视为已结束（静音降级，永不阻塞视频）；
+    /// * 有音轨 ⇒ 必须已知总采样帧数、墙钟 `clock` 已走到总长、全部 PCM 已发出，
+    ///   且调用方已把最后一轮 `pending` 取走（否则再等一拍，避免丢掉尾奏的最后一个缓冲）。
+    fn audio_has_finished(&self) -> bool {
+        match self.audio_state {
+            AudioState::Silent
+            | AudioState::Failed
+            | AudioState::Finished
+            | AudioState::Skipped => true,
+            AudioState::Ready | AudioState::Playing => {
+                let Some(total) = self.audio_total else {
+                    return false;
+                };
+                let Some(info) = self.audio_info else {
+                    return false;
+                };
+                if info.sample_rate == 0 {
+                    return true;
+                }
+                self.audio_clock_samples() >= total
+                    && self.audio_emitted >= total
+                    && self.pending_pcm.is_empty()
+            }
+        }
     }
 
     /// 停止音轨：置终态（Finished/Skipped）并丢弃待取 PCM。`Silent` 保持 `Silent`。

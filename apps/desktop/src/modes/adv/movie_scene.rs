@@ -190,11 +190,17 @@ mod tests {
         let (e1, _) = resolve_movie_file(Some(&assets), 1).unwrap();
         assert_eq!(e1, "dat\\gadat101.pak");
         let (e2, _) = resolve_movie_file(Some(&assets), 2).unwrap();
-        assert_eq!(e2, "dat\\gadat102.pak", "0110.scn 开场的 \\movie(2) 是 gadat102");
+        assert_eq!(
+            e2, "dat\\gadat102.pak",
+            "0110.scn 开场的 \\movie(2) 是 gadat102"
+        );
         let (e11, _) = resolve_movie_file(Some(&assets), 11).unwrap();
         assert_eq!(e11, "dat\\gadat111.pak");
         let (e14, _) = resolve_movie_file(Some(&assets), 14).unwrap();
-        assert_eq!(e14, "dat\\gadat114.pak", "id 11 之后的下一条是 14（12/13 是缺口）");
+        assert_eq!(
+            e14, "dat\\gadat114.pak",
+            "id 11 之后的下一条是 14（12/13 是缺口）"
+        );
         let (e32, _) = resolve_movie_file(Some(&assets), 32).unwrap();
         assert_eq!(e32, "dat\\gadat132.pak");
         for gap in [12i64, 13, 25, 33, -1] {
@@ -215,7 +221,7 @@ mod tests {
     /// * 首帧尺寸来自解码器（640×480），不是代码里的常量；
     /// * 帧按 `dt` 累积推进：`tick(1)` × 9 之后仍停在第 0 帧（**不是**每 tick 一帧）；
     /// * 一次给足 `dt` 会按帧率追到对应帧；
-    /// * 到 EOF 后继续显示最后一帧，直到 `elapsed >= total / fps` 才 `finished`；
+    /// * 到 EOF 后继续显示最后一帧；整条流（视频末帧 + 音频尾奏，docs/121）走完才 `finished`；
     /// * Ctrl 记账不影响时间轴（原版 \Movie 不认 Ctrl）。
     #[test]
     fn real_gadat100_plays_by_frame_rate_and_finishes_at_duration() {
@@ -227,7 +233,11 @@ mod tests {
         assert!(!movie.has_frame(), "open 不预解码");
         // 首帧：tick(1)
         movie.tick(1);
-        assert_eq!(movie.frame_size(), Some((640, 480)), "首帧尺寸来自 sequence header");
+        assert_eq!(
+            movie.frame_size(),
+            Some((640, 480)),
+            "首帧尺寸来自 sequence header"
+        );
         assert_eq!(movie.fps(), (30000, 1001), "帧率来自 sequence header");
         assert_eq!(movie.current_index(), 0);
         assert!(!movie.is_finished(), "4.85 s 的影片不可能 1 ms 就完");
@@ -235,21 +245,41 @@ mod tests {
         for _ in 0..9 {
             movie.tick(1);
         }
-        assert_eq!(movie.current_index(), 0, "tick(1)×10 不能解码出 10 帧（不是每帧一帧）");
+        assert_eq!(
+            movie.current_index(),
+            0,
+            "tick(1)×10 不能解码出 10 帧（不是每帧一帧）"
+        );
         // 再给 1000 ms ⇒ 累计 1010 ms ⇒ target=floor(1.010*29.97)=30
         movie.tick(1000);
-        assert_eq!(movie.current_index(), 30, "dt 累积到 1.01 s 应显示第 30 帧（1010ms×30000/1001/1000）");
+        assert_eq!(
+            movie.current_index(),
+            30,
+            "dt 累积到 1.01 s 应显示第 30 帧（1010ms×30000/1001/1000）"
+        );
         // Ctrl 记账不改变节奏
         movie.set_ctrl_held(true);
         movie.tick(1000);
-        assert_eq!(movie.current_index(), 60, "Ctrl 不加速 \\Movie（累计 2.01 s → 第 60 帧）");
+        assert_eq!(
+            movie.current_index(),
+            60,
+            "Ctrl 不加速 \\Movie（累计 2.01 s → 第 60 帧）"
+        );
         assert!(movie.ctrl_held());
         movie.set_ctrl_held(false);
-        // 一把播完：给 10 秒 ⇒ 追到 EOF（146 帧）
+        // 一把播完：给 10 秒 ⇒ 追到 EOF（146 帧）；MovieLayer 先把尾奏 PCM 全部取走，
+        // 再确认音频总长也走完 → 同一拍 finished（原版等整条流 EC_COMPLETE）。
         movie.tick(10_000);
-        assert_eq!(movie.total_frames(), Some(146), "gadat100 一共 146 帧（ffprobe -count_frames 同值）");
+        assert_eq!(
+            movie.total_frames(),
+            Some(146),
+            "gadat100 一共 146 帧（ffprobe -count_frames 同值）"
+        );
         assert_eq!(movie.current_index(), 145, "EOF 后停在最后一帧");
-        assert!(movie.is_finished(), "elapsed(11.01s) >= 146/29.97=4.87s ⇒ 已结束");
+        assert!(
+            movie.is_finished(),
+            "elapsed(11.01s) ≥ max(146/29.97, 音轨 4.884898s) 且尾奏 PCM 已取走 ⇒ 已结束"
+        );
         // 结束后再 tick 什么都不动
         movie.tick(1000);
         assert_eq!(movie.current_index(), 145);
@@ -275,7 +305,7 @@ mod tests {
         movie.request_skip();
         assert!(movie.is_finished());
         assert!(movie.skip_requested());
-        // 另一路：按帧率播到 4.90 s 自己结束
+        // 另一路：按帧率播到 4.90 s 自己结束（> 音轨总长 4.884898 s）
         let mut movie = MovieScene::open(0, Some(&assets)).expect("gadat100");
         movie.tick(4_900);
         assert!(movie.is_finished(), "4.9 s > 4.871 s ⇒ 自动结束");

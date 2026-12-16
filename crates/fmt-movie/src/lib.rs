@@ -167,18 +167,22 @@ pub struct MovieDecoder<R: Read> {
 impl<R: Read> MovieDecoder<R> {
     /// 打开一条 MPEG-PS 影片字节流。
     ///
-    /// 会先读前 2048 字节（1 个扇区）判定文件形态：
+    /// 会先读前 2048 字节（1 个扇区）并按原版 `CDShow::CamouflageFile`
+    /// （`0x62081E90`）恢复被 XOR 伪装的 `.pak`：
     ///
     /// | 形态 | 判据 | 处理 |
     /// |---|---|---|
     /// | A 明文 | 头 4 字节 = `00 00 01 BA` | 原样 |
-    /// | B 首扇区取反 | 头 4 字节取反 = `00 00 01 BA` | 首 2048 字节逐字节 `^ 0xFF` |
-    /// | C 特殊头 | 以上都不是，且 2048 处起是 `00 00 01 xx` | 丢弃首扇区，从第 1 扇区起 |
+    /// | 伪装 `.pak`（旧称 B/C 类） | 前 1024 字节与 `+0x400` 的 1024 字节 XOR 后 = `00 00 01 BA` | 对该扇区做同一 XOR |
+    /// | 兜底：B 取反 / C 丢扇区 | 仅当上面的 XOR 不成立（合成夹具/非伪装数据） | 保持旧规则 |
     ///
     /// 这是只读的：不改磁盘上的任何字节。
     pub fn new(mut reader: R) -> Result<Self, MovieError> {
         let mut first = Vec::with_capacity(SECTOR);
-        reader.by_ref().take(SECTOR as u64).read_to_end(&mut first)?;
+        reader
+            .by_ref()
+            .take(SECTOR as u64)
+            .read_to_end(&mut first)?;
         let buf = normalize_first_sector(first)?;
         Ok(Self {
             reader,
@@ -228,7 +232,12 @@ impl<R: Read> MovieDecoder<R> {
                     let frame = convert_frame(&decoded, self.frames);
                     let w = frame.width;
                     let h = frame.height;
-                    if self.info.is_none() || self.info.map(|i| i.width != w || i.height != h).unwrap_or(false) {
+                    if self.info.is_none()
+                        || self
+                            .info
+                            .map(|i| i.width != w || i.height != h)
+                            .unwrap_or(false)
+                    {
                         let (num, den) = self.seq.frame_rate().unwrap_or((0, 0));
                         self.info = Some(MovieInfo {
                             width: w,
@@ -442,20 +451,28 @@ impl<R: Read> MovieDecoder<R> {
     }
 }
 
-/// 首扇区归一化（视频/音频解码器共用；docs/110 §A）：
+/// 首扇区归一化（视频/音频解码器共用；docs/110 §A，docs/121 更正）：
 ///
 /// | 形态 | 判据 | 处理 |
 /// |---|---|---|
 /// | A 明文 | 头 4 字节 = `00 00 01 BA` | 原样 |
-/// | B 首扇区取反 | 头 4 字节取反 = `00 00 01 BA` | 首 2048 字节逐字节 `^ 0xFF` |
-/// | C 特殊头 | 以上都不是，且 2048 处起是明文 pack | 丢弃首扇区（返回空缓冲），从第 1 扇区起读 |
+/// | 伪装 `.pak`（旧 B/C） | 前 1024 字节 XOR `+0x400` 的 1024 字节后是 pack 头 | 只做这个 XOR（原版 `CamouflageFile` 的恢复方向） |
+/// | 兜底 B 取反 | 头 4 字节取反 = pack | 首 2048 字节逐字节 `^ 0xFF` |
+/// | 兜底 C 丢扇区 | 以上都不是且至少有 2048 字节 | 丢弃首扇区（返回空缓冲） |
 ///
 /// 不足一个扇区又无法识别 ⇒ `Decode` 错（不静默空播）。
 pub(crate) fn normalize_first_sector(mut first: Vec<u8>) -> Result<Vec<u8>, MovieError> {
     if first.starts_with(&[0x00, 0x00, 0x01, 0xBA]) {
         Ok(first)
+    } else if first.len() >= SECTOR && decamouflage_first_sector(&mut first) {
+        // 原版 `CDShow::CamouflageFile`（0x62081E90）：
+        //   v11 = &buf[0x400]（跳过前面连续为 0 的 dword）；前 256 个 dword 与 v11 起的
+        //   256 个 dword 逐字节 XOR；这里只保留本仓真档用到的 key 起点 0x400。
+        // B/C 两类的“伪首扇区”其实是同一层 XOR：解开后 0x000 就是 pack header，
+        // 首扇区里的第一段 MPEG 视频（含 sequence header / GOP / I 帧）也能解出来。
+        Ok(first)
     } else if first.len() >= 4 && is_inverted_pack(&first[..4]) {
-        // B 类：首扇区整体取反（实测 ff ff fe 45 de ... ^ 0xFF = 00 00 01 ba 21 ...）
+        // 兜底：合成夹具/非伪装数据仍按旧 B 类规则处理。
         for b in &mut first {
             *b = !*b;
         }
@@ -465,14 +482,41 @@ pub(crate) fn normalize_first_sector(mut first: Vec<u8>) -> Result<Vec<u8>, Movi
             "不是可识别的 MPEG-PS（首扇区不足 2048 字节且无 pack 起始码）".into(),
         ))
     } else {
-        // C 类：首扇区是特殊头（不是 MPEG），丢弃并保留第 1 扇区起的明文流。
+        // 兜底：无法还原成 pack 头时仍丢弃首扇区（旧 C 类路径）。
         Ok(Vec::new())
     }
 }
 
+/// `CamouflageFile` 的逆变换（XOR 自逆）：用首扇区 `+0x400` 起的 1024 字节
+/// XOR 前 1024 字节。成功（变换后以 MPEG-PS pack 头开始）返回 `true`。
+///
+/// 原版按 `GetFileAttributesA & FILE_ATTRIBUTE_READONLY` 决定是否对 `.pak` 做这步；
+/// 本移植按内容判定，因为只读流式读取的归档副本不保证保留只读位。真档 `gadat100/101/102`
+/// 的 `+0x400` dword 都非 0，实测 XOR 后 `00 00 01 BA` 成立。
+fn decamouflage_first_sector(first: &mut [u8]) -> bool {
+    if first.len() < SECTOR {
+        return false;
+    }
+    let key_start = 0x400;
+    let key_end = key_start + 1024;
+    if key_end > first.len() || first[key_start..key_end].iter().all(|&b| b == 0) {
+        return false;
+    }
+    let mut key = [0u8; 1024];
+    key.copy_from_slice(&first[key_start..key_end]);
+    for (dst, k) in first[..1024].iter_mut().zip(key) {
+        *dst ^= k;
+    }
+    first.starts_with(&[0x00, 0x00, 0x01, 0xBA])
+}
+
 /// 头 4 字节是否是「取反后的 pack start code」（`FF FF FE 45`）。
 fn is_inverted_pack(head: &[u8]) -> bool {
-    head.len() >= 4 && head[0] ^ 0xFF == 0 && head[1] ^ 0xFF == 0 && head[2] ^ 0xFF == 1 && head[3] ^ 0xFF == 0xBA
+    head.len() >= 4
+        && head[0] ^ 0xFF == 0
+        && head[1] ^ 0xFF == 0
+        && head[2] ^ 0xFF == 1
+        && head[3] ^ 0xFF == 0xBA
 }
 
 /// 把一帧 `DecodedFrame` 转成 [`MovieFrame`]（BT.601 limited range YUV → RGBA8）。
@@ -563,8 +607,36 @@ mod tests {
     fn inverted_pack_sector_is_recognised() {
         assert!(is_inverted_pack(&[0xFF, 0xFF, 0xFE, 0x45]));
         assert!(!is_inverted_pack(&[0x00, 0x00, 0x01, 0xBA]), "明文不是取反");
-        assert!(!is_inverted_pack(&[0x52, 0x94, 0x89, 0x03]), "C 类特殊头不是取反 pack");
+        assert!(
+            !is_inverted_pack(&[0x52, 0x94, 0x89, 0x03]),
+            "C 类特殊头不是取反 pack"
+        );
         assert!(!is_inverted_pack(&[0xFF, 0xFF, 0xFE]));
+    }
+
+    /// 原版 `CamouflageFile` 的 XOR 逆变换只动前 1024 字节；key 在 `+0x400`，
+    /// 解开后 pack 头成立。`normalize_first_sector` 必须先走这条路径，
+    /// 不能把伪装首扇区（旧 B/C）直接丢掉。
+    #[test]
+    fn camouflaged_first_sector_is_restored_with_key_at_0x400() {
+        let mut first = vec![0u8; SECTOR];
+        // key 区写一条可辨识模式（非全 0）。
+        for (i, b) in first[0x400..0x800].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        // 明文前 1024 字节：pack 头 + 任意内容；伪装 = 明文 ^ key。
+        let mut plain = vec![0u8; 1024];
+        plain[..4].copy_from_slice(&[0x00, 0x00, 0x01, 0xBA]);
+        for i in 0..1024 {
+            first[i] = plain[i] ^ first[0x400 + i];
+        }
+        assert!(!first.starts_with(&[0, 0, 1, 0xBA]), "夹具本身必须是伪装态");
+        let restored = normalize_first_sector(first.clone()).expect("伪装态应能还原");
+        assert_eq!(&restored[..1024], &plain[..], "前 1024 字节必须回到明文");
+        assert_eq!(&restored[1024..], &first[1024..], "1024..2048 不动");
+        // 不可伪装成 pack 头的垃圾仍走兜底（不足扇区 → Err）。
+        let junk = vec![0xAAu8; 100];
+        assert!(normalize_first_sector(junk).is_err());
     }
 
     #[test]
@@ -588,20 +660,41 @@ mod tests {
         assert!(red[0] > 240 && red[1] < 30 && red[2] < 30, "red={red:?}");
         // 蓝：Y=41, Cb=240, Cr=110 → B≈255
         let blue = yuv_to_rgba(&[41], &[240], &[110], 1, 1, 1, 1, ChromaFormat::Yuv444);
-        assert!(blue[2] > 240 && blue[0] < 30 && blue[1] < 30, "blue={blue:?}");
+        assert!(
+            blue[2] > 240 && blue[0] < 30 && blue[1] < 30,
+            "blue={blue:?}"
+        );
     }
 
     /// 4:2:0 色度下采样：相邻 2×2 像素共用同一个 Cb/Cr。
     #[test]
     fn yuv420_chroma_is_subsampled_two_by_two() {
         // 2×2 亮度的 Y 全 16（黑），Cb/Cr 给红 → 4 个像素都应是红而不是黑
-        let rgba = yuv_to_rgba(&[81, 81, 81, 81], &[90], &[240], 2, 2, 1, 1, ChromaFormat::Yuv420);
+        let rgba = yuv_to_rgba(
+            &[81, 81, 81, 81],
+            &[90],
+            &[240],
+            2,
+            2,
+            1,
+            1,
+            ChromaFormat::Yuv420,
+        );
         assert_eq!(rgba.len(), 16);
         for px in rgba.chunks_exact(4) {
             assert!(px[0] > 240 && px[1] < 30 && px[2] < 30, "px={px:?}");
         }
         // 4:2:2：2×2 里两行共用一行色度
-        let rgba = yuv_to_rgba(&[81, 81, 81, 81], &[90, 90], &[240, 240], 2, 2, 2, 1, ChromaFormat::Yuv422);
+        let rgba = yuv_to_rgba(
+            &[81, 81, 81, 81],
+            &[90, 90],
+            &[240, 240],
+            2,
+            2,
+            2,
+            1,
+            ChromaFormat::Yuv422,
+        );
         for px in rgba.chunks_exact(4) {
             assert!(px[0] > 240, "px={px:?}");
         }

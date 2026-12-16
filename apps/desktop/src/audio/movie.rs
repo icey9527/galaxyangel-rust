@@ -24,6 +24,14 @@
 //!                       → 停标志 + 清队列 + waveOutReset（丢弃在飞缓冲）+ join 线程
 //! ```
 //!
+//! # 影片音量（docs/121）
+//!
+//! 原版 `sub_4132C0` 把配置块 `+0x14`（BGM 音量 `GasSettings::volume_a`）送进
+//! `sub_40C610` 得到衰减值，取负后作为 `CDShow::Play` 的第三参 → `IBasicAudio::put_Volume`。
+//! 这里把原版两张表照抄成 [`movie_gain_from_bgm`]：表驱动，不临场套 `-volume_a`；
+//! 起播时只读一次 `runtime_gain(AudioChannel::Bgm)`，不乘 `unknown_18` 的静音标志
+//! （原版影片路径没读它）。
+//!
 //! # 没有声卡 / 非 Windows
 //!
 //! * Windows 上 `WaveOut::open` 失败：打印一行 `[影片音频] 打开音频输出失败… 静音继续`，
@@ -42,10 +50,39 @@ use std::thread::JoinHandle;
 use fmt_audio::AudioError;
 use fmt_movie::AudioInfo;
 
-use crate::audio::player::{ChunkSource, PcmSink, PlayOptions, BUFFER_BYTES, DEFAULT_FRAMES_PER_BUFFER};
+use crate::audio::player::{
+    ChunkSource, PcmSink, PlayOptions, BUFFER_BYTES, DEFAULT_FRAMES_PER_BUFFER,
+};
 
 /// 一次从队列里取多少采样帧（单声道样本数）。与输出缓冲容量一致（2048 帧 ≈ 46 ms）。
 const CHUNK_SAMPLES: usize = DEFAULT_FRAMES_PER_BUFFER;
+
+/// 原版 `sub_40C610`（`0x40C610`）的两张表，按下标一一对应。
+///
+/// * 左列 `0x4D3A64 + 8*i`：BGM 音量档位（也是 CONFIG 的 6 个按钮值）；
+/// * 右列 `0x4D3A48 + 4*i`：查到的衰减绝对值（`put_Volume(-右列)`，单位 0.01 dB）。
+///
+/// 默认 BGM 音量 700 落在最后一行 → `put_Volume(0)` = 满音量；不在表里的值
+/// 走原版 `xor eax,eax` 返回 0 → 同样 `put_Volume(0)`。
+pub(crate) const BGM_LEVEL_TO_MOVIE_ATTENUATION: [(i32, i32); 6] = [
+    (4700, 4700),
+    (3050, 2350),
+    (2151, 1451),
+    (1389, 689),
+    (879, 179),
+    (700, 0),
+];
+
+/// `Gas1` 的 BGM 音量（原版配置块 `+0x14`）→ 本仓播放器的正增益
+/// （等价于 `IBasicAudio::put_Volume` 的相反数）。
+pub(crate) fn movie_gain_from_bgm(volume_a: i32) -> i32 {
+    for &(level, attenuation) in &BGM_LEVEL_TO_MOVIE_ATTENUATION {
+        if volume_a == level {
+            return attenuation;
+        }
+    }
+    0
+}
 
 /// 递归「立刻停」句柄槽：播放线程打开设备后把 `WaveOut::reset_handle()` 放进来，
 /// `stop()` 从这里拿出去调 `reset_now()`（`waveOutReset`）。非 Windows 为 `()`。
@@ -125,7 +162,11 @@ impl ChunkSource for MoviePcmSource {
             if st.closed {
                 return Ok(None);
             }
-            st = self.shared.ready.wait(st).unwrap_or_else(|e| e.into_inner());
+            st = self
+                .shared
+                .ready
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -234,10 +275,15 @@ pub(crate) struct MovieAudioOutput {
     sample_rate: u32,
     /// 声道数（输入的 PCM 的交错声道数；输出侧总是单声道）。
     channels: usize,
+    /// 起播时按 `Gas1` BGM 音量查表得到的正增益（0 = 满音量；见 [`movie_gain_from_bgm`]）。
+    gain: i32,
     /// 播放线程句柄（`stop()` 时 join）。
     thread: Option<JoinHandle<()>>,
     /// 播放线程打开设备后放的 `waveOutReset` 句柄。
-    #[allow(dead_code, reason = "非 Windows 上该字段不存在；Windows 上由 stop() 取用")]
+    #[allow(
+        dead_code,
+        reason = "非 Windows 上该字段不存在；Windows 上由 stop() 取用"
+    )]
     reset: ResetSlot,
 }
 
@@ -246,7 +292,7 @@ impl MovieAudioOutput {
     ///
     /// `info` 来自 `MoviePlayer::audio_info()`（MP2 帧头解出来的采样率/声道数）。
     /// 设备打不开时线程打印一行并结束；调用方无需处理。
-    pub(crate) fn start(info: AudioInfo) -> Self {
+    pub(crate) fn start(info: AudioInfo, gain: i32) -> Self {
         let sample_rate = info.sample_rate.max(1);
         let channels = usize::from(info.channels.max(1));
         let shared = Arc::new(Shared::new());
@@ -262,7 +308,7 @@ impl MovieAudioOutput {
 
         let spawned = std::thread::Builder::new()
             .name("movie-audio".to_owned())
-            .spawn(move || playback_thread(shared2, sample_rate, alive2, reset2));
+            .spawn(move || playback_thread(shared2, sample_rate, gain, alive2, reset2));
 
         let thread = match spawned {
             Ok(h) => Some(h),
@@ -285,6 +331,7 @@ impl MovieAudioOutput {
             alive,
             sample_rate,
             channels,
+            gain,
             thread,
             reset,
         }
@@ -292,10 +339,13 @@ impl MovieAudioOutput {
 
     /// 推入一帧交错 i16 PCM（来自 `MoviePlayer::take_audio_pcm`，声道数见 `audio_info`）。
     ///
-    /// 立体声在这里降混成单声道；不做增益/淡变（影片音轨音量沿用设备默认 = 满幅，
-    /// 与 `PlayOptions::default()` 一致）。非阻塞：只入队并唤醒播放线程。
+    /// 立体声在这里降混成单声道；增益是起播时传入的 `gain`（原版 `IBasicAudio::put_Volume`
+    /// 的衰减值取反，见 [`movie_gain_from_bgm`]），不做淡变。非阻塞：只入队并唤醒播放线程。
     pub(crate) fn push_interleaved(&mut self, pcm: &[i16]) {
-        if pcm.is_empty() || self.stopped.load(Ordering::Relaxed) || !self.alive.load(Ordering::Relaxed) {
+        if pcm.is_empty()
+            || self.stopped.load(Ordering::Relaxed)
+            || !self.alive.load(Ordering::Relaxed)
+        {
             return;
         }
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -355,6 +405,12 @@ impl MovieAudioOutput {
     pub(crate) fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
+
+    /// 起播时使用的正增益（0 = 满音量）。测试/诊断用。
+    #[allow(dead_code, reason = "测试/诊断读取")]
+    pub(crate) fn gain(&self) -> i32 {
+        self.gain
+    }
 }
 
 impl Drop for MovieAudioOutput {
@@ -375,8 +431,17 @@ fn mark_closed(shared: &Shared) {
 /// Windows 非测试：`WaveOut::open(sample_rate)`（单声道 16-bit）→ `run_for_channel`。
 /// 打不开 → 打印一行 → 静音（线程结束）。
 /// 单测 / 非 Windows：不碰设备，用 [`NullSink`] 跑同一条 `run_for_channel` 循环。
-fn playback_thread(shared: Arc<Shared>, sample_rate: u32, alive: Arc<AtomicBool>, reset: ResetSlot) {
-    let opts = PlayOptions::default();
+fn playback_thread(
+    shared: Arc<Shared>,
+    sample_rate: u32,
+    gain: i32,
+    alive: Arc<AtomicBool>,
+    reset: ResetSlot,
+) {
+    let opts = PlayOptions {
+        gain,
+        ..PlayOptions::default()
+    };
     #[cfg(target_os = "windows")]
     {
         if !cfg!(test) {
@@ -477,7 +542,11 @@ mod tests {
         assert!(!src.should_stop());
         // 队列空了且没关闭 → 再取会等（这里只验证关闭/停止的行为）。
         shared.state.lock().unwrap().closed = true;
-        assert_eq!(src.next_chunk().unwrap(), None, "closed + 空队列 → None（播完）");
+        assert_eq!(
+            src.next_chunk().unwrap(),
+            None,
+            "closed + 空队列 → None（播完）"
+        );
         shared.state.lock().unwrap().stop = true;
         assert!(src.should_stop(), "stop → should_stop 为真");
         shared.state.lock().unwrap().closed = false;
@@ -542,16 +611,23 @@ mod tests {
     /// 起播 → 推入 → 停止：`MovieAudioOutput` 的状态机（cfg(test) 下不打开真设备）。
     #[test]
     fn movie_audio_output_start_push_stop_is_idempotent() {
-        let mut out = MovieAudioOutput::start(AudioInfo {
-            sample_rate: 44100,
-            channels: 2,
-        });
+        let mut out = MovieAudioOutput::start(
+            AudioInfo {
+                sample_rate: 44100,
+                channels: 2,
+            },
+            0,
+        );
         assert_eq!(out.sample_rate(), 44100);
         assert!(!out.is_stopped());
         // 立体声交错：256 帧 × 2 声道。
         let pcm: Vec<i16> = (0..256).flat_map(|i| [i as i16, -(i as i16)]).collect();
         out.push_interleaved(&pcm);
-        assert_eq!(out.pushed_frames(), 256, "推入帧数 = 每声道采样数（不含 2 声道倍数）");
+        assert_eq!(
+            out.pushed_frames(),
+            256,
+            "推入帧数 = 每声道采样数（不含 2 声道倍数）"
+        );
         assert_eq!(out.stop_flag().load(Ordering::SeqCst), false);
 
         // 停止：幂等；停止后再推的数据被忽略，帧数不变。
@@ -566,10 +642,13 @@ mod tests {
     /// 空 PCM / 停止之后的 push 是 no-op；`Drop` 等价于 `stop()`（标志在 drop 时被置位）。
     #[test]
     fn drop_sets_the_stop_flag_without_explicit_stop() {
-        let mut out = MovieAudioOutput::start(AudioInfo {
-            sample_rate: 44100,
-            channels: 1,
-        });
+        let mut out = MovieAudioOutput::start(
+            AudioInfo {
+                sample_rate: 44100,
+                channels: 1,
+            },
+            0,
+        );
         let flag = out.stop_flag();
         out.push_interleaved(&[1, 2, 3, 4]);
         assert_eq!(out.pushed_frames(), 4);
@@ -578,5 +657,63 @@ mod tests {
         assert_eq!(out.pushed_frames(), 4, "空 PCM 不计数");
         drop(out);
         assert!(flag.load(Ordering::SeqCst), "Drop 必须把停止标志置位");
+    }
+
+    /// 原版 `sub_40C610`：BGM 音量档位 → 影片衰减绝对值。表值必须逐项照抄，
+    /// 不在表里的输入返回 0（满音量）。`put_Volume(-gain)` 与仓里 `gain_to_amplitude(gain)` 等价。
+    #[test]
+    fn movie_gain_table_matches_original_bgm_volume_levels() {
+        assert_eq!(
+            BGM_LEVEL_TO_MOVIE_ATTENUATION,
+            [
+                (4700, 4700),
+                (3050, 2350),
+                (2151, 1451),
+                (1389, 689),
+                (879, 179),
+                (700, 0)
+            ],
+            "`0x4D3A64` 档位 → `0x4D3A48` 衰减表"
+        );
+        for (level, attenuation) in BGM_LEVEL_TO_MOVIE_ATTENUATION {
+            assert_eq!(movie_gain_from_bgm(level), attenuation, "输入 {level}");
+        }
+        // 出厂 BGM 音量 700 → put_Volume(0) = 满音量。
+        assert_eq!(movie_gain_from_bgm(700), 0);
+        assert_eq!(
+            crate::audio::gain::gain_to_amplitude(movie_gain_from_bgm(700)),
+            1.0
+        );
+        // 不满档时按表衰减：879 → -1.79 dB；4700 → -47.0 dB（不是按 -volume_a 线性映射）。
+        assert!(
+            (crate::audio::gain::gain_to_amplitude(movie_gain_from_bgm(879))
+                - 10f32.powf(-1.79 / 20.0))
+            .abs()
+                < 1e-6
+        );
+        assert!(
+            (crate::audio::gain::gain_to_amplitude(movie_gain_from_bgm(4700))
+                - 10f32.powf(-47.0 / 20.0))
+            .abs()
+                < 1e-6
+        );
+        // 原版 `sub_40C610` 未命中：`xor eax,eax` → 0（不是静音、也不是原值）。
+        for v in [-1, 0, 123, 701, 9999] {
+            assert_eq!(movie_gain_from_bgm(v), 0, "未知档位 {v} → 0");
+        }
+    }
+
+    /// 起播时传入的 gain 必须保存在输出对象上；后端线程用它构造 `PlayOptions.gain`。
+    #[test]
+    fn movie_output_keeps_the_gain_derived_from_gas_bgm_volume() {
+        let out = MovieAudioOutput::start(
+            AudioInfo {
+                sample_rate: 44100,
+                channels: 2,
+            },
+            movie_gain_from_bgm(1389),
+        );
+        assert_eq!(out.gain(), 689, "volume_a=1389 → put_Volume(-689)");
+        assert_eq!(out.sample_rate(), 44100);
     }
 }
