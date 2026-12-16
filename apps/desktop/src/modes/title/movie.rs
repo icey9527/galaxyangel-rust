@@ -31,11 +31,14 @@
 //! 全 crate 只有这一份 `movie.tbl` 查表。解码 / 时序在 `fmt_movie::MoviePlayer`。
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
-use fmt_movie::{MovieError, MoviePlayer};
+use fmt_movie::{AudioInfo, AudioState, MovieError, MoviePlayer};
 use rt_gfx::{Renderer, SpriteDraw, TextureId};
 
 use crate::assets_source::Assets;
+use crate::audio::movie::MovieAudioOutput;
 
 /// 游戏坐标画布（640×480 体系）。
 pub(crate) const SCREEN_W: f32 = 640.0;
@@ -116,10 +119,16 @@ pub(crate) fn read_title_movie_ids(assets: &Assets) -> Result<TitleMovieIds, Str
 pub(crate) struct MovieLayer {
     player: MoviePlayer,
     texture: Option<TextureId>,
+    /// 影片音轨输出（docs/119）：第一次 `tick` 拿到 MP2 帧头给的采样率后才起线程。
+    /// `None` = 音轨还没开始 / 没有音轨 / 已停止（静音）。
+    audio: Option<MovieAudioOutput>,
 }
 
 impl MovieLayer {
     /// 打开一条影片文件。文件打不开保留路径上下文（与原 `MovieScene::open` 同一句报错）。
+    ///
+    /// 这里**不**打开音频设备：采样率/声道数要等 `MoviePlayer::tick` 解出第一帧 MP2 才知道；
+    /// 也避免「影片打不开却先占了声卡」。
     pub(crate) fn open(path: &std::path::Path) -> Result<Self, String> {
         let player = MoviePlayer::open(path).map_err(|e| match e {
             MovieError::Io(io) => format!("打不开 {}（{io}）", path.display()),
@@ -128,6 +137,7 @@ impl MovieLayer {
         Ok(Self {
             player,
             texture: None,
+            audio: None,
         })
     }
 
@@ -136,14 +146,73 @@ impl MovieLayer {
         &self.player
     }
 
-    /// 推进时间轴（见 `MoviePlayer::tick`）。
+    /// 推进时间轴（见 `MoviePlayer::tick`），并把按音频时钟新解出的 PCM 推给输出。
+    ///
+    /// 起播：`player.audio_info()` 第一次有值时 `MovieAudioOutput::start`（起 `movie-audio`
+    /// 线程，设备打不开则打印一行静音继续）。
+    /// 停止：`player.is_finished()`（自然播完 / 解码失败）→ `stop_audio()`；Esc 跳过走
+    /// [`Self::request_skip`]；释放走 `Drop`。三条路径都调 `MovieAudioOutput::stop`。
     pub(crate) fn tick(&mut self, delta_ms: u32) {
         self.player.tick(delta_ms);
+        self.pump_audio();
     }
 
-    /// Esc 跳过（`sub_413400`）。
+    /// 把播放器本轮新解出的交错 i16 PCM 推入音轨输出队列（不阻塞、不碰设备）。
+    fn pump_audio(&mut self) {
+        if self.player.is_finished() || self.player.audio_state() == AudioState::Failed {
+            self.stop_audio();
+            return;
+        }
+        let Some(info) = self.player.audio_info() else {
+            return; // 没有音轨 / 音轨首帧还没解出来
+        };
+        if self.audio.is_none() {
+            self.audio = Some(MovieAudioOutput::start(info));
+        }
+        let pcm = self.player.take_audio_pcm();
+        if let Some(out) = self.audio.as_mut() {
+            if !pcm.is_empty() {
+                out.push_interleaved(&pcm);
+            }
+        }
+    }
+
+    /// 立刻停掉音轨输出（幂等）并丢掉播放器里还没取走的 PCM。
+    fn stop_audio(&mut self) {
+        if let Some(mut out) = self.audio.take() {
+            out.stop(); // AtomicBool stop + 清队列 + waveOutReset + join 线程
+        }
+        let _ = self.player.take_audio_pcm();
+    }
+
+    /// 音轨参数（MP2 帧头；`tick` 之后才有值）。诊断/测试用。
+    #[allow(dead_code, reason = "诊断/测试读取")]
+    pub(crate) fn audio_info(&self) -> Option<AudioInfo> {
+        self.player.audio_info()
+    }
+
+    /// 音轨状态（Ready/Playing/Finished/Skipped/Failed/Silent）。诊断/测试用。
+    #[allow(dead_code, reason = "诊断/测试读取")]
+    pub(crate) fn audio_state(&self) -> AudioState {
+        self.player.audio_state()
+    }
+
+    /// 音轨输出线程是否还活着（已起播且未停止）。测试用。
+    #[allow(dead_code, reason = "测试读取")]
+    pub(crate) fn audio_output_active(&self) -> bool {
+        self.audio.as_ref().is_some_and(|a| !a.is_stopped())
+    }
+
+    /// 音轨输出「已停止」标志的共享句柄（测试用：验证 Drop 后标志被置位）。
+    #[allow(dead_code, reason = "测试读取")]
+    pub(crate) fn audio_stop_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.audio.as_ref().map(|a| a.stop_flag())
+    }
+
+    /// Esc 跳过（`sub_413400`）。立即结束并**立刻停**音轨输出。
     pub(crate) fn request_skip(&mut self) {
         self.player.request_skip();
+        self.stop_audio();
     }
 
     /// 是否已结束（播完 / 解码失败 / 跳过）。
@@ -212,6 +281,14 @@ impl MovieLayer {
     /// 当前已上传的贴图（只读；诊断/释放用）。
     pub(crate) fn texture_id(&self) -> Option<TextureId> {
         self.texture
+    }
+}
+
+impl Drop for MovieLayer {
+    /// 释放（播完被 `retire_movie_if_finished` 丢掉 / 宿主关窗 / 出错回退）：
+    /// 音轨输出立刻停（同一入口 `MovieAudioOutput::stop`），不依赖调用方记得先 `request_skip`。
+    fn drop(&mut self) {
+        self.stop_audio();
     }
 }
 
@@ -314,5 +391,119 @@ impl TitleMovie {
     /// 当前已上传的贴图（只读）。
     pub(crate) fn texture_id(&self) -> Option<TextureId> {
         self.layer.texture_id()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// 真实数据路径（与 `fmt-movie/tests/real_movie.rs` 同约定：`GA_DAT_DIR` / 默认 `D:\ga\Dat`；
+    /// 缺数据时跳过）。不写死具体文件名字面量：用 `gadat{num}.pak` 拼出来。
+    fn pak(num: u32) -> Option<PathBuf> {
+        let dir = std::env::var_os("GA_DAT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"D:\ga\Dat"));
+        let p = dir.join(format!("gadat{num}.pak"));
+        p.is_file().then_some(p)
+    }
+
+    /// ① 现成影片文件（4.85 s）经 `MovieLayer`：open 不开设备；第一次 tick 拿到 MP2 帧头
+    /// 的采样率后才起音轨输出；Esc 跳过 → 输出立刻停（AtomicBool 标志 + 线程回收）。
+    #[test]
+    fn movie_layer_audio_starts_on_first_tick_and_stops_immediately_on_skip() {
+        let Some(path) = pak(100) else {
+            return;
+        };
+        let mut layer = MovieLayer::open(&path).expect("gadat100 必须能打开");
+        assert_eq!(layer.audio_state(), AudioState::Ready, "open 后音轨就绪但未起播");
+        assert!(!layer.audio_output_active(), "open 不打开音频输出（等采样率/声道数）");
+
+        layer.tick(1);
+        assert_eq!(
+            layer.audio_info(),
+            Some(AudioInfo {
+                sample_rate: 44100,
+                channels: 2
+            }),
+            "采样率/声道数来自 MP2 帧头（与 ffprobe 一致）"
+        );
+        assert_eq!(layer.audio_state(), AudioState::Playing, "第一次 tick 后开始按墙钟出 PCM");
+        assert!(layer.audio_output_active(), "第一次 tick 后音频输出线程已起播");
+        let flag = layer.audio_stop_flag().expect("已有音频输出");
+        assert!(!flag.load(Ordering::SeqCst), "起播后停止标志为假");
+
+        layer.tick(500);
+        assert!(!layer.is_finished());
+        assert!(layer.audio_output_active(), "播放中输出线程仍活着");
+        assert!(!flag.load(Ordering::SeqCst));
+
+        // Esc 跳过（原版 sub_413400）：与播放器的 request_skip 同一入口 → 音轨立刻停。
+        layer.request_skip();
+        assert!(layer.is_finished());
+        assert_eq!(layer.audio_state(), AudioState::Skipped);
+        assert!(!layer.audio_output_active(), "跳过后输出线程已停（已 join）");
+        assert!(flag.load(Ordering::SeqCst), "停止标志已置位（AtomicBool stop）");
+        // 跳过后再 tick 不得重新起播。
+        layer.tick(100);
+        assert!(!layer.audio_output_active());
+        assert_eq!(layer.audio_state(), AudioState::Skipped);
+    }
+
+    /// ② 自然播完（4.85 s 影片走完 146 帧）：`is_finished()` 那一拍就停音轨输出。
+    #[test]
+    fn movie_layer_audio_stops_when_movie_finishes_naturally() {
+        let Some(path) = pak(100) else {
+            return;
+        };
+        let mut layer = MovieLayer::open(&path).expect("gadat100");
+        layer.tick(4800);
+        assert!(!layer.is_finished(), "4.8 s 未到 146/29.97=4.87 s，还没播完");
+        assert!(layer.audio_output_active(), "播放中输出线程活着");
+        let flag = layer.audio_stop_flag().expect("已有音频输出");
+        assert!(!flag.load(Ordering::SeqCst));
+        layer.tick(101); // 累计 4901 ms → finished
+        assert!(layer.is_finished());
+        assert_eq!(layer.audio_state(), AudioState::Finished, "自然结束 → Finished");
+        assert!(!layer.audio_output_active(), "结束后输出线程已停（已 join）");
+        assert!(flag.load(Ordering::SeqCst), "结束后停止标志已置位");
+        layer.tick(100);
+        assert!(!layer.audio_output_active(), "结束后再 tick 不得起播");
+    }
+
+    /// ③ 释放（`Drop`）：`retire_movie_if_finished` / 宿主关窗丢掉 `MovieLayer` 时必须停音轨，
+    /// 不依赖调用方先显式 `request_skip`（共享的停止标志在 drop 后立刻变真）。
+    #[test]
+    fn movie_layer_drop_stops_audio_output() {
+        let Some(path) = pak(100) else {
+            return;
+        };
+        let mut layer = MovieLayer::open(&path).expect("gadat100");
+        layer.tick(200);
+        assert!(layer.audio_output_active());
+        let flag = layer.audio_stop_flag().expect("已有音频输出");
+        assert!(!flag.load(Ordering::SeqCst));
+        drop(layer);
+        assert!(flag.load(Ordering::SeqCst), "Drop 必须把音轨停止标志置位（并 join 线程）");
+    }
+
+    /// ④ 没有音轨的影片（只取前 12 字节 pack 头 + program end 组成的最小 PS）：必须静音降级：
+    /// 不起音频线程、不 panic、不把影片卡住。open 直接报「没有解码出任何帧」→ 也可当静音。
+    #[test]
+    fn movie_layer_without_audio_degrades_to_silence() {
+        let mut ps = vec![0u8; 12];
+        ps[..4].copy_from_slice(&[0, 0, 1, 0xBA]);
+        ps[4] = 0x21;
+        ps.extend_from_slice(&[0, 0, 1, 0xB9]);
+        let path = std::env::temp_dir().join("ga_movie_layer_no_audio_4c1e.pak");
+        std::fs::write(&path, &ps).unwrap();
+        let mut layer = MovieLayer::open(&path).expect("首扇区是合法 MPEG-1 pack 头，应能打开");
+        assert_eq!(layer.audio_state(), AudioState::Ready, "音轨文件句柄打开成功（还没 tick）");
+        layer.tick(1);
+        assert!(!layer.audio_output_active(), "没有可解码音轨帧 → 不启动音频输出");
+        assert!(layer.is_finished(), "没有任何视频帧 → 影片降级结束，不卡住宿主");
+        assert!(layer.audio_info().is_none(), "没有 MP2 帧头 → 不知道采样率，保持静音");
+        let _ = std::fs::remove_file(&path);
     }
 }

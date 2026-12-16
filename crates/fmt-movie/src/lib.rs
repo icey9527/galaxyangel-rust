@@ -9,7 +9,9 @@
 //!   （MIT）完成，**编译进二进制**；不调用 `ffmpeg.exe`、不链接系统 ffmpeg、
 //!   不 spawn 任何子进程。
 //! * 解复用（MPEG-PS → 视频 ES）是本 crate 自己的极小子集 `ps`。
-//! * 音频（MP2）**未实现**：音频 PES 包被计数后丢弃（见 docs/110「缺口」）。
+//! * 音轨（MP2，音频 PES `0xC0..0xDF`）由 [`MovieAudioDecoder`] 单独解：同样编译进
+//!   二进制的纯 Rust `oxideav-mp2 = 0.0.12`（MIT，跨平台）→ 交错 i16 PCM；
+//!   `MoviePlayer` 按墙钟（`elapsed_ms × sample_rate`）把 PCM 交给播放输出（docs/119）。
 //!
 //! # 接口
 //!
@@ -39,10 +41,12 @@ use std::io::Read;
 use oxideav_mpeg12video::sequence_extension::ChromaFormat;
 use oxideav_mpeg12video::{DecodedFrame, SequenceDecoder};
 
+mod audio;
 mod player;
 mod ps;
 
-pub use player::MoviePlayer;
+pub use audio::{AudioInfo, AudioStats, MovieAudioDecoder, MovieAudioFrame};
+pub use player::{AudioState, MoviePlayer, AUDIO_LEAD_SAMPLES};
 
 /// 从 reader 一次读取的块大小。
 const READ_CHUNK: usize = 32 * 1024;
@@ -126,9 +130,10 @@ impl From<std::io::Error> for MovieError {
 /// 解复用统计（诊断/测试用）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MovieStats {
-    /// 喂给视频解码器的视频 PES 包数。
+    /// 视频 PES 包数（喂给视频解码器的）。
     pub video_packets: u64,
-    /// 被跳过的音频 PES 包数（0xC0..0xDF；当前不做音频解码）。
+    /// 音频 PES 包数（`0xC0..0xDF`）。视频解码器只计数、丢弃载荷；
+    /// 真正取音频 PCM 用 [`MovieAudioDecoder`]（或 `MoviePlayer` 的音频时钟）。
     pub audio_packets: u64,
     /// 因对齐/未知起始码被丢弃的字节数。
     pub discarded_bytes: u64,
@@ -174,24 +179,7 @@ impl<R: Read> MovieDecoder<R> {
     pub fn new(mut reader: R) -> Result<Self, MovieError> {
         let mut first = Vec::with_capacity(SECTOR);
         reader.by_ref().take(SECTOR as u64).read_to_end(&mut first)?;
-        let buf = if first.starts_with(&[0x00, 0x00, 0x01, 0xBA]) {
-            first
-        } else if first.len() >= 4 && is_inverted_pack(&first[..4]) {
-            // B 类：首扇区整体取反（实测 ff ff fe 45 de ... ^ 0xFF = 00 00 01 ba 21 ...）
-            for b in &mut first {
-                *b = !*b;
-            }
-            first
-        } else {
-            // C 类：首扇区是特殊头（不是 MPEG），丢弃并保留第 1 扇区起的明文流。
-            // 文件不足一个扇区又无法识别 ⇒ 明确报错，而不是静默空播。
-            if first.len() < SECTOR {
-                return Err(MovieError::Decode(
-                    "不是可识别的 MPEG-PS（首扇区不足 2048 字节且无 pack 起始码）".into(),
-                ));
-            }
-            Vec::new()
-        };
+        let buf = normalize_first_sector(first)?;
         Ok(Self {
             reader,
             buf,
@@ -451,6 +439,34 @@ impl<R: Read> MovieDecoder<R> {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// 首扇区归一化（视频/音频解码器共用；docs/110 §A）：
+///
+/// | 形态 | 判据 | 处理 |
+/// |---|---|---|
+/// | A 明文 | 头 4 字节 = `00 00 01 BA` | 原样 |
+/// | B 首扇区取反 | 头 4 字节取反 = `00 00 01 BA` | 首 2048 字节逐字节 `^ 0xFF` |
+/// | C 特殊头 | 以上都不是，且 2048 处起是明文 pack | 丢弃首扇区（返回空缓冲），从第 1 扇区起读 |
+///
+/// 不足一个扇区又无法识别 ⇒ `Decode` 错（不静默空播）。
+pub(crate) fn normalize_first_sector(mut first: Vec<u8>) -> Result<Vec<u8>, MovieError> {
+    if first.starts_with(&[0x00, 0x00, 0x01, 0xBA]) {
+        Ok(first)
+    } else if first.len() >= 4 && is_inverted_pack(&first[..4]) {
+        // B 类：首扇区整体取反（实测 ff ff fe 45 de ... ^ 0xFF = 00 00 01 ba 21 ...）
+        for b in &mut first {
+            *b = !*b;
+        }
+        Ok(first)
+    } else if first.len() < SECTOR {
+        Err(MovieError::Decode(
+            "不是可识别的 MPEG-PS（首扇区不足 2048 字节且无 pack 起始码）".into(),
+        ))
+    } else {
+        // C 类：首扇区是特殊头（不是 MPEG），丢弃并保留第 1 扇区起的明文流。
+        Ok(Vec::new())
     }
 }
 

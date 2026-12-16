@@ -8,7 +8,7 @@
 //! | 播放器 | `CDShow`（DirectShow MPEG-I Splitter → MPEG Video/Audio Decoder → Video Renderer） | `fmt-movie`（纯 Rust `oxideav-mpeg12video` 编进二进制） |
 //! | 跳过键 | **只有 ESC（VK 27）**（`sub_413400` @ `0x413400`：`a2==27` → `CDShow::Abort`，状态置 5） | 本层把 `InputEvent::Cancel`（Esc 短按）转成 `request_skip()`，其余输入吞掉 |
 //! | Ctrl | 原版 `\Movie` **不受 Ctrl 加速**（只认 ESC） | 不计 Ctrl；按住 Ctrl 也不会跳过 |
-//! | 音频 | DirectShow MPEG Audio Decoder → Default DirectSound Device | **未实现**：音频 PES 计数后丢弃（报告里写明） |
+//! | 音频 | DirectShow MPEG Audio Decoder → Default DirectSound Device | MP2 解码已实现：`fmt-movie` 的 `MovieAudioDecoder`（纯 Rust `oxideav-mp2`）+ `MoviePlayer` 音频时钟；由 `MovieLayer` 接到 `audio::movie::MovieAudioOutput`（降混单声道 → waveOut；无设备/非 Windows 静音降级）。见 docs/119 |
 //! | 播完 | 播放器状态置 5 → ADV 的 deferred 继续 | `is_finished()` → `tick()` 里 `retire_movie()` + `advance()` |
 //!
 //! # 解码 / 时序是公共的（`fmt_movie::MoviePlayer`）

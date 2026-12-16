@@ -12,6 +12,10 @@ description = "游戏 gadat1xx.pak（MPEG-1 Program Stream）→ RGBA 帧的纯 
 # 可编译进二进制：不调外部 ffmpeg.exe、不链接系统 ffmpeg 库、不 spawn 子进程。
 # 之所以选它见 docs/110-影片播放与MPEG解码.md。
 oxideav-mpeg12video = "0.0.15"
+# 纯 Rust MPEG-1 / MPEG-2 LSF Audio Layer II（MP2）解码器（MIT），同族实现。
+# 影片音轨（音视频 PES 里的 0xC0..0xDF）用它解成 PCM，编译进二进制，跨平台；
+# 选型理由 / 许可见 docs/119-影片音频MP2解码与播放接线.md。
+oxideav-mp2 = "0.0.12"
 # 纯数据 RGBA8 画布（零依赖）。播放器把解码帧存成 fmt_image::Surface 给 UI 层上传；
 # Surface 的定义在 fmt-image，fmt-movie 不依赖任何 GPU/窗口库。
 fmt-image = { path = "../fmt-image" }

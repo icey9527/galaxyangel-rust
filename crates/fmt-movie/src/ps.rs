@@ -5,7 +5,8 @@
 //! * system header / PSM / padding / private2：`00 00 01 xx` + 2 字节大端长度 + 载荷
 //! * PES（audio `C0..DF` / video `E0..EF` / private1 `BD`）：`00 00 01 id` + 2 字节长度 + PES 头 + 载荷
 //!
-//! 只做「把视频 PES 载荷喂给 MPEG-1 视频解码器」这一件事；音频直接跳过（见 docs/110）。
+//! 只做两件事：把视频 PES 载荷喂给 MPEG-1 视频解码器、把音频 PES 载荷
+//! （MP2 基本流）拼出来交给 `oxideav-mp2`（见 docs/119）。
 
 /// `buf[0..4] == 00 00 01 code` 时，该元素占多少字节。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +152,53 @@ pub(crate) fn video_pes_payload_offset(pkt: &[u8], mpeg2_system: bool) -> Option
     Some(i.min(pkt.len()))
 }
 
+/// MP2 帧头第 2 字节是否可能是合法候选（sync 续 3 位 `111` + layer `10`）。
+///
+/// 只用来区分「PES stuffing 的 0xFF」与「MP2 同步字的 0xFF」；真正校验交给
+/// `oxideav-mp2` 的 `FrameHeader::parse_tolerant`。
+fn is_mp2_sync_second_byte(b: u8) -> bool {
+    b & 0xE6 == 0xE4
+}
+
+/// 音频 PES 包（`00 00 01 C0..DF`）里 MP2 基本流载荷的起始偏移（相对包首）。
+///
+/// MPEG-1 audio PES 的头与视频同一个形状（ISO/IEC 11172-1 §2.4.3.7）：
+/// 6 字节包首之后是 `0xFF` stuffing、可选的 2 字节 STD buffer info
+/// （高两位 `01`）、可选的 5/10 字节 PTS/DTS（高半字节 `0010`/`0011`）；
+/// 之后直接是 MP2 帧（`FF FD ...`），没有视频那种无时间戳时的 `0x0F` 头字节。
+///
+/// 实测（docs/119）：
+/// * `gadat100` 第 1 个音频包 `00 00 01 c0 07 ee | 40 20 | 21 00 03 09 59 | ff fd a0 00` → 13；
+/// * `gadat101` 第 1 个音频包 `00 00 01 c0 07 fa | 21 00 03 7c dd | ff fd e2 00` → 11。
+pub(crate) fn audio_pes_payload_offset(pkt: &[u8], mpeg2_system: bool) -> Option<usize> {
+    if pkt.len() < 7 || pkt[0..3] != [0, 0, 1] || !(0xC0..=0xDF).contains(&pkt[3]) {
+        return None;
+    }
+    if mpeg2_system && pkt.len() >= 9 && pkt[6] & 0xC0 == 0x80 {
+        // MPEG-2 PES 形态（与视频同一个规则）：9 字节 + PES_header_data_length。
+        let hdl = usize::from(pkt[8]);
+        return Some((9 + hdl).min(pkt.len()));
+    }
+    let mut i = 6usize;
+    // 跳过 `0xFF` stuffing —— 但**不能**把 MP2 同步字的首字节 `0xFF` 当 stuffing：
+    // 没时间戳的音频 PES 在 6 字节包首之后直接就是 `FF FD/FE/FC/F4/F5`。
+    // （视频载荷以 `00 00 01 B3` 开头没有这个歧义；音频有。）
+    while i + 1 < pkt.len() && pkt[i] == 0xFF && !is_mp2_sync_second_byte(pkt[i + 1]) {
+        i += 1;
+    }
+    if i < pkt.len() && pkt[i] & 0xC0 == 0x40 {
+        i += 2; // STD_buffer_scale + STD_buffer_size
+    }
+    if i < pkt.len() {
+        match pkt[i] & 0xF0 {
+            0x20 => i += 5, // PTS
+            0x30 => i += 10, // PTS + DTS
+            _ => {}
+        }
+    }
+    Some(i.min(pkt.len()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +268,55 @@ mod tests {
         assert_eq!(element_size(&p0, 0xe0, false), ElementSize::Unbounded);
         let sys = [0x00, 0x00, 0x01, 0xbb, 0x00, 0x0c, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9];
         assert_eq!(element_size(&sys, 0xbb, false), ElementSize::Known(18));
+    }
+
+    // gadat100 第 1 个音频 PES（磁盘偏移 4108）：6 + 2 字节 STD buffer info + 5 字节 PTS
+    // → 载荷从 13 开始，正好是 `FF FD A0 00`（MPEG-1 Layer II、无 CRC、192 kbit/s、44.1 kHz、立体声）。
+    #[test]
+    fn mpeg1_audio_pes_with_buffer_info_and_pts_starts_at_the_mp2_syncword() {
+        let pkt = [
+            0x00, 0x00, 0x01, 0xc0, 0x07, 0xee, 0x40, 0x20, 0x21, 0x00, 0x03, 0x09, 0x59, 0xff,
+            0xfd, 0xa0, 0x00, 0x33, 0x33, 0x33, 0x55, 0x66,
+        ];
+        assert_eq!(audio_pes_payload_offset(&pkt, false), Some(13));
+        assert_eq!(&pkt[13..17], &[0xFF, 0xFD, 0xA0, 0x00]);
+    }
+
+    // gadat101 第 1 个音频 PES（偏移 2048）：6 字节包首 + 5 字节 PTS，没有 buffer info → 11。
+    #[test]
+    fn mpeg1_audio_pes_with_pts_only_starts_at_the_mp2_syncword() {
+        let pkt = [
+            0x00, 0x00, 0x01, 0xc0, 0x07, 0xfa, 0x21, 0x00, 0x03, 0x7c, 0xdd, 0xff, 0xfd, 0xe2,
+            0x00, 0x55, 0x55, 0x66, 0x88, 0x99, 0x88, 0x88,
+        ];
+        assert_eq!(audio_pes_payload_offset(&pkt, false), Some(11));
+        assert_eq!(&pkt[11..15], &[0xFF, 0xFD, 0xE2, 0x00]);
+    }
+
+    // 没时间戳的音频 PES：`FF FD ...` 紧跟在 6 字节包首后。同步字的 0xFF 不能被当成 stuffing 吃掉。
+    #[test]
+    fn audio_pes_without_timestamp_keeps_the_leading_0xff_of_the_syncword() {
+        let pkt = [0x00, 0x00, 0x01, 0xc0, 0x00, 0x10, 0xff, 0xfd, 0xa0, 0x00, 0x33];
+        assert_eq!(audio_pes_payload_offset(&pkt, false), Some(6));
+        // 1 个 0xFF stuffing 之后才是同步字。
+        let stuffed = [0x00, 0x00, 0x01, 0xc0, 0x00, 0x11, 0xff, 0xff, 0xfd, 0xa0, 0x00];
+        assert_eq!(audio_pes_payload_offset(&stuffed, false), Some(7));
+        // stuffing + STD buffer info（01…）之后是同步字。
+        let std = [0x00, 0x00, 0x01, 0xc0, 0x00, 0x12, 0xff, 0x40, 0x20, 0xff, 0xfd, 0xa0];
+        assert_eq!(audio_pes_payload_offset(&std, false), Some(9));
+    }
+
+    // MPEG-2 PES 形态（外层是 MPEG-2 pack 且首字节高两位 10）：9 字节 + header_data_length。
+    #[test]
+    fn mpeg2_audio_pes_skips_header_data_length() {
+        let pkt = [
+            0x00, 0x00, 0x01, 0xc0, 0x00, 0x10, 0x80, 0x80, 0x05, 1, 2, 3, 4, 5, 0xff, 0xfd,
+            0xa0, 0x00,
+        ];
+        assert_eq!(audio_pes_payload_offset(&pkt, true), Some(14));
+        // 不是音频 stream id 的包必须拒绝（不会误吃视频/私有流）。
+        let video = [0x00, 0x00, 0x01, 0xe0, 0x00, 0x10, 0x80, 0x80, 0x00];
+        assert_eq!(audio_pes_payload_offset(&video, true), None);
     }
 
     #[test]

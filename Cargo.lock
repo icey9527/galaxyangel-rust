@@ -466,6 +466,7 @@ name = "fmt-movie"
 version = "0.1.0"
 dependencies = [
  "fmt-image",
+ "oxideav-mp2",
  "oxideav-mpeg12video",
 ]
 
@@ -1269,6 +1270,15 @@ dependencies = [
  "bytemuck",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "oxideav-mp2"
+version = "0.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93b0deca470dfefb62bb1a450148c35acf4e4cafe213f196877cc170fde6bb59"
+dependencies = [
+ "oxideav-core",
 ]
 
 [[package]]

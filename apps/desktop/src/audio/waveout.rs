@@ -32,6 +32,7 @@
 //! 且容量由类型决定 —— 编译器帮我们钉死「缓冲不会变大」。
 
 use std::mem::size_of;
+use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Media::Audio::{
     waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
@@ -101,10 +102,40 @@ pub struct CallReport {
     pub close: u32,
 }
 
+/// 「立刻停」句柄：在任意线程调用 [`Self::reset_now`] → `waveOutReset`。
+///
+/// 给影片音轨用（docs/119）：Esc 跳过 / 播完 / `Drop` 时，设备里可能还排着最多
+/// 4×46 ms 的在飞缓冲；只置停止标志的话这些缓冲还会继续响到播完。`waveOutReset`
+/// 让设备立刻把这些缓冲标成 DONE（丢弃剩余声音），播放线程的 `drain()` 也随之返回。
+///
+/// 句柄与 `WaveOut` 共享一个 `Arc<Mutex<isize>>`：`WaveOut::close` 在持锁期间完成
+/// `Reset` + `Close` 并把句柄槽清 0，所以 `reset_now` 不会对已关闭的句柄调用。
+#[derive(Clone)]
+pub struct WaveOutResetHandle {
+    handle: Arc<Mutex<isize>>,
+}
+
+impl WaveOutResetHandle {
+    /// 调 `waveOutReset` 丢弃在飞缓冲。返回 `true` = 真的调用过（设备还开着）。
+    pub fn reset_now(&self) -> bool {
+        let guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        let h = *guard;
+        if h == 0 {
+            return false;
+        }
+        unsafe {
+            let _ = waveOutReset(h);
+        }
+        true
+    }
+}
+
 /// 一个 `waveOut` 播放端。
 pub struct WaveOut {
     /// 设备句柄。`0` = 已关闭（`HWAVEOUT` 是 `isize`，0 作无效值）。
     handle: isize,
+    /// 与 [`WaveOutResetHandle`] 共享的句柄槽（打开时 = handle，关闭时清 0）。
+    reset_slot: Arc<Mutex<isize>>,
     /// 固定的 PCM 缓冲池。**一次分配，永不增长、永不重分配**。
     pool: Box<[[u8; BUFFER_BYTES]; DEFAULT_BUFFER_COUNT]>,
     /// 每个缓冲的 `WAVEHDR`。与 `pool` 同下标配对。
@@ -170,6 +201,7 @@ impl WaveOut {
 
         Ok(Self {
             handle,
+            reset_slot: Arc::new(Mutex::new(handle)),
             pool: Box::new([[0u8; BUFFER_BYTES]; DEFAULT_BUFFER_COUNT]),
             headers: Box::new([zeroed_hdr(); DEFAULT_BUFFER_COUNT]),
             event,
@@ -180,6 +212,13 @@ impl WaveOut {
                 ..CallReport::default()
             },
         })
+    }
+
+    /// 取一个可以在任意线程调 `waveOutReset` 的「立刻停」句柄（docs/119）。
+    pub fn reset_handle(&self) -> WaveOutResetHandle {
+        WaveOutResetHandle {
+            handle: Arc::clone(&self.reset_slot),
+        }
     }
 
     /// 各调用的返回码。
@@ -410,7 +449,11 @@ impl WaveOut {
     ///
     /// 重复调用是安全的（`handle == 0` 时直接返回）。
     pub fn close(&mut self) {
+        // 持锁完成整个关闭：并发的 `reset_now` 要么在 close 之前调用（合法），
+        // 要么等 close 完成后看到槽里的 0（不再调用已关闭的句柄）。
+        let mut slot = self.reset_slot.lock().unwrap_or_else(|e| e.into_inner());
         if self.handle == 0 {
+            *slot = 0;
             return;
         }
         unsafe {
@@ -432,6 +475,8 @@ impl WaveOut {
             self.report.close = waveOutClose(self.handle);
         }
         self.handle = 0;
+        *slot = 0;
+        drop(slot);
         if self.event != 0 {
             unsafe {
                 // 唤醒任何还在等的线程，再关句柄。

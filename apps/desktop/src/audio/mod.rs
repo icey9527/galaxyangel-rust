@@ -36,6 +36,8 @@ pub mod adv_audio;
 pub mod gain;
 pub mod library;
 pub mod meter;
+/// 影片音轨的 PCM 输出（`fmt_movie::MoviePlayer` → 降混单声道队列 → waveOut；docs/119）。
+pub mod movie;
 pub mod player;
 pub mod source;
 pub mod sys_sfx;
