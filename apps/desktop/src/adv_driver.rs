@@ -1455,6 +1455,15 @@ pub struct AdvDriver {
     /// 所以顺序是：报事件 → 结果存这里 → 下次 `advance()` 原样交还。
     /// **事件一个不漏，结果一个不丢。**
     deferred: Option<Advance>,
+    /// 读档恢复的「当前页」还没交给表现层（`docs/116`）。
+    ///
+    /// 原版读档后的第一屏是 `var1` 页区里**存盘时屏幕上的那一页**（`sub_42A670`
+    /// 把 `this+852 ← var1+508` 拷回），而 `var2` 的字节 PC 指向 `@@)` 之后的
+    /// 下一条命令（`sub_41DD70` 读完一行后 PC = 下一行行首），是**玩家点下一句
+    /// 时**才继续执行的位置。这里用一次性标志让下一次 `advance()` 直接把恢复的
+    /// 页以 [`Advance::NextLine`] 交出去、不取指（= 原版 `this+2820 == 3`
+    /// 「页已交出」的状态），之后的 `advance()` 才从 PC 继续。
+    restored_page_pending: bool,
     /// 待注入到下一句对白行首的 `\c(n)`（由 `\FontColor(n)` 设置，匹配 `sub_41F650`）。
     pending_font_color: Option<u8>,
     /// 状态 14 门控：当前正停在选择支等待 `choose()` 提交，期间 `advance()` 幂等返回 `Choices`。
@@ -1600,6 +1609,7 @@ impl AdvDriver {
             pending_exit: None,
             pending_movie: None,
             deferred: None,
+            restored_page_pending: false,
             pending_font_color: None,
             awaiting_choice: false,
             pending_chapter_jump: false,
@@ -1784,6 +1794,74 @@ impl AdvDriver {
         self.save_mirror.vm_bindings().into_iter().for_each(|(n, v)| {
             self.vm.set_var(&format!("w{n:03}"), v);
         });
+    }
+
+    /// 读档后：把 `var1` 场景快照里**存盘时屏幕上的那一页**，连同背景 / 小头像 /
+    /// 立绘三槽 / BGM 恢复进驱动状态（`docs/116` §2-§4）。返回是否恢复了页。
+    ///
+    /// # 原版依据
+    ///
+    /// * 页区：`sub_42A670` L32486 `qmemcpy(this+852, var1+508, 0x2244)` ——
+    ///   17×516 的页记录（4 B flag + 512 B 文本）就是当前显示的那一页；
+    /// * 背景：`var1+9296` → `this+536`（L32463），`sub_424010/424070` 用它重设背景；
+    /// * 小头像：`var1+9292` → `sub_426E40(*(v8+9292))`（L32455）；
+    /// * 立绘三槽：`var1+9312/9316/9320` → `this+548/552/556`（L32466-32468）；
+    /// * 说话人：`var2+0x16C`（`this+904`），`sub_41C920` L22856 用它查说话人名；
+    /// * BGM：`var2+0`（`this+470`），`sub_41C920` L22865-22879 读回后用
+    ///   `ADV_BGM[槽]` 重播。
+    ///
+    /// # 调用顺序
+    ///
+    /// `start_at_line`（VM 停到 PC 上）→ `enable_audio` → 本函数 → `advance()`。
+    /// 本函数只改 `AdvState` / 音频通道，**不碰 VM 的 pc 与变量**；下一次
+    /// `advance()` 返回恢复的那一页（[`Advance::NextLine`]），再下一次才从 PC 取指。
+    pub fn restore_saved_scene(&mut self, progress: &fmt_save::ProgressSave) -> bool {
+        let Some(snap) = fmt_save::parse_scene_snapshot(&progress.record.var1) else {
+            return false;
+        };
+        if snap.pages.is_empty() {
+            return false;
+        }
+        let resume = fmt_save::ResumeState::parse(&progress.record.var2);
+        let mut kind = "1".to_owned();
+        if let Some(st) = &resume {
+            // BGM 槽（`this+470`）：原版读回后直接重播；`None`/静音模式不影响画面。
+            let bgm = st.bgm_index();
+            if bgm != 0 {
+                if let Some(ch) = self.audio_mut() {
+                    ch.play_bgm_with_fade(bgm as u32, None, None);
+                }
+            }
+            // 说话人编号（`this+904`，字节 0x16C）
+            if st.speaker_id() != 0 {
+                self.state.speaker = Some(st.speaker_id() as u32);
+            }
+            // `@1(` / `@0(` 标志（`this+2844`，dword 0x168）
+            kind = if st.dialogue_flag() == 1 { "1".to_owned() } else { "0".to_owned() };
+        }
+        self.state.dialogue_kind = kind.clone();
+        // 页区正文是 GBK 字节：逐字节映成 Latin-1 的 char，交给与脚本同一套
+        // `layout_lines_with_cap`（先 text_to_bytes 还原字节，再 GBK 解码 + 46 B 换行）。
+        let raw_lines: Vec<String> = snap
+            .pages
+            .iter()
+            .map(|p| p.iter().map(|&b| b as char).collect::<String>())
+            .collect();
+        let cap = DialogueLayout::for_kind(&kind).line_cap;
+        self.state.lines = self.layout_lines_with_cap(&raw_lines, cap);
+        self.state.face_id = (snap.miniface != 0).then_some(snap.miniface);
+        self.state.portrait_slots = snap.portrait_slots.map(|v| (v != 0).then_some(v));
+        self.state.portrait_fade = false;
+        if snap.bg_id != 0 {
+            self.state.scene_chg = Some(SceneChange {
+                bg_id: snap.bg_id,
+                x: 0,
+                y: 0,
+            });
+        }
+        self.state.waiting = true;
+        self.restored_page_pending = true;
+        true
     }
 
     /// 当前画面状态。
@@ -2067,6 +2145,12 @@ impl AdvDriver {
         // 顺序保证：事件先于它所属的推进结果，但结果**一个都不会丢**。
         if let Some(deferred) = self.deferred.take() {
             return Ok(deferred);
+        }
+
+        // ⓐ 读档恢复的「存盘时那一页」（docs/116）：先原样交出，不取指。
+        //    VM 停在 var2 字节 PC，下一次 advance() 才从那里继续下一块。
+        if std::mem::take(&mut self.restored_page_pending) {
+            return Ok(Advance::NextLine);
         }
 
         // ② 跑内层拿结果。
@@ -8239,6 +8323,124 @@ mod resume_tests {
         let wrong_page = advance_to_page(&mut wrong);
         assert_ne!(wrong_page, "明白！", "从第一个场景重播会得到另一屏（否则本测试钉不住落点）");
         let _ = first_scene;
+    }
+
+    /// 把 driver 摆成「刚读完大档」的状态（`AdvSession::start` 的读档顺序）。
+    fn driver_after_large_save_load(
+        progress: &fmt_save::ProgressSave,
+        script_name: &str,
+    ) -> (AdvDriver, usize) {
+        let script = crate::modes::adv::load_script_by_name(script_name).expect("脚本");
+        let state = fmt_save::ResumeState::parse(&progress.record.var2).expect("var2");
+        let line = script.line_at_byte(state.pc() as usize).expect("字节 PC → 行号");
+        let scene = script
+            .scenes
+            .iter()
+            .rev()
+            .find(|s| s.line <= line)
+            .expect("覆盖该行的场景")
+            .id
+            .clone();
+        let mut d = AdvDriver::new(script);
+        d.apply_save_flags(&progress.record);
+        d.restore_save_mirror(progress);
+        d.start_at_line(&scene, line).expect("从 PC 所在行启动");
+        assert!(d.restore_saved_scene(progress), "var1 61124B 页区应可恢复");
+        (d, line)
+    }
+
+    /// `docs/116` §2（A 的根因）：原版读档后的第一屏是 **`var1` 页区里存盘时
+    /// 屏幕上的那一页**，不是 `var2` 字节 PC 之后的那一块。
+    ///
+    /// `save/ga01.sav`：var2 PC = `0130.scn@2473` = 第 169 行 `\Speaker(099)`，
+    /// 它前面是 `@1(`「那么，战斗开始！」`@@)`（第 166-168 行）；`var1+508`
+    /// 页区第 0 条正是「那么，战斗开始！」（`flag=1`）。`sub_41C920` 把 PC 设到
+    /// 第 169 行、`this+2820 = 3`（页已交出），`sub_42A670` 再把页区拷回
+    /// `this+852`。所以原版首屏 = 「那么，战斗开始！」（speaker 001）；玩家点
+    /// 下一句才从 PC 取指 →「明白！」（speaker 099）。
+    ///
+    /// 我方旧实现直接从 PC 起播 → 跳过页区 → 首屏变成「明白！」= 维护者说的
+    /// 「不是那句，而是下一句」。
+    #[test]
+    fn real_large_save_first_screen_is_the_page_saved_in_var1_then_pc_gives_the_next() {
+        if !has_game_data() {
+            return;
+        }
+        let Some(root) = save_root() else { return };
+        let path = root.join("save").join("ga01.sav");
+        if !path.is_file() {
+            println!("跳过：{} 不存在", path.display());
+            return;
+        }
+        let progress = decode_progress(&path);
+        let state = fmt_save::ResumeState::parse(&progress.record.var2).expect("var2");
+        assert_eq!(state.pc(), 2473);
+        assert_eq!(state.speaker_id(), 1, "var2+0x16C = 存盘页的说话人 001");
+        assert_eq!(state.bgm_index(), 37, "var2+0 = 存盘时的 BGM 槽 037");
+        assert_eq!(state.dialogue_flag(), 1, "var2+0x168 = @1( 标志");
+        let snap = fmt_save::parse_scene_snapshot(&progress.record.var1).expect("var1 61124B");
+        assert_eq!(snap.bg_id, 53, "var1+9296 = 背景 053（0130.scn 自身没有 SceneChg，是沿用的）");
+        assert_eq!(snap.miniface, 3, "var1+9292 = 小头像 003");
+        assert_eq!(snap.portrait_slots, [0, 0, 0], "var1+9312.. = 立绘三槽");
+        assert!(!snap.pages.is_empty(), "var1 页区必须非空");
+
+        let (mut d, line) = driver_after_large_save_load(&progress, "0130.scn");
+        assert_eq!(line, 169);
+        assert_eq!(d.advance().expect("首屏"), Advance::NextLine, "恢复页直接交出，不取指");
+        assert_eq!(d.state().lines, vec!["那么，战斗开始！".to_owned()], "首屏 = var1 页区里存盘时那一页");
+        assert_eq!(d.state().speaker, Some(1), "说话人 = var2+0x16C（001 塔克特）");
+        assert_eq!(d.state().face_id, Some(3), "小头像 = var1+9292");
+        assert_eq!(d.state().scene_chg.map(|s| s.bg_id), Some(53), "背景 = var1+9296");
+        assert_eq!(d.state().dialogue_kind, "1");
+        assert_eq!(d.pc(), 104, "VM 仍停在 PC 上（没有为了显示恢复页而取指）");
+        assert_eq!(d.current_line(), Some(169), "PC 仍是 169 行 \\Speaker(099)");
+        assert_eq!(d.var("w101"), 102, "恢复页/背景不能覆盖 SaveData 绑定的变量");
+
+        // 玩家点下一句：这次才从 PC 取指 → 下一个块「明白！」（speaker 099）。
+        assert_eq!(advance_to_page(&mut d), "明白！", "PC 之后才是下一句");
+        assert_eq!(d.state().speaker, Some(99));
+        assert_eq!(d.state().dialogue_kind, "1");
+    }
+
+    /// 第二份真档（`save/ga09.sav` / `9360.scn@1149` 第 71 行 `\Speaker(007)`）：
+    /// 存盘时那一页在 var1 页区里是**两行**（「另外还有，那5架大型战斗机。」+
+    /// 「正在急速接近中！」），不是 PC 之后的「战斗机？/又是那些家伙啊。」
+    #[test]
+    fn real_ga09_save_restores_two_line_page_bg_and_then_pc_next_block() {
+        if !has_game_data() {
+            return;
+        }
+        let Some(root) = save_root() else { return };
+        let path = root.join("save").join("ga09.sav");
+        if !path.is_file() {
+            println!("跳过：{} 不存在", path.display());
+            return;
+        }
+        let progress = decode_progress(&path);
+        let state = fmt_save::ResumeState::parse(&progress.record.var2).expect("var2");
+        assert_eq!(state.script_name(), Some("9360.scn"));
+        assert_eq!(state.pc(), 1149);
+        assert_eq!(state.speaker_id(), 16);
+        assert_eq!(state.bgm_index(), 21);
+        let snap = fmt_save::parse_scene_snapshot(&progress.record.var1).expect("var1");
+        assert_eq!(snap.bg_id, 5, "9360.scn 第 2 行 \\SceneChg(3,5,...) 的背景 005");
+        assert_eq!(snap.miniface, 491);
+        assert_eq!(snap.pages.len(), 2, "存盘页是两行");
+
+        let (mut d, line) = driver_after_large_save_load(&progress, "9360.scn");
+        assert_eq!(line, 71);
+        assert_eq!(d.advance().expect("首屏"), Advance::NextLine);
+        assert_eq!(
+            d.state().lines,
+            vec!["另外还有，那5架大型战斗机。".to_owned(), "正在急速接近中！".to_owned()]
+        );
+        assert_eq!(d.state().speaker, Some(16));
+        assert_eq!(d.state().face_id, Some(491));
+        assert_eq!(d.state().scene_chg.map(|s| s.bg_id), Some(5));
+        assert_eq!(d.pc(), 43);
+        assert_eq!(d.current_line(), Some(71));
+        assert_eq!(advance_to_page(&mut d), "战斗机？\n又是那些家伙啊。");
+        assert_eq!(d.state().speaker, Some(7), "下一块由 71-73 行的 \\Speaker(007)/\\Face/\\Voice 决定");
     }
 
     /// 原版 `sub_42B730` 的小档分支（`sub_41C250`）：没有 var2 → w101 → id.tbl →

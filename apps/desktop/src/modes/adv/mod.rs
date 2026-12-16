@@ -8505,6 +8505,22 @@ impl AdvSession {
             println!("  [读档续播] ⚠ 起点无法定位（{e}）→ 退回脚本第一个场景");
             driver.start_first().map_err(|e| e.to_string())?;
         }
+        // ★ 读档第一屏 = 存盘时屏幕上的那一页（docs/116）：原版 `sub_42A670` 把
+        //   `var1` 页区拷回场景对象，PC 只是「下一句」的起点。`resume` 是从 var2
+        //   解析出的 `SavedState` 时，把页区 / 背景 / 小头像 / 立绘 / BGM 恢复进
+        //   驱动；VM 仍停在 `start_at_line` 的 PC 上，下一次 advance() 才继续。
+        if let (Some(loaded), Some((Some(_), Some(_)))) = (&loaded_save, &resume) {
+            if driver.restore_saved_scene(&loaded.progress) {
+                println!(
+                    "  [读档恢复] var1：首屏 = 存盘时那一页（{} 行），背景 {:?}，小头像 {:?}，立绘 {:?}，BGM {:?}",
+                    driver.state().lines.len(),
+                    driver.state().scene_chg.map(|s| s.bg_id),
+                    driver.state().face_id,
+                    driver.state().portrait_slots,
+                    driver.audio().and_then(|c| c.current_bgm_id()),
+                );
+            }
+        }
         println!("脚本 hash: {hash:08X}，场景数 {}", driver.scene_ids().len());
 
         let initial_adv = driver.advance().map_err(|e| e.to_string())?;
