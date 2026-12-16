@@ -119,6 +119,23 @@
 //! 要真正等价，得让渲染器接受「每条 sprite 自带 priority + 全局排序」，
 //! 那是 `rt-gfx` 的改动，不在本任务范围。
 //!
+//! ## 2026-12-17 更正：UI 不是一个 priority 档（见 docs/128）
+//!
+//! 上面那张表把「UI」当成一档、`BelowText` 说成「选项/文字之前」，
+//! 但 **UI 窗口/按钮的 priority 实测横跨 4352..6418**：`TALK_WIN` 4368、
+//! A 组按钮 4384..4386、`BS_WIN`/`TELOP_WIN` 6400、B/C 组按钮 6416..6418、
+//! 文字 61440（T32 头 + `ui_layout.rs:88-96` + `ui_buttons.rs:26-36`）。
+//! 所以 `Tier::BelowText` 的 5201..6166 **必须插在 A 组按钮之后、BS_WIN(6400)
+//! 与文字(61440) 之前**，不能统一放在全部 UI 之后（旧 `build_sprites` 就是这样，
+//! 导致 5201 的 `pbs11_*` Briefing 面板盖住 Backlog 的 BS_WIN）。
+//! 现在 `AdvScene::build_sprites` 改用 [`RatLayer::sprites_in_priority_range`]
+//! 按真实 priority 区间逐段插入 UI 各段之间；`Tier` 枚举/`sprites_by_tier`
+//! 保留给旧测试与诊断，不再被 `build_sprites` 使用。`Tier` 的边界值没变。
+//!
+//! 另：`CGRatObj::Update` / ADV 的 Update 都**没有** Ctrl ×10 ——
+//! `\RatShow` 的 `.rat` 动画在原版不随 Ctrl 加速（证据与全量 Ctrl 清点见
+//! docs/128），所以 [`RatLayer::tick`] 的 `delta_ms` **不要**乘 10。
+//!
 //! # 动画推进：毫秒累积器，不是每帧 +1
 //!
 //! `CGRatObj_update` @ `sub_62094A10`（`docs/37` §7.3）：
@@ -1143,6 +1160,15 @@ pub struct RatLayer {
     anim_flag: u8,
     /// `ADV_RAT` 表。`None` = 表读不到，所有 `\RatShow` 静默跳过。
     table: Option<RatTable>,
+    /// 已退场（`Show(0)` / 被新 `.rat` 替换）但还没释放 GPU 贴图的场景。
+    ///
+    /// `tick()` 没有 `Renderer`，不能当场 `free_texture`；以前这里直接
+    /// `slot.scene = None` 把 `RatScene` 丢掉，它 `ids` 里的 `TextureId`
+    /// 再也没有人释放 —— `\RatShow` 每换过一次槽就漏一批贴图，按 Ctrl
+    /// 快进快速滚过一串 `\RatShow` / `\RatClear` 时尤其明显。现在把退场的
+    /// 场景挪到这里，由 [`Self::flush_gc`]（下一次有 `Renderer` 的
+    /// `build_sprites`，或 `release_gpu`）统一释放。
+    gc: Vec<RatScene>,
 }
 
 impl Default for RatLayer {
@@ -1159,6 +1185,7 @@ impl RatLayer {
             slots: std::array::from_fn(|_| Slot::default()),
             anim_flag: ANIM_FLAG_OFF,
             table: None,
+            gc: Vec::new(),
         }
     }
 
@@ -1376,7 +1403,15 @@ impl RatLayer {
         assets: Option<&Assets>,
         renderer: &mut Renderer,
     ) -> bool {
-        self.slots[idx].scene = None;
+        // 原版 `sub_429F20` 在 `OpenGObj` 新对象之前先 `CloseGObj` 该槽旧对象
+        // （`0x429Fxx` 的 `CGMan::CloseGObj(*(CGMan **)(this + 36), old)`）。
+        // 旧对象持有的贴图在这里有 `Renderer` 可用 ⇒ 立刻 `free_texture`，
+        // 不能像旧实现那样直接丢弃 `RatScene`（那会把句柄一起丢掉 → 泄漏）。
+        if let Some(mut old) = self.slots[idx].scene.take() {
+            for id in old.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
         // 先做**不需要 GPU** 的那一半（查表 → 读容器 → 解析 → 查贴图尺寸），
         // 成功了再上传。这样「表/容器/格式」这三层的问题与「上传」分开，
         // 也让 [`Self::prepare`] 能单独被单元测试覆盖（见 `prepare_*` 测试）。
@@ -1643,10 +1678,48 @@ impl RatLayer {
             // 一个四边形都不产出了，我们把 scene 丢掉：视觉等价，而且能真正断开
             // 这一层持有的 GPU 纹理句柄记录（原版保留 GObj 只是等槽被复用）。
             if hidden {
-                slot.scene = None;
+                // `Show(0)`：原版对象不再进渲染树，贴图由 GObj 的析构/Release
+                // 回收。我们的 `RatScene` 持有一组独立 `TextureId`，先挪到 gc
+                // 队列，等有 `Renderer` 时由 `flush_gc` / `drain_textures` 释放。
+                if let Some(scene) = slot.scene.take() {
+                    self.gc.push(scene);
+                }
             }
         }
         advanced
+    }
+
+    /// 把 `tick()` 期间退场的场景持有的贴图真正还给 `Renderer`。
+    ///
+    /// 调用点：`AdvScene::build_sprites` 开头（此时一定有 `&mut Renderer`）
+    /// 与 `AdvScene::sprites()` 的入口（即使这一帧在放影片 / 过场，也先把
+    /// 上一帧退场队列清掉）。重复调用幂等。
+    pub fn flush_gc(&mut self, renderer: &mut Renderer) {
+        for mut scene in self.gc.drain(..) {
+            for id in scene.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
+    }
+
+    /// 交出全部槽 + gc 队列里记着的贴图句柄（窗口关闭 / 切回标题时调）。
+    ///
+    /// 旧实现用 `sprites_by_tier()` 遍历**当前帧可见四边形**来释放：一张
+    /// `.rat` 里当前帧不可见的对象（alpha=0 / stretch=0）的贴图会漏掉，
+    /// 同一张贴图被多个对象引用时还会重复 `free_texture`。这里按
+    /// `RatScene::ids`（每个贴图名一个句柄）交出，每个句柄恰好一次。
+    pub(crate) fn drain_textures(&mut self) -> Vec<TextureId> {
+        let mut out = Vec::new();
+        for slot in &mut self.slots {
+            if let Some(scene) = slot.scene.as_mut() {
+                out.extend(scene.drain_textures());
+            }
+        }
+        for scene in &mut self.gc {
+            out.extend(scene.drain_textures());
+        }
+        self.gc.clear();
+        out
     }
 
     /// 这一帧要画的所有 `.rat` 精灵，按**档位从下到上**分组。
@@ -1668,6 +1741,38 @@ impl RatLayer {
                 continue;
             };
             bucket.1.extend(scene.sprites());
+        }
+        out
+    }
+
+    /// 这一帧要画的、priority 落在 `[lo, hi]` 闭区间内的 `.rat` 精灵。
+    ///
+    /// # 为什么需要按真实 priority 取，而不是只用 5 档 `Tier`
+    ///
+    /// 原版 `—.rat` 对象和 UI 窗口 / 按钮在**同一棵红黑树**里按 `.rat` 头
+    /// `+0x10` 的 priority 全局排序（`docs/37` §4.4；`CGRatObj::Open` 把
+    /// `.rat` 头 `+0x10` 写到对象 `+0x0C`）。UI 的 priority 横跨好几个数量级
+    /// （`TALK_WIN` 4368 / A 组按钮 4384..4386 / 文字 61440 / `BS_WIN` 6400 /
+    /// B 组按钮 6416..6418），而 97% 的 `.rat` 在 4369..6166 —— 只用一个
+    /// `BelowText` 档插在 UI 之后会把这些 `.rat` 一律压在 `BS_WIN`(6400)、
+    /// `TELOP_WIN`(6400)、B 组按钮(6416) 之上，与 priority 顺序相反。
+    /// `build_sprites` 因此按 priority 区间分段取精灵，把它们插到对应
+    /// UI 段之间。
+    ///
+    /// 区间外的场景不产出；调用方保证所有区间并起来覆盖整个 `u32`，
+    /// 这样每个场景恰好在所属区间的那个调用点输出一次。
+    pub fn sprites_in_priority_range(&self, lo: u32, hi: u32) -> Vec<SpriteDraw> {
+        if lo > hi {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for slot in &self.slots {
+            let Some(scene) = slot.scene.as_ref() else {
+                continue;
+            };
+            if scene.priority() >= lo && scene.priority() <= hi {
+                out.extend(scene.sprites());
+            }
         }
         out
     }
@@ -2414,6 +2519,7 @@ mod tests {
             slots: std::array::from_fn(|_| Slot::default()),
             anim_flag: 0,
             table: Some(t),
+            gc: Vec::new(),
         };
 
         // (rat_id, 期望文件, 期望对象数, 期望 priority, 期望 end_tick)
@@ -2463,6 +2569,7 @@ mod tests {
             slots: std::array::from_fn(|_| Slot::default()),
             anim_flag: 0,
             table: Some(t),
+            gc: Vec::new(),
         };
         // 实测的空洞：#23 / #74 / #9999
         for hole in [23u16, 74, 9999] {
@@ -3005,6 +3112,113 @@ mod tests {
             !scene.sprites().iter().any(|s| s.solid.is_some()),
             "静止帧的黑场关键帧 alpha 是 0，不许画出一个全屏黑块"
         );
+    }
+
+    /// 测试用：带一张假贴图句柄、指定 priority 的 `.rat` 场景（不碰 GPU）。
+    fn fake_scene_at(priority: u32, texture_id: u32) -> RatScene {
+        let rat = crate::modes::minimal::synthetic_rat(&["pkbase00.tbm"], 600, 20, 40);
+        let mut table = TextureTable::new();
+        table.insert("pkbase00.tbm", 32, 32);
+        let mut scene = RatScene::new(
+            rat,
+            table,
+            vec![Some(TextureId(texture_id))],
+            vec![false],
+            priority,
+            format!("p{priority}.rat"),
+        );
+        // 推到淡入静止帧，确保 sprites() 有可见四边形。
+        advance_until_frozen(&mut scene);
+        scene
+    }
+
+    /// ★ 按**真实 priority 区间**取精灵：每个场景只落在它自己 priority 所属的
+    /// 那一个区间里，各区间之并恰好覆盖全部场景（不重不漏）。
+    ///
+    /// 这条钉住 `build_sprites` 的分段依据：原版 `.rat` 的 priority 与 UI 在
+    /// 同一棵红黑树里全局排序（`docs/37` §4.4），所以 5201 的 `.rat` 必须在
+    /// `BS_WIN`(6400) 之下、A 组按钮(4384..4386) 之上，而不能被归成一个
+    /// 「UI 之后」的粗档。
+    #[test]
+    fn priority_range_selects_exactly_the_scenes_in_that_range() {
+        let mut layer = RatLayer::new();
+        // 实测的 5 个代表档：立绘之下 1046 / 立绘之上 4352 / 最常见 5201 /
+        // BS_WIN 同档 6400 / 文字同档 61440。
+        let cases = [(1046u32, 110u32), (4352, 111), (5201, 112), (6400, 113), (61440, 114)];
+        for (slot, (prio, tex)) in cases.iter().enumerate() {
+            layer.slots[slot].scene = Some(fake_scene_at(*prio, *tex));
+            layer.slots[slot].rat_id = 1;
+        }
+        let total: usize = layer.slots.iter().filter_map(|s| s.scene.as_ref()).map(|s| s.sprites().len()).sum();
+        assert!(total >= cases.len(), "前提：每个合成场景在静止帧至少 1 个四边形（实际 {total}）");
+
+        // build_sprites 使用的 7 段（见 mod.rs 的 push_rat_priority_range 调用点）。
+        let bands = [
+            (0u32, 1279u32, 110u32),
+            (1280, 4352, 111),
+            (4353, 4368, u32::MAX), // AboveUi 档：合成数据里没有
+            (4369, 4383, u32::MAX),
+            (4384, 6399, 112),
+            (6400, 61439, 113),
+            (61440, u32::MAX, 114),
+        ];
+        let mut seen_total = 0usize;
+        for (lo, hi, want_tex) in bands {
+            let got = layer.sprites_in_priority_range(lo, hi);
+            seen_total += got.len();
+            if want_tex == u32::MAX {
+                assert!(got.is_empty(), "区间 [{lo},{hi}] 里不该有场景");
+            } else {
+                assert!(!got.is_empty(), "区间 [{lo},{hi}] 必须取到 priority 对应的场景");
+                assert!(
+                    got.iter().all(|s| s.texture == TextureId(want_tex)),
+                    "区间 [{lo},{hi}] 只能取到 priority 落在该段的场景（期望贴图 {want_tex}）"
+                );
+            }
+        }
+        assert_eq!(seen_total, total, "7 段合起来必须恰好覆盖全部场景，不重不漏");
+
+        // 关键相对关系（用真实 priority）：5201 的 rat 在 BS_WIN(6400) 之前，
+        // 在 61440 的文字之前；6400 的 rat 在文字(61440)之前。
+        assert!(layer.sprites_in_priority_range(5201, 5201).iter().all(|s| s.texture == TextureId(112)));
+        assert!(layer.sprites_in_priority_range(0, 6399).iter().all(|s| s.texture != TextureId(113)));
+        assert!(layer.sprites_in_priority_range(0, 61439).iter().all(|s| s.texture != TextureId(114)));
+    }
+
+    /// ★ 退场 / 被替换的场景不能直接丢掉句柄：先进 gc，再由 `drain_textures`
+    /// 交出全部 `TextureId`（每张一次）。
+    ///
+    /// 旧实现在 `tick()` 里 `slot.scene = None` / `load_into` 里直接覆盖 —— 句柄
+    /// 随 `RatScene` 一起消失，`Renderer` 里的贴图永不回收。按住 Ctrl 快进
+    /// 快速滚过大量 `\RatShow` / `\RatClear` 时泄漏最明显。
+    #[test]
+    fn retired_or_replaced_scenes_hand_their_texture_ids_to_gc() {
+        let mut layer = RatLayer::new();
+        // 槽 0：正常淡出到 Show(0) 的路径（tick 无 Renderer ⇒ 进 gc）。
+        layer.slots[0].scene = Some(fake_scene_at(5201, 201));
+        layer.slots[0].rat_id = 1;
+        // 速度：fade 结束后推进到 hidden。合成 rat fade_in=20/fade_out=40（测试里按 16ms/帧）。
+        layer.clear(0, false);
+        for _ in 0..2_000 {
+            layer.tick(16);
+            if layer.slots[0].scene.is_none() {
+                break;
+            }
+        }
+        assert!(layer.slots[0].scene.is_none(), "淡出终点必须 Show(0) 并离开槽");
+        // 槽 1：仍在屏上的场景（release_gpu 路径按 ids 释放）。
+        layer.slots[1].scene = Some(fake_scene_at(4352, 202));
+        layer.slots[1].rat_id = 2;
+
+        let ids: Vec<u32> = layer.drain_textures().into_iter().map(|id| id.0).collect();
+        assert!(ids.contains(&201), "已退场的场景贴图必须交出：{ids:?}");
+        assert!(ids.contains(&202), "仍在屏上的场景贴图也必须交出：{ids:?}");
+        assert_eq!(ids.iter().filter(|id| **id == 201).count(), 1, "同一句柄只能交一次：{ids:?}");
+        assert_eq!(ids.iter().filter(|id| **id == 202).count(), 1, "同一句柄只能交一次：{ids:?}");
+        assert_eq!(ids.len(), 2, "两个场景各 1 张贴图：{ids:?}");
+        assert!(layer.gc.is_empty(), "gc 必须被清空");
+        assert!(layer.slots.iter().all(|s| s.scene.as_ref().is_none_or(|sc| sc.ids.is_empty())),
+            "drain 之后槽里的场景不能再持有句柄");
     }
 
 }

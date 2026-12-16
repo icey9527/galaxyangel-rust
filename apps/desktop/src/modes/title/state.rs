@@ -4331,6 +4331,11 @@ impl SceneState {
         self.playing
     }
 
+    /// 入场动画期间是否屏蔽点击（`entrance_in_progress`，测试用）。
+    pub(super) fn entrance_in_progress_for_test(&self) -> bool {
+        self.entrance_in_progress()
+    }
+
     /// 测试用：挂上槽位文字层，初始状态与 `refresh_slot_text` 在**当前** tick 首次
     /// 上传时算出的完全相同（`ready = !play_anims || tick >= rest_tick`；真实游戏
     /// `play_anims=true` 的入场起点是 `(revealed=false, fade_secs=0.0)`）。

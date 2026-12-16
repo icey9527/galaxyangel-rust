@@ -1524,6 +1524,13 @@ struct AdvScene {
     /// **单实例**：原版同时最多一个章节卡节点（ADV 冻着，脚本取不到下一条
     /// `\Chapter`，且 `adv+0x134` 到 2 之后 `0x429081 dec/je` 只释放不重发）。
     chapter_card: Option<chapter_card::ChapterCard>,
+    /// 已播完、等待下一次 `sprites()` / `release_gpu()` 释放 GPU 贴图的章节卡。
+    ///
+    /// 原版章节卡析构（`0x40C220` 把 vtable 换回基类并 `vtable[1](cgman, 1)`）
+    /// 销毁它自己的 CGMan ⇒ GObj/贴图跟着释放。旧实现在 `tick()` 里直接
+    /// `self.chapter_card = None` 把 `RatScene` 连同 `TextureId` 丢掉，卡上的
+    /// 贴图从不 `free_texture`；改成和过场/参数窗同一套 gc 队列。
+    chapter_card_gc: Vec<chapter_card::ChapterCard>,
     /// ★ `\ParamWin` 的参数窗覆盖层（场景类型 10，`sub=2` 压栈语义）。
     ///
     /// `Some` = 参数窗在屏：`tick` 只推进它（ADV 整帧冻结），`sprites` 把它
@@ -2388,6 +2395,44 @@ fn adv_button_visibility(
     )
 }
 
+/// T32 头 priority → [`AdvScene::build_sprites`] 里窗口的三段之一。
+///
+/// 原版窗口对象和 `.rat`/按钮在同一个 `CGMan` 红黑树里按 `obj+0x0C` 排序
+/// （`docs/37` §4.4）；窗口的 priority 不是某一个固定值，而是直接读 T32 头
+/// `+0x08`（`ui_layout.rs:88-96` 的实测分布）：
+///
+/// | 段 | 区间 | 实测窗口 |
+/// |---:|---|---|
+/// | 0（低） | `<= 4368` | `ITEM_WIN`/`FACE_WIN` 4352、`TALK_WIN`/`PLACE_WIN`/`SEL_WIN1/2` 4368 |
+/// | 1（中） | `4369..=4386` | `TIME_WIN` 4384、`SEMICOLON` 4385 |
+/// | 2（高） | `>= 4387` | `BS_WIN`/`TELOP_WIN` 6400（模态大窗） |
+///
+/// `build_sprites` 把 `.rat`（按自己的 priority）插在这三段之间：
+/// A 组按钮 4384..4386 之前放 4369..4383 的 `.rat`，之后放 4384..6399 的
+/// `.rat`，高段窗口（6400）与 B/C 组按钮（6416..6418）之后放 6400..61439。
+/// 这就是 Backlog（`BS_WIN` 6400）不被 5201..6166 的作战面板 `.rat` 盖住、
+/// 而正文文字（0xF000）仍盖住 `.rat` 的层序依据。
+fn window_priority_band(priority: u32) -> u8 {
+    if priority <= 4368 {
+        0
+    } else if priority <= 4386 {
+        1
+    } else {
+        2
+    }
+}
+
+/// 这一帧是否画自绘鼠标指针：**影片在屏时不画**。
+///
+/// 原版 type 9 影片 director 的构造 `sub_412E30` 结尾 `CD3DCursor::Show(0)`
+/// （`GA_chs_window.c:14726-14728`），析构 `sub_412F00` 才 `Show(1)`
+/// （`:14747-14751`）。其余界面（标题、eyecatch、章节卡、参数窗、菜单）的
+/// 伪 C 里没有 `CD3DCursor::Show(0)`（全 exe 只有 movie ctor/dtor 与 title
+/// `sub_41A970` 的 3 处 Show(0)），所以指针只在影片期间隐藏。
+fn cursor_shown_in_frame(movie_active: bool) -> bool {
+    !movie_active
+}
+
 impl AdvScene {
     /// 构造 `AdvScene` 并把首屏 `Advance` 喂入状态机。
     ///
@@ -2485,6 +2530,7 @@ impl AdvScene {
             seen_scene_chg_seq: 0,
             seen_text_clear_seq: 0,
             chapter_card: None,
+            chapter_card_gc: Vec::new(),
             chapter_card_started: false,
             param_win: None,
             param_win_started: false,
@@ -3754,7 +3800,12 @@ impl AdvScene {
                 return;
             }
             println!("  [章节卡] 第 {} 章播完，回 ADV（脚本恢复取指）", card.chapter());
-            self.chapter_card = None;
+            // `tick` 没有 `Renderer`：把卡片挪到 gc 队列，下一次 `sprites()`
+            // （或 `release_gpu`）再释放它持有的贴图。旧实现直接置 None ⇒
+            // 句柄随 `RatScene` 一起丢掉，永远漏在 GPU 上。
+            if let Some(finished) = self.chapter_card.take() {
+                self.chapter_card_gc.push(finished);
+            }
         }
         // ★ `\ParamWin` 参数窗覆盖层（场景类型 10，`sub=2` 压栈）：
         // 与章节卡同一条栈顶语义 —— 参数窗在屏期间 ADV **整帧不 Update**。
@@ -3783,7 +3834,11 @@ impl AdvScene {
         // 否则菜单打开时打字机还在出字、`\gFade` 还在淡 —— 关掉菜单后
         // 玩家会看到一段自己没读过的台词被"跳"过去。
         if self.menu.is_open() {
-            self.menu.tick(dt);
+            // 原版 MENU/GAMEOVER 的 `[3] Update 0x4127F0`（GA_chs_window.c:14369-14384）：
+            // `v3 = dt*1000; if (GetAsyncKeyState(17) & 0x8001) v3 *= 10;`
+            // `CGMan::UpdateObjects(cman, v3)` —— 菜单的 `.rat` 入场/退场在 Ctrl
+            // 按住时按 ×10 推进（与 eyecatch / paramwin 同一类加速）。
+            self.menu.tick(dt, self.skip_held);
             self.menu_open = self.menu.is_open();
             self.auto_left_ms = None;
             return;
@@ -4103,12 +4158,17 @@ impl AdvScene {
         if matches!(event, InputEvent::PointerLeave) {
             self.mouse_pos = None;
         }
-        if let InputEvent::SkipHeld(false) = event {
-            self.skip_held = false;
-            // 与下面的 `SkipHeld` 分支保持同步（这条是「松开 Ctrl」的早退路径，
-            // 不给 driver 同步的话 driver 会一直以为 Ctrl 还按着，
-            // 之后所有 `\Wait` 都会被跳过）。
-            self.driver.set_skip_held(false);
+        // Ctrl 的按住/松开**先无条件记账**，再决定事件归哪一层。
+        //
+        // 原版每一层的 `[3] Update` 都是自己轮询 `GetAsyncKeyState(17)`（不是
+        // 由某条消息只在 ADV 分支里更新状态），所以菜单/eyecatch/paramwin/
+        // 章节卡/影片在屏时 Ctrl 的状态同样每帧可见。旧实现只在各子层分支的
+        // `SkipHeld` 臂里赋值：菜单开着时事件交给 `menu.handle()`（不认
+        // `SkipHeld`），`self.skip_held` 永远停在进菜单之前的值 ⇒ 菜单的
+        // `0x4127F0` Ctrl ×10 既收不到、关菜单后也残留旧状态。
+        if let InputEvent::SkipHeld(held) = event {
+            self.skip_held = held;
+            self.driver.set_skip_held(held);
         }
         // ★ eyecatch 在屏：**所有**输入归过场，不穿透给 ADV。
         //
@@ -6933,10 +6993,21 @@ impl AdvScene {
                 renderer.free_texture(id);
             }
         }
+        // 同上：`.rat` 槽在上一批 `tick()` 里淡出到 `Show(0)` / 被替换后挪进 gc 的
+        // 场景。即使这一帧在放影片或过场（`build_sprites` 不跑），也先把它们还掉。
+        self.rat_layer.flush_gc(renderer);
+        // 同上：已播完出栈的章节卡（原版析构销毁自己的 CGMan ⇒ 贴图跟着释放）。
+        for mut card in self.chapter_card_gc.drain(..) {
+            for id in card.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
         let mut sprites = if self.movie.is_some() {
             // ★ 全屏影片在屏：**只画影片**（替换场景画面；不垫 ADV 底图、不叠对白 /
-            // 立绘 / `\gFade` 遮罩 / 章节卡 / 参数窗）。指针由后面统一的
-            // `push_cursor` 压在最上层 —— 它始终是最后一行。
+            // 立绘 / `\gFade` 遮罩 / 章节卡 / 参数窗）。指针**不画**：原版 type 9
+            // director 构造 `sub_412E30` 的 `CD3DCursor::Show(0)` 一直保持到析构
+            // `sub_412F00` 的 `Show(1)`（GA_chs_window.c:14726-14728 / 14747-14751）。
+            // 末尾的 `push_cursor` 由 `cursor_shown_in_frame(self.movie.is_some())` 门控。
             let movie = self.movie.as_mut().expect("刚判过 is_some，这里必有值");
             movie.sprites(renderer)
         } else if self.eyecatch.is_some() {
@@ -6965,7 +7036,17 @@ impl AdvScene {
             sprites
         };
         // 指针压在所有东西之上，**必须是最后一行**。见 [`Self::push_cursor`]。
-        self.push_cursor(&mut sprites, renderer);
+        //
+        // ★ 影片在屏时**不画指针**：原版 type 9 影片 director 的构造函数
+        // `sub_412E30` 结尾调 `CD3DCursor::Show(0)`（GA_chs_window.c:14726-14728），
+        // 析构 `sub_412F00` 才 `Show(1)`（GA_chs_window.c:14747-14751）——
+        // 整个 director 生命周期内鼠标都不显示。本移植的系统光标已在窗口层关闭，
+        // 画面上的指针完全由 `push_cursor` 自绘 ⇒ 影片在屏期间整段不 push 即可。
+        // `PointerMove` 仍照常更新 `mouse_pos`（在 `handle` 最前），影片结束
+        // `retire_movie` 后指针按鼠标最新位置恢复 —— 移动鼠标不会绕过这道门。
+        if cursor_shown_in_frame(self.movie.is_some()) {
+            self.push_cursor(&mut sprites, renderer);
+        }
         sprites
     }
 
@@ -7193,10 +7274,11 @@ impl AdvScene {
 
         self.push_background(&mut sprites, renderer, shake);
 
-        // `.rat` 叠加层第 1 档：priority < 1280 = **立绘之下**
-        // （实测只有 `1046` 一档 10 条，`phscr0Xb.rat`）。
-        // 见 `rat_layer` 模块文档的层序一节。
-        self.push_rat_tier(rat_layer::Tier::BelowPortrait, &mut sprites);
+        // `.rat`：priority 0..=1279 = **立绘之下**（实测只有 `1046` 一档 10 条，
+        // `phscr0Xb.rat`）。以下每段区间与 `rat_layer::Tier` 的边界一致，但逐段
+        // 插进 UI 各 priority 段之间 —— 原版是全局 priority 排序，不是「rat 全部
+        // 在 UI 之上/之下」。依据见 `push_rat_priority_range` 的文档。
+        self.push_rat_priority_range(0, 1279, &mut sprites);
 
         // 立绘：压在背景之上、UI 之下。
         //
@@ -7208,8 +7290,8 @@ impl AdvScene {
         // （负责人正是拿这一点对比出差异的）。
         self.push_portraits(&mut sprites, renderer, shake);
 
-        // `.rat` 第 2 档：1280..=4352 = 立绘之上、UI 之前。
-        self.push_rat_tier(rat_layer::Tier::AbovePortrait, &mut sprites);
+        // `.rat`：1280..=4352 = 立绘之上、`FACE_WIN`/`ITEM_WIN`(4352) 之前。
+        self.push_rat_priority_range(1280, 4352, &mut sprites);
 
         // UI 窗口（对话框 / 头像框 / 名条底框 / 选项框 …）。
         //
@@ -7301,9 +7383,36 @@ impl AdvScene {
                 self.layout.set_visible("PLACE_WIN", self.place_bar_visible());
             }
 
+            // ── 窗口：按 T32 头 priority 分三段 ────────────────────────────
+            //
+            // `layout.sprites()` 的输出顺序是 `DRAW_ORDER`（`ui_layout.rs:107-118`），
+            // 不是 priority 顺序；但每个 `UiWindow.rect.priority` 就是 T32 头的值。
+            // 这里把可见窗口按 priority 分三段，段与段之间插入对应 priority 的
+            // `.rat`（档位与 `ui_layout.rs:88-96` 的实测值一一对应）：
+            //
+            //   低段 (<=4368)      ITEM_WIN/FACE_WIN 4352、TALK_WIN/PLACE_WIN/SEL_WIN1/2 4368
+            //   中段 (4384..4386)  TIME_WIN 4384、SEMICOLON 4385
+            //   高段 (>=4387)      BS_WIN / TELOP_WIN 6400
             let ui = self.layout.sprites();
             self.ui_end = ui.len();
-            sprites.extend(ui);
+            let mut win_low: Vec<SpriteDraw> = Vec::new();
+            let mut win_mid: Vec<SpriteDraw> = Vec::new();
+            let mut win_high: Vec<SpriteDraw> = Vec::new();
+            for (w, sprite) in self.layout.windows.iter().filter(|w| w.visible).zip(ui) {
+                match window_priority_band(w.rect.priority) {
+                    0 => win_low.push(sprite),
+                    1 => win_mid.push(sprite),
+                    _ => win_high.push(sprite),
+                }
+            }
+
+            // 低段窗口（T32 头 <=4368）在 4352 的 `.rat` 之上。
+            sprites.extend(win_low);
+
+            // 4353..=4368 的 `.rat`（`Tier::AboveUi`；实测 385 条里没有这一档）。
+            // 与 T32 头 4368 的窗口同 priority：原版同 priority 由指针序决定
+            // （`docs/37` §4.2 次键恒 0），这里固定在低段窗口之后。
+            self.push_rat_priority_range(4353, 4368, &mut sprites);
 
             // 小头像 (FACE_WIN 4352) 与场景名条 (PLACE 4368) 必须压在按钮栏
             // (A 组 4384/4386、B 组 6416/6418) 之下，仅在非 Backlog 时绘制。
@@ -7319,69 +7428,67 @@ impl AdvScene {
                 self.push_place(&mut sprites, renderer);
             }
 
-            // 按钮栏（A/B 组或 Backlog C 组）。
-            self.push_buttons(&mut sprites, renderer);
+            // 选项框：窗口底图 `SEL_WIN`(4368) / 背景条 `SEL_BAR1`(4369) /
+            // 高亮条 `SEL_BAR2`(4370)（`choice.rs:513-520`）。必须在 4369..=4383
+            // 的 `.rat` 与 4384 的 A 组按钮/TIME_WIN 之前，否则 4369 的 `.rat`
+            // 会盖住选项框（旧代码把它放在全部 `.rat` 之后，与 priority 相反）。
+            //
+            // 藏 UI 时选项框**一起消失**（原版 `0x423E30 → 0x42B010(this,0)` 写
+            // `[adv+0xF148]`，`0x42B235 cmp esi,6` 分支 `ShowAll(0)` 把 `SEL_WIN1/2`
+            // 与 `SEL_BAR1/2` 一起关掉）；进 Backlog 时 `sub_425BA0` 在 `0x00425C70`
+            // 调 `0x401C80 (Deactivate)` → `ShowAll(0)`，退出时才用 `[adv+0x158]`
+            // 恢复（`0x00425DBC`）。我方 `choice` 一直保留着，靠这个门控实现
+            // 「藏起来 / 再显示」。
+            if !self.in_backlog {
+                self.push_choice(&mut sprites, renderer);
+            }
 
-            // `Auto` 按钮的 `l` 动画层：压在常态图之上（`.tan` 头 priority 4385/6417，
-            // 正好夹在 `normal` 4384/6416 与 `f` 4386/6418 之间），悬停时不画（改显 `f`）。
-            self.push_auto_layer(&mut sprites, renderer);
+            // 4369..=4383 的 `.rat`：选项框之上、`TIME_WIN`/A 组按钮(4384+) 之下。
+            // 实测有 22 条 priority=4369（与 `SEL_BAR1` 同值；同 priority 的相对
+            // 顺序原版由堆地址决定，见 `docs/37` §4.2）。
+            self.push_rat_priority_range(4369, 4383, &mut sprites);
 
-            // 「等待点击」的 ▼ 闪烁三角：压在按钮栏之上、文字层之下（`docs/57`）。
+            // 中段窗口 4384..4386（`TIME_WIN` 4384 / `SEMICOLON` 4385）+ A 组按钮
+            // （normal 4384 / f 4386，`ui_buttons.rs:26-36`）+ Auto `l`(4385)。
+            sprites.extend(win_mid);
+            self.push_buttons(&mut sprites, renderer, 0, 4386);
+            self.push_auto_layer(&mut sprites, renderer, 0, 4386);
+
+            // ★ 4384..=6399 的 `.rat`（实测 372 条 BelowText 样本全部落在这里：
+            // 5201/5217/5377/5382/5409/5425/5457/5505/5633/5649/6150/6161/6166…）。
+            // 它们在 A 组按钮(4384..4386) / `TIME_WIN`(4384) 之上，但在
+            // `BS_WIN`/`TELOP_WIN`(6400)、B/C 组按钮(6416..6418)、Auto B(6417)、
+            // ▼(6416)、文字(0xF000=61440) 之下 —— 这就是 Backlog 里 5201..6166 的
+            // 作战面板 `.rat` 不再盖住 `BS_WIN` 窗底的依据。
+            self.push_rat_priority_range(4384, 6399, &mut sprites);
+
+            // 高段窗口（`BS_WIN` / `TELOP_WIN` = 6400）：模态大窗压在全部常见
+            // `.rat` 之上。Backlog 只显示 `BS_WIN`（上面 `set_visible("BS_WIN", true)`）。
+            sprites.extend(win_high);
+
+            // B/C 组按钮（normal 6416 / f 6418）、Auto `l` B 组(6417)、
+            // 「等待点击」的 ▼ 翻页光标(6416，`docs/57:730`)。
+            self.push_buttons(&mut sprites, renderer, 4387, u32::MAX);
+            self.push_auto_layer(&mut sprites, renderer, 4387, u32::MAX);
             self.push_page_cursor(&mut sprites, renderer);
+
+            // 6400..=61439 的 `.rat`：实测没有这一档（最大 6166），保留区间以让
+            // priority 空间完整覆盖；它们在窗口/按钮/▼ 之后、文字 61440 之前。
+            self.push_rat_priority_range(6400, 61439, &mut sprites);
         } else {
             // UI 关着时窗口精灵一个都不画，但 `ui_end` 必须归零 ——
             // 它被用作「文字层在 sprite 列表里的起始下标」，
             // 留着旧值会让后续的 `sprites[..ui_end]` 切片越界或错位。
             self.ui_end = 0;
+            // UI 关着：没有窗口/按钮可插，把 4353..=61439 的 `.rat` 直接接在
+            // 4352 的那段之后（`AboveUi` + `BelowText` 两档合并，语义不变）。
+            self.push_rat_priority_range(4353, 61439, &mut sprites);
         }
 
-        // `.rat` 第 3 档：4353..=4368 = UI / 名条之后。
-        // `.rat` 第 4 档：4369..61439 = 名条之上、选项与文字之前（**97% 的样本在这里**）。
-        //
-        // ⚠ **已知近似**：原版 `.rat` 对象和立绘/UI/名条混在**同一棵红黑树**里
-        // 按 priority 全局排序（`docs/37` §4.4），我们是按档插进 sprite 列表。
-        // 同一档内的相对顺序**不保证与原版一致** —— 例如 `0x3683BA0D` 同时显示的
-        // 4 层（priority 5201/5377/5409/5382）全落在这一档，它们之间的层间先后
-        // 我们复现不了。要真正等价，得让渲染器接受「每条 sprite 自带
-        // priority 并全局排序」，那是 `rt-gfx` 的改动。
-        self.push_rat_tier(rat_layer::Tier::AboveUi, &mut sprites);
-        self.push_rat_tier(rat_layer::Tier::BelowText, &mut sprites);
-
-        // 选项框：UI 之上、文字层之下（文字最后画，压在所有贴图上）。
-        //
-        // # 藏 UI 时选项框**一起消失**（原版行为，2026-12-13 更正）
-        //
-        // 这里原来写着「UI 关着时选项框仍然要画」，并注明**这是推断**。
-        // 逆完之后推断是**错的** —— 选项框就是 UI 的一部分：
-        //
-        // ```text
-        // 00423E30 (右键 sub_423E30)  状态 5..8（含 6=选项态）→ call 0x42B010(this,0)
-        // 0042B034 mov [esi+0xf148], al       ; ★ 写 UI 可见标志
-        // 0042B09B call 0x427480
-        // 0042756D call 0x42B210
-        // 0042B235 cmp esi,6 / je 0x42B267   ; 选项态分支
-        // 0042B272 call 0x4020D0             ; ShowAll(0)
-        // 004020D0 ShowAll: 遍历 bg 层(0x004020E9) + 槽位(0x00402110 ShowSlot)
-        // ```
-        //
-        // 而**选项框就是这套按钮栏**：`SEL_WIN` 是它的 bg[0]
-        // （`0x004286D7 mov [edx],eax`，num_bg = 选项数+1，`0x00427F99`），
-        // `[adv+0x148]=[adv+0x158]`（`0x0042872C/0x00428732`）。
-        // 所以 `ShowAll(0)` 会把 `SEL_WIN1/2` 与 `SEL_BAR1/2` 一起关掉。
-        //
-        // 旁证 `docs/93:199`：「最后调用 `sub_427480(new_state)` 同步隐藏或恢复
-        // 全部文本框与 A/B/C/**选项按钮**」。
-        //
-        // 另有一条「要么全藏、要么全不藏」的闸门：`sub_42B010` 在 `0x0042B021`
-        // 先查 `sub_42A360(0x10)`，只要有活跃的 `.rat`/`.tan` 槽就整体拒绝切换。
-        // 进 Backlog 时选项框也要消失：原版 `sub_425BA0` 在 `0x00425C70` 调
-        // `0x401C80 (Deactivate)` → 内部 `ShowAll(0)` 停用旧栏，再把
-        // `[adv+0x148]` 换成 `[adv+0x154]`（C 组，`0x00425C86`）；
-        // 退出时 `0x00425DBC` 用 `[adv+0x158]` 把选项栏恢复回来。
-        // 我方 `choice` 一直保留着，靠这个门控实现「藏起来 / 再显示」。
-        if self.ui_visible && !self.in_backlog {
-            self.push_choice(&mut sprites, renderer);
-        }
+        // 选项框已在上面 `if self.ui_visible` 的低段 UI（4368..4370）调用点画出
+        // （`if !self.in_backlog`）。它不再位于「全部 UI 之上」：原版 priority
+        // 4368..4370 在 A 组按钮(4384) 与全部常见 `.rat`(4369+) 之下。
+        // 隐藏条件（`!ui_visible || in_backlog`）与机器码依据见那个调用点的注释。
 
         // UI 关着就到此为止 —— 台词文字属于信息层，不画。
         //
@@ -7515,9 +7622,11 @@ impl AdvScene {
     /// 以前这段在两个 `return` 分支里各抄一份，改一处漏一处；现在只有一个收尾点，
     /// `build_sprites_appends_dialog_sprites_after_the_text_layer` 守着它。
     fn push_above_text_layers(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
-        // `.rat` 第 5 档：>= 61440 = **文字之上**（实测 385 条里没有这一档，
-        // 保留是为了 priority 空间的完整性 —— 真出现时不必改代码）。
-        self.push_rat_tier(rat_layer::Tier::AboveText, sprites);
+        // `.rat`：>= 61440 = **文字之上**（实测 385 条里没有这一档，保留是为了
+        // priority 空间的完整性 —— 与文字对象 0xF000 同 priority 的 `.rat` 原版
+        // 由指针序决定先后，这里固定在文字画布之后）。到此为止 priority 区间
+        // 0..=u32::MAX 被上述各段无缝覆盖。
+        self.push_rat_priority_range(61440, u32::MAX, sprites);
 
         // 全屏遮罩（`\gFade` / `\gFlash` / `\SceneChg` 淡变）压在**所有东西之上**。
         //
@@ -7615,15 +7724,34 @@ impl AdvScene {
         );
     }
 
-    /// 把某一档的 `.rat` 精灵追加到列表尾（= 画在这一层之上）。
+    /// 把 priority 落在 `[lo, hi]` 闭区间内的 `.rat` 精灵追加到列表尾
+    /// （= 画在已经 push 过的那些层之上）。
     ///
-    /// `rat_layer::sprites_by_tier` 每次都返回固定 5 组，这里按键找一组 ——
-    /// 5 个元素的线性查找比建 `BTreeMap` 便宜，也不会引入排序依赖。
-    fn push_rat_tier(&self, tier: rat_layer::Tier, sprites: &mut Vec<SpriteDraw>) {
-        let groups = self.rat_layer.sprites_by_tier();
-        if let Some((_, list)) = groups.into_iter().find(|(t, _)| *t == tier) {
-            sprites.extend(list);
-        }
+    /// # 为什么按真实 priority 分段，而不是复用 5 档 `Tier`
+    ///
+    /// 原版 `.rat` 对象、UI 窗口、按钮都在**同一棵红黑树**里按 priority
+    /// 全局排序（`docs/37` §4.4；`.rat` 头 `+0x10` → `obj+0x0C`）。
+    /// UI 的 priority 不是一档而是横跨 4352..6418：
+    ///
+    /// | 元素 | priority | 来源 |
+    /// |---|---:|---|
+    /// | `FACE_WIN` / `ITEM_WIN` | 4352 | T32 头（`ui_layout.rs:90-96`） |
+    /// | `TALK_WIN` / `PLACE_WIN` / `SEL_WIN1/2` / 小头像 / 名条 | 4368 | 同上；`docs/33` §2.4 实测 `0x1110` |
+    /// | 选项框 `SEL_BAR1/2` | 4369 / 4370 | `choice.rs:515-520` |
+    /// | A 组按钮（normal/f）、Auto `l` | 4384 / 4386、4385 | `ui_buttons.rs:26-36` |
+    /// | `TIME_WIN` / `SEMICOLON` | 4384 / 4385 | T32 头（`ui_layout.rs:90-96`） |
+    /// | `BS_WIN` / `TELOP_WIN` | 6400 | 同上（模态大窗） |
+    /// | B/C 组按钮（normal/f）、Auto `l`、`▼` | 6416 / 6418、6417、6416 | `ui_buttons.rs:26-36`；`docs/57:730` |
+    /// | 文字对象 | 61440 = 0xF000 | `docs/37` §4.3（`CreateTextObj` 后 `SetPriority(0xF000)`） |
+    /// | `\gFade` 遮罩 | 65535 = 0xFFFF | `docs/33` §2.4 |
+    ///
+    /// 而实测 372/382 张 `ADV_RAT` 的 priority 在 4369..6166（`rat_layer.rs`
+    /// 模块文档）—— 它们**应该**插在这些 UI 段之间：在 A 组按钮(4384..4386)
+    /// 之上、在 `BS_WIN`/`TELOP_WIN`(6400)、B/C 组按钮(6416..6418)、文字(61440)
+    /// **之下**。旧实现把整个 4369..61439 当成一档、`sprites.extend(ui)` 之后
+    /// 才 push ⇒ 5201 的作战面板 `.rat` 盖住 Backlog 的 `BS_WIN` 窗底。
+    fn push_rat_priority_range(&self, lo: u32, hi: u32, sprites: &mut Vec<SpriteDraw>) {
+        sprites.extend(self.rat_layer.sprites_in_priority_range(lo, hi));
     }
 
     /// 执行驱动排队的 `.rat` 指令。
@@ -8064,7 +8192,13 @@ impl AdvScene {
     ///
     /// * 显隐走 [`Self::button_visibility`]（Story `@1(`→A、`@0(`→B、`ShipWalk`→无）；
     /// * 状态走 [`Self::button_states`]（`ShowSlot` `0x00402130` 悬停时切 `State::Focus` `f` 图）。
-    fn push_buttons(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+    fn push_buttons(
+        &mut self,
+        sprites: &mut Vec<SpriteDraw>,
+        renderer: &mut Renderer,
+        lo: u32,
+        hi: u32,
+    ) {
         let visible = self.button_visibility();
         let states = self.button_states(visible);
         let Some(set) = self.buttons.as_ref() else {
@@ -8084,7 +8218,13 @@ impl AdvScene {
         let wanted: Vec<(String, i32, i32)> = plan
             .sprites
             .iter()
-            .filter(|s| s.icon != ui_buttons::Icon::PageCursor)
+            // 按 T32 头 priority 分段：A 组 4384/4386（`< 4400`）先画，
+            // B/C 组 6416/6418 后画；中间的 `.rat` 层由 build_sprites 插进来。
+            .filter(|s| {
+                s.icon != ui_buttons::Icon::PageCursor
+                    && s.priority >= lo
+                    && s.priority <= hi
+            })
             .map(|s| (s.resource.to_string(), s.x, s.y))
             .collect();
 
@@ -8168,7 +8308,13 @@ impl AdvScene {
     /// 层序由 push 顺序定：**在按钮栏之后**（所以盖在 `normal` 上）、
     /// 在 `▼` 与文字层之前。`.tan` 头 priority 4385 / 6417 也正说明它该夹在
     /// `normal`(+0) 与 `f`(+2) 之间 —— 悬停时它本来就不画，所以不会盖住 `f`。
-    fn push_auto_layer(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+    fn push_auto_layer(
+        &mut self,
+        sprites: &mut Vec<SpriteDraw>,
+        renderer: &mut Renderer,
+        lo: u32,
+        hi: u32,
+    ) {
         let targets = self.auto_layer_targets(self.button_visibility());
         if targets.is_empty() {
             return;
@@ -8177,7 +8323,16 @@ impl AdvScene {
             return;
         };
         let mut drew_any = false;
-        for (_group, resource) in targets {
+        for (group, resource) in targets {
+            // `pabtn03l.tan`（A 组）头 priority 4385；`pabtn13l.tan`（B 组）6417
+            // （`ui_buttons.rs:102-103`；与 `.tan` 头 `+0x14` 实测一致）。
+            let priority = match group {
+                ui_buttons::Group::A => 4385,
+                _ => 6417,
+            };
+            if priority < lo || priority > hi {
+                continue;
+            }
             if !self.auto_layer.ensure(assets, renderer, &resource) {
                 continue;
             }
@@ -8779,10 +8934,11 @@ impl AdvScene {
         for w in self.layout.windows.drain(..) {
             renderer.free_texture(w.texture);
         }
-        for (_, tier_sprites) in self.rat_layer.sprites_by_tier() {
-            for s in tier_sprites {
-                renderer.free_texture(s.texture);
-            }
+        // ★ `.rat`：按 `RatScene::ids`（每个贴图名一个句柄）释放，不是遍历
+        // 「这一帧可见的四边形」——后者会漏掉当前帧不可见对象的贴图，同一张
+        // 贴图被多个对象引用时还会重复 free。gc 队列里的退场场景也一并交出。
+        for id in self.rat_layer.drain_textures() {
+            renderer.free_texture(id);
         }
         for s in self.menu.sprites() {
             renderer.free_texture(s.texture);
@@ -8794,6 +8950,11 @@ impl AdvScene {
         // ★ 章节标题卡：按 `RatScene` 记着的句柄释放（不是按这一帧画了哪几个）。
         // 卡片刚淡出到 `Show(0)` 时一个四边形都不产出，照 `sprites()` 遍历必漏。
         if let Some(card) = self.chapter_card.as_mut() {
+            for id in card.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
+        for mut card in self.chapter_card_gc.drain(..) {
             for id in card.drain_textures() {
                 renderer.free_texture(id);
             }
@@ -16095,11 +16256,11 @@ mod tests {
             .find("match self.text_layer_action()")
             .expect("文字层三态分派必须还在");
         let ui_at = body
-            .find("sprites.extend(ui);")
-            .expect("UI 精灵（BS_WIN 窗底 + C 组按钮）的 push 点必须还在");
+            .find("sprites.extend(win_high);")
+            .expect("高段 UI 窗口（BS_WIN 窗底）的 push 点必须还在");
         assert!(
             ui_at < bar_at,
-            "红底必须压在 Backlog 背景（BS_WIN 窗底/按钮）之上 —— 它是在 UI 之后 push 的"
+            "红底必须压在 Backlog 背景（BS_WIN 窗底/按钮）之上 —— 它是在高段 UI 之后 push 的"
         );
         assert!(
             bar_at < text_at,
@@ -19275,9 +19436,16 @@ mod movie_scene_tests {
             movie_branch < cursor && build < cursor,
             "指针必须仍在最后压顶"
         );
+        let cursor_gate = sp_body
+            .find("if cursor_shown_in_frame(self.movie.is_some()) {")
+            .expect("push_cursor 必须被影片门控（原版 movie ctor Show(0) / dtor Show(1)）");
         assert!(
-            sp_body[movie_branch..].contains("self.push_cursor(&mut sprites, renderer);"),
-            "movie 分支之后必须走统一的 push_cursor"
+            movie_branch < cursor_gate && cursor_gate < cursor,
+            "movie 分支之后走受门控的 push_cursor"
+        );
+        assert!(
+            sp_body[movie_branch..].contains("if cursor_shown_in_frame(self.movie.is_some()) {"),
+            "影片在屏时不画自绘指针（2026-12-17 修正）"
         );
 
         // ---- tick(): movie 分支在 eyecatch / 章节卡之前，且播完调 retire+advance ----
@@ -20882,5 +21050,209 @@ mod eyecatch_buttons_tests {
         assert!(k.contains("eye.tick(ms)"), "eyecatch 由 eye.tick 推进");
         assert!(k.contains("self.retire_eyecatch()"), "淡出结束要 retire");
         assert!(k.contains("self.advance()"), "淡出结束要消费 deferred");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-17：层序按原版 priority 全局排序（rat 不再一律压在 UI 之上）
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod priority_layer_order_tests {
+    use super::*;
+
+    /// T32 头 priority → 窗口三段：实测值必须落在与原版一致的段里。
+    ///
+    /// 依据：`ui_layout.rs:88-96` 的实测表（ITEM_WIN/FACE_WIN 4352、
+    /// TALK_WIN/PLACE_WIN/SEL_WIN 4368、TIME_WIN 4384、SEMICOLON 4385、
+    /// BS_WIN/TELOP_WIN 6400）。
+    #[test]
+    fn window_priority_bands_match_measured_header_values() {
+        assert_eq!(window_priority_band(4352), 0, "ITEM_WIN / FACE_WIN");
+        assert_eq!(window_priority_band(4368), 0, "TALK_WIN / PLACE_WIN / SEL_WIN1/2");
+        assert_eq!(window_priority_band(4384), 1, "TIME_WIN");
+        assert_eq!(window_priority_band(4385), 1, "SEMICOLON");
+        assert_eq!(window_priority_band(6400), 2, "BS_WIN / TELOP_WIN");
+        assert_eq!(window_priority_band(u32::MAX), 2, "任何更高 priority 的窗口都压在 rat 之上");
+    }
+
+    /// ★ 源码结构护栏：`.rat` 的 priority 区间必须插在对应 UI 段之间。
+    ///
+    /// `build_sprites` 要 `&mut Renderer`（真窗口）跑不了，所以与
+    /// `build_sprites_appends_dialog_sprites_after_the_text_layer` 同一手法
+    /// 用源码顺序断言：
+    ///
+    /// * 0..=1279 → 立绘之前；1280..=4352 → 立绘之后、低段窗口之前；
+    /// * 低段窗口(`TALK_WIN` 4368 等) → 4353..=4368 rat → 选择框(4368..4370)
+    ///   → 4369..=4383 rat → 中段窗口(TIME_WIN 4384)+A 组按钮(4384..4386)；
+    /// * ★ 4384..=6399 rat（实测全部 5201..6166 的 Briefing 面板在这里）
+    ///   → **高段窗口 `win_high`（`BS_WIN`/`TELOP_WIN` 6400）** → B/C 组按钮
+    ///   (6416..6418) → ▼(6416) → 6400..=61439 rat；
+    /// * 之后才是高亮红底与文字层（`match text_layer_action()`）。
+    ///
+    /// 变异（2026-12-17）：
+    /// * 把 `sprites.extend(win_high)` 挪到 `push_rat_priority_range(4384, 6399)`
+    ///   之前（= 旧实现「rat 在全部 UI 之后」）⇒ 最后几条断言红；
+    /// * 删掉/改错 `push_rat_priority_range(4384, 6399)` 的任一边界 ⇒ 红。
+    #[test]
+    fn rat_priority_bands_are_interleaved_with_ui_in_priority_order() {
+        const SRC: &str = include_str!("mod.rs");
+        let cut = SRC.find("#[cfg(test)]").expect("mod.rs 必须有测试区");
+        let prod = &SRC[..cut];
+        let start = prod
+            .find("fn build_sprites(&mut self, renderer: &mut Renderer)")
+            .expect("`build_sprites` 必须还在");
+        let end = prod
+            .find("fn push_above_text_layers(")
+            .expect("收尾函数必须还在");
+        let body = &prod[start..end];
+        let at = |needle: &str| -> usize {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("build_sprites 里缺少 `{needle}`"))
+        };
+
+        let rat_0 = at("self.push_rat_priority_range(0, 1279, &mut sprites);");
+        let portraits = at("self.push_portraits(&mut sprites, renderer, shake);");
+        let rat_1280 = at("self.push_rat_priority_range(1280, 4352, &mut sprites);");
+        let win_low = at("sprites.extend(win_low);");
+        let rat_4353 = at("self.push_rat_priority_range(4353, 4368, &mut sprites);");
+        let choice = at("self.push_choice(&mut sprites, renderer);");
+        let rat_4369 = at("self.push_rat_priority_range(4369, 4383, &mut sprites);");
+        let win_mid = at("sprites.extend(win_mid);");
+        let btn_low = at("self.push_buttons(&mut sprites, renderer, 0, 4386);");
+        let auto_low = at("self.push_auto_layer(&mut sprites, renderer, 0, 4386);");
+        let rat_4384 = at("self.push_rat_priority_range(4384, 6399, &mut sprites);");
+        let win_high = at("sprites.extend(win_high);");
+        let btn_high = at("self.push_buttons(&mut sprites, renderer, 4387, u32::MAX);");
+        let auto_high = at("self.push_auto_layer(&mut sprites, renderer, 4387, u32::MAX);");
+        let page_cursor = at("self.push_page_cursor(&mut sprites, renderer);");
+        let rat_6400 = at("self.push_rat_priority_range(6400, 61439, &mut sprites);");
+        let bars = at("self.push_backlog_highlight_bars(&mut sprites);");
+        let text = at("match self.text_layer_action()");
+
+        assert!(rat_0 < portraits, "0..=1279 的 rat 在立绘之下");
+        assert!(portraits < rat_1280 && rat_1280 < win_low,
+            "1280..=4352 的 rat 在立绘之上、低段窗口之前");
+        assert!(win_low < rat_4353 && rat_4353 < choice,
+            "4353..=4368 的 rat 在低段窗口之后、选项框之前");
+        assert!(choice < rat_4369 && rat_4369 < win_mid,
+            "4369..=4383 的 rat 在选项框之后、中段窗口之前");
+        assert!(win_mid < btn_low && btn_low < auto_low && auto_low < rat_4384,
+            "中段窗口/TIME_WIN 与 A 组按钮(4384..4386)在 4384..=6399 rat 之前");
+        assert!(rat_4384 < win_high,
+            "★ 4384..=6399 的 rat（5201..6166 全部 Inside）必须在高段窗口 BS_WIN/TELOP_WIN(6400) 之前");
+        assert!(win_high < btn_high && btn_high < auto_high && auto_high < page_cursor,
+            "高段窗口在 B/C 组按钮与 ▼ 之前");
+        assert!(page_cursor < rat_6400 && rat_6400 < bars && bars < text,
+            "6400..=61439 的 rat 在 ▼ 之后、高亮条/文字层之前");
+        assert!(!body.contains("push_rat_tier"),
+            "旧的分档 push_rat_tier 必须已从 build_sprites 移除");
+    }
+
+    /// ★ 影片在屏不画指针；结束时恢复。纯判据 + 源码栏位一起钉。
+    ///
+    /// 原版 `sub_412E30`（构造）`CD3DCursor::Show(0)`、`sub_412F00`（析构）
+    /// `Show(1)`（GA_chs_window.c:14726-14728 / 14747-14751）。
+    #[test]
+    fn cursor_is_suppressed_only_while_a_movie_is_on_screen() {
+        assert!(!cursor_shown_in_frame(true), "影片在屏：不画自绘指针（原版 Show(0)）");
+        assert!(cursor_shown_in_frame(false), "影片不在屏：正常画指针（原版 Show(1)）");
+
+        const SRC: &str = include_str!("mod.rs");
+        let cut = SRC.find("#[cfg(test)]").expect("mod.rs 必须有测试区");
+        let prod = &SRC[..cut];
+        let start = prod
+            .find("fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {")
+            .expect("`sprites` 必须还在");
+        let body = &prod[start..];
+        let gate = body
+            .find("if cursor_shown_in_frame(self.movie.is_some()) {")
+            .expect("sprites 末尾的 push_cursor 必须被影片门控");
+        let cursor = body
+            .find("self.push_cursor(&mut sprites, renderer);")
+            .expect("push_cursor 调用必须还在");
+        assert!(gate < cursor, "先判影片门控，再 push_cursor");
+        // 影片分支本身不得 push 指针（只有末尾那一个受门控的调用点）。
+        let movie_branch_start = body.find("if self.movie.is_some() {").expect("movie 分支");
+        let movie_branch_end = body[movie_branch_start..]
+            .find("} else if self.eyecatch.is_some() {")
+            .expect("eyecatch 分支")
+            + movie_branch_start;
+        assert!(
+            !body[movie_branch_start..movie_branch_end].contains("self.push_cursor("),
+            "movie 分支里不能自己 push 指针"
+        );
+        assert_eq!(
+            body.matches("self.push_cursor(&mut sprites, renderer);").count(),
+            1,
+            "全 sprites 只有一个受门控的 push_cursor 调用点"
+        );
+    }
+
+    /// ★ `Menu::tick` 的 Ctrl ×10（原版 `0x4127F0`）。
+    ///
+    /// 本测试只做源码/签名层核对；相位推进的数值断言在 `menu.rs` 的
+    /// `ctrl_held_speeds_up_menu_enter_and_exit_animation_x10`。
+    #[test]
+    fn adv_tick_passes_ctrl_state_to_the_menu() {
+        const SRC: &str = include_str!("mod.rs");
+        let start = SRC
+            .find("if self.menu.is_open() {\n            // 原版 MENU")
+            .expect("菜单 tick 调用点必须还在");
+        let rest = &SRC[start..];
+        let off = rest
+            .find("self.menu.tick(dt, self.skip_held);")
+            .expect("menu.tick 调用必须带 Ctrl 状态");
+        assert!(
+            off < 1200,
+            "menu.tick 必须在判 menu.is_open 之后立刻调用（偏移 {off}）"
+        );
+    }
+
+    /// ★ `SkipHeld` 在进菜单分支**之前**就记账：菜单开着时 Ctrl 按下/松开
+    /// 也要更新 `self.skip_held`（旧实现只在各子层自己的 `SkipHeld` 臂里赋值，
+    /// 而菜单把 `SkipHeld` 吞掉 ⇒ `skip_held` 永远不变）。
+    #[test]
+    fn skip_held_is_recorded_even_while_the_menu_is_open() {
+        let mut scene = super::tests::make_scene(
+            "IDS0001:{\n@1(\nPage 1\n@@)\n@1(\nPage 2\n@@)\n}/",
+        );
+        scene.menu_open = true;
+        scene.menu.request_open();
+        assert!(scene.menu.is_open());
+        assert!(!scene.skip_held);
+        let pages = scene.pages_shown;
+        scene.handle(InputEvent::SkipHeld(true));
+        assert!(scene.skip_held, "菜单开着时 Ctrl 按下仍要记账（菜单 Update 自己轮询）");
+        assert_eq!(scene.pages_shown, pages, "菜单开着时 Ctrl 不得穿透去推进台词");
+        assert!(scene.menu.is_open(), "Ctrl 不关闭菜单");
+        scene.handle(InputEvent::SkipHeld(false));
+        assert!(!scene.skip_held, "菜单开着时 Ctrl 松开也要记账");
+        assert!(!scene.driver.skip_held(), "driver 的 skip_held 同步复位");
+    }
+
+    /// ★ 章节卡正常播完不能直接把贴图句柄丢掉：要进 `chapter_card_gc`，
+    /// 下一次 `sprites()` / `release_gpu` 释放（旧实现 `self.chapter_card = None`）。
+    #[test]
+    fn finished_chapter_card_goes_to_gc_instead_of_being_dropped() {
+        const SRC: &str = include_str!("mod.rs");
+        let cut = SRC.find("#[cfg(test)]").expect("测试区");
+        let prod = &SRC[..cut];
+        assert!(
+            !prod.contains("self.chapter_card = None;"),
+            "旧写法（直接丢弃卡片 ⇒ 贴图句柄泄漏）必须已删"
+        );
+        assert!(
+            prod.contains("self.chapter_card_gc.push(finished);"),
+            "章节卡播完必须进 gc 队列"
+        );
+        let sp = prod
+            .find("fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {")
+            .expect("sprites");
+        let body = &prod[sp..];
+        let sp_ready = body.find("let mut sprites = if self.movie.is_some() {").expect("分派点");
+        let gc_at = body
+            .find("for mut card in self.chapter_card_gc.drain(..) {")
+            .expect("sprites 入口必须回收 chapter_card_gc");
+        assert!(gc_at < sp_ready, "章节卡 gc 必须在绘制分派之前回收");
     }
 }

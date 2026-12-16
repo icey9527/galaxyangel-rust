@@ -848,7 +848,20 @@ impl Menu {
     }
 
     /// 推进菜单入场/退场动画；退场播完时自动关菜单恢复 ADV。
-    pub(super) fn tick(&mut self, dt: f32) {
+    ///
+    /// `ctrl_held` = 原版 `0x4127F0`（MENU/GAMEOVER 共用的 `[3] Update`，
+    /// `GA_chs_window.c:14369-14384`）里的 `GetAsyncKeyState(17) & 0x8001`：
+    /// ```c
+    /// v3 = (__int64)(a2 * 1000.0);                            // 0x4127FD 帧间隔→毫秒
+    /// if ( (GetAsyncKeyState(17) & 0x8001) != 0 ) v3 *= 10;   // 0x412812..0x412818
+    /// CGMan::UpdateObjects(v4, v3);
+    /// ```
+    /// 按住 Ctrl 时菜单 `.rat` 的入场/退场按 ×10 毫秒推进（`CGRatObj::Update`
+    /// 每次最多吃 3 tick，与 `MenuScene::advance` 的 `MAX_STEPS_PER_TICK` 同值）。
+    /// 旧实现没有这条：Esc 打开菜单后按住 Ctrl，原版会快进菜单的淡入淡出，
+    /// 我们却按正常速度播。
+    pub(super) fn tick(&mut self, dt: f32, ctrl_held: bool) {
+        let dt = if ctrl_held { dt * 10.0 } else { dt };
         let exit_done = match self.scene.as_mut() {
             Some(scene) => scene.advance(dt),
             None => false,
@@ -2020,7 +2033,7 @@ mod tests {
 
         // 推进入场到 Ready（11 帧 × 16ms = 176ms，分步喂入）
         for _ in 0..4 {
-            menu.tick(0.05);
+            menu.tick(0.05, false);
         }
         assert_eq!(menu.scene.as_ref().unwrap().phase, MenuPhase::Ready);
         assert_eq!(menu.scene.as_ref().unwrap().tick, 11);
@@ -2041,9 +2054,117 @@ mod tests {
 
         // 推进约 192ms 完成退场动画，menu 自动关闭
         for _ in 0..4 {
-            menu.tick(0.05);
+            menu.tick(0.05, false);
         }
         assert!(!menu.is_open(), "退场到达 t=23 后必须关闭菜单");
+    }
+
+    /// 合成一个 1 按钮菜单（fade_in=11 / fade_out=23 / fps=60），指定相位与当前 tick。
+    fn menu_for_ctrl_test(phase: MenuPhase, tick: u32) -> Menu {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RAT ");
+        b.extend_from_slice(&60u16.to_le_bytes()); // fps
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&25u32.to_le_bytes()); // frame
+        b.extend_from_slice(&11u16.to_le_bytes()); // fade_in
+        b.extend_from_slice(&23u16.to_le_bytes()); // fade_out
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes()); // 1 object
+        let mut rec = [0u8; 32];
+        rec[..9].copy_from_slice(b"pqbtn.t32");
+        b.extend_from_slice(&rec);
+        b.extend_from_slice(&(-1i32).to_le_bytes());
+        b.extend_from_slice(&(-1i32).to_le_bytes());
+        b.extend_from_slice(&0x3000u32.to_le_bytes());
+        b.extend_from_slice(&95i32.to_le_bytes()); // buttonID = 95 (Close)
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes()); // owner
+        b.extend_from_slice(&1u32.to_le_bytes()); // keyCount
+        let mut key = [0u8; 40];
+        key[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // diffuse
+        key[20..24].copy_from_slice(&100i32.to_le_bytes()); // stretchX
+        key[24..28].copy_from_slice(&100i32.to_le_bytes()); // stretchY
+        key[32..36].copy_from_slice(&200i32.to_le_bytes()); // ptX
+        key[36..40].copy_from_slice(&200i32.to_le_bytes()); // ptY
+        b.extend_from_slice(&key);
+
+        let rat = fmt_rat::Rat::parse(&b).expect("合成 RAT 必须合法");
+        let mut table = TextureTable::new();
+        table.insert("pqbtn.t32", 100, 40);
+        let mut button_mgr = RatButtonManager::from_rat_filtered(&rat, |o| o.button_id == 95);
+        button_mgr.set_exclusive_mode(true);
+        button_mgr.set_focus();
+        let scene = MenuScene {
+            enter_end: 11,
+            exit_end: 23,
+            phase,
+            ms_per_frame: 16,
+            tick,
+            remainder_ms: 0,
+            rat,
+            table,
+            ids: vec![None],
+            additive: vec![false],
+            prm: PrmTable::new(),
+            variant_ids: std::collections::BTreeMap::new(),
+            button_mgr,
+        };
+        Menu {
+            open: true,
+            pending_open: false,
+            scene: Some(scene),
+            buttons: vec![(95, MenuAction::Close)],
+            selected: 0,
+            pending_action: None,
+            sfx: None,
+        }
+    }
+
+    /// ★ 菜单 `.rat` 入场/退场的 Ctrl ×10（原版 MENU/GAMEOVER `[3] Update`
+    /// `0x4127F0`，`GA_chs_window.c:14369-14384`：`if (GetAsyncKeyState(17) & 0x8001)
+    /// v3 *= 10; CGMan::UpdateObjects(cman, v3)`）。
+    ///
+    /// `CGRatObj::Update` 每次最多吃 3 tick（`sub_62094A10` 的 `if (v9 >= 3) v9 = 3`），
+    /// 60 fps 下 16 ms ×10 = 160 ms → 10 tick → 钳 3。不按 Ctrl 就是 1 tick。
+    ///
+    /// 变异：去掉 `let dt = if ctrl_held { dt * 10.0 } else { dt };` ⇒ 两条
+    /// `fast` 断言红（fast 变成 1 tick，与 slow 相同）。
+    #[test]
+    fn ctrl_held_speeds_up_menu_enter_and_exit_animation_x10() {
+        // 入场：16 ms → 不按 Ctrl 1 tick，按 Ctrl 3 tick（×10 后钳到 CGRatObj 上限 3）。
+        let mut slow = menu_for_ctrl_test(MenuPhase::Entering, 0);
+        slow.tick(0.016, false);
+        assert_eq!(slow.scene.as_ref().unwrap().tick, 1, "不按 Ctrl：16 ms → 1 tick");
+        assert_eq!(slow.scene.as_ref().unwrap().phase, MenuPhase::Entering);
+
+        let mut fast = menu_for_ctrl_test(MenuPhase::Entering, 0);
+        fast.tick(0.016, true);
+        assert_eq!(
+            fast.scene.as_ref().unwrap().tick,
+            3,
+            "Ctrl 按住：16 ms × 10 = 160 ms → 10 tick 被钳到 3（原版 CGRatObj 单次上限）"
+        );
+        assert!(
+            fast.scene.as_ref().unwrap().tick > slow.scene.as_ref().unwrap().tick,
+            "Ctrl 必须比不按明显更快"
+        );
+
+        // 退场（同一条 ×10）：t=11 → 不按到 12；按 Ctrl 到 14。
+        let mut slow_exit = menu_for_ctrl_test(MenuPhase::Exiting, 11);
+        slow_exit.tick(0.016, false);
+        assert_eq!(slow_exit.scene.as_ref().unwrap().tick, 12);
+        let mut fast_exit = menu_for_ctrl_test(MenuPhase::Exiting, 11);
+        fast_exit.tick(0.016, true);
+        assert_eq!(fast_exit.scene.as_ref().unwrap().tick, 14, "Ctrl 退场同样 ×10");
+
+        // 退场在 Ctrl 下更快到达 t=23 并自动关闭。
+        let mut done = menu_for_ctrl_test(MenuPhase::Exiting, 21);
+        done.tick(0.016, true);
+        assert!(!done.is_open(), "Ctrl 下退场到 tick=23 必须关闭菜单");
+        let mut not_done = menu_for_ctrl_test(MenuPhase::Exiting, 21);
+        not_done.tick(0.016, false);
+        assert!(not_done.is_open(), "不按 Ctrl 同一帧还在退场中（t=22 < 23）");
     }
 
     // ------------------------------------------------------------------

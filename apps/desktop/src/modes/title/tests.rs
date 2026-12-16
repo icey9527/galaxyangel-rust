@@ -5132,3 +5132,198 @@ fn saveload_slot_text_layer_stays_hidden_during_entrance_then_fades_in_300ms() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 从 `sprites()` 里挑出「真正画在屏幕上的按钮」：有贴图、非纯色、非 additive、
+/// 尺寸 182×30、alpha>0（入场淡入期间也在列，只是 alpha 还没到 255）。
+fn title_button_sprites(sprites: &[rt_gfx::SpriteDraw]) -> Vec<&rt_gfx::SpriteDraw> {
+    sprites
+        .iter()
+        .filter(|s| {
+            s.solid.is_none()
+                && !s.additive
+                && s.size == Some((182.0, 30.0))
+                && s.alpha > 0
+        })
+        .collect()
+}
+
+/// 断言「这一帧提交的按钮」恰好五枚、全部完整不透明、位置/贴图句柄都对。
+///
+/// 对应原版标题 `ptscr00.rat` 静止帧（tick 59）：`ptbtn00..04.t32` 五枚按钮在
+/// `(229, 255/293/331/369/407)` 各 182×30，alpha=FF，priority 0x8110（在 ptbase
+/// 0x8000 之后，在 `.prm` 0x8200/0x8201 之前）。
+fn assert_five_opaque_title_buttons(sprites: &[rt_gfx::SpriteDraw], expected_handles: &[u32]) {
+    assert_eq!(expected_handles.len(), 5, "夹具：标题应有 5 个 ptbtn 对象");
+    let buttons = title_button_sprites(sprites);
+    assert_eq!(
+        buttons.len(),
+        5,
+        "标题静止帧必须提交 5 枚按钮，实际 {}：{:?}",
+        buttons.len(),
+        sprites
+            .iter()
+            .map(|s| (s.texture.0, s.x, s.y, s.size, s.alpha, s.solid, s.additive))
+            .collect::<Vec<_>>()
+    );
+    let mut by_y: Vec<(u32, &rt_gfx::SpriteDraw)> =
+        buttons.iter().map(|s| (s.y as u32, *s)).collect();
+    by_y.sort_by_key(|(y, _)| *y);
+    assert_eq!(
+        by_y.iter().map(|(y, _)| *y).collect::<Vec<_>>(),
+        vec![255, 293, 331, 369, 407],
+        "五枚按钮的 y 坐标"
+    );
+    for ((y, s), want) in by_y.iter().zip(expected_handles) {
+        assert_eq!(s.x, 229.0, "按钮 y={y} 的 x");
+        assert_eq!(s.size, Some((182.0, 30.0)), "按钮 y={y} 的尺寸");
+        assert_eq!(s.alpha, 255, "按钮 y={y} 在静止帧必须完整不透明（不是半透明/没淡入完）");
+        assert!(!s.additive, "按钮 y={y} 是普通 alpha 混合，不是 additive");
+        assert!(s.solid.is_none(), "按钮 y={y} 必须是有贴图的四边形，不是纯色块");
+        assert_eq!(
+            s.texture.0, *want,
+            "按钮 y={y} 的贴图句柄必须是自己的 base 贴图（ptbtn0N.t32），不是 solid 哨兵/别的对象"
+        );
+    }
+    // 底图排在最前（priority 0x8000 < 0x8110），且确实是 640×480 全屏那张。
+    let bg = &sprites[0];
+    assert_eq!(bg.size, Some((640.0, 480.0)), "第一枚必须是 640×480 底图 ptbase.tbm");
+    assert_eq!(bg.alpha, 255);
+    assert_eq!(bg.texture.0, 1000, "底图句柄（real_scene 的第 0 个非 .prm 对象）");
+}
+
+/// ★ 核心回归（生产首进路径）：`windowed_game::on_ready` 走的是
+/// `SceneState::new(loaded, None, true)` → `enter_submode()` → `start_logo_movie()`
+/// → 每帧 `frame_sprites(dt)`（内部 `advance_by` → `prepare_gpu` → `sprites`）。
+/// 这里照同序推进真实 `ptscr00.rat`：LOGO_MOVIE 播完 → 入场从 tick 0 淡入 →
+/// tick 59 停下时这一帧**必须提交五枚完整可见的按钮**。
+///
+/// 修的是「标题画面只有底图没有按钮」（用户 2026-12-17 反馈）。无 GPU 夹具断言的是
+/// **提交给渲染器的精灵列表**（句柄/坐标/尺寸/alpha/additive/solid），不是屏幕像素。
+#[test]
+fn real_title_after_logo_movie_submits_five_opaque_buttons_at_rest() {
+    let Some(assets) = real_assets() else { return };
+    let scene = real_scene(&assets, "ptscr00.rat");
+    let names = rt_rat_scene::collect_textures(&scene.rat);
+    let expected: Vec<u32> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.to_ascii_lowercase().starts_with("ptbtn"))
+        .map(|(i, _)| 1000 + i as u32)
+        .collect();
+    assert_eq!(
+        expected,
+        vec![1003, 1004, 1005, 1006, 1007],
+        "ptscr00.rat 的按钮对象必须恰好是 ptbtn00..04 五张贴图"
+    );
+
+    let mut state = super::state::SceneState::new(scene, None, true);
+    state.enter_submode();
+    assert!(state.start_logo_movie(), "首进标题（req[3]==0）必须先播 LOGO_MOVIE");
+    assert!(state.movie_active());
+    assert!(
+        state.sprites().is_empty(),
+        "影片在屏时代替标题提交的是影片贴图，标题精灵一个都不该有"
+    );
+
+    let mut frames = 0;
+    while state.movie_active() && frames < 600 {
+        state.advance_by(1.0 / 60.0);
+        frames += 1;
+    }
+    assert!(!state.movie_active(), "LOGO_MOVIE 应在 600 帧内播完");
+    assert_eq!(
+        state.tick_for_test(),
+        0,
+        "影片播完后标题才从 tick 0 起步（原版 SetEffect(1) 入场）"
+    );
+    assert!(state.playing_for_test(), "影片结束后标题入场时间轴必须开始推进");
+
+    // 入场刚开始（tick 0）：三枚 = 底图 + logo 闪光层 + 白色 additive .prm；没有按钮。
+    let opening = state.sprites();
+    assert_eq!(
+        opening.len(),
+        3,
+        "tick 0 应为 ptbase + pteff03 + pteff01.prm：{:?}",
+        opening.iter().map(|s| (s.texture.0, s.alpha, s.solid)).collect::<Vec<_>>()
+    );
+    assert!(
+        title_button_sprites(&opening).is_empty(),
+        "tick 0 还不该有按钮（原版 tick 41 起才错峰淡入）"
+    );
+
+    for _ in 0..120 {
+        state.advance_by(1.0 / 60.0);
+    }
+    assert_eq!(state.tick_for_test(), 59, "标题应停在静止帧 tick 59（rest_tick）");
+    assert!(!state.playing_for_test(), "到静止帧后时间轴必须停住");
+    assert!(!state.movie_active());
+
+    let sprites = state.sprites();
+    assert_five_opaque_title_buttons(&sprites, &expected);
+    assert!(
+        sprites.iter().all(|s| s.solid.is_none()),
+        "tick 59 时 .prm 全透明（pteff02 的 A 到 tick 83 仍为 0），不该提交实心遮罩压住按钮"
+    );
+    assert_eq!(sprites.len(), 6, "静止帧恰好 6 枚：ptbase + 5 枚按钮");
+}
+
+/// ★ 核心回归（`enter_title(..., play_logo_movie=false)` 路径）：ESC 菜单 GoTitle /
+/// `\Exit(4)` 回标题时**不播 LOGO_MOVIE**，直接 `SceneState::new(loaded, None, true)`
+/// → `enter_submode()` → `prepare_gpu()` → 每帧 `frame_sprites`。
+/// 这条路径没有「影片结束回调」可以依赖：入场必须从 tick 0 自己推进到 59。
+/// 另外钉住入场期的两个语义：
+/// * tick 0..59 期间 `entrance_in_progress()` 为真 → 点击被吞（与 `SetEffect(1)` 一致）；
+/// * 按钮在 tick 41 之后逐枚淡入（不是一开始就全不透明，也不是永远不出现）。
+#[test]
+fn real_title_enter_title_without_logo_movie_shows_five_buttons_after_entrance() {
+    let Some(assets) = real_assets() else { return };
+    let scene = real_scene(&assets, "ptscr00.rat");
+    let names = rt_rat_scene::collect_textures(&scene.rat);
+    let expected: Vec<u32> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.to_ascii_lowercase().starts_with("ptbtn"))
+        .map(|(i, _)| 1000 + i as u32)
+        .collect();
+
+    let mut state = super::state::SceneState::new(scene, None, true);
+    state.enter_submode(); // enter_title(..., false)：不 start_logo_movie
+    assert!(!state.movie_active(), "回标题（req[3]!=0）不播 LOGO_MOVIE");
+    assert_eq!(state.tick_for_test(), 0);
+    assert!(state.entrance_in_progress_for_test(), "入场期必须屏蔽点击");
+
+    let opening = state.sprites();
+    assert!(title_button_sprites(&opening).is_empty(), "tick 0 无按钮");
+    assert_eq!(opening.len(), 3);
+
+    // 推进到入场中段：按钮应已有部分淡入（0 < alpha < 255），但还没有任何一枚到 255。
+    let mut mid: Option<(u32, Vec<(u32, u8)>)> = None;
+    for _ in 0..120 {
+        state.advance_by(1.0 / 60.0);
+        let t = state.tick_for_test();
+        if t >= 45 && t < 59 && mid.is_none() {
+            let alphas = title_button_sprites(&state.sprites())
+                .iter()
+                .map(|s| (s.y as u32, s.alpha))
+                .collect::<Vec<_>>();
+            mid = Some((t, alphas));
+            break;
+        }
+    }
+    let Some((t, alphas)) = mid else { panic!("入场应在 120 帧内走过 tick 45") };
+    assert!(!alphas.is_empty(), "tick {t} 按钮应已开始淡入");
+    assert!(
+        alphas.iter().any(|(_, a)| *a > 0 && *a < 255),
+        "tick {t} 应有半透明按钮（错峰淡入中）：{alphas:?}"
+    );
+
+    for _ in 0..120 {
+        state.advance_by(1.0 / 60.0);
+    }
+    assert_eq!(state.tick_for_test(), 59);
+    assert!(!state.playing_for_test());
+    assert!(!state.entrance_in_progress_for_test(), "到静止帧后点击应恢复");
+    let sprites = state.sprites();
+    assert_five_opaque_title_buttons(&sprites, &expected);
+    assert_eq!(sprites.len(), 6, "静止帧恰好 6 枚：ptbase + 5 枚按钮");
+}

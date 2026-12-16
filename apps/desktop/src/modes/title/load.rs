@@ -711,3 +711,50 @@ mod tests {
         assert!(priorities.is_empty(), "没进表就没有优先级");
     }
 }
+
+/// 真实资源的贴图护栏（无 GPU）：标题底图与五枚按钮的**常态**贴图必须能从容器
+/// 解码出来、尺寸正确、像素非空。
+///
+/// 为什么要有它：`load_scene_with_assets` 对解不开的贴图是「记一条诊断、ids 里塞
+/// `None`、继续加载」—— 于是贴图坏了会让 `push_scene_sprites` 静默 `continue`
+/// （按钮消失但命中表还在 → 「能点但没按钮」）。这条测试把「解码这一步对真实
+/// `ptscr00.rat` 的六张图都必须成功且像素非空」钉死。
+#[cfg(test)]
+mod real_title_texture_tests {
+    use super::*;
+
+    fn real_assets() -> Option<Assets> {
+        if !fmt_hub::data_dir().is_dir() {
+            return None;
+        }
+        Assets::open_default().ok()
+    }
+
+    #[test]
+    fn real_title_button_textures_decode_to_nonempty_pixels() {
+        let Some(assets) = real_assets() else { return };
+        for (name, w, h) in [
+            ("ptbase.tbm", 640u32, 480u32),
+            ("ptbtn00.t32", 182, 30),
+            ("ptbtn01.t32", 182, 30),
+            ("ptbtn02.t32", 182, 30),
+            ("ptbtn03.t32", 182, 30),
+            ("ptbtn04.t32", 182, 30),
+        ] {
+            let (dw, dh, prio, surf) = decode_one(&assets, name)
+                .unwrap_or_else(|e| panic!("{name} 解码失败：{e}"))
+                .unwrap_or_else(|| panic!("{name} 应当是贴图（不是 .prm/.tan）"));
+            assert_eq!((dw, dh), (w, h), "{name} 尺寸");
+            assert_eq!((surf.width, surf.height), (w, h), "{name} Surface 尺寸");
+            assert_eq!(surf.pixels.len(), (w * h * 4) as usize, "{name} 像素字节数");
+            let nonzero = surf.pixels.chunks_exact(4).filter(|p| p[3] != 0).count();
+            assert!(
+                nonzero > (w * h / 2) as usize,
+                "{name}: alpha 非零像素只有 {nonzero}/{}（贴图没解出来？）",
+                w * h
+            );
+            // 按钮 priority 0x8110、底图 0x8000（原版头里的值）；`prio` 只打印不硬断言。
+            let _ = prio;
+        }
+    }
+}
