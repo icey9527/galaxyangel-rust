@@ -1,5 +1,11 @@
 # 115 · 游戏内 SAVELOAD 叠层「只显示背景按钮、闪一下」——入场帧定格对齐标题路径
 
+> ⚠ **2026-12-16 20:55 已推翻（见 [docs/117](117-SAVELOAD入场动画还原与全界面转场审计.md)）**：
+> 本文「把叠层定格到静止帧」的修复方向是**错的**。用户 20:22 反馈：入场动画是进入 SAVELOAD
+> 模式的**固定动画**，标题入口与 ESC 菜单入口应该一样、都该播。本文引用的 `windowed_title`
+> 只是 `--debug title` 截图预览（默认 `play=false`），不是真实标题入口（`windowed_game` 用
+> `play=true`）。`5ab4cc9` 的 title 改动已全部还原，下面保留为历史记录，**不要再按本文定格叠层**。
+
 日期：2026-12-16　任务：`p7-overlay-saveload`（timeline tree `tree-847974de4435f352`）
 范围：`apps/desktop/src/modes/title/{mod.rs,state.rs,tests.rs}`
 

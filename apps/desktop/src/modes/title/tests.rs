@@ -4420,24 +4420,29 @@ fn real_album_play_movie_starts_full_screen_movie_and_returns_to_album() {
 }
 
 // ---------------------------------------------------------------------------
-// 游戏内 SAVELOAD 叠层（`windowed_game` 的 `OpenAdvOverlay` → `Overlay` 阶段）
+// SAVELOAD 入场动画：标题入口与游戏内叠层必须走同一条 `SetEffect(1)` 时间轴
+// （docs/117 推翻 docs/115 的「叠层定格到静止帧」）
 // ---------------------------------------------------------------------------
 //
-// 维护者实测（2026-12-16）：「转场存档界面……只显示了背景按钮，什么都没了，而且一闪而过」。
-//
-// 复现（纯状态层）：`OpenAdvOverlay` 用 `SceneState::new(loaded, None, true)` 起 SAVELOAD
-// （tick=0, play_anims=true）。真实 `pfscr10.rat` / `pfscr00.rat` 的入场段（tick 0..17）：
-//   tick 0..7   `pfeff00.PRM` 全黑遮罩（alpha 从 FF 淡到 00）
-//   tick 8..17  只剩 `pfbase` 背景 + 11 个槽位按钮；`pfwin`（yaw -90）、`pfttl1`（alpha 0）、
-//               `pfbtn01`（alpha 0）还没出现；槽位文字层 `revealed=false`
-//   tick >= 17  槽位文字才开始 300ms 淡入（`advance_by` 的 slot_text 分支）
-// 入场期间 `click_button`/`confirm`/`request_cancel` 的入场门禁还把一切输入吞掉。
-// 标题路径（`windowed_title` 默认 `play=false`）用 `initial_tick` 钉在 `rest_tick`，没有这段。
-// ⇒ 叠层在 `prepare_gpu` 之后调 `finish_saveload_entrance()`：tick=rest_tick、停播、文字立刻可见。
+// 原版依据：
+// * 标题按钮 2（读档）：`sub_41AD20` case 2 写请求 `{type=12, sub=3, stage=1, payload=0}`
+//   （`GA_chs_window.c` 伪 C `v6 = 12; v7 = 3`，`this[1]+796` 四元组）；
+//   游戏内暂停菜单 `sub_40E420` 的 `'h'`（读档）写的是**同一个** `{12,3,1,0}`
+//   （`sub_40B210(this, 12, 3, 0)`），`'i'`（存档）写 `{13,2,1,0}`。⇒ 两条入口进的是
+//   同一个 director 类 / 同一张 `.rat`（`pfscr00.rat` / `pfscr10.rat`）。
+// * `CGRatObj::Open`（`0x620942D0`）末尾无条件 `SetEffect(1)`（`0x62094847 push 0` →
+//   `0x62092F60` 禁按钮，见 anim.rs），没有「从哪里进来就跳过入场」的分支。
+// * `sub_416030`（`18501`）：`IsShow`（`tick >= 17`）后槽位文本各 `SetEffect(1, 300)`
+//   淡入（`docs/97` §4.4 第 9 条）；`sub_416120`：`flags & 8 == 0`（入场没完）时 Esc
+//   静默忽略。
+// ⇒ 我方两条路径都必须是 `SceneState::new(loaded, None, true)`：tick=0、playing=true、
+//   play_anims=true。
 
 /// 造一个「游戏内 SAVELOAD 叠层」状态：与 `windowed_game` 的 `OpenAdvOverlay` 同序初始化
 /// （`SceneState::new(loaded, None, true)` → `set_overlay_mode(true)` → `enter_submode()`
-/// → `build_slot_overlay()`（`prepare_gpu` 的纯软件一半）→ `finish_saveload_entrance()`）。
+/// → `build_slot_overlay()`（`prepare_gpu` 里不碰 GPU 的那一半））。
+///
+/// **没有**任何「跳到静止帧」的调用：原版进入 SAVELOAD 一律从 tick 0 播入场。
 fn overlay_saveload_state(
     assets: &Assets,
     name: &str,
@@ -4449,29 +4454,48 @@ fn overlay_saveload_state(
     state.set_overlay_mode(true);
     state.enter_submode();
     state.build_slot_overlay();
-    state.finish_saveload_entrance();
     state
 }
 
-/// ★ 叠层 SAVELOAD 打开后必须**立刻**是完整静止帧：tick=rest_tick、槽位文字层可见、
-/// 与标题路径（`play=false` 定格）提交同一批非加法图层，且此后 90 帧不会自己退出。
-#[test]
-fn overlay_saveload_opens_complete_at_rest_and_does_not_exit_by_itself() {
-    use rt_gfx::TextureId;
+/// 比较两帧提交的普通（非加法）图层用的键：贴图句柄、位置、尺寸、alpha。
+type PlainLayerKey = (u32, i32, i32, Option<(i32, i32)>, u8);
 
+fn plain_layer_keys(v: &[rt_gfx::SpriteDraw]) -> Vec<PlainLayerKey> {
+    v.iter()
+        .filter(|s| !s.additive)
+        .map(|s| {
+            (
+                s.texture.0,
+                s.x as i32,
+                s.y as i32,
+                s.size.map(|(w, h)| (w as i32, h as i32)),
+                s.alpha,
+            )
+        })
+        .collect()
+}
+
+/// ★ 游戏内 SAVELOAD 叠层（Load 与 Save）：打开时就是入场起点 —— tick=0、playing=true、
+/// play_anims=true；先播全黑遮罩（`pfeff00.PRM`）→ 窗口框/标题/返回键淡入，到 `fade_in=17`
+/// 才停在静止帧（与标题入口的定格帧逐项相同）；此后 90 帧没有输入不会自行退出。
+#[test]
+fn overlay_saveload_opens_at_tick_zero_plays_entrance_and_does_not_exit_by_itself() {
     let Some(assets) = real_assets() else { return };
-    let dir = layer2_dir("overlay_saveload_open");
+    let dir = layer2_dir("overlay_saveload_entrance");
 
     for name in ["pfscr10.rat", "pfscr00.rat"] {
         let mut state = overlay_saveload_state(&assets, name, &dir);
-        assert_eq!(
-            state.tick_for_test(),
-            state.rest_tick_for_test(),
-            "{name}: 叠层打开后必须已在静止帧（否则就是入场段「只有背景按钮」）"
-        );
-        assert_eq!(state.tick_for_test(), 17, "{name}: rest_tick = fade_in = 17");
 
-        // 槽位内容：表已扫过（真实存档目录 / 临时目录都行：条数按扫描结果），文字层有字形。
+        // ★ 打开时必须是入场起点（docs/115 的「打开即 tick=rest」是错的，已还原）。
+        assert_eq!(state.tick_for_test(), 0, "{name}: 叠层必须从 tick=0 播入场");
+        assert_eq!(state.rest_tick_for_test(), 17, "{name}: rest_tick = fade_in = 17");
+        assert!(state.play_anims_for_test(), "{name}: 叠层必须启用原版 .rat 进退场动画");
+        assert!(state.playing_for_test(), "{name}: 打开时时间轴必须正在推进");
+        assert!(state.entrance_in_progress(), "{name}: 打开时入场动画尚未播完");
+        assert_eq!(state.scene_name(), name, "{name}: 场景名");
+
+        // 槽位内容：11 行都画出来（文字层由 refresh_slot_text 在 tick>=rest 后才 revealed，
+        // 再 300ms 淡入；见 docs/97 §4.4 第 9 条与 docs/117）。
         let table = state.slot_table().expect("叠层已扫过 11 槽").clone();
         let lines = super::saveload::text_format::slot_text_lines(&table);
         assert_eq!(lines.len(), 11, "{name}: 必须真有 11 行槽位内容");
@@ -4482,60 +4506,75 @@ fn overlay_saveload_opens_complete_at_rest_and_does_not_exit_by_itself() {
             );
         }
 
-        // 槽位文字层：入场起点是 (revealed=false, fade_secs=0.0)（与 refresh_slot_text 同形），
-        // `finish_saveload_entrance` 之后必须变成（已显现, 0.3 ⇒ alpha 255），否则 `push_overlays`
-        // 根本不提交这张 640×480 文字层。
-        state.install_slot_text_layer_for_test(TextureId(0xFFFF_0000));
-        // 真实顺序是 prepare_gpu（upload 出这个层，revealed=false）→ finish_saveload_entrance()。
-        state.finish_saveload_entrance();
-        assert_eq!(
-            state.slot_text_state_for_test(),
-            Some((true, 0.3)),
-            "{name}: 叠层文字层要首帧可见（revealed + 满 alpha），不是等 tick>=rest 再淡入"
+        // t=0：入场遮罩是全屏黑（pfeff00.PRM，diffuse FF000000，见 docs/115 §2 实测表 / probe_rat）。
+        let entrance_sprites = state.sprites();
+        assert!(!entrance_sprites.is_empty(), "{name}: t=0 至少要有入场遮罩可画");
+        let solids = solid_sprites(&entrance_sprites);
+        assert!(
+            solids.iter().any(|s| s.solid == Some([0, 0, 0, 0xFF])),
+            "{name}: t=0 必须是全黑入场遮罩（实际 solids={:?}）",
+            solids.iter().map(|s| s.solid).collect::<Vec<_>>()
         );
-        let with_text = state.sprites();
-        let text = with_text
-            .iter()
-            .find(|s| s.texture == TextureId(0xFFFF_0000))
-            .expect("槽位文字层必须出现在提交列表里");
-        assert_eq!(text.alpha, 255, "{name}: 槽位文字必须完全不透明（不是淡入中的 0）");
-        assert_eq!((text.x, text.y), (0.0, 0.0), "{name}: 文字层左上角对齐");
 
-        // 与标题路径对比：`SceneState::new(real_scene, None, false)` 是 `windowed_title`
-        // 的定格态（tick=rest=17）。非加法图层（背景/窗口框/标题/槽位按钮/返回键）必须逐项一致
-        // —— 也就是「标题主菜单读档能看到的完整画面」，叠层第一帧就得是同一张。
+        // 入场期间 Esc 被静默忽略（sub_416120：flags & 8 == 0）—— 不是「按了没反应」的 bug，
+        // 而是原版入场门禁。它同时也证明此刻确实还在入场段。
+        assert_eq!(state.request_cancel(), None, "{name}: 入场期 Esc 不返回值");
+        assert!(!state.is_fading_out(), "{name}: 入场期 Esc 不得起退场");
+
+        // 逐帧推进：tick 单调前进，入场期不会自行退出；到 fade_in=17 停驻。
+        let mut frames = 0;
+        let mut previous = state.tick_for_test();
+        while state.entrance_in_progress() {
+            state.advance_by(1.0 / 60.0);
+            frames += 1;
+            assert!(frames < 200, "{name}: 入场时间轴没有推进（死循环）");
+            let now = state.tick_for_test();
+            assert!(now >= previous, "{name}: tick 不得倒退（{previous}→{now}）");
+            previous = now;
+            assert_eq!(
+                state.take_overlay_exit(),
+                None,
+                "{name}: 入场期不得自行请求退出叠层"
+            );
+        }
+        assert!(frames > 0, "{name}: 必须真的播过入场帧（不能一开就停在 rest）");
+        assert_eq!(state.tick_for_test(), 17, "{name}: 入场终点 = fade_in = 17");
+        assert!(!state.playing_for_test(), "{name}: 到 rest_tick 后时间轴停驻");
+        assert_eq!(state.take_overlay_exit(), None, "{name}: 入场播完也不得自行退出");
+
+        // 静止帧：非加法图层必须与标题入口的 SAVELOAD（`play=false` 的定格参考态，
+        // tick=rest=17）逐项一致 —— 窗口框 pfwin / 标题 pfttl1 / 返回键 pfbtn01 /
+        // 11 槽按钮都在。
         let mut title_ref = super::state::SceneState::new(real_scene(&assets, name), None, false)
             .with_save_dir(&dir)
             .with_silent_audio();
         title_ref.enter_submode();
-        assert_eq!(title_ref.tick_for_test(), 17, "{name}: 标题路径定格在 rest_tick");
-        let key = |v: &[rt_gfx::SpriteDraw]| -> Vec<(u32, i32, i32, Option<(i32, i32)>, u8)> {
-            v.iter()
-                .filter(|s| !s.additive)
-                .map(|s| {
-                    (
-                        s.texture.0,
-                        s.x as i32,
-                        s.y as i32,
-                        s.size.map(|(w, h)| (w as i32, h as i32)),
-                        s.alpha,
-                    )
-                })
-                .collect()
-        };
-        let mut overlay_plain = state.sprites();
-        overlay_plain.retain(|s| s.texture != TextureId(0xFFFF_0000)); // 去掉测试注入的文字层
+        assert_eq!(title_ref.tick_for_test(), 17, "{name}: 标题入口定格在 rest_tick");
+        assert!(
+            !title_ref.play_anims_for_test(),
+            "{name}: 前提：play=false 的定格参考态没有入场"
+        );
+        let rest_sprites = state.sprites();
+        let rest_plain = plain_layer_keys(&rest_sprites);
         assert_eq!(
-            key(&overlay_plain),
-            key(&title_ref.sprites()),
-            "{name}: 叠层静止帧的非加法图层必须与标题路径定格帧逐项相同（窗口框/标题/返回键/槽位按钮都在）"
+            rest_plain,
+            plain_layer_keys(&title_ref.sprites()),
+            "{name}: 叠层播完入场后的静止帧必须与标题入口的 SAVELOAD 逐项相同"
+        );
+        assert!(!rest_plain.is_empty(), "{name}: 静止帧不能是空的");
+        // 入场帧与静止帧确实不同（t=0 还有黑遮罩；否则「入场」就是假的）。
+        assert_ne!(
+            plain_layer_keys(&entrance_sprites),
+            rest_plain,
+            "{name}: t=0 的入场帧不得已经等于静止帧（那就是跳过入场了）"
         );
         assert!(
-            !key(&overlay_plain).is_empty(),
-            "{name}: 静止帧不能是空的"
+            solid_sprites(&rest_sprites).is_empty(),
+            "{name}: 到 rest_tick 遮罩 alpha 应已归零，不再提交纯色四边形"
         );
 
-        // 不是立刻退出：打开后连续 90 帧（1.5s）没有任何输入 ⇒ take_overlay_exit 恒为 None。
+        // 不是立刻退出：静止后连续 90 帧（1.5s）没有任何输入 ⇒ take_overlay_exit 恒为 None，
+        // tick 停在静止帧不越过。
         for frame in 0..90 {
             state.advance_by(1.0 / 60.0);
             let _ = state.sprites();
@@ -4551,9 +4590,11 @@ fn overlay_saveload_opens_complete_at_rest_and_does_not_exit_by_itself() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// ★ 打开后的「取消」语义：Esc/返回键在根叠层场景先播 `SetEffect(2)` 退场（`exit_fade_tick`=50），
-/// **不是**立刻退出；播完由宿主 `apply_pending` 置 `exit_requested` → `take_overlay_exit()`
-/// 返回 `BackToParent`（host 据此发 `OverlayBackToAdv`，把挂起的 ADV 会话原样接回）。
+/// ★ 打开后的「取消」语义：入场期 Esc 被忽略（`sub_416120` flags&8==0）；入场播完
+/// （tick=17）后 Esc/返回键在根叠层场景先播 `SetEffect(2)` 退场（`exit_fade_tick`=50），
+/// **不是**立刻退出；播完由宿主 `apply_pending` 置 `exit_requested` →
+/// `take_overlay_exit()` 返回 `BackToParent`（host 据此发 `OverlayBackToAdv`，把挂起的
+/// ADV 会话原样接回）。
 #[test]
 fn overlay_saveload_cancel_returns_to_parent_after_fade_not_instantly() {
     use super::state::{OverlayExit, SceneState};
@@ -4562,7 +4603,22 @@ fn overlay_saveload_cancel_returns_to_parent_after_fade_not_instantly() {
     let dir = layer2_dir("overlay_saveload_cancel");
 
     let mut state = overlay_saveload_state(&assets, "pfscr10.rat", &dir);
+    assert_eq!(state.tick_for_test(), 0, "前提：刚打开还在入场起点");
     assert_eq!(state.take_overlay_exit(), None, "前提：刚打开没有退出请求");
+
+    // 入场期 Esc：sub_416120 要 (flags & 8) != 0 才响应；入场没完 ⇒ 静默忽略。
+    assert_eq!(state.request_cancel(), None, "入场期 Esc 不排 Pop，也不退出");
+    assert!(!state.is_fading_out(), "入场期 Esc 不得起退场");
+    assert!(!state.is_fading_out_to_exit(), "入场期 Esc 不得挂起 pending_exit");
+
+    // 把入场播完（tick 0 → fade_in=17）。
+    let mut guard = 0;
+    while state.entrance_in_progress() {
+        state.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 200, "入场时间轴没有推进（死循环）");
+    }
+    assert_eq!(state.tick_for_test(), 17, "入场播完停在 fade_in=17");
 
     // Esc：根叠层（history 空）→ request_exit_with_fade（play_anims=true ⇒ 先淡出）。
     assert_eq!(
@@ -4570,7 +4626,8 @@ fn overlay_saveload_cancel_returns_to_parent_after_fade_not_instantly() {
         None,
         "根叠层 Esc 不排 Pop（没有上级场景），而是请求退出叠层"
     );
-    assert!(state.is_fading_out_to_exit(), "Esc 后应进入 SetEffect(2) 退场");
+    assert!(state.is_fading_out(), "Esc 后应进入 SetEffect(2) 退场");
+    assert!(state.is_fading_out_to_exit(), "Esc 后应挂起 pending_exit");
     assert!(
         state.waiting_for_exit_fade_for_test(),
         "退场门禁应先挡住切换（不是一按就退）"
@@ -4615,37 +4672,323 @@ fn overlay_saveload_cancel_returns_to_parent_after_fade_not_instantly() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// ★ 结构护栏：`OpenAdvOverlay` 处理 Load/Save 时必须在 `prepare_gpu` 之后调
-/// `finish_saveload_entrance()`（否则槽位文字层还没上传，revealed 永远是入场起点）。
+/// ★ 结构护栏：`OpenAdvOverlay` 必须以 `SceneState::new(loaded, None, true)` 打开叠层
+/// （tick=0、play_anims=true、入场从 0 播），且**不得**再有任何「定格到静止帧」的捷径；
+/// `adopt_scene` / `apply_pending` 的模态必须继承 `self.play_anims`；真实标题入口
+/// （`windowed_game` 的 `on_ready` 与 `enter_title`）都传 `true`（`--debug title` 的
+/// `windowed_title` 默认 `play=false` 只是定格预览，不是玩家路径）。
 #[test]
-fn open_adv_overlay_pins_saveload_to_rest_after_gpu_prepare() {
+fn open_adv_overlay_starts_saveload_at_tick_zero_with_entrance_animations() {
     let src = include_str!("mod.rs");
     let handler = slice_between(
         src,
         "PhaseTransition::OpenAdvOverlay { request } => {",
         "PhaseTransition::OverlayBackToAdv => {",
     );
-    assert!(
-        handler.contains("router::SceneKind::Load | router::SceneKind::Save"),
-        "只有 Load / Save 叠层需要钉在静止帧（Config/Album/Dialog 的入场不动）"
-    );
+    let create = handler
+        .find("let mut state = SceneState::new(loaded, None, true);")
+        .expect("OpenAdvOverlay 必须以 SceneState::new(loaded, None, true) 打开（tick=0/play_anims=true）");
+    let submode = handler
+        .find("state.enter_submode();")
+        .expect("OpenAdvOverlay 仍要 enter_submode");
     let prepare = handler
         .find("state.prepare_gpu(renderer)")
         .expect("OpenAdvOverlay 仍要 prepare_gpu");
-    let pin = handler
-        .find("state.finish_saveload_entrance()")
-        .expect("OpenAdvOverlay 必须在 prepare_gpu 之后调 finish_saveload_entrance()");
     assert!(
-        prepare < pin,
-        "finish_saveload_entrance 必须在 prepare_gpu（槽位文字层 upload）之后"
+        create < submode && submode < prepare,
+        "顺序必须是 造状态 → enter_submode → prepare_gpu"
     );
-    let state_src = include_str!("state.rs");
-    let body = slice_between(
-        state_src,
-        "pub(super) fn finish_saveload_entrance(&mut self) {",
-        "/// 注入来自 `ADV` 的实时进度快照",
-    );
-    for must in ["self.tick = self.rest_tick", "self.playing = false", "layer.revealed = true", "layer.fade_secs = 0.3"] {
-        assert!(body.contains(must), "finish_saveload_entrance 缺 {must:?}");
+    for forbidden in [
+        "finish_saveload_entrance",
+        "self.tick = self.rest_tick",
+        "initial_tick(",
+    ] {
+        assert!(
+            !handler.contains(forbidden),
+            "OpenAdvOverlay 不得再跳过/定格入场（发现 {forbidden:?}）"
+        );
     }
+    assert!(
+        !handler.contains("SceneKind::Load | router::SceneKind::Save"),
+        "Load/Save 不再有「跳入场」的专门分支"
+    );
+
+    let state_src = include_str!("state.rs");
+    for forbidden in [
+        "fn finish_saveload_entrance",
+        "slot_text_state_for_test",
+        "install_slot_text_layer_for_test",
+    ] {
+        assert!(
+            !state_src.contains(forbidden),
+            "为错误定格加的 {forbidden:?} 必须已删除（docs/117）"
+        );
+    }
+    // 入场三要素：`SceneState::new` 的 play_anims 判据、槽位文字层到 rest 才 revealed
+    // 再 300ms 淡入、入场期请求不响应。任一被改掉都会让两条入口不再同播入场。
+    assert!(
+        state_src.contains("play_anims: play && tick.is_none(),"),
+        "SceneState::new 必须保留 play_anims = play && tick.is_none()"
+    );
+    let refresh = slice_between(
+        state_src,
+        "fn refresh_slot_text(&mut self, renderer: &mut Renderer) {",
+        "/// 重扫 11 个存档槽",
+    );
+    assert!(
+        refresh.contains("let ready = !self.play_anims || self.tick >= self.rest_tick;"),
+        "槽位文字层必须等入场播完（tick>=rest_tick）才 revealed"
+    );
+    assert!(
+        refresh.contains("(ready, if !self.play_anims { 0.3 } else { 0.0 })"),
+        "play_anims=true 的入场起点文字层必须是 (false, 0.0)，不能提前淡入"
+    );
+    let advance = slice_between(
+        state_src,
+        "pub(super) fn advance_by(&mut self, dt: f32) {",
+        "/// 这一帧要画的精灵列表",
+    );
+    assert!(
+        advance.contains("if !layer.revealed && self.tick >= self.rest_tick {"),
+        "槽位文字必须等到 tick>=rest_tick 才置 revealed"
+    );
+    assert!(
+        advance.contains("layer.fade_secs = (layer.fade_secs + dt.max(0.0)).min(0.3);"),
+        "槽位文字 revealed 之后才 300ms 淡入（sub_416030 SetEffect(1, 300)）"
+    );
+    // `adopt_scene`（标题 → 读档）与 `apply_pending` 的模态必须继承 self.play_anims。
+    let adopt = slice_between(
+        state_src,
+        "pub(super) fn adopt_scene(",
+        "pub(super) fn sprites_after_jump(",
+    );
+    assert!(
+        adopt.contains("SceneState::new(loaded, None, self.play_anims);"),
+        "adopt_scene 必须继承来源场景的 play_anims（标题入口 play_anims=true ⇒ SAVELOAD 从 tick 0 播）"
+    );
+    assert!(
+        adopt.contains("next.play_anims = self.play_anims;"),
+        "adopt_scene 必须显式保留 next.play_anims"
+    );
+    let pending = slice_between(
+        state_src,
+        "pub(super) fn apply_pending(&mut self, renderer: &mut Renderer) -> PendingResult {",
+        "/// 模态弹窗播完 `SetEffect(2)` 后执行业务动作",
+    );
+    assert!(
+        pending.contains("SceneState::new(loaded, None, self.play_anims)")
+            && pending.contains("m.play_anims = self.play_anims;"),
+        "apply_pending 的模态必须继承 self.play_anims（DIALOG 也播 SetEffect(1) 入场）"
+    );
+
+    // 真实游戏的标题入口（windowed_game 的 on_ready 与 enter_title）都传 true；
+    // `--debug title` 的 windowed_title 默认 play=false 只是定格预览，不是玩家路径。
+    let game = slice_between(src, "pub(crate) fn windowed_game(", "fn track_cursor_coords(");
+    let ready = slice_between(
+        game,
+        ".on_ready(Box::new(move |renderer: &mut Renderer| {",
+        ".on_input(Box::new(move |event: InputEvent, renderer: &mut Renderer| {",
+    );
+    assert!(
+        ready.contains("SceneState::new(loaded, None, true)"),
+        "windowed_game 首进标题必须 play=true（真实标题入口也播入场）"
+    );
+    assert!(
+        ready.contains("state.start_logo_movie()"),
+        "前提：首进标题先播 LOGO_MOVIE，播完才继续标题入场时间轴"
+    );
+    let enter_title = slice_between(src, "fn enter_title(", "let scene = DEFAULT_SCENE.to_owned();");
+    assert!(
+        enter_title.contains("SceneState::new(loaded, None, true)"),
+        "enter_title（GoTitle / \\Exit(4) 共用）必须 play=true（回标题也播入场）"
+    );
+}
+
+/// ★ 两条入口的一致性（行为）：标题入口（`windowed_game` 的标题 → 点「读档」按钮 2 →
+/// `adopt_scene`）与游戏内 SAVELOAD 叠层（`OpenAdvOverlay`）打开后都是 play_anims=true、
+/// tick=0、playing=true；逐帧推进的 tick / playing / 提交图层都逐项相同。
+#[test]
+fn saveload_entrance_is_identical_from_title_entry_and_in_game_overlay() {
+    use super::state::{JumpKind, SceneState};
+
+    let Some(assets) = real_assets() else { return };
+    let dir = layer2_dir("saveload_entrance_two_entries");
+
+    // ---- 标题入口：windowed_game 的 on_ready/enter_title 同形（play=true） ----
+    let mut title = SceneState::new(real_scene(&assets, "ptscr00.rat"), None, true)
+        .with_save_dir(&dir)
+        .with_silent_audio();
+    title.enter_submode();
+    assert!(
+        title.play_anims_for_test(),
+        "标题状态必须 play_anims=true（真实入口 play=true）"
+    );
+    assert_eq!(title.tick_for_test(), 0, "标题也从头播入场");
+    let mut guard = 0;
+    while title.entrance_in_progress() {
+        title.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 1000, "标题入场时间轴没有推进（死循环）");
+    }
+    assert_eq!(title.tick_for_test(), 59, "标题定格 59");
+    assert!(!title.playing_for_test());
+
+    // 点「读档」（buttonID 2）：路由到 pfscr00.rat，排 Push。
+    assert!(title.select_button_for_test(2), "标题场景应有按钮 2（读档）");
+    title.confirm();
+    assert_eq!(
+        title.pending_jump_for_test(),
+        Some("pfscr00.rat"),
+        "标题按钮 2 必须路由到读档场景"
+    );
+    assert!(title.play_anims_for_test(), "标题排换场后 play_anims 仍是 true");
+    // 与 apply_pending 的换场后半段同形：pending 已被 take、加载完场景后 adopt_scene
+    // （加载与标题淡出那两步要 Renderer/帧循环，这里直接接上 adopt_scene 这一步）。
+    title.clear_pending_for_test();
+    title.adopt_scene(real_scene(&assets, "pfscr00.rat"), JumpKind::Push);
+
+    // ---- 游戏内叠层入口：OpenAdvOverlay 同形 ----
+    let mut overlay = overlay_saveload_state(&assets, "pfscr00.rat", &dir);
+
+    assert_eq!(
+        title.scene_name(),
+        overlay.scene_name(),
+        "两条入口打开的是同一张 .rat"
+    );
+    for (label, s) in [("标题入口", &title), ("游戏内叠层", &overlay)] {
+        assert_eq!(s.tick_for_test(), 0, "{label}: 打开时 tick=0");
+        assert_eq!(s.rest_tick_for_test(), 17, "{label}: fade_in=17");
+        assert!(s.play_anims_for_test(), "{label}: play_anims=true");
+        assert!(s.playing_for_test(), "{label}: 打开时 playing=true");
+        assert!(s.entrance_in_progress(), "{label}: 打开时入场未播完");
+    }
+
+    // 逐帧同步推进：tick / playing / 普通图层必须每帧逐项相同（同一段入场动画）。
+    assert_eq!(
+        plain_layer_keys(&title.sprites()),
+        plain_layer_keys(&overlay.sprites()),
+        "t=0 的入场帧必须相同"
+    );
+    let mut frames = 0;
+    while title.tick_for_test() < 17 {
+        title.advance_by(1.0 / 60.0);
+        overlay.advance_by(1.0 / 60.0);
+        frames += 1;
+        assert!(frames < 200, "入场时间轴没有推进（死循环）");
+        assert_eq!(
+            title.tick_for_test(),
+            overlay.tick_for_test(),
+            "第 {frames} 帧：两条入口的 tick 必须同步"
+        );
+        assert_eq!(
+            title.playing_for_test(),
+            overlay.playing_for_test(),
+            "第 {frames} 帧：两条入口的 playing 必须同步"
+        );
+        assert_eq!(
+            plain_layer_keys(&title.sprites()),
+            plain_layer_keys(&overlay.sprites()),
+            "第 {frames} 帧（tick={}）：两条入口提交的入场图层必须逐项相同",
+            title.tick_for_test()
+        );
+    }
+    assert!(frames > 0, "必须真的逐帧播过入场");
+    assert_eq!(title.tick_for_test(), 17);
+    assert_eq!(overlay.tick_for_test(), 17);
+    assert!(!title.entrance_in_progress() && !overlay.entrance_in_progress());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ★ 槽位文字层：入场期（tick<17）不提交；tick 到 `rest_tick` 后才 `revealed` 并
+/// 300ms 淡入（原版 `sub_416030`：`18501` + `CGMan::IsShow` → `SetEffect(1, 300)`，
+/// `docs/97` §4.4 第 9 条）。Load（`pfscr00.rat`）与 Save（`pfscr10.rat`）叠层共用
+/// 同一套 `refresh_slot_text` / `advance_by` 状态机；标题入口也继承同一份 `play_anims`。
+#[test]
+fn saveload_slot_text_layer_stays_hidden_during_entrance_then_fades_in_300ms() {
+    use rt_gfx::TextureId;
+    const TEXT: TextureId = TextureId(0xFFFF_0000);
+    let text_alpha = |v: &[rt_gfx::SpriteDraw]| -> Option<u8> {
+        v.iter().find(|s| s.texture == TEXT).map(|s| s.alpha)
+    };
+
+    let Some(assets) = real_assets() else { return };
+    let dir = layer2_dir("saveload_text_entrance");
+
+    for name in ["pfscr10.rat", "pfscr00.rat"] {
+        let mut state = overlay_saveload_state(&assets, name, &dir);
+        // 入场起点上传的文字层形状：revealed=false, fade_secs=0.0（与 refresh_slot_text 同式）。
+        state.attach_slot_text_layer_for_test(TEXT);
+        assert_eq!(state.tick_for_test(), 0, "{name}: 前提：从 tick 0 开始");
+        assert_eq!(
+            text_alpha(&state.sprites()),
+            None,
+            "{name}: 入场起点 tick=0 不得提交槽位文字层"
+        );
+
+        // 入场期 0..=16：始终不提交文字层。
+        while state.tick_for_test() < 16 {
+            state.advance_by(1.0 / 60.0);
+            assert_eq!(
+                text_alpha(&state.sprites()),
+                None,
+                "{name}: tick={} 仍在入场，不得提前显示槽位文字",
+                state.tick_for_test()
+            );
+        }
+        // tick 16 → 17 的这一帧：时间轴推进在 tick 更新之前，所以本帧仍不显现
+        // （对应原版 18501 在下一拍到达）。
+        state.advance_by(1.0 / 60.0);
+        assert_eq!(state.tick_for_test(), 17, "{name}: 到 rest_tick");
+        assert_eq!(
+            text_alpha(&state.sprites()),
+            None,
+            "{name}: tick 刚跨到 rest_tick 的这一帧还不显现"
+        );
+
+        // 下一帧：显现，从 0 开始 300ms 淡入。
+        state.advance_by(1.0 / 60.0);
+        let first = text_alpha(&state.sprites())
+            .expect("tick>=rest_tick 后的下一帧槽位文字必须显现（不是永远隐藏）");
+        assert!(
+            first > 0 && first < 40,
+            "{name}: 淡入第一帧 alpha 应当很小（实际 {first}）"
+        );
+        let (tx, ty) = {
+            let s = state
+                .sprites()
+                .into_iter()
+                .find(|s| s.texture == TEXT)
+                .expect("文字层 sprite");
+            (s.x, s.y)
+        };
+        assert_eq!((tx, ty), (0.0, 0.0), "{name}: 文字层左上角对齐");
+
+        // 继续推进：alpha 单调上升，约 18 帧（0.3s）后到满 alpha 255。
+        let mut alpha = first;
+        let mut frames = 0;
+        while alpha < 255 {
+            state.advance_by(1.0 / 60.0);
+            let now = text_alpha(&state.sprites()).expect("淡入期间文字层必须在");
+            assert!(
+                now >= alpha,
+                "{name}: 淡入 alpha 不得倒退（{alpha}→{now}）"
+            );
+            alpha = now;
+            frames += 1;
+            assert!(
+                frames < 60,
+                "{name}: 300ms 淡入没有在 1 秒内完成（alpha={alpha}）"
+            );
+        }
+        assert_eq!(alpha, 255, "{name}: 淡入终点必须满 alpha 255");
+        // 首帧已用掉 1/60s，剩下 17 帧；留 15..=20 的容差防浮点/帧率实现细节变化。
+        assert!(
+            (15..=20).contains(&frames),
+            "{name}: 0.3s 淡入应约 18 帧（实际 {frames}）"
+        );
+        assert_eq!(state.tick_for_test(), 17, "{name}: 淡入期间 tick 不得越过 rest_tick");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
