@@ -17982,19 +17982,25 @@ mod movie_scene_tests {
         assert!(scene.movie.is_none(), "还没走到 \\movie，不应有影片");
         let pages_before = scene.pages_shown;
 
-        // 推进一步：驱动层报 `Advance::Movie { n: 0 }`（deferred 里是下一屏 L2）。
+        // 推进一步：驱动层报 `Advance::Movie { n: 0 }`。原版 `\movie` 阻塞取指
+        // （docs/118：状态码 13 → 停止本帧取指 + 取指闸门清 0），所以此刻驱动
+        // 还停在上一屏 L1，L2 要等影片播完、再次 `advance()` 才取到。
         scene.advance();
         let movie = scene.movie.as_ref().expect("\\movie(0) 必须起一张全屏影片（表 id 0 存在）");
         assert_eq!(movie.movie_number(), 0);
         assert_eq!(movie.entry(), "dat\\gadat100.pak", "文件名必须来自 MOVIE 表（id 0 → gadat100）");
-        assert_eq!(scene.driver.state().lines, vec!["L2".to_owned()], "驱动层已取到 deferred 的 L2");
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L1".to_owned()],
+            "原版 \\movie 阻塞取指：播放开始时驱动还没取到 L2，仍是上一屏 L1"
+        );
         assert_eq!(scene.pages_shown, pages_before, "影片开始时显示层还没开 L2 这一页");
         assert!(scene.busy(), "影片在屏必须保活帧循环");
 
         // 冻结：`advance()` 的闸门挡住；输入不穿透。
         scene.advance();
-        assert!(scene.movie.is_some(), "影片在屏时 advance() 不得消费 deferred / 取指");
-        assert_eq!(scene.driver.state().lines, vec!["L2".to_owned()]);
+        assert!(scene.movie.is_some(), "影片在屏时 advance() 不得取指");
+        assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()]);
         assert_eq!(scene.pages_shown, pages_before);
         scene.handle(InputEvent::Confirm);
         scene.handle(InputEvent::Click { x: 320.0, y: 240.0 });
@@ -18043,6 +18049,106 @@ mod movie_scene_tests {
             "播完后必须消费 deferred（L2），不是停在黑屏"
         );
         let _ = frames_at_048s;
+    }
+
+    /// ★ 真实脚本 `0110.scn` 的开场：**连续两条 `\movie`** 必须串行各播一部。
+    ///
+    /// 用户反馈（2026-12-16）：「开始新游戏之后，会有两个动画，结果现在只有一个……
+    /// 是不是多个动画连续播放的时候吞了？两个视频播放指令之后，只播放最后一个是
+    /// 这样吗？」`0110.scn`（`gadat001.pak`，hash `0x34671A01`）第 3/4 行正是
+    /// `\movie(2)` → gadat102（81.85 s）、`\movie(1)` → gadat101（98.8 s）。
+    ///
+    /// 修复前：驱动层 `pending_movie: Option<u32>` 被第二条覆盖 ⇒ 只报
+    /// `Movie { n: 1 }`，场景只起播 gadat101。修复后：驱动层在 `\movie` 处
+    /// **阻塞取指**（原版状态码 13，docs/118），`tick` 播完第一部再 `advance()`
+    /// 取到第二条并起播，第二部播完才回 ADV / 开下一页。
+    ///
+    /// 不真播 81 s / 98 s：每部都用 Esc（`InputEvent::Cancel`）跳过，只验证
+    /// 「起播的是哪一部、顺序、播完回 ADV」。
+    ///
+    /// 变异验证：把驱动层 MOVIE 分支改回「只置位并继续取指」→ 第一条断言立刻红
+    /// （起播的是 `Movie(1)`→gadat101 而不是 `Movie(2)`→gadat102）；
+    /// 把 `tick` 的 `self.advance()` 删掉 → 第二部永远不起（`second` expect 红）。
+    #[test]
+    fn consecutive_movies_play_in_order_and_return_to_adv_after_the_second() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        // 与 0110.scn 开头同形：先一屏对白（测试锚点）→ 连续两条 \movie → 下一屏对白。
+        let src = concat!(
+            "IDS0001:{\n",
+            "@1(\nL1\n@@)\n",
+            "\\movie(2)\n",
+            "\\movie(1)\n",
+            "@1(\nL2\n@@)\n",
+            "}/",
+        );
+        let mut scene = make_scene_with_assets(src, assets);
+        assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()], "前提：首屏 L1");
+        let pages_before = scene.pages_shown;
+        assert!(scene.movie.is_none(), "前提：还没走到 \\movie");
+
+        // 第一次 advance：`\movie(2)` → gadat102 起播。原版阻塞取指：
+        // 第二条 `\movie(1)` 还没取到（位图 bit0 未置），L2 也未取到。
+        scene.advance();
+        {
+            let first = scene
+                .movie
+                .as_ref()
+                .expect("第一条 \\movie(2) 必须起播（不是被第二条顶掉）");
+            assert_eq!(first.movie_number(), 2, "顺序是脚本里的第一条 \\movie(2)");
+            assert_eq!(first.entry(), "dat\\gadat102.pak", "MOVIE[2] → gadat102");
+        }
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L1".to_owned()],
+            "\\movie 阻塞取指：第一部在屏时驱动还没取到 L2"
+        );
+        assert_eq!(
+            scene.driver.state().movie_bits,
+            [0b10, 0, 0, 0],
+            "只有第一条 \\movie(2) 登记了位图（第二条还没被取指）"
+        );
+        assert_eq!(scene.pages_shown, pages_before, "第一部在屏时不得开 L2 这一页");
+
+        // 第一部播完（Esc 跳过）→ tick 退场 → 立刻起播第二部 `\movie(1)` → gadat101。
+        scene.handle(InputEvent::Cancel);
+        scene.tick(0.016);
+        {
+            let second = scene
+                .movie
+                .as_ref()
+                .expect("第一部播完后必须接着起播第二条 \\movie(1)（旧 bug：直接跳过）");
+            assert_eq!(second.movie_number(), 1, "第二部是脚本里的第二条 \\movie(1)");
+            assert_eq!(second.entry(), "dat\\gadat101.pak", "MOVIE[1] → gadat101");
+        }
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L1".to_owned()],
+            "第二部在屏时驱动仍停在前一屏 L1（直到第二部播完）"
+        );
+        assert_eq!(
+            scene.driver.state().movie_bits,
+            [0b11, 0, 0, 0],
+            "两条 \\movie 的位图都登记了（bit1 + bit0）"
+        );
+        assert_eq!(scene.pages_shown, pages_before, "第二部在屏时也不得提前开 L2");
+
+        // 第二部也播完（Esc）→ 回 ADV，取到 L2 并开出这一页。
+        scene.handle(InputEvent::Cancel);
+        scene.tick(0.016);
+        assert!(scene.movie.is_none(), "第二部播完后影片必须退场，回到 ADV");
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L2".to_owned()],
+            "两部片都播完才轮到 L2"
+        );
+        assert!(
+            scene.pages_shown > pages_before,
+            "第二部播完后 L2 这一页必须开出来（pages_before={pages_before}, now={}）",
+            scene.pages_shown
+        );
     }
 
     /// ★ 回退：表里不存在的序号（12 是缺口）→ 旧行为「打印跳过 + 续跑」，不卡死。

@@ -1443,17 +1443,21 @@ pub struct AdvDriver {
     /// 下一次 `advance()` 发现它是 `None`，就照常往下跑 ——
     /// 于是 `\Exit` 既不吞内容，也不静默消失。
     pending_exit: Option<u8>,
-    /// 待报的 `\movie(n)`。理由同 [`Self::pending_exit`]。
-    pending_movie: Option<u32>,
     /// 为了「先报事件」而暂存下来的**真实推进结果**。
     ///
     /// # 为什么需要它
     ///
-    /// `\Exit` / `\movie` 不终止脚本，所以内层会继续取指直到遇到对白才返回。
+    /// `\Exit` **不终止脚本**（`docs/78` §4），所以内层会继续取指直到遇到
+    /// 对白/帧成本/过渡才返回。
     /// 若此时把那个对白结果丢掉、改报事件，玩家就会**跳过一整屏台词**。
     ///
     /// 所以顺序是：报事件 → 结果存这里 → 下次 `advance()` 原样交还。
     /// **事件一个不漏，结果一个不丢。**
+    ///
+    /// ⚠ `\movie(n)` **不**走这条暂存路：原版它在取指层就阻塞（见
+    /// [`Self::advance`] 的文档），`advance_inner` 当场返回
+    /// [`Advance::Movie`]，后面的指令根本没取。`\Exit` 之后紧接着的
+    /// `\movie` 仍可能作为 `deferred` 的结果被暂存（先报 Exit）。
     deferred: Option<Advance>,
     /// 读档恢复的「当前页」还没交给表现层（`docs/116`）。
     ///
@@ -1607,7 +1611,6 @@ impl AdvDriver {
             voice_release_pending: false,
             skip_held: false,
             pending_exit: None,
-            pending_movie: None,
             deferred: None,
             restored_page_pending: false,
             pending_font_color: None,
@@ -1960,7 +1963,6 @@ impl AdvDriver {
         // ② 清瞬态。
         self.deferred = None;
         self.pending_exit = None;
-        self.pending_movie = None;
         self.pending_blocking = None;
         self.pending_chapter_jump = false;
         self.voice_release_pending = false;
@@ -2123,22 +2125,45 @@ impl AdvDriver {
     ///
     /// # 两层结构（外层只负责「先交事件」）
     ///
-    /// `\Exit` / `\movie` **不终止脚本**（`docs/78` §4、`\movie` 更是纯副作用），
-    /// 所以它们不能像 `End` 那样当场 `return` —— 否则 `\exit` 后面那
-    /// 21 处内容（含整段片尾场景）会被吞掉。
-    ///
-    /// 但它们又必须**可观察**，否则表现层永远不知道「该回标题了」。
+    /// `\Exit` **不终止脚本**（`docs/78` §4），所以它不能像 `End` 那样当场
+    /// `return` —— 否则 `\exit` 后面那 21 处内容（含整段片尾场景）会被吞掉。
+    /// 但它又必须**可观察**，否则表现层永远不知道「该回标题了」。
     ///
     /// ```text
     /// advance()          ← 外层：有待报事件就交付，然后返回
-    ///   └─ advance_inner()  ← 内层：原来的取指循环，一字未改
+    ///   └─ advance_inner()  ← 内层：取指循环
     /// ```
     ///
-    /// 内层遇到 `\Exit` / `\movie` 只**置位**，不返回；
-    /// 等它自然返回（遇到对白 / 过渡 / 结束）后，下一次调用 `advance()`
-    /// 先把事件交出去，再继续往下跑。
+    /// 内层遇到 `\Exit` 只**置位**，不返回；等它自然返回（遇到对白 / 过渡 /
+    /// 结束）后，外层先把事件交出去，再继续往下跑。
     ///
     /// 于是：**内容一个不丢，事件一个不漏。**
+    ///
+    /// # `\movie(n)` 是**阻塞取指**的（docs/118，本轮按原版机器码修正）
+    ///
+    /// 原版 `\movie(n)` 的 handler `sub_41FFC0` 返回后，`sub_420A00` 的
+    /// case 17 在 `0x420C68 mov eax,0xd` 给出**状态码 13**；`sub_421D00`
+    /// 在 `0x421EC4 test eax,eax / jne 0x421d4f` 见到非 0 立刻**停止本帧取指**。
+    /// 下一拍 `sub_427660` 按状态 13 分派到 `sub_429E90` 态 0：
+    /// `0x429ECA call 0x423FF0(adv,12)` → `0x423FF4 mov [ecx+0x130],12`、
+    /// `0x423FFA mov ecx,[ecx+0x1c]`、`0x423FFD mov dword ptr [ecx+0x10],0`；
+    /// 而 `[adv+0x1c]` 就是 AdvScene（`sub_422560` @ `0x422589 mov [ebp+0x1c],ecx`），
+    /// `sub_42B930` @ `0x42B933 cmp dword ptr [esi+0x10],1 / jne 0x42b94f`
+    /// 正是**取指循环的闸门**。同时 `0x429EEB..0x429EFD` 写
+    /// `{9,2,1,n|0x10000}` 请求 → `sub_405C70` 把 type 9 影片场景**压栈**，
+    /// ADV 节点在栈顶期间不会被 Update。
+    ///
+    /// 影片结束弹栈后，ADV 仍要等 `sub_429E90` 态 1→态 2 走完
+    /// （`0x429EA4 call 0x423FD0`：`0x423FD8 mov [ecx+0x130],1`、
+    /// `0x423FDE mov [edx+0x10],1`）闸门才恢复，然后从 `\movie` 的
+    /// **下一条**继续取指。
+    ///
+    /// ⇒ **原版连续两条 `\movie` 是串行的**：第二条要等第一条播完才会被取到。
+    /// 所以本实现让内层在 `\movie(n)` 处**当场 `return Advance::Movie { n }`**，
+    /// 后面的指令（无论是下一条 `\movie` 还是 `\exit`）都不取、不暂存；
+    /// 表现层播完影片后再次调 `advance()`，才从下一条继续。
+    /// （旧实现把两条都吃掉、`pending_movie = Some(n)` 被后一条覆盖 ⇒ 只播最后一部；
+    /// 而且 `\movie(32)` 后面的 `\exit(4)` 会抢先在影片之前报出来。均已按原版改正。）
     pub fn advance(&mut self) -> rt_vm::Result<Advance> {
         // ① 上一轮为了先报事件而**暂存**的结果，原封不动交出去。
         //
@@ -2159,36 +2184,24 @@ impl AdvDriver {
         //（`w101`→剧本号 / `w102`→标题键 / `w098`→章节号 … 存档快照直接消费镜像）。
         self.sync_save_mirror();
 
-        // ③ 内层这一轮可能攒下了通知事件。有事件就**先报事件**，
+        // ③ 内层这一轮可能攒下了 `\Exit` 通知事件。有事件就**先报事件**，
         //    把真实结果暂存到 `deferred`，下一轮原样返回。
         //
         // # 为什么必须暂存而不是丢弃
         //
-        // 内层遇到 `\Exit` / `\movie` 只置位、不 return（否则会吞掉后面的内容），
+        // 内层遇到 `\Exit` 只置位、不 return（否则会吞掉后面的内容），
         // 于是它可能继续跑到对白才返回。若在这里丢弃那个对白结果，
         // 玩家会**跳过一整屏台词** —— 那正是本轮要避免的错误。
         //
-        // # 为什么事件必须先于结果
+        // # `\movie` 不在这里
         //
-        // `\movie(32)` 后面紧跟 `\exit(4)`（`docs/78` §2.2 两处 `\exit(4)`
-        // 都是这个形态），两者常在同一轮攒下。先报 `Exit` 符合「收尾」的
-        // 因果顺序；`\movie` 的事件则在其后的下一轮报。
-        //
-        // 优先级固定 `Exit` > `Movie`。
-        if self.pending_exit.is_some() || self.pending_movie.is_some() {
-            // 先把事件取出来（`take` 之后 `pending_*` 为空，可以安全移动 outcome）。
-            let event = match self.pending_exit.take() {
-                Some(n) => Advance::Exit { n },
-                None => {
-                    let n = self
-                        .pending_movie
-                        .take()
-                        .expect("已确认 pending_movie 是 Some");
-                    Advance::Movie { n }
-                }
-            };
+        // `\movie(n)` 在 `advance_inner` 里已经**当场返回**（阻塞取指，见上）。
+        // 只有 `\Exit` 先被攒下、之后又碰到 `\movie` 时，`outcome` 才会是
+        // `Advance::Movie` 并被暂存到 `deferred` —— 先报 Exit（表现层原本就
+        // 按 Exit 走流程），下一次 `advance()` 再原样交出 Movie，**不丢**。
+        if let Some(n) = self.pending_exit.take() {
             self.deferred = Some(outcome);
-            return Ok(event);
+            return Ok(Advance::Exit { n });
         }
         Ok(outcome)
     }
@@ -2226,10 +2239,12 @@ impl AdvDriver {
     /// * `\gFade`(5/6) 与 `\SceneChg(1|2,…)`：走 [`Self::pending_blocking`] →
     ///   [`Advance::Transition`]，它比「吃一帧」多一层语义（要等淡变演完），
     ///   不能降级成 `FrameCost`。
-    /// * `\Exit`(15) / `\movie`(13) / `\SelStart`(14) / `\SceneChg`(1)：分别走
-    ///   `pending_exit` / `pending_movie` / `Advance::Choices` / 场景切换。
-    ///   它们的「吃一帧」语义与这些既有路径交织（`\Exit` 后面还常跟着整段剧情），
-    ///   本轮**不动**，留给后续单独对齐（见交付说明）。
+    /// * `\Exit`(15) / `\movie`(13) / `\SelStart`(14) / `\SceneChg`(1)：各有专用路径：
+    ///   * `\movie` 在 `advance_inner` 里**阻塞取指**并当场返回 `Advance::Movie { n }`
+    ///     （不是「吃一帧」：要等表现层播完影片、再次调 `advance()` 才继续，见
+    ///     [`Self::advance`] 的文档）；
+    ///   * `\Exit` 仍走 `pending_exit`（`\Exit` 后面还常跟着整段剧情，本轮**不动**）；
+    ///   * `\SelStart` / `\SceneChg` 走 `Advance::Choices` / 场景切换。
     fn frame_cost_of(action: &Action) -> Option<Advance> {
         let (code, instr) = match action {
             Action::ShowFace { .. } => (17, "Face"),
@@ -2256,7 +2271,8 @@ impl AdvDriver {
                 } else if name.eq_ignore_ascii_case("FONTCLEAR") {
                     (26, "FontClear")
                 } else {
-                    // `\movie`(13) 在这里被排除：它走 `pending_movie`。
+                    // `\movie`(13) 在这里被排除：它在 `advance_inner` 里
+                    // 登记位图后**当场返回** `Advance::Movie { n }`（阻塞取指）。
                     // 其余 `Other` 要么状态码 0（`\ICatch` / `\SelNum` …），
                     // 要么是未登记指令 —— 都不吃帧。
                     return None;
@@ -3055,32 +3071,47 @@ impl AdvDriver {
                     // 它**不计入** `side_effects` 之外的任何既有指标，
                     // 所以老的统计口径一个数都不会变。
                     if let Action::Other { name, args } = &action {
-                        // `\movie(n)` 单独接出来变成可观察事件。
+                        // `\movie(n)` 单独接出来变成可观察事件，并且**当场停止取指**。
                         //
-                        // # 为什么要单独接
+                        // # 原版依据（docs/118；`[ASM-VERIFIED]`）
                         //
-                        // 它和其它未实现指令（`\chapter` / `\ParamWin` …）走的
-                        // 是同一条 `NotOurs` 路径 —— 计数进 `unimplemented` 就完了。
-                        // 但 `\movie` 的缺失**玩家看得见**（开场 OP 没了），
-                        // 而 `\ParamWin` 的缺失只是少一个弹窗。
+                        // * `sub_420A00` case 17：`0x420C57 call 0x41FFC0`（读参 +
+                        //   登记位图），`0x420C68 mov eax,0xd` → 返回**状态码 13**；
+                        // * `sub_421D00` @ `0x421EB4 call 0x420A00` 之后
+                        //   `0x421EC4 test eax,eax / jne 0x421d4f`：非 0 ⇒ 本帧
+                        //   **停止取指**（和 `\Face` / `\gCut` 一样先停，但下一步不同）；
+                        // * 下一拍 `sub_427660` 用 `sub_422080` 取回状态 13 → case 13
+                        //   → `sub_429E90` 态 0：`0x429ECA call 0x423FF0(adv,12)`，
+                        //   它把 `[adv+0x130]` 置 12 并把 `[[adv+0x1c]+0x10]`
+                        //   （= AdvScene+0x10）清 0（`0x423FFD`）——而
+                        //   `sub_42B930` @ `0x42B933 cmp dword ptr [esi+0x10],1 / jne`
+                        //   正是取指循环 `0x421D00` 的**闸门**；
+                        // * `0x429EEB..0x429EFD` 写请求 `{9,2,1,n|0x10000}` →
+                        //   `sub_405C70` 把 type 9 影片场景**压栈**，ADV 节点在栈顶
+                        //   期间不会被 Update；
+                        // * 影片结束弹栈后，ADV 还要等 `sub_429E90` 态 1→态 2 走完
+                        //   （`0x429EA4 call 0x423FD0`：`0x423FD8 mov [ecx+0x130],1`、
+                        //   `0x423FDE mov [edx+0x10],1`）闸门才恢复，然后从 `\movie`
+                        //   的**下一条**继续取指。
                         //
-                        // 所以把它升级成 [`Advance::Movie`]：调用方至少能知道
-                        // 「这里本该播 OP」并自己决定跳过还是留白。
-                        //
-                        // ⚠ **不实现 MPEG 解码**（独立大任务）。这里只报事实。
+                        // ⇒ 原版**连续两条 `\movie` 是串行的**：第一条播完之前，
+                        // 第二条根本不会被取指。所以这里登记位图后**当场**
+                        // `return Ok(Advance::Movie { n })` —— VM 的 pc 已越过本条，
+                        // 下一条要等表现层播完影片、再次调 `advance()` 才取。
+                        // 旧实现只置位 `pending_movie` 并继续取指：同一轮里第二条
+                        // 把第一条覆盖掉 ⇒ `\movie(2)\n\movie(1)` 只报 1、只播
+                        // gadat101（本轮修的 bug）。`\movie(32)` 后面的 `\exit(4)`
+                        // 也是等影片播完才被取到/报出（原版 `\Movie` 状态 13 的
+                        // 取指阻塞语义，不再有 Exit 抢先）。
                         //
                         // ★ **故意不清文本锁存位**（与码 6 / 码 19 / 码 25 的取舍不同）
                         //
-                        // 原版 `\movie` 的 handler `0x429EBB` 一进门就
-                        // `push 0; call 0x425370`（`0x429EC1`）⇒ 清空 17/3 个
-                        // 文字槽并把 `adv+9677` 清 0，然后才 `sub_423FF0(0xc)`
-                        // 挂起 ADV、让影片接管整屏。
-                        //
-                        // 而本仓库**故意不播影片**（`docs/94` 有记录：没有 MPEG
-                        // 解码，`\movie` 只报到 `Advance::Movie` 让调用方知道
-                        // 「这里本该播 OP」）。若照原版清锁存位，屏幕会变成
-                        // **黑屏且没有影片** —— 比现状（至少还留着上一屏画面）
-                        // 更糟。所以这条**不做**，`text_clear_seq` 也不加。
+                        // 原版 `sub_429E90` 态 0 一进门就 `push 0; call 0x425370`
+                        // （`0x429EC1`）⇒ 清空 17/3 个文字槽并把 `adv+9677` 清 0。
+                        // 我们的表现层用 `MovieScene` 整屏接管（不等同于原版
+                        // 在 ADV 对象里清槽），清锁存位会让 `modes/adv` 的旧文字
+                        // 状态平白丢失而影片若打不开还要退回旧屏。所以这条**不做**，
+                        // `text_clear_seq` 也不加（既有取舍，本轮不变）。
                         if name.eq_ignore_ascii_case("MOVIE") {
                             // `args` 是**实参原文**（`Vec<String>`，保留前导零），
                             // 不是 `Arg::Int` —— 所以这里自己解析。
@@ -3095,7 +3126,11 @@ impl AdvDriver {
                                     // 原版真正留下的状态（`sub_4083B0` @ `0x4083B0`
                                     // 用它判断某个 `aMovie` 可用不可用）。
                                     Self::register_movie(&mut self.state.movie_bits, n);
-                                    self.pending_movie = Some(n);
+                                    // 与原口径一致：这条 `Action::Other` 仍算一次副作用
+                                    // （下面的统一 `side_effects += 1` 因提前 return 走不到）。
+                                    self.side_effects += 1;
+                                    // ★ 原版取指层阻塞：见上。直接交出事件，不取后续指令。
+                                    return Ok(Advance::Movie { n });
                                 }
                                 // 参数缺失/不是数字：数据层问题，如实报，
                                 // 不猜一个编号（猜了就没法从日志看出数据坏了）。
@@ -6444,7 +6479,7 @@ mod machine_code_semantics_tests {
     #[test]
     fn movie_bits_accumulate() {
         let mut d = driver_for("IDS0001:{\n\\Movie(1)\n\\Movie(2)\n@1(\n  LINE\n@@)\n}/");
-        // 两条 `\Movie` 会分两轮报事件（`deferred` 机制），推到有台词为止。
+        // `\Movie` 阻塞取指（原版状态码 13）：两条各占一次 `advance()`，推到有台词为止。
         for _ in 0..4 {
             if !matches!(d.advance().expect("应能推进"), Advance::Movie { .. }) {
                 break;
@@ -6454,6 +6489,177 @@ mod machine_code_semantics_tests {
             d.state().movie_bits,
             [0b11, 0, 0, 0],
             "`\\Movie(1)` + `\\Movie(2)` 必须累加成 bit0|bit1"
+        );
+    }
+
+    // ---------------------------------------------- ③' 连续 `\movie` 串行（docs/118）
+
+    /// ★ 连续两条 `\movie` 必须**按顺序各报一次**，且每条都在取指层**阻塞**
+    /// （原版状态码 13 ⇒ `sub_421D00` 停止本帧取指；`sub_429E90` 态 0 的
+    /// `sub_423FF0(adv,12)` 把取指闸门 `[scene+0x10]` 清 0）。
+    ///
+    /// # 这条测试在防什么（本轮修的 bug）
+    ///
+    /// 旧实现 `pending_movie: Option<u32>` 是单槽：`advance_inner` 遇到
+    /// `\movie(2)` 置 `Some(2)` 后继续取指，紧接着的 `\movie(1)` 把它覆盖成
+    /// `Some(1)` ⇒ 只报 `Movie { n: 1 }`、只播 gadat101。
+    /// 新实现第一条就当场 `return Advance::Movie { n: 2 }`，下一条要等下一次
+    /// `advance()` 才取 ⇒ 两条都在、顺序正确、后面的对白不丢。
+    ///
+    /// 变异验证（逐条）：把 MOVIE 分支改回「只置位并继续取指」→ 第一条断言
+    /// 立刻红（拿到 `Movie { n: 1 }` 而不是 2）；把 `return` 换成 `continue`
+    /// 或删除 → 第二条断言红。
+    #[test]
+    fn consecutive_movies_each_block_fetch_and_are_reported_in_order() {
+        // 与真实 0110.scn 开头同形（只是把 \gfade 去掉、对白缩短）。
+        let mut d = driver_for("IDS0001:{\n\\movie(2)\n\\movie(1)\n@1(\nLINE\n@@)\n}/");
+
+        // 第一条：`\movie(2)` 立刻交出事件；同一轮里不能把 `\movie(1)` 吃掉。
+        let a1 = d.advance().expect("应能推进");
+        assert!(
+            matches!(a1, Advance::Movie { n: 2 }),
+            "第一条必须是 Movie(2)（只报最后一条的旧 bug 会拿到 Movie(1)），got {a1:?}"
+        );
+        assert_eq!(
+            d.state().movie_bits,
+            [0b10, 0, 0, 0],
+            "只登记了第一条 \\movie(2) 的 bit1；第二条还没取到"
+        );
+        assert!(
+            d.state().lines.is_empty(),
+            "原版在 \\movie 处阻塞取指：第一条播完前不该走到 LINE"
+        );
+
+        // 第二条：同样立刻交出事件（不是被覆盖、不是跳过）。
+        let a2 = d.advance().expect("应能推进");
+        assert!(
+            matches!(a2, Advance::Movie { n: 1 }),
+            "第二条必须是 Movie(1)，got {a2:?}"
+        );
+        assert_eq!(
+            d.state().movie_bits,
+            [0b11, 0, 0, 0],
+            "第二条 \\movie(1) 的 bit0 也登记了"
+        );
+        assert!(
+            d.state().lines.is_empty(),
+            "原版在 \\movie 处阻塞取指：两条都播完前不该走到 LINE"
+        );
+
+        // 两条都放完 → 才有对白（不丢内容）。
+        let a3 = d.advance().expect("应能推进");
+        assert!(
+            matches!(a3, Advance::NextLine),
+            "两条 \\movie 之后才轮到对白，got {a3:?}"
+        );
+        assert_eq!(d.state().lines, vec!["LINE".to_owned()]);
+    }
+
+    /// ★ `\movie(n)` 阻塞取指 ⇒ `\movie(32)` 后面的 `\exit(4)` **不会抢先**：
+    /// 先报 `Movie(32)`（表现层播片），播完再取指才报 `Exit(4)`。
+    ///
+    /// 原版依据：`\Exit(` handler `sub_420460` 的返回点是状态码 15，而
+    /// `\Movie` 返回 13；`sub_421D00` @ `0x421EC4` 对任何非 0 都立刻停止取指，
+    /// `sub_429E90` 态 0 又把取指闸门关掉（`sub_423FF0 → [scene+0x10]=0`）
+    /// 并压入 type 9 影片 director。所以在影片播完之前，后面的
+    /// `w004 = 0` / `\exit(4)` 根本没被取到。
+    ///
+    /// 真实数据（`docs/78` §2.2）：全库仅两处 `\exit(4)`，都是
+    /// `\movie(32)` ⏎ `w004 = 0` ⏎ `\exit(4)` 的形态（`w004 = 0` 不写结局位）。
+    /// 这里用 `w004 = 2` / `w005 = 1`，好让「`\exit(4)` 的旗标副作用在影片
+    /// 播完前尚未发生、播完后才发生」可被直接断言。
+    /// 旧实现把两者攒在同一轮、`Exit > Movie` ⇒ 先报 Exit(4) 且 Movie(32)
+    /// 根本没被报出来；那是「继续取指」这一实现细节的产物，不是原版语义。
+    ///
+    /// 变异验证：把 MOVIE 分支改回「置位并继续取指」→ 这里第一次 `advance()`
+    /// 会直接拿到 `Exit { n: 4 }`（同时 ending_flags 立刻非 0），第一条断言红。
+    #[test]
+    fn movie_before_exit_is_reported_first_and_exit_waits_for_the_movie() {
+        let mut d = driver_for("IDS0001:{\n\\movie(32)\nw004 = 2\nw005 = 1\n\\exit(4)\n}/");
+
+        // 第一步：只看到影片；`\exit(4)` 还没被执行。
+        let a1 = d.advance().expect("应能推进");
+        assert!(
+            matches!(a1, Advance::Movie { n: 32 }),
+            "原版 \\movie 阻塞取指：必须先报 Movie(32)，got {a1:?}"
+        );
+        assert_eq!(
+            d.ending_flags_3c(),
+            0,
+            "影片播完前 \\exit(4) 还没取到，不能先写结局旗标"
+        );
+        assert_eq!(d.ending_flags_38(), 0, "影片播完前 w005 也还没被 \\exit(4) 读取");
+        assert!(d.state().last_exit_n.is_none(), "影片播完前还没遇到 \\Exit");
+
+        // 影片播完 → 表现层再次 advance() → 继续取指：w004=0 → \exit(4)。
+        let a2 = d.advance().expect("应能推进");
+        assert!(
+            matches!(a2, Advance::Exit { n: 4 }),
+            "影片播完后才轮到 \\exit(4)，got {a2:?}"
+        );
+        assert_eq!(d.ending_flags_3c(), 0x04, "\\exit(4) 的结局旗标照写");
+        assert_eq!(d.ending_flags_38(), 0x02);
+        assert_eq!(d.state().last_exit_n, Some(4));
+
+        // `\exit(4)` 之后脚本自然收尾的结果存在 deferred，不能丢。
+        let a3 = d.advance().expect("应能推进");
+        assert!(
+            matches!(a3, Advance::End),
+            "\\exit(4) 之后 deferred 的 End 必须原样交出，got {a3:?}"
+        );
+    }
+
+    /// ★ 真实 `0110.scn` 开局（`gadat001.pak`，hash 0x34671A01）：
+    /// `\gfade(0,0,0.5)` → `\movie(2)` → `\movie(1)` → `\gCut(2)` → `\SceneChg…`。
+    /// 玩家反馈的那条链：两条 `\movie` 必须**按顺序**都出现在 `advance()` 序列里。
+    ///
+    /// 修复前这里只能拿到 `Movie(1)`（`Movie(2)` 被覆盖），这条测试会红。
+    /// 无资源目录时优雅跳过（与既有 real_* 测试同策略）。
+    #[test]
+    fn real_0110_opening_reports_both_movies_in_order() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let Ok(bytes) = assets.read_hash(nametable::filehash("0110.scn")) else {
+            eprintln!("跳过：读不到 0110.scn");
+            return;
+        };
+        let script = scn_parser::parse_bytes(&bytes).expect("0110.scn 应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start("IDS0101").expect("0110.scn 的 IDS0101 应能启动");
+
+        // 第 2 行：`\gfade(0,0,0.5)` → 阻塞过渡 500 ms。
+        let a1 = d.advance().expect("应能推进");
+        assert!(
+            matches!(a1, Advance::Transition { .. }),
+            "0110.scn 第一条应是 \\gfade 的阻塞过渡，got {a1:?}"
+        );
+
+        // 第 3 行：`\movie(2)` → gadat102（81.85 s）。
+        let a2 = d.advance().expect("应能推进");
+        assert!(
+            matches!(a2, Advance::Movie { n: 2 }),
+            "0110.scn 的第一条影片必须是 \\movie(2)（gadat102），got {a2:?}"
+        );
+
+        // 第 4 行：`\movie(1)` → gadat101（98.8 s）。旧实现这一步拿到的是 FrameCost。
+        let a3 = d.advance().expect("应能推进");
+        assert!(
+            matches!(a3, Advance::Movie { n: 1 }),
+            "0110.scn 的第二条影片必须是 \\movie(1)（gadat101），got {a3:?}"
+        );
+        assert_eq!(
+            d.state().movie_bits,
+            [0b11, 0, 0, 0],
+            "两条 \\movie 都登记了（bit1=2, bit0=1）"
+        );
+
+        // 两条都播完才轮到 `\gCut(2)`（状态码 8 → FrameCost）。
+        let a4 = d.advance().expect("应能推进");
+        assert!(
+            matches!(a4, Advance::FrameCost { code: 8, .. }),
+            "两条 \\movie 之后才轮到 \\gCut(2)，got {a4:?}"
         );
     }
 
