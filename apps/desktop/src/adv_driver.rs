@@ -1534,6 +1534,15 @@ pub struct AdvDriver {
     /// 判据为假时**不动**（保留上一次，便于回溯「最近一次换章是哪来的」）。
     /// 只读访问器是 [`AdvDriver::last_chapter_jump_n`]。
     last_chapter_jump_n: Option<u8>,
+    /// `\Exit(5)` 执行那一刻的章号（`w098`）快照（docs/134）。
+    ///
+    /// 原版 eyecatch 的章号载荷是 case 15（`0x423676 mov ax, word [ebp+0x25A4]`）
+    /// 在 **Exit 那一帧**取的；我们这里随即按 `w101` 跳下一章并继续取指，
+    /// 下一章脚本开头常常立刻写 `w098 = N+1`（如 `0400.scn: IDS0400 → w098 = 4`）。
+    /// 若 `start_eyecatch` 到时候才读活的 `w098`，会拿成「下一章」的章号
+    /// （第 3 章结束却放 `pescr04`）。所以在这里把 Exit 时的值存下来，
+    /// 由 [`Self::take_exit_chapter_snapshot`] 交给 `AdvScene::start_eyecatch`。
+    exit_chapter_snapshot: Option<i64>,
     /// `\Chapter` / `\ParamWin` 覆盖层三态机的**当前态**（对应原版 `adv+0x134`）。
     ///
     /// 见 [`ChapterStep`]。`advance()` 在碰到 `Action::Chapter` 时把它推到
@@ -1657,6 +1666,7 @@ impl AdvDriver {
             awaiting_choice: false,
             pending_chapter_jump: false,
             last_chapter_jump_n: None,
+            exit_chapter_snapshot: None,
             chapter_step: ChapterStep::Idle,
             scenario,
             assets,
@@ -2680,9 +2690,32 @@ impl AdvDriver {
                     //   `>0000->IDS0001`（回新游戏）、一条直接 `}/`。
                     //   跳 `w101` 会把结局截断 ⇒ 保持原样。
                     if exit_requests_next_chapter(n) {
-                        self.pending_chapter_jump = true;
                         // 粘性记录（诊断/测试用，见字段文档）
                         self.last_chapter_jump_n = Some(n);
+                        // ★ docs/134：`n == 5` 的旧脚本尾巴**当场作废**。
+                        //
+                        // 原版 `AdvScene::Update` case 15（`0x42363F`）在下一帧
+                        // 写 `{type=6, sub=1, stage=1}` → `0x405C70` 的 `sub=1`
+                        // 清空旧节点链表（`0x405FFA`）⇒ 旧 ADV 不再被 Update，
+                        // 同块后文（8 处「■第N章 结束■」章末屏 + 6 处 `>XXXX->IDS`
+                        // 尾巴）**永不执行**。这里直接兑现 `w101` 章节跳转，
+                        // 后续取指从下一章脚本头开始；outer `advance()` 仍会
+                        // 先交 `Advance::Exit { n: 5 }`，把下一章第一屏暂存 deferred，
+                        // 由 eyecatch 淡出后消费（`AdvScene::apply_advance`）。
+                        //
+                        // 这是对旧语义「`\Exit` 不终止、继续取指」的**唯一例外**：
+                        // 只有 `n == 5`（type 6 eyecatch 全屏替换）。`n == 2`
+                        // （slg，本仓未实现）及 `n == 1/4` 仍走旧路。
+                        if n == 5 {
+                            // Exit 那一帧的章号（下一章脚本可能马上改写 w098）。
+                            self.exit_chapter_snapshot = Some(self.vm.var("w098"));
+                            self.jump_to_next_chapter();
+                            if !self.state.finished {
+                                continue;
+                            }
+                            return Ok(Advance::End);
+                        }
+                        self.pending_chapter_jump = true;
                     }
                     // 不 return：继续取指，脚本照常往下走。
                 }
@@ -3637,6 +3670,15 @@ impl AdvDriver {
     /// 判据见 [`exit_requests_next_chapter`]（`n ∈ {2, 5}`）。
     pub fn last_chapter_jump_n(&self) -> Option<u8> {
         self.last_chapter_jump_n
+    }
+
+    /// `\Exit(5)` 执行那一刻的章号（`w098`）快照；一次性取走（docs/134）。
+    ///
+    /// 典型 `\Exit(5) }/` 形态下 `advance()` 交 `Exit { n: 5 }` 时驱动已跳到下一章
+    /// 并可能已执行 `w098 = N+1`；eyecatch 必须用 Exit 时的 `N`（否则第 3 章结束
+    /// 会放成 `pescr04`）。没有快照时调用方回退读活的 `w098`。
+    pub fn take_exit_chapter_snapshot(&mut self) -> Option<i64> {
+        self.exit_chapter_snapshot.take()
     }
 
     /// 写「快进键是否按住」（原版 `GetAsyncKeyState(0x11)` 的结果）。
@@ -8096,8 +8138,18 @@ mod playability_e2e_tests {
         assert_eq!(d.var("w010"), 1);
     }
 
+    /// ★ docs/134（更正旧断言，原名 `exit_5_does_not_swallow_trailing_block_content`）：
+    /// `\Exit(5)` 之后同块尾巴**不再播放**。
+    ///
+    /// 旧断言「`\Exit(5)` 之后同块内的片尾台词必须继续播放，不能被 mid-block 章节
+    /// 跳转吞掉」是从一级 handler `sub_420460` 返回 1 / 不 halt 推出来的，但漏了
+    /// 下一层：`AdvScene::Update` case 15（`0x42363F`）写 `{type=6, sub=1, stage=1}`
+    /// → `0x405C70` 的 `sub=1`（`0x405FB5 cmp eax,1 / je 0x405FFA`）把旧节点链表
+    /// 逐个调 vtable[0] 销毁并清空（`0x405FFA..0x40603C`）⇒ 旧 ADV 下一帧起不再被
+    /// Update/取指，同块后文（如 `gadat001#150` 的「■第3章 结束■」）**永不执行**。
+    /// 原版 eyecatch 淡出后 `sub_40B210(1,1,0)` 新 ADV 按 `w101` 直接起下一章。
     #[test]
-    fn exit_5_does_not_swallow_trailing_block_content() {
+    fn exit_5_discards_trailing_block_content_like_the_scene_replacement() {
         let src = concat!(
             "IDS0001:{\r\n",
             "w101 = 0102\r\n",
@@ -8124,8 +8176,13 @@ mod playability_e2e_tests {
             }
         }
         assert!(
-            seen.iter().flatten().any(|l| l.contains("ENDING_LINE")),
-            "\\Exit(5) 之后同块内的片尾台词必须继续播放，不能被 mid-block 章节跳转吞掉: {seen:?}"
+            !seen.iter().flatten().any(|l| l.contains("ENDING_LINE")),
+            "\\Exit(5) 的同块尾巴（旧章末屏）不得执行：原版 type 6 已替换旧 ADV 场景: {seen:?}"
+        );
+        assert_eq!(
+            d.last_chapter_jump_n(),
+            Some(5),
+            "`\\Exit(5)` 必须仍被记成「换章节」判据（粘性记录）"
         );
     }
 

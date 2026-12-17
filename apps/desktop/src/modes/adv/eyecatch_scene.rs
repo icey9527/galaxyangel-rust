@@ -105,6 +105,7 @@
 //!   未复刻（宿主用 `Option` 表达）。
 
 use rt_gfx::{Renderer, SpriteDraw, TextureId};
+use rt_rat_scene::FocusChange;
 
 use super::rat_layer::{self, RatScene};
 use crate::assets_source::Assets;
@@ -477,6 +478,56 @@ impl EyecatchScene {
         }
         self.acted = true; // 0x40E4D1 or al,4（默认分支也置位）
         outcome
+    }
+
+    /// 一个 `InputEvent::PointerMove{x,y}`（`AdvScene::handle` 的 eyecatch 分支调）：
+    /// 把指针位置交给场景的 [`RatButtonManager`]（原版 `CGMan::OnMouseMove`
+    /// `0x6208AD50` → `CGRatBtnMgr::OnMouseMove` `0x62093E10`）→ 命中 `CanFocus` 按钮
+    /// 即 `SetFocus`（`0x62093A70`：置 bit1、切 `%sf` 贴图、发 `0x484A(0,0)` 悬停音），
+    /// 移到空白即 `KillFocus`（`0x62093AE0`）恢复常态。
+    ///
+    /// 门禁与 [`Self::click`] 同一道（原版 `g_mouse_flags` / `SetEffect(1)`）：
+    /// * 只在 `PlayingIn`、未被 106 `Show(0)` 隐藏、且 `RatScene::is_frozen()`
+    ///   （`fade_in` 已到、`0x62094D16 call 0x62092F60(btnmgr, 1)` 已解禁）时接；
+    /// * `acted`（同 tick 只收一条 `0x48AB`）**不**挡悬停 —— 它只挡按钮消息；
+    /// * 淡出（`SetEffect(2)`）时 `RatScene::start_fade_out` 已 `KillFocus`。
+    ///
+    /// 返回值是焦点变化：`entered()` 给出新聚焦的按钮 ID（`adv/mod.rs` 据此按
+    /// `notify_flags & 0x1000` 播悬停音）。
+    pub(crate) fn pointer_move(&mut self, x: f32, y: f32) -> FocusChange {
+        if self.phase != Phase::PlayingIn || self.suppressed {
+            return FocusChange::None;
+        }
+        let Some(scene) = self.scene.as_mut() else {
+            return FocusChange::None;
+        };
+        if !scene.is_frozen() {
+            // fade_in 还没走完：按钮管理器还没挂回焦点链（`sub_62092F60(btnmgr, 0)`）。
+            return FocusChange::None;
+        }
+        scene.hover_button_at(x, y)
+    }
+
+    /// `InputEvent::PointerLeave`：指针离开窗口 ⇒ `KillFocus`（清焦点与 `%sf`）。
+    pub(crate) fn pointer_leave(&mut self) {
+        if let Some(scene) = self.scene.as_mut() {
+            scene.clear_button_focus();
+        }
+    }
+
+    /// 当前持有焦点的按钮 ID（`g_focus_btn_id` 的本场景部分；无焦点 = `None`）。
+    #[cfg(test)]
+    pub(crate) fn focused_button(&self) -> Option<i32> {
+        self.scene.as_ref().and_then(RatScene::focused_button)
+    }
+
+    /// 某个按钮的 `notify_flags`（`state & 0x7000`）：悬停音 `0x1000` 等。
+    pub(crate) fn button_notify_flags(&self, button_id: i32) -> u32 {
+        self.scene
+            .as_ref()
+            .and_then(|s| s.button_manager().button(button_id))
+            .map(|e| e.notify_flags)
+            .unwrap_or(0)
     }
 
     /// 取走待处理的场景请求（一次性；对应原版 `sub_40B210` 写 `app+0x31C` 后由
@@ -1524,5 +1575,208 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // docs/133 · `.rat` 按钮焦点/选中态通用视觉（%sf 变体）：eyecatch 真数据回归
+    // -----------------------------------------------------------------------
+
+    /// ⑯ **数据事实复核（docs/133）**：`pescr01..10.rat` 的 5 个按钮都有 `%sf` 变体
+    /// `pebtnNNf.t32`（在 gadat032.pak 容器里，172×36、非加法），`%sl` / `%sb` 不存在。
+    ///
+    /// docs/126「pebtn 没有变体」是误判：变体**不在 `.rat` 的对象名里**（`.rat` 只写了
+    /// 常态名 `pebtnNN.t32`），但原版 `CGRatBtnMgr::AddButton`（`0x62092710`）拿按钮的
+    /// 常态名派生 `%sf%s` 再按名字查容器（`0x62088B30`）→ 能查到，于是预先隐藏，
+    /// `SetFocus` 时显示。本移植的 `scene_from_rat` 现在做同一条派生查找。
+    #[test]
+    fn real_eyecatch_buttons_have_focus_variants_in_the_container_but_no_locked_or_blocked_ones() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        for chapter in 1i64..=10 {
+            let entry = resolve_entry(chapter).expect("路由");
+            let rat =
+                fmt_rat::Rat::parse(&assets.read_path(&entry).expect("读")).expect("解析");
+            let bases: Vec<String> = rat
+                .objects()
+                .iter()
+                .filter(|o| o.button_id >= 0)
+                .map(|o| o.name.clone())
+                .collect();
+            assert_eq!(bases.len(), 5, "{entry}：5 个按钮对象");
+            for base in &bases {
+                let f = rt_rat_scene::variant_name(base, 'f').expect("派生 %sf 名");
+                let bytes = assets
+                    .read_path(&f)
+                    .unwrap_or_else(|e| panic!("{entry}：{f} 必须在容器里（%sf）：{e}"));
+                let header = fmt_image::Header::parse(&bytes).expect("变体头解析");
+                assert_eq!(
+                    (header.width, header.height),
+                    (172, 36),
+                    "{entry}：{f} 与常态同尺寸"
+                );
+                assert!(!header.is_additive(), "{entry}：{f} 不是加法混合");
+                for suffix in ['l', 'b'] {
+                    let v = rt_rat_scene::variant_name(base, suffix).unwrap();
+                    assert!(
+                        assets.read_path(&v).is_err(),
+                        "{entry}：{v} 不应存在（eyecatch 数据只有 %sf）"
+                    );
+                }
+            }
+        }
+    }
+
+    /// ⑰ **焦点视觉端到端（无 GPU，真 `pescr01.rat` + 真 `%sf` 变体）**：
+    /// 1) 未到 `fade_in` 冻结（tick 0）→ `pointer_move` 被忽略，无焦点（原版入场期
+    ///    `sub_62092F60(btnmgr, 0)` 禁用按钮管理器）；
+    /// 2) 静止帧悬停「继续」(108) 区域 → `focused_button() == Some(108)`、报告 Entered(108)
+    ///    （adv/mod.rs 据此按 `notify_flags & 0x1000` 播悬停音），`sprites()` 里
+    ///    `pebtn04.t32` 被 `pebtn04f.t32` 替换（原位 452,426、172×36、alpha=255），其余 4 个仍是常态；
+    /// 3) 移到「设置」(106) → 焦点转移，`pebtn02f` 亮、旧的 108 恢复常态；
+    /// 4) 移到空白 → `KillFocus`，全部恢复常态；`pointer_leave()` 同样清焦点；
+    /// 5) 退场 `SetEffect(2)`（`RatScene::start_fade_out`）→ 清焦点，不再画 `%sf`。
+    ///
+    /// 变异：去掉 `RatScene::sprites_with_source` 的变体分支 / 让 `EyecatchScene::pointer_move`
+    /// 恒返回 `FocusChange::None` / 别名 `%sf` 的派生后缀 → 本测试必红。
+    #[test]
+    fn real_eyecatch_hover_paints_focus_variant_and_restores_on_leave_and_fade_out() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let entry = resolve_entry(1).expect("路由");
+        let rat = fmt_rat::Rat::parse(&assets.read_path(&entry).expect("读")).expect("解析");
+        let names = collect_textures(&rat);
+        let table = real_texture_table(&rat, &assets);
+        let (prm, _) = crate::modes::collect_prms(&assets, &names);
+        let mut eye = EyecatchScene::new(1, entry.clone(), rat.clone());
+        eye.scene = Some(rat_layer::scene_like_gpu_without_upload(
+            rat.clone(),
+            table,
+            prm,
+            &entry,
+        ));
+        eye.scene
+            .as_mut()
+            .unwrap()
+            .attach_real_button_variants_for_test(&assets);
+
+        let (f_108, f_107, f_106) = {
+            let scene = eye.scene.as_ref().unwrap();
+            (
+                scene
+                    .variant_texture_for_test("pebtn04.t32", 'f')
+                    .expect("pebtn04f.t32 必须被装上（%sf）"),
+                scene
+                    .variant_texture_for_test("pebtn03.t32", 'f')
+                    .expect("pebtn03f.t32"),
+                scene
+                    .variant_texture_for_test("pebtn02.t32", 'f')
+                    .expect("pebtn02f.t32"),
+            )
+        };
+        // `scene_like_gpu_without_upload`：ids[i] = 1000+i，names[4] = pebtn04.t32。
+        let base_108 = TextureId(1004);
+
+        // ① 入场期（tick 0 < fade_in）不接悬停。
+        let change = eye.pointer_move(538.0, 444.0);
+        assert_eq!(
+            change,
+            rt_rat_scene::FocusChange::None,
+            "fade_in 未完成时指针移动不得产生焦点（按钮管理器尚未解禁）"
+        );
+        assert_eq!(eye.focused_button(), None);
+        let sprites = eye.sprites();
+        assert!(
+            !sprites
+                .iter()
+                .any(|s| [f_108, f_107, f_106].contains(&s.texture)),
+            "入场期不得画任何变体贴图"
+        );
+
+        while !eye.is_at_rest() {
+            eye.tick(16);
+        }
+        assert_eq!(
+            eye.scene.as_ref().unwrap().effect_tick(),
+            u32::from(rat.fade_in)
+        );
+        assert_eq!(eye.focused_button(), None, "静止帧默认无焦点");
+
+        assert_eq!(
+            eye.button_notify_flags(108) & rt_rat_scene::NOTIFY_HOVER_SOUND,
+            rt_rat_scene::NOTIFY_HOVER_SOUND,
+            "pebtn04 的 state=0x3002 ⇒ notify_flags 含 0x1000（悬停音 0x484A(0,0)）"
+        );
+
+        // ② 静止帧悬停「继续」中心 (452+86, 426+18)。
+        let change = eye.pointer_move(538.0, 444.0);
+        assert_eq!(change.entered(), Some(108), "进入 108 必须报告焦点变化");
+        assert_eq!(eye.focused_button(), Some(108));
+        let sprites = eye.sprites();
+        let lit = sprites
+            .iter()
+            .find(|s| s.texture == f_108)
+            .expect("悬停后 sprites() 必须含 pebtn04f.t32 的 %sf 贴图");
+        assert_eq!((lit.x, lit.y, lit.size), (452.0, 426.0, Some((172.0, 36.0))));
+        assert_eq!(lit.alpha, 255);
+        assert!(!lit.additive);
+        assert!(
+            !sprites.iter().any(|s| s.texture == base_108),
+            "被悬停的 108 必须由 %sf 替换常态四边形"
+        );
+        for other in [f_107, f_106] {
+            assert!(!sprites.iter().any(|s| s.texture == other), "未悬停的按钮保持常态");
+        }
+        // 仍然是 1 张插画 + 5 个按钮 + 1 个 .prm = 7 个精灵（替换而不是叠加）。
+        assert_eq!(sprites.len(), 7, "变体替换后精灵总数不变");
+
+        // ③ 移到「设置」106（y=348..384 → 中心 366）：焦点转移，108 恢复常态。
+        let change = eye.pointer_move(538.0, 366.0);
+        assert_eq!(change.entered(), Some(106));
+        assert_eq!(eye.focused_button(), Some(106));
+        let sprites = eye.sprites();
+        assert!(sprites.iter().any(|s| s.texture == f_106), "106 切 pebtn02f.t32");
+        assert!(
+            !sprites.iter().any(|s| s.texture == f_108),
+            "旧的 108 不得残留 %sf"
+        );
+        assert!(
+            sprites.iter().any(|s| s.texture == base_108),
+            "108 恢复常态 pebtn04.t32"
+        );
+
+        // ④ 移到空白：KillFocus → 全部恢复常态。
+        let change = eye.pointer_move(100.0, 100.0);
+        assert_eq!(change.entered(), None);
+        assert_eq!(eye.focused_button(), None);
+        let sprites = eye.sprites();
+        assert!(
+            !sprites
+                .iter()
+                .any(|s| [f_108, f_107, f_106].contains(&s.texture)),
+            "移出按钮后不得残留任何 %sf 贴图"
+        );
+        assert!(sprites.iter().any(|s| s.texture == base_108));
+
+        // ⑤ PointerLeave 也清焦点。
+        eye.pointer_move(538.0, 444.0);
+        assert_eq!(eye.focused_button(), Some(108));
+        eye.pointer_leave();
+        assert_eq!(eye.focused_button(), None);
+        assert!(!eye.sprites().iter().any(|s| s.texture == f_108));
+
+        // ⑥ 退场 SetEffect(2)：KillFocus，不再画 %sf。
+        eye.pointer_move(538.0, 444.0);
+        assert_eq!(eye.focused_button(), Some(108));
+        eye.scene.as_mut().unwrap().start_fade_out();
+        assert_eq!(
+            eye.focused_button(),
+            None,
+            "SetEffect(2) 的 sub_62092F60(btnmgr, 0) ⇒ KillFocus"
+        );
+        let sprites = eye.sprites();
+        assert!(!sprites.iter().any(|s| s.texture == f_108));
+        assert!(sprites.iter().any(|s| s.texture == base_108));
     }
 }

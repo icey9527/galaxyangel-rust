@@ -4363,20 +4363,9 @@ pub(super) fn scaled_variant_size(
     variant: (u32, u32),
     dest: (u32, u32),
 ) -> (u32, u32) {
-    let axis = |base_side: u32, variant_side: u32, dest_side: u32| -> u32 {
-        if dest_side == 0 {
-            return 0;
-        }
-        if base_side == 0 {
-            return variant_side;
-        }
-        let v = u64::from(variant_side) * u64::from(dest_side) / u64::from(base_side);
-        u32::try_from(v).unwrap_or(u32::MAX)
-    };
-    (
-        axis(base.0, variant.0, dest.0),
-        axis(base.1, variant.1, dest.1),
-    )
+    // 与 `adv::rat_layer::RatScene` 的 `%sf` 换图共用 `rt-rat-scene` 的那一份纯函数
+    // （标题的 SAVELOAD/DIALOG/CONFIG/ALBUM 与过场/ADV 的按钮四态只该有一套尺寸规则）。
+    rt_rat_scene::scaled_variant_size(base, variant, dest)
 }
 
 /// 纯函数：当前是否已到达可截图的稳定帧。
@@ -4771,18 +4760,14 @@ fn overlay_button_draw(
     let (id, vw, vh) = scene.variant(base_name, suffix)?;
     let base_size = scene.table.size_of(base_name)?;
     let (w, h) = scaled_variant_size(base_size, (vw, vh), (quad.dest.w, quad.dest.h));
-    let (dx, dy) = match (
+    let (dx, dy) = rt_rat_scene::variant_origin_offset(
+        base_size,
+        (quad.dest.w, quad.dest.h),
         scene.origin_of(base_name),
         rt_rat_scene::variant_name(base_name, suffix)
             .as_deref()
             .and_then(|v| scene.origin_of(v)),
-    ) {
-        (Some((bx, by)), Some((vx, vy))) => (
-            (vx - bx) as f32 * (quad.dest.w as f32 / base_size.0.max(1) as f32),
-            (vy - by) as f32 * (quad.dest.h as f32 / base_size.1.max(1) as f32),
-        ),
-        _ => (0.0, 0.0),
-    };
+    );
     Some((id, w, h, dx, dy))
 }
 

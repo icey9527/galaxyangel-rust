@@ -220,10 +220,14 @@
 //! 本模块若绑死新变体，两条线会互相阻塞。等变体落地后，只需在消费点多加一个
 //! `Action::RatShow { .. } => ...` 分支，本文件的逻辑一行不用动。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rt_gfx::{Renderer, SpriteDraw, TextureId};
-use rt_rat_scene::{collect_textures, plan_frame_dual_with_prm, PrmTable, TextureTable};
+use rt_rat_scene::{
+    collect_textures, plan_frame_dual_with_prm, scaled_variant_size, variant_name,
+    variant_origin_offset, FocusChange, PrmTable, RatButtonManager, TextureTable,
+    VisualAvailability,
+};
 
 use crate::assets_source::Assets;
 
@@ -682,7 +686,7 @@ fn load_texture(
     assets: &Assets,
     renderer: &mut Renderer,
     name: &str,
-) -> Result<Option<(u32, u32, TextureId, bool)>, String> {
+) -> Result<Option<(u32, u32, TextureId, bool, Option<(i32, i32)>)>, String> {
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
@@ -701,7 +705,17 @@ fn load_texture(
     // 尺寸以**贴图自己的头**为准：`plan_frame` 的 dest.w/h 是
     // 「贴图宽高 × stretch%」，填错了位置就全错（而且错得很像「图片没对齐」）
     let id = renderer.upload(&surface);
-    Ok(Some((header.width, header.height, id, header.is_additive())))
+    // `.t32` 头 `+0x0C/+0x10` 的 (origin_x, origin_y)：变体贴图对齐常态 quad 用
+    // （TBM 没有这个约定，按 None 处理 → 偏移 0）。
+    let origin = if ext == "t32" && bytes.len() >= 0x14 {
+        Some((
+            i32::from_le_bytes([bytes[0x0C], bytes[0x0D], bytes[0x0E], bytes[0x0F]]),
+            i32::from_le_bytes([bytes[0x10], bytes[0x11], bytes[0x12], bytes[0x13]]),
+        ))
+    } else {
+        None
+    };
+    Ok(Some((header.width, header.height, id, header.is_additive(), origin)))
 }
 
 /// 一个已加载的 `.rat` 场景（贴图已在 GPU 上）。
@@ -754,6 +768,22 @@ pub struct RatScene {
     ids: Vec<Option<TextureId>>,
     /// 与 `ids` 同下标：是否启用加法混合（`Header::is_additive`）。
     additive: Vec<bool>,
+    /// 按钮管理器（`CGRatBtnMgr`）：焦点/启用/锁定状态 → 四态贴图（`%sf` / `%sl` / `%sb`）。
+    ///
+    /// 与 `title::SceneState::button_mgr` 同一套 [`RatButtonManager`]；区别只是那个由
+    /// `title` 自己持有，这里随 [`RatScene`] 一起走，让 eyecatch 这类「直接持有一张
+    /// `.rat`」的场景无需另起一份焦点状态。
+    buttons: RatButtonManager,
+    /// 按钮四态变体贴图：`(base 小写名, 后缀) -> (句柄, w, h, additive)`。
+    ///
+    /// 原版 `CGRatBtnMgr::AddButton`（`0x62092710`）对每个按钮 `sprintf("%sf%s")` 等
+    /// 再按名字查容器；**变体不必被 `.rat` 对象名引用**（`pebtn00f.t32` / `pdbtn00f.t32`
+    /// 就只存在于容器里，`.rat` 只写了常态名）。所以这里按按钮的常态名派生后查表，
+    /// 而不是只看 `collect_textures(&rat)` 里有的名字。
+    variants: BTreeMap<(String, char), (TextureId, u32, u32, bool)>,
+    /// T32 头的 `(origin_x, origin_y)`（小写名 → 原点）。变体与常态的尺寸常不同
+    /// （`pdbtn01` 112×37 vs `pdbtn01f` 112×38），按各自 origin 对齐到同一个锚点。
+    origins: BTreeMap<String, (i32, i32)>,
     /// `.prm`（无贴图实色图元）的几何 + 混合位。
     ///
     /// 空表 ⇒ 与改动前**逐字节相同**（`plan_frame_dual_with_prm` 的文档写明
@@ -792,6 +822,7 @@ impl RatScene {
         priority: u32,
         name: String,
     ) -> Self {
+        let buttons = RatButtonManager::from_rat(&rat);
         let mut scene = Self {
             effect_tick: 0,
             loop_tick: 0,
@@ -802,12 +833,88 @@ impl RatScene {
             table,
             ids,
             additive,
+            buttons,
+            variants: BTreeMap::new(),
+            origins: BTreeMap::new(),
             prm: PrmTable::new(),
             priority,
             name,
         };
         scene.restart_effect();
+        scene.refresh_button_availability();
         scene
+    }
+
+    /// 把「容器里实际存在哪几张变体」同步给按钮管理器。
+    ///
+    /// `visual_for` 的回退链（Focus/Locked/Blocked）靠这三个布尔：不能一律当 `true`，
+    /// 否则 `LockRatButton` 会在没有 `%sl` 时也把 locked 置上（原版 `0x620930C9`
+    /// `%sl == NULL → ret 0`）。eyecatch 的 `pebtn*.t32` 只有 `%sf`，没有 `%sl/%sb`。
+    fn refresh_button_availability(&mut self) {
+        let mut updates: Vec<(i32, VisualAvailability)> = Vec::new();
+        for obj in self.rat.objects() {
+            if obj.button_id < 0 {
+                continue;
+            }
+            let base = obj.name.to_ascii_lowercase();
+            updates.push((
+                obj.button_id,
+                VisualAvailability {
+                    focus: self.variants.contains_key(&(base.clone(), 'f')),
+                    lock: self.variants.contains_key(&(base.clone(), 'l')),
+                    block: self.variants.contains_key(&(base, 'b')),
+                },
+            ));
+        }
+        for (id, avail) in updates {
+            self.buttons.set_available_visuals(id, avail);
+        }
+    }
+
+    /// 装上按钮四态变体表与 T32 原点表（[`scene_from_rat`] / 测试夹具用）。
+    fn set_button_variants(
+        &mut self,
+        variants: BTreeMap<(String, char), (TextureId, u32, u32, bool)>,
+        origins: BTreeMap<String, (i32, i32)>,
+    ) {
+        self.variants = variants;
+        self.origins = origins;
+        self.refresh_button_availability();
+    }
+
+    /// 本场景的按钮管理器（只读；焦点/四态查询与测试用）。
+    pub(crate) fn button_manager(&self) -> &RatButtonManager {
+        &self.buttons
+    }
+
+    /// 当前持有焦点的按钮 ID（无焦点 = `None`）。
+    pub(crate) fn focused_button(&self) -> Option<i32> {
+        self.buttons.focused_id()
+    }
+
+    /// 清掉按钮焦点（`KillFocus`；指针离开 / 退场 / `SetEffect(2)` 时）。
+    pub(crate) fn clear_button_focus(&mut self) {
+        self.buttons.clear_focus();
+    }
+
+    /// 把指针位置交给按钮管理器（`OnMouseMove` `0x62093E10`）：命中可聚焦按钮 →
+    /// `SetFocus`（`%sf` + 焦点变化报告），移到空白 → `KillFocus`。
+    ///
+    /// 命中几何与 [`Self::click_button_at`] / 绘制用的是**同一份** `plan_frame_dual_with_prm`
+    /// 与 `RatButtonManager`（`CGMan::PtCanClick` 的移植），不另造矩形规则。
+    pub(crate) fn hover_button_at(&mut self, x: f32, y: f32) -> FocusChange {
+        if self.hidden {
+            return FocusChange::None;
+        }
+        let plan = plan_frame_dual_with_prm(
+            &self.rat,
+            self.effect_tick,
+            self.loop_tick,
+            &self.table,
+            &self.prm,
+        );
+        self.buttons
+            .on_mouse_move_reported(&plan, &self.rat, x, y, false)
     }
 
     /// `SetEffect(1)`：从 0 重新淡入，两根播放头清零，取消隐藏。
@@ -821,6 +928,9 @@ impl RatScene {
         self.remainder_ms = 0;
         self.effect_flags = RAT_EFFECT_FORCE_ONE_TICK | RAT_EFFECT_PLAYING_IN;
         self.hidden = false;
+        // `SetEffect(1)` 分支 `0x62094848 call 0x62092F60(btnmgr, 0)`（docs/97 §1.3）：
+        // 入场期按钮管理器被摘出焦点链（`sub_62093AE0` KillFocus）⇒ 焦点清空。
+        self.buttons.clear_focus();
     }
 
     /// `SetEffect(2)`：进入**淡出段**（`\RatClear` 走这条路）。
@@ -842,6 +952,9 @@ impl RatScene {
         self.effect_flags |= RAT_EFFECT_HIDING;
         self.effect_tick = self.rat.rest_tick();
         self.remainder_ms = 0;
+        // `SetEffect(2)` 分支同样 `push 0 → call 0x62092F60(btnmgr, 0)`：退场时
+        // KillFocus（`sub_62093AE0` 清 bit1/bit4 与全局焦点），不再画 `%sf`。
+        self.buttons.clear_focus();
     }
 
     /// 交出这把 `.rat` 持有的全部 GPU 贴图句柄（窗口关闭 / 卡片出栈时调）。
@@ -852,7 +965,15 @@ impl RatScene {
     /// —— 它的生命周期是全场景的，所以给一条显式回收路径。
     pub(crate) fn drain_textures(&mut self) -> Vec<TextureId> {
         self.hidden = true;
-        self.ids.drain(..).flatten().collect()
+        let mut out: Vec<TextureId> = self.ids.drain(..).flatten().collect();
+        // 变体贴图（%sf/%sl/%sb）也是本场景上传的句柄，必须一并交出回收，
+        // 否则 eyecatch 每次淡出都会泄漏 5 张 pebtnXXf.t32。
+        out.extend(
+            std::mem::take(&mut self.variants)
+                .into_iter()
+                .map(|(_, (id, _, _, _))| id),
+        );
+        out
     }
 
     /// effect 播放头当前值（`+0xA0`）。测试与诊断用。
@@ -955,6 +1076,51 @@ impl RatScene {
                     .with_additive(fill.additive),
                 ));
                 continue;
+            }
+            // 按钮四态：该按钮此刻若是 Focus/Locked/Blocked 且对应变体贴图存在，
+            // 用变体贴图按同一 stretch 重算尺寸、按 T32 origin 对齐（docs/97 §1）。
+            // 常态（Normal）或变体不存在 → 落到下面的常态贴图（原版 `%sf == NULL`
+            // 时也是画常态，不新造高亮）。
+            if let Some(entry) = self
+                .rat
+                .objects()
+                .get(quad.source_object)
+                .filter(|o| o.button_id >= 0)
+            {
+                let visual = self.buttons.visual_for(entry.button_id);
+                if let Some(suffix) = visual.suffix() {
+                    let base = entry.name.to_ascii_lowercase();
+                    if let Some(&(vid, vw, vh, vadd)) = self.variants.get(&(base.clone(), suffix)) {
+                        let base_size = self.table.size_of(&entry.name).unwrap_or((0, 0));
+                        let (w, h) = scaled_variant_size(
+                            base_size,
+                            (vw, vh),
+                            (quad.dest.w, quad.dest.h),
+                        );
+                        let (dx, dy) = variant_origin_offset(
+                            base_size,
+                            (quad.dest.w, quad.dest.h),
+                            self.origins.get(&base).copied(),
+                            variant_name(&entry.name, suffix)
+                                .as_deref()
+                                .and_then(|n| self.origins.get(&n.to_ascii_lowercase()).copied()),
+                        );
+                        out.push((
+                            quad.source_object,
+                            SpriteDraw {
+                                size: Some((w as f32, h as f32)),
+                                ..SpriteDraw::new(
+                                    vid,
+                                    quad.dest.x as f32 + dx,
+                                    quad.dest.y as f32 + dy,
+                                )
+                                .with_alpha(quad.alpha)
+                                .with_additive(vadd)
+                            },
+                        ));
+                        continue;
+                    }
+                }
             }
             let Some(Some(id)) = self.ids.get(quad.texture) else {
                 // 没上传（不是贴图 / 解不开）：visible 已是 false，
@@ -1061,8 +1227,10 @@ impl RatScene {
             &self.table,
             &self.prm,
         );
-        let mut buttons = rt_rat_scene::RatButtonManager::from_rat(&self.rat);
-        buttons
+        // 复用场景自己的按钮管理器（而不是每次临时 `from_rat`）：原版点击前的
+        // `OnMouseMove` 会把焦点移到命中的按钮（`%sf`），点击后焦点仍留在那里；
+        // 临时管理器会把这份状态丢掉，绘制的 `%sf` 与命中状态就分成两份了。
+        self.buttons
             .click_at(&plan, &self.rat, x, y, false)
             .map(|commit| commit.button_id)
     }
@@ -1521,7 +1689,7 @@ impl RatLayer {
         let mut additive: Vec<bool> = Vec::with_capacity(prepared.names.len());
         for tex_name in &prepared.names {
             match load_texture(assets, renderer, tex_name) {
-                Ok(Some((w, h, id, add))) => {
+                Ok(Some((w, h, id, add, _origin))) => {
                     tex_table.insert(tex_name, w, h);
                     ids.push(Some(id));
                     additive.push(add);
@@ -1899,14 +2067,18 @@ pub(crate) fn scene_from_rat(
     let mut table = TextureTable::with_capacity(names.len());
     let mut ids = Vec::with_capacity(names.len());
     let mut additive = Vec::with_capacity(names.len());
+    let mut origins: BTreeMap<String, (i32, i32)> = BTreeMap::new();
     // `.prm` 先建表：它不是贴图，几何与混合位来自文件本身（颜色每帧跟关键帧）。
     let (prm, _priorities) = crate::modes::collect_prms(assets, &names);
     for name in &names {
         match load_texture(assets, renderer, name) {
-            Ok(Some((w, h, id, add))) => {
+            Ok(Some((w, h, id, add, origin))) => {
                 table.insert(name, w, h);
                 ids.push(Some(id));
                 additive.push(add);
+                if let Some(o) = origin {
+                    origins.insert(name.to_ascii_lowercase(), o);
+                }
             }
             // 本来就不是贴图（`.prm` / `.tan`）：占位成 0 面积，不塞假句柄。
             Ok(None) => {
@@ -1922,8 +2094,44 @@ pub(crate) fn scene_from_rat(
             }
         }
     }
+    // 按钮四态变体（`%sf` / `%sl` / `%sb`）：原版 `AddButton` `0x62092710` 对每个
+    // 按钮对象的**常态贴图名**派生 `%sf%s` / `%sl%s` / `%sb%s` 再 `OpenGObj` 按名字
+    // 查容器。变体不在 `.rat` 的对象名里（`pebtn00f.t32`、`pdbtn00f.t32` 都只存在于
+    // 容器）——所以必须按按钮的 base 名派生后查，不能只查 `collect_textures`。
+    // 容器里没有的变体静默跳过（原版 `OpenGObj` 返回 NULL → 该态回退常态）。
+    let mut variants: BTreeMap<(String, char), (TextureId, u32, u32, bool)> = BTreeMap::new();
+    let mut seen_bases: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for obj in rat.objects() {
+        if obj.button_id < 0 {
+            continue;
+        }
+        let base_key = obj.name.to_ascii_lowercase();
+        if !seen_bases.insert(base_key.clone()) {
+            continue;
+        }
+        for suffix in ['f', 'l', 'b'] {
+            let Some(vname) = variant_name(&obj.name, suffix) else {
+                continue;
+            };
+            match load_texture(assets, renderer, &vname) {
+                Ok(Some((w, h, vid, vadd, vorigin))) => {
+                    table.insert(&vname, w, h);
+                    if let Some(o) = vorigin {
+                        origins.insert(vname.to_ascii_lowercase(), o);
+                    }
+                    variants.insert((base_key.clone(), suffix), (vid, w, h, vadd));
+                }
+                // `.tan` 变体（如 `pxbtn01f.tan`）不是静态贴图；本引擎 `fmt-image`
+                // 不认 `.tan`，与 title 的 `load_button_variants` 一样跳过（未支持）。
+                Ok(None) => {}
+                // 容器里没有这张变体：正常（这组按钮只有 `%sf`，没有 `%sl/%sb`）。
+                Err(_) => {}
+            }
+        }
+    }
     let mut scene = RatScene::new(rat, table, ids, additive, priority, entry.to_owned());
     scene.set_prm(prm);
+    scene.set_button_variants(variants, origins);
     Ok(scene)
 }
 
@@ -2030,6 +2238,81 @@ pub(crate) fn scene_like_gpu_without_upload(
     let mut scene = RatScene::new(rat, table, ids, additive, priority, entry.to_owned());
     scene.set_prm(prm);
     scene
+}
+
+/// 测试夹具：按**真实容器**给 [`RatScene`] 的按钮装上 `%sf/%sl/%sb` 变体表与原点表
+/// （假句柄从 5000 起、不碰 GPU）。与 `scene_from_rat` 同一条「按按钮 base 名派生 →
+/// 查容器 → 有则入表」的规则，只把 `renderer.upload` 换成假 `TextureId`。
+///
+/// 给 eyecatch 的无 GPU 测试用：证明「悬停 → `sprites()` 里换成 `pebtnXXf.t32`」这条
+/// 绘制链在真数据上成立（不是合成表）。
+#[cfg(test)]
+impl RatScene {
+    /// 测试用：某按钮的四态变体现已装上的（假）句柄。`None` = 该变体不在容器里/未装。
+    pub(crate) fn variant_texture_for_test(
+        &self,
+        base: &str,
+        suffix: char,
+    ) -> Option<TextureId> {
+        self.variants
+            .get(&(base.to_ascii_lowercase(), suffix))
+            .map(|&(id, _, _, _)| id)
+    }
+
+    pub(crate) fn attach_real_button_variants_for_test(&mut self, assets: &Assets) {
+        let mut next = 5000u32;
+        let read_origin = |bytes: &[u8]| -> Option<(i32, i32)> {
+            if bytes.len() < 0x14 {
+                return None;
+            }
+            Some((
+                i32::from_le_bytes(bytes[0x0C..0x10].try_into().ok()?),
+                i32::from_le_bytes(bytes[0x10..0x14].try_into().ok()?),
+            ))
+        };
+        let objs: Vec<(i32, String)> = self
+            .rat
+            .objects()
+            .iter()
+            .filter(|o| o.button_id >= 0)
+            .map(|o| (o.button_id, o.name.clone()))
+            .collect();
+        for (_id, base) in objs {
+            let base_key = base.to_ascii_lowercase();
+            if !self.origins.contains_key(&base_key) {
+                if let Ok(bytes) = assets.read_path(&base) {
+                    if let Some(o) = read_origin(&bytes) {
+                        self.origins.insert(base_key.clone(), o);
+                    }
+                }
+            }
+            for suffix in ['f', 'l', 'b'] {
+                let Some(vname) = variant_name(&base, suffix) else {
+                    continue;
+                };
+                if self.variants.contains_key(&(base_key.clone(), suffix)) {
+                    continue;
+                }
+                let Ok(bytes) = assets.read_path(&vname) else {
+                    continue;
+                };
+                let Ok(header) = fmt_image::Header::parse(&bytes) else {
+                    continue;
+                };
+                let id = TextureId(next);
+                next += 1;
+                self.table.insert(&vname, header.width, header.height);
+                if let Some(o) = read_origin(&bytes) {
+                    self.origins.insert(vname.to_ascii_lowercase(), o);
+                }
+                self.variants.insert(
+                    (base_key.clone(), suffix),
+                    (id, header.width, header.height, header.is_additive()),
+                );
+            }
+        }
+        self.refresh_button_availability();
+    }
 }
 
 #[cfg(test)]

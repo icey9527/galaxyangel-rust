@@ -769,6 +769,10 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
             GamePhase::Adv(session) => {
                 match drive {
                     PhaseDrive::Input(event) => {
+                        // docs/134：窗口级 CursorLayer 也全程跟着真实指针走 ——
+                        // 否则进叠层/回标题的第一帧，它会画在标题阶段留下的旧坐标上；
+                        // 叠层打开的第一帧（还没收到叠层内 PointerMove）就会跳一下。
+                        track_cursor_coords(cursor, event);
                         session.handle(event);
                     }
                     PhaseDrive::Frame(dt) => {
@@ -804,6 +808,12 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                 let over = match drive {
                     PhaseDrive::Input(event) => {
                         track_cursor_coords(cursor, event);
+                        // docs/134：被挂起的 ADV 也要知道真实指针在哪 ——
+                        // 只记 mouse_pos（不派发点击/推进），这样 `OverlayBackToAdv`
+                        // 之后 ADV 的自绘指针与真实指针在同一位置，不会跳回旧坐标。
+                        if let Some(adv) = suspended_adv.as_mut() {
+                            adv.observe_host_pointer(event);
+                        }
                         state.handle(event, renderer)
                     }
                     PhaseDrive::Frame(dt) => {
@@ -813,7 +823,10 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                 };
                 // Dialog 叠层必须垫上冻结的 ADV 底图（不 tick / 不 handle），SubScene 整屏替换。
                 let adv_sprites = match (*kind, suspended_adv.as_mut()) {
-                    (OverlayKind::Dialog, Some(adv)) => adv.sprites(renderer),
+                    // docs/134：底图**不含** ADV 自绘指针（下面 `push_cursor` 会画
+                    // 窗口级 CursorLayer 的唯一一套）；之前直接用 `adv.sprites()`
+                    // 会把 ADV 的指针和这一套同时画出来 → 两个箭头。
+                    (OverlayKind::Dialog, Some(adv)) => adv.sprites_without_cursor(renderer),
                     _ => Vec::new(),
                 };
                 let mut sprites = compose_overlay_sprites(*kind, adv_sprites, over);
@@ -962,7 +975,8 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                 state.prepare_gpu(renderer);
                 sync_cursor_scene(cursor, state.scene_name());
                 let adv_sprites = if kind == OverlayKind::Dialog {
-                    adv.sprites(renderer)
+                    // 同 `GamePhase::Overlay`：底图不带 ADV 自绘指针，下面统一 push 宿主的那一套。
+                    adv.sprites_without_cursor(renderer)
                 } else {
                     Vec::new()
                 };

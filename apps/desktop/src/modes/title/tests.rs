@@ -5872,3 +5872,217 @@ fn real_saveload_load_arrows_skip_disabled_empty_slots_and_hover_moves_the_focus
     assert!(state.sprites().iter().any(|s| s.texture == f(5)));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// docs/133 · `.rat` 按钮焦点/选中态通用视觉（%sf 变体）：DIALOG 真数据回归
+// ---------------------------------------------------------------------------
+
+/// `pdscr04.rat`（是/否 确认框）的鼠标悬停必须切到 `%sf` 变体并随移出恢复。
+///
+/// 真数据：`pdbtn00f.t32`（112×38）与 `pdbtn01f.t32`（112×38）都在容器里，
+/// 但 `.rat` 只写了常态名 `pdbtn00/01.t32`（112×37）；原版 `AddButton`
+/// `0x62092710` 按 base 名派生 `%sf%s` 再查容器，找到就预先隐藏、SetFocus 时显示。
+/// 本测试按宿主叠层路径（`play_animations = true` 的独立 DIALOG SceneState）：
+/// 1) 入场淡入期（`entrance_in_progress`）悬停不产生焦点（原版 `SetEffect(1)` 禁用
+///    按钮管理器 `sub_62092F60(btnmgr, 0)`）；
+/// 2) 推到 `fade_in = 12` 后悬停「否」→ `sprites()` 用 `pdbtn01f` 替换 `pdbtn01`
+///    （原位 324,228、按 dest/base 缩放为 112×38、alpha 跟随该 tick、非加法混合）；
+/// 3) 移到「是」→ `pdbtn00f` 亮、`pdbtn01f` 回常态；移出到空白 → 两个都回常态。
+///
+/// 变异：把 `overlay_button_draw` 的 `visual_for` 强制成 `Normal`，或删掉
+/// `load_button_variants` 对 `f` 的加载 → 悬停断言红。
+#[test]
+fn real_dialog_hover_swaps_the_hovered_button_to_its_focus_variant_and_leave_restores_it() {
+    use rt_gfx::TextureId;
+
+    use super::dialog::{DialogAction, DialogKind};
+    use super::state::SceneState;
+
+    let Some(assets) = real_assets() else { return };
+    let (scene, variants) = real_saveload_scene_with_variants(&assets, "pdscr04.rat");
+    let f_yes = variants
+        .get(&("pdbtn00.t32".to_owned(), 'f'))
+        .copied()
+        .expect("容器里必须有 pdbtn00f.t32（原版 AddButton 的 %sf 查找会找到它）");
+    let f_no = variants
+        .get(&("pdbtn01.t32".to_owned(), 'f'))
+        .copied()
+        .expect("容器里必须有 pdbtn01f.t32（原版 AddButton 的 %sf 查找会找到它）");
+    // `real_scene` 给常态贴图的假句柄 = 1000 + collect_textures 下标：
+    // pdbase=1000, pdbtn00=1001, pdbtn01=1002, pdmes04=1003, pdeff00(.prm)=None。
+    let base_yes = TextureId(1001);
+    let base_no = TextureId(1002);
+    assert_ne!(f_no, base_no);
+
+    let mut state = SceneState::new(scene, None, true).with_silent_audio();
+    state.set_overlay_mode(true);
+    state.set_pending_dialog(DialogKind::GoNext, DialogAction::GoNext, "ptscr00.rat");
+    state.enter_submode();
+
+    // ① 入场淡入期：按钮管理器还没解禁 → 悬停「否」不产生焦点、不画 %sf。
+    assert!(state.entrance_in_progress_for_test(), "前提：play=true 从 tick 0 起步");
+    state.pointer_move(380.0, 246.0);
+    assert_eq!(
+        state.focused_button_for_test(),
+        None,
+        "入场淡入期悬停不得产生焦点（sub_62092F60(btnmgr, 0) 禁用）"
+    );
+    let sprites = state.sprites();
+    assert!(!sprites.iter().any(|s| s.texture == f_no));
+
+    // ② 推进到 fade_in = 12 静止帧（20 帧 × 1/60s）。
+    for _ in 0..20 {
+        state.advance_by(1.0 / 60.0);
+    }
+    assert!(!state.entrance_in_progress_for_test());
+    assert_eq!(state.focused_button_for_test(), None, "静止帧默认无焦点");
+    let before = state.sprites();
+    assert!(!before.iter().any(|s| s.texture == f_yes || s.texture == f_no));
+    let normal_no = before
+        .iter()
+        .find(|s| s.texture == base_no)
+        .expect("常态「否」pdbtn01.t32");
+    assert_eq!((normal_no.x, normal_no.y, normal_no.size), (324.0, 228.0, Some((112.0, 37.0))));
+
+    // ③ 悬停「否」中心 (324+56, 228+18)。
+    state.pointer_move(380.0, 246.0);
+    assert_eq!(state.focused_button_for_test(), Some(111));
+    let sprites = state.sprites();
+    let focused = sprites
+        .iter()
+        .find(|s| s.texture == f_no)
+        .expect("悬停「否」后 sprites() 必须含 pdbtn01f.t32 的 %sf 贴图");
+    assert_eq!((focused.x, focused.y), (324.0, 228.0), "%sf 原位绘制在常态锚点");
+    assert_eq!(
+        focused.size,
+        Some((112.0, 38.0)),
+        "%sf 112×38 按 dest(112×37)/base(112×37) 缩放 → 112×38（不是硬编码 37）"
+    );
+    assert_eq!(focused.alpha, 255);
+    assert!(!focused.additive, "pdbtn01f.t32 不是加法混合");
+    assert!(
+        !sprites.iter().any(|s| s.texture == base_no),
+        "被悬停的按钮必须由 %sf 替换常态四边形，不能两张都画"
+    );
+    assert!(
+        sprites.iter().any(|s| s.texture == base_yes),
+        "未悬停的「是」保持常态 pdbtn00.t32"
+    );
+
+    // ④ 移到「是」中心 (204+56, 228+18)：焦点转移，旧的 %sf 立刻恢复常态。
+    state.pointer_move(260.0, 246.0);
+    assert_eq!(state.focused_button_for_test(), Some(110));
+    let sprites = state.sprites();
+    assert!(sprites.iter().any(|s| s.texture == f_yes), "「是」切 pdbtn00f.t32");
+    assert!(
+        !sprites.iter().any(|s| s.texture == f_no),
+        "旧焦点「否」必须回常态"
+    );
+    assert!(sprites.iter().any(|s| s.texture == base_no));
+    let focused_yes = sprites.iter().find(|s| s.texture == f_yes).unwrap();
+    assert_eq!((focused_yes.x, focused_yes.y, focused_yes.size), (204.0, 228.0, Some((112.0, 38.0))));
+
+    // ⑤ 移到空白：KillFocus → 两个按钮全部恢复常态。
+    state.pointer_move(100.0, 100.0);
+    assert_eq!(state.focused_button_for_test(), None);
+    let sprites = state.sprites();
+    assert!(
+        !sprites
+            .iter()
+            .any(|s| s.texture == f_yes || s.texture == f_no),
+        "移出按钮后不得残留任何 %sf 贴图"
+    );
+    assert!(sprites.iter().any(|s| s.texture == base_no));
+    assert!(sprites.iter().any(|s| s.texture == base_yes));
+}
+
+/// ★ docs/134：同一帧只能出一套指针 + 恢复后 ADV 自绘指针跟真实 pointer 同坐标。
+///
+/// 源码护栏（变异：把任一 `sprites_without_cursor` 改回 `sprites` → 红）：
+/// * `windowed_game` 的 Overlay(Dialog) 冻结底图必须用 `adv.sprites_without_cursor`
+///   —— `adv.sprites()` 末尾会 `push_cursor`，而叠层随后又 `push_cursor(cursor, …)`
+///   ⇒ 修复前同帧两个箭头；
+/// * `OpenAdvOverlay` 打开 Dialog 的第一帧同理；
+/// * Overlay 输入分支必须把指针事件同步给被挂起的 ADV（`observe_host_pointer`，
+///   只记 `mouse_pos`，不 `adv.handle`）—— 否则 `OverlayBackToAdv` 后自绘指针
+///   跳回进叠层前压 108 的旧坐标；
+/// * ADV 阶段输入也要喂窗口级 `CursorLayer`（`track_cursor_coords`）—— 否则叠层
+///   打开的第一帧（还没收到叠层内 PointerMove）它画在标题阶段留下的旧坐标上。
+#[test]
+fn overlay_dialog_draws_exactly_one_cursor_and_tracks_the_real_pointer() {
+    let src = include_str!("mod.rs");
+    let start = src
+        .find("pub(crate) fn windowed_game(")
+        .expect("windowed_game 必须存在");
+    let end = src[start..]
+        .find("fn track_cursor_coords(")
+        .expect("track_cursor_coords 必须在 windowed_game 之后")
+        + start;
+    let game = &src[start..end];
+
+    // 1) Overlay(Dialog) 分支：冻结底图不得含 ADV 自绘指针（随后统一 push 窗口级那一套）。
+    let overlay_arm = game
+        .find("GamePhase::Overlay {\n                parent: OverlayParent::Adv,")
+        .expect("Overlay(Dialog) 分支必须存在");
+    let overlay = &game[overlay_arm..];
+    let comp = overlay
+        .find("let mut sprites = compose_overlay_sprites(*kind, adv_sprites, over);")
+        .expect("Overlay 分支的 compose_overlay_sprites 调用点");
+    let adv_sprites = &overlay[..comp];
+    assert!(
+        adv_sprites.contains("(OverlayKind::Dialog, Some(adv)) => adv.sprites_without_cursor(renderer),"),
+        "Dialog 叠层的 ADV 底图必须用 sprites_without_cursor（否则同帧 2 个箭头）"
+    );
+    assert!(
+        !adv_sprites.contains("adv.sprites(renderer)"),
+        "Dialog 叠层底图不许再调 adv.sprites(renderer)（它的 sprites 末尾会 push_cursor）"
+    );
+    // 2) Overlay 输入分支：track_cursor_coords + 同步给被挂起的 ADV（只记 mouse_pos）。
+    let inp = adv_sprites
+        .find("PhaseDrive::Input(event) => {")
+        .expect("Overlay 的 Input 分支");
+    let inp = &adv_sprites[inp..];
+    let inp = &inp[..inp.find("state.handle(event, renderer)").expect("state.handle")];
+    assert!(
+        inp.contains("track_cursor_coords(cursor, event);"),
+        "叠层输入先喂窗口级指针"
+    );
+    assert!(
+        inp.contains("adv.observe_host_pointer(event);"),
+        "叠层输入必须把指针坐标同步给被挂起的 ADV（OverlayBackToAdv 后不跳回旧坐标）"
+    );
+    assert!(
+        !inp.contains("adv.handle("),
+        "只是记指针，不许把叠层输入派发给被挂起的 ADV"
+    );
+    // 3) OpenAdvOverlay 首帧的 Dialog 底图也走 sprites_without_cursor（随后又 push_cursor）。
+    let open = game
+        .find("PhaseTransition::OpenAdvOverlay { request } => {")
+        .expect("OpenAdvOverlay 分支必须存在");
+    let open = &game[open..];
+    let dialog_bg = open
+        .find("let adv_sprites = if kind == OverlayKind::Dialog {")
+        .expect("OpenAdvOverlay 的 Dialog 底图分支");
+    let dialog_bg = &open[dialog_bg..];
+    let dialog_bg = &dialog_bg[..dialog_bg
+        .find("let mut sprites = compose_overlay_sprites(kind, adv_sprites, state.sprites());")
+        .expect("OpenAdvOverlay 的 compose_overlay_sprites")];
+    assert!(
+        dialog_bg.contains("adv.sprites_without_cursor(renderer)"),
+        "OpenAdvOverlay 的 Dialog 底图必须用 sprites_without_cursor（后面 push_cursor 会再画一套）"
+    );
+    assert!(
+        !dialog_bg.contains("adv.sprites(renderer)"),
+        "OpenAdvOverlay 不许用 adv.sprites(renderer)"
+    );
+    // 4) ADV 阶段输入也更新窗口级 CursorLayer，叠层打开的第一帧才不会画在标题时的旧坐标上。
+    let adv_arm = game
+        .find("GamePhase::Adv(session) => {")
+        .expect("Adv 分支必须存在");
+    let adv_input = &game[adv_arm..];
+    let adv_input = &adv_input[..adv_input.find("session.handle(event);").expect("session.handle")];
+    assert!(
+        adv_input.contains("track_cursor_coords(cursor, event);"),
+        "ADV 阶段也要把指针坐标喂窗口级 CursorLayer（叠层首帧位置不跳）"
+    );
+}

@@ -336,3 +336,20 @@ eyecatch_gc: Vec<eyecatch_scene::EyecatchScene>,  // 已播完、等有 Renderer
 * Ctrl 只把 `dtms` ×10（`0x40E082..0x40E08C`），不触发出场；
 * 第 2..10 章 108 后的出口在静态代码里没有第二条路径；本次统一「108 → GoNext 框关闭回 eyecatch →
   下一 tick `SetEffect(2)` → Finished → ADV」是**可玩性取舍**（不是原版结论），见 docs/126 §3。
+
+---
+
+## ⚠ 2026-12-17 19:42 补充（docs/134）
+
+§0 的「\Exit 后脚本还继续吗：仓库现状选择不终止、继续取指，本轮不动」与 §A2/A3 关于 eyecatch 淡出后
+「回 ADV 恢复」的说法，以 docs/134-继续之后双箭头与回旧章末屏-根因与修复.md 为准：
+
+- 原版 AdvScene::Update case 15（ x42363F）对 \Exit(5) 写 {type=6, sub=1, stage=1} →  x405C70 的
+  sub=1（ x405FB5 cmp eax,1 / je 0x405FFA）清空旧节点链表 ⇒ **旧脚本 \Exit(5) 同块尾巴（8 处
+  「■第N章 结束■」章末屏 + 6 处 >XXXX->IDS）永不执行**。本移植已在 dv_driver.rs 对 
+==5 当场兑现
+  w101 章节跳转，旧尾巴不再进 deferred（
+==2/1/4 仍按旧路）。
+- eyecatch 淡出  x40E400 → sub_40B210(1,1,0) 后新 ADV（type 1）按 w101 直接起下一章；eyecatch 章号取
+  \Exit(5) 那一帧的 w098 快照（下一章脚本开头的 w098 = N+1 不能改写它）。
+- eyecatch / 叠层阶段只画一套指针（docs/134 §1/§3）。

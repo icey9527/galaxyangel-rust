@@ -397,3 +397,17 @@ test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
   （`flags&1` 没置）→ 留在原地。取消不会「继续」。
 - §2.1 行 185（`next_requested`）、行 187（`on_button`）、§2.3 行 216/224–225 的细节以 docs/131 为准；本次代码改动见
   `docs/131-确认框点否却继续-根因与修复.md` §3，测试/变异见 §5/§6。
+
+---
+
+## ⚠ 2026-12-17 19:42 补充（docs/134）
+
+- §2.3 表「108 → … → Finished → dvance() → 下一章/同块后文继续」里的**「同块后文继续」不成立**：
+  原版 \Exit(5) 同块尾巴永不执行（case 15 → {6,1,1} →  x405C70 sub=1 清旧节点链表），
+  eyecatch 淡出后  x40E400 → sub_40B210(1,1,0) 的新 ADV 按 w101 直接起下一章。
+  本移植已在 dv_driver.rs 对 
+==5 当场兑现 w101 跳转、不再把旧尾巴暂存 deferred；8 处章末屏
+  （■第N章 结束■）不再在过场后闪回。详见 docs/134-继续之后双箭头与回旧章末屏-根因与修复.md §2。
+- 叠层 Dialog 底图改用 dv.sprites_without_cursor(renderer)（原来 dv.sprites 自带 ADV 自绘指针 +
+  宿主 push_cursor(cursor,…) = 同帧两个箭头）；叠层期间指针坐标同步给被挂起 ADV；ADV 阶段也喂窗口级
+  CursorLayer。详见 docs/134 §1/§3。

@@ -321,3 +321,59 @@ impl ScenePlan {
         }
     }
 }
+
+/// 按钮四态变体贴图（`%sf` / `%sl` / `%sb`）套用常态四边形同一 stretch 后的绘制尺寸。
+///
+/// 原版 `.rat` 的 quad 尺寸 = `贴图宽高 × stretch/100`（`plan_frame` 对**常态**对象做的事）。
+/// 变体是独立贴图，尺寸常与常态不同（实测 `pdbtn01.t32` 112×37、`pdbtn01f.t32` 112×38；
+/// `pobtn01.t32` 68×25、`pobtn01f.t32` 78×35），必须按同一个 stretch 重算：
+///
+/// ```text
+/// percent_x = dest.w / base_w
+/// variant.w  = variant_w * percent_x
+/// ```
+///
+/// 用整数反解比例而不是经百分比中转，与 `plan_frame` 的 `贴图宽 × stretch / 100` 逐位一致。
+/// 边界：`dest` 任一维为 0（被压扁/淡出到不可见）→ 变体也为 0，不能「至少 1 像素」；
+/// `base` 任一维为 0（尺寸未知）→ 退回变体原尺寸。
+pub fn scaled_variant_size(
+    base: (u32, u32),
+    variant: (u32, u32),
+    dest: (u32, u32),
+) -> (u32, u32) {
+    let axis = |base_side: u32, variant_side: u32, dest_side: u32| -> u32 {
+        if dest_side == 0 {
+            return 0;
+        }
+        if base_side == 0 {
+            return variant_side;
+        }
+        let v = u64::from(variant_side) * u64::from(dest_side) / u64::from(base_side);
+        u32::try_from(v).unwrap_or(u32::MAX)
+    };
+    (
+        axis(base.0, variant.0, dest.0),
+        axis(base.1, variant.1, dest.1),
+    )
+}
+
+/// 变体贴图相对常态 quad 左上角的像素偏移。
+///
+/// `.t32` 头 `+0x0C/+0x10` 的 `(origin_x, origin_y)` 是这张贴图在 640×480 画面里
+/// 「放在哪」的锚点（`docs/132` 实测 `pdbtn01` 与 `pdbtn01f` 都是 `(324,228)`，
+/// 但 `pobtn01f` 这种带外扩金框的变体会比常态大一圈）。同一 stretch 下，
+/// 变体左上角相对常态 quad 左上角偏移 `(variant_origin - base_origin) * (dest / base)`。
+/// 没有任一方的 origin 时偏移为 0。
+pub fn variant_origin_offset(
+    base_size: (u32, u32),
+    dest: (u32, u32),
+    base_origin: Option<(i32, i32)>,
+    variant_origin: Option<(i32, i32)>,
+) -> (f32, f32) {
+    let (Some((bx, by)), Some((vx, vy))) = (base_origin, variant_origin) else {
+        return (0.0, 0.0);
+    };
+    let sx = dest.0 as f32 / base_size.0.max(1) as f32;
+    let sy = dest.1 as f32 / base_size.1.max(1) as f32;
+    ((vx - bx) as f32 * sx, (vy - by) as f32 * sy)
+}

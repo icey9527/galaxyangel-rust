@@ -2052,6 +2052,12 @@ struct AdvScene {
     /// 「不在窗口内」（bit 1，`docs/55` §6.2），不在窗口内时系统光标是
     /// 显示着的。我们不知道指针在哪就不该在 `(0,0)` 画一个假的。
     mouse_pos: Option<(f32, f32)>,
+    /// 宿主正在自己画窗口级指针时（`windowed_game` 的 Overlay 叠层阶段）为 `true`：
+    /// [`Self::sprites`] 末尾**不**再 push ADV 自绘指针，避免同一帧出两个箭头。
+    ///
+    /// 只由 [`Self::sprites_without_cursor`] 临时置位并在调用后复位；
+    /// 独立 `windowed_adv` / 普通 ADV 帧仍是 `false`（自绘一套，行为不变）。
+    host_draws_cursor: bool,
     /// 指针贴图的 GPU 句柄缓存（**表里的文件名 → 贴图**）。
     ///
     /// # 为什么按文件名
@@ -2562,6 +2568,7 @@ impl AdvScene {
             cursor_table,
             cursor_state: cursor::CursorState::new(),
             mouse_pos: None,
+            host_draws_cursor: false,
             cursor_tex: std::collections::HashMap::new(),
             font,
             font_big,
@@ -3608,7 +3615,15 @@ impl AdvScene {
     /// 返回 `true` = 过场已接管（调用方必须立刻 `return`，不要递归 `advance()`；
     /// 驱动层暂存的 deferred outcome 要等过场播完再消费）。
     fn start_eyecatch(&mut self) -> bool {
-        let raw = self.driver.var("w098");
+        // ★ docs/134：章号必须是 **`\Exit(5)` 那一帧**的 `w098`（原版 case 15 在
+        // Exit 帧读 `[ebp+0x25A4]` 当 payload）。现在 `n == 5` 当场跳下一章并继续取指，
+        // 下一章脚本开头常常马上写 `w098 = N+1`（0400.scn: `IDS0400 → w098 = 4`）——
+        // 直接读活的 `driver.var("w098")` 会变成下一章的章号（第 3 章结束放成第 4 章的图）。
+        // 快照由 driver 在 `Action::Exit{n:5}` 分支里存；没有快照（旧路径/测试）才回退活值。
+        let raw = self
+            .driver
+            .take_exit_chapter_snapshot()
+            .unwrap_or_else(|| self.driver.var("w098"));
         let chapter = eyecatch_scene::chapter_for_request(raw);
         let entry = match eyecatch_scene::resolve_entry(chapter) {
             Ok(entry) => entry,
@@ -4258,6 +4273,35 @@ impl AdvScene {
                                 outcome.request()
                             );
                         }
+                    }
+                }
+                // 悬停：`CGMan::OnMouseMove` → `CGRatBtnMgr::OnMouseMove`（0x62093E10）
+                // → SetFocus 切 `%sf`（pebtnXXf.t32）+ 0x484A(0,0) 悬停音。未到 fade_in
+                // 冻结之前 `EyecatchScene::pointer_move` 返回 None（管理器尚未解禁）。
+                InputEvent::PointerMove { x, y } => {
+                    let hover_sound = match self.eyecatch.as_mut() {
+                        Some(eye) => {
+                            let change = eye.pointer_move(x, y);
+                            change.should_play_hover()
+                                && change
+                                    .entered()
+                                    .is_some_and(|id| {
+                                        eye.button_notify_flags(id)
+                                            & rt_rat_scene::NOTIFY_HOVER_SOUND
+                                            != 0
+                                    })
+                        }
+                        None => false,
+                    };
+                    if hover_sound {
+                        if let Some(sfx) = self.sfx.as_mut() {
+                            sfx.play_hover();
+                        }
+                    }
+                }
+                InputEvent::PointerLeave => {
+                    if let Some(eye) = self.eyecatch.as_mut() {
+                        eye.pointer_leave();
                     }
                 }
                 _ => {}
@@ -7059,9 +7103,35 @@ impl AdvScene {
         // `PointerMove` 仍照常更新 `mouse_pos`（在 `handle` 最前），影片结束
         // `retire_movie` 后指针按鼠标最新位置恢复 —— 移动鼠标不会绕过这道门。
         if cursor_shown_in_frame(self.movie.is_some()) {
-            self.push_cursor(&mut sprites, renderer);
+            // ★ docs/134：宿主（windowed_game 的 Overlay 叠层）正在画窗口级指针时
+            //   不画第二套；叠层外的 ADV 帧仍由本函数自绘唯一的一套。
+            if !self.host_draws_cursor {
+                self.push_cursor(&mut sprites, renderer);
+            }
         }
         sprites
+    }
+
+    /// 宿主叠层（Dialog / SubScene）挂起 ADV 时画它的冻结底图：
+    /// **不画 ADV 自绘指针** —— 那一帧的指针由宿主 `title::CursorLayer` 画
+    /// （同一帧只出一套，docs/134）。
+    pub(crate) fn sprites_without_cursor(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
+        self.host_draws_cursor = true;
+        let sprites = self.sprites(renderer);
+        self.host_draws_cursor = false;
+        sprites
+    }
+
+    /// 宿主叠层打开期间把真实指针位置喂给被挂起的 ADV：只更新 `mouse_pos`，
+    /// **不**派发点击/推进（所以 `OverlayBackToAdv` 之后自绘指针不跳回旧坐标）。
+    pub(crate) fn observe_host_pointer(&mut self, event: InputEvent) {
+        match event {
+            InputEvent::PointerMove { x, y } | InputEvent::Click { x, y } => {
+                self.mouse_pos = Some((x, y));
+            }
+            InputEvent::PointerLeave => self.mouse_pos = None,
+            _ => {}
+        }
     }
 
     /// 除指针之外的全部精灵，按层序从下到上排好。
@@ -9216,6 +9286,16 @@ impl AdvSession {
 
     pub(crate) fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
         self.0.sprites(renderer)
+    }
+
+    /// 宿主叠层挂起期间画冻结底图：不含 ADV 自绘指针（指针由宿主画一套，docs/134）。
+    pub(crate) fn sprites_without_cursor(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
+        self.0.sprites_without_cursor(renderer)
+    }
+
+    /// 叠层打开期间把宿主收到的真实指针事件同步给被挂起的 ADV（只记 `mouse_pos`）。
+    pub(crate) fn observe_host_pointer(&mut self, event: InputEvent) {
+        self.0.observe_host_pointer(event);
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -18441,15 +18521,16 @@ mod eyecatch_scene_tests {
             eprintln!("跳过：没有资源目录");
             return;
         };
-        // `w101 = 0` ⇒ 章节跳转会如实失败（End），不依赖某份真实下一章脚本；
-        // 同一块里 `\Exit(5)` 之后的 L2 会进 deferred，用来验证「播完继续」。
+        // ★ docs/134：`w101 = 102` → `id.tbl[ID_0102]` → `0120.scn`（真下一章）。
+        // 旧的合成尾巴 `@1(L2)` 写在 `\Exit(5)` 后用来验「播完继续」—— 那断言的是
+        // 错误行为（原版此刻旧 ADV 已被 type 6 过场替换，尾巴永不执行）；现在
+        // 下一屏来自 `w101` 指向的真实脚本（`0120.scn` 开头 `\SceneChg(1,053,…)`）。
         let src = concat!(
             "IDS0001:{\n",
             "@1(\nL1\n@@)\n",
             "w098 = 3\n",
-            "w101 = 0\n",
+            "w101 = 102\n",
             "\\Exit(5)\n",
-            "@1(\nL2\n@@)\n",
             "}/",
         );
         let mut scene = make_scene_with_assets(src, assets);
@@ -18475,16 +18556,27 @@ mod eyecatch_scene_tests {
             entry.contains("03"),
             "第 3 章的模板结果应含章号 03，实际 {entry}"
         );
-        // 驱动层此刻已经越过 `\Exit(5)` 并取到 deferred 的下一屏（同块后文 L2），
-        // 但显示层（AdvScene）还没开这一页 —— 过场顶在中间。
+        // 驱动层此刻已经按 `w101 = 102` 换到下一章脚本（deferred 是下一章的第一条结果：
+        // `0120.scn` 开头 `\SceneChg(1,053,…)` → `Advance::Transition`），
+        // 但显示层（AdvScene）还没开新页 —— 过场顶在中间。
         assert_eq!(
-            scene.driver.state().lines,
-            vec!["L2".to_owned()],
-            "驱动层此时已经取到 deferred 的下一屏 L2（不是还停在 L1）"
+            scene.driver.script_name(),
+            "0120.scn",
+            "`w101 = 102` → id.tbl[ID_0102] → 0120.scn（真下一章）"
+        );
+        assert!(
+            scene.driver.jumps().iter().any(|j| j == "IDS0102"),
+            "章节跳转链里应有 IDS0102，实际 {:?}",
+            scene.driver.jumps()
         );
         assert_eq!(
             scene.pages_shown, pages_before,
-            "过场开始时显示层还没开 L2 这一页（deferred 要等过场播完才消费）"
+            "过场开始时显示层还没开下一章这一页（deferred 要等过场播完才消费）"
+        );
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L1".to_owned()],
+            "过场开始时还没取到下一章台词（首条结果是 SceneChg 过渡）"
         );
 
         // 无窗口环境：同一份 `.rat`、贴图句柄为空（时间轴/相位与生产同一份代码）。
@@ -18625,13 +18717,29 @@ mod eyecatch_scene_tests {
             assert!(frames < 10_000, "点 108 之后过场必须能播完（否则 ADV 永久冻死）");
         }
         assert!(frames > 0);
+        // 过场播完消费 deferred：下一章 `0120.scn` 的第一条结果是 `\SceneChg(1,053,…)`
+        // 的阻塞过渡（`Advance::Transition { ms: 1200 }`）——立刻生效。
         assert!(
-            scene.pages_shown > pages_before,
-            "过场播完必须消费 deferred outcome（L2 这一页要开出来），\
+            scene.transition_pending,
+            "过场播完必须消费 deferred outcome（下一章首条 SceneChg 过渡开始），\
              而不是把真实结果丢了或永久停在旧页"
         );
-        assert_eq!(scene.driver.state().lines, vec!["L2".to_owned()]);
-        assert!(!scene.state_ended, "过场结束后脚本应照常等着演 L2，不该被标成结束");
+        // 把过渡（1200 ms）+ 后续帧成本指令走完，下一章第一屏必然开出来。
+        let mut frames_after = 0;
+        while scene.pages_shown == pages_before && frames_after < 4000 {
+            scene.tick(0.016);
+            frames_after += 1;
+        }
+        assert!(
+            scene.pages_shown > pages_before,
+            "过场播完 + 过渡走完，下一章第一屏必须开出来（frames_after={frames_after}）"
+        );
+        assert!(
+            scene.driver.state().lines.iter().any(|l| l.contains("麦雅兹上校")),
+            "下一章第一屏应是 0120.scn 的台词，实际 {:?}",
+            scene.driver.state().lines
+        );
+        assert!(!scene.state_ended, "过场结束后脚本应照常演下一章，不该被标成结束");
     }
 
     /// ★ `\Exit(5)` 事件**交付时**驱动层是否已经切好脚本：用真 `id.tbl` 验证。
@@ -20726,9 +20834,11 @@ mod eyecatch_buttons_tests {
                 "IDS0001:{{\n",
                 "@1(\nL1\n@@)\n",
                 "w098 = {}\n",
-                "w101 = 0\n",
+                // ★ docs/134：`\Exit(5)` 后旧脚本尾巴永不执行；下一屏来自 w101 指向的
+                //   真实下一章（102 → ID_0102 → 0120.scn，开头 SceneChg(1,053)）。
+                //   旧脚本尾巴 `@1(L2)` 是在钉错误行为，已删。
+                "w101 = 102\n",
                 "\\Exit(5)\n",
-                "@1(\nL2\n@@)\n",
                 "}}/"
             ),
             chapter
@@ -20785,6 +20895,29 @@ mod eyecatch_buttons_tests {
             q.dest.x as f32 + q.dest.w as f32 / 2.0,
             q.dest.y as f32 + q.dest.h as f32 / 2.0,
         )
+    }
+
+    /// 过场淡出结束（deferred 已消费 = 下一章 `0120.scn` 的 `\SceneChg(1,053,…)` 过渡
+    /// 开始，1200 ms）之后继续 tick 到下一章第一屏出现。返回等的帧数。
+    ///
+    /// ★ docs/134：旧测试里「过场播完 L2 出现」的 L2 原本写在 `\Exit(5)` 的**同块尾巴**里
+    /// —— 那是错的（原版旧 ADV 已被 type 6 替换，尾巴不执行）。现在下一屏只能来自 `w101`。
+    fn finish_next_chapter_first_page(scene: &mut AdvScene, pages_before: u32) -> u32 {
+        let mut frames = 0;
+        while scene.pages_shown == pages_before && frames < 4000 {
+            scene.tick(0.016);
+            frames += 1;
+        }
+        assert!(
+            scene.pages_shown > pages_before,
+            "过场结束后下一章第一屏必须开出来（w101=102 → 0120.scn），等 {frames} 帧仍没有"
+        );
+        assert!(
+            scene.driver.state().lines.iter().any(|l| l.contains("麦雅兹上校")),
+            "下一章第一屏应是 0120.scn 的台词，实际 {:?}",
+            scene.driver.state().lines
+        );
+        frames
     }
 
     /// ★ 五个按钮逐个点：每个都经 `AdvScene::handle(Click)` → `take_scene_request()`
@@ -20903,8 +21036,12 @@ mod eyecatch_buttons_tests {
             assert!(frames < 10_000, "108 之后必须能淡出结束（否则 ADV 永久冻死）");
         }
         assert!(frames > 5, "真 pescr01 的淡出段有真实长度，实际 {frames} 帧");
-        assert!(scene.pages_shown > pages_before, "淡出结束 → advance() 消费 deferred（L2）");
-        assert_eq!(scene.driver.state().lines, vec!["L2".to_owned()]);
+        // 淡出结束 → advance() 消费 deferred = 下一章 `0120.scn` 的 SceneChg 过渡。
+        assert!(
+            scene.transition_pending,
+            "淡出结束 → advance() 消费 deferred（下一章首条 SceneChg 过渡已开始）"
+        );
+        finish_next_chapter_first_page(&mut scene, pages_before);
         assert!(!scene.state_ended);
     }
 
@@ -20971,7 +21108,8 @@ mod eyecatch_buttons_tests {
                 assert!(!scene.busy(), "静止等按钮 → 不空转");
                 assert!(scene.take_scene_request().is_none(), "取消后静止时不产出请求");
             }
-            // 注意：`driver.state().lines` 在 `\Exit(5)` 时已经是 deferred 的 L2；
+            // 注意：`\Exit(5)` 时驱动层已按 w101=102 换到下一章（0120.scn）并把首条
+            // `\SceneChg(1,053,…)` 过渡暂存 deferred（lines 仍是 L1，没有旧尾巴了）；
             // 「还没继续」的可观察量是 `pages_shown`（上面逐帧断言未变，仍停在 L1 这一页）。
 
             // 再点 107 → GoTitle 对话框并取消（2）：同样留在过场，不淡出/不推进。
@@ -21017,11 +21155,12 @@ mod eyecatch_buttons_tests {
                 assert!(frames < 10_000, "w098={chapter}：确认后淡出必须能结束");
             }
             assert!(frames > 5, "w098={chapter}：真 pescrNN 淡出段有真实长度，实际 {frames} 帧");
+            // 淡出结束 → advance() 消费 deferred = 下一章 `0120.scn` 的 SceneChg 过渡。
             assert!(
-                scene.pages_shown > pages_before,
-                "w098={chapter}：淡出结束 → advance 消费 deferred"
+                scene.transition_pending,
+                "w098={chapter}：淡出结束 → advance 消费 deferred（下一章 SceneChg 过渡）"
             );
-            assert_eq!(scene.driver.state().lines, vec!["L2".to_owned()]);
+            finish_next_chapter_first_page(&mut scene, pages_before);
         }
     }
 
@@ -21132,7 +21271,11 @@ mod eyecatch_buttons_tests {
             frames += 1;
             assert!(frames < 10_000);
         }
-        assert!(scene.pages_shown > pages_before, "淡出结束 → deferred 被消费");
+        assert!(
+            scene.transition_pending,
+            "淡出结束 → deferred 被消费（下一章 0120.scn 的 SceneChg 过渡开始）"
+        );
+        finish_next_chapter_first_page(&mut scene, pages_before);
     }
 
     /// 接入点结构护栏（变异：任一条被改掉都应红）：
@@ -21187,6 +21330,224 @@ mod eyecatch_buttons_tests {
         assert!(k.contains("eye.tick(ms)"), "eyecatch 由 eye.tick 推进");
         assert!(k.contains("self.retire_eyecatch()"), "淡出结束要 retire");
         assert!(k.contains("self.advance()"), "淡出结束要消费 deferred");
+    }
+
+    /// ★ docs/134：宿主叠层（Dialog）期间的真实指针会同步给被挂起的 ADV —— 只记
+    /// `mouse_pos`，不派发点击/推进。`OverlayBackToAdv` 后 ADV 自绘指针必须和真实
+    /// pointer 同坐标（不能跳回进叠层前压 108 的旧位置）；且宿主画指针时 ADV 的
+    /// `sprites()` 不再 push 第二套（同帧恰好一个箭头）。
+    #[test]
+    fn host_pointer_events_keep_the_suspended_adv_pointer_in_sync() {
+        let mut scene = super::tests::make_scene("IDS0001:{\n@1(\nL1\n@@)\n@1(\nL2\n@@)\n}/");
+        assert_eq!(scene.mouse_pos, None, "前提：还没收到指针事件");
+        scene.handle(InputEvent::PointerMove { x: 100.0, y: 110.0 });
+        assert_eq!(scene.mouse_pos, Some((100.0, 110.0)));
+        let pages = scene.pages_shown;
+        // 叠层里：PointerMove 与 Click 都带真实坐标（后者是对话框「确认」那一击）。
+        scene.observe_host_pointer(InputEvent::PointerMove { x: 432.0, y: 298.0 });
+        assert_eq!(scene.mouse_pos, Some((432.0, 298.0)));
+        scene.observe_host_pointer(InputEvent::Click { x: 410.0, y: 246.0 });
+        assert_eq!(
+            scene.mouse_pos,
+            Some((410.0, 246.0)),
+            "Click 也带真实坐标：叠层关掉后自绘指针不能跳回旧位置"
+        );
+        scene.observe_host_pointer(InputEvent::Confirm);
+        assert_eq!(scene.mouse_pos, Some((410.0, 246.0)), "非指针事件不改位置");
+        scene.observe_host_pointer(InputEvent::PointerLeave);
+        assert_eq!(scene.mouse_pos, None);
+        assert_eq!(scene.pages_shown, pages, "observe_host_pointer 不推进脚本/不翻页");
+
+        // 源码护栏：唯一 `push_cursor` 被 host 门控包住；sprites_without_cursor 置位→调用→复位。
+        let src = include_str!("mod.rs");
+        let start = src
+            .find("fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {")
+            .expect("AdvScene::sprites 必须存在");
+        let body = &src[start..];
+        let body = &body[..body.find("\n    }\n").expect("sprites 函数体结束")];
+        let gate = body
+            .find("if !self.host_draws_cursor {")
+            .expect("sprites 末尾 push_cursor 必须被宿主门控（否则叠层同帧两个箭头）");
+        let cur = body
+            .find("self.push_cursor(&mut sprites, renderer);")
+            .expect("唯一 push_cursor 调用点");
+        assert!(gate < cur && cur - gate < 160, "门控必须紧包唯一 push_cursor");
+        assert_eq!(
+            body.matches("self.push_cursor(&mut sprites, renderer);").count(),
+            1,
+            "sprites 里仍只有一个 push_cursor 调用点"
+        );
+        let hs = src
+            .find("pub(crate) fn sprites_without_cursor(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {")
+            .expect("sprites_without_cursor 必须存在");
+        let helper = &src[hs..];
+        let helper = &helper[..helper.find("\n    }\n").expect("函数体结束")];
+        let on = helper.find("self.host_draws_cursor = true;").expect("置位");
+        let call = helper.find("let sprites = self.sprites(renderer);").expect("调 sprites");
+        let off = helper.find("self.host_draws_cursor = false;").expect("复位");
+        assert!(on < call && call < off, "sprites_without_cursor 必须 置位→调用→复位");
+    }
+
+    /// ★ docs/134 用户 19:42 报告「点继续后怎么转两次 / 又回到上一段结尾」：
+    /// 真脚本 `gadat001#150`（IDS0347）的 `\Exit(5)` 同块尾巴是
+    /// `\SceneChg(3,5,…)\Speaker(0)\Face(0,0,0,0)@1(■银河天使　第3章　结束■)…`。
+    /// 原版 case 15 → `{6,1,1}` → `sub=1` 清旧节点：尾巴永不执行；eyecatch 淡出后
+    /// `sub_40B210(1,1,0)` 新 ADV 按 w101 直接起下一章。这里钉住：
+    ///   * Exit(5) 交付时驱动已按 w101=400 跳到 0400.scn，不再取旧尾巴（lines 无「结束」）；
+    ///   * 过场播完 + 消费 deferred 后也从未出现旧章末屏「第3章 结束」。
+    #[test]
+    fn exit_5_with_chapter_end_tail_never_shows_the_old_ending_screen() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            return; // 没有资源目录：跳过（real_* 同约定）
+        };
+        let src = concat!(
+            "IDS0001:{\n",
+            "@1(\nL1\n@@)\n",
+            "w098 = 3\n",
+            "w101 = 400\n",
+            "\\Exit(5)\n",
+            "\\SceneChg(3,5,0,0,0,0,0)\n",
+            "\\Speaker(0)\n",
+            "\\Face(0,0,0,0)\n",
+            "@1(\n■银河天使　第3章　结束■\n@@)\n",
+            "\\SceneChg(3,4,0,0,0,0,0)\n",
+            "w098 = 4\n",
+            ">0000->IDS0001\n",
+            "}/",
+        );
+        let mut scene = make_scene_with_assets(src, assets);
+        let pages_before = scene.pages_shown;
+        assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()], "前提：首屏 L1");
+        scene.advance();
+        assert!(scene.eyecatch.is_some(), "\\Exit(5) 必须起过场");
+        assert_eq!(
+            scene.eyecatch.as_ref().unwrap().chapter(),
+            3,
+            "章号来自 w098=3（pescr03）"
+        );
+        // ① 旧尾巴一条都不许执行：驱动已按 w101=400 → IDS0400 跳到下一章
+        //    （0400.scn 的 IDS0400 以 `>0410->IDS0401` 结尾，所以此刻可能已在 0410.scn）。
+        assert!(
+            scene.driver.jumps().iter().any(|j| j == "IDS0400"),
+            "跳转链必须有 IDS0400（w101=400 → ID_0400 → 0400.scn），实际 {:?}",
+            scene.driver.jumps()
+        );
+        assert!(
+            !scene.driver.jumps().iter().any(|j| j == "IDS0001"),
+            "旧尾巴末尾的 `>0000->IDS0001` 绝不能执行，实际 {:?}",
+            scene.driver.jumps()
+        );
+        assert!(
+            !scene.driver.state().lines.iter().any(|l| l.contains("结束")),
+            "旧章末屏「第3章 结束」绝不能进驱动状态，实际 {:?}",
+            scene.driver.state().lines
+        );
+        assert_eq!(scene.pages_shown, pages_before, "过场期间不开新页");
+        // ② 过场走完（静止 → 108 → 确认 → 淡出）→ 消费 deferred → 下一章。
+        let table = {
+            let eye = scene.eyecatch.as_ref().unwrap();
+            eye.real_table(scene.assets.as_ref().unwrap())
+        };
+        scene
+            .eyecatch
+            .as_mut()
+            .unwrap()
+            .attach_gpu_free_scene_with_table(table.clone());
+        let mut frames = 0;
+        while !scene.eyecatch.as_ref().unwrap().is_at_rest() {
+            scene.tick(0.016);
+            frames += 1;
+            assert!(frames < 5000, "入场必须能到静止帧");
+        }
+        let (x, y) = center_of(&scene, &table, 108);
+        scene.handle(InputEvent::Click { x, y });
+        let req = scene.take_scene_request().expect("108 → GoNext 请求");
+        assert_eq!(req.dialog, Some(crate::modes::router::DialogVariant::GoNext));
+        scene.on_overlay_dialog_result(1);
+        scene.tick(0.016);
+        assert_eq!(
+            scene.eyecatch.as_ref().unwrap().phase(),
+            eyecatch_scene::Phase::PlayingOut,
+            "确认（result 1）→ SetEffect(2)"
+        );
+        while scene.eyecatch.is_some() {
+            scene.tick(0.016);
+            frames += 1;
+            assert!(frames < 20000, "淡出必须能结束");
+        }
+        // 淡出结束后逐帧推进下一章：全程不得出现「第N章 结束」旧章末屏。
+        let mut saw_next_page = false;
+        for _ in 0..8000 {
+            let lines = scene.driver.state().lines.clone();
+            assert!(
+                !lines.iter().any(|l| l.contains("结束")),
+                "过场之后出现旧章末屏（应该直接进下一章）：{lines:?}"
+            );
+            if scene.pages_shown > pages_before {
+                saw_next_page = true;
+                break;
+            }
+            scene.tick(0.016);
+        }
+        assert!(
+            saw_next_page,
+            "过场之后必须直接演下一章（pages_shown 应增长），不能停着"
+        );
+        assert!(
+            !scene.driver.jumps().iter().any(|j| j == "IDS0001"),
+            "过场之后也不许执行旧尾巴的 `>0000->IDS0001`，实际 {:?}",
+            scene.driver.jumps()
+        );
+        assert!(!scene.state_ended);
+    }
+
+    /// ★ docs/134：真实脚本复核 —— `0390.scn`（id.tbl ID_0347 → `gadat001.pak#150`）的
+    /// `IDS0347` 就是「`\Exit(5)` 后同块跟整段章末屏」的真身（第 3 章结束）。驱动在
+    /// `Exit{5}` 交付时已按 w101=400 → ID_0400 → `0400.scn`（接着 `>0410->IDS0401`），
+    /// 旧章末屏（`\SceneChg(3,5,…)` + 「■银河天使　第3章　结束■」+ `>0000->IDS0001`）
+    /// 一条都没执行。
+    #[test]
+    fn real_script_0390_exit_5_goes_straight_to_chapter_4_without_the_ending_screen() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            return;
+        };
+        let Ok(raw) = assets.read_path("0390.scn") else {
+            return;
+        };
+        let script = scn_parser::parse_bytes(&raw).expect("0390.scn 应能解析");
+        let mut driver = adv_driver::AdvDriver::new(script);
+        if driver.start("IDS0347").is_err() {
+            eprintln!("跳过：0390.scn 里没有 IDS0347");
+            return;
+        }
+        let mut saw_exit = false;
+        for _ in 0..64 {
+            match driver.advance() {
+                Ok(adv_driver::Advance::Exit { n: 5 }) => {
+                    saw_exit = true;
+                    break;
+                }
+                Ok(adv_driver::Advance::End) => break,
+                Ok(_) => {}
+                Err(e) => panic!("advance 出错：{e}"),
+            }
+        }
+        assert!(saw_exit, "0390.scn IDS0347 必须走到 \\Exit(5)");
+        assert!(
+            driver.jumps().iter().any(|j| j == "IDS0400"),
+            "w101=400 → ID_0400 → 0400.scn 章节跳转必须当场发生，实际 {:?}",
+            driver.jumps()
+        );
+        assert!(
+            !driver.jumps().iter().any(|j| j == "IDS0001"),
+            "旧章末屏之后的 `>0000->IDS0001` 不得执行，实际 {:?}",
+            driver.jumps()
+        );
+        assert!(
+            !driver.state().lines.iter().any(|l| l.contains("结束")),
+            "旧章末屏「第3章 结束」不得进驱动状态，实际 {:?}",
+            driver.state().lines
+        );
     }
 }
 
