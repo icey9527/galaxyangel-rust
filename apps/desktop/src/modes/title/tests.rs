@@ -2912,9 +2912,11 @@ fn overlay_go_title_confirm_and_cancel_emit_expected_overlay_exit() {
 fn overlay_go_next_confirm_and_cancel_both_return_to_suspended_adv() {
     // ★ docs/126：`\Exit(5)` eyecatch 的按钮 108 → `{4,3,1,5}` dialog go_next。
     //   overlay 模式下**确认与取消都回 suspended ADV**（BackToParent），不是回标题：
-    //   确认 → 回 ADV → eyecatch 的 next_requested（原版 flags|=1）在下一 tick 转
-    //   SetEffect(2) → Finished → 消费 deferred 继续 ADV；取消 → 直接回 eyecatch 静止帧
-    //   （原版 flags 已在按下 108 时置位，所以 eyecatch 之后照样会淡出，见 docs/126 §2）。
+    //   确认 → result 1 → 回 ADV → eyecatch 的 next_requested（原版 flags|=1）在下一 tick
+    //   转 SetEffect(2) → Finished → 消费 deferred 继续 ADV；
+    //   取消 → result 2 → 回 ADV → 同一 tick 清 flags&1 但 `0x40E00A cmp [eax+0xC],1`
+    //   不成立 → **不淡出**，留在 eyecatch 静止帧等按钮（docs/131 更正 docs/126 §2/§3：
+    //   旧说法「flags 已置位所以之后照样淡出」是把 req+0x0C 误当章节号）。
     use super::dialog::{DialogAction, DialogKind};
     use super::state::{OverlayExit, SceneState};
 
@@ -5326,4 +5328,151 @@ fn real_title_enter_title_without_logo_movie_shows_five_buttons_after_entrance()
     let sprites = state.sprites();
     assert_five_opaque_title_buttons(&sprites, &expected);
     assert_eq!(sprites.len(), 6, "静止帧恰好 6 枚：ptbase + 5 枚按钮");
+}
+
+// ---------------------------------------------------------------------------
+// docs/131：叠层确认框「点否却继续」——对话框结论必须交回父场景（eyecatch）
+//
+// 原版 `sub_40DDD0` 把对话框结果写进 dialog 请求 `+0x0C`（110/112 → 1，111 → 2），
+// 弹栈时 `sub_404B20` 在 `0x404BEA mov dword ptr [eax+0x14], ebx` 把它写回**父场景**
+// 请求帧 `+0x0C`。eyecatch 的 `Update` `0x40E00A cmp [eax+0xC],1` 读的就是这个结果：
+// 确认（1）才 `SetEffect(2)`；取消（2）→ `jne 0x40E025` 跳过，留在静止帧。
+// 所以 `SceneState` 在叠层模式必须把结论暴露给宿主，`OverlayBackToAdv` 必须交给 ADV。
+// ---------------------------------------------------------------------------
+
+/// 点「否」按钮 111（不是 Esc）→ `Cancelled` → 叠层结果 `Some(2)`；Esc 取消同结果；
+/// 点「是」110 / 备用确认 112 → `Some(1)`；每次只取一次，且退出去向仍是 `BackToParent`。
+///
+/// 变异验证：把 `apply_dialog_resolution` 里写 `overlay_dialog_result` 的两行删掉
+/// （还原 docs/126 时代的「只回 BackToParent、不交结论」）→ 本测红，接着
+/// `cancelling_the_go_next_dialog_keeps_the_eyecatch_at_rest_and_does_not_advance` 也红。
+#[test]
+fn overlay_go_next_dialog_reports_result_2_on_cancel_and_1_on_confirm() {
+    use super::dialog::{DialogAction, DialogKind};
+    use super::state::{OverlayExit, SceneState};
+
+    let overlay_go_next = |state: &mut SceneState| {
+        state.set_overlay_mode(true);
+        state.set_pending_dialog(DialogKind::GoNext, DialogAction::GoNext, "");
+        state.enter_submode();
+    };
+
+    // 111（否，鼠标点选 → confirm()）→ result 2。
+    let mut cancel_state = SceneState::new(
+        synthetic_loaded_scene("pdscr04.rat", &[110, 111, 112]),
+        None,
+        false,
+    )
+    .with_silent_audio();
+    overlay_go_next(&mut cancel_state);
+    cancel_state.select_button_for_test(111);
+    cancel_state.confirm();
+    assert_eq!(
+        cancel_state.take_overlay_dialog_result(),
+        Some(2),
+        "111（否）→ sub_40DDD0 的 result = 2：取消结论必须交回父场景，不能被当成确认"
+    );
+    assert_eq!(cancel_state.take_overlay_dialog_result(), None, "结果只取一次");
+    assert_eq!(
+        cancel_state.take_overlay_exit(),
+        Some(OverlayExit::BackToParent),
+        "取消仍回 suspended ADV（由过场按 result=2 决定留在原地）"
+    );
+
+    // Esc 取消走同一条 apply_dialog_resolution → 同样 result 2。
+    let mut esc_state = SceneState::new(
+        synthetic_loaded_scene("pdscr04.rat", &[110, 111, 112]),
+        None,
+        false,
+    )
+    .with_silent_audio();
+    overlay_go_next(&mut esc_state);
+    esc_state.request_cancel();
+    assert_eq!(esc_state.take_overlay_dialog_result(), Some(2), "Esc 取消 → result 2");
+    assert_eq!(esc_state.take_overlay_exit(), Some(OverlayExit::BackToParent));
+
+    // 110（是）/ 112（备用确认）→ result 1。
+    for button in [110, 112] {
+        let mut confirm_state = SceneState::new(
+            synthetic_loaded_scene("pdscr04.rat", &[110, 111, 112]),
+            None,
+            false,
+        )
+        .with_silent_audio();
+        overlay_go_next(&mut confirm_state);
+        confirm_state.select_button_for_test(button);
+        confirm_state.confirm();
+        assert_eq!(
+            confirm_state.take_overlay_dialog_result(),
+            Some(1),
+            "按钮 {button} 是「是」→ result 1（eyecatch 据此才 SetEffect(2)）"
+        );
+        assert_eq!(confirm_state.take_overlay_dialog_result(), None, "只取一次");
+        assert_eq!(
+            confirm_state.take_overlay_exit(),
+            Some(OverlayExit::BackToParent),
+            "按钮 {button} 确认 → 回 suspended ADV"
+        );
+    }
+
+    // 非叠层（标题模态）不写这个字段：它只服务于「把结论交回 suspended ADV」。
+    let mut modal_state = SceneState::new(
+        synthetic_loaded_scene("pdscr04.rat", &[110, 111, 112]),
+        None,
+        false,
+    )
+    .with_silent_audio();
+    modal_state.set_pending_dialog(DialogKind::GoNext, DialogAction::GoNext, "");
+    modal_state.enter_submode();
+    modal_state.select_button_for_test(111);
+    modal_state.confirm();
+    assert_eq!(
+        modal_state.take_overlay_dialog_result(),
+        None,
+        "非叠层不写 overlay_dialog_result（标题自己的模态弹窗不走 suspended ADV）"
+    );
+}
+
+/// 结构护栏（docs/131）：`PhaseTransition::OverlayBackToAdv` 必须
+/// ① 从叠层 `state` 取走 dialog 结果；② 在把 adv 放回槽里之前调
+/// `AdvSession::on_overlay_dialog_result`，把结果写回过场（`0x404BEA` 的等价物）。
+///
+/// 变异验证：删掉 `let dialog_result = state.take_overlay_dialog_result();` 或
+/// `adv.on_overlay_dialog_result(result);` → 本条红；只取不传 / 只传不取都红。
+#[test]
+fn overlay_back_to_adv_forwards_the_dialog_result_to_the_suspended_adv() {
+    let src = include_str!("mod.rs");
+    let start = src
+        .find("PhaseTransition::OverlayBackToAdv => {")
+        .expect("OverlayBackToAdv 分支必须存在");
+    let body = &src[start..];
+    let end = body
+        .find("PhaseTransition::OverlayLoadSave")
+        .expect("OverlayLoadSave 分支应在 OverlayBackToAdv 之后");
+    let body = &body[..end];
+    let taken = body
+        .find("let dialog_result = state.take_overlay_dialog_result();")
+        .expect("OverlayBackToAdv 必须用 take_overlay_dialog_result 取走叠层 dialog 结论");
+    let handed = body
+        .find("adv.on_overlay_dialog_result(result);")
+        .expect("OverlayBackToAdv 必须把 dialog 结论交给 suspended ADV（0x404BEA 的等价物）");
+    let back_in_slot = body
+        .find("*slot = GamePhase::Adv(adv);")
+        .expect("OverlayBackToAdv 把 adv 放回 GamePhase::Adv");
+    assert!(taken < handed, "先取结果、再交给 adv");
+    assert!(
+        handed < back_in_slot,
+        "结果必须在 adv 回到槽里之前写入：同一帧的 sprites/busy 就要按新结果算"
+    );
+    // ADV 侧入口与过场侧入口都在（链不许断在任何一环）。
+    let adv_src = include_str!("../adv/mod.rs");
+    assert!(
+        adv_src.contains("pub(crate) fn on_overlay_dialog_result(&mut self, result: u32) {\n        self.0.on_overlay_dialog_result(result);"),
+        "AdvSession::on_overlay_dialog_result 必须转给内部的 AdvScene"
+    );
+    let eye_src = include_str!("../adv/eyecatch_scene.rs");
+    assert!(
+        eye_src.contains("self.dialog_result != Some(Self::DIALOG_RESULT_CANCELLED)"),
+        "EyecatchScene::tick 必须按 dialog 结果门控 SetEffect(2)（取消 = 2 不淡出）"
+    );
 }

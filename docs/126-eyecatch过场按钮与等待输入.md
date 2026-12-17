@@ -372,3 +372,28 @@ test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 8. **`title` overlay 的实机开合**只做了 `SceneState` 级行为测试 + 源码护栏，没跑 `windowed_title`
    主循环（无窗口）。
 9. 旧 docs/107 的变异表/测试名里「自动播完」相关的历史叙述未改（顶部有更正注记）。
+
+---
+
+## 追加更正（2026-12-17 白天 · docs/131，任务 `p14-dialog-no-continues`）
+
+> 只在文末追加，不改上文任何一行（上文行号保持原样，供既有引用核对）。
+
+- **§1.2 行 60–63 / §1.3 行 84 / §3 行 233–251 把 `req+0x0C` 当成「章节号」是误读**。`req+0x0C` 是父场景请求帧的
+  通用载荷：eyecatch 创建时确实是章节号（Init 读它拼 `pescrNN.rat`，随后存进 `this+0x1C`，`0x40E3AA`），但
+  dialog 出栈时 `sub_404B20` 在 `0x404BEA mov dword ptr [eax+0x14], ebx` 把对话框结果（`sub_40DDD0`：110/112→1、
+  111→2，同时 stage=5）写回**父（eyecatch）请求帧 +0x0C**（父节点 `+0x14 = req+0x0C`，`ebx = 结束节点 req+0x0C`）。
+  所以 `0x40E00A cmp dword ptr [eax+0xC], 1` 的含义是「对话框点了**是**」，**不是「第 1 章」**。
+- ⇒ **所有章一致**：108 → dialog go_next → 确认（1）→ 回 eyecatch 后下一 tick `0x40DFFE` 清 `flags&1` 且
+  `req+0x0C == 1` → `SetEffect(2)` → 淡出到 `Show(0)` → `0x40E400` → `{1,1,0}` ADV；
+  **取消（111 → 2）→ `jne 0x40E025` 跳过 `SetEffect(2)`**，`flags&1` 照样在下一 tick 被清但不生效，eyecatch
+  留在静止帧等按钮（可再按 108 / 107 / 其它）。**§3 的「第 2..10 章静态未见出口 / 统一淡出是取舍」不成立，撤销该取舍。**
+- **§0 上下文 / §2.3 行 224–225 的「确认/取消都 BackToParent，过场保留，随后 next_requested 下一 tick 触发
+  `SetEffect(2)`」只在确认时成立**：`BackToParent` 本身没错（两者都回 suspended ADV），但取消时宿主必须把 dialog
+  结果 `2` 交回过场（`overlay_dialog_result` → `AdvSession::on_overlay_dialog_result` → `EyecatchScene::on_parent_result`），
+  过场据此不淡出。修复前不转交结果 → 取消也淡出 → 用户报告「点击否，为什么会直接继续」。
+- **107（go_title）本来就不置 `flags&1`**（`0x40E4C4..0x40E4D6` 只 `flags|=4`）；确认在 `sub_40DE20`
+  `0x40DE75..0x40DEAF` 直接写 `{8,1,1,1}` TITLE 请求（不走 eyecatch 的 `SetEffect(2)`），取消 → 2 写回也不触发
+  （`flags&1` 没置）→ 留在原地。取消不会「继续」。
+- §2.1 行 185（`next_requested`）、行 187（`on_button`）、§2.3 行 216/224–225 的细节以 docs/131 为准；本次代码改动见
+  `docs/131-确认框点否却继续-根因与修复.md` §3，测试/变异见 §5/§6。

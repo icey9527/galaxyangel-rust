@@ -281,6 +281,10 @@ pub(super) struct SceneState {
     overlay_mode: bool,
     /// 游戏内叠层退出时的明确去向（`ToTitle` / `Quit`；`None` 时按 `BackToParent`）。
     overlay_exit_kind: Option<OverlayExit>,
+    /// 叠层对话框的结论（原版 `sub_40DDD0` 写进 dialog 请求 `+0x0C` 的 result：
+    /// `1` = 确认（110/112）、`2` = 取消（111））。`OverlayBackToAdv` 时由宿主取走，
+    /// 交回 suspended ADV（`0x404BEA` 把 result 写回父请求 `+0x0C` 的等价物，docs/131）。
+    overlay_dialog_result: Option<u32>,
     /// 模态确认弹窗（`pdscrNN.rat`）待加载名（叠在当前父场景之上，不替换 `self.scene`）。
     pending_modal: Option<String>,
     /// 叠在当前父场景之上的实时模态确认弹窗（独立 `CGRatObj` 时间轴与按钮）。
@@ -690,6 +694,7 @@ impl SceneState {
             pending_save_mark: None,
             overlay_mode: false,
             overlay_exit_kind: None,
+            overlay_dialog_result: None,
             pending_modal: None,
             modal: None,
             modal_resolution: None,
@@ -2848,6 +2853,13 @@ impl SceneState {
             DialogResolution::Cancelled { return_scene } => {
                 println!("             → 取消，返回 {return_scene}");
                 self.pending_dialog = None;
+                // 原版 `sub_40DDD0`（111）：对话框请求 `+0x0C` = 2（结果），弹栈时
+                // `0x404BEA` 把它写回父请求 `+0x0C`。叠层模式记下结果，宿主
+                // `OverlayBackToAdv` 经 `take_overlay_dialog_result` 交回 suspended ADV
+                // （docs/131：过场收到 2 就不再 SetEffect(2)）。
+                if self.overlay_mode {
+                    self.overlay_dialog_result = Some(2);
+                }
                 if self.overlay_mode && self.history.is_empty() {
                     if self.overlay_exit_kind.is_none() {
                         self.overlay_exit_kind = Some(OverlayExit::BackToParent);
@@ -2859,6 +2871,10 @@ impl SceneState {
             }
             DialogResolution::Confirmed(action) => {
                 self.pending_dialog = None;
+                // 原版 `sub_40DDD0`（110 / 112）：请求 `+0x0C` = 1（确认）。
+                if self.overlay_mode {
+                    self.overlay_dialog_result = Some(1);
+                }
                 self.perform_dialog_action(action);
             }
         }
@@ -3514,6 +3530,15 @@ impl SceneState {
         self.overlay_exit_kind = kind;
     }
 
+    /// 取走叠层对话框的结论（`1` = 确认 / `2` = 取消），一次性。
+    ///
+    /// 宿主 `title::windowed_game` 的 `OverlayBackToAdv` 在把 suspended ADV 放回时取走，
+    /// 并经 `AdvSession::on_overlay_dialog_result` 写回过场（`0x404BEA` 的等价物）。
+    /// 非对话框叠层（Load/Save/Config）没有结论 ⇒ `None`。
+    pub(super) fn take_overlay_dialog_result(&mut self) -> Option<u32> {
+        self.overlay_dialog_result.take()
+    }
+
     /// 注入来自 `ADV` 的实时进度快照，供游戏内 `SAVELOAD` 写盘。
     ///
     /// 顺带把快照里的进度标记（`unknown_18[0..=2]`）抽出来存进
@@ -3875,6 +3900,7 @@ impl SceneState {
         next.pending_save_snapshot = self.pending_save_snapshot.take();
         next.overlay_mode = self.overlay_mode;
         next.overlay_exit_kind = self.overlay_exit_kind;
+        next.overlay_dialog_result = self.overlay_dialog_result.take();
         next.audio_silent = self.audio_silent;
         next.stale_textures = std::mem::take(&mut self.stale_textures);
         next.cached_assets = self.cached_assets.take();

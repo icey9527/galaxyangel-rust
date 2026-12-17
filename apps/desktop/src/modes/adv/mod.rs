@@ -2713,6 +2713,20 @@ impl AdvScene {
         self.eyecatch.as_mut().and_then(|eye| eye.take_request())
     }
 
+    /// 叠层对话框的结论写回父场景（原版 `sub_40DDD0` 写 result → 弹栈 `0x404BEA` 把
+    /// `ebx` 写进新栈顶=父节点的 `req+0x0C`，即 `[eax+0x14]`）。
+    ///
+    /// 宿主 `title::windowed_game` 的 `PhaseTransition::OverlayBackToAdv` 在把
+    /// suspended ADV 放回 `GamePhase::Adv` 时调；`result`：`1` = 确认（110/112）、
+    /// `2` = 取消（111）。目前只有 `\Exit(5)` 的 eyecatch 读父请求载荷
+    /// （`0x40E00A cmp [eax+0xC],1`），所以转交给 [`eyecatch_scene::EyecatchScene`]。
+    /// 没有过场时（暂停菜单发起的 GoTitle 等）是 no-op —— 那些父场景不读这个字段。
+    pub(crate) fn on_overlay_dialog_result(&mut self, result: u32) {
+        if let Some(eye) = self.eyecatch.as_mut() {
+            eye.on_parent_result(result);
+        }
+    }
+
     /// 取走「脚本已要求回标题」的阶段请求（`\Exit(4)`，`ReturnToTitle` 策略）。
     ///
     /// `std::mem::take` ⇒ 一次性；`CleanExit` 策略下恒为 `false`
@@ -9222,6 +9236,12 @@ impl AdvSession {
 
     pub(crate) fn attach_sfx(&mut self, sfx: Option<crate::audio::sys_sfx::SysSfx>) {
         self.0.attach_sfx(sfx);
+    }
+
+    /// 叠层对话框的结论（原版父请求帧 `+0x0C` 的写回，`0x404BEA`）——由宿主在
+    /// `OverlayBackToAdv` 交回；见 [`AdvScene::on_overlay_dialog_result`]。
+    pub(crate) fn on_overlay_dialog_result(&mut self, result: u32) {
+        self.0.on_overlay_dialog_result(result);
     }
 
     pub(crate) fn take_scene_request(&mut self) -> Option<crate::modes::router::SceneRequest> {
@@ -20886,6 +20906,123 @@ mod eyecatch_buttons_tests {
         assert!(scene.pages_shown > pages_before, "淡出结束 → advance() 消费 deferred（L2）");
         assert_eq!(scene.driver.state().lines, vec!["L2".to_owned()]);
         assert!(!scene.state_ended);
+    }
+
+    /// ★ 用户 2026-12-17 05:04 报告「点击否，为什么会直接继续」的回归（docs/131）。
+    ///
+    /// 链：过场静止 → 点 108 → `take_scene_request()` = Dialog GoNext → 宿主开 `pdscr04`
+    /// → 玩家点 111（否）→ `sub_40DDD0` 写 result=2 → 宿主 `OverlayBackToAdv` 经
+    /// `on_overlay_dialog_result(2)` 把结果写回首到尾挂在 ADV 上的过场（原版
+    /// `0x404BEA mov [eax+0x14],ebx` 写回父请求 `req+0x0C`）→ 下一 tick
+    /// `0x40DFFE` 清 `flags&1`，`0x40E00A cmp [eax+0xC],1` 不成立 → **不 SetEffect(2)**、
+    /// 不 advance、留在静止帧等按钮。之后再次点 108 并确认（result 1）才淡出并推进。
+    ///
+    /// 变异验证：还原 `EyecatchScene::tick` 的无条件淡出（或不调
+    /// `on_overlay_dialog_result`）→ 本测「取消后 2000 帧仍在 PlayingIn / 不推进」红。
+    #[test]
+    fn cancelling_the_go_next_dialog_keeps_the_eyecatch_at_rest_and_does_not_advance() {
+        for chapter in [1i64, 3, 9] {
+            let Some((mut scene, table, pages_before)) = scene_at_rest(chapter) else {
+                return; // 没有资源目录：整条跳过（real_* 同约定）
+            };
+            let (x108, y108) = center_of(&scene, &table, 108);
+
+            // 第一次 108 → GoNext 对话框；玩家点「否」（111 → result 2）。
+            scene.handle(InputEvent::Click { x: x108, y: y108 });
+            let req = scene
+                .take_scene_request()
+                .expect("w098={chapter}：108 必须交出 Dialog GoNext 请求");
+            assert_eq!(
+                req,
+                crate::modes::router::SceneRequest::dialog(
+                    crate::modes::router::DialogVariant::GoNext
+                ),
+                "w098={chapter}：108 → dialog(GoNext)（原版 sub_40B210(4,3,5)）"
+            );
+            assert!(
+                scene.eyecatch.as_ref().unwrap().next_requested(),
+                "w098={chapter}：flags&1 挂着等下一 tick（0x40E45C）"
+            );
+            scene.on_overlay_dialog_result(2);
+            assert_eq!(
+                scene.eyecatch.as_ref().unwrap().dialog_result(),
+                Some(2),
+                "w098={chapter}：父请求 +0x0C ← 2（取消）"
+            );
+            // 回到 ADV 之后的大段 tick：绝不许淡出 / Finished / advance。
+            for frame in 0..2000 {
+                scene.tick(0.016);
+                let eye = scene.eyecatch.as_ref().unwrap_or_else(|| {
+                    panic!(
+                        "w098={chapter} 第 {frame} 帧：取消后绝不能让过场 Finished（会 advance 到下一章/后文）"
+                    )
+                });
+                assert_eq!(
+                    eye.phase(),
+                    eyecatch_scene::Phase::PlayingIn,
+                    "w098={chapter} 第 {frame} 帧：result=2 → 0x40E00A 的 jne 跳过 SetEffect(2)"
+                );
+                assert!(eye.is_at_rest(), "仍在 fade_in 静止帧");
+                assert!(!eye.next_requested(), "flags&1 已在第一 tick 被清（0x40E002）");
+                assert_eq!(
+                    scene.pages_shown, pages_before,
+                    "w098={chapter}：取消不推进脚本（不消费 deferred）"
+                );
+                assert!(!scene.busy(), "静止等按钮 → 不空转");
+                assert!(scene.take_scene_request().is_none(), "取消后静止时不产出请求");
+            }
+            // 注意：`driver.state().lines` 在 `\Exit(5)` 时已经是 deferred 的 L2；
+            // 「还没继续」的可观察量是 `pages_shown`（上面逐帧断言未变，仍停在 L1 这一页）。
+
+            // 再点 107 → GoTitle 对话框并取消（2）：同样留在过场，不淡出/不推进。
+            let (x107, y107) = center_of(&scene, &table, 107);
+            scene.handle(InputEvent::Click { x: x107, y: y107 });
+            assert_eq!(
+                scene.take_scene_request().map(|r| (r.kind, r.dialog)),
+                Some((
+                    crate::modes::router::SceneKind::Dialog,
+                    Some(crate::modes::router::DialogVariant::GoTitle)
+                )),
+                "w098={chapter}：107 → dialog(GoTitle)"
+            );
+            scene.on_overlay_dialog_result(2);
+            for _ in 0..300 {
+                scene.tick(0.016);
+            }
+            assert!(
+                scene.eyecatch.is_some()
+                    && scene.eyecatch.as_ref().unwrap().phase() == eyecatch_scene::Phase::PlayingIn,
+                "w098={chapter}：107 取消也留在过场静止帧"
+            );
+            assert_eq!(scene.pages_shown, pages_before);
+
+            // 再点 108 → 这回确认（110 → result 1）→ 下一 tick 才淡出并推进。
+            scene.handle(InputEvent::Click { x: x108, y: y108 });
+            assert_eq!(
+                scene.take_scene_request().map(|r| r.dialog),
+                Some(Some(crate::modes::router::DialogVariant::GoNext)),
+                "w098={chapter}：再次 108 → GoNext"
+            );
+            scene.on_overlay_dialog_result(1);
+            scene.tick(0.016);
+            assert_eq!(
+                scene.eyecatch.as_ref().unwrap().phase(),
+                eyecatch_scene::Phase::PlayingOut,
+                "w098={chapter}：确认（result 1）→ SetEffect(2)"
+            );
+            let mut frames = 0;
+            while scene.eyecatch.is_some() {
+                scene.tick(0.016);
+                frames += 1;
+                assert!(frames < 10_000, "w098={chapter}：确认后淡出必须能结束");
+            }
+            assert!(frames > 5, "w098={chapter}：真 pescrNN 淡出段有真实长度，实际 {frames} 帧");
+            assert!(
+                scene.pages_shown > pages_before,
+                "w098={chapter}：淡出结束 → advance 消费 deferred"
+            );
+            assert_eq!(scene.driver.state().lines, vec!["L2".to_owned()]);
+        }
     }
 
     /// 点空白 / 键盘（Confirm/Cancel/方向）/ 滚轮：无请求、不推进、不结束。

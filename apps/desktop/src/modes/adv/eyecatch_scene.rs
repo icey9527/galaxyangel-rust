@@ -9,8 +9,8 @@
 //! | 项 | 地址 | 内容 |
 //! |---|---|---|
 //! | ctor | `0x40DF40` | vtable `0x4D3C34`，`+0x10/+0x14/+0x18/+0x1C = 0`，`+0x18 = -1` |
-//! | `[1]` Init | `0x40E0B0` | 读请求 `+0x0C`（章节号，0 兜底成 1，`0x40E2DC`）→ 路由 `EYECATCH` → `OpenGObj(buf, 1)`（`SetEffect(1)`，并 `LoadButtons` 从 `.rat` 的 `buttonID` 建 104..108 五个按钮） |
-//! | `[3]` Update | `0x40DFF0` | 开头 `flags &= ~4`（`0x40DFF6`）；`flags & 1` → 清 bit0，且 `req->+0x0C == 1`（第 1 章）才 `SetEffect(2)`（`0x40E007..0x40E01F`）；`flags & 2` → 清 bit1 并 `Show(obj, 1)`（`0x40E025..0x40E062`）；`dt*1000`，Ctrl 按住 ×10（`0x40E07A` 的 `GetAsyncKeyState(17)` / `test eax, 0x8001` / `lea edi,[edi+edi*4]; shl edi,1`）；`UpdateObjects` |
+//! | `[1]` Init | `0x40E0B0` | 读请求 `+0x0C`（**创建时**载荷 = 章节号，0 兜底成 1，`0x40E2DC`；同时存进 `this+0x1C`，`0x40E3AA`）→ 路由 `EYECATCH` → `OpenGObj(buf, 1)`（`SetEffect(1)`，并 `LoadButtons` 从 `.rat` 的 `buttonID` 建 104..108 五个按钮） |
+//! | `[3]` Update | `0x40DFF0` | 开头 `flags &= ~4`（`0x40DFF6`）；`flags & 1` → 清 bit0，且 `req->+0x0C == 1`（= 对话框**确认**的 result，见下）才 `SetEffect(2)`（`0x40E007..0x40E01F`）；`flags & 2` → 清 bit1 并 `Show(obj, 1)`（`0x40E025..0x40E062`）；`dt*1000`，Ctrl 按住 ×10（`0x40E07A` 的 `GetAsyncKeyState(17)` / `test eax, 0x8001` / `lea edi,[edi+edi*4]; shl edi,1`）；`UpdateObjects` |
 //! | `[13]` OnKeyDown | `0x412700` | `ret 8` —— **空桩，键盘不推进** |
 //! | `[16]` OnLButtonDown | `0x4126F0` | `ret 0xc` —— **空桩**；按钮由 CGMan 按钮管理器命中后发 `0x48AB` |
 //! | `[26]` OnMsg | `0x40E420` | `0x48AB`（按钮）：`if (flags & 4) return`（`0x40E43B`）；`this+0x18 = wparam`；switch（`jpt_40E455` @ `0x40E504`）：104→`sub_40B210(12,3,0)`；105→`(13,2,0)`；106→`flags|=2` + `Show(obj,0)` + `(14,2,0)`；107→`(4,3,4)`；108→`flags|=1` + `(4,3,5)`；**默认分支同样 `flags|=4`**（`0x40E4D1`）。`0x4845` 且 `wparam == this+0x14` 且 `!IsShow` → `sub_40E400`：`if (this+0x18 == 108) sub_40B210(1,1,0)` = 回 ADV |
@@ -26,7 +26,11 @@
 //! **没有任何「入场完成 → SetEffect(2)」的路径**：`this+0x10` 的 bit0 在整个类里
 //! 只有 `0x40E45C`（按钮 **108**）一处写入（`or al,1`）。所以 Update 的
 //! `flags & 1` 分支语义是「按过 108 之后，下一 tick 才转淡出」；而且
-//! `req->+0x0C == 1` 的 `jne` 跳过了 `SetEffect(2)` 对其它章不执行。
+//! `req->+0x0C == 1` 的 `jne` 跳过了 `SetEffect(2)`。**`req+0x0C` 是父请求帧载荷**：
+//! 创建时是章节号（仅 Init 用来拼 `pescrNN.rat`），对话框出栈时 `sub_404B20`
+//! 在 `0x404BEA mov dword ptr [eax+0x14], ebx` 把它改写成 dialog 结果
+//! （`sub_40DDD0`：110/112 → `1`，111 → `2`）。所以 `== 1` 的含义是「对话框点了是」，
+//! **与章节号无关**（docs/131 更正 docs/126 §1.2/§1.3/§3）。
 //! 在 `0x4845` 另一处（淡出播完、对象已被 `Show(0)`）才会走 `0x40E400`：
 //! 只有「最后按的是 108」才写 `{1,1,0}`（type 1 = ADV）回 ADV。
 //! **Ctrl 只把 `dtms` 乘 10**（`0x40E082..0x40E08C`），与 `SetEffect(2)` 无关。
@@ -71,11 +75,14 @@
 //! * **108 → 退场**：`next_requested` 在 `tick` 里被消费 → `RatScene::start_fade_out()`
 //!   （= `SetEffect(2)`）→ 播到 `Show(0)`（`RatScene::is_hidden()`）→ `Phase::Finished`
 //!   → `AdvScene::tick` 的 eyecatch 分支 `retire_eyecatch()` + `advance()` 消费
-//!   `deferred`（下一章 / 同块后文）。**第 1 章与机器码一致**（`req+0x0C == 1` →
-//!   `SetEffect(2)`，`0x40E00A..0x40E01F`）；**第 2..10 章**：静态代码里只见这一处
-//!   `SetEffect(2)`、未见其它出口，本移植为可玩性统一走同一退场（取舍，见 docs/126）。
+//!   `deferred`（下一章 / 同块后文）。**所有章一致**：`req+0x0C == 1`（= 对话框确认）→
+//!   `SetEffect(2)`（`0x40E00A..0x40E01F`）；**取消（111 → result `2`）→ `jne 0x40E025`
+//!   跳过淡出**，`flags&1` 在下一 tick 被清掉但不生效，过场留在静止帧等按钮（docs/131）。
 //!   宿主侧：`DialogVariant::GoNext` 确认/取消都回到 suspended ADV（`BackToParent`），
-//!   随后本场景在下一 tick 消费 `next_requested` 开始淡出。
+//!   但只有确认把结果 `1` 交给本场景（取消交 `2`）——
+//!   `AdvSession::on_overlay_dialog_result` → [`EyecatchScene::on_parent_result`]（写回
+//!   `req+0x0C` 的等价物）→ 下一 tick 消费 `next_requested` 时按 `dialog_result` 决定
+//!   是否淡出。
 //! * **时长全部来自 `.rat`**：入场 = `fade_in` tick，淡出 = `(end_tick - fade_in)` tick，
 //!   整段 = `end_tick` tick，乘 `1000 / fps`（`fmt_rat::Rat::millis_per_frame`）。
 //!   没有任何毫秒常量。
@@ -109,7 +116,8 @@ use crate::modes::router::SceneRequest;
 pub(crate) enum Phase {
     /// `SetEffect(1)`：`0 → fade_in`，到线冻结；冻结后停在静止帧**等按钮**（所有章）。
     PlayingIn,
-    /// `SetEffect(2)`：`fade_in → fade_out`（按过 108 之后才转段；原版仅第 1 章自走，见模块文档）。
+    /// `SetEffect(2)`：`fade_in → fade_out`（108 置 `flags&1`、且 go_next 对话框**确认**
+    /// 写回 `req+0x0C == 1` 之后才转段；取消 = 2 不转段，所有章一致，见模块文档 / docs/131）。
     PlayingOut,
     /// 走到 `end_tick()` 被 `Show(0)` 隐藏（原版此时第二个 `0x4845` → `req+8=5` 出栈 / 0x40E400）。
     Finished,
@@ -152,8 +160,17 @@ pub(crate) struct EyecatchScene {
     frames_without_scene: u32,
     /// 原版 `this+0x10` bit0（`flags & 1`）：按钮 **108** 按过（`0x40E45C or al,1`）。
     ///
-    /// 消费点：`tick` 开头（`0x40DFFE..0x40E01F`）→ 清 bit0 → `SetEffect(2)`。
+    /// 消费点：`tick` 开头（`0x40DFFE..0x40E004`）→ 清 bit0；是否 `SetEffect(2)`
+    /// （`0x40E00A..0x40E01F`）还要看 [`Self::dialog_result`]。
     next_requested: bool,
+    /// 原版父请求帧 `req+0x0C` 在子场景（对话框）出栈后的值 = dialog result：
+    /// `1` = 确认（110/112）、`2` = 取消（111）；`None` = 还没有任何对话框结论写回。
+    ///
+    /// 写回点：`sub_404B20` `0x404BEA mov dword ptr [eax+0x14], ebx`（新栈顶=父节点，
+    /// `+0x14` 即 `req+0x0C`）把 `sub_40DDD0` 写在对话框请求 `+0x0C` 的 result 搬进父请求。
+    /// 读点：`0x40E00A cmp dword ptr [eax+0xC], 1`。**不是章节号**（章节另存 `chapter`，
+    /// 等价 `this+0x1C`）。
+    dialog_result: Option<u32>,
     /// 原版 `this+0x10` bit1（`flags & 2`）：106 让 rat `Show(0)`（`0x40E468..0x40E473`），
     /// 下一次 `tick` 的 `0x40E025..0x40E062` 分支把它清掉并重新 `Show(obj,1)`。
     suppressed: bool,
@@ -169,6 +186,9 @@ pub(crate) struct EyecatchScene {
 }
 
 impl EyecatchScene {
+    /// `sub_40DDD0` 写在对话框请求 `+0x0C` 的「取消」结果（按钮 111）。
+    const DIALOG_RESULT_CANCELLED: u32 = 2;
+
     /// 用路由给出的条目名 + 已解析的 `.rat` 造一张过场。
     ///
     /// `.rat` 由调用方解析（它已经有 `Assets`），时长与相位在没有 GPU 的帧里也能算。
@@ -182,6 +202,7 @@ impl EyecatchScene {
             ctrl_held: false,
             frames_without_scene: 0,
             next_requested: false,
+            dialog_result: None,
             suppressed: false,
             acted: false,
             last_button: -1,
@@ -263,6 +284,22 @@ impl EyecatchScene {
         self.ctrl_held = held;
     }
 
+    /// 子场景（对话框）出栈时把结果写回父请求帧 `req+0x0C`
+    /// （`sub_404B20` `0x404B9D..0x404BEA`：`ebx = 弹栈节点 req+0x0C`，新栈顶 `+0x14 = ebx`）。
+    ///
+    /// `result` = `sub_40DDD0` 写进对话框自己请求 `+0x0C` 的值：
+    /// `1` = 确认（110 / 112，`0x40DDFE..0x40DE0B`），`2` = 取消（111，`0x40DDE9..0x40DDF6`）。
+    /// 宿主 `OverlayBackToAdv` 在把 suspended ADV 放回时转交（`title::state::take_overlay_dialog_result`）。
+    pub(crate) fn on_parent_result(&mut self, result: u32) {
+        self.dialog_result = Some(result);
+    }
+
+    /// 父请求帧 `+0x0C` 上最近一次写回的 dialog 结果（测试用）。
+    #[cfg(test)]
+    pub(crate) fn dialog_result(&self) -> Option<u32> {
+        self.dialog_result
+    }
+
     /// `.rat` 的每帧毫秒数（`1000 / fps`）；`fps == 0` 的畸形数据返回 0。
     fn per_frame_ms(&self) -> u32 {
         self.rat.millis_per_frame().unwrap_or(0)
@@ -301,9 +338,15 @@ impl EyecatchScene {
         if self.next_requested {
             self.next_requested = false;
             // `0x40E007..0x40E01F`：`if (*(req+0x0C) == 1) SetEffect(cman, obj, 2,0,0,0)`。
-            // 第 1 章与机器码逐条一致；第 2..10 章原版这里 `jne` 跳过（静态代码里没有
-            // 别的出口）——本移植为可玩性也在此转淡出，见模块文档与 docs/126。
-            if self.phase == Phase::PlayingIn {
+            // `req+0x0C` 是对话框出栈时写回的结果（`0x404BEA` / `sub_40DDD0`）：
+            //   Some(1) → 点了是 → SetEffect(2)
+            //   Some(2) → 点了否 → `jne 0x40E025` 跳过 → 留在静止帧等按钮（docs/131）
+            //   None    → 还没有任何对话框结论写回（108 的请求已交出、对话框还没回来时
+            //             只驱动 EyecatchScene 的测试替身会直接 tick 到这里）：保留旧的
+            //             「108 → 淡出」行为；生产路径上 108 必经开窗并由宿主写回结果，
+            //             见 docs/131 §8「未做 / 局限」。
+            let confirmed = self.dialog_result != Some(Self::DIALOG_RESULT_CANCELLED);
+            if confirmed && self.phase == Phase::PlayingIn {
                 if let Some(scene) = self.scene.as_mut() {
                     scene.start_fade_out();
                     self.phase = Phase::PlayingOut;
@@ -818,6 +861,80 @@ pub(crate) mod tests {
             assert!(!eye.busy(), "结束后不保活");
             assert!(frames > 10, "淡出段有真实长度（合成 rat frame=170），实际 {frames} 帧");
         }
+    }
+
+    /// ③-b 回归（docs/131）：点 108 弹出 go_next 对话框后点「否」（111 → result `2`）：
+    /// 原版 `0x404BEA` 把结果 `2` 写回父请求 `req+0x0C`；下一 tick `0x40DFFE` 无条件清
+    /// `flags&1`，随后 `0x40E00A cmp [eax+0xC],1` **不成立**（`jne 0x40E025` 跳过）
+    /// → **不 SetEffect(2)**，过场留在静止帧；长 tick 不结束；再点 108 并确认（result 1）
+    /// 才转淡出。
+    ///
+    /// 变异验证：把 `tick` 的 `confirmed` 判回无条件 `true`（docs/126 的旧行为）→ 本测红。
+    #[test]
+    fn cancel_result_2_clears_the_108_latch_without_fading_out() {
+        let (mut eye, _) = synthetic_with_buttons();
+        settle(&mut eye);
+        let (x, y) = button_center(108);
+        assert_eq!(eye.click(x, y), Some(EyecatchOutcome::DialogGoNext));
+        assert!(eye.next_requested(), "108 置 flags&1（0x40E45C）");
+        let req = eye.take_request().expect("108 写请求 {4,3,1,5}");
+        assert_eq!(req.dialog, Some(crate::modes::router::DialogVariant::GoNext));
+        // 对话框点了「否」：sub_40DDD0 写 result=2 → 出栈时 0x404BEA 写回父请求 +0x0C。
+        eye.on_parent_result(2);
+        assert_eq!(eye.dialog_result(), Some(2), "父请求 +0x0C ← result 2");
+        eye.tick(16);
+        assert!(!eye.next_requested(), "flags&1 无条件被清（0x40E002）");
+        assert_eq!(
+            eye.phase(),
+            Phase::PlayingIn,
+            "result=2 → jne 0x40E025，不 SetEffect(2)；过场留在静止帧"
+        );
+        assert!(eye.is_at_rest(), "仍在静止帧");
+        for _ in 0..500 {
+            eye.tick(16);
+        }
+        assert_eq!(eye.phase(), Phase::PlayingIn, "取消后长 tick 仍不淡出");
+        assert!(!eye.is_finished(), "取消绝不能让过场 Finished");
+        assert!(!eye.busy(), "静止等按钮 → busy=false");
+        assert!(eye.take_request().is_none(), "取消不产生新请求");
+        // 再点 108，这回确认（110 → result 1）→ 下一 tick 才淡出。
+        assert_eq!(eye.click(x, y), Some(EyecatchOutcome::DialogGoNext));
+        assert!(eye.next_requested());
+        assert!(eye.take_request().is_some());
+        eye.on_parent_result(1);
+        eye.tick(16);
+        assert_eq!(eye.phase(), Phase::PlayingOut, "result=1 → SetEffect(2)");
+    }
+
+    /// ③-c 回归（docs/131）：107（go_title）只置 `flags&4`，**不置** `flags&1`
+    /// （`0x40E4C4..0x40E4D6`）；无论对话框确认（1）/取消（2），eyecatch 的
+    /// `SetEffect(2)` 分支都不会被触发（107 确认时原版 `sub_40DE20` `0x40DE75..0x40DEAF`
+    /// 直接写 TITLE 请求 `{8,1,1,1}`，不经过这里的淡出）。过场留在静止帧。
+    #[test]
+    fn go_title_107_never_sets_the_108_latch_nor_fades_out() {
+        let (mut eye, _) = synthetic_with_buttons();
+        settle(&mut eye);
+        let (x, y) = button_center(107);
+        assert_eq!(eye.click(x, y), Some(EyecatchOutcome::DialogGoTitle));
+        assert!(!eye.next_requested(), "107 不置 flags&1（0x40E4C4）");
+        let req = eye.take_request().expect("107 写请求 {4,3,1,4}");
+        assert_eq!(req.dialog, Some(crate::modes::router::DialogVariant::GoTitle));
+        eye.on_parent_result(2);
+        eye.tick(16);
+        assert_eq!(eye.phase(), Phase::PlayingIn, "107 取消 → 留在静止帧");
+        for _ in 0..200 {
+            eye.tick(16);
+        }
+        assert_eq!(eye.phase(), Phase::PlayingIn, "107 取消后长 tick 不淡出");
+        assert!(!eye.busy());
+        assert_eq!(eye.click(x, y), Some(EyecatchOutcome::DialogGoTitle));
+        eye.on_parent_result(1);
+        eye.tick(16);
+        assert_eq!(
+            eye.phase(),
+            Phase::PlayingIn,
+            "107 确认也不走 108 的 flags&1 → SetEffect(2) 分支"
+        );
     }
 
     /// ④ 其它四个按钮：各自的请求四元组；除了 106/108 的 flags 副作用外，停在静止帧。

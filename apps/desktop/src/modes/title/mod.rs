@@ -995,9 +995,18 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     report_bgm(b.stop());
                 }
                 let sfx = state.take_sfx();
+                // ★ docs/131：对话框的结论（110/112→1、111→2，原版 `sub_40DDD0`）必须随
+                //   弹栈写回父场景请求 `+0x0C`（`sub_404B20` `0x404BEA`）。之前这里不转交，
+                //   suspended ADV 里的 eyecatch 只凭 108 时置的 `next_requested` 就淡出，
+                //   于是「点否也继续」。取消 → 2 → 过场 `0x40E00A cmp [eax+0xC],1` 不成立
+                //   → 留在静止帧。非 Dialog 叠层为 None（不写回）。
+                let dialog_result = state.take_overlay_dialog_result();
                 state.release_gpu(renderer);
                 if let Some(mut adv) = suspended_adv.take() {
                     adv.attach_sfx(sfx);
+                    if let Some(result) = dialog_result {
+                        adv.on_overlay_dialog_result(result);
+                    }
                     if from_config {
                         let path = config::gas1_io::default_settings_path();
                         if let Ok(gas1) = config::gas1_io::load_or_default(&path) {
