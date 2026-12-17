@@ -576,6 +576,44 @@ impl ProgressTrailer {
         out
     }
 
+    /// 存档级全局时钟（原版 `SaveData+0x278` 的 `{day, hour, minute}` 三字节）。
+    ///
+    /// 取证（`docs/138`）：
+    /// * `sub_420700` / `sub_4207B0` 读写 `[game+776]+632` 的三个字节
+    ///   `+632 = day`、`+633 = hour`、`+634 = minute`（`\TimeSet` / `\TimeAdd`）；
+    /// * `[game+776]` 就是全局 `SaveData` 基址（`sub_415CB0` 里
+    ///   `v3 = *(game+776)+0x90` 后直接当 `head28` 用），`+0x278` 相对 `SaveData`
+    ///   基址 = `0x90 + 0x1E8`；`sub_415CB0` 的 `*(v3+488)`（u16）与 `*(v3+490)`（u8）
+    ///   正是序列化尾部的 `word` / `byte`（`sub_41BC30` 的 `a2+488` / `a2+490`）。
+    /// * 因此 `word = day | hour << 8`、`byte = minute`。真实档复核：
+    ///   `save/ga02.sav` word=0x0E02 byte=30 → day 2 / 14:30；`ga10` word=0x1728 → day 40 / 23:00。
+    ///
+    /// 返回 `day*1440 + hour*60 + minute`；三字节全 0（新档 / 从未 `\TimeSet`）→ `None`。
+    pub fn clock_minutes(&self) -> Option<i32> {
+        let day = i32::from((self.word & 0x00FF) as u8);
+        let hour = i32::from((self.word >> 8) as u8);
+        let minute = i32::from(self.byte);
+        if day == 0 && hour == 0 && minute == 0 {
+            None
+        } else {
+            Some(day * 1440 + hour * 60 + minute)
+        }
+    }
+
+    /// [`Self::clock_minutes`] 的逆操作：按原版三字节布局写回 `word` / `byte`。
+    ///
+    /// `day` 是字节量（`rem_euclid(256)`，与原版 `LOBYTE(v13)` 一致）；
+    /// `hour` / `minute` 由当天分钟数拆分。`None` → 三字节全 0（原版新档初值）。
+    pub fn set_clock_minutes(&mut self, total_minutes: Option<i32>) {
+        let total = i64::from(total_minutes.unwrap_or(0));
+        let day = total.div_euclid(1440).rem_euclid(256) as u8;
+        let rem = total.rem_euclid(1440);
+        let hour = (rem / 60) as u8;
+        let minute = (rem % 60) as u8;
+        self.word = u16::from(day) | (u16::from(hour) << 8);
+        self.byte = minute;
+    }
+
     /// 序列化后的字节数（`111 + 48 * records.len()`）。
     pub fn len(&self) -> usize {
         TRAILER_HEADER_LEN + self.records.len() * TRAILER_RECORD_SIZE
@@ -1529,5 +1567,35 @@ mod tests {
         let bytes = custom.to_bytes();
         let parsed = ProgressTrailer::parse(&bytes).expect("自定义记录数应可解析");
         assert_eq!(parsed, custom);
+    }
+
+    /// docs/138：`SaveData+0x278` 的三字节就是全局时钟 `{day, hour, minute}`。
+    /// 真实样本 ga02：word=0x0E02、byte=30 → day 2 / 14:30。
+    #[test]
+    fn trailer_word_byte_is_the_game_clock() {
+        let s = ProgressSave::parse(&ga02_payload()).unwrap();
+        let t = s.trailer().expect("ga02 结构化尾部");
+        assert_eq!(t.word, 0x0E02);
+        assert_eq!(t.byte, 30);
+        assert_eq!(t.clock_minutes(), Some(2 * 1440 + 14 * 60 + 30));
+
+        let mut t2 = ProgressTrailer::default();
+        assert_eq!(t2.clock_minutes(), None, "三字节全 0 = 新档 / 未 TimeSet");
+        t2.set_clock_minutes(Some(3 * 1440 + 9 * 60 + 5));
+        assert_eq!(t2.word, 3 | (9 << 8));
+        assert_eq!(t2.byte, 5);
+        assert_eq!(t2.clock_minutes(), Some(3 * 1440 + 9 * 60 + 5));
+        // 序列化后仍在原版偏移（trailer+4 u16 / trailer+6 u8）
+        let bytes = t2.to_bytes();
+        assert_eq!(&bytes[4..6], &t2.word.to_le_bytes());
+        assert_eq!(bytes[6], 5);
+        // None 写回全 0
+        t2.set_clock_minutes(None);
+        assert_eq!((t2.word, t2.byte), (0, 0));
+        assert_eq!(t2.clock_minutes(), None);
+        // day 是字节量：256 天回绕
+        t2.set_clock_minutes(Some(257 * 1440));
+        assert_eq!(t2.word, 1);
+        assert_eq!(t2.byte, 0);
     }
 }

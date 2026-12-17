@@ -1,24 +1,25 @@
-//! 舰内游走（`map`，director type 5）M1：纯状态机 + 可测的精灵计划 + 可选的 GPU 层。
+//! 舰内游走（`map`，director type 5）M2：块切换 + 显示补全。
 //!
-//! 原版入口/状态机见 docs/136 §B（`sub_40E9C0` ctor / `0x40ED80` 建窗 /
-//! `0x410660` 读 tbi / `0x410CA0` 状态机 / `0x4110C0` 点选 / `0x411AC0` 时钟 /
-//! `0x410AF0` 输入）。本文件是它们的最小可玩等价物：
+//! 原版依据（`reverse/ida_pseudo/GA_chs_window.c`）：
 //!
-//! * [`MapScene::open`]：只读真资产（`map.tbl` + `tbi_%02d.tbl` + `adv_sys.tbl` + 图像头），
-//!   **不需要 GPU**；解析失败返回 `Err(原因)`，由调用方（`AdvScene::start_map`）记日志并
-//!   退回 ADV 旧行为（绝不卡死）。
-//! * [`MapScene::sprites`]：纯数据精灵计划（资源名 + 坐标 + 尺寸 + 层序优先级）——
-//!   测试不需要 Renderer。
-//! * [`MapScene::gpu_sprites`]：把计划里的贴图按需解码上传，并把三行 COM / 说话人
-//!   画进一张 640×480 文字画布（字体由调用方借给，`MapScene` 不持有 `SystemFont`）。
-//! * [`MapScene::handle`] / [`MapScene::handle_tab`]：焦点、悬停、确认、Esc。
+//! | 原版 | 伪 C 行 | 本移植 |
+//! |---|---|---|
+//! | `0x40ED80` 建窗 | 11888-12328 | `open` 读 map.tbl + Face.tbl + Bg.tbl + 图头 |
+//! | `0x410CA0` phase0 载块 | 13162-13261 | `sprites()` 每帧按当前块派生（底图/按钮/PLACE/MINIFACE/小人/文字） |
+//! | `0x402130` 按钮四态 | 797-907 | [`MapButton::visible_sprites`]（focused/disabled/flags 位） |
+//! | `0x402670/0x4026E0` 焦点环 | 1096-1156 | `move_focus`：**全部未 `&4` 按钮**（含 0..3 换块按钮） |
+//! | `0x4115F0` COM/脸/说话人 | 13565-13698 | `displayed_text` / `displayed_face`（focus<4 → 该块块级说明；None → 当前块说明） |
+//! | `0x411480` MINIFACE | 13521-13561 | `FaceTable` → `MapRole::Face` |
+//! | `0x411970` PLACE 图 | 13702-13737 | `PlaceTable` → `MapRole::Place` |
+//! | `0x411E80` CHARA 小人 | 13885-14051 | `MapRole::Character`（`1004+100*v7+row` 坐标） |
+//! | `0x4110C0` 换块 | 13326-13355 | `switch_block`：`block=结果`、重筛行、focus=None、state[3]=block |
+//! | `0x410AF0` 输入 | 13006-13048 | `handle` / `handle_tab` |
 //!
-//! # M1 的明确边界（docs/137）
-//! * 只画当前 `state[3]` 这一块；不切块（`0..3` 的返回不处理，原版 `0x4110C0` 的 `<=3` 分支）；
-//! * 不画角色小人 / 表情 / 脸（`CHARA`、`CHARxx` 只解析）；
-//! * 按钮只有 常态(`1xx`)/悬停(`2xx`) + 静态/空槽回落 `3xx`；`4xx`（`op`）不画；
-//! * 无淡入淡出时序（原版 `0x411250` + `18501` 两段式）；地图在 `\Exit(1)` 后立即可交互；
-//! * `P_xx` 谓词失败关闭；0x1CC 快照/存档恢复不做。
+//! # 仍未做（docs/141 §未做）
+//! * `0x411250` 淡入/淡出（100ms）与 `18501` 两段式相位未做：地图 `\Exit(1)` 后立即可交互；
+//! * `0x1CC` 快照：`CHARxx` 的 `Wxx` 值无法解析（M3）→ 只画纯数字 CHAR（tbi_01）；
+//! * `P_xx`：`sub_40FE80` 格式已读清，但实测 10 张 tbi 表都没有 `P_xx` 键（失败关闭保留）；
+//! * `rt-gfx` 尚无 Tab 事件 → `handle_tab` 仍只是状态机入口。
 
 pub mod table;
 
@@ -28,8 +29,9 @@ use fmt_font::render::Canvas;
 use rt_gfx::{Renderer, SpriteDraw, TextureId};
 
 use crate::assets_source::Assets;
+use crate::speakers::SpeakerNames;
 
-pub use table::{BlockDef, EventRow, GameClock, MapButton, MapTable, TbiTable};
+pub use table::{BlockDef, EventRow, FaceTable, GameClock, MapButton, MapTable, PlaceTable, TbiTable};
 
 /// 一次输入后地图给出的「下一步请求」。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,8 +56,15 @@ pub enum MapOutcome {
 pub enum MapRole {
     Base,
     Window,
+    /// `Bg.tbl [PLACE]` 的地名标题图（`0x411970`，177×15）。
+    Place,
+    /// `Face.tbl [MINIFACE]` 的脸（`0x411480`，102×120）。
+    Face,
+    /// 按钮组的一员（`1xx/2xx/3xx/4xx` 可能同帧各一张；看 `resource` 区分）。
     Button(usize),
     Clock(u8),
+    /// `0x411E80` 的角色小人（row = 事件行，slot = CHAR01..06 的 0..5）。
+    Character { row: usize, slot: usize },
 }
 
 /// 计划里的一个精灵（还没有 TextureId）。
@@ -92,24 +101,31 @@ struct HitRect {
     priority: u32,
 }
 
-/// 地图场景（M1）。
+/// 地图场景（M2）。
 pub struct MapScene {
     table: MapTable,
     tbi: TbiTable,
     block: u32,
     clock: GameClock,
+    /// 场景自己的 28B 副本：`[3]` 随 `switch_block` 同步（选择事件时由
+    /// `MapOutcome::Selected{block}` 交给 driver 去写 28B，原版 `0x4110C0` 只在那时写存档态）。
     state28: [u32; 7],
+    flags: [u8; 256],
     rows: Vec<Option<EventRow>>,
-    /// 焦点按钮下标（0..BTNMAX-1）；只可能是有效事件按钮（4+row）。
+    /// 按钮管理器当前索引 `this[14]`（0..BTNMAX-1）；原版初始 **-1**（无选中）。
+    /// 永远不会指向 `&4` 禁用/空槽按钮。
     focus: Option<usize>,
-    /// 鼠标当前悬停的按钮（命中测试结果，诊断用）。
+    /// 鼠标最近一次**命中可交互按钮**的索引（诊断用；= 原版 `this[14]` 的鼠标来源）。
     hover: Option<usize>,
     outcome: MapOutcome,
-    /// 所有已读过头的资源（键 = 小写资源名）。
+    face_tbl: FaceTable,
+    place_tbl: PlaceTable,
+    speakers: Option<SpeakerNames>,
+    /// 所有已读过头的资源（键 = 小写资源名）——**含全部 4 块的**，换块不需要重读。
     rects: BTreeMap<String, ImageRect>,
     /// 已上传的贴图句柄（键 = 小写资源名）。
     textures: BTreeMap<String, TextureId>,
-    /// 文字画布贴图（一次一张；焦点变化时 `update_texture`）。
+    /// 文字画布贴图（一次一张；焦点/块变化时 `update_texture`）。
     text_tex: Option<TextureId>,
     text_key: Option<TextKey>,
 }
@@ -142,8 +158,22 @@ impl MapScene {
         let speakers = assets
             .read_path("adv_sys.tbl")
             .ok()
-            .and_then(|b| crate::speakers::SpeakerNames::parse(&b).ok());
+            .and_then(|b| SpeakerNames::parse(&b).ok());
         let tbi = TbiTable::parse(tbi_no, &tbi_raw, speakers.as_ref())?;
+        // `0x40ED80` 的 5 张表：map.tbl(+0) / Face.tbl(+28) / Bg.tbl(+56) / Adv.tbl(+84) /
+        // adv_sys.tbl(+112)。地图用到的只有 Face.tbl[MINIFACE] 与 Bg.tbl[PLACE]（都可选）。
+        let face_tbl = assets
+            .read_path("Face.tbl")
+            .or_else(|_| assets.read_path("face.tbl"))
+            .ok()
+            .and_then(|b| FaceTable::parse(&b).ok())
+            .unwrap_or_default();
+        let place_tbl = assets
+            .read_path("Bg.tbl")
+            .or_else(|_| assets.read_path("bg.tbl"))
+            .ok()
+            .and_then(|b| PlaceTable::parse(&b).ok())
+            .unwrap_or_default();
 
         let block = state28[3];
         let block_def = table
@@ -154,9 +184,14 @@ impl MapScene {
             return Err(format!("BLOCK{} 没有 BASE0（底图缺失）", block + 1));
         }
 
-        // 读所有可能用到的图像头（纯数据、无 GPU）。缺一张可选图就跳过，底图缺失则报错。
+        // 读所有可能用到的图像头（纯数据、无 GPU）。缺一张可选图就跳过；当前块的底图缺失则报错。
+        // M2：**把 4 块的资源全读一遍**——换块（0x4110C0 <=3 分支）时原版会重建按钮管理器重载图，
+        // 这里表与图头常驻，换块只是切换派生结果。
         let mut rects = BTreeMap::new();
-        let need = |name: &str, rects: &mut BTreeMap<String, ImageRect>| -> Result<(), String> {
+        let mut need = |name: &str,
+                        rects: &mut BTreeMap<String, ImageRect>,
+                        required: bool|
+         -> Result<(), String> {
             if name.is_empty() {
                 return Ok(());
             }
@@ -164,9 +199,16 @@ impl MapScene {
             if rects.contains_key(&key) {
                 return Ok(());
             }
-            let bytes = assets
-                .read_path(name)
-                .map_err(|e| format!("读不到资源 {name}：{e}"))?;
+            let bytes = match assets.read_path(name) {
+                Ok(b) => b,
+                Err(e) => {
+                    return if required {
+                        Err(format!("读不到资源 {name}：{e}"))
+                    } else {
+                        Ok(())
+                    };
+                }
+            };
             let h = fmt_image::Header::parse(&bytes)
                 .map_err(|e| format!("资源 {name} 头解析失败：{e}"))?;
             rects.insert(
@@ -181,46 +223,71 @@ impl MapScene {
             );
             Ok(())
         };
-        // 底图：MAP:BASE + BLOCK:BASE0/BASE1 —— 缺一张底图 = 打开失败。
-        need(&table.map_base, &mut rects)?;
-        for name in &block_def.bases {
-            need(name, &mut rects)?;
-        }
-        // 窗口与数字：可选（缺了只是不画；时间数字缺失会由 `sprites` 跳过）。
-        let mut optional = vec![
-            table.windows.talk_win.clone(),
-            table.windows.face_win.clone(),
-            table.windows.place_win.clone(),
-            table.windows.time_win.clone(),
-            table.windows.semicolon.clone(),        ];
-        optional.extend(table.windows.digits.iter().cloned());
-        for name in &block_def.buttons {
-            for n in name.sprites.iter().flatten() {
-                optional.push(n.clone());
+        need(&table.map_base, &mut rects, true)?;
+        for (bi, def) in table.blocks.iter().enumerate() {
+            let is_current = def.block_no == block;
+            for name in &def.bases {
+                need(name, &mut rects, is_current)?;
+            }
+            // 可选：窗口、数字、按钮（含 3xx/4xx）、块级说明的 FACE（实测无）。
+            for name in &def.buttons {
+                for n in name.sprites.iter().flatten() {
+                    need(n, &mut rects, false)?;
+                }
             }
         }
-        for name in optional {
-            let _ = need(&name, &mut rects);
+        let w = &table.windows;
+        for name in [
+            w.talk_win.as_str(),
+            w.face_win.as_str(),
+            w.place_win.as_str(),
+            w.time_win.as_str(),
+            w.semicolon.as_str(),
+        ] {
+            need(name, &mut rects, false)?;
+        }
+        for name in &w.digits {
+            need(name, &mut rects, false)?;
+        }
+        // PLACE（4 块的地名标题图）与所有 MINIFACE（tbi 里出现过的 FACE + 块级 FACE）。
+        for b in 0..=3u32 {
+            if let Some(name) = place_tbl.resolve(b) {
+                let name = name.to_owned();
+                need(&name, &mut rects, false)?;
+            }
+        }
+        let mut faces: Vec<u32> = table.blocks.iter().map(|b| b.face).collect();
+        faces.extend(tbi.rows.values().map(|r| r.face));
+        faces.sort_unstable();
+        faces.dedup();
+        for f in faces {
+            if let Some(name) = face_tbl.resolve(f) {
+                let name = name.to_owned();
+                need(&name, &mut rects, false)?;
+            }
+        }
+        // CHARA 小人（32×32）：pmchr1_* 在容器里缺失（表里有映射但没有文件）→ 跳过。
+        for name in table.chara.values() {
+            need(name, &mut rects, false)?;
         }
 
         let rows = tbi.active_rows(block, clock.minute_of_day(), flags);
-        // M1：初始焦点放在第一条有效事件上（原版首帧无 hover 时三行 COM 为空；
-        // 这里自动选中第一条有效行，键盘一按就能确认 —— docs/137 记录该差异）。
-        let focus = rows
-            .iter()
-            .enumerate()
-            .find(|(i, r)| r.is_some() && !block_def.buttons.get(4 + i).is_some_and(MapButton::is_disabled_by_flag))
-            .map(|(i, _)| 4 + i);
         Ok(Self {
             table,
             tbi,
             block,
             clock,
             state28,
+            flags: *flags,
             rows,
-            focus,
+            // 原版 `0x40FB60` / ctor：`this[4968] = -1`（无选中）→ 初始显示**块级说明**
+            //（`0x4115F0(this, block, -1)` 走 `a3 >= BTNMAX` 分支）。
+            focus: None,
             hover: None,
             outcome: MapOutcome::None,
+            face_tbl,
+            place_tbl,
+            speakers,
             rects,
             textures: BTreeMap::new(),
             text_tex: None,
@@ -255,42 +322,100 @@ impl MapScene {
     pub fn rows(&self) -> &[Option<EventRow>] {
         &self.rows
     }
-    /// 焦点按钮下标（0..BTNMAX-1）。
+    /// 按钮管理器当前索引（原版 `this[14]`）；`None` = -1（无选中）。
     pub fn focus(&self) -> Option<usize> {
         self.focus
     }
+    /// 鼠标最近命中的可交互按钮（诊断用）。
     pub fn hover(&self) -> Option<usize> {
         self.hover
     }
     pub fn outcome(&self) -> &MapOutcome {
         &self.outcome
     }
+    /// 当前块会画的 PLACE 地名图（`0x411970`）。
+    pub fn place_resource(&self) -> Option<&str> {
+        self.place_tbl.resolve(self.block)
+    }
+    /// 当前块会画出的 MINIFACE 脸图（`0x411480`，FACE=0 / 缺表 → None）。
+    pub fn face_resource(&self) -> Option<&str> {
+        self.face_tbl.resolve(self.displayed_face())
+    }
     /// 宿主已消费掉本层给的结论（例如 Esc 的 [`MapOutcome::Menu`] 已落到暂停菜单上）：
     /// 回到可继续交互的状态。原版菜单是压栈，关闭后地图的状态机照旧跑（`0x412290`）。
     pub fn clear_outcome(&mut self) {
         self.outcome = MapOutcome::None;
     }
-    /// 当前焦点对应的事件行（没有焦点 / 空槽 → `None`）。
+    /// 当前焦点对应的事件行（焦点不是事件按钮 / 空槽 → `None`）。
     pub fn focus_row(&self) -> Option<&EventRow> {
         let i = self.focus?;
         self.rows.get(i.checked_sub(4)?)?.as_ref()
     }
 
-    /// 按钮 `i` 是否可交互：只有 `4..4+N` 的事件按钮，且该行有有效事件、按钮未被 `&4` 禁用。
+    /// 当前**显示**的三行 COM + 说话人名（`0x4115F0`）：
+    ///
+    /// * `focus` 在 `0..4` → 悬停的是换块按钮 → 显示 **BLOCK{focus+1}** 的块级 COM/SPEAKER；
+    /// * `focus` 为 `None`（原版 -1）或 `>= BTNMAX` → 显示**当前块**的块级 COM/SPEAKER；
+    /// * `4 <= focus < BTNMAX` → 该事件行（`focus-4`）的 COM/SPEAKER。
+    pub fn displayed_text(&self) -> ([String; 3], String) {
+        let block_text = |bn: u32| -> ([String; 3], String) {
+            match self.table.block(bn) {
+                Some(d) => {
+                    let name = if d.speaker == 0 {
+                        String::new()
+                    } else {
+                        self.speakers
+                            .as_ref()
+                            .and_then(|s| s.get(d.speaker))
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("{:03}", d.speaker))
+                    };
+                    (d.com.clone(), name)
+                }
+                None => (Default::default(), String::new()),
+            }
+        };
+        match self.focus {
+            Some(i) if i < 4 => block_text(i as u32),
+            Some(i) => {
+                if let Some(Some(row)) = self.rows.get(i - 4) {
+                    (row.com.clone(), row.speaker_name.clone())
+                } else {
+                    block_text(self.block)
+                }
+            }
+            None => block_text(self.block),
+        }
+    }
+
+    /// 当前显示的脸号（`0x4115F0` → `sub_411480(GetIntFromKey(aFace))`）。
+    /// 块级说明的 FACE：实测 4 块都没有该键 → 0；事件行 FACE 实测 `01` / `22`。
+    pub fn displayed_face(&self) -> u32 {
+        match self.focus {
+            Some(i) if i >= 4 => match self.rows.get(i - 4) {
+                Some(Some(row)) => row.face,
+                _ => self.block_def().map_or(0, |d| d.face),
+            },
+            Some(i) => self.table.block(i as u32).map_or(0, |d| d.face),
+            None => self.block_def().map_or(0, |d| d.face),
+        }
+    }
+
+    /// 按钮 `i` 是否可交互（`0x401E50` 有效索引 + `0x401CD0/0x402670` 的 `flags & 4` 过滤）：
+    ///
+    /// * 按钮存在且 `flags & 4 == 0`（换块按钮 0..3 也是可交互的！当前块那个是 `&4`）；
+    /// * 事件槽 `4..4+N`：该行必须有有效事件（空槽在 `0x410CA0` 里被置 `flags = 4`）；
+    /// * `i >= 4+N` 的静态按钮：只要没有 `&4` 就按原版算可用（实测数据里它们都是 `&4`）。
     pub fn is_enabled(&self, i: usize) -> bool {
-        if i < 4 {
+        let Some(def) = self.block_def() else { return false };
+        let Some(b) = def.buttons.get(i) else { return false };
+        if b.is_disabled_by_flag() {
             return false;
         }
-        let Some(row) = self.rows.get(i - 4) else {
-            return false;
-        };
-        if row.is_none() {
-            return false;
+        if let Some(row) = i.checked_sub(4).filter(|r| *r < self.rows.len()) {
+            return self.rows[row].is_some();
         }
-        let Some(b) = self.block_def().and_then(|d| d.buttons.get(i)) else {
-            return false;
-        };
-        !b.is_disabled_by_flag()
+        true
     }
 
     fn enabled_buttons(&self) -> Vec<usize> {
@@ -298,35 +423,58 @@ impl MapScene {
         (0..btn_max).filter(|&i| self.is_enabled(i)).collect()
     }
 
-    /// 键盘 Tab / Shift+Tab（`0x410AF0`）：在有效事件按钮之间循环。
+    /// 键盘 Tab / Shift+Tab（`0x410AF0`）：**全部可用按钮**（含 0..3 换块按钮）之间循环。
     ///
-    /// ⚠ `rt-gfx::InputEvent` 目前没有 Tab 变体（按键映射只列了 10 个键，见
-    /// `crates/rt-gfx/src/input.rs:575-606`），本层先提供语义入口供状态机测试；
-    /// 真窗口的 Tab 接线要在 `rt-gfx`（本轮写作用域之外）补。
+    /// `0x410AF0` case 9：无 Shift → `sub_4026E0`（下一项）；Shift 按住 → `sub_402670`（上一项）。
+    /// ⚠ `rt-gfx::InputEvent` 仍没有 Tab 变体（window 层也不跟踪 Shift）；本入口供状态机与测试用。
     pub fn handle_tab(&mut self, backwards: bool) -> MapOutcome {
         self.move_focus(!backwards);
         MapOutcome::None
     }
 
+    /// `0x4026E0`（next）/ `0x402670`（prev）：原版从 `this[14]` 出发逐个试，跳过
+    /// `flags & 0x80000004 != 0` 的按钮。
+    ///
+    /// * next：`None`（-1）→ 从 0 开始；`Some(f)` → `(f+1) % n` 开始循环找；
+    /// * prev：`None` → 原版先把 `this[14]` 置 0（→ 先试 0），之后 `0 → n-1` 递减。
     fn move_focus(&mut self, forward: bool) {
-        let enabled = self.enabled_buttons();
-        if enabled.is_empty() {
+        let n = self.block_def().map_or(0, |b| b.buttons.len());
+        if n == 0 {
             self.focus = None;
             return;
         }
-        let pos = self
-            .focus
-            .and_then(|f| enabled.iter().position(|&e| e == f));
-        let next = match (pos, forward) {
-            (Some(p), true) => (p + 1) % enabled.len(),
-            (Some(p), false) => (p + enabled.len() - 1) % enabled.len(),
-            (None, true) => 0,
-            (None, false) => enabled.len() - 1,
-        };
-        self.focus = Some(enabled[next]);
+        if forward {
+            let mut cand = match self.focus {
+                Some(f) if f + 1 < n => f + 1,
+                _ => 0,
+            };
+            for _ in 0..n {
+                if self.is_enabled(cand) {
+                    self.focus = Some(cand);
+                    return;
+                }
+                cand = (cand + 1) % n;
+            }
+        } else {
+            let mut cand = match self.focus {
+                None => 0,
+                Some(0) => n - 1,
+                Some(f) => f - 1,
+            };
+            for _ in 0..n {
+                if self.is_enabled(cand) {
+                    self.focus = Some(cand);
+                    return;
+                }
+                cand = if cand == 0 { n - 1 } else { cand - 1 };
+            }
+        }
     }
 
-    /// 命中测试：返回包含 `(x,y)` 的按钮里层序最高（priority 最大，同值后者）的那个。
+    /// 命中测试：返回包含 `(x,y)` 的**可交互**按钮里层序最高（priority 最大，同值后者）的那个。
+    ///
+    /// 原版 `0x401F00` 跳过 `flags & 4` 的按钮；由 `CGMan::PtCanClick`（可见图元）或
+    /// `0x402070`（`200+i` 的矩形）裁决。这里用 `200+i`（没有则 `100+i`）图头的矩形近似。
     pub fn hit_button(&self, x: f32, y: f32) -> Option<usize> {
         let mut best: Option<(u32, usize)> = None;
         for h in self.button_hit_rects() {
@@ -343,9 +491,11 @@ impl MapScene {
         let mut out = Vec::new();
         let Some(def) = self.block_def() else { return out };
         for (i, b) in def.buttons.iter().enumerate() {
-            let Some(name) = self.button_sprite_name(i, b) else {
+            if !self.is_enabled(i) {
                 continue;
-            };
+            }
+            // `0x401DB0` 读的是 `this[18]`（200+i 悬停图）的矩形。
+            let Some(name) = b.hover_sprite() else { continue };
             let Some(r) = self.rects.get(&name.to_ascii_lowercase()) else {
                 continue;
             };
@@ -361,28 +511,6 @@ impl MapScene {
         out
     }
 
-    fn button_sprite_name(&self, i: usize, b: &MapButton) -> Option<String> {
-        if i >= 4 {
-            let row = i - 4;
-            let is_event_slot = row < self.rows.len();
-            if is_event_slot {
-                if self.is_enabled(i) {
-                    let name = if self.focus == Some(i) {
-                        b.hover_sprite()
-                    } else {
-                        b.idle_sprite()
-                    };
-                    return name.map(str::to_owned);
-                }
-                // 空槽/禁用：画 `3xx`（锁定/禁用图），没有就画常态。
-                return b.sprites[2]
-                    .clone()
-                    .or_else(|| b.idle_sprite().map(str::to_owned));
-            }
-        }
-        b.idle_sprite().map(str::to_owned)
-    }
-
     // ── 输入 ────────────────────────────────────────────────────────────
 
     /// 处理一条语义输入，返回地图的结论（`None` = 继续）。
@@ -391,24 +519,24 @@ impl MapScene {
             return self.outcome.clone();
         }
         // 用全名 `InputEvent::*`（不 `use ... as E`）：`tests/behavior_evidence.rs`
-        // 的扫描器按 `InputEvent::<Name>` 字面量找键鼠消费者，别名会扫不到
-        // （见 docs/137 §台账待登记）。
+        // 的扫描器按 `InputEvent::<Name>` 字面量找键鼠消费者。
         match event {
             rt_gfx::input::InputEvent::PointerMove { x, y } => self.pointer_move(x, y),
             rt_gfx::input::InputEvent::PointerLeave => {
+                // 原版：光标出客户区 → `0x401F00` 原样返回 `this[14]`（焦点不变）。
                 self.hover = None;
                 MapOutcome::None
             }
             rt_gfx::input::InputEvent::Click { x, y } => {
                 if let Some(i) = self.hit_button(x, y) {
                     self.hover = Some(i);
+                    self.focus = Some(i);
                     if i < 4 {
-                        // M1：块切换按钮（原版结果 <= 3 → 换块）不做；点了也不改状态。
+                        // 0x4110C0：结果 <= 3 → 换块（0x410CA0 phase0 重建该块）。
+                        self.switch_block(i as u32);
                         return MapOutcome::None;
                     }
                     if self.is_enabled(i) {
-                        // 原版鼠标悬停即焦点（`0x401CD0` 管悬停/按下/确认）。
-                        self.focus = Some(i);
                         return self.select(i);
                     }
                 }
@@ -416,6 +544,11 @@ impl MapScene {
             }
             rt_gfx::input::InputEvent::Confirm => {
                 if let Some(i) = self.focus {
+                    if i < 4 {
+                        // `0x4029F0` → 状态 5 → `0x401CD0` → 状态 6 → `0x4110C0` 结果=焦点。
+                        self.switch_block(i as u32);
+                        return MapOutcome::None;
+                    }
                     if self.is_enabled(i) {
                         return self.select(i);
                     }
@@ -438,23 +571,42 @@ impl MapScene {
         }
     }
 
-    /// `PointerMove`：命中有效事件按钮 → 焦点（悬停图 + 三行 COM 随之切换）。
-    /// 命中禁用/空槽或空白处 → 焦点保持不变（不把已有说明清空）。
+    /// `PointerMove`：命中可交互按钮 → 焦点（`this[14]`）；空白/禁用/空槽 → 焦点 = -1。
+    /// 焦点一变，三行 COM / 说话人 / 脸 / 按钮图都随之切换（`0x4115F0`）。
     pub fn pointer_move(&mut self, x: f32, y: f32) -> MapOutcome {
         if self.outcome != MapOutcome::None {
             return self.outcome.clone();
         }
         self.hover = self.hit_button(x, y);
-        if let Some(i) = self.hover {
-            if self.is_enabled(i) {
-                self.focus = Some(i);
-            }
-        }
+        self.focus = self.hover;
         MapOutcome::None
     }
 
+    /// `0x4110C0` 的 `v2 <= 3` 分支 + `0x410CA0` phase0 的重载语义：
+    /// `block = 结果`；`phase = 0`（下一帧重建按钮管理器/重筛行/重放小人/PLACE/文字）；
+    /// 焦点回到 -1（新按钮管理器的 `this[14]` 本来就是 -1）。
+    ///
+    /// 28B 状态：原版换块时不写存档态（只在 `>=4` 选事件时写 `v13[3]=block`）——
+    /// 这里只同步**场景副本**的 `state28[3]`，供 `state28()` / 调试观察；
+    /// 真正写给 driver 的是选择事件时的 `MapOutcome::Selected{block}`。
+    pub fn switch_block(&mut self, block: u32) {
+        if block == self.block || self.table.block(block).is_none() {
+            return;
+        }
+        self.block = block;
+        self.state28[3] = block;
+        self.rows = self
+            .tbi
+            .active_rows(block, self.clock.minute_of_day(), &self.flags);
+        self.focus = None;
+        self.hover = None;
+        // 强制文字层重画（换块后即使 COM 文本碰巧相同也要重画）。
+        self.text_key = None;
+    }
+
     fn select(&mut self, i: usize) -> MapOutcome {
-        let Some(row) = i.checked_sub(4).and_then(|r| self.rows.get(r)).and_then(|r| r.as_ref()) else {
+        let Some(row) = i.checked_sub(4).and_then(|r| self.rows.get(r)).and_then(|r| r.as_ref())
+        else {
             return MapOutcome::None;
         };
         self.outcome = MapOutcome::Selected {
@@ -465,15 +617,79 @@ impl MapScene {
         self.outcome.clone()
     }
 
+    // ── 小人解析（0x411E80） ─────────────────────────────────────────────
+
+    /// `0x40FF90` 878-885：`CHARxx` 字符串首字符是数字 → `atoi`；否则取
+    /// **0x1CC 快照** `+328+4*slot` 的 dword 低字节。我方没有 0x1CC（M3）→ 非数字 = 0（空）。
+    fn resolved_chars(row: &EventRow) -> [u8; 6] {
+        let mut out = [0u8; 6];
+        for (slot, c) in row.chars.iter().enumerate() {
+            let Some(s) = c.as_deref().map(str::trim) else { continue };
+            if s.is_empty() {
+                continue;
+            }
+            let first = s.as_bytes()[0];
+            if first.is_ascii_digit() {
+                out[slot] = table::parse_i64(s).unwrap_or(0).clamp(0, 255) as u8;
+            }
+            // 非数字（`W02`..`W06`）：原版回落 0x1CC 快照 dword；未接 → 0。
+        }
+        out
+    }
+
+    /// 某事件行（`row_index`）的小人列表：`[(CHARA 资源名, x, y, slot)]`。
+    /// 对照 `0x411E80` 13885-14051：
+    /// * `v7` = 该行 6 个 CHAR 字节里非 0 的个数；`v7 == 0` → 该行没有小人；
+    /// * 坐标串键 = `1004 + 100*v7 + row`（`BLOCKn` 段）；按绘制的顺序每只取两个数；
+    /// * 槽 `i` 的值 `v`：`4` → 固定键 `"0_0"`；否则 `"{i+1}_{v}"`；查 `[CHARA]` 得图名；
+    ///   查不到 / 图头缺失 → 跳过（原版 `OpenGObj` 失败返回错误码）；
+    /// * `CGMan::Move(obj, x, y, 1)` → 用坐标表的绝对坐标；表里写 `0`（如 BLOCK1 的
+    ///   `1204=0,0,0,0`）就照原版放在 (0,0)。
+    pub fn characters_for_row(&self, row_index: usize) -> Vec<(String, i32, i32, usize)> {
+        let Some(def) = self.block_def() else { return Vec::new() };
+        let Some(Some(row)) = self.rows.get(row_index) else { return Vec::new() };
+        let vals = Self::resolved_chars(row);
+        let v7 = vals.iter().filter(|&&v| v != 0).count();
+        if v7 == 0 {
+            return Vec::new();
+        }
+        let key = 1004 + 100 * v7 as u32 + row_index as u32;
+        let Some(coords) = def.chara_coords.get(&key) else { return Vec::new() };
+        let mut out = Vec::new();
+        let mut k = 0usize;
+        for (slot, &v) in vals.iter().enumerate() {
+            if v == 0 {
+                continue;
+            }
+            let ck = if v == 4 {
+                "0_0".to_string()
+            } else {
+                format!("{}_{}", slot + 1, v)
+            };
+            let Some(res) = self.table.chara.get(&ck) else {
+                k += 1; // 原版 GetStrFromKey 失败 → 该槽不画，但坐标指针已消费?
+                continue;
+            };
+            // 原版：只有 OpenGObj 成功才 Move（消费下一对坐标）。
+            let Some(&x) = coords.get(2 * k) else { k += 1; continue };
+            let Some(&y) = coords.get(2 * k + 1) else { k += 1; continue };
+            if self.rects.contains_key(&res.to_ascii_lowercase()) {
+                out.push((res.clone(), x, y, slot));
+            }
+            k += 1;
+        }
+        out
+    }
+
     // ── 精灵计划（无 GPU） ───────────────────────────────────────────────
 
-    /// 当前帧的精灵计划：底图 → 窗口/数字/按钮按**图像头 priority 升序**（稳定排序）。
+    /// 当前帧的精灵计划：底图 → 窗口/PLACE/脸/数字/小人/按钮按**图像头 priority 升序**（稳定排序）。
     ///
     /// 文字层（三行 COM + 说话人）不在计划里 —— 它是一张整屏文字画布，由
     /// [`Self::gpu_sprites`] 在贴图之后压上。
     pub fn sprites(&self) -> Vec<MapSprite> {
         let mut out: Vec<MapSprite> = Vec::new();
-        let push = |name: &str, role: MapRole, out: &mut Vec<MapSprite>| {
+        let mut push = |name: &str, role: MapRole, out: &mut Vec<MapSprite>| {
             let Some(r) = self.rects.get(&name.to_ascii_lowercase()) else {
                 return;
             };
@@ -487,7 +703,7 @@ impl MapScene {
                 role,
             });
         };
-        // 1) 底图：MAP:BASE + BLOCK:BASE0 + BLOCK:BASE1（原版 0x40ED80 / 0x401440 的 OpenGObj 组）。
+        // 1) 底图：MAP:BASE + BLOCK:BASE0 + BLOCK:BASE1（0x40ED80 / 0x401440 的 OpenGObj 组）。
         push(&self.table.map_base, MapRole::Base, &mut out);
         if let Some(def) = self.block_def() {
             for name in &def.bases {
@@ -505,7 +721,12 @@ impl MapScene {
         ] {
             push(name, MapRole::Window, &mut out);
         }
-        // 3) 时钟数字：Pat0..9（坐标来自 sub_411AC0/0x411BB0，不是图头 pos）。
+        // 3) PLACE 地名标题图（0x411970，按 BLOCKNO 取 Bg.tbl[PLACE]）。
+        if let Some(name) = self.place_tbl.resolve(self.block) {
+            let name = name.to_owned();
+            push(&name, MapRole::Place, &mut out);
+        }
+        // 4) 时钟数字：Pat0..9（坐标来自 sub_411AC0/0x411BB0，不是图头 pos）。
         for g in table::clock_glyphs(self.clock, w) {
             let Some(r) = self.rects.get(&g.resource.to_ascii_lowercase()) else {
                 continue;
@@ -520,11 +741,37 @@ impl MapScene {
                 role: MapRole::Clock(g.field),
             });
         }
-        // 4) 按钮（BTNMAX 个；常态/悬停/空槽回落见 `button_sprite_name`）。
+        // 5) MINIFACE 脸（0x411480；画在 FACE_WIN 上，图头位置 (18,343)）。
+        if let Some(name) = self.face_tbl.resolve(self.displayed_face()) {
+            let name = name.to_owned();
+            push(&name, MapRole::Face, &mut out);
+        }
+        // 6) 角色小人（0x411E80）：所有有效行的所有非空 CHAR 都画。
+        for row in 0..self.rows.len() {
+            for (res, x, y, slot) in self.characters_for_row(row) {
+                let Some(r) = self.rects.get(&res.to_ascii_lowercase()) else { continue };
+                out.push(MapSprite {
+                    resource: res,
+                    x,
+                    y,
+                    w: r.w,
+                    h: r.h,
+                    priority: r.priority,
+                    role: MapRole::Character { row, slot },
+                });
+            }
+        }
+        // 7) 按钮：0x402130 的「同帧多图」——focused 时 1xx + 2xx (+4xx if &2)，
+        //    非 focused 时 1xx (+4xx if &8)，禁用时 3xx (+4xx if &8)。
         if let Some(def) = self.block_def() {
             for (i, b) in def.buttons.iter().enumerate() {
-                if let Some(name) = self.button_sprite_name(i, b) {
-                    push(&name, MapRole::Button(i), &mut out);
+                let is_event_slot = i >= 4 && (i - 4) < self.rows.len();
+                let empty_row = is_event_slot && self.rows[i - 4].is_none();
+                // 0x410CA0 13226-13231：空行会把 flags[4+row] 整个改写成 4。
+                let disabled = b.is_disabled_by_flag() || empty_row;
+                let focused = self.focus == Some(i) && !disabled;
+                for name in b.visible_sprites(focused, disabled) {
+                    push(name, MapRole::Button(i), &mut out);
                 }
             }
         }
@@ -573,11 +820,10 @@ impl MapScene {
             });
         }
         // 文字层：三行 COM @ (144,384/408/432) + 说话人 @ (172,349)（ADV 版式）。
-        if let (Some(font), Some(row)) = (font, self.focus_row()) {
-            let key = TextKey {
-                lines: row.com.clone(),
-                speaker: row.speaker_name.clone(),
-            };
+        // 原版 0x4115F0：无选中（-1）→ 当前块块级说明；悬停换块按钮 → 那块说明。
+        if let Some(font) = font {
+            let (com, speaker) = self.displayed_text();
+            let key = TextKey { lines: com, speaker };
             let mut canvas = Canvas::new(640, 480);
             let mut lines: Vec<fmt_font::layout::Line> = Vec::new();
             for com in &key.lines {
@@ -639,23 +885,24 @@ impl MapScene {
     }
 
     /// 没有真资产时的最小状态机测试构造：`map.tbl` 与 tbi 由合成字节生成。
-    ///
-    /// 只用于不依赖真数据的表驱动测试（例如跨零点过滤已经另测）。
     #[cfg(test)]
     pub fn for_test(table: MapTable, tbi: TbiTable, block: u32) -> Self {
         let clock = GameClock { day: 1, hour: 0, minute: 0 };
         let rows = tbi.active_rows(block, clock.minute_of_day(), &[0u8; 256]);
-        let focus = rows.iter().position(|r| r.is_some()).map(|i| 4 + i);
         Self {
             table,
             tbi,
             block,
             clock,
             state28: [1, 1, 1, block, 0, 0, 0],
+            flags: [0u8; 256],
             rows,
-            focus,
+            focus: None,
             hover: None,
             outcome: MapOutcome::None,
+            face_tbl: FaceTable::default(),
+            place_tbl: PlaceTable::default(),
+            speakers: None,
             rects: BTreeMap::new(),
             textures: BTreeMap::new(),
             text_tex: None,
@@ -690,6 +937,7 @@ fn unpremultiply(mut pixels: Vec<u8>) -> Vec<u8> {
     pixels
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,6 +964,13 @@ mod tests {
         }
     }
 
+    fn buttons_of(plan: &[MapSprite], i: usize) -> Vec<&MapSprite> {
+        plan.iter().filter(|s| s.role == MapRole::Button(i)).collect()
+    }
+    fn button_res(plan: &[MapSprite], i: usize) -> Vec<&str> {
+        buttons_of(plan, i).into_iter().map(|s| s.resource.as_str()).collect()
+    }
+
     #[test]
     fn real_map_open_initial_state_has_expected_plan() {
         let mut flags = [0u8; 256];
@@ -727,10 +982,16 @@ mod tests {
         assert_eq!(m.block(), 0);
         assert_eq!(m.rows().len(), 3);
         assert!(m.rows().iter().all(|r| r.is_some()), "tbi_01 的 3 行 TIME 都是 00:00..23:59");
-        assert_eq!(m.focus(), Some(4), "初始焦点 = 第一条有效事件按钮 (4+0)");
-        let row = m.focus_row().expect("焦点行");
-        assert_eq!(row.id, 1);
-        assert_eq!(row.com[0], "佛特：心情很好！");
+        // ★ M2 更正（原版 0x40FB60 ctor / 0x410CA0 phase0）：`this[4968] = -1`（无选中）→
+        // 初始**没有**焦点；三行 COM 显示当前块（BLOCK1）的**块级说明**（0x4115F0 a3>=BTNMAX）。
+        // M1 曾把初始焦点设成第一条有效事件 4（原版没有这个行为）。
+        assert_eq!(m.focus(), None, "初始焦点 = 原版 -1（无选中）");
+        assert!(m.focus_row().is_none());
+        let (com, speaker) = m.displayed_text();
+        assert_eq!(com, ["【A区】", "除了艾尔西欧鲁司令室所在的舰桥外，", "还有银河展望公园等设施。"]);
+        assert_eq!(speaker, "", "BLOCK1 没有 SPEAKER 键 → 块级说明无说话人");
+        assert_eq!(m.displayed_face(), 0, "BLOCK1 没有 FACE 键 → 无 MINIFACE");
+        assert_eq!(m.face_resource(), None);
 
         let plan = m.sprites();
         // 底图：PMBASE.TBM + pmflr00.t32 + PMPBASE0.T32
@@ -747,6 +1008,12 @@ mod tests {
         for win in ["Pawwin.t32", "Pafwin.t32", "Papwin.t32", "Patwin.t32", "Patsc.t32"] {
             assert!(plan.iter().any(|s| s.role == MapRole::Window && s.resource == win), "缺窗口 {win}");
         }
+        // ★ M2 新增：PLACE 地名标题图（0x411970 → Bg.tbl[PLACE] "000" → Pap000i.t32）
+        let place: Vec<&MapSprite> = plan.iter().filter(|s| s.role == MapRole::Place).collect();
+        assert_eq!(place.len(), 1, "应有一张 PLACE 图：{place:?}");
+        assert_eq!(place[0].resource, "Pap000i.t32");
+        assert_eq!((place[0].x, place[0].y, place[0].w, place[0].h), (39, 20, 177, 15));
+        assert_eq!(place[0].priority, 4369);
         // 时钟数字（sub_411BB0）：day=2 一位 → 只画 1 个 Pat2@15；hour=13 → Pat1@55 + Pat3@66；
         // minute=07 → Pat0@95 + Pat7@106。共 5 个图元（day/hour 不补前导零，minute 恒两位）。
         let clock: Vec<(u8, i32, i32, &str)> = plan
@@ -762,7 +1029,7 @@ mod tests {
         assert_eq!(clock[2], (1, 66, 58, "Pat3.t32"));
         assert_eq!(clock[3], (2, 95, 58, "Pat0.t32"));
         assert_eq!(clock[4], (2, 106, 58, "Pat7.t32"));
-        // 按钮：BTNMAX=8 个都有图；
+        // 按钮：BLOCK1 BTNMAX=8；每个按钮至少有一张图（0x402130 的可见性分支）。
         let mut buttons: Vec<usize> = plan
             .iter()
             .filter_map(|s| match s.role {
@@ -771,24 +1038,104 @@ mod tests {
             })
             .collect();
         buttons.sort_unstable();
+        buttons.dedup();
         assert_eq!(buttons, vec![0, 1, 2, 3, 4, 5, 6, 7], "BLOCK1 BTNMAX=8 全部进计划（层序按 priority）");
-        // 焦点在 4 → 悬停图 PMPB0_04f.t32；非焦点的有效按钮 5、6 用常态图
-        let by_idx = |i: usize| {
-            plan.iter()
-                .find(|s| s.role == MapRole::Button(i))
-                .unwrap_or_else(|| panic!("按钮 {i} 不在计划里"))
-        };
-        assert_eq!(by_idx(4).resource, "PMPB0_04f.t32", "焦点按钮用悬停图");
-        assert_eq!(by_idx(5).resource, "PMPB0_05L.t32", "非焦点有效按钮用 1xx");
-        // 空槽/静态 7：没有 107 → 回落 307（PMPB0_90.T32）；它不是事件槽（N=3 → 4..6），不可聚焦。
-        assert_eq!(by_idx(7).resource, "PMPB0_90.T32", "静态/空槽按钮用 3xx 图");
+        // ★ M2 更正（0x402130）：
+        // * 按钮 0（当前块，flags 0x4 禁用）→ 300+i = pmfbt00l.t32（M1 曾画 1xx 蓝色）；
+        // * 按钮 1..3（换块按钮，flags 0x10920/0x20620/0x30a20，未选中）→ 1xx（4xx 不存在）；
+        // * 按钮 4..6（事件按钮，flags 0x12；**初始无焦点**）→ 仅 1xx 常态图（2xx 只在 focused 时画）；
+        // * 按钮 7（静态槽，flags 0x4）→ 3xx = PMPB0_90.T32。
+        assert_eq!(button_res(&plan, 0), vec!["pmfbt00l.t32"], "当前块指示 = 3xx 锁定图");
+        assert_eq!(button_res(&plan, 1), vec!["pmfbt01.t32"]);
+        assert_eq!(button_res(&plan, 2), vec!["pmfbt02.t32"]);
+        assert_eq!(button_res(&plan, 3), vec!["pmfbt03.t32"]);
+        assert_eq!(button_res(&plan, 4), vec!["PMPB0_04L.t32"]);
+        assert_eq!(button_res(&plan, 5), vec!["PMPB0_05L.t32"]);
+        assert_eq!(button_res(&plan, 6), vec!["PMPB0_06L.T32"]);
+        assert_eq!(button_res(&plan, 7), vec!["PMPB0_90.T32"], "静态/空槽按钮用 3xx 图");
         assert!(!m.is_enabled(7));
-        assert_eq!(m.enabled_buttons(), vec![4, 5, 6], "只有 3 个事件按钮可聚焦");
+        assert!(!m.is_enabled(0), "当前块按钮 flags&4 → 不可交互");
+        // ★ M2 更正（0x402670/0x4026E0）：焦点环 = **全部未 &4 的按钮**，含 0..3 换块按钮。
+        assert_eq!(m.enabled_buttons(), vec![1, 2, 3, 4, 5, 6], "换块按钮 1..3 + 事件按钮 4..6");
+        // ★ M2 新增：CHARA 小人（0x411E80）——tbi_01 三行全有非零 CHAR：
+        // row0 [0,0,0,0,1,1] → v7=2 → 1204="0,0,0,0" → pmchr5_1/pmchr6_1 @(0,0)；
+        // row1 [0,1,1,1,0,0] → v7=3 → 1305="0,0,0,0,0,0" → pmchr2_1/pmchr3_1/pmchr4_1 @(0,0)；
+        // row2 [0,2,2,2,2,2] → v7=5 → 1506 → 5 个真实坐标。
+        let chars: Vec<&MapSprite> = plan.iter().filter(|s| matches!(s.role, MapRole::Character { .. })).collect();
+        assert_eq!(chars.len(), 2 + 3 + 5, "0x411E80 给所有有效行的小人都建对象：{chars:?}");
+        let row2: Vec<(String, i32, i32)> = chars
+            .iter()
+            .filter_map(|s| match s.role {
+                MapRole::Character { row: 2, .. } => Some((s.resource.clone(), s.x, s.y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            row2,
+            vec![
+                // [CHARA] 2_2 → pmchr2_0.t32（值 2 对应 pmchrN_0）；3_2/4_2/5_2/6_2 同理。
+                ("pmchr2_0.t32".to_string(), 347, 159),
+                ("pmchr3_0.t32".to_string(), 391, 165),
+                ("pmchr4_0.t32".to_string(), 403, 208),
+                ("pmchr5_0.t32".to_string(), 360, 225),
+                ("pmchr6_0.t32".to_string(), 320, 197),
+            ],
+            "row2 的 5 只小人坐标来自 BLOCK1:1506"
+        );
+        for c in &chars {
+            assert_eq!((c.w, c.h), (32, 32));
+            assert_eq!(c.priority, 512, "pmchr 图头 priority");
+        }
+        let r0: Vec<&str> = chars
+            .iter()
+            .filter(|s| matches!(s.role, MapRole::Character { row: 0, .. }))
+            .map(|s| s.resource.as_str())
+            .collect();
+        assert_eq!(r0, vec!["pmchr5_1.t32", "pmchr6_1.t32"], "CHAR05/06=1 → CHARA 5_1/6_1");
+        let r1: Vec<&str> = chars
+            .iter()
+            .filter(|s| matches!(s.role, MapRole::Character { row: 1, .. }))
+            .map(|s| s.resource.as_str())
+            .collect();
+        assert_eq!(r1, vec!["pmchr2_1.t32", "pmchr3_1.t32", "pmchr4_1.t32"]);
         // 层序：priority 非降
         let pr: Vec<u32> = plan.iter().map(|s| s.priority).collect();
         assert!(pr.windows(2).all(|w| w[0] <= w[1]), "计划必须按 priority 升序：{pr:?}");
         // 每个精灵都有合法尺寸
         assert!(plan.iter().all(|s| s.w > 0 && s.h > 0));
+        // 用户 23:41 截图里的三样东西**不属于 map 的数据**：
+        // 「半透明宽文字窗」= ADV `SEL_WIN1`（paswin1.t32，406×116 @(117,144)）；「粉发大立绘」= ADV 立绘
+        // （Face.tbl[FACE]）；「Auto/▲/✕」= ADV ui_buttons。map 计划里不许出现它们。
+        for s in &plan {
+            let low = s.resource.to_ascii_lowercase();
+            assert!(!low.starts_with("paswin") && !low.starts_with("pjf") && !low.starts_with("pebtn"), "ADV 图层混进 map 计划：{}", s.resource);
+            assert!(
+                s.role == MapRole::Base || !(s.w >= 300 && s.h >= 300),
+                "map 的非底图对象里没有整屏立绘级的大图：{} {}x{}",
+                s.resource,
+                s.w,
+                s.h
+            );
+        }
+    }
+
+    /// 源码护栏：`AdvScene::sprites()` 里 map 在屏的分支必须是**互斥的 else-if**，
+    /// 且该分支内只调 `map.gpu_sprites`（不调 `build_sprites`）——防止旧 ADV 图层
+    /// （立绘 / SEL_WIN1 / Auto 按钮）再次叠在 map 上（docs/141 §根因）。
+    #[test]
+    fn adv_sprites_map_branch_is_exclusive_and_never_calls_build_sprites() {
+        let src = include_str!("../adv/mod.rs");
+        let map_branch = src
+            .find("} else if self.map.is_some() {")
+            .expect("AdvScene::sprites() 必须有 map 在屏的 else-if 分支");
+        let build = src
+            .find("let mut sprites = self.build_sprites(renderer);")
+            .expect("AdvScene::sprites() 的 else 分支必须调用 build_sprites");
+        assert!(map_branch < build, "map 分支必须在 build_sprites 的 else 之前");
+        let seg = &src[map_branch..build];
+        assert!(seg.contains("map.gpu_sprites"), "map 分支必须调 map.gpu_sprites");
+        assert!(!seg.contains("build_sprites"), "map 分支不得调 build_sprites（ADV 层会叠上来）");
+        assert!(seg.contains("self.menu.sprites()"), "map 分支只额外叠暂停菜单");
     }
 
     #[test]
@@ -806,10 +1153,17 @@ mod tests {
         assert_eq!(m.focus_row().unwrap().com[0], "梅尔优：心情很好！");
         assert_eq!(m.focus_row().unwrap().com[1], "兰花：心情很好！");
         assert_eq!(m.focus_row().unwrap().com[2], "薄荷：心情很好！");
-        // 计划里按钮 4 回到常态、按钮 5 换悬停图
+        // ★ M2 更正（0x402130 focused 分支）：按钮 4 回到**只有** 1xx 常态图；
+        // 按钮 5 现在是 1xx + 2xx（悬停图叠在常态图上）+ 4xx（flags 0x12 的 &2 → op 卡）。
         let plan2 = m.sprites();
-        assert_eq!(plan2.iter().find(|s| s.role == MapRole::Button(4)).unwrap().resource, "PMPB0_04L.t32");
-        assert_eq!(plan2.iter().find(|s| s.role == MapRole::Button(5)).unwrap().resource, "PMPB0_05f.t32");
+        assert_eq!(button_res(&plan2, 4), vec!["PMPB0_04L.t32"]);
+        assert_eq!(button_res(&plan2, 5), vec!["PMPB0_05L.t32", "PMPB0_05f.t32", "PMPOP05.t32"]);
+        // 4xx 卡在后（priority 4608 > 窗口 4368）。
+        assert_eq!(button_res(&plan2, 5).last().copied(), Some("PMPOP05.t32"));
+        // ★ M2 新增：focused 的事件行 FACE → MINIFACE（0x411480）。
+        // 实测 tbi_01 只有 row0（1_0_0001）有 FACE=22（→ "022" → paf02_02.t32）；
+        // row1/row2 没有 FACE 键 → 0 → 不画脸（原版 0x411480(0) 关闭 MINIFACE）。
+        assert!(!plan2.iter().any(|s| s.role == MapRole::Face), "row1 无 FACE 键 → 无 MINIFACE");
         // 点按钮 6（row 2）：选中 → Selected{script_id=ID(1_2_0001)=1, block=0, event=2}
         let (x6, y6) = center(6);
         let out = m.handle(rt_gfx::input::InputEvent::Click { x: x6, y: y6 });
@@ -822,26 +1176,58 @@ mod tests {
     #[test]
     fn real_map_keyboard_focus_enter_escape_and_tab() {
         let Some(mut m) = real_scene(GameClock { day: 0, hour: 12, minute: 0 }, &[0u8; 256]) else { return };
-        assert_eq!(m.focus(), Some(4));
+        // ★ M2 更正：初始 None（原版 -1）。0x4026E0 从 -1 起 next 先试 0：0 是当前块（&4）→
+        // 跳过 → 1（换块按钮 BLOCK2）。焦点环含 0..3 换块按钮。
+        assert_eq!(m.focus(), None);
+        let _ = m.handle(rt_gfx::input::InputEvent::Down);
+        assert_eq!(m.focus(), Some(1), "next：从 -1 起 → 0 禁用 → 1");
+        let _ = m.handle(rt_gfx::input::InputEvent::Right);
+        assert_eq!(m.focus(), Some(2));
+        let _ = m.handle(rt_gfx::input::InputEvent::Down);
+        assert_eq!(m.focus(), Some(3));
+        let _ = m.handle(rt_gfx::input::InputEvent::Down);
+        assert_eq!(m.focus(), Some(4), "换块按钮之后是第一条事件按钮");
+        let _ = m.handle(rt_gfx::input::InputEvent::Left);
+        assert_eq!(m.focus(), Some(3), "Left 反向");
+        let _ = m.handle(rt_gfx::input::InputEvent::Right);
         let _ = m.handle(rt_gfx::input::InputEvent::Down);
         assert_eq!(m.focus(), Some(5));
-        let _ = m.handle(rt_gfx::input::InputEvent::Right);
+        let _ = m.handle(rt_gfx::input::InputEvent::Down);
         assert_eq!(m.focus(), Some(6));
         let _ = m.handle(rt_gfx::input::InputEvent::Down);
-        assert_eq!(m.focus(), Some(4), "循环回到第一个有效按钮（按钮 7 空槽不可聚焦）");
-        let _ = m.handle(rt_gfx::input::InputEvent::Up);
-        assert_eq!(m.focus(), Some(6), "反向循环");
+        assert_eq!(m.focus(), Some(1), "循环：7/0 是 &4 静态槽 → 回到 1");
+        // Tab 正向 / Shift+Tab 反向（0x410AF0 case 9）。
         let _ = m.handle_tab(false);
-        assert_eq!(m.focus(), Some(4), "Tab 正向");
+        assert_eq!(m.focus(), Some(2), "Tab 正向");
         let _ = m.handle_tab(true);
-        assert_eq!(m.focus(), Some(6), "Shift+Tab 反向");
+        assert_eq!(m.focus(), Some(1), "Shift+Tab 反向");
+        let _ = m.handle_tab(true);
+        assert_eq!(m.focus(), Some(6), "反向越过 0、7（都禁用）到 6");
         // Enter 确认 → 选中按钮 6 的事件（tbi_01 的 1_2_0001 ID=1）
         let out = m.handle(rt_gfx::input::InputEvent::Confirm);
         assert_eq!(out, MapOutcome::Selected { script_id: 1, block: 0, event: 2 });
-        // Esc：另开一局，Cancel → Menu
+        // Esc：另开一局，Cancel → Menu；clear_outcome 后菜单已消费，可再次 Cancel。
         let Some(mut m2) = real_scene(GameClock { day: 0, hour: 12, minute: 0 }, &[0u8; 256]) else { return };
         assert_eq!(m2.handle(rt_gfx::input::InputEvent::Cancel), MapOutcome::Menu);
         assert_eq!(m2.outcome(), &MapOutcome::Menu);
+        // 菜单关闭（宿主调 clear_outcome）后地图仍在、状态不坏、焦点不丢（原版 0x412470 恢复旧 phase）。
+        let _ = m2.handle(rt_gfx::input::InputEvent::Down);
+        assert_eq!(m2.focus(), None, "已决策时输入原样回 Menu、不改状态");
+        m2.clear_outcome();
+        assert_eq!(m2.outcome(), &MapOutcome::None);
+        let _ = m2.handle_tab(false);
+        assert_eq!(m2.focus(), Some(1), "菜单往返后 Tab 焦点照常");
+        // 焦点在换块按钮 1 → Enter 换到 BLOCK2（state[3] 同步、行/底图/标题图/说明全换）。
+        let out = m2.handle(rt_gfx::input::InputEvent::Confirm);
+        assert_eq!(out, MapOutcome::None, "换块不是 Selected");
+        assert_eq!(m2.block(), 1);
+        assert_eq!(m2.state28()[3], 1);
+        assert_eq!(m2.rows().len(), 4);
+        assert_eq!(m2.focus(), None, "换块后重建按钮管理器 → 焦点 -1");
+        assert_eq!(m2.place_resource(), Some("Pap001i.t32"));
+        assert_eq!(m2.displayed_text().0, m2.table().block(1).unwrap().com.clone());
+        assert!(m2.sprites().iter().any(|s| s.role == MapRole::Base && s.resource == "PMPBASE1.T32"));
+        assert!(!m2.sprites().iter().any(|s| s.resource == "PMPBASE0.T32"));
     }
 
     #[test]
@@ -865,13 +1251,26 @@ mod tests {
         assert!(m.rows()[1].is_none(), "行 1 空槽");
         assert!(m.rows()[2].is_none(), "行 2 空槽");
         assert!(m.rows()[3].is_some());
-        assert_eq!(m.focus(), Some(4));
-        // 键盘只在有效按钮 [4,7] 间循环
+        // ★ M2 更正：初始无焦点（原版 -1）。
+        assert_eq!(m.focus(), None);
+        // 键盘环 = 未 &4 且非空槽：按钮 0、2、3（换块；1 是当前块 &4）+ 事件 4、7（5/6 空槽）。
+        assert_eq!(m.enabled_buttons(), vec![0, 2, 3, 4, 7]);
         let _ = m.handle(rt_gfx::input::InputEvent::Down);
-        assert_eq!(m.focus(), Some(7));
+        assert_eq!(m.focus(), Some(0), "next：-1 → 0（BLOCK2 里按钮 0 是 BLOCK1 的换块按钮，0x520 可用）");
+        let _ = m.handle(rt_gfx::input::InputEvent::Down);
+        assert_eq!(m.focus(), Some(2));
+        let _ = m.handle(rt_gfx::input::InputEvent::Down);
+        assert_eq!(m.focus(), Some(3));
         let _ = m.handle(rt_gfx::input::InputEvent::Down);
         assert_eq!(m.focus(), Some(4));
-        // 空槽按钮 5/6 显示 3xx 锁定图，且悬停/点击都不改焦点、不选中
+        let _ = m.handle(rt_gfx::input::InputEvent::Down);
+        assert_eq!(m.focus(), Some(7), "空槽 5/6 被跳过");
+        let _ = m.handle(rt_gfx::input::InputEvent::Down);
+        assert_eq!(m.focus(), Some(0));
+        let _ = m.handle(rt_gfx::input::InputEvent::Up);
+        assert_eq!(m.focus(), Some(7), "反向从 0 → 7");
+        // 空槽按钮 5/6 显示 3xx 锁定图；且**不能**被悬停（原版 0x401CD0 拒绝 flags&4）。
+        // M1 曾断言 hover()==Some(5)（未过 flags 过滤）——按原版更正为 None 且焦点不变。
         let plan = m.sprites();
         let b5 = plan.iter().find(|s| s.role == MapRole::Button(5)).expect("空槽按钮仍画 3xx");
         assert_eq!(b5.resource, "PMPB1_09.t32");
@@ -879,23 +1278,56 @@ mod tests {
         assert_eq!(b6.resource, "PMPB1_10.t32");
         let (x5, y5) = (b5.x as f32 + b5.w as f32 / 2.0, b5.y as f32 + b5.h as f32 / 2.0);
         let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
-        assert_eq!(m.hover(), Some(5));
-        assert_eq!(m.focus(), Some(4), "悬停空槽不改焦点");
+        assert_eq!(m.hover(), None, "空槽不可悬停（0x401CD0 跳过 flags&4）");
+        assert_eq!(m.focus(), None, "悬停空槽 → 原版 0x401CD0 v2==-1 → this[14]=-1（焦点清空）");
         assert_eq!(
             m.handle(rt_gfx::input::InputEvent::Click { x: x5, y: y5 }),
             MapOutcome::None,
             "点空槽不选中"
         );
-        // 点块切换按钮（按钮 0，flags 0x04 静态导航）→ M1 不换块
+        assert_eq!(m.focus(), None, "点空槽不改焦点（仍是 -1）");
+        // 按钮 1（当前块，flags 0x4，画 301=pmfbt01l.t32）同样不可点：
+        let b1 = plan.iter().find(|s| s.role == MapRole::Button(1)).unwrap();
+        assert_eq!(b1.resource, "pmfbt01l.t32", "当前块指示 = 3xx");
+        let (x1, y1) = (b1.x as f32 + b1.w as f32 / 2.0, b1.y as f32 + b1.h as f32 / 2.0);
+        assert_eq!(m.handle(rt_gfx::input::InputEvent::Click { x: x1, y: y1 }), MapOutcome::None);
+        assert_eq!(m.block(), 1, "点当前块按钮不换块");
+        // ★ M2：按钮 0 在 BLOCK2 是可用的换块按钮（flags 0x520）→ 点它切回 BLOCK1（原版 0x4110C0 <=3）。
+        // M1 曾断言“点按钮 0 不换块”（那时块按钮一律不响应）。
         let b0 = plan.iter().find(|s| s.role == MapRole::Button(0)).unwrap();
+        assert_eq!(b0.resource, "pmfbt00.t32");
         let (x0, y0) = (b0.x as f32 + b0.w as f32 / 2.0, b0.y as f32 + b0.h as f32 / 2.0);
-        assert_eq!(
-            m.handle(rt_gfx::input::InputEvent::Click { x: x0, y: y0 }),
-            MapOutcome::None
-        );
+        assert_eq!(m.hit_button(x0, y0), Some(0));
+        assert_eq!(m.handle(rt_gfx::input::InputEvent::Click { x: x0, y: y0 }), MapOutcome::None);
+        assert_eq!(m.block(), 0, "点换块按钮 0 → 回到 BLOCK1（state[3]=0）");
+        assert_eq!(m.state28()[3], 0);
+        assert_eq!(m.tbi_no(), 2, "tbi 表不变（仍是 tbi_02）");
+        assert_eq!(m.rows().len(), 3, "BLOCK1 的 3 行（tbi_02 的 1_x 全空）");
+        // tbi_02 的 BLOCK1 三行 TIME=12:00..13:20 + OFF_01=204/205/206；flags 全 0 → 三行都有效。
+        assert_eq!(m.rows().iter().filter(|r| r.is_some()).count(), 3, "tbi_02 BLOCK1 在 12:00/零 flag 下三行有效");
+        assert!(m.sprites().iter().any(|s| s.role == MapRole::Place && s.resource == "Pap000i.t32"));
+        assert!(m.sprites().iter().any(|s| s.role == MapRole::Base && s.resource == "PMPBASE0.T32"));
+        // 换块后 tbi_02 的 BLOCK1 三行都有效 → 换块按钮 1..3 + 事件按钮 4..6 都可交互。
+        assert_eq!(m.enabled_buttons(), vec![1, 2, 3, 4, 5, 6]);
+        let plan0 = m.sprites();
+        assert_eq!(button_res(&plan0, 4), vec!["PMPB0_04L.t32"], "换块后按钮图集换成 BLOCK1 的 PMPB0_*");
+        // 回到 BLOCK2（从 fresh open）确认 Selected 的 block 字段。
+        let mut m = MapScene::open(&assets, state, clock, &[0u8; 256]).expect("BLOCK2 应能打开");
+        let _ = m.handle(rt_gfx::input::InputEvent::Down); // 0
+        let _ = m.handle(rt_gfx::input::InputEvent::Up); // 7（反向）
+        assert_eq!(m.focus(), Some(7));
+        let _ = m.handle_tab(false); // 7 → 0
+        assert_eq!(m.focus(), Some(0));
+        assert_eq!(m.handle(rt_gfx::input::InputEvent::Confirm), MapOutcome::None);
+        assert_eq!(m.block(), 0);
+        // 重新打开 BLOCK2，直接键盘到 7，Enter → ID 209 / block 1 / event 3
+        let mut m = MapScene::open(&assets, state, clock, &[0u8; 256]).expect("BLOCK2 应能打开");
+        m.switch_block(2);
+        m.switch_block(1);
         assert_eq!(m.block(), 1);
-        // 焦点选到第二个有效按钮 7，Enter → ID 209 / block 1 / event 3
-        let _ = m.handle(rt_gfx::input::InputEvent::Down);
+        for _ in 0..5 {
+            let _ = m.handle(rt_gfx::input::InputEvent::Down); // 0,2,3,4,7
+        }
         assert_eq!(m.focus(), Some(7));
         assert_eq!(
             m.handle(rt_gfx::input::InputEvent::Confirm),
@@ -908,6 +1340,118 @@ mod tests {
         let active: Vec<usize> = m.rows().iter().enumerate().filter_map(|(i, r)| r.as_ref().map(|_| i)).collect();
         assert_eq!(active, vec![0, 2, 3, 4, 7]);
         let enabled = m.enabled_buttons();
-        assert_eq!(enabled, vec![4, 6, 7, 8, 11]);
+        // ★ M2：换块按钮 0、1、2（3 是当前块 &4）也在环里。
+        assert_eq!(enabled, vec![0, 1, 2, 4, 6, 7, 8, 11]);
+    }
+
+    #[test]
+    fn real_map_m2_hover_block_button_shows_that_blocks_text_and_no_face() {
+        let Some(mut m) = real_scene(GameClock { day: 1, hour: 9, minute: 30 }, &[0u8; 256]) else { return };
+        let plan = m.sprites();
+        // 悬停换块按钮 1（BLOCK2）：COM 显示 BLOCK2 的块级说明；FACE/SPEAKER 来自 BLOCK2（实测都没有 → 无脸）。
+        let b1 = plan.iter().find(|s| s.role == MapRole::Button(1)).unwrap();
+        let (x, y) = (b1.x as f32 + b1.w as f32 / 2.0, b1.y as f32 + b1.h as f32 / 2.0);
+        assert_eq!(m.handle(rt_gfx::input::InputEvent::PointerMove { x, y }), MapOutcome::None);
+        assert_eq!(m.focus(), Some(1));
+        let (com, speaker) = m.displayed_text();
+        let expect = m.table().block(1).unwrap().com.clone();
+        assert_eq!(com, expect);
+        assert_eq!(com[0], "【B区】");
+        assert_eq!(speaker, "");
+        assert_eq!(m.displayed_face(), 0);
+        let plan2 = m.sprites();
+        assert!(!plan2.iter().any(|s| s.role == MapRole::Face), "块级说明无 FACE → 不画 MINIFACE");
+        // 悬停的按钮 1：1xx + 2xx（pmfbt01f.t32 存在；4xx 没有）。
+        assert_eq!(button_res(&plan2, 1), vec!["pmfbt01.t32", "pmfbt01f.t32"]);
+        // 此时 block 还没变（只是 hover）。
+        assert_eq!(m.block(), 0);
+        assert!(plan2.iter().any(|s| s.role == MapRole::Place && s.resource == "Pap000i.t32"));
+        // 悬停事件按钮 4 → 回 tbi_01 row0 的 COM，FACE=22 → paf02_02.t32。
+        // 注意：按钮 4 的 1xx/2xx 图大部分被叠在上面的按钮 5/6 盖住（priority 276/283 > 278/279），
+        // 原版 PtCanClick 命中的是**最上层可见图元**；取按钮 4 未被遮住的窄条 (262,150)。
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: 262.0, y: 150.0 });
+        assert_eq!(m.focus(), Some(4), "按钮 4 只在 x≈252..272 的窄条露出（5/6 盖住其余部分）");
+        let plan3 = m.sprites();
+        assert_eq!(button_res(&plan3, 4), vec!["PMPB0_04L.t32", "PMPB0_04f.t32", "PMPOP04.t32"]);
+        let face = plan3.iter().find(|s| s.role == MapRole::Face).expect("row0 FACE=22 → MINIFACE");
+        assert_eq!(face.resource, "paf02_02.t32");
+        assert_eq!((face.x, face.y, face.w, face.h, face.priority), (18, 343, 102, 120, 4368));
+        // 焦点移到按钮 5 → 它的 MINIFACE 也是 022（同图，0x411480 的缓存键一致）。
+        let b5 = plan3.iter().find(|s| s.role == MapRole::Button(5)).unwrap();
+        let (x5, y5) = (b5.x as f32 + b5.w as f32 / 2.0, b5.y as f32 + b5.h as f32 / 2.0);
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
+        assert_eq!(m.focus(), Some(5));
+        let plan4 = m.sprites();
+        assert_eq!(button_res(&plan4, 5), vec!["PMPB0_05L.t32", "PMPB0_05f.t32", "PMPOP05.t32"]);
+        assert!(!plan4.iter().any(|s| s.role == MapRole::Face), "row1 无 FACE → 无 MINIFACE");
+        // 空白区 → 焦点 -1 → 回当前块块级说明、无脸、4xx 消失。
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: 5.0, y: 470.0 });
+        assert_eq!(m.focus(), None);
+        assert_eq!(m.displayed_text().0, m.table().block(0).unwrap().com.clone());
+        let plan5 = m.sprites();
+        assert!(!plan5.iter().any(|s| s.role == MapRole::Face));
+        assert!(!plan5.iter().any(|s| s.resource.starts_with("PMPOP")));
+        assert_eq!(button_res(&plan5, 5), vec!["PMPB0_05L.t32"]);
+    }
+
+    #[test]
+    fn real_map_m2_block_switch_by_click_reloads_base_place_buttons_rows_and_chars() {
+        // tbi_02、state[3]=1（BLOCK2）在 12:00：行 0/3 有效（ID 206/209）。
+        let Some(assets) = open_assets() else { return };
+        let clock = GameClock { day: 0, hour: 12, minute: 0 };
+        let mut m = MapScene::open(&assets, [2, 1, 1, 1, 0, 0, 0], clock, &[0u8; 256]).expect("BLOCK2 应能打开");
+        let plan = m.sprites();
+        // 初始：BLOCK2 的底图/标题/说明；按钮 1 是当前块（3xx），按钮 0 是换块（1xx）。
+        assert!(plan.iter().any(|s| s.role == MapRole::Base && s.resource == "PMPBASE1.T32"));
+        assert!(plan.iter().any(|s| s.role == MapRole::Place && s.resource == "Pap001i.t32"));
+        assert_eq!(button_res(&plan, 1), vec!["pmfbt01l.t32"]);
+        assert_eq!(button_res(&plan, 0), vec!["pmfbt00.t32"]);
+        assert_eq!(m.displayed_text().0, m.table().block(1).unwrap().com.clone());
+        // tbi_02 的 BLOCK2 行带 Wxx（0x1CC 快照）→ 未接快照，不能解析成具体人物 → 没有小人。
+        assert!(!plan.iter().any(|s| matches!(s.role, MapRole::Character { .. })));
+        // 点换块按钮 2（BLOCK3）：block → 2；state[3]=2；底图/标题/说明/按钮/行数全换。
+        let b2 = plan.iter().find(|s| s.role == MapRole::Button(2)).unwrap();
+        let (x2, y2) = (b2.x as f32 + b2.w as f32 / 2.0, b2.y as f32 + b2.h as f32 / 2.0);
+        assert_eq!(m.hit_button(x2, y2), Some(2));
+        assert_eq!(m.handle(rt_gfx::input::InputEvent::Click { x: x2, y: y2 }), MapOutcome::None);
+        assert_eq!(m.block(), 2);
+        assert_eq!(m.state28()[3], 2);
+        assert_eq!(m.focus(), None);
+        let plan = m.sprites();
+        assert!(plan.iter().any(|s| s.role == MapRole::Base && s.resource == "PMPBASE2.T32"));
+        assert!(!plan.iter().any(|s| s.resource == "PMPBASE1.T32"), "旧块底图不再画");
+        assert!(plan.iter().any(|s| s.role == MapRole::Place && s.resource == "Pap002i.t32"));
+        assert!(!plan.iter().any(|s| s.resource == "Pap001i.t32"));
+        assert_eq!(m.displayed_text().0, m.table().block(2).unwrap().com.clone());
+        assert_eq!(m.rows().len(), 6);
+        // BLOCK3 BTNMAX=13：按钮 2 现在是当前块（3xx），按钮 0、1 是换块（1xx）。
+        assert_eq!(button_res(&plan, 2), vec!["pmfbt02l.t32"]);
+        assert_eq!(button_res(&plan, 0), vec!["pmfbt00.t32"]);
+        assert_eq!(button_res(&plan, 1), vec!["pmfbt01.t32"]);
+        assert_eq!(plan.iter().filter(|s| matches!(s.role, MapRole::Button(_))).count(), 13, "BLOCK3 BTNMAX=13 全部有图");
+        // 事件按钮用 BLOCK3 的图（104..）而不是 BLOCK2 的（例：button 4 → PMPB2_* 前缀）。
+        let b4r = button_res(&plan, 4);
+        assert_eq!(b4r.len(), 1);
+        assert!(!b4r[0].starts_with("PMPB1_"), "换的是 BLOCK3 的按钮图集：{b4r:?}");
+        // Enter 不换块：焦点 None → next 从 0 起（BLOCK3 的按钮 0 可用）→ 0；再 next → 1；Enter → block 1。
+        let _ = m.handle(rt_gfx::input::InputEvent::Down);
+        assert_eq!(m.focus(), Some(0));
+        let _ = m.handle(rt_gfx::input::InputEvent::Down);
+        assert_eq!(m.focus(), Some(1));
+        assert_eq!(m.handle(rt_gfx::input::InputEvent::Confirm), MapOutcome::None);
+        assert_eq!(m.block(), 1, "Enter 在换块按钮上 → 切到 BLOCK2");
+        assert!(m.sprites().iter().any(|s| s.role == MapRole::Base && s.resource == "PMPBASE1.T32"));
+        // BLOCK4（state[3]=3，tbi_02 12:00）：行 0,2,3,4,7 有效 → 事件按钮 4,6,7,8,11 可用，且有 4xx 卡。
+        let mut m4 = MapScene::open(&assets, [2, 1, 1, 3, 0, 0, 0], clock, &[0u8; 256]).expect("BLOCK4 应能打开");
+        assert!(m4.sprites().iter().any(|s| s.role == MapRole::Place && s.resource == "Pap003i.t32"));
+        assert!(m4.sprites().iter().any(|s| s.role == MapRole::Base && s.resource == "PMPBASE3.T32"));
+        let p4 = m4.sprites();
+        let b_ev = p4.iter().find(|s| s.role == MapRole::Button(4)).unwrap();
+        let (xe, ye) = (b_ev.x as f32 + b_ev.w as f32 / 2.0, b_ev.y as f32 + b_ev.h as f32 / 2.0);
+        let _ = m4.handle(rt_gfx::input::InputEvent::PointerMove { x: xe, y: ye });
+        assert_eq!(m4.focus(), Some(4));
+        let p4f = m4.sprites();
+        assert!(button_res(&p4f, 4).iter().any(|r| r.to_ascii_uppercase().starts_with("PMPOP")), "focused 的 events 有 4xx op 卡：{:?}", button_res(&p4f, 4));
+        assert!(p4f.iter().any(|s| s.role == MapRole::Face), "BLOCK4 行带 FACE → MINIFACE");
     }
 }

@@ -139,8 +139,8 @@ SaveData.record.flg 256B → qmemcpy(this+12137, ...)   ; ADV 标志位
 | 2 | 读档后脚本里 `[ w101 == … ]` / `[ w102 == … ]` 等条件错 | 读档恢复 `SaveData` 后脚本变量就是存档值（同一块内存） | 只恢复 `flgNNNN`；`w098/w099/w100/w101/w102/w024../w027../w103..` 仍是 0 | ★ 本轮修（`restore_save_mirror` 反绑 VM 变量） |
 | 3 | 存档头 `head[3..6]`（章节/战斗过渡历史）全错 | `w100`/`w099` 按顺序写（含分档、移位）；`sub_4110C0` 在战斗结束时也直接改这几个字段 | 全 0（新游戏）；读档后保留旧值但脚本推进不更新 | ◐ 部分修：`w100`/`w099` 已镜像；`sub_4110C0` 路径**未镜像** |
 | 4 | 存档里 92B blob（status/道具等扩展值）全 0；6×48B 记录全 0；原版读我方档后这些界面/战斗数据为空 | `w024..026`/`w103..118` → blob；`w027..095` → 6×48B 记录（j=2/5 差值累加） | 全 0 | ★ 本轮修（镜像 + `apply_to`） |
-| 5 | 存档尾部 `word`/`byte`/92B blob/记录统计：从新游戏存出的档全 0 | 由游戏过程更新；`word`≈游玩/进度统计，blob 内嵌数字随章节变化 | `ProgressTrailer::default()` 全 0 | ✗ 未修（更新源未逆；读→写原样保留已正确） |
-| 6 | 大档（ga01/ga09）的 `var1=61124B` / `var2=380B`（含 GBK 台词、`\c(0)` 与当前 `.scn` 名）丢失 | 恢复进 `SaveData` 两个 CMem 并保存 | 不写（空）；读档保留但不消费 | ✗ 未修（写入者未逆；小档样本本来就是空） |
+| 5 | 存档尾部 `word`/`byte`/92B blob/记录统计：从新游戏存出的档全 0 | 由游戏过程更新；`word`/`byte` = 全局时钟 `{day,hour,minute}`（`sub_420700/4207B0` 的 `[game+776]+632`，= `SaveData+0x278`），blob 内嵌数字随章节变化 | `ProgressTrailer::default()` 全 0 | ◐ **docs/138 更正**：`word/byte` 已改为实时时钟（存盘取 `time_minutes`、读档 `restore_save_clock`）；**旧说法「读→写原样保留已正确」是错的**——读过的档会沿用旧时钟 / 旧 var1/var2。blob/记录由 SaveMirror 实时更新 |
+| 6 | 大档（ga01/ga09）的 `var1=61124B` / `var2=380B`（含 GBK 台词、`\c(0)` 与当前 `.scn` 名）丢失 | `sub_42ABD0` 在 ADV 离场时从当前场景现场捕获 var1/var2 写进 `SaveData`；读档 `sub_41C920/sub_42A670` 恢复 | 不写（空）；读档保留但不消费 | ◐ **docs/138**：快照不再沿用读档遗留的 var1/var2（清空→小档路径），避免「读档→玩→存」把第一次读档的页/PC 写回；**live 捕获 `sub_42ABD0` 仍未移植**（见 docs/138 §未做） |
 | 7 | 记录块 `+0x100..+0x16D` 的 10B/20B/40B/40B 字段（含 `+146` 的逐章统计形状） | `SaveData.record` 内由其它逻辑更新 | 不写（0）；读→写保留 | ✗ 未修（写入者未逆） |
 | 8 | 存档文件体积（294B → 约 890B） | 真 deflate 压缩 | `Z0` + stored deflate（合法、原版 inflate 可解） | 已知良性差异（见 `fmt-save::lib` 文档） |
 | 9 | 从标题模式存档（当前无入口，仅兜底） | — | `make_minimal_progress_snapshot` 只填 time/mark/flg/trailer 默认 | 不影响游戏内路径；标题无 SAVE 按钮 |

@@ -58,6 +58,20 @@ pub(super) enum PendingResult {
     /// 退场完成并已释放当前场景贴图（调用方不得再执行 `prepare_gpu` / `sprites()`）。
     Freed,
 }
+
+/// `pending_exit`（`SetEffect(2)` 淡出）播完后的收尾结果。
+///
+/// 见 [`SceneState::finish_exit_fade`]：淡出到黑帧后要做的事只有三种 ——
+/// 交出读档结果（`docs/139`）、宣告新游戏、或退出窗口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExitFadeOutcome {
+    /// 读档：`loaded_save` 已置位，等宿主 `take_loaded_save()` 切 ADV。
+    LoadDelivered,
+    /// 新游戏：`new_game_requested` 已置位。
+    NewGame,
+    /// 退出窗口：`exit_requested` 已置位（调用方还要释放贴图）。
+    Quit,
+}
 use super::label::label_for;
 use super::load::{load_scene, LoadedScene};
 use super::report::JumpReport;
@@ -183,6 +197,16 @@ pub(super) struct SceneState {
     ///
     /// 这里把它并进同一条淡出通道：先播黑，播完再置 `new_game_requested`。
     pending_new_game: bool,
+
+    /// 读档已成功读到盘，等当前 SAVELOAD 界面把 `SetEffect(2)` 淡出到黑帧再交出。
+    ///
+    /// 原版 `sub_415B00`（`LoadSlot`）末尾 `sub_415EC0` 对主 `.rat` 发
+    /// `SetEffect(2, 0)`（= 从 `fade_in` 播到 `fade_out`，`pfscr00/pfscr10` = 17→50），
+    /// 期间全屏遮罩 `pfeff00.PRM` 从透明渐变到不透明黑；直到 `.rat` 发 `18501`
+    /// 且 `IsShow==0`，`sub_416030` 才发请求建 ADV 节点。之前 Rust 在确认弹窗
+    /// 一结束就把 `loaded_save` 置位（宿主下一帧直接 `StartAdv`/`OverlayLoadSave`），
+    /// 读档界面被一帧切走 → 玩家看到「读完档直接变成画面」。
+    pending_load_save: Option<saveload::LoadedSaveGame>,
 
     /// 玩家按了「新游戏」按钮没有。
     ///
@@ -671,6 +695,7 @@ impl SceneState {
             exit_requested: false,
             pending_exit: false,
             pending_new_game: false,
+            pending_load_save: None,
             new_game_requested: false,
             pending_dialog: None,
             config: None,
@@ -2993,9 +3018,23 @@ impl SceneState {
                             loaded.time.hour,
                             loaded.time.minute
                         );
-                        self.loaded_save = Some(loaded);
-                        // 同窗切入 ADV（与 ConfirmAction::NewGame 一致），不能置 exit_requested，
-                        // 否则宿主会在切换到 GamePhase::Adv 的同一帧把窗口关掉。
+                        // ★ docs/139：原版 `sub_415B00`（LoadSlot）→ `sub_415EC0` 对主 `.rat`
+                        //   发 `SetEffect(2, 0)`：SAVELOAD 界面先按自己的 `fade_out`（17→50，
+                        //   遮罩 `pfeff00.PRM` 在 t=49 到不透明黑）淡出，播完 `18501` 才由
+                        //   `sub_416030` 发请求建 ADV。以前这里直接 `loaded_save = Some`，
+                        //   宿主下一帧就越过淡出切到 ADV → 「读完档直接变成画面」。
+                        //   所以先走同一条 `pending_exit` 淡出通道（与「新游戏」`pending_new_game`
+                        //   同形），淡出播完由 `apply_pending` 才把 `loaded_save` 交出去。
+                        //   不置 `exit_requested`：宿主读到 `loaded_save` 就切 ADV，不能关窗。
+                        if self.should_fade_to_black() {
+                            self.pending_load_save = Some(loaded);
+                            self.pending_exit = true;
+                            self.begin_fade_out();
+                        } else {
+                            // 数据里没有可播的淡出帧（`play_anims=false` 的定格预览/测试）：
+                            // 直接交出去，与原来行为一致，不会卡死。
+                            self.loaded_save = Some(loaded);
+                        }
                     }
                     Err(e) => {
                         eprintln!("             → 读档槽 {} 失败：{e}", slot + 1);
@@ -3267,8 +3306,18 @@ impl SceneState {
                 self.pending = Some(PendingJump::Pop(parent));
             }
             None => {
-                println!("  [CONFIG] → 无上级场景，退出窗口");
-                self.exit_requested = true;
+                // ★ docs/139 §3：游戏内 CONFIG（`OpenAdvOverlay`）的 `history` 是空的。
+                // 之前这里直接 `exit_requested = true` → 宿主立刻 `OverlayBackToAdv`
+                // → 设置界面（`poscr01..04.rat`，`fade_out=55`）没有播 `SetEffect(2)`
+                // 就被硬切回 ADV。原版是同一个 `CGRatObj` 退出必然先淡出到黑；
+                // 所以根叠层也走 `request_exit_with_fade`（与 SAVELOAD 根叠层 Esc 同一条
+                // 通道，`overlay_exit_kind` 缺省即 `BackToParent`）；`play_anims=false`
+                // 的定格预览仍退到直接退出（`request_exit_with_fade` 的 else 支）。
+                println!("  [CONFIG] → 无上级场景，播退场后退出（SetEffect(2)）");
+                if self.overlay_mode {
+                    self.overlay_exit_kind = Some(OverlayExit::BackToParent);
+                }
+                self.request_exit_with_fade();
             }
         }
     }
@@ -3797,6 +3846,48 @@ impl SceneState {
         std::mem::take(&mut self.new_game_requested)
     }
 
+    /// `pending_exit` 淡出播完（`tick >= exit_fade_tick`，画面已到黑帧）之后的收尾。
+    ///
+    /// 调用点只有 [`Self::apply_pending`]（无 GPU 的单测直接调它，见 `tests.rs`
+    /// 的 `saveload_load_*` 两条），所以三种收尾只在这里定义一次：
+    ///
+    /// * **读档**（`docs/139`）：`sub_415EC0` 的 `SetEffect(2)` 刚播完、`.rat` 发
+    ///   `18501` 且 `IsShow==0` 的这一刻，原版 `sub_416030` 才发请求建 ADV 节点。
+    ///   这里把淡出期间寄存在 `pending_load_save` 的读档结果交给 `loaded_save`
+    ///   （宿主 `take_loaded_save()` 下一拍 `StartAdv` / `OverlayLoadSave`，两条
+    ///   分支各自 `release_gpu`）。**不置 `exit_requested`** —— 否则宿主先走关窗分支。
+    /// * **新游戏**：置 `new_game_requested`（见下方事故注释：不许置 `exit_requested`）。
+    /// * **退出窗口**：置 `exit_requested`（调用方随后释放贴图并返回 `Freed`）。
+    pub(super) fn finish_exit_fade(&mut self) -> ExitFadeOutcome {
+        self.pending_exit = false;
+        let was_new_game = std::mem::take(&mut self.pending_new_game);
+        self.pending = None;
+        self.flush_pending_config_save();
+        self.flush_pending_config_revert();
+        if let Some(loaded) = self.pending_load_save.take() {
+            self.loaded_save = Some(loaded);
+            return ExitFadeOutcome::LoadDelivered;
+        }
+        if was_new_game {
+            // 淡出播完了，这才是「新游戏」真正生效的时刻。
+            //
+            // ⚠ **不许**置 `exit_requested`，也**不许**在这里释放贴图。
+            //
+            // 帧回调的判据是 `if take_exit_request() { exiter.request_exit(); }
+            // else if take_new_game_request() { PhaseTransition::StartAdv { .. } }`
+            // —— 两者是 `else if`。第一版这里把两个标志都置了，于是命中的是
+            // 关窗分支：`StartAdv` 永远走不到，窗口关了而 `saw_new_game`
+            // 还是 false ⇒ 结局判成 `Quit` ⇒ **玩家看到的是「点新游戏直接闪退」**。
+            //
+            // 新游戏的正确收尾是「同窗无缝切到 ADV」：
+            // `StartAdv` 分支自己会调 `state.release_gpu(renderer)` 释放贴图。
+            self.new_game_requested = true;
+            return ExitFadeOutcome::NewGame;
+        }
+        self.exit_requested = true;
+        ExitFadeOutcome::Quit
+    }
+
     /// 若排着换场请求，就现在换掉。返回 `true` = 场景已变。
     ///
     /// 由 `on_input` 与 `on_frame` 各自在拿到 `Renderer` 之后调用一次。
@@ -3843,34 +3934,19 @@ impl SceneState {
             if self.waiting_for_exit_fade() {
                 return PendingResult::Nothing;
             }
-            self.pending_exit = false;
-            let was_new_game = std::mem::take(&mut self.pending_new_game);
-            self.pending = None;
-            self.flush_pending_config_save();
-            self.flush_pending_config_revert();
-            if was_new_game {
-                // 淡出播完了，这才是「新游戏」真正生效的时刻。
-                //
-                // ⚠ **不许**置 `exit_requested`，也**不许**在这里释放贴图。
-                //
-                // 帧回调的判据是 `if take_exit_request() { exiter.request_exit(); }
-                // else if take_new_game_request() { PhaseTransition::StartAdv { .. } }`
-                // —— 两者是 `else if`。第一版这里把两个标志都置了，于是命中的是
-                // 关窗分支：`StartAdv` 永远走不到，窗口关了而 `saw_new_game`
-                // 还是 false ⇒ 结局判成 `Quit` ⇒ **玩家看到的是「点新游戏直接闪退」**。
-                //
-                // 新游戏的正确收尾是「同窗无缝切到 ADV」：
-                // `StartAdv` 分支自己会调 `state.release_gpu(renderer)` 释放贴图。
-                self.new_game_requested = true;
-                return PendingResult::Nothing;
+            match self.finish_exit_fade() {
+                ExitFadeOutcome::LoadDelivered | ExitFadeOutcome::NewGame => {
+                    return PendingResult::Nothing;
+                }
+                ExitFadeOutcome::Quit => {
+                    let mut ids = Vec::new();
+                    self.collect_all_texture_ids(&mut ids);
+                    for id in ids {
+                        renderer.free_texture(id);
+                    }
+                    return PendingResult::Freed;
+                }
             }
-            self.exit_requested = true;
-            let mut ids = Vec::new();
-            self.collect_all_texture_ids(&mut ids);
-            for id in ids {
-                renderer.free_texture(id);
-            }
-            return PendingResult::Freed;
         }
         let Some(ref _jump_ref) = self.pending else {
             return PendingResult::Nothing;
@@ -3914,7 +3990,11 @@ impl SceneState {
     }
 
     /// 模态弹窗播完 `SetEffect(2)` 后执行业务动作（取消则直接留在本父场景，不重播父场景淡入）。
-    fn apply_dialog_resolution_modal(&mut self, resolution: DialogResolution) {
+    ///
+    /// `pub(super)` 以便无 GPU 的 `tests.rs` 直接打这条「弹窗 → 业务动作」的入口
+    /// （`apply_pending` 里 `modal.fading_out && modal.tick >= modal.fade_out_target` 的
+    /// 后续就是这一句；`Renderer` 只有模态贴图回收那一步需要）。
+    pub(super) fn apply_dialog_resolution_modal(&mut self, resolution: DialogResolution) {
         match resolution {
             DialogResolution::Cancelled { .. } => {
                 self.pending_dialog = None;
@@ -4630,6 +4710,12 @@ impl SceneState {
     /// 当前是否还在等退场播完（测试用：`apply_pending` 里那道门禁的判据）。
     pub(super) fn waiting_for_exit_fade_for_test(&self) -> bool {
         self.waiting_for_exit_fade()
+    }
+
+    /// 走 `close_config()`（测试用：`on_config_button` 的 `ConfirmAndSave` /
+    /// `CancelAndRevert` 两个分支都只做「记下待写/待还原 → 调它」，其余是纯数据）。
+    pub(super) fn close_config_for_test(&mut self) {
+        self.close_config();
     }
 }
 

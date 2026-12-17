@@ -1890,6 +1890,17 @@ impl AdvDriver {
         });
     }
 
+    /// 读档后：把 `GAP0` trailer 的 `word`/`byte` 恢复成全局时钟 `AdvState::time_minutes`。
+    ///
+    /// 原版 `SaveData+0x278` 三字节 `{day, hour, minute}`（`sub_420700` / `sub_4207B0`
+    /// 的 `[game+776]+632`），对应序列化尾部的 `word = day | hour << 8`、`byte = minute`
+    /// （`sub_415CB0` 的 `*(v3+488)` / `*(v3+490)`；取证 docs/138）。之前这边只恢复
+    /// flags / w 变量 / var1 页，时钟停在 `None` → 地图与 `\TimeCheck` 都显示 00:00，
+    /// 而且下次存盘只能沿用读档文件里的旧时钟。
+    pub fn restore_save_clock(&mut self, progress: &fmt_save::ProgressSave) {
+        self.state.time_minutes = progress.trailer().and_then(|t| t.clock_minutes());
+    }
+
     /// 读档后：把 `var1` 场景快照里**存盘时屏幕上的那一页**，连同背景 / 小头像 /
     /// 立绘三槽 / BGM 恢复进驱动状态（`docs/116` §2-§4）。返回是否恢复了页。
     ///
@@ -8121,6 +8132,49 @@ mod playability_e2e_tests {
         assert_eq!(d.var("w029"), 20, "rec0 r[1]");
         assert_eq!(d.var("w039"), 0x40, "rec1 r[2]");
         assert_eq!(d.save_mirror().head28, progress.unknown_18);
+    }
+
+    /// docs/138：读档要把 `GAP0` trailer 的 `word/byte`（原版 `SaveData+0x278` 三字节
+    /// `{day, hour, minute}`）恢复成全局时钟 `AdvState::time_minutes`；全 0 → None。
+    /// 变异：删掉 `restore_save_clock` 里的赋值 ⇒ 本条转红。
+    #[test]
+    fn restore_save_clock_reads_day_hour_minute_from_trailer() {
+        let script = scn_parser::parse_bytes(b"").expect("空脚本应可解析");
+        let mut d = AdvDriver::new(script);
+        assert_eq!(d.state().time_minutes, None);
+        let mut trailer = fmt_save::gap0::ProgressTrailer::default();
+        trailer.word = 2 | (14 << 8); // 真实样本 ga02 的形状：day 2 / hour 14
+        trailer.byte = 30; // minute 30
+        let progress = fmt_save::ProgressSave {
+            time: fmt_save::SaveTime::default(),
+            block1_len: 28,
+            unknown_18: [0; 7],
+            record_len: 460,
+            record: fmt_save::ProgressRecord::default(),
+            after_record: trailer.to_bytes(),
+        };
+        d.restore_save_clock(&progress);
+        assert_eq!(d.state().time_minutes, Some(2 * 1440 + 14 * 60 + 30));
+        assert_eq!(
+            d.clock(),
+            crate::modes::map::GameClock { day: 2, hour: 14, minute: 30 }
+        );
+
+        // 全 0 尾部 → None（覆盖掉旧值，而不是沿用）
+        let zero = fmt_save::ProgressSave {
+            after_record: fmt_save::gap0::ProgressTrailer::default().to_bytes(),
+            ..progress.clone()
+        };
+        d.restore_save_clock(&zero);
+        assert_eq!(d.state().time_minutes, None);
+        // 非结构化尾部（空）也不 panic、不保留旧值
+        d.state.time_minutes = Some(123);
+        let unstructured = fmt_save::ProgressSave {
+            after_record: Vec::new(),
+            ..progress
+        };
+        d.restore_save_clock(&unstructured);
+        assert_eq!(d.state().time_minutes, None);
     }
 
     #[test]

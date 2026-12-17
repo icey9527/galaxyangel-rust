@@ -2764,8 +2764,15 @@ impl AdvScene {
         let flg = self.driver.export_save_flags();
         // `sub_41E490` 的 SaveData 副作用（head28/blob/6×48B 记录）来自 `AdvDriver`
         // 的 `SaveMirror`：`w098`→章节、`w102`→标题键、`w101`→剧本号…（docs/112）。
-        self.save_data
-            .to_progress_save_with_mirror(now, chapter, flg, self.driver.save_mirror())
+        // ★ docs/138：时钟（`AdvState::time_minutes`）必须写进 trailer.word/byte；
+        //   读档遗留的 var1/var2 由 `to_progress_save_with_mirror` 清掉，不能当当前态。
+        self.save_data.to_progress_save_with_mirror(
+            now,
+            chapter,
+            flg,
+            self.driver.save_mirror(),
+            self.driver.state().time_minutes,
+        )
     }
 
     /// 当前帧应显示的 A/B/C 按钮组（渲染、点击、热点共用同一判据）。
@@ -4121,7 +4128,19 @@ impl AdvScene {
         // 等 `.rat` 动画到点才继续；我们是「照常等玩家回车」。
         // 要真正对齐得让 VM 支持「被表现层叫醒」，那需要改 `rt-vm`
         // （不在本任务写作用域），所以如实标出来而不是假装做了。
-        let ms = (dt * 1000.0).max(0.0) as u32;
+        //
+        // # ★ Ctrl 快进：`skip_held` 时时间轴 ×10（docs/140）
+        //
+        // 原版 ADV 的 `\RatShow`/`\RatClear` 在机器码里**没有** Ctrl 缩放
+        // （状态 18 落 `sub_423550` default → `UpdateObjects(dt*1000)` 原样，
+        // `CGRatObj::Update` 不轮询键盘，见 docs/128 §1.2）。但玩家验收要求
+        // 「按住 Ctrl 时 `.rat` 演出（pvscr 换屏条纹）也必须加速/跳过」，
+        // 所以这里按原版其它 CGMan 导演的同一约定补上 ×10：
+        // 菜单 `0x4127F0` / eyecatch `0x40DFF0` 都是 `UpdateObjects(dt*10)`，
+        // `.rat` 自己单次最多走 3 tick（`MAX_TICKS_PER_UPDATE`）。
+        // 只在 `skip_held` 时启用；不按 Ctrl 的字节流与之前完全一致。
+        // 口径见 [`crate::modes::adv::rat_layer::RatLayer::frame_ms`]。
+        let ms = rat_layer::RatLayer::frame_ms((dt * 1000.0).max(0.0) as u32, self.skip_held);
         if self.rat_layer.tick(ms) {
             // 只在真有槽到点时打一行，避免每帧刷屏
             println!("  .rat 动画到点（原版此处会解除脚本挂起，见 rat_layer 模块文档）");
@@ -9476,6 +9495,9 @@ impl AdvSession {
             // 读档：head28/blob/6×48B 记录 → `SaveMirror`，并把 `w098/w102/w101/...`
             // 写回 VM（原版里脚本变量与 SaveData 是同一块内存，见 docs/112）。
             driver.restore_save_mirror(&loaded.progress);
+            // ★ docs/138：全局时钟（原版 `SaveData+0x278` 三字节 = trailer.word/byte）
+            //   也要在读档时恢复；否则读档后时钟归 0，下次存盘会沿用旧档时钟。
+            driver.restore_save_clock(&loaded.progress);
             println!(
                 "  [读档恢复] 槽 {} → 脚本 {} · 恢复 {restored} 个 flag",
                 loaded.slot + 1,
@@ -11795,6 +11817,32 @@ mod scene_order_latch_tests {
         );
     }
 
+    /// ★ docs/140：`tick()` 必须把 `skip_held` 交给 `.rat` 时间轴。
+    ///
+    /// 行为断言在 `rat_layer::tests::ctrl_skip_speeds_up_rat_timeline_x10`
+    /// （用真 `pvscr00.rat`：正常约 25 帧 / Ctrl 10 帧到 `fade_in`）。
+    /// 这一条钉的是**生产调用点**：`.rat` 的毫秒数必须过
+    /// [`rat_layer::RatLayer::frame_ms`] 并带上 `self.skip_held`。
+    ///
+    /// 变异：把 `tick()` 里那行改回 `let ms = (dt * 1000.0).max(0.0) as u32;`
+    /// （不乘、不传 `skip_held`），本测试立刻变红。
+    #[test]
+    fn adv_tick_feeds_skip_held_into_the_rat_timeline() {
+        let src = include_str!("mod.rs");
+        // ⚠ 不能把整行写成一个字面量：`include_str!("mod.rs")` 包含本测试自己，
+        // 完整字面量会让 `contains` 永远为真（变异时假绿，见 docs 里那次教训）。
+        // 拆成两段再拼，源码里本测试只留下分开的两截。
+        let call = [
+            "let ms = rat_layer::RatLayer::frame_ms(",
+            "(dt * 1000.0).max(0.0) as u32, self.skip_held);",
+        ]
+        .concat();
+        assert!(
+            src.contains(call.as_str()),
+            "tick() 必须用 RatLayer::frame_ms(..., self.skip_held) 推进 .rat 时间轴（docs/140）"
+        );
+    }
+
     /// 把驱动排队的画面效果交给效果层（单测里没有 `Renderer`，`sprites()` 不跑）。
     ///
     /// 与 `ctrl_press_during_the_fade_actually_advances` 用的是同一条路径，
@@ -12506,6 +12554,251 @@ mod tests {
         let snap = scene.snapshot_progress(fmt_save::SaveTime::default());
         assert_eq!(snap.unknown_18[0], 3);
         assert_eq!(snap.record.flg_set_ids(), vec![19]);
+    }
+
+    /// ★ docs/138 回归：读档一次 → 继续玩（换章/改 w/flags/clock）→ 存档 → 再读。
+    /// 新档必须是当前态：不能带第一次读档的 var1/var2（旧页/旧 PC）或旧时钟。
+    /// 覆盖全部 11 个槽（5 个普通位与其余槽/快存共用 `write_slot`）。
+    ///
+    /// 变异：把 `to_progress_save_with_mirror` 里的 `var1/var2.clear()` 与
+    /// `set_clock_minutes` 去掉 ⇒ 本条在「旧页/旧 PC/旧时钟」断言处转红。
+    #[test]
+    fn save_after_load_writes_current_state_not_loaded_record() {
+        use crate::modes::title::saveload;
+
+        // 1) 第一次读档读到的旧记录：flag 1、旧页缓冲、旧续播 PC、旧时钟 day1 02:34。
+        let mut old_rec = fmt_save::ProgressRecord::default();
+        old_rec.flg_set(1);
+        old_rec.var1 = vec![0xAB; fmt_save::VAR1_SNAPSHOT_LEN];
+        old_rec.var2 = fmt_save::build_resume_header("0101.scn", 1234, &[]).to_bytes();
+        assert_eq!(old_rec.var2.len(), fmt_save::RESUME_HEADER_LEN);
+        let mut old_tr = fmt_save::gap0::ProgressTrailer::default();
+        old_tr.word = 1 | (2 << 8);
+        old_tr.byte = 34;
+        let loaded = fmt_save::ProgressSave {
+            time: fmt_save::SaveTime::default(),
+            block1_len: 28,
+            unknown_18: [1, 10, 101, 0, 0, 0, 0],
+            record_len: 460,
+            record: old_rec,
+            after_record: old_tr.to_bytes(),
+        };
+
+        // 2) 读档会话：按 `AdvSession::start` 的顺序恢复 flags / 镜像 / 时钟，从首场景起播。
+        let src = concat!(
+            "IDS0001:{\n",
+            "w098 = 1\nw102 = 10\nw101 = 101\n",
+            "@1(\nLOADED PAGE\n@@)\n",
+            "w098 = 5\nw102 = 55\nw101 = 502\n",
+            "flg0001 = 0\nflg0002 = 1\n",
+            "\\TimeSet(08:00)\n\\TimeAdd(01:30)\n",
+            "@1(\nLIVE PAGE\n@@)\n",
+            "}/",
+        );
+        let script = scn_parser::parse(src).expect("测试脚本应能解析");
+        let mut driver = adv_driver::AdvDriver::new(script);
+        driver.apply_save_flags(&loaded.record);
+        driver.restore_save_mirror(&loaded);
+        driver.restore_save_clock(&loaded);
+        assert_eq!(
+            driver.state().time_minutes,
+            Some(1440 + 2 * 60 + 34),
+            "读档恢复旧时钟（原版 SaveData+0x278 三字节 = trailer.word/byte）"
+        );
+        driver.start_first().expect("测试脚本应能启动");
+        let mut initial_adv = driver.advance().expect("首屏 advance 应成功");
+        while matches!(initial_adv, adv_driver::Advance::FrameCost { .. }) {
+            initial_adv = driver.advance().expect("跳过帧成本");
+        }
+        let layout = ui_layout::UiLayout {
+            windows: Vec::new(),
+            missing: Vec::new(),
+        };
+        let exit_handle = rt_gfx::App::new("test", (1, 1)).exit_handle();
+        let mut scene = AdvScene::new(
+            layout,
+            GameMode::Story,
+            None,
+            driver,
+            None,
+            None,
+            None,
+            None,
+            None,
+            rat_layer::RatLayer::new(),
+            None,
+            None,
+            exit_handle,
+            initial_adv,
+        );
+        // `AdvSession::start`: load_from 把旧记录的 var1/var2/旧时钟整份装进 save_data。
+        scene.save_data.load_from(&loaded);
+        assert_eq!(scene.save_data.record.var1.len(), fmt_save::VAR1_SNAPSHOT_LEN);
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["LOADED PAGE".to_owned()],
+            "读档第一屏是旧页"
+        );
+
+        // 3) 继续玩：推进到下一块（改章/标题键/剧本号、清旧 flag 置新 flag、时钟 08:00+01:30）。
+        for _ in 0..400 {
+            if scene.driver.state().lines == vec!["LIVE PAGE".to_owned()] {
+                break;
+            }
+            scene.advance();
+            scene.tick(16.0);
+        }
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["LIVE PAGE".to_owned()],
+            "必须推进到新页"
+        );
+        assert_eq!(scene.driver.var("w098"), 5);
+        assert_eq!(scene.driver.var("w102"), 55);
+        assert_eq!(scene.driver.var("w101"), 502);
+        assert_eq!(
+            scene.driver.state().time_minutes,
+            Some(1440 + 9 * 60 + 30),
+            "旧 day=1 保留 + 09:30"
+        );
+        let live_flags = scene.driver.export_save_flags();
+        assert_eq!(live_flags[2 / 8] & (1 << (2 % 8)), 1 << (2 % 8));
+        assert_eq!(live_flags[1 / 8] & (1 << (1 % 8)), 0, "旧 flag1 已清");
+
+        // 4) 存档（`OpenAdvOverlay{kind:Save}` → `state.set_save_snapshot(adv.snapshot_progress(now))`
+        //    → `DialogAction::SaveSlot` → `saveload::write_slot`）。
+        let now = fmt_save::SaveTime {
+            year: 2026,
+            month: 12,
+            day_of_week: 4,
+            day: 17,
+            hour: 23,
+            minute: 51,
+            second: 0,
+            millisecond: 0,
+        };
+        let snap = scene.snapshot_progress(now);
+        assert_eq!(
+            snap.unknown_18[0..3],
+            [5, 55, 502],
+            "章节/标题键/剧本号是当前值"
+        );
+        assert_eq!(
+            snap.record.flg_set_ids(),
+            vec![2],
+            "flag 是当前值（旧 flag1 已清、新 flag2 置位）"
+        );
+        assert!(
+            snap.record.var1.is_empty(),
+            "不得把第一次读档的旧页缓冲写进新档"
+        );
+        assert!(
+            snap.record.var2.is_empty(),
+            "不得把第一次读档的旧续播 PC 写进新档"
+        );
+        assert_eq!(
+            scene.driver.var("w098"),
+            5,
+            "存档动作不改变当前态"
+        );
+        let tr = snap.trailer().expect("结构化尾部");
+        assert_eq!(tr.word, 1 | (9 << 8), "word = day1 | hour9");
+        assert_eq!(tr.byte, 30, "byte = minute30");
+        assert_eq!(tr.clock_minutes(), Some(1440 + 9 * 60 + 30));
+
+        // 5) 11 个槽全部走同一条写盘/读回路径，验证磁盘上的也是当前态。
+        let dir = std::env::temp_dir().join("ga_test_save_after_load_stale_record");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时存档目录");
+        let mut last_back = None;
+        for slot in 0..saveload::SLOT_COUNT {
+            saveload::write_slot(&dir, slot, &snap).expect("写槽");
+            let back = saveload::load_slot(&dir, slot).expect("读回刚写的槽");
+            assert_eq!(back.time, now, "槽 {slot} 的墙钟时间");
+            assert_eq!(
+                back.progress.unknown_18[0..3],
+                [5, 55, 502],
+                "槽 {slot} 的章节/标题键/剧本号是当前值"
+            );
+            assert_eq!(
+                back.progress.record.flg_set_ids(),
+                vec![2],
+                "槽 {slot} 的 flag 是当前值"
+            );
+            assert!(
+                back.progress.record.var1.is_empty() && back.progress.record.var2.is_empty(),
+                "槽 {slot} 不得保留第一次读档的旧页/旧 PC"
+            );
+            assert!(
+                fmt_save::ResumeState::parse(&back.progress.record.var2).is_none(),
+                "槽 {slot} 不得走旧 var2 续播"
+            );
+            let tr = back.progress.trailer().expect("trailer");
+            assert_eq!(
+                tr.clock_minutes(),
+                Some(1440 + 9 * 60 + 30),
+                "槽 {slot} 的时钟是当前值"
+            );
+            assert_eq!(*back.progress, snap, "槽 {slot} 从磁盘读回 == 写出的快照");
+            last_back = Some(back);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 6) 「再读」：新 driver 按 `AdvSession::start` 的顺序吃回刚写的档 → 恢复的是当前态。
+        let back = last_back.expect("至少写了 1 个槽").progress;
+        let mut d2 = adv_driver::AdvDriver::new(
+            scn_parser::parse("IDS0001:{\n@1(\nX\n@@)\n}/").expect("空壳脚本"),
+        );
+        d2.apply_save_flags(&back.record);
+        d2.restore_save_mirror(&back);
+        d2.restore_save_clock(&back);
+        assert_eq!(d2.var("w098"), 5, "再读后章节是存档时章节");
+        assert_eq!(d2.var("w102"), 55, "再读后标题键是存档时标题键");
+        assert_eq!(d2.var("w101"), 502, "再读后剧本号是存档时剧本号（不是旧 101）");
+        assert_eq!(
+            d2.state().time_minutes,
+            Some(1440 + 9 * 60 + 30),
+            "再读后全局时钟 = 存档时 09:30（不是第一次读档的 02:34）"
+        );
+        let f2 = d2.export_save_flags();
+        assert_eq!(f2[2 / 8] & (1 << (2 % 8)), 1 << (2 % 8), "再读后当前 flag2 在");
+        assert_eq!(f2[1 / 8] & (1 << (1 % 8)), 0, "再读后旧 flag1 不在");
+    }
+
+    /// 结构护栏（docs/138）：`AdvSession::start` 读档时必须调用
+    /// `driver.restore_save_clock(&loaded.progress)`，否则真实读档路径时钟仍是 None。
+    /// 变异：删掉该调用 ⇒ 本条转红。
+    #[test]
+    fn adv_session_start_restores_clock_from_loaded_save() {
+        let src = include_str!("mod.rs");
+        let start = src
+            .find("pub(crate) fn start(")
+            .expect("AdvSession::start 必须存在");
+        let body = &src[start..];
+        let end = body
+            .find("pub(crate) fn handle(")
+            .expect("AdvSession::handle 是 start 之后的下一个入口");
+        let body = &body[..end];
+        // 按「整行语句」匹配（`.trim() == 调用`），不能 `contains`：把调用注释掉
+        // 或写进注释里时 `contains` 仍为真（变异 B 实测假绿）。
+        let call = "driver.restore_save_clock(&loaded.progress);";
+        let call_line = body.lines().position(|l| l.trim() == call);
+        assert!(
+            call_line.is_some(),
+            "AdvSession::start 读档必须实际调用 restore_save_clock（trailer.word/byte → time_minutes）"
+        );
+        let mirror_line = body
+            .lines()
+            .position(|l| l.trim() == "driver.restore_save_mirror(&loaded.progress);")
+            .expect("restore_save_mirror 仍在");
+        let audio_line = body
+            .lines()
+            .position(|l| l.contains("driver.enable_audio()"))
+            .unwrap_or(body.lines().count());
+        assert!(
+            call_line.unwrap() > mirror_line && call_line.unwrap() < audio_line,
+            "时钟恢复要在 driver 首次 advance（首屏）之前"
+        );
     }
 
     #[test]
@@ -22295,7 +22588,9 @@ mod map_mode_tests {
         assert_eq!(map.rows().len(), 3);
         let ids: Vec<u32> = map.rows().iter().map(|r| r.as_ref().map_or(0, |e| e.id)).collect();
         assert_eq!(ids, vec![203, 204, 205], "12:00 时 tbi_02 块0 的三条事件");
-        assert_eq!(map.focus(), Some(4));
+        // ★ docs/141（M2）：原版 ctor `this[4968] = -1` → 初始**无**焦点（显示块级说明）。
+        // M1 曾断言初始焦点 = Some(4)；按原版 0x410CA0/0x4115F0 更正。
+        assert_eq!(map.focus(), None);
         assert!(!scene.busy(), "M1 地图无时间轴：不保活空转（菜单没开）");
 
         // ② 地图在屏：advance() 不再取指；tick 不动 ADV。
@@ -22417,7 +22712,14 @@ mod map_mode_tests {
         assert!(!scene.busy());
         assert_eq!(scene.driver.state().lines, vec!["BEFORE".to_owned()], "地图往返期间旧 ADV 未推进");
         scene.handle(InputEvent::Down);
-        assert_eq!(scene.map.as_ref().unwrap().focus(), Some(5), "回地图后键盘焦点照常移动");
+        // ★ docs/141（M2）：无焦点时 Down 按原版 0x4026E0 从 0 起找第一个可用按钮：
+        // 0 是当前块（&4）→ 1（换块按钮 BLOCK2）。M1 曾因初始焦点 4 而断言 Some(5)。
+        assert_eq!(scene.map.as_ref().unwrap().focus(), Some(1), "回地图后键盘焦点照常移动");
+        // 继续 Tab 过换块按钮 2/3 到事件按钮 4/5（0x4026E0 的焦点环含 0..3 换块按钮）。
+        for _ in 0..4 {
+            scene.map.as_mut().unwrap().handle_tab(false);
+        }
+        assert_eq!(scene.map.as_ref().unwrap().focus(), Some(5), "Tab 走到事件按钮 5");
         // 本测试用默认 state[0]=1 → tbi_01；行 1 的 ID=1、三行 COM 是梅尔优/兰花/薄荷。
         let row = scene.map.as_ref().unwrap().focus_row().expect("焦点行");
         assert_eq!(row.id, 1);

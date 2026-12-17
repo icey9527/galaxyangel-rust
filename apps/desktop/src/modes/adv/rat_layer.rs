@@ -1857,6 +1857,31 @@ impl RatLayer {
         self.anim_flag = ANIM_FLAG_OFF;
     }
 
+    /// 按住 Ctrl（快进）时 `.rat` 时间轴的倍率。
+    ///
+    /// 依据（同类机制，**不是** ADV `.rat` 自己的机器码）：原版所有由 CGMan
+    /// 驱动、自己轮询 Ctrl 的导演，都是把 `UpdateObjects` 的毫秒数乘 10 ——
+    /// 菜单 `0x4127F0`（`dt*10`）、过场 eyecatch `0x40DFF0`（`v8*10`），见
+    /// `docs/128` §1.1 表。`CGRatObj::Update` 单次最多推进 3 tick
+    /// （[`MAX_TICKS_PER_UPDATE`]），所以 ×10 实际效果是「每帧 3 tick」。
+    ///
+    /// ⚠ **ADV 的 `\RatShow`/`\RatClear` 在机器码里没有 Ctrl 缩放**：
+    /// `sub_423550` 状态 18 落 default → `UpdateObjects(dt*1000)` 原样；
+    /// `CGRatObj::Update`（`sub_62094A10`）不轮询键盘。这里是按玩家验收要求
+    /// 补的加速（`docs/140` §三），口径取「同类导演的 ×10」，与机器码有意偏差。
+    pub(crate) const SKIP_SPEEDUP: u32 = 10;
+
+    /// 把这一帧真实毫秒换成喂给 `.rat` 时间轴的毫秒：按住 Ctrl → ×10。
+    ///
+    /// 饱和乘：极端大的 `dt`（卡顿后第一帧 / 测试传 1e9）不会溢出成小数。
+    pub(crate) fn frame_ms(delta_ms: u32, skip_held: bool) -> u32 {
+        if skip_held {
+            delta_ms.saturating_mul(Self::SKIP_SPEEDUP)
+        } else {
+            delta_ms
+        }
+    }
+
     /// 每帧推进：`sub_42A250`（槽表）+ `sub_62094A10`（对象双时间轴）的等价物。
     ///
     /// 机器码（`0x42A250` 逐行）：
@@ -3137,6 +3162,76 @@ mod tests {
         let sc = layer.slots[1].scene.as_ref().expect("淡入完成后必须留着");
         assert_eq!(sc.effect_tick(), 12, "冻结在 fade_in");
         assert!(sc.is_frozen());
+    }
+
+    /// ★ docs/140：按住 Ctrl 时 ADV 的 `.rat` 时间轴 ×10（玩家验收要求）。
+    ///
+    /// 用**真** `pvscr00.rat`（换屏条纹，`fade_in=25 / fade_out=50 / 60fps`，
+    /// 内部就一张 `pveff00.t32` 960×128 从右滑到左）。测的是：
+    ///
+    /// 1. [`RatLayer::frame_ms`]：不按 Ctrl 原样，按住 → ×10；
+    /// 2. 同样 17 ms/帧，正常约 25 帧才到 `fade_in`，按住 Ctrl **10 帧**到
+    ///    （首帧 `bit0` 强制 1 ms 不推进 + 之后每帧 `MAX_TICKS_PER_UPDATE`(3)
+    ///    tick：1 + ⌈25/3⌉ = 10）；播放头最终都冻结在 fade_in=25（不是被硬切成
+    ///    跳到 fade_out）；
+    /// 3. `\RatClear(_,1)` 的淡出段（`SetEffect(2)`：播放头设回 fade_in）同样
+    ///    加速：正常约 25 帧才 `Show(0)`，按住 Ctrl 10 帧。
+    ///
+    /// 变异：把 `frame_ms` 的 `skip_held` 分支删掉（永远返回 `delta_ms`），
+    /// 本测试的 `fast_rest == 10` / `fast_hidden == 10` 立刻变红。
+    #[test]
+    fn ctrl_skip_speeds_up_rat_timeline_x10() {
+        let Some(assets) = real_assets() else { return };
+        assert_eq!(RatLayer::frame_ms(17, false), 17);
+        assert_eq!(RatLayer::frame_ms(17, true), 170, "按住 Ctrl → ×10");
+        assert_eq!(RatLayer::frame_ms(u32::MAX, true), u32::MAX, "饱和乘不溢出");
+
+        let Some(mut normal) = scene_for_test(&assets, "pvscr00.rat") else {
+            return;
+        };
+        let Some(mut fast) = scene_for_test(&assets, "pvscr00.rat") else {
+            return;
+        };
+        let (mut normal_rest, mut fast_rest) = (None, None);
+        for frame in 1..=40u32 {
+            normal.advance(RatLayer::frame_ms(17, false));
+            fast.advance(RatLayer::frame_ms(17, true));
+            if normal_rest.is_none() && normal.is_frozen() {
+                normal_rest = Some(frame);
+            }
+            if fast_rest.is_none() && fast.is_frozen() {
+                fast_rest = Some(frame);
+            }
+        }
+        assert_eq!(normal_rest, Some(25), "正常速度：约 25 帧到 fade_in（余数累积偶尔 +2 tick）");
+        assert_eq!(
+            fast_rest,
+            Some(10),
+            "Ctrl：首帧 bit0(force 1ms) 不推进，之后每帧 3 tick，1 + ⌈25/3⌉ = 10 帧到 fade_in"
+        );
+        assert_eq!(normal.effect_tick(), 25);
+        assert_eq!(fast.effect_tick(), 25, "加速不是跳过动画：仍走到 fade_in 的终点");
+
+        // 淡出段（\RatClear(_,1) → SetEffect(2)）：播放头回 fade_in，再朝 fade_out 走。
+        normal.start_fade_out();
+        fast.start_fade_out();
+        let (mut normal_hidden, mut fast_hidden) = (None, None);
+        for frame in 1..=80u32 {
+            normal.advance(RatLayer::frame_ms(17, false));
+            fast.advance(RatLayer::frame_ms(17, true));
+            if normal_hidden.is_none() && normal.is_hidden() {
+                normal_hidden = Some(frame);
+            }
+            if fast_hidden.is_none() && fast.is_hidden() {
+                fast_hidden = Some(frame);
+            }
+        }
+        assert_eq!(normal_hidden, Some(25), "正常：约 25 帧走完淡出 25 tick 后 Show(0)");
+        assert_eq!(
+            fast_hidden,
+            Some(10),
+            "Ctrl：淡出 25 tick ÷ 3/帧 → 9 帧到 fade_out，第 10 帧 Show(0)"
+        );
     }
 
     /// 造一个「状态机真实、几何真实、像素空壳」的 `RatScene`（测试专用）。

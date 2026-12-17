@@ -11,10 +11,14 @@
 //! | 过滤 `TIME` / `ON_xx` / `OFF_xx` / `P_xx` / 行数 | `sub_40FF90`（12621-12847） | [`filter_rows`]、[`EventRow::passes`] |
 //! | 时钟数字图元 `ADV:0..9=PatN.t32` | `sub_411AC0`/`sub_411BB0`（13739-13883） | [`clock_glyphs`] |
 //!
-//! # 不做（M1）
-//! * `P_xx` 谓词（`sub_40FE80` 未读）——**失败关闭**：带任意 `P_xx` 的行不生效；
-//! * `CHARxx` 的 `Wxx` 值（原版回落到 0x1CC 快照的 dword）——只保留原始串；
-//! * `P_xx` / `CHAR` 小人绘制 / 多块切换（M2）。
+//! # M2 追加
+//! * `BlockDef::face` / `BlockDef::speaker`（`BLOCKn: FACE/SPEAKER`，实测 4 块都没有这两个键 → 0）；
+//! * [`FaceTable`]（`Face.tbl [MINIFACE]`，0x411480 的脸）与 [`PlaceTable`]（`Bg.tbl [PLACE]`，
+//!   0x411970 的「艾尔西…A区」标题图）；
+//! * `P_xx`：`sub_40FE80` 已读清格式（见 [`predicate_holds`]）——**实测 10 张 tbi 表的全部
+//!   键只有 17 种，没有任何 `P_xx`**，所以正式数据里这条路径永远不触发；
+//! * `CHARxx` 的 `Wxx` 值（原版回落到 0x1CC 快照的 dword）仍未接（M3）：只保留原始串，
+//!   小人数只解析**纯数字** CHAR（tbi_01 的那两张表）；
 
 use std::collections::BTreeMap;
 
@@ -155,6 +159,47 @@ impl MapButton {
     pub fn is_disabled_by_flag(&self) -> bool {
         self.flags & 4 != 0
     }
+    /// 原版 `0x402130`（`sub_402130`，伪 C 797-907）：**一个按钮同一帧可以画多张图**。
+    ///
+    /// `focused` = `this[14]`（按钮管理器当前索引，`sub_401CD0` 维护；**永远不会指向 `&4`**）。
+    /// 原版四个数组的显示规则（`0x402130` / `0x402AE0`，逐分支对照）：
+    ///
+    /// | 状态 | `100+i` | `200+i` | `300+i` | `400+i` |
+    /// |---|---|---|---|---|
+    /// | focused、可用（`this[14]==i`） | 总是画 | 画 | 不画 | `flags & 2` 时画 |
+    /// | 非 focused、可用 | 画 | 不画 | 不画 | `flags & 8` 时画 |
+    /// | `&4` 禁用 | 不画 | 不画 | 画 | `flags & 8` 时画 |
+    ///
+    /// 注意 `&0x10` 只影响「hovered 分支的 100+i」——那一支只在 `flags & 4 == 0` 时到达，
+    /// 所以对本表的数据（`0x12` 事件按钮）没有可见差别。
+    /// 空槽（`0x410CA0` 13226-13231）在原版会把 `flags[4+row]` **整个改写成 4**
+    /// → 只走 300+i 那一列；这里用 `disabled = true` 表达同一结果。
+    pub fn visible_sprites(&self, focused: bool, disabled: bool) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut push = |slot: usize| {
+            if let Some(n) = self.sprites[slot].as_deref() {
+                out.push(n);
+            }
+        };
+        if disabled {
+            push(2); // 300+i
+            if self.flags & 8 != 0 {
+                push(3); // 400+i
+            }
+        } else if focused {
+            push(0); // 100+i（底图）
+            push(1); // 200+i（悬停图叠在 100+i 上，图头 priority 大 1）
+            if self.flags & 2 != 0 {
+                push(3);
+            }
+        } else {
+            push(0);
+            if self.flags & 8 != 0 {
+                push(3);
+            }
+        }
+        out
+    }
 }
 
 /// `map.tbl [BLOCKn]` 一块。
@@ -172,6 +217,11 @@ pub struct BlockDef {
     pub buttons: Vec<MapButton>,
     /// 块级三行说明（`[BLOCKn] COM_1..3`）。
     pub com: [String; 3],
+    /// 块级 `FACE`（`0x4115F0` a3<4 或 a3>=BTNMAX 分支的 `GetIntFromKey(..., aFace)`）。
+    /// 实测 4 个 BLOCK 都没有这个键 → 0（原版 `0x411480(0)` = 关掉 MINIFACE）。
+    pub face: u32,
+    /// 块级 `SPEAKER`（同上；实测 4 个 BLOCK 都没有 → 0）。
+    pub speaker: u32,
     /// `11xx..16xx` 坐标表（key = 4 位数字后缀，value = 逗号分隔的整数）。
     /// M1 只解析；小人绘制是 M2。
     pub chara_coords: BTreeMap<u32, Vec<i32>>,
@@ -257,6 +307,8 @@ impl MapTable {
             for (k, slot) in com.iter_mut().enumerate() {
                 *slot = entry_text(&tbl, &section, &format!("COM_{}", k + 1)).unwrap_or_default();
             }
+            let face = entry_int(&tbl, &section, "FACE").unwrap_or(0).max(0) as u32;
+            let speaker = entry_int(&tbl, &section, "SPEAKER").unwrap_or(0).max(0) as u32;
             let mut chara_coords = BTreeMap::new();
             for e in tbl.entries_in(&section) {
                 let Some(num) = e.name.and_then(parse_coord_key) else {
@@ -278,6 +330,8 @@ impl MapTable {
                 path: entry_text(&tbl, &section, "PATH").unwrap_or_else(|| map_path.clone()),
                 buttons,
                 com,
+                face,
+                speaker,
                 chara_coords,
             });
         }
@@ -295,6 +349,98 @@ impl MapTable {
         self.blocks.iter().find(|b| b.block_no == block_no)
     }
 }
+
+/// `Face.tbl [MINIFACE]`（`0x411480`，伪 C 13521-13561）：
+/// `PATH` = `dat\gadat031.pak+`；键是 `"%03d"` 格式的 FACE 号（tbi 的 `FACE=22` → `"022"`），
+/// 值是脸图名（`paf02_02.t32`，102×120）。`FACE=0` → 不画（`0x411480` 开头 `if (!a2) return`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FaceTable {
+    pub path: String,
+    /// 键 = 原始 3 位字符串（`"001"`, `"022"` …），值 = 图名。
+    pub miniface: BTreeMap<String, String>,
+}
+
+impl FaceTable {
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let tbl = fmt_tbl::Iidx::parse(bytes).map_err(|e| format!("Face.tbl 解析失败：{e}"))?;
+        let mut miniface = BTreeMap::new();
+        for e in tbl.entries_in("MINIFACE") {
+            let Some(name) = e.name else { continue };
+            if name.eq_ignore_ascii_case("PATH") {
+                continue;
+            }
+            let v = text(e.value);
+            if !v.is_empty() {
+                miniface.insert(name.to_string(), v);
+            }
+        }
+        Ok(Self {
+            path: entry_text(&tbl, "MINIFACE", "PATH").unwrap_or_default(),
+            miniface,
+        })
+    }
+
+    /// `0x411480`：`wsprintf("%03d", face)` → `GetStrFromKey(MINIFACE, key)`。
+    /// `face == 0` → `None`（原版 `if (!a2) return 0` 关掉脸）。
+    pub fn resolve(&self, face: u32) -> Option<&str> {
+        if face == 0 {
+            return None;
+        }
+        self.miniface.get(&format!("{face:03}")).map(String::as_str)
+    }
+}
+
+/// `Bg.tbl [PLACE]`（`0x411970`，伪 C 13702-13737）：
+/// `PATH` = `dat\gadat032.pak+`；键是 `"%03d"` 的 **BLOCKNO**（`0..3`）→ 地名标题图
+/// （`Pap000i.t32` … `Pap003i.t32`，177×15 @(39,20)，内容是「艾尔西欧鲁 A区」…）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlaceTable {
+    pub path: String,
+    /// 原始 3 位键 → 图名。
+    pub place: BTreeMap<String, String>,
+}
+
+impl PlaceTable {
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let tbl = fmt_tbl::Iidx::parse(bytes).map_err(|e| format!("Bg.tbl 解析失败：{e}"))?;
+        let mut place = BTreeMap::new();
+        for e in tbl.entries_in("PLACE") {
+            let Some(name) = e.name else { continue };
+            if name.eq_ignore_ascii_case("PATH") {
+                continue;
+            }
+            let v = text(e.value);
+            if !v.is_empty() {
+                place.insert(name.to_string(), v);
+            }
+        }
+        Ok(Self {
+            path: entry_text(&tbl, "PLACE", "PATH").unwrap_or_default(),
+            place,
+        })
+    }
+
+    /// `0x411970`：`wsprintf("%03d", blockno)` → `GetStrFromKey(PLACE, key)`。
+    pub fn resolve(&self, block_no: u32) -> Option<&str> {
+        self.place.get(&format!("{block_no:03}")).map(String::as_str)
+    }
+}
+
+/// `sub_40FE80`（伪 C 12556-12619）：`P_xx` 谓词串 = `"<LHS>,<op><sep><RHS>"`。
+///
+/// * LHS：`sub_40FC60(this, 串)` 求值——串首字符忽略，`atoi(串+1)` 为选择子：
+///   `1..3` → `*(game+776)+636` 的 3 个 dword；否则按 48 字节记录表
+///   `*(game+776)+732..736` 取 `record[(n-4)/9]` 的字段（n=4..12/13..21/…/56+）；
+/// * `v3[1]` = 比较符数字 `'0'..'5'` → `==, !=, <=, >=, <, >`（其他按 `>`）；
+/// * `v3[2]` 是分隔符（被跳过，原版不校验）；`v3+3` 起是 RHS——首字符是数字或 `-` →
+///   直接 `atoi`，否则同样交给 `sub_40FC60`。
+///
+/// **本移植不接 `P_xx`**：实测 `tbi_01..tbi_10` 的所有键只有 17 种
+/// （`CHAR01..06, COM_1..3, FACE, ID, OFF_01..02, ON_01..02, SPEAKER, TIME`），
+/// **没有任何 `P_xx`**；且 `sub_40FC60` 的取值源（`game+776+636` 与 `+732` 的 48B 记录表）
+/// 属于 0x1CC 快照域，我方尚未接（M3）。`EventRow::passes` 保持失败关闭。
+pub const PREDICATE_FORMAT_EVIDENCE: &str =
+    "sub_40FE80: \"<LHS>,<op><sep><RHS>\"; op 0..5 = ==,!=,<=,>=,<,>; LHS/RHS 经 sub_40FC60 取值; 实测 tbi_01..10 无 P_xx 键";
 
 /// `11xx..16xx` 坐标表键：4 位数字、首位 `1`、第二位 `1..=6`、末位 0..=9。
 fn parse_coord_key(key: &str) -> Option<u32> {

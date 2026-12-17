@@ -6086,3 +6086,351 @@ fn overlay_dialog_draws_exactly_one_cursor_and_tracks_the_real_pointer() {
         "ADV 阶段也要把指针坐标喂窗口级 CursorLayer（叠层首帧位置不跳）"
     );
 }
+
+// ---------------- 读档确认后的黑场淡出（docs/139） ----------------
+
+/// ★ 读档确认后：SAVELOAD 界面必须先播 `SetEffect(2)` 淡出到全黑
+/// （`pfeff00.PRM` 在 t=49 到不透明黑），到 `fade_out=50` 播完才交出 `loaded_save`。
+///
+/// 原版证据：`sub_415B00`（LoadSlot）末尾 `sub_415EC0` 对主 `.rat` 发
+/// `SetEffect(2, 0)`（从 `fade_in` 跳到 `fade_out`）；直到 `.rat` 的 `18501`
+/// 且 `IsShow==0`，`sub_416030` 才发请求建 ADV 节点（见 docs/139 §1）。
+///
+/// 这里在无 GPU 的状态层钉住：
+/// * 确认读档的当帧 `take_loaded_save() == None`（以前这里直接返回 Some → 硬切）；
+/// * 淡出期间逐帧 `tick` 17→50、中途有半透明黑遮罩（渐黑）、始终不交包、不置退出位；
+/// * `tick=50` 全屏不透明黑；`finish_exit_fade()`（`apply_pending` 的无 GPU 尾段）
+///   才把 `loaded_save` 交出去，且不置 `exit_requested` / `new_game_requested`。
+#[test]
+fn saveload_load_confirm_fades_to_black_before_handing_out_loaded_save() {
+    use super::dialog::{DialogAction, DialogResolution};
+    use super::saveload;
+    use super::state::{ExitFadeOutcome, SceneState};
+
+    let Some(assets) = real_assets() else { return };
+    let dir = layer2_dir("saveload_load_fade");
+
+    let snapshot = saveload::make_minimal_progress_snapshot(
+        saveload::now_as_save_time(),
+        2,
+        fmt_save::SaveProgressMark {
+            chapter: 1,
+            summary_key: 10,
+            scene_no: 102,
+        },
+        &[1, 5, 9, 300],
+    );
+    saveload::write_slot(&dir, 0, &snapshot).expect("写测试存档");
+
+    let mut state = SceneState::new(real_scene(&assets, "pfscr00.rat"), None, true)
+        .with_save_dir(&dir)
+        .with_silent_audio();
+    state.enter_submode();
+    // 先播完入场（0 → fade_in=17）。
+    let mut guard = 0;
+    while state.entrance_in_progress() {
+        state.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 200, "入场时间轴没有推进（死循环）");
+    }
+    assert_eq!(state.tick_for_test(), 17, "入场播完停在 rest_tick=17");
+    assert!(!state.playing_for_test(), "入场播完已停驻");
+
+    // 玩家在确认弹窗上点了「是」（原版：弹窗 `SetEffect(2)` 播完后执行 `LoadSlot`）。
+    state.apply_dialog_resolution_modal(DialogResolution::Confirmed(DialogAction::LoadSlot {
+        slot: 0,
+    }));
+
+    // ① 不许立刻交包：先进 `SetEffect(2)` 淡出。
+    assert!(
+        state.take_loaded_save().is_none(),
+        "确认读档的当帧不得交出读档数据包（必须先播黑场淡出）"
+    );
+    assert!(state.is_fading_out(), "确认读档后必须进入 SetEffect(2) 退场");
+    assert!(
+        state.is_fading_out_to_exit(),
+        "淡出期间 pending_exit 必须挂起"
+    );
+    assert!(
+        state.waiting_for_exit_fade_for_test(),
+        "tick=17 < fade_out=50，必须先等淡出播完"
+    );
+    assert_eq!(
+        state.exit_fade_tick_for_test(),
+        50,
+        "pfscr00.rat 的 fade_out = 50"
+    );
+    assert!(state.playing_for_test(), "淡出期间时间轴必须继续推进");
+    assert!(!state.take_exit_request(), "读档不置退出位");
+    assert!(!state.take_new_game_request(), "读档不置新游戏位");
+
+    // ② 逐帧推进：tick 单调到 50；期间不交包、不退出；中途能看到半透明黑遮罩。
+    let mut frames = 0;
+    let mut saw_partial_black = false;
+    let mut previous = state.tick_for_test();
+    while state.waiting_for_exit_fade_for_test() {
+        state.advance_by(1.0 / 60.0);
+        frames += 1;
+        assert!(frames < 200, "淡出时间轴没有推进（死循环）");
+        let now = state.tick_for_test();
+        assert!(now >= previous, "tick 不得倒退（{previous}→{now}）");
+        previous = now;
+        assert!(
+            state.take_loaded_save().is_none(),
+            "tick={now} 淡出没播完不许交出读档包"
+        );
+        assert!(
+            !state.take_exit_request(),
+            "tick={now} 淡出期间不许置退出位"
+        );
+        let frame = state.sprites();
+        for s in solid_sprites(&frame) {
+            if let Some([0, 0, 0, a]) = s.solid {
+                if a > 0 && a < 0xFF {
+                    saw_partial_black = true;
+                }
+            }
+        }
+    }
+    assert!(frames > 0, "必须真的播过淡出帧（不能一确认就切）");
+    assert_eq!(state.tick_for_test(), 50, "淡出终点 = fade_out = 50");
+    assert!(
+        saw_partial_black,
+        "淡出中途必须看到半透明黑遮罩（渐黑，不是瞬黑）"
+    );
+
+    // ③ 到 50：全屏遮罩已是不透明黑；打包仍要等 `apply_pending` 的收尾。
+    let end_frame = state.sprites();
+    let end_solids = solid_sprites(&end_frame);
+    assert!(
+        end_solids.iter().any(|s| s.solid == Some([0, 0, 0, 0xFF])),
+        "tick=50 必须是全屏不透明黑（实际 solids={:?}）",
+        end_solids.iter().map(|s| s.solid).collect::<Vec<_>>()
+    );
+    assert!(
+        state.take_loaded_save().is_none(),
+        "交出发生在 apply_pending 收尾（finish_exit_fade）"
+    );
+
+    // ④ `apply_pending` 里 `waiting_for_exit_fade()` 为 false 后调用的就是这一步：
+    assert_eq!(
+        state.finish_exit_fade(),
+        ExitFadeOutcome::LoadDelivered,
+        "淡出播完 → 交出读档"
+    );
+    let loaded = state
+        .take_loaded_save()
+        .expect("淡出播完后必须交出一份读档数据包");
+    assert_eq!(loaded.slot, 0);
+    assert!(
+        !state.take_exit_request(),
+        "读档不许置窗口退出位（宿主读到 loaded_save 就切 ADV）"
+    );
+    assert!(!state.take_new_game_request(), "读档不许置新游戏位");
+    assert!(
+        !state.is_fading_out_to_exit(),
+        "收尾后 pending_exit 必须清掉"
+    );
+    assert!(state.take_loaded_save().is_none(), "读一次就清位");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ★ 源码护栏（docs/139）：
+/// * `DialogAction::LoadSlot` 成功分支必须走 `pending_exit` + `begin_fade_out`
+///   （`should_fade_to_black()` 门控；`play_anims=false` 的合成测试才直接交包）；
+/// * `finish_exit_fade` 里读档分支排在 `new_game` / `exit_requested` 之前；
+/// * `apply_pending` 的 `pending_exit` 分支必须调 `finish_exit_fade()`；
+/// * 宿主 `windowed_game` 的 Title/Overlay 两支仍以 `take_loaded_save()` 先于
+///   `take_exit_request()`（读档只切 ADV，不关窗）。
+#[test]
+fn saveload_load_goes_through_the_exit_fade_channel() {
+    let state_src = include_str!("state.rs");
+    let arm = slice_between(
+        state_src,
+        "DialogAction::LoadSlot { slot } => {",
+        "DialogAction::SaveSlot { slot, overwrite } => {",
+    );
+    assert!(
+        arm.contains("if self.should_fade_to_black() {"),
+        "LoadSlot 成功分支必须先用 should_fade_to_black() 门控"
+    );
+    assert!(
+        arm.contains("self.pending_load_save = Some(loaded);"),
+        "必须把读档结果先寄存到 pending_load_save 等淡出播完"
+    );
+    assert!(
+        arm.contains("self.pending_exit = true;"),
+        "必须挂起 pending_exit（与退出/新游戏同一条 SetEffect(2) 淡出通道）"
+    );
+    assert!(
+        arm.contains("self.begin_fade_out();"),
+        "必须起播 SetEffect(2) 淡出（时间轴从 fade_in 往 fade_out）"
+    );
+    assert!(
+        !arm.contains("self.exit_requested = true;"),
+        "读档绝不能置 exit_requested（否则宿主会关窗）"
+    );
+
+    let fin = slice_between(
+        state_src,
+        "pub(super) fn finish_exit_fade(&mut self) -> ExitFadeOutcome {",
+        "    /// 若排着换场请求，就现在换掉。",
+    );
+    let load = fin
+        .find("if let Some(loaded) = self.pending_load_save.take() {")
+        .expect("finish_exit_fade 必须先消费 pending_load_save");
+    let new_game = fin
+        .find("if was_new_game {")
+        .expect("finish_exit_fade 仍有新游戏分支");
+    let quit = fin
+        .find("self.exit_requested = true;")
+        .expect("finish_exit_fade 仍有退出分支");
+    assert!(
+        load < new_game && new_game < quit,
+        "finish_exit_fade 的顺序必须是 读档 → 新游戏 → 退出（读档不许落到 exit_requested）"
+    );
+    assert!(
+        fin[load..new_game].contains("return ExitFadeOutcome::LoadDelivered;"),
+        "读档分支必须提前 return LoadDelivered"
+    );
+
+    let apply = slice_between(
+        state_src,
+        "        if self.pending_exit {\n            if self.waiting_for_exit_fade() {",
+        "        let Some(ref _jump_ref) = self.pending else {",
+    );
+    assert!(
+        apply.contains("match self.finish_exit_fade() {"),
+        "apply_pending 的 pending_exit 收尾必须调 finish_exit_fade()"
+    );
+    assert!(
+        apply.contains("ExitFadeOutcome::LoadDelivered | ExitFadeOutcome::NewGame =>"),
+        "读档/新游戏收尾只返回 Nothing（不释放贴图、不置退出位）"
+    );
+    assert!(
+        apply.contains("ExitFadeOutcome::Quit =>"),
+        "只有退出分支才释放贴图并返回 Freed"
+    );
+
+    let host = include_str!("mod.rs");
+    let title = slice_between(
+        host,
+        "GamePhase::Title { state, bgm } => {",
+        "GamePhase::Adv(session) => {",
+    );
+    let take = title
+        .find("if let Some(loaded) = state.take_loaded_save() {")
+        .expect("Title 宿主仍要消费 take_loaded_save()");
+    let exit = title
+        .find("if state.take_exit_request() {")
+        .expect("Title 宿主仍有 take_exit_request() 分支");
+    assert!(
+        exit < take,
+        "Title 宿主先看退出位、再看读档包（读档不置退出位 → 必落到读档分支）"
+    );
+    assert!(
+        title[take..].contains("PhaseTransition::StartAdv {"),
+        "标题读档 → StartAdv（同窗切 ADV）"
+    );
+    let overlay_start = host
+        .find("GamePhase::Overlay {\n                parent: OverlayParent::Adv,")
+        .expect("Overlay 阶段分支必须存在");
+    let overlay = &host[overlay_start..];
+    let oload = overlay
+        .find("if let Some(loaded) = state.take_loaded_save() {")
+        .expect("Overlay 宿主仍要消费 take_loaded_save()");
+    let oexit = overlay
+        .find("} else if let Some(exit) = state.take_overlay_exit() {")
+        .expect("Overlay 宿主仍有 take_overlay_exit() 分支");
+    assert!(
+        oload < oexit,
+        "Overlay 宿主先看读档包、再看 overlay 退出"
+    );
+    assert!(
+        overlay[oload..oexit].contains("PhaseTransition::OverlayLoadSave {"),
+        "叠层读档 → OverlayLoadSave（替换当前 ADV 会话）"
+    );
+}
+
+/// ★ 同一根因（docs/139 §3）：游戏内 CONFIG 是 `OpenAdvOverlay` 建的根叠层
+/// （`history` 空）。`close_config()` 以前在空栈分支直接 `exit_requested = true`
+/// → 宿主当帧 `OverlayBackToAdv`，`poscr01..04.rat` 没播 `SetEffect(2)`
+/// （`fade_out=55`，遮罩 `poeff00.prm` 在 t=52 到不透明黑）就硬切回 ADV。
+/// 现在与 SAVELOAD 根叠层 Esc 同一条通道：先播退场到黑，再报 `BackToParent`。
+#[test]
+fn overlay_config_close_fades_out_before_returning_to_parent() {
+    use super::state::{ExitFadeOutcome, OverlayExit, SceneState};
+
+    let Some(assets) = real_assets() else { return };
+    let mut state =
+        SceneState::new(real_scene(&assets, "poscr01.rat"), None, true).with_silent_audio();
+    state.set_overlay_mode(true);
+    state.enter_submode();
+    let mut guard = 0;
+    while state.entrance_in_progress() {
+        state.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 400, "CONFIG 入场没有推进（死循环）");
+    }
+    let rest = state.rest_tick_for_test();
+    let fade_end = state.exit_fade_tick_for_test();
+    assert_eq!(rest, 27, "poscr01.rat rest = fade_in = 27");
+    assert_eq!(fade_end, 55, "poscr01.rat fade_out = 55");
+    assert!(
+        fade_end > rest,
+        "前提：poscr01.rat 的 fade_out({fade_end}) 必须晚于 rest({rest})"
+    );
+
+    // `on_config_button` 的 ConfirmAndSave / CancelAndRevert 都只做
+    // 「记下待写/待还原 → 调 close_config()」，这里直接打后者。
+    state.close_config_for_test();
+    assert!(
+        state.is_fading_out(),
+        "游戏内 CONFIG 关闭必须进 SetEffect(2) 退场（不许当帧硬切）"
+    );
+    assert!(
+        state.waiting_for_exit_fade_for_test(),
+        "tick=27 < fade_out=55，必须等退场播完"
+    );
+    assert_eq!(
+        state.take_overlay_exit(),
+        None,
+        "退场没播完不许交出 BackToParent"
+    );
+
+    let mut frames = 0;
+    let mut previous = state.tick_for_test();
+    while state.waiting_for_exit_fade_for_test() {
+        state.advance_by(1.0 / 60.0);
+        frames += 1;
+        assert!(frames < 400, "CONFIG 退场没有推进（死循环）");
+        let now = state.tick_for_test();
+        assert!(now >= previous, "tick 不得倒退（{previous}→{now}）");
+        previous = now;
+        assert_eq!(
+            state.take_overlay_exit(),
+            None,
+            "tick={now} 退场期间不许提前交出去向"
+        );
+    }
+    assert!(frames > 0, "必须真的播过退场帧");
+    assert_eq!(state.tick_for_test(), fade_end, "退场终点 = fade_out = 55");
+    let frame = state.sprites();
+    assert!(
+        solid_sprites(&frame)
+            .iter()
+            .any(|s| s.solid == Some([0, 0, 0, 0xFF])),
+        "退场最后一帧必须是全屏不透明黑（poeff00.prm 遮罩）"
+    );
+    assert_eq!(
+        state.finish_exit_fade(),
+        ExitFadeOutcome::Quit,
+        "叠层根场景置退出位（由宿主 take_overlay_exit 转成 OverlayExit）"
+    );
+    assert_eq!(
+        state.take_overlay_exit(),
+        Some(OverlayExit::BackToParent),
+        "播完退场才回报 BackToParent（宿主 → OverlayBackToAdv 接回挂起的 ADV）"
+    );
+}

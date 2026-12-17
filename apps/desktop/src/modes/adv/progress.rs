@@ -132,15 +132,35 @@ impl SaveData {
     ///
     /// `mirror` 覆盖 `head28` / `blob` / 6×48B 记录；`chapter` 只有在镜像里
     /// **没有** `w098` 时才使用（原版 `head28[0]` 的唯一来源就是 `w098`）。
+    ///
+    /// # 快照只能来自当前活状态（docs/138）
+    ///
+    /// `self` 是会话的 `SaveData`。**读过档**的会话里它带着文件里那一次的
+    /// `record.var1`（61124B 场景页快照）/ `record.var2`（380B 续播 PC）与
+    /// `trailer.word/byte`（全局时钟）—— 这些是「上一次读档」的现场，不是当前进度。
+    /// 本移植目前还没有把当前现场重新写成 `var1/var2`（docs/114 §5、docs/116 §8），
+    /// 若在这里照抄 `self.record.var1/var2`，读档→继续玩→存档就会把**第一次读档**
+    /// 的那一屏/那个 PC 原样写进新档（玩家报的「存的是我第 1 次读档的记录」）。
+    /// 所以：
+    /// * `var1` / `var2` 一律清空（→ 小档路径：`w101 → id.tbl → CODE` 续播）；
+    /// * 时钟由调用方传入的实时 `clock_minutes`（`AdvState::time_minutes`）写进
+    ///   `trailer.word/byte`（原版 `SaveData+0x278` 三字节），不沿用读档旧值。
+    ///
+    /// `flg` 也由调用方从当前 VM 导出；`head28/blob/records` 来自实时镜像。
     pub(crate) fn to_progress_save_with_mirror(
         &self,
         now: SaveTime,
         chapter: Option<u32>,
         flg: [u8; FLG_BYTES],
         mirror: &SaveMirror,
+        clock_minutes: Option<i32>,
     ) -> ProgressSave {
         let mut data = self.clone();
         mirror.apply_to(&mut data);
+        // 读档遗留的现场快照不属于当前进度，不能当当前态再写盘（见方法文档）。
+        data.record.var1.clear();
+        data.record.var2.clear();
+        data.trailer.set_clock_minutes(clock_minutes);
         let chapter = if data.head28[0] != 0 { None } else { chapter };
         data.to_progress_save(now, chapter, flg)
     }
@@ -353,7 +373,7 @@ mod tests {
             millisecond: 957,
         };
         let data = SaveData::default();
-        let db = data.to_progress_save_with_mirror(now, Some(9), [0u8; FLG_BYTES], &m);
+        let db = data.to_progress_save_with_mirror(now, Some(9), [0u8; FLG_BYTES], &m, None);
         assert_eq!(db.unknown_18[0], 3, "镜像 head[0]=w098 优先于 chapter 参数");
         assert_eq!(db.unknown_18[1], 35);
         assert_eq!(db.unknown_18[2], 400);
@@ -426,6 +446,7 @@ mod tests {
             None,
             flg,
             d1.save_mirror(),
+            d1.state().time_minutes,
         );
         let disk = fmt_save::Save::Progress(Box::new(progress.clone())).encode();
         let decoded = fmt_save::Save::decode(&disk).expect("Z0+GAP0 解回");
@@ -442,5 +463,87 @@ mod tests {
         assert_eq!(d2.var("w101"), 500);
         assert_eq!(d2.var("w102"), 45);
         assert_eq!(d2.var("w028"), 99);
+    }
+
+    /// docs/138：读档后的 `SaveData` 里躺着**上一次读档的** `var1`/`var2`（那一屏 + 那个 PC）
+    /// 和旧时钟。快照若原样克隆它们，读档→继续玩→存档就会把旧记录写进新档。
+    /// 本测钉住：快照清空 `var1/var2`、时钟取实时 `clock_minutes`、
+    /// `head28/blob/records/flg` 取当前镜像与当前 flag 导出。
+    #[test]
+    fn snapshot_after_load_drops_loaded_record_and_writes_live_clock() {
+        let mut stale_rec = ProgressRecord::default();
+        stale_rec.flg_set(1); // 旧档的 flag，当前进度里已清掉
+        stale_rec.var1 = vec![0xAB; fmt_save::VAR1_SNAPSHOT_LEN];
+        stale_rec.var2 = fmt_save::build_resume_header("0101.scn", 1234, &[]).to_bytes();
+        assert_eq!(stale_rec.var2.len(), fmt_save::RESUME_HEADER_LEN);
+        let mut stale_trailer = ProgressTrailer::default();
+        stale_trailer.word = 1 | (2 << 8); // day 1 / 02:xx
+        stale_trailer.byte = 34;
+        stale_trailer.blob = [0xEE; 92];
+        stale_trailer.records[0] = [0xEE; 48];
+        let loaded = ProgressSave {
+            time: SaveTime::default(),
+            block1_len: 28,
+            unknown_18: [1, 10, 101, 0, 0, 0, 0],
+            record_len: 460,
+            record: stale_rec,
+            after_record: stale_trailer.to_bytes(),
+        };
+        // 读档：SaveData 吃进整份旧记录（含 var1/var2/旧时钟）。
+        let data = SaveData::from_progress(&loaded);
+        assert_eq!(data.record.var1.len(), fmt_save::VAR1_SNAPSHOT_LEN);
+        assert_eq!(data.trailer.word, stale_trailer.word);
+
+        // 读档后继续玩：换章 w098=5、新标题键 w102=55、新剧本号 w101=502、
+        // w024→blob、w027→records；旧 flag 清掉、新 flag 42 置位；时钟走到 day 1 09:30。
+        let mut live = SaveMirror::new();
+        live.apply_write(98, 5);
+        live.apply_write(102, 55);
+        live.apply_write(101, 502);
+        live.apply_write(24, 77);
+        live.apply_write(27, 8);
+        let mut flg = [0u8; FLG_BYTES];
+        flg[42 / 8] |= 1 << (42 % 8);
+        let live_clock = 1 * 1440 + 9 * 60 + 30;
+        let now = SaveTime {
+            year: 2026,
+            month: 12,
+            day_of_week: 4,
+            day: 17,
+            hour: 23,
+            minute: 50,
+            second: 0,
+            millisecond: 0,
+        };
+        let snap = data.to_progress_save_with_mirror(now, Some(1), flg, &live, Some(live_clock));
+
+        assert_eq!(snap.time, now, "墙钟时间 = 存盘当时");
+        assert_eq!(snap.unknown_18[0..3], [5, 55, 502], "换章后 head28 取当前镜像");
+        assert_eq!(snap.record.flg_set_ids(), vec![42], "flag 取当前 VM 导出");
+        assert!(
+            snap.record.var1.is_empty() && snap.record.var2.is_empty(),
+            "不得把读档遗留的 var1/var2（旧页/旧 PC）写进新档"
+        );
+        assert!(
+            fmt_save::ResumeState::parse(&snap.record.var2).is_none(),
+            "新档不得再声称有旧的续播状态"
+        );
+        let tr = snap.trailer().expect("结构化尾部");
+        assert_eq!(tr.word, 1 | (9 << 8), "word = day | hour<<8（当前时钟）");
+        assert_eq!(tr.byte, 30, "byte = minute（当前时钟）");
+        assert_eq!(tr.clock_minutes(), Some(live_clock));
+        assert_ne!(tr.word, stale_trailer.word, "不能是读档时的旧时钟");
+        assert_ne!(tr.byte, stale_trailer.byte);
+        assert_eq!(tr.blob[0], 77, "blob 取当前镜像（w024）");
+        assert_eq!(tr.records[0][0], 8, "records 取当前镜像（w027）");
+        // 往返 GAP0 字节后仍成立
+        let back = ProgressSave::parse(&snap.to_bytes()).expect("快照可解析");
+        assert_eq!(back, snap);
+
+        // 未改时钟（None）→ 三字节清零，而不是沿用读档文件里的旧时钟。
+        let fresh = data.to_progress_save_with_mirror(now, Some(1), flg, &live, None);
+        let tr2 = fresh.trailer().unwrap();
+        assert_eq!((tr2.word, tr2.byte), (0, 0));
+        assert_eq!(tr2.clock_minutes(), None);
     }
 }
