@@ -5476,3 +5476,399 @@ fn overlay_back_to_adv_forwards_the_dialog_result_to_the_suspended_adv() {
         "EyecatchScene::tick 必须按 dialog 结果门控 SetEffect(2)（取消 = 2 不淡出）"
     );
 }
+
+// ---------------------------------------------------------------------------
+// docs/132 · SAVELOAD 选中状态（%sf 高亮）：默认选中槽 / 悬停 / 方向键
+//
+// 真发行数据下 `pffbt00..10.t32` 只有 常态 / `%sf` / `%sb`，**没有 `%sl`**。
+// 原版 Init 用 `LockRatButton(当前槽, 1)` 标记默认选中槽，缺 `%sl` 时该调用在
+// 0x620930C4..C9 直接返回 0 → 选中态没有任何可见表现。本组测试钉住：
+// 1) 真实 .rat / 容器的变体名与贴图矩；
+// 2) 入场时默认槽（LOAD=最新、SAVE=第一个空槽）用 `%sf` 变体高亮；
+// 3) 方向键跳过被禁用的空槽；悬停/移出时高亮跟随并保留在「当前选中槽」。
+// ---------------------------------------------------------------------------
+
+fn selection_save_time(hour: u16, minute: u16) -> fmt_save::SaveTime {
+    fmt_save::SaveTime {
+        year: 2026,
+        month: 12,
+        day_of_week: 4,
+        day: 17,
+        hour,
+        minute,
+        second: 0,
+        millisecond: 0,
+    }
+}
+
+fn write_selection_slot(dir: &std::path::Path, slot: usize, hour: u16, minute: u16) {
+    use super::saveload;
+    let snapshot = saveload::make_minimal_progress_snapshot(
+        selection_save_time(hour, minute),
+        2,
+        fmt_save::SaveProgressMark {
+            chapter: 1,
+            summary_key: 10,
+            scene_no: 102,
+        },
+        &[1, 5, 9, 300],
+    );
+    saveload::write_slot(dir, slot, &snapshot).expect("写测试存档");
+}
+
+/// 真 `.rat` + 真变体上传的**无 GPU** 版本：[`real_scene`] 的骨架 +
+/// 与 `load_button_variants` 相同的变体装载规则（句柄从 5000 递增，便于一眼认出 `%sf/%sl/%sb`）。
+fn real_saveload_scene_with_variants(
+    assets: &Assets,
+    rat_name: &str,
+) -> (
+    super::load::LoadedScene,
+    std::collections::BTreeMap<(String, char), rt_gfx::TextureId>,
+) {
+    use std::collections::BTreeMap;
+
+    use rt_gfx::TextureId;
+
+    use super::load::{read_variant_texture, BUTTON_VARIANT_SUFFIXES};
+
+    let mut scene = real_scene(assets, rat_name);
+    let names: Vec<String> = rt_rat_scene::collect_textures(&scene.rat);
+    let read_origin = |name: &str| -> Option<(i32, i32)> {
+        let bytes = assets.read_path(name).ok()?;
+        if bytes.len() < 0x14 {
+            return None;
+        }
+        Some((
+            i32::from_le_bytes(bytes[0x0C..0x10].try_into().ok()?),
+            i32::from_le_bytes(bytes[0x10..0x14].try_into().ok()?),
+        ))
+    };
+    for name in &names {
+        if let Some((ox, oy)) = read_origin(name) {
+            scene.origins.insert(name.to_ascii_lowercase(), (ox, oy));
+        }
+    }
+    let mut loaded = BTreeMap::new();
+    let mut next = 5000u32;
+    for name in &names {
+        for suffix in BUTTON_VARIANT_SUFFIXES {
+            // 与 `load_button_variants` 同一条规则：容器里没有的变体就是没有（返回 Err）。
+            if let Ok(Some((vn, vw, vh))) = read_variant_texture(assets, name, suffix) {
+                let id = TextureId(next);
+                next += 1;
+                scene.table.insert(&vn, vw, vh);
+                scene
+                    .variant_ids
+                    .insert((name.to_ascii_lowercase(), suffix), (id, vw, vh));
+                if let Some((ox, oy)) = read_origin(&vn) {
+                    scene.origins.insert(vn.to_ascii_lowercase(), (ox, oy));
+                }
+                loaded.insert((name.to_ascii_lowercase(), suffix), id);
+            }
+        }
+    }
+    (scene, loaded)
+}
+
+/// 这一帧提交出去的**槽位 `%sf` 高亮**：返回亮起的槽号（按 `pffbtNNf.t32` 的句柄逐个对）。
+///
+/// 不按「句柄 >= 5000」筛：LOAD 模式里被禁用的空槽会正常提交 `%sb`（与常态同图，肉眼空白），
+/// 它们也是 5000+ 的变体句柄，不能算成高亮。
+fn lit_slot_focus(
+    sprites: &[rt_gfx::SpriteDraw],
+    variants: &std::collections::BTreeMap<(String, char), rt_gfx::TextureId>,
+) -> Vec<usize> {
+    (0..11)
+        .filter(|slot| {
+            variants
+                .get(&(format!("pffbt{slot:02}.t32"), 'f'))
+                .is_some_and(|id| sprites.iter().any(|s| s.solid.is_none() && s.texture == *id))
+        })
+        .collect()
+}
+
+/// 真发行数据：11 个槽位的 `f` 变体全在（510×27），`b` 全在（510×27），
+/// 但 **`%sl` 一个都没有**（`pffbt00l.t32`..`pffbt10l.t32` 在所有容器里都不存在）。
+///
+/// 这正是「LockRatButton 选中的槽没有可见高亮」的根因（机器码 `0x620930C4`：
+/// `%sl == NULL → ret 0`）。若哪天数据里出现了 `%sl`，本条红 —— 那时要重新评估
+/// `overlay_button_draw` 的 `%sf` 回退是否还该生效。
+#[test]
+fn real_saveload_slot_textures_have_focus_and_blocked_but_never_a_locked_variant() {
+    use super::load::read_variant_texture;
+    let Some(assets) = real_assets() else { return; };
+    for slot in 0..11 {
+        let base = format!("pffbt{slot:02}.t32");
+        let focus = read_variant_texture(&assets, &base, 'f');
+        assert!(
+            matches!(&focus, Ok(Some((n, 510, 27))) if *n == format!("pffbt{slot:02}f.t32")),
+            "{base}: %sf 必须是 510x27 的 pffbtNNf.t32，实得 {focus:?}"
+        );
+        let blocked = read_variant_texture(&assets, &base, 'b');
+        assert!(
+            matches!(&blocked, Ok(Some((n, 510, 27))) if *n == format!("pffbt{slot:02}b.t32")),
+            "{base}: %sb 必须存在（510x27），实得 {blocked:?}"
+        );
+        let locked = read_variant_texture(&assets, &base, 'l');
+        assert!(
+            locked.is_err(),
+            "{base}: 发行数据不该有 %sl；实得 {locked:?}"
+        );
+    }
+}
+
+/// 真 `pfscr00.rat`（LOAD）：进入界面时就高亮**最新槽**（`sub_415320` → `[this+9]` → 槽 5），
+/// 用的是 `pffbt05f.t32` 的 `%sf` 粉色条，矩形 = 槽位 5 的 `(66, 223, 510×27)`。
+#[test]
+fn real_saveload_load_mode_highlights_the_newest_slot_with_the_focus_variant_on_entry() {
+    use super::state::SceneState;
+    let Some(assets) = real_assets() else { return; };
+    let dir = layer2_dir("saveload_selection_load_entry");
+    write_selection_slot(&dir, 2, 5, 0);
+    write_selection_slot(&dir, 5, 5, 5); // 时间更新 → 最新槽
+
+    let (scene, variants) = real_saveload_scene_with_variants(&assets, "pfscr00.rat");
+    let f2 = variants
+        .get(&("pffbt02.t32".to_owned(), 'f'))
+        .copied()
+        .expect("pffbt02f.t32 应已从容器加载");
+    let f5 = variants
+        .get(&("pffbt05.t32".to_owned(), 'f'))
+        .copied()
+        .expect("pffbt05f.t32 应已从容器加载");
+    assert_ne!(f2, f5, "两个槽的 %sf 必须是不同的上传句柄");
+    let mut state = SceneState::new(scene, Some(17), false)
+        .with_save_dir(&dir)
+        .with_silent_audio();
+    state.enter_submode();
+
+    assert_eq!(state.slot_table().and_then(|t| t.newest_slot_index()), Some(5));
+    assert_eq!(
+        state.saveload_selected_for_test(),
+        Some(215),
+        "LOAD 的默认选中槽 = 最新槽（sub_415320）→ 槽 5 → buttonID 215"
+    );
+    assert_eq!(
+        state.selected_button_for_test(),
+        Some(215),
+        "键盘游标也要从 [this+9] 的默认槽出发（不是永远指向第 0 个按钮）"
+    );
+    assert_eq!(
+        state.focused_button_for_test(),
+        None,
+        "入场不伪造鼠标焦点：原版按钮管理器的焦点仍为空，高亮来自 SAVELOAD 的当前槽回退"
+    );
+
+    let sprites = state.sprites();
+    assert_eq!(
+        lit_slot_focus(&sprites, &variants),
+        vec![5],
+        "默认选中槽必须画且只画一条槽位 %sf 高亮"
+    );
+    let s = sprites
+        .iter()
+        .find(|s| s.texture == f5)
+        .expect("槽 5 的 %sf 精灵必须在列表里");
+    assert_eq!(s.texture, f5, "画出的必须是 pffbt05f.t32 的句柄（不是常态/禁用贴图）");
+    assert_eq!((s.x, s.y), (66.0, 73.0 + 30.0 * 5.0), "矩形起点 = 原版槽 5 的 (66, 223)");
+    assert_eq!(s.size, Some((510.0, 27.0)), "尺寸 = pffbt05f.t32 头部 510×27");
+    assert_eq!(s.alpha, 255, "pffbt05f.t32 常态关键帧 diffuse=FFFFFFFF");
+    assert!(!s.additive, "pffbt05f.t32 头 flags=0x1000500，&2==0 → 非加法混合");
+    assert!(
+        !sprites.iter().any(|s| s.texture == f2),
+        "没选中的槽 2 不能同时亮起 %sf"
+    );
+
+    // 没有任何新输入，再算一帧仍应保持（绘制是纯函数，不依赖一次性事件）
+    assert!(state.sprites().iter().any(|s| s.texture == f5));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 真 `pfscr10.rat`（SAVE）：默认选中**第一个空槽**（`sub_4152D0` → 槽 1 → buttonID 231），
+/// `%sf` 高亮条随之出现在 `(66, 103)`；方向键 ↓/↑ 把高亮与焦点一起移动。
+#[test]
+fn real_saveload_save_mode_selects_the_first_free_slot_and_arrows_move_the_focus_variant() {
+    use super::state::SceneState;
+    let Some(assets) = real_assets() else { return; };
+    let dir = layer2_dir("saveload_selection_save_ring");
+    write_selection_slot(&dir, 0, 5, 0); // 槽 0 已占用 → 第一个空槽 = 1
+    let (scene, variants) = real_saveload_scene_with_variants(&assets, "pfscr10.rat");
+    let f = |slot: usize| {
+        variants
+            .get(&(format!("pffbt{slot:02}.t32"), 'f'))
+            .copied()
+            .expect("pfscr10 的 f 变体应已加载")
+    };
+    let mut state = SceneState::new(scene, Some(17), false)
+        .with_save_dir(&dir)
+        .with_silent_audio();
+    state.enter_submode();
+
+    assert_eq!(
+        state.saveload_selected_for_test(),
+        Some(231),
+        "SAVE 的默认选中槽 = 第一个空槽（sub_4152D0）→ 槽 1 → buttonID 231"
+    );
+    assert_eq!(state.focused_button_for_test(), None);
+    assert!(state.button_enabled(231));
+    let sprites = state.sprites();
+    assert_eq!(
+        lit_slot_focus(&sprites, &variants),
+        vec![1],
+        "SAVE 入场只亮一条槽位 %sf（第一个空槽）"
+    );
+    let s = sprites.iter().find(|s| s.texture == f(1)).expect("槽 1 的 %sf 精灵");
+    assert_eq!(
+        (s.x, s.y, s.size),
+        (66.0, 103.0, Some((510.0, 27.0))),
+        "SAVE 槽 1 的高亮矩形"
+    );
+
+    // ↓：选中槽 2，高亮条跟过去（只剩槽 2 的 %sf）
+    state.select(1);
+    assert_eq!(state.focused_button_for_test(), Some(232));
+    assert_eq!(state.saveload_selected_for_test(), Some(232));
+    let sprites = state.sprites();
+    assert_eq!(
+        lit_slot_focus(&sprites, &variants),
+        vec![2],
+        "方向键 ↓ 后只亮槽 2（pffbt02f.t32 的句柄），上一个槽的高亮必须消失"
+    );
+    let s = sprites.iter().find(|s| s.texture == f(2)).expect("槽 2 的 %sf 精灵");
+    assert_eq!((s.x, s.y), (66.0, 133.0), "槽 2 的原版矩形起点 (66, 133)");
+    assert!(!sprites.iter().any(|s| s.texture == f(1)), "上一个槽的高亮必须消失");
+
+    // ↑：回到槽 1
+    state.select(-1);
+    assert_eq!(state.focused_button_for_test(), Some(231));
+    assert_eq!(state.saveload_selected_for_test(), Some(231));
+    let sprites = state.sprites();
+    assert_eq!(lit_slot_focus(&sprites, &variants), vec![1]);
+    let s = sprites.iter().find(|s| s.texture == f(1)).expect("槽 1 的 %sf 精灵");
+    assert_eq!((s.x, s.y), (66.0, 103.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 真 `pfscr00.rat`（LOAD，只有槽 2 / 槽 5 有档）：
+/// * 方向键**跳过被禁用的空槽**（原版 `0x620934C0` 只停在 `CanFocus` 按钮）；
+/// * 鼠标悬停到可用槽 → 焦点/游标/`%sf` 一起移动；
+/// * 鼠标移出所有按钮 → 按钮焦点按原版清空，但「当前选中槽」的 `%sf` 仍保留；
+/// * 悬停禁用空槽 → 不聚焦、不改当前槽。
+#[test]
+fn real_saveload_load_arrows_skip_disabled_empty_slots_and_hover_moves_the_focus_variant() {
+    use super::state::SceneState;
+    let Some(assets) = real_assets() else { return; };
+    let dir = layer2_dir("saveload_selection_load_keys_hover");
+    write_selection_slot(&dir, 2, 5, 0);
+    write_selection_slot(&dir, 5, 5, 5); // 最新
+    let (scene, variants) = real_saveload_scene_with_variants(&assets, "pfscr00.rat");
+    let f = |slot: usize| {
+        variants
+            .get(&(format!("pffbt{slot:02}.t32"), 'f'))
+            .copied()
+            .expect("f 变体应已加载")
+    };
+    let mut state = SceneState::new(scene, Some(17), false)
+        .with_save_dir(&dir)
+        .with_silent_audio();
+    state.enter_submode();
+    for slot in [0usize, 1, 3, 4, 6, 7, 8, 9, 10] {
+        assert!(
+            !state.button_enabled(210 + slot as i32),
+            "前提：空槽 {slot} 在 LOAD 模式被禁用（%sb）"
+        );
+    }
+    assert!(state.button_enabled(212) && state.button_enabled(215));
+
+    // 初始：最新槽 5
+    assert_eq!(state.saveload_selected_for_test(), Some(215));
+    // ↑ 一次：4、3 是禁用空槽 → 直接落到槽 2
+    state.select(-1);
+    assert_eq!(
+        state.focused_button_for_test(),
+        Some(212),
+        "空槽不能获得焦点，方向键必须跳过它们（否则看起来就是「按了没反应」）"
+    );
+    assert_eq!(state.saveload_selected_for_test(), Some(212));
+    let sprites = state.sprites();
+    assert_eq!(lit_slot_focus(&sprites, &variants), vec![2]);
+    let s = sprites.iter().find(|s| s.texture == f(2)).expect("槽 2 的 %sf 精灵");
+    assert_eq!((s.x, s.y), (66.0, 133.0));
+
+    // ↓ 两次：槽 2 → 槽 5 → 返回键 222（槽 6..10 禁用被跳过）
+    state.select(1);
+    assert_eq!(state.focused_button_for_test(), Some(215));
+    assert_eq!(state.saveload_selected_for_test(), Some(215));
+    assert!(state
+        .sprites()
+        .iter()
+        .any(|s| s.texture == f(5) && (s.x, s.y) == (66.0, 223.0)));
+    state.select(1);
+    assert_eq!(
+        state.focused_button_for_test(),
+        Some(222),
+        "从槽 5 向后跳过空槽 6..10 落到返回键 222"
+    );
+    assert_eq!(
+        state.saveload_selected_for_test(),
+        None,
+        "返回键不是槽位：不应再画任何槽位高亮"
+    );
+    assert_eq!(
+        lit_slot_focus(&state.sprites(), &variants),
+        Vec::<usize>::new(),
+        "落到返回键后上一个槽的 %sf 高亮必须消失"
+    );
+    // ↓ 再绕回第一个可用槽 2
+    state.select(1);
+    assert_eq!(state.focused_button_for_test(), Some(212));
+    assert_eq!(state.saveload_selected_for_test(), Some(212));
+
+    // 鼠标悬停到槽 5（rect y=223..250）：命中可聚焦槽 → 焦点/游标/高亮一起过去
+    state.pointer_move(100.0, 230.0);
+    assert_eq!(state.focused_button_for_test(), Some(215));
+    assert_eq!(state.saveload_selected_for_test(), Some(215));
+    let sprites = state.sprites();
+    assert_eq!(
+        lit_slot_focus(&sprites, &variants),
+        vec![5],
+        "高亮只能有一个：悬停到的槽 5"
+    );
+    let s = sprites.iter().find(|s| s.texture == f(5)).expect("槽 5 的 %sf 精灵");
+    assert_eq!(
+        (s.x, s.y, s.size),
+        (66.0, 223.0, Some((510.0, 27.0)))
+    );
+
+    // 鼠标移出所有按钮（窗口底部空白）：原版焦点被 KillFocus；SAVELOAD 的当前槽仍是槽 5 → 高亮不失。
+    state.pointer_move(300.0, 450.0);
+    assert_eq!(
+        state.focused_button_for_test(),
+        None,
+        "鼠标离开按钮后按钮焦点按原版清空"
+    );
+    assert_eq!(
+        state.saveload_selected_for_test(),
+        Some(215),
+        "但 [this+9] 的当前槽保留，选中态不该随鼠标移出而消失"
+    );
+    let sprites = state.sprites();
+    assert_eq!(
+        lit_slot_focus(&sprites, &variants),
+        vec![5],
+        "鼠标移出按钮后高亮仍在原槽 5"
+    );
+    let s = sprites.iter().find(|s| s.texture == f(5)).expect("槽 5 的 %sf 精灵");
+    assert_eq!((s.x, s.y), (66.0, 223.0));
+
+    // 悬停到一个禁用空槽（槽 0，y=73..100）：不能聚焦，也不能把当前选中槽改掉。
+    state.pointer_move(100.0, 80.0);
+    assert_eq!(
+        state.focused_button_for_test(),
+        None,
+        "禁用槽（%sb）不能获焦点"
+    );
+    assert_eq!(state.saveload_selected_for_test(), Some(215));
+    assert!(state.sprites().iter().any(|s| s.texture == f(5)));
+    let _ = std::fs::remove_dir_all(&dir);
+}

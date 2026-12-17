@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use rt_gfx::{InputEvent, Renderer, SpriteDraw, TextureId, SCREEN_HEIGHT, SCREEN_WIDTH};
 use rt_rat_scene::{
-    click_sound_index, plan_frame, plan_frame_dual, plan_frame_dual_with_prm, FocusChange,
-    RatButtonManager, SceneQuad, VisualAvailability, NOTIFY_HOVER_SOUND,
+    click_sound_index, plan_frame, plan_frame_dual, plan_frame_dual_with_prm, ButtonVisual,
+    FocusChange, RatButtonManager, SceneQuad, VisualAvailability, NOTIFY_HOVER_SOUND,
 };
 
 use crate::audio::sys_sfx::SysSfx;
@@ -925,6 +925,10 @@ impl SceneState {
                 disabled,
                 locked
             );
+            // 原版 `SAVELOAD::Init` 把 `[this+9]`（当前/默认槽）设成本次选出的槽：
+            // SAVE = 第一个空槽（`sub_4152D0`）、LOAD = 最新槽（`sub_415320`），再对它
+            // 调 `LockRatButton`。键盘游标必须从这个「当前槽」出发（不是永远从第 0 个按钮）。
+            self.select_saveload_current_slot(locked);
             self.slots = Some(table);
             self.slot_text = None;
         }
@@ -2044,11 +2048,19 @@ impl SceneState {
         // 同 priority 按对象/场景加入顺序绘制。
         // 实测 `pfscr00.rat`：`pfbase`(0xD000) → `pfwin`(0xD080) → `pffbt`(0xD100) → `pfttl0` 读档(0xD110) → `pfbtn01` 关闭(0xD120)。
         let mut items: Vec<(u32, usize, SpriteDraw)> = Vec::with_capacity(64);
-        push_scene_sprites(&mut items, &self.scene, &self.button_mgr, self.tick, self.loop_tick);
+        let saveload_selected = self.saveload_selected_slot_button();
+        push_scene_sprites(
+            &mut items,
+            &self.scene,
+            &self.button_mgr,
+            self.tick,
+            self.loop_tick,
+            saveload_selected,
+        );
 
         if self.album_bar_visible() {
             if let Some(bar) = self.album_bar.as_ref() {
-                push_scene_sprites(&mut items, &bar.scene, &bar.buttons, bar.tick, bar.tick);
+                push_scene_sprites(&mut items, &bar.scene, &bar.buttons, bar.tick, bar.tick, None);
                 if let Some(album) = self.album.as_ref() {
                     if matches!(album.view(), AlbumView::Category { .. }) {
                         let main_plan = plan_frame_dual(
@@ -2231,7 +2243,7 @@ impl SceneState {
                     // 它的退场终点 `fade_out` = 105 由 [`Self::exit_fade_tick`]
                     // 算进界面切换点 —— 所以这里拿到的 tick 会一直走到 105，
                     // `pxeff00.prm` 的 α 才会在切场那帧到 255（全黑）。
-                    push_scene_sprites(&mut items, mask, &idle_mask_mgr, self.tick, self.loop_tick);
+                    push_scene_sprites(&mut items, mask, &idle_mask_mgr, self.tick, self.loop_tick, None);
                 }
             }
         }
@@ -2330,6 +2342,11 @@ impl SceneState {
     /// 所以「选中哪一项」= 「哪个按钮持有焦点」，画面变化由
     /// [`Self::sprites`] 通过 [`RatButtonManager::visual_for`] 自动体现。
     ///
+    /// 例外（docs/132）：`SAVELOAD` 的「当前选中槽」在按钮焦点为空（刚入场 / 鼠标移出后）
+    /// 时仍由 `overlay_button_draw` 用 `%sf` 常驻绘制 —— 发行数据缺 `%sl`，原版
+    /// `LockRatButton` 的锁定标记在这份数据上没有任何可见表现。方向键在 `SAVELOAD`
+    /// 只停在 `CanFocus` 的按钮上（跳过被禁用的空槽）。
+    ///
     /// # 为什么焦点变化由 `button_mgr` 自己报，而不是这里记一个旧值
     ///
     /// 上层存一份「上一次的焦点」再对比，就是同一个判据写两遍
@@ -2353,6 +2370,15 @@ impl SceneState {
                 return;
             }
         }
+        // `SAVELOAD`：原版方向键导航（`0x620934C0`）在按钮环上只停在 `CanFocus` 的按钮，
+        // 而 LOAD 模式的空槽已被 `EnableRatButton(0)` 禁掉（`%sb`，不能获焦点）。
+        // 通用游标是一格一格走 `self.buttons`，会停在禁用槽上 —— 表现就是「按方向键
+        // 没有反应、没有高亮」。这里按原版跳过不能聚焦的按钮。
+        if SaveLoadMode::from_scene_name(&self.scene.name).is_some()
+            && self.select_saveload_focusable(delta)
+        {
+            return;
+        }
         let n = self.buttons.len();
         if n == 0 {
             println!("  这个场景没有按钮（buttonID >= 1 的对象一个都没有）");
@@ -2367,6 +2393,55 @@ impl SceneState {
             self.selected_label()
         );
         self.sync_focus_to_selected();
+    }
+
+    /// `SAVELOAD`：把键盘游标 `selected` 放到原版 `[this+9]`「当前槽」（Init 选出的默认槽）
+    /// 对应的按钮上。若该按钮不在 `self.buttons` 里则保持原样。
+    fn select_saveload_current_slot(&mut self, slot_button: Option<i32>) {
+        let Some(id) = slot_button else {
+            return;
+        };
+        if let Some(idx) = self.buttons.iter().position(|(bid, _, _)| *bid == id) {
+            self.selected = idx;
+        }
+    }
+
+    /// `SAVELOAD` 的「当前选中槽」按钮（`[this+9]`）—— 仅当 `self.selected` 指向本模式的
+    /// 一个**槽位**按钮（不是返回键）、且该按钮当前可聚焦（启用 + 可点击）时返回。
+    ///
+    /// 供绘制层给当前槽常驻 `%sf` 高亮（发行数据 `pffbtNN` 没有 `%sl`，见 `overlay_button_draw`）。
+    fn saveload_selected_slot_button(&self) -> Option<i32> {
+        let mode = SaveLoadMode::from_scene_name(&self.scene.name)?;
+        let (id, _, _) = self.buttons.get(self.selected)?;
+        mode.button_id_to_slot(*id)?;
+        self.button_mgr
+            .button(*id)
+            .filter(|e| e.can_focus())
+            .map(|e| e.button_id)
+    }
+
+    /// `SAVELOAD` 的方向键：从 `selected` 出发按 `delta` 的符号绕环，停在下一个可聚焦
+    /// 按钮上，并把焦点同步过去（`%sf` + 悬停音经 `handle_focus_change`）。
+    ///
+    /// 返回 `false` = 没移动（环上没有任何可聚焦按钮，或 `delta == 0`）。
+    fn select_saveload_focusable(&mut self, delta: isize) -> bool {
+        let n = self.buttons.len();
+        if n == 0 || delta == 0 {
+            return false;
+        }
+        let step: isize = if delta > 0 { 1 } else { -1 };
+        let start = self.selected as isize;
+        for k in 1..=n as isize {
+            let idx = (((start + step * k) % n as isize + n as isize) % n as isize) as usize;
+            let id = self.buttons[idx].0;
+            if self.button_mgr.button(id).is_some_and(|e| e.can_focus()) {
+                self.selected = idx;
+                println!("选中 [{}/{}] → {}", idx + 1, n, self.selected_label());
+                self.sync_focus_to_selected();
+                return true;
+            }
+        }
+        false
     }
 
     /// 鉴赏界面的键盘导航：先走主场景按钮，然后接底部栏。返回 `true` = 已处理。
@@ -4445,6 +4520,14 @@ impl SceneState {
         self.button_mgr.focused_id()
     }
 
+    /// `SAVELOAD` 当前选中槽（`[this+9]`）在绘制层被常驻高亮的 buttonID（测试用）。
+    ///
+    /// 与 [`Self::focused_button_for_test`] 不同：鼠标移出所有按钮后焦点清空，
+    /// 但这个选中槽仍然要被 `%sf` 画出来（发行数据没有 `%sl`，见 `overlay_button_draw`）。
+    pub(super) fn saveload_selected_for_test(&self) -> Option<i32> {
+        self.saveload_selected_slot_button()
+    }
+
     /// 当前键盘游标指向的 `button_id`（测试用）。
     pub(super) fn selected_button_for_test(&self) -> Option<i32> {
         self.buttons.get(self.selected).map(|(id, _, _)| *id)
@@ -4605,6 +4688,7 @@ fn push_scene_sprites(
     buttons: &RatButtonManager,
     effect_tick: u32,
     loop_tick: u32,
+    selected_button: Option<i32>,
 ) {
     let plan = plan_frame_dual_with_prm(
         &scene.rat,
@@ -4639,7 +4723,7 @@ fn push_scene_sprites(
             continue;
         };
         let additive = tex_name.is_some_and(|n| scene.is_additive(n));
-        let (id, w, h, dx, dy) = overlay_button_draw(scene, buttons, quad).unwrap_or_else(|| {
+        let (id, w, h, dx, dy) = overlay_button_draw(scene, buttons, quad, selected_button).unwrap_or_else(|| {
             if let Some(frame) = tex_name.and_then(|n| scene.current_tan_frame(n)) {
                 (frame.id, quad.dest.w, quad.dest.h, 0.0, 0.0)
             } else {
@@ -4664,12 +4748,24 @@ fn overlay_button_draw(
     scene: &LoadedScene,
     buttons: &RatButtonManager,
     quad: &SceneQuad,
+    selected_button: Option<i32>,
 ) -> Option<(TextureId, u32, u32, f32, f32)> {
     let obj = scene.rat.objects().get(quad.source_object)?;
     if obj.button_id < 0 {
         return None;
     }
-    let visual = buttons.visual_for(obj.button_id);
+    let mut visual = buttons.visual_for(obj.button_id);
+    // `SAVELOAD` 当前选中槽的常驻高亮：发行数据 `pfscr00/pfscr10.rat` 的 11 枚槽位按钮
+    // `pffbt00..10.t32` 在容器里只有 常态 / `%sf`（`pffbtNNf.t32`，1818B 的粉色条）/
+    // `%sb`（与常态一样近乎全透明，alpha=2/255），**没有任何 `%sl`**。原版 Init 用
+    // `LockRatButton(当前槽, 1)` 给它做选中标记，而 `0x620930C4..C9` 在 `%sl == NULL`
+    // 时直接返回 0（pefile + capstone 反汇编核对）⇒ 本移植的 `lock_button` 同样什么都设不上。
+    // 于是「当前槽」没有任何可见状态（常态贴图肉眼空白）。这里在原生的
+    // Blocked/Locked/Focus 判据给出 Normal 时，用同一资源族里唯一存在的高亮变体
+    // `%sf` 画当前槽；`scene.variant('f')` 不存在时照旧回退常态（不新造贴图）。
+    if visual == ButtonVisual::Normal && selected_button == Some(obj.button_id) {
+        visual = ButtonVisual::Focus;
+    }
     let suffix = visual.suffix()?;
     let base_name = scene.object_texture_name(quad.source_object)?;
     let (id, vw, vh) = scene.variant(base_name, suffix)?;

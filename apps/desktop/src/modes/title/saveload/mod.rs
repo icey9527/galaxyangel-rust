@@ -28,6 +28,11 @@
 //! 2. **最新槽锁定高亮**：两模式都做。`FindNewestSlot`（`0x00415320`）按
 //!    `SystemTimeToFileTime` + `CompareFileTime`（`0x00415510`）选时间最新的槽，
 //!    再 `LockRatButton(newest + 210/230, 1)`（`0x0041516F..0x00415193`）。
+//!    ⚠ 发行数据 `pffbt00..10.t32` 只有 常态 / `%sf` / `%sb`，**没有 `%sl`**；
+//!    原版 `LockRatButton` 在 `%sl == NULL` 时直接返回 0（`0x620930C4..C9`），
+//!    `lock_button` 同样设不上。这个「当前槽」（原版 `[this+9]`）的可见高亮改由
+//!    `title/state.rs::overlay_button_draw` 用同一资源族里唯一存在的高亮变体
+//!    `%sf` 回退绘制（docs/132）；键盘游标也从这个槽出发。
 //! 3. **悬停焦点**：由 [`rt_rat_scene::RatButtonManager`] 自己管，本模块不碰。
 //!
 //! 所以 [`SlotTable::sync_button_states`] 是「一次把 1+2 同步到按钮管理器」的唯一入口，

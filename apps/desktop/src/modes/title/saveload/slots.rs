@@ -431,6 +431,11 @@ impl SlotTable {
     /// 需要 `%sl` 锁定高亮的按钮（`sub_414AF0` `16621..16631`）：
     /// - 读档模式（`Load`）：锁定最新非空槽（`sub_415320`）；
     /// - 存档模式（`Save`）：优先锁定第一个空槽（`sub_4152D0`），全满时才回退最新槽（`sub_415320`）。
+    ///
+    /// ⚠ 发行数据 `pffbtNN` **没有 `%sl` 变体**，`mgr.lock_button` 会像原版
+    /// `LockRatButton`（`0x620930C4..C9`：`%sl == NULL → ret 0`）一样拒绝锁定。
+    /// 这里的返回值仍然是原版 `[this+9]`「当前槽」的 buttonID：`enter_submode` 用它
+    /// 设键盘游标（`selected`），绘制层用 `%sf` 给当前槽常驻高亮（docs/132）。
     pub(crate) fn locked_button_id(&self, mode: SaveLoadMode) -> Option<i32> {
         let idx = match mode {
             SaveLoadMode::Load => self.newest_slot_index()?,
