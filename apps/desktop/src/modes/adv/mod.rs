@@ -1331,7 +1331,7 @@ fn truncate_for_log(text: &str, max: usize) -> String {
 /// 改动这张表时两处都要改。若哪天第三条调用方出现，才值得抽成公共模块。
 fn exit_target_hint(n: u8) -> &'static str {
     match n {
-        1 => "该去 map（director 5）—— 本移植没有 map 场景",
+        1 => "该去 map（director 5）—— 已实现（M1，docs/137）：\\Exit(1) → MapScene（舰内游走）",
         2 => "该去 slg（director 2）—— 本移植没有 slg 场景",
         3 => "该去 adv（director 1）—— 代码默认分支，数据里 0 次",
         4 => "该回标题（director 8）—— 已接线 pdscr03 确认后淡 BGM + 清栈",
@@ -1542,6 +1542,16 @@ struct AdvScene {
     param_win_started: bool,
     /// 已出栈、等待下一次 `sprites()` / `release_gpu()` 释放 GPU 贴图的参数窗。
     param_win_gc: Vec<param_win::ParamWindow>,
+    /// ★ 舰内游走（`map`，director type 5）：`\Exit(1)` 起的子场景（docs/136 §B / docs/137）。
+    ///
+    /// 与 `param_win` 同一种形状：挂在 `AdvScene` 上、与 `AdvSession` 同生命周期。
+    /// `Some` = 地图在屏：ADV 整帧冻结（`tick` 只推暂停菜单）；`sprites` 只画地图
+    /// （+ 暂停菜单 + 指针）；`handle` 把输入交给地图。选事件后由
+    /// [`Self::accept_map_selection`] 写 28B 状态、跳 `ID_%04d` 剧本并出栈；
+    /// Esc → 现有暂停菜单，菜单关闭后地图仍在。
+    map: Option<crate::modes::map::MapScene>,
+    /// 已出栈、等下一次 `sprites()` / `release_gpu()` 释放 GPU 贴图的地图。
+    map_gc: Vec<crate::modes::map::MapScene>,
     /// ★ `\Exit(5)` 的全屏 eyecatch（场景类型 6，**独立场景替换**语义）。
     ///
     /// 原版 `0x42363F` 对 `n == 5` 写请求 `{type=6, sub=1, stage=1, payload}`；
@@ -2544,6 +2554,8 @@ impl AdvScene {
             param_win: None,
             param_win_started: false,
             param_win_gc: Vec::new(),
+            map: None,
+            map_gc: Vec::new(),
             eyecatch: None,
             eyecatch_gc: Vec::new(),
             movie: None,
@@ -3691,6 +3703,115 @@ impl AdvScene {
         self.wait_left = 0.0;
     }
 
+    /// `\Exit(1)`（director type 5 = 舰内游走 map）→ 起地图子场景（docs/136 §B / docs/137）。
+    ///
+    /// 原版：写请求 `{5,1,1,0}` → ctor `0x40E9C0` → Init `0x40EB70` 拷 28B 进度状态 →
+    /// `0x40ED80` 读 `map.tbl` 建窗 → `0x410660` 读 `tbi_%02d.tbl` 筛行。
+    /// 这里只读真资产 + 图像头（无 GPU），失败时**明确日志并返回 false**；调用方会在
+    /// 同一帧继续 `advance()`（退回旧的「留在 ADV 继续取指」行为，绝不卡死）。
+    fn start_map(&mut self) -> bool {
+        let Some(assets) = self.assets.as_ref() else {
+            eprintln!(
+                "  [地图] \\Exit(1) 要进 map（type 5），但没有资源入口 —— 留在 ADV 继续（退回旧行为）"
+            );
+            return false;
+        };
+        let state28 = self.driver.script_state_28();
+        let clock = self.driver.clock();
+        let flags = self.driver.export_save_flags();
+        match crate::modes::map::MapScene::open(assets, state28, clock, &flags) {
+            Ok(m) => {
+                let active = m
+                    .rows()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, r)| r.is_some() && m.is_enabled(4 + i))
+                    .count();
+                println!(
+                    "  [地图] \\Exit(1) → map（原版请求 {{5,1,1,0}}）：state[0]={} → tbi_{:02}.tbl；state[3]={} → BLOCK{}；{} 个事件按钮有效；时钟 {:02}:{:02}:{:02}",
+                    state28[0],
+                    state28[0],
+                    state28[3],
+                    state28[3] + 1,
+                    active,
+                    clock.day,
+                    clock.hour,
+                    clock.minute
+                );
+                self.map = Some(m);
+                true
+            }
+            Err(why) => {
+                eprintln!(
+                    "  [地图] \\Exit(1) 要进 map（type 5）但资源/表加载失败：{why} —— 留在 ADV 继续取指（退回旧行为，不卡死）"
+                );
+                false
+            }
+        }
+    }
+
+    /// 把 [`crate::modes::map::MapOutcome`] 落到 ADV 侧：选事件 / Esc / 无动作。
+    fn apply_map_outcome(&mut self, outcome: crate::modes::map::MapOutcome) {
+        use crate::modes::map::MapOutcome as O;
+        match outcome {
+            O::None => {}
+            O::Menu => self.open_menu_from_map(),
+            O::Selected {
+                script_id,
+                block,
+                event,
+            } => self.accept_map_selection(script_id, block, event),
+        }
+    }
+
+    /// 舰内游走选完有效事件（`0x4110C0`）：写 28B → 请求 ADV `{1,1,1,0}` → 起播 `ID_%04d`。
+    ///
+    /// * 写 `state[2]=ID`、`state[3]=block`、`state[4]=旧块`、`state[5]=事件号`、`state[6]=旧事件`；
+    /// * 跳转按 `state[2]` 查 `id.tbl` 的 `ID_%04d`（[`adv_driver::AdvDriver::jump_to_script_id`]），
+    ///   **不读 `w101`**（26/26 处 `\Exit(1)` 都没写 `w101`）；
+    /// * 成功后按 `\Exit(5)` 那一套清旧 ADV 节点的表现（`reset_adv_node_state` +
+    ///   `reset_presentation_for_new_adv_node`），**保留 vars / flags / 28B 状态 / 时钟**；
+    /// * 跳转失败：**留在 map**（可重选 / Esc），不吞错误也不让窗口停死。
+    fn accept_map_selection(&mut self, script_id: u32, block: u32, event: u32) {
+        let h = self.driver.write_map_selection(script_id, block, event);
+        println!(
+            "  [地图] 选中事件：state[2]={} (SCE_ID) state[3]={} state[4]={} state[5]={} state[6]={} → 请求 ADV {{1,1,1,0}}",
+            h[2], h[3], h[4], h[5], h[6]
+        );
+        if !self.driver.jump_to_script_id(script_id) {
+            eprintln!(
+                "  [地图] 所选事件 ID_{script_id:04} 的剧本起不来（见上）—— 留在 map，可重选或 Esc"
+            );
+            return;
+        }
+        self.driver.reset_adv_node_state();
+        self.reset_presentation_for_new_adv_node();
+        if let Some(m) = self.map.take() {
+            // 贴图句柄随地图进 gc，下一次 `sprites()` / `release_gpu()` 释放。
+            self.map_gc.push(m);
+        }
+        println!(
+            "  [地图] 回 ADV：{{type=1, sub=1, stage=1, payload=0}} —— 新节点 Init 按 state[2]={script_id} 起播 ID_{script_id:04}"
+        );
+        self.advance();
+    }
+
+    /// 地图里按 Esc（原版 `0x412290` 写 `{16,3,1,7}` = 暂停菜单）：直接进现有 ADV 暂停菜单。
+    ///
+    /// 与 ADV 正文里的 `handle_cancel` 不同：地图没有 backlog / UI 显隐 / 自动播页级联。
+    /// 菜单关闭后 `self.map` 原样还在（菜单是叠在地图上的覆盖层）。
+    fn open_menu_from_map(&mut self) {
+        self.auto_left_ms = None;
+        self.menu_open = true;
+        self.menu.request_open();
+        // 消费掉地图的 `Menu` 结论：菜单关掉后地图回到可交互状态（否则下一次
+        // 方向键会被「已决策」的 MapScene 原样回成 Menu，菜单又会弹开）。
+        if let Some(m) = self.map.as_mut() {
+            m.clear_outcome();
+        }
+        println!("  [地图] Esc → 暂停菜单（原版请求 {{16,3,1,7}}；菜单关闭后回地图）");
+    }
+
     fn start_eyecatch(&mut self) -> bool {
         // ★ docs/134：章号必须是 **`\Exit(5)` 那一帧**的 `w098`（原版 case 15 在
         // Exit 帧读 `[ebp+0x25A4]` 当 payload）。现在 `n == 5` 当场跳下一章并继续取指，
@@ -3947,6 +4068,12 @@ impl AdvScene {
             self.menu.tick(dt, self.skip_held);
             self.menu_open = self.menu.is_open();
             self.auto_left_ms = None;
+            return;
+        }
+        // ★ 舰内游走（map）在屏：ADV 整帧冻结（与上面 `if self.menu.is_open()` 的菜单推进
+        // 成对 —— 菜单开着时已由那一支推完并 return；菜单关掉才落到这里）。M1 地图本身没有
+        // 时间轴（无淡入淡出），不保活逐帧；`busy()` 里对应 `map.is_some() → menu.is_open()`。
+        if self.map.is_some() {
             return;
         }
         // ★ 回跳确认框的入场/退场相位机。
@@ -4275,6 +4402,40 @@ impl AdvScene {
         if let InputEvent::SkipHeld(held) = event {
             self.skip_held = held;
             self.driver.set_skip_held(held);
+        }
+        // ★ 舰内游走（map，docs/137）：地图在屏且没有叠菜单时，**所有**输入归地图
+        // （PointerMove / Click / 方向键 / Enter / Esc），不穿透给 ADV。
+        // 菜单开着时故意**不**在此拦：落下去由下面原有的 `if self.menu.is_open()` 分支处理
+        // （Esc → `{16,3,1,7}` 的暂停菜单；菜单关闭后 `self.map` 仍在）。
+        if self.map.is_some() && !self.menu.is_open() {
+            let outcome = match event {
+                InputEvent::PointerMove { x, y } => {
+                    if let Some(m) = self.map.as_mut() {
+                        m.pointer_move(x, y)
+                    } else {
+                        crate::modes::map::MapOutcome::None
+                    }
+                }
+                InputEvent::Click { .. }
+                | InputEvent::Confirm
+                | InputEvent::Cancel
+                | InputEvent::Up
+                | InputEvent::Down
+                | InputEvent::Left
+                | InputEvent::Right
+                | InputEvent::PointerLeave => match self.map.as_mut() {
+                    Some(m) => m.handle(event),
+                    None => crate::modes::map::MapOutcome::None,
+                },
+                InputEvent::SkipHeld(held) => {
+                    self.skip_held = held;
+                    self.driver.set_skip_held(held);
+                    crate::modes::map::MapOutcome::None
+                }
+                _ => crate::modes::map::MapOutcome::None,
+            };
+            self.apply_map_outcome(outcome);
+            return;
         }
         // ★ eyecatch 在屏：**所有**输入归过场，不穿透给 ADV。
         //
@@ -6639,6 +6800,12 @@ impl AdvScene {
         if self.movie.is_some() {
             return true;
         }
+        // ★ 舰内游走（map）在屏：M1 地图没有时间轴（不逐帧空转）；只有叠上的暂停菜单
+        // 自己的入场/退场动画需要保活。与 `tick()` 里 map 早退（在 menu 分支之后）
+        // 成对存在。
+        if self.map.is_some() {
+            return self.menu.is_open();
+        }
         self.wait_left > 0.0
             // ★ 章节标题卡在屏：它的全部时间轴（入场 / 静止段 / 淡出）都靠
             // `tick(dt)` 推进，与 `\gFade` 的遮罩、菜单、回跳框同一条理由 ——
@@ -6738,6 +6905,11 @@ impl AdvScene {
             return;
         }
         if self.eyecatch.is_some() || self.param_win.is_some() || self.title_requested {
+            return;
+        }
+        // ★ 舰内游走（map）在屏：旧 ADV 节点已被销毁，不再问驱动要下一屏（与 tick 的
+        // map 早退同一条理由；地图选完事件后由 accept_map_selection 清掉 map 再 advance）。
+        if self.map.is_some() {
             return;
         }
         if self.state_ended {
@@ -6908,6 +7080,19 @@ impl AdvScene {
         // type 2 `slg`）本仓没有实现，仍只报告、继续按 ADV 推进（不造假场景）。
         if let adv_driver::Advance::Exit { n } = adv {
             println!("  [章节] \\Exit({n}) → {}", exit_target_hint(n));
+            // ★ 2026-12-17（docs/136 §B / docs/137）：`\Exit(1)` → 原版 director type 5 = 舰内游走
+            // （map）。旧 ADV 节点被销毁（请求 `{5,1,1,0}` 的 sub=1 清空节点链表），所以起地图
+            // 成功后**直接 return**：同块尾巴不再取指、不再开页（驱动层已在 Action::Exit{n:1}
+            // 当场返回 Exit{1}）。地图起不来（无 assets / 表或底图读不到）才退回旧行为：留在
+            // ADV，继续取指（明确日志在 start_map 里，不卡死）。
+            if n == 1 {
+                if self.start_map() {
+                    return;
+                }
+                println!("  [章节] \\Exit(1) 的 map 起不来（见上），退回旧行为：脚本继续按 ADV 下去");
+                self.advance();
+                return;
+            }
             if n == 5 {
                 // ★ docs/135：旧 ADV 节点此刻已被原版销毁（case 15 `{6,1,1}` →
                 // `0x405C70 sub=1`），过场淡出后建的是全新 ADV 节点（ctor 清零）。
@@ -7138,6 +7323,12 @@ impl AdvScene {
                 renderer.free_texture(id);
             }
         }
+        // 同上：已出栈的地图（选完事件回 ADV 之后），下一次有 Renderer 时释放贴图与文字画布。
+        for mut m in self.map_gc.drain(..) {
+            for id in m.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
         // 同上：`.rat` 槽在上一批 `tick()` 里淡出到 `Show(0)` / 被替换后挪进 gc 的
         // 场景。即使这一帧在放影片或过场（`build_sprites` 不跑），也先把它们还掉。
         self.rat_layer.flush_gc(renderer);
@@ -7170,6 +7361,23 @@ impl AdvScene {
                 eye.ensure_loaded(self.assets.as_ref(), renderer);
                 eye.sprites()
             };
+            s
+        } else if self.map.is_some() {
+            // ★ 舰内游走（map，director type 5）：全屏替换 —— 不垫任何 ADV 层（底图/文字/
+            // 立绘/遮罩），只画地图自己的贴图 + 文字画布；Esc 起的暂停菜单仍压在它上面。
+            let mut s = {
+                let assets = self.assets.as_ref();
+                let font = self.font.as_ref();
+                let map = self
+                    .map
+                    .as_mut()
+                    .expect("刚判过 is_some，这里必有值");
+                map.gpu_sprites(assets, renderer, font)
+            };
+            if self.menu.sync(self.assets.as_ref(), renderer) {
+                self.menu_open = self.menu.is_open();
+            }
+            s.extend(self.menu.sprites());
             s
         } else {
             let mut sprites = self.build_sprites(renderer);
@@ -9141,6 +9349,17 @@ impl AdvScene {
         }
         for mut win in self.param_win_gc.drain(..) {
             for id in win.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
+        // ★ 舰内游走（map）：在屏的 + 已出栈等 GC 的，按 MapScene 记着的句柄释放。
+        if let Some(map) = self.map.as_mut() {
+            for id in map.drain_textures() {
+                renderer.free_texture(id);
+            }
+        }
+        for mut map in self.map_gc.drain(..) {
+            for id in map.drain_textures() {
                 renderer.free_texture(id);
             }
         }
@@ -12278,6 +12497,12 @@ mod tests {
         rec.flg_set(19);
         scene.driver.apply_save_flags(&rec);
         scene.save_data.set_chapter(3);
+        // 2026-12-17（docs/137）：新游戏的 28B 进度状态初值 = {1,1,1,0,0,0,0}（原版
+        // `sub_406AA0`），镜像的 head28[0]（= w098）因此不再是 0；`to_progress_save_with_mirror`
+        // 的「镜像有 w098 就不看 fallback chapter」规则照旧。这里显式给镜像写 w098=3
+        // （原版 head28[0] 的唯一来源），继续钉「章号经镜像进快照」这条性质。
+        scene.driver.set_var("w098", 3);
+        scene.driver.sync_save_mirror();
         let snap = scene.snapshot_progress(fmt_save::SaveTime::default());
         assert_eq!(snap.unknown_18[0], 3);
         assert_eq!(snap.record.flg_set_ids(), vec![19]);
@@ -21926,5 +22151,294 @@ mod priority_layer_order_tests {
             .find("for mut card in self.chapter_card_gc.drain(..) {")
             .expect("sprites 入口必须回收 chapter_card_gc");
         assert!(gc_at < sp_ready, "章节卡 gc 必须在绘制分派之前回收");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 舰内游走（map，docs/136 §B / docs/137）的接线测试：`\Exit(1)` → MapScene →
+// 选事件 → 写 28B → 请求 ADV `{1,1,1,0}` → `ID_%04d` 剧本首屏。
+// ─────────────────────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod map_mode_tests {
+    use super::*;
+    use crate::modes::map::MapOutcome;
+
+    /// 带真 assets 的 AdvScene（无 GPU / 无字体：地图走纯状态机与计划）。
+    fn map_scene_with_assets(src: &str, assets: assets_source::Assets) -> AdvScene {
+        let script = scn_parser::parse(src).expect("测试脚本应能解析");
+        let mut driver = adv_driver::AdvDriver::new(script);
+        driver.start_first().expect("测试脚本应能启动");
+        let mut initial_adv = driver.advance().expect("首屏 advance 应成功");
+        while matches!(initial_adv, adv_driver::Advance::FrameCost { .. }) {
+            initial_adv = driver.advance().expect("跳过帧成本后应能继续推进");
+        }
+        let layout = ui_layout::UiLayout { windows: Vec::new(), missing: Vec::new() };
+        let exit_handle = rt_gfx::App::new("test", (1, 1)).exit_handle();
+        AdvScene::new(
+            layout,
+            GameMode::Story,
+            None,
+            driver,
+            None,
+            Some(assets),
+            None,
+            None,
+            None,
+            rat_layer::RatLayer::new(),
+            None,
+            None,
+            exit_handle,
+            initial_adv,
+        )
+    }
+
+    /// 无 assets 的 AdvScene（`make_scene` 的本地副本：别的测试模块的私有助手不可见）。
+    fn plain_scene(src: &str) -> AdvScene {
+        let script = scn_parser::parse(src).expect("测试脚本应能解析");
+        let mut driver = adv_driver::AdvDriver::new(script);
+        driver.start_first().expect("测试脚本应能启动");
+        let mut initial_adv = driver.advance().expect("首屏 advance 应成功");
+        while matches!(initial_adv, adv_driver::Advance::FrameCost { .. }) {
+            initial_adv = driver.advance().expect("跳过帧成本后应能继续推进");
+        }
+        let layout = ui_layout::UiLayout { windows: Vec::new(), missing: Vec::new() };
+        let exit_handle = rt_gfx::App::new("test", (1, 1)).exit_handle();
+        AdvScene::new(
+            layout,
+            GameMode::Story,
+            None,
+            driver,
+            None,
+            None,
+            None,
+            None,
+            None,
+            rat_layer::RatLayer::new(),
+            None,
+            None,
+            exit_handle,
+            initial_adv,
+        )
+    }
+
+    /// 从真资产里独立算「ID_%04d 的剧本首屏」（与地图路径不共享 driver 实例）。
+    fn expected_first_screen(assets: &assets_source::Assets, id: u32) -> (String, Vec<String>, String) {
+        let table = crate::modes::adv::scenario::ScenarioTable::load(assets).expect("id.tbl");
+        let entry = table.by_number(id).expect("ID 表项").clone();
+        let name = table.resolve_filename(&entry, "").expect("文件名");
+        let bytes = assets
+            .read_hash(nametable::filehash(&name))
+            .unwrap_or_else(|e| panic!("读不到 {name}: {e}"));
+        let script = scn_parser::parse_bytes(&bytes).expect("目标剧本应能解析");
+        let mut d = adv_driver::AdvDriver::new(script);
+        d.start(&entry.code).expect("目标场景应能启动");
+        let mut lines = Vec::new();
+        for _ in 0..100 {
+            let a = d.advance().expect("目标剧本 advance");
+            match a {
+                adv_driver::Advance::NextLine => {
+                    lines = d.state().lines.clone();
+                    break;
+                }
+                adv_driver::Advance::Choices(o) => {
+                    d.choose(o.len() - 1).expect("选项");
+                }
+                adv_driver::Advance::End | adv_driver::Advance::Stalled { .. } => break,
+                _ => {}
+            }
+        }
+        (name, lines, entry.code)
+    }
+
+    #[test]
+    fn exit_1_enters_map_freezes_old_adv_and_selection_jumps_to_id_script() {
+        let Ok(assets) = assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        // 地图选 tbi_02（state[0]=2）的块 0：ID 203/204/205；12:00 起全部有效。
+        // w101=999 故意写一个 id.tbl 里没有的值：选完新 ADV 必须按 state[2] 起播，
+        // 走 w101 的话会直接失败 —— 这条断言同时挡「误走 w101」。
+        let src = concat!(
+            "IDS0001:{\n",
+            "\\TimeSet(12:00)\n",
+            "\\TimeAdd(24:00)\n",
+            "w098 = 2\n",
+            "w102 = 7\n",
+            "w101 = 999\n",
+            "@1(\nBEFORE\n@@)\n",
+            "\\Exit(1)\n",
+            "@1(\nTRAILING_OLD_NODE\n@@)\n",
+            "}/",
+        );
+        let (want_name, want_lines, want_code) = expected_first_screen(&assets, 204);
+        let mut scene = map_scene_with_assets(src, assets);
+        // 前置：首屏 BEFORE、时钟 12:00 的次日（day=1）、28B 状态已由 w 变量同步。
+        assert_eq!(scene.driver.state().lines, vec!["BEFORE".to_owned()]);
+        assert_eq!(scene.driver.clock(), crate::modes::map::GameClock { day: 1, hour: 12, minute: 0 });
+        assert_eq!(scene.driver.script_state_28()[0], 2, "w098=2 → tbi_02");
+        assert_eq!(scene.driver.script_state_28()[2], 999, "w101=999 ← state[2]");
+        // 一个自定义 flag：验证过图后保留。
+        scene.driver.set_var("flg0019", 1);
+        let pages_before = scene.pages_shown;
+
+        // ① `\Exit(1)` → 地图（不继续 ADV、不取同块尾巴、不开新页）。
+        scene.advance();
+        let map = scene.map.as_ref().expect("\\Exit(1) 有真资产必须进 map（type 5）");
+        assert_eq!(scene.driver.state().last_exit_n, Some(1));
+        assert!(scene.eyecatch.is_none(), "\\Exit(1) 不是 type 6，不得起过场");
+        assert_eq!(scene.driver.state().lines, vec!["BEFORE".to_owned()], "旧 ADV 停在原屏");
+        assert_eq!(scene.pages_shown, pages_before, "TRAILING_OLD_NODE 属于被销毁的旧节点，不许开页");
+        assert_eq!(map.tbi_no(), 2, "state[0]=2 → tbi_02.tbl");
+        assert_eq!(map.block(), 0, "state[3]=0 → BLOCK1");
+        assert_eq!(map.clock(), crate::modes::map::GameClock { day: 1, hour: 12, minute: 0 }, "共享时钟 day/hour/min 进地图");
+        assert_eq!(map.rows().len(), 3);
+        let ids: Vec<u32> = map.rows().iter().map(|r| r.as_ref().map_or(0, |e| e.id)).collect();
+        assert_eq!(ids, vec![203, 204, 205], "12:00 时 tbi_02 块0 的三条事件");
+        assert_eq!(map.focus(), Some(4));
+        assert!(!scene.busy(), "M1 地图无时间轴：不保活空转（菜单没开）");
+
+        // ② 地图在屏：advance() 不再取指；tick 不动 ADV。
+        scene.advance();
+        scene.tick(16.0);
+        assert_eq!(scene.driver.state().lines, vec!["BEFORE".to_owned()]);
+        assert!(scene.map.is_some());
+
+        // ③ PointerMove 到事件按钮 5（行1 → ID 204「这里是舰桥。」）→ 焦点/三行 COM 切换。
+        let plan = scene.map.as_ref().unwrap().sprites();
+        let b5 = plan.iter().find(|s| s.role == crate::modes::map::MapRole::Button(5)).expect("按钮 5");
+        let (x5, y5) = (b5.x as f32 + b5.w as f32 / 2.0, b5.y as f32 + b5.h as f32 / 2.0);
+        scene.handle(InputEvent::PointerMove { x: x5, y: y5 });
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert_eq!(m.focus(), Some(5));
+            let row = m.focus_row().expect("焦点行");
+            assert_eq!(row.id, 204);
+            assert_eq!(row.com[0], "这里是舰桥。");
+            assert!(row.com[1].contains("塔克特不在时"));
+        }
+
+        // ④ Click → 写 28B + 请求 ADV {1,1,1,0} → 起播 ID_0204 的首屏。
+        scene.handle(InputEvent::Click { x: x5, y: y5 });
+        assert!(scene.map.is_none(), "选完事件地图出栈（回 ADV）");
+        assert_eq!(scene.driver.script_name(), want_name, "按 state[2]=204 查 ID_0204 的 FILENAME");
+        assert!(
+            scene.driver.jumps().iter().any(|j| j == &want_code),
+            "必须跳到 ID_0204 的 CODE {want_code}，实际 {:?}",
+            scene.driver.jumps()
+        );
+        assert!(!scene.driver.jumps().iter().any(|j| j == "ID_0999" || j.contains("999")), "绝不能走 w101=999");
+        let h = scene.driver.script_state_28();
+        assert_eq!(h[0], 2, "state[0] 保留");
+        assert_eq!(h[1], 7, "state[1]（w102）保留");
+        assert_eq!(h[2], 204, "state[2] = 所选事件 ID（SCE_ID）");
+        assert_eq!(h[3], 0, "state[3] = 块号");
+        assert_eq!(h[4], 0, "state[4] = 旧块号");
+        assert_eq!(h[5], 1, "state[5] = 事件号（按钮 5 − 4 = 1）");
+        assert_eq!(h[6], 0, "state[6] = 旧事件号");
+        // vars / flags / 时钟保留（\Exit(5) 那一套 reset 不清全局量）。
+        assert_eq!(scene.driver.var("w098"), 2, "VM vars 保留");
+        assert_eq!(scene.driver.var("w101"), 999, "w101 仍是脚本写的 999（没有被地图改写）");
+        let flags = scene.driver.export_save_flags();
+        assert_ne!(flags[19 / 8] & (1 << (19 % 8)), 0, "flag flg0019 保留");
+        assert_eq!(scene.driver.clock(), crate::modes::map::GameClock { day: 1, hour: 12, minute: 0 }, "时钟 day/hour/min 保留");
+        assert_eq!(scene.driver.state().time_minutes, Some(1440 + 12 * 60), "time_minutes 保留（含 day）");
+        // 新 ADV 首屏 = 真剧本 0204 的第一个对白块（旧 BEFORE 不再显示）。
+        // 起播后的第一份 `advance()` 可能是阻塞式过渡（新 ADV 首屏前的 `\SceneChg`/`\gFade`
+        // 1200 ms）或 `FrameCost`（`\Face` 吃帧）—— 按真实帧循环推进（tick 到点后自动续取指）。
+        for _ in 0..400 {
+            if scene.driver.state().lines == want_lines {
+                break;
+            }
+            scene.tick(16.0);
+        }
+        assert!(!scene.driver.state().lines.is_empty(), "新 ADV 必须已有首屏");
+        assert_ne!(scene.driver.state().lines, vec!["BEFORE".to_owned()], "旧 ADV 的台词不得残留");
+        assert_eq!(scene.driver.state().lines, want_lines, "新 ADV 首屏必须等于 {want_name} 的真首屏");
+        assert!(scene.driver.state().last_exit_n.is_none(), "新节点状态已清零（last_exit_n 默认 None）");
+    }
+
+    #[test]
+    fn exit_1_without_assets_or_tables_falls_back_to_adv_without_sticking() {
+        // assets=None：make_scene 的默认形状。start_map 报日志并返回 false → 同一帧继续
+        // 旧的「留在 ADV 继续取指」行为（不卡死）。这是有意的失败回退（docs/137）。
+        let src = "IDS0001:{\n@1(\nBEFORE\n@@)\n\\Exit(1)\n@1(\nAFTER\n@@)\n}/";
+        let mut scene = plain_scene(src);
+        let pages = scene.pages_shown;
+        scene.advance();
+        assert!(scene.map.is_none(), "没有资源入口 → 起不了地图");
+        assert_eq!(scene.driver.state().last_exit_n, Some(1));
+        assert_eq!(scene.driver.state().lines, vec!["AFTER".to_owned()], "失败回退：ADV 继续取到下一屏");
+        assert!(scene.pages_shown > pages, "失败回退：下一屏照常开页");
+    }
+
+    #[test]
+    fn real_assets_but_wrong_tbi_falls_back_to_adv() {
+        // state[0]=77 → tbi_77.tbl 不存在 → MapScene::open Err → 回退到 ADV 继续。
+        let Ok(assets) = assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let src = "IDS0001:{\nw098 = 77\n@1(\nBEFORE\n@@)\n\\Exit(1)\n@1(\nAFTER\n@@)\n}/";
+        let mut scene = map_scene_with_assets(src, assets);
+        let pages = scene.pages_shown;
+        scene.advance();
+        assert!(scene.map.is_none());
+        assert_eq!(scene.driver.state().lines, vec!["AFTER".to_owned()]);
+        assert!(scene.pages_shown > pages);
+    }
+
+    #[test]
+    fn map_escape_opens_adv_pause_menu_and_map_survives_close() {
+        let Ok(assets) = assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let src = "IDS0001:{\n@1(\nBEFORE\n@@)\n\\Exit(1)\n@1(\nAFTER\n@@)\n}/";
+        let mut scene = map_scene_with_assets(src, assets);
+        scene.advance();
+        assert!(scene.map.is_some());
+        // Esc → {16,3,1,7} 暂停菜单：地图还在，只是被盖住；菜单自己的动画保活。
+        scene.handle(InputEvent::Cancel);
+        assert!(scene.menu_open, "Esc 必须走现有 ADV 暂停菜单");
+        assert!(scene.menu.is_open());
+        assert!(scene.map.is_some(), "开菜单不销毁地图");
+        assert!(scene.busy(), "菜单在屏：它的入场/退场动画要逐帧推进");
+        // 菜单开着时输入归菜单（Down 不改地图焦点）。
+        let focus_before = scene.map.as_ref().unwrap().focus();
+        scene.handle(InputEvent::Down);
+        assert_eq!(scene.map.as_ref().unwrap().focus(), focus_before, "菜单开着时方向键不穿透给地图");
+        // 菜单关闭（test 里直接 close，等价于原版 state=5 出栈）→ 地图仍在、可继续交互。
+        scene.menu.close();
+        scene.menu_open = scene.menu.is_open();
+        assert!(!scene.menu_open);
+        assert!(scene.map.is_some(), "菜单关闭后地图还在");
+        scene.tick(16.0);
+        assert!(!scene.busy());
+        assert_eq!(scene.driver.state().lines, vec!["BEFORE".to_owned()], "地图往返期间旧 ADV 未推进");
+        scene.handle(InputEvent::Down);
+        assert_eq!(scene.map.as_ref().unwrap().focus(), Some(5), "回地图后键盘焦点照常移动");
+        // 本测试用默认 state[0]=1 → tbi_01；行 1 的 ID=1、三行 COM 是梅尔优/兰花/薄荷。
+        let row = scene.map.as_ref().unwrap().focus_row().expect("焦点行");
+        assert_eq!(row.id, 1);
+        assert_eq!(row.com[0], "梅尔优：心情很好！");
+        // 还可以再选（说明地图状态机没有被菜单往返破坏）。
+        let out = scene.map.as_mut().unwrap().handle(InputEvent::Confirm);
+        assert_eq!(out, MapOutcome::Selected { script_id: 1, block: 0, event: 1 });
+    }
+
+    #[test]
+    fn driver_reset_adv_node_state_preserves_clock_minutes_but_clears_presentation() {
+        let script = scn_parser::parse("IDS0001:{\n\\TimeSet(12:00)\n\\TimeAdd(24:00)\n@1(\nX\n@@)\n}/").expect("parse");
+        let mut d = adv_driver::AdvDriver::new(script);
+        d.start_first().unwrap();
+        let _ = d.advance().unwrap();
+        assert_eq!(d.state().time_minutes, Some(1440 + 720), "TimeSet + TimeAdd 跨天");
+        assert_eq!(d.clock().day, 1);
+        d.reset_adv_node_state();
+        assert_eq!(d.state().time_minutes, Some(1440 + 720), "新 ADV 节点必须保留全局时钟（含 day）");
+        assert_eq!(d.state().time_minutes.unwrap(), 1440 + 720);
+        assert!(d.state().lines.is_empty(), "旧页清零");
+        assert_eq!(d.script_state_28(), [1, 1, 1, 0, 0, 0, 0], "28B 状态不在旧节点里：保留");
     }
 }

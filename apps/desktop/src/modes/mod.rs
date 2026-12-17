@@ -87,6 +87,9 @@ pub(crate) mod title;
 // 它们是游戏流程的一部分（游戏结束、章节过场、暂停菜单），不是调试旋钮。
 pub(crate) mod chaptertitle;
 pub(crate) mod eyecatch;
+// 舰内游走（`map`，director type 5）：docs/136 §B / docs/137。M1 先做与 `AdvScene`
+// 同生命周期的子场景（`AdvScene::map`），不走独立 `GamePhase`。
+pub(crate) mod map;
 pub(crate) mod gameover;
 pub(crate) mod menu;
 pub(crate) mod minimal;

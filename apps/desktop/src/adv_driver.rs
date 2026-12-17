@@ -1648,9 +1648,14 @@ impl AdvDriver {
         let scenario = assets
             .as_ref()
             .and_then(|a| crate::modes::adv::scenario::ScenarioTable::load(a).ok());
+        // 原版新游戏的 28B 进度状态初值 = `{1,1,1,0,0,0,0}`（`sub_406AA0`；docs/81 §5.11.5）：
+        // `state[0]=1` 选 `tbi_01.tbl`、`state[3]=0` 选 `BLOCK1`。读档时
+        // `restore_save_mirror` 会用 `GAP0` 的 `head28` 覆盖它。
+        let mut save_mirror = SaveMirror::new();
+        save_mirror.head28 = [1, 1, 1, 0, 0, 0, 0];
         Self {
             vm: Vm::new(script),
-            save_mirror: SaveMirror::new(),
+            save_mirror,
             state: AdvState::default(),
             side_effects: 0,
             unimplemented: std::collections::BTreeMap::new(),
@@ -1837,6 +1842,42 @@ impl AdvDriver {
     /// 只读镜像（`snapshot_progress` 用：`SaveData::to_progress_save_with_mirror`）。
     pub(crate) const fn save_mirror(&self) -> &SaveMirror {
         &self.save_mirror
+    }
+
+    /// 原版 `[save+0x90]` 的 28B 进度状态（`SaveMirror::head28`；新游戏 `{1,1,1,0,0,0,0}`）。
+    ///
+    /// 舰内游走（map）用它选表/块：`state[0]` → `tbi_%02d.tbl`，`state[3]` → `BLOCK{n}`。
+    pub fn script_state_28(&self) -> [u32; 7] {
+        self.save_mirror.head28
+    }
+
+    /// 共享游戏时钟 `{day, hour, minute}`（原版 `game+776+632` 3 字节）。
+    ///
+    /// 唯一真源是 `AdvState::time_minutes`（`\TimeSet`/`\TimeAdd` 写）；这里按
+    /// `day = total.div_euclid(1440)` 导出三个字段（`docs/51` §三、`docs/137`）。
+    pub fn clock(&self) -> crate::modes::map::GameClock {
+        crate::modes::map::GameClock::from_total_minutes(self.state.time_minutes)
+    }
+
+    /// 舰内游走 `0x4110C0`（伪 C 13374-13407）的 28B 状态写入：
+    ///
+    /// ```text
+    /// state[4] = 旧 state[3]（上一个块）
+    /// state[3] = 本次块号（0..3）
+    /// state[6] = 旧 state[5]（上一个事件号）
+    /// state[5] = 本次事件号（块内行号 = 按钮下标 − 4）
+    /// state[2] = 所选 tbi 记录的 ID（SCE_ID；ADV Init 按它查 id.tbl 的 ID_%04d）
+    /// ```
+    ///
+    /// `state[0]`/`state[1]` 原版本函数不写（保持原值）。返回写后的 28B。
+    pub fn write_map_selection(&mut self, script_id: u32, block: u32, event: u32) -> [u32; 7] {
+        let h = &mut self.save_mirror.head28;
+        h[4] = h[3];
+        h[3] = block;
+        h[6] = h[5];
+        h[5] = event;
+        h[2] = script_id;
+        *h
     }
 
     /// 读档后：用 `GAP0` 的 `head28` / `blob` / 6×48B 记录初始化镜像，
@@ -2616,6 +2657,18 @@ impl AdvDriver {
                     self.pending_exit = Some(n);
                     println!("  [退出] \\Exit({n}) → {}", exit_n_meaning(n));
 
+                    // ★ 2026-12-17（docs/136 §B / docs/137）：`\Exit(1)` = 原版 director type 5
+                    // = 舰内游走（map）。原版此刻写 `{5,1,1,0}` → `sub_405C70 sub=1` 清空旧
+                    // 节点链表并建 type 5 节点：**旧 ADV 节点被销毁、不再取指**。所以这里像
+                    // `\movie` 一样**当场返回** `Advance::Exit { n: 1 }`，不预取同块后续指令
+                    // （同块尾巴属于被销毁的旧节点）。表现层（`AdvScene::apply_advance`）收到
+                    // 后起 `MapScene`；若地图资源加载失败，它再调一次 `advance()`，驱动器
+                    // 从下一条继续取指（退回旧行为，不卡死）。
+                    if n == 1 {
+                        self.pending_exit = None;
+                        return Ok(Advance::Exit { n: 1 });
+                    }
+
                     // ★ P0 分支：章节结束 → 跳到 `w101` 记录的下一场景。
                     //
                     // # 为什么读 `w101` 而不是别的
@@ -3012,12 +3065,20 @@ impl AdvDriver {
                     }
                 }
                 Action::TimeSet { time } => {
+                    // 原版 `sub_420700`（伪 C 25323-25363）：先读现场 `{day,hour,minute}`，
+                    // **只改 hour/minute，day 保持原值**。我方用总分钟线性表示：
+                    // 保留当前 day（= total.div_euclid(1440)），把日内时刻换成参数。
                     if let Some(mins) = parse_time_minutes(&time) {
-                        self.state.time_minutes = Some(mins);
+                        let day = i64::from(self.state.time_minutes.unwrap_or(0)).div_euclid(1440);
+                        let mins = i64::from(mins).rem_euclid(1440);
+                        self.state.time_minutes = Some((day * 1440 + mins) as i32);
                     }
                     self.side_effects += 1;
                 }
                 Action::TimeAdd { delta } => {
+                    // 原版 `sub_4207B0`（伪 C 25365-25419）：`总分钟 = 日内 + delta + 60*hours`；
+                    // `>= 1440` 时 `day += 总分钟/1440` 并把分钟折回一天内 → 跨零点进位到 day。
+                    // 我方总分钟已经按欧几里得除法导出 `{day,hour,minute}`（`GameClock`）。
                     if let Some(d) = parse_time_minutes(&delta) {
                         self.state.time_minutes = Some(self.state.time_minutes.unwrap_or(0) + d);
                     }
@@ -3644,6 +3705,72 @@ impl AdvDriver {
         self.jump_to_script(file, &target);
     }
 
+    /// 舰内游走选完事件后的 ADV 起播：**按 28B 的 SCE_ID（而不是 w101）** 查 `id.tbl`。
+    ///
+    /// 原版依据：`0x41C2BF` 取 `buf[2]` → `0x41C35A wsprintf("ID_%04d")` →
+    /// `OpenSection` → `FILENAME`（docs/81 §5.11.2；docs/136 §2.2）。所以这里只查
+    /// `ID_%04d`，不读 `w101`（tbi 的 ID 与 w101 是两套编号，拿残值会跳错剧本）。
+    ///
+    /// 成功返回 `true`：VM 已切到新剧本的目标场景（变量表/flag/时钟都保留 —— 它们不在
+    /// 旧 ADV 节点里）；表现层清零旧节点后调 `advance()` 即得新 ADV 首屏。
+    /// 失败返回 `false`（日志写明原因），**不把旧状态标成 finished**，调用方可留在 map。
+    pub fn jump_to_script_id(&mut self, number: u32) -> bool {
+        let Some(table) = self.scenario.as_ref() else {
+            println!("  [地图] 跳转需要 id.tbl 才能把 ID_{number:04} 换成文件名，但表没读到 —— 不起播");
+            return false;
+        };
+        let Some(entry) = table.by_number(number).cloned() else {
+            println!("  [地图] id.tbl 里查不到 ID_{number:04} —— 不起播（留在 map）");
+            return false;
+        };
+        self.jump_to_scenario_entry(&entry, &format!("ID_{number:04}"))
+    }
+
+    /// 同上，按**场景 CODE**（`IDSxxxx`）或文件名（`0203.scn` → `ID_0203`）起播。
+    ///
+    /// 返回 `false` = 查不到/读不到/解析失败（原因已打印）。
+    pub fn jump_to_script_name(&mut self, name: &str) -> bool {
+        let Some(table) = self.scenario.as_ref() else {
+            println!("  [地图/跳转] 需要 id.tbl 才能解析 {name}，但表没读到");
+            return false;
+        };
+        let entry = table.by_code(name).cloned().or_else(|| {
+            let stem = name.trim_end_matches(".scn").trim_end_matches(".SCN");
+            stem.parse::<u32>().ok().and_then(|n| table.by_number(n).cloned())
+        });
+        let Some(entry) = entry else {
+            println!("  [地图/跳转] id.tbl 里查不到 {name}");
+            return false;
+        };
+        let label = name.to_owned();
+        self.jump_to_scenario_entry(&entry, &label)
+    }
+
+    /// `id.tbl` 的一条 → `FILENAME` + `CODE` → `jump_to_script`。返回是否真的跳过去了。
+    fn jump_to_scenario_entry(&mut self, entry: &crate::modes::adv::scenario::Entry, label: &str) -> bool {
+        let Some(table) = self.scenario.as_ref() else {
+            return false;
+        };
+        let Some(name) = table.resolve_filename(entry, "") else {
+            println!("  [地图/跳转] {label} 查到 `{}` 但解析不出文件名", entry.filename);
+            return false;
+        };
+        let target = entry.code.clone();
+        let before = self.jumps.len();
+        println!("  [地图/跳转] {label} → {name} → 场景 {target}");
+        let file = name.trim_end_matches(".scn").trim_end_matches(".SCN");
+        self.jump_to_script(file, &target);
+        if self.jumps.len() > before {
+            true
+        } else {
+            // `jump_to_script_impl` 失败时会把 state.finished 置 true（章节链的终态）。
+            // 地图选事件失败不能留在「已结束」—— 恢复成可继续取指/可再选的状态。
+            self.state.finished = false;
+            self.state.waiting = false;
+            false
+        }
+    }
+
     /// ★ docs/135：模拟原版「旧 ADV 节点被销毁、新 ADV 节点由 ctor 清零」这一步。
     ///
     /// 调用点只有 `\Exit(5)`（`Action::Exit` 的 `n == 5` 分支）：原版 case 15
@@ -3657,8 +3784,14 @@ impl AdvDriver {
     /// 内容，原版新 ADV 的 Init 通过 `sub_41C250` 读的是它）、VM 的当前脚本与 PC
     /// （随后由 [`Self::jump_to_next_chapter`] 定位到下一章场景头）、
     /// `pending_exit` 与 `exit_chapter_snapshot`（事件通道，不是节点状态）。
-    fn reset_adv_node_state(&mut self) {
+    /// `pub(crate)`：`\Exit(5)`（本文件内）与地图选完事件的 `accept_map_selection`
+    /// （`modes::adv`，docs/137）共用同一套「旧节点清零、保留 vars/flags/时钟」。
+    pub(crate) fn reset_adv_node_state(&mut self) {
+        // ★ 时钟（`time_minutes`）是 GameData（`game+776+632`）的存档级共享量，不是旧 ADV
+        // 节点的表现状态：新节点必须保留它（docs/137；`\TimeAdd` 写进的是全局时钟）。
+        let clock_minutes = self.state.time_minutes;
         self.state = AdvState::default();
+        self.state.time_minutes = clock_minutes;
         self.chapter_step = ChapterStep::Idle;
         self.voice_release_pending = false;
         self.awaiting_choice = false;
@@ -4077,7 +4210,7 @@ pub const fn exit_requests_next_chapter(n: u8) -> bool {
 /// 「我们已经支持章节推进了」—— 支持的是「换到 `w101` 指向的那份脚本」。
 pub fn exit_n_meaning(n: u8) -> &'static str {
     match n {
-        1 => "时间推进（director 5 / map）—— 未实现：26/26 处脚本都没写 w101，跳会踩残值",
+        1 => "舰内游走（director 5 / map）—— 已实现（M1，docs/137）：\\Exit(1) → MapScene，选事件写 state[2] 后回 ADV；不跳 w101",
         2 => "跨场景移交（director 2 / slg）—— 已实现「切到 w101」",
         3 => "default 分支（director 1 / adv）—— 数据里 0 次",
         4 => "影片收尾 → 回标题（director 8 / title）—— 未实现：写结局旗标，需换 director",
@@ -5069,12 +5202,16 @@ mod tests {
     /// 上一条测的是「不被吞」。这条测**顺序**：
     /// `last_exit_n` 必须在**同一轮**推进里被写进状态，
     /// 而不是等下一次才生效 —— 否则调试输出会落后一屏，看日志时会误判。
+    ///
+    /// 2026-12-17（docs/137）：原先这里用 `\Exit(1)`；`n == 1` 现在是原版语义的
+    /// map 阻塞入口（`\Exit(1)` 当场返回 `Exit{1}`、同块后续指令属于被销毁的旧节点），
+    /// 所以改用仍然「不换章节、继续取指」的 `\Exit(2)` 钉同一条「同轮写状态」性质。
     #[test]
     fn exit_n_is_recorded_in_the_same_advance_as_the_next_line() {
         let src = concat!(
             "IDS0001:{\n",
             "@1(\nAAA\n@@)\n",
-            "\\Exit(1)\n",
+            "\\Exit(2)\n",
             "\\Wait(0)\n", // 插一条非对白指令，确认真的是「继续取指」而不是「下一轮才开始」
             "@1(\nBBB\n@@)\n",
             "}/",
@@ -5093,13 +5230,13 @@ mod tests {
         assert!(matches!(adv, Advance::NextLine), "got {adv:?}");
         assert_eq!(
             events,
-            vec!["Exit(1)".to_owned()],
-            "`\\Exit(1)` 必须报出事件，实际 {events:?}"
+            vec!["Exit(2)".to_owned()],
+            "`\\Exit(2)` 必须报出事件，实际 {events:?}"
         );
         assert_eq!(
             d.state().last_exit_n,
-            Some(1),
-            "`\\Exit(1)` 必须与『BBB』在同一轮 advance 里写进状态"
+            Some(2),
+            "`\\Exit(2)` 必须与『BBB』在同一轮 advance 里写进状态"
         );
     }
 
@@ -7449,18 +7586,18 @@ mod exit_observability_tests {
         // `n == 2` 是这一轮补上的：全库 25 处 `\exit(2)` 的 `w101` 写入率是
         // **25/25**，而修复前 `advance()` 只对 `n == 5` 触发跳转，
         // 于是这 25 处全部走成「继续跑完本文件」—— 25 条章节边断在这里。
-        for n in [2u8, 5] {
+        //
+        // 2026-12-17（docs/137）：`n == 1`（26 处）现在**已实现**为舰内游走（map）入口
+        // ——它不走 `w101`（26/26 处没写），所以仍不在 `exit_requests_next_chapter` 集合里。
+        for n in [1u8, 2, 5] {
             assert!(
                 exit_n_meaning(n).contains("已实现"),
-                "n={n} 的章节跳转已实现，文案必须如实标注；实际: {}",
+                "n={n} 已实现（1=map / 2,5=章节跳转），文案必须如实标注；实际: {}",
                 exit_n_meaning(n)
             );
         }
         // 其余几个**没**实现，不许声称已实现（这是防「过度声称」的那一半）。
-        //
-        // `n == 1`（26 处）与 `n == 4`（2 处）的 `w101` 写入率都是 **0**，
-        // 拿残值跳转会把玩家丢到不相干的剧本上 ⇒ 故意不跳，也不许说已实现。
-        for n in [1u8, 3, 4] {
+        for n in [3u8, 4] {
             assert!(
                 !exit_n_meaning(n).contains("已实现"),
                 "n={n} 尚未实现，文案不许声称「已实现」；实际: {}",
@@ -7535,7 +7672,9 @@ mod exit_observability_tests {
     /// 日志会永远显示旧值，看日志时会误判执行进度。
     #[test]
     fn the_latest_exit_wins() {
-        let (_, d) = run("IDS0001:{\n\\Exit(1)\n\\Exit(5)\n}/");
+        // 2026-12-17：`\Exit(1)` 现在是 map 入口（当场停）；用仍走「继续取指」的
+        // `\Exit(3)`（default/adv，不换章节）与 `\Exit(5)` 串起来钉「记最后一个」。
+        let (_, d) = run("IDS0001:{\n\\Exit(3)\n\\Exit(5)\n}/");
         assert_eq!(
             d.state().last_exit_n,
             Some(5),
@@ -8022,6 +8161,79 @@ mod playability_e2e_tests {
         d.start_first().expect("应能启动");
         d.advance().expect("推进");
         assert_eq!(d.state().time_minutes, Some(12 * 60 + 30 + 45));
+    }
+
+    /// ★ docs/137：`\TimeSet` 只换 hh:mm、**保留 day**（原版 `sub_420700` 伪 C 25323-25363：
+    /// 先读现场 `{day,hour,minute}`，只回写 hour/minute）；`\TimeAdd` 跨 1440 分钟把进位
+    /// 记进 day（`sub_4207B0` 伪 C 25365-25419）。两者共用 `time_minutes` → `GameClock`
+    /// （`day = total.div_euclid(1440)`、`hour/min = rem_euclid(1440)`）。
+    #[test]
+    fn time_set_preserves_day_and_time_add_carries_into_day() {
+        let src = "IDS0001:{\n\\TimeAdd(24:00)\n\\TimeSet(08:30)\n@1(\n  台词\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d.advance().expect("推进");
+        assert_eq!(d.state().time_minutes, Some(1440 + 8 * 60 + 30), "TimeSet 必须保留 TimeAdd 进上来的 day=1");
+        assert_eq!(
+            d.clock(),
+            crate::modes::map::GameClock { day: 1, hour: 8, minute: 30 },
+            "day/hour/minute 从 time_minutes 导出"
+        );
+        // 没跨天：TimeSet 从头来（day=0）
+        let script = scn_parser::parse("IDS0001:{\n\\TimeSet(23:59)\n@1(\n  X\n@@)\n}/").unwrap();
+        let mut d = AdvDriver::new(script);
+        d.start_first().unwrap();
+        d.advance().unwrap();
+        assert_eq!(d.clock(), crate::modes::map::GameClock { day: 0, hour: 23, minute: 59 });
+        // \TimeAdd 跨天：23:59 + 23:00 = 46:59 → day 1, 22:59（原版 sub_4207B0 的
+        // 「total ≥ 1440 → day += total/1440、分钟折回」）。
+        let script = scn_parser::parse("IDS0001:{\n\\TimeSet(23:59)\n\\TimeAdd(23:00)\n@1(\n  X\n@@)\n}/").unwrap();
+        let mut d = AdvDriver::new(script);
+        d.start_first().unwrap();
+        d.advance().unwrap();
+        assert_eq!(d.clock(), crate::modes::map::GameClock { day: 1, hour: 22, minute: 59 });
+    }
+
+    /// ★ docs/137：`0x4110C0` 的 28B 状态写入 ——
+    /// `state[4]=旧 state[3]`、`state[3]=块`、`state[6]=旧 state[5]`、`state[5]=事件号`、
+    /// `state[2]=所选 ID`；`state[0]/state[1]`（tbi 号 / 摘要索引）不动。
+    #[test]
+    fn write_map_selection_shifts_head28_like_4110c0() {
+        let script = scn_parser::parse("IDS0001:{\n@1(\n  X\n@@)\n}/").unwrap();
+        let mut d = AdvDriver::new(script);
+        assert_eq!(d.script_state_28(), [1, 1, 1, 0, 0, 0, 0], "新游戏初值 sub_406AA0 = [1,1,1,0,0,0,0]");
+        d.set_var("w098", 2);
+        d.set_var("w102", 7);
+        d.sync_save_mirror();
+        assert_eq!(&d.script_state_28()[..3], &[2, 7, 1], "w098→head28[0]，w102→head28[1]");
+        let h = d.write_map_selection(204, 0, 1);
+        assert_eq!(h, [2, 7, 204, 0, 0, 1, 0]);
+        let h = d.write_map_selection(209, 1, 3);
+        assert_eq!(h, [2, 7, 209, 1, 0, 3, 1], "state[4]/state[6] 记住上一次的块/事件");
+        assert_eq!(d.script_state_28(), h);
+        assert_eq!(d.state().time_minutes, None, "写 28B 不碰时钟");
+    }
+
+    /// `\Exit(1)` 当场返回 `Advance::Exit { n: 1 }`，不预取同块后续指令 —— 与 `\movie`
+    /// 同一个理由（docs/137 / 原版 `0x405C70 sub=1` 清空旧节点链表）。下一次 `advance()`
+    /// 从下一条继续（表现层在地图起不来时走这条回退）。
+    #[test]
+    fn exit_1_reports_and_stops_without_prefetching_trailing_instructions() {
+        let src = "IDS0001:{\n@1(\nA\n@@)\n\\Exit(1)\n@1(\nTRAIL\n@@)\n}/";
+        let script = scn_parser::parse(src).unwrap();
+        let mut d = AdvDriver::new(script);
+        d.start_first().unwrap();
+        assert!(matches!(d.advance().unwrap(), Advance::NextLine));
+        let adv = d.advance().unwrap();
+        assert!(matches!(adv, Advance::Exit { n: 1 }), "got {adv:?}");
+        assert_eq!(d.state().last_exit_n, Some(1));
+        assert_eq!(d.state().lines, vec!["A".to_owned()], "同块尾巴不许被预取覆盖当前屏");
+        assert!(d.jumps().is_empty(), "Exit(1) 不按 w101 跳任何剧本");
+        // 回退路径：再 advance() 才取到 TRAIL（表现层在 map 起不来时就是立刻这样做）。
+        let adv = d.advance().unwrap();
+        assert!(matches!(adv, Advance::NextLine), "got {adv:?}");
+        assert_eq!(d.state().lines, vec!["TRAIL".to_owned()]);
     }
 
     /// `\TimeCheck` 的**三态编码**与写入目标。
