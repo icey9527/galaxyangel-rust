@@ -2709,10 +2709,21 @@ impl AdvDriver {
                         if n == 5 {
                             // Exit 那一帧的章号（下一章脚本可能马上改写 w098）。
                             self.exit_chapter_snapshot = Some(self.vm.var("w098"));
+                            // ★ docs/135：原版这里是「销毁旧 ADV 节点 → 过场 → 新建一个」。
+                            // `0x405C70` 的 sub=1 销毁旧节点；`0x40E400 → sub_40B210(1,1,0)`
+                            // → 新 ADV ctor `0x42B620`（子对象 `0x422250` 里
+                            // `mov ecx,0x3264 / xor eax,eax` 清零整块状态）。
+                            // 所以旧节点的对白/立绘/背景/章节三态都不属于新节点。
+                            // VM 变量（w098/w101/…）是全局 SaveData（`game+0x308`）里的，
+                            // 不随节点销毁 —— 只清节点内状态，不动 `vm`。
+                            self.reset_adv_node_state();
                             self.jump_to_next_chapter();
                             if !self.state.finished {
                                 continue;
                             }
+                            // 跳转失败（w101 无效 / 表缺失 / 读不到脚本）：新节点根本没建成，
+                            // 保留若无可诊断值（`\Exit(5)` 本身仍是「最近一次 Exit」）。
+                            self.state.last_exit_n = Some(n);
                             return Ok(Advance::End);
                         }
                         self.pending_chapter_jump = true;
@@ -3631,6 +3642,29 @@ impl AdvDriver {
         // 不能再加 `&`（那会触发 `clippy::needless_borrow`）。
         let file = name.trim_end_matches(".scn");
         self.jump_to_script(file, &target);
+    }
+
+    /// ★ docs/135：模拟原版「旧 ADV 节点被销毁、新 ADV 节点由 ctor 清零」这一步。
+    ///
+    /// 调用点只有 `\Exit(5)`（`Action::Exit` 的 `n == 5` 分支）：原版 case 15
+    /// 写 `{6,1,1}` → `0x405C70 sub=1` 清空旧节点链表（旧 ADV 析构）；eyecatch
+    /// 淡出后 `0x40E400 → sub_40B210(1,1,0)` 建 type 1 新 ADV；ctor `0x42B620`
+    /// 的子对象 `0x422250` 有一段 `mov ecx,0x3264 / xor eax,eax` 清零循环
+    /// （docs/81 §5.3.2）。旧节点的 `adv+0x134`（章节/参数窗三态）、对白行、
+    /// 说话人、立绘槽、背景号、效果队列都不属于新节点。
+    ///
+    /// **保留**：VM 变量表（`w098/w101/flg…` 是全局 SaveData `game+0x308` 的
+    /// 内容，原版新 ADV 的 Init 通过 `sub_41C250` 读的是它）、VM 的当前脚本与 PC
+    /// （随后由 [`Self::jump_to_next_chapter`] 定位到下一章场景头）、
+    /// `pending_exit` 与 `exit_chapter_snapshot`（事件通道，不是节点状态）。
+    fn reset_adv_node_state(&mut self) {
+        self.state = AdvState::default();
+        self.chapter_step = ChapterStep::Idle;
+        self.voice_release_pending = false;
+        self.awaiting_choice = false;
+        self.pending_font_color = None;
+        self.pending_chapter_jump = false;
+        self.restored_page_pending = false;
     }
 
     /// 已经发生过的跨文件跳转（按顺序，元素是目标场景键 `IDSyyyy`）。
@@ -9236,5 +9270,81 @@ mod play_se_arg_tests {
         );
         assert_eq!(ch.se_slots_busy(), 0);
         d.shutdown_audio();
+    }
+
+    /// ★ docs/135：`\Exit(5)` 的这一帧，原版**销毁旧 ADV 节点**（case 15 写 `{6,1,1}` →
+    /// `0x405C70 sub=1` 清空节点链表）；eyecatch 淡出后 `sub_40B210(1,1,0)` 建 type 1
+    /// 新 ADV（ctor `0x42B620` 清零 `0x3264` 字节状态，`adv+0x134 = 0`）。
+    ///
+    /// 驱动层在 Exit 帧当场按 `w101` 跳下一章（docs/134），所以必须同时把**旧节点的
+    /// AdvState** 换成新节点的零状态：对白行/说话人/立绘槽/背景/`chapter_title`/
+    /// `chapter_step`/效果队列都是旧节点的。否则：
+    ///   * 下一章开头 `\gfade(0,0,1)` → `Advance::Transition{1000}` 期间
+    ///     `state().lines` 还是旧章末页 ⇒ `AdvScene` 把旧页面重新上屏淡出 1 秒；
+    ///   * `chapter_step` 停在旧节点的 `Shown/Released` ⇒ 新章节的 `\chapter(N)`
+    ///     被 `if self.chapter_step == Idle` 挡掉、章节卡不再出现。
+    ///
+    /// 保留的是**全局** VM 变量（`w098/w101/…` 在 SaveData `game+0x308` 里）与事件通道
+    /// （`Exit{5}` 事件、`take_exit_chapter_snapshot()` 的 Exit 帧章号）。
+    /// 真下一章：`w101 = 400` → `ID_0400` → `0400.scn`（`IDS0400` 全是赋值 +
+    /// `>0410->IDS0401`）→ `0410.scn:IDS0401` 的第一条是 `\gfade(0,0,1)`（1000 ms）。
+    #[test]
+    fn exit_5_resets_the_adv_node_state_but_keeps_vm_vars() {
+        let src = concat!(
+            "IDS0001:{\n",
+            "\\Speaker(007)\n",
+            "\\SceneChg(3,5,0,0,0,0,0)\n",
+            "\\Face(221,0,223,0)\n",
+            "\\chapter(1)\n",
+            "@1(\nOLD_PAGE_LINE\n@@)\n",
+            "w098 = 3\n",
+            "w101 = 400\n",
+            "\\Exit(5)\n",
+            "}/",
+        );
+        let script = scn_parser::parse(src).expect("合成脚本应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        let mut saw_old_page = false;
+        for _ in 0..16 {
+            let a = d.advance().expect("advance");
+            if matches!(a, Advance::NextLine) {
+                saw_old_page = true;
+                break;
+            }
+        }
+        assert!(saw_old_page, "前提：要先开出旧章末页 OLD_PAGE_LINE");
+        assert_eq!(d.state().lines, vec!["OLD_PAGE_LINE".to_owned()]);
+        assert_eq!(d.state().portrait_slots, [None, Some(223), None], "前提：旧页立绘槽已设");
+        assert_eq!(d.state().scene_chg.map(|s| s.bg_id), Some(5), "前提：旧页背景已设");
+        assert_eq!(d.state().chapter_title, Some(1), "前提：旧节点已发过章节卡请求");
+        assert_eq!(d.chapter_step(), ChapterStep::Shown, "前提：旧节点 adv+0x134 非 0");
+
+        let a = d.advance().expect("advance to Exit");
+        assert!(matches!(a, Advance::Exit { n: 5 }), "必须交 Exit{{5}}，实际 {a:?}");
+        // —— 旧节点状态已清（新 ADV 节点的 ctor 零状态）——
+        assert!(d.state().lines.is_empty(), "旧页对白行必须随旧节点销毁：{:?}", d.state().lines);
+        assert_eq!(d.state().speaker, None);
+        assert_eq!(d.state().portrait_slots, [None, None, None], "旧立绘槽不得带进新节点");
+        assert!(d.state().scene_chg.is_none(), "旧背景号不得带进新节点");
+        assert_eq!(d.state().chapter_title, None, "旧节点的章节卡请求不得带进新节点");
+        assert_eq!(d.chapter_step(), ChapterStep::Idle, "adv+0x134 在新节点里是 0 ⇒ 新章节的 \\Chapter(N) 要能再发请求");
+        assert_eq!(
+            d.state().effects.len(),
+            1,
+            "旧节点的效果队列已清；只剩新章 0410.scn 第一条 \\gfade(0,0,1) 排队的 Fade：{:?}",
+            d.state().effects
+        );
+        assert!(
+            matches!(d.state().effects[0], EffectCommand::Fade { fade_in: false, color: 0, ms: 1000 }),
+            "新节点里唯一的效果应是新章 fade-out 1000 ms：{:?}",
+            d.state().effects
+        );
+        // —— 全局 VM 变量 / 事件通道不被清 ——
+        assert_eq!(d.var("w098"), 4, "下一章 0400.scn 开头 w098 = 4 已执行（全局保存变量）");
+        assert_eq!(d.var("w101"), 400, "w101 是全局变量");
+        assert_eq!(d.take_exit_chapter_snapshot(), Some(3), "eyecatch 章号仍是 Exit 帧的 w098 = 3");
+        assert_eq!(d.script_name(), "0410.scn", "已按 w101=400 → ID_0400 → 0400.scn → 0410.scn 换好脚本");
+        assert_eq!(d.last_chapter_jump_n(), Some(5), "粘性诊断记录不变");
     }
 }

@@ -2091,6 +2091,9 @@ struct AdvScene {
     /// 要么按颜色上传最多 8 张 1×1 贴图（每张 4 字节，代价可忽略）。
     /// 这里选后者 —— **不改 `rt-gfx`** 是本任务写作用域的硬约束。
     overlay_tex: [Option<rt_gfx::TextureId>; 8],
+    /// ★ docs/135：旧 ADV 节点销毁时要释放、但当时没有 `Renderer` 的旧节点贴图
+    /// （旧背景 / 旧名条）。下一次 `sprites()` 或 `release_gpu` 里 `free_texture`。
+    retired_textures: Vec<rt_gfx::TextureId>,
     /// 阻塞性过渡还剩多久（毫秒）。`0` = 没有在等。
     ///
     /// # 为什么这个等待放在表现层
@@ -2613,6 +2616,7 @@ impl AdvScene {
             button_states: ui_buttons::ButtonStates::all_normal(),
             effects: effects::Effects::new(),
             overlay_tex: [None; 8],
+            retired_textures: Vec::new(),
             transition_left: 0.0,
             transition_pending: false,
             wait_left: 0.0,
@@ -3614,6 +3618,79 @@ impl AdvScene {
     ///
     /// 返回 `true` = 过场已接管（调用方必须立刻 `return`，不要递归 `advance()`；
     /// 驱动层暂存的 deferred outcome 要等过场播完再消费）。
+    /// ★ docs/135：`\Exit(5)` 时原版**销毁旧 ADV 节点**；eyecatch 淡出后
+    /// `sub_40B210(1,1,0)` 新建 type 1 ADV 节点（ctor `0x42B620` 清零
+    /// `0x3264` 字节状态）。本移植同一个 `AdvScene` 跨章复用，所以要在
+    /// 「旧节点被销毁」这一刻把属于旧节点的画面状态全部清掉：
+    /// 旧一屏的对白/背景/立绘/小头像/名条/`.rat` 叠加层/淡变计时，以及只在
+    /// 单个节点生命周期内有效的一次性请求闸门（`chapter_card_started` /
+    /// `param_win_started`；原版 `adv+0x134` 在新节点里是 0）。
+    ///
+    /// 不清的：资源表、字体、贴图缓存句柄（新节点重传前先复用）、音频、
+    /// 全局设置、Backlog 历史（`GameData+0x748`，全局）、指针位置。
+    ///
+    /// 不清这里会怎样（用户 21:25「还是有旧画面的转场」）：eyecatch 淡出结束、
+    /// 旧页的 `lines`/`text_latched`/背景/立绘都还在 ⇒ 下一章脚本第一句
+    /// `\gfade(0,0,1)`（1000 ms 淡出）期间**整张旧章末页重新上屏淡出 1 秒**；
+    /// 而且 `chapter_step` 仍是旧节点的 `Released` ⇒ 新章节的 `\chapter(N)`
+    /// 被原版语义忽略、章节卡再也不出。
+    fn reset_presentation_for_new_adv_node(&mut self) {
+        self.ui_visible = true;
+        self.text_latched = false;
+        self.text_seen = false;
+        // 驱动侧计数器已被 `AdvDriver::reset_adv_node_state` 归零；这里也归零，
+        // 之后新脚本排队的 `\SceneChg` / `\gFade(1,…)` 才会被 `apply_advance`
+        // 的 `sync_*_seq` 正常消费。
+        self.seen_scene_chg_seq = 0;
+        self.seen_text_clear_seq = 0;
+        self.chapter_card_started = false;
+        self.param_win_started = false;
+        self.scene_swap = None;
+        self.auto_left_ms = None;
+        self.in_backlog = false;
+        self.deferred_backlog_page = None;
+        self.restored_backlog_page_is_current = false;
+        self.hover_page = None;
+        self.kb_page = None;
+        self.page_ordinal_in_scene = 0;
+        self.page_scene_seen = None;
+        self.typing = Typewriter::new(self.runtime_config.text_speed);
+        self.text_cache_key = None;
+        self.pending_page = false;
+        self.resume_after_skip = false;
+        self.frame_cost_pending = false;
+        // 背景/名条：`emit_background_sprite` / `place_bar_visible` 只看 `bg_tex` /
+        // `place_tex+place_pos`（既有判据，未改），所以这里必须把旧节点的句柄摘掉，
+        // 否则 `sprites()` 会把旧背景、旧名条重新画出来（docs/135 的旧画面）。
+        // 句柄放进 `retired_textures`，下一次 `sprites()`/`release_gpu` 有 Renderer
+        // 时 `free_texture`；新节点的 `\SceneChg` 到来时再按需 upload。
+        self.bg_shown = None;
+        self.bg_loaded = None;
+        if let Some(tex) = self.bg_tex.take() {
+            self.retired_textures.push(tex);
+        }
+        self.face_layer = face::FaceLayer::new();
+        self.face_pos = None;
+        self.place_shown = None;
+        self.place_pos = None;
+        if let Some(tex) = self.place_tex.take() {
+            self.retired_textures.push(tex);
+        }
+        self.portrait_layer = portrait::PortraitLayer::new();
+        self.portrait_pos = [None; portrait::SLOT_COUNT];
+        self.portrait_restore_pending = None;
+        self.choice = None;
+        self.choice_dirty = false;
+        self.rat_layer.retire_all_for_new_adv_node();
+        self.page_cursor = page_cursor::PageCursor::new();
+        self.auto_layer = auto_layer::AutoLayer::new();
+        self.button_states = ui_buttons::ButtonStates::all_normal();
+        self.effects = effects::Effects::new();
+        self.transition_left = 0.0;
+        self.transition_pending = false;
+        self.wait_left = 0.0;
+    }
+
     fn start_eyecatch(&mut self) -> bool {
         // ★ docs/134：章号必须是 **`\Exit(5)` 那一帧**的 `w098`（原版 case 15 在
         // Exit 帧读 `[ebp+0x25A4]` 当 payload）。现在 `n == 5` 当场跳下一章并继续取指，
@@ -6832,6 +6909,12 @@ impl AdvScene {
         if let adv_driver::Advance::Exit { n } = adv {
             println!("  [章节] \\Exit({n}) → {}", exit_target_hint(n));
             if n == 5 {
+                // ★ docs/135：旧 ADV 节点此刻已被原版销毁（case 15 `{6,1,1}` →
+                // `0x405C70 sub=1`），过场淡出后建的是全新 ADV 节点（ctor 清零）。
+                // 先把旧一屏的画面状态清干净，过场结束后才不会把旧章末页重新
+                // 上屏（下一章开头 `\gfade(0,0,1)` 的 1000 ms 淡出会让它可见 1 秒），
+                // 新章节的 `\chapter(N)` 也才能像原版一样发出章节卡请求。
+                self.reset_presentation_for_new_adv_node();
                 // ★ `\Exit(5)` → 全屏 eyecatch（场景类型 6，**独立场景替换**）。
                 //
                 // 原版 `0x4236A7` 写 `{type=6, sub=1, stage=1, payload}`；`sub=1`
@@ -7033,6 +7116,10 @@ impl AdvScene {
     /// 而系统光标早就被关掉 —— 鼠标彻底消失）。所以把指针的 push 放在
     /// **外层**，让「指针最后」成为结构上不可破坏的约束，而不是一条注释。
     fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
+        // ★ docs/135：旧 ADV 节点销毁时摘下的旧背景/旧名条句柄（`tick` 没有 Renderer）。
+        for id in self.retired_textures.drain(..) {
+            renderer.free_texture(id);
+        }
         // 回收已播完过场的 GPU 贴图：`tick` 没有 `Renderer`，只能在这里 `free_texture`。
         for mut eye in self.eyecatch_gc.drain(..) {
             for id in eye.drain_textures() {
@@ -8984,6 +9071,9 @@ impl AdvScene {
     }
 
     fn release_gpu(&mut self, renderer: &mut Renderer) {
+        for id in self.retired_textures.drain(..) {
+            renderer.free_texture(id);
+        }
         if let Some(id) = self.bg_tex.take() {
             renderer.free_texture(id);
         }
@@ -18573,10 +18663,14 @@ mod eyecatch_scene_tests {
             scene.pages_shown, pages_before,
             "过场开始时显示层还没开下一章这一页（deferred 要等过场播完才消费）"
         );
-        assert_eq!(
-            scene.driver.state().lines,
-            vec!["L1".to_owned()],
-            "过场开始时还没取到下一章台词（首条结果是 SceneChg 过渡）"
+        // ★ docs/135 更正：旧断言是 `lines == ["L1"]`（把旧节点的对白带进过场期间）。
+        // 原版 `\Exit(5)` case 15 → `0x405C70 sub=1` 销毁旧节点，eyecatch 后新建的
+        // ADV 是零状态（ctor `0x42B620` 清零 `0x3264` 字节）⇒ 旧 L1 必须已清，
+        // 而下一章 `0120.scn` 的首条结果 `\SceneChg(1,053,…)` 只是 Transition（还没取台词）。
+        assert!(
+            scene.driver.state().lines.is_empty(),
+            "过场开始时还没有任何一屏属于新 ADV 节点（旧 L1 已随旧节点销毁），实际 {:?}",
+            scene.driver.state().lines
         );
 
         // 无窗口环境：同一份 `.rat`、贴图句柄为空（时间轴/相位与生产同一份代码）。
@@ -21548,6 +21642,86 @@ mod eyecatch_buttons_tests {
             "旧章末屏「第3章 结束」不得进驱动状态，实际 {:?}",
             driver.state().lines
         );
+    }
+
+    /// ★ docs/135（用户 21:25「还是有旧画面的转场啊」）：docs/134 只作废了 `\Exit(5)` 的
+    /// 旧脚本尾巴；过场结束回 ADV 后，**旧章末页本身**仍然留在 `AdvScene` 里。
+    /// 原版此刻旧 ADV 节点已被销毁（`0x405C70 sub=1`）、eyecatch 淡出后是新 ADV
+    /// （`sub_40B210(1,1,0)` → ctor `0x42B620` 清零 `0x3264` 字节状态，docs/81 §5.3.2）。
+    /// 这个测试钉住「新章节从新 ADV 的干净画面开始」：
+    ///   ① 过场淡出刚结束：旧 `OLD_PAGE_LINE`/`text_latched`/立绘/背景都不在；
+    ///      新章第一条 `\gfade(0,0,1)`（`0410.scn:IDS0401`）→ `Transition{1000}`，
+    ///      这 1 秒里屏幕不能再出现旧章末页（旧实现：旧对白+旧图淡出 1 秒）；
+    ///   ② 接着 `\chapter(4)`：旧节点 `adv+0x134` 非 0 会把它吞掉（无章节卡）；
+    ///      新节点 `chapter_step == Idle` ⇒ `chapter_title = Some(4)`、
+    ///      `pkscr04.rat` 章节卡必须出现；
+    ///   ③ 全程 `lines` 不再出现 `OLD_PAGE_LINE`，最终到新章第一句
+    ///      「艾尔西欧鲁，开始进行超时空跃迁。」；过场章号快照仍是 Exit 帧的 3（pescr03）。
+    #[test]
+    fn after_eyecatch_new_adv_node_starts_clean_and_shows_chapter_4_card() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else { return; };
+        let src = concat!(
+            "IDS0001:{\n",
+            "\\chapter(1)\n",
+            "@1(\nOLD_PAGE_LINE\n@@)\n",
+            "w098 = 3\n",
+            "w101 = 400\n",
+            "\\Exit(5)\n",
+            "}/",
+        );
+        let mut scene = make_scene_with_assets(src, assets);
+        // 模拟真实存档进度：第 1 章的章节卡已经放过（旧节点 adv+0x134 已经非 0，
+        // `chapter_card_started` 已置位）；这正是旧实现里第 2..N 章章节卡全被吞掉的状态。
+        scene.chapter_card_started = true;
+        assert_eq!(scene.driver.state().lines, vec!["OLD_PAGE_LINE".to_owned()], "前提：旧章末页在屏");
+        assert_eq!(scene.driver.chapter_step(), adv_driver::ChapterStep::Shown, "前提：旧节点已发过 \\Chapter(1)");
+        let pages_before = scene.pages_shown;
+        scene.advance();
+        assert!(scene.eyecatch.is_some(), "\\Exit(5) 必须起过场");
+        assert_eq!(scene.eyecatch.as_ref().unwrap().chapter(), 3, "过场是 Exit 帧的 w098=3 → pescr03");
+        assert!(scene.driver.state().lines.is_empty(), "过场一起，旧页对白必须已随旧节点销毁");
+        assert_eq!(scene.driver.state().chapter_title, None);
+        assert_eq!(scene.driver.chapter_step(), adv_driver::ChapterStep::Idle, "新 ADV 节点的 adv+0x134 从 0 开始");
+
+        let table = { let eye = scene.eyecatch.as_ref().unwrap(); eye.real_table(scene.assets.as_ref().unwrap()) };
+        scene.eyecatch.as_mut().unwrap().attach_gpu_free_scene_with_table(table.clone());
+        let mut frames = 0;
+        while !scene.eyecatch.as_ref().unwrap().is_at_rest() { scene.tick(0.016); frames += 1; assert!(frames < 5000); }
+        let (x, y) = center_of(&scene, &table, 108);
+        scene.handle(InputEvent::Click { x, y });
+        let req = scene.take_scene_request().expect("108 → GoNext 请求");
+        assert_eq!(req.dialog, Some(crate::modes::router::DialogVariant::GoNext));
+        scene.on_overlay_dialog_result(1);
+        while scene.eyecatch.is_some() { scene.tick(0.016); frames += 1; assert!(frames < 20000, "过场淡出必须能结束"); }
+
+        // ① 淡出刚结束：新章第一条 `\gfade(0,0,1)` 的 Transition{1000} 到了，
+        //    但旧一屏的画面状态已经清空 —— 这 1 秒里不能再画出旧章末页。
+        assert!(scene.transition_pending, "0410.scn IDS0401 第一条是 \\gfade(0,0,1) → 1000 ms 过渡");
+        assert_eq!(scene.transition_left, 1000.0);
+        assert!(scene.driver.state().lines.is_empty(), "旧章末页对白不得留在新节点：{:?}", scene.driver.state().lines);
+        assert!(!scene.text_latched, "旧一屏的 text_latched 不得带进新节点（否则旧台词/框重新上屏）");
+        assert!(!scene.text_seen, "新节点还没出现过文字");
+        assert!(scene.bg_shown.is_none(), "新节点还没有采纳过任何背景");
+        assert!(scene.driver.state().portrait_slots == [None, None, None], "旧立绘槽已清");
+        assert_eq!(scene.pages_shown, pages_before, "还没开新页");
+        assert!(scene.chapter_card.is_none(), "章节卡还没到（\\chapter(4) 在 \\gfade 之后）");
+
+        // ② 过渡的每一帧：旧页绝不回来；随后第 4 章章节卡出现、新章第一页开出。
+        let mut saw_card = false;
+        let mut saw_next_page = false;
+        for _ in 0..8000 {
+            assert!(!scene.driver.state().lines.iter().any(|l| l == "OLD_PAGE_LINE"), "过场后旧章末页不得再出现：{:?}", scene.driver.state().lines);
+            if scene.chapter_card.is_some() {
+                saw_card = true;
+                assert_eq!(scene.driver.state().chapter_title, Some(4), "新章节的 \\chapter(4) 必须发请求（旧节点会吞掉）");
+            }
+            if scene.pages_shown > pages_before { saw_next_page = true; break; }
+            scene.tick(0.016);
+        }
+        assert!(saw_card, "第 4 章章节卡必须出现（旧实现 chapter_card_started 不复位 → 卡片再也不出）");
+        assert!(saw_next_page, "新章第一页必须能开出来");
+        assert_eq!(scene.driver.state().lines, vec!["艾尔西欧鲁，开始进行超时空跃迁。".to_owned()]);
+        assert!(scene.driver.state().lines.iter().all(|l| !l.contains("结束")));
     }
 }
 

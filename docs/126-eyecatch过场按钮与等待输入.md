@@ -411,3 +411,14 @@ test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 - 叠层 Dialog 底图改用 dv.sprites_without_cursor(renderer)（原来 dv.sprites 自带 ADV 自绘指针 +
   宿主 push_cursor(cursor,…) = 同帧两个箭头）；叠层期间指针坐标同步给被挂起 ADV；ADV 阶段也喂窗口级
   CursorLayer。详见 docs/134 §1/§3。
+
+
+---
+
+## ⚠ 2026-12-17 21:25 补充更正（docs/135）
+
+- §1.2/§1.4 的 `0x40E400 → sub_40B210(1,1,0)` 建的新 ADV 是**零状态新节点**：ctor `0x42B620` 的子对象 `0x422250`
+  有 `mov ecx,0x3264 / xor eax,eax` 清零循环（docs/81 §5.3.2）。本移植 `AdvScene` 跨章复用，必须手动做等价清零
+  （docs/135 §5）；否则过场淡出后旧章末页整张回屏 1 秒（下一章 `\gfade(0,0,1)` 的 1000 ms），且 `adv+0x134` 不归零会让
+  第 2 章起 `\chapter(N)` 不出卡。
+- docs/134 的「过场后直接进下一章、不再出现旧画面」仅指旧脚本尾巴被作废；旧章末页自身的回闪是 docs/135 修复的。

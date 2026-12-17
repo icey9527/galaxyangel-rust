@@ -1945,6 +1945,23 @@ impl RatLayer {
         advanced
     }
 
+    /// ★ docs/135：旧 ADV 节点被销毁时，16 槽叠加层随节点一起消失。
+    ///
+    /// 原版槽表（`this+0xF164`）是 ADV 场景对象内的成员 ⇒ `\Exit(5)` 的
+    /// `0x405C70 sub=1` 销毁旧节点时全部清空；新 ADV 节点（type 1，ctor
+    /// `0x42B620`）是全新零表。这里把当前 16 槽里的 `RatScene` 全部挪进
+    /// `gc`（下一次 `flush_gc(renderer)` 释放贴图），槽与全局动画标志归零，
+    /// 保留 `ADV_RAT` 表本身（它是只读资源）。
+    pub fn retire_all_for_new_adv_node(&mut self) {
+        for slot in &mut self.slots {
+            if let Some(scene) = slot.scene.take() {
+                self.gc.push(scene);
+            }
+            *slot = Slot::default();
+        }
+        self.anim_flag = ANIM_FLAG_OFF;
+    }
+
     /// 把 `tick()` 期间退场的场景持有的贴图真正还给 `Renderer`。
     ///
     /// 调用点：`AdvScene::build_sprites` 开头（此时一定有 `&mut Renderer`）

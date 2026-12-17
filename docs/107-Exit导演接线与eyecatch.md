@@ -353,3 +353,15 @@ eyecatch_gc: Vec<eyecatch_scene::EyecatchScene>,  // 已播完、等有 Renderer
 - eyecatch 淡出  x40E400 → sub_40B210(1,1,0) 后新 ADV（type 1）按 w101 直接起下一章；eyecatch 章号取
   \Exit(5) 那一帧的 w098 快照（下一章脚本开头的 w098 = N+1 不能改写它）。
 - eyecatch / 叠层阶段只画一套指针（docs/134 §1/§3）。
+
+
+---
+
+## ⚠ 2026-12-17 21:25 补充更正（docs/135）
+
+- §A2/§B：`sub=1` 清旧节点后被 `0x40E400 → sub_40B210(1,1,0)` 新建的 type 1 ADV 是**全新零状态节点**
+  （ctor `0x42B620` → 子对象 `0x422250` 清零 `0x3264` 字节；`adv+0x134 = 0`）。原版 `w101/w098` 在全局 SaveData
+  （`game+0x308`，`0x41C250` 读）里所以新节点仍能续章；但旧节点的对白/立绘/背景/章节三态/`.rat` 槽表随节点销毁。
+- 本移植跨章复用 `AdvScene`，docs/134 只做了「旧尾巴不执行 + w101 换脚本」，没有清零节点状态 ⇒ 过场后旧章末页
+  回屏 1000 ms + 第 2 章起章节卡丢失。修复：docs/135 §5（`reset_adv_node_state` / `reset_presentation_for_new_adv_node` /
+  `retire_all_for_new_adv_node`）。§A2 的「新 ADV 按 w101 从 w101 起播」仍成立；补「新节点零状态」。
