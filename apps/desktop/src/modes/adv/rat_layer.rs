@@ -695,27 +695,41 @@ fn load_texture(
         return Ok(None);
     }
 
-    let bytes = assets
-        .read_path(name)
-        .map_err(|e| format!("容器里找不到它（{e}）"))?;
-
-    let header = fmt_image::Header::parse(&bytes).map_err(|e| format!("头解析失败：{e}"))?;
-    let surface = fmt_image::Surface::decode(&bytes).map_err(|e| format!("像素解码失败：{e}"))?;
+    // docs/146：`read_path + Header::parse + Surface::decode` 走进程级有界 LRU
+    // （按贴图名小写缓存 `Arc<CachedImage>`）。`pvscr00..03` 共用的 `pveff00.t32`
+    // 只有第一次真解；之后只剩 `renderer.upload`。缓存**不持有 TextureId** ——
+    // `renderer.upload` 仍是本场景自己的那份句柄，由 `RatScene::drain_textures`
+    // / `free_texture` 原样回收，与缓存完全无关（所有权见 `tex_cache` 模块文档）。
+    let img = crate::tex_cache::decode_image(assets, name)?;
 
     // 尺寸以**贴图自己的头**为准：`plan_frame` 的 dest.w/h 是
     // 「贴图宽高 × stretch%」，填错了位置就全错（而且错得很像「图片没对齐」）
-    let id = renderer.upload(&surface);
+    let id = renderer.upload(&img.surface);
     // `.t32` 头 `+0x0C/+0x10` 的 (origin_x, origin_y)：变体贴图对齐常态 quad 用
-    // （TBM 没有这个约定，按 None 处理 → 偏移 0）。
-    let origin = if ext == "t32" && bytes.len() >= 0x14 {
-        Some((
-            i32::from_le_bytes([bytes[0x0C], bytes[0x0D], bytes[0x0E], bytes[0x0F]]),
-            i32::from_le_bytes([bytes[0x10], bytes[0x11], bytes[0x12], bytes[0x13]]),
-        ))
-    } else {
-        None
-    };
-    Ok(Some((header.width, header.height, id, header.is_additive(), origin)))
+    // （TBM 没有这个约定，按 None 处理 → 偏移 0）。`CachedImage::origin` 就是
+    // `Header::pos_x/pos_y`（同一对字节）。
+    let origin = if ext == "t32" { Some(img.origin) } else { None };
+    Ok(Some((img.width, img.height, id, img.additive, origin)))
+}
+
+/// `load_texture` 的无 GPU 前一半：扩展名过滤 + 取（或解）贴图，**不上传**。
+///
+/// 单独拆出来是为了让「第二次取同一张 .rat 贴图命中缓存、返回同一个 `Arc`」
+/// 在无窗口测试里可断言（`resolve_*` 测试）；生产路径就是 [`load_texture`] 调它。
+#[cfg(test)]
+fn resolve_texture_in(
+    assets: &Assets,
+    name: &str,
+    cache: &mut crate::tex_cache::DecodedTextureCache,
+) -> Result<Option<std::sync::Arc<crate::tex_cache::CachedImage>>, String> {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()) {
+        return Ok(None);
+    }
+    crate::tex_cache::decode_image_into(cache, assets, name).map(Some)
 }
 
 /// 一个已加载的 `.rat` 场景（贴图已在 GPU 上）。
@@ -3751,4 +3765,195 @@ mod tests {
             "drain 之后槽里的场景不能再持有句柄");
     }
 
+    // ---- docs/146：已解码贴图缓存（无 GPU，真资产）----
+
+    /// ★ `pvscr00..03.rat` 共用同一张 `pveff00.t32`（960×128）：四张 `.rat`
+    /// 各取一次，只允许真解码 1 次，其余 3 次命中同一 `Arc`。
+    ///
+    /// 变异：把 `tex_cache::decode_image` 的命中分支关掉（每次重新 decode）⇒
+    /// 后面的 `Arc::ptr_eq` 与 `misses == 1` 立刻变红。
+    #[test]
+    fn real_pvscr_shared_texture_decodes_once_across_four_rat_ids() {
+        let Some(assets) = real_assets() else { return };
+        let mut cache = crate::tex_cache::DecodedTextureCache::with_defaults();
+        let mut first: Option<std::sync::Arc<crate::tex_cache::CachedImage>> = None;
+        let mut total = 0usize;
+        for file in ["pvscr00.rat", "pvscr01.rat", "pvscr02.rat", "pvscr03.rat"] {
+            let raw = assets.read_path(file).unwrap_or_else(|e| panic!("{file}: {e}"));
+            let rat = fmt_rat::Rat::parse(&raw).unwrap_or_else(|e| panic!("{file}: {e}"));
+            let names = collect_textures(&rat);
+            for name in names {
+                let Some(img) = resolve_texture_in(&assets, &name, &mut cache).expect("解码")
+                else {
+                    continue;
+                };
+                total += 1;
+                assert_eq!((img.width, img.height), (960, 128), "{file}:{name}");
+                match &first {
+                    Some(f) => assert!(
+                        std::sync::Arc::ptr_eq(f, &img),
+                        "{file}:{name} 必须命中同一个缓存项（同一 Arc）"
+                    ),
+                    None => first = Some(img),
+                }
+            }
+        }
+        assert_eq!(total, 4, "pvscr00..03 每张 .rat 各 1 张贴图");
+        let s = cache.stats();
+        assert_eq!((s.misses, s.hits, s.entries), (1, 3, 1), "4 次取图只真解码 1 次");
+    }
+
+    /// `paiscrNN.rat` = `paiwin.t32`（1–15 共用）+ `paitmNN.t32`（各自不同）：
+    /// 窗口贴图跨 rat 命中同一 `Arc`，道具贴图必须各解各的、不串。
+    #[test]
+    fn real_paicr_shared_window_hits_but_item_textures_stay_distinct() {
+        let Some(assets) = real_assets() else { return };
+        let layer = RatLayer::with_assets(&assets);
+        let mut cache = crate::tex_cache::DecodedTextureCache::with_defaults();
+        let p1 = layer.prepare(1, Some(&assets)).expect("paiscr01 可解析");
+        let p2 = layer.prepare(2, Some(&assets)).expect("paiscr02 可解析");
+        assert_eq!(p1.names.len(), 2, "paiscr01 = 窗口 + 道具 2 张贴图");
+        assert_eq!(p2.names.len(), 2, "paiscr02 = 窗口 + 道具 2 张贴图");
+        let mut got = std::collections::BTreeMap::new();
+        for name in p1.names.iter().chain(p2.names.iter()) {
+            let img = resolve_texture_in(&assets, name, &mut cache)
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+                .unwrap_or_else(|| panic!("{name} 应是静态贴图"));
+            got.entry(name.clone())
+                .or_insert_with(|| img);
+        }
+        let key = |needle: &str| -> String {
+            got.keys()
+                .find(|k| k.to_ascii_lowercase().starts_with(needle))
+                .unwrap_or_else(|| panic!("应含 {needle}，实际 {:?}", got.keys().collect::<Vec<_>>()))
+                .clone()
+        };
+        let win = key("paiwin");
+        let itm1 = key("paitm01");
+        let itm2 = key("paitm02");
+        assert_ne!(itm1, itm2, "两个 rat 的道具贴图必须不是同一张");
+        assert!(!std::sync::Arc::ptr_eq(&got[&itm1], &got[&itm2]));
+        assert!(!std::sync::Arc::ptr_eq(&got[&win], &got[&itm1]));
+        // 上面 `got` 以名字为键去重：第二次遇到 paiwin 时已经命中缓存（hits 计数见下）。
+        let again = resolve_texture_in(&assets, &win, &mut cache).expect("decode").unwrap();
+        assert!(std::sync::Arc::ptr_eq(&got[&win], &again), "paiwin 第二次取必须命中缓存");
+        let s = cache.stats();
+        assert_eq!(s.misses, 3, "paiwin + paitm01 + paitm02 共 3 张不同贴图");
+        // 命中 2 次：paiscr02 的 paiwin（1 次）+ 上面显式 again（1 次）。
+        assert_eq!(s.hits, 2, "两次重复取 paiwin 都命中缓存");
+    }
+
+    /// 缓存按条数淘汰时不会破坏仍被调用方持有的 `Arc`（上传前被淘汰也安全）；
+    /// 被淘汰的贴图下次重新解码，内容仍正确。
+    #[test]
+    fn real_cache_eviction_does_not_break_in_use_surface() {
+        let Some(assets) = real_assets() else { return };
+        let mut cache = crate::tex_cache::DecodedTextureCache::new(1, usize::MAX);
+        let held = resolve_texture_in(&assets, "pveff00.t32", &mut cache)
+            .expect("decode")
+            .expect("texture");
+        assert_eq!((held.width, held.height), (960, 128));
+        // 再解另一张 ⇒ 条数上限 1 把 pveff00 从缓存淘汰。
+        let other = resolve_texture_in(&assets, "paiwin.t32", &mut cache)
+            .expect("decode")
+            .expect("texture");
+        assert!(!std::sync::Arc::ptr_eq(&held, &other));
+        assert!(cache.peek("pveff00.t32").is_none(), "pveff00 应已被淘汰");
+        // 被淘汰只丢缓存那份引用：调用方手里的 held 仍完整可用。
+        assert_eq!((held.width, held.height), (960, 128));
+        assert_eq!(held.surface.pixels.len(), 960 * 128 * 4);
+        assert_eq!(cache.stats().evictions, 1);
+        // 下次再取 pveff00 重新解码（新 Arc），内容尺寸不变。
+        let again = resolve_texture_in(&assets, "pveff00.t32", &mut cache)
+            .expect("decode")
+            .expect("texture");
+        assert!(!std::sync::Arc::ptr_eq(&held, &again));
+        assert_eq!((again.width, again.height), (960, 128));
+        assert_eq!(cache.stats().misses, 3);
+    }
+
+    /// `drain_textures()` 交出 `RatScene` 自己的 GPU 句柄（每张恰好一次），
+    /// 但**不碰**CPU 解码缓存：缓存里没有 `TextureId`，重复取仍命中同一个 `Arc`。
+    #[test]
+    fn real_drain_textures_hands_out_scene_ids_without_touching_decode_cache() {
+        let Some(assets) = real_assets() else { return };
+        let mut cache = crate::tex_cache::DecodedTextureCache::with_defaults();
+        let mut scene = scene_for_test(&assets, "pvscr00.rat").expect("pvscr00 场景");
+        let before = resolve_texture_in(&assets, "pveff00.t32", &mut cache)
+            .expect("decode")
+            .expect("texture");
+        let ids = scene.drain_textures();
+        assert_eq!(ids, vec![TextureId(1_000)], "场景自己的 1 个句柄必须原样交出");
+        assert!(scene.drain_textures().is_empty(), "交出后不得重复给");
+        assert!(scene.is_hidden(), "drain 后场景标记为隐藏");
+        let after = resolve_texture_in(&assets, "pveff00.t32", &mut cache)
+            .expect("decode")
+            .expect("texture");
+        assert!(
+            std::sync::Arc::ptr_eq(&before, &after),
+            "drain/free_texture 只回收场景句柄，缓存里的解码结果必须还在"
+        );
+        assert_eq!(after.surface.pixels.len(), 960 * 128 * 4);
+    }
+
+    /// docs/146 基准（`#[ignore]`，真资产，无 GPU）：按 `ADV_RAT` 表逐 rat 号
+    /// 做两次「`prepare` + 取全部贴图」—— 第 1 次 miss（read_path+parse+decode），
+    /// 第 2 次 hit（零 IO，只剩查表）。共用同一张缓存的 4 个 pvscr / 13 个 paiscr
+    /// 能直接看出：解码只发生在每个贴图名第一次出现时。
+    #[test]
+    #[ignore = "基准（真资产、无 GPU）：cargo test -p desktop --bin desktop rat_decode_cache_bench -- --ignored --nocapture --test-threads=1"]
+    fn rat_decode_cache_bench() {
+        let Some(assets) = real_assets() else {
+            println!("skip: 没有真资产");
+            return;
+        };
+        let layer = RatLayer::with_assets(&assets);
+        let mut cache = crate::tex_cache::DecodedTextureCache::with_defaults();
+        let ids: Vec<u16> = [80u16, 81, 82, 83]
+            .into_iter()
+            .chain(1..=5)
+            .chain(8..=15)
+            .collect();
+        println!("rat_id file         load1(ms) load2(ms) textures");
+        for id in ids {
+            let mut per_load = [0.0f64; 2];
+            let mut names_out = Vec::new();
+            let mut arcs = Vec::new();
+            for (round, slot) in per_load.iter_mut().enumerate() {
+                let t0 = std::time::Instant::now();
+                let p = layer.prepare(id, Some(&assets)).expect("ADV_RAT 表里的 rat 应可解析");
+                let mut this = Vec::new();
+                for name in &p.names {
+                    if let Some(img) = resolve_texture_in(&assets, name, &mut cache).expect("取贴图") {
+                        this.push(img);
+                    }
+                }
+                *slot = t0.elapsed().as_secs_f64() * 1e3;
+                if round == 0 {
+                    names_out = p.names.clone();
+                    arcs = this;
+                } else {
+                    assert_eq!(arcs.len(), this.len());
+                    for (a, b) in arcs.iter().zip(this.iter()) {
+                        assert!(
+                            std::sync::Arc::ptr_eq(a, b),
+                            "rat {id} 第二次 load 必须命中缓存"
+                        );
+                    }
+                }
+            }
+            println!(
+                "{id:>6} {:<12} {:>10.3} {:>10.3} {}",
+                layer.prepare(id, Some(&assets)).map(|p| p.file).unwrap_or_default(),
+                per_load[0],
+                per_load[1],
+                names_out.join(", ")
+            );
+        }
+        let s = cache.stats();
+        println!(
+            "cache: entries={} bytes={} hits={} misses={} evictions={}",
+            s.entries, s.bytes, s.hits, s.misses, s.evictions
+        );
+    }
 }

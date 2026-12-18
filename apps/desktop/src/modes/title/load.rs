@@ -262,7 +262,17 @@ fn load_tan_anim(assets: &Assets, renderer: &mut Renderer, name: &str) -> Option
 fn decode_one(
     assets: &Assets,
     name: &str,
-) -> Result<Option<(u32, u32, u32, fmt_image::Surface)>, String> {
+) -> Result<Option<(u32, u32, u32, std::sync::Arc<fmt_image::Surface>)>, String> {
+    // docs/146：生产路径统一走进程级解码 LRU（见 `decode_one_in`）。
+    crate::tex_cache::with_cache(|cache| decode_one_in(cache, assets, name))
+}
+
+/// [`decode_one`] 的缓存参数化版本（测试可注入独立 `DecodedTextureCache`）。
+fn decode_one_in(
+    cache: &mut crate::tex_cache::DecodedTextureCache,
+    assets: &Assets,
+    name: &str,
+) -> Result<Option<(u32, u32, u32, std::sync::Arc<fmt_image::Surface>)>, String> {
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
@@ -275,28 +285,51 @@ fn decode_one(
         return Ok(None);
     }
 
+    // docs/146：静态贴图（`.t32` / `.tbm` / T32 家族）走有界 LRU ——
+    // `read_path + Header::parse + Surface::decode` 只在首次做，之后拿同一个
+    // `Arc<Surface>`；`renderer.upload` 仍由每个 `LoadedScene` 自己做、自己回收。
+    // `.tan` 是嵌入首帧（0x40 起）的另一条解析规则，**不进这张缓存**，照旧解码。
+    if ext != "tan" {
+        let img = crate::tex_cache::decode_image_into(cache, assets, name)?;
+        return Ok(Some((
+            img.width,
+            img.height,
+            img.priority,
+            std::sync::Arc::clone(&img.surface),
+        )));
+    }
+
     let bytes = assets
         .read_path(name)
         .map_err(|e| format!("容器里找不到它（{e}）"))?;
 
-    let (img_slice, tan_prio) = if ext == "tan" {
-        if bytes.len() > 0x40 && &bytes[0..4] == b"TAN " {
-            let prio = u32::from_le_bytes([bytes[0x14], bytes[0x15], bytes[0x16], bytes[0x17]]);
-            (&bytes[0x40..], Some(prio))
-        } else {
-            return Ok(None);
-        }
+    let (img_slice, tan_prio) = if bytes.len() > 0x40 && &bytes[0..4] == b"TAN " {
+        let prio = u32::from_le_bytes([bytes[0x14], bytes[0x15], bytes[0x16], bytes[0x17]]);
+        (&bytes[0x40..], Some(prio))
     } else {
-        (bytes.as_slice(), None)
+        return Ok(None);
     };
 
     let header = fmt_image::Header::parse(img_slice).map_err(|e| format!("头解析失败：{e}"))?;
     let surface = fmt_image::Surface::decode(img_slice).map_err(|e| format!("像素解码失败：{e}"))?;
     let priority = tan_prio.unwrap_or(header.priority);
-    Ok(Some((header.width, header.height, priority, surface)))
+    Ok(Some((
+        header.width,
+        header.height,
+        priority,
+        std::sync::Arc::new(surface),
+    )))
 }
 
 fn decode_origin_for_rat(assets: &Assets, name: &str) -> Option<(i32, i32)> {
+    // docs/146：刚 `decode_one` 过的 `.t32`/`.tbm` 已在解码缓存里，
+    // 原点就是头 `+0x0C/+0x10`（`Header::pos_x/pos_y`）⇒ 不再为两个整数重读整条容器。
+    // `.tan` 不是缓存项（它的原点从 0x40 后的嵌入帧头取，见下）。
+    if !name.to_ascii_lowercase().ends_with(".tan") {
+        if let Some(img) = crate::tex_cache::peek(name) {
+            return Some(img.origin);
+        }
+    }
     let bytes = assets.read_path(name).ok()?;
     let slice = if name.to_ascii_lowercase().ends_with(".tan") {
         if bytes.len() > 0x40 && &bytes[0..4] == b"TAN " {
@@ -343,13 +376,17 @@ pub(super) fn load_t32_with_header(
     renderer: &mut Renderer,
     name: &str,
 ) -> Option<(TextureId, u32, u32, u32, i32, i32)> {
-    let bytes = assets.read_path(name).ok()?;
-    let header = fmt_image::Header::parse(&bytes).ok()?;
-    let surface = fmt_image::Surface::decode(&bytes).ok()?;
-    let ox = i32::from_le_bytes([bytes[0x0C], bytes[0x0D], bytes[0x0E], bytes[0x0F]]);
-    let oy = i32::from_le_bytes([bytes[0x10], bytes[0x11], bytes[0x12], bytes[0x13]]);
-    let id = renderer.upload(&surface);
-    Some((id, header.width, header.height, header.priority, ox, oy))
+    // docs/146：与 `decode_one` 共用同一张解码缓存（按钮变体 / 数字贴图跨场景复用）。
+    let img = crate::tex_cache::decode_image(assets, name).ok()?;
+    let id = renderer.upload(&img.surface);
+    Some((
+        id,
+        img.width,
+        img.height,
+        img.priority,
+        img.origin.0,
+        img.origin.1,
+    ))
 }
 
 /// 把一批按钮变体贴图也上传进场景。
@@ -756,5 +793,48 @@ mod real_title_texture_tests {
             // 按钮 priority 0x8110、底图 0x8000（原版头里的值）；`prio` 只打印不硬断言。
             let _ = prio;
         }
+    }
+
+    /// docs/146：菜单 `.rat` 换屏（`load_scene_with_assets` → `decode_one`）用的
+    /// 静态贴图走已解码缓存 —— 同一张 `ptbase.tbm` 第二次不再 read+decode，
+    /// 返回缓存里同一个 `Arc<Surface>`；另一张贴图各自正确、不串。
+    ///
+    /// 用独立的 `DecodedTextureCache`（`decode_one_in`，与生产 `decode_one` 同一段
+    /// 代码，只是不碰进程级单例）避免并行测试互相淘汰造成假阴性。
+    #[test]
+    fn title_decode_one_reuses_cached_surface_across_scene_loads() {
+        let Some(assets) = real_assets() else { return };
+        let mut cache = crate::tex_cache::DecodedTextureCache::with_defaults();
+        let a = decode_one_in(&mut cache, &assets, "ptbase.tbm")
+            .expect("ptbase.tbm 可解码")
+            .expect("ptbase.tbm 是静态贴图");
+        assert_eq!((a.0, a.1), (640, 480));
+        assert_eq!(a.3.pixels.len(), 640 * 480 * 4);
+        let b = decode_one_in(&mut cache, &assets, "ptbase.tbm")
+            .expect("第二次解码")
+            .expect("静态贴图");
+        assert!(
+            std::sync::Arc::ptr_eq(&a.3, &b.3),
+            "第二次取 ptbase.tbm 必须命中缓存（同一 Arc）"
+        );
+        let s = cache.stats();
+        assert_eq!((s.misses, s.hits, s.entries), (1, 1, 1));
+        // 另一个 `.t32` 贴图（按钮常态）各自正确、不是同一张。
+        let c = decode_one_in(&mut cache, &assets, "ptbtn00.t32")
+            .expect("ptbtn00.t32 可解码")
+            .expect("静态贴图");
+        assert_eq!((c.0, c.1), (182, 30));
+        assert!(!std::sync::Arc::ptr_eq(&a.3, &c.3));
+        assert_eq!(cache.len(), 2);
+        // 原点（头 +0x0C/+0x10）在缓存项里，与 `decode_origin_for_rat` 单读字节一致。
+        let img = cache.peek("ptbtn00.t32").expect("在缓存里");
+        assert_eq!(Some(img.origin), decode_origin_for_rat(&assets, "ptbtn00.t32"));
+        // `.prm` / `.tan` 仍不是静态贴图：不进缓存。
+        assert!(decode_one_in(&mut cache, &assets, "pteff01.prm").unwrap().is_none());
+        let before = cache.len();
+        let before_misses = cache.stats().misses;
+        let _ = decode_one_in(&mut cache, &assets, "pxbtn01.tan");
+        assert_eq!(cache.len(), before, ".tan 不得进静态贴图缓存");
+        assert_eq!(cache.stats().misses, before_misses, ".tan 不走静态贴图缓存");
     }
 }

@@ -85,6 +85,16 @@ pub enum InputEvent {
     Left,
     /// 方向：右
     Right,
+    /// **Tab**（不带 Shift）：舰内游走 map 的按钮焦点「下一个」。
+    ///
+    /// 原版 `0x410AF0`（map KeyDown，vtable[14]）case 9：`GetAsyncKeyState(16)` 无 Shift →
+    /// `sub_4026E0`（next，仅在按钮管理器状态 3 即 Armed 时动作）。与方向键/Enter 同属
+    /// 「map 键盘焦点环」；ADV 正文/选项框目前**不消费**它（`tests/input_audit.rs` 登记为 Partial）。
+    Tab,
+    /// **Shift+Tab**：舰内游走 map 的按钮焦点「上一个」（`0x410AF0` case 9 + `HIBYTE(GetAsyncKeyState(16))`
+    /// → `sub_402670` prev）。Shift 状态由窗口层 `WindowEvent::ModifiersChanged` 跟踪，在派发前把
+    /// 同一物理按键的 [`InputEvent::Tab`] 换成本变体（`key_to_input` 本身不带修饰键参数）。
+    BackTab,
     /// 切换 UI 显隐 —— 原版的**空格**。
     ///
     /// # 原版证据
@@ -272,6 +282,8 @@ impl InputEvent {
         "Down",
         "Left",
         "Right",
+        "Tab",
+        "BackTab",
         "ToggleUi",
         "PointerCancel",
         "ToggleAuto",
@@ -296,6 +308,8 @@ impl InputEvent {
             Self::Down => "Down",
             Self::Left => "Left",
             Self::Right => "Right",
+            Self::Tab => "Tab",
+            Self::BackTab => "BackTab",
             Self::ToggleUi => "ToggleUi",
             Self::PointerCancel => "PointerCancel",
             Self::ToggleAuto => "ToggleAuto",
@@ -576,6 +590,12 @@ pub fn key_to_input(
         KeyCode::ArrowLeft => Some(InputEvent::Left),
         KeyCode::ArrowRight => Some(InputEvent::Right),
 
+        // ---- Tab / Shift+Tab：舰内游走 map 的焦点环（docs/147 §3） ----
+        // 原版 `0x410AF0` 的 WM_KEYDOWN case 9 → 无 Shift `sub_4026E0` / 有 Shift `sub_402670`。
+        // 这里与其余键同走 Released 边沿（本仓 docs/74 的约定）；修饰键不在本函数里，
+        // `window.rs` 在派发前把 Shift 按住时的 Tab 换成 `BackTab`。
+        KeyCode::Tab => is_repeatable(InputEvent::Tab),
+
         // ---- 确认：回车。**空格不是确认** ----
         //
         // [A] 空格在原版是「切换 UI 显隐」：`0x423A47` 是
@@ -604,6 +624,19 @@ pub fn key_to_input(
         // 退格：**原版没有任何证据**（`sub_4239D0` 的分支里没有 0x08）。
         // 这里不认它 —— 少一个键不会出错，多认一个键就会与原版行为不一致。
         _ => None,
+    }
+}
+
+/// 窗口层修饰键归一化（`key_to_input` 不带修饰键，由 `window.rs` 跟踪
+/// `WindowEvent::ModifiersChanged` 的 Shift 状态后调用）：
+///
+/// * Shift 按住 + [`InputEvent::Tab`] → [`InputEvent::BackTab`]（舰内游走 map 的 `0x410AF0` case 9：
+///   `GetAsyncKeyState(16)` 高位非 0 → `sub_402670` prev）；
+/// * 其余事件原样返回 —— Shift 只是修饰键，不单独产出语义事件；其它键 + Shift 仍按原键处理。
+pub const fn apply_modifiers(semantic: InputEvent, shift: bool) -> InputEvent {
+    match semantic {
+        InputEvent::Tab if shift => InputEvent::BackTab,
+        other => other,
     }
 }
 
@@ -824,6 +857,8 @@ mod tests {
             InputEvent::Down,
             InputEvent::Left,
             InputEvent::Right,
+            InputEvent::Tab,
+            InputEvent::BackTab,
             InputEvent::ToggleUi,
             InputEvent::PointerCancel,
             InputEvent::ToggleAuto,
@@ -1255,6 +1290,42 @@ mod tests {
             key_to_input(PhysicalKey::Code(KeyCode::PageDown), pressed, false),
             Some(InputEvent::BacklogNext)
         );
+    }
+
+    /// docs/147（M4）：Tab → `Tab`；Shift+Tab → `BackTab`。
+    ///
+    /// `key_to_input` 不带修饰键（签名冻结）：Shift 由 `window.rs` 跟踪
+    /// `WindowEvent::ModifiersChanged` 后调用 [`apply_modifiers`] 归一化。
+    #[test]
+    fn tab_maps_to_tab_and_shift_tab_to_back_tab() {
+        let pressed = ElementState::Pressed;
+        let released = ElementState::Released;
+        assert_eq!(
+            key_to_input(PhysicalKey::Code(KeyCode::Tab), pressed, false),
+            None,
+            "与方向键/Enter 同走 Released 边沿"
+        );
+        assert_eq!(
+            key_to_input(PhysicalKey::Code(KeyCode::Tab), released, false),
+            Some(InputEvent::Tab)
+        );
+        assert_eq!(
+            key_to_input(PhysicalKey::Code(KeyCode::Tab), released, true),
+            None,
+            "Tab 不是方向键：repeat 时丢弃"
+        );
+        // Shift 由窗口层跟踪；apply_modifiers：仅 Tab 在 Shift 下变 BackTab。
+        assert_eq!(apply_modifiers(InputEvent::Tab, false), InputEvent::Tab);
+        assert_eq!(apply_modifiers(InputEvent::Tab, true), InputEvent::BackTab);
+        assert_eq!(apply_modifiers(InputEvent::BackTab, true), InputEvent::BackTab);
+        assert_eq!(
+            apply_modifiers(InputEvent::Right, true),
+            InputEvent::Right,
+            "Shift 不改其它键语义（不是新的方向事件）"
+        );
+        assert_eq!(InputEvent::Tab.name(), "Tab");
+        assert_eq!(InputEvent::BackTab.name(), "BackTab");
+        assert!(InputEvent::ALL_NAMES.contains(&"Tab") && InputEvent::ALL_NAMES.contains(&"BackTab"));
     }
 
     /// Ctrl 是唯一需要抬起事件的键（原版拿它当持续态）。

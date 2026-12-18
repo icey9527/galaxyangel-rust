@@ -232,6 +232,13 @@ pub struct Vm {
     /// 变量表、看不到顺序，所以这里按发生顺序留一份日志，由上层 drain 后
     /// 逐条重放原版副作用。默认不影响任何执行语义。
     assign_log: Vec<(String, i64)>,
+    /// 全局时钟读钩子：原版 `[game+776]+632` 的三字节 `{day, hour, minute}`。
+    ///
+    /// 原版 `sub_41DEF0`（`0x41E0E3..0x41E173`）在变量分派里把 `w096` 读成
+    /// `minute + 60*hour`、把 `w097` 读成 `day`；它们不在普通变量区里。
+    /// 上层在每次 `step()` 前用 [`Vm::set_read_clock`] 把 `AdvState::time_minutes`
+    /// 折算成三字节写进来；`Instr::Assign` 写 `w097` 时同步改 `day`。
+    read_clock: [u8; 3],
 }
 
 impl Vm {
@@ -266,6 +273,7 @@ impl Vm {
             pending_inline: VecDeque::new(),
             calc_form: false,
             assign_log: Vec::new(),
+            read_clock: [0; 3],
         }
     }
 
@@ -556,6 +564,33 @@ impl Vm {
         self.vars.insert(name.to_string(), v);
     }
 
+    /// 设置 `w096`/`w097` 读钩子用的全局时钟三字节（原版 `[game+776]+632`）。
+    pub fn set_read_clock(&mut self, day: u8, hour: u8, minute: u8) {
+        self.read_clock = [day, hour, minute];
+    }
+
+    /// 当前读钩子时钟 `[day, hour, minute]`。
+    pub const fn read_clock(&self) -> [u8; 3] {
+        self.read_clock
+    }
+
+    /// **脚本读变量**（原版 `sub_41DEF0` 的值返回路径）。
+    ///
+    /// 与 [`Vm::var`] 的差别只有原版的两个特判（机器码 `0x41E0E3..0x41E173`）：
+    /// * `w096` → `minute + 60 * hour`（日内分钟，0..1439）；
+    /// * `w097` → `day` 字节（u8，0..255）。
+    ///
+    /// 其余名字（`wNNN`、`flgNNNN`…）仍走变量表。注意：`w096` 的脚本赋值在原版
+    /// `sub_41E490` 只走报错分支（`0x41E678 push 0x4e2fa8`，不写任何状态）；
+    /// `w097 = N` 只改时钟 `day` 字节（见 [`Instr::Assign`] 与 `adv_driver`）。
+    pub fn read_script_var(&self, name: &str) -> i64 {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "w096" => i64::from(self.read_clock[2]) + 60 * i64::from(self.read_clock[1]),
+            "w097" => i64::from(self.read_clock[0]),
+            _ => self.var(name),
+        }
+    }
+
     /// 按**变量名**写值 —— 原版 `sub_41E490` @ `0x0041E490` 的写入侧。
     ///
     /// # 机器码
@@ -789,13 +824,31 @@ impl Vm {
                     let v = match &value {
                         Expr::Compound { op, rhs } => {
                             self.stats.compound_assigns += 1;
-                            let cur = self.var(&var);
+                            // 目标变量也走 `sub_41DEF0` 的读路径（`w097 += 1` 应先读 day）。
+                            let cur = self.read_script_var(&var);
                             let delta = self.eval(rhs);
                             apply_binop(*op, cur, delta)
                         }
                         other => self.eval(other),
                     };
-                    self.vars.insert(var.clone(), v);
+                    // 原版 `sub_41E490` 的写入分派（伪 C 23860-23900，机器码
+                    // `0x41E673..0x41E6F7`）：`w096` 只报格式错、不写；`w097` 只写
+                    // `[game+776]+632` 的 day 字节（低 8 位），不是 VM 变量；
+                    // 其余 `w###` 照旧进变量表。`assign_log` 仍按序记录（`adv_driver`
+                    // 的 `drain_assign_log` 用 `write_clock_day` 把 `w097` 提交到真源
+                    // `AdvState::time_minutes`）。
+                    let is_w096_or_w097 = matches!(
+                        var.trim().to_ascii_lowercase().as_str(),
+                        "w096" | "w097"
+                    );
+                    if is_w096_or_w097 {
+                        if var.trim().to_ascii_lowercase() == "w097" {
+                            self.read_clock[0] = (v as i32 as u32 & 0xFF) as u8;
+                        }
+                        // w096：忽略（原版只写错误信息缓冲 this+12577）。
+                    } else {
+                        self.vars.insert(var.clone(), v);
+                    }
                     self.assign_log.push((var, v));
                     self.stats.assigns += 1;
                     self.pc += 1;
@@ -1911,6 +1964,13 @@ impl Vm {
         if lower.starts_with('w') && lower.len() == 4 {
             let digits = &lower[1..];
             if digits.bytes().all(|b| b.is_ascii_digit()) {
+                // 原版 `sub_41DEF0` 在变量区之前特判 96/97（`0x41E0E3..0x41E173`）。
+                if lower == "w096" {
+                    return Some(i64::from(self.read_clock[2]) + 60 * i64::from(self.read_clock[1]));
+                }
+                if lower == "w097" {
+                    return Some(i64::from(self.read_clock[0]));
+                }
                 return Some(self.var_canonical(&format!("w{digits}"), s));
             }
         }
@@ -2026,7 +2086,8 @@ impl Vm {
         match e {
             Expr::Int(i) => *i,
             Expr::Float(f) => *f as i64,
-            Expr::Var(name) => self.var(name),
+            // 脚本表达式里的变量读 = 原版 `sub_41DEF0`（含 `w096`/`w097` 特判）。
+            Expr::Var(name) => self.read_script_var(name),
             Expr::Binary { op, lhs, rhs } => {
                 let a = self.eval(lhs);
                 let b = self.eval(rhs);
@@ -2342,5 +2403,54 @@ mod resume_at_line_tests {
     fn start_at_line_unknown_scene_is_an_error() {
         let mut vm = Vm::new(script());
         assert!(vm.start_at_line("NOPE", 1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod read_clock_hook_tests {
+    use super::*;
+
+    fn script() -> scn_parser::Script {
+        scn_parser::parse(
+            "IDS1:{\n[\nw096 == 750\n]{\nw005 = 1\n}\n[\nw097 == 2\n]{\nw006 = 1\n}\nw097 = 7\n[\nw097 == 7\n]{\nw007 = 1\n}\nw096 = 99\n[\nw096 == 750\n]{\nw008 = 1\n}\n@1(\nend\n@@)\n}/\n",
+        )
+        .expect("parse")
+    }
+
+    /// `sub_41DEF0`（0x41E0E3..0x41E173）：`w096` → `minute + 60*hour`，`w097` → `day`；
+    /// `sub_41E490`（0x41E673..0x41E6F7）：`w097 = N` 只写 day 字节、`w096 = …` 只报错不写。
+    #[test]
+    fn w096_w097_read_the_clock_and_writes_follow_sub_41e490() {
+        let mut vm = Vm::new(script());
+        vm.set_read_clock(2, 12, 30); // day=2 12:30 → w096 = 30 + 60*12 = 750，w097 = 2
+        vm.start("IDS1").unwrap();
+        let a = vm.step().unwrap();
+        assert!(matches!(a, Action::Dialogue { .. }), "应走到对白：{a:?}");
+        assert_eq!(vm.var("w005"), 1, "w096 == 750 条件应成立");
+        assert_eq!(vm.var("w006"), 1, "w097 == 2 条件应成立");
+        assert_eq!(vm.var("w007"), 1, "w097 = 7 之后立即读 w097 得 7（同一步内）");
+        assert_eq!(vm.var("w008"), 1, "w096 = 99 不改 w096（原版只报错、不写）");
+        assert_eq!(vm.read_clock(), [7, 12, 30], "w097 = 7 只改 day 字节");
+        assert_eq!(vm.read_script_var("w096"), 750);
+        assert_eq!(vm.read_script_var("w097"), 7);
+        assert_eq!(vm.var("w097"), 0, "w097 不是普通变量（原版写的是全局时钟）");
+        // 参数路径也走 `sub_41DEF0`：resolve_var_word 是 resolve_arg 的「变量名」分支。
+        assert_eq!(vm.resolve_var_word("w096"), Some(750));
+        assert_eq!(vm.resolve_var_word("w097"), Some(7));
+        assert_eq!(vm.resolve_var_word("W096"), Some(750));
+    }
+
+    #[test]
+    fn w096_compound_assign_reads_clock_and_is_ignored() {
+        let mut vm = Vm::new(
+            scn_parser::parse("IDS1:{\r\nw096 += 5\r\n@1(\r\nx\r\n@@)\r\n}/\r\n").unwrap(),
+        );
+        vm.set_read_clock(1, 8, 45); // day=1 08:45 → 525
+        vm.start("IDS1").unwrap();
+        assert!(matches!(vm.step().unwrap(), Action::Dialogue { .. }));
+        assert_eq!(vm.read_clock(), [1, 8, 45], "w096 += 5 不得改时钟");
+        assert_eq!(vm.read_script_var("w096"), 525);
+        assert_eq!(vm.var("w096"), 0, "w096 不存普通变量");
+        assert_eq!(vm.resolve_var_word("w096"), Some(525));
     }
 }

@@ -173,6 +173,18 @@ impl SaveMirror {
     /// 把镜像写进 `SaveData`（只覆盖 `head28` / `blob` / 6×48B 记录）。
     pub(crate) fn apply_to(&self, data: &mut SaveData) {
         data.head28 = self.head28;
+        // 0x1CC 快照 +328（`unknown_146` = w004..w013）与 +368 前 40B
+        // （`unknown_16e[0..40]` = w014..w023）：原版 `sub_41D340` / `sub_420460`
+        // 从 VM 对象捕获、`sub_41BC30` 原样序列化；读档 `sub_415B00` 原样装回、
+        // `sub_41C920` 再恢复进 VM（伪 C 22940-22941）。`unknown_16e[40..44]`
+        // 是快照 +408 的另一个 dword，写入者未确定 → 保持 `data.record` 原值。
+        for i in 0..10usize {
+            let o = i * 4;
+            data.record.unknown_146[o..o + 4]
+                .copy_from_slice(&self.words_004_023[i].to_le_bytes());
+            data.record.unknown_16e[o..o + 4]
+                .copy_from_slice(&self.words_004_023[10 + i].to_le_bytes());
+        }
         data.trailer.blob = self.blob;
         if data.trailer.records.len() < 6 {
             data.trailer
@@ -545,5 +557,65 @@ mod tests {
         let tr2 = fresh.trailer().unwrap();
         assert_eq!((tr2.word, tr2.byte), (0, 0));
         assert_eq!(tr2.clock_minutes(), None);
+    }
+
+    /// ★ docs/148：0x1CC 快照映射 —— `w004..w013` ↔ `record.unknown_146`（快照 +328），
+    /// `w014..w023` ↔ `record.unknown_16e[0..40]`（快照 +368）；`unknown_16e[40..44]`
+    /// （快照 +408）不动。真实 ga08 存档 `record+0x146 = (9,2,2,2,2,2,41,2,1,2)`。
+    #[test]
+    fn mirror_words_004_023_roundtrip_through_gap0_and_restore_to_vm() {
+        let mut m = SaveMirror::new();
+        for (n, v) in [
+            (4u16, 9i64), (5, 2), (6, 2), (7, 2), (8, 2), (9, 2),
+            (10, 41), (11, 2), (12, 1), (13, 2),
+            (14, 3), (15, 0xABCD), (23, 7),
+        ] {
+            m.apply_write(n, v);
+        }
+        let now = SaveTime {
+            year: 2025, month: 3, day_of_week: 2, day: 4,
+            hour: 20, minute: 29, second: 33, millisecond: 957,
+        };
+        let data = SaveData::default();
+        let db = data.to_progress_save_with_mirror(now, Some(1), [0u8; FLG_BYTES], &m, None);
+        // record+0x146 = w004..w013 的 10 个 LE dword（与真实 ga08 的 record+0x146 一致）。
+        let mut want146 = [0u8; 40];
+        for (i, v) in [9u32, 2, 2, 2, 2, 2, 41, 2, 1, 2].iter().enumerate() {
+            want146[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(db.record.unknown_146, want146, "w004..w013 → unknown_146");
+        assert_eq!(db.record.unknown_146[0], 9, "ga08 的 w004 低字节 = 9（CHAR01 回落值）");
+        assert_eq!(&db.record.unknown_16e[0..4], &3u32.to_le_bytes(), "unknown_16e[0..4] = w014");
+        assert_eq!(&db.record.unknown_16e[4..8], &0xABCDu32.to_le_bytes(), "unknown_16e[4..8] = w015");
+        assert_eq!(&db.record.unknown_16e[36..40], &7u32.to_le_bytes(), "unknown_16e[36..40] = w023");
+        assert_eq!(&db.record.unknown_16e[40..44], &[0u8; 4], "快照 +408（unknown_16e[40..44]）不归本次映射");
+
+        // 序列化往返 → seed → vm_bindings 把 20 个 dword 都还原出来。
+        let bytes = db.to_bytes();
+        let back = ProgressSave::parse(&bytes).expect("必须能解析");
+        let mut seeded = SaveMirror::new();
+        seeded.seed_from_progress(&back);
+        assert_eq!(seeded.words_004_023, m.words_004_023);
+        let bind: std::collections::BTreeMap<u16, i64> = seeded.vm_bindings().into_iter().collect();
+        assert_eq!(bind[&4], 9);
+        assert_eq!(bind[&13], 2);
+        assert_eq!(bind[&14], 3);
+        assert_eq!(bind[&15], 0xABCD);
+        assert_eq!(bind[&23], 7);
+        // seed 后再同步同值不得二次触发。
+        let before = seeded.words_004_023;
+        seeded.sync_from_vars(|n| bind.get(&n).copied().unwrap_or(0));
+        assert_eq!(seeded.words_004_023, before);
+
+        // 读档恢复：`restore_save_mirror` 把 w004..w023 写回 VM（原版 `sub_41C920` 伪 C 22940-22941）。
+        let mut d = crate::adv_driver::AdvDriver::new(
+            scn_parser::parse("IDS0001:{\n@1(\nX\n@@)\n}/").unwrap(),
+        );
+        d.restore_save_mirror(&back);
+        assert_eq!(d.var("w004"), 9);
+        assert_eq!(d.var("w013"), 2);
+        assert_eq!(d.var("w014"), 3);
+        assert_eq!(d.var("w023"), 7);
+        assert_eq!(d.char_fallback_slots(), [9, 2, 2, 2, 2, 2], "读档后 CHAR 回落槽来自存档快照");
     }
 }

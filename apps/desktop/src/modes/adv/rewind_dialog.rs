@@ -745,19 +745,11 @@ fn load_texture(
     if NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()) {
         return Ok(None);
     }
-    let bytes = assets
-        .read_path(name)
-        .map_err(|e| format!("容器里找不到它（{e}）"))?;
-    let header = fmt_image::Header::parse(&bytes).map_err(|e| format!("头解析失败：{e}"))?;
-    let surface = fmt_image::Surface::decode(&bytes).map_err(|e| format!("像素解码失败：{e}"))?;
-    let id = renderer.upload(&surface);
-    Ok(Some((
-        header.width,
-        header.height,
-        id,
-        header.is_additive(),
-        header.priority,
-    )))
+    // docs/146：与 `\RatShow` / 暂停菜单共用进程级已解码贴图 LRU（按名字缓存）。
+    // 返回的 priority 来自同一缓存项（同一份 Header），不需要为此再读容器。
+    let img = crate::tex_cache::decode_image(assets, name)?;
+    let id = renderer.upload(&img.surface);
+    Ok(Some((img.width, img.height, id, img.additive, img.priority)))
 }
 
 // ---------------------------------------------------------------------------

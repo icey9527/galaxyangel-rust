@@ -1452,7 +1452,10 @@ impl SceneState {
             return;
         };
         let dir = self.save_directory();
-        let table = SlotTable::scan_dir(&dir);
+        // ★ docs/151：这里必须和 `enter_submode` 一样用 `scan_dir_with_summaries`
+        // （原来用 `scan_dir` 把 `SaveLoad.tbl:[SAVELOAD]` 的章节副标题丢了 → 存完档
+        // 回到列表时 11 行全变成只剩「第 N 章」，摘要被抹掉，直到重新进界面）。
+        let table = SlotTable::scan_dir_with_summaries(&dir);
         let (disabled, locked) = table.sync_button_states(mode, &mut self.button_mgr);
         println!(
             "  [SAVELOAD] 重扫 {}：{} 个非空槽；禁用 {:?}；锁定 {:?}",
@@ -4405,6 +4408,8 @@ impl SceneState {
                 }
             }
             InputEvent::Quit => println!("收到 Quit。"),
+            // docs/147：Tab/BackTab 只给舰内游走 map 用；标题/鉴赏各界面没有 Tab 语义 → 忽略。
+            InputEvent::Tab | InputEvent::BackTab => {}
         }
         self.sprites()
     }

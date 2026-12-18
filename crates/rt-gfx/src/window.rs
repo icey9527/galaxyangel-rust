@@ -78,7 +78,7 @@ use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::event::{KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::input::{self, InputEvent, Viewport};
@@ -661,6 +661,9 @@ pub struct App {
     viewport: Viewport,
     /// 光标最后一次出现的**窗口物理像素**位置
     cursor: Option<(f32, f32)>,
+    /// 最近一次 `WindowEvent::ModifiersChanged` 的修饰键状态（winit 0.30；KeyEvent 本身不带）。
+    /// 目前只用来把 Shift 按住时的 Tab 归一化成 [`InputEvent::BackTab`]（舰内游走 map，docs/147）。
+    modifiers: ModifiersState,
     /// 同帧高频鼠标移动合并器
     pointer_coalescer: PointerCoalescer,
     /// 是否把逻辑画面等比适配进窗口（`false` = 改造前的左上角 1:1）
@@ -704,6 +707,7 @@ impl App {
             // 窗口还没建，先用「不缩放」的视口占位；`init` 里会换成渲染器算出的真实视口
             viewport: Viewport::pixel_exact(crate::logical_size()),
             cursor: None,
+            modifiers: ModifiersState::empty(),
             pointer_coalescer: PointerCoalescer::default(),
             scale_to_window: true,
             exit_on_escape: true,
@@ -1366,6 +1370,9 @@ impl App {
         let Some(semantic) = input::key_to_input(key.physical_key, key.state, key.repeat) else {
             return;
         };
+        // Shift 是修饰键：winit 0.30 的 `KeyEvent` 不带修饰键状态，只能从 `ModifiersChanged`
+        // 缓存的 `self.modifiers` 取。Tab+Shift → BackTab（map 焦点「上一个」）；其余原样。
+        let semantic = input::apply_modifiers(semantic, self.modifiers.shift_key());
 
         // Esc：默认沿用旧行为（直接退出）。旧行为下 Esc 不产生 Cancel，
         // 免得上层收到一个「取消」却马上就要被关掉。
@@ -1418,6 +1425,9 @@ impl ApplicationHandler for App {
                 // 原版靠「KEYUP 一定会来」断链；我们没这个保证，
                 // 所以失焦时显式断链，否则切出去再回来会持续自动翻页。
                 self.on_focus_lost();
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let (px, py) = (position.x as f32, position.y as f32);

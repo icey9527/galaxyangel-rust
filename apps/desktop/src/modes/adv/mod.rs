@@ -1209,6 +1209,13 @@ struct TextLayerKey {
     /// 这一元是 2026-12-14 补的：没有它，`text_latched` 由真变假的那一帧
     /// 与上一帧完全同键，缓存命中就把旧台词贴图重新上屏。
     visible: bool,
+    /// 这一帧画布上是否带了**对白正文**（`text_latched && !in_backlog`）。
+    ///
+    /// 2026-12-18 补：选项打开时文字层不再受 `text_latched` 闸门（见
+    /// [`AdvScene::text_layer_visible`]），`visible` 于是无法区分「有正文」
+    /// 与「只有选项文字」两种画布。少了这一元，快进时切场淡出到黑把锁存位
+    /// 清 0 的那一帧会缓存命中，把带旧正文的画布继续上屏（或反过来）。
+    dialogue_body: bool,
     /// 选项框：`(选项数, 光标)` —— 选项文字画在**同一张**画布上。
     ///
     /// 单独一元是因为「光标在哪一项」不属于 [`AdvState`]，它由玩家按键改变，
@@ -1236,7 +1243,7 @@ struct TextLayerKey {
 }
 
 impl TextLayerKey {
-    /// 缓存命中判据：五路输入逐一比对。
+    /// 缓存命中判据：各路输入逐一比对。
     ///
     /// `state` 用**引用**比：命中是每帧都走的热路径，为比较复制一遍
     /// `Vec<String>` 没有意义（快照只在真正要重画时才 `clone`）。
@@ -1245,10 +1252,12 @@ impl TextLayerKey {
         state: &AdvState,
         progress: TypeProgress,
         visible: bool,
+        dialogue_body: bool,
         choice: Option<(usize, usize)>,
         backlog: (bool, usize, usize, bool, Option<usize>, Option<u32>),
     ) -> bool {
         self.visible == visible
+            && self.dialogue_body == dialogue_body
             && self.progress == progress
             && self.choice == choice
             && self.backlog == backlog
@@ -3384,8 +3393,16 @@ impl AdvScene {
     ///
     /// Backlog 例外：回顾态画的是另一张画布（`BS_WIN`），与文字槽无关，
     /// 且进 Backlog 时脚本冻结、不可能发生切场。
+    ///
+    /// 选项例外（2026-12-18）：选项打开时文字层在，选项行文字画在这张画布上。
+    /// 原版选项框/选项文字属于选择器对象 `adv+0x148`，显示判据在
+    /// `sub_42B210`：`state == 6`（Choice）时跳过 `adv+0x25CD` 锁存位，
+    /// 只看 `visible_ui && arg_show`。所以锁存位被清 0（例如 Ctrl 快进跳过
+    /// 阻塞过渡后，`\SceneChg(1|2)` 的淡出才走到全黑 → `sync_scene_swap`
+    /// 清锁存）时，选项框在、选项文字也必须在。旧判据只看锁存位，会整层
+    /// `Skip` ⇒ 只剩框没字（正文由 [`TextLayerKey::dialogue_body`] 单独管）。
     fn text_layer_visible(&self) -> bool {
-        self.in_backlog || self.text_latched
+        self.in_backlog || self.text_latched || self.choice.is_some()
     }
 
     /// 本帧文字层该做什么，并把「画了什么」记账到 [`Self::text_cache_key`]。
@@ -3412,6 +3429,7 @@ impl AdvScene {
     fn text_layer_action(&mut self) -> TextLayerAction {
         let progress = TypeProgress::of(&self.typing);
         let visible = self.text_layer_visible();
+        let dialogue_body = self.text_latched && !self.in_backlog;
         let (w, r, wr) = self.backlog.cursors();
         // 第五元 = 选中行（见 [`TextLayerKey::backlog`] 的文档）：
         // 上下键改选中行时**没有**别的输入会变，这一元就是唯一的失效来源。
@@ -3430,7 +3448,16 @@ impl AdvScene {
         let hit = self
             .text_cache_key
             .as_ref()
-            .is_some_and(|k| k.matches(self.driver.state(), progress, visible, choice, backlog));
+            .is_some_and(|k| {
+                k.matches(
+                    self.driver.state(),
+                    progress,
+                    visible,
+                    dialogue_body,
+                    choice,
+                    backlog,
+                )
+            });
 
         let action = if !visible {
             // ★ 可见性闸门排在缓存之前 —— 这一行就是本缺陷的修复点。
@@ -3447,6 +3474,7 @@ impl AdvScene {
                 state: self.driver.state().clone(),
                 progress,
                 visible,
+                dialogue_body,
                 choice,
                 backlog,
             });
@@ -3734,7 +3762,14 @@ impl AdvScene {
         let state28 = self.driver.script_state_28();
         let clock = self.driver.clock();
         let flags = self.driver.export_save_flags();
-        match crate::modes::map::MapScene::open(assets, state28, clock, &flags) {
+        // ★ 0x1CC 快照：`CHARxx = Wxx` 的回落值 = 快照 +328+4*slot 的 dword 低字节
+        //   （原版 `\Exit` 时由 `sub_420460` 从 VM 的 w004..w009 捕获，伪 C 25260-25261；
+        //   `sub_40FF90` 解析 CHAR 时读它，伪 C 12814-12828）。我方 VM 的 w004..w009
+        //   一直活着，直接取低字节即可。
+        let snapshot = crate::modes::map::MapSnapshot {
+            char_slots: self.driver.char_fallback_slots(),
+        };
+        match crate::modes::map::MapScene::open_snapshot(assets, state28, clock, &flags, snapshot) {
             Ok(m) => {
                 let active = m
                     .rows()
@@ -4089,10 +4124,18 @@ impl AdvScene {
             self.auto_left_ms = None;
             return;
         }
-        // ★ 舰内游走（map）在屏：ADV 整帧冻结（与上面 `if self.menu.is_open()` 的菜单推进
-        // 成对 —— 菜单开着时已由那一支推完并 return；菜单关掉才落到这里）。M1 地图本身没有
-        // 时间轴（无淡入淡出），不保活逐帧；`busy()` 里对应 `map.is_some() → menu.is_open()`。
+        // ★ 舰内游走（map）在屏：ADV 整帧冻结，但地图自己的淡变相位要逐帧推进（docs/147）：
+        // 原版 `0x410A30` 每帧 `sub_410CA0` + `CGMan::UpdateObjects(dt*1000)`；`sub_6208E910`
+        // 按 `min(dt,17)` 累加到 100ms 才完成淡入/淡出。淡出结束时 `tick_ms` 交出
+        // `MapOutcome::Selected` → 同一处 `apply_map_outcome` 写 28B 并请求 ADV。
+        // `busy()` 仍对应 `map.is_some() → menu.is_open()`（地图不阻塞宿主事件循环）。
         if self.map.is_some() {
+            let ms = (dt.max(0.0) * 1000.0) as u32;
+            let outcome = match self.map.as_mut() {
+                Some(m) => m.tick_ms(ms),
+                None => crate::modes::map::MapOutcome::None,
+            };
+            self.apply_map_outcome(outcome);
             return;
         }
         // ★ 回跳确认框的入场/退场相位机。
@@ -4455,6 +4498,16 @@ impl AdvScene {
                 | InputEvent::Left
                 | InputEvent::Right
                 | InputEvent::PointerLeave => match self.map.as_mut() {
+                    Some(m) => m.handle(event),
+                    None => crate::modes::map::MapOutcome::None,
+                },
+                // docs/147（M4）：Tab / Shift+Tab 也归地图（原版 0x410AF0 case 9 → 0x4026E0/0x402670）。
+                // 单独成臂：input_audit 的 `handled_events_in_adv()` 按「InputEvent::X 后紧跟 =>」识别分支。
+                InputEvent::Tab => match self.map.as_mut() {
+                    Some(m) => m.handle(event),
+                    None => crate::modes::map::MapOutcome::None,
+                },
+                InputEvent::BackTab => match self.map.as_mut() {
                     Some(m) => m.handle(event),
                     None => crate::modes::map::MapOutcome::None,
                 },
@@ -7995,25 +8048,7 @@ impl AdvScene {
                     self.push_overlay(&mut sprites, renderer);
                     return sprites;
                 };
-                let state = self.driver.state();
-                let canvas = if self.in_backlog {
-                    // Backlog 的文字层整块搬进 [`Self::backlog_text_canvas`]：
-                    // 那里显式用 `DialogueLayout::BACKLOG`（`(92, 36)`），
-                    // 不再靠伪造 `dialogue_kind = "0"` 去借旁白版式。
-                    self.backlog_text_canvas(font)
-                } else {
-                    let mut c = adv_text::render_adv_layer_typed(
-                        font,
-                        state,
-                        &self.typing,
-                        self.speakers.as_ref(),
-                    );
-                    // 选项文字和台词画在**同一张**画布上（共用字形缓存、共用一次
-                    // 上传）。先画台词再画选项：选项框出现时台词通常已经结束，
-                    // 真重叠时选项在上。
-                    self.draw_choice_text(&mut c, font);
-                    c
-                };
+                let canvas = self.text_layer_canvas(font);
                 let surf = fmt_image::Surface {
                     width: canvas.width,
                     height: canvas.height,
@@ -8028,6 +8063,41 @@ impl AdvScene {
         self.push_above_text_layers(&mut sprites, renderer);
 
         sprites
+    }
+
+    /// 本帧文字层要上传的整张 640×480 画布（台词 + 选项文字 / Backlog）。
+    ///
+    /// 从 [`AdvScene::build_sprites`] 的 `Redraw` 分支抽出来，逻辑一字不差：
+    /// `build_sprites` 只负责 `unpremultiply` + 上传。抽出来是因为「锁存位
+    /// 清 0 时选项文字还在不在」是**像素问题**，无 GPU 的单测必须能直接看
+    /// 画布（见 `choice_text_keeps_its_labels_when_the_fade_clears_the_latch`）。
+    fn text_layer_canvas(&self, font: &fmt_font::SystemFont) -> fmt_font::render::Canvas {
+        if self.in_backlog {
+            // Backlog 的文字层整块搬进 [`Self::backlog_text_canvas`]：
+            // 那里显式用 `DialogueLayout::BACKLOG`（`(92, 36)`），
+            // 不再靠伪造 `dialogue_kind = "0"` 去借旁白版式。
+            return self.backlog_text_canvas(font);
+        }
+        // 锁存位清 0 ⇒ 对白槽已清空（原版 `sub_425370`），对白正文
+        // 不许再画：`state.lines` 还留着上一页是驱动的存储形态，不是
+        // 「槽里还有字」。但选项文字属于 `adv+0x148`（`sub_42B210`
+        // 的 Choice 分支跳过锁存位），所以从一张空画布开始、仍把
+        // 选项文字画上去。
+        let mut c = if self.text_latched {
+            adv_text::render_adv_layer_typed(
+                font,
+                self.driver.state(),
+                &self.typing,
+                self.speakers.as_ref(),
+            )
+        } else {
+            fmt_font::render::Canvas::new(SCREEN_WIDTH, SCREEN_HEIGHT)
+        };
+        // 选项文字和台词画在**同一张**画布上（共用字形缓存、共用一次
+        // 上传）。先画台词再画选项：选项框出现时台词通常已经结束，
+        // 真重叠时选项在上。
+        self.draw_choice_text(&mut c, font);
+        c
     }
 
     /// 文字层**之上**的那几层：`.rat` 第 5 档、全屏遮罩、菜单、回跳确认框。
@@ -9424,6 +9494,10 @@ impl AdvScene {
                 renderer.free_texture(id);
             }
         }
+        // docs/146：ADV 会话收尾时清掉进程级「已解码贴图」LRU（纯 CPU 像素）。
+        // 它不持有任何 GPU 句柄（GPU 句柄上面已逐条 free_texture），清空只为
+        // 释放内存；下一次会话从空缓存开始，按需重新解码。
+        crate::tex_cache::clear();
     }
 }
 
@@ -22854,6 +22928,16 @@ mod map_mode_tests {
         scene.tick(16.0);
         assert_eq!(scene.driver.state().lines, vec!["BEFORE".to_owned()]);
         assert!(scene.map.is_some());
+        // docs/147（M4）：地图在屏时 `tick` 推进它自己的淡变相位（原版 0x410A30 → sub_410CA0 +
+        // CGMan::UpdateObjects(dt*1000)）。刚进图是 100ms 淡入（FadeIn）→ 先按真实帧循环
+        // tick 到 Armed，旧 M1/M2 测试「进图即可交互」的断言因此需要先过淡入。
+        for _ in 0..20 {
+            if scene.map.as_ref().is_some_and(|m| m.is_ready()) {
+                break;
+            }
+            scene.tick(0.017);
+        }
+        assert!(scene.map.as_ref().unwrap().is_ready(), "进图淡入 100ms 后 Armed（handle 才收输入）");
 
         // ③ PointerMove 到事件按钮 5（行1 → ID 204「这里是舰桥。」）→ 焦点/三行 COM 切换。
         let plan = scene.map.as_ref().unwrap().sprites();
@@ -22869,9 +22953,20 @@ mod map_mode_tests {
             assert!(row.com[1].contains("塔克特不在时"));
         }
 
-        // ④ Click → 写 28B + 请求 ADV {1,1,1,0} → 起播 ID_0204 的首屏。
+        // ④ Click → 100ms 淡出（0x411250(this,2,100,0,0)）→ phase 4 sub_4110C0
+        //    → MapOutcome::Selected → 写 28B + 请求 ADV {1,1,1,0} → 起播 ID_0204 的首屏。
+        // docs/147（M4）：旧 M1/M2 断言是「同一次 handle(Click) 返回时地图已出栈」；
+        // 现在结论由地图淡出完成后的 tick 派发，地图在淡出期间仍在屏。
         scene.handle(InputEvent::Click { x: x5, y: y5 });
-        assert!(scene.map.is_none(), "选完事件地图出栈（回 ADV）");
+        assert!(scene.map.is_some(), "点击后先播 100ms 淡出，地图此刻还在屏");
+        assert_eq!(scene.map.as_ref().unwrap().phase(), crate::modes::map::MapPhase::FadeOut);
+        for _ in 0..40 {
+            if scene.map.is_none() {
+                break;
+            }
+            scene.tick(0.017);
+        }
+        assert!(scene.map.is_none(), "淡出完成 → Selected 派发 → 选完事件地图出栈（回 ADV）");
         assert_eq!(scene.driver.script_name(), want_name, "按 state[2]=204 查 ID_0204 的 FILENAME");
         assert!(
             scene.driver.jumps().iter().any(|j| j == &want_code),
@@ -22949,6 +23044,15 @@ mod map_mode_tests {
         let mut scene = map_scene_with_assets(src, assets);
         scene.advance();
         assert!(scene.map.is_some());
+        // docs/147（M4）：进图先 100ms 淡入；淡入期间不吃输入（原版按钮管理器这一拍还不是状态 3）。
+        // 旧 M1/M2 测试「进图立刻 Esc」需先 tick 到 Armed。
+        for _ in 0..20 {
+            if scene.map.as_ref().is_some_and(|m| m.is_ready()) {
+                break;
+            }
+            scene.tick(0.017);
+        }
+        assert!(scene.map.as_ref().unwrap().is_ready());
         // Esc → {16,3,1,7} 暂停菜单：地图还在，只是被盖住；菜单自己的动画保活。
         scene.handle(InputEvent::Cancel);
         assert!(scene.menu_open, "Esc 必须走现有 ADV 暂停菜单");
@@ -22981,8 +23085,20 @@ mod map_mode_tests {
         assert_eq!(row.id, 1);
         assert_eq!(row.com[0], "梅尔优：心情很好！");
         // 还可以再选（说明地图状态机没有被菜单往返破坏）。
+        // docs/147（M4）：Confirm 先进入 100ms 淡出，淡出完成后的 phase 4 才交出
+        // Selected{script_id=1, block=0, event=1} → 宿主写 28B 并出栈；旧 M1/M2 断言是同步返回。
         let out = scene.map.as_mut().unwrap().handle(InputEvent::Confirm);
-        assert_eq!(out, MapOutcome::Selected { script_id: 1, block: 0, event: 1 });
+        assert_eq!(out, MapOutcome::None);
+        assert_eq!(scene.map.as_ref().unwrap().phase(), crate::modes::map::MapPhase::FadeOut);
+        for _ in 0..40 {
+            if scene.map.is_none() {
+                break;
+            }
+            scene.tick(0.017);
+        }
+        assert!(scene.map.is_none(), "淡出完成 → Selected 派发 → 地图出栈回 ADV");
+        let h = scene.driver.script_state_28();
+        assert_eq!((h[2], h[3], h[5]), (1, 0, 1), "Selected{{script_id:1, block:0, event:1}} → 28B state[2]/[3]/[5]");
     }
 
     #[test]
@@ -23156,5 +23272,296 @@ mod map_mode_tests {
             "3 × \\TimeAdd(00:05) 后 12:15：minute 十位 Pat0→Pat1、个位 Pat0→Pat5"
         );
         assert_ne!(clock_noon, clock_later, "回地图必须看到时钟推进后的新数字");
+    }
+}
+
+#[cfg(test)]
+mod choice_text_latch_tests {
+    //! 2026-12-18 玩家报告：Ctrl 快进 / 快速连点时，选项框出现了但里面没有文字。
+    //!
+    //! # 根因（我方独有，原版不可能发生）
+    //!
+    //! 选项的**框/条**由 [`AdvScene::push_choice`] 按 `choice` 状态独立 push，
+    //! 不看对白锁存位；但选项**文字**画在台词文字层（同一张 640×480 画布）上，
+    //! 而整层文字受 [`AdvScene::text_layer_visible`] 的 `text_latched` 闸门管。
+    //! Ctrl 快进会把阻塞过渡 `transition_pending` 清掉（`0x41F5E0` 的等价物），
+    //! 脚本于是抢在 `\SceneChg(1|2)` 的淡出之前跑到选项；随后淡出走到全黑，
+    //! `sync_scene_swap()` 才清 `text_latched` ⇒ 文字层整层 `Skip` ⇒ 只剩框。
+    //!
+    //! 原版选项栏对象 `adv+0x148` 的显示判据在 `sub_42B210`（`docs/125`）：
+    //! `adv+0x130 == 6`（Choice）时 `show = visible_ui ? arg_show : 0`，
+    //! **跳过 `adv+0x25CD` 锁存位**；所以锁存清 0 时选项框与选项文字都还在。
+    //! 另一方面 `sub_425370` 确实清掉了对白文字槽 ⇒ 对白正文不能再画。
+    //!
+    //! # 触发脚本（真实语料，Ctrl 快进 + 连按 Confirm 扫出）
+    //!
+    //! `IDS0224`（`0241.scn`，疲劳询问「还不要紧 / 休息一下」）、`IDS0303`、
+    //! `IDS0420`、`IDS0504`、`IDS0525`、`IDS0710..0718`（`7053.scn`）。
+    //! 共同形状：脚本以 `\SceneChg(1|2, …)`（黑/白场淡出）开头 → 一页台词 → 选项。
+    use super::*;
+
+    fn scene_from_script(src: &str) -> AdvScene {
+        // `scn_parser::parse` 吃的是 bytes_to_text 的 Latin-1 映射；真实脚本是
+        // GBK 字节，所以这里按 CP936 编码再走 `parse_bytes`，中文选项才是真中文。
+        let bytes = codepage::CodePage::Cp936.encode(src);
+        let script = scn_parser::parse_bytes(&bytes).expect("测试脚本应能解析");
+        let mut driver = adv_driver::AdvDriver::new(script);
+        driver.start("IDS0001").expect("测试脚本应能启动");
+        let mut initial_adv = driver.advance().expect("首屏 advance 应成功");
+        let mut guard = 0;
+        while matches!(initial_adv, adv_driver::Advance::FrameCost { .. }) && guard < 100 {
+            initial_adv = driver.advance().expect("跳过帧成本后应能继续推进");
+            guard += 1;
+        }
+        let layout = ui_layout::UiLayout {
+            windows: Vec::new(),
+            missing: Vec::new(),
+        };
+        let exit_handle = rt_gfx::App::new("test", (1, 1)).exit_handle();
+        AdvScene::new(
+            layout,
+            GameMode::Story,
+            None,
+            driver,
+            None,
+            None,
+            None,
+            None,
+            None,
+            rat_layer::RatLayer::new(),
+            None,
+            None,
+            exit_handle,
+            initial_adv,
+        )
+    }
+
+    /// 复刻 `build_sprites` 每帧末尾的 `drain_effects`（+ 快进时的 1 ms 时间钳制）。
+    /// 单测没有 Renderer，不跑这一段的话 `Effects` 根本收不到 `SceneFadeOut` 命令。
+    fn drain_effects(scene: &mut AdvScene) {
+        scene
+            .effects
+            .set_time_scale_clamp(scene.skip_held || scene.runtime_config.skip_transitions);
+        for cmd in scene.driver.drain_effects() {
+            scene.effects.apply(cmd);
+        }
+    }
+
+    /// 0241.scn 的同一形状：`\SceneChg(1, …)` 淡出 → 一页台词 → 2 项选项。
+    ///
+    /// 帧 0：Ctrl 快进 + 一帧内连按两下 Confirm（先完成/翻过台词页、再跳完字），
+    /// 脚本抢过被清掉的 `transition_pending`，在淡出还没走完时就到了选项。
+    fn speed_run_to_choice() -> AdvScene {
+        let mut scene = scene_from_script(concat!(
+            "IDS0001:{\n",
+            "\\SceneChg(1,4,0,0,0,0,0)\n",
+            "@1(\n呼……总感觉有些累了。\n@@)\n",
+            "@(ss\n\\SelStart(0)\n还不要紧\n休息一下\n@)ss\n",
+            "@1(\nAFTER\n@@)\n",
+            "}/",
+        ));
+        scene.text_tex = Some(rt_gfx::TextureId(0));
+        // 与真实 handle(SkipHeld(true)) 同款：置位 + 同步给 driver + 当帧推进一次。
+        scene.skip_held = true;
+        scene.driver.set_skip_held(true);
+        scene.handle(InputEvent::Confirm);
+        scene.handle(InputEvent::Confirm);
+        scene.tick(1.0 / 60.0);
+        drain_effects(&mut scene);
+        scene
+    }
+
+    /// ★ 帧 0：选项刚出现 → 帧 1：被跳过的切场淡出走到全黑清掉锁存位。
+    ///
+    /// 旧实现帧 1 的 [`AdvScene::text_layer_action`] 是 `Skip`（整层不上屏），
+    /// 而 `push_choice` 照旧 push 选项框贴图 ⇒ 玩家看到「只有框、没有字」。
+    /// 变异：把 `text_layer_visible` 改回 `in_backlog || text_latched` ⇒ 本测试红；
+    /// 把 `dialogue_body` 从 [`TextLayerKey`] 的 matches 里删掉 ⇒ 帧 1 会是
+    /// `ReuseTexture`（复用上一帧带旧正文的画布）⇒ 本测试红。
+    #[test]
+    fn skipped_scene_fade_clearing_latch_does_not_blank_the_choice_text_layer() {
+        let mut scene = speed_run_to_choice();
+        assert!(
+            scene.choice.is_some(),
+            "前提：Ctrl 快进 + 连按已抢到选项框（状态 {:?}, latched={}）",
+            scene.typing.phase(),
+            scene.text_latched
+        );
+        assert_eq!(
+            scene.choice.as_ref().unwrap().options,
+            vec!["还不要紧".to_owned(), "休息一下".to_owned()],
+            "选项数据必须完整（不是空串/截断）"
+        );
+        assert!(
+            scene.text_latched && scene.scene_swap.is_some(),
+            "前提：此刻切场淡出还没走完（被 Ctrl 清掉 transition_pending 后脚本抢跑）"
+        );
+        // 选项文字的数据源（draw_plan）必须给出两行完整文字。
+        let plan = {
+            let st = scene.choice.as_ref().unwrap();
+            st.layout.draw_plan(&st.options, st.cursor)
+        };
+        let label_text: Vec<String> = plan
+            .labels
+            .iter()
+            .map(|l| l.runs.iter().map(|(t, _)| t.as_str()).collect::<String>())
+            .collect();
+        assert_eq!(label_text, vec!["还不要紧".to_owned(), "休息一下".to_owned()]);
+
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::Redraw,
+            "前提：首帧（键为空）必须重画整张画布"
+        );
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::ReuseTexture,
+            "前提：状态不变时相邻两帧本来会命中缓存"
+        );
+
+        // 帧 1：淡出到全黑 → sync_scene_swap 清 text_latched（原版 0x42537A）。
+        scene.tick(1.0 / 60.0);
+        assert!(
+            !scene.text_latched,
+            "前提：被 Ctrl 跳过的切场淡出在选项打开之后才走到全黑并清锁存位"
+        );
+        assert!(scene.choice.is_some(), "前提：选项仍开着");
+        assert!(scene.scene_swap.is_none(), "前提：切场已换图，淡出已清完");
+        assert!(
+            scene.text_layer_visible(),
+            "★ 锁存位清 0 时选项文字层仍必须可见：原版 sub_42B210 的 state==6 分支不看锁存位，\
+             选项框在、文字也必须在"
+        );
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::Redraw,
+            "★ 锁存位由真变假 = 正文要从画布上撤掉 ⇒ 必须重画（dialogue_body 进缓存键）。\
+             旧实现这里走 Skip；只把 visible 放宽而不把正文状态进键，这里会变成 ReuseTexture \
+             复用上一帧还带旧台词的画布"
+        );
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::ReuseTexture,
+            "只有选项文字的画布在状态不变时应稳定复用，而不是每帧重画"
+        );
+    }
+
+    /// ★ 像素级：锁存位清 0 后画布上必须**有选项文字、没有旧对白正文**。
+    ///
+    /// 走生产同一个 [`AdvScene::text_layer_canvas`]（`build_sprites` 的 `Redraw`
+    /// 分支直接调它）。无黑体字体时跳过（与 backlog 像素测试同款，不造假失败）。
+    ///
+    /// 变异：① 撤掉 `dialogue_body` 判定、锁存 0 仍画对白 ⇒ 帧 1 `y>=370` 出现旧
+    /// 台词墨迹 ⇒ 红；② 锁存 0 时不调 `draw_choice_text` ⇒ 选项行无墨迹 ⇒ 红；
+    /// ③ 把 `text_layer_visible` 改回只认锁存位 ⇒ 帧 1 会 `Skip` ⇒ 上游测试红。
+    #[test]
+    fn choice_text_keeps_its_labels_when_the_scene_fade_clears_the_latch() {
+        let Some(font) = fmt_font::font::find_heiti()
+            .and_then(|p| fmt_font::SystemFont::load(p, fmt_font::BODY_CELL_HEIGHT).ok())
+        else {
+            return;
+        };
+        let mut scene = speed_run_to_choice();
+        let bands: Vec<(i32, i32)> = scene
+            .choice
+            .as_ref()
+            .expect("前提：已到选项")
+            .layout
+            .rows()
+            .iter()
+            .map(|r| {
+                let y0 = r.text_y();
+                let y1 = y0 + choice::CHOICE_TEXT_HEIGHT;
+                (y0, y1 + 4)
+            })
+            .collect();
+        assert_eq!(bands.len(), 2, "前提：2 行选项");
+        assert!(
+            bands.iter().all(|&(_, y1)| y1 < 370),
+            "前提：选项文字行在 y<370（与对白正文 y>=384 分开量），实际 {bands:?}"
+        );
+        let ink_in = |canvas: &fmt_font::render::Canvas, y0: i32, y1: i32| -> usize {
+            let y0 = y0.max(0) as u32;
+            let y1 = y1.clamp(0, SCREEN_HEIGHT as i32) as u32;
+            let mut n = 0usize;
+            for y in y0..y1 {
+                for x in 0..SCREEN_WIDTH {
+                    if canvas.get(x, y).is_some_and(|p| p[3] > 0) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        let body_y0 = 370;
+        let body_y1 = SCREEN_HEIGHT as i32;
+
+        // 帧 0（锁存位=1）：对白正文与选项文字都在画布上（前提，不是被测项）。
+        let before = scene.text_layer_canvas(&font);
+        for (i, &(y0, y1)) in bands.iter().enumerate() {
+            assert!(
+                ink_in(&before, y0, y1) > 0,
+                "前提：锁存位=1 时第 {i} 行选项文字有墨迹（band {y0}..{y1}）"
+            );
+        }
+        assert!(
+            ink_in(&before, body_y0, body_y1) > 0,
+            "前提：锁存位=1 时对白正文画在画布上（y>={body_y0}）"
+        );
+
+        // 帧 1：淡出到全黑清锁存位，选项还在。
+        scene.tick(1.0 / 60.0);
+        assert!(
+            !scene.text_latched && scene.choice.is_some(),
+            "前提：锁存位已清 0 且选项仍开着"
+        );
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::Redraw,
+            "前提：正文状态变化触发重画（若这里不是 Redraw，本测试量的就是一张过期的画布）"
+        );
+        let after = scene.text_layer_canvas(&font);
+        for (i, &(y0, y1)) in bands.iter().enumerate() {
+            assert!(
+                ink_in(&after, y0, y1) > 0,
+                "★ 锁存位清 0 后第 {i} 行选项文字必须仍在画布上（band {y0}..{y1}）——\
+                 旧实现整层 Skip，玩家只看到 push_choice 画的框/条"
+            );
+        }
+        assert_eq!(
+            ink_in(&after, body_y0, body_y1),
+            0,
+            "★ 锁存位清 0 后旧对白正文（y>={body_y0}）不许还留在画布上：原版 sub_425370 已清文字槽，\
+             只有属于 adv+0x148 的选项文字该显示"
+        );
+    }
+
+    /// 连「首屏就是选项」（还没有任何对白页、锁存位天然为 0）也不能没字。
+    ///
+    /// 与上一条同一个根因：选项文字层不允许被对白锁存位闸门吞掉。
+    #[test]
+    fn choice_screen_before_any_dialogue_line_still_shows_option_text() {
+        let mut scene = scene_from_script(concat!(
+            "IDS0001:{\n",
+            "@(ss\n\\SelStart(0)\n甲\n乙\n@)ss\n",
+            "@1(\nAFTER\n@@)\n",
+            "}/",
+        ));
+        assert!(scene.choice.is_some(), "前提：首屏即选项框");
+        assert!(
+            !scene.text_latched,
+            "前提：还没出现过任何一页对白 ⇒ 锁存位为 0"
+        );
+        assert!(
+            scene.text_layer_visible(),
+            "★ 选项框在屏时即使对白锁存位为 0，文字层也必须可见"
+        );
+        scene.text_tex = Some(rt_gfx::TextureId(0));
+        assert_eq!(
+            scene.text_layer_action(),
+            TextLayerAction::Redraw,
+            "首屏选项必须画出文字（旧实现 Skip ⇒ 只有框）"
+        );
+        assert_eq!(scene.text_layer_action(), TextLayerAction::ReuseTexture);
     }
 }

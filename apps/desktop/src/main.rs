@@ -55,6 +55,8 @@ mod debug_hooks;
 mod modes;
 mod resource_index;
 mod speakers;
+// 已解码贴图的有界 LRU（docs/146：\RatShow 换图 / 菜单 .rat 换屏不再重复解码）。
+mod tex_cache;
 mod ui_layout;
 
 use std::process::ExitCode;

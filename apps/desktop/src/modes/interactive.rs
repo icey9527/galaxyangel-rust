@@ -265,6 +265,8 @@ impl DemoState {
                 // 真正退出由 window.rs 处理（它拿到 Quit 后会 exit），这里只记一笔
                 println!("收到 Quit。");
             }
+            // docs/147：Tab/BackTab 只给舰内游走 map 用；交互演示没有 Tab 语义 → 忽略。
+            InputEvent::Tab | InputEvent::BackTab => {}
         }
         self.layout.sprites()
     }

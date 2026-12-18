@@ -556,6 +556,104 @@ fn load_bar(assets: &Assets, renderer: &mut Renderer, plan: &BarPlan) -> Result<
     ))
 }
 
+/// BASE（`psscr00.rat`）子对象的绘制次序 —— **按贴图头 priority 升序**（原版子 CGMan 树序）。
+///
+/// # 为什么不是 `.rat` 对象数组序（`docs/149`）
+///
+/// 原版 `CGRatObj::Render`（`sub_62094E20`，Iks2DGrp.c:19138-19139）不是按 `.rat`
+/// 对象数组画，而是 `CGMan::EnumGObj(*(this + 0x8C))` 遍历**子 CGMan 的 priority 红黑树**
+/// （`(priority, +0x2C, 指针)` 升序，`docs/37` §4）。子对象的 priority 来自 T32/TBM 头
+/// `+0x08`：`CGTexObj::Load`（`sub_620981B0`，结尾 `v3->bottom = v4[2]`，即 `obj+0x0C` = 头
+/// dword[2]）把它原样写进 GObj 的排序主键。所以 `.rat` 里 `SetPriority` 没被调过的子对象
+/// **并不是 priority 0**（`docs/129` 的相反推测只对「没有贴图头的对象」成立）——
+/// 头里的 `0xC000/0xC002/0xC100/0xC111…` 就是它们的树键。
+///
+/// `psscr00.rat` 的数组序把顶/底暗色遮罩（`pseff03` obj10、`pseff05` obj12、`pseff06` obj14+）
+/// 排在标题（`pseff02` obj9）、关闭按钮（`psbtn00` obj6）与五个面板（`psfbase*` obj1..5）
+/// **之后**：按数组序画 ⇒ 遮罩把标题、关闭按钮、角色名条与底排好感度条全部盖掉
+/// （18:10 release 的用户截图，`docs/149` §1）。原版按头 priority 升序：
+/// `psbase(0xC000) → pseff04(0xC001) → pseff03/05(0xC002) → pseff06(0xC004)
+/// → pseff02(0xC008) → pseff00(0xC010) → psfbase2..6(0xC100) → psbtn00(0xC111)`。
+///
+/// `RatScene` 仍按数组序产出 `sprites()`；这里用**同一份** `Rat` + 真实尺寸表重算
+/// `plan_frame_dual_with_prm`，取每个可见 quad 的 `source_object` → 头 priority，对
+/// `sprites()` 作稳定排序。只用于参数窗的 BASE；不改 `rt-rat-scene` / `rat_layer` 的共享
+/// 路径（其它界面仍走既有数组序），改坏也只影响这个窗的层序。
+struct BaseLayerOrder {
+    /// 与 `.rat` 对象数组同下标：该对象贴图头的 `priority`（`Header::priority`）。
+    priorities: Vec<u32>,
+    /// 真实尺寸表（与 `RatScene` 内部表同一来源：贴图头宽高）；只用于重算可见 quad 的下标。
+    sizes: rt_rat_scene::TextureTable,
+}
+
+/// 为 BASE 的每个对象读贴图头（`priority` + 宽高）建 [`BaseLayerOrder`]。
+///
+/// 只读 `fmt_image::Header::parse`（不分配像素）。任一对象读不到/不是贴图（`.prm`/`.tan`）
+/// ⇒ `None`，调用方退回数组序 —— 不猜、不跳着排。
+fn base_layer_order(rat: &fmt_rat::Rat, assets: &Assets) -> Option<BaseLayerOrder> {
+    let objs = rat.objects();
+    let mut priorities = Vec::with_capacity(objs.len());
+    let mut sizes = rt_rat_scene::TextureTable::with_capacity(objs.len());
+    for obj in objs {
+        let bytes = assets.read_path(&obj.name).ok()?;
+        let header = fmt_image::Header::parse(&bytes).ok()?;
+        priorities.push(header.priority);
+        if sizes.size_of(&obj.name).is_none() {
+            sizes.insert(&obj.name, header.width, header.height);
+        }
+    }
+    Some(BaseLayerOrder { priorities, sizes })
+}
+
+/// 把 BASE 的 `RatScene::sprites()`（对象数组序）按贴图头 `priority` 稳定升序重排。
+///
+/// `RatScene::sprites_with_source` 对 `plan.visible_quads()` 的每个 quad 产出 0/1 个 sprite
+/// （`.prm` 实色、按钮变体、或普通贴图；贴图没上传成功才跳过）。这里用同一张 `Rat`、同一对
+/// `(effect_tick, loop_tick)`、同一尺寸表重算 plan，按同样的 `visible` 过滤后的顺序给
+/// `sprites` 的每一项配一个 `priority`。数量对不上（有贴图没上传 / 尺寸表不一致）⇒
+/// **原样返回数组序**，不硬套。
+///
+/// 同 priority 的 tie 保持数组序：`psscr00` 里只有五个 `psfbase*(0xC100)` 与 18 个
+/// `pseff06(0xC004)` 同值；前者两两重叠区经真图合成对照（`docs/149` §3）在任何 tie 序下
+/// 像素一致，后者是加法混合的光点（次序可交换），所以稳定排序足够。
+fn order_base_sprites(
+    rat: &fmt_rat::Rat,
+    effect_tick: u32,
+    loop_tick: u32,
+    order: &BaseLayerOrder,
+    sprites: Vec<SpriteDraw>,
+) -> Vec<SpriteDraw> {
+    if order.priorities.len() != rat.objects().len() {
+        return sprites;
+    }
+    let plan = rt_rat_scene::plan_frame_dual_with_prm(
+        rat,
+        effect_tick,
+        loop_tick,
+        &order.sizes,
+        &rt_rat_scene::PrmTable::new(),
+    );
+    let keys: Vec<u32> = plan
+        .quads
+        .iter()
+        .filter(|q| q.visible)
+        .map(|q| {
+            order
+                .priorities
+                .get(q.source_object)
+                .copied()
+                .unwrap_or(u32::MAX)
+        })
+        .collect();
+    if keys.len() != sprites.len() {
+        return sprites;
+    }
+    let mut idx: Vec<usize> = (0..sprites.len()).collect();
+    // 稳定：`sort_by_key` 对相等键保持原下标序（= `.rat` 数组序）。
+    idx.sort_by_key(|&i| keys[i]);
+    idx.into_iter().map(|i| sprites[i]).collect()
+}
+
 /// 一个在屏的参数窗覆盖层。
 pub(crate) struct ParamWindow {
     /// `BASE` / `BASE2` 的容器条目名（顺序固定：先 BASE 后 BASE2）。
@@ -572,6 +670,8 @@ pub(crate) struct ParamWindow {
     bars: Vec<BarTile>,
     /// FACE / BAR 是否已经尝试装载（只做一次）。
     details_loaded: bool,
+    /// BASE 子对象的头 priority 次序表（`docs/149`；装不上/非贴图时为 `None` ⇒ 数组序）。
+    base_order: Option<BaseLayerOrder>,
     /// 当前相位。
     phase: Phase,
     /// 还没装上 `scenes[0]` 的帧数（见 [`MAX_ENTER_FRAMES_WITHOUT_SCENE`]）。
@@ -589,6 +689,7 @@ impl ParamWindow {
             faces: Vec::new(),
             bars: Vec::new(),
             details_loaded: false,
+            base_order: None,
             phase: Phase::Entering,
             frames_without_scene: 0,
         }
@@ -816,6 +917,16 @@ impl ParamWindow {
                 Err(why) => eprintln!("[参数窗] {} 装不上（{why}），只画 BASE", self.entries[1]),
             }
         }
+        // ★ BASE 子对象次序：贴图头 priority 升序（原版子 CGMan 树序，`docs/149` §2）。
+        if self.base_order.is_none() && self.scenes[0].is_some() {
+            match base_layer_order(&self.rats[0], assets) {
+                Some(order) => self.base_order = Some(order),
+                None => eprintln!(
+                    "[参数窗] {} 有对象读不到贴图头，退回 .rat 数组序绘制",
+                    self.entries[0]
+                ),
+            }
+        }
         if self.scenes[0].is_some() && !self.details_loaded {
             self.details_loaded = true;
             self.load_details(assets, renderer);
@@ -851,10 +962,29 @@ impl ParamWindow {
     /// BASE（`psscr00.rat` 49426）→ BASE2（`psscr01.rat` 的 `pseff01.prm` 49745）→
     /// FACE / BAR（`SetPriority(0x20000)` = 131072；同优先级按 `OpenGObj` 加入顺序：
     /// Init 先 5 张 FACE 再逐角色 BAR）。调用方负责把它们 push 在 ADV 层之上、指针之下。
+    ///
+    /// ★ BASE 内部（同一个 CGRatObj 的子 CGMan）**也要按 priority 排**（`docs/149`）：
+    /// `base_order` 存在时用 [`order_base_sprites`] 把 BASE 的 sprite 按贴图头 priority
+    /// 升序重排（psbase → 暗色遮罩 → 标题 → 面板 → 关闭按钮）；否则退回 `.rat` 数组序。
+    /// FACE / BAR 在 BASE 之后 —— 与 Init 的 `SetPriority(0x20000)` 一致（名条/条框能露出
+    /// 是因为 FACE 贴图顶边是透明缺口，不是靠改层序）。
     pub(crate) fn sprites(&self) -> Vec<SpriteDraw> {
         let mut out = Vec::new();
-        for scene in self.scenes.iter().flatten() {
-            out.extend(scene.sprites());
+        for (i, scene) in self.scenes.iter().enumerate() {
+            let Some(scene) = scene.as_ref() else {
+                continue;
+            };
+            let sprites = scene.sprites();
+            match (i, self.base_order.as_ref()) {
+                (0, Some(order)) => out.extend(order_base_sprites(
+                    &self.rats[0],
+                    scene.effect_tick(),
+                    scene.loop_tick(),
+                    order,
+                    sprites,
+                )),
+                _ => out.extend(sprites),
+            }
         }
         for face in self.faces.iter().flatten() {
             out.extend(face.sprites());
@@ -2007,5 +2137,301 @@ mod tests {
         assert_eq!(ids.len(), want, "初始快照：两层 + 5 FACE + 1 BAR 的句柄数");
         assert_eq!(ids.iter().filter(|t| t.0 == 7000).count(), 1);
         assert!(win.drain_textures().is_empty(), "上面已手动取完；窗口里不应再有句柄");
+    }
+
+    // ======================================================================
+    // docs/149：BASE 子对象按贴图头 priority（原版子 CGMan 树序），不是 .rat 数组序
+    // ======================================================================
+
+    /// 真 `psscr00.rat` → (Rat, 无 GPU 的假句柄 RatScene（句柄 = 1000 + collect_textures 下标）, 名字表)。
+    fn real_base_scene(assets: &Assets) -> (fmt_rat::Rat, RatScene, Vec<String>) {
+        let table = resolve_param_table(assets).expect("param.tbl");
+        let raw = assets.read_path(&table.base).expect("BASE 可读");
+        let rat = fmt_rat::Rat::parse(&raw).expect("BASE 可解析");
+        let names = rt_rat_scene::collect_textures(&rat);
+        let sizes = real_texture_table(&rat, assets);
+        let (prm, _) = crate::modes::collect_prms(assets, &names);
+        let scene =
+            rat_layer::scene_like_gpu_without_upload(rat.clone(), sizes, prm, &table.base);
+        (rat, scene, names)
+    }
+
+    /// 把无 GPU 的 `RatScene` 推到静止帧（`effect_tick = fade_in = 23`，`loop_tick = 23`）。
+    fn advance_base_to_rest(scene: &mut RatScene) {
+        for _ in 0..200 {
+            if scene.is_frozen() {
+                break;
+            }
+            scene.advance(16);
+        }
+        assert!(scene.is_frozen(), "BASE 必须在 fade_in 冻结");
+        assert_eq!(scene.effect_tick(), 23, "psscr00 的 fade_in = 23");
+        assert_eq!(scene.loop_tick(), scene.effect_tick(), "同一帧起跑，loop 播放头同样是 23");
+    }
+
+    /// ① 真 `psscr00.rat` 在静止帧（t=23）的 20 个可见 sprite，按数组序是
+    /// `…psbtn00(关闭) → pseff00 → pseff02(鲸之报) → pseff03(顶遮罩) → … → pseff05(底遮罩)…`
+    /// —— 标题、关闭按钮、五个面板都被后画的暗色遮罩盖住（18:10 release 截图）。
+    /// `order_base_sprites` 必须把它们重排成贴图头 priority 升序：
+    /// `psbase → pseff04 → pseff03 → pseff05 → pseff06×8 → pseff02 → pseff00
+    /// → psfbase2..6 → psbtn00`（20 个），且不增不减。
+    #[test]
+    fn real_psscr00_children_follow_texture_header_priority_not_array_order() {
+        let Ok(assets) = Assets::open_default() else {
+            eprintln!("[docs/149] 没有真资产，跳过");
+            return;
+        };
+        let (rat, mut scene, names) = real_base_scene(&assets);
+        advance_base_to_rest(&mut scene);
+        let id_of = |name: &str| -> u32 {
+            let idx = names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(name))
+                .unwrap_or_else(|| panic!("{name} 必须在 collect_textures 里"));
+            1000 + idx as u32
+        };
+        let header_prio = |name: &str| -> u32 {
+            let raw = assets.read_path(name).expect("贴图可读");
+            fmt_image::Header::parse(&raw).expect("贴图头可解析").priority
+        };
+        // 头 priority 就是原版子 CGMan 的排序键（CGTexObj::Load：obj+0x0C = 头 dword[2]）。
+        assert_eq!(header_prio("psbase.tbm"), 0xC000);
+        assert_eq!(header_prio("pseff04.tbm"), 0xC001);
+        assert_eq!(header_prio("pseff03.t32"), 0xC002);
+        assert_eq!(header_prio("pseff05.t32"), 0xC002);
+        assert_eq!(header_prio("pseff06.t32"), 0xC004);
+        assert_eq!(header_prio("pseff02.t32"), 0xC008);
+        assert_eq!(header_prio("pseff00.tbm"), 0xC010);
+        assert_eq!(header_prio("psfbase3.t32"), 0xC100);
+        assert_eq!(header_prio("psbtn00.t32"), 0xC111);
+
+        // 数组序（RatScene 现状）：关闭按钮/标题在遮罩 pseff03/pseff05 之前 → 被盖。
+        let raw_ids: Vec<u32> = scene.sprites().iter().map(|s| s.texture.0).collect();
+        let raw_pos = |id: u32| raw_ids.iter().position(|&x| x == id).expect("在数组序里");
+        assert!(
+            raw_pos(id_of("psbtn00.t32")) < raw_pos(id_of("pseff05.t32")),
+            "数组序：关闭按钮 obj6 在 pseff05 obj12 之前（被底遮罩盖住）"
+        );
+        assert!(
+            raw_pos(id_of("pseff02.t32")) < raw_pos(id_of("pseff03.t32")),
+            "数组序：标题 obj9 在 pseff03 obj10 之前（被顶遮罩盖住）"
+        );
+
+        let order = base_layer_order(&rat, &assets).expect("psscr00 的 32 个对象全部是 T32/TBM");
+        assert_eq!(order.priorities.len(), 32);
+        let ordered = order_base_sprites(
+            &rat,
+            scene.effect_tick(),
+            scene.loop_tick(),
+            &order,
+            scene.sprites(),
+        );
+        let got: Vec<String> = ordered
+            .iter()
+            .map(|s| {
+                names[(s.texture.0 - 1000) as usize]
+                    .rsplit_once('.')
+                    .map(|(stem, _)| stem.to_ascii_lowercase())
+                    .expect("有扩展名")
+            })
+            .collect();
+        let mut want: Vec<String> = vec!["psbase".into(), "pseff04".into()];
+        want.push("pseff03".into());
+        want.push("pseff05".into());
+        for _ in 0..8 {
+            want.push("pseff06".into()); // obj14..18 + obj29..31（loop_tick=23 时 α=0xC8）
+        }
+        want.push("pseff02".into());
+        want.push("pseff00".into());
+        for i in 2..=6 {
+            want.push(format!("psfbase{i}"));
+        }
+        want.push("psbtn00".into());
+        assert_eq!(want.len(), 20, "静止帧可见 sprite 数");
+        assert_eq!(got, want, "BASE 子对象必须按贴图头 priority 升序（同值稳定保持数组序）");
+        assert_eq!(ordered.len(), raw_ids.len(), "重排不增不减");
+        let mut sorted_ids: Vec<u32> = raw_ids.clone();
+        sorted_ids.sort_unstable();
+        let mut got_ids: Vec<u32> = ordered.iter().map(|s| s.texture.0).collect();
+        got_ids.sort_unstable();
+        assert_eq!(got_ids, sorted_ids, "同一批句柄，只改次序");
+        // 重排后：标题/关闭按钮/五个面板都排在暗色遮罩之后。
+        let pos = |name: &str| {
+            ordered
+                .iter()
+                .position(|s| s.texture.0 == id_of(name))
+                .unwrap_or_else(|| panic!("{name} 必须可见"))
+        };
+        for name in [
+            "pseff02.t32",
+            "psbtn00.t32",
+            "psfbase2.t32",
+            "psfbase3.t32",
+            "psfbase4.t32",
+            "psfbase5.t32",
+            "psfbase6.t32",
+        ] {
+            assert!(
+                pos(name) > pos("pseff03.t32") && pos(name) > pos("pseff05.t32"),
+                "{name} 必须画在顶/底暗色遮罩之后"
+            );
+        }
+        assert_eq!(pos("psbtn00.t32"), ordered.len() - 1, "关闭按钮必须在最上层");
+        assert_eq!(pos("psbase.tbm"), 0, "底图必须最先画");
+    }
+
+    /// ② `ParamWindow::sprites()`：BASE 段用重排后的次序；FACE / BAR 仍在 BASE 之后
+    /// （原版整个 BASE 一个 CGRatObj、priority 49426；FACE/BAR 是 0x20000）。
+    #[test]
+    fn param_window_sprites_use_priority_ordered_base_then_faces_then_bars() {
+        let Ok(assets) = Assets::open_default() else {
+            eprintln!("[docs/149] 没有真资产，跳过");
+            return;
+        };
+        let table = resolve_param_table(&assets).expect("param.tbl");
+        let (base_rat, mut base_scene, names) = real_base_scene(&assets);
+        advance_base_to_rest(&mut base_scene);
+        let order = base_layer_order(&base_rat, &assets).expect("BASE 头");
+        let ordered_base: Vec<u32> = order_base_sprites(
+            &base_rat,
+            base_scene.effect_tick(),
+            base_scene.loop_tick(),
+            &order,
+            base_scene.sprites(),
+        )
+        .iter()
+        .map(|s| s.texture.0)
+        .collect();
+        assert_eq!(ordered_base.len(), 20);
+        let title_id = 1000
+            + names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case("pseff02.t32"))
+                .expect("标题贴图") as u32;
+        assert!(ordered_base.contains(&title_id), "重排后标题在 BASE 段内且可见");
+
+        // 一张真 FACE（`Psf03_02.rat`：兰花）/ 无 GPU 假句柄（它自己的句柄也从 1000 起，不影响比较）。
+        let face_name = format!("Psf{:02}_{:02}.rat", table.params[1], 2);
+        let face_raw = assets.read_path(&face_name).expect("FACE 可读");
+        let face_rat = fmt_rat::Rat::parse(&face_raw).expect("FACE 可解析");
+        let face_sizes = real_texture_table(&face_rat, &assets);
+        let mut face_scene = rat_layer::scene_like_gpu_without_upload(
+            face_rat,
+            face_sizes,
+            rt_rat_scene::PrmTable::new(),
+            &face_name,
+        );
+        advance_base_to_rest(&mut face_scene);
+        let face_ids: Vec<u32> = face_scene.sprites().iter().map(|s| s.texture.0).collect();
+        assert_eq!(face_ids.len(), 1, "FACE 在 fade_in=23 静止帧有 1 个 225×177 的 sprite");
+
+        let mut win = ParamWindow::new(
+            [table.base.clone(), table.base2.clone()],
+            [base_rat.clone(), base_rat.clone()],
+        );
+        win.scenes = [Some(base_scene), None];
+        win.base_order = Some(order);
+        win.details_loaded = true;
+        win.faces = vec![Some(face_scene)];
+        let plan = build_plan(&table, &[rec(0, 55, 60)]);
+        assert_eq!(plan.bars.len(), 10, "角色 0 十颗");
+        win.bars = plan
+            .bars
+            .iter()
+            .enumerate()
+            .map(|(j, b)| {
+                let mut tile = BarTile::new(b, (row_x(j), 335), (7, 6), TextureId(7000 + j as u32));
+                // Armed 那一帧 `sub_414090(this,1)` 已签发 SetEffect(1)：清隐藏位才产出 sprite。
+                tile.start_fade_in();
+                tile
+            })
+            .collect();
+
+        let full: Vec<u32> = win.sprites().iter().map(|s| s.texture.0).collect();
+        let base_len = ordered_base.len();
+        assert_eq!(&full[..base_len], ordered_base.as_slice(), "BASE 段 = 头 priority 升序");
+        assert_eq!(
+            &full[base_len..base_len + face_ids.len()],
+            face_ids.as_slice(),
+            "FACE 紧接在整个 BASE 之后（同一 priority 0x20000 组里先 FACE）"
+        );
+        let bar_start = base_len + face_ids.len();
+        assert!(
+            full[bar_start..].iter().all(|&id| (7000..7010).contains(&id)),
+            "BAR 句柄 7000..7009 排在最后"
+        );
+        assert_eq!(full.len(), base_len + face_ids.len() + 10, "BASE + FACE + 10 BAR");
+        // 标题在 BASE 段里、且在暗色遮罩之后；FACE 不改变 BASE 段的相对次序。
+        let title_pos = full.iter().position(|&id| id == title_id).expect("标题可见");
+        assert!(title_pos < base_len, "标题在 BASE 段内");
+    }
+
+    fn row_x(k: usize) -> i32 {
+        302 + 7 * k as i32
+    }
+
+    /// ③ 兜底：BASE 里有对象不是贴图（读不到头）⇒ `base_layer_order` 返回 None（调用方退回数组序）；
+    /// `order_base_sprites` 见到 `priorities` 长度对不上也原样返回，不猜。
+    #[test]
+    fn base_layer_order_is_none_when_a_child_is_not_a_texture_and_mismatch_passes_through() {
+        let Ok(assets) = Assets::open_default() else {
+            eprintln!("[docs/149] 没有真资产，跳过");
+            return;
+        };
+        let synthetic = crate::modes::minimal::synthetic_rat(
+            &["psbase.tbm", "no_such_texture.t32"],
+            10,
+            2,
+            4,
+        );
+        assert!(
+            base_layer_order(&synthetic, &assets).is_none(),
+            "有对象读不到贴图头 ⇒ None ⇒ 走数组序兜底"
+        );
+        let table = resolve_param_table(&assets).expect("param.tbl");
+        let raw = assets.read_path(&table.base).expect("BASE 可读");
+        let base = fmt_rat::Rat::parse(&raw).expect("BASE 可解析");
+        let names = rt_rat_scene::collect_textures(&base);
+        let sizes = real_texture_table(&base, &assets);
+        let (prm, _) = crate::modes::collect_prms(&assets, &names);
+        let scene = rat_layer::scene_like_gpu_without_upload(base.clone(), sizes.clone(), prm, "base");
+        let bad = BaseLayerOrder {
+            priorities: vec![0u32; 3],
+            sizes,
+        };
+        let before: Vec<u32> = scene.sprites().iter().map(|s| s.texture.0).collect();
+        let after: Vec<u32> = order_base_sprites(
+            &base,
+            scene.effect_tick(),
+            scene.loop_tick(),
+            &bad,
+            scene.sprites(),
+        )
+        .iter()
+        .map(|s| s.texture.0)
+        .collect();
+        assert_eq!(before, after, "长度对不上 ⇒ 原样返回数组序");
+    }
+
+    /// ④ 接线守卫（无 GPU 跑不了 `ensure_loaded`）：生产代码必须真的把 `base_layer_order`
+    /// 的结果挂到 `ParamWindow::base_order`，且 `sprites()` 的 BASE 分支真的调用重排。
+    /// 去掉任一处 ⇒ 本测试红（变异 M2）。
+    #[test]
+    fn ensure_loaded_and_sprites_are_wired_to_the_base_priority_order() {
+        let src = include_str!("param_win.rs");
+        // 只切到 `mod tests` 之前（生产段里还有 `#[cfg(test)] pub(crate) fn plan()` 这类小项，
+        // 按 `#[cfg(test)]` 切会把 ensure_loaded/sprites 也切掉 —— 那会让本守卫变成假绿）。
+        let production = src
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("有生产段");
+        assert!(
+            production.contains("self.base_order = Some(order)"),
+            "ensure_loaded 必须把 base_layer_order 的结果挂到 ParamWindow::base_order"
+        );
+        assert!(
+            production.contains("(0, Some(order)) => out.extend(order_base_sprites("),
+            "sprites() 的 BASE 分支必须调用 order_base_sprites"
+        );
     }
 }

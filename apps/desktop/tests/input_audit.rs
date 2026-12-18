@@ -101,6 +101,18 @@ pub const INPUT_EVENT_COVERAGE: &[(&str, Status)] = &[
         "Right",
         Status::Elsewhere("handle_choice_key: 选项右移（与 Down 等价）"),
     ),
+    // ---- Tab / Shift+Tab（docs/147）：rt-gfx 新增 Tab / BackTab 两个变体 ----
+    // 只有舰内游走 map 的输入闸门消费（AdvScene::handle 的 map 分支 → MapScene::handle_tab）；
+    // ADV 正文与选项框**不消费**（原版选项框的 Tab 上下条尚未接线）。两者在 `handle()` 里
+    // 都有 `=>` 分支（map 闸门），所以登记为 Partial 而不是 Unimplemented。
+    (
+        "Tab",
+        Status::Partial("仅 map（Armed 时按钮焦点下一个，原版 0x410AF0→sub_4026E0）；ADV 正文/选项框不消费"),
+    ),
+    (
+        "BackTab",
+        Status::Partial("仅 map（Shift+Tab；窗口层经 ModifiersChanged 归一化 → 原版 sub_402670 上一个）；ADV 正文/选项框不消费"),
+    ),
     ("ToggleUi", Status::Handled),
     // 右键：原版 `sub_423E30` 的**按状态分派**（退 Backlog / 关自动 / 切 UI）。
     //
@@ -529,6 +541,7 @@ const VK_TO_KEYCODE: &[(u32, &str)] = &[
     (0x22, "PageDown"),    // 回想下翻
     (0x41, "KeyA"),        // 自动模式
     (0x11, "ControlLeft"), // 快进（按住）
+    (0x09, "Tab"),         // map 焦点下一个（Tab）/ 上一个（Shift+Tab，window.rs 经 ModifiersChanged）
 ];
 
 /// `docs/31` 里出现、但**我们有意还没接**的虚拟键码。
@@ -540,15 +553,9 @@ const VK_TO_KEYCODE: &[(u32, &str)] = &[
 const VK_KNOWN_UNMAPPED: &[(u32, &str)] = &[
     (
         0x10,
-        "Shift：原版只作修饰键（4 处 `GetAsyncKeyState(0x10)`），\
-         唯一实际用途是 `Shift+Tab` = 选项上一条（`0x423A97`）。\
-         我们的选项框还没接 Tab/Shift+Tab，所以 Shift 单独映射没有消费者",
-    ),
-    (
-        0x09,
-        "Tab：原版是「选项下一条」/（配 Shift）「上一条」，\
-         见 `0x423A97`/`0x423BA9`。我们的选项框现在只认上下方向键，\
-         接 Tab 需要同时改 `handle_choice_key` 的键位表",
+        "Shift：原版只作修饰键（4 处 `GetAsyncKeyState(0x10)`），不单独产出语义事件。\
+         docs/147 起 window.rs 用 `ModifiersChanged` 跟踪 Shift 并把 Tab 归一化成 BackTab\
+         （仅 map 消费）；选项框的 Tab/Shift+Tab 仍未接，ADV 正文不消费 Tab",
     ),
     (
         0x70,

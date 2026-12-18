@@ -1125,6 +1125,20 @@ pub(crate) struct SaveMirror {
     pub(crate) blob: [u8; 92],
     /// `GAP0` 记录块之后的 6×48B 记录（`sub_4161D0` 的向量）。
     pub(crate) trailer_records: [[u8; 48]; 6],
+    /// 0x1CC 快照 `+328..+368`（= VM 的 `w004..w013`）与 `+368..+408`（= `w014..w023`），
+    /// 共 20 个 dword。
+    ///
+    /// 原版在 `\Exit`（`sub_420460`，伪 C 25260-25261）与 ADV 退出捕获
+    /// （`sub_41D340`，伪 C 23108-23114）时把 VM 对象的 `w004..w023` 拷进
+    /// `game+776+172` 的 0x1CC 快照：`w004..w013` → 快照 +328（40B，落盘为
+    /// `ProgressRecord::unknown_146`）；`w014..w023` → 快照 +368（40B，落盘为
+    /// `ProgressRecord::unknown_16e[0..40]`）。读档 `sub_41C920` 把两段都从快照
+    /// 恢复回 VM（伪 C 22940-22941，机器码 `0x41D2B7`/`0x41D2CB` 各 `rep movsd` 10 个
+    /// dword）；新游戏 `sub_41C250` 恢复 w004..w013（伪 C 22587）。`sub_40FF90` 的 `CHARxx = Wxx`
+    /// 回落读的就是快照 +328+4*slot 的 dword 低字节（即 `w004..w009`）。
+    ///
+    /// `apply_to` 原样写进记录；`unknown_16e[40..44]`（快照 +408 那个 dword）不动。
+    pub(crate) words_004_023: [u32; 20],
     /// 上次同步时各变量的值（用于识别赋值）。
     seen: std::collections::BTreeMap<u16, i64>,
 }
@@ -1135,6 +1149,7 @@ impl Default for SaveMirror {
             head28: [0; 7],
             blob: [0; 92],
             trailer_records: [[0; 48]; 6],
+            words_004_023: [0; 20],
             seen: std::collections::BTreeMap::new(),
         }
     }
@@ -1186,6 +1201,9 @@ impl SaveMirror {
     pub(crate) fn apply_write(&mut self, num: u16, value: i64) {
         let a3 = value as i32 as u32;
         match num {
+            4..=23 => {
+                self.words_004_023[(num - 4) as usize] = a3;
+            }
             24..=26 => {
                 let i = (num - 24) as usize;
                 self.put_blob_u32(i, a3);
@@ -1269,6 +1287,9 @@ impl SaveMirror {
 
     /// 从 VM 变量表同步所有被 `sub_41E490` 接管的变量。
     pub(crate) fn sync_from_vars(&mut self, get: impl Fn(u16) -> i64) {
+        for n in 4..=23u16 {
+            self.sync_one(n, get(n));
+        }
         for n in 24..=26u16 {
             self.sync_one(n, get(n));
         }
@@ -1294,6 +1315,17 @@ impl SaveMirror {
                 self.trailer_records[g] = *rec;
             }
         }
+        // 0x1CC 快照 +328（`unknown_146` = w004..w013）与 +368（`unknown_16e[0..40]`
+        // = w014..w023）：真实存档 ga01..ga11 的这两个字段就是这些 VM 变量的捕获值。
+        self.words_004_023 = [0; 20];
+        for i in 0..10usize {
+            let o = i * 4;
+            let a = &progress.record.unknown_146;
+            self.words_004_023[i] = u32::from_le_bytes([a[o], a[o + 1], a[o + 2], a[o + 3]]);
+            let b = &progress.record.unknown_16e;
+            self.words_004_023[10 + i] =
+                u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        }
         self.seen.clear();
         for (n, v) in self.vm_bindings() {
             self.seen.insert(n, v);
@@ -1305,7 +1337,13 @@ impl SaveMirror {
     /// `w027..w095` 的字段对应：`j=0→r[0]`, `1→r[2]`, `2→r[1]`, `3→r[3]`,
     /// `4→r[5]`, `5→r[4]`, `6→r[6]`, `7→r[7]`, `8→r[9]`, `9→r[10]`, `10→r[11]`。
     pub(crate) fn vm_bindings(&self) -> Vec<(u16, i64)> {
-        let mut out = Vec::with_capacity(89);
+        let mut out = Vec::with_capacity(109);
+        // 原版 `sub_41C920`：读档从 0x1CC 快照恢复 w004..w023（伪 C 22940-22941，
+        // 机器码 `0x41D2B7`/`0x41D2CB`）；新游戏 `sub_41C250` 恢复 w004..w013（伪 C 22587）。
+        // `sub_41DEF0` 的 w004..w013 走 `this+12448+4*n`（this+12464 = w004）。
+        for i in 0..20usize {
+            out.push((4 + i as u16, self.words_004_023[i] as i64));
+        }
         for i in 0..3usize {
             out.push((24 + i as u16, self.blob_u32(i) as i64));
         }
@@ -1799,6 +1837,31 @@ impl AdvDriver {
             }
         }
         count
+    }
+
+    /// 把 `AdvState::time_minutes` 折算成原版 `game+776+632` 的三字节时钟并写进
+    /// VM 的 `w096`/`w097` 读钩子（`sub_41DEF0`，`0x41E0E3..0x41E173`）。
+    fn sync_vm_read_clock(&mut self) {
+        let c = self.clock();
+        self.vm.set_read_clock(c.day, c.hour, c.minute);
+    }
+
+    /// 脚本读变量（原版 `sub_41DEF0`）：`w096` → 日内分钟，`w097` → day 字节，
+    /// 其余走 VM 变量表。测试/诊断用。
+    pub fn read_script_var(&self, name: &str) -> i64 {
+        self.vm.read_script_var(name)
+    }
+
+    /// `CHARxx = Wxx` 的 0x1CC 快照回落值：`game+776+172+328+4*slot` 六个 dword 的
+    /// 低字节（`sub_40FF90` 伪 C 12814-12828）。快照在 `\Exit` 时由 `sub_420460`
+    /// 从 VM 的 `w004..w009` 捕获（伪 C 25260-25261；`sub_41D340` 同），所以这里
+    /// 直接读当前 VM 的 `w004..w009` 取低字节（`i32 as u32 & 0xFF`）。
+    pub fn char_fallback_slots(&self) -> [u8; 6] {
+        let mut out = [0u8; 6];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = (self.vm.var(&format!("w{:03}", 4 + i)) as i32 as u32 & 0xFF) as u8;
+        }
+        out
     }
 
     /// 把 VM 变量表里的 `flg0000..flg2047` 打包回 256 字节位图（`apply_save_flags` 的逆操作）。
@@ -2492,6 +2555,11 @@ impl AdvDriver {
             }
         }
         loop {
+            // ★ `sub_41DEF0` 的 `w096`/`w097` 读钩子：每次取指前把全局时钟
+            //   （`AdvState::time_minutes` → `{day,hour,minute}`，原版 `game+776+632`）
+            //   同步进 VM。`\TimeSet`/`\TimeAdd`/`w097 = N` 改完时钟后，下一条读
+            //   `w096`/`w097` 的条件/表达式/参数就拿到新值（伪 C 23609-23625）。
+            self.sync_vm_read_clock();
             let conds_false_before = self.vm.stats().conds_false;
             let action = match self.vm.step() {
                 Ok(a) => a,
@@ -9723,4 +9791,27 @@ mod play_se_arg_tests {
         assert_eq!(d.script_name(), "0410.scn", "已按 w101=400 → ID_0400 → 0400.scn → 0410.scn 换好脚本");
         assert_eq!(d.last_chapter_jump_n(), Some(5), "粘性诊断记录不变");
     }
+
+    /// ★ docs/148：`sub_41DEF0` 的 `w096`/`w097` 读侧（伪 C 23609-23625，机器码
+    /// `0x41E0E3..0x41E173`）。之前 Rust 把 w096/w097 当普通变量 → 读出来是 0；
+    /// 原版：`w096` = `minute + 60*hour`（日内分钟），`w097` = day 字节。
+    #[test]
+    fn w096_w097_script_reads_return_clock_minute_of_day_and_day() {
+        let src = "IDS0001:{\nw097 = 2\n\\TimeSet(12:30)\n[\nw096 == 750\n]{\nw030 = 1\n}\n[\nw096 == 30\n]{\nw031 = 1\n}\n[\nw097 == 2\n]{\nw032 = 1\n}\n\\TimeAdd(00:30)\n[\nw096 == 780\n]{\nw033 = 1\n}\n\\TimeSet(08:05)\n[\nw096 == 485\n]{\nw034 = 1\n}\n[\nw097 == 2\n]{\nw035 = 1\n}\nw004 = 9\nw005 = 2\nw006 = 2\nw007 = 2\nw008 = 2\nw009 = 2\n@1(\nX\n@@)\n}/";
+        let mut d = AdvDriver::new(scn_parser::parse(src).expect("应能解析"));
+        d.start_first().expect("应能启动");
+        d.advance().expect("推进");
+        assert_eq!(d.clock(), crate::modes::map::GameClock { day: 2, hour: 8, minute: 5 });
+        assert_eq!(d.var("w030"), 1, "12:30 → w096==750 成立");
+        assert_eq!(d.var("w031"), 0, "w096 不是裸 minute（30）");
+        assert_eq!(d.var("w032"), 1, "w097==2（day）成立");
+        assert_eq!(d.var("w033"), 1, "TimeAdd(00:30) 后 w096==780（13:00）成立");
+        assert_eq!(d.var("w034"), 1, "TimeSet(08:05) 后 w096==485 成立");
+        assert_eq!(d.var("w035"), 1, "TimeSet 保留 day：w097==2 仍成立");
+        assert_eq!(d.read_script_var("w096"), 485, "w096 = 5 + 60*8");
+        assert_eq!(d.read_script_var("w097"), 2, "w097 = day");
+        // CHAR 回落槽：w004..w009 低字节（快照 +328 的 dword 低字节）。
+        assert_eq!(d.char_fallback_slots(), [9, 2, 2, 2, 2, 2]);
+    }
+
 }

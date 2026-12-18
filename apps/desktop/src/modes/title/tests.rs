@@ -6434,3 +6434,59 @@ fn overlay_config_close_fades_out_before_returning_to_parent() {
         "播完退场才回报 BackToParent（宿主 → OverlayBackToAdv 接回挂起的 ADV）"
     );
 }
+
+/// docs/151：存完档后 `rescan_slots()` 重扫 11 槽时必须像 `enter_submode` 一样保留
+/// `SaveLoad.tbl:[SAVELOAD]` 的章节副标题（原来用 `scan_dir` 把 summary 抹掉 → 列表
+/// 只剩「第 N 章」，重启/重进界面才恢复）。
+#[test]
+fn saveload_rescan_after_save_keeps_slot_summaries() {
+    use super::state::SceneState;
+    // 副标题只来自真 SaveLoad.tbl；本机没有资源目录时不臆测内容。
+    let Ok(assets) = crate::assets_source::Assets::open_default() else {
+        eprintln!("skip: 无资源目录");
+        return;
+    };
+    if assets.read_path("SaveLoad.tbl").is_err() {
+        eprintln!("skip: 无 SaveLoad.tbl");
+        return;
+    }
+    let dir = layer2_dir("saveload_rescan_summary");
+    let snapshot = super::saveload::make_minimal_progress_snapshot(
+        super::saveload::now_as_save_time(),
+        2,
+        fmt_save::SaveProgressMark {
+            chapter: 1,
+            summary_key: 10,
+            scene_no: 102,
+        },
+        &[1, 5, 9, 300],
+    );
+    super::saveload::write_slot(&dir, 0, &snapshot).expect("写测试存档");
+    let ids: Vec<i32> = (230..=240).chain([242]).collect();
+    let mut state = SceneState::new(synthetic_loaded_scene("pfscr10.rat", &ids), None, false)
+        .with_save_dir(&dir)
+        .with_silent_audio();
+    state.enter_submode();
+    let before = state
+        .slot_table()
+        .expect("应已扫过")
+        .slot(0)
+        .expect("槽 0 有档")
+        .summary
+        .clone();
+    assert!(!before.is_empty(), "真 SaveLoad.tbl 的 id 10 应有副标题");
+    // 存档弹窗确认后回到同一场景 → rescan_slots（不走 enter_submode）。
+    state.rescan_slots();
+    let after = state
+        .slot_table()
+        .expect("仍应有表")
+        .slot(0)
+        .expect("槽 0 有档")
+        .summary
+        .clone();
+    assert_eq!(
+        after, before,
+        "rescan 后副标题必须保留（不能变成只剩 第 N 章）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

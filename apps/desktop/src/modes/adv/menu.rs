@@ -1286,13 +1286,12 @@ fn load_texture(
     if NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()) {
         return Ok(None);
     }
-    let bytes = assets
-        .read_path(name)
-        .map_err(|e| format!("容器里找不到它（{e}）"))?;
-    let header = fmt_image::Header::parse(&bytes).map_err(|e| format!("头解析失败：{e}"))?;
-    let surface = fmt_image::Surface::decode(&bytes).map_err(|e| format!("像素解码失败：{e}"))?;
-    let id = renderer.upload(&surface);
-    Ok(Some((header.width, header.height, id, header.is_additive())))
+    // docs/146：暂停菜单 `.rat`（pqscr00 等）与 `\RatShow` 共用同一张进程级
+    // 解码 LRU —— 每次打开菜单不再同步 `read_path + Surface::decode`；
+    // `renderer.upload` 仍给本场景自己的 TextureId，由 menu 的释放路径回收。
+    let img = crate::tex_cache::decode_image(assets, name)?;
+    let id = renderer.upload(&img.surface);
+    Ok(Some((img.width, img.height, id, img.additive)))
 }
 
 // `Click` 走 [`MenuScene::hit_test`] —— 必须真的命中某个按钮的目标矩形才动作，

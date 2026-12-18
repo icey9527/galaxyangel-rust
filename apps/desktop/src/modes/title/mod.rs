@@ -1287,6 +1287,10 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
         }));
 
     let result = app.run();
+    // docs/146：窗口关闭 = 进程级「已解码贴图」LRU 的终点，清掉 CPU 像素。
+    // （`SceneState::release_gpu` 不在这里清：`OverlayBackToAdv` 也会调它，
+    // 那时挂起的 ADV 会话还要接着用同一张缓存。）
+    crate::tex_cache::clear();
     match &mut *phase.borrow_mut() {
         GamePhase::Title { state, bgm } => {
             if let Some(b) = bgm.take() {
