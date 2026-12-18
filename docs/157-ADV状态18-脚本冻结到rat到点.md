@@ -377,3 +377,7 @@ if ( counter == 3 ) rat_id /* +0xF164 */ = 0; // 跳表只有 case 3 非空
 （以及临时目录 `_tmp/impl-adv-state18-rat-freeze/` 下的测试/变异日志，未纳入版本控制）。
 其它文件都是并行代理的（map BGM / 读档 payload / title / GPU 缓存等），**不是本任务改的、也没有回退它们任何一行**。
 5 个 `.rs` 文件均验证为纯 LF（CR 计数 0）。无新 `InputEvent::*`。没有启动任何游戏/desktop 窗口进程；没有 commit / push / checkout / stash / add。
+
+## 补充符号：`sub_429F4F`
+
+`rat_layer.rs` 注释所引 `sub_429F4F` 是 `\RatShow`（`sub_429F20` 起）内部一条指令地址：`push 0x12 / call 0x423FF0`（状态 18、关取指闸门），与本节 `sub_423FF0(this,18)` 的证据一致（见 docs/140、docs/125）。
