@@ -79,6 +79,7 @@
 //! **本文件的生产代码里没有 `.rat` / `.t32` 文件名字面量** —— 有测试钉着。
 
 use rt_gfx::{Renderer, SpriteDraw, TextureId};
+use rt_rat_scene::FocusChange;
 
 use super::rat_layer::{self, RatScene};
 use crate::assets_source::Assets;
@@ -536,7 +537,10 @@ impl BarTile {
 fn load_bar(assets: &Assets, renderer: &mut Renderer, plan: &BarPlan) -> Result<BarTile, String> {
     // docs/154：50 颗 pspmb 小图走进程级解码 LRU（重开参数窗不再重解）；错误文案不变。
     let image = crate::tex_cache::with_cache(|cache| decode_bar_in(cache, assets, plan))?;
-    let id = renderer.upload(&image.surface);
+    // docs/163：静态小贴图（默认解码选项）走常驻 GPU 缓存；每颗 BarTile 记自己这 1 份引用，
+    // 由 `ParamWindow::drain_textures` 的 `bar.texture.take()` 恰好释放一次。
+    let key = crate::tex_cache::gpu_cache_key(&plan.name, fmt_image::DecodeOptions::default());
+    let id = renderer.upload_cached(&key, &image.surface);
     Ok(BarTile::new(
         plan,
         image.origin,
@@ -785,10 +789,15 @@ impl ParamWindow {
 
     /// 左键点击（原版按钮管理器 → `0x48AB / wparam = 170` → `0x414170`）。
     ///
-    /// `OnMsg` 的 0x48AB 分支**没有** `flags & 1` 门槛，所以入场期间点中
-    /// 关闭按钮也会立刻淡出。返回是否点中并开始退场。
+    /// ★ docs/168 更正：**只在 `Armed` 后有效**（入场/淡出期点不到）。
+    /// `sub_414170` 的 `0x48AB/170` 分支自身确实没有 `flags & 1` 门槛，但
+    /// `.rat` 的按钮管理器在 `SetEffect(1)` 里被 `sub_62092F60(btnmgr, 0)` 停用
+    /// （`0x62094848`：KillFocus + 清激活位），要等 `Update` 把 tick 追平 `fade_in`
+    /// 才 `0x62094D16 push 1; call 0x62092F60(btnmgr, 1)` 解禁（docs/133 §2）。
+    /// 入场期按钮根本不产生焦点/提交 ⇒ 不会发 `0x48AB`；`SetEffect(2)` 又立刻停用。
+    /// 旧测试 `clicking_close_during_entry_still_leaves` 是按「无门槛」字面推的，已按此更正。
     pub(crate) fn click(&mut self, x: f32, y: f32) -> bool {
-        if matches!(self.phase, Phase::Leaving | Phase::Finished) {
+        if self.phase != Phase::Armed {
             return false;
         }
         let hit = self.scenes[0]
@@ -800,6 +809,49 @@ impl ParamWindow {
         } else {
             false
         }
+    }
+
+    /// 鼠标悬停（原版 `CGMan::OnMouseMove` → `CGRatBtnMgr::OnMouseMove 0x62093E10`）。
+    ///
+    /// 命中可聚焦按钮 → `SetFocus`：`bit1 (Focus)` 置位、切到变体贴图
+    /// `"%sf%s"`（`psscr00.rat` 的按钮 170 `psbtn00.t32` → 容器里真有
+    /// `psbtn00f.t32`，粉红高亮「关闭」），并在 `flags & 0x1000` 时发悬停音
+    /// （`0x484A(0,0)`，调用方按 [`Self::button_notify_flags`] 判）。
+    /// 移到空白/别的按钮 → `KillFocus` 回常态。
+    ///
+    /// 只在 `Armed` 生效：入场 `SetEffect(1)` / 退场 `SetEffect(2)` 都把管理器停用
+    /// （`sub_62092F60(btnmgr, 0)`；docs/133 §2），与原版「解禁时不重测静止指针」一致。
+    /// 命中几何与 [`Self::click`] / [`Self::sprites`] 是同一份 `RatScene` 帧计划。
+    pub(crate) fn pointer_move(&mut self, x: f32, y: f32) -> FocusChange {
+        if self.phase != Phase::Armed {
+            return FocusChange::None;
+        }
+        let Some(base) = self.scenes[0].as_mut() else {
+            return FocusChange::None;
+        };
+        base.hover_button_at(x, y)
+    }
+
+    /// `InputEvent::PointerLeave`：指针离开窗口 → `KillFocus`（清焦点、`%sf` 回常态）。
+    pub(crate) fn pointer_leave(&mut self) {
+        if let Some(base) = self.scenes[0].as_mut() {
+            base.clear_button_focus();
+        }
+    }
+
+    /// 当前持有焦点的按钮 id（诊断/测试）。
+    #[cfg(test)]
+    pub(crate) fn focused_button(&self) -> Option<i32> {
+        self.scenes[0].as_ref().and_then(RatScene::focused_button)
+    }
+
+    /// 按钮的 `notify_flags`（`obj.state & 0x7000`）：`0x1000` 悬停音、`0x2000` 点击音。
+    pub(crate) fn button_notify_flags(&self, button_id: i32) -> u32 {
+        self.scenes[0]
+            .as_ref()
+            .and_then(|s| s.button_manager().button(button_id))
+            .map(|e| e.notify_flags)
+            .unwrap_or(0)
     }
 
     /// 把两层 `.rat` 的贴图传上 GPU 并建出 [`RatScene`]，随后装 FACE / BAR（第一帧绘制时调一次）。
@@ -928,6 +980,39 @@ impl ParamWindow {
             ));
         }
         win
+    }
+
+    /// 测试用（docs/168）：给已经装好 `rats` 的参数窗挂上**真 BASE** 的无 GPU `RatScene`
+    /// —— 几何 / priority / 按钮变体全来自真容器，只是贴图句柄是假 `TextureId`（不上传）。
+    ///
+    /// 与生产 `ensure_loaded → scene_from_rat` 同一条数据链；供
+    /// `mod param_win_overlay_tests` 的 e2e 把窗推进到 Armed、悬停、点击。
+    #[cfg(test)]
+    pub(crate) fn attach_gpu_free_base_for_test(&mut self, assets: &Assets) {
+        let rat = self.rats[0].clone();
+        let names = rt_rat_scene::collect_textures(&rat);
+        let mut table = rt_rat_scene::TextureTable::with_capacity(names.len());
+        for name in &names {
+            let ext = name
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == "prm" || ext == "tan" {
+                table.insert(name, 0, 0);
+                continue;
+            }
+            let bytes = assets
+                .read_path(name)
+                .unwrap_or_else(|e| panic!("{name} 必须能从容器读出：{e}"));
+            let h = fmt_image::Header::parse(&bytes)
+                .unwrap_or_else(|e| panic!("{name} 的贴图头必须能解析：{e}"));
+            table.insert_with_priority(name, h.width, h.height, h.priority);
+        }
+        let (prm, _) = crate::modes::collect_prms(assets, &names);
+        let mut scene =
+            rat_layer::scene_like_gpu_without_upload(rat, table, prm, &self.entries[0]);
+        scene.attach_real_button_variants_for_test(assets);
+        self.scenes[0] = Some(scene);
     }
 
     /// 测试用：挂上 FACE / BAR 计划 + 无 GPU 的 FACE 场景 + BAR 块（不碰 GPU）。
@@ -1115,10 +1200,16 @@ mod tests {
         assert_eq!(win.phase(), Phase::Leaving);
     }
 
-    /// ⑦ 按钮 170 在**入场没完**时点中也会退场（`0x414170` 的 0x48AB 分支
-    /// 没有 `test al,1` 门槛 —— 与 Esc 的关键区别）。
+    /// ⑦ ★ docs/168 更正：**入场没完时点到按钮 170 不会退场**，入场完成（Armed）后才会。
+    ///
+    /// 旧测试只看了 `0x414170` 的 `0x48AB/170` 分支没有 `test al,1`，就断言入场期也能点；
+    /// 但 `0x48AB` 是 `CGRatBtnMgr` 提交的，而 `SetEffect(1)` 里 `sub_62092F60(btnmgr, 0)`
+    /// 把管理器停用了（KillFocus + 清激活位），等 `Update` 把 tick 追平 `fade_in` 才
+    /// `0x62094D16 push 1; call 0x62092F60(btnmgr,1)` 解禁（docs/133 §2、docs/117）。
+    /// 所以真实路径下入场期既不会 SetFocus（`%sf`）也不会发 0x48AB。
+    /// 变异点：去掉 `ParamWindow::click` 的 `phase != Armed` 闸门 ⇒ 本测试变红。
     #[test]
-    fn clicking_close_during_entry_still_leaves() {
+    fn clicking_close_during_entry_is_ignored_until_armed() {
         use rt_rat_scene::TextureTable;
         let bg = crate::modes::minimal::synthetic_rat_with_buttons(
             &["psbase.tbm", "psbtn00.t32"],
@@ -1152,8 +1243,208 @@ mod tests {
             }
         }
         let (hx, hy) = hit.expect("必须能命中按钮 170");
-        assert!(win.click(hx, hy), "入场期间点中按钮 170 也要退场");
-        assert_eq!(win.phase(), Phase::Leaving, "0x48AB 分支不看 flags & 1");
+        assert!(
+            !win.click(hx, hy),
+            "入场期按钮管理器被 SetEffect(1) 停用 ⇒ 不会提交 0x48AB/170"
+        );
+        assert_eq!(win.phase(), Phase::Entering, "入场期点关闭按钮无效");
+        assert!(!win.press_escape(), "入场期 Esc 同样无效（flags & 1 未置位）");
+        // 推进到 fade_in 静止（Armed，管理器解禁）；同一个点再点就能退场。
+        advance_until_armed(&mut win);
+        let committed = win.click(hx, hy);
+        assert!(committed, "Armed 之后点中按钮 170 → 0x48AB/170 → 0x414170 淡出");
+        assert_eq!(win.phase(), Phase::Leaving);
+    }
+
+    /// 真 `psscr00.rat` 的静帧 `ParamWindow`（无 GPU 句柄、但带真实按钮变体表）。
+    ///
+    /// `scene_like_gpu_without_upload` 给贴图槽假句柄；`attach_real_button_variants_for_test`
+    /// 按与 `scene_from_rat` 同一条「base 名派生 f/l/b → 查容器」规则把 `psbtn00f.t32`
+    /// 装进变体表。返回 `(window, psbtn00 常态贴图 id, psbtn00f 焦点变体 id)`。
+    fn real_rest_window_with_close_button(assets: &Assets) -> (ParamWindow, TextureId, TextureId) {
+        let (rat, mut scene, _names) = real_base_scene(assets);
+        scene.attach_real_button_variants_for_test(assets);
+        advance_base_to_rest(&mut scene);
+        let focus_id = scene
+            .variant_texture_for_test("psbtn00.t32", 'f')
+            .expect("容器里必须有 psbtn00f.t32（%sf 焦点高亮，docs/168）");
+        // 常态贴图 id 不靠排序位置猜（priority/稳定序都可能有并行改动）：直接在
+        // 同一个无 GPU `RatScene` 上悬停一次，看哪张旧贴图被 `%sf` 替换掉。
+        let before_ids: Vec<TextureId> = scene.sprites().iter().map(|s| s.texture).collect();
+        assert_eq!(
+            scene.hover_button_at(321.0, 436.0).entered(),
+            Some(BUTTON_CLOSE),
+            "Armed 静帧上悬停 (321,436) 必须命中按钮 170"
+        );
+        let hover_ids: Vec<TextureId> = scene.sprites().iter().map(|s| s.texture).collect();
+        assert!(hover_ids.contains(&focus_id), "悬停后必须画 %sf 变体");
+        let replaced: Vec<TextureId> = before_ids
+            .iter()
+            .copied()
+            .filter(|id| !hover_ids.contains(id))
+            .collect();
+        assert_eq!(
+            replaced.len(),
+            1,
+            "悬停只许替换按钮 170 的那一张 quad（其余 sprite 不变），实际被替换：{replaced:?}"
+        );
+        let normal_id = replaced[0];
+        assert_ne!(normal_id, focus_id);
+        scene.clear_button_focus();
+        assert_eq!(
+            scene.sprites().iter().filter(|s| s.texture == normal_id).count(),
+            1,
+            "KillFocus 后常态贴图回到原处"
+        );
+        let mut win = ParamWindow::for_test(
+            ["base.rat".to_owned(), "base2.rat".to_owned()],
+            [rat.clone(), rat],
+        );
+        win.scenes[0] = Some(scene);
+        advance_until_armed(&mut win);
+        (win, normal_id, focus_id)
+    }
+
+    /// ★ docs/168：返回按钮 170 的**选择态**——悬停命中 → `SetFocus` → `%sf`：`psbtn00f.t32`
+    /// （140×38，粉红高亮「关闭」）；移开 / 指针离开 / Esc / 点击退场都 KillFocus 回常态。
+    ///
+    /// 真 `psscr00.rat` + 真容器变体 + 无 GPU 句柄（`scene_like_gpu_without_upload`）。
+    /// 变异点：若 `pointer_move` 不调 `hover_button_at`（或 `sprites()` 不看
+    /// `buttons.visual_for`），焦点贴图不会出现在 sprite 列表里 ⇒ 红。
+    #[test]
+    fn real_close_button_hover_shows_psbtn00f_and_leave_restores_normal() {
+        let Ok(assets) = Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let (mut win, normal_id, focus_id) = real_rest_window_with_close_button(&assets);
+        // 静止帧：按钮四边形 = T32 头 pt=(251,417) + 140×38 → 中心 (321,436)。
+        // 先确认绘制里只有常态、没有焦点变体。
+        let before = win.sprites();
+        assert!(
+            before.iter().any(|s| s.texture == normal_id),
+            "Armed 静帧必须画 psbtn00.t32 常态（蓝色「关闭」）"
+        );
+        assert!(
+            !before.iter().any(|s| s.texture == focus_id),
+            "没有悬停时不许画 %sf 变体"
+        );
+        assert_eq!(win.focused_button(), None, "静帧没有焦点按钮");
+
+        // 真实按钮的 notify_flags：state=0x3002 & 0x7000 = 0x3000（悬停音 0x1000 + 点击音 0x2000）。
+        assert_eq!(win.button_notify_flags(BUTTON_CLOSE), 0x3000);
+
+        // ① 悬停到按钮中心 → SetFocus(170)
+        let change = win.pointer_move(321.0, 436.0);
+        assert_eq!(change.entered(), Some(BUTTON_CLOSE), "命中 170 必须报告新焦点");
+        assert_eq!(win.focused_button(), Some(BUTTON_CLOSE));
+        let hovered = win.sprites();
+        let focus = hovered
+            .iter()
+            .find(|s| s.texture == focus_id)
+            .expect("悬停必须切换到 psbtn00f.t32（%sf）");
+        assert_eq!(
+            focus.size,
+            Some((140.0, 38.0)),
+            "变体与常态同尺寸：140×38（T32 头 w/h）"
+        );
+        assert!(
+            !hovered.iter().any(|s| s.texture == normal_id),
+            "焦点态不许同时画常态（SetFocus 的 switch 是替换，不是叠加）"
+        );
+        // 悬停同一按钮不重复报告（避免悬停音连发，原版 OnMouseMove 命中已聚焦即返回）。
+        assert_eq!(win.pointer_move(321.0, 436.0), FocusChange::None);
+
+        // ② 移到空白 → KillFocus → 回常态
+        win.pointer_move(10.0, 10.0);
+        assert_eq!(win.focused_button(), None, "移到空白必须清焦点");
+        let left = win.sprites();
+        assert!(left.iter().any(|s| s.texture == normal_id), "离开后恢复常态贴图");
+        assert!(!left.iter().any(|s| s.texture == focus_id), "离开后不再画 %sf");
+
+        // ③ 再次悬停 → 焦点；PointerLeave → 回常态
+        assert_eq!(win.pointer_move(321.0, 436.0).entered(), Some(BUTTON_CLOSE));
+        assert!(win.sprites().iter().any(|s| s.texture == focus_id));
+        win.pointer_leave();
+        assert_eq!(win.focused_button(), None, "PointerLeave 必须 KillFocus");
+        let after_leave = win.sprites();
+        assert!(after_leave.iter().any(|s| s.texture == normal_id));
+        assert!(!after_leave.iter().any(|s| s.texture == focus_id));
+    }
+
+    /// ★ docs/168：入场 / 淡出期悬停无效；点击后退场（`SetEffect(2)` → KillFocus）立即回常态；
+    /// `Leaving`/`Finished` 期间悬停/点击都不再产生焦点或二次退场。
+    #[test]
+    fn close_button_hover_is_ignored_entering_and_cleared_while_leaving() {
+        let Ok(assets) = Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        // 先装到 Entering（不推进到 Armed）：手工构造与 `real_rest_window_with_close_button`
+        // 相同素材，但还没 tick 过。
+        let (rat, mut scene, _names) = real_base_scene(&assets);
+        scene.attach_real_button_variants_for_test(&assets);
+        let focus_id = scene
+            .variant_texture_for_test("psbtn00.t32", 'f')
+            .expect("psbtn00f.t32 必须可装");
+        let mut win = ParamWindow::for_test(
+            ["base.rat".to_owned(), "base2.rat".to_owned()],
+            [rat.clone(), rat],
+        );
+        win.scenes[0] = Some(scene);
+        assert_eq!(win.phase(), Phase::Entering);
+        // ① Entering：按钮管理器停用（SetEffect(1) 的 sub_62092F60(btnmgr,0)）
+        assert_eq!(win.pointer_move(321.0, 436.0), FocusChange::None);
+        assert_eq!(win.focused_button(), None);
+        assert!(!win.sprites().iter().any(|s| s.texture == focus_id));
+        assert!(!win.click(321.0, 436.0), "入场期点击不提交（管理器未解禁）");
+        assert_eq!(win.phase(), Phase::Entering);
+
+        // ② fade_in 到点（Armed）：manager 解禁；静止指针不会自动高亮（需再移动）
+        advance_until_armed(&mut win);
+        assert_eq!(win.focused_button(), None, "解禁不重测静止指针（原版 sub_620932A0 不做命中）");
+        let before: Vec<TextureId> = win.sprites().iter().map(|s| s.texture).collect();
+        assert_eq!(win.pointer_move(321.0, 436.0).entered(), Some(BUTTON_CLOSE));
+        let hovered = win.sprites();
+        assert!(hovered.iter().any(|s| s.texture == focus_id));
+        // 常态贴图 = 被 `%sf` 替换掉的那一张（不按排序位置猜）
+        let hover_ids: Vec<TextureId> = hovered.iter().map(|s| s.texture).collect();
+        let replaced: Vec<TextureId> = before
+            .iter()
+            .copied()
+            .filter(|id| !hover_ids.contains(id))
+            .collect();
+        assert_eq!(replaced.len(), 1, "悬停只替换按钮 170 的那张 quad");
+        let normal_id = replaced[0];
+        assert_ne!(normal_id, focus_id);
+
+        // ③ 点击（命中）→ Leaving：SetEffect(2) → KillFocus，立即回常态；淡出期间悬停/再点无效
+        assert!(win.click(321.0, 436.0), "Armed 后点中 170 → 0x414170 退场");
+        assert_eq!(win.phase(), Phase::Leaving);
+        assert_eq!(win.focused_button(), None, "SetEffect(2) 的 KillFocus 必须清焦点");
+        let fading = win.sprites();
+        assert!(
+            fading.iter().any(|s| s.texture == normal_id),
+            "淡出期间按钮回到常态贴图（与其余层一起淡出）"
+        );
+        assert!(!fading.iter().any(|s| s.texture == focus_id));
+        assert_eq!(win.pointer_move(321.0, 436.0), FocusChange::None, "淡出期不再悬停");
+        assert!(!win.click(321.0, 436.0), "淡出期不能二次触发退场");
+        win.pointer_leave();
+        assert_eq!(win.focused_button(), None);
+
+        // ④ 淡出到 Show(0) → Finished
+        for _ in 0..10_000 {
+            if win.phase() == Phase::Finished {
+                break;
+            }
+            win.tick(16, false);
+        }
+        assert_eq!(win.phase(), Phase::Finished, "淡出必须能走到 Finished（出栈）");
+        assert_eq!(win.pointer_move(321.0, 436.0), FocusChange::None);
+        assert!(!win.click(321.0, 436.0));
+        assert_eq!(win.focused_button(), None);
+        assert!(win.sprites().is_empty(), "Finished 后不再产出 sprite");
     }
 
     /// ⑧ `bar_count` 的公式（`0x413Fxx`）：`(11*record16 - 1)/max(1,record20)`，

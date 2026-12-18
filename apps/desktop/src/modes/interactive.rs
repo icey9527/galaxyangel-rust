@@ -267,6 +267,9 @@ impl DemoState {
             }
             // docs/147：Tab/BackTab 只给舰内游走 map 用；交互演示没有 Tab 语义 → 忽略。
             InputEvent::Tab | InputEvent::BackTab => {}
+            // docs/164：PointerDown/PointerUp 只给舰内游走 map 的按住/松开状态机；交互演示无此语义 → 忽略
+            // （它仍消费松开时合成的 `Click`）。
+            InputEvent::PointerDown { .. } | InputEvent::PointerUp { .. } => {}
         }
         self.layout.sprites()
     }

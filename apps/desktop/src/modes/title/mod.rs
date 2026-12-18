@@ -731,6 +731,11 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     }
                     let sfx = state.take_sfx();
                     state.release_gpu(renderer);
+                    // docs/163：title 阶段退出（→ ADV）且旧场景已全部 drain → 清掉常驻 GPU
+                    // 上传缓存（此刻所有 title 条目只剩缓存自持 1 份，真删；窗口级光标等仍
+                    // 被持有的条目只 retired，不删仍可画）。不在这里清 CPU `tex_cache`：
+                    // 同一窗口的 ADV 阶段还要接着用（与 `OverlayBackToAdv` 同一个理由）。
+                    renderer.clear_cached_textures();
                     PhaseTransition::StartAdv {
                         loaded_save: Some(loaded),
                         sfx,
@@ -742,6 +747,8 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     }
                     let sfx = state.take_sfx();
                     state.release_gpu(renderer);
+                    // docs/163：同上（新游戏 → ADV 的 title 退出时机）。
+                    renderer.clear_cached_textures();
                     PhaseTransition::StartAdv {
                         loaded_save: None,
                         sfx,
@@ -875,6 +882,9 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                 let load_map_block = loaded_save
                     .as_ref()
                     .and_then(|s| loaded_save_returns_to_map(&s.progress));
+                // ★ docs/162：`[452]==5` → `restore_only_for_map = true`：原版 `sub_416030`
+                //   发 `{5,1,1,1}` → `sub_40EB70` map Init，**不建 ADV 节点**（不取指 / 不 advance /
+                //   不写 tail[452]）；`[452]!=5` 的 ADV 读档路径原样不动。
                 match crate::modes::adv::AdvSession::start(
                     None,
                     adv_mode,
@@ -883,16 +893,15 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     sfx,
                     loaded_save,
                     true,
+                    load_map_block.is_some(),
                 ) {
                     Ok(mut session) => {
                         if let Some(block) = load_map_block {
-                            // payload!=0 路径：在 `restore_save_mirror` 种下 `[5,block]` 之后，
-                            // 由驱动镜像的 `[456]` 强制块号进地图（不看 state[3]）。
-                            if session.enter_loaded_map_block() {
-                                println!(
-                                    "  [读档] 快照尾部 [452]=5 → 按 [456]={block} 回地图（原版请求 {{5,1,1,1}}）"
-                                );
-                            }
+                            // 地图已在 restore-only `start` 里按 `[456]` 打开（不看 state[3]）；
+                            // 这里只打一行日志。
+                            println!(
+                                "  [读档] 快照尾部 [452]=5 → 按 [456]={block} 回地图（原版请求 {{5,1,1,1}}；type=5 不建 ADV 节点）"
+                            );
                         }
                         let sprites = session.sprites(renderer);
                         anim.set(session.busy());
@@ -1072,7 +1081,10 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     adv.release_gpu(renderer);
                 }
                 state.release_gpu(renderer);
+                // docs/163：挂起的 ADV 与叠层都已 release → 清常驻 GPU 上传缓存（真删）。
+                renderer.clear_cached_textures();
                 // ★ docs/158：同 `StartAdv` 的 `[452]==5 → 回地图 [456] 块`（payload!=0）。
+                // ★ docs/162：`[452]==5` 走 restore-only（不建 ADV 节点 / 不 advance / tail 不变）。
                 let load_map_block = loaded_save_returns_to_map(&loaded_save.progress);
                 match crate::modes::adv::AdvSession::start(
                     None,
@@ -1082,14 +1094,13 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     sfx,
                     Some(loaded_save),
                     true,
+                    load_map_block.is_some(),
                 ) {
                     Ok(mut session) => {
                         if let Some(block) = load_map_block {
-                            if session.enter_loaded_map_block() {
-                                println!(
-                                    "  [读档] 快照尾部 [452]=5 → 按 [456]={block} 回地图（原版请求 {{5,1,1,1}}）"
-                                );
-                            }
+                            println!(
+                                "  [读档] 快照尾部 [452]=5 → 按 [456]={block} 回地图（原版请求 {{5,1,1,1}}；type=5 不建 ADV 节点）"
+                            );
                         }
                         let sprites = session.sprites(renderer);
                         anim.set(session.busy());
@@ -1122,6 +1133,8 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     adv.release_gpu(renderer);
                 }
                 state.release_gpu(renderer);
+                // docs/163：叠层与挂起的 ADV 都已 release → 清常驻 GPU 上传缓存（真删）。
+                renderer.clear_cached_textures();
                 // 旧阶段已清理完：走标题已有的初始化路径（两处回标题共用
                 // `enter_title`，不复制第二份）。
                 // GoTitle 对话框：原版 `0x40B3C0 RequestScene(8, 1, 1)` ⇒ req[3]=1
@@ -1708,8 +1721,15 @@ impl TitleShot {
 /// `5` = map（请求 `{5,1,1,1}` → `sub_40EB70` Init `payload!=0` → `node+4964 ← snapshot[456]`）；
 /// `1` = ADV。真实 ga01..ga11 全是 `1`，只有「map Esc → 暂停菜单 → Save」产生的档才是 `[5,block]`。
 ///
-/// 返回 `Some(块号 = [456])` 时，调用方在 `AdvSession::start` 成功后调
-/// `AdvSession::enter_loaded_map_block()`（把当前块强制成这个块号）。
+/// 返回 `Some(块号 = [456])` 时，`StartAdv` / `OverlayLoadSave` 两条读档路都把
+/// `restore_only_for_map = true` 传给 `AdvSession::start`（docs/162）：type=5 不建 ADV 节点，
+/// 只恢复存档状态（不取指 / 不 advance / `sub_422700` 不跑 ⇒ tail 保持 `[5,block]`），
+/// 然后按 `[456]` 直接进 map Init（`node+4964 ← [456]`）。
+///
+/// 时序：原版要等 SAVELOAD 主 `.rat` `SetEffect(2)` 播完（`18501` + `IsShow==false` + `flag&4`）
+/// 才发请求；我方的等价物是 `title/state.rs` 的 `finish_exit_fade`（docs/139）：
+/// tick 到 `exit_fade_tick == fade_out == 50` 的那一帧之后、下一帧 `apply_pending` 才交出
+/// `loaded_save` → 本函数才被调用（与原版「本帧写请求、下一帧 `sub_404B20` 消费」同拍）。
 pub(crate) fn loaded_save_returns_to_map(progress: &fmt_save::ProgressSave) -> Option<u32> {
     let tail = progress.record.unknown_tail_u32;
     (tail[0] == 5).then_some(tail[1])

@@ -200,14 +200,20 @@ impl RatStage {
             for name in &names {
                 match decode_texture(assets, name) {
                     // 尺寸以**贴图自己的头**为准：`plan_frame` 的 dest.w/h 是
-                    // 「贴图宽高 × stretch%」，填错了位置就全错
-                    Ok(Some((w, h, add, surface))) => {
-                        table.insert(name, w, h);
+                    // 「贴图宽高 × stretch%」，填错了位置就全错。
+                    // docs/152 / docs/165：priority 同样来自贴图头 `+0x08`
+                    // （原版 `CGTexObj::Load` 把它写进 `CGObj+0x0C`），必须用
+                    // `insert_with_priority` 登记，`plan_frame_with_prm` 才会按
+                    // 头 priority 稳定升序输出（与原版子 CGMan 树序一致）。
+                    Ok(Some((w, h, add, prio, surface))) => {
+                        table.insert_with_priority(name, w, h, prio);
                         ids.push(Some(renderer.upload(&surface)));
                         additive.push(add);
                     }
                     // 本来就不是贴图（`.tan` / 未知扩展名）：占位成 0 面积，
                     // `plan_frame` 会把它标成不可见。**不往 ids 里塞假句柄。**
+                    // `.prm` 的 priority 由 `PrmTable::insert` 自动登记（文件头 aux），
+                    // 与这里的贴图主键走同一个共享排序（docs/152 §3.2）。
                     Ok(None) => {
                         table.insert(name, 0, 0);
                         ids.push(None);
@@ -457,17 +463,21 @@ impl RatStage {
 
 /// 解一张贴图。`Ok(None)` = 本来就不是贴图（`.prm` / `.tan`），`Err` = 真错误。
 ///
+/// 成功时返回 `(宽, 高, 加法混合位, 资源头 priority, 像素)`：priority 是贴图头
+/// `+0x08`（`fmt_image::Header::priority`），调用方用 `TextureTable::insert_with_priority`
+/// 登记它（docs/152；原版 `CGTexObj::Load` 写 `CGObj+0x0C`，子 `CGMan` 按它树序绘制）。
+///
 /// `.prm` **不是贴图**：它是 `CPRMObj`（72 字节，`Iks2DGrp.dll` `0x62091970`），
 /// 只有顶点 + 混合位，颜色每个 tick 由 `.rat` 关键帧灌进来。所以这里返回 `None`，
-/// 几何/混合位在 [`RatStage::load_with_assets`] 里进 [`PrmTable`]，
-/// 颜色每帧由 [`plan_frame_with_prm`] 取（`docs/98` §3）。
+/// 几何/混合位在 [`RatStage::load_with_assets`] 里进 [`PrmTable`]（其 `insert` 自动
+/// 登记文件头 `aux` 作 priority），颜色每帧由 [`plan_frame_with_prm`] 取（`docs/98` §3）。
 ///
 /// 以前这里解成「1×1 纯色 Surface + 文件里的 640×480」—— 那张图的颜色取自
 /// `.rat` **首帧**，一旦上传就固定了，全屏淡入淡出永远不变色（实际症状）。
 fn decode_texture(
     assets: &Assets,
     name: &str,
-) -> Result<Option<(u32, u32, bool, fmt_image::Surface)>, String> {
+) -> Result<Option<(u32, u32, bool, u32, fmt_image::Surface)>, String> {
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
@@ -488,6 +498,7 @@ fn decode_texture(
         header.width,
         header.height,
         header.is_additive(),
+        header.priority,
         surface,
     )))
 }
@@ -762,4 +773,151 @@ fn synthetic_rat_impl(
         }
     }
     fmt_rat::Rat::parse(&b).expect("合成 RAT 必须合法")
+}
+
+/// docs/165：`--minimal` 公共舞台（`RatStage`）按贴图头 priority 排序的真数据测试。
+///
+/// `RatStage::load_with_assets` 需要真 `Renderer`（无窗口测试拿不到），所以这里
+/// 按生产同形拼表：对真 `.rat` 的每个名字调 `decode_texture`（生产同一个函数）
+/// 取 `(w,h,add,priority,surface)` → `TextureTable::insert_with_priority` →
+/// `RatStage::for_test`（假句柄 = collect_textures 下标 + 1）。排序发生在共享层
+/// `plan_frame_with_prm`，与生产完全同一条路径；「生产确实用了
+/// insert_with_priority」由下面的源码护栏钉住。
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 真贴图头 `+0x08` 的 priority 必须由 `decode_texture` 原样透出，
+    /// 尺寸与像素仍来自同一张图。
+    #[test]
+    fn decode_texture_reports_real_header_priority() {
+        let Ok(assets) = Assets::open_default() else {
+            return;
+        };
+        for (name, want) in [
+            ("psbase.tbm", 0xC000u32),
+            ("pseff04.tbm", 0xC001),
+            ("psbtn00.t32", 0xC111),
+        ] {
+            let raw = assets
+                .read_path(name)
+                .unwrap_or_else(|e| panic!("{name} 应可读：{e}"));
+            let header = fmt_image::Header::parse(&raw).expect("贴图头可解析");
+            let (w, h, _add, prio, surface) = decode_texture(&assets, name)
+                .unwrap_or_else(|e| panic!("{name} 应能解码：{e}"))
+                .unwrap_or_else(|| panic!("{name} 必须是贴图"));
+            assert_eq!(
+                prio, header.priority,
+                "{name}: decode_texture 必须原样返回 Header::priority"
+            );
+            assert_eq!(prio, want, "{name}: 真数据头 priority");
+            assert_eq!((w, h), (header.width, header.height));
+            assert_eq!((surface.width, surface.height), (w, h));
+        }
+    }
+
+    /// 真 `psscr00.rat`（param 的 BASE，32 个对象全是 T32/TBM）：`RatStage::sprites()`
+    /// 的可见次序必须 = 按每个贴图的**资源头 priority** 稳定升序（同值保持数组序），
+    /// 而不是旧实现的数组序 / 全 0。
+    #[test]
+    fn real_psscr00_stage_sprites_follow_texture_header_priority() {
+        let Ok(assets) = Assets::open_default() else {
+            return;
+        };
+        let raw = assets
+            .read_path("psscr00.rat")
+            .expect("真容器里应有 psscr00.rat");
+        let rat = fmt_rat::Rat::parse(&raw).expect("psscr00.rat 可解析");
+        let names = collect_textures(&rat);
+        assert_eq!(rat.num_objects(), 32, "psscr00 的 32 个对象全部是贴图");
+        // `collect_textures` 按名字去重：32 个对象共享 13 个名字（pseff06×8 等）。
+        assert_eq!(names.len(), 13, "32 个对象 → 13 个不同贴图名");
+
+        let mut table = TextureTable::with_capacity(names.len());
+        let mut header_priorities: Vec<u32> = Vec::with_capacity(names.len());
+        for name in &names {
+            let raw = assets
+                .read_path(name)
+                .unwrap_or_else(|e| panic!("{name} 应可读：{e}"));
+            let header = fmt_image::Header::parse(&raw).expect("贴图头可解析");
+            let (w, h, _add, prio, surface) = decode_texture(&assets, name)
+                .unwrap_or_else(|e| panic!("{name} 应能解码：{e}"))
+                .unwrap_or_else(|| panic!("{name} 必须是贴图"));
+            assert_eq!((w, h), (header.width, header.height));
+            assert_eq!((surface.width, surface.height), (w, h));
+            assert_eq!(prio, header.priority, "{name}: 头 priority");
+            header_priorities.push(prio);
+            // 与生产 `load_with_assets` 同一行：登记贴图头 priority。
+            table.insert_with_priority(name, w, h, prio);
+        }
+        assert_eq!(header_priorities[names.iter().position(|n| n == "psbase.tbm").unwrap()], 0xC000);
+        assert_eq!(header_priorities[names.iter().position(|n| n == "psbtn00.t32").unwrap()], 0xC111);
+
+        let mut stage = RatStage::for_test("psscr00.rat", rat.clone(), table.clone());
+        // 推进到静止帧（fade_in = 23；per-frame = 1000/60 = 16ms）。
+        for _ in 0..500 {
+            if stage.tick() >= stage.fade_in() {
+                break;
+            }
+            stage.advance(16, false);
+        }
+        assert_eq!(stage.tick(), 23, "psscr00 的 fade_in = 23");
+        assert_eq!(stage.fade_in(), 23);
+
+        // 独立期望：直接拿原始字节解析出的 header.priority + 闭包形态（数组序）的
+        // 可见集合，按 (priority, source_object) 稳定升序；不经过 TextureTable::priority_of。
+        let quads = rt_rat_scene::plan_quads_dual_with_prm(
+            &rat,
+            stage.tick(),
+            stage.tick(),
+            |n| table.size_of(n),
+            |_| None,
+        );
+        let mut keyed: Vec<(u32, usize, u32)> = quads
+            .iter()
+            .filter(|q| q.visible)
+            .map(|q| {
+                (
+                    header_priorities[q.texture],
+                    q.source_object,
+                    q.texture as u32 + 1, // for_test 的假句柄 = 下标 + 1
+                )
+            })
+            .collect();
+        let array_order: Vec<u32> = keyed.iter().map(|(_, _, id)| *id).collect();
+        keyed.sort_by_key(|(p, i, _)| (*p, *i));
+        let want: Vec<u32> = keyed.iter().map(|(_, _, id)| *id).collect();
+
+        let got: Vec<u32> = stage.sprites().iter().map(|s| s.texture.0).collect();
+        assert_eq!(got, want, "RatStage::sprites() 必须按贴图头 priority 稳定升序");
+        assert_eq!(got.len(), array_order.len(), "重排不增不减");
+        assert_eq!(got.len(), 20, "psscr00 静止帧可见 20 个");
+        assert_ne!(
+            got, array_order,
+            "真 psscr00 上 priority 序必须不同于数组序（否则测不出修复）"
+        );
+    }
+
+    /// 源码护栏：生产段（`mod tests` 之前）的贴图分支必须用 `insert_with_priority`，
+    /// 不得退回 plain `insert(name, w, h)`（后者不登记 priority → 共享层按 0 → 数组序）。
+    #[test]
+    fn production_stage_registers_texture_header_priority() {
+        let src = include_str!("minimal.rs");
+        let cut = src
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("minimal.rs 里应有 tests 模块");
+        let prod = &src[..cut];
+        assert!(
+            prod.contains("table.insert_with_priority(name, w, h, prio);"),
+            "生产贴图分支必须用 insert_with_priority 登记贴图头 priority"
+        );
+        assert!(
+            !prod.contains("table.insert(name, w, h);"),
+            "生产贴图分支不得退回 plain insert(name, w, h)（docs/152 的旧缺口）"
+        );
+        assert!(
+            prod.contains("header.priority,"),
+            "decode_texture 必须把 Header::priority 透出"
+        );
+    }
 }

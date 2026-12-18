@@ -1546,9 +1546,14 @@ struct AdvScene {
     /// push 在 `build_sprites` + 章节卡之后、指针之前；`handle` 把全部输入
     /// 交给它。出栈后回 `None`。
     param_win: Option<param_win::ParamWindow>,
-    /// `\ParamWin` 的请求是否已经处理过（同 `chapter_card_started`：
-    /// `state.param_win` 只写一次，靠这个位防止同一条请求再起一个窗）。
-    param_win_started: bool,
+    /// 已经起过窗的 `AdvState::param_win_seq`（docs/168）。
+    ///
+    /// `state.param_win` 是粘性的「这个节点发过请求」；**每次**取指到 `\ParamWin`
+    /// 都会把 `param_win_seq` 加一（原版 `sub_427660` 的 `0x427694` 每次取指先清
+    /// `adv+0x134=0`）。所以判据是「序号不等」而不是「bool 没起过」：
+    /// `param_win_seq == param_win_started_seq && param_win` = 已处理。
+    /// 回跳时随快照恢复（[`Self::apply_rewind`]）。
+    param_win_started_seq: u64,
     /// 已出栈、等待下一次 `sprites()` / `release_gpu()` 释放 GPU 贴图的参数窗。
     param_win_gc: Vec<param_win::ParamWindow>,
     /// ★ 舰内游走（`map`，director type 5）：`\Exit(1)` 起的子场景（docs/136 §B / docs/137）。
@@ -1593,10 +1598,12 @@ struct AdvScene {
     movie_gc: Vec<movie_scene::MovieScene>,
     /// `\Chapter` 的请求是否已经处理过。
     ///
-    /// `AdvState::chapter_title` 是 `Option<u32>` 且**只写一次**（引擎侧
-    /// `adv+0x134` 走到 2 就永不回 0，见 `adv_driver` 的 `second_chapter_*` 测试），
-    /// 所以「有没有见过」必须单独记一个位，否则卡片结束后同一帧会再起一张。
-    chapter_card_started: bool,
+    /// 已经起过卡的 `AdvState::chapter_title_seq`（docs/168）。
+    ///
+    /// 与 [`Self::param_win_started_seq`] 同形：`chapter_title` 是粘性的，
+    /// 每次取到 `\Chapter` 都会加 `chapter_title_seq`，表现层只在序号前进时起卡。
+    /// 回跳时随快照恢复（[`Self::apply_rewind`]）。
+    chapter_card_started_seq: u64,
     /// ★ 切场「换图」的独立状态机（`Some` = 淡出还没走完，画面仍是旧背景）。
     ///
     /// 依据与「为什么不能挂在 `transition_pending` 上」见 [`SceneSwap`] 的文档。
@@ -2525,7 +2532,7 @@ impl AdvScene {
         layout: ui_layout::UiLayout,
         game_mode: GameMode,
         font: Option<fmt_font::SystemFont>,
-        mut driver: adv_driver::AdvDriver,
+        driver: adv_driver::AdvDriver,
         speakers: Option<SpeakerNames>,
         assets: Option<assets_source::Assets>,
         bg_table: Option<bg::BgTable>,
@@ -2536,6 +2543,49 @@ impl AdvScene {
         cursor_table: Option<cursor::CursorTable>,
         exit_handle: rt_gfx::window::ExitHandle,
         initial_adv: adv_driver::Advance,
+        exit4_policy: Exit4Policy,
+    ) -> Self {
+        Self::new_with_exit4_policy_opt(
+            layout,
+            game_mode,
+            font,
+            driver,
+            speakers,
+            assets,
+            bg_table,
+            face_table,
+            place_table,
+            rat_layer,
+            buttons,
+            cursor_table,
+            exit_handle,
+            Some(initial_adv),
+            exit4_policy,
+        )
+    }
+
+    /// docs/162：同 [`Self::new_with_exit4_policy`]，但首屏 `initial_adv` 可为 `None`
+    /// —— type=5 读档（restore-only）**不建 ADV 节点、不取指**：一次 `apply_advance`
+    /// 都不跑（连 `sync_scene_chg_latch`/`sync_text_clear_latch` 也不跑）。
+    ///
+    /// 其它调用方（新游戏 / ADV 读档 / 测试）仍走 [`Self::new_with_exit4_policy`]，
+    /// 传 `Some(initial_adv)`，行为与改前完全一致。
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_exit4_policy_opt(
+        layout: ui_layout::UiLayout,
+        game_mode: GameMode,
+        font: Option<fmt_font::SystemFont>,
+        mut driver: adv_driver::AdvDriver,
+        speakers: Option<SpeakerNames>,
+        assets: Option<assets_source::Assets>,
+        bg_table: Option<bg::BgTable>,
+        face_table: Option<face::FaceTable>,
+        place_table: Option<place::PlaceTable>,
+        rat_layer: rat_layer::RatLayer,
+        buttons: Option<ui_buttons::ButtonSet>,
+        cursor_table: Option<cursor::CursorTable>,
+        exit_handle: rt_gfx::window::ExitHandle,
+        initial_adv: Option<adv_driver::Advance>,
         exit4_policy: Exit4Policy,
     ) -> Self {
         let runtime_config = RuntimeConfig::default();
@@ -2564,9 +2614,9 @@ impl AdvScene {
             seen_text_clear_seq: 0,
             chapter_card: None,
             chapter_card_gc: Vec::new(),
-            chapter_card_started: false,
+            chapter_card_started_seq: 0,
             param_win: None,
-            param_win_started: false,
+            param_win_started_seq: 0,
             param_win_gc: Vec::new(),
             map: None,
             map_gc: Vec::new(),
@@ -2706,7 +2756,9 @@ impl AdvScene {
                 snap.text_large,
             );
         }
-        scene.apply_advance(initial_adv);
+        if let Some(adv) = initial_adv {
+            scene.apply_advance(adv);
+        }
         scene
     }
 
@@ -3524,9 +3576,10 @@ impl AdvScene {
     /// 解析一遍，在没有 `Assets` 的环境（`cargo test`）里它什么都不做 ——
     /// 于是「会不会重复起卡」这件事在测试里只能靠这条**纯判据**钉住。
     fn chapter_card_should_start(&self) -> bool {
-        // `chapter_title` 只写一次（`adv+0x134` 到 2 之后永不回 0），
-        // 所以「已经起过」必须由 `chapter_card_started` 记，不能靠它自己。
-        self.driver.state().chapter_title.is_some() && !self.chapter_card_started
+        // docs/168：`chapter_title` 是粘性的，每次取到 `\Chapter` 都会让
+        // `chapter_title_seq` 前进 ⇒ 只有「序号 != 已起卡的序号」才是一条新请求。
+        let st = self.driver.state();
+        st.chapter_title.is_some() && st.chapter_title_seq != self.chapter_card_started_seq
     }
 
     /// 把 `\Chapter(n)` 的请求变成一张真的章节卡。
@@ -3601,11 +3654,15 @@ impl AdvScene {
 
     /// 这一帧该不该起一个参数窗。
     ///
-    /// 与 [`Self::chapter_card_should_start`] 同一个闸门形状：
-    /// `state.param_win` 只写一次（原版 `adv+0x134` 到 2 后永不回 0），
-    /// 「已经起过」必须由 `param_win_started` 记，不能靠状态自己。
+    /// 与 [`Self::chapter_card_should_start`] 同一个闸门形状：看 `state.param_win_seq`
+    /// 有没有前进到 `param_win_started_seq` 之外（docs/168：每次取指到 `\ParamWin`
+    /// 都是新请求；`state.param_win` 只是粘性的「发过请求」标志）。
+    ///
+    /// 回跳后 `param_win_started_seq` 被设成快照的 `param_win_seq`：回到 `\ParamWin`
+    /// 之前再次取到它会前进 ⇒ 起窗；回到它之后的页序号没变 ⇒ 不凭空弹窗。
     fn param_win_should_start(&self) -> bool {
-        self.driver.state().param_win && !self.param_win_started
+        let st = self.driver.state();
+        st.param_win && st.param_win_seq != self.param_win_started_seq
     }
 
     /// 把 `\ParamWin` 的一次性请求变成在屏的参数窗覆盖层。
@@ -3697,8 +3754,8 @@ impl AdvScene {
     /// `0x3264` 字节状态）。本移植同一个 `AdvScene` 跨章复用，所以要在
     /// 「旧节点被销毁」这一刻把属于旧节点的画面状态全部清掉：
     /// 旧一屏的对白/背景/立绘/小头像/名条/`.rat` 叠加层/淡变计时，以及只在
-    /// 单个节点生命周期内有效的一次性请求闸门（`chapter_card_started` /
-    /// `param_win_started`；原版 `adv+0x134` 在新节点里是 0）。
+    /// 请求消费游标（`chapter_card_started_seq` / `param_win_started_seq`；新节点
+    /// 的 `AdvState` 整体清零 ⇒ 两个序号都回到 0、游标也归 0；docs/168）。
     ///
     /// 不清的：资源表、字体、贴图缓存句柄（新节点重传前先复用）、音频、
     /// 全局设置、Backlog 历史（`GameData+0x748`，全局）、指针位置。
@@ -3717,8 +3774,8 @@ impl AdvScene {
         // 的 `sync_*_seq` 正常消费。
         self.seen_scene_chg_seq = 0;
         self.seen_text_clear_seq = 0;
-        self.chapter_card_started = false;
-        self.param_win_started = false;
+        self.chapter_card_started_seq = 0;
+        self.param_win_started_seq = 0;
         self.scene_swap = None;
         self.auto_left_ms = None;
         self.in_backlog = false;
@@ -3756,6 +3813,13 @@ impl AdvScene {
         self.choice = None;
         self.choice_dirty = false;
         self.rat_layer.retire_all_for_new_adv_node();
+        // docs/163：`.tan` 帧改为常驻缓存后，旧节点的 PageCursor / AutoLayer 帧句柄必须
+        // 逐帧归还（`TanAnim` 只存 id 不懂回收）。这里没有 `Renderer`，所以把 id 放进
+        // `retired_textures`，下一次 `sprites()` / `release_gpu` 统一 `free_texture`。
+        self.retired_textures
+            .extend(self.page_cursor.drain_textures());
+        self.retired_textures
+            .extend(self.auto_layer.drain_textures());
         self.page_cursor = page_cursor::PageCursor::new();
         self.auto_layer = auto_layer::AutoLayer::new();
         self.button_states = ui_buttons::ButtonStates::all_normal();
@@ -4223,7 +4287,7 @@ impl AdvScene {
         // 于是卡片一出栈就接着取指 —— 与原版「卡片出栈 ⇒
         // `sub_423FD0` 恢复取指 ⇒ 才抓到下一条 `@` 块」的顺序一致。
         if self.chapter_card_should_start() {
-            self.chapter_card_started = true;
+            self.chapter_card_started_seq = self.driver.state().chapter_title_seq;
             self.start_chapter_card();
         }
         if let Some(card) = self.chapter_card.as_mut() {
@@ -4247,7 +4311,7 @@ impl AdvScene {
         // 它**没有**章节卡那样的我方静止上界：原版就是无限等输入
         // （关闭按钮 170 / 入场完成后的 Esc），Esc 随时可退所以不会死锁。
         if self.param_win_should_start() {
-            self.param_win_started = true;
+            self.param_win_started_seq = self.driver.state().param_win_seq;
             self.start_param_win();
         }
         if let Some(win) = self.param_win.as_mut() {
@@ -4372,6 +4436,12 @@ impl AdvScene {
         // 只在 `skip_held` 时启用；不按 Ctrl 的字节流与之前完全一致。
         // 口径见 [`crate::modes::adv::rat_layer::RatLayer::frame_ms`]。
         // ★ 冻结期间这段 ×10 时间轴照常推进 ⇒ 到点更快、冻结更短（docs/157 保留 docs/140）。
+        // docs/161：本 tick 的「release 后取指预算」是否已经被用掉。
+        // 原版 `sub_42B930` 每帧只调一次 `sub_421D00`；解冻那一帧取到的若是一条
+        // 状态码非 0 的指令（典型：紧跟 `\RatShow(_,1,_)` 的 `\RatWait` → 24），
+        // 它自己就占掉了这一帧（`0x421EC4 jne 0x421D4F`），**下一帧**才轮到手底
+        // 下的 `frame_cost_pending` 分支再取。见下方使用点。
+        let mut rat_release_spent_frame = false;
         let ms = rat_layer::RatLayer::frame_ms((dt * 1000.0).max(0.0) as u32, self.skip_held);
         if self.rat_layer.tick(ms) {
             // 只在真有槽到点时打一行，避免每帧刷屏
@@ -4383,8 +4453,17 @@ impl AdvScene {
             && self.driver.state().rat_commands.is_empty()
             && !self.rat_layer.waiting()
         {
+            let pending_before = self.frame_cost_pending;
             self.driver.release_rat_hold();
             self.advance();
+            // `advance()` 取到的若带非 0 状态码（`\RatWait` / `\Face` / …），
+            // `apply_advance` 只置 `frame_cost_pending` 表示「下一帧续取」。
+            // 这一条已经吃掉了本帧的取指预算 —— 不能在同一 tick 再被下面
+            // `frame_cost_pending` 分支 `take` 走一次（那会比原版快一帧：
+            // 同一帧既执行 `\RatWait` 又取到它后面的 `@` 文本）。
+            if !pending_before && self.frame_cost_pending {
+                rat_release_spent_frame = true;
+            }
         }
 
         // 「等待点击」的 ▼ 闪烁（`docs/57` §3）。
@@ -4461,7 +4540,13 @@ impl AdvScene {
         // 调一次，这条正是它的等价物。所以本帧到此为止：
         // 打字机 / 特效 / ▼ 光标的时间轴已经在本函数前半段推进过了，
         // 剩下的 `advance()` 相关逻辑留到下一帧（一帧之后，不是一次按键之后）。
-        if std::mem::take(&mut self.frame_cost_pending) {
+        if self.frame_cost_pending {
+            if rat_release_spent_frame {
+                // docs/161：本帧的取指预算已在 `.rat` 解冻时用掉（上一条指令状态码
+                // 非 0）。`frame_cost_pending` 原样留给下一帧，本帧到此为止。
+                return;
+            }
+            self.frame_cost_pending = false;
             self.advance();
             return;
         }
@@ -4664,7 +4749,8 @@ impl AdvScene {
             self.driver.set_skip_held(held);
         }
         // ★ 舰内游走（map，docs/137）：地图在屏且没有叠菜单时，**所有**输入归地图
-        // （PointerMove / Click / 方向键 / Enter / Esc），不穿透给 ADV。
+        // （PointerMove / PointerDown / PointerUp / 方向键 / Enter / Esc；docs/164：窗口层在松开时
+        // 给其它界面合成的 `Click` 被地图闸门丢弃），不穿透给 ADV。
         // 菜单开着时故意**不**在此拦：落下去由下面原有的 `if self.menu.is_open()` 分支处理
         // （Esc → `{16,3,1,7}` 的暂停菜单；菜单关闭后 `self.map` 仍在）。
         if self.map.is_some() && !self.menu.is_open() {
@@ -4676,8 +4762,23 @@ impl AdvScene {
                         crate::modes::map::MapOutcome::None
                     }
                 }
-                InputEvent::Click { .. }
-                | InputEvent::Confirm
+                // docs/164：真窗口的 `Click` 是**松开时**由窗口层合成、给其它界面的一次性点击
+                // （坐标取按下点）；同一次物理点击已先经 `PointerDown`/`PointerUp` 归地图
+                // （原版 `0x4023F0`/`0x4024B0`）。地图若再吃 `Click`（=down+up+poll）会把
+                // 「按下 A → 拖出 → 松开」的取消重新变成确认 → 地图闸门**丢弃** Click。
+                // （`MapScene::handle(Click)` 本身保留给直接调用它的旧单测/兼容入口。）
+                InputEvent::Click { .. } => crate::modes::map::MapOutcome::None,
+                // 左键按下/松开分别归地图（原版 `WM_LBUTTONDOWN`/`WM_LBUTTONUP` 两条独立消息）。
+                // 单独成臂：input_audit 的 `handled_events_in_adv()` 按「InputEvent::X 后紧跟 =>」识别。
+                InputEvent::PointerDown { .. } => match self.map.as_mut() {
+                    Some(m) => m.handle(event),
+                    None => crate::modes::map::MapOutcome::None,
+                },
+                InputEvent::PointerUp { .. } => match self.map.as_mut() {
+                    Some(m) => m.handle(event),
+                    None => crate::modes::map::MapOutcome::None,
+                },
+                InputEvent::Confirm
                 | InputEvent::Cancel
                 | InputEvent::Up
                 | InputEvent::Down
@@ -4828,18 +4929,65 @@ impl AdvScene {
         // * `[13] OnKeyDown 0x414260`：`vk==27 && (flags&1)` 才合成
         //   `0x48AB/170`（`flags&1` = 入场完成，见 `sub_414090(this,1)`）；
         // * 按钮 170（`psscr00.rat`）经 CGMan 按钮管理器 → `0x48AB/170` →
-        //   `[26] OnMsg 0x414170` 淡出（**没有** `flags&1` 门槛）；
+        //   `[26] OnMsg 0x414170` 淡出（该分支自身没有 `flags&1` 门槛，但按钮
+        //   管理器在 SetEffect(1)/(2) 里被 `sub_62092F60(0)` 停用、`fade_in`
+        //   到点才解禁 ⇒ 实际只在 Armed 后产生焦点/提交；docs/168）；
         // * Ctrl（`GetAsyncKeyState(17)`）仍要记账：`0x41364C` 在入场段 ×10。
         if self.param_win.is_some() {
             match event {
                 InputEvent::Cancel => {
-                    if let Some(win) = self.param_win.as_mut() {
-                        win.press_escape();
+                    let accepted = self
+                        .param_win
+                        .as_mut()
+                        .is_some_and(|win| win.press_escape());
+                    if accepted {
+                        // `0x414260` 成功分支里 `sub_4055B0(2)` = PlaySysSE(2)（取消音）。
+                        if let Some(sfx) = self.sfx.as_mut() {
+                            sfx.play_cancel();
+                        }
                     }
                 }
                 InputEvent::Click { x, y } => {
+                    let clicked = self.param_win.as_mut().is_some_and(|win| win.click(x, y));
+                    if clicked {
+                        // 按钮 170 的 `notify_flags = state & 0x7000 = 0x3000`：含 0x2000
+                        // ⇒ 提交时 `0x484A(1,1)` → PlaySysSE(1)（确认音，docs/97 §2.2）。
+                        let confirm = self.param_win.as_ref().is_some_and(|win| {
+                            rt_rat_scene::click_sound_index(
+                                win.button_notify_flags(param_win::BUTTON_CLOSE),
+                            ) == Some(crate::audio::sys_sfx::SYS_SE_CONFIRM)
+                        });
+                        if confirm {
+                            if let Some(sfx) = self.sfx.as_mut() {
+                                sfx.play_confirm();
+                            }
+                        }
+                    }
+                }
+                // docs/168：悬停焦点。原版 `OnMouseMove` → `SetFocus` → 切 `%sf`
+                // （按钮 170：`psbtn00f.t32`）并在 `flags & 0x1000` 时发悬停音。
+                // 与过场同一形状：从 `FocusChange` 取「新进入的按钮」。
+                InputEvent::PointerMove { x, y } => {
+                    let hover = match self.param_win.as_mut() {
+                        Some(win) => {
+                            let change = win.pointer_move(x, y);
+                            change.should_play_hover()
+                                && change.entered().is_some_and(|id| {
+                                    win.button_notify_flags(id) & rt_rat_scene::NOTIFY_HOVER_SOUND
+                                        != 0
+                                })
+                        }
+                        None => false,
+                    };
+                    if hover {
+                        if let Some(sfx) = self.sfx.as_mut() {
+                            sfx.play_hover();
+                        }
+                    }
+                }
+                InputEvent::PointerLeave => {
                     if let Some(win) = self.param_win.as_mut() {
-                        win.click(x, y);
+                        win.pointer_leave();
                     }
                 }
                 InputEvent::SkipHeld(held) => {
@@ -6306,6 +6454,32 @@ impl AdvScene {
         self.transition_left = 0.0;
         self.frame_cost_pending = false;
         self.resume_after_skip = false;
+        // ❾ ★ docs/168：回跳后请求游标与可见层对齐。
+        //    `rewind_to` 把 `chapter_step` 归 Idle（重新取到 `\Chapter`/`\ParamWin`
+        //    会重新发请求），把 `state` 整份换成快照（含两个请求序号与 `param_win`）。
+        //    表现层这边必须把「已消费到第几条请求」也拨回快照那一刻：
+        //    * 旧缺陷：`param_win_started` 是 bool 且回跳不碰它 ⇒ 快照在 `\ParamWin`
+        //      之前时，回跳重放到它虽让驱动发了新请求，表现层却永不起窗
+        //      （用户「通过回跳就不会重新进入这个模式」）。
+        //    * 也不能一律清 0：快照在 `\ParamWin` 之后（`param_win==true`、序号已推进）
+        //      时应视为已消费，不能凭空弹窗。所以是「设成快照序号」。
+        {
+            let st = self.driver.state();
+            self.param_win_started_seq = st.param_win_seq;
+            self.chapter_card_started_seq = st.chapter_title_seq;
+            // 锁存/换场的消费序号同样拨回快照那一刻：否则重放到 `\gFade(1)` /
+            // `\SceneChg` 时 `sync_*_seq` 会因「序号 == seen」整段跳过。
+            self.seen_text_clear_seq = st.text_clear_seq;
+            self.seen_scene_chg_seq = st.scene_chg_seq;
+        }
+        // 回跳发生在覆盖层在屏时（正常输入到不了：参数窗/章节卡吞输入）——
+        // 防御性地把在屏覆盖层送 gc，绝不留下「状态已回跳、窗口还挂着」。
+        if let Some(win) = self.param_win.take() {
+            self.param_win_gc.push(win);
+        }
+        if let Some(card) = self.chapter_card.take() {
+            self.chapter_card_gc.push(card);
+        }
         println!(
             "  [Backlog] 已回跳：历史截断到 {} 行，画面还原到 {} 第 {} 页",
             kept,
@@ -7082,11 +7256,17 @@ impl AdvScene {
         if self.movie.is_some() {
             return true;
         }
-        // ★ 舰内游走（map）在屏：M1 地图没有时间轴（不逐帧空转）；只有叠上的暂停菜单
-        // 自己的入场/退场动画需要保活。与 `tick()` 里 map 早退（在 menu 分支之后）
-        // 成对存在。
-        if self.map.is_some() {
-            return self.menu.is_open();
+        // ★ 舰内游走（map）在屏：原版 `0x410A30` 每帧都调 map 的 `Update`
+        // （`sub_410CA0` + `CGMan::UpdateObjects(dt*1000)`），淡入/淡出/`4417` BGM 等待/
+        // 按钮管理器 2→3 的轮询全在 Update 里推进。我方是事件驱动帧循环（`title/mod.rs`
+        // `anim.set(session.busy())` → window `about_to_wait` → `ControlFlow::Wait` 不再
+        // 请求重绘），所以这里必须把「地图还需要下一帧 tick」算进去：
+        // **旧实现只返回 `self.menu.is_open()`** → 地图一进入 FadeIn/FadeOut/Dispatch
+        // 帧循环就停住（只在下一个键鼠事件时走一帧），画面卡在变暗/全黑的中间帧，
+        // 管理器也停在 Ready 不吃第一次点击（docs/166 §1）。
+        // 静止在 Armed+Armed 的交互态 → false（不空转）；暂停菜单自己的入场/退场照旧保活。
+        if let Some(m) = self.map.as_ref() {
+            return self.menu.is_open() || m.needs_tick();
         }
         self.wait_left > 0.0
             // ★ 章节标题卡在屏：它的全部时间轴（入场 / 静止段 / 淡出）都靠
@@ -8405,7 +8585,14 @@ impl AdvScene {
                     height: 1,
                     pixels: vec![rgb[0], rgb[1], rgb[2], 255],
                 };
-                let id = renderer.upload(&surf);
+                // docs/163：1×1 纯色遮罩的像素只由 `color_idx` 的固定表色决定（静态），
+                // 用带 `@adv-overlay:` 前缀的稳定 key 走常驻缓存；`overlay_tex` 每个槽一份引用，
+                // `release_gpu` 逐槽 `free_texture` 一次。`@` 前缀不会撞真实贴图名。
+                let key = format!(
+                    "@adv-overlay:{color_idx}:{:02x}{:02x}{:02x}",
+                    rgb[0], rgb[1], rgb[2]
+                );
+                let id = renderer.upload_cached(&key, &surf);
                 self.overlay_tex[color_idx] = Some(id);
                 id
             }
@@ -8525,9 +8712,9 @@ impl AdvScene {
         if self.bg_shown != self.bg_loaded {
             self.bg_loaded = self.bg_shown;
             let want = self.bg_loaded;
-            // **不清 `bg_tex`**：句柄要跨背景保留，才能用 `update_texture`
-            // 原地覆盖同一张贴图（否则每次都 `upload` 就泄漏，理由见下面
-            // `Ok(img)` 分支的注释）。
+            // **不清 `bg_tex`**（handful：只在成功加载新图后原子替换并释放旧图那一份）：
+            // docs/163 起背景不再原地 `update_texture`，而是按内容 key 走常驻 GPU 缓存 ——
+            // 换图时先 acquire 新 key 再 free 旧句柄（旧图退回缓存自持，仍可被再次命中）。
             //
             // `bg_tex` 的语义因此是「手上有没有一张可画的贴图」，
             // 而「这一屏该不该画背景」由 `want` 决定 —— 两者本来就分开存
@@ -8547,31 +8734,22 @@ impl AdvScene {
                     // **不做** `unpremultiply` —— 那是字体层的问题
                     // （`fmt-font` 出预乘像素），贴图解码出来的是直通值。
                     //
-                    // # 为什么要复用贴图而不是每次都 `upload`
-                    //
-                    // `Renderer::upload` 每次都会新建 `Texture` + `Sampler` +
-                    // `BindGroup`，而 `rt-gfx` **没有回收 API**（只有 `upload`
-                    // 和 `update_texture`，见 `renderer.rs:386/490`）。
-                    // 每换一次背景就泄漏约 1.2 MB（640×480×4）GPU 资源，
-                    // 换得多了会把显存耗光。
-                    //
-                    // 背景**全是 640×480**（`docs/33` §0：204/204 可达背景
-                    // 尺寸一致），而 `update_texture` 恰好要求宽高完全一致
-                    // （`renderer.rs:496`），所以可以原地覆盖同一张贴图。
-                    // 尺寸万一不同的图，`update_texture` 返回 `false`，
-                    // 这时才退回 `upload` —— 那种情况下泄漏一次，但有日志可查。
-                    let reused = match self.bg_tex {
-                        Some(id) => renderer.update_texture(id, &img.surface),
-                        None => false,
-                    };
-                    let tex = if reused {
-                        self.bg_tex.expect("刚判断过 Some")
-                    } else {
-                        if let Some(old) = self.bg_tex {
-                            renderer.free_texture(old);
-                        }
-                        renderer.upload(&img.surface)
-                    };
+                    // docs/163：背景按内容 key 走常驻 GPU 缓存（key = 容器条目名小写 +
+                    // 默认解码选项；`bg::load_bg` 用的就是 `DecodeOptions::default()`，与
+                    // `tex_cache` 的 CPU key 同源）。背景是离散切换（只在 `bg_shown != bg_loaded`
+                    // 这一帧加载）：同一张背景来回切直接命中同一 TextureId、零重传；换图时
+                    // **先 acquire 新 key、再 free 旧句柄**（旧图 refs 减 1 后退回缓存自持，
+                    // 超限时由 LRU 淘汰）。不再用 `update_texture` 原地覆盖（缓存句柄不可覆盖）。
+                    let entry = crate::tex_cache::entry_name_from_full_path(&img.full_path);
+                    let key = crate::tex_cache::gpu_cache_key(
+                        entry,
+                        fmt_image::DecodeOptions::default(),
+                    );
+                    let reused = renderer.cached_texture_refs(&key).is_some();
+                    let tex = renderer.upload_cached(&key, &img.surface);
+                    if let Some(old) = self.bg_tex {
+                        renderer.free_texture(old);
+                    }
                     // 日志里把「哪个包的哪一条」写全（`full_path` 同时含容器与条目）：
                     // 换图出问题时，这正是判断「取错容器」还是「取错文件」的证据。
                     println!(
@@ -8807,20 +8985,22 @@ impl AdvScene {
                 // 立绘是直通 alpha（T32，alpha 是独立第 4 字节，见 portrait.rs 模块文档），
                 // **不做** `unpremultiply` —— 那是字体层（`fmt-font` 出预乘像素）的补偿，
                 // 套到这里会让半透明边缘发白。
-                let reused = match self.portrait_tex[slot] {
-                    Some(id) => renderer.update_texture(id, &surf),
-                    None => false,
-                };
-                let tex = if reused {
-                    self.portrait_tex[slot].expect("刚判断过 Some")
-                } else {
-                    if let Some(old) = self.portrait_tex[slot] {
-                        renderer.free_texture(old);
-                    }
-                    renderer.upload(&surf)
-                };
-                // 统一写回：复用分支指向的还是同一张（写回是幂等的），
-                // 新建分支则把新句柄记下来，下一次换人就靠它 `update_texture`。
+                // docs/163：立绘是「解码后的 FACE 原图 → blit 进画布」的**合成**像素，key 不能
+                // 只用原图名；纳入条目名 + 画布尺寸 + `@portrait:` 前缀（解码选项是默认值）。
+                // 同一张脸在任何槽 / 来回换人时命中同一 TextureId、零重传；换脸先 acquire 新 key、
+                // 再 free 旧槽句柄（旧图退回缓存自持）。不再 `update_texture` 原地覆盖。
+                let entry = crate::tex_cache::entry_name_from_full_path(&img.full_path);
+                let key = format!(
+                    "@portrait:{}#{}x{}",
+                    entry.to_ascii_lowercase(),
+                    canvas_w,
+                    canvas_h
+                );
+                let reused = renderer.cached_texture_refs(&key).is_some();
+                let tex = renderer.upload_cached(&key, &surf);
+                if let Some(old) = self.portrait_tex[slot] {
+                    renderer.free_texture(old);
+                }
                 self.portrait_tex[slot] = Some(tex);
                 let origin = img
                     .slot_origin(slot)
@@ -8946,7 +9126,9 @@ impl AdvScene {
                     let Ok(image) = crate::tex_cache::decode_image(assets, &resource) else {
                         continue;
                     };
-                    let t = renderer.upload(&image.surface);
+                    // docs/163：按钮静态贴图（默认解码选项）走常驻 GPU 缓存；`button_tex`
+                    // 每个 resource 记 1 份引用，`release_gpu` 对每个 value 恰好 free 一次。
+                    let t = renderer.upload_cached(&resource, &image.surface);
                     self.button_tex.insert(resource, t);
                     t
                 }
@@ -9242,7 +9424,9 @@ impl AdvScene {
                 let Ok(image) = crate::tex_cache::decode_image(assets, &resource) else {
                     return;
                 };
-                let t = renderer.upload(&image.surface);
+                // docs/163：ADV 自绘光标静态贴图（默认解码选项）走常驻 GPU 缓存；
+                // `cursor_tex` 每个 resource 记 1 份引用，`release_gpu` 逐条 free 一次。
+                let t = renderer.upload_cached(&resource, &image.surface);
                 self.cursor_tex.insert(resource, t);
                 t
             }
@@ -9329,18 +9513,19 @@ impl AdvScene {
                     // 名条是「白字形 + alpha 蒙版」的**直通 alpha**（见
                     // `place.rs` 模块文档），直接交给 `SrcAlpha/OneMinusSrcAlpha`
                     // 混合即可。**不能** `unpremultiply` —— 那是字体层的补偿。
-                    let reused = match self.place_tex {
-                        Some(id) => renderer.update_texture(id, &img.surface),
-                        None => false,
-                    };
-                    let tex = if reused {
-                        self.place_tex.expect("刚判断过 Some")
-                    } else {
-                        if let Some(old) = self.place_tex {
-                            renderer.free_texture(old);
-                        }
-                        renderer.upload(&img.surface)
-                    };
+                    // docs/163：名条是静态小图（离散切换，只在 bg_id 变化时加载），按内容 key
+                    // （容器条目名 + 默认解码选项，与 bg / tex_cache 同源）走常驻 GPU 缓存；
+                    // 先 acquire 新 key，再 free 旧 `place_tex`。不再 `update_texture` 原地覆盖。
+                    let entry = crate::tex_cache::entry_name_from_full_path(&img.full_path);
+                    let key = crate::tex_cache::gpu_cache_key(
+                        entry,
+                        fmt_image::DecodeOptions::default(),
+                    );
+                    let reused = renderer.cached_texture_refs(&key).is_some();
+                    let tex = renderer.upload_cached(&key, &img.surface);
+                    if let Some(old) = self.place_tex {
+                        renderer.free_texture(old);
+                    }
                     self.place_tex = Some(tex);
                     // 用图像头里的**绝对坐标**，不套 `PLACE_WIN` 的 `(12,5)`。
                     self.place_pos = Some((img.pos_x as f32, img.pos_y as f32));
@@ -9486,7 +9671,9 @@ impl AdvScene {
             // 字节），不像背景那样是 `TBM 16bpp`，不需要 `Rgb555` 那套补偿。
             match crate::tex_cache::decode_image(assets, res) {
                 Ok(image) => {
-                    let tex = renderer.upload(&image.surface);
+                    // docs/163：选项框静态贴图（默认解码选项）走常驻 GPU 缓存；
+                    // `choice_tex` 每个 resource 记 1 份引用，`release_gpu` 逐条 free 一次。
+                    let tex = renderer.upload_cached(res, &image.surface);
                     self.choice_tex.insert(res, tex);
                     println!("  选项框贴图 {res} → {}×{}", image.width, image.height);
                 }
@@ -9553,18 +9740,19 @@ impl AdvScene {
                 };
                 // 小头像是直通 alpha（不是预乘，见 face.rs 模块文档），
                 // **不做** `unpremultiply` —— 那是字体层的问题。
-                let reused = match self.face_tex {
-                    Some(id) => renderer.update_texture(id, &img.surface),
-                    None => false,
-                };
-                let tex = if reused {
-                    self.face_tex.expect("刚判断过 Some")
-                } else {
-                    if let Some(old) = self.face_tex {
-                        renderer.free_texture(old);
-                    }
-                    renderer.upload(&img.surface)
-                };
+                // docs/163：小头像是静态图（离散换脸），按内容 key（容器条目名 + 默认解码选项）
+                // 走常驻 GPU 缓存；同一张脸来回出现命中同一 TextureId、零重传。先 acquire 新 key，
+                // 再 free 旧 `face_tex`；不再 `update_texture` 原地覆盖。
+                let entry = crate::tex_cache::entry_name_from_full_path(&img.full_path);
+                let key = crate::tex_cache::gpu_cache_key(
+                    entry,
+                    fmt_image::DecodeOptions::default(),
+                );
+                let reused = renderer.cached_texture_refs(&key).is_some();
+                let tex = renderer.upload_cached(&key, &img.surface);
+                if let Some(old) = self.face_tex {
+                    renderer.free_texture(old);
+                }
                 println!(
                     "  头像 MINIFACE {:03} → {}（{}×{}，位置 ({x},{y})，{}）",
                     face_id,
@@ -9638,9 +9826,10 @@ impl AdvScene {
         for id in self.rat_layer.drain_textures() {
             renderer.free_texture(id);
         }
-        for s in self.menu.sprites() {
-            renderer.free_texture(s.texture);
-        }
+        // docs/163：暂停菜单改为按 `MenuScene::owned`（每次 `upload_cached` 一条）释放，
+        // 连同 `close()` 摘下、还在 `Menu::retired` 里等 `Renderer` 的旧场景一起归还。
+        // 旧实现遍历 `menu.sprites()` 既会漏掉不在屏的贴图，也会对同一张贴图重复 free。
+        self.menu.release_gpu(renderer);
         // ★ 回跳确认框：**按已上传的句柄**释放，而不是按「这一帧画了哪几个四边形」。
         // 退场结束时所有 stretch 都是 `(300, 0)`（零面积），`sprites()` 里那几张
         // 贴图根本不会出现在列表里 —— 照菜单那样遍历 `sprites()` 会漏掉它们。
@@ -9701,6 +9890,19 @@ impl AdvScene {
                 renderer.free_texture(id);
             }
         }
+        // docs/163：`.tan` 多帧（▼ 翻页光标 / Auto 按钮 `l` 层）每帧一次 `upload_cached`
+        // = 一份引用；逐帧交还一次（`drain_textures` 之后播放器清空，再次用到时懒加载命中缓存）。
+        for id in self.page_cursor.drain_textures() {
+            renderer.free_texture(id);
+        }
+        for id in self.auto_layer.drain_textures() {
+            renderer.free_texture(id);
+        }
+        // docs/163：上面已把本场景（含 GC 队列 / 菜单 / `.tan` 帧 / 参窗 / map / 过场 /
+        // 影片）持有的**全部**引用逐条 `free_texture` —— 此刻每个缓存条目都只剩缓存自持
+        // 的 1 份（若有漏网仍被别处持有的条目，`clear_cached_textures` 只将其 `retired`
+        // 延迟到最后一次 release，绝不删仍在画的贴图）。现在清空常驻 GPU 上传缓存并真删。
+        renderer.clear_cached_textures();
         // docs/146：ADV 会话收尾时清掉进程级「已解码贴图」LRU（纯 CPU 像素）。
         // 它不持有任何 GPU 句柄（GPU 句柄上面已逐条 free_texture），清空只为
         // 释放内存；下一次会话从空缓存开始，按需重新解码。
@@ -9711,8 +9913,23 @@ impl AdvScene {
 /// 供单窗口宿主持有的 ADV 运行时会话（Title → ADV 同窗无缝切换）。
 pub(crate) struct AdvSession(AdvScene);
 
+/// docs/162：读档恢复后打开 ADV 音频并打印结果（不改状态；失败按静音继续）。
+/// 放在 `impl AdvSession` 之外，避免干扰 `adv_session_start_restores_clock_from_loaded_save`
+/// 对 `start`..`handle` 源码段的顺序护栏（它按首行 `driver.enable_audio()` 定界）。
+fn enable_adv_audio_reported(driver: &mut adv_driver::AdvDriver) {
+    match driver.enable_audio() {
+        Ok(()) => println!("  音频：已开启（BGM / 音效 / 语音）"),
+        Err(e) => println!("  音频：未开启（{e}）→ 静音运行，剧情照常"),
+    }
+}
+
 impl AdvSession {
     /// 在已有窗口的 `Renderer` 上初始化 ADV 场景（复用同一份 `ExitHandle` 与 `SysSfx`；可选带入读档进度）。
+    ///
+    /// `restore_only_for_map`（docs/162）：type=5 读档（原版 `sub_416030` 的请求
+    /// `{5,1,1,1}` → `sub_40EB70` map Init）**不建 ADV 节点** —— 只恢复存档状态，
+    /// 不取指 / 不 `advance` / 不写 `tail[452]`（`sub_422700` 不跑），然后直接按
+    /// `[456]` 进地图；地图 Init 失败返回 `Err`（原版 `sub_405C70` L4124-4138 销毁并弹出新节点）。
     pub(crate) fn start(
         script: Option<&str>,
         mode: GameMode,
@@ -9723,7 +9940,113 @@ impl AdvSession {
         // `\Exit(4)` 是否交回标题阶段（`true` = 单窗口外壳 `windowed_game`；
         // `false` = 无外壳，维持干净退出）。见 [`Exit4Policy`]。
         returns_to_title: bool,
+        restore_only_for_map: bool,
     ) -> Result<Self, String> {
+        let (driver, initial_adv) =
+            Self::prepare_adv_driver(script, loaded_save.as_ref(), restore_only_for_map)?;
+        let speakers = load_speaker_names();
+        let report = load_windows(DrawOrder::Layered).map_err(|e| e.to_string())?;
+        let font = fmt_font::font::find_heiti()
+            .and_then(|path| fmt_font::SystemFont::load(&path, fmt_font::BODY_CELL_HEIGHT).ok());
+
+        let assets = assets_source::Assets::open_default().ok();
+        let bg_table = assets.as_ref().and_then(bg::load_table);
+        let face_table = assets.as_ref().and_then(face::load_table);
+        let place_table = assets.as_ref().and_then(place::load_table);
+
+        let mut layout = ui_layout::UiLayout::from_report(report, renderer);
+        let mut hidden = Vec::new();
+        for w in &layout.windows {
+            if !mode.shows(&w.key) {
+                hidden.push(w.key.clone());
+            }
+        }
+        for key in &hidden {
+            layout.set_visible(key, false);
+        }
+
+        let rat_layer = match assets.as_ref() {
+            Some(a) => rat_layer::RatLayer::with_assets(a),
+            None => {
+                eprintln!("  ⚠ 未能打开资源容器，ADV_RAT 表缺失，.rat 叠加层降级为空（RatLayer::new）");
+                rat_layer::RatLayer::new()
+            }
+        };
+        if !rat_layer.has_table() {
+            eprintln!("  ⚠ .rat 叠加层：ADV_RAT 表不可用，\\RatShow 全部跳过");
+        }
+        let buttons = assets
+            .as_ref()
+            .and_then(|a| ui_buttons::ButtonSet::load_default(a).ok());
+        let cursor_table = assets.as_ref().and_then(cursor::load_table);
+
+        let exit4_policy = if returns_to_title {
+            Exit4Policy::ReturnToTitle
+        } else {
+            Exit4Policy::CleanExit
+        };
+        let mut scene = AdvScene::new_with_exit4_policy_opt(
+            layout,
+            mode,
+            font,
+            driver,
+            speakers,
+            assets,
+            bg_table,
+            face_table,
+            place_table,
+            rat_layer,
+            buttons,
+            cursor_table,
+            exiter,
+            initial_adv,
+            exit4_policy,
+        );
+        scene.attach_sfx(sys_sfx);
+        if let Some(ref loaded) = loaded_save {
+            scene.save_data.load_from(&loaded.progress);
+        } else if let Some(ch) = parse_chapter_from_script(scene.driver.script_name()) {
+            scene.save_data.set_chapter(ch);
+        }
+        let gas1_path = crate::modes::title::config::gas1_io::default_settings_path();
+        if let Ok(gas1) = crate::modes::title::config::gas1_io::load_or_default(&gas1_path) {
+            scene.apply_runtime_config(&gas1.settings);
+        }
+        let mut session = Self(scene);
+        if restore_only_for_map && !session.enter_loaded_map_block() {
+            // 原版 `sub_405C70` L4124-4138：新节点 Init 失败 → 销毁并弹出、把错误码交回主循环。
+            return Err("读档回地图失败：type=5 map Init（资源/表缺失）".to_owned());
+        }
+        Ok(session)
+    }
+
+    /// docs/162：`AdvSession::start` 的**驱动准备段**（无 Renderer 依赖，测试直接打这条）。
+    ///
+    /// * `restore_only_for_map == true`（type=5 读档）：`AdvDriver::restore_only_from_progress`
+    ///   —— 只恢复 flags / 快照变量（含 `w004..w118`）/ 时钟 / 记录（镜像的 blob + 6×48B）；
+    ///   **不读剧本、不 start、不 restore_saved_scene、不 advance、不写 tail**。
+    ///   返回 `(driver, None)`（没有首屏 `Advance` 可喂，`AdvScene` 一次 `apply_advance` 都不跑）。
+    /// * 其余（新游戏 / `[452]==1` 及其它既有 ADV 读档）：原逻辑逐字保留，返回
+    ///   `(driver, Some(首屏 Advance))`。
+    #[allow(clippy::type_complexity)]
+    fn prepare_adv_driver(
+        script: Option<&str>,
+        loaded_save: Option<&crate::modes::title::saveload::LoadedSaveGame>,
+        restore_only_for_map: bool,
+    ) -> Result<(adv_driver::AdvDriver, Option<adv_driver::Advance>), String> {
+        if restore_only_for_map {
+            let Some(loaded) = loaded_save else {
+                return Err("type=5 读档（restore-only）必须带 loaded_save".to_owned());
+            };
+            let mut driver = adv_driver::AdvDriver::restore_only_from_progress(&loaded.progress);
+            println!(
+                "  [读档恢复] 槽 {} → type=5 直接回地图：只恢复存档状态（flags/变量/时钟/记录），不建 ADV 节点、不取指、不写 tail[452]",
+                loaded.slot + 1
+            );
+            enable_adv_audio_reported(&mut driver);
+            return Ok((driver, None));
+        }
+        // ---- 以下：新游戏 / ADV 读档（`[452] != 5`）原路径 ----
         // 读档落点（docs/114，原版 sub_42B730 的两条路）：
         //   ① 大档带 var2 → sub_41C920：var2 头的**文件名 + 字节 PC** 直接续播
         //      （save/ga01：w101=102→0120.scn，但 var2 是 0130.scn@2473）；
@@ -9733,7 +10056,7 @@ impl AdvSession {
         //
         // ⚠ `unknown_18[1]`（w102）仍不参与落点：它只是 SaveLoad.tbl 的标题键。
         // ⚠ 回退 / 失败**必须打印**；定位不了必须 `Err`，不许静默落回新游戏脚本。
-        let save_plan = match loaded_save.as_ref() {
+        let save_plan = match loaded_save {
             None => None,
             Some(s) => match crate::modes::title::saveload::resume_plan(&s.progress) {
                 Ok(plan) => Some(plan),
@@ -9791,7 +10114,7 @@ impl AdvSession {
             }
         }
         let mut driver = adv_driver::AdvDriver::new(parsed);
-        if let Some(ref loaded) = loaded_save {
+        if let Some(loaded) = loaded_save {
             let restored = driver.apply_save_flags(&loaded.progress.record);
             // 读档：head28/blob/6×48B 记录 → `SaveMirror`，并把 `w098/w102/w101/...`
             // 写回 VM（原版里脚本变量与 SaveData 是同一块内存，见 docs/112）。
@@ -9818,11 +10141,18 @@ impl AdvSession {
             println!("  [读档续播] ⚠ 起点无法定位（{e}）→ 退回脚本第一个场景");
             driver.start_first().map_err(|e| e.to_string())?;
         }
+        // ★ docs/162：原版 `sub_42B730` 的 else 分支（无 var2 的小档 / 新游戏）才走
+        //   `sub_422560` → `sub_422700`：局部快照 `[452]=1` 写回、保留 `[456]`。
+        //   带 var2 续播的大档走 `sub_41C920`，**不跑** `sub_422700`、尾部原样。
+        //   （`resume` 命中 `SavedState` 时 = var2 续播分支。）
+        if loaded_save.is_some() && !matches!(resume, Some((Some(_), Some(_)))) {
+            driver.note_adv_init_from_snapshot();
+        }
         // ★ 读档第一屏 = 存盘时屏幕上的那一页（docs/116）：原版 `sub_42A670` 把
         //   `var1` 页区拷回场景对象，PC 只是「下一句」的起点。`resume` 是从 var2
         //   解析出的 `SavedState` 时，把页区 / 背景 / 小头像 / 立绘 / BGM 恢复进
         //   驱动；VM 仍停在 `start_at_line` 的 PC 上，下一次 advance() 才继续。
-        if let (Some(loaded), Some((Some(_), Some(_)))) = (&loaded_save, &resume) {
+        if let (Some(loaded), Some((Some(_), Some(_)))) = (loaded_save, &resume) {
             if driver.restore_saved_scene(&loaded.progress) {
                 println!(
                     "  [读档恢复] var1：首屏 = 存盘时那一页（{} 行），背景 {:?}，小头像 {:?}，立绘 {:?}，BGM {:?}",
@@ -9837,75 +10167,7 @@ impl AdvSession {
         println!("脚本 hash: {hash:08X}，场景数 {}", driver.scene_ids().len());
 
         let initial_adv = driver.advance().map_err(|e| e.to_string())?;
-        let speakers = load_speaker_names();
-        let report = load_windows(DrawOrder::Layered).map_err(|e| e.to_string())?;
-        let font = fmt_font::font::find_heiti()
-            .and_then(|path| fmt_font::SystemFont::load(&path, fmt_font::BODY_CELL_HEIGHT).ok());
-
-        let assets = assets_source::Assets::open_default().ok();
-        let bg_table = assets.as_ref().and_then(bg::load_table);
-        let face_table = assets.as_ref().and_then(face::load_table);
-        let place_table = assets.as_ref().and_then(place::load_table);
-
-        let mut layout = ui_layout::UiLayout::from_report(report, renderer);
-        let mut hidden = Vec::new();
-        for w in &layout.windows {
-            if !mode.shows(&w.key) {
-                hidden.push(w.key.clone());
-            }
-        }
-        for key in &hidden {
-            layout.set_visible(key, false);
-        }
-
-        let rat_layer = match assets.as_ref() {
-            Some(a) => rat_layer::RatLayer::with_assets(a),
-            None => {
-                eprintln!("  ⚠ 未能打开资源容器，ADV_RAT 表缺失，.rat 叠加层降级为空（RatLayer::new）");
-                rat_layer::RatLayer::new()
-            }
-        };
-        if !rat_layer.has_table() {
-            eprintln!("  ⚠ .rat 叠加层：ADV_RAT 表不可用，\\RatShow 全部跳过");
-        }
-        let buttons = assets
-            .as_ref()
-            .and_then(|a| ui_buttons::ButtonSet::load_default(a).ok());
-        let cursor_table = assets.as_ref().and_then(cursor::load_table);
-
-        let exit4_policy = if returns_to_title {
-            Exit4Policy::ReturnToTitle
-        } else {
-            Exit4Policy::CleanExit
-        };
-        let mut scene = AdvScene::new_with_exit4_policy(
-            layout,
-            mode,
-            font,
-            driver,
-            speakers,
-            assets,
-            bg_table,
-            face_table,
-            place_table,
-            rat_layer,
-            buttons,
-            cursor_table,
-            exiter,
-            initial_adv,
-            exit4_policy,
-        );
-        scene.attach_sfx(sys_sfx);
-        if let Some(ref loaded) = loaded_save {
-            scene.save_data.load_from(&loaded.progress);
-        } else if let Some(ch) = parse_chapter_from_script(scene.driver.script_name()) {
-            scene.save_data.set_chapter(ch);
-        }
-        let gas1_path = crate::modes::title::config::gas1_io::default_settings_path();
-        if let Ok(gas1) = crate::modes::title::config::gas1_io::load_or_default(&gas1_path) {
-            scene.apply_runtime_config(&gas1.settings);
-        }
-        Ok(Self(scene))
+        Ok((driver, Some(initial_adv)))
     }
 
     pub(crate) fn handle(&mut self, event: InputEvent) {
@@ -9968,12 +10230,15 @@ impl AdvSession {
         self.0.snapshot_progress(now)
     }
 
-    /// docs/158：读档完成后，若存档快照尾部 `[452] == 5`（map），原版 `sub_416030`
+    /// docs/158 / docs/162：若存档快照尾部 `[452] == 5`（map），原版 `sub_416030`
     /// 发的请求是 `{type=5, sub=1, stage=1, payload=1}` → `sub_40EB70` Init 在
-    /// payload!=0 时把 `node+4964` 设为快照 `[456]`（块号）。调用方（宿主的读档分支）
-    /// 在 `AdvSession::start(Some(loaded_save))` 成功后据此直接进入地图原块。
+    /// payload!=0 时把 `node+4964` 设为快照 `[456]`（块号）。
     ///
-    /// 返回是否成功打开地图（失败时保留已起的 ADV 会话，不卡死）。
+    /// 现在只由 `AdvSession::start(..., restore_only_for_map = true)`（type=5 读档的
+    /// restore-only 路径）在读档状态恢复完之后、**不 advance** 的前提下调用；
+    /// `sub_422700` 不跑 ⇒ `tail` 保持 `[5, [456]]`。
+    ///
+    /// 返回是否成功打开地图（失败时调用方 `start` 返回 `Err`，等价原版 Init 失败弹出节点）。
     pub(crate) fn enter_loaded_map_block(&mut self) -> bool {
         self.0.enter_map_from_saved_tail()
     }
@@ -18987,7 +19252,7 @@ mod chapter_card_overlay_tests {
         ));
         // 生产路径里这个位是 `tick` 置的（`start_chapter_card` 由它把关），
         // 测试里直接装卡，同样要置，否则 `tick` 会以为「还没见过」。
-        scene.chapter_card_started = true;
+        scene.chapter_card_started_seq = scene.driver.state().chapter_title_seq;
     }
 
     /// 把脚本推到 `\Chapter` 被消费为止（`Advance::FrameCost` 那一条）。
@@ -19276,7 +19541,7 @@ mod param_win_overlay_tests {
             [rat.clone(), rat],
         ));
         // 生产路径里这个位是 `tick` 置的（`start_param_win` 由它把关）。
-        scene.param_win_started = true;
+        scene.param_win_started_seq = scene.driver.state().param_win_seq;
     }
 
     /// 把脚本推到 `\ParamWin` 被消费（`state.param_win == true`）。
@@ -19606,6 +19871,330 @@ mod param_win_overlay_tests {
         assert_eq!(win.plan().faces[1].name, "Psf03_00.rat", "w027=-2 → _00");
         assert_eq!(win.plan().bars[0].name, "pspmb2_0.t32");
         assert_eq!(win.plan().bars[10].name, "pspmb3_0.t32");
+    }
+
+    // ═══════════════ docs/168：重复请求 / 回跳后重新进入参数窗 ═══════════════
+
+    /// 给在屏参数窗挂上**真 `psscr00.rat`** 的无 GPU BASE（几何/priority/按钮变体全真；
+    /// 贴图句柄是假 id）。与生产 `ensure_loaded → scene_from_rat` 同一条数据链。
+    fn attach_real_base(scene: &mut AdvScene, assets: &crate::assets_source::Assets) {
+        scene
+            .param_win
+            .as_mut()
+            .expect("参数窗必须在屏")
+            .attach_gpu_free_base_for_test(assets);
+    }
+
+    /// 某页快照的 `row_ordinal`（回跳落点）。
+    fn row_of_page(scene: &AdvScene, page_ordinal: u32) -> u64 {
+        scene
+            .backlog
+            .snapshots()
+            .find(|s| s.page_ordinal == page_ordinal)
+            .map(|s| s.row_ordinal)
+            .unwrap_or_else(|| panic!("第 {page_ordinal} 页必须有快照"))
+    }
+
+    /// 把参数窗淡出推完（Armed/Leaving 后由 `tick` 推进到出栈）。
+    fn tick_until_window_gone(scene: &mut AdvScene) {
+        for _ in 0..10_000 {
+            if scene.param_win.is_none() {
+                return;
+            }
+            scene.tick(0.016);
+        }
+        panic!("参数窗淡出必须能结束（出栈）");
+    }
+
+    /// 模拟玩家：推帧 + 回了推进对白页，直到第 `want_seq` 次 `\ParamWin` 的窗真的起来。
+    ///
+    /// 不走 `scene.advance()` 直推 —— 那会绕过 `tick` 里的 `param_win_should_start` /
+    /// 起窗 / 淡出，就测不到「重放时到底有没有重新开窗」。这里只走玩家真实路径：
+    /// `tick(16ms)` 与 `InputEvent::Confirm`（打字中先补全、等确认时翻页）。
+    fn pump_until_window(scene: &mut AdvScene, want_seq: u64) {
+        for _ in 0..4_000 {
+            scene.tick(0.016);
+            if scene.param_win.is_some() && scene.driver.state().param_win_seq == want_seq {
+                return;
+            }
+            if scene.param_win.is_some() {
+                // 上一扇窗还在屏：只推它（玩家不操作），不回车。
+                continue;
+            }
+            if scene.driver.state().param_win_seq == want_seq {
+                // 请求刚发出：下一拍 `tick` 的 `param_win_should_start` 会起窗。
+                continue;
+            }
+            if scene.typing.phase() != PagePhase::Idle {
+                scene.handle(InputEvent::Confirm);
+            }
+        }
+        panic!(
+            "推进不到第 {want_seq} 次 \\ParamWin 的窗口（seq={}，lines={:?}，窗在屏={}）",
+            scene.driver.state().param_win_seq,
+            scene.driver.state().lines,
+            scene.param_win.is_some()
+        );
+    }
+
+    /// ★ docs/168：**同一 ADV 节点**内第二次 `\ParamWin` 必须重新开窗（9997.scn
+    /// 「再让我看一遍吧」→ `>L9997042` → 同节点再次 `\ParamWin` 的真实路径）。
+    ///
+    /// 旧实现两处把它吞掉：① 驱动 `Action::ParamWin` 只在 `chapter_step == Idle` 时发请求；
+    /// ② 场景 `param_win_started: bool` 起过一次就永不复位。这里是全生产路径（真 `param.tbl`
+    /// → `start_param_win`；真 `psscr00.rat` 无 GPU BASE → Armed → 鼠标悬停/点击 170 关窗；
+    /// Esc 关第二扇窗），同时钉住关窗后脚本照常推进（不卡死）。
+    #[test]
+    fn second_paramwin_in_the_same_node_reopens_the_window_and_script_resumes() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let src = concat!(
+            "IDS0001:{\n",
+            "@1(\nP0\n@@)\n",
+            "\\ParamWin\n",
+            "@1(\nL1\n@@)\n",
+            "\\ParamWin\n",
+            "@1(\nL2\n@@)\n",
+            "}/"
+        );
+        let mut scene =
+            super::eyecatch_scene_tests::make_scene_with_assets(src, assets);
+        // `Assets` 不是 Clone：给 `attach_real_base` 重新开一份只读入口。
+        let assets = crate::assets_source::Assets::open_default().expect("重新打开资源");
+        assert_eq!(scene.driver.state().lines, vec!["P0".to_owned()]);
+        assert!(!scene.driver.state().param_win);
+        assert_eq!(scene.driver.state().param_win_seq, 0);
+        assert!(scene.param_win.is_none());
+
+        // ── 第一次 `\ParamWin`：起窗 → 真按钮悬停/点击 170 关窗 → 回到 L1 页
+        pump_until_window(&mut scene, 1);
+        assert_eq!(scene.driver.state().param_win_seq, 1);
+        assert_eq!(scene.param_win_started_seq, 1, "游标记下已消费的请求序号");
+        assert_eq!(scene.driver.state().text_clear_seq, 1, "\\ParamWin 清一次锁存");
+        attach_real_base(&mut scene, &assets);
+        run_until_armed(&mut scene);
+        // 悬停：真 psscr00 的按钮 170（中心 321,436）→ 焦点（%sf：psbtn00f.t32）
+        scene.handle(InputEvent::PointerMove { x: 321.0, y: 436.0 });
+        assert_eq!(
+            scene.param_win.as_ref().and_then(|w| w.focused_button()),
+            Some(param_win::BUTTON_CLOSE),
+            "悬停真关闭按钮必须 SetFocus(170)"
+        );
+        scene.handle(InputEvent::Click { x: 321.0, y: 436.0 });
+        assert_eq!(
+            scene.param_win.as_ref().map(|w| w.phase()),
+            Some(Phase::Leaving),
+            "点中 170（0x48AB/170 → 0x414170）开始退场"
+        );
+        tick_until_window_gone(&mut scene);
+        for _ in 0..10 {
+            scene.tick(0.016);
+        }
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L1".to_owned()],
+            "关窗之后脚本必须恢复取指到 L1 页（旧缺陷之外的「卡死」回归哨兵）"
+        );
+        assert!(scene.param_win.is_none(), "L1 页上不许凭空弹窗");
+        assert!(
+            scene.driver.state().param_win,
+            "state.param_win 是粘性的「本节点发过请求」，关窗不清"
+        );
+        assert_eq!(scene.driver.state().param_win_seq, 1);
+
+        // ── 第二次 `\ParamWin`（同一节点）：驱动发新请求、场景按新序号重新起窗
+        pump_until_window(&mut scene, 2);
+        assert_eq!(scene.driver.state().param_win_seq, 2, "第二条 \\ParamWin 是新请求");
+        assert_eq!(scene.driver.state().text_clear_seq, 2);
+        assert!(
+            scene.param_win.is_some(),
+            "同一个 ADV 节点第二次 \\ParamWin 必须重新开窗（旧实现 bool 永真 ⇒ 永远不开）"
+        );
+        assert_eq!(scene.param_win_started_seq, 2, "游标前进到新请求序号");
+        // 第二扇窗也能正常入场、Esc 关闭、继续取到 L2
+        attach_real_base(&mut scene, &assets);
+        run_until_armed(&mut scene);
+        scene.handle(InputEvent::Cancel);
+        assert_eq!(
+            scene.param_win.as_ref().map(|w| w.phase()),
+            Some(Phase::Leaving),
+            "Armed 后 Esc 退场"
+        );
+        tick_until_window_gone(&mut scene);
+        for _ in 0..10 {
+            scene.tick(0.016);
+        }
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L2".to_owned()],
+            "第二扇窗关掉后脚本必须继续到 L2"
+        );
+        assert!(scene.param_win.is_none());
+    }
+
+    /// ★ docs/168：回跳（Backlog 回跳，enhancement）之后 `\ParamWin` 必须仍能重新进入。
+    ///
+    /// 现场序列（与 9997/0224 同形）：`BEFORE` 页 → `\ParamWin` → `AFTER` 页 →
+    /// `\ParamWin` → `AFTER2` 页。玩家在 `AFTER` 页打开 Backlog 往回到 `BEFORE` 页：
+    /// 1. 走到 `AFTER` 页后回跳到 `BEFORE` 页（`\ParamWin` 之前，快照序号 0）：
+    ///    游标拨回快照的序号 0、`state.param_win == false`；
+    /// 2. 重放到 `\ParamWin`：驱动发新请求（序号回到 1）、场景**重新起窗**；
+    /// 3. 再次走到 `AFTER` 页与第二个 `\ParamWin`（序号 2）→ `AFTER2` 页：
+    ///    回跳到 `AFTER` 页（它在 `\ParamWin` 之后，快照里 `param_win==true`、序号 1）：
+    ///    **不许**把粘性 `param_win` 当作新请求而凭空弹窗；
+    /// 4. 从 `AFTER` 页继续 → 第二个 `\ParamWin` 仍能起窗（序号 1 → 2）。
+    ///
+    /// 旧实现：`param_win_started` 是 bool，回跳碰都不碰 ⇒ 第 2 步从此永远被吞
+    /// （用户「回跳后就不会重新进入这个模式」）。
+    #[test]
+    fn rewind_to_before_paramwin_reopens_on_replay_and_after_does_not() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let src = concat!(
+            "IDS0001:{\n",
+            "@1(\nBEFORE\n@@)\n",
+            "\\ParamWin\n",
+            "@1(\nAFTER\n@@)\n",
+            "\\ParamWin\n",
+            "@1(\nAFTER2\n@@)\n",
+            "}/"
+        );
+        let mut scene =
+            super::eyecatch_scene_tests::make_scene_with_assets(src, assets);
+        // `Assets` 不是 Clone：给 `attach_real_base` 重新开一份只读入口。
+        let assets = crate::assets_source::Assets::open_default().expect("重新打开资源");
+        assert_eq!(scene.driver.state().lines, vec!["BEFORE".to_owned()]);
+        assert!(!scene.driver.state().param_win);
+        let before_row = row_of_page(&scene, 0);
+        {
+            let snap = scene
+                .backlog
+                .snapshots()
+                .find(|s| s.row_ordinal == before_row)
+                .expect("BEFORE 页快照");
+            assert!(!snap.state.param_win, "前提：BEFORE 页在 \\ParamWin 之前");
+            assert_eq!(snap.state.param_win_seq, 0);
+        }
+
+        // 第一次进入参数窗（在 BEFORE 页上）→ 真按钮 170 关掉 → AFTER 页
+        pump_until_window(&mut scene, 1);
+        assert_eq!(scene.param_win_started_seq, 1);
+        attach_real_base(&mut scene, &assets);
+        run_until_armed(&mut scene);
+        scene.handle(InputEvent::Click { x: 321.0, y: 436.0 });
+        tick_until_window_gone(&mut scene);
+        for _ in 0..10 {
+            scene.tick(0.016);
+        }
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["AFTER".to_owned()],
+            "关窗后脚本走到 AFTER 页"
+        );
+        assert!(scene.driver.state().param_win, "AFTER 页在 \\ParamWin 之后");
+        assert_eq!(scene.driver.state().param_win_seq, 1);
+        assert_eq!(scene.param_win_started_seq, 1);
+        assert!(scene.param_win.is_none());
+
+        // ① ★ 从 AFTER 页回跳到 BEFORE 页（`\ParamWin` 之前；不是当前页所以 fps 闸门放行）
+        assert!(scene.apply_rewind(before_row), "回跳必须成功（BEFORE 不是当前页）");
+        assert!(
+            scene.param_win.is_none(),
+            "回跳后不得有参数窗在屏（状态已回跳、窗口还挂着就是错位）"
+        );
+        assert_eq!(scene.param_win_started_seq, 0, "游标拨回快照时的请求序号（0）");
+        assert!(!scene.driver.state().param_win, "快照的 state.param_win == false");
+        assert_eq!(scene.driver.state().param_win_seq, 0);
+        assert_eq!(scene.driver.state().lines, vec!["BEFORE".to_owned()]);
+        assert!(scene.text_latched, "回跳后 BEFORE 页必须重新点亮锁存");
+        assert_eq!(
+            scene.seen_text_clear_seq,
+            scene.driver.state().text_clear_seq,
+            "锁存消费序号必须拨回快照那一刻"
+        );
+        assert_eq!(scene.seen_scene_chg_seq, scene.driver.state().scene_chg_seq);
+
+        // ② 重放到 `\ParamWin`：必须重新开窗
+        pump_until_window(&mut scene, 1);
+        assert!(
+            scene.param_win.is_some(),
+            "回跳后重放 \\ParamWin 必须重新进入参数窗（旧实现 param_win_started 仍 true ⇒ 被吞）"
+        );
+        assert_eq!(scene.driver.state().param_win_seq, 1, "重放又是一次新请求（序号回到 1）");
+        assert_eq!(scene.param_win_started_seq, 1);
+        // 用真按钮关掉 → 走到 AFTER 页（在 \ParamWin 之后）
+        attach_real_base(&mut scene, &assets);
+        run_until_armed(&mut scene);
+        scene.handle(InputEvent::Click { x: 321.0, y: 436.0 });
+        tick_until_window_gone(&mut scene);
+        for _ in 0..10 {
+            scene.tick(0.016);
+        }
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["AFTER".to_owned()],
+            "重放后的窗关掉必须继续到 AFTER 页（不是卡在 BEFORE 或窗口）"
+        );
+        assert!(scene.driver.state().param_win, "AFTER 页在 \\ParamWin 之后");
+        assert_eq!(scene.driver.state().param_win_seq, 1);
+        let after_row = scene
+            .backlog
+            .snapshots()
+            .find(|s| s.state.lines.iter().any(|l| l == "AFTER"))
+            .map(|s| s.row_ordinal)
+            .expect("AFTER 页必须有快照");
+        {
+            let snap = scene
+                .backlog
+                .snapshots()
+                .find(|s| s.row_ordinal == after_row)
+                .expect("AFTER 页快照");
+            assert!(snap.state.param_win);
+            assert_eq!(snap.state.param_win_seq, 1);
+        }
+
+        // ③ 走到第二个 `\ParamWin`（同一节点）并 Esc 关掉 → AFTER2 页
+        //    （让 AFTER 不再「当前页」，才能回跳到它）
+        pump_until_window(&mut scene, 2);
+        attach_real_base(&mut scene, &assets);
+        run_until_armed(&mut scene);
+        scene.handle(InputEvent::Cancel);
+        tick_until_window_gone(&mut scene);
+        for _ in 0..10 {
+            scene.tick(0.016);
+        }
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["AFTER2".to_owned()],
+            "第二个 \\ParamWin 关掉后继续到 AFTER2 页"
+        );
+        assert_eq!(scene.driver.state().param_win_seq, 2);
+
+        // ④ 回跳到 `\ParamWin` **之后**的 AFTER 页（快照序号 1）：不许凭空弹窗
+        assert!(scene.apply_rewind(after_row), "回跳到 AFTER 页必须成功");
+        assert!(scene.param_win.is_none());
+        assert_eq!(scene.param_win_started_seq, 1, "游标设成快照序号（已消费）");
+        assert_eq!(scene.driver.state().param_win_seq, 1);
+        assert!(scene.driver.state().param_win, "快照里粘性的请求仍为真");
+        for _ in 0..60 {
+            scene.tick(0.016);
+            assert!(
+                scene.param_win.is_none(),
+                "回跳到 \\ParamWin 之后的页：快照里没有未消费的请求，不许凭空弹窗"
+            );
+        }
+        assert_eq!(scene.driver.state().lines, vec!["AFTER".to_owned()]);
+        assert!(scene.text_latched, "回跳到 AFTER 页后正文仍正常显示");
+
+        // ⑤ 从 AFTER 页继续：第二个 `\ParamWin`（同一节点）仍须起窗（序号 1 → 2）
+        pump_until_window(&mut scene, 2);
+        assert_eq!(scene.driver.state().param_win_seq, 2);
+        assert!(scene.param_win.is_some(), "回跳恢复后同节点后续 \\ParamWin 照常开窗");
+        assert_eq!(scene.param_win_started_seq, 2);
     }
 }
 
@@ -21739,7 +22328,7 @@ mod transition_binding_tests {
             "pkscr03.rat",
             rat,
         ));
-        scene.chapter_card_started = true;
+        scene.chapter_card_started_seq = scene.driver.state().chapter_title_seq;
         for _ in 0..40 {
             scene.tick(0.016);
             assert!(scene.chapter_card.is_some(), "前提：40 帧卡还在屏");
@@ -22785,7 +23374,7 @@ mod eyecatch_buttons_tests {
         let mut scene = make_scene_with_assets(src, assets);
         // 模拟真实存档进度：第 1 章的章节卡已经放过（旧节点 adv+0x134 已经非 0，
         // `chapter_card_started` 已置位）；这正是旧实现里第 2..N 章章节卡全被吞掉的状态。
-        scene.chapter_card_started = true;
+        scene.chapter_card_started_seq = scene.driver.state().chapter_title_seq;
         assert_eq!(scene.driver.state().lines, vec!["OLD_PAGE_LINE".to_owned()], "前提：旧章末页在屏");
         assert_eq!(scene.driver.chapter_step(), adv_driver::ChapterStep::Shown, "前提：旧节点已发过 \\Chapter(1)");
         let pages_before = scene.pages_shown;
@@ -23051,6 +23640,38 @@ mod map_mode_tests {
     use super::*;
     use crate::modes::map::MapOutcome;
 
+    /// docs/164：取地图按钮 `i` 当前计划里能真正命中自身的不透明像素中心（图头矩形几何中心
+    /// 可能是 alpha 透明边 → 原版 PtCanClick 命不中）。
+    fn map_button_point(scene: &AdvScene, i: usize) -> (f32, f32) {
+        let m = scene.map.as_ref().expect("地图不在屏");
+        let plan = m.sprites();
+        for s in plan.iter().filter(|s| s.role == crate::modes::map::MapRole::Button(i)) {
+            let mut yy = 1;
+            while yy + 1 < s.h {
+                let mut xx = 1;
+                while xx + 1 < s.w {
+                    let (x, y) = (s.x as f32 + xx as f32 + 0.5, s.y as f32 + yy as f32 + 0.5);
+                    if m.hit_button(x, y) == Some(i) {
+                        return (x, y);
+                    }
+                    xx += 1;
+                }
+                yy += 1;
+            }
+        }
+        panic!("地图按钮 {i} 没有可命中的不透明像素");
+    }
+
+    /// docs/164：真窗口一次左键点击 = `PointerDown`（按住，不确认）→ `PointerUp`（松开）；
+    /// 松开后还要等下一帧 `tick_ms` 的 `poll_manager`（5→6）才进淡出。这里用 `tick(0.0)`
+    /// 只跑状态机、不消耗淡出毫秒，等价于旧 `Click`（down+up+poll）的即时效果，保持旧测试
+    /// 的逐帧 alpha/guard 计数不变。
+    fn map_left_click(scene: &mut AdvScene, x: f32, y: f32) {
+        scene.handle(InputEvent::PointerDown { x, y });
+        scene.handle(InputEvent::PointerUp { x, y });
+        scene.tick(0.0);
+    }
+
     /// 带真 assets 的 AdvScene（无 GPU / 无字体：地图走纯状态机与计划）。
     fn map_scene_with_assets(src: &str, assets: assets_source::Assets) -> AdvScene {
         let script = scn_parser::parse(src).expect("测试脚本应能解析");
@@ -23138,6 +23759,153 @@ mod map_mode_tests {
         (name, lines, entry.code)
     }
 
+    /// docs/164：AdvScene 的地图闸门 —— 真窗口左键的两条独立消息 `PointerDown` / `PointerUp` 归地图
+    /// （0x4023F0 / 0x4024B0），松开时窗口层为其它界面合成的 `Click` 必须被**丢弃**：
+    /// 否则「按下 A → 拖出 → 松开（取消）」之后紧跟的 Click（= 旧 down+up+poll 兼容语义）会把
+    /// 已经取消的点击重新当成确认。这里覆盖：Click 被忽略、按下不确认、拖出松开取消且重放
+    /// Click 仍不确认、按下 5→拖到 6→松开确认 6 并走完淡出派发 ID_0204。
+    #[test]
+    fn adv_map_gate_routes_pointer_down_up_and_drops_synthesized_click() {
+        use crate::modes::map::{MapButtonState, MapPending, MapPhase};
+        let Ok(assets) = assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        // 松开在按钮 6 → row 2 → ID 205（tbi_02 BLOCK1 三条事件 203/204/205）。
+        let (want_name, _want_lines, want_code) = expected_first_screen(&assets, 205);
+        let src = concat!(
+            "IDS0001:{\n",
+            "\\TimeSet(12:00)\n",
+            "\\TimeAdd(24:00)\n",
+            "w098 = 2\n",
+            "w102 = 7\n",
+            "w101 = 999\n",
+            "@1(\nBEFORE\n@@)\n",
+            "\\Exit(1)\n",
+            "@1(\nTRAIL\n@@)\n",
+            "}/",
+        );
+        let mut scene = map_scene_with_assets(src, assets);
+        scene.advance();
+        assert!(scene.map.is_some(), "\\Exit(1) → map");
+        for _ in 0..40 {
+            if scene.map.as_ref().is_some_and(|m| m.is_ready()) {
+                break;
+            }
+            scene.tick(0.017);
+        }
+        assert!(scene.map.as_ref().unwrap().is_ready());
+        let (x5, y5) = map_button_point(&scene, 5); // row 1 → ID 204
+        let (x6, y6) = map_button_point(&scene, 6); // row 2 → ID 205
+
+        // ① 单独的 Click（其它界面的合成事件 / 旧测试路径）在地图闸门被丢弃 → 不动焦点/状态机/相位。
+        scene.handle(InputEvent::Click { x: x6, y: y6 });
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert_eq!(m.phase(), MapPhase::Armed, "Click 不得直接进淡出");
+            assert_eq!(m.focus(), None, "Click 不得改焦点");
+            assert_eq!(m.manager_state(), MapButtonState::Armed, "Click 不得驱动 3→4→5→6");
+            assert_eq!(m.outcome(), &MapOutcome::None);
+        }
+
+        // ② 按下按钮 6：Pressed(4)，焦点跟随，但绝不确认（仍 Armed，无 pending）。
+        scene.handle(InputEvent::PointerDown { x: x6, y: y6 });
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert_eq!(m.manager_state(), MapButtonState::Pressed, "PointerDown → 4 Pressed");
+            assert_eq!(m.focus(), Some(6));
+            assert_eq!(m.phase(), MapPhase::Armed, "按住期间不淡出");
+            assert_eq!(m.pending(), None, "按住期间不写 pending");
+            assert_eq!(m.outcome(), &MapOutcome::None);
+        }
+        // 拖出到空白（先 PointerMove 再松开在空白）：焦点 -1，松开时命中 != 焦点 → 取消回 Armed(3)。
+        scene.handle(InputEvent::PointerMove { x: 5.0, y: 470.0 });
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert_eq!(m.focus(), None, "拖出 → 焦点跟随到空白");
+            assert_eq!(m.manager_state(), MapButtonState::Pressed, "只移动未松开 → 仍 Pressed");
+        }
+        scene.handle(InputEvent::PointerUp { x: 5.0, y: 470.0 });
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert_eq!(m.manager_state(), MapButtonState::Armed, "0x4024B0：松开不在按钮上 → 取消回 3");
+            assert_eq!(m.phase(), MapPhase::Armed);
+            assert_eq!(m.outcome(), &MapOutcome::None);
+        }
+        // 真窗口在这次「按下 6 → 拖出 → 松开」之后还会紧跟一条合成的 Click（坐标=按下点）。
+        // 地图闸门必须丢弃它；否则旧 down+up+poll 语义会把取消的点击重新确认成 205。
+        scene.handle(InputEvent::Click { x: x6, y: y6 });
+        scene.tick(0.0);
+        scene.tick(0.017);
+        scene.tick(0.017);
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert_eq!(m.phase(), MapPhase::Armed, "取消后 + 合成 Click + 数帧 tick 仍不得淡出");
+            assert_eq!(m.manager_state(), MapButtonState::Armed);
+            assert_eq!(m.pending(), None);
+            assert_eq!(m.outcome(), &MapOutcome::None);
+        }
+        assert!(scene.map.is_some(), "拖出取消后地图仍在屏（没被合成 Click 误确认）");
+        assert_ne!(scene.driver.script_name(), want_name, "没有跳到 ID_0205 的剧本");
+        assert_eq!(scene.driver.script_state_28()[2], 999, "28B 的 state[2] 仍是进图前的 w101=999，没被写 205");
+
+        // ③ 按下按钮 5 → 按住时拖到按钮 6（焦点跟随 6）→ 在按钮 6 上松开：确认的是 6（ID 205 的事件号 2）。
+        //    原版 0x4024B0：松开时命中 (6) == 焦点 (6) 且可用 → 5 Released → 下一帧 poll 5→6 → 淡出。
+        scene.handle(InputEvent::PointerDown { x: x5, y: y5 });
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert_eq!(m.manager_state(), MapButtonState::Pressed);
+            assert_eq!(m.focus(), Some(5), "按下 5 → 焦点 5");
+            assert_eq!(m.phase(), MapPhase::Armed);
+        }
+        scene.handle(InputEvent::PointerMove { x: x6, y: y6 });
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert_eq!(m.manager_state(), MapButtonState::Pressed, "拖动中仍按住");
+            assert_eq!(m.focus(), Some(6), "拖到按钮 6 → 焦点跟随 6");
+            assert_eq!(m.phase(), MapPhase::Armed);
+        }
+        scene.handle(InputEvent::PointerUp { x: x6, y: y6 });
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert_eq!(m.manager_state(), MapButtonState::Released, "松开在可用按钮上 → 5 Released");
+            assert_eq!(m.phase(), MapPhase::Armed, "Released 本身不淡出：等下一帧 poll_manager 5→6");
+            assert_eq!(m.outcome(), &MapOutcome::None);
+        }
+        scene.tick(0.0); // 只跑 poll_manager（5→6 → begin_fade_out），不消耗淡出毫秒
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert_eq!(m.phase(), MapPhase::FadeOut, "下一帧 poll → 进入 100ms 淡出");
+            assert_eq!(
+                m.pending(),
+                Some(MapPending::Event { script_id: 205, block: 0, event: 2 }),
+                "确认的是松开时所在的按钮 6（row 2 → ID 205），不是按下的 5"
+            );
+        }
+        // 真窗口在 PointerUp 后还会紧跟一条 Click（按下点 x5）：此时已 FadeOut，闸门/相位都吞掉它。
+        scene.handle(InputEvent::Click { x: x5, y: y5 });
+        assert_eq!(
+            scene.map.as_ref().unwrap().pending(),
+            Some(MapPending::Event { script_id: 205, block: 0, event: 2 }),
+            "淡出中的合成 Click 不改 pending"
+        );
+        let mut guard = 0;
+        while scene.map.is_some() && guard < 60 {
+            scene.tick(0.017);
+            guard += 1;
+        }
+        assert!(scene.map.is_none(), "淡出完成 → Selected 派发 → 地图出栈回 ADV");
+        assert_eq!(scene.driver.script_name(), want_name, "按 state[2]=205 查 ID_0205 的 FILENAME");
+        assert!(
+            scene.driver.jumps().iter().any(|j| j == &want_code),
+            "必须跳到 ID_0205 的 CODE {want_code}，实际 {:?}",
+            scene.driver.jumps()
+        );
+        let h = scene.driver.script_state_28();
+        assert_eq!(h[2], 205, "state[2] = 松开时确认的事件 ID 205");
+        assert_eq!(h[5], 2, "state[5] = 按钮 6 − 4 = 事件号 2");
+    }
+
     #[test]
     fn exit_1_enters_map_freezes_old_adv_and_selection_jumps_to_id_script() {
         let Ok(assets) = assets_source::Assets::open_default() else {
@@ -23186,7 +23954,12 @@ mod map_mode_tests {
         // ★ docs/141（M2）：原版 ctor `this[4968] = -1` → 初始**无**焦点（显示块级说明）。
         // M1 曾断言初始焦点 = Some(4)；按原版 0x410CA0/0x4115F0 更正。
         assert_eq!(map.focus(), None);
-        assert!(!scene.busy(), "M1 地图无时间轴：不保活空转（菜单没开）");
+        // ★ docs/166：地图刚进 FadeIn(0ms) —— 淡入只在 tick_ms 里推进，所以 busy() 必须为 true
+        // （宿主 `anim.set(session.busy())` → 帧循环继续）。旧断言「地图无时间轴不保活」正是
+        // 「进图后帧循环立刻睡、画面卡在 alpha≈43 的暗帧」的根因，已按 docs/147/156/166 更正：
+        // 原版 `0x410A30` 每帧都调 map Update。
+        assert!(scene.busy(), "地图 FadeIn 期间必须保活帧循环（否则淡入只在键鼠事件时走一帧）");
+        assert_eq!(map.phase(), crate::modes::map::MapPhase::FadeIn);
 
         // ② 地图在屏：advance() 不再取指；tick 不动 ADV。
         scene.advance();
@@ -23205,9 +23978,8 @@ mod map_mode_tests {
         assert!(scene.map.as_ref().unwrap().is_ready(), "进图淡入 100ms 后 Armed（handle 才收输入）");
 
         // ③ PointerMove 到事件按钮 5（行1 → ID 204「这里是舰桥。」）→ 焦点/三行 COM 切换。
-        let plan = scene.map.as_ref().unwrap().sprites();
-        let b5 = plan.iter().find(|s| s.role == crate::modes::map::MapRole::Button(5)).expect("按钮 5");
-        let (x5, y5) = (b5.x as f32 + b5.w as f32 / 2.0, b5.y as f32 + b5.h as f32 / 2.0);
+        // docs/164：用按钮的不透明像素（图头几何中心在 alpha 透明边 → 原版命不中）。
+        let (x5, y5) = map_button_point(&scene, 5);
         scene.handle(InputEvent::PointerMove { x: x5, y: y5 });
         {
             let m = scene.map.as_ref().unwrap();
@@ -23222,7 +23994,11 @@ mod map_mode_tests {
         //    → MapOutcome::Selected → 写 28B + 请求 ADV {1,1,1,0} → 起播 ID_0204 的首屏。
         // docs/147（M4）：旧 M1/M2 断言是「同一次 handle(Click) 返回时地图已出栈」；
         // 现在结论由地图淡出完成后的 tick 派发，地图在淡出期间仍在屏。
-        scene.handle(InputEvent::Click { x: x5, y: y5 });
+        // docs/164：真窗口是 PointerDown（Pressed 4，不确认）→ PointerUp（Released 5）→ 下一帧
+        // poll_manager 5→6 才 begin_fade_out；`tick(0.0)` 只跑状态机不吃淡出毫秒。
+        scene.handle(InputEvent::PointerDown { x: x5, y: y5 });
+        scene.handle(InputEvent::PointerUp { x: x5, y: y5 });
+        scene.tick(0.0);
         assert!(scene.map.is_some(), "点击后先播 100ms 淡出，地图此刻还在屏");
         assert_eq!(scene.map.as_ref().unwrap().phase(), crate::modes::map::MapPhase::FadeOut);
         for _ in 0..40 {
@@ -23650,6 +24426,241 @@ mod map_mode_tests {
         assert!(scene.map.as_ref().is_some_and(|m| m.is_ready()), "地图淡入 100ms 后 Armed");
     }
 
+    /// ★ docs/166 §1：「卡在变暗画面 / 切换分区很卡」的宿主级回归 —— 复现真实窗口的帧循环形状。
+    ///
+    /// 真实窗口是事件驱动的：`title/mod.rs` 每帧 `anim.set(session.busy())` → rt-gfx
+    /// `about_to_wait`：busy=false → `ControlFlow::Wait`，**不再请求重绘**（`on_frame`/tick 停），
+    /// 只有下一个键鼠事件 `App::dispatch → request_redraw` 才走一帧。所以这里**只按 `busy()` 驱动
+    /// `tick(0.017)`**（不等价的「无条件 tick 到 Armed」会掩盖 bug）。
+    ///
+    /// 修前：`busy()` 对 map 只返回 `menu.is_open()` → 进图后循环 0 帧：停在 FadeIn alpha=43 的
+    /// 暗帧；点块按钮后停在 FadeOut 中间/全黑；`Ready→Armed` 也要等下一个事件（第一下点击被吞）。
+    /// 修后：FadeIn 6 帧 + 管理器 2→3 一帧全部由 busy 保活；切块全过程逐帧 alpha 如原版
+    /// （255→212→…→39→**0**→**0**→0→43→…→216→255），Dispatch 不再弹回 255，
+    /// 新块只在 dispatch 后出现（PLACE 标题从 Pap000i 换到 Pap001i）。
+    #[test]
+    fn real_map_busy_drives_fade_frames_and_block_switch_never_sticks_dark() {
+        use crate::modes::map::{MapPhase, MapRole};
+        let Ok(assets) = assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let src = "IDS0001:{\n\\TimeSet(12:00)\nw098 = 2\n@1(\nBEFORE\n@@)\n\\Exit(1)\n@1(\nAFTER\n@@)\n}/";
+        let mut scene = map_scene_with_assets(src, assets);
+        scene.advance();
+        assert!(scene.map.is_some(), "\\Exit(1) → map");
+        assert_eq!(scene.map.as_ref().unwrap().phase(), MapPhase::FadeIn);
+        assert!(scene.busy(), "进图 FadeIn：淡入只在 tick 里推进 → busy 必须为 true（修前这里就是 false）");
+
+        // ── ① 进场淡入：只靠 busy() 驱动的帧循环 ──
+        let mut entry: Vec<(MapPhase, u8)> = Vec::new();
+        let mut guard = 0;
+        while scene.busy() && guard < 100 {
+            let m = scene.map.as_ref().unwrap();
+            entry.push((m.phase(), m.fade_alpha()));
+            scene.tick(0.017);
+            guard += 1;
+        }
+        assert_eq!(guard, 7, "FadeIn 6 帧(17ms/帧) + 管理器 Ready→Armed 1 帧，全部由 busy 保活");
+        assert_eq!(
+            entry.iter().map(|e| e.1).collect::<Vec<_>>(),
+            vec![0u8, 43, 86, 130, 173, 216, 255],
+            "逐帧 alpha：0→43→86→130→173→216→(第 6 帧到 100ms)255；修前进图后只有 alpha=43 一帧"
+        );
+        assert!(entry[..6].iter().all(|e| e.0 == MapPhase::FadeIn));
+        assert_eq!(entry[6].0, MapPhase::Armed);
+        let m = scene.map.as_ref().unwrap();
+        assert!(m.is_ready(), "循环结束时已 Armed + 管理器 Armed（不需要先点一下鼠标）");
+        assert!(!scene.busy(), "静止交互态才允许睡眠");
+
+        // ── ② 点击换块按钮 1（BLOCK2）：只靠 busy() 驱动的帧循环 ──
+        // docs/164：真窗口是 PointerDown → PointerUp → 下一帧 poll（tick(0.0) 不推进淡出毫秒）。
+        let (x1, y1) = map_button_point(&scene, 1);
+        let (x2, y2) = map_button_point(&scene, 2);
+        scene.handle(InputEvent::PointerMove { x: x1, y: y1 });
+        map_left_click(&mut scene, x1, y1);
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert_eq!(m.phase(), MapPhase::FadeOut);
+            assert_eq!(m.pending(), Some(crate::modes::map::MapPending::Block(1)));
+            assert_eq!(m.block(), 0, "淡出期间还是旧块");
+            assert_eq!(m.place_resource(), Some("Pap000i.t32"));
+        }
+        assert!(scene.busy(), "FadeOut 开始 → busy 必须为 true（修前在此停住 → 卡暗屏）");
+        // 淡出期间连续点别的块按钮/确认 → 一律无效（不改 pending / 不抢焦点）。
+        let focus_before = scene.map.as_ref().unwrap().focus();
+        // docs/164：淡出期间连按下/松开别的块按钮也被相位闸门吞掉（不只是合成 Click）。
+        scene.handle(InputEvent::PointerDown { x: x2, y: y2 });
+        scene.handle(InputEvent::PointerUp { x: x2, y: y2 });
+        scene.handle(InputEvent::Confirm);
+        assert_eq!(scene.map.as_ref().unwrap().pending(), Some(crate::modes::map::MapPending::Block(1)));
+        assert_eq!(scene.map.as_ref().unwrap().focus(), focus_before);
+        // 逐帧记录（帧首状态）：(phase, alpha, block, place, text_visible)
+        let mut seen: Vec<(MapPhase, u8, u32, Option<String>, bool)> = Vec::new();
+        let mut guard = 0;
+        while scene.busy() && guard < 100 {
+            let m = scene.map.as_ref().unwrap();
+            assert!(!m.in_menu(), "本测试没有 Esc");
+            seen.push((m.phase(), m.fade_alpha(), m.block(), m.place_resource().map(str::to_owned), m.text_visible()));
+            scene.tick(0.017);
+            guard += 1;
+        }
+        assert_eq!(guard, 14, "淡出 6 帧 + Dispatch 1 帧 + 新块淡入 6 帧 + Ready→Armed 1 帧");
+        assert_eq!(
+            seen.iter().map(|e| e.0).collect::<Vec<_>>(),
+            vec![
+                MapPhase::FadeOut, MapPhase::FadeOut, MapPhase::FadeOut, MapPhase::FadeOut, MapPhase::FadeOut,
+                MapPhase::FadeOut, MapPhase::Dispatch, MapPhase::FadeIn, MapPhase::FadeIn, MapPhase::FadeIn,
+                MapPhase::FadeIn, MapPhase::FadeIn, MapPhase::FadeIn, MapPhase::Armed,
+            ],
+            "相位序列：FadeOut×6 → Dispatch×1 → FadeIn×6 → Armed"
+        );
+        assert_eq!(
+            seen.iter().map(|e| e.1).collect::<Vec<_>>(),
+            vec![255u8, 212, 169, 125, 82, 39, 0, 0, 43, 86, 130, 173, 216, 255],
+            "逐帧 alpha：淡出 255→…→39→(100ms)Dispatch=**0**；dispatch 帧新块 FadeIn 0；再 43→…→216→255。\
+             修前 Dispatch 返回 255 → 淡到黑后整屏弹亮一帧（BGM 等待时 200ms），即「闪一下/不连贯」"
+        );
+        assert!(seen[6].0 == MapPhase::Dispatch && seen[6].1 == 0, "Dispatch 期间 alpha 必须是 0，不是 255");
+        assert_eq!(
+            seen.iter().map(|e| e.2).collect::<Vec<_>>(),
+            vec![0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1],
+            "块号只在 Dispatch→sub_4110C0 那一帧（第 7 帧）由 0 → 1"
+        );
+        let places: Vec<Option<&str>> = seen.iter().map(|e| e.3.as_deref()).collect();
+        assert!(
+            places[..7].iter().all(|p| *p == Some("Pap000i.t32")),
+            "淡出+Dispatch 帧还是旧块 PLACE：{places:?}"
+        );
+        assert!(
+            places[7..].iter().all(|p| *p == Some("Pap001i.t32")),
+            "重建后（第 7 帧起）PLACE 换成 BLOCK2 的 Pap001i.t32，且与其它层同 alpha 淡入：{places:?}"
+        );
+        assert!(seen[..13].iter().all(|e| !e.4), "FadeIn/FadeOut/Dispatch 期间文字层 Show(0) 不画");
+        assert!(seen[13].4, "Armed 才显示 COM/说话人");
+        let m = scene.map.as_ref().unwrap();
+        assert_eq!(m.block(), 1);
+        assert_eq!(m.phase(), MapPhase::Armed);
+        assert!(m.is_ready());
+        assert_eq!(m.manager_state(), crate::modes::map::MapButtonState::Armed);
+        assert!(!scene.busy(), "新块 Armed/Armed → 睡眠");
+    }
+
+    /// ★ docs/166 §1：有 BGM 的 0220 → 选事件（真 `0220.scn` 尾部 + 替身 BGM 通道）：
+    /// 只按 `busy()` 驱动帧循环也必须自己走完「淡出 100ms（与 BGM 淡出 200ms 并行）→ 等
+    /// 0x4741 → Selected → 出栈回 ADV」。逐帧 alpha 不允许在淡到 0 之后回弹到 255；整段
+    /// 没有一帧停在 Armed/亮帧上，也没有停在变暗帧上不动。
+    #[test]
+    fn real_0220_map_busy_drives_bgm_event_fade_to_adv_without_bright_pop_or_stuck_dark() {
+        use crate::modes::map::MapPhase;
+        let Some(mut scene) = real_0220_tail_scene() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        scene.advance();
+        assert!(scene.busy(), "进图 FadeIn → busy");
+        let mut guard = 0;
+        while scene.busy() && !scene.menu.is_open() && guard < 60 {
+            scene.tick(0.017);
+            guard += 1;
+        }
+        assert_eq!(guard, 7, "进场淡入 6 帧 + 管理器 1 帧");
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert!(m.is_ready());
+            assert!(m.bgm_playing(), "0220 的 BGM_A20 已起播（替身通道）");
+        }
+        // docs/164：不透明像素 + PointerDown/PointerUp（+ tick(0.0) 只跑 poll 状态机）。
+        let (x5, y5) = map_button_point(&scene, 5);
+        scene.handle(InputEvent::PointerMove { x: x5, y: y5 });
+        map_left_click(&mut scene, x5, y5);
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert_eq!(m.phase(), MapPhase::FadeOut);
+            assert!(m.bgm_fade_pending(), "事件 + BGM 在播 → 4417");
+        }
+        assert!(scene.busy(), "淡出 + BGM 等待期间 busy 必须保活帧循环");
+        let mut seen: Vec<(MapPhase, u8, bool)> = Vec::new();
+        let mut guard = 0;
+        while scene.map.is_some() && guard < 100 {
+            assert!(scene.busy(), "第 {guard} 帧：地图淡出/等 BGM 期间 busy 不得提前变 false");
+            let m = scene.map.as_ref().unwrap();
+            seen.push((m.phase(), m.fade_alpha(), m.bgm_fade_pending()));
+            scene.tick(0.017);
+            guard += 1;
+        }
+        assert!(scene.map.is_none(), "帧循环把地图推到 Selected 并出栈（修前卡在 FadeOut/Dispatch 暗屏）");
+        assert_eq!(guard, 12, "6 帧画面淡出到 Dispatch + 再 6 帧（总 204ms ≥ 200ms BGM 淡出）→ 0x4741 → Selected");
+        assert_eq!(
+            seen.iter().map(|e| e.1).collect::<Vec<_>>(),
+            vec![255u8, 212, 169, 125, 82, 39, 0, 0, 0, 0, 0, 0],
+            "淡出 255→…→39→Dispatch 0×6（等 BGM 的 6 帧全是 0，不是 255 的回弹亮屏）"
+        );
+        assert!(seen[..6].iter().all(|e| e.0 == MapPhase::FadeOut));
+        assert!(seen[6..].iter().all(|e| e.0 == MapPhase::Dispatch));
+        assert!(seen[6..].iter().all(|e| e.2), "进入 Dispatch 后仍等 4417（BGM 淡出未到 200ms）");
+        assert_eq!(scene.driver.audio().unwrap().bgm_stops, 2, "尾部 \\BGM(0) 1 + 本次 SetFadeOut 1；0x4741 的 Stop 不重复 stop");
+        assert!(!scene.driver.script_name().is_empty(), "已跳进所选事件的 ID 剧本");
+    }
+
+    /// ★ docs/166 §1：淡入期按 Esc（`4416` 锁存）→ 只有 `tick` 能把它推到菜单；菜单开着
+    /// `busy()` 由菜单自己保活；菜单关闭后回地图 Armed（不重播淡入），此时才允许睡眠。
+    #[test]
+    fn real_0220_map_busy_keeps_esc_latch_alive_through_fade_in_and_menu_return() {
+        use crate::modes::map::MapPhase;
+        let Some(mut scene) = real_0220_tail_scene() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        scene.advance();
+        scene.tick(0.017);
+        assert_eq!(scene.map.as_ref().unwrap().fade_alpha(), 43);
+        scene.handle(InputEvent::Cancel); // 淡入期 Esc：只写 this+4416，不开菜单
+        assert!(!scene.menu.is_open(), "淡入期 Esc 只锁存，不立即弹菜单");
+        assert!(scene.map.as_ref().unwrap().esc_latched());
+        assert!(scene.busy(), "锁存的 4416 要等 phase 2 的下一帧 tick 消费 → busy 必须为 true");
+        let mut guard = 0;
+        while scene.busy() && !scene.menu.is_open() && guard < 60 {
+            scene.tick(0.017);
+            guard += 1;
+        }
+        assert!(scene.menu.is_open(), "淡入完成后第一个 phase 2 Update 消费 4416 → Menu → 宿主开暂停菜单");
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert_eq!(m.phase(), MapPhase::Armed);
+            assert_eq!(m.fade_alpha(), 255, "Esc 开菜单不走淡出；地图保持 Armed/满 alpha");
+            assert!(m.in_menu());
+            // 锁存在 `sub_410CA0` phase 2 的入口就被消费（先于 `sub_401CD0` 轮询）→ 管理器停在
+            // Ready(2)，菜单开着期间地图不 Update；关菜单后的第一帧轮询 2→3 才 Armed。
+            assert_eq!(
+                m.manager_state(),
+                crate::modes::map::MapButtonState::Ready,
+                "4416 在轮询前被消费 → 管理器仍 Ready，回地图第一帧才 3"
+            );
+        }
+        assert!(scene.busy(), "菜单自己的入场/退场动画保活");
+        // 菜单开着：地图不 Update（相位/alpha 冻结），BGM 照旧播（sub_412290 不碰 this+16）。
+        let before = scene.map.as_ref().unwrap().fade_elapsed_ms();
+        scene.tick(0.016);
+        assert_eq!(scene.map.as_ref().unwrap().fade_elapsed_ms(), before);
+        assert!(scene.driver.audio().unwrap().is_bgm_playing(), "Esc 期间 BGM_A20 继续播");
+        // 关菜单（等价原版菜单出栈）→ 下一次 tick 走 sub_412470 的菜单返回 + 地图 Update。
+        scene.menu.close();
+        scene.menu_open = scene.menu.is_open();
+        assert!(!scene.menu_open);
+        assert!(scene.map.is_some(), "菜单关闭后地图仍在");
+        scene.tick(0.016);
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert!(!m.in_menu(), "sync_map_bgm 已跑过 on_menu_return");
+            assert_eq!(m.phase(), MapPhase::Armed);
+            assert!(m.is_ready(), "返回后可立即继续交互");
+            assert!(m.bgm_playing(), "4417 在 Esc 时是 0（未静音）→ 不重开，原曲没停过");
+        }
+        assert!(!scene.busy(), "回地图 Armed/Armed → 允许睡眠");
+        assert_eq!(scene.driver.audio().unwrap().counts().0, 1, "重开次数 0：全程只 Init 起播过一次");
+    }
+
     /// ★ docs/156：真剧本 `0220.scn` 末尾 `w010 = 41` → 进 map 时 `0x40ED80` 按
     /// `adv_sound.tbl [ADV_BGM]` 查得 `BGM_A20.wav` → 起播（共享 BGM 通道、loop、无淡入）；
     /// 选事件时 `4417` + `SetFadeOut(200)`，等满 200ms 才派发。
@@ -23678,14 +24689,11 @@ mod map_mode_tests {
             assert_eq!(ch.test_only_last_bgm_fade_out_ms(), Some(200), "SetFadeOut(sub_4121F0(200)) 配到通道");
         }
         tick_map_to_ready(&mut scene);
-        let plan = scene.map.as_ref().unwrap().sprites();
-        let b5 = plan
-            .iter()
-            .find(|s| s.role == crate::modes::map::MapRole::Button(5))
-            .expect("BLOCK1 事件按钮 5");
-        let (x5, y5) = (b5.x as f32 + b5.w as f32 / 2.0, b5.y as f32 + b5.h as f32 / 2.0);
+        // docs/164：不透明像素 + PointerDown/PointerUp（+ tick(0.0) 只跑 poll 状态机，
+        // 不吃淡出毫秒 → 后续逐帧 alpha 仍是 255→212→…→39→0 的 12 帧序列）。
+        let (x5, y5) = map_button_point(&scene, 5);
         scene.handle(InputEvent::PointerMove { x: x5, y: y5 });
-        scene.handle(InputEvent::Click { x: x5, y: y5 });
+        map_left_click(&mut scene, x5, y5);
         {
             let map = scene.map.as_ref().expect("淡出期间地图仍在屏");
             assert_eq!(map.phase(), crate::modes::map::MapPhase::FadeOut);
@@ -23698,11 +24706,14 @@ mod map_mode_tests {
             assert_eq!(ch.current_bgm_id(), None);
             assert!(!ch.is_bgm_playing());
         }
-        // 6 个 tick 走完 100ms 淡出 → Dispatch；再 11 个 tick（187ms < 200ms）仍等；
-        // 第 18 个 tick（204ms ≥ 200ms）→ 清 4417 → sub_4110C0 派发 Selected → map 出栈。
-        for i in 0..17 {
+        // ★ docs/166：原版 `0x410D95` 的 SetFadeOut(200) 与画面 `SetEffect(2,100ms)` 在同一次
+        // Update 里发出 → 4417 的 200ms 从点击那帧起与 100ms 画面淡出**并行**计时（旧实现
+        // 等进 Dispatch 才开始扣，实际 102+204=306ms 才派发）。17ms/帧下：前 5 帧仍 FadeOut；
+        // 第 6 帧画面到 100ms → Dispatch（BGM 已过 102ms，剩 98ms）；再 5 帧仍等（剩 13ms）；
+        // 第 12 帧 BGM 到 204ms ≥ 200ms → 0x4741 清 4417 → 同一 tick 的 phase 4 派发 Selected。
+        for i in 0..11 {
             scene.tick(0.017);
-            assert!(scene.map.is_some(), "tick {i}: 还没派发（100ms 淡出 + 4417 等 200ms）");
+            assert!(scene.map.is_some(), "tick {i}: 还没派发（画面淡出 100ms 与 BGM 淡出 200ms 并行）");
         }
         {
             let map = scene.map.as_ref().unwrap();
@@ -23711,7 +24722,7 @@ mod map_mode_tests {
         }
         assert_eq!(scene.driver.audio().unwrap().bgm_stops, 2, "等待期间不重复 stop");
         scene.tick(0.017);
-        assert!(scene.map.is_none(), "第 18 个 tick → 4417 清 0 → Selected 派发 → 地图出栈回 ADV");
+        assert!(scene.map.is_none(), "第 12 个 tick（204ms≥200ms）→ 4417 清 0 → Selected 派发 → 地图出栈回 ADV");
         assert!(!scene.driver.script_name().is_empty(), "已跳到所选的 ID_0204 剧本");
     }
 
@@ -24245,6 +25256,12 @@ mod adv_state18_rat_freeze_tests {
     //! 这里全部走**真** `ADV_RAT` 表 + **真** `pvscr00.rat`（fade_in=25 / fade_out=50 / fps 60）。
     //! 无 GPU：`\Rat*` 队列由 `RatLayer::apply_without_gpu_for_test` 落地（同一个
     //! `begin_show`/`clear`/`wait`、同一份真 `.rat` 时间轴，只跳过贴图上传）。
+    //!
+    //! docs/161 追加：`\RatShow/\RatWait/\RatClear` 的状态码 22/24/23 由 `sub_420A00`
+    //! 无条件返回 ⇒ `sub_421D00` 在 `0x421EC4 jne 0x421D4F` 先结束本帧取指；
+    //! `sub_429F20` 的「成功 return 0」只回 `sub_423550`（→ `UpdateObjects`），
+    //! **不**回到取指循环 ⇒ 后面的零状态 `\TimeSet`、`\RatWait` 都不与 `\RatShow` 同帧执行。
+    //! 解冻那一帧取到的若状态码非 0（`\RatWait` 24 …），它自己占掉该帧，`@` 文本下一帧才取。
 
     use super::*;
 
@@ -24463,9 +25480,11 @@ mod adv_state18_rat_freeze_tests {
         };
         assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()]);
 
-        // 第一次 advance：消费 \RatShow(0,0,80)。它非阻塞（`!rat_held`），但驱动既有
-        // `frame_cost_of` 把 RatShow 记成状态码 22 ⇒ 这一轮返回 `FrameCost`（吃 1 帧，
-        // 与阻塞无关；阻塞时 advance_inner 在 frame_cost 判定之前就返回 RatHold）。
+        // 第一次 advance：消费 \RatShow(0,0,80)。它非阻塞（`!rat_held`），但
+        // `sub_420A00` case 30 对 `\RatShow` **无条件**返回状态码 22（与参数 1 无关，
+        // `0x420D60 mov eax,0x16`）⇒ `sub_421D00` 在 `0x421EC4 jne` 就结束本帧取指 ⇒
+        // 这一轮返回 `FrameCost`（吃 1 帧；docs/161 已确认这不是近似，而是机器码行为；
+        // 阻塞时 advance_inner 在 frame_cost 判定之前就返回 RatHold，同样结束本帧）。
         scene.advance();
         assert!(
             !scene.driver.rat_held(),
@@ -24474,10 +25493,13 @@ mod adv_state18_rat_freeze_tests {
         assert_eq!(
             scene.driver.state().lines,
             vec!["L1".to_owned()],
-            "RatShow 自己的那一帧还没取到下一句（FrameCost 22，既有口径）"
+            "RatShow 自己的那一帧还没取到下一句（FrameCost 22，sub_420A00 case 30 的返回点 0x420D60）"
         );
         assert_eq!(scene.driver.state().rat_commands.len(), 1);
-        assert!(scene.frame_cost_pending, "RatShow 的既有帧成本标记（下一帧续取）");
+        assert!(
+            scene.frame_cost_pending,
+            "RatShow 的帧成本标记：本帧取指到此为止、下一帧续取（docs/161）"
+        );
         // 下一帧：不冻结，继续取指到 L2。
         scene.advance();
         assert!(
@@ -24531,7 +25553,8 @@ mod adv_state18_rat_freeze_tests {
         let first = vec!["L1".to_owned()];
         let pages_before = scene.pages_shown;
 
-        // 第 1 次 advance：`\RatShow(0,0,80)` 非阻塞入队，但它自己的帧成本码 22 吃 1 帧
+        // 第 1 次 advance：`\RatShow(0,0,80)` 非阻塞入队，但它自己的帧成本码 22 结束
+        // 本帧取指（docs/161：`sub_420A00` case 30 无条件返回 22）
         // ⇒ 这一轮回 FrameCost（未到 \RatClear、闸门仍开）。
         scene.advance();
         assert!(
@@ -24591,5 +25614,677 @@ mod adv_state18_rat_freeze_tests {
             scene.rat_layer.active_slots().is_empty(),
             "fade_out 的同一拍 Show(0) ⇒ 对象不再可绘制"
         );
+    }
+
+    /// ★ docs/161：`\RatShow(0,1,80)` 后面的**零状态指令**（`\TimeSet`）不在同一帧执行。
+    ///
+    /// 机器码链（`GA_chs_window.c`）：
+    /// * `sub_420A00` 的 case 30（`\RatShow`，`:25632`）→ `return 22`（`0x420D60` 无条件）；
+    /// * `sub_421D00` 的 `\` 分支 `0x421EB4 call 0x420A00 / 0x421EC4 test eax,eax /
+    ///   0x421EC6 jne 0x421D4F` ⇒ **在 `sub_429F20` 运行之前**取指循环就已 `return 0`；
+    /// * `sub_429F20` 的「成功 `return 0`」返回给 `sub_427660` → `sub_423550`（只用来
+    ///   决定 `if (!v4) goto LABEL_10`）→ `sub_42B930`，**从不回到取指循环**。
+    /// ⇒ 同帧不会继续吃 `\TimeSet`；冻结解除后的下一帧才取它（和随后的 `@1(L2)`）。
+    #[test]
+    fn zero_status_after_blocking_rat_show_waits_for_unfreeze() {
+        let src = concat!(
+            "IDS0001:{\n",
+            "@1(\nL1\n@@)\n",
+            "\\RatShow(0,1,80)\n",
+            "\\TimeSet(12:30)\n",
+            "@1(\nL2\n@@)\n",
+            "@1(\nL3\n@@)\n",
+            "}/",
+        );
+        let Some(mut scene) = make_scene_with_real_rat_layer(src) else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()]);
+        assert_eq!(scene.driver.state().time_minutes, None, "前提：还没执行过 \\TimeSet");
+
+        scene.advance();
+        assert!(scene.driver.rat_held(), "\\RatShow(0,1,80) 关闸门");
+        assert_eq!(
+            scene.driver.state().time_minutes, None,
+            "同帧不执行后面的零状态 \\TimeSet：取指在 sub_420A00 返回 22 时就停了"
+        );
+        assert_eq!(scene.driver.state().rat_commands.len(), 1);
+        assert_eq!(apply_queued_rat_commands_without_gpu(&mut scene), 1);
+        assert_eq!(scene.rat_layer.anim_flag(), 1);
+
+        for frame in 1..=25u32 {
+            scene.tick(0.016);
+            assert!(scene.driver.rat_held(), "第 {frame} 帧：未到 fade_in");
+            assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()]);
+            assert_eq!(
+                scene.driver.state().time_minutes, None,
+                "第 {frame} 帧：冻结期间 \\TimeSet 不许提前生效"
+            );
+            assert_eq!(scene.rat_layer.counter(0), 0);
+        }
+        // 第 26 帧：真 pvscr00 到 fade_in → 0x4845 → counter 1 ≥ ceiling 1 → 放行 →
+        // 同一个 advance_inner 里按顺序吃 \TimeSet（零状态）再取 @1(L2)。
+        scene.tick(0.016);
+        assert_eq!(
+            scene.driver.state().time_minutes,
+            Some(12 * 60 + 30),
+            "解冻后 \\TimeSet(12:30) 才生效（与 @1(L2) 同一次 advance）"
+        );
+        assert_eq!(scene.driver.state().lines, vec!["L2".to_owned()]);
+        assert!(!scene.driver.rat_held());
+        assert_eq!(scene.rat_layer.counter(0), 1);
+    }
+
+    /// ★ docs/161：`\RatShow(0,1,80)` 后紧跟 `\RatWait(0,1)`（docs/157 §五残余 1 的
+    /// 「永不释放」疑点）——原版不会同帧执行 `\RatWait`，**放行后的下一帧**才取到它；
+    /// 它清掉 `anim_flag`（此时已由 0x4845 清 0）、写 ceiling=3、状态码 24 自己占掉
+    /// 那一帧（`FrameCost`），**再下一帧**才轮到 `@1(L2)`。全程无死锁。
+    #[test]
+    fn rat_wait_after_blocking_rat_show_runs_only_after_unfreeze_and_costs_its_own_frame() {
+        let src = concat!(
+            "IDS0001:{\n",
+            "@1(\nL1\n@@)\n",
+            "\\RatShow(0,1,80)\n",
+            "\\RatWait(0,1)\n",
+            "@1(\nL2\n@@)\n",
+            "@1(\nL3\n@@)\n",
+            "}/",
+        );
+        let Some(mut scene) = make_scene_with_real_rat_layer(src) else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let l1 = vec!["L1".to_owned()];
+        scene.advance();
+        assert!(scene.driver.rat_held());
+        assert_eq!(scene.driver.state().lines, l1, "只取到 \\RatShow，后面的 \\RatWait 同帧不取");
+        assert_eq!(
+            scene.driver.state().rat_commands.len(),
+            1,
+            "队列里只有 \\RatShow；\\RatWait 还没入队"
+        );
+        assert_eq!(apply_queued_rat_commands_without_gpu(&mut scene), 1);
+        assert_eq!(scene.rat_layer.anim_flag(), 1);
+        assert_eq!(scene.rat_layer.ceiling(0), 1);
+
+        for frame in 1..=25u32 {
+            scene.tick(0.016);
+            assert!(scene.driver.rat_held(), "第 {frame} 帧：未到 fade_in");
+            assert_eq!(scene.driver.state().lines, l1, "第 {frame} 帧：\\RatWait 还没被取到");
+            assert_eq!(
+                scene.driver.state().rat_commands.len(),
+                0,
+                "第 {frame} 帧：冻结期间不取指 ⇒ 队列里也没有新的 \\RatWait"
+            );
+            assert_eq!(scene.rat_layer.anim_flag(), 1, "第 {frame} 帧：anim_flag 仍为 1");
+            assert_eq!(scene.rat_layer.ceiling(0), 1, "第 {frame} 帧：ceiling 仍为 1");
+            assert!(scene.rat_layer.waiting());
+        }
+
+        // 第 26 帧：fade_in 的 0x4845 → counter 1 ≥ ceiling 1 → sub_423FD0 放行。
+        // 解冻后的取指先读到 `\RatWait(0,1)`（状态码 24 ⇒ 本帧到此为止），
+        // **同一 tick 不得再取 `@1(L2)`**（原版 sub_421D00 一帧只调一次）。
+        scene.tick(0.016);
+        assert!(!scene.driver.rat_held(), "0x4845 已放行");
+        assert_eq!(
+            scene.driver.state().lines, l1,
+            "第 26 帧只取到 \\RatWait（状态码 24 结束本帧），@1(L2) 留到下一帧"
+        );
+        assert_eq!(scene.rat_layer.counter(0), 1);
+        assert_eq!(scene.rat_layer.ceiling(0), 0, "到点清 ceiling");
+        assert_eq!(scene.rat_layer.anim_flag(), 0, "到点清 anim_flag");
+        assert!(scene.frame_cost_pending, "\\RatWait 的帧成本：下一帧续取");
+        assert_eq!(scene.driver.state().rat_commands.len(), 1, "\\RatWait 已入队");
+        assert_eq!(apply_queued_rat_commands_without_gpu(&mut scene), 1, "落地 \\RatWait");
+        assert_eq!(scene.rat_layer.ceiling(0), 3, "\\RatWait(0,1)：N!=0 ⇒ ceiling=3");
+        assert_eq!(scene.rat_layer.anim_flag(), 0, "\\RatWait 清全局 anim_flag（已为 0）");
+        assert!(!scene.driver.rat_held(), "\\RatWait 不关闸门");
+
+        // 第 27 帧：帧成本到期 → 取 @1(L2)。没有死锁。
+        scene.tick(0.016);
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L2".to_owned()],
+            "\\RatWait 自己占掉第 26 帧后，第 27 帧才到 L2"
+        );
+        assert!(!scene.driver.rat_held());
+        assert!(!scene.frame_cost_pending);
+    }
+
+    /// ★ docs/161：**非阻塞** `\RatShow(0,0,80)` 之后紧跟的零状态 `\TimeSet(12:30)`
+    /// 也不在同一个 `advance()` 里执行 —— `sub_420A00` case 30 对参数 1 == 0 同样
+    /// `return 22`（看的是「哪条指令」，不是 animate），`sub_421D00` 一样在该处停。
+    /// 下一次 `advance()`（对应下一帧）才一并吃 `\TimeSet` 并取到 `@1(L2)`。
+    /// （`sub_429F20` 的「成功 return 0」是 `sub_427660` 的返回值，不进取指循环。）
+    #[test]
+    fn zero_status_after_non_blocking_rat_show_waits_for_next_frame() {
+        let src = concat!(
+            "IDS0001:{\n",
+            "@1(\nL1\n@@)\n",
+            "\\RatShow(0,0,80)\n",
+            "\\TimeSet(12:30)\n",
+            "@1(\nL2\n@@)\n",
+            "}/",
+        );
+        let Some(mut scene) = make_scene_with_real_rat_layer(src) else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        scene.advance();
+        assert!(!scene.driver.rat_held(), "animate=0：不关闸门");
+        assert!(scene.frame_cost_pending, "状态码 22 ⇒ 本帧取指到此为止");
+        assert_eq!(
+            scene.driver.state().time_minutes, None,
+            "同一次 advance 不得继续执行 \\TimeSet（sub_429F20 return 0 不回取指循环）"
+        );
+        assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()]);
+        assert_eq!(scene.driver.state().rat_commands.len(), 1);
+
+        // 下一帧：零状态 \TimeSet 与 @1(L2) 在同一次 advance 里顺序执行。
+        scene.advance();
+        assert_eq!(scene.driver.state().time_minutes, Some(12 * 60 + 30));
+        assert_eq!(scene.driver.state().lines, vec!["L2".to_owned()]);
+        assert!(!scene.driver.rat_held());
+    }
+}
+
+#[cfg(test)]
+mod restore_only_map_load_tests {
+    //! docs/162：type=5 读档（快照尾 `[452]=5` → `sub_416030` 发 `{5,1,1,1}` → `sub_40EB70`
+    //! map Init `payload!=0`）的 **restore-only** 路径（无 GPU、真资产）。
+    //!
+    //! 原版 type=5 不建 ADV 节点：不跑 `sub_422700`（不写 tail[452]），不跑 `sub_421D00`
+    //! （不取指），不跑 `sub_41C920`/`sub_42A670`（不 restore var1/var2）。我方对应：
+    //! `AdvSession::prepare_adv_driver(.., restore_only_for_map = true)` 只按 `ProgressSave`
+    //! 恢复状态（flags / 镜像变量 / 时钟 / 记录），`initial_adv == None`；随后按 `[456]` 进 map。
+    use super::*;
+    use crate::modes::title::saveload::{make_minimal_progress_snapshot, LoadedSaveGame};
+
+    fn put_word(dst: &mut [u8], off: usize, v: u32) {
+        dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// 合成一份 GAP0 存档：`tail=[452,456]`、`state28=[w098,w102,w101,state[3],state[4],state[5],state[6]]`。
+    ///
+    /// 快照变量布局（原版 `sub_415B00` 整段拷 `0x1CC`）：
+    /// `unknown_146` = 快照 +328 → w004..w013；`unknown_16e[0..40]` = 快照 +368 → w014..w023；
+    /// `w010` = 快照 +352 = `unknown_146[24..28]`（地图 BGM 的 ADV_BGM ordinal key）。
+    fn synth_loaded(
+        tail: [u32; 2],
+        state28: [u32; 7],
+        clock_minutes: Option<i32>,
+        flags: &[usize],
+        var1: Vec<u8>,
+        var2: Vec<u8>,
+    ) -> LoadedSaveGame {
+        use fmt_save::{SaveProgressMark, SaveTime};
+        let mark = SaveProgressMark {
+            chapter: state28[0],
+            summary_key: state28[1],
+            scene_no: state28[2],
+        };
+        let mut progress = make_minimal_progress_snapshot(SaveTime::default(), 12, mark, flags);
+        progress.unknown_18 = state28;
+        progress.record.unknown_tail_u32 = tail;
+        for (i, v) in [
+            0x1111_0004u32,
+            0x1111_0005,
+            0x1111_0006,
+            0x1111_0007,
+            0x1111_0008,
+            0x1111_0009,
+            0x2222_000a,
+            0x2222_000b,
+            0x2222_000c,
+            0x2222_000d,
+        ]
+        .iter()
+        .enumerate()
+        {
+            put_word(&mut progress.record.unknown_146, i * 4, *v);
+        }
+        for (i, v) in [
+            0x3333_000eu32,
+            0x3333_000f,
+            0x3333_0010,
+            0x3333_0011,
+            0x3333_0012,
+            0x3333_0013,
+            0x3333_0014,
+            0x3333_0015,
+            0x3333_0016,
+            0x3333_0017,
+        ]
+        .iter()
+        .enumerate()
+        {
+            put_word(&mut progress.record.unknown_16e, i * 4, *v);
+        }
+        // w010（快照 +352）→ 地图 BGM 选择用（docs/156）。
+        put_word(&mut progress.record.unknown_146, 24, 41);
+        progress.record.var1 = var1;
+        progress.record.var2 = var2;
+        let mut trailer = progress.trailer().unwrap_or_default();
+        trailer.set_clock_minutes(clock_minutes);
+        // blob：w024..w026 → blob[0..12]；w103 → blob[12..16]。
+        trailer.blob[0..4].copy_from_slice(&0x4444_0018u32.to_le_bytes());
+        trailer.blob[4..8].copy_from_slice(&0x4444_0019u32.to_le_bytes());
+        trailer.blob[8..12].copy_from_slice(&0x4444_001au32.to_le_bytes());
+        trailer.blob[12..16].copy_from_slice(&0x5555_0103u32.to_le_bytes());
+        // 6×48B 记录：w027 ← record[0] 字段 0；w082 ← record[5] 字段 0（`vm_bindings` FIELDS）。
+        trailer.records[0][0..4].copy_from_slice(&0x6666_001bu32.to_le_bytes());
+        trailer.records[5][0..4].copy_from_slice(&0x7777_0052u32.to_le_bytes());
+        progress.set_trailer(&trailer);
+        // 经 GAP0 字节往返（同真实写盘 → 读盘）。
+        let bytes = progress.to_bytes();
+        let progress = fmt_save::ProgressSave::parse(&bytes).expect("GAP0 往返解析");
+        LoadedSaveGame {
+            slot: 6,
+            time: progress.time,
+            target_scene_id: Some(2),
+            progress: Box::new(progress),
+            flg_popcount: 0,
+            path: std::path::PathBuf::from("_tmp/impl-type5-direct-restore/synthetic.sav"),
+        }
+    }
+
+    fn scene_from_driver(
+        driver: adv_driver::AdvDriver,
+        assets: Option<assets_source::Assets>,
+        loaded_progress: Option<&fmt_save::ProgressSave>,
+    ) -> AdvScene {
+        let layout = ui_layout::UiLayout {
+            windows: Vec::new(),
+            missing: Vec::new(),
+        };
+        let exit_handle = rt_gfx::App::new("test", (1, 1)).exit_handle();
+        let mut scene = AdvScene::new_with_exit4_policy_opt(
+            layout,
+            GameMode::Story,
+            None,
+            driver,
+            None,
+            assets,
+            None,
+            None,
+            None,
+            rat_layer::RatLayer::new(),
+            None,
+            None,
+            exit_handle,
+            None,
+            Exit4Policy::CleanExit,
+        );
+        if let Some(p) = loaded_progress {
+            scene.save_data.load_from(p);
+        }
+        scene
+    }
+
+    /// ★ docs/162 e2e（无 GPU、真资产）：存档 `tail=[5,2]` → 标题读档路由 → restore-only →
+    /// map block==2（取 `[456]` 而非 `state[3]=3`）；VM/时钟/变量/flags/记录与存档一致，
+    /// **没有任何 advance 副作用**（`initial_adv == None`、无台词、VM 未定位场景、tick 后也不变），
+    /// tail 仍 `[5,2]`（`sub_422700` 不跑）。
+    #[test]
+    fn type5_loaded_save_restores_state_only_and_enters_tail_456_block() {
+        let Ok(assets) = assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let state28 = [2u32, 21, 241, 3, 1, 4, 5]; // state[0]=2→tbi_02；state[3]=3（故意≠[456]=2）
+        let saved_minutes = 2 * 1440 + 14 * 60 + 30; // day2 14:30
+        let loaded = synth_loaded(
+            [5, 2],
+            state28,
+            Some(saved_minutes),
+            &[1, 5, 9, 300],
+            Vec::new(),
+            Vec::new(),
+        );
+
+        // ① 标题读档路由（`StartAdv` / `OverlayLoadSave` 两路共用的纯函数）：[5,2] → Some(2)。
+        assert_eq!(
+            crate::modes::title::loaded_save_returns_to_map(&loaded.progress),
+            Some(2),
+            "title 读档路由：tail[452]==5 → 回 map [456]=2"
+        );
+        assert_eq!(loaded.progress.unknown_18[3], 3, "state[3]=3 与 [456]=2 故意不同");
+
+        // ② restore-only 驱动准备（= `AdvSession::start(.., restore_only_for_map = true)` 的生产路径）。
+        let (driver, initial_adv) =
+            AdvSession::prepare_adv_driver(None, Some(&loaded), true).expect("type=5 restore-only 驱动准备");
+        assert!(
+            initial_adv.is_none(),
+            "type=5 不得 advance：没有首屏 Advance 可喂（原版不跑 sub_421D00）"
+        );
+        assert_eq!(
+            driver.snapshot_tail(),
+            [5, 2],
+            "sub_422700 不跑：tail 保持 [5,2]（不得被改成 [1,2]）"
+        );
+        // 时钟（SaveData+0x278 三字节 / trailer.word+byte）。
+        let clock = driver.clock();
+        assert_eq!(
+            (clock.day, clock.hour, clock.minute),
+            (2, 14, 30),
+            "全局时钟必须从 trailer 恢复"
+        );
+        assert_eq!(driver.state().time_minutes, Some(saved_minutes));
+        // flags：仅存档置位的；VM 的 flg#### 变量同步。
+        let flg = driver.export_save_flags();
+        for b in [1usize, 5, 9, 300] {
+            assert_eq!(
+                flg[b / 8] & (1 << (b % 8)),
+                1 << (b % 8),
+                "flag {b} 应置位"
+            );
+        }
+        assert_eq!(flg[2 / 8] & (1 << (2 % 8)), 0, "未存的 flag2 不得被置位");
+        assert_eq!(driver.var("flg0001"), 1);
+        assert_eq!(driver.var("flg0300"), 1);
+        assert_eq!(driver.var("flg0002"), 0);
+        // 快照变量 w004..w118 / blob / 6×48B 记录 / head28（= sub_415B00 恢复的 live SaveData）。
+        assert_eq!(driver.var("w004"), 0x1111_0004);
+        assert_eq!(driver.var("w005"), 0x1111_0005);
+        assert_eq!(
+            driver.char_fallback_slots()[1],
+            0x05,
+            "CHAR 回落快照 +328+4*slot ← w005 低字节"
+        );
+        assert_eq!(driver.var("w010"), 41, "w010=41（地图 BGM 选择）");
+        assert_eq!(driver.var("w023"), 0x3333_0017);
+        assert_eq!(driver.var("w024"), 0x4444_0018);
+        assert_eq!(driver.var("w026"), 0x4444_001a);
+        assert_eq!(driver.var("w027"), 0x6666_001b);
+        assert_eq!(driver.var("w082"), 0x7777_0052);
+        assert_eq!(driver.var("w103"), 0x5555_0103);
+        assert_eq!(driver.var("w098"), 2);
+        assert_eq!(driver.var("w102"), 21);
+        assert_eq!(driver.var("w101"), 241);
+        assert_eq!(driver.script_state_28(), state28, "28B 状态原样（含 state[3]=3）");
+        // 没有任何 ADV 取指 / 起播副作用。
+        assert_eq!(driver.current_scene(), None, "type=5 不建 ADV 节点：VM 不定位场景");
+        assert_eq!(driver.current_line(), None, "没有取指");
+        assert_eq!(driver.pc(), 0);
+        assert!(driver.script_name().is_empty(), "不读/不载剧本");
+        assert!(driver.state().lines.is_empty(), "不得取到任何台词");
+        assert!(driver.jumps().is_empty(), "没有任何跳转");
+
+        // ③ 建场景（`start` 同款、initial_adv=None）→ 按 [456]=2 进 map（不看 state[3]=3）。
+        let scene = scene_from_driver(driver, Some(assets), Some(&loaded.progress));
+        let mut session = AdvSession(scene);
+        assert!(
+            session.enter_loaded_map_block(),
+            "type=5 读档必须直接打开 map（sub_40EB70 payload!=0）"
+        );
+        {
+            let map = session.0.map.as_ref().expect("map 在屏");
+            assert_eq!(map.block(), 2, "node+4964 ← snapshot[456]=2（不是 state[3]=3）");
+            assert_eq!(map.tbi_no(), 2, "state[0]=2 → tbi_02.tbl");
+            let mc = map.clock();
+            assert_eq!((mc.day, mc.hour, mc.minute), (2, 14, 30));
+            assert_eq!(map.state28()[3], 2, "map 的 28B 用 [456] 覆盖 state[3]");
+        }
+        assert_eq!(
+            session.0.driver.script_state_28(),
+            state28,
+            "driver 的 28B 原值保留（sub_40EB70 只读快照）"
+        );
+        assert_eq!(session.0.driver.snapshot_tail(), [5, 2]);
+
+        // ④ 再走若干帧：地图自己的时间轴可以动，但 ADV 一次都不取指、状态不变。
+        for _ in 0..30 {
+            session.tick(1.0 / 60.0);
+        }
+        assert!(session.0.map.is_some(), "tick 后仍在地图");
+        let after = session.0.driver.clock();
+        assert_eq!((after.day, after.hour, after.minute), (2, 14, 30), "tick 不推进 ADV 时钟");
+        assert_eq!(session.0.driver.var("w010"), 41, "tick 不改变量");
+        assert_eq!(session.0.driver.var("w101"), 241);
+        assert_eq!(session.0.driver.snapshot_tail(), [5, 2], "tick 后 tail 仍是 [5,2]");
+        assert!(session.0.driver.state().lines.is_empty(), "tick 后仍没有台词（没有 advance）");
+        assert!(session.0.driver.current_scene().is_none(), "tick 后 VM 仍未被起播");
+
+        // ⑤ 读档后（未选事件）再存档：tail 仍是 [5,2]，state28 / 时钟 / flags 与存档一致。
+        let re = session.snapshot_progress(fmt_save::SaveTime::default());
+        assert_eq!(re.record.unknown_tail_u32, [5, 2], "再存档 tail 仍是 [5,2]");
+        assert_eq!(re.unknown_18, state28, "state28 原样保留");
+        assert_eq!(
+            re.trailer().and_then(|t| t.clock_minutes()),
+            Some(saved_minutes),
+            "再存档时钟仍是 2 日 14:30"
+        );
+        assert!(re.record.flg_get(1) && re.record.flg_get(5) && re.record.flg_get(9) && re.record.flg_get(300));
+        assert!(!re.record.flg_get(2));
+    }
+
+    /// ★ docs/162：构造一份「首个 `advance()` 会改时钟/变量并取一句台词」的脚本。
+    /// restore-only 即使把这份脚本装在 driver 里也**一次都不起播/不取指**；
+    /// 对照组（起播 + 首次 advance）证明这些副作用真实存在。
+    ///
+    /// 变异：在 `restore_only_from_progress_with_script` 里 `driver.start_first(); driver.advance()` ⇒ 本条转红。
+    #[test]
+    fn restore_only_never_advances_even_if_the_loaded_script_would_mutate_state_on_first_advance() {
+        let saved_minutes = 2 * 1440 + 14 * 60 + 30;
+        let loaded = synth_loaded(
+            [5, 2],
+            [2, 21, 241, 3, 1, 4, 5],
+            Some(saved_minutes),
+            &[1, 5, 9, 300],
+            Vec::new(),
+            Vec::new(),
+        );
+        let progress = loaded.progress.as_ref();
+        let script = scn_parser::parse(concat!(
+            "IDS0001:{\n",
+            "\\TimeSet(23:59)\n",
+            "\\TimeAdd(01:00)\n",
+            "w010 = 99\n",
+            "w027 = 4242\n",
+            "w101 = 999\n",
+            "@1(\nSIDE EFFECT LINE\n@@)\n",
+            "}/",
+        ))
+        .expect("测试脚本应能解析");
+
+        // 对照组：同一份脚本 + 同一份存档恢复后，起播 + 首次 advance 确实改时钟/变量并取到台词。
+        let mut control = adv_driver::AdvDriver::new(script.clone());
+        control.apply_save_flags(&progress.record);
+        control.restore_save_mirror(progress);
+        control.restore_save_clock(progress);
+        control.start_first().expect("control start");
+        let mut adv = control.advance().expect("control advance");
+        let mut guard = 0;
+        while matches!(
+            adv,
+            adv_driver::Advance::FrameCost { .. }
+                | adv_driver::Advance::Transition { .. }
+                | adv_driver::Advance::Wait { .. }
+                | adv_driver::Advance::RatHold
+        ) && guard < 100
+        {
+            adv = control.advance().expect("control advance");
+            guard += 1;
+        }
+        assert_ne!(
+            control.state().time_minutes,
+            Some(saved_minutes),
+            "对照：\\TimeSet(23:59)+\\TimeAdd(01:00) 必须改时钟"
+        );
+        assert_eq!(control.var("w010"), 99, "对照：w010 = 99");
+        assert_eq!(control.var("w027"), 4242, "对照：w027 = 4242");
+        assert_eq!(control.var("w101"), 999, "对照：w101 = 999");
+        assert!(
+            !control.state().lines.is_empty(),
+            "对照：首次 advance 必须取到一句台词"
+        );
+
+        // restore-only：同一份「首个 advance 有副作用」的脚本装进 driver —— 但一次都不起播/不取指。
+        let restored = adv_driver::AdvDriver::restore_only_from_progress_with_script(progress, script);
+        assert_eq!(
+            restored.state().time_minutes,
+            Some(saved_minutes),
+            "时钟必须是存档值（没跑 \\TimeSet/\\TimeAdd）"
+        );
+        let rc = restored.clock();
+        assert_eq!((rc.day, rc.hour, rc.minute), (2, 14, 30));
+        assert_eq!(restored.var("w010"), 41, "w010 必须是存档快照值（没跑 w010=99）");
+        assert_eq!(
+            restored.var("w027"),
+            0x6666_001b,
+            "w027 必须是存档记录值（没跑 w027=4242）"
+        );
+        assert_eq!(restored.var("w101"), 241, "w101 必须是存档值（没跑 w101=999）");
+        assert_eq!(restored.current_scene(), None, "VM 未定位场景");
+        assert_eq!(restored.current_line(), None, "未取指");
+        assert_eq!(restored.pc(), 0);
+        assert!(
+            restored.state().lines.is_empty(),
+            "不得取到任何台词（SIDE EFFECT LINE 不得出现）"
+        );
+        assert_eq!(restored.snapshot_tail(), [5, 2], "tail 仍是 [5,2]（sub_422700 不跑）");
+    }
+
+    /// ★ docs/162 回归：`tail=[1,2]`（真实档的 `[1,block]` 形状）仍走原 ADV 读档路径 ——
+    /// `resume_plan` 定位（小档 w101→CODE 场景块）、restore 时钟、**首次 advance 一次**、tail 不变。
+    /// 以及 `sub_422700` 的写回语义（[452]=1，保留 [456]）仍可用。
+    #[test]
+    fn tail_1_block_still_takes_the_original_adv_load_path_with_first_advance() {
+        let Ok(_assets) = assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        // 小档：var2 空、w101=241 → id.tbl ID_0241 → 0260.scn 的 IDS0241；tail=[1,2]。
+        let saved_minutes = 2 * 1440 + 14 * 60 + 30;
+        let loaded = synth_loaded(
+            [1, 2],
+            [2, 21, 241, 0, 0, 4, 5],
+            Some(saved_minutes),
+            &[1, 5, 9, 300],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(
+            crate::modes::title::loaded_save_returns_to_map(&loaded.progress),
+            None,
+            "[1,2] 不是回地图 → 走 ADV"
+        );
+        let (driver, initial_adv) =
+            AdvSession::prepare_adv_driver(None, Some(&loaded), false).expect("ADV 读档原路径");
+        assert!(
+            initial_adv.is_some(),
+            "[452]=1：照常 advance 一次取首屏（小档 sub_42B730 else → sub_422560 → 首帧 sub_421D00）"
+        );
+        assert_eq!(
+            driver.snapshot_tail(),
+            [1, 2],
+            "ADV 读档 tail 仍 [1,2]（[452] 已 1，[456] 保留）"
+        );
+        assert!(driver.current_scene().is_some(), "ADV 节点已按 w101 定位到场景块");
+        let dc = driver.clock();
+        assert_eq!(
+            (dc.day, dc.hour, dc.minute),
+            (2, 14, 30),
+            "ADV 读档同样恢复时钟"
+        );
+        assert_eq!(driver.state().time_minutes, Some(saved_minutes));
+        assert_eq!(driver.var("w101"), 241, "w101 从 head28[2] 恢复");
+        assert_eq!(driver.var("w010"), 41, "快照变量照常恢复");
+
+        // `sub_422700` 写回语义（docs/158）：[452]←1、保留 [456]。
+        let mut d = adv_driver::AdvDriver::restore_only_from_progress(&loaded.progress);
+        assert_eq!(d.snapshot_tail(), [1, 2]);
+        d.note_adv_init_from_snapshot();
+        assert_eq!(d.snapshot_tail(), [1, 2], "已是 [1,2]：写回幂等");
+        let l5 = synth_loaded(
+            [5, 3],
+            [2, 21, 241, 0, 0, 4, 5],
+            None,
+            &[],
+            Vec::new(),
+            Vec::new(),
+        );
+        let mut d5 = adv_driver::AdvDriver::restore_only_from_progress(&l5.progress);
+        assert_eq!(d5.snapshot_tail(), [5, 3]);
+        d5.note_adv_init_from_snapshot();
+        assert_eq!(d5.snapshot_tail(), [1, 3], "sub_422700：[452]=1，保留 [456]=3");
+    }
+
+    /// 源码护栏（docs/162）：restore-only 分支与 driver 构造里不得出现取指/起播/restore_saved_scene/
+    /// 跑 `sub_422700` 的调用；必须走 `restore_only_from_progress` 且 `start` 必须按 [456] 进地图。
+    #[test]
+    fn restore_only_source_guard_has_no_fetch_no_advance_and_no_tail_write() {
+        let src = include_str!("mod.rs");
+        let start = src
+            .find("fn prepare_adv_driver(")
+            .expect("prepare_adv_driver 必须存在");
+        let body = &src[start..];
+        let end = body
+            .find("pub(crate) fn handle(")
+            .expect("prepare_adv_driver 位于 start 与 handle 之间");
+        let body = &body[..end];
+        let ro = body
+            .find("if restore_only_for_map {")
+            .expect("restore-only 分支必须存在");
+        let ro_body = &body[ro..];
+        let ro_end = ro_body
+            .find("return Ok((driver, None));")
+            .expect("restore-only 分支必须以 return Ok((driver, None)) 结束");
+        let ro_body = &ro_body[..ro_end];
+        for forbidden in [
+            ".advance(",
+            ".start(",
+            ".start_first(",
+            ".start_at_line(",
+            ".restore_saved_scene(",
+            "note_adv_init_from_snapshot(",
+            "pick_script(",
+            "resume_plan(",
+        ] {
+            assert!(
+                !ro_body.contains(forbidden),
+                "restore-only 分支不得出现 {forbidden}（原版 type=5 不建 ADV 节点）"
+            );
+        }
+        assert!(
+            ro_body.contains("AdvDriver::restore_only_from_progress(&loaded.progress)"),
+            "restore-only 必须走 AdvDriver::restore_only_from_progress"
+        );
+        // `start`：restore_only 时必须已有 initial_adv=None，且进 map。
+        let start_fn = &src[src.find("pub(crate) fn start(").expect("start")..];
+        let start_fn = &start_fn[..start_fn.find("fn prepare_adv_driver(").expect("prepare")];
+        assert!(start_fn.contains("Self::prepare_adv_driver(script, loaded_save.as_ref(), restore_only_for_map)"));
+        assert!(start_fn.contains("if restore_only_for_map && !session.enter_loaded_map_block()"));
+        assert!(start_fn.contains("AdvScene::new_with_exit4_policy_opt("));
+        let advs = include_str!("../../adv_driver.rs");
+        let dstart = advs
+            .find("pub(crate) fn restore_only_from_progress_with_script(")
+            .expect("restore_only_from_progress_with_script 必须存在");
+        let dbody = &advs[dstart..];
+        let dend = dbody
+            .find("pub(crate) fn restore_only_from_progress(")
+            .expect("restore_only_from_progress 紧随其后");
+        let dbody = &dbody[..dend];
+        for forbidden in [
+            ".advance(",
+            ".start(",
+            ".start_first(",
+            ".start_at_line(",
+            ".restore_saved_scene(",
+            "note_adv_init_from_snapshot(",
+        ] {
+            assert!(
+                !dbody.contains(forbidden),
+                "restore_only_from_progress_with_script 不得出现 {forbidden}"
+            );
+        }
+        for must in [
+            "driver.apply_save_flags(&progress.record);",
+            "driver.restore_save_mirror(progress);",
+            "driver.restore_save_clock(progress);",
+        ] {
+            assert!(dbody.contains(must), "restore_only 恢复缺 {must}");
+        }
     }
 }

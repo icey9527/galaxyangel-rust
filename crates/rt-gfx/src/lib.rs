@@ -99,7 +99,9 @@ pub use clock::{AutoPageSpeed, AutoPageTimer, Deadline};
 pub use input::{to_game_coords, InputEvent, Viewport};
 pub use repeat::{KeyRepeat, RepeatKey, REPEAT_DELAY_MS, REPEAT_INTERVAL_MS};
 pub use renderer::{
-    BlendMode, CapturedFrame, Rect, RenderError, Renderer, TextureId, Vertex, ViewTransform,
+    upload_cache_bytes, BlendMode, CapturedFrame, Rect, ReleaseOutcome, RenderError, Renderer,
+    TextureId, UploadCache, Vertex, ViewTransform, DEFAULT_UPLOAD_CACHE_MAX_BYTES,
+    DEFAULT_UPLOAD_CACHE_MAX_ENTRIES,
 };
 pub use window::{App, FrameFn, InputFn, SetupFn, SpriteDraw};
 

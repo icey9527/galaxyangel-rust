@@ -217,6 +217,21 @@ impl AutoLayer {
     pub(crate) fn current_frame_index(&self, name: &str) -> Option<usize> {
         self.loaded.get(name).and_then(|a| a.current_frame_index())
     }
+
+    /// 交出并清空全部 `.tan` 帧句柄（`\Exit(5)` 重置旧 ADV 节点 / `release_gpu` 用）。
+    ///
+    /// docs/163：每帧是一次 `upload_cached("名字#tan{帧号}")` = 一份引用，`TanAnim` 本身
+    /// 只存 id 不懂回收；这里逐帧交出，调用方对每个 id `free_texture` **一次**。
+    pub(crate) fn drain_textures(&mut self) -> Vec<TextureId> {
+        let mut out = Vec::new();
+        for (_, anim) in std::mem::take(&mut self.loaded) {
+            out.extend(anim.frames().iter().map(|frame| frame.id));
+        }
+        self.header_pos.clear();
+        self.failed.clear();
+        self.animating = false;
+        out
+    }
 }
 
 /// 文件名是不是 `.tan`（按扩展名判断，**不看内容**）。
@@ -242,10 +257,23 @@ fn load_one(
     }
     let bytes = assets.read_path(name).ok()?;
     let tan = fmt_tan::Tan::parse(&bytes).ok()?;
-    let mut frames = Vec::with_capacity(tan.frames.len());
-    for slice in &tan.frames {
-        let surf = fmt_image::Surface::decode(slice).ok()?;
-        let id = renderer.upload(&surf);
+    // docs/163：没有帧或没有时间轴时 `TanAnim::new` 会返回 `None`；先判空，别白 acquire 一批帧引用。
+    if tan.frames.is_empty() || tan.steps.is_empty() {
+        return None;
+    }
+    let mut frames: Vec<TanFrame> = Vec::with_capacity(tan.frames.len());
+    for (index, slice) in tan.frames.iter().enumerate() {
+        let Some(surf) = fmt_image::Surface::decode(slice).ok() else {
+            // docs/163：半途解码失败 —— 已 acquire 的帧引用要还回去，不能把半张帧表丢掉。
+            for frame in &frames {
+                renderer.free_texture(frame.id);
+            }
+            return None;
+        };
+        // docs/163：每帧一个带帧号的稳定 key（与 title 的 `.tan` 帧表同一套 key），走常驻缓存；
+        // 重置后重建 `AutoLayer` 再次懒加载时直接命中同一批 TextureId、零重传。
+        let key = crate::tex_cache::tan_frame_gpu_key(name, index);
+        let id = renderer.upload_cached(&key, &surf);
         frames.push(TanFrame {
             id,
             size: (surf.width, surf.height),

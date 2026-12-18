@@ -173,6 +173,11 @@ struct DialogScene {
     priorities: BTreeMap<String, u32>,
     /// 按钮四态变体贴图（`%sf` / `%sl` / `%sb`），键 `(base 名小写, 后缀)`。
     variant_ids: BTreeMap<(String, char), (rt_gfx::TextureId, u32, u32, bool)>,
+    /// 本场景**每一次**成功的 `load_texture`（= 一次 `upload_cached`）换来的句柄，按 acquire 顺序。
+    ///
+    /// docs/163：`ids` / `variant_ids` 是有回填 / 覆盖的查表结构（变体名恰好也是常态名时
+    /// 会覆盖 `ids` 里原来的句柄），不能拿来算引用数。释放只认这张表：每个 id 恰好一次。
+    owned: Vec<rt_gfx::TextureId>,
     /// 每帧毫秒（`rat.millis_per_frame`），0 时按 16 兜底
     ms_per_frame: u32,
     /// 入场动画停驻 tick（`rat.fade_in` = 12）
@@ -191,11 +196,12 @@ struct DialogScene {
 
 impl DialogScene {
     /// 释放已上传到 GPU 的基础贴图与四态变体贴图。
+    ///
+    /// docs/163：只按 [`Self::owned`] 释放（每次 `upload_cached` 一条）。旧实现分别遍历
+    /// `ids` 与 `variant_ids` —— 变体名回填进 `ids` 的同一个句柄会被 `free_texture` 两次，
+    /// 常驻缓存下等于把别的持有者的引用 / 缓存自持的那一份也减掉。
     fn release_gpu(&self, renderer: &mut Renderer) {
-        for id in self.ids.iter().flatten().copied() {
-            renderer.free_texture(id);
-        }
-        for &(id, _, _, _) in self.variant_ids.values() {
+        for &id in &self.owned {
             renderer.free_texture(id);
         }
     }
@@ -237,6 +243,12 @@ impl DialogScene {
         self.phase = DialogPhase::Exiting;
         self.tick = self.enter_end;
         self.remainder_ms = 0;
+        // ★ docs/167：与 `title::SceneState::begin_modal_fade_out` 同一条原版依据——
+        // 对 `pdscr04.rat` 发 `SetEffect(2)`（`sub_40DE20` `0x40DE5F`）后引擎会
+        // `sub_62092F60(btnmgr, 0)` → `sub_62093AE0` KillFocus（`0x620947EF`）。
+        // 退场淡出第一帧起不再画 `%sf`（本框是 enhancement，但用的是同一张 `.rat`
+        // 与同一套按钮状态机，不能比原版对话框多留一段焦点高亮）。
+        self.button_mgr.clear_focus();
     }
 
     /// 把相位机拉回入场第一帧并清掉按钮焦点（docs/159 §4）。
@@ -580,10 +592,22 @@ impl RewindDialog {
     }
 
     /// 指针移动 → 更新按钮悬停焦点（`%sf` 高亮）。
+    ///
+    /// ★ docs/167：只有叠加层开着、且弹窗处在 `DialogPhase::Ready` 稳态时才更新焦点。
+    /// 入场（`SetEffect(1)` 0→12）与退场（`SetEffect(2)` 12→20）期间引擎
+    /// `push 0; call 0x62092F60(btnmgr,0)`（`0x62094848` / `0x620947EF`）把焦点清空并
+    /// 置 `g_mouse_flags |= 8`，`OnMouseMove` 早退 —— 悬停不得切 `%sf`、不得响悬停音。
+    /// 以前这里不看相位：入场淡入时鼠标一划过就亮，退场淡出时旧焦点还跟着淡出。
     pub(super) fn on_pointer_move(&mut self, x: f32, y: f32) -> FocusChange {
+        if !self.open {
+            return FocusChange::None;
+        }
         let Some(scene) = self.scene.as_mut() else {
             return FocusChange::None;
         };
+        if scene.phase != DialogPhase::Ready {
+            return FocusChange::None;
+        }
         let plan = plan_frame(&scene.rat, scene.tick, &scene.table);
         scene
             .button_mgr
@@ -651,6 +675,8 @@ fn load_dialog(assets: &Assets, renderer: &mut Renderer) -> Result<DialogScene, 
     let mut table = TextureTable::with_capacity(names.len());
     let mut ids = Vec::with_capacity(names.len());
     let mut additive = Vec::with_capacity(names.len());
+    // docs/163：每一次成功 `load_texture`（= 一次 `upload_cached`）记一条；释放只认这张表。
+    let mut owned: Vec<rt_gfx::TextureId> = Vec::new();
     // `.prm` 先建表：几何/混合位来自文件，颜色每帧由 `.rat` 关键帧驱动。
     // 它顺带给回「`.prm` 名 → 文件头 `+0x08`」——那**就是**绘制优先级
     // （`CPRMObj::Open` 把它赋给 `CGObj+0x0C`，见 [`DialogScene::priorities`]）。
@@ -658,6 +684,7 @@ fn load_dialog(assets: &Assets, renderer: &mut Renderer) -> Result<DialogScene, 
     for name in &names {
         match load_texture(assets, renderer, name) {
             Ok(Some((w, h, id, add, prio))) => {
+                owned.push(id);
                 table.insert(name, w, h);
                 ids.push(Some(id));
                 additive.push(add);
@@ -691,6 +718,7 @@ fn load_dialog(assets: &Assets, renderer: &mut Renderer) -> Result<DialogScene, 
             };
             if let Ok(Some((w, h, id, add, _prio))) = load_texture(assets, renderer, &variant_name)
             {
+                owned.push(id);
                 let slot = table.insert(&variant_name, w, h);
                 if slot == ids.len() {
                     ids.push(Some(id));
@@ -747,6 +775,7 @@ fn load_dialog(assets: &Assets, renderer: &mut Renderer) -> Result<DialogScene, 
         rat,
         table,
         ids,
+        owned,
         additive,
         prm,
         priorities,
@@ -776,8 +805,10 @@ fn load_texture(
     }
     // docs/146：与 `\RatShow` / 暂停菜单共用进程级已解码贴图 LRU（按名字缓存）。
     // 返回的 priority 来自同一缓存项（同一份 Header），不需要为此再读容器。
+    // docs/163：GPU 侧走常驻缓存（默认解码选项 → key 就是小写贴图名）；每次成功调用
+    // = 调用方拿到 1 份引用，由 `load_dialog` 记进 `DialogScene::owned`、`release_gpu` 恰好还一次。
     let img = crate::tex_cache::decode_image(assets, name)?;
-    let id = renderer.upload(&img.surface);
+    let id = renderer.upload_cached(name, &img.surface);
     Ok(Some((img.width, img.height, id, img.additive, img.priority)))
 }
 
@@ -836,6 +867,7 @@ fn geometry_only_scene(assets: &Assets) -> DialogScene {
     DialogScene {
         table,
         ids,
+        owned: Vec::new(),
         additive,
         prm,
         priorities,
@@ -1307,5 +1339,89 @@ mod tests {
         assert!(dialog.is_open());
         assert_eq!(dialog.scene.as_ref().map(|s| s.phase), Some(DialogPhase::Ready));
         assert!(!dialog.sprites().is_empty(), "重开并播完入场后必须能画");
+    }
+
+    /// ★ docs/167：回跳确认框（enhancement，借真 `pdscr04.rat`）的按钮悬停焦点也必须绑定
+    /// 弹窗自己的相位：只有 `Ready` 稳态可悬停；`close()` → `start_exit`（对应弹窗的
+    /// `SetEffect(2)`）当帧就 KillFocus；入场 `Entering` 与退场 `Exiting` 期间
+    /// `on_pointer_move` 都是 no-op（不切焦点、不提交 `%sf`）。
+    ///
+    /// 变异：删 `DialogScene::start_exit` 里 `self.button_mgr.clear_focus();` ⇒ 退场第一帧
+    /// 焦点仍 Some(111)，本条红；删 `RewindDialog::on_pointer_move` 的相位门 ⇒ Entering
+    /// / Exiting 期悬停又得到 `Entered(111)`，本条红。
+    #[test]
+    fn rewind_dialog_hover_focus_is_bound_to_the_dialog_phase() {
+        let Some(assets) = real_assets() else {
+            return;
+        };
+        let mut dialog = RewindDialog::new();
+        dialog.attach_geometry_for_test(&assets);
+        assert_eq!(
+            dialog.scene.as_ref().map(|s| s.phase),
+            Some(DialogPhase::Ready),
+            "前提：几何夹具从停驻帧起步"
+        );
+        let (cx, cy) = dialog
+            .button_center_for_test(111)
+            .expect("pdscr04.rat 的「否」111 必须有命中中心");
+        assert_eq!(
+            dialog.scene.as_ref().unwrap().button_mgr.focused_id(),
+            None,
+            "Ready 初始无焦点"
+        );
+
+        // ① Ready 稳态：悬停「否」切焦点 111。
+        let change = dialog.on_pointer_move(cx, cy);
+        assert_eq!(change, FocusChange::Entered(111));
+        assert_eq!(
+            dialog.scene.as_ref().unwrap().button_mgr.focused_id(),
+            Some(111)
+        );
+
+        // ② close() → start_exit（SetEffect(2) 12→20）：当帧 KillFocus。
+        dialog.close();
+        assert_eq!(
+            dialog.scene.as_ref().map(|s| s.phase),
+            Some(DialogPhase::Exiting)
+        );
+        assert_eq!(
+            dialog.scene.as_ref().unwrap().button_mgr.focused_id(),
+            None,
+            "start_exit 必须清 button_mgr 焦点（SetEffect(2) → KillFocus）"
+        );
+        // 退场淡出全程：悬停「否」/「是」/空白都不能重新切焦点。
+        let mut guard = 0;
+        while dialog.is_open() {
+            if let Some(scene) = dialog.scene.as_ref() {
+                if scene.phase == DialogPhase::Exiting {
+                    let t = scene.tick;
+                    let change = dialog.on_pointer_move(cx, cy);
+                    assert_eq!(change, FocusChange::None, "Exiting t={t}: 悬停必须 no-op");
+                    assert_eq!(
+                        dialog.scene.as_ref().unwrap().button_mgr.focused_id(),
+                        None,
+                        "Exiting t={t}: 焦点恒空"
+                    );
+                }
+            }
+            dialog.tick(0.016);
+            guard += 1;
+            assert!(guard < 100, "退场应在有限帧内关闭叠层");
+        }
+        assert!(!dialog.is_open());
+
+        // ③ 入场 Entering：悬停同样不切焦点。
+        dialog.request_open(); // scene 还在（tick 只改 open）→ restart_entrance()
+        assert_eq!(
+            dialog.scene.as_ref().map(|s| s.phase),
+            Some(DialogPhase::Entering)
+        );
+        let change = dialog.on_pointer_move(cx, cy);
+        assert_eq!(change, FocusChange::None, "Entering: 悬停必须 no-op");
+        assert_eq!(
+            dialog.scene.as_ref().unwrap().button_mgr.focused_id(),
+            None,
+            "Entering: 焦点恒空（SetEffect(1) → KillFocus）"
+        );
     }
 }

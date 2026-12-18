@@ -365,3 +365,24 @@ eyecatch_gc: Vec<eyecatch_scene::EyecatchScene>,  // 已播完、等有 Renderer
 - 本移植跨章复用 `AdvScene`，docs/134 只做了「旧尾巴不执行 + w101 换脚本」，没有清零节点状态 ⇒ 过场后旧章末页
   回屏 1000 ms + 第 2 章起章节卡丢失。修复：docs/135 §5（`reset_adv_node_state` / `reset_presentation_for_new_adv_node` /
   `retire_all_for_new_adv_node`）。§A2 的「新 ADV 按 w101 从 w101 起播」仍成立；补「新节点零状态」。
+
+
+---
+
+## ⚠ 2026-12-18 补充更正（docs/136 / docs/137 / docs/109 / docs/165）
+
+**正文是 2026-12-17 当时的状态快照，保留历史；下面几点已被后续实现/文档取代：**
+
+- **§「没有做的事」第 1 条「`\Exit(1)` → type 5 `map`、`\Exit(2)` → type 2 `slg`：本仓没有这两个场景实现」**：
+  `\Exit(1)` → 舰内游走 `map` 已实现（`docs/136` §2 的范围 → docs/137 起的 `modes/map/`；测试与实现见
+  `adv_driver.rs`/`adv/mod.rs` 的 map 入口）。`\Exit(2)` 的 SLG(director 2) **仍未实现**，仍只报告并按 ADV
+  跳 `w101` 下一章（跳过战斗）。
+- **`\Exit(4)` → 回标题（director 8 / title）已实现**（`docs/109`：`Exit4Policy::ReturnToTitle` →
+  宿主 `AdvToTitle`）。
+- **过场按钮 104..108 / 自动淡出**：后续实现细节以 `docs/129`/`docs/133`/docs/135 为准；`docs/133` 文末更正说明
+  `RatScene::sprites_for_eyecatch()`（docs/133 正文旧称）已删除，排序改由 `docs/152` 的共享层 priority 完成。
+- **`adv_driver.rs::exit_n_meaning` 的过时日志文案已更新（docs/165）**：现在 `n=1`（map）、`n=4`（回标题）、
+  `n=5`（eyecatch）标「已实现」，`n=2` 明确写「SLG 未实现；仍按 ADV 跳 w101」，`n=3`/超范围写 default ADV
+  已实现；`exit_observability_tests::every_n_has_a_readable_meaning` / `out_of_range_n_does_not_panic` 同步更新。
+- `TBM16` 的旧结论（默认 A1 / Rgb555）见 `docs/155`：原版是 `D3DFMT_R5G6B5`，`adv/bg.rs`/`adv/place.rs` 现在用
+  `DecodeOptions::default()`（docs/165）。

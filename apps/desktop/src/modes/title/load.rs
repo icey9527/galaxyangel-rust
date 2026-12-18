@@ -161,6 +161,9 @@ impl LoadedScene {
     /// 已经推进 `ids` 的**同一个句柄**，不是第二次 `upload_cached`。引用计数下
     /// 这里再列一遍会让一次 `free_texture` 释放两份引用，把其它场景仍在用的共享
     /// 贴图一起删掉 —— 所以只补 `ids` 里没出现过的变体 / `.tan` 帧句柄。
+    /// docs/163：`.tan` 多帧改为 `upload_cached("名字#tan{帧号}")`（见 [`load_tan_anim`]），
+    /// 帧句柄与 `ids` / `variant_ids` 的按名句柄天然不同；这里仍按 `seen` 去重，
+    /// 保证「每个不同 id 恰好交出一次」，与每次 acquire 配一次 release 一致。
     pub(super) fn collect_texture_ids(&self, out: &mut Vec<TextureId>) {
         let start = out.len();
         out.extend(self.ids.iter().flatten().copied());
@@ -255,10 +258,25 @@ fn load_tan_anim(assets: &Assets, renderer: &mut Renderer, name: &str) -> Option
     // 格式解析（头部 + 两张偏移表 + 序列块）在 `fmt-tan` 里，
     // 这里只做「把每一帧的字节解成 Surface 再上传」这一件需要 GPU 的事。
     let tan = fmt_tan::Tan::parse(&bytes).ok()?;
-    let mut frames = Vec::with_capacity(tan.frames.len());
-    for slice in &tan.frames {
-        let surf = fmt_image::Surface::decode(slice).ok()?;
-        let id = renderer.upload(&surf);
+    // docs/163：没有帧或没有时间轴时 `TanAnim::new` 会返回 `None` —— 若先上传了帧再被
+    // 它丢掉，那几份已 acquire 的缓存引用就没人还了。先判空，避免空转 acquire。
+    if tan.frames.is_empty() || tan.steps.is_empty() {
+        return None;
+    }
+    let mut frames: Vec<TanFrame> = Vec::with_capacity(tan.frames.len());
+    for (index, slice) in tan.frames.iter().enumerate() {
+        let Some(surf) = fmt_image::Surface::decode(slice).ok() else {
+            // docs/163：半途解码失败 —— 已 acquire 的帧引用要还回去，不能把半张帧表丢掉。
+            for frame in &frames {
+                renderer.free_texture(frame.id);
+            }
+            return None;
+        };
+        // docs/163：每帧一个稳定 key（`name#tan{i}`，与嵌入首帧的按名 key 不冲突），
+        // 走常驻缓存 —— 换场后重新加载同一 `.tan` 直接命中同一批 TextureId、零重传。
+        // 每个成功上传的帧 id 记进 TanFrame，由 `collect_texture_ids` 逐帧交出一次。
+        let key = crate::tex_cache::tan_frame_gpu_key(name, index);
+        let id = renderer.upload_cached(&key, &surf);
         frames.push(TanFrame {
             id,
             size: (surf.width, surf.height),
@@ -591,13 +609,23 @@ pub(super) fn load_scene_with_assets(
 
     let mut tan_anims = BTreeMap::new();
     for base in &names {
-        if let Some(anim) = load_tan_anim(&assets, renderer, base) {
-            tan_anims.insert(base.to_ascii_lowercase(), anim);
+        // docs/163：同一张 `.tan` 可能同时作为 base（`collect_textures` 的条目）与另一
+        // 个 base 的变体（如 `pabtn03.tan` → `pabtn03l.tan`）被走到两次；第二次若再
+        // `load_tan_anim` 会用同一批 key 再 acquire 一份、随后 `insert` 覆盖旧播放器，
+        // 旧那一份引用就永远没人释放。已有条目时直接跳过（已加载的帧句柄只记一次）。
+        let base_lower = base.to_ascii_lowercase();
+        if !tan_anims.contains_key(&base_lower) {
+            if let Some(anim) = load_tan_anim(&assets, renderer, base) {
+                tan_anims.insert(base_lower, anim);
+            }
         }
         for suffix in BUTTON_VARIANT_SUFFIXES {
             if let Some(vname) = variant_name(base, suffix) {
-                if let Some(anim) = load_tan_anim(&assets, renderer, &vname) {
-                    tan_anims.insert(vname.to_ascii_lowercase(), anim);
+                let vlower = vname.to_ascii_lowercase();
+                if !tan_anims.contains_key(&vlower) {
+                    if let Some(anim) = load_tan_anim(&assets, renderer, &vname) {
+                        tan_anims.insert(vlower, anim);
+                    }
                 }
             }
         }

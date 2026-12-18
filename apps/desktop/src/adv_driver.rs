@@ -372,6 +372,26 @@ pub enum Advance {
     /// （= `sub_423FD0` 开闸门），下一次 `advance()` 才从 `\RatShow`/`\RatClear`
     /// 的**下一条**指令继续。
     ///
+    /// # 为什么「取到阻塞指令当场停」是准确模型（`docs/161`，机器码复核）
+    ///
+    /// 取指循环停在 **`sub_420A00` 的状态码**上，不是停在 `sub_429F20` 的返回值上：
+    ///
+    /// * `\RatShow`（case 30，`:25632`）→ `0x420D60 mov eax,0x16`（22）**无条件**；
+    ///   `\RatWait`（case 31）→ 24（`0x420D7B`）；`\RatClear`（case 32）→ 23（`0x420D92`）。
+    ///   参数 1 是 0 还是 1 不影响状态码。
+    /// * `sub_421D00` 的 `\` 分支：`0x421EB4 call 0x420A00 / 0x421EBC mov [esi+0x2e38],eax /
+    ///   0x421EC4 test eax,eax / 0x421EC6 jne 0x421D4F` ⇒ 状态码非 0 时**先 `return 0`**
+    ///   结束本帧取指（0 且 parser 状态==1 才 `jmp 0x421EF0` 继续 `sub_41DD70` 取下一条）。
+    /// * 真正的动作 `sub_429F20/42A140/42A1E0` 是随后 `sub_42B930` 调 `sub_423550`
+    ///   →（状态 1 的 `sub_427660`）按状态码 22/23/24 执行的。`sub_429F20` 成功时的
+    ///   `return 0` 只回到 `sub_427660` → `sub_423550`（`if (!v4) goto LABEL_10`，
+    ///   继续 `UpdateObjects`）→ `sub_42B930`，**从不回到 `sub_421D00` 的取指循环**。
+    /// * `sub_421D00` 全 exe 只有 `sub_42B930:0x42B93C` 一个调用点，`sub_42B930` 每帧
+    ///   至多调它一次 ⇒ 同帧不会继续吃 `\RatShow` 后面的零状态指令（`\TimeSet` 等）。
+    ///
+    /// ⇒ 把 `\RatShow(_,1,_)` 后面的指令留到 `release_rat_hold()` 之后才取，
+    /// 与机器码一致（不是「最多差 1 帧」的近似）。
+    ///
     /// 表现层收到本变体**什么都不改**（不重开页、不动 `lines`/文字/打字机）—— 与
     /// `FrameCost` 同一类「只报告事实」的变体。`busy()` 必须把它算进去
     /// （`AdvScene::busy` 的 `driver.rat_held()` 项），否则帧循环停 ⇒ `.rat` 永不推进 ⇒ 永久冻结。
@@ -647,16 +667,32 @@ pub struct AdvState {
     ///
     /// `None` = 还没遇到过 `\Chapter`。
     pub chapter_title: Option<u32>,
+    /// ★ docs/168：`\Chapter` **每次取指到**都加一（请求序号）。
+    ///
+    /// 原版 `adv+0x134` 不是「每个 ADV 节点只用一次」的闸门：每次取指分发
+    /// `sub_427660` 在 `0x00427694 mov dword ptr [ebp+0x134], 0` **无条件清 0**，
+    /// 然后才按动作码调用 `sub_429070`（`\Chapter`）/`sub_428FF0`（`\ParamWin`）。
+    /// 所以第二次碰到同一条指令又是一次全新的请求（`chapter_title` 会被换成
+    /// 新的章号）。表现层不能只看 `chapter_title.is_some()`（粘性），要看这个序号。
+    pub chapter_title_seq: u64,
     /// ★ `\ParamWin` 已经发出过「压一个场景类型 10 的参数窗」请求。
     ///
-    /// 原版 `sub_428FF0` @ `0x428FF0`（`docs/108`）只在 `adv+0x134 == 0` 时
-    /// 写 `[game+0x31c] = {10, 2, 1, 0}`；之后 `adv+0x134` 走到 2 就永不回 0，
-    /// 同一个 ADV 会话里的第二条 `\ParamWin` 只会再调一次 `sub_423FD0` 释放。
-    /// 所以和 [`Self::chapter_title`] 一样是**一次性**请求：这里记「有没有
-    /// 发出去过」，表现层用 `param_win_started` 做同样的闸门。
+    /// 原版 `sub_428FF0` @ `0x428FF0` 在 `adv+0x134 == 0` 时写
+    /// `[game+0x31c] = {10, 2, 1, 0}`。★ docs/168 更正：`adv+0x134` 在**每次取指**
+    /// 分发 `sub_427660` 的 `0x00427694 mov dword ptr [ebp+0x134], 0` 被无条件清 0，
+    /// 所以每次取指到的 `\ParamWin` 都是全新请求（9997.scn 的「再让我看一遍吧」
+    /// 在同一节点里第二次走到它，原版会再开一次窗）。`param_win` 只是粘性的
+    /// 「这个节点发过请求」标志；**新请求**要看 [`Self::param_win_seq`]。
     ///
     /// 没有载荷（原版 `\ParamWin` 无参数），所以是 `bool` 而不是 `Option<u32>`。
     pub param_win: bool,
+    /// ★ docs/168：`\ParamWin` **每次取指到**都加一（请求序号）。
+    ///
+    /// 表现层用它（而不是 `param_win` 这个粘性 bool）判断「有没有一条还没起窗的
+    /// 新请求」：`seen_seq != param_win_seq ⇒ 起窗`。回跳快照随 `AdvState` 整体
+    /// 保存/恢复它，所以回到 `\ParamWin` 之前再次取到指令时会重新开窗，而回到
+    /// 它之后的页（快照里的序号已消费）不会凭空弹窗。
+    pub param_win_seq: u64,
     /// `\Movie(n)` 登记的**影片位图**（`[[game+0x308]] + 0x40` 起的 4 个 dword = 128 bit）。
     ///
     /// # 机器码（`sub_41FFC0` @ `0x41FFC0`，82 B）
@@ -2045,6 +2081,15 @@ impl AdvDriver {
         self.save_mirror.note_map_esc(block);
     }
 
+    /// 原版 `sub_422700`（ADV 节点 Init：新游戏 / 无 var2 的小档读档 / map→ADV）：
+    /// 局部快照 `[452] = 1` 写回，**保留 `[456]`**（docs/158 / docs/162）。
+    ///
+    /// 只有「按 var2 续播」的大档（`sub_41C920` 分支）不跑 `sub_422700`，
+    /// 那条路保存档原尾不动。
+    pub(crate) fn note_adv_init_from_snapshot(&mut self) {
+        self.save_mirror.note_adv_init_from_snapshot();
+    }
+
     /// 原版 `[save+0x90]` 的 28B 进度状态（`SaveMirror::head28`；新游戏 `{1,1,1,0,0,0,0}`）。
     ///
     /// 舰内游走（map）用它选表/块：`state[0]` → `tbi_%02d.tbl`，`state[3]` → `BLOCK{n}`。
@@ -2113,6 +2158,46 @@ impl AdvDriver {
     /// 而且下次存盘只能沿用读档文件里的旧时钟。
     pub fn restore_save_clock(&mut self, progress: &fmt_save::ProgressSave) {
         self.state.time_minutes = progress.trailer().and_then(|t| t.clock_minutes());
+    }
+
+    /// docs/162：**type=5 读档专用**（原版 `sub_416030` 发 `{5,1,1,1}` → dispatcher
+    /// `sub_405C70` case 5 → `sub_40EB70` map Init；**不建 ADV 节点**）。
+    ///
+    /// 只做 `sub_415B00`（SAVELOAD 屏读档）对 live `SaveData` 做过的恢复：
+    /// flags / 快照变量（`w004..w118` 绑定）/ 时钟 / 记录（镜像里的 blob + 6×48B）；
+    /// 外加**本仓表示上的近似**：VM 变量表从快照写回。
+    ///
+    /// 明确**不做**（与 type=1 的 ADV 读档路径的区别）：
+    /// * 不读/不定位剧本（`resume_plan` / `pick_script` 都不跑；原版 type=5 不建 ADV 节点、
+    ///   不调 `sub_422700`，没有 VM/PC；VM 用一个空 `Script` 建，`current_scene()==None`）；
+    /// * 不 `start*`（VM 不定位到任何场景/行）；
+    /// * 不 `restore_saved_scene`（不把 `var1` 那页/背景/立绘/BGM/Backlog 播进节点；
+    ///   原版 `sub_415B00` L17043-17045 反而把 `GameData+748` 的 Backlog 环 0xC9AC 清零，
+    ///   且 type=5 的 `sub_422700`/`sub_42A670` 都不跑）；
+    /// * 不 `advance()`（首条 `\TimeSet`/`\TimeAdd`/赋值/取台词/音频指令都不发生）；
+    /// * 不写 `tail`（`sub_422700` 没跑 ⇒ `[452]` 保持存档值 5，`[456]` 保持块号）。
+    ///
+    /// `script` 只给测试用：即便把一份「首个 advance 会改时钟/变量/取一句台词」的脚本
+    /// 预先装进来，本构造也不会起播（见 `restore_only_*` 测试）。
+    pub(crate) fn restore_only_from_progress_with_script(
+        progress: &fmt_save::ProgressSave,
+        script: scn_parser::Script,
+    ) -> Self {
+        let mut driver = AdvDriver::new(script);
+        driver.apply_save_flags(&progress.record);
+        driver.restore_save_mirror(progress);
+        driver.restore_save_clock(progress);
+        driver
+    }
+
+    /// docs/162：type=5 读档的「只恢复、不起播」driver（生产入口）。
+    ///
+    /// 原版此刻根本没有 ADV 节点 / 脚本 buffer（`sub_416030` → `{5,1,1,1}` →
+    /// `sub_40EB70`），所以这里用一个空 `Script::default()` 建 VM；地图选完事件后
+    /// `jump_to_script_id` 会把目标剧本 `add_script` 再 `start`，变量/时钟/flags
+    /// 都在这份 driver 里原样保留。
+    pub(crate) fn restore_only_from_progress(progress: &fmt_save::ProgressSave) -> Self {
+        Self::restore_only_from_progress_with_script(progress, scn_parser::Script::default())
     }
 
     /// 读档后：把 `var1` 场景快照里**存盘时屏幕上的那一页**，连同背景 / 小头像 /
@@ -2673,6 +2758,12 @@ impl AdvDriver {
             // `\RatShow` / `\RatWait` / `\RatClear` / `\FontClear` 走的是
             // `Action::Other`（`rt-vm` 没有给它们专用变体，见 `vm.rs` 的
             // `is_known_command` 兜底）。只能按**指令名**认。
+            //
+            // ★ docs/161：这三条返回 22/23/24 是 `sub_420A00` 的 case 30/31/32
+            //   **无条件**返回（0x420D60 / 0x420D7B / 0x420D92），与 `\RatShow`
+            //   的参数 1 / `\RatClear` 的淡出标志无关 ⇒ 非阻塞形式「吃一帧」
+            //   （= `sub_421D00` 在 `0x421EC4 jne 0x421D4F` 结束本帧取指）不是近似。
+            //   阻塞形式在 `advance_inner` 里更早 `return RatHold`（同为本帧停止）。
             Action::Other { name, .. } => {
                 if name.eq_ignore_ascii_case("RATSHOW") {
                     (22, "RatShow")
@@ -3431,18 +3522,21 @@ impl AdvDriver {
                     // (*(v6+8))` 只对 `1`（重试 Init）与 `5`（出栈）分支，
                     // 写到 4 在那里没有消费者 —— 它不是「藏文字」的机制。
                     let n = (chapter as u32) & 0xFFFF;
-                    if self.chapter_step == ChapterStep::Idle {
-                        self.advance_chapter_step(); // Idle → Pending（发出 kind=7 请求）
-                        self.advance_chapter_step(); // Pending → Shown（覆盖层接管）
-                        self.state.chapter_title = Some(n);
-                        // `0x0042909D call 0x425370`，其首条 `0x0042537A
-                        // mov byte [esi+0x25CD], 0` ⇒ 清文字/窗口锁存位。
-                        // 表现层按序号消费（`sync_text_clear_latch`）。
-                        self.state.text_clear_seq = self.state.text_clear_seq.wrapping_add(1);
-                    } else {
-                        // 已发出过：原版只释放，不重发。记一态前进（幂等）。
-                        self.advance_chapter_step();
-                    }
+                    // ★ docs/168 更正：**每次取指到 `\Chapter` 都是全新请求**。
+                    // 原版 `sub_427660` 在 `0x00427694 mov dword ptr [ebp+0x134], 0`
+                    // 先无条件清掉子状态，再 `switch` 到动作码 25 → `sub_429070`
+                    // 读到的必然是 0 ⇒ 走请求分支（它里面的 `1 → 2`、`2 → sub_423FD0`
+                    // 是同一请求在**后续帧**被主状态机 `sub_423550` 重复调用的两态，
+                    // 不是「同一 ADV 节点只许一次」的跨指令闸门）。
+                    // 旧实现在这里用 `chapter_step == Idle` 挡住第二次 ⇒ 同一节点里
+                    // 第二次 `\Chapter` / 先 `\Chapter` 后 `\ParamWin` 被吞（docs/168）。
+                    self.chapter_step = ChapterStep::Shown; // 请求已发出=覆盖层接管（帧内两态合并）
+                    self.state.chapter_title = Some(n);
+                    self.state.chapter_title_seq = self.state.chapter_title_seq.wrapping_add(1);
+                    // `0x0042909D call 0x425370`，其首条 `0x0042537A
+                    // mov byte [esi+0x25CD], 0` ⇒ 清文字/窗口锁存位。
+                    // 表现层按序号消费（`sync_text_clear_latch`）。
+                    self.state.text_clear_seq = self.state.text_clear_seq.wrapping_add(1);
                     self.side_effects += 1;
                 }
                 // ★ `\ParamWin`（码 19）：压一个**场景类型 10 的参数窗覆盖层**。
@@ -3464,20 +3558,22 @@ impl AdvDriver {
                 // 直到参数窗自己的 `req+8 = 5` 出栈。所以本仓库把它做成和
                 // 章节卡同形的**覆盖层**（`modes/adv/param_win.rs`），不是换场景。
                 //
-                // 三态与 `\Chapter` 共用 `adv+0x134`（见 [`Self::chapter_step`]）。
-                // 只有从 `Idle` 起步才发请求；已经发过就只释放、不重发。
+                // ★ docs/168 更正：**每次取指到 `\ParamWin` 都是全新请求**。
+                // `sub_427660` 的 `0x00427694 mov dword ptr [ebp+0x134], 0` 在分派
+                // 之前无条件清子状态 ⇒ 动作码 19 进 `sub_428FF0` 时读到的必然是 0，
+                // 每次都会 `sub_425370(0)` + `sub_423FF0(10)` + 写 `{10,2,1,0}`。
+                // `adv+0x134 = 1 → 2 → sub_423FD0` 是同一请求在后续帧里由主状态机
+                // （`sub_423550` 的 case 10）重复调 `sub_428FF0` 的两态，不是跨指令闸门。
+                // 旧实现用 `chapter_step == Idle` 作为「本节点已用过」闸门 ⇒ 9997.scn
+                // 的「再让我看一遍吧」→ `>L9997042` → 第二次 `\ParamWin` 不开窗；
+                // 先有 `\Chapter` 的同节点里 `\ParamWin` 也永远不开（docs/168）。
                 Action::ParamWin => {
-                    if self.chapter_step == ChapterStep::Idle {
-                        self.advance_chapter_step(); // Idle → Pending（{10,2,1,0}）
-                        self.advance_chapter_step(); // Pending → Shown（参数窗接管）
-                        self.state.param_win = true;
-                        // `0x429019 push 0 / call 0x425370` → `0x42537A` 清锁存位；
-                        // 与 `\Chapter` / `\gFade(1,…)` 走同一条 `text_clear_seq` 管道。
-                        self.state.text_clear_seq = self.state.text_clear_seq.wrapping_add(1);
-                    } else {
-                        // 已发过：原版只调 `sub_423FD0` 释放，不压新窗。
-                        self.advance_chapter_step();
-                    }
+                    self.chapter_step = ChapterStep::Shown; // 请求已发出=参数窗接管（帧内两态合并）
+                    self.state.param_win = true;
+                    self.state.param_win_seq = self.state.param_win_seq.wrapping_add(1);
+                    // `0x429019 push 0 / call 0x425370` → `0x42537A` 清锁存位；
+                    // 与 `\Chapter` / `\gFade(1,…)` 走同一条 `text_clear_seq` 管道。
+                    self.state.text_clear_seq = self.state.text_clear_seq.wrapping_add(1);
                     self.side_effects += 1;
                 }
                 // ★ `\TimeCheck(HH:MM, var)` —— **不是条件跳转**，也不是 HUD。
@@ -4499,19 +4595,27 @@ pub const fn exit_requests_next_chapter(n: u8) -> bool {
 /// | 4 | 2 | 8 | 影片收尾 → 回标题 | 不跳（写结局旗标）|
 /// | 5 | 54 | 6 | 章节推进（eyecatch）| ✅ 跳 `w101` |
 ///
-/// # ⚠ 这只是「翻译」，不是「实现 director」
+/// # 当前实现状态（2026-12-18，docs/137/109/136）
 ///
-/// 本移植**没有实现 director 切换**（eyecatch / slg / map / title 四种界面）。
-/// 这个函数只让日志可读，**不要**把这里的文字当成
-/// 「我们已经支持章节推进了」—— 支持的是「换到 `w101` 指向的那份脚本」。
+/// | `n` | 本移植当前行为 |
+/// |---|---|
+/// | 1 | ✅ 舰内游走（map）：`\Exit(1)` → `MapScene`，不跳 `w101` |
+/// | 2 | ⚠ SLG **未实现**：仍按 ADV 跳到 `w101` 指向的下一章（跳过战斗） |
+/// | 3 | 数据里 0 次；同 default，继续 ADV |
+/// | 4 | ✅ 影片收尾 → 回标题（title）：写结局旗标并 `ReturnToTitle` |
+/// | 5 | ✅ 跳到 `w101` 下一章并播 eyecatch 过场 |
+///
+/// 仍未实现的 director 只剩 SLG(type 2)/SLG_RESULT(type 3)/Ending(18) 等
+/// 不在 `\Exit(n)` 五档里的类型（docs/136 §1）；`exit_n_meaning` 的文字
+/// 必须与这里的现状一致，改实现时同步改文案与 `exit_observability_tests`。
 pub fn exit_n_meaning(n: u8) -> &'static str {
     match n {
-        1 => "舰内游走（director 5 / map）—— 已实现（M1，docs/137）：\\Exit(1) → MapScene，选事件写 state[2] 后回 ADV；不跳 w101",
-        2 => "跨场景移交（director 2 / slg）—— 已实现「切到 w101」",
-        3 => "default 分支（director 1 / adv）—— 数据里 0 次",
-        4 => "影片收尾 → 回标题（director 8 / title）—— 未实现：写结局旗标，需换 director",
-        5 => "章节推进（director 6 / eyecatch）—— 已实现「切到 w101」",
-        _ => "超出 1..=5，走 default 分支（director 1）—— 未实现",
+        1 => "舰内游走（director 5 / map）—— 已实现（docs/137）：\\Exit(1) → MapScene，选事件写 state[2] 后回 ADV；不跳 w101",
+        2 => "跨场景移交（director 2 / slg）—— SLG 未实现（docs/136 §1.2）：仍按 ADV 跳 w101 指向的下一章（跳过战斗）",
+        3 => "default 分支（director 1 / adv）—— 已实现：继续按 ADV 演；数据里 0 次",
+        4 => "影片收尾 → 回标题（director 8 / title）—— 已实现（docs/109）：写结局旗标并回标题",
+        5 => "章节推进（director 6 / eyecatch）—— 已实现（docs/107）：跳到 w101 下一章并播 eyecatch 过场",
+        _ => "超出 1..=5，走 default 分支（director 1 / adv）—— 已实现：继续按 ADV 演",
     }
 }
 #[cfg(test)]
@@ -6664,6 +6768,10 @@ mod frame_cost_tests {
     /// 驱动当场停取指、返回 `Advance::RatHold`（原版 `sub_423FF0(this,18)` 关 `X+0x10`），
     /// 不再当作普通帧成本（`FrameCost`）。`side_effects` 仍计 1；后续指令不取。
     /// `advance()` 在闸门关着时重复返回 `RatHold`；`release_rat_hold()` 后才继续。
+    ///
+    /// docs/161：这不只是「近似」——`sub_421D00` 在 `sub_420A00` 返回非 0（`\RatShow` 22 /
+    /// `\RatWait` 24 / `\RatClear` 23）时就已经结束本帧取指；`sub_429F20` 成功 `return 0`
+    /// 不进该循环。见 [`Advance::RatHold`] 的机器码链。
     #[test]
     fn blocking_rat_show_and_clear_report_rathold() {
         // \RatShow(0,1,2) → 阻塞
@@ -6718,6 +6826,60 @@ mod frame_cost_tests {
             "\\RatWait 不关闸门（FrameCost 24），实际 {a:?}"
         );
         assert!(!d.rat_held());
+    }
+
+    /// ★ docs/161：`\RatShow`/`\RatClear`/`\RatWait` 的状态码非 0 ⇒ 本帧取指到此为止：
+    /// 紧跟在后面的零状态 `\TimeSet(12:30)` **不在同一次 `advance()` 里执行**；
+    /// 下一次 `advance()` 才执行它并取到 `@1(Line)`。
+    ///
+    /// 特别钉住「`sub_429F20` 成功 `return 0` 会不会同帧继续取指」：若按伪 C 字面把
+    /// `return 0` 当成「继续 `goto LABEL_41`」，这里第一轮就会把 `\TimeSet`（甚至 `@1`）
+    /// 吃掉 —— 必须变红。阻塞形式的返回 `RatHold` 期间 `\TimeSet` 也不许生效。
+    #[test]
+    fn rat_commands_end_the_frame_before_a_following_zero_status_command() {
+        // (指令, sub_420A00 的无条件状态码)
+        for (line, want_code) in [
+            ("\\RatShow(0,0,2)", 22u8),
+            ("\\RatWait(0,1)", 24),
+            ("\\RatClear(0,0)", 23),
+        ] {
+            let src = format!("IDS0001:{{\n{line}\n\\TimeSet(12:30)\n@1(\nLine\n@@)\n}}/");
+            let mut d = driver_for(&src);
+            match d.advance().expect("应能推进") {
+                Advance::FrameCost { code, .. } => assert_eq!(
+                    code, want_code,
+                    "`{line}` 的状态码（sub_420A00 逐 case 返回，与参数 1 无关）"
+                ),
+                other => panic!("`{line}` 状态码非 0 ⇒ 必须先报 FrameCost，实际 {other:?}"),
+            }
+            assert_eq!(
+                d.state().time_minutes,
+                None,
+                "`{line}` 结束本帧取指：同一次 advance 不得再执行 \\TimeSet"
+            );
+            assert!(d.state().lines.is_empty(), "`{line}` 后面的 @1 不许同帧取到");
+            assert!(!d.rat_held(), "`{line}` 非阻塞形式不关取指闸门");
+
+            // 下一次 advance：零状态 \TimeSet 与 @1(Line) 顺序执行。
+            assert!(matches!(d.advance().expect("应能推进"), Advance::NextLine));
+            assert_eq!(d.state().time_minutes, Some(12 * 60 + 30), "下一帧才轮到 \\TimeSet");
+            assert_eq!(d.state().lines, vec!["Line".to_owned()]);
+        }
+
+        // 阻塞形式：RatHold 期间（重复 advance 也只回 RatHold）后面的 \TimeSet 不生效；
+        // 开闸后的第一次 advance 才执行 \TimeSet 并取到对白。
+        let mut d = driver_for("IDS0001:{\n\\RatShow(0,1,2)\n\\TimeSet(12:30)\n@1(\nLine\n@@)\n}/");
+        assert!(matches!(d.advance().expect("应能推进"), Advance::RatHold));
+        assert_eq!(d.state().time_minutes, None, "RatHold 当帧不得执行 \\TimeSet");
+        for _ in 0..3 {
+            assert!(matches!(d.advance().expect("应能推进"), Advance::RatHold));
+            assert_eq!(d.state().time_minutes, None, "闸门关着：\\TimeSet 不许生效");
+            assert!(d.state().lines.is_empty());
+        }
+        d.release_rat_hold();
+        assert!(matches!(d.advance().expect("应能推进"), Advance::NextLine));
+        assert_eq!(d.state().time_minutes, Some(12 * 60 + 30), "解冻后 \\TimeSet 才生效");
+        assert_eq!(d.state().lines, vec!["Line".to_owned()]);
     }
 
     /// ★ 硬指标 2：状态码 **0** 的指令仍然**同帧连吃**。
@@ -6977,45 +7139,44 @@ mod machine_code_semantics_tests {
         assert_eq!(d.chapter_step(), ChapterStep::Shown);
     }
 
-    /// 第二条 `\Chapter` **不许覆盖**第一条的章节号。
+    /// ★ docs/168 更正：第二条 `\Chapter` 是**一次新请求**（换新的章节号）。
     ///
-    /// # 原版依据（`sub_429070` 只对态 0 写请求）
+    /// 旧测试按「同一节点只用一次」断言停在 `Some(3)` —— 那条判据是错的：
+    /// 原版每次取指分发 `sub_427660` 在 `0x00427694 mov dword ptr [ebp+0x134], 0`
+    /// **无条件清子状态**，动作码 25 → `sub_429070` 读到的必然是 0 ⇒ 写新请求
+    /// `{7,2,1,9}`。`sub_429070` 里的 `1 → 2` / `2 → sub_423FD0` 是同一请求在后续帧
+    /// 的释放两态，不是跨指令闸门。
     ///
-    /// ```text
-    /// 0x00429073 mov eax,[esi+0x134] / 0x00429079 sub eax,0 / je 0x429097   ; 只有 == 0 才写请求
-    /// 0x00429084 call 0x423FD0                                               ; == 2 只释放
-    /// ```
-    ///
-    /// 同一个 ADV 会话里 `adv+0x134` 走到 2 之后，只要没被重新构造就**永不回 0**
-    /// —— 所以后续 `\Chapter(n)` 只会再释放一次，不重发 `[game+0x31c..]`。
-    ///
-    /// 变异点：把 `state.chapter_title = Some(n)` 写成无条件赋值，
-    /// 连写两条 `\Chapter` 时章节号会变成后者（原版停在第一个）。
+    /// 变异点：把 `chapter_title_seq += 1` 删掉（或回到 `chapter_step == Idle` 闸门）
+    /// ⇒ 第二次请求被吞 ⇒ 本条 `chapter_title == Some(9)` / `seq == 2` 变红。
     #[test]
-    fn second_chapter_does_not_overwrite_the_first() {
+    fn second_chapter_is_a_fresh_request_and_sets_the_new_chapter() {
         let mut d = driver_for("IDS0001:{\n\\Chapter(3)\n\\Chapter(9)\n@1(\n  LINE\n@@)\n}/");
-        // 节奏（2026-12 对齐）：`\Chapter` 的状态码是 25（非 0）⇒ **每条吃 1 帧**，
-        // 所以两条 `\Chapter` 要两次 `advance()` 才都执行完
-        // （原版 `0x421EC4 jne 0x421D4F` 就是这么分帧的）。
         assert!(matches!(
             d.advance().expect("应能推进"),
             Advance::FrameCost { code: 25, .. }
         ));
+        assert_eq!(d.state().chapter_title, Some(3));
+        assert_eq!(d.state().chapter_title_seq, 1);
+        assert_eq!(d.state().text_clear_seq, 1);
         assert!(matches!(
             d.advance().expect("应能推进"),
             Advance::FrameCost { code: 25, .. }
         ));
         assert_eq!(
             d.state().chapter_title,
-            Some(3),
-            "原版只在态 0 写请求，第二条 `\\Chapter` 不该覆盖章节号"
+            Some(9),
+            "每次取指分发先清 adv+0x134=0 ⇒ 第二条 `\\Chapter(9)` 是新请求"
         );
+        assert_eq!(d.state().chapter_title_seq, 2, "请求序号必须递增（表现层据此再起卡）");
+        assert_eq!(d.state().text_clear_seq, 2, "新请求也清一次锁存位");
+        assert_eq!(d.chapter_step(), ChapterStep::Shown);
         assert_eq!(d.side_effects, 2, "两条都算副作用");
     }
 
-    // ------------------------------------------------------------ `\ParamWin` 一次性请求
+    // ------------------------------------------------------------ `\ParamWin` 每次取指都是新请求（docs/168）
 
-    /// `\ParamWin` 必须**清文字锁存位**并**发出一次性参数窗请求**（不再是 no-op）。
+    /// `\ParamWin` 必须**清文字锁存位**并**发出参数窗请求**（不再是 no-op）。
     ///
     /// 原版 `sub_428FF0` @ `0x428FF0` 态 0：`0x429019 push 0 / call 0x425370`
     /// （`0x42537A mov byte [esi+0x25CD],0`）+ `0x429045 [game+0x31c..] = {10,2,1,0}`。
@@ -7054,10 +7215,17 @@ mod machine_code_semantics_tests {
         );
     }
 
-    /// 第二条 `\ParamWin` **不重发**（`adv+0x134` 已是 2 ⇒ 只释放），
-    /// `state.param_win` 不变、锁存序号不涨。
+    /// ★ docs/168 更正：第二条 `\ParamWin` 是**新请求**（原版旧测试的「不重发」是错的）。
+    ///
+    /// 每次取指分发 `sub_427660` 的 `0x00427694 mov dword ptr [ebp+0x134], 0`
+    /// 都先把子状态清 0，`\ParamWin` 导致的 `1 → 2 → sub_423FD0` 是**后续帧**
+    /// 主状态机 `sub_423550` case 10 重复调 `sub_428FF0` 的释放两态。因此第二次取到
+    /// `\ParamWin` 时原版会再写一次 `{10,2,1,0}`、再清一次锁存位。9997.scn 的
+    /// 「再让我看一遍吧」→ `>L9997042` → 同一节点第二个 `\ParamWin` 依赖这一条。
+    ///
+    /// 变异点：回到 `chapter_step == Idle` 闸门 ⇒ seq 停在 1、text_clear_seq 停在 1。
     #[test]
-    fn second_paramwin_does_not_reissue_the_request() {
+    fn second_paramwin_is_a_fresh_request() {
         let mut d =
             driver_for("IDS0001:{\n\\ParamWin\n\\ParamWin\n@1(\n  LINE\n@@)\n}/");
         assert!(matches!(
@@ -7065,29 +7233,29 @@ mod machine_code_semantics_tests {
             Advance::FrameCost { code: 19, .. }
         ));
         assert!(d.state().param_win);
+        assert_eq!(d.state().param_win_seq, 1);
         assert_eq!(d.state().text_clear_seq, 1);
         assert_eq!(d.chapter_step(), ChapterStep::Shown);
         assert!(matches!(
             d.advance().expect("应能推进"),
             Advance::FrameCost { code: 19, .. }
         ));
+        assert_eq!(d.chapter_step(), ChapterStep::Shown, "第二次也是请求已发出");
+        assert_eq!(d.state().param_win_seq, 2, "每次取指都是新请求 ⇒ 序号 +1（新窗）");
         assert_eq!(
-            d.chapter_step(),
-            ChapterStep::Released,
-            "第二条只走 `sub_423FD0` 释放（Shown → Released）"
-        );
-        assert_eq!(
-            d.state().text_clear_seq, 1,
-            "第二条不重发请求 ⇒ 不重复清锁存"
+            d.state().text_clear_seq, 2,
+            "新请求再清一次锁存位（text_clear_seq: 1 → 2）"
         );
         assert_eq!(d.side_effects, 2, "两条都算副作用");
     }
 
-    /// ★ `\Chapter` 与 `\ParamWin` **共用** `adv+0x134`（`chapter_step`）：
-    /// 同一会话里先 `\Chapter` 再 `\ParamWin`，参数窗**不会**再发请求
-    /// （原版 `sub_428FF0` 读到的已是 2 → 只调 `sub_423FD0`）。
+    /// ★ docs/168 更正：先 `\Chapter` 再 `\ParamWin` —— 参数窗**照常发新请求**。
+    ///
+    /// 两个 handler 确实共用 `adv+0x134`，但 `adv+0x134` 在每次取指分发前都被
+    /// `sub_427660` 的 `0x00427694` 清 0，所以先后相邻的两条覆盖层指令各自发请求。
+    /// 旧测试断言 `!param_win` / 「不再清锁存」是错的（会把同节点里的参数窗吞掉）。
     #[test]
-    fn paramwin_after_chapter_does_not_reissue() {
+    fn paramwin_after_chapter_is_a_fresh_request() {
         let mut d = driver_for(
             "IDS0001:{\n\\Chapter(3)\n\\ParamWin\n@1(\n  LINE\n@@)\n}/",
         );
@@ -7096,21 +7264,23 @@ mod machine_code_semantics_tests {
             Advance::FrameCost { code: 25, .. }
         ));
         assert_eq!(d.state().chapter_title, Some(3));
+        assert_eq!(d.state().chapter_title_seq, 1);
         assert_eq!(d.chapter_step(), ChapterStep::Shown);
         let latch_after_chapter = d.state().text_clear_seq;
         assert_eq!(latch_after_chapter, 1, "`\\Chapter` 已清一次锁存");
+        assert!(!d.state().param_win);
 
         assert!(matches!(
             d.advance().expect("应能推进"),
             Advance::FrameCost { code: 19, .. }
         ));
-        assert!(
-            !d.state().param_win,
-            "共用 adv+0x134：\\Chapter 之后 \\ParamWin 只释放，不发新窗"
-        );
+        assert!(d.state().param_win, "\\Chapter 之后 \\ParamWin 仍必须发新窗请求");
+        assert_eq!(d.state().param_win_seq, 1);
+        assert_eq!(d.state().chapter_title_seq, 1, "章节请求序号不受影响");
         assert_eq!(
-            d.state().text_clear_seq, latch_after_chapter,
-            "没有发新请求 ⇒ 不再清锁存"
+            d.state().text_clear_seq,
+            latch_after_chapter + 1,
+            "`\\ParamWin` 照常清一次锁存位（1 → 2）"
         );
     }
 
@@ -7905,8 +8075,10 @@ mod dialogue_layout_tests {
 /// | 4 | 2 | 影片收尾 → 回标题 |
 /// | 5 | 54 | 章节推进 |
 ///
-/// 本章节推进未实现，所以这里**只保证可观测**：
-/// 等真有场景触发时，我们从日志就能看出是哪个 `n`，而不是回头翻脚本猜。
+/// 这些 `n` 现在已有各自的落点（1=map、2/5=章节跳转、4=回标题；
+/// 仅 2 的 SLG 画面本身未实现），这里仍保证它们**可观测**：
+/// 从日志就能看出是哪个 `n`，而不是回头翻脚本猜。文案与实现状态
+/// 在 `every_n_has_a_readable_meaning` 里按上表逐项钉住。
 #[cfg(test)]
 mod exit_observability_tests {
     use super::{exit_n_meaning, AdvDriver, AdvState};
@@ -7931,20 +8103,19 @@ mod exit_observability_tests {
 
     /// 五个 `n` 都有可读的翻译，且**都如实标注当前实现状态**。
     ///
-    /// # 这条测试的判据为什么变了（从「都未实现」到「按状态分类」）
+    /// # 判据（2026-12-18 更新，docs/165）
     ///
-    /// 它原来断言**每个 n 都含「未实现」**。做完 P0（`\Exit(5)` 章末卡死修复）
-    /// 之后 `n=5` 已经实现了「切到 `w101`」，那条断言就变成了**在要求日志骗人**。
+    /// 旧版本把 `n ∈ {3,4}` 与超范围都要求「不许含已实现」；现在：
     ///
-    /// 现在改为分类断言，它防的是**两个方向的漂移**：
-    ///
-    /// | 方向 | 现象 | 本测试怎么挡 |
+    /// | `n` | 当前实现 | 本测试怎么挡漂移 |
     /// |---|---|---|
-    /// | 实现了却没改文案 | 日志说「未实现」，实际已实现 | `n==5` 必须含「已实现」|
-    /// | 没实现却说实现了 | 日志说「已实现」，实际没做 | 其余 n 不许含「已实现」|
+    /// | 1 | map（docs/137）| 必须含「已实现」+`map`/`MapScene` |
+    /// | 2 | SLG **未实现**；只按 ADV 跳 `w101` 下一章 | 必须含「未实现」+`w101`+`ADV`，且不含「已实现」 |
+    /// | 3 | default ADV（数据 0 次）| 必须含「已实现」/`0 次` |
+    /// | 4 | 回标题（docs/109）| 必须含「已实现」+`标题`，不许再写「未实现」 |
+    /// | 5 | eyecatch + 跳 `w101`（docs/107）| 必须含「已实现」+`eyecatch` |
     ///
-    /// 这正是 §5.26.9 那条方法学教训：**「不实现会表现为卡死还是效果缺失」
-    /// 必须写清楚**，而这句话只有在文案与代码同步时才有价值。
+    /// 改实现却没改文案、或没实现却写「已实现」，都会立刻红。
     #[test]
     fn every_n_has_a_readable_meaning() {
         for n in 1u8..=5 {
@@ -7955,30 +8126,41 @@ mod exit_observability_tests {
                 "n={n} 的翻译必须如实标注实现状态，实际: {m}"
             );
         }
-        // `n ∈ {2,5}` 是**真的实现了章节跳转**的两个取值
-        // （`exit_requests_next_chapter`），文案必须明确说「已实现」。
-        //
-        // `n == 2` 是这一轮补上的：全库 25 处 `\exit(2)` 的 `w101` 写入率是
-        // **25/25**，而修复前 `advance()` 只对 `n == 5` 触发跳转，
-        // 于是这 25 处全部走成「继续跑完本文件」—— 25 条章节边断在这里。
-        //
-        // 2026-12-17（docs/137）：`n == 1`（26 处）现在**已实现**为舰内游走（map）入口
-        // ——它不走 `w101`（26/26 处没写），所以仍不在 `exit_requests_next_chapter` 集合里。
-        for n in [1u8, 2, 5] {
+        // n ∈ {1,3,4,5} 的 director 路径都已实现（1=map / 3=default ADV /
+        // 4=title / 5=eyecatch），文案必须说「已实现」；旧文案里的「未实现」已过时。
+        for n in [1u8, 3, 4, 5] {
             assert!(
                 exit_n_meaning(n).contains("已实现"),
-                "n={n} 已实现（1=map / 2,5=章节跳转），文案必须如实标注；实际: {}",
+                "n={n} 已实现，文案必须如实标注；实际: {}",
                 exit_n_meaning(n)
             );
         }
-        // 其余几个**没**实现，不许声称已实现（这是防「过度声称」的那一半）。
-        for n in [3u8, 4] {
-            assert!(
-                !exit_n_meaning(n).contains("已实现"),
-                "n={n} 尚未实现，文案不许声称「已实现」；实际: {}",
-                exit_n_meaning(n)
-            );
-        }
+        assert!(
+            exit_n_meaning(1).contains("map") || exit_n_meaning(1).contains("MapScene"),
+            "n=1 必须是舰内游走 map；实际: {}",
+            exit_n_meaning(1)
+        );
+        assert!(
+            exit_n_meaning(4).contains("标题"),
+            "n=4 必须说明回标题；实际: {}",
+            exit_n_meaning(4)
+        );
+        assert!(
+            exit_n_meaning(5).contains("eyecatch"),
+            "n=5 必须说明 eyecatch；实际: {}",
+            exit_n_meaning(5)
+        );
+        // n == 2：章节跳转（w101 → ADV 下一章）仍可用，但原版 director type 2
+        // 是 SLG，本仓没实现——文案必须写明「未实现」，不许声称已实现。
+        let m2 = exit_n_meaning(2);
+        assert!(
+            m2.contains("未实现") && m2.contains("w101") && m2.contains("ADV"),
+            "n=2 必须写明 SLG 未实现、仍按 ADV 跳 w101；实际: {m2}"
+        );
+        assert!(
+            !m2.contains("已实现"),
+            "n=2 的 SLG 尚未实现，文案不许声称「已实现」；实际: {m2}"
+        );
         // `exit_requests_next_chapter` 是唯一判据，钉住它的取值集合：
         // 改 `exit_n_meaning` 的文案而忘了改判据（或反过来）会立刻红。
         for n in 0u8..=8 {
@@ -7990,13 +8172,21 @@ mod exit_observability_tests {
         }
     }
 
-    /// 超出 `1..=5` 的 `n` 也有翻译，不 panic（走 default 分支）。
+    /// 超出 `1..=5` 的 `n` 也有翻译，不 panic（走 default 分支 = director 1 / adv）。
+    /// docs/165：default ADV 路径已实现（与 n=3 同义），不再写「未实现」。
     #[test]
     fn out_of_range_n_does_not_panic() {
         for n in [0u8, 6, 7, 99, 255] {
             let m = exit_n_meaning(n);
             assert!(!m.is_empty(), "n={n} 也必须有翻译");
-            assert!(m.contains("未实现"), "n={n} 应当如实标注未实现");
+            assert!(
+                m.contains("已实现") && m.contains("default") && m.contains("ADV"),
+                "n={n} 应如实标注走 default ADV（已实现），实际: {m}"
+            );
+            assert!(
+                !m.contains("未实现"),
+                "n={n} 的 default ADV 已实现，文案不许再写「未实现」，实际: {m}"
+            );
         }
     }
 

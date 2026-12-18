@@ -421,7 +421,11 @@ impl CursorLayer {
         }
         let bytes = self.assets.read_path(resource).ok()?;
         let surface = fmt_image::Surface::decode(&bytes).ok()?;
-        let id = renderer.upload(&surface);
+        // docs/163：光标本体也是「名字稳定、像素固定」的静态贴图，走常驻缓存（默认解码选项）。
+        // 本层是窗口级单例、随窗口关闭由 `Renderer` 析构释放，没有逐场景 drain；它持有的
+        // 引用（最多 10 张很小的光标图）会让 `clear_cached_textures` 把这些条目标记 retired
+        // 而不是删除 —— `self.textures` 里的 id 继续可画，绝不误删。
+        let id = renderer.upload_cached(resource, &surface);
         self.textures.insert(resource.to_owned(), id);
         self.uploaded += 1;
         // 一行诊断：指针图是按**表里的名字**上传的，第一次用到哪张就打哪张。

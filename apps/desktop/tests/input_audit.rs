@@ -158,6 +158,20 @@ pub const INPUT_EVENT_COVERAGE: &[(&str, Status)] = &[
         "PointerLeave",
         Status::Handled,
     ),
+    // ---- 左键按下/松开（docs/164）----
+    // 原版 `WM_LBUTTONDOWN` / `WM_LBUTTONUP` 是两条独立消息：`CApp::OnLButtonDown/Up` →
+    // `CGMan::OnLButtonDown/Up` → 场景虚槽 `+0x40`/`+0x44`。窗口层现在分别产出 PointerDown /
+    // PointerUp（松开时另合成供其余界面用的 `Click`，坐标取按下点）。只有舰内游走 map 的
+    // `AdvScene::handle` 地图闸门把它们交给 `MapScene::handle`（`0x4023F0` → Pressed(4)、
+    // `0x4024B0` → Released(5)/取消）；ADV 正文/选项框/菜单等其余界面不消费（忽略，仍用 `Click`）。
+    (
+        "PointerDown",
+        Status::Partial("仅 map（左键按下 → 0x4023F0：按钮管理器 3→4 Pressed/焦点，不确认）；ADV 正文/选项框等忽略；其余界面仍用松开时合成的 Click"),
+    ),
+    (
+        "PointerUp",
+        Status::Partial("仅 map（左键松开 → 0x4024B0：命中==焦点且可用 → 5 Released 确认，否则回 3 取消）；ADV 正文/选项框等忽略"),
+    ),
     (
         "Click",
         Status::Handled,

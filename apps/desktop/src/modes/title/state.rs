@@ -2402,6 +2402,14 @@ impl SceneState {
     /// （`docs/01` 事故 7 的形状）。[`RatButtonManager::focus_button`] 返回
     /// [`FocusChange`]，`should_play_hover()` 就是「该不该播 `ses_0001.wav`」。
     pub(super) fn select(&mut self, delta: isize) {
+        // 退场期（`SetEffect(2)`，`0x620947D7..0x620947F4` 起）：
+        // 按钮管理器被 `sub_62092F60(btnmgr, 0)` 摘链（KillFocus），且
+        // `g_mouse_flags |= 8`（`0x62094805`）让 `OnKeyDown` / `MoveFocus`（`0x620934D9`
+        // 检查 bit3）直接早退 —— 淡出期方向键 / 滚轮 / BacklogPrev 都不能再移动焦点、
+        // 不能切出新的 `%sf`，也不能响悬停音。以前的 `select` 只挡了入场没挡退场。
+        if self.fading_out {
+            return;
+        }
         // 入场期连焦点都拿不到：原版的方向键导航是
         // `0x620934C0(dir)` → 在管理器的**焦点链**上找下一个 `CanFocus` 按钮，
         // 而入场期管理器被 `sub_62092F60(btnmgr, 0)` 摘掉了
@@ -2456,10 +2464,30 @@ impl SceneState {
     }
 
     /// `SAVELOAD` 的「当前选中槽」按钮（`[this+9]`）—— 仅当 `self.selected` 指向本模式的
-    /// 一个**槽位**按钮（不是返回键）、且该按钮当前可聚焦（启用 + 可点击）时返回。
+    /// 一个**槽位**按钮（不是返回键）、该按钮当前可聚焦（启用 + 可点击）、**且界面此刻
+    /// 处在按钮管理器 Armed 的稳态**（不在入场淡入、也不在退场淡出）时返回。
     ///
     /// 供绘制层给当前槽常驻 `%sf` 高亮（发行数据 `pffbtNN` 没有 `%sl`，见 `overlay_button_draw`）。
+    ///
+    /// # 为什么必须绑定动画（docs/167）
+    ///
+    /// `%sf` 在原版只属于**焦点**（`SetFocus 0x62093A70` 置 bit1 → 摘图），而焦点在
+    /// `SetEffect(1)`（入场，`0x62094847`）与 `SetEffect(2)`（退场，`0x620947EF`）里都被
+    /// `push 0; call 0x62092F60(btnmgr, 0)` 清掉（`sub_62093AE0` KillFocus），直到
+    /// `CGRatObj::Update` 走到 `fade_in` 才 `push 1; call 0x62092F60(btnmgr,1)` 重新激活
+    /// （`0x62094D11..0x62094D16`）；期间 `g_mouse_flags` bit3（`0x08`）屏蔽全部输入
+    /// （`0x62094805` / `0x6209485D` 置位，稳态才由 `0x62094D2B` 清）。`LockRatButton`
+    /// （`0x620930A0`）不看激活位，但发行数据没有 `%sl` 它什么也设不上 —— 所以在原版里
+    /// 入场未完成、退场已开始这两段时间画面上**不可能**出现 `%sf`。
+    ///
+    /// docs/132 为「当前槽」补的 `%sf` 回退只是把原版 Init 想标的槽画出来（默认槽本身
+    /// 仍由 `select_saveload_current_slot` 选中，`[this+9]` 逻辑不变）；这笔可见高亮必须
+    /// 绑定到界面动画：`tick >= rest_tick`（按钮管理器 Armed）之后才出现，一开始退场
+    /// （`fading_out`，`SetEffect(2)` 已 KillFocus）就立刻消失。
     fn saveload_selected_slot_button(&self) -> Option<i32> {
+        if self.entrance_in_progress() || self.fading_out {
+            return None;
+        }
         let mode = SaveLoadMode::from_scene_name(&self.scene.name)?;
         let (id, _, _) = self.buttons.get(self.selected)?;
         mode.button_id_to_slot(*id)?;
@@ -2498,7 +2526,16 @@ impl SceneState {
         if self.album.is_none() {
             return false;
         }
-        let show_bar = self.album_bar_visible() && self.album_bar.is_some();
+        // ★ docs/167：底栏 `pxscr00.rat` 是**独立的** `CGRatObj`，自己的入场 `SetEffect(1)`
+        // 要到它的 `fade_in = 55` 才 `push 1; call 0x62092F60(btnmgr, 1)` 解禁（分类页主场景
+        // 只有 52，先解禁）。在那之前底栏管理器不在活动焦点链里，方向键不可能落到它的按钮上
+        // （`pointer_move_album_bar` / `click_album_bar` 早已各按 `bar.tick` 判同一道门；
+        // 键盘导航这里以前只看了主场景的 `entrance_in_progress`，会在底栏还在淡入时把
+        // `%sf` 焦点给底栏按钮并响悬停音）。
+        let bar_armed = self.album_bar.as_ref().is_some_and(|bar| {
+            !super::anim::entrance_in_progress(self.play_anims, bar.tick, bar.rest_tick)
+        });
+        let show_bar = self.album_bar_visible() && bar_armed;
         let button_ids = self.album_nav_ids(show_bar);
         if button_ids.is_empty() {
             return false;
@@ -3822,6 +3859,42 @@ impl SceneState {
         self.tick = self.tick.max(self.rest_tick);
         let ms_per_frame = self.scene.rat.millis_per_frame().unwrap_or(16).max(1);
         self.elapsed_secs = (self.tick as f32) * (ms_per_frame as f32) / 1000.0;
+        // ★ docs/167：`SetEffect(2)` 的退场分支（`Iks2DGrp.dll` `0x620947D7..0x620947F4`）
+        // 先 `push 0; call 0x62092F60(btnmgr, 0)` → `sub_62093AE0`(KillFocus) 清掉焦点位，
+        // 并把 `g_mouse_flags |= 8`（`0x62094805`）屏蔽全部鼠标/键盘。所以淡出开始的第一帧起
+        // 画面上就不该再有任何焦点 `%sf`（回退到 Blocked > Locked > Normal）。
+        // 以前这里只置 `fading_out` 拦输入、不清焦点，鼠标点完/键盘选完的 `%sf`
+        // 会跟着整段退场淡出一路画到切场。
+        self.button_mgr.clear_focus();
+        // ALBUM 的底栏是**独立的** `CGRatObj`：只有真正离开鉴赏（`0x40B1C0` 对逐层
+        // `SetEffect(2)`）时它的按钮管理器才被禁、焦点才清；页内换图（主场景单独
+        // `SetEffect(2)`）时底栏常驻不退场（docs/98 §6），它的焦点不能跟着清。
+        if self.album_exit_in_progress() {
+            if let Some(bar) = self.album_bar.as_mut() {
+                bar.buttons.clear_focus();
+            }
+        }
+    }
+
+    /// 模态弹窗（`self.modal` 里的独立 `SceneState`）开始播自己的 `SetEffect(2)` 淡出。
+    ///
+    /// `sub_40DE20`（`DIALOG::OnMsg`）在 `0x40DE5F` 对弹窗 `.rat` 调
+    /// `CGMan::SetEffect(handle, 2, 0, 0, 0)`；引擎侧 `CGRatObj::SetEffect(2)`
+    /// （`Iks2DGrp.dll` `0x620947D7..0x62094805`）先
+    /// `push 0; call 0x62092F60(btnmgr, 0)` → `sub_62093AE0` KillFocus，并置
+    /// `g_mouse_flags |= 8`。所以弹窗退场淡出的第一帧起就不该再画它的 `%sf`
+    /// （Blocked/Locked 仍保留，`sub_620932A0` 只在解禁时重算）。
+    ///
+    /// 与父场景的 [`Self::begin_fade_out`] 分开：弹窗的 `.rat`、`rest_tick`、`fade_out_target`
+    /// 是它自己的，而且弹窗不进 `pending`/`fading_out` 的换场通道，只有自己的
+    /// `modal.fading_out` 门。两个入口的「清焦点」是同一原版调用点的两次落地。
+    fn begin_modal_fade_out(&mut self) {
+        self.fading_out = true;
+        self.button_mgr.clear_focus();
+        self.playing = true;
+        self.tick = self.tick.max(self.rest_tick);
+        let ms_per_frame = self.scene.rat.millis_per_frame().unwrap_or(16).max(1);
+        self.elapsed_secs = (self.tick as f32) * (ms_per_frame as f32) / 1000.0;
     }
 
     /// 该不该先播「标题收场淡出」到黑帧，再执行动作。
@@ -4328,11 +4401,9 @@ impl SceneState {
                 self.pending_dialog.as_ref().map(|d| d.kind),
             );
             if !skip_modal_fade && self.play_anims && modal.fade_out_target > modal.rest_tick {
-                modal.fading_out = true;
-                modal.playing = true;
-                modal.tick = modal.tick.max(modal.rest_tick);
-                let ms_per_frame = modal.scene.rat.millis_per_frame().unwrap_or(16).max(1);
-                modal.elapsed_secs = (modal.tick as f32) * (ms_per_frame as f32) / 1000.0;
+                // `sub_40DE20` 的 `0x40DE5F` 对弹窗自己的 `.rat` 发 `SetEffect(2)`：
+                // 起播 + KillFocus 都在 [`Self::begin_modal_fade_out`]（docs/167）。
+                modal.begin_modal_fade_out();
                 self.modal = Some(modal);
             } else if let Some(res) = self.modal_resolution.take() {
                 let mut ids = Vec::new();
@@ -4437,6 +4508,9 @@ impl SceneState {
             InputEvent::Quit => println!("收到 Quit。"),
             // docs/147：Tab/BackTab 只给舰内游走 map 用；标题/鉴赏各界面没有 Tab 语义 → 忽略。
             InputEvent::Tab | InputEvent::BackTab => {}
+            // docs/164：PointerDown/PointerUp 只给舰内游走 map 的按住/松开状态机；标题/鉴赏无此语义 → 忽略
+            // （它们仍消费松开时合成的 `Click`）。
+            InputEvent::PointerDown { .. } | InputEvent::PointerUp { .. } => {}
         }
         self.sprites()
     }
@@ -4772,6 +4846,11 @@ impl SceneState {
         self.begin_fade_out();
     }
 
+    /// 起播模态弹窗自己的退场淡出（测试用：与 `handle_modal_input` 调的是**同一个**方法）。
+    pub(super) fn begin_modal_fade_out_for_test(&mut self) {
+        self.begin_modal_fade_out();
+    }
+
     /// 当前是否还在等退场播完（测试用：`apply_pending` 里那道门禁的判据）。
     pub(super) fn waiting_for_exit_fade_for_test(&self) -> bool {
         self.waiting_for_exit_fade()
@@ -4974,7 +5053,14 @@ fn load_texture(name: &str, renderer: &mut Renderer) -> Option<(TextureId, (u32,
             return None;
         }
     };
-    Some((renderer.upload(&image.surface), (image.width, image.height)))
+    // docs/163：ALBUM 放大图（静态大图、默认解码选项）走常驻 GPU 缓存。每次成功调用 =
+    // 调用方（`AlbumZoom::texture` / `prev`）拿到 1 份引用，由 `AlbumZoom::collect_texture_ids`
+    // 随换图 / 淡出结束 / 退出鉴赏交回 `free_texture` 恰好一次；`clear_cached_textures`
+    // 在 title 换阶段时统一清（先于任何仍被持有的条目只会 retired，不删）。
+    Some((
+        renderer.upload_cached(name, &image.surface),
+        (image.width, image.height),
+    ))
 }
 
 /// [`load_texture`] 的纯解码一半（不碰 GPU；测试可注入独立缓存数 miss/hit）。

@@ -55,145 +55,337 @@ impl std::fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
-/// 贴图句柄。由 [`Renderer::upload`] 返回，只在本渲染器内有效。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// 贴图句柄。由 [`Renderer::upload`] / [`Renderer::upload_cached`] 返回，只在本渲染器内有效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TextureId(pub u32);
 
-/// [`Renderer::free_texture`] 查询 [`UploadCache`] 的引用计数之后该做什么（docs/160）。
+/// [`Renderer::free_texture`] 查询 [`UploadCache`] 的引用计数之后该做什么（docs/160 / docs/163）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReleaseOutcome {
-    /// 这个句柄不归 `UploadCache` 管（旧 `upload` 的句柄，或已经释放过的缓存句柄）：
+pub enum ReleaseOutcome {
+    /// 这个句柄不归 `UploadCache` 管（旧 `upload` 的句柄，或已经释放过的非缓存句柄）：
     /// 按旧的「单持有者」语义直接回收 GPU 槽位。
     NotCached,
-    /// 还有别的持有者：只减了引用数，**不能**回收 GPU 槽位。附带剩余引用数。
+    /// 句柄归常驻缓存管，但调用方并没有持有它（引用数已经只剩缓存自持的 1 份）：
+    /// 额外的 `free_texture` 是幂等空操作，**不能**回收 GPU 槽位，也不能动缓存自持的那一份。
+    NotHeld,
+    /// 场景释放后缓存仍自持 1 份（或还有别的持有者）：只减了引用数，**不能**回收 GPU 槽位。
+    /// 附带剩余引用数（含缓存自持的 1 份，恒 `>= 1`）。
     StillReferenced(usize),
-    /// 最后一个持有者释放了：表项已经移除，调用方必须回收 GPU 槽位。
+    /// 缓存自持的那一份被释放了（LRU 淘汰 / 清空 / 降上限）：表项已经移除，调用方必须回收 GPU 槽位。
     LastReference,
 }
 
-/// [`Renderer::upload_cached`] 的活跃共享表与引用计数（**纯逻辑**，不碰 GPU，docs/160）。
+/// `upload_cached` 常驻缓存默认最多保留多少条（与 `tex_cache::DEFAULT_MAX_ENTRIES` 同值）。
+pub const DEFAULT_UPLOAD_CACHE_MAX_ENTRIES: usize = 64;
+/// `upload_cached` 常驻缓存默认最多保留多少估算字节（RGBA8 像素 = `w * h * 4`，64 MiB）。
+pub const DEFAULT_UPLOAD_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// 估算一张已上传贴图的 GPU 字节数：RGBA8 像素 `width * height * 4`（饱和乘，不小于 4）。
+///
+/// 只是**估算**：不含 wgpu 的 `Texture` / `TextureView` / `BindGroup` / 驱动对齐等元数据。
+/// 与 `tex_cache::DecodedTextureCache` 的字节口径一致，便于两个上限对照。
+pub fn upload_cache_bytes(surf: &fmt_image::Surface) -> usize {
+    let w = surf.width.max(1) as usize;
+    let h = surf.height.max(1) as usize;
+    w.saturating_mul(h).saturating_mul(4)
+}
+
+/// [`Renderer::upload_cached`] 的**常驻 LRU 缓存 + 引用计数**（纯逻辑，不碰 GPU，docs/163）。
 ///
 /// # 语义
 ///
 /// * `key → TextureId`：同一个 key 的多次 `upload_cached` 共用同一张 GPU 贴图；
 ///   命中时不再 `create_texture` / `write_texture`。
-/// * `TextureId → (key, refs)`：每次 `upload_cached`（命中或新建）记 1 份使用；
-///   每次 `free_texture(id)` 减 1。减到 0 时把 key 从 `by_key` 移除并交出
-///   [`ReleaseOutcome::LastReference`]，由 `Renderer` 真正删除 GPU 贴图槽位。
-/// * 表**不额外持有**一份引用：最后一个持有者 `free_texture` 后条目就消失，
-///   下次同 key 会重新上传。所以它是「仍然活着的已上传贴图的共享表」，
-///   不是跨空闲期的常驻显存缓存（不会让已无人使用的贴图占着显存）。
+/// * **缓存自持 1 份引用**：`insert_new` 把 `refs` 置为 2（缓存 1 + 首个调用方 1）；
+///   每次 `upload_cached` 命中 `refs += 1`；每次场景 `free_texture(id)` 只在
+///   `refs > 1` 时减 1。场景全部释放后 `refs == 1`（只剩缓存自持），GPU 贴图与
+///   `TextureId` **继续保留**，下次同 key 直接命中同一 `TextureId`（0 次上传）。
+/// * 只有以下三种情况才真正放过缓存自持的那 1 份：
+///   1. **LRU 淘汰**（条数 / 估算字节超过上限，`set_limits` 触发）：按 `last_used`
+///      最旧优先。`refs == 1` 的条目立即摘除并交回句柄（`Renderer` 删 GPU 槽位）；
+///      `refs > 1`（场景还持有）的条目**不删**，只摘 `by_key` 并标记 `retired`
+///      （延迟删除）：不可再被命中，等最后一个外部持有者 `release` 时再交出
+///      [`ReleaseOutcome::LastReference`]。
+///   2. [`Self::clear`]（`Renderer::clear_cached_textures`）：同淘汰；`refs > 1` 的条目
+///      同样只 `retired`，绝不删仍被场景画着的槽位。
+///   3. `Renderer` 析构：`textures` 与表一起丢弃。
+/// * `retired` 条目不计入常驻条数 / 字节上限（它们已经不在可命中集合里，只是等最后一次
+///   外部 `release`）；`is_cached(id)` 对它们仍为 `true`（`update_texture` 必须继续拒绝）。
 /// * key 按 ASCII 小写归一（贴图名大小写不敏感）；**空 key 不缓存**，
 ///   退化成普通 `upload` 的单持有者语义。
 /// * 与 `textures: Vec<Option<GpuTexture>>` 的关系：本表只记计数与映射，
-///   `TextureId` 仍指向 `textures` 的槽位；`Renderer` 析构时两者一起丢掉
-///   （`wgpu::Texture` 随 `textures` 释放，不需要手写 `Drop`）。
+///   `TextureId` 仍指向 `textures` 的槽位；被淘汰 / 清空 / 释放的缓存句柄**不**归还
+///   `free_slots`（`TextureId` 永不复用）；`Renderer` 析构时两者一起丢掉。
+/// * 上限：默认 [`DEFAULT_UPLOAD_CACHE_MAX_ENTRIES`] 条 / [`DEFAULT_UPLOAD_CACHE_MAX_BYTES`]
+///   估算字节，可经 [`Self::with_limits`] / [`Self::set_limits`] 配置。`max_entries == 0`
+///   或 `max_bytes == 0` 等价于关闭缓存；单张就超过字节上限的图不进缓存（`admits` 为假）。
 ///
 /// # 为什么单拎出来
 ///
-/// 真正的 `Renderer` 要窗口 + GPU 才能建，CI 里造不出来；把映射与引用计数
-/// 抽成不依赖 wgpu 的结构体，就能用纯 CPU 单测把「同 key 共享 / 引用归零才删」
-/// 这些行为逐条钉住（见 `mod tests` 的 `cached_upload_*`）。
-#[derive(Debug, Default)]
-pub(crate) struct UploadCache {
-    /// 小写 key → 当前那一个共享句柄。
+/// 真正的 `Renderer` 要窗口 + GPU 才能建，CI 里造不出来；把映射、引用计数与
+/// LRU 淘汰抽成不依赖 wgpu 的结构体，就能用纯 CPU 单测把「同 key 共享 /
+/// 释放后仍常驻命中 / LRU 淘汰 / 被持有者延迟删除 / 清空 / 上限」逐条钉住
+/// （见 `mod tests` 的 `cached_upload_*`，以及 desktop 侧 `tex_cache` 的
+/// `resident_upload_cache_hits_after_scene_release`）。
+#[derive(Debug)]
+pub struct UploadCache {
+    /// 小写 key → 当前**可命中**的那一个共享句柄（不含 `retired` 条目）。
     by_key: HashMap<String, TextureId>,
-    /// 共享句柄 → (它的小写 key, 当前持有者数量)。
+    /// 共享句柄 → 条目（含 `retired` 的延迟删除条目）。
     by_id: HashMap<TextureId, UploadEntry>,
+    /// 当前可命中条目的估算字节数之和。
+    bytes: usize,
+    /// 单调递增的访问时钟（LRU 依据）。
+    next_tick: u64,
+    /// 条数上限（0 = 关闭缓存）。
+    max_entries: usize,
+    /// 估算字节上限（0 = 关闭缓存）。
+    max_bytes: usize,
     /// 命中次数（第二次起不再上传）。
     hits: u64,
     /// 未命中次数（真正上传并登记的新条目）。
     misses: u64,
+    /// 因超限 / 降上限而离开可命中集合的条目数（立即删除或 `retired` 都算一次）。
+    evictions: u64,
 }
 
-/// `UploadCache::by_id` 的值：key 与当前持有者数量。
+/// `UploadCache::by_id` 的值。
 #[derive(Debug)]
 struct UploadEntry {
+    /// 小写 key。
     key: String,
+    /// 引用数 = 缓存自持的 1 份 + 场景当前持有的份数；恒 `>= 1`。
     refs: usize,
+    /// 估算的 GPU 字节数（RGBA8 像素）。
+    bytes: usize,
+    /// 最近一次 `acquire` / `insert_new` 的时钟值（LRU 依据）。
+    last_used: u64,
+    /// 已被淘汰 / 清空但还被场景持有：已从 `by_key` 摘除（不可再命中），
+    /// 等最后一个外部持有者 `release` 时再交 [`ReleaseOutcome::LastReference`]。
+    retired: bool,
+}
+
+impl Default for UploadCache {
+    fn default() -> Self {
+        Self::with_limits(DEFAULT_UPLOAD_CACHE_MAX_ENTRIES, DEFAULT_UPLOAD_CACHE_MAX_BYTES)
+    }
 }
 
 impl UploadCache {
-    /// 空表。
-    pub(crate) fn new() -> Self {
+    /// 空表，使用默认上限（64 条 / 64 MiB）。
+    pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 空表 + 自定义上限（`max_entries == 0` 或 `max_bytes == 0` 等价于关闭缓存）。
+    pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            by_key: HashMap::new(),
+            by_id: HashMap::new(),
+            bytes: 0,
+            next_tick: 0,
+            max_entries,
+            max_bytes,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    /// 这张图（`bytes` 估算字节数）是否允许进入常驻缓存：
+    /// 上限为 0（关闭缓存）或单张超过字节上限 → `false`（调用方退化成普通 `upload`）。
+    pub fn admits(&self, bytes: usize) -> bool {
+        self.max_entries > 0 && self.max_bytes > 0 && bytes <= self.max_bytes
     }
 
     /// 查 key：命中就引用数 +1 并返回已有句柄；未命中（含空 key）返回 `None`。
     ///
-    /// 调用方拿到 `None` 后才去真正上传，再用 [`Self::insert_new`] 登记 refs = 1。
-    pub(crate) fn acquire(&mut self, key: &str) -> Option<TextureId> {
+    /// 命中同时刷新 LRU 时钟。调用方拿到 `None` 后才去真正上传，
+    /// 再用 [`Self::insert_new`] 登记（缓存 1 份 + 调用方 1 份）。
+    pub fn acquire(&mut self, key: &str) -> Option<TextureId> {
         if key.is_empty() {
             return None;
         }
-        let key = key.to_ascii_lowercase();
-        let id = *self.by_key.get(&key)?;
+        let lower = key.to_ascii_lowercase();
+        let id = *self.by_key.get(&lower)?;
+        self.next_tick += 1;
+        let tick = self.next_tick;
         let entry = self
             .by_id
             .get_mut(&id)
             .expect("UploadCache: by_key 与 by_id 必须同步");
         entry.refs += 1;
+        entry.last_used = tick;
         self.hits += 1;
         Some(id)
     }
 
-    /// 把一次刚上传得到的句柄登记为新 key 的首个持有者（refs = 1）。空 key 不登记。
+    /// 把一次刚上传得到的句柄登记为常驻条目：**refs = 2（缓存自持 1 + 调用方 1）**。
+    /// 空 key 不登记。登记后按上限做 LRU 淘汰，返回**必须立即回收**的 GPU 句柄
+    /// （仍被场景持有的条目只会被标记 `retired`，不在返回值里）。
     ///
     /// 只能在 [`Self::acquire`] 返回 `None` 之后调用（同一个 key 不重复登记）。
-    pub(crate) fn insert_new(&mut self, key: &str, id: TextureId) {
+    pub fn insert_new(&mut self, key: &str, id: TextureId, bytes: usize) -> Vec<TextureId> {
         if key.is_empty() {
-            return;
+            return Vec::new();
         }
-        let key = key.to_ascii_lowercase();
+        let lower = key.to_ascii_lowercase();
         debug_assert!(
-            !self.by_key.contains_key(&key),
-            "insert_new 只能登记未命中的 key：{key}"
+            !self.by_key.contains_key(&lower),
+            "insert_new 只能登记未命中的 key：{lower}"
         );
         debug_assert!(
             !self.by_id.contains_key(&id),
             "insert_new 的句柄不应已在引用计数表里：{id:?}"
         );
-        self.by_key.insert(key.clone(), id);
-        self.by_id.insert(id, UploadEntry { key, refs: 1 });
+        self.next_tick += 1;
+        let tick = self.next_tick;
+        self.by_key.insert(lower.clone(), id);
+        self.by_id.insert(
+            id,
+            UploadEntry {
+                key: lower,
+                refs: 2,
+                bytes,
+                last_used: tick,
+                retired: false,
+            },
+        );
+        self.bytes = self.bytes.saturating_add(bytes);
         self.misses += 1;
+        self.trim()
     }
 
-    /// `free_texture(id)`：归引用计数管就减 1；见 [`ReleaseOutcome`]。
-    pub(crate) fn release(&mut self, id: TextureId) -> ReleaseOutcome {
+    /// 场景释放自己的那一份（`free_texture(id)`）。见 [`ReleaseOutcome`]。
+    ///
+    /// * 不在表里 → `NotCached`（旧 `upload` 的句柄，走旧的立即回收）；
+    /// * 表里但 `refs <= 1` → `NotHeld`（调用方没持有：幂等空操作，**不**动缓存自持的那一份）；
+    /// * 减完仍 `> 1` → `StillReferenced(refs)`（场景还持有）；
+    /// * 减到 1：条目未 `retired` → `StillReferenced(1)`（常驻，GPU 槽位保留）；
+    ///   条目已 `retired` → 表项移除并返回 `LastReference`（调用方回收 GPU 槽位）。
+    pub fn release(&mut self, id: TextureId) -> ReleaseOutcome {
         let Some(entry) = self.by_id.get_mut(&id) else {
             return ReleaseOutcome::NotCached;
         };
-        entry.refs -= 1;
-        let remaining = entry.refs;
-        if remaining > 0 {
-            return ReleaseOutcome::StillReferenced(remaining);
+        if entry.refs <= 1 {
+            // 调用方并没有持有它（多释放一次）：不能把缓存自持的那 1 份减掉。
+            return ReleaseOutcome::NotHeld;
         }
-        let entry = self.by_id.remove(&id).expect("上一步刚确认存在");
-        let removed = self.by_key.remove(&entry.key);
-        debug_assert_eq!(removed, Some(id), "UploadCache: by_key 与 by_id 必须同步");
-        ReleaseOutcome::LastReference
+        entry.refs -= 1;
+        if entry.refs > 1 {
+            return ReleaseOutcome::StillReferenced(entry.refs);
+        }
+        if entry.retired {
+            let entry = self.by_id.remove(&id).expect("上一步刚确认存在");
+            debug_assert_eq!(entry.refs, 1);
+            return ReleaseOutcome::LastReference;
+        }
+        ReleaseOutcome::StillReferenced(1)
+    }
+
+    /// 重新设定上限并立刻按 LRU 淘汰；返回必须立即回收的 GPU 句柄。
+    pub fn set_limits(&mut self, max_entries: usize, max_bytes: usize) -> Vec<TextureId> {
+        self.max_entries = max_entries;
+        self.max_bytes = max_bytes;
+        self.trim()
+    }
+
+    /// 清空常驻表：返回必须**立即**回收的 GPU 句柄。
+    ///
+    /// 仍被场景持有的条目（`refs > 1`）不会被删，只从 `by_key` 摘除并标记 `retired`
+    /// （之后不可命中；等最后一次 `release` 才交回 `LastReference`）。调用方应在场景
+    /// 都已 drain 的 teardown 时机调用；即便有漏网的持有者也不会误删仍在画的贴图。
+    pub fn clear(&mut self) -> Vec<TextureId> {
+        let mut trash = Vec::new();
+        let ids: Vec<TextureId> = self.by_id.keys().copied().collect();
+        for id in ids {
+            let Some(entry) = self.by_id.get_mut(&id) else {
+                continue;
+            };
+            if entry.retired {
+                continue;
+            }
+            let removed = self.by_key.remove(&entry.key);
+            debug_assert_eq!(removed, Some(id), "UploadCache: by_key 与 by_id 必须同步");
+            entry.retired = true;
+            if entry.refs <= 1 {
+                self.by_id.remove(&id);
+                trash.push(id);
+            }
+        }
+        self.bytes = 0;
+        trash
+    }
+
+    /// 按 LRU 淘汰直到满足上限；返回必须立即回收的 GPU 句柄。
+    /// 仍被场景持有的最旧条目只标记 `retired`（延迟到最后一次 `release`），不删。
+    fn trim(&mut self) -> Vec<TextureId> {
+        let mut trash = Vec::new();
+        while self.by_key.len() > self.max_entries || self.bytes > self.max_bytes {
+            let victim = self
+                .by_id
+                .iter()
+                .filter(|(_, e)| !e.retired)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(&id, _)| id);
+            let Some(id) = victim else {
+                break;
+            };
+            let entry = self.by_id.get_mut(&id).expect("min_by_key 刚给出 id");
+            let removed = self.by_key.remove(&entry.key);
+            debug_assert_eq!(removed, Some(id), "UploadCache: by_key 与 by_id 必须同步");
+            entry.retired = true;
+            self.bytes = self.bytes.saturating_sub(entry.bytes);
+            self.evictions += 1;
+            if entry.refs <= 1 {
+                self.by_id.remove(&id);
+                trash.push(id);
+            }
+        }
+        trash
     }
 
     /// 这个句柄当前是否归共享表管（`update_texture` 的守卫用）。
-    pub(crate) fn is_cached(&self, id: TextureId) -> bool {
+    /// 对已 `retired`（延迟删除）的条目仍为 `true`：它的 GPU 槽位还在被场景画着。
+    pub fn is_cached(&self, id: TextureId) -> bool {
         self.by_id.contains_key(&id)
     }
 
-    /// 诊断/测试：key（大小写不敏感）当前有多少个持有者。
-    pub(crate) fn refs(&self, key: &str) -> Option<usize> {
+    /// 这个句柄是否仍在可命中集合里（未 `retired`）。
+    pub fn is_resident(&self, id: TextureId) -> bool {
+        self.by_id.get(&id).is_some_and(|e| !e.retired)
+    }
+
+    /// 诊断/测试：key（大小写不敏感）当前有多少个引用（含缓存自持的 1 份）；
+    /// 不存在或已 `retired`（不可命中）返回 `None`。
+    pub fn refs(&self, key: &str) -> Option<usize> {
         let id = self.by_key.get(&key.to_ascii_lowercase())?;
         self.by_id.get(id).map(|e| e.refs)
     }
 
-    /// 诊断/测试：当前活跃的 key 数量。
-    pub(crate) fn len(&self) -> usize {
+    /// 诊断/测试：某个句柄当前的引用数（含缓存自持的 1 份；含 `retired` 条目）。
+    pub fn entry_refs(&self, id: TextureId) -> Option<usize> {
+        self.by_id.get(&id).map(|e| e.refs)
+    }
+
+    /// 诊断/测试：当前可命中（常驻）的 key 数量。
+    pub fn len(&self) -> usize {
         self.by_key.len()
     }
 
-    /// 诊断/测试：`(hits, misses)`。
-    #[allow(dead_code, reason = "诊断/测试接口：命中与未命中计数")]
-    pub(crate) fn counters(&self) -> (u64, u64) {
-        (self.hits, self.misses)
+    /// 诊断/测试：表里还剩多少个句柄（含 `retired` 等最后一次释放的）。
+    pub fn live_len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    /// 诊断/测试：当前可命中条目的估算字节数之和。
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// 诊断/测试：`(hits, misses, evictions)`。
+    pub fn counters(&self) -> (u64, u64, u64) {
+        (self.hits, self.misses, self.evictions)
     }
 }
 
@@ -603,9 +795,10 @@ pub struct Renderer {
     textures: Vec<Option<GpuTexture>>,
     /// 已释放可复用的 `textures` 下标池，防止长会话或频繁切屏时槽位无限增长。
     free_slots: Vec<u32>,
-    /// `upload_cached` 的活跃共享表（key → 同一张 GPU 贴图，含引用计数）。
-    /// 只在 renderer 内：`Renderer` 析构时与 `textures` 一起丢弃；`tex_cache::clear()`
-    /// 只清 CPU 解码缓存，**不**动它（见 docs/160）。
+    /// `upload_cached` 的**常驻 LRU 缓存**（key → 同一张 GPU 贴图，含引用计数与估算字节）。
+    /// 缓存自持 1 份引用：场景全部释放后条目仍常驻可命中，直到 LRU 淘汰 /
+    /// [`Self::clear_cached_textures`] / `Renderer` 析构（docs/163）。
+    /// `tex_cache::clear()` 只清 CPU 解码缓存，**不**直接动它（见 docs/160 / docs/163）。
     upload_cache: UploadCache,
     /// 纯色四边形共用的 1×1 白贴图句柄（延迟创建，见 [`Self::solid_texture`]）。
     white_texture: Option<TextureId>,
@@ -872,44 +1065,88 @@ impl Renderer {
         Ok(renderer)
     }
 
-    /// 上传一张 RGBA8 贴图，返回句柄（**独立**一张，不参与 [`Self::upload_cached`] 的共享表）。
+    /// 上传一张 RGBA8 贴图，返回句柄（**独立**一张，不参与 [`Self::upload_cached`] 的常驻缓存）。
     pub fn upload(&mut self, surf: &fmt_image::Surface) -> TextureId {
         self.upload_raw(surf)
     }
 
-    /// 按 `key` 共享上传（docs/160）：同一 key 已经有**仍被引用**的 GPU 贴图时，
-    /// 不做任何 `create_texture` / `write_texture`，直接返回同一个 [`TextureId`]
-    /// 并把引用数 +1；否则走一次普通上传并登记 refs = 1。
+    /// 按 `key` 共享上传，并让 GPU 贴图**常驻**在有界 LRU 里（docs/160 / docs/163）：
+    ///
+    /// * 命中（同一 key 已在常驻表里，哪怕所有场景都已释放、只剩缓存自持的 1 份）：
+    ///   不做任何 `create_texture` / `write_texture`，直接返回同一个 [`TextureId`] 并把引用数 +1。
+    /// * 未命中：走一次**独立新槽位**的上传并登记（`refs = 2`：缓存自持 1 + 调用方 1）。
+    /// * 场景用完后 [`Self::free_texture`] **恰好一次**：`refs` 减 1；减到 1（只剩缓存自持）
+    ///   时 GPU 贴图与 `TextureId` 都保留，下次同 key 仍可命中。真正删除只发生在 LRU 淘汰 /
+    ///   [`Self::clear_cached_textures`] / `Renderer` 析构。
     ///
     /// # 引用计数约定
     ///
-    /// 每次调用（无论命中还是新建）都算拿到 **1 份**引用；调用方不再使用时
-    /// 必须 [`Self::free_texture`] **恰好一次**。`free_texture` 先查共享表：
-    /// 还有别的持有者就只减引用（贴图继续可用）；减到 0 才删除 GPU 槽位并从表里移除。
+    /// 每次调用（无论命中还是新建）都算调用方拿到 **1 份**引用；调用方不再使用时必须
+    /// [`Self::free_texture`] **恰好一次**。额外的 `free_texture` 返回 `NotHeld` 且不做任何事
+    /// （不会把缓存自持的那一份减掉）。调用方每少释放一次，条目就一直被它“持有”，
+    /// 淘汰时只能 `retired` 延迟删除，直到 `Renderer` 析构才回收。
+    ///
+    /// # 上限
+    ///
+    /// 默认 [`DEFAULT_UPLOAD_CACHE_MAX_ENTRIES`] 条 / [`DEFAULT_UPLOAD_CACHE_MAX_BYTES`] 估算字节，
+    /// 可用 [`Self::set_upload_cache_limits`] 配置。上限为 0 或单张超过字节上限时退化成普通
+    /// [`Self::upload`] 的单持有者语义（不登记、`free_texture` 立即回收）。超限时按
+    /// `last_used` 最旧优先淘汰；仍被场景持有的条目不删，只标记延迟删除（见 [`UploadCache`]）。
     ///
     /// # key 的约定
     ///
-    /// `key` 必须唯一标识像素内容（本仓库用贴图名；`tex_cache` 的 `DecodeOptions`
-    /// 后缀也包含在 key 里）。命中时**不**比较 `surf` 的像素或尺寸 —— 以 key 为准，
-    /// 对同一 key 传入另一张图是调用方的 bug。key 为空时退化成普通 [`Self::upload`]
-    /// （每次新句柄、不计引用）。key 按 ASCII 小写归一（`PVEFF00.T32` == `pveff00.t32`）。
+    /// `key` 必须唯一标识像素内容：贴图名 + 解码选项（默认选项就是小写贴图名；
+    /// 非默认 `DecodeOptions` 必须带 `#tbm16=…` 这类后缀，见 `tex_cache::gpu_cache_key`）。
+    /// 命中时**不**比较 `surf` 的像素或尺寸 —— 以 key 为准，对同一 key 传入另一张图是调用方的 bug。
+    /// key 为空时退化成普通 [`Self::upload`]（每次新句柄、不计引用）。
+    /// key 按 ASCII 小写归一（`PVEFF00.T32` == `pveff00.t32`）。
     ///
     /// # 为什么缓存句柄不能 `update_texture`
     ///
-    /// 共享句柄可能同时被多个场景画着；原地覆盖会改到别人的画面，所以
-    /// [`Self::update_texture`] 对缓存句柄返回 `false`。需要逐帧改内容的图层
-    /// （文字画布、影片、立绘）继续用普通 [`Self::upload`] + `update_texture`。
+    /// 共享 / 常驻句柄可能同时被多个场景（或缓存本身）持有；原地覆盖会改到别人的画面，
+    /// 所以 [`Self::update_texture`] 对缓存句柄（含已 `retired` 的）返回 `false`。
+    /// 需要逐帧改内容的图层（文字画布、影片、地图文字）继续用普通 [`Self::upload`] + `update_texture`；
+    /// 内容随状态变化但离散切换的图层（背景 / 立绘 / 名条 / 小头像）改为按内容 key 走 `upload_cached`。
     pub fn upload_cached(&mut self, key: &str, surf: &fmt_image::Surface) -> TextureId {
+        if key.is_empty() {
+            // 空 key 退化：普通 upload 的单持有者语义（每次新句柄、free_texture 立即回收）。
+            return self.upload(surf);
+        }
         if let Some(id) = self.upload_cache.acquire(key) {
             return id;
         }
-        let id = self.upload_raw(surf);
-        self.upload_cache.insert_new(key, id);
+        let bytes = upload_cache_bytes(surf);
+        if !self.upload_cache.admits(bytes) {
+            // 缓存关闭（上限 0）或单张超过字节上限：不登记，按普通 upload 处理。
+            return self.upload(surf);
+        }
+        // 缓存句柄用**全新**槽位（不复用 free_slots）：淘汰 / 清空后的 TextureId 永不复用。
+        let id = self.upload_raw_fresh(surf);
+        let trash = self.upload_cache.insert_new(key, id, bytes);
+        self.delete_cached_slots(trash);
         id
     }
 
-    /// 真正创建 GPU 纹理并写像素的那一半（不做任何缓存 / 引用计数）。
+    /// 普通 `upload` 的物理上传：允许复用旧 `upload` 释放出来的 `free_slots` 槽位。
     fn upload_raw(&mut self, surf: &fmt_image::Surface) -> TextureId {
+        self.upload_raw_inner(surf, true)
+    }
+
+    /// 缓存条目的物理上传：**不**复用 `free_slots`（`TextureId` 永不复用，避免旧句柄 ABA）。
+    fn upload_raw_fresh(&mut self, surf: &fmt_image::Surface) -> TextureId {
+        self.upload_raw_inner(surf, false)
+    }
+
+    /// 真正创建 GPU 纹理并写像素的那一半（不做任何缓存 / 引用计数）。
+    ///
+    /// `reuse_freed_slots` 只对旧 `upload` 为真：旧 `free_texture` 把槽位推回 `free_slots`
+    /// 供下一次旧 `upload` 复用（与改动前逐字相同）。缓存上传永远 `false` → 新槽位只增；
+    /// 缓存句柄被淘汰 / 清空后**不**进 `free_slots`，所以它的 `TextureId` 永不复用。
+    fn upload_raw_inner(
+        &mut self,
+        surf: &fmt_image::Surface,
+        reuse_freed_slots: bool,
+    ) -> TextureId {
         // 与交换链保持一致的 sRGB 性（见模块文档）
         let format = if self.config.format.is_srgb() {
             wgpu::TextureFormat::Rgba8UnormSrgb
@@ -978,7 +1215,12 @@ impl Renderer {
             _texture: texture,
             _view: view,
         };
-        if let Some(slot_idx) = self.free_slots.pop() {
+        let reused_slot = if reuse_freed_slots {
+            self.free_slots.pop()
+        } else {
+            None
+        };
+        if let Some(slot_idx) = reused_slot {
             self.textures[slot_idx as usize] = Some(gpu_tex);
             TextureId(slot_idx)
         } else {
@@ -988,16 +1230,29 @@ impl Renderer {
         }
     }
 
-    /// 释放一张已上传的贴图并回收槽位（幂等：无效或已释放的句柄安全忽略）。
+    /// 物理回收 `UploadCache` 交回的槽位：**不**归还 `free_slots`（`TextureId` 永不复用）。
+    fn delete_cached_slots(&mut self, ids: impl IntoIterator<Item = TextureId>) {
+        for id in ids {
+            let idx = id.0 as usize;
+            if let Some(slot) = self.textures.get_mut(idx) {
+                // 不 push 进 free_slots：被淘汰 / 清空的缓存 id 不能被之后的新上传复用。
+                let _ = slot.take();
+            }
+        }
+    }
+
+    /// 释放一张已上传的贴图（幂等：无效或已释放的句柄安全忽略）。
     ///
-    /// 先查 [`UploadCache`]（docs/160）：
-    /// * 旧 [`Self::upload`] 的句柄不归表管 → 立即回收槽位（与改动前逐字相同）；
-    /// * [`Self::upload_cached`] 的句柄还有别的持有者 → 只减引用，**不**回收槽位；
-    /// * 最后一个持有者释放 → 表项移除 + 回收槽位。
+    /// 先查 [`UploadCache`]（docs/160 / docs/163）：
+    /// * 旧 [`Self::upload`] 的句柄不归表管（`NotCached`）→ 立即回收槽位并归还 `free_slots`
+    ///   （与改动前逐字相同）；
+    /// * [`Self::upload_cached`] 的句柄：只减**场景自己那份**引用（`StillReferenced`）→ 直接返回，
+    ///   **不**回收槽位；场景全部释放后缓存仍自持 1 份，GPU 贴图与 `TextureId` 常驻可命中；
+    /// * 缓存自持的那一份已被淘汰 / 清空（`LastReference`）→ 回收槽位，但**不**归还 `free_slots`
+    ///   （`TextureId` 永不复用）；
+    /// * 归缓存管但调用方并未持有（`NotHeld`，多释放一次）→ 幂等空操作，不删也不减缓存自持的那份。
     ///
-    /// 所以每次 `upload_cached` 必须配且只配一次 `free_texture`。缓存句柄多释放一次
-    /// 在表项已移除后等价于旧的幂等空操作（不会动到别的缓存条目），但会违反调用方
-    /// 自己的引用约定，不能依赖。
+    /// 所以每次 `upload_cached` 必须配且只配一次 `free_texture`。
     pub fn free_texture(&mut self, id: TextureId) {
         // 纯色四边形共用的 1×1 白图是渲染器自己持有的，**不回收**：
         // 它被误释放之后 [`Self::draw_solid`] 会静默什么都不画（贴图槽位查不到就跳过），
@@ -1006,8 +1261,13 @@ impl Renderer {
             return;
         }
         match self.upload_cache.release(id) {
-            ReleaseOutcome::StillReferenced(_) => return,
-            ReleaseOutcome::NotCached | ReleaseOutcome::LastReference => {}
+            ReleaseOutcome::StillReferenced(_) | ReleaseOutcome::NotHeld => return,
+            ReleaseOutcome::LastReference => {
+                // 缓存淘汰 / 清空 / 降上限后的物理删除：不归还 free_slots（TextureId 永不复用）。
+                self.delete_cached_slots([id]);
+                return;
+            }
+            ReleaseOutcome::NotCached => {}
         }
         let idx = id.0 as usize;
         if let Some(slot) = self.textures.get_mut(idx) {
@@ -1038,8 +1298,9 @@ impl Renderer {
     /// （调用方应当改用 `upload` 新建一张）。尺寸不一致时**不做任何写入**，
     /// 避免越界或局部更新的半张图。
     ///
-    /// [`Self::upload_cached`] 的共享句柄**不可**原地覆盖（会同时改到其它持有者的
-    /// 画面），一律返回 `false`；调用方照旧按 `false` 回退到「upload 新图 + free 旧图」。
+    /// [`Self::upload_cached`] 的共享 / 常驻句柄（含已 `retired` 的）**不可**原地覆盖
+    /// （会同时改到其它持有者或缓存里的画面），一律返回 `false`；调用方若仍走
+    /// 「upload 新图 + free 旧图」回退，旧的缓存引用被正常释放（refs 减 1，槽位由缓存保留）。
     pub fn update_texture(&mut self, id: TextureId, surf: &fmt_image::Surface) -> bool {
         if self.upload_cache.is_cached(id) {
             return false;
@@ -1091,13 +1352,63 @@ impl Renderer {
 
     /// 诊断/测试：`key` 对应的共享 GPU 贴图当前有多少个持有者（无条目 = `None`）。
     /// 大小写不敏感，与 [`Self::upload_cached`] 同一套 key 归一。
+    /// **含缓存自持的 1 份**：`Some(1)` = 场景都已释放、仅常驻；`Some(2)` = 缓存 + 1 个场景。
     pub fn cached_texture_refs(&self, key: &str) -> Option<usize> {
         self.upload_cache.refs(key)
     }
 
-    /// 诊断/测试：当前活跃的共享 GPU 贴图 key 数量（最后一个持有者释放后归零）。
+    /// 诊断/测试：当前可命中的常驻 GPU 贴图 key 数量（场景释放不会让它归零；
+    /// 只有 LRU 淘汰 / [`Self::clear_cached_textures`] 才减少）。
     pub fn cached_texture_key_count(&self) -> usize {
         self.upload_cache.len()
+    }
+
+    /// 诊断/测试：常驻缓存当前占用的估算字节数（RGBA8 像素，不含已 `retired` 的延迟删除条目）。
+    pub fn cached_texture_bytes(&self) -> usize {
+        self.upload_cache.bytes()
+    }
+
+    /// 诊断/测试：缓存表里还剩多少个句柄（含已 `retired`、等最后一次 `free_texture` 的条目）。
+    pub fn cached_texture_live_count(&self) -> usize {
+        self.upload_cache.live_len()
+    }
+
+    /// 诊断/测试：`(hits, misses, evictions)`。`misses` = 真正上传并登记的条数，
+    /// `hits` = 命中复用（未上传）的次数，`evictions` = 因超限 / 降上限离开常驻集合的条目数。
+    pub fn cached_texture_counters(&self) -> (u64, u64, u64) {
+        self.upload_cache.counters()
+    }
+
+    /// 诊断/测试：这个句柄是否归常驻缓存管（含已 `retired` 的）。
+    pub fn is_cached_texture(&self, id: TextureId) -> bool {
+        self.upload_cache.is_cached(id)
+    }
+
+    /// 设定常驻 GPU 上传缓存的上限：条目数与估算字节数（见 [`UploadCache`]）。
+    ///
+    /// 立即按 LRU 淘汰多余条目：`refs == 1` 的立即删 GPU 槽位；仍被场景持有的只标记
+    /// `retired`（延迟删除），不会删掉正在画的贴图。`max_entries == 0` 或 `max_bytes == 0`
+    /// 等价于关闭缓存：之后的 `upload_cached` 退化为普通 `upload`（已登记的条目会被清空）。
+    pub fn set_upload_cache_limits(&mut self, max_entries: usize, max_bytes: usize) {
+        let trash = self.upload_cache.set_limits(max_entries, max_bytes);
+        self.delete_cached_slots(trash);
+    }
+
+    /// 清空常驻 GPU 上传缓存，返回**立即**删除的句柄数。
+    ///
+    /// 条目立即从可命中集合摘除：`refs == 1`（场景都已 drain）的句柄立即删除 wgpu 纹理；
+    /// 仍被场景持有的（`refs > 1`）只标记 `retired` 延迟删除 —— 等最后一次
+    /// [`Self::free_texture`] 才真正删，绝不删仍被画着的贴图。被删 / `retired` 的
+    /// `TextureId` 永不复用。
+    ///
+    /// **调用时机**：只在场景已 drain 的 teardown 时机调用 —— `AdvScene::release_gpu`（在逐条
+    /// `free_texture` 之后）、title 换阶段 / 回标题且所有阶段都已释放之后；`Renderer` 自身析构
+    /// 时全部随 `textures` 释放，无需调用。`tex_cache::clear()`（纯 CPU）不能也无需直接调它。
+    pub fn clear_cached_textures(&mut self) -> usize {
+        let trash = self.upload_cache.clear();
+        let n = trash.len();
+        self.delete_cached_slots(trash);
+        n
     }
 
     /// 开始一帧：拿交换链图像、建编码器、清空上帧的顶点。
@@ -3194,92 +3505,249 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // upload_cached / UploadCache：GPU 上传缓存 + 引用计数（docs/160）
+    // -----------------------------------------------------------------------
+    // upload_cached / UploadCache：常驻 LRU GPU 上传缓存 + 引用计数
+    // （docs/160 的「活跃共享表」→ docs/163 的常驻 LRU）
     //
     // 真 `Renderer` 要窗口 + GPU 才能建，CI 里造不出来；所以把「key→句柄 +
-    // 引用计数」抽成不依赖 wgpu 的 `UploadCache`，这里用纯逻辑夹具模拟
-    // Renderer 的「命中直接返回；未命中才 upload 再登记」流程，把行为钉死。
+    // 引用计数 + LRU 上限」抽成不依赖 wgpu 的 `UploadCache`，这里用纯逻辑夹具
+    // 模拟 Renderer 的「命中直接返回；未命中才 upload 再登记」流程，把行为钉死。
     // Renderer 是否真的接了这张表，由文末的源码护栏钉住。
     // -----------------------------------------------------------------------
 
     /// 纯逻辑夹具：完全照 `Renderer::upload_cached` 的流程走一遍。
     /// `next` 是下一个假 `TextureId`，同时充当「真的 upload 了几次」的计数。
-    fn cached_upload(cache: &mut UploadCache, key: &str, next: &mut u32) -> TextureId {
+    fn cached_upload_with(
+        cache: &mut UploadCache,
+        key: &str,
+        bytes: usize,
+        next: &mut u32,
+    ) -> TextureId {
         if let Some(id) = cache.acquire(key) {
             return id;
         }
         let id = TextureId(*next);
         *next += 1;
-        cache.insert_new(key, id);
+        let _trash = cache.insert_new(key, id, bytes);
         id
     }
 
-    /// 任务书行为断言：同 key 二次 `upload_cached` 返回同一 id 且 refs=2；
-    /// `free_texture` 一次后仍可用 / refs=1；两次后真删（map 移除）。
+    fn cached_upload(cache: &mut UploadCache, key: &str, next: &mut u32) -> TextureId {
+        cached_upload_with(cache, key, 16, next)
+    }
+
+    /// docs/163 核心：场景全部释放后缓存仍自持 1 份 → 同一 `TextureId` 常驻、
+    /// 再次 `upload_cached` 命中同一 id 且零新上传；多余的 `free_texture` 不得动缓存自持那份；
+    /// 只有 `clear` 才真删。
     #[test]
-    fn cached_upload_shares_one_id_and_refcounts_two_holders() {
+    fn cached_upload_resident_hit_after_all_holders_freed_returns_same_id() {
         let mut cache = UploadCache::new();
         let mut next = 1u32;
         let a = cached_upload(&mut cache, "pveff00.t32", &mut next);
-        let b = cached_upload(&mut cache, "pveff00.t32", &mut next);
-        assert_eq!(a, b, "同 key 二次 upload_cached 必须返回同一个 TextureId");
-        assert_eq!(next, 2, "只应真的上传一次：第二次不得再调 upload");
-        assert_eq!(cache.refs("pveff00.t32"), Some(2), "两个持有者 → refs=2");
-        assert!(cache.is_cached(a));
-        assert_eq!(cache.len(), 1);
+        assert_eq!(a, TextureId(1));
+        assert_eq!(next, 2, "首次上传一次");
+        assert_eq!(cache.refs("pveff00.t32"), Some(2), "缓存自持 1 + 调用方 1");
+        assert!(cache.is_cached(a) && cache.is_resident(a));
+        assert_eq!((cache.len(), cache.live_len(), cache.bytes()), (1, 1, 16));
 
-        // 第一次 free：仍有 1 个持有者，贴图必须继续可用。
-        assert_eq!(cache.release(a), ReleaseOutcome::StillReferenced(1));
-        assert_eq!(cache.refs("pveff00.t32"), Some(1));
-        assert!(cache.is_cached(a), "第一次 free 后句柄仍然有效");
-
-        // 仍活着的缓存项可以被第三个持有者命中（且不重新上传）。
-        let c = cached_upload(&mut cache, "PVEFF00.T32", &mut next);
-        assert_eq!(c, a, "大小写变体命中同一项");
-        assert_eq!(cache.refs("pveff00.t32"), Some(2));
+        // 第二个持有者命中同一 key（大小写变体）：同一 id、refs 3、不重传。
+        let b = cached_upload(&mut cache, "PVEFF00.T32", &mut next);
+        assert_eq!(b, a, "大小写变体必须命中同一项");
         assert_eq!(next, 2, "命中不得触发上传");
+        assert_eq!(cache.refs("pveff00.t32"), Some(3));
 
-        // 剩下两次 free 依次把引用减到 0：最后一次才真删。
+        // 两个场景都释放：refs 3→2→1（只剩缓存自持），GPU 贴图与 TextureId 保留。
+        assert_eq!(cache.release(a), ReleaseOutcome::StillReferenced(2));
+        assert_eq!(cache.release(b), ReleaseOutcome::StillReferenced(1));
+        assert_eq!(cache.refs("pveff00.t32"), Some(1), "场景全部释放后只剩缓存自持 1 份");
+        assert!(cache.is_cached(a), "常驻：释放后仍归缓存管");
+        assert!(cache.is_resident(a), "常驻：仍在可命中集合里");
+        assert_eq!((cache.len(), cache.live_len(), cache.bytes()), (1, 1, 16));
+
+        // 释放后再要来：命中同一 id、零新上传。
+        let c = cached_upload(&mut cache, "pveff00.t32", &mut next);
+        assert_eq!(c, a, "场景释放后再次 upload_cached 必须命中同一 TextureId");
+        assert_eq!(next, 2, "常驻命中不得再上传");
+        assert_eq!(cache.refs("pveff00.t32"), Some(2));
+        assert_eq!(cache.counters(), (2, 1, 0), "(hits, misses, evictions)");
+
+        // 多释放一次（调用方并不持有）：NotHeld 幂等空操作，不能把缓存自持那份减掉。
         assert_eq!(cache.release(c), ReleaseOutcome::StillReferenced(1));
-        assert_eq!(
-            cache.release(b),
-            ReleaseOutcome::LastReference,
-            "引用归零的那一次必须让 Renderer 真删 GPU 槽位"
-        );
-        assert_eq!(cache.refs("pveff00.t32"), None, "归零后 key 必须从 map 移除");
-        assert!(!cache.is_cached(a), "归零后句柄不再归缓存管");
-        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.release(c), ReleaseOutcome::NotHeld);
+        assert_eq!(cache.refs("pveff00.t32"), Some(1), "多释放一次不得减到 0");
+        assert!(cache.is_cached(a) && cache.is_resident(a));
 
-        // 删掉之后同 key 再要：必须重新上传（新 id）。
+        // clear：refs==1 的条目立即交出句柄（Renderer 真删 GPU 槽位）。
+        assert_eq!(cache.clear(), vec![a]);
+        assert_eq!(cache.refs("pveff00.t32"), None);
+        assert!(!cache.is_cached(a), "clear 后句柄不再归缓存管");
+        assert_eq!((cache.len(), cache.live_len(), cache.bytes()), (0, 0, 0));
+        assert_eq!(cache.release(a), ReleaseOutcome::NotCached);
+
+        // 删掉之后同 key 再要：必须重新上传、新 id。
         let d = cached_upload(&mut cache, "pveff00.t32", &mut next);
-        assert_ne!(d, a, "表项移除后同 key 必须重新上传");
+        assert_ne!(d, a, "clear 后同 key 必须重新上传");
         assert_eq!(next, 3);
-        assert_eq!(cache.refs("pveff00.t32"), Some(1));
+        assert_eq!(cache.refs("pveff00.t32"), Some(2));
     }
 
-    /// 不同 key 必须各自上传、各自计数，释放一个不能影响另一个。
+    /// 条数上限：超过上限时淘汰 `last_used` 最旧的常驻条目；刚被命中过的会被刷新保活。
     #[test]
-    fn cached_upload_different_keys_get_distinct_ids_and_independent_refcounts() {
+    fn cached_upload_evicts_lru_resident_entry_when_over_entry_limit() {
+        let mut cache = UploadCache::with_limits(2, 1024 * 1024);
+        let mut next = 1u32;
+        let a = cached_upload(&mut cache, "a.t32", &mut next);
+        assert_eq!(cache.release(a), ReleaseOutcome::StillReferenced(1));
+        let b = cached_upload(&mut cache, "b.t32", &mut next);
+        assert_eq!(cache.release(b), ReleaseOutcome::StillReferenced(1));
+        assert_eq!(cache.len(), 2);
+
+        // 命中 a 刷新它的 LRU 时钟（b 变成最旧）。
+        assert_eq!(cache.acquire("a.t32"), Some(a));
+        assert_eq!(cache.release(a), ReleaseOutcome::StillReferenced(1));
+
+        // 插入 c：3 > 2 → 淘汰最旧的 b（refs==1，立即交出句柄）。
+        assert_eq!(cache.acquire("c.t32"), None);
+        let c = TextureId(next);
+        next += 1;
+        let trash = cache.insert_new("c.t32", c, 16);
+        assert_eq!(trash, vec![b], "必须淘汰最久未使用的常驻条目 b");
+        assert!(!cache.is_cached(b), "被淘汰的句柄必须从表里移除");
+        assert_eq!(cache.refs("b.t32"), None);
+        assert_eq!(cache.bytes(), 32, "淘汰后字节只算 a+c");
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.acquire("b.t32"), None, "淘汰后 b 不可再命中");
+        assert_eq!(cache.acquire("a.t32"), Some(a), "被刷新过的 a 仍常驻");
+        assert_eq!(cache.release(a), ReleaseOutcome::StillReferenced(1));
+        assert_eq!(cache.refs("c.t32"), Some(2), "c 刚插入：缓存自持 1 + 调用方 1");
+        assert_eq!(cache.release(c), ReleaseOutcome::StillReferenced(1));
+        let (hits, misses, evictions) = cache.counters();
+        assert_eq!((hits, misses, evictions), (2, 3, 1));
+    }
+
+    /// 上限之内仍被场景持有的最旧条目：不删 GPU 槽位，只 `retired` 延迟到
+    /// 最后一次外部 `release`（`LastReference`）再交给 Renderer 物理回收。
+    #[test]
+    fn cached_upload_defers_eviction_of_entries_still_held_by_a_scene() {
+        let mut cache = UploadCache::with_limits(2, 1024 * 1024);
+        let mut next = 1u32;
+        // a 的引用一直留着（场景还画着它）；b 已由场景释放（只剩缓存自持）。
+        let a = cached_upload(&mut cache, "a.t32", &mut next);
+        let b = cached_upload(&mut cache, "b.t32", &mut next);
+        assert_eq!(cache.release(b), ReleaseOutcome::StillReferenced(1));
+        assert_eq!(cache.entry_refs(a), Some(2));
+
+        // 插入 c：3 > 2，最旧的是仍被持有的 a → 只 retired，不删、不进 trash。
+        let c = cached_upload(&mut cache, "c.t32", &mut next);
+        assert_eq!(cache.len(), 2, "常驻集合只剩 b+c");
+        assert_eq!(cache.live_len(), 3, "a 仍占着 GPU 槽位，等最后一次 release");
+        assert!(cache.is_cached(a), "延迟删除期间 a 仍归缓存管（update_texture 必须拒绝）");
+        assert!(!cache.is_resident(a), "a 已不可命中");
+        assert_eq!(cache.refs("a.t32"), None, "retired 的 key 从 by_key 摘除");
+        assert_eq!(cache.entry_refs(a), Some(2), "场景还持有 → 引用数不变");
+        assert_eq!(cache.bytes(), 32, "retired 条目不计入常驻字节");
+        assert_eq!(cache.acquire("a.t32"), None, "retired 条目不可再被命中");
+
+        // 场景放下 a：refs 2→1，条目已 retired → 表项移除并交出句柄（此时才真删）。
+        assert_eq!(cache.release(a), ReleaseOutcome::LastReference);
+        assert!(!cache.is_cached(a), "延迟删除的条目在最后一次 release 后移除");
+        assert_eq!(cache.entry_refs(a), None);
+        assert_eq!(cache.live_len(), 2);
+        assert_eq!(cache.len(), 2, "b 与 c 仍常驻（没有为了给 a 腾位而误删 b）");
+
+        // c 的场景释放后仍常驻。
+        assert_eq!(cache.release(c), ReleaseOutcome::StillReferenced(1));
+        assert!(cache.is_resident(c));
+        assert_eq!(cache.refs("c.t32"), Some(1));
+        assert_eq!(cache.counters(), (0, 3, 1), "retired 记一次 eviction，删除时不重复计");
+    }
+
+    /// 字节上限 + 运行时下调上限（`set_limits` 返回必须立即回收的句柄）；
+    /// `admits`：上限 0 或单张超过字节上限 → 不进缓存。
+    #[test]
+    fn cached_upload_evicts_by_estimated_bytes_and_lowered_limits() {
+        let mut cache = UploadCache::with_limits(64, 32);
+        let mut next = 1u32;
+        let a = cached_upload_with(&mut cache, "a.t32", 16, &mut next);
+        assert_eq!(cache.release(a), ReleaseOutcome::StillReferenced(1));
+        let b = cached_upload_with(&mut cache, "b.t32", 16, &mut next);
+        assert_eq!(cache.release(b), ReleaseOutcome::StillReferenced(1));
+        assert_eq!(cache.bytes(), 32, "正好到字节上限，不淘汰");
+
+        // 第三张 16 字节：48 > 32 → 淘汰最旧的 a。
+        let c = cached_upload_with(&mut cache, "c.t32", 16, &mut next);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 32);
+        assert!(!cache.is_cached(a), "超过字节上限时淘汰最旧的 a");
+        assert!(cache.is_cached(b) && cache.is_cached(c));
+        assert_eq!(cache.release(c), ReleaseOutcome::StillReferenced(1));
+
+        // 运行时把字节上限降到 16：只剩最旧的 b 需要淘汰，返回 [b]。
+        assert_eq!(cache.set_limits(64, 16), vec![b]);
+        assert_eq!(cache.bytes(), 16);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.is_resident(c));
+
+        // 关闭缓存（上限 0）：常驻条目全部交出句柄，之后不再接纳新条目。
+        assert_eq!(cache.set_limits(0, 0), vec![c]);
+        assert_eq!((cache.len(), cache.live_len(), cache.bytes()), (0, 0, 0));
+        assert!(!cache.admits(1), "上限 0 等价于关闭缓存");
+
+        // admits：单张超过字节上限 / 上限 0 → 不进缓存；恰好等于上限可以。
+        let probe = UploadCache::with_limits(2, 8);
+        assert!(probe.admits(8));
+        assert!(!probe.admits(9), "单张就超过字节上限的图不缓存（退化成普通 upload）");
+        assert!(!UploadCache::with_limits(0, 1024).admits(1));
+        assert!(!UploadCache::with_limits(1024, 0).admits(1));
+
+        assert_eq!(cache.counters(), (0, 3, 3), "a/b/c 各因字节上限被淘汰一次");
+    }
+
+    /// `clear`：场景都已 drain（refs==1）的立即删；仍被持有的只 `retired`，等最后一次
+    /// `release` 才 `LastReference`；再次 `clear` 幂等。
+    #[test]
+    fn cached_upload_clear_deletes_resident_and_retires_still_held_entries() {
         let mut cache = UploadCache::new();
         let mut next = 1u32;
-        let a = cached_upload(&mut cache, "pveff00.t32", &mut next);
-        let b = cached_upload(&mut cache, "paiwin.t32", &mut next);
-        assert_ne!(a, b, "不同 key 必须得到不同的 TextureId");
-        // next 从 1 起、每上传一次 +1：两次上传之后是 3（id 1 与 id 2）。
-        assert_eq!(next, 3, "不同 key 各自上传一次");
-        assert_eq!(
-            (cache.refs("pveff00.t32"), cache.refs("paiwin.t32")),
-            (Some(1), Some(1))
-        );
-        assert_eq!(cache.release(a), ReleaseOutcome::LastReference);
-        assert_eq!(cache.refs("pveff00.t32"), None);
-        assert_eq!(cache.refs("paiwin.t32"), Some(1), "free 一个 key 不能动到另一个");
-        assert!(cache.is_cached(b));
+        let a = cached_upload(&mut cache, "a.t32", &mut next);
+        assert_eq!(cache.release(a), ReleaseOutcome::StillReferenced(1));
+        let b = cached_upload(&mut cache, "b.t32", &mut next); // 场景仍持有 b（refs=2）
+        let c = cached_upload(&mut cache, "c.t32", &mut next);
+        assert_eq!(cache.release(c), ReleaseOutcome::StillReferenced(1));
+
+        let mut trash = cache.clear();
+        trash.sort_by_key(|id| id.0);
+        let mut want = vec![a, c];
+        want.sort_by_key(|id| id.0);
+        assert_eq!(trash, want, "只立即交出已无场景持有的 a、c");
+        assert!(!cache.is_cached(a) && !cache.is_cached(c));
+        assert!(cache.is_cached(b), "b 仍被场景持有：不能删，只 retired");
+        assert!(!cache.is_resident(b), "b 已不可命中");
+        assert_eq!(cache.entry_refs(b), Some(2));
+        assert_eq!(cache.acquire("b.t32"), None);
+        assert_eq!((cache.len(), cache.live_len(), cache.bytes()), (0, 1, 0));
+        assert!(cache.clear().is_empty(), "再次 clear 幂等（retired 条目继续等 release）");
+
+        // 最后一次外部 release → 此时才真删。
         assert_eq!(cache.release(b), ReleaseOutcome::LastReference);
-        assert_eq!(cache.len(), 0);
+        assert!(!cache.is_cached(b));
+        assert_eq!((cache.len(), cache.live_len(), cache.bytes()), (0, 0, 0));
+
+        // 全空的 clear 返回空；全释放后的 clear 立即交出全部句柄。
+        assert!(cache.clear().is_empty());
+        let d = cached_upload(&mut cache, "d.t32", &mut next);
+        assert_eq!(cache.release(d), ReleaseOutcome::StillReferenced(1));
+        assert_eq!(cache.clear(), vec![d]);
+
+        // clear 之后同 key 重新上传 → 新 id（纯逻辑夹具自增；Renderer 侧保证旧 id 不复用）。
+        let e = cached_upload(&mut cache, "d.t32", &mut next);
+        assert_ne!(e, d, "clear 后同 key 必须重新上传");
+        assert_ne!(e, a);
+        assert_eq!(cache.entry_refs(e), Some(2));
     }
 
-    /// 旧 `upload` 的句柄与已删除的缓存句柄都必须走 `NotCached`（旧的物理回收路径）。
+    /// 旧 `upload` 的句柄走 `NotCached`（旧的物理回收路径）；缓存句柄多释放一次是
+    /// `NotHeld`（不是 `NotCached` —— Renderer 不会回收它，也不会减缓存自持那份）。
     #[test]
     fn cached_upload_legacy_ids_and_extra_releases_are_not_cached() {
         let mut cache = UploadCache::new();
@@ -3290,17 +3758,18 @@ mod tests {
             ReleaseOutcome::NotCached,
             "普通 upload 的句柄不归缓存管 → free_texture 照旧立即回收"
         );
-        // 假 id 数值恰好等于之后某个缓存句柄时：缓存归零移除后额外 free 仍是 NotCached。
         let mut next = 7u32;
         let cached = cached_upload(&mut cache, "x.t32", &mut next);
         assert_eq!(cached, legacy);
-        assert_eq!(cache.release(cached), ReleaseOutcome::LastReference);
+        assert_eq!(cache.release(cached), ReleaseOutcome::StillReferenced(1));
         assert_eq!(
             cache.release(cached),
-            ReleaseOutcome::NotCached,
-            "表项已移除后的重复 free 不得再算 StillReferenced"
+            ReleaseOutcome::NotHeld,
+            "重复 free 不得再减引用 / 不得删缓存自持的常驻贴图"
         );
-        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.refs("x.t32"), Some(1));
+        assert!(cache.is_resident(cached));
+        assert_eq!(cache.entry_refs(cached), Some(1));
     }
 
     /// 空 key 不缓存、不共享（退化成普通 upload 的单持有者语义）。
@@ -3311,26 +3780,31 @@ mod tests {
         let a = cached_upload(&mut cache, "", &mut next);
         let b = cached_upload(&mut cache, "", &mut next);
         assert_ne!(a, b, "空 key 不共享：每次都要新上传");
-        assert_eq!(cache.len(), 0);
+        assert_eq!((cache.len(), cache.live_len(), cache.bytes()), (0, 0, 0));
         assert_eq!(cache.release(a), ReleaseOutcome::NotCached);
         assert_eq!(cache.release(b), ReleaseOutcome::NotCached);
     }
 
-    /// 命中/未命中计数：只用新上传的次数计 misses，命中只加 hits。
+    /// 命中/未命中/淘汰计数：只新上传记 misses，命中记 hits，超限离开常驻集合记 evictions。
     #[test]
-    fn cached_upload_counts_hits_and_misses() {
-        let mut cache = UploadCache::new();
+    fn cached_upload_counts_hits_misses_and_evictions() {
+        let mut cache = UploadCache::with_limits(2, 1024 * 1024);
         let mut next = 1u32;
         let _a = cached_upload(&mut cache, "a.t32", &mut next);
         let _b = cached_upload(&mut cache, "b.t32", &mut next);
         let _a2 = cached_upload(&mut cache, "A.T32", &mut next);
-        assert_eq!(cache.counters(), (1, 2), "(hits, misses) = (1, 2)");
+        assert_eq!(cache.counters(), (1, 2, 0), "(hits, misses, evictions)");
         assert_eq!(next, 3);
+        // 第三次新上传：3 > 2 → 淘汰最旧的 b（a 刚被大小写变体命中刷新过）。
+        let _c = cached_upload(&mut cache, "c.t32", &mut next);
+        assert_eq!(cache.counters(), (1, 3, 1));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 32);
     }
 
-    /// 源码护栏：真 `Renderer` 的三个入口必须接到 `UploadCache`（没有 GPU 也能钉住接线）。
+    /// 源码护栏：真 `Renderer` 的入口必须接到 `UploadCache`（没有 GPU 也能钉住接线）。
     ///
-    /// 取文件里**第一处** `pub fn xxx(`（真正的方法定义；测试源码在文件末尾），
+    /// 取文件里**第一处** `... fn xxx(`（真正的方法定义；测试源码在文件末尾），
     /// 截到该方法自己的 4 空格缩进右花括号。断言用到的关键语句必须出现在方法体内。
     #[test]
     fn renderer_upload_cache_wiring_source_guard() {
@@ -3346,25 +3820,48 @@ mod tests {
         }
         let src = include_str!("renderer.rs");
 
-        // 普通 upload 不碰共享表（不能把旧单持有者语义搞混）。
+        // 普通 upload 不碰常驻表（不能把旧单持有者语义搞混）。
         let plain = body(src, "pub fn upload(&mut self, surf: &fmt_image::Surface) -> TextureId");
         assert!(plain.contains("self.upload_raw(surf)"), "旧 upload 必须仍走独立上传");
-        assert!(!plain.contains("upload_cache"), "旧 upload 不得登记进共享表");
+        assert!(!plain.contains("upload_cache"), "旧 upload 不得登记进常驻表");
+        // 旧 upload 走允许复用 free_slots 的 upload_raw；缓存走 fresh（永不复用）。
+        assert!(
+            src.contains("fn upload_raw(&mut self, surf: &fmt_image::Surface) -> TextureId {\n        self.upload_raw_inner(surf, true)\n    }"),
+            "旧 upload 的 upload_raw 必须复用 free_slots（原语义不变）"
+        );
+        assert!(
+            src.contains("fn upload_raw_fresh(&mut self, surf: &fmt_image::Surface) -> TextureId {\n        self.upload_raw_inner(surf, false)\n    }"),
+            "缓存上传必须走 upload_raw_fresh（不复用旧 free_slots，TextureId 永不复用）"
+        );
 
-        // upload_cached：先 acquire（命中直接返回），未命中才 upload_raw + insert_new。
+        // upload_cached：空 key 退化 → acquire（命中直接返回）→ admits → upload_raw_fresh
+        // → insert_new → delete_cached_slots。
         let cached = body(src, "pub fn upload_cached(&mut self, key: &str");
+        let empty_at = cached
+            .find("if key.is_empty()")
+            .expect("upload_cached 必须先处理空 key");
         let acquire_at = cached
             .find("self.upload_cache.acquire(key)")
             .expect("upload_cached 必须先查 acquire(key)");
+        let admits_at = cached
+            .find("self.upload_cache.admits(bytes)")
+            .expect("upload_cached 必须检查上限 / admits");
         let raw_at = cached
-            .find("self.upload_raw(surf)")
-            .expect("upload_cached 未命中必须走 upload_raw");
+            .find("self.upload_raw_fresh(surf)")
+            .expect("upload_cached 未命中必须走 upload_raw_fresh");
         let insert_at = cached
-            .find("self.upload_cache.insert_new(key, id)")
+            .find("self.upload_cache.insert_new(key, id, bytes)")
             .expect("upload_cached 上传后必须登记 insert_new");
-        assert!(acquire_at < raw_at && raw_at < insert_at, "顺序必须是 acquire → upload_raw → insert_new");
+        let trash_at = cached
+            .find("self.delete_cached_slots(trash)")
+            .expect("upload_cached 必须回收 insert_new 返回的淘汰句柄");
+        assert!(
+            empty_at < acquire_at && acquire_at < admits_at && admits_at < raw_at && raw_at < insert_at && insert_at < trash_at,
+            "顺序必须是 空key退化 → acquire → admits → upload_raw_fresh → insert_new → delete_cached_slots"
+        );
 
-        // free_texture：先过 release，StillReferenced 直接 return；之后才回收槽位。
+        // free_texture：先保护白图 → release；StillReferenced / NotHeld 直接 return；
+        // LastReference 只摘槽、不还 free_slots；NotCached 才走旧的 slot.take + free_slots.push。
         let free = body(src, "pub fn free_texture(&mut self, id: TextureId)");
         let white_at = free
             .find("if Some(id) == self.white_texture")
@@ -3374,16 +3871,67 @@ mod tests {
             .expect("free_texture 必须查引用计数表");
         assert!(white_at < release_at, "白图保护必须在 release 之前");
         assert!(
-            free.contains("ReleaseOutcome::StillReferenced(_) => return"),
-            "还有持有者时必须直接 return、不得回收槽位"
+            free.contains("ReleaseOutcome::StillReferenced(_) | ReleaseOutcome::NotHeld => return"),
+            "还有引用（常驻）或多释放时必须直接 return、不得回收槽位"
         );
-        let after_release = &free[release_at..];
+        let last_at = free
+            .find("ReleaseOutcome::LastReference => {")
+            .expect("free_texture 必须处理 LastReference（缓存淘汰后的物理回收）");
+        let last_branch = &free[last_at..];
+        let last_delete = last_branch
+            .find("self.delete_cached_slots([id])")
+            .expect("LastReference 必须走 delete_cached_slots（不还 free_slots）");
+        let last_return = last_branch[last_delete..]
+            .find("return;")
+            .expect("LastReference 删完必须 return（不得落到旧 upload 的回收分支）");
+        assert!(last_return > 0, "LastReference 分支不得落入旧回收路径");
+        let legacy_branch = &free[last_at..];
+        assert!(legacy_branch.contains("slot.take()"), "非缓存句柄仍走原来的物理回收（slot.take）");
         assert!(
-            after_release.contains("slot.take()"),
-            "引用归零/非缓存句柄才走原来的物理回收（slot.take）"
+            legacy_branch.contains("self.free_slots.push(id.0)"),
+            "非缓存句柄释放后仍归还 free_slots（原语义不变）"
         );
 
-        // update_texture：缓存句柄不可原地覆盖 → 返回 false。
+        // delete_cached_slots：只 take、不 push free_slots（TextureId 永不复用）。
+        let del = body(src, "fn delete_cached_slots(&mut self, ids: impl IntoIterator<Item = TextureId>)");
+        assert!(del.contains("slot.take()"), "delete_cached_slots 必须物理摘掉槽位");
+        assert!(
+            !del.contains("free_slots.push"),
+            "缓存淘汰 / 清空后的 TextureId 不得归还 free_slots（永不复用）"
+        );
+        // upload_raw_inner 的槽位分配：只有 reuse_freed_slots 才 pop free_slots，fresh 永远新 push。
+        let raw_inner = body(src, "fn upload_raw_inner(\n        &mut self,");
+        let reuse_at = raw_inner
+            .find("let reused_slot = if reuse_freed_slots {")
+            .expect("upload_raw_inner 必须按 reuse_freed_slots 决定是否 pop free_slots");
+        let pop_at = raw_inner[reuse_at..]
+            .find("self.free_slots.pop()")
+            .expect("只有旧 upload 才 pop free_slots");
+        let push_at = raw_inner
+            .find("self.textures.push(Some(gpu_tex))")
+            .expect("fresh 槽位必须 push 新下标（旧 id 不复用）");
+        assert!(pop_at > 0 && reuse_at < push_at, "free_slots 复用与新槽位分配的顺序");
+
+        // clear / set_limits：都必须经过 UploadCache 并把交回的句柄物理回收（不还 free_slots）。
+        let clear = body(src, "pub fn clear_cached_textures(&mut self) -> usize");
+        let clear_at = clear
+            .find("self.upload_cache.clear()")
+            .expect("clear_cached_textures 必须清空常驻表");
+        let clear_del = clear
+            .find("self.delete_cached_slots(trash)")
+            .expect("clear_cached_textures 必须回收 clear 交回的句柄");
+        assert!(clear_at < clear_del);
+        assert!(!clear.contains("free_slots.push"), "clear 交回的句柄不得复用到 free_slots");
+        let limits = body(src, "pub fn set_upload_cache_limits(&mut self, max_entries: usize, max_bytes: usize)");
+        let limits_set = limits
+            .find("self.upload_cache.set_limits(max_entries, max_bytes)")
+            .expect("set_upload_cache_limits 必须调 set_limits");
+        let limits_del = limits
+            .find("self.delete_cached_slots(trash)")
+            .expect("set_upload_cache_limits 必须回收降上限交回的句柄");
+        assert!(limits_set < limits_del);
+
+        // update_texture：缓存句柄（含 retired）不可原地覆盖 → 返回 false。
         let update = body(src, "pub fn update_texture(&mut self, id: TextureId");
         let guard_at = update
             .find("if self.upload_cache.is_cached(id)")

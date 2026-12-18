@@ -41,8 +41,16 @@
 //! # 仍未做
 //! * `0x1CC` 快照：`CHARxx` 的 `Wxx` 值无法解析（M3）→ 只画纯数字 CHAR（tbi_01）；
 //! * `P_xx`：`sub_40FE80` 格式已读清，但实测 10 张 tbi 表都没有 `P_xx` 键（失败关闭保留）；
-//! * `PtCanClick` 的逐像素对象命中仍是图头矩形近似（真实数据无 `&1`，走的是该近似）；
-//! * 地图 BGM 播放器（`this+16`）未移植 → `bgm_playing` 恒 false，`4417` BGM 淡出分支只就绪未触发。
+//! * ~~`PtCanClick` 的逐像素对象命中仍是图头矩形近似~~ → **docs/164 已按原版还原**：
+//!   `CGMan::PtCanClick`（0x62088A00）遍历全部可见对象（`sprites()`，priority 升序插入 → 逆序测试），
+//!   对象 flags = 图头 `status & 0xD02`：`0x100` 可点击 / `0x400` 查 1-bit alpha 掩码 /
+//!   `0x800`（且非可点击）穿透。矩形外或掩码透明像素 → 继续向下；命中可点击对象 → 按
+//!   `100+i` / `200+i` / `400+i` 反查按钮下标（`300+i` 槽不匹配）；命中「不可点击、非穿透、
+//!   不透明」对象 → 整体 NULL（挡住下方按钮）。TBM（`CGTbmObj::PtCanClick`）从不查掩码 → 整矩形阻挡。
+//!   左键按下/松开分别是独立语义事件 `PointerDown`/`PointerUp`（`0x4023F0`/`0x4024B0`），
+//!   松开时 `Click` 只给其它界面、地图闸门丢弃。
+//! * 地图 BGM 播放器（`this+16`）未移植 → `bgm_playing` 恒 false，`4417` BGM 淡出分支只就绪未触发
+//!   （见 `docs/156`；本项已由 task `p20-map-bgm` 更新，此行为旧 M4 遗留文字）。
 
 pub mod table;
 
@@ -190,17 +198,59 @@ struct ImageRect {
     priority: u32,
     /// `Header::status & 0x02`（加法混合）。
     additive: bool,
+    /// 原版对象 flags `0x100`（`CGMan::SetClickMode(hObj, 1, 0)` / `.t32` 头 `status & 0x100`）：
+    /// 可点击。`PtCanClick` 命中后返回 3（对象句柄）而非 1（阻挡）。
+    clickable: bool,
+    /// 原版对象 flags `0x400`：命中时查 1-bit alpha 掩码（`[obj+0xBC]`）。
+    alpha_hit: bool,
+    /// 原版对象 flags `0x800`：不可点击时穿透（`PtCanClick` 返回 0 继续向下）。
+    /// 载荷：loader `0x620981B0` 把头 `+0x04` 的 `status & 0xD02` 或进对象 flags。
+    pass_through: bool,
 }
 
-/// 图表里可画的一个按钮矩形（命中测试用）。
-#[derive(Debug, Clone, Copy)]
-struct HitRect {
-    index: usize,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    priority: u32,
+/// 原版 `CGTexObj::PtCanClick`（`Iks2DGrp` `0x62098C70`）用的 1-bit alpha 命中掩码。
+///
+/// 机器码/伪 C（`0x620981B0` `.t32` loader + `0x62098C70` 命中）：
+/// * 只有对象 flags `& 0x400` 置位时才在 `PtInRect` 之后查掩码 `[obj+0xBC]`；
+/// * 掩码按**画布宽** `x + y * width` 行主序打包成 32 位字（`div(index, 32)` 的 quot/rem）；
+/// * 位 = 1 表示该像素在源数据里 alpha 非零（`T32 ` 取 BGRA 第 4 字节 != 0；`T32` 4444 取高半字节；
+///   1555 取 bit15）。半透明（alpha 1..254）同样算不透明，不是按 128 阈值。
+///
+/// 我方用 `fmt_image::Surface::decode`（已按原版像素格式解码成 RGBA8）的 `alpha != 0`
+/// 生成同一张位图；`Surface` 的 tile 合成 / 画布坐标与原版 loader 的掩码写位一一对应。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AlphaMask {
+    width: u32,
+    height: u32,
+    /// 行主序 `x + y*width`；bit=1 → 不透明。
+    bits: Vec<u64>,
+}
+
+impl AlphaMask {
+    fn from_surface(surface: &fmt_image::Surface) -> Self {
+        let w = surface.width as usize;
+        let h = surface.height as usize;
+        let mut bits = vec![0u64; (w * h + 63) / 64];
+        for (i, px) in surface.pixels.chunks_exact(4).enumerate() {
+            if px[3] != 0 {
+                bits[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        Self {
+            width: surface.width,
+            height: surface.height,
+            bits,
+        }
+    }
+
+    /// 画布坐标 `(x, y)` 处是否不透明（越界 = 透明）。
+    fn opaque(&self, x: i32, y: i32) -> bool {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return false;
+        }
+        let i = y as usize * self.width as usize + x as usize;
+        (self.bits[i / 64] >> (i % 64)) & 1 != 0
+    }
 }
 
 /// map 用的资源位深套。原版 `0x40ED80` 按 `*(game+776)+12 == 32` 选
@@ -385,6 +435,11 @@ pub struct MapScene {
     speakers: Option<SpeakerNames>,
     /// 所有已读过头的资源（键 = 小写资源名）——**含全部 4 块的**，换块不需要重读。
     rects: BTreeMap<String, ImageRect>,
+    /// 原版 `CGTexObj::PtCanClick` 的 1-bit alpha 命中掩码（键 = 小写资源名）。
+    /// 只在 `open*` 时对 `status & 0x400` 且可能影响命中结果的图（可点击，或不可点击且不穿透）
+    /// 解码一次并常驻（原版在 `OpenGObj` 载入时就建好 `[obj+0xBC]`，不是按需重建）。
+    /// 其它图（`0x800` 穿透、纯矩形命中）不建掩码，命中路径直接跳过。
+    hit_masks: BTreeMap<String, AlphaMask>,
     /// 已上传的贴图句柄（键 = 小写资源名）。
     textures: BTreeMap<String, TextureId>,
     /// 文字画布贴图（一次一张；焦点/块变化时 `update_texture`）。
@@ -544,6 +599,7 @@ impl MapScene {
         // M2：**把 4 块的资源全读一遍**——换块（0x4110C0 <=3 分支）时原版会重建按钮管理器重载图，
         // 这里表与图头常驻，换块只是切换派生结果。
         let mut rects = BTreeMap::new();
+        let mut hit_masks: BTreeMap<String, AlphaMask> = BTreeMap::new();
         let mut need = |name: &str,
                         rects: &mut BTreeMap<String, ImageRect>,
                         required: bool|
@@ -567,6 +623,27 @@ impl MapScene {
             };
             let h = fmt_image::Header::parse(&bytes)
                 .map_err(|e| format!("资源 {name} 头解析失败：{e}"))?;
+            // 原版 `.t32` loader（`0x620981B0`）把文件头 `+0x04` 的 `status & 0xD02` 或进对象 flags：
+            // `0x100` 可点击、`0x400` 查 1-bit alpha 掩码、`0x800` 不可点击时穿透。
+            let clickable = h.status & 0x100 != 0;
+            let alpha_hit = h.status & 0x400 != 0;
+            let pass_through = h.status & 0x800 != 0;
+            // `CGTbmObj::PtCanClick`（`0x6209B5E0`）从不查掩码（只看 rect），TBM 即便带 0x400 也不建。
+            // `!clickable && pass_through` 的对象在 `CGTexObj::PtCanClick` 第一行就返回 0，
+            // 像素无关 → 不建掩码。
+            let needs_mask = alpha_hit
+                && !h.kind.is_tbm()
+                && (clickable || !pass_through);
+            if needs_mask {
+                match fmt_image::Surface::decode(&bytes) {
+                    Ok(surface) => {
+                        hit_masks.insert(key.clone(), AlphaMask::from_surface(&surface));
+                    }
+                    Err(e) => {
+                        eprintln!("  [地图] 命中掩码 {name} 解码失败（退化为矩形命中）：{e}");
+                    }
+                }
+            }
             rects.insert(
                 key,
                 ImageRect {
@@ -576,6 +653,9 @@ impl MapScene {
                     h: h.height as i32,
                     priority: h.priority,
                     additive: h.status & 0x02 != 0,
+                    clickable,
+                    alpha_hit,
+                    pass_through,
                 },
             );
             Ok(())
@@ -668,6 +748,7 @@ impl MapScene {
             place_tbl,
             speakers,
             rects,
+            hit_masks,
             textures: BTreeMap::new(),
             text_tex: None,
             text_key: None,
@@ -850,7 +931,13 @@ impl MapScene {
     /// from/to 以对象基础 alpha 255 计（地图图片资源 `*+0x78` 高字节都是 255）：
     /// * 淡入（effect 1）：`0 → 255`，`elapsed*255/100`；
     /// * 淡出（effect 2）：`255 → 0`，`255 + elapsed*(0-255)/100`（C 的整数除法向 0 截断）；
-    /// * Armed / Dispatch：255（Armed 已满；Dispatch 是淡出结束的下一帧，已全透明，但此时不再渲染）。
+    /// * Armed：255（已满）；
+    /// * Dispatch（原版 phase 4，淡出已到点）：**0** —— 原版 `SetEffect(2)` 到点后对象的
+    ///   alpha 就停在 end=0，phase 4 只是等 `sub_4110C0` 派发（有 `4417` 时还要多等 BGM
+    ///   淡出，最多 200ms）。旧实现给 Dispatch 返回 255，于是每次换块/选事件都「淡到黑 →
+    ///   整屏弹亮一下 → 再黑/再淡入」，这就是用户看到的「不连贯 / 闪一下」。
+    ///   证据：`0x411060` phase 3→4 只改子相位；`sub_6208E910` 到点后 `+0x46/current` = end = 0
+    ///   （见 docs/147 §2.1、docs/166 §1）。
     pub fn fade_duration_ms(&self) -> u32 {
         self.configured_fade_ms(MAP_FADE_MS)
     }
@@ -870,9 +957,30 @@ impl MapScene {
         let a = match self.phase {
             MapPhase::FadeIn => e * base / d,
             MapPhase::FadeOut => base + e * (0 - base) / d,
-            MapPhase::Armed | MapPhase::Dispatch => base,
+            MapPhase::Armed => base,
+            // phase 4：淡出已完成，对象 alpha 停在 0（`from + elapsed*(to-from)/duration`，elapsed=duration）。
+            MapPhase::Dispatch => 0,
         };
         a.clamp(0, 255) as u8
+    }
+    /// 宿主帧循环是否必须继续逐帧推进地图（原版 `0x410A30` 每帧都调 `Update` → `sub_410CA0` +
+    /// `CGMan::UpdateObjects(dt*1000)`）。[`AdvScene::busy`](crate::modes::adv) 的地图分支靠它
+    /// 决定 `anim.set(...)`：
+    ///
+    /// * 淡入/淡出/派发等待（含 `4417` BGM 淡出计时）只在 `tick_ms` 里按 `dt` 推进；
+    /// * 按钮管理器的 `Ready→Armed`（`sub_401CD0` case 2 的 2→3）、`Released→Clicked`（5→6）
+    ///   也只在 `tick_ms` 里发生；
+    /// * `Armed` 时锁存的 `4416`（淡入期按下的 Esc）同样要等下一次 `tick_ms` 才消费。
+    ///
+    /// 旧 `busy()` 只返回 `menu.is_open()` → 地图一淡变帧循环就停在最后一帧半透明上，
+    /// 要等下一个键鼠事件（`App::dispatch → request_redraw`）才走一帧 → 用户看到
+    /// 「卡在一个变暗的画面 / 切块很卡 / 第一下点击没反应」（docs/166 §1）。
+    /// 静止在 `Armed + Armed + 无等待` 的交互态才返回 false（省 CPU；原版常转，我方事件驱动）。
+    pub fn needs_tick(&self) -> bool {
+        self.phase != MapPhase::Armed
+            || self.manager != MapButtonState::Armed
+            || self.bgm_fade_wait_ms.is_some()
+            || self.esc_latched
     }
     /// 文字层（说话人 + 三行 COM）是否该画：原版 `0x411250` 对 `this+4700` 组索引 3..7 是
     /// `CGMan::Show(obj, 0)`（隐藏），只有淡入完成 `sub_410BE0(this, 1)` 后才显示 → 仅 Armed。
@@ -902,8 +1010,13 @@ impl MapScene {
     ///   `Ready→Armed`；`Armed/Pressed` 用最近指针位置重算悬停；`Released→Clicked` 后
     ///   `0x410CA0` 的 phase 2 判据 `this[13]==6 && sub_401DF0()!=-1` → 换块/选事件进入淡出；
     /// * `FadeOut`：`elapsed += min(dt,17)`；到 100ms → `Dispatch`（原版 phase 3→4）；
-    /// * `Dispatch`：若 `4417`（BGM 淡出等待）仍在 → 按 `dt_ms` 递减，未到点不派发；
-    ///   到点/无等待的下一 tick 执行 `sub_4110C0`：换块 → `FadeIn(0)`；事件 → `outcome=Selected`。
+    /// * `4417`（BGM 淡出等待，[`Self::bgm_fade_wait_ms`]）**从 `begin_fade_out` 起与画面淡出
+    ///   并行计时**、按未截断的 `dt_ms` 递减（原版是 `0x410D95` 在进 phase 3 的同一次 Update 里
+    ///   `SetFadeOut(200)`，`0x4741` 到点时若 `phase>=3 && 4417` 就清 4417 + Stop/Close）；
+    ///   在 `FadeOut` 期间到点 → 清 4417、排 `Stop`（画面淡出照旧到 100ms 才进 Dispatch）；
+    ///   在 `Dispatch` 期间到点 → 清 4417、排 `Stop`、**本次 tick** 直接派发；
+    /// * `Dispatch`：`4417` 仍置位 → 不派发（对象 alpha 已是 0）；否则执行 `sub_4110C0`：
+    ///   换块 → `FadeIn(0)`；事件 → `outcome=Selected`。
     ///
     /// `dt_ms == 0` 不推进（原版 `sub_6208E910` 开头 `if (!a2) return 0`）；
     /// 单帧上限 17ms 也是原版（`if (a2>=17) v4=17`）—— 120Hz 以上/卡顿都不能让 100ms 少于 6 帧。
@@ -911,19 +1024,26 @@ impl MapScene {
         if self.outcome != MapOutcome::None {
             return self.outcome.clone();
         }
-        if self.phase == MapPhase::Dispatch {
-            // 原版 `0x410CA0` 13265-13266：`phase==4 && !4417` 才 `sub_4110C0`；
-            // `4417` 由 `0x410A90` 的 `0x4741`（BGM 淡出完成）清 0。这里用剩余毫秒等价表示。
-            if let Some(wait) = self.bgm_fade_wait_ms {
-                if dt_ms < wait {
+        // `this+4417`：0x4741 只在 phase >= 3 时被 `0x410A90` 消费。SetFadeOut(200) 在
+        // `begin_fade_out`（进 phase 3）里发出 → 计时从那一刻起与画面淡出并行，不等到 Dispatch。
+        if let Some(wait) = self.bgm_fade_wait_ms {
+            if self.phase == MapPhase::FadeOut || self.phase == MapPhase::Dispatch {
+                if dt_ms >= wait {
+                    self.bgm_fade_wait_ms = None;
+                    // `0x410A90` 的 `0x4741`（BGM 淡出完成）：清 4417 → `sub_403490` StopWave
+                    // → `sub_4034B0` CloseWave。
+                    self.bgm_playing = false;
+                    self.bgm_ops.push(MapBgmOp::Stop);
+                } else if dt_ms > 0 {
                     self.bgm_fade_wait_ms = Some(wait - dt_ms);
-                    return MapOutcome::None;
                 }
-                self.bgm_fade_wait_ms = None;
-                // `0x410A90` 的 `0x4741`（BGM 淡出完成）：清 4417 → `sub_403490` StopWave
-                // → `sub_4034B0` CloseWave。此时当前 tick 的 phase 4 随即 `sub_4110C0` 派发。
-                self.bgm_playing = false;
-                self.bgm_ops.push(MapBgmOp::Stop);
+            }
+        }
+        if self.phase == MapPhase::Dispatch {
+            // 原版 `0x410CA0` 13265-13266：`phase==4 && !4417` 才 `sub_4110C0`。
+            // `4417` 仍置位 → 本帧不派发（上面已按 dt 扣过计时）。
+            if self.bgm_fade_wait_ms.is_some() {
+                return MapOutcome::None;
             }
             self.dispatch_pending();
             return self.outcome.clone();
@@ -1224,11 +1344,29 @@ impl MapScene {
     ///
     /// 1. **`&1` 预循环**：按钮下标从小到大；`&4` 禁用/空槽跳过；遇到第一个 `&1==0` 的按钮
     ///    立刻 `break` 转为对象命中；对连续 `&1` 按钮用 `sub_402070` 判 `sub_401DB0` 的
-    ///    `this[18][i]`（= `200+i` 悬停图）**矩形**，先命中者胜；
-    /// 2. **`PtCanClick` 路径**（`&1==0`，4 块真实数据全部走这里）：`CGMan::PtCanClick` 返回
-    ///    最上层可见图元，再在 `100/200/400` 数组里按按钮下标从小到大反查。
-    ///    我方没有 `CGMan` 的逐像素/对象表，这里仍用可见候选图的**图头矩形 + priority 最大者**
-    ///    近似（`200+i` 无则 `100+i`/`3xx`）；这是已知近似，不是原版逐像素命中。
+    ///    `this[18][i]`（= `200+i` 悬停图）**矩形**，先命中者胜（保持原样，不查 alpha）。
+    /// 2. **`PtCanClick` 路径**（`&1==0`，4 块真实数据全部走这里）：
+    ///    * `CGMan::PtCanClick`（`Iks2DGrp` `0x62088A00`）从 `CGMan` 对象树 `end()`
+    ///      用中序前驱**逆序**（priority 降序；同 priority 插入序逆序）遍历可见对象，跳过隐藏
+    ///      （`flags & 1`）；逐个调虚槽 `+0x1C`（`CGTexObj::PtCanClick` `0x62098C70` /
+    ///      `CGTbmObj::PtCanClick` `0x6209B5E0`）：
+    ///      - 不可点击且 `flags & 0x800` 穿透 → 返回 0（继续向下）；
+    ///      - 在 `GetRect` 矩形内才继续，否则 0；
+    ///      - 对象 flags `& 0x400` → 查 1-bit alpha 掩码 `[obj+0xBC]`，透明像素返回 0（继续向下）；
+    ///      - 命中且不透明：可点击（`&0x100`）返回 3（对象句柄），否则返回 1 → `PtCanClick` 整体 NULL
+    ///        （**挡住下方所有对象**）。
+    ///    * 返回的对象句柄再在 `this[17]=100+i` / `this[18]=200+i` / `this[20]=400+i` 三个数组里
+    ///      按按钮下标升序反查，命中者胜（`this[19]=300+i` 不参与反查）。
+    ///
+    /// 我方 `self.sprites()` 就是当前每帧按 `priority` 稳定排序的可见对象计划（`Show(1)` 的集合；
+    /// 稳定排序保留同优先级的插入序）→ 反向遍历它即 `CGMan::PtCanClick` 的顺序。对象 flags 取
+    /// `.t32` load 时并入的 `header.status & 0xD02`（`0x100/0x400/0x800`，见 [`ImageRect`]）。
+    /// 特别地（真实数据，见 docs/164 表）：换块按钮 `pmfbt0*.t32` 带 `0x100|0x400|0x800`；
+    /// 事件按钮常态 `1xx` = `0x500`、悬停 `2xx` = `0x502`（`0x100|0x400` + 加法）→ 可点击 + 掩码；
+    /// 锁定态 `3xx` 与 `PMPOP*` 只带 `0x800`（不可点击）→ 整图穿透；小人 `pmchr*` 带 `0x400|0x800`
+    /// 且不可点击 → 也穿透；`Pap*` 地名图只带 `0x400` 且不可点击非穿透 → **不透明像素挡住下方**
+    /// （原版行为）；底图 `PMBASE.TBM` / `PMPBASE0..3.T32` = `0x01000000` → 不可点击非穿透无掩码
+    /// → 整矩形阻挡（`CGTbmObj` 从不查掩码）。
     pub fn hit_button(&self, x: f32, y: f32) -> Option<usize> {
         let inside = |r: &ImageRect| x >= r.x as f32 && x < (r.x + r.w) as f32 && y >= r.y as f32 && y < (r.y + r.h) as f32;
         // ① `&1` 连续前缀的矩形命中（`0x401F00` 第一个循环）。
@@ -1249,40 +1387,63 @@ impl MapScene {
                 }
             }
         }
-        // ② PtCanClick 近似：当前计划里 priority 最大的按钮矩形（同 priority 取下标大者）。
-        let mut best: Option<(u32, usize)> = None;
-        for h in self.button_hit_rects() {
-            if x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h {
-                if best.is_none_or(|(p, _)| h.priority >= p) {
-                    best = Some((h.priority, h.index));
+        // ② PtCanClick：可见对象计划逆序（= priority 降序 / 同 priority 插入序逆序）。
+        for s in self.sprites().iter().rev() {
+            let key = s.resource.to_ascii_lowercase();
+            let Some(r) = self.rects.get(&key) else { continue };
+            let clickable = r.clickable;
+            let pass_through = r.pass_through;
+            // `CGTexObj::PtCanClick` 第一行：`(flags & 0x100) == 0 && (flags & 0x800) != 0` → 0 穿透。
+            if !clickable && pass_through {
+                continue;
+            }
+            // `PtInRect(GetRect())`：用当前矩形（时钟数字等被 `Move` 过的对象以计划坐标为最终位置）。
+            if !(x >= s.x as f32
+                && x < (s.x + s.w) as f32
+                && y >= s.y as f32
+                && y < (s.y + s.h) as f32)
+            {
+                continue;
+            }
+            // flags & 0x400 → 查 1-bit alpha 掩码；透明像素返回 0 → 继续向下。
+            if r.alpha_hit {
+                let opaque = match self.hit_masks.get(&key) {
+                    Some(mask) => mask.opaque(x.floor() as i32 - s.x, y.floor() as i32 - s.y),
+                    // 掩码缺失（解码失败）：只能退化为矩形不透明。
+                    None => true,
+                };
+                if !opaque {
+                    continue;
+                }
+            }
+            if clickable {
+                // 可点击且不透明 → 返回对象句柄 → `sub_401F00` 按 100+i / 200+i / 400+i 反查。
+                // 不是这三个数组里的对象（例如 PT 文字/PRM 或其它可点击图）→ 反查失败 → `0x401F00`
+                // 重复轮询后仍落到 -1；这里直接返回 None（不会再落到该对象下方的按钮）。
+                return self.button_index_for_object(&s.resource);
+            }
+            // 不可点击、不透明、非穿透 → `PtCanClick` 返回 1 → 返回 NULL（挡住下方的按钮）。
+            return None;
+        }
+        None
+    }
+
+    /// 原版 `sub_401F00` 拿到 `PtCanClick` 的 `CGObj*` 后反查按钮下标：
+    /// 只比对 `this[17]=100+i`、`this[18]=200+i`、`this[20]=400+i`（`sub_401E60` 只比对前两个），
+    /// **不比对 `this[19]=300+i`**（禁用/lock 层不是可点击按钮的对象）。
+    fn button_index_for_object(&self, resource: &str) -> Option<usize> {
+        let def = self.block_def()?;
+        for (i, b) in def.buttons.iter().enumerate() {
+            for slot in [0usize, 1, 3] {
+                if b.sprites[slot]
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(resource))
+                {
+                    return Some(i);
                 }
             }
         }
-        best.map(|(_, i)| i)
-    }
-
-    fn button_hit_rects(&self) -> Vec<HitRect> {
-        let mut out = Vec::new();
-        let Some(def) = self.block_def() else { return out };
-        for (i, b) in def.buttons.iter().enumerate() {
-            if !self.is_enabled(i) {
-                continue;
-            }
-            // `0x401DB0` 读的是 `this[18]`（200+i 悬停图）的矩形。
-            let Some(name) = b.hover_sprite() else { continue };
-            let Some(r) = self.rects.get(&name.to_ascii_lowercase()) else {
-                continue;
-            };
-            out.push(HitRect {
-                index: i,
-                x: r.x as f32,
-                y: r.y as f32,
-                w: r.w as f32,
-                h: r.h as f32,
-                priority: r.priority,
-            });
-        }
-        out
+        None
     }
 
     // ── 输入 ────────────────────────────────────────────────────────────
@@ -1309,8 +1470,14 @@ impl MapScene {
         // 下一帧轮询才 3；淡出期间 5/6 → 都不动焦点/不确认。
         // state 4（鼠标按住）仍要收 PointerMove：原版 `sub_401CD0` case 4 继续轮询
         // `sub_401F00`，焦点跟随鼠标（拖到另一按钮＝换焦点；拖出＝-1）。别的输入仍要 state 3。
+        // state 4 还必须收 PointerUp：`0x4024B0` OnLButtonUp 只在 `this[13]==4` 时动作 →
+        // 确认（→5）或取消（→3）。真实窗口的按下/松开是两条独立消息（docs/164）。
         let pointer_follow = self.manager == MapButtonState::Pressed
-            && matches!(event, rt_gfx::input::InputEvent::PointerMove { .. });
+            && matches!(
+                event,
+                rt_gfx::input::InputEvent::PointerMove { .. }
+                    | rt_gfx::input::InputEvent::PointerUp { .. }
+            );
         if self.phase != MapPhase::Armed
             || (self.manager != MapButtonState::Armed && !pointer_follow)
         {
@@ -1320,6 +1487,14 @@ impl MapScene {
         // 的扫描器按 `InputEvent::<Name>` 字面量找键鼠消费者。
         match event {
             rt_gfx::input::InputEvent::PointerMove { x, y } => self.pointer_move(x, y),
+            // 真窗口左键按下（`WM_LBUTTONDOWN` → `0x4023F0`）：仅 state 3 → 4（Pressed），
+            // 不确认、不改相位；`flags & 0x40` 可在此刻播点击音。
+            rt_gfx::input::InputEvent::PointerDown { x, y } => self.pointer_down(x, y),
+            // 真窗口左键松开（`WM_LBUTTONUP` → `0x4024B0`）：仅 state 4；命中==焦点且可用 →
+            // state 5（Released；下一帧 tick 5→6→phase 3），否则回 3 取消。
+            // `Click` 在真窗口路径由 AdvScene 地图闸门丢弃（同一次物理点击另有 PointerDown/Up），
+            // 这里保留给直接调用 `MapScene::handle(Click)` 的旧测试/兼容入口（=down+up+poll）。
+            rt_gfx::input::InputEvent::PointerUp { x, y } => self.pointer_up(x, y),
             rt_gfx::input::InputEvent::PointerLeave => {
                 // 原版：光标出客户区 → `0x401F00` 原样返回 `this[14]`（焦点不变）。
                 self.hover = None;
@@ -1685,22 +1860,24 @@ impl MapScene {
             return Some(*id);
         }
         let assets = assets?;
-        let bytes = match assets.read_path(name) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("  [地图] 贴图 {name} 读不到：{e}");
-                return None;
-            }
-        };
-        let surface = match decode_map_surface(&bytes) {
-            Ok(s) => s,
+        let opts = map_decode_options();
+        // docs/166 §2：改走 `tex_cache` 的进程级「已解码贴图 LRU」（键 = 小写名 + 非默认 DecodeOptions
+        // 后缀；Rgb565 恰是 fmt-image 当前默认 → 键就是小写名，与其它模块共享同一份解码结果）。
+        // 同一张图再次进地图/再切回旧块时**零读盘、零解码**（旧实现每次换块都
+        // `read_path → decode_map_surface` 重解一遍 BASE1/按钮图/PLACE/CHARA）。
+        let coded = match crate::tex_cache::decode_image_detailed(assets, name, opts) {
+            Ok(c) => c,
             Err(e) => {
                 // 旧实现 `.ok()?` 把解码失败静默跳过（PMBASE.TBM 就是这样整层消失的）。
-                eprintln!("  [地图] 贴图 {name} 解码失败：{e}");
+                eprintln!("  [地图] 贴图 {name} 读不到/解码失败：{}", e.message());
                 return None;
             }
         };
-        let id = sink.map_upload(&surface);
+        // GPU 侧：`Renderer::upload_cached(key, surface)` 走常驻 LRU（docs/160/163）——同一 key
+        // 已常驻时只 refs+1、不重新上传；场景照旧在 `drain_textures()` → `free_texture` 释放
+        // 自己那一份引用（减到 1 时贴图仍常驻，下次切回该块只剩一次 map 查找）。
+        let gpu_key = crate::tex_cache::gpu_cache_key(name, opts);
+        let id = sink.map_upload_named(&gpu_key, &coded.surface);
         self.textures.insert(key, id);
         Some(id)
     }
@@ -1841,6 +2018,7 @@ impl MapScene {
             place_tbl: PlaceTable::default(),
             speakers: None,
             rects: BTreeMap::new(),
+            hit_masks: BTreeMap::new(),
             textures: BTreeMap::new(),
             text_tex: None,
             text_key: None,
@@ -1851,16 +2029,34 @@ impl MapScene {
 /// 地图贴图上传的去向：真实路径是 [`Renderer`]；测试可注入记录型 sink，
 /// 在无 GPU 的情况下走完 `gpu_sprites` 的「解码 → 上传 → SpriteDraw」全程。
 pub trait MapTextureSink {
+    /// 具名静态贴图（地图底图/按钮/PLACE/数字/脸/小人）：真实 `Renderer` 走
+    /// [`Renderer::upload_cached`]（GPU 常驻 LRU + 引用计数，docs/160/163）；`key` 是
+    /// `tex_cache::gpu_cache_key(name, options)`。测试 sink 可据此记录命中的 key。
+    fn map_upload_named(&mut self, key: &str, surface: &fmt_image::Surface) -> TextureId;
+    /// 地图私有贴图（文字画布，每个 `MapScene` 独占并 `map_update` 原地更新）→ 直接 `upload`，
+    /// 不进常驻缓存（避免不同地图的文字画布共用同一 key）。
     fn map_upload(&mut self, surface: &fmt_image::Surface) -> TextureId;
     fn map_update(&mut self, id: TextureId, surface: &fmt_image::Surface) -> bool;
 }
 
 impl MapTextureSink for Renderer {
+    fn map_upload_named(&mut self, key: &str, surface: &fmt_image::Surface) -> TextureId {
+        self.upload_cached(key, surface)
+    }
     fn map_upload(&mut self, surface: &fmt_image::Surface) -> TextureId {
         self.upload(surface)
     }
     fn map_update(&mut self, id: TextureId, surface: &fmt_image::Surface) -> bool {
         self.update_texture(id, surface)
+    }
+}
+
+/// 地图贴图的解码选项：TBM 16bpp 按原版 `D3DFMT_R5G6B5`（无 alpha）。
+/// 当前 `fmt-image` 的默认 `Tbm16Layout` 就是 Rgb565（docs/154/155），所以 `DecodeOptions::default()`
+/// 与此相等 → `tex_cache` 的键不带后缀、与其它模块同名图共享；显式写出以防默认再变。
+fn map_decode_options() -> fmt_image::DecodeOptions {
+    fmt_image::DecodeOptions {
+        tbm16: fmt_image::Tbm16Layout::Rgb565,
     }
 }
 
@@ -1871,15 +2067,9 @@ impl MapTextureSink for Renderer {
 /// `fmt-image` 默认已改 `tbm16-rgb565`（docs/154），地图仍显式指定，避免其它调用方改选项牵连。
 /// 其它 T32/TBM24/4444/1555 资源不受 `tbm16` 选项影响。
 pub(crate) fn decode_map_surface(bytes: &[u8]) -> Result<fmt_image::Surface, String> {
-    fmt_image::Surface::decode_with(
-        bytes,
-        fmt_image::DecodeOptions {
-            // 原版 D3DFMT_R5G6B5（docs/154）：R=15..11、G=10..5、B=4..0，无 alpha。
-            // 真实图 bit5 恒 0，Rgb555 与 Rgb565 对多数像素同值；以原版格式 Rgb565 为准。
-            tbm16: fmt_image::Tbm16Layout::Rgb565,
-        },
-    )
-    .map_err(|e| e.to_string())
+    // 原版 D3DFMT_R5G6B5（docs/154）：R=15..11、G=10..5、B=4..0，无 alpha。
+    // 真实图 bit5 恒 0，Rgb555 与 Rgb565 对多数像素同值；以原版格式 Rgb565 为准。
+    fmt_image::Surface::decode_with(bytes, map_decode_options()).map_err(|e| e.to_string())
 }
 
 /// 读地图表：`ga_base.tbl[TEX32/TEX16].MAP` 指向的 `Map.tbl` / `Map16.tbl` 在容器里的文件名。
@@ -1951,8 +2141,14 @@ mod tests {
     struct FakeSink {
         uploads: Vec<fmt_image::Surface>,
         updates: usize,
+        /// 具名贴图上传时用的 GPU 缓存 key（`tex_cache::gpu_cache_key`；docs/166 §2）。
+        named_keys: Vec<String>,
     }
     impl MapTextureSink for FakeSink {
+        fn map_upload_named(&mut self, key: &str, surface: &fmt_image::Surface) -> TextureId {
+            self.named_keys.push(key.to_owned());
+            self.map_upload(surface)
+        }
         fn map_upload(&mut self, surface: &fmt_image::Surface) -> TextureId {
             let id = TextureId(self.uploads.len() as u32);
             self.uploads.push(surface.clone());
@@ -1981,6 +2177,95 @@ mod tests {
             let _ = m.tick_ms(MAP_FADE_DT_CAP_MS);
         }
         panic!("淡变相位没有收敛：phase={:?} elapsed={}", m.phase(), m.fade_elapsed_ms());
+    }
+
+    /// docs/166 §2：切块/进场各步的 debug 耗时（无 GPU：`FakeSink` 的 upload 只记 surface 拷贝，
+    /// 不含真实 GPU 上传时间；`tex_cache::clear()` 后第一次访问各块 = 冷缓存，第二轮 = 热缓存）。
+    /// 跑法：`cargo test -p desktop --bin desktop --offline bench_map_switch_phase_costs -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_map_switch_phase_costs() {
+        use std::time::Instant;
+        let Some(assets) = open_assets() else { return };
+        let clock = GameClock { day: 2, hour: 12, minute: 0 };
+        let state28 = [1u32, 1, 1, 0, 0, 0, 0];
+        let flags = [0u8; 256];
+        crate::tex_cache::clear();
+        let t0 = Instant::now();
+        let mut m = MapScene::open(&assets, state28, clock, &flags).expect("open");
+        let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut sink = FakeSink::default();
+        let (mut tick_sum, mut draw_sum, mut frames) = (0.0f64, 0.0f64, 0u32);
+        while !m.is_ready() {
+            let t = Instant::now();
+            let _ = m.tick_ms(17);
+            tick_sum += t.elapsed().as_secs_f64() * 1000.0;
+            let t = Instant::now();
+            let _ = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+            draw_sum += t.elapsed().as_secs_f64() * 1000.0;
+            frames += 1;
+        }
+        println!(
+            "[bench] open {open_ms:.2}ms | entry fade frames {frames} tick {tick_sum:.2}ms draw {draw_sum:.2}ms uploads {} cache {:?}",
+            sink.uploads.len(),
+            crate::tex_cache::stats()
+        );
+        for (vi, &target) in [1u32, 2, 3, 0, 1, 2, 3, 0].iter().enumerate() {
+            // docs/164：必须点在不透明像素上（图头几何中心可能是透明边）
+            let (x, y) = button_center(&m, target as usize);
+            let t = Instant::now();
+            let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x, y });
+            let _ = m.handle(rt_gfx::input::InputEvent::Click { x, y });
+            let click_ms = t.elapsed().as_secs_f64() * 1000.0;
+            let (mut max_tick, mut max_draw, mut sum_tick, mut sum_draw, mut uploads, mut n) =
+                (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize, 0u32);
+            let mut first_draw = 0.0f64;
+            loop {
+                let before = sink.uploads.len();
+                let t = Instant::now();
+                let _ = m.tick_ms(17);
+                let d_tick = t.elapsed().as_secs_f64() * 1000.0;
+                let t = Instant::now();
+                let _ = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+                let d_draw = t.elapsed().as_secs_f64() * 1000.0;
+                uploads += sink.uploads.len() - before;
+                if n == 0 {
+                    first_draw = d_draw;
+                }
+                max_tick = max_tick.max(d_tick);
+                max_draw = max_draw.max(d_draw);
+                sum_tick += d_tick;
+                sum_draw += d_draw;
+                n += 1;
+                if m.is_ready() || n > 200 {
+                    break;
+                }
+            }
+            println!(
+                "[bench] visit {vi} -> BLOCK{}: click {click_ms:.2}ms | frames {n} | tick max {max_tick:.2} sum {sum_tick:.2} | draw max {max_draw:.2} sum {sum_draw:.2} first-draw {first_draw:.2} | uploads {uploads} | block={} tex={} cache {:?}",
+                target + 1, m.block(), m.textures.len(), crate::tex_cache::stats()
+            );
+        }
+        // 重新进地图（原版选完事件 → ADV → `\Exit(1)` 再进 map）：新 `MapScene`，`self.textures` 为空；
+        // 只有 tex_cache（CPU 解码 LRU）/ GPU 常驻缓存命中才能省掉重解/重传。选最近访问过的 BLOCK4。
+        drop(m);
+        let t0 = Instant::now();
+        let mut m2 = MapScene::open(&assets, [1u32, 1, 1, 3, 0, 0, 0], clock, &flags).expect("re-open");
+        let reopen_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut sink2 = FakeSink::default();
+        let (mut dsum, mut n2) = (0.0f64, 0u32);
+        while !m2.is_ready() {
+            let _ = m2.tick_ms(17);
+            let t = Instant::now();
+            let _ = m2.gpu_sprites_with(Some(&assets), &mut sink2, None);
+            dsum += t.elapsed().as_secs_f64() * 1000.0;
+            n2 += 1;
+        }
+        println!(
+            "[bench] re-open BLOCK4: open {reopen_ms:.2}ms | fade frames {n2} draw sum {dsum:.2}ms uploads {} cache {:?}",
+            sink2.uploads.len(),
+            crate::tex_cache::stats()
+        );
     }
 
     /// ★ 0x1CC 快照 → `CHARxx = Wxx` 回落（`sub_40FF90`，伪 C 12814-12828）：
@@ -2232,13 +2517,9 @@ mod tests {
         let Some(mut m) = real_scene(GameClock { day: 0, hour: 12, minute: 0 }, &[0u8; 256]) else { return };
         // docs/147（M4）：open 后是 100ms 淡入（0x411250(1,100)）→ 旧 M2 测试「open 即可交互」需先推到 Armed。
         run_fades(&mut m);
-        let plan = m.sprites();
-        let center = |i: usize| -> (f32, f32) {
-            let s = plan.iter().find(|s| s.role == MapRole::Button(i)).unwrap();
-            (s.x as f32 + s.w as f32 / 2.0, s.y as f32 + s.h as f32 / 2.0)
-        };
         // 悬停第 2 个事件按钮（i=5 → row 1：梅尔优… 牌）：三行 COM 切换
-        let (x, y) = center(5);
+        // docs/164：用按钮不透明像素（图头矩形几何中心可能在 alpha 透明边 → 原版命不中）。
+        let (x, y) = button_center(&m, 5);
         assert_eq!(m.handle(rt_gfx::input::InputEvent::PointerMove { x, y }), MapOutcome::None);
         assert_eq!(m.focus(), Some(5));
         assert_eq!(m.focus_row().unwrap().com[0], "梅尔优：心情很好！");
@@ -2259,7 +2540,7 @@ mod tests {
         // {script_id=ID(1_2_0001)=1, block=0, event=2}。
         // docs/147（M4）：旧 M1/M2 断言是「点击即回 Selected」；原版 0x410CA0 phase 2 命中后
         // 只置 phase 3 + `0x411250(this,2,100,0,0)`，`sub_4110C0` 在 18501 → phase 4 的下一帧才写请求。
-        let (x6, y6) = center(6);
+        let (x6, y6) = button_center(&m, 6);
         let out = m.handle(rt_gfx::input::InputEvent::Click { x: x6, y: y6 });
         assert_eq!(out, MapOutcome::None, "点击只进入淡出相位，不立即给结论");
         assert_eq!(m.phase(), MapPhase::FadeOut);
@@ -2402,7 +2683,8 @@ mod tests {
         // M1 曾断言“点按钮 0 不换块”（那时块按钮一律不响应）。
         let b0 = plan.iter().find(|s| s.role == MapRole::Button(0)).unwrap();
         assert_eq!(b0.resource, "pmfbt00.t32");
-        let (x0, y0) = (b0.x as f32 + b0.w as f32 / 2.0, b0.y as f32 + b0.h as f32 / 2.0);
+        // docs/164：图头几何中心落在 alpha 透明边 → 原版不命中；取 100+i 的不透明像素中心。
+        let (x0, y0) = button_center(&m, 0);
         assert_eq!(m.hit_button(x0, y0), Some(0));
         assert_eq!(m.handle(rt_gfx::input::InputEvent::Click { x: x0, y: y0 }), MapOutcome::None);
         // docs/147（M4）：点击换块先进入 100ms 淡出，phase 4 派发才真的 apply_block；旧 M2 断言
@@ -2465,8 +2747,8 @@ mod tests {
         run_fades(&mut m); // docs/147（M4）：先过 100ms 淡入到 Armed 才轮询鼠标
         let plan = m.sprites();
         // 悬停换块按钮 1（BLOCK2）：COM 显示 BLOCK2 的块级说明；FACE/SPEAKER 来自 BLOCK2（实测都没有 → 无脸）。
-        let b1 = plan.iter().find(|s| s.role == MapRole::Button(1)).unwrap();
-        let (x, y) = (b1.x as f32 + b1.w as f32 / 2.0, b1.y as f32 + b1.h as f32 / 2.0);
+        // docs/164：悬停点必须在 pmfbt01.t32 的不透明像素上（图头几何中心是透明边）。
+        let (x, y) = button_center(&m, 1);
         assert_eq!(m.handle(rt_gfx::input::InputEvent::PointerMove { x, y }), MapOutcome::None);
         assert_eq!(m.focus(), Some(1));
         let (com, speaker) = m.displayed_text();
@@ -2493,8 +2775,7 @@ mod tests {
         assert_eq!(face.resource, "paf02_02.t32");
         assert_eq!((face.x, face.y, face.w, face.h, face.priority), (18, 343, 102, 120, 4368));
         // 焦点移到按钮 5 → 它的 MINIFACE 也是 022（同图，0x411480 的缓存键一致）。
-        let b5 = plan3.iter().find(|s| s.role == MapRole::Button(5)).unwrap();
-        let (x5, y5) = (b5.x as f32 + b5.w as f32 / 2.0, b5.y as f32 + b5.h as f32 / 2.0);
+        let (x5, y5) = button_center(&m, 5);
         let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
         assert_eq!(m.focus(), Some(5));
         let plan4 = m.sprites();
@@ -2527,8 +2808,8 @@ mod tests {
         // tbi_02 的 BLOCK2 行带 Wxx（0x1CC 快照）→ 未接快照，不能解析成具体人物 → 没有小人。
         assert!(!plan.iter().any(|s| matches!(s.role, MapRole::Character { .. })));
         // 点换块按钮 2（BLOCK3）：block → 2；state[3]=2；底图/标题/说明/按钮/行数全换。
-        let b2 = plan.iter().find(|s| s.role == MapRole::Button(2)).unwrap();
-        let (x2, y2) = (b2.x as f32 + b2.w as f32 / 2.0, b2.y as f32 + b2.h as f32 / 2.0);
+        // docs/164：点 pmfbt02.t32 的不透明像素（图头几何中心在透明边 → 原版不命中）。
+        let (x2, y2) = button_center(&m, 2);
         assert_eq!(m.hit_button(x2, y2), Some(2));
         assert_eq!(m.handle(rt_gfx::input::InputEvent::Click { x: x2, y: y2 }), MapOutcome::None);
         // docs/147（M4）：换块先 100ms 淡出 → phase 4 派发（apply_block）→ 新块 100ms 淡入。
@@ -2566,9 +2847,8 @@ mod tests {
         run_fades(&mut m4); // docs/147（M4）：先过淡入到 Armed
         assert!(m4.sprites().iter().any(|s| s.role == MapRole::Place && s.resource == "Pap003i.t32"));
         assert!(m4.sprites().iter().any(|s| s.role == MapRole::Base && s.resource == "PMPBASE3.T32"));
-        let p4 = m4.sprites();
-        let b_ev = p4.iter().find(|s| s.role == MapRole::Button(4)).unwrap();
-        let (xe, ye) = (b_ev.x as f32 + b_ev.w as f32 / 2.0, b_ev.y as f32 + b_ev.h as f32 / 2.0);
+        // docs/164：悬停点取按钮 4 的不透明像素（事件按钮图有透明边）。
+        let (xe, ye) = button_center(&m4, 4);
         let _ = m4.handle(rt_gfx::input::InputEvent::PointerMove { x: xe, y: ye });
         assert_eq!(m4.focus(), Some(4));
         let p4f = m4.sprites();
@@ -2642,8 +2922,7 @@ mod tests {
         assert_eq!(button_res(&plan, 0), vec!["pmfbt00l.t32"], "当前块按钮: 3xx 锁定态(802)");
         assert_eq!(button_res(&plan, 1), vec!["pmfbt01.t32"], "换块按钮: 1xx(801)");
         // 4) 悬停按钮 5：1xx(275, alpha) + 2xx(276, additive) + 4xx POP(4608, alpha)。
-        let b5 = buttons_of(&plan, 5)[0];
-        let (x5, y5) = (b5.x as f32 + b5.w as f32 / 2.0, b5.y as f32 + b5.h as f32 / 2.0);
+        let (x5, y5) = button_center(&m, 5);
         let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
         assert_eq!(m.focus(), Some(5));
         let hovered = m.sprites();
@@ -2718,8 +2997,7 @@ mod tests {
             assert_eq!((surf.width as i32, surf.height as i32), (s.w, s.h), "{} 解码尺寸 = 图头尺寸", s.resource);
         }
         // 16-bit 套里悬停图同样是加法混合（cMPB0_05f.t32 status=01000D02）。
-        let b5 = buttons_of(&p16, 5)[0];
-        let (x5, y5) = (b5.x as f32 + b5.w as f32 / 2.0, b5.y as f32 + b5.h as f32 / 2.0);
+        let (x5, y5) = button_center(&m16, 5);
         let _ = m16.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
         let hovered = m16.sprites();
         let f = hovered
@@ -2824,8 +3102,8 @@ mod tests {
         assert!(!m.text_visible(), "淡入期间文字层（COM/说话人）Show(0) 不画");
         let plan = m.sprites();
         assert!(plan.iter().all(|s| s.alpha == 0), "第 0ms：所有对象 alpha=0");
-        let b6 = plan.iter().find(|s| s.role == MapRole::Button(6)).unwrap();
-        let (x6, y6) = (b6.x as f32 + b6.w as f32 / 2.0, b6.y as f32 + b6.h as f32 / 2.0);
+        // docs/164：不透明像素（淡入期输入被相位闸门吞掉，与像素无关）
+        let (x6, y6) = button_center(&m, 6);
         // ── 淡入期间：鼠标/点击/确认/方向/Tab/BackTab 全部无效 ──
         // M5 按原版更正：Esc（Cancel）不再被忽略 —— `0x410AF0` case 27 在淡入期只写
         // `this+4416=1`，Armed 后第一帧立刻弹菜单（旧 M4 这里曾断言 Cancel 也被吃掉）。
@@ -3083,7 +3361,25 @@ mod tests {
             .iter()
             .find(|s| s.role == MapRole::Button(i))
             .unwrap_or_else(|| panic!("按钮 {i} 不在计划里"));
-        (s.x as f32 + s.w as f32 / 2.0, s.y as f32 + s.h as f32 / 2.0)
+        let (cx, cy) = (s.x as f32 + s.w as f32 / 2.0, s.y as f32 + s.h as f32 / 2.0);
+        // docs/166：精确命中（alpha mask，impl-map-exact-click）上线后，按钮矩形中心可能是
+        // 透明像素 → 不再命中。这里优先用中心，否则在矩形内扫描一个 `hit_button` 真正命中的点
+        // （测试只关心「点到按钮 i」；命中语义本身由 hit_button 的专测负责）。
+        if m.hit_button(cx, cy) == Some(i) {
+            return (cx, cy);
+        }
+        let mut y = s.y as f32 + 1.0;
+        while y < (s.y + s.h) as f32 - 1.0 {
+            let mut x = s.x as f32 + 1.0;
+            while x < (s.x + s.w) as f32 - 1.0 {
+                if m.hit_button(x, y) == Some(i) {
+                    return (x, y);
+                }
+                x += 1.0;
+            }
+            y += 1.0;
+        }
+        (cx, cy)
     }
 
     /// M5：按钮管理器 4/5/6 中间态（`0x4023F0/4024B0/4029F0/401CD0/410CA0`）：
@@ -3307,25 +3603,38 @@ mod tests {
         let _ = m.handle(rt_gfx::input::InputEvent::Click { x: x5, y: y5 });
         assert_eq!(m.phase(), MapPhase::FadeOut);
         assert!(m.bgm_fade_pending(), "事件（结果>=4）且 BGM 在播 → this+4417 = 1");
-        for _ in 0..6 {
+        assert_eq!(
+            m.drain_bgm_ops(),
+            vec![MapBgmOp::FadeOut { ms: 200 }],
+            "begin_fade_out 同一次调用里排 SetFadeOut(200)（与 SetEffect(2) 同时发出）"
+        );
+        // ★ docs/166：`0x410D95` 的 `SetFadeOut(sub_4121F0(200))` 与 `0x411250(effect=2,100ms)`
+        // 在**同一次 Update**（进 phase 3）里发出 → 4417 的 200ms 计时从 `begin_fade_out` 起
+        // 与画面淡出**并行**，不是进了 Dispatch 才开始扣。旧实现/旧测试按串行 100+200ms 写。
+        for k in 0..5 {
             let _ = m.tick_ms(17);
+            assert_eq!(m.phase(), MapPhase::FadeOut, "第 {} 个 17ms 画面淡出未到 100ms", k + 1);
+            assert!(m.bgm_fade_pending(), "BGM 淡出（200ms）比画面淡出慢，此刻仍在计时");
         }
-        assert_eq!(m.phase(), MapPhase::Dispatch);
+        let _ = m.tick_ms(17);
+        assert_eq!(m.phase(), MapPhase::Dispatch, "第 6 个 17ms：画面淡出到 100ms → phase 4");
         assert_eq!(m.outcome(), &MapOutcome::None, "进入 phase 4 但 4417 仍置位 → 不派发");
-        assert!(m.bgm_fade_pending());
-        // sub_4121F0(200) = 200ms → ceil(200/17) = 12 个 tick 才到点（前 11 个仍在等）。
-        for k in 0..11 {
+        assert!(m.bgm_fade_pending(), "已过 102ms，BGM 的 200ms 淡出还剩 98ms");
+        // Dispatch 里继续扣：剩 81,64,47,30,13（5 个 tick 仍在等）。
+        for k in 0..5 {
             let out = m.tick_ms(17);
-            assert_eq!(out, MapOutcome::None, "第 {} 个 17ms 仍在 BGM 淡出", k + 1);
+            assert_eq!(out, MapOutcome::None, "Dispatch 第 {} 个 17ms 仍在等 BGM 淡完", k + 1);
             assert_eq!(m.phase(), MapPhase::Dispatch);
             assert!(m.bgm_fade_pending());
         }
+        assert!(m.drain_bgm_ops().is_empty(), "200ms 未到点前不提前 Stop");
         let out = m.tick_ms(17);
-        assert!(!m.bgm_fade_pending(), "第 12 个 tick 淡出完成（清 4417）");
+        assert!(!m.bgm_fade_pending(), "总第 12 个 tick = 204ms ≥ 200ms → 0x4741 清 4417");
+        assert_eq!(m.drain_bgm_ops(), vec![MapBgmOp::Stop], "0x4741：StopWave + CloseWave");
         assert_eq!(
             out,
             MapOutcome::Selected { script_id: row.id, block: 1, event: row_index as u32 },
-            "4417 清零后的下一帧 Update 才 sub_4110C0 派发"
+            "4417 清零后的同一 tick 的 phase 4 分支 sub_4110C0 派发（与无 BGM 时同一时机）"
         );
     }
 
@@ -3348,7 +3657,8 @@ mod tests {
         assert_eq!(m.manager_state(), MapButtonState::Armed);
         assert!(m.is_ready());
 
-        // 事件 + BGM 在播：淡出 1 tick；BGM 等待 = 1ms → 下一 Dispatch tick（≥1ms）就派发。
+        // 事件 + BGM 在播：画面淡出 1ms、BGM 淡出 1ms（sub_4121F0(200)→1）同一次 Update 发出
+        // → 同一个 17ms tick 里两条计时一起到点（4417 在 FadeOut 阶段清 0 + 排 Stop）。
         m.set_bgm_playing(true);
         let (x5, y5) = button_center(&m, 5);
         let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
@@ -3357,13 +3667,13 @@ mod tests {
         let _ = m.handle(rt_gfx::input::InputEvent::Click { x: x5, y: y5 });
         assert_eq!(m.phase(), MapPhase::FadeOut);
         assert!(m.bgm_fade_pending());
+        assert_eq!(m.drain_bgm_ops(), vec![MapBgmOp::FadeOut { ms: 1 }], "begin_fade_out 排的 SetFadeOut(sub_4121F0(200)=1)");
         let _ = m.tick_ms(17);
         assert_eq!(m.fade_elapsed_ms(), 1);
         assert_eq!(m.phase(), MapPhase::Dispatch, "1ms 淡出 → 1 tick 到 phase 4");
-        let _ = m.tick_ms(0);
-        assert_eq!(m.outcome(), &MapOutcome::None, "dt=0 < 1ms 仍在等");
+        assert!(!m.bgm_fade_pending(), "1ms BGM 淡出与画面淡出并行 → 同一 tick 清 4417");
+        assert_eq!(m.drain_bgm_ops(), vec![MapBgmOp::Stop], "到点即 0x4741 的 Stop+Close");
         let out = m.tick_ms(17);
-        assert!(!m.bgm_fade_pending());
         assert_eq!(out, MapOutcome::Selected { script_id: row.id, block: 0, event: row_index as u32 });
     }
 
@@ -3435,6 +3745,161 @@ mod tests {
     }
 
     // ── M5 收尾（docs/156）：地图 BGM（w010 → adv_sound.tbl ADV_BGM）+ 4417 + 菜单返回 ──
+
+    // ── docs/166：卡暗屏 / 闪亮 / 跳帧 的纯状态机回归（不依赖宿主 busy） ─────────────
+
+    /// ★ docs/166 §1：`needs_tick()` 是宿主 `busy()` 的地图判据 —— 只在「还有 dt 驱动的事
+    /// 没做完」时为真：FadeIn/FadeOut/Dispatch、管理器 Ready/Released/Clicked、4417 等待、
+    /// 4416 锁存。静止在 Armed+Armed 才 false（可以睡眠）。
+    #[test]
+    fn map_needs_tick_true_through_fade_manager_wait_and_esc_latch_only_false_when_interactive() {
+        let Some(mut m) = real_scene(GameClock { day: 0, hour: 12, minute: 0 }, &[0u8; 256]) else { return };
+        assert_eq!(m.phase(), MapPhase::FadeIn);
+        assert!(m.needs_tick(), "FadeIn：淡入只能在 tick_ms 里推进");
+        for i in 0..6 {
+            let _ = m.tick_ms(17);
+            if i < 5 {
+                assert_eq!(m.phase(), MapPhase::FadeIn);
+                assert!(m.needs_tick(), "FadeIn 第 {} 帧仍需 tick", i + 1);
+            }
+        }
+        assert_eq!(m.phase(), MapPhase::Armed);
+        assert_eq!(m.manager_state(), MapButtonState::Ready);
+        assert!(m.needs_tick(), "Armed 但管理器 Ready：2→3 的 sub_401CD0 轮询只在 tick_ms 里 → 仍需 tick（否则第一下点击被吞）");
+        let _ = m.tick_ms(17);
+        assert_eq!(m.manager_state(), MapButtonState::Armed);
+        assert!(!m.needs_tick(), "Armed+Armed+无等待+无锁存 → 静止交互态，允许宿主睡眠");
+        // 按下（Pressed）：原版每帧轮询 sub_401F00 → 仍需 tick。
+        let (x1, y1) = button_center(&m, 1);
+        let _ = m.pointer_move(x1, y1);
+        assert_eq!(m.focus(), Some(1));
+        assert!(!m.needs_tick(), "PointerMove 走事件路径，已处理完焦点，不需要额外 tick");
+        let _ = m.pointer_down(x1, y1);
+        assert_eq!(m.manager_state(), MapButtonState::Pressed);
+        assert!(m.needs_tick(), "Pressed：按住期间仍需逐帧轮询");
+        let _ = m.pointer_up(x1, y1);
+        assert_eq!(m.manager_state(), MapButtonState::Released);
+        assert!(m.needs_tick(), "Released：5→6 只在 tick_ms 的 poll_manager");
+        let _ = m.tick_ms(17);
+        assert_eq!(m.phase(), MapPhase::FadeOut, "tick 把 Released→Clicked→begin_fade_out");
+        assert!(m.needs_tick(), "FadeOut：淡出只能在 tick_ms 里推进");
+        // 淡入期按 Esc 锁存 → 进入 Armed 后还要一次 tick 才能消费 → needs_tick 保持 true。
+        let Some(mut e) = real_scene(GameClock { day: 0, hour: 12, minute: 0 }, &[0u8; 256]) else { return };
+        let _ = e.handle(rt_gfx::input::InputEvent::Cancel);
+        assert!(e.esc_latched(), "淡入期 Cancel → 只锁存");
+        for _ in 0..5 {
+            let _ = e.tick_ms(17);
+        }
+        assert_eq!(e.fade_elapsed_ms(), 85);
+        assert_eq!(e.outcome(), &MapOutcome::None);
+        let _ = e.tick_ms(17); // 第 6 个 tick：elapsed=100 → Armed + Ready；lock 还在
+        assert_eq!(e.phase(), MapPhase::Armed);
+        assert_eq!(e.manager_state(), MapButtonState::Ready);
+        assert_eq!(e.outcome(), &MapOutcome::None, "锁存要等 Armed 后的第一帧 tick_ms 才变成 Menu");
+        assert!(e.needs_tick(), "Armed + esc_latched → 仍需要 tick");
+        let out = e.tick_ms(0);
+        assert_eq!(out, MapOutcome::Menu);
+        e.clear_outcome();
+        let _ = e.tick_ms(0);
+        assert_eq!(e.manager_state(), MapButtonState::Armed);
+        assert!(!e.needs_tick());
+    }
+
+    /// ★ docs/166 §1：`Dispatch`（原版 phase 4，淡出已完成）的对象 alpha 必须是 **0**：
+    /// `sub_6208E910` 到点后 `+0x46 = to = 0`；`0x411060` phase 3→4 只改子相位。旧实现给
+    /// `Dispatch` 返回 255（`Armed|Dispatch => base`）→ 每次换块/选事件都「淡到黑 → 整屏亮一下
+    /// → 再黑/再淡入」；有 BGM 时这段回弹亮度持续 200ms。本测试钉住：淡出完成后每一帧
+    /// `fade_alpha()==0` 且 `sprites()` 全部 alpha=0，直到 dispatch。
+    #[test]
+    fn map_dispatch_alpha_is_zero_and_sprites_never_pop_back_to_opaque_after_fade_out() {
+        let Some(mut m) = real_scene(GameClock { day: 0, hour: 12, minute: 0 }, &[0u8; 256]) else { return };
+        run_fades(&mut m);
+        assert!(m.is_ready());
+        m.set_bgm_playing(true);
+        let (x5, y5) = button_center(&m, 5);
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
+        let _ = m.handle(rt_gfx::input::InputEvent::Click { x: x5, y: y5 });
+        assert_eq!(m.phase(), MapPhase::FadeOut);
+        let mut alphas = vec![m.fade_alpha()];
+        let mut sprites_all_zero_at_dispatch = false;
+        for _ in 0..11 {
+            let out = m.tick_ms(17);
+            assert_eq!(out, MapOutcome::None, "BGM 淡出 200ms 并行计时，前 11 帧不派发");
+            alphas.push(m.fade_alpha());
+            if m.phase() == MapPhase::Dispatch {
+                let plan = m.sprites();
+                assert!(!plan.is_empty(), "Dispatch 帧计划非空（对象都在，只是 alpha=0）");
+                assert!(
+                    plan.iter().all(|s| s.alpha == 0),
+                    "Dispatch 帧（等 BGM 淡出的 {} 个 17ms）所有对象 alpha=0，不许画成 255",
+                    alphas.len()
+                );
+                sprites_all_zero_at_dispatch = true;
+                assert!(!m.text_visible(), "Dispatch 期间文字层仍隐藏");
+            }
+        }
+        assert!(
+            sprites_all_zero_at_dispatch,
+            "必须经过 Dispatch 帧（BGM 200ms 比画面 100ms 长）"
+        );
+        assert_eq!(
+            alphas,
+            vec![255u8, 212, 169, 125, 82, 39, 0, 0, 0, 0, 0, 0],
+            "淡出 255→…→39→Dispatch 0×6；回弹 255 是旧 bug"
+        );
+        // 12 帧后到点 → Selected。
+        let out = m.tick_ms(17);
+        assert!(matches!(out, MapOutcome::Selected { .. }));
+    }
+
+    /// ★ docs/166 §2：地图贴图解码接入 `tex_cache`（按 DecodeOptions 分键）：
+    /// * `map_decode_options()` == `fmt_image::DecodeOptions::default()`（当前默认 Rgb565）→
+    ///   `gpu_cache_key` 就是小写资源名（不带 `#tbm16=` 后缀）→ 与其它模块同名图共享同一份
+    ///   解码结果 / GPU 常驻条目；
+    /// * `gpu_sprites_with` 的具名贴图走 `map_upload_named(key)`（真实 Renderer →
+    ///   `upload_cached(key)`，测试 FakeSink 记录 key）；文字画布仍走独占 `map_upload`；
+    /// * 同一张图第二次 `decode_image_detailed` 返回同一 `Arc`（缓存命中，零解码）；
+    ///   像素与 `decode_map_surface` 逐字节一致（Rgb565 解码未被缓存替换改变）。
+    #[test]
+    fn map_textures_go_through_tex_cache_with_default_gpu_key_and_keep_pixels() {
+        use std::sync::Arc;
+        let Some(assets) = open_assets() else { return };
+        let opts = map_decode_options();
+        assert_eq!(opts, fmt_image::DecodeOptions::default(), "地图 Rgb565 == 当前 fmt-image 默认");
+        assert_eq!(
+            crate::tex_cache::gpu_cache_key("PMPBASE1.T32", opts),
+            "pmpbase1.t32",
+            "默认选项 → GPU 缓存 key 是小写名，无 #tbm16= 后缀"
+        );
+        assert_ne!(
+            crate::tex_cache::gpu_cache_key("PMBASE.TBM", fmt_image::DecodeOptions::with_tbm16(fmt_image::Tbm16Layout::A1R5G5B5)),
+            crate::tex_cache::gpu_cache_key("PMBASE.TBM", opts),
+            "不同 DecodeOptions 必须分键（不会串像素）"
+        );
+        // 缓存命中：同一张图第二次拿到同一个 Arc（不是重新解码的新 Surface）。
+        let a = crate::tex_cache::decode_image_detailed(&assets, "PMPBASE1.T32", opts).expect("decode PMPBASE1");
+        let b = crate::tex_cache::decode_image_detailed(&assets, "PMPBASE1.T32", opts).expect("decode PMPBASE1 again");
+        assert!(Arc::ptr_eq(&a, &b), "第二次解码必须命中进程级 tex_cache（同一 Arc）");
+        let want = decode_map_surface(&assets.read_path("PMPBASE1.T32").unwrap()).unwrap();
+        assert_eq!(a.surface.pixels, want.pixels, "经缓存解出的像素与 decode_map_surface 逐字节一致");
+        assert_eq!((a.width, a.height), (want.width, want.height));
+        // gpu_sprites_with：具名贴图走 map_upload_named（key = gpu_cache_key）；文字画布（font=None 不画）
+        // → named_keys 不含文字画布；FakeSink 的 map_upload 仍按上传次序发 TextureId。
+        let Some(mut m) = real_scene(GameClock { day: 2, hour: 13, minute: 7 }, &[0u8; 256]) else { return };
+        run_fades(&mut m);
+        let mut sink = FakeSink::default();
+        let plan = m.sprites();
+        let draws = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+        assert_eq!(draws.len(), plan.len(), "文字画布不画时 draws == 贴图计划");
+        assert_eq!(sink.named_keys.len(), plan.len(), "每张具名贴图都经 map_upload_named");
+        assert!(sink.named_keys.iter().all(|k| !k.contains('#')), "全部是默认选项 key：{}.", sink.named_keys.join(","));
+        assert_eq!(sink.named_keys[0], "pmbase.tbm", "第一张是 MAP:BASE（PMBASE.TBM）");
+        assert!(sink.named_keys.iter().any(|k| k == "pmpbase0.t32"));
+        // 第二帧（同场景）：全部命中 self.textures → 不再请求上传/解码。
+        let draws2 = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+        assert_eq!(draws2.len(), plan.len());
+        assert_eq!(sink.named_keys.len(), plan.len(), "同场景第二帧零上传（textures 表命中）");
+    }
 
     /// 真资产 + 指定 `w010`（快照 +352）打开地图（新游戏 28B：`[1,1,1,0,0,0,0]`）。
     fn real_scene_with_bgm(clock: GameClock, bgm_id: u16) -> Option<MapScene> {
@@ -3547,20 +4012,24 @@ mod tests {
         // 但 4417 的等待只由 0x4741 到达（200ms）清 0，不许被 IsPlaying=false 清掉。
         m.set_bgm_playing(false);
         assert!(m.bgm_fade_pending(), "IsPlaying=false 不取消 0x4741 的 200ms 等待");
-        for _ in 0..6 {
+        // ★ docs/166：4417 的 200ms 从 begin_fade_out 起与 100ms 画面淡出并行计时。
+        for _ in 0..5 {
             let _ = m.tick_ms(17);
+            assert_eq!(m.phase(), MapPhase::FadeOut, "画面淡出 100ms 未到（BGM 淡出不计入画面时长）");
+            assert!(m.bgm_fade_pending());
         }
+        let _ = m.tick_ms(17);
         assert_eq!(m.phase(), MapPhase::Dispatch);
         assert_eq!(m.outcome(), &MapOutcome::None, "phase 4 但 4417 仍置位 → 不派发");
         assert!(m.bgm_fade_pending());
-        for k in 0..11 {
+        for k in 0..5 {
             let out = m.tick_ms(17);
-            assert_eq!(out, MapOutcome::None, "第 {} 个 17ms 仍在等 BGM 淡完", k + 1);
+            assert_eq!(out, MapOutcome::None, "Dispatch 第 {} 个 17ms 仍在等 BGM 淡完", k + 1);
             assert!(m.bgm_fade_pending());
         }
         assert!(m.drain_bgm_ops().is_empty(), "200ms 未到点前不提前 Stop");
         let out = m.tick_ms(17);
-        assert!(!m.bgm_fade_pending(), "第 12 个 tick 到 204ms ≥ 200ms → 清 4417");
+        assert!(!m.bgm_fade_pending(), "第 12 个 tick 到 204ms ≥ 200ms → 0x4741 清 4417");
         assert_eq!(
             out,
             MapOutcome::Selected { script_id: row.id, block: 1, event: row_index as u32 }
@@ -3663,5 +4132,286 @@ mod tests {
         m3.on_menu_open(true);
         assert!(!m3.on_menu_return(false));
         assert!(m3.drain_bgm_ops().is_empty());
+    }
+
+    // ── docs/164：PtCanClick 精确语义（对象 flags + 1-bit alpha 掩码 + 逆序遍历）────────────────
+
+    fn hit_rect(
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        priority: u32,
+        clickable: bool,
+        alpha_hit: bool,
+        pass_through: bool,
+    ) -> ImageRect {
+        ImageRect { x, y, w, h, priority, additive: false, clickable, alpha_hit, pass_through }
+    }
+
+    /// 造一张 `w×h` 的 `Surface`：只有 `opaque` 列出的像素 alpha=255，其余 alpha=0。
+    fn hit_mask(w: u32, h: u32, opaque: &[(u32, u32)]) -> AlphaMask {
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for &(x, y) in opaque {
+            pixels[((y * w + x) * 4 + 3) as usize] = 255;
+        }
+        AlphaMask::from_surface(&fmt_image::Surface { width: w, height: h, pixels })
+    }
+
+    fn hit_button_with(sprite: &str) -> MapButton {
+        MapButton { flags: 0x12, sprites: [Some(sprite.to_string()), None, None, None], extra: None }
+    }
+
+    /// 合成 `MapScene`（无资产）：`map_base` / `time_win` / `semicolon` 对应 sprites() 里的
+    /// Base / Window 对象，按钮 0..n 只画各自的 `100+i`（slot 0）常态图。
+    fn synthetic_hit_scene(
+        buttons: Vec<MapButton>,
+        map_base: &str,
+        time_win: &str,
+        semicolon: &str,
+    ) -> MapScene {
+        let table = MapTable {
+            map_path: String::new(),
+            map_base: map_base.to_string(),
+            windows: table::MapWindows {
+                path: String::new(),
+                talk_win: String::new(),
+                face_win: String::new(),
+                place_win: String::new(),
+                time_win: time_win.to_string(),
+                semicolon: semicolon.to_string(),
+                digits: Default::default(),
+            },
+            chara: BTreeMap::new(),
+            blocks: vec![BlockDef {
+                section_no: 1,
+                block_no: 0,
+                base_max: 0,
+                bases: Vec::new(),
+                btn_max: buttons.len() as u32,
+                path: String::new(),
+                buttons,
+                com: Default::default(),
+                face: 0,
+                speaker: 0,
+                chara_coords: BTreeMap::new(),
+            }],
+        };
+        let tbi = TbiTable { tbi_no: 1, rows: BTreeMap::new() };
+        let mut m = MapScene::for_test(table, tbi, 0);
+        m.phase = MapPhase::Armed;
+        m.manager = MapButtonState::Armed;
+        m
+    }
+
+    /// 合成 37×3 的 alpha 掩码（37 跨 32 位字边界）：任意非零 alpha（含半透明 1/200）都算不透明，
+    /// 行主序 `x + y*width`；越界查询必须返回透明而不是 panic。
+    #[test]
+    fn alpha_mask_bitset_is_row_major_and_any_nonzero_alpha_is_opaque() {
+        let (w, h) = (37u32, 3u32);
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let mut set = |x: u32, y: u32, a: u8| {
+            pixels[((y * w + x) * 4 + 3) as usize] = a;
+        };
+        set(0, 0, 255);
+        set(31, 0, 1); // 半透明 1（原版 loader `if (alpha_byte)` → 不透明）
+        set(32, 0, 255); // 跨 32 位字边界
+        set(36, 2, 200); // 最后一行最后一列（半透明）
+        let m = AlphaMask::from_surface(&fmt_image::Surface { width: w, height: h, pixels });
+        assert_eq!((m.width, m.height), (w, h));
+        for &(x, y) in &[(0, 0), (31, 0), (32, 0), (36, 2)] {
+            assert!(m.opaque(x, y), "({x},{y}) 应不透明");
+        }
+        for &(x, y) in &[(1, 0), (30, 0), (33, 0), (0, 1), (36, 0), (35, 2)] {
+            assert!(!m.opaque(x, y), "({x},{y}) 应透明");
+        }
+        for &(x, y) in &[(-1, 0), (0, -1), (37, 0), (0, 3), (i32::MIN, i32::MAX)] {
+            assert!(!m.opaque(x, y), "越界 ({x},{y}) 必须透明且不 panic");
+        }
+    }
+
+    /// 合成对象计划：PtCanClick 的 0x100/0x400/0x800 语义 + 逆序 priority + 透明穿透 + 不透明阻挡。
+    /// 独立于真资产验证四个判据：
+    /// * 可点击 + 0x400：透明像素不命中 → 继续向下找更低的按钮；不透明像素命中并返回 100+i 对应的下标；
+    /// * 不可点击 + 0x400：不透明像素 → 返回 1 → 整体 NULL（挡住下方按钮）；透明像素 → 继续向下；
+    /// * 不可点击 + 0x800：整图跳过（像素无关）；
+    /// * 只命中一个坏对象（300+i 槽）→ 反查失败 → None，不会确认该按钮。
+    #[test]
+    fn synthetic_pt_can_click_uses_alpha_mask_blocker_and_passthrough_flags() {
+        // 按钮 0 在上（priority 100），只在 (1,1) 不透明；按钮 1 在下（priority 90），在 (3,3)/(7,7) 不透明。
+        let buttons = vec![hit_button_with("btn0.t32"), hit_button_with("btn1.t32")];
+        let mut m = synthetic_hit_scene(buttons, "base.tbm", "wall.t32", "glass.t32");
+        // 最底层的不透明不可点击 Base（0x01000000：无 0x100/0x400/0x800）——
+        // 它是「矩形阻挡」：既不是可点击命中，也不会穿透。
+        m.rects.insert("base.tbm".into(), hit_rect(0, 0, 20, 20, 50, false, false, false));
+        // 上层阻挡墙（priority 150 > 按钮）：不可点击、0x400 alpha 掩码、非穿透，只在 (7,7) 不透明。
+        m.rects.insert("wall.t32".into(), hit_rect(5, 5, 10, 10, 150, false, true, false));
+        m.hit_masks.insert("wall.t32".into(), hit_mask(10, 10, &[(2, 2)]));
+        // 穿透玻璃（priority 160，最高）：不可点击 + 0x800 → 整图跳过，绝不能挡按钮。
+        m.rects.insert("glass.t32".into(), hit_rect(0, 0, 20, 20, 160, false, false, true));
+        m.rects.insert("btn0.t32".into(), hit_rect(0, 0, 20, 20, 100, true, true, false));
+        m.hit_masks.insert("btn0.t32".into(), hit_mask(20, 20, &[(1, 1)]));
+        m.rects.insert("btn1.t32".into(), hit_rect(0, 0, 20, 20, 90, true, true, false));
+        m.hit_masks.insert("btn1.t32".into(), hit_mask(20, 20, &[(3, 3), (7, 7)]));
+        let hit = |m: &MapScene, x: i32, y: i32| m.hit_button(x as f32 + 0.5, y as f32 + 0.5);
+        assert_eq!(hit(&m, 1, 1), Some(0), "按钮 0 自己的不透明像素 → 命中 0（穿透玻璃不挡）");
+        assert_eq!(hit(&m, 3, 3), Some(1), "按钮 0 在 (3,3) 透明 → 落到下面按钮 1 的不透明像素 → 命中 1（旧矩形近似会命中 0）");
+        assert_eq!(hit(&m, 7, 7), None, "阻挡墙 wall 在 (7,7) 不透明且不可点击 → PtCanClick 返回 1 → 整体 NULL（不能落到按钮 1）");
+        assert_eq!(hit(&m, 8, 8), None, "所有可点击图都透明；Base 不透明且不可点击非穿透 → 阻挡 → None");
+        assert_eq!(hit(&m, 30, 30), None, "所有对象矩形之外 → -1");
+        // 只画 300+i（slot 2）的禁用按钮：可点击+不透明也**不**参与反查（this[19] 不在 17/18/20 里）。
+        let mut b0 = hit_button_with("unused.t32");
+        b0.flags = 0x4;
+        b0.sprites = [None, None, Some("lock.t32".to_string()), None];
+        let mut m2 = synthetic_hit_scene(vec![b0], "", "", "");
+        m2.rects.insert("lock.t32".into(), hit_rect(0, 0, 10, 10, 100, true, true, false));
+        m2.hit_masks.insert("lock.t32".into(), hit_mask(10, 10, &[(2, 2)]));
+        assert_eq!(m2.hit_button(2.5, 2.5), None, "300+i 不在 sub_401F00 的 100/200/400 反查表里 → 不确认");
+        assert_eq!(m2.sprites().iter().filter(|s| s.role == MapRole::Button(0)).count(), 1, "禁用按钮画的是 300+i");
+        // 同 priority：稳定排序 = 插入序 → 逆序遍历时后插入的按钮 1 先被测试（CGMan 节点 +0x2C 升序逆序）。
+        let mut b0 = hit_button_with("tie0.t32");
+        b0.flags = 0x12;
+        let mut b1 = hit_button_with("tie1.t32");
+        b1.flags = 0x12;
+        let mut m3 = synthetic_hit_scene(vec![b0, b1], "", "", "");
+        for n in ["tie0.t32", "tie1.t32"] {
+            m3.rects.insert(n.into(), hit_rect(0, 0, 10, 10, 100, true, false, false));
+        }
+        assert_eq!(m3.hit_button(5.5, 5.5), Some(1), "同 priority 后插入的按钮 1 在逆序里先测 → 1 胜（同 priority 取下标大者）");
+    }
+
+    /// 真数据（docs/164）：`.t32` 头 `status & 0xD02` → 对象 flags；loader/掩码规则落到 ImageRect/命中缓存。
+    #[test]
+    fn real_map_pt_can_click_header_flags_map_to_hit_semantics() {
+        let Some(assets) = open_assets() else { return };
+        let Ok(m) = MapScene::open(
+            &assets,
+            [1, 1, 1, 0, 0, 0, 0],
+            GameClock { day: 1, hour: 12, minute: 0 },
+            &[0u8; 256],
+        ) else {
+            return;
+        };
+        let status = |name: &str| -> u32 {
+            let b = assets.read_path(name).unwrap_or_else(|e| panic!("读不到 {name}：{e}"));
+            fmt_image::Header::parse(&b).unwrap_or_else(|e| panic!("{name} 头解析失败：{e}")).status
+        };
+        let r = |name: &str| -> &ImageRect {
+            m.rects.get(&name.to_ascii_lowercase()).unwrap_or_else(|| panic!("{name} 没进 rects"))
+        };
+        // 换块按钮 0..3 的 100/200/300 三张：status 01000D00 → 0x100|0x400|0x800。
+        for n in ["pmfbt00.t32", "pmfbt00f.t32", "pmfbt00l.t32", "pmfbt01.t32", "pmfbt01f.t32", "pmfbt01l.t32", "pmfbt03.t32"] {
+            assert_eq!(status(n), 0x0100_0d00, "{n} 头 status");
+            let q = r(n);
+            assert!(q.clickable && q.alpha_hit && q.pass_through, "{n}: 0x100|0x400|0x800 全置位");
+            assert!(m.hit_masks.contains_key(&n.to_ascii_lowercase()), "{n}: 0x400 且可点击 → 必须有掩码");
+        }
+        // 事件按钮（BLOCK1 btn4）：常态 100+i = 0x01000500（可点击+掩码，无穿透）；
+        // 悬停 200+i = 0x01000502（另带加法混合 bit1）；锁定 300+i = 0x01000800（只穿透、不可点击）。
+        assert_eq!(status("PMPB0_04L.t32"), 0x0100_0500);
+        assert_eq!(status("PMPB0_04f.t32"), 0x0100_0502);
+        assert_eq!(status("PMPB0_04.T32"), 0x0100_0800);
+        for n in ["PMPB0_04L.t32", "PMPB0_04f.t32"] {
+            let q = r(n);
+            assert!(q.clickable && q.alpha_hit && !q.pass_through, "{n}: 0x500/0x502 → 可点击 + alpha 掩码");
+            assert!(m.hit_masks.contains_key(&n.to_ascii_lowercase()), "{n} 要建掩码");
+        }
+        let lock = r("PMPB0_04.T32");
+        assert!(!lock.clickable && lock.pass_through, "300+i 锁定图只带 0x800 → 穿透");
+        assert!(!m.hit_masks.contains_key("pmpb0_04.t32"), "不可点击且穿透 → 第一行就返回 0，不建掩码");
+        // 400+i（PMPOP）0x01000800 / 0x03000C00 → 都不可点击（有 0x800 穿透）→ 不参与命中、不建掩码。
+        assert_eq!(status("PMPOP04.t32"), 0x0100_0800);
+        assert_eq!(status("PMPOP05.t32"), 0x0300_0c00);
+        for n in ["PMPOP04.t32", "PMPOP05.t32"] {
+            assert!(!r(n).clickable && r(n).pass_through, "{n} 不可点击且穿透");
+            assert!(!m.hit_masks.contains_key(&n.to_ascii_lowercase()), "{n} 不建掩码（原版先按 0x100/0x800 返回 0）");
+        }
+        // 窗口/楼层图 01000C00（0x400|0x800，不可点击）→ 穿透，同样不建掩码。
+        assert_eq!(status("pmflr00.t32"), 0x0100_0c00);
+        assert!(!r("pmflr00.t32").clickable && r("pmflr00.t32").pass_through);
+        assert!(!m.hit_masks.contains_key("pmflr00.t32"));
+        // 底图 PMBASE.TBM 01000000：无 0x100/0x400/0x800 → 矩形阻挡（不透明、不可点击、非穿透）。
+        let base = r("PMBASE.TBM");
+        assert!(!base.clickable && !base.alpha_hit && !base.pass_through, "TBM 底图是阻挡对象（CGTbmObj 从不查掩码）");
+        // 小人 pmchr* 0x00203C01 / 0x00001C00 → 0x800 置位且 0x100 未置位 → **不可点击且穿透**：
+        // 不挡按钮，也不建掩码（PtCanClick 第一行就返回 0）。
+        let chr = r("pmchr5_1.t32").clone();
+        assert!(chr.alpha_hit && !chr.clickable && chr.pass_through, "pmchr* 0x3C01 → 0x400|0x800：不可点击且穿透");
+        assert!(!m.hit_masks.contains_key("pmchr5_1.t32"), "不可点击且穿透 → 不建掩码");
+        // 地名图 Pap000i 03000400 → 只带 0x400：不可点击、非穿透 → 不透明像素阻挡下方对象（需掩码）。
+        let place = r("Pap000i.t32").clone();
+        assert!(place.alpha_hit && !place.clickable && !place.pass_through, "Pap000i.t32 是带掩码的阻挡对象");
+        assert!(m.hit_masks.contains_key("pap000i.t32"), "不可点击非穿透且 0x400 → 必须建掩码");
+    }
+
+    /// 真数据（docs/164）：BLOCK1 的换块按钮 1（`pmfbt01.t32` 88×70 @ (394,62)，status 01000D00）
+    /// 图头矩形内既有透明像素也有不透明像素：
+    /// * 透明像素（alpha=0）→ `hit_button` 不命中（旧「图头矩形 + priority」近似会命中 1）；
+    /// * 不透明像素（含半透明 alpha 1..254，原版 loader `alpha_byte != 0`）→ 命中按钮 1。
+    /// 同时逐像素核对运行期掩码 == 解码后 alpha != 0。
+    #[test]
+    fn real_map_pt_can_click_block_button_hits_only_opaque_pixels() {
+        let Some(assets) = open_assets() else { return };
+        let Ok(mut m) = MapScene::open(
+            &assets,
+            [1, 1, 1, 0, 0, 0, 0],
+            GameClock { day: 1, hour: 12, minute: 0 },
+            &[0u8; 256],
+        ) else {
+            return;
+        };
+        run_fades(&mut m);
+        assert!(m.is_ready());
+        let name = "pmfbt01.t32";
+        let key = name.to_ascii_lowercase();
+        let rec = *m.rects.get(&key).expect("pmfbt01.t32 图头");
+        assert_eq!((rec.x, rec.y, rec.w, rec.h, rec.priority), (394, 62, 88, 70, 801));
+        let bytes = assets.read_path(name).expect("pmfbt01.t32 可读");
+        let surf = fmt_image::Surface::decode(&bytes).expect("pmfbt01.t32 解码");
+        let mask = m.hit_masks.get(&key).expect("status 0x400 → 掩码已建").clone();
+        assert_eq!((mask.width, mask.height), (surf.width, surf.height));
+        let (mut transparent, mut opaque) = (None, None);
+        let (mut n_zero, mut n_semi, mut n_full) = (0usize, 0usize, 0usize);
+        for y in 0..surf.height {
+            for x in 0..surf.width {
+                let a = surf.pixels[((y * surf.width + x) * 4 + 3) as usize];
+                // 掩码 = 「alpha 字节非零」，半透明同样算不透明（不是 >=128 阈值）
+                assert_eq!(mask.opaque(x as i32, y as i32), a != 0, "掩码与源 alpha 在 ({x},{y}) 不一致");
+                if a == 0 {
+                    n_zero += 1;
+                    if transparent.is_none() {
+                        transparent = Some((rec.x + x as i32, rec.y + y as i32));
+                    }
+                } else {
+                    if a < 255 {
+                        n_semi += 1;
+                    } else {
+                        n_full += 1;
+                    }
+                    if opaque.is_none() {
+                        opaque = Some((rec.x + x as i32, rec.y + y as i32));
+                    }
+                }
+            }
+        }
+        let (tx, ty) = transparent.expect("pmfbt01.t32 必须有透明边");
+        let (ox, oy) = opaque.expect("pmfbt01.t32 必须有不透明像素");
+        assert!(n_zero > 0 && n_semi > 0 && n_full > 0, "真实按钮图透明/半透明/不透明像素都存在：{n_zero}/{n_semi}/{n_full}");
+        // 两点都在图头矩形内 → 旧的「矩形 + priority」近似对两者都会返回 Some(1)。
+        for (x, y) in [(tx, ty), (ox, oy)] {
+            assert!(x >= rec.x && x < rec.x + rec.w && y >= rec.y && y < rec.y + rec.h);
+        }
+        assert_eq!(
+            m.hit_button(tx as f32 + 0.5, ty as f32 + 0.5),
+            None,
+            "透明像素 ({tx},{ty}) 在图头矩形内但不得命中按钮 1（原版 alpha 掩码返回 0 穿透；旧矩形近似会命中）"
+        );
+        assert_eq!(
+            m.hit_button(ox as f32 + 0.5, oy as f32 + 0.5),
+            Some(1),
+            "不透明像素 ({ox},{oy}) 命中按钮 1（pmfbt01.t32 是按钮 1 的 100+i 常态图）"
+        );
+        // 矩形外（按钮 1 正上方 1px）→ None，证明不是整块永久命中。
+        assert_eq!(m.hit_button(rec.x as f32 + 0.5, rec.y as f32 - 0.5), None);
     }
 }

@@ -310,6 +310,11 @@ struct MenuScene {
     /// 容器里没有的变体**不进表**（静默跳过），`button_mgr` 的
     /// [`VisualAvailability`] 就是按这张表填的。
     variant_ids: std::collections::BTreeMap<(String, char), (rt_gfx::TextureId, u32, u32, bool)>,
+    /// 本场景**每一次**成功的 `load_texture`（= 一次 `upload_cached`）换来的句柄，按 acquire 顺序。
+    ///
+    /// docs/163：`ids` / `variant_ids` 是有回填 / 覆盖的**查表**结构（变体名恰好也是常态名时
+    /// 会覆盖旧句柄），不能拿来算引用数。释放只认这张表：每个 id 恰好 `free_texture` 一次。
+    owned: Vec<rt_gfx::TextureId>,
     /// 每帧毫秒（`rat.millis_per_frame`），0 时按 16 兜底
     ms_per_frame: u32,
     /// 入场动画停驻 tick（`rat.fade_in` = 11，0 时兜底 [`rest_tick`]）
@@ -329,12 +334,13 @@ struct MenuScene {
 
 impl MenuScene {
     /// 释放菜单场景已上传到 GPU 的基础贴图与四态变体贴图。
+    ///
+    /// docs/163：只按 [`Self::owned`] 释放（每次 `upload_cached` 一条），不再分别遍历
+    /// `ids` 与 `variant_ids` —— 同一个句柄可能同时出现在两者里（变体名回填到 `ids` 的同一
+    /// 下标），那样会 `free_texture` 两次、把常驻条目 / 别的持有者的引用多减一份。
     #[allow(dead_code)]
     fn release_gpu(&self, renderer: &mut Renderer) {
-        for id in self.ids.iter().flatten().copied() {
-            renderer.free_texture(id);
-        }
-        for &(id, _, _, _) in self.variant_ids.values() {
+        for &id in &self.owned {
             renderer.free_texture(id);
         }
     }
@@ -376,6 +382,12 @@ impl MenuScene {
         self.phase = MenuPhase::Exiting;
         self.tick = self.enter_end;
         self.remainder_ms = 0;
+        // ★ docs/167：`SetEffect(2)`（`Iks2DGrp.dll` `0x620947D7..0x620947F4`）
+        // 先 `push 0; call 0x62092F60(btnmgr, 0)` → `sub_62093AE0` KillFocus，并把
+        // `g_mouse_flags |= 8`（`0x62094805`）屏蔽输入。退场淡出 11→23 的第一帧起画面上
+        // 就不该再有焦点 `%sf`（回退 Blocked > Locked > Normal）；以前只改了相位，
+        // 焦点位留着 → 点过的按钮 `%sf` 跟着压扁退场一路画完。
+        self.button_mgr.clear_focus();
     }
 
     /// 这一帧要画的精灵。
@@ -536,6 +548,14 @@ impl MenuScene {
     /// [`FocusChange`]）。上层若存一份「上一次焦点」再自己对比，就是同一个判据
     /// 写两遍 —— `docs/01` 事故 7 的形状。
     fn on_pointer_move_reported(&mut self, x: f32, y: f32) -> FocusChange {
+        // ★ docs/167：`SetEffect(1)`（入场 0→11）与 `SetEffect(2)`（退场 11→23）都
+        // `call 0x62092F60(btnmgr, 0)` 并置 `g_mouse_flags |= 8` —— 引擎 `OnMouseMove`
+        // 在 `0x62093E29` 对 bit3（`0x08`）直接早退，`SetFocus` 不会被执行。只有稳态
+        // `MenuPhase::Ready`（`fade_in=11` 到点后 `0x62094D16 call 0x62092F60(btnmgr,1)`
+        // + `0x62094D2B` 清 bit3）才接受悬停，`%sf` 也只在此时出现。
+        if self.phase != MenuPhase::Ready {
+            return FocusChange::None;
+        }
         let plan = plan_frame(&self.rat, self.tick, &self.table);
         self.button_mgr
             .on_mouse_move_reported(&plan, &self.rat, x, y, false)
@@ -617,6 +637,13 @@ pub(super) struct Menu {
     pending_open: bool,
     /// 已加载的菜单场景。`None` = 还没加载，或加载失败。
     scene: Option<MenuScene>,
+    /// 已经逻辑关闭、但还没拿到 `Renderer` 释放的旧场景（退场播完 / 换场时 `close()` 摘下）。
+    ///
+    /// docs/163：常驻 GPU 缓存下，`MenuScene::owned` 里每一份引用都必须恰好还一次 ——
+    /// `tick` / `handle` / `close()` 没有 `Renderer`，不能在那里 `free_texture`，也不能直接
+    /// 丢掉场景（否则引用永不归还、条目被永久 pin 住）。下一次 `sync` / `release_gpu`
+    /// 有 `Renderer` 时统一释放。
+    retired: Vec<MenuScene>,
     /// 按钮列表：按 `buttonID` 升序的 `(button_id, MenuAction)`。
     buttons: Vec<(i32, MenuAction)>,
     /// 当前选中的下标。
@@ -651,6 +678,7 @@ impl Menu {
             open: false,
             pending_open: false,
             scene: None,
+            retired: Vec::new(),
             buttons: Vec::new(),
             selected: 0,
             pending_action: None,
@@ -704,7 +732,10 @@ impl Menu {
     pub(super) fn close(&mut self) {
         self.open = false;
         self.pending_open = false;
-        self.scene = None;
+        if let Some(scene) = self.scene.take() {
+            // 没有 `Renderer`：摘下来等下一次 `sync` / `release_gpu` 释放 owned 句柄（docs/163）。
+            self.retired.push(scene);
+        }
         self.buttons.clear();
         self.selected = 0;
         self.pending_action = None;
@@ -716,10 +747,33 @@ impl Menu {
     /// 无 GPU 的单测继续使用 [`Self::close`]。
     #[allow(dead_code)]
     pub(super) fn close_with_renderer(&mut self, renderer: &mut Renderer) {
+        self.flush_retired(renderer);
         if let Some(scene) = self.scene.take() {
             scene.release_gpu(renderer);
         }
         self.close();
+    }
+
+    /// 释放 `close()` 摘下、还没归还 GPU 引用的旧场景（docs/163）。拿到 `Renderer` 的
+    /// 唯一释放时机：`sync` 开头 / `release_gpu` / `close_with_renderer`。
+    fn flush_retired(&mut self, renderer: &mut Renderer) {
+        for scene in self.retired.drain(..) {
+            scene.release_gpu(renderer);
+        }
+    }
+
+    /// 宿主 `AdvScene::release_gpu` 用：把在屏场景与所有待释放旧场景的 owned 句柄各还一次，
+    /// 并把菜单状态清回「关着、无场景」。只在场景 teardown 时调（之后不预期继续画菜单）。
+    pub(super) fn release_gpu(&mut self, renderer: &mut Renderer) {
+        self.flush_retired(renderer);
+        if let Some(scene) = self.scene.take() {
+            scene.release_gpu(renderer);
+        }
+        self.open = false;
+        self.pending_open = false;
+        self.buttons.clear();
+        self.selected = 0;
+        self.pending_action = None;
     }
 
     /// 消费一次已确认的换场动作（如果有）。
@@ -801,6 +855,8 @@ impl Menu {
     /// 加载失败**不静默**：打一行原因然后回到关着 —— 一个「按了 Esc 没反应」
     /// 的菜单比一个「按了 Esc 报错说资源缺」的菜单难查得多。
     pub(super) fn sync(&mut self, assets: Option<&Assets>, renderer: &mut Renderer) -> bool {
+        // docs/163：先归还上一帧 `close()`（退场播完 / 换场）摘下、还没释放的旧场景引用。
+        self.flush_retired(renderer);
         if !self.pending_open {
             return false;
         }
@@ -903,13 +959,22 @@ impl Menu {
     ///   「未直接调 `PlaySysSE(2)`」，与 `SAVELOAD`（虚表 `[13]` 直呼）不同。
     ///   这一条**不能**照抄 `title::state::request_cancel`，那边是 TITLE。
     pub(super) fn handle(&mut self, event: InputEvent) -> MenuEvent {
-        // 还没加载完（GPU 那一帧还没到），或正在播退场动画 / 已有待处理换场（防重入）：吞掉事件
+        // 还没加载完（GPU 那一帧还没到），或正在播入场/退场动画 / 已有待处理换场（防重入）：
+        // 吞掉事件。
+        //
+        // ★ docs/167：原版引擎的 `g_mouse_flags` bit3（`0x08`）在 `SetEffect(1)`（入场）
+        // 与 `SetEffect(2)`（退场）里都被置位（`0x62094805` / `0x6209485D`），
+        // `OnMouseMove`（`0x62093E29`）、`OnLButtonDown`（`0x62093C5B`）、
+        // `OnLButtonUp`（`0x62093CA1`）、`OnKeyDown`（`0x62093B8F`）、`CommitFocused`
+        // （`0x62093411`）、`MoveFocus`（`0x620934D9`）全部早退；只有 `CGRatObj::Update`
+        // 到 `fade_in` 的稳态才在 `0x62094D2B` 清 bit3。所以 Entering 也和 Exiting 一样
+        // 不接任何键鼠（先前只挡了 Click，入场期方向键仍能切焦点/回车仍能确认/Esc 仍能退场）。
         if self.scene.is_none()
             || self.pending_action.is_some()
             || self
                 .scene
                 .as_ref()
-                .is_some_and(|s| s.phase == MenuPhase::Exiting)
+                .is_some_and(|s| s.phase != MenuPhase::Ready)
         {
             return MenuEvent::Ignored;
         }
@@ -1000,6 +1065,17 @@ impl Menu {
     /// 由同一个入口（[`Self::handle_focus_change`]）处理 ——
     /// 否则「用鼠标划过有声、用键盘换没声」，而那差别没有依据。
     fn select(&mut self, delta: isize) {
+        // ★ docs/167：入场（`SetEffect(1)`）与退场（`SetEffect(2)`）期间引擎把
+        // `g_mouse_flags` bit3 置位，`MoveFocus 0x620934C0` 在 `0x620934D9` 直接早退，
+        // 按钮管理器也被 `sub_62092F60(btnmgr, 0)` 摘出焦点链。方向键/滚轮/BacklogPrev
+        // 在这两段里不能移动 `selected`、不能 `focus_button`、不能响悬停音。
+        if !self
+            .scene
+            .as_ref()
+            .is_some_and(|scene| scene.phase == MenuPhase::Ready)
+        {
+            return;
+        }
         let n = self.buttons.len();
         if n == 0 {
             return;
@@ -1081,14 +1157,75 @@ impl Menu {
         self.buttons.get(self.selected).map(|(_, a)| *a)
     }
 
+    /// 纯逻辑夹具用的最小 **Ready** 场景（合成 1 对象 `.rat`，无 GPU 句柄）。
+    ///
+    /// docs/167：`select()` 的门禁是 `scene.phase == MenuPhase::Ready`（入场/退场期
+    /// 方向键必须无效）。旧 `with_buttons_for_test` 配的是 `scene: None`，在门禁收紧后
+    /// 两条纯逻辑测试被卡红；这里给它们一个真正处于稳态的 `MenuScene`，**不放宽门禁**。
+    #[cfg(test)]
+    fn ready_scene_for_test() -> MenuScene {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RAT ");
+        b.extend_from_slice(&60u16.to_le_bytes()); // fps
+        b.extend_from_slice(&0u16.to_le_bytes()); // state16
+        b.extend_from_slice(&25u32.to_le_bytes()); // frame
+        b.extend_from_slice(&11u16.to_le_bytes()); // fade_in
+        b.extend_from_slice(&23u16.to_le_bytes()); // fade_out
+        b.extend_from_slice(&0u32.to_le_bytes()); // priority
+        b.extend_from_slice(&1u32.to_le_bytes()); // 1 object
+        let mut rec = [0u8; 32];
+        rec[..9].copy_from_slice(b"pqbtn.t32");
+        b.extend_from_slice(&rec);
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // lParent
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // lMaster
+        b.extend_from_slice(&0x3000u32.to_le_bytes()); // state
+        b.extend_from_slice(&95i32.to_le_bytes()); // buttonID = 95
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes()); // owner
+        b.extend_from_slice(&1u32.to_le_bytes()); // keyCount
+        let mut key = [0u8; 40];
+        key[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // diffuse
+        key[20..24].copy_from_slice(&100i32.to_le_bytes()); // stretchX
+        key[24..28].copy_from_slice(&100i32.to_le_bytes()); // stretchY
+        key[32..36].copy_from_slice(&200i32.to_le_bytes()); // ptX
+        key[36..40].copy_from_slice(&200i32.to_le_bytes()); // ptY
+        b.extend_from_slice(&key);
+
+        let rat = fmt_rat::Rat::parse(&b).expect("合成 RAT 必须合法");
+        let mut table = TextureTable::new();
+        table.insert("pqbtn.t32", 100, 40);
+        let mut button_mgr = RatButtonManager::from_rat_filtered(&rat, |o| o.button_id == 95);
+        button_mgr.set_exclusive_mode(true);
+        button_mgr.set_focus();
+        MenuScene {
+            enter_end: 11,
+            exit_end: 23,
+            phase: MenuPhase::Ready,
+            ms_per_frame: 16,
+            tick: 11,
+            remainder_ms: 0,
+            rat,
+            table,
+            ids: vec![None],
+            owned: Vec::new(),
+            additive: vec![false],
+            prm: PrmTable::new(),
+            variant_ids: std::collections::BTreeMap::new(),
+            button_mgr,
+        }
+    }
+
     /// 只装按钮、不加载资源的测试构造器 —— 让选中/确认逻辑能被单测直接驱动
-    /// （`Renderer` 要真窗口，CI 上拿不到）。
+    /// （`Renderer` 要真窗口，CI 上拿不到）。场景配一个 Ready 的合成 `MenuScene`，
+    /// 以便 `select()` 的相位门禁在纯逻辑测试里与生产同义（docs/167）。
     #[cfg(test)]
     fn with_buttons_for_test(buttons: Vec<(i32, MenuAction)>) -> Self {
         Self {
             open: true,
             pending_open: false,
-            scene: None,
+            scene: Some(Self::ready_scene_for_test()),
+            retired: Vec::new(),
             buttons,
             selected: 0,
             pending_action: None,
@@ -1130,12 +1267,15 @@ fn load_menu(
     let mut table = TextureTable::with_capacity(names.len());
     let mut ids = Vec::with_capacity(names.len());
     let mut additive = Vec::with_capacity(names.len());
+    // docs/163：每一次成功 `load_texture`（= 一次 `upload_cached`）记一条；释放只认这张表。
+    let mut owned: Vec<rt_gfx::TextureId> = Vec::new();
     // `.prm` 先建表：几何/混合位来自文件，颜色每帧由 `.rat` 关键帧驱动
     // （名字后缀只认一处：`crate::modes::collect_prms`）
     let (prm, _) = crate::modes::collect_prms(assets, &names);
     for name in &names {
         match load_texture(assets, renderer, name) {
             Ok(Some((w, h, id, add, prio))) => {
+                owned.push(id);
                 // `docs/152`：贴图头 `+0x08` 即子对象 priority（原版 `CGObj+0x0C`），
                 // `plan_frame_with_prm` 按它排绘制次序（同值 tie 保持对象数组序）。
                 table.insert_with_priority(name, w, h, prio);
@@ -1184,6 +1324,7 @@ fn load_menu(
             // 原版 `OpenGObj` 返回 `NULL` 时也是这个效果（`docs/97` §1.2 的
             // 三次 `test eax, eax / je`），不报错、不降级成一整块缺失。
             if let Ok(Some((w, h, id, add, _prio))) = load_texture(assets, renderer, &variant) {
+                owned.push(id);
                 // `ids` 与 `table` 必须同下标（`SceneQuad::texture` 是下标）。
                 // 正常情况下变体名不在 `collect_textures` 里，插入即追加；
                 // 万一某个 `.rat` 真有个贴图恰好叫 `xxxf.t32`，这里回填到
@@ -1263,6 +1404,7 @@ fn load_menu(
         rat,
         table,
         ids,
+        owned,
         additive,
         prm,
         variant_ids,
@@ -1290,9 +1432,10 @@ fn load_texture(
     }
     // docs/146：暂停菜单 `.rat`（pqscr00 等）与 `\RatShow` 共用同一张进程级
     // 解码 LRU —— 每次打开菜单不再同步 `read_path + Surface::decode`；
-    // `renderer.upload` 仍给本场景自己的 TextureId，由 menu 的释放路径回收。
+    // docs/163：GPU 侧走常驻缓存（默认解码选项 → key 就是小写贴图名）；每次成功调用
+    // = 调用方拿到 1 份引用，由 `load_menu` 记进 `MenuScene::owned`、`release_gpu` 恰好还一次。
     let img = crate::tex_cache::decode_image(assets, name)?;
-    let id = renderer.upload(&img.surface);
+    let id = renderer.upload_cached(name, &img.surface);
     // 第 5 项 = 贴图头 `+0x08` 的 priority（原版 `CGTexObj::Load` 写 `CGObj+0x0C`）。
     Ok(Some((img.width, img.height, id, img.additive, img.priority)))
 }
@@ -1506,6 +1649,10 @@ mod tests {
         // 「已请求、还没加载」那一小段：场景是 `None`，事件被吞掉 ——
         // 不能让 Esc 在这时穿透到 ADV 的其它层级。
         let mut menu = Menu::with_buttons_for_test(MENU_BUTTON_FORWARD.to_vec());
+        // docs/167：`with_buttons_for_test` 现在配一个 Ready 的合成场景（让 `select`
+        // 的相位门禁在纯逻辑测试里生效）；本条测的是「已请求、**还没加载**」那一小段，
+        // 显式把场景摘成 `None` 以还原现场。
+        menu.scene = None;
         assert!(menu.is_open());
         assert_eq!(menu.handle(InputEvent::Cancel), MenuEvent::Ignored);
         // 仍然是开着的（没被误关）
@@ -1610,6 +1757,7 @@ mod tests {
             rat,
             table,
             ids,
+            owned: Vec::new(),
             additive,
             prm,
             variant_ids,
@@ -2025,6 +2173,7 @@ mod tests {
             rat,
             table,
             ids: vec![None],
+            owned: Vec::new(),
             additive: vec![false],
             prm: PrmTable::new(),
             variant_ids: std::collections::BTreeMap::new(),
@@ -2033,6 +2182,7 @@ mod tests {
         let mut menu = Menu {
             open: true,
             pending_open: false,
+            retired: Vec::new(),
             scene: Some(scene),
             buttons: vec![(95, MenuAction::Close)],
             selected: 0,
@@ -2121,6 +2271,7 @@ mod tests {
             rat,
             table,
             ids: vec![None],
+            owned: Vec::new(),
             additive: vec![false],
             prm: PrmTable::new(),
             variant_ids: std::collections::BTreeMap::new(),
@@ -2129,6 +2280,7 @@ mod tests {
         Menu {
             open: true,
             pending_open: false,
+            retired: Vec::new(),
             scene: Some(scene),
             buttons: vec![(95, MenuAction::Close)],
             selected: 0,
@@ -2199,6 +2351,7 @@ mod tests {
         let mut menu = Menu {
             open: true,
             pending_open: false,
+            retired: Vec::new(),
             scene: Some(scene),
             buttons: MENU_BUTTON_FORWARD.to_vec(),
             selected: 0,
@@ -2474,6 +2627,7 @@ mod tests {
         let mut menu = Menu {
             open: true,
             pending_open: false,
+            retired: Vec::new(),
             scene: Some(scene_without_gpu(&assets, 10)),
             buttons: MENU_BUTTON_FORWARD.to_vec(),
             selected: 0,
@@ -2621,5 +2775,163 @@ mod tests {
                 "没有焦点时不该显示 %sb（禁用位没置）"
             );
         }
+    }
+
+    /// ★ docs/167：ADV 暂停菜单 `pqscr00.rat`（`fade_in=11` / `fade_out=23`）的按钮焦点
+    /// 必须绑定动画：入场 0..10 与退场 11..22 期间 `%sf` 不出现、悬停不切焦点/不响音、
+    /// 方向键/回车/Esc 不生效；只有稳态（Ready，tick>=11）才响应。
+    ///
+    /// 原版：`SetEffect(1)` `0x62094847..0x62094848`、`SetEffect(2)` `0x620947DD..0x620947F4`
+    /// 都 `call 0x62092F60(btnmgr, 0)`（KillFocus + 摘链）并置 `g_mouse_flags |= 8`；
+    /// 仅在 `CGRatObj::Update` `0x62094D16 call 0x62092F60(btnmgr,1)` 之后才解禁。
+    #[test]
+    fn menu_button_focus_is_bound_to_the_enter_exit_animation() {
+        let Some(_assets) = real_assets() else {
+            return;
+        };
+        let Some(mut menu) = real_menu_at_rest() else {
+            return;
+        };
+        let (x91, y91) = button_center(&menu, 91).expect("91 号按钮在当前帧可见");
+        let (x92, y92) = button_center(&menu, 92).expect("92 号按钮在当前帧可见");
+
+        // `scene_without_gpu` 的 `ids` 全是 `None`（没有 GPU 常态句柄），所以
+        // `sprites()` 会跳过所有贴图四边形；这里直接问与 `sprites()` **同一个**
+        // `button_draw(quad)`：非 Normal 且有变体时返回 `Some(%sf 句柄)`，就是画面会提交 %sf。
+        let focus_drawn = |scene: &MenuScene| -> bool {
+            let plan = plan_frame(&scene.rat, scene.tick, &scene.table);
+            let drawn = plan.visible_quads().any(|q| {
+                scene.rat.objects()[q.source_object].button_id >= 0
+                    && scene.button_draw(q).is_some()
+            });
+            drawn
+        };
+        let any_focus_handle = |menu: &Menu| -> bool {
+            menu.scene.as_ref().is_some_and(|s| focus_drawn(s))
+        };
+        // 前置条件：稳态悬停时 `button_draw` 真的能给出 `%sf`，否则下面的「不得画」是空断言。
+        assert_eq!(
+            menu.scene.as_ref().unwrap().button_mgr.visual_for(91),
+            rt_rat_scene::ButtonVisual::Normal
+        );
+
+        // ---- ① 入场（tick 0..10，phase Entering）：不能选中、不能悬停、不能确认/取消 ----
+        {
+            let scene = menu.scene.as_mut().unwrap();
+            scene.phase = MenuPhase::Entering;
+            scene.tick = 0;
+            scene.remainder_ms = 0;
+            scene.enter_end = u32::from(scene.rat.fade_in);
+            assert_eq!(scene.enter_end, 11, "真实 pqscr00.rat 的 fade_in = 11");
+        }
+        assert_eq!(menu.sfx_play_counts_for_test(), (0, 0, 0));
+        assert_eq!(
+            menu.handle(InputEvent::PointerMove { x: x91, y: y91 }),
+            MenuEvent::Ignored
+        );
+        assert_eq!(
+            menu.scene.as_ref().unwrap().button_mgr.focused_id(),
+            None,
+            "入场期悬停不得切焦点"
+        );
+        assert!(!any_focus_handle(&menu), "入场第一帧不得画任何 %sf");
+        assert_eq!(
+            menu.sfx_play_counts_for_test(),
+            (0, 0, 0),
+            "入场期悬停不得响悬停音"
+        );
+        // 方向键 / 滚轮 / Confirm / Cancel 全部被挡（原版 OnKeyDown 在 g_mouse_flags bit3 早退）
+        assert_eq!(menu.handle(InputEvent::Down), MenuEvent::Ignored);
+        assert_eq!(menu.handle(InputEvent::Wheel { delta: 1 }), MenuEvent::Ignored);
+        assert_eq!(menu.handle(InputEvent::Confirm), MenuEvent::Ignored);
+        assert_eq!(menu.handle(InputEvent::Cancel), MenuEvent::Ignored);
+        assert_eq!(
+            menu.scene.as_ref().unwrap().phase,
+            MenuPhase::Entering,
+            "入场期不能触发退场"
+        );
+        assert_eq!(menu.scene.as_ref().unwrap().button_mgr.focused_id(), None);
+        assert_eq!(menu.selected, 0, "入场期方向键不得移动键盘游标");
+        assert_eq!(menu.sfx_play_counts_for_test(), (0, 0, 0));
+
+        // 逐帧推进入场 0→11：每一帧都不允许有 %sf，悬停/方向键仍无效。
+        let mut guard = 0;
+        while menu.scene.as_ref().unwrap().phase == MenuPhase::Entering {
+            let t = menu.scene.as_ref().unwrap().tick;
+            menu.handle(InputEvent::PointerMove { x: x91, y: y91 });
+            menu.handle(InputEvent::Down);
+            assert_eq!(
+                menu.scene.as_ref().unwrap().button_mgr.focused_id(),
+                None,
+                "入场 t={t}: 焦点恒空"
+            );
+            assert!(!any_focus_handle(&menu), "入场 t={t}: 不得画 %sf");
+            menu.tick(0.02, false);
+            guard += 1;
+            assert!(guard < 60, "入场没有推进到 Ready");
+        }
+        let scene = menu.scene.as_ref().unwrap();
+        assert_eq!(scene.phase, MenuPhase::Ready);
+        assert_eq!(scene.tick, 11, "停在 fade_in=11");
+        assert_eq!(menu.sfx_play_counts_for_test(), (0, 0, 0), "整个入场期没有音效");
+
+        // ---- ② 稳态（Ready）：悬停才切焦点 + %sf + 悬停音 ----
+        assert_eq!(
+            menu.handle(InputEvent::PointerMove { x: x91, y: y91 }),
+            MenuEvent::Ignored
+        );
+        assert_eq!(
+            menu.scene.as_ref().unwrap().button_mgr.focused_id(),
+            Some(91),
+            "稳态悬停必须切焦点"
+        );
+        assert!(any_focus_handle(&menu), "稳态悬停必须提交 %sf 变体句柄");
+        assert_eq!(
+            menu.sfx_play_counts_for_test(),
+            (1, 0, 0),
+            "稳态悬停播一次悬停音"
+        );
+
+        // ---- ③ 退场（start_exit → tick 11..23）：焦点立即清空、全程不再画 %sf ----
+        menu.scene.as_mut().unwrap().start_exit();
+        let scene = menu.scene.as_ref().unwrap();
+        assert_eq!(scene.phase, MenuPhase::Exiting);
+        assert_eq!(scene.tick, 11, "SetEffect(2) 从 fade_in=11 起播");
+        assert_eq!(
+            scene.button_mgr.focused_id(),
+            None,
+            "start_exit 必须 KillFocus（SetEffect(2) → sub_62092F60(0)）"
+        );
+        assert!(!any_focus_handle(&menu), "退场第一帧起不得再画 %sf");
+        menu.handle(InputEvent::PointerMove { x: x91, y: y91 });
+        menu.handle(InputEvent::PointerMove { x: x92, y: y92 });
+        assert_eq!(
+            menu.scene.as_ref().unwrap().button_mgr.focused_id(),
+            None,
+            "退场期悬停不得重新设焦点"
+        );
+        assert!(!any_focus_handle(&menu), "退场期悬停不得重新画 %sf");
+        assert_eq!(
+            menu.sfx_play_counts_for_test(),
+            (1, 0, 0),
+            "退场期悬停不得再响悬停音"
+        );
+        let mut guard = 0;
+        while menu.is_open()
+            && menu
+                .scene
+                .as_ref()
+                .is_some_and(|s| s.phase == MenuPhase::Exiting)
+        {
+            let t = menu.scene.as_ref().unwrap().tick;
+            menu.tick(0.02, false);
+            if let Some(scene) = menu.scene.as_ref() {
+                assert_eq!(scene.button_mgr.focused_id(), None, "退场 t={t}: 焦点恒空");
+                assert!(!any_focus_handle(&menu), "退场 t={t}: 不得画 %sf");
+            }
+            guard += 1;
+            assert!(guard < 60, "退场没有推进到 23");
+        }
+        assert!(!menu.is_open(), "退场到 fade_out=23 后菜单关闭");
     }
 }

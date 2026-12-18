@@ -6892,3 +6892,609 @@ fn returning_from_config_to_title_replays_title_entrance_from_tick_zero() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------- docs/162：type=5（[452]=5）读档的淡出时序与路由 ----------------
+
+/// ★ docs/162：type=5 存档（tail `[5,2]`）的读档必须**仍走** docs/139 的黑场淡出通道：
+/// 确认当帧不交包 → 逐帧播 `pfscr00.rat` `SetEffect(2)` 17→50（中途不交包、不置退出位）→
+/// `tick==50` 全黑 → 下一帧 `apply_pending` 的收尾 `finish_exit_fade()` 才交包 →
+/// 交出的 `loaded_save` 尾部仍是 `[5,2]`，`loaded_save_returns_to_map` 判为 `Some(2)`。
+///
+/// 时序依据：原版 `sub_415EC0`（置 `flag|=4` + 主 `.rat` `SetEffect(2)`）→ `.rat` 到
+/// `fade_out=50` 发 `18501` 且 `IsShow==false` → `sub_416030` 才写请求 `{5,1,1,1}` →
+/// 下一帧 `sub_404B20` 先消费请求（`sub_405C70` case 5 → `sub_40EB70`）再 Update 新节点。
+/// 我方 `frame_sprites` 先 `apply_pending`（交包）再 `advance_by`；tick 到 50 的那一帧
+/// 只画黑帧，下一帧才交包 → 与原版同拍，不差帧。
+#[test]
+fn type5_load_delivers_only_after_saveload_fade_to_black_and_routes_to_block_456() {
+    use super::dialog::{DialogAction, DialogResolution};
+    use super::saveload;
+    use super::state::{ExitFadeOutcome, SceneState};
+
+    let Some(assets) = real_assets() else { return };
+    let dir = layer2_dir("type5_load_fade");
+    let mut snapshot = saveload::make_minimal_progress_snapshot(
+        saveload::now_as_save_time(),
+        2,
+        fmt_save::SaveProgressMark {
+            chapter: 2,
+            summary_key: 21,
+            scene_no: 241,
+        },
+        &[1, 5, 9, 300],
+    );
+    snapshot.unknown_18 = [2, 21, 241, 3, 1, 4, 5]; // state[3]=3 ≠ [456]=2
+    snapshot.record.unknown_tail_u32 = [5, 2]; // map Esc → 暂停菜单 → Save 的档（docs/158）
+    saveload::write_slot(&dir, 0, &snapshot).expect("写测试存档");
+
+    let mut state = SceneState::new(real_scene(&assets, "pfscr00.rat"), None, true)
+        .with_save_dir(&dir)
+        .with_silent_audio();
+    state.enter_submode();
+    let mut guard = 0;
+    while state.entrance_in_progress() {
+        state.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 200, "入场时间轴没有推进（死循环）");
+    }
+    assert_eq!(state.tick_for_test(), 17, "入场播完停在 rest_tick=17");
+
+    // 确认读档（原版：弹窗淡出结束 → `sub_415B00` 置 flag&4 + `sub_415EC0` 起退场）。
+    state.apply_dialog_resolution_modal(DialogResolution::Confirmed(DialogAction::LoadSlot {
+        slot: 0,
+    }));
+    assert!(
+        state.take_loaded_save().is_none(),
+        "type=5 读档也不得在确认当帧交包（先播 SetEffect(2)）"
+    );
+    assert!(state.is_fading_out(), "确认读档后必须进入 SetEffect(2) 退场");
+    assert!(state.is_fading_out_to_exit(), "淡出期间 pending_exit 必须挂起");
+    assert!(state.waiting_for_exit_fade_for_test(), "tick=17 < fade_out=50");
+    assert_eq!(state.exit_fade_tick_for_test(), 50, "pfscr00.rat fade_out=50");
+    assert!(!state.take_exit_request(), "读档不置退出位");
+    assert!(!state.take_new_game_request(), "读档不置新游戏位");
+
+    // 逐帧推进：与原版 18501 的到点时刻等价 —— tick 到 50 为止都不交包。
+    let mut frames = 0;
+    while state.waiting_for_exit_fade_for_test() {
+        state.advance_by(1.0 / 60.0);
+        frames += 1;
+        assert!(frames < 200, "淡出时间轴没有推进（死循环）");
+        assert!(
+            state.take_loaded_save().is_none(),
+            "tick={} 淡出没播完不许交出 type=5 读档包",
+            state.tick_for_test()
+        );
+        assert!(!state.take_exit_request(), "淡出期间不许置退出位");
+    }
+    assert!(frames > 0, "必须真的播过淡出帧（不能一确认就切）");
+    assert_eq!(state.tick_for_test(), 50, "淡出终点 = fade_out = 50");
+    assert!(
+        state.take_loaded_save().is_none(),
+        "tick=50 这一帧画的是 SAVELOAD 全黑帧；交包发生在下一帧 apply_pending（= 原版下一帧 sub_404B20 消费请求）"
+    );
+
+    // 下一帧 apply_pending 在 waiting_for_exit_fade()==false 后调用的就是这一步：
+    assert_eq!(
+        state.finish_exit_fade(),
+        ExitFadeOutcome::LoadDelivered,
+        "淡出播完 → 交出 type=5 读档包"
+    );
+    let loaded = state
+        .take_loaded_save()
+        .expect("淡出播完后必须交出一份读档数据包");
+    assert_eq!(loaded.slot, 0);
+    assert_eq!(
+        loaded.progress.record.unknown_tail_u32, [5, 2],
+        "交出的包尾部仍是 [5,2]（[456] 原样保留）"
+    );
+    assert_eq!(
+        loaded.progress.unknown_18, [2, 21, 241, 3, 1, 4, 5],
+        "28B 状态原样交给宿主（state[3]=3 ≠ [456]=2）"
+    );
+    assert_eq!(
+        super::loaded_save_returns_to_map(&loaded.progress),
+        Some(2),
+        "title 路由：tail[452]==5 → 回 map [456]=2（宿主把 restore_only_for_map=true 传给 AdvSession::start）"
+    );
+    assert!(!state.take_exit_request(), "读档不许置窗口退出位");
+    assert!(!state.take_new_game_request(), "读档不许置新游戏位");
+    assert!(!state.is_fading_out_to_exit(), "收尾后 pending_exit 必须清掉");
+    assert!(state.take_loaded_save().is_none(), "读一次就清位");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 源码护栏（docs/162）：`StartAdv` 与 `OverlayLoadSave` 两路都必须把 `load_map_block.is_some()`
+/// 作为 `restore_only_for_map` 传给 `AdvSession::start`，且不得再「先起 ADV 再盖地图」。
+#[test]
+fn type5_tail_routes_both_title_load_arms_into_restore_only_start() {
+    let src = include_str!("mod.rs");
+    for (arm, end) in [
+        (
+            "PhaseTransition::StartAdv { loaded_save, sfx } => {",
+            "PhaseTransition::OpenAdvOverlay { request } => {",
+        ),
+        (
+            "PhaseTransition::OverlayLoadSave { loaded_save, sfx } => {",
+            "PhaseTransition::OverlayToTitle { sfx } => {",
+        ),
+    ] {
+        let body = slice_between(src, arm, end);
+        assert!(body.contains("AdvSession::start("), "{arm}: 仍走 AdvSession::start");
+        assert!(
+            body.contains("load_map_block.is_some(),"),
+            "{arm}: [452]==5 必须传 restore_only_for_map=true（docs/162）"
+        );
+        assert!(
+            body.contains("loaded_save_returns_to_map("),
+            "{arm}: 仍由 snapshot[452] 的路由函数决定"
+        );
+        assert!(
+            !body.contains("session.enter_loaded_map_block()"),
+            "{arm}: 不得先起 ADV 再盖地图（restore-only 在 start 内部直接进 map）"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// docs/167 · 选中态与界面动画绑定（focus/选中 `%sf` 只在按钮管理器 Armed 稳态出现）
+// ---------------------------------------------------------------------------
+
+/// ★ 用户反馈（2026-12-18 23:03）：「有时候动画还没播完呢，就选中了」。
+///
+/// 原版机器码（`Iks2DGrp.dll`）：
+/// * `CGRatObj::SetEffect(1)`（入场）`0x62094847 push 0 / 0x62094848 call 0x62092F60(btnmgr,0)`
+///   → `sub_62093AE0` KillFocus（清 bit1 焦点位并回退 Blocked > Locked > Normal）；
+///   `0x62094858..0x6209485F` 置 `g_mouse_flags |= 8` 屏蔽全部输入。
+/// * `CGRatObj::Update` `0x62094D11 push 1 / 0x62094D16 call 0x62092F60(btnmgr,1)` 只在
+///   `tick` 追平 `.rat` 头 `fade_in`（= `rest_tick`，`pfscr00/pfscr10.rat` = 17）时激活；
+///   `0x620932A0` 重算显示时**保留** Locked/Blocked、清 Focus —— 而且原版 `LockRatButton`
+///   （`0x620930A0`）不看激活位，只是这份数据没有 `%sl` 变体直接返回 0。
+/// * 所以入场 0..rest-1 期间原版不可能有任何 `%sf`；docs/132 为「当前槽」补的 `%sf`
+///   回退必须在 Armed 之后才画（逻辑游标 `selected`/`[this+9]` 仍从默认槽出发）。
+///
+/// 真 `pfscr00.rat`（LOAD，槽 2/5 有档 → 最新槽 5）与真 `pfscr10.rat`（SAVE，槽 2/5 已占
+/// → 第一个空槽 0）：tick 0..16 的 `sprites()` 不得含任何槽位 `%sf` 句柄；tick=17 才亮，
+/// 且只亮默认当前槽那一条。
+#[test]
+fn real_saveload_slot_highlight_is_hidden_until_the_entrance_animation_finishes() {
+    use super::state::SceneState;
+
+    let Some(assets) = real_assets() else { return };
+    let dir = layer2_dir("selection_binding_entrance");
+    write_selection_slot(&dir, 2, 5, 0);
+    write_selection_slot(&dir, 5, 5, 5); // 时间更新 → LOAD 的最新槽 = 5
+
+    // (rat, 默认当前槽 buttonID, 入场完成后应亮起的槽号)
+    for (rat, default_button, lit) in [
+        ("pfscr00.rat", 215i32, vec![5usize]), // LOAD：sub_415320 最新槽
+        ("pfscr10.rat", 230i32, vec![0usize]), // SAVE：sub_4152D0 第一个空槽
+    ] {
+        let (scene, variants) = real_saveload_scene_with_variants(&assets, rat);
+        let mut state = SceneState::new(scene, None, true)
+            .with_save_dir(&dir)
+            .with_silent_audio();
+        state.enter_submode();
+        assert!(state.play_anims_for_test(), "{rat}: play=true 必须播入场");
+        assert_eq!(state.rest_tick_for_test(), 17, "{rat}: rest = fade_in = 17");
+        assert_eq!(state.tick_for_test(), 0);
+        assert_eq!(
+            state.selected_button_for_test(),
+            Some(default_button),
+            "{rat}: [this+9] 的默认当前槽在入场第一帧就已选出（逻辑游标不等于可见高亮）"
+        );
+        assert_eq!(state.focused_button_for_test(), None, "{rat}: 入场不伪造鼠标焦点");
+
+        let mut guard = 0;
+        while state.tick_for_test() < 17 {
+            let t = state.tick_for_test();
+            assert!(
+                state.entrance_in_progress_for_test(),
+                "{rat} t={t}: tick<rest 必须仍视为入场中"
+            );
+            assert_eq!(
+                state.saveload_selected_for_test(),
+                None,
+                "{rat} t={t}: 入场动画未播完不得暴露当前槽 %sf 回退"
+            );
+            let sprites = state.sprites();
+            assert_eq!(
+                lit_slot_focus(&sprites, &variants),
+                Vec::<usize>::new(),
+                "{rat} t={t}: 入场期 sprites() 不得含任何槽位 %sf 高亮/红条"
+            );
+            assert_eq!(
+                state.selected_button_for_test(),
+                Some(default_button),
+                "{rat} t={t}: 逻辑游标不因隐藏高亮而丢"
+            );
+            state.advance_by(1.0 / 60.0);
+            guard += 1;
+            assert!(guard < 40, "{rat}: 入场时间轴没有推进到 rest_tick=17");
+        }
+        assert_eq!(state.tick_for_test(), 17, "{rat}: 停在 fade_in=17");
+        assert!(!state.entrance_in_progress_for_test(), "{rat}: Armed");
+        assert_eq!(
+            state.saveload_selected_for_test(),
+            Some(default_button),
+            "{rat}: Armed 后当前槽回退 %sf 才生效"
+        );
+        assert_eq!(
+            lit_slot_focus(&state.sprites(), &variants),
+            lit,
+            "{rat}: Armed 后必须画且只画默认当前槽那一条 %sf"
+        );
+        let again = state.sprites();
+        assert_eq!(
+            lit_slot_focus(&again, &variants),
+            lit,
+            "{rat}: 稳态再算一帧仍保持"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ★ 用户反馈（2026-12-18 23:03）：「退出读档界面的画面也是有这种状态」。
+///
+/// 退场 `SetEffect(2)`（`0x620947D7..0x62094805`）同样 `push 0; call 0x62092F60(btnmgr,0)`
+/// → KillFocus，并置 `g_mouse_flags |= 8`；随后 `CGRatObj::Update` 把 tick 从 `fade_in=17`
+/// 推到 `fade_out=50`（`pfeff00.prm` 渐黑）。退场第一帧起：
+/// * 悬停/键盘焦点 `%sf` 清空；docs/132 自定义的当前槽 `%sf` 回退也立刻不画；
+/// * 鼠标移动、方向键、回车、Esc 全部无效（不切焦点、不动游标、不开弹窗、不响音）。
+///
+/// 真 `pfscr00.rat`（LOAD）+ 真变体 + 静音音效，走生产入口 `SceneState::request_cancel`
+/// （根场景 history 为空 → `request_exit_with_fade` → `begin_fade_out`，即 `SetEffect(2)`）。
+#[test]
+fn real_saveload_slot_highlight_and_focus_clear_when_the_exit_fade_starts() {
+    use super::state::SceneState;
+
+    let Some(assets) = real_assets() else { return };
+    let dir = layer2_dir("selection_binding_exit");
+    write_selection_slot(&dir, 2, 5, 0);
+    write_selection_slot(&dir, 5, 5, 5); // 最新槽 = 5
+
+    let (scene, variants) = real_saveload_scene_with_variants(&assets, "pfscr00.rat");
+    let f5 = variants
+        .get(&("pffbt05.t32".to_owned(), 'f'))
+        .copied()
+        .expect("pffbt05f.t32 应已加载");
+    let mut state = SceneState::new(scene, None, true)
+        .with_save_dir(&dir)
+        .with_silent_audio();
+    state.attach_silent_sfx_for_test();
+    state.enter_submode();
+    let mut guard = 0;
+    while state.entrance_in_progress() {
+        state.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 40, "入场没有推进");
+    }
+    assert_eq!(state.tick_for_test(), 17);
+    assert_eq!(lit_slot_focus(&state.sprites(), &variants), vec![5]);
+
+    // 稳态：鼠标悬停槽 5（y=223..250）→ 焦点 215、%sf 亮 + 悬停音
+    state.pointer_move(100.0, 230.0);
+    assert_eq!(state.focused_button_for_test(), Some(215));
+    assert_eq!(state.selected_button_for_test(), Some(215));
+    assert!(
+        state.sprites().iter().any(|s| s.texture == f5),
+        "前提：稳态悬停槽 5 时 %sf 提交"
+    );
+    let (_h0, _c0, _x0) = state.sfx_play_counts_for_test();
+    assert_eq!(
+        state.sfx_play_counts_for_test().0,
+        1,
+        "前提：稳态悬停到槽 5 播过一次悬停音"
+    );
+
+    // 根 SAVELOAD 在稳态按 Esc → request_exit_with_fade → begin_fade_out（SetEffect(2)）。
+    assert_eq!(state.request_cancel(), None, "根场景 Esc 不排 Pop，走退出淡出");
+    assert!(state.is_fading_out(), "必须进 SetEffect(2) 退场淡出");
+    assert!(state.is_fading_out_to_exit(), "pending_exit 已置");
+    assert_eq!(state.exit_fade_tick_for_test(), 50);
+    assert_eq!(state.tick_for_test(), 17, "退场从 rest 帧开始往 fade_out 推");
+
+    // ① 退场第一帧：焦点被 KillFocus，当前槽 %sf 回退也不画。
+    assert_eq!(
+        state.focused_button_for_test(),
+        None,
+        "SetEffect(2) → sub_62092F60(btnmgr,0) → KillFocus：悬停焦点必须清空"
+    );
+    assert_eq!(
+        state.visual_for_test(215),
+        rt_rat_scene::ButtonVisual::Normal,
+        "焦点清空后槽 5 回 Normal（pffbt 无 %sl，不是 Locked）"
+    );
+    assert_eq!(state.saveload_selected_for_test(), None);
+    let first = state.sprites();
+    assert_eq!(
+        lit_slot_focus(&first, &variants),
+        Vec::<usize>::new(),
+        "退场第一帧 sprites() 不得再含槽位 %sf"
+    );
+    assert!(!first.iter().any(|s| s.texture == f5));
+
+    // ② 退场期间一切输入无效、不响音、不改游标、不开弹窗。
+    let counts_after_exit = state.sfx_play_counts_for_test();
+    state.pointer_move(100.0, 230.0);
+    state.pointer_move(100.0, 133.0); // 槽 2
+    state.pointer_move(100.0, 80.0); // 禁用槽 0
+    state.select(-1);
+    state.select(1);
+    assert_eq!(state.focused_button_for_test(), None, "退场期悬停不得再设焦点");
+    assert_eq!(
+        state.selected_button_for_test(),
+        Some(215),
+        "退场期方向键不得移动键盘游标"
+    );
+    assert_eq!(state.saveload_selected_for_test(), None);
+    assert_eq!(state.sfx_play_counts_for_test(), counts_after_exit, "退场期不得再响悬停音");
+    state.confirm();
+    assert!(
+        !state.has_pending_modal_for_test(),
+        "退场期回车不得再打开确认弹窗"
+    );
+    assert_eq!(state.pending_jump_for_test(), None);
+    assert_eq!(state.request_cancel(), None, "退场期 Esc 被 fading_out 门吞掉");
+    assert_eq!(
+        state.sfx_play_counts_for_test(),
+        counts_after_exit,
+        "退场期 Esc 不得再响取消音"
+    );
+
+    // ③ 整段淡出 17→50 逐帧：任何一帧都不再出现 %sf / 槽位高亮。
+    let mut guard = 0;
+    while state.tick_for_test() < state.exit_fade_tick_for_test() {
+        let t = state.tick_for_test();
+        assert!(state.is_fading_out());
+        let sprites = state.sprites();
+        assert_eq!(
+            lit_slot_focus(&sprites, &variants),
+            Vec::<usize>::new(),
+            "退场 t={t}: 不得再画槽位 %sf 高亮"
+        );
+        assert!(
+            !sprites.iter().any(|s| s.texture == f5),
+            "退场 t={t}: pffbt05f.t32 句柄不得残留"
+        );
+        state.advance_by(1.0 / 60.0);
+        // 模拟玩家在淡出时继续晃动鼠标：每一帧都不能重新点亮。
+        state.pointer_move(100.0, 230.0);
+        assert_eq!(state.focused_button_for_test(), None, "退场 t={t}: 焦点恒空");
+        guard += 1;
+        assert!(guard < 80, "退场时间轴没有推进到 50");
+    }
+    assert_eq!(state.tick_for_test(), 50, "退场停在 fade_out=50");
+    assert_eq!(
+        lit_slot_focus(&state.sprites(), &variants),
+        Vec::<usize>::new(),
+        "全黑帧也不得残留 %sf"
+    );
+    assert_eq!(state.sfx_play_counts_for_test(), counts_after_exit);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 模态弹窗（`pdscr04.rat` 是/否）自己的 `SetEffect(2)` 淡出：`begin_modal_fade_out` 必须
+/// 清焦点（`sub_40DE20` `0x40DE5F` → `0x620947EF call 0x62092F60(btnmgr,0)` → KillFocus），
+/// 淡出 12→20 期间不再画 `%sf`，指针/方向键/滚轮都不能重新点亮或移动焦点。
+///
+/// 该函数是 `handle_modal_input` 的 `!skip_modal_fade` 分支调用的同一个方法（源码护栏在
+/// 本条末尾，避免「测试打的是替身、生产调的是另一段」）。
+#[test]
+fn dialog_modal_fade_out_clears_the_hovered_focus_variant() {
+    use super::dialog::{DialogAction, DialogKind};
+    use super::state::SceneState;
+
+    // 源码护栏：生产分支必须调同一个方法，方法内必须有 KillFocus 等价物。
+    let src = include_str!("state.rs");
+    let handler = slice_between(src, "fn handle_modal_input(", "pub(super) fn handle(");
+    assert!(
+        handler.contains("modal.begin_modal_fade_out();"),
+        "handle_modal_input 的 !skip_modal_fade 分支必须调 begin_modal_fade_out()"
+    );
+    let helper = slice_between(
+        src,
+        "fn begin_modal_fade_out(&mut self) {",
+        "/// 该不该先播「标题收场淡出」",
+    );
+    assert!(
+        helper.contains("self.button_mgr.clear_focus();"),
+        "begin_modal_fade_out 必须清 button_mgr 焦点（SetEffect(2) 的 KillFocus）"
+    );
+
+    let Some(assets) = real_assets() else { return };
+    let (scene, variants) = real_saveload_scene_with_variants(&assets, "pdscr04.rat");
+    let f_no = variants
+        .get(&("pdbtn01.t32".to_owned(), 'f'))
+        .copied()
+        .expect("pdbtn01f.t32 应已加载");
+    let f_yes = variants
+        .get(&("pdbtn00.t32".to_owned(), 'f'))
+        .copied()
+        .expect("pdbtn00f.t32 应已加载");
+
+    let mut dialog = SceneState::new(scene, None, true).with_silent_audio();
+    dialog.attach_silent_sfx_for_test();
+    dialog.set_overlay_mode(true);
+    dialog.set_pending_dialog(DialogKind::GoNext, DialogAction::GoNext, "ptscr00.rat");
+    dialog.enter_submode();
+
+    // 入场期悬停不产生焦点（既有行为）。
+    dialog.pointer_move(380.0, 246.0);
+    assert_eq!(dialog.focused_button_for_test(), None);
+    assert!(!dialog.sprites().iter().any(|s| s.texture == f_no || s.texture == f_yes));
+    assert_eq!(dialog.sfx_play_counts_for_test().0, 0);
+
+    // 推到 fade_in=12 稳态，悬停「否」→ 焦点 111 + %sf 提交 + 悬停音一次。
+    let mut guard = 0;
+    while dialog.entrance_in_progress() {
+        dialog.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 40, "弹窗入场没有推进");
+    }
+    assert_eq!(dialog.tick_for_test(), 12);
+    dialog.pointer_move(380.0, 246.0);
+    assert_eq!(dialog.focused_button_for_test(), Some(111));
+    assert_eq!(dialog.sfx_play_counts_for_test().0, 1);
+    assert!(
+        dialog.sprites().iter().any(|s| s.texture == f_no),
+        "前提：稳态悬停「否」提交 pdbtn01f.t32"
+    );
+
+    // 弹窗开始自己的 SetEffect(2)（handle_modal_input 的 !skip_modal_fade 分支）。
+    dialog.begin_modal_fade_out_for_test();
+    assert!(dialog.is_fading_out());
+    assert_eq!(
+        dialog.focused_button_for_test(),
+        None,
+        "弹窗 SetEffect(2) → KillFocus：退场第一帧起焦点必须清空"
+    );
+    assert_eq!(
+        dialog.visual_for_test(111),
+        rt_rat_scene::ButtonVisual::Normal,
+        "「否」回常态"
+    );
+    let first = dialog.sprites();
+    assert!(
+        !first.iter().any(|s| s.texture == f_no || s.texture == f_yes),
+        "弹窗退场第一帧起不得再提交任何 %sf（pdbtn00f/01f）"
+    );
+    let counts = dialog.sfx_play_counts_for_test();
+
+    // 淡出 12→20 全程：悬停/方向键/滚轮都无效，不得重画 %sf。
+    let mut guard = 0;
+    while dialog.tick_for_test() < 20 {
+        let t = dialog.tick_for_test();
+        dialog.pointer_move(380.0, 246.0); // 「否」
+        dialog.pointer_move(260.0, 246.0); // 「是」
+        dialog.select(1);
+        dialog.select(-1);
+        assert_eq!(dialog.focused_button_for_test(), None, "退场 t={t}: 焦点恒空");
+        assert_eq!(
+            dialog.selected_button_for_test(),
+            Some(111),
+            "退场 t={t}: 方向键不得移动游标"
+        );
+        let sprites = dialog.sprites();
+        assert!(
+            !sprites.iter().any(|s| s.texture == f_no || s.texture == f_yes),
+            "弹窗退场 t={t}: 不得重画 %sf"
+        );
+        dialog.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 40, "弹窗退场没有推进到 20");
+    }
+    assert_eq!(dialog.tick_for_test(), 20, "pdscr04 fade_out = 20");
+    assert!(
+        !dialog.sprites().iter().any(|s| s.texture == f_no || s.texture == f_yes),
+        "退场到 fade_out 时仍不得出现 %sf"
+    );
+    assert_eq!(
+        dialog.sfx_play_counts_for_test(),
+        counts,
+        "弹窗退场期不得再播悬停音"
+    );
+}
+
+/// ★ 同类缺口（docs/167 体检）：ALBUM 底栏 `pxscr00.rat`（`fade_in=55`）比分类页主场景
+/// `pxscr03.rat`（`fade_in=52`）晚 3 帧解禁。底栏的按钮管理器在它自己的 `fade_in` 之前
+/// 不在活动焦点链里（原版每个 `CGRatObj` 各自 `sub_62092F60(btnmgr,1)`），键盘方向键不能
+/// 选中底栏按钮、也不能在底栏上画 `%sf`。
+///
+/// 修复前 `select_album` 只看主场景的 `entrance_in_progress`（52 已过）→ 立刻把焦点给
+/// 底栏按钮。真数据 `pxscr03.rat`（无按钮主场景）+ `pxscr00.rat`（6 个按钮）。
+/// 同时钉住：底栏 Armed（55）后方向键才可以选它；真正「离开鉴赏」走 `SetEffect(2)`
+/// 逐层淡出时（主场景 + 底栏都退场）底栏焦点也随 KillFocus 清空。
+#[test]
+fn real_album_keyboard_nav_cannot_focus_the_bottom_bar_before_its_own_fade_in() {
+    use super::state::SceneState;
+
+    let Some(assets) = real_assets() else { return };
+    let main = real_scene(&assets, "pxscr03.rat"); // 分类页主场景：fade_in 52，无按钮
+    let bar = real_scene(&assets, "pxscr00.rat"); // 底栏：fade_in 55，6 个按钮
+    assert_eq!(u32::from(main.rat.fade_in), 52, "前提：主场景 fade_in=52");
+    assert_eq!(u32::from(bar.rat.fade_in), 55, "前提：底栏 fade_in=55");
+
+    let mut state = SceneState::new(main, None, true).with_silent_audio();
+    state.attach_album_for_test(super::album::AlbumState::new(album_table_for_fade()));
+    state.attach_album_bar_for_test(bar, None);
+
+    let mut guard = 0;
+    while state.tick_for_test() < 52 {
+        state.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 500, "主场景入场没有推进到 52");
+    }
+    assert!(
+        !state.entrance_in_progress_for_test(),
+        "前提：主场景（52）已解禁"
+    );
+    assert!(
+        state.album_bar_entrance_in_progress_for_test(),
+        "前提：底栏（55）还在入场"
+    );
+
+    // ① 52<=tick<55：方向键不得把焦点/键盘游标给底栏按钮。
+    //    真 `pxscr03.rat` 实测主场景有 9 个按钮（186..194）：修复前 `album_nav_ids`
+    //    把底栏 6 个也拼进来，从 0 号起按 9 次就会落到第 10 项（底栏第一个按钮）
+    //    并立刻画它的 `%sf`；修复后这 20 次只在主场景自己的按钮里循环，底栏恒空。
+    for _ in 0..20 {
+        state.select(1);
+        assert_eq!(
+            state.album_bar_focus_for_test(),
+            None,
+            "底栏还在播 SetEffect(1)（t<55）时方向键不得选中底栏按钮（不得画 %sf）"
+        );
+    }
+    // 主场景自己的按钮（pxscr03.rat 实测仍有主场景按钮，如 186）在它自己的
+    // fade_in=52 之后已可被方向键选中；只要焦点不在底栏管理器上就是对的。
+    assert!(
+        state.focused_button_for_test().is_some(),
+        "主场景自己的按钮在 fade_in=52 之后应可被方向键选中"
+    );
+
+    // ② 推进到底栏自己的 fade_in=55 之后，方向键才能正常落到它的按钮上。
+    guard = 0;
+    while state.album_bar_entrance_in_progress_for_test() {
+        state.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 500, "底栏入场没有推进到 55");
+    }
+    let mut presses = 0;
+    while state.album_bar_focus_for_test().is_none() {
+        state.select(1);
+        presses += 1;
+        assert!(
+            presses <= 30,
+            "底栏 fade_in=55 完成后方向键应能在主场景按钮之后接到它的按钮"
+        );
+    }
+    let bar_focus = state
+        .album_bar_focus_for_test()
+        .expect("底栏焦点已落到某个按钮");
+    assert_eq!(state.focused_button_for_test(), None, "焦点只在底栏管理器");
+
+    // ③ 离开鉴赏：主场景 + 底栏一起 SetEffect(2)（0x40B1C0 逐层淡出）→ 底栏 KillFocus。
+    queue_album_exit(&mut state);
+    assert!(
+        state.pending_jump_for_test().is_some(),
+        "前提：Esc 在选人页排了「回标题」这一跳"
+    );
+    assert_eq!(
+        state.album_bar_focus_for_test(),
+        Some(bar_focus),
+        "排队的当帧还没起播 SetEffect(2)，焦点仍在"
+    );
+    state.begin_fade_out_for_test();
+    assert!(state.is_fading_out());
+    assert_eq!(
+        state.album_bar_focus_for_test(),
+        None,
+        "离开鉴赏退场第一帧：底栏的焦点必须清空（SetEffect(2) → KillFocus）"
+    );
+    assert_eq!(state.saveload_selected_for_test(), None);
+    state.pointer_move(60.0, 20.0);
+    state.select(1);
+    assert_eq!(state.album_bar_focus_for_test(), None, "退场期不得重新点亮底栏按钮");
+}

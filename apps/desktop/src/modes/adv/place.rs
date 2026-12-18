@@ -399,12 +399,14 @@ fn load_place_in(
         return Err(PlaceMissing::NoAsset { name, full_path });
     }
 
-    // docs/154：解码走进程级 LRU（键带显式 `Rgb555` 选项，见 `decode_place_options`）。
+    // docs/154：解码走进程级 LRU。
+    // docs/155：用 `DecodeOptions::default()`（原版 D3DFMT_R5G6B5，TBM16 无 alpha）；
+    // 选项等于默认，所以 tex_cache 键不带 `#tbm16=` 后缀。
     let image = match crate::tex_cache::decode_image_into_detailed(
         cache,
         assets,
         &name,
-        decode_place_options(),
+        fmt_image::DecodeOptions::default(),
     ) {
         Ok(image) => image,
         // 表里有、容器里没有 —— 实测 4 个残留键
@@ -443,22 +445,18 @@ fn load_place_in(
     })
 }
 
-/// 场景名条的解码选项：强制 `Rgb555`（与 `bg.rs` 同一个理由）。
+/// 场景名条的解码选项：`DecodeOptions::default()`（docs/155）。
 ///
-/// # 为什么也要显式指定 `Rgb555`
+/// 本作 PLACE 段 **47/47 全是 `T32 `（32bpp）**，根本走不到 TBM16 分支；
+/// 旧注释说「默认布局 A1R5G5B5、所以要显式 Rgb555 防回归」已经过时：
+/// docs/155 证实原版 TBM16 是 `D3DFMT_R5G6B5`（无 alpha），`fmt-image` 的默认
+/// 已改成 `Tbm16Layout::Rgb565`。因此这里**不再显式传 `Rgb555`**，直接用
+/// 默认选项：若将来某个名条/贴图是 TBM16，它会按原版 R5G6B5 正确解码；
+/// 同时 `tex_cache` 键就是默认形态（不带 `#tbm16=` 后缀），可与其它默认
+/// 调用方共用缓存项。
 ///
-/// 本作 PLACE 段 **47/47 全是 `T32 `（32bpp BGRA8888）**，根本走不到 TBM 16bpp 分支，
-/// 所以严格说这里不需要那个选项。仍然显式传的理由是**防回归**：
-/// `fmt-image` 的默认 TBM 16bpp 布局是 `A1R5G5B5`（把 bit15 当 alpha），而 `bg.rs`
-/// 实测证明那是错的（画面发黄绿，只有 36% 不透明）。如果将来某个名条或某张 mod 贴图
-/// 变成 16bpp，默认值会让它静默变样 —— 而这正是 `bg.rs` 踩过的坑。
-/// 写成显式选项，语义就变成「本模块不依赖 fmt-image 的编译期默认值」。
-///
-/// 对 `T32 ` 这个分支它**没有任何影响**（`PixelFormat::from_parts` 只看 magic）。
-/// docs/154 起显式选项也进了 `tex_cache` 的键，不会与默认选项串像素。
-fn decode_place_options() -> fmt_image::DecodeOptions {
-    fmt_image::DecodeOptions::with_tbm16(fmt_image::Tbm16Layout::Rgb555)
-}
+/// （旧入口 `decode_place_options()` 已删除，调用点直接写
+/// `fmt_image::DecodeOptions::default()`，见 `load_place_in`。）
 
 /// 读 `Bg.tbl` 并解析出场景名条两段。
 ///
@@ -1068,6 +1066,25 @@ mod tests {
             assert_eq!(s2.hits, s1.hits + 1);
             assert_eq!((a.pos_x, a.pos_y), (b.pos_x, b.pos_y));
             assert_eq!(a.kind, b.kind);
+            // docs/155：place 用 `DecodeOptions::default()`（原版 Rgb565），
+            // 像素必须等于默认 `Surface::decode`，且缓存键是默认形态（无后缀）——
+            // 用默认选项直接查同一缓存必须命中同一个 Arc。
+            let (_, entry) = crate::ui_layout::split_pak_path(&a.full_path).expect("拆路径");
+            let raw = assets.read_path(&entry).expect("名条原始字节");
+            let want = fmt_image::Surface::decode(&raw).expect("默认布局解码名条");
+            assert_eq!(a.surface.pixels, want.pixels, "名条像素必须等于默认解码");
+            let via_default = crate::tex_cache::decode_image_into_detailed(
+                &mut cache,
+                &assets,
+                &entry,
+                fmt_image::DecodeOptions::default(),
+            )
+            .expect("默认选项查缓存");
+            assert!(
+                Arc::ptr_eq(&a.surface, &via_default.surface),
+                "place 的默认选项必须与 tex_cache 默认键共用同一项（无选项后缀）"
+            );
+            assert_eq!(cache.stats().entries, 1, "同一名条只占一个默认缓存项");
             checked += 1;
             break;
         }

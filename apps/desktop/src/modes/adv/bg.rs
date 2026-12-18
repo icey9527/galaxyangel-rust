@@ -283,12 +283,13 @@ fn load_bg_in(
     }
 
     // docs/154：解码走进程级 LRU。命中时不再 read_path / Header::parse / decode。
-    // 键里带显式的 `Rgb555` 选项（见 `decode_bg_options`），不与默认选项串像素。
+    // docs/155：解码选项用 `DecodeOptions::default()`，即原版 D3DFMT_R5G6B5
+    // （TBM16 无 alpha，bit15 是 R 最高位）。这是默认选项，tex_cache 键不带后缀。
     let image = match crate::tex_cache::decode_image_into_detailed(
         cache,
         assets,
         name,
-        decode_bg_options(),
+        fmt_image::DecodeOptions::default(),
     ) {
         Ok(image) => image,
         // 表里有、容器里没有 —— 就是那 14 个悬空条目
@@ -326,29 +327,29 @@ fn load_bg_in(
     Ok(BgImage { full_path, surface })
 }
 
-/// 背景的解码选项：强制 `Rgb555`。
+/// 背景的解码选项：`DecodeOptions::default()`（docs/155）。
 ///
-/// # ⚠ 为什么必须显式指定 `Rgb555`
-///
-/// 背景全是 `TBM ` 且多数是 **16bpp**（实测 `pjbk005i` / `pjbk010i` /
-/// `pjbk998i` 的 `colorBits` 都是 16）。`fmt-image` 的默认布局是
-/// `A1R5G5B5`，它把 **bit15 当 alpha** —— 对背景是错的：
+/// 原版 `sub_6209B010` 对 `colorBits == 16` 选 `D3DFMT_R5G6B5`（23），
+/// `sub_6209B240` 原样上传 16 位字；所以 TBM16 只有 R5G6B5 一种正确布局，
+/// **没有 alpha**（bit15 是 R 最高位，bit5 是 G 的第 6 位）。`fmt-image` 自
+/// docs/155 起默认就是 `Tbm16Layout::Rgb565`，与旧默认 `A1R5G5B5` 相反：
 ///
 /// | 布局 | `pjbk005i` 不透明像素 | 观感 |
 /// |---|---|---|
-/// | `A1R5G5B5`（默认） | 36.1% | 大面积透明、蓝色通道整体错位，画面发黄绿 |
-/// | `Rgb555`（实测正确） | 100% | 正常的蓝白舰桥 |
+/// | `A1R5G5B5`（已废除的旧默认） | 36.1% | 大面积透明、蓝色通道错位 |
+/// | `Rgb565`（现在的默认，原版真实格式） | 100% | 正常的蓝白舰桥 |
 ///
-/// 数值依据：`fmt-image` 的 `Tbm16Layout::Rgb555` 文档记着「421 张 TBM16、
-/// 7158 万像素里 bit5 恒为 0」，而 bit15 在背景上 36%~85% 为 1 ——
-/// 那不可能是有意义的 alpha（同一张图里 alpha 一半随机是说不通的）。
-/// 视觉依据：同一张图按 `Rgb555` 解出来就是正确的舰桥画面。
+/// 历史：docs/155 之前，默认是 A1，`bg.rs` 显式传过按位统计拟合的
+/// `Tbm16Layout::Rgb555` 来绕开 alpha 误判；docs/155 证明原版是 R5G6B5
+/// （真实数据 bit5 恒 0，Rgb555 与 Rgb565 只差 G 的位扩展 ≤4/255），
+/// 所以不再保留显式选项。这样 `tex_cache` 的键是默认形态（不带
+/// `#tbm16=…` 后缀），与 `title` / `portrait` 等其余默认调用方共享同一个缓存项。
 ///
-/// 显式选项也进了 `tex_cache` 的键（`…#tbm16=Rgb555`）：无论 `fmt-image` 的默认
-/// 布局以后怎么变，背景都按 Rgb555 解、且不会和默认选项解出的同名贴图共用缓存项。
-fn decode_bg_options() -> fmt_image::DecodeOptions {
-    fmt_image::DecodeOptions::with_tbm16(fmt_image::Tbm16Layout::Rgb555)
-}
+/// 这条注释留在解码调用点旁边，提醒后来者：背景能正确显示**依赖**
+/// 默认布局是 `Rgb565`；若有人把默认 feature 改回去，背景会再次发黄绿。
+///
+/// （旧入口 `decode_bg_options()` 已删除，调用点直接写
+/// `fmt_image::DecodeOptions::default()`，见 `load_bg_in`。）
 
 /// 读 `Bg.tbl` 并解析。
 ///
@@ -569,8 +570,10 @@ mod tests {
 
     /// 实际加载一张背景：解码成 640×480 的 RGBA8，且**不透明**。
     ///
-    /// 「不透明」这一条指向 `decode_bg` 里那个 `Rgb555` 决定：按默认的
-    /// `A1R5G5B5` 解，`pjbk005i` 只有 36.1% 不透明，画面会大面积穿透。
+    /// 背景走 `DecodeOptions::default()`（docs/155 起 = 原版 D3DFMT_R5G6B5，
+    /// 全不透明）；旧的 `A1R5G5B5` 默认会把 bit15 当 alpha，`pjbk005i` 只有
+    /// 36.1% 不透明。这里额外拿 `Surface::decode`（默认路径）逐像素对照，
+    /// 钉住「bg 不再传 Rgb555 显式选项、与默认解码完全同一份像素」。
     #[test]
     fn real_background_decodes_to_a_full_640x480_opaque_canvas() {
         let Some(t) = real_table() else { return };
@@ -594,7 +597,17 @@ mod tests {
         let total = (BG_WIDTH * BG_HEIGHT) as usize;
         assert_eq!(
             opaque, total,
-            "Rgb555 解码下背景应 100% 不透明，实际 {opaque}/{total}"
+            "默认 Rgb565 解码下背景应 100% 不透明，实际 {opaque}/{total}"
+        );
+        // docs/155：bg 直接走默认选项，像素必须与 `Surface::decode` 默认路径逐字节一致
+        // （不再是旧的显式 Rgb555 解码，也不再是更早的 A1）。
+        let raw = assets
+            .read_path("pjbk005i.tbm")
+            .expect("容器里应有 pjbk005i.tbm 原始字节");
+        let want = fmt_image::Surface::decode(&raw).expect("默认布局解码背景");
+        assert_eq!(
+            img.surface.pixels, want.pixels,
+            "load_bg 的像素必须等于默认 Rgb565 解码（docs/155）"
         );
 
         // 不是纯黑的空图（否则「显示背景」等于没做）
@@ -645,10 +658,11 @@ mod tests {
             .and_then(|b| BgTable::parse(&b).ok())
     }
 
-    /// docs/154：同一背景第二次 `load_bg_in` 命中解码 LRU（同一 `Arc`、miss 不增），
-    /// 缓存里的像素仍按 `Rgb555` 解（100% 不透明）。
+    /// docs/154：同一背景第二次 `load_bg_in` 命中解码 LRU（同一 `Arc`、miss 不增）。
+    /// docs/155：选项是默认 Rgb565（原版 R5G6B5），缓存键为无后缀的小写贴图名，
+    /// 与 `decode_image`（默认选项）共用同一个缓存项。
     #[test]
-    fn real_second_load_bg_hits_decode_cache_with_rgb555_pixels() {
+    fn real_second_load_bg_hits_decode_cache_with_default_pixels() {
         let Some(t) = real_table() else { return };
         let Some(assets) = real_assets() else { return };
         let mut cache = crate::tex_cache::DecodedTextureCache::with_defaults();
@@ -674,7 +688,26 @@ mod tests {
         assert_eq!(
             opaque,
             (BG_WIDTH * BG_HEIGHT) as usize,
-            "缓存里的像素必须仍是 Rgb555 解码结果（100% 不透明）"
+            "默认 Rgb565 解码下缓存像素应 100% 不透明"
         );
+        // 默认选项不带 `#tbm16=` 后缀：用默认选项直接查同一缓存必须命中同一个 Arc。
+        let raw = assets.read_path("pjbk005i.tbm").expect("raw");
+        let want = fmt_image::Surface::decode(&raw).expect("default decode");
+        assert_eq!(
+            a.surface.pixels, want.pixels,
+            "缓存里的像素必须等于默认 Rgb565 解码（docs/155）"
+        );
+        let via_default = crate::tex_cache::decode_image_into_detailed(
+            &mut cache,
+            &assets,
+            "PJBK005I.TBM",
+            fmt_image::DecodeOptions::default(),
+        )
+        .expect("默认选项查缓存");
+        assert!(
+            Arc::ptr_eq(&a.surface, &via_default.surface),
+            "bg 的默认选项必须与 tex_cache 默认键共用同一项（无选项后缀）"
+        );
+        assert_eq!((cache.stats().misses, cache.stats().entries), (1, 1));
     }
 }

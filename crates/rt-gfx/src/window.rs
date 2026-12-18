@@ -666,6 +666,11 @@ pub struct App {
     modifiers: ModifiersState,
     /// 同帧高频鼠标移动合并器
     pointer_coalescer: PointerCoalescer,
+    /// 左键逐消息翻译器（docs/164）：`MouseInput` Left Pressed/Released → `PointerDown` /
+    /// `PointerUp`（+ 松开时合成供其余界面用的 `Click`，坐标取按下点）。
+    /// 原版 `WM_LBUTTONDOWN`/`WM_LBUTTONUP` 是两条独立消息（`CApp::OnLButtonDown/Up`），
+    /// 舰内游走 map 的按钮管理器 3→4→5 状态机与拖出取消依赖它。
+    mouse_buttons: input::MouseButtonTracker,
     /// 是否把逻辑画面等比适配进窗口（`false` = 改造前的左上角 1:1）
     scale_to_window: bool,
     /// Esc 是否直接退出（`true` = 改造前行为）
@@ -709,6 +714,7 @@ impl App {
             cursor: None,
             modifiers: ModifiersState::empty(),
             pointer_coalescer: PointerCoalescer::default(),
+            mouse_buttons: input::MouseButtonTracker::new(),
             scale_to_window: true,
             exit_on_escape: true,
             fullscreen_key: true,
@@ -1170,6 +1176,9 @@ impl App {
     /// 失焦时断链 —— 见 `WindowEvent::Focused(false)` 的说明。
     fn on_focus_lost(&mut self) {
         self.key_repeat.on_focus_lost();
+        // 失焦时左键的 WM_LBUTTONUP 可能永远收不到（与 KEYUP 同理）：丢掉未完成的按下记录，
+        // 免得回来后第一次松开用旧按下点合成一条假 Click。
+        self.mouse_buttons.on_focus_lost();
     }
 
     /// 每帧补发按键重复事件。返回**本帧补发了几条**（测试与调试用）。
@@ -1465,8 +1474,12 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::MouseInput { state, button, .. } => {
-                if let Some(semantic) =
-                    input::button_to_input(button, state, self.cursor, self.viewport)
+                // 原版 `CApp::OnLButtonDown`/`OnLButtonUp` 是两条独立消息（docs/164）：
+                // Left Pressed → PointerDown；Left Released → PointerUp +（按下点已记录时）Click。
+                // 其余界面忽略 PointerDown/Up、继续用 Click；map 在 AdvScene 闸门里忽略 Click。
+                for semantic in self
+                    .mouse_buttons
+                    .on_mouse_input(button, state, self.cursor, self.viewport)
                 {
                     self.dispatch(semantic);
                 }
@@ -2625,6 +2638,42 @@ mod tests {
         assert_eq!(
             SpriteDraw::clipped(TextureId(3), 0.0, 0.0, (10, 10), (0, 0, 10, 10), (10, 10)).solid,
             None
+        );
+    }
+
+    /// docs/164：`WindowEvent::MouseInput` 分支必须走 `mouse_buttons.on_mouse_input(...)` 并把返回的
+    /// 每条语义事件都 dispatch 出去（Left Pressed→PointerDown；Left Released→PointerUp + Click）。
+    /// 只测 `input.rs` 的纯函数不够：窗口分支若退回 `button_to_input` 的单条映射，真实窗口的
+    /// 「按住中间态 / 拖出取消」仍然坏，而所有纯函数测试全绿。
+    #[test]
+    fn mouse_input_branch_dispatches_every_event_from_mouse_button_tracker() {
+        let prod = production_source();
+        let branch = "WindowEvent::MouseInput { state, button, .. } =>";
+        let pos = prod
+            .find(branch)
+            .unwrap_or_else(|| panic!("找不到 `{branch}` 分支 —— 左键按下/松开没接线"));
+        let body = &prod[pos..];
+        let end = body[1..]
+            .find("WindowEvent::")
+            .map_or(body.len(), |p| p + 1);
+        let body = &body[..end];
+        // rustfmt 会把长调用拆成多行：剥掉空白再查，避免对换行/缩进敏感。
+        let flat: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            flat.contains("self.mouse_buttons.on_mouse_input(button,state,self.cursor,self.viewport)"),
+            "MouseInput 分支没有调用 `MouseButtonTracker::on_mouse_input`：\n{body}"
+        );
+        assert!(
+            flat.contains("forsemanticin") && flat.contains("self.dispatch(semantic)"),
+            "MouseInput 分支必须把 tracker 返回的每条事件（PointerUp 与 Click 是两条）都 dispatch：\n{body}"
+        );
+        assert!(
+            prod.contains("mouse_buttons: input::MouseButtonTracker::new()"),
+            "`App` 没有初始化 `mouse_buttons` 字段"
+        );
+        assert!(
+            prod.contains("self.mouse_buttons.on_focus_lost();"),
+            "`on_focus_lost` 没有清掉未完成的左键按下记录（回来第一次松开会发假 Click）"
         );
     }
 }

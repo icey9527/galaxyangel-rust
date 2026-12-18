@@ -203,7 +203,38 @@ pub enum InputEvent {
     },
     /// 鼠标指针离开窗口客户区（`WindowEvent::CursorLeft`）。
     PointerLeave,
-    /// 鼠标左键按下（**游戏坐标 640×480**）。
+    /// 鼠标左键**按下**（真窗口 `WM_LBUTTONDOWN`，游戏坐标 640×480）。
+    ///
+    /// 原版按下与松开是两条独立消息：`CApp::OnLButtonDown` → `CGMan::OnLButtonDown` → 场景
+    /// `OnLButtonDown`（地图类 `0x4023F0`）。舰内游走 map 的按钮管理器按下只把 `this[13]` 3→4
+    /// （Pressed）、`SetCapture`，**不确认**；按住期间 `PointerMove` 仍轮询焦点（拖到别的按钮
+    /// 松开确认新的那个，拖出松开取消）。`Click` 仍是给其余界面的一次性「点击」语义（松开时由
+    /// 窗口层经 [`MouseButtonTracker`] 合成）；地图在 `AdvScene` 闸门里忽略 `Click`，只认
+    /// `PointerDown`/`PointerUp`。`MapScene::handle(Click)` 仍保留 = down+up+poll 供旧测试。
+    PointerDown {
+        /// 游戏 X，`0..640`
+        x: f32,
+        /// 游戏 Y，`0..480`
+        y: f32,
+    },
+    /// 鼠标左键**松开**（真窗口 `WM_LBUTTONUP`，游戏坐标 640×480）。
+    ///
+    /// 地图 `sub_4024B0`：仅 `this[13]==4`（Pressed）时动作 → 松开瞬间重新命中，命中==焦点且
+    /// 可用 → `this[13]=5`（Released；下一次 tick 5→6 → phase 3 淡出），否则 `this[13]=3` 取消。
+    /// 松开点移出视口/客户区时坐标在画面外（`hit_button` 必然 `None` → 取消）。
+    PointerUp {
+        /// 游戏 X（可在 `0..640` 之外，表示松开在视口外）
+        x: f32,
+        /// 游戏 Y（可在 `0..480` 之外）
+        y: f32,
+    },
+    /// 鼠标左键点击（**游戏坐标 640×480**）。
+    ///
+    /// 语义 = 一次完整的点击（按下+松开），供 ADV/菜单/选项框等其余界面使用；窗口层现在在
+    /// **松开**时合成它（若这次左键按下被记录过），坐标取**按下点**（与旧实现按下时发出的
+    /// `Click` 相同）。地图不用它做按下/松开状态机，而是消费 [`InputEvent::PointerDown`] /
+    /// [`InputEvent::PointerUp`]（真窗口路径）；直接调用 `MapScene::handle(Click)` 仍保留
+    /// 兼容（= down+up+poll）。
     ///
     /// # 为什么不额外再发一个 [`InputEvent::Confirm`]
     ///
@@ -292,6 +323,8 @@ impl InputEvent {
         "SkipHeld",
         "PointerMove",
         "PointerLeave",
+        "PointerDown",
+        "PointerUp",
         "Click",
         "Wheel",
         "Quit",
@@ -318,6 +351,8 @@ impl InputEvent {
             Self::SkipHeld(_) => "SkipHeld",
             Self::PointerMove { .. } => "PointerMove",
             Self::PointerLeave => "PointerLeave",
+            Self::PointerDown { .. } => "PointerDown",
+            Self::PointerUp { .. } => "PointerUp",
             Self::Click { .. } => "Click",
             Self::Wheel { .. } => "Wheel",
             Self::Quit => "Quit",
@@ -777,16 +812,24 @@ pub fn button_to_input(
     cursor: Option<(f32, f32)>,
     vp: Viewport,
 ) -> Option<InputEvent> {
+    // 无状态单条映射（左键按下/松开的 Click 合成需要跨两条消息记按下点 →
+    // 窗口层用 [`MouseButtonTracker::on_mouse_input`]，本函数只表达单条原始消息）。
     if state != ElementState::Pressed {
+        // 左键松开 → PointerUp（视口内；黑边/无光标 → None，由 tracker 发未裁剪坐标）。
+        if button == MouseButton::Left {
+            let (px, py) = cursor?;
+            let (x, y) = vp.to_game(px, py)?;
+            return Some(InputEvent::PointerUp { x, y });
+        }
         return None;
     }
     match button {
         MouseButton::Left => {
-            // 还没有过 CursorMoved（窗口刚建好就点）时拿不到位置：不发点击，
+            // 还没有过 CursorMoved（窗口刚建好就点）时拿不到位置：不发按下，
             // 免得给出一对假坐标 (0,0)
             let (px, py) = cursor?;
             let (x, y) = vp.to_game(px, py)?;
-            Some(InputEvent::Click { x, y })
+            Some(InputEvent::PointerDown { x, y })
         }
         // 右键 = 原版 `sub_423E30`（虚表 `0x4D4650`(+0x90) → `sub_42BAA0` → `0x423E30`）。
         //
@@ -798,8 +841,93 @@ pub fn button_to_input(
         // ⚠ **不要**改回 `ToggleUi`：Backlog 里按右键会隐藏 UI 而不是返回
         // （2026-12 玩家报的正是这个）；也**不要**用 `Cancel`：那是 Esc，
         // 最后一步是进菜单。对照表见 [`InputEvent::PointerCancel`]。
+        // （`input_audit.rs` 的 `right_click_has_its_own_event…` 按字面量找这一行，保持原拼写。）
         MouseButton::Right => Some(InputEvent::PointerCancel),
         _ => None,
+    }
+}
+
+/// 窗口层左键的逐消息翻译器：把 `WindowEvent::MouseInput` 的 Left Pressed/Released 分别变成
+/// [`InputEvent::PointerDown`] / [`InputEvent::PointerUp`]（原版 `CApp::OnLButtonDown` /
+/// `OnLButtonUp` → 场景虚槽 `+0x40`/`+0x44` 是两条独立消息；舰内游走 map 的按钮管理器
+/// `0x4023F0`/`0x4024B0` 需要「按下 → Pressed(4) → 拖出取消 / 松开确认」的中间态）。
+///
+/// 其余界面仍然只认一次性的 [`InputEvent::Click`]（在按下时立即推进台词等）。窗口层在
+/// **松开**时合成一条 `Click`：
+/// * 坐标取**按下点**（= 旧实现在 Pressed 时发出的 `Click` 坐标）→ 其它界面的坐标/次数不变；
+/// * 只有本次左键按下是在视口内被记录过才合成（黑边上按下不产生任何事件；失焦清记录后不造假点击）；
+/// * 地图在 `AdvScene` 的地图闸门里忽略 `Click`（只消费 `PointerDown`/`PointerUp`），所以
+///   「按下 A → 拖出 → 松开」不会因为这条为其它界面合成的 `Click` 而误确认 A。
+///
+/// 松开点：若光标仍在视口内 → 换算后的游戏坐标；若移出视口（黑边/窗口外，仍按住捕获）→
+/// 窗口像素的**未裁剪**游戏坐标（落在 `0..640 × 0..480` 之外，`hit_button` 必为 `None` → 取消）；
+/// 若光标缓存已被 `CursorLeft` 清掉 → 用哨兵 `(-1,-1)`（同样在画面外 → 取消）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MouseButtonTracker {
+    /// 本次左键按下时的游戏坐标（`None` = 当前没有已记录的左键按下）。
+    left_press: Option<(f32, f32)>,
+}
+
+impl MouseButtonTracker {
+    /// 初始状态：没有按下的左键。
+    pub const fn new() -> Self {
+        Self { left_press: None }
+    }
+
+    /// 失焦：丢掉未完成的按下记录（Windows 失焦时可能永远收不到 `WM_LBUTTONUP`）。
+    pub fn on_focus_lost(&mut self) {
+        self.left_press = None;
+    }
+
+    /// 当前是否记着一个尚未松开的左键按下（诊断/测试用）。
+    pub const fn left_is_down(&self) -> bool {
+        self.left_press.is_some()
+    }
+
+    /// 一条 `WindowEvent::MouseInput` → 按派发顺序的 0..2 条语义事件。
+    pub fn on_mouse_input(
+        &mut self,
+        button: MouseButton,
+        state: ElementState,
+        cursor: Option<(f32, f32)>,
+        vp: Viewport,
+    ) -> Vec<InputEvent> {
+        match (button, state) {
+            (MouseButton::Left, ElementState::Pressed) => {
+                let Some((px, py)) = cursor else {
+                    return Vec::new();
+                };
+                let Some((x, y)) = vp.to_game(px, py) else {
+                    return Vec::new();
+                };
+                self.left_press = Some((x, y));
+                vec![InputEvent::PointerDown { x, y }]
+            }
+            (MouseButton::Left, ElementState::Released) => {
+                let press = self.left_press.take();
+                let mut out = Vec::new();
+                // 松开点：视口内 → 正常游戏坐标；视口外 → 未裁剪坐标；无光标缓存 → (-1,-1)。
+                let release = match cursor {
+                    Some((px, py)) => Some(
+                        vp.to_game(px, py)
+                            .unwrap_or(((px - vp.x) / vp.scale, (py - vp.y) / vp.scale)),
+                    ),
+                    None => None,
+                };
+                out.push(match release {
+                    Some((x, y)) => InputEvent::PointerUp { x, y },
+                    None => InputEvent::PointerUp { x: -1.0, y: -1.0 },
+                });
+                // 其余界面的 Click：坐标取按下点（原「Pressed 时发 Click」的等价语义）。
+                if let Some((x, y)) = press {
+                    out.push(InputEvent::Click { x, y });
+                }
+                out
+            }
+            // 右键只在按下时发一次 PointerCancel（松开不重复）；中键/其它键无事件。
+            (MouseButton::Right, ElementState::Pressed) => vec![InputEvent::PointerCancel],
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -867,6 +995,8 @@ mod tests {
             InputEvent::SkipHeld(true),
             InputEvent::PointerMove { x: 0.0, y: 0.0 },
             InputEvent::PointerLeave,
+            InputEvent::PointerDown { x: 0.0, y: 0.0 },
+            InputEvent::PointerUp { x: 0.0, y: 0.0 },
             InputEvent::Click { x: 0.0, y: 0.0 },
             InputEvent::Wheel { delta: 0 },
             InputEvent::Quit,
@@ -1462,7 +1592,9 @@ mod tests {
 
     // ---- 6) 鼠标 ----
 
-    /// 左键只在视口内产生 Click，且坐标是游戏坐标；黑边上不产生。
+    /// 左键按下/松开分别产出 PointerDown/PointerUp，坐标是游戏坐标；黑边上不产生。
+    /// （docs/164：原版 `WM_LBUTTONDOWN`/`WM_LBUTTONUP` 两条独立消息；`Click` 由松开时的
+    /// `MouseButtonTracker` 合成，见下一条测试。）
     #[test]
     fn click_uses_game_coords_and_ignores_letterbox() {
         let vp = Viewport::fit(1280, 960);
@@ -1472,9 +1604,9 @@ mod tests {
             Some((640.0, 480.0)),
             vp,
         );
-        assert_eq!(ev, Some(InputEvent::Click { x: 320.0, y: 240.0 }));
+        assert_eq!(ev, Some(InputEvent::PointerDown { x: 320.0, y: 240.0 }));
 
-        // 800×480 的左黑边：不产生点击（clamp 会造出假点击）
+        // 800×480 的左黑边：不产生事件（clamp 会造出假点击）
         let vp = Viewport::fit(800, 480);
         assert_eq!(
             button_to_input(
@@ -1491,7 +1623,7 @@ mod tests {
             button_to_input(MouseButton::Left, ElementState::Pressed, None, vp),
             None
         );
-        // 抬起不发
+        // 松开：视口内 → PointerUp（不是 Click；Click 由 tracker 合成）
         assert_eq!(
             button_to_input(
                 MouseButton::Left,
@@ -1499,7 +1631,7 @@ mod tests {
                 Some((400.0, 240.0)),
                 vp
             ),
-            None
+            Some(InputEvent::PointerUp { x: 320.0, y: 240.0 })
         );
         // 右键 = **`sub_423E30` 的按状态分派**（退 Backlog / 关自动 / 切 UI）。
         //
@@ -1574,6 +1706,105 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// docs/164：左键逐消息翻译器 —— Pressed→PointerDown、Released→PointerUp（+ 给其余界面的
+    /// `Click`，坐标取按下点）。地图用 PointerDown/PointerUp 做 3→4→5 状态机，忽略 Click。
+    #[test]
+    fn left_button_tracker_separates_pointer_down_up_and_keeps_click_for_other_screens() {
+        let vp = Viewport::fit(1280, 960); // 游戏坐标 = 窗口像素 / 2
+        let mut t = MouseButtonTracker::new();
+        // 按下：只发 PointerDown，不发 Click（否则地图按下就会把 Click 当作 down+up 确认）
+        assert_eq!(
+            t.on_mouse_input(MouseButton::Left, ElementState::Pressed, Some((200.0, 120.0)), vp),
+            vec![InputEvent::PointerDown { x: 100.0, y: 60.0 }]
+        );
+        assert!(t.left_is_down());
+        // 在同一点松开：先 PointerUp，再给其余界面一条 Click（坐标 = 按下点）
+        assert_eq!(
+            t.on_mouse_input(MouseButton::Left, ElementState::Released, Some((200.0, 120.0)), vp),
+            vec![
+                InputEvent::PointerUp { x: 100.0, y: 60.0 },
+                InputEvent::Click { x: 100.0, y: 60.0 },
+            ]
+        );
+        assert!(!t.left_is_down());
+        // 没有记录按下就松开（失焦后）：只发 PointerUp，不造假 Click
+        assert_eq!(
+            t.on_mouse_input(MouseButton::Left, ElementState::Released, Some((200.0, 120.0)), vp),
+            vec![InputEvent::PointerUp { x: 100.0, y: 60.0 }]
+        );
+        // 按下 A → 拖到 B 松开：PointerUp 取松开点 B（地图据此确认新按钮/取消），
+        // 给其余界面的 Click 仍取按下点 A（= 旧实现在按下时发 Click 的等价语义，一次按下只发一条）
+        assert_eq!(
+            t.on_mouse_input(MouseButton::Left, ElementState::Pressed, Some((200.0, 120.0)), vp),
+            vec![InputEvent::PointerDown { x: 100.0, y: 60.0 }]
+        );
+        assert_eq!(
+            t.on_mouse_input(MouseButton::Left, ElementState::Released, Some((800.0, 400.0)), vp),
+            vec![
+                InputEvent::PointerUp { x: 400.0, y: 200.0 },
+                InputEvent::Click { x: 100.0, y: 60.0 },
+            ]
+        );
+        // 黑边上按下不记录任何东西、不产事件；黑边上的松开只发 PointerUp（未裁剪坐标，画面外），
+        // 因为没记录过按下 → 不合成 Click
+        let vp800 = Viewport::fit(800, 480); // 游戏 640×480，scale=1，左右黑边各 80px
+        assert!(t
+            .on_mouse_input(MouseButton::Left, ElementState::Pressed, Some((10.0, 240.0)), vp800)
+            .is_empty());
+        assert_eq!(
+            t.on_mouse_input(MouseButton::Left, ElementState::Released, Some((10.0, 240.0)), vp800),
+            vec![InputEvent::PointerUp { x: -70.0, y: 240.0 }]
+        );
+        // 视口内按下 → 拖进黑边/视口外松开：PointerUp 取**未裁剪**游戏坐标（-70 → hit_button None → 取消），
+        // Click 仍取按下点（其它界面语义不变）
+        let mut t2 = MouseButtonTracker::new();
+        assert_eq!(
+            t2.on_mouse_input(MouseButton::Left, ElementState::Pressed, Some((200.0, 120.0)), vp800),
+            vec![InputEvent::PointerDown { x: 120.0, y: 120.0 }]
+        );
+        assert_eq!(
+            t2.on_mouse_input(MouseButton::Left, ElementState::Released, Some((10.0, 240.0)), vp800),
+            vec![
+                InputEvent::PointerUp { x: -70.0, y: 240.0 },
+                InputEvent::Click { x: 120.0, y: 120.0 },
+            ]
+        );
+        // 光标缓存被 CursorLeft 清掉后松开：PointerUp 用画面外哨兵 (-1,-1) → 地图取消；不确认
+        let mut t3 = MouseButtonTracker::new();
+        let _ = t3.on_mouse_input(MouseButton::Left, ElementState::Pressed, Some((200.0, 120.0)), vp);
+        assert_eq!(
+            t3.on_mouse_input(MouseButton::Left, ElementState::Released, None, vp),
+            vec![
+                InputEvent::PointerUp { x: -1.0, y: -1.0 },
+                InputEvent::Click { x: 100.0, y: 60.0 },
+            ]
+        );
+        // 失焦清掉未完成的按下记录：回来松开只发 PointerUp，不发 Click
+        let mut t4 = MouseButtonTracker::new();
+        let _ = t4.on_mouse_input(MouseButton::Left, ElementState::Pressed, Some((200.0, 120.0)), vp);
+        t4.on_focus_lost();
+        assert!(!t4.left_is_down());
+        assert_eq!(
+            t4.on_mouse_input(MouseButton::Left, ElementState::Released, Some((200.0, 120.0)), vp),
+            vec![InputEvent::PointerUp { x: 100.0, y: 60.0 }]
+        );
+        // 右键：按下 PointerCancel、松开无事件；中键无事件
+        assert_eq!(
+            t.on_mouse_input(MouseButton::Right, ElementState::Pressed, Some((200.0, 120.0)), vp),
+            vec![InputEvent::PointerCancel]
+        );
+        assert!(t
+            .on_mouse_input(MouseButton::Right, ElementState::Released, Some((200.0, 120.0)), vp)
+            .is_empty());
+        assert!(t
+            .on_mouse_input(MouseButton::Middle, ElementState::Pressed, Some((200.0, 120.0)), vp)
+            .is_empty());
+        // 新变体的 name/ALL_NAMES
+        assert_eq!(InputEvent::PointerDown { x: 0.0, y: 0.0 }.name(), "PointerDown");
+        assert_eq!(InputEvent::PointerUp { x: 0.0, y: 0.0 }.name(), "PointerUp");
+        assert!(InputEvent::ALL_NAMES.contains(&"PointerDown") && InputEvent::ALL_NAMES.contains(&"PointerUp"));
     }
 
     /// 滚轮：行增量保留符号与大小，像素增量折算成行且非零输入不丢。

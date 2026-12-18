@@ -768,6 +768,57 @@ fn resolve_texture_in(
     crate::tex_cache::decode_image_into(cache, assets, name).map(Some)
 }
 
+/// 非贴图占位对象的资源头 priority —— 目前只用于 `.tan`（docs/165）。
+///
+/// # 原版写入路径（已核对伪 C + 机器码）
+///
+/// `OpenGObjFromCMem`（`0x62088C50`）对 magic `0x204E4154`（`"TAN "`）分配
+/// `CGTanObj`（ctor `sub_620999E0`，vtable `off_6210C7F0`），随后调 vtable+0x0C
+/// = `CGTanObj::Load`（`sub_62099DE0`）。该函数把 TAN 头 `+0x14` 的 dword 写进
+/// `CGObj+0x0C`（伪 C `*((_DWORD *)this + 3) = v20[5];`，`v20` = 头载荷）：
+///
+/// ```text
+/// mov ecx, [edi+14h]      ; edi = CMem 载荷（TAN 头）
+/// mov [ebx+0Ch], ecx      ; ebx = this → CGObj.priority
+/// ```
+///
+/// 所以 `.tan` 子对象的排序主键 = TAN 头 `+0x14` 的 dword，与
+/// `.t32/.tbm` 的贴图头 `+0x08`、`.prm` 的文件头 `+0x08` 一样要登记进
+/// `TextureTable`；否则共享 `plan_frame_dual_with_prm` 会把它的 quad 按 0 排
+/// （`docs/152` §1.2 当时「未验证」的写入路径现已确认，见 docs/165）。
+///
+/// # 为什么直接读头 dword，而不用 `fmt_tan::Tan::parse().priority`
+///
+/// `fmt_tan::Tan::parse` 是**动画**解析器，对 `frameCount <= 1` 返回
+/// `TanError::NotAnAnimation`（标题 loader 的约束，别放宽）；而真数据这 2 个
+/// `.tan` 的 `frameCount` 都 = 1（单帧 `.tan` 等价于一张 `.t32`，但仍是
+/// `CGTanObj`，原版 `Load` 照样把 `+0x14` 写进 `CGObj+0x0C`，Render 照样画
+/// 那一帧）。所以优先键只按原版头布局读：长度 ≥ 0x28 且 magic `TAN ` →
+/// `u32 LE @ +0x14`（= `fmt_tan::Tan.priority` 同字段）。
+///
+/// 真数据只有 2 个：`pxscr00.rat` 的 `pxbtn01.tan`、`cxscr00.rat` 的 `cxbtn01.tan`
+/// （都是 buttonID 196 的 ALBUM BGM 播放/暂停按钮，头 priority `0xA130`，
+/// 1 帧 49×33 @(253,426)）。原版 `CGTanObj::Render`（vtable+0x38 = `sub_6209A4C0`）
+/// 会委托当前帧 `this[50]` 的 Render —— 它们是**可见**的；本移植 `RatScene` 目前
+/// 仍不为 `.tan` 建帧句柄（`ids=None`，不进入 `sprites()`），登记 priority 只是
+/// 让 plan 的四边形次序与原版一致（占位 0 面积不可见，不改变当前可见输出）。
+///
+/// 非 `.tan` / 读不到 / 头不合法 → `None`（调用方退回 plain `insert`，priority=None）。
+fn tan_header_priority(assets: &Assets, name: &str) -> Option<u32> {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "tan" {
+        return None;
+    }
+    let bytes = assets.read_path(name).ok()?;
+    if bytes.len() < 0x28 || &bytes[0..4] != b"TAN " {
+        return None;
+    }
+    Some(u32::from_le_bytes(bytes[0x14..0x18].try_into().ok()?))
+}
+
 /// 一个已加载的 `.rat` 场景（贴图已在 GPU 上）。
 ///
 /// 与 `modes::title::LoadedScene` 是**同一套字段**，但这里独立一份而不是复用：
@@ -1091,7 +1142,11 @@ impl RatScene {
     ///   [`scene_from_rat`] / [`RatLayer::load_into`] 经 `load_texture` 拿头 → `TextureTable::insert_with_priority`。
     /// * `.prm` → 文件头 `+0x08` `aux`（`CPRMObj::Open` 写 `this->bottom` = `obj+0x0C`）；
     ///   [`scene_from_rat`] 从 `collect_prms` 返回的 `prm.aux` 表登记进同一个 `TextureTable`。
-    /// * `.tan`：本场景不绘制（`ids = None`），未登记 priority（按 0）；不影响可见次序。
+    /// * `.tan` → TAN 头 `+0x14`（`CGTanObj::Load` `sub_62099DE0` 写 `CGObj+0x0C`，
+    ///   机器码 `mov ecx,[edi+14h]; mov [ebx+0Ch],ecx`，docs/165）；
+    ///   [`scene_from_rat`] / [`RatLayer::load_into`] 经 `tan_header_priority` 拿头 →
+    ///   `TextureTable::insert_with_priority(name, 0, 0, prio)`。本层仍不为 `.tan`
+    ///   建帧句柄（`ids = None`，不进入 `sprites()`），但 plan 的四边形排序与原版一致。
     ///
     /// 实际排序发生在共享层 [`plan_frame_dual_with_prm`] 里：key = `(头 priority, source_object)`，
     /// 同 priority 用 `.rat` 对象数组序（原版次键 `+0x2C` 恒 0 → 堆指针序不可复现，
@@ -1717,10 +1772,19 @@ impl RatLayer {
                     ids.push(Some(id));
                     additive.push(add);
                 }
-                // 本来就不是贴图（.prm / .tan 特效参数）或取不到：填 0 面积，
-                // `plan_frame` 会把对应四边形标成 visible == false
+                // 本来就不是贴图（.prm / .tan）或取不到：填 0 面积，
+                // `plan_frame` 会把对应四边形标成 visible == false。
+                // docs/165：`.tan` 仍登记头 `+0x14` 的 priority（原版 CGTanObj::Load
+                // 写 CGObj+0x0C），使 plan 排序键与原版一致；其余保持未登记（按 0）。
                 Ok(None) | Err(_) => {
-                    tex_table.insert(tex_name, 0, 0);
+                    match tan_header_priority(assets, tex_name) {
+                        Some(prio) => {
+                            tex_table.insert_with_priority(tex_name, 0, 0, prio);
+                        }
+                        None => {
+                            tex_table.insert(tex_name, 0, 0);
+                        }
+                    }
                     ids.push(None);
                     additive.push(false);
                 }
@@ -1948,44 +2012,85 @@ impl RatLayer {
     /// 状态 18 → 1、`X+0x10 ← 1` 开取指闸门）。调用方 `AdvScene::tick` 据此
     /// 放行被冻结的驱动取指并继续 `advance()`（`AdvDriver::release_rat_hold`）。
     ///
+    /// # 2026-12-18（docs/161）：多槽同帧消息的消费次序 = 原版 CGMan 对象树序
+    ///
+    /// 原版 `CGMan::UpdateObjects`（`Iks2DGrp.c:7150`）按**中序**遍历
+    /// CGMan 的红黑树，每到一个对象调 `Update`（虚表 +0x28 → `sub_62094A10`）。
+    /// 树的比较键 `sub_6208BC20`（`:9885`）= `(obj+0x0C priority, obj+0x2C, 地址)`：
+    ///
+    /// * `obj+0x0C` = `.rat` 文件头 `+0x10` 的 priority（`sub_620942D0` 的
+    ///   `*((_DWORD*)this+3) = *(_DWORD*)(v6+16)`，`:18544`）；
+    /// * `obj+0x2C` 在基类构造 `sub_6208BD20` 里清零、CGRatObj 各方法从不写它 ⇒ 恒 0；
+    /// * 同 priority 时原版退化为**堆地址序**（分配器产物，不可复现）。
+    ///
+    /// `CGRatObj::Update` 在到 `fade_in` / `fade_out` 那一拍直接 `PostMessageA(0x4845)`；
+    /// 窗口消息队列是 FIFO ⇒ `sub_423850` → `sub_42A250` 的消费次序 = **priority 升序**
+    /// （同 priority 为地址序）。**不是槽号序**（槽号只是 `\RatShow` 的第一参数）。
+    /// 本实现先把每个在屏场景各自 `advance()` 收集消息，再按
+    /// `(scene.priority(), 槽号)` 排序消费；槽号只作同 priority 的确定性 tie-break。
+    /// 差异只可能出现在「同帧两条以上 0x4845 + 全局 `anim_flag` 只有一个」时：
+    /// 谁先到由 priority 决定（先到者可能吃掉 `anim_flag`，后到者的 ceiling 不被清）。
+    ///
     /// `delta_ms` 是喂给 `.rat` 时间轴的毫秒数（`frame_ms(dt_ms, skip_held)`，
     /// Ctrl 快进时 ×10，见 docs/140）。
     pub fn tick(&mut self, delta_ms: u32) -> bool {
         let mut advanced = false;
-        for slot in &mut self.slots {
-            // 原版是按 GObj 指针找槽（`0x42A25A..0x42A26B`），**没对象的槽不进循环**，
-            // 所以空槽的 counter 不动。
+
+        // ---- 第 1 步：每个在屏对象各自 Update（`CGRatObj::Update`）----
+        //
+        // 收集本次 Update 发出的 `0x4845` 消息（到 fade_in / fade_out 各一条）。
+        // 原版 UpdateObjects 虽然也是 priority 升序推进，但每个对象的 `advance`
+        // 只写自己的时间轴/标志；消息的消费（下面的第 2 步）是窗口消息队列稍后
+        // 才做的 —— 所以「先全部推进、再按原版队列序消费」与逐对象「推进+投递」
+        // 的最终语义等价。
+        //
+        // 空槽不进循环（原版 `sub_42A250` 按 GObj 指针找槽；没对象的槽 counter 不动）。
+        let mut pending: Vec<(u32, usize)> = Vec::new();
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
             let Some(scene) = slot.scene.as_mut() else {
                 continue;
             };
-
-            // ---- 对象自己的双时间轴推进（`CGRatObj::Update`）----
-            // 返回值 = 本次 Update 发出的 `0x4845` 消息条数（到 fade_in / fade_out 各一条）。
             let messages = scene.advance(delta_ms);
-
-            // ---- 每条 0x4845 → `sub_42A250(gobj)`：**按槽**处理 ----
-            for _ in 0..messages {
-                // counter++：**无条件**（`0x42A27F..0x42A287`）—— 不看 anim_flag。
-                slot.counter = slot.counter.wrapping_add(1);
-
-                // ---- 到点判定：整段由 `test cl,cl / je` 门控（`0x42A28A..0x42A294`）----
-                if self.anim_flag != 0 && slot.ceiling <= u32::from(slot.counter) {
-                    // ★ 到点：原版 `sub_423FD0(this)` 解除脚本等待（state ← 1、开闸门）
-                    slot.ceiling = 0;
-                    self.anim_flag = ANIM_FLAG_OFF;
-                    advanced = true;
-                }
-
-                // ---- 跳表唯一非空 case 3：清 RAT 号（`0x42A2CB..0x42A2DA`）----
-                if slot.counter == COUNTER_CLEAR_RAT {
-                    slot.rat_id = 0;
+            if messages > 0 {
+                let priority = scene.priority();
+                for _ in 0..messages {
+                    pending.push((priority, idx));
                 }
             }
+        }
 
-            // 淡出段走到 `fade_out` ⇒ 原版 `Show(0)`（`0x62094BD4`）。到这一步这一层
-            // 一个四边形都不产出了，我们把 scene 丢掉：视觉等价，而且能真正断开
-            // 这一层持有的 GPU 纹理句柄记录（原版保留 GObj 只是等槽被复用）。
-            let hidden = scene.is_hidden();
+        // ---- 第 2 步：按原版窗口消息队列的投递次序消费 `0x4845` ----
+        //
+        // 原版 PostMessageA 是 FIFO；投递次序 = CGMan 红黑树中序（`sub_6208BC20` 的
+        // 比较键 `(priority, obj+0x2C=0, 堆地址)`）⇒ **priority 升序**。
+        // 同 priority 的堆地址序不可复现，这里用槽号作确定性 tie-break。
+        pending.sort_by_key(|&(priority, idx)| (priority, idx));
+        for (_, idx) in pending {
+            let slot = &mut self.slots[idx];
+
+            // counter++：**无条件**（`0x42A27F..0x42A287`）—— 不看 anim_flag。
+            slot.counter = slot.counter.wrapping_add(1);
+
+            // ---- 到点判定：整段由 `test cl,cl / je` 门控（`0x42A28A..0x42A294`）----
+            if self.anim_flag != 0 && slot.ceiling <= u32::from(slot.counter) {
+                // ★ 到点：原版 `sub_423FD0(this)` 解除脚本等待（state ← 1、开闸门）
+                slot.ceiling = 0;
+                self.anim_flag = ANIM_FLAG_OFF;
+                advanced = true;
+            }
+
+            // ---- 跳表唯一非空 case 3：清 RAT 号（`0x42A2CB..0x42A2DA`）----
+            if slot.counter == COUNTER_CLEAR_RAT {
+                slot.rat_id = 0;
+            }
+        }
+
+        // ---- 第 3 步：淡出段走到 `fade_out` ⇒ 原版 `Show(0)` 的槽进 gc ----
+        //
+        // 到这一步这一层一个四边形都不产出了，我们把 scene 丢掉：视觉等价，而且能
+        // 真正断开这一层持有的 GPU 纹理句柄记录（原版保留 GObj 只是等槽被复用）。
+        for slot in &mut self.slots {
+            let hidden = slot.scene.as_ref().is_some_and(|s| s.is_hidden());
             if hidden {
                 // `Show(0)`：原版对象不再进渲染树，贴图由 GObj 的析构/Release
                 // 回收。我们的 `RatScene` 持有一组独立 `TextureId`，先挪到 gc
@@ -2156,15 +2261,17 @@ pub(crate) fn scene_from_rat(
             }
             // 本来就不是贴图（`.prm` / `.tan`）：占位成 0 面积，不塞假句柄。
             Ok(None) => {
-                // `.prm` 仍要登记它自己的 priority（文件头 aux）——几何走 `PrmTable`，
-                // 排序键走这里，只重排可见对象；`.tan` 在本场景不绘制，priority 未登记（按 0）。
-                match prm_priorities.get(&name.to_ascii_lowercase()) {
-                    Some(&prio) => {
-                        table.insert_with_priority(name, 0, 0, prio);
-                    }
-                    None => {
-                        table.insert(name, 0, 0);
-                    }
+                // `.prm` 仍要登记它自己的 priority（文件头 aux）——几何走 `PrmTable`。
+                // docs/165：`.tan` 的 `CGObj+0x0C` 来自 TAN 头 `+0x14`（原版
+                // `CGTanObj::Load` `sub_62099DE0`：`*((_DWORD *)this + 3) = v20[5]`），
+                // 也登记进来；本层仍不画它的帧（ids=None），但 plan 的排序键 /
+                // 四边形次序与原版一致。其余（未知/读不到）保持 plain insert（按 0）。
+                if let Some(&prio) = prm_priorities.get(&name.to_ascii_lowercase()) {
+                    table.insert_with_priority(name, 0, 0, prio);
+                } else if let Some(prio) = tan_header_priority(assets, name) {
+                    table.insert_with_priority(name, 0, 0, prio);
+                } else {
+                    table.insert(name, 0, 0);
                 }
                 ids.push(None);
                 additive.push(false);
@@ -3592,7 +3699,8 @@ mod tests {
     ///
     /// ★ docs/157：counter 的推进源是 `.rat` 的 `fade_in`/`fade_out` 消息（不是每帧）。
     /// 这里用真 `phscr12.rat`（fade_in=9 / fade_out=23）：两条 scene 同一帧到 fade_in
-    /// ⇒ 两条消息按槽序处理：槽 0 吃掉全局标志，槽 1 的 counter 照样 2→3。
+    /// ⇒ 两条消息按原版队列序处理（docs/161：priority 升序；两者同 priority 6161，
+    /// 退到槽号 tie-break）：槽 0 吃掉全局标志，槽 1 的 counter 照样 2→3。
     #[test]
     fn counter_advances_unconditionally_even_when_global_flag_is_eaten() {
         let Some(assets) = real_assets() else { return };
@@ -3639,6 +3747,75 @@ mod tests {
             "清 RAT 号不等于收对象：才到 fade_in，对象仍挂屏（等 \\RatClear 的 fade_out）"
         );
         assert!(layer.slots[0].scene.is_some());
+    }
+
+    /// ★ docs/161：多槽同帧的 `0x4845` 消费次序 = 原版 CGMan 红黑树中序（priority
+    /// 升序），**不是槽号**。这里故意把**低 priority** 的 rat 放在**高槽号**：
+    ///
+    /// * 槽 0：`phscr12.rat`（priority 6161，fade_in=9）—— 高 priority、低槽号；
+    /// * 槽 1：`pvscr00.rat`（priority 4352，fade_in=25）—— 低 priority、高槽号；
+    ///   预推 16 帧把播放头对齐，使它和槽 0 在同一 tick 到 `fade_in`（第 10 帧）。
+    ///
+    /// `anim_flag=1` 且槽 1 的 ceiling=0（非阻塞 Show 留下的形态：`0 <= counter` 恒真）
+    /// ⇒ **槽 1 的消息先被消费**、吃掉全局标志；槽 0 的 ceiling=1 后到、已无标志可清，
+    /// 必须残留为 1。旧实现按槽号 0→1 消费会得到相反结果（槽 0 先清 anim_flag / ceiling）。
+    #[test]
+    fn same_tick_messages_follow_cgman_tree_priority_not_slot_number() {
+        let Some(assets) = real_assets() else { return };
+        let mut layer = RatLayer::new();
+
+        // 槽 0：高 priority（6161）、低槽号，`\RatShow(0,1,_)` 的形态。
+        let high = scene_for_test(&assets, "phscr12.rat");
+        let Some(high) = high else { return };
+        assert_eq!(high.priority(), 6161, "前提：phscr12.rat priority=6161");
+        assert_eq!(high.rat.rest_tick(), 9, "前提：phscr12 fade_in=9");
+        layer.slots[0].scene = Some(high);
+        layer.slots[0].rat_id = 73;
+        layer.slots[0].ceiling = 1;
+        layer.slots[0].counter = 0;
+
+        // 槽 1：低 priority（4352）、高槽号；预推 16 帧对齐到同一 tick 到 fade_in。
+        let mut low = scene_for_test(&assets, "pvscr00.rat").expect("pvscr00 场景");
+        assert_eq!(low.priority(), 4352, "前提：pvscr00.rat priority=4352");
+        assert_eq!(low.rat.rest_tick(), 25, "前提：pvscr00 fade_in=25");
+        for _ in 0..16 {
+            low.advance(16);
+        }
+        layer.slots[1].scene = Some(low);
+        layer.slots[1].rat_id = 80;
+        layer.slots[1].ceiling = 0;
+        layer.slots[1].counter = 0;
+
+        layer.anim_flag = 1;
+
+        let mut released_on = None;
+        for frame in 1..=40u32 {
+            if layer.tick(16) {
+                released_on = Some(frame);
+                break;
+            }
+            assert_eq!(layer.counter(0), 0, "第 {frame} 帧：槽 0 的 0x4845 还没发");
+            assert_eq!(layer.counter(1), 0, "第 {frame} 帧：槽 1 的 0x4845 还没发");
+        }
+        assert_eq!(
+            released_on,
+            Some(10),
+            "phscr12 第 10 帧到 fade_in；预推 16 帧的 pvscr00 也在第 10 帧到 fade_in"
+        );
+        assert_eq!(layer.counter(0), 1, "槽 0：fade_in 的 0x4845 → counter 0→1");
+        assert_eq!(layer.counter(1), 1, "槽 1：同一 tick 的 0x4845 → counter 0→1（无条件）");
+        assert_eq!(layer.anim_flag(), 0, "全局 anim_flag 被先到的槽 1 吃掉");
+        assert_eq!(
+            layer.ceiling(1),
+            0,
+            "槽 1（priority 4352 先到）：ceiling=0 ≤ counter ⇒ 到点、清 ceiling"
+        );
+        assert_eq!(
+            layer.ceiling(0),
+            1,
+            "槽 0（priority 6161 后到）：anim_flag 已被槽 1 清掉 ⇒ 它的 ceiling=1 必须残留"
+        );
+        assert!(layer.slots[0].scene.is_some() && layer.slots[1].scene.is_some());
     }
 
     /// 非淡出的 `\RatClear(槽,0)`：`ceiling=0`、**不动**全局标志 —— 但两条分支
@@ -4112,12 +4289,12 @@ mod tests {
 
     // ---- docs/152：真 .rat 子对象按资源头 priority 排序（无 GPU，共享 RatScene 路径） ----
 
-    /// 直接读原始资源头取一个 `.prm`/`.t32`/`.tbm` 的 priority —— **独立于**
+    /// 直接读原始资源头取一个 `.prm`/`.t32`/`.tbm`/`.tan` 的 priority —— **独立于**
     /// `TextureTable` / `PrmTable` 的第二份判据（不经过本移植的任何登记函数）。
     ///
     /// * `.t32` / `.tbm` → 贴图头 `+0x08`（`Header::priority`；原版 `CGTexObj::Load` → `CGObj+0x0C`）；
     /// * `.prm` → 文件头 `+0x08`（`PrmFile::aux`；原版 `CPRMObj::Open` → `CGObj+0x0C`）；
-    /// * `.tan` → 本层不绘制（`ids=None`），没有头优先级可谈 → `None`。
+    /// * `.tan` → TAN 头 `+0x14`（原版 `CGTanObj::Load` 写 `CGObj+0x0C`，docs/165）。
     fn raw_header_priority(assets: &Assets, name: &str) -> Option<u32> {
         let ext = name
             .rsplit_once('.')
@@ -4126,7 +4303,7 @@ mod tests {
         let bytes = assets.read_path(name).ok()?;
         match ext.as_str() {
             "prm" => fmt_prm::parse(&bytes).ok().map(|p| p.aux),
-            "tan" => None,
+            "tan" => tan_header_priority(assets, name),
             _ => fmt_image::Header::parse(&bytes).ok().map(|h| h.priority),
         }
     }
@@ -4227,5 +4404,231 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// **真数据回归（docs/165）**：全库 958 个 `.rat` 里只有 2 个 `.tan` 子对象：
+    /// `pxscr00.rat`/`pxbtn01.tan` 与 `cxscr00.rat`/`cxbtn01.tan`（均为数组 index 3、
+    /// buttonID 196 的 ALBUM BGM 播放/暂停按钮，1 帧 49×33 @(253,426)）。
+    ///
+    /// 原版 `CGTanObj::Load`（`sub_62099DE0`）把 TAN 头 `+0x14` 写进 `CGObj+0x0C`
+    /// （机器码 `mov ecx,[edi+14h]; mov [ebx+0Ch],ecx`），所以它的排序主键是
+    /// `0xA130`，不是 0。这里按生产 `scene_from_rat` 同形拼表，断言：
+    /// 1) `tan_header_priority` 从 TAN 头 +0x14 取到 0xA130（`fmt_tan` 同值）；
+    /// 2) `plan_frame_dual_with_prm` 的**全部** quad（含不可见占位）按原始头
+    ///    priority 稳定升序，tan quad 的排序键 = `(0xA130, 3)`；
+    /// 3) 对照：旧的 plain `insert` 不登记 priority → tan quad 排位改变（测得出修复）；
+    /// 4) `RatScene::sprites()` 仍不为 `.tan` 造贴图（`ids = None`），可见数 = plan 可见 quad 数。
+    #[test]
+    fn real_tan_children_register_tan_header_priority_and_plan_order() {
+        let Some(assets) = real_assets() else { return };
+        for (entry, tan_name, want_tan_prio) in [
+            ("pxscr00.rat", "pxbtn01.tan", 0xA130u32),
+            ("cxscr00.rat", "cxbtn01.tan", 0xA130u32),
+        ] {
+            let raw = assets
+                .read_path(entry)
+                .unwrap_or_else(|e| panic!("{entry} 必须可读：{e}"));
+            let rat = fmt_rat::Rat::parse(&raw).expect(".rat 可解析");
+            let names = collect_textures(&rat);
+            let tan_idx = names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(tan_name))
+                .unwrap_or_else(|| panic!("{entry}: {tan_name} 必须在 collect_textures 里"));
+            // 独立读原始字节：TAN 头 +0x14 = priority（不经过 fmt_tan / tan_header_priority）。
+            let tan_raw = assets
+                .read_path(tan_name)
+                .unwrap_or_else(|e| panic!("{tan_name} 必须可读：{e}"));
+            assert_eq!(&tan_raw[..4], b"TAN ", "{tan_name}: magic 是 TAN ");
+            let raw_prio = u32::from_le_bytes(tan_raw[0x14..0x18].try_into().unwrap());
+            assert_eq!(raw_prio, want_tan_prio, "{tan_name}: TAN 头 +0x14 priority");
+            // `fmt_tan::Tan::parse` 是动画解析器：这两个真 `.tan` 的 frameCount=1，
+            // 必须被它拒绝（NotAnAnimation）—— 所以 tan_header_priority 只能直接读头
+            // +0x14（见 helper 文档）；它们的原版 Load/Render 仍然有效（单帧照样画）。
+            assert!(
+                matches!(
+                    fmt_tan::Tan::parse(&tan_raw),
+                    Err(fmt_tan::TanError::NotAnAnimation { frames: 1 })
+                ),
+                "{tan_name}: frameCount=1 的单帧 .tan 不是动画，fmt_tan::Tan::parse 必须拒绝"
+            );
+            assert_eq!(
+                u32::from_le_bytes(tan_raw[0x0C..0x10].try_into().unwrap()),
+                1,
+                "{tan_name}: TAN 头 +0x0C frameCount == 1"
+            );
+            assert_eq!(
+                tan_header_priority(&assets, tan_name),
+                Some(raw_prio),
+                "{tan_name}: tan_header_priority 必须读 TAN 头 +0x14"
+            );
+            assert_eq!(
+                tan_header_priority(&assets, "pxbtn00.t32"),
+                None,
+                "非 .tan 的扩展名必须返回 None（不回退去读贴图头）"
+            );
+            assert_eq!(
+                tan_header_priority(&assets, "__no_such_tan__.tan"),
+                None,
+                "读不到的 .tan 返回 None（调用方退回 plain insert）"
+            );
+            // tan 在 .rat 对象数组里的位置 / buttonID。
+            let tan_src = rat
+                .objects()
+                .iter()
+                .position(|o| o.name.eq_ignore_ascii_case(tan_name))
+                .expect("tan 必须是 .rat 的子对象");
+            assert_eq!(tan_src, 3, "{entry}: {tan_name} 是对象数组 index 3");
+            assert_eq!(
+                rat.objects()[tan_src].button_id, 196,
+                "{entry}: {tan_name} 是 ALBUM BGM 播放/暂停按钮（buttonID 196）"
+            );
+
+            // 与生产 `scene_from_rat` 同形拼表：贴图头 +0x08 / .prm aux / .tan 头 +0x14。
+            let (prm, prm_priorities) = crate::modes::collect_prms(&assets, &names);
+            let mut table = TextureTable::with_capacity(names.len());
+            for name in &names {
+                let ext = name
+                    .rsplit_once('.')
+                    .map(|(_, e)| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if ext == "tan" {
+                    let p = tan_header_priority(&assets, name)
+                        .unwrap_or_else(|| panic!("{entry}/{name}: TAN 头 priority 可读"));
+                    table.insert_with_priority(name, 0, 0, p);
+                } else if let Some(&p) = prm_priorities.get(&name.to_ascii_lowercase()) {
+                    table.insert_with_priority(name, 0, 0, p);
+                } else {
+                    let b = assets
+                        .read_path(name)
+                        .unwrap_or_else(|e| panic!("{entry}/{name} 可读：{e}"));
+                    let h = fmt_image::Header::parse(&b).expect("贴图头可解析");
+                    table.insert_with_priority(name, h.width, h.height, h.priority);
+                }
+            }
+            assert_eq!(
+                table.priority_of(tan_name),
+                Some(want_tan_prio),
+                "{entry}: TextureTable 必须登记 tan 的头 priority"
+            );
+            assert_eq!(table.priority_of(&names[tan_idx]), Some(want_tan_prio));
+
+            let mut scene = scene_like_gpu_without_upload(
+                rat.clone(),
+                table.clone(),
+                prm.clone(),
+                entry,
+            );
+            advance_until_frozen(&mut scene);
+            let (et, lt) = (scene.effect_tick(), scene.loop_tick());
+            let plan = plan_frame_dual_with_prm(&rat, et, lt, &table, &prm);
+
+            // 独立期望：每个 quad 的 key = (原始资源头 priority, source_object) 升序。
+            let raw_prio_of = |name: &str| -> u32 {
+                if name.eq_ignore_ascii_case(tan_name) {
+                    raw_prio
+                } else {
+                    raw_header_priority(&assets, name)
+                        .unwrap_or_else(|| panic!("{entry}/{name}: 原始头读不出 priority"))
+                }
+            };
+            let actual: Vec<usize> = plan.quads.iter().map(|q| q.source_object).collect();
+            let mut keyed: Vec<(u32, usize)> = plan
+                .quads
+                .iter()
+                .map(|q| (raw_prio_of(&names[q.texture]), q.source_object))
+                .collect();
+            keyed.sort();
+            let expected: Vec<usize> = keyed.iter().map(|(_, s)| *s).collect();
+            assert_eq!(
+                actual, expected,
+                "{entry} @ effect={et}/loop={lt}: plan.quads 必须按含 tan 头 priority 的 key 升序"
+            );
+            let tan_pos = actual
+                .iter()
+                .position(|s| *s == tan_src)
+                .unwrap_or_else(|| panic!("{entry}: tan quad 必须在 plan.quads 里（隐形占位）"));
+            assert_eq!(
+                keyed[tan_pos],
+                (want_tan_prio, tan_src),
+                "{entry}: tan quad 的排序键必须是 (TAN 头 +0x14, 对象下标)"
+            );
+
+            // 对照（旧实现）：tan 用 plain insert → priority None → 排序按 0。
+            let mut plain_table = TextureTable::with_capacity(names.len());
+            for name in &names {
+                let ext = name
+                    .rsplit_once('.')
+                    .map(|(_, e)| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if name.eq_ignore_ascii_case(tan_name) {
+                    plain_table.insert(name, 0, 0); // 旧行为：未登记 priority
+                } else if ext == "tan" {
+                    let p = tan_header_priority(&assets, name).expect("另一个 tan");
+                    plain_table.insert_with_priority(name, 0, 0, p);
+                } else if let Some(&p) = prm_priorities.get(&name.to_ascii_lowercase()) {
+                    plain_table.insert_with_priority(name, 0, 0, p);
+                } else {
+                    let b = assets
+                        .read_path(name)
+                        .unwrap_or_else(|e| panic!("{entry}/{name} 可读：{e}"));
+                    let h = fmt_image::Header::parse(&b).expect("贴图头可解析");
+                    plain_table.insert_with_priority(name, h.width, h.height, h.priority);
+                }
+            }
+            assert_eq!(
+                plain_table.priority_of(tan_name),
+                None,
+                "plain insert 不登记 priority（旧缺口的来源）"
+            );
+            let old_plan = plan_frame_dual_with_prm(&rat, et, lt, &plain_table, &prm);
+            let old_order: Vec<usize> = old_plan.quads.iter().map(|q| q.source_object).collect();
+            let old_tan_pos = old_order
+                .iter()
+                .position(|s| *s == tan_src)
+                .expect("旧 plan 里也有 tan quad");
+            assert_ne!(
+                old_tan_pos, tan_pos,
+                "{entry}: 登记 tan priority 必须改变 tan quad 在 plan 中的位次（否则测不出修复）"
+            );
+            assert_ne!(
+                old_order, actual,
+                "{entry}: 旧（未登记）与新（登记 0xA130）的 plan 次序必须不同"
+            );
+
+            // `.tan` 仍没有帧句柄：不进入可见输出（占位 0 面积），可见 sprite 数 = plan 可见 quad 数。
+            assert_eq!(
+                scene.sprites().len(),
+                plan.visible_quads().count(),
+                "{entry}: RatScene::sprites() 仍不画 .tan 占位（ids = None）；可见集合不因 tan priority 登记而增减"
+            );
+        }
+    }
+
+    /// 源码护栏（docs/165）：两个生产加载点（`RatLayer::load_into` 与 `scene_from_rat`）
+    /// 都必须调 `tan_header_priority` 登记 `.tan` 的头部 priority，且 helper 必须从
+    /// TAN 头 `+0x14` 直接读 dword（不是贴图头 / 常量；也不能依赖会拒绝单帧的
+    /// `fmt_tan::Tan::parse`）。
+    #[test]
+    fn production_rat_loaders_register_tan_header_priority() {
+        let src = include_str!("rat_layer.rs");
+        let cut = src
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("rat_layer.rs 里应有 tests 模块");
+        let prod = &src[..cut];
+        assert_eq!(
+            prod.matches("tan_header_priority(assets, ").count(),
+            2,
+            "load_into 与 scene_from_rat 都必须调用 tan_header_priority 登记 .tan priority"
+        );
+        assert!(
+            prod.contains("&bytes[0..4] != b\"TAN \"")
+                && prod.contains("Some(u32::from_le_bytes(bytes[0x14..0x18].try_into().ok()?))"),
+            "tan_header_priority 必须校验 TAN magic 并直接读头 +0x14 的 dword"
+        );
+        assert!(
+            prod.contains("table.insert_with_priority(name, 0, 0, prio);")
+                && prod.contains("tex_table.insert_with_priority(tex_name, 0, 0, prio);"),
+            "两处 tan 登记都必须走 insert_with_priority（plain insert 不登记 priority）"
+        );
     }
 }

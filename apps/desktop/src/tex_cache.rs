@@ -14,8 +14,13 @@
 //!
 //! docs/160 起，`.rat` / title 的 GPU 上传点改走 `Renderer::upload_cached`：
 //! GPU 纹理按同一贴图名共享并带引用计数，命中时只剩一次 map 查找 + refs + 1。
+//! docs/163 起 GPU 侧升级为**常驻 LRU**（缓存自持 1 份引用：场景释放后贴图仍常驻可命中，
+//! 只在 LRU 淘汰 / `clear_cached_textures` / `Renderer` 析构时才真删；默认 64 条 / 64 MiB）。
+//! 其余上传点（`adv/menu`、`rewind_dialog`、`param_win::load_bar`、`auto_layer` / `page_cursor`
+//! 的 `.tan` 帧、`.tan` 帧表、title 光标本体 / ALBUM 放大图、ADV 背景 / 立绘 / 名条 /
+//! 小头像 / 按钮 / 选项框 / 字幕遮罩）也一并接入（见 docs/163 §2）。
 //!
-//! # 所有权：本缓存**不持有任何 GPU 句柄**（GPU 共享表在 `Renderer` 内，docs/160）
+//! # 所有权：本缓存**不持有任何 GPU 句柄**（GPU 常驻缓存在 `Renderer` 内，docs/160 / docs/163）
 //!
 //! * [`CachedImage`] 里没有 `TextureId`，本缓存与 `rt-gfx` 的纹理表没有字段耦合。
 //! * `rat_layer::load_texture` / `title::load::load_one` / `load_t32_with_header`
@@ -25,18 +30,22 @@
 //! * 每个 `RatScene`（以及 `title::load::LoadedScene` / `AlbumBar`）照旧**自己**
 //!   记下自己那次 `upload_cached` 的句柄，并在 `drain_textures()` /
 //!   `collect_texture_ids()` → `free_texture(id)` 时释放**自己那一份**；
-//!   `free_texture` 只在 refs 减到 0 时才真删 GPU 槽位。
-//! * [`clear`] 只清本缓存的 CPU 像素，**不**碰 `Renderer` 的 GPU 共享表：
-//!   后者归各场景的 `free_texture` 引用计数管，不能由 CPU 缓存单方面释放。
+//!   `free_texture` 只减场景自持的那一份：减到 1（只剩缓存自持）时 GPU 贴图与
+//!   `TextureId` 都保留，条目继续常驻可命中；只有 LRU 淘汰 / 清空 / `Renderer` 析构才真删。
+//! * [`clear`] 只清本缓存的 CPU 像素，**不**碰 `Renderer` 的 GPU 常驻缓存：
+//!   后者归各场景的 `free_texture` 引用计数与 `Renderer::clear_cached_textures`
+//!   （在场景都已 drain 的 teardown 时机由持有 `Renderer` 的调用方触发）管，不能由 CPU 缓存
+//!   单方面释放。本模块拿不到 `Renderer`，所以 `clear()` 不会也不能清 GPU 侧。
 //! * 本缓存淘汰（`Arc` 引用计数归零）只会丢掉 CPU 像素，不会碰任何仍在使用的
-//!   GPU 贴图；GPU 共享表的条目归零也只删 GPU 句柄，不回写本缓存。
+//!   GPU 贴图；GPU 常驻缓存的淘汰 / 清空也只删 GPU 句柄，不回写本缓存。
 //! * 若调用方在缓存淘汰后仍持有 `Arc<CachedImage>`（例如正在 `upload`），
 //!   `Arc` 会把它保活到最后一个持有者释放 —— 不存在悬空引用。
 //!
 //! 这是相对原版的**工程差异**（原版没有这层缓存）：原版每个 `CGOBJ` 自己持有
 //! 解码后的贴图对象、`CloseGObj` 才释放；我们用「独立上传 + 共享 CPU 解码结果」
 //! 达到同样的重复解码消除（docs/146）；docs/160 再把「仍在使用的同 key GPU 贴图」
-//! 也共享起来（引用计数），原版无此共享（每个 `CGTexObj` 各自一份纹理）。
+//! 也共享起来（引用计数），docs/163 再把「无人使用的同 key GPU 贴图」常驻到有界 LRU 里；
+//! 原版无此共享（每个 `CGTexObj` 各自一份纹理）。像素内容不变、绘制结果不变。
 //!
 //! # 边界
 //!
@@ -47,6 +56,9 @@
 //! * 进程级单例由 [`decode_image`] 使用；[`DecodedTextureCache`] 本身是普通
 //!   结构体，可在测试里独立构造（不碰全局状态）。[`clear`] 在 `release_gpu`
 //!   时清空进程级缓存（真正释放 CPU 像素）。
+//! * GPU key（[`gpu_cache_key`]）与 CPU key 同一规则（小写贴图名 + 非默认解码选项后缀）；
+//!   `.tan` 多帧的 GPU key 是 `小写名字#tan{帧号}`（[`tan_frame_gpu_key`]），与嵌入首帧的
+//!   按名 key 不冲突，也保证同场景里每一帧句柄互不相同、每次 acquire 恰好配一次 release。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -279,6 +291,35 @@ fn cache_key(name: &str, options: fmt_image::DecodeOptions) -> String {
     } else {
         format!("{lower}#tbm16={:?}", options.tbm16)
     }
+}
+
+/// GPU 常驻缓存（`Renderer::upload_cached`）的 key：与 [`cache_key`] **同一规则** ——
+/// 贴图名 ASCII 小写；默认 `DecodeOptions` 就是小写名；显式非默认选项加
+/// `#tbm16=…` 后缀。GPU 与 CPU 两层共用这套 key，`name#tbm16=Rgb555` 不会与默认解码
+/// 共用同一张 GPU 贴图（docs/160 §7.4 / docs/163）。
+pub(crate) fn gpu_cache_key(name: &str, options: fmt_image::DecodeOptions) -> String {
+    cache_key(name, options)
+}
+
+/// `.tan` 多帧动画第 `frame` 帧的 GPU 缓存 key：`小写名字#tan{帧号}`（docs/163）。
+///
+/// 同一个 `.tan` 的每帧像素不同，不能只用贴图名；嵌入首帧走的是按名 key（`name`），
+/// 所以帧 key 必须与它、以及同名字的其他资源都不碰撞。`#tan{i}` 后缀对真实文件名不可能
+/// 出现，因此「场景的 `ids` / 变体 id」与「`tan_anims` 帧 id」永远是不同句柄，
+/// `collect_texture_ids` 的去重不会吞掉任何一次 acquire。
+pub(crate) fn tan_frame_gpu_key(name: &str, frame: usize) -> String {
+    format!("{}#tan{}", name.to_ascii_lowercase(), frame)
+}
+
+/// 从 `*Image::full_path`（`dat\\gadatNNN.pak+<entry>`）里取容器内条目名，作为 GPU key 的
+/// 贴图名部分（docs/163）。没有 `+` 时原样返回。`bg` / `place` / `face` / `portrait`
+/// 的解码结果结构只存 `full_path`，用条目名（而不是整条带容器号的路径）才能与
+/// `tex_cache` 的 CPU key / 其它按名字上传的调用方共用同一张 GPU 贴图。
+pub(crate) fn entry_name_from_full_path(full_path: &str) -> &str {
+    full_path
+        .rsplit_once('+')
+        .map(|(_, entry)| entry)
+        .unwrap_or(full_path)
 }
 
 /// 真正走 `read_path + Header::parse + Surface::decode` 的那一半（**不经缓存**）。
@@ -760,24 +801,157 @@ mod tests {
         &rest[..end]
     }
 
-    /// docs/160 源码护栏（无 GPU）：`.rat` / title 静态贴图的上传点必须走
-    /// `Renderer::upload_cached`，且不得残留旧的独立 `renderer.upload(...)`；
-    /// `.tan` 多帧帧表保持旧的 `upload`（帧没有按名的唯一 key，原因见 docs/160 §4）。
-    ///
-    /// 真正的 GPU 行为由 `rt-gfx` 的 `UploadCache` 纯逻辑单测钉住；这里钉的是
-    /// 「桌面端真的把这两个热点接到了那套 API 上」。
+    /// 取一个 `impl` 内方法的方法体（以 4 空格缩进的 `}` 结束）。docs/163 源码护栏用。
+    fn method_body<'a>(src: &'a str, header: &str) -> &'a str {
+        let start = src
+            .find(header)
+            .unwrap_or_else(|| panic!("源码里缺少 {header}"));
+        let rest = &src[start..];
+        let end = rest
+            .find("\n    }\n")
+            .unwrap_or_else(|| panic!("找不到 {header} 的方法体结尾"));
+        &rest[..end]
+    }
+
+    /// 取 `src` 中 `start` 之后、`end` 之前的片段（源码护栏用）。
+    fn between<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
+        let s = src
+            .find(start)
+            .unwrap_or_else(|| panic!("源码里缺少起始标记 {start}"));
+        let rest = &src[s..];
+        let e = rest
+            .find(end)
+            .unwrap_or_else(|| panic!("源码里缺少结束标记 {end}"));
+        &rest[..e]
+    }
+
+    // -----------------------------------------------------------------------
+    // docs/163：常驻 GPU 上传缓存（无 GPU 测试）
+    // -----------------------------------------------------------------------
+
+    /// 纯 CPU 模拟：场景持有 → 释放 → 再次 `upload_cached` 必须命中同一 `TextureId`、
+    /// 不触发新上传（`misses` 不增、fake sink 的 upload 计数不增）。这正是 docs/163 的
+    /// 验收口径；`Renderer` 需要真 GPU，这里驱动它内部同一张纯逻辑表 `rt_gfx::UploadCache`。
+    #[test]
+    fn resident_upload_cache_hits_after_scene_release_without_new_upload() {
+        use rt_gfx::{ReleaseOutcome, TextureId, UploadCache};
+        // fake sink：每真正上传一次就给新 id 并 +1（等价于 Renderer::upload_raw 被调用）。
+        let mut next_upload = 0u32;
+        let upload = |cache: &mut UploadCache,
+                      key: &str,
+                      bytes: usize,
+                      next: &mut u32|
+         -> TextureId {
+            if let Some(id) = cache.acquire(key) {
+                return id;
+            }
+            assert!(cache.admits(bytes), "测试夹具只收能进缓存的图");
+            let id = TextureId(*next);
+            *next += 1;
+            let _ = cache.insert_new(key, id, bytes);
+            id
+        };
+
+        let mut cache = UploadCache::with_limits(8, 1024 * 1024);
+        // 场景 A 第一次加载：上传 1 次，refs = 缓存 1 + 场景 1。
+        let first = upload(&mut cache, "pveff00.t32", 64 * 64 * 4, &mut next_upload);
+        assert_eq!(next_upload, 1);
+        assert_eq!(cache.refs("pveff00.t32"), Some(2));
+        // 场景 A 退场 drain → free_texture 一次：只减到缓存自持 1 份，不真删。
+        assert_eq!(cache.release(first), ReleaseOutcome::StillReferenced(1));
+        assert!(cache.is_resident(first), "场景释放后条目仍常驻可命中");
+        assert_eq!(cache.counters(), (0, 1, 0));
+        // 场景 B（顺序加载同一张图 / 另一张 .rat）再次加载：同一 id、零新上传。
+        let second = upload(&mut cache, "PVEFF00.T32", 64 * 64 * 4, &mut next_upload);
+        assert_eq!(second, first, "释放后再 upload_cached 必须命中同一 TextureId");
+        assert_eq!(next_upload, 1, "不得再真正上传一次");
+        assert_eq!(cache.refs("pveff00.t32"), Some(2));
+        assert_eq!(cache.counters(), (1, 1, 0), "1 次命中 / 1 次 miss / 0 淘汰");
+
+        // 两个场景同时持有也共享（refs 3 → 逐个释放）；多释放一次不会把缓存自持那份减掉。
+        let third = upload(&mut cache, "pveff00.t32", 64 * 64 * 4, &mut next_upload);
+        assert_eq!(third, first);
+        assert_eq!(cache.refs("pveff00.t32"), Some(3));
+        assert_eq!(cache.release(second), ReleaseOutcome::StillReferenced(2));
+        assert_eq!(cache.release(third), ReleaseOutcome::StillReferenced(1));
+        assert_eq!(cache.release(first), ReleaseOutcome::NotHeld);
+        assert!(cache.is_resident(first));
+        assert_eq!(next_upload, 1);
+
+        // 只有显式清空（teardown）才真删；之后同 key 重新上传得到新 id。
+        assert_eq!(cache.clear(), vec![first]);
+        assert!(!cache.is_cached(first));
+        let fourth = upload(&mut cache, "pveff00.t32", 64 * 64 * 4, &mut next_upload);
+        assert_ne!(fourth, first, "clear 后旧 TextureId 不得复用");
+        assert_eq!(next_upload, 2);
+    }
+
+    /// `upload_cached` / `.tan` 帧 / 图形的 GPU key 规则（纯逻辑）：
+    /// key 必须纳入解码选项（默认 → 小写名；非默认 → `#tbm16=…`），与 CPU 解码缓存 key 逐字一致；
+    /// `.tan` 帧 key 带帧号、与按名 key 不碰撞。
+    #[test]
+    fn gpu_cache_keys_match_cpu_keys_and_tan_frames_are_distinct() {
+        use fmt_image::{DecodeOptions, Tbm16Layout};
+        // 默认选项：小写贴图名（与 tex_cache 的 CPU key 相同）。
+        assert_eq!(
+            gpu_cache_key("PVEFF00.T32", DecodeOptions::default()),
+            "pveff00.t32"
+        );
+        assert_eq!(
+            gpu_cache_key("PVEFF00.T32", DecodeOptions::default()),
+            cache_key("PVEFF00.T32", DecodeOptions::default())
+        );
+        // 非默认选项：带 `#tbm16=Rgb555` 后缀，不会与默认解码串同一张 GPU 贴图。
+        let rgb555 = DecodeOptions::with_tbm16(Tbm16Layout::Rgb555);
+        assert_ne!(rgb555, DecodeOptions::default());
+        assert_eq!(
+            gpu_cache_key("Pjbk005i.TBM", rgb555),
+            "pjbk005i.tbm#tbm16=Rgb555"
+        );
+        assert_eq!(
+            gpu_cache_key("Pjbk005i.TBM", rgb555),
+            cache_key("Pjbk005i.TBM", rgb555)
+        );
+        assert_ne!(
+            gpu_cache_key("Pjbk005i.TBM", rgb555),
+            gpu_cache_key("Pjbk005i.TBM", DecodeOptions::default()),
+            "Rgb555 与默认解码必须用不同 GPU key"
+        );
+        // `.tan` 多帧：每帧独立 key，且不等于按名 key（嵌入首帧）。
+        let base = gpu_cache_key("PABTN03L.TAN", DecodeOptions::default());
+        let f0 = tan_frame_gpu_key("PABTN03L.TAN", 0);
+        let f1 = tan_frame_gpu_key("PABTN03L.TAN", 1);
+        assert_eq!(f0, "pabtn03l.tan#tan0");
+        assert_ne!(f0, f1);
+        assert_ne!(f0, base);
+        assert_ne!(f1, base);
+        // full_path → 容器条目名（bg/place/face 的 key 只取 `+` 后的条目名）。
+        assert_eq!(
+            entry_name_from_full_path("dat\\gadat030.pak+pjbk005i.tbm"),
+            "pjbk005i.tbm"
+        );
+        assert_eq!(entry_name_from_full_path("Paf01_01.t32"), "Paf01_01.t32");
+    }
+
+    /// 源码护栏（无 GPU）：docs/163 起，所有「静态 / 离散切换」的正式游戏上传点都必须走
+    /// `renderer.upload_cached(...)`，不得残留旧的独立 `renderer.upload(...)`。
+    /// 逐帧变的画布 / 影片仍 `upload` + `update_texture`；`.tan` 帧用带帧号的 key。
     #[test]
     fn gpu_upload_points_use_upload_cached_source_guard() {
+        fn assert_no_plain_upload(body: &str, who: &str) {
+            assert!(
+                !body.contains("renderer.upload("),
+                "{who} 仍残留旧的独立 renderer.upload(（会绕开常驻缓存 / 引用计数）"
+            );
+        }
+
         let rat_layer = include_str!("modes/adv/rat_layer.rs");
         let load_texture = free_fn_body(rat_layer, "fn load_texture(");
         assert!(
             load_texture.contains("renderer.upload_cached(name, &img.surface)"),
             "rat_layer::load_texture 必须走 upload_cached（RatLayer 16 槽与 scene_from_rat 共用）"
         );
-        assert!(
-            !load_texture.contains("renderer.upload(&img.surface)"),
-            "rat_layer::load_texture 仍残留旧的独立 upload（会绕开引用计数）"
-        );
+        assert_no_plain_upload(load_texture, "rat_layer::load_texture");
 
         let title_load = include_str!("modes/title/load.rs");
         let load_one = free_fn_body(title_load, "fn load_one(");
@@ -785,29 +959,283 @@ mod tests {
             load_one.contains("renderer.upload_cached(name, &surface)"),
             "title::load::load_one 必须走 upload_cached"
         );
-        assert!(
-            !load_one.contains("renderer.upload(&surface)"),
-            "title::load::load_one 仍残留旧的独立 upload"
-        );
+        assert_no_plain_upload(load_one, "title::load::load_one");
         let with_header = free_fn_body(title_load, "pub(super) fn load_t32_with_header(");
         assert!(
             with_header.contains("renderer.upload_cached(name, &img.surface)"),
             "title::load::load_t32_with_header（AlbumBar 数字/曲名/缩略图）必须走 upload_cached"
         );
-        assert!(
-            !with_header.contains("renderer.upload(&img.surface)"),
-            "title::load::load_t32_with_header 仍残留旧的独立 upload"
-        );
+        assert_no_plain_upload(with_header, "title::load::load_t32_with_header");
 
-        // `.tan` 多帧帧表：每帧像素不同、名字不带帧号，不能按贴图名共享；保持独立 upload。
+        // `.tan` 多帧帧表（docs/163）：逐帧 `upload_cached(tan_frame_gpu_key(name, index), &surf)`。
         let tan_anim = free_fn_body(title_load, "fn load_tan_anim(");
         assert!(
-            tan_anim.contains("renderer.upload(&surf)"),
-            ".tan 多帧帧表必须保持旧的独立 upload（未接点，docs/160 §4）"
+            tan_anim.contains("tan_frame_gpu_key(name, index)"),
+            ".tan 多帧帧表的 key 必须带帧号（tan_frame_gpu_key）"
         );
         assert!(
-            !tan_anim.contains("upload_cached"),
-            ".tan 帧表不得接按贴图名共享的 upload_cached"
+            tan_anim.contains("renderer.upload_cached(&key, &surf)"),
+            ".tan 多帧帧表必须走 upload_cached"
+        );
+        assert_no_plain_upload(tan_anim, "title::load::load_tan_anim");
+        assert!(
+            tan_anim.contains("frames.iter().enumerate()"),
+            ".tan 帧表必须带帧号枚举"
+        );
+
+        let param_win = include_str!("modes/adv/param_win.rs");
+        let load_bar = free_fn_body(param_win, "fn load_bar(");
+        assert!(
+            load_bar.contains("renderer.upload_cached(&key, &image.surface)"),
+            "param_win::load_bar 必须走 upload_cached"
+        );
+        assert_no_plain_upload(load_bar, "param_win::load_bar");
+
+        for (file, label) in [
+            (include_str!("modes/adv/auto_layer.rs"), "adv/auto_layer.rs"),
+            (include_str!("modes/adv/page_cursor.rs"), "adv/page_cursor.rs"),
+        ] {
+            let load_one = free_fn_body(file, "fn load_one(");
+            assert!(
+                load_one.contains("tan_frame_gpu_key(name, index)"),
+                "{label}::load_one 的 .tan 帧 key 必须带帧号"
+            );
+            assert!(
+                load_one.contains("renderer.upload_cached(&key, &surf)"),
+                "{label}::load_one 必须走 upload_cached"
+            );
+            assert_no_plain_upload(load_one, label);
+            assert!(
+                file.contains("pub(crate) fn drain_textures(&mut self) -> Vec<TextureId>"),
+                "{label} 必须提供 drain_textures 交出 `.tan` 帧句柄"
+            );
+        }
+
+        let menu = include_str!("modes/adv/menu.rs");
+        let menu_load = free_fn_body(menu, "fn load_texture(");
+        assert!(
+            menu_load.contains("renderer.upload_cached(name, &img.surface)"),
+            "adv/menu::load_texture 必须走 upload_cached"
+        );
+        assert_no_plain_upload(menu_load, "adv/menu::load_texture");
+        // 释放配对：MenuScene::release_gpu 只遍历 owned（每个 acquire 恰好一次 free）。
+        let menu_release = method_body(menu, "    fn release_gpu(&self, renderer: &mut Renderer) {");
+        assert!(
+            menu_release.contains("for &id in &self.owned"),
+            "MenuScene::release_gpu 必须按 owned 释放"
+        );
+        assert!(
+            !menu_release.contains("variant_ids"),
+            "MenuScene::release_gpu 不得再遍历 variant_ids（会重复 free）"
+        );
+        // 两个成功 load 点都必须登记 owned（names 循环 + 变体循环各一处）。
+        assert_eq!(
+            menu.matches("owned.push(id);").count(),
+            2,
+            "menu::load_menu 两次成功 load 都必须 owned.push(id)（一次 acquire 一条）"
+        );
+
+        let rewind = include_str!("modes/adv/rewind_dialog.rs");
+        let dialog_load = free_fn_body(rewind, "fn load_texture(");
+        assert!(
+            dialog_load.contains("renderer.upload_cached(name, &img.surface)"),
+            "adv/rewind_dialog::load_texture 必须走 upload_cached"
+        );
+        assert_no_plain_upload(dialog_load, "adv/rewind_dialog::load_texture");
+        let dialog_release =
+            method_body(rewind, "    fn release_gpu(&self, renderer: &mut Renderer) {");
+        assert!(
+            dialog_release.contains("for &id in &self.owned"),
+            "DialogScene::release_gpu 必须按 owned 释放"
+        );
+        assert!(
+            !dialog_release.contains("variant_ids"),
+            "DialogScene::release_gpu 不得再遍历 variant_ids（会重复 free）"
+        );
+        assert_eq!(
+            rewind.matches("owned.push(id);").count(),
+            2,
+            "rewind_dialog::load_dialog 两次成功 load 都必须 owned.push(id)"
+        );
+
+        let title_state = include_str!("modes/title/state.rs");
+        let album_zoom_load =
+            free_fn_body(title_state, "fn load_texture(name: &str, renderer: &mut Renderer)");
+        assert!(
+            album_zoom_load.contains("renderer.upload_cached(name, &image.surface)"),
+            "title/state::load_texture（ALBUM 放大图）必须走 upload_cached"
+        );
+        assert_no_plain_upload(album_zoom_load, "title/state::load_texture");
+
+        let cursor_layer = include_str!("modes/title/cursor_layer.rs");
+        assert!(
+            cursor_layer.contains("renderer.upload_cached(resource, &surface)"),
+            "title/cursor_layer 的窗口级光标静态贴图必须走 upload_cached"
+        );
+
+        // ADV 主体（impl AdvScene 内的方法）：逐个取方法体断言。
+        let adv = include_str!("modes/adv/mod.rs");
+        for (header, needle, label) in [
+            (
+                "fn push_overlay(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer)",
+                "renderer.upload_cached(&key, &surf)",
+                "push_overlay",
+            ),
+            (
+                "fn push_background(",
+                "renderer.upload_cached(&key, &img.surface)",
+                "push_background",
+            ),
+            (
+                "fn render_portrait(&mut self, slot: usize, face_id: u32, renderer: &mut Renderer)",
+                "renderer.upload_cached(&key, &surf)",
+                "render_portrait",
+            ),
+            (
+                "fn push_buttons(",
+                "renderer.upload_cached(&resource, &image.surface)",
+                "push_buttons",
+            ),
+            (
+                "fn push_cursor(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer)",
+                "renderer.upload_cached(&resource, &image.surface)",
+                "push_cursor",
+            ),
+            (
+                "fn push_place(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer)",
+                "renderer.upload_cached(&key, &img.surface)",
+                "push_place",
+            ),
+            (
+                "fn push_choice(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer)",
+                "renderer.upload_cached(res, &image.surface)",
+                "push_choice",
+            ),
+            (
+                "fn render_miniface(&mut self, face_id: u32, renderer: &mut Renderer)",
+                "renderer.upload_cached(&key, &img.surface)",
+                "render_miniface",
+            ),
+        ] {
+            let body = method_body(adv, header);
+            assert!(
+                body.contains(needle),
+                "AdvScene::{label} 必须走 upload_cached（期望 {needle}）"
+            );
+            assert_no_plain_upload(body, label);
+        }
+        // 背景 / 立绘 / 名条 / 小头像已不再原地 `update_texture`（缓存句柄不可覆盖）：
+        // 它们在 `upload_cached` 之前 free 旧槽句柄，旧图退回常驻缓存。
+        for (header, label) in [
+            ("fn push_background(", "push_background"),
+            (
+                "fn render_portrait(&mut self, slot: usize, face_id: u32, renderer: &mut Renderer)",
+                "render_portrait",
+            ),
+            (
+                "fn push_place(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer)",
+                "push_place",
+            ),
+            (
+                "fn render_miniface(&mut self, face_id: u32, renderer: &mut Renderer)",
+                "render_miniface",
+            ),
+        ] {
+            let body = method_body(adv, header);
+            assert!(
+                !body.contains("renderer.update_texture("),
+                "AdvScene::{label} 已改走 upload_cached，不得再对缓存句柄调 update_texture"
+            );
+        }
+
+        // 释放配对 + teardown 清缓存时机（docs/163）。
+        let release_gpu = method_body(adv, "fn release_gpu(&mut self, renderer: &mut Renderer) {");
+        assert!(
+            release_gpu.contains("self.menu.release_gpu(renderer)"),
+            "AdvScene::release_gpu 必须按 Menu::release_gpu（owned）释放菜单贴图，而不是遍历 sprites()"
+        );
+        assert!(
+            !release_gpu.contains("for s in self.menu.sprites()"),
+            "旧 `menu.sprites()` 释放循环会漏 / 重复 free，不得残留"
+        );
+        let page_drain = release_gpu
+            .find("self.page_cursor.drain_textures()")
+            .expect("AdvScene::release_gpu 必须交出 page_cursor 的 .tan 帧句柄");
+        let auto_drain = release_gpu
+            .find("self.auto_layer.drain_textures()")
+            .expect("AdvScene::release_gpu 必须交出 auto_layer 的 .tan 帧句柄");
+        let clear_gpu = release_gpu
+            .find("renderer.clear_cached_textures()")
+            .expect("AdvScene::release_gpu 必须清空常驻 GPU 上传缓存");
+        let clear_cpu = release_gpu
+            .find("crate::tex_cache::clear()")
+            .expect("AdvScene::release_gpu 必须清 CPU 解码缓存");
+        assert!(
+            page_drain < clear_gpu && auto_drain < clear_gpu && clear_gpu < clear_cpu,
+            "顺序必须是 逐条 free（含 page_cursor/auto_layer）→ clear_cached_textures → tex_cache::clear"
+        );
+        assert!(
+            release_gpu.contains("renderer.free_texture(id);"),
+            "release_gpu 必须逐条 free_texture 归还场景那份引用"
+        );
+
+        let reset = method_body(adv, "fn reset_presentation_for_new_adv_node(&mut self) {");
+        let pc_drain = reset
+            .find("self.page_cursor.drain_textures()")
+            .expect("旧 ADV 节点重置必须用 drain_textures 收回 PageCursor 帧句柄");
+        let al_drain = reset
+            .find("self.auto_layer.drain_textures()")
+            .expect("旧 ADV 节点重置必须用 drain_textures 收回 AutoLayer 帧句柄");
+        let pc_new = reset
+            .find("self.page_cursor = page_cursor::PageCursor::new();")
+            .expect("重置后重建 PageCursor");
+        assert!(
+            pc_drain < pc_new && al_drain < pc_new,
+            "必须先 drain 旧帧句柄（进 retired_textures）再替换播放器，否则引用泄漏"
+        );
+        assert!(
+            reset.contains("self.retired_textures"),
+            "drain 出来的帧句柄必须进 retired_textures，等下一次 sprites()/release_gpu free"
+        );
+
+        // title 换阶段 / 回标题（title/mod.rs）：所有已 drain 的退出路径都要清 GPU 常驻缓存；
+        // `OverlayBackToAdv`（挂起的 ADV 还要回来）不得清。
+        let title_mod = include_str!("modes/title/mod.rs");
+        assert_eq!(
+            title_mod.matches("renderer.clear_cached_textures();").count(),
+            4,
+            "title/mod.rs 恰有 4 处 clear_cached_textures：StartAdv×2、OverlayLoadSave、OverlayToTitle"
+        );
+        let back = between(
+            title_mod,
+            "PhaseTransition::OverlayBackToAdv => {",
+            "PhaseTransition::OverlayLoadSave {",
+        );
+        assert!(
+            !back.contains("clear_cached_textures"),
+            "OverlayBackToAdv 后挂起的 ADV 还要用同一批贴图，不得清 GPU 常驻缓存"
+        );
+        let to_title = between(
+            title_mod,
+            "PhaseTransition::OverlayToTitle { sfx } => {",
+            "PhaseTransition::AdvToTitle => {",
+        );
+        assert!(
+            to_title.contains("renderer.clear_cached_textures();"),
+            "OverlayToTitle（ADV 与叠层都已 release）必须清 GPU 常驻缓存"
+        );
+        let start_adv_region = between(
+            title_mod,
+            "if let Some(loaded) = state.take_loaded_save() {",
+            "PhaseTransition::OpenAdvOverlay { request } => {",
+        );
+        assert!(
+            start_adv_region.matches("renderer.clear_cached_textures();").count() >= 2,
+            "title → ADV 的两条 StartAdv 退出路径（读档 / 新游戏）都必须清 GPU 常驻缓存"
+        );
+        assert!(
+            start_adv_region.contains("state.release_gpu(renderer);"),
+            "StartAdv 必须先 state.release_gpu 再 clear_cached_textures"
         );
     }
 }
