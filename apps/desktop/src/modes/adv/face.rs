@@ -92,6 +92,7 @@
 //! 4368 也正好等于 `TALK_WIN`，与「小头像和对话框同一层」的直觉一致。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::assets_source::Assets;
 
@@ -140,7 +141,8 @@ pub struct MinifaceImage {
     /// 取错了容器还是取错了条目。
     pub full_path: String,
     /// 解码后的 RGBA8 画布（实测 102×120，直通 alpha）。
-    pub surface: fmt_image::Surface,
+    /// docs/154 起是进程级解码 LRU 里共享的 `Arc`（`Clone` 不再拷 49 KB 像素）。
+    pub surface: Arc<fmt_image::Surface>,
     /// T32 头自带的绘制坐标 `(pos_x, pos_y)`（F1：优先使用头内坐标，居中仅作 fallback）。
     pub pos: Option<(i32, i32)>,
 }
@@ -407,6 +409,17 @@ pub fn load_miniface(
     table: &FaceTable,
     face_id: u32,
 ) -> Result<MinifaceImage, FaceMissing> {
+    // 整个「取图 + 解码」在进程级缓存的同一把锁内（docs/154）；测试可注入独立缓存。
+    crate::tex_cache::with_cache(|cache| load_miniface_in(cache, assets, table, face_id))
+}
+
+/// [`load_miniface`] 的缓存注入版（测试用独立缓存数 miss/hit；生产走进程级单例）。
+fn load_miniface_in(
+    cache: &mut crate::tex_cache::DecodedTextureCache,
+    assets: &Assets,
+    table: &FaceTable,
+    face_id: u32,
+) -> Result<MinifaceImage, FaceMissing> {
     let key = format!("{face_id:03}");
     let Some(name) = table.lookup(face_id) else {
         return Err(FaceMissing::NoKey(key));
@@ -422,14 +435,24 @@ pub fn load_miniface(
         });
     }
 
-    let bytes = match assets.read_path(name) {
-        Ok(b) => b,
-        Err(_) => {
-            // 表里有、容器里没有 —— 实测 21 条（含 667）
+    // docs/154：解码走进程级 LRU；命中时不再 read_path / Header::parse / decode。
+    let image = match crate::tex_cache::decode_image_into_detailed(
+        cache,
+        assets,
+        name,
+        fmt_image::DecodeOptions::default(),
+    ) {
+        Ok(image) => image,
+        // 表里有、容器里没有 —— 实测 21 条（含 667）
+        Err(crate::tex_cache::DecodeFailure::Read(_)) => {
             return Err(FaceMissing::NoAsset {
                 name: name.to_string(),
                 full_path,
             });
+        }
+        Err(crate::tex_cache::DecodeFailure::Header(e))
+        | Err(crate::tex_cache::DecodeFailure::Pixels(e)) => {
+            return Err(FaceMissing::Decode(e));
         }
     };
 
@@ -441,11 +464,8 @@ pub fn load_miniface(
         )));
     }
 
-    let pos = fmt_image::Header::parse(&bytes)
-        .ok()
-        .map(|hdr| (hdr.pos_x, hdr.pos_y));
-    let surface =
-        fmt_image::Surface::decode(&bytes).map_err(|e| FaceMissing::Decode(format!("{e}")))?;
+    let pos = Some(image.origin);
+    let surface = Arc::clone(&image.surface);
 
     // 结构自校验：实测 282/282 可达样本全是 T32 + 102×120。
     // 不是的话说明「小头像在 gadat031、恒 102×120」这条前提出了问题，
@@ -1179,5 +1199,27 @@ mod tests {
         a.read_path(FACE_TABLE)
             .ok()
             .and_then(|b| FaceTable::parse(&b).ok())
+    }
+
+    /// docs/154：同一张小头像第二次 `load_miniface_in` 命中解码 LRU（同一 `Arc`、miss 不增）。
+    #[test]
+    fn real_second_load_miniface_hits_decode_cache() {
+        let Some(t) = real_table() else { return };
+        let Some(assets) = real_assets() else { return };
+        let mut cache = crate::tex_cache::DecodedTextureCache::with_defaults();
+        let a = load_miniface_in(&mut cache, &assets, &t, 1).expect("MINIFACE 1");
+        let s1 = cache.stats();
+        assert_eq!((s1.misses, s1.hits, s1.entries), (1, 0, 1), "首次必须真解码一次");
+        let b = load_miniface_in(&mut cache, &assets, &t, 1).expect("MINIFACE 1 again");
+        let s2 = cache.stats();
+        assert!(
+            Arc::ptr_eq(&a.surface, &b.surface),
+            "第二次同一张 MINIFACE 必须命中缓存（同一个 Arc，不再 read+decode）"
+        );
+        assert_eq!(s2.misses, s1.misses, "第二次不得再 miss");
+        assert_eq!(s2.hits, s1.hits + 1);
+        assert_eq!((a.surface.width, a.surface.height), (MINIFACE_WIDTH, MINIFACE_HEIGHT));
+        assert_eq!(a.pos, b.pos, "头内坐标（origin）也必须原样来自缓存项");
+        assert_eq!(a.full_path, b.full_path);
     }
 }

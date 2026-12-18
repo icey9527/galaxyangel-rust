@@ -136,7 +136,24 @@ pub struct MapWindows {
 /// 一个按钮（`BLOCKn` 的 `%03d` 组；`i` 是 0..BTNMAX-1）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MapButton {
-    /// `000+i`：整型标志（bit 含义未读全；M1 只用 `& 4` 判断「空槽/禁用」）。
+    /// `000+i`：整型标志。M5 按原版机器码核清（都被 `0x401F00/0x402130/0x4023F0/
+    /// 0x4024B0/0x4029F0/0x402750/0x410CA0` 使用）：
+    ///
+    /// | 位 | 语义 | 机器码证据 |
+    /// |---|---|---|
+    /// | `0x1` | 命中走 `0x402070` 的 `200+i` 矩形（否则 `CGMan::PtCanClick` + `100/200/400` 反查） | `0x401E9D`/`0x401FE1` |
+    /// | `0x2` | 悬停时也画 `400+i` | `0x402277`（`sub_402130`） |
+    /// | `0x4` | 禁用：只画 `300+i`（`b`），不可悬停/点击/键盘跳过 | `0x40216B` 等 |
+    /// | `0x8` | 非悬停 / 禁用时也画 `400+i` | `0x402341` |
+    /// | `0x10` | 禁用时仍保留 `100+i` 常态图（`ShowSlot` 非悬停分支的 `flags & 0x10`） | `0x4021CE` |
+    /// | `0x20` | **本 EXE 无消费者**（真实 block 按钮置位；`0x402130`/`0x401CD0`/`0x402750` 都不读） | 全函数枚举见 docs/153 |
+    /// | `0x40` | 点击音在**按下**时播（`0x4023F0`）；Map 类 `0x410CA0` 仍只在状态 6 进淡出 → 不是 mouse-down 立即确认 | `0x402441`/`0x410D42` |
+    /// | `0x80` | 静音：抑制 `sub_402DB0` 悬停/点击音 | `0x401D39`/`0x402484`/`0x402539`/`0x4027CF` |
+    /// | `0x100..0x800` | `sub_402750` 鼠标吸附目标象限（左/右半、上/下半、四分之一） | `0x40275xx` 伪 C 1232-1274 |
+    /// | `0x8000_0000` | 隐藏：四层全 `Show(0)`；键盘导航跳过（`flags & 0x80000004`） | `0x402183`/`0x402291`/`0x4026B7` |
+    /// | 高 16 位 | 真实数据里换块按钮 0..3 = 目标块号（与按钮下标相同）；**原版代码未读**（`0x410CA0` 用返回下标直接当块号） | 见 docs/153 §flags |
+    ///
+    /// 旧的「`300+i` = 按下态图」说法是误读：`300+i` 是禁用 `b` 层，pressed 4/5/6 不切图。
     pub flags: u32,
     /// `100+i`/`200+i`/`300+i`/`400+i`。
     /// M1 实证：`1xx`=常态、`2xx`=悬停（`f`），缺 `1xx` 的静态按钮用 `3xx`；
@@ -147,6 +164,38 @@ pub struct MapButton {
 }
 
 impl MapButton {
+    /// `flags & 1`：命中先走 `sub_402070` 的 `200+i` 矩形（`sub_401F00` 循环只处理开头连续的
+    /// `&1` 按钮；遇到第一个 `&1==0` 的按钮即改为 `PtCanClick` 对象命中）。
+    pub const fn rect_hit_by_flag(&self) -> bool {
+        self.flags & 1 != 0
+    }
+    /// `flags & 4`：禁用（`b` 层 `300+i`）。
+    pub const fn is_disabled_by_flag(&self) -> bool {
+        self.flags & 4 != 0
+    }
+    /// `flags & 0x80000000`：隐藏（四层全 `Show(0)`，键盘导航跳过）。
+    pub const fn is_hidden_by_flag(&self) -> bool {
+        self.flags & 0x8000_0000 != 0
+    }
+    /// `flags & 0x80`：静音（`sub_402DB0` 的悬停/点击系统音被抑制）。
+    pub const fn is_sfx_muted_by_flag(&self) -> bool {
+        self.flags & 0x80 != 0
+    }
+    /// `flags & 0x40`：点击音改在鼠标按下时播（`0x4023F0`），松开时不再播（`0x4024B0`）。
+    /// 注意：Map 类 `0x410CA0` 进入 phase 3 的条件是 `this[13]==6`（`0x410D42`），
+    /// 而 `0x40` 只在状态 4 让 `sub_401DF0` 有返回；所以它在 map 里**不等于** mouse-down 确认。
+    pub const fn plays_click_on_mouse_down(&self) -> bool {
+        self.flags & 0x40 != 0
+    }
+    /// `flags & 0x10`：即使 `&4` 禁用，`sub_402130` 仍把 `100+i` 常态图 `Show(1)`。
+    pub const fn keeps_normal_when_disabled(&self) -> bool {
+        self.flags & 0x10 != 0
+    }
+    /// `flags >> 16`：真实数据里换块按钮的目标块号。**原版不读它**（`0x410CA0` 直接把
+    /// `sub_401CD0` 返回的按钮下标 0..3 当块号）；保留只作数据核对诊断。
+    pub const fn target_block_hi16(&self) -> u32 {
+        self.flags >> 16
+    }
     /// 静止态要画的图：优先 `1xx`；没有则退到 `3xx`（静态/禁用按钮带这个）。
     pub fn idle_sprite(&self) -> Option<&str> {
         self.sprites[0].as_deref().or(self.sprites[2].as_deref())
@@ -155,9 +204,10 @@ impl MapButton {
     pub fn hover_sprite(&self) -> Option<&str> {
         self.sprites[1].as_deref().or_else(|| self.idle_sprite())
     }
-    /// 原版 `&4` 位（docs/136 §2.4：`0x401CD0` 的 `&4` 禁用）→ 不可点。
-    pub fn is_disabled_by_flag(&self) -> bool {
-        self.flags & 4 != 0
+    /// `&1` 矩形判据使用的 `200+i`（`sub_401DB0` 读 `this[18]` = focus 图）；没有则 None
+    /// （原版 `GetRect` 失败 → 该按钮不进矩形命中）。
+    pub fn rect_hit_sprite(&self) -> Option<&str> {
+        self.sprites[1].as_deref()
     }
     /// 原版 `0x402130`（`sub_402130`，伪 C 797-907）：**一个按钮同一帧可以画多张图**。
     ///
@@ -170,31 +220,45 @@ impl MapButton {
     /// | 非 focused、可用 | 画 | 不画 | 不画 | `flags & 8` 时画 |
     /// | `&4` 禁用 | 不画 | 不画 | 画 | `flags & 8` 时画 |
     ///
-    /// 注意 `&0x10` 只影响「hovered 分支的 100+i」——那一支只在 `flags & 4 == 0` 时到达，
-    /// 所以对本表的数据（`0x12` 事件按钮）没有可见差别。
-    /// 空槽（`0x410CA0` 13226-13231）在原版会把 `flags[4+row]` **整个改写成 4**
-    /// → 只走 300+i 那一列；这里用 `disabled = true` 表达同一结果。
-    pub fn visible_sprites(&self, focused: bool, disabled: bool) -> Vec<&str> {
+    /// M5 更正（按 `sub_402130` 机器码 `0x4021A3..0x4021E6` / `0x40227F..`）：
+    /// * `&0x10` 在**非悬停分支**确实被读：`&4` 禁用时若 `&0x10` 置位，`100+i` 仍 `Show(1)`
+    ///   （不是 docs/93 说的死代码/悬停分支）；
+    /// * 禁用时显隐为 `100+i`(仅 `&0x10`)、`300+i`、`400+i`(仅 `&8`)；focus `200+i` 始终隐藏；
+    /// * `&0x80000000` 隐藏优先于一切（四层全 Show(0)）；
+    /// * 若 `disabled` 仅在空槽强制置位（`0x410CA0` 把 flags 整个改写成 4）→ 无 `&0x10`。
+    ///
+    /// pressed 状态 4/5/6 **没有专属图层**：`sub_402130` 只看 `flags` 和 `this[14]`（焦点），
+    /// 不看 `this[13]`（状态）；所以按住期间仍是 focused 的 `100+i`+`200+i`(+`400+i` if `&2`)。
+    pub fn visible_sprites(&self, focused: bool, disabled: bool, empty_row: bool) -> Vec<&str> {
         let mut out = Vec::new();
+        // 空槽：`0x410CA0` 13226-13231 把 `flags[4+row]` **整个改写成 4**（清掉 0x10/0x8/高位），
+        // 所以这里用覆盖后的有效标志，而不是只把 disabled 置 true。
+        let flags = if empty_row { 4 } else { self.flags };
+        if flags & 0x8000_0000 != 0 {
+            return out;
+        }
         let mut push = |slot: usize| {
             if let Some(n) = self.sprites[slot].as_deref() {
                 out.push(n);
             }
         };
         if disabled {
+            if flags & 0x10 != 0 {
+                push(0); // 100+i：禁用但保留常态图（&0x10）
+            }
             push(2); // 300+i
-            if self.flags & 8 != 0 {
+            if flags & 8 != 0 {
                 push(3); // 400+i
             }
         } else if focused {
             push(0); // 100+i（底图）
             push(1); // 200+i（悬停图叠在 100+i 上，图头 priority 大 1）
-            if self.flags & 2 != 0 {
+            if flags & 2 != 0 {
                 push(3);
             }
         } else {
             push(0);
-            if self.flags & 8 != 0 {
+            if flags & 8 != 0 {
                 push(3);
             }
         }

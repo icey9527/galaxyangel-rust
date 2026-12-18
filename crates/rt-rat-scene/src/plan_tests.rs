@@ -475,10 +475,21 @@ fn plan_frame_dual_routes_state_bit_3_to_loop_tick_and_others_to_effect_tick() {
 /// 不是「两个模块共用一份可能一起写错的字节布局」。两边各写一遍，
 /// 只要有一边把字段顺序记错了，测试立刻红 —— 这正是我们要的。
 fn prm_bytes(state: u32, rect: (i32, i32, i32, i32), verts: &[(i32, i32)], prim_type: u32) -> Vec<u8> {
+    prm_bytes_with_aux(state, 0x0000_E000, rect, verts, prim_type)
+}
+
+/// 同 [`prm_bytes`]，但显式给文件头 `+0x08`（`aux` = 原版 `CGObj+0x0C` priority）。
+fn prm_bytes_with_aux(
+    state: u32,
+    aux: u32,
+    rect: (i32, i32, i32, i32),
+    verts: &[(i32, i32)],
+    prim_type: u32,
+) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"PRM ");
     out.extend_from_slice(&state.to_le_bytes());
-    out.extend_from_slice(&0x0000_E000u32.to_le_bytes()); // aux
+    out.extend_from_slice(&aux.to_le_bytes()); // aux = CGObj+0x0C priority
     out.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes()); // static diffuse
     out.extend_from_slice(&prim_type.to_le_bytes());
     out.extend_from_slice(&(verts.len() as u32).to_le_bytes());
@@ -584,7 +595,10 @@ fn prm_additive_bit_reaches_the_quad() {
         "additive.prm",
         &fmt_prm::parse(&fullscreen_prm(0x0100_0002)).unwrap(),
     );
-    let tb = table(&[("plain.t32", 8, 8)]);
+    // 顺序现在由资源头 priority 决定（docs/152）：`.prm` 的 aux 在 `prm_bytes`
+    // 里是 0xE000，给贴图一个更高的头 priority（0xE001）→ 仍排在两个 .prm 之后。
+    let mut tb = table(&[("plain.t32", 8, 8)]);
+    tb.insert_with_priority("plain.t32", 8, 8, 0x0000_E001);
 
     let plan = plan_frame_with_prm(&rat, 0, &tb, &prms);
     assert_eq!(
@@ -600,12 +614,18 @@ fn prm_additive_bit_reaches_the_quad() {
     assert_eq!(plan.quads[2].solid, None, "普通贴图不带实色填充");
 }
 
-/// **obj0 在最底**：顺序就是对象数组下标，`.prm` 不因为「是特效」被挪到顶层。
+/// `.prm` 的次序同样是**文件头 priority**（`aux` → `CPRMObj::Open` 写 `CGObj+0x0C`），
+/// 不是「是特效所以永远在最上/最下」。
 ///
-/// `poeff09.prm` 作 CONFIG 黑底板的前提：它在 `poscr01.rat` 里是 obj0，
-/// 后面 obj1 的面板必须盖在它上面。
+/// 实测 `poscr01.rat`：`poeff09.prm` 的 aux = 0xA000、`pobase.tbm` 头 = 0xA001
+/// ⇒ 黑底板最先画、面板盖在它上面（`docs/152` 的全库扫描）。这条合成测试用同样的
+/// 形状：`back.prm` aux=0xE000 < 面板贴图头 0xE001 < `front.prm` aux=0xE002。
+///
+/// 旧版本叫 `prm_quad_keeps_its_object_list_position`，断言「数组序 obj0 → obj1 → obj2」；
+/// 那是 `docs/149`/`docs/102` 之前的错误前提（数组下标不是原版排序键），现按资源头
+/// priority 改写（不删断言）。
 #[test]
-fn prm_quad_keeps_its_object_list_position() {
+fn prm_draws_below_a_panel_with_higher_header_priority() {
     let rat = build(&[
         Obj::plain("back.prm"),
         Obj::plain("panel.tbm"),
@@ -614,24 +634,51 @@ fn prm_quad_keeps_its_object_list_position() {
     let mut prms = PrmTable::new();
     prms.insert(
         "back.prm",
-        &fmt_prm::parse(&fullscreen_prm(0x0100_0100)).unwrap(),
+        &fmt_prm::parse(&prm_bytes_with_aux(
+            0x0100_0100,
+            0x0000_E000,
+            (0, 0, 640, 480),
+            &[(0, 0), (640, 0), (0, 480), (640, 480)],
+            5,
+        ))
+        .unwrap(),
     );
     prms.insert(
         "front.prm",
-        &fmt_prm::parse(&fullscreen_prm(0x0100_0100)).unwrap(),
+        &fmt_prm::parse(&prm_bytes_with_aux(
+            0x0100_0100,
+            0x0000_E002,
+            (0, 0, 640, 480),
+            &[(0, 0), (640, 0), (0, 480), (640, 480)],
+            5,
+        ))
+        .unwrap(),
     );
-    let tb = table(&[("panel.tbm", 100, 50)]);
+    let mut tb = table(&[("panel.tbm", 100, 50)]);
+    tb.insert_with_priority("panel.tbm", 100, 50, 0x0000_E001);
 
     let plan = plan_frame_with_prm(&rat, 0, &tb, &prms);
     let order: Vec<usize> = plan.quads.iter().map(|q| q.source_object).collect();
-    assert_eq!(order, [0, 1, 2], "严格按数组顺序，不排序");
+    assert_eq!(
+        order,
+        [0, 1, 2],
+        "back.prm(0xE000) → panel.tbm(0xE001) → front.prm(0xE002)：按资源头 priority 升序"
+    );
     assert!(
         plan.quads[0].solid.is_some(),
-        "obj0 的 .prm 必须排在最前（最底层），它盖不到后面的面板"
+        "aux=0xE000 的黑底板必须排在最前（最底层），它盖不到后面 priority 0xE001 的面板"
     );
     assert_eq!(
         plan.quads[1].solid, None,
-        "obj1 的面板排在 .prm 之后 → 画在它上面"
+        "面板贴在 .prm 之后 → 画在它上面"
+    );
+    assert_eq!(
+        plan.quads[2].source_object, 2,
+        "front.prm 的 aux=0xE002 最高 → 画在面板之上（.prm 不是「永远在底」）"
+    );
+    assert!(
+        plan.quads[2].solid.is_some(),
+        "front.prm 仍然是实色图元（aux 只进入排序键，不改变几何/混合）"
     );
 }
 
@@ -718,4 +765,167 @@ fn prm_table_lookup_is_case_insensitive() {
     // 对象名大小写与表不同也能命中（容器侧同样大小写不敏感）
     let plan = plan_frame_with_prm(&rat, 0, &TextureTable::new(), &prms);
     assert!(plan.quads[0].solid.is_some());
+}
+
+// ---------------------------------------------------------------- 绘制顺序（docs/152）
+
+/// 贴图子对象：按 `TextureTable` 里登记的**贴图头 priority** 升序，不是 `.rat` 数组序。
+///
+/// 变异：把 `plan_frame_dual_with_prm` 里的 `sort_by_key` 删掉（或改降序）→ 本测试红。
+#[test]
+fn quads_sort_by_registered_texture_header_priority_ascending() {
+    let rat = build(&[
+        Obj::plain("z_high.t32"),
+        Obj::plain("m_mid.t32"),
+        Obj::plain("a_low.t32"),
+    ]);
+    let mut tb = TextureTable::new();
+    // 下标 = collect_textures 的首次出现顺序，与数组序相同：z=0, m=1, a=2。
+    assert_eq!(tb.insert_with_priority("z_high.t32", 10, 10, 0x300), 0);
+    assert_eq!(tb.insert_with_priority("m_mid.t32", 10, 10, 0x200), 1);
+    assert_eq!(tb.insert_with_priority("a_low.t32", 10, 10, 0x100), 2);
+
+    let plan = plan_frame(&rat, 0, &tb);
+    let order: Vec<usize> = plan.quads.iter().map(|q| q.source_object).collect();
+    assert_eq!(order, [2, 1, 0], "priority 0x100 → 0x200 → 0x300（数组序的反序）");
+    // 只是重排 quad：textures 名字表仍是 collect_textures 的数组序，quad.texture 指向它。
+    assert_eq!(plan.textures, ["z_high.t32", "m_mid.t32", "a_low.t32"]);
+    assert_eq!(plan.quads[0].texture, 2);
+    assert_eq!(plan.quads[1].texture, 1);
+    assert_eq!(plan.quads[2].texture, 0);
+    // 重排不增不减、几何/可见性不动。
+    assert_eq!(plan.quads.len(), 3);
+    assert!(plan.quads.iter().all(|q| q.visible && q.dest == Rect::new(0, 0, 10, 10)));
+}
+
+/// 同 priority 的 tie：原版是 `(+0x2C=0, 堆指针)` —— 指针序不可复现，本层**稳定保持
+/// `.rat` 对象数组序**（`source_object` 升序）。全 0 / 全未登记也一样退回数组序。
+#[test]
+fn equal_priority_uses_object_array_order_as_the_documented_tie_fallback() {
+    let rat = build(&[
+        Obj::plain("a.t32"),
+        Obj::plain("b.t32"),
+        Obj::plain("c.t32"),
+        Obj::plain("d.t32"),
+    ]);
+    // 混合：0x200 / 0x100 / 0x200 / 0x100 → 0x100 组保持数组序（1 在 3 前），
+    // 0x200 组保持数组序（0 在 2 前）。
+    let mut mixed = TextureTable::new();
+    mixed.insert_with_priority("a.t32", 8, 8, 0x200);
+    mixed.insert_with_priority("b.t32", 8, 8, 0x100);
+    mixed.insert_with_priority("c.t32", 8, 8, 0x200);
+    mixed.insert_with_priority("d.t32", 8, 8, 0x100);
+    let order: Vec<usize> = plan_frame(&rat, 0, &mixed)
+        .quads
+        .iter()
+        .map(|q| q.source_object)
+        .collect();
+    assert_eq!(order, [1, 3, 0, 2], "同值组内 = 数组序；组间 = priority 升序");
+
+    // 全部显式登记为 0：与数组序逐项相同。
+    let mut all_zero = TextureTable::new();
+    for n in ["a.t32", "b.t32", "c.t32", "d.t32"] {
+        all_zero.insert_with_priority(n, 8, 8, 0);
+    }
+    let order: Vec<usize> = plan_frame(&rat, 0, &all_zero)
+        .quads
+        .iter()
+        .map(|q| q.source_object)
+        .collect();
+    assert_eq!(order, [0, 1, 2, 3], "头 priority 全 0 ⇒ 同值 tie ⇒ 数组序");
+
+    // 全都没登记（旧 `insert`）：按 0 处理 ⇒ 同样是数组序（旧调用方行为不变）。
+    let unknown = table(&[("a.t32", 8, 8), ("b.t32", 8, 8), ("c.t32", 8, 8), ("d.t32", 8, 8)]);
+    let order: Vec<usize> = plan_frame(&rat, 0, &unknown)
+        .quads
+        .iter()
+        .map(|q| q.source_object)
+        .collect();
+    assert_eq!(order, [0, 1, 2, 3], "未登记 priority ⇒ 按 0 ⇒ 数组序");
+}
+
+/// `.prm` 与贴图在**同一个 priority 序列**里：`.prm` 的 aux（文件头 +0x08）就是
+/// `CPRMObj::Open` 写进 `CGObj+0x0C` 的排序主键（`docs/98` / `docs/102` / `docs/152`）。
+#[test]
+fn prm_file_header_priority_joins_the_same_sort_as_textures() {
+    let rat = build(&[
+        Obj::plain("panel.tbm"),
+        Obj::plain("mask.prm"),
+        Obj::plain("other.tbm"),
+    ]);
+    let mut tb = TextureTable::new();
+    tb.insert_with_priority("panel.tbm", 100, 50, 0x500);
+    tb.insert_with_priority("other.tbm", 100, 50, 0x300);
+    let mut prms = PrmTable::new();
+    // aux 0x400：位于 0x300 与 0x500 之间。
+    assert!(prms.insert(
+        "mask.prm",
+        &fmt_prm::parse(&prm_bytes_with_aux(
+            0x0100_0100,
+            0x400,
+            (0, 0, 640, 480),
+            &[(0, 0), (640, 0), (0, 480), (640, 480)],
+            5
+        ))
+        .unwrap()
+    ));
+    assert_eq!(prms.priority_of("mask.prm"), Some(0x400));
+    assert_eq!(prms.priority_of("MASK.PRM"), Some(0x400));
+
+    let plan = plan_frame_with_prm(&rat, 0, &tb, &prms);
+    let order: Vec<usize> = plan.quads.iter().map(|q| q.source_object).collect();
+    assert_eq!(order, [2, 1, 0], "other.tbm(0x300) → mask.prm(0x400) → panel.tbm(0x500)");
+    assert_eq!(
+        plan.quads[1].solid,
+        Some(SolidFill { additive: false }),
+        "mask.prm 还是实色图元，只是排序键来自 aux"
+    );
+    // 同一个 .prm 用另一个 aux 再登记一次：位置跟着 aux 动（不是按名字/下标排）。
+    let mut prms_hi = PrmTable::new();
+    assert!(prms_hi.insert(
+        "mask.prm",
+        &fmt_prm::parse(&prm_bytes_with_aux(
+            0x0100_0100,
+            0x900,
+            (0, 0, 640, 480),
+            &[(0, 0), (640, 0), (0, 480), (640, 480)],
+            5
+        ))
+        .unwrap()
+    ));
+    let order: Vec<usize> = plan_frame_with_prm(&rat, 0, &tb, &prms_hi)
+        .quads
+        .iter()
+        .map(|q| q.source_object)
+        .collect();
+    assert_eq!(order, [2, 0, 1], "aux=0x900 比两张贴图都高 → mask.prm 最后画（最上）");
+
+    // 没有 priority 的手工 `insert_quad`：按 0 → 排在已登记 priority 的贴图之前。
+    let mut manual = PrmTable::new();
+    manual.insert_quad(
+        "mask.prm",
+        fmt_rat_scene_prm_quad_for_test(),
+    );
+    assert_eq!(manual.priority_of("mask.prm"), None);
+    let order: Vec<usize> = plan_frame_with_prm(&rat, 0, &tb, &manual)
+        .quads
+        .iter()
+        .map(|q| q.source_object)
+        .collect();
+    assert_eq!(order, [1, 2, 0], "未登记 priority 的 .prm 按 0 → 最先画");
+}
+
+/// 手工 `PrmQuad`（`insert_quad` 路径用）：全屏 640×480、非加法。
+fn fmt_rat_scene_prm_quad_for_test() -> crate::PrmQuad {
+    let prm = fmt_prm::parse(&fullscreen_prm(0x0100_0100)).unwrap();
+    crate::PrmQuad::from_prm(&prm).expect("模板 .prm 必须可转成 PrmQuad")
+}
+
+/// `plan_quads_*`（闭包形态）没有 priority 信息：仍严格按对象数组序。
+#[test]
+fn closure_based_plan_quads_stays_in_object_array_order() {
+    let rat = build(&[Obj::plain("z.t32"), Obj::plain("m.t32"), Obj::plain("a.t32")]);
+    let q = plan_quads(&rat, 0, |_| Some((10, 10)));
+    let order: Vec<usize> = q.iter().map(|x| x.source_object).collect();
+    assert_eq!(order, [0, 1, 2], "闭包形态不支持 priority，保持数组序");
 }

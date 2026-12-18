@@ -7,6 +7,17 @@
 //! 这两件事必须一致（下标和尺寸对应同一张图），所以合成一张表比传两个平行数组可靠：
 //! 平行数组一旦错位，画出来的东西会「尺寸是对的、内容不是」，极难查。
 //!
+//! # priority（`docs/152`）
+//!
+//! 除了尺寸，表里还给每一行带一个**可选的** `priority`（T32/TBM 头 `+0x08`）。
+//! 原版 `CGTexObj::Load` 把它原样写进子对象的 `+0x0C`，而 `CGRatObj::Render`
+//! 按子 `CGMan` 的红黑树**中序**（= priority 升序）画，所以这就是同一张 .rat 里
+//! 子对象的绘制次序主键（`docs/37` §4、`docs/149` §2、`docs/152`）。
+//!
+//! 用 [`TextureTable::insert_with_priority`] 登记；老的 [`TextureTable::insert`]
+//! 仍然只登记尺寸，priority 记为「未提供」—— 排序时按 0 处理，全部未提供
+//! 就退化为 `.rat` 对象数组序（不会因为漏填把画面顺序打乱）。
+//!
 //! # 名字的大小写
 //!
 //! 真实对象名大小写混用（`ptbase.tbm` / `pfeff00.PRM` / `Chbase06b.t32`），
@@ -47,6 +58,11 @@ pub struct TextureTable {
     index: BTreeMap<String, usize>,
     /// 与 `order` 同下标：贴图宽高。
     sizes: Vec<(u32, u32)>,
+    /// 与 `order` 同下标：贴图头 `+0x08` 的 `priority`（原版 GObj `+0x0C` 排序主键）。
+    ///
+    /// `None` = 调用方没提供（用 [`TextureTable::insert`] 登记的老路径）——
+    /// 排序时按 0 处理；全表都是 `None`/0 时顺序 = 对象数组序。
+    priorities: Vec<Option<u32>>,
 }
 
 impl TextureTable {
@@ -61,6 +77,7 @@ impl TextureTable {
             order: Vec::with_capacity(n),
             index: BTreeMap::new(),
             sizes: Vec::with_capacity(n),
+            priorities: Vec::with_capacity(n),
         }
     }
 
@@ -77,8 +94,31 @@ impl TextureTable {
         let i = self.order.len();
         self.order.push(name.to_string());
         self.sizes.push((width, height));
+        self.priorities.push(None);
         self.index.insert(key, i);
         i
+    }
+
+    /// 登记一张贴图**连同它的头 priority**（T32/TBM 头 `+0x08`），返回下标。
+    ///
+    /// 同名重复登记时同时更新尺寸与 priority（与 [`TextureTable::insert`] 的
+    /// 「后来者覆盖」一致）；先 [`insert`](TextureTable::insert) 占位、之后才拿到
+    /// 头的调用方可以再用这里补上。`priority == 0` 是合法值（原版照抄头字段），
+    /// 不是「未知」。
+    pub fn insert_with_priority(&mut self, name: &str, width: u32, height: u32, priority: u32) -> usize {
+        let i = self.insert(name, width, height);
+        self.priorities[i] = Some(priority);
+        i
+    }
+
+    /// 按名字（忽略大小写）查头 priority；没登记或没提供 priority → `None`。
+    pub fn priority_of(&self, name: &str) -> Option<u32> {
+        self.get(name).and_then(|i| self.priorities[i])
+    }
+
+    /// 按下标查头 priority（越界 / 未提供 → `None`）。
+    pub fn priority(&self, index: usize) -> Option<u32> {
+        self.priorities.get(index).copied().flatten()
     }
 
     /// 按名字（忽略大小写）查下标。
@@ -184,5 +224,40 @@ mod table_tests {
         t.insert("pteff02.prm", 0, 0);
         assert_eq!(t.len(), 3);
         assert_eq!(t.unknown_size_count(), 2);
+    }
+
+    #[test]
+    fn priority_is_optional_and_travels_with_the_name() {
+        // `insert` 只登记尺寸：priority 未知（None），不是「priority = 0 的已知值」。 
+        let mut t = TextureTable::new();
+        let a = t.insert("ptbase.tbm", 640, 480);
+        assert_eq!(t.priority_of("ptbase.tbm"), None);
+        assert_eq!(t.priority(a), None);
+
+        // `insert_with_priority` 登记头 +0x08；大小写不敏感，原始拼写保留。
+        let b = t.insert_with_priority("ptbtn00.t32", 182, 30, 0x8201);
+        assert_eq!(t.priority_of("ptbtn00.t32"), Some(0x8201));
+        assert_eq!(t.priority_of("PTBTN00.T32"), Some(0x8201));
+        assert_eq!(t.priority(b), Some(0x8201));
+        assert_eq!(t.name(b), Some("ptbtn00.t32"));
+
+        // priority = 0 是真实的头值（不是未知）：显式登记后查得到 Some(0)。
+        let c = t.insert_with_priority("pzero.t32", 8, 8, 0);
+        assert_eq!(t.priority(c), Some(0));
+
+        // 同名再登记：尺寸与 priority 都更新，不新增行。
+        let again = t.insert_with_priority("ptbtn00.t32", 184, 31, 0x8202);
+        assert_eq!(again, b);
+        assert_eq!(t.len(), 3);
+        assert_eq!(t.size(b), Some((184, 31)));
+        assert_eq!(t.priority(b), Some(0x8202));
+
+        // 之后再来一次只登记尺寸的 `insert`：尺寸更新，已登记的 priority 不被抹掉。
+        assert_eq!(t.insert("ptbtn00.t32", 186, 32), b);
+        assert_eq!(t.priority(b), Some(0x8202));
+
+        // 越界下标 / 不存在名字 → None。
+        assert_eq!(t.priority(9), None);
+        assert_eq!(t.priority_of("nope.t32"), None);
     }
 }

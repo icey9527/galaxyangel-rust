@@ -13,12 +13,18 @@ description = "T32 / 4444 / 1555 / TBM 贴图解码为统一 RGBA8（纯内存�
 fmt-hub.workspace = true
 
 [features]
-default = ["tbm16-a1r5g5b5"]
-# TBM `colorBits == 16` 的三种解释，**最多开一个**（同时开会编译失败）。
-# 默认按项目要求停在 `a1r5g5b5`；实测支持的布局是 `rgb555`
-# （bit5 恒 0、R=15..11/G=10..6/B=4..0、无 alpha），
-# 想切过去用：--no-default-features --features tbm16-rgb555
-# 依据：docs/03 §10#1、docs/06 §4.1，以及本 crate `tbm16_bit_structure` 测试。
+# TBM `colorBits == 16` 的四种解释，**最多开一个**（同时开会编译失败）。
+# 默认 `tbm16-rgb565` = 原版加载器对 colorBits==16 实际创建/上传的纹理格式
+# D3DFMT_R5G6B5（D3DFORMAT 23，无 alpha）：R=15..11、G=10..5（6 位）、B=4..0。
+# 依据：docs/155 —— 原版 `sub_6209B010(device, 16)` 回 23、`sub_6209CD10` 按该格式
+# CreateTexture、`sub_6209B240` 的 16bpp/格式 23 分支把 16 位字原样上传。
+# 全量真实数据 421 张 / 71,587,836 字里 bit5 恒 0（G 只取偶数值），所以与 `rgb555`
+# 只差 G 的 5→6→8 扩展舍入（≤4/255）；`rgb555` 是历史拟合候选，保留供对照。
+# `a1r5g5b5` / `x1r5g5b5` 已被原版机器码与实测否定，仅作显式研究选项。
+# 切换对照：--no-default-features --features tbm16-rgb555
+# 一个 feature 都不开（--no-default-features 且不选）也回落到 Rgb565（安全默认），不会回到 A1。
+default = ["tbm16-rgb565"]
+tbm16-rgb565 = []
+tbm16-rgb555 = []
 tbm16-a1r5g5b5 = []
 tbm16-x1r5g5b5 = []
-tbm16-rgb555 = []

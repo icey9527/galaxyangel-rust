@@ -534,124 +534,47 @@ impl BarTile {
 
 /// 读 T32 头 + 解码 + 上传：把一条 [`BarPlan`] 变成一颗 [`BarTile`]。
 fn load_bar(assets: &Assets, renderer: &mut Renderer, plan: &BarPlan) -> Result<BarTile, String> {
-    let bytes = assets
-        .read_path(&plan.name)
-        .map_err(|e| format!("读不到 {}：{e}", plan.name))?;
-    let header =
-        fmt_image::Header::parse(&bytes).map_err(|e| format!("{} 头解析失败：{e}", plan.name))?;
-    let surface = fmt_image::Surface::decode(&bytes)
-        .map_err(|e| format!("{} 像素解码失败：{e}", plan.name))?;
-    if (header.width, header.height) != (surface.width, surface.height) {
-        return Err(format!(
-            "{} 头的尺寸 {}×{} 与解码像素 {}×{} 不一致",
-            plan.name, header.width, header.height, surface.width, surface.height
-        ));
-    }
-    let id = renderer.upload(&surface);
+    // docs/154：50 颗 pspmb 小图走进程级解码 LRU（重开参数窗不再重解）；错误文案不变。
+    let image = crate::tex_cache::with_cache(|cache| decode_bar_in(cache, assets, plan))?;
+    let id = renderer.upload(&image.surface);
     Ok(BarTile::new(
         plan,
-        (header.pos_x, header.pos_y),
-        (header.width, header.height),
+        image.origin,
+        (image.width, image.height),
         id,
     ))
 }
 
-/// BASE（`psscr00.rat`）子对象的绘制次序 —— **按贴图头 priority 升序**（原版子 CGMan 树序）。
-///
-/// # 为什么不是 `.rat` 对象数组序（`docs/149`）
-///
-/// 原版 `CGRatObj::Render`（`sub_62094E20`，Iks2DGrp.c:19138-19139）不是按 `.rat`
-/// 对象数组画，而是 `CGMan::EnumGObj(*(this + 0x8C))` 遍历**子 CGMan 的 priority 红黑树**
-/// （`(priority, +0x2C, 指针)` 升序，`docs/37` §4）。子对象的 priority 来自 T32/TBM 头
-/// `+0x08`：`CGTexObj::Load`（`sub_620981B0`，结尾 `v3->bottom = v4[2]`，即 `obj+0x0C` = 头
-/// dword[2]）把它原样写进 GObj 的排序主键。所以 `.rat` 里 `SetPriority` 没被调过的子对象
-/// **并不是 priority 0**（`docs/129` 的相反推测只对「没有贴图头的对象」成立）——
-/// 头里的 `0xC000/0xC002/0xC100/0xC111…` 就是它们的树键。
-///
-/// `psscr00.rat` 的数组序把顶/底暗色遮罩（`pseff03` obj10、`pseff05` obj12、`pseff06` obj14+）
-/// 排在标题（`pseff02` obj9）、关闭按钮（`psbtn00` obj6）与五个面板（`psfbase*` obj1..5）
-/// **之后**：按数组序画 ⇒ 遮罩把标题、关闭按钮、角色名条与底排好感度条全部盖掉
-/// （18:10 release 的用户截图，`docs/149` §1）。原版按头 priority 升序：
-/// `psbase(0xC000) → pseff04(0xC001) → pseff03/05(0xC002) → pseff06(0xC004)
-/// → pseff02(0xC008) → pseff00(0xC010) → psfbase2..6(0xC100) → psbtn00(0xC111)`。
-///
-/// `RatScene` 仍按数组序产出 `sprites()`；这里用**同一份** `Rat` + 真实尺寸表重算
-/// `plan_frame_dual_with_prm`，取每个可见 quad 的 `source_object` → 头 priority，对
-/// `sprites()` 作稳定排序。只用于参数窗的 BASE；不改 `rt-rat-scene` / `rat_layer` 的共享
-/// 路径（其它界面仍走既有数组序），改坏也只影响这个窗的层序。
-struct BaseLayerOrder {
-    /// 与 `.rat` 对象数组同下标：该对象贴图头的 `priority`（`Header::priority`）。
-    priorities: Vec<u32>,
-    /// 真实尺寸表（与 `RatScene` 内部表同一来源：贴图头宽高）；只用于重算可见 quad 的下标。
-    sizes: rt_rat_scene::TextureTable,
-}
-
-/// 为 BASE 的每个对象读贴图头（`priority` + 宽高）建 [`BaseLayerOrder`]。
-///
-/// 只读 `fmt_image::Header::parse`（不分配像素）。任一对象读不到/不是贴图（`.prm`/`.tan`）
-/// ⇒ `None`，调用方退回数组序 —— 不猜、不跳着排。
-fn base_layer_order(rat: &fmt_rat::Rat, assets: &Assets) -> Option<BaseLayerOrder> {
-    let objs = rat.objects();
-    let mut priorities = Vec::with_capacity(objs.len());
-    let mut sizes = rt_rat_scene::TextureTable::with_capacity(objs.len());
-    for obj in objs {
-        let bytes = assets.read_path(&obj.name).ok()?;
-        let header = fmt_image::Header::parse(&bytes).ok()?;
-        priorities.push(header.priority);
-        if sizes.size_of(&obj.name).is_none() {
-            sizes.insert(&obj.name, header.width, header.height);
+/// [`load_bar`] 的纯解码一半（不碰 GPU；测试可注入独立缓存数 miss/hit）。
+fn decode_bar_in(
+    cache: &mut crate::tex_cache::DecodedTextureCache,
+    assets: &Assets,
+    plan: &BarPlan,
+) -> Result<std::sync::Arc<crate::tex_cache::CachedImage>, String> {
+    let image = crate::tex_cache::decode_image_into_detailed(
+        cache,
+        assets,
+        &plan.name,
+        fmt_image::DecodeOptions::default(),
+    )
+    .map_err(|e| match e {
+        crate::tex_cache::DecodeFailure::Read(cause) => {
+            format!("读不到 {}：{cause}", plan.name)
         }
+        crate::tex_cache::DecodeFailure::Header(cause) => {
+            format!("{} 头解析失败：{cause}", plan.name)
+        }
+        crate::tex_cache::DecodeFailure::Pixels(cause) => {
+            format!("{} 像素解码失败：{cause}", plan.name)
+        }
+    })?;
+    if (image.width, image.height) != (image.surface.width, image.surface.height) {
+        return Err(format!(
+            "{} 头的尺寸 {}×{} 与解码像素 {}×{} 不一致",
+            plan.name, image.width, image.height, image.surface.width, image.surface.height
+        ));
     }
-    Some(BaseLayerOrder { priorities, sizes })
-}
-
-/// 把 BASE 的 `RatScene::sprites()`（对象数组序）按贴图头 `priority` 稳定升序重排。
-///
-/// `RatScene::sprites_with_source` 对 `plan.visible_quads()` 的每个 quad 产出 0/1 个 sprite
-/// （`.prm` 实色、按钮变体、或普通贴图；贴图没上传成功才跳过）。这里用同一张 `Rat`、同一对
-/// `(effect_tick, loop_tick)`、同一尺寸表重算 plan，按同样的 `visible` 过滤后的顺序给
-/// `sprites` 的每一项配一个 `priority`。数量对不上（有贴图没上传 / 尺寸表不一致）⇒
-/// **原样返回数组序**，不硬套。
-///
-/// 同 priority 的 tie 保持数组序：`psscr00` 里只有五个 `psfbase*(0xC100)` 与 18 个
-/// `pseff06(0xC004)` 同值；前者两两重叠区经真图合成对照（`docs/149` §3）在任何 tie 序下
-/// 像素一致，后者是加法混合的光点（次序可交换），所以稳定排序足够。
-fn order_base_sprites(
-    rat: &fmt_rat::Rat,
-    effect_tick: u32,
-    loop_tick: u32,
-    order: &BaseLayerOrder,
-    sprites: Vec<SpriteDraw>,
-) -> Vec<SpriteDraw> {
-    if order.priorities.len() != rat.objects().len() {
-        return sprites;
-    }
-    let plan = rt_rat_scene::plan_frame_dual_with_prm(
-        rat,
-        effect_tick,
-        loop_tick,
-        &order.sizes,
-        &rt_rat_scene::PrmTable::new(),
-    );
-    let keys: Vec<u32> = plan
-        .quads
-        .iter()
-        .filter(|q| q.visible)
-        .map(|q| {
-            order
-                .priorities
-                .get(q.source_object)
-                .copied()
-                .unwrap_or(u32::MAX)
-        })
-        .collect();
-    if keys.len() != sprites.len() {
-        return sprites;
-    }
-    let mut idx: Vec<usize> = (0..sprites.len()).collect();
-    // 稳定：`sort_by_key` 对相等键保持原下标序（= `.rat` 数组序）。
-    idx.sort_by_key(|&i| keys[i]);
-    idx.into_iter().map(|i| sprites[i]).collect()
+    Ok(image)
 }
 
 /// 一个在屏的参数窗覆盖层。
@@ -670,8 +593,6 @@ pub(crate) struct ParamWindow {
     bars: Vec<BarTile>,
     /// FACE / BAR 是否已经尝试装载（只做一次）。
     details_loaded: bool,
-    /// BASE 子对象的头 priority 次序表（`docs/149`；装不上/非贴图时为 `None` ⇒ 数组序）。
-    base_order: Option<BaseLayerOrder>,
     /// 当前相位。
     phase: Phase,
     /// 还没装上 `scenes[0]` 的帧数（见 [`MAX_ENTER_FRAMES_WITHOUT_SCENE`]）。
@@ -689,7 +610,6 @@ impl ParamWindow {
             faces: Vec::new(),
             bars: Vec::new(),
             details_loaded: false,
-            base_order: None,
             phase: Phase::Entering,
             frames_without_scene: 0,
         }
@@ -917,16 +837,6 @@ impl ParamWindow {
                 Err(why) => eprintln!("[参数窗] {} 装不上（{why}），只画 BASE", self.entries[1]),
             }
         }
-        // ★ BASE 子对象次序：贴图头 priority 升序（原版子 CGMan 树序，`docs/149` §2）。
-        if self.base_order.is_none() && self.scenes[0].is_some() {
-            match base_layer_order(&self.rats[0], assets) {
-                Some(order) => self.base_order = Some(order),
-                None => eprintln!(
-                    "[参数窗] {} 有对象读不到贴图头，退回 .rat 数组序绘制",
-                    self.entries[0]
-                ),
-            }
-        }
         if self.scenes[0].is_some() && !self.details_loaded {
             self.details_loaded = true;
             self.load_details(assets, renderer);
@@ -963,28 +873,21 @@ impl ParamWindow {
     /// FACE / BAR（`SetPriority(0x20000)` = 131072；同优先级按 `OpenGObj` 加入顺序：
     /// Init 先 5 张 FACE 再逐角色 BAR）。调用方负责把它们 push 在 ADV 层之上、指针之下。
     ///
-    /// ★ BASE 内部（同一个 CGRatObj 的子 CGMan）**也要按 priority 排**（`docs/149`）：
-    /// `base_order` 存在时用 [`order_base_sprites`] 把 BASE 的 sprite 按贴图头 priority
-    /// 升序重排（psbase → 暗色遮罩 → 标题 → 面板 → 关闭按钮）；否则退回 `.rat` 数组序。
+    /// ★ BASE 内部（同一个 CGRatObj 的子 CGMan）按子对象自己的资源头 priority 升序：
+    /// `psbase(0xC000) → pseff04(0xC001) → pseff03/05(0xC002) → pseff06(0xC004) →
+    /// pseff02(0xC008) → pseff00(0xC010) → psfbase2..6(0xC100) → psbtn00(0xC111)`
+    /// （`docs/149` 的实测；`docs/152` 把排序做进了共享层 `plan_frame_dual_with_prm` +
+    /// `RatScene::sprites()`，本窗不再有局部重排 —— `docs/149` 时的本地 workaround 已删）。
+    /// `scene.sprites()` 直接就是头 priority 序。
     /// FACE / BAR 在 BASE 之后 —— 与 Init 的 `SetPriority(0x20000)` 一致（名条/条框能露出
     /// 是因为 FACE 贴图顶边是透明缺口，不是靠改层序）。
     pub(crate) fn sprites(&self) -> Vec<SpriteDraw> {
         let mut out = Vec::new();
-        for (i, scene) in self.scenes.iter().enumerate() {
+        for scene in &self.scenes {
             let Some(scene) = scene.as_ref() else {
                 continue;
             };
-            let sprites = scene.sprites();
-            match (i, self.base_order.as_ref()) {
-                (0, Some(order)) => out.extend(order_base_sprites(
-                    &self.rats[0],
-                    scene.effect_tick(),
-                    scene.loop_tick(),
-                    order,
-                    sprites,
-                )),
-                _ => out.extend(sprites),
-            }
+            out.extend(scene.sprites());
         }
         for face in self.faces.iter().flatten() {
             out.extend(face.sprites());
@@ -1382,7 +1285,9 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{name} 必须能从容器读出：{e}"));
             let h = fmt_image::Header::parse(&bytes)
                 .unwrap_or_else(|e| panic!("{name} 的贴图头必须能解析：{e}"));
-            table.insert(name, h.width, h.height);
+            // `docs/152`：与生产 `scene_from_rat` 同形，连同贴图头 priority 一起登记 ——
+            // 共享层 `plan_frame_dual_with_prm` 就是按它把 BASE 子对象排成原版树序。
+            table.insert_with_priority(name, h.width, h.height, h.priority);
         }
         table
     }
@@ -2172,9 +2077,15 @@ mod tests {
     /// ① 真 `psscr00.rat` 在静止帧（t=23）的 20 个可见 sprite，按数组序是
     /// `…psbtn00(关闭) → pseff00 → pseff02(鲸之报) → pseff03(顶遮罩) → … → pseff05(底遮罩)…`
     /// —— 标题、关闭按钮、五个面板都被后画的暗色遮罩盖住（18:10 release 截图）。
-    /// `order_base_sprites` 必须把它们重排成贴图头 priority 升序：
+    /// 共享层 `RatScene::sprites()`（= `plan_frame_dual_with_prm` 按资源头 priority 稳定排序）
+    /// 必须直接给出贴图头 priority 升序：
     /// `psbase → pseff04 → pseff03 → pseff05 → pseff06×8 → pseff02 → pseff00
     /// → psfbase2..6 → psbtn00`（20 个），且不增不减。
+    ///
+    /// `docs/152`：`docs/149` 时排序是 `param_win.rs` 本地的 `order_base_sprites` workaround，
+    /// 现已移进共享层（`TextureTable` 带 priority + `plan_frame_dual_with_prm` 排序），
+    /// 本测试改为对**共享路径的 `scene.sprites()`** 做同样的独立断言；闭包形态
+    /// `plan_quads_dual_with_prm` 仍是数组序，用它复现旧 bug 指纹。
     #[test]
     fn real_psscr00_children_follow_texture_header_priority_not_array_order() {
         let Ok(assets) = Assets::open_default() else {
@@ -2205,8 +2116,31 @@ mod tests {
         assert_eq!(header_prio("psfbase3.t32"), 0xC100);
         assert_eq!(header_prio("psbtn00.t32"), 0xC111);
 
-        // 数组序（RatScene 现状）：关闭按钮/标题在遮罩 pseff03/pseff05 之前 → 被盖。
-        let raw_ids: Vec<u32> = scene.sprites().iter().map(|s| s.texture.0).collect();
+        // 数组序（闭包形态 `plan_quads_dual_with_prm` 不知道 priority ⇒ 不排序）：
+        // 关闭按钮/标题在遮罩 pseff03/pseff05 之前 → 被盖（旧 bug 指纹）。
+        let table_for_order = real_texture_table(&rat, &assets);
+        let (prm_for_order, _) = crate::modes::collect_prms(&assets, &names);
+        let names_for_order = rt_rat_scene::collect_textures(&rat);
+        let array_quads = rt_rat_scene::plan_quads_dual_with_prm(
+            &rat,
+            scene.effect_tick(),
+            scene.loop_tick(),
+            |n| table_for_order.size_of(n),
+            |n| prm_for_order.get(n),
+        );
+        let raw_ids: Vec<u32> = array_quads
+            .iter()
+            .filter(|q| q.visible)
+            .map(|q| {
+                let name = &names_for_order[q.texture];
+                1000 + names
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(name))
+                    .expect("数组序的名字在 names 里")
+                    as u32
+            })
+            .collect();
+        assert_eq!(raw_ids.len(), 20, "数组序下同样 20 个可见对象");
         let raw_pos = |id: u32| raw_ids.iter().position(|&x| x == id).expect("在数组序里");
         assert!(
             raw_pos(id_of("psbtn00.t32")) < raw_pos(id_of("pseff05.t32")),
@@ -2217,15 +2151,9 @@ mod tests {
             "数组序：标题 obj9 在 pseff03 obj10 之前（被顶遮罩盖住）"
         );
 
-        let order = base_layer_order(&rat, &assets).expect("psscr00 的 32 个对象全部是 T32/TBM");
-        assert_eq!(order.priorities.len(), 32);
-        let ordered = order_base_sprites(
-            &rat,
-            scene.effect_tick(),
-            scene.loop_tick(),
-            &order,
-            scene.sprites(),
-        );
+        // 共享层输出（不再有本地重排）：`RatScene::sprites()` 直接就是贴图头 priority 升序。
+        assert_eq!(rat.num_objects(), 32, "psscr00 的 32 个对象全部是 T32/TBM");
+        let ordered = scene.sprites();
         let got: Vec<String> = ordered
             .iter()
             .map(|s| {
@@ -2249,7 +2177,7 @@ mod tests {
         want.push("psbtn00".into());
         assert_eq!(want.len(), 20, "静止帧可见 sprite 数");
         assert_eq!(got, want, "BASE 子对象必须按贴图头 priority 升序（同值稳定保持数组序）");
-        assert_eq!(ordered.len(), raw_ids.len(), "重排不增不减");
+        assert_eq!(ordered.len(), raw_ids.len(), "排序不增不减");
         let mut sorted_ids: Vec<u32> = raw_ids.clone();
         sorted_ids.sort_unstable();
         let mut got_ids: Vec<u32> = ordered.iter().map(|s| s.texture.0).collect();
@@ -2291,17 +2219,8 @@ mod tests {
         let table = resolve_param_table(&assets).expect("param.tbl");
         let (base_rat, mut base_scene, names) = real_base_scene(&assets);
         advance_base_to_rest(&mut base_scene);
-        let order = base_layer_order(&base_rat, &assets).expect("BASE 头");
-        let ordered_base: Vec<u32> = order_base_sprites(
-            &base_rat,
-            base_scene.effect_tick(),
-            base_scene.loop_tick(),
-            &order,
-            base_scene.sprites(),
-        )
-        .iter()
-        .map(|s| s.texture.0)
-        .collect();
+        // 共享层已按资源头 priority 排好（`docs/152`）：直接取 `RatScene::sprites()`。
+        let ordered_base: Vec<u32> = base_scene.sprites().iter().map(|s| s.texture.0).collect();
         assert_eq!(ordered_base.len(), 20);
         let title_id = 1000
             + names
@@ -2330,7 +2249,6 @@ mod tests {
             [base_rat.clone(), base_rat.clone()],
         );
         win.scenes = [Some(base_scene), None];
-        win.base_order = Some(order);
         win.details_loaded = true;
         win.faces = vec![Some(face_scene)];
         let plan = build_plan(&table, &[rec(0, 55, 60)]);
@@ -2370,54 +2288,109 @@ mod tests {
         302 + 7 * k as i32
     }
 
-    /// ③ 兜底：BASE 里有对象不是贴图（读不到头）⇒ `base_layer_order` 返回 None（调用方退回数组序）；
-    /// `order_base_sprites` 见到 `priorities` 长度对不上也原样返回，不猜。
+    /// ③ 兜底（`docs/152` 取代 `docs/149` 的本地 workaround 测试）：
+    /// 表里**没登记 priority**（旧 `TextureTable::insert` 填法）或头 priority **全 0** 时，
+    /// 共享层 `RatScene::sprites()` 严格退回 `.rat` 对象数组序；登记了真实头 priority 后
+    /// 同一张 `.rat` 改按 priority 升序（与数组序相反）——同一条共享路径，不猜、不跳着排。
     #[test]
-    fn base_layer_order_is_none_when_a_child_is_not_a_texture_and_mismatch_passes_through() {
+    fn shared_priority_sort_falls_back_to_array_order_when_headers_have_no_priority() {
         let Ok(assets) = Assets::open_default() else {
-            eprintln!("[docs/149] 没有真资产，跳过");
+            eprintln!("[docs/152] 没有真资产，跳过");
             return;
         };
+        // 三个真实贴图、故意按「priority 倒序」放进 .rat：数组序 ≠ 头 priority 序。
+        // 实测：psbtn00=0xC111 > pseff02=0xC008 > psbase=0xC000。
         let synthetic = crate::modes::minimal::synthetic_rat(
-            &["psbase.tbm", "no_such_texture.t32"],
+            &["psbtn00.t32", "pseff02.t32", "psbase.tbm"],
             10,
             2,
             4,
         );
-        assert!(
-            base_layer_order(&synthetic, &assets).is_none(),
-            "有对象读不到贴图头 ⇒ None ⇒ 走数组序兜底"
-        );
-        let table = resolve_param_table(&assets).expect("param.tbl");
-        let raw = assets.read_path(&table.base).expect("BASE 可读");
-        let base = fmt_rat::Rat::parse(&raw).expect("BASE 可解析");
-        let names = rt_rat_scene::collect_textures(&base);
-        let sizes = real_texture_table(&base, &assets);
-        let (prm, _) = crate::modes::collect_prms(&assets, &names);
-        let scene = rat_layer::scene_like_gpu_without_upload(base.clone(), sizes.clone(), prm, "base");
-        let bad = BaseLayerOrder {
-            priorities: vec![0u32; 3],
-            sizes,
+        let header = |name: &str| -> fmt_image::Header {
+            let raw = assets.read_path(name).expect("贴图可读");
+            fmt_image::Header::parse(&raw).expect("贴图头可解析")
         };
-        let before: Vec<u32> = scene.sprites().iter().map(|s| s.texture.0).collect();
-        let after: Vec<u32> = order_base_sprites(
-            &base,
-            scene.effect_tick(),
-            scene.loop_tick(),
-            &bad,
-            scene.sprites(),
-        )
-        .iter()
-        .map(|s| s.texture.0)
-        .collect();
-        assert_eq!(before, after, "长度对不上 ⇒ 原样返回数组序");
+        let h0 = header("psbtn00.t32");
+        let h1 = header("pseff02.t32");
+        let h2 = header("psbase.tbm");
+        assert!(
+            h0.priority > h1.priority && h1.priority > h2.priority,
+            "前提：数组序 = 头 priority 降序（{:#X} > {:#X} > {:#X}）",
+            h0.priority,
+            h1.priority,
+            h2.priority
+        );
+
+        // (a) 旧填法：只 `insert` 尺寸，不登记 priority（= 未知 → 0）⇒ 数组序。
+        let mut unknown = TextureTable::new();
+        unknown.insert("psbtn00.t32", h0.width, h0.height);
+        unknown.insert("pseff02.t32", h1.width, h1.height);
+        unknown.insert("psbase.tbm", h2.width, h2.height);
+        let mut scene_unknown = rat_layer::scene_like_gpu_without_upload(
+            synthetic.clone(),
+            unknown,
+            rt_rat_scene::PrmTable::new(),
+            "synthetic",
+        );
+        advance_synthetic_to_rest(&mut scene_unknown);
+        let got_unknown: Vec<u32> = scene_unknown.sprites().iter().map(|s| s.texture.0).collect();
+        assert_eq!(
+            got_unknown,
+            vec![1000, 1001, 1002],
+            "未登记 priority ⇒ 按 0 ⇒ 对象数组序（句柄 1000+i 与 collect_textures 同下标）"
+        );
+
+        // (b) 头 priority 全 0（合法头值，不是未知）⇒ 同值 tie ⇒ 也退回数组序。
+        let mut zeros = TextureTable::new();
+        zeros.insert_with_priority("psbtn00.t32", h0.width, h0.height, 0);
+        zeros.insert_with_priority("pseff02.t32", h1.width, h1.height, 0);
+        zeros.insert_with_priority("psbase.tbm", h2.width, h2.height, 0);
+        let mut scene_zeros = rat_layer::scene_like_gpu_without_upload(
+            synthetic.clone(),
+            zeros,
+            rt_rat_scene::PrmTable::new(),
+            "synthetic",
+        );
+        advance_synthetic_to_rest(&mut scene_zeros);
+        let got_zeros: Vec<u32> = scene_zeros.sprites().iter().map(|s| s.texture.0).collect();
+        assert_eq!(got_zeros, vec![1000, 1001, 1002], "头 priority 全 0 ⇒ 同值 tie ⇒ 数组序");
+
+        // (c) 登记真实头 priority ⇒ 升序（数组序的反序）。
+        let mut real = TextureTable::new();
+        real.insert_with_priority("psbtn00.t32", h0.width, h0.height, h0.priority);
+        real.insert_with_priority("pseff02.t32", h1.width, h1.height, h1.priority);
+        real.insert_with_priority("psbase.tbm", h2.width, h2.height, h2.priority);
+        let mut scene_real = rat_layer::scene_like_gpu_without_upload(
+            synthetic.clone(),
+            real,
+            rt_rat_scene::PrmTable::new(),
+            "synthetic",
+        );
+        advance_synthetic_to_rest(&mut scene_real);
+        let got_real: Vec<u32> = scene_real.sprites().iter().map(|s| s.texture.0).collect();
+        assert_eq!(
+            got_real,
+            vec![1002, 1001, 1000],
+            "psbase(0xC000,obj2) → pseff02(0xC008,obj1) → psbtn00(0xC111,obj0)：头 priority 升序"
+        );
     }
 
-    /// ④ 接线守卫（无 GPU 跑不了 `ensure_loaded`）：生产代码必须真的把 `base_layer_order`
-    /// 的结果挂到 `ParamWindow::base_order`，且 `sprites()` 的 BASE 分支真的调用重排。
-    /// 去掉任一处 ⇒ 本测试红（变异 M2）。
+    /// 把无 GPU 的合成 `RatScene` 推到淡入冻结（`synthetic_rat` 的 fade_in=2）。
+    fn advance_synthetic_to_rest(scene: &mut RatScene) {
+        for _ in 0..200 {
+            if scene.is_frozen() {
+                return;
+            }
+            scene.advance(16);
+        }
+        panic!("合成 RatScene 必须在 fade_in 冻结");
+    }
+
+    /// ④ 结构守卫（`docs/152`）：参数窗**不再**持有 BASE 子对象 priority 表 / 本地重排
+    /// workaround —— `ParamWindow::sprites()` 直接调用共享 `RatScene::sprites()`（已按资源头
+    /// priority 排序）。重新引入局部 workaround ⇒ 本测试红。
     #[test]
-    fn ensure_loaded_and_sprites_are_wired_to_the_base_priority_order() {
+    fn param_window_sprites_delegate_to_shared_rat_scene_without_a_local_reorder() {
         let src = include_str!("param_win.rs");
         // 只切到 `mod tests` 之前（生产段里还有 `#[cfg(test)] pub(crate) fn plan()` 这类小项，
         // 按 `#[cfg(test)]` 切会把 ensure_loaded/sprites 也切掉 —— 那会让本守卫变成假绿）。
@@ -2426,12 +2399,50 @@ mod tests {
             .next()
             .expect("有生产段");
         assert!(
-            production.contains("self.base_order = Some(order)"),
-            "ensure_loaded 必须把 base_layer_order 的结果挂到 ParamWindow::base_order"
+            !production.contains("base_order"),
+            "ParamWindow 不得再有本地 BASE priority 表（workaround 已移除，docs/152）"
         );
         assert!(
-            production.contains("(0, Some(order)) => out.extend(order_base_sprites("),
-            "sprites() 的 BASE 分支必须调用 order_base_sprites"
+            !production.contains("order_base_sprites") && !production.contains("BaseLayerOrder"),
+            "不得再有 order_base_sprites / BaseLayerOrder 局部重排（排序在共享层）"
+        );
+        assert!(
+            production.contains("out.extend(scene.sprites());"),
+            "sprites() 必须直接委托共享 RatScene::sprites()（它按资源头 priority 排序）"
+        );
+    }
+
+    /// docs/154：50 颗 BAR 小图（`pspmb%d_%d.t32`，7×6）的纯解码一半走解码 LRU。
+    /// 注入独立缓存验证：同一颗第二次命中同一 `Arc`、miss 不增；origin/尺寸仍取自头。
+    #[test]
+    fn real_bar_decode_hits_tex_cache_and_keeps_origin_size() {
+        let Ok(assets) = Assets::open_default() else { return };
+        let table = resolve_param_table(&assets).expect("param.tbl");
+        let name = table.bar_name(0, 0).expect("BAR 名");
+        let plan = BarPlan {
+            name: name.clone(),
+            char_index: 0,
+            k: 0,
+            fade_in_ms: 50,
+        };
+        let mut cache = crate::tex_cache::DecodedTextureCache::with_defaults();
+        let a = decode_bar_in(&mut cache, &assets, &plan).expect("BAR 应能解码");
+        let s1 = cache.stats();
+        assert_eq!((s1.misses, s1.hits, s1.entries), (1, 0, 1), "首次必须真解码一次");
+        let b = decode_bar_in(&mut cache, &assets, &plan).expect("BAR again");
+        let s2 = cache.stats();
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &b),
+            "{name} 第二次必须命中缓存（同一个 Arc，不再 read+decode）"
+        );
+        assert_eq!(s2.misses, s1.misses, "第二次不得再 miss");
+        assert_eq!(s2.hits, s1.hits + 1);
+        assert_eq!((a.width, a.height), (7, 6), "pspmb 小图 7×6");
+        assert_eq!(a.origin, (302, 335), "origin 仍来自 T32 头 +0x0C/+0x10（首颗）");
+        assert_eq!((a.width, a.height), (a.surface.width, a.surface.height));
+        assert!(
+            a.surface.pixels.chunks_exact(4).any(|p| p[3] != 0),
+            "解码出的像素应有非零 alpha"
         );
     }
 }

@@ -562,17 +562,31 @@ impl EyecatchScene {
     /// 5 个按钮就是 `RatScene::sprites()` 里 `pebtn00..04.t32` 的四边形（`.rat` 的
     /// obj0..4，见模块文档）；`suppressed`（106 的 `Show(0)`，到下一 tick）时为空。
     ///
-    /// ⚠ 绘制顺序**不**用 `RatScene::sprites()` 的文件对象序：`pescrNN.rat` 把 5 个
-    /// 按钮（obj0..4）排在全屏插画（obj6 `peyeNN.tbm`）**之前**，按文件序画会被
-    /// 插画整块盖住（命中照旧、按钮不可见 —— docs/129 的根因）。这里用
-    /// [`RatScene::sprites_for_eyecatch`]：插画底图最先、按钮面在其上、`.prm` 最后。
+    /// # 顺序 = 资源头 priority（`docs/152`；取代 `docs/129` 的 eyecatch 专用分组）
+    ///
+    /// `pescrNN.rat` 的数组把 5 个按钮（obj0..4）排在**全屏插画（obj6 `peyeNN.tbm`）之前**；
+    /// `docs/129` 时共享层按数组序画 ⇒ 插画把按钮整块盖住，于是临时加了
+    /// `RatScene::sprites_for_eyecatch()`（全屏不透明最先 → 其余非按钮 → 按钮 → `.prm`）。
+    ///
+    /// 真实贴图头证明原版本来就是这么分的（`docs/152` 全库扫描，`pescr01..11` / `cescr01..11`）：
+    /// 插画 `peyeNN.tbm` = **0x7100**；5 个按钮 `pebtnNN.t32` + `peline.t32` = **0x7110**；
+    /// `.prm` `peeff00.prm` 文件头 aux = **0x7120**。原版 `CGTexObj::Load` 把贴图头写进
+    /// `CGObj+0x0C`、`CPRMObj::Open` 把 `.prm` 头写进同一字段，`CGRatObj::Render` 按子
+    /// `CGMan` 树序（priority 升序）画 ⇒ 插画最先、按钮/分隔线在其上、黑幕最后 —— 与旧的
+    /// 专用分组**同一效果**。共享层现在按头 priority 排，所以这里直接用
+    /// [`RatScene::sprites`]（`docs/129` 的特殊顺序已删）。
+    ///
+    /// 与旧分组的唯一差别：`peline.t32`（0x7110）与按钮同 priority，原版同值 tie 是
+    /// `(+0x2C=0, 堆指针)` 不可复现；本实现稳定保持数组序 ⇒ `peline` 排在 5 个按钮之后
+    /// （旧分组硬把它放在按钮之前）。两者都不与按钮矩形重叠（`peline` 在 (460,423) 153×1，
+    /// 按钮 y=276..426 的右边到 x=624，线在 y=423 横跨按钮下方），画面像素无差别。
     pub(crate) fn sprites(&self) -> Vec<SpriteDraw> {
         if self.suppressed {
             return Vec::new();
         }
         self.scene
             .as_ref()
-            .map(RatScene::sprites_for_eyecatch)
+            .map(RatScene::sprites)
             .unwrap_or_default()
     }
 
@@ -663,7 +677,8 @@ impl EyecatchScene {
                 .and_then(|bytes| fmt_image::Header::parse(&bytes).ok())
             {
                 Some(h) => {
-                    table.insert(name, h.width, h.height);
+                    // `docs/152`：与生产 `scene_from_rat` 同形，连贴图头 priority 一起登记。
+                    table.insert_with_priority(name, h.width, h.height, h.priority);
                 }
                 None => {
                     table.insert(name, 0, 0);
@@ -727,7 +742,8 @@ pub(crate) mod tests {
                 .unwrap_or_else(|e| panic!("{name} 必须能从容器读出：{e}"));
             let header = fmt_image::Header::parse(&bytes)
                 .unwrap_or_else(|e| panic!("{name} 的贴图头必须能解析：{e}"));
-            table.insert(name, header.width, header.height);
+            // `docs/152`：贴图头 priority 是子对象排序主键（生产同形）。
+            table.insert_with_priority(name, header.width, header.height, header.priority);
         }
         table
     }
@@ -1385,13 +1401,21 @@ pub(crate) mod tests {
     /// 1. `collect_textures` 收齐 5 个 `pebtn*.t32`（不是只收背景/去重掉按钮）；
     /// 2. 5 个按钮的读字节 → `Header::parse` → `Surface::decode` 全部成功：172×36、
     ///    alpha 非零像素过半 ⇒ 生产 `load_texture` 对它们不会走 `Err`/`Ok(None)`；
-    /// 3. 静止帧 `EyecatchScene::sprites()`（= `RatScene::sprites_for_eyecatch()`）
-    ///    里 **640×480 插画先画、5 个按钮面（172×36，alpha=FF）排在它之后**；
-    ///    未修正的 `RatScene::sprites()`（文件对象序）恰好相反 —— 插画在最后，
-    ///    会把按钮整块盖住（用户截图：背景 CG + 指针可见、5 按钮一个不剩、命中照旧）。
+    /// 3. 静止帧 `EyecatchScene::sprites()`（= 共享 `RatScene::sprites()`）里
+    ///    **640×480 插画先画、5 个按钮面（172×36，alpha=FF）排在它之后** —— 依据是
+    ///    真实贴图头 priority：`peyeNN.tbm`=0x7100 < `pebtn*.t32`/`peline.t32`=0x7110
+    ///    < `peeff00.prm` aux=0x7120（`docs/152` 全库扫描）。
     ///
-    /// 变异：把 `EyecatchScene::sprites()` 里的 `sprites_for_eyecatch` 改回
-    /// `RatScene::sprites` → 本测试红（见 docs/129 §6）。
+    /// `docs/129` 时共享层按 `.rat` 数组序（按钮 obj0..4 在插画 obj6 之前）⇒ 插画把按钮
+    /// 整块盖住；当时临时加了 `RatScene::sprites_for_eyecatch()` 的专用分组（插画 →
+    /// 非按钮 → 按钮 → `.prm`）。`docs/152` 把共享层改成资源头 priority 升序后，专用分组
+    /// 已删（`sprites_for_eyecatch` 不再存在），本测试按**新次序**钉住同一可见性结论：
+    /// 插画最先、5 个按钮随后（同 priority 0x7110 按数组序）、`peline` 在按钮之后
+    /// （旧分组把它放在按钮之前；两者不重叠，像素无差别，见 `EyecatchScene::sprites` 注释）。
+    ///
+    /// 变异：把 `rat_layer::scene_from_rat` 的 `insert_with_priority` 改回 `insert`
+    /// （或把 plan 的排序删掉）⇒ 所有 priority 视为未提供（0）⇒ 退回数组序（按钮先、
+    /// 插画最后）⇒ 本测试红（docs/152 已实做）。
     #[test]
     fn real_pescr_buttons_load_and_are_painted_above_the_illustration_at_rest() {
         let Some(assets) = real_assets() else {
@@ -1485,19 +1509,13 @@ pub(crate) mod tests {
             assert_eq!(sprites[0].size, Some((640.0, 480.0)), "{entry}");
             assert_eq!(sprites[0].alpha, 255, "{entry}");
             assert!(sprites[0].solid.is_none(), "{entry}");
-            // 第 1 枚：peline 分隔线（非按钮贴图）—— 在插画之上、按钮之下。
-            assert_eq!(sprites[1].texture, rt_gfx::TextureId(1005), "{entry}：peline {desc:#?}");
-            assert_eq!((sprites[1].x, sprites[1].y), (460.0, 423.0), "{entry}：peline 位置");
-            assert_eq!(sprites[1].size, Some((153.0, 1.0)), "{entry}：peline 尺寸");
-            assert!(
-                sprites[1].alpha > 0 && sprites[1].alpha < 255,
-                "{entry}：peline 在 t=102 是插值中的半透明（实际 {}）",
-                sprites[1].alpha
-            );
-            assert!(sprites[1].solid.is_none(), "{entry}");
-            // 第 2..7 枚：5 个按钮面，压在插画之上（后画 = 在上面）。
+            // 第 1..=5 枚：5 个按钮面，压在插画之上（后画 = 在上面）。
+            // 它们头 priority 都是 0x7110（与 peline 同值）→ 同值 tie 保持对象数组序：
+            // obj0 pebtn01 → obj1 pebtn00 → obj2 pebtn02 → obj3 pebtn03 → obj4 pebtn04。
+            // （docs/152 全库扫描：pescr01..11/cescr01..11 实测 0x7110，原版同值 tie 是
+            // 堆指针序不可复现；本实现用稳定数组序，见 plan_frame_dual_with_prm 文档。）
             for (i, (tex, y)) in expected_buttons.into_iter().enumerate() {
-                let s = &sprites[2 + i];
+                let s = &sprites[1 + i];
                 assert_eq!(s.texture, tex, "{entry}：按钮面 #{i} 顺序/句柄 {desc:#?}");
                 assert_eq!((s.x, s.y), (452.0, y), "{entry}：按钮面 #{i} 位置");
                 assert_eq!(s.size, Some((172.0, 36.0)), "{entry}：按钮面 #{i} 尺寸");
@@ -1505,21 +1523,39 @@ pub(crate) mod tests {
                 assert!(!s.additive, "{entry}：按钮面 #{i} 非加色");
                 assert!(s.solid.is_none(), "{entry}：按钮面 #{i} 不是 .prm 实色");
                 assert!(
-                    sprites.iter().position(|q| q.texture == bg_id).unwrap() < 2 + i,
+                    sprites.iter().position(|q| q.texture == bg_id).unwrap() < 1 + i,
                     "{entry}：插画必须画在按钮面之前（否则会盖住按钮）"
                 );
             }
-            // 对照（根因指纹）：未修正的通用 `RatScene::sprites()` = 文件对象序 →
-            // 先 5 个按钮、peline，最后才是 640×480 插画 ⇒ 真实 GPU 上插画盖住按钮。
+            // 第 6 枚：peline 分隔线（非按钮贴图，头 priority 同 0x7110）—— 同值 tie 按
+            // 数组序 ⇒ 在 5 个按钮之后、插画之上。旧 `sprites_for_eyecatch` 分组把它放在
+            // 按钮之前；两者矩形不重叠（peline y=423..424，按钮 y=276..420 或 426..462），
+            // 所以像素结果相同，现在以头 priority + 数组序 tie 为准（`docs/152`）。
+            assert_eq!(sprites[6].texture, rt_gfx::TextureId(1005), "{entry}：peline {desc:#?}");
+            assert_eq!((sprites[6].x, sprites[6].y), (460.0, 423.0), "{entry}：peline 位置");
+            assert_eq!(sprites[6].size, Some((153.0, 1.0)), "{entry}：peline 尺寸");
+            assert!(
+                sprites[6].alpha > 0 && sprites[6].alpha < 255,
+                "{entry}：peline 在 t=102 是插值中的半透明（实际 {}）",
+                sprites[6].alpha
+            );
+            assert!(sprites[6].solid.is_none(), "{entry}");
+            // 共享层同源：通用 `RatScene::sprites()` 现在与 `EyecatchScene::sprites()` 同一次序
+            // （不再有 eyecatch 专用分组，`sprites_for_eyecatch` 已删）——
+            // 插画最先、5 按钮、peline 最后；数组序会让插画排在最后盖住按钮（docs/129 的旧根因）。
             let raw = eye.scene.as_ref().expect("已装").sprites();
             assert_eq!(raw.len(), 7, "{entry}：通用路径同样 7 枚");
             assert!(
-                raw[..5].iter().all(|s| s.size == Some((172.0, 36.0))),
-                "{entry}：文件序的前 5 枚是按钮（根因指纹）"
+                raw.iter().map(|s| s.texture).eq(sprites.iter().map(|s| s.texture)),
+                "{entry}：共享 `RatScene::sprites()` 与 `EyecatchScene::sprites()` 必须逐枚同序"
             );
             assert_eq!(
-                raw[6].texture, bg_id,
-                "{entry}：文件序把 640×480 插画排在最后 —— 这就是按钮被盖住的原因"
+                raw[0].texture, bg_id,
+                "{entry}：共享层按头 priority（0x7100）把 640×480 插画排在最前"
+            );
+            assert!(
+                raw[1..6].iter().all(|s| s.size == Some((172.0, 36.0))),
+                "{entry}：接下来 5 枚是按钮（0x7110，同值按数组序）"
             );
             // 命中测试走 plan 几何，和绘制顺序无关：静止帧点 5 个按钮中心仍逐个命中。
             for button in 104..=108 {

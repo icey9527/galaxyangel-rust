@@ -20,14 +20,15 @@
 //! | `4444` | 16 | ARGB4444（4 位 alpha） | 1064 |
 //! | `1555` | 16 | ARGB1555（1 位 alpha） | 898 |
 //! | `TBM ` | 24 | BGR888，alpha 恒 255 | 331 |
-//! | `TBM ` | 16 | `R5G5B5`（R=15..11, G=10..6, B=4..0），见 [`Tbm16Layout`] | 421 |
+//! | `TBM ` | 16 | `R5G6B5`（R=15..11, G=10..5, B=4..0，无 alpha），见 [`Tbm16Layout`] | 421 |
 //!
-//! > **TBM 16bpp 的位段**：`docs/03`/`docs/06` 留下的是「A1R5G5B5 还是 X1R5G5B5」
-//! > 这个未决分歧。本 crate 实现了三种解释，并用全量真实数据验证：
-//! > **bit5 在 421 张图、7158 万像素里恒为 0**，三个 5 位通道正好落在
-//! > `15..11 / 10..6 / 4..0`，且与 `TBM colorBits=24` 的 R/G/B 均值同序 ——
-//! > 即真实布局是 [`Tbm16Layout::Rgb555`]，**没有 alpha**。
-//! > 默认值仍按项目要求设为 `A1R5G5B5`，切换只需换一个 feature（见 `Cargo.toml`）。
+//! > **TBM 16bpp 的位段**：原版加载器（docs/155）在 `colorBits == 16` 时请求并创建
+//! > **D3DFMT_R5G6B5**（`D3DFORMAT` 23，不是 24 = `X1R5G5B5`、也不是 25 = `A1R5G5B5`），
+//! > 再把 16 位像素字原样上传 —— 即 [`Tbm16Layout::Rgb565`]：
+//! > R=`15..11`、G=`10..5`（6 位）、B=`4..0`，**没有 alpha**（bit15 是 R 的最高位）。
+//! > 全量真实数据（421 张、71,587,836 字）里 **bit5 恒为 0**，所以 G 只取偶数值；
+//! > 与按位统计拟合的 [`Tbm16Layout::Rgb555`] 相比只差 G 的位扩展（≤4/255）。
+//! > 默认 feature 是 `tbm16-rgb565`；其余三种仅作为显式对照选项保留（见 `Cargo.toml`）。
 //!
 //! # 结构骨架（两种格式共用）
 //!
@@ -92,9 +93,12 @@ pub use tiles::{Tile, Tiles};
     all(feature = "tbm16-a1r5g5b5", feature = "tbm16-x1r5g5b5"),
     all(feature = "tbm16-a1r5g5b5", feature = "tbm16-rgb555"),
     all(feature = "tbm16-x1r5g5b5", feature = "tbm16-rgb555"),
+    all(feature = "tbm16-a1r5g5b5", feature = "tbm16-rgb565"),
+    all(feature = "tbm16-x1r5g5b5", feature = "tbm16-rgb565"),
+    all(feature = "tbm16-rgb555", feature = "tbm16-rgb565"),
 ))]
 compile_error!(
-    "fmt-image: 特征 `tbm16-a1r5g5b5` / `tbm16-x1r5g5b5` / `tbm16-rgb555` 互斥，只能开一个"
+    "fmt-image: 特征 `tbm16-rgb565` / `tbm16-rgb555` / `tbm16-a1r5g5b5` / `tbm16-x1r5g5b5` 互斥，只能开一个"
 );
 
 /// 解码后的画布：**统一 RGBA8**，通道序与 wgpu/winit 直接对齐。
@@ -124,7 +128,7 @@ impl std::fmt::Debug for Surface {
 impl Surface {
     /// 从容器条目字节解码（由上层用 `fmt-hub` 读出，本函数**不打开文件**）。
     ///
-    /// TBM `colorBits == 16` 用编译期默认布局（默认 A1R5G5B5）。
+    /// TBM `colorBits == 16` 用编译期默认布局（默认 `Rgb565`，与原版 `D3DFMT_R5G6B5` 一致）。
     pub fn decode(data: &[u8]) -> Result<Self, ImageError> {
         Self::decode_with(data, DecodeOptions::default())
     }
@@ -203,7 +207,7 @@ impl Surface {
         Some([s[0], s[1], s[2], s[3]])
     }
 
-    /// 是否整张图都完全不透明（TBM 24bpp / X1R5G5B5 恒为真）。
+    /// 是否整张图都完全不透明（TBM 24bpp / X1R5G5B5 / Rgb555 / Rgb565 恒为真）。
     pub fn is_opaque(&self) -> bool {
         self.pixels.chunks_exact(4).all(|p| p[3] == 0xFF)
     }

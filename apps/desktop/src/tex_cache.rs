@@ -66,6 +66,36 @@ pub(crate) struct CachedImage {
     /// 头 `+0x0C/+0x10` 的 `(pos_x, pos_y)`。rat 只对 `.t32` 取它作 origin；
     /// title 的 `decode_origin_for_rat` 原本对每张贴图都读这两个字节。
     pub origin: (i32, i32),
+    /// 头里的 magic 种类（`place.rs` 的 `PlaceImage::kind` / `portrait.rs` 的自校验用）。
+    pub kind: fmt_image::ImageKind,
+    /// 头里的分块数（`place.rs` 的「实测 47/47 全是 1 块」自校验用）。
+    pub parts: u32,
+}
+
+/// 解码失败的三类原因（docs/154）。
+///
+/// [`decode_image`] / [`decode_image_into`] 仍把它们压成与 docs/146 逐字一致的
+/// `String`；需要区分「容器里没有（`NoAsset`）」与「解不开（`Decode`）」的调用方
+/// （`bg` / `place` / `face` / `portrait`）用 `*_detailed` 变体直接匹配。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DecodeFailure {
+    /// `Assets::read_path` 失败：容器里取不到这条。
+    Read(String),
+    /// `fmt_image::Header::parse` 失败。
+    Header(String),
+    /// `fmt_image::Surface::decode(_with)` 失败。
+    Pixels(String),
+}
+
+impl DecodeFailure {
+    /// docs/146 的两处旧错误文案（逐字）。
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Read(e) => format!("容器里找不到它（{e}）"),
+            Self::Header(e) => format!("头解析失败：{e}"),
+            Self::Pixels(e) => format!("像素解码失败：{e}"),
+        }
+    }
 }
 
 /// 缓存命中统计（诊断 / 测试 / 基准用）。
@@ -231,33 +261,74 @@ impl DecodedTextureCache {
     }
 }
 
+/// 缓存键：默认选项沿用 docs/146 的「贴图名 ASCII 小写」；
+/// 显式非默认选项（如 `bg`/`place` 的 `Rgb555`）加后缀，避免与默认解码结果串像素。
+fn cache_key(name: &str, options: fmt_image::DecodeOptions) -> String {
+    let lower = name.to_ascii_lowercase();
+    if options == fmt_image::DecodeOptions::default() {
+        lower
+    } else {
+        format!("{lower}#tbm16={:?}", options.tbm16)
+    }
+}
+
 /// 真正走 `read_path + Header::parse + Surface::decode` 的那一半（**不经缓存**）。
-///
-/// 失败信息与原来的 `rat_layer::load_texture` / `title::load::decode_one` 逐字一致。
-fn decode_uncached(assets: &Assets, name: &str) -> Result<CachedImage, String> {
+fn decode_uncached_with(
+    assets: &Assets,
+    name: &str,
+    options: fmt_image::DecodeOptions,
+) -> Result<CachedImage, DecodeFailure> {
     let bytes = assets
         .read_path(name)
-        .map_err(|e| format!("容器里找不到它（{e}）"))?;
-    let header = fmt_image::Header::parse(&bytes).map_err(|e| format!("头解析失败：{e}"))?;
-    let surface =
-        fmt_image::Surface::decode(&bytes).map_err(|e| format!("像素解码失败：{e}"))?;
+        .map_err(DecodeFailure::Read)?;
+    let header =
+        fmt_image::Header::parse(&bytes).map_err(|e| DecodeFailure::Header(format!("{e}")))?;
+    let surface = if options == fmt_image::DecodeOptions::default() {
+        fmt_image::Surface::decode(&bytes)
+    } else {
+        fmt_image::Surface::decode_with(&bytes, options)
+    }
+    .map_err(|e| DecodeFailure::Pixels(format!("{e}")))?;
     Ok(CachedImage {
         width: header.width,
         height: header.height,
         priority: header.priority,
         additive: header.is_additive(),
         origin: (header.pos_x, header.pos_y),
+        kind: header.kind,
+        parts: header.parts,
         surface: Arc::new(surface),
     })
 }
 
 /// 在**指定缓存**上做「解码结果缓存」（不碰全局单例；测试 / 基准可独立构造）。
+///
+/// 失败仍是 `String`，与 docs/146 的旧文案逐字一致。
 pub(crate) fn decode_image_into(
     cache: &mut DecodedTextureCache,
     assets: &Assets,
     name: &str,
 ) -> Result<Arc<CachedImage>, String> {
-    cache.get_or_insert_with(name, || decode_uncached(assets, name).map(Arc::new))
+    decode_image_into_detailed(
+        cache,
+        assets,
+        name,
+        fmt_image::DecodeOptions::default(),
+    )
+    .map_err(|e| e.message())
+}
+
+/// 同 [`decode_image_into`]，但保留失败的三类原因，并可指定解码选项（docs/154）。
+pub(crate) fn decode_image_into_detailed(
+    cache: &mut DecodedTextureCache,
+    assets: &Assets,
+    name: &str,
+    options: fmt_image::DecodeOptions,
+) -> Result<Arc<CachedImage>, DecodeFailure> {
+    let key = cache_key(name, options);
+    cache.get_or_insert_with(&key, || {
+        decode_uncached_with(assets, name, options).map(Arc::new)
+    })
 }
 
 fn global() -> &'static Mutex<DecodedTextureCache> {
@@ -272,8 +343,21 @@ fn lock_global() -> MutexGuard<'static, DecodedTextureCache> {
 
 /// 进程级缓存上的「读一张贴图并解码（命中则零 IO）」。生产路径用这一条。
 pub(crate) fn decode_image(assets: &Assets, name: &str) -> Result<Arc<CachedImage>, String> {
+    decode_image_detailed(assets, name, fmt_image::DecodeOptions::default())
+        .map_err(|e| e.message())
+}
+
+/// 同 [`decode_image`]，但保留失败原因并可指定解码选项（docs/154）。
+///
+/// `bg` / `place` 用 `DecodeOptions::with_tbm16(Tbm16Layout::Rgb555)`；
+/// `face` / `portrait` 需要把 `Read` 报成 `*Missing::NoAsset`、其余报 `Decode`。
+pub(crate) fn decode_image_detailed(
+    assets: &Assets,
+    name: &str,
+    options: fmt_image::DecodeOptions,
+) -> Result<Arc<CachedImage>, DecodeFailure> {
     let mut cache = lock_global();
-    decode_image_into(&mut cache, assets, name)
+    decode_image_into_detailed(&mut cache, assets, name, options)
 }
 
 /// 只查进程级缓存（不算命中、不触发解码）。给 title 取 origin 用。
@@ -314,6 +398,8 @@ mod tests {
             priority: 0,
             additive: false,
             origin: (0, 0),
+            kind: fmt_image::ImageKind::T32,
+            parts: 1,
         })
     }
 
@@ -566,6 +652,78 @@ mod tests {
         assert!(r.is_err());
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.stats().misses, 1);
+    }
+
+    /// docs/154：`DecodeFailure` 的旧文案逐字保留；三类原因可区分。
+    #[test]
+    fn decode_failure_variants_keep_the_old_wording() {
+        let read = DecodeFailure::Read("gone".into());
+        let header = DecodeFailure::Header("bad header".into());
+        let pixels = DecodeFailure::Pixels("bad pixels".into());
+        assert_eq!(read.message(), "容器里找不到它（gone）");
+        assert_eq!(header.message(), "头解析失败：bad header");
+        assert_eq!(pixels.message(), "像素解码失败：bad pixels");
+    }
+
+    /// docs/154：`*_detailed` 把「容器里没有」保留成 `Read`（调用方据此报 `NoAsset`），
+    /// 而不是压成字符串；失败不进缓存。
+    #[test]
+    fn real_detailed_missing_texture_is_read_failure_and_not_cached() {
+        let Some(assets) = real_assets() else { return };
+        let mut cache = DecodedTextureCache::with_defaults();
+        let r = decode_image_into_detailed(
+            &mut cache,
+            &assets,
+            "__no_such_texture__.t32",
+            fmt_image::DecodeOptions::default(),
+        );
+        assert!(
+            matches!(r, Err(DecodeFailure::Read(_))),
+            "容器里没有必须报 Read（bg/place/face/portrait 靠它区分 NoAsset），实际 {r:?}"
+        );
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.stats().misses, 1);
+        // 旧的字符串入口文案不变（docs/146）
+        let old = decode_image_into(&mut cache, &assets, "__no_such_texture__.t32").unwrap_err();
+        assert!(old.starts_with("容器里找不到它（"), "旧文案被改了：{old}");
+    }
+
+    /// docs/154：显式 `Rgb555` 选项进缓存键 —— 命中同一项、按该选项解码、
+    /// 与默认选项解出的同名贴图不串像素。
+    #[test]
+    fn real_explicit_rgb555_option_is_a_separate_cache_entry_and_honored() {
+        let Some(assets) = real_assets() else { return };
+        let mut cache = DecodedTextureCache::with_defaults();
+        let rgb = fmt_image::DecodeOptions::with_tbm16(fmt_image::Tbm16Layout::Rgb555);
+        let a = decode_image_into_detailed(&mut cache, &assets, "pjbk005i.tbm", rgb)
+            .expect("pjbk005i.tbm 应能解码");
+        let s1 = cache.stats();
+        let b = decode_image_into_detailed(&mut cache, &assets, "PJBK005I.TBM", rgb)
+            .expect("大小写变体同样命中");
+        let s2 = cache.stats();
+        assert!(Arc::ptr_eq(&a, &b), "同一选项下第二次必须命中同一个 Arc");
+        assert_eq!((s1.misses, s1.hits, s1.entries), (1, 0, 1));
+        assert_eq!(s2.misses, s1.misses);
+        assert_eq!(s2.hits, s1.hits + 1);
+        // 像素必须就是显式 Rgb555 的解码结果（背景 100% 不透明）。
+        let raw = assets.read_path("pjbk005i.tbm").expect("raw");
+        let want = fmt_image::Surface::decode_with(&raw, rgb).expect("explicit decode");
+        assert_eq!(a.surface.pixels, want.pixels, "缓存命中返回的像素必须按 Rgb555 解");
+        let opaque = a.surface.pixels.chunks_exact(4).filter(|p| p[3] == 255).count();
+        assert_eq!(opaque, (a.width * a.height) as usize, "Rgb555 背景应全部不透明");
+        // 默认选项是另一个键：不命中、也不覆盖 Rgb555 那一项。
+        let d = decode_image_into_detailed(
+            &mut cache,
+            &assets,
+            "pjbk005i.tbm",
+            fmt_image::DecodeOptions::default(),
+        )
+        .expect("默认选项解码");
+        let s3 = cache.stats();
+        assert!(!Arc::ptr_eq(&a, &d), "显式选项与默认选项必须分开缓存");
+        assert_eq!(s3.entries, 2, "两个选项各一项");
+        assert_eq!(s3.misses, s2.misses + 1);
+        assert!(Arc::ptr_eq(&a, &decode_image_into_detailed(&mut cache, &assets, "pjbk005i.tbm", rgb).unwrap()));
     }
 
     /// 进程级单例的冒烟：拿到正确尺寸，第二次不重解（不依赖指针相等以免与并行测试的淘汰竞争）。

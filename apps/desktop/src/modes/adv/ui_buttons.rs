@@ -732,12 +732,36 @@ fn read_header(assets: &Assets, name: &str) -> Result<fmt_image::Header, assets:
 }
 
 /// 解码一张按钮贴图的像素（**只给调试预览用**，正常渲染由接线层上传）。
-pub fn load_surface(assets: &Assets, name: &str) -> Result<fmt_image::Surface, assets::LoadError> {
-    let bytes = assets
-        .read_path(name)
-        .map_err(|e| assets::LoadError::Chain(format!("读不到 {name}: {e}")))?;
-    fmt_image::Surface::decode(&bytes)
-        .map_err(|e| assets::LoadError::Chain(format!("{name} 解码失败: {e}")))
+///
+/// docs/154：走进程级解码 LRU，返回共享 `Arc`（命中不再 read/decode）；错误文案不变。
+pub fn load_surface(
+    assets: &Assets,
+    name: &str,
+) -> Result<std::sync::Arc<fmt_image::Surface>, assets::LoadError> {
+    crate::tex_cache::with_cache(|cache| load_surface_in(cache, assets, name))
+}
+
+/// [`load_surface`] 的缓存注入版（测试用独立缓存数 miss/hit；生产走进程级单例）。
+fn load_surface_in(
+    cache: &mut crate::tex_cache::DecodedTextureCache,
+    assets: &Assets,
+    name: &str,
+) -> Result<std::sync::Arc<fmt_image::Surface>, assets::LoadError> {
+    match crate::tex_cache::decode_image_into_detailed(
+        cache,
+        assets,
+        name,
+        fmt_image::DecodeOptions::default(),
+    ) {
+        Ok(image) => Ok(std::sync::Arc::clone(&image.surface)),
+        Err(crate::tex_cache::DecodeFailure::Read(e)) => Err(assets::LoadError::Chain(format!(
+            "读不到 {name}: {e}"
+        ))),
+        Err(crate::tex_cache::DecodeFailure::Header(e))
+        | Err(crate::tex_cache::DecodeFailure::Pixels(e)) => Err(assets::LoadError::Chain(format!(
+            "{name} 解码失败: {e}"
+        ))),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3567,5 +3591,37 @@ mod tests {
         assert_eq!(hit.group, Group::A);
         assert_eq!(hit.icon, Icon::PageCursor);
         assert_eq!(hit.id, 4);
+    }
+
+    /// docs/154：`load_surface`（调试预览用的解码入口）走进程级解码 LRU。
+    /// 注入独立缓存验证：同一按钮第二次命中同一 `Arc`、miss 不增、字节账目正确。
+    #[test]
+    fn real_load_surface_hits_decode_cache_and_returns_shared_arc() {
+        let Some((assets, set)) = real() else { return };
+        let name = set.get(1).expect("下标 1 的按钮应能载入").resource.clone();
+        let mut cache = crate::tex_cache::DecodedTextureCache::with_defaults();
+        let a = load_surface_in(&mut cache, &assets, &name).expect("按钮贴图应能解码");
+        let s1 = cache.stats();
+        let b = load_surface_in(&mut cache, &assets, &name).expect("again");
+        let s2 = cache.stats();
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &b),
+            "{name} 第二次必须命中缓存（同一个 Arc，不再 read+decode）"
+        );
+        assert_eq!((s1.misses, s1.hits, s1.entries), (1, 0, 1), "首次必须真解码一次");
+        assert_stats_unchanged(&s1, &s2);
+        assert_eq!(s2.hits, s1.hits + 1);
+        assert_eq!(s1.bytes, a.pixels.len(), "缓存字节 = RGBA 像素字节数");
+        assert_eq!((a.width, a.height), (set.get(1).unwrap().header.width, set.get(1).unwrap().header.height));
+    }
+
+    /// 同一按钮第二次加载：`misses` 不变、`hits` +1、条数不变。
+    fn assert_stats_unchanged(
+        before: &crate::tex_cache::CacheStats,
+        after: &crate::tex_cache::CacheStats,
+    ) {
+        assert_eq!(after.misses, before.misses, "第二次不得再 miss");
+        assert_eq!(after.entries, before.entries, "条数不变");
+        assert_eq!(after.bytes, before.bytes, "字节账目不变");
     }
 }

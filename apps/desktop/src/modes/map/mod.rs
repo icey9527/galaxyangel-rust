@@ -27,18 +27,22 @@
 //! * 首个 `sub_410CA0` 之前 `0x40ED80` 末尾 `sub_410BE0(this, 0)` 把全部对象设为不可见；`SetEffect` 自己把对象
 //!   标回可见并从 alpha 0 起淡。4400 组里索引 3..7（说话人 + 三行 COM 等）在 `0x411250` 里是 `Show(0)`：
 //!   淡入/淡出期间不画文字层，只有淡入完成（Armed）才显示。
-//! * 省略/近似：Esc 菜单前原版**没有**淡出（`sub_412290` 直接开菜单），我方同样直接 `Menu`；
-//!   淡入期间原版 Esc 会置 `+4416` 并在 Armed 后立刻开菜单，我方直接忽略（近似）；
+//! * Esc 菜单前原版**没有**淡出（`sub_412290` 直接开菜单），我方同样直接 `Menu`；
+//!   非 Armed 的 Esc 按原版置 `this+4416` 锁存，phase 2 第一帧消费 → `Menu`（M5）；
+//! * 按钮 flags/状态机（M5）：`&1` 矩形前缀、`&0x10` 禁用保留常态图、`&0x40` 按下时播点击音、
+//!   `&0x80` 静音、`0x80000000` 隐藏、pressed 4/5/6（**不换图**，焦点跟随鼠标、拖出取消）、
+//!   `sub_402DB0` 悬停/点击音经 `drain_sounds()` 交宿主 `SysSfx`、`4417` BGM 淡出等待、
+//!   `*(game+776)+8==0` → 1ms 过渡；
 //!   按钮管理器 `sub_402AE0` 对各按钮状态图的逐对象 SetEffect 细节未逐位还原 → 统一用全局淡变 alpha。
-//! * PMBASE.TBM 是 `TBM ` colorBits=16：`fmt_image::Surface::decode` 的默认布局是 `A1R5G5B5`
-//!   （bit15 当 alpha → 本图 305303/307200 像素 alpha=0），**红网格/星云全被透明掉**。原版实测布局
-//!   是 `R5G5B5`（无 alpha，见 `crates/fmt-image/src/pixels.rs` 的 `Tbm16Layout::Rgb555` 文档）→ 地图解图
-//!   显式 `decode_with(DecodeOptions { tbm16: Tbm16Layout::Rgb555 })`。
+//! * PMBASE.TBM 是 `TBM ` colorBits=16：旧默认 `A1R5G5B5` 把 bit15 当 alpha（305303/307200 透明，
+//!   红网格全丢）；原版是 `D3DFMT_R5G6B5`（`Tbm16Layout::Rgb565`，无 alpha）→ 地图解图显式用
+//!   `decode_with(DecodeOptions { tbm16: Tbm16Layout::Rgb565 })`（M5 按 docs/154 跟随原版）。
 //!
-//! # 仍未做（docs/147 §未做）
+//! # 仍未做
 //! * `0x1CC` 快照：`CHARxx` 的 `Wxx` 值无法解析（M3）→ 只画纯数字 CHAR（tbi_01）；
 //! * `P_xx`：`sub_40FE80` 格式已读清，但实测 10 张 tbi 表都没有 `P_xx` 键（失败关闭保留）；
-//! * 按钮 `&1` 矩形判据 / `&0x40` mouse-down 确认 / `&0x80` 静音 / 按下态 4..6 中间态 / 点击音未做。
+//! * `PtCanClick` 的逐像素对象命中仍是图头矩形近似（真实数据无 `&1`，走的是该近似）；
+//! * 地图 BGM 播放器（`this+16`）未移植 → `bgm_playing` 恒 false，`4417` BGM 淡出分支只就绪未触发。
 
 pub mod table;
 
@@ -134,10 +138,47 @@ pub enum MapPending {
     },
 }
 
-/// 原版 `sub_4121F0(100)`：淡变 100ms（配置项 `*(game+776)+8 == 0` 时退化为 1ms；我方无该开关 → 100）。
+/// 按钮管理器状态（原版 `this[13]`，`sub_401CB0/401CD0/4023F0/4024B0/4029F0/402750`）：
+///
+/// * `Idle(1)`：`sub_401C80` 停用 / 刚构造；`sub_401440` 建完是状态 1；
+/// * `Ready(2)`：`0x411060`（18501 淡入完成）调 `sub_401CB0` 1→2；下一帧 `sub_401CD0` 才 2→3；
+/// * `Armed(3)`：可悬停/点击/键盘；`handle` 只在这个状态收确认/导航；
+/// * `Pressed(4)`：鼠标按下（`sub_4023F0`，`SetCapture`）——焦点仍跟随鼠标（`sub_401CD0` case 4）；
+/// * `Released(5)`：鼠标松开且仍在有效按钮上（`sub_4024B0`）/ 键盘 Enter（`sub_4029F0`）置 5；
+/// * `Clicked(6)`：下一次 `sub_401CD0` case 5 → 6；`0x410CA0` 只在 `this[13]==6 && sub_401DF0()!=-1` 时
+///   进 phase 3（`0x410D42`）。**pressed 4/5/6 不切换按钮贴图**（`sub_402130` 只看 flags 与焦点）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapButtonState {
+    Idle = 1,
+    Ready = 2,
+    Armed = 3,
+    Pressed = 4,
+    Released = 5,
+    Clicked = 6,
+}
+
+/// `sub_402DB0(this, a2)` 的两个系统音（`PlaySysSE` 的底层）：
+/// * `a2=0` → `GetStrFromIdx(0)` = `ga_syssnd.idx[GA_SYSSOUND]` 第 0 条 = `ses_0001.wav`
+///   → [`SysSfx::play_hover`](crate::audio::sys_sfx::SysSfx::play_hover)；
+/// * `a2=1` → 第 1 条 = `ses_0003.wav`
+///   → [`SysSfx::play_confirm`](crate::audio::sys_sfx::SysSfx::play_confirm)。
+///
+/// 地图状态机只排队，不直接持有音频设备（宿主 `AdvScene` 从 `drain_sounds()` 取出并用 `SysSfx` 播）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapSound {
+    Hover,
+    Confirm,
+}
+
+/// 原版 `sub_4121F0(100)`：淡变 100ms（配置项 `*(game+776)+8 == 0` — GAS1 `unknown_00[2]`
+/// / `skip_transitions` — 时退化为 1ms，见 [`MapScene::set_skip_transitions`]；默认 100）。
 pub const MAP_FADE_MS: u32 = 100;
 /// 原版 `sub_6208E910`：`if (a2 >= 17) a2 = 17` —— 单帧 dt 上限 17ms（≥ `ceil(100/17)=6` 帧完成）。
 pub const MAP_FADE_DT_CAP_MS: u32 = 17;
+/// 原版 `0x410D95..0x410DA5`：选事件时若 BGM 在播，`sub_403540(this+16, sub_4121F0(200))`
+/// 给 BGM 做 200ms 淡出（`config[2]==0` → `sub_4121F0` 返回 1ms）；`this+4417=1` 时 phase 4
+/// 等 `0x4741`（CDS fade-out 完成消息）再 `sub_4110C0` 派发。
+pub const MAP_BGM_FADE_MS: u32 = 200;
 
 /// 图像头里对排布有用的字段（`T32/TBM` 头 `+0x08` priority、`+0x0C/+0x10` pos）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,6 +287,22 @@ pub struct MapScene {
     fade_elapsed_ms: u32,
     /// 淡出完成后要派发的结果（`sub_4110C0`）；仅 `FadeOut`/`Dispatch` 有意义。
     pending: Option<MapPending>,
+    /// 按钮管理器 `this[13]`（见 [`MapButtonState`]）。
+    manager: MapButtonState,
+    /// 最近一次指针位置（原版 `0x401F00` 每帧 `GetCursorPos` 轮询；Armed/Pressed 下焦点跟随它）。
+    pointer: Option<(f32, f32)>,
+    /// 待宿主播的 `sub_402DB0` 系统音（见 [`MapSound`]）。
+    sounds: Vec<MapSound>,
+    /// 原版 `this+4416`：Esc 锁存。`0x410AF0` case 27 在任意子相位只写 1；`0x410CA0` 只在 phase 2 消费。
+    esc_latched: bool,
+    /// 原版 `*(game+776)+8 == 0` → `sub_4121F0(a2)` 返回 1ms（GAS1 `unknown_00[2]`，我方
+    /// [`crate::modes::adv::settings::RuntimeConfig::skip_transitions`] 的「关闭动画」）。
+    skip_transitions: bool,
+    /// 原版 `this+16`（地图 BGM 播放器）是否在播（`sub_403520`）。我方 map 目前不播 BGM → false。
+    bgm_playing: bool,
+    /// 原版 `this+4417`：选事件时给正在播的 BGM `SetFadeOut(200ms)`，淡完前不派发。
+    /// `Some(ms)` = 还在等 BGM 淡出（剩余毫秒）；`None` = 4417 为 0。
+    bgm_fade_wait_ms: Option<u32>,
     face_tbl: FaceTable,
     place_tbl: PlaceTable,
     speakers: Option<SpeakerNames>,
@@ -489,6 +546,13 @@ impl MapScene {
             phase: MapPhase::FadeIn,
             fade_elapsed_ms: 0,
             pending: None,
+            manager: MapButtonState::Idle,
+            pointer: None,
+            sounds: Vec::new(),
+            esc_latched: false,
+            skip_transitions: false,
+            bgm_playing: false,
+            bgm_fade_wait_ms: None,
             face_tbl,
             place_tbl,
             speakers,
@@ -557,19 +621,66 @@ impl MapScene {
     pub fn pending(&self) -> Option<MapPending> {
         self.pending
     }
-    /// Armed（phase 2 且无未消费结论）才接受输入与选择。
+    /// 按钮管理器状态（原版 `this[13]`，见 [`MapButtonState`]）。
+    pub fn manager_state(&self) -> MapButtonState {
+        self.manager
+    }
+    /// 原版 `this+4416`：淡变期间按下的 Esc 是否已锁存、等 Armed 后第一帧开菜单。
+    pub fn esc_latched(&self) -> bool {
+        self.esc_latched
+    }
+    /// 原版 `sub_4121F0` 的 `*(game+776)+8 == 0`（GAS1 `unknown_00[2]` == 0 = 关闭过渡）：
+    /// 开启后淡入/淡出与 BGM 淡出都退化为 1ms。
+    pub fn skip_transitions(&self) -> bool {
+        self.skip_transitions
+    }
+    /// 设置「跳过过渡」配置（`AdvScene::start_map` 从 `runtime_config.skip_transitions` 传入）。
+    pub fn set_skip_transitions(&mut self, skip: bool) {
+        self.skip_transitions = skip;
+    }
+    /// 原版 `this+16` BGM 播放器是否在播（`sub_403520`）。我方 map 暂未接 BGM 播放，宿主可不调（默认 false）。
+    pub fn set_bgm_playing(&mut self, playing: bool) {
+        self.bgm_playing = playing;
+        if !playing {
+            self.bgm_fade_wait_ms = None;
+        }
+    }
+    /// 原版 `this+4417` 是否在等 BGM 淡出（`Some` = 处于等待）。
+    pub fn bgm_fade_pending(&self) -> bool {
+        self.bgm_fade_wait_ms.is_some()
+    }
+    /// 取出自上次调用以来 `sub_402DB0` 排队的系统音（宿主用 `SysSfx` 播放）。
+    pub fn drain_sounds(&mut self) -> Vec<MapSound> {
+        std::mem::take(&mut self.sounds)
+    }
+    /// Armed（phase 2 **且**按钮管理器状态 3 **且**无未消费结论）才接受输入与选择。
+    /// 原版 18501 只把 `this[13]` 1→2，下一帧 `sub_401CD0` 才 2→3（`0x401CB0`/`0x401CD0`）。
     pub fn is_ready(&self) -> bool {
-        self.phase == MapPhase::Armed && self.outcome == MapOutcome::None
+        self.phase == MapPhase::Armed
+            && self.manager == MapButtonState::Armed
+            && self.outcome == MapOutcome::None
     }
     /// 当前所有淡变对象的 alpha（原版 `sub_6208E910`：`from + elapsed*(to-from)/duration`）。
     /// from/to 以对象基础 alpha 255 计（地图图片资源 `*+0x78` 高字节都是 255）：
     /// * 淡入（effect 1）：`0 → 255`，`elapsed*255/100`；
     /// * 淡出（effect 2）：`255 → 0`，`255 + elapsed*(0-255)/100`（C 的整数除法向 0 截断）；
     /// * Armed / Dispatch：255（Armed 已满；Dispatch 是淡出结束的下一帧，已全透明，但此时不再渲染）。
+    pub fn fade_duration_ms(&self) -> u32 {
+        self.configured_fade_ms(MAP_FADE_MS)
+    }
+    /// 原版 `sub_4121F0(a2)`：`config[2]==0` → 1ms；`a2<=1` → 1ms；否则原值。
+    fn configured_fade_ms(&self, requested: u32) -> u32 {
+        if self.skip_transitions || requested <= 1 {
+            1
+        } else {
+            requested
+        }
+    }
     pub fn fade_alpha(&self) -> u8 {
         let base: i32 = 255;
-        let e = self.fade_elapsed_ms.min(MAP_FADE_MS) as i32;
-        let d = MAP_FADE_MS as i32;
+        let duration = self.fade_duration_ms();
+        let e = self.fade_elapsed_ms.min(duration) as i32;
+        let d = duration as i32;
         let a = match self.phase {
             MapPhase::FadeIn => e * base / d,
             MapPhase::FadeOut => base + e * (0 - base) / d,
@@ -595,14 +706,18 @@ impl MapScene {
     pub fn clear_outcome(&mut self) {
         self.outcome = MapOutcome::None;
     }
-    /// 推进淡变相位（每帧调用；`dt_ms` = 宿主 `dt * 1000` 截断，原版
-    /// `CGMan::UpdateObjects(cman, (__int64)(dt*1000.0))`）。返回这一帧要交给宿主的结论：
+    /// 推进地图主状态（原版 `0x410A30` 每帧：先 `sub_410CA0` 再 `CGMan::UpdateObjects(dt*1000)`）。
+    /// 返回这一帧要交给宿主的结论：
     ///
-    /// * `FadeIn`：`elapsed += min(dt,17)`；到 100ms 的同一 tick → `Armed`
-    ///   （对应哨兵 `PMBASE.TBM` 的 `18501` → `sub_411060` phase 1→2）；
-    /// * `Armed`：无动作；
+    /// * `FadeIn`：`elapsed += min(dt,17)`；到 100ms（`skip_transitions` 时 1ms）的同一 tick →
+    ///   `phase=Armed`、按钮管理器 `1→2`（对应哨兵 `PMBASE.TBM` 的 `18501` → `sub_411060` +
+    ///   `sub_401CB0`）；下一次 tick 的 `sub_401CD0` 才 `2→3`（[`Self::is_ready`] 才为 true）；
+    /// * `Armed`：先消费 `4416` Esc 锁存（开菜单，返回 `Menu`）；否则轮询按钮管理器：
+    ///   `Ready→Armed`；`Armed/Pressed` 用最近指针位置重算悬停；`Released→Clicked` 后
+    ///   `0x410CA0` 的 phase 2 判据 `this[13]==6 && sub_401DF0()!=-1` → 换块/选事件进入淡出；
     /// * `FadeOut`：`elapsed += min(dt,17)`；到 100ms → `Dispatch`（原版 phase 3→4）；
-    /// * `Dispatch`：下一 tick 执行 `sub_4110C0`：换块 → `FadeIn(0)`；事件 → `outcome=Selected`。
+    /// * `Dispatch`：若 `4417`（BGM 淡出等待）仍在 → 按 `dt_ms` 递减，未到点不派发；
+    ///   到点/无等待的下一 tick 执行 `sub_4110C0`：换块 → `FadeIn(0)`；事件 → `outcome=Selected`。
     ///
     /// `dt_ms == 0` 不推进（原版 `sub_6208E910` 开头 `if (!a2) return 0`）；
     /// 单帧上限 17ms 也是原版（`if (a2>=17) v4=17`）—— 120Hz 以上/卡顿都不能让 100ms 少于 6 帧。
@@ -611,22 +726,125 @@ impl MapScene {
             return self.outcome.clone();
         }
         if self.phase == MapPhase::Dispatch {
+            // 原版 `0x410CA0` 13265-13266：`phase==4 && !4417` 才 `sub_4110C0`；
+            // `4417` 由 `0x410A90` 的 `0x4741`（BGM 淡出完成）清 0。这里用剩余毫秒等价表示。
+            if let Some(wait) = self.bgm_fade_wait_ms {
+                if dt_ms < wait {
+                    self.bgm_fade_wait_ms = Some(wait - dt_ms);
+                    return MapOutcome::None;
+                }
+                self.bgm_fade_wait_ms = None;
+            }
             self.dispatch_pending();
             return self.outcome.clone();
         }
-        if dt_ms == 0 || self.phase == MapPhase::Armed {
+        if self.phase == MapPhase::Armed {
+            // `0x410CA0` 13269-13273：phase 2 先看 `4416`，若锁存 → `sub_412290` 开菜单（不看按钮状态）。
+            if self.esc_latched {
+                self.esc_latched = false;
+                self.outcome = MapOutcome::Menu;
+                return self.outcome.clone();
+            }
+            // `0x410CA0` 13274：`v2 = sub_401CD0(button_mgr)`（按钮状态机/悬停轮询）。
+            self.poll_manager();
+            return self.outcome.clone();
+        }
+        if dt_ms == 0 {
             return MapOutcome::None;
         }
         let step = dt_ms.min(MAP_FADE_DT_CAP_MS);
-        self.fade_elapsed_ms = (self.fade_elapsed_ms + step).min(MAP_FADE_MS);
-        if self.fade_elapsed_ms >= MAP_FADE_MS {
+        let duration = self.fade_duration_ms();
+        self.fade_elapsed_ms = (self.fade_elapsed_ms + step).min(duration);
+        if self.fade_elapsed_ms >= duration {
             self.phase = match self.phase {
-                MapPhase::FadeIn => MapPhase::Armed,
+                MapPhase::FadeIn => {
+                    // 18501 → `sub_411060`：`this[1100]=2` + `sub_401CB0(mgr)` 1→2（下一次轮询才 3）。
+                    self.manager = MapButtonState::Ready;
+                    MapPhase::Armed
+                }
                 MapPhase::FadeOut => MapPhase::Dispatch,
                 other => other,
             };
         }
         self.outcome.clone()
+    }
+
+    /// 按钮管理器 `sub_401CD0` 的状态机推进（在 phase 2 每帧 Update 开头由 `0x410CA0` 调用）：
+    ///
+    /// | `this[13]` | 动作 |
+    /// |---|---|
+    /// | 2 | `sub_4020D0(1)`；`this[13]=3`；返回 `this[14]` |
+    /// | 3/4 | 轮询 `sub_401F00`；焦点变化才改 `this[14]`、`sub_4020D0(1)`、非 `&0x80` 播 `sub_402DB0(0)` |
+    /// | 5 | `this[13]=6` |
+    /// | 6 | 不动（返回 `this[14]`） |
+    ///
+    /// 随后 `0x410CA0` 13279：`this[13]==6 && sub_401DF0()!=-1` → phase 3 淡出。
+    fn poll_manager(&mut self) {
+        match self.manager {
+            MapButtonState::Idle => return,
+            MapButtonState::Ready => {
+                self.manager = MapButtonState::Armed;
+                return;
+            }
+            MapButtonState::Armed | MapButtonState::Pressed => {
+                self.poll_hover_from_pointer();
+                return;
+            }
+            MapButtonState::Released => {
+                self.manager = MapButtonState::Clicked;
+            }
+            MapButtonState::Clicked => {}
+        }
+        // state 6：`sub_401DF0`：focus 有效且非 &4 → 返回 focus；否则 -1。
+        if let Some(i) = self.focus {
+            if self.is_enabled(i) {
+                if i < 4 {
+                    self.begin_fade_out(MapPending::Block(i as u32));
+                } else {
+                    let _ = self.select(i);
+                }
+                return;
+            }
+        }
+        // 合法路径不会以状态 6 + 无效焦点到达（sub_4024B0/4029F0 已拒绝）；恢复可交互避免卡死。
+        self.manager = MapButtonState::Armed;
+    }
+
+    /// 原版 `0x401CD0` case 3/4 的 `sub_401F00` 轮询（每帧按当前鼠标位置重算命中的可交互按钮）。
+    fn poll_hover_from_pointer(&mut self) {
+        let Some((x, y)) = self.pointer else { return };
+        let hit = self.hit_button(x, y);
+        self.hover = hit;
+        if hit == self.focus {
+            return;
+        }
+        self.focus = hit;
+        if let Some(i) = hit {
+            if self.is_enabled(i) && !self.button_sfx_muted(i) {
+                self.sounds.push(MapSound::Hover);
+            }
+        }
+    }
+
+    fn button_sfx_muted(&self, i: usize) -> bool {
+        self.block_def()
+            .and_then(|d| d.buttons.get(i))
+            .is_none_or(|b| b.is_sfx_muted_by_flag())
+    }
+
+    fn button_plays_click_on_down(&self, i: usize) -> bool {
+        self.block_def()
+            .and_then(|d| d.buttons.get(i))
+            .is_some_and(|b| b.plays_click_on_mouse_down())
+    }
+
+    /// 键盘换焦点后 `sub_402750` 的悬停音：焦点有效、非 `&4`、非 `&0x80` → `sub_4022DB0(this, 0)`。
+    fn keyboard_hover_sound(&mut self) {
+        if let Some(i) = self.focus {
+            if self.is_enabled(i) && !self.button_sfx_muted(i) {
+                self.sounds.push(MapSound::Hover);
+            }
+        }
     }
 
     /// 淡出完成后下一帧的 `sub_4110C0`（phase 4 且 `this+4417 == 0` 时调用）。
@@ -637,6 +855,7 @@ impl MapScene {
                 // `sub_4110C0` 置子相位 0 → 下一次 Update 重建 → `phase=1` + `0x411250(1, 100)`。
                 self.phase = MapPhase::FadeIn;
                 self.fade_elapsed_ms = 0;
+                self.manager = MapButtonState::Idle;
             }
             Some(MapPending::Event {
                 script_id,
@@ -644,6 +863,7 @@ impl MapScene {
                 event,
             }) => {
                 self.phase = MapPhase::Armed;
+                self.manager = MapButtonState::Armed;
                 self.outcome = MapOutcome::Selected {
                     script_id,
                     block,
@@ -652,12 +872,20 @@ impl MapScene {
             }
             None => {
                 self.phase = MapPhase::Armed;
+                self.manager = MapButtonState::Armed;
             }
         }
     }
 
     /// 进入 100ms 淡出（`0x4110CA0` phase 2 的确认分支：置 `subphase=3` + `0x411250(this,2,100,0,0)`）。
     fn begin_fade_out(&mut self, pending: MapPending) {
+        // 原版 0x410D84..0x410DB5：只有事件（结果>=4）且 this+16 BGM 在播才给 4417 置位。
+        self.bgm_fade_wait_ms = match pending {
+            MapPending::Event { .. } if self.bgm_playing => {
+                Some(self.configured_fade_ms(MAP_BGM_FADE_MS))
+            }
+            _ => None,
+        };
         self.pending = Some(pending);
         self.phase = MapPhase::FadeOut;
         self.fade_elapsed_ms = 0;
@@ -725,7 +953,8 @@ impl MapScene {
     pub fn is_enabled(&self, i: usize) -> bool {
         let Some(def) = self.block_def() else { return false };
         let Some(b) = def.buttons.get(i) else { return false };
-        if b.is_disabled_by_flag() {
+        // `0x4026B7`/`0x4026F2` 键盘导航跳过 `flags & 0x80000004`；隐藏按钮 `Show(0)` 也不可点。
+        if b.is_disabled_by_flag() || b.is_hidden_by_flag() {
             return false;
         }
         if let Some(row) = i.checked_sub(4).filter(|r| *r < self.rows.len()) {
@@ -745,10 +974,15 @@ impl MapScene {
     /// 原版这两个函数只在按钮管理器 `this[13]==3`（= Armed）时动作 → 淡变期间/已决策后不动焦点。
     /// 窗口层：`rt-gfx::InputEvent::Tab`（Shift 由 `window.rs` 的 `ModifiersChanged` 跟踪转 `BackTab`）。
     pub fn handle_tab(&mut self, backwards: bool) -> MapOutcome {
-        if self.outcome != MapOutcome::None || self.phase != MapPhase::Armed {
+        if self.outcome != MapOutcome::None
+            || self.phase != MapPhase::Armed
+            || self.manager != MapButtonState::Armed
+        {
             return MapOutcome::None;
         }
         self.move_focus(!backwards);
+        // `sub_402670/4026E0` → `sub_402750`：换完焦点后对有效焦点播悬停音（除非 &0x80）。
+        self.keyboard_hover_sound();
         MapOutcome::None
     }
 
@@ -791,11 +1025,36 @@ impl MapScene {
         }
     }
 
-    /// 命中测试：返回包含 `(x,y)` 的**可交互**按钮里层序最高（priority 最大，同值后者）的那个。
+    /// 命中测试（原版 `sub_401F00`，伪 C 677-752）：
     ///
-    /// 原版 `0x401F00` 跳过 `flags & 4` 的按钮；由 `CGMan::PtCanClick`（可见图元）或
-    /// `0x402070`（`200+i` 的矩形）裁决。这里用 `200+i`（没有则 `100+i`）图头的矩形近似。
+    /// 1. **`&1` 预循环**：按钮下标从小到大；`&4` 禁用/空槽跳过；遇到第一个 `&1==0` 的按钮
+    ///    立刻 `break` 转为对象命中；对连续 `&1` 按钮用 `sub_402070` 判 `sub_401DB0` 的
+    ///    `this[18][i]`（= `200+i` 悬停图）**矩形**，先命中者胜；
+    /// 2. **`PtCanClick` 路径**（`&1==0`，4 块真实数据全部走这里）：`CGMan::PtCanClick` 返回
+    ///    最上层可见图元，再在 `100/200/400` 数组里按按钮下标从小到大反查。
+    ///    我方没有 `CGMan` 的逐像素/对象表，这里仍用可见候选图的**图头矩形 + priority 最大者**
+    ///    近似（`200+i` 无则 `100+i`/`3xx`）；这是已知近似，不是原版逐像素命中。
     pub fn hit_button(&self, x: f32, y: f32) -> Option<usize> {
+        let inside = |r: &ImageRect| x >= r.x as f32 && x < (r.x + r.w) as f32 && y >= r.y as f32 && y < (r.y + r.h) as f32;
+        // ① `&1` 连续前缀的矩形命中（`0x401F00` 第一个循环）。
+        if let Some(def) = self.block_def() {
+            for (i, b) in def.buttons.iter().enumerate() {
+                let empty_row = i >= 4 && self.rows.get(i - 4).is_some_and(|r| r.is_none());
+                if b.is_disabled_by_flag() || empty_row {
+                    continue;
+                }
+                if !b.rect_hit_by_flag() {
+                    break;
+                }
+                let Some(name) = b.rect_hit_sprite() else { continue };
+                if let Some(r) = self.rects.get(&name.to_ascii_lowercase()) {
+                    if inside(r) {
+                        return Some(i);
+                    }
+                }
+            }
+        }
+        // ② PtCanClick 近似：当前计划里 priority 最大的按钮矩形（同 priority 取下标大者）。
         let mut best: Option<(u32, usize)> = None;
         for h in self.button_hit_rects() {
             if x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h {
@@ -838,10 +1097,28 @@ impl MapScene {
         if self.outcome != MapOutcome::None {
             return self.outcome.clone();
         }
+        // 原版 `0x410AF0` case 27：Esc 只写 `this+4416 = 1`，不看主/按钮子相位；
+        // `0x410CA0` 只在 phase 2 开头消费它（`0x410CF6` → `sub_412290`，返回/菜单关闭后恢复 Armed）。
+        // 若此刻已在可交互状态 → 直接开菜单；否则锁存，等淡入后的第一个 phase 2 Update。
+        if matches!(event, rt_gfx::input::InputEvent::Cancel) {
+            if self.phase == MapPhase::Armed && self.manager == MapButtonState::Armed {
+                self.esc_latched = false;
+                self.outcome = MapOutcome::Menu;
+            } else {
+                self.esc_latched = true;
+            }
+            return self.outcome.clone();
+        }
         // 原版：鼠标只在 `0x410CA0` phase 2 里经 `sub_401CD0` 轮询；Tab/方向/Enter 由按钮管理器
-        // 处理，而 `sub_402670/4026E0/4029F0` 全部要求 `this[13]==3` —— 淡入期间管理器还是 1（2 在
-        // `sub_411060` 淡入完成的 18501 里才设），淡出期间是 5/6 → 都不动焦点/不确认。
-        if self.phase != MapPhase::Armed {
+        // 处理，而 `sub_402670/4026E0/4029F0` 全部要求 `this[13]==3` —— 淡入完成只把管理器置 2，
+        // 下一帧轮询才 3；淡出期间 5/6 → 都不动焦点/不确认。
+        // state 4（鼠标按住）仍要收 PointerMove：原版 `sub_401CD0` case 4 继续轮询
+        // `sub_401F00`，焦点跟随鼠标（拖到另一按钮＝换焦点；拖出＝-1）。别的输入仍要 state 3。
+        let pointer_follow = self.manager == MapButtonState::Pressed
+            && matches!(event, rt_gfx::input::InputEvent::PointerMove { .. });
+        if self.phase != MapPhase::Armed
+            || (self.manager != MapButtonState::Armed && !pointer_follow)
+        {
             return MapOutcome::None;
         }
         // 用全名 `InputEvent::*`（不 `use ... as E`）：`tests/behavior_evidence.rs`
@@ -851,47 +1128,46 @@ impl MapScene {
             rt_gfx::input::InputEvent::PointerLeave => {
                 // 原版：光标出客户区 → `0x401F00` 原样返回 `this[14]`（焦点不变）。
                 self.hover = None;
+                self.pointer = None;
                 MapOutcome::None
             }
             rt_gfx::input::InputEvent::Click { x, y } => {
-                if let Some(i) = self.hit_button(x, y) {
-                    self.hover = Some(i);
-                    self.focus = Some(i);
-                    if i < 4 {
-                        // `sub_4024B0` 状态 4→5 → `0x410CA0`：phase=3、开始 100ms 淡出。
-                        // 淡出完成（phase 4）后的 `0x4110C0` 才换块并重新淡入。
-                        self.begin_fade_out(MapPending::Block(i as u32));
-                        return MapOutcome::None;
-                    }
-                    if self.is_enabled(i) {
-                        return self.select(i);
-                    }
-                }
+                // 宿主 `InputEvent::Click` 是「按下 + 在原点松开」的合并事件。原版完整链路：
+                // `0x4023F0`（按下：state 3→4，&0x40 且命中焦点播点击音）→ `0x4024B0`（松开：
+                // 命中==焦点且可用 → state 5，&0x40 时不重复播 → 下一次 `sub_401CD0` 5→6 →
+                // `0x410CA0` 的 `state==6 && sub_401DF0()!=-1` → phase 3 淡出）。
+                let _ = self.pointer_down(x, y);
+                let _ = self.pointer_up(x, y);
+                self.poll_manager();
                 MapOutcome::None
             }
             rt_gfx::input::InputEvent::Confirm => {
+                // `sub_4029F0`：只收 state 3；焦点有效且非 &4 → 非 &0x80 播点击音，state=5。
                 if let Some(i) = self.focus {
-                    if i < 4 {
-                        // `0x4029F0` → 状态 5 → `0x401CD0` → 状态 6 → 置 phase 3 + 100ms 淡出。
-                        self.begin_fade_out(MapPending::Block(i as u32));
-                        return MapOutcome::None;
-                    }
                     if self.is_enabled(i) {
-                        return self.select(i);
+                        if !self.button_sfx_muted(i) {
+                            self.sounds.push(MapSound::Confirm);
+                        }
+                        self.manager = MapButtonState::Released;
+                        // 下一次 Update 的 `sub_401CD0`（5→6）与 `0x410CA0` 判定在本调用内合帧完成
+                        // （与 M4 的 Confirm 时序一致：只差 0 帧；外部指针路径仍逐帧走 tick）。
+                        self.poll_manager();
+                        return self.outcome.clone();
                     }
                 }
                 MapOutcome::None
             }
             rt_gfx::input::InputEvent::Cancel => {
-                self.outcome = MapOutcome::Menu;
-                return self.outcome.clone();
+                unreachable!("Cancel 已在状态机门槛处处理")
             }
             rt_gfx::input::InputEvent::Down | rt_gfx::input::InputEvent::Right => {
                 self.move_focus(true);
+                self.keyboard_hover_sound();
                 MapOutcome::None
             }
             rt_gfx::input::InputEvent::Up | rt_gfx::input::InputEvent::Left => {
                 self.move_focus(false);
+                self.keyboard_hover_sound();
                 MapOutcome::None
             }
             rt_gfx::input::InputEvent::Tab => self.handle_tab(false),
@@ -903,14 +1179,71 @@ impl MapScene {
     /// `PointerMove`：命中可交互按钮 → 焦点（`this[14]`）；空白/禁用/空槽 → 焦点 = -1。
     /// 焦点一变，三行 COM / 说话人 / 脸 / 按钮图都随之切换（`0x4115F0`）。
     pub fn pointer_move(&mut self, x: f32, y: f32) -> MapOutcome {
+        // 位置始终记下：原版每帧 `GetCursorPos` 轮询；淡入期间移动鼠标也要在可交互后生效。
+        self.pointer = Some((x, y));
         if self.outcome != MapOutcome::None {
             return self.outcome.clone();
         }
-        if self.phase != MapPhase::Armed {
+        if self.phase != MapPhase::Armed
+            || !matches!(self.manager, MapButtonState::Armed | MapButtonState::Pressed)
+        {
             return MapOutcome::None;
         }
-        self.hover = self.hit_button(x, y);
-        self.focus = self.hover;
+        self.poll_hover_from_pointer();
+        MapOutcome::None
+    }
+
+    /// 原版 `0x4023F0`（OnLButtonDown）：仅 `this[13]==3`；置 4；若已有焦点则 `SetCapture`；
+    /// 且 `flags & 0x40`、当前命中仍等于焦点、未 &0x80 静音 → `sub_4022DB0(1)` 播点击音。
+    /// 注意 `0x410CA0` 进淡出的判据是状态 6，所以 `&0x40` 在 map **不会** mouse-down 立即确认。
+    pub fn pointer_down(&mut self, x: f32, y: f32) -> MapOutcome {
+        if self.outcome != MapOutcome::None {
+            return self.outcome.clone();
+        }
+        if self.phase != MapPhase::Armed || self.manager != MapButtonState::Armed {
+            return MapOutcome::None;
+        }
+        self.pointer = Some((x, y));
+        // 原版在鼠标消息之前/每帧轮询都会刷新 this[14]；按下瞬间以当前位置为准。
+        self.poll_hover_from_pointer();
+        self.manager = MapButtonState::Pressed;
+        if let Some(i) = self.focus {
+            if self.hit_button(x, y) == Some(i)
+                && self.is_enabled(i)
+                && self.button_plays_click_on_down(i)
+                && !self.button_sfx_muted(i)
+            {
+                self.sounds.push(MapSound::Confirm);
+            }
+        }
+        MapOutcome::None
+    }
+
+    /// 原版 `0x4024B0`（OnLButtonUp）：仅 `this[13]==4`；松开时重新命中：
+    /// * 焦点 = -1 / 命中 != 焦点 / 不可用 → `this[13]=3`（取消，拖出不确认）；
+    /// * 否则 `flags & 0x40`（已按下时播过）或 `&0x80` 静音时不播，否则 `sub_4022DB0(1)`；
+    ///   置 `this[13]=5`（下一次轮询 `sub_401CD0` 5→6，再进淡出）。
+    pub fn pointer_up(&mut self, x: f32, y: f32) -> MapOutcome {
+        if self.outcome != MapOutcome::None {
+            return self.outcome.clone();
+        }
+        if self.phase != MapPhase::Armed || self.manager != MapButtonState::Pressed {
+            return MapOutcome::None;
+        }
+        self.pointer = Some((x, y));
+        let Some(i) = self.focus else {
+            self.manager = MapButtonState::Armed;
+            return MapOutcome::None;
+        };
+        if self.hit_button(x, y) != Some(i) || !self.is_enabled(i) {
+            // 原版拖出取消：`this[13] = 3; return -1`。
+            self.manager = MapButtonState::Armed;
+            return MapOutcome::None;
+        }
+        if !self.button_plays_click_on_down(i) && !self.button_sfx_muted(i) {
+            self.sounds.push(MapSound::Confirm);
+        }
+        self.manager = MapButtonState::Released;
         MapOutcome::None
     }
 
@@ -930,6 +1263,8 @@ impl MapScene {
         self.phase = MapPhase::FadeIn;
         self.fade_elapsed_ms = 0;
         self.pending = None;
+        self.manager = MapButtonState::Idle;
+        self.bgm_fade_wait_ms = None;
     }
 
     /// 真正改块并重建派生数据（`sub_410CA0` phase 0 / `sub_4110C0` 的 `v2 <= 3` 分支）；不动相位。
@@ -944,6 +1279,8 @@ impl MapScene {
             .active_rows(block, self.clock.minute_of_day(), &self.flags);
         self.focus = None;
         self.hover = None;
+        // 换块重建按钮管理器（sub_410CA0 phase 0 新建 0x88 字节对象）：状态回到 1、焦点 -1。
+        self.manager = MapButtonState::Idle;
         // 强制文字层重画（换块后即使 COM 文本碰巧相同也要重画）。
         self.text_key = None;
     }
@@ -1130,7 +1467,7 @@ impl MapScene {
                 // 0x410CA0 13226-13231：空行会把 flags[4+row] 整个改写成 4。
                 let disabled = b.is_disabled_by_flag() || empty_row;
                 let focused = self.focus == Some(i) && !disabled;
-                for name in b.visible_sprites(focused, disabled) {
+                for name in b.visible_sprites(focused, disabled, empty_row) {
                     push(name, MapRole::Button(i), &mut out);
                 }
             }
@@ -1291,6 +1628,13 @@ impl MapScene {
             phase: MapPhase::FadeIn,
             fade_elapsed_ms: 0,
             pending: None,
+            manager: MapButtonState::Idle,
+            pointer: None,
+            sounds: Vec::new(),
+            esc_latched: false,
+            skip_transitions: false,
+            bgm_playing: false,
+            bgm_fade_wait_ms: None,
             face_tbl: FaceTable::default(),
             place_tbl: PlaceTable::default(),
             speakers: None,
@@ -1318,17 +1662,19 @@ impl MapTextureSink for Renderer {
     }
 }
 
-/// 地图图片解码：TBM 16bpp 必须用实测布局 `R5G5B5`（无 alpha）。
+/// 地图图片解码：TBM 16bpp 按原版 `D3DFMT_R5G6B5` 解（`Tbm16Layout::Rgb565`，无 alpha）。
 ///
-/// `fmt_image::Surface::decode` 的编译期默认特征仍是 `tbm16-a1r5g5b5`（把 bit15 当 alpha）：
-/// `PMBASE.TBM`（640×480，`colorBits=16`）按默认解开 → **305303 / 307200 个像素 alpha=0**，
-/// 红网格/星云整层被透明掉（用户 18:3x 截图：我方只剩暗星野）。见 docs/147 §1。
+/// 旧的 `A1R5G5B5`（把 bit15 当 alpha）会把 `PMBASE.TBM`（640×480，`colorBits=16`）
+/// 的 **305303 / 307200 个像素**解成 alpha=0，红网格/星云整层被透明掉（docs/147 §1）。
+/// `fmt-image` 默认已改 `tbm16-rgb565`（docs/154），地图仍显式指定，避免其它调用方改选项牵连。
 /// 其它 T32/TBM24/4444/1555 资源不受 `tbm16` 选项影响。
 pub(crate) fn decode_map_surface(bytes: &[u8]) -> Result<fmt_image::Surface, String> {
     fmt_image::Surface::decode_with(
         bytes,
         fmt_image::DecodeOptions {
-            tbm16: fmt_image::Tbm16Layout::Rgb555,
+            // 原版 D3DFMT_R5G6B5（docs/154）：R=15..11、G=10..5、B=4..0，无 alpha。
+            // 真实图 bit5 恒 0，Rgb555 与 Rgb565 对多数像素同值；以原版格式 Rgb565 为准。
+            tbm16: fmt_image::Tbm16Layout::Rgb565,
         },
     )
     .map_err(|e| e.to_string())
@@ -1417,7 +1763,9 @@ mod tests {
     }
     /// docs/147（M4）：`MapScene::open` / `switch_block` 之后是原版 `0x411250(1, 100ms)` 淡入相位
     /// （`phase=FadeIn`），`handle` 在 Armed 前不收输入。旧 M2 测试默认「open 即 Armed」，
-    /// 这里按原版 `sub_6208E910` 的 dt 上限 17ms 逐帧推进到 Armed（或淡出把结果派发出来为止）。
+    /// 这里按原版 `sub_6208E910` 的 dt 上限 17ms 逐帧推进到 **按钮管理器状态 3 / `is_ready()`**
+    /// （M5：淡入完成只到 phase 2 + 状态 2，还要下一次 tick 的 `sub_401CD0` 才 3），
+    /// 或淡出把结果派发出来为止。
     /// 返回淡出派发出来的结论（`Selected`）或 `None`（已 Armed / 仍在屏）。
     fn run_fades(m: &mut MapScene) -> MapOutcome {
         for _ in 0..512 {
@@ -1425,7 +1773,7 @@ mod tests {
             if out != MapOutcome::None {
                 return out;
             }
-            if m.phase() == MapPhase::Armed {
+            if m.is_ready() {
                 return MapOutcome::None;
             }
             let _ = m.tick_ms(MAP_FADE_DT_CAP_MS);
@@ -2185,10 +2533,10 @@ mod tests {
     /// ★ docs/147 §1（用户 18:3x 截图：我方少红色网格）：根因不在层序/漏画，而在 TBM16 解码布局。
     ///
     /// `PMBASE.TBM`（`MAP:BASE`，640×480，`TBM ` + `colorBits=16`，prio 256）是红网格 + 星云 + 星野底图。
-    /// `fmt_image::Surface::decode` 的编译期默认特征是 `tbm16-a1r5g5b5`（bit15 当 alpha）→ 本图
-    /// **305303/307200 个像素 alpha=0** → 旧 `upload_if_needed` 用默认 decode 把它几乎整层透明掉，
-    /// 只剩 `PMPBASE0.T32` 的暗星野（它本身 prio 272 叠在 256 上）。实测布局是 `Rgb555`（无 alpha）：
-    /// 解出全不透明、红网格可见。地图的 `decode_map_surface` 显式用 `Rgb555`。
+    /// 旧布局 `tbm16-a1r5g5b5`（bit15 当 alpha）→ 本图 **305303/307200 个像素 alpha=0** →
+    /// 旧 `upload_if_needed` 用默认 decode 把它几乎整层透明掉，只剩 `PMPBASE0.T32` 的暗星野
+    /// （它本身 prio 272 叠在 256 上）。原版格式是 `Rgb565`（D3DFMT_R5G6B5，无 alpha）；M5 跟随
+    /// fmt-image 默认改 `Rgb565`，旧 bug 的对照改为显式 `with_tbm16(A1R5G5B5)`。
     #[test]
     fn real_map_m4_pmbase_tbm_decodes_as_rgb555_opaque_and_is_the_first_gpu_sprite() {
         let Some(assets) = open_assets() else { return };
@@ -2203,19 +2551,25 @@ mod tests {
         assert_eq!(&bytes[..4], b"TBM ");
         let bits = u32::from_le_bytes([bytes[0x20], bytes[0x21], bytes[0x22], bytes[0x23]]);
         assert_eq!(bits, 16, "PMBASE.TBM colorBits");
-        // 2) 默认布局（A1R5G5B5）复现旧 bug：绝大多数像素 alpha=0。
-        let old = fmt_image::Surface::decode(&bytes).expect("默认布局也能解出尺寸");
+        // 2) 显式 A1R5G5B5 复现旧 bug（M5 更正：fmt-image 默认已改为原版 Rgb565，不能再拿默认当旧布局）：
+        //    绝大多数像素 alpha=0。
+        let old = fmt_image::Surface::decode_with(
+            &bytes,
+            fmt_image::DecodeOptions::with_tbm16(fmt_image::Tbm16Layout::A1R5G5B5),
+        )
+        .expect("A1R5G5B5 也能解出尺寸");
         assert_eq!((old.width, old.height), (640, 480));
         let old_transparent = old.pixels.chunks_exact(4).filter(|p| p[3] == 0).count();
         assert_eq!(old_transparent, 305_303, "A1R5G5B5 把 R 最高位当 alpha → 305303/307200 透明（旧 bug 的真数据）");
-        // 3) 地图用 Rgb555 解：全不透明 + 红网格像素在（R 明显高于 G/B）。
-        let surf = decode_map_surface(&bytes).expect("Rgb555 解码 PMBASE.TBM");
+        // 3) 地图用原版 Rgb565 解：全不透明 + 红网格像素在（R 明显高于 G/B）。
+        let surf = decode_map_surface(&bytes).expect("Rgb565 解码 PMBASE.TBM");
         assert_eq!((surf.width, surf.height), (640, 480));
         assert_eq!(surf.pixels.len(), 640 * 480 * 4);
         assert_eq!(surf.pixels.chunks_exact(4).filter(|p| p[3] != 0xff).count(), 0, "TBM16 无 alpha 通道 → 全不透明");
         let is_red = |p: &[u8]| p[0] as i32 > p[1] as i32 + 30 && p[0] as i32 > p[2] as i32 + 30 && p[0] > 60;
         let red = surf.pixels.chunks_exact(4).filter(|p| is_red(p)).count();
         assert!(red > 5_000, "红网格像素数 {red}（应为上万）");
+        assert_eq!(red, 11_466, "PMBASE.TBM 按 Rgb565 解出的红网格像素数（bit5 恒 0 → 与 Rgb555 同值）");
         // 4) 图元计划：首项 = MAP:BASE（PMBASE.TBM，Base，prio 256，0,0,640×480），且 prio 256 只有这一层。
         let Some(mut m) = real_scene(GameClock { day: 2, hour: 13, minute: 7 }, &[0u8; 256]) else { return };
         let plan = m.sprites();
@@ -2241,7 +2595,7 @@ mod tests {
         );
         let up0 = &sink.uploads[0];
         assert_eq!((up0.width, up0.height), (640, 480));
-        assert_eq!(up0.pixels, surf.pixels, "上传到 sink 的像素 == Rgb555 解码结果（旧实现是 A1R5G5B5）");
+        assert_eq!(up0.pixels, surf.pixels, "上传到 sink 的像素 == Rgb565 解码结果（旧实现是 A1R5G5B5）");
         assert!(up0.pixels.chunks_exact(4).all(|p| p[3] == 255), "上传的 PMBASE 全不透明");
         assert!(up0.pixels.chunks_exact(4).filter(|p| is_red(p)).count() > 5_000, "上传的 PMBASE 含红网格像素");
         // 第二层（PMPBASE0.T32，prio 272）紧随其后；chara/窗口/按钮都是后续句柄。
@@ -2270,14 +2624,17 @@ mod tests {
         assert!(plan.iter().all(|s| s.alpha == 0), "第 0ms：所有对象 alpha=0");
         let b6 = plan.iter().find(|s| s.role == MapRole::Button(6)).unwrap();
         let (x6, y6) = (b6.x as f32 + b6.w as f32 / 2.0, b6.y as f32 + b6.h as f32 / 2.0);
-        // ── 淡入期间：鼠标/点击/确认/方向/Tab/BackTab/Cancel/Esc 全部无效 ──
+        // ── 淡入期间：鼠标/点击/确认/方向/Tab/BackTab 全部无效 ──
+        // M5 按原版更正：Esc（Cancel）不再被忽略 —— `0x410AF0` case 27 在淡入期只写
+        // `this+4416=1`，Armed 后第一帧立刻弹菜单（旧 M4 这里曾断言 Cancel 也被吃掉）。
+        // 该路径由 `real_map_m5_esc_latch_during_fade_in_is_consumed_on_first_armed_frame` 专测；
+        // 本测试不再按 Cancel，否则后续 Armed 帧会被 4416 直接带进 Menu。
         let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x6, y: y6 });
         let _ = m.handle(rt_gfx::input::InputEvent::Click { x: x6, y: y6 });
         let _ = m.handle(rt_gfx::input::InputEvent::Confirm);
         let _ = m.handle(rt_gfx::input::InputEvent::Down);
         let _ = m.handle(rt_gfx::input::InputEvent::Tab);
         let _ = m.handle(rt_gfx::input::InputEvent::BackTab);
-        let _ = m.handle(rt_gfx::input::InputEvent::Cancel);
         assert_eq!(m.focus(), None, "淡入期间不选焦点（按钮管理器 this[13] 还不是 3）");
         assert_eq!(m.hover(), None);
         assert_eq!(m.phase(), MapPhase::FadeIn, "淡入期间点击/确认不会进入淡出");
@@ -2299,7 +2656,13 @@ mod tests {
         let _ = m.tick_ms(17);
         assert_eq!(m.fade_elapsed_ms(), 100);
         assert_eq!(m.phase(), MapPhase::Armed);
-        assert!(m.is_ready());
+        // M5 按原版更正：18501 → `sub_411060` 只到 phase 2 + `sub_401CB0` 把按钮管理器 1→2；
+        // 第一次 `sub_401CD0` 轮询（下一帧 Update，即使 dt=0）才 2→3 变成可交互。
+        assert_eq!(m.manager_state(), MapButtonState::Ready);
+        assert!(!m.is_ready(), "phase 2 第一拍管理器还是 2 → handle 仍不收输入");
+        let _ = m.tick_ms(0);
+        assert_eq!(m.manager_state(), MapButtonState::Armed);
+        assert!(m.is_ready(), "下一次轮询（sub_401CD0 case 2）后管理器 3 → Armed");
         assert_eq!(m.fade_alpha(), 255);
         assert!(m.text_visible(), "Armed：sub_410BE0(this,1) 显示全部（含文字层）");
         assert!(m.sprites().iter().all(|s| s.alpha == 255));
@@ -2391,5 +2754,481 @@ mod tests {
         assert_eq!(m.phase(), MapPhase::Armed);
         m.clear_outcome();
         assert!(m.is_ready(), "菜单关闭（clear_outcome）后直接回到 Armed：不重播淡入/不丢焦点");
+    }
+
+    // ── M5：按钮 flags / 按下态 / 系统音 / Esc 锁存 / 4417 / 1ms 过渡 / CHARA 32×32 ─────────
+
+    /// docs/143 §7.4 + docs/147 §7：4 块真实按钮 flags 全量扫描。
+    ///
+    /// * 真实取值集合恰为 `{0x4, 0x12, 0x520, 0x10920, 0x20620, 0x30a20}`；
+    /// * 没有任何按钮设 `&1` / `&0x40` / `&0x80` / `&8` / `0x80000000` → 真实路径走
+    ///   `PtCanClick`（我方近似）、不静音、点击音都在松开时播、没有隐藏按钮；
+    /// * 换块按钮 0..3：当前块那个 = `&4`；其余三个 `&0x20` + 高 16 位 == 按钮下标（目标块号）
+    ///   + `0x100..0x800` 吸附象限码按目标块固定为 `0x500/0x900/0x600/0xa00`；
+    /// * 非换块可用按钮全部 `0x12 = 0x10|0x2`（禁用/空槽 = `&4`）。
+    #[test]
+    fn real_map_m5_button_flags_scan_and_target_block_hi16() {
+        let Some(assets) = open_assets() else { return };
+        let Ok(bytes) = assets.read_path("Map.tbl") else {
+            eprintln!("跳过：读不到 Map.tbl");
+            return;
+        };
+        let table = MapTable::parse(&bytes).expect("Map.tbl 解析");
+        let mut seen = std::collections::BTreeSet::new();
+        let mut enabled_block = 0usize;
+        let mut enabled_event = 0usize;
+        for def in &table.blocks {
+            assert_eq!(def.buttons.len(), def.btn_max as usize);
+            for (i, b) in def.buttons.iter().enumerate() {
+                seen.insert(b.flags);
+                assert_eq!(
+                    b.flags & (0x1 | 0x8 | 0x40 | 0x80 | 0x8000_0000),
+                    0,
+                    "BLOCK{} btn{i} flags={:#x}：真实数据不设 &1/&8/&40/&80/隐藏位",
+                    def.block_no + 1,
+                    b.flags
+                );
+                assert!(!b.rect_hit_by_flag());
+                assert!(!b.is_sfx_muted_by_flag());
+                assert!(!b.plays_click_on_mouse_down());
+                assert!(!b.is_hidden_by_flag());
+                if i < 4 {
+                    if b.is_disabled_by_flag() {
+                        assert_eq!(b.flags, 4, "BLOCK{} 当前块按钮应只是 &4", def.block_no + 1);
+                        assert_eq!(def.block_no as usize, i, "当前块按钮下标 == BLOCKNO");
+                    } else {
+                        enabled_block += 1;
+                        assert_eq!(b.target_block_hi16(), i as u32, "换块按钮高 16 位 == 目标块号 == 下标");
+                        assert_eq!(b.flags & 0x20, 0x20, "换块按钮带 &0x20（原版无消费者）");
+                        let want_snap = [0x500u32, 0x900, 0x600, 0xa00][i];
+                        assert_eq!(b.flags & 0xf00, want_snap, "目标块 i 的光标吸附象限码");
+                    }
+                } else if b.is_disabled_by_flag() {
+                    assert_eq!(b.flags, 4, "空槽/静态禁用按钮 = &4");
+                } else {
+                    enabled_event += 1;
+                    assert_eq!(b.flags, 0x12, "可用非换块按钮 = 0x10|0x2");
+                }
+            }
+        }
+        assert_eq!(
+            seen.into_iter().collect::<Vec<_>>(),
+            vec![0x4, 0x12, 0x520, 0x10920, 0x20620, 0x30a20],
+            "4 块真实按钮 flags 的全部取值"
+        );
+        assert_eq!(enabled_block, 12, "4 块 × 每块 3 个其它换块按钮");
+        assert_eq!(enabled_event, 21, "可用非换块（事件/功能）按钮总数");
+    }
+
+    /// M5：`MapButton::visible_sprites` 四层显隐 + flags 判据（合成 flags 钉死原版 `sub_402130`）：
+    /// `&2` 悬停画 4xx；`&8` 非悬停/禁用画 4xx；`&0x10` 禁用仍保留 1xx；`&0x80000000` 全隐藏；
+    /// 空槽按 `0x410CA0` 把 flags 整个覆盖成 4（清掉 0x10/8）；3xx 是禁用 b 层，不是按下态。
+    #[test]
+    fn map_button_m5_visible_sprites_and_flag_predicates_match_show_slot() {
+        let btn = |flags: u32| MapButton {
+            flags,
+            sprites: [
+                Some("n.t32".to_string()),
+                Some("f.t32".to_string()),
+                Some("b.t32".to_string()),
+                Some("o.t32".to_string()),
+            ],
+            extra: None,
+        };
+        assert_eq!(btn(0).visible_sprites(false, false, false), vec!["n.t32"]);
+        assert_eq!(btn(0).visible_sprites(true, false, false), vec!["n.t32", "f.t32"]);
+        assert_eq!(btn(0x12).visible_sprites(false, false, false), vec!["n.t32"]);
+        assert_eq!(
+            btn(0x12).visible_sprites(true, false, false),
+            vec!["n.t32", "f.t32", "o.t32"],
+            "&2：悬停/focused 才画 400+i"
+        );
+        assert_eq!(btn(0x08).visible_sprites(false, false, false), vec!["n.t32", "o.t32"], "&8：非悬停画 400+i");
+        assert_eq!(btn(0x08).visible_sprites(true, false, false), vec!["n.t32", "f.t32"], "focused 时 &8 不画 4xx（只看 &2）");
+        assert_eq!(btn(0x0a).visible_sprites(true, false, false), vec!["n.t32", "f.t32", "o.t32"], "focused 时 &2 画 4xx");
+        assert_eq!(btn(0x04).visible_sprites(false, true, false), vec!["b.t32"], "&4 禁用：只画 3xx");
+        assert_eq!(
+            btn(0x14).visible_sprites(false, true, false),
+            vec!["n.t32", "b.t32"],
+            "&0x10：禁用但保留 100+i 常态图（0x4021CE）"
+        );
+        assert_eq!(
+            btn(0x1c).visible_sprites(false, true, false),
+            vec!["n.t32", "b.t32", "o.t32"],
+            "禁用：100+i(&0x10) + 300+i + 400+i(&8), 不画 200+i"
+        );
+        assert_eq!(btn(0x1f).visible_sprites(false, true, true), vec!["b.t32"], "空槽：flags 被覆盖为 4");
+        assert_eq!(btn(0x8000_0012).visible_sprites(true, false, false), Vec::<&str>::new(), "隐藏位：四层全不画");
+        // 判据本身
+        let b = btn(0x0001_0920);
+        assert!(!b.rect_hit_by_flag());
+        assert!(!b.is_disabled_by_flag());
+        assert!(!b.is_hidden_by_flag());
+        assert!(!b.is_sfx_muted_by_flag());
+        assert!(!b.plays_click_on_mouse_down());
+        assert!(!b.keeps_normal_when_disabled());
+        assert_eq!(b.target_block_hi16(), 1);
+        assert!(btn(1).rect_hit_by_flag());
+        assert!(btn(0x40).plays_click_on_mouse_down());
+        assert!(btn(0x80).is_sfx_muted_by_flag());
+        assert!(btn(0x10).keeps_normal_when_disabled());
+        assert!(btn(0x8000_0000).is_hidden_by_flag());
+    }
+
+    fn button_center(m: &MapScene, i: usize) -> (f32, f32) {
+        let plan = m.sprites();
+        let s = plan
+            .iter()
+            .find(|s| s.role == MapRole::Button(i))
+            .unwrap_or_else(|| panic!("按钮 {i} 不在计划里"));
+        (s.x as f32 + s.w as f32 / 2.0, s.y as f32 + s.h as f32 / 2.0)
+    }
+
+    /// M5：按钮管理器 4/5/6 中间态（`0x4023F0/4024B0/4029F0/401CD0/410CA0`）：
+    /// 按下 → Pressed(4)，焦点跟随鼠标（拖到别的按钮就改焦点并播悬停音）；拖到空白松开取消
+    /// （回 Armed、不播点击音）；在另一个按钮上松开 → Released(5) 播点击音 → 下一帧轮询 5→6 →
+    /// phase 3 淡出。pressed 没有专属贴图：仍是 focused 的 `1xx+2xx+4xx`。
+    #[test]
+    fn real_map_m5_pressed_state_follows_mouse_drag_cancel_and_system_sounds() {
+        let Some(mut m) = real_scene(GameClock { day: 0, hour: 12, minute: 0 }, &[0u8; 256]) else { return };
+        run_fades(&mut m);
+        assert!(m.is_ready());
+        assert!(m.drain_sounds().is_empty());
+        let (x5, y5) = button_center(&m, 5);
+        let (x6, y6) = button_center(&m, 6);
+        // pointer hover：只有焦点变化才播 hover（sub_401CD0）。
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
+        assert_eq!(m.focus(), Some(5));
+        assert_eq!(m.drain_sounds(), vec![MapSound::Hover]);
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
+        assert!(m.drain_sounds().is_empty(), "同一按钮重复 PointerMove 不播第二次");
+        // 按下：state 4；flags 0x12 无 &0x40 → 按下不播点击音，也不进淡出。
+        let _ = m.pointer_down(x5, y5);
+        assert_eq!(m.manager_state(), MapButtonState::Pressed);
+        assert_eq!(m.phase(), MapPhase::Armed);
+        assert!(m.drain_sounds().is_empty(), "无 &0x40：鼠标按下时没有点击音");
+        let pressed: Vec<String> = m
+            .sprites()
+            .into_iter()
+            .filter(|s| s.role == MapRole::Button(5))
+            .map(|s| s.resource)
+            .collect();
+        assert_eq!(
+            pressed,
+            vec!["PMPB0_05L.t32", "PMPB0_05f.t32", "PMPOP05.t32"],
+            "pressed(4) 没有专属图：仍是 focused 的 1xx+2xx+4xx（3xx 是禁用 b 层，不是按下图）"
+        );
+        // 按住拖出到空白 → 焦点跟随为 None；松开 → 取消回 3，不确认不播点击音。
+        let _ = m.pointer_move(5.0, 5.0);
+        assert_eq!(m.focus(), None, "state 4 仍轮询 sub_401F00 → 焦点跟随鼠标");
+        assert_eq!(m.manager_state(), MapButtonState::Pressed);
+        assert!(m.drain_sounds().is_empty(), "拖到空白只丢焦点，不播音");
+        let _ = m.pointer_up(5.0, 5.0);
+        assert_eq!(m.manager_state(), MapButtonState::Armed, "拖出松开：state 4→3 取消");
+        assert_eq!(m.phase(), MapPhase::Armed);
+        assert_eq!(m.outcome(), &MapOutcome::None);
+        assert!(m.drain_sounds().is_empty());
+        // 按下 5 → 按住拖到 6 → 在 6 上松开：命中==焦点 → 确认的是 6。
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
+        let _ = m.drain_sounds();
+        let _ = m.pointer_down(x5, y5);
+        assert_eq!(m.focus(), Some(5));
+        // 通过 `handle(PointerMove)` 也必须在 Pressed(4) 下生效（原版状态 4 仍轮询 sub_401F00）。
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x6, y: y6 });
+        assert_eq!(m.focus(), Some(6), "按住拖动焦点跟随到 6");
+        assert_eq!(m.manager_state(), MapButtonState::Pressed);
+        assert_eq!(m.drain_sounds(), vec![MapSound::Hover], "拖到新按钮播悬停音");
+        let _ = m.pointer_up(x6, y6);
+        assert_eq!(m.manager_state(), MapButtonState::Released);
+        assert_eq!(m.phase(), MapPhase::Armed, "松开只置 5；phase 3 要等下一帧轮询到 6");
+        assert_eq!(m.drain_sounds(), vec![MapSound::Confirm], "松开播点击音 ses_0003");
+        let out = m.tick_ms(0);
+        assert_eq!(out, MapOutcome::None);
+        assert_eq!(m.manager_state(), MapButtonState::Clicked, "sub_401CD0 case 5 → 6");
+        assert_eq!(m.phase(), MapPhase::FadeOut, "state==6 && sub_401DF0!=-1 → phase 3");
+        assert_eq!(
+            run_fades(&mut m),
+            MapOutcome::Selected { script_id: 1, block: 0, event: 2 },
+            "拖到 6 松开 → 选中的是按钮 6（row 2）"
+        );
+    }
+
+    /// M5：`&0x40`（点击音改在按下时播；**不是** map 的 mouse-down 确认）与 `&0x80`（静音）。
+    #[test]
+    fn real_map_m5_flags_0x40_and_0x80_sound_only() {
+        let Some(mut m) = real_scene(GameClock { day: 0, hour: 12, minute: 0 }, &[0u8; 256]) else { return };
+        run_fades(&mut m);
+        let (x5, y5) = button_center(&m, 5);
+        m.table.blocks[0].buttons[5].flags |= 0x40;
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
+        let _ = m.drain_sounds();
+        let _ = m.pointer_down(x5, y5);
+        assert_eq!(m.drain_sounds(), vec![MapSound::Confirm], "&0x40：按下命中焦点 → 播点击音");
+        assert_eq!(m.phase(), MapPhase::Armed, "0x410CA0 要求 state==6 → &0x40 不会 mouse-down 立即确认");
+        assert_eq!(m.manager_state(), MapButtonState::Pressed);
+        let _ = m.pointer_up(x5, y5);
+        assert!(m.drain_sounds().is_empty(), "&0x40：松开不再重复播点击音");
+        assert_eq!(m.manager_state(), MapButtonState::Released);
+        let _ = m.tick_ms(0);
+        assert_eq!(m.manager_state(), MapButtonState::Clicked);
+        assert_eq!(m.phase(), MapPhase::FadeOut, "松开后下一帧轮询照样进淡出");
+
+        // &0x80：悬停与点击系统音全部抑制，但交互/淡出不受影响。
+        let Some(mut m2) = real_scene(GameClock { day: 0, hour: 12, minute: 0 }, &[0u8; 256]) else { return };
+        run_fades(&mut m2);
+        m2.table.blocks[0].buttons[5].flags |= 0x80;
+        m2.table.blocks[0].buttons[6].flags |= 0x80;
+        let (x5, y5) = button_center(&m2, 5);
+        let (x6, y6) = button_center(&m2, 6);
+        let _ = m2.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
+        assert_eq!(m2.focus(), Some(5));
+        assert!(m2.drain_sounds().is_empty(), "&0x80：悬停到静音按钮不播 hover");
+        let _ = m2.handle(rt_gfx::input::InputEvent::PointerMove { x: x6, y: y6 });
+        assert_eq!(m2.focus(), Some(6));
+        assert!(m2.drain_sounds().is_empty());
+        let _ = m2.pointer_down(x6, y6);
+        let _ = m2.pointer_up(x6, y6);
+        assert!(m2.drain_sounds().is_empty(), "&0x80：点击也不播点击音");
+        assert_eq!(m2.manager_state(), MapButtonState::Released);
+        let _ = m2.tick_ms(0);
+        assert_eq!(m2.manager_state(), MapButtonState::Clicked);
+        assert_eq!(m2.phase(), MapPhase::FadeOut, "静音只抑制声音，不阻止确认");
+    }
+
+    /// M5：键盘导航（Tab/方向）→ `sub_402750` 对有效焦点也播 hover；Enter → `sub_4029F0` 播点击音。
+    #[test]
+    fn real_map_m5_keyboard_nav_and_confirm_system_sounds() {
+        let Some(mut m) = real_scene(GameClock { day: 0, hour: 12, minute: 0 }, &[0u8; 256]) else { return };
+        run_fades(&mut m);
+        let _ = m.drain_sounds();
+        let _ = m.handle(rt_gfx::input::InputEvent::Tab);
+        assert_eq!(m.focus(), Some(1));
+        assert_eq!(m.drain_sounds(), vec![MapSound::Hover], "Tab/方向换到有效焦点 → sub_402750 悬停音");
+        let _ = m.handle(rt_gfx::input::InputEvent::Tab);
+        assert_eq!(m.focus(), Some(2));
+        assert_eq!(m.drain_sounds(), vec![MapSound::Hover]);
+        let _ = m.handle(rt_gfx::input::InputEvent::BackTab);
+        assert_eq!(m.focus(), Some(1));
+        assert_eq!(m.drain_sounds(), vec![MapSound::Hover]);
+        // Enter 在换块按钮上：state 3→5，播点击音；同一调用内的轮询 5→6 → phase 3。
+        let _ = m.handle(rt_gfx::input::InputEvent::Confirm);
+        assert_eq!(m.drain_sounds(), vec![MapSound::Confirm], "Enter 确认播点击音 ses_0003");
+        assert_eq!(m.manager_state(), MapButtonState::Clicked);
+        assert_eq!(m.phase(), MapPhase::FadeOut);
+        assert_eq!(m.pending(), Some(MapPending::Block(1)));
+        assert_eq!(run_fades(&mut m), MapOutcome::None);
+        assert_eq!(m.block(), 1, "键盘 Enter 在换块按钮上照常换块");
+        assert!(m.is_ready());
+    }
+
+    /// M5：`this+4416` Esc 锁存（按 `0x410AF0` case 27 / `0x410CA0` phase 2 消费）。
+    ///
+    /// * 淡入期间 Esc：`handle` 只置 `esc_latched`，不改 outcome/相位；淡入完成那个 tick 仍不弹，
+    ///   下一帧（phase 2 第一个 Update）先看到 4416 → `MapOutcome::Menu`，不重播淡入；
+    /// * 淡出期间 Esc（换块）：锁存跨过换块重建，新块淡入完成后同样弹菜单（原版 4416 只在
+    ///   `sub_412290`/构造函数清 0）。
+    #[test]
+    fn real_map_m5_esc_latch_during_fade_in_is_consumed_on_first_armed_frame() {
+        let Some(mut m) = real_scene(GameClock { day: 0, hour: 12, minute: 0 }, &[0u8; 256]) else { return };
+        assert_eq!(m.phase(), MapPhase::FadeIn);
+        let _ = m.handle(rt_gfx::input::InputEvent::Cancel);
+        assert_eq!(m.outcome(), &MapOutcome::None, "淡入期 Esc 不立刻开菜单");
+        assert!(m.esc_latched(), "0x410AF0 case 27：this+4416 = 1");
+        assert_eq!(m.phase(), MapPhase::FadeIn);
+        let _ = m.handle(rt_gfx::input::InputEvent::Down);
+        assert_eq!(m.focus(), None, "淡入期间方向键仍无效");
+        for _ in 0..5 {
+            let _ = m.tick_ms(17);
+        }
+        assert_eq!(m.fade_elapsed_ms(), 85);
+        assert_eq!(m.outcome(), &MapOutcome::None);
+        let _ = m.tick_ms(17);
+        assert_eq!(m.phase(), MapPhase::Armed);
+        assert_eq!(m.manager_state(), MapButtonState::Ready, "18501 只到 phase 2 + 管理器 2");
+        assert_eq!(m.outcome(), &MapOutcome::None, "这一帧只是淡入完成，尚未跑 phase 2 的 4416 判断");
+        assert!(m.esc_latched());
+        // phase 2 第一个 Update（dt=0 也会跑 410CA0）：4416 → sub_412290 开菜单，不 poll 2→3。
+        let out = m.tick_ms(0);
+        assert_eq!(out, MapOutcome::Menu, "淡入后第一帧立刻弹菜单（不重播淡入）");
+        assert_eq!(m.phase(), MapPhase::Armed);
+        assert!(!m.esc_latched(), "sub_412290 清 4416");
+        assert_eq!(m.fade_elapsed_ms(), 100, "淡入进度保留");
+        assert_eq!(m.fade_alpha(), 255);
+        m.clear_outcome();
+        let _ = m.tick_ms(0);
+        assert_eq!(m.manager_state(), MapButtonState::Armed, "菜单关闭后管理器 2→3 恢复可交互");
+        assert!(m.is_ready());
+
+        // 淡出期间 Esc（点换块按钮 1）→ 锁存；换块淡入完成后开菜单。
+        let (x1, y1) = button_center(&m, 1);
+        let _ = m.handle(rt_gfx::input::InputEvent::Click { x: x1, y: y1 });
+        assert_eq!(m.phase(), MapPhase::FadeOut);
+        let _ = m.handle(rt_gfx::input::InputEvent::Cancel);
+        assert_eq!(m.outcome(), &MapOutcome::None, "淡出期 Esc 只锁存，不打断淡出");
+        assert!(m.esc_latched());
+        assert_eq!(run_fades(&mut m), MapOutcome::Menu, "换块淡入完成后第一帧消费锁存");
+        assert_eq!(m.block(), 1, "锁存不阻止换块派发");
+        assert_eq!(m.fade_alpha(), 255);
+        m.clear_outcome();
+        let _ = m.tick_ms(0);
+        assert!(m.is_ready(), "菜单关闭后新块直接 Armed");
+    }
+
+    /// M5：`this+4417` 的真实语义**不是 auto**，而是「选事件时正在播的 BGM 做 200ms 淡出，
+    /// phase 4 等 `0x4741`（淡出完成消息）再派发」（`0x410D89..0x410DB5` + `0x410A90`）。
+    ///
+    /// 我方 map 未接 BGM 播放器 → `bgm_playing=false` 时立即派发（旧行为不变）；
+    /// 用 `set_bgm_playing(true)` 钉住就绪的等价状态：事件要等 200ms，换块不等。
+    #[test]
+    fn real_map_m5_4417_waits_for_event_bgm_fade_but_not_block_switch() {
+        let Some(mut m) = real_scene(GameClock { day: 0, hour: 12, minute: 0 }, &[0u8; 256]) else { return };
+        run_fades(&mut m);
+        m.set_bgm_playing(true);
+        // 换块按钮 1：无 4417 等待。
+        let (x1, y1) = button_center(&m, 1);
+        let _ = m.handle(rt_gfx::input::InputEvent::Click { x: x1, y: y1 });
+        assert_eq!(m.phase(), MapPhase::FadeOut);
+        assert!(!m.bgm_fade_pending(), "换块（结果 <4）不设 4417、不淡出 BGM");
+        for _ in 0..6 {
+            let _ = m.tick_ms(17);
+        }
+        assert_eq!(m.phase(), MapPhase::Dispatch);
+        let _ = m.tick_ms(17);
+        assert_eq!(m.block(), 1);
+        run_fades(&mut m);
+        assert!(m.is_ready());
+        // 选事件按钮：BGM 在播 → begin_fade_out 设 4417；淡出 100ms 后进入 Dispatch 但暂不派发。
+        let (x5, y5) = button_center(&m, 5);
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
+        let row = m.focus_row().expect("事件行").clone();
+        let row_index = m.focus().unwrap() - 4;
+        let _ = m.handle(rt_gfx::input::InputEvent::Click { x: x5, y: y5 });
+        assert_eq!(m.phase(), MapPhase::FadeOut);
+        assert!(m.bgm_fade_pending(), "事件（结果>=4）且 BGM 在播 → this+4417 = 1");
+        for _ in 0..6 {
+            let _ = m.tick_ms(17);
+        }
+        assert_eq!(m.phase(), MapPhase::Dispatch);
+        assert_eq!(m.outcome(), &MapOutcome::None, "进入 phase 4 但 4417 仍置位 → 不派发");
+        assert!(m.bgm_fade_pending());
+        // sub_4121F0(200) = 200ms → ceil(200/17) = 12 个 tick 才到点（前 11 个仍在等）。
+        for k in 0..11 {
+            let out = m.tick_ms(17);
+            assert_eq!(out, MapOutcome::None, "第 {} 个 17ms 仍在 BGM 淡出", k + 1);
+            assert_eq!(m.phase(), MapPhase::Dispatch);
+            assert!(m.bgm_fade_pending());
+        }
+        let out = m.tick_ms(17);
+        assert!(!m.bgm_fade_pending(), "第 12 个 tick 淡出完成（清 4417）");
+        assert_eq!(
+            out,
+            MapOutcome::Selected { script_id: row.id, block: 1, event: row_index as u32 },
+            "4417 清零后的下一帧 Update 才 sub_4110C0 派发"
+        );
+    }
+
+    /// M5：`*(game+776)+8 == 0`（GAS1 `unknown_00[2]==0`，`skip_transitions`）→ `sub_4121F0`
+    /// 返回 1ms：淡入/淡出各 1 tick 完成，BGM 淡出（200→1ms）也只等 1 tick。
+    #[test]
+    fn real_map_m5_skip_transitions_uses_one_ms_fade_and_bgm_wait() {
+        let Some(mut m) = real_scene(GameClock { day: 0, hour: 12, minute: 0 }, &[0u8; 256]) else { return };
+        m.set_skip_transitions(true);
+        assert!(m.skip_transitions());
+        assert_eq!(m.fade_duration_ms(), 1, "sub_4121F0(100) → 1");
+        let _ = m.tick_ms(0);
+        assert_eq!(m.phase(), MapPhase::FadeIn, "dt=0 仍不推进");
+        let _ = m.tick_ms(17);
+        assert_eq!(m.fade_elapsed_ms(), 1);
+        assert_eq!(m.fade_alpha(), 255);
+        assert_eq!(m.phase(), MapPhase::Armed);
+        assert_eq!(m.manager_state(), MapButtonState::Ready);
+        let _ = m.tick_ms(0);
+        assert_eq!(m.manager_state(), MapButtonState::Armed);
+        assert!(m.is_ready());
+
+        // 事件 + BGM 在播：淡出 1 tick；BGM 等待 = 1ms → 下一 Dispatch tick（≥1ms）就派发。
+        m.set_bgm_playing(true);
+        let (x5, y5) = button_center(&m, 5);
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
+        let row = m.focus_row().expect("事件行").clone();
+        let row_index = m.focus().unwrap() - 4;
+        let _ = m.handle(rt_gfx::input::InputEvent::Click { x: x5, y: y5 });
+        assert_eq!(m.phase(), MapPhase::FadeOut);
+        assert!(m.bgm_fade_pending());
+        let _ = m.tick_ms(17);
+        assert_eq!(m.fade_elapsed_ms(), 1);
+        assert_eq!(m.phase(), MapPhase::Dispatch, "1ms 淡出 → 1 tick 到 phase 4");
+        let _ = m.tick_ms(0);
+        assert_eq!(m.outcome(), &MapOutcome::None, "dt=0 < 1ms 仍在等");
+        let out = m.tick_ms(17);
+        assert!(!m.bgm_fade_pending());
+        assert_eq!(out, MapOutcome::Selected { script_id: row.id, block: 0, event: row_index as u32 });
+    }
+
+    /// M5：`sub_401F00` 的 `&1` 矩形前缀判据：连续 `&1` 按钮先用 `200+i` 图头矩形（`sub_402070`），
+    /// 命中即返回（先于 `PtCanClick` 的最上层可见图元）。真实数据没有 `&1`，这里给 BLOCK1
+    /// 按钮 0..4 置 `&1`：找按钮 4 的 `200+i` 矩形内被上层按钮 5/6 覆盖的点 → 旧近似命中 5/6，
+    /// 置 `&1` 后命中的是 4。
+    #[test]
+    fn real_map_m5_flag_1_rect_prefix_wins_over_pt_can_click_approximation() {
+        let Some(mut m) = real_scene(GameClock { day: 0, hour: 12, minute: 0 }, &[0u8; 256]) else { return };
+        let name = m.table.blocks[0].buttons[4]
+            .rect_hit_sprite()
+            .expect("真实 BLOCK1 btn4 有 200+i 悬停图")
+            .to_owned();
+        let r = *m.rects.get(&name.to_ascii_lowercase()).expect("200+i 图头已加载");
+        let mut found = None;
+        'scan: for yy in r.y..(r.y + r.h) {
+            for xx in r.x..(r.x + r.w) {
+                let (x, y) = (xx as f32 + 0.5, yy as f32 + 0.5);
+                if let Some(j) = m.hit_button(x, y) {
+                    if j != 4 {
+                        found = Some((x, y, j));
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        let (x, y, before) = found.expect("按钮 4 的 200+i 矩形必须有一部分被上层按钮 5/6 覆盖");
+        assert!(before >= 5, "旧 PtCanClick 近似在该点先命中更高 priority 的按钮 {before}");
+        for i in 0..=4 {
+            m.table.blocks[0].buttons[i].flags |= 1;
+        }
+        assert_eq!(m.hit_button(x, y), Some(4), "&1 矩形前缀命中 200+i 矩形 → 返回 4（先命中者胜）");
+    }
+
+    /// M5 §7：右图 3 个约 44×44 的小人脸源码核对：`0x411E80` 只从 `Map.tbl [CHARA]` 每槽取
+    /// **一张** `pmchrN_M.t32`，**全是原生 32×32 T32**，没有第二层表情图 / 没有 SetScale。
+    /// （`[CHARA]` 19 条；`pmchr1_1/1_0/1_2` 三个在容器里缺失 → OpenGObj 失败不画；其余 16 张 32×32。）
+    #[test]
+    fn real_map_m5_chara_images_are_native_32x32_from_chara_table_only() {
+        let Some(assets) = open_assets() else { return };
+        let bytes = assets.read_path("Map.tbl").expect("Map.tbl");
+        let table = MapTable::parse(&bytes).expect("Map.tbl 解析");
+        assert_eq!(table.chara.len(), 19, "[CHARA] 条数（0_0 + 18 个槽_表情）");
+        let mut present = 0usize;
+        let mut missing = Vec::new();
+        for (key, name) in &table.chara {
+            match assets.read_path(name) {
+                Ok(img) => {
+                    let s = fmt_image::Surface::decode(&img).unwrap_or_else(|e| panic!("{name} 解码失败：{e}"));
+                    assert_eq!((s.width, s.height), (32, 32), "[CHARA] {key} → {name} 原图尺寸");
+                    assert!(&img[..4] == b"T32 ", "{name} 是 T32");
+                    present += 1;
+                }
+                Err(_) => missing.push(name.as_str()),
+            }
+        }
+        missing.sort_unstable();
+        assert_eq!(missing, vec!["pmchr1_0.t32", "pmchr1_1.t32", "pmchr1_2.t32"], "容器里缺失的 CHARA 图（原版 OpenGObj 失败不画）");
+        assert_eq!(present, 16, "实际存在 16 张 32×32 CHARA 图");
+        // 真实地图的 Character 精灵（若有）宽高必须就是 32×32，没有额外缩放/表情叠图。
+        let Some(mut m) = real_scene(GameClock { day: 0, hour: 12, minute: 0 }, &[0u8; 256]) else { return };
+        run_fades(&mut m);
+        let _ = m.handle(rt_gfx::input::InputEvent::Tab);
+        let plan = m.sprites();
+        for s in plan.iter().filter(|s| matches!(s.role, MapRole::Character { .. })) {
+            assert_eq!((s.w, s.h), (32, 32), "Character 精灵 {} 必须原生 32×32（无缩放）", s.resource);
+        }
     }
 }

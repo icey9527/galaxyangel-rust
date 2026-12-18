@@ -290,3 +290,31 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1337 filtered ou
   本文推翻（`docs/35` 不在本任务写入范围，未改）。
 - 未改 `crates/rt-rat-scene` / `fmt-*`：根因在 `adv/rat_layer` 的绘制顺序选择，plan 层「文件序输出」是文档化的
   现状，改动它会影响所有 `.rat` 界面。
+
+---
+
+## 9. 更正（`docs/152`，后续取证）—— 本文的 priority 结论作废
+
+> 追加更正，不改正文（保留当时的判断过程）。以 `docs/152-rat子对象按贴图头priority排序-共享层修正.md` 为准。
+
+1. **「子对象 priority 恒为 0」不成立。** 原版子对象的 priority 就是自己资源头里的值：
+   `.t32/.tbm` 取贴图头 `+0x08`（`CGTexObj::Load` `sub_620981B0`：`v3->bottom = v4[2]`，伪 C `.c:23204`）；
+   `.prm` 取文件头 `+0x08`（`CPRMObj::Open` `sub_62091970`：`this->bottom = *(_DWORD *)(v5 + 8)`，`.c:15950`）。
+   原版 `CGRatObj::Render`（`sub_62094E20`，`.c:19138-19139`）按子 `CGMan` 的 priority 红黑树中序画
+   （`docs/37` §4.2 comparator）。
+2. **eyecatch 真实头值**（`pescr01..11.rat` / `cescr01..11.rat`，8 对象）：插画 `peyeNN.tbm` = **0x7100**；
+   5 个按钮 `pebtnNN.t32` + `peline.t32` = **0x7110**；`peeff00.prm` = **0x7120**。所以原版本来的层序就是
+   「插画最先 → 按钮/分隔线在其上 → `.prm` 最后」——**不需要 eyecatch 专用分组**；当年「按钮不可见」的根因是
+   共享层按 `.rat` 数组序（按钮 obj0..4 在插画 obj6 之前）画，不是原版规则如此。
+3. **`RatScene::sprites_for_eyecatch()` 的专用分组已删除**（`docs/152` §3.3/§3.5）：共享层
+   `TextureTable`/`PrmTable` 登记资源头 priority 后，`plan_frame_dual_with_prm` 按
+   `(priority, source_object)` 稳定升序排序，`RatScene::sprites()` 与 `EyecatchScene::sprites()` 同序。
+   与旧分组唯一差别：`peline`(0x7110) 与 5 按钮同值，原版同值 tie 是堆指针序不可复现，本实现按数组序
+   把它排在按钮**之后**（旧分组在之前）；两者矩形不重叠（peline y=423..424、x=460..613；按钮 y=276..420
+   或 426..462），像素无差别。
+4. **其它界面不「仍走文件序」**：全库 958 个 `.rat` 中 330 个的数组序与头 priority 序不同，已由共享层统一
+   修正（参数窗 BASE、chapter card、CONFIG、album 等）；title 本来就有自己的 priorities 排序、不变；
+   `param_win.rs` 里 `docs/149` 的本地 `order_base_sprites`/`BaseLayerOrder` workaround 也已删除。
+5. 本文 §8 的「未改 `crates/rt-rat-scene` / `fmt-*`」只描述当时那轮修复；`docs/152` 那轮已改
+   `crates/rt-rat-scene` 的 `table.rs`/`plan.rs`/`lib.rs` 及其测试，并改了 `adv/rat_layer.rs`、
+   `adv/eyecatch_scene.rs`、`adv/param_win.rs`、`adv/menu.rs`。

@@ -52,6 +52,7 @@
 //! **不 panic，也不静默**。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::assets_source::Assets;
 
@@ -91,8 +92,9 @@ pub struct BgImage {
     /// 日志里也必须带上它：「全黑」这类问题时，它能一眼说明是取错了容器
     /// 还是取错了条目。
     pub full_path: String,
-    /// 解码后的 RGBA8 画布（实测恒 640×480）
-    pub surface: fmt_image::Surface,
+    /// 解码后的 RGBA8 画布（实测恒 640×480）。docs/154 起是进程级解码 LRU 里的
+    /// 共享 `Arc`：多个场景/再次进入同一背景时不再重解。
+    pub surface: Arc<fmt_image::Surface>,
 }
 
 /// 背景取不到时的**具体**原因。
@@ -255,6 +257,17 @@ impl BgTable {
 /// 折中办法是 [`BgMissing::is_expected_absence`]：调用方用它区分
 /// 「安静降级」与「要让人看见的问题」。
 pub fn load_bg(assets: &Assets, table: &BgTable, bg_id: u32) -> Result<BgImage, BgMissing> {
+    // 整个「取图 + 解码」在进程级缓存的同一把锁内（docs/154）；测试可注入独立缓存。
+    crate::tex_cache::with_cache(|cache| load_bg_in(cache, assets, table, bg_id))
+}
+
+/// [`load_bg`] 的缓存注入版（测试用独立缓存数 miss/hit；生产走进程级单例）。
+fn load_bg_in(
+    cache: &mut crate::tex_cache::DecodedTextureCache,
+    assets: &Assets,
+    table: &BgTable,
+    bg_id: u32,
+) -> Result<BgImage, BgMissing> {
     let key = format!("{bg_id:03}");
     let Some(name) = table.lookup(bg_id) else {
         return Err(BgMissing::NoKey(key));
@@ -269,14 +282,25 @@ pub fn load_bg(assets: &Assets, table: &BgTable, bg_id: u32) -> Result<BgImage, 
         });
     }
 
-    let bytes = match assets.read_path(name) {
-        Ok(b) => b,
-        Err(_) => {
-            // 表里有、容器里没有 —— 就是那 14 个悬空条目
+    // docs/154：解码走进程级 LRU。命中时不再 read_path / Header::parse / decode。
+    // 键里带显式的 `Rgb555` 选项（见 `decode_bg_options`），不与默认选项串像素。
+    let image = match crate::tex_cache::decode_image_into_detailed(
+        cache,
+        assets,
+        name,
+        decode_bg_options(),
+    ) {
+        Ok(image) => image,
+        // 表里有、容器里没有 —— 就是那 14 个悬空条目
+        Err(crate::tex_cache::DecodeFailure::Read(_)) => {
             return Err(BgMissing::NoAsset {
                 name: name.to_string(),
                 full_path,
             });
+        }
+        Err(crate::tex_cache::DecodeFailure::Header(e))
+        | Err(crate::tex_cache::DecodeFailure::Pixels(e)) => {
+            return Err(BgMissing::Decode(e));
         }
     };
 
@@ -288,7 +312,7 @@ pub fn load_bg(assets: &Assets, table: &BgTable, bg_id: u32) -> Result<BgImage, 
         )));
     }
 
-    let surface = decode_bg(&bytes).map_err(BgMissing::Decode)?;
+    let surface = Arc::clone(&image.surface);
 
     // 结构自校验：实测 204/204 可达背景全是 640×480。不是的话说明
     // 「背景在 gadat030」这条前提出了问题，必须说出来而不是硬画。
@@ -302,7 +326,7 @@ pub fn load_bg(assets: &Assets, table: &BgTable, bg_id: u32) -> Result<BgImage, 
     Ok(BgImage { full_path, surface })
 }
 
-/// 解码一张背景贴图。
+/// 背景的解码选项：强制 `Rgb555`。
 ///
 /// # ⚠ 为什么必须显式指定 `Rgb555`
 ///
@@ -320,12 +344,10 @@ pub fn load_bg(assets: &Assets, table: &BgTable, bg_id: u32) -> Result<BgImage, 
 /// 那不可能是有意义的 alpha（同一张图里 alpha 一半随机是说不通的）。
 /// 视觉依据：同一张图按 `Rgb555` 解出来就是正确的舰桥画面。
 ///
-/// 这是**本模块的局部决定**，不改 `fmt-image` 的默认值 ——
-/// 那会影响 UI 贴图，而 UI 是 `T32 `，根本走不到这个分支。
-fn decode_bg(bytes: &[u8]) -> Result<fmt_image::Surface, String> {
-    use fmt_image::{DecodeOptions, Surface, Tbm16Layout};
-    Surface::decode_with(bytes, DecodeOptions::with_tbm16(Tbm16Layout::Rgb555))
-        .map_err(|e| format!("{e}"))
+/// 显式选项也进了 `tex_cache` 的键（`…#tbm16=Rgb555`）：无论 `fmt-image` 的默认
+/// 布局以后怎么变，背景都按 Rgb555 解、且不会和默认选项解出的同名贴图共用缓存项。
+fn decode_bg_options() -> fmt_image::DecodeOptions {
+    fmt_image::DecodeOptions::with_tbm16(fmt_image::Tbm16Layout::Rgb555)
 }
 
 /// 读 `Bg.tbl` 并解析。
@@ -621,5 +643,38 @@ mod tests {
         a.read_path(BG_TABLE)
             .ok()
             .and_then(|b| BgTable::parse(&b).ok())
+    }
+
+    /// docs/154：同一背景第二次 `load_bg_in` 命中解码 LRU（同一 `Arc`、miss 不增），
+    /// 缓存里的像素仍按 `Rgb555` 解（100% 不透明）。
+    #[test]
+    fn real_second_load_bg_hits_decode_cache_with_rgb555_pixels() {
+        let Some(t) = real_table() else { return };
+        let Some(assets) = real_assets() else { return };
+        let mut cache = crate::tex_cache::DecodedTextureCache::with_defaults();
+        let a = load_bg_in(&mut cache, &assets, &t, 5).expect("BG 5");
+        let s1 = cache.stats();
+        assert_eq!((s1.misses, s1.hits, s1.entries), (1, 0, 1), "首次必须真解码一次");
+        let b = load_bg_in(&mut cache, &assets, &t, 5).expect("BG 5 again");
+        let s2 = cache.stats();
+        assert!(
+            Arc::ptr_eq(&a.surface, &b.surface),
+            "第二次同一背景必须命中缓存（同一个 Arc，不再 read+Header::parse+decode）"
+        );
+        assert_eq!(s2.misses, s1.misses, "第二次不得再 miss");
+        assert_eq!(s2.hits, s1.hits + 1);
+        assert_eq!(s2.entries, 1);
+        assert_eq!((a.surface.width, a.surface.height), (BG_WIDTH, BG_HEIGHT));
+        let opaque = a
+            .surface
+            .pixels
+            .chunks_exact(4)
+            .filter(|p| p[3] == 255)
+            .count();
+        assert_eq!(
+            opaque,
+            (BG_WIDTH * BG_HEIGHT) as usize,
+            "缓存里的像素必须仍是 Rgb555 解码结果（100% 不透明）"
+        );
     }
 }

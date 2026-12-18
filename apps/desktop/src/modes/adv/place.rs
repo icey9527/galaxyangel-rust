@@ -102,6 +102,7 @@
 //! 因为日志要能反映资源真实的名字；取资源时由 `AssetSource` 走 hash，大小写不影响命中。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::assets_source::Assets;
 
@@ -144,7 +145,8 @@ pub struct PlaceImage {
     /// 解码后的 RGBA8 画布，**保留真实尺寸**（各条宽高不同，实测 47~236 × 15~16）。
     ///
     /// 不要拉伸：名条是预渲染位图，拉宽会把字形糊掉，而且原版也没有缩放这一步。
-    pub surface: fmt_image::Surface,
+    /// docs/154 起是进程级解码 LRU 里共享的 `Arc`（命中时不再 read/decode）。
+    pub surface: Arc<fmt_image::Surface>,
     /// 图像头里的 `posX`（`0x0C`）—— **屏幕绝对坐标**，理由见模块文档。
     pub pos_x: i32,
     /// 图像头里的 `posY`（`0x10`）—— **屏幕绝对坐标**。
@@ -374,6 +376,17 @@ pub fn load_place(
     table: &PlaceTable,
     bg_id: u32,
 ) -> Result<PlaceImage, PlaceMissing> {
+    // 整个「取图 + 解码」在进程级缓存的同一把锁内（docs/154）；测试可注入独立缓存。
+    crate::tex_cache::with_cache(|cache| load_place_in(cache, assets, table, bg_id))
+}
+
+/// [`load_place`] 的缓存注入版（测试用独立缓存数 miss/hit；生产走进程级单例）。
+fn load_place_in(
+    cache: &mut crate::tex_cache::DecodedTextureCache,
+    assets: &Assets,
+    table: &PlaceTable,
+    bg_id: u32,
+) -> Result<PlaceImage, PlaceMissing> {
     let key = format!("{bg_id:03}");
     let (name, full_path) = match table.lookup(bg_id) {
         PlaceLookup::Keep => return Err(PlaceMissing::Keep),
@@ -386,10 +399,22 @@ pub fn load_place(
         return Err(PlaceMissing::NoAsset { name, full_path });
     }
 
-    let bytes = match assets.read_path(&name) {
-        Ok(b) => b,
+    // docs/154：解码走进程级 LRU（键带显式 `Rgb555` 选项，见 `decode_place_options`）。
+    let image = match crate::tex_cache::decode_image_into_detailed(
+        cache,
+        assets,
+        &name,
+        decode_place_options(),
+    ) {
+        Ok(image) => image,
         // 表里有、容器里没有 —— 实测 4 个残留键
-        Err(_) => return Err(PlaceMissing::NoAsset { name, full_path }),
+        Err(crate::tex_cache::DecodeFailure::Read(_)) => {
+            return Err(PlaceMissing::NoAsset { name, full_path });
+        }
+        Err(crate::tex_cache::DecodeFailure::Header(e))
+        | Err(crate::tex_cache::DecodeFailure::Pixels(e)) => {
+            return Err(PlaceMissing::Decode(e));
+        }
     };
 
     // 拆一遍容器路径只为**校验前缀形态自洽**：拆不出来说明 PLACE 段的 PATH
@@ -400,30 +425,25 @@ pub fn load_place(
         )));
     }
 
-    // 头要在解码前读一次：`posX/posY` 只在这里有，而它是绘制位置的唯一来源。
-    // `Header::parse` 不分配像素内存，很便宜。
-    let header = fmt_image::Header::parse(&bytes).map_err(|e| PlaceMissing::Decode(format!("{e}")))?;
-    let surface = decode_place(&bytes).map_err(PlaceMissing::Decode)?;
-
     // 结构自校验：实测 47/47 可达名条都是单块（parts == 1）。
     // 多块的话说明这张图不是我们理解的「一小条预渲染文字」，值得说一声。
-    if header.parts != 1 {
+    if image.parts != 1 {
         eprintln!(
             "  ⚠ 场景名条 {full_path} 有 {} 个分块，实测 47/47 全是 1 块",
-            header.parts
+            image.parts
         );
     }
 
     Ok(PlaceImage {
         full_path,
-        surface,
-        pos_x: header.pos_x,
-        pos_y: header.pos_y,
-        kind: header.kind,
+        surface: Arc::clone(&image.surface),
+        pos_x: image.origin.0,
+        pos_y: image.origin.1,
+        kind: image.kind,
     })
 }
 
-/// 解码一条场景名条。
+/// 场景名条的解码选项：强制 `Rgb555`（与 `bg.rs` 同一个理由）。
 ///
 /// # 为什么也要显式指定 `Rgb555`
 ///
@@ -435,10 +455,9 @@ pub fn load_place(
 /// 写成显式选项，语义就变成「本模块不依赖 fmt-image 的编译期默认值」。
 ///
 /// 对 `T32 ` 这个分支它**没有任何影响**（`PixelFormat::from_parts` 只看 magic）。
-fn decode_place(bytes: &[u8]) -> Result<fmt_image::Surface, String> {
-    use fmt_image::{DecodeOptions, Surface, Tbm16Layout};
-    Surface::decode_with(bytes, DecodeOptions::with_tbm16(Tbm16Layout::Rgb555))
-        .map_err(|e| format!("{e}"))
+/// docs/154 起显式选项也进了 `tex_cache` 的键，不会与默认选项串像素。
+fn decode_place_options() -> fmt_image::DecodeOptions {
+    fmt_image::DecodeOptions::with_tbm16(fmt_image::Tbm16Layout::Rgb555)
 }
 
 /// 读 `Bg.tbl` 并解析出场景名条两段。
@@ -1020,5 +1039,38 @@ mod tests {
             Err(PlaceMissing::NoAsset { .. }) => None,
             Err(e) => panic!("PLACE {id:03} 加载失败（不是已知缺失）：{e}"),
         }
+    }
+
+    /// docs/154：同一场景名条第二次 `load_place_in` 命中解码 LRU（同一 `Arc`、miss 不增）。
+    #[test]
+    fn real_second_load_place_hits_decode_cache() {
+        let Some(t) = real_table() else { return };
+        let Some(assets) = real_assets() else { return };
+        let mut cache = crate::tex_cache::DecodedTextureCache::with_defaults();
+        let mut checked = 0;
+        for id in 0..400u32 {
+            if !matches!(t.lookup(id), PlaceLookup::New { .. }) {
+                continue;
+            }
+            let a = match load_place_in(&mut cache, &assets, &t, id) {
+                Ok(a) => a,
+                Err(e) if e.is_expected_absence() => continue,
+                Err(e) => panic!("PLACE {id:03} 意外失败：{e}"),
+            };
+            let s1 = cache.stats();
+            let b = load_place_in(&mut cache, &assets, &t, id).expect("第二次名条加载");
+            let s2 = cache.stats();
+            assert!(
+                Arc::ptr_eq(&a.surface, &b.surface),
+                "PLACE {id:03} 第二次必须命中缓存（同一个 Arc，不再 read+decode）"
+            );
+            assert_eq!(s2.misses, s1.misses, "PLACE {id:03} 第二次不得再 miss");
+            assert_eq!(s2.hits, s1.hits + 1);
+            assert_eq!((a.pos_x, a.pos_y), (b.pos_x, b.pos_y));
+            assert_eq!(a.kind, b.kind);
+            checked += 1;
+            break;
+        }
+        assert!(checked >= 1, "真容器里应至少有一个可达 PLACE 条目");
     }
 }

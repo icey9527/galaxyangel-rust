@@ -4896,28 +4896,39 @@ fn load_texture(name: &str, renderer: &mut Renderer) -> Option<(TextureId, (u32,
             return None;
         }
     };
-    let bytes = match assets.read_path(name) {
-        Ok(b) => b,
-        Err(e) => {
+    // docs/154：走进程级解码 LRU（ALBUM 放大图来回切不再重解大图）；失败文案不变。
+    let image = match crate::tex_cache::with_cache(|cache| {
+        decode_title_texture_in(cache, &assets, name)
+    }) {
+        Ok(image) => image,
+        Err(crate::tex_cache::DecodeFailure::Read(e)) => {
             eprintln!("  容器里读不到 {name}：{e}");
             return None;
         }
-    };
-    let header = match fmt_image::Header::parse(&bytes) {
-        Ok(h) => h,
-        Err(e) => {
+        Err(crate::tex_cache::DecodeFailure::Header(e)) => {
             eprintln!("  {name} 头解析失败：{e}");
             return None;
         }
-    };
-    let surface = match fmt_image::Surface::decode(&bytes) {
-        Ok(s) => s,
-        Err(e) => {
+        Err(crate::tex_cache::DecodeFailure::Pixels(e)) => {
             eprintln!("  {name} 像素解码失败：{e}");
             return None;
         }
     };
-    Some((renderer.upload(&surface), (header.width, header.height)))
+    Some((renderer.upload(&image.surface), (image.width, image.height)))
+}
+
+/// [`load_texture`] 的纯解码一半（不碰 GPU；测试可注入独立缓存数 miss/hit）。
+fn decode_title_texture_in(
+    cache: &mut crate::tex_cache::DecodedTextureCache,
+    assets: &crate::assets_source::Assets,
+    name: &str,
+) -> Result<std::sync::Arc<crate::tex_cache::CachedImage>, crate::tex_cache::DecodeFailure> {
+    crate::tex_cache::decode_image_into_detailed(
+        cache,
+        assets,
+        name,
+        fmt_image::DecodeOptions::default(),
+    )
 }
 
 /// 系统字库（`Font.tbl` 记录的「黑体」）。没有就返回 `None`（静默降级）。
@@ -4970,4 +4981,33 @@ fn fit_centered(size: (u32, u32)) -> (f32, f32, f32, f32) {
     let w = (sw * scale).round().max(1.0);
     let h = (sh * scale).round().max(1.0);
     ((dw - w) / 2.0, (dh - h) / 2.0, w, h)
+}
+
+#[cfg(test)]
+mod tex_cache_extension_tests {
+    use super::*;
+
+    /// docs/154：ALBUM 放大看图所走的 `load_texture` 纯解码一半（`decode_title_texture_in`）
+    /// 走解码 LRU：同一张大图第二次取只命中、不再 read+parse+decode。
+    #[test]
+    fn title_album_zoom_decode_second_call_hits_cache() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            return;
+        };
+        let mut cache = crate::tex_cache::DecodedTextureCache::with_defaults();
+        let a = decode_title_texture_in(&mut cache, &assets, "ptbase.tbm")
+            .expect("ptbase.tbm 应能解码");
+        let s1 = cache.stats();
+        assert_eq!((s1.misses, s1.hits, s1.entries), (1, 0, 1), "首次必须真解码一次");
+        let b = decode_title_texture_in(&mut cache, &assets, "ptbase.tbm").expect("again");
+        let s2 = cache.stats();
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &b),
+            "第二次取同一张 title 贴图必须命中缓存（同一个 Arc）"
+        );
+        assert_eq!(s2.misses, s1.misses, "第二次不得再 read/parse/decode");
+        assert_eq!(s2.hits, s1.hits + 1);
+        assert_eq!((a.width, a.height), (640, 480));
+        assert_eq!(a.surface.pixels.len(), 640 * 480 * 4);
+    }
 }

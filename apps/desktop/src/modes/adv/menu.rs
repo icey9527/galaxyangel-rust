@@ -1135,8 +1135,10 @@ fn load_menu(
     let (prm, _) = crate::modes::collect_prms(assets, &names);
     for name in &names {
         match load_texture(assets, renderer, name) {
-            Ok(Some((w, h, id, add))) => {
-                table.insert(name, w, h);
+            Ok(Some((w, h, id, add, prio))) => {
+                // `docs/152`：贴图头 `+0x08` 即子对象 priority（原版 `CGObj+0x0C`），
+                // `plan_frame_with_prm` 按它排绘制次序（同值 tie 保持对象数组序）。
+                table.insert_with_priority(name, w, h, prio);
                 ids.push(Some(id));
                 additive.push(add);
             }
@@ -1181,7 +1183,7 @@ fn load_menu(
             // 不是贴图（`.prm` / `.tan` 变体）或容器里没有：**静默跳过**。
             // 原版 `OpenGObj` 返回 `NULL` 时也是这个效果（`docs/97` §1.2 的
             // 三次 `test eax, eax / je`），不报错、不降级成一整块缺失。
-            if let Ok(Some((w, h, id, add))) = load_texture(assets, renderer, &variant) {
+            if let Ok(Some((w, h, id, add, _prio))) = load_texture(assets, renderer, &variant) {
                 // `ids` 与 `table` 必须同下标（`SceneQuad::texture` 是下标）。
                 // 正常情况下变体名不在 `collect_textures` 里，插入即追加；
                 // 万一某个 `.rat` 真有个贴图恰好叫 `xxxf.t32`，这里回填到
@@ -1278,7 +1280,7 @@ fn load_texture(
     assets: &Assets,
     renderer: &mut Renderer,
     name: &str,
-) -> Result<Option<(u32, u32, rt_gfx::TextureId, bool)>, String> {
+) -> Result<Option<(u32, u32, rt_gfx::TextureId, bool, u32)>, String> {
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
@@ -1291,7 +1293,8 @@ fn load_texture(
     // `renderer.upload` 仍给本场景自己的 TextureId，由 menu 的释放路径回收。
     let img = crate::tex_cache::decode_image(assets, name)?;
     let id = renderer.upload(&img.surface);
-    Ok(Some((img.width, img.height, id, img.additive)))
+    // 第 5 项 = 贴图头 `+0x08` 的 priority（原版 `CGTexObj::Load` 写 `CGObj+0x0C`）。
+    Ok(Some((img.width, img.height, id, img.additive, img.priority)))
 }
 
 // `Click` 走 [`MenuScene::hit_test`] —— 必须真的命中某个按钮的目标矩形才动作，
@@ -1517,15 +1520,31 @@ mod tests {
             .expect("pqscr00.rat 必须在容器里");
         let rat = fmt_rat::Rat::parse(&raw).expect(".rat 必须能解析");
         let names = collect_textures(&rat);
+        // `.prm` 表用**真实字节**建：遮罩的几何/混合位就在 `pqeff00.prm` 里，
+        // 颜色每帧由 `pqscr00.rat` obj0 的关键帧决定（不需要 GPU）。
+        // 返回的 priority 表 = 每个 `.prm` 文件头 `+0x08`（`CGObj+0x0C` 排序主键）。
+        let (prm, prm_priorities) = crate::modes::collect_prms(assets, &names);
+        // `docs/152`：与生产 `load_menu` 同形 —— 贴图登记头 priority、`.prm` 登记 aux，
+        // 共享层 `plan_frame_with_prm` 才会给出原版子对象树序（不是数组序）。
         let mut table = TextureTable::with_capacity(names.len());
         for name in &names {
-            let size = assets
+            let header = assets
                 .read_path(name)
                 .ok()
-                .and_then(|b| fmt_image::Header::parse(&b).ok())
-                .map(|h| (h.width, h.height))
-                .unwrap_or((0, 0));
-            table.insert(name, size.0, size.1);
+                .and_then(|b| fmt_image::Header::parse(&b).ok());
+            match header {
+                Some(h) => {
+                    table.insert_with_priority(name, h.width, h.height, h.priority);
+                }
+                None => match prm_priorities.get(&name.to_ascii_lowercase()) {
+                    Some(&p) => {
+                        table.insert_with_priority(name, 0, 0, p);
+                    }
+                    None => {
+                        table.insert(name, 0, 0);
+                    }
+                },
+            }
         }
         let ids: Vec<Option<rt_gfx::TextureId>> = vec![None; names.len()];
         let mut button_mgr =
@@ -1592,9 +1611,7 @@ mod tests {
             table,
             ids,
             additive,
-            // `.prm` 表用**真实字节**建：遮罩的几何/混合位就在 `pqeff00.prm` 里，
-            // 颜色每帧由 `pqscr00.rat` obj0 的关键帧决定（不需要 GPU）
-            prm: crate::modes::collect_prms(assets, &names).0,
+            prm,
             variant_ids,
             ms_per_frame: 16,
             tick: rest,

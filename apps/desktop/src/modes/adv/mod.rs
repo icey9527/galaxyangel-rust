@@ -3770,7 +3770,10 @@ impl AdvScene {
             char_slots: self.driver.char_fallback_slots(),
         };
         match crate::modes::map::MapScene::open_snapshot(assets, state28, clock, &flags, snapshot) {
-            Ok(m) => {
+            Ok(mut m) => {
+                // 原版 `sub_4121F0` 读 `*(game+776)+8`（= GAS1 `unknown_00[2]`）：==0 时淡变/淡出
+                // 都退化为 1ms。我方 `runtime_config.skip_transitions` 就是该位的读取结果。
+                m.set_skip_transitions(self.runtime_config.skip_transitions);
                 let active = m
                     .rows()
                     .iter()
@@ -3796,6 +3799,23 @@ impl AdvScene {
                     "  [地图] \\Exit(1) 要进 map（type 5）但资源/表加载失败：{why} —— 留在 ADV 继续取指（退回旧行为，不卡死）"
                 );
                 false
+            }
+        }
+    }
+
+    /// 消费地图排队的 `sub_402DB0` 系统音（`MapSound::Hover` → `ses_0001.wav`/`play_hover`，
+    /// `MapSound::Confirm` → `ses_0003.wav`/`play_confirm`；原版 `ga_syssnd.idx` `GA_SYSSOUND`
+    /// 第 0/1 条）。无 `SysSfx`（测试/无声环境）时只丢弃队列，状态机不受影响。
+    fn play_map_sounds(
+        sfx: &mut Option<crate::audio::sys_sfx::SysSfx>,
+        map: &mut crate::modes::map::MapScene,
+    ) {
+        use crate::modes::map::MapSound;
+        for s in map.drain_sounds() {
+            let Some(sfx) = sfx.as_mut() else { continue };
+            match s {
+                MapSound::Hover => sfx.play_hover(),
+                MapSound::Confirm => sfx.play_confirm(),
             }
         }
     }
@@ -4131,8 +4151,16 @@ impl AdvScene {
         // `busy()` 仍对应 `map.is_some() → menu.is_open()`（地图不阻塞宿主事件循环）。
         if self.map.is_some() {
             let ms = (dt.max(0.0) * 1000.0) as u32;
+            // 原版 `sub_4121F0` 每次读活的 `*(game+776)+8`；菜单里改「关闭动画」后立刻生效。
+            let skip_transitions = self.runtime_config.skip_transitions;
             let outcome = match self.map.as_mut() {
-                Some(m) => m.tick_ms(ms),
+                Some(m) => {
+                    m.set_skip_transitions(skip_transitions);
+                    let outcome = m.tick_ms(ms);
+                    // `sub_402DB0` 的悬停/点击音（地位同原版按钮管理器自带播放器）。
+                    Self::play_map_sounds(&mut self.sfx, m);
+                    outcome
+                }
                 None => crate::modes::map::MapOutcome::None,
             };
             self.apply_map_outcome(outcome);
@@ -4518,6 +4546,9 @@ impl AdvScene {
                 }
                 _ => crate::modes::map::MapOutcome::None,
             };
+            if let Some(m) = self.map.as_mut() {
+                Self::play_map_sounds(&mut self.sfx, m);
+            }
             self.apply_map_outcome(outcome);
             return;
         }
@@ -8725,13 +8756,11 @@ impl AdvScene {
                     };
                     // `Adv.tbl` 的 `PATH` 前缀是 `dat\gadat032.pak+`，
                     // 但 `read_path` 接受裸文件名（与 `miniface`/`place` 同一套读法）。
-                    let Ok(bytes) = assets.read_path(&resource) else {
+                    // docs/154：按钮贴图走进程级解码 LRU（按名字取，命中零 IO）。
+                    let Ok(image) = crate::tex_cache::decode_image(assets, &resource) else {
                         continue;
                     };
-                    let Ok(surface) = fmt_image::Surface::decode(&bytes) else {
-                        continue;
-                    };
-                    let t = renderer.upload(&surface);
+                    let t = renderer.upload(&image.surface);
                     self.button_tex.insert(resource, t);
                     t
                 }
@@ -9023,13 +9052,11 @@ impl AdvScene {
                 let Some(assets) = self.assets.as_ref() else {
                     return;
                 };
-                let Ok(bytes) = assets.read_path(&resource) else {
+                // docs/154：光标贴图走进程级解码 LRU（按名字取，命中零 IO）。
+                let Ok(image) = crate::tex_cache::decode_image(assets, &resource) else {
                     return;
                 };
-                let Ok(surface) = fmt_image::Surface::decode(&bytes) else {
-                    return;
-                };
-                let t = renderer.upload(&surface);
+                let t = renderer.upload(&image.surface);
                 self.cursor_tex.insert(resource, t);
                 t
             }
@@ -9271,20 +9298,14 @@ impl AdvScene {
             //
             // 用默认 `DecodeOptions`：这三张是 32bpp `T32`（alpha 是独立第 4
             // 字节），不像背景那样是 `TBM 16bpp`，不需要 `Rgb555` 那套补偿。
-            let bytes = match assets.read_path(res) {
-                Ok(b) => b,
-                Err(e) => {
-                    println!("  选项框贴图 {res} 取不到：{e} → 跳过");
-                    continue;
-                }
-            };
-            match fmt_image::Surface::decode(&bytes) {
-                Ok(surf) => {
-                    let tex = renderer.upload(&surf);
+            match crate::tex_cache::decode_image(assets, res) {
+                Ok(image) => {
+                    let tex = renderer.upload(&image.surface);
                     self.choice_tex.insert(res, tex);
-                    println!("  选项框贴图 {res} → {}×{}", surf.width, surf.height);
+                    println!("  选项框贴图 {res} → {}×{}", image.width, image.height);
                 }
                 // 「图在表里、容器里没有」是数据现状：降级不画，不 panic。
+                // （docs/154：解码走进程级 LRU；错误文案沿用 "解码失败"。）
                 Err(e) => {
                     println!("  选项框贴图 {res} 解码失败：{e} → 跳过");
                 }
@@ -23032,6 +23053,85 @@ mod map_mode_tests {
         assert!(scene.map.is_none());
         assert_eq!(scene.driver.state().lines, vec!["AFTER".to_owned()]);
         assert!(scene.pages_shown > pages);
+    }
+
+    /// docs/137 遗留 + docs/147 §7：`\Exit(1)` → `start_map` 失败（真资源 + tbi_77 缺失）的
+    /// 完整回退验收：打印错误（`start_map` 的 eprintln）、**不创建半成品地图**、同一帧继续
+    /// 旧 ADV 取到 AFTER、随后多帧 tick/再 advance 不卡死、不误弹菜单。
+    #[test]
+    fn exit_1_real_assets_missing_tbi_logs_and_falls_back_without_sticking() {
+        let Ok(assets) = assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let src = "IDS0001:{\nw098 = 77\n@1(\nBEFORE\n@@)\n\\Exit(1)\n@1(\nAFTER\n@@)\n@1(\nSTILL_RUNNING\n@@)\n}/";
+        let mut scene = map_scene_with_assets(src, assets);
+        let pages = scene.pages_shown;
+        scene.advance();
+        assert!(scene.map.is_none(), "tbi_77 不存在 → 不得留下半成品 MapScene");
+        assert!(scene.map_gc.is_empty(), "失败路径没有地图对象需要 GC");
+        assert!(!scene.menu_open, "回退不是开菜单");
+        assert_eq!(scene.driver.state().last_exit_n, Some(1), "Exit 指令已被消费，旧节点继续");
+        assert_eq!(scene.driver.state().lines, vec!["AFTER".to_owned()], "同一帧回退到 ADV 下一屏");
+        assert!(scene.pages_shown > pages, "ADV 取指照常前进（不卡死）");
+        // 回退后按普通 ADV 逐帧 tick；地图永不再被凭空拉起。
+        for _ in 0..16 {
+            scene.tick(0.017);
+            assert!(scene.map.is_none());
+            assert!(!scene.menu_open);
+        }
+        // 旧 ADV 节点仍在，继续 advance 能读到再下一页 STILL_RUNNING。
+        scene.advance();
+        assert_eq!(scene.driver.state().lines, vec!["STILL_RUNNING".to_owned()]);
+        assert!(scene.map.is_none());
+    }
+
+    /// M5：地图按钮的 `sub_402DB0` 悬停/点击音经 `MapScene::drain_sounds` → 宿主 `SysSfx`
+    /// 真正落到 `play_hover()`（`ses_0001.wav`）/`play_confirm()`（`ses_0003.wav`）两个入口。
+    /// 用 `SysSfx::open_with(Err(..))`：per_kind 计数照走、不碰声卡/不起线程。
+    #[test]
+    fn map_hover_and_confirm_drive_syss_sfx_hover_and_confirm_channels() {
+        let Ok(assets) = assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let src = "IDS0001:{\n@1(\nBEFORE\n@@)\n\\Exit(1)\n@1(\nAFTER\n@@)\n}/";
+        let mut scene = map_scene_with_assets(src, assets);
+        scene.advance();
+        assert!(scene.map.is_some());
+        scene.attach_sfx(Some(crate::audio::sys_sfx::SysSfx::open_with(Err(
+            "测试用：没有容器（per_kind 计数照走）".to_owned(),
+        ))));
+        // 淡入 → phase 2 + 管理器 2 → 下一次 tick 轮询 2→3。
+        for _ in 0..20 {
+            if scene.map.as_ref().is_some_and(|m| m.is_ready()) {
+                break;
+            }
+            scene.tick(0.017);
+        }
+        let map = scene.map.as_ref().expect("地图在屏");
+        assert!(map.is_ready(), "前置：地图已可交互");
+        let plan = map.sprites();
+        let s = plan
+            .iter()
+            .find(|s| s.role == crate::modes::map::MapRole::Button(5))
+            .expect("BLOCK1 事件按钮 5");
+        let (x, y) = (s.x as f32 + s.w as f32 / 2.0, s.y as f32 + s.h as f32 / 2.0);
+        // 悬停：地图队列 → 宿主立即消费 → play_hover（se_id 0）。
+        scene.handle(InputEvent::PointerMove { x, y });
+        assert_eq!(scene.map.as_ref().unwrap().focus(), Some(5));
+        assert!(scene.map.as_mut().unwrap().drain_sounds().is_empty(), "宿主已消费完，队列不残留");
+        // Enter：确认音（se_id 1）+ 进入淡出。
+        scene.handle(InputEvent::Confirm);
+        assert_eq!(
+            scene.map.as_ref().unwrap().phase(),
+            crate::modes::map::MapPhase::FadeOut,
+            "确认进入淡出"
+        );
+        let mut sfx = scene.take_sfx().expect("上面挂了静音音效");
+        let counts = sfx.play_counts();
+        sfx.stop_all();
+        assert_eq!(counts, (1, 1, 0), "悬停走 hover 入口 1 次、确认走 confirm 入口 1 次、cancel 0 次");
     }
 
     #[test]

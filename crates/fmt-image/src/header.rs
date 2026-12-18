@@ -48,7 +48,7 @@ pub enum ImageKind {
     T32_4444,
     /// magic `1555`：16bpp ARGB1555（1 位 alpha）
     T32_1555,
-    /// magic `TBM `：24bpp BGR888 或 16bpp A1R5G5B5，由 `colorBits` 区分
+    /// magic `TBM `：24bpp BGR888 或 16bpp R5G6B5（原版 D3DFMT_R5G6B5），由 `colorBits` 区分
     Tbm,
 }
 

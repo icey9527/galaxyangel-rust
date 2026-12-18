@@ -251,6 +251,34 @@ fn tbm24_is_bgr_with_opaque_alpha() {
 }
 
 #[test]
+fn tbm16_header_color_bits_16_is_parsed_and_selects_tbm16() {
+    // TBM 的 `colorBits` 在 0x20（不是 T32 的块偏移表），16 → 2 B/px、块表从 0x28 起。
+    let data = single(b"TBM ", 1, 1, Some(16), &[row_u16(&[0x7FFF])]);
+    let h = Header::parse(&data).expect("TBM16 头");
+    assert_eq!(h.kind, ImageKind::Tbm);
+    assert_eq!(h.color_bits, Some(16));
+    assert_eq!(h.bytes_per_pixel, 2);
+    assert_eq!(h.reserved, 0);
+    assert_eq!(h.table_offset, 0x28);
+    assert_eq!(
+        h.pixel_format(DecodeOptions::default()).bytes_per_pixel(),
+        2
+    );
+    assert!(matches!(
+        h.pixel_format(DecodeOptions::default()),
+        PixelFormat::Tbm16Rgb555(_)
+    ));
+    // 24bpp 的同一字段走 BGR888；两个位深由 0x20 区分。
+    let data24 = single(b"TBM ", 1, 1, Some(24), &[vec![1, 2, 3]]);
+    let h24 = Header::parse(&data24).unwrap();
+    assert_eq!((h24.color_bits, h24.bytes_per_pixel), (Some(24), 3));
+    assert_eq!(
+        h24.pixel_format(DecodeOptions::default()),
+        PixelFormat::Bgr888
+    );
+}
+
+#[test]
 fn tbm16_a1r5g5b5_bit_layout() {
     // A=1, R=0b10101, G=0b01010, B=0b00111  → 0xAA8E
     let v: u16 = 0x8000 | (21 << 11) | (10 << 6) | (7 << 1);
@@ -297,13 +325,54 @@ fn tbm16_rgb555_bit_layout() {
 }
 
 #[test]
+fn tbm16_rgb565_bit_layout_matches_original_d3dfmt_r5g6b5() {
+    // 原版 D3DFMT_R5G6B5：R=15..11、G=10..5（6 位）、B=4..0，无 alpha。
+    // v = R 21 / G6 42 / B 7；G6=42 的最高 5 位恰是 21，但 6 位扩展后比 5 位少 3。
+    let v: u16 = (21 << 11) | (42 << 5) | 7;
+    assert_eq!(v, 0xAD47);
+    let data = single(b"TBM ", 1, 1, Some(16), &[row_u16(&[v])]);
+    let img = Surface::decode_with(&data, DecodeOptions::with_tbm16(Tbm16Layout::Rgb565))
+        .expect("合法 TBM 16bpp");
+    assert_eq!(img.pixel(0, 0), Some([173, 170, 57, 255]));
+    assert!(img.is_opaque());
+
+    // bit5 是 G 的最低位：置 1 后 G6 从 42 → 43，扩展从 170 → 174（Rgb555 会丢掉它）
+    let v5: u16 = v | 0x20;
+    let data5 = single(b"TBM ", 1, 1, Some(16), &[row_u16(&[v5])]);
+    let img5 = Surface::decode_with(&data5, DecodeOptions::with_tbm16(Tbm16Layout::Rgb565))
+        .expect("合法 TBM 16bpp");
+    assert_eq!(img5.pixel(0, 0), Some([173, 174, 57, 255]));
+    let as_rgb555 = Surface::decode_with(&data5, DecodeOptions::with_tbm16(Tbm16Layout::Rgb555))
+        .expect("合法 TBM 16bpp");
+    assert_eq!(as_rgb555.pixel(0, 0), Some([173, 173, 57, 255]));
+
+    // 全 1 → 三个通道都到 255（6 位扩展也到顶）；bit15=0 的暗色仍不透明。
+    let white = single(b"TBM ", 1, 1, Some(16), &[row_u16(&[0xFFFF])]);
+    let white =
+        Surface::decode_with(&white, DecodeOptions::with_tbm16(Tbm16Layout::Rgb565)).unwrap();
+    assert_eq!(white.pixel(0, 0), Some([255, 255, 255, 255]));
+    let dark = single(b"TBM ", 1, 1, Some(16), &[row_u16(&[0x2A8E])]);
+    let dark = Surface::decode_with(&dark, DecodeOptions::with_tbm16(Tbm16Layout::Rgb565)).unwrap();
+    // 0x2A8E：R5=5 → 41、G6=20 → 81、B5=14 → 115，alpha 恒 255。
+    assert_eq!(dark.pixel(0, 0), Some([41, 81, 115, 255]));
+    assert_eq!(
+        dark.pixel(0, 0).unwrap()[3],
+        255,
+        "bit15=0 只是 R 的最高位为 0，不是 alpha=0"
+    );
+}
+
+#[test]
 fn default_tbm16_layout_follows_feature() {
     let expected = if cfg!(feature = "tbm16-x1r5g5b5") {
         Tbm16Layout::X1R5G5B5
     } else if cfg!(feature = "tbm16-rgb555") {
         Tbm16Layout::Rgb555
-    } else {
+    } else if cfg!(feature = "tbm16-a1r5g5b5") {
         Tbm16Layout::A1R5G5B5
+    } else {
+        // tbm16-rgb565 或一个 feature 都没开
+        Tbm16Layout::Rgb565
     };
     assert_eq!(Tbm16Layout::DEFAULT, expected);
     assert_eq!(DecodeOptions::default().tbm16, expected);
@@ -317,8 +386,21 @@ fn default_tbm16_layout_follows_feature() {
 }
 
 #[test]
-fn three_tbm16_layouts_disagree_on_purpose() {
-    // 同一个字在三种解释下必须给出三组不同颜色，证明开关真的生效
+#[cfg(feature = "tbm16-rgb565")]
+fn default_tbm16_layout_is_rgb565_not_a1() {
+    // 默认 feature = tbm16-rgb565：bit15=0 的像素不能再被当成透明。
+    assert_eq!(Tbm16Layout::DEFAULT, Tbm16Layout::Rgb565);
+    let data = single(b"TBM ", 1, 1, Some(16), &[row_u16(&[0x2A8E])]);
+    let default = Surface::decode(&data).unwrap();
+    assert_eq!(default.pixel(0, 0).unwrap()[3], 255);
+    let a1 = Surface::decode_with(&data, DecodeOptions::with_tbm16(Tbm16Layout::A1R5G5B5)).unwrap();
+    assert_eq!(a1.pixel(0, 0).unwrap()[3], 0);
+    assert_ne!(default, a1);
+}
+
+#[test]
+fn four_tbm16_layouts_disagree_on_purpose() {
+    // 同一个字在四种解释下必须给出四组不同颜色，证明开关真的生效
     let v: u16 = 0xE759; // 实测里最常见的一类背景像素
     let data = single(b"TBM ", 1, 1, Some(16), &[row_u16(&[v])]);
     let pick = |layout| {
@@ -330,12 +412,19 @@ fn three_tbm16_layouts_disagree_on_purpose() {
     let a1 = pick(Tbm16Layout::A1R5G5B5);
     let x1 = pick(Tbm16Layout::X1R5G5B5);
     let rgb = pick(Tbm16Layout::Rgb555);
+    let rgb565 = pick(Tbm16Layout::Rgb565);
     assert_ne!(a1, x1);
     assert_ne!(a1, rgb);
     assert_ne!(x1, rgb);
+    assert_ne!(a1, rgb565);
+    assert_ne!(x1, rgb565);
+    assert_ne!(rgb, rgb565);
     // Rgb555 与 A1 的 R/G 相同、B 不同（A1 的 B 是右移一位的版本）
     assert_eq!((a1[0], a1[1]), (rgb[0], rgb[1]));
     assert_ne!(a1[2], rgb[2]);
+    // Rgb565 与 Rgb555：R/B/A 相同，只有 G 的位扩展不同（这里 235 vs 239）
+    assert_eq!((rgb565[0], rgb565[2], rgb565[3]), (rgb[0], rgb[2], rgb[3]));
+    assert_eq!((rgb[1], rgb565[1]), (239, 235));
 }
 
 #[test]

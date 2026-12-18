@@ -29,14 +29,16 @@
 //!
 //! * 不打开文件、不碰容器、不解压（那是 `fmt-hub`）；
 //! * 不解码像素、不取宽高（宽高由调用方查 `fmt-image` 后以 `(u32, u32)` 传进来）；
-//! * 不排序上面那些「可能但未证实」的量（见下）；
+//! * 不持有每个对象自己的 priority —— 那由调用方从资源头读出来、登记进
+//!   [`TextureTable`] / [`PrmTable`]，本层只按**已登记的 priority** 稳定排序
+//!   （见下「绘制顺序」；`docs/152`）；
 //! * 不持有 GPU 资源，也不 import `rt-gfx`（本 crate 零外部依赖，只有 `fmt-rat`）。
 //!
 //! # 已知未实现 / 未验证（照 `fmt-rat` 的约定如实标注，不编）
 //!
 //! | 项 | 状态 | 说明 |
 //! |---|---|---|
-//! | 绘制顺序 = 对象数组顺序 | **[C]** 作为默认，见 [`plan_frame`] | 未拿到原版渲染循环证据；`priority@0x10` 形状可疑，**不参与排序** |
+//! | 绘制顺序 | **[A]** `plan_frame*`（带表）按资源头 priority 稳定升序，见 [`plan_frame_dual_with_prm`] / `docs/152` | 原版 `CGRatObj::Render` = 子 CGMan 中序 `(obj+0x0C priority, obj+0x2C, 指针)`；`.t32/.tbm` 的 priority 来自贴图头 `+0x08`（`CGTexObj::Load` 写 `obj+0x0C`）、`.prm` 来自文件头 `+0x08`（`CPRMObj::Open` 写 `obj+0x0C`）。tie：原版 `+0x2C` 恒 0 → 堆指针序，不可复现 → 本层用 `source_object` 稳定升序代替。**没登记 priority 的对象按 0**（旧 [`TextureTable::insert`] 路径 = 对象数组序）。[`plan_quads_dual_with_prm`]（闭包形态）不排序 |
 //! | `lMaster` 的像素来源 | **[A]** 已处理 | 复制源复用另一个对象的贴图名，见 [`collect_textures`] |
 //! | `lParent` 的继承 | **[C]** **不继承变换** | 每个对象的关键帧独立，见 [`plan_frame`] |
 //! | 旋转 `yaw/pitch/roll` | **[A] 已知未实现** | 44821/44833 为 0，语义未验证；本层**忽略旋转**，四边形轴对齐 |
@@ -301,6 +303,11 @@ pub struct ScenePlan {
     /// 想一次性预加载整张 `.rat` 用 [`collect_textures`]，不要用这个。
     pub textures: Vec<String>,
     /// 本帧要画的四边形，**已按绘制顺序排好**（第一个最先画，后者盖前者）。
+    ///
+    /// 顺序 = 原版 `CGRatObj::Render` 的子 CGMan 中序：对象自己的资源头
+    /// `priority`（`.t32/.tbm` → `Header::priority`，`.prm` → `PrmFile::aux`）
+    /// `u32` 升序；同 priority 用 `source_object` 升序代替原版不可复现的
+    /// `(+0x2C, 指针)` 兜底（`docs/152`）。未登记 priority 的对象按 0。
     pub quads: Vec<SceneQuad>,
 }
 

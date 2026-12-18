@@ -209,6 +209,16 @@ impl PrmQuad {
 pub struct PrmTable {
     /// 小写 `.prm` 名 → 几何 + 混合位。
     entries: BTreeMap<String, PrmQuad>,
+    /// 小写 `.prm` 名 → 文件头 `+0x08`（`fmt_prm::PrmFile::aux`）的 priority。
+    ///
+    /// 原版 `CPRMObj::Open`（`0x62091970`）把 `.prm` 文件头 `+0x08` **赋值**给
+    /// `CGObj+0x0C`（`this->bottom = *(v5 + 8)`，`this` 是 `tagRECT*`）——
+    /// 与 T32/TBM 贴图头写进同一个排序主键、同一个量纲（`docs/102` §1.2、`docs/98`）。
+    /// 所以 `.prm` 子对象和贴图子对象在同一个 priority 序列里排；漏了它，
+    /// 遮罩/压暗层与面板的先后就会退回数组序（`docs/152`）。
+    ///
+    /// 用 `insert_quad` 手工登记（或 `.prm` 解析失败）→ 没有条目 → 排序时按 0。
+    priorities: BTreeMap<String, u32>,
 }
 
 impl PrmTable {
@@ -224,12 +234,27 @@ impl PrmTable {
             return false;
         };
         self.insert_quad(name, quad);
+        // 同一个 `+0x08`：`CPRMObj::Open` 把它写进 `CGObj+0x0C`（排序主键）。
+        self.insert_priority(name, prm.aux);
         true
     }
 
     /// 直接登记一个已经算好的 [`PrmQuad`]（加载期已经解析过时用）。
+    ///
+    /// 不带 priority —— 用 [`PrmTable::insert`] 才会从文件头取；需要手工指定的
+    /// 调用方用 [`PrmTable::insert_priority`]。
     pub fn insert_quad(&mut self, name: &str, quad: PrmQuad) {
         self.entries.insert(name.to_ascii_lowercase(), quad);
+    }
+
+    /// 登记（或覆盖）一个 `.prm` 的 priority（文件头 `+0x08`，即 `PrmFile::aux`）。
+    pub fn insert_priority(&mut self, name: &str, priority: u32) {
+        self.priorities.insert(name.to_ascii_lowercase(), priority);
+    }
+
+    /// 按名字（忽略大小写）查 `.prm` 的 priority；没登记 → `None`（排序时按 0）。
+    pub fn priority_of(&self, name: &str) -> Option<u32> {
+        self.priorities.get(&name.to_ascii_lowercase()).copied()
     }
 
     /// 按名字（忽略大小写）查。
@@ -279,6 +304,12 @@ where
 ///
 /// 两个回调都按**像素来源名**调用（即 `lMaster` 解析之后的名字），与
 /// [`collect_textures`] 给出的是同一批名字。
+///
+/// ⚠ 本函数只拿两个**闭包**，不知道任何对象的 priority ⇒ 输出**严格按对象
+/// 数组顺序**（`source_object` 升序）。要原版 `CGRatObj::Render` 的
+/// `(资源头 priority, source_object)` 次序，请用带 [`TextureTable`] /
+/// [`PrmTable`] 的 [`plan_frame_dual_with_prm`] / [`plan_frame_with_prm`]
+/// （它们先调本函数、再按表里登记的 priority 稳定排序；`docs/152`）。
 ///
 /// `size_of` 对每个**像素来源**贴图名调用一次（同名的多个对象共用一次查询结果，
 /// 所以实现上先建了名字→尺寸的局部表）。返回 `None` 表示「这张图拿不到尺寸」
@@ -457,6 +488,31 @@ pub fn plan_frame_dual(
 ///
 /// 对每个对象 `i`，若 `objs[i].state & 0x08 != 0` 则按 `loop_tick` 采样，否则按 `effect_tick` 采样。
 /// 其余语义与 [`plan_frame_with_prm`] 完全一致。
+///
+/// # 绘制顺序 = 原版子 `CGMan` 的树序（`docs/152`）
+///
+/// 原版 `CGRatObj::Render`（`sub_62094E20`）不按 `.rat` 对象数组画，而是
+/// `CGMan::EnumGObj(*(this + 0x8C))` 中序遍历子 `CGMan` 的红黑树：键为
+/// `(obj+0x0C priority `u32` 无符号升序, obj+0x2C `i32` 有符号, 对象指针)`
+/// （比较器 `sub_6208BC20`，`docs/37` §4.2）。每个子对象的 priority 来自它自己
+/// 加载的资源头，**不是** `.rat` 数组下标：
+///
+/// * `.t32` / `.tbm` 子对象 → 贴图头 `+0x08`（`fmt_image::Header::priority`；
+///   `CGTexObj::Load` 结尾 `v3->bottom = v4[2]` 即 `obj+0x0C`）；调用方用
+///   [`TextureTable::insert_with_priority`] 登记。
+/// * `.prm` 子对象 → 文件头 `+0x08`（`fmt_prm::PrmFile::aux`；`CPRMObj::Open`
+///   `this->bottom = *(v5+8)`）；[`PrmTable::insert`] 自动登记。
+/// * 没有登记 priority 的对象（调用方沿用旧 [`TextureTable::insert`]、手工
+///   `insert_quad`，或本层不绘制的 `.tan`）按 **0** 处理。
+///
+/// **同 priority 的 tie**：原版次键 `obj+0x2C` 对普通子对象恒为 0（基类构造
+/// `sub_6208BD20` 的 `SetRectEmpty(obj+0x20)` 清零、加载/按钮没有 setter），
+/// 再平手退化为**堆指针序** —— 那是不可复现的。本层用 `source_object`
+/// （= `.rat` 对象数组下标）升序代替：key 为 `(priority, source_object)`，
+/// 稳定、确定。**全部 priority 为 0 时**，结果就是对象数组序（等价于旧行为）。
+///
+/// `quads` 只重排、不增不减；`SceneQuad.texture` 仍指向 [`ScenePlan::textures`]
+/// （= [`collect_textures`] 的数组序），下标语义不变。
 pub fn plan_frame_dual_with_prm(
     rat: &Rat,
     effect_tick: u32,
@@ -467,13 +523,25 @@ pub fn plan_frame_dual_with_prm(
     // 先定名字表，再让几何按这张表取尺寸 —— 顺序不能反：
     // SceneQuad::texture 是这张表的下标，表必须是唯一真相。
     let names = collect_textures(rat);
-    let quads = plan_quads_dual_with_prm(
+    let mut quads = plan_quads_dual_with_prm(
         rat,
         effect_tick,
         loop_tick,
         |name| textures.size_of(name),
         |name| prms.get(name),
     );
+    // 原版 `CGRatObj::Render` = 子 CGMan 中序：(priority u32, +0x2C i32, 指针)。
+    // 主键取对象自己的资源头 priority（贴图头 / .prm 头）；tie 用 source_object
+    // 代替不可复现的 (+0x2C=0, 堆指针) —— 见本函数文档。
+    quads.sort_by_key(|q| {
+        let name = &names[q.texture];
+        let priority = if q.solid.is_some() {
+            prms.priority_of(name)
+        } else {
+            textures.priority_of(name)
+        };
+        (priority.unwrap_or(0), q.source_object)
+    });
     ScenePlan {
         textures: names,
         quads,
@@ -504,7 +572,9 @@ pub fn plan_frame(rat: &Rat, t: u32, textures: &TextureTable) -> ScenePlan {
 ///
 /// 传了 `prms` 之后，`.prm` 对象会产出**一个全屏（按文件顶点）的实色四边形**，
 /// 颜色取该 tick 的关键帧 `diffuse`、混合位取文件里的 `state & 0x2`，
-/// 位置仍是它在对象数组里的下标位置（Painter 顺序，**不排序**）。
+/// 并和贴图对象一起按**资源头 priority 升序**排（`docs/152`；同 priority 按
+/// `source_object` 稳定升序代替原版的堆指针序）。调用方没登记 priority 的对象
+/// 按 0 处理 ⇒ 全部未登记时就是对象数组序。
 ///
 /// 不传 `prms` 请用 [`plan_frame`] —— 两者对非 `.prm` 对象的输出**逐字段相同**。
 pub fn plan_frame_with_prm(

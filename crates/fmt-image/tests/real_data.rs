@@ -862,6 +862,97 @@ fn tbm16_rgb555_is_fully_opaque() {
     assert!(img.is_opaque(), "Rgb555 没有 alpha 通道，应全不透");
 }
 
+/// docs/155：原版加载器对 TBM `colorBits == 16` 选择 D3DFMT_R5G6B5（无 alpha）。
+/// 默认 feature（`tbm16-rgb565`）下 `Surface::decode` 必须全不透明，且与 `Rgb555`
+/// 只在 G 的扩展舍入上不同（R/B/A 相同，G 差 ≤4）。
+#[test]
+#[cfg(feature = "tbm16-rgb565")]
+fn tbm16_default_rgb565_is_opaque_and_matches_original_r5g6b5() {
+    let samples = tbm16_samples();
+    if samples.is_empty() {
+        println!("跳过：没有取到 TBM 16bpp 条目");
+        return;
+    }
+    assert_eq!(Tbm16Layout::DEFAULT, Tbm16Layout::Rgb565);
+    let mut any_diff_from_a1 = false;
+    let mut any_diff_from_555 = false;
+    for s in samples {
+        let ctx = format!("gadat{:03}/{:08X}", s.pak, s.hash);
+        let img = Surface::decode(&s.payload).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+        assert!(
+            img.is_opaque(),
+            "{ctx}: 默认 Rgb565 应全不透明（旧 A1 默认会大量透明）"
+        );
+        let a1 = Surface::decode_with(&s.payload, DecodeOptions::with_tbm16(Tbm16Layout::A1R5G5B5))
+            .unwrap();
+        any_diff_from_a1 |= a1 != img;
+        let r555 = Surface::decode_with(&s.payload, DecodeOptions::with_tbm16(Tbm16Layout::Rgb555))
+            .unwrap();
+        assert_eq!(img.pixels.len(), r555.pixels.len());
+        for (p565, p555) in img.pixels.chunks_exact(4).zip(r555.pixels.chunks_exact(4)) {
+            assert_eq!(
+                (p565[0], p565[2], p565[3]),
+                (p555[0], p555[2], p555[3]),
+                "{ctx}: R/B/A 必须与 Rgb555 相同"
+            );
+            assert!(
+                p565[1] <= p555[1] && p555[1] - p565[1] <= 4,
+                "{ctx}: G565={} G555={}（6→8 扩展应比 5→8 低 0..4）",
+                p565[1],
+                p555[1]
+            );
+            any_diff_from_555 |= p565[1] != p555[1];
+        }
+    }
+    assert!(
+        any_diff_from_a1,
+        "默认 Rgb565 必须与旧默认 A1 有区别（否则 feature 没生效）"
+    );
+    assert!(any_diff_from_555, "真实样本里 G 的舍入差应至少出现一次");
+}
+
+/// docs/155：真 `PMBASE.TBM`（`gadat032` / hash `E91F4B7C`，640×480，colorBits=16）。
+/// 旧默认 A1 把 bit15 当 alpha → 305303/307200 像素透明；默认改成 Rgb565 后
+/// `Surface::decode` 直接全不透明、红网格回显（红像素 11466 > 5000）。
+#[test]
+#[cfg(feature = "tbm16-rgb565")]
+fn pmbase_tbm_default_decode_is_opaque_with_red_grid() {
+    if common::dat_dir().is_none() {
+        return;
+    }
+    let s = find_entry(32, 0xE91F_4B7C);
+    assert_eq!(s.kind, ImageKind::Tbm);
+    assert_eq!(s.color_bits, Some(16));
+    let header = Header::parse(&s.payload).unwrap();
+    assert_eq!((header.width, header.height, header.parts), (640, 480, 1));
+    assert_eq!(header.priority, 256);
+
+    let img = Surface::decode(&s.payload).expect("默认布局解 PMBASE.TBM");
+    assert_eq!((img.width, img.height), (640, 480));
+    assert_eq!(img.pixels.len(), 640 * 480 * 4);
+    let transparent = img.pixels.chunks_exact(4).filter(|p| p[3] == 0).count();
+    assert_eq!(
+        transparent, 0,
+        "默认布局下 PMBASE.TBM 不允许再有 alpha=0 的像素"
+    );
+    assert!(img.is_opaque());
+    let is_red =
+        |p: &[u8]| p[0] as i32 > p[1] as i32 + 30 && p[0] as i32 > p[2] as i32 + 30 && p[0] > 60;
+    let red = img.pixels.chunks_exact(4).filter(|p| is_red(p)).count();
+    assert!(red > 5000, "默认布局下红网格像素数 {red}（实测 11466）");
+    assert_eq!(img.pixel(0, 0), Some([57, 0, 16, 255]));
+    assert_eq!(img.pixel(600, 460), Some([74, 97, 140, 255]));
+
+    // 与显式 Rgb565 完全一致；旧默认 A1 仍可用显式选项复现（供 map 旧测试/对照）。
+    let r565 =
+        Surface::decode_with(&s.payload, DecodeOptions::with_tbm16(Tbm16Layout::Rgb565)).unwrap();
+    assert_eq!(img, r565);
+    let a1 =
+        Surface::decode_with(&s.payload, DecodeOptions::with_tbm16(Tbm16Layout::A1R5G5B5)).unwrap();
+    let a1_transparent = a1.pixels.chunks_exact(4).filter(|p| p[3] == 0).count();
+    assert_eq!(a1_transparent, 305_303, "显式 A1 复现旧 bug 的 305303 透明");
+}
+
 // ----------------------------------------------------------------------
 // 与 docs/samples 里三张参考 PNG 逐像素对比
 // ----------------------------------------------------------------------
@@ -984,6 +1075,7 @@ fn full_scan_all_textures_decode() {
     let mut per_kind: BTreeMap<(ImageKind, u32), usize> = BTreeMap::new();
     let mut tbm16_words = 0u64;
     let mut tbm16_bit5 = 0u64;
+    let mut tbm16_nonopaque = 0u64;
 
     for pak in TEXTURE_PAKS {
         let archive = common::open(pak).expect("容器");
@@ -1000,6 +1092,9 @@ fn full_scan_all_textures_decode() {
 
             // 全量复核：TBM 16bpp 的 bit5 必须一个 1 都没有
             if kind == ImageKind::Tbm && bits == Some(16) {
+                if !img.is_opaque() {
+                    tbm16_nonopaque += 1;
+                }
                 for tile in header.tiles(&data) {
                     let tile = tile.expect("块");
                     for row in 0..tile.height as usize {
@@ -1021,6 +1116,11 @@ fn full_scan_all_textures_decode() {
     }
     println!("全量解码 {decoded} 条贴图，共 {pixels} 像素：{per_kind:?}");
     println!("TBM 16bpp 全量复核：{tbm16_words} 个像素字，bit5=1 的有 {tbm16_bit5} 个");
+    println!("TBM 16bpp 默认布局下不全不透明的张数：{tbm16_nonopaque}");
     assert_eq!(decoded, 4701);
     assert_eq!(tbm16_bit5, 0, "bit5 应当在全量数据里恒为 0");
+    assert_eq!(
+        tbm16_nonopaque, 0,
+        "默认布局下 421 张 TBM16 必须全都完全不透明"
+    );
 }

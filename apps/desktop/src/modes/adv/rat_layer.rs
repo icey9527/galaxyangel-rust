@@ -667,6 +667,11 @@ pub fn load_table(assets: &Assets) -> Option<RatTable> {
 
 /// 按名字取一张 `.rat` 贴图，上传并返回 `(宽, 高, 句柄)`。
 ///
+/// 返回的元组末尾还带**贴图头 `+0x08` 的 priority**（`fmt_image::Header::priority`）：
+/// 原版 `CGTexObj::Load` 把它原样写进子对象 `CGObj+0x0C`，`CGRatObj::Render`
+/// 再按子 CGMan 的红黑树中序（priority 升序）画（`docs/37` §4、`docs/149` §2、
+/// `docs/152`）。调用方用 [`TextureTable::insert_with_priority`] 登记它。
+///
 /// 返回 `Ok(None)` = **本来就不是贴图**（`.prm` / `.tan` 特效参数），不是错误；
 /// 返回 `Err` = 名字在容器里找不到，或是贴图却解不开（真错误，要说出来）。
 ///
@@ -686,7 +691,7 @@ fn load_texture(
     assets: &Assets,
     renderer: &mut Renderer,
     name: &str,
-) -> Result<Option<(u32, u32, TextureId, bool, Option<(i32, i32)>)>, String> {
+) -> Result<Option<(u32, u32, TextureId, bool, Option<(i32, i32)>, u32)>, String> {
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
@@ -709,7 +714,14 @@ fn load_texture(
     // （TBM 没有这个约定，按 None 处理 → 偏移 0）。`CachedImage::origin` 就是
     // `Header::pos_x/pos_y`（同一对字节）。
     let origin = if ext == "t32" { Some(img.origin) } else { None };
-    Ok(Some((img.width, img.height, id, img.additive, origin)))
+    Ok(Some((
+        img.width,
+        img.height,
+        id,
+        img.additive,
+        origin,
+        img.priority,
+    )))
 }
 
 /// `load_texture` 的无 GPU 前一半：扩展名过滤 + 取（或解）贴图，**不上传**。
@@ -1045,10 +1057,25 @@ impl RatScene {
     /// 用 [`plan_frame_dual`]：`state & 8 != 0` 的对象吃 [`Self::loop_tick`]，
     /// 其余吃 [`Self::effect_tick`]（`loc_62094B5B` / `loc_62094CBD` 两个采样点）。
     ///
-    /// ⚠ 这是「文件对象数组顺序」的兜底序（原版是子对象 `CGMan` 里
-    /// `(priority=0, 指针)` 序，见 [`Self::sprites_for_eyecatch`] 的注释）。
-    /// eyecatch 的 `pescrNN.rat` 不能直接用这个顺序，要用
-    /// [`Self::sprites_for_eyecatch`]（docs/129）。
+    /// # 顺序 = 原版子 `CGMan` 树序（`docs/152`）
+    ///
+    /// 原版 `CGRatObj::Render`（`sub_62094E20`）按子 `CGMan`（`this+0x8C`）的红黑树
+    /// **中序**画：`(obj+0x0C priority u32, obj+0x2C i32, 指针)` 升序（`sub_6208BC20`，
+    /// `docs/37` §4）。子对象的 priority 来自它自己的资源头：
+    ///
+    /// * `.t32/.tbm` → 贴图头 `+0x08`（`CGTexObj::Load` 写 `v3->bottom` = `obj+0x0C`）；
+    ///   [`scene_from_rat`] / [`RatLayer::load_into`] 经 `load_texture` 拿头 → `TextureTable::insert_with_priority`。
+    /// * `.prm` → 文件头 `+0x08` `aux`（`CPRMObj::Open` 写 `this->bottom` = `obj+0x0C`）；
+    ///   [`scene_from_rat`] 从 `collect_prms` 返回的 `prm.aux` 表登记进同一个 `TextureTable`。
+    /// * `.tan`：本场景不绘制（`ids = None`），未登记 priority（按 0）；不影响可见次序。
+    ///
+    /// 实际排序发生在共享层 [`plan_frame_dual_with_prm`] 里：key = `(头 priority, source_object)`，
+    /// 同 priority 用 `.rat` 对象数组序（原版次键 `+0x2C` 恒 0 → 堆指针序不可复现，
+    /// 用稳定数组序代替；`docs/152`）。**全 0 / 未登记**时就是数组序。
+    ///
+    /// 以前这里是「文件对象数组序」，`docs/149` 证明那会把 `psscr00.rat` 的暗色遮罩
+    /// 排到标题/关闭按钮/面板之后盖掉它们；`docs/129` 的 eyecatch 特例（见
+    /// `EyecatchScene::sprites` 的注释）现在由同一规则覆盖，不再另分叉。
     pub fn sprites(&self) -> Vec<SpriteDraw> {
         self.sprites_with_source()
             .into_iter()
@@ -1058,9 +1085,8 @@ impl RatScene {
 
     /// 本帧要画的四边形 + 产生它的 `.rat` 对象下标（`SceneQuad::source_object`）。
     ///
-    /// 顺序 = `plan_frame_dual_with_prm` 的可见四边形顺序（即对象数组顺序）。
-    /// `sprites()` / `sprites_for_eyecatch()` 共用这一份「plan → SpriteDraw」换算，
-    /// 不各自复制一遍。
+    /// 顺序 = `plan_frame_dual_with_prm` 的可见四边形顺序（= 子对象资源头 priority
+    /// 升序，同值保持对象数组序；`docs/152`）。`sprites()` 唯一的「plan → SpriteDraw」换算。
     fn sprites_with_source(&self) -> Vec<(usize, SpriteDraw)> {
         if self.hidden {
             // `Show(0)` 之后原版这个对象不在渲染树里了 —— 一个四边形都不产出。
@@ -1152,73 +1178,6 @@ impl RatScene {
                 },
             ));
         }
-        out
-    }
-
-    /// **eyecatch（`pescrNN.rat`）专用绘制顺序**（docs/129）。
-    ///
-    /// # 为什么不直接用 [`Self::sprites`]
-    ///
-    /// 原版 `CGRatObj` 自己**不产顶点**：它把子对象都挂在 `this+0x8C` 的子 `CGMan`
-    /// 里（`CGRatObj::Load` 的非按钮对象 `CGMan::OpenGObj(child, …)` 与
-    /// `CGRatBtnMgr::AddButton` 里 `*(btnmgr+20)` 是同一个子 `CGMan`），
-    /// `CGRatObj::Render`（`sub_62094E20`）按 `CGMan::EnumGObj` 的树序逐个画。
-    /// 树序是 `(priority, +0x2C, 指针)` 升序（`sub_6208BC20`），而
-    /// `CGRatObj::Load` / `AddButton` 建子对象时**从没调用过 `SetPriority`**，
-    /// 所以所有子对象的 priority 恒为 0，原版实际是**堆指针序**。
-    /// 本移植拿不到指针序，[`Self::sprites`] 用 `.rat` 文件的对象数组序兜底
-    /// （docs/37 D1）。
-    ///
-    /// `pescrNN.rat` 的对象数组却把 5 个按钮面（obj0..4，`buttonID = 104..108`）
-    /// 排在**全屏插画（obj6，`peyeNN.tbm`）之前**：按文件序出精灵，
-    /// 640×480 的插画会把 5 个按钮整块盖住 —— 命中测试走 plan 的几何、不看绘制
-    /// 顺序，所以「能点、但看不见」（用户 2026-12-17 的真机截图）。
-    /// 原版 `fade_in` 时按钮管理器解禁（`sub_62092F60(btnmgr, 1)`），按钮可悬停、
-    /// 可点、有按下音效，说明它们该是压在插画上的菜单，不该被插画盖住
-    /// （docs/126 §1）。`state = 0x3002` 的低位 `0x2` 在 `AddButton` 里被
-    /// `a3 & 0x7000 | 0x11` 掩掉，DLL 里也没有任何地方读它（docs/92 §2 Q2），
-    /// 不是「不绘制」位。
-    ///
-    /// # 本函数给的顺序
-    ///
-    /// 1. **全屏不透明贴图**（`size >= 640×480` 且 `alpha == 255`，即插画底图）最先；
-    /// 2. 其余非按钮贴图（`peline.t32` 之类）按文件序；
-    /// 3. 按钮面（`buttonID >= 0`）按文件序，压在插画之上；
-    /// 4. `.prm` 实色图元（`peeff00.prm` 黑场）最后（文件序里它本来就在最后）。
-    ///
-    /// 只给 eyecatch 用：其它 `.rat` 界面（标题 / 暂停菜单 / 存读档…）仍走
-    /// [`Self::sprites`]，不在本改动范围内。
-    pub(crate) fn sprites_for_eyecatch(&self) -> Vec<SpriteDraw> {
-        /// 游戏客户区尺寸（640×480）。全屏插画按这个判定。
-        const SCREEN_W: f32 = 640.0;
-        const SCREEN_H: f32 = 480.0;
-        let objects = self.rat.objects();
-        let mut backdrop = Vec::new();
-        let mut others = Vec::new();
-        let mut buttons = Vec::new();
-        let mut solids = Vec::new();
-        for (source, sprite) in self.sprites_with_source() {
-            if sprite.solid.is_some() {
-                solids.push(sprite);
-            } else if objects
-                .get(source)
-                .is_some_and(|o| o.button_id >= 0)
-            {
-                buttons.push(sprite);
-            } else if sprite
-                .size
-                .is_some_and(|(w, h)| w >= SCREEN_W && h >= SCREEN_H)
-                && sprite.alpha == u8::MAX
-            {
-                backdrop.push(sprite);
-            } else {
-                others.push(sprite);
-            }
-        }
-        let mut out = backdrop;
-        out.extend(others);
-        out.extend(buttons);
-        out.extend(solids);
         out
     }
 
@@ -1703,8 +1662,10 @@ impl RatLayer {
         let mut additive: Vec<bool> = Vec::with_capacity(prepared.names.len());
         for tex_name in &prepared.names {
             match load_texture(assets, renderer, tex_name) {
-                Ok(Some((w, h, id, add, _origin))) => {
-                    tex_table.insert(tex_name, w, h);
+                Ok(Some((w, h, id, add, _origin, prio))) => {
+                    // 贴图头 `+0x08` → TextureTable 的 priority：子对象按它排序绘制
+                    // （原版 `CGTexObj::Load` 写 `CGObj+0x0C`，`docs/152`）。
+                    tex_table.insert_with_priority(tex_name, w, h, prio);
                     ids.push(Some(id));
                     additive.push(add);
                 }
@@ -2125,11 +2086,15 @@ pub(crate) fn scene_from_rat(
     let mut additive = Vec::with_capacity(names.len());
     let mut origins: BTreeMap<String, (i32, i32)> = BTreeMap::new();
     // `.prm` 先建表：它不是贴图，几何与混合位来自文件本身（颜色每帧跟关键帧）。
-    let (prm, _priorities) = crate::modes::collect_prms(assets, &names);
+    // 返回的 `prm.aux` 就是 `.prm` 文件头 `+0x08`，原版 `CPRMObj::Open` 把它赋值给
+    // `CGObj+0x0C`（与贴图头同一个排序主键）⇒ 必须随 `TextureTable` 一起交给 plan
+    // 排序，否则 `.prm` 子对象会被当成 priority 0（`docs/152`）。
+    let (prm, prm_priorities) = crate::modes::collect_prms(assets, &names);
     for name in &names {
         match load_texture(assets, renderer, name) {
-            Ok(Some((w, h, id, add, origin))) => {
-                table.insert(name, w, h);
+            Ok(Some((w, h, id, add, origin, prio))) => {
+                // 贴图头 `+0x08` = 子对象 priority（`CGTexObj::Load` → `CGObj+0x0C`）。
+                table.insert_with_priority(name, w, h, prio);
                 ids.push(Some(id));
                 additive.push(add);
                 if let Some(o) = origin {
@@ -2138,7 +2103,16 @@ pub(crate) fn scene_from_rat(
             }
             // 本来就不是贴图（`.prm` / `.tan`）：占位成 0 面积，不塞假句柄。
             Ok(None) => {
-                table.insert(name, 0, 0);
+                // `.prm` 仍要登记它自己的 priority（文件头 aux）——几何走 `PrmTable`，
+                // 排序键走这里，只重排可见对象；`.tan` 在本场景不绘制，priority 未登记（按 0）。
+                match prm_priorities.get(&name.to_ascii_lowercase()) {
+                    Some(&prio) => {
+                        table.insert_with_priority(name, 0, 0, prio);
+                    }
+                    None => {
+                        table.insert(name, 0, 0);
+                    }
+                }
                 ids.push(None);
                 additive.push(false);
             }
@@ -2170,7 +2144,7 @@ pub(crate) fn scene_from_rat(
                 continue;
             };
             match load_texture(assets, renderer, &vname) {
-                Ok(Some((w, h, vid, vadd, vorigin))) => {
+                Ok(Some((w, h, vid, vadd, vorigin, _vprio))) => {
                     table.insert(&vname, w, h);
                     if let Some(o) = vorigin {
                         origins.insert(vname.to_ascii_lowercase(), o);
@@ -3276,7 +3250,9 @@ mod tests {
             }
             let bytes = assets.read_path(n).ok()?;
             let header = fmt_image::Header::parse(&bytes).ok()?;
-            table.insert(n, header.width, header.height);
+            // 与生产同形：登记贴图头 priority（`docs/152`）。本夹具没有 PrmTable，
+            // 所以 `.prm` 对象只是不可见占位（priority 未登记→0，不影响可见对象）。
+            table.insert_with_priority(n, header.width, header.height, header.priority);
             ids.push(Some(TextureId(1_000 + i as u32)));
             additive.push(header.is_additive());
         }
@@ -3955,5 +3931,124 @@ mod tests {
             "cache: entries={} bytes={} hits={} misses={} evictions={}",
             s.entries, s.bytes, s.hits, s.misses, s.evictions
         );
+    }
+
+    // ---- docs/152：真 .rat 子对象按资源头 priority 排序（无 GPU，共享 RatScene 路径） ----
+
+    /// 直接读原始资源头取一个 `.prm`/`.t32`/`.tbm` 的 priority —— **独立于**
+    /// `TextureTable` / `PrmTable` 的第二份判据（不经过本移植的任何登记函数）。
+    ///
+    /// * `.t32` / `.tbm` → 贴图头 `+0x08`（`Header::priority`；原版 `CGTexObj::Load` → `CGObj+0x0C`）；
+    /// * `.prm` → 文件头 `+0x08`（`PrmFile::aux`；原版 `CPRMObj::Open` → `CGObj+0x0C`）；
+    /// * `.tan` → 本层不绘制（`ids=None`），没有头优先级可谈 → `None`。
+    fn raw_header_priority(assets: &Assets, name: &str) -> Option<u32> {
+        let ext = name
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let bytes = assets.read_path(name).ok()?;
+        match ext.as_str() {
+            "prm" => fmt_prm::parse(&bytes).ok().map(|p| p.aux),
+            "tan" => None,
+            _ => fmt_image::Header::parse(&bytes).ok().map(|h| h.priority),
+        }
+    }
+
+    /// **真数据回归（docs/152）**：`pescr01`/`cescr01`（eyecatch，数组序把按钮排在全屏插画
+    /// 之前）与 `poscr04`（CONFIG 族，数组序把 `.prm` 排在 0xA120 光效之前）——
+    /// 共享 `RatScene::sprites()` 的次序必须 = 按每个对象自己的**资源头 priority** 稳定升序
+    /// （同值保持 `.rat` 对象数组序，代替原版不可复现的 `(+0x2C=0, 指针)` tie）。
+    ///
+    /// 期望值不经过 `TextureTable`/`PrmTable::priority_of`：直接从原始字节读头 +
+    /// 闭包形态 `plan_quads_dual_with_prm`（仍是数组序）的可见集合，再独立排序。
+    #[test]
+    fn real_rats_follow_resource_header_priority_and_ties_keep_array_order() {
+        let Some(assets) = real_assets() else { return };
+        for (entry, must_differ_from_array_order) in [
+            ("pescr01.rat", true),
+            ("cescr01.rat", true),
+            ("poscr04.rat", true),
+        ] {
+            let raw = assets
+                .read_path(entry)
+                .unwrap_or_else(|e| panic!("{entry} 必须可读：{e}"));
+            let rat = fmt_rat::Rat::parse(&raw).expect(".rat 可解析");
+            let names = collect_textures(&rat);
+            // 与生产 `scene_from_rat` 同形：贴图头 priority / .prm 头 aux 都进 TextureTable；
+            // `PrmTable::insert` 自动登记 aux（同一个 +0x08）。
+            let mut table = TextureTable::with_capacity(names.len());
+            let mut prm = PrmTable::new();
+            for name in &names {
+                let ext = name
+                    .rsplit_once('.')
+                    .map(|(_, e)| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let bytes = assets
+                    .read_path(name)
+                    .unwrap_or_else(|e| panic!("{entry}/{name} 必须可读：{e}"));
+                if ext == "prm" {
+                    let p = fmt_prm::parse(&bytes).expect(".prm 可解析");
+                    table.insert_with_priority(name, 0, 0, p.aux);
+                    assert!(prm.insert(name, &p), "{name} 应能进 PrmTable");
+                } else if ext == "tan" {
+                    table.insert(name, 0, 0);
+                } else {
+                    let h = fmt_image::Header::parse(&bytes).expect("贴图头可解析");
+                    table.insert_with_priority(name, h.width, h.height, h.priority);
+                }
+            }
+            assert_eq!(table.len(), names.len(), "{entry}: 表与 collect_textures 同下标");
+            let mut scene =
+                scene_like_gpu_without_upload(rat.clone(), table.clone(), prm.clone(), entry);
+            advance_until_frozen(&mut scene);
+            let (et, lt) = (scene.effect_tick(), scene.loop_tick());
+
+            // 数组序的可见 quad 集合（闭包形态不排序）。
+            let quads = rt_rat_scene::plan_quads_dual_with_prm(
+                &rat,
+                et,
+                lt,
+                |n| table.size_of(n),
+                |n| prm.get(n),
+            );
+            let mut keyed: Vec<(u32, usize, u32)> = quads
+                .iter()
+                .filter(|q| q.visible)
+                .map(|q| {
+                    let name = &names[q.texture];
+                    let prio = raw_header_priority(&assets, name)
+                        .unwrap_or_else(|| panic!("{entry}/{name}: 原始资源头读不出 priority"));
+                    // 与 `RatScene::sprites_with_source` 同形：`.prm` 实色图元走
+                    // `SpriteDraw::solid`，其 `texture` 是哨兵 `u32::MAX`（没有贴图句柄）；
+                    // 普通贴图才是假句柄 `TextureId(1000 + 下标)`。
+                    let render_id = if q.solid.is_some() {
+                        u32::MAX
+                    } else {
+                        1000 + q.texture as u32
+                    };
+                    (prio, q.source_object, render_id)
+                })
+                .collect();
+            let array_order_ids: Vec<u32> = keyed.iter().map(|(_, _, id)| *id).collect();
+            keyed.sort_by_key(|(p, i, _)| (*p, *i));
+            let expected: Vec<u32> = keyed.iter().map(|(_, _, id)| *id).collect();
+
+            let got: Vec<u32> = scene.sprites().iter().map(|s| s.texture.0).collect();
+            assert_eq!(
+                got, expected,
+                "{entry} @ effect={et}/loop={lt}: sprites() 次序必须 = 按原始资源头 priority 稳定升序"
+            );
+            assert_eq!(
+                got.len(),
+                array_order_ids.len(),
+                "{entry}: 重排不增不减（可见对象数不变）"
+            );
+            if must_differ_from_array_order {
+                assert_ne!(
+                    got, array_order_ids,
+                    "{entry}: 这条真数据上 priority 序必须不同于数组序（否则这条测不出修复）"
+                );
+            }
+        }
     }
 }

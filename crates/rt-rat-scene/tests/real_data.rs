@@ -41,10 +41,14 @@ fn rat(arch: &HubArchive, name: &str) -> Option<fmt_rat::Rat> {
     fmt_rat::Rat::parse(&load(arch, name)?).ok()
 }
 
-/// 按 `collect_textures` 的名字逐个查真实贴图宽高，填出 `TextureTable`。
+/// 按 `collect_textures` 的名字逐个查真实贴图头，填出 `TextureTable`（宽高 + priority）。
 ///
 /// 查不到名字的（`.prm` / `.tan` 特效参数）**故意不插入**：
 /// 它们本来就不是贴图，硬塞一个 (0,0) 会掩盖「调用方该跳过它」这件事。
+///
+/// `docs/152`：这里用 `insert_with_priority` 把贴图头 `+0x08` 一并登记 ——
+/// 那正是原版 `CGTexObj::Load` 写进子对象 `CGObj+0x0C` 的排序主键。
+/// 只登记尺寸（旧的 `insert`）时 priority 视为未提供（0），`plan_frame*` 会退回对象数组序。
 fn build_table(arch: &HubArchive, rat: &fmt_rat::Rat) -> TextureTable {
     let mut table = TextureTable::new();
     for name in collect_textures(rat) {
@@ -53,6 +57,21 @@ fn build_table(arch: &HubArchive, rat: &fmt_rat::Rat) -> TextureTable {
         };
         let Ok(hdr) = fmt_image::Header::parse(&payload) else {
             continue; // .prm / .tan 不是贴图
+        };
+        table.insert_with_priority(&name, hdr.width, hdr.height, hdr.priority);
+    }
+    table
+}
+
+/// 只登记尺寸、**不登记 priority** 的旧填法（验证「未提供 priority ⇒ 数组序」的兼容路径）。
+fn build_table_without_priority(arch: &HubArchive, rat: &fmt_rat::Rat) -> TextureTable {
+    let mut table = TextureTable::new();
+    for name in collect_textures(rat) {
+        let Some(payload) = load(arch, &name) else {
+            continue;
+        };
+        let Ok(hdr) = fmt_image::Header::parse(&payload) else {
+            continue;
         };
         table.insert(&name, hdr.width, hdr.height);
     }
@@ -236,9 +255,16 @@ fn ptscr00_prm_objects_stay_listed_but_invisible() {
     let rat = rat(&arch, "ptscr00.rat").unwrap();
     let table = build_table(&arch, &rat);
 
+    // 不传 `.prm` 表（`plan_frame`）：两个 `.prm` 只是不可见占位。没有 `.prm`
+    // 表就不知道它们的 aux priority ⇒ 按 0 ⇒ 它们排在最前，但 `visible == false` 不提交。
     let plan = plan_frame(&rat, 59, &table);
     assert_eq!(plan.textures.len(), 9, "9 个对象 9 个不同贴图名");
     assert_eq!(plan.quads.len(), 9, "不能因为画不出来就少一条");
+    assert_eq!(
+        plan.quads[..2].iter().map(|q| q.source_object).collect::<Vec<_>>(),
+        vec![2, 8],
+        "没有 .prm 表 ⇒ aux 无从得知（按 0）⇒ 两个不可见占位排在最前；不影响画面"
+    );
 
     for (i, obj) in rat.objects().iter().enumerate() {
         if obj.extension().as_deref() != Some("prm") {
@@ -259,22 +285,61 @@ fn ptscr00_prm_objects_stay_listed_but_invisible() {
 
 // ---------------------------------------------------------------- 3. 顺序
 
-/// 绘制顺序 = 对象数组顺序。用真实数据把这条钉住，防止将来有人「顺手排序」。
+/// 绘制顺序 = 子对象**资源头 priority** 升序（`docs/152`），不是对象数组序。
+///
+/// 旧版本叫 `ptscr00_quads_come_out_in_object_array_order`，断言 `0..9` 的数组序；
+/// 那样会把 `pteff01.prm`(aux 0x8200) / `pteff02.prm`(0x8201) 排在 0x8110 的五个按钮
+/// **之前**画 —— 两个字幕/白光层的 priority 高于按钮，原版会盖在按钮上。
+/// 现按 `(资源头 priority, source_object)` 改写期望（不删断言）。
 #[test]
-fn ptscr00_quads_come_out_in_object_array_order() {
+fn ptscr00_quads_follow_resource_header_priority() {
     let Some(dir) = dat_dir() else { return };
     let arch = HubArchive::open(&dir, RAT_PAK).unwrap();
     let rat = rat(&arch, "ptscr00.rat").unwrap();
     let table = build_table(&arch, &rat);
+    let prms = build_prm_table(&arch, &rat);
 
+    // 必须带 `.prm` 表：两个 `.prm` 的 priority 来自它们自己的文件头（aux），
+    // 不传表时它们只是「尺寸未知的不可见占位」，priority 也无从得知（按 0）。
+    let plan = plan_frame_with_prm(&rat, 59, &table, &prms);
+    let order: Vec<usize> = plan.quads.iter().map(|q| q.source_object).collect();
+    // 实测头：ptbase 0x8000 / pteff03 0x8108 / ptbtn00..04 0x8110（同值 tie 按数组序）
+    // / pteff01.prm aux 0x8200 / pteff02.prm aux 0x8201。
+    assert_eq!(
+        order,
+        vec![0, 1, 3, 4, 5, 6, 7, 2, 8],
+        "按资源头 priority 升序；同值 tie 保持对象数组序"
+    );
+    assert_eq!(
+        plan.textures,
+        collect_textures(&rat),
+        "名字表/quad.texture 下标仍是 collect_textures 的数组序（只重排 quads）"
+    );
+
+    // 装饰条（obj1，0x8108）在底图（obj0，0x8000）之后 → 仍会盖在底图上。
+    assert_eq!(rat.objects()[0].name, "ptbase.tbm", "先画底图");
+    assert_eq!(rat.objects()[1].name, "pteff03.t32", "后画装饰条（priority 更高）");
+    assert_eq!(table.priority_of("ptbase.tbm"), Some(0x8000));
+    assert_eq!(table.priority_of("pteff03.t32"), Some(0x8108));
+    assert_eq!(table.priority_of("ptbtn00.t32"), Some(0x8110));
+    assert_eq!(prms.priority_of("pteff01.prm"), Some(0x8200));
+    assert_eq!(prms.priority_of("pteff02.prm"), Some(0x8201));
+}
+
+/// 兼容路径：表里没登记任何 priority（旧 `insert` 填法）⇒ 全部按 0 ⇒ 对象数组序。
+///
+/// 这条钉住「未知 priority 不改变旧调用方行为」：`plan_frame` 不因为表里没有
+/// priority 就把对象打乱，而是严格保持 `0..n` 的数组序（`docs/152`）。
+#[test]
+fn ptscr00_table_without_priorities_still_falls_back_to_object_array_order() {
+    let Some(dir) = dat_dir() else { return };
+    let arch = HubArchive::open(&dir, RAT_PAK).unwrap();
+    let rat = rat(&arch, "ptscr00.rat").unwrap();
+    let table = build_table_without_priority(&arch, &rat);
+    assert_eq!(table.priority_of("ptbase.tbm"), None, "旧填法不登记 priority");
     let plan = plan_frame(&rat, 59, &table);
     let order: Vec<usize> = plan.quads.iter().map(|q| q.source_object).collect();
-    assert_eq!(order, (0..9).collect::<Vec<_>>(), "严格按数组顺序，无排序");
-
-    // 装饰条（obj1）在底图（obj0）之后 → 它会盖在底图上。
-    // 这正是「装饰条压在背景之上」想要的视觉效果，也说明数组顺序**不是**倒着的。
-    assert_eq!(rat.objects()[0].name, "ptbase.tbm", "先画底图");
-    assert_eq!(rat.objects()[1].name, "pteff03.t32", "后画装饰条");
+    assert_eq!(order, (0..9).collect::<Vec<_>>(), "未登记 priority ⇒ 按 0 ⇒ 数组序");
 }
 
 // ---------------------------------------------------------------- 4. 缩放压扁
@@ -347,19 +412,40 @@ fn pkscr01_master_copies_collapse_to_four_textures() {
 
 // ---------------------------------------------------------------- 6. 等价性：plan_quads vs plan_frame
 
-/// `plan_frame` 只是「先收集名字、再查表」的 `plan_quads`。
-/// 两者对同一张真实数据必须逐字段相等，否则说明有两条不同的几何路径。
+/// `plan_frame` = 「先收集名字、查表算几何（`plan_quads`），再按表里登记的
+/// priority 稳定排序」（`docs/152`）。几何必须逐字段一致，差别只在次序。
 #[test]
 fn plan_frame_and_plan_quads_agree_on_real_data() {
     let Some(dir) = dat_dir() else { return };
     let arch = HubArchive::open(&dir, RAT_PAK).unwrap();
     let rat = rat(&arch, "ptscr00.rat").unwrap();
     let table = build_table(&arch, &rat);
+    let prms = build_prm_table(&arch, &rat);
 
     for t in [0u32, 25, 50, 59, 65] {
         let via_frame = plan_frame(&rat, t, &table);
         let via_quads = plan_quads(&rat, t, |name| table.size_of(name));
-        assert_eq!(via_frame.quads, via_quads, "t={t} 时两条路径必须一致");
+        // 闭包形态没有 priority → 数组序；plan_frame 按 (头 priority, 数组下标) 重排。
+        let mut expected = via_quads.clone();
+        expected.sort_by_key(|q| {
+            let name = &via_frame.textures[q.texture];
+            let prio = if q.solid.is_some() {
+                prms.priority_of(name)
+            } else {
+                table.priority_of(name)
+            };
+            (prio.unwrap_or(0), q.source_object)
+        });
+        assert_eq!(
+            via_frame.quads, expected,
+            "t={t}：同一批几何，只按 priority 稳定重排（文本/按钮可见性与字段逐项一致）"
+        );
+        // 去掉次序后两者是同一个多重集（不增不减、字段一致）。
+        let mut a = via_frame.quads.clone();
+        let mut b = via_quads.clone();
+        a.sort_by_key(|q| q.source_object);
+        b.sort_by_key(|q| q.source_object);
+        assert_eq!(a, b, "t={t}：按 source_object 归位后逐字段相同");
     }
 }
 
@@ -392,13 +478,16 @@ fn quad_widths_are_really_texture_widths_times_stretch() {
 
 // ---------------------------------------------------------------- 7. `.prm` 实色图元
 
-/// **CONFIG 的黑底板**：`poeff09.prm` 是 `poscr01.rat` 的 **obj0**（列表最底层），
-/// 后面 obj1 的 `pobase.tbm` 面板画在它上面。
+/// **CONFIG 的黑底板**：`poeff09.prm` 是 `poscr01.rat` 的 **obj0**，aux=0xA000，
+/// 而 `pobase.tbm` 头=0xA001 ⇒ 它最先画（最底层），面板画在它上面（`docs/152`）。
 ///
 /// 这条同时钉住三件事：
 /// 1. `.prm` 不再是 0 面积/不可见 —— 它产出一个 **640×480 的实色四边形**；
 /// 2. 颜色来自 `.rat` 关键帧（`FF000000` = 常亮不透明黑），不是 `.prm` 的静态色；
-/// 3. 顺序仍是对象数组下标（obj0 最底），**没有**把 `.prm` 挪到顶层。
+/// 3. 次序按 `(资源头 priority, 数组下标)`：obj0（0xA000）仍最底；obj35 的退场
+///    黑幕 `poeff00.prm`（aux 0xA150，全表最大）**最后画 = 在最上层**。数组序里它
+///    排在 obj36..43 的 0xA120 光效之前 —— 旧注释「obj36..43 盖在退场黑幕之上」
+///    是数组序时代的错误结论，按原版 priority 它们是盖在黑幕**下面**的。
 #[test]
 fn poscr01_config_black_backplate_is_obj0() {
     let Some(dir) = dat_dir() else { return };
@@ -408,6 +497,8 @@ fn poscr01_config_black_backplate_is_obj0() {
     let prms = build_prm_table(&arch, &rat);
 
     assert_eq!(rat.objects()[0].name, "poeff09.prm", "obj0 就是那张黑底板");
+    assert_eq!(prms.priority_of("poeff09.prm"), Some(0xA000), "黑底板 aux（=CGObj+0x0C）");
+    assert_eq!(prms.priority_of("poeff00.prm"), Some(0xA150), "退场黑幕 aux 全表最大");
     // 两张 .prm：obj0 的常亮黑底板 + obj35 的退场全屏黑幕（t=28..52 才淡起来）
     assert_eq!(prms.len(), 2);
     assert!(prms.get("poeff09.prm").is_some());
@@ -421,17 +512,20 @@ fn poscr01_config_black_backplate_is_obj0() {
     assert_eq!(q.solid, Some(SolidFill { additive: false }));
     assert!(q.visible, "常亮不透明黑 → 必须画");
 
-    // obj1 的面板紧跟在黑底板之后 → 它是画在黑底之上的
+    // obj1 的面板（0xA001）紧跟在黑底板（0xA000）之后 → 它是画在黑底之上的
     let panel = plan
         .quads
         .iter()
-        .find(|q| q.source_object == 1)
+        .position(|q| q.source_object == 1)
         .expect("obj1 的 quad");
+    assert_eq!(panel, 1, "pobase.tbm 是黑底板之后的下一条（0xA001）");
+    let panel = &plan.quads[panel];
     assert_eq!(panel.solid, None, "pobase.tbm 是普通贴图");
     assert_eq!(rat.objects()[1].name, "pobase.tbm");
 
     // obj35 的 poeff00.prm 是**退场黑幕**：静止段（t<=28）全透明，t=39 半黑、t=52 全黑。
-    // 它在列表末尾 → 一旦不透明就会盖住整个 CONFIG 画面，正是「离开界面」想要的。
+    // 它的 priority 0xA150 是全表最大 → 一旦不透明就**画在最上层**盖住整个 CONFIG
+    // 画面，正是「离开界面」的全屏黑幕想要的（数组序会把它排在 obj36..43 光效之前）。
     let fade = |t: u32| {
         plan_frame_with_prm(&rat, t, &table, &prms)
             .quads
@@ -445,12 +539,21 @@ fn poscr01_config_black_backplate_is_obj0() {
     assert_eq!(fade(39).argb(), 0xB200_0000, "t=39 淡到 70% 黑");
     assert_eq!(fade(52).argb(), 0xFF00_0000, "t=52 全黑 → 可以切场");
     assert!(fade(52).visible);
-    // 顺序：黑幕在 obj35 自己的下标位置上（它后面的 obj36..43 是标题/底栏装饰，
-    // 原版也是它们盖在退场黑幕之上）—— 不把它挪到顶层。
+    // 顺序：0xA000 黑底板(obj0) → 0xA001 面板(obj1) → 0xA110 按钮(obj2..=34)
+    // → 0xA120 光效/装饰(obj36..=43) → 0xA150 退场黑幕(obj35 poeff00.prm，全表最大)。
+    let expected: Vec<usize> = [0usize, 1]
+        .into_iter()
+        .chain(2..=34)
+        .chain(36..=43)
+        .chain([35])
+        .collect();
     let order: Vec<usize> = plan.quads.iter().map(|q| q.source_object).collect();
-    let mut sorted = order.clone();
-    sorted.sort_unstable();
-    assert_eq!(order, sorted, "顺序严格按对象下标");
+    assert_eq!(order, expected, "按 (资源头 priority, 数组下标) 升序");
+    assert_eq!(
+        order.last().copied(),
+        Some(35),
+        "退场黑幕（obj35 poeff00.prm，aux 0xA150）最后画 → 在最上层"
+    );
 }
 
 /// **TITLE 的加法白光**：`pteff01.prm` 带 `state & 0x2`（`DESTBLEND = ONE`），

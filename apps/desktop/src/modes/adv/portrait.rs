@@ -116,6 +116,7 @@
 //! 会无从下手。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::assets_source::Assets;
 
@@ -165,7 +166,8 @@ pub struct Portrait {
     /// 而且「立绘没显示」时它能一眼说明是取错了容器还是取错了条目。
     pub full_path: String,
     /// 解码后的 RGBA8 画布，**真实尺寸、未缩放**（W 207–475 / H 347–480）。
-    pub surface: fmt_image::Surface,
+    /// docs/154 起是进程级解码 LRU 里共享的 `Arc`（`Portrait: Clone` 不再拷 ~900 KB）。
+    pub surface: Arc<fmt_image::Surface>,
     /// 图像自带的绘制位置（T32 头 `0x0C`/`0x10` 的 `posX`/`posY`）。
     ///
     /// 这是 `CGMan::GetRect` 返回的矩形左上角，原版的 `drawX/drawY` 就从它算起。
@@ -349,6 +351,17 @@ pub fn slot_draw_order() -> [usize; SLOT_COUNT] {
 /// `0` 会走到 [`PortraitMissing::NoKey`]，而那不是错误。本函数不特判 `0`，
 /// 是为了让「表里到底有没有 000」这件事保持**只有一个事实来源**：表的键集。
 pub fn load(assets: &Assets, table: &FaceTable, face_id: u32) -> Result<Portrait, PortraitMissing> {
+    // 整个「取图 + 解码」在进程级缓存的同一把锁内（docs/154）；测试可注入独立缓存。
+    crate::tex_cache::with_cache(|cache| load_in(cache, assets, table, face_id))
+}
+
+/// [`load`] 的缓存注入版（测试用独立缓存数 miss/hit；生产走进程级单例）。
+fn load_in(
+    cache: &mut crate::tex_cache::DecodedTextureCache,
+    assets: &Assets,
+    table: &FaceTable,
+    face_id: u32,
+) -> Result<Portrait, PortraitMissing> {
     let key = format!("{face_id:03}");
     let Some(name) = table.lookup_face(face_id) else {
         return Err(PortraitMissing::NoKey(key));
@@ -364,14 +377,24 @@ pub fn load(assets: &Assets, table: &FaceTable, face_id: u32) -> Result<Portrait
         });
     }
 
-    let bytes = match assets.read_path(name) {
-        Ok(b) => b,
+    // docs/154：解码走进程级 LRU；命中时不再 read_path / Header::parse / decode。
+    let image = match crate::tex_cache::decode_image_into_detailed(
+        cache,
+        assets,
+        name,
+        fmt_image::DecodeOptions::default(),
+    ) {
+        Ok(image) => image,
         // 表里有、容器里没有 —— 实测 32 条（含 119 → pjf04_19.t32）
-        Err(_) => {
+        Err(crate::tex_cache::DecodeFailure::Read(_)) => {
             return Err(PortraitMissing::NoAsset {
                 name: name.to_string(),
                 full_path,
-            })
+            });
+        }
+        Err(crate::tex_cache::DecodeFailure::Header(e))
+        | Err(crate::tex_cache::DecodeFailure::Pixels(e)) => {
+            return Err(PortraitMissing::Decode(e));
         }
     };
 
@@ -383,30 +406,22 @@ pub fn load(assets: &Assets, table: &FaceTable, face_id: u32) -> Result<Portrait
         )));
     }
 
-    // 先读头：posX/posY 是**绘制位置**，只能从头的 0x0C/0x10 拿，
-    // `Surface` 只带尺寸和像素，不带位置。两者解析同一份字节，不重复解压。
-    let header = fmt_image::Header::parse(&bytes)
-        .map_err(|e| PortraitMissing::Decode(format!("{e}")))?;
-
     // 结构自校验：实测 254/254 可达样本全是 T32。不是的话说明
     // 「立绘在 gadat031、恒 T32」这条前提出了问题，必须说出来而不是硬画。
-    if header.kind.label() != "T32" {
+    if image.kind.label() != "T32" {
         eprintln!(
             "  ⚠ 立绘 {full_path} 的 magic 是 {}，实测预期 T32（32bpp 直通 alpha）",
-            header.kind.label()
+            image.kind.label()
         );
     }
 
     // 不用 `Tbm16Layout::Rgb555`：那是**背景 TBM 16bpp** 的补偿
     // （见 `bg.rs` 模块文档），T32 是 32bpp、alpha 是独立第 4 字节，
     // 默认解码路径就是对的。
-    let surface =
-        fmt_image::Surface::decode(&bytes).map_err(|e| PortraitMissing::Decode(format!("{e}")))?;
-
     Ok(Portrait {
         full_path,
-        surface,
-        pos: (header.pos_x, header.pos_y),
+        surface: Arc::clone(&image.surface),
+        pos: image.origin,
     })
 }
 
@@ -981,14 +996,14 @@ mod tests {
     fn blit_keeps_top_left_and_clears_the_rest() {
         let p = Portrait {
             full_path: "test.pjf".into(),
-            surface: fmt_image::Surface {
+            surface: Arc::new(fmt_image::Surface {
                 width: 2,
                 height: 2,
                 pixels: vec![
                     255, 0, 0, 255, 0, 255, 0, 255, // 第一行：红、绿
                     0, 0, 255, 255, 1, 2, 3, 4, // 第二行：蓝、半透明
                 ],
-            },
+            }),
             pos: (10, 20),
         };
         let (cw, ch) = (4u32, 3u32);
@@ -1350,5 +1365,30 @@ mod tests {
         a.read_path("Face.tbl")
             .ok()
             .and_then(|b| FaceTable::parse(&b).ok())
+    }
+
+    /// docs/154：同一张立绘第二次 `load_in` 命中解码 LRU（同一 `Arc`、miss 不增）。
+    #[test]
+    fn real_second_load_portrait_hits_decode_cache() {
+        let Some(t) = real_table() else { return };
+        let Some(assets) = real_assets() else { return };
+        let mut cache = crate::tex_cache::DecodedTextureCache::with_defaults();
+        let a = load_in(&mut cache, &assets, &t, 221).expect("FACE 221");
+        let s1 = cache.stats();
+        assert_eq!((s1.misses, s1.hits, s1.entries), (1, 0, 1), "首次必须真解码一次");
+        let b = load_in(&mut cache, &assets, &t, 221).expect("FACE 221 again");
+        let s2 = cache.stats();
+        assert!(
+            Arc::ptr_eq(&a.surface, &b.surface),
+            "第二次同一张立绘必须命中缓存（同一个 Arc，不再 read+decode）"
+        );
+        assert_eq!(s2.misses, s1.misses, "第二次不得再 miss");
+        assert_eq!(s2.hits, s1.hits + 1);
+        assert_eq!(a.pos, b.pos, "头内坐标（origin）必须来自缓存项");
+        assert_eq!(a.size(), b.size());
+        assert!(a.surface.pixels.len() > 1024, "像素仍完整");
+        // `Portrait` 的 `Clone` 现在只克隆 `Arc`（docs/154）：指针相同、不再拷像素。
+        let c = a.clone();
+        assert!(Arc::ptr_eq(&a.surface, &c.surface));
     }
 }
