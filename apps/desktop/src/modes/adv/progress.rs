@@ -196,6 +196,12 @@ impl SaveMirror {
                 data.trailer.records[g] = *rec;
             }
         }
+        // 0x1CC 快照尾部 +452/+456（`docs/158`）：镜像里的值才是当前真源
+        // （`sub_41D340` → `[1,0]`、`sub_412290` → `[5,block]`、`sub_422700` →
+        // `[452]=1` 保留 `[456]`）。不写的话读档遗留的旧 tail 会一直跟着
+        // 新档走（docs/138 同类问题）。`unknown_16e[40..44]`（快照 +408）不在此列：
+        // 原版没有任何非零写者，恒 0，保持 `data.record` 原值。
+        data.record.unknown_tail_u32 = self.tail_u32();
     }
 }
 
@@ -617,5 +623,64 @@ mod tests {
         assert_eq!(d.var("w014"), 3);
         assert_eq!(d.var("w023"), 7);
         assert_eq!(d.char_fallback_slots(), [9, 2, 2, 2, 2, 2], "读档后 CHAR 回落槽来自存档快照");
+    }
+
+    /// docs/158：0x1CC 快照尾部 `+452/+456`（`unknown_tail_u32`）的写入者 / 读回 / 恢复。
+    ///
+    /// * 新镜像（= `sub_412570`/`sub_406AC0` 初始化）→ `[1, 0]`；
+    /// * `note_map_esc(3)`（`sub_412290`）→ `[5, 3]`；
+    /// * `note_adv_init_from_snapshot()`（`sub_422700`）→ `[1, 3]`（[452] 清成 1、保留块号）；
+    /// * `capture_adv_exit()`（`sub_41D340`）→ `[1, 0]`；
+    /// * `apply_to` 写回 `ProgressRecord::unknown_tail_u32`，`to_bytes → parse → seed_from_progress`
+    ///   整条落盘/读回链保持；读档后 `SaveMirror` 里的 stale `[1,3]` 会被 `capture_adv_exit` 覆盖；
+    /// * `unknown_16e[40..44]`（快照 +408）任何一步都不被写（恒 0，原版无正写者）。
+    #[test]
+    fn tail_452_456_capture_seed_apply_roundtrip() {
+        let mut m = SaveMirror::new();
+        assert_eq!(m.tail_u32(), [1, 0], "默认 = sub_412570 [1,0]");
+
+        m.note_map_esc(3);
+        assert_eq!(m.tail_u32(), [5, 3], "sub_412290: [5, 当前块]");
+        let data = SaveData::default();
+        let now = SaveTime::default();
+        let saved = data.to_progress_save_with_mirror(now, Some(1), [0u8; FLG_BYTES], &m, None);
+        assert_eq!(saved.record.unknown_tail_u32, [5, 3], "apply_to 写回 record.unknown_tail_u32");
+        assert_eq!(&saved.record.unknown_16e[40..44], &[0u8; 4], "unknown_16e[40..44] 恒 0");
+        let back = ProgressSave::parse(&saved.to_bytes()).expect("parse");
+        assert_eq!(back.record.unknown_tail_u32, [5, 3], "to_bytes/parse 保持 tail");
+
+        let mut seeded = SaveMirror::new();
+        seeded.seed_from_progress(&back);
+        assert_eq!(seeded.tail_u32(), [5, 3], "读档 seed：tail 来自 GAP0 记录");
+        let mut data2 = SaveData::default();
+        seeded.apply_to(&mut data2);
+        assert_eq!(data2.record.unknown_tail_u32, [5, 3]);
+
+        // sub_422700：ADV Init 只把 [452] 置 1，保留 [456] → 真实档的 [1, block]。
+        seeded.note_adv_init_from_snapshot();
+        assert_eq!(seeded.tail_u32(), [1, 3]);
+        seeded.apply_to(&mut data2);
+        assert_eq!(data2.record.unknown_tail_u32, [1, 3]);
+        let saved2 = data2.to_progress_save_with_mirror(now, Some(1), [0u8; FLG_BYTES], &seeded, None);
+        assert_eq!(saved2.record.unknown_tail_u32, [1, 3], "[1, block] 经存档导出保持");
+        let back2 = ProgressSave::parse(&saved2.to_bytes()).expect("parse");
+        let mut seeded2 = SaveMirror::new();
+        seeded2.seed_from_progress(&back2);
+        assert_eq!(seeded2.tail_u32(), [1, 3], "[1, block] 读回");
+
+        // 读档遗留的 [1,3] 在 ADV 暂停菜单捕获（sub_41D340）后必须被清成 [1,0]，
+        // 不能把旧块号带进新档（docs/138 同类 stale 问题）。
+        assert_eq!(seeded2.tail_u32(), [1, 3]);
+        seeded2.capture_adv_exit();
+        assert_eq!(seeded2.tail_u32(), [1, 0]);
+        let data3 = SaveData::default();
+        let saved3 = data3.to_progress_save_with_mirror(now, Some(1), [0u8; FLG_BYTES], &seeded2, None);
+        assert_eq!(saved3.record.unknown_tail_u32, [1, 0]);
+        assert_eq!(&saved3.record.unknown_16e[40..44], &[0u8; 4]);
+
+        // `\Exit`（sub_420460）保留快照原值：镜像在这条路上不做任何改动。
+        let before = seeded2.tail_u32();
+        let _ = saved3.record.clone();
+        assert_eq!(seeded2.tail_u32(), before);
     }
 }

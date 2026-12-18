@@ -8,12 +8,23 @@ use rt_rat_scene::{plan_frame, TextureTable, PERCENT};
 
 use super::DEFAULT_SCENE;
 
-/// 标题菜单五按钮**全部不透明**的 tick。
+/// 标题菜单的停驻 tick —— **就是 `ptscr00.rat` 头里的 `fade_in` = 60**。
 ///
-/// 证据（`tools/probe_rat.py --name ptscr00.rat --frame 59` 的实测输出）：
-/// `ptbtn00` 在 51 到 255、`ptbtn01` 53、`ptbtn02` 55、`ptbtn03` 57、`ptbtn04` 59。
-/// 所以 59 是「最后一个按钮刚到位」的时刻。
-const TITLE_REST_TICK: u32 = 59;
+/// # 为什么不是 59（docs/159 更正，原 docs/115/117 的既有特判）
+///
+/// 旧实现把标题钉在 59，理由是「最后一个按钮 `ptbtn04` 在 59 刚到 255」。
+/// 但原版停驻点不是「最后一个按钮到位的那一帧」，而是 `CGRatObj::Update`
+/// （`Iks2DGrp.dll` `0x62094A10`，`0x62094BB5..0x62094BD2`）的
+/// `tick + step >= fade_in`：到了就把 tick 钳到 `.rat` 头的 `fade_in`、置停驻位
+/// `0x04`、解禁按钮管理器（`0x62094D16`）并 `PostMessageA(0x4845)`。
+/// `ptscr00.rat` 的 `fade_in` 实测 60（`tools/probe_rat.py --name ptscr00.rat`），
+/// 所以原版标题的停驻 tick 是 **60**，不是 59。
+///
+/// 改到 60 不改变静止画面（`plan_frame` 在 59 / 60 的可见四边形逐项相同）：
+/// `pteff03.t32` 的 t=59 关键帧已是 `00`、`pteff01.prm` 从 t=50 起透明、
+/// 五枚按钮在 59 已全部 `FF` 且之后到 61/65/69/73/77 都是 `FF` 平台（`pteff02.prm`
+/// 到 t=83 才开始变黑）。它只让「入场门禁 / 停驻帧」各晚一帧，与原版 `fade_in` 对齐。
+const TITLE_REST_TICK: u32 = 60;
 
 /// 一个场景的「定格 tick」—— 默认停在哪一帧。
 ///
@@ -21,7 +32,8 @@ const TITLE_REST_TICK: u32 = 59;
 ///
 /// 通用规则「停在 `end_tick - 1`」对标题菜单**是错的**：`ptscr00` 的
 /// `fade_out = 120`，而五个按钮在 t=88 就已经全部淡出，
-/// 停在 119 会得到一张**全黑**的图。所以标题菜单钉在 [`TITLE_REST_TICK`]。
+/// 停在 119 会得到一张**全黑**的图。所以标题菜单钉在 [`TITLE_REST_TICK`]
+/// （= `fade_in = 60`，与原版停驻点一致；见该常量的文档）。
 ///
 /// 这条特判正是本任务最容易踩的坑，所以抽成纯函数并单测钉住。
 ///
@@ -86,11 +98,8 @@ pub(super) fn rest_tick_for(scene_name: &str, rat: &fmt_rat::Rat, table: &Textur
 /// SAVELOAD `pfscr00/pfscr10` = 17（≈283ms）、DIALOG `pdscr00..05` = 12（≈200ms）、
 /// ALBUM `pxscr02` = 55 / 分类页 `pxscr03..08` = 52 / `pxscr09` = 48。
 ///
-/// ⚠ **TITLE 是唯一例外**：`ptscr00.rat` 的 `fade_in` 是 60，但
-/// [`TITLE_REST_TICK`] 钉在 59（五个按钮在 59 全部不透明），所以标题的入场门禁
-/// 比原版早**一帧**（≈16ms）打开。这是既有 `TITLE_REST_TICK` 特判带来的
-/// **已知偏差**，不是新引入的：改成 60 就必须让入场定格帧从 59 变 60，
-/// 那会改变标题菜单的稳定截图，超出本次门禁修复的范围。
+/// TITLE 的 [`TITLE_REST_TICK`] 也是 `fade_in` = 60（docs/159 更正：旧值 59
+/// 比原版早一帧，现在与其它界面同一条规则；60 与 59 的画面逐项相同）。
 ///
 /// 返回 `true` = 此刻按钮管理器应当处于「禁用」状态（`sub_62092F60(0)` 的效果）。
 pub(super) fn entrance_in_progress(play_anims: bool, tick: u32, rest_tick: u32) -> bool {
@@ -128,7 +137,7 @@ pub(super) fn layer_fade_out_tick(rat: &fmt_rat::Rat, rest_tick: u32) -> u32 {
 /// # 这是启发式，不是原版规则
 ///
 /// 原版什么时候停在哪一帧**没有逆向证据**（`scene` 只影响本模式的调试视图，
-/// 标题菜单另有硬编码的 [`TITLE_REST_TICK`]）。这套排序的唯一目的是
+/// 标题菜单另有 [`TITLE_REST_TICK`]）。这套排序的唯一目的是
 /// 「让 `--scene X` 开窗就能看到一张有意义的图」，所以选了最保守的三条。
 /// 真要做原版的菜单生命周期，得先知道引擎的停帧逻辑，那时再回来改这里。
 ///

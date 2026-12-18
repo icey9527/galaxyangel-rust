@@ -197,6 +197,11 @@ pub(super) fn run(
 
         let kind = kind_of(&adv);
         let detail = detail_of(&adv);
+        // docs/157：headless 的 `--advrun` 不开窗、没有 `.rat` 时间轴 ⇒ 阻塞性 rat 视为
+        // 「到点即放行」：立刻开闸门，否则 `RatHold` 会一直重复到 max_steps（看起来像卡死）。
+        if matches!(adv, Advance::RatHold) {
+            driver.release_rat_hold();
+        }
 
         // 场景变了就单独打一行。跨文件跳转时这是唯一能看出
         // 「现在在哪个文件的哪个场景」的地方（`jump_to_script` 只打意图）。
@@ -399,6 +404,8 @@ fn kind_of(adv: &Advance) -> &'static str {
         Advance::Exit { .. } => "Exit",
         Advance::Movie { .. } => "Movie",
         Advance::Stalled { .. } => "Stalled",
+        // docs/157：状态 18 —— 阻塞性 `\RatShow(_,1,_)` / `\RatClear(_,1)` 等 `.rat` 到点。
+        Advance::RatHold => "RatHold",
         // 原版状态码非 0 的指令把本帧用掉了：日志里必须如实显示，
         // 否则「这一轮什么都没演」看起来像驱动卡住了。
         Advance::FrameCost { .. } => "FrameCost",
@@ -416,6 +423,8 @@ fn detail_of(adv: &Advance) -> String {
         Advance::Exit { n } => format!("n={n}（{}）", exit_meaning(*n)),
         Advance::Movie { n } => format!("影片 {n}（跳过：不实现 MPEG 解码）"),
         Advance::Stalled { why, .. } => why.chars().take(70).collect(),
+        // docs/157：取指闸门 `X+0x10 = 0`（原版状态 18），等 `.rat` 的 fade_in / fade_out 消息。
+        Advance::RatHold => "等 .rat 到点（原版状态 18，取指闸门 X+0x10=0）".to_owned(),
         // `\Face` / `\FontSize` … 原版每条吃 1 帧；把状态码打出来，
         // 这样「一帧一条」的节奏可以直接从 `--advrun` 日志里数。
         Advance::FrameCost { code, instr } => {

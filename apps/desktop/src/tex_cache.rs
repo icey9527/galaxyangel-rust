@@ -10,24 +10,33 @@
 //!
 //! 这里缓存的是**纯 CPU 的解码结果**（`Arc<CachedImage>`，包含 `Arc<Surface>`
 //! 与头里的 width/height/priority/additive/origin）。命中时完全不再
-//! `read_path`、不再 `Header::parse`、不再 `Surface::decode` —— 调用方只剩
-//! `Renderer::upload(&surface)`（GPU 上传，本文不改）。
+//! `read_path`、不再 `Header::parse`、不再 `Surface::decode`。
 //!
-//! # 所有权：缓存**不持有任何 GPU 句柄**
+//! docs/160 起，`.rat` / title 的 GPU 上传点改走 `Renderer::upload_cached`：
+//! GPU 纹理按同一贴图名共享并带引用计数，命中时只剩一次 map 查找 + refs + 1。
 //!
-//! * [`CachedImage`] 里没有 `TextureId`，缓存与 `rt-gfx` 的纹理表零关系。
-//! * 每个 `RatScene`（以及 `title::load::LoadedScene`）仍然像以前一样**自己**
-//!   `renderer.upload(&surface)` 得到自己的 `TextureId`，并在
-//!   `drain_textures()` / `free_texture(id)` 时释放**自己那一份**。
-//! * 所以 `sprites()` / `drain_textures()` 对一个场景 `free_texture` 不会动到
-//!   缓存；缓存淘汰（`Arc` 引用计数归零）也只会丢掉 CPU 像素，不会碰任何
-//!   仍在使用的 GPU 贴图。两条所有权链完全不相交。
+//! # 所有权：本缓存**不持有任何 GPU 句柄**（GPU 共享表在 `Renderer` 内，docs/160）
+//!
+//! * [`CachedImage`] 里没有 `TextureId`，本缓存与 `rt-gfx` 的纹理表没有字段耦合。
+//! * `rat_layer::load_texture` / `title::load::load_one` / `load_t32_with_header`
+//!   调 `renderer.upload_cached(name, &surface)`：`Renderer` 的表
+//!   `key → (TextureId, refs)` 在命中时返回同一个 `TextureId` 并 refs +1；
+//!   GPU 表的生命周期完全在 `Renderer` 内（`Renderer` 析构时随 `textures` 释放）。
+//! * 每个 `RatScene`（以及 `title::load::LoadedScene` / `AlbumBar`）照旧**自己**
+//!   记下自己那次 `upload_cached` 的句柄，并在 `drain_textures()` /
+//!   `collect_texture_ids()` → `free_texture(id)` 时释放**自己那一份**；
+//!   `free_texture` 只在 refs 减到 0 时才真删 GPU 槽位。
+//! * [`clear`] 只清本缓存的 CPU 像素，**不**碰 `Renderer` 的 GPU 共享表：
+//!   后者归各场景的 `free_texture` 引用计数管，不能由 CPU 缓存单方面释放。
+//! * 本缓存淘汰（`Arc` 引用计数归零）只会丢掉 CPU 像素，不会碰任何仍在使用的
+//!   GPU 贴图；GPU 共享表的条目归零也只删 GPU 句柄，不回写本缓存。
 //! * 若调用方在缓存淘汰后仍持有 `Arc<CachedImage>`（例如正在 `upload`），
 //!   `Arc` 会把它保活到最后一个持有者释放 —— 不存在悬空引用。
 //!
 //! 这是相对原版的**工程差异**（原版没有这层缓存）：原版每个 `CGOBJ` 自己持有
 //! 解码后的贴图对象、`CloseGObj` 才释放；我们用「独立上传 + 共享 CPU 解码结果」
-//! 达到同样的重复解码消除，同时不引入跨场景 GPU 纹理引用计数。写进 docs/146。
+//! 达到同样的重复解码消除（docs/146）；docs/160 再把「仍在使用的同 key GPU 贴图」
+//! 也共享起来（引用计数），原版无此共享（每个 `CGTexObj` 各自一份纹理）。
 //!
 //! # 边界
 //!
@@ -739,5 +748,66 @@ mod tests {
         assert_eq!((b.width, b.height), (960, 128));
         assert_eq!(s2.misses, s1.misses, "第二次全局调用不得再 miss");
         assert!(s2.hits >= s1.hits + 1);
+    }
+
+    /// 取一个自由函数的方法体（顶层 `fn`，以行首 `}` 结束）。
+    fn free_fn_body<'a>(src: &'a str, header: &str) -> &'a str {
+        let start = src
+            .find(header)
+            .unwrap_or_else(|| panic!("源码里缺少 {header}"));
+        let rest = &src[start..];
+        let end = rest.find("\n}\n").unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// docs/160 源码护栏（无 GPU）：`.rat` / title 静态贴图的上传点必须走
+    /// `Renderer::upload_cached`，且不得残留旧的独立 `renderer.upload(...)`；
+    /// `.tan` 多帧帧表保持旧的 `upload`（帧没有按名的唯一 key，原因见 docs/160 §4）。
+    ///
+    /// 真正的 GPU 行为由 `rt-gfx` 的 `UploadCache` 纯逻辑单测钉住；这里钉的是
+    /// 「桌面端真的把这两个热点接到了那套 API 上」。
+    #[test]
+    fn gpu_upload_points_use_upload_cached_source_guard() {
+        let rat_layer = include_str!("modes/adv/rat_layer.rs");
+        let load_texture = free_fn_body(rat_layer, "fn load_texture(");
+        assert!(
+            load_texture.contains("renderer.upload_cached(name, &img.surface)"),
+            "rat_layer::load_texture 必须走 upload_cached（RatLayer 16 槽与 scene_from_rat 共用）"
+        );
+        assert!(
+            !load_texture.contains("renderer.upload(&img.surface)"),
+            "rat_layer::load_texture 仍残留旧的独立 upload（会绕开引用计数）"
+        );
+
+        let title_load = include_str!("modes/title/load.rs");
+        let load_one = free_fn_body(title_load, "fn load_one(");
+        assert!(
+            load_one.contains("renderer.upload_cached(name, &surface)"),
+            "title::load::load_one 必须走 upload_cached"
+        );
+        assert!(
+            !load_one.contains("renderer.upload(&surface)"),
+            "title::load::load_one 仍残留旧的独立 upload"
+        );
+        let with_header = free_fn_body(title_load, "pub(super) fn load_t32_with_header(");
+        assert!(
+            with_header.contains("renderer.upload_cached(name, &img.surface)"),
+            "title::load::load_t32_with_header（AlbumBar 数字/曲名/缩略图）必须走 upload_cached"
+        );
+        assert!(
+            !with_header.contains("renderer.upload(&img.surface)"),
+            "title::load::load_t32_with_header 仍残留旧的独立 upload"
+        );
+
+        // `.tan` 多帧帧表：每帧像素不同、名字不带帧号，不能按贴图名共享；保持独立 upload。
+        let tan_anim = free_fn_body(title_load, "fn load_tan_anim(");
+        assert!(
+            tan_anim.contains("renderer.upload(&surf)"),
+            ".tan 多帧帧表必须保持旧的独立 upload（未接点，docs/160 §4）"
+        );
+        assert!(
+            !tan_anim.contains("upload_cached"),
+            ".tan 帧表不得接按贴图名共享的 upload_cached"
+        );
     }
 }

@@ -609,6 +609,21 @@ impl Vm {
     pub fn set_var_named(&mut self, name: &str, v: i64) {
         let trimmed = name.trim();
         let lower = trimmed.to_ascii_lowercase();
+        // `w096`/`w097` 不是普通变量：原版 `sub_41E490` 在同一写分派里对它们特判
+        // （机器码 `0x41E673 cmp ebp,0x60` → 报错不写；`0x41E683 cmp ebp,0x61` →
+        // 只改 `[game+776]+632` 的 day 字节）。`\TimeCheck` 的结果码也经这条写分派
+        // （`0x420984/0x420996/0x4209A8 call 0x41E490`），所以引擎侧写口同样适用
+        // （docs/158）。语义与 `Instr::Assign` 的 w096/w097 分支一致：
+        // * `w096`：只走原版报错分支，不写任何状态（不进变量表）；
+        // * `w097`：不写变量表，只把 `read_clock[0]`（day 字节）改成 `v & 0xFF`；
+        //   `AdvDriver` 的 `\TimeCheck` 分支会在调用后把值提交到 `time_minutes`。
+        if lower == "w096" {
+            return;
+        }
+        if lower == "w097" {
+            self.read_clock[0] = (v as i32 as u32 & 0xFF) as u8;
+            return;
+        }
         // flgNNNN：位图，只写最低位，**保留同字节其它位**。
         if let Some(rest) = lower.strip_prefix("flg") {
             if let Ok(idx) = rest.parse::<usize>() {
@@ -2452,5 +2467,35 @@ mod read_clock_hook_tests {
         assert_eq!(vm.read_script_var("w096"), 525);
         assert_eq!(vm.var("w096"), 0, "w096 不存普通变量");
         assert_eq!(vm.resolve_var_word("w096"), Some(525));
+    }
+
+    /// docs/158：引擎侧 `set_var_named` 与脚本赋值共用 `sub_41E490` 的 `w096`/`w097` 特判。
+    ///
+    /// `\TimeCheck(HH:MM, var)` 的结果码走同一写分派：
+    /// `0x420984/0x420996/0x4209A8 push 值; push 变量名; call 0x41E490`。
+    /// 所以 `\TimeCheck(…, w096)` 原版只报错不写；`\TimeCheck(…, w097)` 改 day 字节。
+    #[test]
+    fn set_var_named_w096_w097_follow_the_same_special_case_as_instr_assign() {
+        let mut vm = Vm::new(
+            scn_parser::parse("IDS1:{\r\n@1(\r\nx\r\n@@)\r\n}/\r\n").unwrap(),
+        );
+        vm.set_read_clock(2, 12, 30); // w096 = 750, w097 = 2
+        // w096：只走原版报错分支，不写变量表、不改时钟。
+        vm.set_var_named("w096", 2);
+        vm.set_var_named("W096", 3);
+        assert_eq!(vm.var("w096"), 0, "w096 不是普通变量");
+        assert_eq!(vm.read_clock(), [2, 12, 30], "w096 写入不改时钟");
+        assert_eq!(vm.read_script_var("w096"), 750);
+        // w097：只改 day 字节（写 `v & 0xFF`），不进变量表。
+        vm.set_var_named("w097", 0x1234);
+        assert_eq!(vm.read_clock(), [0x34, 12, 30], "w097 写 day 低 8 位，hour/minute 不动");
+        assert_eq!(vm.read_script_var("w097"), 0x34);
+        assert_eq!(vm.var("w097"), 0, "w097 不是普通变量（原版写的是全局时钟）");
+        assert_eq!(vm.var("W097"), 0);
+        // 回归：普通 wNNN 仍整值写；flgNNNN 位图仍只写最低位。
+        vm.set_var_named("w050", 77);
+        assert_eq!(vm.var("w050"), 77);
+        vm.set_var_named("flg0010", 3);
+        assert_eq!(vm.var("flg0010"), 1);
     }
 }

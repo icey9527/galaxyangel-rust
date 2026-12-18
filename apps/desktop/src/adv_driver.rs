@@ -350,6 +350,32 @@ pub enum Advance {
         /// `\movie(n)` 的参数 `n`（影片编号）。
         n: u32,
     },
+    /// 脚本被阻塞性 `.rat` 动画**冻结取指**了（原版状态 18 / 取指闸门 `X+0x10 = 0`）。
+    ///
+    /// # 机器码依据（`docs/157`）
+    ///
+    /// * `\RatShow(槽, 1, id)`（`sub_429F20`）与 `\RatClear(槽, 1)`（`sub_42A140`）先调
+    ///   `sub_423FF0(this, 18)`：`adv+0x130 = 18`，并把 `[[adv+0x1c]+0x10]`（根对象 `X`
+    ///   的取指闸门）写 0（`0x423FF4 / 0x423FFD`）；
+    /// * 每帧的 `sub_42B930(X, dt)` 开头 `cmp dword ptr [esi+0x10], 1 / jne` ——
+    ///   闸门不是 1 就**不调 `sub_421D00`**（不取指），只调 `sub_423550` 推对象时间轴；
+    /// * `.rat` 走到 `fade_in`（Show）/ `fade_out`（Clear）时 `CGRatObj::Update` 发
+    ///   `PostMessageA(hWnd, 0x4845, id, 0)` → ADV `sub_423850` → `sub_42A250`：按 GObj
+    ///   找槽、`counter++`，若 `0xF264(anim_flag) != 0 && ceiling <= counter` 则
+    ///   `sub_423FD0`：`adv+0x130 ← 1`、`[X+0x10] ← 1`（`0x423FDE`）**开闸门**。
+    ///
+    /// ⇒ 「脚本暂停到 `.rat` 到点」是**驱动侧取指闸门**，不是表现层的巧合。
+    /// 驱动层没有 `.rat` 时间轴，所以这里像 [`Advance::Movie`] 一样**当场停止取指**
+    /// （本条指令的效果已落地：`RatCommand` 已入队、`side_effects` 已计），
+    /// 返回本变体并置位 `rat_hold`；之后每次 `advance()` 都原样返回本变体、不再取指，
+    /// 直到表现层在 `RatLayer::tick` 到点后调 [`AdvDriver::release_rat_hold`]
+    /// （= `sub_423FD0` 开闸门），下一次 `advance()` 才从 `\RatShow`/`\RatClear`
+    /// 的**下一条**指令继续。
+    ///
+    /// 表现层收到本变体**什么都不改**（不重开页、不动 `lines`/文字/打字机）—— 与
+    /// `FrameCost` 同一类「只报告事实」的变体。`busy()` 必须把它算进去
+    /// （`AdvScene::busy` 的 `driver.rat_held()` 项），否则帧循环停 ⇒ `.rat` 永不推进 ⇒ 永久冻结。
+    RatHold,
     /// 卡住了。附原因，以及**「当前状态无出口」**这个更具体的判定。
     ///
     /// 后者（`needs_preceding_state == true`）表示 VM 本身没出错，
@@ -1139,6 +1165,24 @@ pub(crate) struct SaveMirror {
     ///
     /// `apply_to` 原样写进记录；`unknown_16e[40..44]`（快照 +408 那个 dword）不动。
     pub(crate) words_004_023: [u32; 20],
+    /// 0x1CC 快照尾部 `+452/+456`（= `ProgressRecord::unknown_tail_u32`，`docs/158`）。
+    ///
+    /// * `[0]`（+452）= 读档完成后要发起的请求类型：`1` = ADV/game，`5` = map；
+    /// * `[1]`（+456）= 地图块号（`node+4964`），只在 `[0] == 5` 时被
+    ///   `sub_40EB70`（map Init，request.payload != 0）消费。
+    ///
+    /// 写入者（全部是原版机器码核过的）：
+    /// * `sub_412570` / `sub_406AC0` 初始化 → `[1, 0]`；
+    /// * `sub_412290`（map Esc → 暂停菜单）→ `[5, 当前地图块 node+4964]`；
+    /// * `sub_41D340`（从 ADV 打开暂停菜单时捕获）→ `[1, 0]`（汇编恒写 1/0）；
+    /// * `sub_422700`（ADV 对象 Init 经 `sub_422560`：新游戏 / 小档读档 /
+    ///   map→ADV 请求 `{1,1,1,0}`）→ `[452] = 1` 且**保留** `[456]`；
+    /// * `sub_420460`（`\Exit`）先 `sub_412570` 再 `sub_412600` 读回旧快照 → 保留原值；
+    /// * 其余全是 `sub_412600` / `CMem::operator=` 原样拷贝。
+    ///
+    /// 真档统计（ga01..ga11，只读解码）：`[0]` 恒 1；`[1]` = 0×4（ga01-04）、
+    /// 1×2（ga05/06）、3×5（ga07-11）→ 全部回 ADV，没有一个走 map payload!=0。
+    pub(crate) tail_u32: [u32; 2],
     /// 上次同步时各变量的值（用于识别赋值）。
     seen: std::collections::BTreeMap<u16, i64>,
 }
@@ -1150,6 +1194,8 @@ impl Default for SaveMirror {
             blob: [0; 92],
             trailer_records: [[0; 48]; 6],
             words_004_023: [0; 20],
+            // 原版 `sub_412570` / `sub_406AC0` 的默认尾部：[1, 0]。
+            tail_u32: [1, 0],
             seen: std::collections::BTreeMap::new(),
         }
     }
@@ -1159,6 +1205,36 @@ impl SaveMirror {
     /// 空镜像（新游戏起点：`SaveData` 全零）。
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// 快照尾部 `[452, 456]`（`docs/158`）。`[0]` = 读档后续场景类型，`[1]` = 地图块号。
+    pub(crate) const fn tail_u32(&self) -> [u32; 2] {
+        self.tail_u32
+    }
+
+    /// `sub_41D340`（ADV → 暂停菜单捕获，`docs/158`）：尾部写死 `[1, 0]`。
+    ///
+    /// 汇编 `0x41D41B/0x41D426` 把 `[esp+0x1f4]=1`、`[esp+0x1f8]=esi(=0)`，末尾
+    /// `0x41D7F9/0x41D806` 原样写到快照 `+0x1C4/+0x1C8` —— 与伪 C 的 `v45=1,v46=0` 一致。
+    /// 调用点：从 ADV 打开暂停菜单（原版 `sub_4290F0` 的唯一 `sub_41D340(this+24)` 调用）。
+    pub(crate) fn capture_adv_exit(&mut self) {
+        self.tail_u32 = [1, 0];
+    }
+
+    /// `sub_412290`（map Esc → 暂停菜单，`docs/158`）：尾部写 `[5, 当前地图块]`。
+    ///
+    /// 伪 C 14129-14133：`v13 = 5; v14 = *(this + 4964); sub_412600(snapshot, local)`。
+    pub(crate) fn note_map_esc(&mut self, block: u32) {
+        self.tail_u32 = [5, block];
+    }
+
+    /// `sub_422700`（ADV 对象 Init 经 `sub_422560`，`docs/158`）：`[452] = 1`，**保留** `[456]`。
+    ///
+    /// 汇编 `0x422796 mov [esp+0x318],1`（= 局部快照 +452）→ `0x4227B8 call 0x412600`
+    /// 写回快照，`+456` 未动。新游戏 / 小档读档 / map→ADV 都会走这里，因此
+    /// 「`[1, block]`」是原版真实可达的组合（先被 `sub_412290` 写过块号）。
+    pub(crate) fn note_adv_init_from_snapshot(&mut self) {
+        self.tail_u32[0] = 1;
     }
 
     pub(crate) fn blob_u32(&self, i: usize) -> u32 {
@@ -1326,6 +1402,10 @@ impl SaveMirror {
             self.words_004_023[10 + i] =
                 u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
         }
+        // 0x1CC 快照尾部 +452/+456（`unknown_tail_u32`）：原版 `sub_415B00` 读档时
+        // 由 `sub_412600` 整段拷贝（尾两 dword 原样）；`sub_412290`/`sub_41D340`/
+        // `sub_422700` 之后按玩家操作改写。这里从 GAP0 记录种入镜像（docs/158）。
+        self.tail_u32 = progress.record.unknown_tail_u32;
         self.seen.clear();
         for (n, v) in self.vm_bindings() {
             self.seen.insert(n, v);
@@ -1529,6 +1609,13 @@ pub struct AdvDriver {
     /// [`Advance::Movie`]，后面的指令根本没取。`\Exit` 之后紧接着的
     /// `\movie` 仍可能作为 `deferred` 的结果被暂存（先报 Exit）。
     deferred: Option<Advance>,
+    /// 原版取指闸门 `X+0x10` 当前是不是**关着**（docs/157）。
+    ///
+    /// 由阻塞性 `\RatShow(槽,1,_)` / `\RatClear(槽,1)`（`sub_423FF0(this, 18)`）
+    /// 置 `true`，并在 `advance_inner` 里当场停住取指、返回 [`Advance::RatHold`]；
+    /// 由表现层在 `.rat` 到点（`sub_42A250` → `sub_423FD0` 的等价物）后调用
+    /// [`Self::release_rat_hold`] 清掉。置位期间 `advance()` 不消费任何指令。
+    rat_hold: bool,
     /// 读档恢复的「当前页」还没交给表现层（`docs/116`）。
     ///
     /// 原版读档后的第一屏是 `var1` 页区里**存盘时屏幕上的那一页**（`sub_42A670`
@@ -1703,6 +1790,7 @@ impl AdvDriver {
             skip_held: false,
             pending_exit: None,
             deferred: None,
+            rat_hold: false,
             restored_page_pending: false,
             restored_scene_snapshot: None,
             pending_font_color: None,
@@ -1756,6 +1844,22 @@ impl AdvDriver {
         self.audio.as_ref().and_then(|a| a.channels.as_ref())
     }
 
+    /// 仅测试：注入一个不碰声卡的 [`crate::audio::adv_audio::ChannelSet`] 替身。
+    ///
+    /// 供 map BGM 宿主接线测试（`modes::adv::map_mode_tests`）走真实的
+    /// `AdvScene::sync_map_bgm` → `ChannelSet::play_map_bgm` 路径并计数；
+    /// 不打开 waveOut 设备。生产代码不调用。
+    #[cfg(test)]
+    pub(crate) fn attach_channels_for_test(
+        &mut self,
+        channels: crate::audio::adv_audio::ChannelSet,
+    ) {
+        self.audio = Some(AudioDriver {
+            channels: Some(channels),
+            error: None,
+        });
+    }
+
     /// 当前是否有语音正在播放（静音模式 / 未开音频时返回 `false`）。
     pub fn is_voice_playing(&self) -> bool {
         self.audio()
@@ -1791,6 +1895,8 @@ impl AdvDriver {
         self.vm.start(scene_id)?;
         self.awaiting_choice = false;
         self.pending_chapter_jump = false;
+        // docs/157：换场景/重开时取指闸门复位（旧场景的状态 18 不带进新场景）。
+        self.rat_hold = false;
         self.state.block_open = self.vm.current_scene().and_then(parse_block_no);
         Ok(())
     }
@@ -1800,6 +1906,8 @@ impl AdvDriver {
         self.vm.start_first()?;
         self.awaiting_choice = false;
         self.pending_chapter_jump = false;
+        // docs/157：换场景/重开时取指闸门复位（旧场景的状态 18 不带进新场景）。
+        self.rat_hold = false;
         self.state.block_open = self.vm.current_scene().and_then(parse_block_no);
         Ok(())
     }
@@ -1813,6 +1921,8 @@ impl AdvDriver {
         self.vm.start_at_line(scene_id, line)?;
         self.awaiting_choice = false;
         self.pending_chapter_jump = false;
+        // docs/157：换场景/重开时取指闸门复位（旧场景的状态 18 不带进新场景）。
+        self.rat_hold = false;
         self.state.block_open = self.vm.current_scene().and_then(parse_block_no);
         Ok(())
     }
@@ -1916,6 +2026,23 @@ impl AdvDriver {
     /// 只读镜像（`snapshot_progress` 用：`SaveData::to_progress_save_with_mirror`）。
     pub(crate) const fn save_mirror(&self) -> &SaveMirror {
         &self.save_mirror
+    }
+
+    /// 快照尾部 `[452, 456]`（`docs/158`）：`[0]` = 读档后续场景（1=ADV，5=map），
+    /// `[1]` = 地图块号（仅 `[0]==5` 时有意义）。
+    pub(crate) const fn snapshot_tail(&self) -> [u32; 2] {
+        self.save_mirror.tail_u32()
+    }
+
+    /// 从 ADV 打开暂停菜单（原版 `sub_4290F0` → `sub_41D340(this+24)`，docs/158）：
+    /// 快照尾部写死 `[1, 0]`。
+    pub(crate) fn capture_adv_exit(&mut self) {
+        self.save_mirror.capture_adv_exit();
+    }
+
+    /// map Esc → 暂停菜单（原版 `sub_412290`，docs/158）：快照尾部写 `[5, 当前地图块]`。
+    pub(crate) fn note_map_esc(&mut self, block: u32) {
+        self.save_mirror.note_map_esc(block);
     }
 
     /// 原版 `[save+0x90]` 的 28B 进度状态（`SaveMirror::head28`；新游戏 `{1,1,1,0,0,0,0}`）。
@@ -2201,6 +2328,8 @@ impl AdvDriver {
         self.deferred = None;
         self.pending_exit = None;
         self.pending_blocking = None;
+        // docs/157：回跳后取指闸门复位（旧 `.rat` 的等待不属于新落点）。
+        self.rat_hold = false;
         self.pending_chapter_jump = false;
         self.voice_release_pending = false;
         self.chapter_step = ChapterStep::Idle;
@@ -2327,6 +2456,26 @@ impl AdvDriver {
         std::mem::take(&mut self.state.rat_commands)
     }
 
+    /// 取指闸门当前是否被阻塞性 `.rat` 动画关着（原版 `X+0x10 != 1`，状态 18）。
+    ///
+    /// 置位者是 [`Advance::RatHold`] 的产出点（`advance_inner` 里消费
+    /// `\RatShow(槽,1,_)` / `\RatClear(槽,1)` 的那一刻，对应 `sub_423FF0(this, 18)`）；
+    /// 清位者只有 [`Self::release_rat_hold`]（对应 `.rat` 到点后的 `sub_423FD0`）。
+    ///
+    /// 表现层用它做两件事：`AdvScene::advance()` 在闸门关着时不再向驱动取指；
+    /// `AdvScene::busy()` 在闸门关着期间必须为真（否则帧循环停、`.rat` 永不推进）。
+    pub fn rat_held(&self) -> bool {
+        self.rat_hold
+    }
+
+    /// 开取指闸门（原版 `sub_42A250` → `sub_423FD0`：状态 18 → 1、`[X+0x10] ← 1`）。
+    ///
+    /// 只能由表现层在 `.rat` 的 `fade_in` / `fade_out` 到点消息之后调用 —— 驱动层
+    /// 自己不知道 `.rat` 时间轴。幂等。
+    pub fn release_rat_hold(&mut self) {
+        self.rat_hold = false;
+    }
+
     /// 取走已排队的画面效果指令（按脚本执行顺序）。
     ///
     /// 调用方（`modes/adv`）拿到 `&mut Renderer` 之后调它，逐条
@@ -2430,6 +2579,15 @@ impl AdvDriver {
         //    VM 停在 var2 字节 PC，下一次 advance() 才从那里继续下一块。
         if std::mem::take(&mut self.restored_page_pending) {
             return Ok(Advance::NextLine);
+        }
+
+        // ⓑ ★ docs/157：状态 18 —— 阻塞性 `.rat` 指令（`\RatShow(_,1,_)` / `\RatClear(_,1)`）
+        //    已把原版取指闸门 `X+0x10` 关掉（`sub_423FF0(this,18)`），`.rat` 还没到
+        //    `fade_in` / `fade_out`：**不取指**，原样报告冻结。
+        //    闸门由表现层（`AdvScene::tick` 的 `.rat` 到点分支）调用
+        //    `release_rat_hold()` 打开（`sub_423FD0` 的等价物）后再来取指。
+        if self.rat_hold {
+            return Ok(Advance::RatHold);
         }
 
         // ② 跑内层拿结果。
@@ -3371,6 +3529,16 @@ impl AdvDriver {
                     };
                     if let Some(name) = var.as_deref() {
                         self.vm.set_var_named(name, code);
+                        // ★ docs/158：`\TimeCheck` 的 arg2 是经同一个 `sub_41E490` 写分派
+                        // 落盘的（`0x420984/0x420996/0x4209A8 push 值; push 变量名; call 0x41E490`）。
+                        // `Vm::set_var_named` 已按原版特判：`w096` 只报错不写、`w097` 只改
+                        // 时钟 day 字节（不进变量表、写 `vm.read_clock[0]`）。这里把 `w097`
+                        // 同步提交到时钟真源 `AdvState::time_minutes`（= `write_clock_day`，
+                        // 与脚本赋值 `w097 = N` 的 `drain_assign_log` 路径同一落点），
+                        // 否则下一次 `sync_vm_read_clock` 会用旧 `time_minutes` 把 day 盖回去。
+                        if name.trim().eq_ignore_ascii_case("w097") {
+                            self.write_clock_day(code);
+                        }
                     }
                     self.side_effects += 1;
                 }
@@ -3465,7 +3633,21 @@ impl AdvDriver {
                             }
                         } else {
                             match RatCommand::from_other(name, args) {
-                                Ok(cmd) => self.state.rat_commands.push(cmd),
+                                Ok(cmd) => {
+                                    let closes_gate = cmd.blocks_fetch();
+                                    self.state.rat_commands.push(cmd);
+                                    // ★ docs/157：`\RatShow(_,1,_)` / `\RatClear(_,1)` 的机器码
+                                    // 先 `sub_423FF0(this, 18)`（状态 18 + 关 `X+0x10` 取指闸门）。
+                                    // 与 `\movie` 同一形状：本条指令已经执行完（入队 + 计数），
+                                    // 但**后面的指令一条都不取**，直到 `.rat` 到点由表现层
+                                    // `release_rat_hold()` 开闸。`side_effects += 1` 与末尾
+                                    // 普通 `Other` 同一口径（提前 return 走不到那一行）。
+                                    if closes_gate {
+                                        self.side_effects += 1;
+                                        self.rat_hold = true;
+                                        return Ok(Advance::RatHold);
+                                    }
+                                }
                                 Err(RatParseError::NotOurs) => {
                                     // ★ 键来自**指令名**，不是整行原文。
                                     //
@@ -3826,7 +4008,16 @@ impl AdvDriver {
             println!("  [地图] id.tbl 里查不到 ID_{number:04} —— 不起播（留在 map）");
             return false;
         };
-        self.jump_to_scenario_entry(&entry, &format!("ID_{number:04}"))
+        let ok = self.jump_to_scenario_entry(&entry, &format!("ID_{number:04}"));
+        if ok {
+            // ★ docs/158：地图选事件 → 原版请求 `{1,1,1,0}` 会重建 type-1 ADV 对象，
+            // 其 Init 经 `sub_422560` → `sub_422700`：局部快照 +452 = 1、**保留** +456
+            // （汇编 `0x422796/0x4227B8`）。我方不重建对象，在这里补上同一笔尾部写入：
+            // 选过事件后若再从 eyecatch 菜单(105→Save) 存档，尾就是原版的 `[1, block]`。
+            // 失败（仍留在 map）不改尾部，保持 map Esc 写下的 `[5, block]`。
+            self.save_mirror.note_adv_init_from_snapshot();
+        }
+        ok
     }
 
     /// 同上，按**场景 CODE**（`IDSxxxx`）或文件名（`0203.scn` → `ID_0203`）起播。
@@ -3901,6 +4092,8 @@ impl AdvDriver {
         self.pending_font_color = None;
         self.pending_chapter_jump = false;
         self.restored_page_pending = false;
+        // docs/157：新 ADV 节点是零状态（ctor 清零）；旧节点因 `.rat` 冻结的取指闸门不带进来。
+        self.rat_hold = false;
     }
 
     /// 已经发生过的跨文件跳转（按顺序，元素是目标场景键 `IDSyyyy`）。
@@ -4460,6 +4653,12 @@ mod tests {
                 // —— 而它存在的全部意义就是「逐项比对、一个都不能漏」。
                 Ok(Advance::Exit { n }) => out.push(format!("EXIT|{n}")),
                 Ok(Advance::Movie { n }) => out.push(format!("MOVIE|{n}")),
+                // docs/157：状态 18（阻塞性 rat）。headless 比对没有 `.rat` 时间轴 ⇒ 到点即放行；
+                // 事件本身纳入逐项比对，保证复用/重开两条路径一致。
+                Ok(Advance::RatHold) => {
+                    d.release_rat_hold();
+                    out.push("RATHOLD".to_owned());
+                }
                 // 帧成本也要纳入比对：它是「这条链里有多少条指令吃帧」的直接
                 // 记录。两条路径若在这里分叉（例如一边多读了一条指令），
                 // 这个测试存在的意义就是逐项比出来。
@@ -4635,6 +4834,11 @@ mod tests {
                 // 编译器会在这里挡住（E0004）。
                 Ok(Advance::Exit { .. }) => {}
                 Ok(Advance::Movie { .. }) => {}
+                // docs/157：状态 18 —— 阻塞性 `\RatShow(_,1,_)` / `\RatClear(_,1)` 的取指冻结。
+                // 这条 headless 链测试没有 `.rat` 时间轴 ⇒ 等价于「到点即放行」，否则永远停在第一条阻塞 rat。
+                Ok(Advance::RatHold) => {
+                    d.release_rat_hold();
+                }
                 // 帧成本：这条指令吃掉了这一帧，脚本下一帧继续。
                 // 这个测试没有帧循环（它就是「一直 advance 到停」），
                 // 所以直接跳过 —— 但**必须单独一支**（理由同上）。
@@ -5173,6 +5377,11 @@ mod tests {
                         saw_exit_2 = true;
                         break;
                     }
+                }
+                // docs/157：阻塞性 `\RatShow(_,1,_)` / `\RatClear(_,1)` 的状态 18 取指冻结。
+                // 这条 headless 驱动测试没有 `.rat` 时间轴 ⇒ 到点即放行（否则永远停在第一条阻塞 rat 上）。
+                Ok(Advance::RatHold) => {
+                    d.release_rat_hold();
                 }
                 Ok(Advance::End) => break,
                 Ok(_) => {}
@@ -6418,9 +6627,12 @@ mod frame_cost_tests {
             ("\\gShakeStart(32,32,0,0.5)", 3, "gShakeStart"),
             ("\\gShakeOff()", 4, "gShakeOff"),
             ("\\bMove(1,2,3)", 7, "bMove"),
-            ("\\RatShow(0,1,2)", 22, "RatShow"),
-            ("\\RatWait(0)", 24, "RatWait"),
-            ("\\RatClear(0)", 23, "RatClear"),
+            // docs/157：阻塞形式 `\RatShow(_,1,_)` / `\RatClear(_,1)` 现在当场返回 `Advance::RatHold`
+            // （原版 sub_423FF0(18) 关 X+0x10 取指闸门；下面的 `blocking_rat_show_and_clear_report_rathold` 单钉）。
+            // 这里钉的是**非阻塞**形式（animate=0 / fade=0）仍走既有帧成本码 22 / 23。
+            ("\\RatShow(0,0,2)", 22, "RatShow"),
+            ("\\RatWait(0,1)", 24, "RatWait"),
+            ("\\RatClear(0,0)", 23, "RatClear"),
             ("\\FontClear", 26, "FontClear"),
             ("\\Chapter(3)", 25, "Chapter"),
             ("\\SaveEnable(1)", 27, "SaveEnable"),
@@ -6446,6 +6658,66 @@ mod frame_cost_tests {
             );
             assert_eq!(d.side_effects, 1, "`{line}` 仍要计入 side_effects（口径不变）");
         }
+    }
+
+    /// ★ docs/157：`\RatShow(0,1,id)` / `\RatClear(0,1)` 是**阻塞性** `.rat` 指令：
+    /// 驱动当场停取指、返回 `Advance::RatHold`（原版 `sub_423FF0(this,18)` 关 `X+0x10`），
+    /// 不再当作普通帧成本（`FrameCost`）。`side_effects` 仍计 1；后续指令不取。
+    /// `advance()` 在闸门关着时重复返回 `RatHold`；`release_rat_hold()` 后才继续。
+    #[test]
+    fn blocking_rat_show_and_clear_report_rathold() {
+        // \RatShow(0,1,2) → 阻塞
+        let mut d = driver_for("IDS0001:{\n\\RatShow(0,1,2)\n@1(\nLine\n@@)\n}/");
+        let a = d.advance().expect("应能推进");
+        assert!(
+            matches!(a, Advance::RatHold),
+            "\\RatShow(_,1,_) 必须返回 RatHold，实际 {a:?}"
+        );
+        assert_eq!(d.state().rat_commands.len(), 1, "指令本身已入队（效果已落地）");
+        assert_eq!(d.side_effects, 1, "side_effects 口径不变");
+        assert!(d.state().lines.is_empty(), "后面的 @1 指令不许取");
+        assert!(d.rat_held());
+        // 闸门关着：再次 advance() 仍返回 RatHold、不取指（不消费 @1 对白）
+        for _ in 0..3 {
+            let again = d.advance().expect("应能推进");
+            assert!(
+                matches!(again, Advance::RatHold),
+                "闸门关着必须一直 RatHold，实际 {again:?}"
+            );
+            assert!(d.state().lines.is_empty(), "闸门关着不许取到对白");
+        }
+        d.release_rat_hold();
+        assert!(!d.rat_held());
+        let next = d.advance().expect("应能推进");
+        assert!(
+            matches!(next, Advance::NextLine),
+            "开闸后下一次 advance 取到对白，实际 {next:?}"
+        );
+        assert_eq!(d.state().lines, vec!["Line".to_owned()]);
+
+        // \RatClear(0,1) → 阻塞（同一形状）
+        let mut d = driver_for("IDS0001:{\n\\RatClear(0,1)\n@1(\nLine\n@@)\n}/");
+        let a = d.advance().expect("应能推进");
+        assert!(
+            matches!(a, Advance::RatHold),
+            "\\RatClear(_,1) 必须返回 RatHold，实际 {a:?}"
+        );
+        assert_eq!(d.state().rat_commands.len(), 1);
+        assert_eq!(d.side_effects, 1, "side_effects 口径不变");
+        assert!(d.rat_held());
+        assert!(d.state().lines.is_empty());
+        d.release_rat_hold();
+        assert!(matches!(d.advance().expect("应能推进"), Advance::NextLine));
+        assert_eq!(d.state().lines, vec!["Line".to_owned()]);
+
+        // \RatWait 不是阻塞：不返回 RatHold（走既有帧成本 24）
+        let mut d = driver_for("IDS0001:{\n\\RatWait(0,1)\n@1(\nLine\n@@)\n}/");
+        let a = d.advance().expect("应能推进");
+        assert!(
+            matches!(a, Advance::FrameCost { code: 24, .. }),
+            "\\RatWait 不关闸门（FrameCost 24），实际 {a:?}"
+        );
+        assert!(!d.rat_held());
     }
 
     /// ★ 硬指标 2：状态码 **0** 的指令仍然**同帧连吃**。
@@ -7995,6 +8267,11 @@ mod playability_e2e_tests {
                     run = 0;
                 }
                 Ok(Advance::Movie { .. }) => run = 0,
+                // docs/157：阻塞性 rat 的取指冻结。headless 链测试没有 `.rat` 时间轴 ⇒ 到点即放行。
+                Ok(Advance::RatHold) => {
+                    d.release_rat_hold();
+                    run = 0;
+                }
                 // 帧成本：吃掉了这一帧，脚本下一帧继续。它**不打断**
                 // 「连续 NextLine」的计数吗？—— 打断。连续计数衡量的是
                 // 「连着一屏接一屏、中间没有任何让帧」，而帧成本正是
@@ -9213,6 +9490,11 @@ mod resume_tests {
             if matches!(a, Advance::FrameCost { .. }) {
                 continue;
             }
+            // docs/157：阻塞性 rat 的取指冻结（原版状态 18）。headless 没有 `.rat` 时间轴 ⇒ 到点即放行。
+            if matches!(a, Advance::RatHold) {
+                d.release_rat_hold();
+                continue;
+            }
             if !d.state().lines.is_empty() {
                 return d.state().lines.join("\n");
             }
@@ -9664,6 +9946,47 @@ mod resume_tests {
         assert_eq!(ch.current_bgm_id(), Some(37), "BGM 槽不受 SE 重播影响");
         d.shutdown_audio();
     }
+
+    /// docs/158：真实存档（`D:\ga\save\ga01..ga11`，只读）的 `[452]/[456]` 与
+    /// `unknown_16e[40..44]`（快照 +408）统计：11/11 `[452]=1`（→ ADV，没有真实档走 map
+    /// payload!=0）；`[456]` = 0×4 / 1×2 / 3×5；`unknown_16e[40..44]` 11/11 全 0。
+    #[test]
+    fn real_saves_tail_452_456_and_unknown_16e_40_44_statistics() {
+        if !has_game_data() {
+            return;
+        }
+        let Some(root) = save_root() else { return };
+        let dir = root.join("save");
+        let mut tails = Vec::new();
+        let mut blocks = Vec::new();
+        for i in 1..=11u32 {
+            let path = dir.join(format!("ga{i:02}.sav"));
+            if !path.is_file() {
+                println!("跳过：{} 不存在", path.display());
+                return;
+            }
+            let progress = decode_progress(&path);
+            let rec = &progress.record;
+            assert_eq!(rec.unknown_tail_u32[0], 1, "ga{i:02}: [452] 恒 1（ADV）");
+            assert_eq!(
+                &rec.unknown_16e[40..44],
+                &[0u8; 4],
+                "ga{i:02}: unknown_16e[40..44]（快照 +408）恒 0"
+            );
+            blocks.push((i, rec.unknown_tail_u32[1]));
+            tails.push(rec.unknown_tail_u32);
+        }
+        assert_eq!(
+            blocks,
+            vec![(1, 0), (2, 0), (3, 0), (4, 0), (5, 1), (6, 1), (7, 3), (8, 3), (9, 3), (10, 3), (11, 3)],
+            "11 槽 [456]：ga01-04=0、ga05/06=1、ga07-11=3"
+        );
+        assert!(tails.iter().all(|t| t[0] == 1));
+        assert!(
+            tails.iter().all(|t| t[0] != 5),
+            "没有任何真实档的 [452] 是 5：payload!=0 回地图路径对真实档不可达"
+        );
+    }
 }
 
 /// `\Se(slot, volume, looping, id)` 的参数映射（`docs/122` §6）。
@@ -9812,6 +10135,53 @@ mod play_se_arg_tests {
         assert_eq!(d.read_script_var("w097"), 2, "w097 = day");
         // CHAR 回落槽：w004..w009 低字节（快照 +328 的 dword 低字节）。
         assert_eq!(d.char_fallback_slots(), [9, 2, 2, 2, 2, 2]);
+    }
+
+    /// docs/158：`\TimeCheck(HH:MM, w097)` 的结果码走 `sub_41E490` 的 w097 特判
+    /// → 只改全局时钟的 day 字节（hour/minute 保留、不进变量表）；并且要立刻提交到
+    /// `AdvState::time_minutes` 真源（否则下一次 `sync_vm_read_clock` 会把 day 盖回旧值）。
+    #[test]
+    fn time_check_writing_w097_changes_clock_day_only() {
+        let src = "IDS0001:{\n\\TimeSet(13:00)\n\\TimeCheck(12:00,w097)\n@1(\nA\n@@)\n}/";
+        let mut d = AdvDriver::new(scn_parser::parse(src).expect("应能解析"));
+        d.start_first().expect("应能启动");
+        d.advance().expect("推进");
+        // 13:00 > 12:00 ⇒ 结果码 2 ⇒ day ← 2，hour/min 仍 13:00。
+        assert_eq!(d.state().time_minutes, Some(2 * 1440 + 13 * 60), "w097 ← 2：day 改、时刻保留");
+        assert_eq!(d.clock(), crate::modes::map::GameClock { day: 2, hour: 13, minute: 0 });
+        assert_eq!(d.var("w097"), 0, "w097 不是普通变量（原版写的是全局时钟）");
+        assert_eq!(d.read_script_var("w097"), 2, "读 w097 得 day 字节");
+        assert_eq!(d.read_script_var("w096"), 13 * 60, "w096 = 日内分钟不受影响");
+    }
+
+    /// docs/158：`\TimeCheck(HH:MM, w096)` 原版只走报错分支 → 不写变量、不改时钟。
+    #[test]
+    fn time_check_writing_w096_is_silently_ignored() {
+        let src = "IDS0001:{\n\\TimeSet(13:00)\n\\TimeCheck(14:00,w096)\n@1(\nA\n@@)\n}/";
+        let mut d = AdvDriver::new(scn_parser::parse(src).expect("应能解析"));
+        d.start_first().expect("应能启动");
+        d.advance().expect("推进");
+        assert_eq!(d.state().time_minutes, Some(13 * 60), "w096 写入不改时钟");
+        assert_eq!(d.var("w096"), 0, "w096 不进变量表");
+        assert_eq!(d.read_script_var("w096"), 13 * 60, "读 w096 仍是日内分钟");
+        assert_eq!(d.clock(), crate::modes::map::GameClock { day: 0, hour: 13, minute: 0 });
+    }
+
+    /// docs/158：快照尾部 `[452, 456]` 的驱动侧入口（被 `adv/mod.rs` 的暂停菜单 / map Esc 调用）。
+    #[test]
+    fn driver_snapshot_tail_wrappers_follow_sub_412290_41d340_422700() {
+        let mut d = AdvDriver::new(
+            scn_parser::parse("IDS0001:{\n@1(\nX\n@@)\n}/").unwrap(),
+        );
+        assert_eq!(d.snapshot_tail(), [1, 0], "新游戏默认 = sub_412570 [1,0]");
+        d.note_map_esc(3);
+        assert_eq!(d.snapshot_tail(), [5, 3], "sub_412290: [5, 当前块]");
+        d.save_mirror.note_adv_init_from_snapshot();
+        assert_eq!(d.snapshot_tail(), [1, 3], "sub_422700: [452]=1 保留 [456]");
+        d.capture_adv_exit();
+        assert_eq!(d.snapshot_tail(), [1, 0], "sub_41D340: 写死 [1,0]");
+        d.note_map_esc(2);
+        assert_eq!(d.snapshot_tail(), [5, 2]);
     }
 
 }

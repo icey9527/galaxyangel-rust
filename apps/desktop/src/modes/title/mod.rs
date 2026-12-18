@@ -868,6 +868,13 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
         match transition {
             PhaseTransition::None => sprites_out,
             PhaseTransition::StartAdv { loaded_save, sfx } => {
+                // ★ docs/158：读档后去哪由快照尾部 `[452]`（= `ProgressRecord::unknown_tail_u32[0]`）
+                // 决定：1=ADV（原版请求 `{1,1,1,1}` → `sub_42B730`），5=map（`sub_416030` 原版发
+                // `{5,1,1,1}` → `sub_40EB70` Init payload!=0 → `node+4964 ← snapshot[456]`）。
+                // 真档 ga01..ga11 全是 1，只有玩家在地图暂停菜单里存的档才会是 5。
+                let load_map_block = loaded_save
+                    .as_ref()
+                    .and_then(|s| loaded_save_returns_to_map(&s.progress));
                 match crate::modes::adv::AdvSession::start(
                     None,
                     adv_mode,
@@ -878,6 +885,15 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     true,
                 ) {
                     Ok(mut session) => {
+                        if let Some(block) = load_map_block {
+                            // payload!=0 路径：在 `restore_save_mirror` 种下 `[5,block]` 之后，
+                            // 由驱动镜像的 `[456]` 强制块号进地图（不看 state[3]）。
+                            if session.enter_loaded_map_block() {
+                                println!(
+                                    "  [读档] 快照尾部 [452]=5 → 按 [456]={block} 回地图（原版请求 {{5,1,1,1}}）"
+                                );
+                            }
+                        }
                         let sprites = session.sprites(renderer);
                         anim.set(session.busy());
                         *slot = GamePhase::Adv(session);
@@ -1056,6 +1072,8 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     adv.release_gpu(renderer);
                 }
                 state.release_gpu(renderer);
+                // ★ docs/158：同 `StartAdv` 的 `[452]==5 → 回地图 [456] 块`（payload!=0）。
+                let load_map_block = loaded_save_returns_to_map(&loaded_save.progress);
                 match crate::modes::adv::AdvSession::start(
                     None,
                     adv_mode,
@@ -1066,6 +1084,13 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     true,
                 ) {
                     Ok(mut session) => {
+                        if let Some(block) = load_map_block {
+                            if session.enter_loaded_map_block() {
+                                println!(
+                                    "  [读档] 快照尾部 [452]=5 → 按 [456]={block} 回地图（原版请求 {{5,1,1,1}}）"
+                                );
+                            }
+                        }
                         let sprites = session.sprites(renderer);
                         anim.set(session.busy());
                         *slot = GamePhase::Adv(session);
@@ -1675,5 +1700,58 @@ impl TitleShot {
             return;
         };
         self.save_pending(&frame);
+    }
+}
+
+/// docs/158：读档后是否直接回地图 —— 原版 `sub_416030` 读档完成（主 rat 淡出 18501 + `flag&4`）
+/// 时发的请求类型取自快照尾部 `[452]`（`ProgressRecord::unknown_tail_u32[0]`）：
+/// `5` = map（请求 `{5,1,1,1}` → `sub_40EB70` Init `payload!=0` → `node+4964 ← snapshot[456]`）；
+/// `1` = ADV。真实 ga01..ga11 全是 `1`，只有「map Esc → 暂停菜单 → Save」产生的档才是 `[5,block]`。
+///
+/// 返回 `Some(块号 = [456])` 时，调用方在 `AdvSession::start` 成功后调
+/// `AdvSession::enter_loaded_map_block()`（把当前块强制成这个块号）。
+pub(crate) fn loaded_save_returns_to_map(progress: &fmt_save::ProgressSave) -> Option<u32> {
+    let tail = progress.record.unknown_tail_u32;
+    (tail[0] == 5).then_some(tail[1])
+}
+
+#[cfg(test)]
+mod load_tail_tests {
+    use super::loaded_save_returns_to_map;
+
+    fn progress(tail: [u32; 2]) -> fmt_save::ProgressSave {
+        let mut record = fmt_save::ProgressRecord::default();
+        record.unknown_tail_u32 = tail;
+        fmt_save::ProgressSave {
+            time: fmt_save::SaveTime::default(),
+            block1_len: 28,
+            unknown_18: [0; 7],
+            record_len: 460,
+            record,
+            after_record: Vec::new(),
+        }
+    }
+
+    /// docs/158：`[452]==5` → 回地图 `[456]` 块；真实档的 `[1, block]` / 新档 `[1,0]` → 仍走 ADV。
+    #[test]
+    fn loaded_save_returns_to_map_only_for_tail_452_equal_5() {
+        assert_eq!(progress([1, 0]).record.unknown_tail_u32, [1, 0], "default = sub_412570 [1,0]");
+        assert_eq!(loaded_save_returns_to_map(&progress([1, 0])), None, "[1,0] → ADV（新档默认）");
+        assert_eq!(loaded_save_returns_to_map(&progress([1, 1])), None, "真实 ga05/06 [1,1] → ADV");
+        assert_eq!(
+            loaded_save_returns_to_map(&progress([1, 3])),
+            None,
+            "真实 ga07..11 [1,3] → ADV，不是回地图"
+        );
+        assert_eq!(
+            loaded_save_returns_to_map(&progress([5, 3])),
+            Some(3),
+            "map Esc 存的 [5,3] → 回 BLOCK3（payload!=0）"
+        );
+        assert_eq!(
+            loaded_save_returns_to_map(&progress([5, 0])),
+            Some(0),
+            "[5,0] → 回 BLOCK0（0 也是有效块号）"
+        );
     }
 }

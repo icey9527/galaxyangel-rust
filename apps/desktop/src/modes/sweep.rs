@@ -319,6 +319,13 @@ fn run_script(name: &str, pak: u32, script: scn_parser::Script) -> Report {
             Ok(Advance::Movie { .. }) => {
                 report.movies += 1;
             }
+            // `RatHold`（docs/157）：阻塞性 `\RatShow(_,1,_)` / `\RatClear(_,1)` 把原版取指闸门
+            // 关掉，等 `.rat` 走到 `fade_in` / `fade_out` 才放行（`Advance::RatHold`）。
+            // sweep 不开窗、没有 `.rat` 时间轴，等价于「到点即放行」：立刻开闸门继续取指。
+            // 不放行的话，任何含 `\RatShow(_,1,_)` 的脚本都会永久停在第一条上，sweep 报成 Looped。
+            Ok(Advance::RatHold) => {
+                driver.release_rat_hold();
+            }
             // 帧成本指令（原版状态码非 0 的 `\`，见 `Advance::FrameCost`）。
             //
             // sweep 没有帧、也不用等：它只关心「脚本能不能走到头、内容丢没丢」。

@@ -37,7 +37,7 @@
 //! | +0 | `0xF164` | 当前 RAT 号 |
 //! | +4 | `0xF168` | `GObj*`（这里换成 [`RatScene`]） |
 //! | +8 | `0xF16C` | **ceiling**（目标帧数，不是当前帧！） |
-//! | +12 | `0xF170` | **counter**（每帧 +1，0..3） |
+//! | +12 | `0xF170` | **counter**（每条 **0x4845** 消息 +1 —— `.rat` 到 `fade_in`/`fade_out` 时发；见 docs/157） |
 //!
 //! ⚠ **字段顺序容易看反**：`+0` 是 RAT 号、`+4` 才是 GObj。
 //! 伪 C 还把 `+8`/`+12` 写成「帧数」/「淡入帧数」—— 机器码证明是
@@ -459,6 +459,26 @@ impl Command {
         })
     }
 
+    /// 这条指令是否**关闭原版取指闸门**（`X+0x10 = 0`，状态 18，直到 `.rat` 到点）。
+    ///
+    /// 机器码（`docs/157`）：
+    /// * `\RatShow(槽, 1, id)` → `sub_429F4F push 0x12 / call 0x423FF0`：状态 18、关闸门；
+    /// * `\RatClear(槽, 1)` → `0x42A15C push 0x12 / call 0x423FF0`：同样关闸门；
+    /// * `\RatShow(槽, 0, …)` / `\RatClear(槽, 0)` 不调 `sub_423FF0`（不改状态）；
+    /// * `\RatWait` 只设 ceiling 并清 `anim_flag`（`0xF264`），**不是**阻塞源。
+    ///
+    /// 只有返回 `true` 的指令会让驱动层在取到它之后**当场停住**（`advance()` 返回
+    /// `Advance::RatHold`），等 `RatLayer::tick` 推进到 `.rat` 自己的 `fade_in`（Show，
+    /// ceiling=1）/ `fade_out`（Clear，ceiling=3）那一帧发出 0x4845 等价通知、
+    /// `anim_flag && ceiling <= counter` 成立之后再放行。
+    pub const fn blocks_fetch(&self) -> bool {
+        match self {
+            Self::RatShow { animate, .. } => *animate,
+            Self::RatClear { fade, .. } => *fade,
+            Self::RatWait { .. } => false,
+        }
+    }
+
     /// 槽号。
     #[allow(dead_code, reason = "诊断/日志用；绘制路径直接读槽数组")]
     pub const fn slot(&self) -> u8 {
@@ -702,14 +722,18 @@ fn load_texture(
 
     // docs/146：`read_path + Header::parse + Surface::decode` 走进程级有界 LRU
     // （按贴图名小写缓存 `Arc<CachedImage>`）。`pvscr00..03` 共用的 `pveff00.t32`
-    // 只有第一次真解；之后只剩 `renderer.upload`。缓存**不持有 TextureId** ——
-    // `renderer.upload` 仍是本场景自己的那份句柄，由 `RatScene::drain_textures`
-    // / `free_texture` 原样回收，与缓存完全无关（所有权见 `tex_cache` 模块文档）。
+    // 只有第一次真解。
+    //
+    // docs/160：GPU 上传也按同一张贴图名共享 —— `renderer.upload_cached(name, …)`
+    // 对仍在使用的同 key 贴图直接返回同一个 `TextureId`（不再 `create_texture` /
+    // `write_texture`）并把 Renderer 内的引用计数 +1。每个 `RatScene` 照旧把
+    // 自己那次 `upload_cached` 记进 `ids` 并原样 `drain_textures → free_texture`；
+    // `free_texture` 只在最后一个持有者释放时才真删 GPU 槽位（见 `Renderer::upload_cached`）。
     let img = crate::tex_cache::decode_image(assets, name)?;
 
     // 尺寸以**贴图自己的头**为准：`plan_frame` 的 dest.w/h 是
     // 「贴图宽高 × stretch%」，填错了位置就全错（而且错得很像「图片没对齐」）
-    let id = renderer.upload(&img.surface);
+    let id = renderer.upload_cached(name, &img.surface);
     // `.t32` 头 `+0x0C/+0x10` 的 (origin_x, origin_y)：变体贴图对齐常态 quad 用
     // （TBM 没有这个约定，按 None 处理 → 偏移 0）。`CachedImage::origin` 就是
     // `Header::pos_x/pos_y`（同一对字节）。
@@ -1233,19 +1257,31 @@ impl RatScene {
     /// 5. `loc_62094D00`：bit2 → bit3（冻结）+ `PostMessage(0x4845)`。
     ///
     /// 一次推进的 tick 数钳在 [`MAX_TICKS_PER_UPDATE`]（3）。
-    pub fn advance(&mut self, delta_ms: u32) {
+    ///
+    /// # 返回值 = 这一次 `Update` 向 ADV 窗口发出的 `PostMessageA(hWnd, 0x4845, id, 0)` 次数
+    ///
+    /// `docs/157`：`CGRatObj::Update`（`sub_62094A10`）在**正好两处**发 `0x4845`：
+    ///
+    /// * 淡入走到 `fade_in` → bit2 转 bit3（冻结）那一拍（`Iks2DGrp.c:19065`）；
+    /// * 淡出段播放头 `+0xA0 == fade_out` → `PostMessage` + `Show(0)`（同文件 `:19097`）。
+    ///
+    /// 每一次消息让 ADV 的 `sub_42A250` 给**对应槽**的 `counter` +1 并做
+    /// `anim_flag && ceiling <= counter` 判定（`\RatShow(_,1,_)` 在 fade_in 放行、
+    /// `\RatClear(_,1)` 在 fade_out 放行）。以前 `RatLayer::tick` 把 `counter++`
+    /// 做成「每帧一次」，那对不上这两条消息 —— 改成由本返回值驱动。
+    pub fn advance(&mut self, delta_ms: u32) -> u8 {
         if self.hidden {
             // 已 `Show(0)`：原版 `0x62094A46` 的 `test byte [esi+8],1 / jnz` 会直接
             // 结束整个 Update，两根播放头都不再动。
-            return;
+            return 0;
         }
         let Some(per_frame) = self.rat.millis_per_frame() else {
             // fps == 0 的畸形数据：`1000/0` 在原版是除零。这里不推进，
             // 也不 panic —— 画面停在当前帧，比崩掉强。
-            return;
+            return 0;
         };
         if per_frame == 0 {
-            return;
+            return 0;
         }
 
         // ---- delta：bit0 时强制 1 ms（`0x62094A10` 函数头的 bit0 段）----
@@ -1255,7 +1291,7 @@ impl RatScene {
             delta = 1;
         } else if delta == 0 {
             // `loc_62094A2F`：delta == 0 直接返回，不推进任何播放头。
-            return;
+            return 0;
         }
 
         // ---- 毫秒累加器 → 本帧 tick 数 ----
@@ -1263,7 +1299,7 @@ impl RatScene {
         let raw_ticks = self.remainder_ms / per_frame;
         if raw_ticks == 0 {
             // 不足一 tick：余数留着，本帧不动播放头（`loc_62094A8B` 前跳）。
-            return;
+            return 0;
         }
         self.remainder_ms -= raw_ticks * per_frame;
         let ticks = raw_ticks.min(MAX_TICKS_PER_UPDATE);
@@ -1271,14 +1307,15 @@ impl RatScene {
         // ---- ① 冻结：只推进循环播放头 ----
         if self.effect_flags & RAT_EFFECT_FROZEN != 0 {
             self.loop_tick = advance_wrapped(self.loop_tick, ticks, self.rat.frame);
-            return;
+            return 0;
         }
 
         // ---- ② 淡出段终点：播放头 == fade_out ⇒ Show(0) ----
         let end = self.rat.end_tick();
         if self.effect_flags & RAT_EFFECT_PLAYING_IN == 0 && self.effect_tick == end {
             self.hidden = true;
-            return;
+            // `:19097` PostMessage(0x4845) + Show(0)：\RatClear(_,1) 的到点消息。
+            return 1;
         }
 
         // ---- ③ 循环播放头（`loc_62094AA1..loc_62094AE9`）----
@@ -1304,7 +1341,10 @@ impl RatScene {
         if self.effect_flags & RAT_EFFECT_REACHED_REST != 0 {
             self.effect_flags &= !RAT_EFFECT_REACHED_REST;
             self.effect_flags |= RAT_EFFECT_FROZEN;
+            // `:19065` 这里的 PostMessage(0x4845)：\RatShow(_,1,_) 的到点消息。
+            return 1;
         }
+        0
     }
 }
 
@@ -1328,7 +1368,7 @@ fn advance_wrapped(tick: u32, ticks: u32, frame: u32) -> u32 {
 /// +0   rat_id   u32        当前 RAT 号（`0xF164`）
 /// +4   scene    Option     已加载对象（原版是 GObj*，`0xF168`）
 /// +8   ceiling  u32        **目标**帧数（`0xF16C`）—— 不是当前帧！
-/// +12  counter  u8         **当前**计数，每帧 +1，0..3（`0xF170`）
+/// +12  counter  u8         **当前**计数，每条 0x4845 消息 +1（docs/157），0..3（`0xF170`）
 /// ```
 #[derive(Default)]
 struct Slot {
@@ -1339,7 +1379,9 @@ struct Slot {
     scene: Option<RatScene>,
     /// `+8`：动画**上限**（目标值）。`counter >= ceiling` 表示到点。
     ceiling: u32,
-    /// `+12`：**当前**计数。**每帧无条件 +1**；到 `3` 时原版会清掉 `+0` 的 RAT 号。
+    /// `+12`：**当前**计数。`sub_42A250` 每收到一条 `.rat` 的 `0x4845` 消息就**无条件** +1
+    /// （`CGRatObj::Update` 在 `fade_in` / `fade_out` 各发一条）；到 `3` 时清掉 `+0` 的 RAT 号。
+    /// （docs/157：旧实现是每帧 +1 的近似，已按机器码改成消息驱动。）
     ///
     /// # ⚠ 这里曾经有一个「刻意的差异」，2026-12-10 已删除
     ///
@@ -1483,6 +1525,12 @@ impl RatLayer {
     #[allow(dead_code, reason = "单元测试用：钉住 counter 语义")]
     pub fn counter(&self, slot: u8) -> u8 {
         self.slots.get(usize::from(slot)).map_or(0, |s| s.counter)
+    }
+
+    /// 某槽当前的 RAT 号（原版 `+0xF164`，`counter == 3` 时被清 0）。测试用。
+    #[allow(dead_code, reason = "单元测试用：钉住 counter==3 清 RAT 号语义")]
+    pub fn rat_id(&self, slot: u8) -> u32 {
+        self.slots.get(usize::from(slot)).map_or(0, |s| s.rat_id)
     }
 
     /// 全局动画标志（`+0xF264`）。测试用。
@@ -1857,7 +1905,7 @@ impl RatLayer {
         }
     }
 
-    /// 每帧推进：`sub_42A250`（槽表）+ `sub_62094A10`（对象双时间轴）的等价物。
+    /// 每帧推进：`CGRatObj::Update`（`sub_62094A10`）+ 到点消息 `0x4845` → `sub_42A250` 的等价物。
     ///
     /// 机器码（`0x42A250` 逐行）：
     ///
@@ -1879,60 +1927,65 @@ impl RatLayer {
     /// 0x42A2D7: mov  [edi+esi+0xF164], 0 ; ★ counter == 3 → 清 RAT 号
     /// ```
     ///
-    /// 返回值与旧版一致：`true` = 「这一帧有槽到点、脚本应被放行一次」。
-    /// 调用方（`adv/mod.rs`）只把它当日志信号（我们还没有「被表现层叫醒」的 VM）。
+    /// # 2026-12-18（docs/157）：`counter++` 由「每帧一次」改为「每条 0x4845 一次」
     ///
-    /// # 2026-12-10 修掉的第二个缺陷：`counter++` 恢复**无条件**
+    /// `sub_42A250` **只**由 `sub_423850` 的 `a2 == 18501 (0x4845)` 分支调用
+    /// （`GA_chs_window.c:27394`），而 `0x4845` 是 `CGRatObj::Update` 在
+    /// `fade_in` / `fade_out` 两处 `PostMessageA` 发出的（`Iks2DGrp.c:19065 / :19097`）。
+    /// 旧实现（docs/125 时代）让本函数对每个在屏槽**每帧** `counter++`：
     ///
-    /// 旧实现把 `counter++` 藏在 `if anim_flag != 0` 里面，注释自称「刻意的差异」。
-    /// 但 `anim_flag` 是**全局一个**、counter 是**每槽一个**：槽 0 到点后把全局标志
-    /// 清 0，这一帧剩余槽（1..15）的 `counter` 就不再推进；下一帧若有别的槽
-    /// `\RatShow(...,1,...)` 把标志重新置 1，槽 0 的 `ceiling` 已被清成 0，
-    /// `0 <= counter` 恒真 ⇒ **标志又在槽 0 被吃掉**，槽 1..15 永远推不动。
-    /// 后果：`\RatClear(槽,1)`（`ceiling=3, counter=2`）永远到不了 `counter==3`，
-    /// 清槽失效、该层不被丢弃。
+    /// * `\RatShow(_,1,_)` 的 `ceiling=1, counter=0` ⇒ 第一帧就「到点」，
+    ///   不是 `.rat` 走到 `fade_in` 的那一帧（`pvscr00` 要 25 tick）；
+    /// * `\RatClear(_,1)` 的 `ceiling=3, counter=2` ⇒ 下一帧就「到点」，
+    ///   淡出段才刚起步，远没到 `fade_out`（`pvscr00` 要 25 tick）。
     ///
-    /// 原版的清除判定是「`counter == 3` 经过即触发」，而不是「等标志」——
-    /// 注释里担心的「counter 涨过 3 永久卡住」根本不会发生
-    /// （`\RatShow` 会把 counter 归零，`GA_chs_window.c:32042`）。所以照抄无条件 ++。
+    /// 现在 `counter++` 只由 [`RatScene::advance`] 的返回值驱动（它报出本次
+    /// `Update` 发了几条 `0x4845`）：到 `fade_in` 一条、到 `fade_out` 一条。
+    /// 每条消息里仍然**无条件** `counter++`（2026-12-10 修掉的缺陷保持修好：
+    /// `anim_flag` 只门控「到点放行」那一段，不门控 `counter++` / `counter == 3` 清号）。
     ///
-    /// `delta_ms` 是这一帧的真实毫秒数（`on_frame` 的 `dt * 1000`）。
+    /// 返回值：`true` = 「这一帧有槽到点、脚本应被放行一次」（原版 `sub_423FD0`：
+    /// 状态 18 → 1、`X+0x10 ← 1` 开取指闸门）。调用方 `AdvScene::tick` 据此
+    /// 放行被冻结的驱动取指并继续 `advance()`（`AdvDriver::release_rat_hold`）。
+    ///
+    /// `delta_ms` 是喂给 `.rat` 时间轴的毫秒数（`frame_ms(dt_ms, skip_held)`，
+    /// Ctrl 快进时 ×10，见 docs/140）。
     pub fn tick(&mut self, delta_ms: u32) -> bool {
         let mut advanced = false;
         for slot in &mut self.slots {
             // 原版是按 GObj 指针找槽（`0x42A25A..0x42A26B`），**没对象的槽不进循环**，
             // 所以空槽的 counter 不动。
-            if slot.scene.is_none() {
+            let Some(scene) = slot.scene.as_mut() else {
                 continue;
-            }
-
-            // ---- counter++：**无条件**（`0x42A27F..0x42A287`）----
-            slot.counter = slot.counter.wrapping_add(1);
-
-            // ---- 到点判定：整段由 `test cl,cl / je` 门控（`0x42A28A..0x42A294`）----
-            if self.anim_flag != 0 && slot.ceiling <= u32::from(slot.counter) {
-                // ★ 到点：原版 `sub_423FD0(this)` 解除脚本等待
-                slot.ceiling = 0;
-                self.anim_flag = ANIM_FLAG_OFF;
-                advanced = true;
-            }
-
-            // ---- 跳表唯一非空 case 3：清 RAT 号（`0x42A2CB..0x42A2DA`）----
-            if slot.counter == COUNTER_CLEAR_RAT {
-                slot.rat_id = 0;
-            }
+            };
 
             // ---- 对象自己的双时间轴推进（`CGRatObj::Update`）----
-            let hidden = match slot.scene.as_mut() {
-                Some(scene) => {
-                    scene.advance(delta_ms);
-                    scene.is_hidden()
+            // 返回值 = 本次 Update 发出的 `0x4845` 消息条数（到 fade_in / fade_out 各一条）。
+            let messages = scene.advance(delta_ms);
+
+            // ---- 每条 0x4845 → `sub_42A250(gobj)`：**按槽**处理 ----
+            for _ in 0..messages {
+                // counter++：**无条件**（`0x42A27F..0x42A287`）—— 不看 anim_flag。
+                slot.counter = slot.counter.wrapping_add(1);
+
+                // ---- 到点判定：整段由 `test cl,cl / je` 门控（`0x42A28A..0x42A294`）----
+                if self.anim_flag != 0 && slot.ceiling <= u32::from(slot.counter) {
+                    // ★ 到点：原版 `sub_423FD0(this)` 解除脚本等待（state ← 1、开闸门）
+                    slot.ceiling = 0;
+                    self.anim_flag = ANIM_FLAG_OFF;
+                    advanced = true;
                 }
-                None => false,
-            };
+
+                // ---- 跳表唯一非空 case 3：清 RAT 号（`0x42A2CB..0x42A2DA`）----
+                if slot.counter == COUNTER_CLEAR_RAT {
+                    slot.rat_id = 0;
+                }
+            }
+
             // 淡出段走到 `fade_out` ⇒ 原版 `Show(0)`（`0x62094BD4`）。到这一步这一层
             // 一个四边形都不产出了，我们把 scene 丢掉：视觉等价，而且能真正断开
             // 这一层持有的 GPU 纹理句柄记录（原版保留 GObj 只是等槽被复用）。
+            let hidden = scene.is_hidden();
             if hidden {
                 // `Show(0)`：原版对象不再进渲染树，贴图由 GObj 的析构/Release
                 // 回收。我们的 `RatScene` 持有一组独立 `TextureId`，先挪到 gc
@@ -2200,6 +2253,58 @@ impl RatLayer {
         self.slots[idx].rat_id = 1;
         self.begin_show(slot, animate);
     }
+
+    /// 测试专用：不碰 GPU 地执行一条 `.rat` 指令（生产 [`RatLayer::apply`] 的替身）。
+    ///
+    /// `AdvScene` 的单元测试没有 `Renderer`（`AdvScene::sprites()` 需要真窗口），
+    /// 所以驱动排队的三条 `\Rat*` 指令要有一条无 GPU 的落地路径才能测「脚本冻结 →
+    /// `.rat` 到点 → 放行」。本方法只替换**贴图上传**这一步：
+    ///
+    /// * `\RatShow` 走与生产 [`RatLayer::show`] **同一个** [`RatLayer::begin_show`]、
+    ///   同一个 `same_rat` 复用分支、同一个失败放行；加载用的是真 `ADV_RAT` 查表 +
+    ///   真 `.rat` 解析（[`RatLayer::prepare`]），只是把 `RatScene` 的贴图表/句柄留空
+    ///   （[`scene_without_gpu`]）—— 时间轴（fps / fade_in / fade_out）与生产逐字段一致；
+    /// * `\RatClear` / `\RatWait` 与生产完全同一个函数（它们本来就不碰 GPU）。
+    ///
+    /// ⚠ 只有 `#[cfg(test)]`：生产路径仍然是 `show()` 里的 GPU 上传。
+    pub(crate) fn apply_without_gpu_for_test(&mut self, cmd: Command, assets: &Assets) {
+        match cmd {
+            Command::RatShow {
+                slot,
+                animate,
+                rat_id,
+            } => {
+                let Some(idx) = self.begin_show(slot, animate) else {
+                    return;
+                };
+                let same_rat = self.slots[idx].scene.is_some()
+                    && self.slots[idx].rat_id == u32::from(rat_id);
+                if same_rat {
+                    if let Some(sc) = self.slots[idx].scene.as_mut() {
+                        sc.restart_effect();
+                    }
+                    self.slots[idx].rat_id = u32::from(rat_id);
+                    return;
+                }
+                match self.prepare(rat_id, Some(assets)) {
+                    Ok(p) => {
+                        self.slots[idx].scene = Some(scene_without_gpu(p.rat, &p.file));
+                        self.slots[idx].rat_id = u32::from(rat_id);
+                    }
+                    Err(_) => {
+                        // 与生产 `show()` 的「加载失败」尾段一致：放行脚本 + 清 ceiling。
+                        self.slots[idx].rat_id = 0;
+                        if self.slots[idx].ceiling != 0 {
+                            self.slots[idx].ceiling = 0;
+                            self.anim_flag = ANIM_FLAG_OFF;
+                        }
+                    }
+                }
+            }
+            Command::RatClear { slot, fade } => self.clear(slot, fade),
+            Command::RatWait { slot, mode } => self.wait(slot, mode),
+        }
+    }
 }
 
 /// 测试用：带真实尺寸表、但不传 GPU 句柄的 [`RatScene`]。
@@ -2259,7 +2364,7 @@ pub(crate) fn scene_like_gpu_without_upload(
             ids.push(None);
             additive.push(false);
         } else {
-            // 生产的 `load_texture` 在这里给 `renderer.upload(&surface)` 的句柄（`Some`）。
+            // 生产的 `load_texture` 在这里给 `renderer.upload_cached(name, &surface)` 的句柄（`Some`）。
             ids.push(Some(TextureId(1000 + ids.len() as u32)));
             // additive 位来自 `Header::is_additive()`；pebtn*.t32 / peline.t32 / peyeNN.tbm 都不是加色。
             additive.push(false);
@@ -3093,29 +3198,44 @@ mod tests {
             assert!(!sc.is_frozen(), "SetEffect(2) 清掉冻结位，否则播放头推不动");
         }
 
-        // 下一 tick：counter 2→3 ⇒ 到点（放行脚本）。但 scene **不能**丢：
-        // 淡出段才刚开始，原版这一刻只是 `sub_423FD0` 放行。
-        assert!(layer.tick(16), "ceiling=3、counter=3 ⇒ 到点");
-        assert_eq!(layer.counter(2), 3);
+        // ★ docs/157（按机器码更正旧断言）：`counter` 只由 `.rat` 的 `0x4845` 消息驱动
+        // （`Iks2DGrp.c:19097`：淡出段播放头 `+0xA0 == fade_out` 时
+        // `PostMessage` + `Show(0)`），**不是每帧 +1**。旧断言「下一 tick 就
+        // counter 2→3 到点、场景不能丢」钉的是 docs/125 时代的每帧计数器近似 ——
+        // 它会让 \RatClear(_,1) 在淡出刚起步时就放行，与机器码不符。
+        let mut released = None;
+        for frame in 1..=64u32 {
+            let got = layer.tick(16);
+            if got {
+                released = Some(frame);
+                break;
+            }
+            // 放行之前：淡出段尚未到 fade_out ⇒ counter 停在 2、anim_flag 仍为 1。
+            assert_eq!(layer.counter(2), 2, "第 {frame} 帧：fade_out 消息未到，counter 不该动");
+            assert_eq!(layer.anim_flag(), 1, "第 {frame} 帧：淡出尚未到点，anim_flag 仍为 1");
+            let sc = layer.slots[2].scene.as_ref().expect("淡出途中 scene 还在");
+            assert!(
+                sc.effect_tick() <= 28,
+                "第 {frame} 帧：已越过 fade_out(28) 却还没放行"
+            );
+            assert!(!sc.is_hidden(), "第 {frame} 帧：还没到 fade_out 的 Show(0) 不该隐藏");
+        }
+        let released = released.expect("淡出段走到 fade_out 必须到点放行");
+        assert_eq!(released, 17, "clear 后 effect_tick 12→28 需要 16 帧，第 17 帧 Show(0)+0x4845 放行");
+        assert_eq!(layer.counter(2), 3, "fade_out 的 0x4845 → sub_42A250 counter 2→3");
         assert_eq!(layer.ceiling(2), 0);
         assert_eq!(layer.anim_flag(), 0);
         assert_eq!(layer.slots[2].rat_id, 0, "counter==3 清 RAT 号（0x42A2D7）");
-        {
-            let sc = layer.slots[2].scene.as_ref().expect("到点不等于丢对象");
-            assert_eq!(sc.effect_tick(), 13, "淡出段每帧推进 1 tick");
-        }
-
-        // 继续推进到淡出段终点（fade_out=28），走到就被 Show(0) 收掉。
-        for _ in 0..64 {
-            layer.tick(16);
-            if layer.slots[2].scene.is_none() {
-                break;
-            }
-        }
+        // 放行这一拍对象已经 Show(0)（原版也是同一拍 PostMessage + Show(0)）；
+        // 本移植把 Show(0) 后的 scene 挪到 gc 队列等 Renderer 释放贴图。
         assert!(
             layer.slots[2].scene.is_none(),
-            "播放头走到 fade_out 之后必须收掉，否则 .rat 会永久留在画面上"
+            "fade_out 到点的同一拍 Show(0) ⇒ 槽里不再有可绘制的对象"
         );
+        assert_eq!(layer.gc.len(), 1, "Show(0) 的场景进 gc 等 Renderer 释放");
+        let gc = &layer.gc[0];
+        assert_eq!(gc.effect_tick(), 28, "播放头确实走到 fade_out=28");
+        assert!(gc.is_hidden(), "Show(0) 已发生");
         assert!(layer.sprites_by_tier().iter().all(|(_, v)| v.is_empty()));
     }
 
@@ -3133,19 +3253,40 @@ mod tests {
         let mut layer = RatLayer::new();
         layer.slots[1].scene = Some(scene);
         layer.slots[1].rat_id = 73;
-        // `\RatShow(1, 1, 73)` 的标志部分：ceiling=1、anim_flag=1
+        // `\RatShow(1, 1, 73)` 的标志部分：ceiling=1、anim_flag=1、counter=0
         layer.anim_flag = 1;
         layer.slots[1].ceiling = 1;
 
-        assert!(layer.tick(16), "ceiling=1，counter 1 >= 1 ⇒ 到点");
-        assert!(
-            layer.slots[1].scene.is_some(),
-            "\\RatShow 到点只是「脚本可以继续」，场景必须留着继续播淡入"
+        // ★ docs/157：到点消息 0x4845 只在淡入走到 fade_in（pbs01_21: rest=12）那一拍
+        // 发出（`Iks2DGrp.c:19065`），不是第一帧。旧断言 `tick(16)` 立刻
+        // 到点是「每帧 counter++」的近似（docs/125 时代），已按机器码更正。
+        let mut released_on = None;
+        for frame in 1..=200u32 {
+            let got = layer.tick(16);
+            if got {
+                released_on = Some(frame);
+                break;
+            }
+            assert_eq!(layer.counter(1), 0, "第 {frame} 帧：还没到 fade_in，counter 必须还是 0");
+            assert!(layer.waiting(), "第 {frame} 帧：还没到 fade_in，anim_flag 必须还是 1");
+        }
+        let released_on = released_on.expect("淡入走到 fade_in 必须到点放行");
+        assert_eq!(
+            released_on, 13,
+            "pbs01_21 rest=12：首帧被强制 1ms 不推进 + 12 帧 → 第 13 帧到 fade_in"
         );
+        assert_eq!(layer.counter(1), 1, "fade_in 的 0x4845 → counter 0→1 ≥ ceiling 1");
         assert_eq!(layer.ceiling(1), 0);
-        // 到点之后淡入还得走完：再推 200 帧必须冻结在 fade_in，而不是被丢掉
+        assert!(!layer.waiting(), "到点清 anim_flag（0xF264）");
+        {
+            let sc = layer.slots[1].scene.as_ref().expect("到点这一刻 scene 不能丢");
+            assert_eq!(sc.effect_tick(), 12, "消息发出时播放头正好在 fade_in=12");
+            assert!(sc.is_frozen(), "bit3 冻结置位");
+            assert!(!sc.is_hidden(), "\\RatShow 到点只是「脚本可以继续」，对象继续挂屏");
+        }
+        // 到点之后（冻结在 fade_in）继续推 200 帧：场景必须留着、不再发消息。
         for _ in 0..200 {
-            layer.tick(16);
+            assert!(!layer.tick(16), "冻结之后不该再收到 0x4845 消息");
         }
         let sc = layer.slots[1].scene.as_ref().expect("淡入完成后必须留着");
         assert_eq!(sc.effect_tick(), 12, "冻结在 fade_in");
@@ -3440,14 +3581,18 @@ mod tests {
         );
     }
 
-    /// `counter` 必须**无条件**每帧 +1（2026-12-10 修掉的第二个缺陷）。
+    /// `counter++` 在每条 `0x4845` 消息里都**无条件**执行（2026-12-10 修掉、docs/157 保留）。
     ///
-    /// 旧实现把它藏在 `if anim_flag != 0` 里：`anim_flag` 是**全局一个**、
-    /// counter 是**每槽一个**，槽 0 到点后把全局标志清 0，槽 1..15 的 counter
-    /// 就再也不动了 —— `\RatClear(槽,1)`（`ceiling=3, counter=2`）永远到不了 3。
+    /// 旧实现（2026-12-10 前）把它藏在 `if anim_flag != 0` 里：`anim_flag` 是**全局一个**、
+    /// counter 是**每槽一个**，槽 0 到点后把全局标志清 0，同一帧后面槽的 counter
+    /// 就不动了 —— `\RatClear(槽,1)`（`ceiling=3, counter=2`）永远到不了 3。
     ///
     /// 机器码 `0x42A27F..0x42A287`：`mov dl,[eax+esi] / inc dl / mov [ebp],dl`
     /// 是**无条件**的；`test cl,cl / je` 只门控「到点放行」那一段。
+    ///
+    /// ★ docs/157：counter 的推进源是 `.rat` 的 `fade_in`/`fade_out` 消息（不是每帧）。
+    /// 这里用真 `phscr12.rat`（fade_in=9 / fade_out=23）：两条 scene 同一帧到 fade_in
+    /// ⇒ 两条消息按槽序处理：槽 0 吃掉全局标志，槽 1 的 counter 照样 2→3。
     #[test]
     fn counter_advances_unconditionally_even_when_global_flag_is_eaten() {
         let Some(assets) = real_assets() else { return };
@@ -3458,25 +3603,42 @@ mod tests {
         layer.slots[0].rat_id = 73;
         layer.slots[0].counter = 1;
         layer.slots[0].ceiling = 0;
-        // 槽 1：`\RatClear(1,1)` 的形态 —— counter=2、ceiling=3
+        // 槽 1：`\RatShow(1,1,_)` 之后再 `\RatClear(1,1)` 的形态 —— counter=2、ceiling=3
         layer.slots[1].scene = scene_for_test(&assets, "phscr12.rat");
         layer.slots[1].rat_id = 73;
         layer.slots[1].counter = 2;
         layer.slots[1].ceiling = 3;
         layer.anim_flag = 1;
 
-        assert!(layer.tick(16), "槽 0 吃掉全局标志 ⇒ 到点");
+        let mut released_on = None;
+        for frame in 1..=64u32 {
+            // 到 fade_in 之前不计消息：counter 保持原值、anim_flag 保持 1。
+            let got = layer.tick(16);
+            if got {
+                released_on = Some(frame);
+                break;
+            }
+            assert_eq!(layer.counter(0), 1, "第 {frame} 帧：还没到 fade_in，槽 0 counter 不动");
+            assert_eq!(layer.counter(1), 2, "第 {frame} 帧：还没到 fade_in，槽 1 counter 不动");
+        }
+        assert_eq!(
+            released_on,
+            Some(10),
+            "phscr12 rest=9：首帧强制 1ms 不推进 + 9 帧 → 第 10 帧到 fade_in"
+        );
+        assert_eq!(layer.counter(0), 2, "槽 0：counter 1→2（ceiling=0 ⇒ 到点）");
         assert_eq!(layer.anim_flag(), 0, "全局标志被槽 0 清掉（原版行为）");
         assert_eq!(
             layer.counter(1),
             3,
-            "槽 1 的 counter 也必须 +1 —— 否则 \\RatClear 永远到不了 3（旧 bug）"
+            "槽 1 的 counter 也必须 +1（同一帧的第二条 0x4845，不受 anim_flag=0 影响）"
         );
         assert_eq!(layer.slots[1].rat_id, 0, "counter==3 清 RAT 号（0x42A2D7）");
         assert!(
             layer.slots[1].scene.is_some(),
-            "清 RAT 号不等于收对象：淡出段还在播"
+            "清 RAT 号不等于收对象：才到 fade_in，对象仍挂屏（等 \\RatClear 的 fade_out）"
         );
+        assert!(layer.slots[0].scene.is_some());
     }
 
     /// 非淡出的 `\RatClear(槽,0)`：`ceiling=0`、**不动**全局标志 —— 但两条分支
@@ -3502,13 +3664,28 @@ mod tests {
             assert_eq!(sc.effect_tick(), 12, "播放头设回 fade_in");
         }
 
-        assert!(!layer.tick(16), "fade=false 不触发脚本放行");
+        // ★ docs/157：counter 只在 fade_out 的 0x4845 时 +1（不是每帧 +1）。
+        // fade=false 不动 anim_flag ⇒ 到点也不触发「脚本放行」（tick 返回 false）。
+        let mut ticks = 0u32;
+        for _ in 0..64 {
+            assert!(!layer.tick(16), "fade=false 不触发脚本放行");
+            ticks += 1;
+            if layer.counter(5) == 3 {
+                break;
+            }
+            assert_eq!(layer.counter(5), 2, "淡出途中 counter 必须停在 2（等 fade_out 消息）");
+            let sc = layer.slots[5].scene.as_ref().expect("淡出途中 scene 还在");
+            assert!(!sc.is_hidden());
+        }
+        assert_eq!(ticks, 17, "clear 后 effect_tick 12→28 需要 16 帧，第 17 帧 Show(0)+0x4845");
         assert_eq!(layer.counter(5), 3);
         assert_eq!(layer.slots[5].rat_id, 0, "counter==3 时 rat_id 要清");
         assert!(
-            layer.slots[5].scene.is_some(),
-            "淡出段才刚开始，不能这时候就把对象丢掉"
+            layer.slots[5].scene.is_none(),
+            "Show(0) 与 0x4845 同一拍：对象已收进 gc（原版 Show(0) 不再入渲染树）"
         );
+        assert_eq!(layer.gc.len(), 1);
+        assert!(layer.gc[0].is_hidden());
     }
 
     /// R1：`clear(s, true)` 后再 `begin_show(s, true, id)` 必须把 `counter` 重置为 0。

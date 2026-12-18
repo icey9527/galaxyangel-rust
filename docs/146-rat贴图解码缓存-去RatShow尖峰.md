@@ -187,3 +187,5 @@ RatScene / LoadedScene（每个场景自己一份）
 6. **release 构建未测**；**真机 / `GA_SHOT_DIR` 截图未做**（按任务约束未启动任何游戏进程）；`upload` 与 GPU 侧成本未测。
 7. **`Free` 语义 / 原版对照**：原版无此缓存；`same_rat` 只比 `rat_id` 的语义未改（同 id 复用仍不重传，换 id 重新 `RatScene::new` 但贴图走缓存）。
 8. **多代理并行**：`apps/desktop/src/modes/adv/mod.rs` 的 `release_gpu` 加了 1 行 `tex_cache::clear()`，若该文件被其他代理重排，行号请以 `grep -n tex_cache` 为准。
+
+> **后续（docs/160，2026-12-18）**：本条「GPU 上传缓存 / refcount 未做」已被 docs/160 部分实现：`Renderer::upload_cached(key, surface)` 活跃共享表 + 引用计数（`.rat` 的 `load_texture` 与 title 的 `load_one`/`load_t32_with_header` 已接；释放即删、并非常驻 LRU；其余上传点仍走旧 `upload`）。

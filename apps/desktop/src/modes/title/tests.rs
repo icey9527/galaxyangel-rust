@@ -33,19 +33,24 @@ fn rat_with(frame: u32, fade_out: u16) -> fmt_rat::Rat {
     fmt_rat::Rat::parse(&b).expect("手工构造的 RAT 头必须合法")
 }
 
-/// 标题菜单必须钉在 59，**不能**用通用的 `end_tick - 1`。
+/// 标题菜单必须钉在 **60**（= 真实 `ptscr00.rat` 的 `fade_in`），**不能**用通用的
+/// `end_tick - 1`。
 ///
 /// 这是一条真的会画成黑屏的坑：`ptscr00.rat` 实测 frame=300、fade_out=120，
 /// 通用规则会算出 119 —— 而五个按钮在 t=88 就全部淡出了。
+///
+/// ★ docs/159 更正：旧值 59 是「最后一个按钮到 255 的帧」，不是原版停驻点；
+/// 原版 `CGRatObj::Update` 停在 `.rat` 头的 `fade_in`（60）。这里用合成头
+/// （fade_in=10、空贴图表）证明标题**不能**退到通用规则（会得 10/0），仍须特判。
 #[test]
-fn title_scene_rests_at_59_not_end_tick() {
+fn title_scene_rests_at_60_not_end_tick() {
     let rat = rat_with(300, 120);
     let table = TextureTable::new();
     assert_eq!(rat.end_tick(), 120, "前提：end_tick 用的是 fade_out");
-    assert_eq!(rest_tick_for("ptscr00.rat", &rat, &table), 59);
+    assert_eq!(rest_tick_for("ptscr00.rat", &rat, &table), 60);
     // 大小写不敏感：场景名来自命令行，用户可能写成大写
-    assert_eq!(rest_tick_for("PTSCR00.RAT", &rat, &table), 59);
-    // 标题特判与「表里有几张图」无关：哪怕表是空的也钉在 59
+    assert_eq!(rest_tick_for("PTSCR00.RAT", &rat, &table), 60);
+    // 标题特判与「表里有几张图」无关：哪怕表是空的也钉在 60
     assert_eq!(table.len(), 0);
 }
 
@@ -148,19 +153,19 @@ fn play_starts_from_zero() {
 /// 直接验算 `advance_by` 用的那条算术，与实现保持同一个公式。
 #[test]
 fn dt_accumulation_advances_and_clamps_at_rest() {
-    // 60fps → 每帧 16ms。rest_tick = 59 需要约 59 帧。
+    // 60fps → 每帧 16ms。rest_tick = 60 需要约 60 帧（docs/159：标题停驻 = fade_in = 60）。
     let ms_per_frame = 16u32;
-    let rest = 59u32;
+    let rest = 60u32;
 
     // 模拟 on_frame 逐帧调用：每帧 1/60 秒
     let mut elapsed = 0.0f32;
     let mut tick = 0u32;
-    for _ in 0..59 {
+    for _ in 0..60 {
         elapsed += 1.0 / 60.0;
         let ticks = (elapsed * 1000.0) / ms_per_frame as f32;
         tick = tick.max(u32::try_from(ticks as u64).unwrap_or(u32::MAX).min(rest));
     }
-    assert_eq!(tick, rest, "59 帧（约 1 秒）后应到达 rest_tick");
+    assert_eq!(tick, rest, "60 帧（约 1 秒）后应到达 rest_tick");
 
     // 继续推进不会超过 rest_tick
     for _ in 0..120 {
@@ -3763,7 +3768,8 @@ fn album_exit_mask_is_fully_black_at_the_switch_frame() {
 //
 // 所以「入场没播完」的唯一判据是**该界面主 `.rat` 的 `fade_in`**——
 // 本移植的入场时间轴停在 `rest_tick`，而 `rest_tick_for` 对这四个子系统
-// 返回的正是 `fade_in`；TITLE 是唯一例外（定格钉在 59，`fade_in` 是 60）。
+// 返回的正是 `fade_in`；TITLE 亦然（docs/159 更正后定格 = `fade_in` = 60，
+// 旧值 59 的早一帧偏差已去掉）。
 
 /// 各界面真实的入场终点：`(场景名, frame, fade_in, fade_out, 按钮, 入场终点)`。
 ///
@@ -3780,8 +3786,9 @@ fn entry_gate_cases() -> [(&'static str, u32, u16, u16, [i32; 3], u32); 5] {
         ("pfscr00.rat", 180, 17, 50, [222, 223, 224], 17),
         // DIALOG `pdscr00..05.rat`：fade_in 12 ≈ 200ms
         ("pdscr00.rat", 60, 12, 20, [110, 111, 112], 12),
-        // TITLE `ptscr00.rat`：fade_in 60，定格却是 59（见下一条测试）
-        ("ptscr00.rat", 300, 60, 120, [1, 2, 3], 59),
+        // TITLE `ptscr00.rat`：fade_in 60 —— docs/159 更正后停驻 = fade_in = 60
+        // （旧代码的 59 是早一帧的已知偏差，见 `entry_end_tick_is_each_interfaces_real_fade_in`）
+        ("ptscr00.rat", 300, 60, 120, [1, 2, 3], 60),
     ]
 }
 
@@ -4079,9 +4086,9 @@ fn entry_end_tick_is_each_interfaces_real_fade_in() {
         );
     }
 
-    // TITLE：`ptscr00.rat` 的 fade_in 是 60，但定格钉在 59（`TITLE_REST_TICK`）。
-    // 所以标题的入场门禁比原版**早一帧**（≈16ms）开 —— 这是既有特判带来的
-    // 已知偏差，如实钉在这里，不许当成「有机器码依据的 59」。
+    // TITLE：`ptscr00.rat` 的 fade_in 是 60，docs/159 更正后定格也钉在 60
+    // （旧值 59 让入场门禁比原版早一帧 ≈16ms，已按机器码 `0x62094BB5..0x62094BD2`
+    //  的 `tick 钳到 fade_in` 改回；60 与 59 的可见四边形逐项相同）。
     let title = real_scene(&assets, "ptscr00.rat");
     assert_eq!(
         u32::from(title.rat.fade_in),
@@ -4090,8 +4097,8 @@ fn entry_end_tick_is_each_interfaces_real_fade_in() {
     );
     assert_eq!(
         super::anim::rest_tick_for("ptscr00.rat", &title.rat, &title.table),
-        59,
-        "TITLE 的入场终点是 59（TITLE_REST_TICK 特判），比原版 fade_in 早一帧"
+        60,
+        "TITLE 的入场终点/停驻 tick 必须是它自己的 fade_in = 60（docs/159 更正旧值 59）"
     );
 }
 
@@ -4352,7 +4359,7 @@ fn real_title_logo_movie_takes_over_screen_then_returns_to_title_when_finished()
         !state.movie_active(),
         "构造 SceneState 不自动播：从鉴赏/设置返回标题（adopt_scene）不得重播 LOGO_MOVIE"
     );
-    assert!(!state.sprites().is_empty(), "标题场景本身有可提交的四边形（tick=59）");
+    assert!(!state.sprites().is_empty(), "标题场景本身有可提交的四边形（tick=60）");
 
     assert!(state.start_logo_movie(), "首进标题 director（req[3]==0）必须起 LOGO_MOVIE");
     assert!(state.movie_active());
@@ -4366,11 +4373,11 @@ fn real_title_logo_movie_takes_over_screen_then_returns_to_title_when_finished()
         state.sprites().is_empty(),
         "影片在屏 = 全屏替换：标题 rat 的四边形一个都不许提交"
     );
-    assert_eq!(state.tick_for_test(), 59, "影片在屏时标题 tick 冻结");
+    assert_eq!(state.tick_for_test(), 60, "影片在屏时标题 tick 冻结");
 
     state.advance_by(1.0);
     assert!(state.movie_active(), "1 s 时 gadat100（4.87 s）不该结束");
-    assert_eq!(state.tick_for_test(), 59, "影片在屏时标题 tick 仍冻结（不被 dt 推进）");
+    assert_eq!(state.tick_for_test(), 60, "影片在屏时标题 tick 仍冻结（不被 dt 推进）");
 
     // 再给 4 s：累计 5 s > 146/29.97 = 4.871 s ⇒ 播完，丢掉影片回到标题。
     state.advance_by(4.0);
@@ -4878,12 +4885,23 @@ fn open_adv_overlay_starts_saveload_at_tick_zero_with_entrance_animations() {
         "/// 重扫 11 个存档槽",
     );
     assert!(
-        refresh.contains("let ready = !self.play_anims || self.tick >= self.rest_tick;"),
-        "槽位文字层必须等入场播完（tick>=rest_tick）才 revealed"
+        refresh.contains("None => initial_slot_text_state(self.play_anims, self.tick, self.rest_tick),"),
+        "refresh_slot_text 首次建层必须走 initial_slot_text_state（与测试替身同一公式）"
+    );
+    let initial = slice_between(
+        state_src,
+        "pub(super) fn initial_slot_text_state(",
+        "/// 槽位文字的颜色",
     );
     assert!(
-        refresh.contains("(ready, if !self.play_anims { 0.3 } else { 0.0 })"),
-        "play_anims=true 的入场起点文字层必须是 (false, 0.0)，不能提前淡入"
+        initial.contains("let ready = !play_anims || tick >= rest_tick;"),
+        "槽位文字层必须等入场播完（tick>=rest_tick）才 revealed"
+    );
+    // docs/159：入场起点（tick < rest）必须是 (false, 0.0)；入场播完后才首次建层
+    // = 写盘后的原地重画（原版 sub_415940 `Show(1)` 立即显示）→ (true, 0.3) 满不透明。
+    assert!(
+        initial.contains("(ready, if ready { 0.3 } else { 0.0 })"),
+        "入场起点文字层必须是 (false, 0.0)；tick>=rest 后重建（写盘重画）才直接 (true, 0.3)"
     );
     let advance = slice_between(
         state_src,
@@ -4972,7 +4990,7 @@ fn saveload_entrance_is_identical_from_title_entry_and_in_game_overlay() {
         guard += 1;
         assert!(guard < 1000, "标题入场时间轴没有推进（死循环）");
     }
-    assert_eq!(title.tick_for_test(), 59, "标题定格 59");
+    assert_eq!(title.tick_for_test(), 60, "标题定格 60（docs/159：= fade_in，原 59 早一帧）");
     assert!(!title.playing_for_test());
 
     // 点「读档」（buttonID 2）：路由到 pfscr00.rat，排 Push。
@@ -5151,7 +5169,7 @@ fn title_button_sprites(sprites: &[rt_gfx::SpriteDraw]) -> Vec<&rt_gfx::SpriteDr
 
 /// 断言「这一帧提交的按钮」恰好五枚、全部完整不透明、位置/贴图句柄都对。
 ///
-/// 对应原版标题 `ptscr00.rat` 静止帧（tick 59）：`ptbtn00..04.t32` 五枚按钮在
+/// 对应原版标题 `ptscr00.rat` 静止帧（tick 60 = fade_in；docs/159）：`ptbtn00..04.t32` 五枚按钮在
 /// `(229, 255/293/331/369/407)` 各 182×30，alpha=FF，priority 0x8110（在 ptbase
 /// 0x8000 之后，在 `.prm` 0x8200/0x8201 之前）。
 fn assert_five_opaque_title_buttons(sprites: &[rt_gfx::SpriteDraw], expected_handles: &[u32]) {
@@ -5197,7 +5215,7 @@ fn assert_five_opaque_title_buttons(sprites: &[rt_gfx::SpriteDraw], expected_han
 /// `SceneState::new(loaded, None, true)` → `enter_submode()` → `start_logo_movie()`
 /// → 每帧 `frame_sprites(dt)`（内部 `advance_by` → `prepare_gpu` → `sprites`）。
 /// 这里照同序推进真实 `ptscr00.rat`：LOGO_MOVIE 播完 → 入场从 tick 0 淡入 →
-/// tick 59 停下时这一帧**必须提交五枚完整可见的按钮**。
+/// tick 60 停下时这一帧**必须提交五枚完整可见的按钮**。
 ///
 /// 修的是「标题画面只有底图没有按钮」（用户 2026-12-17 反馈）。无 GPU 夹具断言的是
 /// **提交给渲染器的精灵列表**（句柄/坐标/尺寸/alpha/additive/solid），不是屏幕像素。
@@ -5256,7 +5274,7 @@ fn real_title_after_logo_movie_submits_five_opaque_buttons_at_rest() {
     for _ in 0..120 {
         state.advance_by(1.0 / 60.0);
     }
-    assert_eq!(state.tick_for_test(), 59, "标题应停在静止帧 tick 59（rest_tick）");
+    assert_eq!(state.tick_for_test(), 60, "标题应停在静止帧 tick 60（rest_tick = fade_in）");
     assert!(!state.playing_for_test(), "到静止帧后时间轴必须停住");
     assert!(!state.movie_active());
 
@@ -5264,7 +5282,7 @@ fn real_title_after_logo_movie_submits_five_opaque_buttons_at_rest() {
     assert_five_opaque_title_buttons(&sprites, &expected);
     assert!(
         sprites.iter().all(|s| s.solid.is_none()),
-        "tick 59 时 .prm 全透明（pteff02 的 A 到 tick 83 仍为 0），不该提交实心遮罩压住按钮"
+        "tick 60 时 .prm 全透明（pteff02 的 A 到 tick 83 仍为 0），不该提交实心遮罩压住按钮"
     );
     assert_eq!(sprites.len(), 6, "静止帧恰好 6 枚：ptbase + 5 枚按钮");
 }
@@ -5272,9 +5290,9 @@ fn real_title_after_logo_movie_submits_five_opaque_buttons_at_rest() {
 /// ★ 核心回归（`enter_title(..., play_logo_movie=false)` 路径）：ESC 菜单 GoTitle /
 /// `\Exit(4)` 回标题时**不播 LOGO_MOVIE**，直接 `SceneState::new(loaded, None, true)`
 /// → `enter_submode()` → `prepare_gpu()` → 每帧 `frame_sprites`。
-/// 这条路径没有「影片结束回调」可以依赖：入场必须从 tick 0 自己推进到 59。
+/// 这条路径没有「影片结束回调」可以依赖：入场必须从 tick 0 自己推进到 60。
 /// 另外钉住入场期的两个语义：
-/// * tick 0..59 期间 `entrance_in_progress()` 为真 → 点击被吞（与 `SetEffect(1)` 一致）；
+/// * tick 0..60 期间 `entrance_in_progress()` 为真 → 点击被吞（与 `SetEffect(1)` 一致）；
 /// * 按钮在 tick 41 之后逐枚淡入（不是一开始就全不透明，也不是永远不出现）。
 #[test]
 fn real_title_enter_title_without_logo_movie_shows_five_buttons_after_entrance() {
@@ -5322,7 +5340,7 @@ fn real_title_enter_title_without_logo_movie_shows_five_buttons_after_entrance()
     for _ in 0..120 {
         state.advance_by(1.0 / 60.0);
     }
-    assert_eq!(state.tick_for_test(), 59);
+    assert_eq!(state.tick_for_test(), 60);
     assert!(!state.playing_for_test());
     assert!(!state.entrance_in_progress_for_test(), "到静止帧后点击应恢复");
     let sprites = state.sprites();
@@ -6487,6 +6505,390 @@ fn saveload_rescan_after_save_keeps_slot_summaries() {
     assert_eq!(
         after, before,
         "rescan 后副标题必须保留（不能变成只剩 第 N 章）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------- docs/159：界面转场审计「留待」项 ----------------
+
+/// ★ docs/159 §5：TITLE 的停驻 tick 必须是真实 `.rat` 头的 `fade_in` = 60（不是旧特判 59），
+/// 且改到 60 **不改变静止画面**：`plan_frame(ptscr00, 59)` 与 `plan_frame(ptscr00, 60)`
+/// 的完整 ScenePlan（贴图表 + 已排序四边形）逐项相同。
+///
+/// 原版依据：`CGRatObj::Update` `0x62094BB5..0x62094BD2` 在 `tick + step >= fade_in` 时
+/// 把 tick 钳到 `fade_in`（`ptscr00.rat` 实测 60）、置停驻位 `0x04`、`0x62094D16` 解禁
+/// 按钮管理器并 `PostMessageA(0x4845)`。旧代码把标题钉在 59（最后一个按钮到 255 的帧）
+/// 让入场门禁早了一帧；60 帧时 `pteff03`（t=59 已是 00）与五枚按钮（59 已全 FF，
+/// 平台持续到 61/65/69/73/77）与 59 完全相同。
+///
+/// 变异：把 `anim.rs` 的 `TITLE_REST_TICK` 改回 59 ⇒ 本条红（rest/fade_in 断言、门禁边界）。
+#[test]
+fn title_rest_tick_is_real_fade_in_60_and_plan_matches_tick_59() {
+    let Some(assets) = real_assets() else { return };
+    let scene = real_scene(&assets, "ptscr00.rat");
+    assert_eq!(u32::from(scene.rat.fade_in), 60, "ptscr00.rat 头 fade_in 实测 60");
+    assert_eq!(
+        super::anim::rest_tick_for("ptscr00.rat", &scene.rat, &scene.table),
+        60,
+        "标题停驻 tick = 自己的 fade_in = 60（不是旧特判 59）"
+    );
+    let plan_59 = plan_frame(&scene.rat, 59, &scene.table);
+    let plan_60 = plan_frame(&scene.rat, 60, &scene.table);
+    assert_eq!(
+        plan_59, plan_60,
+        "tick 59 与 60 的 ScenePlan 必须逐项相同（改停驻帧不改静止画面）"
+    );
+    let visible: Vec<&rt_rat_scene::SceneQuad> = plan_60.visible_quads().collect();
+    let opaque_buttons: Vec<i32> = visible
+        .iter()
+        .filter_map(|q| {
+            let obj = scene.rat.objects().get(q.source_object)?;
+            (obj.button_id > 0 && q.alpha == 255).then_some(obj.button_id)
+        })
+        .collect();
+    assert_eq!(
+        opaque_buttons,
+        vec![1, 2, 3, 4, 5],
+        "tick 60 静止帧五枚标题按钮全部不透明"
+    );
+    assert!(
+        visible.iter().all(|q| q.solid.is_none()),
+        "tick 60 时不该有可见的纯色遮罩（pteff01 从 50 起 00、pteff02 到 83 才变黑）"
+    );
+    // 门禁：59 还在入场；60（= fade_in）解禁 —— 与 `SetEffect(1)`/`Update` 同一条边界。
+    assert!(super::anim::entrance_in_progress(true, 59, 60));
+    assert!(!super::anim::entrance_in_progress(true, 60, 60));
+
+    // 行为层：真实 `ptscr00.rat` 从 tick 0 播到自然停驻就是 60，停驻后画面 == play=false 定格帧。
+    let mut live = super::state::SceneState::new(real_scene(&assets, "ptscr00.rat"), None, true);
+    live.enter_submode();
+    let mut guard = 0;
+    while live.entrance_in_progress() {
+        live.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 300, "标题入场没有推进（死循环）");
+    }
+    assert_eq!(live.tick_for_test(), 60, "自然停驻 tick = 60");
+    assert!(!live.playing_for_test(), "停驻后不再推进");
+    let frozen =
+        super::state::SceneState::new(real_scene(&assets, "ptscr00.rat"), None, false).sprites();
+    assert_eq!(
+        plain_layer_keys(&live.sprites()),
+        plain_layer_keys(&frozen),
+        "播到 rest=60 的静止帧与定格预览（play=false）逐项相同"
+    );
+}
+
+/// ★ docs/159 §1：SAVELOAD 写盘确认后**原地重画**，不换场、不重播入场、不交任何退出包。
+///
+/// 原版证据：
+/// * `sub_414A70`（SAVELOAD OnUpdate，`0x414A70`）：`[this+0x1C] & 2` → 清 bit → 若弹窗结果
+///   `+0xC == 1` → `[this+0x1C] & 1`（存档模式）走 `0x414A8F call 0x415CB0`，否则读档 `sub_415B00`；
+///   随后照常 `CGMan::UpdateObjects`（`0x414ACF`）—— 主 `.rat` 的时间轴不重置、不退场。
+/// * `sub_415CB0`（`0x415CB0..0x415EBA`）：写存档槽；只调 `sub_415940`（`CloseGObj` 旧文字 →
+///   `CreateTextObj` 新文字）与 `CGMan::Show(..., 1)`；**没有** `SetEffect(1/2)`、**没有**
+///   写场景请求 `{type,sub,stage,payload}`、**没有**改节点 state。
+/// * `sub_415940`（`0x415940..0x415AF6`）：只 `CloseGObj/CreateTextObj/Show(...,0)/GetRect/Move`
+///   → 新文字立即显示；`CGMan::Show`（`Iks2DGrp.dll` `0x62089020`）只是把按钮/对象的
+///   可见位设成 `a3`，不涉及 `SetEffect`。
+/// ⇒ 写盘后原版仍停在同一个 SAVELOAD director（`pfscr10.rat` 静止帧），只把该槽文字对象换新。
+///
+/// 我方：`DialogAction::SaveSlot` → `back_to_saveload_scene(Save)` 在「还在这张
+/// `pfscr10.rat`」分支原地 `rescan_slots()`（docs/151 已保留 summary）；`rescan_slots`
+/// 置 `slot_text = None` → 下一帧 `refresh_slot_text` 以 `tick >= rest_tick` 重建为
+/// 满不透明 `(revealed=true, fade_secs=0.3)`（docs/159 改，原版 `Show(1)` 立即显示）。
+///
+/// 变异：① 让 `back_to_saveload_scene` 在已在本场景时仍 `Replace`/`Pop`（排 pending）⇒
+/// 「不得排换场」断言红；② `refresh_slot_text` 改回重建仍 `fade_secs=0.0` ⇒ 文字层 alpha 断言红
+/// （两处见 docs/159 变异表）。
+#[test]
+fn saveload_save_confirm_refreshes_in_place_without_replaying_entrance() {
+    use super::dialog::{DialogAction, DialogResolution};
+    use super::saveload;
+    use super::state::SceneState;
+
+    let Some(assets) = real_assets() else { return };
+    let dir = layer2_dir("saveload_save_in_place_no_replay");
+
+    let mut state = SceneState::new(real_scene(&assets, "pfscr10.rat"), None, true)
+        .with_save_dir(&dir)
+        .with_silent_audio();
+    state.push_history_for_test("ptscr00.rat");
+    state.enter_submode();
+    let mut guard = 0;
+    while state.entrance_in_progress() {
+        state.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 200, "SAVELOAD 入场没有推进（死循环）");
+    }
+    assert_eq!(state.tick_for_test(), 17, "入场播完停在 rest_tick=17");
+    assert!(!state.playing_for_test(), "入场播完已停驻");
+    assert_eq!(state.slot_table().map(|t| t.occupied_count()), Some(0));
+    let before_layers = plain_layer_keys(&state.sprites());
+    assert!(!before_layers.is_empty(), "静止帧应有底图/按钮图层");
+
+    // 写盘用的完整进度快照：章节 1 / 副标题索引 10 / 场景号 102。
+    let snapshot = saveload::make_minimal_progress_snapshot(
+        saveload::now_as_save_time(),
+        2,
+        fmt_save::SaveProgressMark {
+            chapter: 1,
+            summary_key: 10,
+            scene_no: 102,
+        },
+        &[1, 5, 9, 300],
+    );
+    state.set_save_snapshot(snapshot);
+
+    // 弹窗确认（原版：DIALOG 自己播完 SetEffect(2) → SAVELOAD 的 Update 看到结果 1 →
+    // 存档模式走 sub_415CB0；这里直接打 apply_pending 收尾后调用的同一入口）。
+    state.apply_dialog_resolution_modal(DialogResolution::Confirmed(DialogAction::SaveSlot {
+        slot: 0,
+        overwrite: false,
+    }));
+
+    let loaded = saveload::load_slot(&dir, 0).expect("写盘应成功且能读回");
+    assert_eq!(loaded.slot, 0);
+
+    // ---- ① 原地刷新：不排 Pop/Replace、不进退场、不交包、tick 不回 0 ----
+    assert_eq!(state.scene_name(), "pfscr10.rat", "仍是同一张 SAVELOAD 场景");
+    assert_eq!(
+        state.pending_jump_for_test(),
+        None,
+        "写盘后不得排 Pop/Replace（那会加载新 .rat 从 0 重播入场）"
+    );
+    assert!(!state.is_fading_out(), "写盘后不得播 SetEffect(2) 退场");
+    assert!(
+        !state.is_fading_out_to_exit(),
+        "写盘后不得借退出淡出通道（pending_exit）"
+    );
+    assert_eq!(state.tick_for_test(), 17, "原地刷新：tick 仍是 rest=17，不是 0");
+    assert!(!state.playing_for_test(), "原地刷新：时间轴不重新推进");
+    assert!(state.play_anims_for_test(), "play_anims 不变（没有新 .rat）");
+    assert!(!state.entrance_in_progress(), "不得重播入场");
+    assert!(!state.take_exit_request(), "写盘不置退出位");
+    assert!(!state.take_new_game_request(), "写盘不置新游戏位");
+    assert!(state.take_loaded_save().is_none(), "写盘不交读档包");
+    assert_eq!(
+        state.history_for_test(),
+        ["ptscr00.rat".to_owned()].as_slice(),
+        "历史栈不变（没有换场）"
+    );
+    assert_eq!(
+        plain_layer_keys(&state.sprites()),
+        before_layers,
+        "普通图层与写盘前逐项相同（没有从 tick 0 重播的入场帧）"
+    );
+    // 再推一帧：仍停驻、无换场（没有隐藏的延迟 Pop）。
+    state.advance_by(1.0 / 60.0);
+    assert_eq!(state.tick_for_test(), 17, "推进一帧后仍停驻在 rest");
+    assert_eq!(state.pending_jump_for_test(), None);
+    assert!(!state.is_fading_out());
+
+    // ---- ② 新槽出现在重扫后的表里，副标题保留（docs/151），文字层被重画 ----
+    let table = state.slot_table().expect("rescan 后仍有 11 槽表");
+    assert_eq!(table.occupied_count(), 1, "新写的槽 0 已在表里");
+    let meta = table.slot(0).expect("槽 0 非空");
+    if assets.read_path("SaveLoad.tbl").is_ok() {
+        assert!(!meta.summary.is_empty(), "重扫保留 SaveLoad.tbl 的章节副标题");
+    }
+    state.build_slot_overlay();
+    if state.slot_glyphs() == 0 && assets.read_path("SaveLoad.tbl").is_ok() {
+        // 系统字库不可用时允许为 0（静默降级），但本机有字库时应画出了字。
+        eprintln!("note: 无系统字库，跳过字形数断言");
+    }
+    // 写盘后 slot_text 被清空 → 下一帧 refresh_slot_text 在 tick=17>=rest 重建。
+    // 无 GPU 用同公式的 helper 模拟这一步：必须立即满不透明（原版 Show(1)，非 300ms 淡入）。
+    state.attach_slot_text_layer_for_test(rt_gfx::TextureId(4242));
+    let frame = state.sprites();
+    let text = frame
+        .iter()
+        .find(|s| s.texture == rt_gfx::TextureId(4242))
+        .expect("重建后的槽位文字层必须立刻提交（revealed=true）");
+    assert_eq!(
+        text.alpha, 255,
+        "写盘后重画的文字层必须立即满不透明（原版 Show(1)；不能重新从 0 淡入 300ms）"
+    );
+    state.advance_by(1.0 / 60.0);
+    let frame2 = state.sprites();
+    let text2 = frame2
+        .iter()
+        .find(|s| s.texture == rt_gfx::TextureId(4242))
+        .expect("文字层保持可见");
+    assert_eq!(text2.alpha, 255, "推进一帧后文字仍满不透明");
+    assert_eq!(state.tick_for_test(), 17, "文字层重画不影响主 .rat 时间轴");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ★ docs/159 §2：GoTitle 确认**跳过模态自身 `SetEffect(2)` 淡出**是原版特例
+/// （`sub_40DE20` `0x40DE7A..0x40DEAF` 直接写 `{8,1,1,1}` 并 `ret`）；其余对话框与
+/// GoTitle 的取消仍走 `0x40DE5F` 的 `SetEffect(2)`（`fade_out=20`）。
+///
+/// 变异：把 `skips_modal_fade_out` 的 `kind == Some(GoTitle)` 去掉或改成恒 false/true ⇒
+/// 下面的分类断言红（GoTitle 确认若走淡出 → 断言红；GoNext 确认若跳过 → 断言红）。
+#[test]
+fn go_title_confirm_skips_modal_fade_out_but_cancel_and_other_dialogs_do_not() {
+    use super::dialog::{DialogAction, DialogKind, DialogResolution};
+    use super::state::skips_modal_fade_out;
+
+    let title_confirm = DialogResolution::Confirmed(DialogAction::ReturnToTitle);
+    assert!(
+        skips_modal_fade_out(&title_confirm, Some(DialogKind::GoTitle)),
+        "GoTitle 确认（0x40DE75 payload 4 + 按钮 110）必须跳过模态淡出"
+    );
+    assert!(
+        !skips_modal_fade_out(&title_confirm, Some(DialogKind::GoNext)),
+        "GoNext 确认（payload 5）不走 GoTitle 特例 → 必须播完 SetEffect(2)"
+    );
+    assert!(
+        !skips_modal_fade_out(&title_confirm, Some(DialogKind::Load)),
+        "Load 对话框（payload 1）必须播完 SetEffect(2)"
+    );
+    assert!(
+        !skips_modal_fade_out(&title_confirm, Some(DialogKind::Overwrite)),
+        "覆盖确认（payload 3）不是 GoTitle"
+    );
+    assert!(
+        !skips_modal_fade_out(&title_confirm, Some(DialogKind::Save)),
+        "空槽存档确认（payload 6）不是 GoTitle"
+    );
+    assert!(
+        !skips_modal_fade_out(&title_confirm, Some(DialogKind::Exit)),
+        "退出确认（payload 2）不是 GoTitle"
+    );
+    assert!(
+        !skips_modal_fade_out(&title_confirm, None),
+        "没有 pending_dialog 类型时不得跳过淡出"
+    );
+    let cancel = DialogResolution::Cancelled {
+        return_scene: super::DEFAULT_TITLE_SCENE.to_owned(),
+    };
+    assert!(
+        !skips_modal_fade_out(&cancel, Some(DialogKind::GoTitle)),
+        "GoTitle 的取消（111）走 0x40DE5F 的 SetEffect(2)，不跳过"
+    );
+    let next_confirm = DialogResolution::Confirmed(DialogAction::GoNext);
+    assert!(!skips_modal_fade_out(&next_confirm, Some(DialogKind::GoNext)));
+
+    // 源码护栏：`handle_modal_input` 必须真的用这条判据，不许再内联一份/漏掉 GoTitle。
+    let src = include_str!("state.rs");
+    let handler = slice_between(src, "fn handle_modal_input(", "pub(super) fn handle(");
+    assert!(
+        handler.contains("let skip_modal_fade = skips_modal_fade_out("),
+        "handle_modal_input 必须调用 skips_modal_fade_out（单点判据）"
+    );
+    assert!(
+        handler.contains("if !skip_modal_fade && self.play_anims && modal.fade_out_target > modal.rest_tick {"),
+        "只有 !skip_modal_fade 才播模态 SetEffect(2) 淡出；GoTitle 确认当帧直接 apply_dialog_resolution_modal"
+    );
+    let helper = slice_between(
+        src,
+        "pub(super) fn skips_modal_fade_out(",
+        "/// 变体贴图的目标尺寸",
+    );
+    assert!(
+        helper.contains("DialogResolution::Confirmed(DialogAction::ReturnToTitle)")
+            && helper.contains("kind == Some(DialogKind::GoTitle)"),
+        "判据 = GoTitle 确认(ReturnToTitle)；取消/其它业务动作一律不跳过"
+    );
+}
+
+/// ★ docs/159 §3：从子界面（CONFIG）返回标题时，标题**重新从 tick 0 播入场**
+/// （旧 docs/117 把它列为「可能的方向③差异，未证」；本轮按原版机器码证实）。
+///
+/// 原版依据：
+/// * 标题按钮 3（CONFIG）→ `sub_41B060` `18603` 分支：`this+28 |= 0x80000` →
+///   `sub_41ACE0`（`SetEffect(2)` 淡出标题 `.rat` + 停 BGM）→ `0x20000|0x10000000`；
+///   淡出播完 `18501` + `IsShow==0` → `sub_41AD20(this,3)` 写 `{14,2,1,0}`（sub=2 → `0x405C70`
+///   把 CONFIG 节点压在标题节点之上，**不清栈**）。
+/// * CONFIG 关闭：`sub_40D310` 按钮 42/43 → `SetEffect(2)` 淡出；`sub_40D290` 在 `18501`+
+///   `IsShow==0` 时写回设置、置 `[node+16]=5`（弹栈）。`sub_404B20` `case 5`（`0x404Bxx`）
+///   弹出后把新栈顶（标题节点）的 `stage==4` 改回 3 并调它的 Update —— **不调 Init**，
+///   所以标题的 `CGRatObj` 还是刚淡出完（隐藏）的那一个。
+/// * 标题 Update `sub_41A970`（`0x41A970`）：`flags & 0x40000`（换场请求已发）且
+///   `flags & 0x80000`（CONFIG 返回）→ 清 0x80000 → 取 `CGMan::IsShow(title rat)`：
+///   此时为假（已淡出）→ `0x41AAxx call 0x41ACA0`：`CGMan::SetEffect(rat, 1, 0,0,0)`
+///   （`0x41ACA0` 第一句）→ **tick 归 0，重播 `SetEffect(1)` 入场**，并重起标题 BGM。
+/// * 从 ALBUM 返回（`{15,1,1,0}` sub=1 会清栈）与 GoTitle / `\Exit(4)` 回标题都是新建
+///   标题节点 → `sub_41A470` Init → `CGMan::OpenGObj(ptscr00)` → 无参 `SetEffect(1)` 同样从 0 播。
+///
+/// 我方 `adopt_scene(Pop)`/`enter_title` 都 `SceneState::new(..., play=true)` → tick=0 重播，
+/// 观感与原版一致（不是差异）。本条用真实 `.rat` 走一遍标题 → CONFIG → 回标题。
+#[test]
+fn returning_from_config_to_title_replays_title_entrance_from_tick_zero() {
+    use super::state::{JumpKind, SceneState};
+
+    let Some(assets) = real_assets() else { return };
+    let dir = layer2_dir("title_return_replays_entrance");
+
+    let mut state = SceneState::new(real_scene(&assets, "ptscr00.rat"), None, true)
+        .with_save_dir(&dir)
+        .with_silent_audio();
+    state.enter_submode();
+    let mut guard = 0;
+    while state.entrance_in_progress() {
+        state.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 300, "标题入场没有推进（死循环）");
+    }
+    assert_eq!(state.tick_for_test(), 60, "标题停驻 tick = fade_in = 60");
+    let title_rest_layers = plain_layer_keys(&state.sprites());
+
+    // 标题 → CONFIG：buttonID 3 → `poscr01.rat`（原版 sub_41AD20 case 3 = {14,2,1,0}）。
+    assert!(state.select_button_for_test(3), "标题场景应有按钮 3（设置）");
+    state.confirm();
+    assert_eq!(
+        state.pending_jump_for_test(),
+        Some("poscr01.rat"),
+        "标题按钮 3 必须路由到 CONFIG 场景"
+    );
+    state.clear_pending_for_test();
+    state.adopt_scene(real_scene(&assets, "poscr01.rat"), JumpKind::Push);
+    assert_eq!(state.scene_name(), "poscr01.rat");
+    assert_eq!(
+        state.history_for_test(),
+        ["ptscr00.rat".to_owned()].as_slice(),
+        "Push 后标题在历史栈里（原版 `0x405C70` 把 CONFIG 节点压在保留的标题节点上）"
+    );
+    // CONFIG 自己的入场照播（0 → fade_in 27）。
+    let mut guard = 0;
+    while state.entrance_in_progress() {
+        state.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 300, "CONFIG 入场没有推进（死循环）");
+    }
+    assert_eq!(state.tick_for_test(), 27, "CONFIG 停驻在 fade_in=27");
+
+    // 子界面关闭 → 回标题（本移植 PendingJump::Pop；原版 CONFIG 节点 state=5 弹栈后
+    // 标题 Update 走 sub_41A970 → sub_41ACA0 SetEffect(1)）。
+    state.clear_pending_for_test();
+    state.adopt_scene(real_scene(&assets, "ptscr00.rat"), JumpKind::Pop);
+    assert_eq!(state.scene_name(), "ptscr00.rat");
+    assert!(
+        state.history_for_test().is_empty(),
+        "Pop 弹出子界面，历史栈回到空（标题是根）"
+    );
+    assert_eq!(state.tick_for_test(), 0, "回标题必须从 tick 0 重播入场（原版 SetEffect(1)）");
+    assert!(state.playing_for_test(), "回标题后时间轴重新推进");
+    assert!(state.play_anims_for_test(), "回标题仍启用进退场动画");
+    assert!(state.entrance_in_progress(), "回标题的入场门禁同样生效");
+    assert_ne!(
+        plain_layer_keys(&state.sprites()),
+        title_rest_layers,
+        "回标题第一帧是入场帧，不是静止帧"
+    );
+    let mut guard = 0;
+    while state.entrance_in_progress() {
+        state.advance_by(1.0 / 60.0);
+        guard += 1;
+        assert!(guard < 300, "回标题入场没有推进（死循环）");
+    }
+    assert_eq!(state.tick_for_test(), 60, "回标题后同样停在 fade_in=60");
+    assert_eq!(
+        plain_layer_keys(&state.sprites()),
+        title_rest_layers,
+        "重播结束回到同一张静止帧"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

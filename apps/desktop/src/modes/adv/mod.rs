@@ -1617,6 +1617,11 @@ struct AdvScene {
     auto_speed: AutoSpeed,
     /// 从 `GAS1` / `GameData+0x04..+0x10` 同步的运行期设置。
     runtime_config: RuntimeConfig,
+    /// 原版配置块 `config[6]`（`*(game+776)+24` = GAS1 `unknown_18`）≠ 0：
+    /// **BGM 静音开关**。由 [`Self::apply_runtime_config`] 从 `GasSettings::unknown_18`
+    /// 更新；地图 BGM 起播（`0x40ED80` / `sub_412470`）与静音停播
+    /// （`sub_4055D0 → sub_4035A0`）都看这一位（docs/156）。
+    bgm_muted: bool,
     /// 跨 Title ↔ ADV ↔ SAVELOAD 生命周期的完整进度状态（`SaveData`）。
     save_data: progress::SaveData,
     /// 暂停菜单确认换场后排队的场景请求（由 `AdvSession::take_scene_request` 消费）。
@@ -2573,6 +2578,7 @@ impl AdvScene {
             auto_mode: false,
             auto_speed: runtime_config.auto_speed,
             runtime_config,
+            bgm_muted: false,
             save_data: progress::SaveData::default(),
             menu_request: None,
             auto_left_ms: None,
@@ -2729,6 +2735,19 @@ impl AdvScene {
         self.auto_speed = cfg.auto_speed;
         self.typing.set_speed(cfg.text_speed);
         self.runtime_config = cfg;
+        // `config[6]` = GAS1 `unknown_18` = BGM 静音开关（`title/config/mapping.rs` 的 `Bgm`）。
+        // 地图 BGM 的起播/停播/菜单返回重播都读这一位（docs/156）。
+        self.bgm_muted = settings.unknown_18 != 0;
+        // 原版配置应用 `sub_4055D0 → sub_4035A0(B)`：`config[6] != 0` → CloseWave **立即**关掉
+        // 在播的 BGM（不等回 map 的下一帧）。暂停菜单/标题 CONFIG 里把 BGM 静音就在此刻停；
+        // 取消静音这里只 SetVolume，不重播（重播只在 `sub_412470` 的菜单返回，见 sync_map_bgm）。
+        if self.bgm_muted && self.map.as_ref().is_some_and(|m| m.in_menu()) {
+            if let Some(ch) = self.driver.audio_mut() {
+                if ch.is_bgm_playing() {
+                    ch.stop_bgm();
+                }
+            }
+        }
     }
 
     fn take_scene_request(&mut self) -> Option<crate::modes::router::SceneRequest> {
@@ -3753,6 +3772,20 @@ impl AdvScene {
     /// 这里只读真资产 + 图像头（无 GPU），失败时**明确日志并返回 false**；调用方会在
     /// 同一帧继续 `advance()`（退回旧的「留在 ADV 继续取指」行为，绝不卡死）。
     fn start_map(&mut self) -> bool {
+        self.start_map_with_block(None, "\\Exit(1)")
+    }
+
+    /// docs/158：**读档回地图**（原版 `sub_416030` → `sub_40B210(snapshot[452], 1, 1)` →
+    /// 请求 `{type=5, sub=1, stage=1, payload=1}` → `sub_40EB70` Init 的 payload!=0 分支）。
+    ///
+    /// 快照尾部 `[452] == 5` 时，`node+4964`（当前块）取 `snapshot[456]` 而不是 `state[3]`。
+    /// 只有调用方已经确认 `tail[0] == 5` 才可调本函数。
+    fn enter_map_from_saved_tail(&mut self) -> bool {
+        let block = self.driver.save_mirror().tail_u32()[1];
+        self.start_map_with_block(Some(block), "读档回地图(payload!=0)")
+    }
+
+    fn start_map_with_block(&mut self, forced_block: Option<u32>, why: &str) -> bool {
         let Some(assets) = self.assets.as_ref() else {
             eprintln!(
                 "  [地图] \\Exit(1) 要进 map（type 5），但没有资源入口 —— 留在 ADV 继续（退回旧行为）"
@@ -3768,12 +3801,27 @@ impl AdvScene {
         //   一直活着，直接取低字节即可。
         let snapshot = crate::modes::map::MapSnapshot {
             char_slots: self.driver.char_fallback_slots(),
+            // ★ 快照 +352 = VM `w010`（`sub_40ED80` @ 0x40EF3A 读 [esp+0x294]）：地图 BGM 的
+            // `adv_sound.tbl [ADV_BGM]` ordinal key（低 16 位）。真数据 0220.scn 末尾
+            // `w010 = 41` → BGM_A20.wav；1040/1048 `w010 = 026` → BGM_A07.wav（docs/156）。
+            bgm_id: (self.driver.var("w010") & 0xffff) as u16,
         };
-        match crate::modes::map::MapScene::open_snapshot(assets, state28, clock, &flags, snapshot) {
+        // `sub_40EB70`：payload!=0 → `node+4964 ← snapshot[456]`；否则 `← state[3]`。
+        let shown_block = forced_block.unwrap_or(state28[3]);
+        let opened = match forced_block {
+            Some(block) => crate::modes::map::MapScene::open_snapshot_in_block(
+                assets, state28, block, clock, &flags, snapshot,
+            ),
+            None => crate::modes::map::MapScene::open_snapshot(
+                assets, state28, clock, &flags, snapshot,
+            ),
+        };
+        match opened {
             Ok(mut m) => {
                 // 原版 `sub_4121F0` 读 `*(game+776)+8`（= GAS1 `unknown_00[2]`）：==0 时淡变/淡出
                 // 都退化为 1ms。我方 `runtime_config.skip_transitions` 就是该位的读取结果。
                 m.set_skip_transitions(self.runtime_config.skip_transitions);
+                m.set_bgm_muted(self.bgm_muted);
                 let active = m
                     .rows()
                     .iter()
@@ -3781,17 +3829,20 @@ impl AdvScene {
                     .filter(|(i, r)| r.is_some() && m.is_enabled(4 + i))
                     .count();
                 println!(
-                    "  [地图] \\Exit(1) → map（原版请求 {{5,1,1,0}}）：state[0]={} → tbi_{:02}.tbl；state[3]={} → BLOCK{}；{} 个事件按钮有效；时钟 {:02}:{:02}:{:02}",
+                    "  [地图] {why} → map（原版请求 {{5,1,1,payload}}）：state[0]={} → tbi_{:02}.tbl；[456]/state[3]={} → BLOCK{}；{} 个事件按钮有效；时钟 {:02}:{:02}:{:02}",
                     state28[0],
                     state28[0],
-                    state28[3],
-                    state28[3] + 1,
+                    shown_block,
+                    shown_block + 1,
                     active,
                     clock.day,
                     clock.hour,
                     clock.minute
                 );
                 self.map = Some(m);
+                // 原版 `0x40ED80` 12010-12019：Init 时 `!config[6]` 且 `w010` 查到曲目 →
+                // 停旧 BGM、开新 wave、PlayWave(loop)。宿主把队列落到共享 BGM 通道并回写真实状态。
+                self.sync_map_bgm();
                 true
             }
             Err(why) => {
@@ -3818,6 +3869,76 @@ impl AdvScene {
                 MapSound::Confirm => sfx.play_confirm(),
             }
         }
+    }
+
+    /// 地图 BGM 宿主接线（原版 `this+16` = `*(game+820)` 共享 BGM 包装，docs/156）：
+    ///
+    /// 1. 把 `config[6]`（[`Self::bgm_muted`]）同步进地图；静音时按
+    ///    `sub_4055D0 → sub_4035A0` 关闭正在播的 BGM（静音 = 停播，不是音量拉到 0）；
+    /// 2. 菜单挂起中（`MapScene::in_menu`）→ 首次回到地图那一刻跑 `sub_412470`：
+    ///    仅 `4417==1 && config[6]==0`（Esc 时静音、菜单里取消静音）才重排 Play；
+    /// 3. 消费 `MapScene::drain_bgm_ops()`：`Play{id,file,fade_out_ms}` → 先停旧 BGM 槽，
+    ///    再 `ChannelSet::play_map_bgm(id, fade_out_ms)`（与 ADV `\Bgm` 共用一个 BGM 槽）；
+    ///    `FadeOut`/`Stop` → 非阻塞 `stop_bgm()`（线程按起播时记下的 200/1ms 淡出）；
+    /// 4. 把 `ChannelSet::is_bgm_playing()` 的真实状态回写 `set_bgm_playing`
+    ///    （无音频通道 / 播放失败 / 静音 → false，所以 4417 只在真的在播时置位）。
+    fn sync_map_bgm(&mut self) {
+        let muted = self.bgm_muted;
+        let Some(m) = self.map.as_mut() else { return };
+        m.set_bgm_muted(muted);
+        // 原版 `sub_4035A0(B)`：config[6]!=0 → CloseWave（在播的 BGM 被关掉）。
+        if muted {
+            if let Some(ch) = self.driver.audio_mut() {
+                if ch.is_bgm_playing() {
+                    ch.stop_bgm();
+                }
+            }
+        }
+        // 原版 `sub_412470`：菜单返回（主相位 3 → 旧相位）只在此时检查一次。
+        if m.in_menu() {
+            let _ = m.on_menu_return(muted);
+        }
+        // 原版 `0x40ED80` 的 Init 起播（只第一次生效）。
+        m.begin_initial_bgm();
+        for op in m.drain_bgm_ops() {
+            use crate::modes::map::MapBgmOp;
+            match op {
+                MapBgmOp::Play {
+                    id,
+                    file,
+                    fade_out_ms,
+                } => {
+                    if let Some(ch) = self.driver.audio_mut() {
+                        if ch.is_bgm_playing() {
+                            ch.stop_bgm();
+                        }
+                        ch.play_map_bgm(id, fade_out_ms);
+                    }
+                    println!(
+                        "  [地图] BGM 起播：w010={id} → ADV_BGM[{id}] = {file}（loop；淡出 {fade_out_ms}ms；config[6]={muted}）"
+                    );
+                }
+                MapBgmOp::FadeOut { .. } => {
+                    // 原版 `sub_403540(B, sub_4121F0(200))`：SetFadeOut → 线程按 Play 时
+                    // 记下的 fade_out_ms 在后台淡出；不做同步 join（docs/142）。
+                    if let Some(ch) = self.driver.audio_mut() {
+                        if ch.is_bgm_playing() {
+                            ch.stop_bgm();
+                        }
+                    }
+                }
+                MapBgmOp::Stop => {
+                    // 原版 `sub_403490` StopWave + `sub_4034B0` CloseWave（fade 已结束）。
+                    if let Some(ch) = self.driver.audio_mut() {
+                        if ch.is_bgm_playing() {
+                            ch.stop_bgm();
+                        }
+                    }
+                }
+            }
+        }
+        let playing = !muted && self.driver.audio().is_some_and(|c| c.is_bgm_playing());
+        m.set_bgm_playing(playing);
     }
 
     /// 把 [`crate::modes::map::MapOutcome`] 落到 ADV 侧：选事件 / Esc / 无动作。
@@ -3872,12 +3993,25 @@ impl AdvScene {
     /// 菜单关闭后 `self.map` 原样还在（菜单是叠在地图上的覆盖层）。
     fn open_menu_from_map(&mut self) {
         self.auto_left_ms = None;
+        // ★ docs/158：原版 `sub_412290`（map Esc）先把快照尾部写成
+        // `[5, 当前地图块 node+4964]` 再发 `{16,3,1,7}`。这样从该菜单保存的档
+        // 尾部是 `[5, block]`；读档时 `sub_416030` 发 `{5,1,1,1}`，map Init
+        // `sub_40EB70` 在 payload!=0 时把 `node+4964` 设为 `snapshot[456]`。
+        if let Some(m) = self.map.as_ref() {
+            self.driver.note_map_esc(m.block());
+        }
         self.menu_open = true;
         self.menu.request_open();
         // 消费掉地图的 `Menu` 结论：菜单关掉后地图回到可交互状态（否则下一次
         // 方向键会被「已决策」的 MapScene 原样回成 Menu，菜单又会弹开）。
         if let Some(m) = self.map.as_mut() {
             m.clear_outcome();
+            // 原版 `sub_412290` 的 `this+4417 = config[6] != 0`（Esc 时是否静音）：
+            // 挂起期间复用 4417 记住这一位，菜单关闭后 `sub_412470` 才据此决定
+            // 「Esc 时静音、菜单里取消静音 → 重开 BGM」。Esc 本身**不停/不淡出**
+            // 正在播的 BGM（0x412290..0x41246F 没有任何 sub_4034xx 调用；暂停菜单
+            // 也没有自己的 BGM）。详见 docs/156。
+            m.on_menu_open(self.bgm_muted);
         }
         println!("  [地图] Esc → 暂停菜单（原版请求 {{16,3,1,7}}；菜单关闭后回地图）");
     }
@@ -4163,6 +4297,10 @@ impl AdvScene {
                 }
                 None => crate::modes::map::MapOutcome::None,
             };
+            // 地图 BGM：消费 tick 产生的 Play/FadeOut/Stop、跑菜单返回的 sub_412470 检查、
+            // 并把真实通道状态回写 `bgm_playing`（docs/156）。必须在 `apply_map_outcome`
+            // 之前：Selected 时 `accept_map_selection` 会把 map 取走出栈。
+            self.sync_map_bgm();
             self.apply_map_outcome(outcome);
             return;
         }
@@ -4205,12 +4343,22 @@ impl AdvScene {
         // # 为什么要处理返回值
         //
         // `tick` 返回 `true` 表示某个槽的 `ceiling <= counter` 到点了 ——
-        // 原版这时调 `sub_423FD0(this)` **解除脚本挂起**。我们这里无法
-        // 「解除挂起」（VM 的推进由玩家回车驱动，不在这一层），所以只打印。
-        // 这是一个**已知差异**：原版 `\RatShow(槽,1,...)` 之后脚本会停住、
-        // 等 `.rat` 动画到点才继续；我们是「照常等玩家回车」。
-        // 要真正对齐得让 VM 支持「被表现层叫醒」，那需要改 `rt-vm`
-        // （不在本任务写作用域），所以如实标出来而不是假装做了。
+        // 原版这时 `sub_42A250` 调 `sub_423FD0(this)`：状态 18 → 1，并且
+        // `mov dword ptr [edx+0x10], 1` **开取指闸门**（`0x423FDE`）。
+        //
+        // ★ docs/157：现在这里**真的解除冻结**。`\RatShow(_,1,_)` / `\RatClear(_,1)`
+        // 被驱动消费时已把闸门关上（`AdvDriver::rat_held()`，原版 `sub_423FF0(this,18)`），
+        // 在 `.rat` 走到 `fade_in` / `fade_out`（`CGRatObj::Update` 的 0x4845 消息，
+        // 本层 `RatLayer::tick` 的返回值）并满足 `anim_flag && ceiling <= counter`
+        // 之前，`AdvScene::advance()` 一直不取指。这里到点后：
+        //
+        //   1. `release_rat_hold()` —— 等价 `sub_423FD0` 开闸门；
+        //   2. 立刻 `advance()` 取**下一条**（`\RatShow`/`\RatClear` 本身已消费，不会重放）。
+        //
+        // 只有「阻塞性指令的命令真的已经落地」才放行：驱动队列 `rat_commands` 非空时
+        // （`sprites()` 还没跑、`build_sprites` 的 `apply_pending_rat_commands` 尚未执行）
+        // 或 `anim_flag` 仍为 1 时都继续等。加载失败时 `RatLayer::show` 已按原版
+        // `0x42A107 call 0x423FD0` 把 `anim_flag` 清 0 ⇒ 队列空后这里立即放行（不卡死）。
         //
         // # ★ Ctrl 快进：`skip_held` 时时间轴 ×10（docs/140）
         //
@@ -4223,10 +4371,20 @@ impl AdvScene {
         // `.rat` 自己单次最多走 3 tick（`MAX_TICKS_PER_UPDATE`）。
         // 只在 `skip_held` 时启用；不按 Ctrl 的字节流与之前完全一致。
         // 口径见 [`crate::modes::adv::rat_layer::RatLayer::frame_ms`]。
+        // ★ 冻结期间这段 ×10 时间轴照常推进 ⇒ 到点更快、冻结更短（docs/157 保留 docs/140）。
         let ms = rat_layer::RatLayer::frame_ms((dt * 1000.0).max(0.0) as u32, self.skip_held);
         if self.rat_layer.tick(ms) {
             // 只在真有槽到点时打一行，避免每帧刷屏
-            println!("  .rat 动画到点（原版此处会解除脚本挂起，见 rat_layer 模块文档）");
+            println!("  .rat 动画到点 → 原版 sub_42A250 → sub_423FD0：状态 18 → 1、开取指闸门");
+        }
+        // 取指闸门解除条件：驱动确实关着闸门（`RatHold`） + 阻塞指令已从队列落地
+        // （`apply_pending_rat_commands` 跑过） + `anim_flag == 0`（到点 / 加载失败放行）。
+        if self.driver.rat_held()
+            && self.driver.state().rat_commands.is_empty()
+            && !self.rat_layer.waiting()
+        {
+            self.driver.release_rat_hold();
+            self.advance();
         }
 
         // 「等待点击」的 ▼ 闪烁（`docs/57` §3）。
@@ -4549,6 +4707,9 @@ impl AdvScene {
             if let Some(m) = self.map.as_mut() {
                 Self::play_map_sounds(&mut self.sfx, m);
             }
+            // 输入可能刚把地图推进到淡出（排 FadeOut）或产出结论（Selected）；BGM 动作
+            // 在 apply_map_outcome 之前落到共享 BGM 通道，并把真实播放状态回写（docs/156）。
+            self.sync_map_bgm();
             self.apply_map_outcome(outcome);
             return;
         }
@@ -6250,6 +6411,10 @@ impl AdvScene {
         // `_ => {}` 而 `exit_on_escape = true`，结果按 Esc 直接关窗，
         // 这是明确的行为错误（用户 2026-12 指出）。
         self.auto_left_ms = None;
+        // ★ docs/158：ADV 暂停菜单打开 = 原版 `sub_4290F0` → `sub_41D340(this+24)`：
+        // 捕获快照时尾部写死 `[1, 0]`（`[452]`=ADV，`[456]`=0）。从这张菜单去存档的档
+        // 应与原版一致为 `[1,0]`，不能沿用读档/上一次地图留下的 `[456]`。
+        self.driver.capture_adv_exit();
         self.menu_open = true;
         self.menu.request_open();
     }
@@ -6957,6 +7122,11 @@ impl AdvScene {
             || self.scene_swap.is_some()
             || self.effects.fade_running()
             || !self.rat_layer.active_slots().is_empty()
+            // ★ docs/157：状态 18 取指闸门关着（`\RatShow(_,1,_)` / `\RatClear(_,1)` 等 `.rat`
+            // 到 `fade_in` / `fade_out`）。必须保活帧循环：`.rat` 时间轴只在 `tick()` 里推进，
+            // 帧循环一停就永远到不了点。这一项还覆盖「阻塞指令已入队、`build_sprites` 尚未落地」
+            // 的那一帧（此时 `active_slots()` 还是空的）。
+            || self.driver.rat_held()
             || !self.typing.is_page_done()
             // 菜单开着时它自己也有入场/退场动画要推进。
             || self.menu.is_open()
@@ -7038,6 +7208,13 @@ impl AdvScene {
         if self.state_ended {
             return;
         }
+        // ★ docs/157：原版取指闸门 `X+0x10`（`sub_42B930` 的 `cmp [esi+0x10],1 / jne`）。
+        // 阻塞性 `.rat` 指令（`\RatShow(_,1,_)` / `\RatClear(_,1)`）经 `sub_423FF0(this,18)`
+        // 把它关掉 ⇒ 驱动处于 `RatHold` 期间**不取指**（也不调 `driver.advance()`）。
+        // 由 `tick()` 的 rat 到点分支 `release_rat_hold()` 后再次调用本函数恢复取指。
+        if self.driver.rat_held() {
+            return;
+        }
         // 一旦问驱动要下一屏，上一帧的「帧成本待续」就已经被消费掉了。
         //
         // 放在这里而不是只在 `tick()` 里 `take()`：玩家按 Space 触发的那条
@@ -7097,6 +7274,15 @@ impl AdvScene {
         // 而这正是 `Exit` / `Movie` 曾经漏接时的症状。
         if let adv_driver::Advance::FrameCost { .. } = adv {
             self.frame_cost_pending = true;
+            return;
+        }
+        // ★ docs/157：状态 18 —— 阻塞性 `.rat` 指令（`\RatShow(_,1,_)` / `\RatClear(_,1)`）
+        // 已把原版取指闸门 `X+0x10` 关掉（`sub_423FF0(this,18)`）。驱动层**当场停止取指**
+        // 并返回本变体（后面的指令一条都没取）。表现层收到后**什么都不改**：不重开页、
+        // 不动 `lines`/文字/打字机、不清 `auto_left_ms`（与 `FrameCost` 同一类「只报告事实」）。
+        // 冻结由 `tick()` 里 `RatLayer::tick` 的到点（`anim_flag && ceiling <= counter`）
+        // 解除 → `driver.release_rat_hold()` → `advance()` 从下一条继续。
+        if let adv_driver::Advance::RatHold = adv {
             return;
         }
         self.auto_left_ms = None;
@@ -9782,6 +9968,16 @@ impl AdvSession {
         self.0.snapshot_progress(now)
     }
 
+    /// docs/158：读档完成后，若存档快照尾部 `[452] == 5`（map），原版 `sub_416030`
+    /// 发的请求是 `{type=5, sub=1, stage=1, payload=1}` → `sub_40EB70` Init 在
+    /// payload!=0 时把 `node+4964` 设为快照 `[456]`（块号）。调用方（宿主的读档分支）
+    /// 在 `AdvSession::start(Some(loaded_save))` 成功后据此直接进入地图原块。
+    ///
+    /// 返回是否成功打开地图（失败时保留已起的 ADV 会话，不卡死）。
+    pub(crate) fn enter_loaded_map_block(&mut self) -> bool {
+        self.0.enter_map_from_saved_tail()
+    }
+
     pub(crate) fn release_gpu(&mut self, renderer: &mut Renderer) {
         self.0.release_gpu(renderer);
     }
@@ -10197,10 +10393,11 @@ mod busy_tests {
             "auto_layer.animating()（Auto 按钮 l 层 `.tan` 帧按 dt 推进）",
             "scene_swap.is_some()（切场等淡出到黑再换图，驱动源是效果层时间轴）",
             "portrait_layer.fading()（立绘 100 ms 淡入，docs/142）",
+            "driver.rat_held()（状态 18：阻塞性 \\RatShow/\\RatClear 冻结取指到 .rat 到点，docs/157）",
         ];
         assert_eq!(
             time_driven.len(),
-            13,
+            14,
             "时间驱动状态的清单变了？{}",
             "如果你新增了一项，请同时确认它被 busy() 覆盖，然后更新这个数"
         );
@@ -21640,9 +21837,32 @@ mod transition_binding_tests {
             "动画未到点时 Backlog 不得打开（原版状态 18 不在 5|6 白名单）"
         );
 
-        // 推一帧：counter 1 >= ceiling 1 ⇒ sub_42A250 到点 ⇒ sub_423FD0 放行（state ← 1）
-        // 并清 0xF264；**对象仍留在屏上**（等 \RatClear）。
-        scene.tick(0.016);
+        // ★ docs/157：`counter` 只由 `.rat` 的 0x4845 消息驱动（fade_in / fade_out），
+        // 不是每帧 +1。合成 `.rat`（600 帧 / fade_in=20 / fps 60）要到 fade_in 才放行：
+        // 首帧被强制 1 ms 不推进 + 之后每 16 ms 帧推 1 tick ⇒ 第 21 帧到点。
+        // （旧断言「推一帧就 waiting=false」钉的是每帧 counter++ 的近似，已按机器码更正。）
+        let mut released_on = None;
+        for frame in 1..=64u32 {
+            scene.tick(0.016);
+            // 到点前：槽 0 的 anim_flag 必须还是 1、槽仍在屏上继续播淡入。
+            if !scene.rat_layer.waiting() {
+                released_on = Some(frame);
+                break;
+            }
+            assert!(
+                scene.rat_layer.active_slots().iter().any(|(s, _)| *s == 0),
+                "第 {frame} 帧：还没到 fade_in，槽 0 必须仍在屏上"
+            );
+            assert_eq!(scene.rat_layer.counter(0), 0, "第 {frame} 帧：fade_in 消息未到，counter 还是 0");
+        }
+        assert_eq!(
+            released_on,
+            Some(21),
+            "合成 rat fade_in=20：首帧强制 1ms + 20 帧 → 第 21 帧到 fade_in 才放行"
+        );
+        // 到点消息（0x4845 → sub_42A250 → sub_423FD0）：counter 0→1 ≥ ceiling 1，
+        // 清 anim_flag、清 ceiling；**对象仍留在屏上**（等 \RatClear）。
+        assert_eq!(scene.rat_layer.counter(0), 1, "fade_in 的 0x4845 让 counter 0→1");
         assert!(
             scene.rat_layer.active_slots().iter().any(|(s, _)| *s == 0),
             "到点只放行脚本，.rat 仍挂在屏上继续播淡入（0x42A2D7 只清 RAT 号）"
@@ -21714,12 +21934,30 @@ mod transition_binding_tests {
         scene.open_backlog();
         assert!(!scene.in_backlog, "rat 淡出动画中 Backlog 不得打开");
 
-        // 下一 tick：counter 2→3 >= ceiling 3 ⇒ 到点，sub_423FD0 放行。
-        scene.tick(0.016);
+        // ★ docs/157：`counter` 只在 `.rat` 走到 fade_out 的 0x4845 时 +1（不是每帧 +1）。
+        // 合成 rat（frame=600 / fade_in=20 / fade_out=40 / fps=60，`install_slot_for_test`）：
+        // `clear(0, true)` 把播放头设回 fade_in=20，要走 20 tick 到 fade_out=40，再下一帧
+        // 发 0x4845 + Show(0)，所以这里循环到 `waiting()` 清 0。
+        // （旧断言「下一 tick 就 waiting=false」是每帧 counter++ 的近似，已按机器码更正。）
+        let mut released_on = None;
+        for frame in 1..=64u32 {
+            scene.tick(0.016);
+            if !scene.rat_layer.waiting() {
+                released_on = Some(frame);
+                break;
+            }
+            assert_eq!(scene.rat_layer.counter(0), 2, "第 {frame} 帧：淡出还没到 fade_out，counter 停在 2");
+        }
+        assert_eq!(
+            released_on,
+            Some(21),
+            "淡出 20→40 tick 走 20 帧，第 21 帧 Show(0)+0x4845 才到点 ⇒ counter 2→3 ≥ ceiling 3"
+        );
+        assert_eq!(scene.rat_layer.counter(0), 3, "fade_out 的 0x4845 → counter 2→3");
         assert!(!scene.rat_layer.waiting(), "到点清 anim_flag");
         assert_eq!(scene.adv_state(), 5, "到点后恢复页面状态");
         scene.open_backlog();
-        assert!(scene.in_backlog, "淡出到点后（rat 仍可能还在淡出画面里）Backlog 能开");
+        assert!(scene.in_backlog, "淡出到点后 Backlog 能开");
     }
 
     /// `\RatWait` 按机器码**不**写状态、只设某槽 ceiling 并清 `0xF264` ⇒ 它本身不构成阻塞。
@@ -21753,7 +21991,13 @@ mod transition_binding_tests {
         let mut scene = make_scene("IDS0001:{\n@1(\n第一句\n@@)\n}/");
         scene.typing.skip_page();
         scene.rat_layer.install_slot_for_test(0, true);
-        scene.tick(0.016);
+        // ★ docs/157：到 fade_in（合成 rat 第 21 帧）才会发 0x4845 清 anim_flag。
+        for _ in 0..64 {
+            scene.tick(0.016);
+            if !scene.rat_layer.waiting() {
+                break;
+            }
+        }
         assert!(!scene.rat_layer.waiting(), "前提：rat 动画已到点、槽仍挂屏");
         assert_eq!(scene.adv_state(), 5);
 
@@ -23373,6 +23617,320 @@ mod map_mode_tests {
         );
         assert_ne!(clock_noon, clock_later, "回地图必须看到时钟推进后的新数字");
     }
+
+    // ── docs/156（task p20-map-bgm）：map BGM（this+16 = 共享 BGM 槽）+ 4417 + Esc 菜单返回 ──
+
+    /// 取真 `0220.scn` 尾部（`:L0220003` → `\exit(1)` / `w010 = 41`）造场景；返回的场景
+    /// 还没消费末尾那条 `\Exit(1)`（调用方先注入替身通道 / 设 config，再 `advance()`）。
+    fn real_0220_tail_scene() -> Option<AdvScene> {
+        let assets = assets_source::Assets::open_default().ok()?;
+        let raw = assets.read_hash(nametable::filehash("0220.scn")).expect("真 0220.scn 必须可读");
+        let text = fmt_font::gbk::decode(&raw);
+        let marker = ":L0220003";
+        let start = text.find(marker).expect("0220.scn 应有 :L0220003") + marker.len();
+        let end = text[start..].rfind("}/").expect("闭合 }/") + start;
+        let src = format!("IDS0001:{{\n@1(\nBEFORE\n@@)\n{}}}/", &text[start..end]);
+        let mut scene = map_scene_with_assets(&src, assets);
+        scene.driver.attach_channels_for_test(
+            crate::audio::adv_audio::ChannelSet::test_only_with_bgm_map(&[
+                (41, "BGM_A20.wav"),
+                (26, "BGM_A07.wav"),
+            ]),
+        );
+        Some(scene)
+    }
+
+    fn tick_map_to_ready(scene: &mut AdvScene) {
+        for _ in 0..20 {
+            if scene.map.as_ref().is_some_and(|m| m.is_ready()) {
+                break;
+            }
+            scene.tick(0.017);
+        }
+        assert!(scene.map.as_ref().is_some_and(|m| m.is_ready()), "地图淡入 100ms 后 Armed");
+    }
+
+    /// ★ docs/156：真剧本 `0220.scn` 末尾 `w010 = 41` → 进 map 时 `0x40ED80` 按
+    /// `adv_sound.tbl [ADV_BGM]` 查得 `BGM_A20.wav` → 起播（共享 BGM 通道、loop、无淡入）；
+    /// 选事件时 `4417` + `SetFadeOut(200)`，等满 200ms 才派发。
+    /// 通道用 `ChannelSet::test_only_with_bgm_map`（假线程，不打开任何声卡设备）。
+    #[test]
+    fn real_0220_map_bgm_plays_bgm_a20_and_4417_fades_before_selection() {
+        let Some(mut scene) = real_0220_tail_scene() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        scene.advance();
+        let map = scene.map.as_ref().expect("0220 末尾 \\Exit(1) → map");
+        assert_eq!(map.bgm_id(), 41, "快照 +352 = VM w010 = 41（0220.scn 末尾 w010 = 41）");
+        assert_eq!(map.bgm_file(), Some("BGM_A20.wav"), "ADV_BGM[41]");
+        assert!(map.bgm_playing(), "宿主已把真实通道状态回写");
+        assert!(!map.bgm_muted());
+        {
+            let ch = scene.driver.audio().expect("已注入替身通道");
+            assert_eq!(ch.current_bgm_id(), Some(41));
+            assert_eq!(ch.bgm_label(), Some("BGM BGM_A20.wav"), "真实表解析出的文件名");
+            assert!(ch.is_bgm_playing(), "BGM 槽真的在播（假线程）");
+            assert_eq!(ch.counts().0, 1, "起播 1 次");
+            // 0220 尾部 label 的第一条就是 `\BGM(0,020,3,1.0,0)`（ADV 的 `\Bgm(0)` → 停旧 BGM），
+            // 然后才 `\exit(1)`；所以基线已有 1 次 stop（原版顺序：先停 ADV BGM，再由 map Init 起播）。
+            assert_eq!(ch.bgm_stops, 1, "尾部 \\BGM(0,…) 停旧 BGM 一次");
+            assert_eq!(ch.test_only_last_bgm_fade_out_ms(), Some(200), "SetFadeOut(sub_4121F0(200)) 配到通道");
+        }
+        tick_map_to_ready(&mut scene);
+        let plan = scene.map.as_ref().unwrap().sprites();
+        let b5 = plan
+            .iter()
+            .find(|s| s.role == crate::modes::map::MapRole::Button(5))
+            .expect("BLOCK1 事件按钮 5");
+        let (x5, y5) = (b5.x as f32 + b5.w as f32 / 2.0, b5.y as f32 + b5.h as f32 / 2.0);
+        scene.handle(InputEvent::PointerMove { x: x5, y: y5 });
+        scene.handle(InputEvent::Click { x: x5, y: y5 });
+        {
+            let map = scene.map.as_ref().expect("淡出期间地图仍在屏");
+            assert_eq!(map.phase(), crate::modes::map::MapPhase::FadeOut);
+            assert!(map.bgm_fade_pending(), "4417 置位：等 BGM 淡完");
+            assert!(!map.bgm_playing(), "FadeOut 已使通道离开播放态；等待只由 4417 毫秒计时");
+        }
+        {
+            let ch = scene.driver.audio().unwrap();
+            assert_eq!(ch.bgm_stops, 2, "SetFadeOut/停止请求 1 次（尾部 \\BGM(0) 1 + 这次 1；后台淡出，非阻塞）");
+            assert_eq!(ch.current_bgm_id(), None);
+            assert!(!ch.is_bgm_playing());
+        }
+        // 6 个 tick 走完 100ms 淡出 → Dispatch；再 11 个 tick（187ms < 200ms）仍等；
+        // 第 18 个 tick（204ms ≥ 200ms）→ 清 4417 → sub_4110C0 派发 Selected → map 出栈。
+        for i in 0..17 {
+            scene.tick(0.017);
+            assert!(scene.map.is_some(), "tick {i}: 还没派发（100ms 淡出 + 4417 等 200ms）");
+        }
+        {
+            let map = scene.map.as_ref().unwrap();
+            assert_eq!(map.phase(), crate::modes::map::MapPhase::Dispatch);
+            assert!(map.bgm_fade_pending());
+        }
+        assert_eq!(scene.driver.audio().unwrap().bgm_stops, 2, "等待期间不重复 stop");
+        scene.tick(0.017);
+        assert!(scene.map.is_none(), "第 18 个 tick → 4417 清 0 → Selected 派发 → 地图出栈回 ADV");
+        assert!(!scene.driver.script_name().is_empty(), "已跳到所选的 ID_0204 剧本");
+    }
+
+    /// ★ docs/156：`config[6]`（GAS1 `unknown_18`）为 1 = BGM 静音：
+    /// 进 map（w010=41）**不起播**；Esc 时 `sub_412290` 记 `4417=1`；菜单里取消静音后
+    /// **返回 map** 时 `sub_412470` 用 `this+4418`（BGM_A20.wav）重开 → 真实通道计数 1 次起播。
+    #[test]
+    fn real_0220_map_bgm_muted_at_init_replays_only_after_menu_unmute_and_return() {
+        let Some(mut scene) = real_0220_tail_scene() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let mut gas = fmt_save::GasSettings::default();
+        gas.unknown_18 = 1; // config[6] != 0 → BGM 静音
+        scene.apply_runtime_config(&gas);
+        assert!(scene.bgm_muted);
+        scene.advance();
+        {
+            let map = scene.map.as_ref().expect("map");
+            assert_eq!(map.bgm_file(), Some("BGM_A20.wav"), "this+4418 路径仍解析（静音只阻止起播）");
+            assert!(!map.bgm_playing(), "config[6]!=0 → 0x40ED80 不起播");
+            assert!(map.bgm_muted());
+        }
+        {
+            let ch = scene.driver.audio().unwrap();
+            assert_eq!(ch.counts().0, 0, "静音：从未起播");
+            assert_eq!(ch.current_bgm_id(), None);
+            assert!(!ch.is_bgm_playing());
+            assert_eq!(ch.bgm_stops, 1, "只有尾部 \\BGM(0,…) 停旧 BGM 的 1 次；静音 map 不起播也不 stop");
+        }
+        tick_map_to_ready(&mut scene);
+        // Esc → 暂停菜单（原版 sub_412290：4417 = config[6]!=0 = 1）
+        scene.handle(InputEvent::Cancel);
+        assert!(scene.menu_open && scene.menu.is_open());
+        assert!(scene.map.as_ref().unwrap().in_menu(), "主相位挂起中");
+        assert!(scene.map.as_ref().unwrap().bgm_muted(), "Esc 时 config[6]=1 → 4417=1");
+        // 菜单里 CONFIG 取消静音（等价 OverlayBackToAdv → apply_runtime_config）
+        gas.unknown_18 = 0;
+        scene.apply_runtime_config(&gas);
+        assert!(!scene.bgm_muted);
+        // 菜单还开着：BGM 仍不播（sub_412470 只在回 map 的 Update 里跑）
+        scene.tick(0.016);
+        assert_eq!(scene.driver.audio().unwrap().counts().0, 0, "菜单里不提前重播");
+        // 关闭菜单（test 里直接 close，等价原版 state=5 出栈）→ 下一 tick 回地图 → sub_412470
+        scene.menu.close();
+        scene.menu_open = scene.menu.is_open();
+        assert!(!scene.menu_open);
+        scene.tick(0.016);
+        {
+            let map = scene.map.as_ref().expect("菜单关闭后地图仍在");
+            assert!(!map.in_menu(), "返回只检查一次");
+            assert!(map.bgm_playing(), "sub_412470 重开后真实在播");
+        }
+        {
+            let ch = scene.driver.audio().unwrap();
+            assert_eq!(ch.counts().0, 1, "重开 1 次");
+            assert_eq!(ch.current_bgm_id(), Some(41));
+            assert_eq!(ch.bgm_label(), Some("BGM BGM_A20.wav"));
+            assert!(ch.is_bgm_playing());
+            assert_eq!(ch.bgm_stops, 1, "map 从未 stop（只有尾部 \\BGM(0) 的 1 次）");
+        }
+    }
+
+    /// ★ docs/156：在播时 Esc **不停/不淡出**（暂停菜单期间照常播，返回也不重播）；
+    /// 菜单里设静音 → 返回时 `sub_4055D0 → sub_4035A0` 停掉（bgm_stops+1）；
+    /// 再 Esc（4417=1）→ 菜单里取消静音 → 返回重播（起播计数 1→2）。
+    #[test]
+    fn real_0220_map_bgm_esc_keeps_playing_then_menu_mute_stops_and_unmute_replays() {
+        let Some(mut scene) = real_0220_tail_scene() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        scene.advance();
+        tick_map_to_ready(&mut scene);
+        assert!(scene.map.as_ref().unwrap().bgm_playing());
+        assert_eq!(scene.driver.audio().unwrap().counts().0, 1);
+        // 0220 尾部 label 首条 `\BGM(0,020,3,1.0,0)` 先停旧 BGM（1 次 stop），此后 map 的停止另计。
+        let stops0 = scene.driver.audio().unwrap().bgm_stops;
+        assert_eq!(stops0, 1, "尾部 \\BGM(0,…) 停旧 BGM 一次");
+
+        // ① 在播时 Esc → 菜单打开；BGM 继续播、不排 FadeOut/Stop
+        scene.handle(InputEvent::Cancel);
+        assert!(scene.menu_open);
+        assert!(scene.map.as_ref().unwrap().in_menu());
+        {
+            let ch = scene.driver.audio().unwrap();
+            assert!(ch.is_bgm_playing(), "sub_412290 不触碰 this+16 → 菜单期间 BGM 继续播");
+            assert_eq!(ch.current_bgm_id(), Some(41));
+            assert_eq!(ch.counts().0, 1, "Esc 不重播");
+            assert_eq!(ch.bgm_stops, stops0, "Esc 不停止");
+        }
+        // ② 关闭菜单 → 回 map：4417=0 → sub_412470 不重开；原曲从没停过
+        scene.menu.close();
+        scene.menu_open = scene.menu.is_open();
+        scene.tick(0.016);
+        assert!(!scene.map.as_ref().unwrap().in_menu());
+        {
+            let ch = scene.driver.audio().unwrap();
+            assert!(ch.is_bgm_playing());
+            assert_eq!(ch.current_bgm_id(), Some(41));
+            assert_eq!(ch.counts().0, 1, "未停过 → 返回不重播");
+            assert_eq!(ch.bgm_stops, stops0);
+        }
+        // ③ Esc → 菜单里设静音 → 返回：config[6]!=0 → 宿主按 sub_4035A0 停掉，不重开
+        scene.handle(InputEvent::Cancel);
+        assert!(scene.menu_open);
+        let mut gas = fmt_save::GasSettings::default();
+        gas.unknown_18 = 1;
+        scene.apply_runtime_config(&gas);
+        assert!(scene.map.as_ref().unwrap().in_menu(), "菜单仍开着（4417=0，Esc 时未静音）");
+        // 原版 sub_4055D0 → sub_4035A0：配置应用那一刻就 CloseWave（菜单还开着 BGM 已停）。
+        {
+            let ch = scene.driver.audio().unwrap();
+            assert!(!ch.is_bgm_playing(), "静音在 apply_runtime_config 当刻就停（sub_4035A0）");
+            assert_eq!(ch.bgm_stops, stops0 + 1, "静音停播 1 次");
+        }
+        scene.tick(0.016); // 菜单在屏：地图不 Update；BGM 已停
+        scene.menu.close();
+        scene.menu_open = scene.menu.is_open();
+        scene.tick(0.016);
+        {
+            let map = scene.map.as_ref().unwrap();
+            assert!(!map.bgm_playing(), "静音 → 停播");
+            assert!(map.bgm_muted());
+        }
+        {
+            let ch = scene.driver.audio().unwrap();
+            assert_eq!(ch.bgm_stops, stops0 + 1, "静音停播 1 次（sub_4035A0 CloseWave）");
+            assert!(!ch.is_bgm_playing());
+            assert_eq!(ch.current_bgm_id(), None);
+            assert_eq!(ch.counts().0, 1, "4417=0 → sub_412470 不重开");
+        }
+        // ④ 静音中 Esc（4417=1）→ 菜单里取消静音 → 返回：重播
+        scene.handle(InputEvent::Cancel);
+        assert!(scene.menu_open);
+        gas.unknown_18 = 0;
+        scene.apply_runtime_config(&gas);
+        scene.menu.close();
+        scene.menu_open = scene.menu.is_open();
+        scene.tick(0.016);
+        {
+            let map = scene.map.as_ref().unwrap();
+            assert!(map.bgm_playing(), "4417==1 && config[6]==0 → 重开 BGM");
+            assert!(!map.bgm_muted());
+        }
+        {
+            let ch = scene.driver.audio().unwrap();
+            assert_eq!(ch.counts().0, 2, "重开 1 次：起播计数 1 → 2");
+            assert_eq!(ch.current_bgm_id(), Some(41));
+            assert_eq!(ch.bgm_label(), Some("BGM BGM_A20.wav"));
+            assert!(ch.is_bgm_playing());
+            assert_eq!(ch.bgm_stops, stops0 + 1, "取消静音本身不再 stop");
+        }
+    }
+
+    /// docs/158：map Esc → 暂停菜单 → 存档 → 读回 → 回到 map 原 block（payload!=0 路径）。
+    ///
+    /// 原版链路：
+    /// * map Esc `sub_412290`：快照 tail ← `[5, 当前块 node+4964]`；
+    /// * SAVE 屏幕 `sub_415CB0` 把快照 tail 原样落盘；
+    /// * 读档 `sub_415B00` 原样装回；`sub_416030`（主 rat 淡出结束 + flag&4）发
+    ///   `sub_40B210(snapshot[452], 1, 1)` = `{5,1,1,1}`；
+    /// * map Init `sub_40EB70`：`payload!=0` → `local←snapshot` → `node+4964 ← local[456]`。
+    ///
+    /// 这里钉住三件事：(a) 暂停菜单打开时镜像 tail 变成 `[5, block]` 并进 `snapshot_progress`；
+    /// (b) 关掉暂停菜单回 map 不改 tail；(c) 用读回的档 `restore_save_mirror` 后
+    /// `enter_map_from_saved_tail` 以 `[456]` 为块（**不是** `state[3]`），且 `state[3]` 保持原值。
+    #[test]
+    fn map_esc_pause_save_load_restores_map_block_from_tail_456_payload_nonzero() {
+        let Ok(assets) = assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let src = concat!(
+            "IDS0001:{\n",
+            "\\TimeSet(12:00)\n",
+            "w098 = 2\n",
+            "w102 = 7\n",
+            "@1(\nBEFORE\n@@)\n",
+            "\\Exit(1)\n",
+            "}/",
+        );
+        let mut scene = map_scene_with_assets(src, assets);
+        scene.advance(); // \Exit(1) → map
+        assert!(scene.map.is_some(), "\\Exit(1) 应进 map");
+        let state_block = scene.driver.script_state_28()[3];
+        assert_eq!(state_block, 0, "新游戏的 state[3]=0");
+        // 故意让 state[3] 与地图当前块不同：证明 payload!=0 读的是 [456] 而不是 state[3]。
+        scene.driver.write_map_selection(204, 2, 1);
+        assert_eq!(scene.driver.script_state_28()[3], 2);
+        let map_block = scene.map.as_ref().unwrap().block();
+        assert_eq!(map_block, 0, "地图当前块仍是 0（write_map_selection 只写 28B）");
+
+        // ① map Esc → 暂停菜单：原版 sub_412290 写 tail [5, 当前块]。
+        scene.open_menu_from_map();
+        assert_eq!(scene.driver.snapshot_tail(), [5, map_block], "sub_412290: [5, node+4964]");
+
+        // ② 暂停菜单 → 存档：snapshot_progress 里 tail 是 [5, block] 且进 GAP0。
+        let snap = scene.snapshot_progress(fmt_save::SaveTime::default());
+        assert_eq!(snap.record.unknown_tail_u32, [5, map_block], "存档 tail=[5,block]");
+        assert_eq!(snap.unknown_18[3], 2, "state[3]=2 同时保留（供对照）");
+        assert_eq!(&snap.record.unknown_16e[40..44], &[0u8; 4]);
+        let bytes = snap.to_bytes();
+        let back = fmt_save::ProgressSave::parse(&bytes).expect("GAP0 往返解析");
+
+        // ③ 关掉菜单回 map（sub_412470 不写快照 tail）。
+        scene.menu_open = false;
+        assert_eq!(scene.driver.snapshot_tail(), [5, map_block], "菜单返回不改 tail");
+
+        // ④ 读档：restore_save_mirror 种下 tail；宿主按 tail[0]==5 走 enter_loaded_map_block
+        //    （原版请求 {5,1,1,1} → sub_40EB70 payload!=0 → node+4964 = snapshot[456]）。
+        scene.driver.restore_save_mirror(&back);
+        assert_eq!(scene.driver.snapshot_tail(), [5, map_block]);
+        assert!(scene.enter_map_from_saved_tail(), "payload!=0 回地图应成功");
+        let m = scene.map.as_ref().expect("读档后应有 map");
+        assert_eq!(m.block(), map_block, "回到 [456] 的块（不是 state[3]=2）");
+        assert_eq!(scene.driver.script_state_28()[3], 2, "state[3] 保持档里的值，不被 payload!=0 覆盖");
+        assert_eq!(scene.driver.snapshot_tail(), [5, map_block], "回地图后 tail 不变（sub_40EB70 只读）");
+    }
 }
 
 #[cfg(test)]
@@ -23663,5 +24221,375 @@ mod choice_text_latch_tests {
             "首屏选项必须画出文字（旧实现 Skip ⇒ 只有框）"
         );
         assert_eq!(scene.text_layer_action(), TextLayerAction::ReuseTexture);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// docs/157：ADV 状态 18 —— 阻塞性 \RatShow / \RatClear 冻结脚本到 .rat 到点
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod adv_state18_rat_freeze_tests {
+    //! `docs/157`：原版 `X+0x10` 取指闸门 + `anim_flag / ceiling / counter` 语义。
+    //!
+    //! 机器码链：
+    //! * `\RatShow(0,1,80)`（`sub_429F20`）→ `sub_423FF0(this,18)`：状态 18、`X+0x10=0`；
+    //!   `anim_flag(0xF264)=1`、该槽 `ceiling=1`、`counter=0`；
+    //! * `\RatClear(0,1)`（`sub_42A140`）：`counter=2`、`ceiling=3`、`anim_flag=1`、状态 18；
+    //! * `sub_42B930` 每帧 `cmp [X+0x10],1 / jne` 不取指；`.rat` 自己由 `sub_423550` 的
+    //!   default → `UpdateObjects(dt*1000)` 推进（Ctrl 不加速 —— 我方 ×10 是 docs/140 的有意偏差）；
+    //! * `CGRatObj::Update` 到 `fade_in`（Show）/ `fade_out`（Clear）发 `0x4845` →
+    //!   `sub_42A250`：`counter++`，`anim_flag && ceiling <= counter` → `sub_423FD0`
+    //!   （状态 1、`X+0x10=1`）→ 下一帧继续取指。
+    //!
+    //! 这里全部走**真** `ADV_RAT` 表 + **真** `pvscr00.rat`（fade_in=25 / fade_out=50 / fps 60）。
+    //! 无 GPU：`\Rat*` 队列由 `RatLayer::apply_without_gpu_for_test` 落地（同一个
+    //! `begin_show`/`clear`/`wait`、同一份真 `.rat` 时间轴，只跳过贴图上传）。
+
+    use super::*;
+
+    /// 生产 `AdvScene::new` 会 `RatLayer::with_assets(assets)`；`eyecatch_scene_tests` 的
+    /// 夹具给的是空 `RatLayer::new()`，这里换成装着真 `ADV_RAT` 表的层。
+    fn make_scene_with_real_rat_layer(src: &str) -> Option<AdvScene> {
+        let assets = crate::assets_source::Assets::open_default().ok()?;
+        let mut scene = super::eyecatch_scene_tests::make_scene_with_assets(src, assets);
+        let table = rat_layer::RatLayer::with_assets(
+            scene.assets.as_ref().expect("夹具带着 assets"),
+        );
+        assert!(table.has_table(), "前提：真 ADV_RAT 表必须能读出来");
+        scene.rat_layer = table;
+        Some(scene)
+    }
+
+    /// 不碰 GPU 地执行驱动排队的 `\Rat*` 指令（生产里是 `build_sprites` →
+    /// `apply_pending_rat_commands(renderer)`；这里只跳过贴图上传）。
+    fn apply_queued_rat_commands_without_gpu(scene: &mut AdvScene) -> usize {
+        let cmds = scene.driver.drain_rat_commands();
+        let n = cmds.len();
+        let (layer, assets) = (
+            &mut scene.rat_layer,
+            scene.assets.as_ref().expect("测试场景必须带 assets"),
+        );
+        for cmd in cmds {
+            layer.apply_without_gpu_for_test(cmd, assets);
+        }
+        n
+    }
+
+    const SHOW_SCRIPT: &str = concat!(
+        "IDS0001:{\n",
+        "@1(\nL1\n@@)\n",
+        "\\RatShow(0,1,80)\n",
+        "@1(\nL2\n@@)\n",
+        "@1(\nL3\n@@)\n",
+        "}/",
+    );
+
+    /// ★ 主判据：`\RatShow(0,1,80)` 后脚本**不取指**，直到真 `pvscr00.rat` 走到
+    /// `fade_in=25` 的那一帧（0x4845 → counter 0→1 ≥ ceiling 1）才放行取下一句。
+    /// 冻结期间：`lines` / `pages_shown` 不变、直接调 `advance()` 也不推进、`busy()` 恒 true；
+    /// 到点后自动取到L2。
+    #[test]
+    fn rat_show_blocks_fetch_until_real_pvscr00_reaches_fade_in() {
+        let Some(mut scene) = make_scene_with_real_rat_layer(SHOW_SCRIPT) else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let first = vec!["L1".to_owned()];
+        assert_eq!(scene.driver.state().lines, first, "前提：首屏是L1");
+        let pages_before = scene.pages_shown;
+        assert!(scene.rat_layer.active_slots().is_empty(), "前提：还没有 rat 在屏");
+
+        // ── 1) 驱动取到 \RatShow(0,1,80)：闸门关、当场停止取指 ────────────────
+        scene.advance();
+        assert!(
+            scene.driver.rat_held(),
+            "原版 sub_423FF0(this,18)：\\RatShow(0,1,_) 必须关 X+0x10 取指闸门"
+        );
+        assert_eq!(
+            scene.driver.state().lines, first,
+            "\\RatShow 之后的 @1(L2) 这一帧还没取（旧实现 advance 会一口气取到L2）"
+        );
+        assert_eq!(
+            scene.driver.state().rat_commands.len(),
+            1,
+            "\\RatShow 已入队、等 build_sprites 的 apply_pending_rat_commands 落地"
+        );
+        // ★ busy() 必须在「命令已入队但 active_slots 还空」的这一帧就是 true：
+        //   否则帧循环停掉 ⇒ 永远走不到 build_sprites 的落地 ⇒ 永久冻结。
+        assert!(
+            scene.rat_layer.active_slots().is_empty(),
+            "前提：此时 rat 尚未落地（active_slots 为空）"
+        );
+        assert!(
+            scene.busy(),
+            "状态 18 冻结期间 busy() 必须为 true（含命令尚未落地的那一帧），否则帧循环停"
+        );
+
+        // ── 2) 无 GPU 落地 \RatShow(0,1,80)：真 pvscr00.rat 时间轴 ─────────────
+        assert_eq!(apply_queued_rat_commands_without_gpu(&mut scene), 1);
+        assert_eq!(scene.rat_layer.anim_flag(), 1, "anim_flag(0xF264)=1");
+        assert_eq!(scene.rat_layer.ceiling(0), 1, "ceiling=1");
+        assert_eq!(scene.rat_layer.counter(0), 0, "counter=0");
+        assert!(scene.rat_layer.waiting(), "等待 .rat 到 fade_in");
+        assert_eq!(
+            scene.rat_layer.active_slots().len(),
+            1,
+            "真 pvscr00.rat 已在槽 0（无 GPU 空壳，时长/播放头与生产同源）"
+        );
+
+        // ── 3) 前 25 帧：冻结（fade_in=25 尚未到）；advance()/busy() 的判据 ───
+        for frame in 1..=25u32 {
+            scene.tick(0.016);
+            assert!(
+                scene.driver.rat_held(),
+                "第 {frame} 帧：fade_in 还没到，闸门必须还关着"
+            );
+            assert_eq!(
+                scene.driver.state().lines, first,
+                "第 {frame} 帧：冻结期间 lines 不许变（不许提前取L2）"
+            );
+            assert_eq!(
+                scene.pages_shown, pages_before,
+                "第 {frame} 帧：冻结期间不许开新页"
+            );
+            assert!(scene.rat_layer.waiting(), "第 {frame} 帧：anim_flag 仍为 1");
+            assert_eq!(
+                scene.rat_layer.counter(0),
+                0,
+                "第 {frame} 帧：0x4845 未发 ⇒ counter 必须还是 0（不是每帧 +1）"
+            );
+            assert!(scene.busy(), "第 {frame} 帧：冻结期间 busy() 必须为 true");
+            // 直接再调 advance()（输入/其它路径）也不许取指。
+            scene.advance();
+            assert_eq!(
+                scene.driver.state().lines, first,
+                "第 {frame} 帧：冻结期间显式 advance() 也必须被闸门挡住"
+            );
+        }
+        // ── 4) 第 26 帧：fade_in 的消息 → counter 1 ≥ ceiling 1 → 放行 → 取L2 ──
+        scene.tick(0.016);
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L2".to_owned()],
+            "fade_in 到点（0x4845 → sub_42A250 → sub_423FD0）之后必须自动取下一句"
+        );
+        assert_eq!(
+            scene.pages_shown,
+            pages_before + 1,
+            "到点后开了新的一页（L2）"
+        );
+        assert!(!scene.driver.rat_held(), "闸门已开");
+        assert!(!scene.rat_layer.waiting(), "anim_flag 已清");
+        assert_eq!(scene.rat_layer.ceiling(0), 0, "ceiling 清 0");
+        assert_eq!(scene.rat_layer.counter(0), 1, "fade_in 的 0x4845 → counter 0→1");
+        assert_eq!(
+            scene.rat_layer.active_slots().len(),
+            1,
+            "到点只是放行脚本；.rat 仍挂着（等 \\RatClear）"
+        );
+        assert!(scene.busy(), "rat 仍挂屏 ⇒ 继续保活（active_slots 非空）");
+    }
+
+    /// ★ Ctrl 快进（docs/140 的 ×10 保留）：同一份 `pvscr00.rat` + 同一脚本，
+    /// 按住 Ctrl 时 `.rat` 时间轴每帧 ×10 → **10 帧**到 fade_in（正常 26 帧），
+    /// 冻结随后解除并继续取指。冻结期间 Ctrl 不会提前取指/翻页。
+    #[test]
+    fn ctrl_skip_shortens_the_freeze_but_does_not_bypass_the_gate() {
+        let Some(mut scene) = make_scene_with_real_rat_layer(SHOW_SCRIPT) else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let first = vec!["L1".to_owned()];
+        scene.advance();
+        assert!(scene.driver.rat_held());
+        assert_eq!(apply_queued_rat_commands_without_gpu(&mut scene), 1);
+        assert!(scene.rat_layer.waiting());
+        // 玩家按住 Ctrl。
+        scene.skip_held = true;
+        scene.driver.set_skip_held(true);
+
+        // 前 9 帧：Ctrl 下每帧 160 ms → 3 tick/帧（首帧强制 1 ms 不推进），仍未到 fade_in=25。
+        for frame in 1..=9u32 {
+            scene.tick(0.016);
+            assert!(
+                scene.driver.rat_held(),
+                "Ctrl 第 {frame} 帧：不许绕过取指闸门提前取指"
+            );
+            assert_eq!(
+                scene.driver.state().lines, first,
+                "Ctrl 第 {frame} 帧：冻结期间不得翻到L2"
+            );
+            assert!(scene.rat_layer.waiting());
+            assert!(scene.busy(), "Ctrl 冻结期间 busy() 仍须为 true");
+        }
+        assert_eq!(
+            scene.rat_layer.counter(0),
+            0,
+            "Ctrl 加速的只是时间轴；0x4845 没到 ⇒ counter 仍 0"
+        );
+
+        // 第 10 帧：Ctrl 的 ×10 时间轴走到 fade_in=25 → 到点 → 放行并取L2。
+        scene.tick(0.016);
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L2".to_owned()],
+            "Ctrl 下第 10 帧到 fade_in（docs/140 的 ×10 保留）→ 解锁并继续取指"
+        );
+        assert!(!scene.driver.rat_held(), "冻结已解除");
+        assert!(!scene.rat_layer.waiting());
+        assert_eq!(scene.rat_layer.counter(0), 1, "Ctrl 下也是 fade_in 的 0x4845 触发 counter 0→1");
+        assert!(
+            !scene.skip_held || scene.driver.state().lines == vec!["L2".to_owned()],
+            "解除后 Ctrl 下继续（下一帧还会继续 skip 推进）"
+        );
+    }
+
+    /// ★ 非阻塞：`\RatShow(0,0,80)`（参数 1 == 0）不写状态 18、不置 `anim_flag`/`ceiling`
+    /// ⇒ 脚本**照常取指**，不需要等 `.rat` 到 fade_in。
+    #[test]
+    fn non_blocking_rat_show_never_freezes_fetch() {
+        let src = concat!(
+            "IDS0001:{\n",
+            "@1(\nL1\n@@)\n",
+            "\\RatShow(0,0,80)\n",
+            "@1(\nL2\n@@)\n",
+            "@1(\nL3\n@@)\n",
+            "}/",
+        );
+        let Some(mut scene) = make_scene_with_real_rat_layer(src) else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()]);
+
+        // 第一次 advance：消费 \RatShow(0,0,80)。它非阻塞（`!rat_held`），但驱动既有
+        // `frame_cost_of` 把 RatShow 记成状态码 22 ⇒ 这一轮返回 `FrameCost`（吃 1 帧，
+        // 与阻塞无关；阻塞时 advance_inner 在 frame_cost 判定之前就返回 RatHold）。
+        scene.advance();
+        assert!(
+            !scene.driver.rat_held(),
+            "\\RatShow(_,0,_) 不走 sub_423FF0(18)：取指闸门必须开着"
+        );
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L1".to_owned()],
+            "RatShow 自己的那一帧还没取到下一句（FrameCost 22，既有口径）"
+        );
+        assert_eq!(scene.driver.state().rat_commands.len(), 1);
+        assert!(scene.frame_cost_pending, "RatShow 的既有帧成本标记（下一帧续取）");
+        // 下一帧：不冻结，继续取指到 L2。
+        scene.advance();
+        assert!(
+            !scene.driver.rat_held(),
+            "非阻塞 rat：取到下一句的这一次 advance 仍然不能关闸门"
+        );
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L2".to_owned()],
+            "非阻塞 \\RatShow 不得冻结：下一帧 advance 就取到 L2"
+        );
+        assert_eq!(apply_queued_rat_commands_without_gpu(&mut scene), 1);
+        assert_eq!(scene.rat_layer.anim_flag(), 0, "animate=false ⇒ anim_flag=0");
+        assert_eq!(scene.rat_layer.ceiling(0), 0, "ceiling=0");
+        assert!(!scene.rat_layer.waiting(), "非阻塞 rat 不在等待");
+        assert_eq!(scene.rat_layer.active_slots().len(), 1, "但对象照常挂屏/淡入");
+
+        // 不用等它到 fade_in，直接还能取L3。
+        scene.advance();
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L3".to_owned()],
+            "非阻塞 rat 在播淡入时脚本照常推进"
+        );
+        // 推 40 帧：rat 自己走到 fade_in 冻结，但脚本不因此被冻结/放行。
+        for _ in 0..40 {
+            scene.tick(0.016);
+        }
+        assert!(!scene.rat_layer.waiting(), "非阻塞 rat 到 fade_in 不会置 anim_flag");
+        assert!(!scene.driver.rat_held());
+    }
+
+    /// ★ `\RatClear(0,1)` 的冻结语义：`counter=2`、`ceiling=3`、`anim_flag=1`、状态 18；
+    /// `SetEffect(2)` 把播放头设回 `fade_in=25`，等它走到 `fade_out=50`（+Show(0) 的
+    /// 0x4845）→ counter 2→3 ≥ ceiling 3 才放行。冻结期间不取指、busy 为 true。
+    #[test]
+    fn rat_clear_fade_blocks_fetch_until_fade_out_then_resumes() {
+        let src = concat!(
+            "IDS0001:{\n",
+            "@1(\nL1\n@@)\n",
+            "\\RatShow(0,0,80)\n",
+            "\\RatClear(0,1)\n",
+            "@1(\nL2\n@@)\n",
+            "@1(\nL3\n@@)\n",
+            "}/",
+        );
+        let Some(mut scene) = make_scene_with_real_rat_layer(src) else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let first = vec!["L1".to_owned()];
+        let pages_before = scene.pages_shown;
+
+        // 第 1 次 advance：`\RatShow(0,0,80)` 非阻塞入队，但它自己的帧成本码 22 吃 1 帧
+        // ⇒ 这一轮回 FrameCost（未到 \RatClear、闸门仍开）。
+        scene.advance();
+        assert!(
+            !scene.driver.rat_held(),
+            "非阻塞 \\RatShow(0,0,80) 不关闸门"
+        );
+        assert_eq!(scene.driver.state().rat_commands.len(), 1, "Show(0,0) 已入队");
+        assert_eq!(scene.driver.state().lines, first, "还没取到 L2");
+        // 第 2 次 advance：`\RatClear(0,1)` 阻塞取指（返回 RatHold）。
+        scene.advance();
+        assert!(scene.driver.rat_held(), "\\RatClear(0,1) 走 sub_423FF0(18)：闸门关");
+        assert_eq!(
+            scene.driver.state().lines, first,
+            "\\RatClear 之后的 @1(L2) 尚未取"
+        );
+        assert_eq!(scene.driver.state().rat_commands.len(), 2, "Show(0,0) + Clear(0,1) 两条已入队");
+        assert!(scene.busy(), "命令尚未落地时也必须保活");
+
+        assert_eq!(apply_queued_rat_commands_without_gpu(&mut scene), 2);
+        assert_eq!(scene.rat_layer.counter(0), 2, "\\RatClear 置 counter=2");
+        assert_eq!(scene.rat_layer.ceiling(0), 3, "fade=1 ⇒ ceiling=3");
+        assert_eq!(scene.rat_layer.anim_flag(), 1, "anim_flag=1（全局）");
+        assert!(scene.rat_layer.waiting(), "等待 fade_out");
+        assert_eq!(scene.rat_layer.rat_id(0), 80, "Show 之后 rat_id=80；counter 才 2 未清");
+
+        // fade_out 是 50；从 25 走 25 tick → 前 25 帧冻结，第 26 帧 Show(0)+0x4845。
+        for frame in 1..=25u32 {
+            scene.tick(0.016);
+            assert!(scene.driver.rat_held(), "第 {frame} 帧：淡出尚未到 fade_out，闸门关");
+            assert_eq!(
+                scene.driver.state().lines, first,
+                "第 {frame} 帧：\\RatClear(0,1) 冻结期间不得取L2"
+            );
+            assert_eq!(scene.pages_shown, pages_before);
+            assert_eq!(
+                scene.rat_layer.counter(0),
+                2,
+                "第 {frame} 帧：淡出到 fade_out 之前 counter 必须是 2"
+            );
+            assert!(scene.rat_layer.waiting(), "第 {frame} 帧：anim_flag 仍为 1");
+            assert!(scene.busy(), "第 {frame} 帧：淡出冻结期间 busy() 必须为 true");
+        }
+        // 第 26 帧：fade_out → PostMessage(0x4845) + Show(0) → counter 3 ≥ ceiling 3 → 放行。
+        scene.tick(0.016);
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["L2".to_owned()],
+            "fade_out 到点（counter 2→3 ≥ ceiling 3）后必须放行并取下一句"
+        );
+        assert_eq!(scene.pages_shown, pages_before + 1);
+        assert!(!scene.driver.rat_held(), "闸门已开");
+        assert!(!scene.rat_layer.waiting(), "anim_flag 已清");
+        assert_eq!(scene.rat_layer.counter(0), 3, "counter 2→3");
+        assert_eq!(scene.rat_layer.ceiling(0), 0, "到点清 ceiling");
+        assert_eq!(scene.rat_layer.rat_id(0), 0, "counter==3 清 RAT 号（0x42A2D7）");
+        assert!(
+            scene.rat_layer.active_slots().is_empty(),
+            "fade_out 的同一拍 Show(0) ⇒ 对象不再可绘制"
+        );
     }
 }

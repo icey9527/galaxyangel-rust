@@ -423,6 +423,16 @@ pub struct ChannelSet {
     ///
     /// **如果将来 `play_bgm` 的调用点变多，应该改成显式参数而不是这个字段。**
     pending_bgm_fade_in_ms: u32,
+    /// 下一次 BGM 起播的**停止淡出**时长（毫秒）。`None` → 默认
+    /// [`super::STOP_FADE_OUT_MS`]（100ms）。
+    ///
+    /// 地图 BGM 用：原版 `sub_403420` 起播（loop、无淡入）后，选事件时
+    /// `sub_403540(B, sub_4121F0(200))` 把同一个 wave 的淡出设为 200ms
+    /// （配置关动画时 1ms）—— StopWave 的 100ms 默认**不适用**这条路径。
+    /// 我方播放线程的淡出时长在起播时就定在 `PlayRequest.fade_out_ms`，
+    /// 所以地图起播时把它设为 `200`（或 `1`），之后 `stop_bgm()` 就是
+    /// 「SetFadeOut + StopWave」的等价（线程在后台淡出，不阻塞渲染）。
+    pending_bgm_fade_out_ms: Option<u32>,
     /// 全局增益（原版配置块里的三路音量）。
     gains: Gains,
     /// 累计起了多少路（报告用：证明「真的有声音进了设备」）。
@@ -446,6 +456,13 @@ pub struct ChannelSet {
     pub missing: std::collections::BTreeMap<(&'static str, u32), u64>,
     /// 单调递增的「总播出帧数」，供外部采样（证明在动）。
     pub frames_total: Arc<AtomicU64>,
+    /// 仅测试：`true` 时 `spawn` 不打开资源/声卡，只装一个永不结束的假线程
+    /// （供 map BGM 宿主接线测试计数，见 [`Self::test_only_with_bgm_map`]）。
+    #[cfg(test)]
+    test_only_fake_audio: bool,
+    /// 仅测试：上一次 `build_bgm_request` 实际用的 `fade_out_ms`（验证 map 的 200/1ms）。
+    #[cfg(test)]
+    last_bgm_fade_out_ms: Option<u32>,
 }
 
 /// 三路增益（原版配置块的 `+20` / `+28` / `+36`）。
@@ -514,6 +531,7 @@ impl ChannelSet {
             // 用 `std::array::from_fn` 逐个生成，语义一样且不要求 `Copy`。
             se: std::array::from_fn(|_| None),
             pending_bgm_fade_in_ms: 0,
+            pending_bgm_fade_out_ms: None,
             gains: Gains::DEFAULT,
             started: 0,
             finished: 0,
@@ -524,6 +542,10 @@ impl ChannelSet {
             se_state_chg_count: 0,
             missing: std::collections::BTreeMap::new(),
             frames_total: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            test_only_fake_audio: false,
+            #[cfg(test)]
+            last_bgm_fade_out_ms: None,
         })
     }
 
@@ -616,6 +638,11 @@ impl ChannelSet {
     /// [`VoiceChannel::start`] 的注释。失败只记进 `failures` 不 panic：
     /// 一次容器打不开不该让整个 ADV 卡死（画面还要继续）。
     fn spawn(&mut self, req: PlayRequest, label: String, channel: AudioChannel) -> Option<VoiceChannel> {
+        #[cfg(test)]
+        if self.test_only_fake_audio {
+            self.started += 1;
+            return Some(VoiceChannel::test_only_dummy(&label));
+        }
         let lib = match Library::open_dir(&self.lib_dir) {
             Ok(l) => l,
             Err(e) => {
@@ -638,19 +665,52 @@ impl ChannelSet {
     /// 现在旧曲只 `request_stop` 进 `dying_bgm` 后台淡出，新曲立即起播
     /// （代价：最多约一个淡出时长的叠化）；退出时才在 `shutdown` 里统一 `join`。
     fn build_bgm_request(
-        &self,
+        &mut self,
         file: &str,
         fade_in_ms: u32,
         fade_out_x10: Option<i64>,
     ) -> PlayRequest {
+        let fade_out_ms = self
+            .pending_bgm_fade_out_ms
+            .take()
+            .unwrap_or(super::STOP_FADE_OUT_MS);
+        #[cfg(test)]
+        {
+            self.last_bgm_fade_out_ms = Some(fade_out_ms);
+        }
         PlayRequest {
             key: AssetKey::path(file),
             gain: self.gains.bgm,
             fade_in_ms,
             looping: fade_out_x10 != Some(0),
             max_secs: None,
-            fade_out_ms: super::STOP_FADE_OUT_MS,
+            fade_out_ms,
         }
+    }
+
+    /// 当前 BGM 槽是否**真的在播**（有句柄且播放线程未结束）。
+    ///
+    /// 地图状态机 `this+16 → sub_403520`（`CDS::IsPlaying`）的等价物：
+    /// 选事件时据此决定 `4417` 是否置位（200ms 淡出等待）。没有音频通道
+    /// （`AdvDriver::audio() == None`）时宿主给 map 的 `bgm_playing` 恒 false。
+    pub fn is_bgm_playing(&self) -> bool {
+        self.bgm.as_ref().is_some_and(|ch| !ch.is_finished())
+    }
+
+    /// 地图 BGM 起播（原版 `0x40ED80` 12017-12018 / `0x412470` 14194-14195）：
+    /// `sub_4033B0(B, this+4418)` 打开 `BGM_Axx.wav` → `sub_403420(B, 1, 0, 0)`。
+    ///
+    /// * flags=1 → **循环**（`play_bgm_with_fade(..., None)` 的 `looping = true`）；
+    /// * 无淡入（`fade_in_x10 = Some(0)` → 0ms）；
+    /// * 之后的停止走 `SetFadeOut(sub_4121F0(200))`：把 `fade_out_ms` 记为 200（或
+    ///   `skip_transitions` 时 1），`stop_bgm()` 即开始这段淡出。
+    ///
+    /// 与 `\Bgm` 的差别：原版 map **不**做同号去重（Init 时先 StopWave+CloseWave
+    /// 再 OpenWave+PlayWave），所以这里先 `stop_bgm()` 旧曲再由调用方调本函数。
+    pub fn play_map_bgm(&mut self, id: u32, fade_out_ms: u32) {
+        self.pending_bgm_fade_out_ms = Some(fade_out_ms);
+        // 原版 `PlayWave(..., flags=1, 0)`：循环 + 无淡入（fade_in_x10 = Some(0)）。
+        self.play_bgm_with_fade(id, Some(0), None);
     }
 
     /// 播 BGM，并显式指定淡入/淡出时长（**这是 `\Bgm` 的正确入口**）。
@@ -673,6 +733,8 @@ impl ChannelSet {
         if self.current_bgm_id == Some(id)
             && self.bgm.as_ref().is_some_and(|ch| !ch.is_finished())
         {
+            // 同号去重：不重建请求，消费掉本次的一次性淡出参数，避免残留给下一首。
+            self.pending_bgm_fade_out_ms = None;
             return;
         }
         // 0.1 秒单位 → 毫秒。负数或离谱值一律当 0（不淡入），
@@ -697,10 +759,14 @@ impl ChannelSet {
         if self.current_bgm_id == Some(id)
             && self.bgm.as_ref().is_some_and(|ch| !ch.is_finished())
         {
+            self.pending_bgm_fade_out_ms = None;
             return;
         }
         match self.table.resolve_bgm(id) {
-            AdvSound::StopBgm => self.stop_bgm(),
+            AdvSound::StopBgm => {
+                self.pending_bgm_fade_out_ms = None;
+                self.stop_bgm();
+            }
             AdvSound::Bgm { file } => {
                 let req = self.build_bgm_request(&file, fade_in_ms, fade_out_x10);
                 let label = format!("BGM {file}");
@@ -712,6 +778,7 @@ impl ChannelSet {
                 }
             }
             AdvSound::Missing { section, id } => {
+                self.pending_bgm_fade_out_ms = None;
                 *self.missing.entry((section, id)).or_insert(0) += 1;
             }
             // BGM 通道不会收到这两种（它们在 SE 段），保守地忽略而不是 panic。
@@ -1188,6 +1255,93 @@ impl ChannelSet {
     /// 有没有还在响的声音。
     pub fn is_playing(&self) -> bool {
         self.bgm.is_some() || self.voice.is_some() || self.se.iter().any(Option::is_some)
+    }
+}
+
+/// 仅测试：不碰声卡的「假播放线程」（等 `request_stop` 才结束）。
+#[cfg(test)]
+impl VoiceChannel {
+    pub(crate) fn test_only_dummy(label: &str) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || -> Result<PlayReport, String> {
+            while !stop_for_thread.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(PlayReport {
+                sample_rate: 44100,
+                fact_frames: None,
+                block_count: 1,
+                buffers: 0,
+                bytes: 0,
+                frames: 0,
+                passes: 1,
+                wall_secs: 0.0,
+                pool_bytes: 0,
+                mem: crate::audio::meter::MemSample::default(),
+                call_report: None,
+            })
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+            label: label.to_owned(),
+        }
+    }
+}
+
+/// 仅测试：**不打开任何音频设备**的 [`ChannelSet`] 计数替身。
+///
+/// 让宿主/地图的真实 `play_map_bgm → play_bgm_inner → resolve_bgm →
+/// build_bgm_request → spawn` 路径在无声卡机器上也能被断言：
+/// `started` / `bgm_stops` / `current_bgm_id` / `bgm_label` / `bgm_failures`。
+/// `test_only_fake_audio = true` 时 `spawn` 只装一个 `test_only_dummy` 线程。
+#[cfg(test)]
+impl ChannelSet {
+    pub(crate) fn test_only_with_bgm_map(bgm: &[(u32, &str)]) -> Self {
+        let mut set = Self {
+            table: SoundTable {
+                bgm: std::collections::HashMap::new(),
+                se: std::collections::HashMap::new(),
+            },
+            lib_dir: std::path::PathBuf::new(),
+            bgm: None,
+            current_bgm_id: None,
+            voice: None,
+            dying_voice: Vec::new(),
+            dying_se: Vec::new(),
+            dying_bgm: Vec::new(),
+            se: std::array::from_fn(|_| None),
+            pending_bgm_fade_in_ms: 0,
+            pending_bgm_fade_out_ms: None,
+            gains: Gains::DEFAULT,
+            started: 0,
+            finished: 0,
+            reports: Vec::new(),
+            failures: Vec::new(),
+            bgm_stops: 0,
+            se_slot_out_of_range: 0,
+            se_state_chg_count: 0,
+            missing: std::collections::BTreeMap::new(),
+            frames_total: Arc::new(AtomicU64::new(0)),
+            test_only_fake_audio: true,
+            last_bgm_fade_out_ms: None,
+        };
+        for (id, file) in bgm {
+            set.table.bgm.insert(*id, (*file).to_owned());
+        }
+        set
+    }
+
+    /// 测试用：直接装入一个「正在播」的假 BGM 槽（不经过 play 路径）。
+    pub(crate) fn test_only_install_playing_bgm(&mut self, id: u32) {
+        self.bgm = Some(VoiceChannel::test_only_dummy("BGM test.wav"));
+        self.current_bgm_id = Some(id);
+    }
+
+    /// 测试用：上一次 `build_bgm_request` 实际用的淡出毫秒数。
+    pub(crate) fn test_only_last_bgm_fade_out_ms(&self) -> Option<u32> {
+        self.last_bgm_fade_out_ms
     }
 }
 
@@ -2220,6 +2374,7 @@ mod tests {
                 dying_bgm: Vec::new(),
                 se: std::array::from_fn(|_| None),
                 pending_bgm_fade_in_ms: 0,
+                pending_bgm_fade_out_ms: None,
                 gains: Gains::DEFAULT,
                 started: 0,
                 finished: 0,
@@ -2230,6 +2385,10 @@ mod tests {
                 se_state_chg_count: 0,
                 missing: std::collections::BTreeMap::new(),
                 frames_total: Arc::new(AtomicU64::new(0)),
+                #[cfg(test)]
+                test_only_fake_audio: false,
+                #[cfg(test)]
+                last_bgm_fade_out_ms: None,
             }
         }
     }
@@ -2366,7 +2525,7 @@ mod tests {
 
     #[test]
     fn bgm_arg4_zero_means_non_looping() {
-        let set = ChannelSet::dummy_empty_for_test();
+        let mut set = ChannelSet::dummy_empty_for_test();
         let non_loop = set.build_bgm_request("BGM_A16.wav", 0, Some(0));
         assert!(!non_loop.looping, "fade_out_x10 == Some(0) 时必须不循环");
 

@@ -155,11 +155,28 @@ impl LoadedScene {
 
     /// 收集本场景持有的全部 GPU 贴图句柄（主贴图 + 按钮变体 + `.tan` 多帧），
     /// 供换场/退出时交给 `Renderer::free_texture` 回收。
+    ///
+    /// docs/160：`ids` 的条目与 `upload_cached` 的调用一一对应，**必须原样保留**
+    /// （每次调用换 1 份引用）；而 `variant_ids` 记的是 [`load_button_variants`]
+    /// 已经推进 `ids` 的**同一个句柄**，不是第二次 `upload_cached`。引用计数下
+    /// 这里再列一遍会让一次 `free_texture` 释放两份引用，把其它场景仍在用的共享
+    /// 贴图一起删掉 —— 所以只补 `ids` 里没出现过的变体 / `.tan` 帧句柄。
     pub(super) fn collect_texture_ids(&self, out: &mut Vec<TextureId>) {
+        let start = out.len();
         out.extend(self.ids.iter().flatten().copied());
-        out.extend(self.variant_ids.values().map(|&(id, _, _)| id));
+        let mut seen: std::collections::HashSet<TextureId> =
+            out[start..].iter().copied().collect();
+        for &(id, _, _) in self.variant_ids.values() {
+            if seen.insert(id) {
+                out.push(id);
+            }
+        }
         for anim in self.tan_anims.values() {
-            out.extend(anim.frames().iter().map(|f| f.id));
+            for f in anim.frames() {
+                if seen.insert(f.id) {
+                    out.push(f.id);
+                }
+            }
         }
     }
 
@@ -366,7 +383,12 @@ fn load_one(
     };
     // 尺寸以**贴图自己的头**为准：`plan_frame` 的 dest.w/h 是
     // 「贴图宽高 × stretch%」，填错了位置就全错（而且错得很像「图片没对齐」）
-    let id = renderer.upload(&surface);
+    //
+    // docs/160：按贴图名共享 GPU 上传（同 `tex_cache` 的 CPU 解码键）。
+    // 换场时 `apply_pending` 先加载新场景、再把旧场景的句柄交回 `free_texture`：
+    // 新旧共用的贴图在加载时命中同一个 `TextureId`（refs=2），旧场景释放只减到 1，
+    // 新场景的画面不会因为旧句柄被回收而缺图。
+    let id = renderer.upload_cached(name, &surface);
     Ok(Some((width, height, priority, id)))
 }
 
@@ -378,7 +400,10 @@ pub(super) fn load_t32_with_header(
 ) -> Option<(TextureId, u32, u32, u32, i32, i32)> {
     // docs/146：与 `decode_one` 共用同一张解码缓存（按钮变体 / 数字贴图跨场景复用）。
     let img = crate::tex_cache::decode_image(assets, name).ok()?;
-    let id = renderer.upload(&img.surface);
+    // docs/160：这次 `upload_cached` 换来的 1 份引用由调用方（`AlbumBar`）记进
+    // `bgm_digits` / `page_digits` / `bgm_thumbs` / `page_thumbs`，并在
+    // `AlbumBar::collect_texture_ids` 里随其它句柄一起交回 `free_texture` 一次。
+    let id = renderer.upload_cached(name, &img.surface);
     Some((
         id,
         img.width,
@@ -746,6 +771,62 @@ mod tests {
         let (table, priorities) = collect_prms(&assets, &names);
         assert!(table.is_empty(), "这三条都不该进表");
         assert!(priorities.is_empty(), "没进表就没有优先级");
+    }
+
+    /// docs/160：`collect_texture_ids` 不能把 `variant_ids` 里与 `ids` 重复的同一个
+    /// 句柄再列一遍 —— 引用计数下那等于多 `free_texture` 一次，会把其它场景仍在用的
+    /// 共享 GPU 贴图一起删掉（换场时旧场景的 `stale_textures` 就踩这个）。
+    ///
+    /// 反过来，`ids` 自己的条目必须原样保留：本场景对同一个 key 调了两次
+    /// `upload_cached`（两次 acquire）时，就该交出两次、释放两份引用。
+    #[test]
+    fn collect_texture_ids_lists_each_handle_once_per_acquire() {
+        let rat = crate::modes::minimal::synthetic_rat(&["ptbtn00.t32"], 10, 0, 0);
+        let mut variant_ids = BTreeMap::new();
+        variant_ids.insert(("ptbtn00.t32".to_owned(), 'f'), (TextureId(6), 10u32, 10u32));
+        variant_ids.insert(("ptbtn00.t32".to_owned(), 'l'), (TextureId(7), 10u32, 10u32));
+        let scene = LoadedScene {
+            name: "synthetic.rat".to_owned(),
+            rat,
+            table: TextureTable::new(),
+            // 5 出现两次 = 本场景为同一 key 调了两次 `upload_cached`（两份引用）；
+            // 6 = `load_button_variants` 推进 `ids` 的那一份（`variant_ids` 也记着它）；
+            // None 不是句柄；7 只在 `variant_ids` 里（测试夹具的兜底形态）。
+            ids: vec![
+                Some(TextureId(5)),
+                Some(TextureId(6)),
+                None,
+                Some(TextureId(5)),
+            ],
+            textures: Vec::new(),
+            variant_ids,
+            priorities: BTreeMap::new(),
+            prm: PrmTable::new(),
+            origins: BTreeMap::new(),
+            tan_anims: BTreeMap::new(),
+            additive_textures: BTreeSet::new(),
+        };
+        let mut out = Vec::new();
+        scene.collect_texture_ids(&mut out);
+        assert_eq!(
+            out,
+            vec![TextureId(5), TextureId(6), TextureId(5), TextureId(7)],
+            "ids 原样保留；variant 6 已在 ids 里不得重复；只在 variant_ids 里的 7 补一次"
+        );
+        // 追加到已有 Vec 也不能把前面已有的句柄当成本场景的。
+        let mut with_prefix = vec![TextureId(6)];
+        scene.collect_texture_ids(&mut with_prefix);
+        assert_eq!(
+            with_prefix,
+            vec![
+                TextureId(6),
+                TextureId(5),
+                TextureId(6),
+                TextureId(5),
+                TextureId(7)
+            ],
+            "去重只看本场景刚追加的那段（start..），不能吞掉调用方已有的句柄"
+        );
     }
 }
 

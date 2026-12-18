@@ -437,6 +437,27 @@ struct SlotTextLayer {
     fade_secs: f32,
 }
 
+/// 槽位文字层**首次建层**时的 `(revealed, fade_secs)`（docs/117 / docs/159）。
+///
+/// 两个调用点必须同一份公式：`refresh_slot_text` 的 `None` 分支（真正上传）与
+/// `attach_slot_text_layer_for_test`（无 GPU 测试替身）。
+///
+/// * 入场期（`play_anims && tick < rest_tick`）→ `(false, 0.0)`：文字层不上传可见，
+///   到 `rest_tick` 后由 `advance_by` 置 `revealed` 并走 300ms 淡入
+///   （原版 `sub_416030` 的 `SetEffect(1, 300)`，docs/117）。
+/// * `ready`（`!play_anims` 定格预览 / **`tick >= rest_tick` 时首次建层**）→
+///   `(true, 0.3)` = alpha 255 立即满不透明。后一种就是**写盘确认后的原地重画**：
+///   原版 `sub_415CB0` 只 `sub_415940` 重建文字对象并 `Show(...,1)`，没有
+///   `SetEffect`（docs/159 §1）—— 不能重新淡入 300ms。
+pub(super) fn initial_slot_text_state(
+    play_anims: bool,
+    tick: u32,
+    rest_tick: u32,
+) -> (bool, f32) {
+    let ready = !play_anims || tick >= rest_tick;
+    (ready, if ready { 0.3 } else { 0.0 })
+}
+
 /// 槽位文字的颜色：正常 / 禁用（空槽）。
 ///
 /// 取自 `Font.tbl` 色表（[`fmt_font::FONT_COLORS`]）：`0` = 白、`7` = 黑（暗）。
@@ -1429,10 +1450,10 @@ impl SceneState {
         };
         let (revealed, fade_secs) = match self.slot_text.as_ref() {
             Some(prev) => (prev.revealed, prev.fade_secs),
-            None => {
-                let ready = !self.play_anims || self.tick >= self.rest_tick;
-                (ready, if !self.play_anims { 0.3 } else { 0.0 })
-            }
+            // ★ docs/159：首次建层的 `(revealed, fade_secs)` 见
+            //   [`initial_slot_text_state`]（`tick >= rest_tick` 之后才首次建层 =
+            //   写盘后的原地重画，直接满不透明；入场期建层仍是 `(false, 0.0)`）。
+            None => initial_slot_text_state(self.play_anims, self.tick, self.rest_tick),
         };
         println!(
             "  [SAVELOAD] 槽位文字层已上传（{} 个字形）",
@@ -3082,8 +3103,10 @@ impl SceneState {
                         eprintln!("             → 写盘槽 {} 失败：{e}", slot + 1);
                     }
                 }
-                // 原版写完会留在存档界面并刷新 11 行文字（`WriteSaveSlot` 之后
-                // 重新 `FillSlotText`），所以这里回到 `pfscr10.rat` 并重扫。
+                // 原版 `sub_415CB0` 写完留在存档界面：只 `sub_415940` 重建该槽文字并
+                // `Show(...,1)`，主 `.rat` 不重播入场（docs/159 §1）。`back_to_saveload_scene`
+                // 在「已在 pfscr10.rat」时原地 `rescan_slots()`；`refresh_slot_text`
+                // 对入场后重建的层直接给满不透明（Show(1)，非 SetEffect 300ms）。
                 self.back_to_saveload_scene(SaveLoadMode::Save);
             }
             DialogAction::GoNext => {
@@ -3114,13 +3137,18 @@ impl SceneState {
 
     /// 回到存档界面并重扫 11 槽（写盘之后）。
     ///
-    /// # 为什么先看历史栈顶
+    /// # docs/159：原版写盘后**原地刷新**，不换场/不重播入场
     ///
-    /// 写盘之前玩家是**从存档界面点进弹窗**的，所以 `history` 栈顶就是那张
-    /// `pfscr10.rat`。此时正确动作是 `Pop`（退出弹窗这一层），而不是
-    /// `Replace` —— 后者会把弹窗那一层永远留在栈里，于是下一次按 `Esc`
-    /// 会「回到」那张已经不在的 `pfscr10.rat` 副本，再按一次又回到同一张，
-    /// 表现为「返回键卡住」。
+    /// 玩家是在 `pfscr10.rat` 上点槽位 → 弹窗（模态属于同一个 `SceneState`，不压
+    /// `history`）→ 确认写盘，所以 `self.scene` 本来就是 SAVELOAD 场景：走第一分支
+    /// `rescan_slots()` 原地换表、下一帧重建文字层。原版 `sub_414A70`（Update）在
+    /// 弹窗结果=1 时调 `sub_415CB0`，后者只 `sub_415940` 重建文字对象并 `Show(...,1)`，
+    /// 主 `.rat` 不重置/不淡出、不发换场请求 —— 所以不能 `Pop`/`Replace`（那会加载
+    /// 新 `.rat` 从 tick 0 重播淡入，见 docs/159 §1）。
+    ///
+    /// 下面的 `Pop`/`Replace` 只是异常状态的兜底（当前场景不是 `pfscr10.rat` 却执行了
+    /// `SaveSlot` 动作 —— 正常按钮流程走不到）：`history` 栈顶是 `pfscr10.rat` 就弹栈，
+    /// 否则 `Replace`，避免把这一层永远留在栈里。
     fn back_to_saveload_scene(&mut self, mode: SaveLoadMode) {
         let target = mode.scene_name().to_owned();
         if self.scene.name.eq_ignore_ascii_case(&target) {
@@ -4293,13 +4321,12 @@ impl SceneState {
             }
         }
         if let Some(res) = self.modal_resolution.as_ref() {
-            let skip_modal_fade = matches!(
+            // 原版 `sub_40DE20` 的 GoTitle 确认特例（直接写 `{8,1,1,1}`、不先
+            // `SetEffect(2)`）—— 判据集中在 `skips_modal_fade_out`，见其文档与 docs/159。
+            let skip_modal_fade = skips_modal_fade_out(
                 res,
-                DialogResolution::Confirmed(DialogAction::ReturnToTitle)
-            ) && self
-                .pending_dialog
-                .as_ref()
-                .is_some_and(|d| d.kind == DialogKind::GoTitle);
+                self.pending_dialog.as_ref().map(|d| d.kind),
+            );
             if !skip_modal_fade && self.play_anims && modal.fade_out_target > modal.rest_tick {
                 modal.fading_out = true;
                 modal.playing = true;
@@ -4415,6 +4442,36 @@ impl SceneState {
     }
 }
 
+/// GoTitle 确认时是否**跳过模态自身的 `SetEffect(2)` 淡出**（docs/159 §2）。
+///
+/// # 原版机器码（`GA_chs.exe` `sub_40DE20` = DIALOG 的 OnMsg，`0x40DE20..0x40DEE1`）
+///
+/// 按钮消息 `18603`（`0x48AB`）分支（反汇编 `0x40DE32..0x40DE78`）：
+/// * `eax = [esi+0x1C]`（对话框 `.rat` 句柄），和 `a4`（消息的对象句柄）比对；
+/// * `ecx = parent_req->[+0x0C]`（父请求 payload），`dec ecx`：
+///   * `== 0`（payload = 1，普通对话框）：按钮 110 置 `[esi+0x14] |= 1` 后落到
+///     `0x40DE5F` 的 `CGMan::SetEffect(..., 2, 0, 0, 0)`；
+///   * `- 3 == 0`（payload = 4，`{4,3,1,4}` = **GoTitle**，docs/134）：若按钮 `110`
+///     （`0x6E`）→ `0x40DE7A..0x40DEAF` 直接往 `[parent+0x31C]` 写
+///     `{8, 1, 1, 1}`（`RequestScene(8,1,1)`，title director、不播 LOGO）并 `ret`，
+///     **不回落到 `SetEffect(2)`**；按钮 111 / 其它仍走 `0x40DE5F` 的 `SetEffect(2)`；
+///   * 其余（payload 5/6 → GoNext）同样走 `SetEffect(2)`。
+/// * 淡出播完（`18501` + `IsShow == 0`）才由 `0x40DEBD..0x40DED8` → `sub_40DDD0`
+///   把结果写回父请求 `+0x0C` 并把节点 state 置 5。
+///
+/// ⇒ 我方 `handle_modal_input` 里对「GoTitle + 确认(ReturnToTitle)」**不置
+/// `modal.fading_out`**、当帧直接 `apply_dialog_resolution_modal` 是正确的原版行为
+/// （docs/117/139 曾列为「留待」，本轮证实并钉住）。取消/GoNext 等仍必须播完淡出。
+pub(super) fn skips_modal_fade_out(
+    resolution: &DialogResolution,
+    kind: Option<DialogKind>,
+) -> bool {
+    matches!(
+        resolution,
+        DialogResolution::Confirmed(DialogAction::ReturnToTitle)
+    ) && kind == Some(DialogKind::GoTitle)
+}
+
 /// 变体贴图的目标尺寸：按 base 贴图同样的 `stretch%` 重算，而不是套用 base 的 `dest`。
 ///
 /// # 为什么需要它（而不是直接用 `quad.dest.w/h`）
@@ -4519,11 +4576,14 @@ impl SceneState {
     /// 之后 `advance_by` 的显现（tick>=rest_tick）/300ms 淡入状态机照常运行。
     #[cfg(test)]
     pub(super) fn attach_slot_text_layer_for_test(&mut self, texture: rt_gfx::TextureId) {
-        let ready = !self.play_anims || self.tick >= self.rest_tick;
+        // 与 `refresh_slot_text` 同一个 `initial_slot_text_state`（docs/159）：
+        // tick>=rest 之后首次建层 = 写盘后的原地重画，直接满不透明；入场期才是 (false, 0.0)。
+        let (revealed, fade_secs) =
+            initial_slot_text_state(self.play_anims, self.tick, self.rest_tick);
         self.slot_text = Some(SlotTextLayer {
             texture,
-            revealed: ready,
-            fade_secs: if !self.play_anims { 0.3 } else { 0.0 },
+            revealed,
+            fade_secs,
         });
     }
 

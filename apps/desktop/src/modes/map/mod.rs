@@ -257,6 +257,62 @@ impl MapAssetSet {
 pub struct MapSnapshot {
     /// 快照 +328..+352 六个 dword（= `w004..w009`）的低字节，按 CHAR 槽 1..6 排列。
     pub char_slots: [u8; 6],
+    /// 快照 +352 的 dword 低 16 位（= VM `w010`）：地图 BGM 的 `adv_sound.tbl`
+    /// `[ADV_BGM]` ordinal key（`sub_40ED80` @ 0x40EF3A..0x40EF70：`mov eax,[esp+0x294]`
+    /// = 0x1CC 快照 +0x160 = `w010`，`and eax,0xffff` 后交给 `GetStrFromIdx`）。
+    /// `0` = 无 BGM（原版缓存 `this+4678` 初值也是 0 → 不发任何播放命令）。
+    pub bgm_id: u16,
+}
+
+/// 地图 BGM（原版 `this+16` = `*(game+820)` 共享 BGM 包装）要宿主执行的动作。
+///
+/// 状态机只排队，不持有音频设备 —— 与 [`MapSound`] 同一分工：宿主 `AdvScene`
+/// 从 [`MapScene::drain_bgm_ops`] 取出，落到 `AdvDriver` 的
+/// `audio::adv_audio::ChannelSet`（与 ADV `\Bgm` 共用一个 BGM 槽，对应原版
+/// `app+820` 的唯一 wave 句柄）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MapBgmOp {
+    /// `sub_4033B0(B, this+4418)` + `sub_403420(B, 1, 0, 0)`：循环、无淡入。
+    /// `id` = `w010`（`ADV_BGM` key），`file` = 查表得到的 wav 名；
+    /// `fade_out_ms` = 以后 `setfadeout` 的时长（`sub_4121F0(200)` → 200，关动画 1）。
+    Play {
+        id: u32,
+        file: String,
+        fade_out_ms: u32,
+    },
+    /// `sub_403540(B, sub_4121F0(200))`：选事件且 BGM 在播 → 开始淡出。
+    /// 宿主应立即 `stop_bgm()`（通道按 `Play::fade_out_ms` 在后台淡出）。
+    FadeOut { ms: u32 },
+    /// `0x4741` 淡出完成 → `sub_403490` StopWave + `sub_4034B0` CloseWave。
+    Stop,
+}
+
+/// 原版 `ga_base.tbl BASE:ADV_SND` → `adv_sound.tbl`；BGM 段名 `ADV_BGM`。
+const MAP_BGM_TABLE: &str = "adv_sound.tbl";
+const MAP_BGM_SECTION: &str = "ADV_BGM";
+
+/// 原版 `0x40ED80` 12001-12003：`GetStrFromIdx(adv_sound.tbl[ADV_BGM], w010 & 0xFFFF)`。
+///
+/// 真实数据：`41 → BGM_A20.wav`、`26 → BGM_A07.wav`（`ADV_BGM` 是 ordinal 段，
+/// key 存在 `Entry::key`，value 为拉丁 1 文件名）。id 0 / 表缺失 / 无此条 → `None`。
+fn resolve_map_bgm_file(assets: &Assets, id: u16) -> Option<String> {
+    if id == 0 {
+        return None;
+    }
+    let raw = assets.read_path(MAP_BGM_TABLE).ok()?;
+    let tbl = fmt_tbl::Iidx::parse(&raw).ok()?;
+    for e in tbl.entries_in(MAP_BGM_SECTION) {
+        if e.name.is_some() {
+            continue;
+        }
+        if e.key == u32::from(id) {
+            let s = e.value_latin1();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
 }
 
 /// 地图场景（M2）。
@@ -298,11 +354,32 @@ pub struct MapScene {
     /// 原版 `*(game+776)+8 == 0` → `sub_4121F0(a2)` 返回 1ms（GAS1 `unknown_00[2]`，我方
     /// [`crate::modes::adv::settings::RuntimeConfig::skip_transitions`] 的「关闭动画」）。
     skip_transitions: bool,
-    /// 原版 `this+16`（地图 BGM 播放器）是否在播（`sub_403520`）。我方 map 目前不播 BGM → false。
+    /// 快照 +352 的 `w010` 低 16 位（`ADV_BGM` 的 key；`0` = 不播）。
+    bgm_id: u16,
+    /// 原版 `this+4418`：`w010` 查 `adv_sound.tbl [ADV_BGM]` 得到的 wav 资源名
+    /// （如 `BGM_A20.wav`）。`None` = id 0 / 表里没有这条 → 不播（也不影响菜单返回重播：
+    /// 原版重播用的是这条路径，空串时 `sub_4033B0` 返回 0）。
+    bgm_file: Option<String>,
+    /// 原版配置块 `config[6]`（`*(game+776)+24` = GAS1 `unknown_18`）≠ 0：
+    /// **BGM 静音开关**。宿主从 `GasSettings::unknown_18` 同步（[`Self::set_bgm_muted`]）。
+    bgm_muted: bool,
+    /// 原版 `this+4678` 的等价：Init（`0x40ED80`）时「`w010` 首次查表并决定起播」待做。
+    /// 宿主在 map 打开后第一次 [`Self::sync_map_bgm`] 前调 [`Self::begin_initial_bgm`]。
+    bgm_init_pending: bool,
+    /// 原版 `this+4417` 在「暂停菜单挂起期间」的复用值：Esc（`sub_412290`）写
+    /// `4417 = config[6] != 0`（当时是否静音）。菜单关闭后 `sub_412470` 用它判重播。
+    esc_bgm_muted: bool,
+    /// 暂停菜单挂起中（`on_menu_open` 置位；`on_menu_return` 清）。原版主相位 3。
+    in_menu: bool,
+    /// 原版 `this+16`（= `*(game+820)` 共享 BGM 包装）是否在播（`sub_403520`）。
+    /// 由宿主按真实 `ChannelSet::is_bgm_playing()` 回写，**不是**乐观值：
+    /// 没有音频通道 / 打开失败 / 淡出档停了 → false。
     bgm_playing: bool,
     /// 原版 `this+4417`：选事件时给正在播的 BGM `SetFadeOut(200ms)`，淡完前不派发。
     /// `Some(ms)` = 还在等 BGM 淡出（剩余毫秒）；`None` = 4417 为 0。
     bgm_fade_wait_ms: Option<u32>,
+    /// 待宿主执行的 BGM 动作（[`MapBgmOp`]；按产生顺序消费）。
+    bgm_ops: Vec<MapBgmOp>,
     face_tbl: FaceTable,
     place_tbl: PlaceTable,
     speakers: Option<SpeakerNames>,
@@ -369,6 +446,30 @@ impl MapScene {
                     .map_err(|e16| format!("TEX32：{e32}；TEX16 回退也失败：{e16}"))
             }
         }
+    }
+
+    /// 同 [`Self::open_snapshot`]，但当前块号强制用 `block`（docs/158）。
+    ///
+    /// 原版 `sub_40EB70`（map Init）有两条路：
+    /// * `request.payload == 0`（`\Exit(1)` 正常进入）：`node+4964 ← state[3]`（`game+776+144`）；
+    /// * `request.payload != 0`（读档回到地图：`sub_416030` 读档完成后发
+    ///   `{type=snapshot[452], sub=1, stage=1, payload=1}`）：`sub_412600(local←snapshot)`，
+    ///   `node+4964 ← local[456]`（快照尾部第二个 dword = 存档里的地图块号），
+    ///   **不看** `state[3]`。
+    ///
+    /// 这里把 `state28[3]` 换成 `block` 再走同一条 open 链：地图的「当前块」字段
+    /// 与 `state28[3]` 保持一致（`block()`、事件 `Selected.block` 都取它）。
+    pub fn open_snapshot_in_block(
+        assets: &Assets,
+        state28: [u32; 7],
+        block: u32,
+        clock: GameClock,
+        flags: &[u8; 256],
+        snapshot: MapSnapshot,
+    ) -> Result<Self, String> {
+        let mut s28 = state28;
+        s28[3] = block;
+        Self::open_snapshot(assets, s28, clock, flags, snapshot)
     }
 
     /// 指定资源位深套打开（不自动回退）。测试/诊断用；`open` 内部也走这里。
@@ -527,6 +628,9 @@ impl MapScene {
             need(name, &mut rects, false)?;
         }
 
+        // `0x40ED80` 12001-12003：`this+4418` = 前缀 + `BASE:BGM` + `ADV_BGM[w010]`；
+        // 查表失败/ id 0 时为空串（不播）。
+        let bgm_file = resolve_map_bgm_file(assets, snapshot.bgm_id);
         let rows = tbi.active_rows(block, clock.minute_of_day(), flags);
         Ok(Self {
             table,
@@ -551,8 +655,15 @@ impl MapScene {
             sounds: Vec::new(),
             esc_latched: false,
             skip_transitions: false,
+            bgm_id: snapshot.bgm_id,
+            bgm_file: bgm_file.clone(),
+            bgm_muted: false,
+            bgm_init_pending: bgm_file.is_some(),
+            esc_bgm_muted: false,
+            in_menu: false,
             bgm_playing: false,
             bgm_fade_wait_ms: None,
+            bgm_ops: Vec::new(),
             face_tbl,
             place_tbl,
             speakers,
@@ -638,16 +749,91 @@ impl MapScene {
     pub fn set_skip_transitions(&mut self, skip: bool) {
         self.skip_transitions = skip;
     }
-    /// 原版 `this+16` BGM 播放器是否在播（`sub_403520`）。我方 map 暂未接 BGM 播放，宿主可不调（默认 false）。
+    /// 原版 `this+16` BGM 播放器是否在播（`sub_403520`）。
+    /// 宿主按真实 `ChannelSet::is_bgm_playing()` 回写（无音频通道 → false）。
+    /// 注意：**不清 `4417` 的淡出等待** —— 原版 4417 只在 `0x4741` 到达时清 0；
+    /// 开始淡出后 `IsPlaying` 会先变 false，等待仍要走满 `sub_4121F0(200)` ms。
     pub fn set_bgm_playing(&mut self, playing: bool) {
         self.bgm_playing = playing;
-        if !playing {
-            self.bgm_fade_wait_ms = None;
-        }
     }
     /// 原版 `this+4417` 是否在等 BGM 淡出（`Some` = 处于等待）。
     pub fn bgm_fade_pending(&self) -> bool {
         self.bgm_fade_wait_ms.is_some()
+    }
+    /// 快照 +352 的 `w010`（`ADV_BGM` key）。
+    pub fn bgm_id(&self) -> u16 {
+        self.bgm_id
+    }
+    /// `this+4418` 解析出的 BGM 资源名（如 `BGM_A20.wav`）；`None` = 不播。
+    pub fn bgm_file(&self) -> Option<&str> {
+        self.bgm_file.as_deref()
+    }
+    /// 原版 `sub_403520` 的真实 BGM 在播状态（由宿主回写）。
+    pub fn bgm_playing(&self) -> bool {
+        self.bgm_playing
+    }
+    /// 当前 `config[6]`（BGM 静音；`GasSettings::unknown_18 != 0`）。
+    pub fn bgm_muted(&self) -> bool {
+        self.bgm_muted
+    }
+    /// 设置 `config[6]`（BGM 静音）。宿主在每帧 sync 与 `apply_runtime_config` 后同步。
+    pub fn set_bgm_muted(&mut self, muted: bool) {
+        self.bgm_muted = muted;
+    }
+    /// 当前是否处于「暂停菜单挂起」。
+    pub fn in_menu(&self) -> bool {
+        self.in_menu
+    }
+    /// 取出待宿主执行的 BGM 动作（[`MapBgmOp`]）。
+    pub fn drain_bgm_ops(&mut self) -> Vec<MapBgmOp> {
+        std::mem::take(&mut self.bgm_ops)
+    }
+    /// 原版 `0x40ED80` 的 BGM 起播决定（Init 一次）：`w010` 查表非空且 `!config[6]`
+    /// → 排一个 [`MapBgmOp::Play`]。静音/无曲目 → 什么也不排（但 `this+4418` 路径仍保留，
+    /// 供 Esc 静音→菜单取消静音→返回时 `sub_412470` 重播）。
+    pub fn begin_initial_bgm(&mut self) {
+        if !std::mem::take(&mut self.bgm_init_pending) {
+            return;
+        }
+        if self.bgm_muted {
+            return;
+        }
+        let Some(file) = self.bgm_file.clone() else { return };
+        self.bgm_ops.push(MapBgmOp::Play {
+            id: u32::from(self.bgm_id),
+            file,
+            fade_out_ms: self.configured_fade_ms(MAP_BGM_FADE_MS),
+        });
+    }
+    /// 原版 `sub_412290`（Esc → 暂停菜单）：`this+4404/+4408` 存旧相位、`this+4396=3`，
+    /// **`this+4417 = config[6] != 0`**（当时是否静音）。**不触碰 BGM 在播句柄**
+    /// —— 0x412290..0x41246F 里没有任何 `sub_4034xx` 调用，暂停菜单也不播 BGM。
+    pub fn on_menu_open(&mut self, bgm_muted: bool) {
+        self.esc_bgm_muted = bgm_muted;
+        self.in_menu = true;
+    }
+    /// 原版 `sub_412470`（菜单返回，主相位 3→旧相位）：仅当
+    /// `4417 == 1 && config[6] == 0`（Esc 时静音、菜单里取消了静音）时
+    /// `sub_4033B0(B, this+4418)` + `sub_403420(B,1,0,0)` **重开 BGM**。
+    /// 其它情况（原先在播/仍静音/路径空）什么都不做：在播的 BGM 从 Esc 起就没停过。
+    ///
+    /// 返回 `true` = 宿主应重播（已排入 `bgm_ops` 一个 Play）。只生效一次（清 `in_menu`）。
+    pub fn on_menu_return(&mut self, bgm_muted: bool) -> bool {
+        if !self.in_menu {
+            return false;
+        }
+        self.in_menu = false;
+        let reopen = self.esc_bgm_muted && !bgm_muted && self.bgm_file.is_some();
+        self.esc_bgm_muted = false;
+        if reopen {
+            let file = self.bgm_file.clone().unwrap_or_default();
+            self.bgm_ops.push(MapBgmOp::Play {
+                id: u32::from(self.bgm_id),
+                file,
+                fade_out_ms: self.configured_fade_ms(MAP_BGM_FADE_MS),
+            });
+        }
+        reopen
     }
     /// 取出自上次调用以来 `sub_402DB0` 排队的系统音（宿主用 `SysSfx` 播放）。
     pub fn drain_sounds(&mut self) -> Vec<MapSound> {
@@ -734,6 +920,10 @@ impl MapScene {
                     return MapOutcome::None;
                 }
                 self.bgm_fade_wait_ms = None;
+                // `0x410A90` 的 `0x4741`（BGM 淡出完成）：清 4417 → `sub_403490` StopWave
+                // → `sub_4034B0` CloseWave。此时当前 tick 的 phase 4 随即 `sub_4110C0` 派发。
+                self.bgm_playing = false;
+                self.bgm_ops.push(MapBgmOp::Stop);
             }
             self.dispatch_pending();
             return self.outcome.clone();
@@ -880,9 +1070,14 @@ impl MapScene {
     /// 进入 100ms 淡出（`0x4110CA0` phase 2 的确认分支：置 `subphase=3` + `0x411250(this,2,100,0,0)`）。
     fn begin_fade_out(&mut self, pending: MapPending) {
         // 原版 0x410D84..0x410DB5：只有事件（结果>=4）且 this+16 BGM 在播才给 4417 置位。
+        // 并对同一 BGM 调 `sub_403540(this+16, sub_4121F0(200))` = SetFadeOut(200ms)。
+        // 宿主立即 stop_bgm()（通道按起播时记下的 200/1ms 做后台淡出）；本状态机
+        // 只按毫秒数等待 `0x4741`，不依赖音频线程回信。
         self.bgm_fade_wait_ms = match pending {
             MapPending::Event { .. } if self.bgm_playing => {
-                Some(self.configured_fade_ms(MAP_BGM_FADE_MS))
+                let ms = self.configured_fade_ms(MAP_BGM_FADE_MS);
+                self.bgm_ops.push(MapBgmOp::FadeOut { ms });
+                Some(ms)
             }
             _ => None,
         };
@@ -1633,8 +1828,15 @@ impl MapScene {
             sounds: Vec::new(),
             esc_latched: false,
             skip_transitions: false,
+            bgm_id: 0,
+            bgm_file: None,
+            bgm_muted: false,
+            bgm_init_pending: false,
+            esc_bgm_muted: false,
+            in_menu: false,
             bgm_playing: false,
             bgm_fade_wait_ms: None,
+            bgm_ops: Vec::new(),
             face_tbl: FaceTable::default(),
             place_tbl: PlaceTable::default(),
             speakers: None,
@@ -1809,7 +2011,7 @@ mod tests {
             );
         }
         // 真实 ga08 存档 record+0x146 = (9,2,2,2,2,2,41,2,1,2) 的 w004..w009 低字节。
-        let snap = MapSnapshot { char_slots: [9, 2, 2, 2, 2, 2] };
+        let snap = MapSnapshot { char_slots: [9, 2, 2, 2, 2, 2], ..MapSnapshot::default() };
         let Ok(m) = MapScene::open_snapshot(&assets, state28, clock, &flags, snap) else {
             eprintln!("跳过：真资产打不开");
             return;
@@ -3230,5 +3432,236 @@ mod tests {
         for s in plan.iter().filter(|s| matches!(s.role, MapRole::Character { .. })) {
             assert_eq!((s.w, s.h), (32, 32), "Character 精灵 {} 必须原生 32×32（无缩放）", s.resource);
         }
+    }
+
+    // ── M5 收尾（docs/156）：地图 BGM（w010 → adv_sound.tbl ADV_BGM）+ 4417 + 菜单返回 ──
+
+    /// 真资产 + 指定 `w010`（快照 +352）打开地图（新游戏 28B：`[1,1,1,0,0,0,0]`）。
+    fn real_scene_with_bgm(clock: GameClock, bgm_id: u16) -> Option<MapScene> {
+        let assets = open_assets()?;
+        let snapshot = MapSnapshot {
+            char_slots: [0u8; 6],
+            bgm_id,
+        };
+        match MapScene::open_snapshot(&assets, [1, 1, 1, 0, 0, 0, 0], clock, &[0u8; 256], snapshot) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("跳过：{e}");
+                None
+            }
+        }
+    }
+
+    /// ★ docs/156（原版 `0x40ED80` 12000 区 / 0x40EF3A..0x40EF70）：地图 BGM 曲目 =
+    /// 0x1CC 快照 +352 = VM `w010`（低 16 位）→ `adv_sound.tbl [ADV_BGM]` ordinal key →
+    /// 文件名（this+4418）。真实数据：41 → `BGM_A20.wav`（0220.scn 末尾 `w010 = 41`）；
+    /// 26 → `BGM_A07.wav`（1040/1048 等 `w010 = 026`）。`!config[6]` 才起播。
+    #[test]
+    fn real_map_bgm_w010_resolves_adv_bgm_table_and_init_play_action() {
+        let Some(mut m) = real_scene_with_bgm(GameClock { day: 2, hour: 12, minute: 0 }, 41) else { return };
+        assert_eq!(m.bgm_id(), 41, "快照 +352（w010）低 16 位 → ADV_BGM key");
+        assert_eq!(m.bgm_file(), Some("BGM_A20.wav"), "ADV_BGM[41] = BGM_A20.wav（真表）");
+        assert!(!m.bgm_playing(), "open 本身不播：bgm_playing 是宿主回写的真实通道状态");
+        assert!(m.drain_bgm_ops().is_empty(), "open 不直接排 op（宿主先设 skip/mute 再 begin_initial_bgm）");
+        m.set_bgm_muted(false);
+        m.begin_initial_bgm();
+        assert_eq!(
+            m.drain_bgm_ops(),
+            vec![MapBgmOp::Play { id: 41, file: "BGM_A20.wav".into(), fade_out_ms: 200 }],
+            "config[6]==0 → 0x40ED80 起播：loop、无淡入、后续 SetFadeOut(200ms)"
+        );
+        m.begin_initial_bgm();
+        assert!(m.drain_bgm_ops().is_empty(), "Init 起播只一次（原版 this+4678 缓存）");
+
+        let Some(m26) = real_scene_with_bgm(GameClock { day: 0, hour: 12, minute: 0 }, 26) else { return };
+        assert_eq!(m26.bgm_id(), 26, "w010 = 026（atoi 26）");
+        assert_eq!(m26.bgm_file(), Some("BGM_A07.wav"), "ADV_BGM[26] = BGM_A07.wav（真表）");
+
+        // id 0 / 表外 id → 不播（原版 GetStrFromIdx 失败 → this+4418 空串）
+        let Some(mut m0) = real_scene_with_bgm(GameClock { day: 0, hour: 12, minute: 0 }, 0) else { return };
+        assert_eq!(m0.bgm_file(), None);
+        m0.begin_initial_bgm();
+        assert!(m0.drain_bgm_ops().is_empty());
+        let Some(mut m9) = real_scene_with_bgm(GameClock { day: 0, hour: 12, minute: 0 }, 9999) else { return };
+        assert_eq!(m9.bgm_file(), None, "ADV_BGM 没有 9999 → 无曲目");
+        m9.begin_initial_bgm();
+        assert!(m9.drain_bgm_ops().is_empty());
+
+        // config[6]!=0（BGM 静音）：Init 不播，但 this+4418 路径仍写进 bgm_file（供 sub_412470 重播）
+        let Some(mut mm) = real_scene_with_bgm(GameClock { day: 2, hour: 12, minute: 0 }, 41) else { return };
+        mm.set_bgm_muted(true);
+        mm.begin_initial_bgm();
+        assert!(mm.drain_bgm_ops().is_empty(), "config[6]!=0 → 0x40ED80 不起播");
+        assert_eq!(mm.bgm_file(), Some("BGM_A20.wav"), "路径仍被解析/保留");
+
+        // 关闭过渡（config[2]==0，skip_transitions）：sub_4121F0(200) → 1ms
+        let Some(mut ms) = real_scene_with_bgm(GameClock { day: 2, hour: 12, minute: 0 }, 41) else { return };
+        ms.set_skip_transitions(true);
+        ms.begin_initial_bgm();
+        assert_eq!(
+            ms.drain_bgm_ops(),
+            vec![MapBgmOp::Play { id: 41, file: "BGM_A20.wav".into(), fade_out_ms: 1 }]
+        );
+    }
+
+    /// ★ docs/156：4417 只在**真实** `bgm_playing`（宿主回写 `ChannelSet::is_bgm_playing`）为真时
+    /// 置位；换块不置位不排 op；选事件 → FadeOut{200}；宿主开始淡出（IsPlaying 先变 false）
+    /// **不取消** 200ms 等待；到点后才排 `Stop`（0x4741 → sub_403490 + sub_4034B0）。
+    #[test]
+    fn real_map_bgm_4417_waits_200ms_only_while_real_playing_then_emits_fadeout_and_stop() {
+        let Some(mut m) = real_scene_with_bgm(GameClock { day: 0, hour: 12, minute: 0 }, 41) else { return };
+        m.begin_initial_bgm();
+        assert_eq!(m.drain_bgm_ops().len(), 1, "Init 的 Play op");
+        m.set_bgm_playing(true); // 宿主已把 Play 落到 ChannelSet 后的真实回写
+        run_fades(&mut m);
+        assert!(m.is_ready());
+
+        // 换块（按钮 1）：结果 <4 → 不设 4417、不碰 BGM
+        let (x1, y1) = button_center(&m, 1);
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x1, y: y1 });
+        let _ = m.handle(rt_gfx::input::InputEvent::Click { x: x1, y: y1 });
+        assert_eq!(m.phase(), MapPhase::FadeOut);
+        assert!(!m.bgm_fade_pending(), "换块不设 4417");
+        assert!(m.drain_bgm_ops().is_empty(), "换块不 SetFadeOut/不停止 BGM");
+        assert!(m.bgm_playing());
+        for _ in 0..6 {
+            let _ = m.tick_ms(17);
+        }
+        assert_eq!(m.phase(), MapPhase::Dispatch);
+        let _ = m.tick_ms(17);
+        assert_eq!(m.block(), 1, "换到 BLOCK2");
+        assert!(m.bgm_playing(), "换块后 BGM 仍在播（0x4110C0 不触碰 this+16）");
+        run_fades(&mut m);
+        assert!(m.is_ready());
+
+        // 选事件（BLOCK2 的按钮 5）
+        let (x5, y5) = button_center(&m, 5);
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
+        let row = m.focus_row().expect("事件行").clone();
+        let row_index = m.focus().unwrap() - 4;
+        let _ = m.handle(rt_gfx::input::InputEvent::Click { x: x5, y: y5 });
+        assert_eq!(m.phase(), MapPhase::FadeOut);
+        assert!(m.bgm_fade_pending(), "事件且 BGM 在播 → 4417 = 1");
+        assert_eq!(m.drain_bgm_ops(), vec![MapBgmOp::FadeOut { ms: 200 }], "sub_403540(B, sub_4121F0(200))");
+        // 宿主执行 FadeOut（stop_bgm → 槽取走）后真实 is_bgm_playing=false：
+        // 但 4417 的等待只由 0x4741 到达（200ms）清 0，不许被 IsPlaying=false 清掉。
+        m.set_bgm_playing(false);
+        assert!(m.bgm_fade_pending(), "IsPlaying=false 不取消 0x4741 的 200ms 等待");
+        for _ in 0..6 {
+            let _ = m.tick_ms(17);
+        }
+        assert_eq!(m.phase(), MapPhase::Dispatch);
+        assert_eq!(m.outcome(), &MapOutcome::None, "phase 4 但 4417 仍置位 → 不派发");
+        assert!(m.bgm_fade_pending());
+        for k in 0..11 {
+            let out = m.tick_ms(17);
+            assert_eq!(out, MapOutcome::None, "第 {} 个 17ms 仍在等 BGM 淡完", k + 1);
+            assert!(m.bgm_fade_pending());
+        }
+        assert!(m.drain_bgm_ops().is_empty(), "200ms 未到点前不提前 Stop");
+        let out = m.tick_ms(17);
+        assert!(!m.bgm_fade_pending(), "第 12 个 tick 到 204ms ≥ 200ms → 清 4417");
+        assert_eq!(
+            out,
+            MapOutcome::Selected { script_id: row.id, block: 1, event: row_index as u32 }
+        );
+        assert_eq!(m.drain_bgm_ops(), vec![MapBgmOp::Stop], "0x4741：StopWave + CloseWave");
+        assert!(!m.bgm_playing());
+    }
+
+    /// ★ docs/156：没有 BGM（无 w010 曲目 / 静音未播）→ `bgm_playing=false` → **旧行为**：
+    /// 选事件不设 4417、不排 BGM op，淡出完成后的下一 tick 立即派发。
+    #[test]
+    fn real_map_without_bgm_keeps_4417_immediate_dispatch() {
+        let Some(mut m) = real_scene_with_bgm(GameClock { day: 0, hour: 12, minute: 0 }, 0) else { return };
+        m.begin_initial_bgm();
+        assert!(m.drain_bgm_ops().is_empty());
+        assert!(!m.bgm_playing());
+        run_fades(&mut m);
+        assert!(m.is_ready());
+        let (x5, y5) = button_center(&m, 5);
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
+        let row = m.focus_row().expect("事件行").clone();
+        let row_index = m.focus().unwrap() - 4;
+        let _ = m.handle(rt_gfx::input::InputEvent::Click { x: x5, y: y5 });
+        assert_eq!(m.phase(), MapPhase::FadeOut);
+        assert!(!m.bgm_fade_pending(), "无 BGM → 4417 不置位（旧行为）");
+        assert!(m.drain_bgm_ops().is_empty());
+        for _ in 0..6 {
+            let _ = m.tick_ms(17);
+        }
+        assert_eq!(m.phase(), MapPhase::Dispatch);
+        let out = m.tick_ms(17);
+        assert_eq!(
+            out,
+            MapOutcome::Selected { script_id: row.id, block: 0, event: row_index as u32 },
+            "无 4417 → 下一 tick 立即派发，不额外等 200ms"
+        );
+        assert!(m.drain_bgm_ops().is_empty(), "无 BGM 不发 FadeOut/Stop");
+    }
+
+    /// ★ docs/156（原版 `sub_412290` / `sub_412470` 反汇编）：
+    /// * Esc **不停/不淡出** BGM（0x412290..0x41246F 无 sub_4034xx 调用；暂停菜单无 BGM）；
+    /// * Esc 时 `4417 = config[6] != 0`（当时是否静音）；
+    /// * 菜单返回只在 `4417==1 && config[6]==0`（静音→菜单里取消静音）时重开 BGM。
+    #[test]
+    fn real_map_bgm_esc_keeps_playing_and_menu_return_reopens_only_muted_to_unmuted() {
+        let Some(mut m) = real_scene_with_bgm(GameClock { day: 2, hour: 12, minute: 0 }, 41) else { return };
+        m.begin_initial_bgm();
+        let _ = m.drain_bgm_ops();
+        m.set_bgm_playing(true);
+        run_fades(&mut m);
+        assert!(m.is_ready());
+
+        // (1) 播放中 Esc：4417 = 0；BGM 不停、不淡出
+        m.on_menu_open(false);
+        assert!(m.in_menu(), "主相位挂起（原版 4396=3）");
+        assert!(m.bgm_playing(), "Esc 不触碰 this+16 → BGM 继续播");
+        assert!(m.drain_bgm_ops().is_empty(), "Esc 不排 FadeOut/Stop");
+        assert!(!m.on_menu_return(false), "4417=0 → 不重开（本来就没停）");
+        assert!(!m.in_menu());
+        assert!(m.drain_bgm_ops().is_empty());
+        assert!(m.bgm_playing(), "返回后仍在播");
+
+        // (2) 播放中 Esc → 菜单里静音（config[6]=1）→ 返回：不重开（4417=0）
+        m.on_menu_open(false);
+        assert!(!m.on_menu_return(true));
+        assert!(m.drain_bgm_ops().is_empty());
+        m.set_bgm_playing(false); // 宿主静音时 sub_4035A0 关闭 wave
+
+        // (3) 静音中 Esc（4417=1）→ 仍静音返回（config[6]!=0）：不重开
+        m.on_menu_open(true);
+        assert!(!m.on_menu_return(true));
+        assert!(m.drain_bgm_ops().is_empty());
+
+        // (4) 静音中 Esc（4417=1）→ 菜单里取消静音（config[6]=0）→ 返回：
+        //     sub_4033B0(this+16, this+4418) + sub_403420(B, 1, 0, 0) 重开
+        m.on_menu_open(true);
+        assert!(m.on_menu_return(false), "4417==1 && config[6]==0 → 重开 BGM");
+        assert_eq!(
+            m.drain_bgm_ops(),
+            vec![MapBgmOp::Play { id: 41, file: "BGM_A20.wav".into(), fade_out_ms: 200 }],
+            "用 this+4418 的路径（ADV_BGM[41]）重开，不是重读 w010"
+        );
+        assert!(!m.on_menu_return(false), "返回只生效一次");
+        assert!(m.drain_bgm_ops().is_empty());
+
+        // (5) Init 时就是静音（从未播过）：this+4418 路径仍在 → 同样可被 sub_412470 重播
+        let Some(mut m2) = real_scene_with_bgm(GameClock { day: 2, hour: 12, minute: 0 }, 41) else { return };
+        m2.set_bgm_muted(true);
+        m2.begin_initial_bgm();
+        assert!(m2.drain_bgm_ops().is_empty(), "静音 → Init 不播");
+        m2.on_menu_open(true);
+        assert!(m2.on_menu_return(false));
+        assert_eq!(
+            m2.drain_bgm_ops(),
+            vec![MapBgmOp::Play { id: 41, file: "BGM_A20.wav".into(), fade_out_ms: 200 }]
+        );
+
+        // (6) 没有曲目（w010=0）：即使 latch 了也不会重播
+        let Some(mut m3) = real_scene_with_bgm(GameClock { day: 0, hour: 12, minute: 0 }, 0) else { return };
+        m3.on_menu_open(true);
+        assert!(!m3.on_menu_return(false));
+        assert!(m3.drain_bgm_ops().is_empty());
     }
 }

@@ -239,6 +239,18 @@ impl DialogScene {
         self.remainder_ms = 0;
     }
 
+    /// 把相位机拉回入场第一帧并清掉按钮焦点（docs/159 §4）。
+    ///
+    /// `request_open`（复用挂着上一轮 `.rat` 的叠层）与 `RewindDialog::reset`
+    /// （宿主硬关）共用这一份复位，避免两处各写一半字段。
+    fn restart_entrance(&mut self) {
+        self.phase = DialogPhase::Entering;
+        self.tick = 0;
+        self.remainder_ms = 0;
+        // 上一轮的 `%sf` 高亮不该留到新框上。
+        self.button_mgr.set_focus();
+    }
+
     /// 这一帧要画的精灵。
     ///
     /// `.prm`（`pdeff00.prm`）没有贴图句柄，必须分流出 [`SpriteDraw::solid`]：
@@ -433,11 +445,7 @@ impl RewindDialog {
     pub(super) fn request_open(&mut self) {
         self.open = true;
         if let Some(scene) = self.scene.as_mut() {
-            scene.phase = DialogPhase::Entering;
-            scene.tick = 0;
-            scene.remainder_ms = 0;
-            // 按钮焦点跟着回到「没有焦点」：上一轮的 `%sf` 高亮不该留到新框上。
-            scene.button_mgr.set_focus();
+            scene.restart_entrance();
             return;
         }
         self.pending_open = true;
@@ -459,6 +467,19 @@ impl RewindDialog {
 
     /// 立刻关掉（不播退场动画）。宿主关闭 Backlog 时用。
     ///
+    /// # 重置哪些字段（docs/159 §4）
+    ///
+    /// 这是 **enhancement**（原版没有 Backlog 回跳确认框）；原版 DIALOG 是父窗口的
+    /// 子 `CGMan`（`sub_40DA30`），父 director 销毁时它一起消失 —— 没有「父界面关了、
+    /// 子框还自己播退场」的路径。所以 `reset` 定义为**同帧硬关**，并把叠层的全部
+    /// 瞬时态复位：
+    /// * `open = false` —— [`Self::is_open`] / 宿主 `tick` 保活门立即为假；
+    /// * `pending_open = false` —— 尚未加载的打开请求一并取消；
+    /// * 已加载的 `DialogScene` 调 [`DialogScene::restart_entrance`]：`phase = Entering`、
+    ///   `tick = 0`、`remainder_ms = 0`、`button_mgr.set_focus()` 清掉悬停焦点；
+    /// * [`Self::sprites`] 在 `open == false` 时直接返回空 —— 即使调用方在 `sync`
+    ///   之前就取精灵，也不会把旧帧再画出来（以前 `sprites()` 不看 `open`）。
+    ///
     /// ⚠ **不丢 `scene`**：贴图只能在拿到 `Renderer` 的那一帧释放，
     /// 而这里（`handle` / `close_backlog`）没有 GPU。下一次 [`Self::sync`] 会看到
     /// `!open && scene.is_some()` 并把它们释放掉；进程直接退出时由
@@ -466,6 +487,9 @@ impl RewindDialog {
     pub(super) fn reset(&mut self) {
         self.open = false;
         self.pending_open = false;
+        if let Some(scene) = self.scene.as_mut() {
+            scene.restart_entrance();
+        }
     }
 
     /// 释放已上传的贴图（宿主 `release_gpu` / 换场景时用）。
@@ -535,6 +559,11 @@ impl RewindDialog {
 
     /// 这一帧的精灵。宿主把它们**追加在最后**（= 压在最上层）。
     pub(super) fn sprites(&self) -> Vec<SpriteDraw> {
+        if !self.open {
+            // docs/159：`reset()` 之后 `scene` 要到下一次 `sync` 才释放；这里按逻辑
+            // 开关挡住，保证「reset 当帧起就不再画」不依赖绘制前一定跑过 `sync`。
+            return Vec::new();
+        }
         match &self.scene {
             Some(scene) => scene.sprites(),
             None => Vec::new(),
@@ -1181,5 +1210,102 @@ mod tests {
         dialog.request_open();
         assert_eq!(dialog.click(320.0, 240.0), None);
         assert!(dialog.is_open(), "点一下不该把框关掉");
+    }
+
+    /// docs/159 §4：`reset()` 是 enhancement 的「宿主关 Backlog → 同帧硬关」。
+    /// 它必须把宿主字段（`open`/`pending_open`）与已加载场景的瞬时态一起复位，
+    /// 并且 `sprites()` 从 `reset` 当帧起就不再吐出旧帧（不依赖 `sync` 先跑）。
+    ///
+    /// 变异：删 `reset()` 里的 `scene.restart_entrance()` ⇒ 相位/tick/焦点断言红；
+    /// 删 `sprites()` 开头的 `if !self.open` ⇒ 「reset 后立刻为空」断言红。
+    #[test]
+    fn holder_reset_clears_overlay_state_and_hides_sprites_immediately() {
+        let Some(assets) = real_assets() else { return };
+        let mut dialog = RewindDialog::new();
+        dialog.attach_geometry_for_test(&assets);
+        assert!(dialog.is_open());
+        assert!(!dialog.sprites().is_empty(), "停驻帧必须提交弹窗精灵");
+        // `sprites()` 的 `open` 门控（docs/159）：`reset` 把场景复位到 Entering tick 0 后
+        // 本身就可能没有可见四边形（t=0 全透明），所以这里在同一停驻帧上直接翻 `open`
+        // 验证门控确实存在、且不依赖 `sync` 先释放场景。
+        {
+            let raw = dialog
+                .scene
+                .as_ref()
+                .expect("已挂载场景")
+                .sprites();
+            assert!(!raw.is_empty(), "前提：底层 DialogScene 在停驻帧有可见精灵");
+        }
+        dialog.open = false;
+        assert!(
+            dialog.sprites().is_empty(),
+            "open==false 时 sprites() 必须挡住旧帧（即使 scene 仍挂着 Ready 帧）"
+        );
+        dialog.open = true;
+        assert!(!dialog.sprites().is_empty(), "恢复 open 后照常出帧");
+
+        // 指针悬停到「是」按钮中心：产生 `%sf` 焦点（下一轮不许残留）。
+        let (cx, cy) = dialog
+            .button_center_for_test(110)
+            .expect("真实 pdscr04.rat 必须有按钮 110 的命中矩形");
+        dialog.on_pointer_move(cx, cy);
+        assert!(
+            dialog
+                .scene
+                .as_ref()
+                .and_then(|s| s.button_mgr.focused_id())
+                .is_some(),
+            "悬停到按钮中心后应产生焦点（前提）"
+        );
+
+        // 退场中途被宿主硬关（例如退场期按右键关 Backlog）。
+        dialog.close();
+        assert_eq!(
+            dialog.scene.as_ref().map(|s| s.phase),
+            Some(DialogPhase::Exiting),
+            "close() 先起播 SetEffect(2)（前提）"
+        );
+        assert!(!dialog.sprites().is_empty(), "退场帧仍要画（open 仍为真）");
+
+        dialog.reset();
+        assert!(!dialog.is_open(), "reset 后逻辑关闭");
+        assert!(!dialog.pending_open, "reset 清掉未加载的打开请求");
+        assert!(
+            dialog.sprites().is_empty(),
+            "reset 当帧起不再提交旧帧精灵（以前 sprites 不看 open，会再画一帧）"
+        );
+        {
+            let scene = dialog
+                .scene
+                .as_ref()
+                .expect("scene 留到下一次 sync 释放（这里没有 Renderer）");
+            assert_eq!(scene.phase, DialogPhase::Entering, "相位复位到入场起点");
+            assert_eq!(scene.tick, 0, "tick 复位到 0");
+            assert_eq!(scene.remainder_ms, 0, "毫秒累加余数复位");
+            assert_eq!(
+                scene.button_mgr.focused_id(),
+                None,
+                "上一轮悬停焦点（%sf）必须清掉"
+            );
+        }
+
+        // 没有 sync 帧插入时直接再打开：复用同一场景，从入场第一帧重新开始。
+        dialog.request_open();
+        assert!(dialog.is_open());
+        let scene = dialog.scene.as_ref().expect("仍挂着上一轮场景");
+        assert_eq!(scene.phase, DialogPhase::Entering);
+        assert_eq!(scene.tick, 0);
+        assert_eq!(scene.remainder_ms, 0);
+        assert_eq!(scene.button_mgr.focused_id(), None);
+        // 推进到停驻后又能正常显示（没有被 reset 锁死）。
+        let mut frames = 0;
+        while dialog.scene.as_ref().is_some_and(|s| s.phase == DialogPhase::Entering) {
+            dialog.tick(0.016);
+            frames += 1;
+            assert!(frames < 100, "入场应在有限帧内到达 Ready");
+        }
+        assert!(dialog.is_open());
+        assert_eq!(dialog.scene.as_ref().map(|s| s.phase), Some(DialogPhase::Ready));
+        assert!(!dialog.sprites().is_empty(), "重开并播完入场后必须能画");
     }
 }
