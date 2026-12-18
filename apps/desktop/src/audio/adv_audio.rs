@@ -374,6 +374,22 @@ pub struct ChannelSet {
     /// （实测占重帧 96%，见 `_tmp/diag-perf/PERF-REPORT.md`）。
     /// 这些通道在下一次 `play_voice`/`poll` 时顺带 `try_join` 回收。
     dying_voice: Vec<VoiceChannel>,
+    /// 已 `request_stop` 但**还没收完**的 SE（同槽覆盖 / `\Se(gate=0)` 清槽）。
+    ///
+    /// 与 [`Self::dying_voice`] 同一条理由：停旧 SE **不许同步 `join`**。
+    /// `docs/142` 实测（真声卡）：同槽覆盖一个正在播的 SE，`stop()` 让调用线程
+    /// 阻塞 **571 ms**；清槽阻塞 **489 ms**。脚本里 `\Se` 的 1551 次播放中约
+    /// 86% 落在「该槽上一路尚未自然播完」的线性段里 ⇒ 每次换页/转场里出现
+    /// 效果音就是一次 0.5 s 级掉帧。改成只置标志，线程自己在后台淡出退出，
+    /// 由 [`Self::reap_dying_se`] 在后续 SE 操作里非阻塞回收。
+    dying_se: Vec<VoiceChannel>,
+    /// 已 `request_stop` 但**还没收完**的 BGM（停曲 / 换曲），带收尾报告标签。
+    ///
+    /// 实测：`stop_bgm` 同步 `join` 阻塞调用线程 **295 ms**；换曲 **326 ms**。
+    /// 脚本里 602 次 `\Bgm(0,…)`、274 次带曲目切换，且大量紧邻
+    /// `\gFade`/`\RatShow`/`\SceneChg`（`docs/142`）。同样改成后台淡出、
+    /// 由 [`Self::reap_dying_bgm`] 回收。
+    dying_bgm: Vec<(VoiceChannel, &'static str)>,
     /// **固定的 7 个音效槽**（下标 0..7 对应原版槽号 1..7）。
     ///
     /// # 为什么是定长数组而不是 `Vec`
@@ -492,6 +508,8 @@ impl ChannelSet {
             current_bgm_id: None,
             voice: None,
             dying_voice: Vec::new(),
+            dying_se: Vec::new(),
+            dying_bgm: Vec::new(),
             // `[None; 7]` 要求 `Option<VoiceChannel>: Copy`，`VoiceChannel` 不是。
             // 用 `std::array::from_fn` 逐个生成，语义一样且不要求 `Copy`。
             se: std::array::from_fn(|_| None),
@@ -609,18 +627,16 @@ impl ChannelSet {
         Some(VoiceChannel::start(lib, req, label, channel))
     }
 
-    /// 换 BGM。**旧的先淡出收掉，再起新的**（原版 `sub_4033B0` 是单槽覆盖，
-    /// 覆盖前那次 `StopWave` 就带 100ms 淡出）。
-    ///
-    /// # 为什么停止要同步等
-    ///
-    /// 先置标志、`join`，再起新的。看起来「等一个缓冲 + 100ms」很浪费，
-    /// 但这是**唯一**能保证「换曲时不会两首同时响」的做法：若新旧并行，
-    /// 重叠期就是两首 BGM 混在一起（明显不是原版行为）。
-    ///
-    /// 最多阻塞 `46 (缓冲) + 100 (淡出) + 200 (设备排空) ≈ 350 ms`，
-    /// 脚本驱动是一屏一屏推进的，这个量级不会被感知。
     /// 构造 BGM 播放请求（`fade_out_x10 == Some(0)` 时不循环）。
+    ///
+    /// # 换曲不再同步等旧曲（docs/142 改判）
+    ///
+    /// 原版 `sub_4033B0` 是单槽覆盖，`StopWave` 带 100ms 淡出。旧实现为了
+    /// 「换曲时不叠音」在 `reap_stopped_bgm` 里同步 `join` 旧曲，注释曾写
+    /// 「最多阻塞约 350ms，不会被感知」—— **实测是 326ms（换曲）/ 295ms（停曲）
+    /// 卡在渲染线程上**，紧邻 `\gFade`/`\RatShow` 的效果帧直接掉帧。
+    /// 现在旧曲只 `request_stop` 进 `dying_bgm` 后台淡出，新曲立即起播
+    /// （代价：最多约一个淡出时长的叠化）；退出时才在 `shutdown` 里统一 `join`。
     fn build_bgm_request(
         &self,
         file: &str,
@@ -707,16 +723,12 @@ impl ChannelSet {
     pub fn stop_bgm(&mut self) {
         self.bgm_stops += 1;
         self.current_bgm_id = None;
+        self.reap_dying_bgm();
         if let Some(ch) = self.bgm.take() {
-            match ch.stop() {
-                Ok(r) => {
-                    self.finished += 1;
-                    self.frames_total
-                        .fetch_add(r.frames, Ordering::Relaxed);
-                    self.push_report("BGM(停止)", r);
-                }
-                Err(e) => self.failures.push(format!("停 BGM: {e}")),
-            }
+            // ★ 非阻塞（docs/142）：只置停止标志，线程在后台淡出。同步 `join` 实测
+            // 阻塞调用线程 ≈ 295 ms（渲染线程上一整段 `\Bgm(0,…)` 后面紧跟的效果全掉帧）。
+            ch.request_stop();
+            self.dying_bgm.push((ch, "BGM(停止)"));
         }
     }
 
@@ -833,15 +845,12 @@ impl ChannelSet {
         let Some(ch) = self.se.get_mut(idx).and_then(Option::take) else {
             return;
         };
-        let label = ch.label().to_owned();
-        match ch.stop() {
-            Ok(r) => {
-                self.finished += 1;
-                self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
-                self.push_report(label, r);
-            }
-            Err(e) => self.failures.push(format!("{label}: {e}")),
-        }
+        // ★ 非阻塞（docs/142）：只置停止标志。同步 `join` 实测 ≈ 571 ms（同槽覆盖）、
+        // 489 ms（清槽）—— 脚本里同槽覆盖一个尚未播完的 SE 是常态（效果音循环使用
+        // 固定槽 1..7），不能让它等一个 100 ms 淡出 + 缓冲排空。
+        ch.request_stop();
+        self.dying_se.push(ch);
+        self.reap_dying_se();
     }
 
     /// `\SeStateChg(slot)`：**只把该槽标记为空闲，不停止正在播的声音**。
@@ -1003,12 +1012,54 @@ impl ChannelSet {
         self.dying_voice = still;
     }
 
+    /// 回收已经结束的「淡出中」SE（**非阻塞**；由 [`Self::stop_se_slot`] / SE 入口调）。
+    ///
+    /// 每个被停掉的 SE 在后台走完淡出（`fade_out_ms = 100 ms`，实测 `join` 要等
+    /// 0.5 s 左右：一个缓冲 + 淡出 + `waveOutReset`/`Close` 排空）。这里只对
+    /// `is_finished()` 的通道 `join`，把报告补记进 `reports`（标签仍是
+    /// `SE[槽] 文件名`，与自然播完的报告同一格式）。
+    fn reap_dying_se(&mut self) {
+        let mut still: Vec<VoiceChannel> = Vec::with_capacity(self.dying_se.len());
+        for mut ch in std::mem::take(&mut self.dying_se) {
+            let label = ch.label().to_owned();
+            match ch.try_join() {
+                Ok(Some(r)) => {
+                    self.finished += 1;
+                    self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
+                    self.push_report(label, r);
+                }
+                Ok(None) => {}
+                Err(back) => still.push(back),
+            }
+        }
+        self.dying_se = still;
+    }
+
+    /// 回收已经结束的「淡出中」BGM（**非阻塞**）。标签在请求停止时已定好
+    /// （`BGM(停止)` / `BGM(换曲)`），与旧的同步路径记的报告同名。
+    fn reap_dying_bgm(&mut self) {
+        let mut still: Vec<(VoiceChannel, &'static str)> = Vec::with_capacity(self.dying_bgm.len());
+        for (mut ch, label) in std::mem::take(&mut self.dying_bgm) {
+            match ch.try_join() {
+                Ok(Some(r)) => {
+                    self.finished += 1;
+                    self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
+                    self.push_report(label, r);
+                }
+                Ok(None) => {}
+                Err(back) => still.push((back, label)),
+            }
+        }
+        self.dying_bgm = still;
+    }
+
     /// 把已经自己播完的 SE 槽收出来（不进 `reports` 就永远看不到数字）。
     ///
     /// 只清「已经结束」的槽 —— 还在播的一律不动。
     /// 这**不是** `\SeStateChg` 的替代：那条指令按原版语义什么都不做，
     /// 而这里是真的在播完了之后回收句柄。
     pub fn reap_finished_se(&mut self) {
+        self.reap_dying_se();
         for idx in 0..MAX_SE_CHANNELS {
             let Some(ch) = self.se[idx].as_mut() else {
                 continue;
@@ -1032,10 +1083,18 @@ impl ChannelSet {
     /// 若 BGM 线程仍在运行，先停掉；若已自己结束，也必须取走句柄并记录收尾报告。
     fn reap_stopped_bgm(&mut self) {
         self.current_bgm_id = None;
+        self.reap_dying_bgm();
         let Some(old) = self.bgm.take() else {
             return;
         };
         let was_finished = old.is_finished();
+        if !was_finished {
+            // ★ 非阻塞（docs/142）：换曲不 `join` 旧曲（实测阻塞 ≈ 326 ms）。只置停止
+            // 标志，旧曲在后台自己淡出；新曲由调用方立即起播（叠化 ≤ 一个淡出时长）。
+            old.request_stop();
+            self.dying_bgm.push((old, "BGM(换曲)"));
+            return;
+        }
         match old.stop() {
             Ok(r) => {
                 self.finished += 1;
@@ -1064,6 +1123,13 @@ impl ChannelSet {
     ///
     /// SE → 语音 → BGM。BGM 最后停，因为它是 100ms 淡出里最长听感的一项，
     /// 先停会让「结尾拖一条声音的尾巴」变成「BGM 在 SE 之后突兀消失」。
+    ///
+    /// # 唯一允许同步 `join` 的地方（docs/142）
+    ///
+    /// 平时的停 SE / 停 BGM 都是非阻塞的（见 [`Self::stop_se_slot`] /
+    /// [`Self::stop_bgm`]）；但**退出**时必须等所有通道线程收尾，否则报告会丢、
+    /// 线程可能活过 `ChannelSet`。所以这里在全部置位后统一 `join`（一次性，
+    /// 不在逐帧路径上）。
     pub fn shutdown(&mut self) {
         // 一起置位（并行收尾），再逐个 join —— 总耗时是 max(各路) 而不是 sum。
         for ch in self.se.iter().flatten() {
@@ -1080,7 +1146,7 @@ impl ChannelSet {
         }
         self.stop_voice();
         self.stop_bgm();
-        // 关停时把「淡出中」的语音也等完 —— 平时打断是非阻塞的（见 `stop_voice`），
+        // 关停时把「淡出中」的三类通道都等完 —— 平时打断/停曲是非阻塞的，
         // 但退出这里是唯一能安全等待的时机，否则报告会丢、线程可能活过进程。
         for ch in std::mem::take(&mut self.dying_voice) {
             ch.request_stop();
@@ -1091,6 +1157,29 @@ impl ChannelSet {
                     self.push_report("VOICE(打断)", r);
                 }
                 Err(e) => self.failures.push(format!("停语音: {e}")),
+            }
+        }
+        for ch in std::mem::take(&mut self.dying_se) {
+            ch.request_stop();
+            let label = ch.label().to_owned();
+            match ch.stop() {
+                Ok(r) => {
+                    self.finished += 1;
+                    self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
+                    self.push_report(label, r);
+                }
+                Err(e) => self.failures.push(format!("{label}: {e}")),
+            }
+        }
+        for (ch, label) in std::mem::take(&mut self.dying_bgm) {
+            ch.request_stop();
+            match ch.stop() {
+                Ok(r) => {
+                    self.finished += 1;
+                    self.frames_total.fetch_add(r.frames, Ordering::Relaxed);
+                    self.push_report(label, r);
+                }
+                Err(e) => self.failures.push(format!("{label}: {e}")),
             }
         }
         self.current_bgm_id = None;
@@ -1377,6 +1466,16 @@ mod tests {
         );
         assert_eq!(set.se_slots_busy(), 1, "覆盖后仍只占 1 个槽，不是 2 个");
         // 旧的被停掉时会留下报告（StopWave 的等价物）。
+        // ★ docs/142：停旧改成非阻塞（只置停止标志，后台淡出），报告由
+        // `reap_dying_se` 在线程退出后补记 —— 这里轮询等它出现（最多 5 秒；
+        // 整套音频测试并行跑时声卡/线程调度会拖慢后台淡出的退出）。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !set.reports.iter().any(|(l, _)| l == &first)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            set.reap_dying_se();
+        }
         assert!(
             set.reports.iter().any(|(l, _)| l == &first),
             "被覆盖的旧音效应留下报告，实际 reports = {:?}",
@@ -2117,6 +2216,8 @@ mod tests {
                 current_bgm_id: None,
                 voice: None,
                 dying_voice: Vec::new(),
+                dying_se: Vec::new(),
+                dying_bgm: Vec::new(),
                 se: std::array::from_fn(|_| None),
                 pending_bgm_fade_in_ms: 0,
                 gains: Gains::DEFAULT,
@@ -2286,11 +2387,175 @@ mod tests {
         set.clear_se_slot(1);
         assert_eq!(set.se_slot_label(1), None);
         assert_eq!(set.se_slots_busy(), 0);
+        // ★ docs/142：停旧非阻塞 ⇒ 槽立刻空出来，通道进 `dying_se`，报告要等
+        // 线程退出后由 `reap_dying_se` 补记（这里轮询，不假设同步 join）。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while set.reports.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            set.reap_dying_se();
+        }
         assert_eq!(set.reports.len(), 1);
+        assert_eq!(set.reports[0].0, "SE[1] ses_0003.wav", "标签沿用 SE[槽] 文件名");
+        assert!(set.dying_se.is_empty(), "退出后的通道要从 dying 列表里收掉");
         assert_eq!(set.counts().0, 0);
 
         set.clear_se_slot(0);
         set.clear_se_slot(8);
         assert_eq!(set.se_slot_out_of_range, 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // docs/142：停 SE / 停 BGM / 换曲 都**不得阻塞调用线程**。
+    //
+    // 实测（真声卡，`_tmp/fix-effect-stall-perf/audio_before.txt`）：同槽覆盖
+    // 一个正在播的 SE，`VoiceChannel::stop()` 让调用线程等 571 ms；清槽 489 ms；
+    // `stop_bgm` 295 ms；换曲 326 ms。这些都是渲染线程在 `advance()` → 驱动
+    // 音频分支里同步等出来的掉帧。下面的假通道在收到停止请求后故意再拖
+    // `fade_ms` 才退出 —— 同步 `join` 的实现必红，非阻塞实现毫秒级返回。
+    // -----------------------------------------------------------------------
+
+    impl VoiceChannel {
+        /// 请求停止后再睡 `fade_ms` 才退出的假通道（模拟真实淡出 + 设备排空）。
+        fn dummy_slow_stop_for_test(label: &str, fade_ms: u64) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_for_thread = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || -> Result<PlayReport, String> {
+                while !stop_for_thread.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(fade_ms));
+                Ok(PlayReport {
+                    sample_rate: 44100,
+                    fact_frames: None,
+                    block_count: 1,
+                    buffers: 0,
+                    bytes: 0,
+                    frames: 0,
+                    passes: 1,
+                    wall_secs: 0.0,
+                    pool_bytes: 0,
+                    mem: super::super::meter::MemSample::default(),
+                    call_report: None,
+                })
+            });
+            Self {
+                stop,
+                handle: Some(handle),
+                label: label.to_owned(),
+            }
+        }
+    }
+
+    #[test]
+    fn stopping_a_busy_se_slot_does_not_block_the_calling_thread() {
+        let mut set = ChannelSet::dummy_empty_for_test();
+        set.se[0] = Some(VoiceChannel::dummy_slow_stop_for_test(
+            "SE[1] sea_0213.wav",
+            120,
+        ));
+        let t = std::time::Instant::now();
+        set.clear_se_slot(1);
+        let dt = t.elapsed();
+        assert!(
+            dt < std::time::Duration::from_millis(50),
+            "清槽不许等旧 SE 的淡出（旧实现要等 120ms 的假淡出，真声卡实测 489ms），实际 {dt:?}"
+        );
+        assert_eq!(set.se_slot_label(1), None, "旧 SE 立刻让出槽位");
+        assert_eq!(set.dying_se.len(), 1, "旧 SE 进 dying_se 等后台收尾");
+        // 等线程真正退出后，报告与计数补记回来（不丢）。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while set.reports.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            set.reap_dying_se();
+        }
+        assert!(set.dying_se.is_empty(), "退出后要从 dying_se 收掉");
+        assert_eq!(set.reports.len(), 1);
+        assert_eq!(set.reports[0].0, "SE[1] sea_0213.wav", "报告标签沿用 SE[槽] 文件名");
+        assert_eq!(set.counts().1, 1, "finished 计数要在回收时补上");
+    }
+
+    #[test]
+    fn overwriting_a_busy_se_slot_does_not_block_either() {
+        let mut set = ChannelSet::dummy_empty_for_test();
+        // 131 = sea_0502.wav；表里给了条目，spawn 会因 dummy lib_dir 失败 ——
+        // 这条测的是「先停旧」那一步不阻塞，不是能否起播。
+        set.table.se.insert(131, "sea_0502.wav".to_owned());
+        set.se[0] = Some(VoiceChannel::dummy_slow_stop_for_test(
+            "SE[1] ses_0003.wav",
+            120,
+        ));
+        let t = std::time::Instant::now();
+        set.play_se(1, 131);
+        let dt = t.elapsed();
+        assert!(
+            dt < std::time::Duration::from_millis(50),
+            "同槽覆盖不许等旧 SE 的淡出（旧实现要等 120ms 的假淡出，真声卡实测 571ms），实际 {dt:?}"
+        );
+        assert_eq!(set.se_slots_busy(), 0, "新 SE 起播失败，但旧槽必须已让出");
+        assert_eq!(set.dying_se.len(), 1, "被覆盖的旧 SE 进 dying_se");
+    }
+
+    #[test]
+    fn stopping_or_switching_a_busy_bgm_does_not_block_either() {
+        // 停曲
+        let mut set = ChannelSet::dummy_empty_for_test();
+        set.bgm = Some(VoiceChannel::dummy_slow_stop_for_test(
+            "BGM BGM_A16.wav",
+            120,
+        ));
+        set.current_bgm_id = Some(35);
+        let t = std::time::Instant::now();
+        set.stop_bgm();
+        let dt = t.elapsed();
+        assert!(
+            dt < std::time::Duration::from_millis(50),
+            "停 BGM 不许等旧曲淡出（旧实现要等 120ms 的假淡出，真声卡实测 295ms），实际 {dt:?}"
+        );
+        assert!(set.bgm.is_none(), "停曲后 BGM 槽立刻为空");
+        assert_eq!(set.current_bgm_id, None);
+        assert_eq!(set.dying_bgm.len(), 1, "旧 BGM 进 dying_bgm");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while set.reports.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            set.reap_dying_bgm();
+        }
+        assert!(set.dying_bgm.is_empty(), "退出后要从 dying_bgm 收掉");
+        assert_eq!(set.reports.len(), 1);
+        assert_eq!(set.reports[0].0, "BGM(停止)", "停曲的报告标签不变");
+
+        // 换曲（新号起播前 reap 掉旧号）
+        set.bgm = Some(VoiceChannel::dummy_slow_stop_for_test(
+            "BGM BGM_A16.wav",
+            120,
+        ));
+        set.current_bgm_id = Some(35);
+        set.table.bgm.insert(39, "BGM_x.wav".to_owned());
+        let t = std::time::Instant::now();
+        set.play_bgm_with_fade(39, None, None);
+        let dt = t.elapsed();
+        assert!(
+            dt < std::time::Duration::from_millis(50),
+            "换曲不许等旧曲淡出（旧实现要等 120ms 的假淡出，真声卡实测 326ms），实际 {dt:?}"
+        );
+        assert_eq!(
+            set.dying_bgm.iter().filter(|(_, l)| *l == "BGM(换曲)").count(),
+            1,
+            "旧曲以「换曲」标签进 dying_bgm"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !set.reports.iter().any(|(l, _)| l == "BGM(换曲)")
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            set.reap_dying_bgm();
+        }
+        assert!(
+            set.reports.iter().any(|(l, _)| l == "BGM(换曲)"),
+            "换曲的报告要在旧曲退出后补记，实际 {:?}",
+            set.reports.iter().map(|(l, _)| l).collect::<Vec<_>>()
+        );
+        // 退出时统一 join：所有 dying 列表都清空。
+        set.shutdown();
+        assert!(set.dying_bgm.is_empty() && set.dying_se.is_empty() && set.dying_voice.is_empty());
     }
 }

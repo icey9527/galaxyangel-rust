@@ -673,6 +673,13 @@ pub struct ClockGlyph {
 ///
 /// `day > 99` 时钳成 99（`0x411AC0` 的 `if day <= 0x63`）。
 ///
+/// **0 值（day/hour == 0）：一位 `'0'`，不是 `"00"`** —— 按机器码 `0x411C35..0x411C5A`
+/// 复核（docs/143）：`fldlg2; fild qword a5; fyl2x` 对 `a5 == 0` 得 `log10(0) = -∞`；
+/// `call 0x494D2C` 是 `fistp qword`，`-∞` 的整数不定值 = `0x80000000_00000000`；
+/// 调用方只取 `EAX`（低 32 位 = 0）再 `inc ebp` ⇒ `v10 = 1` ⇒ `a3 - v10 = 1 > 0`
+/// ⇒ mask `-1` ⇒ `v11 = 1` ⇒ 只画一位（day 在 `(11*1)>>1 = 5` → x=15；hour 在 `11*1` → x=66）。
+/// minute（`a6==2`）恒两位。所以 00:00 是 4 个图元：`'0'@15`、`'0'@66`、`'0'@95`、`'0'@106`。
+///
 /// ⚠ docs/136 的 `clock_digits(2,13,7) → day「02」@(10,40)` 是示意：按伪 C，day/hour
 /// **不补前导零**，day=2 是单个 `Pat2`@(15,40)。以本节为准（docs/137 §1）。
 pub fn clock_glyphs(clock: GameClock, windows: &MapWindows) -> Vec<ClockGlyph> {
@@ -1018,7 +1025,8 @@ mod tests {
         assert_eq!((g[1].digit, g[1].x, g[1].field), (7, 66, 1));
         assert_eq!((g[2].digit, g[2].x, g[2].field), (0, 95, 2));
         assert_eq!((g[3].digit, g[3].x, g[3].field), (0, 106, 2));
-        // day=0（未 \TimeSet 的默认）：按一位数处理 → 单个 '0'@15（原版 log10(0) 的边缘未验证，docs/137 §7）
+        // day=0（未 \TimeSet 的默认）：一位数 → 单个 '0'@15。按机器码 0x494D2C (`fistp qword`
+        // 对 -∞ 写 0x80000000_00000000，调用方只取 EAX=0 → v10=1 → v11=1) 已钉死（docs/143）。
         let g = clock_glyphs(GameClock::from_total_minutes(None), &windows);
         assert_eq!(g.len(), 4, "00:00 → day 单 '0'、hour 单 '0'、minute 两位 '00'");
         assert_eq!((g[0].digit, g[0].x, g[0].field), (0, 15, 0));

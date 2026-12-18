@@ -3598,11 +3598,19 @@ impl AdvScene {
                 }
             }
         }
-        let win = param_win::ParamWindow::new(entries, [rats[0].clone(), rats[1].clone()]);
+        // ★ 角色记录快照（原版 `*(game+0x776)` 的 6×48B → Init `0x413680` 读 `+0/+16/+20`）：
+        // `AdvDriver::advance()` 末尾的 `sync_save_mirror` 已把 `\ParamWin` 之前脚本写的
+        // `w027/w031/w032` 落进镜像；这里只读不改（`trailer_records` 是 Copy 的 `[[u8;48];6]`）。
+        let records = self.driver.save_mirror().trailer_records;
+        let plan = param_win::build_plan(&table, &records);
+        let win =
+            param_win::ParamWindow::new(entries, [rats[0].clone(), rats[1].clone()]).with_plan(plan);
         println!(
-            "  [参数窗] \\ParamWin → {}+{}（入场 {} ms / 淡出 {} ms，全部来自 .rat；ADV 冻结等输入）",
+            "  [参数窗] \\ParamWin → {}+{} + {} FACE / {} BAR（入场 {} ms / 淡出 {} ms，全部来自 .rat/tbl；ADV 冻结等输入）",
             win.entry(),
             win.entry2(),
+            win.face_count(),
+            win.bar_count_planned(),
             win.entry_ms(),
             win.exit_ms()
         );
@@ -3933,6 +3941,10 @@ impl AdvScene {
         // 两者必须一起改，否则会出现「busy 说不需要逐帧、但 tick 里有东西要推进」
         // 的卡死形状（`docs/01` 事故 7）。
         if self.state_ended {
+            // ★ docs/142：剧本演完/卡住后别的都冻住，但**已经开始的立绘淡入必须走完**
+            // （只推淡入计时）。否则 `\Face` 后紧跟短 `\Wait` / 剧本 `}` 时，最后一帧
+            // 会把立绘画在 alpha≈85 上，此后 `busy()` 为假、再无 `tick` ⇒ 永远半透明。
+            self.portrait_layer.tick(dt * 1000.0);
             return;
         }
         // ★ 已把「回标题」交给宿主（`\Exit(4)`）：本 ADV 阶段不再推进任何时间轴。
@@ -6793,7 +6805,9 @@ impl AdvScene {
         // 两者都加之后：`tick` 不再推进任何东西，`busy` 也说不需要逐帧，
         // 于是事件循环进 `Wait`，靠窗口事件唤醒 —— 玩家按 Esc / 关窗照常有反应。
         if self.state_ended {
-            return self.shot_pending;
+            // ★ docs/142：与 `tick()` 的 state_ended 分支成对 —— 已经开始的立绘淡入
+            // 还要靠逐帧 `tick` 收尾，不能一演完就 `anim.set(false)` 把它冻在半透明。
+            return self.shot_pending || self.portrait_layer.fading();
         }
         // ★ 已请求回标题（`\Exit(4)`，`ReturnToTitle` 策略）：让宿主下一次
         // `pump_phase` 还能被叫到并把阶段换成 `GamePhase::Title`。
@@ -6890,6 +6904,12 @@ impl AdvScene {
             // 只保活不推进 ⇒ 白转 CPU。判据用 `animating()`（上一帧真的画了），
             // 不是「Auto 开着」—— 资源缺失时不能永远 busy。
             || self.auto_layer.animating()
+            // ★ docs/142：立绘 100 ms 淡入（`PortraitLayer::fade_ms`）的推进源是
+            // `tick()` 里那次 `portrait_layer.tick(dt*1000)`。它原来不在清单里：
+            // 平时靠「▼ 在闪 / 打字中 / `\Wait`」顺带保活，一旦那些先结束
+            // （`\Face` → 很短的 `\Wait` → 剧本 End；UI 被藏起来）帧循环就睡着，
+            // 立绘停在半透明（alpha 85/255）。`state_ended` 的早退分支也要放行它。
+            || self.portrait_layer.fading()
             // Ctrl 按住快进时每帧推进一屏，必须保活帧循环。
             || (self.skip_held && self.choice.is_none())
             // 帧成本指令（`\Face` / `\gCut` …）把本帧用掉了，下一帧必须继续取指。
@@ -10081,10 +10101,11 @@ mod busy_tests {
             "page_cursor.blinking()（▼ 等待点击闪烁，`.tan` 帧按 dt 推进）",
             "auto_layer.animating()（Auto 按钮 l 层 `.tan` 帧按 dt 推进）",
             "scene_swap.is_some()（切场等淡出到黑再换图，驱动源是效果层时间轴）",
+            "portrait_layer.fading()（立绘 100 ms 淡入，docs/142）",
         ];
         assert_eq!(
             time_driven.len(),
-            12,
+            13,
             "时间驱动状态的清单变了？{}",
             "如果你新增了一项，请同时确认它被 busy() 覆盖，然后更新这个数"
         );
@@ -10153,6 +10174,76 @@ mod busy_tests {
             !(transition_pending || fade_running),
             "T2 两者都结束后应当允许停机"
         );
+    }
+
+    /// ★ docs/142：立绘淡入（100 ms）的推进源是 `tick()` 里的
+    /// `portrait_layer.tick(dt * 1000)`，帧循环只靠 `busy()` 保活。
+    /// 修前 `busy()` 没把它算进去：`\Face` 之后紧跟短 `\Wait` 然后剧本结束
+    /// （或 UI 被藏起来）时，`busy()` 会在 alpha < 255 时为假，从此不再有
+    /// `tick` ⇒ 立绘**永久停在半透明**（探针实测停在 85/255）。
+    ///
+    /// 本条用真 `AdvScene`（无 GPU：`portrait_actions()` 的 `Load` 用
+    /// `portrait_layer.loaded()` 镜像「上传成功」，与 `build_sprites` 的顺序一致）
+    /// 复现并钉住修复。
+    /// 变异：把 `busy()` 的 state_ended 分支里的 `|| portrait_layer.fading()`
+    /// 去掉 ⇒ 「结束后仍在淡入」那几帧 `busy()` 为假，本测试在断言处转红。
+    #[test]
+    fn portrait_fade_keeps_the_frame_loop_alive_even_after_script_ends() {
+        use super::*;
+        let mut scene = super::tests::make_scene(
+            "IDS0001:{\n@1(\nfirst\n@@)\n\\Face(221,0,221,0)\n\\Wait(0.03)\n}/",
+        );
+        let dt = 1.0 / 60.0;
+        let mut ticks = 0;
+        // 先把第一页跑到打完字（无资源夹具：▼ 未必加载，单靠 typing 保活）。
+        while !scene.typing.is_page_done() && ticks < 600 {
+            scene.tick(dt);
+            ticks += 1;
+        }
+        assert!(scene.typing.is_page_done(), "第一页应能在 10 秒内打完字");
+        // 点一下 → `\Face`（帧成本）→ `\Wait(0.03)` → `End`。
+        scene.handle(InputEvent::Confirm);
+        let mut saw_mid_fade_after_end = false;
+        for _ in 0..120 {
+            // 镜像 `build_sprites → push_portraits`：按 `portrait_actions()` 的结论
+            // 假设「上传成功」（真渲染里是 `portrait_layer.loaded(slot, id)`）。
+            let actions = scene.portrait_actions();
+            for (slot, act) in actions.iter().enumerate() {
+                if let portrait::SlotAction::Load(id) = act {
+                    scene.portrait_layer.loaded(slot, *id);
+                }
+            }
+            let alphas: Vec<u8> = (0..3)
+                .filter(|&s| scene.portrait_layer.drawable(s).is_some())
+                .map(|s| scene.portrait_layer.alpha(s))
+                .collect();
+            if scene.state_ended && alphas.iter().any(|&a| a < 255) {
+                saw_mid_fade_after_end = true;
+                assert!(
+                    scene.busy(),
+                    "剧本已结束但立绘还在淡入（alpha={alphas:?}）：busy() 必须保活帧循环，\
+                     否则没有下一帧 tick，立绘永久半透明（docs/142）"
+                );
+            }
+            if scene.state_ended && !alphas.is_empty() && alphas.iter().all(|&a| a == 255) {
+                break;
+            }
+            scene.tick(dt);
+        }
+        assert!(
+            saw_mid_fade_after_end,
+            "夹具必须真的出现「state_ended 之后仍在淡入」的帧，否则这条测试什么也没测到"
+        );
+        let alphas: Vec<u8> = (0..3)
+            .filter(|&s| scene.portrait_layer.drawable(s).is_some())
+            .map(|s| scene.portrait_layer.alpha(s))
+            .collect();
+        assert!(!alphas.is_empty(), "\\Face 加载后应有在显示的立绘槽");
+        assert!(
+            alphas.iter().all(|&a| a == 255),
+            "立绘淡入必须走完到 255（不能停在半透明），实际 {alphas:?}"
+        );
+        assert!(!scene.portrait_layer.fading(), "淡入走完后 fading() 必须归零（不再空转帧循环）");
     }
 }
 
@@ -19059,6 +19150,171 @@ mod param_win_overlay_tests {
         );
         assert!(param < cursor, "参数窗必须在自绘指针之前（指针永远压顶）");
     }
+
+    // ------------------------------------------------------------------
+    // docs/145：记录快照 → build_plan → start_param_win 的接线（真数据）
+    // ------------------------------------------------------------------
+
+    /// 真脚本（`0224.scn` 教程 / `9997.scn` 宇宙鲸菜单）走到 `\ParamWin`：
+    /// 驱动报 `state.param_win`，`save_mirror().trailer_records` 的 6×48B 记录 =
+    /// 已写入的 `w027/w031/w032`（非零，不是空数据），真 `param.tbl` 上 `build_plan`
+    /// 能把它变成正确的 FACE / BAR 名。
+    #[test]
+    fn real_scripts_0224_and_9997_reach_paramwin_with_nonzero_mirror_records() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            return; // 无真容器（CI）跳过
+        };
+        let table = param_win::resolve_param_table(&assets).expect("param.tbl");
+        for name in ["0224.scn", "9997.scn"] {
+            let bytes = assets
+                .read_hash(nametable::filehash(name))
+                .unwrap_or_else(|e| panic!("{name} 读不到：{e}"));
+            let text = scn_parser::text::bytes_to_text(&bytes);
+            let pw_line = text
+                .lines()
+                .position(|l| l.trim().eq_ignore_ascii_case("\\ParamWin"))
+                .map(|i| i + 1)
+                .unwrap_or_else(|| panic!("{name} 必须有一行 \\ParamWin"));
+            let script = scn_parser::parse_bytes(&bytes).expect("真脚本必须能解析");
+            let scene_id = script
+                .scenes
+                .iter()
+                .rev()
+                .find(|s| s.line <= pw_line)
+                .unwrap_or_else(|| panic!("{name}：\\ParamWin 行 {pw_line} 必须落在某个场景里"))
+                .id
+                .clone();
+            let mut d = crate::adv_driver::AdvDriver::new(script);
+            // 从 \ParamWin 所在行的前一条（\gfade）起播：让真脚本的指令流真的走到 \ParamWin。
+            d.start_at_line(&scene_id, pw_line - 1)
+                .unwrap_or_else(|e| panic!("{name}：从 {scene_id}@{} 起播失败：{e}", pw_line - 1));
+            // 存档镜像的 6 条记录（原版 `*(game+0x776)`）在真实进入时来自存档（= w 变量）。
+            // 这里经生产绑定（VM w 变量 → SaveMirror）种成非零：
+            //   组 0：w027=+2 / w031=60 / w032=55；组 1：w038=-2 / w042=80 / w043=10。
+            for (var, value) in [
+                ("w027", 2i64),
+                ("w031", 60),
+                ("w032", 55),
+                ("w038", -2),
+                ("w042", 80),
+                ("w043", 10),
+            ] {
+                d.set_var(var, value);
+            }
+            d.sync_save_mirror();
+            let mut reached = false;
+            for _ in 0..40 {
+                d.advance()
+                    .unwrap_or_else(|e| panic!("{name}：advance 失败：{e}"));
+                if d.state().param_win {
+                    reached = true;
+                    break;
+                }
+            }
+            assert!(
+                reached,
+                "{name}：走到 \\ParamWin 必须发 state.param_win（一次性请求）"
+            );
+            assert_eq!(d.state().text_clear_seq, 1, "{name}：\\ParamWin 同时清文字锁存位");
+
+            // ★ 记录快照：48B 记录组的 +0/+0x10/+0x14 就是 w027 / w032 / w031。
+            let records = d.save_mirror().trailer_records;
+            let g0 = param_win::RecordFields::from_record(&records[0]);
+            let g1 = param_win::RecordFields::from_record(&records[1]);
+            assert_eq!(
+                g0,
+                param_win::RecordFields {
+                    recent: 2,
+                    trust: 55,
+                    trust_max: 60
+                },
+                "{name}：组 0 快照"
+            );
+            assert_eq!(
+                g1,
+                param_win::RecordFields {
+                    recent: -2,
+                    trust: 10,
+                    trust_max: 80
+                },
+                "{name}：组 1 快照"
+            );
+            for (g, rec) in records.iter().enumerate().skip(2) {
+                assert_eq!(
+                    param_win::RecordFields::from_record(rec),
+                    param_win::RecordFields::default(),
+                    "{name}：组 {g} 保持 0"
+                );
+            }
+            // 真 `param.tbl` → 计划（非全 0 的输入）：5 张脸 + 11 颗 BAR。
+            let plan = param_win::build_plan(&table, &records);
+            assert_eq!(plan.faces.len(), 5, "{name}：5 个角色（PARAM#5 不存在）");
+            assert_eq!(
+                plan.faces.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+                vec![
+                    "Psf02_04.rat",
+                    "Psf03_00.rat",
+                    "Psf04_02.rat",
+                    "Psf05_02.rat",
+                    "Psf06_02.rat"
+                ],
+                "{name}：FACE 第二参 = record+0 + 2（+2→_04，-2→_00，0→_02）"
+            );
+            assert_eq!(plan.bars.len(), 11, "{name}：组 0 十颗 + 组 1 一颗");
+            assert_eq!(plan.bars[0].name, "pspmb2_0.t32");
+            assert_eq!(plan.bars[9].name, "pspmb2_9.t32");
+            assert_eq!(plan.bars[9].fade_in_ms, 500);
+            assert_eq!(plan.bars[10].name, "pspmb3_0.t32");
+            assert_eq!(plan.bars[10].fade_in_ms, 50, "{name}：组 1 的 v6 重置 50");
+        }
+    }
+
+    /// ★ `start_param_win` 的生产接线：`driver.save_mirror().trailer_records` → `build_plan`
+    /// → `ParamWindow::with_plan`。用真 `Assets`（`param.tbl` + `.rat` 可读）+ 合成脚本里
+    /// 写非零 w027/w031/w032；不接 Renderer（`ensure_loaded` 留给第一帧 `sprites()`）。
+    #[test]
+    fn start_param_win_builds_faces_and_bars_from_the_mirror_records() {
+        let Ok(table_assets) = crate::assets_source::Assets::open_default() else {
+            return;
+        };
+        let table = param_win::resolve_param_table(&table_assets).expect("param.tbl");
+        drop(table_assets);
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            return;
+        };
+        let src = concat!(
+            "IDS0001:{\n",
+            "w027 = 2\nw031 = 60\nw032 = 55\n",
+            "w038 = -2\nw042 = 80\nw043 = 10\n",
+            "@1(\nL1\n@@)\n",
+            "\\ParamWin\n",
+            "@1(\nL2\n@@)\n",
+            "}/"
+        );
+        let mut scene = super::eyecatch_scene_tests::make_scene_with_assets(src, assets);
+        advance_to_param_win(&mut scene);
+        assert!(scene.param_win.is_none(), "还没 tick，参数窗还没起");
+        scene.tick(0.016);
+        let win = scene.param_win.as_ref().expect("tick 必须起参数窗");
+        assert_eq!(win.face_count(), 5, "记录里的 5 个角色都要装脸");
+        assert_eq!(win.bar_count_planned(), 11, "w032/w031 → 10 颗 + 1 颗");
+        // 与「同一份镜像记录 + 同一张表 → build_plan」逐字段一致。
+        let records = scene.driver.save_mirror().trailer_records;
+        let expect = param_win::build_plan(&table, &records);
+        assert_eq!(
+            win.plan(),
+            &expect,
+            "start_param_win 必须原样用镜像记录的 build_plan"
+        );
+        assert_eq!(
+            win.plan().faces[0].name,
+            "Psf02_04.rat",
+            "w027=+2 → _04（真表渲染）"
+        );
+        assert_eq!(win.plan().faces[1].name, "Psf03_00.rat", "w027=-2 → _00");
+        assert_eq!(win.plan().bars[0].name, "pspmb2_0.t32");
+        assert_eq!(win.plan().bars[10].name, "pspmb3_0.t32");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -22742,5 +22998,163 @@ mod map_mode_tests {
         assert_eq!(d.state().time_minutes.unwrap(), 1440 + 720);
         assert!(d.state().lines.is_empty(), "旧页清零");
         assert_eq!(d.script_state_28(), [1, 1, 1, 0, 0, 0, 0], "28B 状态不在旧节点里：保留");
+    }
+
+    /// ★ docs/143：**真剧本 `0220.scn`（第 2 章开场）的尾部 → 进地图 → 地图上的日期/时钟**。
+    ///
+    /// 真数据（`D:\ga\Dat\gadat001.pak` 的 `0220.scn`，`IDS0202` 末尾 `:L0220003`）：
+    /// ```text
+    /// w100 = 04
+    /// w098 = 2
+    /// \TimeSet(00:00)
+    /// w097 = 2          ← day 字节 = 2（sub_41E490；之前 Rust 没接 → day 恒 0）
+    /// \TimeSet(12:00)   ← 只改 hh:mm，保留 day=2（sub_420700）
+    /// w010 = 41
+    /// \exit(1)          ← director type 5 → map，state[0]=w098=2 → tbi_02.tbl
+    /// ```
+    /// 进入地图后应显示 **day=2 / 12:00**：`Pat2`@(15,40)；`Pat1`@55+`Pat2`@66；`Pat0`@95+`Pat0`@106。
+    /// 另把地图在屏时 `snapshot_progress` 写出的 trailer 时钟存/读回来（docs/138 的
+    /// `to_progress_save_with_mirror(..., time_minutes)` → `trailer.word/byte` →
+    /// `restore_save_clock`）→ 重新 `MapScene::open` 的时钟与数字图元必须与存档前完全一致。
+    #[test]
+    fn real_chapter_0220_tail_shows_day_2_12_00_on_map_and_survives_save_roundtrip() {
+        let Ok(assets) = assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let raw = assets
+            .read_hash(nametable::filehash("0220.scn"))
+            .expect("真 0220.scn 必须可读");
+        let text = fmt_font::gbk::decode(&raw);
+        assert!(text.contains("w098 = 2"), "真 0220.scn 应写章号 2");
+        assert!(text.contains("\\TimeSet(00:00)"), "真 0220.scn 开场 TimeSet(00:00)");
+        assert!(text.contains("w097 = 2"), "真 0220.scn 用 w097 = 2 设 day（唯一设日途径）");
+        assert!(text.contains("\\TimeSet(12:00)"), "真 0220.scn 随后 TimeSet(12:00)");
+        assert!(text.to_ascii_lowercase().contains("\\exit(1)"), "真 0220.scn 以 \\exit(1) 进 map");
+        let marker = ":L0220003";
+        let start = text.find(marker).expect("0220.scn 应有 :L0220003") + marker.len();
+        let end = text[start..].rfind("}/").expect("闭合 }/") + start;
+        // 真尾部原样搬进一个合法脚本（前面加一页对白，让 AdvScene 以 NextLine 起步）。
+        let src = format!("IDS0001:{{\n@1(\nBEFORE\n@@)\n{}}}/", &text[start..end]);
+        let mut scene = map_scene_with_assets(&src, assets);
+        assert_eq!(scene.driver.clock(), crate::modes::map::GameClock { day: 0, hour: 0, minute: 0 }, "进 0220 前时钟是默认 00:00:00");
+        scene.advance();
+        let map = scene.map.as_ref().expect("真 0220.scn 尾部 \\exit(1) 应进 map");
+        assert_eq!(
+            map.clock(),
+            crate::modes::map::GameClock { day: 2, hour: 12, minute: 0 },
+            "★ 进入地图时显示的真实时钟：day=2 hour=12 min=0（w097=2 写 day + TimeSet(12:00)）"
+        );
+        assert_eq!(scene.driver.clock(), crate::modes::map::GameClock { day: 2, hour: 12, minute: 0 });
+        assert_eq!(map.tbi_no(), 2, "state[0]=w098=2 → tbi_02.tbl");
+        assert_eq!(map.block(), 0, "新游戏 28B state[3]=0 → BLOCK1");
+        assert_eq!(map.rows().len(), 3, "tbi_02/BLOCK1 有 3 行");
+        let ids: Vec<u32> = map.rows().iter().map(|r| r.as_ref().map_or(0, |e| e.id)).collect();
+        assert_eq!(ids, vec![203, 204, 205], "12:00 时 tbi_02 块0 的三条事件");
+        let plan = map.sprites();
+        let clocks: Vec<(u8, String, i32, i32)> = plan
+            .iter()
+            .filter_map(|s| match s.role {
+                crate::modes::map::MapRole::Clock(f) => Some((f, s.resource.clone(), s.x, s.y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            clocks,
+            vec![
+                (0u8, "Pat2.t32".to_owned(), 15, 40),
+                (1, "Pat1.t32".to_owned(), 55, 58),
+                (1, "Pat2.t32".to_owned(), 66, 58),
+                (2, "Pat0.t32".to_owned(), 95, 58),
+                (2, "Pat0.t32".to_owned(), 106, 58),
+            ],
+            "地图上真实画出的日期/时钟数字：day 个位 '2'@15；hour '12'@55/66；minute '00'@95/106（5 个图元）"
+        );
+        assert!(plan.iter().all(|s| s.role != crate::modes::map::MapRole::Window || s.resource != "Patwin.t32" || s.priority == 4384));
+
+        // ── 存档 → 读档：GAP0 trailer 的 word=day|hour<<8 / byte=minute（docs/138）。
+        let snap = scene.snapshot_progress(fmt_save::SaveTime::default());
+        let trailer = snap.trailer().expect("snapshot_progress 应写出 GAP0 trailer");
+        assert_eq!(trailer.word, 2 | (12 << 8), "trailer.word = day | hour<<8 = 0x0C02");
+        assert_eq!(trailer.byte, 0, "trailer.byte = minute");
+        assert_eq!(trailer.clock_minutes(), Some(2 * 1440 + 12 * 60));
+        // 同一个 28B（w098=2 / state[3]=0）与新会话同序恢复（restore_save_mirror + restore_save_clock）。
+        let assets2 = scene.assets.take().expect("assets 还在");
+        let mut scene2 = map_scene_with_assets(&src, assets2);
+        scene2.driver.restore_save_mirror(&snap);
+        scene2.driver.restore_save_clock(&snap);
+        assert_eq!(scene2.driver.clock(), crate::modes::map::GameClock { day: 2, hour: 12, minute: 0 }, "读档恢复后的时钟");
+        let map2 = crate::modes::map::MapScene::open(
+            scene2.assets.as_ref().unwrap(),
+            scene2.driver.script_state_28(),
+            scene2.driver.clock(),
+            &scene2.driver.export_save_flags(),
+        )
+        .expect("读档后地图应能打开");
+        assert_eq!(map2.clock(), map.clock(), "读档后地图时钟 = 存档前");
+        let sprites2 = map2.sprites();
+        let clocks2: Vec<(u8, String, i32, i32)> = sprites2
+            .iter()
+            .filter_map(|s| match s.role {
+                crate::modes::map::MapRole::Clock(f) => Some((f, s.resource.clone(), s.x, s.y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clocks2, clocks, "读档后地图上的日期/时钟数字图元与存档前完全一致");
+    }
+
+    /// ★ docs/143：选完事件回 ADV、脚本 `\TimeAdd(00:05)` 推进后再 `\Exit(1)` 进地图 ——
+    /// 地图读的是同一份 `driver.clock()`（`adv_driver.clock()` ← `time_minutes`），
+    /// 所以分钟数字会变（12:00 → 12:15），不是进地图时捕获一次的陈旧值。
+    #[test]
+    fn map_clock_digits_change_after_time_add_between_two_map_entries() {
+        let Ok(assets) = assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let clock_digits = |m: &crate::modes::map::MapScene| -> Vec<(u8, String, i32, i32)> {
+            m.sprites()
+                .into_iter()
+                .filter_map(|s| match s.role {
+                    crate::modes::map::MapRole::Clock(f) => Some((f, s.resource, s.x, s.y)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let src_noon = "IDS0001:{\n\\TimeSet(00:00)\nw097 = 2\n\\TimeSet(12:00)\n@1(\nA\n@@)\n\\Exit(1)\n@1(\nTRAIL\n@@)\n}/";
+        let mut noon = map_scene_with_assets(src_noon, assets);
+        noon.advance();
+        let clock_noon = clock_digits(noon.map.as_ref().expect("12:00 应进地图"));
+        assert_eq!(
+            clock_noon,
+            vec![
+                (0u8, "Pat2.t32".to_owned(), 15, 40),
+                (1, "Pat1.t32".to_owned(), 55, 58),
+                (1, "Pat2.t32".to_owned(), 66, 58),
+                (2, "Pat0.t32".to_owned(), 95, 58),
+                (2, "Pat0.t32".to_owned(), 106, 58),
+            ],
+            "day=2 12:00"
+        );
+        let Ok(assets) = assets_source::Assets::open_default() else { return };
+        // 真实地图事件脚本（如 0221.scn 三条 \\TimeAdd(00:05)）会让时间往前走；这里照同样形状。
+        let src_later = "IDS0001:{\n\\TimeSet(00:00)\nw097 = 2\n\\TimeSet(12:00)\n\\TimeAdd(00:05)\n\\TimeAdd(00:05)\n\\TimeAdd(00:05)\n@1(\nA\n@@)\n\\Exit(1)\n@1(\nTRAIL\n@@)\n}/";
+        let mut later = map_scene_with_assets(src_later, assets);
+        later.advance();
+        let m = later.map.as_ref().expect("12:15 应进地图");
+        assert_eq!(m.clock(), crate::modes::map::GameClock { day: 2, hour: 12, minute: 15 });
+        let clock_later = clock_digits(m);
+        assert_eq!(
+            clock_later,
+            vec![
+                (0u8, "Pat2.t32".to_owned(), 15, 40),
+                (1, "Pat1.t32".to_owned(), 55, 58),
+                (1, "Pat2.t32".to_owned(), 66, 58),
+                (2, "Pat1.t32".to_owned(), 95, 58),
+                (2, "Pat5.t32".to_owned(), 106, 58),
+            ],
+            "3 × \\TimeAdd(00:05) 后 12:15：minute 十位 Pat0→Pat1、个位 Pat0→Pat5"
+        );
+        assert_ne!(clock_noon, clock_later, "回地图必须看到时钟推进后的新数字");
     }
 }

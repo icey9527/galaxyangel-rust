@@ -660,6 +660,18 @@ impl PortraitLayer {
         }
     }
 
+    /// 是否有任意一槽的淡入还没走完（`fade_ms > 0`）。
+    ///
+    /// 宿主 `AdvScene::busy()` 必须把它算进去（`docs/142`）：淡入的推进源是
+    /// `tick()`，而 `tick()` 只在 `animate == true` 的帧里被调；如果这段时间里
+    /// 别的时间驱动状态都结束了（例如 `\Face` 之后剧本很快 `End` / `\Wait` 很短 /
+    /// UI 被藏起来），帧循环会睡着 ⇒ 立绘**永远停在半透明**。
+    /// 只统计「正在显示且还在淡」的槽：`observe_with_fade` / `request_direct`
+    /// 换请求时会把 `fade_ms` 清零，`alpha()` 在 `fade_ms == 0` 时恒为 255。
+    pub fn fading(&self) -> bool {
+        self.showing.iter().zip(self.fade_ms.iter()).any(|(s, &left)| s.is_some() && left > 0.0)
+    }
+
     /// 该槽当前的 alpha（255 = 完全显示）。
     ///
     /// 线性淡入：`alpha = 255 * (1 - 剩余/总时长)`。

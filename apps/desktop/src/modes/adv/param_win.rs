@@ -51,16 +51,25 @@
 //! `OnKeyDown 0x414260`：**只在 `flags & 1` 置位后**响应 Esc（清位、SysSE(2)、合成一条
 //! `0x48AB / 170`）。**没有超时**：原版就是无限等输入。
 //!
-//! # 本轮实现边界（诚实记账，不假装）
+//! # 画什么（docs/145：FACE + BAR 已接线）
 //!
-//! * **画**：`BASE` + `BASE2` 两层（`RatScene` + `.prm` 实色；第二层就是黑白幕）。
+//! * **BASE**：`psscr00.rat`（底图 + 5 个空面板 + 按钮 170），`SetEffect(1)` 入场。
+//! * **BASE2**：`psscr01.rat`（`pseff01.prm` 黑幕），`SetEffect(1)` 入场。
+//! * **FACE**：每角色一张 `param.tbl [PARAM] FACE` 模板渲染的 `.rat`
+//!   （`Psf%02d_%02d.rat`，第二参 = `record+0x00`（`w027` 最近评价）+ 2，不是每档都画）；
+//!   `OpenGObj(...,1)` ⇒ `RatScene::new` 自带的 `SetEffect(1)`，随窗推进到 `fade_in`
+//!   （=23）静止；`0x48AB/170` 退场时 `sub_414170` 对每个 FACE 调 `SetEffect(2,0)` ⇒
+//!   和 BASE 一起淡出（`start_fade_out`）。
+//! * **BAR**：每角色 `n = clamp((11*record+16 − 1) / max(1, record+20), 0, 10)` 颗
+//!   `pspmb%d_%d.t32`（7×6，坐标取 T32 头 `posX/posY`）；`OpenGObj(...,0)` 初始隐藏，
+//!   等 BASE 入场完成（`flags |= 1`）才 `sub_414090(this,1)`：第 `k` 颗
+//!   `SetEffect(1, 50*(k+1))`（每角色重新从 50 起）。**`50*(k+1)` 是淡入时长、不是延时**
+//!   （`CGMan::SetEffect` 对 `CGTexObj` 走 `0x1000000` 模式，把 `k1` 当时长传给
+//!   `CGTexObj::SetEffect` `0x6208E2C0`；每帧 `sub_6208E910` 用 `min(dt,17)` 线性推进
+//!   起始 α=0 → 对象自身 α；见 `docs/145` §2）。退场时 `sub_414090(this,0)` 给每颗
+//!   `SetEffect(2, 50)`（固定 50 ms 淡出）。
 //! * **输入**：左键点中 `psscr00.rat` 的按钮 170（`RatButtonManager` 命中）→ 淡出；
 //!   入场完成（`flags |= 1`）后 Esc → 淡出；入场未完成时 Esc 无效；Ctrl 只在入场段前加速。
-//! * **不画**：`FACE` 与 `BAR`。格式/参数已经逆清（见上表），但它们的输入是
-//!   `game+0x776` 里那 5 条 48 字节**角色状态记录**（`+0` / `+16` / `+20` 三个字段）；
-//!   该记录来自存档里的 632 字节槽位数据（`sub_415B00` 拷 `slot+32+588` 的 48 字节向量），
-//!   本移植既没有这份状态模型，也没有「一个 CGMan 里嵌多个 `.rat` 场景」的合成器。
-//!   硬造 5 条记录画脸/条就是造假 —— 所以不做，留待状态数据接线后再补。
 //! * **不接**独立 `SceneKind::Param` 的 router（同 `modes/param.rs`，本轮不动）。
 //!
 //! # 资源名从哪来
@@ -122,7 +131,6 @@ impl ParamTable {
     ///
     /// `record0` 是 48 字节角色状态记录的 `+0` 字段（原版公式 `+ 2`）。
     /// 第一参来自 `PARAM#i`（`GetIntFromIdx`）。
-    #[allow(dead_code, reason = "FACE/BAR 接线前的纯函数：记录源（game+0x776）还没接，测试钉住格式")]
     pub(crate) fn face_name(&self, i: usize, record0: i32) -> Option<String> {
         let value = *self.params.get(i)?;
         render_template(&self.face_template, &[i64::from(value), i64::from(record0) + 2])
@@ -131,7 +139,6 @@ impl ParamTable {
     /// 原版 BAR 文件名：`wsprintfA(buf, BAR, PARAM#i, k)`。
     ///
     /// `k` 是 `0..bar_count(record16, record20)`。
-    #[allow(dead_code, reason = "FACE/BAR 接线前的纯函数：记录源（game+0x776）还没接，测试钉住格式")]
     pub(crate) fn bar_name(&self, i: usize, k: u32) -> Option<String> {
         let value = *self.params.get(i)?;
         render_template(&self.bar_template, &[i64::from(value), i64::from(k)])
@@ -144,7 +151,6 @@ impl ParamTable {
     /// n   = (11 * record+16 - 1) / den      // C 向零截断
     /// clamp n 到 0..=10
     /// ```
-    #[allow(dead_code, reason = "FACE/BAR 接线前的纯函数：记录源（game+0x776）还没接，测试钉住公式")]
     pub(crate) fn bar_count(record16: i32, record20: i32) -> u32 {
         let den = if record20 <= 1 { 1 } else { record20 };
         let n = (11i64 * i64::from(record16) - 1) / i64::from(den);
@@ -157,7 +163,6 @@ impl ParamTable {
 /// 原版用的就是 `wsprintfA(buf, tmpl, int, int)`（`0x413C8C` / `0x413Fxx`）：
 /// `FACE` 模板实测是 `Psf%02d_%02d.rat`（两位补 0），`BAR` 模板是两个裸 `%d`。
 /// 所以只支持 `%[0][width]d`（以及 `%%`）—— 不是通用 printf。
-#[allow(dead_code, reason = "FACE/BAR 名字渲染：记录源还没接，当前由测试调用")]
 fn render_template(template: &str, args: &[i64]) -> Option<String> {
     let mut out = String::with_capacity(template.len() + 8);
     let mut rest = template;
@@ -202,6 +207,114 @@ fn render_template(template: &str, args: &[i64]) -> Option<String> {
     }
     out.push_str(rest);
     Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// 角色记录 → FACE / BAR 计划（纯数据，不碰 GPU）
+// ---------------------------------------------------------------------------
+
+/// 一条 48 字节角色记录里参数窗读的三个字段（`+0x00` / `+0x10` / `+0x14`，小端 i32）。
+///
+/// 对应 `SaveMirror::trailer_records[g]`（`w027` / `w032` / `w031`，见 `docs/144` §2.1）：
+///
+/// | 偏移 | 变量 | 含义 | 落点 |
+/// |---:|---|---|---|
+/// | `+0x00` | `w027` | 最近评价 `-2..=+2`（LEVEL 五档） | FACE 第二参 = 值 + 2 |
+/// | `+0x10` | `w032` | 信赖累计值 | BAR 分子 `11*trust - 1` |
+/// | `+0x14` | `w031` | 量表上限（60 / 80） | BAR 分母 `max(1, trust_max)` |
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct RecordFields {
+    /// `record+0x00` = `w027`：最近评价 `-2..=+2`。
+    pub recent: i32,
+    /// `record+0x10` = `w032`：信赖累计值。
+    pub trust: i32,
+    /// `record+0x14` = `w031`：量表上限 60 / 80。
+    pub trust_max: i32,
+}
+
+impl RecordFields {
+    /// 从一条 48 字节记录解出三个字段（只读 `+0` / `+0x10` / `+0x14`）。
+    pub(crate) fn from_record(rec: &[u8; 48]) -> Self {
+        let get = |o: usize| i32::from_le_bytes([rec[o], rec[o + 1], rec[o + 2], rec[o + 3]]);
+        Self {
+            recent: get(0),
+            trust: get(16),
+            trust_max: get(20),
+        }
+    }
+}
+
+/// FACE 计划：第 `char_index` 个角色的一张表情 `.rat`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FacePlan {
+    /// 由 `param.tbl [PARAM] FACE` 模板渲染出的容器条目名。
+    pub name: String,
+    /// 角色下标（`0..5`，= 记录组号 = `PARAM#i` 的序号）。
+    pub char_index: usize,
+    /// `record+0x00` 的原始值（-2..=+2）。
+    pub recent: i32,
+}
+
+/// BAR 计划：第 `char_index` 个角色的第 `k` 颗柱状块 `t32`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BarPlan {
+    /// 由 `param.tbl [PARAM] BAR` 模板渲染出的容器条目名。
+    pub name: String,
+    /// 角色下标（`0..5`）。
+    pub char_index: usize,
+    /// 这一角色里的第几颗（`0..n`）。
+    pub k: u32,
+    /// `sub_414090(this, 1)` 给第 `k` 颗的 `SetEffect(1, v6)` 里的 `v6 = 50*(k+1)`
+    /// （每个角色重新从 50 起）。`CGTexObj::SetEffect` 把它当**淡入时长**（不是延时）。
+    pub fade_in_ms: u32,
+}
+
+/// `build_plan` 的产物：Init 要打开的全部 FACE / BAR（顺序 = 原版 `OpenGObj` 加入顺序）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct ParamPlan {
+    /// 每角色至多一张（按角色顺序）。
+    pub faces: Vec<FacePlan>,
+    /// 按角色顺序、角色内按 `k` 升序。
+    pub bars: Vec<BarPlan>,
+}
+
+/// 纯函数：把 48 字节记录快照变成参数窗的 FACE / BAR 计划（原版 Init `0x413680` 的角色循环）。
+///
+/// 原版循环上界是记录条数（`(*(v26+736)-*(v26+732))/48`）；每条记录先
+/// `wsprintfA(FACE, GetIntFromIdx(param,i), record+0+2)` 再 `OpenGObj`，失败
+/// （`PARAM#5` 不存在）就 `break` 出循环但整窗仍成功 —— 结果就是 5 个角色。
+/// 这里用 `face_name(i, recent)` 返回 `None` 表达同一件事：`i >= params.len()` 即停。
+///
+/// 每个角色 `n = ParamTable::bar_count(trust, trust_max)`，逐颗 `bar_name(i, k)`。
+/// `records` 是 `SaveMirror::trailer_records`（6 条），只消费前 5 条。
+pub(crate) fn build_plan(table: &ParamTable, records: &[[u8; 48]]) -> ParamPlan {
+    let mut plan = ParamPlan::default();
+    for (i, rec) in records.iter().enumerate() {
+        let fields = RecordFields::from_record(rec);
+        let Some(face_name) = table.face_name(i, fields.recent) else {
+            // 原版 `OpenGObj(FACE)` 失败 → `goto LABEL_84`（整个 Init 仍算成功）。
+            break;
+        };
+        plan.faces.push(FacePlan {
+            name: face_name,
+            char_index: i,
+            recent: fields.recent,
+        });
+        let n = ParamTable::bar_count(fields.trust, fields.trust_max);
+        for k in 0..n {
+            let Some(name) = table.bar_name(i, k) else {
+                break;
+            };
+            plan.bars.push(BarPlan {
+                name,
+                char_index: i,
+                k,
+                // `sub_414090`：每角色 `v6 = 50`，每颗 `SetEffect(1, v6)` 后 `v6 += 50`。
+                fade_in_ms: 50 * (k + 1),
+            });
+        }
+    }
+    plan
 }
 
 /// 解析 `ga_base.tbl [TEX32] PARAM` → `param.tbl [PARAM]`。
@@ -269,6 +382,180 @@ pub(crate) fn resolve_param_table(assets: &Assets) -> Result<ParamTable, String>
     })
 }
 
+// ---------------------------------------------------------------------------
+// BAR：裸 CGTexObj 的 SetEffect(1)/(2) 子集（线性淡入 / 淡出）
+// ---------------------------------------------------------------------------
+
+/// 原版 `CGTexObj` 的「对象自身 α」（`HIBYTE(obj+0x78)`，`CGMan::SetEffect` 的
+/// effect 1/2 用它当终点 / 起点）。T32 头没有独立的 diffuse 字段（`docs/03` §3.2），
+/// 柱块是 alpha 贴图原样不透明绘制 ⇒ 255。
+const BAR_FULL_ALPHA: u8 = 255;
+
+/// 原版 `sub_6208E910`（`0x6208E910`）每帧推进 effect 的步长上限：
+/// `v4 = a2; if (a2 >= 17) v4 = 17;`（正常 60fps 的 16ms 不受影响）。
+const BAR_MAX_STEP_MS: u32 = 17;
+
+/// 退场时 `sub_414090(this, 0)` 给每颗 BAR 的 `SetEffect(2, 50)` 的固定时长（ms）。
+const BAR_FADE_OUT_MS: u32 = 50;
+
+/// BAR 当前的 effect（只实现 `CGTexObj` 在参数窗里实际用到的 1 / 2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarEffect {
+    /// 没有 effect（初始 `OpenGObj(...,0)` → `Show(0)` → `SetEffect(0)`；或已走到终点）。
+    None,
+    /// `SetEffect(1, v6)`：α 从 0 → 自身 α 的**线性淡入**，时长 `max(1, v6)` ms
+    /// （`v6 = 50*(k+1)` 不是延时，见 `docs/145` §2）。
+    FadeIn,
+    /// `SetEffect(2, 50)`：α 从自身 α → 0 的**线性淡出**，固定 50 ms。
+    FadeOut,
+}
+
+/// 参数窗里的一颗 BAR（`pspmb%d_%d.t32`，7×6）：GPU 贴图 + `CGTexObj` 的 effect 状态。
+///
+/// 状态机照 `CGTexObj::SetEffect`（`0x6208E2C0`）与 `sub_6208E910` 的 effect 1/2 子集：
+/// * `OpenGObj(...,0)` → 隐藏（`obj+8 & 1`），自身 α 未动；
+/// * `SetEffect(1, v6)` → 起始 α 0、目标 α 自身 α、`elapsed=0`、`duration=max(1,v6)`、清隐藏位；
+/// * `SetEffect(2, 50)` → 起始 α 自身 α、目标 α 0、`elapsed=0`、`duration=50`、清隐藏位；
+/// * 每帧 `elapsed += min(dt, 17)`（钳到 `duration`），α 线性插值；到终点 effect 结束，
+///   `FadeOut` 到终点即回隐藏位（`Show(0)`）。
+pub(crate) struct BarTile {
+    /// 容器条目名（诊断/测试）。
+    #[allow(dead_code, reason = "BAR 诊断字段：测试/排障读，运行时只用来建句柄")]
+    name: String,
+    /// 角色下标（`0..5`）。
+    #[allow(dead_code, reason = "BAR 诊断字段：测试读")]
+    char_index: usize,
+    /// 这一角色里的第几颗。
+    #[allow(dead_code, reason = "BAR 诊断字段：测试读")]
+    k: u32,
+    /// T32 头 `+0x0C / +0x10` 的 `(posX, posY)` —— 位置直接取 T32 头，不另硬编。
+    pos: (i32, i32),
+    /// T32 头 `+0x14 / +0x18` 的 `(W, H)`（实测 7×6）。
+    #[allow(dead_code, reason = "BAR 诊断字段：测试读（绘制尺寸由贴图自身给出）")]
+    size: (u32, u32),
+    /// GPU 句柄（`drain_textures` 取走；`None` = 已交出）。
+    texture: Option<TextureId>,
+    /// 是否被隐藏（原版 `obj+8 & 1`）：初始 `Show(0)` ⇒ 隐藏；`FadeOut` 到 α=0 也回隐藏。
+    hidden: bool,
+    /// 当前 effect。
+    effect: BarEffect,
+    /// 起始 α（原版 `obj+0x44`）。
+    start_alpha: u8,
+    /// 目标 α（原版 `obj+0x45`）。
+    end_alpha: u8,
+    /// 当前 α（原版 `obj+0x4C` 的高字节；写进 `SpriteDraw::alpha`）。
+    alpha: u8,
+    /// 已用时间（原版 `obj+0x3C`；每帧最多 +17 ms）。
+    elapsed_ms: u32,
+    /// 时长（原版 `obj+0x40`，`max(1, k1)`）。
+    duration_ms: u32,
+    /// 入场的 `SetEffect(1, v6)` 的 `v6 = 50*(k+1)` ms（每角色重置）。
+    fade_in_ms: u32,
+}
+
+impl BarTile {
+    /// 刚 `OpenGObj(...,0)` 的样子：隐藏、无 effect、α = 自身 α。
+    fn new(plan: &BarPlan, pos: (i32, i32), size: (u32, u32), texture: TextureId) -> Self {
+        Self {
+            name: plan.name.clone(),
+            char_index: plan.char_index,
+            k: plan.k,
+            pos,
+            size,
+            texture: Some(texture),
+            hidden: true,
+            effect: BarEffect::None,
+            start_alpha: BAR_FULL_ALPHA,
+            end_alpha: BAR_FULL_ALPHA,
+            alpha: BAR_FULL_ALPHA,
+            elapsed_ms: 0,
+            duration_ms: 1,
+            fade_in_ms: plan.fade_in_ms,
+        }
+    }
+
+    /// `CGMan::SetEffect(cman, bar, 1, v6)`: `sub_414090(this, 1)` 在 Armed 那一刻调。
+    fn start_fade_in(&mut self) {
+        self.effect = BarEffect::FadeIn;
+        self.hidden = false;
+        self.start_alpha = 0;
+        self.end_alpha = BAR_FULL_ALPHA;
+        self.alpha = 0;
+        self.elapsed_ms = 0;
+        self.duration_ms = self.fade_in_ms.max(1);
+    }
+
+    /// `CGMan::SetEffect(cman, bar, 2, 50)`: 退场时 `sub_414090(this, 0)` 对**每颗**都调
+    /// （即使还在入场段 / 从未显示 —— 原版 `SetEffect(2)` 也会清隐藏位）。
+    fn start_fade_out(&mut self) {
+        self.effect = BarEffect::FadeOut;
+        self.hidden = false;
+        self.start_alpha = BAR_FULL_ALPHA;
+        self.end_alpha = 0;
+        self.alpha = BAR_FULL_ALPHA;
+        self.elapsed_ms = 0;
+        self.duration_ms = BAR_FADE_OUT_MS.max(1);
+    }
+
+    /// 一帧：`sub_6208E910` 的 `0x1000000` 分支（线性 α 插值）。
+    fn advance(&mut self, delta_ms: u32) {
+        if self.hidden || self.effect == BarEffect::None {
+            return;
+        }
+        let step = delta_ms.min(BAR_MAX_STEP_MS);
+        self.elapsed_ms = self.elapsed_ms.saturating_add(step).min(self.duration_ms);
+        // 原版是整数线性插值：`start + elapsed * (end - start) / duration`（C 向零截断）。
+        let span = i64::from(self.end_alpha) - i64::from(self.start_alpha);
+        let a = i64::from(self.start_alpha)
+            + i64::from(self.elapsed_ms) * span / i64::from(self.duration_ms);
+        self.alpha = a.clamp(0, 255) as u8;
+        if self.elapsed_ms >= self.duration_ms {
+            self.alpha = self.end_alpha;
+            self.effect = BarEffect::None;
+            // 终点 α == 0 ⇒ 原版 `CGTexObj` 置隐藏位（`Show(0)`）；淡入终点 = 自身 α 保持可见。
+            if self.end_alpha == 0 {
+                self.hidden = true;
+            }
+        }
+    }
+
+    /// 这一帧的这个柱块（隐藏 / 没贴图 ⇒ 不产出）。
+    fn sprite(&self) -> Option<SpriteDraw> {
+        if self.hidden {
+            return None;
+        }
+        let texture = self.texture?;
+        Some(
+            SpriteDraw::new(texture, self.pos.0 as f32, self.pos.1 as f32)
+                .with_alpha(self.alpha),
+        )
+    }
+}
+
+/// 读 T32 头 + 解码 + 上传：把一条 [`BarPlan`] 变成一颗 [`BarTile`]。
+fn load_bar(assets: &Assets, renderer: &mut Renderer, plan: &BarPlan) -> Result<BarTile, String> {
+    let bytes = assets
+        .read_path(&plan.name)
+        .map_err(|e| format!("读不到 {}：{e}", plan.name))?;
+    let header =
+        fmt_image::Header::parse(&bytes).map_err(|e| format!("{} 头解析失败：{e}", plan.name))?;
+    let surface = fmt_image::Surface::decode(&bytes)
+        .map_err(|e| format!("{} 像素解码失败：{e}", plan.name))?;
+    if (header.width, header.height) != (surface.width, surface.height) {
+        return Err(format!(
+            "{} 头的尺寸 {}×{} 与解码像素 {}×{} 不一致",
+            plan.name, header.width, header.height, surface.width, surface.height
+        ));
+    }
+    let id = renderer.upload(&surface);
+    Ok(BarTile::new(
+        plan,
+        (header.pos_x, header.pos_y),
+        (header.width, header.height),
+        id,
+    ))
+}
+
 /// 一个在屏的参数窗覆盖层。
 pub(crate) struct ParamWindow {
     /// `BASE` / `BASE2` 的容器条目名（顺序固定：先 BASE 后 BASE2）。
@@ -277,6 +564,14 @@ pub(crate) struct ParamWindow {
     rats: [fmt_rat::Rat; 2],
     /// 已装上的两层。`None` = 还没到绘制帧 / 装入失败。
     scenes: [Option<RatScene>; 2],
+    /// FACE / BAR 的纯计划（`start_param_win` 用记录快照 `build_plan` 得到；可为空）。
+    plan: ParamPlan,
+    /// 已装上的 FACE，与 `plan.faces` 同下标（`None` = 这张装不上，跳过）。
+    faces: Vec<Option<RatScene>>,
+    /// 已装上的 BAR（装不上的块记录日志后跳过）。
+    bars: Vec<BarTile>,
+    /// FACE / BAR 是否已经尝试装载（只做一次）。
+    details_loaded: bool,
     /// 当前相位。
     phase: Phase,
     /// 还没装上 `scenes[0]` 的帧数（见 [`MAX_ENTER_FRAMES_WITHOUT_SCENE`]）。
@@ -290,9 +585,35 @@ impl ParamWindow {
             entries,
             rats,
             scenes: [None, None],
+            plan: ParamPlan::default(),
+            faces: Vec::new(),
+            bars: Vec::new(),
+            details_loaded: false,
             phase: Phase::Entering,
             frames_without_scene: 0,
         }
+    }
+
+    /// 挂上角色记录算出的 FACE / BAR 计划（`start_param_win` 用）。
+    pub(crate) fn with_plan(mut self, plan: ParamPlan) -> Self {
+        self.plan = plan;
+        self
+    }
+
+    /// 计划里的 FACE 数（诊断/日志/测试）。
+    pub(crate) fn face_count(&self) -> usize {
+        self.plan.faces.len()
+    }
+
+    /// 计划里的 BAR 数（诊断/日志/测试）。
+    pub(crate) fn bar_count_planned(&self) -> usize {
+        self.plan.bars.len()
+    }
+
+    /// 计划本身（测试用）。
+    #[cfg(test)]
+    pub(crate) fn plan(&self) -> &ParamPlan {
+        &self.plan
     }
 
     /// 第一层（`BASE`）的条目名（诊断用）。
@@ -361,6 +682,10 @@ impl ParamWindow {
         for scene in self.scenes.iter_mut().flatten() {
             scene.advance(delta);
         }
+        // FACE 随窗一起 `SetEffect(1)`（`OpenGObj(...,1)`）：推进到 `fade_in` 静止。
+        for face in self.faces.iter_mut().flatten() {
+            face.advance(delta);
+        }
         match self.phase {
             Phase::Entering => {
                 if self.scenes[0].is_none() {
@@ -378,10 +703,23 @@ impl ParamWindow {
                 // `RatScene::is_frozen()` 就是播放头钳在 fade_in 的那一刻。
                 if self.scenes[0].as_ref().is_some_and(RatScene::is_frozen) {
                     self.phase = Phase::Armed;
+                    // `sub_414090(this, 1)`：**每角色** `v6=50`，第 k 颗 `SetEffect(1, v6)`，
+                    // 然后 `v6 += 50`（下一个角色重新从 50 起 —— `fade_in_ms` 已按此算好）。
+                    // 这一帧只「签发」，BAR 从下一帧开始推进（原版是消息驱动的同帧边界）。
+                    for bar in self.bars.iter_mut() {
+                        bar.start_fade_in();
+                    }
                 }
             }
-            Phase::Armed => {}
+            Phase::Armed => {
+                for bar in self.bars.iter_mut() {
+                    bar.advance(delta);
+                }
+            }
             Phase::Leaving => {
+                for bar in self.bars.iter_mut() {
+                    bar.advance(delta);
+                }
                 // `Show(0)`（`0x62094BD4`）后 `0x4845` 再来一次，这次 `IsShow` 为假
                 // ⇒ `req+8 = 5` ⇒ 节点出栈。以 BASE 的隐藏为准（原版就是这个 GObj）。
                 if self.scenes[0].as_ref().is_none_or(RatScene::is_hidden) {
@@ -392,13 +730,23 @@ impl ParamWindow {
         }
     }
 
-    /// `SetEffect(2)`：两层一起进淡出段（`0x414170` 的 0x48AB/170 分支）。
+    /// `SetEffect(2)`：BASE / BASE2 / FACE 一起进淡出段，BAR 各自 `SetEffect(2, 50)`
+    /// （`0x414170` 的 0x48AB/170 分支：`sub_414090(this,0)` + 对 `[this+16]` 每张 FACE
+    /// `SetEffect(2,0)` + 对 BASE/BASE2 `SetEffect(2,0)`）。
     fn begin_leave(&mut self) {
         if matches!(self.phase, Phase::Leaving | Phase::Finished) {
             return;
         }
         for scene in self.scenes.iter_mut().flatten() {
             scene.start_fade_out();
+        }
+        // `sub_414170` 的 FACE 循环：`*(record+0)` 即 `OpenGObj(FACE, 1)` 的句柄 → `SetEffect(2,0)`。
+        for face in self.faces.iter_mut().flatten() {
+            face.start_fade_out();
+        }
+        // `sub_414090(this, 0)`：每颗 `SetEffect(2, 50)`（固定 50 ms，v6 不再累加）。
+        for bar in self.bars.iter_mut() {
+            bar.start_fade_out();
         }
         self.phase = Phase::Leaving;
     }
@@ -433,14 +781,15 @@ impl ParamWindow {
         }
     }
 
-    /// 把两层 `.rat` 的贴图传上 GPU 并建出 [`RatScene`]（第一帧绘制时调一次）。
+    /// 把两层 `.rat` 的贴图传上 GPU 并建出 [`RatScene`]，随后装 FACE / BAR（第一帧绘制时调一次）。
     ///
     /// BASE 装不上就放弃整个窗（不冻脚本）；BASE2 装不上只是少一层黑幕。
+    /// FACE 某张装不上只跳过这张脸；BAR 某颗装不上只跳过这颗（都记日志，不冻 ADV）。
     pub(crate) fn ensure_loaded(&mut self, assets: Option<&Assets>, renderer: &mut Renderer) {
         if self.phase == Phase::Finished {
             return;
         }
-        if self.scenes[0].is_some() && self.scenes[1].is_some() {
+        if self.scenes[0].is_some() && self.scenes[1].is_some() && self.details_loaded {
             return;
         }
         let Some(assets) = assets else {
@@ -467,14 +816,53 @@ impl ParamWindow {
                 Err(why) => eprintln!("[参数窗] {} 装不上（{why}），只画 BASE", self.entries[1]),
             }
         }
+        if self.scenes[0].is_some() && !self.details_loaded {
+            self.details_loaded = true;
+            self.load_details(assets, renderer);
+        }
     }
 
-    /// 这一帧要画的精灵：按 `OpenGObj` 顺序（BASE → BASE2）排列，
-    /// 后者盖前者。调用方负责把它们 push 在 ADV 层之上、指针之下。
+    /// 装 FACE（`OpenGObj(...,1)` = `RatScene::new` 的 `SetEffect(1)`）与 BAR
+    /// （`OpenGObj(...,0)` = 初始隐藏，等 Armed 才淡入）。
+    fn load_details(&mut self, assets: &Assets, renderer: &mut Renderer) {
+        for plan in &self.plan.faces {
+            let loaded = assets
+                .read_path(&plan.name)
+                .map_err(|e| format!("读不到：{e}"))
+                .and_then(|raw| fmt_rat::Rat::parse(&raw).map_err(|e| format!("解析失败：{e}")))
+                .and_then(|rat| rat_layer::scene_from_rat(rat, assets, renderer, &plan.name));
+            match loaded {
+                Ok(scene) => self.faces.push(Some(scene)),
+                Err(why) => {
+                    eprintln!("[参数窗] FACE {} 装不上（{why}），跳过这张脸", plan.name);
+                    self.faces.push(None);
+                }
+            }
+        }
+        for plan in &self.plan.bars {
+            match load_bar(assets, renderer, plan) {
+                Ok(bar) => self.bars.push(bar),
+                Err(why) => eprintln!("[参数窗] BAR {} 装不上（{why}），跳过这颗", plan.name),
+            }
+        }
+    }
+
+    /// 这一帧要画的精灵：原版同一个 `CGMan` 的红黑树按 priority 升序 ——
+    /// BASE（`psscr00.rat` 49426）→ BASE2（`psscr01.rat` 的 `pseff01.prm` 49745）→
+    /// FACE / BAR（`SetPriority(0x20000)` = 131072；同优先级按 `OpenGObj` 加入顺序：
+    /// Init 先 5 张 FACE 再逐角色 BAR）。调用方负责把它们 push 在 ADV 层之上、指针之下。
     pub(crate) fn sprites(&self) -> Vec<SpriteDraw> {
         let mut out = Vec::new();
         for scene in self.scenes.iter().flatten() {
             out.extend(scene.sprites());
+        }
+        for face in self.faces.iter().flatten() {
+            out.extend(face.sprites());
+        }
+        for bar in &self.bars {
+            if let Some(sprite) = bar.sprite() {
+                out.push(sprite);
+            }
         }
         out
     }
@@ -484,6 +872,14 @@ impl ParamWindow {
         let mut out = Vec::new();
         for scene in self.scenes.iter_mut().flatten() {
             out.extend(scene.drain_textures());
+        }
+        for face in self.faces.iter_mut().flatten() {
+            out.extend(face.drain_textures());
+        }
+        for bar in self.bars.iter_mut() {
+            if let Some(id) = bar.texture.take() {
+                out.push(id);
+            }
         }
         out
     }
@@ -500,11 +896,30 @@ impl ParamWindow {
         }
         win
     }
+
+    /// 测试用：挂上 FACE / BAR 计划 + 无 GPU 的 FACE 场景 + BAR 块（不碰 GPU）。
+    ///
+    /// `faces` / `bars` 的长度必须与 `plan` 一致（装不上的脸用 `None`）。
+    #[cfg(test)]
+    pub(crate) fn for_test_with_plan(
+        entries: [String; 2],
+        rats: [fmt_rat::Rat; 2],
+        plan: ParamPlan,
+        faces: Vec<Option<RatScene>>,
+        bars: Vec<BarTile>,
+    ) -> Self {
+        let mut win = Self::for_test(entries, rats).with_plan(plan);
+        win.faces = faces;
+        win.bars = bars;
+        win.details_loaded = true;
+        win
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rt_rat_scene::TextureTable;
 
     fn synth(fps: u16, frame: u32, fade_in: u16, fade_out: u16) -> fmt_rat::Rat {
         let mut rat = crate::modes::minimal::synthetic_rat(&["psbase.tbm"], frame, fade_in, fade_out);
@@ -777,5 +1192,820 @@ mod tests {
         let mut want49 = vec![0x70, 0x73, 0x70, 0x6d, 0x62, b'6', b'_', b'9'];
         want49.extend_from_slice(&[0x2e, 0x74, 0x33, 0x32]);
         assert_eq!(bar49.as_bytes(), want49.as_slice());
+    }
+
+    // ======================================================================
+    // docs/145：FACE / BAR 计划（纯数据）+ 真资产 + 状态机 + 层序 + 回收
+    // ======================================================================
+
+    /// 与真 `param.tbl` 同形的无 IO 表（纯逻辑测试用；真表另由 `resolve_param_table` 测）。
+    fn synth_table() -> ParamTable {
+        ParamTable {
+            path: String::new(),
+            base: "base.rat".to_owned(),
+            base2: "base2.rat".to_owned(),
+            face_template: "Psf%02d_%02d.rat".to_owned(),
+            bar_template: "pspmb%d_%d.t32".to_owned(),
+            params: vec![2, 3, 4, 5, 6],
+        }
+    }
+
+    /// 造一条 48B 记录：只填参数窗读的三个字段（`+0` / `+0x10` / `+0x14`）。
+    fn rec(recent: i32, trust: i32, trust_max: i32) -> [u8; 48] {
+        let mut r = [0u8; 48];
+        r[0..4].copy_from_slice(&recent.to_le_bytes());
+        r[16..20].copy_from_slice(&trust.to_le_bytes());
+        r[20..24].copy_from_slice(&trust_max.to_le_bytes());
+        r
+    }
+
+    /// 合成一张「像 GPU 路径那样」有假句柄的 `.rat` 场景（`names.len()` 个对象 → 句柄 1000+i）。
+    fn scene_like_gpu(rat: fmt_rat::Rat, w: u32, h: u32) -> RatScene {
+        let names: Vec<String> = rt_rat_scene::collect_textures(&rat);
+        let mut table = TextureTable::new();
+        for n in &names {
+            table.insert(n, w, h);
+        }
+        rat_layer::scene_like_gpu_without_upload(
+            rat,
+            table,
+            rt_rat_scene::PrmTable::new(),
+            "test",
+        )
+    }
+
+    /// 按真容器给一张 `.rat` 填尺寸表（与 `scene_from_rat` 的 `load_texture` 同一前一半）。
+    fn real_texture_table(rat: &fmt_rat::Rat, assets: &Assets) -> TextureTable {
+        let names = rt_rat_scene::collect_textures(rat);
+        let mut table = TextureTable::with_capacity(names.len());
+        for name in &names {
+            let ext = name
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == "prm" || ext == "tan" {
+                table.insert(name, 0, 0);
+                continue;
+            }
+            let bytes = assets
+                .read_path(name)
+                .unwrap_or_else(|e| panic!("{name} 必须能从容器读出：{e}"));
+            let h = fmt_image::Header::parse(&bytes)
+                .unwrap_or_else(|e| panic!("{name} 的贴图头必须能解析：{e}"));
+            table.insert(name, h.width, h.height);
+        }
+        table
+    }
+
+    /// 无 GPU 的 FACE 场景（空尺寸表：没有四边形，只推进时间轴）。
+    fn fake_faces(plan: &ParamPlan) -> Vec<Option<RatScene>> {
+        plan.faces
+            .iter()
+            .map(|_| {
+                Some(rat_layer::scene_without_gpu(
+                    synth(60, 140, 23, 55),
+                    "face",
+                ))
+            })
+            .collect()
+    }
+
+    /// 无 GPU 的 BAR 句柄（假 `TextureId` 从 7000 起）。
+    fn fake_bars(plan: &ParamPlan) -> Vec<BarTile> {
+        plan.bars
+            .iter()
+            .enumerate()
+            .map(|(j, b)| {
+                BarTile::new(
+                    b,
+                    (302 + 7 * b.k as i32, 335),
+                    (7, 6),
+                    TextureId(7000 + j as u32),
+                )
+            })
+            .collect()
+    }
+
+    fn window_with_plan(plan: ParamPlan) -> ParamWindow {
+        let rat = synth(60, 140, 23, 55);
+        let faces = fake_faces(&plan);
+        let bars = fake_bars(&plan);
+        ParamWindow::for_test_with_plan(
+            ["base.rat".to_owned(), "base2.rat".to_owned()],
+            [rat.clone(), rat],
+            plan,
+            faces,
+            bars,
+        )
+    }
+
+    /// ① `RecordFields`：`+0x00` / `+0x10` / `+0x14` 三个小端 i32，别处的垃圾字节不许读。
+    #[test]
+    fn record_fields_read_offsets_0_16_20_as_signed_i32() {
+        let mut raw = [0u8; 48];
+        raw[0..4].copy_from_slice(&(-2i32).to_le_bytes());
+        raw[16..20].copy_from_slice(&55i32.to_le_bytes());
+        raw[20..24].copy_from_slice(&80i32.to_le_bytes());
+        raw[4..16].fill(0x7F);
+        raw[24..48].fill(0x55);
+        let f = RecordFields::from_record(&raw);
+        assert_eq!(
+            f,
+            RecordFields {
+                recent: -2,
+                trust: 55,
+                trust_max: 80
+            }
+        );
+        // 全 0 记录 → 全 0 字段
+        assert_eq!(
+            RecordFields::from_record(&[0u8; 48]),
+            RecordFields::default()
+        );
+    }
+
+    /// ② 初始存档（`IDS0001` 初值）：w027=0 / w031=60 / w032=6,4,5,4,2
+    /// → 5 张 `_02` 表情 + **只有角色 0 的 1 颗** BAR（`pspmb2_0.t32`，时长 50ms）。
+    /// 第 6 条记录是 0 也不得变成第 6 个角色（`PARAM#5` 不存在 ⇒ 截断到 5）。
+    #[test]
+    fn build_plan_initial_records_give_five_faces_and_one_bar() {
+        let table = synth_table();
+        let mut records = [[0u8; 48]; 6];
+        for (i, trust) in [6, 4, 5, 4, 2].into_iter().enumerate() {
+            records[i] = rec(0, trust, 60);
+        }
+        let plan = build_plan(&table, &records);
+        assert_eq!(plan.faces.len(), 5, "只取 5 个角色（不查 PARAM#5）");
+        assert_eq!(
+            plan.faces.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            vec![
+                "Psf02_02.rat",
+                "Psf03_02.rat",
+                "Psf04_02.rat",
+                "Psf05_02.rat",
+                "Psf06_02.rat"
+            ]
+        );
+        assert_eq!(
+            plan.faces.iter().map(|f| f.char_index).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4]
+        );
+        assert!(plan.faces.iter().all(|f| f.recent == 0));
+        assert_eq!(plan.bars.len(), 1, "初值柱数 = 1,0,0,0,0");
+        assert_eq!(
+            plan.bars[0],
+            BarPlan {
+                name: "pspmb2_0.t32".to_owned(),
+                char_index: 0,
+                k: 0,
+                fade_in_ms: 50
+            }
+        );
+    }
+
+    /// ③ FACE 第二参 = `record+0 + 2`：五档 `-2..=+2` → `_00 .. _04`（逐角色逐档）。
+    #[test]
+    fn build_plan_face_suffix_covers_all_five_levels() {
+        let table = synth_table();
+        for recent in -2..=2i32 {
+            let records: Vec<[u8; 48]> = (0..5).map(|_| rec(recent, 0, 60)).collect();
+            let plan = build_plan(&table, &records);
+            let want: Vec<String> = (0..5)
+                .map(|i| format!("Psf{:02}_{:02}.rat", 2 + i, recent + 2))
+                .collect();
+            assert_eq!(
+                plan.faces.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
+                want,
+                "recent={recent}"
+            );
+            assert!(plan.faces.iter().all(|f| f.recent == recent));
+            assert!(plan.bars.is_empty(), "trust=0/max=60 → 0 颗");
+        }
+    }
+
+    /// ④ 柱数公式（`0x413Fxx`）的边界：0 上限 / 负分子 / 上限 10 / 小上限 / 向零截断。
+    #[test]
+    fn bar_count_formula_zero_negative_and_cap_edges() {
+        // 到顶 / 超顶 → 10
+        for (t, m) in [
+            (55, 60),
+            (80, 80),
+            (100, 60),
+            (1, 1),
+            (1, 0),
+            (5, 0),
+            (1, -5),
+            (1, -999),
+            (1000, 80),
+        ] {
+            assert_eq!(
+                ParamTable::bar_count(t, m),
+                10,
+                "trust={t} max={m} 必须截到 10"
+            );
+        }
+        // 0 / 负分子 → 0
+        for (t, m) in [
+            (0, 60),
+            (4, 60),
+            (7, 80),
+            (0, 0),
+            (0, -5),
+            (-10, 60),
+            (-1, 1),
+            (-10, -999),
+        ] {
+            assert_eq!(
+                ParamTable::bar_count(t, m),
+                0,
+                "trust={t} max={m} 必须截到 0"
+            );
+        }
+        // 中间值（C 向零截断）
+        assert_eq!(ParamTable::bar_count(6, 60), 1, "65/60");
+        assert_eq!(ParamTable::bar_count(6, 80), 0, "65/80=0");
+        assert_eq!(ParamTable::bar_count(8, 80), 1, "87/80=1");
+        assert_eq!(ParamTable::bar_count(10, 100), 1, "109/100=1");
+        assert_eq!(ParamTable::bar_count(55, 80), 7, "604/80=7");
+        assert_eq!(ParamTable::bar_count(5, 3), 10, "54/3=18 → 10");
+    }
+
+    /// ⑤ `sub_414090(this,1)` 的 `v6`：每角色内 `50*(k+1)`、**每角色重置**；
+    /// n=0 的角色不产生 BAR；n 截到 10；第 6 条记录不产生第 6 个角色。
+    #[test]
+    fn build_plan_fade_in_ms_is_50_ms_steps_reset_per_character() {
+        let table = synth_table();
+        let records: Vec<[u8; 48]> = vec![
+            rec(0, 55, 60), // 角色 0：10 颗
+            rec(0, 80, 80), // 角色 1：10 颗（另一量表上限 80 也到顶）
+            rec(0, 4, 60),  // 角色 2：0 颗
+            rec(0, 6, 60),  // 角色 3：1 颗
+            rec(0, 0, 60),  // 角色 4：0 颗
+        ];
+        let plan = build_plan(&table, &records);
+        assert_eq!(plan.bars.len(), 21);
+        let c0: Vec<&BarPlan> = plan.bars.iter().filter(|b| b.char_index == 0).collect();
+        assert_eq!(
+            c0.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
+            vec![
+                "pspmb2_0.t32",
+                "pspmb2_1.t32",
+                "pspmb2_2.t32",
+                "pspmb2_3.t32",
+                "pspmb2_4.t32",
+                "pspmb2_5.t32",
+                "pspmb2_6.t32",
+                "pspmb2_7.t32",
+                "pspmb2_8.t32",
+                "pspmb2_9.t32"
+            ]
+        );
+        assert_eq!(
+            c0.iter().map(|b| b.fade_in_ms).collect::<Vec<_>>(),
+            vec![50, 100, 150, 200, 250, 300, 350, 400, 450, 500],
+            "不是全局累加；每角色重置到 50"
+        );
+        let c1: Vec<&BarPlan> = plan.bars.iter().filter(|b| b.char_index == 1).collect();
+        assert_eq!(c1.len(), 10);
+        assert_eq!(c1[0].name, "pspmb3_0.t32");
+        assert_eq!(
+            c1.iter().map(|b| b.fade_in_ms).next(),
+            Some(50),
+            "角色 1 的 v6 重新从 50 起"
+        );
+        assert_eq!(c1[9].name, "pspmb3_9.t32");
+        let c3: Vec<&BarPlan> = plan.bars.iter().filter(|b| b.char_index == 3).collect();
+        assert_eq!(c3.len(), 1);
+        assert_eq!(c3[0].name, "pspmb5_0.t32");
+        assert_eq!(c3[0].fade_in_ms, 50);
+        assert!(
+            plan.bars.iter().all(|b| b.char_index != 2 && b.char_index != 4),
+            "n=0 的角色不产生 BAR"
+        );
+        // n 截到 10（trust 超顶时也不产生 k=10）。
+        let capped = build_plan(&table, &[rec(0, 1000, 60)]);
+        assert_eq!(capped.bars.len(), 10);
+        assert!(capped.bars.iter().all(|b| b.k < 10));
+        // 第 6 条记录：`face_name(5, ..)` → None ⇒ break（仍 5 个角色）。
+        let mut six: Vec<[u8; 48]> = records.clone();
+        six.push(rec(0, 55, 60));
+        let plan6 = build_plan(&table, &six);
+        assert_eq!(plan6.faces.len(), 5, "PARAM 只有 5 条：第 6 条记录不产生角色");
+        assert_eq!(plan6.bars.len(), 21);
+    }
+
+    /// ⑥ 真容器：25 张 FACE（5 角色 × 5 档）全部可读可解析；贴图 225×177；
+    /// 静止帧（`effect_tick = fade_in = 23`）位置 = `docs/144` §2.2 的五个 pt。
+    #[test]
+    fn real_face_assets_25_are_readable_and_land_on_the_documented_rest_positions() {
+        let Ok(assets) = Assets::open_default() else {
+            return; // 没有真容器（CI）：与其它 real_* 同约定
+        };
+        let table = resolve_param_table(&assets).expect("param.tbl");
+        let want_rest = [
+            (206i32, 148i32),
+            (15, 35),
+            (15, 261),
+            (398, 35),
+            (398, 261),
+        ];
+        let mut count = 0;
+        for i in 0..5 {
+            for recent in -2..=2i32 {
+                let name = table.face_name(i, recent).expect("FACE 名");
+                let raw = assets
+                    .read_path(&name)
+                    .unwrap_or_else(|e| panic!("{name} 必须能从容器读出：{e}"));
+                let rat = fmt_rat::Rat::parse(&raw)
+                    .unwrap_or_else(|e| panic!("{name} 必须能解析：{e}"));
+                assert_eq!(rat.fps, 60, "{name}");
+                assert_eq!((rat.fade_in, rat.fade_out), (23, 55), "{name}");
+                let texs = rt_rat_scene::collect_textures(&rat);
+                assert_eq!(texs.len(), 1, "{name} 只有一个对象/贴图：{texs:?}");
+                let bytes = assets
+                    .read_path(&texs[0])
+                    .unwrap_or_else(|e| panic!("{}：{e}", texs[0]));
+                let header = fmt_image::Header::parse(&bytes).expect("FACE 贴图头");
+                assert_eq!(
+                    (header.width, header.height),
+                    (225, 177),
+                    "{name} / {}",
+                    texs[0]
+                );
+                let mut size_table = TextureTable::new();
+                size_table.insert(&texs[0], header.width, header.height);
+                let at_rest = u32::from(rat.fade_in);
+                let plan = rt_rat_scene::plan_frame_dual_with_prm(
+                    &rat,
+                    at_rest,
+                    at_rest,
+                    &size_table,
+                    &rt_rat_scene::PrmTable::new(),
+                );
+                let vis: Vec<_> = plan.visible_quads().collect();
+                assert_eq!(vis.len(), 1, "{name} 静止帧只有一个可见对象");
+                assert_eq!(
+                    (vis[0].dest.x, vis[0].dest.y),
+                    want_rest[i],
+                    "{name}（角色 {i} / 档 {recent}）静止帧位置必须来自 .rat 关键帧"
+                );
+                assert_eq!(
+                    (vis[0].dest.w, vis[0].dest.h),
+                    (225, 177),
+                    "{name} 静止帧 100% 展开"
+                );
+                assert_eq!(vis[0].alpha, 255, "{name} 静止帧不透明");
+                count += 1;
+            }
+        }
+        assert_eq!(count, 25, "5 角色 × 5 档 = 25 张 FACE 全部可读可解析");
+    }
+
+    /// ⑦ 真容器：50 块 BAR（`pspmb2_0..pspmb6_9`）全部可读、解码为 7×6；
+    /// `posX = 起点 + 7k`、`posY` 固定（值取自 T32 头 `+0x0C/+0x10`，逐块断言）。
+    #[test]
+    fn real_bar_assets_50_are_readable_with_t32_header_coordinates() {
+        let Ok(assets) = Assets::open_default() else {
+            return;
+        };
+        let table = resolve_param_table(&assets).expect("param.tbl");
+        let origin = [
+            (302i32, 335i32),
+            (111, 222),
+            (111, 448),
+            (494, 222),
+            (494, 448),
+        ];
+        let mut count = 0;
+        for i in 0..5 {
+            for k in 0..10u32 {
+                let name = table.bar_name(i, k).expect("BAR 名");
+                assert_eq!(name, format!("pspmb{}_{}.t32", 2 + i, k), "BAR 名");
+                let raw = assets
+                    .read_path(&name)
+                    .unwrap_or_else(|e| panic!("{name} 必须能从容器读出：{e}"));
+                let header = fmt_image::Header::parse(&raw)
+                    .unwrap_or_else(|e| panic!("{name} 头解析失败：{e}"));
+                assert_eq!((header.width, header.height), (7, 6), "{name} 7×6");
+                assert_eq!(
+                    header.pos_x,
+                    origin[i].0 + 7 * k as i32,
+                    "{name} posX = 起点 + 7k"
+                );
+                assert_eq!(header.pos_y, origin[i].1, "{name} posY 固定");
+                assert!(!header.is_additive(), "{name} 普通 alpha 混合");
+                let surface = fmt_image::Surface::decode(&raw)
+                    .unwrap_or_else(|e| panic!("{name} 像素解码失败：{e}"));
+                assert_eq!((surface.width, surface.height), (7, 6));
+                assert_eq!(surface.pixels.len(), 7 * 6 * 4);
+                assert!(
+                    surface.pixels.chunks_exact(4).any(|p| p[3] != 0),
+                    "{name} 至少有非零 alpha 像素"
+                );
+                // 生产构造 `BarTile::new` 的坐标/尺寸就取 T32 头（不是写死）。
+                let plan = BarPlan {
+                    name: name.clone(),
+                    char_index: i,
+                    k,
+                    fade_in_ms: 50 * (k + 1),
+                };
+                let tile = BarTile::new(
+                    &plan,
+                    (header.pos_x, header.pos_y),
+                    (header.width, header.height),
+                    TextureId(1),
+                );
+                assert_eq!(tile.pos, (origin[i].0 + 7 * k as i32, origin[i].1));
+                assert_eq!(tile.size, (7, 6));
+                assert_eq!((tile.char_index, tile.k), (i, k));
+                assert!(tile.hidden, "OpenGObj(...,0)：初始隐藏");
+                assert_eq!(tile.fade_in_ms, 50 * (k + 1));
+                count += 1;
+            }
+        }
+        assert_eq!(count, 50, "5 角色 × 10 颗 = 50 块 BAR 全部可读可解析");
+    }
+
+    /// ⑧ 入场：BASE 没到 `fade_in` 之前 BAR 全隐藏；`Armed` 那一帧 `sub_414090(this,1)`
+    /// 给每颗签发 `SetEffect(1, 50*(k+1))`（是**淡入时长**不是延时：所有颗同帧开始有 α），
+    /// 每帧最多 +17ms、整数线性插值到 255；k=9 的 500ms 最慢，第 32 帧（512ms）全部完成。
+    #[test]
+    fn bars_stay_hidden_entering_then_fade_in_over_50ms_steps_after_armed() {
+        let table = synth_table();
+        let records = vec![rec(0, 55, 60), rec(0, 6, 60), rec(0, 4, 60)];
+        let plan = build_plan(&table, &records);
+        assert_eq!(plan.bars.len(), 11, "角色 0 十颗 + 角色 1 一颗");
+        let mut win = window_with_plan(plan);
+
+        // 入场段：一个四边形都不产出 BAR（句柄 7000..），内部全部 hidden。
+        for _ in 0..5 {
+            win.tick(16, false);
+            assert_eq!(win.phase(), Phase::Entering);
+            assert!(win.bars.iter().all(|b| b.hidden), "Entering 期间 BAR 必须隐藏");
+            assert!(
+                win.sprites().iter().all(|s| s.texture.0 < 7000),
+                "Entering 期间 sprites() 不得含 BAR"
+            );
+        }
+        advance_until_armed(&mut win);
+        assert_eq!(win.phase(), Phase::Armed);
+        // ★ Armed 的那一帧：11 颗都已签发 SetEffect(1)（未隐藏、elapsed=0、α=0）。
+        assert!(
+            win.bars
+                .iter()
+                .all(|b| !b.hidden && b.effect == BarEffect::FadeIn && b.elapsed_ms == 0),
+            "0x414090(this,1) 对每颗都签发 SetEffect(1, 50*(k+1))"
+        );
+        assert_eq!(win.bars[0].duration_ms, 50, "k=0 → 50ms");
+        assert_eq!(win.bars[9].duration_ms, 500, "k=9 → 50*(9+1)=500ms");
+        assert_eq!(win.bars[10].duration_ms, 50, "角色 1 的 k=0 重置为 50ms");
+        assert!(win.bars.iter().all(|b| b.alpha == 0));
+
+        win.tick(16, false); // 第 1 帧：每颗都已开始（若 50*(k+1) 是延时，k=1..9 仍是 0）
+        assert_eq!(win.bars[0].elapsed_ms, 16);
+        assert_eq!(win.bars[0].alpha, 81, "16*255/50 = 81（整数截断）");
+        assert_eq!(win.bars[1].alpha, 40, "16*255/100 = 40");
+        assert_eq!(win.bars[9].alpha, 8, "16*255/500 = 8");
+        assert!(win.bars.iter().all(|b| b.alpha > 0), "每颗同一帧都在淡入");
+
+        for _ in 0..3 {
+            win.tick(16, false); // 共 4 帧 = 64ms
+        }
+        assert_eq!(win.bars[0].elapsed_ms, 50, "elapsed 钳到 duration");
+        assert_eq!(win.bars[0].alpha, 255);
+        assert_eq!(win.bars[0].effect, BarEffect::None, "k=0 的淡入完成（α=255 保持可见）");
+        assert!(!win.bars[0].hidden);
+        assert_eq!(win.bars[1].alpha, 163, "64*255/100 = 163");
+        assert_eq!(win.bars[9].alpha, 32, "64*255/500 = 32");
+
+        let mut frames = 4u32;
+        while win.bars.iter().any(|b| b.effect != BarEffect::None) {
+            win.tick(16, false);
+            frames += 1;
+            assert!(frames < 200, "BAR 淡入必须能结束");
+        }
+        assert_eq!(frames, 32, "最慢的 k=9：500ms / 16ms = 32 帧（512ms）");
+        assert!(win.bars.iter().all(|b| b.alpha == 255 && !b.hidden));
+        assert_eq!(win.phase(), Phase::Armed, "BAR 演完不进 Leaving（等输入）");
+        // 单次超过 17ms 的步长被钳（原版 `if (a2 >= 17) v4 = 17`）：不会一帧跳到终点。
+        let mut w2 = window_with_plan(build_plan(&table, &records));
+        advance_until_armed(&mut w2);
+        w2.tick(1000, false);
+        assert_eq!(w2.bars[0].elapsed_ms, 17, "步长钳 17ms");
+        assert_eq!(w2.bars[0].alpha, (17u32 * 255 / 50) as u8);
+    }
+
+    /// ⑨ 退场（Esc / 170）：BAR 全部 `SetEffect(2, 50)`（固定 50ms，不再 50*(k+1)）；
+    /// FACE 与 BASE 一起 `SetEffect(2,0)`（原版 `sub_414170` 的 FACE 循环）；BASE 的
+    /// 512ms 淡出结束才出栈。
+    #[test]
+    fn escape_fades_face_and_base_512ms_and_every_bar_over_fixed_50ms() {
+        let table = synth_table();
+        let records = vec![rec(0, 55, 60), rec(0, 6, 60)];
+        let mut win = window_with_plan(build_plan(&table, &records));
+        advance_until_armed(&mut win);
+        for _ in 0..40 {
+            win.tick(16, false);
+        }
+        assert!(win.bars.iter().all(|b| b.alpha == 255 && b.effect == BarEffect::None));
+        assert!(win.press_escape());
+        assert_eq!(win.phase(), Phase::Leaving);
+        assert!(
+            win.bars
+                .iter()
+                .all(|b| b.effect == BarEffect::FadeOut && b.alpha == 255 && b.duration_ms == 50),
+            "sub_414090(this,0)：每颗 SetEffect(2, 50)"
+        );
+        assert_eq!(
+            win.faces[0].as_ref().unwrap().effect_tick(),
+            win.scenes[0].as_ref().unwrap().effect_tick(),
+            "FACE 与 BASE 同一时刻开始淡出（都是 SetEffect(2, 0)）"
+        );
+        assert!(!win.faces[0].as_ref().unwrap().is_hidden());
+
+        win.tick(16, false);
+        assert_eq!(win.bars[0].alpha, 174, "255 - 16*255/50 = 174");
+        assert_eq!(win.bars[9].alpha, 174, "退场固定 50ms，不再 50*(k+1)");
+        for _ in 0..3 {
+            win.tick(16, false); // 共 4 帧 = 64ms ≥ 50ms
+        }
+        assert!(win.bars.iter().all(|b| b.hidden && b.effect == BarEffect::None));
+        assert!(
+            win.sprites().iter().all(|s| !(7000..7011).contains(&s.texture.0)),
+            "BAR 淡出结束（Show(0)）后不再产出精灵"
+        );
+        assert_eq!(win.phase(), Phase::Leaving, "BASE/FACE 还在淡出（远未到 512ms）");
+        assert!(!win.faces[0].as_ref().unwrap().is_hidden());
+
+        let mut frames = 4u32;
+        while !win.is_finished() {
+            win.tick(16, false);
+            frames += 1;
+            assert!(frames < 200, "淡出必须能结束");
+        }
+        // 32 帧让播放头走到 fade_out=55；`Show(0)` 是下一次 Update 开头
+        // `loc_62094BD4`（`effect_tick == end`）才置的 ⇒ 第 33 帧才 Finished。
+        assert_eq!(frames, 33, "BASE/FACE 淡出 = 32 帧到 fade_out + 1 帧 Show(0)");
+        assert!(win.faces.iter().all(|f| f.as_ref().is_some_and(RatScene::is_hidden)));
+    }
+
+    /// ⑩ 入场没完就点 170（`0x48AB` 没有 `flags & 1` 门槛）：`sub_414090(this,0)` 仍对
+    /// **每颗** BAR 调 `SetEffect(2, 50)`（原版连没显示过的也清隐藏位再 50ms 淡出）；
+    /// FACE / BASE 同样进 `SetEffect(2)`。
+    #[test]
+    fn close_during_entry_still_fades_bars_out_over_50ms() {
+        let table = synth_table();
+        let records = vec![rec(0, 55, 60)];
+        let mut win = window_with_plan(build_plan(&table, &records));
+        assert_eq!(win.phase(), Phase::Entering);
+        assert!(win.bars.iter().all(|b| b.hidden));
+        win.begin_leave(); // = 0x414170 的 0x48AB/170 分支（click() 命中 170 也走这里）
+        assert_eq!(win.phase(), Phase::Leaving);
+        assert!(
+            win.bars
+                .iter()
+                .all(|b| b.effect == BarEffect::FadeOut && !b.hidden && b.alpha == 255),
+            "SetEffect(2, 50) 也清隐藏位（原版 CGTexObj::SetEffect 0x6208E821 `and al,0xFE`）"
+        );
+        assert_eq!(
+            win.faces[0].as_ref().unwrap().effect_tick(),
+            u32::from(win.rats[0].fade_in),
+            "FACE 从 fade_in 开始 SetEffect(2)"
+        );
+        win.tick(16, false);
+        assert_eq!(win.bars[0].alpha, 174);
+        for _ in 0..3 {
+            win.tick(16, false);
+        }
+        assert!(win.bars.iter().all(|b| b.hidden), "50ms 后 BAR 全部隐藏");
+    }
+
+    /// ⑪ 层序（原版同 CGMan 红黑树 priority 升序）：BASE（49426）→ BASE2（黑幕 49745）
+    /// → FACE / BAR（`SetPriority(0x20000)` = 131072，同优先级按加入顺序：先 5 张 FACE 再 BAR）。
+    #[test]
+    fn sprites_are_ordered_base_base2_faces_then_bars() {
+        let base_rat = crate::modes::minimal::synthetic_rat(&["b0.tbm", "b1.tbm"], 140, 23, 55);
+        let base2_rat =
+            crate::modes::minimal::synthetic_rat(&["e0.tbm", "e1.tbm", "e2.tbm"], 140, 23, 55);
+        let face_rat = crate::modes::minimal::synthetic_rat(
+            &["f0.tbm", "f1.tbm", "f2.tbm", "f3.tbm"],
+            140,
+            23,
+            55,
+        );
+        let plan = ParamPlan {
+            faces: (0..2)
+                .map(|i| FacePlan {
+                    name: format!("face{i}"),
+                    char_index: i,
+                    recent: 0,
+                })
+                .collect(),
+            bars: vec![
+                BarPlan {
+                    name: "bar0".to_owned(),
+                    char_index: 0,
+                    k: 0,
+                    fade_in_ms: 50,
+                },
+                BarPlan {
+                    name: "bar1".to_owned(),
+                    char_index: 0,
+                    k: 1,
+                    fade_in_ms: 100,
+                },
+            ],
+        };
+        let bars = fake_bars(&plan);
+        let rat = synth(60, 140, 23, 55);
+        let mut win = ParamWindow::for_test_with_plan(
+            ["base.rat".to_owned(), "base2.rat".to_owned()],
+            [rat.clone(), rat],
+            plan,
+            vec![
+                Some(scene_like_gpu(face_rat.clone(), 10, 10)),
+                Some(scene_like_gpu(face_rat.clone(), 10, 10)),
+            ],
+            bars,
+        );
+        win.scenes = [
+            Some(scene_like_gpu(base_rat.clone(), 10, 10)),
+            Some(scene_like_gpu(base2_rat.clone(), 10, 10)),
+        ];
+        advance_until_armed(&mut win);
+        let sprites = win.sprites();
+        // 合成 `.rat` 的对象 i 在 x = i*100：对象数即层「指纹」。
+        let xs: Vec<f32> = sprites.iter().map(|s| s.x).collect();
+        assert_eq!(
+            xs,
+            vec![
+                0.0, 100.0, // BASE（2 个对象）
+                0.0, 100.0, 200.0, // BASE2（3 个对象）
+                0.0, 100.0, 200.0, 300.0, // FACE #0（4 个对象）
+                0.0, 100.0, 200.0, 300.0, // FACE #1（4 个对象）
+                302.0, 309.0, // BAR（T32 头坐标；最顶）
+            ],
+            "层序必须是 BASE → BASE2 → FACE → BAR"
+        );
+        assert_eq!(sprites.len(), 15);
+        assert_eq!(sprites[13].texture, TextureId(7000));
+        assert_eq!(sprites[14].texture, TextureId(7001));
+        assert_eq!((sprites[13].y, sprites[14].y), (335.0, 335.0));
+        assert_eq!(sprites[13].alpha, 0, "Armed 那一帧刚签发 SetEffect(1) ⇒ α=0");
+        // 下一帧 BAR 才有 α；FACE / BASE / BASE2 照常在前。
+        win.tick(16, false);
+        let sprites = win.sprites();
+        assert_eq!(sprites.len(), 15);
+        assert_eq!(sprites[13].alpha, 81);
+        assert_eq!(sprites[14].alpha, 40);
+    }
+
+    /// ⑫ 回收：`drain_textures` 返回 BASE + BASE2 + 每张 FACE + 每颗 BAR 的全部句柄
+    /// （恰好一次，第二次为空；之后不再产出任何精灵）。
+    #[test]
+    fn drain_textures_returns_every_scene_face_and_bar_handle_once() {
+        let b = crate::modes::minimal::synthetic_rat(&["b0.tbm", "b1.tbm"], 140, 23, 55);
+        let e = crate::modes::minimal::synthetic_rat(&["e0.tbm", "e1.tbm", "e2.tbm"], 140, 23, 55);
+        let f = crate::modes::minimal::synthetic_rat(
+            &["f0.tbm", "f1.tbm", "f2.tbm", "f3.tbm"],
+            140,
+            23,
+            55,
+        );
+        let plan = ParamPlan {
+            faces: (0..2)
+                .map(|i| FacePlan {
+                    name: format!("face{i}"),
+                    char_index: i,
+                    recent: 0,
+                })
+                .collect(),
+            bars: vec![
+                BarPlan {
+                    name: "bar0".to_owned(),
+                    char_index: 0,
+                    k: 0,
+                    fade_in_ms: 50,
+                },
+                BarPlan {
+                    name: "bar1".to_owned(),
+                    char_index: 0,
+                    k: 1,
+                    fade_in_ms: 100,
+                },
+            ],
+        };
+        let bars = fake_bars(&plan);
+        let rat = synth(60, 140, 23, 55);
+        let mut win = ParamWindow::for_test_with_plan(
+            ["base.rat".to_owned(), "base2.rat".to_owned()],
+            [rat.clone(), rat],
+            plan,
+            vec![
+                Some(scene_like_gpu(f.clone(), 10, 10)),
+                Some(scene_like_gpu(f.clone(), 10, 10)),
+            ],
+            bars,
+        );
+        win.scenes = [
+            Some(scene_like_gpu(b.clone(), 10, 10)),
+            Some(scene_like_gpu(e.clone(), 10, 10)),
+        ];
+        advance_until_armed(&mut win);
+        assert!(!win.sprites().is_empty());
+        let ids = win.drain_textures();
+        assert_eq!(ids.len(), 2 + 3 + 4 + 4 + 2, "BASE(2)+BASE2(3)+FACE(4+4)+BAR(2)");
+        let flat: Vec<u32> = ids.iter().map(|t| t.0).collect();
+        assert!(flat.contains(&7000) && flat.contains(&7001), "两颗 BAR 的句柄必须交回");
+        assert_eq!(flat.iter().filter(|&&x| x == 7000).count(), 1);
+        assert_eq!(flat.iter().filter(|&&x| x == 7001).count(), 1);
+        assert_eq!(flat.iter().filter(|&&x| (1000..1004).contains(&x)).count(), 2 + 3 + 4 + 4);
+        assert!(win.drain_textures().is_empty(), "第二次 drain 为空（幂等、不重复释放）");
+        assert!(win.sprites().is_empty(), "句柄交出后不再产出任何精灵");
+    }
+
+    /// ⑬ 真数据形状的句柄数：初始记录（1,0,0,0,0 颗）→
+    /// `drain_textures` 的句柄数 = BASE 贴图数 + BASE2 贴图数 + 5×(每张 FACE 的 1 张) + 1 颗 BAR。
+    /// （生产 `scene_from_rat` 还给 BASE 的按钮 170 装了 `%sf/%sl/%sb` 变体，会再多个变体句柄。）
+    #[test]
+    fn real_initial_snapshot_drain_count_is_base_plus_base2_plus_five_faces_plus_one_bar() {
+        let Ok(assets) = Assets::open_default() else {
+            return;
+        };
+        let table = resolve_param_table(&assets).expect("param.tbl");
+        let base = fmt_rat::Rat::parse(&assets.read_path(&table.base).expect("BASE"))
+            .expect("BASE 解析");
+        let base2 = fmt_rat::Rat::parse(&assets.read_path(&table.base2).expect("BASE2"))
+            .expect("BASE2 解析");
+        // 句柄数 = 像素来源里真正是贴图的那些（`.prm` / `.tan` 没有句柄，`ids` 里是 `None`）。
+        let texture_handles = |rat: &fmt_rat::Rat| -> usize {
+            rt_rat_scene::collect_textures(rat)
+                .iter()
+                .filter(|n| {
+                    let ext = n
+                        .rsplit_once('.')
+                        .map(|(_, e)| e.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    ext != "prm" && ext != "tan"
+                })
+                .count()
+        };
+        let base_tex = texture_handles(&base);
+        let base2_tex = texture_handles(&base2);
+        let mut records = [[0u8; 48]; 6];
+        for (i, trust) in [6, 4, 5, 4, 2].into_iter().enumerate() {
+            records[i] = rec(0, trust, 60);
+        }
+        let plan = build_plan(&table, &records);
+        assert_eq!(plan.faces.len(), 5);
+        assert_eq!(plan.bars.len(), 1, "初值 1,0,0,0,0");
+        let want = base_tex + base2_tex + plan.faces.len() + plan.bars.len();
+        println!(
+            "[docs/145] 初始快照句柄数：BASE {} + BASE2 {} + FACE {} + BAR {} = {}",
+            base_tex,
+            base2_tex,
+            plan.faces.len(),
+            plan.bars.len(),
+            want
+        );
+        // 与生产装载同形（无 GPU）：真 `.rat` + 真尺寸表 + 真 PrmTable，假句柄（1000+i/场景）。
+        let to_scene = |rat: &fmt_rat::Rat| -> RatScene {
+            let names = rt_rat_scene::collect_textures(rat);
+            let size_table = real_texture_table(rat, &assets);
+            let (prm, _) = crate::modes::collect_prms(&assets, &names);
+            rat_layer::scene_like_gpu_without_upload(rat.clone(), size_table, prm, "real")
+        };
+        let rat = synth(60, 140, 23, 55);
+        let mut faces = Vec::new();
+        for f in &plan.faces {
+            let raw = assets.read_path(&f.name).expect("FACE");
+            let r = fmt_rat::Rat::parse(&raw).expect("FACE 解析");
+            faces.push(Some(to_scene(&r)));
+        }
+        let bars: Vec<BarTile> = plan
+            .bars
+            .iter()
+            .enumerate()
+            .map(|(j, b)| BarTile::new(b, (302, 335), (7, 6), TextureId(7000 + j as u32)))
+            .collect();
+        let mut win = ParamWindow::for_test_with_plan(
+            ["base.rat".to_owned(), "base2.rat".to_owned()],
+            [rat.clone(), rat],
+            plan,
+            faces,
+            bars,
+        );
+        win.scenes = [Some(to_scene(&base)), Some(to_scene(&base2))];
+        let ids: Vec<TextureId> = win
+            .scenes
+            .iter_mut()
+            .flatten()
+            .flat_map(|s| s.drain_textures())
+            .chain(win.faces.iter_mut().flatten().flat_map(|f| f.drain_textures()))
+            .chain(win.bars.iter_mut().filter_map(|b| b.texture.take()))
+            .collect();
+        assert_eq!(ids.len(), want, "初始快照：两层 + 5 FACE + 1 BAR 的句柄数");
+        assert_eq!(ids.iter().filter(|t| t.0 == 7000).count(), 1);
+        assert!(win.drain_textures().is_empty(), "上面已手动取完；窗口里不应再有句柄");
     }
 }

@@ -77,6 +77,11 @@ pub struct MapSprite {
     pub h: i32,
     /// 图像头 `+0x08`（`CGObj` 的绘制优先级；数值小先画）。
     pub priority: u32,
+    /// 图像头 `+0x04` 的 `status & 0x02`：原版 `CGObj::Render`（`Iks2DGrp` `0x6208DBA0`）
+    /// 按 `flags & 2` 把 `D3DRS_DESTBLEND` 切成 `ONE`（加法混合）。实测 map 资源里
+    /// **21 张 `*f.t32` 悬停图**（`PMPB*_..f.t32`，`status=01000502`）带这一位；
+    /// M2 的 `gpu_sprites` 没把 `additive` 传给 `SpriteDraw` → 悬停高亮被画成普通 alpha（docs/143）。
+    pub additive: bool,
     pub role: MapRole,
 }
 
@@ -88,6 +93,8 @@ struct ImageRect {
     w: i32,
     h: i32,
     priority: u32,
+    /// `Header::status & 0x02`（加法混合）。
+    additive: bool,
 }
 
 /// 图表里可画的一个按钮矩形（命中测试用）。
@@ -101,12 +108,55 @@ struct HitRect {
     priority: u32,
 }
 
+/// map 用的资源位深套。原版 `0x40ED80` 按 `*(game+776)+12 == 32` 选
+/// `TEX32` / `TEX16`（`ga_base.tbl` 的 `[TEX32]/[TEX16]`：`MAP → Map.tbl / Map16.tbl`、
+/// `BG → Bg.tbl / Bg16.tbl`、`FACE → Face.tbl / Face16.tbl`）。
+///
+/// 我方全局资源索引固定 TEX32（`resource_index.rs`），所以 `MapScene::open` 默认用
+/// TEX32；只有 TEX32 的表/资源打不开时才**数据探测**回退到 TEX16（`D:\ga\Dat` 两套都在，
+/// 用户截图是 16-bit 日文素材 → 用户环境需要 TEX16）。测试可显式用 [`MapScene::open_with`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapAssetSet {
+    Tex32,
+    Tex16,
+}
+
+impl MapAssetSet {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tex32 => "TEX32",
+            Self::Tex16 => "TEX16",
+        }
+    }
+    /// `map.tbl` 的候选文件名（大小写两种写法都试）。
+    fn map_table_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Tex32 => &["map.tbl", "Map.tbl"],
+            Self::Tex16 => &["Map16.tbl", "map16.tbl"],
+        }
+    }
+    fn face_table_name(self) -> &'static str {
+        match self {
+            Self::Tex32 => "Face.tbl",
+            Self::Tex16 => "Face16.tbl",
+        }
+    }
+    fn place_table_name(self) -> &'static str {
+        match self {
+            Self::Tex32 => "Bg.tbl",
+            Self::Tex16 => "Bg16.tbl",
+        }
+    }
+}
+
 /// 地图场景（M2）。
 pub struct MapScene {
     table: MapTable,
     tbi: TbiTable,
     block: u32,
     clock: GameClock,
+    /// 这一份场景是从哪套位深表读出来的（`MapAssetSet::Tex32` / `Tex16`）。
+    asset_set: MapAssetSet,
     /// 场景自己的 28B 副本：`[3]` 随 `switch_block` 同步（选择事件时由
     /// `MapOutcome::Selected{block}` 交给 driver 去写 28B，原版 `0x4110C0` 只在那时写存档态）。
     state28: [u32; 7],
@@ -148,7 +198,28 @@ impl MapScene {
         clock: GameClock,
         flags: &[u8; 256],
     ) -> Result<Self, String> {
-        let raw = read_map_table(assets)?;
+        // 默认 TEX32（与全局资源索引一致）。TEX32 打不开而 16-bit 表存在 → 数据探测回退 TEX16。
+        match Self::open_with(assets, MapAssetSet::Tex32, state28, clock, flags) {
+            Ok(m) => Ok(m),
+            Err(e32) => {
+                if read_map_table(assets, MapAssetSet::Tex16).is_err() {
+                    return Err(e32);
+                }
+                Self::open_with(assets, MapAssetSet::Tex16, state28, clock, flags)
+                    .map_err(|e16| format!("TEX32：{e32}；TEX16 回退也失败：{e16}"))
+            }
+        }
+    }
+
+    /// 指定资源位深套打开（不自动回退）。测试/诊断用；`open` 内部也走这里。
+    pub fn open_with(
+        assets: &Assets,
+        asset_set: MapAssetSet,
+        state28: [u32; 7],
+        clock: GameClock,
+        flags: &[u8; 256],
+    ) -> Result<Self, String> {
+        let raw = read_map_table(assets, asset_set)?;
         let table = MapTable::parse(&raw)?;
         let tbi_no = state28[0];
         let tbi_name = TbiTable::file_name(tbi_no);
@@ -163,14 +234,26 @@ impl MapScene {
         // `0x40ED80` 的 5 张表：map.tbl(+0) / Face.tbl(+28) / Bg.tbl(+56) / Adv.tbl(+84) /
         // adv_sys.tbl(+112)。地图用到的只有 Face.tbl[MINIFACE] 与 Bg.tbl[PLACE]（都可选）。
         let face_tbl = assets
-            .read_path("Face.tbl")
-            .or_else(|_| assets.read_path("face.tbl"))
+            .read_path(asset_set.face_table_name())
+            .or_else(|_| {
+                if asset_set == MapAssetSet::Tex32 {
+                    assets.read_path("face.tbl")
+                } else {
+                    Err(String::from("no lower-case TEX16 face table"))
+                }
+            })
             .ok()
             .and_then(|b| FaceTable::parse(&b).ok())
             .unwrap_or_default();
         let place_tbl = assets
-            .read_path("Bg.tbl")
-            .or_else(|_| assets.read_path("bg.tbl"))
+            .read_path(asset_set.place_table_name())
+            .or_else(|_| {
+                if asset_set == MapAssetSet::Tex32 {
+                    assets.read_path("bg.tbl")
+                } else {
+                    Err(String::from("no lower-case TEX16 bg table"))
+                }
+            })
             .ok()
             .and_then(|b| PlaceTable::parse(&b).ok())
             .unwrap_or_default();
@@ -219,6 +302,7 @@ impl MapScene {
                     w: h.width as i32,
                     h: h.height as i32,
                     priority: h.priority,
+                    additive: h.status & 0x02 != 0,
                 },
             );
             Ok(())
@@ -277,6 +361,7 @@ impl MapScene {
             tbi,
             block,
             clock,
+            asset_set,
             state28,
             flags: *flags,
             rows,
@@ -314,6 +399,10 @@ impl MapScene {
     }
     pub fn clock(&self) -> GameClock {
         self.clock
+    }
+    /// 这份场景读的是 TEX32 还是 TEX16 表/图（数据探测结果）。
+    pub fn asset_set(&self) -> MapAssetSet {
+        self.asset_set
     }
     pub fn state28(&self) -> [u32; 7] {
         self.state28
@@ -700,6 +789,7 @@ impl MapScene {
                 w: r.w,
                 h: r.h,
                 priority: r.priority,
+                additive: r.additive,
                 role,
             });
         };
@@ -738,6 +828,7 @@ impl MapScene {
                 w: r.w,
                 h: r.h,
                 priority: r.priority,
+                additive: r.additive,
                 role: MapRole::Clock(g.field),
             });
         }
@@ -757,6 +848,7 @@ impl MapScene {
                     w: r.w,
                     h: r.h,
                     priority: r.priority,
+                    additive: r.additive,
                     role: MapRole::Character { row, slot },
                 });
             }
@@ -816,6 +908,7 @@ impl MapScene {
             };
             out.push(SpriteDraw {
                 size: Some((s.w as f32, s.h as f32)),
+                additive: s.additive,
                 ..SpriteDraw::new(id, s.x as f32, s.y as f32)
             });
         }
@@ -894,6 +987,7 @@ impl MapScene {
             tbi,
             block,
             clock,
+            asset_set: MapAssetSet::Tex32,
             state28: [1, 1, 1, block, 0, 0, 0],
             flags: [0u8; 256],
             rows,
@@ -911,12 +1005,16 @@ impl MapScene {
     }
 }
 
-/// 读 `map.tbl`：`ga_base.tbl[TEX32].MAP` 在容器里的文件名。大小写两种写法都试。
-fn read_map_table(assets: &Assets) -> Result<Vec<u8>, String> {
-    assets
-        .read_path("map.tbl")
-        .or_else(|_| assets.read_path("Map.tbl"))
-        .map_err(|e| format!("读不到 map.tbl：{e}"))
+/// 读地图表：`ga_base.tbl[TEX32/TEX16].MAP` 指向的 `Map.tbl` / `Map16.tbl` 在容器里的文件名。
+fn read_map_table(assets: &Assets, set: MapAssetSet) -> Result<Vec<u8>, String> {
+    let mut last = String::new();
+    for name in set.map_table_names() {
+        match assets.read_path(name) {
+            Ok(b) => return Ok(b),
+            Err(e) => last = format!("{name}: {e}"),
+        }
+    }
+    Err(format!("读不到 {} 地图表（{last}）", set.label()))
 }
 
 /// `fmt_font::Canvas` 画出来的是**预乘 alpha**，`rt-gfx` 用直通混合 —— 上传前反预乘
@@ -1453,5 +1551,159 @@ mod tests {
         let p4f = m4.sprites();
         assert!(button_res(&p4f, 4).iter().any(|r| r.to_ascii_uppercase().starts_with("PMPOP")), "focused 的 events 有 4xx op 卡：{:?}", button_res(&p4f, 4));
         assert!(p4f.iter().any(|s| s.role == MapRole::Face), "BLOCK4 行带 FACE → MINIFACE");
+    }
+
+    /// ★ docs/143：底图/窗口/小人的真实图头 `priority` + `status & 2`（加法混合）。
+    ///
+    /// 原版 `0x401440`（伪 C 179-380）对 `BLOCKn:BASEMAX` 的 `BASE0..BASE{n}` **全部无条件**
+    /// `OpenGObj`（`this+88` 数组），`0x4020D0`（695-711）对全部底图 `CGMan::Show(cman, obj, a2)`
+    /// → 「BASE0 还是 BASE1 / 什么条件画」的答案是：**两张都画，无 block/时间/flag 条件**。
+    /// 真图头：`PMBASE.TBM` prio 256、`PMPBASE0..3` 272、`pmflr00.t32` **800**（不是背景层！它是
+    /// (396,12) 234×120 的楼层小图，压在 CHARA 512 之上）、Block 按钮 801/802/803、事件按钮
+    /// 274..312、窗口 4352..4385、PLACE 4369、4xx op 卡 4608。
+    /// 另外 21 张 `PMPB*_..f.t32` 悬停图的 `status=01000502` → `flags & 2` ⇒ 原版 `CGObj::Render`
+    /// 走加法混合（`D3DRS_DESTBLEND = ONE`）；M2 的 `gpu_sprites` 没传 `additive`，这里钉住修复。
+    #[test]
+    fn real_map_m3_base_layers_priorities_and_additive_hover_follow_headers() {
+        let Some(mut m) = real_scene(GameClock { day: 2, hour: 13, minute: 7 }, &[0u8; 256]) else {
+            return;
+        };
+        assert_eq!(m.asset_set(), MapAssetSet::Tex32, "两套都在 → 默认 TEX32（与全局资源索引一致）");
+        let plan = m.sprites();
+        // 1) 三张底图与真图头逐字段一致（顺序 = priority 升序）。
+        let bases: Vec<(&str, u32, i32, i32, i32, i32)> = plan
+            .iter()
+            .filter(|s| s.role == MapRole::Base)
+            .map(|s| (s.resource.as_str(), s.priority, s.x, s.y, s.w, s.h))
+            .collect();
+        assert_eq!(
+            bases,
+            vec![
+                ("PMBASE.TBM", 256, 0, 0, 640, 480),
+                ("PMPBASE0.T32", 272, 103, 134, 434, 156),
+                ("pmflr00.t32", 800, 396, 12, 234, 120),
+            ],
+            "底图 = MAP:BASE + BLOCK1:BASE0(pmflr00) + BLOCK1:BASE1(PMPBASE0)，全是真图头坐标/优先级"
+        );
+        // 2) 全表 priority 非降（稳定排序）。
+        assert!(
+            plan.windows(2).all(|w| w[0].priority <= w[1].priority),
+            "sprites() 必须按图头 priority 升序：{:?}",
+            plan.iter().map(|s| (s.resource.as_str(), s.priority)).collect::<Vec<_>>()
+        );
+        let at = |res: &str| plan.iter().position(|s| s.resource == res).unwrap_or_else(|| panic!("计划里缺 {res}"));
+        let first_char = plan.iter().position(|s| matches!(s.role, MapRole::Character { .. })).expect("block1 有 CHARA 小人");
+        assert!(at("PMBASE.TBM") < at("PMPBASE0.T32"), "PMBASE(256) 在舰体轮廓(272)之下");
+        assert!(at("PMPBASE0.T32") < first_char, "舰体轮廓(272) 在 CHARA(512) 之下");
+        assert!(first_char < at("pmflr00.t32"), "CHARA(512) 在楼层小图(800) 之下 —— pmflr00 不是底层地板图");
+        assert!(at("pmflr00.t32") < at("pmfbt01.t32"), "楼层小图(800) 在 Block 按钮(801 常态/802 当前/803 悬停) 之下");
+        assert!(at("pmfbt01.t32") < at("Pap000i.t32"), "Block 按钮(801..803) 在 PLACE 标题图(4369) 之下");
+        assert_eq!(m.focus(), None);
+        // 3) 窗口 / PLACE / 时钟数字 / 当前块按钮的真图头 priority。
+        for (res, prio) in [
+            ("Pafwin.t32", 4352u32),
+            ("Pawwin.t32", 4368),
+            ("Papwin.t32", 4368),
+            ("Patwin.t32", 4384),
+            ("Patsc.t32", 4385),
+            ("Pap000i.t32", 4369),
+            ("Pat2.t32", 4385),
+            ("pmfbt00l.t32", 802),
+            ("pmfbt01.t32", 801),
+        ]
+        {
+            let s = plan.iter().find(|s| s.resource == res).unwrap_or_else(|| panic!("计划里缺 {res}"));
+            assert_eq!(s.priority, prio, "{res} 的图头 priority");
+        }
+        assert_eq!(button_res(&plan, 0), vec!["pmfbt00l.t32"], "当前块按钮: 3xx 锁定态(802)");
+        assert_eq!(button_res(&plan, 1), vec!["pmfbt01.t32"], "换块按钮: 1xx(801)");
+        // 4) 悬停按钮 5：1xx(275, alpha) + 2xx(276, additive) + 4xx POP(4608, alpha)。
+        let b5 = buttons_of(&plan, 5)[0];
+        let (x5, y5) = (b5.x as f32 + b5.w as f32 / 2.0, b5.y as f32 + b5.h as f32 / 2.0);
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
+        assert_eq!(m.focus(), Some(5));
+        let hovered = m.sprites();
+        let b5s: Vec<&MapSprite> = buttons_of(&hovered, 5);
+        assert_eq!(
+            b5s.iter().map(|s| (s.resource.as_str(), s.priority, s.additive)).collect::<Vec<_>>(),
+            vec![
+                ("PMPB0_05L.t32", 275, false),
+                ("PMPB0_05f.t32", 276, true),
+                ("PMPOP05.t32", 4608, false),
+            ],
+            "focused 事件按钮 = 100+i(常态,275) + 200+i(悬停,276,加法混合) + 400+i(op 卡,4608)"
+        );
+        assert!(hovered.windows(2).all(|w| w[0].priority <= w[1].priority), "悬停后仍按 priority 升序");
+        // 5) 全图只有 `*f` 悬停图是加法混合（真数据：21 张，全部 status & 2）。
+        for s in &hovered {
+            let low = s.resource.to_ascii_lowercase();
+            let stem = low.strip_suffix(".t32").unwrap_or(&low);
+            let is_hover_face = stem.ends_with('f') && stem.starts_with("pmpb");
+            assert_eq!(s.additive, is_hover_face, "{} 的 additive", s.resource);
+        }
+    }
+
+    /// ★ docs/143：TEX16（16-bit 日文套）与 TEX32 同结构。`ga_base.tbl` 的 `[TEX16]`：
+    /// `MAP=Map16.tbl / BG=Bg16.tbl / FACE=Face16.tbl`；真资产在 `gadat042.pak`
+    /// （`cMBASE.TBM`、`cmfbt*.t32`、`cMPB*.t32`、`cap000i.t32` …，magic `4444`/`1555`/TBM16）。
+    /// 这一条钉住：同一套 `MapScene` 走 `MapAssetSet::Tex16` 能算出与 TEX32 完全同布局的计划，
+    /// 且每张图都能被 `fmt_image::Surface::decode` 解出来（用户截图那套素材）。
+    #[test]
+    fn real_map_m3_tex16_tables_and_images_decode_with_same_scene_layout() {
+        let Some(assets) = open_assets() else { return };
+        let Ok(mut m16) = MapScene::open_with(
+            &assets,
+            MapAssetSet::Tex16,
+            [1, 1, 1, 0, 0, 0, 0],
+            GameClock { day: 2, hour: 13, minute: 7 },
+            &[0u8; 256],
+        ) else {
+            eprintln!("跳过：这个数据目录没有完整的 TEX16 一套（Map16/Bg16/Face16 表或 c* 图缺失）");
+            return;
+        };
+        assert_eq!(m16.asset_set(), MapAssetSet::Tex16);
+        let Some(m32) = real_scene(GameClock { day: 2, hour: 13, minute: 7 }, &[0u8; 256]) else { return };
+        let p32 = m32.sprites();
+        let p16 = m16.sprites();
+        assert_eq!(p16.len(), p32.len(), "TEX16 与 TEX32 的计划对象数相同");
+        for (a, b) in p32.iter().zip(p16.iter()) {
+            assert_eq!(
+                (a.w, a.h, a.priority, a.role, a.additive),
+                (b.w, b.h, b.priority, b.role, b.additive),
+                "16-bit 与 32-bit 的尺寸/层级/混合模式必须一致：{} vs {}（位置可以有 16-bit 素材自身的 ±px 差）",
+                a.resource, b.resource
+            );
+            assert_ne!(a.resource, b.resource, "TEX16 应是 c* 另一套资源名");
+        }
+        // 真图头：16-bit 素材的 pos 与 32-bit 有 ±1~2px 的差异（例：cMPBASE0 是 (102,134)，
+        // 32-bit PMPBASE0 是 (103,134)）—— 位置以后端表格/图头为准，不能硬套 32-bit 坐标。
+        let b16 = p16.iter().find(|s| s.role == MapRole::Base && s.resource == "cMPBASE0.T32").expect("cMPBASE0");
+        assert_eq!(b16.priority, 272);
+        let res: Vec<&str> = p16.iter().map(|s| s.resource.as_str()).collect();
+        for r in [
+            "cMBASE.TBM", "cmflr00.t32", "cMPBASE0.T32", "cawwin.t32", "cafwin.t32", "capwin.t32", "catwin.t32",
+            "catsc.t32", "cap000i.t32", "cat2.t32", "cat1.t32", "cat0.t32", "cat7.t32", "cMPB0_05L.t32",
+        ] {
+            assert!(res.contains(&r), "TEX16 计划缺 {r}: {res:?}");
+        }
+        // 16-bit 每张图都由现有 fmt_image 解出来（4444=ARGB4444 / 1555=ARGB1555 / TBM colorBits=16）。
+        for s in &p16 {
+            let bytes = assets.read_path(&s.resource).unwrap_or_else(|e| panic!("读不到 {}：{e}", s.resource));
+            let surf = fmt_image::Surface::decode(&bytes).unwrap_or_else(|e| panic!("{} 解码失败：{e}", s.resource));
+            assert_eq!((surf.width as i32, surf.height as i32), (s.w, s.h), "{} 解码尺寸 = 图头尺寸", s.resource);
+        }
+        // 16-bit 套里悬停图同样是加法混合（cMPB0_05f.t32 status=01000D02）。
+        let b5 = buttons_of(&p16, 5)[0];
+        let (x5, y5) = (b5.x as f32 + b5.w as f32 / 2.0, b5.y as f32 + b5.h as f32 / 2.0);
+        let _ = m16.handle(rt_gfx::input::InputEvent::PointerMove { x: x5, y: y5 });
+        let hovered = m16.sprites();
+        let f = hovered
+            .iter()
+            .find(|s| s.role == MapRole::Button(5) && s.resource == "cMPB0_05f.t32")
+            .expect("16-bit 悬停图 cMPB0_05f.t32 必须在焦点 5 的计划里");
+        assert!(f.additive, "cMPB0_05f.t32 status=01000D02 → additive");
+        let pop = hovered.iter().find(|s| s.resource == "cMPOP05.t32").expect("16-bit op 卡 cMPOP05.t32");
+        assert_eq!(pop.priority, 4608);
+        assert!(!pop.additive, "cMPOP05 status=01000C00 → 普通 alpha");
     }
 }

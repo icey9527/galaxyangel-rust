@@ -1835,6 +1835,17 @@ impl AdvDriver {
         for (name, value) in self.vm.take_assign_log() {
             if let Some(n) = w_var_number(&name) {
                 self.save_mirror.observe_write(n, value);
+                if n == 97 {
+                    // ★ `w097 = N` 不是普通变量：原版 `sub_41E490`（伪 C
+                    // `reverse/ida_pseudo/GA_chs_window.c:23869-23889`，机器码
+                    // `0x41E6xx` 的 `String1 = this[2296]` 分支）把 `[game+776]+632`
+                    // 的 **day 字节**（`LOBYTE(*(WORD*)(+632))`）直接写成 `N` 的低 8 位，
+                    // hour/minute 保持。脚本全库 24 处 `w097 = N`（`0100.scn: w097 = 0`、
+                    // `0220.scn: w097 = 2` …）就是设置「第几天」的唯一途径 ——
+                    // `\TimeAdd` 只做分钟累加（每处 `\TimeAdd(00:05)`），跨天才进位。
+                    // 没接这一句会让地图上的日期恒为 0（docs/143）。
+                    self.write_clock_day(value);
+                }
             }
         }
     }
@@ -1857,6 +1868,19 @@ impl AdvDriver {
     /// `day = total.div_euclid(1440)` 导出三个字段（`docs/51` §三、`docs/137`）。
     pub fn clock(&self) -> crate::modes::map::GameClock {
         crate::modes::map::GameClock::from_total_minutes(self.state.time_minutes)
+    }
+
+    /// 脚本 `w097 = N`（原版 `sub_41E490`）：把全局时钟的 **day 字节** 改成
+    /// `N` 的低 8 位，保留当前 `hour/minute`（`LOBYTE(String1) = a3` 只改 +632 的低字节；
+    /// +633/+634 原样写回）。我方唯一真源是「总分钟」`time_minutes`：
+    /// `新总分钟 = (N as u8) * 1440 + 旧日内分钟`。
+    ///
+    /// `N` 按原版 32 位整数 → 只取低 8 位（`N=300 → day=44`）；`time_minutes == None`
+    /// 时旧日内分钟按 0 处理（新游戏时钟三字节全 0）。
+    fn write_clock_day(&mut self, value: i64) {
+        let day = i64::from((value as i32 as u32) & 0xFF);
+        let minute_of_day = i64::from(self.state.time_minutes.unwrap_or(0)).rem_euclid(1440);
+        self.state.time_minutes = Some((day * 1440 + minute_of_day) as i32);
     }
 
     /// 舰内游走 `0x4110C0`（伪 C 13374-13407）的 28B 状态写入：
@@ -8247,6 +8271,92 @@ mod playability_e2e_tests {
         d.start_first().unwrap();
         d.advance().unwrap();
         assert_eq!(d.clock(), crate::modes::map::GameClock { day: 1, hour: 22, minute: 59 });
+    }
+
+    /// ★ docs/143：**`w097 = N` 写的是全局时钟的 day 字节**（原版 `sub_41E490`
+    /// 伪 C `GA_chs_window.c:23869-23889`：`LOBYTE(String1) = a3` 只改 `[game+776]+632`
+    /// 的低字节，+633/+634 原样保留）。全库 24 处 `w097 = N` 全是章节开场
+    /// `\TimeSet(00:00) w097 = N \TimeSet(12:00)` 这种形状（真脚本 0100/0220/0400/1040…）。
+    /// 之前 Rust 只把 w097 当普通 VM 变量 → 地图上 `day` 恒 0，日期显示错。
+    #[test]
+    fn w097_assignment_writes_clock_day_byte_and_keeps_hh_mm() {
+        // 真实 0220.scn 的 L0220003 序列（逐行抄自真脚本尾部，去掉不相关的 BGM/跳转行）。
+        let src = "IDS0001:{\nw100 = 04\nw098 = 2\n\\TimeSet(00:00)\nw097 = 2\n\\TimeSet(12:00)\nw010 = 41\n@1(\nX\n@@)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d.advance().expect("推进");
+        assert_eq!(d.clock(), crate::modes::map::GameClock { day: 2, hour: 12, minute: 0 });
+        assert_eq!(d.state().time_minutes, Some(2 * 1440 + 12 * 60), "w097=2 → day=2，随后 TimeSet(12:00) 只换 hh:mm");
+        assert_eq!(d.script_state_28()[0], 2, "w098=2 → tbi_02（与 day 无关）");
+
+        // 只写 day 字节：旧 hh:mm 保留（原版 LOBYTE(String1)=a3，其余字节从现场读回原样写）。
+        let script = scn_parser::parse("IDS0001:{\n\\TimeSet(08:45)\nw097 = 5\n@1(\nX\n@@)\n}/").unwrap();
+        let mut d = AdvDriver::new(script);
+        d.start_first().unwrap();
+        d.advance().unwrap();
+        assert_eq!(d.clock(), crate::modes::map::GameClock { day: 5, hour: 8, minute: 45 });
+
+        // day 是 u8 字节：只取 N 的低 8 位（N=300 → 44；N=256 → 0），不是「总天数」。
+        let script = scn_parser::parse("IDS0001:{\n\\TimeSet(08:45)\nw097 = 300\n@1(\nX\n@@)\n}/").unwrap();
+        let mut d = AdvDriver::new(script);
+        d.start_first().unwrap();
+        d.advance().unwrap();
+        assert_eq!(d.clock(), crate::modes::map::GameClock { day: 44, hour: 8, minute: 45 }, "LOBYTE(a3) = 300 & 0xFF = 44");
+        let script = scn_parser::parse("IDS0001:{\nw097 = 256\n@1(\nX\n@@)\n}/").unwrap();
+        let mut d = AdvDriver::new(script);
+        d.start_first().unwrap();
+        d.advance().unwrap();
+        assert_eq!(d.clock(), crate::modes::map::GameClock { day: 0, hour: 0, minute: 0 }, "w097=256 → 低字节 0");
+        assert_eq!(d.state().time_minutes, Some(0), "写 day 后时钟从 None 变成 Some(0*1440)");
+
+        // 典型章节日：真脚本里 w097 的 24 个取值（0100=0、0200=1、0220/0240=2、0300=3、
+        // 0320/0350/0360/0400=4、0500=5、0600=6、0700=7、0800=8、0420/0450/0900=9、
+        // 1000=10、1100=11、0530/0560=14、0650=21、7050=26、8090=30、1040=40）。
+        for (day, clock) in [(0u8, 12u8), (1, 12), (4, 13), (9, 13), (14, 15), (21, 21), (26, 15), (30, 21), (40, 22)] {
+            let src = format!(
+                "IDS0001:{{\n\\TimeSet(00:00)\nw097 = {day}\n\\TimeSet({clock}:30)\n@1(\nX\n@@)\n}}/"
+            );
+            let script = scn_parser::parse(&src).unwrap();
+            let mut d = AdvDriver::new(script);
+            d.start_first().unwrap();
+            d.advance().unwrap();
+            assert_eq!(d.clock(), crate::modes::map::GameClock { day, hour: clock, minute: 30 });
+        }
+    }
+
+    /// docs/143：真正在跑的时间推进来自 `\TimeAdd(00:05)`（全库 176 次，52 个剧本；
+    /// 典型：0221.scn 三条、0222.scn 四条……）。`w097` 定好 day 之后：
+    /// 12:00 + 30×5min = 14:30（真脚本 0248.scn 的 `\TimeCheck(14:29,w004)` 正是这个时间点，
+    /// 0248.scn 也是 13 个含 `\Exit(1)` 的文件之一），
+    /// 23:55 + 00:10 跨天到 day+1 00:05（`sub_4207B0` 的 `total >= 1440` 进位）。
+    #[test]
+    fn time_add_five_minutes_walks_the_map_clock_and_carries_day_past_midnight() {
+        let mut src = String::from("IDS0001:{\n\\TimeSet(00:00)\nw097 = 2\n\\TimeSet(12:00)\n");
+        for _ in 0..30 {
+            src.push_str("\\TimeAdd(00:05)\n@1(\nX\n@@)\n");
+        }
+        src.push_str("}/");
+        let script = scn_parser::parse(&src).unwrap();
+        let mut d = AdvDriver::new(script);
+        d.start_first().unwrap();
+        for i in 1..=30 {
+            d.advance().unwrap();
+            let c = d.clock();
+            let mins = 12 * 60 + i * 5;
+            assert_eq!(
+                c,
+                crate::modes::map::GameClock { day: 2, hour: (mins / 60) as u8, minute: (mins % 60) as u8 },
+                "第 {i} 次 \\TimeAdd(00:05)"
+            );
+        }
+        assert_eq!(d.clock(), crate::modes::map::GameClock { day: 2, hour: 14, minute: 30 });
+
+        let script = scn_parser::parse("IDS0001:{\n\\TimeSet(23:55)\nw097 = 7\n\\TimeAdd(00:10)\n@1(\nX\n@@)\n}/").unwrap();
+        let mut d = AdvDriver::new(script);
+        d.start_first().unwrap();
+        d.advance().unwrap();
+        assert_eq!(d.clock(), crate::modes::map::GameClock { day: 8, hour: 0, minute: 5 }, "跨零点 day 由 7 进到 8");
     }
 
     /// ★ docs/137：`0x4110C0` 的 28B 状态写入 ——
