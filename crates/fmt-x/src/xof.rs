@@ -1,0 +1,930 @@
+//! DirectX `.x`（xof）解析：**首里程碑只支持 `xof 0303bin` 的静态网格子集**。
+//!
+//! 依据真实样本 `ou02A_0..3.x`（docs/180 §4.2；`_tmp/3d-assets/xof_probe.py` 只读探测）：
+//!
+//! ```text
+//! xof 0303bin 0032
+//! Frame "ou02" {
+//!   FrameTransformMatrix { 16 floats }           // 行主序 4x4（平移在 m12..m14）
+//!   Mesh "ou02U" {
+//!     GUID, INTEGER_LIST [nVertices], FLOAT_LIST positions(n*3),
+//!     INTEGER_LIST [nFaces, i0,i1,i2,i3, ...]    // 真实样本：每面 4 个索引（四边面）
+//!     MeshNormals { INTEGER_LIST [nNormals], FLOAT_LIST normals, INTEGER_LIST [nFaces, idx...] }
+//!     MeshTextureCoords { INTEGER_LIST [nUV], FLOAT_LIST uv(n*2) }
+//!     MeshMaterialList { INTEGER_LIST [nMaterials, nFaceIndexes, faceMat...] Material { ... TextureFilename { "..." } } }
+//!   }
+//! }
+//! ```
+//!
+//! 提取时：四边面/dx8 多边形按扇形 `(0,k,k+1)` 三角化；逐角顶点（position/normal/uv）
+//! 展开成 `Vec<XMeshPart>`（按材质拆分；每部分自带顺序索引）；法线优先取
+//! `MeshNormals` 的逐面角法线索引，缺失时用三角形几何法线；`FrameTransformMatrix`
+//! 沿 Frame 层级累乘并烘进顶点（world = local · parent，行向量约定）。
+//!
+//! **明确不支持**（返回 `XError`，不静默）：`xof 0303txt`、模板定义（`0x001F`）、
+//! 蒙皮/动画节点、其它数据 token。`ou02A_frame.x`（只有 Frame 树、无 Mesh）可合法解析为 0 个 Mesh。
+
+use crate::XError;
+
+// dxfile.h token ids（DirectX 8）。
+const TOK_NAME: u16 = 0x0001;
+const TOK_STRING: u16 = 0x0002;
+const TOK_INTEGER: u16 = 0x0003;
+const TOK_GUID: u16 = 0x0005;
+const TOK_INTEGER_LIST: u16 = 0x0006;
+const TOK_FLOAT_LIST: u16 = 0x0007;
+const TOK_OBRACE: u16 = 0x000A;
+const TOK_CBRACE: u16 = 0x000B;
+const TOK_DOT: u16 = 0x0012;
+const TOK_COMMA: u16 = 0x0013;
+const TOK_SEMICOLON: u16 = 0x0014;
+const TOK_TEMPLATE: u16 = 0x001F;
+const TOK_WORD: u16 = 0x0028;
+const TOK_DWORD: u16 = 0x0029;
+const TOK_FLOAT: u16 = 0x002A;
+const TOK_DOUBLE: u16 = 0x002B;
+const TOK_CHAR: u16 = 0x002C;
+const TOK_UCHAR: u16 = 0x002D;
+const TOK_SWORD: u16 = 0x002E;
+const TOK_SDWORD: u16 = 0x002F;
+const TOK_LPSTR: u16 = 0x0030;
+const TOK_LPBYTE: u16 = 0x0033;
+
+/// 一个数据值（仅保留首里程碑需要的；其它可跳过但不丢）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum XValue {
+    IntList(Vec<u32>),
+    FloatList(Vec<f32>),
+    Int(u32),
+    Float(f32),
+    Str(String),
+    Guid([u8; 16]),
+    Bytes(Vec<u8>),
+}
+
+/// xof 节点（`kind`=模板/对象类型如 `Frame`/`Mesh`；`name`=对象名；`values`=数据；`children`=嵌套对象）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct XNode {
+    pub kind: String,
+    pub name: Option<String>,
+    pub values: Vec<XValue>,
+    pub children: Vec<XNode>,
+}
+
+impl XNode {
+    fn new(kind: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            name: None,
+            values: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    pub fn child(&self, kind: &str) -> Option<&XNode> {
+        self.children.iter().find(|c| c.kind == kind)
+    }
+
+    pub fn children_of<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a XNode> + 'a {
+        self.children.iter().filter(move |c| c.kind == kind)
+    }
+
+    fn int_lists(&self) -> Vec<&[u32]> {
+        self.values
+            .iter()
+            .filter_map(|v| match v {
+                XValue::IntList(xs) => Some(xs.as_slice()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn float_lists(&self) -> Vec<&[f32]> {
+        self.values
+            .iter()
+            .filter_map(|v| match v {
+                XValue::FloatList(xs) => Some(xs.as_slice()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn first_str(&self) -> Option<&str> {
+        self.values.iter().find_map(|v| match v {
+            XValue::Str(s) => Some(s.trim_end_matches('\0')),
+            _ => None,
+        })
+    }
+}
+
+/// 解析后的 `.x` 文件（节点树）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct XFile {
+    /// 原始头 16 字节（`xof 0303bin 0032`）。
+    pub header: Vec<u8>,
+    pub nodes: Vec<XNode>,
+}
+
+// ---------------------------------------------------------------------------
+// 二进制 token 解析
+// ---------------------------------------------------------------------------
+
+struct Reader<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        Self { b, pos: 0 }
+    }
+
+    fn rem(&self) -> usize {
+        self.b.len().saturating_sub(self.pos)
+    }
+
+    fn need(&self, n: usize, what: &str) -> Result<(), XError> {
+        if self.rem() < n {
+            Err(XError::new(format!(
+                "xof 截断：{} 需要 {} 字节，剩余 {}（pos=0x{:X}）",
+                what,
+                n,
+                self.rem(),
+                self.pos
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn u16(&mut self, what: &str) -> Result<u16, XError> {
+        self.need(2, what)?;
+        let v = u16::from_le_bytes([self.b[self.pos], self.b[self.pos + 1]]);
+        self.pos += 2;
+        Ok(v)
+    }
+
+    fn u32(&mut self, what: &str) -> Result<u32, XError> {
+        self.need(4, what)?;
+        let o = self.pos;
+        let v = u32::from_le_bytes([self.b[o], self.b[o + 1], self.b[o + 2], self.b[o + 3]]);
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn i32(&mut self, what: &str) -> Result<i32, XError> {
+        Ok(self.u32(what)? as i32)
+    }
+
+    fn f32(&mut self, what: &str) -> Result<f32, XError> {
+        Ok(f32::from_bits(self.u32(what)?))
+    }
+
+    fn f64(&mut self, what: &str) -> Result<f64, XError> {
+        self.need(8, what)?;
+        let mut a = [0u8; 8];
+        a.copy_from_slice(&self.b[self.pos..self.pos + 8]);
+        self.pos += 8;
+        Ok(f64::from_le_bytes(a))
+    }
+
+    fn bytes(&mut self, n: usize, what: &str) -> Result<&'a [u8], XError> {
+        self.need(n, what)?;
+        let s = &self.b[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+
+    fn latin1(bytes: &[u8]) -> String {
+        bytes.iter().map(|&b| b as char).collect()
+    }
+
+    fn name(&mut self, what: &str) -> Result<String, XError> {
+        let n = self.u32(what)? as usize;
+        if n > 4096 {
+            return Err(XError::new(format!(
+                "xof {what} 长度异常：{n} 字节（pos=0x{:X}）",
+                self.pos
+            )));
+        }
+        let s = self.bytes(n, what)?;
+        Ok(Self::latin1(s))
+    }
+
+    /// 读一个原始数据 token 的 payload 追加到 `node.values`。
+    fn read_data(&mut self, tok: u16, node: &mut XNode) -> Result<(), XError> {
+        let at = self.pos.saturating_sub(2);
+        match tok {
+            TOK_INTEGER_LIST => {
+                let n = self.u32("INTEGER_LIST 计数")? as usize;
+                self.need(n.saturating_mul(4), "INTEGER_LIST 数据")?;
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(self.u32("INTEGER_LIST 元素")?);
+                }
+                node.values.push(XValue::IntList(v));
+            }
+            TOK_FLOAT_LIST => {
+                let n = self.u32("FLOAT_LIST 计数")? as usize;
+                self.need(n.saturating_mul(4), "FLOAT_LIST 数据")?;
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(self.f32("FLOAT_LIST 元素")?);
+                }
+                node.values.push(XValue::FloatList(v));
+            }
+            TOK_INTEGER | TOK_DWORD | TOK_WORD => {
+                let v = self.u32("INTEGER")?;
+                node.values.push(XValue::Int(v));
+            }
+            TOK_STRING => {
+                let s = self.name("STRING")?;
+                node.values.push(XValue::Str(s));
+            }
+            TOK_GUID => {
+                let b = self.bytes(16, "GUID")?;
+                let mut g = [0u8; 16];
+                g.copy_from_slice(b);
+                node.values.push(XValue::Guid(g));
+            }
+            TOK_FLOAT => {
+                let v = self.f32("FLOAT")?;
+                node.values.push(XValue::Float(v));
+            }
+            TOK_DOUBLE => {
+                let v = self.f64("DOUBLE")?;
+                node.values.push(XValue::Float(v as f32));
+            }
+            TOK_SDWORD => {
+                let v = self.i32("SDWORD")?;
+                node.values.push(XValue::Int(v as u32));
+            }
+            TOK_SWORD => {
+                self.need(2, "SWORD")?;
+                let v = i16::from_le_bytes([self.b[self.pos], self.b[self.pos + 1]]);
+                self.pos += 2;
+                node.values.push(XValue::Int(v as i32 as u32));
+            }
+            TOK_CHAR | TOK_UCHAR => {
+                let v = self.bytes(1, "CHAR")?[0];
+                node.values.push(XValue::Int(v as u32));
+            }
+            TOK_LPSTR | TOK_LPBYTE => {
+                let n = self.u32("LPSTR 长度")? as usize;
+                let b = self.bytes(n, "LPSTR 数据")?.to_vec();
+                node.values.push(XValue::Bytes(b));
+            }
+            other => {
+                return Err(XError::new(format!(
+                    "xof 不支持的数据 token 0x{other:04X}（pos=0x{at:X}）"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 跳过匿名 `{ ... }`（例如动画引用块）：按 token 读，depth 到 0 返回。
+    fn skip_anonymous_block(&mut self, depth: usize) -> Result<(), XError> {
+        if depth > 64 {
+            return Err(XError::new("xof 花括号嵌套过深（>64）"));
+        }
+        let mut level = 1usize;
+        while level > 0 {
+            let tok = self.u16("匿名块 token")?;
+            match tok {
+                TOK_OBRACE => level += 1,
+                TOK_CBRACE => level -= 1,
+                TOK_NAME => {
+                    let _ = self.name("匿名块 NAME")?;
+                }
+                TOK_INTEGER_LIST | TOK_FLOAT_LIST => {
+                    let n = self.u32("匿名块列表计数")? as usize;
+                    self.need(n.saturating_mul(4), "匿名块列表数据")?;
+                    self.pos += n * 4;
+                }
+                TOK_DOT | TOK_COMMA | TOK_SEMICOLON => {}
+                other => {
+                    let mut tmp = XNode::new("skip");
+                    self.read_data(other, &mut tmp)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 解析对象的 `{ ... }` 内容（OBRACE 已消费），到匹配的 CBRACE 返回。
+    fn parse_contents(&mut self, node: &mut XNode, depth: usize) -> Result<(), XError> {
+        if depth > 64 {
+            return Err(XError::new("xof 对象嵌套过深（>64）"));
+        }
+        loop {
+            let tok = self.u16("对象内容 token")?;
+            match tok {
+                TOK_CBRACE => return Ok(()),
+                TOK_OBRACE => {
+                    // 匿名块：不参与静态网格，跳过。
+                    self.skip_anonymous_block(depth + 1)?;
+                }
+                TOK_DOT | TOK_COMMA | TOK_SEMICOLON => {}
+                TOK_NAME => {
+                    // 嵌套对象：NAME <type> [NAME <name>] [GUID] OBRACE ... CBRACE
+                    let kind = self.name("嵌套对象类型")?;
+                    let mut child = XNode::new(kind);
+                    let mut t = self.u16("嵌套对象 token")?;
+                    if t == TOK_NAME {
+                        child.name = Some(self.name("嵌套对象名")?);
+                        t = self.u16("嵌套对象 token")?;
+                    }
+                    if t == TOK_GUID {
+                        let _ = self.bytes(16, "嵌套对象 GUID")?;
+                        t = self.u16("嵌套对象 token")?;
+                    }
+                    if t != TOK_OBRACE {
+                        return Err(XError::new(format!(
+                            "xof 嵌套对象 {} 后应为 '{{'，实际 token 0x{t:04X}（pos=0x{:X}）",
+                            child.kind,
+                            self.pos.saturating_sub(2)
+                        )));
+                    }
+                    self.parse_contents(&mut child, depth + 1)?;
+                    node.children.push(child);
+                }
+                TOK_TEMPLATE => {
+                    return Err(XError::new(format!(
+                        "xof 对象 {} 内含 TEMPLATE 定义（首里程碑未支持，pos=0x{:X}）",
+                        node.kind,
+                        self.pos.saturating_sub(2)
+                    )));
+                }
+                other => self.read_data(other, node)?,
+            }
+        }
+    }
+
+    fn parse_top(&mut self) -> Result<XNode, XError> {
+        let tok = self.u16("顶层 token")?;
+        if tok == TOK_TEMPLATE {
+            return Err(XError::new(
+                "xof 含 TEMPLATE 定义（首里程碑只支持静态网格实例，未支持模板化文件）",
+            ));
+        }
+        if tok != TOK_NAME {
+            return Err(XError::new(format!(
+                "xof 顶层应为 NAME，实际 token 0x{tok:04X}（pos=0x{:X}）",
+                self.pos.saturating_sub(2)
+            )));
+        }
+        let kind = self.name("顶层类型")?;
+        let mut node = XNode::new(kind);
+        let mut t = self.u16("顶层对象 token")?;
+        if t == TOK_NAME {
+            node.name = Some(self.name("顶层对象名")?);
+            t = self.u16("顶层对象 token")?;
+        }
+        if t == TOK_GUID {
+            let _ = self.bytes(16, "顶层 GUID")?;
+            t = self.u16("顶层对象 token")?;
+        }
+        if t != TOK_OBRACE {
+            return Err(XError::new(format!(
+                "xof 顶层对象 {} 后应为 '{{'，实际 token 0x{t:04X}（pos=0x{:X}）",
+                node.kind,
+                self.pos.saturating_sub(2)
+            )));
+        }
+        self.parse_contents(&mut node, 0)?;
+        Ok(node)
+    }
+}
+
+/// 解析 `.x` 文本（**未支持**：首里程碑只读静态 binary 子集；返回明确错误）。
+pub fn parse_xof(bytes: &[u8]) -> Result<XFile, XError> {
+    if bytes.starts_with(b"xof 0303txt") || bytes.starts_with(b"xof 0303TXT") {
+        return Err(XError::new(
+            "xof 0303txt 文本格式未支持（首里程碑只支持 xof 0303bin 静态网格；见 docs/180 §4.3）",
+        ));
+    }
+    if !bytes.starts_with(b"xof 0303bin ") {
+        let head = &bytes[..bytes.len().min(16)];
+        return Err(XError::new(format!(
+            "不是 xof 0303bin 文件：头 {:?}",
+            String::from_utf8_lossy(head)
+        )));
+    }
+    if bytes.len() < 16 {
+        return Err(XError::new("xof 头不足 16 字节"));
+    }
+    let header = bytes[..16].to_vec();
+    let mut r = Reader::new(bytes);
+    r.pos = 16;
+    let mut nodes = Vec::new();
+    while r.pos < bytes.len() {
+        // 尾部允许 0 填充（有些导出器会补 NUL）。
+        if bytes[r.pos..].iter().all(|&b| b == 0) {
+            break;
+        }
+        let n = r.parse_top()?;
+        nodes.push(n);
+    }
+    Ok(XFile { header, nodes })
+}
+
+// ---------------------------------------------------------------------------
+// 静态网格提取
+// ---------------------------------------------------------------------------
+
+/// 一个材质（DirectX `Material` 子集）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct XMaterial {
+    /// faceColor RGBA（Material float[0..4]）
+    pub diffuse: [f32; 4],
+    /// material power（float[4]）
+    pub power: f32,
+    /// specular RGB（float[5..8]）
+    pub specular: [f32; 3],
+    /// emissive RGB（float[8..11]）
+    pub emissive: [f32; 3],
+    /// `TextureFilename` 的文件名（无则 None）
+    pub texture: Option<String>,
+}
+
+impl Default for XMaterial {
+    fn default() -> Self {
+        Self {
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            power: 0.0,
+            specular: [0.0; 3],
+            emissive: [0.0; 3],
+            texture: None,
+        }
+    }
+}
+
+/// 按材质拆好的渲染就绪网格（逐角顶点，三角形索引顺序 0..n；可直接喂 `rt-gfx` 3D）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct XMeshPart {
+    /// 所属 `Mesh` 节点名（如 `Some("ou02U")`）
+    pub mesh_name: Option<String>,
+    /// 原 `MeshMaterialList` 里的材质下标
+    pub material_index: usize,
+    pub material: XMaterial,
+    /// `material.texture` 的副本（方便直接按名字取 BMP）
+    pub texture: Option<String>,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+}
+
+/// 解析摘要（日志/验收用；与真实文件对照）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct XMeshSummary {
+    pub mesh_count: usize,
+    /// 原始顶点数（Mesh 的 nVertices 之和，不是展开后的角顶点数）
+    pub vertex_count: usize,
+    /// 原始面数（如四边面计 1）
+    pub face_count: usize,
+    /// 其中四边面数
+    pub quad_count: usize,
+    /// 输出三角形数
+    pub triangle_count: usize,
+    pub material_count: usize,
+    /// 纹理名（按首次出现顺序去重）
+    pub textures: Vec<String>,
+}
+
+/// `.x` 静态网格提取结果。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct XStaticMesh {
+    pub parts: Vec<XMeshPart>,
+    pub summary: XMeshSummary,
+}
+
+/// 行主序 4×4 仿射矩阵（`out = v_row * M`；平移在 m[12..15]）。
+#[derive(Clone, Copy)]
+struct Mat([f32; 16]);
+
+impl Mat {
+    const IDENTITY: Mat = Mat([
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ]);
+
+    fn mul(&self, rhs: &Mat) -> Mat {
+        let mut o = [0.0f32; 16];
+        for r in 0..4 {
+            for c in 0..4 {
+                let mut s = 0.0f32;
+                for k in 0..4 {
+                    s += self.0[r * 4 + k] * rhs.0[k * 4 + c];
+                }
+                o[r * 4 + c] = s;
+            }
+        }
+        Mat(o)
+    }
+
+    fn point(&self, p: [f32; 3]) -> [f32; 3] {
+        let m = &self.0;
+        [
+            p[0] * m[0] + p[1] * m[4] + p[2] * m[8] + m[12],
+            p[0] * m[1] + p[1] * m[5] + p[2] * m[9] + m[13],
+            p[0] * m[2] + p[1] * m[6] + p[2] * m[10] + m[14],
+        ]
+    }
+
+    /// 法线方向：`n' = n * (A^{-1})^T = n * cofactor(A) / det`（不除 det，后面归一化）。
+    fn normal_dir(&self, n: [f32; 3]) -> [f32; 3] {
+        let m = &self.0;
+        let a = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]];
+        // cofactor 矩阵 C[i][j] = (-1)^(i+j) * minor(i,j)
+        let cof = |i: usize, j: usize| -> f32 {
+            let (r0, r1) = match i {
+                0 => (1, 2),
+                1 => (0, 2),
+                _ => (0, 1),
+            };
+            let (c0, c1) = match j {
+                0 => (1, 2),
+                1 => (0, 2),
+                _ => (0, 1),
+            };
+            let minor = a[r0][c0] * a[r1][c1] - a[r0][c1] * a[r1][c0];
+            if (i + j) % 2 == 0 {
+                minor
+            } else {
+                -minor
+            }
+        };
+        let c = [
+            [cof(0, 0), cof(0, 1), cof(0, 2)],
+            [cof(1, 0), cof(1, 1), cof(1, 2)],
+            [cof(2, 0), cof(2, 1), cof(2, 2)],
+        ];
+        [
+            n[0] * c[0][0] + n[1] * c[1][0] + n[2] * c[2][0],
+            n[0] * c[0][1] + n[1] * c[1][1] + n[2] * c[2][1],
+            n[0] * c[0][2] + n[1] * c[1][2] + n[2] * c[2][2],
+        ]
+    }
+}
+
+fn normalize(v: [f32; 3]) -> [f32; 3] {
+    let len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if len2 > 1e-20 {
+        let inv = 1.0 / len2.sqrt();
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+fn face_geometric_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    normalize([
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ])
+}
+
+struct Extractor {
+    parts: Vec<XMeshPart>,
+    summary: XMeshSummary,
+}
+
+impl Extractor {
+    fn add_texture(&mut self, name: &str) {
+        if !self.summary.textures.iter().any(|t| t == name) {
+            self.summary.textures.push(name.to_owned());
+        }
+    }
+
+    fn walk(&mut self, node: &XNode, parent: Mat, depth: usize) -> Result<(), XError> {
+        if depth > 64 {
+            return Err(XError::new("xof Frame 层级过深（>64）"));
+        }
+        match node.kind.as_str() {
+            "Frame" => {
+                let mut world = parent;
+                if let Some(ftm) = node.child("FrameTransformMatrix") {
+                    if let Some(xs) = ftm.float_lists().first() {
+                        if xs.len() >= 16 {
+                            let mut m = [0.0f32; 16];
+                            m.copy_from_slice(&xs[..16]);
+                            // X 文件矩阵行主序；先应用子 Frame 的局部矩阵，再应用父世界矩阵。
+                            world = Mat(m).mul(&parent);
+                        }
+                    }
+                }
+                for c in &node.children {
+                    if c.kind == "Frame" || c.kind == "Mesh" {
+                        self.walk(c, world, depth + 1)?;
+                    }
+                }
+                Ok(())
+            }
+            "Mesh" => self.extract_mesh(node, parent),
+            _ => Ok(()),
+        }
+    }
+
+    fn extract_mesh(&mut self, node: &XNode, world: Mat) -> Result<(), XError> {
+        let il = node.int_lists();
+        let fl = node.float_lists();
+        let mesh_name = node.name.clone();
+        if il.is_empty() || fl.is_empty() {
+            return Err(XError::new(format!(
+                "Mesh {:?} 缺 INTEGER_LIST/FLOAT_LIST（非静态网格格式？）",
+                mesh_name
+            )));
+        }
+        if il.len() < 2 {
+            return Err(XError::new(format!(
+                "Mesh {:?} 缺面索引 INTEGER_LIST（只有 {} 个整数列表）",
+                mesh_name,
+                il.len()
+            )));
+        }
+        let n_vertices = *il[0].first().ok_or_else(|| {
+            XError::new(format!("Mesh {:?} 的顶点计数列表为空", mesh_name))
+        })? as usize;
+        let pos_raw = fl[0];
+        if pos_raw.len() != n_vertices * 3 {
+            return Err(XError::new(format!(
+                "Mesh {:?} 顶点数不符：nVertices={n_vertices} 但 FLOAT_LIST 长 {}（应为 {}）",
+                mesh_name,
+                pos_raw.len(),
+                n_vertices * 3
+            )));
+        }
+        let positions: Vec<[f32; 3]> = pos_raw
+            .chunks_exact(3)
+            .map(|c| world.point([c[0], c[1], c[2]]))
+            .collect();
+
+        let fdata = il[1];
+        let n_faces = *fdata.first().ok_or_else(|| {
+            XError::new(format!("Mesh {:?} 的面计数列表为空", mesh_name))
+        })? as usize;
+        let idx = &fdata[1..];
+        if n_faces == 0 {
+            // 合法空网格（正常不会出现在 ou02A_0..3，但容忍）。
+            self.summary.mesh_count += 1;
+            self.summary.vertex_count += n_vertices;
+            return Ok(());
+        }
+        if idx.len() % n_faces != 0 {
+            return Err(XError::new(format!(
+                "Mesh {:?} 面索引长度 {} 不能被 nFaces={} 整除（四边面/三角面混合或损坏）",
+                mesh_name,
+                idx.len(),
+                n_faces
+            )));
+        }
+        let per_face = idx.len() / n_faces;
+        if per_face < 3 {
+            return Err(XError::new(format!(
+                "Mesh {:?} 每面顶点数 {per_face} < 3（损坏）",
+                mesh_name
+            )));
+        }
+        for &i in idx {
+            if i as usize >= n_vertices {
+                return Err(XError::new(format!(
+                    "Mesh {:?} 面索引 {i} 越界（nVertices={n_vertices}）",
+                    mesh_name
+                )));
+            }
+        }
+
+        // MeshNormals：normals 列表 + 逐面角索引（与主面表同形）。
+        let mut normals: Vec<[f32; 3]> = Vec::new();
+        let mut normal_idx: Vec<u32> = Vec::new();
+        if let Some(nn) = node.child("MeshNormals") {
+            let nil = nn.int_lists();
+            let nfl = nn.float_lists();
+            if let Some(nf) = nfl.first() {
+                if nf.len() % 3 != 0 {
+                    return Err(XError::new(format!(
+                        "Mesh {:?} MeshNormals 长度 {} 不是 3 的倍数",
+                        mesh_name,
+                        nf.len()
+                    )));
+                }
+                normals = nf
+                    .chunks_exact(3)
+                    .map(|c| normalize([c[0], c[1], c[2]]))
+                    .collect();
+            }
+            if nil.len() >= 2 {
+                if nil[1].first().copied().unwrap_or(0) as usize != n_faces {
+                    return Err(XError::new(format!(
+                        "Mesh {:?} MeshNormals 面数 {} != Mesh 面数 {n_faces}",
+                        mesh_name,
+                        nil[1].first().copied().unwrap_or(0)
+                    )));
+                }
+                normal_idx = nil[1][1..].to_vec();
+                if normal_idx.len() != idx.len() {
+                    return Err(XError::new(format!(
+                        "Mesh {:?} MeshNormals 索引数 {} != 主面索引数 {}",
+                        mesh_name,
+                        normal_idx.len(),
+                        idx.len()
+                    )));
+                }
+                for &i in &normal_idx {
+                    if i as usize >= normals.len() {
+                        return Err(XError::new(format!(
+                            "Mesh {:?} 法线索引 {i} 越界（nNormals={}）",
+                            mesh_name,
+                            normals.len()
+                        )));
+                    }
+                }
+            }
+        }
+        let has_face_normals = !normals.is_empty() && normal_idx.len() == idx.len();
+
+        // MeshTextureCoords：逐顶点 uv（按顶点索引取）。
+        let mut uvs: Vec<[f32; 2]> = Vec::new();
+        if let Some(tc) = node.child("MeshTextureCoords") {
+            if let Some(tfl) = tc.float_lists().first() {
+                if tfl.len() % 2 != 0 {
+                    return Err(XError::new(format!(
+                        "Mesh {:?} MeshTextureCoords 长度 {} 不是 2 的倍数",
+                        mesh_name,
+                        tfl.len()
+                    )));
+                }
+                uvs = tfl.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+            }
+        }
+
+        // MeshMaterialList：nMaterials, nFaceIndexes, faceMat...；Material 子节点。
+        let mut materials: Vec<XMaterial> = Vec::new();
+        let mut face_mats: Vec<u32> = Vec::new();
+        if let Some(ml) = node.child("MeshMaterialList") {
+            if let Some(list) = ml.int_lists().first() {
+                if list.len() >= 2 {
+                    let n_mats = list[0] as usize;
+                    let n_face_indexes = list[1] as usize;
+                    if n_face_indexes != n_faces {
+                        return Err(XError::new(format!(
+                            "Mesh {:?} MeshMaterialList 面数 {} != {n_faces}",
+                            mesh_name, n_face_indexes
+                        )));
+                    }
+                    if list.len() < 2 + n_face_indexes {
+                        return Err(XError::new(format!(
+                            "Mesh {:?} MeshMaterialList 数据截断：{} < {}",
+                            mesh_name,
+                            list.len(),
+                            2 + n_face_indexes
+                        )));
+                    }
+                    face_mats = list[2..2 + n_face_indexes].to_vec();
+                    let mats: Vec<&XNode> = ml.children_of("Material").collect();
+                    if mats.len() < n_mats {
+                        return Err(XError::new(format!(
+                            "Mesh {:?} MeshMaterialList 声称 {n_mats} 个材质，实际只有 {} 个 Material 节点",
+                            mesh_name,
+                            mats.len()
+                        )));
+                    }
+                    for (mi, m) in mats.iter().take(n_mats).enumerate() {
+                        let f = m
+                            .float_lists()
+                            .into_iter()
+                            .find(|f| f.len() >= 11)
+                            .ok_or_else(|| {
+                                XError::new(format!(
+                                    "Mesh {:?} Material[{mi}] 缺 11 个 float（diffuse4/power/spec3/emissive3）",
+                                    mesh_name
+                                ))
+                            })?;
+                        let texture = m
+                            .child("TextureFilename")
+                            .and_then(|t| t.first_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        if let Some(t) = &texture {
+                            self.add_texture(t);
+                        }
+                        materials.push(XMaterial {
+                            diffuse: [f[0], f[1], f[2], f[3]],
+                            power: f[4],
+                            specular: [f[5], f[6], f[7]],
+                            emissive: [f[8], f[9], f[10]],
+                            texture,
+                        });
+                    }
+                    for &mi in &face_mats {
+                        if mi as usize >= n_mats {
+                            return Err(XError::new(format!(
+                                "Mesh {:?} 面的材质下标 {mi} 越界（nMaterials={n_mats}）",
+                                mesh_name
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        if materials.is_empty() {
+            materials.push(XMaterial::default());
+        }
+        if face_mats.is_empty() {
+            face_mats = vec![0; n_faces];
+        }
+        let n_mats = materials.len();
+
+        // 按材质拆 part（保留首次出现的材质顺序）。
+        let mut order: Vec<usize> = Vec::new();
+        let mut part_of_mat: Vec<Option<usize>> = vec![None; n_mats];
+        for &mi in &face_mats {
+            let mi = mi as usize;
+            if part_of_mat[mi].is_none() {
+                part_of_mat[mi] = Some(order.len());
+                order.push(mi);
+            }
+        }
+        let mut parts: Vec<XMeshPart> = order
+            .iter()
+            .map(|&mi| XMeshPart {
+                mesh_name: mesh_name.clone(),
+                material_index: mi,
+                material: materials[mi].clone(),
+                texture: materials[mi].texture.clone(),
+                positions: Vec::new(),
+                normals: Vec::new(),
+                uvs: Vec::new(),
+                indices: Vec::new(),
+            })
+            .collect();
+
+        let mut triangles = 0usize;
+        for f in 0..n_faces {
+            let mi = face_mats[f] as usize;
+            let part = &mut parts[part_of_mat[mi].expect("order built from face_mats")];
+            let corner = |k: usize| -> u32 { idx[f * per_face + k] };
+            // 扇形三角化：(0,k,k+1)。
+            for k in 1..per_face - 1 {
+                for &kk in &[0usize, k, k + 1] {
+                    let vi = corner(kk) as usize;
+                    let p = positions[vi];
+                    let n = if has_face_normals {
+                        let ni = normal_idx[f * per_face + kk] as usize;
+                        let nw = world.normal_dir(normals[ni]);
+                        normalize(nw)
+                    } else {
+                        let p0 = positions[corner(0) as usize];
+                        let p1 = positions[corner(k) as usize];
+                        let p2 = positions[corner(k + 1) as usize];
+                        face_geometric_normal(p0, p1, p2)
+                    };
+                    let uv = uvs.get(vi).copied().unwrap_or([0.0, 0.0]);
+                    let out_idx = part.positions.len() as u32;
+                    part.positions.push(p);
+                    part.normals.push(n);
+                    part.uvs.push(uv);
+                    part.indices.push(out_idx);
+                }
+                triangles += 1;
+            }
+        }
+        self.parts.extend(parts);
+        self.summary.mesh_count += 1;
+        self.summary.vertex_count += n_vertices;
+        self.summary.face_count += n_faces;
+        if per_face == 4 {
+            self.summary.quad_count += n_faces;
+        }
+        self.summary.triangle_count += triangles;
+        self.summary.material_count += n_mats;
+        Ok(())
+    }
+}
+
+/// 从已解析的 `.x` 节点树提取静态网格（按材质拆好的三角网格）。
+pub fn extract_static_mesh(file: &XFile) -> Result<XStaticMesh, XError> {
+    let mut ex = Extractor {
+        parts: Vec::new(),
+        summary: XMeshSummary::default(),
+    };
+    for n in &file.nodes {
+        if n.kind == "Frame" || n.kind == "Mesh" {
+            ex.walk(n, Mat::IDENTITY, 0)?;
+        }
+    }
+    Ok(XStaticMesh {
+        parts: ex.parts,
+        summary: ex.summary,
+    })
+}
+
+/// 一步：解析 + 提取静态网格。
+pub fn load_static_x(bytes: &[u8]) -> Result<XStaticMesh, XError> {
+    let file = parse_xof(bytes)?;
+    extract_static_mesh(&file)
+}

@@ -63,6 +63,7 @@
 //! * `--adv` 等游戏入口（不是调试功能，不在这里）
 
 mod advrun;
+mod d3;
 mod dump_window;
 mod headless;
 mod interactive;
@@ -232,6 +233,21 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
             "  例：GA_SHOT_DIR=target/slg_shots target/release/desktop.exe --debug slg --payload 0x0111",
         ],
     },
+    Subcommand {
+        name: "3d",
+        aliases: &[],
+        args: "[--unit MU100] [--payload 0x0111|0x0121] [--eye dx,dy,dz] [--lod N]",
+        lines: &[
+            "开真窗口（640×480 GPU）画真实 3D 首帧：mp01_1_1 真实单位模型（默认 MU100 幸运星 → ou02A.mox → 默认 LOD0 ou02A_0.x + 2 张 BMP）",
+            "  经 rt-gfx 新 3D pass（深度/贴图/双灯近似）→ GA_SHOT_DIR 的 GPU 回读 PNG：slg3d_<unit>_<payload>.png",
+            "  --unit MU100       AW_UNIT/EF_UNIT 的 unit_id（首版支持 0x0111/0x0121 表里的单位；默认 MU100）",
+            "  --payload HEX      0x0111 → mp01_1_1（默认）；0x0121 → mp01_2_1",
+            "  --eye dx,dy,dz     相对单位世界矩阵平移的 debug 机位偏移（默认 0,12,110）；不是原版相机（sub_43E960 未解码）",
+            "  --lod N            选择 .mox [Mesh] #N 细节档（默认 0 = _0.x 最高细节；_1.._3 为低 LOD，_4 为空；不是把各档叠加）",
+            "  口径：真实投影 SCENE#960（fovY=30°, near=50, far=188100）；真实 Light1/Light2 颜色 + 测试方向；世界矩阵用 AW_UNIT#105 兜底；变体 A",
+            "  仅 debug-tools feature；不接 SlgScene/不改 M1 占位；真数据解析见 crates/fmt-x（docs/179/180）",
+        ],
+    },
 ];
 
 /// 解析后的调试命令。**参数随变体走**，不再散成 `Cli` 的一堆 `Option` 字段。
@@ -298,6 +314,13 @@ pub(crate) enum DebugCmd {
         expect: String,
         max_frames: u64,
     },
+    /// `--debug 3d`：真实 3D 首帧渲染沙箱（fmt-x 真模型 + rt-gfx 3D pass + GA_SHOT_DIR 回读）。
+    Sandbox3d {
+        unit: String,
+        payload: u16,
+        eye: [f32; 3],
+        lod: usize,
+    },
 }
 
 impl DebugCmd {
@@ -326,6 +349,7 @@ impl DebugCmd {
             "sweep" => sweep::parse(rest),
             "play-audio" => play_audio::parse(rest),
             "slg" => slg::parse(rest),
+            "3d" => d3::parse(rest),
             other => Err(usage_error(&format!("未知的调试子命令 {other:?}"))),
         }
     }
@@ -364,6 +388,17 @@ pub(crate) fn run(cmd: DebugCmd) -> ExitCode {
             expect,
             max_frames,
         } => slg::run(payload, &auto, &expect, max_frames),
+        DebugCmd::Sandbox3d {
+            unit,
+            payload,
+            eye,
+            lod,
+        } => d3::run(d3::Opts3d {
+            unit,
+            payload,
+            eye,
+            lod,
+        }),
     }
 }
 

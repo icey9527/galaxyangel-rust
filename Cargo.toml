@@ -23,6 +23,8 @@ fmt-hub = { path = "crates/fmt-hub" }
 fmt-tbl = { path = "crates/fmt-tbl" }
 # SLG（战斗）只读数据层：mpXX / Unit_* / Wepon1 / 机师表 / SPAPARAM / Result / SE / UI（docs/176）。
 fmt-slg = { path = "crates/fmt-slg" }
+# SLG 3D 首里程碑只读数据层：.x（xof 0303bin 静态网格子集）/ .mox / 24bpp BMP（docs/180）。
+fmt-x = { path = "crates/fmt-x" }
 fmt-image = { path = "crates/fmt-image" }
 fmt-tan = { path = "crates/fmt-tan" }
 fmt-prm = { path = "crates/fmt-prm" }

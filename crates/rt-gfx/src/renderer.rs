@@ -1,4 +1,8 @@
-//! wgpu sprite 渲染器：一帧一个 `RenderPass`，顶点缓冲动态批处理。
+//! wgpu 2D sprite / 3D 渲染器：顶点缓冲动态批处理，3D 为可选子模块。
+//!
+//! 没有 3D 提交时一帧只有一个 2D `RenderPass`（与改造前完全相同）；有 3D 提交时
+//! 先录 3D pass（color Clear + Depth32Float Clear），再录 2D HUD pass（color Load、
+//! 无 depth）。两条路径共用同一个 surface、编码器和一次 submit/present。
 //!
 //! # 坐标系
 //!
@@ -31,6 +35,11 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use winit::window::Window;
+
+use crate::renderer3d::{
+    Camera3d, DepthTarget, Gfx3d, Light3d, MeshDraw, MeshHandle, MeshVertex, Stage3d,
+    StagedMeshDraw,
+};
 
 /// 渲染初始化中的错误。
 #[derive(Debug)]
@@ -757,6 +766,142 @@ struct FrameTarget {
     surface: wgpu::SurfaceTexture,
 }
 
+/// 2D 与 3D 共用的清屏色（与改造前逐位相同）。
+const BACKGROUND_CLEAR: wgpu::Color = wgpu::Color {
+    r: 0.05,
+    g: 0.05,
+    b: 0.07,
+    a: 1.0,
+};
+
+/// 本帧要画的 3D 绘制在 `stage3d.draws` 中的下标（已过滤失效网格/贴图）。
+struct Prepared3d {
+    active: Vec<usize>,
+}
+
+/// 已裁剪到渲染目标的 3D viewport；scissor 取整数且覆盖同一区域。
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct ViewportRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scissor_x: u32,
+    scissor_y: u32,
+    scissor_w: u32,
+    scissor_h: u32,
+}
+
+/// 把 `ViewTransform::image_rect()`（表面像素、可能带小数）变成 wgpu 可接受的
+/// viewport/scissor。正常等比 letterbox 下 rect 完全在目标内；这里仍做一次交集，
+/// 以免 `fit_to_surface(false)`（2D 历史兼容模式）或浮点边界让 wgpu 校验报错。
+fn viewport_for_rect(rect: Rect, surface_w: u32, surface_h: u32) -> Option<ViewportRect> {
+    let sw = surface_w as f32;
+    let sh = surface_h as f32;
+    if !(sw.is_finite() && sh.is_finite() && sw > 0.0 && sh > 0.0) {
+        return None;
+    }
+    let x0 = rect.x.max(0.0).min(sw);
+    let y0 = rect.y.max(0.0).min(sh);
+    let x1 = (rect.x + rect.w).max(0.0).min(sw);
+    let y1 = (rect.y + rect.h).max(0.0).min(sh);
+    let (w, h) = (x1 - x0, y1 - y0);
+    if !(x0.is_finite() && y0.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0)
+    {
+        return None;
+    }
+    let scissor_x = x0.floor().clamp(0.0, sw) as u32;
+    let scissor_y = y0.floor().clamp(0.0, sh) as u32;
+    let scissor_x1 = x1.ceil().clamp(0.0, sw) as u32;
+    let scissor_y1 = y1.ceil().clamp(0.0, sh) as u32;
+    if scissor_x1 <= scissor_x || scissor_y1 <= scissor_y {
+        return None;
+    }
+    Some(ViewportRect {
+        x: x0,
+        y: y0,
+        w,
+        h,
+        scissor_x,
+        scissor_y,
+        scissor_w: scissor_x1 - scissor_x,
+        scissor_h: scissor_y1 - scissor_y,
+    })
+}
+
+/// 按现有 2D 批次顺序录制。只在 CPU 侧读 `Renderer` 的管线/批次/贴图，
+/// `globals_bind_group` 由屏幕路径或 capture 临时绑定组提供。
+///
+/// 屏幕与 capture 共用这一个函数，保证无 3D 时旧路径的绘制顺序、跳失效贴图、
+/// Alpha/Additive 管线切换语义完全一致。
+fn record_2d_batches<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    renderer: &'a Renderer,
+    globals_bind_group: &'a wgpu::BindGroup,
+) {
+    if renderer.batches.is_empty() {
+        return;
+    }
+    let mut cur_blend = BlendMode::Alpha;
+    pass.set_pipeline(&renderer.pipeline);
+    pass.set_bind_group(0, globals_bind_group, &[]);
+    pass.set_vertex_buffer(0, renderer.vertex_buffer.slice(..));
+    for batch in &renderer.batches {
+        if batch.blend != cur_blend {
+            cur_blend = batch.blend;
+            let p = match cur_blend {
+                BlendMode::Alpha => &renderer.pipeline,
+                BlendMode::Additive => &renderer.additive_pipeline,
+            };
+            pass.set_pipeline(p);
+        }
+        if let Some(tex) = renderer
+            .textures
+            .get(batch.texture.0 as usize)
+            .and_then(|o| o.as_ref())
+        {
+            pass.set_bind_group(1, &tex.bind_group, &[]);
+            pass.draw(batch.range.clone(), 0..1);
+        }
+    }
+}
+
+/// 按 `active` 的顺序录制不透明 3D draw。`active` 内每个槽位先用
+/// `draw_mesh3d` 时的顺序写入 `Object3dUniform`；动态 offset 取同一槽位序号。
+fn record_3d_batches<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    gfx: &'a Gfx3d,
+    textures: &'a [Option<GpuTexture>],
+    stage: &'a Stage3d,
+    active: &[usize],
+) {
+    if active.is_empty() {
+        return;
+    }
+    pass.set_pipeline(&gfx.pipeline);
+    pass.set_bind_group(0, &gfx.frame_bind_group, &[]);
+    for (slot, &draw_index) in active.iter().enumerate() {
+        let Some(draw) = stage.draws.get(draw_index) else {
+            continue;
+        };
+        let Some(mesh) = gfx.mesh(draw.mesh) else {
+            continue;
+        };
+        let Some(tex) = textures
+            .get(draw.texture.0 as usize)
+            .and_then(|tex| tex.as_ref())
+        else {
+            continue;
+        };
+        let offset = slot.saturating_mul(gfx.object_stride) as u32;
+        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+        pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.set_bind_group(1, &tex.bind_group, &[]);
+        pass.set_bind_group(2, &gfx.object_bind_group, &[offset]);
+        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+    }
+}
+
 /// wgpu sprite 渲染器。
 ///
 /// 生命周期：`new` →（可选 `resize`）→ 每帧 `begin_frame` / `draw`* / `end_frame`。
@@ -776,6 +921,11 @@ pub struct Renderer {
     texture_layout: wgpu::BindGroupLayout,
     /// 所有 sprite 贴图共享同一个采样器，避免每张贴图新建一份（DX12 上限 2048 个采样器）。
     sprite_sampler: wgpu::Sampler,
+
+    /// 3D 持久 GPU 资源（管线、网格表、uniform 缓冲、screen depth）。
+    gfx3d: Gfx3d,
+    /// 本帧登记、`end_frame` 消费的 3D 提交；`begin_frame` 清空，capture 之后才清。
+    stage3d: Stage3d,
 
     /// 逻辑分辨率（游戏坐标的宽高）。
     ///
@@ -1038,6 +1188,10 @@ impl Renderer {
             ..Default::default()
         });
 
+        // 3D 子模块共享同一个 device / texture_layout / surface 格式；纹理布局来自
+        // 上面的 2D 贴图布局，故不会改变 2D 采样器或 2D 管线。
+        let gfx3d = Gfx3d::new(&device, &texture_layout, format);
+
         let renderer = Self {
             device,
             queue,
@@ -1050,6 +1204,8 @@ impl Renderer {
             globals_bind_group_layout: globals_layout,
             texture_layout,
             sprite_sampler,
+            gfx3d,
+            stage3d: Stage3d::new(),
             logical,
             view,
             fit_to_surface: true,
@@ -1415,6 +1571,112 @@ impl Renderer {
         n
     }
 
+    /// 上传一个静态 3D 网格（`TriangleList`、u32 索引），返回带代次的句柄。
+    ///
+    /// 顶点格式是 [`MeshVertex`]（位置/法线/UV，32 字节）；同一份顶点缓冲供本帧
+    /// 所有 3D 绘制复用，**不要每帧重建**。成功返回的句柄必须与 [`Self::free_mesh3d`]
+    /// 配对（或随 Renderer 析构回收）；`free_mesh3d` 只释放网格，不触碰贴图句柄。
+    ///
+    /// # 错误
+    ///
+    /// 空顶点、空索引、索引数不是 3 的倍数、索引越界或尺寸溢出时返回可读错误；
+    /// 失败不会留下半成品 GPU 资源，也没有副作用。
+    pub fn create_mesh3d(
+        &mut self,
+        vertices: &[MeshVertex],
+        indices: &[u32],
+    ) -> Result<MeshHandle, String> {
+        self.gfx3d
+            .create_mesh(&self.device, &self.queue, vertices, indices)
+    }
+
+    /// 释放一个 3D 网格。无效/过期/重复释放的句柄是幂等空操作；释放后旧句柄立即失效。
+    pub fn free_mesh3d(&mut self, handle: MeshHandle) {
+        self.gfx3d.free_mesh(handle);
+    }
+
+    /// 设置本帧 3D 相机（`begin_frame` 之后调用；下一帧 `begin_frame` 会清空）。
+    ///
+    /// 投影由 `view` / `fov_y_rad` / `near` / `far` 与当前**逻辑分辨率**的宽高比在
+    /// 渲染器内构造（见 [`Camera3d`]），因此屏幕与 capture 的投影始终一致，不随窗口比例变形。
+    pub fn set_camera3d(&mut self, camera: Camera3d) {
+        self.stage3d.camera = Some(camera);
+    }
+
+    /// 设置本帧 3D 平行光，最多使用前两条（[`crate::renderer3d::MAX_LIGHTS3D`]）。
+    ///
+    /// 超出两条的部分被静默截断（不 panic、不每帧打印日志）；少于两条时其余槽位按
+    /// 零光贡献处理。灯光在下一帧 `begin_frame` 清空，需要每帧重新设置。
+    pub fn set_lights3d(&mut self, lights: &[Light3d]) {
+        self.stage3d.set_lights(lights);
+    }
+
+    /// 登记一次本帧 3D 网格绘制：在 `begin_frame` 之后、`end_frame` 之前调用。
+    ///
+    /// 只是 CPU 入队，不立即开 pass；真正的 3D pass 在 `end_frame` 里先于 2D HUD 录制。
+    /// 本帧之外的调用、或失效的网格句柄会被忽略。`texture = None` 时自动取内部
+    /// 1×1 白纹理（[`Self::solid_texture`] 的同一份句柄，勿释放）。贴图在 `end_frame`
+    /// 时已失效的绘制会被跳过。
+    pub fn draw_mesh3d(&mut self, draw: MeshDraw) {
+        if self.frame.is_none() || !self.gfx3d.is_mesh_valid(draw.mesh) {
+            return;
+        }
+        let MeshDraw {
+            mesh,
+            texture,
+            model,
+            material,
+        } = draw;
+        let texture = match texture {
+            Some(id) => id,
+            None => self.solid_texture(),
+        };
+        self.stage3d.draws.push(StagedMeshDraw {
+            mesh,
+            texture,
+            model,
+            material,
+        });
+    }
+
+    /// 当前帧真正可画的 3D 绘制下标：有相机、网格句柄有效、贴图槽位仍有 GPU 资源。
+    fn active_3d_draws(&self) -> Vec<usize> {
+        if self.stage3d.camera.is_none() || self.stage3d.draws.is_empty() {
+            return Vec::new();
+        }
+        self.stage3d
+            .draws
+            .iter()
+            .enumerate()
+            .filter_map(|(index, draw)| {
+                if !self.gfx3d.is_mesh_valid(draw.mesh) {
+                    return None;
+                }
+                self.textures
+                    .get(draw.texture.0 as usize)
+                    .and_then(|tex| tex.as_ref())
+                    .is_some()
+                    .then_some(index)
+            })
+            .collect()
+    }
+
+    /// 写本帧 3D uniform 缓冲（frame + active object）。无有效 3D 时不碰 GPU 缓冲。
+    fn prepare_3d(&mut self) -> Option<Prepared3d> {
+        let active = self.active_3d_draws();
+        if active.is_empty() {
+            return None;
+        }
+        let wrote = self.gfx3d.prepare_frame(
+            &self.device,
+            &self.queue,
+            self.logical,
+            &self.stage3d,
+            &active,
+        );
+        wrote.then_some(Prepared3d { active })
+    }
+
     /// 开始一帧：拿交换链图像、建编码器、清空上帧的顶点。
     ///
     /// 返回 `false` 表示本帧没拿到图像（窗口最小化 / 交换链过期），
@@ -1423,6 +1685,7 @@ impl Renderer {
         // 上一帧没有 end_frame 就直接丢弃，避免状态泄漏
         self.vertices.clear();
         self.batches.clear();
+        self.stage3d.clear();
         self.frame = None;
 
         let surface_texture = match self.surface.get_current_texture() {
@@ -1430,6 +1693,8 @@ impl Renderer {
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
                 // 窗口尺寸变了 / 交换链失效：重配一次，下一帧再来
                 self.surface.configure(&self.device, &self.config);
+                // depth 与表面目标绑定；重配后让它失效，下一次真正画 3D 时再懒建。
+                self.gfx3d.invalidate_depth();
                 return false;
             }
             Err(_) => return false,
@@ -1592,7 +1857,7 @@ impl Renderer {
         }
     }
 
-    /// 结束一帧：写顶点、按批次绘制、提交并 present。
+    /// 结束一帧：写顶点/3D uniform、按需录 3D pass 与 2D pass、提交并 present。
     pub fn end_frame(&mut self) {
         let Some(FrameTarget {
             mut encoder,
@@ -1609,20 +1874,92 @@ impl Renderer {
                 .write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&self.vertices));
         }
 
+        // 3D uniform 必须先写完；screen depth 在真正有 3D 提交时才分配/重建。
+        let prepared3d = self.prepare_3d();
+        if prepared3d.is_some() {
+            let (width, height) = (self.config.width, self.config.height);
+            self.gfx3d.ensure_depth(&self.device, width, height);
+        }
+
+        // 可选的第一段：3D（color Clear + depth Clear）。viewport 与 2D 共用
+        // image_rect()，黑边与等比缩放同 2D 完全一致。
+        let mut drew_3d = false;
+        if let Some(prepared) = prepared3d.as_ref() {
+            let viewport = viewport_for_rect(
+                self.view.image_rect(),
+                self.config.width,
+                self.config.height,
+            );
+            if let (Some(viewport), Some(depth)) = (viewport, self.gfx3d.depth.as_ref()) {
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("rt-gfx 3d pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                // 背景：深灰蓝，方便看出透明区域的边缘
+                                load: wgpu::LoadOp::Clear(BACKGROUND_CLEAR),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(
+                            wgpu::RenderPassDepthStencilAttachment {
+                                view: &depth.view,
+                                depth_ops: Some(wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(1.0),
+                                    store: wgpu::StoreOp::Store,
+                                }),
+                                stencil_ops: None,
+                            },
+                        ),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    pass.set_viewport(
+                        viewport.x,
+                        viewport.y,
+                        viewport.w,
+                        viewport.h,
+                        0.0,
+                        1.0,
+                    );
+                    pass.set_scissor_rect(
+                        viewport.scissor_x,
+                        viewport.scissor_y,
+                        viewport.scissor_w,
+                        viewport.scissor_h,
+                    );
+                    record_3d_batches(
+                        &mut pass,
+                        &self.gfx3d,
+                        &self.textures,
+                        &self.stage3d,
+                        &prepared.active,
+                    );
+                }
+                drew_3d = true;
+            }
+        }
+
+        // 第二段（或唯一一段）：2D HUD / sprite。有 3D 时 Load 承接刚画的颜色；
+        // 无 3D 时 Clear，和旧版单 pass 路径逐字节相同。
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("rt-gfx pass"),
+                label: Some(if drew_3d {
+                    "rt-gfx 2d pass (after 3d)"
+                } else {
+                    "rt-gfx pass"
+                }),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        // 背景：深灰蓝，方便看出透明区域的边缘
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.05,
-                            g: 0.05,
-                            b: 0.07,
-                            a: 1.0,
-                        }),
+                        load: if drew_3d {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(BACKGROUND_CLEAR)
+                        },
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1630,32 +1967,7 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-
-            if !self.batches.is_empty() {
-                let mut cur_blend = BlendMode::Alpha;
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-
-                for batch in &self.batches {
-                    if batch.blend != cur_blend {
-                        cur_blend = batch.blend;
-                        let p = match cur_blend {
-                            BlendMode::Alpha => &self.pipeline,
-                            BlendMode::Additive => &self.additive_pipeline,
-                        };
-                        pass.set_pipeline(p);
-                    }
-                    if let Some(tex) = self
-                        .textures
-                        .get(batch.texture.0 as usize)
-                        .and_then(|o| o.as_ref())
-                    {
-                        pass.set_bind_group(1, &tex.bind_group, &[]);
-                        pass.draw(batch.range.clone(), 0..1);
-                    }
-                }
-            }
+            record_2d_batches(&mut pass, self, &self.globals_bind_group);
         }
 
         self.queue.submit(Some(encoder.finish()));
@@ -1668,7 +1980,7 @@ impl Renderer {
         // 1. surface texture 只带 `RENDER_ATTACHMENT`（见 `new` 里的
         //    `SurfaceConfiguration.usage`），**不能** `copy_texture_to_buffer`。
         //    要读回只能自己再渲染一张带 `COPY_SRC` 的离屏纹理。
-        // 2. 离屏那一遍用的是**同一份** `self.vertices` / `self.batches` ——
+        // 2. 离屏那一遍用的是**同一份** `self.vertices` / `self.batches` / `self.stage3d` ——
         //    也就是刚画到屏幕上、玩家这一帧真正看到的内容。放在
         //    `begin_frame` 之前或者让调用方自己重画，都会与屏幕上的那一帧
         //    存在时间差，截出来的图就**不能**当作「玩家看到了什么」的证据。
@@ -1681,6 +1993,8 @@ impl Renderer {
 
         self.vertices.clear();
         self.batches.clear();
+        // 3D 登记也必须在 capture 之后才清：capture 要靠它重放本帧的 3D pass。
+        self.stage3d.clear();
     }
 
     /// 请求「下一次 `end_frame` 顺手截一张图」。
@@ -1718,7 +2032,12 @@ impl Renderer {
         self.last_capture.take()
     }
 
-    /// 把当前这一帧的 `vertices` / `batches` 再渲染到一张离屏纹理并读回 CPU。
+    /// 把当前这一帧的 `vertices` / `batches` / `stage3d` 再渲染到一张离屏纹理并读回 CPU。
+    ///
+    /// 屏幕与 capture 共用 [`record_3d_batches`] / [`record_2d_batches`]；有 3D 时在
+    /// 与逻辑分辨率同尺寸的离屏 color 上再建一张 `Depth32Float`，先重放 3D pass
+    /// （viewport 铺满整个离屏画布），再以 color Load 重放 2D。无 3D 时保持旧的
+    /// 单 pass 2D 路径。`stage3d` 由调用方（`end_frame`）在 capture 返回之后才清空。
     ///
     /// 失败（建纹理/映射超时）返回 `None` 而不是 panic —— 诊断能力不该
     /// 因为显卡怪癖把整个游戏弄挂。
@@ -1797,6 +2116,68 @@ impl Renderer {
             }],
         });
 
+        // 3D uniform 按同一份 stage3d 再写一遍：屏幕帧已经 submit，所以这次写只会
+        // 影响下面的离屏 submit。depth 按 capture 的 logical 尺寸单独建，不碰 screen depth。
+        let prepared3d = self.prepare_3d();
+        let capture_depth = prepared3d
+            .as_ref()
+            .map(|_| DepthTarget::new(&self.device, w, h));
+        let mut drew_3d = false;
+        if let Some(prepared) = prepared3d.as_ref() {
+            let viewport = viewport_for_rect(Rect::new(0.0, 0.0, w as f32, h as f32), w, h);
+            if let (Some(depth), Some(viewport)) = (capture_depth.as_ref(), viewport) {
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("rt-gfx capture 3d pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                // 与 `end_frame` 的清屏色**必须**一致。
+                                load: wgpu::LoadOp::Clear(BACKGROUND_CLEAR),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(
+                            wgpu::RenderPassDepthStencilAttachment {
+                                view: &depth.view,
+                                depth_ops: Some(wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(1.0),
+                                    store: wgpu::StoreOp::Store,
+                                }),
+                                stencil_ops: None,
+                            },
+                        ),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    pass.set_viewport(
+                        viewport.x,
+                        viewport.y,
+                        viewport.w,
+                        viewport.h,
+                        0.0,
+                        1.0,
+                    );
+                    pass.set_scissor_rect(
+                        viewport.scissor_x,
+                        viewport.scissor_y,
+                        viewport.scissor_w,
+                        viewport.scissor_h,
+                    );
+                    record_3d_batches(
+                        &mut pass,
+                        &self.gfx3d,
+                        &self.textures,
+                        &self.stage3d,
+                        &prepared.active,
+                    );
+                }
+                drew_3d = true;
+            }
+        }
+
+        // 2D：无 3D 时 Clear（旧行为）；有 3D 时 Load 承接 3D 颜色，绝不二次清屏。
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rt-gfx capture pass"),
@@ -1806,12 +2187,11 @@ impl Renderer {
                     ops: wgpu::Operations {
                         // 与 `end_frame` 的清屏色**必须**一致，否则「这一屏
                         // 什么都没画」时截图会与屏幕颜色不同，误判成渲染缺失。
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.05,
-                            g: 0.05,
-                            b: 0.07,
-                            a: 1.0,
-                        }),
+                        load: if drew_3d {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(BACKGROUND_CLEAR)
+                        },
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1819,31 +2199,7 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-
-            if !self.batches.is_empty() {
-                let mut cur_blend = BlendMode::Alpha;
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &capture_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-                for batch in &self.batches {
-                    if batch.blend != cur_blend {
-                        cur_blend = batch.blend;
-                        let p = match cur_blend {
-                            BlendMode::Alpha => &self.pipeline,
-                            BlendMode::Additive => &self.additive_pipeline,
-                        };
-                        pass.set_pipeline(p);
-                    }
-                    if let Some(tex) = self
-                        .textures
-                        .get(batch.texture.0 as usize)
-                        .and_then(|o| o.as_ref())
-                    {
-                        pass.set_bind_group(1, &tex.bind_group, &[]);
-                        pass.draw(batch.range.clone(), 0..1);
-                    }
-                }
-            }
+            record_2d_batches(&mut pass, self, &capture_bind_group);
         }
 
         encoder.copy_texture_to_buffer(
@@ -1900,6 +2256,8 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+        // surface 尺寸变了：screen depth 不能沿用旧尺寸，下一次 3D 帧懒重建。
+        self.gfx3d.invalidate_depth();
         self.refresh_view();
         self.write_globals();
     }
@@ -3973,6 +4331,393 @@ mod tests {
         assert!(
             guard_at < write_at && update.contains("if self.upload_cache.is_cached(id) {\n            return false;\n        }"),
             "缓存句柄的 update_texture 必须在写入之前返回 false"
+        );
+    }
+
+    #[test]
+    fn viewport_for_rect_matches_letterbox_and_capture_rects() {
+        // 1920×1080：4:3 画面居中 1440×1080，左右各 240。
+        let vp = viewport_for_rect(
+            ViewTransform::letterbox(640, 480, 1920, 1080).image_rect(),
+            1920,
+            1080,
+        )
+        .expect("1080p 的 image_rect 应有效");
+        assert_eq!((vp.x, vp.y, vp.w, vp.h), (240.0, 0.0, 1440.0, 1080.0));
+        assert_eq!((vp.scissor_x, vp.scissor_y, vp.scissor_w, vp.scissor_h), (240, 0, 1440, 1080));
+        // 640×480 窗口：铺满，无偏移。
+        let vp = viewport_for_rect(
+            ViewTransform::letterbox(640, 480, 640, 480).image_rect(),
+            640,
+            480,
+        )
+        .unwrap();
+        assert_eq!((vp.x, vp.y, vp.w, vp.h), (0.0, 0.0, 640.0, 480.0));
+        // capture：离屏纹理就是逻辑分辨率，viewport 必须铺满整个目标。
+        let vp = viewport_for_rect(Rect::new(0.0, 0.0, 640.0, 480.0), 640, 480).unwrap();
+        assert_eq!((vp.x, vp.y, vp.w, vp.h), (0.0, 0.0, 640.0, 480.0));
+        assert_eq!((vp.scissor_x, vp.scissor_y, vp.scissor_w, vp.scissor_h), (0, 0, 640, 480));
+        // 高度为奇数留下 0.5 黑边：带小数的 viewport 仍合法，scissor 覆盖它且不越界。
+        let vp = viewport_for_rect(
+            ViewTransform::letterbox(640, 480, 1280, 961).image_rect(),
+            1280,
+            961,
+        )
+        .unwrap();
+        assert!((vp.y - 0.5).abs() < 1e-6);
+        assert_eq!(vp.scissor_y, 0);
+        assert_eq!(vp.scissor_y + vp.scissor_h, 961);
+        assert!(vp.scissor_x + vp.scissor_w <= 1280);
+        // 零面积 / 越界 rect 不产生非法 viewport。
+        assert!(viewport_for_rect(Rect::new(0.0, 0.0, 0.0, 10.0), 640, 480).is_none());
+        assert!(viewport_for_rect(Rect::new(-100.0, 0.0, 50.0, 10.0), 640, 480).is_none());
+        // identity（历史兼容）模式把 rect 裁到表面内，至少不会向 wgpu 提交越界参数。
+        let vp = viewport_for_rect(Rect::new(0.0, 0.0, 640.0, 480.0), 320, 240).unwrap();
+        assert_eq!((vp.x, vp.y, vp.w, vp.h), (0.0, 0.0, 320.0, 240.0));
+    }
+
+    #[test]
+    fn renderer_3d_pass_and_capture_wiring_source_guard() {
+        fn body<'a>(src: &'a str, header: &str) -> &'a str {
+            let start = src
+                .find(header)
+                .unwrap_or_else(|| panic!("renderer.rs 缺少 {header}"));
+            let rest = &src[start..];
+            let end = rest
+                .find("\n    }\n")
+                .unwrap_or_else(|| panic!("找不到 {header} 的方法体结尾"));
+            &rest[..end]
+        }
+        let src = include_str!("renderer.rs");
+
+        // begin_frame：清 3D staging；交换链重配后使 depth 失效。
+        let begin = body(src, "pub fn begin_frame(&mut self) -> bool");
+        assert!(begin.contains("self.stage3d.clear()"), "begin_frame 必须清本帧 3D 提交");
+        assert!(
+            begin.contains("self.gfx3d.invalidate_depth()"),
+            "Outdated/Lost 后必须让 depth 失效"
+        );
+        let resize = body(src, "pub fn resize(&mut self, width: u32, height: u32)");
+        assert!(
+            resize.contains("self.gfx3d.invalidate_depth()"),
+            "resize 后必须让 depth 失效"
+        );
+
+        // end_frame：可选 3D pass 先录；2D 用 Load 承接；无 3D 时仍 Clear。
+        let end = body(src, "pub fn end_frame(&mut self)");
+        let prepare = end.find("let prepared3d = self.prepare_3d();").expect("必须先准备 3D");
+        let color_clear_3d = end
+            .find("load: wgpu::LoadOp::Clear(BACKGROUND_CLEAR)")
+            .expect("3D pass 的 color 必须 Clear");
+        let depth_clear = end
+            .find("load: wgpu::LoadOp::Clear(1.0)")
+            .expect("depth 必须 Clear(1.0)");
+        let d3 = end.find("record_3d_batches(").expect("必须录制 3D draw");
+        let d2 = end
+            .find("record_2d_batches(&mut pass, self, &self.globals_bind_group)")
+            .expect("必须录制 2D draw");
+        assert!(prepare < color_clear_3d && color_clear_3d < depth_clear && depth_clear < d3);
+        assert!(d3 < d2, "3D 必须先于 2D HUD");
+        assert!(
+            end.contains("load: if drew_3d {\n                            wgpu::LoadOp::Load\n                        } else {\n                            wgpu::LoadOp::Clear(BACKGROUND_CLEAR)\n                        }"),
+            "有 3D 时 2D 必须 Load；无 3D 时必须保留旧 Clear 路径"
+        );
+        let submit = end.find("self.queue.submit(Some(encoder.finish()))").expect("提交");
+        let present = end.find("surface.present()").expect("present");
+        let capture = end.find("self.capture_frame_offscreen()").expect("capture");
+        let stage_clear = end.find("self.stage3d.clear()").expect("capture 后清 stage3d");
+        assert!(submit < present && present < capture && capture < stage_clear);
+        assert!(
+            end.find("self.vertices.clear()").unwrap() < stage_clear,
+            "顶点与 3D staging 都应在 capture 后清"
+        );
+
+        // capture：也先 prepare 3D、用 logical 尺寸 depth、重放 3D，再 Load 录 2D。
+        let cap = body(src, "fn capture_frame_offscreen(&mut self) -> Option<CapturedFrame>");
+        assert!(cap.contains("let prepared3d = self.prepare_3d();"));
+        assert!(cap.contains("DepthTarget::new(&self.device, w, h)"));
+        let cap_d3 = cap.find("record_3d_batches(").expect("capture 也必须重放 3D");
+        let cap_d2 = cap
+            .find("record_2d_batches(&mut pass, self, &capture_bind_group)")
+            .expect("capture 也必须重放 2D");
+        assert!(cap_d3 < cap_d2, "capture 的 3D 必须在 2D 之前");
+        assert!(
+            cap.contains("load: if drew_3d {\n                            wgpu::LoadOp::Load\n                        } else {\n                            wgpu::LoadOp::Clear(BACKGROUND_CLEAR)\n                        }"),
+            "capture 有 3D 时 Load，无 3D 时保留旧 Clear"
+        );
+        // 旧的 capture 内联 2D 循环必须已被共享函数取代（避免两条路径漂移）。
+        assert!(!cap.contains("pass.set_vertex_buffer(0, self.vertex_buffer.slice(..))"));
+
+        // 3D 方法存在且只登记、不直接开 pass（on_frame 拿不到 encoder）。
+        let draw = body(src, "pub fn draw_mesh3d(&mut self, draw: MeshDraw)");
+        assert!(draw.contains("self.stage3d.draws.push("));
+        assert!(!draw.contains("begin_render_pass"));
+        assert!(src.contains("pub fn create_mesh3d("));
+        assert!(src.contains("pub fn free_mesh3d("));
+        assert!(src.contains("pub fn set_camera3d("));
+        assert!(src.contains("pub fn set_lights3d("));
+    }
+
+    #[test]
+    fn gpu_3d_pipeline_renders_lit_textured_triangle() {
+        use crate::math3d::Mat4;
+        use crate::renderer3d::{Camera3d, Light3d, Material3d, MeshVertex};
+
+        // 离屏无窗口设备（与本文件既有 GPU 测试同一模式；无适配器时跳过）。
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::default(),
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            }))
+        else {
+            eprintln!("跳过：这台机器没有可用 GPU 适配器");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("rt-gfx 3d test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::default(),
+            },
+            None,
+        ))
+        .expect("请求设备失败");
+
+        const W: u32 = 32;
+        const H: u32 = 32;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+
+        let color = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("3d test color"),
+            size: wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // 1×1 白贴图（真实路径里由 solid_texture / upload 提供，这里直接建等价资源）。
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("3d test white"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[255, 255, 255, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("3d test texture layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let tex_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("3d test texture bind"),
+            layout: &tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let textures = vec![Some(GpuTexture {
+            bind_group: tex_bind,
+            width: 1,
+            height: 1,
+            _texture: tex,
+            _view: tex_view,
+        })];
+
+        // 真正的 Gfx3d：同一套管线/布局/深度逻辑，直接做无窗口 GPU 出图验证。
+        let mut gfx = Gfx3d::new(&device, &tex_layout, format);
+        let vertex = |x: f32, y: f32, z: f32| MeshVertex {
+            position: [x, y, z],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.5, 0.5],
+        };
+        let vertices = [vertex(-2.0, -2.0, 2.0), vertex(2.0, -2.0, 2.0), vertex(0.0, 2.0, 2.0)];
+        let mesh = gfx
+            .create_mesh(&device, &queue, &vertices, &[0, 1, 2])
+            .expect("创建测试网格失败");
+        assert!(gfx.is_mesh_valid(mesh));
+
+        let camera = Camera3d::new(Mat4::IDENTITY, 60.0_f32.to_radians(), 1.0, 100.0);
+        // direction 是光传播方向：-Z 表示从相机一侧照向 +Z，法线 +Z 的 N·L=1。
+        // diffuse 用绿色验证 Lambert，ambient 用 (0.2,0,0.2) 验证环境项。
+        let light = Light3d {
+            direction: [0.0, 0.0, -1.0],
+            diffuse: [0.0, 1.0, 0.0],
+            specular: [0.0; 3],
+            ambient: [0.2, 0.0, 0.2],
+        };
+        let material = Material3d {
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            ambient: [1.0, 1.0, 1.0],
+            lighting: true,
+            ..Material3d::default()
+        };
+        let mut stage = Stage3d::new();
+        stage.camera = Some(camera);
+        stage.set_lights(&[light]);
+        stage.draws.push(StagedMeshDraw {
+            mesh,
+            texture: TextureId(0),
+            model: Mat4::IDENTITY,
+            material,
+        });
+        let active = [0_usize];
+        assert!(gfx.prepare_frame(&device, &queue, (W, H), &stage, &active));
+        let depth = DepthTarget::new(&device, W, H);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("rt-gfx 3d gpu test"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rt-gfx 3d test pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth.view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_viewport(0.0, 0.0, W as f32, H as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, W, H);
+            record_3d_batches(&mut pass, &gfx, &textures, &stage, &active);
+        }
+        let unpadded = W * 4;
+        let padded = unpadded.div_ceil(256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("3d test readback"),
+            size: u64::from(padded) * u64::from(H),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &color,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(H),
+                },
+            },
+            wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::Maintain::Wait);
+        let data = slice.get_mapped_range();
+        let rgba = strip_row_padding(&data, padded, unpadded, H);
+        drop(data);
+        readback.unmap();
+        let pixel = |x: u32, y: u32| {
+            let i = ((y * W + x) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        let center = pixel(W / 2, H / 2);
+        assert!(
+            center[1] > 200,
+            "中心像素应有绿色 Lambert 贡献，实际 {center:?}"
+        );
+        assert!(
+            (30..=80).contains(&center[0]),
+            "ambient 红分量应约为 0.2*255，实际 {center:?}"
+        );
+        assert!(
+            (30..=80).contains(&center[2]),
+            "ambient 蓝分量应约为 0.2*255，实际 {center:?}"
+        );
+        assert!(center[3] >= 250, "不透明三角形 alpha 应接近 255: {center:?}");
+        let corner = pixel(0, 0);
+        assert!(
+            corner[0] < 5 && corner[1] < 5 && corner[2] < 5,
+            "三角形外应保留清屏黑色，实际 {corner:?}"
         );
     }
 }

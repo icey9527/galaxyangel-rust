@@ -91,17 +91,23 @@ pub mod clock;
 /// 单独一个文件是为了「发正式版时能整块删掉」，见模块文档。
 pub mod debug_trace;
 pub mod input;
+pub mod math3d;
 pub mod renderer;
+pub mod renderer3d;
 pub mod repeat;
 pub mod window;
 
 pub use clock::{AutoPageSpeed, AutoPageTimer, Deadline};
 pub use input::{to_game_coords, InputEvent, Viewport};
+pub use math3d::Mat4;
 pub use repeat::{KeyRepeat, RepeatKey, REPEAT_DELAY_MS, REPEAT_INTERVAL_MS};
 pub use renderer::{
     upload_cache_bytes, BlendMode, CapturedFrame, Rect, ReleaseOutcome, RenderError, Renderer,
     TextureId, UploadCache, Vertex, ViewTransform, DEFAULT_UPLOAD_CACHE_MAX_BYTES,
     DEFAULT_UPLOAD_CACHE_MAX_ENTRIES,
+};
+pub use renderer3d::{
+    Camera3d, Light3d, Material3d, MeshDraw, MeshHandle, MeshVertex, MAX_LIGHTS3D,
 };
 pub use window::{App, FrameFn, InputFn, SetupFn, SpriteDraw};
 

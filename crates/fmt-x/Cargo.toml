@@ -1,0 +1,14 @@
+[package]
+name = "fmt-x"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "SLG 3D 首里程碑只读数据层：DirectX .x（xof 0303bin 静态网格子集）/ .mox 薄 schema / 24bpp BMP 解码（docs/180）"
+
+[dependencies]
+fmt-tbl.workspace = true
+
+[dev-dependencies]
+# 仅测试用：从真实 IPF 容器按文件名读字节（tests/real_data.rs），不落盘。
+fmt-hub.workspace = true

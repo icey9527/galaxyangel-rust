@@ -347,6 +347,7 @@ dependencies = [
  "fmt-slg",
  "fmt-tan",
  "fmt-tbl",
+ "fmt-x",
  "nametable",
  "rt-gfx",
  "rt-rat-scene",
@@ -513,6 +514,14 @@ name = "fmt-tbl"
 version = "0.1.0"
 dependencies = [
  "fmt-hub",
+]
+
+[[package]]
+name = "fmt-x"
+version = "0.1.0"
+dependencies = [
+ "fmt-hub",
+ "fmt-tbl",
 ]
 
 [[package]]
