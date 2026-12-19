@@ -33,12 +33,12 @@
 
 - 三次都 **PASS**（0111 两路：Advance，617 帧/5 图；0121：Result，361 帧/6 图）；`[SLG-3D]` 首行：
   - 0111：`真实 3D 已接：单位实例 19（AW 6 + EF 13），背景小行星 30 实例（3 组，aa 帧矩阵，未含随机缩放/公转），模型 10，draws 23，展开顶点 53691，三角 17897；相机=…`
-  - 0121：单位 21（AW 9 + EF 12），背景小行星 **160** 实例（3 组），模型 14，其余计数见最终日志 `_tmp/slg_sandbox_final_bg_0121.log`。
+  - 0121（最终 release 复验）：`单位实例 21（AW 9 + EF 12），背景小行星 160 实例（3 组，aa 帧矩阵，未含随机缩放/公转），模型 14，draws 37，展开顶点 178902，三角 59634；相机=原版 cam1 首帧最小实现（焦点 MU201，yaw=-134° pitch=-13° distance=700…）`，**无小行星 warning**。
 - **正常 cam1（0111）**：`slg_0111_01_waiting.png` sha256 `63af084bae35c29effdb717899b26ae7d92fd4cc448c323aa45452eae777c055` —— 与 docs/184 的 `6ff28bc3…` 仅差右下文案（「cam1 首帧」→「真实模型」），舰体/小行星/灯光/相机位置完全一致；`03_mid` 同样只差该处。
   - 原因（A，由 aa 帧世界平移计算）：所有小行星中心距 MU103 ≥5912 世界单位，cam1 机位在 MU103 旁 523 单位、fovY 30°、焦点紧贴 MU103（舰体约 500 单位）；小行星模型半径最大约 2500（ob80A），最近的 ast03_07 在 MU103 下方 −5699、ob82A 半径约 640 → 首帧视野内看不到小行星（并非没加载；见 cam2 图与测试）。
 - **cam2 调试（0111）**：`_tmp/slg_shots_bg2_cam2/slg_0111_01_waiting.png` sha256 `644b4c0e…`（最终脚本版见 §4）；**目视**：黑底星域散布约 30 个真实贴图小行星（灰褐/蓝灰岩石，近大远小；上方中央一块 ob80 大岩石、左侧/右侧/底部多块 ob81/ob82…），透视/朝向/相互位置来自真实 aa 帧矩阵与真实网格；上下仍是 M1 占位护栏条（标题「SLG M1 占位 · mp01_1_1 · 真实 3D 背景」、底部提示条、右下「3D: 真实模型 · au 帧 · Light 方向」）。
   - cam2 初值下 19 艘单位舰船位于 12k~40k 远处、每个只有几像素到 1~2 像素（在星域中几乎不可辨）；这张图只用于验证背景场景数据/渲染；不代表原版 cam2 正式状态（正常路径不启用）。
-- **0x0121**：`slg_0121_01_waiting.png` sha256 `6437b029…`（待 160 修正版最终重建后再核对；首帧焦点 MU201 近景不显示小行星，但日志显示 160 实例已加载、无小行星 warning）；胜利后仍进既有 2D 结算画面。
+- **0x0121**：`slg_0121_01_waiting.png` sha256 `6437b029c1bbc24250ec13e069c247d3b689a024f1b224195be65976ebcd3eed`（修正上限后最终重建版与手建版一致；首帧焦点 MU201 近景不显示小行星，但日志显示 160 实例已加载、无小行星 warning）；胜利后仍进既有 2D 结算画面。
 
 ## 2. 数据/公式依据
 
@@ -65,6 +65,6 @@
 - 代码：`apps/desktop/src/modes/slg/real3d.rs`（场景背景 + cam2 调试加载 + 2 条真实资产单测）、`apps/desktop/src/modes/slg/render.rs`（右下文案）、`apps/desktop/src/modes/slg/scene.rs`（`cam2_debug` + `#[cfg(feature="debug-tools")] debug_set_camera_cam2`）、`apps/desktop/src/modes/debug/slg.rs` + `debug/mod.rs`（`--camera cam1|cam2` 解析/help/测试）。
 - 测试：`_tmp/slg_bg_full_tests2.log`（1591 passed / 0 failed / 10 ignored，59.12s）。
 - 真机日志（手建 03:1x）：`_tmp/slg_sandbox_bg2_{cam1,cam2,0121_cam1}.log`；图：`_tmp/slg_shots_bg2_{cam1,cam2,0121_cam1}/`（旧文案/旧计数版，cam1 waiting `63af084b…`、cam2 waiting `644b4c0e…`、0121 waiting `6437b029…`）。
-- 最终 release：`<待最终构建/复验后补>`。
+- 最终 release：`tools/build_release.ps1` 重建 exe（2026-12-20 **03:23:36**，9,569,280 B，脚本确认「比最后一次改动新」；`_tmp/slg_bg_build_release_script.log`）；最终 exe 复跑三条路径全 PASS：`0111 cam1` 617帧/5图（waiting `63af084b…`）、`0111 cam2` 617帧/5图（waiting `644b4c0e…`）、`0121 cam1` 361帧/6图（waiting `6437b029…`），与手建 release 哈希完全一致；日志 `_tmp/slg_sandbox_final_bg_{0111_cam1,0111_cam2,0121_cam1}.log`，图 `_tmp/slg_shots_final_bg_*/`。
 - 第三向审计：`tools/verify/check_third_direction.py --strict` 已无未登记环境变量（`GA_SLG_CAM` 删除；`--camera` 为 debug-tools CLI 参数）；其余历史未登记项见脚本既有输出（不属本批）。
 - 下一批（p3d 剩余 / p3f）：小行星随机量/公转与 LOD、行星公告板 DDS + billboard、CFlare/ob41/ob01/hk 取证；原版 HUD `SLGF_32` 布局/输入（子代理 `rev-slg-hud` 取证中，预计 `docs/185`），随后实现真实 HUD 与 cam 输入控制。
