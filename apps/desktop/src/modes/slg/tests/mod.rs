@@ -423,6 +423,9 @@ fn dt_smoothing_clamps_long_frames() {
     let Some(mut s) = start_real(0x0111) else {
         return;
     };
+    // docs/177 §4.6：进场景先冻结等第一条指令；dt 环测试用 Esc「不下令直接开打」放行 tick
+    //（Cancel 不写入 dt 环，时间轴与改前完全一致）。
+    s.handle(InputEvent::Cancel);
 
     // 第 1 帧：环里只有 1 个 1.0 → 均值 1/16 = 0.0625（小于 0.16，不钳）。
     let t0 = s.timer_remaining();
@@ -463,6 +466,7 @@ fn dt_smoothing_clamps_long_frames() {
     let Some(mut s2) = start_real(0x0111) else {
         return;
     };
+    s2.handle(InputEvent::Cancel); // 放行 tick（不下令开打，不改 dt 环）
     let mut expected = 0.0f32;
     for k in 1..=16u32 {
         let before = s2.timer_remaining();
@@ -490,6 +494,7 @@ fn dt_smoothing_clamps_long_frames() {
     let Some(mut s3) = start_real(0x0111) else {
         return;
     };
+    s3.handle(InputEvent::Cancel); // 放行 tick（不下令开打，不改 dt 环）
     let mut clamped = 0u32;
     for k in 1..=16u32 {
         let before = s3.timer_remaining();
@@ -673,6 +678,72 @@ fn confirm_and_click_both_lead_to_victory() {
     }
 }
 
+/// docs/177 §4.6（2026-12-20 真机反馈修正）：进 SLG 后先冻结在 frame 0 等玩家第一条指令；
+/// **不再**一进场景就自动开打（旧行为：转场吞掉的点击不算数 → 2.5s 后 MU103 阵亡 → GameOver
+/// → 回标题）。Confirm 后才开始走 dt/开火/计时，并约 9.5s 全歼。
+#[test]
+fn entry_waits_for_first_command_before_battle_clock_runs() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert!(scene.awaiting_order(), "进场景应冻结等待第一条指令");
+    assert!(scene.busy(), "等待指令期间 busy 仍为 true（宿主帧循环/画面保活）");
+    let t0 = scene.timer_remaining();
+    let hp0: Vec<i64> = scene.units().iter().map(|u| u.hp).collect();
+    let frames0 = scene.frame_count();
+    for _ in 0..(60 * 30) {
+        scene.tick(1.0 / 60.0);
+    }
+    assert!(scene.awaiting_order(), "无输入 30s 仍停在等待指令");
+    assert_eq!(scene.frame_count(), frames0, "等待期间 tick 不推进 frame");
+    assert!(scene.last_code().is_none(), "等待期间不判定（不再自动 2.5s 全灭）");
+    assert!((scene.timer_remaining() - t0).abs() < 1e-6, "等待期间计时不扣");
+    assert_eq!(
+        scene.units().iter().map(|u| u.hp).collect::<Vec<_>>(),
+        hp0,
+        "等待期间 HP 不变"
+    );
+    assert_eq!(scene.take_outcome(), None);
+    assert!(scene.summary().contains("等待指令"), "summary 丹出等待态与提示");
+    assert!(scene.summary().contains("Enter/左键"), "summary 必须写明开打键");
+    assert!(scene.summary().contains("Esc"), "summary 必须写明 Esc 不下令开打");
+
+    // 第一条指令（Confirm）→ 开打：frame 走、计时扣，约 9.5s 全歼 → Advance。
+    scene.handle(InputEvent::Confirm);
+    assert!(!scene.awaiting_order(), "Confirm 应解除等待冻结");
+    scene.tick(1.0 / 60.0);
+    assert!(scene.frame_count() > frames0, "开打后 tick 才推进 frame");
+    assert!(scene.timer_remaining() < t0, "开打后计时才递减");
+    let (outcome, frames) = run_until_outcome(&mut scene, 900 * 60 + 600);
+    assert_eq!(outcome, Some(SlgOutcome::Advance));
+    assert_eq!(scene.last_code(), Some(1));
+    assert!(frames < 60 * 30, "下令后 30s 内应全歼，frames={frames}");
+}
+
+/// docs/177 §4.6：Esc（Cancel）在等待态 = 不下令直接开打（M1 占位，用于在真机上观察
+/// GameOver 占位）；不改 AW 命令（仍全待机）；开打后再按 Esc 是 no-op。
+#[test]
+fn cancel_starts_battle_without_orders_and_ends_in_gameover_placeholder() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.handle(InputEvent::Cancel);
+    assert!(!scene.awaiting_order(), "Esc 应解除等待冻结");
+    for u in scene.units().iter().filter(|u| u.is_aw()) {
+        assert_eq!(u.order, ORDER_IDLE, "Esc 不下令：AW 仍是待机");
+        assert_eq!(u.target_mu, None, "Esc 不下令：AW 仍无目标");
+    }
+    scene.tick(1.0 / 60.0);
+    assert!(scene.frame_count() > 0, "Esc 开打后 tick 推进");
+    let (outcome, frames) = run_until_outcome(&mut scene, 900 * 60 + 600);
+    assert_eq!(outcome, Some(SlgOutcome::GameOver), "不下令开打 → GameOver 占位");
+    assert_eq!(scene.last_code(), Some(7), "MU103 阵亡 → code 7");
+    assert!(frames < 60 * 30, "约 2.6s 全灭，frames={frames}");
+    // 已判定后 Esc 是 no-op、不 panic、不改 outcome。
+    scene.handle(InputEvent::Cancel);
+    assert_eq!(scene.take_outcome(), None);
+}
+
 // ============================================================================
 // 5. 不攻击 → 旗舰 MU103 被击毁 → code 7 → GameOver；超时 code 6；#210 → code 5
 // ============================================================================
@@ -682,6 +753,9 @@ fn no_attack_flagship_dies_or_timeout_gives_gameover() {
     let Some(mut scene) = start_real(0x0111) else {
         return;
     };
+    // docs/177 §4.6：进场景默认冻结等第一条指令；Esc = 不下令直接开打（M1 占位）才能
+    // 观察「AW 全待机被 EF 打光 → code 7 → GameOver」。
+    scene.handle(InputEvent::Cancel);
     // 不调 issue_all_attack / handle：AW 全待机，EF 按初始「攻击」任务开火并按 M1 占位规则重选目标。
     let mut frames = 0u32;
     let mut outcome = None;
@@ -726,6 +800,7 @@ fn timeout_with_220_on_gives_code6_gameover_while_flagship_alive() {
     let Some(mut scene) = start_real(0x0111) else {
         return;
     };
+    scene.handle(InputEvent::Cancel); // 放行 tick（不下令开打）
     scene.force_timer_for_test(0.0);
     scene.tick(1.0 / 60.0);
     assert_eq!(scene.last_code(), Some(6), "时间到且 #220=ON、#210=OFF → code 6");
@@ -757,6 +832,7 @@ fn timeout_with_210_on_and_220_off_gives_code5_victory() {
     let Some(mut scene) = start_real(0x0111) else {
         return;
     };
+    scene.handle(InputEvent::Cancel); // 放行 tick（不下令开打）
     scene.set_rule_for_test(|r| {
         r.timeout_win = true;
         r.timeout_lose = false;
@@ -790,6 +866,7 @@ fn mp01_2_1_no_attack_flagship_dies_code7_gameover() {
     let Some(mut scene) = start_real(0x0121) else {
         return;
     };
+    scene.handle(InputEvent::Cancel); // 放行 tick（不下令开打）
     let mut frames = 0u32;
     let mut outcome = None;
     while frames < 900 * 60 + 600 {
@@ -885,12 +962,15 @@ fn handle_confirm_and_click_issue_attack_other_events_ignored() {
     let Some(mut scene) = start_real(0x0111) else {
         return;
     };
-    // 先喂非 Confirm/Click 的全部事件：命令/目标/日志不变，不 panic。
+    // 先喂除 Confirm/Click（开打）与 Cancel（不下令开打）之外的全部事件：命令/目标/日志不变，不 panic。
     let log_seq_before = scene.logs();
     let orders_before: Vec<u8> = scene.units().iter().map(|u| u.order).collect();
     let targets_before: Vec<Option<String>> = scene.units().iter().map(|u| u.target_mu.clone()).collect();
     for ev in &events {
-        if matches!(ev, InputEvent::Confirm | InputEvent::Click { .. }) {
+        if matches!(
+            ev,
+            InputEvent::Confirm | InputEvent::Cancel | InputEvent::Click { .. }
+        ) {
             continue;
         }
         scene.handle(*ev);
@@ -905,6 +985,7 @@ fn handle_confirm_and_click_issue_attack_other_events_ignored() {
         scene.units().iter().map(|u| u.target_mu.clone()).collect::<Vec<_>>(),
         targets_before
     );
+    assert!(scene.awaiting_order(), "喂被忽略的事件后仍在等待第一条指令");
 
     // Confirm：全军攻击。
     scene.handle(InputEvent::Confirm);
@@ -915,9 +996,12 @@ fn handle_confirm_and_click_issue_attack_other_events_ignored() {
         assert!(scene.units().iter().any(|v| !v.is_aw() && v.alive && v.mu_id == t));
     }
     let log_after_confirm = scene.logs().len();
-    // 再喂非 Confirm/Click：不应增加日志（已下令后仍是同一命令集合）。
+    // 再喂除 Confirm/Click 外的全部事件（含 Cancel：已开打后是 no-op）：不应增加日志。
     for ev in &events {
-        if matches!(ev, InputEvent::Confirm | InputEvent::Click { .. }) {
+        if matches!(
+            ev,
+            InputEvent::Confirm | InputEvent::Cancel | InputEvent::Click { .. }
+        ) {
             continue;
         }
         scene.handle(*ev);
@@ -1054,7 +1138,7 @@ fn placeholder_sprites_upload_update_and_release_is_idempotent_without_gpu() {
 
     // update 失败 → free 旧 + upload 新（不泄漏旧句柄）。
     sink.fail_update = true;
-    scene.handle(InputEvent::Cancel); // 不改变签名；用 tick 改计时
+    scene.handle(InputEvent::Cancel); // 已开打：Cancel 是 no-op；用 tick 改计时
     for _ in 0..60 {
         scene.tick(1.0 / 60.0);
     }

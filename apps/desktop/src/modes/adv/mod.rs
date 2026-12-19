@@ -1341,7 +1341,7 @@ fn truncate_for_log(text: &str, max: usize) -> String {
 fn exit_target_hint(n: u8) -> &'static str {
     match n {
         1 => "该去 map（director 5）—— 已实现（M1，docs/137）：\\Exit(1) → MapScene（舰内游走）",
-        2 => "该去 slg（director 2）—— 本移植没有 slg 场景",
+        2 => "该去 slg（director 2）—— 已实现 M1 开发占位（docs/177）：\\Exit(2) → SlgScene（等待指令→全军攻击）→ 胜回 ADV / 结算，负回标题占位",
         3 => "该去 adv（director 1）—— 代码默认分支，数据里 0 次",
         4 => "该回标题（director 8）—— 已接线 pdscr03 确认后淡 BGM + 清栈",
         5 => "该播过场后进下一章（director 6 / eyecatch）",
@@ -7853,8 +7853,8 @@ impl AdvScene {
         // 是整段片尾），所以必须继续问驱动要下一屏 —— 否则那些内容又丢了。
         //
         // ★ 2026-12：`n == 5` 已接上**全屏 eyecatch**（见本分支与
-        // [`eyecatch_scene`]）。`n == 1 / 2` 的 director（type 5 `map` /
-        // type 2 `slg`）本仓没有实现，仍只报告、继续按 ADV 推进（不造假场景）。
+        // [`eyecatch_scene`]）。`n == 1` → map（docs/137）；`n == 2` → SLG M1 开发占位
+        // （docs/177，起不来才退回旧行为继续按 ADV 推进，不造假场景）。
         if let adv_driver::Advance::Exit { n } = adv {
             println!("  [章节] \\Exit({n}) → {}", exit_target_hint(n));
             // ★ 2026-12-17（docs/136 §B / docs/137）：`\Exit(1)` → 原版 director type 5 = 舰内游走
@@ -27218,7 +27218,9 @@ mod slg_m1_integration_tests {
         let Some(mut scene) = start_exit2_scene(104, 273) else { return };
         scene.advance();
         assert!(scene.slg.is_some());
-        // 不下令：EF 按初始「攻击 MU100」约 2.6s 打完全部 AW（含 MU103）→ code 7 → GameOver。
+        // docs/177 §4.6（真机反馈修正）：进场景默认冻结等第一条指令；Esc = 不下令直接开打。
+        // 不下令（Esc 后）：EF 按初始「攻击 MU100」约 2.6s 打完全部 AW（含 MU103）→ code 7 → GameOver。
+        scene.handle(InputEvent::Cancel);
         let mut n = 0;
         while scene.slg.is_some() && n < 60 * 60 {
             scene.tick(1.0 / 60.0);
@@ -27230,5 +27232,49 @@ mod slg_m1_integration_tests {
         assert!(scene.title_requested || scene.exit_handle.is_requested(), "type 17 占位：交还宿主（回标题/干净退出）");
         assert_eq!(scene.driver.save_mirror().blob_u32(19), 0, "失败不回写累计得分");
         assert_eq!(scene.driver.save_mirror().blob_u32(21), 0, "失败不回写累积击坠");
+    }
+
+    /// **2026-12-20 真机日志回归**：真实窗口里转场时的点击/回车被 ADV「转场中暂不推进」吞掉，
+    /// 进 SLG 后如果立刻自动开跑，玩家还没按就 2.5s 全灭回标题。修正后：无输入时
+    /// `AdvScene::tick` 只推进宿主帧循环、SLG 冻结在等待态（`slg` 仍在、不跳章、不回标题、计时不扣）；
+    /// 玩家在 SLG 画面内按 Enter/左键后才全军攻击并开打，胜后回 ADV。
+    #[test]
+    fn exit_2_waits_for_a_real_command_instead_of_auto_gameover_after_transition_click() {
+        let Some(mut scene) = start_exit2_scene(104, 273) else { return };
+        let name_before = scene.driver.script_name().to_owned();
+        // 转场里的点击被 ADV 拒绝、没带进 SLG：这就是真机日志的现场（scene 还没进 SLG）。
+        assert!(scene.slg.is_none());
+        scene.handle(InputEvent::Confirm); // 首屏「BEFORE」未到 Exit：Confirm 只推进 ADV 取指
+        // 上面这一下若已把 ADV 推进到 \Exit(2)，slg 就起来了；没起来则手动 advance 到 Exit。
+        if scene.slg.is_none() {
+            scene.advance();
+        }
+        assert!(scene.slg.is_some(), "应已进 SlgScene（mp01_1_1）");
+        let timer0 = scene.slg.as_ref().unwrap().timer_remaining();
+        let frames0 = scene.slg.as_ref().unwrap().frame_count();
+        // 进 SLG 后无人操作 5 秒（游戏时间）：不自动开打、不判 code 7、不回标题、不跳章。
+        for _ in 0..(60 * 5) {
+            scene.tick(1.0 / 60.0);
+        }
+        let slg = scene.slg.as_ref().expect("等待指令期间 SlgScene 必须仍在屏（busy=true）");
+        assert!(slg.awaiting_order(), "无输入仍停在等待指令");
+        assert_eq!(slg.frame_count(), frames0, "等待期间不推进 frame");
+        assert!((slg.timer_remaining() - timer0).abs() < 1e-6, "等待期间不扣计时");
+        assert!(slg.last_code().is_none(), "等待期间不判定");
+        assert!(!scene.title_requested, "不再自动 GameOver 回标题");
+        assert!(!scene.exit_handle.is_requested());
+        assert_eq!(scene.driver.script_name(), name_before, "等待期间不跳章");
+        assert!(scene.busy(), "等待指令时宿主帧循环保活");
+        // 玩家在 SLG 画面里按 Enter → 全军攻击并开打 → 约 9.5s 全歼 → 回 ADV（IDS0104）。
+        scene.handle(InputEvent::Confirm);
+        let mut n = 0;
+        while scene.slg.is_some() && n < 60 * 120 {
+            scene.tick(1.0 / 60.0);
+            n += 1;
+        }
+        assert!(scene.slg.is_none(), "Confirm 开打后应能打完");
+        assert!(n > 60, "至少打 1 秒游戏时间，实际 {n} 帧");
+        assert!(scene.driver.jumps().iter().any(|j| j == "IDS0104"));
+        assert!(scene.slg_result.is_none(), "mp01_1_1 #26=OFF → Advance");
     }
 }

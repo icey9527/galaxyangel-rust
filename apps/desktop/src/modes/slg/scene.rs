@@ -443,6 +443,12 @@ pub(crate) struct SlgScene {
     /// `outcome` 已被取走（诊断）。
     outcome_taken: bool,
     frame: u64,
+    /// **M1 开发占位**（2026-12-20 真机反馈修正）：进场景后先冻结在 frame 0，等玩家第一条
+    /// 指令才开打。旧行为是进场景即自动开跑：真实窗口里「转场时的点击被 ADV 吞掉 → 战斗
+    /// 2.5s 后 MU103 阵亡 → GameOver → 回标题」，玩家来不及按 Enter/点击。
+    /// `Confirm`/`Click` → 全军攻击并开打；`Cancel`（Esc）→ 不下令直接开打（看 GameOver 占位）；
+    /// 直接调用 `issue_all_attack()` 也等同开打（测试/集成用）。等待期间 `busy()` 仍为 true。
+    awaiting_order: bool,
 
     // ---- 统计 / 日志 ----
     shots_fired_aw: u32,
@@ -705,6 +711,7 @@ impl SlgScene {
             finished: false,
             outcome_taken: false,
             frame: 0,
+            awaiting_order: true,
             shots_fired_aw: 0,
             shots_fired_ef: 0,
             ef_destroyed_by_aw: 0,
@@ -760,6 +767,12 @@ impl SlgScene {
     /// 2. 战斗未判定时：单位更新（占位开火）→ 计时 `-= v184`（夹 `[0,5999]`）→ 胜负判定；
     /// 3. 已判定后：`finish += v184`，`> 0.6` 形成 outcome（只形成一次）。
     pub fn tick(&mut self, dt: f32) {
+        // **M1 开发占位（真机反馈修正，docs/177 §4.6）**：等玩家第一条指令期间完全冻结：
+        // 不采样 dt、不推进单位/计时/收尾、frame 保持 0（`busy()` 仍为 true，宿主的帧循环
+        // 与 `sprites()` 照常运行以显示等待提示）。收到指令后下面才开始原有步进。
+        if self.awaiting_order {
+            return;
+        }
         self.frame = self.frame.wrapping_add(1);
 
         // 原版 slg::Update 在进 sub_42E920 之前乘倍速（10×/0.1×）；M1 恒 1.0，不接按键。
@@ -1118,15 +1131,34 @@ impl SlgScene {
     // 公共 API（lead 的 AdvScene 按此调用）
     // =====================================================================
 
-    /// 占位交互（**M1 占位，非原版输入映射**）：`Confirm`（Enter）或 `Click`（左键）→
-    /// [`Self::issue_all_attack`]；其它事件忽略（`_ => {}` 兜底，不 panic）。
+    /// 占位交互（**M1 占位，非原版输入映射**）：
+    /// * `Confirm`（Enter）或 `Click`（左键）→ 开打 + [`Self::issue_all_attack`]；
+    /// * `Cancel`（Esc）→ 不下令直接开打（可观察 GameOver 占位）；已开打后无操作；
+    /// * 其它事件忽略（`_ => {}` 兜底，不 panic）。
+    ///
+    /// 进场景后先冻结（[`Self::awaiting_order`]）直到收到上述指令：避免真实窗口里转场
+    /// 吞掉点击后，战斗无人操作 2.5s 自动全灭回标题（docs/177 §4.6 真机反馈修正）。
     pub fn handle(&mut self, event: rt_gfx::input::InputEvent) {
         match event {
             InputEvent::Confirm | InputEvent::Click { .. } => {
+                self.awaiting_order = false;
                 self.issue_all_attack();
+            }
+            InputEvent::Cancel => {
+                if self.awaiting_order {
+                    self.awaiting_order = false;
+                    println!(
+                        "[SLG] [{SLG_M1_TAG}] Esc：不下令直接开打（M1 占位）—— 待机舰队会被 EF 打光 → GameOver 占位（type 17 → 回标题/退出）"
+                    );
+                }
             }
             _ => {}
         }
+    }
+
+    /// 是否还在等玩家第一条指令（**M1 占位**）：此时 `tick` 不推进、`busy()` 仍为 `true`。
+    pub fn awaiting_order(&self) -> bool {
+        self.awaiting_order
     }
 
     /// 战斗进行中 / 0.6s 收尾等待 → `true`；**形成 outcome 后即 `false`**（取走后仍 `false`）。
@@ -1230,6 +1262,8 @@ impl SlgScene {
             self.push_log(format!("[{SLG_M1_TAG}] 已判定/收尾，忽略全军攻击命令"));
             return;
         }
+        // 直接调用（测试/集成）也视为「收到第一条指令」：放行 `tick`。
+        self.awaiting_order = false;
         let n = self.units.len();
         let mut assigned: Vec<String> = Vec::new();
         let mut ordered = 0u32;
@@ -1274,7 +1308,10 @@ impl SlgScene {
             "SLG {SLG_M1_TAG} · {} (payload=0x{:04X}, {}, 非 1:1)",
             self.table_name, self.payload, self.stage_title
         );
-        let state = if self.finished {
+        let state = if self.awaiting_order && self.last_code.is_none() && !self.finished {
+            "等待指令（未开打）：Enter/左键 = 全军攻击开打；Esc = 不下令开打（可看 GameOver 占位）—— M1 占位"
+                .to_string()
+        } else if self.finished {
             format!("已形成 outcome {:?}", self.outcome)
         } else if self.last_code.is_some() {
             format!("收尾中 {:.3}/0.60s", self.finish_elapsed)
@@ -1489,7 +1526,8 @@ impl SlgScene {
         let mut s = String::with_capacity(768);
         let _ = write!(
             s,
-            "code={:?};fin={};fe10={};logseq={};timerceil={};frame={};elapsed_sec={};aw={};ef={};busy={}",
+            "awaiting={};code={:?};fin={};fe10={};logseq={};timerceil={};frame={};elapsed_sec={};aw={};ef={};busy={}",
+            self.awaiting_order,
             self.last_code,
             self.finished,
             (self.finish_elapsed * 10.0) as i64,

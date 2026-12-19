@@ -161,17 +161,21 @@ pub(super) fn build(
         );
 
         let code = scene.last_code();
-        let left2 = match code {
+        let left2 = if scene.awaiting_order() {
+            "等待指令（未开打）  f=0".to_string()
+        } else { match code {
             Some(code) => format!(
                 "code={code} {}  f={}",
                 if code <= 5 { "（胜）" } else { "（负）" },
                 scene.frame_count()
             ),
             None => format!("code=-- 进行中  f={}", scene.frame_count()),
-        };
+        } };
         draw_text(&mut c, fb, 8, 46, &left2, if code.is_some() { C_AIMED } else { C_TEXT }, 300);
         let right2 = if !scene.busy() {
             "已收尾 → outcome 待取".to_string()
+        } else if scene.awaiting_order() {
+            "冻结在 frame 0，等玩家第一条指令".to_string()
         } else if code.is_some() {
             format!("收尾 {:.2}/0.60s（ctx+428）", scene.finish_elapsed_seconds())
         } else {
@@ -275,8 +279,13 @@ pub(super) fn build(
             ly += 17;
         }
 
-        draw_text(&mut c, fb, 8, 446, "Enter / 左键：全军攻击（M1 占位）", C_HINT, 298);
-        draw_text(&mut c, fb, 8, 462, "M1 开发占位 · 非 1:1", C_DIM, 298);
+        if scene.awaiting_order() {
+            draw_text(&mut c, fb, 8, 446, "Enter / 左键：全军攻击并开打（M1 占位）", C_HINT, 298);
+            draw_text(&mut c, fb, 8, 462, "Esc：不下令开打（看失败占位）", C_DIM, 298);
+        } else {
+            draw_text(&mut c, fb, 8, 446, "Enter / 左键：全军攻击（M1 占位）", C_HINT, 298);
+            draw_text(&mut c, fb, 8, 462, "M1 开发占位 · 非 1:1", C_DIM, 298);
+        }
     }
 
     // ---- 右：敌方 EF（13 / 12） ----
