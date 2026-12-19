@@ -138,7 +138,7 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
     scan(
         "slg",
         args,
-        &["--payload", "--auto", "--expect", "--max-frames"],
+        &["--payload", "--auto", "--expect", "--max-frames", "--camera"],
         &[],
         0,
     )?;
@@ -162,16 +162,23 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
             .ok_or_else(|| format!("--max-frames 需要正整数，拿到 {raw:?}"))?,
         None => 60 * 60,
     };
+    let camera = match value(args, "--camera")? {
+        None => "cam1".to_owned(),
+        Some(raw) if raw.eq_ignore_ascii_case("cam1") => "cam1".to_owned(),
+        Some(raw) if raw.eq_ignore_ascii_case("cam2") => "cam2".to_owned(),
+        Some(raw) => return Err(format!("--camera 只支持 cam1/cam2，拿到 {raw:?}")),
+    };
     Ok(DebugCmd::SlgSandbox {
         payload,
         auto: auto_name(auto).to_owned(),
         expect: expected.name().to_owned(),
         max_frames,
+        camera,
     })
 }
 
 /// 执行 `--debug slg`。
-pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64) -> ExitCode {
+pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camera: &str) -> ExitCode {
     let auto = match parse_auto(auto) {
         Ok(a) => a,
         Err(e) => {
@@ -186,7 +193,15 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64) -> Ex
             return ExitCode::FAILURE;
         }
     };
-    sandbox_run(payload, auto, expected, max_frames)
+    let camera = match camera.trim().to_ascii_lowercase().as_str() {
+        "cam1" => "cam1",
+        "cam2" => "cam2",
+        other => {
+            eprintln!("--camera 只支持 cam1/cam2，拿到 {other:?}");
+            return ExitCode::FAILURE;
+        }
+    };
+    sandbox_run(payload, auto, expected, max_frames, camera)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,7 +241,7 @@ struct Sandbox {
 }
 
 impl Sandbox {
-    fn new(payload: u16, auto: AutoInput, expected: Expected, max_frames: u64) -> Self {
+    fn new(payload: u16, auto: AutoInput, expected: Expected, max_frames: u64, camera: &'static str) -> Self {
         let assets = match Assets::open_default() {
             Ok(a) => a,
             Err(e) => {
@@ -236,6 +251,7 @@ impl Sandbox {
                     auto,
                     expected,
                     max_frames,
+                    camera,
                 );
             }
         };
@@ -275,6 +291,7 @@ impl Sandbox {
         auto: AutoInput,
         expected: Expected,
         max_frames: u64,
+        camera: &'static str,
     ) -> Self {
         Self {
             assets: None,
@@ -595,9 +612,9 @@ impl Sandbox {
     }
 }
 
-fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u64) -> ExitCode {
+fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u64, camera: &'static str) -> ExitCode {
     println!(
-        "[slg-sandbox] 启动：payload=0x{payload:04X} auto={} expect={} max_frames={max_frames} shots={}",
+        "[slg-sandbox] 启动：payload=0x{payload:04X} auto={} expect={} max_frames={max_frames} camera={camera} shots={}",
         auto_name(auto),
         expected.name(),
         crate::modes::shot_dir_from_env().map(|p| p.display().to_string()).unwrap_or_else(|| "(未设 GA_SHOT_DIR)".to_owned())
@@ -612,13 +629,17 @@ fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u6
     let exiter = app.exit_handle();
 
     let app = app.on_ready(Box::new(move |_renderer: &mut Renderer| {
-        let mut sb = Sandbox::new(payload, auto, expected, max_frames);
+        let mut sb = Sandbox::new(payload, auto, expected, max_frames, camera);
         let scene = match sb.assets.as_ref() {
             Some(assets) => SlgScene::start(assets, payload),
             None => Err("没有 Assets 入口".to_owned()),
         };
         match scene {
-            Ok(scene) => {
+            Ok(mut scene) => {
+                if camera == "cam2" {
+                    scene.debug_set_camera_cam2();
+                    println!("[slg-sandbox] 调试相机 cam2（docs/182 初值公式；仅看全场景，不是原版首帧路径）");
+                }
                 println!("[slg-sandbox] SlgScene::start 成功（payload=0x{payload:04X}）");
                 println!("[slg-sandbox] {}", scene.summary());
                 sb.scene = Some(scene);
@@ -746,11 +767,13 @@ mod tests {
                 auto,
                 expect,
                 max_frames,
+                camera,
             } => {
                 assert_eq!(payload, 0x0111);
                 assert_eq!(auto, "confirm");
                 assert_eq!(expect, "advance");
                 assert_eq!(max_frames, 60 * 60);
+                assert_eq!(camera, "cam1");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -764,11 +787,13 @@ mod tests {
                 auto,
                 expect,
                 max_frames,
+                camera,
             } => {
                 assert_eq!(payload, 0x0121);
                 assert_eq!(auto, "click");
                 assert_eq!(expect, "result");
                 assert_eq!(max_frames, 123);
+                assert_eq!(camera, "cam1");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -776,5 +801,12 @@ mod tests {
         assert!(parse(&bad).is_err());
         let bad: Vec<String> = ["--bogus"].iter().map(|s| s.to_string()).collect();
         assert!(parse(&bad).is_err());
+        let cam: Vec<String> = ["--camera", "cam2"].iter().map(|s| s.to_string()).collect();
+        match parse(&cam).unwrap() {
+            DebugCmd::SlgSandbox { camera, .. } => assert_eq!(camera, "cam2"),
+            other => panic!("unexpected {other:?}"),
+        }
+        let bad_cam: Vec<String> = ["--camera", "orbit"].iter().map(|s| s.to_string()).collect();
+        assert!(parse(&bad_cam).is_err());
     }
 }

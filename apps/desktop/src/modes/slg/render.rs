@@ -209,7 +209,7 @@ pub(super) fn build_overlay(
             draw_text(&mut c, fb, 8, 446, "Enter / 左键：全军攻击（M1 占位规则）", C_HINT, 430);
             draw_text(&mut c, fb, 8, 462, "M1 占位：命中100% · 0.5s/发 · 非 1:1", C_DIM, 360);
         }
-        draw_right(&mut c, fb, 632, 462, "3D: cam1 首帧 · au 帧 · Light 帧方向", C_DIM);
+        draw_right(&mut c, fb, 632, 462, "3D: 真实模型 · au 帧 · Light 方向", C_DIM);
     }
     c
 }

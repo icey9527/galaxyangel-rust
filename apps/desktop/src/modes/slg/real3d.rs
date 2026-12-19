@@ -53,6 +53,8 @@ struct Instance {
     unit_id: String,
     #[allow(dead_code)]
     display_name: String,
+    /// true = 场景背景实例（小行星等；始终绘制，不受单位存活集合影响）。
+    is_background: bool,
 }
 
 pub(super) struct SlgReal3d {
@@ -191,10 +193,19 @@ fn load_model(
 impl SlgReal3d {
     pub(super) fn load_default(payload: u16) -> Result<Self, String> {
         let assets = Assets::open_default().map_err(|e| format!("Assets::open_default 失败：{e}"))?;
-        Self::load(&assets, payload)
+        Self::load(&assets, payload, false)
     }
 
-    pub(super) fn load(assets: &Assets, payload: u16) -> Result<Self, String> {
+    /// 仅 `--debug slg --camera cam2` 调试入口使用（feature `debug-tools` 门控）：
+    /// 同一份真实资产/模型，但用 docs/182 §6.2 的 cam2 初值相机（观察全场景/小行星）。
+    /// 不是原版首帧路径，也不是正式相机控制。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn load_default_cam2(payload: u16) -> Result<Self, String> {
+        let assets = Assets::open_default().map_err(|e| format!("Assets::open_default 失败：{e}"))?;
+        Self::load(&assets, payload, true)
+    }
+
+    pub(super) fn load(assets: &Assets, payload: u16, cam2_debug: bool) -> Result<Self, String> {
         let table_name = match payload {
             0x0111 => "mp01_1_1.tbl",
             0x0121 => "mp01_2_1.tbl",
@@ -305,12 +316,91 @@ impl SlgReal3d {
                 world,
                 unit_id: spawn.unit_id.clone(),
                 display_name: spawn.display_name.clone(),
+                is_background: false,
             });
         }
         if instances.is_empty() {
             return Err(format!("没有任何单位 3D 模型加载成功（warnings: {} 条）", warnings.len()));
         }
-        let _ = &mut triangles_total;
+
+        // ---- 场景背景：主场景 x（SCENE #1，通常 aa01_1_1.x）帧树 + SCENE #99 起的 3 组小行星 ----
+        // docs/179 §5：组 i 的帧前缀 #(100+10i)（ast01_/ast02_/ast03_）、模型 mox #(101+10i)
+        // （ob80A/ob81A/ob82A.mox，取 LOD0）、数量 #(105+10i)（5/10/15）。实例世界矩阵 = aa 帧
+        // 世界矩阵（docs/182/185）；**未做**原版随机缩放/公转（SCENE #106..#109+10i 的 [0.8,1.1]
+        // 等随机量与时间相位）——先按静态帧矩阵画，记 warning 口径见 info。
+        let scene_x = stage
+            .value("SCENE", 1)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("NULL"))
+            .unwrap_or_else(|| "aa01_1_1.x".to_owned());
+        let scene_frames = match read_frames(assets, &scene_x) {
+            Ok(m) => m,
+            Err(e) => {
+                warnings.push(format!("场景 x {scene_x} 帧不可用（小行星/灯光帧受影响）：{e}"));
+                HashMap::new()
+            }
+        };
+        let bg_groups = stage
+            .value("SCENE", 99)
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut bg_instances = 0usize;
+        for g in 0..bg_groups.min(8) {
+            let base: u32 = 100 + 10 * (g as u32);
+            let get = |n: u32| {
+                stage
+                    .value("SCENE", n)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("NULL"))
+            };
+            let Some(prefix) = get(base) else {
+                warnings.push(format!("SCENE #{base} 小行星组 {} 无帧前缀，跳过", g + 1));
+                continue;
+            };
+            let Some(mox_name) = get(base + 1) else {
+                warnings.push(format!("SCENE #{} 小行星组 {} 无 mox，跳过", base + 1, g + 1));
+                continue;
+            };
+            let Some(count) = get(base + 5).and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0 && *n <= 512) else {
+                warnings.push(format!("SCENE #{} 小行星组 {} 数量非法，跳过", base + 5, g + 1));
+                continue;
+            };
+            let cache_key = format!("bg:{}", mox_name.to_ascii_lowercase());
+            let model_idx = if let Some(&i) = model_by_name.get(&cache_key) {
+                i
+            } else {
+                match load_model(assets, &mox_name, &mut textures, &mut warnings) {
+                    Ok(m) => {
+                        let i = models.len();
+                        models.push(m);
+                        model_by_name.insert(cache_key, i);
+                        i
+                    }
+                    Err(e) => {
+                        warnings.push(format!("小行星组 {} 模型 {mox_name} 跳过：{e}", g + 1));
+                        continue;
+                    }
+                }
+            };
+            for j in 1..=count {
+                let frame_name = format!("{prefix}{j:02}");
+                let Some(world) = scene_frames.get(&frame_name.to_ascii_uppercase()).copied() else {
+                    warnings.push(format!("小行星帧 {frame_name} 不在 {scene_x}，跳过"));
+                    continue;
+                };
+                let m = &models[model_idx];
+                vertices_total += m.parts.iter().map(|p| p.vertices.len()).sum::<usize>();
+                triangles_total += m.parts.iter().map(|p| p.indices.len() / 3).sum::<usize>();
+                instances.push(Instance {
+                    model: model_idx,
+                    world: Mat4::from_rows(world),
+                    unit_id: format!("bg:{frame_name}"),
+                    display_name: frame_name,
+                    is_background: true,
+                });
+                bg_instances += 1;
+            }
+        }
 
         // ---- 真实投影（SCENE #960 = fov_deg,near,far）----
         let scene_proj = stage
@@ -334,40 +424,46 @@ impl SlgReal3d {
         let focus_id = stage.value("STAGE", 10).unwrap_or_else(|| "MU103".to_owned());
         let focus = instances
             .iter()
-            .find(|i| i.unit_id.eq_ignore_ascii_case(focus_id.trim()))
+            .find(|i| !i.is_background && i.unit_id.eq_ignore_ascii_case(focus_id.trim()))
             .ok_or_else(|| format!("STAGE #10 焦点单位 {focus_id:?} 没有成功加载 3D 实例"))?;
-        let target = focus.world.transform_point([0.0, 0.0, 0.0]);
+        let mut target = focus.world.transform_point([0.0, 0.0, 0.0]);
         // 行向量约定：目标世界矩阵第 2 行 = (0,1,0)·M（方向变换）。
         let up_raw = focus.world.transform_dir([0.0, 1.0, 0.0]);
         let up = if len3(up_raw) > 1e-6 { norm3(up_raw) } else { [0.0, 1.0, 0.0] };
         let yaw = yaw_deg.to_radians();
         let pitch = pitch_deg.to_radians();
         let forward = [pitch.cos() * yaw.sin(), -pitch.sin(), pitch.cos() * yaw.cos()];
-        let eye = [
+        let mut eye = [
             target[0] - distance * forward[0],
             target[1] - distance * forward[1],
             target[2] - distance * forward[2],
         ];
-        let camera = Camera3d::new(
+        let mut camera = Camera3d::new(
             Mat4::look_at_lh(eye, target, up),
             fov_y_rad,
             proj[1],
             proj[2],
         );
+        let mut cam_note = format!(
+            "原版 cam1 首帧最小实现（焦点 {focus_id}，yaw={yaw_deg}° pitch={pitch_deg}° distance={distance}；未含 0xA4/r→d_min/碰撞/平滑）"
+        );
+        // 调试相机（仅 `--debug slg --camera cam2`；不影响正常首帧）：docs/182 §6.2 的 cam2 初值公式
+        // （yaw=0, pitch=0.35π, d=119999, target=ringB 初值原点），用于观察全场景/小行星背景。
+        if cam2_debug {
+            let yaw2 = 0.0f32;
+            let pitch2 = 0.35f32 * std::f32::consts::PI;
+            let d2 = 119999.0f32;
+            let f2 = [pitch2.cos() * yaw2.sin(), -pitch2.sin(), pitch2.cos() * yaw2.cos()];
+            let t2 = [0.0f32, 0.0, 0.0];
+            let e2 = [t2[0] - d2 * f2[0], t2[1] - d2 * f2[1], t2[2] - d2 * f2[2]];
+            eye = e2;
+            target = t2;
+            camera = Camera3d::new(Mat4::look_at_lh(e2, t2, [0.0, 1.0, 0.0]), fov_y_rad, proj[1], proj[2]);
+            cam_note = "--debug slg --camera cam2 调试（docs/182 cam2 初值公式 yaw=0 pitch=0.35π d=119999 target=原点；不是原版首帧路径，仅用于查看场景背景/小行星）".to_owned();
+        }
 
         // ---- 真实灯光（颜色 docs/179 §4.3；方向 = Light 帧世界矩阵第 3 行，docs/183 §3）----
-        let scene_x = stage
-            .value("SCENE", 1)
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("NULL"))
-            .unwrap_or_else(|| "aa01_1_1.x".to_owned());
-        let light_frames = match read_frames(assets, &scene_x) {
-            Ok(m) => m,
-            Err(e) => {
-                warnings.push(format!("场景 x {scene_x} 灯光帧不可用，灯光方向回退测试方向：{e}"));
-                HashMap::new()
-            }
-        };
+        let light_frames = &scene_frames;
         let l1n = stage.value("SCENE", 10).unwrap_or_else(|| "Light1".to_owned());
         let l2n = stage.value("SCENE", 30).unwrap_or_else(|| "Light2".to_owned());
         let dir_from = |name: &str| {
@@ -392,16 +488,20 @@ impl SlgReal3d {
             },
         ];
 
+        let unit_instances = instances.iter().filter(|i| !i.is_background).count();
         let draws = models.iter().map(|m| m.parts.len()).sum::<usize>();
         let info = format!(
-            "真实 3D 已接：实例 {}（AW {} + EF {}，模型 {}，draws {}，展开顶点 {}，三角 {}）；相机=原版 cam1 首帧最小实现（焦点 {focus_id}，eye=[{:.2},{:.2},{:.2}] target=[{:.2},{:.2},{:.2}] up=[{:.2},{:.2},{:.2}]，yaw={yaw_deg}° pitch={pitch_deg}° distance={distance}，fovY={}° near={} far={}；未含 0xA4/r→d_min/碰撞/平滑）；灯光方向=Light 帧世界矩阵第3行（L1=[{:.4},{:.4},{:.4}] L2=[{:.4},{:.4},{:.4}]）；M1 规则与占位 HUD 仍在（非 1:1）",
-            instances.len(),
+            "真实 3D 已接：单位实例 {}（AW {} + EF {}），背景小行星 {} 实例（{} 组，aa 帧矩阵，未含随机缩放/公转），模型 {}，draws {}，展开顶点 {}，三角 {}；相机={}（eye=[{:.2},{:.2},{:.2}] target=[{:.2},{:.2},{:.2}] up=[{:.2},{:.2},{:.2}]，fovY={}° near={} far={}）；灯光方向=Light 帧世界矩阵第3行（L1=[{:.4},{:.4},{:.4}] L2=[{:.4},{:.4},{:.4}]）；M1 规则与占位 HUD 仍在（非 1:1）",
+            unit_instances,
             stage.aw_units.len(),
             stage.ef_units.len(),
+            bg_instances,
+            bg_groups,
             models.len(),
             draws,
             vertices_total,
             triangles_total,
+            cam_note,
             eye[0], eye[1], eye[2],
             target[0], target[1], target[2],
             up[0], up[1], up[2],
@@ -482,7 +582,7 @@ impl SlgReal3d {
         renderer.set_camera3d(self.camera);
         renderer.set_lights3d(&self.lights);
         for inst in &self.instances {
-            if !alive.contains(&inst.unit_id) {
+            if !inst.is_background && !alive.contains(&inst.unit_id) {
                 continue;
             }
             for part in &self.gpu_models[inst.model].parts {
@@ -546,5 +646,44 @@ mod tests {
         assert!(parse_triple("125,-16", "x").is_err());
         assert!(parse_triple("a,b,c", "x").is_err());
         assert!(parse_triple("1,inf,3", "x").is_err());
+    }
+
+    #[test]
+    fn real_mp01_1_1_loads_30_asteroids_with_unit_models() {
+        // 真实资产只读加载（与 --debug slg 同一链路；不碰 GPU）：19 单位 + 30 小行星、10 个 mox 模型。
+        let r = SlgReal3d::load_default(0x0111).expect("mp01_1_1 真实 3D 加载");
+        let units = r.instances.iter().filter(|i| !i.is_background).count();
+        let bg = r.instances.iter().filter(|i| i.is_background).count();
+        assert_eq!(units, 19);
+        assert_eq!(bg, 30);
+        assert_eq!(r.models.len(), 10);
+        assert_eq!(r.draws, 23);
+        assert!(r.textures.contains_key("ob80u_0.bmp"), "ob80A 贴图已解码");
+        assert!(r.textures.contains_key("ob81u_0.bmp"));
+        assert!(r.textures.contains_key("ob82u_0.bmp"));
+        // 小行星帧矩阵是真实 aa 帧（ast03_07 世界平移 ≈ (1175.8,-5699.0,-11555.7)）。
+        let ast = r
+            .instances
+            .iter()
+            .find(|i| i.is_background && i.display_name == "ast03_07")
+            .expect("ast03_07");
+        let p = ast.world.transform_point([0.0, 0.0, 0.0]);
+        assert!((p[0] - 1175.78).abs() < 1.0, "x={}", p[0]);
+        assert!((p[1] + 5698.96).abs() < 1.0, "y={}", p[1]);
+        assert!((p[2] + 11555.74).abs() < 1.0, "z={}", p[2]);
+        assert!(!r.warnings.iter().any(|w| w.contains("小行星")), "无小行星 warning：{:?}", r.warnings);
+    }
+
+    #[test]
+    fn real_mp01_2_1_loads_160_asteroids_with_unit_models() {
+        // mp01_2_1：aa01_2_1.x 共 163 帧（ast01_ 30 / ast02_ 50 / ast03_ 80 + Light1/2 + ROOT）；
+        // SCENE #105/#115/#125 = 30/50/80；单位 21 + 背景 160 = 181 实例；11 单位模型 + 3 小行星 = 14。
+        let r = SlgReal3d::load_default(0x0121).expect("mp01_2_1 真实 3D 加载");
+        let units = r.instances.iter().filter(|i| !i.is_background).count();
+        let bg = r.instances.iter().filter(|i| i.is_background).count();
+        assert_eq!(units, 21);
+        assert_eq!(bg, 160);
+        assert_eq!(r.models.len(), 14);
+        assert!(!r.warnings.iter().any(|w| w.contains("小行星")), "无小行星 warning：{:?}", r.warnings);
     }
 }

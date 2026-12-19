@@ -470,6 +470,8 @@ pub(crate) struct SlgScene {
     real3d: Option<super::real3d::SlgReal3d>,
     real3d_tried: bool,
     real3d_failed: bool,
+    /// 仅 `--debug slg --camera cam2` 设置的调试相机选择（由 debug-tools 门控的 setter 写入）。
+    cam2_debug: bool,
 }
 
 impl SlgScene {
@@ -731,6 +733,7 @@ impl SlgScene {
             real3d: None,
             real3d_tried: false,
             real3d_failed: false,
+            cam2_debug: false,
         };
         let (aw_alive, ef_alive) = scene.living();
         let init = format!(
@@ -1222,6 +1225,13 @@ impl SlgScene {
         self.sprites_with_sink(renderer)
     }
 
+    /// 仅 `--debug slg --camera cam2`：让真实 3D 首次加载时用 cam2 初值调试相机
+    /// （docs/182 §6.2；不是原版首帧路径，只用于查看场景背景/小行星）。
+    #[cfg(feature = "debug-tools")]
+    pub fn debug_set_camera_cam2(&mut self) {
+        self.cam2_debug = true;
+    }
+
     /// 懒加载真实 3D 的 CPU 数据（每场景只试一次；不开窗/无 GPU 的测试路径不会调用）。
     /// 只读默认 `Assets`（`Assets::open_default()`）：与 `SlgScene::start` 的资产源一致。
     fn ensure_real3d(&mut self) {
@@ -1229,7 +1239,15 @@ impl SlgScene {
             return;
         }
         self.real3d_tried = true;
-        match super::real3d::SlgReal3d::load_default(self.payload) {
+        #[cfg(feature = "debug-tools")]
+        let loaded = if self.cam2_debug {
+            super::real3d::SlgReal3d::load_default_cam2(self.payload)
+        } else {
+            super::real3d::SlgReal3d::load_default(self.payload)
+        };
+        #[cfg(not(feature = "debug-tools"))]
+        let loaded = super::real3d::SlgReal3d::load_default(self.payload);
+        match loaded {
             Ok(r3d) => {
                 println!("[SLG-3D] {}", r3d.info);
                 self.push_log(format!("[SLG-3D] {}", r3d.info));
