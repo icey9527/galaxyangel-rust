@@ -78,5 +78,5 @@
 - 代码：新增 `apps/desktop/src/modes/slg/hud.rs`；改 `slg/render.rs`（build_real_hud/blit_hud_tex/护栏标签/签名）、`slg/scene.rs`（hud/hud_tried/ensure_hud/aw_slot_count/overlay 传 hud）、`slg/mod.rs`（mod hud + 注释）；`docs/187` 本文。
 - 测试：`_tmp/realhud_full_tests.log`（desktop --bin desktop：**1593 passed / 0 failed / 10 ignored**，50.28s；+2 hud 测试）；真实资产加载测试确认 10+1+10+6+6 张 T32 全部解码、无 warning。
 - 真机日志（手建 release 03:3x）：`_tmp/slg_sandbox_realhud_3_{0111_confirm,0111_esc,0111_cam2,0121_confirm}.log`；图 `_tmp/slg_shots_realhud_3_*/`（等待帧哈希见 §1）。
-- 最终 release：`<待最终构建/复验后补>`。
+- 最终 release：`tools/build_release.ps1` 重建 exe（2026-12-20 **03:44:03**，9,612,288 B，脚本确认「比最后一次改动新」；`_tmp/realhud_build_release_script.log`）；最终 exe 复跑四路全 PASS 且等待帧哈希与手建版一致：`0111 confirm` 28558667… / `0111 esc` 28558667… / `0111 cam2` a4b52bf8… / `0121 confirm` aa2ad1bc…（617/617/617/361 帧；日志 `_tmp/slg_sandbox_final_hud_*.log`、图 `_tmp/slg_shots_final_hud_*/`）。代码提交 `99cf0c8`，台账重钉提交见 git log（`remap_ledger.py f6b98da` → 3 漂移；21 passed）。
 - 下一步：① HUD 动态项（按存活/选中/焦点切 f/B 图、UnitStatus/HP 条、pgured/pgumax、雷达滑入、消息窗、`pgcbt01` 淡入）与 `pgcbt02..07/pgcpad` 鼠标交互；② 相机真实输入（`p3h-camera-input`：C 切 cam1/2、方向键旋转、小键盘平移/缩放、鼠标拖动 pgcpad0/1）；③ 继续 p3d 剩余（行星公告板 DDS/billboard、frea、ob41/ob01、hk、小行星随机量/公转/LOD）；④ M2 真实战斗规则替换 M1 占位，随后移除左上 M1 护栏标签。
