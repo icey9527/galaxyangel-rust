@@ -1,0 +1,16 @@
+[package]
+name = "fmt-slg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "SLG（战斗模式）只读 IIDX 数据表：mpXX 关卡 / Unit / Wepon / 机师 / SPAPARAM / Result / SE / UI 名表"
+
+[dependencies]
+# 底层 IIDX 解析（只读、零第三方依赖）与 CP936/CP932 解码。
+fmt-tbl.workspace = true
+codepage.workspace = true
+
+[dev-dependencies]
+# 仅测试用：从真实 IPF 容器按文件名读字节（tests/real_data.rs），不落盘。
+fmt-hub.workspace = true
