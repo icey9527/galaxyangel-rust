@@ -173,8 +173,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-                "none" | "orbit" | "zoom" | "drag" | "pan" => low,
-                _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/none，拿到 {raw:?}")),
+                "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" => low,
+                _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/none，拿到 {raw:?}")),
             }
         }
     };
@@ -218,8 +218,11 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "zoom" => "zoom",
         "drag" => "drag",
         "pan" => "pan",
+        "toggle" => "toggle",
+        "numpadpan" => "numpadpan",
+        "numpadzoom" => "numpadzoom",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
@@ -491,6 +494,22 @@ impl Sandbox {
                             evs.push(InputEvent::PointerDown { x: 351.0, y: 452.0 });
                             evs.push(InputEvent::PointerMove { x: 471.0, y: 452.0 });
                             evs.push(InputEvent::PointerUp { x: 471.0, y: 452.0 });
+                        }
+                        "toggle" => {
+                            evs.push(InputEvent::SlgKey(0x43));
+                        }
+                        "numpadpan" => {
+                            for _ in 0..2 {
+                                evs.push(InputEvent::SlgKey(0x62)); // Numpad2：(0,+32)
+                            }
+                            for _ in 0..2 {
+                                evs.push(InputEvent::SlgKey(0x64)); // Numpad4：(+32,0)
+                            }
+                        }
+                        "numpadzoom" => {
+                            for _ in 0..20 {
+                                evs.push(InputEvent::SlgKey(0x6D));
+                            }
                         }
                         _ => {}
                     }

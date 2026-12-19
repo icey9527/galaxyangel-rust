@@ -1226,6 +1226,7 @@ impl SlgScene {
             }
             InputEvent::PointerUp { .. } => self.cam_drag = None,
             InputEvent::PointerLeave => self.cam_drag = None,
+            InputEvent::SlgKey(vk) => self.handle_slg_key(vk),
             InputEvent::Confirm => {
                 self.cam_click_suppressed = false;
                 self.awaiting_order = false;
@@ -1266,6 +1267,36 @@ impl SlgScene {
     fn cam_zoom(&mut self, a: f32) {
         if let Some(r3d) = self.real3d.as_mut() {
             r3d.zoom_camera(a);
+        }
+    }
+
+    /// SLG 原始战斗键（`InputEvent::SlgKey(vk)`，docs/185 §4 / `sub_417A60`；docs/189）。
+    ///
+    /// 本轮接入：`C`(0x43) 切 cam1↔cam2（`sub_42DA20`→`SlgReal3d::toggle_camera`）；
+    /// 小键盘 2/4/6/8(0x62/64/66/68)→`pan_camera`：2=(0,+32)、4=(+32,0)、6=(−32,0)、8=(0,−32)；
+    /// 小键盘 +/− (0x6B/0x6D)→`zoom_camera(∓96)`。无真实 3D 时 no-op。
+    ///
+    /// 未接（原版语义已取证，但需要选中/指令系统）：`Space`(0x20) 对焦/清焦、`0..5`(0x30..0x35)
+    /// 选 AW 槽、`H/M/A/F/G/S/R`（Shift→alt）与 `I/O` 下达指令（`sub_44FF40`）；本轮只把
+    /// 原始键码送到这里（静默忽略），不改 M1 占位规则/开打状态。
+    fn handle_slg_key(&mut self, vk: u16) {
+        match vk & 0x7FFF {
+            0x43 => {
+                if let Some(r3d) = self.real3d.as_mut() {
+                    let cam2 = r3d.toggle_camera();
+                    println!(
+                        "[SLG-CAM] C → 当前相机 {}",
+                        if cam2 { "cam2（全景机位；docs/182 初值+对焦目标，未平滑）" } else { "cam1" }
+                    );
+                }
+            }
+            0x62 => self.cam_pan(0.0, 32.0),   // Numpad2：向下平移
+            0x64 => self.cam_pan(32.0, 0.0),   // Numpad4：向左平移
+            0x66 => self.cam_pan(-32.0, 0.0),  // Numpad6：向右平移
+            0x68 => self.cam_pan(0.0, -32.0),  // Numpad8：向上平移
+            0x6B => self.cam_zoom(-96.0),      // Numpad+：拉近
+            0x6D => self.cam_zoom(96.0),       // Numpad-：拉远
+            _ => {}
         }
     }
 

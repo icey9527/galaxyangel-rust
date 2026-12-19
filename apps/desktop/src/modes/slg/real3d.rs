@@ -57,6 +57,17 @@ struct Instance {
     is_background: bool,
 }
 
+/// 单套相机状态（docs/182 §3：yaw +0x1A0 / pitch +0x19C / distance +0x90 / ringB target / min +0x94 / max +0x98）。
+#[derive(Clone, Copy, Debug)]
+struct CamRig {
+    yaw: f32,
+    pitch: f32,
+    dist: f32,
+    target: [f32; 3],
+    min: f32,
+    max: f32,
+}
+
 pub(super) struct SlgReal3d {
     models: Vec<ModelCpu>,
     instances: Vec<Instance>,
@@ -65,13 +76,11 @@ pub(super) struct SlgReal3d {
     camera: Camera3d,
     eye: [f32; 3],
     target: [f32; 3],
-    // ---- 可交互相机状态（docs/182：yaw/pitch/distance/target + min/max；docs/185 §4 输入）----
-    cam_yaw: f32,
-    cam_pitch: f32,
-    cam_dist: f32,
-    cam_target: [f32; 3],
-    cam_min_dist: f32,
-    cam_max_dist: f32,
+    /// 两套相机状态（docs/182 §5：cam1/cam2 各自 yaw/pitch/distance/target/min/max）。
+    /// `cam2_active` 对应 `battle+7816`（当前相机是 cam2）；初值由 `--camera` 决定（正式= cam1）。
+    cam1: CamRig,
+    cam2: CamRig,
+    cam2_active: bool,
     fov_y_rad: f32,
     near: f32,
     far: f32,
@@ -517,11 +526,23 @@ impl SlgReal3d {
         }
         // 可交互相机初值（docs/182 §5）：cam1 = STAGE#11 + 焦点位置，min=100（原版按半径重算，数值 C；先取 100）/max=130000；
         // cam2 = yaw 0 / pitch 0.35π / d 119999 / target 原点 / min=30000 / max=130000。
-        let (cam_yaw, cam_pitch, cam_dist, cam_target, cam_min_dist, cam_max_dist) = if cam2_debug {
-            (0.0f32, 0.35f32 * std::f32::consts::PI, 119999.0f32, [0.0f32, 0.0, 0.0], 30000.0f32, 130000.0f32)
-        } else {
-            (yaw, pitch, distance, target, 100.0f32, 130000.0f32)
+        let cam1 = CamRig {
+            yaw,
+            pitch,
+            dist: distance,
+            target,
+            min: 100.0,
+            max: 130000.0,
         };
+        let cam2 = CamRig {
+            yaw: 0.0,
+            pitch: 0.35 * std::f32::consts::PI,
+            dist: 119999.0,
+            target: [0.0, 0.0, 0.0],
+            min: 30000.0,
+            max: 130000.0,
+        };
+        let cam2_active = cam2_debug;
 
         // ---- 真实灯光（颜色 docs/179 §4.3；方向 = Light 帧世界矩阵第 3 行，docs/183 §3）----
         let light_frames = &scene_frames;
@@ -578,12 +599,9 @@ impl SlgReal3d {
             camera,
             eye,
             target,
-            cam_yaw,
-            cam_pitch,
-            cam_dist,
-            cam_target,
-            cam_min_dist,
-            cam_max_dist,
+            cam1,
+            cam2,
+            cam2_active,
             fov_y_rad,
             near: proj[1],
             far: proj[2],
@@ -599,13 +617,30 @@ impl SlgReal3d {
         })
     }
 
+    fn active_rig(&self) -> &CamRig {
+        if self.cam2_active {
+            &self.cam2
+        } else {
+            &self.cam1
+        }
+    }
+
+    fn active_rig_mut(&mut self) -> &mut CamRig {
+        if self.cam2_active {
+            &mut self.cam2
+        } else {
+            &mut self.cam1
+        }
+    }
+
     fn rebuild_camera(&mut self) {
-        let forward = forward_from_ypr(self.cam_yaw, self.cam_pitch);
-        let target = self.cam_target;
+        let rig = *self.active_rig();
+        let forward = forward_from_ypr(rig.yaw, rig.pitch);
+        let target = rig.target;
         let eye = [
-            target[0] - self.cam_dist * forward[0],
-            target[1] - self.cam_dist * forward[1],
-            target[2] - self.cam_dist * forward[2],
+            target[0] - rig.dist * forward[0],
+            target[1] - rig.dist * forward[1],
+            target[2] - rig.dist * forward[2],
         ];
         self.eye = eye;
         self.target = target;
@@ -620,32 +655,59 @@ impl SlgReal3d {
     /// 键盘方向键 / 鼠标 pgcpad1 拖动（docs/185 §4 / `sub_44E6B0`）：
     /// `a2 → yaw`、`a3 → pitch`（每单位 ×0.005；pitch 限 |p|<0.4π；yaw >2π 时 fmod 2π）。
     pub(super) fn rotate_camera(&mut self, a2: f32, a3: f32) {
-        apply_rotate(&mut self.cam_yaw, &mut self.cam_pitch, a2, a3);
+        let rig = self.active_rig_mut();
+        apply_rotate(&mut rig.yaw, &mut rig.pitch, a2, a3);
         self.rebuild_camera();
     }
 
     /// 小键盘 2/4/6/8 / 鼠标 pgcpad0 拖动（docs/182 §4.3 / `sub_44E2F0`）：
     /// a2=横向、a3=纵向（鼠标传 `dx, -dy`）。只平移 ringB 的 x/z；地图边界 clamp 未实现（C）。
     pub(super) fn pan_camera(&mut self, a2: f32, a3: f32) {
-        let forward = forward_from_ypr(self.cam_yaw, self.cam_pitch);
-        let mut target = self.cam_target;
-        apply_pan(&mut target, forward, self.cam_dist, a2, a3);
-        self.cam_target = target;
+        let rig = *self.active_rig();
+        let forward = forward_from_ypr(rig.yaw, rig.pitch);
+        let mut target = rig.target;
+        apply_pan(&mut target, forward, rig.dist, a2, a3);
+        self.active_rig_mut().target = target;
         self.rebuild_camera();
     }
 
     /// 小键盘 ± / 滚轮：`sub_44E080`（a=+96 拉远 / −96 拉近），夹到 min/max。
     pub(super) fn zoom_camera(&mut self, a: f32) {
-        let mut d = self.cam_dist;
-        apply_zoom(&mut d, self.cam_min_dist, self.cam_max_dist, a);
-        self.cam_dist = d;
+        let rig = self.active_rig_mut();
+        let mut d = rig.dist;
+        apply_zoom(&mut d, rig.min, rig.max, a);
+        rig.dist = d;
         self.rebuild_camera();
+    }
+
+    /// 是否当前为 cam2（`battle+7816`）。供测试/日志。
+    #[allow(dead_code)]
+    pub(super) fn camera_is_cam2(&self) -> bool {
+        self.cam2_active
+    }
+
+    /// `C` 键切 cam1↔cam2（docs/185 §4 / docs/182 §5.2 `sub_42DA20`）。
+    ///
+    /// 原版：翻 `battle+7816`，把当前相机的 eye 压入另一相机 ringA 历史后切换指针；两套相机
+    /// 各自的 yaw/pitch/distance/ringB 保留。本实现无 ringA/ringB 平滑环：切到 cam2 时把
+    /// `cam2.target` 设为当前 cam1 的焦点 target（= MU103；原版 cam2 的 ringB 下一帧由焦点 p
+    /// 压入），cam2 的 yaw/pitch/distance 用它自己的状态（初值 0 / 0.35π / 119999）；切回 cam1
+    /// 恢复 cam1 上次的交互状态（旋转/缩放/平移保留）。返回值 = 现在是否 cam2。
+    pub(super) fn toggle_camera(&mut self) -> bool {
+        let now_cam2 = !self.cam2_active;
+        if now_cam2 {
+            self.cam2.target = self.cam1.target;
+        }
+        self.cam2_active = now_cam2;
+        self.rebuild_camera();
+        now_cam2
     }
 
     /// 供测试/诊断：当前相机状态（yaw,pitch,distance,target）。
     #[allow(dead_code)]
     pub(super) fn camera_pose(&self) -> (f32, f32, f32, [f32; 3]) {
-        (self.cam_yaw, self.cam_pitch, self.cam_dist, self.cam_target)
+        let rig = *self.active_rig();
+        (rig.yaw, rig.pitch, rig.dist, rig.target)
     }
 
     fn upload(&mut self, renderer: &mut Renderer) -> Result<(), String> {
@@ -856,5 +918,35 @@ mod tests {
         assert!((d2 - 472.792).abs() < 0.01, "d={d2}");
         let eye = r.eye_target().0;
         assert!(eye[0] > -411.82, "yaw 增大后 eye 应转向（原 cam1 eye.x=-411.82）：{eye:?}");
+    }
+
+    /// `C` 切 cam1↔cam2（docs/182 §5.2 sub_42DA20 / docs/189）：cam2 用自身 yaw0/pitch0.35π/d119999，
+    /// 对焦目标取当前 cam1 target（MU103）；再按 C 回 cam1 并恢复其交互后的状态。
+    #[test]
+    fn camera_toggle_switches_cam1_cam2_and_restores() {
+        let mut r = SlgReal3d::load_default(0x0111).expect("mp01_1_1 真实 3D 加载");
+        assert!(!r.camera_is_cam2(), "默认当前相机 cam1");
+        r.rotate_camera(32.0, 0.0); // cam1 yaw 125°→约 134.17°
+        r.zoom_camera(-96.0); // cam1 d 523→472.792
+        let (y1, p1, d1, t1) = r.camera_pose();
+        assert!(r.toggle_camera(), "第一次 C → cam2");
+        assert!(r.camera_is_cam2());
+        let (y2, p2, d2, t2) = r.camera_pose();
+        assert!(y2.abs() < 1e-6, "cam2 yaw 初值 0");
+        assert!((p2 - 0.35 * std::f32::consts::PI).abs() < 1e-6, "cam2 pitch 初值 0.35π");
+        assert!((d2 - 119999.0).abs() < 0.01, "cam2 d 初值 119999");
+        assert!((t2[0] - t1[0]).abs() < 0.01 && (t2[1] - t1[1]).abs() < 0.01 && (t2[2] - t1[2]).abs() < 0.01,
+            "切 cam2 时对焦目标取 cam1 target：{t2:?} vs {t1:?}");
+        // cam2 min=30000 / max=130000：119999 拉远 ×1.096 → 131518.9 → 夹到 130000。
+        r.zoom_camera(96.0);
+        assert_eq!(r.camera_pose().2, 130000.0);
+        // cam2 旋转不污染 cam1。
+        r.rotate_camera(-200.0, 0.0);
+        assert!(!r.toggle_camera(), "第二次 C → 回 cam1");
+        assert!(!r.camera_is_cam2());
+        let (y3, p3, d3, t3) = r.camera_pose();
+        assert!((y3 - y1).abs() < 1e-5 && (p3 - p1).abs() < 1e-5 && (d3 - d1).abs() < 0.01,
+            "cam1 应恢复上次状态：{y3},{p3},{d3} vs {y1},{p1},{d1}");
+        assert!((t3[0] - t1[0]).abs() < 0.01 && (t3[2] - t1[2]).abs() < 0.01);
     }
 }

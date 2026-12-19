@@ -74,6 +74,7 @@ fn all_input_events() -> Vec<InputEvent> {
         InputEvent::PointerUp { x: 3.0, y: 4.0 },
         InputEvent::Click { x: 320.0, y: 240.0 },
         InputEvent::Wheel { delta: -1 },
+        InputEvent::SlgKey(0x43),
         InputEvent::Quit,
     ]
 }
@@ -692,6 +693,15 @@ fn camera_pad_drag_and_scroll_do_not_issue_m1_attack() {
         InputEvent::Down,
         InputEvent::Wheel { delta: -5 },
         InputEvent::Wheel { delta: 5 },
+        InputEvent::SlgKey(0x43), // C 切相机
+        InputEvent::SlgKey(0x62), // 小键盘 2
+        InputEvent::SlgKey(0x64), // 小键盘 4
+        InputEvent::SlgKey(0x6B), // 小键盘 +
+        InputEvent::SlgKey(0x6D), // 小键盘 −
+        InputEvent::SlgKey(0x20), // Space（对焦未接）
+        InputEvent::SlgKey(0x31), // 数字 1（选 AW 未接）
+        InputEvent::SlgKey(0x48), // H（指令未接）
+        InputEvent::SlgKey(0x8048), // Shift+H（指令 alt 未接）
         InputEvent::PointerDown { x: 288.0, y: 452.0 }, // pgcpad1 旋转手柄内
         InputEvent::PointerMove { x: 420.0, y: 452.0 },
         InputEvent::PointerUp { x: 420.0, y: 452.0 },
@@ -989,7 +999,7 @@ fn handle_confirm_and_click_issue_attack_other_events_ignored() {
     let sampled: BTreeSet<&str> = events.iter().map(|e| e.name()).collect();
     let all: BTreeSet<&str> = InputEvent::ALL_NAMES.iter().copied().collect();
     assert_eq!(sampled, all, "all_input_events() 必须覆盖 InputEvent 的全部变体");
-    assert_eq!(events.len(), 22, "21 个变体 + SkipHeld 的第二个 bool 采样");
+    assert_eq!(events.len(), 23, "22 个变体 + SkipHeld 的第二个 bool 采样（docs/189 新增 SlgKey）");
 
     let Some(mut scene) = start_real(0x0111) else {
         return;

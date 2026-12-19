@@ -270,6 +270,8 @@ impl DemoState {
             // docs/164：PointerDown/PointerUp 只给舰内游走 map 的按住/松开状态机；交互演示无此语义 → 忽略
             // （它仍消费松开时合成的 `Click`）。
             InputEvent::PointerDown { .. } | InputEvent::PointerUp { .. } => {}
+            // SLG 战斗原始键（docs/189）：UI 演示模式不消费，忽略。
+            InputEvent::SlgKey(_) => {}
         }
         self.layout.sprites()
     }

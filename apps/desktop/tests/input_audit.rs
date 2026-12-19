@@ -193,6 +193,15 @@ pub const INPUT_EVENT_COVERAGE: &[(&str, Status)] = &[
         Status::Handled,
     ),
     (
+        "SlgKey",
+        Status::Unimplemented(
+            "ADV 正文/选项框/标题/map 不消费原始 VK（docs/74 §5.1 的 KEYUP 语义表不变）；\
+             仅 SLG 在屏时由 AdvScene 的 SLG 闸门转给 SlgScene::handle（Windows VK，docs/185 §4 / docs/189）：\
+             已接 C 切 cam1↔cam2、小键盘 2/4/6/8 平移、小键盘 ± 缩放；Space 对焦、0..5 选 AW、\
+             H/M/A/F/G/S/R/I/O 指令键仅送入 handle 尚未接语义",
+        ),
+    ),
+    (
         "Quit",
         Status::Unimplemented(
             "ADV 不处理 `Quit`：原版退出走菜单里的「退出游戏」，不是快捷键。\

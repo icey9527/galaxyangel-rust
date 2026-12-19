@@ -4511,6 +4511,8 @@ impl SceneState {
             // docs/164：PointerDown/PointerUp 只给舰内游走 map 的按住/松开状态机；标题/鉴赏无此语义 → 忽略
             // （它们仍消费松开时合成的 `Click`）。
             InputEvent::PointerDown { .. } | InputEvent::PointerUp { .. } => {}
+            // SLG 战斗原始键（docs/189）：标题/鉴赏模式不消费，忽略。
+            InputEvent::SlgKey(_) => {}
         }
         self.sprites()
     }

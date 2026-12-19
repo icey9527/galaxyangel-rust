@@ -285,6 +285,15 @@ pub enum InputEvent {
         /// 行数增量（`PixelDelta` 已折算成行，见 [`wheel_to_lines`]）
         delta: i32,
     },
+    /// **SLG 战斗原始键码**（Windows VK，按下边沿；Shift 按住时 bit15=0x8000）。
+    ///
+    /// 原版 SLG 的 `sub_417A60`（0x417A60，docs/185 §4）直接读 `WM_KEYDOWN` 的 VK：
+    /// `C` 切 cam1↔cam2、小键盘 2/4/6/8 平移、小键盘 +/− 缩放、Space 对焦、0..5 选 AW、
+    /// H/M/A/F/G/S/R/I/O 下达指令。ADV/map 的语义映射表原本没有这些键（也没有修饰键信息）。
+    /// 本仓既有键仍走原语义（方向键/Enter/Esc/A/Space 等），本变体只补 SLG 关心的键，
+    /// **只在按下（Pressed）边沿产生**（小键盘平移/缩放允许系统自动重复；其余仅首次按下），
+    /// 只有 `SlgScene::handle` 消费，其它模式忽略 → 不改 ADV/map/标题行为。
+    SlgKey(u16),
     /// 真的要退出：窗口关闭按钮，或 `exit_on_escape = true` 时的 Esc。
     Quit,
 }
@@ -327,6 +336,7 @@ impl InputEvent {
         "PointerUp",
         "Click",
         "Wheel",
+        "SlgKey",
         "Quit",
     ];
 
@@ -355,6 +365,7 @@ impl InputEvent {
             Self::PointerUp { .. } => "PointerUp",
             Self::Click { .. } => "Click",
             Self::Wheel { .. } => "Wheel",
+            Self::SlgKey(_) => "SlgKey",
             Self::Quit => "Quit",
         }
     }
@@ -534,6 +545,41 @@ pub fn to_game_coords(px: f32, py: f32, viewport_w: u32, viewport_h: u32) -> Opt
 ///
 /// `Escape` 这里**只**产出 [`InputEvent::Cancel`]；要不要拿它退出由
 /// `window.rs` 按 `App::exit_on_escape` 决定。
+/// SLG 战斗原始键 → Windows VK（docs/185 §4 `sub_417A60`；VK 码取 Win32 定义）。
+///
+/// 仅列 SLG 输入需要的键：`C`(0x43) 切相机；小键盘 2/4/6/8(0x62/64/66/68) 平移；
+/// 小键盘 +/− (0x6B/0x6D) 缩放；`Space`(0x20) 对焦；`0..5`(0x30..0x35) 选 AW 槽；
+/// `H/M/A/F/G/S/R/I/O`(0x48/4D/41/46/47/53/52/49/4F) 下达指令（Shift 组合由
+/// [`apply_modifiers`] 写入高 bit 0x8000）。
+pub fn slg_key_vk(code: KeyCode) -> Option<u16> {
+    Some(match code {
+        KeyCode::KeyC => 0x43,
+        KeyCode::Numpad2 => 0x62,
+        KeyCode::Numpad4 => 0x64,
+        KeyCode::Numpad6 => 0x66,
+        KeyCode::Numpad8 => 0x68,
+        KeyCode::NumpadAdd => 0x6B,
+        KeyCode::NumpadSubtract => 0x6D,
+        KeyCode::Space => 0x20,
+        KeyCode::Digit0 => 0x30,
+        KeyCode::Digit1 => 0x31,
+        KeyCode::Digit2 => 0x32,
+        KeyCode::Digit3 => 0x33,
+        KeyCode::Digit4 => 0x34,
+        KeyCode::Digit5 => 0x35,
+        KeyCode::KeyH => 0x48,
+        KeyCode::KeyM => 0x4D,
+        KeyCode::KeyA => 0x41,
+        KeyCode::KeyF => 0x46,
+        KeyCode::KeyG => 0x47,
+        KeyCode::KeyS => 0x53,
+        KeyCode::KeyR => 0x52,
+        KeyCode::KeyI => 0x49,
+        KeyCode::KeyO => 0x4F,
+        _ => return None,
+    })
+}
+
 pub fn key_to_input(
     physical: PhysicalKey,
     state: ElementState,
@@ -596,6 +642,27 @@ pub fn key_to_input(
         } else {
             InputEvent::BacklogNext
         });
+    }
+
+    // ★ SLG 战斗键（docs/185 §4）：原版 sub_417A60 读的是 WM_KEYDOWN（按下边沿），
+    //   与上面 ADV/map 的 KEYUP 语义表是两套来源。这里只在 Pressed 产生 SlgKey；
+    //   Released 仍会落到下面的语义表（例如 Space 抬起仍发 ToggleUi 给 ADV 切 UI）。
+    //   小键盘平移/缩放允许系统自动重复（按住连续平移/缩放）；C、Space、0..5、指令键只认首次按下。
+    if state == ElementState::Pressed {
+        if let Some(vk) = slg_key_vk(code) {
+            let repeatable = matches!(
+                code,
+                KeyCode::Numpad2
+                    | KeyCode::Numpad4
+                    | KeyCode::Numpad6
+                    | KeyCode::Numpad8
+                    | KeyCode::NumpadAdd
+                    | KeyCode::NumpadSubtract
+            );
+            if !repeat || repeatable {
+                return Some(InputEvent::SlgKey(vk));
+            }
+        }
     }
 
     // 其余键一律要求 `Released` —— 见 `docs/74` §5.1。
@@ -671,6 +738,7 @@ pub fn key_to_input(
 pub const fn apply_modifiers(semantic: InputEvent, shift: bool) -> InputEvent {
     match semantic {
         InputEvent::Tab if shift => InputEvent::BackTab,
+        InputEvent::SlgKey(vk) if shift => InputEvent::SlgKey(vk | 0x8000),
         other => other,
     }
 }
@@ -999,6 +1067,7 @@ mod tests {
             InputEvent::PointerUp { x: 0.0, y: 0.0 },
             InputEvent::Click { x: 0.0, y: 0.0 },
             InputEvent::Wheel { delta: 0 },
+            InputEvent::SlgKey(0x43),
             InputEvent::Quit,
         ];
 
@@ -1408,6 +1477,73 @@ mod tests {
             );
     }
 
+    /// docs/185 §4 / docs/189：SLG 战斗原始键（VK）只在 **Pressed** 产生 `SlgKey`，
+    /// 不改变既有 ADV/map 的 KEYUP 语义；小键盘平移/缩放允许自动重复，其余键重复被丢弃；
+    /// Shift 由 `apply_modifiers` 编入 bit15（0x8000），供指令 alt/H..R 使用。
+    #[test]
+    fn slg_raw_keys_fire_on_keydown_and_encode_shift() {
+        let pressed = ElementState::Pressed;
+        let released = ElementState::Released;
+        let k = |code: KeyCode| PhysicalKey::Code(code);
+
+        // C 切相机：按下发 VK 0x43；按住自动重复被丢弃（只首次按下）；抬起不发 SlgKey。
+        assert_eq!(key_to_input(k(KeyCode::KeyC), pressed, false), Some(InputEvent::SlgKey(0x43)));
+        assert_eq!(key_to_input(k(KeyCode::KeyC), pressed, true), None);
+        assert_eq!(key_to_input(k(KeyCode::KeyC), released, false), None);
+
+        // 小键盘 2/4/6/8 平移：VK 0x62/64/66/68；允许按住重复（repeat=true 仍发）。
+        for (code, vk) in [
+            (KeyCode::Numpad2, 0x62u16),
+            (KeyCode::Numpad4, 0x64),
+            (KeyCode::Numpad6, 0x66),
+            (KeyCode::Numpad8, 0x68),
+        ] {
+            assert_eq!(key_to_input(k(code), pressed, false), Some(InputEvent::SlgKey(vk)));
+            assert_eq!(key_to_input(k(code), pressed, true), Some(InputEvent::SlgKey(vk)));
+            assert_eq!(key_to_input(k(code), released, false), None);
+        }
+        // 小键盘 + / −：VK 0x6B / 0x6D；同样允许重复。
+        assert_eq!(key_to_input(k(KeyCode::NumpadAdd), pressed, false), Some(InputEvent::SlgKey(0x6B)));
+        assert_eq!(key_to_input(k(KeyCode::NumpadAdd), pressed, true), Some(InputEvent::SlgKey(0x6B)));
+        assert_eq!(key_to_input(k(KeyCode::NumpadSubtract), pressed, false), Some(InputEvent::SlgKey(0x6D)));
+        assert_eq!(key_to_input(k(KeyCode::NumpadSubtract), pressed, true), Some(InputEvent::SlgKey(0x6D)));
+
+        // Space：按下发 SlgKey(0x20)，抬起仍走既有 ToggleUi（ADV 切 UI），互不影响。
+        assert_eq!(key_to_input(k(KeyCode::Space), pressed, false), Some(InputEvent::SlgKey(0x20)));
+        assert_eq!(key_to_input(k(KeyCode::Space), released, false), Some(InputEvent::ToggleUi));
+
+        // 数字 0..5 → VK 0x30..0x35（只 Top row；小键盘数字是平移键）；字母/指令键 VK。
+        for (code, vk) in [
+            (KeyCode::Digit0, 0x30u16),
+            (KeyCode::Digit1, 0x31),
+            (KeyCode::Digit2, 0x32),
+            (KeyCode::Digit3, 0x33),
+            (KeyCode::Digit4, 0x34),
+            (KeyCode::Digit5, 0x35),
+            (KeyCode::KeyH, 0x48),
+            (KeyCode::KeyM, 0x4D),
+            (KeyCode::KeyA, 0x41),
+            (KeyCode::KeyF, 0x46),
+            (KeyCode::KeyG, 0x47),
+            (KeyCode::KeyS, 0x53),
+            (KeyCode::KeyR, 0x52),
+            (KeyCode::KeyI, 0x49),
+            (KeyCode::KeyO, 0x4F),
+        ] {
+            assert_eq!(key_to_input(k(code), pressed, false), Some(InputEvent::SlgKey(vk)), "{code:?}");
+            assert_eq!(key_to_input(k(code), pressed, true), None, "{code:?} 自动重复应被丢弃");
+        }
+        // A 的既有语义不变：抬起仍发 ToggleAuto（ADV 自动模式）。
+        assert_eq!(key_to_input(k(KeyCode::KeyA), released, false), Some(InputEvent::ToggleAuto));
+
+        // Shift 编码：只对 SlgKey 写 bit15；Tab 既有映射保持。
+        assert_eq!(apply_modifiers(InputEvent::SlgKey(0x48), true), InputEvent::SlgKey(0x8048));
+        assert_eq!(apply_modifiers(InputEvent::SlgKey(0x48), false), InputEvent::SlgKey(0x48));
+        assert_eq!(apply_modifiers(InputEvent::SlgKey(0x41), true), InputEvent::SlgKey(0x8041));
+        assert_eq!(apply_modifiers(InputEvent::Tab, true), InputEvent::BackTab);
+        assert_eq!(apply_modifiers(InputEvent::Confirm, true), InputEvent::Confirm);
+    }
+
     /// backlog 翻页键。
     #[test]
     fn page_keys_map_to_backlog() {
@@ -1543,11 +1679,12 @@ mod tests {
         //
         // 这是 `docs/74` §5.1 的直接编码：除了 PageUp/PageDown，
         // 所有键都在 `0x4239D0`（KEYUP）里处理。
+        // 注意：Space / KeyA 还会在 KEYDOWN 产生 InputEvent::SlgKey（SLG 战斗原始键，docs/189；
+        // 见 slg_raw_keys_fire_on_keydown_and_encode_shift），所以不放在这个「KEYDOWN 静默」循环里；
+        // 它们抬起时仍各自产生 ToggleUi / ToggleAuto（已在上面 SLG 测试里断言）。
         for (code, name) in [
-            (KeyCode::Space, "空格"),
             (KeyCode::Enter, "回车"),
             (KeyCode::Escape, "Esc"),
-            (KeyCode::KeyA, "A"),
             (KeyCode::ArrowUp, "上"),
             (KeyCode::ArrowDown, "下"),
             (KeyCode::ArrowLeft, "左"),
