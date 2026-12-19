@@ -2197,17 +2197,24 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 不是「已实现的原版行为」；标 Unverified 并写明卡在哪：原版真实输入（RMenu/命令环/任务
     // 状态机、按钮 350 命中与焦点/SE）属 M2/M3，M1 不做。
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1125",
+        location: "apps/desktop/src/modes/slg/scene.rs:1143",
         what: "SLG M1 开发占位：Confirm（Enter）→ 全军攻击（占位交互，非原版输入映射；docs/177 §4.3）",
         evidence: Evidence::Unverified {
             reason: "M1 开发占位：`SlgScene::handle` 把 Confirm 映射到 `issue_all_attack()`，只为让 mp01_1_1/mp01_2_1 的简化战斗能打完、验证 \\Exit(2)→SLG→ADV/结算接线。原版战斗输入走 RMenu/命令环/`sub_44FF40`（docs/174 §4.5），没有「Enter=全军攻击」这条映射；真实输入与任务状态机未做（docs/177 §9）。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1125",
+        location: "apps/desktop/src/modes/slg/scene.rs:1143",
         what: "SLG M1 开发占位：Click（左键）→ 全军攻击（占位交互，非原版输入映射；docs/177 §4.3）",
         evidence: Evidence::Unverified {
-            reason: "同 scene.rs:1125 的 Confirm 一条：`SlgScene::handle` 把任意左键 Click 映射到 `issue_all_attack()`，是 M1 占位交互；原版左键在战斗里走按钮管理器/RMenu（docs/174 §4.5），不是点哪儿都全军攻击。真实输入未做（docs/177 §9）。",
+            reason: "同 scene.rs:1143 的 Confirm 一条：`SlgScene::handle` 把任意左键 Click 映射到 `issue_all_attack()`，是 M1 占位交互；原版左键在战斗里走按钮管理器/RMenu（docs/174 §4.5），不是点哪儿都全军攻击。真实输入未做（docs/177 §9）。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/slg/scene.rs:1147",
+        what: "SLG M1 开发占位：Cancel（Esc）→ 不下令直接开打（等待态解除冻结，用于真机观察 GameOver 占位；非原版输入映射；docs/177 §4.6）",
+        evidence: Evidence::Unverified {
+            reason: "2026-12-20 真机反馈修正新增的 M1 占位交互：进 SLG 后先冻结等待第一条指令（避免转场吞点击 → 2.5s 自动全灭回标题），`SlgScene::handle` 的 Cancel 分支只在等待态把 `awaiting_order` 置 false（不写场景 logs、不改 AW 待机命令）让战斗按初始命令开打以观察 GameOver 占位。原版 Esc 在战斗中只开暂停菜单（docs/175 §6.1），没有「Esc=不下令开打」；真实输入属 M2/M3，未做（docs/177 §9）。",
         },
     },
     Behavior {
@@ -2603,7 +2610,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "1350d2a";
+pub const LEDGER_BASELINE_COMMIT: &str = "ac61f48";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {
