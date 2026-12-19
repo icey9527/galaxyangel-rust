@@ -69,6 +69,7 @@ mod interactive;
 mod play_audio;
 mod route;
 mod router;
+mod slg;
 mod sweep;
 mod title;
 mod windows;
@@ -215,6 +216,22 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
             "  --audio-secs F     只播 F 秒后退出（验收用，例：--audio-secs 10）",
         ],
     },
+    Subcommand {
+        name: "slg",
+        aliases: &[],
+        args: "[--payload HEX] [--auto confirm|click|esc|none] [--expect advance|result|gameover|any] [--max-frames N]",
+        lines: &[
+            "开真窗口（640×480 GPU）直接起 SLG 场景：自动注入输入 + GA_SHOT_DIR 回读截图 + 退出码",
+            "  代理/CI 自测用：不需要人手工读档；payload=0x0111 默认 auto=confirm expect=advance（约 9.5s 全歼回 ADV）",
+            "  --payload HEX     0x0111 → mp01_1_1（默认）；0x0121 → mp01_2_1（#26=ON，胜后自动进 slg_result 截图再 ESC 退场 expect=result）",
+            "  --auto MODE       confirm（默认）=自动 Enter；click=自动左键；esc=等待态 Esc 不下令开打（看 GameOver）；none=不注入、把真实键鼠交给场景",
+            "  --expect OUTCOME  advance|result|gameover|any；不符合则退出码 1（默认按 auto/payload 推断）",
+            "  --max-frames N    上限（默认 3600 渲染帧，每帧固定 1/60s 模拟）；超时退出码 1",
+            "  截图（需 GA_SHOT_DIR 环境变量）：slg_<payload>_01_waiting / 02_after_command / 03_mid / 04_verdict / 05_finished；",
+            "    #26=ON 时另有 result_01_resting / result_02_fading / result_03_done（GPU 回读 PNG，同一路径与 adv/title 相同）",
+            "  例：GA_SHOT_DIR=target/slg_shots target/release/desktop.exe --debug slg --payload 0x0111",
+        ],
+    },
 ];
 
 /// 解析后的调试命令。**参数随变体走**，不再散成 `Cli` 的一堆 `Option` 字段。
@@ -274,6 +291,13 @@ pub(crate) enum DebugCmd {
         looping: bool,
         secs: Option<f64>,
     },
+    /// `--debug slg`：SLG 自主真机沙箱（开真窗口 + 自动注入 + GA_SHOT_DIR 截图 + 退出码）。
+    SlgSandbox {
+        payload: u16,
+        auto: String,
+        expect: String,
+        max_frames: u64,
+    },
 }
 
 impl DebugCmd {
@@ -301,6 +325,7 @@ impl DebugCmd {
             "dump-window" => dump_window::parse(rest),
             "sweep" => sweep::parse(rest),
             "play-audio" => play_audio::parse(rest),
+            "slg" => slg::parse(rest),
             other => Err(usage_error(&format!("未知的调试子命令 {other:?}"))),
         }
     }
@@ -333,6 +358,12 @@ pub(crate) fn run(cmd: DebugCmd) -> ExitCode {
             looping,
             secs,
         } => play_audio::run(&name, gain, fade_ms, looping, secs),
+        DebugCmd::SlgSandbox {
+            payload,
+            auto,
+            expect,
+            max_frames,
+        } => slg::run(payload, &auto, &expect, max_frames),
     }
 }
 

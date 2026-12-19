@@ -555,7 +555,15 @@ fn load_speakers_cached(assets: &Assets, dir_key: &str) -> Option<Arc<SpeakerNam
         .ok()
         .and_then(|b| SpeakerNames::parse(&b).ok())?;
     let arc = Arc::new(parsed);
-    lock_cache(speaker_cache()).insert(dir_key.to_string(), Arc::clone(&arc));
+    // docs/178：与 `load_tbi_cached` 同型的并发先查后插竞态（并行测试暴露）——
+    // 两个线程都 miss 后各 parse 一份，后插者覆盖先插者、先插者却返回自己的 Arc ⇒
+    // `Arc::ptr_eq(&a.speakers,&b.speakers)` 偶发失败。第二次检查与 insert 放同一把锁内，
+    // 后到者直接拿到权威 Arc。
+    let mut cache = lock_cache(speaker_cache());
+    if let Some(s) = cache.get(dir_key) {
+        return Some(Arc::clone(s));
+    }
+    cache.insert(dir_key.to_string(), Arc::clone(&arc));
     Some(arc)
 }
 
