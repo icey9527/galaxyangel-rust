@@ -998,7 +998,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/map/mod.rs:2048",
+        location: "apps/desktop/src/modes/map/mod.rs:2056",
         what: "舰内游走：PointerMove → 命中房间按钮（鼠标悬停即焦点，换悬停图）；只走 2D 地图",
         evidence: Evidence::MachineCode {
             doc: "137-舰内游走map模式M1.md",
@@ -1007,7 +1007,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/map/mod.rs:2057",
+        location: "apps/desktop/src/modes/map/mod.rs:2065",
         what: "舰内游走：PointerLeave → 清 hover（按钮回常态）",
         evidence: Evidence::MachineCode {
             doc: "137-舰内游走map模式M1.md",
@@ -1016,7 +1016,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/map/mod.rs:2063",
+        location: "apps/desktop/src/modes/map/mod.rs:2071",
         what: "舰内游走：Click 命中房间按钮 → 4+ 且可用则置焦点并 select（tbi 事件 ID → ADV）；0..3 块切换 M1 不响应",
         evidence: Evidence::MachineCode {
             doc: "137-舰内游走map模式M1.md",
@@ -1025,7 +1025,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/map/mod.rs:2073",
+        location: "apps/desktop/src/modes/map/mod.rs:2081",
         what: "舰内游走：Confirm（Enter）→ 选中当前焦点可用按钮 → 该 tbi 事件",
         evidence: Evidence::MachineCode {
             doc: "137-舰内游走map模式M1.md",
@@ -1034,7 +1034,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/map/mod.rs:2089",
+        location: "apps/desktop/src/modes/map/mod.rs:2097",
         what: "舰内游走：Cancel（Esc）→ MapOutcome::Menu（进现有暂停菜单）",
         evidence: Evidence::MachineCode {
             doc: "137-舰内游走map模式M1.md",
@@ -1043,7 +1043,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/map/mod.rs:2092",
+        location: "apps/desktop/src/modes/map/mod.rs:2100",
         what: "舰内游走：Down / Right → 焦点移到下一个可用按钮",
         evidence: Evidence::MachineCode {
             doc: "137-舰内游走map模式M1.md",
@@ -1052,7 +1052,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/map/mod.rs:2097",
+        location: "apps/desktop/src/modes/map/mod.rs:2105",
         what: "舰内游走：Up / Left → 焦点移到上一个可用按钮",
         evidence: Evidence::MachineCode {
             doc: "137-舰内游走map模式M1.md",
@@ -1142,7 +1142,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/map/mod.rs:2102",
+        location: "apps/desktop/src/modes/map/mod.rs:2110",
         what: "舰内游走：Tab → handle_tab(false) 焦点移到下一个可用按钮（Armed 才响应，原版 0x4026E0 next）",
         evidence: Evidence::MachineCode {
             doc: "147-舰内游走map模式M4-淡变相位与Tab输入等.md",
@@ -1151,7 +1151,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/map/mod.rs:2103",
+        location: "apps/desktop/src/modes/map/mod.rs:2111",
         what: "舰内游走：BackTab → handle_tab(true) 焦点移到上一个可用按钮（原版 0x402670 prev）",
         evidence: Evidence::MachineCode {
             doc: "147-舰内游走map模式M4-淡变相位与Tab输入等.md",
@@ -1187,7 +1187,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/map/mod.rs:2018",
+        location: "apps/desktop/src/modes/map/mod.rs:2026",
         what: "舰内游走：Cancel（Esc）淡变期只锁存 esc_latched，Armed 后下一帧转 MapOutcome::Menu 打开暂停菜单；Armed 时直接开菜单（原版 0x410AF0 case 27 写 this+4416，不看重播淡入）",
         evidence: Evidence::MachineCode {
             doc: "153-舰内游走map模式M5-按钮flags按下态音效与Esc锁存.md",
@@ -1196,7 +1196,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/map/mod.rs:2038",
+        location: "apps/desktop/src/modes/map/mod.rs:2046",
         what: "舰内游走：Pressed（state 4，按住）期间 PointerUp 与 PointerMove 同样放行（由 pointer_up 判定确认/取消；原版 state 4 继续 sub_401F00 轮询后走 WM_LBUTTONUP）",
         evidence: Evidence::MachineCode {
             doc: "164-map精确点击命中与真窗口pointer-down-up.md",
@@ -1205,7 +1205,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/map/mod.rs:2037",
+        location: "apps/desktop/src/modes/map/mod.rs:2045",
         what: "舰内游走：Pressed（按钮管理器 state 4，鼠标按住）期间 PointerMove / PointerUp 仍放行 → 焦点跟随鼠标；松开时按当前目标确认或取消（原版 state 4 继续 sub_401F00 轮询）",
         evidence: Evidence::MachineCode {
             doc: "153-舰内游走map模式M5-按钮flags按下态音效与Esc锁存.md",
@@ -1250,7 +1250,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/map/mod.rs:2051",
+        location: "apps/desktop/src/modes/map/mod.rs:2059",
         what: "舰内游走：PointerDown（左键按下）→ pointer_down：仅 Armed/Armed 时进入 Pressed(4) 并轮询悬停，flags&0x40 时此刻播点击音（不确认、不改相位）",
         evidence: Evidence::MachineCode {
             doc: "164-map精确点击命中与真窗口pointer-down-up.md",
@@ -1259,7 +1259,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/map/mod.rs:2056",
+        location: "apps/desktop/src/modes/map/mod.rs:2064",
         what: "舰内游走：PointerUp（左键松开）→ pointer_up：仅 Armed/Pressed；重命中==焦点且可用 → Released(5)（下一帧淡出），否则回 Armed(3) 取消；非 &0x40 播 Confirm 音",
         evidence: Evidence::MachineCode {
             doc: "164-map精确点击命中与真窗口pointer-down-up.md",
@@ -2231,6 +2231,37 @@ pub const BEHAVIORS: &[Behavior] = &[
             reason: "M1 简化：`SlgResultScene::handle` 对任意左键 Click 调 `begin_exit()`；原版是按钮 350 被命中（CGMan 按钮管理器）才退场（docs/175 §4.1）。未做按钮命中区/`ppbtnf.t32` 焦点态/SE（docs/177 §9）。",
         },
     },
+    // ── docs/178：`--debug slg` 真机沙箱的自动输入注入（debug-tools only，非原版行为）
+    // 2026-12-20 新增。这 4 处只是「代理自测时模拟玩家按键」的驱动代码：
+    // 真正的产品交互在 scene.rs / slg_result/mod.rs（上面已各立 Unverified 台账）。
+    Behavior {
+        location: "apps/desktop/src/modes/debug/slg.rs:350",
+        what: "调试沙箱 --debug slg：--auto confirm 在第 4 帧自动注入 Confirm（模拟玩家按 Enter；仅 debug-tools 构建，不是原版输入映射）",
+        evidence: Evidence::Unverified {
+            reason: "代理真机自测工具（docs/178）：`auto_event()` 把 `--auto confirm` 映射为 `InputEvent::Confirm`，经 `on_frame` 送给当前 `SlgScene::handle`；不改变 SLG 规则。它只存在于 `debug-tools` feature 的 `--debug` 子命令，正式 `--no-default-features` 发布不含；被送入的 SlgScene Confirm→全军攻击 是 M1 占位交互，原版无此映射（见 scene.rs:1143 台账）。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/debug/slg.rs:351",
+        what: "调试沙箱 --debug slg：--auto click 在第 4 帧自动注入 Click{x:320,y:240}（模拟左键点击画面中央；仅 debug-tools 构建）",
+        evidence: Evidence::Unverified {
+            reason: "代理真机自测工具（docs/178）：`auto_event()` 把 `--auto click` 映射为中央点 `InputEvent::Click{x:320.0,y:240.0}` 送给 `SlgScene::handle`，用于走 M1 占位的 Click→全军攻击 路径；不是原版点击语义。正式发布不含该代码；产品侧 Click 占位见 scene.rs:1143 台账。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/debug/slg.rs:355",
+        what: "调试沙箱 --debug slg：--auto esc 在第 4 帧自动注入 Cancel（模拟玩家按 Esc；仅 debug-tools 构建）",
+        evidence: Evidence::Unverified {
+            reason: "代理真机自测工具（docs/178）：`auto_event()` 把 `--auto esc` 映射为 `InputEvent::Cancel` 送给 `SlgScene::handle`，用于等待态「不下令开打」→ 观察 GameOver 占位路径；原版 Esc 在战斗中只开暂停菜单。正式发布不含该代码；产品侧 Cancel 占位见 scene.rs:1147 台账。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/debug/slg.rs:509",
+        what: "调试沙箱 --debug slg：结算画面静止帧（res_frame=86）后自动注入 Cancel（模拟玩家按 Esc；仅 debug-tools 构建）",
+        evidence: Evidence::Unverified {
+            reason: "代理真机自测工具（docs/178）：`SlgResultScene` 静止帧被截图后，`Sandbox::frame` 在第 86 个结算帧自动 `handle(InputEvent::Cancel)`，让真实的 fade_out 播放头（69→118）与 `is_done()` 在真窗中走到并可截图；不改变结算逻辑。正式发布不含该代码；产品侧的结算 Cancel 是 M1 简化（见 slg_result/mod.rs:541 台账）。",
+        },
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -2610,7 +2641,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "ac61f48";
+pub const LEDGER_BASELINE_COMMIT: &str = "24c3d18";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {
