@@ -78,19 +78,18 @@
 //! FACE 的 W 207–475 / H 347–480，66 种组合。「统一缩放成某个尺寸」会让
 //! 不同角色身高比例失真 —— 原版不做这件事，这里也不做。
 //!
-//! # GPU 贴图：每槽一张**固定 480×480 画布**（不这么做会泄漏）
+//! # GPU 贴图：默认 480×480 画布 + 常驻缓存（docs/163）
 //!
-//! `rt-gfx` 没有贴图回收 API，`update_texture` 又要求**宽高完全一致**
-//! （`renderer.rs:711`）。而 FACE 有 66 种尺寸，直接「原地覆盖真实尺寸贴图」
-//! 会在换人时尺寸一变就返回 `false`，退回 `upload` —— 每换一次泄漏约 700 KB
-//! （单张最大 475×480×4 = 912 KB）。`sprites()` 里那段注释记的「387 张后静默丢图」
-//! 就是这么来的。
+//! FACE 有 66 种尺寸。立绘先 blit 到一张默认 480×480 的画布（实测最大 W=475、H=480，
+//! 见 [`CANVAS_WIDTH`] / [`CANVAS_HEIGHT`]；`blit_into_resized` 可按需扩容），
+//! 精灵仍画在 `(posX + 偏移, posY)`；画布右下角多出来的部分是**全透明**的，
+//! 直通 alpha 混合下不产生任何影响。
 //!
-//! 做法：**每个槽固定分配一张 480×480 的贴图**（实测最大 W=475、H=480，
-//! 见 [`CANVAS_WIDTH`] / [`CANVAS_HEIGHT`]），把立绘 blit 到画布**左上角**，
-//! 精灵仍画在 `(posX + 偏移, posY)`。
-//! 画布右下角多出来的部分是**全透明**的，直通 alpha 混合下不产生任何影响，
-//! 而 `update_texture` 从此**永远尺寸匹配** ⇒ 零泄漏、零 `upload` 增长。
+//! 上传在 `adv/mod.rs::render_portrait`：docs/163 起走 `renderer.upload_cached`
+//! （key = `@portrait:条目名#WxH`，常驻 GPU LRU）——同一张脸在任何槽 / 来回换人
+//! 命中同一 `TextureId`、零重传；换脸先 acquire 新 key、再 `free_texture` 旧槽句柄，
+//! `release_gpu` 释放三槽。历史注（已过时）：docs/163 之前 `rt-gfx` 没有回收 API，
+//! 只能每槽固定一张 480×480 用 `update_texture` 原地覆盖，那时才说「不固定画布会泄漏」。
 //!
 //! # alpha 是**直通**（非预乘），所以**不能** `unpremultiply`
 //!
@@ -143,8 +142,9 @@ pub const FADE_MS: f32 = 100.0;
 
 /// 固定画布宽。实测 FACE 最大宽 **475**，取 480 留 5 px 余量。
 ///
-/// 为什么不是「每张图自己的宽」：见模块文档「GPU 贴图」一节 ——
-/// 尺寸一变 `update_texture` 就失效，只能 `upload`，而 `rt-gfx` 没有回收 API。
+/// 默认画布宽：见模块文档「GPU 贴图」一节。docs/163 之前固定 480×480 是为了让
+/// `update_texture` 永远尺寸匹配；现在上传走 `upload_cached`，仍沿用 480×480
+/// 作为默认画布（`blit_into_resized` 可按需扩容）。
 pub const CANVAS_WIDTH: u32 = 480;
 /// 固定画布高。实测 FACE 最大高 **480**，正好等于屏幕高。
 pub const CANVAS_HEIGHT: u32 = 480;
@@ -415,9 +415,9 @@ fn load_in(
         );
     }
 
-    // 不用 `Tbm16Layout::Rgb555`：那是**背景 TBM 16bpp** 的补偿
-    // （见 `bg.rs` 模块文档），T32 是 32bpp、alpha 是独立第 4 字节，
-    // 默认解码路径就是对的。
+    // 不用 `Tbm16Layout`：那是给**背景 TBM 16bpp** 的布局选项（docs/155 起默认已是
+    // 原版 Rgb565；docs/165 起 bg.rs 也改用默认选项，不再显式 `Rgb555`）。T32 是
+    // 32bpp、alpha 是独立第 4 字节，默认解码路径就是对的。
     Ok(Portrait {
         full_path,
         surface: Arc::clone(&image.surface),
@@ -519,7 +519,8 @@ pub enum SlotAction {
 ///
 /// 那是**换装时不闪烁**的优化（新旧两组对象同时存在、旧的淡出）。
 /// 原版 `61596` 双缓冲在单缓冲实现里退化为贴图复用：
-/// 每槽一张固定画布 + `update_texture` 原地覆盖，画面本来就是连续的一张图，
+/// 每槽沿用同一画布（docs/163 起上传走 `upload_cached`，换脸先 acquire 新 key 再
+/// free 旧句柄，同一张脸还会命中同一 `TextureId`），画面本来就是连续的一张图，
 /// 不存在「旧图先消失再出现新图」的空档。
 #[derive(Debug, Clone)]
 pub struct PortraitLayer {

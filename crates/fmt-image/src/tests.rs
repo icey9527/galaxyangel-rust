@@ -308,7 +308,8 @@ fn tbm16_x1r5g5b5_bit_layout() {
 
 #[test]
 fn tbm16_rgb555_bit_layout() {
-    // 实测支持的布局：R=15..11、G=10..6、B=4..0，bit5 空出，无 alpha
+    // 按位统计拟合的对照布局（docs/155 证明原版实际是 Rgb565）：
+    // R=15..11、G=10..6、B=4..0，bit5 空出，无 alpha
     let v: u16 = (21 << 11) | (10 << 6) | 7;
     let data = single(b"TBM ", 1, 1, Some(16), &[row_u16(&[v])]);
     let img = Surface::decode_with(&data, DecodeOptions::with_tbm16(Tbm16Layout::Rgb555))

@@ -76,7 +76,11 @@ pub enum ReleaseOutcome {
 }
 
 /// `upload_cached` 常驻缓存默认最多保留多少条（与 `tex_cache::DEFAULT_MAX_ENTRIES` 同值）。
-pub const DEFAULT_UPLOAD_CACHE_MAX_ENTRIES: usize = 64;
+///
+/// docs/170：64 → 256。一张地图 4 块共 76 个贴图名（`MapScene::open` 登记 150 个图头），
+/// 旧默认 64 条在预取/访问到 BLOCK4 前就会把本图块挤掉重传；256 条可容纳整张地图 +
+/// 常见共享（title/ADV 用过的贴图）。**字节上限仍是 64 MiB**，最坏内存不因此增加。
+pub const DEFAULT_UPLOAD_CACHE_MAX_ENTRIES: usize = 256;
 /// `upload_cached` 常驻缓存默认最多保留多少估算字节（RGBA8 像素 = `w * h * 4`，64 MiB）。
 pub const DEFAULT_UPLOAD_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
@@ -3800,6 +3804,33 @@ mod tests {
         assert_eq!(cache.counters(), (1, 3, 1));
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.bytes(), 32);
+    }
+
+    /// docs/170：默认条数上限 256（容纳整张地图 4 块 76 个贴图名 + 掩码图 + 常见共享），
+    /// 字节上限仍 64 MiB（最坏 GPU 估算内存不增）。旧默认 64 条在预取到 97+ 张时就会
+    /// 把本图块贴图挤出常驻表 → 再访问时重传。
+    #[test]
+    fn default_upload_cache_limits_fit_whole_map_and_keep_byte_cap() {
+        assert_eq!(DEFAULT_UPLOAD_CACHE_MAX_ENTRIES, 256, "docs/170：64 → 256");
+        assert_eq!(DEFAULT_UPLOAD_CACHE_MAX_BYTES, 64 * 1024 * 1024, "字节上限不变");
+        let mut cache = UploadCache::default();
+        let mut next = 1u32;
+        // 200 张 4×4 的小图（超过旧 64 条上限；字节 200*64=12.8KB 远低于 64MiB）。
+        for i in 0..200 {
+            let _ = cached_upload(&mut cache, &format!("map_tex_{i}.t32"), &mut next);
+        }
+        assert_eq!(
+            cache.counters(),
+            (0, 200, 0),
+            "默认 256 条下 200 张不同贴图 0 淘汰（旧默认 64 会淘汰 136）"
+        );
+        assert_eq!(cache.len(), 200);
+        // 第 257..260 条才触发 LRU：260 - 256 = 4 淘汰。
+        for i in 200..260 {
+            let _ = cached_upload(&mut cache, &format!("map_tex_{i}.t32"), &mut next);
+        }
+        assert_eq!(cache.counters().2, 4, "260 条 - 256 上限 = 4 条 LRU 淘汰");
+        assert_eq!(cache.len(), 256);
     }
 
     /// 源码护栏：真 `Renderer` 的入口必须接到 `UploadCache`（没有 GPU 也能钉住接线）。

@@ -50,10 +50,13 @@
 //! 这类明确报成 [`FaceMissing::NoAsset`]，调用方降级为「不画头像」并打印原因：
 //! **不 panic，也不静默**。
 //!
-//! # 格式：`T32 ` 是 32bpp，**不需要** `Rgb555` 那套处理
+//! # 格式：`T32 ` 是 32bpp，**不需要** `Tbm16Layout` 那套处理
 //!
-//! [`super::bg`] 里有一段 `DecodeOptions::with_tbm16(Tbm16Layout::Rgb555)`，
-//! 那是因为背景是 **`TBM ` 16bpp**，bit15 不是 alpha。`MINIFACE` 完全不同：
+//! `Tbm16Layout`（`Rgb565`/`Rgb555`/`A1R5G5B5`/`X1R5G5B5`）只对 **`TBM ` 16bpp**
+//! 有意义：原版加载器对 `colorBits == 16` 请求的是 `D3DFMT_R5G6B5`，`fmt-image`
+//! 自 docs/155 起默认 `Rgb565`；[`super::bg`] 自 docs/165 起也走
+//! `DecodeOptions::default()`（不再显式 `Rgb555`，`Rgb555` 仅留作显式对照；
+//! 旧注释说「`bg` 里有一段 `with_tbm16(Rgb555)`」已过时）。`MINIFACE` 完全不同：
 //!
 //! * magic **282/282 全是 `T32 `**（32bpp `BGRA8888`，测试
 //!   `real_all_reachable_minifaces_are_102x120` 逐条断言）；
@@ -512,9 +515,10 @@ pub enum FaceAction {
 /// > 还在，最后的「有贴图就画」照样把它画出来 ——
 /// > **框里挂着上一个说话人的脸**。
 ///
-/// 修法不是「在 `return` 前顺手清一下贴图」：`rt-gfx` 没有回收 API，
-/// 清掉句柄就意味着「隐藏→再显示」要重新 `upload` 一张（泄漏），
-/// 而「换脸」本来可以 `update_texture` 原地覆盖同一张。
+/// 修法不是「在 `return` 前顺手清一下贴图」：清掉句柄会让「隐藏→再显示」重新上传，
+/// 而且把「该不该画」和「手上有没有贴图」混成同一个问题。
+/// （旧注释写「`rt-gfx` 没有回收 API / `update_texture` 原地覆盖」是 docs/160/163
+/// 之前的实现；现已改走 `upload_cached` / `free_texture`，拆分两件事的结论不变。）
 ///
 /// 所以拆成两件事，各由一个字段回答：
 ///
@@ -897,7 +901,7 @@ mod tests {
     ///
     /// 1. 它把「框里该放 MINIFACE，且恒 102×120」从**两个样本**升级成
     ///    **全部可达样本**，`draw_position` 的 `(+3,+2)` 才有了依据；
-    /// 2. 它同时把「T32 是 32bpp、不走 TBM16 的 `Rgb555` 分支」钉住：
+    /// 2. 它同时把「T32 是 32bpp、不走 TBM16 的 `Tbm16Layout` 分支（默认 `Rgb565`）」钉住：
     ///    magic 逐条断言是 `T32 `；
     /// 3. 它把 `pos == FACE_WIN + 居中偏移` 这条**交叉验证**钉住：
     ///    游戏自己存的位置与「框内居中」在 282/282 上完全一致，

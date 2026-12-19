@@ -186,7 +186,7 @@
     （305303/307200 透明），生产 `decode_map_surface` 已是显式 Rgb565（docs/155 已改，注释也说明了历史）。
   - `apps/desktop/src/tex_cache.rs` 的 `real_explicit_rgb555_option_is_a_separate_cache_entry_and_honored` 测试：
     验证显式非默认选项进缓存键、按该选项解码，合法。
-- **写域外仍过时的注释（未改，已报 lead 派给对应并行代理）**：
+- **写域外仍过时的注释（未改，已报 lead 派给对应并行代理）**（**2026-12-19 清理记录，docs/172**：下列 `face.rs`、`portrait.rs`、`adv/mod.rs`、`docs/155`、`docs/136` 已由 docs/172 清掉；`tex_cache.rs:286/:402` 与 `docs/03`/`docs/06` 仍未改，见 docs/172 §未改清单）：
   - `apps/desktop/src/tex_cache.rs:286`（例子「如 `bg`/`place` 的 `Rgb555`」）与 `:402`（「`bg` / `place` 用
     `DecodeOptions::with_tbm16(Tbm16Layout::Rgb555)`」）——现在 bg/place 都用默认选项；`:298` 的 `name#tbm16=Rgb555`
     作为显式选项示例仍成立。
@@ -364,8 +364,11 @@
    的 `renderer.upload` 分支未在测试中实际执行 GPU（沿用 `for_test` 假句柄 + 源码护栏，和 rat_layer 既有做法一致）。
 3. **A1/Rgb565 无 header 自动判定**：docs/155 已证全量 421 张 TBM16 bit5 恒 0、无 A1 资源，本轮沿用不做自动检测，
    仅把 bg/place 改为默认 Rgb565。
-4. **写域外过时注释/文档**：§3.3 列出的 `tex_cache.rs:286/:402`、`face.rs:53-55`、`portrait.rs:418`、
-   `adv/mod.rs:9585`、`docs/155:123-126`、`docs/136:75/286`、`adv_driver.rs` 其它「未实现」历史注释、
-   `modes/debug/advrun.rs:445` 简化表未改，已报 lead。
+4. ~~**写域外过时注释/文档**~~ **已清（2026-12-19，docs/172）**：§3.3 列出的 `face.rs:53-55`（另 `:900` 的测试文档）、
+   `portrait.rs:418`（另模块文档/`CANVAS_WIDTH` 的 GPU 缓存旧说法）、`adv/mod.rs` 的 `Rgb555` 注释（现 :9670 附近；
+   另 `Backlog 未实现`/eyecatch「尚未接这 5 个按钮」/GPU 缓存「没有回收 API」等过时注释）、`docs/155:123-126`
+   （其后追加更正）、`docs/136:75/286`（文末追加「后续进展（docs/137-170）」）已由 docs/172 清理（只改注释/文档）。
+   **仍未改**：`tex_cache.rs:286/:402`（在缓存写域；截至本轮收尾仍写旧选项）、`adv_driver.rs` 其它「未实现」历史注释、
+   `modes/debug/advrun.rs:445` 简化表、`adv/mod.rs` 的运行时日志字符串「Backlog 尚未实现」等 —— 见 docs/172 §未改清单。
 5. **同 priority tie**：仍按 `.rat` 对象数组序代替原版不可复现的堆指针序（docs/152 §1.3），本轮未变。
 6. **变异只做了定向测试级别**，没有对每个并行代理的改动跑变异；全量结果受并行代理 WIP 影响，以最终一次重跑为准。

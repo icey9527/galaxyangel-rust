@@ -54,7 +54,8 @@
 
 pub mod table;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use fmt_font::render::Canvas;
 use rt_gfx::{Renderer, SpriteDraw, TextureId};
@@ -63,6 +64,49 @@ use crate::assets_source::Assets;
 use crate::speakers::SpeakerNames;
 
 pub use table::{BlockDef, EventRow, FaceTable, GameClock, MapButton, MapTable, PlaceTable, TbiTable};
+
+/// docs/170：`MapScene::open_with_snapshot` 的分段耗时（**只读诊断，仅测试构建**）。
+///
+/// 无 GPU 的 debug bench 用 `last_open_profile()` 取最近一次 `open*` 的拆解：
+/// 读表 / tbi / 说话人表 / 辅助表 / 76 个图头（`read_path + Header::parse` + 命中掩码解码）/
+/// BGM 表 / 收尾。间隔是 `Instant::now()` 的墙钟毫秒；`#[cfg(test)]` 之外字段不参与生产逻辑。
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct MapOpenProfile {
+    pub map_table_ms: f64,
+    pub tbi_read_ms: f64,
+    pub speakers_ms: f64,
+    pub tbi_parse_ms: f64,
+    pub aux_tables_ms: f64,
+    pub headers_ms: f64,
+    /// `need()` 实际走到 `read_path` 的图数（含缺失的可选图）。
+    pub header_reads: usize,
+    /// `need()` 命中进程级图头缓存的次数（docs/170）。
+    pub header_cache_hits: usize,
+    /// 为命中掩码解码的贴图数。
+    pub mask_decodes: usize,
+    /// `need()` 里 `assets.read_path` 的累计耗时（debug；含失败）。
+    pub header_read_ms: f64,
+    /// `need()` 里为命中掩码 `Surface::decode` 的累计耗时（debug）。
+    pub mask_decode_ms: f64,
+    /// `read_path` 失败的图数（可选图缺失 → 跳过）。
+    pub missing_reads: usize,
+    pub bgm_ms: f64,
+    pub tail_ms: f64,
+    pub total_ms: f64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_OPEN_PROFILE: std::cell::RefCell<Option<MapOpenProfile>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// docs/170：最近一次 `open*` 的分段耗时（bench 用；仅测试构建）。
+#[cfg(test)]
+pub(crate) fn last_open_profile() -> Option<MapOpenProfile> {
+    LAST_OPEN_PROFILE.with(|p| *p.borrow())
+}
 
 /// 一次输入后地图给出的「下一步请求」。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -345,30 +389,232 @@ const MAP_BGM_SECTION: &str = "ADV_BGM";
 ///
 /// 真实数据：`41 → BGM_A20.wav`、`26 → BGM_A07.wav`（`ADV_BGM` 是 ordinal 段，
 /// key 存在 `Entry::key`，value 为拉丁 1 文件名）。id 0 / 表缺失 / 无此条 → `None`。
+///
+/// docs/170：整张 `adv_sound.tbl` 的 `ADV_BGM` 映射按 `Assets::dir()` 进程级缓存；
+/// 同一取值顺序保持「第一条 `name.is_none()` 且 key 相等、value 非空的条目胜出」
+/// （`entry().or_insert()` 只在空槽写入非空值）。
 fn resolve_map_bgm_file(assets: &Assets, id: u16) -> Option<String> {
     if id == 0 {
         return None;
     }
+    let dir_key = assets.dir().to_string_lossy().to_ascii_lowercase();
+    let mut guard = lock_cache(map_bgm_cache());
+    if let Some(map) = guard.get(&dir_key) {
+        return map.get(&id).cloned();
+    }
     let raw = assets.read_path(MAP_BGM_TABLE).ok()?;
     let tbl = fmt_tbl::Iidx::parse(&raw).ok()?;
+    let mut map: HashMap<u16, String> = HashMap::new();
     for e in tbl.entries_in(MAP_BGM_SECTION) {
         if e.name.is_some() {
             continue;
         }
-        if e.key == u32::from(id) {
-            let s = e.value_latin1();
-            if !s.is_empty() {
-                return Some(s);
-            }
+        let Ok(key) = u16::try_from(e.key) else { continue };
+        let s = e.value_latin1();
+        if !s.is_empty() {
+            map.entry(key).or_insert(s);
         }
     }
-    None
+    let found = map.get(&id).cloned();
+    guard.insert(dir_key, Arc::new(map));
+    found
+}
+
+/// docs/170：进程级地图静态缓存。清一色**只读静态资源**（原版数据容器约定只读），
+/// 键 = `Assets::dir()`（小写）+ 资源名 / 位深套 / tbi_no，因此同一数据目录的不同
+/// `Assets` 实例（每次 `Assets::open_default()`）共享；临时目录测试彼此隔离。
+///
+/// 背景（docs/170 §1）：`open` 的 `need()` 对 **150 个名字**逐个 `read_path`（整文件解压）
+/// + `Header::parse`，debug 实测 **724–966ms**（其中 read_path 864ms）。图头与解析后的表
+/// 跨 `MapScene` 复用后，再进地图（选完事件回 ADV 再 `\Exit(1)`、读档、同进程再次开图）
+/// 的 `open` 只剩查表 + clone。
+///
+/// **只缓存确定性结果**：读取失败 / 解析失败也按原错误文本缓存（相同目录重复 open 仍得到
+/// 逐字相同的错误/跳过语义，缺失的可选图不再每次重试 40+ 个容器的查找）；`header_reads`
+/// 只统计真正走到 `read_path` 的次数，命中缓存的计入 `header_cache_hits`。
+fn lock_cache<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `need()` 里一张图的图头结果（缓存值；`ImageRect` / `AlphaMask` 都是纯数据）。
+#[derive(Debug, Clone)]
+enum CachedMask {
+    /// 不需要命中掩码（无 `0x400` / TBM / 可点击且穿透）。
+    NotNeeded,
+    /// 掩码已建（`open` 时 clone 一份进 MapScene —— `AlphaMask` 约 w*h/8 字节）。
+    Ready(AlphaMask),
+    /// 需要但 `tex_cache` 解码失败：保存原因，每次 open 仍打印同一句 eprintln（旧行为）。
+    DecodeFailed(String),
+}
+
+#[derive(Debug, Clone)]
+enum CachedHeader {
+    Ready { rect: ImageRect, mask: CachedMask },
+    /// `read_path` 失败（原始 `{e}`）：`required` 时旧文案 `读不到资源 {name}：{e}`，否则跳过。
+    ReadFailed(String),
+    /// `Header::parse` 失败（原始 `{e}`）：旧实现无论 required 与否都返回 Err。
+    ParseFailed(String),
+}
+
+fn map_header_cache() -> &'static Mutex<HashMap<String, CachedHeader>> {
+    static C: OnceLock<Mutex<HashMap<String, CachedHeader>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn map_table_cache() -> &'static Mutex<HashMap<String, MapTable>> {
+    static C: OnceLock<Mutex<HashMap<String, MapTable>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn face_table_cache() -> &'static Mutex<HashMap<String, FaceTable>> {
+    static C: OnceLock<Mutex<HashMap<String, FaceTable>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn place_table_cache() -> &'static Mutex<HashMap<String, PlaceTable>> {
+    static C: OnceLock<Mutex<HashMap<String, PlaceTable>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn speaker_cache() -> &'static Mutex<HashMap<String, Arc<SpeakerNames>>> {
+    static C: OnceLock<Mutex<HashMap<String, Arc<SpeakerNames>>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn tbi_cache() -> &'static Mutex<HashMap<String, Arc<TbiTable>>> {
+    static C: OnceLock<Mutex<HashMap<String, Arc<TbiTable>>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn map_bgm_cache() -> &'static Mutex<HashMap<String, Arc<HashMap<u16, String>>>> {
+    static C: OnceLock<Mutex<HashMap<String, Arc<HashMap<u16, String>>>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// docs/170：`open` 里每张图 `Header::parse` 只需要前面一小段（`T32` 偏移表在 0x20、
+/// `TBM` 在 0x28，加 `parts * 4` 字节偏移表；常规 parts=1..4 → ≤44 字节）。
+/// 取 512 字节足够；更长的偏移表（parts > ~110）在 `Header::parse` 失败后回退全量读，
+/// 失败语义与旧实现一致。
+const MAP_HEADER_PREFIX_MAX: usize = 512;
+
+/// 读 `map.tbl`/`Map16.tbl` 并解析（进程级缓存；失败不缓存 → 每次仍按旧路径报错）。
+fn load_map_table_cached(assets: &Assets, dir_key: &str, set: MapAssetSet) -> Result<MapTable, String> {
+    let key = format!("{dir_key}|{}", set.label());
+    if let Some(t) = lock_cache(map_table_cache()).get(&key) {
+        return Ok(t.clone());
+    }
+    let raw = read_map_table(assets, set)?;
+    let parsed = MapTable::parse(&raw)?;
+    lock_cache(map_table_cache()).insert(key, parsed.clone());
+    Ok(parsed)
+}
+
+fn load_face_table_cached(assets: &Assets, dir_key: &str, set: MapAssetSet) -> FaceTable {
+    let key = format!("{dir_key}|{}", set.label());
+    if let Some(t) = lock_cache(face_table_cache()).get(&key) {
+        return t.clone();
+    }
+    let parsed = assets
+        .read_path(set.face_table_name())
+        .or_else(|_| {
+            if set == MapAssetSet::Tex32 {
+                assets.read_path("face.tbl")
+            } else {
+                Err(String::from("no lower-case TEX16 face table"))
+            }
+        })
+        .ok()
+        .and_then(|b| FaceTable::parse(&b).ok())
+        .unwrap_or_default();
+    lock_cache(face_table_cache()).insert(key, parsed.clone());
+    parsed
+}
+
+fn load_place_table_cached(assets: &Assets, dir_key: &str, set: MapAssetSet) -> PlaceTable {
+    let key = format!("{dir_key}|{}", set.label());
+    if let Some(t) = lock_cache(place_table_cache()).get(&key) {
+        return t.clone();
+    }
+    let parsed = assets
+        .read_path(set.place_table_name())
+        .or_else(|_| {
+            if set == MapAssetSet::Tex32 {
+                assets.read_path("bg.tbl")
+            } else {
+                Err(String::from("no lower-case TEX16 bg table"))
+            }
+        })
+        .ok()
+        .and_then(|b| PlaceTable::parse(&b).ok())
+        .unwrap_or_default();
+    lock_cache(place_table_cache()).insert(key, parsed.clone());
+    parsed
+}
+
+/// `adv_sys.tbl [SPEAKER]` 解析结果（进程级缓存；失败 → `None` 不缓存，与旧路径一致）。
+fn load_speakers_cached(assets: &Assets, dir_key: &str) -> Option<Arc<SpeakerNames>> {
+    if let Some(s) = lock_cache(speaker_cache()).get(dir_key) {
+        return Some(Arc::clone(s));
+    }
+    let parsed = assets
+        .read_path("adv_sys.tbl")
+        .ok()
+        .and_then(|b| SpeakerNames::parse(&b).ok())?;
+    let arc = Arc::new(parsed);
+    lock_cache(speaker_cache()).insert(dir_key.to_string(), Arc::clone(&arc));
+    Some(arc)
+}
+
+/// `tbi_%02d.tbl` 解析结果（键 = dir + tbi_no；解析依赖的 SPEAKER 表只随目录变）。
+/// 失败不缓存（每次仍给出原来的 `Err(String)`）。
+fn load_tbi_cached(
+    assets: &Assets,
+    dir_key: &str,
+    tbi_no: u32,
+    speakers: Option<&SpeakerNames>,
+) -> Result<Arc<TbiTable>, String> {
+    let key = format!("{dir_key}|{tbi_no}");
+    if let Some(t) = lock_cache(tbi_cache()).get(&key) {
+        return Ok(Arc::clone(t));
+    }
+    let tbi_name = TbiTable::file_name(tbi_no);
+    let tbi_raw = assets
+        .read_path(&tbi_name)
+        .map_err(|e| format!("读不到 {tbi_name}（state[0]={tbi_no}）：{e}"))?;
+    let parsed = Arc::new(TbiTable::parse(tbi_no, &tbi_raw, speakers)?);
+    lock_cache(tbi_cache()).insert(key, Arc::clone(&parsed));
+    Ok(parsed)
+}
+
+/// 测试/bench 专用：清空所有进程级地图静态缓存（冷/热 open 对照；生产永不调用）。
+#[cfg(test)]
+pub(crate) fn clear_map_static_caches() {
+    lock_cache(map_header_cache()).clear();
+    lock_cache(map_table_cache()).clear();
+    lock_cache(face_table_cache()).clear();
+    lock_cache(place_table_cache()).clear();
+    lock_cache(speaker_cache()).clear();
+    lock_cache(tbi_cache()).clear();
+    lock_cache(map_bgm_cache()).clear();
+}
+
+/// docs/170：Armed 空闲期的逐帧预取状态（方案 a：主线程、每帧最多 1 张，不做后台线程）。
+///
+/// * `Idle`：本轮空闲期还没开始（`needs_tick()` 为真 → 下一次 tick 建队列）；切块后 /
+///   菜单返回 / `release_gpu` 之后重新置 Idle（已进 `textures` 的不再重做）。
+/// * `Active { decode, upload }`：`decode` = 还没解码的名字（tick 里每帧 CPU decode 1 张进
+///   `tex_cache`，随后移入 `upload`）；`upload` = 已解码、等 `gpu_sprites_with` 每帧上传 1 张。
+/// * `Done`：本轮预取完成 → `needs_tick()` 不再因此为真（宿主可睡眠，不常驻帧循环）。
+#[derive(Debug, Default)]
+enum MapPrefetch {
+    #[default]
+    Idle,
+    Active {
+        decode: VecDeque<String>,
+        upload: VecDeque<String>,
+    },
+    Done,
 }
 
 /// 地图场景（M2）。
 pub struct MapScene {
     table: MapTable,
-    tbi: TbiTable,
+    /// docs/170：跨 MapScene 复用的解析结果（`Arc`；`open` 命中缓存时零解析）。
+    tbi: Arc<TbiTable>,
     block: u32,
     clock: GameClock,
     /// 这一份场景是从哪套位深表读出来的（`MapAssetSet::Tex32` / `Tex16`）。
@@ -432,7 +678,7 @@ pub struct MapScene {
     bgm_ops: Vec<MapBgmOp>,
     face_tbl: FaceTable,
     place_tbl: PlaceTable,
-    speakers: Option<SpeakerNames>,
+    speakers: Option<Arc<SpeakerNames>>,
     /// 所有已读过头的资源（键 = 小写资源名）——**含全部 4 块的**，换块不需要重读。
     rects: BTreeMap<String, ImageRect>,
     /// 原版 `CGTexObj::PtCanClick` 的 1-bit alpha 命中掩码（键 = 小写资源名）。
@@ -445,6 +691,8 @@ pub struct MapScene {
     /// 文字画布贴图（一次一张；焦点/块变化时 `update_texture`）。
     text_tex: Option<TextureId>,
     text_key: Option<TextKey>,
+    /// docs/170：Armed 空闲逐帧预取（见 [`MapPrefetch`]）。
+    prefetch: MapPrefetch,
 }
 
 /// 三行 COM + 说话人（文字层是否需要重画的判据）。
@@ -547,44 +795,35 @@ impl MapScene {
         flags: &[u8; 256],
         snapshot: MapSnapshot,
     ) -> Result<Self, String> {
-        let raw = read_map_table(assets, asset_set)?;
-        let table = MapTable::parse(&raw)?;
+        #[cfg(test)]
+        let (mut profile, mut t_mark) = (MapOpenProfile::default(), std::time::Instant::now());
+        #[cfg(test)]
+        macro_rules! lap {
+            ($field:ident) => {{
+                profile.$field = t_mark.elapsed().as_secs_f64() * 1000.0;
+                t_mark = std::time::Instant::now();
+            }};
+        }
+        // docs/170：静态表解析结果进程级缓存（键 = Assets::dir() + 位深套）；失败不缓存。
+        let dir_key = assets.dir().to_string_lossy().to_ascii_lowercase();
+        let table = load_map_table_cached(assets, &dir_key, asset_set)?;
+        #[cfg(test)]
+        lap!(map_table_ms);
         let tbi_no = state28[0];
-        let tbi_name = TbiTable::file_name(tbi_no);
-        let tbi_raw = assets
-            .read_path(&tbi_name)
-            .map_err(|e| format!("读不到 {tbi_name}（state[0]={tbi_no}）：{e}"))?;
-        let speakers = assets
-            .read_path("adv_sys.tbl")
-            .ok()
-            .and_then(|b| SpeakerNames::parse(&b).ok());
-        let tbi = TbiTable::parse(tbi_no, &tbi_raw, speakers.as_ref())?;
+        let speakers = load_speakers_cached(assets, &dir_key);
+        #[cfg(test)]
+        lap!(speakers_ms);
+        // tbi 的读 + 解析都在 load_tbi_cached 里（缓存命中时零读盘/零解析）；
+        // 失败信息逐字保持旧文案「读不到 tbi_%02d.tbl（state[0]=…）：…」。
+        let tbi = load_tbi_cached(assets, &dir_key, tbi_no, speakers.as_deref())?;
+        #[cfg(test)]
+        lap!(tbi_parse_ms);
         // `0x40ED80` 的 5 张表：map.tbl(+0) / Face.tbl(+28) / Bg.tbl(+56) / Adv.tbl(+84) /
         // adv_sys.tbl(+112)。地图用到的只有 Face.tbl[MINIFACE] 与 Bg.tbl[PLACE]（都可选）。
-        let face_tbl = assets
-            .read_path(asset_set.face_table_name())
-            .or_else(|_| {
-                if asset_set == MapAssetSet::Tex32 {
-                    assets.read_path("face.tbl")
-                } else {
-                    Err(String::from("no lower-case TEX16 face table"))
-                }
-            })
-            .ok()
-            .and_then(|b| FaceTable::parse(&b).ok())
-            .unwrap_or_default();
-        let place_tbl = assets
-            .read_path(asset_set.place_table_name())
-            .or_else(|_| {
-                if asset_set == MapAssetSet::Tex32 {
-                    assets.read_path("bg.tbl")
-                } else {
-                    Err(String::from("no lower-case TEX16 bg table"))
-                }
-            })
-            .ok()
-            .and_then(|b| PlaceTable::parse(&b).ok())
-            .unwrap_or_default();
+        let face_tbl = load_face_table_cached(assets, &dir_key, asset_set);
+        let place_tbl = load_place_table_cached(assets, &dir_key, asset_set);
+        #[cfg(test)]
+        lap!(aux_tables_ms);
 
         let block = state28[3];
         let block_def = table
@@ -602,6 +841,7 @@ impl MapScene {
         let mut hit_masks: BTreeMap<String, AlphaMask> = BTreeMap::new();
         let mut need = |name: &str,
                         rects: &mut BTreeMap<String, ImageRect>,
+                        hit_masks: &mut BTreeMap<String, AlphaMask>,
                         required: bool|
          -> Result<(), String> {
             if name.is_empty() {
@@ -611,65 +851,151 @@ impl MapScene {
             if rects.contains_key(&key) {
                 return Ok(());
             }
-            let bytes = match assets.read_path(name) {
-                Ok(b) => b,
-                Err(e) => {
-                    return if required {
+            // docs/170：进程级图头缓存（键 = dir + 小写名）。命中 → 零读盘零解码；
+            // 未命中 → 只读前缀解析图头（非掩码图不再整文件解压）。失败结果同样缓存。
+            let cache_key = format!("{dir_key}|{key}");
+            let hit = lock_cache(map_header_cache()).get(&cache_key).cloned();
+            let entry = if let Some(e) = hit {
+                #[cfg(test)]
+                {
+                    profile.header_cache_hits += 1;
+                }
+                e
+            } else {
+                let computed = (|| -> CachedHeader {
+                    #[cfg(test)]
+                    {
+                        profile.header_reads += 1;
+                    }
+                    #[cfg(test)]
+                    let t_read = std::time::Instant::now();
+                    let prefix = assets.read_path_prefix(name, MAP_HEADER_PREFIX_MAX);
+                    #[cfg(test)]
+                    {
+                        profile.header_read_ms += t_read.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    let bytes = match prefix {
+                        Ok(b) => b,
+                        Err(e) => {
+                            #[cfg(test)]
+                            {
+                                profile.missing_reads += 1;
+                            }
+                            return CachedHeader::ReadFailed(e);
+                        }
+                    };
+                    // 常规图头（T32/TBM 偏移表 + parts*4）在 512B 前缀内；前缀解析失败
+                    // （parts 特别多被截断 / 前缀里就是坏数据）→ 回退全量读，让错误文案与
+                    // 旧实现（read_path 整读 + Header::parse）逐字一致。
+                    let h = match fmt_image::Header::parse(&bytes) {
+                        Ok(h) => h,
+                        Err(_) => {
+                            #[cfg(test)]
+                            let t_full = std::time::Instant::now();
+                            let full = assets.read_path(name);
+                            #[cfg(test)]
+                            {
+                                profile.header_read_ms += t_full.elapsed().as_secs_f64() * 1000.0;
+                            }
+                            let full = match full {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    #[cfg(test)]
+                                    {
+                                        profile.missing_reads += 1;
+                                    }
+                                    return CachedHeader::ReadFailed(e);
+                                }
+                            };
+                            match fmt_image::Header::parse(&full) {
+                                Ok(h) => h,
+                                Err(e) => return CachedHeader::ParseFailed(format!("{e}")),
+                            }
+                        }
+                    };
+                    // 原版 `.t32` loader（`0x620981B0`）把文件头 `+0x04` 的 `status & 0xD02` 或进对象 flags：
+                    // `0x100` 可点击、`0x400` 查 1-bit alpha 掩码、`0x800` 不可点击时穿透。
+                    let clickable = h.status & 0x100 != 0;
+                    let alpha_hit = h.status & 0x400 != 0;
+                    let pass_through = h.status & 0x800 != 0;
+                    // `CGTbmObj::PtCanClick`（`0x6209B5E0`）从不查掩码（只看 rect），TBM 即便带 0x400 也不建。
+                    // `!clickable && pass_through` 的对象在 `CGTexObj::PtCanClick` 第一行就返回 0，
+                    // 像素无关 → 不建掩码。
+                    let needs_mask = alpha_hit && !h.kind.is_tbm() && (clickable || !pass_through);
+                    let mask = if needs_mask {
+                        #[cfg(test)]
+                        {
+                            profile.mask_decodes += 1;
+                        }
+                        #[cfg(test)]
+                        let t_mask = std::time::Instant::now();
+                        // docs/170：掩码需要像素 → 走 tex_cache 解码一次并留缓存；
+                        // 随后 `upload_if_needed` 的 `decode_image_detailed` 命中同一 `Arc`。
+                        let decoded =
+                            crate::tex_cache::decode_image_detailed(assets, name, map_decode_options());
+                        #[cfg(test)]
+                        {
+                            profile.mask_decode_ms += t_mask.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        match decoded {
+                            Ok(c) => CachedMask::Ready(AlphaMask::from_surface(&c.surface)),
+                            Err(e) => CachedMask::DecodeFailed(e.message()),
+                        }
+                    } else {
+                        CachedMask::NotNeeded
+                    };
+                    CachedHeader::Ready {
+                        rect: ImageRect {
+                            x: h.pos_x,
+                            y: h.pos_y,
+                            w: h.width as i32,
+                            h: h.height as i32,
+                            priority: h.priority,
+                            additive: h.status & 0x02 != 0,
+                            clickable,
+                            alpha_hit,
+                            pass_through,
+                        },
+                        mask,
+                    }
+                })();
+                lock_cache(map_header_cache()).insert(cache_key, computed.clone());
+                computed
+            };
+            match entry {
+                CachedHeader::Ready { rect, mask } => {
+                    match mask {
+                        CachedMask::NotNeeded => {}
+                        CachedMask::Ready(m) => {
+                            hit_masks.insert(key.clone(), m);
+                        }
+                        CachedMask::DecodeFailed(e) => {
+                            eprintln!("  [地图] 命中掩码 {name} 解码失败（退化为矩形命中）：{e}");
+                        }
+                    }
+                    rects.insert(key, rect);
+                    Ok(())
+                }
+                CachedHeader::ReadFailed(e) => {
+                    if required {
                         Err(format!("读不到资源 {name}：{e}"))
                     } else {
                         Ok(())
-                    };
-                }
-            };
-            let h = fmt_image::Header::parse(&bytes)
-                .map_err(|e| format!("资源 {name} 头解析失败：{e}"))?;
-            // 原版 `.t32` loader（`0x620981B0`）把文件头 `+0x04` 的 `status & 0xD02` 或进对象 flags：
-            // `0x100` 可点击、`0x400` 查 1-bit alpha 掩码、`0x800` 不可点击时穿透。
-            let clickable = h.status & 0x100 != 0;
-            let alpha_hit = h.status & 0x400 != 0;
-            let pass_through = h.status & 0x800 != 0;
-            // `CGTbmObj::PtCanClick`（`0x6209B5E0`）从不查掩码（只看 rect），TBM 即便带 0x400 也不建。
-            // `!clickable && pass_through` 的对象在 `CGTexObj::PtCanClick` 第一行就返回 0，
-            // 像素无关 → 不建掩码。
-            let needs_mask = alpha_hit
-                && !h.kind.is_tbm()
-                && (clickable || !pass_through);
-            if needs_mask {
-                match fmt_image::Surface::decode(&bytes) {
-                    Ok(surface) => {
-                        hit_masks.insert(key.clone(), AlphaMask::from_surface(&surface));
-                    }
-                    Err(e) => {
-                        eprintln!("  [地图] 命中掩码 {name} 解码失败（退化为矩形命中）：{e}");
                     }
                 }
+                CachedHeader::ParseFailed(e) => Err(format!("资源 {name} 头解析失败：{e}")),
             }
-            rects.insert(
-                key,
-                ImageRect {
-                    x: h.pos_x,
-                    y: h.pos_y,
-                    w: h.width as i32,
-                    h: h.height as i32,
-                    priority: h.priority,
-                    additive: h.status & 0x02 != 0,
-                    clickable,
-                    alpha_hit,
-                    pass_through,
-                },
-            );
-            Ok(())
         };
-        need(&table.map_base, &mut rects, true)?;
+        need(&table.map_base, &mut rects, &mut hit_masks, true)?;
         for (bi, def) in table.blocks.iter().enumerate() {
             let is_current = def.block_no == block;
             for name in &def.bases {
-                need(name, &mut rects, is_current)?;
+                need(name, &mut rects, &mut hit_masks, is_current)?;
             }
             // 可选：窗口、数字、按钮（含 3xx/4xx）、块级说明的 FACE（实测无）。
             for name in &def.buttons {
                 for n in name.sprites.iter().flatten() {
-                    need(n, &mut rects, false)?;
+                    need(n, &mut rects, &mut hit_masks, false)?;
                 }
             }
         }
@@ -681,16 +1007,16 @@ impl MapScene {
             w.time_win.as_str(),
             w.semicolon.as_str(),
         ] {
-            need(name, &mut rects, false)?;
+            need(name, &mut rects, &mut hit_masks, false)?;
         }
         for name in &w.digits {
-            need(name, &mut rects, false)?;
+            need(name, &mut rects, &mut hit_masks, false)?;
         }
         // PLACE（4 块的地名标题图）与所有 MINIFACE（tbi 里出现过的 FACE + 块级 FACE）。
         for b in 0..=3u32 {
             if let Some(name) = place_tbl.resolve(b) {
                 let name = name.to_owned();
-                need(&name, &mut rects, false)?;
+                need(&name, &mut rects, &mut hit_masks, false)?;
             }
         }
         let mut faces: Vec<u32> = table.blocks.iter().map(|b| b.face).collect();
@@ -700,18 +1026,38 @@ impl MapScene {
         for f in faces {
             if let Some(name) = face_tbl.resolve(f) {
                 let name = name.to_owned();
-                need(&name, &mut rects, false)?;
+                need(&name, &mut rects, &mut hit_masks, false)?;
             }
         }
         // CHARA 小人（32×32）：pmchr1_* 在容器里缺失（表里有映射但没有文件）→ 跳过。
         for name in table.chara.values() {
-            need(name, &mut rects, false)?;
+            need(name, &mut rects, &mut hit_masks, false)?;
         }
+        #[cfg(test)]
+        lap!(headers_ms);
 
         // `0x40ED80` 12001-12003：`this+4418` = 前缀 + `BASE:BGM` + `ADV_BGM[w010]`；
         // 查表失败/ id 0 时为空串（不播）。
         let bgm_file = resolve_map_bgm_file(assets, snapshot.bgm_id);
+        #[cfg(test)]
+        lap!(bgm_ms);
         let rows = tbi.active_rows(block, clock.minute_of_day(), flags);
+        #[cfg(test)]
+        {
+            lap!(tail_ms);
+            profile.total_ms = t_mark.elapsed().as_secs_f64() * 1000.0
+                + profile.map_table_ms
+                + profile.tbi_read_ms
+                + profile.speakers_ms
+                + profile.tbi_parse_ms
+                + profile.aux_tables_ms
+                + profile.headers_ms
+                + profile.bgm_ms
+                + profile.tail_ms;
+            LAST_OPEN_PROFILE.with(|p| *p.borrow_mut() = Some(profile));
+        }
+        // docs/170：进场淡入完成后（Armed+Armed）才开始预取；无图头（for_test）直接 Done。
+        let prefetch = if rects.is_empty() { MapPrefetch::Done } else { MapPrefetch::Idle };
         Ok(Self {
             table,
             tbi,
@@ -752,6 +1098,7 @@ impl MapScene {
             textures: BTreeMap::new(),
             text_tex: None,
             text_key: None,
+            prefetch,
         })
     }
 
@@ -892,6 +1239,9 @@ impl MapScene {
     pub fn on_menu_open(&mut self, bgm_muted: bool) {
         self.esc_bgm_muted = bgm_muted;
         self.in_menu = true;
+        // docs/170：Esc 菜单打开 → 丢弃进行中的预取（已上传的句柄留在 textures 里，
+        // 菜单返回后按剩余名字重新建队列；不在菜单里偷偷解码/上传）。
+        self.cancel_prefetch();
     }
     /// 原版 `sub_412470`（菜单返回，主相位 3→旧相位）：仅当
     /// `4417 == 1 && config[6] == 0`（Esc 时静音、菜单里取消了静音）时
@@ -963,6 +1313,201 @@ impl MapScene {
         };
         a.clamp(0, 255) as u8
     }
+
+    // ── docs/170：Armed 空闲逐帧预取（方案 a；主线程，无后台线程） ───────────────
+
+    /// 预取允许的帧：地图已 Armed、按钮管理器 Armed、无未消费结论、不在菜单里、
+    /// 没有锁存的 Esc。用户按下鼠标（Pressed）或进入淡出/淡入后立刻不再满足 → 预取停，
+    /// 输入处理（`handle`）不等待任何预取。
+    fn prefetch_allowed(&self) -> bool {
+        self.phase == MapPhase::Armed
+            && self.manager == MapButtonState::Armed
+            && self.outcome == MapOutcome::None
+            && !self.in_menu
+            && !self.esc_latched
+            && self.pending.is_none()
+    }
+
+    /// 本轮空闲期的预取队列：其它块（从当前块的下一块起循环）优先，然后所有 `rects`
+    /// 里还没进 `textures` 的名字。只取名字，不读盘不解码。
+    fn prefetch_queue(&self) -> VecDeque<String> {
+        let mut order: Vec<String> = Vec::new();
+        let mut add = |name: &str, order: &mut Vec<String>| {
+            if name.is_empty() {
+                return;
+            }
+            let key = name.to_ascii_lowercase();
+            if self.rects.contains_key(&key)
+                && !self.textures.contains_key(&key)
+                && !order.contains(&key)
+            {
+                order.push(key);
+            }
+        };
+        let w = &self.table.windows;
+        for step in 1..4u32 {
+            let b = (self.block + step) % 4;
+            let Some(def) = self.table.block(b) else { continue };
+            add(&self.table.map_base, &mut order);
+            for name in &def.bases {
+                add(name, &mut order);
+            }
+            for name in [
+                w.talk_win.as_str(),
+                w.face_win.as_str(),
+                w.place_win.as_str(),
+                w.time_win.as_str(),
+                w.semicolon.as_str(),
+            ] {
+                add(name, &mut order);
+            }
+            for name in &w.digits {
+                add(name, &mut order);
+            }
+            if let Some(name) = self.place_tbl.resolve(b) {
+                let name = name.to_owned();
+                add(&name, &mut order);
+            }
+            for btn in &def.buttons {
+                for name in btn.sprites.iter().flatten() {
+                    add(name, &mut order);
+                }
+            }
+            if let Some(name) = self.face_tbl.resolve(def.face) {
+                let name = name.to_owned();
+                add(&name, &mut order);
+            }
+            // 小人：该块行里的 CHARA 名任意（按行/快照决定）→ 把 CHARA 表全部值加入兜底。
+            for name in self.table.chara.values() {
+                add(name, &mut order);
+            }
+        }
+        for key in self.rects.keys() {
+            if !self.textures.contains_key(key) && !order.contains(key) {
+                order.push(key.clone());
+            }
+        }
+        order.into()
+    }
+
+    /// docs/170：Armed 空闲时推进 **CPU 解码** 一步（每帧最多 1 张，进 `tex_cache`）。
+    /// [`AdvScene::tick`](crate::modes::adv) 的地图分支在 `tick_ms` 之后调用（宿主有 assets）。
+    /// 没有 assets 的测试场景 → 直接 `Done`（不把帧循环挂住）。返回 true = 本步处理了一张。
+    pub fn prefetch_cpu_step(&mut self, assets: Option<&Assets>) -> bool {
+        if !self.prefetch_allowed() || matches!(self.prefetch, MapPrefetch::Done) {
+            return false;
+        }
+        let Some(assets) = assets else {
+            self.prefetch = MapPrefetch::Done;
+            return false;
+        };
+        if matches!(self.prefetch, MapPrefetch::Idle) {
+            let queue = self.prefetch_queue();
+            if queue.is_empty() {
+                self.prefetch = MapPrefetch::Done;
+                return false;
+            }
+            self.prefetch = MapPrefetch::Active {
+                decode: queue,
+                upload: VecDeque::new(),
+            };
+        }
+        let name = match &mut self.prefetch {
+            MapPrefetch::Active { decode, .. } => decode.pop_front(),
+            _ => None,
+        };
+        let Some(name) = name else {
+            if self.prefetch_queues_empty() {
+                self.prefetch = MapPrefetch::Done;
+            }
+            return false;
+        };
+        // 只暖 CPU：GPU 上传在 sprites() 的 `prefetch_upload_step`（每个绘制帧 1 张）。
+        let ok = match crate::tex_cache::decode_image_detailed(assets, &name, map_decode_options()) {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("  [地图] 预取贴图 {name} 读不到/解码失败：{}", e.message());
+                false
+            }
+        };
+        if ok {
+            if let MapPrefetch::Active { upload, .. } = &mut self.prefetch {
+                upload.push_back(name);
+            }
+        }
+        if self.prefetch_queues_empty() {
+            self.prefetch = MapPrefetch::Done;
+        }
+        ok
+    }
+
+    fn prefetch_queues_empty(&self) -> bool {
+        match &self.prefetch {
+            MapPrefetch::Active { decode, upload } => decode.is_empty() && upload.is_empty(),
+            _ => true,
+        }
+    }
+
+    /// docs/170：每个绘制帧最多上传 1 张「已解码、待上传」的预取贴图（由
+    /// [`Self::gpu_sprites_with`] 末尾调用 → 真实 Renderer 走 `upload_cached`，句柄记入
+    /// `textures`，`drain_textures` / `release_gpu` 照旧恰好释放一次）。**本帧 `plan` 已在
+    /// 调用前算完** → 预取不改变当前可见 sprites / 时序 / alpha。
+    fn prefetch_upload_step(
+        &mut self,
+        assets: Option<&Assets>,
+        sink: &mut dyn MapTextureSink,
+    ) -> bool {
+        if !self.prefetch_allowed() {
+            return false;
+        }
+        let Some(assets) = assets else {
+            self.prefetch = MapPrefetch::Done;
+            return false;
+        };
+        let name = match &mut self.prefetch {
+            MapPrefetch::Active { upload, .. } => upload.pop_front(),
+            _ => return false,
+        };
+        let Some(name) = name else {
+            if self.prefetch_queues_empty() {
+                self.prefetch = MapPrefetch::Done;
+            }
+            return false;
+        };
+        let _ = self.upload_if_needed(Some(assets), sink, &name);
+        if self.prefetch_queues_empty() {
+            self.prefetch = MapPrefetch::Done;
+        }
+        true
+    }
+
+    /// docs/170：丢弃进行中的预取状态（Esc 菜单 / 开始淡出 / 切块 / 释放 GPU 时调用）。
+    /// 置回 `Idle`：已进 `textures` / `tex_cache` 的结果不丢，下一次回到 Armed+Armed 空闲时
+    /// 只对剩余名字重新建队列。`rects` 为空（for_test）→ `Done`。
+    pub fn cancel_prefetch(&mut self) {
+        self.prefetch = if self.rects.is_empty() {
+            MapPrefetch::Done
+        } else {
+            MapPrefetch::Idle
+        };
+    }
+
+    /// 诊断：预取是否还没结束（`Idle`/`Active`）。[`Self::needs_tick`] 含此项。
+    pub fn prefetch_pending(&self) -> bool {
+        matches!(self.prefetch, MapPrefetch::Idle | MapPrefetch::Active { .. })
+    }
+    /// 测试开关（docs/170）：立即结束本轮预取（置 `Done`）。给**只调用 `tick()`、没有
+    /// Renderer/FakeSink 可上传**的旧宿主状态机测试用：让它们保留原来的「Armed+Armed
+    /// → 可睡眠」断言；生产宿主不调用（`cfg(test)`）。
+    #[cfg(test)]
+    pub fn disable_prefetch_for_test(&mut self) {
+        self.prefetch = MapPrefetch::Done;
+    }
+    /// 诊断：已持有（绘制或预取上传）的贴图句柄数（不含文字画布）。
+    pub fn texture_count(&self) -> usize {
+        self.textures.len()
+    }
+
     /// 宿主帧循环是否必须继续逐帧推进地图（原版 `0x410A30` 每帧都调 `Update` → `sub_410CA0` +
     /// `CGMan::UpdateObjects(dt*1000)`）。[`AdvScene::busy`](crate::modes::adv) 的地图分支靠它
     /// 决定 `anim.set(...)`：
@@ -981,6 +1526,9 @@ impl MapScene {
             || self.manager != MapButtonState::Armed
             || self.bgm_fade_wait_ms.is_some()
             || self.esc_latched
+            // docs/170：Armed+Armed 空闲期的逐帧预取未完成 → 继续要帧；预取完（Done）
+            // 立刻交回 false（宿主 ControlFlow::Wait，不常驻帧循环）。
+            || matches!(self.prefetch, MapPrefetch::Idle | MapPrefetch::Active { .. })
     }
     /// 文字层（说话人 + 三行 COM）是否该画：原版 `0x411250` 对 `this+4700` 组索引 3..7 是
     /// `CGMan::Show(obj, 0)`（隐藏），只有淡入完成 `sub_410BE0(this, 1)` 后才显示 → 仅 Armed。
@@ -1189,6 +1737,9 @@ impl MapScene {
 
     /// 进入 100ms 淡出（`0x4110CA0` phase 2 的确认分支：置 `subphase=3` + `0x411250(this,2,100,0,0)`）。
     fn begin_fade_out(&mut self, pending: MapPending) {
+        // docs/170：确认换块/选事件进入淡出 → 立即停预取（不延迟这次输入；新块淡入完成
+        // 回到 Armed+Armed 空闲后，apply_block 已把状态置回 Idle，会按剩余名字重新预取）。
+        self.cancel_prefetch();
         // 原版 0x410D84..0x410DB5：只有事件（结果>=4）且 this+16 BGM 在播才给 4417 置位。
         // 并对同一 BGM 调 `sub_403540(this+16, sub_4121F0(200))` = SetFadeOut(200ms)。
         // 宿主立即 stop_bgm()（通道按起播时记下的 200/1ms 做后台淡出）；本状态机
@@ -1653,6 +2204,8 @@ impl MapScene {
         self.manager = MapButtonState::Idle;
         // 强制文字层重画（换块后即使 COM 文本碰巧相同也要重画）。
         self.text_key = None;
+        // docs/170：新块的 Armed 空闲期重新预取剩余块（已上传的句柄保留在 textures）。
+        self.cancel_prefetch();
     }
 
     fn select(&mut self, i: usize) -> MapOutcome {
@@ -1965,6 +2518,9 @@ impl MapScene {
                 out.push(SpriteDraw::new(id, 0.0, 0.0));
             }
         }
+        // docs/170：本帧可见列表已定 → 末尾推进一步预取（每帧最多上传 1 张；返回的 `out`
+        // 不包含它）。只暖 `tex_cache` / GPU 常驻 LRU 并把句柄记入 `textures`。
+        let _ = self.prefetch_upload_step(assets, sink);
         out
     }
 
@@ -1976,6 +2532,8 @@ impl MapScene {
             out.push(id);
         }
         self.text_key = None;
+        // docs/170：释放 GPU 贴图（release_gpu / 退场 / gc）→ 丢弃预取状态，不再自动重暖。
+        self.prefetch = MapPrefetch::Done;
         out
     }
 
@@ -1986,7 +2544,7 @@ impl MapScene {
         let rows = tbi.active_rows(block, clock.minute_of_day(), &[0u8; 256]);
         Self {
             table,
-            tbi,
+            tbi: Arc::new(tbi),
             block,
             clock,
             asset_set: MapAssetSet::Tex32,
@@ -2022,6 +2580,8 @@ impl MapScene {
             textures: BTreeMap::new(),
             text_tex: None,
             text_key: None,
+            // 合成场景没有图头：没有可预取的贴图（needs_tick 不被预取项拉起）。
+            prefetch: MapPrefetch::Done,
         }
     }
 }
@@ -2194,6 +2754,7 @@ mod tests {
         let t0 = Instant::now();
         let mut m = MapScene::open(&assets, state28, clock, &flags).expect("open");
         let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("[bench] open profile (1st, cold): {:?}", last_open_profile());
         let mut sink = FakeSink::default();
         let (mut tick_sum, mut draw_sum, mut frames) = (0.0f64, 0.0f64, 0u32);
         while !m.is_ready() {
@@ -2248,10 +2809,29 @@ mod tests {
         }
         // 重新进地图（原版选完事件 → ADV → `\Exit(1)` 再进 map）：新 `MapScene`，`self.textures` 为空；
         // 只有 tex_cache（CPU 解码 LRU）/ GPU 常驻缓存命中才能省掉重解/重传。选最近访问过的 BLOCK4。
+        // docs/170：76 张「会被画出/上传」的 map 贴图总解码字节（RGBA8 pixels.len 之和）+ 仅建掩码
+        // 而被解码的其它 rects 名字（不上传）。
+        let drawn_tex_bytes: usize = m
+            .textures
+            .keys()
+            .filter_map(|k| crate::tex_cache::peek(k))
+            .map(|c| c.surface.pixels.len())
+            .sum();
+        let mask_only_names = m.rects.keys().filter(|k| !m.textures.contains_key(*k)).count();
+        println!(
+            "[bench] drawn map textures {} → decoded bytes {drawn_tex_bytes} ({:.2} MiB) | rects {} = textures {} + mask-only/unused {} | cache {:?}",
+            m.textures.len(),
+            drawn_tex_bytes as f64 / 1024.0 / 1024.0,
+            m.rects.len(),
+            m.textures.len(),
+            mask_only_names,
+            crate::tex_cache::stats()
+        );
         drop(m);
         let t0 = Instant::now();
         let mut m2 = MapScene::open(&assets, [1u32, 1, 1, 3, 0, 0, 0], clock, &flags).expect("re-open");
         let reopen_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("[bench] open profile (re-open): {:?}", last_open_profile());
         let mut sink2 = FakeSink::default();
         let (mut dsum, mut n2) = (0.0f64, 0u32);
         while !m2.is_ready() {
@@ -2266,6 +2846,153 @@ mod tests {
             sink2.uploads.len(),
             crate::tex_cache::stats()
         );
+    }
+
+    /// docs/170 基准（`#[ignore]`，debug profile，无 GPU：`FakeSink::map_upload` 只 `surface.clone()`
+    /// 进 `Vec` 模拟上传，不含 wgpu/D3D 纹理创建+拷贝+交换链；机器上有并行构建/测试 → 看量级/比值）：
+    ///
+    /// 1. **冷 open**（清空进程级地图静态缓存 + `tex_cache::clear()`）与 **热 open**（同进程再次
+    ///    `MapScene::open`）分段耗时；`open` 实际 `need()` 登记 150 个名字、上传 76 张。
+    /// 2. 进场淡入 7 帧 draw → Armed+Armed 空闲：**逐帧预取**（每帧 `prefetch_cpu_step` 解 1 张
+    ///    + `gpu_sprites_with` 上传 1 张）直到 `prefetch_pending()==false`；每帧核对
+    ///    `sprites()` 与预取前逐项相同（预取不改可见帧）。
+    /// 3. 预取完 → 点换块按钮 BLOCK2/3/4/1/2/3/4/1：首次切块 draw max/sum、uploads、帧数；
+    ///    切块后新一轮预取（剩余 0 张 → 立即 Done）。
+    ///
+    /// 跑法：`cargo test -p desktop --bin desktop --offline bench_map_prefetch_costs -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_map_prefetch_costs() {
+        use std::time::Instant;
+        let Some(assets) = open_assets() else { return };
+        let clock = GameClock { day: 2, hour: 12, minute: 0 };
+        let state28 = [1u32, 1, 1, 0, 0, 0, 0];
+        let flags = [0u8; 256];
+        // ── 1) 冷 open（清进程级图头/表缓存 + CPU 解码缓存） ──
+        clear_map_static_caches();
+        crate::tex_cache::clear();
+        let t0 = Instant::now();
+        let mut m = MapScene::open(&assets, state28, clock, &flags).expect("open");
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("[bench-prefetch] cold open {cold_ms:.2}ms | {:?}", last_open_profile());
+        // 热 open：立刻再开一次（同一进程、不清缓存）。
+        let t0 = Instant::now();
+        let warm = MapScene::open(&assets, state28, clock, &flags).expect("warm open");
+        let warm_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[bench-prefetch] warm open {warm_ms:.2}ms | {:?} | rects {} hit_masks {}",
+            last_open_profile(),
+            warm.rects.len(),
+            warm.hit_masks.len()
+        );
+        drop(warm);
+
+        // ── 2) 进场淡入 → Armed+Armed（7 帧，预取未开始） ──
+        let mut sink = FakeSink::default();
+        let (mut entry_draw, mut entry_frames) = (0.0f64, 0u32);
+        while !m.is_ready() {
+            let _ = m.tick_ms(17);
+            let t = Instant::now();
+            let _ = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+            entry_draw += t.elapsed().as_secs_f64() * 1000.0;
+            entry_frames += 1;
+        }
+        println!(
+            "[bench-prefetch] entry fade: frames {entry_frames} draw sum {entry_draw:.2}ms uploads {} | textures {} | needs_tick {} prefetch_pending {}",
+            sink.uploads.len(),
+            m.textures.len(),
+            m.needs_tick(),
+            m.prefetch_pending()
+        );
+        assert!(m.needs_tick(), "Armed+Armed 空闲但预取未做 → needs_tick 必须为 true 保活帧循环");
+        let plan_before = m.sprites();
+        // ── 3) 逐帧预取：每帧 tick 里 prefetch_cpu_step 解 1 张 + draw 上传 1 张 ──
+        let (mut pf_frames, mut pf_cpu_sum, mut pf_cpu_max, mut pf_draw_sum, mut pf_draw_max) =
+            (0u32, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut pf_uploads, mut pf_visible_changed) = (0usize, 0u32);
+        let mut guard = 0u32;
+        while m.prefetch_pending() && guard < 5000 {
+            let t = Instant::now();
+            let _ = m.prefetch_cpu_step(Some(&assets));
+            let d_cpu = t.elapsed().as_secs_f64() * 1000.0;
+            pf_cpu_sum += d_cpu;
+            pf_cpu_max = pf_cpu_max.max(d_cpu);
+            let before = sink.uploads.len();
+            let t = Instant::now();
+            let _ = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+            let d_draw = t.elapsed().as_secs_f64() * 1000.0;
+            pf_draw_sum += d_draw;
+            pf_draw_max = pf_draw_max.max(d_draw);
+            pf_uploads += sink.uploads.len() - before;
+            pf_frames += 1;
+            guard += 1;
+            if m.sprites() != plan_before {
+                pf_visible_changed += 1;
+            }
+        }
+        let (map_tex_names, map_tex_bytes): (usize, usize) = m
+            .textures
+            .keys()
+            .filter_map(|k| crate::tex_cache::peek(k))
+            .fold((0usize, 0usize), |(n, b), c| (n + 1, b + c.surface.pixels.len()));
+        println!(
+            "[bench-prefetch] prefetch: frames {pf_frames} | cpu-step sum {pf_cpu_sum:.2} max {pf_cpu_max:.2}ms | draw sum {pf_draw_sum:.2} max {pf_draw_max:.2}ms | uploads {pf_uploads} | textures {} / rects {} | visible changed frames {pf_visible_changed} | needs_tick {} pending {} | cache {:?} | all-rect textures {map_tex_names} bytes {map_tex_bytes}",
+            m.textures.len(),
+            m.rects.len(),
+            m.needs_tick(),
+            m.prefetch_pending(),
+            crate::tex_cache::stats()
+        );
+        assert!(!m.needs_tick(), "预取完 → needs_tick 必须转 false（不常驻帧循环）");
+        assert_eq!(pf_visible_changed, 0, "预取不得改变当前可见 sprites");
+        // ── 4) 预取完 → 点块按钮：切块 draw 时间 / 上传数 / 帧数 ──
+        for (vi, &target) in [1u32, 2, 3, 0, 1, 2, 3, 0].iter().enumerate() {
+            let (x, y) = button_center(&m, target as usize);
+            let t = Instant::now();
+            let _ = m.handle(rt_gfx::input::InputEvent::PointerDown { x, y });
+            let _ = m.handle(rt_gfx::input::InputEvent::PointerUp { x, y });
+            let _ = m.handle(rt_gfx::input::InputEvent::Click { x, y });
+            let click_ms = t.elapsed().as_secs_f64() * 1000.0;
+            let (mut max_draw, mut sum_draw, mut first_draw, mut uploads, mut n) =
+                (0.0f64, 0.0f64, 0.0f64, 0usize, 0u32);
+            loop {
+                let before = sink.uploads.len();
+                let _ = m.tick_ms(17);
+                let t = Instant::now();
+                let _ = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+                let d = t.elapsed().as_secs_f64() * 1000.0;
+                if n == 0 {
+                    first_draw = d;
+                }
+                max_draw = max_draw.max(d);
+                sum_draw += d;
+                uploads += sink.uploads.len() - before;
+                n += 1;
+                if m.is_ready() || n > 200 {
+                    break;
+                }
+            }
+            // 切块后：新一轮预取（剩余名字；已全在 textures → 第一帧即 Done）。
+            let (mut pframes, mut pcpu, mut puploads) = (0u32, 0.0f64, 0usize);
+            while m.prefetch_pending() && pframes < 5000 {
+                let t = Instant::now();
+                let _ = m.prefetch_cpu_step(Some(&assets));
+                pcpu += t.elapsed().as_secs_f64() * 1000.0;
+                let before = sink.uploads.len();
+                let _ = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+                puploads += sink.uploads.len() - before;
+                pframes += 1;
+            }
+            println!(
+                "[bench-prefetch] visit {vi} -> BLOCK{}: click {click_ms:.2}ms | frames {n} | draw max {max_draw:.2} sum {sum_draw:.2} first-draw {first_draw:.2} | uploads {uploads} | block={} tex={} | post-switch prefetch frames {pframes} cpu {pcpu:.2}ms uploads {puploads} | ready {} needs_tick {} cache {:?}",
+                target + 1,
+                m.block(),
+                m.textures.len(),
+                m.is_ready(),
+                m.needs_tick(),
+                crate::tex_cache::stats()
+            );
+        }
     }
 
     /// ★ 0x1CC 快照 → `CHARxx = Wxx` 回落（`sub_40FF90`，伪 C 12814-12828）：
@@ -3768,7 +4495,13 @@ mod tests {
         assert!(m.needs_tick(), "Armed 但管理器 Ready：2→3 的 sub_401CD0 轮询只在 tick_ms 里 → 仍需 tick（否则第一下点击被吞）");
         let _ = m.tick_ms(17);
         assert_eq!(m.manager_state(), MapButtonState::Armed);
-        assert!(!m.needs_tick(), "Armed+Armed+无等待+无锁存 → 静止交互态，允许宿主睡眠");
+        // docs/170：Armed+Armed 空闲但预取未完成（Idle/Active）→ 仍需帧保活预取；
+        // 预取完（Done）才回到「静止交互态允许睡眠」。
+        assert!(m.needs_tick(), "Armed+Armed 但预取未做 → needs_tick 必须为 true 保活预取帧");
+        assert!(m.prefetch_pending());
+        let _ = m.prefetch_cpu_step(None); // 测试开关：无 assets → 直接 Done（真实宿主有 assets 会逐帧解码）
+        assert!(!m.prefetch_pending());
+        assert!(!m.needs_tick(), "Armed+Armed+无等待+无锁存+预取完成 → 静止交互态，允许宿主睡眠");
         // 按下（Pressed）：原版每帧轮询 sub_401F00 → 仍需 tick。
         let (x1, y1) = button_center(&m, 1);
         let _ = m.pointer_move(x1, y1);
@@ -3802,6 +4535,8 @@ mod tests {
         e.clear_outcome();
         let _ = e.tick_ms(0);
         assert_eq!(e.manager_state(), MapButtonState::Armed);
+        assert!(e.prefetch_pending(), "回地图 Armed 后 docs/170 空闲预取重新待做");
+        let _ = e.prefetch_cpu_step(None); // 测试开关：无 assets → Done
         assert!(!e.needs_tick());
     }
 
@@ -4413,5 +5148,217 @@ mod tests {
         );
         // 矩形外（按钮 1 正上方 1px）→ None，证明不是整块永久命中。
         assert_eq!(m.hit_button(rec.x as f32 + 0.5, rec.y as f32 - 0.5), None);
+    }
+
+    // ── docs/170：进图图头/表缓存 与 Armed 空闲逐帧预取 ─────────────────────────────
+
+    /// docs/170：进程级图头/掩码/表缓存 —— 冷 open 登记 150 个名字（其中 58 张解码建掩码），
+    /// 同进程第二次 open 150 个图头全部命中（零 read_path、零掩码解码），rects / hit_masks /
+    /// 表逐项相同（缓存只复用只读静态数据，不改任何可见/命中结果）。
+    #[test]
+    fn real_map_open_caches_headers_masks_and_tables_across_scenes() {
+        let Some(assets) = open_assets() else { return };
+        clear_map_static_caches();
+        let clock = GameClock { day: 2, hour: 12, minute: 0 };
+        let state28 = [1u32, 1, 1, 0, 0, 0, 0];
+        let flags = [0u8; 256];
+        let a = MapScene::open(&assets, state28, clock, &flags).expect("cold open");
+        let p1 = last_open_profile().expect("profile after cold open");
+        let b = MapScene::open(&assets, state28, clock, &flags).expect("warm open");
+        let p2 = last_open_profile().expect("profile after warm open");
+        println!("[open-cache] first {p1:?} / second {p2:?}");
+        // 全量 cargo test 并行跑时别的测试可能在 clear 与本 open 之间预热了缓存 → 第一次只断言
+        // 「150 个不同图头名 = 读盘未命中 + 缓存命中」（冷数字 150/58/3 见 ignored bench）。
+        assert_eq!(
+            p1.header_reads + p1.header_cache_hits,
+            150,
+            "open 处理 150 个不同图头名（读盘未命中 + 缓存命中）"
+        );
+        // 紧接着的第二次 open（本测试内不再 clear）必命中全部 150 个。
+        assert_eq!(p2.header_reads, 0, "热 open 不再 read_path 任何图头");
+        assert_eq!(p2.header_cache_hits, 150, "热 open 150 个图头全部命中进程级缓存");
+        assert_eq!(p2.mask_decodes, 0, "热 open 不再解码任何掩码");
+        assert_eq!(p2.missing_reads, 0, "缺失的可选图也按原结果缓存（不再重复容器查找）");
+        assert_eq!(a.rects, b.rects, "缓存不改变任何 ImageRect（位置/尺寸/priority/flags 逐项相同）");
+        assert_eq!(a.hit_masks, b.hit_masks, "缓存不改变任何命中掩码（逐 bit 相同）");
+        assert_eq!(a.table, b.table);
+        assert!(Arc::ptr_eq(&a.tbi, &b.tbi), "热 open 复用同一份 Arc<TbiTable>（零解析）");
+        assert_eq!(a.tbi, b.tbi);
+        assert_eq!(a.place_tbl, b.place_tbl);
+        assert_eq!(a.face_tbl, b.face_tbl);
+        assert!(a.speakers.is_some());
+        assert!(
+            Arc::ptr_eq(a.speakers.as_ref().unwrap(), b.speakers.as_ref().unwrap()),
+            "SPEAKER 表缓存复用同一 Arc"
+        );
+        assert_eq!(a.rows, b.rows);
+        // BGM 表缓存（ADV_BGM：41 → BGM_A20.wav）与 id=0 早退不变。
+        assert_eq!(resolve_map_bgm_file(&assets, 0), None);
+        let bgm1 = resolve_map_bgm_file(&assets, 41);
+        let bgm2 = resolve_map_bgm_file(&assets, 41);
+        assert_eq!(bgm1.as_deref(), Some("BGM_A20.wav"), "adv_sound.tbl ADV_BGM[41]");
+        assert_eq!(bgm1, bgm2);
+    }
+
+    /// docs/170：Armed 空闲逐帧预取 —— 每帧最多 CPU 解码 1 张 + 上传 1 张；预取不改当前
+    /// `sprites()`；预取中 `needs_tick()==true`；预取完 `needs_tick()==false`、evictions==0；
+    /// 预取后首次切块 BLOCK2：0 上传（全部命中 `textures`）。
+    #[test]
+    fn real_map_idle_prefetch_warms_all_blocks_without_changing_visible_sprites_then_stops() {
+        let Some(assets) = open_assets() else { return };
+        crate::tex_cache::clear(); // 只看 CPU 解码缓存；图头缓存命中与否不影响本测试语义
+        let clock = GameClock { day: 2, hour: 12, minute: 0 };
+        let state28 = [1u32, 1, 1, 0, 0, 0, 0];
+        let flags = [0u8; 256];
+        let Ok(mut m) = MapScene::open(&assets, state28, clock, &flags) else { return };
+        let mut sink = FakeSink::default();
+        while !m.is_ready() {
+            let _ = m.tick_ms(17);
+            let _ = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+        }
+        assert!(m.prefetch_pending(), "进场淡入完成（Armed+Armed）后：预取还没做 → pending");
+        assert!(m.needs_tick(), "docs/170：预取未完 → needs_tick true（宿主 busy 保活帧循环）");
+        let plan_before = m.sprites();
+        assert_eq!(m.texture_count(), 30, "进场淡入只上传了当前块计划里的 30 张");
+        let uploads_before_prefetch = sink.uploads.len();
+        // 全局 CPU 解码缓存与并行测试共享（它们也在解码上百张图）；临时放开上限，让
+        // 「evictions==0」只反映本测试的预取（结束时恢复默认 256 条 / 64 MiB）。
+        crate::tex_cache::set_limits(100_000, 1 << 30);
+        let evictions_before_prefetch = crate::tex_cache::stats().evictions;
+        let mut frames = 0u32;
+        while m.prefetch_pending() && frames < 5000 {
+            let cpu = m.prefetch_cpu_step(Some(&assets));
+            assert!(cpu, "预取帧 {frames}：还应有 1 张可解码（每帧最多 1 张）");
+            let before = sink.uploads.len();
+            let drawn = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+            let up = sink.uploads.len() - before;
+            assert!(up <= 1, "预取帧 {frames}：每绘制帧最多上传 1 张（实际 {up}）");
+            assert_eq!(drawn.len(), plan_before.len(), "预取帧 {frames}：可见精灵数不变");
+            assert_eq!(m.sprites(), plan_before, "预取帧 {frames}：可见精灵计划完全不变（不改画面/时序/alpha）");
+            frames += 1;
+        }
+        assert!(!m.prefetch_pending(), "预取应收敛到 Done");
+        assert!(!m.needs_tick(), "预取完 → needs_tick false（预取完即停，不常驻帧循环）");
+        assert!(frames > 0 && frames < 5000);
+        assert_eq!(
+            m.texture_count(),
+            m.rects.len(),
+            "预取完：rects 里所有存在的图（{} 个）都有句柄",
+            m.rects.len()
+        );
+        assert_eq!(
+            sink.uploads.len(),
+            uploads_before_prefetch + frames as usize,
+            "预取每帧恰好上传 1 张"
+        );
+        let stats = crate::tex_cache::stats();
+        assert_eq!(
+            stats.evictions - evictions_before_prefetch,
+            0,
+            "（上限放开后）预取整图 + 掩码图不淘汰任何条目：{stats:?}"
+        );
+        // 默认 256 条 / 64 MiB 下同一预取也不淘汰：147 个名字 ≈ 10.7 MiB（ignored bench evictions=0）。
+        crate::tex_cache::set_limits(
+            crate::tex_cache::DEFAULT_MAX_ENTRIES,
+            crate::tex_cache::DEFAULT_MAX_BYTES,
+        );
+        // 预取后首次切块 BLOCK2：0 上传、句柄表原样不变（全部已预取）。
+        let textures_before_switch = m.textures.clone();
+        let uploads_before_switch = sink.uploads.len();
+        let (x, y) = button_center(&m, 1);
+        let _ = m.handle(rt_gfx::input::InputEvent::Click { x, y });
+        assert_eq!(m.phase(), MapPhase::FadeOut, "点击立即进入淡出");
+        let mut n = 0u32;
+        while !m.is_ready() && n < 100 {
+            let _ = m.tick_ms(17);
+            let _ = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+            n += 1;
+        }
+        assert!(m.is_ready(), "切块完成");
+        assert_eq!(m.block(), 1);
+        assert_eq!(sink.uploads.len(), uploads_before_switch, "预取后切块 BLOCK2：0 上传（全部命中 textures）");
+        assert_eq!(m.textures, textures_before_switch, "切块全程没有新建任何句柄（零上传）");
+        // 新块 Armed+Armed：apply_block 已把预取重置 Idle，但所有名字都已有句柄 → 一步即 Done。
+        assert!(m.prefetch_pending(), "apply_block 后新一轮预取待做（Idle）");
+        let _ = m.prefetch_cpu_step(Some(&assets));
+        assert!(!m.prefetch_pending(), "队列为空 → 立即 Done");
+        assert!(!m.needs_tick(), "Done 后允许睡眠");
+        assert_eq!(sink.uploads.len(), uploads_before_switch);
+    }
+
+    /// docs/170：预取中按住/点击立即停（不延迟输入）；Esc 菜单丢弃预取；`drain_textures`
+    /// （release_gpu / 退场）清空句柄并把预取置 Done（之后只按需同步上传，不再后台重暖）。
+    #[test]
+    fn real_map_prefetch_stops_on_click_menu_and_release_gpu() {
+        let Some(assets) = open_assets() else { return };
+        let clock = GameClock { day: 2, hour: 12, minute: 0 };
+        let flags = [0u8; 256];
+        let Ok(mut m) = MapScene::open(&assets, [1u32, 1, 1, 0, 0, 0, 0], clock, &flags) else { return };
+        let mut sink = FakeSink::default();
+        while !m.is_ready() {
+            let _ = m.tick_ms(17);
+            let _ = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+        }
+        // 先跑 3 帧预取。
+        for _ in 0..3 {
+            assert!(m.prefetch_cpu_step(Some(&assets)), "预取帧应解码 1 张");
+            let _ = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+        }
+        let tex_after_3 = m.texture_count();
+        assert!(tex_after_3 > 30 && m.prefetch_pending(), "3 帧后部分预取、仍未完");
+        // 按住鼠标（Pressed）：预取门关闭 —— 不抢输入、不推进 CPU 预取 / 上传。
+        let (x, y) = button_center(&m, 1);
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerMove { x, y });
+        // 悬停换焦点会把按钮 1 的悬停图按需上传（正常绘制，不是预取）→ 先画一帧让 plan 稳定。
+        let _ = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+        let tex_hover = m.texture_count();
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerDown { x, y });
+        assert_eq!(m.manager_state(), MapButtonState::Pressed);
+        assert!(!m.prefetch_cpu_step(Some(&assets)), "Pressed 期间不预取");
+        let before = sink.uploads.len();
+        let _ = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+        assert_eq!(m.texture_count(), tex_hover, "Pressed 期间不上传预取图");
+        assert_eq!(sink.uploads.len(), before, "Pressed 期间 plan 内贴图已齐 → 0 上传");
+        // 松开并确认 → 立即进入淡出（点击不等待预取）；预取被丢弃（Idle），淡出中不推进。
+        let _ = m.handle(rt_gfx::input::InputEvent::PointerUp { x, y });
+        assert_eq!(m.manager_state(), MapButtonState::Released);
+        let _ = m.tick_ms(0); // 下一次轮询：Released → Clicked → begin_fade_out（不推进淡出毫秒）
+        assert_eq!(m.phase(), MapPhase::FadeOut, "点击立即进入淡出，不等预取");
+        assert_eq!(m.pending(), Some(MapPending::Block(1)));
+        assert!(m.prefetch_pending(), "淡出中预取重置为 Idle（等新块 Armed 后重新开始）");
+        assert!(!m.prefetch_cpu_step(Some(&assets)), "FadeOut 期间不预取解码");
+        // 推进到新块 Armed+Armed（不跑 CPU 预取 → 新块里尚未预取的图在这次淡入里按需上传）。
+        let mut n = 0u32;
+        while !m.is_ready() && n < 100 {
+            let _ = m.tick_ms(17);
+            let _ = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+            n += 1;
+        }
+        assert!(m.is_ready());
+        assert_eq!(m.block(), 1);
+        assert!(m.prefetch_pending(), "新块 Armed 后预取重新待做");
+        // Esc（Cancel）→ outcome Menu；宿主 on_menu_open 丢弃预取（Idle，不进行中）。
+        let out = m.handle(rt_gfx::input::InputEvent::Cancel);
+        assert_eq!(out, MapOutcome::Menu);
+        m.on_menu_open(false);
+        assert!(m.prefetch_pending(), "菜单打开：预取状态回到 Idle（已上传句柄保留）");
+        m.clear_outcome();
+        let _ = m.on_menu_return(false);
+        // 菜单返回后预取 1 帧 → drain_textures（release_gpu）：清空句柄并置 Done。
+        assert!(m.prefetch_cpu_step(Some(&assets)));
+        let _ = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+        let ids = m.drain_textures();
+        assert!(!ids.is_empty());
+        assert_eq!(m.texture_count(), 0, "drain_textures 清空 textures");
+        assert!(!m.prefetch_pending(), "release_gpu 后预取状态丢弃（Done）");
+        assert!(!m.needs_tick(), "release_gpu 后 Armed+Armed 不再因预取保活");
+        // 释放后再次绘制：按需同步重传当前块（仍工作），但不会重新启动后台预取。
+        let before = sink.uploads.len();
+        let plan_len = m.sprites().len();
+        let drawn = m.gpu_sprites_with(Some(&assets), &mut sink, None);
+        assert_eq!(drawn.len(), plan_len, "release_gpu 后首次重新绘制按需上传当前块");
+        assert!(sink.uploads.len() > before, "按需重传发生");
+        assert!(!m.needs_tick(), "按需重传后仍不自动预取（Done）");
+        assert!(!m.prefetch_pending(), "Done 保持");
     }
 }

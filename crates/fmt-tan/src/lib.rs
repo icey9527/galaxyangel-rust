@@ -45,6 +45,23 @@
 //! 往复是**数据**（帧号序列本身就回折），不是代码分支：本 crate 只按表走，
 //! 绝不自己算 `frame ± 1`。
 //!
+//! # 单帧 `.tan`（`frameCount == 1`）
+//!
+//! 原版 `CGTanObj::Load`（`sub_62099DE0`）对单帧与多帧走**同一条**加载：
+//! 帧表里的每一帧都是一个内嵌的 `T32 ` / `4444` / `1555` / `TBM ` 贴图对象
+//! （`sub_62097FD0` 分配 0xC4 字节的贴图对象，再调它的 Load 解帧），
+//! `this[50]` = 当前帧对象，`CGTanObj::Render`（`sub_6209A4C0`）直接委托
+//! `this[50]` 的 Render。单帧 `.tan` 只是「时间轴里只有一项、帧表只有一张」，
+//! **照样是一张可见的图**（`docs/165` 实测全库仅 2 个 `.tan` 子对象：
+//! `pxscr00.rat`/`pxbtn01.tan`、`cxscr00.rat`/`cxbtn01.tan`，都是 `frameCount=1`）。
+//!
+//! 所以解析分两个入口：
+//!
+//! * [`Tan::parse`]：**只要动画**（`frameCount >= 2`）——标题/ADV 的 `TanAnim`
+//!   调用方沿用它，单帧仍返回 [`TanError::NotAnAnimation`]（旧行为不变）；
+//! * [`Tan::parse_any`]：允许单帧——单帧 `.tan` 的 `frames[0]` 就是它静态显示的
+//!   那一帧；多帧结果与 [`Tan::parse`] 逐字段相同。
+//!
 //! # 播放规则（`docs/57` §3.1，机器码 `0x6209A290`）
 //!
 //! ```text
@@ -86,11 +103,20 @@ pub struct Tan<'a> {
 }
 
 impl<'a> Tan<'a> {
-    /// 解析一个 `TAN ` 文件。
+    /// 解析一个 `TAN ` 文件，**允许单帧**（`frameCount == 1`）。
+    ///
+    /// 单帧与多帧的头部/时间轴/帧偏移表布局完全一样（原版 `CGTanObj::Load`
+    /// 也是同一条路径）：单帧的结果是 `frames.len() == 1`、`steps` 为文件里
+    /// 那唯一一条时间轴（真数据 `pxbtn01.tan` 是 `[(0, 1000)]`）。
+    /// 帧 0 的字节切片是一张完整的内嵌贴图（`T32 ` / `4444` / `1555` / `TBM `），
+    /// 解码交给调用方（`fmt_image::Surface::decode`）。
+    ///
+    /// `frameCount == 0` 仍是 [`TanError::NotAnAnimation`]（`frames: 0`）。
+    /// 只要动画（拒绝单帧）的调用方用 [`Tan::parse`]。
     ///
     /// 失败一律返回 [`TanError`]，**绝不 panic**：容器里出现半截/异种数据时
     /// 上层应该「这张图不画」，不是把整个场景带崩。
-    pub fn parse(bytes: &'a [u8]) -> Result<Self, TanError> {
+    pub fn parse_any(bytes: &'a [u8]) -> Result<Self, TanError> {
         if bytes.len() < HEADER_LEN {
             return Err(TanError::TooShort {
                 need: HEADER_LEN,
@@ -117,9 +143,8 @@ impl<'a> Tan<'a> {
         let width = u32_at(0x20).ok_or(TanError::Truncated { at: 0x20 })?;
         let height = u32_at(0x24).ok_or(TanError::Truncated { at: 0x24 })?;
 
-        // `n_fr <= 1` 不是动画（单帧的 `.tan` 与 `.t32` 等价，没有时间轴可言）。
-        // 这条判据与迁移前的标题画面实现逐字相同，**别放宽**。
-        if n_fr <= 1 {
+        // 0 帧没有任何可画的东西；`n_fr == 1` 是合法的单帧 `.tan`（原版照样画）。
+        if n_fr == 0 {
             return Err(TanError::NotAnAnimation { frames: n_fr });
         }
         if n_tl == 0 {
@@ -183,6 +208,26 @@ impl<'a> Tan<'a> {
             steps,
             frames,
         })
+    }
+
+    /// 解析一个 `TAN ` 文件；**只接受动画**（`frameCount >= 2`）。
+    ///
+    /// 单帧（或零帧）返回 [`TanError::NotAnAnimation`]：这是标题/ADV 的
+    /// `load_tan_anim` 沿用的「动画解析器」语义（单帧 `.tan` 该走静态帧路径，
+    /// 见 [`Tan::parse_any`]）。多帧文件的结果与 [`Tan::parse_any`] 逐字段相同。
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, TanError> {
+        let tan = Self::parse_any(bytes)?;
+        if tan.frames.len() <= 1 {
+            return Err(TanError::NotAnAnimation {
+                frames: tan.frames.len(),
+            });
+        }
+        Ok(tan)
+    }
+
+    /// 是否只有一个帧（单帧 `.tan`：静态显示 `frames[0]`，不换帧）。
+    pub fn is_single_frame(&self) -> bool {
+        self.frames.len() == 1
     }
 
     /// 首帧前的等待毫秒数（条目 0 的时长）。

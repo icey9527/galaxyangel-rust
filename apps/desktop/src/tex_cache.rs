@@ -15,7 +15,7 @@
 //! docs/160 起，`.rat` / title 的 GPU 上传点改走 `Renderer::upload_cached`：
 //! GPU 纹理按同一贴图名共享并带引用计数，命中时只剩一次 map 查找 + refs + 1。
 //! docs/163 起 GPU 侧升级为**常驻 LRU**（缓存自持 1 份引用：场景释放后贴图仍常驻可命中，
-//! 只在 LRU 淘汰 / `clear_cached_textures` / `Renderer` 析构时才真删；默认 64 条 / 64 MiB）。
+//! 只在 LRU 淘汰 / `clear_cached_textures` / `Renderer` 析构时才真删；默认 256 条 / 64 MiB）。
 //! 其余上传点（`adv/menu`、`rewind_dialog`、`param_win::load_bar`、`auto_layer` / `page_cursor`
 //! 的 `.tan` 帧、`.tan` 帧表、title 光标本体 / ALBUM 放大图、ADV 背景 / 立绘 / 名条 /
 //! 小头像 / 按钮 / 选项框 / 字幕遮罩）也一并接入（见 docs/163 §2）。
@@ -49,8 +49,11 @@
 //!
 //! # 边界
 //!
-//! * 条数上限 [`DEFAULT_MAX_ENTRIES`]=64、字节上限 [`DEFAULT_MAX_BYTES`]=64 MiB；
+//! * 条数上限 [`DEFAULT_MAX_ENTRIES`]=256、字节上限 [`DEFAULT_MAX_BYTES`]=64 MiB；
 //!   按最近使用时间（LRU）淘汰。单张就超过字节上限的图不缓存（照常返回）。
+//!   （docs/170：旧默认 64 条 < 一张地图 4 块的 76 个贴图名（`open` 实际登记 150 个图头），
+//!   bench 到 BLOCK4 就 `evictions=11`、把本图块挤掉重解；条数上限提到 256 后整图 76 张 + 常见
+//!   共享（title/ADV 用过的贴图）都常驻，**字节上限不变**所以最坏内存不增。）
 //! * 只缓存**成功**解码的结果；读不到 / 解不开的错误不缓存（每次仍报错）。
 //! * 键是贴图名的 ASCII 小写（`PVEFF00.T32` 与 `pveff00.t32` 同一项）。
 //! * 进程级单例由 [`decode_image`] 使用；[`DecodedTextureCache`] 本身是普通
@@ -66,7 +69,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use crate::assets_source::Assets;
 
 /// 默认最多缓存多少张贴图。
-pub(crate) const DEFAULT_MAX_ENTRIES: usize = 64;
+pub(crate) const DEFAULT_MAX_ENTRIES: usize = 256;
 
 /// 默认最多缓存多少字节的 RGBA 像素（64 MiB）。
 pub(crate) const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -257,6 +260,31 @@ impl DecodedTextureCache {
         self.bytes = 0;
     }
 
+    /// docs/170：调整条数 / 字节上限，并立即按 LRU 淘汰到界内（返回本次淘汰条数）。
+    ///
+    /// 与 [`rt_gfx::UploadCache::set_limits`] 同一语义（供 bench / 需要的调用方把窗口
+    /// 调大或恢复；默认值已经能容纳整张地图）。`max_entries == 0` 或 `max_bytes == 0`
+    /// 等价于关闭缓存（全部淘汰）。
+    pub(crate) fn set_limits(&mut self, max_entries: usize, max_bytes: usize) -> usize {
+        self.max_entries = max_entries;
+        self.max_bytes = max_bytes;
+        let mut evicted = 0usize;
+        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
+            let victim = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else { break };
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.bytes -= removed.bytes;
+                self.evictions += 1;
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
     /// 当前条数。
     #[allow(dead_code, reason = "诊断/测试接口")]
     pub(crate) fn len(&self) -> usize {
@@ -322,17 +350,13 @@ pub(crate) fn entry_name_from_full_path(full_path: &str) -> &str {
         .unwrap_or(full_path)
 }
 
-/// 真正走 `read_path + Header::parse + Surface::decode` 的那一半（**不经缓存**）。
-fn decode_uncached_with(
-    assets: &Assets,
-    name: &str,
+/// 只解码「已经在内存里的字节」：`Header::parse + Surface::decode(_with)`（**不经缓存**）。
+fn decode_bytes_uncached_with(
+    bytes: &[u8],
     options: fmt_image::DecodeOptions,
 ) -> Result<CachedImage, DecodeFailure> {
-    let bytes = assets
-        .read_path(name)
-        .map_err(DecodeFailure::Read)?;
     let header =
-        fmt_image::Header::parse(&bytes).map_err(|e| DecodeFailure::Header(format!("{e}")))?;
+        fmt_image::Header::parse(bytes).map_err(|e| DecodeFailure::Header(format!("{e}")))?;
     let surface = if options == fmt_image::DecodeOptions::default() {
         fmt_image::Surface::decode(&bytes)
     } else {
@@ -349,6 +373,16 @@ fn decode_uncached_with(
         parts: header.parts,
         surface: Arc::new(surface),
     })
+}
+
+/// 真正走 `read_path + Header::parse + Surface::decode` 的那一半（**不经缓存**）。
+fn decode_uncached_with(
+    assets: &Assets,
+    name: &str,
+    options: fmt_image::DecodeOptions,
+) -> Result<CachedImage, DecodeFailure> {
+    let bytes = assets.read_path(name).map_err(DecodeFailure::Read)?;
+    decode_bytes_uncached_with(&bytes, options)
 }
 
 /// 在**指定缓存**上做「解码结果缓存」（不碰全局单例；测试 / 基准可独立构造）。
@@ -430,6 +464,13 @@ pub(crate) fn with_cache<R>(f: impl FnOnce(&mut DecodedTextureCache) -> R) -> R 
 /// 清空进程级缓存（`release_gpu` / 退出时调）。
 pub(crate) fn clear() {
     lock_global().clear();
+}
+
+/// docs/170：调整进程级 CPU 解码缓存的上限（立即按 LRU 淘汰到界内；返回本次淘汰条数）。
+/// `release_gpu` 仍照旧 [`clear`]；默认值 [`DEFAULT_MAX_ENTRIES`] / [`DEFAULT_MAX_BYTES`]。
+#[allow(dead_code, reason = "docs/170：可按需调整上限的 API（bench/测试用；生产用默认值）")]
+pub(crate) fn set_limits(max_entries: usize, max_bytes: usize) -> usize {
+    lock_global().set_limits(max_entries, max_bytes)
 }
 
 #[cfg(test)]
@@ -947,11 +988,19 @@ mod tests {
 
         let rat_layer = include_str!("modes/adv/rat_layer.rs");
         let load_texture = free_fn_body(rat_layer, "fn load_texture(");
+        // docs/169：load_texture 拆成 `load_texture_with(assets, name, upload 闭包)`（便于无 GPU
+        // 测试驱动真实分发代码）；生产闭包仍必须是 `renderer.upload_cached(key, surface)`。
         assert!(
-            load_texture.contains("renderer.upload_cached(name, &img.surface)"),
-            "rat_layer::load_texture 必须走 upload_cached（RatLayer 16 槽与 scene_from_rat 共用）"
+            load_texture.contains("renderer.upload_cached(key, surface)"),
+            "rat_layer::load_texture 的生产 upload 闭包必须走 upload_cached（RatLayer 16 槽与 scene_from_rat 共用）"
         );
         assert_no_plain_upload(load_texture, "rat_layer::load_texture");
+        let load_tan = free_fn_body(rat_layer, "fn load_tan_texture<U>(");
+        assert!(
+            load_tan.contains("tan_frame_gpu_key(name, 0)") && load_tan.contains("upload(&key, &surface)"),
+            "单帧 .tan 帧 0 必须以 名字#tan0 走同一个 upload 闭包（docs/169）"
+        );
+        assert_no_plain_upload(load_tan, "rat_layer::load_tan_texture");
 
         let title_load = include_str!("modes/title/load.rs");
         let load_one = free_fn_body(title_load, "fn load_one(");
@@ -1237,5 +1286,35 @@ mod tests {
             start_adv_region.contains("state.release_gpu(renderer);"),
             "StartAdv 必须先 state.release_gpu 再 clear_cached_textures"
         );
+    }
+
+    /// docs/170：默认条数上限 256（容纳整张地图 76 张贴图 + 掩码图 + 常见共享），字节上限
+    /// 仍 64 MiB；`set_limits` 立即按 LRU 淘汰到界内（0 条 / 0 字节 = 关闭缓存）。
+    #[test]
+    fn default_limits_fit_whole_map_and_set_limits_trims_lru() {
+        assert_eq!(DEFAULT_MAX_ENTRIES, 256, "docs/170：64 → 256（旧默认 < 整图 76 名，会挤掉本图块）");
+        assert_eq!(DEFAULT_MAX_BYTES, 64 * 1024 * 1024, "字节上限不变（最坏 CPU 内存不增）");
+        let mut cache = DecodedTextureCache::with_defaults();
+        // 128 个不同键的小图（模拟整张地图 147 个图头里会解码的贴图 + 共享）→ 默认上限 0 淘汰。
+        let mut held = Vec::new();
+        for i in 0..128 {
+            held.push(cache.insert(&format!("map_tex_{i}.t32"), fake(4, 4)));
+        }
+        let s = cache.stats();
+        assert_eq!((s.entries, s.evictions), (128, 0), "旧默认 64 条会在这里淘汰 64 条（docs/166 bench evictions=11）");
+        // 降条数上限到 100 → 立即按 LRU 淘汰最久未用的 28 条。
+        let evicted = cache.set_limits(100, usize::MAX);
+        assert_eq!(evicted, 28);
+        let s = cache.stats();
+        assert_eq!((s.entries, s.evictions), (100, 28));
+        assert!(cache.peek("map_tex_0.t32").is_none(), "最久未用的先淘汰");
+        assert!(cache.peek("map_tex_27.t32").is_none());
+        assert!(cache.peek("map_tex_28.t32").is_some());
+        assert!(cache.peek("map_tex_127.t32").is_some(), "最近插入的保留");
+        // 字节上限收紧到 0 → 全部淘汰（关闭缓存语义）。
+        assert_eq!(cache.set_limits(100, 0), 100);
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.stats().bytes, 0);
+        assert_eq!(held.len(), 128, "已交出的 Arc 不受淘汰影响（调用方仍可用）");
     }
 }

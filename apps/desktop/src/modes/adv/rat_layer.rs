@@ -231,12 +231,15 @@ use rt_rat_scene::{
 
 use crate::assets_source::Assets;
 
-/// 不是贴图的扩展名：它们是**特效参数**，`fmt-image` 解不出来。
+/// **`fmt-image` 直接解不出来**的扩展名：`.prm` 是特效参数；`.tan` 是容器
+/// （TAN 头 + 时间轴 + 帧偏移表 + 内嵌帧贴图），要经 [`load_tan_texture`] /
+/// `load_tan_anim` 先切帧。
 ///
-/// 与 `title::load::NON_TEXTURE_EXTENSIONS` 是同一份名单（`.prm` 30 个名字、
-/// `.tan` 2 个，见 `fmt-rat` 的 `Object::extension` 文档）。这里**重抄一份常量**
-/// 而不是去 import：`title::load` 的那个是 `pub(super)`，改成 `pub(crate)`
-/// 会动到另一条线正在改的 `title/` 模块，而它只是一个两元素数组。
+/// 单帧 `.tan` 在 [`load_texture`] 里先分流给 [`load_tan_texture`]（docs/169），
+/// 走到这份名单检查的只有 `.prm` 与**多帧** `.tan`（`RatScene` 这一层不播帧时间轴，
+/// 返回 `Ok(None)` → 调用方只登记 TAN 头 priority、四边形 0 面积不可见）。
+/// 与 `title::load::NON_TEXTURE_EXTENSIONS` 是同一口径（那边已不含 `.tan`：单帧走
+/// `decode_one`、多帧走 `load_tan_anim`）。这里**重抄一份常量**而不是去 import。
 const NON_TEXTURE_EXTENSIONS: [&str; 2] = ["prm", "tan"];
 
 /// 槽数**硬上限** 16（`sub_429F20`: `if (layer >= 0x10) return error`）。
@@ -712,10 +715,37 @@ fn load_texture(
     renderer: &mut Renderer,
     name: &str,
 ) -> Result<Option<(u32, u32, TextureId, bool, Option<(i32, i32)>, u32)>, String> {
+    load_texture_with(assets, name, |key, surface| {
+        renderer.upload_cached(key, surface)
+    })
+}
+
+/// [`load_texture`] 去掉 `&mut Renderer` 依赖的形态：上传动作是一个闭包
+/// `upload(key, &Surface) -> TextureId`。
+///
+/// * 生产 [`load_texture`]：`|key, surface| renderer.upload_cached(key, surface)`
+///   （docs/160 的常驻 LRU 缓存 + 引用计数）；
+/// * 无 GPU 测试：fake sink（记录 key/尺寸/像素、返回假句柄）。这样
+///   「`.tan` → `load_tan_texture` → 单帧解帧 0 / 多帧不 acquire」的**真实分发代码**
+///   在单测里也被执行（docs/169；以前 `load_texture` 要 `Renderer`，单测只能另抄一遍）。
+fn load_texture_with<U>(
+    assets: &Assets,
+    name: &str,
+    mut upload: U,
+) -> Result<Option<(u32, u32, TextureId, bool, Option<(i32, i32)>, u32)>, String>
+where
+    U: FnMut(&str, &fmt_image::Surface) -> TextureId,
+{
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
+    // docs/169：单帧 `.tan`（`frameCount == 1`）是**一张可见的静态图**——原版
+    // `CGTanObj::Render`（`sub_6209A4C0`）委托 `this[50]` 当前帧的 Render，
+    // 真数据 `pxbtn01.tan`/`cxbtn01.tan` 正是 `frameCount=1`。在名单过滤之前分流。
+    if ext == "tan" {
+        return load_tan_texture(assets, name, &mut upload);
+    }
     if NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()) {
         return Ok(None);
     }
@@ -733,7 +763,7 @@ fn load_texture(
 
     // 尺寸以**贴图自己的头**为准：`plan_frame` 的 dest.w/h 是
     // 「贴图宽高 × stretch%」，填错了位置就全错（而且错得很像「图片没对齐」）
-    let id = renderer.upload_cached(name, &img.surface);
+    let id = upload(name, &img.surface);
     // `.t32` 头 `+0x0C/+0x10` 的 (origin_x, origin_y)：变体贴图对齐常态 quad 用
     // （TBM 没有这个约定，按 None 处理 → 偏移 0）。`CachedImage::origin` 就是
     // `Header::pos_x/pos_y`（同一对字节）。
@@ -745,6 +775,68 @@ fn load_texture(
         img.additive,
         origin,
         img.priority,
+    )))
+}
+
+/// **单帧 `.tan`** → 帧 0 的 `Surface` → `upload("名字#tan0", &Surface)`（docs/169；
+/// 生产 `upload` 闭包就是 `renderer.upload_cached`）。
+///
+/// # 原版依据（`CGTanObj::Load` `sub_62099DE0` / `Render` `sub_6209A4C0`）
+///
+/// `Load` 按 TAN 头 `+0x08/+0x0C/+0x10`（seqCount / frameCount / 默认序列）与
+/// `+0x28` 起的两张偏移表，把**每一帧**交给一个内嵌贴图对象（`sub_62097FD0`
+/// 分配 0xC4 字节的 `CGT32Obj`，再调它的 Load 解 `T32 `/`4444`/`1555`/`TBM `）；
+/// `this[50]`（= +0xC8）指向当前帧；`Render` 直接委托该帧的 Render。
+/// 所以单帧 `.tan` 与多帧一样有完整帧表/时间轴，只是「时间轴只有一项」——
+/// **那是一张要画的图**（真数据：`pxbtn01.tan` = `T32 ` 49×33、
+/// `cxbtn01.tan` = `4444` 49×33，均为 ALBUM BGM 按钮 196，priority 0xA130）。
+///
+/// # 取值来源 / 生命周期
+///
+/// * 帧字节：`fmt_tan::Tan::parse_any` 的帧偏移表（`frames[0]`，不写死偏移）；
+/// * 尺寸 / 加法混合：**内嵌帧头**的 `width/height/is_additive`（原版 Load 末尾也用
+///   当前帧的 `GetRect` 覆盖 TAN 头里的 W/H）；
+/// * priority：**TAN 头 `+0x14`**（原版写进 `CGObj+0x0C`，不是帧头的 `+0x08`）；
+/// * origin：帧头 `+0x0C/+0x10`（与 title 的 `decode_origin_for_rat` 同源；真实数据为 0）；
+/// * GPU key：`tex_cache::tan_frame_gpu_key(name, 0)` = `名字#tan0`（与 title
+///   `load_tan_anim` 的帧 key 同族、与按名静态贴图不碰撞）；句柄进 `RatScene::ids[下标]`，
+///   由 `RatScene::drain_textures` → `Renderer::free_texture` 恰好释放一次。
+///
+/// # 多帧 `.tan`
+///
+/// `frames.len() != 1` → `Ok(None)`：`RatScene`/`rt-rat-scene` 这一层还没有帧时间轴，
+/// 调用方回落 `tan_header_priority` 只登记 priority（占位 0 面积、不可见）；
+/// 多帧仍只由 title 的 `load_tan_anim`（`fmt_tan::TanAnim`）播。
+fn load_tan_texture<U>(
+    assets: &Assets,
+    name: &str,
+    upload: &mut U,
+) -> Result<Option<(u32, u32, TextureId, bool, Option<(i32, i32)>, u32)>, String>
+where
+    U: FnMut(&str, &fmt_image::Surface) -> TextureId,
+{
+    let bytes = assets
+        .read_path(name)
+        .map_err(|e| format!("容器里找不到它（{e}）"))?;
+    let tan = fmt_tan::Tan::parse_any(&bytes).map_err(|e| format!("TAN 解析失败：{e}"))?;
+    if tan.frames.len() != 1 {
+        // 多帧 `.tan`：本层不播动画（不 acquire 任何帧句柄，避免泄漏）。
+        return Ok(None);
+    }
+    let frame = tan.frames[0];
+    let header = fmt_image::Header::parse(frame)
+        .map_err(|e| format!("TAN 帧 0 头解析失败：{e}"))?;
+    let surface = fmt_image::Surface::decode(frame)
+        .map_err(|e| format!("TAN 帧 0 像素解码失败：{e}"))?;
+    let key = crate::tex_cache::tan_frame_gpu_key(name, 0);
+    let id = upload(&key, &surface);
+    Ok(Some((
+        header.width,
+        header.height,
+        id,
+        header.is_additive(),
+        Some((header.pos_x, header.pos_y)),
+        tan.priority,
     )))
 }
 
@@ -799,9 +891,12 @@ fn resolve_texture_in(
 /// 真数据只有 2 个：`pxscr00.rat` 的 `pxbtn01.tan`、`cxscr00.rat` 的 `cxbtn01.tan`
 /// （都是 buttonID 196 的 ALBUM BGM 播放/暂停按钮，头 priority `0xA130`，
 /// 1 帧 49×33 @(253,426)）。原版 `CGTanObj::Render`（vtable+0x38 = `sub_6209A4C0`）
-/// 会委托当前帧 `this[50]` 的 Render —— 它们是**可见**的；本移植 `RatScene` 目前
-/// 仍不为 `.tan` 建帧句柄（`ids=None`，不进入 `sprites()`），登记 priority 只是
-/// 让 plan 的四边形次序与原版一致（占位 0 面积不可见，不改变当前可见输出）。
+/// 会委托当前帧 `this[50]` 的 Render —— 它们是**可见**的。
+///
+/// docs/169 起：这一条 helper 只服务 **多帧** `.tan` 的占位（`RatScene` 不播帧
+/// 时间轴 → `load_texture` 返回 `Ok(None)` → 这里只登记 priority，四边形 0 面积
+/// 不可见）。**单帧** `.tan` 在 `load_texture` 里已经解出帧 0 并以真实尺寸
+/// （49×33）+ priority 登记、`ids[下标] = Some(帧句柄)`，`sprites()` 会画出它。
 ///
 /// 非 `.tan` / 读不到 / 头不合法 → `None`（调用方退回 plain `insert`，priority=None）。
 fn tan_header_priority(assets: &Assets, name: &str) -> Option<u32> {
@@ -1145,8 +1240,11 @@ impl RatScene {
     /// * `.tan` → TAN 头 `+0x14`（`CGTanObj::Load` `sub_62099DE0` 写 `CGObj+0x0C`，
     ///   机器码 `mov ecx,[edi+14h]; mov [ebx+0Ch],ecx`，docs/165）；
     ///   [`scene_from_rat`] / [`RatLayer::load_into`] 经 `tan_header_priority` 拿头 →
-    ///   `TextureTable::insert_with_priority(name, 0, 0, prio)`。本层仍不为 `.tan`
-    ///   建帧句柄（`ids = None`，不进入 `sprites()`），但 plan 的四边形排序与原版一致。
+    ///   `TextureTable::insert_with_priority`。**单帧** `.tan`（真数据 2 个都是）
+    ///   另由 [`load_tan_texture`] 解出帧 0：尺寸 49×33、`ids[下标] = Some(帧句柄)`，
+    ///   所以 plan 里有可见四边形、`sprites()` 按 priority 序画它（docs/169）。
+    ///   **多帧** `.tan`（如 `%sb` 变体 `pxbtn01b.tan`）本层仍不播：`ids = None`、
+    ///   尺寸 `(0,0)` 不可见，只登记 priority 供排序。
     ///
     /// 实际排序发生在共享层 [`plan_frame_dual_with_prm`] 里：key = `(头 priority, source_object)`，
     /// 同 priority 用 `.rat` 对象数组序（原版次键 `+0x2C` 恒 0 → 堆指针序不可复现，
@@ -1772,10 +1870,12 @@ impl RatLayer {
                     ids.push(Some(id));
                     additive.push(add);
                 }
-                // 本来就不是贴图（.prm / .tan）或取不到：填 0 面积，
+                // 本来就不是贴图（.prm / 多帧 .tan）或取不到：填 0 面积，
                 // `plan_frame` 会把对应四边形标成 visible == false。
                 // docs/165：`.tan` 仍登记头 `+0x14` 的 priority（原版 CGTanObj::Load
                 // 写 CGObj+0x0C），使 plan 排序键与原版一致；其余保持未登记（按 0）。
+                // docs/169：单帧 `.tan` 已在上面 `load_texture` → `Ok(Some(..))` 分支
+                // 解出帧 0（49×33 + 句柄），走到这里的 `.tan` 只剩多帧（或损坏）的。
                 Ok(None) | Err(_) => {
                     match tan_header_priority(assets, tex_name) {
                         Some(prio) => {
@@ -2259,13 +2359,15 @@ pub(crate) fn scene_from_rat(
                     origins.insert(name.to_ascii_lowercase(), o);
                 }
             }
-            // 本来就不是贴图（`.prm` / `.tan`）：占位成 0 面积，不塞假句柄。
+            // 本来就不是静态贴图（`.prm` / 多帧 `.tan`）：占位成 0 面积，不塞假句柄。
             Ok(None) => {
                 // `.prm` 仍要登记它自己的 priority（文件头 aux）——几何走 `PrmTable`。
                 // docs/165：`.tan` 的 `CGObj+0x0C` 来自 TAN 头 `+0x14`（原版
                 // `CGTanObj::Load` `sub_62099DE0`：`*((_DWORD *)this + 3) = v20[5]`），
-                // 也登记进来；本层仍不画它的帧（ids=None），但 plan 的排序键 /
-                // 四边形次序与原版一致。其余（未知/读不到）保持 plain insert（按 0）。
+                // 也登记进来；docs/169：单帧 `.tan` 已在 `load_texture` 里解出帧 0
+                // （`Ok(Some)` 分支，尺寸 49×33 + 帧句柄），走到这里的只剩**多帧**
+                // `.tan`（本层不播时间轴 → ids=None、0 面积不可见，只登记排序键）。
+                // 其余（未知/读不到）保持 plain insert（按 0）。
                 if let Some(&prio) = prm_priorities.get(&name.to_ascii_lowercase()) {
                     table.insert_with_priority(name, 0, 0, prio);
                 } else if let Some(prio) = tan_header_priority(assets, name) {
@@ -2311,8 +2413,11 @@ pub(crate) fn scene_from_rat(
                     }
                     variants.insert((base_key.clone(), suffix), (vid, w, h, vadd));
                 }
-                // `.tan` 变体（如 `pxbtn01f.tan`）不是静态贴图；本引擎 `fmt-image`
-                // 不认 `.tan`，与 title 的 `load_button_variants` 一样跳过（未支持）。
+                // docs/169：**单帧** `.tan` 变体（`%sf` `pxbtn01f.tan` / `%sl`
+                // `pxbtn01l.tan`，各 1 帧 49×33）已由 `load_texture` 解出帧 0 走上面的
+                // `Ok(Some)` 分支收进 `variants`；走到这里的 `.tan` 变体是**多帧**
+                // （`%sb` `pxbtn01b.tan` / `cxbtn01b.tan` 7 帧呼吸模糊）——`RatScene`
+                // 不播帧时间轴，跳过（title 的 `LoadedScene` 用 `tan_anims` 播它）。
                 Ok(None) => {}
                 // 容器里没有这张变体：正常（这组按钮只有 `%sf`，没有 `%sl/%sb`）。
                 Err(_) => {}
@@ -2467,7 +2572,15 @@ pub(crate) fn scene_like_gpu_without_upload(
             .rsplit_once('.')
             .map(|(_, e)| e.to_ascii_lowercase())
             .unwrap_or_default();
-        if NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()) {
+        // docs/169：生产 `load_texture` 对**单帧** `.tan` 解帧 0 并 `upload_cached`
+        // （`ids[下标] = Some(帧句柄)`，尺寸由调用方的表给成帧 0 的 49×33）；
+        // 这里按同一形状给假句柄。多帧 `.tan`（或损坏的）表里仍是 `(0,0)` → `None`。
+        let single_frame_tan =
+            ext == "tan" && table.size_of(name).is_some_and(|(w, h)| w > 0 && h > 0);
+        if single_frame_tan {
+            ids.push(Some(TextureId(1000 + ids.len() as u32)));
+            additive.push(false);
+        } else if NON_TEXTURE_EXTENSIONS.contains(&ext.as_str()) {
             ids.push(None);
             additive.push(false);
         } else {
@@ -2523,7 +2636,19 @@ impl RatScene {
             let base_key = base.to_ascii_lowercase();
             if !self.origins.contains_key(&base_key) {
                 if let Ok(bytes) = assets.read_path(&base) {
-                    if let Some(o) = read_origin(&bytes) {
+                    // docs/169：`.tan` 的 origin 在内嵌帧头（+0x0C/+0x10），不是 TAN 头
+                    // 同偏移处（那里是 frameCount / 默认序列下标）——与生产 `load_texture`
+                    // 对单帧 `.tan` 返回 `Some((header.pos_x, header.pos_y))` 同源。
+                    let origin = if base.to_ascii_lowercase().ends_with(".tan") {
+                        fmt_tan::Tan::parse_any(&bytes)
+                            .ok()
+                            .and_then(|t| t.frames.first().copied())
+                            .and_then(|f| fmt_image::Header::parse(f).ok())
+                            .map(|h| (h.pos_x, h.pos_y))
+                    } else {
+                        read_origin(&bytes)
+                    };
+                    if let Some(o) = origin {
                         self.origins.insert(base_key.clone(), o);
                     }
                 }
@@ -2538,13 +2663,33 @@ impl RatScene {
                 let Ok(bytes) = assets.read_path(&vname) else {
                     continue;
                 };
-                let Ok(header) = fmt_image::Header::parse(&bytes) else {
+                // docs/169：单帧 `.tan` 变体（`%sf` `pxbtn01f.tan` / `%sl` `pxbtn01l.tan`）
+                // 与生产 `load_texture` 同规则——从帧表切出帧 0；多帧 `.tan`（`%sb`
+                // 7 帧呼吸模糊）本层不支持，跳过（与 `scene_from_rat` 的 `Ok(None)` 一致）。
+                let is_tan = vname.to_ascii_lowercase().ends_with(".tan");
+                let frame: &[u8] = if is_tan {
+                    let Ok(tan) = fmt_tan::Tan::parse_any(&bytes) else {
+                        continue;
+                    };
+                    if tan.frames.len() != 1 {
+                        continue;
+                    }
+                    tan.frames[0]
+                } else {
+                    bytes.as_slice()
+                };
+                let Ok(header) = fmt_image::Header::parse(frame) else {
                     continue;
                 };
                 let id = TextureId(next);
                 next += 1;
                 self.table.insert(&vname, header.width, header.height);
-                if let Some(o) = read_origin(&bytes) {
+                let origin = if is_tan {
+                    Some((header.pos_x, header.pos_y))
+                } else {
+                    read_origin(&bytes)
+                };
+                if let Some(o) = origin {
                     self.origins.insert(vname.to_ascii_lowercase(), o);
                 }
                 self.variants.insert(
@@ -4406,7 +4551,7 @@ mod tests {
         }
     }
 
-    /// **真数据回归（docs/165）**：全库 958 个 `.rat` 里只有 2 个 `.tan` 子对象：
+    /// **真数据回归（docs/165 → docs/169）**：全库 958 个 `.rat` 里只有 2 个 `.tan` 子对象：
     /// `pxscr00.rat`/`pxbtn01.tan` 与 `cxscr00.rat`/`cxbtn01.tan`（均为数组 index 3、
     /// buttonID 196 的 ALBUM BGM 播放/暂停按钮，1 帧 49×33 @(253,426)）。
     ///
@@ -4417,13 +4562,17 @@ mod tests {
     /// 2) `plan_frame_dual_with_prm` 的**全部** quad（含不可见占位）按原始头
     ///    priority 稳定升序，tan quad 的排序键 = `(0xA130, 3)`；
     /// 3) 对照：旧的 plain `insert` 不登记 priority → tan quad 排位改变（测得出修复）；
-    /// 4) `RatScene::sprites()` 仍不为 `.tan` 造贴图（`ids = None`），可见数 = plan 可见 quad 数。
+    /// 4) **docs/169**：单帧 `.tan` 走 `fmt_tan::Tan::parse_any` + `fmt_image::Surface`
+    ///    解出帧 0（`T32 `/`4444` 各一种真数据），表登记真实尺寸 49×33，`ids = Some(句柄)`；
+    ///    tan quad **visible**、`sprites()` 按 `(0xA130, 3)` 的位置画出该帧
+    ///    （邻居 = `pxbtn00.t32`(idx 2) → tan(3) → `pxbtn02.t32`(4)），
+    ///    可见 sprite 数 == plan 可见 quad 数。
     #[test]
-    fn real_tan_children_register_tan_header_priority_and_plan_order() {
+    fn real_single_frame_tan_children_decode_and_are_drawn_in_priority_order() {
         let Some(assets) = real_assets() else { return };
-        for (entry, tan_name, want_tan_prio) in [
-            ("pxscr00.rat", "pxbtn01.tan", 0xA130u32),
-            ("cxscr00.rat", "cxbtn01.tan", 0xA130u32),
+        for (entry, tan_name, want_tan_prio, want_magic, mid, opaque) in [
+            ("pxscr00.rat", "pxbtn01.tan", 0xA130u32, b"T32 ", [150u8, 249, 255, 255], 1519usize),
+            ("cxscr00.rat", "cxbtn01.tan", 0xA130u32, b"4444", [170, 255, 255, 255], 1531usize),
         ] {
             let raw = assets
                 .read_path(entry)
@@ -4456,6 +4605,28 @@ mod tests {
                 1,
                 "{tan_name}: TAN 头 +0x0C frameCount == 1"
             );
+            // docs/169：单帧仍能被 parse_any 解析出唯一一帧（帧表切出来的字节切片），
+            // 解码后的像素与离线 dump 一致：左上透明、中心色、不透明像素数。
+            let tan = fmt_tan::Tan::parse_any(&tan_raw)
+                .unwrap_or_else(|e| panic!("{tan_name}: parse_any 必须接受单帧 .tan：{e}"));
+            assert!(tan.is_single_frame(), "{tan_name}: frames.len() == 1");
+            assert_eq!(tan.priority, raw_prio, "{tan_name}: fmt_tan priority == TAN 头 +0x14");
+            assert_eq!(tan.pos, (253, 426), "{tan_name}: TAN 头 +0x18/+0x1C");
+            assert_eq!(tan.size, (49, 33), "{tan_name}: TAN 头 +0x20/+0x24");
+            assert_eq!(tan.steps, vec![(0usize, 1000u32)], "{tan_name}: 单帧也有时间轴");
+            assert_eq!(&tan.frames[0][..4], want_magic, "{tan_name}: 内嵌帧 magic");
+            let frame_header = fmt_image::Header::parse(tan.frames[0])
+                .unwrap_or_else(|e| panic!("{tan_name}: 帧 0 头可解析：{e}"));
+            assert_eq!((frame_header.width, frame_header.height), (49, 33));
+            assert!(!frame_header.is_additive(), "{tan_name}: 帧头 status 无加法位");
+            let frame_surface = fmt_image::Surface::decode(tan.frames[0])
+                .unwrap_or_else(|e| panic!("{tan_name}: 帧 0 像素可解码：{e}"));
+            assert_eq!(frame_surface.width, 49);
+            assert_eq!(frame_surface.height, 33);
+            assert_eq!(frame_surface.pixel(0, 0), Some([0, 0, 0, 0]), "{tan_name}: 左上透明");
+            assert_eq!(frame_surface.pixel(24, 16), Some(mid), "{tan_name}: 中心像素（离线 dump 对照）");
+            let opaque_seen = frame_surface.pixels.chunks_exact(4).filter(|p| p[3] == 255).count();
+            assert_eq!(opaque_seen, opaque, "{tan_name}: 完全不透明像素数（离线 dump 对照）");
             assert_eq!(
                 tan_header_priority(&assets, tan_name),
                 Some(raw_prio),
@@ -4483,7 +4654,8 @@ mod tests {
                 "{entry}: {tan_name} 是 ALBUM BGM 播放/暂停按钮（buttonID 196）"
             );
 
-            // 与生产 `scene_from_rat` 同形拼表：贴图头 +0x08 / .prm aux / .tan 头 +0x14。
+            // 与生产 `scene_from_rat` 同形拼表：贴图头 +0x08 / .prm aux / .tan 头 +0x14；
+            // docs/169：单帧 `.tan` 的尺寸/句柄来自 `load_tan_texture` 解出的帧 0（49×33）。
             let (prm, prm_priorities) = crate::modes::collect_prms(&assets, &names);
             let mut table = TextureTable::with_capacity(names.len());
             for name in &names {
@@ -4494,7 +4666,13 @@ mod tests {
                 if ext == "tan" {
                     let p = tan_header_priority(&assets, name)
                         .unwrap_or_else(|| panic!("{entry}/{name}: TAN 头 priority 可读"));
-                    table.insert_with_priority(name, 0, 0, p);
+                    let b = assets
+                        .read_path(name)
+                        .unwrap_or_else(|e| panic!("{entry}/{name} 可读：{e}"));
+                    let t = fmt_tan::Tan::parse_any(&b).expect("单帧 tan 可解析");
+                    assert_eq!(t.frames.len(), 1, "{entry}/{name}: 单帧 .tan");
+                    let h = fmt_image::Header::parse(t.frames[0]).expect("帧 0 头可解析");
+                    table.insert_with_priority(name, h.width, h.height, p);
                 } else if let Some(&p) = prm_priorities.get(&name.to_ascii_lowercase()) {
                     table.insert_with_priority(name, 0, 0, p);
                 } else {
@@ -4511,6 +4689,11 @@ mod tests {
                 "{entry}: TextureTable 必须登记 tan 的头 priority"
             );
             assert_eq!(table.priority_of(&names[tan_idx]), Some(want_tan_prio));
+            assert_eq!(
+                table.size_of(tan_name),
+                Some((49, 33)),
+                "{entry}: 单帧 .tan 表里必须是帧 0 的真实尺寸（load_tan_texture 的返回值）"
+            );
 
             let mut scene = scene_like_gpu_without_upload(
                 rat.clone(),
@@ -4552,6 +4735,70 @@ mod tests {
                 (want_tan_prio, tan_src),
                 "{entry}: tan quad 的排序键必须是 (TAN 头 +0x14, 对象下标)"
             );
+
+            // docs/169：单帧 `.tan` 的 quad 可见 = 49×33 @ (253,426)，alpha 取关键帧（静止帧 255）。
+            let tan_quad = plan
+                .quads
+                .iter()
+                .find(|q| q.source_object == tan_src)
+                .expect("tan quad 在 plan 里");
+            assert_eq!(
+                (tan_quad.dest.x, tan_quad.dest.y, tan_quad.dest.w, tan_quad.dest.h),
+                (253, 426, 49, 33),
+                "{entry}: tan quad 几何（TAN 头 pos/size + .rat 关键帧 pt/stretch）"
+            );
+            assert_eq!(tan_quad.alpha, 255, "{entry}: 静止帧 tan 关键帧 alpha = 0xFF");
+            assert!(tan_quad.visible, "{entry}: 单帧 tan 必须是可见四边形（不再 0 面积占位）");
+            assert!(tan_quad.solid.is_none(), "{entry}: tan 是贴图四边形，不是 .prm 实色");
+            assert_eq!(tan_quad.texture, tan_idx, "{entry}: tan quad 的贴图槽 = collect_textures 下标");
+
+            // 可见集合里的邻居：`pxbtn00.t32`(source 2, 0xA130) → tan(3) → `pxbtn02.t32`(4)。
+            let visible_sources: Vec<usize> = plan
+                .visible_quads()
+                .map(|q| q.source_object)
+                .collect();
+            let tan_vis_pos = visible_sources
+                .iter()
+                .position(|&s| s == tan_src)
+                .unwrap_or_else(|| panic!("{entry}: tan 必须在可见集合里"));
+            assert_eq!(
+                (visible_sources[tan_vis_pos - 1], visible_sources[tan_vis_pos + 1]),
+                (2usize, 4usize),
+                "{entry}: tan 在 priority 序里夹在 pxbtn00.t32(source 2) 与 pxbtn02.t32(source 4) 之间"
+            );
+
+            // `sprites()` 必须真的把这个 quad 输出成 tan 帧句柄的 SpriteDraw：
+            // 假句柄约定 = 1000 + collect_textures 下标（与 scene_like_gpu_without_upload 一致）。
+            let sprites = scene.sprites();
+            assert_eq!(
+                sprites.len(),
+                plan.visible_quads().count(),
+                "{entry}: sprites() 数 == plan 可见 quad 数（tan 现在也在两边）"
+            );
+            let want_fake_id = TextureId(1000 + tan_idx as u32);
+            for (sprite, quad) in sprites.iter().zip(plan.visible_quads()) {
+                if quad.solid.is_some() {
+                    assert!(sprite.solid.is_some(), "{entry}: .prm 走实色 sprite");
+                } else {
+                    assert_eq!(
+                        sprite.texture.0,
+                        1000 + quad.texture as u32,
+                        "{entry}: sprite[{:?}] → 贴图槽 {}",
+                        quad.source_object,
+                        quad.texture
+                    );
+                }
+            }
+            let tan_sprite = &sprites[tan_vis_pos];
+            assert_eq!(
+                tan_sprite.texture, want_fake_id,
+                "{entry}: tan 的输出句柄就是它 ids[tan_idx] 的帧句柄"
+            );
+            assert_eq!((tan_sprite.x, tan_sprite.y), (253.0, 426.0), "{entry}: tan sprite 位置");
+            assert_eq!(tan_sprite.size, Some((49.0, 33.0)), "{entry}: tan sprite 尺寸");
+            assert_eq!(tan_sprite.alpha, 255, "{entry}: tan sprite alpha（.rat 关键帧）");
+            assert!(!tan_sprite.additive, "{entry}: tan 帧头无加法位");
+            assert!(tan_sprite.solid.is_none(), "{entry}: tan sprite 采样帧贴图");
 
             // 对照（旧实现）：tan 用 plain insert → priority None → 排序按 0。
             let mut plain_table = TextureTable::with_capacity(names.len());
@@ -4595,12 +4842,298 @@ mod tests {
                 "{entry}: 旧（未登记）与新（登记 0xA130）的 plan 次序必须不同"
             );
 
-            // `.tan` 仍没有帧句柄：不进入可见输出（占位 0 面积），可见 sprite 数 = plan 可见 quad 数。
-            assert_eq!(
-                scene.sprites().len(),
-                plan.visible_quads().count(),
-                "{entry}: RatScene::sprites() 仍不画 .tan 占位（ids = None）；可见集合不因 tan priority 登记而增减"
+            // 对照：把 tan 的尺寸也清零（docs/165 之前的占位形态）→ tan 不可见、sprites 少一个。
+            let mut placeholder_table = table.clone();
+            placeholder_table.insert_with_priority(tan_name, 0, 0, want_tan_prio);
+            let placeholder_plan = plan_frame_dual_with_prm(&rat, et, lt, &placeholder_table, &prm);
+            assert!(
+                !placeholder_plan
+                    .quads
+                    .iter()
+                    .find(|q| q.source_object == tan_src)
+                    .expect("占位 quad 仍在")
+                    .visible,
+                "{entry}: 0 面积占位时 tan 不可见（旧形态对照）"
             );
+            assert_eq!(
+                placeholder_plan.visible_quads().count(),
+                plan.visible_quads().count() - 1,
+                "{entry}: 接通帧 0 后可见 quad 恰好多出 tan 这一个"
+            );
+
+            // 生命周期：tan 帧句柄记在 `ids[tan_idx]`（`load_tan_texture` 里 upload 恰一次 →
+            // `texture_table` 的 `upload_cached` acquire 1 份），`drain_textures` 把它**恰好一次**
+            // 交回 `free_texture` —— acquire/release 配对，不泄漏也不多减。
+            let drained = scene.drain_textures();
+            assert_eq!(
+                drained.iter().filter(|&&id| id == want_fake_id).count(),
+                1,
+                "{entry}: tan 帧句柄在 drain_textures 里恰好出现一次（一次 acquire ↔ 一次 release）"
+            );
+            assert_eq!(
+                drained.len(),
+                names.len(),
+                "{entry}: drain 交出全部槽位的句柄（names.len() 个），tan 的那份也在其中"
+            );
+        }
+    }
+
+    /// docs/169：**生产分发代码** [`load_texture_with`]（[`load_texture`] 去掉
+    /// `&mut Renderer` 的形态）的 fake-sink 测试。以前 `load_texture` 要真 `Renderer`，
+    /// 单测只能另抄一遍「拼表」逻辑（上面的 `scene_like_gpu_without_upload` 同款局限）；
+    /// 现在上传动作是一个闭包，单测能直接走真实代码并断言：
+    ///
+    /// * 单帧 `.tan`（`pxbtn01.tan`/`f`/`l`、`cxbtn01.*`）→ 解帧 0、`upload("名字#tan0", &Surface)`；
+    ///   返回 49×33、加法位=false、origin=(0,0)、priority = TAN 头（0xA130/0xA131/0xA132）；
+    /// * 多帧 `.tan`（`pxbtn01b.tan` / `cxbtn01b.tan` 7 帧）→ `Ok(None)` 且 **零次 upload**
+    ///   （不 acquire 帧句柄 → 无泄漏）；
+    /// * `.prm` 不 upload；普通 `.t32` 照旧 `upload(按名, ..)`（docs/160 的 key 约定）。
+    #[test]
+    fn real_load_texture_with_fake_sink_uploads_single_frame_tan_under_tan_frame_key() {
+        let Some(assets) = real_assets() else { return };
+        for (name, want_key, want_prio, want_mid) in [
+            ("pxbtn01.tan", "pxbtn01.tan#tan0", 0xA130u32, [150u8, 249, 255, 255]),
+            ("pxbtn01f.tan", "pxbtn01f.tan#tan0", 0xA132, [255, 177, 255, 255]),
+            ("pxbtn01l.tan", "pxbtn01l.tan#tan0", 0xA131, [255, 255, 175, 255]),
+            ("cxbtn01.tan", "cxbtn01.tan#tan0", 0xA130, [170, 255, 255, 255]),
+            ("cxbtn01f.tan", "cxbtn01f.tan#tan0", 0xA132, [255, 204, 255, 255]),
+            ("cxbtn01l.tan", "cxbtn01l.tan#tan0", 0xA131, [255, 255, 204, 255]),
+        ] {
+            let mut sink: Vec<(String, u32, u32, usize, Option<[u8; 4]>)> = Vec::new();
+            let got = load_texture_with(&assets, name, |key, surface| {
+                sink.push((
+                    key.to_owned(),
+                    surface.width,
+                    surface.height,
+                    surface.pixels.len(),
+                    surface.pixel(24, 16),
+                ));
+                TextureId(7777)
+            })
+            .unwrap_or_else(|e| panic!("{name}: load_texture_with 失败：{e}"));
+            let (w, h, id, additive, origin, prio) =
+                got.unwrap_or_else(|| panic!("{name}: 单帧 .tan 必须由 load_texture_with 解开"));
+            assert_eq!((w, h), (49, 33), "{name}: 帧 0 尺寸");
+            assert_eq!(id, TextureId(7777), "{name}: 返回的就是 upload 闭包给的句柄");
+            assert!(!additive, "{name}: 帧头无加法位");
+            assert_eq!(origin, Some((0, 0)), "{name}: origin 取帧头 +0x0C/+0x10");
+            assert_eq!(prio, want_prio, "{name}: priority 取 TAN 头 +0x14（不是帧头 +0x08）");
+            assert_eq!(sink.len(), 1, "{name}: 恰好一次 upload");
+            assert_eq!(sink[0].0, want_key, "{name}: GPU key = 名字#tan0（tan_frame_gpu_key）");
+            assert_eq!((sink[0].1, sink[0].2, sink[0].3), (49, 33, 49 * 33 * 4), "{name}: 上传的 Surface 尺寸");
+            assert_eq!(sink[0].4, Some(want_mid), "{name}: 上传的 Surface 中心像素 = 离线 dump");
+        }
+        // 多帧 `.tan`（%sb 7 帧）：Ok(None) 且不调用 upload（不 acquire 句柄）。
+        for name in ["pxbtn01b.tan", "cxbtn01b.tan"] {
+            let mut uploaded = 0usize;
+            let got = load_texture_with(&assets, name, |_k, _s| {
+                uploaded += 1;
+                TextureId(1)
+            })
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(got.is_none(), "{name}: 多帧 .tan 在 RatScene 层是 Ok(None)");
+            assert_eq!(uploaded, 0, "{name}: 多帧 .tan 不得 acquire GPU 句柄");
+        }
+        // `.prm` 不是贴图：Ok(None)、不 upload。
+        let mut uploaded = 0usize;
+        let got = load_texture_with(&assets, "pteff01.prm", |_k, _s| {
+            uploaded += 1;
+            TextureId(1)
+        })
+        .expect("prm 不报错");
+        assert!(got.is_none() && uploaded == 0, ".prm 不归 load_texture");
+        // 普通贴图照旧按名字上传（回归守卫：docs/160 upload_cached key = 按名）。
+        let mut sink: Vec<(String, u32, u32)> = Vec::new();
+        let got = load_texture_with(&assets, "pxbtn00.t32", |key, surface| {
+            sink.push((key.to_owned(), surface.width, surface.height));
+            TextureId(8888)
+        })
+        .expect("t32 不报错");
+        let (w, h, id, _add, origin, prio) = got.expect("pxbtn00.t32 是静态贴图");
+        assert_eq!((w, h, id), (36, 33, TextureId(8888)));
+        assert_eq!(prio, 0xA130, "普通贴图 priority = 贴图头 +0x08");
+        assert_eq!(origin, Some((203, 426)), ".t32 origin = 贴图头 +0x0C/+0x10");
+        assert_eq!(sink, vec![("pxbtn00.t32".to_owned(), 36, 33)], "普通贴图仍按名上传");
+    }
+
+    /// docs/169：ALBUM BGM 按钮 196 的 `%sf` / `%sl` 变体也是**单帧** `.tan`
+    /// （`pxbtn01f.tan` / `pxbtn01l.tan`，TAN 头 priority 0xA132 / 0xA131）——
+    /// 原版 `AddButton` 按 `%sf%s/%sl%s/%sb%s` 派生，`load_texture` 现在能把单帧
+    /// `.tan` 变体解成静态帧并装进 `RatScene::variants`。`%sb`
+    /// （`pxbtn01b.tan` / `cxbtn01b.tan`）是 **7 帧**呼吸模糊：`RatScene` 不播时间轴
+    /// → 不装该变体（`available.block == false`），状态机按「无 `%sb`」回退。
+    ///
+    /// 用真 `pxscr00.rat` / `cxscr00.rat` 拼生产同形场景（`scene_like_gpu_without_upload`
+    /// 假句柄 + `attach_real_button_variants_for_test`，同一套变体派生规则），断言：
+    /// * 单帧 `%sf`/`%sl` 变体像素/尺寸/TAN priority 与离线 dump 一致；
+    /// * 常态 → 句柄=base；`focus_button(196)` → `%sf` 句柄；`lock_button(196,true)` → `%sl`；
+    ///   锁定中聚焦仍显 `%sf`（`priority_visual`：启用时 Focus > Locked），清焦后回 `%sl`；
+    /// * `%sb` 未装 → `available_visuals.block == false`；禁用 196 时视觉回退到 `%sl`
+    ///   （不是动画的 `%sb`）——这是 `RatScene` 层多帧 `.tan` 未接的已知边界。
+    #[test]
+    fn single_frame_tan_button_variants_render_focus_and_locked_states() {
+        let Some(assets) = real_assets() else { return };
+        for (entry, tan_name, f_name, l_name, b_name, mid_f, mid_l) in [
+            (
+                "pxscr00.rat",
+                "pxbtn01.tan",
+                "pxbtn01f.tan",
+                "pxbtn01l.tan",
+                "pxbtn01b.tan",
+                [255u8, 177, 255, 255],
+                [255u8, 255, 175, 255],
+            ),
+            (
+                "cxscr00.rat",
+                "cxbtn01.tan",
+                "cxbtn01f.tan",
+                "cxbtn01l.tan",
+                "cxbtn01b.tan",
+                [255u8, 204, 255, 255],
+                [255u8, 255, 204, 255],
+            ),
+        ] {
+            for (name, want_prio, mid) in [(f_name, 0xA132u32, mid_f), (l_name, 0xA131u32, mid_l)] {
+                let bytes = assets.read_path(name).expect("单帧 tan 变体可读");
+                let tan = fmt_tan::Tan::parse_any(&bytes).expect("parse_any 接受单帧变体");
+                assert!(tan.is_single_frame(), "{name}: %sf/%sl 都是 1 帧 .tan");
+                assert_eq!(tan.priority, want_prio, "{name}: TAN 头 +0x14 priority");
+                assert_eq!(tan.pos, (253, 426), "{name}: TAN 头 pos");
+                let h = fmt_image::Header::parse(tan.frames[0]).expect("帧 0 头可解析");
+                assert_eq!((h.width, h.height), (49, 33), "{name}: 帧 0 49×33");
+                let surface = fmt_image::Surface::decode(tan.frames[0]).expect("帧 0 像素");
+                assert_eq!(surface.pixel(24, 16), Some(mid), "{name}: 中心像素（%sf 亮 / %sl 黄）");
+                assert!(
+                    matches!(
+                        fmt_tan::Tan::parse(&bytes),
+                        Err(fmt_tan::TanError::NotAnAnimation { frames: 1 })
+                    ),
+                    "{name}: 动画解析器仍拒绝单帧"
+                );
+            }
+            let b_bytes = assets.read_path(b_name).expect("%sb 可读");
+            let b_tan = fmt_tan::Tan::parse_any(&b_bytes).expect("%sb 可解析");
+            assert_eq!(b_tan.frames.len(), 7, "{b_name}: %sb 是 7 帧呼吸模糊（多帧，不归 RatScene）");
+            assert_eq!(b_tan.priority, 0xA131, "{b_name}: TAN 头 priority");
+
+            // 生产同形场景：贴图头 priority / .prm aux / 单帧 .tan = 帧 0 的 49×33 + TAN priority；
+            // 多帧 .tan（本 rat 里没有作为对象的）保持 0 面积。
+            let raw = assets.read_path(entry).expect("rat 可读");
+            let rat = fmt_rat::Rat::parse(&raw).expect(".rat 可解析");
+            let names = collect_textures(&rat);
+            let (prm, prm_priorities) = crate::modes::collect_prms(&assets, &names);
+            let mut table = TextureTable::with_capacity(names.len());
+            for name in &names {
+                let ext = name
+                    .rsplit_once('.')
+                    .map(|(_, e)| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if ext == "tan" {
+                    let bytes = assets.read_path(name).expect("tan 可读");
+                    let t = fmt_tan::Tan::parse_any(&bytes).expect("tan 可解析");
+                    let p = tan_header_priority(&assets, name).expect("TAN priority");
+                    if t.frames.len() == 1 {
+                        let h = fmt_image::Header::parse(t.frames[0]).expect("帧 0 头");
+                        table.insert_with_priority(name, h.width, h.height, p);
+                    } else {
+                        table.insert_with_priority(name, 0, 0, p);
+                    }
+                } else if let Some(&p) = prm_priorities.get(&name.to_ascii_lowercase()) {
+                    table.insert_with_priority(name, 0, 0, p);
+                } else {
+                    let bytes = assets.read_path(name).expect("贴图可读");
+                    let h = fmt_image::Header::parse(&bytes).expect("贴图头可解析");
+                    table.insert_with_priority(name, h.width, h.height, h.priority);
+                }
+            }
+            let mut scene = scene_like_gpu_without_upload(rat.clone(), table.clone(), prm.clone(), entry);
+            scene.attach_real_button_variants_for_test(&assets);
+            advance_until_frozen(&mut scene);
+
+            let tan_idx = names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(tan_name))
+                .expect("tan 在 collect_textures 里");
+            let base_id = TextureId(1000 + tan_idx as u32);
+            let f_id = scene
+                .variant_texture_for_test(tan_name, 'f')
+                .expect("%sf 单帧 .tan 变体必须装上");
+            let l_id = scene
+                .variant_texture_for_test(tan_name, 'l')
+                .expect("%sl 单帧 .tan 变体必须装上");
+            assert_ne!(f_id, l_id, "两个变体句柄不同");
+            assert_eq!(
+                scene.variant_texture_for_test(tan_name, 'b'),
+                None,
+                "%sb 是 7 帧多帧 .tan，RatScene 不装"
+            );
+            let entry196 = scene.buttons.button(196).expect("button 196 已注册").clone();
+            assert_eq!(entry196.base_texture.to_ascii_lowercase(), tan_name);
+            assert!(entry196.available_visuals.focus, "196 的 %sf 可用");
+            assert!(entry196.available_visuals.lock, "196 的 %sl 可用");
+            assert!(!entry196.available_visuals.block, "196 的 %sb（7 帧 .tan）在 RatScene 未装");
+            let tan_ids = [base_id, f_id, l_id];
+            // 取 sprites 里位于 tan 位置的那个 sprite（句柄是三者之一）。
+            let tan_sprite = |scene: &RatScene| -> SpriteDraw {
+                let mut found: Vec<SpriteDraw> = scene
+                    .sprites()
+                    .into_iter()
+                    .filter(|s| tan_ids.contains(&s.texture))
+                    .collect();
+                assert_eq!(found.len(), 1, "{entry}: 恰好一个 tan 位置 sprite");
+                found.pop().unwrap()
+            };
+
+            // Normal：常态帧（pxbtn01.tan#tan0 的假句柄）。
+            assert_eq!(tan_sprite(&scene).texture, base_id, "{entry}: 常态 → 单帧 .tan 帧 0");
+            // Focus（悬停）：%sf = pxbtn01f.tan 单帧。
+            let change = scene.buttons.focus_button(196);
+            assert!(matches!(change, FocusChange::Entered(196)), "{entry}: 196 可聚焦");
+            let s = tan_sprite(&scene);
+            assert_eq!(s.texture, f_id, "{entry}: 悬停 → %sf 单帧 .tan");
+            assert_eq!(
+                (s.x, s.y, s.size, s.alpha),
+                (253.0, 426.0, Some((49.0, 33.0)), 255),
+                "{entry}: %sf 与常态同位置同尺寸（origin 都取帧头 0,0）"
+            );
+            // 锁定（播放中 LockRatButton(196,1)）：%sl = pxbtn01l.tan 单帧。
+            scene.buttons.clear_focus();
+            assert_eq!(tan_sprite(&scene).texture, base_id, "{entry}: 失焦 → 常态");
+            assert!(scene.buttons.lock_button(196, true), "{entry}: %sl 可用 → 锁定成功");
+            let s = tan_sprite(&scene);
+            assert_eq!(s.texture, l_id, "{entry}: 锁定 → %sl 单帧 .tan");
+            assert_eq!(
+                (s.x, s.y, s.size, s.alpha),
+                (253.0, 426.0, Some((49.0, 33.0)), 255),
+                "{entry}: %sl 与常态同位置同尺寸"
+            );
+            // 锁定中仍可聚焦：priority_visual 启用时 Focus > Locked。
+            let change = scene.buttons.focus_button(196);
+            assert!(matches!(change, FocusChange::Entered(196)), "{entry}: 锁定中仍可聚焦");
+            assert_eq!(tan_sprite(&scene).texture, f_id, "{entry}: 锁定 + 聚焦 → %sf");
+            scene.buttons.clear_focus();
+            assert_eq!(tan_sprite(&scene).texture, l_id, "{entry}: 失焦回 %sl");
+            // 暂停（EnableRatButton(196,0)）：%sb 在 RatScene 未装 → 视觉回退到已锁定的 %sl，
+            // 不是 7 帧呼吸模糊；这是 docs/169 记录的边界（title 路径用 tan_anims 播 %sb）。
+            assert!(scene.buttons.enable_button(196, false), "{entry}: 禁用 196");
+            assert_eq!(
+                scene.buttons.visual_for(196),
+                rt_rat_scene::ButtonVisual::Locked,
+                "{entry}: 无 %sb 时禁用+已锁定 → Locked（回退）"
+            );
+            assert_eq!(tan_sprite(&scene).texture, l_id, "{entry}: 暂停态此层显示 %sl 静帧（非 %sb 动画）");
+
+            // 生命周期：base 句柄在 `ids`、%sf/%sl 句柄在 `variants`；`drain_textures` 各交出
+            // 恰好一次（`%sb` 未 acquire → 不会出现）。title 路径的多帧 `%sb` 帧句柄由
+            // `LoadedScene::collect_texture_ids` 的 `tan_anims` 分支归还（docs/163 已测）。
+            let drained = scene.drain_textures();
+            for (label, id) in [("base", base_id), ("%sf", f_id), ("%sl", l_id)] {
+                assert_eq!(
+                    drained.iter().filter(|&&x| x == id).count(),
+                    1,
+                    "{entry}: {label} 句柄在 drain_textures 里恰好出现一次"
+                );
+            }
         }
     }
 
@@ -4608,6 +5141,11 @@ mod tests {
     /// 都必须调 `tan_header_priority` 登记 `.tan` 的头部 priority，且 helper 必须从
     /// TAN 头 `+0x14` 直接读 dword（不是贴图头 / 常量；也不能依赖会拒绝单帧的
     /// `fmt_tan::Tan::parse`）。
+    ///
+    /// docs/169 追加：`load_texture` 必须先把 `.tan` 分流给 `load_tan_texture`；
+    /// 后者必须用 `fmt_tan::Tan::parse_any` 切帧（不是写死 `&bytes[0x40..]`）、
+    /// `fmt_image` 解帧 0、`tan_frame_gpu_key(name, 0)` + `upload_cached` 上传，
+    /// 且只在单帧时返回 `Some`（多帧 `Ok(None)` 不 acquire 帧句柄）。
     #[test]
     fn production_rat_loaders_register_tan_header_priority() {
         let src = include_str!("rat_layer.rs");
@@ -4629,6 +5167,38 @@ mod tests {
             prod.contains("table.insert_with_priority(name, 0, 0, prio);")
                 && prod.contains("tex_table.insert_with_priority(tex_name, 0, 0, prio);"),
             "两处 tan 登记都必须走 insert_with_priority（plain insert 不登记 priority）"
+        );
+        // ---- docs/169：单帧 .tan 的帧 0 解码 + 上传接线 ----
+        assert!(
+            prod.contains("return load_tan_texture(assets, name, &mut upload);"),
+            "load_texture 必须在 NON_TEXTURE_EXTENSIONS 过滤之前把 .tan 分流给 load_tan_texture"
+        );
+        assert!(
+            prod.contains("renderer.upload_cached(key, surface)"),
+            "生产 upload 闭包必须仍是 renderer.upload_cached（常驻缓存 + refcount）"
+        );
+        let tan_body = prod
+            .split("fn load_tan_texture<U>(")
+            .nth(1)
+            .expect("必须定义 load_tan_texture");
+        let tan_body = tan_body.split("\n/// ").next().unwrap_or(tan_body);
+        for needle in [
+            "fmt_tan::Tan::parse_any(&bytes)",
+            "if tan.frames.len() != 1 {",
+            "fmt_image::Header::parse(frame)",
+            "fmt_image::Surface::decode(frame)",
+            "let key = crate::tex_cache::tan_frame_gpu_key(name, 0);",
+            "let id = upload(&key, &surface);",
+            "tan.priority,",
+        ] {
+            assert!(
+                tan_body.contains(needle),
+                "load_tan_texture 必须含 `{needle}`（单帧解析/解码/帧 key/上传/TAN priority）"
+            );
+        }
+        assert!(
+            !tan_body.contains("bytes[0x40..]"),
+            "不得再写死单帧偏移 0x40（帧 0 从 fmt_tan 的帧偏移表切）"
         );
     }
 }

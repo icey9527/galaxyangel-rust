@@ -1333,7 +1333,7 @@ fn truncate_for_log(text: &str, max: usize) -> String {
 ///
 /// | 调用方 | 关心什么 | 措辞 |
 /// |---|---|---|
-/// | 驱动层 | 这条指令自己该怎么处理 | 「切到 w101」「未实现」 |
+/// | 驱动层 | 这条指令自己该怎么处理 | 「已实现（docs/…）」/「SLG 未实现（docs/136 §1.2）」（docs/165 已更新文案） |
 /// | 表现层 | 玩家该看到什么 | 「该回标题」「该播过场」 |
 ///
 /// ⚠ 表只有 5 项且**数据里只用 `{1,2,4,5}`**（`n=3` 是代码有、数据无的死分支），
@@ -1895,7 +1895,8 @@ struct AdvScene {
     /// 「该显示哪张脸」是由**离散的** `\Face` 事件决定的。缓存把
     /// 「每帧问一次」变成「换脸时加载一次」。
     faces: face::MinifaceCache,
-    /// 手上持有的那张 GPU 贴图（**只换不收**，见 `push_miniface` 的注释）。
+    /// 手上持有的那张 GPU 贴图（docs/163：`upload_cached` 常驻缓存；换脸先 acquire 新 key
+    /// 再 `free_texture` 旧句柄，`release_gpu` 释放。旧注释「只换不收」已过时）。
     ///
     /// 语义是「有没有可复用的贴图」，**不是**「现在该不该画」。
     face_tex: Option<rt_gfx::TextureId>,
@@ -1915,7 +1916,8 @@ struct AdvScene {
     /// `PATH` 前缀不同（PLACE 在 `gadat032.pak`、BG 在 `gadat030.pak`，
     /// `resource_index.rs:944-952` 有断言），所以必须分别解析、分别存。
     place_table: Option<place::PlaceTable>,
-    /// 名条的 GPU 贴图句柄（**只换不收**，理由同 [`Self::face_tex`]）。
+    /// 名条的 GPU 贴图句柄（docs/163：`upload_cached` 常驻缓存；换名条先 acquire 新 key
+    /// 再 free 旧句柄，`release_gpu` 释放。旧注释「只换不收」已过时）。
     /// 语义是「有没有可复用的贴图」，不是「现在该不该画」。
     place_tex: Option<rt_gfx::TextureId>,
     /// 当前名条对应的 **BG 号**（不是整个 `SceneChange`）。
@@ -1940,8 +1942,8 @@ struct AdvScene {
     /// 选项框的贴图缓存（**资源名 → GPU 贴图**）。
     ///
     /// 只有三张：`paswin1`/`paswin2` 二选一、`pasbar`、`pasel`。
-    /// 选项框会反复开关，每开一次就 `upload` 会把 GPU 纹理耗光
-    /// （`rt-gfx` 没有回收 API），所以按名字缓存、一生只 upload 一次。
+    /// 选项框会反复开关，所以按名字缓存句柄；docs/163 起走 `renderer.upload_cached`
+    /// 常驻 GPU 缓存（`release_gpu` 逐条 free 一次），不再每开一次都重新上传。
     choice_tex: std::collections::HashMap<&'static str, rt_gfx::TextureId>,
     /// Backlog 悬停音**决定要响**的次数（`docs/97` 口径：进入才响）。
     ///
@@ -1957,8 +1959,9 @@ struct AdvScene {
     /// 按文件名去重能让它们共用一次上传。用 `String` 而不是 `&'static str`：
     /// 名字来自 `Adv.tbl`（运行时解析），不是编译期常量。
     ///
-    /// **只增不删** —— 按钮图总共 22 张，一辈子也不会撑爆显存；
-    /// 而删了再传会重走容器读取 + 解码，在换行/切换态时造成卡顿。
+    /// 场景存活期间只增不删（按钮图总共 22 张）；docs/163 起走 `upload_cached`
+    /// 常驻 GPU 缓存，`release_gpu` 逐条 free 一次。删了再传会重走容器读取 + 解码，
+    /// 在换行/切换态时造成卡顿。
     button_tex: std::collections::HashMap<String, rt_gfx::TextureId>,
     /// 大立绘的解码缓存（FACE 号 → 真实尺寸画布 + 头的 posX/posY）。
     ///
@@ -1967,19 +1970,20 @@ struct AdvScene {
     portraits: portrait::PortraitCache,
     /// 立绘三槽的贴图句柄（`None` = 该槽还没分配过）。
     ///
-    /// # 为什么每槽一张**固定 480×480** 的贴图
+    /// # 画布与上传（docs/163）
     ///
-    /// FACE 有 66 种不同尺寸，而 `update_texture` 要求宽高**完全一致**
-    /// （`renderer.rs:711`）。直接按真实尺寸覆盖，换人时尺寸一变就返回 `false`，
-    /// 退回 `upload` —— 而 `rt-gfx` 没有回收 API，单张最大 912 KB，
-    /// 换几次就把显存耗光（`sprites()` 里那段「387 张后静默丢图」的注释）。
-    ///
-    /// 固定画布（[`portrait::CANVAS_WIDTH`] / [`portrait::CANVAS_HEIGHT`]，
-    /// 覆盖实测最大 475×480）让 `update_texture` **永远尺寸匹配**：
-    /// 立绘 blit 到画布左上角，精灵画在 `(posX + 偏移, posY)`，
+    /// FACE 有 66 种不同尺寸。立绘 blit 到画布左上角，默认画布
+    /// [`portrait::CANVAS_WIDTH`] / [`portrait::CANVAS_HEIGHT`]（480×480，覆盖实测
+    /// 最大 475×480；`blit_into_resized` 可按需扩容），精灵画在 `(posX + 偏移, posY)`，
     /// 多出来的右下角是全透明的，直通 alpha 下无影响。
     ///
-    /// 3 张 × 480×480×4 = 2.7 MB，**一生分配一次**。
+    /// docs/163 起上传走 `renderer.upload_cached(key, &surf)`（key =
+    /// `@portrait:条目名#WxH`，常驻 GPU LRU）：同一张脸在任何槽 / 来回换人命中同一
+    /// `TextureId`、零重传；换脸先 acquire 新 key、再 `free_texture` 旧槽句柄；
+    /// `release_gpu` 释放三槽。
+    ///
+    /// 历史注（已过时）：docs/163 之前 `rt-gfx` 没有回收 API，代码是「每槽固定一张
+    /// 480×480、`update_texture` 原地覆盖、一生分配一次」；该路径已被上面的缓存上传取代。
     portrait_tex: [Option<rt_gfx::TextureId>; portrait::SLOT_COUNT],
     /// 立绘三槽的显示状态机（请求谁 / 实际画谁 / 淡入进度）。
     ///
@@ -2093,12 +2097,13 @@ struct AdvScene {
     ///
     /// # 为什么按文件名
     ///
-    /// `rt-gfx` 没有纹理回收 API（`upload` 只增不减），所以一张图一生只传一次。
+    /// docs/163 起走 `renderer.upload_cached` 常驻 GPU 缓存：一张图只传一次，
+    /// 场景存活期间只增不删，`release_gpu` 逐条 free 一次。
     /// 键用表里给的原样名字（[`cursor::CursorTable::resource`]）而不是记录号：
     /// 换图时名字会变、记录号不会，按名字才是对的缓存粒度 —— 与
     /// [`Self::button_tex`] 同一个理由。
     ///
-    /// 最多 10 张，加起来不到 100 KB，**只增不删**。
+    /// 最多 10 张，加起来不到 100 KB。
     cursor_tex: std::collections::HashMap<String, rt_gfx::TextureId>,
     /// 画面变换效果的状态机（`\gFade` / `\gCut` / `\gFlash` / `\gShake*` /
     /// `\SceneChg` 淡变）。
@@ -4346,7 +4351,8 @@ impl AdvScene {
         // 原版 `0x410A30` 每帧 `sub_410CA0` + `CGMan::UpdateObjects(dt*1000)`；`sub_6208E910`
         // 按 `min(dt,17)` 累加到 100ms 才完成淡入/淡出。淡出结束时 `tick_ms` 交出
         // `MapOutcome::Selected` → 同一处 `apply_map_outcome` 写 28B 并请求 ADV。
-        // `busy()` 仍对应 `map.is_some() → menu.is_open()`（地图不阻塞宿主事件循环）。
+        // `busy()` 的地图分支 = `menu.is_open() || map.needs_tick()`（docs/166 修暗屏；
+        // docs/170 起 `needs_tick()` 还包含「Armed 空闲逐帧预取未完」——预取完即停）。
         if self.map.is_some() {
             let ms = (dt.max(0.0) * 1000.0) as u32;
             // 原版 `sub_4121F0` 每次读活的 `*(game+776)+8`；菜单里改「关闭动画」后立刻生效。
@@ -4355,6 +4361,12 @@ impl AdvScene {
                 Some(m) => {
                     m.set_skip_transitions(skip_transitions);
                     let outcome = m.tick_ms(ms);
+                    // docs/170：Armed+Armed 空闲时逐帧预取后续块。这里只做 CPU 解码（每帧最多
+                    // 1 张，进 `tex_cache`）；GPU 上传在 `sprites()` → `gpu_sprites_with` 末尾
+                    // 每绘制帧最多 1 张（`upload_cached` + 句柄记入 `textures`）。预取未完时
+                    // `needs_tick()/busy()` 为真保活帧循环，完成后立刻转 false（可睡眠）；
+                    // 点击/淡出/菜单由 `prefetch_allowed` 门与 `cancel_prefetch` 立即停。
+                    m.prefetch_cpu_step(self.assets.as_ref());
                     // `sub_402DB0` 的悬停/点击音（地位同原版按钮管理器自带播放器）。
                     Self::play_map_sounds(&mut self.sfx, m);
                     outcome
@@ -4814,14 +4826,14 @@ impl AdvScene {
             self.apply_map_outcome(outcome);
             return;
         }
-        // ★ eyecatch 在屏：**所有**输入归过场，不穿透给 ADV。
+        // ★ eyecatch 在屏（docs/126）：**所有**输入归过场，不穿透给 ADV。
         //
         // 机器码：过场 vtable `0x4D3C34` 的 `[13] OnKeyDown = 0x412700`（`ret 8`）
         // 与 `[16] OnLButtonDown = 0x4126F0`（`ret 0xc`）都是空桩 —— 键盘与裸左键
-        // 在原版本来就不推进过场；原版的按钮 104..108 走 CGMan 按钮管理器 →
-        // `0x48AB`，本移植尚未接这 5 个按钮的场景请求。所以这里吞掉全部输入
-        // （ADV 冻结期间绝不能让 Confirm/Click 穿透去调 `advance()`），
-        // 只继续记账 Ctrl（过场 Update `0x40E07A..0x40E08C` 的 ×10 加速）。
+        // 在原版本来就不推进过场；按钮 104..108 走 CGMan 按钮管理器 → `0x48AB` →
+        // `0x40E420`，本移植已由下方 `if self.eyecatch.is_some()` 分支（docs/126）接上
+        // （`EyecatchScene::click` / `pointer_move`；旧注释「尚未接这 5 个按钮的场景请求」
+        // 已过时）。ADV 冻结期间绝不能让 Confirm/Click 穿透去调 `advance()`。
         // ★ `\Movie(n)` 影片在屏：**所有**输入归影片，不穿透给 ADV。
         //
         // 原版 `type 9` movie director（vtable `0x4D3F24`，docs/113/124）有**两个**
@@ -6828,7 +6840,10 @@ impl AdvScene {
     /// * **Auto 按钮（A/B 组）**：切换自动模式（与键盘 `A` 共用 `toggle_auto`）；
     /// * **✕ 按钮（A/B 组）**：切换 UI 显隐（与空格 `ToggleUi` 同一个 `sub_42B010`；
     ///   右键只在「状态 5..8 且非 Backlog/非自动」时才走到同一步，见 [`Self::handle_pointer_cancel`]）；
-    /// * **↕（A/B 组）与 C 组**：Backlog 未实现，明确打日志不静默吞掉。
+    /// * **↕（A/B 组）与 C 组**：Backlog 已实现（docs/100 起）—— ↕ → `open_backlog()`，
+    ///   C 组返回/上翻/下翻 → `close_backlog()` / `backlog.prev()` / `backlog.next()`；
+    ///   未命中的组合落进 `_ =>` 兜底分支，明确打日志不静默吞掉（其日志文案仍写
+    ///   「Backlog 尚未实现」，属运行时字符串，本次注释清理未改，见 docs/172）。
     fn handle_button_click(&mut self, x: f32, y: f32) -> bool {
         // 命中区与可见性来自 `self.button_visibility()`（包含 `ui_visible` / `game_mode` / `@0(` vs `@1(`）：
         // UI 隐藏或 ShipWalk 模式下 `visible == NONE`，按钮不可点、绝不拦截画面点击。
@@ -6915,7 +6930,9 @@ impl AdvScene {
                 self.backlog.next();
                 self.restore_backlog_anchor(anchor);
             }
-            // A/B 组 ↕（Backlog 入口 `0x00424EA8`）与 C 组：Backlog 尚未实现（P2），仅打日志。
+            // 兜底：未列出的 (组, 图标) 组合仅打日志，不静默吞掉。
+            // （↕ → open_backlog、C 组 → close/prev/next 已在上面处理，Backlog 不是「尚未实现」；
+            //   下面 println 文案仍是旧措辞，属运行时字符串，本次未改，见 docs/172。）
             _ => {
                 println!(
                     "  [按钮] {} 组 {:?} 的点击动作**未实现**（Backlog 尚未实现，见 docs/93-BC组按钮显示条件逆向.md）",
@@ -8830,10 +8847,10 @@ impl AdvScene {
     /// 水平同理：66 种尺寸能对齐靠的是画师摆好的 `posX`，不是 `W/2` 居中
     /// （见 [`super::portrait`] 模块文档）。
     ///
-    /// # 贴图复用：每槽一张固定 480×480
+    /// # 贴图复用：默认 480×480 画布 + `upload_cached` 常驻缓存（docs/163）
     ///
-    /// 见字段 [`Self::portrait_tex`] 的说明 —— FACE 有 66 种尺寸而
-    /// `update_texture` 要求宽高一致，不固定画布会在每次换人时泄漏一张 700 KB 贴图。
+    /// 见字段 [`Self::portrait_tex`] 的说明 —— 立绘 blit 到画布左上角，
+    /// 按 `@portrait:条目名#WxH` 走常驻 GPU 缓存；换脸先 acquire 新 key 再 free 旧句柄。
     ///
     /// # 淡入（`docs/33` §5.4，100 ms）
     ///
@@ -9036,36 +9053,11 @@ impl AdvScene {
         }
     }
 
-    /// 把说话人的小头像 push 进列表（画在 `FACE_WIN` 里，UI 窗口之后）。
-    /// # 什么时候重新加载
-    ///
-    /// `driver.state().face_id` 变了才换图。判据用**折过 0 的** `Option<u32>`
-    /// （[`face::is_visible_id`]），不是原始 `Option`：`\Face(000)` 与
-    /// 「这一屏没写 `\Face`」在语义上都是「不显示」，折成同一个值后
-    /// 就不会因为 `Some(0) != None` 而反复触发重载分支。
-    ///
-    /// # 为什么复用贴图而不是每次 `upload`
-    ///
-    /// 与背景同一个理由（见 `push_background`）：`rt-gfx` 没有回收 API，
-    /// 每次 `upload` 都新建 Texture/Sampler/BindGroup 且旧的永不释放。
-    /// 小头像恒 102×120（实测 282/282），`update_texture` 的「尺寸必须一致」
-    /// 条件天然满足，所以能原地覆盖同一张。
-    ///
-    /// # ⚠ 「该显示谁」与「手上有没有贴图」是两件事
-    ///
-    /// 这里踩过一个坑，值得写下来：第一版只在「`want` 变成 `None`」时
-    /// 直接 `return`，没有把「正在显示」也清掉。结果是 `\Face(000)` 到达后
-    /// 请求记成了 `None`，但手上那张贴图还在，末尾的「有贴图就画」
-    /// 照样把它画出来 —— 症状是**明明 `\Face(000)` 了，框里还挂着刚才那个人**。
-    ///
-    /// 修法不是「在 `return` 前顺手清一下贴图」：`rt-gfx` 没有回收 API，
-    /// 清掉句柄就意味着「隐藏→再显示」要重新 `upload`（泄漏），
-    /// 而「换脸」本来可以 `update_texture` 原地覆盖。
-    ///
-    /// 所以判断逻辑收进 [`face::FaceLayer`]（纯数据、可单测）：
-    /// 它回答「请求谁」与「实际画谁」，本函数只负责按答案
-    /// 「画 / 不画 / 去加载」，贴图句柄 `face_tex` 跨隐藏保留供复用。
     /// 画 `Adv.tbl` 里的按钮栏（按 `docs/93-BC组按钮显示条件逆向.md` 显示 A/B 组，悬停切 `f` 态）。
+    ///
+    /// （docs/172：旧注释在 `push_buttons` 上方混入了一大段 `push_miniface` 的过时说明 ——
+    /// 「rt-gfx 没有回收 API / update_texture 原地覆盖」是 docs/163 之前的实现；小头像现在的
+    /// 加载/缓存/状态机说明见 [`Self::push_miniface`] 与 [`face::FaceLayer`]。）
     ///
     /// # 数据来源全部是表，没有一处硬编码
     ///
@@ -9668,7 +9660,8 @@ impl AdvScene {
             // 解码。选项框这三张图都在 `gadat032.pak`（`Adv.tbl` 的 PATH 前缀）。
             //
             // 用默认 `DecodeOptions`：这三张是 32bpp `T32`（alpha 是独立第 4
-            // 字节），不像背景那样是 `TBM 16bpp`，不需要 `Rgb555` 那套补偿。
+            // 字节），不像背景那样是 `TBM 16bpp`，不需要 `Tbm16Layout` 那套布局选项
+            // （docs/155 起默认 Rgb565；docs/165 起 bg 也走默认选项，不再显式 `Rgb555`）。
             match crate::tex_cache::decode_image(assets, res) {
                 Ok(image) => {
                     // docs/163：选项框静态贴图（默认解码选项）走常驻 GPU 缓存；
@@ -11673,10 +11666,13 @@ mod button_click_tests {
         );
     }
 
-    /// 未实现的按钮（↕ 与 B/C 组）必须**打日志**，不能静默吞掉。
+    /// 未命中的按钮组合（`handle_button_click` 的 `_ =>` 兜底分支）必须**打日志**，
+    /// 不能静默吞掉。
     ///
-    /// `docs/01`：不确定的不要猜 —— 但也**不能让玩家看不到任何反馈**，
-    /// 否则「点了没反应」和「点了但我们没做」从外部完全无法区分。
+    /// `docs/01`：不确定的不要猜 —— 但也**不能让玩家看不到任何反馈**。
+    /// 注（docs/172）：↕ 与 C 组后来已实现（`open_backlog` / `close_backlog` /
+    /// `backlog.prev` / `backlog.next`）；本测试钉的是兜底日志仍含旧文案「未实现」
+    /// （运行时字符串，本次注释清理未改），测试名 `unimplemented_buttons_still_log` 保持。
     #[test]
     fn unimplemented_buttons_still_log() {
         let body = handle_button_click_body();
@@ -24188,6 +24184,9 @@ mod map_mode_tests {
         scene.menu_open = scene.menu.is_open();
         assert!(!scene.menu_open);
         assert!(scene.map.is_some(), "菜单关闭后地图还在");
+        // docs/170：Armed+Armed 空闲时真实宿主会逐帧预取并保活 busy 到预取完；本测试只验证
+        // 菜单往返，用测试开关结束预取，保留「回到静止交互态即可睡眠」的旧断言。
+        scene.map.as_mut().unwrap().disable_prefetch_for_test();
         scene.tick(16.0);
         assert!(!scene.busy());
         assert_eq!(scene.driver.state().lines, vec!["BEFORE".to_owned()], "地图往返期间旧 ADV 未推进");
@@ -24426,6 +24425,74 @@ mod map_mode_tests {
         assert!(scene.map.as_ref().is_some_and(|m| m.is_ready()), "地图淡入 100ms 后 Armed");
     }
 
+    /// docs/170：宿主 `AdvScene::tick` 的地图分支在 `tick_ms` 之后调用 `prefetch_cpu_step`
+    /// （每帧最多解码 1 张进 `tex_cache`，无 Renderer 时不上传）；`busy()` 经
+    /// `MapScene::needs_tick()` 在预取未完时保持 true，预取完/测试开关置 Done 后转 false。
+    /// 预取进行中点击块按钮 → 立即进入 FadeOut（不等待预取）且预取状态被丢弃。
+    #[test]
+    fn adv_map_tick_keeps_busy_while_prefetch_pending_and_click_stops_it_immediately() {
+        use crate::modes::map::MapPhase;
+        let Ok(assets) = assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let src = "IDS0001:{\n\\TimeSet(12:00)\nw098 = 2\n@1(\nBEFORE\n@@)\n\\Exit(1)\n@1(\nAFTER\n@@)\n}/";
+        let mut scene = map_scene_with_assets(src, assets);
+        scene.advance();
+        let mut guard = 0;
+        // docs/170：到 Armed+Armed（is_ready）为止；之后的预取帧由 busy 保活但不计入 7 帧淡入。
+        while scene.busy() && !scene.map.as_ref().is_some_and(|m| m.is_ready()) && guard < 50 {
+            scene.tick(0.017);
+            guard += 1;
+        }
+        assert_eq!(guard, 7, "进场淡入 6 帧 + 管理器 Ready→Armed 1 帧");
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert!(m.is_ready());
+            assert!(m.prefetch_pending(), "Armed+Armed 空闲：第 7 帧 tick 里已开始预取第一步（仍未完）");
+        }
+        assert!(scene.busy(), "docs/170：预取未完 → busy=true 保活帧循环");
+        let tex_before = scene.map.as_ref().unwrap().texture_count();
+        scene.tick(0.017); // 再一帧：预取 CPU 解码 1 张（无 Renderer → 不上传）
+        assert!(scene.busy(), "预取未完（decode 还在继续）→ busy 仍 true");
+        assert!(scene.map.as_ref().unwrap().prefetch_pending());
+        assert_eq!(
+            scene.map.as_ref().unwrap().texture_count(),
+            tex_before,
+            "tick 只暖 CPU；GPU 上传在 sprites() → gpu_sprites_with"
+        );
+        // 预取进行中点击块按钮 1（BLOCK2）：立即 FadeOut（不等待预取），预取状态被丢弃。
+        let (x, y) = map_button_point(&scene, 1);
+        scene.handle(InputEvent::PointerMove { x, y });
+        map_left_click(&mut scene, x, y);
+        {
+            let m = scene.map.as_ref().unwrap();
+            assert_eq!(m.phase(), MapPhase::FadeOut, "点击立即进入淡出（不等待预取）");
+            assert_eq!(m.pending(), Some(crate::modes::map::MapPending::Block(1)));
+            assert!(m.prefetch_pending(), "淡出中预取重置为 Idle（等新块 Armed 后重新开始）");
+        }
+        assert!(scene.busy(), "FadeOut 由相位保活");
+        // 淡出期间 tick 不预取（prefetch_allowed 门）：直接验证 MapScene 步进返回 false。
+        assert!(
+            !scene.map.as_mut().unwrap().prefetch_cpu_step(scene.assets.as_ref()),
+            "FadeOut 帧不允许预取解码"
+        );
+        // 推进到新块 Armed+Armed：apply_block 已置 Idle → 预取重新待做 → busy true；
+        // 测试开关结束预取（宿主只 tick 没 sprites 时上传队列无法排空）→ busy false。
+        let mut guard = 0;
+        while scene.busy() && !scene.map.as_ref().is_some_and(|m| m.is_ready()) && guard < 100 {
+            scene.tick(0.017);
+            guard += 1;
+        }
+        assert!(scene.map.as_ref().is_some_and(|m| m.is_ready()));
+        assert!(
+            scene.map.as_ref().unwrap().prefetch_pending() && scene.busy(),
+            "新块 Armed+Armed 后预取重新待做 → busy=true"
+        );
+        scene.map.as_mut().unwrap().disable_prefetch_for_test();
+        assert!(!scene.busy(), "预取完成后的静止交互态 → busy=false（不常驻帧循环）");
+    }
+
     /// ★ docs/166 §1：「卡在变暗画面 / 切换分区很卡」的宿主级回归 —— 复现真实窗口的帧循环形状。
     ///
     /// 真实窗口是事件驱动的：`title/mod.rs` 每帧 `anim.set(session.busy())` → rt-gfx
@@ -24455,7 +24522,9 @@ mod map_mode_tests {
         // ── ① 进场淡入：只靠 busy() 驱动的帧循环 ──
         let mut entry: Vec<(MapPhase, u8)> = Vec::new();
         let mut guard = 0;
-        while scene.busy() && guard < 100 {
+        // docs/170：Armed+Armed 后 busy 还要保活「逐帧预取」；这里只记录淡入/管理器帧 →
+        // 循环到 is_ready() 为止（预取帧另测，见下）。
+        while scene.busy() && !scene.map.as_ref().is_some_and(|m| m.is_ready()) && guard < 100 {
             let m = scene.map.as_ref().unwrap();
             entry.push((m.phase(), m.fade_alpha()));
             scene.tick(0.017);
@@ -24471,7 +24540,11 @@ mod map_mode_tests {
         assert_eq!(entry[6].0, MapPhase::Armed);
         let m = scene.map.as_ref().unwrap();
         assert!(m.is_ready(), "循环结束时已 Armed + 管理器 Armed（不需要先点一下鼠标）");
-        assert!(!scene.busy(), "静止交互态才允许睡眠");
+        // docs/170：Armed+Armed 空闲后逐帧预取未完成 → busy 仍为 true（保活预取帧）；预取完
+        // （或测试开关置 Done）→ false。本测试只截图状态机时序，用测试开关结束预取。
+        assert!(m.prefetch_pending() && scene.busy(), "docs/170：Armed 后预取未完 → busy=true");
+        scene.map.as_mut().unwrap().disable_prefetch_for_test();
+        assert!(!scene.busy(), "预取完成 + 静止交互态才允许睡眠");
 
         // ── ② 点击换块按钮 1（BLOCK2）：只靠 busy() 驱动的帧循环 ──
         // docs/164：真窗口是 PointerDown → PointerUp → 下一帧 poll（tick(0.0) 不推进淡出毫秒）。
@@ -24498,7 +24571,8 @@ mod map_mode_tests {
         // 逐帧记录（帧首状态）：(phase, alpha, block, place, text_visible)
         let mut seen: Vec<(MapPhase, u8, u32, Option<String>, bool)> = Vec::new();
         let mut guard = 0;
-        while scene.busy() && guard < 100 {
+        // docs/170：同上，到新块 is_ready() 为止（切块后的预取帧不混进这 14 帧淡变记录）。
+        while scene.busy() && !scene.map.as_ref().is_some_and(|m| m.is_ready()) && guard < 100 {
             let m = scene.map.as_ref().unwrap();
             assert!(!m.in_menu(), "本测试没有 Esc");
             seen.push((m.phase(), m.fade_alpha(), m.block(), m.place_resource().map(str::to_owned), m.text_visible()));
@@ -24543,7 +24617,14 @@ mod map_mode_tests {
         assert_eq!(m.phase(), MapPhase::Armed);
         assert!(m.is_ready());
         assert_eq!(m.manager_state(), crate::modes::map::MapButtonState::Armed);
-        assert!(!scene.busy(), "新块 Armed/Armed → 睡眠");
+        // docs/170：换块后新的 Armed+Armed 空闲期会重新预取剩余块（apply_block → Idle）→
+        // busy 仍为 true；预取完（或测试开关置 Done）→ 才允许睡眠。
+        assert!(
+            m.prefetch_pending() && scene.busy(),
+            "docs/170：新块 Armed 后预取重新待做 → busy=true 保活帧循环"
+        );
+        scene.map.as_mut().unwrap().disable_prefetch_for_test();
+        assert!(!scene.busy(), "预取完成后的 Armed/Armed → 睡眠");
     }
 
     /// ★ docs/166 §1：有 BGM 的 0220 → 选事件（真 `0220.scn` 尾部 + 替身 BGM 通道）：
@@ -24560,11 +24641,22 @@ mod map_mode_tests {
         scene.advance();
         assert!(scene.busy(), "进图 FadeIn → busy");
         let mut guard = 0;
-        while scene.busy() && !scene.menu.is_open() && guard < 60 {
+        // docs/170：到 Armed+Armed（is_ready）为止；之后的逐帧预取也保活 busy，但不算进这 7 帧淡入。
+        while scene.busy()
+            && !scene.menu.is_open()
+            && !scene.map.as_ref().is_some_and(|m| m.is_ready())
+            && guard < 60
+        {
             scene.tick(0.017);
             guard += 1;
         }
         assert_eq!(guard, 7, "进场淡入 6 帧 + 管理器 1 帧");
+        assert!(
+            scene.map.as_ref().unwrap().prefetch_pending() && scene.busy(),
+            "docs/170：Armed+Armed 后逐帧预取未完成 → busy 仍为 true 保活帧循环"
+        );
+        // 本测试只验证 BGM 淡出时序；用测试开关结束预取（真实宿主会逐帧预取到完成）。
+        scene.map.as_mut().unwrap().disable_prefetch_for_test();
         {
             let m = scene.map.as_ref().unwrap();
             assert!(m.is_ready());
@@ -24657,7 +24749,14 @@ mod map_mode_tests {
             assert!(m.is_ready(), "返回后可立即继续交互");
             assert!(m.bgm_playing(), "4417 在 Esc 时是 0（未静音）→ 不重开，原曲没停过");
         }
-        assert!(!scene.busy(), "回地图 Armed/Armed → 允许睡眠");
+        // docs/170：回地图 Armed+Armed 空闲 → 逐帧预取未完成，busy 仍为 true 保活；
+        // 用测试开关结束预取后，才回到「允许睡眠」（真实宿主预取完即停）。
+        assert!(
+            scene.map.as_ref().unwrap().prefetch_pending() && scene.busy(),
+            "docs/170：菜单返回后 Armed+Armed 的预取未完 → busy=true"
+        );
+        scene.map.as_mut().unwrap().disable_prefetch_for_test();
+        assert!(!scene.busy(), "预取完成后的 Armed/Armed → 允许睡眠");
         assert_eq!(scene.driver.audio().unwrap().counts().0, 1, "重开次数 0：全程只 Init 起播过一次");
     }
 

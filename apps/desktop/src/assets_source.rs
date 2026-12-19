@@ -196,6 +196,44 @@ impl Assets {
         self.read_key(&key)
     }
 
+    /// 按路径只读资源的**前 `max` 字节**（docs/170）。
+    ///
+    /// 只给「只要文件头」的调用方用（`MapScene::open` 的 `fmt_image::Header::parse`）。
+    /// 仍走各 source 的 `AssetSource::open(key)` 流式读取器，只是先 `take(max)`：
+    /// * `Z0` 条目：`HubArchive::open_reader` 返回流式解压器 `Z0Reader`，`Inflater::read_into`
+    ///   按需只解出调用方要的字节数，**不为前缀解完整条条目**（压缩载荷本身仍由
+    ///   `open_reader` 整块读入——那是压缩后大小，不是解压后的像素大小）；
+    /// * 原样（`Raw`）条目：`VolumeSlice` 只从分卷读 `max` 字节。
+    ///
+    /// 语义：
+    /// * 返回 `min(max, 资源解压后长度)` 字节；`max == 0` 返回空 `Vec`；
+    /// * 找不到资源 / `open` 失败的报错文案与 [`Self::read_path`] 相同（同样的 source 链、
+    ///   同样的 `last_err` 规则）；
+    /// * 因为没读到底，`Z0Reader` 的终校验（长度 / CRC32）**不会**触发——损坏条目的
+    ///   前缀可能仍能读出；调用方只应把它用于容忍截断的头解析，并在解析失败时回退到
+    ///   [`Self::read_path`] 拿逐字一致的失败语义。
+    pub fn read_path_prefix(&self, path: &str, max: usize) -> Result<Vec<u8>, String> {
+        let key = AssetKey::Path(path.to_string());
+        let mut last_err = None;
+        for src in &self.sources {
+            match src.open(&key) {
+                Ok(reader) => {
+                    let mut limited = reader.take(max as u64);
+                    let mut buf = Vec::new();
+                    if let Err(e) = limited.read_to_end(&mut buf) {
+                        // 与 `read_key` 的整读失败文案一致（`{key:?}` 同型）。
+                        last_err = Some(format!("读取 {key:?} 失败：{e}"));
+                        continue;
+                    }
+                    return Ok(buf);
+                }
+                Err(AssetError::NotFound(_)) => continue,
+                Err(e) => last_err = Some(e.to_string()),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| AssetError::NotFound(key.clone()).to_string()))
+    }
+
     /// 按 hash 读一个资源的全部字节。
     pub fn read_hash(&self, hash: u32) -> Result<Vec<u8>, String> {
         let key = AssetKey::Hash(hash);
@@ -484,5 +522,36 @@ mod tests {
              疑似又整读文件了（改动后应 ~20 us）",
             size as f64 / 1024.0 / 1024.0
         );
+    }
+
+    /// docs/170：`read_path_prefix(path, max)` 必须与 `read_path` 的前 `max` 字节逐字一致；
+    /// `max` 大于资源长度时返回全长；`max == 0` 返回空；缺失路径的错误文案与 `read_path` 相同。
+    #[test]
+    fn read_path_prefix_matches_full_read_head_and_missing_error() {
+        let dir = fmt_hub::data_dir();
+        if !dir.is_dir() {
+            return;
+        }
+        let Ok(a) = Assets::open_default() else {
+            return;
+        };
+        // map.tbl（小表）、PMBASE.TBM（16bpp 底图）、pveff00.t32（960×128）：都真实存在。
+        for (name, max) in [("map.tbl", 512usize), ("PMBASE.TBM", 64), ("pveff00.t32", 37)] {
+            let full = a.read_path(name).unwrap_or_else(|e| panic!("{name} 应可读：{e}"));
+            let pref = a
+                .read_path_prefix(name, max)
+                .unwrap_or_else(|e| panic!("{name} 前缀应可读：{e}"));
+            assert_eq!(pref.len(), max.min(full.len()), "{name}: 前缀长度 = min(max, 全长)");
+            assert_eq!(pref, &full[..pref.len()], "{name}: 前缀必须等于 read_path 的前 max 字节");
+            let whole = a
+                .read_path_prefix(name, full.len() + 100)
+                .unwrap_or_else(|e| panic!("{name} max>len 应返回全长：{e}"));
+            assert_eq!(whole, full, "{name}: max 大于文件长 → 返回完整字节");
+            assert!(a.read_path_prefix(name, 0).expect("max=0").is_empty(), "{name}: max=0 → 空");
+        }
+        let missing = "definitely_not_here_xyz.bin";
+        let full_err = a.read_path(missing).expect_err("缺失资源 read_path 必须 Err");
+        let pref_err = a.read_path_prefix(missing, 64).expect_err("缺失资源前缀也必须 Err");
+        assert_eq!(pref_err, full_err, "缺失路径的报错文案必须与 read_path 逐字一致");
     }
 }

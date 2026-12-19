@@ -5157,3 +5157,172 @@ mod tex_cache_extension_tests {
         assert_eq!(a.surface.pixels.len(), 640 * 480 * 4);
     }
 }
+
+#[cfg(test)]
+mod album_tan_tests {
+    //! docs/169：ALBUM 底栏 `pxscr00.rat` / `cxscr00.rat` 的单帧 `.tan` 按钮
+    //! （`pxbtn01.tan` / `cxbtn01.tan`，buttonID 196，49×33 @ (253,426)，
+    //! TAN 头 priority 0xA130）在**真实的 title 加载/绘制路径**上必须画出来。
+    //!
+    //! 生产 `load_scene_with_assets` 要 `&mut Renderer`（无头测试拿不到），这里按
+    //! 它的形状造 `LoadedScene`：唯一差别是 `ids` 用假句柄 `1000+下标`；`.tan`
+    //! 的尺寸/优先级/像素走与生产 `decode_one_in` 同一条规则
+    //! （`fmt_tan::Tan::parse_any` 切帧 + 帧 0 的 `Header::parse`/`Surface::decode`）。
+    //! 然后调生产同一个 `push_scene_sprites`（ALBUM 底栏的实际绘制换算）。
+    use super::*;
+    use crate::assets_source::Assets;
+    use crate::modes::title::load::LoadedScene;
+    use rt_rat_scene::{collect_textures, TextureTable};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn real_assets() -> Option<Assets> {
+        if !fmt_hub::data_dir().is_dir() {
+            return None;
+        }
+        Assets::open_default().ok()
+    }
+
+    fn production_shaped_loaded_scene(assets: &Assets, rat_name: &str) -> LoadedScene {
+        let raw = assets
+            .read_path(rat_name)
+            .unwrap_or_else(|e| panic!("{rat_name} 可读：{e}"));
+        let rat = fmt_rat::Rat::parse(&raw).expect(".rat 可解析");
+        let names = collect_textures(&rat);
+        let (prm, prm_priorities) = crate::modes::collect_prms(assets, &names);
+        let mut table = TextureTable::with_capacity(names.len());
+        let mut ids = Vec::with_capacity(names.len());
+        let mut priorities = BTreeMap::new();
+        let mut origins = BTreeMap::new();
+        let mut additive_textures = BTreeSet::new();
+        for (i, name) in names.iter().enumerate() {
+            let ext = name
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == "prm" {
+                // `.prm`：几何由 PrmTable 给，`ids` = None（与生产一致）。
+                table.insert(name, 0, 0);
+                ids.push(None);
+                continue;
+            }
+            if ext == "tan" {
+                let bytes = assets
+                    .read_path(name)
+                    .unwrap_or_else(|e| panic!("{name} 可读：{e}"));
+                let tan = fmt_tan::Tan::parse_any(&bytes)
+                    .unwrap_or_else(|e| panic!("{name}: 单帧 .tan 可解析：{e}"));
+                assert_eq!(tan.frames.len(), 1, "{name}: 这个 rat 的 .tan 对象是单帧");
+                let h = fmt_image::Header::parse(tan.frames[0]).expect("帧 0 头");
+                // 生产 `decode_one_in`：尺寸=帧头 49×33，priority = TAN 头 +0x14。
+                table.insert(name, h.width, h.height);
+                priorities.insert(name.to_ascii_lowercase(), tan.priority);
+                ids.push(Some(TextureId(1000 + i as u32)));
+                continue;
+            }
+            let bytes = assets
+                .read_path(name)
+                .unwrap_or_else(|e| panic!("{name} 可读：{e}"));
+            let h = fmt_image::Header::parse(&bytes).expect("贴图头可解析");
+            table.insert(name, h.width, h.height);
+            priorities.insert(name.to_ascii_lowercase(), h.priority);
+            origins.insert(name.to_ascii_lowercase(), (h.pos_x, h.pos_y));
+            if h.is_additive() {
+                additive_textures.insert(name.to_ascii_lowercase());
+            }
+            ids.push(Some(TextureId(1000 + i as u32)));
+        }
+        priorities.extend(prm_priorities);
+        LoadedScene {
+            name: rat_name.to_owned(),
+            rat,
+            table,
+            ids,
+            textures: Vec::new(),
+            variant_ids: BTreeMap::new(),
+            priorities,
+            prm,
+            origins,
+            tan_anims: BTreeMap::new(),
+            additive_textures,
+        }
+    }
+
+    /// ALBUM 底栏静止帧（tick 55 = `pxscr00.rat` 的 fade_in / rest_tick）必须包含
+    /// 单帧 `.tan` 按钮 196 的 sprite：49×33 @ (253,426)、alpha 255、非加法；
+    /// 绘制序夹在 `pxbtn00.t32`(对象 2) 与 `pxbtn02.t32`(对象 4) 之间（同 priority
+    /// 0xA130，按对象数组序 tie-break），且 pixels 是离线 dump 的那张图。
+    #[test]
+    fn album_bar_stationary_frame_draws_the_single_frame_tan_bgm_button() {
+        let Some(assets) = real_assets() else { return };
+        for (rat_name, tan_name, want_mid) in [
+            ("pxscr00.rat", "pxbtn01.tan", [150u8, 249, 255, 255]),
+            ("cxscr00.rat", "cxbtn01.tan", [170u8, 255, 255, 255]),
+        ] {
+            let scene = production_shaped_loaded_scene(&assets, rat_name);
+            let names = collect_textures(&scene.rat);
+            let tan_idx = names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(tan_name))
+                .expect("tan 在 collect_textures 里");
+            assert_eq!(tan_idx, 3, "{rat_name}: {tan_name} 是对象/贴图数组 index 3");
+            assert_eq!(
+                scene.rat.objects()[3].button_id, 196,
+                "{rat_name}: tan 对象是 ALBUM BGM 播放/暂停按钮 196"
+            );
+            assert_eq!(scene.priority_of(tan_name), Some(0xA130), "{rat_name}: TAN 头 priority");
+            assert_eq!(scene.table.size_of(tan_name), Some((49, 33)), "{rat_name}: 帧 0 尺寸");
+
+            // 像素/颜色证据：tan 的帧 0 就是离线 dump 的那张 49×33 图（左上透明，中心色）。
+            let tan_bytes = assets.read_path(tan_name).expect("tan 可读");
+            let tan = fmt_tan::Tan::parse_any(&tan_bytes).expect("单帧 .tan 可解析");
+            let surface = fmt_image::Surface::decode(tan.frames[0]).expect("帧 0 像素");
+            assert_eq!((surface.width, surface.height), (49, 33));
+            assert_eq!(surface.pixel(0, 0), Some([0, 0, 0, 0]));
+            assert_eq!(surface.pixel(24, 16), Some(want_mid), "{tan_name}: 中心像素");
+
+            // 底栏的按钮管理器与生产 `new_album_bar` 同一构造（不过滤 buttonID 1..）。
+            let buttons = RatButtonManager::from_rat_filtered(&scene.rat, |o| o.button_id >= 1);
+            let mut items: Vec<(u32, usize, SpriteDraw)> = Vec::new();
+            let rest_tick = rest_tick_for(&scene.name, &scene.rat, &scene.table);
+            assert_eq!(rest_tick, 55, "{rat_name}: 底栏 fade_in/rest_tick");
+            push_scene_sprites(&mut items, &scene, &buttons, rest_tick, 0, None);
+
+            let tan_id = TextureId(1000 + tan_idx as u32);
+            let tan_pos = items
+                .iter()
+                .position(|(_, _, s)| s.texture == tan_id)
+                .unwrap_or_else(|| panic!("{rat_name}: ALBUM 底栏静止帧必须含 tan 按钮 sprite"));
+            let (prio, seq, s) = &items[tan_pos];
+            assert_eq!(*prio, 0xA130, "{rat_name}: sprite 排序键 = TAN 头 +0x14");
+            assert_eq!(*seq, tan_pos, "{rat_name}: seq = 提交次序（push_scene_sprites 的 seq）");
+            assert_eq!(
+                (s.x, s.y, s.size, s.alpha, s.additive),
+                (253.0, 426.0, Some((49.0, 33.0)), 255, false),
+                "{rat_name}: tan sprite 几何/alpha/混合位"
+            );
+            assert!(s.solid.is_none(), "{rat_name}: tan 是贴图 sprite");
+            // 邻居 = 对象 2 `pxbtn00.t32` 与对象 4 `pxbtn02.t32`（同 0xA130，数组序）。
+            assert_eq!(
+                items[tan_pos - 1].2.texture,
+                TextureId(1000 + 2),
+                "{rat_name}: tan 的前一个可见 sprite = pxbtn00.t32（对象 2）"
+            );
+            assert_eq!(
+                items[tan_pos + 1].2.texture,
+                TextureId(1000 + 4),
+                "{rat_name}: tan 的后一个可见 sprite = pxbtn02.t32（对象 4）"
+            );
+            // 底栏 23 个对象里 `.tan` 恰好 1 个，且静止帧这一次提交里 tan 只出现一次。
+            assert_eq!(
+                items.iter().filter(|(_, _, s)| s.texture == tan_id).count(),
+                1,
+                "{rat_name}: tan sprite 只提交一次"
+            );
+            assert_eq!(
+                names.iter().filter(|n| n.to_ascii_lowercase().ends_with(".tan")).count(),
+                1,
+                "{rat_name}: 底栏只有一张 .tan"
+            );
+        }
+    }
+}

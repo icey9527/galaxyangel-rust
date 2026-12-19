@@ -146,6 +146,74 @@ fn rejects_broken_input_without_panicking() {
 }
 
 // ---------------------------------------------------------------------------
+// 单帧 .tan（docs/169）：原版 CGTanObj 对 frameCount == 1 照样画 frames[0]
+// ---------------------------------------------------------------------------
+
+/// 单帧 `.tan`：`parse_any` 接受并把唯一一帧切出来；`parse` 仍按「动画解析器」
+/// 语义拒绝（旧标题/ADV 调用方靠它区分「该走 TanAnim」还是「静态单帧」）。
+#[test]
+fn parse_any_accepts_single_frame_tan_while_parse_still_rejects_it() {
+    let bytes = build_tan(&[(0, 1000)], 1, 0x0102_0D00, 0xA130);
+    let tan = Tan::parse_any(&bytes).expect("单帧 .tan 必须能被 parse_any 解析");
+    assert_eq!(tan.flags, 0x0102_0D00);
+    assert_eq!(tan.priority, 0xA130, "单帧照样有 TAN 头 +0x14 priority");
+    assert_eq!(tan.pos, (-7, 460));
+    assert_eq!(tan.size, (15, 7));
+    assert!(tan.is_single_frame());
+    assert_eq!(tan.frames.len(), 1);
+    // build_tan 第 0 帧的帧体是 8 个 0x00；切出来的片必须正好是那一段（下标即帧号）。
+    assert_eq!(tan.frames[0], &[0u8; 8]);
+    // 单帧也有时间轴（真数据 pxbtn01.tan = [(0, 1000)]），不换帧。
+    assert_eq!(tan.steps, vec![(0usize, 1000u32)]);
+    assert_eq!(tan.initial_wait_ms(), 1000);
+    assert_eq!(tan.cycle_ms(), 1000);
+    assert_eq!(tan.frame_numbers().collect::<Vec<_>>(), vec![0usize]);
+
+    assert!(matches!(
+        Tan::parse(&bytes),
+        Err(TanError::NotAnAnimation { frames: 1 })
+    ));
+}
+
+/// 0 帧的 `.tan` 不是图，`parse_any` 也拒绝（错误与旧 `parse` 一致）。
+#[test]
+fn parse_any_still_rejects_zero_frame_tan() {
+    let bytes = build_tan(&[(0, 1000)], 0, 0, 0);
+    assert!(matches!(
+        Tan::parse_any(&bytes),
+        Err(TanError::NotAnAnimation { frames: 0 })
+    ));
+    assert!(matches!(
+        Tan::parse(&bytes),
+        Err(TanError::NotAnAnimation { frames: 0 })
+    ));
+}
+
+/// 多帧上 `parse_any` 与 `parse` 逐字段相同（旧调用方换用 parse_any 不会改变任何东西）。
+#[test]
+fn parse_any_equals_parse_for_multi_frame_tan() {
+    let bytes = build_tan(&pacsr_shape(), 10, 0x0102_0D02, 0x1910);
+    let a = Tan::parse(&bytes).expect("多帧动画");
+    let b = Tan::parse_any(&bytes).expect("多帧动画（parse_any）");
+    assert_eq!(a, b);
+    assert!(!a.is_single_frame());
+}
+
+/// 单帧 `.tan` 建出的 `TanAnim` 永远停在同一帧（`frames.len() <= 1` 不推进）。
+#[test]
+fn single_frame_tan_anim_stays_on_frame_zero() {
+    let bytes = build_tan(&[(0, 1000)], 1, 0, 0);
+    let tan = Tan::parse_any(&bytes).expect("单帧");
+    let mut anim = TanAnim::new(vec![42usize], tan.steps.clone()).expect("单帧也能建播放器");
+    for _ in 0..100 {
+        anim.advance(16);
+    }
+    assert_eq!(anim.current_frame_index(), Some(0));
+    assert_eq!(anim.current_frame(), Some(&42));
+    assert_eq!(anim.step_idx(), 0);
+}
+
+// ---------------------------------------------------------------------------
 // 播放器
 // ---------------------------------------------------------------------------
 

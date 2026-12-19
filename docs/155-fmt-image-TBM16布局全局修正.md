@@ -125,6 +125,8 @@ A8 = 255
 - `apps/desktop/src/modes/map/mod.rs:1664-1674` `decode_map_surface`：并行 map 代理已改为显式 `Tbm16Layout::Rgb565`（与默认一致；其旧测试 `mod.rs:2541-2550` 已改成显式 A1 复现 305303，不再依赖默认）。
 - `apps/desktop/src/modes/adv/bg.rs:349-350`、`apps/desktop/src/modes/adv/place.rs:459-460` 仍显式 `DecodeOptions::with_tbm16(Tbm16Layout::Rgb555)`：**仍正确**（全不透明；仅 G 比原版 Rgb565 高 0..4/255），不想碰并行代理的文件故未动；tex_cache 的 `#tbm16=Rgb555` 显式键仍独立于默认键。
 
+> **后续更正（2026-12-18，docs/165 §3 / docs/172）**：上面两条是 docs/155 写作时的快照。docs/165 §3 起 `adv/bg.rs`、`adv/place.rs` 已改为 `DecodeOptions::default()`（= `Rgb565`，与原版 R5G6B5 一致），**不再显式 `Rgb555`**；`map/mod.rs` 的 `decode_map_surface` 仍是显式 `Rgb565`（与默认一致）。生产路径的缓存键不再带 `#tbm16=Rgb555` 后缀，默认调用方与 bg/place 共享缓存项；显式 `Rgb555` 选项只保留作对照/研究（缓存隔离机制仍在，`tex_cache` 的显式选项测试照旧）。`Rgb555` 与 `Rgb565` 仅在 G 的位扩展上差 ≤4/255。
+
 ---
 
 ## 4. 测试与变异

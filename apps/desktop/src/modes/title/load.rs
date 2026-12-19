@@ -26,8 +26,9 @@ use rt_rat_scene::{collect_textures, variant_name, PrmTable, TextureTable};
 use crate::assets_source::Assets;
 use crate::modes::collect_prms;
 
-/// 不是贴图的扩展名（目前为空：`.prm` 不是贴图但由 [`collect_prms`] 单独解析，
-/// `.tan` 由 [`load_tan_anim`] 解码全部帧）。
+/// 不是贴图的扩展名（`.prm` 不是贴图但由 [`collect_prms`] 单独解析；
+/// `.tan` 不在这里：单帧 `.tan` 由 [`decode_one_in`] 按帧表切出帧 0 当静态贴图，
+/// 多帧由 [`load_tan_anim`] 解码全部帧）。
 pub(super) const NON_TEXTURE_EXTENSIONS: [&str; 0] = [];
 
 /// 按钮四态变体要额外尝试的后缀（顺序 = `docs/97` §1.1 的 `Focus` / `Locked` / `Blocked`）。
@@ -234,7 +235,7 @@ impl std::error::Error for SceneError {}
 
 /// 按名字取一张贴图的尺寸与像素，填进表并上传。
 ///
-/// 返回 `Ok(None)` = **本来就不是贴图**（`.tan` 非动画帧等），不是错误；
+/// 返回 `Ok(None)` = **本来就不是贴图**（`.prm` / 多帧 `.tan` 等），不是错误；
 /// 返回 `Err` = 名字在容器里找不到，或是贴图却解不开（真错误，要说出来）。
 fn is_additive_texture(assets: &Assets, name: &str) -> bool {
     let Ok(bytes) = assets.read_path(name) else {
@@ -323,7 +324,7 @@ fn decode_one_in(
     // docs/146：静态贴图（`.t32` / `.tbm` / T32 家族）走有界 LRU ——
     // `read_path + Header::parse + Surface::decode` 只在首次做，之后拿同一个
     // `Arc<Surface>`；`renderer.upload` 仍由每个 `LoadedScene` 自己做、自己回收。
-    // `.tan` 是嵌入首帧（0x40 起）的另一条解析规则，**不进这张缓存**，照旧解码。
+    // `.tan` 是容器（TAN 头 + 时间轴 + 帧偏移表 + 内嵌帧贴图），**不进这张缓存**，照旧解码。
     if ext != "tan" {
         let img = crate::tex_cache::decode_image_into(cache, assets, name)?;
         return Ok(Some((
@@ -338,16 +339,21 @@ fn decode_one_in(
         .read_path(name)
         .map_err(|e| format!("容器里找不到它（{e}）"))?;
 
-    let (img_slice, tan_prio) = if bytes.len() > 0x40 && &bytes[0..4] == b"TAN " {
-        let prio = u32::from_le_bytes([bytes[0x14], bytes[0x15], bytes[0x16], bytes[0x17]]);
-        (&bytes[0x40..], Some(prio))
-    } else {
+    // 原版 `CGTanObj::Load`（`sub_62099DE0`）按帧偏移表切出每一帧（每帧是一张完整
+    // `T32 `/`4444`/`1555`/`TBM `），单帧 `.tan` 的 `frames[0]` 就是它一直显示的那张图。
+    // 解析走 `fmt_tan::Tan::parse_any`（docs/169：此前这里写死 `&bytes[0x40..]`，只对
+    // 「seqCount=1 且 frameCount=1」的头部形状碰巧成立）。多帧 `.tan` 不是静态贴图：
+    // 返回 `Ok(None)`，由 [`load_tan_anim`] 走 `TanAnim` 播全部帧。
+    let tan = fmt_tan::Tan::parse_any(&bytes).map_err(|e| format!("TAN 解析失败：{e}"))?;
+    if tan.frames.len() != 1 {
         return Ok(None);
-    };
+    }
+    let img_slice = tan.frames[0];
 
     let header = fmt_image::Header::parse(img_slice).map_err(|e| format!("头解析失败：{e}"))?;
     let surface = fmt_image::Surface::decode(img_slice).map_err(|e| format!("像素解码失败：{e}"))?;
-    let priority = tan_prio.unwrap_or(header.priority);
+    // TAN 头的 `+0x14` 才是 `CGObj+0x0C` 的绘制优先级来源（不是内嵌帧头自己的 `+0x08`）。
+    let priority = tan.priority;
     Ok(Some((
         header.width,
         header.height,
@@ -359,7 +365,7 @@ fn decode_one_in(
 fn decode_origin_for_rat(assets: &Assets, name: &str) -> Option<(i32, i32)> {
     // docs/146：刚 `decode_one` 过的 `.t32`/`.tbm` 已在解码缓存里，
     // 原点就是头 `+0x0C/+0x10`（`Header::pos_x/pos_y`）⇒ 不再为两个整数重读整条容器。
-    // `.tan` 不是缓存项（它的原点从 0x40 后的嵌入帧头取，见下）。
+    // `.tan` 不是缓存项（它的原点从帧表切出的帧 0 头里取，见下）。
     if !name.to_ascii_lowercase().ends_with(".tan") {
         if let Some(img) = crate::tex_cache::peek(name) {
             return Some(img.origin);
@@ -367,11 +373,9 @@ fn decode_origin_for_rat(assets: &Assets, name: &str) -> Option<(i32, i32)> {
     }
     let bytes = assets.read_path(name).ok()?;
     let slice = if name.to_ascii_lowercase().ends_with(".tan") {
-        if bytes.len() > 0x40 && &bytes[0..4] == b"TAN " {
-            &bytes[0x40..]
-        } else {
-            return None;
-        }
+        // 帧 0 从帧偏移表来（不再假设固定在 0x40）；origin 取内嵌帧头的 +0x0C/+0x10。
+        let tan = fmt_tan::Tan::parse_any(&bytes).ok()?;
+        *tan.frames.first()?
     } else {
         bytes.as_slice()
     };
@@ -945,5 +949,75 @@ mod real_title_texture_tests {
         let _ = decode_one_in(&mut cache, &assets, "pxbtn01.tan");
         assert_eq!(cache.len(), before, ".tan 不得进静态贴图缓存");
         assert_eq!(cache.stats().misses, before_misses, ".tan 不走静态贴图缓存");
+    }
+
+    /// docs/169：**ALBUM 底栏 `pxscr00.rat` / `cxscr00.rat` 的单帧 `.tan` 按钮**
+    /// （buttonID 196，TAN 头 priority 0xA130，49×33 @ (253,426)）走 `decode_one`
+    /// 必须真解出帧 0 的像素：帧从 `fmt_tan::Tan::parse_any` 的帧偏移表切出来
+    /// （不再写死 `&bytes[0x40..]`），像素与独立 `Surface::decode(frames[0])` 一致。
+    ///
+    /// `%sf` / `%sl` 变体（`pxbtn01f.tan` / `pxbtn01l.tan`）同样各是**一帧** `.tan`，
+    /// `load_button_variants` 经 `decode_one` 把它们当静态贴图收进 `variant_ids`；
+    /// `%sb` 变体（`pxbtn01b.tan`）是 7 帧动画：`decode_one` 返回 `Ok(None)`，
+    /// 由 `load_tan_anim` / `TanAnim` 播帧（此处只钉住「不是静态贴图」）。
+    #[test]
+    fn real_single_frame_tan_button_frames_decode_from_the_frame_table() {
+        let Some(assets) = real_assets() else { return };
+        // (名字, 内嵌帧 magic, TAN 头 +0x14 priority, 已知像素 (24,16), 不透明像素数)
+        for (name, magic, want_prio, mid, opaque) in [
+            ("pxbtn01.tan", b"T32 ", 0xA130u32, [150u8, 249, 255, 255], 1519usize),
+            ("pxbtn01f.tan", b"T32 ", 0xA132, [255, 177, 255, 255], 1519),
+            ("pxbtn01l.tan", b"T32 ", 0xA131, [255, 255, 175, 255], 1519),
+            ("cxbtn01.tan", b"4444", 0xA130, [170, 255, 255, 255], 1531),
+            ("cxbtn01f.tan", b"4444", 0xA132, [255, 204, 255, 255], 1531),
+            ("cxbtn01l.tan", b"4444", 0xA131, [255, 255, 204, 255], 1531),
+        ] {
+            let bytes = assets
+                .read_path(name)
+                .unwrap_or_else(|e| panic!("{name} 必须可读：{e}"));
+            let tan = fmt_tan::Tan::parse_any(&bytes)
+                .unwrap_or_else(|e| panic!("{name}: 单帧 .tan 必须能被 parse_any 解析：{e}"));
+            assert!(tan.is_single_frame(), "{name}: frameCount == 1");
+            assert_eq!(tan.priority, want_prio, "{name}: 优先级来自 TAN 头 +0x14");
+            assert_eq!(tan.pos, (253, 426), "{name}: TAN 头 +0x18/+0x1C");
+            assert_eq!(tan.size, (49, 33), "{name}: TAN 头 +0x20/+0x24");
+            assert_eq!(tan.steps, vec![(0usize, 1000u32)], "{name}: 单帧也有时间轴");
+            assert_eq!(&tan.frames[0][..4], magic, "{name}: 帧 magic");
+            assert!(
+                matches!(fmt_tan::Tan::parse(&bytes), Err(fmt_tan::TanError::NotAnAnimation { frames: 1 })),
+                "{name}: 动画解析器 Tan::parse 仍拒绝单帧（旧调用方语义不变）"
+            );
+
+            let (w, h, prio, surface) = decode_one(&assets, name)
+                .unwrap_or_else(|e| panic!("{name}: decode_one 失败：{e}"))
+                .unwrap_or_else(|| panic!("{name}: 单帧 .tan 应解成静态贴图"));
+            assert_eq!((w, h, prio), (49, 33, want_prio), "{name}: decode_one 尺寸/优先级");
+            let direct = fmt_image::Surface::decode(tan.frames[0]).expect("帧 0 是可解码贴图");
+            assert_eq!(surface.width, 49);
+            assert_eq!(surface.height, 33);
+            assert_eq!(surface.pixels, direct.pixels, "{name}: 像素必须等于帧 0 的解码结果");
+            assert_eq!(surface.pixel(0, 0), Some([0, 0, 0, 0]), "{name}: 左上角透明");
+            assert_eq!(surface.pixel(24, 16), Some(mid), "{name}: 中心像素（离线 dump 对照）");
+            let opaque_seen = surface.pixels.chunks_exact(4).filter(|p| p[3] == 255).count();
+            assert_eq!(opaque_seen, opaque, "{name}: 完全不透明像素数（离线 dump 对照）");
+        }
+
+        // `%sb`（Blocked）：7 帧 .tan 不是静态贴图，不归 decode_one / load_button_variants。
+        for name in ["pxbtn01b.tan", "cxbtn01b.tan"] {
+            let bytes = assets.read_path(name).expect("可读");
+            let tan = fmt_tan::Tan::parse_any(&bytes).expect("parse_any 接受多帧");
+            assert_eq!(tan.frames.len(), 7, "{name}: 7 帧呼吸模糊");
+            assert_eq!(tan.priority, 0xA131, "{name}: TAN 头 priority");
+            assert_eq!(tan.steps.first(), Some(&(0usize, 200u32)));
+            assert_eq!(tan.cycle_ms(), 200 + 5 * 80 + 280 + 5 * 80, "{name}: 12 项时间轴");
+            assert!(
+                fmt_tan::Tan::parse(&bytes).is_ok(),
+                "多帧 .tan 仍归 Tan::parse（动画解析器）"
+            );
+            assert!(
+                decode_one(&assets, name).expect("decode_one 不报错").is_none(),
+                "{name}: 多帧 .tan 不是静态贴图，decode_one 必须返回 Ok(None)（由 load_tan_anim 播）"
+            );
+        }
     }
 }
