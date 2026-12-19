@@ -101,8 +101,8 @@
 
 ## 5. 收口/证据
 
-- 代码提交：`<待提交>`（本文件写入后提交；台账随后重钉，behavior_evidence 21 条不变，新增 real3d.rs 无生产 `InputEvent::`）。
-- 最终 release：`tools/build_release.ps1` 重建 exe 并复验（见提交记录/`_tmp/slg3d_build_release_script.log`）；复验后本文件补最终 exe 时间/哈希（如需）。
+- 代码提交：`ee369c1`（本批代码+docs/184）；台账 `2927363`（`remap_ledger.py 7be9afe` → 条目 3 漂移 3、重钉到 `ee369c1`；BEHAVIORS 无新增；`behavior_evidence` 21 passed，日志 `_tmp/ev_slg3d_1.log`）。
+- 最终 release：`tools/build_release.ps1` 重建 exe（2026-12-20 **02:58:38**，9,548,288 B，脚本确认「比最后一次改动新」；`_tmp/slg3d_build_release_script.log`）；最终 exe 复跑三条路径全部 PASS，等待帧 PNG 哈希与 §2 表一致（`_tmp/slg_sandbox_final3d_{0111_confirm,0111_esc,0121_confirm}.log`、`_tmp/slg_shots_final3d_*/`）：0111_confirm 617 帧/5 图、0111_esc 197 帧/4 图、0121_confirm 361 帧/6 图；`slg_0111_01_waiting.png` `6ff28bc3…`、`slg_0121_01_waiting.png` `70a744da…`。
 - 测试日志：`_tmp/slg3d_full_tests.log`（desktop 1589 passed / 0 failed / 10 ignored，50.62s）；`_tmp/fmtx_text_final_tests.log`（16 passed）；`_tmp/ev_*`。
 - 真机日志/图：`_tmp/slg_sandbox_real3d_4_{0111_confirm,0111_esc,0121_confirm}.log`；`_tmp/slg_shots_real3d_4_{0111_confirm,0111_esc,0121_confirm}/`；另有中间版本 `real3d_1/2/3` 记录面板半透明试验（`real3d_2`、`real3d_3` 已被紧凑护栏叠层取代，仅作过程证据）。
 
