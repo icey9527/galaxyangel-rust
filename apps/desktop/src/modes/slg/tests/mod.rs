@@ -1,0 +1,1131 @@
+//! SLG M1 最小闭环的无 GPU 测试（真数据；`cargo test -p desktop --bin desktop modes::slg`）。
+//!
+//! 所有断言标的都是 **M1 开发占位** 的确定性口径（不是原版伤害/结果公式）。
+//! 真资产打不开时与仓内其它真数据测试一致：打印原因并跳过（本机 `D:\ga\Dat` 可开）。
+
+use std::collections::BTreeSet;
+
+use fmt_slg::Faction;
+use rt_gfx::input::InputEvent;
+use rt_gfx::TextureId;
+
+use crate::assets_source::Assets;
+
+use super::scene::{
+    order_code_from_text, order_label, placeholder_result_row, table_name_for_payload, SlgScene,
+    SlgTextureSink, DEFAULT_SHOTS_TO_KILL, DT_CLAMP_SECONDS, DT_LOW_FLAG_THRESHOLD, DT_RING_LEN,
+    FINISH_WAIT_SECONDS, LOG_MAX, M1_FIRE_INTERVAL_SECONDS, M1_SUPPORTED_PAYLOADS, MAX_SHOTS_TO_KILL,
+    ORDER_ATTACK, ORDER_IDLE, SLG_M1_TAG,
+};
+use super::{SlgOutcome, SlgResultSoa};
+
+fn open_assets() -> Option<Assets> {
+    match Assets::open_default() {
+        Ok(a) => Some(a),
+        Err(e) => {
+            eprintln!("跳过真资产测试：{e}");
+            None
+        }
+    }
+}
+
+fn start_real(payload: u16) -> Option<SlgScene> {
+    let assets = open_assets()?;
+    match SlgScene::start(&assets, payload) {
+        Ok(s) => Some(s),
+        Err(e) => panic!("SlgScene::start(0x{payload:04X}) 失败：{e}"),
+    }
+}
+
+/// 以 60 fps 推进直到形成 outcome（用 `busy()` 轮询，再 `take_outcome()`，与 lead 的集成同型）。
+fn run_until_outcome(scene: &mut SlgScene, max_frames: u32) -> (Option<SlgOutcome>, u32) {
+    let mut frames = 0;
+    while frames < max_frames {
+        scene.tick(1.0 / 60.0);
+        frames += 1;
+        if !scene.busy() {
+            return (scene.take_outcome(), frames);
+        }
+    }
+    (None, frames)
+}
+
+/// 全部 `InputEvent` 变体的采样（`SkipHeld` 两种 bool 都覆盖）。
+fn all_input_events() -> Vec<InputEvent> {
+    vec![
+        InputEvent::Confirm,
+        InputEvent::Cancel,
+        InputEvent::Up,
+        InputEvent::Down,
+        InputEvent::Left,
+        InputEvent::Right,
+        InputEvent::Tab,
+        InputEvent::BackTab,
+        InputEvent::ToggleUi,
+        InputEvent::PointerCancel,
+        InputEvent::ToggleAuto,
+        InputEvent::BacklogPrev,
+        InputEvent::BacklogNext,
+        InputEvent::SkipHeld(true),
+        InputEvent::SkipHeld(false),
+        InputEvent::PointerMove { x: 10.0, y: 20.0 },
+        InputEvent::PointerLeave,
+        InputEvent::PointerDown { x: 1.0, y: 2.0 },
+        InputEvent::PointerUp { x: 3.0, y: 4.0 },
+        InputEvent::Click { x: 320.0, y: 240.0 },
+        InputEvent::Wheel { delta: -1 },
+        InputEvent::Quit,
+    ]
+}
+
+// ============================================================================
+// 1. 真数据加载
+// ============================================================================
+
+#[test]
+fn start_mp01_1_1_loads_real_units_and_conditions() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert_eq!(table_name_for_payload(0x0111), "mp01_1_1.tbl");
+    assert_eq!(table_name_for_payload(0x0121), "mp01_2_1.tbl");
+    assert_eq!(table_name_for_payload(0x1111), "mp11_1_1.tbl");
+    assert_eq!(scene.table_name(), "mp01_1_1.tbl");
+    assert_eq!(scene.payload(), 0x0111);
+    assert_eq!(scene.stage_title(), "ST0111");
+    assert_eq!(scene.living(), (6, 13));
+    assert_eq!((scene.aw_total(), scene.ef_total()), (6, 13));
+    assert_eq!(scene.units().len(), 19);
+    assert!((scene.timer_remaining() - 900.0).abs() < 1e-3, "计时 = #20×60");
+    assert!((scene.initial_timer_seconds() - 900.0).abs() < 1e-3);
+    assert_eq!(scene.last_code(), None);
+    assert!(scene.busy(), "开局战斗进行中 → busy");
+    assert!(scene.victory_write().is_none());
+    assert!(scene.take_outcome().is_none(), "判定前 take_outcome 必须 None");
+    assert!(!scene.is_finished());
+
+    // 真数据：确实经 Assets::read_path 读了 4 张核心表。
+    let files = scene.files_read();
+    for want in ["mp01_1_1.tbl", "Unit_AW1.idx", "Unit_EF1.idx", "Wepon1.idx"] {
+        assert!(files.iter().any(|f| f == want), "files_read 缺 {want}: {files:?}");
+    }
+
+    // ---- 我方 6：MU/UN/名/HP/初始指令/目标/主武器 ----
+    let mu100 = scene.unit("MU100").expect("MU100");
+    assert_eq!(mu100.faction, Faction::Aw);
+    assert_eq!(mu100.un_type, "UN1001");
+    assert_eq!(mu100.name, "幸运星");
+    assert_eq!(mu100.class_code, "CL02");
+    assert_eq!(mu100.max_hp, 7000);
+    assert_eq!(mu100.hp, 7000);
+    assert_eq!(mu100.max_fuel, 10000);
+    assert_eq!(mu100.fuel, 10000);
+    assert_eq!(mu100.sp, 0);
+    assert_eq!(mu100.order, ORDER_IDLE);
+    assert_eq!(mu100.initial_order_text, "待机");
+    assert_eq!(mu100.target_mu, None);
+    assert_eq!(mu100.pilot_id, "PI1001");
+    assert_eq!(mu100.spawn_name, "GA001");
+    assert_eq!(mu100.command_mask, 0x33F);
+    assert_eq!(mu100.weapons.iter().take(3).cloned().collect::<Vec<_>>(), vec!["WE100", "WE101", "WE102"]);
+    assert!(mu100.weapons.len() >= 3, "UN1001 的 WE 槽数量：{:?}", mu100.weapons);
+    assert_eq!(mu100.pos, [-21800.0, -500.0, -26000.0]);
+    let w100 = mu100.primary_weapon.as_ref().expect("WE100 真武器");
+    assert_eq!(w100.code, "WE100");
+    assert_eq!(w100.type_code, "VA1F");
+    assert_eq!(w100.name, "火神炮");
+    assert_eq!(w100.fields.len(), 14);
+    assert_eq!(w100.fields[0], "4");
+    assert_eq!(w100.fields[6], "1", "#16 原始文本");
+    assert_eq!(w100.fields[7], "2500", "#17 原始文本");
+    assert_eq!(w100.rgb, [255, 221, 104]);
+    assert_eq!(mu100.shots_to_kill, 4, "M1 占位：主武器 #10=4 → 4 发击破");
+    assert_eq!(mu100.class_row, 1, "M1 占位行：(0x1001 & 0xF) % 6 = 1");
+
+    let mu101 = scene.unit("MU101").unwrap();
+    assert_eq!((mu101.un_type.as_str(), mu101.name.as_str()), ("UN1002", "功夫战机"));
+    assert_eq!((mu101.max_hp, mu101.hp, mu101.fuel), (5000, 5000, 10000));
+    assert_eq!(mu101.order, 1);
+    assert_eq!(mu101.primary_weapon.as_ref().unwrap().code, "WE200");
+    assert_eq!(mu101.shots_to_kill, 4);
+    assert_eq!(mu101.class_row, 2);
+
+    let mu102 = scene.unit("MU102").unwrap();
+    assert_eq!((mu102.un_type.as_str(), mu102.name.as_str()), ("UN1004", "快感扳机"));
+    assert_eq!((mu102.max_hp, mu102.fuel), (12000, 20000));
+    assert_eq!(mu102.order, 1);
+    assert_eq!(mu102.primary_weapon.as_ref().unwrap().code, "WE400");
+    assert_eq!(mu102.primary_weapon.as_ref().unwrap().name, "大口径光束炮");
+    assert_eq!(mu102.shots_to_kill, 2);
+    assert_eq!(mu102.class_row, 4);
+
+    let mu103 = scene.unit("MU103").unwrap();
+    assert_eq!((mu103.un_type.as_str(), mu103.name.as_str()), ("UN1530", "巴莫尔级巡洋舰"));
+    assert_eq!((mu103.max_hp, mu103.fuel), (30000, 30000));
+    assert_eq!(mu103.order, 1);
+    assert_eq!(mu103.primary_weapon.as_ref().unwrap().code, "WE810");
+    assert_eq!(mu103.primary_weapon.as_ref().unwrap().name, "电磁轨道炮");
+    assert_eq!(mu103.shots_to_kill, 3);
+    assert_eq!(mu103.class_row, 0);
+    assert_eq!(mu103.command_mask, 0x317);
+
+    for id in ["MU104", "MU105"] {
+        let u = scene.unit(id).unwrap();
+        assert_eq!((u.un_type.as_str(), u.name.as_str()), ("UN1520", "斯帕德级驱逐舰"));
+        assert_eq!((u.max_hp, u.fuel), (10000, 10000));
+        assert_eq!(u.order, 1);
+        assert_eq!(u.primary_weapon.as_ref().unwrap().code, "WE821");
+        assert_eq!(u.shots_to_kill, 30);
+        assert_eq!(u.class_row, 0);
+    }
+
+    // ---- 敌方 13：类型/HP/初始指令/目标 ----
+    let expect_ef = [
+        ("MU201", "UN2107", "巴莫尔级巡洋舰", 30000, 3u8, Some("MU100")),
+        ("MU202", "UN2107", "巴莫尔级巡洋舰", 30000, 3, Some("MU100")),
+        ("MU203", "UN2110", "斯帕德级驱逐舰", 10000, 1, None),
+        ("MU204", "UN2107", "巴莫尔级巡洋舰", 30000, 1, None),
+        ("MU205", "UN2110", "斯帕德级驱逐舰", 10000, 1, None),
+        ("MU206", "UN2107", "巴莫尔级巡洋舰", 30000, 3, Some("MU102")),
+        ("MU207", "UN2110", "斯帕德级驱逐舰", 10000, 3, Some("MU100")),
+        ("MU208", "UN2107", "巴莫尔级巡洋舰", 30000, 1, None),
+        ("MU209", "UN2110", "斯帕德级驱逐舰", 10000, 1, None),
+        ("MU210", "UN2110", "斯帕德级驱逐舰", 10000, 1, None),
+        ("MU211", "UN2107", "巴莫尔级巡洋舰", 30000, 1, None),
+        ("MU212", "UN2110", "斯帕德级驱逐舰", 10000, 1, None),
+        ("MU213", "UN2110", "斯帕德级驱逐舰", 10000, 1, None),
+    ];
+    for (id, un, name, hp, order, target) in expect_ef {
+        let u = scene
+            .unit(id)
+            .unwrap_or_else(|| panic!("缺敌方单位 {id}: {}", scene.summary()));
+        assert_eq!(u.faction, Faction::Ef);
+        assert_eq!((u.un_type.as_str(), u.name.as_str()), (un, name), "{id}");
+        assert_eq!((u.max_hp, u.hp), (hp as i64, hp as i64), "{id}");
+        assert_eq!(u.order, order, "{id} 初始指令");
+        assert_eq!(u.target_mu.as_deref(), target, "{id} 初始目标");
+        assert!(u.alive);
+        let expect_pilot = if matches!(
+            id,
+            "MU201" | "MU202" | "MU203" | "MU204" | "MU205" | "MU206" | "MU207"
+        ) {
+            "PI2001"
+        } else {
+            "PI2003"
+        };
+        assert_eq!(u.pilot_id, expect_pilot, "{id} 机师 id");
+    }
+    let w201 = scene.unit("MU201").unwrap().primary_weapon.as_ref().unwrap();
+    assert_eq!((w201.code.as_str(), w201.name.as_str()), ("WE670", "电磁轨道炮"));
+    assert_eq!(scene.unit("MU201").unwrap().shots_to_kill, 3);
+    assert_eq!(scene.unit("MU203").unwrap().primary_weapon.as_ref().unwrap().code, "WE701");
+    assert_eq!(scene.unit("MU203").unwrap().shots_to_kill, 30);
+    assert_eq!(scene.unit("MU211").unwrap().un_type, "UN2107");
+    assert_eq!(scene.unit("MU213").unwrap().un_type, "UN2110");
+
+    // 敌方初始「攻击」的正好是 4 个：MU201/202/207→MU100，MU206→MU102。
+    let attackers: Vec<&str> = scene
+        .units()
+        .iter()
+        .filter(|u| !u.is_aw() && u.order == ORDER_ATTACK)
+        .map(|u| u.mu_id.as_str())
+        .collect();
+    assert_eq!(attackers, vec!["MU201", "MU202", "MU206", "MU207"]);
+
+    // ---- STAGE 条件块（真） ----
+    let r = scene.rules();
+    assert!(r.all_enemy_dead_win, "#200=ON");
+    assert!(!r.specified_mu_dead_win, "#201=OFF");
+    assert!(!r.timeout_win, "#210=OFF");
+    assert!(!r.arrival_win, "#211=OFF");
+    assert!(r.timeout_lose, "#220=ON");
+    assert!(!r.protected_any, "#221=AND");
+    assert_eq!(r.protected_list(), vec!["MU103"], "#222=[MU103]");
+    assert!(r.protected[1..].iter().all(|s| s.is_empty()));
+    assert_eq!(r.kill_threshold, 0, "#230=0");
+    assert!(!r.result_route_on, "#26=OFF → Advance");
+
+    // 开局日志含占位标签与载入事实；摘要非空且标 M1 占位。
+    assert!(scene.logs()[0].contains(SLG_M1_TAG));
+    assert!(scene.logs()[0].contains("mp01_1_1.tbl"));
+    let summary = scene.summary();
+    assert!(summary.contains("M1 开发占位"));
+    assert!(summary.contains("非 1:1"));
+    assert!(summary.contains("MU103"));
+    assert!(summary.contains("UN1001"));
+    assert!(summary.contains("code=None"));
+}
+
+#[test]
+fn mp01_2_1_loads_real_units_and_conditions() {
+    let Some(scene) = start_real(0x0121) else {
+        return;
+    };
+    assert_eq!(scene.table_name(), "mp01_2_1.tbl");
+    assert_eq!(scene.payload(), 0x0121);
+    assert_eq!(scene.stage_title(), "ST0121");
+    assert_eq!(scene.living(), (9, 12));
+    assert_eq!(scene.units().len(), 21);
+    assert!((scene.timer_remaining() - 900.0).abs() < 1e-3);
+    let r = scene.rules();
+    assert!(r.all_enemy_dead_win, "#200=ON");
+    assert!(r.specified_mu_dead_win, "#201=ON（M1 骨架未启用）");
+    assert!(!r.timeout_win);
+    assert!(r.timeout_lose);
+    assert!(!r.protected_any);
+    assert_eq!(r.protected_list(), vec!["MU100"], "#222=[MU100]");
+    assert_eq!(r.target_list(), vec!["MU201"], "#202=[MU201]");
+    assert!(r.result_route_on, "#26=ON → Result");
+
+    let mu100 = scene.unit("MU100").unwrap();
+    assert_eq!((mu100.un_type.as_str(), mu100.name.as_str()), ("UN1000", "艾尔西欧鲁"));
+    assert_eq!((mu100.max_hp, mu100.fuel), (80000, 80000));
+    assert_eq!(mu100.primary_weapon.as_ref().unwrap().code, "WE001");
+    assert_eq!(mu100.shots_to_kill, 5);
+    assert_eq!(mu100.class_row, 0);
+    assert_eq!(scene.unit("MU101").unwrap().name, "幸运星");
+    assert_eq!(scene.unit("MU103").unwrap().name, "戏法大师");
+    assert_eq!(scene.unit("MU103").unwrap().shots_to_kill, 10);
+    assert_eq!(scene.unit("MU105").unwrap().name, "收获者");
+    assert_eq!(scene.unit("MU105").unwrap().shots_to_kill, 5);
+    assert_eq!(scene.unit("MU108").unwrap().name, "斯帕德级驱逐舰");
+
+    let mu201 = scene.unit("MU201").unwrap();
+    assert_eq!((mu201.un_type.as_str(), mu201.name.as_str()), ("UN2105", "扎夫级战列舰"));
+    assert_eq!(mu201.max_hp, 40000);
+    assert_eq!(mu201.primary_weapon.as_ref().unwrap().code, "WE650");
+    assert_eq!(mu201.shots_to_kill, 5);
+    assert_eq!(mu201.class_row, 5);
+    assert_eq!(mu201.initial_order_text, "移动", "移动指令 M1 只记录不执行");
+    assert_eq!(scene.unit("MU202").unwrap().initial_order_text, "护卫");
+    // 初始「攻击 MU100」的是 MU204 / MU205（UN2110 驱逐舰）。
+    let attackers: Vec<&str> = scene
+        .units()
+        .iter()
+        .filter(|u| !u.is_aw() && u.order == ORDER_ATTACK)
+        .map(|u| u.mu_id.as_str())
+        .collect();
+    assert_eq!(attackers, vec!["MU204", "MU205"]);
+    assert_eq!(scene.unit("MU204").unwrap().target_mu.as_deref(), Some("MU100"));
+    assert_eq!(scene.unit("MU205").unwrap().target_mu.as_deref(), Some("MU100"));
+    // 护卫/移动 在 M1 里不是攻击指令。
+    assert_eq!(scene.unit("MU202").unwrap().order, 5);
+    assert_eq!(scene.unit("MU208").unwrap().order, 2);
+}
+
+#[test]
+fn order_text_mapping_matches_contract() {
+    for (text, code) in [
+        ("待机", 1u8),
+        ("移动", 2),
+        ("攻击", 3),
+        ("必杀", 4),
+        ("护卫", 5),
+        ("补给", 6),
+        ("修理", 7),
+    ] {
+        assert_eq!(order_code_from_text(text), Some(code), "{text}");
+        assert_eq!(order_label(code), text);
+    }
+    assert_eq!(order_code_from_text("被修理"), None, "原版 #111 表有「被修理」，任务书口径未收 → 当待机并记载");
+    assert_eq!(order_code_from_text(""), None);
+    assert_eq!(order_code_from_text("bogus"), None);
+    assert_eq!(order_code_from_text(" 待机 "), Some(1), "trim 后匹配");
+}
+
+#[test]
+fn placeholder_result_row_mapping_is_stable() {
+    // (UN 末十六进制 nibble) % 6，0..=5 → 本行；6→0；7→1。M1 占位，非原版 0x1000 类判断。
+    assert_eq!(placeholder_result_row("UN1000"), 0);
+    assert_eq!(placeholder_result_row("UN1001"), 1);
+    assert_eq!(placeholder_result_row("UN1002"), 2);
+    assert_eq!(placeholder_result_row("UN1003"), 3);
+    assert_eq!(placeholder_result_row("UN1004"), 4);
+    assert_eq!(placeholder_result_row("UN1005"), 5);
+    assert_eq!(placeholder_result_row("UN1530"), 0);
+    assert_eq!(placeholder_result_row("UN1520"), 0);
+    assert_eq!(placeholder_result_row("UN2105"), 5);
+    assert_eq!(placeholder_result_row("UN2107"), 1);
+    assert_eq!(placeholder_result_row("UN2110"), 0);
+    assert_eq!(placeholder_result_row("??"), 6, "解析失败 → 其他行 6");
+    // 两张支持图的实际（真）单位类型分布
+    let _ = (DEFAULT_SHOTS_TO_KILL, MAX_SHOTS_TO_KILL);
+}
+
+// ============================================================================
+// 2. 不支持 payload / 缺表 / 坏表 → Err（不 panic）
+// ============================================================================
+
+#[test]
+fn unsupported_payload_and_missing_assets_return_err_without_panic() {
+    // --- 不支持的 payload（不读资产，必 Err） ---
+    let err = SlgScene::start_with(0x0112, |_| panic!("不支持的 payload 不应读表")).unwrap_err();
+    assert!(err.contains("不支持的 payload=0x0112"), "{err}");
+    assert!(err.contains("mp01_1_2.tbl"), "{err}");
+    let err = SlgScene::start_with(0x0000, |_| panic!("不支持的 payload 不应读表")).unwrap_err();
+    assert!(err.contains("不支持"), "{err}");
+    let err = SlgScene::start_with(0xFFFF, |_| panic!("不支持的 payload 不应读表")).unwrap_err();
+    assert!(err.contains("不支持"), "{err}");
+
+    // --- 真实 Assets：不支持的 payload 也走 Err 而非 panic ---
+    if let Some(a) = open_assets() {
+        let err = SlgScene::start(&a, 0x0112).unwrap_err();
+        assert!(err.contains("不支持") && err.contains("mp01_1_2.tbl"), "{err}");
+        let err = SlgScene::start(&a, 0x0199).unwrap_err();
+        assert!(err.contains("不支持"), "{err}");
+
+        // --- 缺表（读路径失败）→ 中文 Err ---
+        let err = SlgScene::start_with(0x0111, |name| Err(format!("注入缺失 {name}"))).unwrap_err();
+        assert!(err.contains("读不到表 mp01_1_1.tbl"), "{err}");
+        // 关卡表真实字节，但 AW 单位表缺失
+        let stage_bytes = a.read_path("mp01_1_1.tbl").expect("真表 mp01_1_1.tbl");
+        let err = SlgScene::start_with(0x0111, |name| {
+            if name == "mp01_1_1.tbl" {
+                Ok(stage_bytes.clone())
+            } else {
+                Err(format!("注入缺失 {name}"))
+            }
+        })
+        .unwrap_err();
+        assert!(err.contains("读不到表 Unit_AW1.idx"), "{err}");
+        // 关卡表 + 两张单位表真实，武器表坏字节 → 解析 Err
+        let aw = a.read_path("Unit_AW1.idx").expect("Unit_AW1.idx");
+        let ef = a.read_path("Unit_EF1.idx").expect("Unit_EF1.idx");
+        let err = SlgScene::start_with(0x0111, |name| match name {
+            "mp01_1_1.tbl" => Ok(stage_bytes.clone()),
+            "Unit_AW1.idx" => Ok(aw.clone()),
+            "Unit_EF1.idx" => Ok(ef.clone()),
+            "Wepon1.idx" => Ok(b"not an iidx table".to_vec()),
+            other => Err(format!("意外表 {other}")),
+        })
+        .unwrap_err();
+        assert!(err.contains("解析武器表 Wepon1.idx"), "{err}");
+    }
+
+    // --- 全坏字节 → 解析 Err（不 panic） ---
+    let err = SlgScene::start_with(0x0111, |_| Ok(vec![0u8; 32])).unwrap_err();
+    assert!(err.contains("解析关卡表 mp01_1_1.tbl"), "{err}");
+    assert!(err.contains(SLG_M1_TAG), "Err 应带 M1 占位标签：{err}");
+
+    // --- 空字节 → 解析 Err ---
+    let err = SlgScene::start_with(0x0111, |_| Ok(Vec::new())).unwrap_err();
+    assert!(err.contains("解析关卡表"), "{err}");
+}
+
+// ============================================================================
+// 3. dt：16 帧滑动平均 + 0.16 钳位（docs/174 §3.1/§3.3）
+// ============================================================================
+
+#[test]
+fn dt_smoothing_clamps_long_frames() {
+    assert_eq!(DT_RING_LEN, 16);
+    assert_eq!(DT_CLAMP_SECONDS, 0.16);
+    let Some(mut s) = start_real(0x0111) else {
+        return;
+    };
+
+    // 第 1 帧：环里只有 1 个 1.0 → 均值 1/16 = 0.0625（小于 0.16，不钳）。
+    let t0 = s.timer_remaining();
+    s.tick(1.0);
+    let eff1 = t0 - s.timer_remaining();
+    assert!((eff1 - 0.0625).abs() < 1e-5, "eff1={eff1}");
+    assert!((s.smooth_dt_seconds() - 0.0625).abs() < 1e-5);
+    assert!(s.low_dt_flag(), "0.0625 < 0.1 → ctx+12688 标志");
+    assert!(DT_LOW_FLAG_THRESHOLD == 0.1);
+
+    // 第 2 帧：环 [1,1,0…] → 均值 0.125（仍不钳）。
+    let t1 = s.timer_remaining();
+    s.tick(1.0);
+    let eff2 = t1 - s.timer_remaining();
+    assert!((eff2 - 0.125).abs() < 1e-5, "eff2={eff2}");
+    assert!(!s.low_dt_flag(), "0.125 >= 0.1");
+
+    // 第 3..=16 帧：均值 0.1875..1.0 → 全部钳到 0.16。
+    for k in 3..=16 {
+        let before = s.timer_remaining();
+        s.tick(1.0);
+        let eff = before - s.timer_remaining();
+        assert!(eff <= 0.16 + 1e-5, "k={k} eff={eff} 必须 ≤0.16");
+        assert!((eff - 0.16).abs() < 1e-4, "k={k} 应钳到 0.16, eff={eff}");
+        assert!((s.smooth_dt_seconds() - 0.16).abs() < 1e-6);
+    }
+    // 16 帧累计有效时间 = 0.0625 + 0.125 + 14×0.16 = 2.4275
+    let total = 900.0 - s.timer_remaining();
+    assert!((total - (0.0625 + 0.125 + 14.0 * 0.16)).abs() < 2e-3, "total={total}");
+
+    // 环已填满 1.0：再来一帧 0.0 → 均值 (15×1.0+0)/16=0.9375 → 仍钳 0.16。
+    let before = s.timer_remaining();
+    s.tick(0.0);
+    let eff = before - s.timer_remaining();
+    assert!((eff - 0.16).abs() < 1e-4, "环里还有 15 个 1.0，eff={eff}");
+
+    // ---- 小 dt 的窗口平均：先 (Σ_{k=1..16} k)/16 的三角累积，第 17 帧起稳定 ----
+    let Some(mut s2) = start_real(0x0111) else {
+        return;
+    };
+    let mut expected = 0.0f32;
+    for k in 1..=16u32 {
+        let before = s2.timer_remaining();
+        s2.tick(0.05);
+        let eff = before - s2.timer_remaining();
+        let exp = k as f32 * 0.05 / 16.0;
+        // f32 在 900s 量级上的减法精度约 6e-5，这里用 3e-4 容差；canvas 精确值另由 smooth_dt 断言。
+        assert!((eff - exp).abs() < 3e-4, "k={k} eff={eff} exp={exp}");
+        assert!((s2.smooth_dt_seconds() - exp).abs() < 1e-5, "k={k} smooth_dt");
+        expected += exp;
+    }
+    assert!((900.0 - s2.timer_remaining() - expected).abs() < 2e-3);
+    assert!(s2.low_dt_flag(), "稳定 0.05 后均值 0.05 < 0.1 → ctx+12688 标志为真");
+    // 稳定后每帧 = 0.05（环满 16 个 0.05）
+    let before = s2.timer_remaining();
+    s2.tick(0.05);
+    assert!((before - s2.timer_remaining() - 0.05).abs() < 2e-4);
+    // 一帧 0.32：均值 (15×0.05 + 0.32)/16 = 0.0675（窗口平均吃进长帧，未到 0.16 不钳）
+    let before = s2.timer_remaining();
+    s2.tick(0.32);
+    let eff = before - s2.timer_remaining();
+    let exp = (15.0 * 0.05 + 0.32) / 16.0;
+    assert!((eff - exp).abs() < 3e-4, "eff={eff} exp={exp}");
+    // 连续 16 帧 2.0 → 钳到 0.16（新场景：s2 若把仗打完，计时会冻结，测不到钳位）。
+    let Some(mut s3) = start_real(0x0111) else {
+        return;
+    };
+    let mut clamped = 0u32;
+    for k in 1..=16u32 {
+        let before = s3.timer_remaining();
+        s3.tick(2.0);
+        let eff = before - s3.timer_remaining();
+        assert!(eff <= 0.16 + 1e-5, "k={k} eff={eff}");
+        if k >= 3 {
+            assert!((eff - 0.16).abs() < 1e-4, "k={k} 应钳到 0.16, eff={eff}");
+            clamped += 1;
+        }
+        assert!((s3.smooth_dt_seconds() - if k == 1 { 0.125 } else { 0.16 }).abs() < 1e-5, "k={k}");
+    }
+    assert_eq!(clamped, 14, "16 帧里第 3..16 帧被钳到 0.16");
+
+    // 负值 / NaN / Inf 不 panic、不计时
+    let before = s2.timer_remaining();
+    s2.tick(-3.0);
+    s2.tick(f32::NAN);
+    s2.tick(f32::INFINITY);
+    assert!(s2.timer_remaining().is_finite());
+    assert!(s2.timer_remaining() <= before + 1e-6, "非法 dt 不得让计时增加");
+}
+
+// ============================================================================
+// 4. 全军攻击 → 全歼 → code 1 → Advance（mp01_1_1）+ 结果块
+// ============================================================================
+
+#[test]
+fn issue_all_attack_leads_to_victory_outcome_advance_for_mp01_1_1_and_writes_result_block() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    // 开局：AW 全待机、无目标。
+    for u in scene.units().iter().filter(|u| u.is_aw()) {
+        assert_eq!(u.order, ORDER_IDLE);
+        assert_eq!(u.target_mu, None);
+    }
+    scene.issue_all_attack();
+
+    // 全军攻击后：6 个存活 AW 都是 order=3；目标是存活的敌方；最近敌人有确定值。
+    let aw_ids: Vec<String> = scene
+        .units()
+        .iter()
+        .filter(|u| u.is_aw() && u.alive)
+        .map(|u| u.mu_id.clone())
+        .collect();
+    assert_eq!(aw_ids.len(), 6);
+    for id in &aw_ids {
+        let u = scene.unit(id).unwrap();
+        assert_eq!(u.order, ORDER_ATTACK, "{id}");
+        assert_eq!(u.order_text, "攻击", "{id}");
+        let t = u.target_mu.as_deref().unwrap_or_else(|| panic!("{id} 应有目标"));
+        let tv = scene.unit(t).unwrap();
+        assert!(!tv.is_aw() && tv.alive, "{id} 的目标 {t} 必须是存活敌人");
+    }
+    // MU100 的最近存活敌人 = MU201（坐标平方距离最小；与 Python 原型/真矩阵核对）。
+    assert_eq!(scene.unit("MU100").unwrap().target_mu.as_deref(), Some("MU201"));
+    assert!(scene.logs().iter().any(|l| l.contains("全军攻击")));
+
+    // 推进到 outcome：记录 code 帧与 outcome 帧。
+    let mut frames = 0u32;
+    let mut code_frame: Option<u32> = None;
+    let mut outcome_frame: Option<u32> = None;
+    let mut outcome: Option<SlgOutcome> = None;
+    let mut just_finished_busy = true;
+    while frames < 900 * 60 + 600 {
+        scene.tick(1.0 / 60.0);
+        frames += 1;
+        if code_frame.is_none() && scene.last_code().is_some() {
+            code_frame = Some(frames);
+            assert!(scene.busy(), "刚判定时仍在 0.6s 收尾 → busy");
+            assert!(scene.victory_write().is_none(), "收尾未完成前不构造 victory_write");
+            assert!(scene.take_outcome().is_none(), "收尾未完成前 take_outcome=None");
+        }
+        if !scene.busy() {
+            just_finished_busy = false;
+            outcome = scene.take_outcome();
+            outcome_frame = Some(frames);
+            break;
+        }
+    }
+    assert!(!just_finished_busy, "必须在帧上限内形成 outcome：{}", scene.summary());
+    assert_eq!(outcome, Some(SlgOutcome::Advance), "#26=OFF → Advance");
+    assert_eq!(scene.last_code(), Some(1), "敌方全灭 → code 1（判定顺序 6→7→1→…）");
+    assert_eq!(scene.living().1, 0, "全歼 13 EF");
+    assert_eq!(scene.living().0, 4, "占位平衡：MU100/103/104/105 存活（MU101/MU102 被击毁）");
+    assert!(scene.unit("MU103").unwrap().alive, "受保护旗舰 MU103 存活");
+    let mu100 = scene.unit("MU100").unwrap();
+    assert!(mu100.alive && mu100.hp == 460, "MU100 剩 460 HP（占位数值，确定性）: {}", mu100.hp);
+
+    // 收尾等待：判定 → outcome 至少约 0.6s（≥0.55s）。
+    let cf = code_frame.expect("code_frame 记录");
+    let of = outcome_frame.expect("outcome_frame 记录");
+    let wait_frames = of - cf;
+    assert!(wait_frames >= 33, "收尾等待帧数 {wait_frames} 太短");
+    let wait_secs = wait_frames as f32 / 60.0;
+    assert!(wait_secs >= 0.55, "判定→outcome 实际经过 {wait_secs}s < 0.55s");
+    assert!(wait_secs <= 1.0, "收尾不应过久：{wait_secs}s");
+    assert!(scene.finish_elapsed_seconds() > FINISH_WAIT_SECONDS);
+    assert!(frames < 900 * 60, "应在 900s 计时内打完（实际 {frames} 帧 = {:.2}s）", frames as f32 / 60.0);
+    assert!(scene.timer_remaining() > 0.0, "剩余计时 > 0");
+
+    // outcome 一次性 / busy 语义。
+    assert!(!scene.busy(), "形成 outcome 后 busy=false");
+    assert_eq!(scene.take_outcome(), None, "take_outcome 第二次必须 None");
+    assert!(!scene.busy(), "取走 outcome 后仍 busy=false");
+    assert!(scene.is_finished());
+
+    // ---- 结果写回包（M1 占位口径） ----
+    let w = scene.victory_write().expect("胜利必须有 victory_write").clone();
+    assert_eq!(w.soa.count, 7);
+    assert_eq!(w.soa.arr_b, [0u32; 8], "arrB M1 占位恒 0");
+    assert_eq!(w.soa.arr_c.iter().sum::<u32>(), 13, "arrC 总和 = 被击毁 EF 数");
+    assert_eq!(w.soa.arr_c, [7, 6, 0, 0, 0, 0, 0, 0], "UN2110×7→行0；UN2107×6→行1（占位映射）");
+    // arrA = 创建数：AW row0×3(UN1530×1+UN1520×2) + EF UN2110×7 → 10；row1 = MU100 + 6 EF = 7；row2=1；row4=1
+    assert_eq!(w.soa.arr_a, [10, 7, 1, 0, 1, 0, 0, 0], "arrA = 本场创建数（AW+EF 全部 19）");
+    assert_eq!(w.soa.arr_a.iter().sum::<u32>(), 19);
+    for i in 0..7 {
+        assert_eq!(w.soa.arr_d[i], 100 * w.soa.arr_c[i], "arrD=100×击坠（占位） i={i}");
+        assert_eq!(w.soa.arr_e[i], 25 * w.soa.arr_c[i], "arrE=25×击坠（占位） i={i}");
+        assert_eq!(w.soa.arr_f[i], w.soa.arr_d[i] + w.soa.arr_e[i], "arrF=arrD+arrE i={i}");
+    }
+    assert_eq!(w.soa.arr_d, [700, 600, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(w.soa.arr_e, [175, 150, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(w.soa.arr_f, [875, 750, 0, 0, 0, 0, 0, 0]);
+    for k in 0..5 {
+        assert_eq!(
+            w.a_i[k],
+            w.soa.arr_d[k + 1] + w.soa.arr_e[k + 1],
+            "a_i[k]=arrD+arrE（记录 k ↔ 结果行 k+1） k={k}"
+        );
+        assert_eq!(w.b_i[k], w.soa.arr_c[k + 1], "b_i[k]=arrC[k+1] k={k}");
+    }
+    assert_eq!(w.a_i, [750, 0, 0, 0, 0]);
+    assert_eq!(w.b_i, [6, 0, 0, 0, 0]);
+    assert_eq!(w.score_total, w.a_i.iter().sum::<u32>());
+    assert_eq!(w.kill_total, w.b_i.iter().sum::<u32>());
+    assert_eq!(w.score_total, 750);
+    assert_eq!(w.kill_total, 6);
+    assert!(w.soa.arr_f.iter().any(|&v| v != 0), "胜利结果至少有一个非零数");
+    // 196B SoA 往返 + variant 全等。
+    let bytes = w.soa.to_bytes();
+    assert_eq!(SlgResultSoa::from_bytes(&bytes), w.soa);
+    assert_eq!(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]), 7);
+    let bytes2 = w.soa.to_bytes();
+    assert_eq!(bytes, bytes2);
+
+    // 结果块在 take_outcome 之后仍可读（victory_write 不随 take 消失）。
+    assert!(scene.victory_write().is_some());
+
+    // 已判定后 issue_all_attack 不再改命令/不 panic。
+    let before_orders: Vec<u8> = scene.units().iter().map(|u| u.order).collect();
+    scene.issue_all_attack();
+    let after_orders: Vec<u8> = scene.units().iter().map(|u| u.order).collect();
+    assert_eq!(before_orders, after_orders);
+    // 收尾到点之后再 tick 也不 panic、不改变 outcome。
+    scene.tick(1.0);
+    assert_eq!(scene.take_outcome(), None);
+    assert!(scene.victory_write().is_some());
+}
+
+#[test]
+fn confirm_and_click_both_lead_to_victory() {
+    // handle(Confirm) 与 handle(Click) 两条路径各跑一遍到 outcome。
+    for ev in [
+        InputEvent::Confirm,
+        InputEvent::Click { x: 320.0, y: 240.0 },
+    ] {
+        let Some(mut scene) = start_real(0x0111) else {
+            return;
+        };
+        scene.handle(ev);
+        for u in scene.units().iter().filter(|u| u.is_aw()) {
+            assert_eq!(u.order, ORDER_ATTACK, "handle({ev:?}) 后我方命令=3");
+            assert!(u.target_mu.is_some());
+        }
+        let (outcome, frames) = run_until_outcome(&mut scene, 900 * 60 + 600);
+        assert_eq!(outcome, Some(SlgOutcome::Advance), "ev={ev:?}");
+        assert_eq!(scene.last_code(), Some(1), "ev={ev:?}");
+        assert!(frames < 900 * 60, "ev={ev:?} frames={frames}");
+    }
+}
+
+// ============================================================================
+// 5. 不攻击 → 旗舰 MU103 被击毁 → code 7 → GameOver；超时 code 6；#210 → code 5
+// ============================================================================
+
+#[test]
+fn no_attack_flagship_dies_or_timeout_gives_gameover() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    // 不调 issue_all_attack / handle：AW 全待机，EF 按初始「攻击」任务开火并按 M1 占位规则重选目标。
+    let mut frames = 0u32;
+    let mut outcome = None;
+    let mut code_frame = None;
+    while frames < 900 * 60 + 600 {
+        scene.tick(1.0 / 60.0);
+        frames += 1;
+        if code_frame.is_none() && scene.last_code().is_some() {
+            code_frame = Some(frames);
+        }
+        if !scene.busy() {
+            outcome = scene.take_outcome();
+            break;
+        }
+    }
+    assert_eq!(outcome, Some(SlgOutcome::GameOver), "失败 → GameOver（type 17）");
+    assert_eq!(
+        scene.last_code(),
+        Some(7),
+        "mp01_1_1 不攻击：EF 逐步击毁全部 AW（含旗舰 MU103）→ code 7（不是超时 6）"
+    );
+    assert!(!scene.unit("MU103").unwrap().alive, "旗舰 MU103 阵亡");
+    assert_eq!(scene.living(), (0, 13), "占位平衡：AW 全灭、EF 无一损失");
+    assert!(scene.is_finished());
+    assert!(scene.victory_write().is_none(), "失败时 victory_write 必须 None");
+    assert_eq!(scene.take_outcome(), None, "第二次 None");
+    assert!(!scene.busy());
+    let cf = code_frame.expect("code_frame");
+    assert!(frames - cf >= 33, "失败也要等约 0.6s 收尾：{} 帧", frames - cf);
+    assert!(frames < 900 * 60 / 2, "应在超时前早就失败：frames={frames}（{:.2}s）", frames as f32 / 60.0);
+    assert!(scene.timer_remaining() > 0.0, "不是时间到（code 6）");
+    assert!(scene.logs().iter().any(|l| l.contains("code=7")));
+    // 失败后反复 tick / handle 不 panic。
+    scene.tick(1.0 / 60.0);
+    scene.handle(InputEvent::Confirm);
+    assert_eq!(scene.take_outcome(), None);
+}
+
+#[test]
+fn timeout_with_220_on_gives_code6_gameover_while_flagship_alive() {
+    // 单独走超时路径：测试钩子只把 ctx+64 拨到 0（不改变单位/条件），再 tick 一帧。
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.force_timer_for_test(0.0);
+    scene.tick(1.0 / 60.0);
+    assert_eq!(scene.last_code(), Some(6), "时间到且 #220=ON、#210=OFF → code 6");
+    assert!(scene.unit("MU103").unwrap().alive, "此时旗舰仍存活（code 6 先于 code 7 检查）");
+    assert!((scene.timer_remaining() - 0.0).abs() < 1e-6, "时间到后 ctx+64 置 0");
+    assert!(scene.take_outcome().is_none(), "0.6s 未到");
+    // 收尾 >= 33 帧后形成 GameOver。
+    let mut frames = 0u32;
+    let mut outcome = None;
+    while frames < 200 {
+        scene.tick(1.0 / 60.0);
+        frames += 1;
+        if !scene.busy() {
+            outcome = scene.take_outcome();
+            break;
+        }
+    }
+    assert_eq!(outcome, Some(SlgOutcome::GameOver));
+    assert_eq!(scene.last_code(), Some(6), "last_code 粘性仍为 6");
+    assert!(scene.victory_write().is_none());
+    assert!(frames >= 30, "收尾等待约 0.6s，实际 {frames} 帧");
+    assert!(scene.shots_fired().0 == 0, "AW 未下令 → 一发未开");
+}
+
+#[test]
+fn timeout_with_210_on_and_220_off_gives_code5_victory() {
+    // #210=ON、#220=OFF 的时间到胜利分支（docs/174 §7.3 code 5；mp01_1_1 真实数据是
+    // #210=OFF/#220=ON，这里只在测试里翻转副本规则以覆盖该分支）。
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.set_rule_for_test(|r| {
+        r.timeout_win = true;
+        r.timeout_lose = false;
+    });
+    scene.force_timer_for_test(0.0);
+    scene.tick(1.0 / 60.0);
+    assert_eq!(scene.last_code(), Some(5), "时间到 + #210=ON → code 5 胜");
+    assert!(scene.unit("MU103").unwrap().alive);
+    let mut frames = 0u32;
+    let mut outcome = None;
+    while frames < 200 {
+        scene.tick(1.0 / 60.0);
+        frames += 1;
+        if !scene.busy() {
+            outcome = scene.take_outcome();
+            break;
+        }
+    }
+    assert!(frames > 0);
+    assert_eq!(outcome, Some(SlgOutcome::Advance), "code 5 胜且 #26=OFF → Advance");
+    let w = scene.victory_write().expect("时间到胜利也要有结果块");
+    assert_eq!(w.soa.count, 7);
+    assert_eq!(w.soa.arr_a.iter().sum::<u32>(), 19, "arrA 仍是本场创建数");
+    assert_eq!(w.soa.arr_c, [0u32; 8], "无击坠");
+    assert_eq!(w.score_total, 0);
+    assert_eq!(w.kill_total, 0);
+}
+
+#[test]
+fn mp01_2_1_no_attack_flagship_dies_code7_gameover() {
+    let Some(mut scene) = start_real(0x0121) else {
+        return;
+    };
+    let mut frames = 0u32;
+    let mut outcome = None;
+    while frames < 900 * 60 + 600 {
+        scene.tick(1.0 / 60.0);
+        frames += 1;
+        if !scene.busy() {
+            outcome = scene.take_outcome();
+            break;
+        }
+    }
+    assert_eq!(outcome, Some(SlgOutcome::GameOver), "失败总是 GameOver（不看 #26）");
+    assert_eq!(scene.last_code(), Some(7), "#222=[MU100] 被击毁 → code 7");
+    assert!(!scene.unit("MU100").unwrap().alive);
+    assert!(scene.victory_write().is_none());
+    assert!(frames < 900 * 60 / 2, "占位平衡：约 7s 旗舰被击毁，frames={frames}");
+    let (aw, ef) = scene.living();
+    assert_eq!((aw, ef), (8, 12), "只损失 MU100（旗舰），其余 8 AW / 12 EF 存活");
+}
+
+// ============================================================================
+// 6. mp01_2_1 全军攻击 → code 1 → Result（#26=ON）
+// ============================================================================
+
+#[test]
+fn mp01_2_1_victory_yields_result_outcome() {
+    let Some(mut scene) = start_real(0x0121) else {
+        return;
+    };
+    scene.issue_all_attack();
+    let mut frames = 0u32;
+    let mut outcome = None;
+    while frames < 900 * 60 + 600 {
+        scene.tick(1.0 / 60.0);
+        frames += 1;
+        if !scene.busy() {
+            outcome = scene.take_outcome();
+            break;
+        }
+    }
+    assert_eq!(outcome, Some(SlgOutcome::Result), "#26=ON → Result（type 3）");
+    assert_eq!(scene.last_code(), Some(1));
+    assert_eq!(scene.living(), (9, 0), "占位平衡：9 AW 全存活、12 EF 全歼");
+    assert!(scene.unit("MU100").unwrap().alive, "受保护旗舰 MU100 存活");
+    // MU100 被 MU204/MU205（WE701，30 发/击破，单发 ceil(80000/30)=2667）打过 6 发后仍存活。
+    assert_eq!(scene.unit("MU100").unwrap().hp, 63998, "占位平衡：MU100 受击 6×2667 后剩 63998");
+    assert!(frames < 900 * 60, "应在计时内打完：{frames} 帧");
+    assert_eq!(scene.take_outcome(), None);
+    assert!(!scene.busy());
+
+    let w = scene.victory_write().expect("胜利必须有结果块").clone();
+    assert_eq!(w.soa.count, 7);
+    assert_eq!(w.soa.arr_b, [0u32; 8]);
+    // EF 类型：UN2105×1→行5；UN2107×4→行1；UN2110×7→行0
+    assert_eq!(w.soa.arr_c, [7, 4, 0, 0, 0, 1, 0, 0]);
+    assert_eq!(w.soa.arr_c.iter().sum::<u32>(), 12);
+    // arrA：行0=MU100+MU106+MU107+MU108(4)+EF UN2110×7=11；行1=MU101+4=5；行2=1；行3=1；行4=1；行5=MU105+UN2105=2
+    assert_eq!(w.soa.arr_a, [11, 5, 1, 1, 1, 2, 0, 0]);
+    assert_eq!(w.soa.arr_a.iter().sum::<u32>(), 21);
+    for i in 0..7 {
+        assert_eq!(w.soa.arr_d[i], 100 * w.soa.arr_c[i]);
+        assert_eq!(w.soa.arr_e[i], 25 * w.soa.arr_c[i]);
+        assert_eq!(w.soa.arr_f[i], w.soa.arr_d[i] + w.soa.arr_e[i]);
+    }
+    assert_eq!(w.soa.arr_d, [700, 400, 0, 0, 0, 100, 0, 0]);
+    assert_eq!(w.soa.arr_e, [175, 100, 0, 0, 0, 25, 0, 0]);
+    assert_eq!(w.soa.arr_f, [875, 500, 0, 0, 0, 125, 0, 0]);
+    for k in 0..5 {
+        assert_eq!(w.a_i[k], w.soa.arr_d[k + 1] + w.soa.arr_e[k + 1]);
+        assert_eq!(w.b_i[k], w.soa.arr_c[k + 1]);
+    }
+    assert_eq!(w.a_i, [500, 0, 0, 0, 125]);
+    assert_eq!(w.b_i, [4, 0, 0, 0, 1]);
+    assert_eq!(w.score_total, w.a_i.iter().sum::<u32>());
+    assert_eq!(w.kill_total, w.b_i.iter().sum::<u32>());
+    assert_eq!(w.score_total, 625);
+    assert_eq!(w.kill_total, 5);
+    assert!(w.soa.arr_f.iter().any(|&v| v != 0));
+}
+
+// ============================================================================
+// 7. handle：Confirm/Click 下令；其余事件忽略；全变体不 panic
+// ============================================================================
+
+#[test]
+fn handle_confirm_and_click_issue_attack_other_events_ignored() {
+    // 采样覆盖全部变体（若 InputEvent 新增变体，这里会红，提醒登记台账）。
+    let events = all_input_events();
+    let sampled: BTreeSet<&str> = events.iter().map(|e| e.name()).collect();
+    let all: BTreeSet<&str> = InputEvent::ALL_NAMES.iter().copied().collect();
+    assert_eq!(sampled, all, "all_input_events() 必须覆盖 InputEvent 的全部变体");
+    assert_eq!(events.len(), 22, "21 个变体 + SkipHeld 的第二个 bool 采样");
+
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    // 先喂非 Confirm/Click 的全部事件：命令/目标/日志不变，不 panic。
+    let log_seq_before = scene.logs();
+    let orders_before: Vec<u8> = scene.units().iter().map(|u| u.order).collect();
+    let targets_before: Vec<Option<String>> = scene.units().iter().map(|u| u.target_mu.clone()).collect();
+    for ev in &events {
+        if matches!(ev, InputEvent::Confirm | InputEvent::Click { .. }) {
+            continue;
+        }
+        scene.handle(*ev);
+        for u in scene.units().iter().filter(|u| u.is_aw()) {
+            assert_eq!(u.order, ORDER_IDLE, "事件 {ev:?} 不应改我方命令");
+            assert_eq!(u.target_mu, None, "事件 {ev:?} 不应改我方目标");
+        }
+    }
+    assert_eq!(scene.logs(), log_seq_before, "被忽略的事件不应写日志");
+    assert_eq!(scene.units().iter().map(|u| u.order).collect::<Vec<_>>(), orders_before);
+    assert_eq!(
+        scene.units().iter().map(|u| u.target_mu.clone()).collect::<Vec<_>>(),
+        targets_before
+    );
+
+    // Confirm：全军攻击。
+    scene.handle(InputEvent::Confirm);
+    for u in scene.units().iter().filter(|u| u.is_aw()) {
+        assert_eq!(u.order, ORDER_ATTACK, "Confirm 后我方命令=3");
+        assert!(u.alive);
+        let t = u.target_mu.as_deref().expect("Confirm 后应有目标");
+        assert!(scene.units().iter().any(|v| !v.is_aw() && v.alive && v.mu_id == t));
+    }
+    let log_after_confirm = scene.logs().len();
+    // 再喂非 Confirm/Click：不应增加日志（已下令后仍是同一命令集合）。
+    for ev in &events {
+        if matches!(ev, InputEvent::Confirm | InputEvent::Click { .. }) {
+            continue;
+        }
+        scene.handle(*ev);
+    }
+    assert_eq!(scene.logs().len(), log_after_confirm, "忽略事件不写日志");
+    // Click：再次全军攻击（可重复调用，仍为 order=3，目标存活）。
+    scene.handle(InputEvent::Click { x: 123.0, y: 456.0 });
+    for u in scene.units().iter().filter(|u| u.is_aw()) {
+        assert_eq!(u.order, ORDER_ATTACK, "Click 后我方命令=3");
+        let t = u.target_mu.as_deref().expect("Click 后应有目标");
+        assert!(scene.units().iter().any(|v| !v.is_aw() && v.alive && v.mu_id == t));
+    }
+    assert!(scene.logs().iter().any(|l| l.contains("全军攻击")));
+
+    // 推进中继续乱按/乱点所有事件：不 panic、不改战斗结果（仍能全歼）。
+    let mut ticked = 0u32;
+    while scene.busy() && ticked < 900 * 60 {
+        for ev in &events {
+            scene.handle(*ev);
+        }
+        scene.tick(1.0 / 60.0);
+        ticked += 1;
+    }
+    assert!(!scene.busy());
+    // 确认/点击在战斗中会重发全军攻击命令（M1 占位），不改变胜负。
+    assert_eq!(scene.last_code(), Some(1));
+    assert_eq!(scene.take_outcome(), Some(SlgOutcome::Advance));
+}
+
+// ============================================================================
+// 8. 占位画面：无 GPU 走 sink；release_gpu 幂等
+// ============================================================================
+
+#[derive(Default)]
+struct FakeSink {
+    uploads: Vec<fmt_image::Surface>,
+    updates: usize,
+    frees: Vec<TextureId>,
+    fail_update: bool,
+}
+
+impl SlgTextureSink for FakeSink {
+    fn slg_upload(&mut self, surface: &fmt_image::Surface) -> TextureId {
+        let id = TextureId(self.uploads.len() as u32);
+        self.uploads.push(surface.clone());
+        id
+    }
+    fn slg_update(&mut self, _id: TextureId, _surface: &fmt_image::Surface) -> bool {
+        if self.fail_update {
+            return false;
+        }
+        self.updates += 1;
+        true
+    }
+    fn slg_free(&mut self, id: TextureId) {
+        self.frees.push(id);
+    }
+}
+
+fn non_background_pixels(surface: &fmt_image::Surface) -> usize {
+    let bg = [10u8, 14, 24, 255];
+    surface
+        .pixels
+        .chunks_exact(4)
+        .filter(|px| px != &bg)
+        .count()
+}
+
+#[test]
+fn placeholder_sprites_upload_update_and_release_is_idempotent_without_gpu() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    let mut sink = FakeSink::default();
+
+    // 第一帧：上传一张 640×480 画布贴图 + 1 个全屏深色纯色底。
+    let draws = scene.sprites_with_sink(&mut sink);
+    assert_eq!(sink.uploads.len(), 1, "首次上传 1 张占位画布");
+    assert_eq!(sink.updates, 0);
+    assert!(sink.frees.is_empty());
+    assert_eq!(draws.len(), 2, "深色全屏底 + 画布贴图");
+    let bg = &draws[0];
+    assert_eq!(bg.solid, Some([8, 12, 20, 255]), "第 0 个是全屏深色纯色 quad（无贴图）");
+    assert_eq!(bg.size, Some((640.0, 480.0)));
+    assert_eq!((bg.x, bg.y), (0.0, 0.0));
+    let canvas_draw = &draws[1];
+    assert_eq!(canvas_draw.texture, TextureId(0));
+    assert_eq!((canvas_draw.x, canvas_draw.y), (0.0, 0.0));
+    assert!(canvas_draw.solid.is_none());
+    assert!(scene.texture_handle_for_test().is_some());
+
+    let surf = &sink.uploads[0];
+    assert_eq!((surf.width, surf.height), (640, 480));
+    assert_eq!(surf.pixels.len(), 640 * 480 * 4);
+    // 不是空画面：至少上万像素不是背景色（面板/文字/HP 条）。
+    let non_bg = non_background_pixels(surf);
+    assert!(non_bg > 10_000, "占位画面非空：非背景像素 {non_bg}");
+    // 画布是 RGBA8 直通（上传前已反预乘：alpha 要么 0 要么 255 —— 底色不透明）。
+    // 面板底/纯色块处应能找到右面板底色。
+    assert!(surf
+        .pixels
+        .chunks_exact(4)
+        .any(|px| px == [15, 19, 33, 255]), "找不到右面板底色 → 画布布局没画上");
+    assert!(surf
+        .pixels
+        .chunks_exact(4)
+        .any(|px| px == [80, 220, 125, 255]), "找不到 AW 绿色 HP 条 → HP 条没画上");
+    // 字体若可用，画布上一定有文字像素（亮色系）；无字体时只有色块 —— 两种情况都必须非空。
+    if let Some(c) = scene.last_canvas_for_test() {
+        assert_eq!((c.width, c.height), (640, 480));
+        assert_eq!(c.pixels.len(), 640 * 480 * 4);
+    }
+
+    // 状态不变：不重传、不更新。
+    let _ = scene.sprites_with_sink(&mut sink);
+    assert_eq!(sink.uploads.len(), 1);
+    assert_eq!(sink.updates, 0);
+
+    // 状态变化（tick 到计时秒数变化 / 下令）：走 update_texture 原地更新，不重新上传。
+    scene.issue_all_attack();
+    let _ = scene.sprites_with_sink(&mut sink);
+    assert_eq!(sink.uploads.len(), 1, "状态变化应 update 而非重新 upload");
+    assert_eq!(sink.updates, 1);
+    assert!(sink.frees.is_empty());
+
+    // 推进 1 秒（60 帧）→ 计时显示变化 → 再 update 一次。
+    for _ in 0..60 {
+        scene.tick(1.0 / 60.0);
+    }
+    let _ = scene.sprites_with_sink(&mut sink);
+    assert_eq!(sink.uploads.len(), 1);
+    assert_eq!(sink.updates, 2);
+    assert!(sink.frees.is_empty());
+
+    // update 失败 → free 旧 + upload 新（不泄漏旧句柄）。
+    sink.fail_update = true;
+    scene.handle(InputEvent::Cancel); // 不改变签名；用 tick 改计时
+    for _ in 0..60 {
+        scene.tick(1.0 / 60.0);
+    }
+    let draws2 = scene.sprites_with_sink(&mut sink);
+    assert_eq!(sink.uploads.len(), 2, "update 失败应重新 upload");
+    assert_eq!(sink.frees, vec![TextureId(0)], "旧的失败句柄必须先 free");
+    assert_eq!(draws2[1].texture, TextureId(1));
+    sink.fail_update = false;
+
+    // release_gpu 幂等：第一次 free 当前贴图，后续无操作。
+    scene.release_gpu_with_sink(&mut sink);
+    assert_eq!(sink.frees, vec![TextureId(0), TextureId(1)]);
+    assert!(scene.texture_handle_for_test().is_none());
+    scene.release_gpu_with_sink(&mut sink);
+    scene.release_gpu_with_sink(&mut sink);
+    assert_eq!(sink.frees.len(), 2, "重复 release 不得再 free");
+    assert!(scene.texture_handle_for_test().is_none());
+
+    // release 后再画：重新 upload 一张。
+    let draws3 = scene.sprites_with_sink(&mut sink);
+    assert_eq!(sink.uploads.len(), 3);
+    assert_eq!(draws3.len(), 2);
+    assert_eq!(draws3[1].texture, TextureId(2));
+    scene.release_gpu_with_sink(&mut sink);
+    assert_eq!(sink.frees.len(), 3);
+}
+
+#[test]
+fn placeholder_canvas_draws_runtime_state_without_gpu() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    let c0 = scene.canvas_preview_for_test();
+    assert_eq!((c0.width, c0.height), (640, 480));
+    assert_eq!(non_background_pixels(&fmt_image::Surface {
+        width: c0.width,
+        height: c0.height,
+        pixels: c0.pixels.clone(),
+    }) > 10_000, true);
+    // 下令 + 推进后画布内容变化（HP/命令/日志/计时变化）。
+    scene.handle(InputEvent::Confirm);
+    for _ in 0..120 {
+        scene.tick(1.0 / 60.0);
+    }
+    let c1 = scene.canvas_preview_for_test();
+    assert_ne!(c0.pixels, c1.pixels, "战斗推进后占位画布应随状态变化");
+    // 每种画面都有不透明底。
+    assert_eq!(c0.get(0, 0), Some([22, 38, 68, 255]), "左上角是标题栏底色");
+    assert_eq!(c0.get(0, 479), Some([10, 14, 24, 255]), "画布最下方是深色全屏底");
+    assert_eq!(c1.get(639, 479), Some([10, 14, 24, 255]));
+    // 日志上限与会话内文案：都带占位标签或事件前缀。
+    assert!(scene.logs().len() <= LOG_MAX);
+    assert!((M1_FIRE_INTERVAL_SECONDS - 0.5).abs() < 1e-6);
+    assert_eq!(M1_SUPPORTED_PAYLOADS, [0x0111, 0x0121]);
+}
+
+// ============================================================================
+// 9. 小纯函数
+// ============================================================================
+
+#[test]
+fn small_constants_and_table_names() {
+    assert_eq!(SLG_M1_TAG, "M1 开发占位");
+    assert_eq!(FINISH_WAIT_SECONDS, 0.6);
+    assert_eq!(DEFAULT_SHOTS_TO_KILL, 8);
+    assert_eq!(MAX_SHOTS_TO_KILL, 99);
+    assert_eq!(table_name_for_payload(0x0111), "mp01_1_1.tbl");
+    assert_eq!(table_name_for_payload(0x0121), "mp01_2_1.tbl");
+    assert_eq!(table_name_for_payload(0x0112), "mp01_1_2.tbl");
+    assert_eq!(table_name_for_payload(0x0543), "mp05_4_3.tbl");
+    // 两张支持图都在 payload 白名单里。
+    assert!(M1_SUPPORTED_PAYLOADS.contains(&0x0111));
+    assert!(M1_SUPPORTED_PAYLOADS.contains(&0x0121));
+}

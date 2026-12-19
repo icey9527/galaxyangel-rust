@@ -576,7 +576,15 @@ fn load_tbi_cached(
         .read_path(&tbi_name)
         .map_err(|e| format!("读不到 {tbi_name}（state[0]={tbi_no}）：{e}"))?;
     let parsed = Arc::new(TbiTable::parse(tbi_no, &tbi_raw, speakers)?);
-    lock_cache(tbi_cache()).insert(key, Arc::clone(&parsed));
+    // docs/177：并发 open 同一 tbi（并行测试/未来后台）时**先查后插必须在同一把锁内**：
+    // 否则两个线程都 miss → 都 parse → 后插者的 Arc 覆盖前者，先插线程却返回自己的
+    // `parsed` ⇒ 「同 key 的热 open 复用同一份 Arc」不成立（真机单线程也有同样语义：
+    // 缓存里只应有一份权威 Arc）。现在第二个到达者直接拿到权威 Arc，不再覆盖。
+    let mut cache = lock_cache(tbi_cache());
+    if let Some(t) = cache.get(&key) {
+        return Ok(Arc::clone(t));
+    }
+    cache.insert(key, Arc::clone(&parsed));
     Ok(parsed)
 }
 

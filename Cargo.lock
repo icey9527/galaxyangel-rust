@@ -344,6 +344,7 @@ dependencies = [
  "fmt-prm",
  "fmt-rat",
  "fmt-save",
+ "fmt-slg",
  "fmt-tan",
  "fmt-tbl",
  "nametable",

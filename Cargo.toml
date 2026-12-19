@@ -21,6 +21,8 @@ asset-source = { path = "crates/asset-source" }
 nametable = { path = "crates/nametable" }
 fmt-hub = { path = "crates/fmt-hub" }
 fmt-tbl = { path = "crates/fmt-tbl" }
+# SLG（战斗）只读数据层：mpXX / Unit_* / Wepon1 / 机师表 / SPAPARAM / Result / SE / UI（docs/176）。
+fmt-slg = { path = "crates/fmt-slg" }
 fmt-image = { path = "crates/fmt-image" }
 fmt-tan = { path = "crates/fmt-tan" }
 fmt-prm = { path = "crates/fmt-prm" }

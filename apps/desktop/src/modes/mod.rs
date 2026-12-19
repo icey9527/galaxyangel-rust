@@ -41,6 +41,9 @@
 
 pub(crate) mod adv;
 pub(crate) mod plain;
+// SLG（战斗，director type 2）与它的结算画面（type 3）：M1 最小闭环开发占位（docs/177）。
+pub(crate) mod slg;
+pub(crate) mod slg_result;
 
 // 调试专用入口。整块受 `debug-tools` feature 控制：
 //

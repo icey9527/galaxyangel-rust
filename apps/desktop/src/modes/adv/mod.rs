@@ -1566,6 +1566,25 @@ struct AdvScene {
     map: Option<crate::modes::map::MapScene>,
     /// 已出栈、等下一次 `sprites()` / `release_gpu()` 释放 GPU 贴图的地图。
     map_gc: Vec<crate::modes::map::MapScene>,
+    /// ★ `\Exit(2)` → SLG（director type 2）的 **M1 最小闭环开发占位**（docs/177）。
+    ///
+    /// `Some` = 战斗占位在屏：ADV 整帧冻结（`tick` 只推 SLG；`sprites` 只画 SLG；
+    /// `handle` 全部输入归 SLG；`busy` 跟随 `SlgScene::busy()`）。M1 只支持 payload
+    /// `0x0111`（mp01_1_1，#26=OFF → 胜后直回 ADV）与 `0x0121`（mp01_2_1，#26=ON →
+    /// 胜后进 `slg_result` 结算画面）；其它 payload / 缺资源 → 日志 + 退回旧行为
+    /// （留在 ADV 继续取指，不卡死）。**不是原版 1:1**：2D 文本占位画面 + 简化规则。
+    slg: Option<crate::modes::slg::SlgScene>,
+    /// 已出栈、等下一次 `sprites()` / `release_gpu()` 释放 GPU 贴图的 SLG。
+    slg_gc: Vec<crate::modes::slg::SlgScene>,
+    /// ★ `slg_result`（director type 3）的 M1 最小真实数据结算画面（docs/175 §4 / docs/177）：
+    /// `#26=ON` 的关卡胜利后进入；`Some` 时独占画面；ESC/点击 → 淡出 → 按 Exit(2) 快照
+    /// `w101` 回 ADV 下一章。
+    slg_result: Option<crate::modes::slg_result::SlgResultScene>,
+    /// 已退场、等下一次 `sprites()` / `release_gpu()` 释放贴图的结算画面。
+    slg_result_gc: Vec<crate::modes::slg_result::SlgResultScene>,
+    /// `P+0xCC98` 的 196B 结果块（原版 runtime-only：不落盘、LOAD 不清，docs/175 §1.1/§6.2）。
+    /// 我方放在 `AdvScene`（不序列化），M1 只用于交给 [`crate::modes::slg_result::SlgResultScene`]。
+    slg_result_soa: Option<crate::modes::slg::SlgResultSoa>,
     /// ★ `\Exit(5)` 的全屏 eyecatch（场景类型 6，**独立场景替换**语义）。
     ///
     /// 原版 `0x42363F` 对 `n == 5` 写请求 `{type=6, sub=1, stage=1, payload}`；
@@ -2625,6 +2644,11 @@ impl AdvScene {
             param_win_gc: Vec::new(),
             map: None,
             map_gc: Vec::new(),
+            slg: None,
+            slg_gc: Vec::new(),
+            slg_result: None,
+            slg_result_gc: Vec::new(),
+            slg_result_soa: None,
             eyecatch: None,
             eyecatch_gc: Vec::new(),
             movie: None,
@@ -3840,6 +3864,178 @@ impl AdvScene {
     /// `0x40ED80` 读 `map.tbl` 建窗 → `0x410660` 读 `tbi_%02d.tbl` 筛行。
     /// 这里只读真资产 + 图像头（无 GPU），失败时**明确日志并返回 false**；调用方会在
     /// 同一帧继续 `advance()`（退回旧的「留在 ADV 继续取指」行为，绝不卡死）。
+    // -----------------------------------------------------------------------
+    // ★ `\Exit(2)` → SLG（director type 2）M1 最小闭环开发占位（docs/177）
+    //
+    // 原版链路（docs/175 §7.1）：`\Exit(2)` 写 `{type=2, sub=1, stage=1, payload=w004&0xFFFF}`
+    // → 销毁旧 ADV 节点 → `slg::Init`（payload nibble 拼 `mpXX_Y_Z.tbl`）→ 实时战斗 →
+    // 收尾按 `STAGE #26` 请求 type 3（slg_result）/ 1（ADV）；负 → type 17。
+    //
+    // 我方 M1（**开发占位，不是 1:1**）：
+    // * 驱动层 `Action::Exit{n:2}` 先快照 `(w101, payload)` 并返回 `Advance::Exit{2}`
+    //   （不跳章、不预取后文）。这里取快照起 `SlgScene`（只支持 mp01_1_1 / mp01_2_1）；
+    // * 失败（无资源 / 不支持的 payload / 表坏）→ 日志 + 返回 false，调用方 `advance()`
+    //   继续按 ADV 取指（与 map/eyecatch 的失败回退同形，绝不卡死）；
+    // * 收尾：胜利先 `driver.note_slg_victory`（记录/blob 回写 + VM rebind），把 SoA 存 runtime；
+    //   `Advance` → 按 Exit(2) 快照 `w101` 跳下一章再 `advance()`；
+    //   `Result` → 起 `SlgResultScene`（M1 最小结算画面），退场后再跳章；
+    //   `GameOver` → 原版 type 17：M1 占位复用 `\Exit(4)` 的回标题策略（见下）。
+    // -----------------------------------------------------------------------
+
+    /// `\Exit(2)`：取驱动层快照（`w101` + payload）→ 起 SLG M1 占位子场景。
+    fn start_slg(&mut self) -> bool {
+        let Some((w101, payload)) = self.driver.take_exit_slg_snapshot() else {
+            eprintln!(
+                "  [SLG] \\Exit(2) 到达但没有驱动层快照（不是经 Action::Exit(2) 来的？）—— 留在 ADV 继续取指"
+            );
+            return false;
+        };
+        let Some(assets) = self.assets.as_ref() else {
+            eprintln!(
+                "  [SLG] \\Exit(2)（payload=0x{payload:04X}，w101={w101}）要进 SLG，但没有资源入口 —— 留在 ADV 继续（退回旧行为）"
+            );
+            return false;
+        };
+        match crate::modes::slg::SlgScene::start(assets, payload) {
+            Ok(slg) => {
+                println!(
+                    "  [SLG] \\Exit(2) → SLG M1 开发占位（payload=0x{payload:04X} = w004&0xFFFF；Exit 帧快照 w101={w101}）：\
+                     {}；{} 个我方 / {} 个敌方、计时 {:.0}s；**简化规则占位，非原版 1:1**（docs/177）\n  [SLG] {}",
+                    slg.table_name(),
+                    slg.aw_total(),
+                    slg.ef_total(),
+                    slg.timer_remaining(),
+                    slg.summary()
+                );
+                // 原版此刻旧 ADV 节点已销毁（请求 sub=1）：清掉旧一屏表现，避免收尾回 ADV 时旧画面闪现。
+                self.reset_presentation_for_new_adv_node();
+                self.slg = Some(slg);
+                true
+            }
+            Err(why) => {
+                eprintln!(
+                    "  [SLG] \\Exit(2) payload=0x{payload:04X}（w101={w101}）：{why} —— 留在 ADV 继续取指（退回旧行为，不卡死）"
+                );
+                false
+            }
+        }
+    }
+
+    /// SLG 收尾 → 胜利回写 / 路由（type 1 ADV、type 3 slg_result、type 17 gameover）。
+    fn apply_slg_outcome(&mut self, outcome: crate::modes::slg::SlgOutcome) {
+        let Some(mut slg) = self.slg.take() else {
+            return;
+        };
+        let code = slg.last_code();
+        if let Some(w) = slg.victory_write().cloned() {
+            // docs/175 §8：victory 回写（M1 最小集合）——记录 [9..11] + blob[19]/[21] + VM rebind。
+            self.driver.note_slg_victory(&w);
+            println!(
+                "  [SLG] 胜利回写（M1 最小集合，docs/175 §8）：{} 记录 dword9/10/11 += a_i/b_i；blob[19]+={}、blob[21]+={}；\
+                 P+0xCC98 结果块 count={}（runtime-only，不落盘）",
+                slg.table_name(),
+                w.score_total,
+                w.kill_total,
+                w.soa.count
+            );
+            self.slg_result_soa = Some(w.soa.clone());
+        }
+        println!(
+            "  [SLG] 收尾（code={}）：{}",
+            code.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+            slg.summary().lines().take(1).collect::<String>()
+        );
+        // tick 里没有 Renderer：把 SLG 挪到 gc 队列，下一次 sprites()/release_gpu 释放贴图。
+        self.slg_gc.push(slg);
+        match outcome {
+            crate::modes::slg::SlgOutcome::Advance => {
+                println!(
+                    "  [SLG] → type 1（ADV）：STAGE #26=OFF（mp01_1_1 等）胜利后不走 slg_result；按 Exit(2) 快照 w101 跳下一章"
+                );
+                self.finish_slg_to_next_adv_chapter("type 1");
+            }
+            crate::modes::slg::SlgOutcome::Result => {
+                println!("  [SLG] → type 3（slg_result）：STAGE #26=ON，起 M1 最小结算画面");
+                if !self.start_slg_result() {
+                    eprintln!("  [SLG] slg_result 起不来（见上）—— 跳过结算画面，直接回 ADV（不卡死）");
+                    self.finish_slg_to_next_adv_chapter("type 3 回退");
+                }
+            }
+            crate::modes::slg::SlgOutcome::GameOver => {
+                println!(
+                    "  [SLG] → type 17（gameover）：M1 开发占位——单窗口尚未接入 gameover 场景，\
+                     暂按 \\Exit(4) 的回标题策略交还宿主（ReturnToTitle → 回标题；CleanExit → 干净退出）"
+                );
+                match self.exit4_policy {
+                    Exit4Policy::ReturnToTitle => {
+                        self.title_requested = true;
+                    }
+                    Exit4Policy::CleanExit => {
+                        self.exit_handle.request_exit();
+                    }
+                }
+            }
+        }
+    }
+
+    /// SLG / 结算画面收尾：按 `\Exit(2)` 帧快照 `w101` 跳下一章并取新章首屏（docs/175 §7.2/§7.3）。
+    fn finish_slg_to_next_adv_chapter(&mut self, why: &str) {
+        if self.driver.jump_to_next_chapter_from_slg_snapshot() {
+            println!(
+                "  [SLG] {why}：按 Exit(2) 快照 w101 跳到 {}（驱动 jumps={}），恢复 ADV 取指（新章首屏）",
+                self.driver.script_name(),
+                self.driver.jumps().len()
+            );
+            self.reset_presentation_for_new_adv_node();
+            self.advance();
+        } else {
+            eprintln!(
+                "  [SLG] {why}：按 Exit(2) 快照 w101 跳下一章失败（见上）—— 不再取指（驱动已按既有失败路径置 finished）"
+            );
+        }
+    }
+
+    /// `SlgOutcome::Result`：用 runtime 结果块 + `SaveMirror` 记录/blob 起 M1 最小结算画面。
+    ///
+    /// 失败返回 false（调用方退回直接回 ADV）。`#26=ON` 的图（如 mp01_2_1）才走这里。
+    fn start_slg_result(&mut self) -> bool {
+        let Some(soa) = self.slg_result_soa.clone() else {
+            eprintln!("  [SLG] slg_result：没有 runtime 结果块（P+0xCC98）");
+            return false;
+        };
+        let Some(assets) = self.assets.as_ref() else {
+            eprintln!("  [SLG] slg_result：没有资源入口");
+            return false;
+        };
+        let records = self.driver.save_mirror().trailer_records;
+        let blob = self.driver.save_mirror().blob;
+        match crate::modes::slg_result::SlgResultScene::start(assets, &soa, &records, &blob) {
+            Ok(r) => {
+                println!(
+                    "  [SLG] slg_result（type 3）M1 最小结算画面已起：{}；ESC / 点击 → 退场 → 按快照 w101 回 ADV\n  [SLG] {}",
+                    r.summary().lines().next().unwrap_or(""),
+                    r.summary()
+                );
+                self.slg_result = Some(r);
+                true
+            }
+            Err(why) => {
+                eprintln!("  [SLG] slg_result 启起失败：{why}");
+                false
+            }
+        }
+    }
+
+    /// 结算画面退场完成（`is_done()`）：出栈 → 按 Exit(2) 快照 w101 回 ADV 下一章。
+    fn finish_slg_result(&mut self) {
+        if let Some(r) = self.slg_result.take() {
+            println!("  [SLG] slg_result 退场结束 → 请求 type 1 回 ADV");
+            // tick 里没有 Renderer：挪到 gc 队列，下一次 sprites()/release_gpu 释放贴图。
+            self.slg_result_gc.push(r);
+        }
+        self.finish_slg_to_next_adv_chapter("type 3 → type 1");
+    }
+
     fn start_map(&mut self) -> bool {
         self.start_map_with_block(None, "\\Exit(1)")
     }
@@ -4209,6 +4405,37 @@ impl AdvScene {
         // 宿主随即会整段换回 `GamePhase::Title`（见 `title::windowed_game` 的
         // `PhaseTransition::AdvToTitle`），旧节点此后只被清理。
         if self.title_requested {
+            return;
+        }
+        // ★ `slg_result`（director type 3）在屏：M1 最小结算画面，全屏替换、ADV 整帧冻结（docs/177）。
+        //   停留等输入时 `busy()` 为 false（不空转）；ESC/点击后淡出/退场中 `tick` 推进；
+        //   `is_done()` 后出栈 → 按 Exit(2) 快照 `w101` 回 ADV 下一章（`finish_slg_result`）。
+        if self.slg_result.is_some() {
+            let done = {
+                let r = self
+                    .slg_result
+                    .as_mut()
+                    .expect("刚判过 is_some，这里必有值");
+                r.tick(dt.max(0.0));
+                r.is_done()
+            };
+            if done {
+                self.finish_slg_result();
+            }
+            return;
+        }
+        // ★ SLG（director type 2，M1 最小闭环开发占位，docs/177）在屏：ADV 整帧冻结，
+        //   只推进 SLG；到点 `take_outcome()` → 回写/路由（type 1 / 3 / 17）。
+        //   `SlgScene::busy()` 在形成 outcome 后即 false，所以这里**同一帧**必须把 outcome 取走。
+        if self.slg.is_some() {
+            let outcome = {
+                let slg = self.slg.as_mut().expect("刚判过 is_some，这里必有值");
+                slg.tick(dt.max(0.0));
+                slg.take_outcome()
+            };
+            if let Some(out) = outcome {
+                self.apply_slg_outcome(out);
+            }
             return;
         }
         // ★ `\Movie(n)` 的全屏影片：推进它 / 播完回 ADV（docs/110）。
@@ -4768,6 +4995,27 @@ impl AdvScene {
         if let InputEvent::SkipHeld(held) = event {
             self.skip_held = held;
             self.driver.set_skip_held(held);
+        }
+        // ★ `slg_result`（type 3，M1 最小结算画面）在屏：**所有**输入归它，不穿透给 ADV/map。
+        //   M1 占位交互：ESC（Cancel）/ 点击 → 退场；具体判定在 `SlgResultScene::handle`（docs/177）。
+        if self.slg_result.is_some() {
+            if let Some(r) = self.slg_result.as_mut() {
+                r.handle(event);
+            }
+            return;
+        }
+        // ★ SLG（type 2，M1 最小闭环开发占位）在屏：**所有**输入归 SLG，不穿透给 ADV。
+        //   M1 占位交互：Confirm/Click → 全军攻击（`SlgScene::handle`，非原版输入映射，docs/177）。
+        if self.slg.is_some() {
+            let outcome = {
+                let slg = self.slg.as_mut().expect("刚判过 is_some，这里必有值");
+                slg.handle(event);
+                slg.take_outcome()
+            };
+            if let Some(out) = outcome {
+                self.apply_slg_outcome(out);
+            }
+            return;
         }
         // ★ 舰内游走（map，docs/137）：地图在屏且没有叠菜单时，**所有**输入归地图
         // （PointerMove / PointerDown / PointerUp / 方向键 / Enter / Esc；docs/164：窗口层在松开时
@@ -7266,6 +7514,15 @@ impl AdvScene {
         if self.title_requested {
             return true;
         }
+        // ★ SLG（type 2，M1 开发占位）/ 结算画面（type 3）在屏：与 tick 的两个分支成对（docs/177）。
+        //   SLG：战斗/0.6s 收尾期间 true（到点形成 outcome 后即 false，但 tick 会在同一帧取走并路由）；
+        //   结算画面：停留等输入时 false（不空转），ESC/点击后的淡出/退场期间 true。
+        if let Some(r) = self.slg_result.as_ref() {
+            return r.busy();
+        }
+        if let Some(s) = self.slg.as_ref() {
+            return s.busy();
+        }
         // ★ 全屏 eyecatch 在屏：**只有还在推进时才保活帧循环**（docs/126）。
         //   入场到 fade_in / 淡出到 end_tick 靠 `tick(dt)` 推进，所以那些阶段
         //   `EyecatchScene::busy()` 为 true；但**停在静止帧等按钮时它是 false**
@@ -7409,6 +7666,11 @@ impl AdvScene {
         // ★ 舰内游走（map）在屏：旧 ADV 节点已被销毁，不再问驱动要下一屏（与 tick 的
         // map 早退同一条理由；地图选完事件后由 accept_map_selection 清掉 map 再 advance）。
         if self.map.is_some() {
+            return;
+        }
+        // ★ SLG（type 2，M1 占位）与结算画面（type 3）在屏：ADV 冻结，不向驱动取指
+        //   （与 tick/sprites 的对应分支成对；docs/177）。
+        if self.slg.is_some() || self.slg_result.is_some() {
             return;
         }
         if self.state_ended {
@@ -7605,6 +7867,20 @@ impl AdvScene {
                     return;
                 }
                 println!("  [章节] \\Exit(1) 的 map 起不来（见上），退回旧行为：脚本继续按 ADV 下去");
+                self.advance();
+                return;
+            }
+            if n == 2 {
+                // ★ docs/177：`\Exit(2)` → SLG M1 最小闭环开发占位（原版 director type 2）。
+                // 驱动层的 `Action::Exit{n:2}` 已把 `(w101, payload=w004&0xFFFF)` 快照并直接
+                // 返回 `Advance::Exit{2}`（不跳章、不预取后文）。这里起 `SlgScene` 成功后立刻
+                // `return`：ADV 整帧冻结，由 `tick`/`sprites`/`handle` 的 SLG 分支接管；
+                // 收尾（`apply_slg_outcome`）再按 `STAGE #26` 走 type 1 / type 3 / type 17。
+                // 起不来（无资源 / 不支持的 payload / 表坏）才退回旧行为：日志 + 继续按 ADV 取指。
+                if self.start_slg() {
+                    return;
+                }
+                println!("  [SLG] \\Exit(2) 的 SLG 起不来（见上），退回旧行为：脚本继续按 ADV 下去");
                 self.advance();
                 return;
             }
@@ -7823,6 +8099,13 @@ impl AdvScene {
                 renderer.free_texture(id);
             }
         }
+        // 同上：已退场的 SLG（M1 占位）/ 结算画面（type 3），下一次有 Renderer 时释放自身上传的贴图。
+        for mut s in self.slg_gc.drain(..) {
+            s.release_gpu(renderer);
+        }
+        for mut r in self.slg_result_gc.drain(..) {
+            r.release_gpu(renderer);
+        }
         // 同上：`.rat` 槽在上一批 `tick()` 里淡出到 `Show(0)` / 被替换后挪进 gc 的
         // 场景。即使这一帧在放影片或过场（`build_sprites` 不跑），也先把它们还掉。
         self.rat_layer.flush_gc(renderer);
@@ -7831,6 +8114,22 @@ impl AdvScene {
             for id in card.drain_textures() {
                 renderer.free_texture(id);
             }
+        }
+        // ★ SLG（type 2，M1 开发占位）/ 结算画面（type 3）在屏：**全屏替换** —— 不垫任何 ADV 层
+        //   （底图/对白/立绘/遮罩/菜单/章节卡/参数窗），只画它自己的占位画面 + 指针（docs/177）。
+        if self.slg_result.is_some() || self.slg.is_some() {
+            let mut s = if let Some(r) = self.slg_result.as_mut() {
+                r.sprites(renderer)
+            } else {
+                self.slg
+                    .as_mut()
+                    .expect("刚判过 slg_result/slg 至少一个 is_some")
+                    .sprites(renderer)
+            };
+            if cursor_shown_in_frame(false) && !self.host_draws_cursor {
+                self.push_cursor(&mut s, renderer);
+            }
+            return s;
         }
         let mut sprites = if self.movie.is_some() {
             // ★ 全屏影片在屏：**只画影片**（替换场景画面；不垫 ADV 底图、不叠对白 /
@@ -9848,6 +10147,19 @@ impl AdvScene {
             for id in map.drain_textures() {
                 renderer.free_texture(id);
             }
+        }
+        // ★ SLG（type 2，M1 开发占位）/ 结算画面（type 3）：在屏的 + 已出栈等 GC 的，按各自句柄释放（docs/177）。
+        if let Some(slg) = self.slg.as_mut() {
+            slg.release_gpu(renderer);
+        }
+        for mut slg in self.slg_gc.drain(..) {
+            slg.release_gpu(renderer);
+        }
+        if let Some(res) = self.slg_result.as_mut() {
+            res.release_gpu(renderer);
+        }
+        for mut res in self.slg_result_gc.drain(..) {
+            res.release_gpu(renderer);
         }
         // ★ eyecatch：同样按 `RatScene` 记着的句柄释放（在屏的 + 已播完等 GC 的）。
         if let Some(eye) = self.eyecatch.as_mut() {
@@ -21508,6 +21820,7 @@ mod load_backlog_restore_tests {
     /// `restore_saved_scene` / `advance()`（首屏 = 恢复页）。
     fn scene_after_large_save_load(
         progress: &fmt_save::ProgressSave,
+        assets: Option<assets_source::Assets>,
     ) -> Option<(AdvScene, Vec<String>)> {
         let resume = fmt_save::ResumeState::parse(&progress.record.var2).expect("大档带 var2");
         let script_name = resume.script_name().expect("var2 文件名");
@@ -21554,7 +21867,7 @@ mod load_backlog_restore_tests {
             None,
             driver,
             None, // speakers：名字槽不推；正文行照推（与测试脚本同款最小场景）
-            None,
+            assets,
             None,
             None,
             None,
@@ -21596,7 +21909,7 @@ mod load_backlog_restore_tests {
             let snap = fmt_save::parse_scene_snapshot(&progress.record.var1).expect("var1 61124B");
             let h = &snap.history;
             assert!(h.wrapped, "{name}: 6 份大档都回绕过");
-            let Some((mut scene, page_lines)) = scene_after_large_save_load(&progress) else {
+        let Some((mut scene, page_lines)) = scene_after_large_save_load(&progress, None) else {
                 return;
             };
 
@@ -21772,7 +22085,7 @@ mod load_backlog_restore_tests {
         let snap = fmt_save::parse_scene_snapshot(&patched.record.var1).expect("var1");
         assert_eq!(snap.gcut_mode, 0);
         assert!(!snap.history.slot(30).is_empty(), "history 不受 +9284 改动影响");
-        let Some((mut scene, _lines)) = scene_after_large_save_load(&patched) else {
+        let Some((mut scene, _lines)) = scene_after_large_save_load(&patched, None) else {
             return;
         };
         assert_eq!(scene.effects.cut_mode(), 0, "var1+9284 恢复进 \\gCut 档位");
@@ -21812,7 +22125,16 @@ mod load_backlog_restore_tests {
         else {
             return;
         };
-        let Some((mut scene, restored_lines)) = scene_after_large_save_load(&progress) else {
+        // docs/177：给真资源入口 —— 读档后继续推进会走到 `\Exit(2)`（payload 0x0111 → mp01_1_1）。
+        // 现在它不再直接跳章，而是起 SLG M1 开发占位；下面第 ⑤ 步把这个占位战斗打完
+        // （占位：Confirm/全军攻击 → 约 9.5s 游戏时间后胜），由 `jump_to_next_chapter_from_slg_snapshot`
+        // 按 Exit(2) 快照 w101=104 进下一章并产出「读档后的第二页」。这也顺带钉住
+        // 「真实存档 → Exit(2) → SLG 占位 → 回 ADV 下一章」的接线（不属于原版 1:1 证据）。
+        let Ok(assets) = assets_source::Assets::open_default() else {
+            println!("跳过：没有真实资源入口（Assets::open_default 失败）");
+            return;
+        };
+        let Some((mut scene, restored_lines)) = scene_after_large_save_load(&progress, Some(assets)) else {
             return;
         };
         // ① 刚读档：没有快照（恢复出的 100 行历史全部 NoSnapshot）。
@@ -21910,6 +22232,28 @@ mod load_backlog_restore_tests {
         let mut guard = 0;
         while scene.backlog.snapshot_count() < 3 && guard < 200 {
             scene.advance();
+            // 走到 `\Exit(2)`：起 SLG M1 占位 → 用占位「全军攻击」打完 → 胜后驱动按 Exit 帧
+            // 快照 w101 跳下一章（`apply_slg_outcome` 内会再调 advance()）。
+            if let Some(slg) = scene.slg.as_mut() {
+                slg.issue_all_attack();
+            }
+            if scene.slg.is_some() || scene.slg_result.is_some() {
+                let mut bt = 0;
+                while (scene.slg.is_some() || scene.slg_result.is_some()) && bt < 60 * 120 {
+                    if scene.slg.is_some() {
+                        scene.tick(1.0 / 60.0);
+                    } else if let Some(r) = scene.slg_result.as_mut() {
+                        // `#26=ON` 才会到 Result；mp01_1_1 是 OFF → 这里只做兜底推进。
+                        let _ = r;
+                        break;
+                    }
+                    bt += 1;
+                }
+                assert!(
+                    scene.slg.is_none(),
+                    "Exit(2) 起的 SLG M1 占位应在 120s 游戏时间内打完并回 ADV"
+                );
+            }
             guard += 1;
         }
         assert!(guard < 200, "应能推进到读档后的第二页");
@@ -21946,8 +22290,19 @@ mod load_backlog_restore_tests {
         );
         // ⑥ 回跳后再推进 ⇒ 还是 new2（VM 停在读档后新页的续播行上）。
         let mut guard = 0;
-        while scene.driver.state().lines == new1_lines && guard < 200 {
+        while scene.driver.state().lines == new1_lines && guard < 400 {
             scene.advance();
+            // docs/177：new1 之后是 `\Exit(2)` → SLG M1 占位；和步骤 ⑤ 一样把它打完才会到 new2。
+            if let Some(slg) = scene.slg.as_mut() {
+                slg.issue_all_attack();
+            }
+            if scene.slg.is_some() {
+                let mut bt = 0;
+                while scene.slg.is_some() && bt < 60 * 120 {
+                    scene.tick(1.0 / 60.0);
+                    bt += 1;
+                }
+            }
             guard += 1;
         }
         assert_eq!(
@@ -26641,5 +26996,239 @@ mod script_end_post_close_tests {
             "按住 Ctrl：\\gFade 被跳过之后仍必须取到 \\Exit(4)（title_requested）"
         );
         assert!(!scene.exit_handle.is_requested(), "ReturnToTitle 策略不回进程退出");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// docs/177：`\Exit(2)` → SLG（type 2）M1 最小闭环 **开发占位** + `slg_result`（type 3）
+// 的 AdvScene 接线测试（真 `D:\ga\Dat` 容器；无 `Dat` 时跳过）。
+//
+// ⚠ 这些测试钉住的是 **M1 开发占位** 的接线/资源/回写/路由，不是原版 1:1 行为：
+//   * `SlgScene` 是 2D 文本占位画面 + 简化规则（命中 100%、0.5s/发、伤害=ceil(max_hp/#10) 等）；
+//   * `slg_result` 是真实 `Result.tbl` + `ppscr00.rat` + 真实数字，但 NUM_R/NUM_Y 与 style 等未做；
+//   * `GameOver` 的 type 17 只按 `\Exit(4)` 的回标题策略占位（gameover 场景未接入单窗口）。
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod slg_m1_integration_tests {
+    use super::*;
+
+    fn open_assets() -> Option<assets_source::Assets> {
+        match assets_source::Assets::open_default() {
+            Ok(a) => Some(a),
+            Err(e) => {
+                eprintln!("跳过真资产测试：{e}");
+                None
+            }
+        }
+    }
+
+    /// 合成脚本：先一句「开战前」，随后写 w101/w004 并 `\Exit(2)`；Exit 后还留一句
+    /// 「不该出现」用来验证驱动层在 Exit(2) 当场返回、没有预取后文。
+    fn exit2_script(w101: i64, w004: i64) -> String {
+        format!(
+            "IDS0001:{{\n@1(\nBEFORE\n@@)\nw101 = {w101}\nw004 = {w004}\n\\Exit(2)\n@1(\nNEVER\n@@)\n}}/"
+        )
+    }
+
+    /// 真资源 + 合成脚本的 `AdvScene`（复用 eyecatch 测试的同款构造；`Assets` 不可 Clone）。
+    fn start_exit2_scene(w101: i64, w004: i64) -> Option<AdvScene> {
+        let assets = open_assets()?;
+        let src = exit2_script(w101, w004);
+        Some(super::eyecatch_scene_tests::make_scene_with_assets(&src, assets))
+    }
+
+    /// 推 SLG 占位到收尾（`SlgScene::busy()` 到点即 false；tick 内部同一帧 take_outcome → 路由）。
+    /// 返回消耗的帧数；上限 120s 游戏时间（60fps）。
+    fn tick_slg_until_routed(scene: &mut AdvScene) -> usize {
+        let mut n = 0;
+        while scene.slg.is_some() && n < 60 * 120 {
+            scene.tick(1.0 / 60.0);
+            n += 1;
+        }
+        n
+    }
+
+    /// M1 主验收（mp01_1_1，`STAGE #26=OFF`）：
+    /// `\Exit(2)`（payload 0x0111、Exit 帧 w101=104）→ 起 `SlgScene` → Confirm 全军攻击
+    /// → 约 9.5s 游戏时间后 code 1 胜利 → 0.6s 收尾 → **type 1（ADV）**：记录/blob 回写 +
+    /// VM rebind + `P+0xCC98` runtime 结果块 → 按快照 w101=104 跳 `0140.scn` 并取到首屏
+    /// （不经 slg_result —— 原版 mp01_1_1 的 `#26=OFF`，docs/175 §7.3）。
+    #[test]
+    fn exit_2_real_mp01_1_1_plays_to_advance_and_returns_to_next_chapter() {
+        let Some(mut scene) = start_exit2_scene(104, 273) else { return };
+        let name_before = scene.driver.script_name().to_owned();
+        assert_eq!(scene.driver.state().lines, vec!["BEFORE".to_owned()]);
+        assert!(scene.slg.is_none(), "首屏对白时还没到 \\Exit(2)");
+
+        // 翻过「开战前」→ 取到 \Exit(2) → AdvScene 接住并起 SLG 占位（不跳章、不取「不该出现」）。
+        scene.advance();
+        assert!(scene.slg.is_some(), "\\Exit(2) 必须起 SlgScene（真资源 + payload 0x0111）");
+        assert!(scene.eyecatch.is_none(), "\\Exit(2) 不是 type 6，绝不起 eyecatch");
+        assert_eq!(scene.slg.as_ref().unwrap().table_name(), "mp01_1_1.tbl");
+        assert_eq!(scene.slg.as_ref().unwrap().payload(), 0x0111);
+        assert_eq!(scene.slg.as_ref().unwrap().aw_total(), 6);
+        assert_eq!(scene.slg.as_ref().unwrap().ef_total(), 13);
+        assert_eq!(scene.driver.state().last_exit_n, Some(2));
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["BEFORE".to_owned()],
+            "\\Exit(2) 后旧 ADV 冻结：没有取到尾随的 NEVER"
+        );
+        assert_eq!(scene.driver.script_name(), name_before, "Exit(2) 当场不跳章");
+        assert!(scene.busy(), "SLG 在屏必须保活帧循环");
+        // SLG 在屏时 advance() 闸门挡住驱动（不会偷偷取旧脚本后文）。
+        scene.advance();
+        assert_eq!(scene.driver.state().lines, vec!["BEFORE".to_owned()]);
+
+        // 占位交互：Confirm → 全军攻击（slg_result 无关；mp01_1_1 应走 type 1）。
+        scene.handle(InputEvent::Confirm);
+        assert!(scene.slg.is_some());
+        let frames = tick_slg_until_routed(&mut scene);
+        assert!(frames < 60 * 120, "SLG M1 占位应在 120s 游戏时间内打完");
+        assert!(scene.slg.is_none(), "胜利收尾后 SlgScene 应出栈");
+        assert!(scene.slg_result.is_none(), "mp01_1_1 #26=OFF：不得起 slg_result");
+        assert_eq!(scene.slg_gc.len(), 1, "出栈的 SlgScene 进 gc 队列等 Renderer 释放贴图");
+
+        // → 按 Exit(2) 快照 w101=104 跳 0140.scn 并恢复 ADV 取指（新章首屏）。
+        // 合成脚本没有真 0130.scn 写出的全套变量：跳到 0140 后脚本自己继续
+        // （0140→9999→9998），所以这里钉「跳转目标 IDS0104 已发生 + 已离开旧脚本」。
+        assert!(
+            scene.driver.jumps().iter().any(|j| j == "IDS0104"),
+            "type 1：按 Exit(2) 帧快照 w101=104（ID_0104）跳 IDS0104，实际 {:?}",
+            scene.driver.jumps()
+        );
+        assert_ne!(scene.driver.script_name(), name_before);
+        assert!(
+            !scene.driver.state().lines.iter().any(|l| l == "NEVER"),
+            "退出后不应取到 Exit(2) 尾随的 NEVER"
+        );
+
+        // 胜利回写（docs/175 §8 的 M1 最小集合；数来自 SlgScene 的占位结果块）。
+        let m = scene.driver.save_mirror();
+        assert_eq!(m.blob_u32(19), 750, "P+712 累计得分 += score_total 750");
+        assert_eq!(m.blob_u32(21), 6, "P+720 累积击坠 += kill_total 6");
+        for r in 0..5 {
+            let (a, b) = if r == 0 { (750, 6) } else { (0, 0) };
+            assert_eq!(m.record_get(r, 9), a, "record[{r}].dword9 = a_i");
+            assert_eq!(m.record_get(r, 10), a, "record[{r}].dword10 += a_i（原为 0）");
+            assert_eq!(m.record_get(r, 11), b, "record[{r}].dword11 += b_i（原为 0）");
+        }
+        // 镜像 → VM rebind（否则脚本读 w035..w037 还是旧值）。
+        assert_eq!(scene.driver.var("w035"), 750, "w035 ← record[0].dword9");
+        assert_eq!(scene.driver.var("w036"), 750, "w036 ← record[0].dword10");
+        assert_eq!(scene.driver.var("w037"), 6, "w037 ← record[0].dword11");
+        // P+0xCC98 的 196B 结果块是 runtime-only：存在 AdvScene，不是 SaveMirror 的一部分。
+        let soa = scene.slg_result_soa.as_ref().expect("胜利后应有 runtime 结果块");
+        assert_eq!(soa.count, 7);
+        assert_eq!(soa.arr_c, [7, 6, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(soa.arr_f, [875, 750, 0, 0, 0, 0, 0, 0]);
+        let _ = soa.to_bytes();
+    }
+
+    /// M1 路由（mp01_2_1，`STAGE #26=ON`）：\Exit(2)（payload 0x0121）→ SLG 占位胜 →
+    /// **type 3 slg_result**（真 `Result.tbl`/`ppscr00.rat`/真实数字）→ ESC 退场 → 按快照 w101=104
+    /// 回 ADV `0140.scn`。
+    #[test]
+    fn exit_2_real_mp01_2_1_victory_shows_slg_result_then_esc_returns_to_adv() {
+        let Some(mut scene) = start_exit2_scene(104, 289) else { return };
+        let name_before = scene.driver.script_name().to_owned();
+        scene.advance();
+        let slg = scene.slg.as_ref().expect("\\Exit(2) → SlgScene(mp01_2_1)");
+        assert_eq!(slg.table_name(), "mp01_2_1.tbl");
+        assert_eq!(slg.payload(), 0x0121);
+        assert_eq!((slg.aw_total(), slg.ef_total()), (9, 12));
+        assert_eq!(scene.driver.state().last_exit_n, Some(2));
+
+        scene.handle(InputEvent::Confirm); // 占位：全军攻击 → 胜
+        let frames = tick_slg_until_routed(&mut scene);
+        assert!(frames < 60 * 120, "mp01_2_1 占位战应在 120s 游戏时间内打完");
+        assert!(scene.slg.is_none(), "SLG 胜后出栈");
+        assert!(scene.slg_result.is_some(), "#26=ON → 必须起 slg_result（type 3）");
+        assert_eq!(scene.driver.script_name(), name_before, "结算画面期间还没跳章");
+        // 停留等输入：不空转（busy=false），但画面在屏。
+        assert!(!scene.busy(), "slg_result 停在静止画面等 ESC/点击时 busy 必须 false");
+        // 真实数字来自结果块 + 记录 + blob（不是写死样例）：mp01_2_1 占位胜利 a_i=[500,0,0,0,125]。
+        {
+            let r = scene.slg_result.as_ref().unwrap();
+            let cells = r.display_cells();
+            assert_eq!(cells[1][4].trim(), "4", "行 1 累积击坠 = record[0].dword11 = b_i[0] = 4");
+            assert_eq!(cells[5][4].trim(), "1", "行 5 累积击坠 = record[4].dword11 = b_i[4] = 1");
+            assert_eq!(cells[7][4].trim(), "10", "TOTAL 累积击坠 = blob[21](5) + Σrecords(5)");
+            assert_eq!(cells[7][5].trim(), "1250", "TOTAL 累计得分 = blob[19](625) + Σrecords(625)");
+            assert!(r.summary().contains("SLG M1 结算占位"), "summary 必须带 M1 占位标注");
+        }
+        let m = scene.driver.save_mirror();
+        assert_eq!(m.blob_u32(19), 625);
+        assert_eq!(m.blob_u32(21), 5);
+        assert_eq!(m.record_get(0, 9), 500);
+        assert_eq!(m.record_get(4, 9), 125);
+        assert_eq!(m.record_get(4, 11), 1);
+
+        // ESC → 退场（淡出中 busy=true）→ 退场完成 → 按 Exit(2) 快照 w101=104 回 ADV。
+        scene.handle(InputEvent::Cancel);
+        assert!(scene.busy(), "ESC 后 slg_result 退场淡出期间 busy 必须 true");
+        let mut n = 0;
+        while scene.slg_result.is_some() && n < 600 {
+            scene.tick(1.0 / 60.0);
+            n += 1;
+        }
+        assert!(scene.slg_result.is_none(), "退场完成");
+        assert_eq!(scene.slg_result_gc.len(), 1);
+        // 退场 → type 1 → 按 Exit(2) 快照 w101=104 跳 ID_0104（0140.scn）。合成脚本没有真 0130
+        // 写出的全套变量，跳到 0140 后脚本自己继续（0140→9999→9998），所以只钉跳转目标已发生。
+        assert!(
+            scene.driver.jumps().iter().any(|j| j == "IDS0104"),
+            "slg_result 退场 → type 3→1 → 按快照 w101=104 跳 IDS0104，实际 {:?}",
+            scene.driver.jumps()
+        );
+        assert_eq!(scene.driver.state().last_exit_n, Some(2));
+        assert!(scene.slg_result_soa.is_some(), "P+0xCC98 runtime 结果块保留（LOAD 也不清）");
+    }
+
+    /// 回退：不支持的 payload（0x270F）→ `SlgScene::start` Err → 日志 + 留在 ADV 继续取指，
+    /// 不卡死、不伪造 eyecatch/slg_result。
+    #[test]
+    fn exit_2_unsupported_payload_falls_back_to_adv_and_continues() {
+        let Some(assets) = open_assets() else { return };
+        let src = concat!(
+            "IDS0001:{\n@1(\nBEFORE\n@@)\n",
+            "w101 = 104\nw004 = 9999\n\\Exit(2)\n",
+            "@1(\nFALLBACK\n@@)\n}/"
+        );
+        let mut scene = super::eyecatch_scene_tests::make_scene_with_assets(src, assets);
+        let name_before = scene.driver.script_name().to_owned();
+        scene.advance();
+        assert!(scene.slg.is_none(), "不支持的 payload 不得起 SlgScene");
+        assert!(scene.slg_result.is_none());
+        assert!(scene.eyecatch.is_none());
+        assert_eq!(scene.driver.state().last_exit_n, Some(2));
+        assert_eq!(
+            scene.driver.state().lines,
+            vec!["FALLBACK".to_owned()],
+            "退回旧行为：ADV 继续取到 \\Exit(2) 后文"
+        );
+        assert_eq!(scene.driver.script_name(), name_before, "没有按 w101 跳章（旧行为：同块继续）");
+    }
+
+    /// 失败 → type 17（M0 取证：失败请求 17）。M1 占位：按 `\Exit(4)` 的回标题策略交还宿主
+    /// （`AdvScene::new` 默认 CleanExit → request_exit；单窗口外壳 ReturnToTitle → title_requested）。
+    /// 这里只钉 CleanExit 路径 + 不回写胜利结果。
+    #[test]
+    fn exit_2_mp01_1_1_defeat_routes_to_gameover_placeholder_without_victory_writeback() {
+        let Some(mut scene) = start_exit2_scene(104, 273) else { return };
+        scene.advance();
+        assert!(scene.slg.is_some());
+        // 不下令：EF 按初始「攻击 MU100」约 2.6s 打完全部 AW（含 MU103）→ code 7 → GameOver。
+        let mut n = 0;
+        while scene.slg.is_some() && n < 60 * 60 {
+            scene.tick(1.0 / 60.0);
+            n += 1;
+        }
+        assert!(scene.slg.is_none(), "失败收尾后 SlgScene 出栈");
+        assert!(scene.slg_result.is_none(), "失败不得进结算画面");
+        assert!(scene.slg_result_soa.is_none(), "失败不得写结果块");
+        assert!(scene.title_requested || scene.exit_handle.is_requested(), "type 17 占位：交还宿主（回标题/干净退出）");
+        assert_eq!(scene.driver.save_mirror().blob_u32(19), 0, "失败不回写累计得分");
+        assert_eq!(scene.driver.save_mirror().blob_u32(21), 0, "失败不回写累积击坠");
     }
 }

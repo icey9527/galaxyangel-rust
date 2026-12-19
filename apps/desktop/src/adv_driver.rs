@@ -332,6 +332,11 @@ pub enum Advance {
     /// **而不是**把它当 `End` 终止游戏。
     Exit {
         /// `\Exit(n)` 的参数 `n`（1=时间推进 / 2=跨场景移交 / 4=影片收尾回标题 / 5=章节推进）。
+        ///
+        /// M1（docs/175 §7.3）：`n == 2` 此刻**当场**返回（不预取同块尾巴、不跳章），
+        /// 驱动层快照 `(w101, payload)`（[`AdvDriver::take_exit_slg_snapshot`]），
+        /// 由 `AdvScene` 起 `SlgScene`；SLG 收尾后宿主调
+        /// [`AdvDriver::jump_to_next_chapter_from_slg_snapshot`] 再回 ADV 下一章。
         n: u8,
     },
     /// 脚本要播一段影片（`\movie(n)`），**不实现实际播放**。
@@ -1704,6 +1709,23 @@ pub struct AdvDriver {
     /// （第 3 章结束却放 `pescr04`）。所以在这里把 Exit 时的值存下来，
     /// 由 [`Self::take_exit_chapter_snapshot`] 交给 `AdvScene::start_eyecatch`。
     exit_chapter_snapshot: Option<i64>,
+    /// `\Exit(2)` 执行那一刻的快照 `(w101, payload)`（docs/175 §7.3，M1）。
+    ///
+    /// * `w101` = 回 ADV 后的下一剧本号（原版 `P+0x94` / `head28[2]`；`ID_%04d` → `id.tbl`）；
+    /// * `payload` = `w004 & 0xFFFF` 的关卡字（→ `mp<n3><n2>_<n1>_<lo>.tbl`，docs/171 §1.4）。
+    ///
+    /// 每次 `\Exit(2)` 覆盖（连续两次以最后一次为准；单实例不应发生）。
+    /// 由 [`Self::take_exit_slg_snapshot`] **一次性取走**（给 `AdvScene` 起 `SlgScene` 用）；
+    /// `w101` 另存在 `exit_slg_next_script` 里，取 payload 不影响收尾跳章。
+    exit_slg_snapshot: Option<(i64, u16)>,
+    /// `\Exit(2)` 帧的 `w101`（回 ADV 下一剧本号）的留底，供
+    /// [`Self::jump_to_next_chapter_from_slg_snapshot`] 使用（不清 `exit_slg_snapshot`）。
+    ///
+    /// 取 payload 是一次性的；但跳下一章发生在 SLG/结算之后，若 `w101` 与 payload 共用
+    /// 一个一次性字段，调用方先取 payload 后跳章就只剩 live `w101` 可用了（docs/175 §7.2
+    /// 要的正是「用 Exit 帧快照、防 SLG 期间任何写入」）。所以这里单独留一份，直到被
+    /// 收尾跳章消费、或下一次 `\Exit(2)` 覆盖。
+    exit_slg_next_script: Option<i64>,
     /// `\Chapter` / `\ParamWin` 覆盖层三态机的**当前态**（对应原版 `adv+0x134`）。
     ///
     /// 见 [`ChapterStep`]。`advance()` 在碰到 `Action::Chapter` 时把它推到
@@ -1834,6 +1856,8 @@ impl AdvDriver {
             pending_chapter_jump: false,
             last_chapter_jump_n: None,
             exit_chapter_snapshot: None,
+            exit_slg_snapshot: None,
+            exit_slg_next_script: None,
             chapter_step: ChapterStep::Idle,
             scenario,
             assets,
@@ -2147,6 +2171,84 @@ impl AdvDriver {
         self.save_mirror.vm_bindings().into_iter().for_each(|(n, v)| {
             self.vm.set_var(&format!("w{n:03}"), v);
         });
+    }
+
+    /// docs/175 §8：把 [`SaveMirror`]（原版 `SaveData` 的 Rust 镜像）**反向**绑定回 VM 变量表。
+    ///
+    /// # 为什么必须有这一步
+    ///
+    /// 原版里脚本变量 `wNNN` 与 `SaveData` 是同一块内存（`sub_41E490` 每次赋值回落盘位），
+    /// 读档（`sub_41C920`）或 SLG 胜利回写（`sub_417170`）之后，脚本紧接着读 `w035..w037`
+    /// 等看到的就是刚写进去的值。我方 `rt_vm` 的变量表是独立副本 ⇒ 任何**直接改镜像**的
+    /// 路径（[`Self::restore_save_mirror`] 已在内部做等价事、[`Self::note_slg_victory`]）
+    /// 都要调一次本函数，否则脚本读到的还是旧值 —— docs/175 称之为「最易漏的一环」。
+    ///
+    /// 绑定表 = [`SaveMirror::vm_bindings`]（与读档同一套映射：`w004..w023`←快照、
+    /// `w024..w026`←blob[0..3]、`w027..w095`←6×48B 记录、`w098..w102`←head28、
+    /// `w103..w118`←blob[3..19]）。`blob[19..=22]`、记录 `[9..=11]` 中不属于 w 变量
+    /// 镜像的槽不在绑定表内，本函数不会碰它们。
+    ///
+    /// 同时把 `seen` 同步成绑定后的值：下一次 [`Self::sync_save_mirror`] 不会把
+    /// 「刚重绑进 VM 的新值」误当成一次新赋值再重放副作用（记录 `[9..=11]` 是直接写，
+    /// 重放虽幂等，但没有必要）。只写 `wNNN`，不碰 flags / 时钟 / 其它变量。
+    pub(crate) fn rebind_vm_from_save_mirror(&mut self) {
+        let bindings = self.save_mirror.vm_bindings();
+        for &(n, v) in &bindings {
+            self.vm.set_var(&format!("w{n:03}"), v);
+        }
+        for &(n, v) in &bindings {
+            self.save_mirror.seen.insert(n, v);
+        }
+    }
+
+    /// docs/175 §8：SLG 胜利回写（**M1 最小集合**，不逐字段复刻原版 ctx 中间布局）。
+    ///
+    /// `AdvScene` 在 `SlgScene` 判定胜利时调用；写 `SaveMirror` 后立刻
+    /// [`Self::rebind_vm_from_save_mirror`]。
+    ///
+    /// 原版依据 `sub_417170` victory 分支（伪 C 18257-18347，docs/175 §2.1/§3.2/§5.1/§8）：
+    ///
+    /// 1. `P+0x2DC` 的 6×48B 记录：原版循环 **5 次**（`v67 = 0,48,96,144,192`，
+    ///    `v59 = (v67 + 48) < 0xF0` → 第 6 次前退出），只改记录 `0..4`：
+    ///    `dword9 = A_i`（本场得分，**覆盖**）、`dword10 += A_i`（累计得分）、
+    ///    `dword11 += B_i`（累积击坠）；`wrapping_add` 对齐 32 位原版。**记录 5 不改**
+    ///    （真档恒全 0；脚本 w 映射也写不到它的 dword9..11 —— 组 5 的 w082..w088 只覆盖 j=0..6）。
+    /// 2. `P+0x27C` 92B blob：`dword19`（`+0x4C` = 712，TOTAL「累计得分」基数）`+= score_total`；
+    ///    `dword21`（`+0x54` = 720，TOTAL「累积击坠」基数）`+= kill_total`（wrapping）。
+    ///    原版还会写 dword20/22 与 `[1..16]` 窗口值（随后被脚本 w 变量镜像覆盖）——
+    ///    M1 契约只带 `score_total` / `kill_total`，**不逐字段复刻 ctx→P 的中间拷贝**。
+    /// 3. `P+0xCC98` 的 196B 结果 SoA（`w.soa`）：**runtime-only**，由调用方（`AdvScene`）
+    ///    持有并交给 `SlgResultScene`；不进 `SaveMirror`、不落盘（原版 LOAD 也不碰，docs/175 §6.2）。
+    ///    本函数不读它，driver 不保存它。
+    ///
+    /// 进入时先 `sync_save_mirror()`，把 VM 里可能还没并进镜像的 w 变量落好，再做累加。
+    pub(crate) fn note_slg_victory(&mut self, w: &crate::modes::slg::SlgVictoryWrite) {
+        // 先对齐 VM → 镜像（正常流程在 Exit 帧 advance() 末尾已同步；这里防调用方直接写 VM）。
+        self.sync_save_mirror();
+        // ① P+0x2DC：记录 0..4（原版只回写前 5 条；记录 5 不改）。
+        for i in 0..5usize {
+            let a = w.a_i[i];
+            let b = w.b_i[i];
+            let acc_score = self.save_mirror.record_get(i, 10).wrapping_add(a);
+            let acc_kill = self.save_mirror.record_get(i, 11).wrapping_add(b);
+            self.save_mirror.record_put(i, 9, a);
+            self.save_mirror.record_put(i, 10, acc_score);
+            self.save_mirror.record_put(i, 11, acc_kill);
+        }
+        // ② P+0x27C：dword19 (+712) / dword21 (+720) 累加。
+        let score = self.save_mirror.blob_u32(19).wrapping_add(w.score_total);
+        self.save_mirror.put_blob_u32(19, score);
+        let kill = self.save_mirror.blob_u32(21).wrapping_add(w.kill_total);
+        self.save_mirror.put_blob_u32(21, kill);
+        // ③ 镜像 → VM（w035..w037 等立刻可读）。
+        self.rebind_vm_from_save_mirror();
+    }
+
+    /// 测试专用：直接改 [`SaveMirror`]（`note_slg_victory` 单测要预置 `blob[19]/[21]`、
+    /// 记录的旧累计值与非回写字段的哨兵）。
+    #[cfg(test)]
+    pub(crate) fn save_mirror_mut_for_test(&mut self) -> &mut SaveMirror {
+        &mut self.save_mirror
     }
 
     /// 读档后：把 `GAP0` trailer 的 `word`/`byte` 恢复成全局时钟 `AdvState::time_minutes`。
@@ -3021,6 +3123,31 @@ impl AdvDriver {
                         return Ok(Advance::Exit { n: 1 });
                     }
 
+                    // ★ M1（docs/175 §7.3）：`\Exit(2)` = 原版 director type 2（SLG）。
+                    //
+                    // 原版这一刻写 `{type=2, sub=1, stage=1, payload=word[adv+0x25A4]}`
+                    // → `sub=1` 销毁旧 ADV 节点链表（伪 C 4064-4084）⇒ 旧节点不再取指，
+                    // 同块尾巴**不预取**。我方由 `AdvScene` 按 `payload` 起 `SlgScene`；
+                    // 这里像 `n == 1` 一样当场 `return Advance::Exit { n: 2 }`，但**不**
+                    // 置 `pending_chapter_jump`、**不**跳章、**不** `reset_adv_node_state()`。
+                    //
+                    // Exit 帧快照（`w101` = 回 ADV 的下一剧本号；`w004 & 0xFFFF` = 关卡字，
+                    // payload ↔ `adv+0x25A4` 是 docs/171 §1.4 的 B 级结论）：
+                    // 每次 `\Exit(2)` 覆盖；`take_exit_slg_snapshot` 一次性取 payload，
+                    // `w101` 另存 `exit_slg_next_script` 供 SLG 收尾后
+                    // `jump_to_next_chapter_from_slg_snapshot()` 使用。
+                    //
+                    // `last_chapter_jump_n` 不记 2：它只记 `exit_requests_next_chapter`
+                    // （n == 5）判定的直接换章；n == 2 的换章由宿主在 SLG 收尾时兑现。
+                    if exit_requests_slg(n) {
+                        let w101 = self.vm.var("w101");
+                        let payload = (self.vm.var("w004") & 0xFFFF) as u16;
+                        self.exit_slg_snapshot = Some((w101, payload));
+                        self.exit_slg_next_script = Some(w101);
+                        self.pending_exit = None;
+                        return Ok(Advance::Exit { n });
+                    }
+
                     // ★ P0 分支：章节结束 → 跳到 `w101` 记录的下一场景。
                     //
                     // # 为什么读 `w101` 而不是别的
@@ -3070,7 +3197,7 @@ impl AdvDriver {
                     // 我们没有 director 框架 ⇒ 唯一可观察的差别就只剩
                     // 「换到 `w101` 指向的下一份脚本」。
                     //
-                    // # 为什么只让 n ∈ {2,5} 触发（数据说了算）
+                    // # 为什么只有 n == 5 在这里直接换章（数据说了算）
                     //
                     // 全库 107 处 `\exit` 的前置变量统计：
                     //
@@ -3085,11 +3212,17 @@ impl AdvDriver {
                     // 而 79 个 `w101` 值**全部**能在 `id.tbl` 的 800 个键里查到
                     // （`by_number` → `ID_%04d`），跳转目标完全确定。
                     //
-                    // - `n ∈ {2,5}`：脚本明确给了下一份脚本 ⇒ 跳（修 25 条断链）；
+                    // - `n == 5`：脚本明确给了下一份脚本 ⇒ 跳（修 46 处章节断链）。
+                    // - `n == 2`：**M1（docs/175 §7.3）改走 SLG**：上面已当场返回
+                    //   `Advance::Exit { n: 2 }` 并快照 `(w101, payload)`，不在这里直接
+                    //   跳章；SLG/结算收尾后由宿主调 `jump_to_next_chapter_from_slg_snapshot()`
+                    //   按快照 `w101` 回 ADV（25 处数据的 `w101` 写入率 25/25 —— 它仍是
+                    //   「SLG 结束后回 ADV 的落点」，只是不再是 ADV 自己直接跳）。
                     // - `n == 1`：26/26 从未写 `w101`，此时 `w101` 是**上一章的
                     //   残值**（或 0）。拿它跳转等于把玩家丢到不相干的剧本，
                     //   比不跳更糟 ⇒ 保持「继续跑到本文件自然结束」。
-                    //   `n` 对应 director type 5（地图/日程界面），我们没实现。
+                    //   `n` 对应 director type 5（地图/日程界面）；M1 已由 `AdvScene`
+                    //   在上面 `if n == 1` 当场返回 `Exit { n: 1 }` 后起 `MapScene`。
                     // - `n == 4`：`sub_420460` 里唯一有分支的取值，写结局旗标，
                     //   属「播完影片回标题」；两条数据的后文一条是
                     //   `>0000->IDS0001`（回新游戏）、一条直接 `}/`。
@@ -3108,9 +3241,10 @@ impl AdvDriver {
                         // 先交 `Advance::Exit { n: 5 }`，把下一章第一屏暂存 deferred，
                         // 由 eyecatch 淡出后消费（`AdvScene::apply_advance`）。
                         //
-                        // 这是对旧语义「`\Exit` 不终止、继续取指」的**唯一例外**：
-                        // 只有 `n == 5`（type 6 eyecatch 全屏替换）。`n == 2`
-                        // （slg，本仓未实现）及 `n == 1/4` 仍走旧路。
+                        // 这是对旧语义「`\Exit` 不终止、继续取指」的例外之一：
+                        // `n == 5`（type 6 eyecatch 全屏替换）与上面的 `n == 1`（map，
+                        // docs/137）、`n == 2`（SLG，M1，docs/175 §7.3）都各自当场 return；
+                        // 只有 `n == 4` / default 仍走旧路（继续取指，属各自表现层的事）。
                         if n == 5 {
                             // Exit 那一帧的章号（下一章脚本可能马上改写 w098）。
                             self.exit_chapter_snapshot = Some(self.vm.var("w098"));
@@ -3131,9 +3265,13 @@ impl AdvDriver {
                             self.state.last_exit_n = Some(n);
                             return Ok(Advance::End);
                         }
+                        // ★ M1 后 `exit_requests_next_chapter(n)` 只对 n == 5 为真，而
+                        // n == 5 上面的 `if n == 5` 必然 `continue`/`return` —— 这一句
+                        // 目前**不可达**；保留字段/`Action::Finished` 的消费路径只为不动
+                        // 既有诊断 API（`pending_chapter_jump()`，M1 下恒为 false）。
                         self.pending_chapter_jump = true;
                     }
-                    // 不 return：继续取指，脚本照常往下走。
+                    // 不 return：继续取指，脚本照常往下走（n == 3 / 4 / default）。
                 }
                 Action::Finished => {
                     if self.pending_chapter_jump {
@@ -4019,57 +4157,93 @@ impl AdvDriver {
     /// 而我们已经把 `\Exit(5)` 从「必然卡死」变成「可能卡死」——
     /// 必须让人知道**这一次**没救回来，而不是假装修好了。
     fn jump_to_next_chapter(&mut self) {
-        // ① 读 `w101`（脚本写入的下一剧本号）。
+        // `\Exit(5)` 的原行为不变：读 **live** `w101`（脚本写入的下一剧本号）。
         //
         // `vm.var` 对未定义的变量返回 0 —— 那正好是「脚本没写 w101」的
         // 表现（原版 `VM+0x30A0 + 4*N` 槽位初值也是 0）。
         let raw = self.vm.var("w101");
+        self.jump_to_chapter_number(raw, "\\Exit(5)");
+    }
+
+    /// docs/175 §7.3：`\Exit(2)`（SLG，M1）收尾回 ADV 后，按 **Exit 帧快照**的 `w101` 跳下一章。
+    ///
+    /// * 用 `Exit(2)` 那一刻的 `w101`（不是此刻 live `w101`）：SLG / 结算画面期间 VM 的
+    ///   任何写入都不影响回 ADV 的落点（docs/175 §7.2）。快照 w101 在 `Action::Exit`
+    ///   分支留存到 `exit_slg_next_script`，调用方先 [`Self::take_exit_slg_snapshot`]
+    ///   取走 payload 也不会丢（那个访问器只消费 `exit_slg_snapshot`，本函数用留底）。
+    /// * 快照为 `None`（没遇到过 `\Exit(2)`）→ 回退读 live `w101`（与 `\Exit(5)` 同法）。
+    /// * **不清** `exit_slg_snapshot`：payload 仍可由 `take_exit_slg_snapshot()` 取。
+    /// * 成功返回 `true`：VM 已切到新章脚本的目标场景（`script_name()` 已更新、
+    ///   `state.finished == false`），之后调用方 `advance()` 取新章首屏；
+    ///   失败返回 `false`，并按既有失败路径置 `state.finished = true`（日志写明原因）。
+    /// * `last_chapter_jump_n` 仍只由 `\Exit(5)` 写：`n == 2` 不算直接换章（M1 约定）。
+    pub fn jump_to_next_chapter_from_slg_snapshot(&mut self) -> bool {
+        let snap = self
+            .exit_slg_next_script
+            .take()
+            .or_else(|| self.exit_slg_snapshot.map(|(w101, _)| w101));
+        let (raw, source) = match snap {
+            Some(w101) => (w101, "\\Exit(2) SLG 快照"),
+            None => (self.vm.var("w101"), "SLG 无快照，回退活 w101"),
+        };
+        self.jump_to_chapter_number(raw, source)
+    }
+
+    /// [`Self::jump_to_next_chapter`] 的核心：`raw`（剧本号）→ `ID_%04d` → `id.tbl`
+    /// → 读出/解析/装进 VM → 跳到该场景。返回是否真的切了脚本（`jumps` 是否增长）。
+    ///
+    /// `source` 只用于日志，区分来源（`\Exit(5)` 的 live w101 / `\Exit(2)` 的 SLG 快照 /
+    /// 无快照回退）。失败路径与重构前逐条一致：如实打印原因并置
+    /// `state.waiting = false` / `state.finished = true`。
+    fn jump_to_chapter_number(&mut self, raw: i64, source: &str) -> bool {
+        let jumps_before = self.jumps.len();
+        // ① `raw` 是 `w101` 的剧本号。
         if raw <= 0 {
             println!(
-                "  [退出] \\Exit(5) 之后 w101 = {raw}，没有下一场景可跳 —— \
+                "  [退出] {source} 之后 w101 = {raw}，没有下一场景可跳 —— \
                  章节链在此中断（这不是实现 bug，是脚本/存档状态问题）"
             );
             self.state.waiting = false;
             self.state.finished = true;
-            return;
+            return false;
         }
         // `w101` 是 `i64`，剧本号是 `u32`；越界值当无效数据报出来。
         let Ok(number) = u32::try_from(raw) else {
-            println!("  [退出] \\Exit(5) 的 w101 = {raw} 超出剧本号范围，无法跳转");
+            println!("  [退出] {source} 的 w101 = {raw} 超出剧本号范围，无法跳转");
             self.state.waiting = false;
             self.state.finished = true;
-            return;
+            return false;
         };
 
         // ② `ID_%04d` → `id.tbl` → 文件名。
         let Some(table) = self.scenario.as_ref() else {
             println!(
-                "  [退出] \\Exit(5) 需要查 id.tbl 才能把 w101={number} 换成文件名，\
+                "  [退出] {source} 需要查 id.tbl 才能把 w101={number} 换成文件名，\
                  但表没读到 —— 章节链在此中断"
             );
             self.state.waiting = false;
             self.state.finished = true;
-            return;
+            return false;
         };
         let Some(entry) = table.by_number(number).cloned() else {
             println!(
-                "  [退出] \\Exit(5) 的 w101={number} 在 id.tbl 里查不到（ID_{number:04}）\
+                "  [退出] {source} 的 w101={number} 在 id.tbl 里查不到（ID_{number:04}）\
                  —— 章节链在此中断"
             );
             self.state.waiting = false;
             self.state.finished = true;
-            return;
+            return false;
         };
         // 文件名：表里给的是权威值；`resolve_filename` 负责把
         // `01X0.scn` 这种通配符形态换成真实文件名。
         let Some(name) = table.resolve_filename(&entry, "") else {
             println!(
-                "  [退出] \\Exit(5) 的 w101={number} 查到 `{}` 但解析不出文件名",
+                "  [退出] {source} 的 w101={number} 查到 `{}` 但解析不出文件名",
                 entry.filename
             );
             self.state.waiting = false;
             self.state.finished = true;
-            return;
+            return false;
         };
 
         // ③ 读文件、解析、装进 VM，然后跳到该场景。
@@ -4078,12 +4252,13 @@ impl AdvDriver {
         // 但目标场景键用表里的 `CODE`（`IDSxxxx`）而不是 `w101` 的数字。
         let target = entry.code.clone();
         println!(
-            "  [退出] \\Exit(5) → 章节推进：w101={number} → {name} → 场景 {target}"
+            "  [退出] {source} → 章节推进：w101={number} → {name} → 场景 {target}"
         );
         // `trim_end_matches` 返回 `&str`，`jump_to_script` 要的也是 `&str` ——
         // 不能再加 `&`（那会触发 `clippy::needless_borrow`）。
         let file = name.trim_end_matches(".scn");
         self.jump_to_script(file, &target);
+        self.jumps.len() > jumps_before
     }
 
     /// 舰内游走选完事件后的 ADV 起播：**按 28B 的 SCE_ID（而不是 w101）** 查 `id.tbl`。
@@ -4226,9 +4401,36 @@ impl AdvDriver {
     /// 最近一次**被判定为要换章节**的 `\Exit(n)` 的 `n`（粘性，诊断用）。
     ///
     /// `None` = 整条链里还没遇到过会换章节的 `\Exit`。
-    /// 判据见 [`exit_requests_next_chapter`]（`n ∈ {2, 5}`）。
+    /// 判据见 [`exit_requests_next_chapter`]（`n == 5`；M1 起 `\Exit(2)` 走 SLG，
+    /// 不再由 `Action::Exit` 直接换章，所以不记在这里）。
     pub fn last_chapter_jump_n(&self) -> Option<u8> {
         self.last_chapter_jump_n
+    }
+
+    /// `\Exit(2)`（SLG，M1）执行那一刻的快照 `(w101, payload)`；**一次性取走**（取走后 `None`）。
+    ///
+    /// * `w101`：回 ADV 后的下一剧本号（原版 `P+0x94` / `head28[2]`；`ID_%04d` → `id.tbl`）。
+    /// * `payload`：`w004 & 0xFFFF` 的关卡字（→ `mp<n3><n2>_<n1>_<lo>.tbl`，docs/171 §1.4）。
+    ///
+    /// 每次 `\Exit(2)` 覆盖；连续两次以最后一次为准（单实例不应发生）。
+    /// 取走它只清 `exit_slg_snapshot`：收尾后 [`Self::jump_to_next_chapter_from_slg_snapshot`]
+    /// 仍用 Exit 帧的 `w101`（另存留底）。
+    pub fn take_exit_slg_snapshot(&mut self) -> Option<(i64, u16)> {
+        self.exit_slg_snapshot.take()
+    }
+
+    /// 只取 payload（`w004 & 0xFFFF` 的关卡字）的一次性访问器；消费同一个
+    /// `exit_slg_snapshot`（先调它之后 `take_exit_slg_snapshot()` 返回 `None`）。
+    ///
+    /// 与 `take_exit_slg_snapshot` 一样，不影响收尾的
+    /// [`Self::jump_to_next_chapter_from_slg_snapshot`]（w101 另有留底）。
+    pub fn take_exit_slg_payload_snapshot(&mut self) -> Option<u16> {
+        self.exit_slg_snapshot.take().map(|(_, payload)| payload)
+    }
+
+    /// 只读窥视 `\Exit(2)` 快照（不取走；每次 `\Exit(2)` 覆盖）。
+    pub fn exit_slg_snapshot(&self) -> Option<(i64, u16)> {
+        self.exit_slg_snapshot
     }
 
     /// `\Exit(5)` 执行那一刻的章号（`w098`）快照；一次性取走（docs/134）。
@@ -4555,7 +4757,7 @@ fn parse_time_minutes(raw: &str) -> Option<i32> {
     Some(sign * mins)
 }
 
-/// 该 `n` 是否**会让 ADV 换到下一份脚本**（= 读 `w101` 走 `id.tbl`）。
+/// 该 `\Exit(n)` 是否让**驱动层自己**当场换到下一份脚本（= 读 `w101` 走 `id.tbl` → `jump_to_script`）。
 ///
 /// # 判据（机器码 + 全库数据双证）
 ///
@@ -4566,21 +4768,33 @@ fn parse_time_minutes(raw: &str) -> Option<i32> {
 ///
 /// 数据：`w101` 的写入率是按 `n` 分裂的 ——
 ///
-/// | n | 次数 | 同块内写过 `w101` |
-/// |---|---|---|
-/// | 1 | 26 | 0 |
-/// | 2 | 25 | **25** |
-/// | 4 | 2 | 0 |
-/// | 5 | 54 | **54** |
+/// | n | 次数 | 同块内写过 `w101` | 本判据 | 说明 |
+/// |---|---|---|---|---|
+/// | 1 | 26 | 0 | false | map（`AdvScene` 当场收 `Exit{1}` 起 `MapScene`），不跳 `w101` |
+/// | 2 | 25 | **25** | false | **M1：SLG**（[`exit_requests_slg`]）；快照 `(w101, payload)` 后交宿主，SLG 收尾再按快照 `w101` 回 ADV |
+/// | 4 | 2 | 0 | false | 回标题（写结局旗标） |
+/// | 5 | 54 | **54** | **true** | eyecatch 换章：当场读 live `w101` 跳下一章 |
 ///
-/// 所以「有下一份脚本可跳」的只有 `n ∈ {2, 5}`。其余取值的 `w101` 是**残值**，
-/// 拿它跳转会把玩家丢到不相干的剧本上（比不跳更糟）。
+/// M1 之前 `n == 2` 也被这里判成「直接换章」（跳过战斗，修 25 条断链）；
+/// docs/175 §7.3 起 `\Exit(2)` 改为 `Advance::Exit { n: 2 }` + 快照，由宿主在
+/// SLG 收尾后调 [`AdvDriver::jump_to_next_chapter_from_slg_snapshot`]。
+/// 其余取值的 `w101` 是**残值**，拿它跳转会把玩家丢到不相干的剧本上（比不跳更糟）。
 ///
 /// `n == 4` 另有明确语义：`sub_420460` 里唯一有分支的取值，
 /// 写结局旗标（`0x42060A`..`0x42065A` 按 `w004` 置 `game+0x3C` 的位），
 /// 属「影片收尾 → 回标题」，不是换章节。
 pub const fn exit_requests_next_chapter(n: u8) -> bool {
-    matches!(n, 2 | 5)
+    matches!(n, 5)
+}
+
+/// 该 `\Exit(n)` 是否**移交 SLG（director type 2）**（M1，docs/175 §7.3）。
+///
+/// `n == 2`：原版写 `{type=2, sub=1, stage=1, payload=word[adv+0x25A4]}`，旧 ADV 节点
+/// 被销毁。我方 `Action::Exit` 分支当场快照 `(w101, w004 & 0xFFFF)` 并返回
+/// `Advance::Exit { n: 2 }`，由 `AdvScene` 起 `SlgScene`，不再由驱动层直接跳章。
+/// 与 [`exit_requests_next_chapter`] 互斥（两者不会同时为真）。
+pub const fn exit_requests_slg(n: u8) -> bool {
+    n == 2
 }
 
 /// 把 `\Exit(n)` 的 `n` 翻成人话，**只用于调试输出**。
@@ -4589,29 +4803,30 @@ pub const fn exit_requests_next_chapter(n: u8) -> bool {
 ///
 /// | `n` | 全库次数 | director type | 语义 | 本移植 |
 /// |---|---:|---|---|---|
-/// | 1 | 26 | 5 | 时间/日程推进（map）| 不跳（26/26 不写 `w101`）|
-/// | 2 | 25 | 2 | 跨场景移交（slg）| ✅ 跳 `w101` |
+/// | 1 | 26 | 5 | 时间/日程推进（map）| 不跳（现场 `Exit{1}` → `MapScene`）|
+/// | 2 | 25 | 2 | 战斗（slg）| ✅ M1：`Exit{2}` + 快照 `(w101, payload)` → `SlgScene`；收尾后按快照 `w101` 回 ADV |
 /// | 3 | **0**（数据里没有）| 1（= `ja` 默认分支）| — | 同 default |
 /// | 4 | 2 | 8 | 影片收尾 → 回标题 | 不跳（写结局旗标）|
 /// | 5 | 54 | 6 | 章节推进（eyecatch）| ✅ 跳 `w101` |
 ///
-/// # 当前实现状态（2026-12-18，docs/137/109/136）
+/// # 当前实现状态（2026-12-19，M1 docs/175 §7.3；docs/137/109/136）
 ///
 /// | `n` | 本移植当前行为 |
 /// |---|---|
 /// | 1 | ✅ 舰内游走（map）：`\Exit(1)` → `MapScene`，不跳 `w101` |
-/// | 2 | ⚠ SLG **未实现**：仍按 ADV 跳到 `w101` 指向的下一章（跳过战斗） |
+/// | 2 | ✅ M1：`\Exit(2)` → SLG 最小闭环（mp01_1_1 开发占位，非 1:1）；不再直接跳章，SLG 收尾后按快照 `w101` 回 ADV |
 /// | 3 | 数据里 0 次；同 default，继续 ADV |
 /// | 4 | ✅ 影片收尾 → 回标题（title）：写结局旗标并 `ReturnToTitle` |
 /// | 5 | ✅ 跳到 `w101` 下一章并播 eyecatch 过场 |
 ///
-/// 仍未实现的 director 只剩 SLG(type 2)/SLG_RESULT(type 3)/Ending(18) 等
-/// 不在 `\Exit(n)` 五档里的类型（docs/136 §1）；`exit_n_meaning` 的文字
-/// 必须与这里的现状一致，改实现时同步改文案与 `exit_observability_tests`。
+/// 仍未实现的 director：SLG(type 2)/SLG_RESULT(type 3) 目前是 M1 最小闭环（开发占位，
+/// 不是 1:1）；Ending(18) 等不在 `\Exit(n)` 五档里的类型仍未接（docs/136 §1）。
+/// `exit_n_meaning` 的文字必须与这里的现状一致，改实现时同步改文案与
+/// `exit_observability_tests`。
 pub fn exit_n_meaning(n: u8) -> &'static str {
     match n {
         1 => "舰内游走（director 5 / map）—— 已实现（docs/137）：\\Exit(1) → MapScene，选事件写 state[2] 后回 ADV；不跳 w101",
-        2 => "跨场景移交（director 2 / slg）—— SLG 未实现（docs/136 §1.2）：仍按 ADV 跳 w101 指向的下一章（跳过战斗）",
+        2 => "战斗（director 2 / slg）—— 已实现 M1（docs/175 §7.3）：\\Exit(2) → SLG 最小闭环（mp01_1_1 开发占位）；不再直接跳章，SLG 收尾后按快照 w101 回 ADV",
         3 => "default 分支（director 1 / adv）—— 已实现：继续按 ADV 演；数据里 0 次",
         4 => "影片收尾 → 回标题（director 8 / title）—— 已实现（docs/109）：写结局旗标并回标题",
         5 => "章节推进（director 6 / eyecatch）—— 已实现（docs/107）：跳到 w101 下一章并播 eyecatch 过场",
@@ -5293,90 +5508,163 @@ mod tests {
         assert!(d.state().finished, "收尾后 finished 必须为真");
     }
 
+    /// ★ M1（docs/175 §7.3）：`\Exit(2)` 不再直接跳章，而是：
     ///
-    /// # 这条在防什么
+    /// 1. 当场返回 `Advance::Exit { n: 2 }`（不预取同块尾巴 —— 原版此时旧 ADV 节点被销毁）；
+    /// 2. 不置 `pending_chapter_jump`、不写 `last_chapter_jump_n`（只 n == 5 记）、不换脚本/场景；
+    /// 3. 快照 `(w101, w004 & 0xFFFF)` 到 `exit_slg_snapshot`，由 `take_exit_slg_snapshot`
+    ///    一次性取走（给 `AdvScene` 起 `SlgScene`：w101=下一章，payload=关卡字）。
     ///
-    /// `sub_420460` 内部只对 `n == 4` 分支（写结局旗标），`n ∈ {1,2,5}`
-    /// 在那里**完全同构**（都是「快照 + 置闩锁 + 返回 1」）。真正区分
-    /// `n` 的是下一层 `AdvScene::Update` 的 case 15（`0x42363F`），
-    /// 而它只决定 **director 类型**：
+    /// # 原版依据
     ///
-    /// ```asm
-    /// 0042364C  mov eax, [ebp+0x214]                 ; n
-    /// 00423652  dec eax ; cmp eax, 4 ; ja 0x42368D   ; 越界 → ecx = 1
-    /// 00423658  jmp dword ptr [eax*4 + 0x4237A0]     ; n ∈ 1..5
-    /// 0042365F  mov ecx, 5                           ; n=1 → director 5
-    /// 00423666  mov ecx, 2 ; mov ax,[ebp+0x25A4]     ; n=2 → director 2
-    /// 00423676  mov ecx, 6 ; mov ax,[ebp+0x25A4]     ; n=5 → director 6
-    /// 00423686  mov ecx, 8                           ; n=4 → director 8
-    /// ```
+    /// `sub_420460` 内部只对 `n == 4` 分支（写结局旗标），`n ∈ {1,2,5}` 在那里**完全同构**；
+    /// 真正区分 `n` 的是下一层 `AdvScene::Update` 的 case 15（`0x42363F`）：n=1→type 5、
+    /// **n=2→type 2（slg）+ payload=word[ebp+0x25A4]**、n=5→type 6、n=4→type 8。
+    /// 原版 case 15 把旧节点标成不再取指（`[ecx+8]=4`），下一帧 `sub=1` 销毁旧 ADV 节点链表。
+    /// `\Exit(2)` 的 `w101` 写入率 25/25 —— 它仍是 SLG 结束后回 ADV 的落点，但那是
+    /// **SLG 收尾之后**由宿主兑现（`jump_to_next_chapter_from_slg_snapshot`），不是此刻。
     ///
-    /// 下一份**脚本**是另一条链：`sub_42B730`（`0x42B7DC` 判 payload 非 0）
-    /// → `sub_41C250`（`0x41C2C8` 存 `w101` 到 `this+0x5D8`，
-    /// `0x41C34F`/`0x41C35A` 组 `ID_%04d`）→ `id.tbl` 的 `FILENAME`。
-    /// **这条链与 `n` 无关** ⇒ `\Exit(2)` 和 `\Exit(5)` 一样会换章节。
+    /// # 这条测试在挡什么（变异）
     ///
-    /// 数据侧：25 处 `\Exit(2)` 的 `w101` 写入率是 **25/25**。
-    /// 修复前这 25 条章节边全部断在「继续跑完本文件」。
-    ///
-    /// # 构造
-    ///
-    /// 与 `exit_5_jumps_to_w101_chapter` 完全同构，只把 `\Exit(5)` 换成
-    /// `\Exit(2)`。两者的**唯一**差别应当是 director 类型，不是「跳不跳」。
+    /// 删掉 `n == 2` 分支 / 让它走旧的 `pending_chapter_jump` 路径 ⇒ 第 2 次 `advance()`
+    /// 会先把尾巴对白 `AFTER_TAIL` 预取暂存（`w005` 已变 1、`state.lines` 已是尾巴），
+    /// `last_chapter_jump_n` 变 `Some(2)`（有 id.tbl 时还会直接跳走），
+    /// `take_exit_slg_snapshot()` 为 `None` —— 本条立刻转红。
     #[test]
-    fn exit_2_jumps_to_w101_chapter_like_exit_5() {
+    fn exit_2_returns_exit_2_without_jumping_and_snapshots_w101_and_payload() {
         let src = concat!(
             "IDS0001:{\n",
-            "w101 = 2\n",
+            "w101 = 0104\n",
+            "w004 = 0273\n",
+            "@1(\nBEFORE\n@@)\n",
             "\\Exit(2)\n",
+            "w005 = 1\n",
+            "@1(\nAFTER_TAIL\n@@)\n",
             "}/",
         );
         let script = scn_parser::parse(src).expect("应能解析");
         let mut d = AdvDriver::new(script);
         d.start_first().expect("应能启动");
 
+        // 第 1 屏：BEFORE。前置赋值 w101=0104(104) / w004=0273(0x0111) 已执行。
         let a1 = d.advance().expect("应能推进");
+        assert!(matches!(a1, Advance::NextLine), "第 1 屏应当是对白，got {a1:?}");
         assert!(
-            matches!(a1, Advance::Exit { n: 2 }),
-            "应当先报 `Advance::Exit {{ n: 2 }}`，got {a1:?}"
+            d.state().lines.iter().any(|l| l.contains("BEFORE")),
+            "第 1 屏必须是 BEFORE，实际 {:?}",
+            d.state().lines
         );
+        assert_eq!(d.var("w101"), 104, "前提：w101 = 0104");
+        assert_eq!(d.var("w004"), 0x0111, "前提：w004 = 0273 = 0x0111");
+        let scene_before = d.current_scene();
+        let script_before = d.script_name().to_owned();
+        let jumps_before = d.jumps().len();
 
-        // ★ 核心断言：`n == 2` 必须**真的被判据认成「要换章节」**。
-        //
-        // # 为什么必须看 `last_chapter_jump_n`（这是变异测试逼出来的）
-        //
-        // 第一版这条测试只断言「不 Stalled + 收尾成 End」。做变异验证时
-        // 把判据改回 `matches!(n, 5)`（= 修复前的 bug），测试**仍然绿** ——
-        // 因为 `w101 = 2` 在无 `id.tbl` 的环境下本来就查不到，
-        // 无论跳不跳都会以 `End` 收尾。**「没跳」和「跳了但失败」看起来一样。**
-        //
-        // `last_chapter_jump_n` 是粘性的（不会被 `Action::Finished` 消费掉），
-        // 所以它如实记录了「这个 `\Exit` 有没有过判据」。
+        // 第 2 次推进：`\Exit(2)` 当场返回 Exit{2}，不再 continue 取指。
+        let a2 = d.advance().expect("应能推进");
+        assert!(
+            matches!(a2, Advance::Exit { n: 2 }),
+            "`\\Exit(2)` 必须当场返回 Exit{{ n: 2 }}，got {a2:?}"
+        );
+        assert_eq!(d.state().last_exit_n, Some(2), "`last_exit_n` 记 2");
+        assert!(
+            !d.pending_chapter_jump(),
+            "n == 2 不得置 pending_chapter_jump（M1 起没有延迟换章）"
+        );
         assert_eq!(
             d.last_chapter_jump_n(),
-            Some(2),
-            "`\\Exit(2)` 必须被认成「要换章节」。修复前这里只认 `n == 5`，\
-             `last_chapter_jump_n` 会一直是 `None` —— \
-             25 处真实 `\\Exit(2)` 的章节边就是这样断掉的。"
+            None,
+            "n == 2 不算直接换章：last_chapter_jump_n 只记 n == 5"
         );
-
-        // 然后再验「跳不出去也必须收尾，而不是卡死」。
-        let (a2, _events) = advance_skipping_events(&mut d);
-        assert!(
-            !matches!(a2, Advance::Stalled { .. }),
-            "`\\Exit(2)` 之后绝不能 Stalled，got {a2:?}"
-        );
-        assert!(
-            matches!(a2, Advance::End),
-            "w101 查不到表时应当如实收尾（End），而不是卡住；got {a2:?}"
-        );
-        assert!(d.state().finished, "收尾后 finished 必须为真");
-        // 收尾之后粘性记录仍在（它是诊断量，不该被任何流程清掉）
+        assert!(!d.state().finished, "Exit(2) 不是脚本结束");
+        // 未预取：`\Exit(2)` 之后的 `w005 = 1` 与 AFTER_TAIL 都没执行/没取到。
         assert_eq!(
-            d.last_chapter_jump_n(),
-            Some(2),
-            "`last_chapter_jump_n` 是粘性的，收尾后不该丢"
+            d.var("w005"),
+            0,
+            "`\\Exit(2)` 之后的同块指令不得被预取（w005 仍 0）"
         );
+        assert!(
+            !d.state().lines.iter().any(|l| l.contains("AFTER_TAIL")),
+            "`\\Exit(2)` 之后的尾巴对白不得被取到：{:?}",
+            d.state().lines
+        );
+        assert!(
+            d.state().lines.iter().any(|l| l.contains("BEFORE")),
+            "画面状态仍应是 Exit 前的 BEFORE 屏：{:?}",
+            d.state().lines
+        );
+        // 当前脚本 / 场景没被切走。
+        assert_eq!(d.current_scene(), scene_before, "场景不得被切走");
+        assert_eq!(d.script_name(), script_before, "脚本不得被切走（jumps={:?}）", d.jumps());
+        assert_eq!(d.jumps().len(), jumps_before, "不得发生跨脚本跳转");
+
+        // 快照：w101=104（脚本里的 `0104` 是**十进制** 104，`ID_%04d` → `ID_0104`），
+        // payload=0x0111(273；脚本里的 `0273` 是十进制 273)。一次性取走。
+        assert_eq!(
+            d.take_exit_slg_snapshot(),
+            Some((104, 0x0111)),
+            "必须快照 (w101, w004 & 0xFFFF) = (104, 0x0111)"
+        );
+        assert_eq!(d.take_exit_slg_snapshot(), None, "快照是一次性的（取走后 None）");
+        assert_eq!(d.exit_slg_snapshot(), None, "取走后窥视也是 None");
+
+        // 驱动层没跳走，所以再 advance() 从 `\Exit(2)` 的下一条继续：w005 = 1，再到 AFTER_TAIL。
+        let a3 = d.advance().expect("应能推进");
+        assert!(
+            matches!(a3, Advance::NextLine),
+            "`\\Exit(2)` 之后的下一条应当继续在本脚本里执行，got {a3:?}"
+        );
+        assert_eq!(d.var("w005"), 1, "同块后续指令在下一轮才执行");
+        assert!(
+            d.state().lines.iter().any(|l| l.contains("AFTER_TAIL")),
+            "同块尾巴 AFTER_TAIL 在下一轮才被取到：{:?}",
+            d.state().lines
+        );
+        assert_eq!(d.last_chapter_jump_n(), None, "跑完尾巴也仍不是「直接换章」");
+    }
+
+    /// `\Exit(5)` 仍然**直接换章**（M1 没有破坏 n == 5 的旧行为）。
+    ///
+    /// 合成脚本 + 真 `id.tbl`：`w101 = 104` → `ID_0104` → `0140.scn` 的 `IDS0104`。
+    /// 无资源时跳过（与既有真实数据测试同一策略）。
+    #[test]
+    fn exit_5_still_chapter_jumps() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let Ok(table) = crate::modes::adv::scenario::ScenarioTable::load(&assets) else {
+            eprintln!("跳过：读不到 id.tbl");
+            return;
+        };
+        let Some(entry) = table.by_number(104).cloned() else {
+            eprintln!("跳过：id.tbl 里没有 ID_0104");
+            return;
+        };
+        let src = "IDS0001:{\nw101 = 104\n\\Exit(5)\n}/";
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        let a = d.advance().expect("应能推进");
+        assert!(matches!(a, Advance::Exit { n: 5 }), "应当先报 Exit{{5}}，got {a:?}");
+        assert_eq!(d.last_chapter_jump_n(), Some(5), "n == 5 仍记换章");
+        assert!(!d.pending_chapter_jump(), "n == 5 当场兑现，不留 pending");
+        assert!(
+            d.jumps().iter().any(|j| j == &entry.code),
+            "\\Exit(5) 必须仍按 live w101 直接跳到 {}；实际 jumps={:?}",
+            entry.code,
+            d.jumps()
+        );
+        // n == 5 的旧行为是：跳章后 `continue` 继续取指，所以同一次 `advance()` 里可能
+        // 已经在新章里继续走（0140.scn → 9999.scn → 9998.scn 的跨脚本 `>` 链）。
+        // 判据看跳转链是否经过 w101 指向的场景，不要求 script_name 恰好停在 0140.scn。
+        assert!(
+            d.jumps().last().map(String::as_str) != Some("IDS0001"),
+            "已离开原脚本；jumps={:?}",
+            d.jumps()
+        );
+        assert!(!d.script_name().is_empty(), "跳章后 script_name 已设置");
+        assert!(!d.state().finished, "跳转成功不该是 finished");
     }
 
     /// `\Exit(5)` 同样要被认成「要换章节」—— 与上面那条构成对照，
@@ -5421,21 +5709,41 @@ mod tests {
         }
     }
 
-    /// `\Exit(2)` 在**真实数据**里真的能换到 `w101` 指向的脚本。
+    /// 把驱动推进到第一次 `Advance::Exit { n: 2 }`（headless：阻塞 rat 到点即放行，
+    /// 选项选最后一项 —— 与 `run_chain` 同一策略）。返回是否遇到。
+    fn run_until_exit_2(d: &mut AdvDriver, label: &str) -> bool {
+        for _ in 0..2000 {
+            match d.advance() {
+                Ok(Advance::NextLine) => {}
+                Ok(Advance::Choices(opts)) => {
+                    assert!(!opts.is_empty(), "{label}: 选项不该为空");
+                    d.choose(opts.len() - 1).expect("选项下标应有效");
+                }
+                Ok(Advance::Exit { n }) if n == 2 => return true,
+                Ok(Advance::Exit { .. }) => {}
+                // docs/157：阻塞性 `\RatShow(_,1,_)` / `\RatClear(_,1)` 的状态 18 取指冻结。
+                // 这条 headless 驱动测试没有 `.rat` 时间轴 ⇒ 到点即放行。
+                Ok(Advance::RatHold) => d.release_rat_hold(),
+                Ok(Advance::End) => break,
+                Ok(_) => {}
+                Err(e) => panic!("{label}: 推进出错：{e}"),
+            }
+        }
+        false
+    }
+
+    /// `\Exit(2)` 在**真实数据**里：Exit 帧产出 `Exit{2}` + 快照 `(w101, payload)`，
+    /// 此时不跳章；payload 的 nibble 解码对上真实 `mpXX_Y_Z.tbl`；随后按快照跳章能落到
+    /// `w101` 指向的脚本。
     ///
-    /// # 为什么必须有这一条
+    /// 取两处真实 `\Exit(2)`（docs/171 §2.3 的 25 处清单）：
     ///
-    /// 上面那条用构造脚本，只能证明「代码路径通了」。真实数据里
-    /// `\Exit(2)` 的上下文和 `\Exit(5)` 不一样（25 处里有 4 处**不是**
-    /// 本文件最后一个场景，后面还跟着 `>NNNN->IDSxxxx`）——
-    /// 只有端到端跑一遍才能确认「跳过去之后确实到了 w101 那份脚本」。
-    ///
-    /// `1120.scn` 是 `\Exit(2)` 的一处实例：`<9998->IDS3120` 之后
-    /// `w101 = 1103` → `ID_1103` → `1130.scn` 的 `IDS1103`。
+    /// * `0130.scn`：mp01_1_1 入口 —— `w004=0273(0x0111)`、`w101=0104` → `ID_0104` / `0140.scn`；
+    /// * `1120.scn`：`<9998->IDS3120` 之后 —— `w004=4369(0x1111)`、`w101=1103` → `ID_1103` / `1130.scn`。
     ///
     /// 无资源目录时跳过（与既有真实数据测试同一策略）。
     #[test]
-    fn exit_2_reaches_w101_chapter_in_real_data() {
+    fn exit_2_in_real_data_snapshots_w101_and_payload_without_jumping() {
         let Ok(assets) = crate::assets_source::Assets::open_default() else {
             eprintln!("跳过：没有资源目录");
             return;
@@ -5444,80 +5752,171 @@ mod tests {
             eprintln!("跳过：读不到 id.tbl");
             return;
         };
-        // 先从数据确认这处 `\Exit(2)` 的 `w101` 值，再反查文件名 ——
-        // 不硬编码 `1130.scn`（表里 800 条有 40 条不是「取数字拼 .scn」）。
-        let Some(entry) = table.by_number(1103) else {
-            eprintln!("跳过：id.tbl 里没有 ID_1103");
-            return;
-        };
-        assert_eq!(entry.code, "IDS1103", "ID_1103 的 CODE 变了，需重查这条测试");
-        assert_eq!(entry.filename, "1130.scn");
-
-        let Ok(bytes) = assets.read_hash(nametable::filehash("1120.scn")) else {
-            eprintln!("跳过：读不到 1120.scn");
-            return;
-        };
-        let Ok(script) = scn_parser::parse_bytes(&bytes) else {
-            eprintln!("跳过：1120.scn 解析失败");
-            return;
-        };
-
-        let mut d = AdvDriver::new(script);
-        d.start_first().expect("1120.scn 应能启动");
-
-        // 一路推进到出现 `\Exit(2)` 的那次章节跳转。
-        // 上限给足：1120.scn 前面有一整段剧情 + `<9998->IDS3120` 的子程序。
-        let mut saw_exit_2 = false;
-        for _ in 0..2000 {
-            match d.advance() {
-                Ok(Advance::NextLine) => {}
-                Ok(Advance::Choices(opts)) => {
-                    assert!(!opts.is_empty(), "选项不该为空");
-                    // 选最后一项：与 `run_chain` 同一策略（退出型选项在末尾）
-                    d.choose(opts.len() - 1).expect("选项下标应有效");
-                }
-                Ok(Advance::Exit { n }) => {
-                    if n == 2 {
-                        saw_exit_2 = true;
-                        break;
-                    }
-                }
-                // docs/157：阻塞性 `\RatShow(_,1,_)` / `\RatClear(_,1)` 的状态 18 取指冻结。
-                // 这条 headless 驱动测试没有 `.rat` 时间轴 ⇒ 到点即放行（否则永远停在第一条阻塞 rat 上）。
-                Ok(Advance::RatHold) => {
-                    d.release_rat_hold();
-                }
-                Ok(Advance::End) => break,
-                Ok(_) => {}
-                Err(e) => panic!("推进出错：{e}"),
-            }
+        // (脚本, 期望 w101（十进制；脚本写 `0104` = 104）, 期望 payload=w004&0xFFFF,
+        //  期望 mp 表, 期望下一场景 CODE, 期望下一脚本)
+        let cases = [
+            ("0130.scn", 104i64, 0x0111u16, "mp01_1_1.tbl", "IDS0104", "0140.scn"),
+            ("1120.scn", 1103, 0x1111, "mp11_1_1.tbl", "IDS1103", "1130.scn"),
+        ];
+        for (file, want_w101, want_payload, want_mp, want_code, want_scn) in cases {
+            let Ok(bytes) = assets.read_hash(nametable::filehash(file)) else {
+                eprintln!("跳过：读不到 {file}");
+                continue;
+            };
+            let Ok(script) = scn_parser::parse_bytes(&bytes) else {
+                eprintln!("跳过：{file} 解析失败");
+                continue;
+            };
+            let mut d = AdvDriver::new(script);
+            d.start_first().unwrap_or_else(|e| panic!("{file} 应能启动：{e}"));
+            assert!(
+                run_until_exit_2(&mut d, file),
+                "{file} 里应当走到 `\\Exit(2)`，实际没遇到"
+            );
+            // ① Exit 帧：只报告 + 快照，不跳章。
+            assert_eq!(d.state().last_exit_n, Some(2), "{file}: last_exit_n");
+            assert!(!d.pending_chapter_jump(), "{file}: n==2 不得置 pending_chapter_jump");
+            assert_eq!(
+                d.last_chapter_jump_n(),
+                None,
+                "{file}: n==2 不算直接换章（last_chapter_jump_n 只记 n==5）"
+            );
+            assert!(!d.state().finished, "{file}: Exit(2) 不是脚本结束");
+            assert!(
+                d.jumps().last().map(String::as_str) != Some(want_code),
+                "{file}: Exit(2) 当场不得跳章（jumps={:?}）",
+                d.jumps()
+            );
+            // ② 快照：(w101, w004 & 0xFFFF)；一次性取走。
+            assert_eq!(
+                d.take_exit_slg_snapshot(),
+                Some((want_w101, want_payload)),
+                "{file}: Exit(2) 快照必须是 (w101, w004 & 0xFFFF)"
+            );
+            assert_eq!(d.take_exit_slg_snapshot(), None, "{file}: 快照一次性");
+            // ③ payload 的 nibble 解码 → 真实存在的 mp 表（docs/171 §1.4：mp%1d%1d_%1d_%1d.tbl）。
+            let p = u32::from(want_payload);
+            let mp = format!(
+                "mp{:1}{:1}_{:1}_{:1}.tbl",
+                (p >> 12) & 0xF,
+                (p >> 8) & 0xF,
+                (p >> 4) & 0xF,
+                p & 0xF
+            );
+            assert_eq!(mp, want_mp, "{file}: payload nibble 解码");
+            assert!(
+                assets.read_path(&mp).is_ok(),
+                "{file}: 解码出的 {mp} 必须在真实容器里存在（payload 对不上实际 mp 表）"
+            );
+            // ④ 快照 w101 → id.tbl → 下一脚本 / 下一场景（take 过 payload 后仍可用）。
+            let Some(entry) = table.by_number(want_w101 as u32).cloned() else {
+                panic!("{file}: id.tbl 里没有 ID_{want_w101:04}");
+            };
+            assert_eq!(entry.code, want_code, "{file}: ID_{want_w101:04} 的 CODE");
+            assert_eq!(entry.filename, want_scn, "{file}: ID_{want_w101:04} 的 FILENAME");
+            assert!(
+                d.jump_to_next_chapter_from_slg_snapshot(),
+                "{file}: 快照跳章应成功（w101={want_w101} → {}）",
+                entry.filename
+            );
+            assert_eq!(d.script_name(), want_scn, "{file}: 应落到 {want_scn}");
+            let scene = d.current_scene().unwrap_or_default();
+            assert!(
+                scene.ends_with(&format!("#{want_code}")),
+                "{file}: 应落到场景 {want_code}（当前 {scene}）"
+            );
+            assert!(
+                d.jumps().iter().any(|j| j == want_code),
+                "{file}: 跳转链应含 {want_code}，实际 {:?}",
+                d.jumps()
+            );
+            assert!(!d.state().finished, "{file}: 成功跳转后 finished=false");
+            assert_eq!(
+                d.last_chapter_jump_n(),
+                None,
+                "{file}: 快照跳章不等于 n==5 的直接换章（last_chapter_jump_n 保持 None）"
+            );
         }
+    }
+
+    /// 快照跳章用的是 **Exit 帧的 `w101` 快照**，不是此刻 live `w101`；且先 `take`
+    /// 走一次性 payload 不影响它，跳章本身也不清掉 payload 快照。
+    ///
+    /// 构造：`w101 = 0104`（**十进制 104**）、`w004 = 0273`（十进制 273 = 0x0111）、
+    /// `\Exit(2)` → 把 live `w101` 改成 id.tbl 里不存在的诱饵号。若实现偷读 live
+    /// `w101`，会查表失败（返回 false / finished=true）；只有用快照 `104` 才能落到
+    /// `ID_0104` → `0140.scn` 的 `IDS0104`。无资源目录时跳过。
+    #[test]
+    fn slg_snapshot_jump_uses_snapshot_w101_not_live_vm() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let Ok(table) = crate::modes::adv::scenario::ScenarioTable::load(&assets) else {
+            eprintln!("跳过：读不到 id.tbl");
+            return;
+        };
+        let Some(entry) = table.by_number(104).cloned() else {
+            eprintln!("跳过：id.tbl 里没有 ID_0104");
+            return;
+        };
+        assert_eq!(entry.code, "IDS0104", "ID_0104 的 CODE 变了，需重查这条测试");
+        // id.tbl 里不存在的诱饵号（若实现偷读 live w101 → 查表失败 → 返回 false）。
+        let bait = (990u32..=999)
+            .find(|&n| table.by_number(n).is_none())
+            .expect("id.tbl 在 990..=999 里至少应有一个空号");
+        let src = concat!(
+            "IDS0001:{\n",
+            "w101 = 0104\n",
+            "w004 = 0273\n",
+            "\\Exit(2)\n",
+            "}/",
+        );
+        let make_at_exit_2 = || {
+            let script = scn_parser::parse(src).expect("应能解析");
+            let mut d = AdvDriver::new(script);
+            d.start_first().expect("应能启动");
+            let a = d.advance().expect("应能推进");
+            assert!(matches!(a, Advance::Exit { n: 2 }), "应当先报 Exit{{2}}，got {a:?}");
+            d
+        };
+
+        // 顺序 A（真实调用顺序）：先 `take_exit_slg_snapshot()` 取 payload 起 SlgScene，
+        // 再把 live w101 改成诱饵，最后收尾跳章。
+        let mut d = make_at_exit_2();
+        assert_eq!(d.take_exit_slg_snapshot(), Some((104, 0x0111)), "payload 一次性快照");
+        d.set_var("w101", i64::from(bait));
+        assert_eq!(d.var("w101"), i64::from(bait), "live w101 已是诱饵");
         assert!(
-            saw_exit_2,
-            "1120.scn 里应当走到 `\\Exit(2)`（数据里确实有一处），实际没遇到"
+            d.jump_to_next_chapter_from_slg_snapshot(),
+            "必须用 Exit 帧快照 w101=104 跳章成功；偷读 live w101={bait} 会查表失败"
+        );
+        assert_eq!(d.script_name(), entry.filename, "必须落到 ID_0104 的脚本 {}", entry.filename);
+        let scene = d.current_scene().unwrap_or_default();
+        assert!(
+            scene.ends_with(&format!("#{}", entry.code)),
+            "必须落到场景 {}（当前 {scene}）",
+            entry.code
+        );
+        assert!(d.jumps().iter().any(|j| j == &entry.code), "jumps={:?}", d.jumps());
+        assert!(!d.state().finished, "跳转成功不该是 finished");
+        assert_eq!(
+            d.last_chapter_jump_n(),
+            None,
+            "快照跳章不写 last_chapter_jump_n（只 n == 5 记）"
         );
 
-        // 跳到 w101 指向的场景。`Exit` 之后驱动层还要跑完当前场景才会切，
-        // 所以继续推进直到跳转链变长或结束。
-        let before = d.jumps().len();
-        for _ in 0..200 {
-            match d.advance() {
-                Ok(Advance::End) | Ok(Advance::Stalled { .. }) => break,
-                Ok(_) => {}
-                Err(e) => panic!("推进出错：{e}"),
-            }
-            if d.jumps().len() > before {
-                break;
-            }
-        }
-
-        let jumps = d.jumps();
-        assert!(
-            jumps.iter().any(|j| j == "IDS1103"),
-            "`\\Exit(2)`（w101=1103）之后应当跳到 IDS1103（1130.scn），\
-             实际跳转链：{jumps:?}。若为空或停在别的场景，说明 `n == 2` \
-             没触发章节跳转（修复前就是这样：只认 `n == 5`）。"
+        // 顺序 B：不先取 payload 直接跳章 —— 跳章不得消费/清掉 payload 快照。
+        let mut d2 = make_at_exit_2();
+        d2.set_var("w101", i64::from(bait));
+        assert!(d2.jump_to_next_chapter_from_slg_snapshot(), "未取 payload 时同样用快照 w101");
+        assert_eq!(d2.script_name(), entry.filename);
+        assert_eq!(
+            d2.take_exit_slg_snapshot(),
+            Some((104, 0x0111)),
+            "快照跳章不得清掉 payload 快照（take 应仍能取到）"
         );
+        assert_eq!(d2.take_exit_slg_snapshot(), None, "之后仍是一次性");
     }
 
     // ------------------------------------------------- `\Exit` 不终止脚本
@@ -5543,20 +5942,17 @@ mod tests {
     /// 这条测试钉住的就是这个性质：**`\exit` 只消耗自身，不连带消费后面的对白。**
     #[test]
     fn exit_does_not_swallow_the_dialogue_after_it() {
-        // 两段对白中间夹一个 `\Exit(2)`。
+        // 两段对白中间夹一个 `\Exit(3)`（default 分支：数据里 0 次）。
         //
-        // ⚠ 这里**故意用 n=2 而不是 n=5**。
-        //
-        // `n==5` 会走 P0 的章节跳转分支（读 `w101` → 查 id.tbl → 换脚本），
-        // 而本测试要验的是「取指会不会吞对白」这件纯粹的事 ——
-        // 掺进跳转逻辑会让失败原因变得说不清。
-        //
-        // 跳转分支本身由 `exit_5_jumps_to_w101_chapter` 和
-        // `exit_5_reaches_next_chapter_in_real_data` 单独钉。
+        // ⚠ 这里**故意用 n=3**：`n==5` 会走章节跳转（读 `w101` → 查 id.tbl → 换脚本），
+        // `n==1`（map）与 M1 起的 `n==2`（SLG）都在 Action::Exit 当场 return、不预取尾巴；
+        // 本测试要验的是「取指会不会吞对白」这件纯粹的事 —— 只有仍走旧路的 `n==3/4/default`
+        // 才有「继续取指、把下一屏对白作为 deferred 暂存」的行为。
+        // 跳转分支本身由 `exit_5_jumps_to_w101_chapter` / `exit_2_*` 系列单独钉。
         let src = concat!(
             "IDS0001:{\n",
             "@1(\nFIRST\n@@)\n",
-            "\\Exit(2)\n",
+            "\\Exit(3)\n",
             "@1(\nSECOND\n@@)\n",
             "}/",
         );
@@ -5580,19 +5976,19 @@ mod tests {
             "还没走到 `\\Exit`，`last_exit_n` 不该有值"
         );
 
-        // 第 2 次推进：`\Exit(2)` 被消耗。新语义下它会**先报一个**
+        // 第 2 次推进：`\Exit(3)` 被消耗。它会**先报一个**
         // `Advance::Exit` 事件（可观察），真正的对白结果被暂存到下一轮 ——
         // 所以用 `advance_skipping_events` 跳过事件拿内容。
         let (a2, events) = advance_skipping_events(&mut d);
         assert_eq!(
             d.state().last_exit_n,
-            Some(2),
-            "`\\Exit(2)` 的 n 必须被记住"
+            Some(3),
+            "`\\Exit(3)` 的 n 必须被记住"
         );
         assert_eq!(
             events,
-            vec!["Exit(2)".to_owned()],
-            "`\\Exit(2)` 必须报出且只报一次 Exit 事件（新语义：可观察），实际 {events:?}"
+            vec!["Exit(3)".to_owned()],
+            "`\\Exit(3)` 必须报出且只报一次 Exit 事件（新语义：可观察），实际 {events:?}"
         );
 
         // ★ 核心断言：不能被吞到脚本末尾
@@ -5609,7 +6005,7 @@ mod tests {
         );
         assert!(
             !d.state().finished,
-            "`\\Exit(2)` 不该把状态标成 finished（那是 `Action::Finished` 的事）"
+            "`\\Exit(3)` 不该把状态标成 finished（那是 `Action::Finished` 的事）"
         );
     }
 
@@ -5620,14 +6016,16 @@ mod tests {
     /// 而不是等下一次才生效 —— 否则调试输出会落后一屏，看日志时会误判。
     ///
     /// 2026-12-17（docs/137）：原先这里用 `\Exit(1)`；`n == 1` 现在是原版语义的
-    /// map 阻塞入口（`\Exit(1)` 当场返回 `Exit{1}`、同块后续指令属于被销毁的旧节点），
-    /// 所以改用仍然「不换章节、继续取指」的 `\Exit(2)` 钉同一条「同轮写状态」性质。
+    /// map 阻塞入口（`\Exit(1)` 当场返回 `Exit{1}`、同块后续指令属于被销毁的旧节点）。
+    /// 2026-12-19（M1 docs/175 §7.3）：`n == 2` 也改成当场返回 `Exit{2}`（SLG）并快照，
+    /// 同样不预取；所以改用仍然「不换章节、继续取指」的 default 分支 `\Exit(3)` 钉同一条
+    /// 「同轮写状态」性质（`\Exit(4)` 是回标题，也不适合当「纯粹继续取指」的样本）。
     #[test]
     fn exit_n_is_recorded_in_the_same_advance_as_the_next_line() {
         let src = concat!(
             "IDS0001:{\n",
             "@1(\nAAA\n@@)\n",
-            "\\Exit(2)\n",
+            "\\Exit(3)\n",
             "\\Wait(0)\n", // 插一条非对白指令，确认真的是「继续取指」而不是「下一轮才开始」
             "@1(\nBBB\n@@)\n",
             "}/",
@@ -5646,13 +6044,13 @@ mod tests {
         assert!(matches!(adv, Advance::NextLine), "got {adv:?}");
         assert_eq!(
             events,
-            vec!["Exit(2)".to_owned()],
-            "`\\Exit(2)` 必须报出事件，实际 {events:?}"
+            vec!["Exit(3)".to_owned()],
+            "`\\Exit(3)` 必须报出事件，实际 {events:?}"
         );
         assert_eq!(
             d.state().last_exit_n,
-            Some(2),
-            "`\\Exit(2)` 必须与『BBB』在同一轮 advance 里写进状态"
+            Some(3),
+            "`\\Exit(3)` 必须与『BBB』在同一轮 advance 里写进状态"
         );
     }
 
@@ -8075,15 +8473,15 @@ mod dialogue_layout_tests {
 /// | 4 | 2 | 影片收尾 → 回标题 |
 /// | 5 | 54 | 章节推进 |
 ///
-/// 这些 `n` 现在已有各自的落点（1=map、2/5=章节跳转、4=回标题；
-/// 仅 2 的 SLG 画面本身未实现），这里仍保证它们**可观测**：
-/// 从日志就能看出是哪个 `n`，而不是回头翻脚本猜。文案与实现状态
-/// 在 `every_n_has_a_readable_meaning` 里按上表逐项钉住。
+/// 这些 `n` 现在已有各自的落点（1=map、2=SLG M1、5=章节跳转、4=回标题），
+/// 这里仍保证它们**可观测**：从日志就能看出是哪个 `n`，而不是回头翻脚本猜。
+/// 文案与实现状态在 `every_n_has_a_readable_meaning` 里按上表逐项钉住。
 #[cfg(test)]
 mod exit_observability_tests {
     use super::{exit_n_meaning, AdvDriver, AdvState};
     use super::Advance;
     use super::exit_requests_next_chapter;
+    use super::exit_requests_slg;
 
     /// 把脚本跑起来，返回 (最后一次 advance 结果, 驱动)。
     fn run(src: &str) -> (Advance, AdvDriver) {
@@ -8103,18 +8501,18 @@ mod exit_observability_tests {
 
     /// 五个 `n` 都有可读的翻译，且**都如实标注当前实现状态**。
     ///
-    /// # 判据（2026-12-18 更新，docs/165）
-    ///
-    /// 旧版本把 `n ∈ {3,4}` 与超范围都要求「不许含已实现」；现在：
+    /// # 判据（2026-12-19 更新，M1 docs/175 §7.3；前版 docs/165）
     ///
     /// | `n` | 当前实现 | 本测试怎么挡漂移 |
     /// |---|---|---|
     /// | 1 | map（docs/137）| 必须含「已实现」+`map`/`MapScene` |
-    /// | 2 | SLG **未实现**；只按 ADV 跳 `w101` 下一章 | 必须含「未实现」+`w101`+`ADV`，且不含「已实现」 |
+    /// | 2 | SLG **M1 已实现**（mp01_1_1 开发占位，非 1:1）：`Exit{2}` + 快照 `(w101,payload)`，收尾后按快照 `w101` 回 ADV | 必须含「已实现」+`SLG`+`w101`+`ADV`（且不许再写「未实现」） |
     /// | 3 | default ADV（数据 0 次）| 必须含「已实现」/`0 次` |
     /// | 4 | 回标题（docs/109）| 必须含「已实现」+`标题`，不许再写「未实现」 |
     /// | 5 | eyecatch + 跳 `w101`（docs/107）| 必须含「已实现」+`eyecatch` |
     ///
+    /// 判据集合（M1）：`exit_requests_next_chapter(n)` 只在 `n == 5` 为真（驱动层直接跳章）；
+    /// `exit_requests_slg(n)` 只在 `n == 2` 为真（移交 SLG）。两者互斥。
     /// 改实现却没改文案、或没实现却写「已实现」，都会立刻红。
     #[test]
     fn every_n_has_a_readable_meaning() {
@@ -8126,9 +8524,9 @@ mod exit_observability_tests {
                 "n={n} 的翻译必须如实标注实现状态，实际: {m}"
             );
         }
-        // n ∈ {1,3,4,5} 的 director 路径都已实现（1=map / 3=default ADV /
-        // 4=title / 5=eyecatch），文案必须说「已实现」；旧文案里的「未实现」已过时。
-        for n in [1u8, 3, 4, 5] {
+        // n ∈ {1,2,3,4,5} 的路径都已实现（1=map / 2=SLG M1 / 3=default ADV /
+        // 4=title / 5=eyecatch），文案必须说「已实现」。
+        for n in [1u8, 2, 3, 4, 5] {
             assert!(
                 exit_n_meaning(n).contains("已实现"),
                 "n={n} 已实现，文案必须如实标注；实际: {}",
@@ -8150,24 +8548,38 @@ mod exit_observability_tests {
             "n=5 必须说明 eyecatch；实际: {}",
             exit_n_meaning(5)
         );
-        // n == 2：章节跳转（w101 → ADV 下一章）仍可用，但原版 director type 2
-        // 是 SLG，本仓没实现——文案必须写明「未实现」，不许声称已实现。
+        // n == 2：M1 起是 SLG（director type 2）最小闭环：不再直接跳章，
+        // 收尾后按 Exit 帧快照的 w101 回 ADV。文案必须如实写明「已实现」+「SLG」，
+        // 并说清不再是旧行为（仍写 w101 / ADV 落点，但由 SLG 收尾兑现）。
         let m2 = exit_n_meaning(2);
         assert!(
-            m2.contains("未实现") && m2.contains("w101") && m2.contains("ADV"),
-            "n=2 必须写明 SLG 未实现、仍按 ADV 跳 w101；实际: {m2}"
+            m2.contains("已实现") && m2.contains("SLG") && m2.contains("w101") && m2.contains("ADV"),
+            "n=2 必须写明 SLG M1 已实现、收尾后按快照 w101 回 ADV；实际: {m2}"
         );
         assert!(
-            !m2.contains("已实现"),
-            "n=2 的 SLG 尚未实现，文案不许声称「已实现」；实际: {m2}"
+            !m2.contains("未实现"),
+            "n=2 的 SLG M1 已实现，文案不许再写「未实现」；实际: {m2}"
         );
-        // `exit_requests_next_chapter` 是唯一判据，钉住它的取值集合：
+        assert!(
+            m2.contains("不再直接跳章"),
+            "n=2 必须说明不再直接跳章（M1 契约）；实际: {m2}"
+        );
+        // 判据集合：`exit_requests_next_chapter` 只含 5；`exit_requests_slg` 只含 2。
         // 改 `exit_n_meaning` 的文案而忘了改判据（或反过来）会立刻红。
         for n in 0u8..=8 {
             assert_eq!(
                 exit_requests_next_chapter(n),
-                n == 2 || n == 5,
-                "n={n} 的 `exit_requests_next_chapter` 与文档约定不符"
+                n == 5,
+                "n={n} 的 `exit_requests_next_chapter` 与文档约定不符（M1 起只含 5）"
+            );
+            assert_eq!(
+                exit_requests_slg(n),
+                n == 2,
+                "n={n} 的 `exit_requests_slg` 与文档约定不符（只含 2）"
+            );
+            assert!(
+                !(exit_requests_next_chapter(n) && exit_requests_slg(n)),
+                "n={n} 不得同时被判成「直接换章」和「SLG 移交」"
             );
         }
     }
@@ -8449,8 +8861,9 @@ mod playability_e2e_tests {
                 Ok(Advance::Transition { .. }) | Ok(Advance::Wait { .. }) => run = 0,
                 Ok(Advance::Exit { n }) => {
                     // 用 `exit_requests_next_chapter` 而不是硬编码 `n == 5`：
-                    // 它会换章节的取值是 `{2, 5}`（见该函数的文档），
-                    // 只数 `n == 5` 会漏掉 25 处 `\exit(2)`。
+                    // M1（docs/175 §7.3）起它的取值集合只有 `{5}`（驱动层直接换章）；
+                    // `n == 2` 是 SLG 移交（`exit_requests_slg`），SLG 收尾后由宿主按快照
+                    // w101 调 `jump_to_next_chapter_from_slg_snapshot()` 换章 —— 不在这里数。
                     if exit_requests_next_chapter(n) {
                         r.chapter_switches += 1;
                     }
@@ -10374,4 +10787,342 @@ mod play_se_arg_tests {
         assert_eq!(d.snapshot_tail(), [5, 2]);
     }
 
+}
+
+/// docs/175 §8：SLG 胜利回写 `note_slg_victory` + 「镜像 → VM」rebind 的驱动层单元测试。
+///
+/// M1 最小契约（不逐字段复刻原版 ctx 中间布局）：
+/// * `P+0x2DC` 记录 `0..4`：`dword9 = A_i`（本场，覆盖）、`dword10 += A_i`、`dword11 += B_i`；
+///   **记录 5 不改**（原版 victory 的循环只跑 5 次：伪 C 18315-18347，`v67 = 0,48,96,144,192`，
+///   退出条件 `v59 = (v67 + 48) < 0xF0`；docs/175 §3.2「记录 5 不改」）。
+/// * `P+0x27C` blob：`dword19 (+712) += score_total`、`dword21 (+720) += kill_total`（wrapping）。
+/// * `P+0xCC98`（`soa`）是 runtime-only：不进 `SaveMirror`（driver 不保存它；由 `AdvScene` 持有）。
+/// * 回写后 rebind 到 VM：`w035..w037`（组 0）/ `w046..w048`（组 1）… 立刻可读新值；
+///   再 `sync_save_mirror()` / `advance()` 不会把写回覆盖或重复累加。
+#[cfg(test)]
+mod slg_victory_writeback_tests {
+    use super::AdvDriver;
+    use crate::modes::slg::{SlgResultSoa, SlgVictoryWrite};
+
+    fn driver(src: &str) -> AdvDriver {
+        let script = scn_parser::parse(src).expect("合成脚本应能解析");
+        let mut d = AdvDriver::new(script);
+        d.start_first().expect("应能启动");
+        d
+    }
+
+    /// 已知 SoA（只用来确认 `soa` 不会溜进 `SaveMirror`；driver 不保存它）。
+    fn sample_soa() -> SlgResultSoa {
+        SlgResultSoa {
+            count: 7,
+            arr_a: [3, 1, 2, 1, 1, 1, 1, 0],
+            arr_b: [0, 1, 0, 1, 1, 1, 1, 0],
+            arr_c: [5, 2, 0, 1, 0, 1, 0, 0],
+            arr_d: [100, 200, 0, 300, 0, 400, 0, 0],
+            arr_e: [50, 60, 0, 70, 0, 80, 0, 0],
+            arr_f: [150, 260, 0, 370, 0, 480, 0, 0],
+        }
+    }
+
+    fn u32_field(bytes: &[u8; 48], j: usize) -> u32 {
+        let o = j * 4;
+        u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+    }
+
+    /// 主测试：脚本赋值给记录 0/1 的旧累计值打底 → 其余字段放哨兵 → `note_slg_victory`
+    /// → 精确检查改了什么、没改什么、VM 镜像变量是否立刻同步、再同步不覆盖。
+    #[test]
+    fn note_slg_victory_writes_back_records_blob_and_rebinds_vm() {
+        // 用真实脚本赋值给记录 0/1 的旧值打底（走 vm → 镜像的正常路径）。
+        let src = concat!(
+            "IDS0001:{\n",
+            "w027 = 42\n",  // rec0 r[0]（非回写字段，哨兵）
+            "w035 = 7\n",   // rec0 r[9] 本场（会被 A_0=10 覆盖）
+            "w036 = 100\n", // rec0 r[10] 累计（+= A_0）
+            "w037 = 10\n",  // rec0 r[11] 累积击坠（+= B_0）
+            "w039 = 5\n",   // rec1 r[2]（非回写字段，哨兵）
+            "w046 = 8\n",   // rec1 r[9] 本场（会被 A_1=20 覆盖）
+            "w047 = 200\n", // rec1 r[10] 累计（+= A_1）
+            "w048 = 20\n",  // rec1 r[11] 累积击坠（+= B_1）
+            "@1(\nX\n@@)\n",
+            "}/",
+        );
+        let mut d = driver(src);
+        let a = d.advance().expect("推进");
+        assert!(matches!(a, super::Advance::NextLine), "第 1 屏应当是对白，got {a:?}");
+        assert_eq!(d.save_mirror().record_get(0, 9), 7, "前提：脚本 w035 → rec0 r[9]");
+        assert_eq!(d.save_mirror().record_get(0, 10), 100, "前提：脚本 w036 → rec0 r[10]");
+        assert_eq!(d.save_mirror().record_get(0, 11), 10, "前提：脚本 w037 → rec0 r[11]");
+        assert_eq!(d.save_mirror().record_get(1, 9), 8, "前提：脚本 w046 → rec1 r[9]");
+        assert_eq!(d.save_mirror().record_get(1, 10), 200, "前提：脚本 w047 → rec1 r[10]");
+        assert_eq!(d.save_mirror().record_get(1, 11), 20, "前提：脚本 w048 → rec1 r[11]");
+
+        // 预置：blob 全字节哨兵 + dword19/21 已知初值；其它记录字段/记录 5 也放哨兵。
+        {
+            let m = d.save_mirror_mut_for_test();
+            for i in 0..92usize {
+                m.blob[i] = (i as u8).wrapping_mul(3).wrapping_add(1);
+            }
+            m.put_blob_u32(19, 1000);
+            m.put_blob_u32(21, 50);
+            m.put_blob_u32(20, 0xDEAD_BEEF); // 非 M1 回写字段，不许动
+            m.put_blob_u32(22, 0x0BAD_F00D); // 非 M1 回写字段，不许动
+            for g in 0..6usize {
+                for j in 0..12usize {
+                    // 记录 0..4 的 dword9..11 是回写字段：保留记录 0/1 上面已知初值，
+                    // 记录 2..4 保持默认 0（预期 old_acc/old_kill = 0）；记录 0 的 dword0
+                    // （w027=42）与记录 1 的 dword2（w039=5）是脚本写的非回写字段，也保留；
+                    // 其它槽一律哨兵。
+                    if (g < 5 && matches!(j, 9 | 10 | 11))
+                        || (g == 0 && j == 0)
+                        || (g == 1 && j == 2)
+                    {
+                        continue;
+                    }
+                    m.record_put(
+                        g,
+                        j,
+                        0x1000_0000u32
+                            .wrapping_add((g as u32) << 16)
+                            .wrapping_add((j as u32) << 8)
+                            .wrapping_add(0x5A),
+                    );
+                }
+            }
+            // 记录 5（第 6 条）的 dword9..11 也放可辨认的非零哨兵：原版不改它。
+            m.record_put(5, 9, 0x5555_0009);
+            m.record_put(5, 10, 0x5555_0010);
+            m.record_put(5, 11, 0x5555_0011);
+        }
+        let before_blob = d.save_mirror().blob;
+        let before_records = d.save_mirror().trailer_records;
+
+        let w = SlgVictoryWrite {
+            soa: sample_soa(),
+            a_i: [10, 20, 30, 40, 50],
+            b_i: [1, 2, 3, 4, 5],
+            score_total: 150,
+            kill_total: 15,
+        };
+        d.note_slg_victory(&w);
+
+        // ① 记录 0..4：dword9 = A_i（覆盖）、dword10 += A_i、dword11 += B_i。
+        let old_acc = [100u32, 200, 0, 0, 0];
+        let old_kill = [10u32, 20, 0, 0, 0];
+        for i in 0..5usize {
+            assert_eq!(
+                d.save_mirror().record_get(i, 9),
+                w.a_i[i],
+                "rec{i}.dword9 = A_{i}（本场得分，覆盖）"
+            );
+            assert_eq!(
+                d.save_mirror().record_get(i, 10),
+                old_acc[i].wrapping_add(w.a_i[i]),
+                "rec{i}.dword10 = 旧累计 + A_{i}"
+            );
+            assert_eq!(
+                d.save_mirror().record_get(i, 11),
+                old_kill[i].wrapping_add(w.b_i[i]),
+                "rec{i}.dword11 = 旧累积击坠 + B_{i}"
+            );
+        }
+        // 记录 5 整条 48B 不变（原版循环 5 次；a_i/b_i 只有 5 个元素）。
+        assert_eq!(
+            &d.save_mirror().trailer_records[5][..],
+            &before_records[5][..],
+            "记录 5（第 6 条）原版 victory 不改 —— dword9..11 的哨兵必须原样保留"
+        );
+        assert_eq!(d.save_mirror().record_get(5, 9), 0x5555_0009, "record5.dword9 不被清零");
+        assert_eq!(d.save_mirror().record_get(5, 10), 0x5555_0010, "record5.dword10 不变");
+        assert_eq!(d.save_mirror().record_get(5, 11), 0x5555_0011, "record5.dword11 不变");
+        // 逐字段比对：只有记录 0..4 的 dword9/10/11 变了，其它 dword 一个都没动。
+        for g in 0..6usize {
+            for j in 0..12usize {
+                let now = u32_field(&d.save_mirror().trailer_records[g], j);
+                let was = u32_field(&before_records[g], j);
+                if g < 5 && matches!(j, 9 | 10 | 11) {
+                    assert_ne!(now, was, "rec{g}.dword{j} 应当被回写（哨兵/旧值 != 新值）");
+                } else {
+                    assert_eq!(now, was, "rec{g}.dword{j} 不属于 M1 回写字段，必须不变");
+                }
+            }
+        }
+
+        // ② blob：只有 dword19 (+712) 与 dword21 (+720) 累加；其余字节不动。
+        assert_eq!(d.save_mirror().blob_u32(19), 1000 + 150, "blob dword19 (+712) += score_total");
+        assert_eq!(d.save_mirror().blob_u32(21), 50 + 15, "blob dword21 (+720) += kill_total");
+        assert_eq!(d.save_mirror().blob_u32(20), 0xDEAD_BEEF, "blob dword20 不在 M1 回写范围");
+        assert_eq!(d.save_mirror().blob_u32(22), 0x0BAD_F00D, "blob dword22 不在 M1 回写范围");
+        for i in 0..92usize {
+            let is_touched = (76..80).contains(&i) || (84..88).contains(&i);
+            if !is_touched {
+                assert_eq!(
+                    d.save_mirror().blob[i],
+                    before_blob[i],
+                    "blob[{i}] 不属于 M1 回写字段，必须不变"
+                );
+            }
+        }
+
+        // ③ 镜像 → VM rebind：每组的 w035+11i / w036+11i / w037+11i 立刻是新值。
+        for i in 0..5usize {
+            assert_eq!(
+                d.var(&format!("w{:03}", 35 + 11 * i)),
+                i64::from(w.a_i[i]),
+                "组 {i}: w{:03} = rec{i}.dword9（本场得分）",
+                35 + 11 * i
+            );
+            assert_eq!(
+                d.var(&format!("w{:03}", 36 + 11 * i)),
+                i64::from(old_acc[i].wrapping_add(w.a_i[i])),
+                "组 {i}: w{:03} = rec{i}.dword10（累计得分）",
+                36 + 11 * i
+            );
+            assert_eq!(
+                d.var(&format!("w{:03}", 37 + 11 * i)),
+                i64::from(old_kill[i].wrapping_add(w.b_i[i])),
+                "组 {i}: w{:03} = rec{i}.dword11（累积击坠）",
+                37 + 11 * i
+            );
+        }
+        // 其它映射也一起重绑：w027 ← rec0 r[0]=42、w039 ← rec1 r[2]=5、w038 ← rec1 r[0]（哨兵）。
+        assert_eq!(d.var("w027"), 42, "w027 ← rec0.dword0（脚本写的值经镜像）");
+        assert_eq!(d.var("w039"), 5, "w039（组 1 j=1）← rec1.dword2");
+        assert_eq!(
+            d.var("w038"),
+            i64::from(u32_field(&before_records[1], 0)),
+            "w038 ← rec1.dword0（非回写字段，也从镜像重绑）"
+        );
+        let want_w103 = u32::from_le_bytes([
+            before_blob[12],
+            before_blob[13],
+            before_blob[14],
+            before_blob[15],
+        ]);
+        assert_eq!(d.var("w103"), i64::from(want_w103), "w103 ← blob dword3（blob[3..19] 映射）");
+        let want_w104 = u32::from_le_bytes([
+            before_blob[16],
+            before_blob[17],
+            before_blob[18],
+            before_blob[19],
+        ]);
+        assert_eq!(d.var("w104"), i64::from(want_w104), "w104 ← blob dword4（非回写字段）");
+    }
+
+    /// 第二次调用继续累加（`dword10/dword11/blob19/blob21` 是 `+=`）；而 `dword9` 是
+    /// 「本场得分」的 `=`（每次覆盖成本场），验证不是全部覆盖或全部累加。
+    #[test]
+    fn note_slg_victory_twice_accumulates() {
+        let mut d = driver("IDS0001:{\n@1(\nX\n@@)\n}/");
+        let w1 = SlgVictoryWrite {
+            soa: sample_soa(),
+            a_i: [10, 20, 30, 40, 50],
+            b_i: [1, 2, 3, 4, 5],
+            score_total: 150,
+            kill_total: 15,
+        };
+        let w2 = SlgVictoryWrite {
+            soa: SlgResultSoa::default(),
+            a_i: [1, 2, 3, 4, 5],
+            b_i: [5, 4, 3, 2, 1],
+            score_total: 7,
+            kill_total: 3,
+        };
+        d.note_slg_victory(&w1);
+        assert_eq!(d.save_mirror().record_get(0, 9), 10);
+        assert_eq!(d.save_mirror().record_get(0, 10), 10);
+        assert_eq!(d.save_mirror().record_get(0, 11), 1);
+        assert_eq!(d.save_mirror().blob_u32(19), 150);
+        assert_eq!(d.save_mirror().blob_u32(21), 15);
+        assert_eq!(d.var("w035"), 10);
+        assert_eq!(d.var("w036"), 10);
+        assert_eq!(d.var("w037"), 1);
+
+        d.note_slg_victory(&w2);
+        for i in 0..5usize {
+            assert_eq!(
+                d.save_mirror().record_get(i, 9),
+                w2.a_i[i],
+                "rec{i}.dword9 每次覆盖为本场 A_i（= 不是 +=）"
+            );
+            assert_eq!(
+                d.save_mirror().record_get(i, 10),
+                w1.a_i[i] + w2.a_i[i],
+                "rec{i}.dword10 第二次继续累加"
+            );
+            assert_eq!(
+                d.save_mirror().record_get(i, 11),
+                w1.b_i[i] + w2.b_i[i],
+                "rec{i}.dword11 第二次继续累加"
+            );
+        }
+        assert_eq!(d.save_mirror().blob_u32(19), 150 + 7, "blob dword19 两次累加");
+        assert_eq!(d.save_mirror().blob_u32(21), 15 + 3, "blob dword21 两次累加");
+        // VM 也跟着第二次结果走。
+        for i in 0..5usize {
+            assert_eq!(d.var(&format!("w{:03}", 35 + 11 * i)), i64::from(w2.a_i[i]));
+            assert_eq!(
+                d.var(&format!("w{:03}", 36 + 11 * i)),
+                i64::from(w1.a_i[i] + w2.a_i[i])
+            );
+            assert_eq!(
+                d.var(&format!("w{:03}", 37 + 11 * i)),
+                i64::from(w1.b_i[i] + w2.b_i[i])
+            );
+        }
+        // 第二次之后再 sync 一次也没变（不被覆盖、不重复累加）。
+        d.sync_save_mirror();
+        assert_eq!(d.save_mirror().blob_u32(19), 157);
+        assert_eq!(d.save_mirror().blob_u32(21), 18);
+        assert_eq!(d.save_mirror().record_get(4, 10), 55, "50 + 5");
+        assert_eq!(d.save_mirror().record_get(4, 11), 6, "5 + 1");
+    }
+
+    /// 累加按原版 32 位 `wrapping_add`（不是 debug panic / 不是 saturating）。
+    #[test]
+    fn note_slg_victory_uses_wrapping_u32_accumulators() {
+        let mut d = driver("IDS0001:{\n@1(\nX\n@@)\n}/");
+        {
+            let m = d.save_mirror_mut_for_test();
+            m.record_put(0, 10, u32::MAX - 4);
+            m.record_put(0, 11, u32::MAX - 2);
+            m.put_blob_u32(19, u32::MAX - 9);
+            m.put_blob_u32(21, u32::MAX - 1);
+        }
+        let w = SlgVictoryWrite {
+            soa: SlgResultSoa::default(),
+            a_i: [10, 0, 0, 0, 0],
+            b_i: [5, 0, 0, 0, 0],
+            score_total: 100,
+            kill_total: 3,
+        };
+        d.note_slg_victory(&w);
+        assert_eq!(
+            d.save_mirror().record_get(0, 10),
+            (u32::MAX - 4).wrapping_add(10),
+            "累计得分 += 按 32 位回绕"
+        );
+        assert_eq!(
+            d.save_mirror().record_get(0, 11),
+            (u32::MAX - 2).wrapping_add(5),
+            "累积击坠 += 按 32 位回绕"
+        );
+        assert_eq!(
+            d.save_mirror().blob_u32(19),
+            (u32::MAX - 9).wrapping_add(100),
+            "blob dword19 += 按 32 位回绕"
+        );
+        assert_eq!(
+            d.save_mirror().blob_u32(21),
+            (u32::MAX - 1).wrapping_add(3),
+            "blob dword21 += 按 32 位回绕"
+        );
+        // VM 绑定是 u32 as i64（0..=u32::MAX 非负），回绕后的值照样同步。
+        assert_eq!(
+            d.var("w036"),
+            i64::from((u32::MAX - 4).wrapping_add(10)),
+            "VM w036 拿到回绕后的 32 位值（u32 as i64，不是 i32 符号扩展）"
+        );
+        assert_eq!(d.var("w036"), 5, "u32::MAX-4 + 10 回绕成 5");
+    }
 }

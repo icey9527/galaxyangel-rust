@@ -53,6 +53,8 @@ debug-tools = ["rt-gfx/debug-tools"]
 codepage.workspace = true
 fmt-hub.workspace = true
 fmt-tbl.workspace = true
+# SLG（战斗，M1 开发占位）只读数据层：关卡/单位/武器/机师/结算表解析（docs/176）。
+fmt-slg.workspace = true
 nametable.workspace = true
 fmt-image.workspace = true
 # `.tan` 多帧动画（标题按钮的 `l` 态、ADV 等待点击的 ▼）。

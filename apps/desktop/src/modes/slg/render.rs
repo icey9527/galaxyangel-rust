@@ -1,0 +1,335 @@
+//! SLG M1 **占位画面**（640×480，2D，非 1:1）：深色底 + 两块面板 + 文字 + HP 条。
+//!
+//! 这不是原版 3D 战斗画面（原版 `slg` 是 3D 太空舰队战，见 docs/174 开头）；只是让玩家
+//! 真机进入后能看见「已进入 M1 战斗占位」、谁在打谁、还剩多少 HP/时间、以及按什么键。
+//! 文字用 `fmt-font` 的系统黑体（与 ADV/标题的占位文字层同源）；无字体时仍画色块/HP 条。
+//! 所有文字都标 `M1 开发占位`，不冒充原版 UI。
+
+use fmt_font::render::Canvas;
+use fmt_font::SystemFont;
+
+use super::scene::{order_label, SlgScene, ORDER_ATTACK};
+
+const W: u32 = 640;
+const H: u32 = 480;
+
+const BG: [u8; 4] = [10, 14, 24, 255];
+const TITLE_BG: [u8; 4] = [22, 38, 68, 255];
+const TITLE_UNDERLINE: [u8; 4] = [70, 110, 170, 255];
+const DIVIDER: [u8; 4] = [45, 62, 96, 255];
+const LEFT_PANEL: [u8; 4] = [14, 20, 36, 255];
+const RIGHT_PANEL: [u8; 4] = [15, 19, 33, 255];
+const BAR_BG: [u8; 4] = [42, 48, 64, 255];
+const BAR_AW: [u8; 4] = [80, 220, 125, 255];
+const BAR_EF: [u8; 4] = [220, 110, 90, 255];
+
+const C_TITLE: [u8; 3] = [255, 220, 90];
+const C_CYAN: [u8; 3] = [120, 205, 255];
+const C_TEXT: [u8; 3] = [190, 205, 225];
+const C_DIM: [u8; 3] = [130, 145, 170];
+const C_AW: [u8; 3] = [155, 240, 175];
+const C_EF: [u8; 3] = [255, 175, 145];
+const C_DEAD: [u8; 3] = [165, 100, 105];
+const C_AIMED: [u8; 3] = [255, 215, 95];
+const C_HINT: [u8; 3] = [255, 232, 130];
+
+fn fill_rect(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, rgba: [u8; 4]) {
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w).min(c.width as i32);
+    let y1 = (y + h).min(c.height as i32);
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            let at = ((yy as u32 * c.width + xx as u32) * 4) as usize;
+            if at + 4 <= c.pixels.len() {
+                c.pixels[at..at + 4].copy_from_slice(&rgba);
+            }
+        }
+    }
+}
+
+fn text_width(font: &SystemFont, text: &str) -> i32 {
+    text.chars()
+        .map(|ch| font.advance(ch).round().max(1.0) as i32)
+        .sum()
+}
+
+/// 画一行文字（超宽按像素截断，不越界）。返回结束的 x。
+fn draw_text(
+    canvas: &mut Canvas,
+    font: &SystemFont,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: [u8; 3],
+    max_w: i32,
+) -> i32 {
+    let mut cx = x;
+    for ch in text.chars() {
+        let adv = font.advance(ch).round().max(1.0) as i32;
+        if max_w > 0 && cx - x + adv > max_w {
+            break;
+        }
+        if let Some(bmp) = font.rasterize_supersampled(ch, 1) {
+            canvas.draw_glyph(&bmp, cx, y, color, 1.0);
+        }
+        cx += adv;
+    }
+    cx
+}
+
+fn draw_right(canvas: &mut Canvas, font: &SystemFont, right: i32, y: i32, text: &str, color: [u8; 3]) {
+    let w = text_width(font, text);
+    draw_text(canvas, font, right - w, y, text, color, 0);
+}
+
+fn fmt_mmss(secs: f32) -> String {
+    let s = secs.max(0.0).ceil() as i64;
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+/// 紧凑单行排版（9 个 AW 的 mp01_2_1）用的单字命令标签。
+fn order_char(order: u8) -> &'static str {
+    match order {
+        1 => "待",
+        2 => "移",
+        3 => "攻",
+        4 => "必",
+        5 => "护",
+        6 => "补",
+        7 => "修",
+        _ => "?",
+    }
+}
+
+/// `fmt-font` 的 `Canvas` 是预乘 alpha，`rt-gfx` 用直通混合 —— 上传前反预乘
+/// （与 `modes/adv/mod.rs::unpremultiply`、`modes/title/state.rs::unpremultiply_alpha` 同一条换算；
+/// 那两处是各模块私有函数，这里抄一份保持 slg 模块自包含）。
+pub(super) fn unpremultiply(mut pixels: Vec<u8>) -> Vec<u8> {
+    for px in pixels.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a != 255 {
+            for c in &mut px[..3] {
+                *c = ((u32::from(*c) * 255) / u32::from(a)).min(255) as u8;
+            }
+        }
+    }
+    pixels
+}
+
+/// 构建当前状态的 640×480 占位画布（纯软件光栅，不碰 GPU）。
+pub(super) fn build(
+    scene: &SlgScene,
+    font_body: Option<&SystemFont>,
+    font_title: Option<&SystemFont>,
+) -> Canvas {
+    let mut c = Canvas::filled(W, H, BG);
+    let (aw_alive, ef_alive) = scene.living();
+
+    // ---- 顶栏 ----
+    fill_rect(&mut c, 0, 0, W as i32, 26, TITLE_BG);
+    fill_rect(&mut c, 0, 26, W as i32, 1, TITLE_UNDERLINE);
+    let table_stem = scene.table_name().trim_end_matches(".tbl");
+    let title = format!("SLG M1 开发占位 · {table_stem}");
+    if let Some(ft) = font_title {
+        draw_text(&mut c, ft, 8, 1, &title, C_TITLE, 600);
+    }
+
+    // ---- 信息行（正文 15px） ----
+    if let Some(fb) = font_body {
+        draw_right(&mut c, fb, 632, 6, "2D 占位 · 非 1:1", C_DIM);
+
+        let left1 = format!(
+            "剩余 {:.0}s / {:.0}s   dt={:.4}s（16帧均值, 钳{:.2}）",
+            scene.timer_remaining().ceil(),
+            scene.initial_timer_seconds(),
+            scene.smooth_dt_seconds(),
+            0.16
+        );
+        draw_text(&mut c, fb, 8, 31, &left1, C_TEXT, 400);
+        draw_right(
+            &mut c,
+            fb,
+            632,
+            31,
+            &format!("AW {aw_alive}/{}  EF {ef_alive}/{}", scene.aw_total(), scene.ef_total()),
+            C_CYAN,
+        );
+
+        let code = scene.last_code();
+        let left2 = match code {
+            Some(code) => format!(
+                "code={code} {}  f={}",
+                if code <= 5 { "（胜）" } else { "（负）" },
+                scene.frame_count()
+            ),
+            None => format!("code=-- 进行中  f={}", scene.frame_count()),
+        };
+        draw_text(&mut c, fb, 8, 46, &left2, if code.is_some() { C_AIMED } else { C_TEXT }, 300);
+        let right2 = if !scene.busy() {
+            "已收尾 → outcome 待取".to_string()
+        } else if code.is_some() {
+            format!("收尾 {:.2}/0.60s（ctx+428）", scene.finish_elapsed_seconds())
+        } else {
+            format!(
+                "击毁 EF {} · 损失 AW {}",
+                scene.ef_total() - ef_alive,
+                scene.aw_total() - aw_alive
+            )
+        };
+        draw_right(&mut c, fb, 632, 46, &right2, C_DIM);
+    }
+    fill_rect(&mut c, 0, 62, W as i32, 1, DIVIDER);
+
+    // ---- 面板底 ----
+    fill_rect(&mut c, 4, 66, 310, 408, LEFT_PANEL);
+    fill_rect(&mut c, 320, 66, 316, 408, RIGHT_PANEL);
+
+    // ---- 左：我方 AW（6） ----
+    let aw_units: Vec<_> = scene.units().iter().filter(|u| u.is_aw()).collect();
+    if let Some(fb) = font_body {
+        draw_text(
+            &mut c,
+            fb,
+            8,
+            68,
+            &format!("我方 AW {}/{}（真数据 MU/UN/名/HP）", aw_alive, scene.aw_total()),
+            C_CYAN,
+            300,
+        );
+        if aw_units.len() > 6 {
+            // mp01_2_1 有 9 个 AW：左侧 212px 高度只够单行紧凑显示（MU 名 HP 命令→目标），
+            // 不画 HP 条/武器行；这是占位排版，不是原版 HUD。
+            let mut y = 86;
+            for u in &aw_units {
+                let name_color = if u.alive { C_AW } else { C_DEAD };
+                let line = if u.alive {
+                    let suffix = if u.order == ORDER_ATTACK && u.target_mu.is_some() {
+                        format!("→{}", u.target_mu.as_deref().unwrap_or("—"))
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{} {} {}/{} {}{}",
+                        u.mu_id,
+                        u.name,
+                        u.hp.max(0),
+                        u.max_hp,
+                        order_char(u.order),
+                        suffix
+                    )
+                } else {
+                    format!("{} {} 阵亡 0/{}", u.mu_id, u.name, u.max_hp)
+                };
+                draw_text(&mut c, fb, 8, y, &line, name_color, 294);
+                y += 23;
+            }
+        } else {
+            let mut y = 86;
+            for u in &aw_units {
+                let name_color = if u.alive { C_AW } else { C_DEAD };
+                let line1 = format!("{} {}", u.mu_id, u.name);
+                draw_text(&mut c, fb, 8, y, &line1, name_color, 200);
+                let hp_text = format!("{}/{}", u.hp.max(0), u.max_hp);
+                draw_right(&mut c, fb, 302, y, &hp_text, name_color);
+
+                let target = u.target_mu.as_deref().unwrap_or("—");
+                let wpn = match &u.primary_weapon {
+                    Some(w) => format!("{} {}发", w.code, u.shots_to_kill),
+                    None => format!("无武器 {}发", u.shots_to_kill),
+                };
+                let line2 = if u.alive {
+                    format!(
+                        "{} 命{}({})→{}  {}",
+                        u.un_type,
+                        order_label(u.order),
+                        u.order,
+                        target,
+                        wpn
+                    )
+                } else {
+                    format!("{} 阵亡（HP 0） 初始{}", u.un_type, u.initial_order_text)
+                };
+                draw_text(&mut c, fb, 8, y + 15, &line2, C_TEXT, 294);
+
+                // HP 条（块底部 3px）：占位，非原版 HUD。
+                fill_rect(&mut c, 8, y + 31, 294, 3, BAR_BG);
+                let fill = (294.0 * u.hp_fraction()).round() as i32;
+                if fill > 0 {
+                    fill_rect(&mut c, 8, y + 31, fill, 3, BAR_AW);
+                }
+                y += 35;
+            }
+        }
+
+        // ---- 最近事件/日志 ----
+        draw_text(&mut c, fb, 8, 298, "最近事件（M1 占位日志）", C_CYAN, 300);
+        let logs = scene.logs();
+        let mut ly = 316;
+        for line in logs.iter().rev().take(7).collect::<Vec<_>>().into_iter().rev() {
+            draw_text(&mut c, fb, 8, ly, line, C_DIM, 298);
+            ly += 17;
+        }
+
+        draw_text(&mut c, fb, 8, 446, "Enter / 左键：全军攻击（M1 占位）", C_HINT, 298);
+        draw_text(&mut c, fb, 8, 462, "M1 开发占位 · 非 1:1", C_DIM, 298);
+    }
+
+    // ---- 右：敌方 EF（13 / 12） ----
+    let ef_units: Vec<_> = scene.units().iter().filter(|u| !u.is_aw()).collect();
+    let aimed: Vec<bool> = ef_units
+        .iter()
+        .map(|e| {
+            scene.units().iter().any(|a| {
+                a.alive
+                    && a.is_aw()
+                    && a.order == ORDER_ATTACK
+                    && a.target_mu.as_deref() == Some(e.mu_id.as_str())
+            })
+        })
+        .collect();
+    if let Some(fb) = font_body {
+        draw_text(
+            &mut c,
+            fb,
+            324,
+            68,
+            &format!("敌方 EF {}/{}（●=被瞄准 ○=未）", ef_alive, scene.ef_total()),
+            C_CYAN,
+            308,
+        );
+        let mut y = 88;
+        for (u, is_aimed) in ef_units.iter().zip(aimed.iter()) {
+            let name_color = if u.alive { C_EF } else { C_DEAD };
+            let line1 = format!("{} {}", u.mu_id, u.name);
+            draw_text(&mut c, fb, 324, y, &line1, name_color, 210);
+            let hp_text = if u.alive {
+                format!("{}/{}", u.hp.max(0), u.max_hp)
+            } else {
+                "阵亡".to_string()
+            };
+            draw_right(&mut c, fb, 632, y, &hp_text, name_color);
+
+            let target = u.target_mu.as_deref().unwrap_or("—");
+            let aim_text = if *is_aimed { "●被瞄准" } else { "○未瞄准" };
+            let aim_color = if *is_aimed && u.alive { C_AIMED } else { C_DIM };
+            let prefix = format!("命 {}({})→{}  ", order_label(u.order), u.order, target);
+            let prefix_w = draw_text(&mut c, fb, 336, y + 13, &prefix, if u.alive { C_TEXT } else { C_DIM }, 170);
+            draw_text(&mut c, fb, prefix_w, y + 13, aim_text, aim_color, 140);
+            // 细 HP 条（占位底纹）
+            fill_rect(&mut c, 324, y + 25, 308, 2, BAR_BG);
+            let fill = (308.0 * u.hp_fraction()).round() as i32;
+            if fill > 0 {
+                fill_rect(&mut c, 324, y + 25, fill, 2, BAR_EF);
+            }
+            y += 28;
+        }
+        draw_text(&mut c, fb, 324, 456, "M1占位：命中100% · 0.5s/发 · 非1:1", C_DIM, 308);
+    }
+
+    c
+}

@@ -1,0 +1,1536 @@
+//! SLG M1 最小闭环状态机 —— **M1 开发占位，不是 1:1 实现**。
+//!
+//! 取证依据（docs/174、docs/175）：
+//! - `ctx = slg + 0x50`；每帧 `sub_42E920(ctx, dt)` 先做 **16 帧滑动平均**（`v184 = Σring×0.0625`）
+//!   再 `>= 0.16 → 0.16`，`ctx+64 -= v184`（`!ctx+8856` 时，夹 `[0, 5999]`），
+//!   时间到 = `ctx+64 <= 0.0001f`（docs/174 §3.1/§3.3）。
+//! - 初始指令 `#111` 字符串 → `待机/移动/攻击/必杀/护卫/补给/修理` = 1..7（本文件 [`order_code_from_text`]）。
+//! - 七条胜负判定顺序 `6 → 7 → 1 → 2 → 3 → 4 → 5`（docs/174 §7.3）；`#222..#229` 保护名单的
+//!   AND/ANY 公式照抄 §7.3 的 `v180[0..7]` 语义。
+//! - 出结果后 `ctx+428 += v184`，`> 0.6f` 才把结果交出去（§7.5）；`#26=ON → type 3 (Result)`、
+//!   `#26=OFF → type 1 (Advance)`，失败 → type 17 (GameOver)（§7.6）。
+//!
+//! # 真数据 vs 占位
+//!
+//! | 项 | 来源 | 级别 |
+//! |---|---|---|
+//! | 关卡表名/payload、6+13 / 9+12 个单位、MU/UN/PI/显示名、矩阵坐标、初始指令/目标 | `mp01_1_1.tbl` / `mp01_2_1.tbl` | **真** |
+//! | 单位名/职业码/HP(#100,#107)/燃料(#102,#108)/SP(#109)/指令掩码(#120)/武器槽 WE### | `Unit_AW1.idx` / `Unit_EF1.idx` | **真** |
+//! | 主武器 `#1/#2/#3/#7/#8/#9/#10..#23/#24` | `Wepon1.idx` | **真**（读入并显示） |
+//! | 机师名 | `PA_0111.tbl` / `PE_0111.tbl`（等） | 真（仅显示，失败不致命） |
+//! | 计时初值 `#20×60`、`#26` 路由、`#200/#201/#210/#211/#220/#221/#222..#229/#230` | STAGE | 真 |
+//! | 命中率（100%）、开火间隔（0.5 s/发）、伤害（`ceil(max_hp / 击破发数)`）、击破发数（主武器 `#10`） | —— | **M1 占位** |
+//! | 目标重选（目标死 → 最近存活敌人）、全军攻击命令、无移动/无 AI 评分 | —— | **M1 占位** |
+//! | 结果行分组（`(UN 末 nibble) % 6`）、arrB=0、arrD=100×击坠、arrE=25×击坠、arrF=arrD+arrE、arrA=创建数、a_i/b_i/score_total/kill_total | —— | **M1 占位** |
+//! | 2D 画面（640×480 深色底 + 文字 + HP 条） | `fmt-font` 系统黑体 + 自绘 | **M1 占位** |
+//!
+//! 原版伤害/命中/RNG/护盾公式**未找到**（docs/174 §5.2 末尾、§10 #1），移动/转向/索敌任务
+//! 对象未读完（§10 #5）——以上占位是任务书明确允许的简化，不得当成 1:1。
+
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+
+use fmt_slg::{
+    Faction, PilotTable, StageTable, UnitDef, UnitIndex, WeaponDef, WeaponTable,
+};
+use rt_gfx::input::InputEvent;
+use rt_gfx::{Renderer, SpriteDraw, TextureId};
+
+use crate::assets_source::Assets;
+
+use super::{SlgOutcome, SlgResultSoa, SlgVictoryWrite};
+
+/// 画面/日志/注释里统一使用的占位标签。
+pub(crate) const SLG_M1_TAG: &str = "M1 开发占位";
+
+/// 原版 dt 采样环长度（`ctx+2264` 的 16 个 float，docs/174 §3.1 第 1-2 步）。
+pub(crate) const DT_RING_LEN: usize = 16;
+/// 原版平滑后上限钳位（`if (v184 >= 0.16) v184 = 0.16`）。
+pub(crate) const DT_CLAMP_SECONDS: f32 = 0.16;
+/// 原版 `ctx+12688 = (v184 < 0.1)` 的阈值（M1 只保存标志，不使用）。
+pub(crate) const DT_LOW_FLAG_THRESHOLD: f32 = 0.1;
+/// 原版计时器上限钳位 `>5999 → 5999`。
+pub(crate) const TIMER_MAX_SECONDS: f32 = 5999.0;
+/// 原版收尾等待：`ctx+428 > 0.6f`（docs/174 §7.5）。
+pub(crate) const FINISH_WAIT_SECONDS: f32 = 0.6;
+/// 原版倍速常量（`slg+12780 / slg+12776`）：10× / 0.1×，在进 16 帧环**之前**乘。
+/// **M1 不接这两个按键**（不发明按键），只在 [`SlgScene::speed_multiplier`] 保留算法位。
+pub(crate) const SPEED_X10: f32 = 10.0;
+pub(crate) const SPEED_X01: f32 = 0.1;
+
+/// **M1 占位**开火间隔：所有单位固定 0.5 s/发（原版武器 `#19` 秒等字段不用于间隔）。
+pub(crate) const M1_FIRE_INTERVAL_SECONDS: f32 = 0.5;
+/// **M1 占位**：主武器 `#10` 缺失时的「击破所需发数」回退。
+pub(crate) const DEFAULT_SHOTS_TO_KILL: u32 = 8;
+pub(crate) const MAX_SHOTS_TO_KILL: u32 = 99;
+/// 结果块行数（docs/175 §4：`arrA[i]==0` 的行画「—」，M1 恒 7）。
+pub(crate) const RESULT_ROWS: usize = 7;
+/// 屏幕/日志保留的最近事件条数。
+pub(crate) const LOG_MAX: usize = 7;
+
+/// 指令码（任务书口径）：`待机=1 移动=2 攻击=3 必杀=4 护卫=5 补给=6 修理=7`。
+pub(crate) const ORDER_IDLE: u8 = 1;
+pub(crate) const ORDER_MOVE: u8 = 2;
+pub(crate) const ORDER_ATTACK: u8 = 3;
+
+/// M1 支持的 payload：`w004 & 0xFFFF` → nibble 拼表名（docs/171 §1.4/§2.3）。
+/// - `0x0111`（w004=0273）→ `mp01_1_1.tbl`（`#26=OFF` → 胜后 `Advance`）
+/// - `0x0121`（w004=0289）→ `mp01_2_1.tbl`（`#26=ON` → 胜后 `Result`）
+pub(crate) const M1_SUPPORTED_PAYLOADS: [u16; 2] = [0x0111, 0x0121];
+
+/// `payload → mp%1x%1x_%1x_%1x.tbl`（docs/171 §1.4：`w004=0273(0x111) → mp01_1_1.tbl`）。
+pub(crate) fn table_name_for_payload(payload: u16) -> String {
+    format!(
+        "mp{:x}{:x}_{:x}_{:x}.tbl",
+        (payload >> 12) & 0xF,
+        (payload >> 8) & 0xF,
+        (payload >> 4) & 0xF,
+        payload & 0xF
+    )
+}
+
+/// `#111` 指令文本 → M1 指令码（任务书口径 / docs/174 §4.1 反证）。
+/// 返回 `None` 表示未知文本 → 调用方按「待机(1)」处理并记载原始文本。
+pub(crate) fn order_code_from_text(text: &str) -> Option<u8> {
+    match text.trim() {
+        "待机" => Some(1),
+        "移动" => Some(2),
+        "攻击" => Some(3),
+        "必杀" => Some(4),
+        "护卫" => Some(5),
+        "补给" => Some(6),
+        "修理" => Some(7),
+        _ => None,
+    }
+}
+
+/// 指令码 → 画面/摘要用的中文标签。
+pub(crate) fn order_label(order: u8) -> &'static str {
+    match order {
+        1 => "待机",
+        2 => "移动",
+        3 => "攻击",
+        4 => "必杀",
+        5 => "护卫",
+        6 => "补给",
+        7 => "修理",
+        _ => "未证",
+    }
+}
+
+/// **M1 占位**结果行映射：`row = (UN 类型码的低十六进制 nibble) % 6`（0..=5）。
+///
+/// 原版 `sub_435840`（docs/175 §3.4）是 `v6 = unit[430]&0xF`，只处理 `0x1000` 类，
+/// `(type&0xF00)!=0 || v6>5 || (type&0xF0)>0x40` 时落 row 6 —— 若照抄，mp01_1_1 的
+/// 全部 EF（UN2107/UN2110 是 0x2xxx）都会落 row 6，`a_i/b_i`（记录行 1..5）恒 0。
+/// M1 故意改成 `% 6`（6→0、7→1），使 UN2107 的击坠落记录行 1、UN2110 落行 0，
+/// **这是占位，不是原版分类**；换真实分类时这里要整体重写。
+pub(crate) fn placeholder_result_row(un_type: &str) -> usize {
+    let trimmed = un_type.trim();
+    let hex = trimmed
+        .strip_prefix("UN")
+        .or_else(|| trimmed.strip_prefix("un"));
+    match hex.and_then(|s| u32::from_str_radix(s, 16).ok()) {
+        Some(code) => ((code & 0xF) % 6) as usize,
+        None => 6,
+    }
+}
+
+/// 真实武器定义在 M1 里的视图（字段全部来自 `Wepon1.idx`）。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct M1Weapon {
+    pub code: String,
+    pub type_code: String,
+    pub name: String,
+    pub category: String,
+    pub se_fire: String,
+    pub se_hit: String,
+    /// `#10..#23` 14 个原始文本（真数据；M1 只把 `#10` 用于占位击破发数，其余仅保存/显示）。
+    pub fields: [String; fmt_slg::WEAPON_FIELDS],
+    pub rgb: [i32; 3],
+    /// **M1 占位**：`clamp(#10, 1, 99)` 当作「击破所需发数」。原版 `#10` 在 0x1001 类是
+    /// 射界半角（度，documents/174 §5.2），**不是伤害**。
+    pub shots_to_kill: u32,
+}
+
+impl M1Weapon {
+    fn from_def(w: &WeaponDef) -> Self {
+        let raw10 = w.field_f32(0).unwrap_or(DEFAULT_SHOTS_TO_KILL as f32);
+        let shots = if raw10.is_finite() {
+            raw10.round().clamp(1.0, MAX_SHOTS_TO_KILL as f32) as u32
+        } else {
+            DEFAULT_SHOTS_TO_KILL
+        };
+        Self {
+            code: w.code.clone(),
+            type_code: w.type_code.clone(),
+            name: w.name.clone(),
+            category: w.category.clone(),
+            se_fire: w.se_fire.clone(),
+            se_hit: w.se_hit.clone(),
+            fields: w.fields.clone(),
+            rgb: w.rgb_24,
+            shots_to_kill: shots,
+        }
+    }
+}
+
+/// 一个战斗单位（AW 或 EF）。字段/语义见 docs/174 §2.5；**M1 只用到其中一部分**。
+#[derive(Debug, Clone)]
+pub(crate) struct M1Unit {
+    /// `MU###`（记录 +0；= 对象 `unit+428`）。
+    pub mu_id: String,
+    /// `UN####`（记录 +1；= `unit+430`）。
+    pub un_type: String,
+    /// `Unit_*.idx #2` 中文名（真）。
+    pub name: String,
+    /// 出生记录 +4 的实例显示名（`GA001` / `ENEMY01` …；真）。
+    pub spawn_name: String,
+    /// #102 机师 id（`PI####`）。
+    pub pilot_id: String,
+    /// 机师表 `#2` 名字（显示用；表缺失/查不到时为空串）。
+    pub pilot: String,
+    /// UN `#4` 职业/舰种码（如 `CL02`）。
+    pub class_code: String,
+    /// UN `#5` 定位文本。
+    pub role: String,
+    pub faction: Faction,
+    /// 当前 HP（真数据初值：`#107` 非 0 用它，否则回退 `#100`；docs/174 §2.5）。
+    pub hp: i64,
+    pub max_hp: i64,
+    /// 当前燃料（`#108` 非 0 否则 `#102`）。
+    pub fuel: i64,
+    pub max_fuel: i64,
+    /// SP（`#109`，真表缺键 → 0）。
+    pub sp: i64,
+    /// M1 存活判据：`hp > 0`（不模拟 `unit+80` 的死亡演出计时）。
+    pub alive: bool,
+    /// 当前指令码 1..16（初始来自 `#111` 文本）。
+    pub order: u8,
+    /// 初始 `#111` 原始文本（真）。
+    pub initial_order_text: String,
+    /// 当前命令文本（初始 = `#111`；M1 全军攻击后为「攻击」）。
+    pub order_text: String,
+    /// 初始 `#112` 解析成的目标 MU（`0`/空 → `None`）。
+    pub target_mu: Option<String>,
+    /// **M1 占位**开火冷却（秒）。
+    pub cooldown: f32,
+    /// **M1 占位**结果行（见 [`placeholder_result_row`]）。
+    pub class_row: usize,
+    /// UN `#120` 指令可用位掩码（真数据；M1 仅保存/显示，不做门控）。
+    pub command_mask: u32,
+    /// 世界坐标 —— 出生矩阵的平移分量 `matrix[12..15]`（真数据；M1 不移动，只用于最近目标）。
+    pub pos: [f32; 3],
+    /// 出生记录 +5 的 4×4 矩阵（行主序，真数据）。
+    pub matrix: [f32; 16],
+    /// UN 表的全部武器槽（`#308+20k` 的 WE###，按键升序；真数据）。
+    pub weapons: Vec<String>,
+    /// 主武器 = `weapons[0]` 在 `Wepon1.idx` 里的定义（真数据字段；缺失为 `None`）。
+    pub primary_weapon: Option<M1Weapon>,
+    /// **M1 占位**击破所需发数（= 主武器 `#10` 夹到 1..=99；无武器用 [`DEFAULT_SHOTS_TO_KILL`]）。
+    pub shots_to_kill: u32,
+    /// 已开火发数（统计）。
+    pub shots_fired: u32,
+    /// 已受击命中数（统计）。
+    pub hits_taken: u32,
+}
+
+impl M1Unit {
+    pub fn is_aw(&self) -> bool {
+        self.faction == Faction::Aw
+    }
+
+    /// HP 比例 `0.0..=1.0`（画面 HP 条用）。
+    pub fn hp_fraction(&self) -> f32 {
+        if self.max_hp <= 0 {
+            0.0
+        } else {
+            (self.hp.max(0) as f32 / self.max_hp as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// STAGE 里 M1 用到的条件位（`#200..#230` 与 `#26` 路由）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StageRules {
+    /// `#200`：敌方全灭 → code 1 胜。
+    pub all_enemy_dead_win: bool,
+    /// `#201`：指定 MU（`#202..#209`）全灭 → code 2 胜（**M1 未启用**，骨架）。
+    pub specified_mu_dead_win: bool,
+    /// `#210`：时间到且此 ON → code 5 胜。
+    pub timeout_win: bool,
+    /// `#211`：指定单位到达 → code 4 胜（**M1 未启用**，骨架）。
+    pub arrival_win: bool,
+    /// `#220`：时间到 → code 6 负。
+    pub timeout_lose: bool,
+    /// `#221 != "AND"` → code 7 用 ANY 语义（否则 AND）。
+    pub protected_any: bool,
+    /// `#222..#229` 保护名单（8 槽；空串 = 空槽）。
+    pub protected: [String; 8],
+    /// `#202..#209` code 2 的指定 MU 名单（M1 骨架用）。
+    pub target_mus: [String; 8],
+    /// `#230` code 3 击坠阈值（0 = 不启用）。
+    pub kill_threshold: i64,
+    /// `#26`（`switches_25_29[1]`）：胜后 `true → Result`，`false → Advance`。
+    pub result_route_on: bool,
+}
+
+impl StageRules {
+    fn from_table(t: &StageTable) -> Self {
+        fn on(t: &StageTable, key: u32) -> bool {
+            t.get_raw("STAGE", key)
+                .and_then(|e| e.parse_on_off())
+                .unwrap_or(false)
+        }
+        fn text(t: &StageTable, key: u32) -> Option<String> {
+            t.get_raw("STAGE", key).map(|e| e.text())
+        }
+        let any_text = text(t, 221).unwrap_or_default();
+        Self {
+            all_enemy_dead_win: on(t, 200),
+            specified_mu_dead_win: on(t, 201),
+            timeout_win: on(t, 210),
+            arrival_win: on(t, 211),
+            timeout_lose: on(t, 220),
+            protected_any: !any_text.trim().eq_ignore_ascii_case("AND"),
+            protected: std::array::from_fn(|i| {
+                text(t, 222 + i as u32)
+                    .and_then(|s| mu_slot(&s))
+                    .unwrap_or_default()
+            }),
+            target_mus: std::array::from_fn(|i| {
+                text(t, 202 + i as u32)
+                    .and_then(|s| mu_slot(&s))
+                    .unwrap_or_default()
+            }),
+            kill_threshold: t
+                .get_raw("STAGE", 230)
+                .and_then(|e| e.parse_i32())
+                .unwrap_or(0) as i64,
+            result_route_on: t.stage.switch(26).unwrap_or(false),
+        }
+    }
+
+    pub fn protected_list(&self) -> Vec<&str> {
+        self.protected
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    pub fn target_list(&self) -> Vec<&str> {
+        self.target_mus
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "#200={} #201={} #210={} #211={} #220={} #221={} protected={:?} #230={} #26={}",
+            onoff(self.all_enemy_dead_win),
+            onoff(self.specified_mu_dead_win),
+            onoff(self.timeout_win),
+            onoff(self.arrival_win),
+            onoff(self.timeout_lose),
+            if self.protected_any { "ANY" } else { "AND" },
+            self.protected_list(),
+            self.kill_threshold,
+            onoff(self.result_route_on),
+        )
+    }
+}
+
+fn onoff(v: bool) -> &'static str {
+    if v {
+        "ON"
+    } else {
+        "OFF"
+    }
+}
+
+/// `#112`/`#202..#209`/`#222..#229` 的 MU 槽文本 → `Option<String>`（空/`NULL`/`0` → 空槽）。
+fn mu_slot(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("NULL") || t == "0" {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+/// 从闭包读一张表：缺名/读失败 → `Err(中文原因)`（不 panic）。
+fn read_table_bytes<F: FnMut(&str) -> Result<Vec<u8>, String>>(
+    read: &mut F,
+    name: &str,
+) -> Result<Vec<u8>, String> {
+    let n = name.trim();
+    if n.is_empty() || n.eq_ignore_ascii_case("NULL") {
+        return Err(format!("[SLG {SLG_M1_TAG}] 表名为空或 NULL（无法读取）"));
+    }
+    read(n).map_err(|e| format!("[SLG {SLG_M1_TAG}] 读不到表 {n}：{e}"))
+}
+
+/// 占位画面的贴图去向：真实路径是 [`Renderer`]；测试可注入记录型 sink，
+/// 在无 GPU 的情况下走完「画布 → 上传/更新/释放 → SpriteDraw」全程
+/// （与 `modes/map/mod.rs::MapTextureSink` 同型，但 slg 只需要 upload/update/free 三个动作）。
+pub(super) trait SlgTextureSink {
+    fn slg_upload(&mut self, surface: &fmt_image::Surface) -> TextureId;
+    fn slg_update(&mut self, id: TextureId, surface: &fmt_image::Surface) -> bool;
+    fn slg_free(&mut self, id: TextureId);
+}
+
+impl SlgTextureSink for Renderer {
+    fn slg_upload(&mut self, surface: &fmt_image::Surface) -> TextureId {
+        // 场景私有贴图，不进 `upload_cached` 的常驻缓存（每个 SlgScene 独占，原地更新）。
+        self.upload(surface)
+    }
+
+    fn slg_update(&mut self, id: TextureId, surface: &fmt_image::Surface) -> bool {
+        self.update_texture(id, surface)
+    }
+
+    fn slg_free(&mut self, id: TextureId) {
+        self.free_texture(id);
+    }
+}
+
+/// SLG M1 场景（`mp01_1_1` / `mp01_2_1` 的**开发占位**最小闭环）。
+pub(crate) struct SlgScene {
+    // ---- 加载结果（真数据） ----
+    payload: u16,
+    table_name: String,
+    stage_title: String,
+    files_read: Vec<String>,
+    load_notes: Vec<String>,
+    rules: StageRules,
+    units: Vec<M1Unit>,
+    aw_total: usize,
+    ef_total: usize,
+    unknown_order_texts: Vec<String>,
+
+    // ---- 状态机（与 docs/174 §3.1/§7.5 对齐） ----
+    /// `ctx+64`（秒）。
+    timer: f32,
+    initial_timer: f32,
+    /// 16 槽 dt 采样环（`ctx+2264`）。
+    dt_ring: [f32; DT_RING_LEN],
+    dt_ring_idx: usize,
+    /// 上一次的 `v184`（平滑+钳位后）。
+    smooth_dt: f32,
+    /// `ctx+12688`（`v184 < 0.1`）；M1 只保存。
+    low_dt_flag: bool,
+    /// 原版倍速（在采样前乘）；M1 恒 1.0，不接按键。
+    speed_multiplier: f32,
+    /// 战斗已推进的模拟时间（Σ v184；日志用）。
+    battle_elapsed: f32,
+    /// 第一次判定出的 code 1..7（粘性）。
+    last_code: Option<u8>,
+    /// 胜负（1..5 = 胜，6/7 = 负）；判定后写入。
+    win: Option<bool>,
+    /// 判定发生的帧号（`tick` 调用计数，从 1 起）。
+    code_frame: Option<u64>,
+    /// `ctx+428`：判定后的收尾累计（>0.6 s 形成 outcome）。
+    finish_elapsed: f32,
+    /// 已形成、待 `take_outcome` 取走的 outcome（一次性）。
+    outcome: Option<SlgOutcome>,
+    /// 胜利时构造的结果写回包。
+    victory_write: Option<SlgVictoryWrite>,
+    /// 是否已形成 outcome（= `!busy()`）。
+    finished: bool,
+    /// `outcome` 已被取走（诊断）。
+    outcome_taken: bool,
+    frame: u64,
+
+    // ---- 统计 / 日志 ----
+    shots_fired_aw: u32,
+    shots_fired_ef: u32,
+    ef_destroyed_by_aw: u32,
+    aw_lost: u32,
+    log: VecDeque<String>,
+    log_seq: u64,
+
+    // ---- 占位画面（GPU 资源 lazy） ----
+    font_tried: bool,
+    font_body: Option<fmt_font::SystemFont>,
+    font_title: Option<fmt_font::SystemFont>,
+    texture: Option<TextureId>,
+    tex_sig: String,
+    /// 最近一次构建的 640×480 画布（无 GPU 的自测用）。
+    last_canvas: Option<fmt_font::Canvas>,
+}
+
+impl SlgScene {
+    // =====================================================================
+    // 加载
+    // =====================================================================
+
+    /// 从真实资源加载 M1 场景。
+    ///
+    /// `payload` = `w004 & 0xFFFF`（原版 `{type=2,sub=1,stage=1,payload}` 的低 16 位）；
+    /// 只支持 `0x0111`→`mp01_1_1.tbl` 与 `0x0121`→`mp01_2_1.tbl`。
+    /// 其它 payload / 缺表 / 解析失败 → `Err(中文原因)`，**不 panic**（`AdvScene` 收到 Err
+    /// 后记日志并退回旧行为继续 ADV）。
+    pub fn start(assets: &Assets, payload: u16) -> Result<Self, String> {
+        Self::start_with(payload, |name| assets.read_path(name))
+    }
+
+    /// 与 [`SlgScene::start`] 相同，但由调用方提供「表名 → 字节」的读取闭包
+    /// （测试用它注入缺表/坏字节；真实路径只经 `Assets::read_path`）。
+    pub(super) fn start_with<F>(payload: u16, mut read: F) -> Result<Self, String>
+    where
+        F: FnMut(&str) -> Result<Vec<u8>, String>,
+    {
+        let table_name = table_name_for_payload(payload);
+        if !M1_SUPPORTED_PAYLOADS.contains(&payload) {
+            return Err(format!(
+                "[SLG {SLG_M1_TAG}] 不支持的 payload=0x{payload:04X}（{table_name}）：M1 只支持 \
+                 0x0111→mp01_1_1.tbl 与 0x0121→mp01_2_1.tbl"
+            ));
+        }
+        let mut files_read: Vec<String> = Vec::new();
+        let mut load_notes: Vec<String> = Vec::new();
+
+        // 1) 关卡表（真数据）
+        let stage_bytes = read_table_bytes(&mut read, &table_name)?;
+        let stage = StageTable::parse(&stage_bytes).map_err(|e| {
+            format!("[SLG {SLG_M1_TAG}] 解析关卡表 {table_name} 失败：{e}")
+        })?;
+        files_read.push(table_name.clone());
+
+        let counts = stage.counts();
+        if counts.mf + counts.mo + counts.lf > 0 {
+            return Err(format!(
+                "[SLG {SLG_M1_TAG}] {table_name} 含 MF/MO/LF 单位（MF={} MO={} LF={}）：\
+                 M1 只支持纯 AW/EF 编制",
+                counts.mf, counts.mo, counts.lf
+            ));
+        }
+        if stage.aw_units.is_empty() || stage.ef_units.is_empty() {
+            return Err(format!(
+                "[SLG {SLG_M1_TAG}] {table_name} 的 AW_UNIT({}) / EF_UNIT({}) 为空，无法开战",
+                stage.aw_units.len(),
+                stage.ef_units.len()
+            ));
+        }
+
+        // 2) 单位表（`#60` AW / `#61` EF；其它阵营 M1 不使用）
+        let mut unit_tables: [Option<UnitIndex>; 2] = [None, None];
+        for (slot, label) in [(0usize, "AW"), (1usize, "EF")] {
+            let un_name = stage.stage.unit_indices[slot].trim().to_string();
+            if un_name.is_empty() || un_name.eq_ignore_ascii_case("NULL") {
+                return Err(format!(
+                    "[SLG {SLG_M1_TAG}] {table_name} 的 STAGE #{} 单位表名为空（{label}）",
+                    60 + slot
+                ));
+            }
+            let bytes = read_table_bytes(&mut read, &un_name)?;
+            let parsed = UnitIndex::from_bytes(&bytes).map_err(|e| {
+                format!("[SLG {SLG_M1_TAG}] 解析单位表 {un_name}（{label}）失败：{e}")
+            })?;
+            files_read.push(un_name);
+            unit_tables[slot] = Some(parsed);
+        }
+
+        // 3) 武器表（`#70` → `Wepon1.idx`，真数据 92 段）
+        let weapon_name = stage.stage.weapon_table.trim().to_string();
+        if weapon_name.is_empty() || weapon_name.eq_ignore_ascii_case("NULL") {
+            return Err(format!(
+                "[SLG {SLG_M1_TAG}] {table_name} 的 STAGE #70 武器表名为空"
+            ));
+        }
+        let weapon_bytes = read_table_bytes(&mut read, &weapon_name)?;
+        let weapon_table = WeaponTable::parse(&weapon_bytes).map_err(|e| {
+            format!("[SLG {SLG_M1_TAG}] 解析武器表 {weapon_name} 失败：{e}")
+        })?;
+        files_read.push(weapon_name);
+
+        // 4) 机师表（只用于显示名字；可选，失败不致命）
+        let mut pilot_tables: Vec<Option<PilotTable>> = Vec::new();
+        for slot in 0..2 {
+            let pname = stage.stage.pilot_tables[slot].trim().to_string();
+            if pname.is_empty() || pname.eq_ignore_ascii_case("NULL") {
+                pilot_tables.push(None);
+                continue;
+            }
+            match read(&pname) {
+                Ok(bytes) => match PilotTable::parse(&bytes) {
+                    Ok(t) => {
+                        files_read.push(pname);
+                        pilot_tables.push(Some(t));
+                    }
+                    Err(e) => {
+                        load_notes.push(format!("机师表 {pname} 解析失败（不影响战斗，仅无名显示）：{e}"));
+                        pilot_tables.push(None);
+                    }
+                },
+                Err(e) => {
+                    load_notes.push(format!("机师表 {pname} 读取失败（不影响战斗，仅无名显示）：{e}"));
+                    pilot_tables.push(None);
+                }
+            }
+        }
+
+        // 5) 组单位（先 AW 后 EF，固定顺序 = 每帧更新顺序）
+        let mut units: Vec<M1Unit> = Vec::with_capacity(counts.aw + counts.ef);
+        let mut unknown_order_texts: Vec<String> = Vec::new();
+        for (slot, faction, spawns) in [
+            (0usize, Faction::Aw, stage.aw_units.as_slice()),
+            (1usize, Faction::Ef, stage.ef_units.as_slice()),
+        ] {
+            let table = unit_tables[slot]
+                .as_ref()
+                .expect("单位表在步骤 2 已确保存在");
+            for spawn in spawns {
+                let def: &UnitDef = table.get(&spawn.unit_type).ok_or_else(|| {
+                    format!(
+                        "[SLG {SLG_M1_TAG}] {table_name}: {} 的 {} 引用了单位 {}，但单位表里没有该段",
+                        faction.as_str(),
+                        spawn.unit_id,
+                        spawn.unit_type
+                    )
+                })?;
+                let max_hp = def.i32(100).ok_or_else(|| {
+                    format!(
+                        "[SLG {SLG_M1_TAG}] 单位 {}（{}）缺少 #100（最大 HP）",
+                        def.code, def.name
+                    )
+                })? as i64;
+                // docs/174 §2.5：+540 = #107（0 则回退 #100）；#107/#108 在 mp01 的 UN 表里缺键。
+                let hp = def
+                    .i32(107)
+                    .filter(|&v| v > 0)
+                    .map(i64::from)
+                    .unwrap_or(max_hp);
+                let max_fuel = def.i32(102).unwrap_or(0) as i64;
+                let fuel = def
+                    .i32(108)
+                    .filter(|&v| v > 0)
+                    .map(i64::from)
+                    .unwrap_or(max_fuel);
+                let sp = def.i32(109).unwrap_or(0) as i64;
+                let command_mask = def.u32(120).unwrap_or(0);
+                let initial_order_text = spawn.action.trim().to_string();
+                let order = match order_code_from_text(&initial_order_text) {
+                    Some(c) => c,
+                    None => {
+                        // 其它文本当待机并记载（任务书口径）。
+                        unknown_order_texts.push(format!(
+                            "{}: {:?} → 待机(1)",
+                            spawn.unit_id, initial_order_text
+                        ));
+                        ORDER_IDLE
+                    }
+                };
+                let target_mu = mu_slot(&spawn.target_id);
+                let primary_weapon = def
+                    .weapons
+                    .first()
+                    .and_then(|code| weapon_table.get(code))
+                    .map(M1Weapon::from_def);
+                let shots_to_kill = primary_weapon
+                    .as_ref()
+                    .map(|w| w.shots_to_kill)
+                    .unwrap_or(DEFAULT_SHOTS_TO_KILL);
+                let pilot = pilot_tables[slot]
+                    .as_ref()
+                    .and_then(|t| t.get(&spawn.pilot_id))
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                units.push(M1Unit {
+                    mu_id: spawn.unit_id.clone(),
+                    un_type: spawn.unit_type.clone(),
+                    name: def.name.clone(),
+                    spawn_name: spawn.display_name.clone(),
+                    pilot_id: spawn.pilot_id.clone(),
+                    pilot,
+                    class_code: def.class_code.clone(),
+                    role: def.role.clone(),
+                    faction,
+                    hp,
+                    max_hp,
+                    fuel,
+                    max_fuel,
+                    sp,
+                    alive: hp > 0,
+                    order,
+                    initial_order_text: initial_order_text.clone(),
+                    order_text: initial_order_text,
+                    target_mu,
+                    cooldown: 0.0,
+                    class_row: placeholder_result_row(&spawn.unit_type),
+                    command_mask,
+                    pos: [spawn.matrix[12], spawn.matrix[13], spawn.matrix[14]],
+                    matrix: spawn.matrix,
+                    weapons: def.weapons.clone(),
+                    primary_weapon,
+                    shots_to_kill,
+                    shots_fired: 0,
+                    hits_taken: 0,
+                });
+            }
+        }
+
+        let initial_timer = stage.stage.param_20 as f32 * 60.0;
+        let rules = StageRules::from_table(&stage);
+        let aw_total = units.iter().filter(|u| u.is_aw()).count();
+        let ef_total = units.len() - aw_total;
+        let mut scene = Self {
+            payload,
+            table_name,
+            stage_title: stage.stage.title.clone(),
+            files_read,
+            load_notes,
+            rules,
+            units,
+            aw_total,
+            ef_total,
+            unknown_order_texts,
+            timer: initial_timer,
+            initial_timer,
+            dt_ring: [0.0; DT_RING_LEN],
+            dt_ring_idx: 0,
+            smooth_dt: 0.0,
+            low_dt_flag: false,
+            speed_multiplier: 1.0,
+            battle_elapsed: 0.0,
+            last_code: None,
+            win: None,
+            code_frame: None,
+            finish_elapsed: 0.0,
+            outcome: None,
+            victory_write: None,
+            finished: false,
+            outcome_taken: false,
+            frame: 0,
+            shots_fired_aw: 0,
+            shots_fired_ef: 0,
+            ef_destroyed_by_aw: 0,
+            aw_lost: 0,
+            log: VecDeque::new(),
+            log_seq: 0,
+            font_tried: false,
+            font_body: None,
+            font_title: None,
+            texture: None,
+            tex_sig: String::new(),
+            last_canvas: None,
+        };
+        let (aw_alive, ef_alive) = scene.living();
+        let init = format!(
+            "[{SLG_M1_TAG}] 载入 {} ({})：AW {} 存活 / {} 初始，EF {} 存活 / {} 初始；\
+             计时 {:.0}s（#20={}×60）；#26={}；规则 {}",
+            scene.table_name,
+            scene.stage_title,
+            aw_alive,
+            scene.aw_total,
+            ef_alive,
+            scene.ef_total,
+            scene.initial_timer,
+            stage.stage.param_20,
+            if scene.rules.result_route_on { "ON→Result" } else { "OFF→Advance" },
+            scene.rules.describe()
+        );
+        scene.push_log(init.clone());
+        let notes = scene.load_notes.clone();
+        for note in &notes {
+            scene.push_log(format!("[{SLG_M1_TAG}] {note}"));
+        }
+        let unknown_orders = scene.unknown_order_texts.join("; ");
+        if !unknown_orders.is_empty() {
+            scene.push_log(format!(
+                "[{SLG_M1_TAG}] 未知 #111 文本按待机处理：{}",
+                unknown_orders
+            ));
+        }
+        println!("[SLG] {init}");
+        Ok(scene)
+    }
+
+    // =====================================================================
+    // 步进（docs/174 §3.1/§7.5）
+    // =====================================================================
+
+    /// 推进一帧。`dt` = 真实帧间隔（秒）。
+    ///
+    /// 顺序照 `sub_42E920` 的 M1 子集：
+    /// 1. 采样 `dt × 倍速` 入 16 槽环 → `v184 = Σring × 0.0625`（**先平均**）→ `>=0.16 → 0.16`；
+    /// 2. 战斗未判定时：单位更新（占位开火）→ 计时 `-= v184`（夹 `[0,5999]`）→ 胜负判定；
+    /// 3. 已判定后：`finish += v184`，`> 0.6` 形成 outcome（只形成一次）。
+    pub fn tick(&mut self, dt: f32) {
+        self.frame = self.frame.wrapping_add(1);
+
+        // 原版 slg::Update 在进 sub_42E920 之前乘倍速（10×/0.1×）；M1 恒 1.0，不接按键。
+        let raw = if dt.is_finite() && dt > 0.0 {
+            dt * self.speed_multiplier
+        } else {
+            0.0
+        };
+
+        // step 1：16 槽采样环（ctx+2264 / ctx+2328）。
+        self.dt_ring[self.dt_ring_idx] = raw;
+        self.dt_ring_idx = (self.dt_ring_idx + 1) % DT_RING_LEN;
+        // step 2：固定 16 槽求平均（不是只除已填槽）→ 记录 <0.1 标志 → 上限钳位。
+        let mut v = self.dt_ring.iter().sum::<f32>() * 0.0625;
+        self.low_dt_flag = v < DT_LOW_FLAG_THRESHOLD;
+        if v >= DT_CLAMP_SECONDS {
+            v = DT_CLAMP_SECONDS;
+        }
+        self.smooth_dt = v;
+
+        if self.finished {
+            return;
+        }
+
+        // step 3-7：只有还没判定时才推进单位与计时。
+        if self.last_code.is_none() {
+            self.battle_elapsed += v;
+            self.step_units(v);
+            // `if (!ctx+8856) ctx+64 -= v184`；`<0→0; >5999→5999`。
+            self.timer = (self.timer - v).clamp(0.0, TIMER_MAX_SECONDS);
+            if let Some(code) = self.judge() {
+                self.last_code = Some(code);
+                self.win = Some(code <= 5);
+                self.code_frame = Some(self.frame);
+                self.finish_elapsed = 0.0;
+                if code == 5 || code == 6 {
+                    self.timer = 0.0;
+                }
+                let why = match code {
+                    1 => "全歼敌军舰队（#200，敌方存活数 == 0）",
+                    5 => "时间到且 #210=ON",
+                    6 => "时间耗尽（#220=ON，ctx+64 <= 0.0001）",
+                    7 => "保护单位全灭（#222..#229 & #221=AND，按原版 v180 公式）",
+                    _ => "扩展条件（M1 未启用）",
+                };
+                let line = format!(
+                    "[{SLG_M1_TAG}] 判定 code={code} {} @t={:.2}s frame={} 计时剩 {:.3}s",
+                    if code <= 5 { "胜" } else { "负" },
+                    self.battle_elapsed,
+                    self.frame,
+                    self.timer
+                );
+                self.push_log(line);
+                self.push_log(format!("[{SLG_M1_TAG}] 判定依据：{why}；进入 0.6s 收尾（ctx+428 += v184）"));
+                println!(
+                    "[SLG] [{SLG_M1_TAG}] {} 判定 code={code}（{why}）@t={:.2}s frame={} → 0.6s 收尾",
+                    self.table_name, self.battle_elapsed, self.frame
+                );
+            }
+        }
+
+        // step 8：ctx+428 += v184；>0.6f → 形成结果（原版紧接着 sub_42E020(1)）。
+        if self.last_code.is_some() {
+            self.finish_elapsed += v;
+            if self.finish_elapsed > FINISH_WAIT_SECONDS {
+                self.finalize();
+            }
+        }
+    }
+
+    /// 单位更新（**M1 占位**）：只有 `order == 攻击(3)` 且存活的单位参与；
+    /// 目标死/无 → 自动改打最近存活敌人；冷却到 → 打一发：
+    /// - 命中 = 100%（无随机）；
+    /// - 伤害 = `ceil(target.max_hp / attacker.shots_to_kill)`（整数，至少 1）；
+    /// - 冷却 `+= 0.5s`（固定占位间隔）。
+    /// 按 units 顺序（先 AW 后 EF）逐个处理，同帧内先手击毁对后手立即可见。
+    fn step_units(&mut self, dt: f32) {
+        let n = self.units.len();
+        for i in 0..n {
+            if !self.units[i].alive || self.units[i].order != ORDER_ATTACK {
+                continue;
+            }
+            // 1) 目标：仍存活则沿用；否则重选最近存活敌人（占位规则）。
+            let target_idx = match self.units[i].target_mu.clone() {
+                Some(ref id) => match self.units.iter().position(|u| u.alive && u.mu_id == *id) {
+                    Some(t) => t,
+                    None => match self.nearest_living_enemy(i) {
+                        Some(t) => {
+                            self.units[i].target_mu = Some(self.units[t].mu_id.clone());
+                            t
+                        }
+                        None => continue,
+                    },
+                },
+                None => match self.nearest_living_enemy(i) {
+                    Some(t) => {
+                        self.units[i].target_mu = Some(self.units[t].mu_id.clone());
+                        t
+                    }
+                    None => continue,
+                },
+            };
+            // 2) 占位冷却。
+            self.units[i].cooldown -= dt;
+            if self.units[i].cooldown > 0.0 {
+                continue;
+            }
+            self.units[i].cooldown += M1_FIRE_INTERVAL_SECONDS;
+            // 3) 占位伤害：ceil(max_hp / 击破所需发数)，整数运算。
+            let shots = self.units[i].shots_to_kill.max(1) as i64;
+            let target_max_hp = self.units[target_idx].max_hp.max(1);
+            let dmg = ((target_max_hp + shots - 1) / shots).max(1);
+            self.units[i].shots_fired += 1;
+            let attacker_aw = self.units[i].is_aw();
+            if attacker_aw {
+                self.shots_fired_aw += 1;
+            } else {
+                self.shots_fired_ef += 1;
+            }
+            self.units[target_idx].hp = (self.units[target_idx].hp - dmg).max(0);
+            self.units[target_idx].hits_taken += 1;
+            let killed = self.units[target_idx].hp <= 0;
+            let attacker_mu = self.units[i].mu_id.clone();
+            let attacker_wpn = self
+                .units[i]
+                .primary_weapon
+                .as_ref()
+                .map(|w| w.code.clone())
+                .unwrap_or_else(|| "∅".to_string());
+            let target_mu = self.units[target_idx].mu_id.clone();
+            let target_aw = self.units[target_idx].is_aw();
+            if killed {
+                self.units[target_idx].alive = false;
+                self.units[target_idx].target_mu = None;
+                if attacker_aw && !target_aw {
+                    self.ef_destroyed_by_aw += 1;
+                } else if !attacker_aw && target_aw {
+                    self.aw_lost += 1;
+                }
+                let target_name = self.units[target_idx].name.clone();
+                let line = format!(
+                    "[M1占位 t={:.2}s] {}({}) 击毁 {}「{}」 伤害 {}（ceil({}/{})）",
+                    self.battle_elapsed,
+                    attacker_mu,
+                    attacker_wpn,
+                    target_mu,
+                    target_name,
+                    dmg,
+                    target_max_hp,
+                    shots
+                );
+                self.push_log(line);
+            }
+        }
+    }
+
+    /// 与 `i` 阵营不同、存活的最近单位下标（平方距离，坐标取矩阵平移；并列取下标小者）。
+    fn nearest_living_enemy(&self, i: usize) -> Option<usize> {
+        let me = &self.units[i];
+        let mut best: Option<(usize, f32)> = None;
+        for (j, other) in self.units.iter().enumerate() {
+            if !other.alive || other.faction == me.faction {
+                continue;
+            }
+            let dx = other.pos[0] - me.pos[0];
+            let dy = other.pos[1] - me.pos[1];
+            let dz = other.pos[2] - me.pos[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            match best {
+                Some((_, bd)) if d2 >= bd => {}
+                _ => best = Some((j, d2)),
+            }
+        }
+        best.map(|(j, _)| j)
+    }
+
+    /// 存活数 `(AW, EF)`。
+    fn living_counts(&self) -> (usize, usize) {
+        let aw = self
+            .units
+            .iter()
+            .filter(|u| u.alive && u.faction == Faction::Aw)
+            .count();
+        let ef = self
+            .units
+            .iter()
+            .filter(|u| u.alive && u.faction == Faction::Ef)
+            .count();
+        (aw, ef)
+    }
+
+    /// 胜负判定（docs/174 §7.3 的原版顺序：**6 → 7 → 1 → 2 → 3 → 4 → 5**）。
+    /// 调用方保证当前尚未出结果（`last_code == None`）。
+    fn judge(&self) -> Option<u8> {
+        // code 6（0x10）：#220 ON && ctx+8==-1 && ctx+64 <= 0.0001 → 负。
+        if self.rules.timeout_lose && self.timer <= 0.0001 {
+            return Some(6);
+        }
+        // code 7（0x20；#221 非 AND 时再或 0x40）：保护名单公式（见 check_protected）。
+        // 原版无条件 `ctx+7508 |= 0x20`，所以恒检查。
+        if self.check_protected() {
+            return Some(7);
+        }
+        // code 1（0x01）：#200 ON，且找不到存活的敌单位（kind 位/头单位退化分支 M1 略）。
+        if self.rules.all_enemy_dead_win && self.living_counts().1 == 0 {
+            return Some(1);
+        }
+        // code 2 / 3 / 4：M1 未启用（骨架，见 check_extra_codes）。
+        if let Some(code) = self.check_extra_codes() {
+            return Some(code);
+        }
+        // code 5（0x04）：#210 ON && ctx+8==-1 && ctx+64 <= 0.0001 → 胜（与 #220 互斥）。
+        if self.rules.timeout_win && self.timer <= 0.0001 {
+            return Some(5);
+        }
+        None
+    }
+
+    /// code 7：照抄 docs/174 §7.3 的 `v180[0..7]` 语义。
+    ///
+    /// - `v[i]=1`；空槽 → `((~0x7508_mask)>>6)&1`：AND（0x20，bit6=0）→ **1**；
+    ///   ANY（0x60，bit6=1）→ **0**；
+    /// - 名单里的 MU 在活单位里找到 → `v[i]=0`；
+    /// - ANY（`#221 != AND`）：任一 `v[i]!=0` → 负（= 名单里任一 MU 阵亡）；
+    ///   AND：全部 `v[i]!=0` → 负（= 名单里**全部** MU 阵亡；空槽恒 1 不挡）。
+    ///
+    /// 单名单 + AND（mp01_1_1 `[MU103]`、mp01_2_1 `[MU100]`）：该 MU 死 → 负。
+    fn check_protected(&self) -> bool {
+        let mut v = [1u8; 8];
+        for (i, name) in self.rules.protected.iter().enumerate() {
+            if name.is_empty() {
+                // ((~mask) >> 6) & 1：AND 模式（mask 无 0x40）→ 1；ANY → 0。
+                v[i] = if self.rules.protected_any { 0 } else { 1 };
+            } else if self
+                .units
+                .iter()
+                .any(|u| u.alive && u.mu_id.eq_ignore_ascii_case(name))
+            {
+                v[i] = 0;
+            }
+        }
+        if self.rules.protected_any {
+            v.iter().any(|&x| x != 0)
+        } else {
+            v.iter().all(|&x| x != 0)
+        }
+    }
+
+    /// **M1 未启用的 code 2/3/4 通用检查器骨架**（docs/174 §7.3）。
+    ///
+    /// - code 2（`#201` ON + `#202..#209` 名单）：8 个指定 MU 在活单位里全找不到 → 胜；
+    /// - code 3（`#230` ≠ 0）：总击坠（M1 用本场 AW 击毁 EF 数）≥ 阈值 → 胜；
+    /// - code 4（`#211` ON）：需要到达点几何判定（`ctx+744..768` 的点表/法线），M1 **未实现**。
+    ///
+    /// 通过常量 [`M1_ENABLE_EXTRA_CODES`] 保持关闭：mp01_1_1 / mp01_2_1 靠 code 1 / 6 / 7 即可闭环。
+    fn check_extra_codes(&self) -> Option<u8> {
+        if !M1_ENABLE_EXTRA_CODES {
+            return None;
+        }
+        if self.rules.specified_mu_dead_win {
+            let targets = self.rules.target_list();
+            if !targets.is_empty()
+                && targets.iter().all(|name| {
+                    !self
+                        .units
+                        .iter()
+                        .any(|u| u.alive && u.mu_id.eq_ignore_ascii_case(name))
+                })
+            {
+                return Some(2);
+            }
+        }
+        if self.rules.kill_threshold > 0
+            && i64::from(self.ef_destroyed_by_aw) >= self.rules.kill_threshold
+        {
+            return Some(3);
+        }
+        // code 4（到达）：M1 骨架返回 None —— 几何判定未实现，见函数文档。
+        None
+    }
+
+    /// 收尾到点：形成 outcome（一次性），胜利时构造结果写回包。
+    fn finalize(&mut self) {
+        let Some(code) = self.last_code else {
+            return;
+        };
+        let win = code <= 5;
+        self.win = Some(win);
+        let outcome = if !win {
+            SlgOutcome::GameOver
+        } else if self.rules.result_route_on {
+            SlgOutcome::Result
+        } else {
+            SlgOutcome::Advance
+        };
+        if win && self.victory_write.is_none() {
+            self.victory_write = Some(self.build_victory_write());
+        }
+        self.finished = true;
+        self.outcome = Some(outcome);
+        let line = format!(
+            "[{SLG_M1_TAG}] 收尾完成（ctx+428={:.3}s > 0.60s）→ {:?}：#26={}，code={}",
+            self.finish_elapsed,
+            outcome,
+            if self.rules.result_route_on { "ON" } else { "OFF" },
+            code
+        );
+        self.push_log(line.clone());
+        println!("[SLG] [{SLG_M1_TAG}] {} 收尾完成 → {:?}（code={}）", self.table_name, outcome, code);
+    }
+
+    /// **M1 占位**结果块（docs/175 §3.2/§3.4/§4/§5.1 的字段关系，数值全是占位）：
+    ///
+    /// - `soa.count = 7`；
+    /// - `arr_a[i]` = 该类**创建数**（本场全部 19 / 21 个单位在开局一次性创建；M1 无增援），
+    ///   分类用 [`placeholder_result_row`]：`(UN 末 nibble) % 6`（**占位**，非原版 0x1000 类判断）；
+    /// - `arr_b[i] = 0`（原版语义未证 docs/175 §3.4/§10；置 0 避免 style 2 清行）；
+    /// - `arr_c[i]` = 我方击毁的敌方单位数，按被击毁者同一行映射分组；
+    /// - `arr_d[i] = 100 × arr_c[i]`（战斗评价占位分）；`arr_e[i] = 25 × arr_c[i]`（额外得分占位）；
+    /// - `arr_f[i] = arr_d[i] + arr_e[i]`（docs/175 §3.4 `sub_435840` 的 arrF=arrD+arrE）；
+    /// - `a_i[k] = arr_d[k+1] + arr_e[k+1]`（记录 k ↔ 结果行 k+1，docs/175 §3.2/§4），
+    ///   `b_i[k] = arr_c[k+1]`，`score_total = Σ a_i[0..5]`，`kill_total = Σ b_i[0..5]`
+    ///   （M1 占位：decoder 把 TOTAL c5 当旧 P+712 + score_total、c4 当旧 P+720 + kill_total）。
+    fn build_victory_write(&self) -> SlgVictoryWrite {
+        let mut soa = SlgResultSoa::default();
+        soa.count = RESULT_ROWS as u32;
+        for u in &self.units {
+            soa.arr_a[u.class_row] += 1;
+            if u.faction == Faction::Ef && !u.alive {
+                soa.arr_c[u.class_row] += 1;
+            }
+        }
+        for i in 0..RESULT_ROWS {
+            soa.arr_d[i] = 100 * soa.arr_c[i];
+            // M1 占位额外得分：每击坠 25 分（故意非 0，好让 arrF=arrD+arrE 的关系可被测试盯住）。
+            soa.arr_e[i] = 25 * soa.arr_c[i];
+            soa.arr_f[i] = soa.arr_d[i] + soa.arr_e[i];
+        }
+        let mut w = SlgVictoryWrite {
+            soa,
+            a_i: [0; 5],
+            b_i: [0; 5],
+            score_total: 0,
+            kill_total: 0,
+        };
+        for k in 0..5 {
+            w.a_i[k] = w.soa.arr_d[k + 1].saturating_add(w.soa.arr_e[k + 1]);
+            w.b_i[k] = w.soa.arr_c[k + 1];
+        }
+        w.score_total = w.a_i.iter().sum();
+        w.kill_total = w.b_i.iter().sum();
+        w
+    }
+
+    // =====================================================================
+    // 公共 API（lead 的 AdvScene 按此调用）
+    // =====================================================================
+
+    /// 占位交互（**M1 占位，非原版输入映射**）：`Confirm`（Enter）或 `Click`（左键）→
+    /// [`Self::issue_all_attack`]；其它事件忽略（`_ => {}` 兜底，不 panic）。
+    pub fn handle(&mut self, event: rt_gfx::input::InputEvent) {
+        match event {
+            InputEvent::Confirm | InputEvent::Click { .. } => {
+                self.issue_all_attack();
+            }
+            _ => {}
+        }
+    }
+
+    /// 战斗进行中 / 0.6s 收尾等待 → `true`；**形成 outcome 后即 `false`**（取走后仍 `false`）。
+    pub fn busy(&self) -> bool {
+        !self.finished
+    }
+
+    /// 收尾完成后一次性交出 outcome（`Advance` / `Result` / `GameOver`）；第二次调用 `None`。
+    pub fn take_outcome(&mut self) -> Option<SlgOutcome> {
+        if !self.finished {
+            return None;
+        }
+        let out = self.outcome.take();
+        if out.is_some() {
+            self.outcome_taken = true;
+        }
+        out
+    }
+
+    /// 胜利时 `Some`（含结果 SoA + 累加包）；失败/未判定 `None`。
+    /// 在判定后 0.6 s 收尾形成 outcome 的那一刻构造。
+    pub fn victory_write(&self) -> Option<&SlgVictoryWrite> {
+        self.victory_write.as_ref()
+    }
+
+    /// 640×480 占位画面（**M1 开发占位，2D 非 1:1**）：
+    /// 第 0 个 = 全屏深色底（`SpriteDraw::solid`，无贴图），第 1 个 = 占位画布贴图（文字+面板）。
+    /// 贴图首次 `Renderer::upload`，内容变化时 `Renderer::update_texture` 原地更新；
+    /// `release_gpu` 用 `Renderer::free_texture` 释放。
+    pub fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
+        self.sprites_with_sink(renderer)
+    }
+
+    /// [`Self::sprites`] 的泛型实现（真实路径用 `Renderer`，无 GPU 测试注入记录型 sink）。
+    pub(super) fn sprites_with_sink<S: SlgTextureSink>(&mut self, sink: &mut S) -> Vec<SpriteDraw> {
+        let signature = self.display_signature();
+        if self.texture.is_none() || self.tex_sig != signature {
+            self.ensure_fonts();
+            let canvas = super::render::build(self, self.font_body.as_ref(), self.font_title.as_ref());
+            let surface = fmt_image::Surface {
+                width: canvas.width,
+                height: canvas.height,
+                pixels: super::render::unpremultiply(canvas.pixels.clone()),
+            };
+            let tex = match self.texture.take() {
+                Some(old) if sink.slg_update(old, &surface) => old,
+                Some(old) => {
+                    sink.slg_free(old);
+                    sink.slg_upload(&surface)
+                }
+                None => sink.slg_upload(&surface),
+            };
+            self.texture = Some(tex);
+            self.tex_sig = signature;
+            self.last_canvas = Some(canvas);
+        }
+        let mut out = vec![SpriteDraw::solid(0.0, 0.0, (640.0, 480.0), [8, 12, 20, 255])];
+        if let Some(tex) = self.texture {
+            out.push(SpriteDraw::new(tex, 0.0, 0.0));
+        }
+        out
+    }
+
+    /// 释放本场景上传的全部贴图（幂等：第一次 `free_texture`，之后无操作）。
+    pub fn release_gpu(&mut self, renderer: &mut Renderer) {
+        self.release_gpu_with_sink(renderer);
+    }
+
+    /// [`Self::release_gpu`] 的泛型实现（无 GPU 测试用）。
+    pub(super) fn release_gpu_with_sink<S: SlgTextureSink>(&mut self, sink: &mut S) {
+        if let Some(id) = self.texture.take() {
+            sink.slg_free(id);
+        }
+        self.tex_sig.clear();
+    }
+
+    // ---- 供测试/集成观察 ----
+
+    pub fn table_name(&self) -> &str {
+        &self.table_name
+    }
+
+    /// 剩余秒（`ctx+64`；`#20×60` 起，按平滑 dt 递减）。
+    pub fn timer_remaining(&self) -> f32 {
+        self.timer
+    }
+
+    /// `(我方 AW 存活数, 敌方存活数)`。
+    pub fn living(&self) -> (usize, usize) {
+        self.living_counts()
+    }
+
+    /// 判定的原版 code 1..7（到达时写入，粘性；未判定 `None`）。
+    pub fn last_code(&self) -> Option<u8> {
+        self.last_code
+    }
+
+    /// 占位命令：全部存活我方 → 攻击最近存活敌人（可重复调用；已判定后不收）。
+    pub fn issue_all_attack(&mut self) {
+        if self.last_code.is_some() || self.finished {
+            self.push_log(format!("[{SLG_M1_TAG}] 已判定/收尾，忽略全军攻击命令"));
+            return;
+        }
+        let n = self.units.len();
+        let mut assigned: Vec<String> = Vec::new();
+        let mut ordered = 0u32;
+        for i in 0..n {
+            if !self.units[i].alive || !self.units[i].is_aw() {
+                continue;
+            }
+            let target = self.nearest_living_enemy(i);
+            self.units[i].order = ORDER_ATTACK;
+            self.units[i].order_text = "攻击".to_string();
+            match target {
+                Some(t) => {
+                    let tid = self.units[t].mu_id.clone();
+                    self.units[i].target_mu = Some(tid.clone());
+                    assigned.push(format!("{}→{}", self.units[i].mu_id, tid));
+                    ordered += 1;
+                }
+                None => {
+                    self.units[i].target_mu = None;
+                }
+            }
+        }
+        let line = format!(
+            "[M1占位命令] 全军攻击：{} 个存活我方 → 最近存活敌人（{}）",
+            ordered,
+            assigned.join(", ")
+        );
+        self.push_log(line);
+        println!("[SLG] [{SLG_M1_TAG}] {} 全军攻击：{} 个我方 → {:?}", self.table_name, ordered,
+            self.units
+                .iter()
+                .filter(|u| u.is_aw() && u.alive)
+                .map(|u| (u.mu_id.as_str(), u.target_mu.as_deref()))
+                .collect::<Vec<_>>());
+    }
+
+    /// 多行状态摘要（测试/日志用，纯文本）。
+    pub fn summary(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(
+            s,
+            "SLG {SLG_M1_TAG} · {} (payload=0x{:04X}, {}, 非 1:1)",
+            self.table_name, self.payload, self.stage_title
+        );
+        let state = if self.finished {
+            format!("已形成 outcome {:?}", self.outcome)
+        } else if self.last_code.is_some() {
+            format!("收尾中 {:.3}/0.60s", self.finish_elapsed)
+        } else {
+            "进行中".to_string()
+        };
+        let _ = writeln!(
+            s,
+            "状态: {state} | busy={} | frame={} | 判定 code={:?} @frame={:?} | 胜={:?}",
+            self.busy(),
+            self.frame,
+            self.last_code,
+            self.code_frame,
+            self.win
+        );
+        let (aw, ef) = self.living();
+        let _ = writeln!(
+            s,
+            "存活: AW {aw}/{} EF {ef}/{} | 击毁 EF {} | 损失 AW {} | 开火 AW {} 发 / EF {} 发",
+            self.aw_total,
+            self.ef_total,
+            self.ef_destroyed_by_aw,
+            self.aw_lost,
+            self.shots_fired_aw,
+            self.shots_fired_ef
+        );
+        let _ = writeln!(
+            s,
+            "计时: 剩 {:.3}s / 初 {:.1}s | smooth_dt={:.6}s（16 帧环均值, 钳 {:.2}）| low_dt={} | 战斗已推进 {:.3}s",
+            self.timer,
+            self.initial_timer,
+            self.smooth_dt,
+            DT_CLAMP_SECONDS,
+            self.low_dt_flag,
+            self.battle_elapsed
+        );
+        let _ = writeln!(s, "条件(真): {}", self.rules.describe());
+        let _ = writeln!(s, "读过的表(真): {}", self.files_read.join(", "));
+        for u in &self.units {
+            let wpn = match &u.primary_weapon {
+                Some(w) => format!("{}「{}」{}发/击破(占位 #10={})", w.code, w.name, u.shots_to_kill, w.fields[0]),
+                None => format!("无主武器（占位 {}发/击破）", u.shots_to_kill),
+            };
+            let _ = writeln!(
+                s,
+                "  [{}] {} {} {} HP {}/{} 燃料 {}/{} SP {} 命令 {}({}) 初始{:?} 目标 {} 阵位 {} {} 行{} {}",
+                u.faction.as_str(),
+                u.mu_id,
+                u.un_type,
+                u.name,
+                u.hp,
+                u.max_hp,
+                u.fuel,
+                u.max_fuel,
+                u.sp,
+                order_label(u.order),
+                u.order,
+                u.initial_order_text,
+                u.target_mu.as_deref().unwrap_or("—"),
+                u.alive,
+                wpn,
+                u.class_row,
+                if u.alive { "存活" } else { "阵亡" }
+            );
+        }
+        if !self.unknown_order_texts.is_empty() {
+            let _ = writeln!(s, "未知 #111 文本: {}", self.unknown_order_texts.join("; "));
+        }
+        let _ = writeln!(s, "最近日志（{} 条）:", self.log.len());
+        for l in &self.log {
+            let _ = writeln!(s, "  {l}");
+        }
+        s
+    }
+
+    // ---- 额外只读观察（测试/调试） ----
+
+    pub fn payload(&self) -> u16 {
+        self.payload
+    }
+
+    /// 关卡标题（STAGE `#1`，如 `ST0111`）。
+    pub fn stage_title(&self) -> &str {
+        &self.stage_title
+    }
+
+    /// 是否已形成 outcome（= `!busy()`）。
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    pub fn units(&self) -> &[M1Unit] {
+        &self.units
+    }
+
+    pub fn unit(&self, mu_id: &str) -> Option<&M1Unit> {
+        self.units.iter().find(|u| u.mu_id == mu_id)
+    }
+
+    /// 初始计时（`#20 × 60` 秒）。
+    pub fn initial_timer_seconds(&self) -> f32 {
+        self.initial_timer
+    }
+
+    /// 上一步的平滑后有效 dt（`v184`）。
+    pub fn smooth_dt_seconds(&self) -> f32 {
+        self.smooth_dt
+    }
+
+    /// `ctx+12688`（`v184 < 0.1`）。
+    pub fn low_dt_flag(&self) -> bool {
+        self.low_dt_flag
+    }
+
+    /// 判定后的收尾累计（`ctx+428`，秒；>0.6 形成 outcome）。
+    pub fn finish_elapsed_seconds(&self) -> f32 {
+        self.finish_elapsed
+    }
+
+    /// 判定发生的帧号（`tick` 调用计数，从 1 起）。
+    pub fn code_frame(&self) -> Option<u64> {
+        self.code_frame
+    }
+
+    pub fn frame_count(&self) -> u64 {
+        self.frame
+    }
+
+    pub fn rules(&self) -> &StageRules {
+        &self.rules
+    }
+
+    pub fn files_read(&self) -> &[String] {
+        &self.files_read
+    }
+
+    pub fn logs(&self) -> Vec<String> {
+        self.log.iter().cloned().collect()
+    }
+
+    pub fn aw_total(&self) -> usize {
+        self.aw_total
+    }
+
+    pub fn ef_total(&self) -> usize {
+        self.ef_total
+    }
+
+    pub fn shots_fired(&self) -> (u32, u32) {
+        (self.shots_fired_aw, self.shots_fired_ef)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_timer_for_test(&mut self, seconds: f32) {
+        self.timer = seconds;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_rule_for_test(&mut self, f: impl FnOnce(&mut StageRules)) {
+        f(&mut self.rules);
+    }
+
+    /// 无 GPU 自测入口：加载字体（若有）并构建当前 640×480 占位画布。
+    #[cfg(test)]
+    pub(crate) fn canvas_preview_for_test(&mut self) -> fmt_font::Canvas {
+        self.ensure_fonts();
+        super::render::build(self, self.font_body.as_ref(), self.font_title.as_ref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_canvas_for_test(&self) -> Option<&fmt_font::Canvas> {
+        self.last_canvas.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn texture_handle_for_test(&self) -> Option<TextureId> {
+        self.texture
+    }
+
+    // ---- 内部：日志 / 字体 / 画面签名 ----
+
+    fn push_log(&mut self, line: impl Into<String>) {
+        let line = line.into();
+        self.log_seq = self.log_seq.wrapping_add(1);
+        while self.log.len() >= LOG_MAX {
+            self.log.pop_front();
+        }
+        self.log.push_back(line);
+    }
+
+    fn ensure_fonts(&mut self) {
+        if self.font_tried {
+            return;
+        }
+        self.font_tried = true;
+        let Some(path) = fmt_font::font::find_heiti() else {
+            eprintln!("[SLG][{SLG_M1_TAG}] 找不到系统黑体（simhei/msyh/simsun）：占位画面只画深色底+面板/HP 条，无文字");
+            return;
+        };
+        match fmt_font::SystemFont::load(&path, 15.0) {
+            Ok(f) => self.font_body = Some(f),
+            Err(e) => eprintln!("[SLG][{SLG_M1_TAG}] 正文占位字体加载失败（{e}）：占位画面无正文文字"),
+        }
+        match fmt_font::SystemFont::load(&path, 20.0) {
+            Ok(f) => self.font_title = Some(f),
+            Err(e) => eprintln!("[SLG][{SLG_M1_TAG}] 标题占位字体加载失败（{e}）：标题退回正文/不画"),
+        }
+    }
+
+    /// 画面需要重绘的签名：任何会影响显示的状态变化都改变它（避免每帧重光栅化）。
+    fn display_signature(&self) -> String {
+        let mut s = String::with_capacity(768);
+        let _ = write!(
+            s,
+            "code={:?};fin={};fe10={};logseq={};timerceil={};frame={};elapsed_sec={};aw={};ef={};busy={}",
+            self.last_code,
+            self.finished,
+            (self.finish_elapsed * 10.0) as i64,
+            self.log_seq,
+            self.timer.ceil() as i64,
+            self.frame,
+            self.battle_elapsed.ceil() as i64,
+            self.aw_total,
+            self.ef_total,
+            self.finished
+        );
+        for u in &self.units {
+            let _ = write!(
+                s,
+                "|{}:{}:{}:{}:{}:{}:{}",
+                u.mu_id,
+                u.alive as u8,
+                u.hp,
+                u.order,
+                u.target_mu.as_deref().unwrap_or("-"),
+                u.shots_fired,
+                u.hits_taken
+            );
+        }
+        s
+    }
+}
+
+/// **M1 占位**：`ctx+7508` 的 code 2/3/4 骨架总开关（见 [`SlgScene::check_extra_codes`]）。
+const M1_ENABLE_EXTRA_CODES: bool = false;
+
+/// 手写 `Debug`（不打印字体/贴图句柄；只给测试的 `unwrap_err` / 日志一个短摘要）。
+impl std::fmt::Debug for SlgScene {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlgScene")
+            .field("table_name", &self.table_name)
+            .field("payload", &self.payload)
+            .field("living", &self.living_counts())
+            .field("timer", &self.timer)
+            .field("last_code", &self.last_code)
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
+}
