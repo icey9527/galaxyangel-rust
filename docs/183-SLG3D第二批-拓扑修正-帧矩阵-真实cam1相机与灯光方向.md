@@ -98,6 +98,8 @@ pub fn extract_frame_worlds(file: &XFile) -> Result<Vec<XFrameWorld>, XError> //
 - `--model-scale S`：**仅 debug 可视化**，把每个单位本地模型等比放大 ×S，世界位置不变（默认 1.0；用于近看多单位遮挡；日志/文档标注，不冒充原版比例）。
 - 真机 release（2026-12-20 02:2x 手动 `cargo build --release -p desktop`；最终由 `build_release.ps1` 重建成 exe）：
 
+> **最终 release 复验**：`tools/build_release.ps1` 构建的 exe（2026-12-20 02:38:25，9,474,560 B，脚本确认「比最后一次改动新」）复跑 `--debug 3d --unit MU103 --camera real` → PASS，`_tmp/3d_shots/m3_final_mu103_real/slg3d_MU103_0111.png` sha256 `14bf195b…`（与下表一致）；复跑 `--debug 3d --unit MU100` → `m3_final_mu100_au/slg3d_MU100_0111.png` sha256 `2ba73e52…`（一致）；同 exe `--debug slg --payload 0x0111 --auto confirm --expect advance` → PASS 617 帧/5 图（`_tmp/slg_sandbox_final3.log`）。日志：`_tmp/d3_sandbox_final_mu103_real.log`、`_tmp/d3_sandbox_final_mu100_au.log`。代码提交 `7be9afe`、台账 `da683ab`。
+
 | 运行 | 日志 | 结果 | PNG（640×480，1,229,438B）sha256 | 备注 |
 |---|---|---|---|---|
 | `--unit MU100`（默认 au/debug 相机） | `_tmp/d3_sandbox_mu100_fixed_run1.log` | PASS：`ou02A_0.x` 1169 顶点/1710 三角（0 四边）/2 部件；展开 5130 顶点/1710 三角；2 draws | `_tmp/3d_shots/m2_lod0_au/slg3d_MU100_0111.png` → `2ba73e521f214823e60ab3f60a2feb5730905f53a59434c7d673c2bbb3856ca8` | 修复后同一飞船呈对称双舱战机，无旧版“首角=顶点3”的乱穿 |
