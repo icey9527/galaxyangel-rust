@@ -1,10 +1,13 @@
 //! SLG M1 **占位 HUD/画面**（640×480，非 1:1）。
 //!
-//! 2026-12-20（docs/184）：真实 3D 背景已接进 `SlgScene`——[`build_overlay`] 是叠加在
-//! 真实 3D 上的**紧凑 M1 占位护栏 HUD**（透明底 + 顶栏/状态行/底部提示条），让舰船可见；
+//! 2026-12-20（docs/184 → docs/187）：真实 3D 背景已接进 `SlgScene`——[`build_overlay`]
+//! 在真实 3D 上叠加 **`SLGF_32` 真实 HUD 首帧确定项第一版**（`build_real_hud`：控制台
+//! `pgcbase/pgcbt01..07/pgcpad0/1` + 右上 `pgtbase`/7 槽 `pgtime` + 左列 `pgubar/pgubt`，
+//! CPU 预乘 blit 到透明 Canvas；左上角仅留一小块 M1 占位规则护栏标签）；真实 HUD 资源
+//! 加载失败时才回退旧的紧凑 M1 占位护栏条。未接的 HUD 元素（f/B/L 态、按钮点击、雷达、
+//! 消息窗、动态 UnitStatus、pgured(.rat) 等）见 `hud.rs` 顶部——**仍不是完整原版 HUD**。
 //! [`build`] 仍是无 GPU 测试 sink 与 3D 不可用时的旧实色占位画面（深色底 + 两块面板 +
-//! 完整调试列表 + 文字 + HP 条），单元测试基线不变。两者都明确标 M1 占位、非 1:1，
-//! **不是原版 HUD**（原版 `SLGF_32` 真实 HUD 未做）。
+//! 完整调试列表 + 文字 + HP 条），单元测试基线不变。
 //! 文字用 `fmt-font` 的系统黑体（与 ADV/标题的占位文字层同源）；无字体时仍画色块/HP 条。
 //! 所有文字都标 `M1 开发占位`，不冒充原版 UI。
 
@@ -136,9 +139,13 @@ fn premul(rgb: [u8; 3], a: u8) -> [u8; 4] {
 /// 无 GPU 的测试 sink 与 3D 不可用时的回退。
 pub(super) fn build_overlay(
     scene: &SlgScene,
+    hud: Option<&super::hud::SlgHud>,
     font_body: Option<&SystemFont>,
     font_title: Option<&SystemFont>,
 ) -> Canvas {
+    if let Some(hud) = hud {
+        return build_real_hud(scene, hud, font_body);
+    }
     let mut c = Canvas::filled(W, H, [0, 0, 0, 0]);
     let (aw_alive, ef_alive) = scene.living();
     // ---- 顶栏（不透明）----
@@ -210,6 +217,124 @@ pub(super) fn build_overlay(
             draw_text(&mut c, fb, 8, 462, "M1 占位：命中100% · 0.5s/发 · 非 1:1", C_DIM, 360);
         }
         draw_right(&mut c, fb, 632, 462, "3D: 真实模型 · au 帧 · Light 方向", C_DIM);
+    }
+    c
+}
+
+/// 把一张已解码的 T32（直通 RGBA）按预乘 alpha 叠到透明 Canvas（Canvas 是预乘 RGBA）。
+/// 说明：原版 `CGObj::Render` 用 D3D 直通混合（SRC_ALPHA/INVSRCALPHA）；这里先在 CPU 预乘，
+/// 再经既有 `unpremultiply → GPU 直通混合` 路径合成到真实 3D 之上，与旧 overlay 相同口径。
+fn blit_hud_tex(c: &mut Canvas, tex: &super::hud::HudTex, x: i32, y: i32) {
+    let sw = tex.surface.width as i32;
+    let sh = tex.surface.height as i32;
+    let cw = c.width as i32;
+    let ch = c.height as i32;
+    for sy in 0..sh {
+        let yy = y + sy;
+        if yy < 0 || yy >= ch {
+            continue;
+        }
+        for sx in 0..sw {
+            let xx = x + sx;
+            if xx < 0 || xx >= cw {
+                continue;
+            }
+            let si = ((sy as u32 * tex.surface.width + sx as u32) * 4) as usize;
+            let Some(px) = tex.surface.pixels.get(si..si + 4) else {
+                continue;
+            };
+            let sa = u32::from(px[3]);
+            if sa == 0 {
+                continue;
+            }
+            let di = ((yy as u32 * c.width + xx as u32) * 4) as usize;
+            let inv = 255 - sa;
+            let da = u32::from(c.pixels[di + 3]);
+            for k in 0..3 {
+                let src = (u32::from(px[k]) * sa + 127) / 255;
+                let dst = (u32::from(c.pixels[di + k]) * inv + 127) / 255;
+                c.pixels[di + k] = (src + dst).min(255) as u8;
+            }
+            c.pixels[di + 3] = (sa + (da * inv + 127) / 255).min(255) as u8;
+        }
+    }
+}
+
+/// 真实 HUD 第一版（docs/185 §2.7 的 1–5 确定项；docs/187）：
+/// 透明底，按 T32 头 priority 升序 CPU blit 原版 `SLGF_32` 贴图——控制台
+/// `pgcbase/pgcbt01..07/pgcpad0/1`、右上 `pgtbase` + 7 槽 `pgtime`（剩余时间 000:00.00）、
+/// 左列 `pgubar0..5` + `pgubt1..6_0`（有 AW 单位的槽）。**未接** f/B/L 态、按钮点击、
+/// 雷达/消息窗/UnitStatus/pgured(.rat) 等（见 hud.rs 顶部）。
+/// 左上角仅保留一个半透明 **M1 占位规则护栏小标签**（明确「M1 占位规则 · 真实 HUD 首帧部分 · 非 1:1」
+/// + AW/EF 存活数 + Enter/Esc 提示）；不是原版 HUD 元素，真实 HUD 齐备且 M2 规则接管后删除。
+fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<&SystemFont>) -> Canvas {
+    let mut c = Canvas::filled(W, H, [0, 0, 0, 0]);
+    let mut layers: Vec<(u32, u32, i32, i32, &super::hud::HudTex)> = Vec::new();
+    let mut seq = 0u32;
+    for t in &hud.console {
+        layers.push((t.priority, seq, t.x, t.y, t));
+        seq += 1;
+    }
+    if let Some(t) = &hud.time_base {
+        layers.push((t.priority, seq, t.x, t.y, t));
+        seq += 1;
+    }
+    let aw_slots = scene.aw_slot_count();
+    for i in 0..hud.bars.len().min(aw_slots) {
+        let t = &hud.bars[i];
+        layers.push((t.priority, seq, t.x, t.y, t));
+        seq += 1;
+    }
+    for i in 0..hud.icons.len().min(aw_slots) {
+        let t = &hud.icons[i];
+        layers.push((t.priority, seq, t.x, t.y, t));
+        seq += 1;
+    }
+    // 时间数字：7 槽 x 来自 docs/185 §2.2 静态表，y=13；priority 头内 32784。
+    const TIME_X: [i32; 7] = [529, 541, 553, 574, 586, 606, 618];
+    let digits = super::hud::time_digits_for(scene.timer_remaining());
+    for (slot, x) in TIME_X.iter().enumerate() {
+        if let Some(t) = hud.digits.get(digits[slot]).and_then(|d| d.as_ref()) {
+            layers.push((t.priority, 1000 + slot as u32, *x, 13, t));
+        }
+    }
+    layers.sort_by_key(|(prio, ord, _, _, _)| (*prio, *ord));
+    for (_, _, x, y, t) in layers {
+        blit_hud_tex(&mut c, t, x, y);
+    }
+
+    // ---- M1 占位规则护栏小标签（非原版 HUD）----
+    fill_rect(&mut c, 2, 2, 410, 54, premul([10, 14, 24], 185));
+    if let Some(fb) = font_body {
+        draw_text(&mut c, fb, 6, 4, "M1 占位规则 · 真实 HUD 首帧部分 · 非 1:1", C_DIM, 400);
+        let (aw_alive, ef_alive) = scene.living();
+        let code = scene.last_code();
+        let status = if scene.awaiting_order() {
+            "等待指令".to_owned()
+        } else if let Some(code) = code {
+            format!("code={code} {}", if code <= 5 { "（胜）" } else { "（负）" })
+        } else {
+            format!("进行中 f={}", scene.frame_count())
+        };
+        draw_text(
+            &mut c,
+            fb,
+            6,
+            22,
+            &format!(
+                "AW {aw_alive}/{}  EF {ef_alive}/{}  {status}",
+                scene.aw_total(),
+                scene.ef_total()
+            ),
+            C_TEXT,
+            400,
+        );
+        let hint = if scene.awaiting_order() {
+            "Enter/左键 全军攻击开打 · Esc 不下令（M1 占位）"
+        } else {
+            "Enter/左键 全军攻击（M1 占位规则）"
+        };
+        draw_text(&mut c, fb, 6, 38, hint, C_HINT, 400);
     }
     c
 }

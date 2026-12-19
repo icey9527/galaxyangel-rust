@@ -472,6 +472,9 @@ pub(crate) struct SlgScene {
     real3d_failed: bool,
     /// 仅 `--debug slg --camera cam2` 设置的调试相机选择（由 debug-tools 门控的 setter 写入）。
     cam2_debug: bool,
+    /// 真实 HUD 资源（SLGF_32 首帧确定项；docs/185）；懒加载，仅在真实 3D 叠层路径使用。
+    hud: Option<super::hud::SlgHud>,
+    hud_tried: bool,
 }
 
 impl SlgScene {
@@ -734,6 +737,8 @@ impl SlgScene {
             real3d_tried: false,
             real3d_failed: false,
             cam2_debug: false,
+            hud: None,
+            hud_tried: false,
         };
         let (aw_alive, ef_alive) = scene.living();
         let init = format!(
@@ -1256,10 +1261,34 @@ impl SlgScene {
                     self.push_log(format!("[SLG-3D] 警告：{w}"));
                 }
                 self.real3d = Some(r3d);
+                self.ensure_hud();
             }
             Err(e) => {
                 println!("[SLG-3D] 真实 3D 未启用，保持 M1 占位画面：{e}");
                 self.push_log(format!("[SLG-3D] 真实 3D 未启用（回退占位）：{e}"));
+            }
+        }
+    }
+
+    /// 懒加载真实 HUD 贴图（docs/185 §2.7 的 1–5 确定项）；失败则叠层回退到紧凑 M1 占位护栏条。
+    fn ensure_hud(&mut self) {
+        if self.hud_tried {
+            return;
+        }
+        self.hud_tried = true;
+        match super::hud::SlgHud::load_default() {
+            Ok(h) => {
+                println!("[SLG-HUD] {}", h.info);
+                self.push_log(format!("[SLG-HUD] {}", h.info));
+                for w in &h.warnings {
+                    println!("[SLG-HUD] 警告：{w}");
+                    self.push_log(format!("[SLG-HUD] 警告：{w}"));
+                }
+                self.hud = Some(h);
+            }
+            Err(e) => {
+                println!("[SLG-HUD] 真实 HUD 未启用（叠层回退紧凑 M1 占位护栏条）：{e}");
+                self.push_log(format!("[SLG-HUD] 真实 HUD 未启用（回退紧凑占位）：{e}"));
             }
         }
     }
@@ -1275,7 +1304,7 @@ impl SlgScene {
         if self.texture.is_none() || self.tex_sig != signature {
             self.ensure_fonts();
             let canvas = if overlay3d {
-                super::render::build_overlay(self, self.font_body.as_ref(), self.font_title.as_ref())
+                super::render::build_overlay(self, self.hud.as_ref(), self.font_body.as_ref(), self.font_title.as_ref())
             } else {
                 super::render::build(self, self.font_body.as_ref(), self.font_title.as_ref())
             };
@@ -1546,6 +1575,11 @@ impl SlgScene {
 
     pub fn aw_total(&self) -> usize {
         self.aw_total
+    }
+
+    /// HUD 左列快捷槽可用 AW 槽数（docs/185 §2.3：6 槽；有单位的槽才亮图标；这里按 AW 单位数截到 6）。
+    pub(super) fn aw_slot_count(&self) -> usize {
+        self.units.iter().filter(|u| u.is_aw()).count().min(6)
     }
 
     pub fn ef_total(&self) -> usize {
