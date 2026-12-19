@@ -55,6 +55,7 @@ $env:GA_SHOT_DIR='D:\ga_remake\_tmp\3d_shots\m1_lod0'
 ## 2. 真机证据（release）
 
 > exe：手动 `cargo build --release -p desktop`（含 debug-tools 默认 feature），2026-12-20 01:39:31 版本；之后按收口流程由 `tools/build_release.ps1` 重建/复验。
+> **最终 release 复验**：`tools/build_release.ps1` 构建的 exe（2026-12-20 01:46:27，9,341,952 B，脚本确认「比最后一次改动新」）复跑 `--debug 3d --unit MU100` → PASS（draws=2 verts=10260 tris=3420），`_tmp/3d_shots/final/slg3d_MU100_0111.png` 的 sha256 与下表 `e08b…` 相同；同一 exe 跑 `--debug slg --payload 0x0111 --auto confirm --expect advance` → PASS（617 帧/5 图，`_tmp/slg_sandbox_final2.log`）→ rt-gfx 3D 改动未回归无 3D 的 2D 路径。日志：`_tmp/d3_sandbox_final_exe.log`。
 > 全部命令由代理自己启动真窗口、自己回读 PNG；日志在 `_tmp/d3_sandbox_*.log`，图在 `_tmp/3d_shots/`。
 
 | 运行 | 日志 | 结果 | PNG（640×480 RGBA，1,229,438 B 未压缩 PNG） | sha256 |
@@ -101,5 +102,5 @@ $env:GA_SHOT_DIR='D:\ga_remake\_tmp\3d_shots\m1_lod0'
 
 - 设计：`docs/180-SLG3D渲染管线接入设计.md`（实现状态见本文件；LOD 更正在 §2.1）；数据：`docs/179-SLG3D数据层侦察与首帧资源清单.md`。
 - 代码：`crates/fmt-x/{Cargo.toml,src/lib.rs,src/xof.rs,src/mox.rs,src/bmp.rs,tests/real_data.rs}`；`crates/rt-gfx/src/{math3d.rs,renderer3d.rs,renderer.rs,lib.rs}`；`apps/desktop/src/modes/debug/{d3.rs,mod.rs}`。
-- 测试日志：`_tmp/fmtx_final_tests.log`、`_tmp/rtgfx_final_tests.log`、`_tmp/d3_full_tests.log`、`_tmp/d3_parse_tests1.log`、`_tmp/ev_d3_latest.log`。
+- 测试日志：`_tmp/fmtx_final_tests.log`、`_tmp/rtgfx_final_tests.log`、`_tmp/d3_full_tests.log`、`_tmp/d3_parse_tests1.log`、`_tmp/ev_d3_1.log`。
 - 真机日志/截图：`_tmp/d3_sandbox_{mu100_lod0_run1,lod1,back,mu101,mu100_run1}.log`；`_tmp/3d_shots/{m1_lod0,m1_lod1,m1_back,m1_mu101,m1}/*.png`。
