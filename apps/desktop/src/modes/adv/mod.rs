@@ -4712,6 +4712,15 @@ impl AdvScene {
 
     /// 处理一个输入事件。
     fn handle(&mut self, event: InputEvent) {
+        // ★ docs/173：脚本跑到文件末 = 原版 `PostClose`（关窗退出）。退出请求一旦发出，
+        // 本帧剩余时间里不再处理任何输入 —— 否则按住 Ctrl 时 OS 自动重复的 `SkipHeld`
+        // 会一直刷 `[输入] SkipHeld`（用户 00:5x 日志的现场），而画面/脚本早已不动。
+        // 原版此刻主窗口已经收到 WM_CLOSE、消息循环正在退出，也不会再把按键送进 ADV。
+        // 只对「End 请求退出」（`state_ended` 且 exit_handle 已请求）生效；本移植诊断用的
+        // `Stalled` 不请求退出，仍保留 Esc 开菜单等旧行为。
+        if self.state_ended && self.exit_handle.is_requested() {
+            return;
+        }
         // 输入诊断：`--adv` 下把每个事件打出来。
         //
         // # 为什么留在这里而不是临时加
@@ -7683,63 +7692,42 @@ impl AdvScene {
             self.resume_after_skip = true;
             return;
         }
-        // ★ `End`：脚本演完了。
+        // ★ `End`：脚本走到文件末尾（或解析失败/跳转失败）—— 原版 `sub_421D00`
+        // 返回 -1 ⇒ `sub_42B930` 返回 0xF0000000；这个非零值一路回到帧循环，
+        // 最终 `PostClose` 请求关闭主窗口（WM_CLOSE）。**原版不是停在最后一屏
+        // 等玩家操作**（旧注释「没有直接证据 / 暂定行为」已被 docs/173 推翻）。
         //
-        // # 这个分支不加会怎样（实测过，不是推测）
+        // # 机器码链（docs/173，逐条 tools/disasm.py 实跑）
         //
-        // `End` 落进下面的兜底 → `pending_page = true` + `begin_page()`
-        // → `begin_page()` 调 `typing.start_page(&counts)` 把打字机
-        // **复位到当前页第 0 行**，而 `End` **不改 `state.lines`**。
+        // ```asm
+        // sub_421D00 0x421F04  or eax,-1 / ret          ; ip > end ⇒ return -1
+        // sub_42B930 0x42B941  cmp eax,-1 / jne 0x42B94F
+        //            0x42B946  mov eax,0xF0000000 / ret  ; 不调 sub_423550，直接交回
+        // sub_404B20 0x404CEB  call [director+0xC]       ; = sub_42B930（节点 Update）
+        //            ...       if (result) return result ; 非零原样上交
+        // IksApp!CD3DFrame::UpdateFrame 0x620E42E2 cmp eax,0 / jne 0x620E4418
+        // IksApp!CD3DFrame::Run         0x620E4748 cmp ebp,0 / je ...
+        //                               0x620E4750 call [vptr+0x80] ; = PostClose
+        // CD3DFrame::PostClose 0x620E4510 PostMessageA(hwnd, WM_CLOSE, 0, 0)
+        // WM_CLOSE → CGameFrame::OnClose 0x4045D0 转发当前 director vtable+0x24
+        // → AdvScene 0x40B6C0 `or eax,-1; ret`（不否决）→ CleanupDevice →
+        // DefWindowProc → DestroyWindow → WM_DESTROY → PostQuitMessage → 消息循环退出
+        // ```
         //
-        // ⇒ **最后一句台词反复重打，永不停止。**
+        // ⇒ 移植等价物 = `ExitHandle::request_exit()`（帧末由事件循环关窗；与标题
+        // 阶段点关窗同一条路）。不是回标题、不是回 map、不是下一章 w101。
         //
-        // 而且 `on_frame` 每帧都会调 `advance()`（见 `busy()`），
-        // 所以不是「重打一次」而是「一直重打」。
-        //
-        // # 原版脚本跑完之后是什么行为？——**没有直接证据**
-        //
-        // 我查了这些地方，都**没有**找到「程序走到末尾之后引擎做什么」
-        // 的反汇编或数据证据：
-        //
-        // | 查过 | 结果 |
-        // |---|---|
-        // | `docs/42` 对白推进语义 | 只讲 `sub_421AC0` 装行槽，不讲末尾 |
-        // | `docs/08` 脚本控制流 | 讲 `\` 分支与跳转，不讲末尾 |
-        // | `docs/57` ADV 等待点击 | 讲 ▼ 闪烁的循环条件，不讲末尾 |
-        // | `rt_vm::RunState` | `Finished` = 程序末尾/栈空，**是「不得再执行指令」**，不含画面语义 |
-        //
-        // `docs/42` §6 甚至反过来说：**「正确做法是把这类脚本归类，
-        // 而不是让它『跑完』」** —— 说明「跑完」在原版里不是常规路径，
-        // 真实数据里几乎所有脚本都是靠 `\Exit(n)` 交出去的
-        // （全库 79 次 `\Exit`，而「跑到 `}`」的情形主要出现在
-        // 纯变量初始化的入口脚本如 `9998.scn` / `9999.scn`）。
-        //
-        // # 所以本实现是**暂定行为**，不是「还原原版」
-        //
-        // 选择「停在最后一屏不动」，理由：
-        //
-        // 1. **它不是新的猜测** —— `Transition` / `Wait` 已经是这个形状
-        //    （不设 `pending_page`、不调 `begin_page()`、直接 `return`），
-        //    这里是同一个模式的第三次应用，不是发明新语义。
-        // 2. **它是所有候选里唯一不会骗人的** ——
-        //    自动回标题是**明确错误**的（回标题要 `\Exit(4)`，已单独实现）；
-        //    自动进下一章也是错的（那是 `\Exit(5)` 的事）。
-        //    而「停住让玩家自己关窗」至少不会把玩家带到错的地方。
-        // 3. **它保留了玩家看到的最后那一屏** —— 比清屏或黑屏更少破坏。
-        //
-        // ⚠ 若将来拿到「原版末尾行为」的证据，**应当改这里**，
-        // 而不是在别处加特判。证据可能来自：ADV 帧回调在
-        // `RunState::Finished` 时的分支、或 `sub_422080` 场景重建
-        // 路径对「没有 `\Exit` 参数」的处理。
+        // 仍**不**调 `begin_page()`、不设 `pending_page`：`End` 不改 `state.lines`，
+        // 落进兜底会把最后一句反复重打（旧缺陷）。`state_ended = true` 让
+        // `tick`/`advance`/`busy` 停下；`handle()` 开头对「已结束且已请求退出」
+        // 直接吞输入，窗口关闭前不再刷 `[输入] SkipHeld`。
         if let adv_driver::Advance::End = adv {
-            println!("  [结束] 脚本已演完，画面停在最后一屏（暂定行为，无原版证据）");
-            // 不设 `pending_page`：不重开打字机。
-            // 不调 `begin_page()`：那一屏已经完整显示过了。
-            //
-            // 也不 `request_exit()`：玩家可能还想看最后这句，
-            // 或者在菜单里做点别的。关窗是玩家的决定，不是脚本的决定
-            // （与 `\Exit(4)` 的区别正在于此：那个是**脚本要求**离开）。
+            println!(
+                "  [结束] 脚本跑到文件末尾：原版 sub_421D00=-1 → sub_42B930 返回 0xF0000000 → \
+                 CD3DFrame::Run 调 PostClose（WM_CLOSE 关窗退出）"
+            );
             self.state_ended = true;
+            self.exit_handle.request_exit();
             return;
         }
         // ★ `Stalled`：驱动层诊断出「脚本某状态没有出口」。
@@ -11234,10 +11222,15 @@ mod script_end_tests {
             .join("\n")
     }
 
-    /// ★ `End` 分支必须：置 `state_ended`、**不**调 `begin_page()`、**不**请求退出。
+    /// ★ `End` 分支必须：置 `state_ended`、**不**调 `begin_page()`、
+    /// 并调用 `exit_handle.request_exit()`（= 原版 `PostClose`，docs/173）。
     ///
-    /// 三条都是**负向**要求（「不许做什么」），因为缺陷的形态就是
-    /// 「多做了一件事」—— 把演完当成「翻下一页」。
+    /// ⚠ **docs/173 更正旧断言**：这里原先断言「`End` 分支不该请求退出」，
+    /// 依据是旧注释「原版末尾行为没有直接证据、暂定停在最后一屏」。机器码链已经
+    /// 查清：`sub_421D00` EOF → -1 → `sub_42B930` 返回 0xF0000000 →
+    /// `sub_404B20` 原样上交 → `CD3DFrame::UpdateFrame` 非零返回 →
+    /// `CD3DFrame::Run` 调 `vtable[+0x80]` = `PostClose` → `WM_CLOSE` → 关窗退出。
+    /// 所以「停住让玩家自己关窗」不是原版行为；不请求退出才是缺陷。
     #[test]
     fn end_stops_without_restarting_the_typewriter() {
         let raw = branch_body(advance_body(), "End");
@@ -11264,10 +11257,10 @@ mod script_end_tests {
              等于绕过了上一条禁令。实际分支体：\n{body}"
         );
         assert!(
-            !code.contains("request_exit()"),
-            "`End` 分支**不该**自动请求退出 —— 玩家可能还想看最后这一屏。\n\
-             脚本要求离开时用的是 `\\Exit(4)`（那条路径已单独实现并调 `request_exit`）。\n\
-             `End` 是「演完了，你自己决定」，`\\Exit(4)` 是「脚本要求走了」。\n\
+            code.contains("self.exit_handle.request_exit()"),
+            "`End` 分支**必须**请求退出：原版 `sub_421D00`=-1 → `sub_42B930` 返回 \
+             0xF0000000 → `CD3DFrame::Run` 调 `PostClose`（WM_CLOSE 关窗退出），docs/173。\n\
+             旧断言「停下等玩家自己关窗」是暂定行为，已被机器码推翻。\n\
              实际分支体：\n{body}"
         );
     }
@@ -26385,5 +26378,268 @@ mod restore_only_map_load_tests {
         ] {
             assert!(dbody.contains(must), "restore_only 恢复缺 {must}");
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// docs/173：`End`（脚本跑到文件末）= 原版 `PostClose` → WM_CLOSE（关窗退出）
+// ---------------------------------------------------------------------------
+
+/// 钉住 docs/173 的几件事：
+///
+/// 1. `Advance::End`（原版 `sub_421D00` 返回 -1 → `sub_42B930` 返回 0xF0000000）
+///    必须调 `exit_handle.request_exit()`（= 原版 `CD3DFrame::Run` 的 `PostClose`），
+///    而不是只 `state_ended = true` 停在最后一屏（2026-12 的旧暂定行为）；
+/// 2. `End` 之后 `handle()` 在记账/打印 `[输入] SkipHeld` 之前早退（用户日志刷屏）；
+/// 3. 真脚本 `9997.scn`（= 549A5551，gadat001.pak #280）：IDS3010「拜托你了」→
+///    `\ParamWin` →（关窗后脚本继续）→「再让我看一遍吧」回到同一节点再弹一次
+///    `\ParamWin`（选项 1 回归，`param_win_seq` 1→2）→「不必了，谢谢你的好意」→
+///    `}/` 落穿 IDS3011（希瓦皇子）→ IDS3012（教程）→ 文件末 → `Advance::End`。
+///
+/// ⚠ 真脚本测试直接构造 [`adv_driver::AdvDriver`]（无 GPU / 无字体）走驱动层分支链；
+/// 场景层把 `Advance::End` 变成 `request_exit()` 由前两条合成脚本测试钉住。
+#[cfg(test)]
+mod script_end_post_close_tests {
+    use super::*;
+
+    /// 与 `tests::make_scene` 同一套构造，只把 `\Exit(4)` 策略设成外壳用的
+    /// [`Exit4Policy::ReturnToTitle`]（见 `exit4_title_policy_tests::make_scene_with_policy`；
+    /// 那边是模块私有 helper，sibling 测试模块不能直接调）。
+    fn scene_with_return_to_title(src: &str) -> AdvScene {
+        let script = scn_parser::parse(src).expect("测试脚本应能解析");
+        let mut driver = adv_driver::AdvDriver::new(script);
+        driver.start_first().expect("测试脚本应能启动");
+        let mut initial_adv = driver.advance().expect("首屏 advance 应成功");
+        while matches!(initial_adv, adv_driver::Advance::FrameCost { .. }) {
+            initial_adv = driver.advance().expect("跳过帧成本后应能继续推进");
+        }
+        let layout = ui_layout::UiLayout {
+            windows: Vec::new(),
+            missing: Vec::new(),
+        };
+        let exit_handle = rt_gfx::App::new("test", (1, 1)).exit_handle();
+        AdvScene::new_with_exit4_policy(
+            layout,
+            GameMode::Story,
+            None,
+            driver,
+            None,
+            None,
+            None,
+            None,
+            None,
+            rat_layer::RatLayer::new(),
+            None,
+            None,
+            exit_handle,
+            initial_adv,
+            Exit4Policy::ReturnToTitle,
+        )
+    }
+
+    /// 合成脚本：第一屏 L1 之后 `}/` 到文件末 → `Advance::End`。
+    /// 原版链：`sub_421D00`=-1 → `sub_42B930`=0xF0000000 → `CD3DFrame::Run` 调
+    /// `PostClose` → WM_CLOSE。移植：`state_ended = true` + `exit_handle.request_exit()`。
+    ///
+    /// 变异：把 `Advance::End` 里的 `self.exit_handle.request_exit()` 删掉（回到旧
+    /// 「停在最后一屏」）→ 本条红。
+    #[test]
+    fn eof_end_requests_window_close_instead_of_freezing() {
+        let mut scene = super::tests::make_scene("IDS0001:{\n@1(\nL1\n@@)\n}/");
+        assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()]);
+        assert!(!scene.state_ended, "前提：还没结束");
+        assert!(!scene.exit_handle.is_requested(), "前提：还没请求退出");
+        let pages = scene.pages_shown;
+
+        scene.advance(); // 读掉 `@@)` 与 `}/` → 文件末 → Advance::End
+
+        assert!(scene.state_ended, "End 必须停下本节点（tick/advance/busy）");
+        assert!(
+            scene.exit_handle.is_requested(),
+            "原版 EOF → 0xF0000000 → CD3DFrame::Run → PostClose（WM_CLOSE）；\
+             移植等价物 = ExitHandle::request_exit()。旧实现只置 state_ended，停在最后一屏"
+        );
+        assert_eq!(scene.pages_shown, pages, "End 不得重开页（不重打最后一句）");
+        assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()]);
+    }
+
+    /// End 之后输入必须被吞掉（原版窗口正在关闭、消息循环退出）—— 尤其不能再
+    /// 处理 OS 自动重复的 `SkipHeld`（用户日志：`[结束]` 之后只剩 `[输入] SkipHeld` 刷屏）。
+    ///
+    /// 变异：把 `handle()` 开头的 `state_ended && exit_handle.is_requested()` 早退删掉
+    /// → `skip_held` 被写成 true，本条红。
+    #[test]
+    fn input_after_eof_is_swallowed() {
+        let mut scene = super::tests::make_scene("IDS0001:{\n@1(\nL1\n@@)\n}/");
+        scene.advance();
+        assert!(scene.state_ended && scene.exit_handle.is_requested());
+        let pages = scene.pages_shown;
+
+        scene.handle(InputEvent::SkipHeld(true));
+        assert!(
+            !scene.skip_held && !scene.driver.skip_held(),
+            "End 之后 `handle` 必须在记账/打印 `[输入] SkipHeld` 之前早退"
+        );
+        scene.handle(InputEvent::Confirm);
+        scene.handle(InputEvent::Click { x: 10.0, y: 10.0 });
+        assert_eq!(scene.pages_shown, pages, "End 之后输入不得再推进页");
+        assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()]);
+    }
+
+    /// `Stalled` 是本移植诊断（原版没有），不请求退出、保留旧的可交互行为：
+    /// `state_ended` 但 `exit_handle` 未请求时 `handle` 不早退。
+    #[test]
+    fn stalled_without_exit_request_still_receives_input() {
+        let mut scene = super::tests::make_scene("IDS0001:{\n@1(\nL1\n@@)\n}/");
+        scene.state_ended = true; // 模拟 Stalled 分支只置 state_ended、不 request_exit
+        scene.handle(InputEvent::SkipHeld(true));
+        assert!(
+            scene.skip_held,
+            "Stalled 不请求退出，SkipHeld 仍应记账（旧行为不变）"
+        );
+    }
+
+    /// 真脚本 `9997.scn`（= 549A5551，IDS0901..0907 + IDS3010..3012，全文件 0 个 `\Exit`）：
+    ///
+    /// IDS3010 `:L9997041` 的 2 选项「拜托你了 / 不，不必了」选 0 →「我知道了。那么，
+    /// 请稍等一会儿。」→ `\gfade(0)` → `\ParamWin` →（关窗后脚本继续）→
+    /// `\SceneChg(3,24)` → `\gfade(1)` →「……差不多就是这个样子。要再看一遍吗？」
+    /// → 第二个 `\SelStart`「再让我看一遍吧 / 不必了，谢谢你的好意」：
+    /// * 先选 0 → `>L9997042` → 再次 `\ParamWin`（`param_win_seq` 1→2）→ 同一选项又出现；
+    /// * 再选 1 → `>L9997043` →「这样啊。还想要看的话，随时都欢迎您来。」→ `:L9997044`
+    ///   → `}/` → 落穿 IDS3011（希瓦皇子）→ `}/` → IDS3012（指挥系统教程）→ 文件末 `}/`
+    ///   → `sub_41EF20` 找不到下一行 `ID` → `sub_421D00` 返回 -1 → `Advance::End`。
+    ///
+    /// 这一条同时钉住「选 1 不是停死、而是真到了 EOF」「选项 1 回环重开参数窗」。
+    #[test]
+    fn real_9997_refuse_option_falls_through_to_ids3011_ids3012_and_eof() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过：没有资源目录");
+            return;
+        };
+        let Ok(raw) = assets.read_path("9997.scn") else {
+            eprintln!("跳过：读不到 9997.scn");
+            return;
+        };
+        let script = scn_parser::parse_bytes(&raw).expect("9997.scn 应能解析");
+        let mut d = adv_driver::AdvDriver::new(script);
+        d.start("IDS3010").expect("9997.scn 必须有 IDS3010");
+
+        let mut first_choice_seen = 0usize;
+        let mut second_choice_seen = 0usize;
+        let mut max_param_win_seq = 0u64;
+        let mut saw_after_reopen_dialogue = false;
+        let mut seen_3011 = false;
+        let mut seen_3012 = false;
+        let mut ended = false;
+
+        for _ in 0..8000 {
+            if d.current_scene()
+                .is_some_and(|s| s.ends_with("#IDS3011"))
+            {
+                seen_3011 = true;
+            }
+            if d.current_scene()
+                .is_some_and(|s| s.ends_with("#IDS3012"))
+            {
+                seen_3012 = true;
+            }
+            let seq = d.state().param_win_seq;
+            max_param_win_seq = max_param_win_seq.max(seq);
+            if seq >= 2
+                && d.state().param_win
+                && d.state()
+                    .lines
+                    .iter()
+                    .any(|l| l.contains("差不多就是这个样子"))
+            {
+                saw_after_reopen_dialogue = true;
+            }
+            match d.advance().expect("9997.scn 的 advance 不得出错") {
+                adv_driver::Advance::Choices(opts) => {
+                    if opts.iter().any(|o| o.contains("不必了，谢谢你的好意")) {
+                        second_choice_seen += 1;
+                        if second_choice_seen == 1 {
+                            // 选 0「再让我看一遍吧」→ L9997042 → 再次 \ParamWin（选项 1 回归）
+                            d.choose(0).expect("选「再让我看一遍吧」");
+                        } else {
+                            assert_eq!(second_choice_seen, 2, "第二个 SelStart 只应回环一次");
+                            d.choose(1).expect("选「不必了，谢谢你的好意」");
+                        }
+                    } else if opts.iter().any(|o| o == "拜托你了") {
+                        first_choice_seen += 1;
+                        assert_eq!(first_choice_seen, 1, "「拜托你了」只应出现一次");
+                        assert_eq!(opts.len(), 2, "w098/flg0011 未成立时是 L9997041 的两选项");
+                        assert_eq!(opts[1], "不，不必了");
+                        d.choose(0).expect("选「拜托你了」");
+                    } else {
+                        panic!("9997.scn IDS3010 出现意外选项：{opts:?}");
+                    }
+                }
+                adv_driver::Advance::End => {
+                    ended = true;
+                    break;
+                }
+                adv_driver::Advance::Stalled { why, .. } => panic!("真脚本不应卡住：{why}"),
+                adv_driver::Advance::RatHold => d.release_rat_hold(),
+                _ => {}
+            }
+        }
+
+        assert_eq!(first_choice_seen, 1);
+        assert_eq!(second_choice_seen, 2, "第二个 SelStart 被选两次（先回环、再拒绝）");
+        assert_eq!(
+            max_param_win_seq, 2,
+            "回环到 L9997042 后必须再次取到 \\ParamWin（param_win_seq 1→2，docs/168）"
+        );
+        assert!(
+            saw_after_reopen_dialogue,
+            "第二次 \\ParamWin 之后必须又演到「……差不多就是这个样子。要再看一遍吗？」"
+        );
+        assert!(
+            seen_3011,
+            "IDS3010 的 `}}/` 必须落穿到下一块 IDS3011（希瓦皇子），不是停在最后一句"
+        );
+        assert!(
+            seen_3012,
+            "IDS3011 的 `}}/` 必须落穿到 IDS3012（教程），不是停住"
+        );
+        assert!(
+            ended,
+            "IDS3012 的文件末 `}}/` 没有下一行 ID → sub_421D00=-1 → Advance::End"
+        );
+    }
+
+    /// Ctrl 快进（`skip_held`）修掉阻塞性 `\gFade` 的等待后，必须照常读到后面的
+    /// `\Exit(4)` —— 不能把 `\Exit` 吞在「过渡被快进跳过」里（任务要求的回归）。
+    /// 选 `ReturnToTitle` 策略，只断言 `title_requested`（不碰进程退出）。
+    #[test]
+    fn ctrl_skip_does_not_swallow_an_exit_after_a_blocking_transition() {
+        let src = concat!(
+            "IDS0001:{\n",
+            "@1(\nL1\n@@)\n",
+            "\\gFade(0,0,1.0)\n",
+            "@1(\nL2\n@@)\n",
+            "\\Exit(4)\n",
+            "@1(\nAFTER_EXIT\n@@)\n",
+            "}/"
+        );
+        let mut scene = scene_with_return_to_title(src);
+        assert_eq!(scene.driver.state().lines, vec!["L1".to_owned()]);
+        assert!(!scene.title_requested);
+
+        scene.handle(InputEvent::SkipHeld(true));
+        assert!(scene.skip_held);
+        for _ in 0..40 {
+            scene.tick(0.016);
+            if scene.title_requested {
+                break;
+            }
+        }
+        assert!(
+            scene.title_requested,
+            "按住 Ctrl：\\gFade 被跳过之后仍必须取到 \\Exit(4)（title_requested）"
+        );
+        assert!(!scene.exit_handle.is_requested(), "ReturnToTitle 策略不回进程退出");
     }
 }
