@@ -27,7 +27,7 @@
 //! 原版伤害/命中/RNG/护盾公式**未找到**（docs/174 §5.2 末尾、§10 #1），移动/转向/索敌任务
 //! 对象未读完（§10 #5）——以上占位是任务书明确允许的简化，不得当成 1:1。
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use fmt_slg::{
@@ -466,6 +466,10 @@ pub(crate) struct SlgScene {
     tex_sig: String,
     /// 最近一次构建的 640×480 画布（无 GPU 的自测用）。
     last_canvas: Option<fmt_font::Canvas>,
+    // ---- 真实 3D 背景（懒加载；仅 sprites(Renderer) 路径；失败回退 M1 占位） ----
+    real3d: Option<super::real3d::SlgReal3d>,
+    real3d_tried: bool,
+    real3d_failed: bool,
 }
 
 impl SlgScene {
@@ -724,6 +728,9 @@ impl SlgScene {
             texture: None,
             tex_sig: String::new(),
             last_canvas: None,
+            real3d: None,
+            real3d_tried: false,
+            real3d_failed: false,
         };
         let (aw_alive, ef_alive) = scene.living();
         let init = format!(
@@ -1184,20 +1191,76 @@ impl SlgScene {
         self.victory_write.as_ref()
     }
 
-    /// 640×480 占位画面（**M1 开发占位，2D 非 1:1**）：
-    /// 第 0 个 = 全屏深色底（`SpriteDraw::solid`，无贴图），第 1 个 = 占位画布贴图（文字+面板）。
-    /// 贴图首次 `Renderer::upload`，内容变化时 `Renderer::update_texture` 原地更新；
-    /// `release_gpu` 用 `Renderer::free_texture` 释放。
+    /// 640×480 画面（2026-12-20：真实 3D 背景 + M1 占位 HUD 叠层）：
+    /// * 真实 3D 可用时：先向 `Renderer` 提交真实 3D（au 帧单位 + cam1 首帧 + 真灯光），
+    ///   再返回**半透明 M1 占位 HUD 叠层**（背景 alpha=0，文字/面板仍明确标 M1 占位，不是原版 HUD）；
+    /// * 真实 3D 不可用/失败时：保持旧 M1 占位画面（实色底 + 占位画布）——
+    ///   行为与 [`Self::sprites_with_sink`] 完全一致。
     pub fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
+        self.ensure_real3d();
+        if self.real3d.is_some() && !self.real3d_failed {
+            let mut r3d = self.real3d.take().expect("checked is_some");
+            // 存活集合来自 M1 占位规则（不是原版规则）：阵亡单位不再出现在 3D 背景里。
+            let alive: HashSet<String> = self
+                .units
+                .iter()
+                .filter(|u| u.alive)
+                .map(|u| u.mu_id.clone())
+                .collect();
+            let res = r3d.draw(renderer, &alive);
+            self.real3d = Some(r3d);
+            match res {
+                Ok(()) => return self.sprites_with_sink_mode(renderer, true),
+                Err(e) => {
+                    self.real3d_failed = true;
+                    let msg = format!("[SLG-3D] 真实 3D 绘制失败，回退 M1 占位画面：{e}");
+                    println!("{msg}");
+                    self.push_log(msg);
+                }
+            }
+        }
         self.sprites_with_sink(renderer)
     }
 
+    /// 懒加载真实 3D 的 CPU 数据（每场景只试一次；不开窗/无 GPU 的测试路径不会调用）。
+    /// 只读默认 `Assets`（`Assets::open_default()`）：与 `SlgScene::start` 的资产源一致。
+    fn ensure_real3d(&mut self) {
+        if self.real3d_tried {
+            return;
+        }
+        self.real3d_tried = true;
+        match super::real3d::SlgReal3d::load_default(self.payload) {
+            Ok(r3d) => {
+                println!("[SLG-3D] {}", r3d.info);
+                self.push_log(format!("[SLG-3D] {}", r3d.info));
+                for w in &r3d.warnings {
+                    println!("[SLG-3D] 警告：{w}");
+                    self.push_log(format!("[SLG-3D] 警告：{w}"));
+                }
+                self.real3d = Some(r3d);
+            }
+            Err(e) => {
+                println!("[SLG-3D] 真实 3D 未启用，保持 M1 占位画面：{e}");
+                self.push_log(format!("[SLG-3D] 真实 3D 未启用（回退占位）：{e}"));
+            }
+        }
+    }
+
     /// [`Self::sprites`] 的泛型实现（真实路径用 `Renderer`，无 GPU 测试注入记录型 sink）。
+    /// 始终是旧 M1 实色占位画面（测试基线）；真实 3D 半透明叠层只在 `sprites` 里走。
     pub(super) fn sprites_with_sink<S: SlgTextureSink>(&mut self, sink: &mut S) -> Vec<SpriteDraw> {
-        let signature = self.display_signature();
+        self.sprites_with_sink_mode(sink, false)
+    }
+
+    fn sprites_with_sink_mode<S: SlgTextureSink>(&mut self, sink: &mut S, overlay3d: bool) -> Vec<SpriteDraw> {
+        let signature = format!("{}|{}", if overlay3d { "3d" } else { "2d" }, self.display_signature());
         if self.texture.is_none() || self.tex_sig != signature {
             self.ensure_fonts();
-            let canvas = super::render::build(self, self.font_body.as_ref(), self.font_title.as_ref());
+            let canvas = if overlay3d {
+                super::render::build_overlay(self, self.font_body.as_ref(), self.font_title.as_ref())
+            } else {
+                super::render::build(self, self.font_body.as_ref(), self.font_title.as_ref())
+            };
             let surface = fmt_image::Surface {
                 width: canvas.width,
                 height: canvas.height,
@@ -1215,6 +1278,14 @@ impl SlgScene {
             self.tex_sig = signature;
             self.last_canvas = Some(canvas);
         }
+        if overlay3d {
+            // 不要实色全屏底：3D pass 已画完，2D pass 只叠 HUD（透明区域露出 3D）。
+            let mut out = Vec::new();
+            if let Some(tex) = self.texture {
+                out.push(SpriteDraw::new(tex, 0.0, 0.0));
+            }
+            return out;
+        }
         let mut out = vec![SpriteDraw::solid(0.0, 0.0, (640.0, 480.0), [8, 12, 20, 255])];
         if let Some(tex) = self.texture {
             out.push(SpriteDraw::new(tex, 0.0, 0.0));
@@ -1225,6 +1296,9 @@ impl SlgScene {
     /// 释放本场景上传的全部贴图（幂等：第一次 `free_texture`，之后无操作）。
     pub fn release_gpu(&mut self, renderer: &mut Renderer) {
         self.release_gpu_with_sink(renderer);
+        if let Some(r3d) = self.real3d.as_mut() {
+            r3d.release_gpu(renderer);
+        }
     }
 
     /// [`Self::release_gpu`] 的泛型实现（无 GPU 测试用）。

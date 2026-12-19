@@ -1,0 +1,550 @@
+//! SLG 真实 3D 背景（`SlgScene` 的 GPU 渲染接入；**不是**原版 1:1 完整画面）。
+//!
+//! 数据全部实时只读 `Assets`，与 `--debug 3d`（docs/181/183）同源：
+//! * 单位实例 = `mp01_1_1.tbl` 的全部 AW/EF 槽（19 个），世界矩阵优先取 `au01_1_1.x`
+//!   同名显示帧（`GA001`/`FRIENDLY01`/`ENEMY01`…；docs/182/183），缺失时回退
+//!   `UnitSpawn.matrix` 并记 warning。
+//! * 模型 = `UnitDef.mox[0]`（A 档）→ `.mox [Mesh] #0`（LOD0）→ `fmt_x::load_static_x`
+//!   （忠实三角拓扑；四边面扇形三角化）→ 每材质拆 part；贴图 `BMP 24bpp → RGBA8`。
+//! * 相机 = 原版 cam1 首帧最小实现（docs/182 §6.1）：`STAGE #11=yaw,pitch,distance`；
+//!   target = 焦点单位 `STAGE #10`（MU103）的 au 帧世界平移；`forward=(cos p·sin y,
+//!   −sin p, cos p·cos y)`；`eye=target−d·forward`；`look_at_lh(eye,target,up)`；投影
+//!   `SCENE #960=fovY,near,far`。**未含**目标偏移 0xA4 / 半径 r→d_min clamp / 盒碰撞 /
+//!   平滑环 / cam2 切换 / 输入控制（M1 阶段相机固定首帧）。
+//! * 灯光 = 真实 Light1/Light2 颜色 + `aa01_1_1.x` Light 帧世界矩阵第 3 行方向（docs/183 §3）。
+//!
+//! 失败策略：单个单位/贴图加载失败只跳过该单位/回退无贴图（记 warnings）；全部失败才
+//! 返回 Err（`SlgScene` 随后保持旧 M1 占位画面）。GPU 资源在第一次 `draw` 时懒上传，
+//! `release_gpu` 释放后可再次上传；测试/无 GPU 的 `sprites_with_sink` 路径完全不触碰本模块。
+
+use std::collections::{HashMap, HashSet};
+
+use rt_gfx::{
+    Camera3d, Light3d, Mat4, Material3d, MeshDraw, MeshHandle, MeshVertex, Renderer, TextureId,
+};
+
+use crate::assets_source::Assets;
+
+struct PartCpu {
+    vertices: Vec<MeshVertex>,
+    indices: Vec<u32>,
+    material: Material3d,
+    texture_key: Option<String>,
+}
+
+struct ModelCpu {
+    parts: Vec<PartCpu>,
+}
+
+struct PartGpu {
+    handle: MeshHandle,
+    texture_key: Option<String>,
+    material: Material3d,
+}
+
+struct ModelGpu {
+    parts: Vec<PartGpu>,
+}
+
+struct Instance {
+    model: usize,
+    world: Mat4,
+    #[allow(dead_code)]
+    unit_id: String,
+    #[allow(dead_code)]
+    display_name: String,
+}
+
+pub(super) struct SlgReal3d {
+    models: Vec<ModelCpu>,
+    instances: Vec<Instance>,
+    /// key = 贴图名小写 → RGBA8 直通 surface（top-down）。
+    textures: HashMap<String, fmt_image::Surface>,
+    camera: Camera3d,
+    eye: [f32; 3],
+    target: [f32; 3],
+    lights: [Light3d; 2],
+    /// 第一次成功上传后的 GPU 资源（与 `models`/`textures` 同序/同名）。
+    gpu_models: Vec<ModelGpu>,
+    gpu_textures: HashMap<String, TextureId>,
+    uploaded: bool,
+    pub(super) warnings: Vec<String>,
+    pub(super) info: String,
+    pub(super) vertices: usize,
+    pub(super) triangles: usize,
+    pub(super) draws: usize,
+}
+
+fn norm3(v: [f32; 3]) -> [f32; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if l > 1e-20 {
+        [v[0] / l, v[1] / l, v[2] / l]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+fn len3(v: [f32; 3]) -> f32 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn parse_triple(raw: &str, what: &str) -> Result<[f32; 3], String> {
+    let nums: Vec<f32> = raw
+        .split(',')
+        .map(|s| s.trim().parse::<f32>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| format!("{what} 不是三个数字：{raw:?}"))?;
+    if nums.len() != 3 || nums.iter().any(|v| !v.is_finite()) {
+        return Err(format!("{what} 需要三个有限数字：{raw:?}"));
+    }
+    Ok([nums[0], nums[1], nums[2]])
+}
+
+fn read_frames(assets: &Assets, name: &str) -> Result<HashMap<String, [f32; 16]>, String> {
+    let bytes = assets.read_path(name).map_err(|e| format!("读不到 {name}：{e}"))?;
+    let file = fmt_x::parse_xof(&bytes).map_err(|e| format!("解析 {name} 失败：{e}"))?;
+    let worlds = fmt_x::extract_frame_worlds(&file).map_err(|e| format!("提取 {name} 帧矩阵失败：{e}"))?;
+    Ok(worlds
+        .into_iter()
+        .filter_map(|w| w.name.map(|n| (n.trim().to_ascii_uppercase(), w.matrix)))
+        .collect())
+}
+
+fn load_model(
+    assets: &Assets,
+    mox_name: &str,
+    textures: &mut HashMap<String, fmt_image::Surface>,
+    warnings: &mut Vec<String>,
+) -> Result<ModelCpu, String> {
+    let mox_bytes = assets.read_path(mox_name).map_err(|e| format!("读不到 {mox_name}：{e}"))?;
+    let mox = fmt_x::parse_mox(&mox_bytes).map_err(|e| format!("解析 {mox_name} 失败：{e}"))?;
+    let mesh_file = mox
+        .mesh_names
+        .first()
+        .ok_or_else(|| format!("{mox_name} 没有 [Mesh] 项"))?
+        .clone();
+    let x_bytes = assets.read_path(&mesh_file).map_err(|e| format!("读不到 {mesh_file}：{e}"))?;
+    let xm = fmt_x::load_static_x(&x_bytes).map_err(|e| format!("解析 {mesh_file} 失败：{e}"))?;
+    let mut parts = Vec::new();
+    for (pi, part) in xm.parts.into_iter().enumerate() {
+        if part.positions.is_empty() || part.indices.is_empty() {
+            continue;
+        }
+        let n = part.positions.len();
+        if part.normals.len() != n || part.uvs.len() != n {
+            return Err(format!("{mesh_file}[{pi}] 顶点/法线/UV 数量不一致"));
+        }
+        let vertices: Vec<MeshVertex> = (0..n)
+            .map(|i| MeshVertex::new(part.positions[i], part.normals[i], part.uvs[i]))
+            .collect();
+        let texture_key = if let Some(tex) = &part.texture {
+            let key = tex.trim().to_ascii_lowercase();
+            if !textures.contains_key(&key) {
+                match assets
+                    .read_path(tex)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| fmt_x::decode_bmp(&raw).map_err(|e| e.to_string()))
+                {
+                    Ok(bmp) => {
+                        textures.insert(
+                            key.clone(),
+                            fmt_image::Surface {
+                                width: bmp.width,
+                                height: bmp.height,
+                                pixels: bmp.pixels,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        warnings.push(format!("{mesh_file}[{pi}] 贴图 {tex} 不可用（回退无贴图）：{e}"));
+                    }
+                }
+            }
+            if textures.contains_key(&key) {
+                Some(key)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        parts.push(PartCpu {
+            vertices,
+            indices: part.indices,
+            material: Material3d {
+                diffuse: part.material.diffuse,
+                emissive: part.material.emissive,
+                specular: part.material.specular,
+                ambient: [1.0, 1.0, 1.0],
+                shininess: part.material.power,
+                lighting: mox.description.light != 0,
+            },
+            texture_key,
+        });
+    }
+    if parts.is_empty() {
+        return Err(format!("{mox_name} 的 LOD0 {mesh_file} 没有可绘制 part"));
+    }
+    Ok(ModelCpu { parts })
+}
+
+impl SlgReal3d {
+    pub(super) fn load_default(payload: u16) -> Result<Self, String> {
+        let assets = Assets::open_default().map_err(|e| format!("Assets::open_default 失败：{e}"))?;
+        Self::load(&assets, payload)
+    }
+
+    pub(super) fn load(assets: &Assets, payload: u16) -> Result<Self, String> {
+        let table_name = match payload {
+            0x0111 => "mp01_1_1.tbl",
+            0x0121 => "mp01_2_1.tbl",
+            other => return Err(format!("真实 3D 只支持 payload 0x0111/0x0121，拿到 0x{other:04X}")),
+        };
+        let stage_bytes = assets.read_path(table_name).map_err(|e| format!("读不到 {table_name}：{e}"))?;
+        let stage = fmt_slg::StageTable::parse(&stage_bytes).map_err(|e| format!("解析 {table_name} 失败：{e}"))?;
+
+        let mut warnings: Vec<String> = Vec::new();
+        // au 帧矩阵：mp01_1_1 已核实（19/19 命中）；其他 payload 暂只用 UnitSpawn.matrix 兜底。
+        let au_frames = if payload == 0x0111 {
+            match read_frames(assets, "au01_1_1.x") {
+                Ok(m) => m,
+                Err(e) => {
+                    warnings.push(format!("au01_1_1.x 不可用，单位位置回退 UnitSpawn.matrix：{e}"));
+                    HashMap::new()
+                }
+            }
+        } else {
+            HashMap::new()
+        };
+
+        let unit_table_names = [
+            stage.stage.unit_indices[0].trim().to_owned(),
+            stage.stage.unit_indices[1].trim().to_owned(),
+        ];
+        let mut unit_tables: [Option<Vec<fmt_slg::UnitDef>>; 2] = [None, None];
+        let mut models: Vec<ModelCpu> = Vec::new();
+        let mut model_by_name: HashMap<String, usize> = HashMap::new();
+        let mut textures: HashMap<String, fmt_image::Surface> = HashMap::new();
+        let mut instances: Vec<Instance> = Vec::new();
+        let mut vertices_total = 0usize;
+        let mut triangles_total = 0usize;
+
+        let selected = stage
+            .aw_units
+            .iter()
+            .map(|s| (0usize, s))
+            .chain(stage.ef_units.iter().map(|s| (1usize, s)));
+        for (slot, spawn) in selected {
+            if unit_tables[slot].is_none() {
+                let name = unit_table_names[slot].clone();
+                if name.is_empty() || name.eq_ignore_ascii_case("NULL") {
+                    warnings.push(format!("{} 的 STAGE #{} 单位表为空，跳过", spawn.unit_id, 60 + slot));
+                    continue;
+                }
+                match assets
+                    .read_path(&name)
+                    .map_err(|e| format!("读不到 {name}：{e}"))
+                    .and_then(|b| fmt_slg::UnitIndex::parse(&b).map_err(|e| format!("解析 {name} 失败：{e}")))
+                {
+                    Ok(t) => unit_tables[slot] = Some(t),
+                    Err(e) => {
+                        warnings.push(format!("{} 单位表不可用，跳过：{e}", spawn.unit_id));
+                        continue;
+                    }
+                }
+            }
+            let table = unit_tables[slot].as_ref().expect("loaded above");
+            let Some(def) = table.iter().find(|u| u.code.eq_ignore_ascii_case(&spawn.unit_type)) else {
+                warnings.push(format!("{}：单位表没有类型 {}，跳过", spawn.unit_id, spawn.unit_type));
+                continue;
+            };
+            let mox_name = def.mox[0].trim().to_owned();
+            if mox_name.is_empty() || mox_name.eq_ignore_ascii_case("NULL") {
+                warnings.push(format!("{}：{} 的 mox 为空，跳过", spawn.unit_id, def.code));
+                continue;
+            }
+            let cache_key = mox_name.to_ascii_lowercase();
+            let model_idx = if let Some(&i) = model_by_name.get(&cache_key) {
+                i
+            } else {
+                match load_model(assets, &mox_name, &mut textures, &mut warnings) {
+                    Ok(m) => {
+                        let i = models.len();
+                        models.push(m);
+                        model_by_name.insert(cache_key, i);
+                        i
+                    }
+                    Err(e) => {
+                        warnings.push(format!("{} 模型跳过：{e}", spawn.unit_id));
+                        continue;
+                    }
+                }
+            };
+            let frame = if au_frames.is_empty() {
+                None
+            } else {
+                au_frames.get(&spawn.display_name.trim().to_ascii_uppercase()).copied()
+            };
+            let world = match frame {
+                Some(m) => Mat4::from_rows(m),
+                None => {
+                    if !au_frames.is_empty() {
+                        warnings.push(format!(
+                            "{} 的显示名 {:?} 不在 au01_1_1.x，位置回退 UnitSpawn.matrix",
+                            spawn.unit_id, spawn.display_name
+                        ));
+                    }
+                    Mat4::from_rows(spawn.matrix)
+                }
+            };
+            let m = &models[model_idx];
+            vertices_total += m.parts.iter().map(|p| p.vertices.len()).sum::<usize>();
+            triangles_total += m.parts.iter().map(|p| p.indices.len() / 3).sum::<usize>();
+            instances.push(Instance {
+                model: model_idx,
+                world,
+                unit_id: spawn.unit_id.clone(),
+                display_name: spawn.display_name.clone(),
+            });
+        }
+        if instances.is_empty() {
+            return Err(format!("没有任何单位 3D 模型加载成功（warnings: {} 条）", warnings.len()));
+        }
+        let _ = &mut triangles_total;
+
+        // ---- 真实投影（SCENE #960 = fov_deg,near,far）----
+        let scene_proj = stage
+            .value("SCENE", 960)
+            .ok_or_else(|| format!("{table_name} 缺 SCENE #960（投影）"))?;
+        let proj = parse_triple(&scene_proj, "SCENE #960")?;
+        if proj[0] <= 0.0 || proj[1] <= 0.0 || proj[2] <= proj[1] {
+            return Err(format!("SCENE #960 非法：{scene_proj:?}"));
+        }
+        let fov_y_rad = proj[0].to_radians();
+
+        // ---- 原版 cam1 首帧最小实现（docs/182 §6.1）----
+        let ypr_raw = stage
+            .value("STAGE", 11)
+            .ok_or_else(|| format!("{table_name} 缺 STAGE #11（相机 yaw,pitch,distance）"))?;
+        let ypr = parse_triple(&ypr_raw, "STAGE #11")?;
+        let (yaw_deg, pitch_deg, distance) = (ypr[0], ypr[1], ypr[2]);
+        if distance <= 0.0 {
+            return Err(format!("STAGE #11 distance 必须 >0：{ypr_raw:?}"));
+        }
+        let focus_id = stage.value("STAGE", 10).unwrap_or_else(|| "MU103".to_owned());
+        let focus = instances
+            .iter()
+            .find(|i| i.unit_id.eq_ignore_ascii_case(focus_id.trim()))
+            .ok_or_else(|| format!("STAGE #10 焦点单位 {focus_id:?} 没有成功加载 3D 实例"))?;
+        let target = focus.world.transform_point([0.0, 0.0, 0.0]);
+        // 行向量约定：目标世界矩阵第 2 行 = (0,1,0)·M（方向变换）。
+        let up_raw = focus.world.transform_dir([0.0, 1.0, 0.0]);
+        let up = if len3(up_raw) > 1e-6 { norm3(up_raw) } else { [0.0, 1.0, 0.0] };
+        let yaw = yaw_deg.to_radians();
+        let pitch = pitch_deg.to_radians();
+        let forward = [pitch.cos() * yaw.sin(), -pitch.sin(), pitch.cos() * yaw.cos()];
+        let eye = [
+            target[0] - distance * forward[0],
+            target[1] - distance * forward[1],
+            target[2] - distance * forward[2],
+        ];
+        let camera = Camera3d::new(
+            Mat4::look_at_lh(eye, target, up),
+            fov_y_rad,
+            proj[1],
+            proj[2],
+        );
+
+        // ---- 真实灯光（颜色 docs/179 §4.3；方向 = Light 帧世界矩阵第 3 行，docs/183 §3）----
+        let scene_x = stage
+            .value("SCENE", 1)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("NULL"))
+            .unwrap_or_else(|| "aa01_1_1.x".to_owned());
+        let light_frames = match read_frames(assets, &scene_x) {
+            Ok(m) => m,
+            Err(e) => {
+                warnings.push(format!("场景 x {scene_x} 灯光帧不可用，灯光方向回退测试方向：{e}"));
+                HashMap::new()
+            }
+        };
+        let l1n = stage.value("SCENE", 10).unwrap_or_else(|| "Light1".to_owned());
+        let l2n = stage.value("SCENE", 30).unwrap_or_else(|| "Light2".to_owned());
+        let dir_from = |name: &str| {
+            light_frames
+                .get(&name.trim().to_ascii_uppercase())
+                .map(|m| norm3([m[8], m[9], m[10]]))
+        };
+        let d1 = dir_from(&l1n).unwrap_or([0.35, 0.45, -0.82]);
+        let d2 = dir_from(&l2n).unwrap_or([-0.55, -0.25, -0.80]);
+        let lights = [
+            Light3d {
+                direction: norm3(d1),
+                diffuse: [1.0, 1.0, 1.0],
+                specular: [0.0, 0.0, 0.0],
+                ambient: [50.0 / 255.0, 50.0 / 255.0, 50.0 / 255.0],
+            },
+            Light3d {
+                direction: norm3(d2),
+                diffuse: [0.0, 85.0 / 255.0, 107.0 / 255.0],
+                specular: [0.0, 0.0, 0.0],
+                ambient: [0.0, 0.0, 0.0],
+            },
+        ];
+
+        let draws = models.iter().map(|m| m.parts.len()).sum::<usize>();
+        let info = format!(
+            "真实 3D 已接：实例 {}（AW {} + EF {}，模型 {}，draws {}，展开顶点 {}，三角 {}）；相机=原版 cam1 首帧最小实现（焦点 {focus_id}，eye=[{:.2},{:.2},{:.2}] target=[{:.2},{:.2},{:.2}] up=[{:.2},{:.2},{:.2}]，yaw={yaw_deg}° pitch={pitch_deg}° distance={distance}，fovY={}° near={} far={}；未含 0xA4/r→d_min/碰撞/平滑）；灯光方向=Light 帧世界矩阵第3行（L1=[{:.4},{:.4},{:.4}] L2=[{:.4},{:.4},{:.4}]）；M1 规则与占位 HUD 仍在（非 1:1）",
+            instances.len(),
+            stage.aw_units.len(),
+            stage.ef_units.len(),
+            models.len(),
+            draws,
+            vertices_total,
+            triangles_total,
+            eye[0], eye[1], eye[2],
+            target[0], target[1], target[2],
+            up[0], up[1], up[2],
+            proj[0], proj[1], proj[2],
+            lights[0].direction[0], lights[0].direction[1], lights[0].direction[2],
+            lights[1].direction[0], lights[1].direction[1], lights[1].direction[2],
+        );
+
+        Ok(Self {
+            models,
+            instances,
+            textures,
+            camera,
+            eye,
+            target,
+            lights,
+            gpu_models: Vec::new(),
+            gpu_textures: HashMap::new(),
+            uploaded: false,
+            warnings,
+            info,
+            vertices: vertices_total,
+            triangles: triangles_total,
+            draws,
+        })
+    }
+
+    fn upload(&mut self, renderer: &mut Renderer) -> Result<(), String> {
+        if self.uploaded {
+            return Ok(());
+        }
+        let mut textures: HashMap<String, TextureId> = HashMap::new();
+        for (key, surf) in &self.textures {
+            textures.insert(key.clone(), renderer.upload(surf));
+        }
+        let mut gpu_models: Vec<ModelGpu> = Vec::with_capacity(self.models.len());
+        for (mi, model) in self.models.iter().enumerate() {
+            let mut parts: Vec<PartGpu> = Vec::with_capacity(model.parts.len());
+            for (pi, part) in model.parts.iter().enumerate() {
+                match renderer.create_mesh3d(&part.vertices, &part.indices) {
+                    Ok(handle) => parts.push(PartGpu {
+                        handle,
+                        texture_key: part.texture_key.clone(),
+                        material: part.material,
+                    }),
+                    Err(e) => {
+                        // 回滚已创建的 GPU 资源，保持「要么全有、要么全无」。
+                        for p in parts.drain(..) {
+                            renderer.free_mesh3d(p.handle);
+                        }
+                        for m in gpu_models.drain(..) {
+                            for p in m.parts {
+                                renderer.free_mesh3d(p.handle);
+                            }
+                        }
+                        for (_, id) in textures.drain() {
+                            renderer.free_texture(id);
+                        }
+                        return Err(format!("create_mesh3d model[{mi}] part[{pi}] 失败：{e}"));
+                    }
+                }
+            }
+            gpu_models.push(ModelGpu { parts });
+        }
+        self.gpu_models = gpu_models;
+        self.gpu_textures = textures;
+        self.uploaded = true;
+        Ok(())
+    }
+
+    /// 真实 3D 提交（在 `begin_frame` 之后、`end_frame` 之前即 `SlgScene::sprites` 内调用）。
+    /// `alive` = 当前存活单位的 `mu_id` 集合（来自 `SlgScene.units`；M1 占位规则决定存活，
+    /// 这里只负责「阵亡的单位不再 draw」，不等于原版击破规则/特效）。
+    pub(super) fn draw(&mut self, renderer: &mut Renderer, alive: &HashSet<String>) -> Result<(), String> {
+        if !self.uploaded {
+            self.upload(renderer)?;
+        }
+        renderer.set_camera3d(self.camera);
+        renderer.set_lights3d(&self.lights);
+        for inst in &self.instances {
+            if !alive.contains(&inst.unit_id) {
+                continue;
+            }
+            for part in &self.gpu_models[inst.model].parts {
+                let texture = part.texture_key.as_ref().and_then(|k| self.gpu_textures.get(k).copied());
+                renderer.draw_mesh3d(MeshDraw {
+                    mesh: part.handle,
+                    texture,
+                    model: inst.world,
+                    material: part.material,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn release_gpu(&mut self, renderer: &mut Renderer) {
+        for m in self.gpu_models.drain(..) {
+            for p in m.parts {
+                renderer.free_mesh3d(p.handle);
+            }
+        }
+        for (_, id) in self.gpu_textures.drain() {
+            renderer.free_texture(id);
+        }
+        self.uploaded = false;
+    }
+
+    /// 供测试/诊断：眼睛/目标（世界坐标）。
+    #[allow(dead_code)]
+    pub(super) fn eye_target(&self) -> ([f32; 3], [f32; 3]) {
+        (self.eye, self.target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cam1_formula_matches_docs_182_for_mu103() {
+        // docs/182 §6.1：yaw=125°, pitch=-16°, distance=523, target=(0,0,-12600)
+        let (yaw, pitch, d) = (125f32.to_radians(), (-16f32).to_radians(), 523.0f32);
+        let forward = [pitch.cos() * yaw.sin(), -pitch.sin(), pitch.cos() * yaw.cos()];
+        assert!((forward[0] - 0.787419).abs() < 1e-5);
+        assert!((forward[1] - 0.275637).abs() < 1e-5);
+        assert!((forward[2] + 0.551357).abs() < 1e-5);
+        let target = [0.0f32, 0.0, -12600.0];
+        let eye = [
+            target[0] - d * forward[0],
+            target[1] - d * forward[1],
+            target[2] - d * forward[2],
+        ];
+        assert!((eye[0] + 411.820).abs() < 0.01);
+        assert!((eye[1] + 144.158).abs() < 0.01);
+        assert!((eye[2] + 12311.640).abs() < 0.01);
+    }
+
+    #[test]
+    fn parse_triple_rejects_bad_input() {
+        assert_eq!(parse_triple("30,50,188100", "x").unwrap(), [30.0, 50.0, 188100.0]);
+        assert!(parse_triple("125,-16", "x").is_err());
+        assert!(parse_triple("a,b,c", "x").is_err());
+        assert!(parse_triple("1,inf,3", "x").is_err());
+    }
+}

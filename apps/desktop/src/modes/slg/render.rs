@@ -1,7 +1,10 @@
-//! SLG M1 **占位画面**（640×480，2D，非 1:1）：深色底 + 两块面板 + 文字 + HP 条。
+//! SLG M1 **占位 HUD/画面**（640×480，非 1:1）。
 //!
-//! 这不是原版 3D 战斗画面（原版 `slg` 是 3D 太空舰队战，见 docs/174 开头）；只是让玩家
-//! 真机进入后能看见「已进入 M1 战斗占位」、谁在打谁、还剩多少 HP/时间、以及按什么键。
+//! 2026-12-20（docs/184）：真实 3D 背景已接进 `SlgScene`——[`build_overlay`] 是叠加在
+//! 真实 3D 上的**紧凑 M1 占位护栏 HUD**（透明底 + 顶栏/状态行/底部提示条），让舰船可见；
+//! [`build`] 仍是无 GPU 测试 sink 与 3D 不可用时的旧实色占位画面（深色底 + 两块面板 +
+//! 完整调试列表 + 文字 + HP 条），单元测试基线不变。两者都明确标 M1 占位、非 1:1，
+//! **不是原版 HUD**（原版 `SLGF_32` 真实 HUD 未做）。
 //! 文字用 `fmt-font` 的系统黑体（与 ADV/标题的占位文字层同源）；无字体时仍画色块/HP 条。
 //! 所有文字都标 `M1 开发占位`，不冒充原版 UI。
 
@@ -121,7 +124,99 @@ pub(super) fn unpremultiply(mut pixels: Vec<u8>) -> Vec<u8> {
     pixels
 }
 
+/// 叠加在真实 3D 上的 M1 占位 HUD 用的预乘颜色（`fmt-font::Canvas` 是预乘 alpha）。
+fn premul(rgb: [u8; 3], a: u8) -> [u8; 4] {
+    let f = |v: u8| ((u32::from(v) * u32::from(a)) / 255) as u8;
+    [f(rgb[0]), f(rgb[1]), f(rgb[2]), a]
+}
+
+/// 真实 3D 背景上的紧凑 M1 占位护栏 HUD（docs/184）。
+/// 透明背景 + 顶栏/两条信息行 + 底部提示条；不画旧 2D 占位的大面板/单位列表，
+/// 让真实 3D 舰船可见。文字仍明确标 M1 占位、非 1:1；`build` 的旧占位画面保留给
+/// 无 GPU 的测试 sink 与 3D 不可用时的回退。
+pub(super) fn build_overlay(
+    scene: &SlgScene,
+    font_body: Option<&SystemFont>,
+    font_title: Option<&SystemFont>,
+) -> Canvas {
+    let mut c = Canvas::filled(W, H, [0, 0, 0, 0]);
+    let (aw_alive, ef_alive) = scene.living();
+    // ---- 顶栏（不透明）----
+    fill_rect(&mut c, 0, 0, W as i32, 26, TITLE_BG);
+    fill_rect(&mut c, 0, 26, W as i32, 1, TITLE_UNDERLINE);
+    let table_stem = scene.table_name().trim_end_matches(".tbl");
+    let title = format!("SLG M1 占位 · {table_stem} · 真实 3D 背景");
+    if let Some(ft) = font_title {
+        draw_text(&mut c, ft, 8, 1, &title, C_TITLE, 460);
+    }
+    // 信息行（y27..62）半透明深色条，亮色文字在 3D 上可读。
+    fill_rect(&mut c, 0, 27, W as i32, 35, premul([10, 14, 24], 176));
+    if let Some(fb) = font_body {
+        draw_right(&mut c, fb, 632, 6, "HUD 占位 · 非 1:1", C_DIM);
+        let left1 = format!(
+            "剩余 {:.0}s / {:.0}s   dt={:.4}s（16帧均值, 钳{:.2}）",
+            scene.timer_remaining().ceil(),
+            scene.initial_timer_seconds(),
+            scene.smooth_dt_seconds(),
+            0.16
+        );
+        draw_text(&mut c, fb, 8, 31, &left1, C_TEXT, 400);
+        draw_right(
+            &mut c,
+            fb,
+            632,
+            31,
+            &format!("AW {aw_alive}/{}  EF {ef_alive}/{}", scene.aw_total(), scene.ef_total()),
+            C_CYAN,
+        );
+        let code = scene.last_code();
+        let left2 = if scene.awaiting_order() {
+            "等待指令（未开打）  f=0".to_string()
+        } else {
+            match code {
+                Some(code) => format!(
+                    "code={code} {}  f={}",
+                    if code <= 5 { "（胜）" } else { "（负）" },
+                    scene.frame_count()
+                ),
+                None => format!("code=-- 进行中  f={}", scene.frame_count()),
+            }
+        };
+        draw_text(&mut c, fb, 8, 46, &left2, if code.is_some() { C_AIMED } else { C_TEXT }, 300);
+        let right2 = if !scene.busy() {
+            "已收尾 → outcome 待取".to_string()
+        } else if scene.awaiting_order() {
+            "冻结在 frame 0，等第一条指令".to_string()
+        } else if code.is_some() {
+            format!("收尾 {:.2}/0.60s（ctx+428）", scene.finish_elapsed_seconds())
+        } else {
+            format!(
+                "击毁 EF {} · 损失 AW {}",
+                scene.ef_total() - ef_alive,
+                scene.aw_total() - aw_alive
+            )
+        };
+        draw_right(&mut c, fb, 632, 46, &right2, C_DIM);
+    }
+    fill_rect(&mut c, 0, 62, W as i32, 1, DIVIDER);
+    // ---- 底部提示条（y446..480，半透明深色）----
+    fill_rect(&mut c, 0, 446, W as i32, 34, premul([10, 14, 24], 205));
+    if let Some(fb) = font_body {
+        if scene.awaiting_order() {
+            draw_text(&mut c, fb, 8, 446, "Enter / 左键：全军攻击并开打（M1 占位规则）", C_HINT, 430);
+            draw_text(&mut c, fb, 8, 462, "Esc：不下令开打（看失败占位）", C_DIM, 300);
+        } else {
+            draw_text(&mut c, fb, 8, 446, "Enter / 左键：全军攻击（M1 占位规则）", C_HINT, 430);
+            draw_text(&mut c, fb, 8, 462, "M1 占位：命中100% · 0.5s/发 · 非 1:1", C_DIM, 360);
+        }
+        draw_right(&mut c, fb, 632, 462, "3D: cam1 首帧 · au 帧 · Light 帧方向", C_DIM);
+    }
+    c
+}
+
 /// 构建当前状态的 640×480 占位画布（纯软件光栅，不碰 GPU）。
+/// 这是 M1 旧占位画面（实色底 + 两个面板 + 完整调试列表）：无 3D 的测试 sink 与
+/// 真实 3D 不可用时的回退都用它。
 pub(super) fn build(
     scene: &SlgScene,
     font_body: Option<&SystemFont>,

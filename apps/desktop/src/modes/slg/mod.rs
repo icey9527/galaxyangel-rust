@@ -2,6 +2,10 @@
 //!
 //! 原版 `slg`（0x3ACC 字节、ctor `0x4164D0`）是 3D 太空舰队战；本模块的 M1 只做
 //! `mp01_1_1` 的最小可闭环子集（2D/无头占位、简化战斗规则），**不是 1:1 实现**。
+//! （2026-12-20 更新，docs/184）：`SlgScene::sprites(Renderer)` 已把**真实 3D 背景**接进来——
+//! 真实 au 帧单位位置、`fmt-x` 真模型/贴图、原版 cam1 首帧相机、真实 Light 帧灯光方向；
+//! M1 规则仍是占位，HUD 是紧凑的 M1 占位护栏叠层（不是原版 SLGF_32）；无 GPU/加载失败时
+//! 自动回退旧 2D 占位画面。实现见 `real3d.rs`。
 //! 公共契约见本文件底部（由 integration 层 `AdvScene` 使用）。
 //!
 //! 本文件中的类型是给 driver 层与结算画面共用的稳定契约，实现细节由
@@ -10,6 +14,7 @@
 #![allow(dead_code)]
 
 mod render;
+mod real3d;
 mod scene;
 #[cfg(test)]
 mod tests;
