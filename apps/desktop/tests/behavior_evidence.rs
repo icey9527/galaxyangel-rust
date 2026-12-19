@@ -2197,24 +2197,91 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 不是「已实现的原版行为」；标 Unverified 并写明卡在哪：原版真实输入（RMenu/命令环/任务
     // 状态机、按钮 350 命中与焦点/SE）属 M2/M3，M1 不做。
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1158",
+        location: "apps/desktop/src/modes/slg/scene.rs:1229",
         what: "SLG M1 开发占位：Confirm（Enter）→ 全军攻击（占位交互，非原版输入映射；docs/177 §4.3）",
         evidence: Evidence::Unverified {
             reason: "M1 开发占位：`SlgScene::handle` 把 Confirm 映射到 `issue_all_attack()`，只为让 mp01_1_1/mp01_2_1 的简化战斗能打完、验证 \\Exit(2)→SLG→ADV/结算接线。原版战斗输入走 RMenu/命令环/`sub_44FF40`（docs/174 §4.5），没有「Enter=全军攻击」这条映射；真实输入与任务状态机未做（docs/177 §9）。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1158",
+        location: "apps/desktop/src/modes/slg/scene.rs:1234",
         what: "SLG M1 开发占位：Click（左键）→ 全军攻击（占位交互，非原版输入映射；docs/177 §4.3）",
         evidence: Evidence::Unverified {
-            reason: "同 scene.rs:1143 的 Confirm 一条：`SlgScene::handle` 把任意左键 Click 映射到 `issue_all_attack()`，是 M1 占位交互；原版左键在战斗里走按钮管理器/RMenu（docs/174 §4.5），不是点哪儿都全军攻击。真实输入未做（docs/177 §9）。",
+            reason: "同 Confirm 一条：`SlgScene::handle` 把未按在相机手柄上的左键 Click 映射到 `issue_all_attack()`，是 M1 占位交互；docs/188 起按在 `pgcpad1/pgcpad0` 上拖动释放合成的 Click 会被吞掉（不误开打）。原版左键在战斗里走按钮管理器/RMenu（docs/174 §4.5），不是点哪儿都全军攻击。真实输入未做（docs/177 §9）。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1162",
+        location: "apps/desktop/src/modes/slg/scene.rs:1242",
         what: "SLG M1 开发占位：Cancel（Esc）→ 不下令直接开打（等待态解除冻结，用于真机观察 GameOver 占位；非原版输入映射；docs/177 §4.6）",
         evidence: Evidence::Unverified {
             reason: "2026-12-20 真机反馈修正新增的 M1 占位交互：进 SLG 后先冻结等待第一条指令（避免转场吞点击 → 2.5s 自动全灭回标题），`SlgScene::handle` 的 Cancel 分支只在等待态把 `awaiting_order` 置 false（不写场景 logs、不改 AW 待机命令）让战斗按初始命令开打以观察 GameOver 占位。原版 Esc 在战斗中只开暂停菜单（docs/175 §6.1），没有「Esc=不下令开打」；真实输入属 M2/M3，未做（docs/177 §9）。",
+        },
+    },
+    // ── docs/188：SLG 相机输入第一版（方向键旋转 / 滚轮缩放 / pgcpad1·0 手柄鼠标拖动）
+    // 依据 docs/185 §4 + docs/182；真机 `--cam-script orbit|zoom|drag|pan` 四路截图见 docs/188 §1。
+    // 现状属「按已取证映射接入的第一版」：无 ringA/ringB 平滑、无地图边界 clamp、无目标盒推出、
+    // cam1 up 固定 (0,1,0)、cam1 min 暂取 100、滚轮→缩放为暂定映射 → 全部标 Unverified。
+    Behavior {
+        location: "apps/desktop/src/modes/slg/scene.rs:1192",
+        what: "SLG 相机输入：方向键 ↑（Up）→ `sub_44E6B0(0,+32)`：pitch +0.16 rad/次（仅 |pitch|<0.4π 写入）；docs/185 §4 / docs/188",
+        evidence: Evidence::Unverified {
+            reason: "按 docs/185 §4 默认战斗相机映射接入（原版 sub_44E6B0 的 a3=+32 路径；docs/182 §4.3）。已用 --cam-script orbit 真机截图验证 pitch 变化（docs/188 §1）。未复刻 ringA/ringB 平滑、选中/UI 占用方向键时的分支、目标盒推出；属第一版近似，待原版运行截图逐帧核对。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/slg/scene.rs:1193",
+        what: "SLG 相机输入：方向键 ↓（Down）→ `sub_44E6B0(0,-32)`：pitch −0.16 rad/次（仅 |pitch|<0.4π 写入）；docs/185 §4 / docs/188",
+        evidence: Evidence::Unverified {
+            reason: "docs/185 §4：方向键 ↑↓ pitch ±0.005/单位、±32/次（sub_44E6B0 a3=∓32）；本批接入，轨迹同 Up 一条；真机仅注入了 Up（orbit），Down 未单独真机截图；无平滑/UI 分支，待核对。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/slg/scene.rs:1194",
+        what: "SLG 相机输入：方向键 ←（Left）→ `sub_44E6B0(+32,0)`：yaw +0.16 rad/次（>2π 才 fmod 2π）；docs/185 §4 / docs/188",
+        evidence: Evidence::Unverified {
+            reason: "docs/185 §4：←→ yaw ±0.005/单位、±32/次（sub_44E6B0 a2=±32；docs/182 §4.3）。已用 --cam-script orbit（8×Left）真机截图验证 MU103 转视角（docs/188 §1）；无平滑/ringB 边界 clamp，待原版运行核对。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/slg/scene.rs:1195",
+        what: "SLG 相机输入：方向键 →（Right）→ `sub_44E6B0(-32,0)`：yaw −0.16 rad/次（>2π 才 fmod 2π）；docs/185 §4 / docs/188",
+        evidence: Evidence::Unverified {
+            reason: "docs/185 §4：←→ yaw ±32；本批接入，轨迹同 Left 一条（sub_44E6B0 a2=−32）；真机仅注入了 Left（orbit/drag），Right 未单独真机截图；无平滑，待核对。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/slg/scene.rs:1196",
+        what: "SLG 相机输入：滚轮 Wheel{delta>0}→`zoom_camera(-96)` 拉近、delta<0→`zoom_camera(+96)` 拉远（`sub_44E080`：d'=d+d*a*0.001 夹 [min,max]）；滚轮→缩放为暂定映射；docs/188",
+        evidence: Evidence::Unverified {
+            reason: "原版机器码只证明小键盘 +/−（107/109）→ sub_44E080(∓96)（docs/185 §4）；滚轮在 sub_417A60 未找到（docs/185 标 C）。rt-gfx 目前没有小键盘事件，故本实现暂用已有 Wheel 事件按同值缩放，且 delta 只取符号。已用 --cam-script zoom（50×Wheel{-1}）真机验证 d→≈51171.6、小行星背景可见（docs/188 §1）；映射本身未取证。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/slg/scene.rs:1203",
+        what: "SLG 相机输入：PointerDown 命中 `pgcpad1`（270..307,434..471）→进入旋转拖动；命中 `pgcpad0`（333..370,434..471）→进入平移拖动；并按在手柄上时抑制释放合成的 Click；docs/185 §4 / docs/188",
+        evidence: Evidence::Unverified {
+            reason: "手柄位置取自 docs/185 §2.1 的 T32 头坐标（pgcpad1 旋转 270,434 37×37；pgcpad0 平移 333,434 37×37）；拖动映射按 docs/185 §4（鼠标悬停手柄左键拖动）。未做悬停/按下态贴图（f 态）、中心回弹/惯性、按钮命中动画；已用 --cam-script drag/pan 真机验证旋转/平移且不误触开打（docs/188 §1）。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/slg/scene.rs:1211",
+        what: "SLG 相机输入：按住手柄时 PointerMove 按像素增量驱动相机——Rotate：`sub_44E6B0(dx,dy)`（pitch+=dy*0.005, yaw+=dx*0.005）；Pan：`sub_44E2F0(dx,-dy)`（只动 ringB x/z）；docs/185 §4 / docs/188",
+        evidence: Evidence::Unverified {
+            reason: "docs/185 §4 鼠标拖动口径（pgcpad1 旋转 dx/dy→yaw/pitch；pgcpad0 平移 dx,−dy→sub_44E2F0）；公式见 docs/182 §4.3 与 docs/188 §2。未复刻原版拖动中心回弹/逐帧队列细节；真机 --cam-script drag/pan 截图验证（docs/188 §1）。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/slg/scene.rs:1227",
+        what: "SLG 相机输入：PointerUp 结束 `pgcpad0/1` 拖动；docs/188",
+        evidence: Evidence::Unverified {
+            reason: "本实现用 PointerUp 清 cam_drag 结束拖动；原版鼠标拖动结束的精确状态（释放后是否回弹/继续平滑）未逐指令取证；--cam-script drag/pan 注入 PointerUp 后相机保持最终姿态（docs/188 §1），无回弹。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/slg/scene.rs:1228",
+        what: "SLG 相机输入：PointerLeave 清 cam_drag（鼠标离开窗口/内容区时结束拖动）；docs/188",
+        evidence: Evidence::Unverified {
+            reason: "防御性结束拖动（避免指针离开后丢 PointerUp 卡住）；原版鼠标离开/失焦时的拖动行为未取证；未做真机 PointerLeave 注入（仅单元逻辑覆盖）。",
         },
     },
     Behavior {
@@ -2235,28 +2302,92 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 2026-12-20 新增。这 4 处只是「代理自测时模拟玩家按键」的驱动代码：
     // 真正的产品交互在 scene.rs / slg_result/mod.rs（上面已各立 Unverified 台账）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:367",
+        location: "apps/desktop/src/modes/debug/slg.rs:392",
         what: "调试沙箱 --debug slg：--auto confirm 在第 4 帧自动注入 Confirm（模拟玩家按 Enter；仅 debug-tools 构建，不是原版输入映射）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/178）：`auto_event()` 把 `--auto confirm` 映射为 `InputEvent::Confirm`，经 `on_frame` 送给当前 `SlgScene::handle`；不改变 SLG 规则。它只存在于 `debug-tools` feature 的 `--debug` 子命令，正式 `--no-default-features` 发布不含；被送入的 SlgScene Confirm→全军攻击 是 M1 占位交互，原版无此映射（见 scene.rs:1143 台账）。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:368",
+        location: "apps/desktop/src/modes/debug/slg.rs:393",
         what: "调试沙箱 --debug slg：--auto click 在第 4 帧自动注入 Click{x:320,y:240}（模拟左键点击画面中央；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/178）：`auto_event()` 把 `--auto click` 映射为中央点 `InputEvent::Click{x:320.0,y:240.0}` 送给 `SlgScene::handle`，用于走 M1 占位的 Click→全军攻击 路径；不是原版点击语义。正式发布不含该代码；产品侧 Click 占位见 scene.rs:1143 台账。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:372",
+        location: "apps/desktop/src/modes/debug/slg.rs:397",
         what: "调试沙箱 --debug slg：--auto esc 在第 4 帧自动注入 Cancel（模拟玩家按 Esc；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/178）：`auto_event()` 把 `--auto esc` 映射为 `InputEvent::Cancel` 送给 `SlgScene::handle`，用于等待态「不下令开打」→ 观察 GameOver 占位路径；原版 Esc 在战斗中只开暂停菜单。正式发布不含该代码；产品侧 Cancel 占位见 scene.rs:1147 台账。",
         },
     },
+    // 2026-12-20 docs/188 新增：--cam-script 相机输入真机自测脚本（仅 debug-tools；共 9 个 InputEvent 注入点）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:526",
+        location: "apps/desktop/src/modes/debug/slg.rs:474",
+        what: "调试沙箱 --debug slg --cam-script orbit：frame 3 注入 8×Left（方向键 ←，仅 debug-tools 构建）",
+        evidence: Evidence::Unverified {
+            reason: "代理真机自测工具（docs/188）：仅 debug-tools 的 --cam-script orbit 会在 frame 3（等待截图后、自动 Confirm 前）向 SlgScene::handle 注入 8 次 InputEvent::Left，用来走与真机方向键相同的相机旋转路径并截图取证；正式发布不含该代码。产品侧 Left→sub_44E6B0(+32,0) 映射见 scene.rs:1194 台账。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/debug/slg.rs:477",
+        what: "调试沙箱 --debug slg --cam-script orbit：frame 3 注入 2×Up（方向键 ↑，仅 debug-tools 构建）",
+        evidence: Evidence::Unverified {
+            reason: "代理真机自测工具（docs/188）：--cam-script orbit 在 8×Left 之后注入 2 次 Up（pitch +0.16 rad/次）；仅 debug-tools；产品侧 Up 映射见 scene.rs:1192 台账。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/debug/slg.rs:482",
+        what: "调试沙箱 --debug slg --cam-script zoom：frame 3 注入 50×Wheel{delta:-1}（滚轮向下拉远，仅 debug-tools 构建）",
+        evidence: Evidence::Unverified {
+            reason: "代理真机自测工具（docs/188）：--cam-script zoom 注入 50 次 Wheel{delta:-1}，让相机 d=523→≈51171.6，真机截到小行星背景（docs/188 §1）；仅 debug-tools。产品侧 Wheel→sub_44E080 暂定映射见 scene.rs:1196 台账（滚轮来源 docs/185 标 C）。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/debug/slg.rs:486",
+        what: "调试沙箱 --debug slg --cam-script drag：frame 3 注入 PointerDown{x:288,y:452}（落在 pgcpad1 旋转手柄内；仅 debug-tools 构建）",
+        evidence: Evidence::Unverified {
+            reason: "代理真机自测工具（docs/188）：--cam-script drag 在 pgcpad1（270..307,434..471）中心附近按下，模拟鼠标左键按住旋转手柄；仅 debug-tools。产品侧 PointerDown 命中逻辑见 scene.rs:1203 台账。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/debug/slg.rs:487",
+        what: "调试沙箱 --debug slg --cam-script drag：frame 3 注入 PointerMove{x:500,y:452}（dx=212，驱动相机旋转；仅 debug-tools 构建）",
+        evidence: Evidence::Unverified {
+            reason: "代理真机自测工具（docs/188）：--cam-script drag 注入一次 PointerMove(288→500)，经 SlgScene::handle 的 PointerMove 分支调用 sub_44E6B0(212,0)→yaw +1.06 rad；仅 debug-tools。产品侧 PointerMove 逻辑见 scene.rs:1211 台账。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/debug/slg.rs:488",
+        what: "调试沙箱 --debug slg --cam-script drag：frame 3 注入 PointerUp{x:500,y:452}（结束旋转拖动；仅 debug-tools 构建）",
+        evidence: Evidence::Unverified {
+            reason: "代理真机自测工具（docs/188）：--cam-script drag 注入 PointerUp 清 cam_drag；不合成 Click（真机窗口层的 Click 合成由 scene.rs 的 cam_click_suppressed 吞掉，单元测试覆盖）；仅 debug-tools。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/debug/slg.rs:491",
+        what: "调试沙箱 --debug slg --cam-script pan：frame 3 注入 PointerDown{x:351,y:452}（落在 pgcpad0 平移手柄内；仅 debug-tools 构建）",
+        evidence: Evidence::Unverified {
+            reason: "代理真机自测工具（docs/188）：--cam-script pan 在 pgcpad0（333..370,434..471）中心附近按下，模拟鼠标握住平移手柄；仅 debug-tools。产品侧 PointerDown 见 scene.rs:1203 台账。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/debug/slg.rs:492",
+        what: "调试沙箱 --debug slg --cam-script pan：frame 3 注入 PointerMove{x:471,y:452}（dx=120，驱动相机平移；仅 debug-tools 构建）",
+        evidence: Evidence::Unverified {
+            reason: "代理真机自测工具（docs/188）：--cam-script pan 注入一次 PointerMove(351→471)，经 SlgScene::handle 调用 sub_44E2F0(120,0)→target(76.90,0,−12490.18)；仅 debug-tools。产品侧 PointerMove 见 scene.rs:1211。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/debug/slg.rs:493",
+        what: "调试沙箱 --debug slg --cam-script pan：frame 3 注入 PointerUp{x:471,y:452}（结束平移拖动；仅 debug-tools 构建）",
+        evidence: Evidence::Unverified {
+            reason: "代理真机自测工具（docs/188）：--cam-script pan 注入 PointerUp 清 cam_drag；仅 debug-tools。",
+        },
+    },
+    Behavior {
+        location: "apps/desktop/src/modes/debug/slg.rs:592",
         what: "调试沙箱 --debug slg：结算画面静止帧（res_frame=86）后自动注入 Cancel（模拟玩家按 Esc；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/178）：`SlgResultScene` 静止帧被截图后，`Sandbox::frame` 在第 86 个结算帧自动 `handle(InputEvent::Cancel)`，让真实的 fade_out 播放头（69→118）与 `is_done()` 在真窗中走到并可截图；不改变结算逻辑。正式发布不含该代码；产品侧的结算 Cancel 是 M1 简化（见 slg_result/mod.rs:541 台账）。",
@@ -2641,7 +2772,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "99cf0c8";
+pub const LEDGER_BASELINE_COMMIT: &str = "6caa48a";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {
