@@ -65,6 +65,16 @@ pub(super) struct SlgReal3d {
     camera: Camera3d,
     eye: [f32; 3],
     target: [f32; 3],
+    // ---- 可交互相机状态（docs/182：yaw/pitch/distance/target + min/max；docs/185 §4 输入）----
+    cam_yaw: f32,
+    cam_pitch: f32,
+    cam_dist: f32,
+    cam_target: [f32; 3],
+    cam_min_dist: f32,
+    cam_max_dist: f32,
+    fov_y_rad: f32,
+    near: f32,
+    far: f32,
     lights: [Light3d; 2],
     /// 第一次成功上传后的 GPU 资源（与 `models`/`textures` 同序/同名）。
     gpu_models: Vec<ModelGpu>,
@@ -88,6 +98,50 @@ fn norm3(v: [f32; 3]) -> [f32; 3] {
 
 fn len3(v: [f32; 3]) -> f32 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+/// docs/182 §4.1：`forward = (cos p·sin y, −sin p, cos p·cos y)`。
+fn forward_from_ypr(yaw: f32, pitch: f32) -> [f32; 3] {
+    [pitch.cos() * yaw.sin(), -pitch.sin(), pitch.cos() * yaw.cos()]
+}
+
+/// docs/185 §4 / `sub_44E6B0`：a2→yaw、a3→pitch（每单位 ×0.005）；
+/// pitch 仅在 `|new| < 0.4π` 时写入（否则保持原值）；yaw 仅在 >2π 时 fmod(2π)。
+fn apply_rotate(yaw: &mut f32, pitch: &mut f32, a2: f32, a3: f32) {
+    let p = *pitch + a3 * 0.0049999999;
+    if std::f32::consts::PI * 0.4 > p.abs() {
+        *pitch = p;
+    }
+    let y = *yaw + a2 * 0.0049999999;
+    *yaw = y;
+    let two_pi = std::f32::consts::PI * 2.0;
+    if *yaw > two_pi {
+        *yaw = y % two_pi;
+    }
+}
+
+/// docs/182 §4.3 / `sub_44E2F0`：相机平移（只动 ringB 的 x/z，y 不变）。
+/// `v21 = normalize(eye − target)`（= −forward；无平滑/无盒修正时）；`v18 = d*0.0022222223`；
+/// `v24=v18*a2`、`v20=v18*a3`；`x += v21.x*v20 + v21.z*v24`；`z += v21.z*v20 − v21.x*v24`。
+fn apply_pan(target: &mut [f32; 3], forward: [f32; 3], distance: f32, a2: f32, a3: f32) {
+    let v21 = [-forward[0], -forward[1], -forward[2]];
+    let v18 = distance * 0.0022222223;
+    let v24 = v18 * a2;
+    let v20 = v18 * a3;
+    target[0] += v21[0] * v20 + v21[2] * v24;
+    target[2] += v21[2] * v20 - v21[0] * v24;
+}
+
+/// docs/185 §4 / `sub_44E080`：`d' = d + d*a*0.001`，夹到 `[min, max]`。
+fn apply_zoom(distance: &mut f32, min: f32, max: f32, a: f32) {
+    let d = *distance * a * 0.001 + *distance;
+    *distance = if d < min {
+        min
+    } else if d > max {
+        max
+    } else {
+        d
+    };
 }
 
 fn parse_triple(raw: &str, what: &str) -> Result<[f32; 3], String> {
@@ -461,6 +515,13 @@ impl SlgReal3d {
             camera = Camera3d::new(Mat4::look_at_lh(e2, t2, [0.0, 1.0, 0.0]), fov_y_rad, proj[1], proj[2]);
             cam_note = "--debug slg --camera cam2 调试（docs/182 cam2 初值公式 yaw=0 pitch=0.35π d=119999 target=原点；不是原版首帧路径，仅用于查看场景背景/小行星）".to_owned();
         }
+        // 可交互相机初值（docs/182 §5）：cam1 = STAGE#11 + 焦点位置，min=100（原版按半径重算，数值 C；先取 100）/max=130000；
+        // cam2 = yaw 0 / pitch 0.35π / d 119999 / target 原点 / min=30000 / max=130000。
+        let (cam_yaw, cam_pitch, cam_dist, cam_target, cam_min_dist, cam_max_dist) = if cam2_debug {
+            (0.0f32, 0.35f32 * std::f32::consts::PI, 119999.0f32, [0.0f32, 0.0, 0.0], 30000.0f32, 130000.0f32)
+        } else {
+            (yaw, pitch, distance, target, 100.0f32, 130000.0f32)
+        };
 
         // ---- 真实灯光（颜色 docs/179 §4.3；方向 = Light 帧世界矩阵第 3 行，docs/183 §3）----
         let light_frames = &scene_frames;
@@ -517,6 +578,15 @@ impl SlgReal3d {
             camera,
             eye,
             target,
+            cam_yaw,
+            cam_pitch,
+            cam_dist,
+            cam_target,
+            cam_min_dist,
+            cam_max_dist,
+            fov_y_rad,
+            near: proj[1],
+            far: proj[2],
             lights,
             gpu_models: Vec::new(),
             gpu_textures: HashMap::new(),
@@ -527,6 +597,55 @@ impl SlgReal3d {
             triangles: triangles_total,
             draws,
         })
+    }
+
+    fn rebuild_camera(&mut self) {
+        let forward = forward_from_ypr(self.cam_yaw, self.cam_pitch);
+        let target = self.cam_target;
+        let eye = [
+            target[0] - self.cam_dist * forward[0],
+            target[1] - self.cam_dist * forward[1],
+            target[2] - self.cam_dist * forward[2],
+        ];
+        self.eye = eye;
+        self.target = target;
+        self.camera = Camera3d::new(
+            Mat4::look_at_lh(eye, target, [0.0, 1.0, 0.0]),
+            self.fov_y_rad,
+            self.near,
+            self.far,
+        );
+    }
+
+    /// 键盘方向键 / 鼠标 pgcpad1 拖动（docs/185 §4 / `sub_44E6B0`）：
+    /// `a2 → yaw`、`a3 → pitch`（每单位 ×0.005；pitch 限 |p|<0.4π；yaw >2π 时 fmod 2π）。
+    pub(super) fn rotate_camera(&mut self, a2: f32, a3: f32) {
+        apply_rotate(&mut self.cam_yaw, &mut self.cam_pitch, a2, a3);
+        self.rebuild_camera();
+    }
+
+    /// 小键盘 2/4/6/8 / 鼠标 pgcpad0 拖动（docs/182 §4.3 / `sub_44E2F0`）：
+    /// a2=横向、a3=纵向（鼠标传 `dx, -dy`）。只平移 ringB 的 x/z；地图边界 clamp 未实现（C）。
+    pub(super) fn pan_camera(&mut self, a2: f32, a3: f32) {
+        let forward = forward_from_ypr(self.cam_yaw, self.cam_pitch);
+        let mut target = self.cam_target;
+        apply_pan(&mut target, forward, self.cam_dist, a2, a3);
+        self.cam_target = target;
+        self.rebuild_camera();
+    }
+
+    /// 小键盘 ± / 滚轮：`sub_44E080`（a=+96 拉远 / −96 拉近），夹到 min/max。
+    pub(super) fn zoom_camera(&mut self, a: f32) {
+        let mut d = self.cam_dist;
+        apply_zoom(&mut d, self.cam_min_dist, self.cam_max_dist, a);
+        self.cam_dist = d;
+        self.rebuild_camera();
+    }
+
+    /// 供测试/诊断：当前相机状态（yaw,pitch,distance,target）。
+    #[allow(dead_code)]
+    pub(super) fn camera_pose(&self) -> (f32, f32, f32, [f32; 3]) {
+        (self.cam_yaw, self.cam_pitch, self.cam_dist, self.cam_target)
     }
 
     fn upload(&mut self, renderer: &mut Renderer) -> Result<(), String> {
@@ -685,5 +804,57 @@ mod tests {
         assert_eq!(bg, 160);
         assert_eq!(r.models.len(), 14);
         assert!(!r.warnings.iter().any(|w| w.contains("小行星")), "无小行星 warning：{:?}", r.warnings);
+    }
+
+    #[test]
+    fn camera_input_math_matches_docs_182_185() {
+        // 方向键：Left(+32 yaw) / Up(+32 pitch)，每单位 ×0.005 rad。
+        let mut yaw = 125f32.to_radians();
+        let mut pitch = (-16f32).to_radians();
+        apply_rotate(&mut yaw, &mut pitch, 32.0, 0.0);
+        assert!((yaw - (125f32.to_radians() + 0.16)).abs() < 1e-6);
+        apply_rotate(&mut yaw, &mut pitch, 0.0, 32.0);
+        assert!((pitch - ((-16f32).to_radians() + 0.16)).abs() < 1e-6);
+        // pitch 仅当 |new| < 0.4π 才写入：从 1.25 rad 加 0.5 → 1.75 被拒，保持 1.25。
+        let mut py = 0.0f32;
+        let mut pp = 1.25f32;
+        apply_rotate(&mut py, &mut pp, 0.0, 100.0);
+        assert_eq!(pp, 1.25);
+        // 缩放：d' = d + d*a*0.001，夹 [min,max]；−96 拉近、+96 拉远。
+        let mut d = 523.0f32;
+        apply_zoom(&mut d, 100.0, 130000.0, -96.0);
+        assert!((d - 472.792).abs() < 0.01, "d={d}");
+        let mut d2 = 100.0f32;
+        apply_zoom(&mut d2, 100.0, 130000.0, -96.0);
+        assert_eq!(d2, 100.0);
+        let mut d3 = 129000.0f32;
+        apply_zoom(&mut d3, 100.0, 130000.0, 96.0);
+        assert_eq!(d3, 130000.0);
+        // 平移（sub_44E2F0）：v21 = -forward；a2=120,a3=0 → x += v21.z*v24；z += -v21.x*v24；y 不变。
+        let f = forward_from_ypr(125f32.to_radians(), (-16f32).to_radians());
+        let mut t = [0.0f32, 0.0, -12600.0];
+        apply_pan(&mut t, f, 523.0, 120.0, 0.0);
+        let v24 = 523.0 * 0.0022222223 * 120.0;
+        assert!((t[0] + f[2] * v24).abs() < 0.01, "t={t:?}");
+        assert!((t[2] + 12600.0 - f[0] * v24).abs() < 0.01, "t={t:?}");
+        assert_eq!(t[1], 0.0);
+    }
+
+    #[test]
+    fn real_mp01_1_1_camera_input_updates_pose() {
+        let mut r = SlgReal3d::load_default(0x0111).expect("mp01_1_1 真实 3D 加载");
+        let (y, p, d, t) = r.camera_pose();
+        assert!((y - 125f32.to_radians()).abs() < 1e-5);
+        assert!((p + 16f32.to_radians()).abs() < 1e-5);
+        assert!((d - 523.0).abs() < 0.01);
+        assert!((t[0]).abs() < 0.01 && t[1].abs() < 0.01 && (t[2] + 12600.0).abs() < 0.01, "target={t:?}");
+        r.rotate_camera(32.0, 0.0); // Left → yaw +0.16
+        r.zoom_camera(-96.0); // 滚轮上/小键盘 + → 拉近 ×0.904
+        let (y2, p2, d2, _) = r.camera_pose();
+        assert!((y2 - y - 0.16).abs() < 1e-5, "yaw {y} → {y2}");
+        assert!((p2 - p).abs() < 1e-6);
+        assert!((d2 - 472.792).abs() < 0.01, "d={d2}");
+        let eye = r.eye_target().0;
+        assert!(eye[0] > -411.82, "yaw 增大后 eye 应转向（原 cam1 eye.x=-411.82）：{eye:?}");
     }
 }

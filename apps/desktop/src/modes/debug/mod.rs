@@ -220,7 +220,7 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
     Subcommand {
         name: "slg",
         aliases: &[],
-        args: "[--payload HEX] [--auto confirm|click|esc|none] [--expect advance|result|gameover|any] [--max-frames N] [--camera cam1|cam2]",
+        args: "[--payload HEX] [--auto confirm|click|esc|none] [--expect advance|result|gameover|any] [--max-frames N] [--camera cam1|cam2] [--cam-script orbit|zoom|drag|pan]",
         lines: &[
             "开真窗口（640×480 GPU）直接起 SLG 场景：自动注入输入 + GA_SHOT_DIR 回读截图 + 退出码",
             "  代理/CI 自测用：不需要人手工读档；payload=0x0111 默认 auto=confirm expect=advance（约 9.5s 全歼回 ADV）",
@@ -229,6 +229,7 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
             "  --expect OUTCOME  advance|result|gameover|any；不符合则退出码 1（默认按 auto/payload 推断）",
             "  --max-frames N    上限（默认 3600 渲染帧，每帧固定 1/60s 模拟）；超时退出码 1",
             "  --camera MODE     cam1（默认）=原版首帧最小实现固定机位；cam2=调试用 cam2 初值公式（docs/182 §6.2，看全场景小行星；不是原版首帧/正式相机控制）",
+            "  --cam-script S    （相机输入真机自测）orbit=8×Left+2×Up（方向键旋转）；zoom=45×Wheel 向下（拉远到 ~20k）；drag=在 pgcpad1 按住拖动旋转；pan=在 pgcpad0 按住拖动平移；默认空=none",
             "  截图（需 GA_SHOT_DIR 环境变量）：slg_<payload>_01_waiting / 02_after_command / 03_mid / 04_verdict / 05_finished；",
             "    #26=ON 时另有 result_01_resting / result_02_fading / result_03_done（GPU 回读 PNG，同一路径与 adv/title 相同）",
             "  例：GA_SHOT_DIR=target/slg_shots target/release/desktop.exe --debug slg --payload 0x0111",
@@ -322,6 +323,8 @@ pub(crate) enum DebugCmd {
         max_frames: u64,
         /// "cam1"（默认，原版首帧最小实现）或 "cam2"（调试：cam2 初值公式看全场景）。
         camera: String,
+        /// 相机输入脚本："none"（默认）/"orbit"/"zoom"/"drag"/"pan"（debug 真机自测注入）。
+        cam_script: String,
     },
     /// `--debug 3d`：真实 3D 首帧渲染沙箱（fmt-x 真模型 + rt-gfx 3D pass + GA_SHOT_DIR 回读）。
     Sandbox3d {
@@ -402,7 +405,8 @@ pub(crate) fn run(cmd: DebugCmd) -> ExitCode {
         expect,
         max_frames,
         camera,
-    } => slg::run(payload, &auto, &expect, max_frames, &camera),
+        cam_script,
+    } => slg::run(payload, &auto, &expect, max_frames, &camera, &cam_script),
         DebugCmd::Sandbox3d {
             units,
             all,

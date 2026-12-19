@@ -40,6 +40,26 @@ use crate::assets_source::Assets;
 
 use super::{SlgOutcome, SlgResultSoa, SlgVictoryWrite};
 
+/// 鼠标在 HUD 手柄 `pgcpad1`（旋转）/`pgcpad0`（平移）上的拖动状态（docs/185 §4）。
+#[derive(Clone, Copy, Debug)]
+enum CamPadDrag {
+    Rotate { last: [f32; 2] },
+    Pan { last: [f32; 2] },
+}
+
+/// HUD 手柄命中测试（docs/185 §2.1）：`pgcpad1` 旋转（270,434 37×37）→ Some(true)；
+/// `pgcpad0` 平移（333,434 37×37）→ Some(false)；其它 → None。
+fn cam_pad_at(x: f32, y: f32) -> Option<bool> {
+    let inside = |rx: f32, ry: f32| x >= rx && x < rx + 37.0 && y >= ry && y < ry + 37.0;
+    if inside(270.0, 434.0) {
+        Some(true)
+    } else if inside(333.0, 434.0) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// 画面/日志/注释里统一使用的占位标签。
 pub(crate) const SLG_M1_TAG: &str = "M1 开发占位";
 
@@ -475,6 +495,9 @@ pub(crate) struct SlgScene {
     /// 真实 HUD 资源（SLGF_32 首帧确定项；docs/185）；懒加载，仅在真实 3D 叠层路径使用。
     hud: Option<super::hud::SlgHud>,
     hud_tried: bool,
+    /// 相机手柄拖动状态 / 本次按下是否落在手柄上（释放时合成的 Click 不得当开打）。
+    cam_drag: Option<CamPadDrag>,
+    cam_click_suppressed: bool,
 }
 
 impl SlgScene {
@@ -739,6 +762,8 @@ impl SlgScene {
             cam2_debug: false,
             hud: None,
             hud_tried: false,
+            cam_drag: None,
+            cam_click_suppressed: false,
         };
         let (aw_alive, ef_alive) = scene.living();
         let init = format!(
@@ -1146,18 +1171,73 @@ impl SlgScene {
     // 公共 API（lead 的 AdvScene 按此调用）
     // =====================================================================
 
-    /// 占位交互（**M1 占位，非原版输入映射**）：
-    /// * `Confirm`（Enter）或 `Click`（左键）→ 开打 + [`Self::issue_all_attack`]；
-    /// * `Cancel`（Esc）→ 不下令直接开打（可观察 GameOver 占位）；已开打后无操作；
-    /// * 其它事件忽略（`_ => {}` 兜底，不 panic）。
+    /// 输入处理：
+    /// * **相机控制（docs/185 §4，真实 3D 已加载时生效）**：
+    ///   - `Up/Down/Left/Right` → `sub_44E6B0(0,±32)` / `(±32,0)`：pitch/yaw ±32×0.005，pitch 限 |p|<0.4π；
+    ///   - `Wheel` → `sub_44E080(∓96)`：向上滚拉近、向下滚拉远（原版小键盘 ±；滚轮映射 docs/185 标 C，暂按此语义）；
+    ///   - 鼠标按在 `pgcpad1`（270..307,434..471）拖动 → `sub_44E6B0(dx,dy)` 旋转；
+    ///     按在 `pgcpad0`（333..370,434..471）拖动 → `sub_44E2F0(dx,-dy)` 平移（只动 ringB x/z）；
+    ///   - 按在手柄上产生的释放 `Click` 被吞掉，不会误触 M1 开打；未按在手柄上的 Click 仍走 M1 占位开打。
+    ///   - 未接：`C` 切 cam1↔cam2（rt-gfx `InputEvent` 目前没有字母键事件）、小键盘 2/4/6/8/±、`Space` 对焦、
+    ///     `0..5` 选机与 7 类指令键；这些待原始键码事件接入（docs/185 §4）。
+    /// * **M1 占位交互（非原版输入映射）**：
+    ///   - `Confirm`（Enter）或未被吞掉的 `Click`（左键）→ 开打 + [`Self::issue_all_attack`]；
+    ///   - `Cancel`（Esc）→ 不下令直接开打（可观察 GameOver 占位）；已开打后无操作；
+    ///   - 其它事件忽略（`_ => {}` 兜底，不 panic）。
     ///
     /// 进场景后先冻结（[`Self::awaiting_order`]）直到收到上述指令：避免真实窗口里转场
     /// 吞掉点击后，战斗无人操作 2.5s 自动全灭回标题（docs/177 §4.6 真机反馈修正）。
     pub fn handle(&mut self, event: rt_gfx::input::InputEvent) {
         match event {
-            InputEvent::Confirm | InputEvent::Click { .. } => {
+            InputEvent::Up => self.cam_rotate(0.0, 32.0),
+            InputEvent::Down => self.cam_rotate(0.0, -32.0),
+            InputEvent::Left => self.cam_rotate(32.0, 0.0),
+            InputEvent::Right => self.cam_rotate(-32.0, 0.0),
+            InputEvent::Wheel { delta } => {
+                if delta > 0 {
+                    self.cam_zoom(-96.0);
+                } else if delta < 0 {
+                    self.cam_zoom(96.0);
+                }
+            }
+            InputEvent::PointerDown { x, y } => {
+                self.cam_drag = match cam_pad_at(x, y) {
+                    Some(true) => Some(CamPadDrag::Rotate { last: [x, y] }),
+                    Some(false) => Some(CamPadDrag::Pan { last: [x, y] }),
+                    None => None,
+                };
+                self.cam_click_suppressed = self.cam_drag.is_some();
+            }
+            InputEvent::PointerMove { x, y } => {
+                if let Some(drag) = self.cam_drag {
+                    match drag {
+                        CamPadDrag::Rotate { last } => {
+                            let (dx, dy) = (x - last[0], y - last[1]);
+                            self.cam_drag = Some(CamPadDrag::Rotate { last: [x, y] });
+                            self.cam_rotate(dx, dy);
+                        }
+                        CamPadDrag::Pan { last } => {
+                            let (dx, dy) = (x - last[0], y - last[1]);
+                            self.cam_drag = Some(CamPadDrag::Pan { last: [x, y] });
+                            self.cam_pan(dx, -dy);
+                        }
+                    }
+                }
+            }
+            InputEvent::PointerUp { .. } => self.cam_drag = None,
+            InputEvent::PointerLeave => self.cam_drag = None,
+            InputEvent::Confirm => {
+                self.cam_click_suppressed = false;
                 self.awaiting_order = false;
                 self.issue_all_attack();
+            }
+            InputEvent::Click { .. } => {
+                if self.cam_click_suppressed {
+                    self.cam_click_suppressed = false;
+                } else {
+                    self.awaiting_order = false;
+                    self.issue_all_attack();
+                }
             }
             InputEvent::Cancel => {
                 if self.awaiting_order {
@@ -1168,6 +1248,24 @@ impl SlgScene {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn cam_rotate(&mut self, a2: f32, a3: f32) {
+        if let Some(r3d) = self.real3d.as_mut() {
+            r3d.rotate_camera(a2, a3);
+        }
+    }
+
+    fn cam_pan(&mut self, a2: f32, a3: f32) {
+        if let Some(r3d) = self.real3d.as_mut() {
+            r3d.pan_camera(a2, a3);
+        }
+    }
+
+    fn cam_zoom(&mut self, a: f32) {
+        if let Some(r3d) = self.real3d.as_mut() {
+            r3d.zoom_camera(a);
         }
     }
 

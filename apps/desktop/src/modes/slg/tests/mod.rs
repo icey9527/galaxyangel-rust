@@ -678,6 +678,38 @@ fn confirm_and_click_both_lead_to_victory() {
     }
 }
 
+/// docs/185 §4 相机输入接入（Round 7）：方向键/滚轮/手柄拖动在无真实 3D 的测试 sink 上安全忽略；
+/// 按在 pgcpad1/pgcpad0 上拖动后释放合成的 Click 不得误触 M1 全体攻击；非手柄位置的 Click 仍开打。
+#[test]
+fn camera_pad_drag_and_scroll_do_not_issue_m1_attack() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    for ev in [
+        InputEvent::Left,
+        InputEvent::Up,
+        InputEvent::Right,
+        InputEvent::Down,
+        InputEvent::Wheel { delta: -5 },
+        InputEvent::Wheel { delta: 5 },
+        InputEvent::PointerDown { x: 288.0, y: 452.0 }, // pgcpad1 旋转手柄内
+        InputEvent::PointerMove { x: 420.0, y: 452.0 },
+        InputEvent::PointerUp { x: 420.0, y: 452.0 },
+        InputEvent::Click { x: 288.0, y: 452.0 }, // 释放时合成的 Click（按下点）
+    ] {
+        scene.handle(ev);
+    }
+    assert!(scene.awaiting_order(), "手柄拖动/滚轮/方向键/其释放 Click 不应触发 M1 全体攻击");
+    assert_eq!(scene.frame_count(), 0);
+    scene.handle(InputEvent::PointerDown { x: 320.0, y: 240.0 });
+    scene.handle(InputEvent::PointerUp { x: 320.0, y: 240.0 });
+    scene.handle(InputEvent::Click { x: 320.0, y: 240.0 });
+    assert!(!scene.awaiting_order(), "非手柄位置的 Click 仍走 M1 开打");
+    for u in scene.units().iter().filter(|u| u.is_aw()) {
+        assert_eq!(u.order, ORDER_ATTACK, "开打后我方命令=3");
+    }
+}
+
 /// docs/177 §4.6（2026-12-20 真机反馈修正）：进 SLG 后先冻结在 frame 0 等玩家第一条指令；
 /// **不再**一进场景就自动开打（旧行为：转场吞掉的点击不算数 → 2.5s 后 MU103 阵亡 → GameOver
 /// → 回标题）。Confirm 后才开始走 dt/开火/计时，并约 9.5s 全歼。

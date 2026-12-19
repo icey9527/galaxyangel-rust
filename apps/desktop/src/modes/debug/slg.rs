@@ -138,7 +138,7 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
     scan(
         "slg",
         args,
-        &["--payload", "--auto", "--expect", "--max-frames", "--camera"],
+        &["--payload", "--auto", "--expect", "--max-frames", "--camera", "--cam-script"],
         &[],
         0,
     )?;
@@ -168,17 +168,28 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) if raw.eq_ignore_ascii_case("cam2") => "cam2".to_owned(),
         Some(raw) => return Err(format!("--camera 只支持 cam1/cam2，拿到 {raw:?}")),
     };
+    let cam_script = match value(args, "--cam-script")? {
+        None => "none".to_owned(),
+        Some(raw) => {
+            let low = raw.trim().to_ascii_lowercase();
+            match low.as_str() {
+                "none" | "orbit" | "zoom" | "drag" | "pan" => low,
+                _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/none，拿到 {raw:?}")),
+            }
+        }
+    };
     Ok(DebugCmd::SlgSandbox {
         payload,
         auto: auto_name(auto).to_owned(),
         expect: expected.name().to_owned(),
         max_frames,
         camera,
+        cam_script,
     })
 }
 
 /// 执行 `--debug slg`。
-pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camera: &str) -> ExitCode {
+pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camera: &str, cam_script: &str) -> ExitCode {
     let auto = match parse_auto(auto) {
         Ok(a) => a,
         Err(e) => {
@@ -201,7 +212,18 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
             return ExitCode::FAILURE;
         }
     };
-    sandbox_run(payload, auto, expected, max_frames, camera)
+    let cam_script = match cam_script.trim().to_ascii_lowercase().as_str() {
+        "none" | "" => "none",
+        "orbit" => "orbit",
+        "zoom" => "zoom",
+        "drag" => "drag",
+        "pan" => "pan",
+        other => {
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/none，拿到 {other:?}");
+            return ExitCode::FAILURE;
+        }
+    };
+    sandbox_run(payload, auto, expected, max_frames, camera, cam_script)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +239,7 @@ struct Sandbox {
     auto: AutoInput,
     expected: Expected,
     max_frames: u64,
+    cam_script: &'static str,
     phase: Phase,
     scene: Option<SlgScene>,
     result: Option<SlgResultScene>,
@@ -241,7 +264,7 @@ struct Sandbox {
 }
 
 impl Sandbox {
-    fn new(payload: u16, auto: AutoInput, expected: Expected, max_frames: u64, camera: &'static str) -> Self {
+    fn new(payload: u16, auto: AutoInput, expected: Expected, max_frames: u64, cam_script: &'static str) -> Self {
         let assets = match Assets::open_default() {
             Ok(a) => a,
             Err(e) => {
@@ -251,7 +274,7 @@ impl Sandbox {
                     auto,
                     expected,
                     max_frames,
-                    camera,
+                    cam_script,
                 );
             }
         };
@@ -261,6 +284,7 @@ impl Sandbox {
             auto,
             expected,
             max_frames,
+            cam_script,
             phase: Phase::Slg,
             scene: None,
             result: None,
@@ -291,7 +315,7 @@ impl Sandbox {
         auto: AutoInput,
         expected: Expected,
         max_frames: u64,
-        camera: &'static str,
+        cam_script: &'static str,
     ) -> Self {
         Self {
             assets: None,
@@ -299,6 +323,7 @@ impl Sandbox {
             auto,
             expected,
             max_frames,
+            cam_script,
             phase: Phase::Done,
             scene: None,
             result: None,
@@ -440,6 +465,47 @@ impl Sandbox {
         let mut sprites = Vec::new();
         match self.phase {
             Phase::Slg => {
+                // 相机输入脚本（docs/185 §4 真机自测；frame 3 = 等待截图之后、自动确认之前）。
+                if self.frame == 3 && self.cam_script != "none" {
+                    let mut evs: Vec<InputEvent> = Vec::new();
+                    match self.cam_script {
+                        "orbit" => {
+                            for _ in 0..8 {
+                                evs.push(InputEvent::Left);
+                            }
+                            for _ in 0..2 {
+                                evs.push(InputEvent::Up);
+                            }
+                        }
+                        "zoom" => {
+                            for _ in 0..50 {
+                                evs.push(InputEvent::Wheel { delta: -1 });
+                            }
+                        }
+                        "drag" => {
+                            evs.push(InputEvent::PointerDown { x: 288.0, y: 452.0 });
+                            evs.push(InputEvent::PointerMove { x: 500.0, y: 452.0 });
+                            evs.push(InputEvent::PointerUp { x: 500.0, y: 452.0 });
+                        }
+                        "pan" => {
+                            evs.push(InputEvent::PointerDown { x: 351.0, y: 452.0 });
+                            evs.push(InputEvent::PointerMove { x: 471.0, y: 452.0 });
+                            evs.push(InputEvent::PointerUp { x: 471.0, y: 452.0 });
+                        }
+                        _ => {}
+                    }
+                    println!(
+                        "[slg-sandbox] frame={} 相机输入脚本 {}（{} 个事件）",
+                        self.frame,
+                        self.cam_script,
+                        evs.len()
+                    );
+                    if let Some(scene) = self.scene.as_mut() {
+                        for ev in evs {
+                            scene.handle(ev);
+                        }
+                    }
+                }
                 // 自动输入（等待态留 4 帧供截图）。
                 if !self.auto_fired && self.frame >= AUTO_INPUT_FRAME {
                     if let Some(ev) = self.auto_event() {
@@ -612,9 +678,9 @@ impl Sandbox {
     }
 }
 
-fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u64, camera: &'static str) -> ExitCode {
+fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u64, camera: &'static str, cam_script: &'static str) -> ExitCode {
     println!(
-        "[slg-sandbox] 启动：payload=0x{payload:04X} auto={} expect={} max_frames={max_frames} camera={camera} shots={}",
+        "[slg-sandbox] 启动：payload=0x{payload:04X} auto={} expect={} max_frames={max_frames} camera={camera} cam_script={cam_script} shots={}",
         auto_name(auto),
         expected.name(),
         crate::modes::shot_dir_from_env().map(|p| p.display().to_string()).unwrap_or_else(|| "(未设 GA_SHOT_DIR)".to_owned())
@@ -629,7 +695,7 @@ fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u6
     let exiter = app.exit_handle();
 
     let app = app.on_ready(Box::new(move |_renderer: &mut Renderer| {
-        let mut sb = Sandbox::new(payload, auto, expected, max_frames, camera);
+        let mut sb = Sandbox::new(payload, auto, expected, max_frames, cam_script);
         let scene = match sb.assets.as_ref() {
             Some(assets) => SlgScene::start(assets, payload),
             None => Err("没有 Assets 入口".to_owned()),
@@ -768,12 +834,14 @@ mod tests {
                 expect,
                 max_frames,
                 camera,
+                cam_script,
             } => {
                 assert_eq!(payload, 0x0111);
                 assert_eq!(auto, "confirm");
                 assert_eq!(expect, "advance");
                 assert_eq!(max_frames, 60 * 60);
                 assert_eq!(camera, "cam1");
+                assert_eq!(cam_script, "none");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -788,12 +856,14 @@ mod tests {
                 expect,
                 max_frames,
                 camera,
+                cam_script,
             } => {
                 assert_eq!(payload, 0x0121);
                 assert_eq!(auto, "click");
                 assert_eq!(expect, "result");
                 assert_eq!(max_frames, 123);
                 assert_eq!(camera, "cam1");
+                assert_eq!(cam_script, "none");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -808,5 +878,12 @@ mod tests {
         }
         let bad_cam: Vec<String> = ["--camera", "orbit"].iter().map(|s| s.to_string()).collect();
         assert!(parse(&bad_cam).is_err());
+        let script: Vec<String> = ["--cam-script", "orbit"].iter().map(|s| s.to_string()).collect();
+        match parse(&script).unwrap() {
+            DebugCmd::SlgSandbox { cam_script, .. } => assert_eq!(cam_script, "orbit"),
+            other => panic!("unexpected {other:?}"),
+        }
+        let bad_script: Vec<String> = ["--cam-script", "spin"].iter().map(|s| s.to_string()).collect();
+        assert!(parse(&bad_script).is_err());
     }
 }
