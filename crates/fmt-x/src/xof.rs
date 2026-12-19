@@ -1,6 +1,8 @@
-//! DirectX `.x`（xof）解析：**首里程碑只支持 `xof 0303bin` 的静态网格子集**。
+//! DirectX `.x`（xof）解析：`xof 0303bin` 与 `xof 0303txt` 的静态网格子集。
 //!
-//! 依据真实样本 `ou02A_0..3.x`（docs/180 §4.2；`_tmp/3d-assets/xof_probe.py` 只读探测）：
+//! 二进制依据真实样本 `ou02A_0..3.x`（docs/180 §4.2；`_tmp/3d-assets/xof_probe.py` 只读探测）；
+//! 文本依据 `hk01_1_1.x`（docs/179 §1，实现在私有模块 `xof_text`，两者产出同一个
+//! [`XFile`] / [`XNode`] / [`XValue`] 树）：
 //!
 //! ```text
 //! xof 0303bin 0032
@@ -8,21 +10,29 @@
 //!   FrameTransformMatrix { 16 floats }           // 行主序 4x4（平移在 m12..m14）
 //!   Mesh "ou02U" {
 //!     GUID, INTEGER_LIST [nVertices], FLOAT_LIST positions(n*3),
-//!     INTEGER_LIST [nFaces, i0,i1,i2,i3, ...]    // 真实样本：每面 4 个索引（四边面）
-//!     MeshNormals { INTEGER_LIST [nNormals], FLOAT_LIST normals, INTEGER_LIST [nFaces, idx...] }
+//!     INTEGER_LIST [nFaces, c0, i0..i(c0-1), c1, i0..i(c1-1), ...]   // 每面：顶点数 c + c 个索引
+//!     MeshNormals { INTEGER_LIST [nNormals], FLOAT_LIST normals, INTEGER_LIST [nFaces, c0, ni.., ...] }
 //!     MeshTextureCoords { INTEGER_LIST [nUV], FLOAT_LIST uv(n*2) }
 //!     MeshMaterialList { INTEGER_LIST [nMaterials, nFaceIndexes, faceMat...] Material { ... TextureFilename { "..." } } }
 //!   }
 //! }
 //! ```
 //!
-//! 提取时：四边面/dx8 多边形按扇形 `(0,k,k+1)` 三角化；逐角顶点（position/normal/uv）
+//! 真实二进制样本 `ou02A_0.x` 的面表以 `[1710, 3, 250, 260, 281, 3, 260, 282, 281, …]` 开头：
+//! 1710 个**三角面**，每面先给顶点数 `3` 再给 3 个索引（`MeshNormals` 的逐面角法线表同形）。
+//! 文本 `hk01_1_1.x` 的 `Mesh` 写作 `4; 1,2,6,5;, 4; …`——同一个形状（`c=4` 四边面）。
+//! 两种编码的 `Mesh`/`MeshNormals` 都按这个**带每面顶点数的忠实结构**进 `IntList`。
+//!
+//! 提取时：任意 `c≥3` 的面按扇形 `(0,k,k+1)`（k=1..c-1）三角化；逐角顶点（position/normal/uv）
 //! 展开成 `Vec<XMeshPart>`（按材质拆分；每部分自带顺序索引）；法线优先取
-//! `MeshNormals` 的逐面角法线索引，缺失时用三角形几何法线；`FrameTransformMatrix`
+//! `MeshNormals` 的逐面角法线索引（与面角点同序对位：第 f 面第 kk 角 ↔ 该面第 kk 个法线下标），
+//! 缺失时用三角形几何法线；`FrameTransformMatrix`
 //! 沿 Frame 层级累乘并烘进顶点（world = local · parent，行向量约定）。
 //!
-//! **明确不支持**（返回 `XError`，不静默）：`xof 0303txt`、模板定义（`0x001F`）、
-//! 蒙皮/动画节点、其它数据 token。`ou02A_frame.x`（只有 Frame 树、无 Mesh）可合法解析为 0 个 Mesh。
+//! **明确不支持**（返回 `XError`，不静默）：带模板实例化数据的二进制文件（`0x001F` 模板定义）、
+//! 蒙皮/动画节点的语义求值、其它数据 token。`ou02A_frame.x`（只有 Frame 树、无 Mesh）可合法
+//! 解析为 0 个 Mesh。文本路径的边界见 `xof_text.rs` 模块注释（`template`/`header` 声明被跳过、
+//! 引用块内联、GUID 不入 `values`）。
 
 use crate::XError;
 
@@ -120,7 +130,7 @@ impl XNode {
 /// 解析后的 `.x` 文件（节点树）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct XFile {
-    /// 原始头 16 字节（`xof 0303bin 0032`）。
+    /// 原始头行，16 字节：`xof 0303bin 0032` 或 `xof 0303txt 0032`。
     pub header: Vec<u8>,
     pub nodes: Vec<XNode>,
 }
@@ -397,17 +407,19 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// 解析 `.x` 文本（**未支持**：首里程碑只读静态 binary 子集；返回明确错误）。
+/// 解析 `.x`（`xof 0303txt` 或 `xof 0303bin`）为统一的节点树。
+///
+/// 文本路径先把 `template` / `header` 声明、注释与 GUID 剥掉，再把 `Material` 等
+/// 引用块内联成顶层对象的副本（见 `xof_text.rs`）；二进制路径与首里程碑完全相同。
 pub fn parse_xof(bytes: &[u8]) -> Result<XFile, XError> {
-    if bytes.starts_with(b"xof 0303txt") || bytes.starts_with(b"xof 0303TXT") {
-        return Err(XError::new(
-            "xof 0303txt 文本格式未支持（首里程碑只支持 xof 0303bin 静态网格；见 docs/180 §4.3）",
-        ));
+    // `xof 0303txt` 正好 11 字节（`xof 0303bin ` 12 字节带尾空格）。
+    if bytes.len() >= 11 && bytes[..11].eq_ignore_ascii_case(b"xof 0303txt") {
+        return crate::xof_text::parse_text(bytes);
     }
     if !bytes.starts_with(b"xof 0303bin ") {
         let head = &bytes[..bytes.len().min(16)];
         return Err(XError::new(format!(
-            "不是 xof 0303bin 文件：头 {:?}",
+            "不是 xof 0303txt/bin 文件：头 {:?}",
             String::from_utf8_lossy(head)
         )));
     }
@@ -502,14 +514,14 @@ pub struct XStaticMesh {
 
 /// 行主序 4×4 仿射矩阵（`out = v_row * M`；平移在 m[12..15]）。
 #[derive(Clone, Copy)]
-struct Mat([f32; 16]);
+pub(crate) struct Mat(pub(crate) [f32; 16]);
 
 impl Mat {
-    const IDENTITY: Mat = Mat([
+    pub(crate) const IDENTITY: Mat = Mat([
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ]);
 
-    fn mul(&self, rhs: &Mat) -> Mat {
+    pub(crate) fn mul(&self, rhs: &Mat) -> Mat {
         let mut o = [0.0f32; 16];
         for r in 0..4 {
             for c in 0..4 {
@@ -588,6 +600,63 @@ fn face_geometric_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
     ])
 }
 
+/// 解析带“每面顶点数”的面表：`data = [nFaces, c0, i0..i(c0-1), c1, i0..i(c1-1), …]`。
+///
+/// `Mesh` 的顶点面表与 `MeshNormals` 的逐面角法线表都是这个形状（DirectX xof 二进制/文本
+/// 一致；真实 `ou02A_0.x` 以 `[1710, 3, 250, 260, 281, 3, 260, 282, 281, …]` 开头 = 1710 个
+/// 三角面，每面“顶点数 3 + 3 个索引”；文本 hk 的 `4; 1,2,6,5;` 是同构的 `c=4` 四边面）。
+///
+/// 返回 `(nFaces, faces)`，其中 `faces[f] = (start, c)`：第 f 面的 c 个角索引是
+/// `data[start..start + c]`。所有索引必须 `< n_referenced`（顶点数或法线数）；
+/// `c < 3`、缺计数、截断、读完 nFaces 面后末尾还有多余整数 → `XError`（不静默）。
+fn parse_face_counts(
+    data: &[u32],
+    n_referenced: usize,
+    what: &str,
+) -> Result<(usize, Vec<(usize, usize)>), XError> {
+    let n_faces = *data
+        .first()
+        .ok_or_else(|| XError::new(format!("{what} 的面计数列表为空")))? as usize;
+    let mut faces: Vec<(usize, usize)> = Vec::with_capacity(n_faces);
+    let mut p = 1usize;
+    for f in 0..n_faces {
+        let c = *data.get(p).ok_or_else(|| {
+            XError::new(format!(
+                "{what} 第 {f} 面缺顶点数（面表共 {} 个整数，已读到 {p}）",
+                data.len()
+            ))
+        })? as usize;
+        p += 1;
+        if c < 3 {
+            return Err(XError::new(format!(
+                "{what} 第 {f} 面的顶点数 {c} < 3（损坏）"
+            )));
+        }
+        if data.len() - p < c {
+            return Err(XError::new(format!(
+                "{what} 第 {f} 面需要 {c} 个索引，但面表只剩 {} 个整数",
+                data.len() - p
+            )));
+        }
+        for &i in &data[p..p + c] {
+            if i as usize >= n_referenced {
+                return Err(XError::new(format!(
+                    "{what} 第 {f} 面的索引 {i} 越界（可用 {n_referenced} 个）"
+                )));
+            }
+        }
+        faces.push((p, c));
+        p += c;
+    }
+    if p != data.len() {
+        return Err(XError::new(format!(
+            "{what} 面表读完 {n_faces} 个面后还剩 {} 个整数（末尾多余/损坏）",
+            data.len() - p
+        )));
+    }
+    Ok((n_faces, faces))
+}
+
 struct Extractor {
     parts: Vec<XMeshPart>,
     summary: XMeshSummary,
@@ -646,9 +715,10 @@ impl Extractor {
                 il.len()
             )));
         }
-        let n_vertices = *il[0].first().ok_or_else(|| {
-            XError::new(format!("Mesh {:?} 的顶点计数列表为空", mesh_name))
-        })? as usize;
+        let n_vertices = *il[0]
+            .first()
+            .ok_or_else(|| XError::new(format!("Mesh {:?} 的顶点计数列表为空", mesh_name)))?
+            as usize;
         let pos_raw = fl[0];
         if pos_raw.len() != n_vertices * 3 {
             return Err(XError::new(format!(
@@ -664,43 +734,22 @@ impl Extractor {
             .collect();
 
         let fdata = il[1];
-        let n_faces = *fdata.first().ok_or_else(|| {
-            XError::new(format!("Mesh {:?} 的面计数列表为空", mesh_name))
-        })? as usize;
-        let idx = &fdata[1..];
+        // 真实 xof 面表：`IntList[nFaces, c0, i0..i(c0-1), c1, …]`——每面先给顶点数 c，再给 c 个索引。
+        // ou02A_0.x 首面 `[3, 250, 260, 281]`（三角面）；文本 hk 的 `4;1,2,6,5;`（四边面）。
+        // `faces[f] = (第一个索引在 fdata 里的下标, c)`。
+        let (n_faces, faces) =
+            parse_face_counts(fdata, n_vertices, &format!("Mesh {mesh_name:?}"))?;
         if n_faces == 0 {
             // 合法空网格（正常不会出现在 ou02A_0..3，但容忍）。
             self.summary.mesh_count += 1;
             self.summary.vertex_count += n_vertices;
             return Ok(());
         }
-        if idx.len() % n_faces != 0 {
-            return Err(XError::new(format!(
-                "Mesh {:?} 面索引长度 {} 不能被 nFaces={} 整除（四边面/三角面混合或损坏）",
-                mesh_name,
-                idx.len(),
-                n_faces
-            )));
-        }
-        let per_face = idx.len() / n_faces;
-        if per_face < 3 {
-            return Err(XError::new(format!(
-                "Mesh {:?} 每面顶点数 {per_face} < 3（损坏）",
-                mesh_name
-            )));
-        }
-        for &i in idx {
-            if i as usize >= n_vertices {
-                return Err(XError::new(format!(
-                    "Mesh {:?} 面索引 {i} 越界（nVertices={n_vertices}）",
-                    mesh_name
-                )));
-            }
-        }
 
-        // MeshNormals：normals 列表 + 逐面角索引（与主面表同形）。
+        // MeshNormals：normals 列表 + 逐面角法线索引（与主面表同形，同样带每面顶点数）。
         let mut normals: Vec<[f32; 3]> = Vec::new();
-        let mut normal_idx: Vec<u32> = Vec::new();
+        let mut normal_idx: Vec<u32> = Vec::new(); // 与面角点一一对应、同序展平的法线下标表
+        let mut has_face_normals = false;
         if let Some(nn) = node.child("MeshNormals") {
             let nil = nn.int_lists();
             let nfl = nn.float_lists();
@@ -718,34 +767,32 @@ impl Extractor {
                     .collect();
             }
             if nil.len() >= 2 {
-                if nil[1].first().copied().unwrap_or(0) as usize != n_faces {
+                let (nf_normals, nfaces) = parse_face_counts(
+                    nil[1],
+                    normals.len(),
+                    &format!("Mesh {mesh_name:?} MeshNormals"),
+                )?;
+                if nf_normals != n_faces {
                     return Err(XError::new(format!(
-                        "Mesh {:?} MeshNormals 面数 {} != Mesh 面数 {n_faces}",
-                        mesh_name,
-                        nil[1].first().copied().unwrap_or(0)
+                        "Mesh {:?} MeshNormals 面数 {nf_normals} != Mesh 面数 {n_faces}",
+                        mesh_name
                     )));
                 }
-                normal_idx = nil[1][1..].to_vec();
-                if normal_idx.len() != idx.len() {
+                if nfaces.len() != faces.len() || nfaces.iter().zip(&faces).any(|(a, b)| a.1 != b.1)
+                {
                     return Err(XError::new(format!(
-                        "Mesh {:?} MeshNormals 索引数 {} != 主面索引数 {}",
-                        mesh_name,
-                        normal_idx.len(),
-                        idx.len()
+                        "Mesh {:?} MeshNormals 的逐面顶点数与 Mesh 面表不一致",
+                        mesh_name
                     )));
                 }
-                for &i in &normal_idx {
-                    if i as usize >= normals.len() {
-                        return Err(XError::new(format!(
-                            "Mesh {:?} 法线索引 {i} 越界（nNormals={}）",
-                            mesh_name,
-                            normals.len()
-                        )));
-                    }
+                // 法线面表与面表同构，按同一面/角顺序展平：face f 的角点 kk ↔ normal_idx[flat + kk]。
+                for &(start, c) in &nfaces {
+                    normal_idx.extend_from_slice(&nil[1][start..start + c]);
                 }
+                has_face_normals = !normals.is_empty()
+                    && normal_idx.len() == faces.iter().map(|f| f.1).sum::<usize>();
             }
         }
-        let has_face_normals = !normals.is_empty() && normal_idx.len() == idx.len();
 
         // MeshTextureCoords：逐顶点 uv（按顶点索引取）。
         let mut uvs: Vec<[f32; 2]> = Vec::new();
@@ -864,17 +911,22 @@ impl Extractor {
             .collect();
 
         let mut triangles = 0usize;
-        for f in 0..n_faces {
+        let mut quads = 0usize;
+        let mut flat = 0usize; // 当前面第 0 个角点在展平角点表里的下标（已累计的角点数）
+        for (f, &(start, c)) in faces.iter().enumerate() {
             let mi = face_mats[f] as usize;
             let part = &mut parts[part_of_mat[mi].expect("order built from face_mats")];
-            let corner = |k: usize| -> u32 { idx[f * per_face + k] };
-            // 扇形三角化：(0,k,k+1)。
-            for k in 1..per_face - 1 {
+            let corner = |k: usize| -> u32 { fdata[start + k] };
+            if c == 4 {
+                quads += 1;
+            }
+            // 扇形三角化：(0,k,k+1)，k=1..c-1（三角面 c=3 → 1 个三角；四边面 c=4 → 2 个）。
+            for k in 1..c - 1 {
                 for &kk in &[0usize, k, k + 1] {
                     let vi = corner(kk) as usize;
                     let p = positions[vi];
                     let n = if has_face_normals {
-                        let ni = normal_idx[f * per_face + kk] as usize;
+                        let ni = normal_idx[flat + kk] as usize;
                         let nw = world.normal_dir(normals[ni]);
                         normalize(nw)
                     } else {
@@ -892,14 +944,13 @@ impl Extractor {
                 }
                 triangles += 1;
             }
+            flat += c;
         }
         self.parts.extend(parts);
         self.summary.mesh_count += 1;
         self.summary.vertex_count += n_vertices;
         self.summary.face_count += n_faces;
-        if per_face == 4 {
-            self.summary.quad_count += n_faces;
-        }
+        self.summary.quad_count += quads;
         self.summary.triangle_count += triangles;
         self.summary.material_count += n_mats;
         Ok(())

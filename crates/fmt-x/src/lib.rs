@@ -1,7 +1,8 @@
 //! SLG 3D 首里程碑（docs/180 §4）的**只读数据层**：
 //!
-//! * [`xof`]：DirectX `.x`（`xof 0303bin` 静态网格子集）的 token/节点解析 +
+//! * [`xof`]：DirectX `.x`（`xof 0303bin` 与 `xof 0303txt` 两种编码）的 token/节点解析 +
 //!   渲染就绪的三角网格提取（四边面扇形三角化、逐角法线/UV、按材质拆分、Frame 变换）；
+//! * [`frames`]：`Frame` 世界矩阵提取（`extract_frame_worlds`，单位出生帧 / 灯光帧 / 小行星…）；
 //! * [`mox`]：`.mox` 的薄 schema（用既有的 `fmt_tbl::Iidx` 容器解析，不重造 IIDX）；
 //! * [`bmp`]：24bpp `BI_RGB` BMP（底向上/顶向下）→ top-down RGBA8。
 //!
@@ -9,14 +10,18 @@
 //! （`apps/desktop` 的 `Assets`）负责，测试里用 `fmt-hub` 只读真实容器。
 //!
 //! 状态（2026-12-20）：真实样本 `ou02A.mox`（幸运星，MU100→UN1001）的 `_0.._3.x`
-//! 静态网格 + 8 张 BMP 已覆盖；`xof 0303txt`、蒙皮（`SkinWeights`/`XSkinMeshHeader`）、
-//! 动画、顶点色、非 24bpp BMP **明确返回错误**（不静默画错）。后续里程碑再扩。
+//! 静态网格 + 8 张 BMP 已覆盖；`xof 0303txt`（`hk01_1_1.x` 及同库 39 个 hk 文本盒）
+//! 的解析 + 文本 Mesh 提取已覆盖；`au/aa/ao01_1_1.x` 的 Frame 世界矩阵已覆盖。
+//! 蒙皮（`SkinWeights`/`XSkinMeshHeader` 实例）、动画、顶点色、非 24bpp BMP **仍未支持**
+//! （不静默画错）。后续里程碑再扩。
 
 use std::fmt;
 
 pub mod bmp;
+pub mod frames;
 pub mod mox;
 pub mod xof;
+mod xof_text;
 
 /// 解析/解码错误（人可读信息；不做 enum 分层，首里程碑足够且便于日志定位）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +46,7 @@ impl fmt::Display for XError {
 impl std::error::Error for XError {}
 
 pub use bmp::{decode_bmp, Bitmap};
+pub use frames::{extract_frame_worlds, XFrameWorld};
 pub use mox::{MoxDescription, MoxFile, parse_mox};
 pub use xof::{
     extract_static_mesh, load_static_x, parse_xof, XFile, XMaterial, XMeshPart, XMeshSummary,

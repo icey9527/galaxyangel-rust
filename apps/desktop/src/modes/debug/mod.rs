@@ -236,7 +236,7 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
     Subcommand {
         name: "3d",
         aliases: &[],
-        args: "[--unit MU100] [--payload 0x0111|0x0121] [--eye dx,dy,dz] [--lod N]",
+        args: "[--unit MU100 | --units A,B | --all] [--payload 0x0111|0x0121] [--camera debug|real] [--eye dx,dy,dz] [--dist D] [--lod N] [--matrix unit|au] [--model-scale S]",
         lines: &[
             "开真窗口（640×480 GPU）画真实 3D 首帧：mp01_1_1 真实单位模型（默认 MU100 幸运星 → ou02A.mox → 默认 LOD0 ou02A_0.x + 2 张 BMP）",
             "  经 rt-gfx 新 3D pass（深度/贴图/双灯近似）→ GA_SHOT_DIR 的 GPU 回读 PNG：slg3d_<unit>_<payload>.png",
@@ -244,7 +244,13 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
             "  --payload HEX      0x0111 → mp01_1_1（默认）；0x0121 → mp01_2_1",
             "  --eye dx,dy,dz     相对单位世界矩阵平移的 debug 机位偏移（默认 0,12,110）；不是原版相机（sub_43E960 未解码）",
             "  --lod N            选择 .mox [Mesh] #N 细节档（默认 0 = _0.x 最高细节；_1.._3 为低 LOD，_4 为空；不是把各档叠加）",
-            "  口径：真实投影 SCENE#960（fovY=30°, near=50, far=188100）；真实 Light1/Light2 颜色 + 测试方向；世界矩阵用 AW_UNIT#105 兜底；变体 A",
+            "  --units A,B        多个单位同帧绘制（例 MU100,MU101；按各自世界矩阵；用于深度遮挡/顺序无关验收）",
+            "  --all              绘制表里全部 AW+EF 单位（多单位时相机自动取景；也可用 --dist 指定距离、--eye 作为方向向量）",
+            "  --dist D           显式相机到目标距离（默认单单位 |eye|、多单位按包围半径自动取景）",
+            "  --matrix unit|au   单位世界矩阵来源：au=au01_1_1.x 同名帧世界矩阵（0x0111 默认，19/19 命中）；unit=UnitSpawn.matrix（#105 兜底）",
+            "  --model-scale S    debug 可视化：把每个单位的本地模型缩放 ×S（默认 1.0；真实世界位置不变；原版模型尺寸比例未核实时仅用于近看多单位遮挡）",
+            "  --camera debug|real  默认 debug=沙箱调试机位；real=原版 cam1 首帧（docs/182：STAGE#11 yaw/pitch/distance + STAGE#10 焦点单位 au 帧 target；未含 0xA4 偏移/半径 r→d_min clamp/盒碰撞）",
+            "  口径：真实投影 SCENE#960（fovY=30°, near=50, far=188100）；真实 Light1/Light2 颜色；灯光方向=SCENE#1 场景 x 的 Light 帧世界矩阵第 3 行（D3DLIGHT8.Direction 候选）；变体 A；相机仍 debug",
             "  仅 debug-tools feature；不接 SlgScene/不改 M1 占位；真数据解析见 crates/fmt-x（docs/179/180）",
         ],
     },
@@ -316,10 +322,15 @@ pub(crate) enum DebugCmd {
     },
     /// `--debug 3d`：真实 3D 首帧渲染沙箱（fmt-x 真模型 + rt-gfx 3D pass + GA_SHOT_DIR 回读）。
     Sandbox3d {
-        unit: String,
+        units: Vec<String>,
+        all: bool,
         payload: u16,
         eye: [f32; 3],
+        dist: Option<f32>,
         lod: usize,
+        matrix_source: String,
+        model_scale: f32,
+        camera: String,
     },
 }
 
@@ -389,15 +400,31 @@ pub(crate) fn run(cmd: DebugCmd) -> ExitCode {
             max_frames,
         } => slg::run(payload, &auto, &expect, max_frames),
         DebugCmd::Sandbox3d {
-            unit,
+            units,
+            all,
             payload,
             eye,
+            dist,
             lod,
+            matrix_source,
+            model_scale,
+            camera,
         } => d3::run(d3::Opts3d {
-            unit,
+            units,
+            all,
             payload,
             eye,
+            dist,
             lod,
+            matrix_source: match matrix_source.as_str() {
+                "au" => d3::MatrixSource::Au,
+                _ => d3::MatrixSource::Unit,
+            },
+            model_scale,
+            camera: match camera.as_str() {
+                "real" => d3::CameraMode::Real,
+                _ => d3::CameraMode::Debug,
+            },
         }),
     }
 }

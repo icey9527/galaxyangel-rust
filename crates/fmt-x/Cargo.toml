@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "SLG 3D 首里程碑只读数据层：DirectX .x（xof 0303bin 静态网格子集）/ .mox 薄 schema / 24bpp BMP 解码（docs/180）"
+description = "SLG 3D 首里程碑只读数据层：DirectX .x（xof 0303bin/txt 静态网格子集 + Frame 世界矩阵）/ .mox 薄 schema / 24bpp BMP 解码（docs/179/180）"
 
 [dependencies]
 fmt-tbl.workspace = true
