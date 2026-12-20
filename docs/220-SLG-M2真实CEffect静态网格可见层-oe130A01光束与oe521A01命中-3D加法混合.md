@@ -1,5 +1,10 @@
 # docs/220 SLG M2 0x1002 真实 CEffect 静态网格可见层（oe130A01 光束 + oe521A01 命中，3D 加法混合）
 
+> **后续（docs/221）**：本文是 commit `9a6975a` 阶段（yaw=0° / d=2771.8 / 单段 oe521A01 0.6s）的记录。
+> 第二轮增强已把 `m2watch` 机位改为原版 cam1 朝向 yaw=125°（d≈2451.0，NDC 边距 0.86）、束身加真实
+> `oe130A02.mox`（横向蓝光束，10 段 billboard）、命中按真实 `oe521A.tbl` 六段 `oe521A01..06.mox`
+> 起播/淡入/保持/淡出连播 1.0s。本文的哈希/距离/段数/`FX_HIT_LIFETIME=0.6` 等均为旧值，以上以 docs/221 为准。
+
 > 2026-12-21（Round 49，子代理 impl-beameffect）。目标：让真实 0x1002 光束在真机 `--cam-script m2watch` 画面里**可见**。
 > **结论：真实 CEffect 资源可见（非手绘假贴图）；但只是静态首帧近似，不是原版 CEffect 1:1。**
 > 仅规则层 `beam_shots>0` 且飞行中/命中后 0.6s 内提交 effect draw；默认 M1 局（`beam_shots==0`）不提交任何 effect draw。
