@@ -1649,6 +1649,41 @@ fn hud_rat_clock_advances_by_raw_dt_while_waiting_and_during_battle() {
 }
 
 #[test]
+fn camera_toggle_is_locked_after_result_like_sub_42da20() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    // 等待态可切（无真实 3D 时仅日志 no-op，但未被锁）；出结果（last_code 已置）后被 ctx+8852 锁拒绝。
+    let before_wait = scene.logs().len();
+    scene.toggle_camera("测试等待态");
+    assert!(
+        !scene.logs()[before_wait..].iter().any(|l| l.contains("ctx+8852 锁")),
+        "等待态切换不被锁：{:?}",
+        &scene.logs()[before_wait..]
+    );
+    scene.issue_all_attack();
+    for _ in 0..2000 {
+        if scene.last_code().is_some() {
+            break;
+        }
+        scene.tick(1.0 / 60.0);
+    }
+    assert!(scene.last_code().is_some(), "应已出结果");
+    scene.toggle_camera("测试结果后");
+    // scene.log 是固定容量环形队列（满后 pop_front），故取末尾若干条断言而非按下标切片。
+    let all = scene.logs();
+    let tail: Vec<&String> = all.iter().rev().take(3).collect();
+    assert!(
+        tail.iter().any(|l| l.contains("测试结果后 → 已出结果/收尾（ctx+8852 锁）忽略切换")),
+        "结果后切换须被锁拒绝并记日志：{tail:?}"
+    );
+    assert!(
+        !tail.iter().any(|l| l.contains("测试结果后 → 当前相机") || l.contains("测试结果后 → 无真实 3D")),
+        "结果后不得真正切相机：{tail:?}"
+    );
+}
+
+#[test]
 fn hud_console_pgcbt02_click_toggles_camera_path_and_is_consumed_including_during_fade() {
     use super::scene::HudConsoleMode;
     let Some(mut scene) = start_real(0x0111) else {

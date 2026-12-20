@@ -1780,7 +1780,15 @@ impl SlgScene {
 
     /// docs/189/206：cam1↔cam2 切换（`sub_42DA20(ctx,0)`）。`C` 键（0x43）与控制台 `pgcbt02/02f`
     /// 点击共用同一路径：`SlgReal3d::toggle_camera`。无真实 3D 时只记日志不 panic。
-    fn toggle_camera(&mut self, via: &str) {
+    pub(super) fn toggle_camera(&mut self, via: &str) {
+        // docs/217：sub_42DA20(ctx,0) 开头在 ctx+8852（结果/收尾锁，见 docs/174/185 §5.2）非 0 时直接返回；
+        // C 键与 HUD pgcbt02 共用此路径 → 出结果后（last_code 已置或 finished）不得再切相机。
+        if self.last_code.is_some() || self.finished {
+            let line = format!("[SLG-CAM] {via} → 已出结果/收尾（ctx+8852 锁）忽略切换（sub_42DA20 提前返回）");
+            self.push_log(line.clone());
+            println!("[SLG] {line}");
+            return;
+        }
         if let Some(r3d) = self.real3d.as_mut() {
             let cam2 = r3d.toggle_camera();
             println!(
