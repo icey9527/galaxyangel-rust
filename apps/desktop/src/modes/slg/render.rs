@@ -291,7 +291,12 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
     let state_tex = |base: &super::hud::HudTex, suffix: &str| -> Option<&super::hud::HudTex> {
         let stem = base.name.strip_suffix(".t32").unwrap_or(&base.name);
         let want = format!("{stem}{suffix}.t32");
-        hud.hover.iter().chain(hud.pad_pressed.iter()).find(|t| t.name == want)
+        hud.hover
+            .iter()
+            .chain(hud.pad_pressed.iter())
+            .chain(hud.icons_mid_f.iter())
+            .chain(hud.icons_low_f.iter())
+            .find(|t| t.name == want)
     };
     for t in &hud.console {
         let stem = t.name.strip_suffix(".t32").unwrap_or(&t.name);
