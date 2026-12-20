@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""SLG 真实 HUD 交互自测（docs/197/198）：pguem1/2 低燃料警告 + pgusel 占用槽悬停光标。
+"""SLG 真实 HUD 交互自测（docs/197/198/202/203）：pguem1/2 低燃料警告 + pgusel 占用槽悬停光标
++ HP 三态探针 hpstates/hpstateshover（_1 中血 / _2 低血 / _2B 失效 / _1f 悬停）。
 
 用 release exe 真窗跑两条 debug cam-script 路线，解析日志并比对像素哈希：
   1) lowfuel：MU102 燃料 20%（→pguem1 黄 E）、MU103 燃料 0（→pguem2 红 E）；
   2) hoverslot：鼠标悬停槽 0（MU100）→ pgubt1_0f 焦点态 + pgusel@(42,295)；冻结后 pgusel 消失。
-两条都跑默认 0111 `--auto confirm --expect advance`，应 PASS Advance frames=857 shots=5，exit 0。
+  3) hpstates（docs/203）：MU100 80% 受击后 _1 黄、MU101 10% _2 红、MU102 maxHP=0 _2B 深蓝、其余 _0；
+  4) hpstateshover：同上三态 + 悬停槽0 → _1f（黄/白）+ pgusel；冻结后仅 _1f。
+四条都跑默认 0111 `--auto confirm --expect advance`：前两条应 PASS Advance frames=857 shots=5，
+后两条（HP 调试改字段）应 PASS Advance frames=407 shots=5，exit 0。
 用法：`F:\\python311\\python.exe tools\\verify\\check_slg_hud.py`（先构建 release）。
 输出：`_tmp/slg_hud_selftest/{lowfuel,hoverslot}/`（png）与 `*.log`；退出码 0=全过。
 """
@@ -100,6 +104,34 @@ def main() -> int:
     expect_hash(h, "slg_0111_03_mid.png", "487FFB964F89E421")
     expect_hash(h, "slg_0111_04_verdict.png", "7374C49B868B7350")
     expect_hash(h, "slg_0111_05_finished.png", "7374C49B868B7350")
+
+    # ---------- 3) hpstates：_1/_2/_2B 基础三态 ----------
+    print("\n[3/4] hpstates（_1 黄 / _2 红 / _2B 深蓝 / _0 青）")
+    rc, log, h = run_case("hpstates", "hpstates")
+    must(rc == 0, f"hpstates 退出码={rc}（期望 0）")
+    must("PASS outcome=Some(Advance) phase=Done frames=407 shots=5" in log, "hpstates PASS Advance frames=407 shots=5")
+    must("相机输入脚本 hpstates（0 个事件）" in log, "hpstates 注入 0 个 Pointer 事件")
+    must("[HUD-调试] MU100 HP 7000→5600/7000（80% → 受击后落入 _1 中血区间（悬停 _1f）" in log, "hpstates 日志：MU100 80%→受击后 _1")
+    must("[HUD-调试] MU101 HP 5000→500/5000（10% → _2 低血" in log, "hpstates 日志：MU101 10% → _2")
+    must("[HUD-调试] MU102 当前HP 12000、最大HP 12000→0（最大HP=0 → _2B 失效" in log, "hpstates 日志：MU102 maxHP=0 → _2B")
+    expect_hash(h, "slg_0111_01_waiting.png", "69DA8DD12A3CBE30")
+    expect_hash(h, "slg_0111_02_after_command.png", "9175C4213DF3AECF")
+    expect_hash(h, "slg_0111_03_mid.png", "80E0ED99FE1B423E")
+    expect_hash(h, "slg_0111_04_verdict.png", "199306AC82C29E73")
+    expect_hash(h, "slg_0111_05_finished.png", "199306AC82C29E73")
+
+    # ---------- 4) hpstateshover：_1f + pgusel ----------
+    print("\n[4/4] hpstateshover（槽0 中血 _1f 黄白 + pgusel；冻结后仅 _1f）")
+    rc, log, h = run_case("hpstateshover", "hpstateshover")
+    must(rc == 0, f"hpstateshover 退出码={rc}（期望 0）")
+    must("PASS outcome=Some(Advance) phase=Done frames=407 shots=5" in log, "hpstateshover PASS Advance frames=407 shots=5")
+    must("相机输入脚本 hpstateshover（1 个事件）" in log, "hpstateshover 注入 1 个 PointerMove 事件")
+    must("[HUD-调试] MU102 当前HP 12000、最大HP 12000→0（最大HP=0 → _2B 失效" in log, "hpstateshover 日志：MU102 → _2B")
+    expect_hash(h, "slg_0111_01_waiting.png", "69DA8DD12A3CBE30")
+    expect_hash(h, "slg_0111_02_after_command.png", "156123C13759B10E")
+    expect_hash(h, "slg_0111_03_mid.png", "4E2A431CA764B00E")
+    expect_hash(h, "slg_0111_04_verdict.png", "AAFC3F7A2A0ABC23")
+    expect_hash(h, "slg_0111_05_finished.png", "AAFC3F7A2A0ABC23")
 
     print(f"\n通过断言 {len(PASSES)}，失败 {len(FAILS)}")
     if FAILS:
