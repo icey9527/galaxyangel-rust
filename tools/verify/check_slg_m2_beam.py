@@ -106,8 +106,9 @@ def main() -> int:
         must(needle in log, f"beamtest 日志含：{needle}")
     must(log.count("光束槽0命中 MU201「巴莫尔级巡洋舰」") == 1, "光束槽0 命中只结算一次")
     must("燃料→9200" in log, "开火首笔燃料 10000→9200")
-    expect_hash(h, "slg_0111_01_waiting.png", "2855866790A157BE")
-    expect_hash(h, "slg_0111_02_after_command.png", "F0C52D41506E7B03")
+    # docs/195：HUD 控制台开场 200ms 淡入（pgcbase+pgcbt01），frame2/10 为半透明新基线。
+    expect_hash(h, "slg_0111_01_waiting.png", "69DA8DD12A3CBE30")
+    expect_hash(h, "slg_0111_02_after_command.png", "218EB98CA01D6EFB")
     # 命中当 tick MU101/MU103 被压到 1 HP，EF 同 tick 击毁 → code7 提前到 frame 188（< MID 200），
     # 因此没有 03_mid，直接 04_verdict / 05_finished（同哈希）。
     expect_hash(h, "slg_0111_04_verdict.png", "B2B8FA179F1BE70B")
@@ -123,8 +124,8 @@ def main() -> int:
     must("PASS outcome=Some(Advance)" in log, "默认 0111 PASS outcome=Advance")
     must("判定 code=1" in log, "默认 0111 判定 code=1（全歼 EF）")
     must("[M2-0x1002" not in log, "默认 0111 日志无 [M2-0x1002]（零输出）")
-    expect_hash(h, "slg_0111_01_waiting.png", "2855866790A157BE")
-    expect_hash(h, "slg_0111_02_after_command.png", "A1875598C21520CE")
+    expect_hash(h, "slg_0111_01_waiting.png", "69DA8DD12A3CBE30")
+    expect_hash(h, "slg_0111_02_after_command.png", "C9DBC1530CF58074")
     expect_hash(h, "slg_0111_03_mid.png", "F23BD67F4A371EFD")
     expect_hash(h, "slg_0111_04_verdict.png", "5A464C40677A9D19")
 

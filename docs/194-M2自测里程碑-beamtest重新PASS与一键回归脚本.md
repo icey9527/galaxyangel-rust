@@ -1,5 +1,7 @@
 # docs/194 M2 自测里程碑：`check_slg_m2_beam.py` 一键真机回归 + beamtest 重新 PASS（2026-12-20）
 
+> **开场帧基线已由 docs/195 更新**：真实 HUD 加入控制台 `pgcbase`/`pgcbt01` 的 200ms 淡入后，`01_waiting` 与 `02_after_command` 变为半透明（默认 0111：`01=69DA8DD12A3CBE30`、`02=C9DBC1530CF58074`；beam：`01=69DA8DD12A3CBE30`、`02=218EB98CA01D6EFB`）；`03_mid` 及之后的哈希不变。自测脚本已更新期望值并 31/31 通过（docs/195 §4）；本文其它结论（beamtest 重新 PASS GameOver frames=227、延迟命中数值）仍有效。
+
 > 取代 docs/193 §4 的「beamtest 沙箱 max-frames FAIL 属预期」：本轮补上 debug 命中后收尾与自测脚本，**beamtest 在 release 真窗上重新 PASS GameOver**，默认 0111/0121 继续 PASS 且哈希零回归。核心战斗规则本身未变（仍是 UN1002 槽 0 + docs/192/193 的成长合并/两笔燃料/3.0s 飞行门控）；其它单位仍是 M1 占位。
 
 ## 1. 问题与修复（仅 debug-tools）
