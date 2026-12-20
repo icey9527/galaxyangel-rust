@@ -682,4 +682,37 @@ mod tests {
         assert_eq!(rat_visibility(6, 0, 100, 100), (false, false), "超过 6 槽不显示");
         assert_eq!(rat_visibility(1, 1000, 5000, 100), (true, true), "低血 + 满SP 可同时触发（绿盖红）");
     }
+
+    #[test]
+    fn real_rat_plan_phase_locks_alpha_keyframes_and_50_tick_loop_wrap() {
+        let assets = Assets::open_default().expect("Assets::open_default");
+        let hud = SlgHud::load(&assets).expect("SlgHud::load");
+        let red = hud.rats_red[0].as_ref().expect("pgured0");
+        // pgured keys: t0/7 alpha00, t28 alphaFF, t42 alphaFF, t50 alpha00；tick 对 frame=50 取模。
+        for t in 0..=7 {
+            assert!(red.plan_quad(t).is_none(), "pgured t={t} 在 0..7 应 alpha0 不可见");
+        }
+        let q28 = red.plan_quad(28).expect("t28 可见");
+        assert_eq!(q28.alpha, 255, "pgured t28 alphaFF");
+        let q42 = red.plan_quad(42).expect("t42 可见");
+        assert_eq!(q42.alpha, 255, "pgured t42 alphaFF");
+        assert!(q42.dest.w > q28.dest.w, "stretch 97→106：t42 比 t28 更大 ({:?} vs {:?})", q42.dest, q28.dest);
+        let q49 = red.plan_quad(49).expect("t49 仍在 42→50 淡出中");
+        assert!(q49.alpha > 0 && q49.alpha <= 40, "t49 接近透明但非 0：alpha={}", q49.alpha);
+        assert!(red.plan_quad(50).is_none(), "t50 取模回 t0 → alpha0");
+        assert_eq!(red.plan_quad(56).map(|q| q.alpha), None, "t56%=6 alpha0");
+        let q78 = red.plan_quad(78).expect("78%50=28 可见");
+        assert_eq!(q78.alpha, 255);
+        // pgumax keys: t0/7 alpha00, t28 FF, t42 FF（无 t50 key）→ t42..49 保持 FF；t50 取模回 alpha0。
+        let green = hud.rats_green[1].as_ref().expect("pgumax1");
+        for t in 0..=7 {
+            assert!(green.plan_quad(t).is_none(), "pgumax t={t} 应 alpha0");
+        }
+        let g28 = green.plan_quad(28).expect("t28 可见");
+        assert_eq!(g28.alpha, 255);
+        let g49 = green.plan_quad(49).expect("t49 保持末键 alphaFF");
+        assert_eq!(g49.alpha, 255, "pgumax t42 后无 50 键，末键保持 FF");
+        assert_eq!((g49.dest.w, g49.dest.h), (22, 22), "pgumax stretch100 恒定");
+        assert!(green.plan_quad(50).is_none(), "t50 回到 t0 alpha0");
+    }
 }

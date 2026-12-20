@@ -1619,6 +1619,36 @@ fn shortcut_halo_bars_start_at_current_values_and_decay_toward_current() {
 }
 
 #[test]
+fn hud_rat_clock_advances_by_raw_dt_while_waiting_and_during_battle() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert_eq!(scene.hud_rat_tick(), 0, "HUD .rat 时钟初值 0");
+    // 等待冻结期间：frame 保持 0（M1 占位冻结未解除），但 HUD rat 时钟按 raw dt 照走（与 hud_fade/console 同）。
+    scene.tick(0.5);
+    assert!(scene.awaiting_order());
+    assert_eq!(scene.frame_count(), 0, "等待态 scene.frame 仍冻结");
+    assert_eq!(scene.hud_rat_tick(), 30, "0.5s raw dt → 30 tick（60fps）");
+    // 非有限/非正 dt 不推进时钟。
+    scene.tick(f32::NAN);
+    scene.tick(-1.0);
+    scene.tick(0.0);
+    assert_eq!(scene.hud_rat_tick(), 30, "NaN/负/0 dt 不推进 rat 时钟");
+    scene.tick(0.25);
+    assert_eq!(scene.hud_rat_tick(), 45, "累计 0.75s → 45 tick；仍等待");
+    assert_eq!(scene.frame_count(), 0);
+    // 收到指令进入战斗后：同一时钟继续按 raw dt 走（1/60s ≈ 1 tick；浮点截断允许 45/46 边界）。
+    scene.issue_all_attack();
+    scene.tick(1.0 / 60.0);
+    let t = scene.hud_rat_tick();
+    assert!(t == 45 || t == 46, "进入战斗后继续推进：{t}");
+    assert_eq!(scene.frame_count(), 1, "开打后 scene.frame 才计数");
+    scene.tick(0.1);
+    let t2 = scene.hud_rat_tick();
+    assert!(t2 >= t + 6, "再 0.1s raw dt → +6 tick：{t}→{t2}");
+}
+
+#[test]
 fn hud_console_pgcbt02_click_toggles_camera_path_and_is_consumed_including_during_fade() {
     use super::scene::HudConsoleMode;
     let Some(mut scene) = start_real(0x0111) else {
