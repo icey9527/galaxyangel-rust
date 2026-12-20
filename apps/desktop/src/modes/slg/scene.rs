@@ -127,15 +127,15 @@ pub(crate) fn order_code_from_text(text: &str) -> Option<u8> {
     }
 }
 
-/// M2 第一版：是否为 0x1002 类（`UNxxxx` 类型码 `& 0xF000 == 0x1000` 且低 nibble == 2）。
-/// 原版 `sub_431D80` 按类型码选类；0x1002 的光束状态机见 docs/191。
+/// M2 第一版：是否为本轮已核实的 `UN1002`（类型码 0x1002，0x1002 类光束状态机见 docs/191）。
+/// 其它低 nibble 相同的类型（如 UN1102 等）未经逐一核对，不纳入第一版。
 pub(crate) fn is_beam_class_1002(un_type: &str) -> bool {
     let hex = un_type
         .trim()
         .strip_prefix("UN")
         .or_else(|| un_type.trim().strip_prefix("un"));
     match hex.and_then(|s| u32::from_str_radix(s, 16).ok()) {
-        Some(code) => (code & 0xF000) == 0x1000 && (code & 0xF) == 2,
+        Some(code) => code == 0x1002,
         None => false,
     }
 }
@@ -1053,20 +1053,17 @@ impl SlgScene {
             self.units[target_idx].pos[2] - self.units[i].pos[2],
         );
         let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-        // 开火门控：SP>=100、尚未开火、燃料足、真区间内（不再退回 M1 占位）。
-        if attacker.sp < 100
-            || attacker.beam_shots > 0
-            || self.units[i].fuel < params.fuel_cost
-            || !attacker.in_beam_range(dist, &params)
-        {
+        // 真实距离门控（sub_451E30 只判目标/距离/夹角，没有 SP≥100 或燃料足的门槛）。
+        // `beam_shots > 0` 是第一版的单发上限（连射/冷却/SP 回充未接），不是原版规则。
+        if attacker.beam_shots > 0 || !attacker.in_beam_range(dist, &params) {
             return true;
         }
         let base = params.damage_base(0);
-        let raw = beam_damage_raw(&attacker, &target, base);
         let fuel_cost = params.fuel_cost;
         let fire_window = params.fire_window_sec as f32;
 
-        // 消耗：sub_451E30（SP 先扣，SP>100 才重算倍率；否则 SP=0 且倍率保持），燃料 Q+324。
+        // 消耗（先于伤害）：sub_451E30（SP 先扣，SP>100 才重算倍率；否则 SP=0 且倍率保持），
+        // 燃料 Q+324 只扣第一笔（sub_4520C0 持续结束时的第二笔未接）。
         {
             let me = &mut self.units[i];
             if let Some(stats) = me.combat.as_mut() {
@@ -1077,6 +1074,9 @@ impl SlgScene {
             me.cooldown = fire_window;
             me.shots_fired += 1;
         }
+        // sub_457CA0 在命中帧读 `att+564`：此刻 SP 已扣，伤害必须用扣后的倍率。
+        let attacker_after = self.units[i].combat.clone().unwrap_or_else(|| attacker.clone());
+        let raw = beam_damage_raw(&attacker_after, &target, base);
         let attacker_aw = self.units[i].is_aw();
         if attacker_aw {
             self.shots_fired_aw += 1;
@@ -1093,7 +1093,7 @@ impl SlgScene {
         let target_mu = self.units[target_idx].mu_id.clone();
         let target_name = self.units[target_idx].name.clone();
         let target_aw = self.units[target_idx].is_aw();
-        let after = self.units[i].combat.clone().unwrap_or_else(|| attacker.clone());
+        let after = attacker_after;
         let line = format!(
             "[M2-0x1002 t={:.2}s] {} 光束槽0命中 {}「{}」：HP {}→{}，伤害 {}（raw={:.5} = (SP倍率{:.2}+1)×基数{}×攻击{:.2} − (目标SP倍率{:.2}+1)×防御{:.2}×装甲{}；距离{:.1}∈({:.0},{:.0})；燃料→{}；SP {}→{}，倍率→{:.2}）",
             self.battle_elapsed,
@@ -1104,7 +1104,7 @@ impl SlgScene {
             new_hp,
             dealt,
             raw,
-            attacker.sp_ratio,
+            after.sp_ratio,
             base as f32,
             attacker.attack,
             target.sp_ratio,

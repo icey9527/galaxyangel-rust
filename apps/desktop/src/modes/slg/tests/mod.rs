@@ -1336,6 +1336,7 @@ fn m2_real_spaparam_pilot_stats_loaded_from_assets() {
     assert!(super::scene::is_beam_class_1002("UN1002"));
     assert!(!super::scene::is_beam_class_1002("UN1530"));
     assert!(!super::scene::is_beam_class_1002("UN2107"));
+    assert!(!super::scene::is_beam_class_1002("UN2102"), "未核实的同 low-nibble 类型不纳入第一版");
 }
 
 #[test]
