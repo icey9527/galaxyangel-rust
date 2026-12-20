@@ -521,6 +521,7 @@ name = "fmt-x"
 version = "0.1.0"
 dependencies = [
  "fmt-hub",
+ "fmt-image",
  "fmt-tbl",
 ]
 

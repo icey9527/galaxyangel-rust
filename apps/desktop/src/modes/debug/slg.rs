@@ -173,8 +173,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" => low,
-            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/none，拿到 {raw:?}")),
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" => low,
+            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/none，拿到 {raw:?}")),
             }
         }
     };
@@ -235,8 +235,9 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "cambutton" => "cambutton",
         "cambuttontwice" => "cambuttontwice",
         "ratgreen" => "ratgreen",
+        "horizon" => "horizon",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
@@ -615,6 +616,22 @@ impl Sandbox {
                             // docs/208：AW 槽 SP 置 100 → 槽1..5 满 SP 绿闪 pgumax1..5.rat 真机目视（其余不改）。
                             if let Some(scene) = self.scene.as_mut() {
                                 scene.debug_rat_sp_full();
+                            }
+                        }
+                        "horizon" => {
+                            // 太空元素真机验收（建议同时 `--camera cam2`）：cam2 初值 pitch=0.35π（俯视 63°）。
+                            // 7×Down = cam_rotate(0,-32) → pitch −= 32×0.005 = 0.16 rad/次，
+                            // 得 pitch≈−0.02044 rad（抬到地平线上方 1.17°，未触 |p|<0.4π 限位）。
+                            // 再 14×Wheel(+1) → cam_zoom(−96)：d' = d·0.904 重复 14 次后夹到 cam2 min=30000。
+                            // 原因：不拉近时 planet_01 / frea_01 的 view 深度≈235k/242k > far=188100，会按
+                            // 3D 裁剪口径（NDC z∈[0,1]）被远平面裁掉；拉到 30000 后 depth≈145k/152k < far，
+                            // 两点同时落在 640×480 逻辑屏内（planet≈(61.7,254.5) 30.9px；flare≈(395.3,153.3) 353.8×176.9px）。
+                            // 只用于 debug-tools 真机截图；正式玩法不含本脚本。
+                            for _ in 0..7 {
+                                evs.push(InputEvent::Down);
+                            }
+                            for _ in 0..14 {
+                                evs.push(InputEvent::Wheel { delta: 1 });
                             }
                         }
                         _ => {}

@@ -1828,9 +1828,12 @@ impl SlgScene {
         self.victory_write.as_ref()
     }
 
-    /// 640×480 画面（2026-12-20：真实 3D 背景 + M1 占位 HUD 叠层）：
+    /// 640×480 画面（2026-12-20：真实 3D 背景 + 太空元素近似 + M1 占位 HUD 叠层）：
     /// * 真实 3D 可用时：先向 `Renderer` 提交真实 3D（au 帧单位 + cam1 首帧 + 真灯光），
-    ///   再返回**半透明 M1 占位 HUD 叠层**（背景 alpha=0，文字/面板仍明确标 M1 占位，不是原版 HUD）；
+    ///   再返回 2D 列表：**太空元素**（仅 0x0111：`planet_01` 行星公告板 `ob20A_0.dds` 普通 alpha +
+    ///   `frea_01` CFlare 光斑 `ob60A.bmp` 加法；按当前相机把真实世界点投影为逻辑坐标，2D 近似）
+    ///   在前、**半透明 M1 占位 HUD 叠层**在后（背景 alpha=0，文字/面板仍明确标 M1 占位，不是原版 HUD）；
+    ///   3D pass 由 `Renderer::end_frame` 先录制，2D 列表按本 Vec 顺序叠在其上（太空元素→HUD）。
     /// * 真实 3D 不可用/失败时：保持旧 M1 占位画面（实色底 + 占位画布）——
     ///   行为与 [`Self::sprites_with_sink`] 完全一致。
     pub fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
@@ -1847,7 +1850,23 @@ impl SlgScene {
             let res = r3d.draw(renderer, &alive);
             self.real3d = Some(r3d);
             match res {
-                Ok(()) => return self.sprites_with_sink_mode(renderer, true),
+                Ok(()) => {
+                    // 2D 列表顺序 = 绘制顺序：先太空元素（3D 之后），再 HUD（盖在最上层）。
+                    // HUD 仍是一张整幅透明画布贴图，命中/悬停/rat 等逻辑与列表内容无关。
+                    let hud = self.sprites_with_sink_mode(renderer, true);
+                    let space = self
+                        .real3d
+                        .as_ref()
+                        .map(|r| r.space_sprites(renderer))
+                        .unwrap_or_default();
+                    if space.is_empty() {
+                        return hud;
+                    }
+                    let mut out = Vec::with_capacity(space.len() + hud.len());
+                    out.extend(space);
+                    out.extend(hud);
+                    return out;
+                }
                 Err(e) => {
                     self.real3d_failed = true;
                     let msg = format!("[SLG-3D] 真实 3D 绘制失败，回退 M1 占位画面：{e}");

@@ -8,6 +8,8 @@ description = "SLG 3D 首里程碑只读数据层：DirectX .x（xof 0303bin/txt
 
 [dependencies]
 fmt-tbl.workspace = true
+# DDS 解码输出与其它贴图解码器同型（fmt_image::Surface，RGBA8 top-down）。
+fmt-image.workspace = true
 
 [dev-dependencies]
 # 仅测试用：从真实 IPF 容器按文件名读字节（tests/real_data.rs），不落盘。

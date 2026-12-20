@@ -21,7 +21,8 @@
 use std::collections::{HashMap, HashSet};
 
 use rt_gfx::{
-    Camera3d, Light3d, Mat4, Material3d, MeshDraw, MeshHandle, MeshVertex, Renderer, TextureId,
+    Camera3d, Light3d, Mat4, Material3d, MeshDraw, MeshHandle, MeshVertex, Renderer, SpriteDraw,
+    TextureId,
 };
 
 use crate::assets_source::Assets;
@@ -69,6 +70,71 @@ struct CamRig {
     max: f32,
 }
 
+/// 太空元素种类（0x0111 的近似；**不是**原版 1:1 的 CFlare / 3D billboard 渲染）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpaceKind {
+    /// `planet_01`：`ob20A.mox` 公告板，贴图 `ob20A_0.dds`（DDS），普通 alpha 混合。
+    Planet,
+    /// `frea_01`：CFlare 光斑，贴图 `ob60A.bmp`，加法混合（黑底透明）。
+    Flare,
+}
+
+impl SpaceKind {
+    /// 只有光斑是加法混合（`CFlare` 的发光图）；行星公告板是普通 alpha。
+    fn additive(self) -> bool {
+        matches!(self, SpaceKind::Flare)
+    }
+}
+
+/// `textures` / `gpu_textures` 里两类太空贴图的 key：带前缀，绝不与模型贴图（`ob80u_0.bmp` …）撞名。
+const SPACE_PLANET_KEY: &str = "space:ob20a_0.dds";
+const SPACE_FLARE_KEY: &str = "space:ob60a.bmp";
+
+/// 一个太空元素（CPU 侧）：真实世界定位点 + 真实贴图 + 来自 mox 的名义世界尺寸。
+#[derive(Clone, Debug)]
+struct SpaceElement {
+    kind: SpaceKind,
+    /// `textures` / `gpu_textures` 的 key（随 `gpu_textures` 一起在 `release_gpu` 释放）。
+    texture_key: String,
+    /// ao 帧世界矩阵的平移部分（真实 `ao01_1_1.x` 帧）。只取平移（两帧实测都是纯平移）。
+    world_point: [f32; 3],
+    /// 名义世界宽高 `(w, h)`：来自 mox `[Mesh]` 的数值 ordinal `#4/#5`
+    /// （`ob20A`=5000×5000、`ob60A`=60000×30000）。**语义未证**——推断为公告板世界宽高，
+    /// 没有被反汇编坐实；见 docs/179 §6 与 2026-12-20 太空元素批次。
+    world_size: [f32; 2],
+}
+
+/// 世界点投影到**逻辑屏幕**后的结果（与 `Renderer` 的 3D 管线同一套 `view·projection`）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ProjectedPoint {
+    ndc_x: f32,
+    /// D3D NDC 的 y：**向上**为正（屏幕 y 才向下）。
+    ndc_y: f32,
+    /// D3D NDC 的 z：`[0,1]`，0=近平面 1=远平面。
+    ndc_z: f32,
+    /// 视图空间深度 = 透视投影的 `clip.w`（>0 才在相机前方）。
+    depth: f32,
+    /// 逻辑屏幕坐标（左上原点、y 向下）。
+    screen_x: f32,
+    screen_y: f32,
+}
+
+/// 一个可见太空元素的 2D 公告板布局（逻辑坐标；用于 `SpriteDraw` 与单测）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpaceSpriteLayout {
+    kind: SpaceKind,
+    /// 左上角逻辑坐标 = 投影中心 − (w/2, h/2)。
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    additive: bool,
+    /// 投影中心（逻辑坐标）。
+    center: [f32; 2],
+    /// 视图空间深度（clip.w）。
+    depth: f32,
+}
+
 pub(super) struct SlgReal3d {
     models: Vec<ModelCpu>,
     instances: Vec<Instance>,
@@ -100,6 +166,9 @@ pub(super) struct SlgReal3d {
     au_hits: usize,
     #[allow(dead_code)]
     au_fallbacks: usize,
+    /// 太空元素（仅 0x0111 加载；真实贴图放 `textures`，CPU 布局/投影在此）。
+    /// 顺序 = 绘制顺序（先行星、后光斑）。
+    space: Vec<SpaceElement>,
 }
 
 fn norm3(v: [f32; 3]) -> [f32; 3] {
@@ -171,14 +240,178 @@ fn parse_triple(raw: &str, what: &str) -> Result<[f32; 3], String> {
     Ok([nums[0], nums[1], nums[2]])
 }
 
-fn read_frames(assets: &Assets, name: &str) -> Result<HashMap<String, [f32; 16]>, String> {
-    let bytes = assets.read_path(name).map_err(|e| format!("读不到 {name}：{e}"))?;
+/// 解析 `.x` 字节为「大写帧名 → 16 个行主序世界矩阵数」。
+fn frames_from_bytes(bytes: &[u8], name: &str) -> Result<HashMap<String, [f32; 16]>, String> {
     let file = fmt_x::parse_xof(&bytes).map_err(|e| format!("解析 {name} 失败：{e}"))?;
     let worlds = fmt_x::extract_frame_worlds(&file).map_err(|e| format!("提取 {name} 帧矩阵失败：{e}"))?;
     Ok(worlds
         .into_iter()
         .filter_map(|w| w.name.map(|n| (n.trim().to_ascii_uppercase(), w.matrix)))
         .collect())
+}
+
+fn read_frames(assets: &Assets, name: &str) -> Result<HashMap<String, [f32; 16]>, String> {
+    let bytes = assets.read_path(name).map_err(|e| format!("读不到 {name}：{e}"))?;
+    frames_from_bytes(&bytes, name)
+}
+
+/// 公告板 / CFlare 的 mox 信息：`[Mesh] Tex`（贴图名）+ `[Mesh] #4/#5`（名义世界宽高）。
+/// 实测 `ob20A.mox`（行星）= `ob20A_0.dds` + 5000×5000；`ob60A.mox`（CFlare）= `ob60A.bmp` + 60000×30000。
+fn billboard_mox_info<R: Fn(&str) -> Result<Vec<u8>, String>>(
+    read: &R,
+    mox_name: &str,
+) -> Result<(String, [f32; 2]), String> {
+    let bytes = read(mox_name).map_err(|e| format!("读不到 {mox_name}：{e}"))?;
+    let mox = fmt_x::parse_mox(&bytes).map_err(|e| format!("解析 {mox_name} 失败：{e}"))?;
+    let tex = mox
+        .tex
+        .ok_or_else(|| format!("{mox_name} 的 [Mesh] 没有 Tex（不是公告板/CFlare mox）"))?;
+    let quad = mox
+        .quad
+        .ok_or_else(|| format!("{mox_name} 的 [Mesh] 没有 #0..#5 公告板参数"))?;
+    let size = [quad[4], quad[5]];
+    if !(size[0].is_finite() && size[1].is_finite() && size[0] > 0.0 && size[1] > 0.0) {
+        return Err(format!("{mox_name} 的 [Mesh] #4/#5 名义世界尺寸非法：{size:?}"));
+    }
+    Ok((tex, size))
+}
+
+/// 0x0111 太空元素（**近似**）的只读加载。
+///
+/// * 行星：`SCENE #60`（`planet_01`）取 ao 帧世界点，`SCENE #61`（`ob20A.mox`）取
+///   `Tex=ob20A_0.dds`（`fmt_x::decode_dds`，严格格式）与 `#4/#5`=5000×5000；
+/// * 光斑：`SCENE #58`（`frea_01`）取 ao 帧世界点，`SCENE #55`（`ob60A.tbl`）的
+///   `[Flare] Model` → `ob60A.mox` 取 `Tex=ob60A.bmp`（`fmt_x::decode_bmp`）与
+///   `#4/#5`=60000×30000；整张 64×64 BMP 作为一张加法混合光斑（不是原版 CFlare 的多组
+///   sub-flare / 强度扰动 / 动画）。
+///
+/// 任何一环失败（读不到 / 解析错 / 解码错 / 帧不存在）都只记一条 `[太空元素] … 禁用` warning
+/// 并跳过受影响元素，不 panic；ao 帧文件本身不可用则两类都禁用。`out` 顺序 = 绘制顺序
+/// （先行星，后光斑）。
+fn load_space_elements<R: Fn(&str) -> Result<Vec<u8>, String>>(
+    stage: &fmt_slg::StageTable,
+    read: &R,
+    textures: &mut HashMap<String, fmt_image::Surface>,
+    warnings: &mut Vec<String>,
+    out: &mut Vec<SpaceElement>,
+) {
+    let scene_str = |key: u32, default: &str| -> String {
+        stage
+            .value("SCENE", key)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("NULL"))
+            .unwrap_or_else(|| default.to_owned())
+    };
+    let ao_x = scene_str(51, "ao01_1_1.x");
+    let frames = match read(&ao_x).and_then(|b| frames_from_bytes(&b, &ao_x)) {
+        Ok(m) => m,
+        Err(e) => {
+            warnings.push(format!(
+                "[太空元素] {ao_x} 的 ao 帧不可用，禁用 frea 光斑与行星：{e}"
+            ));
+            return;
+        }
+    };
+    let frame_point = |frame_name: &str| -> Result<[f32; 3], String> {
+        let m = frames
+            .get(&frame_name.to_ascii_uppercase())
+            .ok_or_else(|| format!("{ao_x} 没有帧 {frame_name}"))?;
+        // 行主序世界矩阵的平移在 rows[3][0..3] = m[12..15]（等价 transform_point([0,0,0])）。
+        let p = [m[12], m[13], m[14]];
+        if !p.iter().all(|v| v.is_finite()) {
+            return Err(format!("{ao_x} 的帧 {frame_name} 平移不是有限数：{p:?}"));
+        }
+        Ok(p)
+    };
+
+    // ---- 行星公告板（先入列 → 先画；普通 alpha） ----
+    let planet_frame = scene_str(60, "planet_01");
+    let planet_mox = scene_str(61, "ob20A.mox");
+    let planet = (|| -> Result<(fmt_image::Surface, [f32; 2], [f32; 3]), String> {
+        let world_point = frame_point(&planet_frame)?;
+        let (tex, size) = billboard_mox_info(read, &planet_mox)?;
+        let raw = read(&tex).map_err(|e| format!("读不到 {tex}：{e}"))?;
+        let surface = fmt_x::decode_dds(&raw).map_err(|e| format!("解码 {tex} 失败：{e}"))?;
+        Ok((surface, size, world_point))
+    })();
+    match planet {
+        Ok((surface, size, world_point)) => {
+            let key = SPACE_PLANET_KEY.to_owned();
+            textures.insert(key.clone(), surface);
+            out.push(SpaceElement {
+                kind: SpaceKind::Planet,
+                texture_key: key,
+                world_point,
+                world_size: size,
+            });
+        }
+        Err(e) => warnings.push(format!("[太空元素] planet_01 行星公告板禁用：{e}")),
+    }
+
+    // ---- CFlare 光斑（后入列 → 后画，压在行星上；加法混合） ----
+    let flare_frame = scene_str(58, "frea_01");
+    let flare_table = scene_str(55, "ob60A.tbl");
+    let flare = (|| -> Result<(fmt_image::Surface, [f32; 2], [f32; 3]), String> {
+        let world_point = frame_point(&flare_frame)?;
+        let tbl_bytes = read(&flare_table).map_err(|e| format!("读不到 {flare_table}：{e}"))?;
+        let tbl = fmt_tbl::Iidx::parse(&tbl_bytes)
+            .map_err(|e| format!("解析 {flare_table} 失败：{e}"))?;
+        let mox_name = tbl
+            .get_str("Flare", "Model")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("{flare_table} 没有 [Flare] Model"))?;
+        let (tex, size) = billboard_mox_info(read, &mox_name)?;
+        let raw = read(&tex).map_err(|e| format!("读不到 {tex}：{e}"))?;
+        let bmp = fmt_x::decode_bmp(&raw).map_err(|e| format!("解码 {tex} 失败：{e}"))?;
+        let surface = fmt_image::Surface {
+            width: bmp.width,
+            height: bmp.height,
+            pixels: bmp.pixels,
+        };
+        Ok((surface, size, world_point))
+    })();
+    match flare {
+        Ok((surface, size, world_point)) => {
+            let key = SPACE_FLARE_KEY.to_owned();
+            textures.insert(key.clone(), surface);
+            out.push(SpaceElement {
+                kind: SpaceKind::Flare,
+                texture_key: key,
+                world_point,
+                world_size: size,
+            });
+        }
+        Err(e) => warnings.push(format!("[太空元素] frea_01 CFlare 光斑禁用：{e}")),
+    }
+}
+
+/// 把世界点用与 `Renderer` 3D 管线**完全相同**的 `view · projection(logical_w/logical_h)`
+/// 投影到逻辑坐标（`renderer3d.rs::prepare` 的同一公式）。
+///
+/// 行向量约定：`clip = [p,1] · view · projection`；`clip.w>0` 才在相机前方。
+/// `ndc_y` 向上（D3D），屏幕 `screen_y = (0.5 − ndc_y/2)·H`（y 向下，**不要反**）。
+/// `w<=0`、非有限数返回 `None`。
+fn project_world_point(camera: &Camera3d, point: [f32; 3], logical: (u32, u32)) -> Option<ProjectedPoint> {
+    let lw = logical.0.max(1) as f32;
+    let lh = logical.1.max(1) as f32;
+    let view_proj = camera.view.mul(&camera.projection(lw / lh));
+    let clip = view_proj.transform_vec4([point[0], point[1], point[2], 1.0]);
+    if !clip.iter().all(|v| v.is_finite()) || clip[3] <= 0.0 {
+        return None;
+    }
+    let inv_w = 1.0 / clip[3];
+    let ndc_x = clip[0] * inv_w;
+    let ndc_y = clip[1] * inv_w;
+    let ndc_z = clip[2] * inv_w;
+    Some(ProjectedPoint {
+        ndc_x,
+        ndc_y,
+        ndc_z,
+        depth: clip[3],
+        screen_x: (ndc_x * 0.5 + 0.5) * lw,
+        screen_y: (0.5 - ndc_y * 0.5) * lh,
+    })
 }
 
 fn load_model(
@@ -561,6 +794,46 @@ impl SlgReal3d {
         };
         let cam2_active = cam2_debug;
 
+        // ---- 太空元素（近似；只读真实资产；仅 0x0111 有 ao 帧）----
+        // 0x0121 的 SCENE #51 无 ao 帧文件（ao01_2_1.x 不在容器里），按约定不启用、不加 warning。
+        let mut space: Vec<SpaceElement> = Vec::new();
+        if payload == 0x0111 {
+            load_space_elements(
+                &stage,
+                &|name| assets.read_path(name),
+                &mut textures,
+                &mut warnings,
+                &mut space,
+            );
+        }
+        let space_note = if payload != 0x0111 {
+            "太空元素近似未启用（仅 0x0111）".to_owned()
+        } else if space.is_empty() {
+            "太空元素近似未启用（资产缺失/解析失败，见 warning）".to_owned()
+        } else {
+            let parts: Vec<String> = space
+                .iter()
+                .map(|e| match e.kind {
+                    SpaceKind::Planet => format!(
+                        "行星 planet_01（{}，{}×{} 世界单位 5000×5000 来自 mox [Mesh] #4/#5，语义未证；普通 alpha）",
+                        e.texture_key.trim_start_matches("space:"),
+                        e.world_size[0],
+                        e.world_size[1]
+                    ),
+                    SpaceKind::Flare => format!(
+                        "CFlare 光斑 frea_01（{}，{}×{} 世界单位 60000×30000 来自 mox [Mesh] #4/#5，语义未证；加法混合整张 64×64 BMP，仅中心单张、非原版多组/动画）",
+                        e.texture_key.trim_start_matches("space:"),
+                        e.world_size[0],
+                        e.world_size[1]
+                    ),
+                })
+                .collect();
+            format!(
+                "太空元素近似（2D 公告板按世界点投影，非真 3D billboard/CFlare）：{}",
+                parts.join(" + ")
+            )
+        };
+
         // ---- 真实灯光（颜色 docs/179 §4.3；方向 = Light 帧世界矩阵第 3 行，docs/183 §3）----
         let light_frames = &scene_frames;
         let l1n = stage.value("SCENE", 10).unwrap_or_else(|| "Light1".to_owned());
@@ -590,7 +863,7 @@ impl SlgReal3d {
         let unit_instances = instances.iter().filter(|i| !i.is_background).count();
         let draws = models.iter().map(|m| m.parts.len()).sum::<usize>();
         let info = format!(
-            "真实 3D 已接：单位实例 {}（AW {} + EF {}），背景小行星 {} 实例（{} 组，aa 帧矩阵，未含随机缩放/公转），模型 {}，draws {}，展开顶点 {}，三角 {}；相机={}（eye=[{:.2},{:.2},{:.2}] target=[{:.2},{:.2},{:.2}] up=[{:.2},{:.2},{:.2}]，fovY={}° near={} far={}）；灯光方向=Light 帧世界矩阵第3行（L1=[{:.4},{:.4},{:.4}] L2=[{:.4},{:.4},{:.4}]）；M1 规则与占位 HUD 仍在（非 1:1）",
+            "真实 3D 已接：单位实例 {}（AW {} + EF {}），背景小行星 {} 实例（{} 组，aa 帧矩阵，未含随机缩放/公转），模型 {}，draws {}，展开顶点 {}，三角 {}；相机={}（eye=[{:.2},{:.2},{:.2}] target=[{:.2},{:.2},{:.2}] up=[{:.2},{:.2},{:.2}]，fovY={}° near={} far={}）；灯光方向=Light 帧世界矩阵第3行（L1=[{:.4},{:.4},{:.4}] L2=[{:.4},{:.4},{:.4}]）；{}；M1 规则与占位 HUD 仍在（非 1:1）",
             unit_instances,
             stage.aw_units.len(),
             stage.ef_units.len(),
@@ -607,6 +880,7 @@ impl SlgReal3d {
             proj[0], proj[1], proj[2],
             lights[0].direction[0], lights[0].direction[1], lights[0].direction[2],
             lights[1].direction[0], lights[1].direction[1], lights[1].direction[2],
+            space_note,
         );
 
         Ok(Self {
@@ -633,6 +907,7 @@ impl SlgReal3d {
             draws,
             au_hits,
             au_fallbacks,
+            space,
         })
     }
 
@@ -796,6 +1071,71 @@ impl SlgReal3d {
             }
         }
         Ok(())
+    }
+
+    /// 当前相机下可见的太空元素 2D 公告板布局（纯 CPU，不依赖 GPU；单测直接调用）。
+    ///
+    /// 可见判据与 3D 裁剪一致：`clip.w>0`（相机前方）、NDC x/y ∈ [-1,1]（中心在屏内）、
+    /// NDC z ∈ [0,1]（在 near..far 内）。之后按该世界点的 **视图深度 `clip.w`** 把 mox 的
+    /// 名义世界尺寸换算为**逻辑像素**：
+    /// `px = world_size · logical_h / (2·tan(fovY/2)·depth)`（投影矩阵的 y_scale 即
+    /// `1/tan(fovY/2)`；公告板假定正对相机，按深度缩放，不含透视四角畸变）。
+    /// 输出顺序 = `self.space` 顺序（行星先、光斑后）。
+    fn space_layout(&self, logical: (u32, u32)) -> Vec<SpaceSpriteLayout> {
+        let lh = logical.1.max(1) as f32;
+        let tan_half = (self.camera.fov_y_rad * 0.5).tan();
+        if !(tan_half.is_finite() && tan_half > 0.0) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for el in &self.space {
+            let Some(p) = project_world_point(&self.camera, el.world_point, logical) else {
+                continue;
+            };
+            // 中心不在屏内 / 在 near..far 外：不画（不裁剪成半张公告板；原版 billboard 也走 3D 裁剪）。
+            if p.ndc_x.abs() > 1.0 || p.ndc_y.abs() > 1.0 || !(0.0..=1.0).contains(&p.ndc_z) {
+                continue;
+            }
+            let px_per_world = lh / (2.0 * tan_half * p.depth);
+            let width = el.world_size[0] * px_per_world;
+            let height = el.world_size[1] * px_per_world;
+            if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+                continue;
+            }
+            out.push(SpaceSpriteLayout {
+                kind: el.kind,
+                x: p.screen_x - width * 0.5,
+                y: p.screen_y - height * 0.5,
+                width,
+                height,
+                additive: el.kind.additive(),
+                center: [p.screen_x, p.screen_y],
+                depth: p.depth,
+            });
+        }
+        out
+    }
+
+    /// 太空元素 → `SpriteDraw`（逻辑坐标，由 `Renderer` 缩放到物理表面）。
+    ///
+    /// 调用时机：`draw`（懒上传）之后、`begin_frame`/`end_frame` 之间；`SlgScene::sprites`
+    /// 把这些 sprite 放在 **3D 之后、HUD 贴图之前**（同一个 2D 批次列表的前缀），所以它们在
+    /// 3D pass 之后绘制、被 HUD 盖在上面，不参与 HUD 命中/悬停逻辑。
+    /// 贴图来自 `gpu_textures`（和模型贴图同一张表）：`release_gpu` 里一起 `free_texture`。
+    /// 未上传或贴图缺失 → 该项跳过（返回空列表，不 panic）。
+    pub(super) fn space_sprites(&self, renderer: &Renderer) -> Vec<SpriteDraw> {
+        let logical = renderer.logical_size();
+        self.space_layout(logical)
+            .into_iter()
+            .filter_map(|l| {
+                let el = self.space.iter().find(|e| e.kind == l.kind)?;
+                let texture = *self.gpu_textures.get(&el.texture_key)?;
+                let mut sprite =
+                    SpriteDraw::new(texture, l.x, l.y).with_additive(l.additive);
+                sprite.size = Some((l.width, l.height));
+                Some(sprite)
+            })
+            .collect()
     }
 
     pub(super) fn release_gpu(&mut self, renderer: &mut Renderer) {
@@ -1037,5 +1377,307 @@ mod tests {
         assert!((y3 - y1).abs() < 1e-5 && (p3 - p1).abs() < 1e-5 && (d3 - d1).abs() < 0.01,
             "cam1 应恢复上次状态：{y3},{p3},{d3} vs {y1},{p1},{d1}");
         assert!((t3[0] - t1[0]).abs() < 0.01 && (t3[2] - t1[2]).abs() < 0.01);
+    }
+
+    /// 太空元素真实资产加载（只读 D:\ga）：0x0111 有 planet + flare；0x0121 不启用。
+    /// 世界点取自真实 `ao01_1_1.x` 帧；尺寸取自真实 mox `[Mesh] #4/#5`（语义未证）；
+    /// 行星贴图 DDS 严格解码（64×64、真实 alpha 软边、BGRA→RGBA 样本点）；光斑 BMP 黑底不透明
+    /// （只有加法混合才透明）。
+    #[test]
+    fn real_mp01_1_1_loads_space_elements_but_0121_does_not() {
+        let r = SlgReal3d::load_default(0x0111).expect("mp01_1_1 真实 3D 加载");
+        assert_eq!(r.space.len(), 2, "planet + flare 都应加载：warnings={:?}", r.warnings);
+        assert!(!r.warnings.iter().any(|w| w.contains("太空元素")), "0x0111 太空元素不应有 warning：{:?}", r.warnings);
+        assert!(r.info.contains("太空元素近似"), "info 应标注近似：{}", r.info);
+        assert_eq!(r.space[0].kind, SpaceKind::Planet, "先行星（普通 alpha）");
+        assert_eq!(r.space[1].kind, SpaceKind::Flare, "后光斑（加法）");
+
+        let planet = &r.space[0];
+        assert_eq!(planet.texture_key, SPACE_PLANET_KEY);
+        assert_eq!(planet.world_size, [5000.0, 5000.0], "ob20A.mox [Mesh] #4/#5（语义未证）");
+        let want_planet = [-41852.4062f32, 0.0, 115131.852];
+        for (i, want) in want_planet.iter().enumerate() {
+            assert!(
+                (planet.world_point[i] - want).abs() < 0.02,
+                "planet_01 world[{i}] = {}，期望 {want}",
+                planet.world_point[i]
+            );
+        }
+        let ps = r.textures.get(SPACE_PLANET_KEY).expect("行星 DDS 贴图应已解码");
+        assert_eq!((ps.width, ps.height), (64, 64));
+        assert_eq!(ps.pixels.len(), 64 * 64 * 4);
+        // DDS 文件 BGRA → Surface RGBA（真实样本点，见 fmt-x real_ob20a_0_dds_decodes_to_rgba_surface）。
+        assert_eq!(&ps.pixels[(8 * 64 + 16) * 4..(8 * 64 + 16) * 4 + 4], &[16, 16, 15, 255]);
+        assert_eq!(&ps.pixels[0..4], &[30, 30, 30, 0], "左上角半透明/全透明 alpha 保留");
+        let n_soft = ps.pixels.chunks_exact(4).filter(|p| p[3] > 0 && p[3] < 255).count();
+        assert_eq!(n_soft, 4096 - 883 - 2598, "真实 DDS 软边 alpha 保留（不是全 255 掩码）");
+        assert!(!ps.is_opaque());
+
+        let flare = &r.space[1];
+        assert_eq!(flare.texture_key, SPACE_FLARE_KEY);
+        assert_eq!(flare.world_size, [60000.0, 30000.0], "ob60A.mox [Mesh] #4/#5（语义未证）");
+        let want_flare = [12770.8936f32, 17191.873, 121568.922];
+        for (i, want) in want_flare.iter().enumerate() {
+            assert!(
+                (flare.world_point[i] - want).abs() < 0.02,
+                "frea_01 world[{i}] = {}，期望 {want}",
+                flare.world_point[i]
+            );
+        }
+        let fs = r.textures.get(SPACE_FLARE_KEY).expect("光斑 BMP 应已解码");
+        assert_eq!((fs.width, fs.height), (64, 64));
+        assert_eq!(fs.pixels.len(), 64 * 64 * 4);
+        // 24bpp BMP → alpha=255；黑底像素 [0,0,0,255] 在加法混合下透明、普通 alpha 下会是黑块。
+        assert!(
+            fs.pixels.chunks_exact(4).any(|p| p == [0, 0, 0, 255]),
+            "有黑底不透明像素（所以必须加法混合）"
+        );
+        assert!(
+            fs.pixels.chunks_exact(4).any(|p| p[0] > 200 && p[1] > 200 && p[2] > 200),
+            "有真实亮光斑像素"
+        );
+        assert!(fs.is_opaque(), "BMP 解码 alpha 全 255");
+
+        // 0x0121：SCENE #51 指向的 ao01_2_1.x 不存在 → 按约定不启用太空元素（不加载贴图、不加 warning）。
+        let r2 = SlgReal3d::load_default(0x0121).expect("mp01_2_1 真实 3D 加载");
+        assert!(r2.space.is_empty(), "0x0121 不应启用太空元素");
+        assert!(!r2.textures.contains_key(SPACE_PLANET_KEY));
+        assert!(!r2.textures.contains_key(SPACE_FLARE_KEY));
+        assert!(!r2.warnings.iter().any(|w| w.contains("太空元素")), "{:?}", r2.warnings);
+        assert!(r2.info.contains("仅 0x0111"), "info 应说明 0x0121 不启用：{}", r2.info);
+    }
+
+    /// 投影单测：真实相机 + 真实 ao 世界点，用纯相机矩阵复核 NDC/屏幕坐标（y 不反）。
+    /// 1) 默认 cam1 看 MU103 近景：两点都在相机背后（clip.w<0）→ 不可见；
+    /// 2) `--camera cam2` 初值（pitch=0.35π, d=119999, target=原点）：w>0 但两点都出屏 → 不可见；
+    /// 3) 7×Down 抬到地平线（pitch 1.09956−1.12=−0.02044 rad）：中心在屏内但 view 深度≈235k/242k
+    ///    > far=188100（NDC z>1）→ 仍不画；
+    /// 4) 再 14×Wheel(+1)（zoom −96 → d 夹到 cam2 min=30000）：depth≈145k/152k < far →
+    ///    planet_01 在 (61.66, 254.53)、约 30.86px；frea_01 在 (395.31, 153.30)、约 353.81×176.90px。
+    #[test]
+    fn space_projection_matches_pure_camera_matrix_for_real_points() {
+        let logical = (640u32, 480u32);
+        let assets = Assets::open_default().expect("真实资产");
+        let aspect = 640.0f32 / 480.0;
+
+        // ---- 1) 默认 cam1 ----
+        let r1 = SlgReal3d::load_default(0x0111).expect("mp01_1_1");
+        assert_eq!(r1.space.len(), 2);
+        let vp1 = r1.camera.view.mul(&r1.camera.projection(aspect));
+        for el in &r1.space {
+            let p = el.world_point;
+            let clip = vp1.transform_vec4([p[0], p[1], p[2], 1.0]);
+            assert!(clip[3] < 0.0, "{:?} 默认 cam1 应在相机背后：clip.w={}", el.kind, clip[3]);
+            assert!(project_world_point(&r1.camera, p, logical).is_none());
+        }
+        assert!(r1.space_layout(logical).is_empty(), "cam1 默认近景不应出现太空精灵");
+
+        // ---- 2) --camera cam2 初值（与 SlgReal3d::load(assets, 0x0111, true) 完全同路径）----
+        let mut r = SlgReal3d::load(&assets, 0x0111, true).expect("mp01_1_1 + cam2 初值");
+        assert!(r.camera_is_cam2());
+        let (yaw, pitch, dist, target) = r.camera_pose();
+        assert_eq!(yaw, 0.0);
+        assert!((pitch - 0.35 * std::f32::consts::PI).abs() < 1e-6);
+        assert_eq!(dist, 119999.0);
+        assert_eq!(target, [0.0, 0.0, 0.0], "load_default_cam2 的 cam2 初值 target=原点");
+        for el in &r.space {
+            let p = el.world_point;
+            let pt = project_world_point(&r.camera, p, logical).expect("cam2 初值两点都在相机前方");
+            assert!(
+                pt.ndc_x.abs() > 1.0 || pt.ndc_y.abs() > 1.0,
+                "{:?} cam2 初值应出屏：ndc=({:.3},{:.3})",
+                el.kind,
+                pt.ndc_x,
+                pt.ndc_y
+            );
+        }
+        assert!(r.space_layout(logical).is_empty(), "cam2 初值不应出现太空精灵");
+
+        // ---- 3) 7×Down（rotate_camera(0,-32)：pitch += -32×0.005 = -0.16 rad/次）----
+        for _ in 0..7 {
+            r.rotate_camera(0.0, -32.0);
+        }
+        let (_, pitch_h, dist_h, _) = r.camera_pose();
+        let want_pitch = 0.35 * std::f32::consts::PI - 7.0 * 0.16;
+        assert!((pitch_h - want_pitch).abs() < 1e-5, "7×Down 后 pitch={pitch_h}，期望 {want_pitch}");
+        for el in &r.space {
+            let p = el.world_point;
+            let pt = project_world_point(&r.camera, p, logical).expect("地平线相机前方");
+            assert!(
+                (-1.0..=1.0).contains(&pt.ndc_x) && (-1.0..=1.0).contains(&pt.ndc_y),
+                "{:?} 7×Down 后中心应在屏内：ndc=({:.3},{:.3})",
+                el.kind,
+                pt.ndc_x,
+                pt.ndc_y
+            );
+            assert!(pt.depth > r.far, "{:?} depth={} 应 > far={}", el.kind, pt.depth, r.far);
+            assert!(pt.ndc_z > 1.0, "{:?} 应被远平面裁剪：ndc_z={}", el.kind, pt.ndc_z);
+        }
+        assert!(
+            r.space_layout(logical).is_empty(),
+            "未拉近时两点 depth≈235k/242k > far=188100，按 3D 裁剪口径不画"
+        );
+
+        // ---- 4) 14×Wheel(+1)（cam_zoom(-96)：d += d×(-0.096)，夹到 cam2 min=30000）----
+        for _ in 0..14 {
+            r.zoom_camera(-96.0);
+        }
+        let (_, _, dist_z, _) = r.camera_pose();
+        assert!((dist_z - 30000.0).abs() < 0.01, "14 次拉近后应夹到 min=30000：d={dist_z}");
+        assert!((dist_h - 119999.0).abs() < 0.01);
+
+        let layout = r.space_layout(logical);
+        assert_eq!(layout.len(), 2, "拉近后 planet + flare 都应可见：{layout:?}");
+        let planet = layout.iter().find(|l| l.kind == SpaceKind::Planet).expect("planet layout");
+        let flare = layout.iter().find(|l| l.kind == SpaceKind::Flare).expect("flare layout");
+        assert!(!planet.additive, "行星普通 alpha（additive=false）");
+        assert!(flare.additive, "CFlare 光斑加法混合（additive=true）");
+
+        // 独立纯相机矩阵复核：clip → NDC → 逻辑屏幕（NDC y 向上 → 屏幕 y 向下），
+        // 以及 px = world·H / (2·tan(fovY/2)·clip.w)。
+        let vp = r.camera.view.mul(&r.camera.projection(aspect));
+        let tan_half = (r.camera.fov_y_rad * 0.5).tan();
+        for (kind, wx, wy) in [(SpaceKind::Planet, 5000.0f32, 5000.0f32), (SpaceKind::Flare, 60000.0, 30000.0)] {
+            let el = r.space.iter().find(|e| e.kind == kind).unwrap();
+            let l = layout.iter().find(|l| l.kind == kind).unwrap();
+            let p = el.world_point;
+            let c = vp.transform_vec4([p[0], p[1], p[2], 1.0]);
+            assert!(c[3] > 0.0);
+            let (nx, ny, nz) = (c[0] / c[3], c[1] / c[3], c[2] / c[3]);
+            assert!((-1.0..=1.0).contains(&nx) && (-1.0..=1.0).contains(&ny) && (0.0..=1.0).contains(&nz));
+            let sx = (nx * 0.5 + 0.5) * 640.0;
+            let sy = (0.5 - ny * 0.5) * 480.0;
+            assert!((l.center[0] - sx).abs() < 1e-3, "{kind:?} center.x {} vs 纯矩阵 {sx}", l.center[0]);
+            assert!((l.center[1] - sy).abs() < 1e-3, "{kind:?} center.y {} vs 纯矩阵 {sy}", l.center[1]);
+            assert!((l.depth - c[3]).abs() < 0.05, "{kind:?} depth {} vs {}", l.depth, c[3]);
+            let expect_h = wy * 480.0 / (2.0 * tan_half * c[3]);
+            let expect_w = wx * 480.0 / (2.0 * tan_half * c[3]);
+            assert!((l.width - expect_w).abs() < 0.02, "{kind:?} width {} vs {expect_w}", l.width);
+            assert!((l.height - expect_h).abs() < 0.02, "{kind:?} height {} vs {expect_h}", l.height);
+            assert!((l.x - (sx - l.width * 0.5)).abs() < 1e-3, "{kind:?} 左上角 x = 中心 − w/2");
+            assert!((l.y - (sy - l.height * 0.5)).abs() < 1e-3, "{kind:?} 左上角 y = 中心 − h/2");
+        }
+
+        // 真值（horizon = cam2 初值 + 7×Down + 14×Wheel(+1)，与 Python 双精度独立模拟一致）。
+        assert!((planet.center[0] - 61.66).abs() < 0.1, "planet center.x={}", planet.center[0]);
+        assert!((planet.center[1] - 254.53).abs() < 0.1, "planet center.y={}（NDC y 向上→屏幕向下）", planet.center[1]);
+        assert!((planet.width - 30.86).abs() < 0.1, "planet width={}", planet.width);
+        assert!((planet.height - planet.width).abs() < 0.02, "5000×5000 正方形");
+        assert!((flare.center[0] - 395.31).abs() < 0.1, "flare center.x={}", flare.center[0]);
+        assert!((flare.center[1] - 153.30).abs() < 0.1, "flare center.y={}", flare.center[1]);
+        assert!((flare.width - 353.81).abs() < 0.2, "flare width={}", flare.width);
+        assert!((flare.height - 176.90).abs() < 0.1, "flare height={}", flare.height);
+        // 不巨大/不超出 640×480：整块公告板（planet 30.9px、flare 353.8×176.9px）都在屏内。
+        for l in &layout {
+            assert!(
+                l.x >= 0.0 && l.y >= 0.0 && l.x + l.width <= 640.0 && l.y + l.height <= 480.0,
+                "{:?} 应整块在 640×480 屏内：{l:?}",
+                l.kind
+            );
+        }
+        // 行星不是黑框：真实 DDS 的 alpha 软边 + 非零 RGB；只会在 30.9×30.9 的区域普通 alpha 混合。
+
+        // 高清逻辑分辨率（Renderer::set_logical_size(1280,960)）：同 aspect 下坐标/尺寸等比 ×2。
+        let hd = r.space_layout((1280, 960));
+        assert_eq!(hd.len(), 2);
+        let hd_planet = hd.iter().find(|l| l.kind == SpaceKind::Planet).unwrap();
+        let hd_flare = hd.iter().find(|l| l.kind == SpaceKind::Flare).unwrap();
+        assert!((hd_planet.center[0] - planet.center[0] * 2.0).abs() < 0.02);
+        assert!((hd_planet.center[1] - planet.center[1] * 2.0).abs() < 0.02);
+        assert!((hd_planet.width - planet.width * 2.0).abs() < 0.02);
+        assert!((hd_flare.center[0] - flare.center[0] * 2.0).abs() < 0.02);
+        assert!((hd_flare.width - flare.width * 2.0).abs() < 0.02);
+    }
+
+    /// 资产缺失 / 解析失败：warning + 禁用受影响元素，绝不 panic、不留下半张贴图。
+    /// 用真实 `mp01_1_1.tbl` 的 SCENE 键，注入读取失败。
+    #[test]
+    fn space_assets_missing_warns_and_disables_without_panic() {
+        let assets = Assets::open_default().expect("真实资产");
+        let stage_bytes = assets.read_path("mp01_1_1.tbl").expect("mp01_1_1.tbl");
+        let stage = fmt_slg::StageTable::parse(&stage_bytes).expect("解析 mp01_1_1.tbl");
+        let ao_ok = |name: &str| name.eq_ignore_ascii_case("ao01_1_1.x");
+
+        // ① 全部读不到 → 只一条 ao 不可用 warning，两类都禁用，不 panic。
+        let mut textures = HashMap::new();
+        let mut warnings = Vec::new();
+        let mut out = Vec::new();
+        load_space_elements(
+            &stage,
+            &|_name: &str| Err("注入：资产缺失".to_owned()),
+            &mut textures,
+            &mut warnings,
+            &mut out,
+        );
+        assert!(out.is_empty() && textures.is_empty());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("ao 帧不可用") && warnings[0].contains("禁用"), "{warnings:?}");
+
+        // ② ao 可读，其它都缺失 → frea / planet 各一条禁用 warning，不加载、不 panic。
+        let mut textures = HashMap::new();
+        let mut warnings = Vec::new();
+        let mut out = Vec::new();
+        load_space_elements(
+            &stage,
+            &|name: &str| {
+                if ao_ok(name) {
+                    assets.read_path(name)
+                } else {
+                    Err("注入：资产缺失".to_owned())
+                }
+            },
+            &mut textures,
+            &mut warnings,
+            &mut out,
+        );
+        assert!(out.is_empty() && textures.is_empty());
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("frea_01") && w.contains("禁用")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("planet_01") && w.contains("禁用")), "{warnings:?}");
+
+        // ③ ao / 表 / mox 都可读，只有最终贴图缺失（读或解码失败）→ 同样逐元素禁用。
+        let mut textures = HashMap::new();
+        let mut warnings = Vec::new();
+        let mut out = Vec::new();
+        load_space_elements(
+            &stage,
+            &|name: &str| {
+                if name.eq_ignore_ascii_case("ob60A.bmp") || name.eq_ignore_ascii_case("ob20A_0.dds") {
+                    Err("注入：贴图缺失".to_owned())
+                } else {
+                    assets.read_path(name)
+                }
+            },
+            &mut textures,
+            &mut warnings,
+            &mut out,
+        );
+        assert!(out.is_empty() && textures.is_empty());
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("CFlare") && w.contains("禁用")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("行星") && w.contains("禁用")), "{warnings:?}");
+
+        // ④ 只缺光斑贴图：行星照常加载（部分失败不影响另一项）。
+        let mut textures = HashMap::new();
+        let mut warnings = Vec::new();
+        let mut out = Vec::new();
+        load_space_elements(
+            &stage,
+            &|name: &str| {
+                if name.eq_ignore_ascii_case("ob60A.bmp") {
+                    Err("注入：光斑贴图缺失".to_owned())
+                } else {
+                    assets.read_path(name)
+                }
+            },
+            &mut textures,
+            &mut warnings,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1, "只剩行星：{out:?}");
+        assert_eq!(out[0].kind, SpaceKind::Planet);
+        assert!(textures.contains_key(SPACE_PLANET_KEY) && !textures.contains_key(SPACE_FLARE_KEY));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("frea_01") && warnings[0].contains("禁用"), "{warnings:?}");
     }
 }

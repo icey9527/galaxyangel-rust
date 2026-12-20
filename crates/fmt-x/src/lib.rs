@@ -5,6 +5,8 @@
 //! * [`frames`]：`Frame` 世界矩阵提取（`extract_frame_worlds`，单位出生帧 / 灯光帧 / 小行星…）；
 //! * [`mox`]：`.mox` 的薄 schema（用既有的 `fmt_tbl::Iidx` 容器解析，不重造 IIDX）；
 //! * [`bmp`]：24bpp `BI_RGB` BMP（底向上/顶向下）→ top-down RGBA8。
+//! * [`dds`]：**只接受实测的单一 DDS 格式**（32bpp 无压缩 BGRA8 标准掩码，`ob20A_0.dds`）→
+//!   top-down RGBA8 [`fmt_image::Surface`]；其它 DDS 一律返回错误。
 //!
 //! 边界：本 crate **只做解析/解码**，不依赖 GPU、不读容器、不写盘；容器读取由调用方
 //! （`apps/desktop` 的 `Assets`）负责，测试里用 `fmt-hub` 只读真实容器。
@@ -18,6 +20,7 @@
 use std::fmt;
 
 pub mod bmp;
+pub mod dds;
 pub mod frames;
 pub mod mox;
 pub mod xof;
@@ -46,6 +49,7 @@ impl fmt::Display for XError {
 impl std::error::Error for XError {}
 
 pub use bmp::{decode_bmp, Bitmap};
+pub use dds::{decode_dds, DDS_HEADER_BYTES};
 pub use frames::{extract_frame_worlds, XFrameWorld};
 pub use mox::{MoxDescription, MoxFile, parse_mox};
 pub use xof::{

@@ -3,8 +3,8 @@
 
 use fmt_hub::{data_dir, HubArchive};
 use fmt_x::{
-    decode_bmp, extract_frame_worlds, extract_static_mesh, load_static_x, parse_mox, parse_xof,
-    XFrameWorld, XValue,
+    decode_bmp, decode_dds, extract_frame_worlds, extract_static_mesh, load_static_x, parse_mox,
+    parse_xof, XFrameWorld, XValue,
 };
 
 struct Dat {
@@ -796,6 +796,101 @@ fn real_ao01_frames_background_anchors() {
     );
     eprintln!("ao01_1_1.x frea_01 = {:?}", frea.translation());
     eprintln!("ao01_1_1.x planet_01 = {:?}", planet.translation());
+}
+
+/// 行星公告板贴图 `ob20A_0.dds`（gadat020 #1706，16,512 B）真实解码：
+/// 64×64 / 32bpp / 无压缩 BGRA8 标准掩码（R=00FF0000 G=0000FF00 B=000000FF A=FF000000）→
+/// `fmt_image::Surface`（top-down RGBA8）。含真实 alpha 采样点与“其它 DDS 返回错误”的否定断言。
+#[test]
+fn real_ob20a_0_dds_decodes_to_rgba_surface() {
+    let Some(dat) = Dat::open() else {
+        eprintln!("跳过：没有真实数据目录");
+        return;
+    };
+    let raw = dat.must("ob20A_0.dds");
+    assert_eq!(raw.len(), 16_512, "实测文件长度 128 + 64·64·4");
+    assert_eq!(&raw[0..4], b"DDS ");
+    assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 124);
+    assert_eq!(u32::from_le_bytes(raw[8..12].try_into().unwrap()), 0xA1007);
+    assert_eq!(u32::from_le_bytes(raw[12..16].try_into().unwrap()), 64, "height");
+    assert_eq!(u32::from_le_bytes(raw[16..20].try_into().unwrap()), 64, "width");
+    assert_eq!(u32::from_le_bytes(raw[76..80].try_into().unwrap()), 32, "pf size");
+
+    let surf = decode_dds(&raw).expect("真实 ob20A_0.dds 应解码");
+    assert_eq!((surf.width, surf.height), (64, 64));
+    assert_eq!(surf.pixels.len(), 64 * 64 * 4);
+    // 真实样本点（文件里是 B,G,R,A；Surface 是 R,G,B,A，行序 top-down 不翻转）。
+    assert_eq!(surf.pixel(0, 0), Some([30, 30, 30, 0]), "左上角 alpha=0");
+    assert_eq!(surf.pixel(16, 8), Some([16, 16, 15, 255]), "行 8 / 列 16 不透明");
+    assert_eq!(surf.pixel(32, 32), Some([14, 10, 0, 255]), "行星中心偏暗");
+    // alpha 是真实软边（不是全 255，也不是全 0）。
+    let alphas: Vec<u8> = surf.pixels.chunks_exact(4).map(|p| p[3]).collect();
+    let n_zero = alphas.iter().filter(|&&a| a == 0).count();
+    let n_opaque = alphas.iter().filter(|&&a| a == 255).count();
+    let n_soft = alphas.iter().filter(|&&a| a > 0 && a < 255).count();
+    assert_eq!(n_zero, 883, "实测 alpha==0 的像素数");
+    assert_eq!(n_opaque, 2598, "实测 alpha==255 的像素数");
+    assert_eq!(n_soft, 4096 - 883 - 2598, "其余为 1..=254 的软边");
+    assert!(!surf.is_opaque());
+
+    // 严格性：同尺寸同来源的其它格式变体必须返回 Err（不静默乱解）。
+    let mut dxt = raw.clone();
+    dxt[84..88].copy_from_slice(b"DXT1");
+    dxt[80..84].copy_from_slice(&4u32.to_le_bytes()); // DDPF_FOURCC
+    assert!(decode_dds(&dxt).is_err(), "DXT1 必须拒绝");
+    let mut rgb24 = raw.clone();
+    rgb24[88..92].copy_from_slice(&24u32.to_le_bytes());
+    assert!(decode_dds(&rgb24).is_err(), "24bpp 必须拒绝");
+    let mut no_alpha = raw.clone();
+    no_alpha[80..84].copy_from_slice(&0x40u32.to_le_bytes()); // DDPF_RGB only
+    assert!(decode_dds(&no_alpha).is_err(), "无 alpha 的 RGB 必须拒绝");
+    let mut swapped = raw.clone();
+    swapped[92..96].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+    assert!(decode_dds(&swapped).is_err(), "非标准通道掩码必须拒绝");
+    assert!(decode_dds(&raw[..raw.len() - 1]).is_err(), "截断必须拒绝");
+    assert!(decode_dds(&raw[..128]).is_err(), "只有头没有像素必须拒绝");
+    eprintln!(
+        "ob20A_0.dds → {}×{} RGBA8，alpha: zero={} opaque={} soft={}",
+        surf.width, surf.height, n_zero, n_opaque, n_soft
+    );
+}
+
+/// 公告板 / CFlare 的 `.mox` 薄 schema 实测（`ob20A.mox` / `ob60A.mox`）：
+/// 没有 `#0` 网格，只有 `[Mesh] Tex`；无名 ordinal `#0..#5` = UV(0,0,1,1) + 世界宽高（语义未证）。
+/// 普通单位网格 mox 不受影响（`mesh_names` 仍 5 个、`tex/quad` 为 None）。
+#[test]
+fn real_billboard_mox_exposes_tex_and_quad_size() {
+    let Some(dat) = Dat::open() else {
+        eprintln!("跳过：没有真实数据目录");
+        return;
+    };
+    let planet = parse_mox(&dat.must("ob20A.mox")).expect("ob20A.mox 应能解析（billboard）");
+    assert!(planet.mesh_names.is_empty(), "billboard 没有 #0 网格：{:?}", planet.mesh_names);
+    assert_eq!(planet.tex.as_deref(), Some("ob20A_0.dds"));
+    assert_eq!(planet.quad, Some([0.0, 0.0, 1.0, 1.0, 5000.0, 5000.0]));
+    assert_eq!((planet.description.mode, planet.description.cull), (1, 1));
+    assert_eq!((planet.description.gouraud, planet.description.light), (1, 0));
+
+    let flare = parse_mox(&dat.must("ob60A.mox")).expect("ob60A.mox 应能解析（CFlare billboard）");
+    assert!(flare.mesh_names.is_empty(), "CFlare 没有 #0 网格：{:?}", flare.mesh_names);
+    assert_eq!(flare.tex.as_deref(), Some("ob60A.bmp"));
+    assert_eq!(flare.quad, Some([0.0, 0.0, 1.0, 1.0, 60000.0, 30000.0]));
+    assert_eq!(flare.description.mode, 2, "Description.Mode=2 = CFlare");
+    assert_eq!(flare.description.overwrite, 1);
+
+    // 普通网格 mox 的既有语义不变：ou02A 仍是 5 个 #0..#4、无 Tex、无公告板 ordinal。
+    let unit = parse_mox(&dat.must("ou02A.mox")).expect("ou02A.mox");
+    assert_eq!(unit.mesh_names.len(), 5);
+    assert_eq!(unit.tex, None);
+    assert_eq!(unit.quad, None);
+    // CFlare 光斑贴图本身实测仍是 64×64 24bpp BMP，可被既有 decode_bmp 解出。
+    let bmp = decode_bmp(&dat.must("ob60A.bmp")).expect("ob60A.bmp 24bpp 应解码");
+    assert_eq!((bmp.width, bmp.height), (64, 64));
+    assert_eq!(bmp.pixels.len(), 64 * 64 * 4);
+    eprintln!(
+        "billboard mox: planet Tex={:?} quad={:?} / flare Tex={:?} quad={:?}",
+        planet.tex, planet.quad, flare.tex, flare.quad
+    );
 }
 
 #[test]

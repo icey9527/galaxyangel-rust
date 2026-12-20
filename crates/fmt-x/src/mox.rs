@@ -32,10 +32,27 @@ pub struct MoxDescription {
 }
 
 /// 解析后的 `.mox` 视图。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct MoxFile {
     /// `[Mesh] #0..#(Num-1)` 的 `.x` 文件名（按 ordinal 升序；真实 `ou02A` 有 5 个）。
+    ///
+    /// 公告板 / CFlare 的 mox（`ob20A.mox` / `ob60A.mox` 等全库 25 个带 `[Mesh] Tex` 的 mox）
+    /// 的 `#0..#5` 是 UV 矩形 + 世界宽高（见 [`Self::quad`]），**不是网格文件名**；这类 mox 这里为空。
     pub mesh_names: Vec<String>,
+    /// `[Mesh] Tex`：单贴图 mox（行星公告板 `ob20A_0.dds`、CFlare 光斑 `ob60A.bmp`）的贴图名。
+    ///
+    /// 普通单位网格 mox 没有这个键（贴图名在 `.x` 的 Material 里）。实测 `ob20A.mox`
+    /// 的 `[Mesh]` 只有 `Num=1` + `Tex=ob20A_0.dds` + 6 个数值 ordinal，因此 `parse_mox`
+    /// 在存在 `Tex` 时把 ordinal 留给 [`Self::quad`]、`mesh_names` 留空（全库 25 个带 `Tex`
+    /// 的 mox 全是这个布局，无一同时带真实网格名）。
+    pub tex: Option<String>,
+    /// `[Mesh]` 段实测的 6 个无名 ordinal `#0..#5`（公告板 / CFlare 专用；语义**未证**）：
+    /// * `ob20A.mox`（行星）= `0, 0, 1, 1, 5000, 5000`
+    /// * `ob60A.mox`（CFlare）= `0, 0, 1, 1, 60000, 30000`
+    ///
+    /// 前 4 个看起来像 UV 矩形（0,0,1,1），后 2 个像公告板世界宽高；本 crate 只原样解析，
+    /// 不替调用方下语义结论。普通单位 mox 没有这 6 个 ordinal → `None`。
+    pub quad: Option<[f32; 6]>,
     /// `[Mesh] #Frame` 的 frame 树 `.x` 文件名（可能为 None）。
     pub frame_name: Option<String>,
     /// `[Motion] #Num`（真实 `ou02A`=0；静态首里程碑只要求 0）。
@@ -56,9 +73,11 @@ fn u32_key(iidx: &Iidx<'_>, section: &str, key: &str) -> u32 {
 pub fn parse_mox(bytes: &[u8]) -> Result<MoxFile, XError> {
     let iidx = Iidx::parse(bytes)
         .map_err(|e| XError::new(format!(".mox IIDX 解析失败：{e}")))?;
+    let tex = iidx.get_str("Mesh", "Tex").filter(|s| !s.is_empty());
     let mesh_num = iidx.get_int("Mesh", "Num").unwrap_or(0);
     let mut mesh_names = Vec::new();
-    if mesh_num > 0 {
+    // 带 `Tex` 的公告板 / CFlare mox：`#0..#5` 是公告板参数（quad），不是网格文件名。
+    if mesh_num > 0 && tex.is_none() {
         for i in 0..mesh_num {
             let name = iidx
                 .get_by_id_str("Mesh", i as u32)
@@ -66,6 +85,24 @@ pub fn parse_mox(bytes: &[u8]) -> Result<MoxFile, XError> {
             mesh_names.push(name);
         }
     }
+    let quad = {
+        let mut q = [0.0_f32; 6];
+        let mut ok = true;
+        for (i, slot) in q.iter_mut().enumerate() {
+            match iidx
+                .get_by_id_str("Mesh", i as u32)
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+            {
+                Some(v) => *slot = v,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        ok.then_some(q)
+    };
     let frame_name = iidx.get_str("Mesh", "Frame").filter(|s| !s.is_empty());
     let motion_count = u32_key(&iidx, "Motion", "Num");
     let description = MoxDescription {
@@ -84,6 +121,8 @@ pub fn parse_mox(bytes: &[u8]) -> Result<MoxFile, XError> {
     }
     Ok(MoxFile {
         mesh_names,
+        tex,
+        quad,
         frame_name,
         motion_count,
         description,
