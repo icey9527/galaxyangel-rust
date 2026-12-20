@@ -173,8 +173,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" => low,
-            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/none，拿到 {raw:?}")),
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" => low,
+            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/none，拿到 {raw:?}")),
             }
         }
     };
@@ -229,8 +229,10 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "hoverslot" => "hoverslot",
         "hpstates" => "hpstates",
         "hpstateshover" => "hpstateshover",
+        "collapse" => "collapse",
+        "collapseexpand" => "collapseexpand",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
@@ -253,6 +255,8 @@ struct Sandbox {
     cam_script: &'static str,
     /// draghold：frame 3 按下并移动，直到 frame 12 才释放（让 frame 10 的截图看到 L 按下态）。
     drag_release_pending: bool,
+    /// docs/204：collapseexpand 在 frame 3 折叠后，frame 24 再点折叠底条重新展开（验证两态切换）。
+    collapse_expand_pending: bool,
     phase: Phase,
     scene: Option<SlgScene>,
     result: Option<SlgResultScene>,
@@ -299,6 +303,7 @@ impl Sandbox {
             max_frames,
             cam_script,
             drag_release_pending: false,
+            collapse_expand_pending: false,
             phase: Phase::Slg,
             scene: None,
             result: None,
@@ -339,6 +344,7 @@ impl Sandbox {
             max_frames,
             cam_script,
             drag_release_pending: false,
+            collapse_expand_pending: false,
             phase: Phase::Done,
             scene: None,
             result: None,
@@ -564,6 +570,17 @@ impl Sandbox {
                             }
                             evs.push(InputEvent::PointerMove { x: 25.0, y: 305.0 });
                         }
+                        "collapse" => {
+                            // docs/204：悬停展开底条 pgcbt01（204×7@(218,473)）并点击 → 折叠控制台。
+                            evs.push(InputEvent::PointerMove { x: 320.0, y: 476.0 });
+                            evs.push(InputEvent::Click { x: 320.0, y: 476.0 });
+                        }
+                        "collapseexpand" => {
+                            // docs/204：先折叠，frame 24（已过 0.25s 换到 pgcbt00）再点击折叠底条重新展开。
+                            evs.push(InputEvent::PointerMove { x: 320.0, y: 476.0 });
+                            evs.push(InputEvent::Click { x: 320.0, y: 476.0 });
+                            self.collapse_expand_pending = true;
+                        }
                         _ => {}
                     }
                     println!(
@@ -583,6 +600,13 @@ impl Sandbox {
                     println!("[slg-sandbox] frame={} 释放相机手柄拖动（draghold）", self.frame);
                     if let Some(scene) = self.scene.as_mut() {
                         scene.handle(InputEvent::PointerUp { x: 500.0, y: 452.0 });
+                    }
+                }
+                if self.collapse_expand_pending && self.frame == 24 {
+                    self.collapse_expand_pending = false;
+                    println!("[slg-sandbox] frame={} 点击折叠底条 pgcbt00 重新展开控制台（collapseexpand）", self.frame);
+                    if let Some(scene) = self.scene.as_mut() {
+                        scene.handle(InputEvent::Click { x: 320.0, y: 476.0 });
                     }
                 }
                 // 自动输入（等待态留 4 帧供截图）。

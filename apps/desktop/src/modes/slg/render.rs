@@ -294,22 +294,37 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
         hud.hover
             .iter()
             .chain(hud.pad_pressed.iter())
+            .chain(hud.bar_expanded_f.iter())
+            .chain(hud.bar_collapsed_f.iter())
             .chain(hud.icons_mid_f.iter())
             .chain(hud.icons_low_f.iter())
             .find(|t| t.name == want)
     };
-    for t in &hud.console {
-        let stem = t.name.strip_suffix(".t32").unwrap_or(&t.name);
-        let pressed = (stem == "pgcpad1" && pad_drag == Some(true)) || (stem == "pgcpad0" && pad_drag == Some(false));
-        let chosen = if pressed {
-            state_tex(t, "L").unwrap_or(t)
-        } else if hit(t) {
-            state_tex(t, "f").unwrap_or(t)
-        } else {
-            t
-        };
-        layers.push((chosen.priority, seq, chosen.x, chosen.y, chosen));
-        seq += 1;
+    // docs/204：底部细条点击折叠（sub_45B290）：
+    // - Collapsed：仅绘制 pgcbt00 / 悬停 pgcbt00f；pgcbase、pgcbt01..07、pgcpad0/1 全部不画/不命中。
+    // - Collapsing：底条仍 pgcbt01/01f 全亮，其余控制台项按 200ms 淡出（alpha 在下方 blit 处乘）。
+    // - Expanding：底条已换回 pgcbt01/01f 全亮，其余项按 200ms 淡入。
+    let console_mode = scene.hud_console_mode();
+    if console_mode == super::scene::HudConsoleMode::Collapsed {
+        if let Some(base) = hud.bar_collapsed.as_ref() {
+            let chosen = if hit(base) { hud.bar_collapsed_f.as_ref().unwrap_or(base) } else { base };
+            layers.push((chosen.priority, seq, chosen.x, chosen.y, chosen));
+            seq += 1;
+        }
+    } else {
+        for t in &hud.console {
+            let stem = t.name.strip_suffix(".t32").unwrap_or(&t.name);
+            let pressed = (stem == "pgcpad1" && pad_drag == Some(true)) || (stem == "pgcpad0" && pad_drag == Some(false));
+            let chosen = if pressed {
+                state_tex(t, "L").unwrap_or(t)
+            } else if hit(t) {
+                state_tex(t, "f").unwrap_or(t)
+            } else {
+                t
+            };
+            layers.push((chosen.priority, seq, chosen.x, chosen.y, chosen));
+            seq += 1;
+        }
     }
     if let Some(t) = &hud.time_base {
         layers.push((t.priority, seq, t.x, t.y, t));
@@ -378,10 +393,23 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
     let hud_fade = scene.hud_fade_alpha();
     for (_, _, x, y, t) in layers {
         // 原版 sub_459480 只给控制台底图 pgcbase 与底部细条 pgcbt01 置 SetEffect(1,200ms)。
-        let alpha_num = if t.name.starts_with("pgcbase") || t.name.starts_with("pgcbt01") {
-            (hud_fade * 255.0).round() as u32
-        } else {
-            255
+        let alpha_num = match console_mode {
+            super::scene::HudConsoleMode::Collapsed => 255,
+            super::scene::HudConsoleMode::Collapsing { .. } | super::scene::HudConsoleMode::Expanding { .. } => {
+                // docs/204：底条 pgcbt01/00 不参与淡出/淡入（全亮）；其余控制台项整体淡出/淡入。
+                if t.name.starts_with("pgcbt01") || t.name.starts_with("pgcbt00") {
+                    255
+                } else {
+                    (scene.hud_console_items_alpha() * 255.0).round() as u32
+                }
+            }
+            super::scene::HudConsoleMode::Open => {
+                if t.name.starts_with("pgcbase") || t.name.starts_with("pgcbt01") {
+                    (hud_fade * 255.0).round() as u32
+                } else {
+                    255
+                }
+            }
         };
         blit_hud_tex(&mut c, t, x, y, alpha_num);
     }

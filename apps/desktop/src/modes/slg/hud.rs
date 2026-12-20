@@ -14,6 +14,8 @@
 //! 绝对 `Move` 到 `(42,295+30*i)` 显示；未占用/离出/冻结（`ctx+8856`）时隐藏。
 //! **docs/202 新增**：ShortCut 图标 HP 阈值三态 `_1`（中血）/`_2`（低血）/`_2B`（解析失败/失效）
 //! 与各自悬停 `_1f`/`_2f`；`pgured/pgumax` `.rat` 与 PrimeObj 细血条仍未接。
+//! **docs/204 新增**：Console 底部细条点击折叠态 `pgcbt00`/`pgcbt00f` 与展开态悬停 `pgcbt01f`
+//! （`sub_45B290` 的 `+1176/+1228` 状态机；点击底条只折叠/展开 HUD，不是开打命令）。
 //! **未接**：`B` 禁用态（`pgcbt04B/05B/pgcpad0B`）、`pgcbt00`（点击底条后的折叠态）、`pgusel`、`pgured/pgumax`
 //! （50 帧 .rat）、`pgsrc30.rat` 源模式切换、雷达 `pgrbase` 滑入/按钮、消息窗 `pgwin/pgfwin`
 //! 与文本、动态 UnitStatus（`pguawin/pguaset/pguact` + PrimeObj HP 条）、BossMarker、整屏
@@ -42,6 +44,11 @@ pub(super) struct SlgHud {
     pub hover: Vec<HudTex>,
     /// 手柄按下/拖动常亮态 `L`（priority 33025，同尺寸同坐标）：`pgcpad0L`、`pgcpad1L`。
     pub pad_pressed: Vec<HudTex>,
+    /// docs/204：展开底条悬停 `pgcbt01f`（Console #6，204×7@(218,473) prio33026）。
+    pub bar_expanded_f: Option<HudTex>,
+    /// docs/204：折叠底条 `pgcbt00`（Console #3，206×8@(217,472) prio33024）与悬停 `pgcbt00f`（#4，prio33026）。
+    pub bar_collapsed: Option<HudTex>,
+    pub bar_collapsed_f: Option<HudTex>,
     pub time_base: Option<HudTex>,
     /// `pgtime0..9`（数字 0..9；缺项为 None）。
     pub digits: Vec<Option<HudTex>>,
@@ -156,6 +163,23 @@ impl SlgHud {
                 Err(e) => warnings.push(format!("{label}：{e}")),
             }
         }
+        // docs/204：底部细条两种状态的真 T32（展开悬停 pgcbt01f / 折叠 pgcbt00 + 00f）。
+        let mut load_console_opt = |key: u32, label: &str| -> Option<HudTex> {
+            match load_tex(assets, &table, "Console", key) {
+                Ok(Some(t)) => Some(t),
+                Ok(None) => {
+                    warnings.push(format!("SLGF_32 [Console] #{key} 缺失（{label}）"));
+                    None
+                }
+                Err(e) => {
+                    warnings.push(format!("{label}：{e}"));
+                    None
+                }
+            }
+        };
+        let bar_expanded_f = load_console_opt(6, "pgcbt01f");
+        let bar_collapsed = load_console_opt(3, "pgcbt00");
+        let bar_collapsed_f = load_console_opt(4, "pgcbt00f");
 
         // TimeFont：pgtbase #5；pgtime0..9 #10..#19（头内 pos 为 0,0，实际槽位由 render 设置）。
         let time_base = match load_tex(assets, &table, "TimeFont", 5) {
@@ -242,6 +266,9 @@ impl SlgHud {
             console,
             hover,
             pad_pressed,
+            bar_expanded_f,
+            bar_collapsed,
+            bar_collapsed_f,
             time_base,
             digits,
             bars,
@@ -341,6 +368,13 @@ mod tests {
         // docs/190：焦点 f 14 张（Console 8 + ShortCut 6）与手柄按下 L 2 张（真实 T32，无 warning）。
         assert_eq!(hud.hover.len(), 14, "warnings={:?}", hud.warnings);
         assert_eq!(hud.pad_pressed.len(), 2);
+        // docs/204：底条折叠/展开 f 态真 T32（不加入 hover，保持既有静息/焦点计数）。
+        let b01f = hud.bar_expanded_f.as_ref().expect("pgcbt01f");
+        assert_eq!((b01f.name.as_str(), b01f.x, b01f.y, b01f.surface.width, b01f.surface.height, b01f.priority), ("pgcbt01f.t32", 218, 473, 204, 7, 33026));
+        let b00 = hud.bar_collapsed.as_ref().expect("pgcbt00");
+        assert_eq!((b00.name.as_str(), b00.x, b00.y, b00.surface.width, b00.surface.height, b00.priority), ("pgcbt00.t32", 217, 472, 206, 8, 33024));
+        let b00f = hud.bar_collapsed_f.as_ref().expect("pgcbt00f");
+        assert_eq!((b00f.name.as_str(), b00f.x, b00f.y, b00f.surface.width, b00f.surface.height, b00f.priority), ("pgcbt00f.t32", 217, 472, 206, 8, 33026));
         // docs/197：pguem1/pguem2 真实 T32（ShortCut #5/#6，9×9 @34,309 prio33280）。
         let em1 = hud.em1.as_ref().expect("pguem1");
         let em2 = hud.em2.as_ref().expect("pguem2");

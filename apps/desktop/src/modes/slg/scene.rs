@@ -47,6 +47,36 @@ use super::rules::{
 /// 控制台底图 + 底部细条从 α=0 淡入到基 α；`CGTexObj` 每 tick `elapsed += min(dt_ms,17)`。
 pub(crate) const HUD_FADE_DURATION_MS: f32 = 200.0;
 
+/// docs/204：`sub_45B290` 底部细条点击折叠/展开状态机常量。
+/// - 展开→折叠：可见控制台项（pgcbase、pgcbt02..07、pgcpad0/1）SetEffect(2,200ms) 淡出；
+///   底条 `pgcbt01` 保持；`+1228` 计时 0.25s（`1048576000`=0.25f）到期才 CloseGObj 并换成 `pgcbt00`。
+/// - 折叠→展开：重开 `pgcbase` 等并 SetEffect(1,200ms) 淡入；底条换回 `pgcbt01`（L64148-64157，底条不淡入）。
+pub(super) const HUD_COLLAPSE_FADE_MS: f32 = 200.0;
+pub(super) const HUD_COLLAPSE_SWITCH_MS: f32 = 250.0;
+
+/// docs/204：真实 HUD 控制台显隐阶段（对应 `this+1176` 展开/折叠位 + `this+1228` 计时）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum HudConsoleMode {
+    /// 展开静息（开场 `pgcbase`/`pgcbt01` 200ms 淡入仍由 `hud_fade_elapsed_ms` 独立控制）。
+    Open,
+    /// 展开→折叠淡出中；`elapsed_ms` 0..250，底条仍显示 `pgcbt01`/`01f`，其它项按 1-elapsed/200 淡出。
+    Collapsing { elapsed_ms: f32 },
+    /// 折叠态：仅底条 `pgcbt00`/`pgcbt00f`（206×8@(217,472)）。
+    Collapsed,
+    /// 折叠→展开淡入中；`elapsed_ms` 0..200，底条 `pgcbt01` 立即全亮，其它项按 elapsed/200 淡入。
+    Expanding { elapsed_ms: f32 },
+}
+
+/// 底条展开态 `pgcbt01/01f` 命中矩形：204×7 @(218,473)（`sub_45B290` 的 `this+952/956`）。
+pub(super) fn hud_bar_expanded_at(x: f32, y: f32) -> bool {
+    x >= 218.0 && x < 422.0 && y >= 473.0 && y < 480.0
+}
+
+/// 底条折叠态 `pgcbt00/00f` 命中矩形：206×8 @(217,472)。
+pub(super) fn hud_bar_collapsed_at(x: f32, y: f32) -> bool {
+    x >= 217.0 && x < 423.0 && y >= 472.0 && y < 480.0
+}
+
 /// 鼠标在 HUD 手柄 `pgcpad1`（旋转）/`pgcpad0`（平移）上的拖动状态（docs/185 §4）。
 #[derive(Clone, Copy, Debug)]
 enum CamPadDrag {
@@ -521,6 +551,8 @@ pub(crate) struct SlgScene {
     hud_tried: bool,
     /// HUD 开场淡入已累计毫秒（`pgcbase`/`pgcbt01` 的 SetEffect(1,200ms)；docs/195）。
     hud_fade_elapsed_ms: f32,
+    /// docs/204：控制台底部细条点击折叠/展开状态机。
+    hud_console_mode: HudConsoleMode,
     /// 相机手柄拖动状态 / 本次按下是否落在手柄上（释放时合成的 Click 不得当开打）。
     cam_drag: Option<CamPadDrag>,
     cam_click_suppressed: bool,
@@ -820,7 +852,8 @@ impl SlgScene {
             cam2_debug: false,
             hud: None,
             hud_tried: false,
-            hud_fade_elapsed_ms: 0.0,
+        hud_fade_elapsed_ms: 0.0,
+        hud_console_mode: HudConsoleMode::Open,
             cam_drag: None,
             cam_click_suppressed: false,
             mouse_pos: None,
@@ -879,6 +912,8 @@ impl SlgScene {
             };
             self.hud_fade_elapsed_ms = (self.hud_fade_elapsed_ms + ms).min(HUD_FADE_DURATION_MS);
         }
+        // docs/204：控制台折叠/展开计时只依赖帧时钟（同 HUD 淡入，等待指令冻结期间也推进）。
+        self.advance_hud_console(dt);
         // **M1 开发占位（真机反馈修正，docs/177 §4.6）**：等玩家第一条指令期间完全冻结：
         // 不采样 dt、不推进单位/计时/收尾、frame 保持 0（`busy()` 仍为 true，宿主的帧循环
         // 与 `sprites()` 照常运行以显示等待提示）。收到指令后下面才开始原有步进。
@@ -1625,9 +1660,11 @@ impl SlgScene {
                 self.awaiting_order = false;
                 self.issue_all_attack();
             }
-            InputEvent::Click { .. } => {
+            InputEvent::Click { x, y } => {
                 if self.cam_click_suppressed {
                     self.cam_click_suppressed = false;
+                } else if self.hud_console_click(x, y) {
+                    // docs/204：底部细条点击只折叠/展开 HUD 控制台，不当作开打指令。
                 } else {
                     self.awaiting_order = false;
                     self.issue_all_attack();
@@ -2279,6 +2316,84 @@ impl SlgScene {
     /// 真实 HUD 开场淡入系数 0..=1（`pgcbase`/`pgcbt01` 专用；docs/195）。
     pub(crate) fn hud_fade_alpha(&self) -> f32 {
         (self.hud_fade_elapsed_ms / HUD_FADE_DURATION_MS).clamp(0.0, 1.0)
+    }
+
+    /// docs/204：推进控制台折叠/展开状态机（`SetEffect` 淡出 200ms + 0.25s 后换底条；展开淡入 200ms）。
+    fn advance_hud_console(&mut self, dt: f32) {
+        let ms = if dt.is_finite() && dt > 0.0 { dt * 1000.0 } else { 0.0 };
+        match self.hud_console_mode {
+            HudConsoleMode::Open | HudConsoleMode::Collapsed => {}
+            HudConsoleMode::Collapsing { elapsed_ms } => {
+                let next = elapsed_ms + ms;
+                if next >= HUD_COLLAPSE_SWITCH_MS {
+                    self.hud_console_mode = HudConsoleMode::Collapsed;
+                } else {
+                    self.hud_console_mode = HudConsoleMode::Collapsing { elapsed_ms: next };
+                }
+            }
+            HudConsoleMode::Expanding { elapsed_ms } => {
+                // 原版 SetEffect(1,200)：每 tick elapsed += min(dt_ms,17)。
+                let next = elapsed_ms + ms.min(17.0);
+                if next >= HUD_COLLAPSE_FADE_MS {
+                    self.hud_console_mode = HudConsoleMode::Open;
+                } else {
+                    self.hud_console_mode = HudConsoleMode::Expanding { elapsed_ms: next };
+                }
+            }
+        }
+    }
+
+    pub(super) fn hud_console_mode(&self) -> HudConsoleMode {
+        self.hud_console_mode
+    }
+
+    /// 控制台非底条项（pgcbase、pgcbt02..07、pgcpad0/1）的淡入/淡出系数 0..=1；底条单独处理。
+    pub(super) fn hud_console_items_alpha(&self) -> f32 {
+        match self.hud_console_mode {
+            HudConsoleMode::Collapsing { elapsed_ms } => {
+                (1.0 - elapsed_ms / HUD_COLLAPSE_FADE_MS).clamp(0.0, 1.0)
+            }
+            HudConsoleMode::Expanding { elapsed_ms } => {
+                (elapsed_ms / HUD_COLLAPSE_FADE_MS).clamp(0.0, 1.0)
+            }
+            HudConsoleMode::Open | HudConsoleMode::Collapsed => 1.0,
+        }
+    }
+
+    /// docs/204：底条 `pgcbt01/01f`（展开）与 `pgcbt00/00f`（折叠）的点击处理。
+    /// 返回 true 表示本次 Click 被 HUD 底条消费（不进入 M1 开打）。淡出计时中（Collapsing）
+    /// 全函数早退（原版 `+1228>0` 时跳过输入处理）：底条区域点击被吞掉但不重复触发。
+    fn hud_console_click(&mut self, x: f32, y: f32) -> bool {
+        match self.hud_console_mode {
+            HudConsoleMode::Open | HudConsoleMode::Expanding { .. } => {
+                if !hud_bar_expanded_at(x, y) {
+                    return false;
+                }
+                self.hud_console_mode = HudConsoleMode::Collapsing { elapsed_ms: 0.0 };
+                let line = format!(
+                    "[HUD-折叠] 点击展开底条 pgcbt01（{x:.1},{y:.1}）→ 控制台淡出 200ms，0.25s 后 CloseGObj 并换折叠底条 pgcbt00（sub_45B290 L63940/L63621）"
+                );
+                self.push_log(line.clone());
+                println!("[SLG] {line}");
+                true
+            }
+            HudConsoleMode::Collapsed => {
+                if !hud_bar_collapsed_at(x, y) {
+                    return false;
+                }
+                self.hud_console_mode = HudConsoleMode::Expanding { elapsed_ms: 0.0 };
+                let line = format!(
+                    "[HUD-折叠] 点击折叠底条 pgcbt00（{x:.1},{y:.1}）→ 重开 pgcbase 等并淡入 200ms，底条换回 pgcbt01（sub_45B290 L64002/L64148）"
+                );
+                self.push_log(line.clone());
+                println!("[SLG] {line}");
+                true
+            }
+            HudConsoleMode::Collapsing { .. } => {
+                // 原版 +1228 计时中不处理任何按钮输入（直接 goto LABEL_461）；底条区域点击被 HUD 吞掉。
+                hud_bar_expanded_at(x, y) || hud_bar_collapsed_at(x, y)
+            }
+        }
     }
 
     pub fn aw_total(&self) -> usize {

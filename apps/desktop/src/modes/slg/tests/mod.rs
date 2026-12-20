@@ -1532,6 +1532,71 @@ fn debug_hp_states_maps_mid_low_broken_for_shortcut_icons() {
 }
 
 #[test]
+fn hud_console_bottom_bar_click_collapses_fades_then_expands_without_issuing_attack() {
+    use super::scene::HudConsoleMode;
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert!(scene.awaiting_order());
+    assert_eq!(scene.hud_console_mode(), HudConsoleMode::Open);
+    // 展开态点击底条 pgcbt01（204×7@(218,473)）：开始 200ms 淡出，不触发 M1 开打，也不解等待冻结。
+    scene.handle(InputEvent::Click { x: 300.0, y: 476.0 });
+    assert!(scene.awaiting_order(), "点击底条只折叠 HUD，不是开打命令");
+    assert!(matches!(scene.hud_console_mode(), HudConsoleMode::Collapsing { .. }));
+    let logs = scene.logs().join("\n");
+    assert!(logs.contains("[HUD-折叠] 点击展开底条 pgcbt01（300.0,476.0）→ 控制台淡出 200ms"), "{logs}");
+    // 淡出 6 tick≈100ms：仍在淡出，其余控制台项 alpha≈0.5；等待冻结期间照常推进。
+    for _ in 0..6 {
+        scene.tick(1.0 / 60.0);
+    }
+    match scene.hud_console_mode() {
+        HudConsoleMode::Collapsing { elapsed_ms } => {
+            assert!((elapsed_ms - 100.0).abs() < 0.01, "elapsed={elapsed_ms}");
+            assert!((scene.hud_console_items_alpha() - 0.5).abs() < 0.001);
+        }
+        other => panic!("应仍在 Collapsing，实际 {other:?}"),
+    }
+    // 淡出计时中再次点击底条：原版 +1228>0 直接早退 → 被吞掉但不重置计时。
+    scene.handle(InputEvent::Click { x: 300.0, y: 476.0 });
+    match scene.hud_console_mode() {
+        HudConsoleMode::Collapsing { elapsed_ms } => assert!((elapsed_ms - 100.0).abs() < 0.01, "淡出中不重置计时：{elapsed_ms}"),
+        other => panic!("淡出中点击不应改状态，实际 {other:?}"),
+    }
+    // 到 0.25s（15 tick）→ Collapsed；期间一直保持等待冻结。
+    for _ in 0..9 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert_eq!(scene.hud_console_mode(), HudConsoleMode::Collapsed, "0.25s 后换 pgcbt00 折叠态");
+    assert!(scene.awaiting_order(), "折叠过程中未开打");
+    assert_eq!(scene.frame_count(), 0, "等待态 frame 仍冻结为 0");
+    // 折叠态点击 pgcbt00（206×8@(217,472)）→ 展开淡入 200ms。
+    scene.handle(InputEvent::Click { x: 300.0, y: 476.0 });
+    assert!(scene.awaiting_order());
+    assert!(matches!(scene.hud_console_mode(), HudConsoleMode::Expanding { .. }));
+    let logs = scene.logs().join("\n");
+    assert!(logs.contains("[HUD-折叠] 点击折叠底条 pgcbt00（300.0,476.0）→ 重开 pgcbase 等并淡入 200ms"), "{logs}");
+    for _ in 0..6 {
+        scene.tick(1.0 / 60.0);
+    }
+    match scene.hud_console_mode() {
+        HudConsoleMode::Expanding { elapsed_ms } => {
+            assert!((elapsed_ms - 100.0).abs() < 0.01, "elapsed={elapsed_ms}");
+            assert!((scene.hud_console_items_alpha() - 0.5).abs() < 0.001);
+        }
+        other => panic!("应仍在 Expanding，实际 {other:?}"),
+    }
+    for _ in 0..6 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert_eq!(scene.hud_console_mode(), HudConsoleMode::Open, "淡入满 200ms 回展开静息");
+    assert!(scene.awaiting_order(), "折叠/展开都不开打");
+    // 非底条区域的 Click 仍按 M1 占位：解除等待并全军攻击。
+    scene.handle(InputEvent::Click { x: 100.0, y: 100.0 });
+    assert!(!scene.awaiting_order(), "底条之外的 Click 仍是 M1 开打");
+    assert_eq!(scene.hud_console_mode(), HudConsoleMode::Open);
+}
+
+#[test]
 fn hud_console_fade_in_200ms_tracks_render_clock_even_while_waiting() {
     let Some(mut scene) = start_real(0x0111) else {
         return;
