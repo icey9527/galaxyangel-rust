@@ -83,9 +83,10 @@ def main() -> int:
     must("[HUD-调试] MU103 燃料 30000→0（0% → pguem2" in log, "lowfuel 日志：MU103 30000→0（0% → pguem2）")
     expect_hash(h, "slg_0111_01_waiting.png", "69DA8DD12A3CBE30")
     expect_hash(h, "slg_0111_02_after_command.png", "5DF7866F53C97EDE")
-    expect_hash(h, "slg_0111_03_mid.png", "CAAED75A1FEA5559")
-    expect_hash(h, "slg_0111_04_verdict.png", "73B5102743FCADFC")
-    expect_hash(h, "slg_0111_05_finished.png", "73B5102743FCADFC")
+    # docs/202：HP 三态图标生效后，槽0..2（低血/阵亡 → _2）在 mid/verdict 变红；02 仍同旧基线。
+    expect_hash(h, "slg_0111_03_mid.png", "D184444E6F81AFE4")
+    expect_hash(h, "slg_0111_04_verdict.png", "77A0ED2E162D148E")
+    expect_hash(h, "slg_0111_05_finished.png", "77A0ED2E162D148E")
 
     # ---------- 2) hoverslot：pgusel + f ----------
     print("\n[2/2] hoverslot（槽0 焦点 f + pgusel；冻结后 pgusel 消失）")
@@ -95,9 +96,10 @@ def main() -> int:
     must("相机输入脚本 hoverslot（1 个事件）" in log, "hoverslot 注入 1 个 PointerMove 事件")
     expect_hash(h, "slg_0111_01_waiting.png", "69DA8DD12A3CBE30")
     expect_hash(h, "slg_0111_02_after_command.png", "9E094A3F26C048CB")
-    expect_hash(h, "slg_0111_03_mid.png", "BF6BB7C1F9A63F60")
-    expect_hash(h, "slg_0111_04_verdict.png", "AC17EEF6F6CD0FF4")
-    expect_hash(h, "slg_0111_05_finished.png", "AC17EEF6F6CD0FF4")
+    # docs/202：悬停槽0（低血 _2 → 悬停 _2f）叠在 HP 三态图标之上；02 仍同旧基线。
+    expect_hash(h, "slg_0111_03_mid.png", "487FFB964F89E421")
+    expect_hash(h, "slg_0111_04_verdict.png", "7374C49B868B7350")
+    expect_hash(h, "slg_0111_05_finished.png", "7374C49B868B7350")
 
     print(f"\n通过断言 {len(PASSES)}，失败 {len(FAILS)}")
     if FAILS:

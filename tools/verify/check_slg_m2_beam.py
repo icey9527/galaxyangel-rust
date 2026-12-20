@@ -116,12 +116,13 @@ def main() -> int:
     must("燃料→9200" in log, "开火首笔燃料 10000→9200")
     # docs/195：HUD 控制台开场 200ms 淡入（pgcbase+pgcbt01），frame2/10 为半透明新基线。
     expect_hash(h, "slg_0111_01_waiting.png", "69DA8DD12A3CBE30")
-    expect_hash(h, "slg_0111_02_after_command.png", "218EB98CA01D6EFB")
+    # docs/202：HP 三态图标生效后，beam 首回合槽0（MU100 中血→_1 黄）及后续低血/阵亡槽变红。
+    expect_hash(h, "slg_0111_02_after_command.png", "1B9F67169AE8C526")
     # docs/200：槽 1 命中（t≈4.02s）后 code7 在 frame278（晚于 MID 200），所以 03_mid 又出现
     # （此时槽 0 已命中、槽 1 仍在飞行；哈希与 docs/193 的 03_mid 相同）。04/05 为新的收尾画面。
-    expect_hash(h, "slg_0111_03_mid.png", "15346B5389B74806")
-    expect_hash(h, "slg_0111_04_verdict.png", "098843A8C48D3EAD")
-    expect_hash(h, "slg_0111_05_finished.png", "098843A8C48D3EAD")
+    expect_hash(h, "slg_0111_03_mid.png", "F511D3F57F464CDD")
+    expect_hash(h, "slg_0111_04_verdict.png", "2FC6A48B343F0333")
+    expect_hash(h, "slg_0111_05_finished.png", "2FC6A48B343F0333")
 
     # ---------- 2) 默认 0111 ----------
     print("\n[2/3] 默认 0111（--expect advance；MU101 出生距离 >10000 零输出）")
@@ -135,8 +136,9 @@ def main() -> int:
     must("[M2-0x1002" not in log, "默认 0111 日志无 [M2-0x1002]（零输出）")
     expect_hash(h, "slg_0111_01_waiting.png", "69DA8DD12A3CBE30")
     expect_hash(h, "slg_0111_02_after_command.png", "C9DBC1530CF58074")
-    expect_hash(h, "slg_0111_03_mid.png", "F23BD67F4A371EFD")
-    expect_hash(h, "slg_0111_04_verdict.png", "5A464C40677A9D19")
+    # docs/202：默认局 mid（AW4/6）槽0..2 低血/阵亡 → _2 红；verdict（AW3/6）槽0..2 红、槽3..5 蓝。
+    expect_hash(h, "slg_0111_03_mid.png", "638E9B633DEDB161")
+    expect_hash(h, "slg_0111_04_verdict.png", "2ECD71F1E01FEAE5")
 
     # ---------- 3) 0121 result ----------
     print("\n[3/3] 0121 result 回归")
