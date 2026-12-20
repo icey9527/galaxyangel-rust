@@ -101,14 +101,17 @@ def main() -> int:
         "开火持续 1.007s > Q+764 1.000s 结束（sub_4520C0）：再扣燃料 9200 → 8400（本发两笔共 1600）",
         "光束槽0命中 MU201「巴莫尔级巡洋舰」：HP 30000→16001，伤害 13999",
         "飞行3.007s≥Q+760×0.001 3.000s",
-        "真实命中已取证；MU101 HP 205000→1、受保护 MU103 HP 91000→1",
+        "真实命中已取证；MU101 HP 184161→1、受保护 MU103 HP 91000→1",
     ]:
         must(needle in log, f"beamtest 日志含：{needle}")
     must(log.count("光束槽0命中 MU201「巴莫尔级巡洋舰」") == 1, "光束槽0 命中只结算一次")
     must("燃料→9200" in log, "开火首笔燃料 10000→9200")
     expect_hash(h, "slg_0111_01_waiting.png", "2855866790A157BE")
     expect_hash(h, "slg_0111_02_after_command.png", "F0C52D41506E7B03")
-    expect_hash(h, "slg_0111_03_mid.png", "15346B5389B74806")
+    # 命中当 tick MU101/MU103 被压到 1 HP，EF 同 tick 击毁 → code7 提前到 frame 188（< MID 200），
+    # 因此没有 03_mid，直接 04_verdict / 05_finished（同哈希）。
+    expect_hash(h, "slg_0111_04_verdict.png", "B2B8FA179F1BE70B")
+    expect_hash(h, "slg_0111_05_finished.png", "B2B8FA179F1BE70B")
 
     # ---------- 2) 默认 0111 ----------
     print("\n[2/3] 默认 0111（--expect advance；MU101 出生距离 >10000 零输出）")
