@@ -1154,22 +1154,31 @@ impl SlgScene {
                                 self.push_log(kill_line.clone());
                                 println!("[SLG] {kill_line}");
                             }
-                            // debug 专用：真实命中已取证后，把受保护 MU103 压到 1 HP，让 M1 占位
-                            // 战局很快自然判负 code=7 收尾（否则加成后的 MU101/MU103 会让沙箱
-                            // 在 max-frames 内没有 outcome）。不改光束伤害、MU201 HP 或 SP。
+                            // debug 专用：真实命中已取证后，把 MU101（占位坦克，EF 都在打它）与
+                            // 受保护 MU103 都压到 1 HP，让 M1 占位战局很快自然判负 code=7 收尾
+                            // （否则加成后的 MU101 会一直吸火，沙箱在 max-frames 内没有 outcome）。
+                            // 不改光束伤害、MU201 HP 或 SP。
                             #[cfg(feature = "debug-tools")]
                             if self.debug_beam_only {
-                                let mut before = None;
+                                let mut before_101 = None;
+                                if let Some(m) =
+                                    self.units.iter_mut().find(|u| u.mu_id == "MU101" && u.alive)
+                                {
+                                    before_101 = Some(m.hp);
+                                    m.hp = 1;
+                                }
+                                let mut before_103 = None;
                                 if let Some(m) =
                                     self.units.iter_mut().find(|u| u.mu_id == "MU103" && u.alive)
                                 {
-                                    before = Some(m.hp);
+                                    before_103 = Some(m.hp);
                                     m.hp = 1;
                                 }
-                                if let Some(before) = before {
+                                if before_101.is_some() && before_103.is_some() {
                                     let line = format!(
-                                        "[M2-0x1002 调试] 真实命中已取证；受保护 MU103 HP {}→1（仅促使 M1 占位战局自然收尾进入 code=7；不改命中伤害/MU201）",
-                                        before
+                                        "[M2-0x1002 调试] 真实命中已取证；MU101 HP {}→1、受保护 MU103 HP {}→1（仅促使 M1 占位战局自然收尾进入 code=7；不改命中伤害/MU201）",
+                                        before_101.unwrap_or_default(),
+                                        before_103.unwrap_or_default()
                                     );
                                     self.push_log(line.clone());
                                     println!("[SLG] {line}");
@@ -1685,7 +1694,7 @@ impl SlgScene {
     /// 不写 MU101 SP / MU201 HP；但为了真机能看到飞行满 `Q+760*0.001=3.0s` 后的真实命中
     /// （MU101 会被 M1 占位 EF 在 ~1s 打死；受保护 MU103 会在 ~2.5s 被打死提前判负 code=7），
     /// debug 专用临时提高 MU101 HP +200000（保射击手到 3.0s）与 MU103 HP +61000（让战局活过 3.0s）；
-    /// 真实命中结算后 debug 把 MU103 压到 1 HP 促使 M1 占位战局很快自然判负 code=7（仅 debug 收尾，不改伤害/MU201/SP）。
+    /// 真实命中结算后 debug 把 MU101 与 MU103 都压到 1 HP 促使 M1 占位战局很快自然判负 code=7（仅 debug 收尾，不改伤害/MU201/SP）。
     /// 日志明示；`--max-frames` 需 ≥300。不改真实光束伤害与 MU201 数值。
     #[cfg(feature = "debug-tools")]
     pub fn debug_beam_test(&mut self) {
