@@ -31,7 +31,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use fmt_slg::{
-    Faction, PilotTable, StageTable, UnitDef, UnitIndex, WeaponDef, WeaponTable,
+    Faction, PilotTable, SpaParamTable, StageTable, UnitDef, UnitIndex, WeaponDef, WeaponTable,
 };
 use rt_gfx::input::InputEvent;
 use rt_gfx::{Renderer, SpriteDraw, TextureId};
@@ -39,6 +39,9 @@ use rt_gfx::{Renderer, SpriteDraw, TextureId};
 use crate::assets_source::Assets;
 
 use super::{SlgOutcome, SlgResultSoa, SlgVictoryWrite};
+use super::rules::{
+    apply_beam_damage, beam_damage_raw, CombatStats, PilotCombat, SpaCombatParams,
+};
 
 /// 鼠标在 HUD 手柄 `pgcpad1`（旋转）/`pgcpad0`（平移）上的拖动状态（docs/185 §4）。
 #[derive(Clone, Copy, Debug)]
@@ -121,6 +124,19 @@ pub(crate) fn order_code_from_text(text: &str) -> Option<u8> {
         "补给" => Some(6),
         "修理" => Some(7),
         _ => None,
+    }
+}
+
+/// M2 第一版：是否为 0x1002 类（`UNxxxx` 类型码 `& 0xF000 == 0x1000` 且低 nibble == 2）。
+/// 原版 `sub_431D80` 按类型码选类；0x1002 的光束状态机见 docs/191。
+pub(crate) fn is_beam_class_1002(un_type: &str) -> bool {
+    let hex = un_type
+        .trim()
+        .strip_prefix("UN")
+        .or_else(|| un_type.trim().strip_prefix("un"));
+    match hex.and_then(|s| u32::from_str_radix(s, 16).ok()) {
+        Some(code) => (code & 0xF000) == 0x1000 && (code & 0xF) == 2,
+        None => false,
     }
 }
 
@@ -253,6 +269,8 @@ pub(crate) struct M1Unit {
     pub shots_fired: u32,
     /// 已受击命中数（统计）。
     pub hits_taken: u32,
+    /// M2 第一版真实战斗系数（0x1002 切片；机师缺失/缺键时为 None，退回 M1 占位）。
+    pub combat: Option<CombatStats>,
 }
 
 impl M1Unit {
@@ -426,6 +444,8 @@ pub(crate) struct SlgScene {
     files_read: Vec<String>,
     load_notes: Vec<String>,
     rules: StageRules,
+    /// M2 第一版：SPAPARAM `PARAMS` 的 0x1002 参数（表缺失/坏表 → None，退回 M1 占位）。
+    spa_combat: Option<SpaCombatParams>,
     units: Vec<M1Unit>,
     aw_total: usize,
     ef_total: usize,
@@ -500,6 +520,8 @@ pub(crate) struct SlgScene {
     cam_click_suppressed: bool,
     /// 最近一次鼠标位置（PointerMove/PointerDown 更新，PointerLeave 清空）：真实 HUD 的悬停 f 态用（docs/190）。
     mouse_pos: Option<[f32; 2]>,
+    /// 仅 `--cam-script beamtest` 设置的调试状态：全军攻击命令只让 MU101 开火（docs/191）。
+    debug_beam_only: bool,
 }
 
 impl SlgScene {
@@ -586,6 +608,26 @@ impl SlgScene {
             format!("[SLG {SLG_M1_TAG}] 解析武器表 {weapon_name} 失败：{e}")
         })?;
         files_read.push(weapon_name);
+
+        // 3b) M2 第一版：SPAPARAM（0x1002 真实参数；失败非致命 → 退回 M1 占位并记 note）。
+        let mut spa_combat: Option<SpaCombatParams> = None;
+        match read("SPAPARAM.tbl") {
+            Ok(bytes) => match SpaParamTable::parse(&bytes)
+                .map_err(|e| format!("{e}"))
+                .and_then(|t| SpaCombatParams::from_spaparam(&t))
+            {
+                Ok(p) => {
+                    files_read.push("SPAPARAM.tbl".to_string());
+                    spa_combat = Some(p);
+                }
+                Err(e) => load_notes.push(format!(
+                    "SPAPARAM.tbl 读取/解析失败（M2 0x1002 真实切片关闭，其余 M1 占位）：{e}"
+                )),
+            },
+            Err(e) => load_notes.push(format!(
+                "SPAPARAM.tbl 读取失败（M2 0x1002 真实切片关闭，其余 M1 占位）：{e}"
+            )),
+        }
 
         // 4) 机师表（只用于显示名字；可选，失败不致命）
         let mut pilot_tables: Vec<Option<PilotTable>> = Vec::new();
@@ -674,11 +716,17 @@ impl SlgScene {
                     .as_ref()
                     .map(|w| w.shots_to_kill)
                     .unwrap_or(DEFAULT_SHOTS_TO_KILL);
-                let pilot = pilot_tables[slot]
+                let pilot_def = pilot_tables[slot]
                     .as_ref()
-                    .and_then(|t| t.get(&spawn.pilot_id))
+                    .and_then(|t| t.get(&spawn.pilot_id));
+                let pilot = pilot_def
                     .map(|p| p.name.clone())
                     .unwrap_or_default();
+                // M2 第一版：机师原始基础值（#3/#4/#11/#13）+ UN #133 → 真实战斗系数。
+                let armor = i64::from(def.i32(133).unwrap_or(0));
+                let combat = pilot_def
+                    .and_then(PilotCombat::from_pilot)
+                    .map(|pc| CombatStats::new(&pc, armor));
                 units.push(M1Unit {
                     mu_id: spawn.unit_id.clone(),
                     un_type: spawn.unit_type.clone(),
@@ -709,6 +757,7 @@ impl SlgScene {
                     shots_to_kill,
                     shots_fired: 0,
                     hits_taken: 0,
+                    combat,
                 });
             }
         }
@@ -724,6 +773,7 @@ impl SlgScene {
             files_read,
             load_notes,
             rules,
+            spa_combat,
             units,
             aw_total,
             ef_total,
@@ -767,6 +817,7 @@ impl SlgScene {
             cam_drag: None,
             cam_click_suppressed: false,
             mouse_pos: None,
+            debug_beam_only: false,
         };
         let (aw_alive, ef_alive) = scene.living();
         let init = format!(
@@ -918,7 +969,11 @@ impl SlgScene {
                     None => continue,
                 },
             };
-            // 2) 占位冷却。
+            // 2) M2 第一版：0x1002 光束真实切片（docs/191）。返回 true = 本帧已由真实规则接管。
+            if self.step_beam_unit(i, target_idx) {
+                continue;
+            }
+            // 3) 占位冷却。
             self.units[i].cooldown -= dt;
             if self.units[i].cooldown > 0.0 {
                 continue;
@@ -970,6 +1025,117 @@ impl SlgScene {
                 self.push_log(line);
             }
         }
+    }
+
+    /// M2 第一版：0x1002 光束开火/伤害（docs/191）。返回 `true` 表示本帧由真实规则接管
+    /// （无论是否满足开火门控），调用方不得再走 M1 占位；返回 `false` = 退回 M1 占位。
+    ///
+    /// 已接：SPAPARAM `PARAMS #250/#251/#210/#211/#213/#280/#281`；真实距离门控
+    /// `Q+316 < d < Q+312`；`sub_451E30` SP/燃料消耗；`sub_457CA0` 伤害公式与击坠判定。
+    /// 未接：射界角 `Q+320`/提前量、光束飞行与命中时刻、连射与 SP 回充（通常只开火 1 次）、
+    /// 机师 `#14` 成长/军衔合并（攻防系数取 PA/PE 原始基础值）。命中在开火帧立即结算。
+    fn step_beam_unit(&mut self, i: usize, target_idx: usize) -> bool {
+        if !is_beam_class_1002(&self.units[i].un_type) {
+            return false;
+        }
+        let Some(params) = self.spa_combat.clone() else {
+            return false;
+        };
+        let Some(attacker) = self.units[i].combat.clone() else {
+            return false;
+        };
+        let Some(target) = self.units[target_idx].combat.clone() else {
+            return true; // 光束类但目标无机师系数：不结算，也不退回占位
+        };
+        let (dx, dy, dz) = (
+            self.units[target_idx].pos[0] - self.units[i].pos[0],
+            self.units[target_idx].pos[1] - self.units[i].pos[1],
+            self.units[target_idx].pos[2] - self.units[i].pos[2],
+        );
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        // 开火门控：SP>=100、尚未开火、燃料足、真区间内（不再退回 M1 占位）。
+        if attacker.sp < 100
+            || attacker.beam_shots > 0
+            || self.units[i].fuel < params.fuel_cost
+            || !attacker.in_beam_range(dist, &params)
+        {
+            return true;
+        }
+        let base = params.damage_base(0);
+        let raw = beam_damage_raw(&attacker, &target, base);
+        let fuel_cost = params.fuel_cost;
+        let fire_window = params.fire_window_sec as f32;
+
+        // 消耗：sub_451E30（SP 先扣，SP>100 才重算倍率；否则 SP=0 且倍率保持），燃料 Q+324。
+        {
+            let me = &mut self.units[i];
+            if let Some(stats) = me.combat.as_mut() {
+                stats.consume_fire_sp();
+                stats.beam_shots += 1;
+            }
+            me.fuel = (me.fuel - fuel_cost).max(0);
+            me.cooldown = fire_window;
+            me.shots_fired += 1;
+        }
+        let attacker_aw = self.units[i].is_aw();
+        if attacker_aw {
+            self.shots_fired_aw += 1;
+        } else {
+            self.shots_fired_ef += 1;
+        }
+
+        // 命中结算：sub_457CA0（raw>0 截断；hp>dmg 扣血，否则 HP=0 击坠）。
+        let old_hp = self.units[target_idx].hp;
+        let (new_hp, dealt, killed) = apply_beam_damage(old_hp, raw);
+        self.units[target_idx].hp = new_hp;
+        self.units[target_idx].hits_taken += 1;
+        let attacker_mu = self.units[i].mu_id.clone();
+        let target_mu = self.units[target_idx].mu_id.clone();
+        let target_name = self.units[target_idx].name.clone();
+        let target_aw = self.units[target_idx].is_aw();
+        let after = self.units[i].combat.clone().unwrap_or_else(|| attacker.clone());
+        let line = format!(
+            "[M2-0x1002 t={:.2}s] {} 光束槽0命中 {}「{}」：HP {}→{}，伤害 {}（raw={:.5} = (SP倍率{:.2}+1)×基数{}×攻击{:.2} − (目标SP倍率{:.2}+1)×防御{:.2}×装甲{}；距离{:.1}∈({:.0},{:.0})；燃料→{}；SP {}→{}，倍率→{:.2}）",
+            self.battle_elapsed,
+            attacker_mu,
+            target_mu,
+            target_name,
+            old_hp,
+            new_hp,
+            dealt,
+            raw,
+            attacker.sp_ratio,
+            base as f32,
+            attacker.attack,
+            target.sp_ratio,
+            target.defense,
+            target.armor,
+            dist,
+            params.min_range,
+            params.max_range,
+            self.units[i].fuel,
+            attacker.sp,
+            after.sp,
+            after.sp_ratio,
+        );
+        self.push_log(line.clone());
+        println!("[SLG] {line}");
+        if killed {
+            self.units[target_idx].alive = false;
+            self.units[target_idx].target_mu = None;
+            if attacker_aw && !target_aw {
+                self.ef_destroyed_by_aw += 1;
+            } else if !attacker_aw && target_aw {
+                self.aw_lost += 1;
+            }
+            let kill_line = format!(
+                "[M2-0x1002 t={:.2}s] {} 光束击毁 {}「{}」",
+                self.battle_elapsed, attacker_mu, target_mu, target_name
+            );
+            self.push_log(kill_line.clone());
+            println!("[SLG] {kill_line}");
+        }
+        true
     }
 
     /// 与 `i` 阵营不同、存活的最近单位下标（平方距离，坐标取矩阵平移；并列取下标小者）。
@@ -1381,6 +1547,38 @@ impl SlgScene {
         self.sprites_with_sink(renderer)
     }
 
+    /// 仅 `--cam-script beamtest`：调试 M2 0x1002 真实切片（docs/191）。
+    ///
+    /// 原版 0x1002 需先移动进入 `Q+316<d<Q+312`（1000..4000）；M1 单位静止且出生距离 >10000，
+    /// 正常对局第一版永不满足门控。本调试方法把 MU101 移到 MU201 旁 1500（真实区间内），
+    /// 并让全军攻击命令只给 MU101 下令，以真机验证真实伤害 27999（f32 0.70 截断）：
+    /// MU201 HP 30000→2001。
+    /// 不改位置以外的任何数据、不写 HP；不是玩家可用功能。
+    #[cfg(feature = "debug-tools")]
+    pub fn debug_beam_test(&mut self) {
+        self.debug_beam_only = true;
+        let Some(tpos) = self
+            .units
+            .iter()
+            .find(|u| u.mu_id == "MU201")
+            .map(|u| u.pos)
+        else {
+            println!("[SLG] [M2-0x1002 调试] 未找到 MU201，beamtest 跳过");
+            return;
+        };
+        if let Some(a) = self.units.iter_mut().find(|u| u.mu_id == "MU101") {
+            a.pos = [tpos[0] + 1500.0, tpos[1], tpos[2]];
+            a.order = ORDER_IDLE;
+            a.target_mu = None;
+            let line = format!(
+                "[M2-0x1002 调试] 把 MU101 放到 MU201 旁 1500 处（原出生距离 >10000，需先移动才能进真实射程）；pos={:?}",
+                a.pos
+            );
+            println!("[SLG] {line}");
+            self.push_log(line);
+        }
+    }
+
     /// 仅 `--debug slg --camera cam2`：让真实 3D 首次加载时用 cam2 初值调试相机
     /// （docs/182 §6.2；不是原版首帧路径，只用于查看场景背景/小行星）。
     #[cfg(feature = "debug-tools")]
@@ -1536,6 +1734,25 @@ impl SlgScene {
         }
         // 直接调用（测试/集成）也视为「收到第一条指令」：放行 `tick`。
         self.awaiting_order = false;
+        // M2 调试切片（docs/191）：`--cam-script beamtest` 下只让 MU101 打最近敌人，
+        // 其余 AW 保持待机 —— 避免 M1 占位伤害抢先击毁光束目标、掩盖真实 28000 伤害。
+        if self.debug_beam_only {
+            if let Some(i) = self.units.iter().position(|u| u.mu_id == "MU101" && u.alive) {
+                if let Some(t) = self.nearest_living_enemy(i) {
+                    let tid = self.units[t].mu_id.clone();
+                    self.units[i].order = ORDER_ATTACK;
+                    self.units[i].order_text = "攻击".to_string();
+                    self.units[i].target_mu = Some(tid.clone());
+                    let line = format!(
+                        "[M2-0x1002 调试] 仅 MU101 下令攻击 {}（其余 AW 待机；M1 占位保护不影响真实切片）",
+                        tid
+                    );
+                    println!("[SLG] {line}");
+                    self.push_log(line);
+                }
+            }
+            return;
+        }
         let n = self.units.len();
         let mut assigned: Vec<String> = Vec::new();
         let mut ordered = 0u32;

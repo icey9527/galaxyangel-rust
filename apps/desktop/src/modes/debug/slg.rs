@@ -173,8 +173,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-                "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" => low,
-                _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/none，拿到 {raw:?}")),
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" => low,
+            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/none，拿到 {raw:?}")),
             }
         }
     };
@@ -224,8 +224,9 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "hoverbtn" => "hoverbtn",
         "hoverpad" => "hoverpad",
         "draghold" => "draghold",
+        "beamtest" => "beamtest",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
@@ -528,6 +529,13 @@ impl Sandbox {
                             evs.push(InputEvent::PointerDown { x: 288.0, y: 452.0 });
                             evs.push(InputEvent::PointerMove { x: 500.0, y: 452.0 });
                             self.drag_release_pending = true;
+                        }
+                        "beamtest" => {
+                            // M2 0x1002 真实切片调试（docs/191）：把 MU101 放到 MU201 旁 1500，
+                            // 并让随后自动 Confirm 的全军攻击只作用于 MU101（其余保持待机）。
+                            if let Some(scene) = self.scene.as_mut() {
+                                scene.debug_beam_test();
+                            }
                         }
                         _ => {}
                     }

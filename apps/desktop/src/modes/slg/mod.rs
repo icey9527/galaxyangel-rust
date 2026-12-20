@@ -20,6 +20,7 @@
 mod hud;
 mod render;
 mod real3d;
+mod rules;
 mod scene;
 #[cfg(test)]
 mod tests;

@@ -581,10 +581,27 @@ fn issue_all_attack_leads_to_victory_outcome_advance_for_mp01_1_1_and_writes_res
     assert_eq!(outcome, Some(SlgOutcome::Advance), "#26=OFF → Advance");
     assert_eq!(scene.last_code(), Some(1), "敌方全灭 → code 1（判定顺序 6→7→1→…）");
     assert_eq!(scene.living().1, 0, "全歼 13 EF");
-    assert_eq!(scene.living().0, 4, "占位平衡：MU100/103/104/105 存活（MU101/MU102 被击毁）");
+    // docs/191 M2 第一版：MU101（UN1002 光束类）不再走 M1 占位开火，且出生距离 >10000
+    // 不满足真实距离门控 (1000,4000) → 本局零输出；其余 5 艘 AW 仍按 M1 占位交战，
+    // 占位平衡随之从旧「4 存活（MU100 剩 460）」变为「3 存活、MU100 被击毁」。
+    let alive_aw: Vec<(String, i64)> = scene
+        .units()
+        .iter()
+        .filter(|u| u.alive && u.is_aw())
+        .map(|u| (u.mu_id.clone(), u.hp))
+        .collect();
+    assert_eq!(
+        alive_aw,
+        vec![
+            ("MU103".to_string(), 30000),
+            ("MU104".to_string(), 8330),
+            ("MU105".to_string(), 10000),
+        ],
+        "M2 第一版后的实际存活/HP（MU100 已阵亡；MU101 零输出）"
+    );
+    assert_eq!(scene.living().0, 3);
     assert!(scene.unit("MU103").unwrap().alive, "受保护旗舰 MU103 存活");
-    let mu100 = scene.unit("MU100").unwrap();
-    assert!(mu100.alive && mu100.hp == 460, "MU100 剩 460 HP（占位数值，确定性）: {}", mu100.hp);
+    assert!(!scene.unit("MU100").unwrap().alive, "MU100 在本平衡中已被击毁");
 
     // 收尾等待：判定 → outcome 至少约 0.6s（≥0.55s）。
     let cf = code_frame.expect("code_frame 记录");
@@ -1282,4 +1299,80 @@ fn small_constants_and_table_names() {
     // 两张支持图都在 payload 白名单里。
     assert!(M1_SUPPORTED_PAYLOADS.contains(&0x0111));
     assert!(M1_SUPPORTED_PAYLOADS.contains(&0x0121));
+}
+
+// ============================================================================
+// 10. M2 真实战斗规则第一版（docs/191：0x1002 光束切片）
+// ============================================================================
+
+#[test]
+fn m2_real_spaparam_pilot_stats_loaded_from_assets() {
+    let Some(scene) = start_real(0x0111) else {
+        return;
+    };
+    assert!(
+        scene.files_read().iter().any(|f| f == "SPAPARAM.tbl"),
+        "应读入 SPAPARAM.tbl：{:?}",
+        scene.files_read()
+    );
+    // MU101 = UN1002（0x1002 光束类）+ PI1002（PA_0111：#3=0.40 #4=100 #11=0.20 #13=0.70）。
+    let mu101 = scene.unit("MU101").expect("MU101");
+    assert_eq!(mu101.un_type, "UN1002");
+    let c = mu101.combat.as_ref().expect("MU101 真实系数");
+    assert_eq!(c.sp, 100);
+    assert_eq!(c.sp_ratio, 1.0);
+    assert_eq!(c.sp_max_ratio, 0.40);
+    assert!((c.attack - 0.70).abs() < 1e-6, "attack={}", c.attack);
+    assert!((c.defense - 0.20).abs() < 1e-6, "defense={}", c.defense);
+    assert_eq!(c.armor, 100, "UN1002 #133=100");
+    assert_eq!(c.beam_shots, 0);
+    // MU201 = UN2107 + PI2001：EF 侧也有真实系数（装甲=UN2107 #133=0）。
+    let mu201 = scene.unit("MU201").expect("MU201");
+    let t = mu201.combat.as_ref().expect("MU201 真实系数");
+    assert_eq!(t.armor, 0);
+    // 非 0x1002 类不进入真实光束切片（仍 M1 占位）；真实系数照样装载。
+    assert!(scene.unit("MU100").unwrap().combat.is_some());
+    assert!(!super::scene::is_beam_class_1002("UN1001"));
+    assert!(super::scene::is_beam_class_1002("UN1002"));
+    assert!(!super::scene::is_beam_class_1002("UN1530"));
+    assert!(!super::scene::is_beam_class_1002("UN2107"));
+}
+
+#[test]
+#[cfg(feature = "debug-tools")]
+fn m2_beam_slice_debug_beamtest_mu101_kills_27999_from_mu201() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    // 原出生距离 >10000，0x1002 距离门控 (1000,4000) 不满足 → 不先开火。
+    scene.issue_all_attack();
+    scene.tick(1.0 / 60.0);
+    // 重新起一局做干净验证（上一步可能让 MU101 待机/其他单位占位开火）。
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_beam_test();
+    scene.issue_all_attack();
+    scene.tick(1.0 / 60.0);
+
+    let mu101 = scene.unit("MU101").unwrap();
+    let c = mu101.combat.as_ref().unwrap();
+    assert_eq!(c.beam_shots, 1, "0x1002 开火一次");
+    assert_eq!(mu101.shots_fired, 1);
+    assert_eq!(c.sp, 0, "SP 100→0");
+    assert_eq!(c.sp_ratio, 1.0, "SP<=100 时倍率保持 1.0");
+    assert_eq!(mu101.fuel, 9200, "燃料 10000-800");
+
+    let mu201 = scene.unit("MU201").unwrap();
+    assert_eq!(mu201.hp, 2001, "30000 - 27999（f32 0.70 截断）");
+    assert_eq!(mu201.hits_taken, 1);
+    assert!(mu201.alive);
+    let logs = scene.logs().join("\n");
+    assert!(logs.contains("[M2-0x1002 t="), "日志需有真实光束记录：{logs}");
+    assert!(logs.contains("27999"), "日志需记真实伤害 27999：{logs}");
+    assert!(logs.contains("raw=27999.99"), "raw double 值 27999.999…：{logs}");
+    // 只允许 MU101 开火（debug_beam_only）：MU100 仍待机且未开火。
+    let mu100 = scene.unit("MU100").unwrap();
+    assert_eq!(mu100.order, ORDER_IDLE);
+    assert_eq!(mu100.shots_fired, 0);
 }
