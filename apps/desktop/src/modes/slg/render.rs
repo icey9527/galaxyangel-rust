@@ -224,7 +224,7 @@ pub(super) fn build_overlay(
 /// 把一张已解码的 T32（直通 RGBA）按预乘 alpha 叠到透明 Canvas（Canvas 是预乘 RGBA）。
 /// 说明：原版 `CGObj::Render` 用 D3D 直通混合（SRC_ALPHA/INVSRCALPHA）；这里先在 CPU 预乘，
 /// 再经既有 `unpremultiply → GPU 直通混合` 路径合成到真实 3D 之上，与旧 overlay 相同口径。
-fn blit_hud_tex(c: &mut Canvas, tex: &super::hud::HudTex, x: i32, y: i32) {
+fn blit_hud_tex(c: &mut Canvas, tex: &super::hud::HudTex, x: i32, y: i32, alpha_num: u32) {
     let sw = tex.surface.width as i32;
     let sh = tex.surface.height as i32;
     let cw = c.width as i32;
@@ -243,7 +243,13 @@ fn blit_hud_tex(c: &mut Canvas, tex: &super::hud::HudTex, x: i32, y: i32) {
             let Some(px) = tex.surface.pixels.get(si..si + 4) else {
                 continue;
             };
-            let sa = u32::from(px[3]);
+            // docs/195：pgcbase/pgcbt01 开场淡入按 0..=255 的 alpha_num 缩放源 alpha；
+            // alpha_num=255 时与原 blit 完全相同（满 alpha 后逐字节不变）。
+            let sa = if alpha_num >= 255 {
+                u32::from(px[3])
+            } else {
+                (u32::from(px[3]) * alpha_num + 127) / 255
+            };
             if sa == 0 {
                 continue;
             }
@@ -325,8 +331,15 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
         }
     }
     layers.sort_by_key(|(prio, ord, _, _, _)| (*prio, *ord));
+    let hud_fade = scene.hud_fade_alpha();
     for (_, _, x, y, t) in layers {
-        blit_hud_tex(&mut c, t, x, y);
+        // 原版 sub_459480 只给控制台底图 pgcbase 与底部细条 pgcbt01 置 SetEffect(1,200ms)。
+        let alpha_num = if t.name.starts_with("pgcbase") || t.name.starts_with("pgcbt01") {
+            (hud_fade * 255.0).round() as u32
+        } else {
+            255
+        };
+        blit_hud_tex(&mut c, t, x, y, alpha_num);
     }
 
     // ---- M1 占位规则护栏小标签（非原版 HUD）----

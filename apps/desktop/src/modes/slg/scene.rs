@@ -43,6 +43,10 @@ use super::rules::{
     apply_beam_damage, beam_damage_raw, CombatStats, PilotCombat, SpaCombatParams,
 };
 
+/// 原版 `sub_459480` 构造 HUD 时对 `pgcbase` / `pgcbt01` 调 `SetEffect(1, 200ms)`（docs/185 §2.1）：
+/// 控制台底图 + 底部细条从 α=0 淡入到基 α；`CGTexObj` 每 tick `elapsed += min(dt_ms,17)`。
+pub(crate) const HUD_FADE_DURATION_MS: f32 = 200.0;
+
 /// 鼠标在 HUD 手柄 `pgcpad1`（旋转）/`pgcpad0`（平移）上的拖动状态（docs/185 §4）。
 #[derive(Clone, Copy, Debug)]
 enum CamPadDrag {
@@ -515,6 +519,8 @@ pub(crate) struct SlgScene {
     /// 真实 HUD 资源（SLGF_32 首帧确定项；docs/185）；懒加载，仅在真实 3D 叠层路径使用。
     hud: Option<super::hud::SlgHud>,
     hud_tried: bool,
+    /// HUD 开场淡入已累计毫秒（`pgcbase`/`pgcbt01` 的 SetEffect(1,200ms)；docs/195）。
+    hud_fade_elapsed_ms: f32,
     /// 相机手柄拖动状态 / 本次按下是否落在手柄上（释放时合成的 Click 不得当开打）。
     cam_drag: Option<CamPadDrag>,
     cam_click_suppressed: bool,
@@ -814,6 +820,7 @@ impl SlgScene {
             cam2_debug: false,
             hud: None,
             hud_tried: false,
+            hud_fade_elapsed_ms: 0.0,
             cam_drag: None,
             cam_click_suppressed: false,
             mouse_pos: None,
@@ -861,6 +868,17 @@ impl SlgScene {
     /// 2. 战斗未判定时：单位更新（占位开火）→ 计时 `-= v184`（夹 `[0,5999]`）→ 胜负判定；
     /// 3. 已判定后：`finish += v184`，`> 0.6` 形成 outcome（只形成一次）。
     pub fn tick(&mut self, dt: f32) {
+        // docs/195：真实 HUD `pgcbase`/`pgcbt01` 开场淡入（SetEffect(1,200ms)）。
+        // 原版 `CGTexObj` 每 tick `elapsed += min(dt_ms,17)`；淡入只依赖渲染时钟，
+        // 不受 M1「等待指令冻结」(awaiting_order) 影响，所以放在冻结 return 之前推进。
+        if self.hud_fade_elapsed_ms < HUD_FADE_DURATION_MS {
+            let ms = if dt.is_finite() && dt > 0.0 {
+                (dt * 1000.0).min(17.0)
+            } else {
+                0.0
+            };
+            self.hud_fade_elapsed_ms = (self.hud_fade_elapsed_ms + ms).min(HUD_FADE_DURATION_MS);
+        }
         // **M1 开发占位（真机反馈修正，docs/177 §4.6）**：等玩家第一条指令期间完全冻结：
         // 不采样 dt、不推进单位/计时/收尾、frame 保持 0（`busy()` 仍为 true，宿主的帧循环
         // 与 `sprites()` 照常运行以显示等待提示）。收到指令后下面才开始原有步进。
@@ -2093,6 +2111,11 @@ impl SlgScene {
 
     pub fn logs(&self) -> Vec<String> {
         self.log.iter().cloned().collect()
+    }
+
+    /// 真实 HUD 开场淡入系数 0..=1（`pgcbase`/`pgcbt01` 专用；docs/195）。
+    pub(crate) fn hud_fade_alpha(&self) -> f32 {
+        (self.hud_fade_elapsed_ms / HUD_FADE_DURATION_MS).clamp(0.0, 1.0)
     }
 
     pub fn aw_total(&self) -> usize {

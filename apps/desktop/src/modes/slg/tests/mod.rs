@@ -1445,3 +1445,26 @@ fn m2_beam_slice_debug_beamtest_mu101_deals_13999_to_mu201() {
     assert_eq!(mu100.order, ORDER_IDLE);
     assert_eq!(mu100.shots_fired, 0);
 }
+
+#[test]
+fn hud_console_fade_in_200ms_tracks_render_clock_even_while_waiting() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    // docs/185 §2.1 / docs/195：pgcbase + pgcbt01 在 HUD 构造时 SetEffect(1,200ms)；
+    // CGTexObj 每 tick elapsed += min(dt_ms,17)，与 M1「等待指令冻结」无关。
+    assert!(scene.awaiting_order(), "0111 起始处于等待指令态");
+    assert_eq!(scene.hud_fade_alpha(), 0.0, "构造帧 α=0");
+    for _ in 0..2 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert!(scene.awaiting_order(), "淡入期间仍等待指令（不解除冻结）");
+    let a2 = scene.hud_fade_alpha();
+    assert!((a2 - (2.0 * 1000.0 / 60.0) / 200.0).abs() < 1e-4, "2 tick 后 α={a2}");
+    // dt 大也按原版 min(dt_ms,17) 截断：再 tick 10 次只推进 170ms，合计 203.3 -> 封顶 1.0。
+    for _ in 0..10 {
+        scene.tick(0.5);
+    }
+    assert_eq!(scene.hud_fade_alpha(), 1.0, "累计 ≥200ms 后满 α");
+    assert!(scene.awaiting_order(), "淡入完成不改变等待态");
+}
