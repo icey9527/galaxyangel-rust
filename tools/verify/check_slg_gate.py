@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SLG 一键验收门禁（docs/196/201）：M2 真机自测 + HUD 交互自测 + 台账 + 输入审计 + HUD 淡入单测 + 方向③。
+"""SLG 一键验收门禁（docs/196/201/211）：M2 真机自测 + HUD 交互自测 + 台账 + 输入审计 + HUD 淡入单测 + HUD 单元测试 + 方向③。
 
 用法（先构建 release）：`F:\\python311\\python.exe tools\\verify\\check_slg_gate.py`
   - 依赖 `target/release/desktop.exe`、`GA_SAVE_DIR`（默认 `D:\\ga`）。
@@ -68,6 +68,12 @@ def main() -> int:
         "hud_fade_unit",
         ["cargo", "test", "-p", "desktop", "--bin", "desktop",
          "hud_console_fade_in_200ms_tracks_render_clock_even_while_waiting"])[0]))
+    # docs/211：HUD 模块全部单测（图标 HP 三态、PrimeObj 几何、rat_visibility 条件、
+    # 真 .rat 载入/关键帧相位/50tick 回绕等）；避免只跑淡入单测漏掉 HUD 回归。
+    results.append(("hud_unit", run_stage(
+        "hud_unit",
+        ["cargo", "test", "-p", "desktop", "--bin", "desktop",
+         "slg::hud::tests::"])[0]))
     results.append(("third_direction", run_stage(
         "third_direction", [PY, "tools/verify/check_third_direction.py", "--strict"])[0]))
 
