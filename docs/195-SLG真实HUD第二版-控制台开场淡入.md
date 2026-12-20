@@ -1,5 +1,7 @@
 # docs/195 SLG 真实 HUD 第二版：控制台开场淡入（`pgcbase`+`pgcbt01`，`SetEffect(1,200ms)`）
 
+> 后续：docs/197 已新增左列快捷槽低燃料警告 `pguem1`/`pguem2`（满燃料画面不变；正常路线哈希仍与本篇一致）。
+
 > 2026-12-20。在第一版真实 HUD（docs/187 静息贴图）与焦点/按下态（docs/190）之上，接入原版构造 HUD 时的**开场淡入**。这是纯视觉动画，不改 M1 占位战斗规则，也不改 M2 UN1002 切片。仍不是完整 HUD：B 禁用态、按钮点击动作、pgusel/pguem、pgured/pgumax、pgcbt00、雷达/消息窗/UnitStatus/BossMarker/Cursor 未接。
 
 ## 1. 取证依据（docs/185 §2.1；已读回原文档）
