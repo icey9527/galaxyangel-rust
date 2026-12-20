@@ -1,9 +1,10 @@
 //! SLG 真实 3D 背景（`SlgScene` 的 GPU 渲染接入；**不是**原版 1:1 完整画面）。
 //!
 //! 数据全部实时只读 `Assets`，与 `--debug 3d`（docs/181/183）同源：
-//! * 单位实例 = `mp01_1_1.tbl` 的全部 AW/EF 槽（19 个），世界矩阵优先取 `au01_1_1.x`
-//!   同名显示帧（`GA001`/`FRIENDLY01`/`ENEMY01`…；docs/182/183），缺失时回退
-//!   `UnitSpawn.matrix` 并记 warning。
+//! * 单位实例 = `mp01_1_1.tbl`（19 个）或 `mp01_2_1.tbl`（21 个）的全部 AW/EF 槽；
+//!   世界矩阵取 `STAGE #87`（`stage.au_x`）指向的 au 文件同名显示帧
+//!   （0x0111 → `au01_1_1.x`，0x0121 → `au01_2_1.x`；`GA001`/`FRIENDLY01`/`ENEMY01`…；
+//!   docs/182/183），缺失时回退 `UnitSpawn.matrix` 并记 warning。
 //! * 模型 = `UnitDef.mox[0]`（A 档）→ `.mox [Mesh] #0`（LOD0）→ `fmt_x::load_static_x`
 //!   （忠实三角拓扑；四边面扇形三角化）→ 每材质拆 part；贴图 `BMP 24bpp → RGBA8`。
 //! * 相机 = 原版 cam1 首帧最小实现（docs/182 §6.1）：`STAGE #11=yaw,pitch,distance`；
@@ -94,6 +95,11 @@ pub(super) struct SlgReal3d {
     pub(super) vertices: usize,
     pub(super) triangles: usize,
     pub(super) draws: usize,
+    /// au 帧命中/回退的单位数（仅统计已成功加载模型的单位；诊断/测试用）。
+    #[allow(dead_code)]
+    au_hits: usize,
+    #[allow(dead_code)]
+    au_fallbacks: usize,
 }
 
 fn norm3(v: [f32; 3]) -> [f32; 3] {
@@ -278,18 +284,25 @@ impl SlgReal3d {
         let stage = fmt_slg::StageTable::parse(&stage_bytes).map_err(|e| format!("解析 {table_name} 失败：{e}"))?;
 
         let mut warnings: Vec<String> = Vec::new();
-        // au 帧矩阵：mp01_1_1 已核实（19/19 命中）；其他 payload 暂只用 UnitSpawn.matrix 兜底。
-        let au_frames = if payload == 0x0111 {
-            match read_frames(assets, "au01_1_1.x") {
+        // au 帧矩阵：两关统一取 STAGE #87 指向的 au 文件（0x0111=au01_1_1.x，0x0121=au01_2_1.x），
+        // 按 spawn.display_name 取同名帧；缺失时逐单位回退 UnitSpawn.matrix 并记 warning。
+        let au_x = stage.stage.au_x.trim().to_owned();
+        let au_frames = if au_x.is_empty() || au_x.eq_ignore_ascii_case("NULL") {
+            warnings.push(format!(
+                "{table_name} 的 STAGE #87 au 帧文件名为空，单位位置回退 UnitSpawn.matrix"
+            ));
+            HashMap::new()
+        } else {
+            match read_frames(assets, &au_x) {
                 Ok(m) => m,
                 Err(e) => {
-                    warnings.push(format!("au01_1_1.x 不可用，单位位置回退 UnitSpawn.matrix：{e}"));
+                    warnings.push(format!("{au_x} 不可用，单位位置回退 UnitSpawn.matrix：{e}"));
                     HashMap::new()
                 }
             }
-        } else {
-            HashMap::new()
         };
+        let mut au_hits = 0usize;
+        let mut au_fallbacks = 0usize;
 
         let unit_table_names = [
             stage.stage.unit_indices[0].trim().to_owned(),
@@ -360,14 +373,18 @@ impl SlgReal3d {
                 au_frames.get(&spawn.display_name.trim().to_ascii_uppercase()).copied()
             };
             let world = match frame {
-                Some(m) => Mat4::from_rows(m),
+                Some(m) => {
+                    au_hits += 1;
+                    Mat4::from_rows(m)
+                }
                 None => {
                     if !au_frames.is_empty() {
                         warnings.push(format!(
-                            "{} 的显示名 {:?} 不在 au01_1_1.x，位置回退 UnitSpawn.matrix",
+                            "{} 的显示名 {:?} 不在 {au_x}，位置回退 UnitSpawn.matrix",
                             spawn.unit_id, spawn.display_name
                         ));
                     }
+                    au_fallbacks += 1;
                     Mat4::from_rows(spawn.matrix)
                 }
             };
@@ -614,6 +631,8 @@ impl SlgReal3d {
             vertices: vertices_total,
             triangles: triangles_total,
             draws,
+            au_hits,
+            au_fallbacks,
         })
     }
 
@@ -842,6 +861,9 @@ mod tests {
         assert!(r.textures.contains_key("ob80u_0.bmp"), "ob80A 贴图已解码");
         assert!(r.textures.contains_key("ob81u_0.bmp"));
         assert!(r.textures.contains_key("ob82u_0.bmp"));
+        // 0x0111 仍从 STAGE #87=au01_1_1.x 按显示名取世界矩阵：19/19 命中、0 回退。
+        assert_eq!(r.au_hits, 19, "0x0111 au01_1_1.x 命中 19/19");
+        assert_eq!(r.au_fallbacks, 0, "0x0111 不应有 UnitSpawn.matrix 回退");
         // 小行星帧矩阵是真实 aa 帧（ast03_07 世界平移 ≈ (1175.8,-5699.0,-11555.7)）。
         let ast = r
             .instances
@@ -865,7 +887,74 @@ mod tests {
         assert_eq!(units, 21);
         assert_eq!(bg, 160);
         assert_eq!(r.models.len(), 14);
+        // 0x0121 现在从 STAGE #87=au01_2_1.x 按显示名取世界矩阵：21/21 命中、0 回退。
+        assert_eq!(r.au_hits, 21, "0x0121 au01_2_1.x 命中 21/21");
+        assert_eq!(r.au_fallbacks, 0, "0x0121 不应有 UnitSpawn.matrix 回退");
         assert!(!r.warnings.iter().any(|w| w.contains("小行星")), "无小行星 warning：{:?}", r.warnings);
+        assert!(!r.warnings.iter().any(|w| w.contains("au01_2_1.x")), "无 au warning：{:?}", r.warnings);
+        // MU201 的显示名是 ENEMY01；世界平移应等于 au01_2_1.x 的 ENEMY01 帧（不是 UnitSpawn.matrix）。
+        let mu201 = r.instances.iter().find(|i| !i.is_background && i.unit_id == "MU201").expect("MU201 实例");
+        assert_eq!(mu201.display_name, "ENEMY01");
+        let p = mu201.world.transform_point([0.0, 0.0, 0.0]);
+        assert!((p[0] + 13900.0).abs() < 1.0, "MU201/ENEMY01 x={}", p[0]);
+        assert!((p[1] - 2800.0).abs() < 1.0, "MU201/ENEMY01 y={}", p[1]);
+        assert!((p[2] - 19800.0).abs() < 1.0, "MU201/ENEMY01 z={}", p[2]);
+        eprintln!("[au] 0x0121 MU201(ENEMY01) 世界平移 = [{:.3}, {:.3}, {:.3}]", p[0], p[1], p[2]);
+    }
+
+    #[test]
+    fn real_mp01_2_1_units_use_stage87_au_frame_worlds() {
+        let assets = Assets::open_default().expect("真实资产");
+        let stage_bytes = assets.read_path("mp01_2_1.tbl").expect("读 mp01_2_1.tbl");
+        let stage = fmt_slg::StageTable::parse(&stage_bytes).expect("解析 mp01_2_1.tbl");
+        assert_eq!(stage.stage.au_x, "au01_2_1.x", "STAGE #87 指向 au01_2_1.x");
+        let frames = read_frames(&assets, &stage.stage.au_x).expect("au01_2_1.x 帧");
+        // 22 帧 = SCENE_ROOT + 21 个单位显示名。
+        assert_eq!(frames.len(), 22, "au01_2_1.x 应有 SCENE_ROOT + 21 个单位帧");
+        assert!(frames.contains_key("SCENE_ROOT"));
+        let r = SlgReal3d::load_default(0x0121).expect("mp01_2_1 真实 3D 加载");
+        assert_eq!(r.au_hits, 21, "0x0121 命中 21/21");
+        assert_eq!(r.au_fallbacks, 0, "0x0121 回退 0");
+        eprintln!(
+            "[au] 0x0121 mp01_2_1.tbl → STAGE #87={}：命中 {}/{}，回退 {}",
+            stage.stage.au_x,
+            r.au_hits,
+            r.au_hits + r.au_fallbacks,
+            r.au_fallbacks
+        );
+        let mut checked = 0usize;
+        for inst in r.instances.iter().filter(|i| !i.is_background) {
+            let key = inst.display_name.trim().to_ascii_uppercase();
+            let frame = frames
+                .get(&key)
+                .unwrap_or_else(|| panic!("{} 的显示名 {} 不在 au01_2_1.x", inst.unit_id, inst.display_name));
+            assert_eq!(
+                inst.world,
+                Mat4::from_rows(*frame),
+                "{} 的世界矩阵应等于 au01_2_1.x 的 {} 帧",
+                inst.unit_id,
+                inst.display_name
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 21, "21 个单位实例全部来自 au 帧");
+        let mu201 = r.instances.iter().find(|i| !i.is_background && i.unit_id == "MU201").expect("MU201 实例");
+        assert_eq!(mu201.display_name, "ENEMY01");
+        assert_eq!(mu201.world, Mat4::from_rows(frames["ENEMY01"]), "MU201 应取 ENEMY01 帧");
+        let p = mu201.world.transform_point([0.0, 0.0, 0.0]);
+        assert!((p[0] + 13900.0).abs() < 1.0, "ENEMY01 x={}", p[0]);
+        assert!((p[1] - 2800.0).abs() < 1.0, "ENEMY01 y={}", p[1]);
+        assert!((p[2] - 19800.0).abs() < 1.0, "ENEMY01 z={}", p[2]);
+        // 0x0111 仍走同一 STAGE #87 路径：19/19 命中。
+        let r1 = SlgReal3d::load_default(0x0111).expect("mp01_1_1 真实 3D 加载");
+        assert_eq!(r1.au_hits, 19, "0x0111 命中 19/19");
+        assert_eq!(r1.au_fallbacks, 0, "0x0111 回退 0");
+        eprintln!(
+            "[au] 0x0111 mp01_1_1.tbl：命中 {}/{}，回退 {}",
+            r1.au_hits,
+            r1.au_hits + r1.au_fallbacks,
+            r1.au_fallbacks
+        );
     }
 
     #[test]
