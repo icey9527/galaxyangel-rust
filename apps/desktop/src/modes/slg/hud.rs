@@ -693,6 +693,12 @@ mod tests {
         assert_eq!(rat_visibility(0, 7000, 7000, 100), (false, false), "槽0 无 pgumax0 → 永不绿");
         assert_eq!(rat_visibility(6, 0, 100, 100), (false, false), "超过 6 槽不显示");
         assert_eq!(rat_visibility(1, 1000, 5000, 100), (true, true), "低血 + 满SP 可同时触发（绿盖红）");
+        // docs/215：负 HP 的 C 语义（-1/100 = -0.01 ≤0.25 → 红；-1/0 = -inf ≤0.25 → 红）。
+        assert_eq!(rat_visibility(3, -1, 100, 0), (true, false), "负HP/正max → 负比值≤0.25 → 红");
+        assert_eq!(rat_visibility(3, -1, 0, 0), (true, false), "负HP/max=0 → -inf → 红");
+        // SP 恰为 100 且槽>0 才绿；大 SP 仍绿；负 SP 不绿。
+        assert_eq!(rat_visibility(5, 5000, 5000, 150), (false, true), "SP=150 → 绿");
+        assert_eq!(rat_visibility(5, 5000, 5000, -1), (false, false), "SP=-1 → 不绿");
     }
 
     #[test]
