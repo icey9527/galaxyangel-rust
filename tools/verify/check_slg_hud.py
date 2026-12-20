@@ -2,7 +2,7 @@
 """SLG 真实 HUD 交互自测（docs/197/198/202/203/204）：pguem1/2 低燃料警告 + pgusel 占用槽悬停光标
 + HP 三态探针 hpstates/hpstateshover（_1 中血 / _2 低血 / _2B 失效 / _1f 悬停）
 + Console 底条折叠 collapse / 折叠再展开 collapseexpand（pgcbt00/00f、pgcbt01f、200ms 淡出淡入）
-+ collapseaway（折叠后鼠标移开 → 普通 pgcbt00 蓝色条）。
++ collapseaway（折叠后鼠标移开 → 普通 pgcbt00 蓝色条）+ cambutton（悬停/点击 pgcbt02 → cam2，不开打）。
 
 用 release exe 真窗跑两条 debug cam-script 路线，解析日志并比对像素哈希：
   1) lowfuel：MU102 燃料 20%（→pguem1 黄 E）、MU103 燃料 0（→pguem2 红 E）；
@@ -13,7 +13,9 @@
      mid/verdict 折叠只剩 pgcbt00f（206×8@(217,472)），战斗仍由随后 auto confirm 开打；
   6) collapseexpand：frame3 折叠、frame24 点击折叠底条 pgcbt00 → 重新展开；mid 恢复控制台（底条 pgcbt01f）。
   7) collapseaway（docs/205）：frame3 折叠、frame22 鼠标移开 → mid/verdict 只剩普通蓝色 pgcbt00（非 00f）。
-七条都跑默认 0111 `--auto confirm --expect advance`：前两条、5/6/7 应 PASS Advance frames=857 shots=5，
+  8) cambutton（docs/206）：frame3 悬停/点击 pgcbt02 → cam2（日志 [HUD-按钮]+[SLG-CAM]），鼠标停留 → pgcbt02f 22×22 高亮；
+     C 键 toggle 对照：cam2 与默认 cam1 画面差异 bbox (0,0,537,362)，cambutton 与 toggle 仅按钮区 (221,449,243,471) 不同。
+八条都跑默认 0111 `--auto confirm --expect advance`：前两条、5/6/7/8 应 PASS Advance frames=857 shots=5，
 后两条（HP 调试改字段）应 PASS Advance frames=407 shots=5，exit 0。
 用法：`F:\\python311\\python.exe tools\\verify\\check_slg_hud.py`（先构建 release）。
 输出：`_tmp/slg_hud_selftest/{lowfuel,hoverslot}/`（png）与 `*.log`；退出码 0=全过。
@@ -180,6 +182,21 @@ def main() -> int:
     expect_hash(h, "slg_0111_03_mid.png", "A90C10689637B5F0")
     expect_hash(h, "slg_0111_04_verdict.png", "FECC258BBDC1DFA9")
     expect_hash(h, "slg_0111_05_finished.png", "FECC258BBDC1DFA9")
+
+    # ---------- 8) cambutton：pgcbt02 相机按钮点击 → cam2（不开打） ----------
+    print("\n[8/8] cambutton（frame3 PointerMove(232,460)+Click → pgcbt02f 高亮 + cam1→cam2；PASS frames=857）")
+    rc, log, h = run_case("cambutton", "cambutton")
+    must(rc == 0, f"cambutton 退出码={rc}（期望 0）")
+    must("PASS outcome=Some(Advance) phase=Done frames=857 shots=5" in log, "cambutton PASS Advance frames=857 shots=5")
+    must("相机输入脚本 cambutton（2 个事件）" in log, "cambutton 注入 PointerMove+Click 两个事件")
+    must("[HUD-按钮] 点击 pgcbt02（232.0,460.0）→ sub_42DA20(ctx,0)：cam1↔cam2" in log, "cambutton 日志：HUD 消费点击并调 sub_42DA20")
+    must("[SLG-CAM] HUD pgcbt02 点击 → 当前相机 cam2（全景机位；docs/182 初值+对焦目标，未平滑）" in log, "cambutton 日志：与 C 键同路径切到 cam2")
+    must("判定 code=1" in log and "@t=13.51s frame=818 → 0.6s 收尾" in log, "cambutton 未在 frame3 提前开打（仍由 auto confirm 后 818 帧判胜）")
+    expect_hash(h, "slg_0111_01_waiting.png", "3FCE77E7C8B49479")
+    expect_hash(h, "slg_0111_02_after_command.png", "58A73F0FE6BC39F4")
+    expect_hash(h, "slg_0111_03_mid.png", "6A8FA50EF7F50D33")
+    expect_hash(h, "slg_0111_04_verdict.png", "A5A119EB24CA5DE1")
+    expect_hash(h, "slg_0111_05_finished.png", "A5A119EB24CA5DE1")
 
     print(f"\n通过断言 {len(PASSES)}，失败 {len(FAILS)}")
     if FAILS:
