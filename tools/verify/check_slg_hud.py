@@ -2,7 +2,8 @@
 """SLG 真实 HUD 交互自测（docs/197/198/202/203/204）：pguem1/2 低燃料警告 + pgusel 占用槽悬停光标
 + HP 三态探针 hpstates/hpstateshover（_1 中血 / _2 低血 / _2B 失效 / _1f 悬停）
 + Console 底条折叠 collapse / 折叠再展开 collapseexpand（pgcbt00/00f、pgcbt01f、200ms 淡出淡入）
-+ collapseaway（折叠后鼠标移开 → 普通 pgcbt00 蓝色条）+ cambutton（悬停/点击 pgcbt02 → cam2，不开打）。
++ collapseaway（折叠后鼠标移开 → 普通 pgcbt00 蓝色条）+ cambutton（悬停/点击 pgcbt02 → cam2，不开打）
++ cambuttontwice（同一按钮再点 → cam1；mid 恢复默认 cam1 仅按钮 f 差异）。
 
 用 release exe 真窗跑两条 debug cam-script 路线，解析日志并比对像素哈希：
   1) lowfuel：MU102 燃料 20%（→pguem1 黄 E）、MU103 燃料 0（→pguem2 红 E）；
@@ -15,7 +16,8 @@
   7) collapseaway（docs/205）：frame3 折叠、frame22 鼠标移开 → mid/verdict 只剩普通蓝色 pgcbt00（非 00f）。
   8) cambutton（docs/206）：frame3 悬停/点击 pgcbt02 → cam2（日志 [HUD-按钮]+[SLG-CAM]），鼠标停留 → pgcbt02f 22×22 高亮；
      C 键 toggle 对照：cam2 与默认 cam1 画面差异 bbox (0,0,537,362)，cambutton 与 toggle 仅按钮区 (221,449,243,471) 不同。
-八条都跑默认 0111 `--auto confirm --expect advance`：前两条、5/6/7/8 应 PASS Advance frames=857 shots=5，
+  9) cambuttontwice（docs/207）：frame3 点击 → cam2（02 与 cambutton 同哈希）；frame24 再点同一按钮 → cam1（03/04/05 与默认仅差按钮悬停区）。
+九条都跑默认 0111 `--auto confirm --expect advance`：前两条、5/6/7/8/9 应 PASS Advance frames=857 shots=5，
 后两条（HP 调试改字段）应 PASS Advance frames=407 shots=5，exit 0。
 用法：`F:\\python311\\python.exe tools\\verify\\check_slg_hud.py`（先构建 release）。
 输出：`_tmp/slg_hud_selftest/{lowfuel,hoverslot}/`（png）与 `*.log`；退出码 0=全过。
@@ -142,7 +144,7 @@ def main() -> int:
     expect_hash(h, "slg_0111_05_finished.png", "C3FF8F9CEA1F9348")
 
     # ---------- 5) collapse：展开底条点击折叠 ----------
-    print("\n[5/7] collapse（pgcbt01f → 200ms 淡出 → 0.25s 换 pgcbt00f；战斗仍正常）")
+    print("\n[5/9] collapse（pgcbt01f → 200ms 淡出 → 0.25s 换 pgcbt00f；战斗仍正常）")
     rc, log, h = run_case("collapse", "collapse")
     must(rc == 0, f"collapse 退出码={rc}（期望 0）")
     must("PASS outcome=Some(Advance) phase=Done frames=857 shots=5" in log, "collapse PASS Advance frames=857 shots=5")
@@ -156,7 +158,7 @@ def main() -> int:
     expect_hash(h, "slg_0111_05_finished.png", "8A01FBFDB9803121")
 
     # ---------- 6) collapseexpand：折叠后点击 pgcbt00 重新展开 ----------
-    print("\n[6/7] collapseexpand（frame3 折叠 → frame24 点击 pgcbt00 → 重开 pgcbt01f；mid 恢复控制台）")
+    print("\n[6/9] collapseexpand（frame3 折叠 → frame24 点击 pgcbt00 → 重开 pgcbt01f；mid 恢复控制台）")
     rc, log, h = run_case("collapseexpand", "collapseexpand")
     must(rc == 0, f"collapseexpand 退出码={rc}（期望 0）")
     must("PASS outcome=Some(Advance) phase=Done frames=857 shots=5" in log, "collapseexpand PASS Advance frames=857 shots=5")
@@ -170,7 +172,7 @@ def main() -> int:
     expect_hash(h, "slg_0111_05_finished.png", "9EE9E5C777BAE9F2")
 
     # ---------- 7) collapseaway：折叠后鼠标移开 → 普通 pgcbt00 ----------
-    print("\n[7/7] collapseaway（frame3 折叠 → frame22 PointerMove(100,100) → mid/verdict 只剩普通蓝色 pgcbt00）")
+    print("\n[7/9] collapseaway（frame3 折叠 → frame22 PointerMove(100,100) → mid/verdict 只剩普通蓝色 pgcbt00）")
     rc, log, h = run_case("collapseaway", "collapseaway")
     must(rc == 0, f"collapseaway 退出码={rc}（期望 0）")
     must("PASS outcome=Some(Advance) phase=Done frames=857 shots=5" in log, "collapseaway PASS Advance frames=857 shots=5")
@@ -184,7 +186,7 @@ def main() -> int:
     expect_hash(h, "slg_0111_05_finished.png", "FECC258BBDC1DFA9")
 
     # ---------- 8) cambutton：pgcbt02 相机按钮点击 → cam2（不开打） ----------
-    print("\n[8/8] cambutton（frame3 PointerMove(232,460)+Click → pgcbt02f 高亮 + cam1→cam2；PASS frames=857）")
+    print("\n[8/9] cambutton（frame3 PointerMove(232,460)+Click → pgcbt02f 高亮 + cam1→cam2；PASS frames=857）")
     rc, log, h = run_case("cambutton", "cambutton")
     must(rc == 0, f"cambutton 退出码={rc}（期望 0）")
     must("PASS outcome=Some(Advance) phase=Done frames=857 shots=5" in log, "cambutton PASS Advance frames=857 shots=5")
@@ -197,6 +199,23 @@ def main() -> int:
     expect_hash(h, "slg_0111_03_mid.png", "6A8FA50EF7F50D33")
     expect_hash(h, "slg_0111_04_verdict.png", "A5A119EB24CA5DE1")
     expect_hash(h, "slg_0111_05_finished.png", "A5A119EB24CA5DE1")
+
+    # ---------- 9) cambuttontwice：同一 pgcbt02 连点两次 cam1→cam2→cam1 ----------
+    print("\n[9/9] cambuttontwice（frame3 点 → cam2；frame24 再点 → cam1；mid/verdict 与默认仅按钮 f 区差异）")
+    rc, log, h = run_case("cambuttontwice", "cambuttontwice")
+    must(rc == 0, f"cambuttontwice 退出码={rc}（期望 0）")
+    must("PASS outcome=Some(Advance) phase=Done frames=857 shots=5" in log, "cambuttontwice PASS Advance frames=857 shots=5")
+    must("相机输入脚本 cambuttontwice（2 个事件）" in log, "cambuttontwice 注入初始 2 个事件")
+    must(log.count("[HUD-按钮] 点击 pgcbt02（232.0,460.0）→ sub_42DA20(ctx,0)：cam1↔cam2") == 2, "cambuttontwice HUD 按钮被点击并消费两次")
+    must("[SLG-CAM] HUD pgcbt02 点击 → 当前相机 cam2（全景机位；docs/182 初值+对焦目标，未平滑）" in log, "第1次点击 → cam2")
+    must("frame=24 第二次点击 pgcbt02（cambuttontwice：cam2 → cam1）" in log, "frame24 第二次点击")
+    must("[SLG-CAM] HUD pgcbt02 点击 → 当前相机 cam1" in log, "第2次点击 → cam1（切回）")
+    must("判定 code=1" in log and "@t=13.51s frame=818 → 0.6s 收尾" in log, "cambuttontwice 两次点击均未提前开打")
+    expect_hash(h, "slg_0111_01_waiting.png", "3FCE77E7C8B49479")
+    expect_hash(h, "slg_0111_02_after_command.png", "58A73F0FE6BC39F4")
+    expect_hash(h, "slg_0111_03_mid.png", "E2121DAE52109AF1")
+    expect_hash(h, "slg_0111_04_verdict.png", "78F227FC3BA11B09")
+    expect_hash(h, "slg_0111_05_finished.png", "78F227FC3BA11B09")
 
     print(f"\n通过断言 {len(PASSES)}，失败 {len(FAILS)}")
     if FAILS:
