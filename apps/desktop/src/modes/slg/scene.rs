@@ -2042,6 +2042,54 @@ pub fn debug_rat_sp_full(&mut self) {
         }
     }
 
+    /// 仅 `--cam-script m2watch`（debug-tools）：在 `debug_beam_test()` 之后调用。
+    ///
+    /// 真实 3D 的 MU101/MU201 实例来自 au 帧（GA002 / ENEMY01：相距约 19043），与 M1 占位
+    /// `M1Unit.pos`（`#105` 兜底矩阵）不是同一套坐标——`debug_beam_test()` 只挪了后者。
+    /// 所以这里让 `SlgReal3d::debug_frame_m2watch` 把 **3D 的 MU101** 也挪到 3D MU201 旁 1500，
+    /// 再把 cam1/cam2 调到能同时容纳两舰的观测机位（不切 active 相机、不改任何规则/伤害）。
+    #[cfg(feature = "debug-tools")]
+    pub fn debug_m2watch_view(&mut self) {
+        let Some(r3d) = self.real3d.as_mut() else {
+            let line = "[SLG-CAM] m2watch：真实 3D 未加载，跳过观测机位（仍保留 debug_beam_test 的规则调试）".to_owned();
+            println!("[SLG] {line}");
+            self.push_log(line);
+            return;
+        };
+        match r3d.debug_frame_m2watch("MU101", "MU201", 1500.0) {
+            Some(v) => {
+                let line = format!(
+                    "[SLG-CAM] m2watch 观测机位：3D MU101（{}）{:?} → {:?}（= 3D MU201（{}）{:?} + (1500,0,0)）；\
+                     target={:?}（两舰世界包围盒并集中心）yaw=0.0° pitch={:.1}° d={:.1}（cam1/cam2 同设，active 不切；\
+                     NDC x[{:.3},{:.3}] y[{:.3},{:.3}]；逻辑屏 640×480 包围盒 x[{:.1},{:.1}] y[{:.1},{:.1}]）",
+                    v.watcher_display,
+                    v.watcher_before,
+                    v.watcher_after,
+                    v.target_display,
+                    v.target_pos,
+                    v.target,
+                    v.pitch.to_degrees(),
+                    v.dist,
+                    v.ndc_bounds[0],
+                    v.ndc_bounds[1],
+                    v.ndc_bounds[2],
+                    v.ndc_bounds[3],
+                    v.screen_bounds[0],
+                    v.screen_bounds[1],
+                    v.screen_bounds[2],
+                    v.screen_bounds[3],
+                );
+                println!("[SLG] {line}");
+                self.push_log(line);
+            }
+            None => {
+                let line = "[SLG-CAM] m2watch：找不到 MU101/MU201 的 3D 实例或包围盒非法，跳过观测机位".to_owned();
+                println!("[SLG] {line}");
+                self.push_log(line);
+            }
+        }
+    }
+
     /// 仅 `--debug slg --camera cam2`：让真实 3D 首次加载时用 cam2 初值调试相机
     /// （docs/182 §6.2；不是原版首帧路径，只用于查看场景背景/小行星）。
     #[cfg(feature = "debug-tools")]
@@ -2567,6 +2615,12 @@ pub fn debug_rat_sp_full(&mut self) {
 
     pub fn shots_fired(&self) -> (u32, u32) {
         (self.shots_fired_aw, self.shots_fired_ef)
+    }
+
+    /// 战斗已推进的模拟时间（Σ v184；与 `[M2-0x1002 t=…]` 日志同源，秒）。只读。
+    /// `--cam-script m2watch` 用它选择额外截图的时点（判定后不再增长 → 停止）。
+    pub fn battle_elapsed(&self) -> f32 {
+        self.battle_elapsed
     }
 
     #[cfg(test)]

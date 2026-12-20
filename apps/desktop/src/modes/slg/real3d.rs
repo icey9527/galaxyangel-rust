@@ -70,6 +70,29 @@ struct CamRig {
     max: f32,
 }
 
+/// `--cam-script m2watch`（仅 debug-tools）观测机位的结果：3D 实例位置、机位与屏幕包围盒。
+#[cfg(feature = "debug-tools")]
+#[derive(Clone, Debug)]
+pub(super) struct M2WatchView {
+    /// 调整前 3D 观察对象（MU101）的世界平移（au 帧：GA002）。
+    pub watcher_before: [f32; 3],
+    /// 调整后 3D 观察对象的世界平移（= MU201 世界平移 + (gap, 0, 0)）。
+    pub watcher_after: [f32; 3],
+    /// 3D 目标（MU201）的世界平移（au 帧：ENEMY01；不移动）。
+    pub target_pos: [f32; 3],
+    /// 观测机位看向的目标（两舰包围盒并集中心）。
+    pub target: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub dist: f32,
+    /// 两舰世界包围盒并集的 8 个角在 640×480 逻辑屏的 NDC 范围 `[xmin, xmax, ymin, ymax]`。
+    pub ndc_bounds: [f32; 4],
+    /// 同上角点换算到逻辑屏（640×480）的像素包围盒 `[x0, y0, x1, y1]`。
+    pub screen_bounds: [f32; 4],
+    pub watcher_display: String,
+    pub target_display: String,
+}
+
 /// 太空元素种类（0x0111 的近似；**不是**原版 1:1 的 CFlare / 3D billboard 渲染）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpaceKind {
@@ -182,6 +205,18 @@ fn norm3(v: [f32; 3]) -> [f32; 3] {
 
 fn len3(v: [f32; 3]) -> f32 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 /// docs/182 §4.1：`forward = (cos p·sin y, −sin p, cos p·cos y)`。
@@ -1004,6 +1039,175 @@ impl SlgReal3d {
         (rig.yaw, rig.pitch, rig.dist, rig.target)
     }
 
+    /// 仅 `--cam-script m2watch`（debug-tools）：为真机观察 0x1002 两槽命中，把 3D 的 MU101 实例
+    /// 挪到 MU201 实例旁 `gap` 处（世界 +X），再把 **cam1 与 cam2 都**调到能同时容纳两舰的
+    /// 观测机位并 `rebuild_camera`（不翻 `cam2_active`，不碰正式默认相机初值）。
+    ///
+    /// 为什么还要挪 3D 实例：`SlgScene::debug_beam_test()` 只改 `M1Unit.pos`（单位记录 `#105` 兜底矩阵
+    /// 的平移：MU201=(-14000,-1500,-17800)），而 `SlgReal3d` 的实例来自 au 帧
+    /// （0x0111：MU101=GA002@(2800,600,-6800)、MU201=ENEMY01@(-11300,600,6000)）——两套坐标不同；
+    /// 只调相机在真实屏幕上同时看不到两舰。此处只动 debug 的 3D 实例平移，不改规则/伤害。
+    ///
+    /// 机位：yaw=0（世界 +X 落在屏幕水平方向 → 两舰左右并排）、pitch=-16°（与 mp01_1_1 cam1 首帧
+    /// 相同）、target=两舰包围盒并集中心；距离按实际模型顶点包围盒 + fovY/aspect 求能放下两舰的
+    /// 最小距离，再留 NDC 边距 `M2WATCH_NDC_MARGIN`。返回 `None` = 实例缺失/包围盒非法。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn debug_frame_m2watch(
+        &mut self,
+        watcher_id: &str,
+        target_id: &str,
+        gap: f32,
+    ) -> Option<M2WatchView> {
+        const LOGICAL: (u32, u32) = (640, 480);
+        const PITCH_DEG: f32 = -16.0;
+        const M2WATCH_NDC_MARGIN: f32 = 0.86;
+        if !(gap.is_finite() && gap != 0.0) {
+            return None;
+        }
+        let wi = self
+            .instances
+            .iter()
+            .position(|i| !i.is_background && i.unit_id == watcher_id)?;
+        let ti = self
+            .instances
+            .iter()
+            .position(|i| !i.is_background && i.unit_id == target_id)?;
+        if wi == ti {
+            return None;
+        }
+        let watcher_display = self.instances[wi].display_name.clone();
+        let target_display = self.instances[ti].display_name.clone();
+        let target_pos = self.instances[ti].world.transform_point([0.0, 0.0, 0.0]);
+        let watcher_before = self.instances[wi].world.transform_point([0.0, 0.0, 0.0]);
+        let watcher_after = [target_pos[0] + gap, target_pos[1], target_pos[2]];
+        // 保留 MU101 自身旋转，只平移世界矩阵最后一行（行主序，平移在 rows[3][0..3]）。
+        let w = &mut self.instances[wi].world;
+        w.rows[3][0] += watcher_after[0] - watcher_before[0];
+        w.rows[3][1] += watcher_after[1] - watcher_before[1];
+        w.rows[3][2] += watcher_after[2] - watcher_before[2];
+
+        let (mut bmin, mut bmax) = self.debug_instance_world_bounds(wi)?;
+        let (tmin, tmax) = self.debug_instance_world_bounds(ti)?;
+        for a in 0..3 {
+            bmin[a] = bmin[a].min(tmin[a]);
+            bmax[a] = bmax[a].max(tmax[a]);
+        }
+
+        let target = [
+            (bmin[0] + bmax[0]) * 0.5,
+            (bmin[1] + bmax[1]) * 0.5,
+            (bmin[2] + bmax[2]) * 0.5,
+        ];
+        let yaw = 0.0f32;
+        let pitch = PITCH_DEG.to_radians();
+        let forward = forward_from_ypr(yaw, pitch);
+        let right = norm3(cross3([0.0, 1.0, 0.0], forward));
+        let up = cross3(forward, right);
+        let tan_y = (self.fov_y_rad * 0.5).tan();
+        let tan_x = tan_y * (LOGICAL.0 as f32 / LOGICAL.1 as f32);
+        if !(tan_y.is_finite() && tan_y > 0.0) {
+            return None;
+        }
+        let corners = [
+            [bmin[0], bmin[1], bmin[2]],
+            [bmin[0], bmin[1], bmax[2]],
+            [bmin[0], bmax[1], bmin[2]],
+            [bmin[0], bmax[1], bmax[2]],
+            [bmax[0], bmin[1], bmin[2]],
+            [bmax[0], bmin[1], bmax[2]],
+            [bmax[0], bmax[1], bmin[2]],
+            [bmax[0], bmax[1], bmax[2]],
+        ];
+        // 深度 = d + rz（eye = target − d·forward）；要求 |r| ≤ margin·tan·(d + rz)
+        // → d ≥ |r| / (margin·tan) − rz。取 8 个角的最大值。
+        let mut dist = 0.0f32;
+        for c in corners {
+            let d = [c[0] - target[0], c[1] - target[1], c[2] - target[2]];
+            let rx = dot3(d, right).abs();
+            let ry = dot3(d, up).abs();
+            let rz = dot3(d, forward);
+            dist = dist.max(rx / (M2WATCH_NDC_MARGIN * tan_x) - rz);
+            dist = dist.max(ry / (M2WATCH_NDC_MARGIN * tan_y) - rz);
+        }
+        let max_dist = self.cam1.max.min(self.cam2.max);
+        if !dist.is_finite() || dist <= 0.0 {
+            return None;
+        }
+        dist = dist.clamp((self.near * 4.0).min(max_dist), max_dist);
+
+        // 两套相机都给同一机位（`--camera cam2` 时也生效）；不切换 active，不改正式默认值。
+        self.cam1.yaw = yaw;
+        self.cam1.pitch = pitch;
+        self.cam1.dist = dist;
+        self.cam1.target = target;
+        self.cam2.yaw = yaw;
+        self.cam2.pitch = pitch;
+        self.cam2.dist = dist;
+        self.cam2.target = target;
+        self.rebuild_camera();
+
+        let mut ndc_bounds = [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for c in corners {
+            let p = project_world_point(&self.camera, c, LOGICAL)?;
+            ndc_bounds[0] = ndc_bounds[0].min(p.ndc_x);
+            ndc_bounds[1] = ndc_bounds[1].max(p.ndc_x);
+            ndc_bounds[2] = ndc_bounds[2].min(p.ndc_y);
+            ndc_bounds[3] = ndc_bounds[3].max(p.ndc_y);
+        }
+        let screen_bounds = [
+            (ndc_bounds[0] * 0.5 + 0.5) * LOGICAL.0 as f32,
+            (0.5 - ndc_bounds[3] * 0.5) * LOGICAL.1 as f32,
+            (ndc_bounds[1] * 0.5 + 0.5) * LOGICAL.0 as f32,
+            (0.5 - ndc_bounds[2] * 0.5) * LOGICAL.1 as f32,
+        ];
+        Some(M2WatchView {
+            watcher_before,
+            watcher_after,
+            target_pos,
+            target,
+            yaw,
+            pitch,
+            dist,
+            ndc_bounds,
+            screen_bounds,
+            watcher_display,
+            target_display,
+        })
+    }
+
+    /// 单个实例（模型顶点 × 世界矩阵）的世界 AABB。仅 debug-tools 的 m2watch 用。
+    #[cfg(feature = "debug-tools")]
+    fn debug_instance_world_bounds(&self, idx: usize) -> Option<([f32; 3], [f32; 3])> {
+        let inst = self.instances.get(idx)?;
+        let model = self.models.get(inst.model)?;
+        let mut mn = [f32::INFINITY; 3];
+        let mut mx = [f32::NEG_INFINITY; 3];
+        let mut any = false;
+        for part in &model.parts {
+            for v in &part.vertices {
+                let p = inst.world.transform_point(v.position);
+                if !p.iter().all(|x| x.is_finite()) {
+                    continue;
+                }
+                any = true;
+                for a in 0..3 {
+                    mn[a] = mn[a].min(p[a]);
+                    mx[a] = mx[a].max(p[a]);
+                }
+            }
+        }
+        if any && mn.iter().all(|x| x.is_finite()) && mx.iter().all(|x| x.is_finite()) {
+            Some((mn, mx))
+        } else {
+            None
+        }
+    }
+
     fn upload(&mut self, renderer: &mut Renderer) -> Result<(), String> {
         if self.uploaded {
             return Ok(());
@@ -1679,5 +1883,108 @@ mod tests {
         assert!(textures.contains_key(SPACE_PLANET_KEY) && !textures.contains_key(SPACE_FLARE_KEY));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("frea_01") && warnings[0].contains("禁用"), "{warnings:?}");
+    }
+
+    /// `--cam-script m2watch`（docs/219）：3D MU101 挪到 3D MU201 旁 1500 后，机位同时容纳两舰，
+    /// 两套相机都设同一机位、不切换 active；两舰中心分居屏幕左右、各自在画面内。
+    #[test]
+    #[cfg(feature = "debug-tools")]
+    fn m2watch_view_moves_mu101_next_to_mu201_and_frames_both() {
+        let assets = Assets::open_default().expect("真实资产");
+        let mut r = SlgReal3d::load(&assets, 0x0111, false).expect("mp01_1_1 真实 3D 加载");
+        let idx = |r: &SlgReal3d, id: &str| {
+            r.instances
+                .iter()
+                .position(|i| !i.is_background && i.unit_id == id)
+                .unwrap_or_else(|| panic!("缺 3D 实例 {id}"))
+        };
+        let wi = idx(&r, "MU101");
+        let ti = idx(&r, "MU201");
+        let mut watcher_rot_before = r.instances[wi].world;
+        let mu201_world_before = r.instances[ti].world;
+        let mu201_before = mu201_world_before.transform_point([0.0; 3]);
+        let view = r.debug_frame_m2watch("MU101", "MU201", 1500.0).expect("m2watch 机位");
+        // ① MU201 未被挪动（真实 ENEMY01 au 帧），MU101 从 GA002 挪到 MU201 + (1500,0,0)。
+        assert_eq!(r.instances[ti].world, mu201_world_before, "MU201 实例不得改动");
+        assert!((view.target_pos[0] - mu201_before[0]).abs() < 1e-3);
+        assert_eq!(view.watcher_display, "GA002", "MU101 的 au 帧显示名");
+        assert_eq!(view.target_display, "ENEMY01", "MU201 的 au 帧显示名");
+        assert!((view.watcher_before[0] - 2800.0).abs() < 1.0, "{:?}", view.watcher_before);
+        assert!((view.watcher_before[1] - 600.0).abs() < 1.0, "{:?}", view.watcher_before);
+        assert!((view.watcher_before[2] + 6800.0).abs() < 1.0, "{:?}", view.watcher_before);
+        assert!((view.watcher_after[0] - (view.target_pos[0] + 1500.0)).abs() < 1e-3);
+        assert!((view.watcher_after[1] - view.target_pos[1]).abs() < 1e-3);
+        assert!((view.watcher_after[2] - view.target_pos[2]).abs() < 1e-3);
+        let mu101_after = r.instances[wi].world.transform_point([0.0; 3]);
+        for a in 0..3 {
+            assert!((mu101_after[a] - view.watcher_after[a]).abs() < 1e-2, "{mu101_after:?} vs {:?}", view.watcher_after);
+        }
+        // 只平移：左上 3×3 旋转/缩放不变（最后一行改了平移）。
+        watcher_rot_before.rows[3] = r.instances[wi].world.rows[3];
+        assert_eq!(watcher_rot_before, r.instances[wi].world, "只改 MU101 平移，不动旋转");
+        let gap = len3([
+            view.watcher_after[0] - view.target_pos[0],
+            view.watcher_after[1] - view.target_pos[1],
+            view.watcher_after[2] - view.target_pos[2],
+        ]);
+        assert!((gap - 1500.0).abs() < 0.01, "两舰 3D 间距应为 1500：{gap}");
+
+        // ② 相机：yaw=0（+X 水平）、pitch=-16°；active 仍是 cam1；cam2 也写入同一机位。
+        let (yaw, pitch, dist, target) = r.camera_pose();
+        assert_eq!(yaw, 0.0);
+        assert!((pitch + 16f32.to_radians()).abs() < 1e-6, "pitch={pitch}");
+        assert!(!r.camera_is_cam2(), "m2watch 不切换 active 相机");
+        assert_eq!(target, view.target);
+        assert!((dist - view.dist).abs() < 1e-4);
+        assert!((r.cam2.yaw - view.yaw).abs() < 1e-6 && (r.cam2.pitch - view.pitch).abs() < 1e-6);
+        assert!((r.cam2.dist - view.dist).abs() < 1e-4 && r.cam2.target == view.target);
+        assert!((r.cam1.min - 100.0).abs() < 1e-6 && (r.cam2.min - 30000.0).abs() < 1e-6, "min 不改");
+        // 两舰世界 AABB 8 个角都在 NDC 边距 0.86 内 → 完整在 640×480 画面内。
+        assert!(
+            view.ndc_bounds[0] >= -0.861 && view.ndc_bounds[1] <= 0.861,
+            "水平 NDC 越界：{:?}",
+            view.ndc_bounds
+        );
+        assert!(
+            view.ndc_bounds[2] >= -0.861 && view.ndc_bounds[3] <= 0.861,
+            "垂直 NDC 越界：{:?}",
+            view.ndc_bounds
+        );
+        assert!(view.screen_bounds[0] >= 0.0 && view.screen_bounds[2] <= 640.0, "{:?}", view.screen_bounds);
+        assert!(view.screen_bounds[1] >= 0.0 && view.screen_bounds[3] <= 480.0, "{:?}", view.screen_bounds);
+        let bw = view.screen_bounds[2] - view.screen_bounds[0];
+        let bh = view.screen_bounds[3] - view.screen_bounds[1];
+        assert!(bw > 400.0 && bw < 620.0, "两舰应占满大半屏宽且不出画：{bw}（{:?}）", view.screen_bounds);
+        assert!(bh > 20.0, "两舰应有可见高度：{bh}");
+
+        // ③ 两舰中心投影分居屏幕左右、都在画面内（MU201 左、MU101 右），且各自模型尺寸非零。
+        let p201 = project_world_point(&r.camera, view.target_pos, (640, 480)).expect("MU201 投影");
+        let p101 = project_world_point(&r.camera, view.watcher_after, (640, 480)).expect("MU101 投影");
+        assert!(p201.screen_x < 320.0 && p101.screen_x > 320.0, "MU201 x={} MU101 x={}", p201.screen_x, p101.screen_x);
+        assert!((p201.screen_y - 240.0).abs() < 1.0 && (p101.screen_y - 240.0).abs() < 1.0);
+        assert!((p101.screen_x - p201.screen_x) > 350.0, "两舰水平间距应足够大：{}", p101.screen_x - p201.screen_x);
+        // 单舰包围盒（MU101）在屏内且至少几十像素宽。
+        let (a101min, a101max) = r.debug_instance_world_bounds(wi).unwrap();
+        let (a201min, a201max) = r.debug_instance_world_bounds(ti).unwrap();
+        eprintln!(
+            "[m2watch] 机位 target={:?} yaw=0 pitch=-16° d={:.1}；NDC={:?} 屏幕包围盒={:?}；MU101 AABB={:?}..{:?}；MU201 AABB={:?}..{:?}",
+            view.target, view.dist, view.ndc_bounds, view.screen_bounds, a101min, a101max, a201min, a201max
+        );
+
+        // ④ `--camera cam2`：active 仍是 cam2（不切回 cam1），也被设到同一观测机位。
+        let mut r2 = SlgReal3d::load(&assets, 0x0111, true).expect("cam2 真实 3D 加载");
+        assert!(r2.camera_is_cam2());
+        let v2 = r2.debug_frame_m2watch("MU101", "MU201", 1500.0).expect("cam2 m2watch 机位");
+        assert!(r2.camera_is_cam2(), "m2watch 不改 active 相机选择");
+        let (y2, p2, d2, t2) = r2.camera_pose();
+        assert!(y2.abs() < 1e-6 && (p2 - v2.pitch).abs() < 1e-6 && (d2 - v2.dist).abs() < 1e-4 && t2 == v2.target);
+        assert!(v2.ndc_bounds[1] <= 0.861 && v2.ndc_bounds[0] >= -0.861, "{:?}", v2.ndc_bounds);
+
+        // ⑤ 缺实例/非法 gap → None，且不在中途 panic。
+        let mut r3 = SlgReal3d::load(&assets, 0x0111, false).expect("mp01_1_1 真实 3D 加载");
+        let pose_before = r3.camera_pose();
+        assert!(r3.debug_frame_m2watch("MU999", "MU201", 1500.0).is_none());
+        assert!(r3.debug_frame_m2watch("MU101", "MU201", 0.0).is_none());
+        assert_eq!(r3.camera_pose(), pose_before, "缺实例时不动相机");
     }
 }

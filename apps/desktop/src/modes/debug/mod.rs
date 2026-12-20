@@ -220,7 +220,7 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
     Subcommand {
         name: "slg",
         aliases: &[],
-        args: "[--payload HEX] [--auto confirm|click|esc|none] [--expect advance|result|gameover|any] [--max-frames N] [--camera cam1|cam2] [--cam-script orbit|zoom|drag|pan|toggle|numpadpan|numpadzoom|hoverbtn|hoverpad|draghold|beamtest|lowfuel|hoverslot|hpstates|hpstateshover|collapse|collapseexpand|collapseaway|cambutton|cambuttontwice|ratgreen|horizon]",
+        args: "[--payload HEX] [--auto confirm|click|esc|none] [--expect advance|result|gameover|any] [--max-frames N] [--camera cam1|cam2] [--cam-script orbit|zoom|drag|pan|toggle|numpadpan|numpadzoom|hoverbtn|hoverpad|draghold|beamtest|lowfuel|hoverslot|hpstates|hpstateshover|collapse|collapseexpand|collapseaway|cambutton|cambuttontwice|ratgreen|horizon|m2watch]",
         lines: &[
             "开真窗口（640×480 GPU）直接起 SLG 场景：自动注入输入 + GA_SHOT_DIR 回读截图 + 退出码",
             "  代理/CI 自测用：不需要人手工读档；payload=0x0111 默认 auto=confirm expect=advance（约 9.5s 全歼回 ADV）",
@@ -229,8 +229,9 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
             "  --expect OUTCOME  advance|result|gameover|any；不符合则退出码 1（默认按 auto/payload 推断）",
             "  --max-frames N    上限（默认 3600 渲染帧，每帧固定 1/60s 模拟）；超时退出码 1",
             "  --camera MODE     cam1（默认）=原版首帧最小实现固定机位；cam2=调试用 cam2 初值公式（docs/182 §6.2，看全场景小行星；不是原版首帧/正式相机控制）",
-            "  --cam-script S    （相机输入真机自测）orbit=8×Left+2×Up（方向键旋转）；zoom=50×Wheel 向下（拉远到 ~51k）；drag=在 pgcpad1 按住拖动旋转；pan=在 pgcpad0 按住拖动平移；toggle=SlgKey(0x43) 按 C 切 cam2；numpadpan=2×小键盘2 + 2×小键盘4（SlgKey 0x62/0x64 平移）；numpadzoom=20×小键盘−（SlgKey 0x6D 拉远）；hoverbtn=PointerMove(385,460) 悬停 pgcbt06；hoverpad=PointerMove(288,452) 悬停 pgcpad1；draghold=PointerDown+Move 后保持按住到 frame 12（截图 02 见 L 态）；horizon=7×Down（cam2 初值 pitch 0.35π→≈−0.0204 rad 地平线）+14×Wheel(+1)（d 119999→min 30000，进入 far=188100 内看到 planet_01/frea_01；建议配 --camera cam2）；默认空=none",
+            "  --cam-script S    （相机输入真机自测）orbit=8×Left+2×Up（方向键旋转）；zoom=50×Wheel 向下（拉远到 ~51k）；drag=在 pgcpad1 按住拖动旋转；pan=在 pgcpad0 按住拖动平移；toggle=SlgKey(0x43) 按 C 切 cam2；numpadpan=2×小键盘2 + 2×小键盘4（SlgKey 0x62/0x64 平移）；numpadzoom=20×小键盘−（SlgKey 0x6D 拉远）；hoverbtn=PointerMove(385,460) 悬停 pgcbt06；hoverpad=PointerMove(288,452) 悬停 pgcpad1；draghold=PointerDown+Move 后保持按住到 frame 12（截图 02 见 L 态）；horizon=7×Down（cam2 初值 pitch 0.35π→≈−0.0204 rad 地平线）+14×Wheel(+1)（d 119999→min 30000，进入 far=188100 内看到 planet_01/frea_01；建议配 --camera cam2）；m2watch=只用于 0x0111：frame 3 先 debug_beam_test()（M1 判定用 MU101→MU201 旁 1500、只给 MU101 下令），再把 3D 的 MU101 实例挪到 MU201 旁 1500 并把 cam1/cam2 调到同时容纳两舰的观测机位；约 0.02/1.02/3.05/4.08s 额外截 4 张（见下）；默认空=none",
             "  截图（需 GA_SHOT_DIR 环境变量）：slg_<payload>_01_waiting / 02_after_command / 03_mid / 04_verdict / 05_finished；",
+            "    --cam-script m2watch 另外多存 4 张：slg_<payload>_m2watch_01_launch / 02_slot1_request / 03_slot0_hit / 04_slot1_kill（既有 5 张不变；建议 --max-frames 650 --expect gameover）；",
             "    #26=ON 时另有 result_01_resting / result_02_fading / result_03_done（GPU 回读 PNG，同一路径与 adv/title 相同）",
             "  例：GA_SHOT_DIR=target/slg_shots target/release/desktop.exe --debug slg --payload 0x0111",
         ],

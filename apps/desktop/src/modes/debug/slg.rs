@@ -21,6 +21,7 @@
 //!   同一个沙箱命令就是逐帧截图对照的入口。
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -42,6 +43,111 @@ const RESULT_REST_FRAME: u64 = 78;
 const RESULT_CANCEL_FRAME: u64 = 86;
 /// 结算画面淡出中途截图（Cancel 后 24 帧 ≈ 69+24=93，fade_out=118 之前）。
 const RESULT_FADE_SHOT_FRAME: u64 = RESULT_CANCEL_FRAME + 24;
+
+/// docs/219：`--cam-script m2watch` 的额外关键时刻截图（既有 5 张照旧生成，这 4 张只在该脚本下多存）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum M2WatchShot {
+    /// 01：槽 0 已发射（开火首 tick 后，战斗约 0.02s）。
+    Launch,
+    /// 02：开火持续 >1.0s → 槽 1 请求 + 第二笔燃料（战斗约 1.02s）。
+    Slot1Request,
+    /// 03：槽 0 命中后（HP 30000→16001；战斗约 3.05s）。
+    Slot0Hit,
+    /// 04：槽 1 命中击毁后（HP 16001→0、MU201 消失；战斗约 4.08s）。
+    Slot1Kill,
+}
+
+impl M2WatchShot {
+    const COUNT: usize = 4;
+    const ALL: [M2WatchShot; Self::COUNT] = [
+        M2WatchShot::Launch,
+        M2WatchShot::Slot1Request,
+        M2WatchShot::Slot0Hit,
+        M2WatchShot::Slot1Kill,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Launch => 0,
+            Self::Slot1Request => 1,
+            Self::Slot0Hit => 2,
+            Self::Slot1Kill => 3,
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Launch => "01_launch",
+            Self::Slot1Request => "02_slot1_request",
+            Self::Slot0Hit => "03_slot0_hit",
+            Self::Slot1Kill => "04_slot1_kill",
+        }
+    }
+
+    /// 额外截图文件名：`slg_0111_m2watch_01_launch.png` …（既有 `slg_0111_01_waiting.png` 等不动）。
+    fn file(self, payload: u16) -> String {
+        format!("slg_{payload:04x}_m2watch_{}.png", self.suffix())
+    }
+}
+
+/// `m2watch` 触发判定用到的 MU101 0x1002 状态快照（`SlgScene::units()` 的 `combat` 字段）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct M2WatchCombat {
+    beam_shots: u32,
+    beam_window_closed: bool,
+    beam_slot1_requested: bool,
+    beam_hit_done: bool,
+    beam_slot1_hit_done: bool,
+}
+
+impl M2WatchCombat {
+    fn from_scene(scene: &SlgScene) -> Option<Self> {
+        let c = scene
+            .units()
+            .iter()
+            .find(|u| u.mu_id == "MU101")
+            .and_then(|u| u.combat.as_ref())?;
+        Some(Self {
+            beam_shots: c.beam_shots,
+            beam_window_closed: c.beam_window_closed,
+            beam_slot1_requested: c.beam_slot1_requested,
+            beam_hit_done: c.beam_hit_done,
+            beam_slot1_hit_done: c.beam_slot1_hit_done,
+        })
+    }
+}
+
+/// 返回本帧新到时的 `m2watch` 额外截图（按 `ALL` 顺序）。条件是「真实 0x1002 状态事件 + 战斗时间下界」：
+/// 事件没发生绝不提前截；`ended`（已判定、`battle_elapsed` 不再增长）时把事件已发生但还没截的补入队，
+/// 防止已判定后时间阈值永远到不了而漏图。
+fn m2watch_due(
+    done: &[bool; M2WatchShot::COUNT],
+    elapsed: f32,
+    ended: bool,
+    combat: Option<M2WatchCombat>,
+) -> Vec<M2WatchShot> {
+    let Some(c) = combat else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (i, shot) in M2WatchShot::ALL.into_iter().enumerate() {
+        if done[i] {
+            continue;
+        }
+        let due = match shot {
+            M2WatchShot::Launch => c.beam_shots >= 1 && (ended || elapsed >= 0.02),
+            M2WatchShot::Slot1Request => {
+                c.beam_window_closed && c.beam_slot1_requested && (ended || elapsed >= 1.02)
+            }
+            M2WatchShot::Slot0Hit => c.beam_hit_done && (ended || elapsed >= 3.04),
+            M2WatchShot::Slot1Kill => c.beam_slot1_hit_done && (ended || elapsed >= 4.05),
+        };
+        if due {
+            out.push(shot);
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutoInput {
@@ -173,8 +279,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" => low,
-            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/none，拿到 {raw:?}")),
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" | "m2watch" => low,
+            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/none，拿到 {raw:?}")),
             }
         }
     };
@@ -236,8 +342,9 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "cambuttontwice" => "cambuttontwice",
         "ratgreen" => "ratgreen",
         "horizon" => "horizon",
+        "m2watch" => "m2watch",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
@@ -266,6 +373,10 @@ struct Sandbox {
     collapse_away_pending: bool,
     /// docs/207：cambuttontwice 在 frame 3 点击 pgcbt02 → cam2 后，frame 24 再点同一按钮 → 回 cam1。
     cambutton_twice_pending: bool,
+    /// docs/219：`--cam-script m2watch` 的四个额外截图是否已入队（见 [`M2WatchShot`]）。
+    m2watch_done: [bool; M2WatchShot::COUNT],
+    /// docs/219：`m2watch` 额外截图队列。既有截图 `pending_shot` 占用时在此等待（不丢图、不改既有图时序）。
+    m2watch_queue: VecDeque<M2WatchShot>,
     phase: Phase,
     scene: Option<SlgScene>,
     result: Option<SlgResultScene>,
@@ -315,6 +426,8 @@ impl Sandbox {
             collapse_expand_pending: false,
             collapse_away_pending: false,
             cambutton_twice_pending: false,
+            m2watch_done: [false; M2WatchShot::COUNT],
+            m2watch_queue: VecDeque::new(),
             phase: Phase::Slg,
             scene: None,
             result: None,
@@ -358,6 +471,8 @@ impl Sandbox {
             collapse_expand_pending: false,
             collapse_away_pending: false,
             cambutton_twice_pending: false,
+            m2watch_done: [false; M2WatchShot::COUNT],
+            m2watch_queue: VecDeque::new(),
             phase: Phase::Done,
             scene: None,
             result: None,
@@ -418,6 +533,19 @@ impl Sandbox {
                 println!("[slg-sandbox] 截图写盘失败：{e}");
                 false
             }
+        }
+    }
+
+    /// `--cam-script m2watch`：把队列里最前面的额外截图发出（`pending_shot` 一次只能有一个；
+    /// 被既有 5 张的 pending 占用时继续等下一帧，不覆盖、不丢图）。
+    fn m2watch_pump(&mut self, renderer: &mut Renderer) {
+        if self.cam_script != "m2watch" || self.pending_shot.is_some() {
+            return;
+        }
+        if let Some(shot) = self.m2watch_queue.pop_front() {
+            let name = shot.file(self.payload);
+            println!("[slg-sandbox] m2watch 额外截图 → {name}");
+            self.request_shot(renderer, name);
         }
     }
 
@@ -484,6 +612,8 @@ impl Sandbox {
     fn frame(&mut self, renderer: &mut Renderer) -> (Vec<SpriteDraw>, bool) {
         // 1) 先取回上一帧请求的截图（若没有 pending 直接返回 false）。
         let _ = self.flush_shot(renderer);
+        // 1b) `m2watch` 额外截图队列：pending 空出来就发下一张（Phase::Done 等最后一张时也走这里）。
+        self.m2watch_pump(renderer);
 
         if let Some(msg) = &self.failed {
             println!("[slg-sandbox] FAIL: {msg}");
@@ -634,6 +764,16 @@ impl Sandbox {
                                 evs.push(InputEvent::Wheel { delta: 1 });
                             }
                         }
+                        "m2watch" => {
+                            // docs/219：M2 0x1002 两槽命中真机观察（仅 debug）。先走既有 debug_beam_test()
+                            // （把 M1 判定用的 MU101 挪到 MU201 旁 1500、只给它下令），再把 3D 的 MU101
+                            // 实例也挪到 MU201 旁并把 cam1/cam2 调到同时容纳两舰的观测机位；
+                            // 不注入任何 InputEvent，后续仍由既有自动 Confirm（frame 4）开打。
+                            if let Some(scene) = self.scene.as_mut() {
+                                scene.debug_beam_test();
+                                scene.debug_m2watch_view();
+                            }
+                        }
                         _ => {}
                     }
                     println!(
@@ -712,6 +852,34 @@ impl Sandbox {
                 if want_verdict {
                     self.shot_verdict = true;
                     self.request_shot(renderer, format!("slg_{:04x}_04_verdict.png", self.payload));
+                }
+                // docs/219：`--cam-script m2watch` 的四个额外关键时刻（按真实 0x1002 状态 + battle_elapsed 触发）。
+                // 放在既有截图请求之后：既有 5 张/其它脚本的时序不变；`pending_shot` 被占时入队等下一帧。
+                if self.cam_script == "m2watch" {
+                    let mut due: Vec<(M2WatchShot, f32, i64, bool)> = Vec::new();
+                    if let Some(scene) = self.scene.as_ref() {
+                        let elapsed = scene.battle_elapsed();
+                        let ended = scene.last_code().is_some();
+                        let combat = M2WatchCombat::from_scene(scene);
+                        let (hp201, alive201) = scene
+                            .units()
+                            .iter()
+                            .find(|u| u.mu_id == "MU201")
+                            .map(|u| (u.hp, u.alive))
+                            .unwrap_or((-1, false));
+                        for shot in m2watch_due(&self.m2watch_done, elapsed, ended, combat) {
+                            due.push((shot, elapsed, hp201, alive201));
+                        }
+                    }
+                    for (shot, elapsed, hp201, alive201) in due {
+                        self.m2watch_done[shot.index()] = true;
+                        println!(
+                            "[slg-sandbox] m2watch 时点 {}：battle_elapsed={elapsed:.3}s MU201 HP={hp201} alive={alive201}（入队）",
+                            shot.suffix()
+                        );
+                        self.m2watch_queue.push_back(shot);
+                    }
+                    self.m2watch_pump(renderer);
                 }
                 // 取 outcome（可能在上一段 tick 形成）。
                 let out = self.scene.as_mut().and_then(|s| s.take_outcome());
@@ -1055,5 +1223,108 @@ mod tests {
         }
         let bad_script: Vec<String> = ["--cam-script", "spin"].iter().map(|s| s.to_string()).collect();
         assert!(parse(&bad_script).is_err());
+    }
+
+    /// docs/219：`--cam-script m2watch` 被解析/运行入口接受（拒绝列表不受影响）。
+    #[test]
+    fn m2watch_cam_script_parses() {
+        let args: Vec<String> = ["--cam-script", "m2watch"].iter().map(|s| s.to_string()).collect();
+        match parse(&args).unwrap() {
+            DebugCmd::SlgSandbox { cam_script, .. } => assert_eq!(cam_script, "m2watch"),
+            other => panic!("unexpected {other:?}"),
+        }
+        let upper: Vec<String> = ["--cam-script", "M2Watch"].iter().map(|s| s.to_string()).collect();
+        match parse(&upper).unwrap() {
+            DebugCmd::SlgSandbox { cam_script, .. } => assert_eq!(cam_script, "m2watch"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// docs/219：四张额外截图的文件名后缀（既有 5 张命名不动）。
+    #[test]
+    fn m2watch_extra_shot_names() {
+        assert_eq!(M2WatchShot::Launch.file(0x0111), "slg_0111_m2watch_01_launch.png");
+        assert_eq!(M2WatchShot::Slot1Request.file(0x0111), "slg_0111_m2watch_02_slot1_request.png");
+        assert_eq!(M2WatchShot::Slot0Hit.file(0x0111), "slg_0111_m2watch_03_slot0_hit.png");
+        assert_eq!(M2WatchShot::Slot1Kill.file(0x0111), "slg_0111_m2watch_04_slot1_kill.png");
+        for (i, s) in M2WatchShot::ALL.into_iter().enumerate() {
+            assert_eq!(s.index(), i);
+        }
+        // 与既有 5 张的命名（slg_0111_01_waiting.png 等）不冲突。
+        assert!(!M2WatchShot::Launch.file(0x0111).starts_with("slg_0111_01"));
+    }
+
+    /// docs/219：额外截图只在「真实 0x1002 事件已发生 + 战斗时间下界」到达时触发；
+    /// 事件没发生不提前截；已判定（ended）时补发事件已发生但阈值未到的项；顺序固定。
+    #[test]
+    fn m2watch_due_requires_events_and_time_thresholds() {
+        let done_none = [false; M2WatchShot::COUNT];
+        let launch_only = M2WatchCombat {
+            beam_shots: 1,
+            ..Default::default()
+        };
+        // 还没开火：任何时间都不截。
+        assert!(m2watch_due(&done_none, 10.0, false, None).is_empty());
+        assert!(m2watch_due(&done_none, 10.0, false, Some(M2WatchCombat::default())).is_empty());
+        // 01：开火后、0.02s 前不截；≥0.02s 才截。
+        assert!(m2watch_due(&done_none, 0.01, false, Some(launch_only)).is_empty());
+        assert_eq!(
+            m2watch_due(&done_none, 0.02, false, Some(launch_only)),
+            vec![M2WatchShot::Launch]
+        );
+        let mut done = [false; M2WatchShot::COUNT];
+        done[M2WatchShot::Launch.index()] = true;
+        assert!(m2watch_due(&done, 0.5, false, Some(launch_only)).is_empty());
+        // 02：必须 window_closed && slot1_requested；1.02s 前不截。
+        let closed = M2WatchCombat {
+            beam_shots: 1,
+            beam_window_closed: true,
+            beam_slot1_requested: true,
+            ..Default::default()
+        };
+        assert!(m2watch_due(&done, 1.01, false, Some(closed)).is_empty());
+        assert_eq!(
+            m2watch_due(&done, 1.02, false, Some(closed)),
+            vec![M2WatchShot::Slot1Request]
+        );
+        let no_request = M2WatchCombat { beam_slot1_requested: false, ..closed };
+        assert!(m2watch_due(&done, 2.0, false, Some(no_request)).is_empty());
+        done[M2WatchShot::Slot1Request.index()] = true;
+        // 03：必须 beam_hit_done；3.04s 前不截。
+        let hit0 = M2WatchCombat { beam_hit_done: true, ..closed };
+        assert!(m2watch_due(&done, 3.03, false, Some(hit0)).is_empty());
+        assert_eq!(m2watch_due(&done, 3.04, false, Some(hit0)), vec![M2WatchShot::Slot0Hit]);
+        done[M2WatchShot::Slot0Hit.index()] = true;
+        // 04：必须 beam_slot1_hit_done；4.05s 前不截。
+        let hit1 = M2WatchCombat { beam_slot1_hit_done: true, ..hit0 };
+        assert!(m2watch_due(&done, 4.04, false, Some(hit1)).is_empty());
+        assert_eq!(m2watch_due(&done, 4.05, false, Some(hit1)), vec![M2WatchShot::Slot1Kill]);
+        done[M2WatchShot::Slot1Kill.index()] = true;
+        assert!(m2watch_due(&done, 99.0, false, Some(hit1)).is_empty(), "四项都截过后不再触发");
+        // 全部未截但事件都发生 + 时间足够 → 按文件名顺序一次全出。
+        assert_eq!(
+            m2watch_due(&done_none, 99.0, false, Some(hit1)),
+            M2WatchShot::ALL.to_vec()
+        );
+        // ended=false 时只看「事件已发生且时间阈值已到」的项：3.10s 时槽 1 尚未发生 → 不含 Slot1Kill。
+        assert_eq!(
+            m2watch_due(&done_none, 3.10, false, Some(hit0)),
+            vec![M2WatchShot::Launch, M2WatchShot::Slot1Request, M2WatchShot::Slot0Hit]
+        );
+        // 已判定（battle_elapsed 停止增长）：事件已发生但阈值没到的项补发（ended=true → 不再看时间）。
+        assert_eq!(
+            m2watch_due(&done_none, 3.10, true, Some(hit1)),
+            M2WatchShot::ALL.to_vec()
+        );
+        let mut done_until_launch = [false; M2WatchShot::COUNT];
+        done_until_launch[0] = true;
+        done_until_launch[1] = true;
+        assert_eq!(
+            m2watch_due(&done_until_launch, 0.5, true, Some(hit1.clone())),
+            vec![M2WatchShot::Slot0Hit, M2WatchShot::Slot1Kill],
+            "ended 时补发事件已发生的剩余项（顺序固定）"
+        );
+        // 没开火（beam_shots==0）时即便 ended 也不出 01。
+        assert!(m2watch_due(&done_none, 0.5, true, Some(M2WatchCombat::default())).is_empty());
     }
 }
