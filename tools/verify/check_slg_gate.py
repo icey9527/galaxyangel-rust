@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SLG 一键验收门禁（docs/196）：真机自测 + 台账 + 输入审计 + HUD 淡入单测 + 方向③。
+"""SLG 一键验收门禁（docs/196/201）：M2 真机自测 + HUD 交互自测 + 台账 + 输入审计 + HUD 淡入单测 + 方向③。
 
 用法（先构建 release）：`F:\\python311\\python.exe tools\\verify\\check_slg_gate.py`
   - 依赖 `target/release/desktop.exe`、`GA_SAVE_DIR`（默认 `D:\\ga`）。
@@ -56,6 +56,8 @@ def main() -> int:
 
     results.append(("slg_m2_beam_selftest", run_stage(
         "slg_m2_beam_selftest", [PY, "tools/verify/check_slg_m2_beam.py"])[0]))
+    results.append(("slg_hud_selftest", run_stage(
+        "slg_hud_selftest", [PY, "tools/verify/check_slg_hud.py"])[0]))
     results.append(("behavior_evidence", run_stage(
         "behavior_evidence",
         ["cargo", "test", "-p", "desktop", "--test", "behavior_evidence"])[0]))
