@@ -2266,6 +2266,16 @@ impl SlgScene {
             .collect()
     }
 
+    /// 左列快捷槽 0..5 对应 AW 单位的 `(当前 HP, 最大 HP)`（docs/202：HUD 图标 HP 三态 `_0/_1/_2/_2B`）。
+    pub(super) fn aw_slot_hps(&self) -> Vec<(i64, i64)> {
+        self.units
+            .iter()
+            .filter(|u| u.is_aw())
+            .take(6)
+            .map(|u| (u.hp, u.max_hp))
+            .collect()
+    }
+
     /// HUD 槽悬停光标 `pgusel` 的冻结门控（原版 `sub_46FBC0` L76866-76 的 `!ctx[8856]`）：
     /// 本实现中 `ctx+8856` 对应 M1 的「已判定 code（收尾中）或已 finished」冻结；等待指令不算冻结。
     pub(super) fn hud_slots_frozen(&self) -> bool {

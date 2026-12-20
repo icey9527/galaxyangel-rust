@@ -12,6 +12,8 @@
 //! `Move(...,0,30*i,2)` 相对偏移到 6 槽；条件 `q=unit+548/+544`：`q<1e-4`→em2、`q<0.25`→em1、否则隐）。
 //! **docs/198 新增**：`pgusel`（ShortCut #7，10×18 @(42,295) prio33024）——鼠标悬停占用槽时
 //! 绝对 `Move` 到 `(42,295+30*i)` 显示；未占用/离出/冻结（`ctx+8856`）时隐藏。
+//! **docs/202 新增**：ShortCut 图标 HP 阈值三态 `_1`（中血）/`_2`（低血）/`_2B`（解析失败/失效）
+//! 与各自悬停 `_1f`/`_2f`；`pgured/pgumax` `.rat` 与 PrimeObj 细血条仍未接。
 //! **未接**：`B` 禁用态（`pgcbt04B/05B/pgcpad0B`）、`pgcbt00`（点击底条后的折叠态）、`pgusel`、`pgured/pgumax`
 //! （50 帧 .rat）、`pgsrc30.rat` 源模式切换、雷达 `pgrbase` 滑入/按钮、消息窗 `pgwin/pgfwin`
 //! 与文本、动态 UnitStatus（`pguawin/pguaset/pguact` + PrimeObj HP 条）、BossMarker、整屏
@@ -47,6 +49,12 @@ pub(super) struct SlgHud {
     pub bars: Vec<HudTex>,
     /// `pgubt1_0..pgubt6_0`（每槽基础图标）。
     pub icons: Vec<HudTex>,
+    /// docs/202：HP 状态图标 `_1`（0.25<r≤0.5）、`_1f`；`_2`（r≤0.25）、`_2f`；`_2B`（解析失败/失效）。
+    pub icons_mid: Vec<HudTex>,
+    pub icons_mid_f: Vec<HudTex>,
+    pub icons_low: Vec<HudTex>,
+    pub icons_low_f: Vec<HudTex>,
+    pub icons_broken: Vec<HudTex>,
     /// ShortCut #5/#6 `pguem1`/`pguem2`（低燃料警告，9×9 @(34,309) prio33280；docs/197）。
     pub em1: Option<HudTex>,
     pub em2: Option<HudTex>,
@@ -171,6 +179,11 @@ impl SlgHud {
         // ShortCut：pgubar{i} #(109+10i)；pgubt{i+1}_0 #(100+10i)（i=0..5）。
         let mut bars = Vec::new();
         let mut icons = Vec::new();
+        let mut icons_mid: Vec<HudTex> = Vec::new();
+        let mut icons_mid_f: Vec<HudTex> = Vec::new();
+        let mut icons_low: Vec<HudTex> = Vec::new();
+        let mut icons_low_f: Vec<HudTex> = Vec::new();
+        let mut icons_broken: Vec<HudTex> = Vec::new();
         for i in 0..6u32 {
             match load_tex(assets, &table, "ShortCut", 109 + 10 * i) {
                 Ok(Some(t)) => bars.push(t),
@@ -188,6 +201,17 @@ impl SlgHud {
                 Ok(None) => warnings.push(format!("SLGF_32 [ShortCut] #{} 缺失（pgubt{}_0f 焦点态）", 101 + 10 * i, i + 1)),
                 Err(e) => warnings.push(format!("pgubt{}_0f：{e}", i + 1)),
             }
+            // docs/202：HP 状态真 T32（ShortCut 102+10i..106+10i；key 排列见 docs/185 §2.3 / slgf32_assets.tsv）。
+            let mut load_variant = |key: u32, suffix: &str, dst: &mut Vec<HudTex>| match load_tex(assets, &table, "ShortCut", key) {
+                Ok(Some(t)) => dst.push(t),
+                Ok(None) => warnings.push(format!("SLGF_32 [ShortCut] #{key} 缺失（pgubt{}{suffix}）", i + 1)),
+                Err(e) => warnings.push(format!("pgubt{}{suffix}：{e}", i + 1)),
+            };
+            load_variant(102 + 10 * i, "_1", &mut icons_mid);
+            load_variant(103 + 10 * i, "_1f", &mut icons_mid_f);
+            load_variant(104 + 10 * i, "_2", &mut icons_low);
+            load_variant(105 + 10 * i, "_2f", &mut icons_low_f);
+            load_variant(106 + 10 * i, "_2B", &mut icons_broken);
         }
         // ShortCut #5/#6 pguem1/pguem2（docs/185 §1.1/§2.3 资源；docs/197 条件）。
         let mut load_em = |key: u32, label: &str| -> Option<HudTex> {
@@ -222,6 +246,11 @@ impl SlgHud {
             digits,
             bars,
             icons,
+            icons_mid,
+            icons_mid_f,
+            icons_low,
+            icons_low_f,
+            icons_broken,
             em1,
             em2,
             pgusel,
@@ -245,6 +274,24 @@ pub(super) fn fuel_warning_level(fuel: i64, max_fuel: i64) -> Option<u8> {
         Some(1)
     } else {
         None
+    }
+}
+
+/// 快捷槽图标 HP 三态（HUD 子代理核对伪 C `sub_46E940` L76251-76461）：
+/// `r = unit+540 / unit+536`（当前 HP / 最大 HP；本实现 `Unit.hp / Unit.max_hp`）：
+/// `r > 0.5` → 0（`_0`）；`0.25 < r ≤ 0.5` → 1（`_1` 中血）；`r ≤ 0.25` → 2（`_2` 低血）；
+/// 解析失败（对象不存在/最大 HP≤0）→ 3（`_2B` 失效）。悬停时 0/1/2 分别用 `_0f/_1f/_2f`。
+pub(super) fn hp_icon_state(hp: i64, max_hp: i64) -> u8 {
+    if max_hp <= 0 || hp < 0 {
+        return 3;
+    }
+    let r = hp as f64 / max_hp as f64;
+    if r > 0.5 {
+        0
+    } else if r > 0.25 {
+        1
+    } else {
+        2
     }
 }
 
@@ -317,6 +364,18 @@ mod tests {
         let icon = &hud.icons[0];
         assert_eq!((icon.x, icon.y, icon.surface.width, icon.surface.height), (16, 291, 26, 26));
         assert_eq!((hud.bars[0].x, hud.bars[0].y), (1, 291));
+        // docs/202：HP 三态 + f + 失效 _2B 真 T32（每槽 5 张额外变体；槽0 名称/布局）。
+        for v in [&hud.icons_mid, &hud.icons_mid_f, &hud.icons_low, &hud.icons_low_f, &hud.icons_broken] {
+            assert_eq!(v.len(), 6, "warnings={:?}", hud.warnings);
+            assert_eq!((v[0].x, v[0].y, v[0].surface.width, v[0].surface.height), (16, 291, 26, 26));
+        }
+        assert_eq!(hud.icons_mid[0].name, "pgubt1_1.t32");
+        assert_eq!(hud.icons_mid_f[0].name, "pgubt1_1f.t32");
+        assert_eq!(hud.icons_low[0].name, "pgubt1_2.t32");
+        assert_eq!(hud.icons_low_f[0].name, "pgubt1_2f.t32");
+        assert_eq!(hud.icons_broken[0].name, "pgubt1_2B.t32");
+        assert_eq!(hud.icons_mid[0].priority, 33024);
+        assert_eq!(hud.icons_mid_f[0].priority, 33026);
         // 时间数字 13×20，头内 pos=(0,0)，由 render 放到 7 个槽位。
         let d0 = hud.digits[0].as_ref().expect("pgtime0");
         assert_eq!((d0.surface.width, d0.surface.height), (13, 20));
@@ -333,5 +392,17 @@ mod tests {
         assert_eq!(fuel_warning_level(10000, 10000), None, "满燃料→隐");
         assert_eq!(fuel_warning_level(8400, 10000), None, "beamtest 84%→隐");
         assert_eq!(fuel_warning_level(5, 0), None, "最大燃料 0 不显示（避免除零）");
+    }
+
+    #[test]
+    fn hp_icon_state_thresholds_match_sub_46e940() {
+        assert_eq!(hp_icon_state(30000, 30000), 0, "满血→_0");
+        assert_eq!(hp_icon_state(15001, 30000), 0, "r>0.5→_0");
+        assert_eq!(hp_icon_state(15000, 30000), 1, "r=0.5→_1（0.25<r≤0.5）");
+        assert_eq!(hp_icon_state(7501, 30000), 1, "r=0.25003→_1");
+        assert_eq!(hp_icon_state(7500, 30000), 2, "r=0.25→_2（r≤0.25）");
+        assert_eq!(hp_icon_state(0, 30000), 2, "HP 0→_2");
+        assert_eq!(hp_icon_state(100, 0), 3, "最大 HP 0→_2B");
+        assert_eq!(hp_icon_state(-1, 30000), 3, "负 HP/异常→_2B");
     }
 }

@@ -316,9 +316,20 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
         layers.push((t.priority, seq, t.x, t.y, t));
         seq += 1;
     }
+    // docs/202：ShortCut 每槽图标按单位 HP 比例三态（sub_46E940 L76251-76461）：
+    // r>0.5→_0；0.25<r≤0.5→_1（中血）；r≤0.25→_2（低血）；解析失败/最大HP≤0→_2B（失效）。
+    // 悬停占用槽时对应 `_0f/_1f/_2f`（_2B 无 f）。pgured/pgumax .rat 与 PrimeObj 细血条仍后置。
+    let slot_hps = scene.aw_slot_hps();
     for i in 0..hud.icons.len().min(aw_slots) {
-        let t = &hud.icons[i];
-        let chosen = if hit(t) { state_tex(t, "f").unwrap_or(t) } else { t };
+        let state = slot_hps.get(i).map(|&(hp, max_hp)| super::hud::hp_icon_state(hp, max_hp)).unwrap_or(3);
+        let base = match state {
+            0 => hud.icons.get(i),
+            1 => hud.icons_mid.get(i),
+            2 => hud.icons_low.get(i),
+            _ => hud.icons_broken.get(i),
+        };
+        let Some(t) = base else { continue };
+        let chosen = if hit(&hud.icons[i]) { state_tex(t, "f").unwrap_or(t) } else { t };
         layers.push((chosen.priority, seq, chosen.x, chosen.y, chosen));
         seq += 1;
     }
