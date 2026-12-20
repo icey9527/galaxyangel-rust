@@ -173,8 +173,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" => low,
-            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/none，拿到 {raw:?}")),
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" => low,
+            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/none，拿到 {raw:?}")),
             }
         }
     };
@@ -227,8 +227,10 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "beamtest" => "beamtest",
         "lowfuel" => "lowfuel",
         "hoverslot" => "hoverslot",
+        "hpstates" => "hpstates",
+        "hpstateshover" => "hpstateshover",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
@@ -548,6 +550,19 @@ impl Sandbox {
                             if let Some(scene) = self.scene.as_mut() {
                                 scene.debug_low_fuel();
                             }
+                        }
+                        "hpstates" => {
+                            // docs/203：仅调 MU100/MU101/MU102 的 HP 字段显示 _1/_2/_2B（不悬停）。
+                            if let Some(scene) = self.scene.as_mut() {
+                                scene.debug_hp_states();
+                            }
+                        }
+                        "hpstateshover" => {
+                            // docs/203：同样三态，并悬停占用槽 0（MU100 中血 → _1f + pgusel）。
+                            if let Some(scene) = self.scene.as_mut() {
+                                scene.debug_hp_states();
+                            }
+                            evs.push(InputEvent::PointerMove { x: 25.0, y: 305.0 });
                         }
                         _ => {}
                     }

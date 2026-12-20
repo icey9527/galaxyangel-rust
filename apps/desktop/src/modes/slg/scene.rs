@@ -1832,6 +1832,39 @@ impl SlgScene {
         }
     }
 
+    /// docs/203：`--cam-script hpstates` / `hpstateshover` 真机验证 ShortCut 图标 HP 三态
+    /// `_1`（中血）/`_2`（低血）/`_2B`（失效）与悬停 `_1f`（仅 debug 改 MU100..MU102 的 HP 字段，
+    /// 不改 SP/燃料/AI/规则；MU102 仅把 max_hp 置 0 触发 _2B，当前 HP 仍 30000、alive 不变）。
+    #[cfg(feature = "debug-tools")]
+    pub fn debug_hp_states(&mut self) {
+        let mut changes: Vec<(String, i64, i64, &'static str)> = Vec::new();
+        for u in self.units.iter_mut() {
+            if u.mu_id == "MU100" && u.max_hp > 0 {
+                let old = (u.hp, u.max_hp);
+                u.hp = (u.max_hp * 40) / 100; // 0.40 → 0.25<r≤0.5 → _1 中血（黄）
+                changes.push((u.mu_id.clone(), old.0, u.max_hp, "40% → _1 中血（悬停 _1f）"));
+            } else if u.mu_id == "MU101" && u.max_hp > 0 {
+                let old = (u.hp, u.max_hp);
+                u.hp = (u.max_hp * 10) / 100; // 0.10 → r≤0.25 → _2 低血（红）
+                changes.push((u.mu_id.clone(), old.0, u.max_hp, "10% → _2 低血"));
+            } else if u.mu_id == "MU102" {
+                let old = (u.hp, u.max_hp);
+                u.max_hp = 0; // 最大 HP=0 → hp_icon_state=3 → _2B 失效（不改当前 HP/alive）
+                changes.push((u.mu_id.clone(), old.0, old.1, "最大HP=0 → _2B 失效（当前HP保留、不改alive）"));
+            }
+        }
+        for (mu, old_hp, max_or_old_max, why) in changes {
+            let line = if mu == "MU102" {
+                format!("[HUD-调试] {mu} 当前HP {old_hp}、最大HP {max_or_old_max}→0（{why}；仅 --cam-script hpstates/hpstateshover，用于真机验证 ShortCut 图标 HP 三态 _1/_2/_2B，不改战斗规则）")
+            } else {
+                let hp_now = self.units.iter().find(|u| u.mu_id == mu).map(|u| u.hp).unwrap_or(0);
+                format!("[HUD-调试] {mu} HP {old_hp}→{hp_now}/{max_or_old_max}（{why}；仅 --cam-script hpstates/hpstateshover，用于真机验证 ShortCut 图标 HP 三态，不改战斗规则）")
+            };
+            self.push_log(line.clone());
+            println!("[SLG] {line}");
+        }
+    }
+
     ///
     /// 原版 0x1002 需先移动进入 `Q+316<d<Q+312`（1000..4000）；M1 单位静止且出生距离 >10000，
     /// 正常对局第一版永不满足门控。本调试方法把 MU101 移到 MU201 旁 1500（真实区间内），
