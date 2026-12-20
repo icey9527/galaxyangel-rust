@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""SLG 真实 HUD 交互自测（docs/197/198/202/203）：pguem1/2 低燃料警告 + pgusel 占用槽悬停光标
-+ HP 三态探针 hpstates/hpstateshover（_1 中血 / _2 低血 / _2B 失效 / _1f 悬停）。
+"""SLG 真实 HUD 交互自测（docs/197/198/202/203/204）：pguem1/2 低燃料警告 + pgusel 占用槽悬停光标
++ HP 三态探针 hpstates/hpstateshover（_1 中血 / _2 低血 / _2B 失效 / _1f 悬停）
++ Console 底条折叠 collapse / 折叠再展开 collapseexpand（pgcbt00/00f、pgcbt01f、200ms 淡出淡入）。
 
 用 release exe 真窗跑两条 debug cam-script 路线，解析日志并比对像素哈希：
   1) lowfuel：MU102 燃料 20%（→pguem1 黄 E）、MU103 燃料 0（→pguem2 红 E）；
   2) hoverslot：鼠标悬停槽 0（MU100）→ pgubt1_0f 焦点态 + pgusel@(42,295)；冻结后 pgusel 消失。
   3) hpstates（docs/203）：MU100 80% 受击后 _1 黄、MU101 10% _2 红、MU102 maxHP=0 _2B 深蓝、其余 _0；
   4) hpstateshover：同上三态 + 悬停槽0 → _1f（黄/白）+ pgusel；冻结后仅 _1f。
-四条都跑默认 0111 `--auto confirm --expect advance`：前两条应 PASS Advance frames=857 shots=5，
+  5) collapse（docs/204）：悬停/点击展开底条 pgcbt01 → after_command 半透明淡出（仅控制台区）、
+     mid/verdict 折叠只剩 pgcbt00f（206×8@(217,472)），战斗仍由随后 auto confirm 开打；
+  6) collapseexpand：frame3 折叠、frame24 点击折叠底条 pgcbt00 → 重新展开；mid 恢复控制台（底条 pgcbt01f）。
+六条都跑默认 0111 `--auto confirm --expect advance`：前两条、5/6 应 PASS Advance frames=857 shots=5，
 后两条（HP 调试改字段）应 PASS Advance frames=407 shots=5，exit 0。
 用法：`F:\\python311\\python.exe tools\\verify\\check_slg_hud.py`（先构建 release）。
 输出：`_tmp/slg_hud_selftest/{lowfuel,hoverslot}/`（png）与 `*.log`；退出码 0=全过。
@@ -132,6 +136,34 @@ def main() -> int:
     expect_hash(h, "slg_0111_03_mid.png", "4E2A431CA764B00E")
     expect_hash(h, "slg_0111_04_verdict.png", "AAFC3F7A2A0ABC23")
     expect_hash(h, "slg_0111_05_finished.png", "AAFC3F7A2A0ABC23")
+
+    # ---------- 5) collapse：展开底条点击折叠 ----------
+    print("\n[5/6] collapse（pgcbt01f → 200ms 淡出 → 0.25s 换 pgcbt00f；战斗仍正常）")
+    rc, log, h = run_case("collapse", "collapse")
+    must(rc == 0, f"collapse 退出码={rc}（期望 0）")
+    must("PASS outcome=Some(Advance) phase=Done frames=857 shots=5" in log, "collapse PASS Advance frames=857 shots=5")
+    must("相机输入脚本 collapse（2 个事件）" in log, "collapse 注入 PointerMove+Click 两个事件")
+    must("[HUD-折叠] 点击展开底条 pgcbt01（320.0,476.0）→ 控制台淡出 200ms" in log, "collapse 日志：点击 pgcbt01 → 淡出 200ms")
+    must("判定 code=1" in log and "@t=13.51s frame=818 → 0.6s 收尾" in log, "collapse 未在 frame3 提前开打（仍由 auto confirm 后 818 帧判胜）")
+    expect_hash(h, "slg_0111_01_waiting.png", "69DA8DD12A3CBE30")
+    expect_hash(h, "slg_0111_02_after_command.png", "EB72719AC042775A")
+    expect_hash(h, "slg_0111_03_mid.png", "3A8624BD716A3084")
+    expect_hash(h, "slg_0111_04_verdict.png", "B6FE6ED35DCBDC86")
+    expect_hash(h, "slg_0111_05_finished.png", "B6FE6ED35DCBDC86")
+
+    # ---------- 6) collapseexpand：折叠后点击 pgcbt00 重新展开 ----------
+    print("\n[6/6] collapseexpand（frame3 折叠 → frame24 点击 pgcbt00 → 重开 pgcbt01f；mid 恢复控制台）")
+    rc, log, h = run_case("collapseexpand", "collapseexpand")
+    must(rc == 0, f"collapseexpand 退出码={rc}（期望 0）")
+    must("PASS outcome=Some(Advance) phase=Done frames=857 shots=5" in log, "collapseexpand PASS Advance frames=857 shots=5")
+    must("相机输入脚本 collapseexpand（2 个事件）" in log, "collapseexpand 注入初始 2 个事件")
+    must("[HUD-折叠] 点击折叠底条 pgcbt00（320.0,476.0）→ 重开 pgcbase 等并淡入 200ms" in log, "collapseexpand 日志：点击 pgcbt00 → 重开淡入 200ms")
+    must("frame=24 点击折叠底条 pgcbt00 重新展开控制台（collapseexpand）" in log, "collapseexpand 在 frame24 重新展开")
+    expect_hash(h, "slg_0111_01_waiting.png", "69DA8DD12A3CBE30")
+    expect_hash(h, "slg_0111_02_after_command.png", "EB72719AC042775A")
+    expect_hash(h, "slg_0111_03_mid.png", "05798554B9581E67")
+    expect_hash(h, "slg_0111_04_verdict.png", "5C85A7DC5139EDC7")
+    expect_hash(h, "slg_0111_05_finished.png", "5C85A7DC5139EDC7")
 
     print(f"\n通过断言 {len(PASSES)}，失败 {len(FAILS)}")
     if FAILS:
