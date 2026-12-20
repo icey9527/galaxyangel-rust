@@ -1841,8 +1841,10 @@ impl SlgScene {
         for u in self.units.iter_mut() {
             if u.mu_id == "MU100" && u.max_hp > 0 {
                 let old = (u.hp, u.max_hp);
-                u.hp = (u.max_hp * 40) / 100; // 0.40 → 0.25<r≤0.5 → _1 中血（黄）
-                changes.push((u.mu_id.clone(), old.0, u.max_hp, "40% → _1 中血（悬停 _1f）"));
+                // 80%：等待态还是 _0；真机开打后 EF 占位首击（约 -1/3 最大HP）把它打进
+                // 0.25<r≤0.5 的 _1 中血区间（帧10 after_command 实测色为黄/金框）。
+                u.hp = (u.max_hp * 80) / 100;
+                changes.push((u.mu_id.clone(), old.0, u.max_hp, "80% → 受击后落入 _1 中血区间（悬停 _1f）"));
             } else if u.mu_id == "MU101" && u.max_hp > 0 {
                 let old = (u.hp, u.max_hp);
                 u.hp = (u.max_hp * 10) / 100; // 0.10 → r≤0.25 → _2 低血（红）

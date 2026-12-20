@@ -1517,8 +1517,8 @@ fn debug_hp_states_maps_mid_low_broken_for_shortcut_icons() {
     let u100 = scene.unit("MU100").unwrap();
     let u101 = scene.unit("MU101").unwrap();
     let u102 = scene.unit("MU102").unwrap();
-    assert_eq!((u100.hp, u100.max_hp), (2800, 7000), "真表 MU100 满血 7000 的 40%");
-    assert_eq!(hp_icon_state(u100.hp, u100.max_hp), 1, "MU100 40% → _1 中血");
+    assert_eq!((u100.hp, u100.max_hp), (5600, 7000), "真表 MU100 满血 7000 的 80%");
+    assert_eq!(hp_icon_state(u100.hp, u100.max_hp), 0, "MU100 80% 初始仍是 _0；开打受击后落 _1 中血");
     assert_eq!((u101.hp, u101.max_hp), (500, 5000), "真表 MU101 满血 5000 的 10%");
     assert_eq!(hp_icon_state(u101.hp, u101.max_hp), 2, "MU101 10% → _2 低血");
     assert_eq!((u102.hp, u102.max_hp), (12000, 0), "MU102 当前 HP 保留、最大 HP=0");
@@ -1526,7 +1526,7 @@ fn debug_hp_states_maps_mid_low_broken_for_shortcut_icons() {
     assert!(u102.alive, "debug 只改 max_hp，不清 alive");
     assert_eq!(hp_icon_state(scene.unit("MU103").unwrap().hp, scene.unit("MU103").unwrap().max_hp), 0, "MU103 仍满血 _0");
     let logs = scene.logs().join("\n");
-    assert!(logs.contains("[HUD-调试] MU100 HP 7000→2800/7000（40% → _1 中血（悬停 _1f）；仅 --cam-script hpstates/hpstateshover"), "{logs}");
+    assert!(logs.contains("[HUD-调试] MU100 HP 7000→5600/7000（80% → 受击后落入 _1 中血区间（悬停 _1f）；仅 --cam-script hpstates/hpstateshover"), "{logs}");
     assert!(logs.contains("[HUD-调试] MU101 HP 5000→500/5000（10% → _2 低血"), "{logs}");
     assert!(logs.contains("[HUD-调试] MU102 当前HP 12000、最大HP 12000→0（最大HP=0 → _2B 失效"), "{logs}");
 }
