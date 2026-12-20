@@ -13,11 +13,14 @@
 //! **docs/198 新增**：`pgusel`（ShortCut #7，10×18 @(42,295) prio33024）——鼠标悬停占用槽时
 //! 绝对 `Move` 到 `(42,295+30*i)` 显示；未占用/离出/冻结（`ctx+8856`）时隐藏。
 //! **docs/202 新增**：ShortCut 图标 HP 阈值三态 `_1`（中血）/`_2`（低血）/`_2B`（解析失败/失效）
-//! 与各自悬停 `_1f`/`_2f`；`pgured/pgumax` `.rat` 与 PrimeObj 细血条仍未接。
+//! 与各自悬停 `_1f`/`_2f`。
 //! **docs/204 新增**：Console 底部细条点击折叠态 `pgcbt00`/`pgcbt00f` 与展开态悬停 `pgcbt01f`
 //! （`sub_45B290` 的 `+1176/+1228` 状态机；点击底条只折叠/展开 HUD，不是开打命令）。
-//! **未接**：`B` 禁用态（`pgcbt04B/05B/pgcpad0B`）、`pgcbt00`（点击底条后的折叠态）、`pgusel`、`pgured/pgumax`
-//! （50 帧 .rat）、`pgsrc30.rat` 源模式切换、雷达 `pgrbase` 滑入/按钮、消息窗 `pgwin/pgfwin`
+//! **docs/205 新增**：PrimeObj 三色竖条（当前/光环 HP、燃料、SP；units + halo 字段 + render 实心条）。
+//! **docs/206/207 新增**：控制台 `pgcbt02/02f` 相机按钮点击 → `sub_42DA20` cam1↔cam2（复用 C 键）。
+//! **docs/208 新增**：`pgured0..5.rat`（低血红色闪烁方块，prio33121）与 `pgumax1..5.rat`（满 SP 绿色方块，
+//! prio33153）真 `fmt_rat::Rat` + 真 T32 解码，`rt_rat_scene::plan_frame` 按关键帧插值后 alpha blit。
+//! **未接**：`B` 禁用态（`pgcbt04B/05B/pgcpad0B`）、`pgsrc30.rat` 源模式切换、雷达 `pgrbase` 滑入/按钮、消息窗 `pgwin/pgfwin`
 //! 与文本、动态 UnitStatus（`pguawin/pguaset/pguact` + PrimeObj HP 条）、BossMarker、整屏
 //! `pubase.tbm`（MachineInfo）/`pibase.t32`（MapInfo）页、鼠标指针。**不是完整原版 HUD**。
 
@@ -67,8 +70,51 @@ pub(super) struct SlgHud {
     pub em2: Option<HudTex>,
     /// ShortCut #7 `pgusel.t32`（占用槽悬停光标，10×18 @(42,295) prio33024；docs/198）。
     pub pgusel: Option<HudTex>,
+    /// docs/208：ShortCut `.rat` 闪烁层（真 fmt_rat 解析 + 真 T32）：
+    /// `pgured0..5.rat`（30×30 实心红方块，prio33121；HP 比例≤0.25 时显示，`sub_46E940` L76276-82）；
+    /// `pgumax1..5.rat`（22×22 实心绿方块，prio33153；槽>0 且 SP≥100 时显示，L76317-29）。
+    pub rats_red: Vec<Option<HudRat>>,
+    pub rats_green: Vec<Option<HudRat>>,
     pub warnings: Vec<String>,
     pub info: String,
+}
+
+/// docs/208：一张真实 `.rat` 动画（目前用于 HUD 的 pgured/pgumax：单对象、整段 50 tick、fps60）。
+pub(super) struct HudRat {
+    pub rat: fmt_rat::Rat,
+    pub surface: fmt_image::Surface,
+}
+
+impl HudRat {
+    /// 用 `rt-rat-scene::plan_frame` 按真实关键帧（alpha/stretch/pt 线性插值）算 tick 时刻的四边形。
+    /// tick 对 `rat.frame` 取模循环；不可见/空对象返回 None。
+    pub(super) fn plan_quad(&self, tick: u32) -> Option<rt_rat_scene::SceneQuad> {
+        let obj = self.rat.objects().first()?;
+        if self.rat.frame == 0 {
+            return None;
+        }
+        let mut tt = rt_rat_scene::TextureTable::new();
+        tt.insert(&obj.name, self.surface.width, self.surface.height);
+        let t = tick % self.rat.frame;
+        let plan = rt_rat_scene::plan_frame(&self.rat, t, &tt);
+        plan.quads.into_iter().find(|q| q.visible)
+    }
+}
+
+fn load_rat(assets: &Assets, table: &fmt_slg::ui::UiTable, section: &str, key: u32) -> Result<Option<HudRat>, String> {
+    let Some(raw) = table.get(section, key) else {
+        return Ok(None);
+    };
+    let name = raw.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case("NULL") {
+        return Ok(None);
+    }
+    let bytes = assets.read_path(name).map_err(|e| format!("读不到 {name}：{e}"))?;
+    let rat = fmt_rat::Rat::parse(&bytes).map_err(|e| format!("{name} rat 解析失败：{e}"))?;
+    let obj = rat.objects().first().ok_or_else(|| format!("{name} 没有对象"))?;
+    let tex_bytes = assets.read_path(&obj.name).map_err(|e| format!("读不到 {}：{e}", obj.name))?;
+    let surface = fmt_image::Surface::decode(&tex_bytes).map_err(|e| format!("{} 解码失败：{e}", obj.name))?;
+    Ok(Some(HudRat { rat, surface }))
 }
 
 fn load_tex(
@@ -250,9 +296,30 @@ impl SlgHud {
         let em1 = load_em(5, "pguem1");
         let em2 = load_em(6, "pguem2");
         let pgusel = load_em(7, "pgusel");
+        // docs/208：ShortCut .rat 闪烁层（ShortCut #108+10i=pgured0..5；#117+10(slot-1)=pgumax1..5）。
+        let mut rats_red: Vec<Option<HudRat>> = Vec::new();
+        for i in 0..6u32 {
+            match load_rat(assets, &table, "ShortCut", 108 + 10 * i) {
+                Ok(t) => rats_red.push(t),
+                Err(e) => {
+                    warnings.push(format!("pgured{i}：{e}"));
+                    rats_red.push(None);
+                }
+            }
+        }
+        let mut rats_green: Vec<Option<HudRat>> = vec![None];
+        for i in 1..6u32 {
+            match load_rat(assets, &table, "ShortCut", 117 + 10 * (i - 1)) {
+                Ok(t) => rats_green.push(t),
+                Err(e) => {
+                    warnings.push(format!("pgumax{i}：{e}"));
+                    rats_green.push(None);
+                }
+            }
+        }
 
         let info = format!(
-            "真实 HUD（SLGF_32 首帧确定项，docs/185 §2.7 的 1–5 + docs/190 焦点/按下态）已载入：控制台 {} 张（pgcbase/pgcbt01..07/pgcpad0/1）+ pgtbase {} + pgtime {} 张 + 快捷槽条 {} + 图标 {} + 焦点 f {} 张（pgcbt02..07f/pgcpad0f/1f/pgubt1..6_0f）+ 手柄按下 L {} 张（pgcpad0L/1L）；未接 B 禁用态、pgcbt00、pgusel/pguem、pgured/pgumax(.rat)、pgsrc30.rat、雷达/消息窗/动态 UnitStatus/按钮点击动作/整屏 pubase/pibase（不是完整原版 HUD）",
+            "真实 HUD（SLGF_32 首帧确定项，docs/185 §2.7 的 1–5 + docs/187..208 交互/动态项）已载入：控制台 {} 张（pgcbase/pgcbt01..07/pgcpad0/1）+ pgtbase {} + pgtime {} 张 + 快捷槽条 {} + 图标 {} + 焦点 f {} 张（pgcbt02..07f/pgcpad0f/1f/pgubt1..6_0f）+ 手柄按下 L {} 张（pgcpad0L/1L）；已接底条折叠 pgcbt00/00f/01f、pguem/pgusel、PrimeObj 三色细条、pgured/pgumax 真 .rat 闪烁层（6+5）、pgcbt02 相机点击；未接 B 禁用态、pgsrc30.rat、雷达/消息窗/动态 UnitStatus、pgcbt03..07 其余按钮动作、整屏 pubase/pibase（不是完整原版 HUD）",
             console.len(),
             usize::from(time_base.is_some()),
             digits.iter().filter(|d| d.is_some()).count(),
@@ -281,6 +348,8 @@ impl SlgHud {
             em1,
             em2,
             pgusel,
+            rats_red,
+            rats_green,
             warnings,
             info,
         })
@@ -551,5 +620,38 @@ mod tests {
         let (yellow, _) = prime_bars_for_slot(5, &hi);
         assert_eq!(yellow, vec![PrimeBar { x: 7, top: 422, bottom: 462 }], "光环HP 200% → 462-40=422");
         assert_eq!(prime_bars_for_slot(6, &u), (Vec::new(), Vec::new()), "超过 6 槽不画");
+    }
+
+    #[test]
+    fn real_pgured_pgumax_rats_load_and_plan_from_real_keyframes() {
+        let assets = Assets::open_default().expect("Assets::open_default");
+        let hud = SlgHud::load(&assets).expect("SlgHud::load");
+        assert_eq!(hud.rats_red.len(), 6);
+        assert_eq!(hud.rats_green.len(), 6);
+        assert!(hud.rats_green[0].is_none(), "槽0 无 pgumax0");
+        for i in 0..6usize {
+            let r = hud.rats_red[i].as_ref().unwrap_or_else(|| panic!("pgured{i} 必须从真 .rat 载入"));
+            assert_eq!(r.rat.priority, 33121, "pgured{i} priority");
+            assert_eq!(r.rat.frame, 50, "pgured{i} frame=50");
+            assert_eq!(r.rat.fps, 60);
+            assert_eq!((r.surface.width, r.surface.height), (30, 30), "pgured{i} 引用真 pgured.t32 30×30");
+            assert!(r.rat.objects()[0].name.eq_ignore_ascii_case("pgured.t32"));
+            assert!(r.plan_quad(0).is_none(), "t=0 alpha00 不可见");
+            let q = r.plan_quad(28).expect("t=28 alphaFF 可见");
+            assert_eq!(q.alpha, 255);
+            assert!(q.dest.w >= 28 && q.dest.w <= 30 && q.dest.h == q.dest.w, "t28 stretch97%×30≈29: {:?}", q.dest);
+            assert!(q.dest.x >= 13 && q.dest.x <= 15 && q.dest.y >= 288 + 30 * i as i32 && q.dest.y <= 290 + 30 * i as i32, "pt=(14,{})：{:?}", 289 + 30 * i, q.dest);
+        }
+        for i in 1..6usize {
+            let r = hud.rats_green[i].as_ref().unwrap_or_else(|| panic!("pgumax{i} 必须从真 .rat 载入"));
+            assert_eq!(r.rat.priority, 33153, "pgumax{i} priority");
+            assert_eq!((r.surface.width, r.surface.height), (22, 22));
+            assert!(r.rat.objects()[0].name.eq_ignore_ascii_case("pgumax.t32"));
+            assert!(r.plan_quad(0).is_none(), "t=0 alpha00 不可见");
+            let q = r.plan_quad(28).expect("t=28 alphaFF 可见");
+            assert_eq!(q.alpha, 255);
+            assert_eq!((q.dest.w, q.dest.h), (22, 22), "pgumax stretch100%");
+            assert_eq!((q.dest.x, q.dest.y), (18, 323 + 30 * (i as i32 - 1)), "pt=(18,{})", 323 + 30 * (i - 1));
+        }
     }
 }

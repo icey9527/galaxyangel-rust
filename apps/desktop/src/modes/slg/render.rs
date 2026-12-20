@@ -266,6 +266,67 @@ fn blit_hud_tex(c: &mut Canvas, tex: &super::hud::HudTex, x: i32, y: i32, alpha_
     }
 }
 
+/// docs/208：把真实 `.rat` 的一帧（`rt-rat-scene::ScenePlan` 的四边形：已按关键帧插值的
+/// pt/stretch/alpha）缩放到目标矩形并 alpha 混合到 HUD 画布。用于 `pgured/pgumax`
+/// 实心方块闪烁；采样为最近邻（纹理是纯色，视觉与线性一致），混合公式同 `blit_hud_tex`。
+fn blit_rat_quad(c: &mut Canvas, rat: &super::hud::HudRat, q: &rt_rat_scene::SceneQuad) {
+    if !q.visible || q.alpha == 0 {
+        return;
+    }
+    let dest = q.dest;
+    if dest.w == 0 || dest.h == 0 {
+        return;
+    }
+    let sw = rat.surface.width as i64;
+    let sh = rat.surface.height as i64;
+    if sw <= 0 || sh <= 0 {
+        return;
+    }
+    let dw = dest.w as i64;
+    let dh = dest.h as i64;
+    let cw = c.width as i32;
+    let ch = c.height as i32;
+    let tr = (q.tint >> 16) & 0xFF;
+    let tg = (q.tint >> 8) & 0xFF;
+    let tb = q.tint & 0xFF;
+    for dy in 0..dh {
+        let yy = dest.y + dy as i32;
+        if yy < 0 || yy >= ch {
+            continue;
+        }
+        let sy = ((dy * sh) / dh).min(sh - 1);
+        for dx in 0..dw {
+            let xx = dest.x + dx as i32;
+            if xx < 0 || xx >= cw {
+                continue;
+            }
+            let sx = ((dx * sw) / dw).min(sw - 1);
+            let si = ((sy * sw + sx) * 4) as usize;
+            let Some(px) = rat.surface.pixels.get(si..si + 4) else {
+                continue;
+            };
+            let sa = (u32::from(px[3]) * u32::from(q.alpha) + 127) / 255;
+            if sa == 0 {
+                continue;
+            }
+            let di = ((yy as u32 * c.width + xx as u32) * 4) as usize;
+            let inv = 255 - sa;
+            let src = [
+                (u32::from(px[0]) * tr + 127) / 255,
+                (u32::from(px[1]) * tg + 127) / 255,
+                (u32::from(px[2]) * tb + 127) / 255,
+            ];
+            for k in 0..3 {
+                let s = (src[k] * sa + 127) / 255;
+                let d = (u32::from(c.pixels[di + k]) * inv + 127) / 255;
+                c.pixels[di + k] = (s + d).min(255) as u8;
+            }
+            let da = u32::from(c.pixels[di + 3]);
+            c.pixels[di + 3] = (sa + (da * inv + 127) / 255).min(255) as u8;
+        }
+    }
+}
+
 /// 真实 HUD 第一版（docs/185 §2.7 的 1–5 确定项；docs/187）：
 /// 透明底，按 T32 头 priority 升序 CPU blit 原版 `SLGF_32` 贴图——控制台
 /// `pgcbase/pgcbt01..07/pgcpad0/1`、右上 `pgtbase` + 7 槽 `pgtime`（剩余时间 000:00.00）、
@@ -390,7 +451,33 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
         }
     }
     layers.sort_by_key(|(prio, ord, _, _, _)| (*prio, *ord));
+    // docs/208：ShortCut `.rat` 闪烁层。条件来自 sub_46E940 L76262-76335：
+    // - pgured{i}（红 30×30 prio33121）：槽 i HP/maxHP ≤0.25 时 Show(1)（低血红闪）；
+    // - pgumax{i}（绿 22×22 prio33153）：槽 i>0 且 SP≥100 时 Show(1)（满 SP 绿闪）。
+    // 播放时钟 scene.hud_rat_tick()（60fps、50 tick 循环）；每帧按真 rat 关键帧插值出错。
+    let slot_bars = scene.aw_slot_bars();
+    let rat_tick = scene.hud_rat_tick();
+    let mut rat_layers: Vec<(u32, usize, &super::hud::HudRat, rt_rat_scene::SceneQuad)> = Vec::new();
+    for (slot, u) in slot_bars.iter().enumerate().take(aw_slots) {
+        let hp_ratio = if u.max_hp > 0 { u.hp as f64 / u.max_hp as f64 } else { 0.0 };
+        if hp_ratio <= 0.25 {
+            if let Some(Some(rat)) = hud.rats_red.get(slot) {
+                if let Some(q) = rat.plan_quad(rat_tick) {
+                    rat_layers.push((rat.rat.priority, slot, rat, q));
+                }
+            }
+        }
+        if slot > 0 && u.sp >= 100 {
+            if let Some(Some(rat)) = hud.rats_green.get(slot) {
+                if let Some(q) = rat.plan_quad(rat_tick) {
+                    rat_layers.push((rat.rat.priority, 10 + slot, rat, q));
+                }
+            }
+        }
+    }
+    rat_layers.sort_by_key(|(prio, ord, _, _)| (*prio, *ord));
     let hud_fade = scene.hud_fade_alpha();
+    let mut rat_idx = 0usize;
     for (_, _, x, y, t) in layers {
         // 原版 sub_459480 只给控制台底图 pgcbase 与底部细条 pgcbt01 置 SetEffect(1,200ms)。
         let alpha_num = match console_mode {
@@ -415,13 +502,24 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
                 }
             }
         };
+        // 在第一个 priority 大于 rat priority 的 T32 层之前画 rat（原版同一 CGMan 按 priority 排序：
+        // 红 33121/绿 33153 在图标 33024/33026 之上、pguem 33280 之下）。
+        while rat_idx < rat_layers.len() && rat_layers[rat_idx].0 < t.priority {
+            let (_, _, rat, q) = &rat_layers[rat_idx];
+            blit_rat_quad(&mut c, rat, q);
+            rat_idx += 1;
+        }
         blit_hud_tex(&mut c, t, x, y, alpha_num);
+    }
+    while rat_idx < rat_layers.len() {
+        let (_, _, rat, q) = &rat_layers[rat_idx];
+        blit_rat_quad(&mut c, rat, q);
+        rat_idx += 1;
     }
 
     // docs/205：ShortCut 左列 PrimeObj 细条（sub_46FBC0 L76650-76831；不是 T32）。
     // 每槽 6 根 2px 实心竖条：红 prio33025（当前燃料/光环燃料/光环SP）先画，黄 prio33026
     // （当前HP/光环HP/当前SP）后画盖在上面；槽 i 底边 Y=312+30i，高 20×比例；槽0不画第3根。
-    let slot_bars = scene.aw_slot_bars();
     for (slot, u) in slot_bars.iter().enumerate().take(aw_slots) {
         let (yellow, red) = super::hud::prime_bars_for_slot(slot, u);
         for b in &red {

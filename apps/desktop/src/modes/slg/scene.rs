@@ -567,6 +567,8 @@ pub(crate) struct SlgScene {
     hud_fade_elapsed_ms: f32,
     /// docs/204：控制台底部细条点击折叠/展开状态机。
     hud_console_mode: HudConsoleMode,
+    /// docs/208：HUD `.rat` 闪烁层播放时钟（毫秒，raw dt；60fps → 1 tick≈16.67ms，等待冻结期间照常走）。
+    hud_rat_elapsed_ms: f32,
     /// 相机手柄拖动状态 / 本次按下是否落在手柄上（释放时合成的 Click 不得当开打）。
     cam_drag: Option<CamPadDrag>,
     cam_click_suppressed: bool,
@@ -871,6 +873,7 @@ impl SlgScene {
             hud_tried: false,
         hud_fade_elapsed_ms: 0.0,
         hud_console_mode: HudConsoleMode::Open,
+        hud_rat_elapsed_ms: 0.0,
             cam_drag: None,
             cam_click_suppressed: false,
             mouse_pos: None,
@@ -931,6 +934,10 @@ impl SlgScene {
         }
         // docs/204：控制台折叠/展开计时只依赖帧时钟（同 HUD 淡入，等待指令冻结期间也推进）。
         self.advance_hud_console(dt);
+        // docs/208：HUD `.rat`（pgured/pgumax）时间轴时钟：按 raw dt 累计毫秒（不随等待冻结停）。
+        if dt.is_finite() && dt > 0.0 {
+            self.hud_rat_elapsed_ms += dt * 1000.0;
+        }
         // **M1 开发占位（真机反馈修正，docs/177 §4.6）**：等玩家第一条指令期间完全冻结：
         // 不采样 dt、不推进单位/计时/收尾、frame 保持 0（`busy()` 仍为 true，宿主的帧循环
         // 与 `sprites()` 照常运行以显示等待提示）。收到指令后下面才开始原有步进。
@@ -2386,6 +2393,11 @@ impl SlgScene {
 
     pub(super) fn hud_console_mode(&self) -> HudConsoleMode {
         self.hud_console_mode
+    }
+
+    /// docs/208：HUD `.rat` 当前 tick（fps=60；pgured/pgumax 都 60fps、frame=50）。
+    pub(super) fn hud_rat_tick(&self) -> u32 {
+        (self.hud_rat_elapsed_ms * 0.06).max(0.0) as u32
     }
 
     /// 控制台非底条项（pgcbase、pgcbt02..07、pgcpad0/1）的淡入/淡出系数 0..=1；底条单独处理。
