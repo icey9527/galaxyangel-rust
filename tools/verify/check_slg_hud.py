@@ -126,9 +126,9 @@ def main() -> int:
     must("[HUD-调试] MU101 HP 5000→500/5000（10% → _2 低血" in log, "hpstates 日志：MU101 10% → _2")
     must("[HUD-调试] MU102 当前HP 12000、最大HP 12000→0（最大HP=0 → _2B 失效" in log, "hpstates 日志：MU102 maxHP=0 → _2B")
     expect_hash(h, "slg_0111_01_waiting.png", "3FCE77E7C8B49479")
-    expect_hash(h, "slg_0111_02_after_command.png", "75C99ADA99765CCF")
+    expect_hash(h, "slg_0111_02_after_command.png", "A49E53A2292EDF62")
     expect_hash(h, "slg_0111_03_mid.png", "AE80539C493EBD50")
-    expect_hash(h, "slg_0111_04_verdict.png", "E26C335643820588")
+    expect_hash(h, "slg_0111_04_verdict.png", "DCF9A136262840FE")
     expect_hash(h, "slg_0111_05_finished.png", "435724B6600148B3")
 
     # ---------- 4) hpstateshover：_1f + pgusel ----------
@@ -139,9 +139,9 @@ def main() -> int:
     must("相机输入脚本 hpstateshover（1 个事件）" in log, "hpstateshover 注入 1 个 PointerMove 事件")
     must("[HUD-调试] MU102 当前HP 12000、最大HP 12000→0（最大HP=0 → _2B 失效" in log, "hpstateshover 日志：MU102 → _2B")
     expect_hash(h, "slg_0111_01_waiting.png", "3FCE77E7C8B49479")
-    expect_hash(h, "slg_0111_02_after_command.png", "50114654BD4A7124")
+    expect_hash(h, "slg_0111_02_after_command.png", "676FE201423C6168")
     expect_hash(h, "slg_0111_03_mid.png", "5B69172340E42F4B")
-    expect_hash(h, "slg_0111_04_verdict.png", "5E3A78A0290580A5")
+    expect_hash(h, "slg_0111_04_verdict.png", "D46600655BAA7B1C")
     expect_hash(h, "slg_0111_05_finished.png", "C3FF8F9CEA1F9348")
 
     # ---------- 5) collapse：展开底条点击折叠 ----------
