@@ -51,9 +51,9 @@ enum M2WatchShot {
     Launch,
     /// 02：开火持续 >1.0s → 槽 1 请求 + 第二笔燃料（战斗约 1.02s）。
     Slot1Request,
-    /// 03：槽 0 命中后（HP 30000→16001；战斗约 3.05s）。
+    /// 03：槽 0 命中后约 0.23s（HP 30000→16001；战斗约 3.24s；docs/221 命中连播可见窗口）。
     Slot0Hit,
-    /// 04：槽 1 命中击毁后（HP 16001→0、MU201 消失；战斗约 4.08s）。
+    /// 04：槽 1 命中击毁后约 0.23s（HP 16001→0、MU201 消失；战斗约 4.26s）。
     Slot1Kill,
 }
 
@@ -139,8 +139,11 @@ fn m2watch_due(
             M2WatchShot::Slot1Request => {
                 c.beam_window_closed && c.beam_slot1_requested && (ended || elapsed >= 1.02)
             }
-            M2WatchShot::Slot0Hit => c.beam_hit_done && (ended || elapsed >= 3.04),
-            M2WatchShot::Slot1Kill => c.beam_slot1_hit_done && (ended || elapsed >= 4.05),
+            // docs/221：命中 CEffect 按真实 oe521A.tbl 时序连播（A01 起始偏移 0.067s、A04 淡入到
+            // 0.233s 满亮）；把 03/04 的截图门槛从命中当帧（age≈0.03，尚未到 A01 起始偏移）后移到
+            // 命中后 ~0.23s，截到真实橙红 burst+ring 同时可见的画面。仍以真实事件 + 战斗时间下界触发。
+            M2WatchShot::Slot0Hit => c.beam_hit_done && (ended || elapsed >= 3.24),
+            M2WatchShot::Slot1Kill => c.beam_slot1_hit_done && (ended || elapsed >= 4.26),
         };
         if due {
             out.push(shot);
@@ -1290,15 +1293,15 @@ mod tests {
         let no_request = M2WatchCombat { beam_slot1_requested: false, ..closed };
         assert!(m2watch_due(&done, 2.0, false, Some(no_request)).is_empty());
         done[M2WatchShot::Slot1Request.index()] = true;
-        // 03：必须 beam_hit_done；3.04s 前不截。
+        // 03：必须 beam_hit_done；3.24s 前不截（命中后约 0.23s，真实表 A01 淡出中 + A04 满亮）。
         let hit0 = M2WatchCombat { beam_hit_done: true, ..closed };
-        assert!(m2watch_due(&done, 3.03, false, Some(hit0)).is_empty());
-        assert_eq!(m2watch_due(&done, 3.04, false, Some(hit0)), vec![M2WatchShot::Slot0Hit]);
+        assert!(m2watch_due(&done, 3.23, false, Some(hit0)).is_empty());
+        assert_eq!(m2watch_due(&done, 3.24, false, Some(hit0)), vec![M2WatchShot::Slot0Hit]);
         done[M2WatchShot::Slot0Hit.index()] = true;
-        // 04：必须 beam_slot1_hit_done；4.05s 前不截。
+        // 04：必须 beam_slot1_hit_done；4.26s 前不截（命中后约 0.23s）。
         let hit1 = M2WatchCombat { beam_slot1_hit_done: true, ..hit0 };
-        assert!(m2watch_due(&done, 4.04, false, Some(hit1)).is_empty());
-        assert_eq!(m2watch_due(&done, 4.05, false, Some(hit1)), vec![M2WatchShot::Slot1Kill]);
+        assert!(m2watch_due(&done, 4.25, false, Some(hit1)).is_empty());
+        assert_eq!(m2watch_due(&done, 4.26, false, Some(hit1)), vec![M2WatchShot::Slot1Kill]);
         done[M2WatchShot::Slot1Kill.index()] = true;
         assert!(m2watch_due(&done, 99.0, false, Some(hit1)).is_empty(), "四项都截过后不再触发");
         // 全部未截但事件都发生 + 时间足够 → 按文件名顺序一次全出。
@@ -1306,9 +1309,9 @@ mod tests {
             m2watch_due(&done_none, 99.0, false, Some(hit1)),
             M2WatchShot::ALL.to_vec()
         );
-        // ended=false 时只看「事件已发生且时间阈值已到」的项：3.10s 时槽 1 尚未发生 → 不含 Slot1Kill。
+        // ended=false 时只看「事件已发生且时间阈值已到」的项：3.30s 时槽 1 尚未发生 → 不含 Slot1Kill。
         assert_eq!(
-            m2watch_due(&done_none, 3.10, false, Some(hit0)),
+            m2watch_due(&done_none, 3.30, false, Some(hit0)),
             vec![M2WatchShot::Launch, M2WatchShot::Slot1Request, M2WatchShot::Slot0Hit]
         );
         // 已判定（battle_elapsed 停止增长）：事件已发生但阈值没到的项补发（ended=true → 不再看时间）。

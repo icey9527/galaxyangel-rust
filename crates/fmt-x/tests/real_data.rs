@@ -1225,3 +1225,71 @@ fn real_effect_meshes_and_texture_load_with_placeholder_frames_ignored() {
     assert_eq!(m521.mesh_names, vec!["oe521A01_0.x".to_string()]);
     assert_eq!(m521.description.light, 0);
 }
+
+/// docs/221：命中连播 6 段 + 备选束身/头部资源的静态可加载性（只读真实资源）。
+#[test]
+fn real_hit_sequence_and_alt_beam_effect_meshes_load_statically() {
+    let Some(dat) = Dat::open() else {
+        return;
+    };
+    // 命中连播 `oe521A.tbl [Effect0..5]` → `oe521A01..06.mox`：
+    //   A01..A03 = 3 张交叉 quad（6 三角，顶点最大坐标 ≈±211/~±219/~±208，贴图 oe521U00.bmp 128×128 橙红爆发星芒）；
+    //   A04..A06 = 1 张斜置 quad（2 三角，最大坐标绝对值 ≈852/396/384，贴图 oe521U21.bmp 64×64 橙红冲击环）。
+    let hits: [(&str, &str, usize, usize, &str, f32, u32); 6] = [
+        ("oe521A01.mox", "oe521A01_0.x", 3, 6, "oe521U00.bmp", 211.0, 128),
+        ("oe521A02.mox", "oe521A02_0.x", 3, 6, "oe521U00.bmp", 222.0, 128),
+        ("oe521A03.mox", "oe521A03_0.x", 3, 6, "oe521U00.bmp", 208.0, 128),
+        ("oe521A04.mox", "oe521A04_0.x", 1, 2, "oe521U21.bmp", 852.0, 64),
+        ("oe521A05.mox", "oe521A05_0.x", 1, 2, "oe521U21.bmp", 396.0, 64),
+        ("oe521A06.mox", "oe521A06_0.x", 1, 2, "oe521U21.bmp", 384.4, 64),
+    ];
+    for (mox, xname, parts, tris, tex, expect_max, tex_w) in hits {
+        let m = parse_mox(&dat.must(mox)).expect(mox);
+        assert_eq!(m.mesh_names, vec![xname.to_string()], "{mox} [Mesh] #0");
+        assert_eq!(m.description.light, 0, "{mox} CEffect 关 D3D 光照");
+        let xm = fmt_x::load_static_x_effect(&dat.must(xname)).expect(xname);
+        assert_eq!(xm.parts.len(), parts, "{xname} parts");
+        assert_eq!(xm.summary.triangle_count, tris, "{xname} triangles");
+        assert!(xm.parts.iter().all(|p| p.texture.as_deref() == Some(tex)), "{xname} texture {tex}");
+        assert!(xm.parts.iter().all(|p| p.positions.iter().all(|v| v.iter().all(|c| c.is_finite()))));
+        let mut mx = 0.0f32;
+        for p in &xm.parts {
+            for v in &p.positions {
+                for c in v {
+                    mx = mx.max(c.abs());
+                }
+            }
+        }
+        assert!((mx - expect_max).abs() < 2.0, "{xname} 最大坐标 {mx} 应≈{expect_max}");
+        let bmp = decode_bmp(&dat.must(tex)).expect(tex);
+        assert_eq!((bmp.width, bmp.height), (tex_w, tex_w), "{tex} 尺寸");
+    }
+    // 备选束身/头部：`oe130A02` = 2 张 ±12 交叉 quad（4 三角）横向蓝色光束贴图 oe131U00.bmp 64×64 → 实际用作束身；
+    // `oe130B01` = 3 张 ±10.5 交叉 quad（6 三角）星芒贴图 oe130M00.bmp 64×64 → 探测可静态加载，
+    // 但比已用的 oe130A01（128×128 星芒）小，未纳入绘制；`oe130C01`（32×32）同样可加载未用。
+    let alt: [(&str, &str, usize, usize, &str, f32, u32); 3] = [
+        ("oe130A02.mox", "oe130A02_0.x", 1, 4, "oe131U00.bmp", 12.0, 64),
+        ("oe130B01.mox", "oe130B01_0.x", 1, 6, "oe130M00.bmp", 10.5, 64),
+        ("oe130C01.mox", "oe130C01_0.x", 1, 6, "oe130L00.bmp", 10.5, 32),
+    ];
+    for (mox, xname, parts, tris, tex, expect_max, tex_w) in alt {
+        let m = parse_mox(&dat.must(mox)).expect(mox);
+        assert_eq!(m.mesh_names, vec![xname.to_string()], "{mox} [Mesh] #0");
+        assert_eq!(m.description.light, 0);
+        let xm = fmt_x::load_static_x_effect(&dat.must(xname)).expect(xname);
+        assert_eq!(xm.parts.len(), parts, "{xname} parts");
+        assert_eq!(xm.summary.triangle_count, tris, "{xname} triangles");
+        assert!(xm.parts.iter().all(|p| p.texture.as_deref() == Some(tex)), "{xname} texture {tex}");
+        let mut mx = 0.0f32;
+        for p in &xm.parts {
+            for v in &p.positions {
+                for c in v {
+                    mx = mx.max(c.abs());
+                }
+            }
+        }
+        assert!((mx - expect_max).abs() < 1e-2, "{xname} 最大坐标 {mx} 应≈{expect_max}");
+        let bmp = decode_bmp(&dat.must(tex)).expect(tex);
+        assert_eq!((bmp.width, bmp.height), (tex_w, tex_w), "{tex} 尺寸");
+    }
+}

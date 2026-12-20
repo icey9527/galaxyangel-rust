@@ -1936,7 +1936,7 @@ impl SlgScene {
             self.real3d = Some(r3d);
             if fx_drawn != self.fx_draws_seen {
                 println!(
-                    "[SLG-FX] M2 0x1002 真实 CEffect 静态网格 draw 数 {} → {}（battle_elapsed={:.3}s；oe130A01 光束/oe521A01 命中，3D 加法混合，非原版关键帧 1:1）",
+                    "[SLG-FX] M2 0x1002 真实 CEffect 静态网格 draw 数 {} → {}（battle_elapsed={:.3}s；oe130A01/oe130A02 光束 + oe521A.tbl 命中连播，3D 加法混合，静态首帧近似非原版关键帧 1:1）",
                     self.fx_draws_seen, fx_drawn, self.battle_elapsed
                 );
                 self.fx_draws_seen = fx_drawn;
@@ -2150,16 +2150,46 @@ pub fn debug_rat_sp_full(&mut self) {
         };
         match r3d.debug_frame_m2watch("MU101", "MU201", 1500.0) {
             Some(v) => {
+                let cands = v
+                    .candidates
+                    .iter()
+                    .map(|c| match c.dist {
+                        Some(d) => format!(
+                            "yaw={:.0}°→d={:.1}/NDC x[{:.3},{:.3}] y[{:.3},{:.3}]/中心距{:.3}NDC{}",
+                            c.yaw_deg,
+                            d,
+                            c.ndc_bounds[0],
+                            c.ndc_bounds[1],
+                            c.ndc_bounds[2],
+                            c.ndc_bounds[3],
+                            c.center_sep_ndc,
+                            if c.chosen { "【选中】" } else { "" }
+                        ),
+                        None => format!(
+                            "yaw={:.0}°→不可行（NDC x[{:.3},{:.3}] y[{:.3},{:.3}]/中心距{:.3}NDC）",
+                            c.yaw_deg,
+                            c.ndc_bounds[0],
+                            c.ndc_bounds[1],
+                            c.ndc_bounds[2],
+                            c.ndc_bounds[3],
+                            c.center_sep_ndc
+                        ),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("；");
                 let line = format!(
                     "[SLG-CAM] m2watch 观测机位：3D MU101（{}）{:?} → {:?}（= 3D MU201（{}）{:?} + (1500,0,0)）；\
-                     target={:?}（两舰世界包围盒并集中心）yaw=0.0° pitch={:.1}° d={:.1}（cam1/cam2 同设，active 不切；\
-                     NDC x[{:.3},{:.3}] y[{:.3},{:.3}]；逻辑屏 640×480 包围盒 x[{:.1},{:.1}] y[{:.1},{:.1}]）",
+                     target={:?}（两舰世界包围盒并集中心）选中 yaw={:.1}° pitch={:.1}° d={:.1}（cam1/cam2 同设，active 不切；\
+                     NDC x[{:.3},{:.3}] y[{:.3},{:.3}]；逻辑屏 640×480 包围盒 x[{:.1},{:.1}] y[{:.1},{:.1}]）；\
+                     候选：[{}]（首选原版 cam1 首帧朝向 125°/受光面；仅当 125° 不可行或比旧 yaw=0 机位 2771.8 更远时，\
+                     在 90/60/45° 可行候选中取所需距离最小者；NDC 边距 0.86；两舰中心投影间距仅作诊断）",
                     v.watcher_display,
                     v.watcher_before,
                     v.watcher_after,
                     v.target_display,
                     v.target_pos,
                     v.target,
+                    v.yaw.to_degrees(),
                     v.pitch.to_degrees(),
                     v.dist,
                     v.ndc_bounds[0],
@@ -2167,9 +2197,10 @@ pub fn debug_rat_sp_full(&mut self) {
                     v.ndc_bounds[2],
                     v.ndc_bounds[3],
                     v.screen_bounds[0],
-                    v.screen_bounds[1],
                     v.screen_bounds[2],
+                    v.screen_bounds[1],
                     v.screen_bounds[3],
+                    cands,
                 );
                 println!("[SLG] {line}");
                 self.push_log(line);

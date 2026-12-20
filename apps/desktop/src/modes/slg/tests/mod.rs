@@ -1568,19 +1568,19 @@ fn m2_beam_fx_states_follow_real_0x1002_timers_and_are_empty_without_beam() {
     let p1 = f.slot1_progress.expect("槽 1 仍在飞");
     assert!(p1 > 0.60 && p1 < 0.72, "t≈3.0s 槽 1 progress≈0.67：{p1}");
     assert!(f.slot1_hit_age.is_none());
-    // 槽 0 命中后 0.6s：命中闪光年龄越过 FX_HIT_LIFETIME（real3d::hit_plan 不再画），槽 1 仍飞。
+    // 槽 0 命中后 ~0.67s：命中连播按真实 oe521A.tbl 总寿命 1.0s 仍在活跃窗口（0.6s 不再过期），槽 1 仍飞。
     for _ in 0..40 {
         scene.tick(1.0 / 60.0);
     }
     let fx = scene.beam_fx_states();
     let f = &fx[0];
+    let age0 = f.slot0_hit_age.expect("命中年龄继续计");
     assert!(
-        f.slot0_hit_age.expect("命中年龄继续计") >= super::real3d::FX_HIT_LIFETIME,
-        "0.6s 后槽 0 命中闪光应过期：age={:?}",
-        f.slot0_hit_age
+        age0 > 0.6 && age0 < super::real3d::FX_HIT_LIFETIME,
+        "0.6s 后槽 0 命中连播仍在真实表总寿命 1.0s 内：age={age0}"
     );
     assert!(f.slot1_progress.is_some(), "槽 1 仍在飞");
-    // 推进到槽 1 命中（约 4.05s）：此时槽 0 年龄 ≈1.0s 已过期，槽 1 年龄≈0。
+    // 推进到槽 1 命中（约 4.05s）：槽 0 年龄≈1.0s（刚越过真实表总寿命），槽 1 年龄≈0。
     while hit_ticks < 400
         && !scene
             .unit("MU101")
@@ -1596,11 +1596,12 @@ fn m2_beam_fx_states_follow_real_0x1002_timers_and_are_empty_without_beam() {
     let fx = scene.beam_fx_states();
     let f = &fx[0];
     assert!(f.slot0_progress.is_none() && f.slot1_progress.is_none(), "两槽都已命中，无飞行轨迹");
-    assert!(f.slot0_hit_age.expect("槽 0 age") > 0.9, "槽 0 命中已过约 1s：{:?}", f.slot0_hit_age);
+    let age0_at_kill = f.slot0_hit_age.expect("槽 0 age");
+    assert!(age0_at_kill > 0.9, "槽 0 命中已过约 1s：{age0_at_kill}");
     assert!(f.slot1_hit_age.expect("槽 1 命中年龄") < 0.05, "槽 1 刚命中：{:?}", f.slot1_hit_age);
     assert_eq!(f.target_id, "MU201", "目标已阵亡仍用开火时记录的真实目标作命中点");
-    // 再 0.25s：槽 1 命中年龄继续增长（闪光淡出由 real3d::hit_plan 按 FX_HIT_LIFETIME 处理）；
-    // 槽 0 早已过期。注：本局约 5.1s 收尾后 battle_elapsed 不再增长（age 冻结 <0.6），
+    // 再 0.25s：槽 1 命中年龄继续增长（闪光淡出由 real3d::hit_plan 按 oe521A.tbl 真实时序处理）；
+    // 槽 0 此刻年龄 >1.15s 已越过 FX_HIT_LIFETIME=1.0（过期）。注：本局约 5.1s 收尾后 battle_elapsed 不再增长，
     // 因此这里不断言「收尾后输入清空」——收尾由 driver 切走场景，不再绘制 SLG。
     for _ in 0..15 {
         scene.tick(1.0 / 60.0);
@@ -1609,7 +1610,9 @@ fn m2_beam_fx_states_follow_real_0x1002_timers_and_are_empty_without_beam() {
     if let Some(f) = fx.first() {
         let age1 = f.slot1_hit_age.expect("槽 1 命中年龄");
         assert!(age1 > 0.20, "0.25s 后槽 1 命中年龄应增长：{age1}");
-        assert!(f.slot0_hit_age.expect("槽 0 age") > 1.1);
+        let age0 = f.slot0_hit_age.expect("槽 0 age");
+        assert!(age0 > 1.1 && age0 >= super::real3d::FX_HIT_LIFETIME, "0.25s 后槽 0 已越过 1.0s 连播寿命：{age0}");
+        assert!(age1 < super::real3d::FX_HIT_LIFETIME, "槽 1 仍在 1.0s 连播寿命内：{age1}");
         assert!(f.slot0_progress.is_none() && f.slot1_progress.is_none());
     }
 }

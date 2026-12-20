@@ -91,6 +91,25 @@ pub(super) struct M2WatchView {
     pub screen_bounds: [f32; 4],
     pub watcher_display: String,
     pub target_display: String,
+    /// 候选 yaw 评估记录（docs/221：首选原版 cam1 的 125°；仅当 125° 不可行或比旧 yaw=0 机位更远时，
+    /// 在 90/60/45° 可行候选中取所需距离最小者；日志把最终选择/NDC 与每个候选都打出来）。
+    pub candidates: Vec<M2WatchCandidate>,
+}
+
+/// `m2watch` 一个候选 yaw 的评估结果（`yaw_deg` 度；`None` = 该角度不可行）。
+#[cfg(feature = "debug-tools")]
+#[derive(Clone, Debug)]
+pub(super) struct M2WatchCandidate {
+    pub yaw_deg: f32,
+    /// 该 yaw 下把两舰 AABB 并集 8 角放进 NDC 边距 `M2WATCH_NDC_MARGIN` 所需的最小距离
+    /// （已按 cam min/max 夹紧；超出 max 或退化 = None）。
+    pub dist: Option<f32>,
+    /// 该候选距离下的 NDC 包围盒 `[xmin,xmax,ymin,ymax]`（不可行时为计算到的值，仅供诊断）。
+    pub ndc_bounds: [f32; 4],
+    /// 两舰中心投影的 NDC 间距（诊断/日志：yaw≈90° 时两舰在屏幕上上下错开而非左右并排）。
+    pub center_sep_ndc: f32,
+    /// 是否最终选中。
+    pub chosen: bool,
 }
 
 /// 太空元素种类（0x0111 的近似；**不是**原版 1:1 的 CFlare / 3D billboard 渲染）。
@@ -172,23 +191,175 @@ struct SpaceSpriteLayout {
 //
 // 原版 `sub_457890`/`sub_457CA0` 给两槽各建一个 CEffect(id 130)，每帧把世界矩阵放在
 // `start + (end−start)·(1−(3.0−flight)/3.0)` 的当前光束位置；满 3.0s 命中时另建 CEffect(id 520)。
-// **本实现只做静态首帧近似**：取 `.mox [Mesh] #0` 的静态网格 + 静态贴图，经
-// `fmt_x::load_static_x_effect`（占位全零 FrameTransformMatrix 按单位阵）→ `MeshDraw`，
-// 用**加法混合 3D FX 管线**（`Material3d.additive`）绘制。未实现：`*_motion_0.x` 的
-// 关键帧缩放/旋转、CEffect 的粒子发射器、A/B/C 变体与 `oe521A02..06` 的时序、随机旋转、
-// 逐帧透明度、音效。沿光束重复同一真实网格、放大到可见尺度都是**展示近似**，不是原版数值。
+//
+// docs/221（本文件的第二轮增强，全部只读真实 `Assets`）：
+// * 束身：`oe130A02.mox` → `oe130A02_0.x`（2 张 ±12 交叉 quad，真实贴图 `oe131U00.bmp` 64×64
+//   蓝色横向光束）沿屏幕上的光束方向铺 `FX_BEAM_BODY_SEGMENTS` 段（每段局部 X 对齐光束在
+//   相机屏幕平面的投影、局部 Y 为粗细），与 `oe130A01` 星芒（12 轨迹 + 头 + 枪口）叠加 → 连续亮束；
+// * 命中连播：读 `oe521A.tbl` 的 `[Effect0..Effect5]`（#0 mox 名、#1 起始偏移、#2 淡入、#3 保持、
+//   #4 淡出，秒），按真实表的起始/时长在命中后 1.0s 内依次放 `oe521A01..06.mox` 并按
+//   `CEffect::Update` 的 alpha 公式（淡入/保持/淡出）衰减；某些 mesh 不可用则跳过并 warning。
+// **仍是静态首帧网格近似**：不解析 `*_motion_0.x` 的缩放/旋转关键帧、粒子发射器、音效；
+// 束身沿光束等分、展示尺度放大与各段统一视觉尺寸都是近似，不是原版数值。
 const FX_BEAM_MOX: &str = "oe130A01.mox";
-const FX_HIT_MOX: &str = "oe521A01.mox";
+/// 束身：真实 `oe130A02.mox`（横向蓝色光束贴图 `oe131U00.bmp`）。加载失败则退到只画星芒。
+const FX_BEAM_BODY_MOX: &str = "oe130A02.mox";
+/// 真实命中 CEffect 表（`SPAPARAM #215 → Effects id 520 → oe521A.tbl`）。
+const FX_HIT_TABLE: &str = "oe521A.tbl";
+/// 表不可读/无有效段时的回退：单段 `oe521A01.mox` 0.6s 淡出（仅在表解析失败时用，并记 warning）。
+const FX_HIT_FALLBACK_MOX: &str = "oe521A01.mox";
+const FX_HIT_FALLBACK_LIFETIME: f32 = 0.6;
 /// 一条活动光束从起点到当前头部的真实 `oe130A01` 网格实例数。
 const FX_BEAM_TRAIL_COUNT: usize = 12;
 /// 单个 `oe130A01` 的展示缩放：真实网格 21×21 世界单位，×6=126 世界单位。原版 motion 把
-/// 它放大到 0.372×21≈7.8 世界单位（m2watch d≈2771.8 下不足 3px 不可见）；这是近似放大。
+/// 它放大到 0.372×21≈7.8 世界单位；这是近似放大。
 const FX_BEAM_TRAIL_SCALE: f32 = 6.0;
 const FX_BEAM_HEAD_SCALE: f32 = 8.5;
-/// 命中后 `oe521A01` 闪光存活秒数（近似；原版由 CEffect 表时序/动画控制）。
-pub(super) const FX_HIT_LIFETIME: f32 = 0.6;
-/// `oe521A01` 网格半边 320 世界单位；×0.55 基线（随时间 0.75→1.40 倍）也是近似展示尺度。
+/// 真实 `oe521A.tbl` 6 段的表总寿命：A06 = 0.4+0.1+0.001+0.499 = 1.0s（`FxHitStage::total` 的最大值）。
+/// 表解析失败的 0.6s 回退段是唯一例外；`scene.rs` 测试用本常量断言「命中后 >= 1.0s 必然过期」。
+pub(super) const FX_HIT_LIFETIME: f32 = 1.0;
+/// `oe130A02` 束身：真实网格半边 12 → 全宽 24；沿光束铺 `FX_BEAM_BODY_SEGMENTS` 段（纯函数可验证）。
+const FX_BEAM_BODY_SEGMENTS: usize = 10;
+/// 束身粗细展示缩放：真实网格 24×24 → ×9 = 216 世界单位高（原版光效小得多，这里是近似放大）。
+const FX_BEAM_BODY_THICKNESS_SCALE: f32 = 9.0;
+/// 相邻束身段沿光束方向的重叠系数（段间无缝）。
+const FX_BEAM_BODY_OVERLAP: f32 = 1.25;
+/// 命中各段网格的统一视觉半尺寸（世界单位）：`base_scale = FX_HIT_TARGET_HALF_EXTENT / 网格最大坐标绝对值`
+/// （A01..A03 的 ±200 burst 与 A04..A06 的 ±850 ring 属不同建模尺度；原版 motion 缩放未解码，
+/// 这里只做展示归一化，非原版数值）。
+const FX_HIT_TARGET_HALF_EXTENT: f32 = 110.0;
+/// 回退/未知网格尺寸时的基线缩放（旧版 `oe521A01` ×0.55）。
 const FX_HIT_BASE_SCALE: f32 = 0.55;
+
+/// `m2watch` 观测机位候选 yaw（度）：优先原版 cam1 首帧的 125°（受光面），其次 90°/60°/45°；
+/// 选「两舰 AABB 并集完整入屏且所需距离最小」者（并列保留靠前）。docs/221。
+#[cfg(feature = "debug-tools")]
+const M2WATCH_YAW_CANDIDATES_DEG: [f32; 4] = [125.0, 90.0, 60.0, 45.0];
+/// 与 mp01_1_1 cam1 首帧一致的俯仰角（原版 cam1：yaw=125°, pitch=-16°, docs/182/183）。
+#[cfg(feature = "debug-tools")]
+const M2WATCH_PITCH_DEG: f32 = -16.0;
+/// 两舰 AABB 并集 8 角必须落在此 NDC 边距内（view depth 为负的角也算不完整入屏）。
+#[cfg(feature = "debug-tools")]
+const M2WATCH_NDC_MARGIN: f32 = 0.86;
+
+/// `oe521A.tbl` 一个 `[EffectN]` 段 = 一个命中子效果（字段语义由 Iks3DGrp.dll `CEffect::AddSfx`
+/// 按键 #1..#4 读取 + `CEffect::Update` 的 `elapsed - start`、淡入/保持/淡出 alpha 公式核对；docs/221）。
+#[derive(Clone, Debug, PartialEq)]
+struct FxHitStage {
+    /// 真实表 #0 的 mox 名（如 `oe521A01.mox`）。
+    mox: String,
+    /// #1：命中后起始偏移（秒）。
+    start: f32,
+    /// #2：淡入时长（秒）；`t/fade_in`。
+    fade_in: f32,
+    /// #3：淡入后保持时长（秒）。
+    hold: f32,
+    /// #4：保持后淡出时长（秒）；`1-(t-fade_in-hold)/fade_out`。
+    fade_out: f32,
+}
+
+impl FxHitStage {
+    /// 该段真实表的可见总长 = 起始偏移 + 淡入 + 保持 + 淡出。
+    fn total(&self) -> f32 {
+        self.start + self.fade_in + self.hold + self.fade_out
+    }
+
+    /// 命中后 `age` 秒的亮度乘子（0 = 不画），与 `CEffect::Update` 的 alpha 三次分支一一对应：
+    /// `t=age-start<0` 未开始；`t<fade_in` → `t/fade_in`；`t<fade_in+hold` → 1；
+    /// `t<fade_in+hold+fade_out` → `1-(t-fade_in-hold)/fade_out`；否则 0。
+    fn alpha_at(&self, age: f32) -> f32 {
+        if !age.is_finite() || !self.total().is_finite() {
+            return 0.0;
+        }
+        let t = age - self.start;
+        if t < 0.0 {
+            return 0.0;
+        }
+        if t >= self.fade_in + self.hold + self.fade_out {
+            return 0.0;
+        }
+        let a = if self.fade_in > 0.0 && t < self.fade_in {
+            t / self.fade_in
+        } else {
+            1.0
+        };
+        let fade_start = self.fade_in + self.hold;
+        if t <= fade_start || self.fade_out <= 0.0 {
+            return a.clamp(0.0, 1.0);
+        }
+        let f = 1.0 - (t - fade_start) / self.fade_out;
+        (a * f.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+    }
+}
+
+/// 命中 CEffect 表里的一段 → 可绘制槽位（真实表时序 + 加载后的 `fx_models` 下标）。
+#[derive(Clone, Debug, PartialEq)]
+struct FxHitSlot {
+    stage: FxHitStage,
+    /// `fx_models` 下标；`None` = 该 mox 加载失败（已记 warning，`hit_plan` 跳过该段）。
+    model: Option<usize>,
+    /// 展示基线缩放（`FX_HIT_TARGET_HALF_EXTENT / 网格最大坐标绝对值`；随 age 再乘 0.75→1.40）。
+    base_scale: f32,
+}
+
+/// 命中连播的总寿命 = 各段 `total()` 的最大值（真实 `oe521A.tbl` = 1.0s）。
+fn hit_sequence_lifetime(slots: &[FxHitSlot]) -> f32 {
+    slots
+        .iter()
+        .map(|s| s.stage.total())
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .fold(0.0f32, f32::max)
+}
+
+/// 单个网格（已展开顶点）的最大坐标绝对值 → 视觉归一化用。
+fn model_max_extent(model: &ModelCpu) -> Option<f32> {
+    let mut m = 0.0f32;
+    let mut any = false;
+    for part in &model.parts {
+        for v in &part.vertices {
+            for x in v.position {
+                if x.is_finite() {
+                    any = true;
+                    m = m.max(x.abs());
+                }
+            }
+        }
+    }
+    (any && m > 1e-6).then_some(m)
+}
+
+/// 解析 `oe521A.tbl`：`[Effect0..]` ordinal `#0`=mox 名、`#1`=起始偏移、`#2`=淡入、`#3`=保持、`#4`=淡出（秒）。
+/// 返回 `(按表顺序的有效段, 非致命 warning)`；一段都解析不出才算失败（调用方回退单段 0.6s）。
+fn parse_hit_stages(tbl_bytes: &[u8]) -> Result<(Vec<FxHitStage>, Vec<String>), String> {
+    let tbl = fmt_tbl::Iidx::parse(tbl_bytes).map_err(|e| format!("解析 {FX_HIT_TABLE} 失败：{e}"))?;
+    let mut stages = Vec::new();
+    let mut notes = Vec::new();
+    for n in 0..64u32 {
+        let section = format!("Effect{n}");
+        let Some(name) = tbl.get_by_id_str(&section, 0) else {
+            continue;
+        };
+        let name = name.trim().to_owned();
+        let num = |idx: u32| -> Option<f32> {
+            tbl.get_by_id_str(&section, idx)
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|x| x.is_finite() && *x >= 0.0)
+        };
+        match (name.is_empty(), num(1), num(2), num(3), num(4)) {
+            (false, Some(start), Some(fade_in), Some(hold), Some(fade_out)) => {
+                stages.push(FxHitStage { mox: name, start, fade_in, hold, fade_out });
+            }
+            (true, ..) => {}
+            (false, ..) => notes.push(format!(
+                "[M2 特效] {FX_HIT_TABLE} [{section}]（{name}）键 #1..#4 缺失/非法，跳过该段"
+            )),
+        }
+    }
+    if stages.is_empty() {
+        return Err(format!("{FX_HIT_TABLE} 没有可解析的 [EffectN] 段"));
+    }
+    Ok((stages, notes))
+}
 
 /// 一条由真实 0x1002 规则状态采集的特效输入（`SlgScene::beam_fx_states`；默认 M1 局为空）。
 ///
@@ -251,19 +422,79 @@ fn fx_model_at(pos: [f32; 3], scale: f32) -> Mat4 {
     }
 }
 
+/// 束身 `oe130A02` 段：沿 `start→head` 等分 `FX_BEAM_BODY_SEGMENTS` 段，每段一张真实交叉 quad
+/// 网格做**相机朝向 billboard**：局部 X 轴 = 光束方向投影到相机屏幕平面（去掉沿 `camera_forward`
+/// 的分量）、局部 Y 轴 = 相机 up（`forward × cross(up, forward)`，不随光束左右方向翻转）、
+/// 局部 Z 轴 = 相机 forward。
+/// 这样真实贴图 `oe131U00.bmp` 的横向蓝色光束线正好落在 start→head 的屏幕连线上。
+/// 网格全宽 24（半边 12）+ 粗细缩放 `FX_BEAM_BODY_THICKNESS_SCALE`；段长×`FX_BEAM_BODY_OVERLAP`
+/// 重叠避免缝。纯函数；光束正对相机（屏幕投影退化）或长度≈0 时返回空（头部星芒照画）。
+fn beam_body_plan(
+    start: [f32; 3],
+    head: [f32; 3],
+    camera_forward: [f32; 3],
+    body_model: usize,
+    slot: u8,
+) -> Vec<FxDrawCpu> {
+    let axis = [head[0] - start[0], head[1] - start[1], head[2] - start[2]];
+    let length = len3(axis);
+    if !length.is_finite() || length <= 1e-3 {
+        return Vec::new();
+    }
+    let dir = [axis[0] / length, axis[1] / length, axis[2] / length];
+    let f = norm3(camera_forward);
+    let along = dot3(dir, f);
+    let mut right = [dir[0] - f[0] * along, dir[1] - f[1] * along, dir[2] - f[2] * along];
+    let rl = len3(right);
+    if !rl.is_finite() || rl <= 1e-4 {
+        return Vec::new();
+    }
+    right = [right[0] / rl, right[1] / rl, right[2] / rl];
+    let cam_right = norm3(cross3([0.0, 1.0, 0.0], f));
+    let up = cross3(f, cam_right);
+    let slot_scale = if slot == 0 { 1.0 } else { 0.86 };
+    let seg_len = length / FX_BEAM_BODY_SEGMENTS as f32;
+    let sx = seg_len * FX_BEAM_BODY_OVERLAP / 24.0; // 真实网格全宽 24（±12）
+    let sy = FX_BEAM_BODY_THICKNESS_SCALE * slot_scale;
+    let rows = [
+        [right[0] * sx, right[1] * sx, right[2] * sx, 0.0],
+        [up[0] * sy, up[1] * sy, up[2] * sy, 0.0],
+        [f[0] * sy, f[1] * sy, f[2] * sy, 0.0],
+    ];
+    let tint_k = if slot == 0 { 1.0 } else { 0.80 };
+    let mut out = Vec::with_capacity(FX_BEAM_BODY_SEGMENTS);
+    for i in 0..FX_BEAM_BODY_SEGMENTS {
+        let t_mid = (i as f32 + 0.5) / FX_BEAM_BODY_SEGMENTS as f32;
+        let pos = lerp3(start, head, t_mid);
+        out.push(FxDrawCpu {
+            model: body_model,
+            world: Mat4 {
+                rows: [rows[0], rows[1], rows[2], [pos[0], pos[1], pos[2], 1.0]],
+            },
+            // 真实 oe131U00 贴图较暗（均值 ~6/255），加法叠亮；越靠头越亮。
+            tint: 1.35 * tint_k * (0.85 + 0.15 * t_mid),
+        });
+    }
+    out
+}
+
 /// 一条飞行中的 0x1002 槽 → 真实 `oe130A01` 实例序列：
-/// 起点→头部均匀排布 `FX_BEAM_TRAIL_COUNT` 个（越靠头越大越亮）+ 头部亮斑 + 枪口闪光。
+/// 起点→头部均匀排布 `FX_BEAM_TRAIL_COUNT` 个（越靠头越大越亮）+ 头部亮斑 + 枪口闪光，
+/// 末尾追加真实 `oe130A02` 横向光束束身（`FX_BEAM_BODY_SEGMENTS` 段，若已加载）。
 /// 头部位置 = `beam_head_pos(start, end, progress)`。纯函数（不依赖 GPU/资产）。
+/// 顺序：trail[0..12] → head → muzzle → body[0..N]（因此 head 恒在 `FX_BEAM_TRAIL_COUNT`）。
 fn beam_plan(
     start: [f32; 3],
     end: [f32; 3],
     progress: f32,
     beam_model: usize,
+    body_model: Option<usize>,
+    camera_forward: [f32; 3],
     slot: u8,
 ) -> Vec<FxDrawCpu> {
     let head = beam_head_pos(start, end, progress);
     let slot_scale = if slot == 0 { 1.0 } else { 0.86 };
-    let mut out = Vec::with_capacity(FX_BEAM_TRAIL_COUNT + 2);
+    let mut out = Vec::with_capacity(FX_BEAM_TRAIL_COUNT + 2 + FX_BEAM_BODY_SEGMENTS);
     for i in 0..FX_BEAM_TRAIL_COUNT {
         let t = (i + 1) as f32 / FX_BEAM_TRAIL_COUNT as f32;
         out.push(FxDrawCpu {
@@ -282,29 +513,60 @@ fn beam_plan(
         world: fx_model_at(start, FX_BEAM_HEAD_SCALE * 0.8 * slot_scale),
         tint: 0.85,
     });
+    if let Some(body) = body_model {
+        out.extend(beam_body_plan(start, head, camera_forward, body, slot));
+    }
     out
 }
 
-/// 命中闪光计划：`age` 秒内画真实 `oe521A01`（随时间放大、变暗）+ 目标点 `oe130A01` 亮斑；
-/// 过期（`age<0` / 非有限 / `>= FX_HIT_LIFETIME`）返回空。
-fn hit_plan(at: [f32; 3], age: f32, beam_model: usize, hit_model: usize) -> Vec<FxDrawCpu> {
-    if !age.is_finite() || age < 0.0 || age >= FX_HIT_LIFETIME {
+/// 命中 CEffect 连播计划（纯函数）：
+/// * `age` = 命中后秒数；总寿命 = 各段 `total()` 最大值（真实 `oe521A.tbl` = 1.0s）；
+/// * 按真实表顺序遍历 `hit_slots`：`model=None`（加载失败）跳过；alpha = `stage.alpha_at(age)`
+///   ≤0 跳过；否则画该段真实网格：统一按 `base_scale·(0.75+0.65k)` 放大（k=age/lifetime）、
+///   `tint = 0.95·alpha`（alpha 即 CEffect::Update 的淡入/保持/淡出乘子）；
+/// * 有可见段时再在目标点叠一个真实 `oe130A01` 白热核心（随时间放大淡出，`0.75·(1-k)^0.8`）。
+/// 过期（`age<0` / 非有限 / `>= lifetime` / 空槽位）返回空。
+fn hit_plan(at: [f32; 3], age: f32, beam_model: usize, hit_slots: &[FxHitSlot]) -> Vec<FxDrawCpu> {
+    if !age.is_finite() || age < 0.0 || hit_slots.is_empty() {
         return Vec::new();
     }
-    let k = (age / FX_HIT_LIFETIME).clamp(0.0, 1.0);
-    let fade = (1.0 - k).powf(0.8);
-    vec![
-        FxDrawCpu {
-            model: hit_model,
-            world: fx_model_at(at, FX_HIT_BASE_SCALE * (0.75 + 0.65 * k)),
-            tint: 0.95 * fade,
-        },
-        FxDrawCpu {
+    let lifetime = hit_sequence_lifetime(hit_slots);
+    if !(lifetime.is_finite() && lifetime > 0.0) || age >= lifetime {
+        return Vec::new();
+    }
+    let k = (age / lifetime).clamp(0.0, 1.0);
+    let mut out = Vec::new();
+    for slot in hit_slots {
+        let Some(model) = slot.model else {
+            continue;
+        };
+        let alpha = slot.stage.alpha_at(age);
+        if alpha <= 0.0 {
+            continue;
+        }
+        out.push(FxDrawCpu {
+            model,
+            world: fx_model_at(at, slot.base_scale * (0.75 + 0.65 * k)),
+            tint: 0.95 * alpha,
+        });
+    }
+    if out.is_empty() {
+        return out;
+    }
+    let first_start = hit_slots
+        .iter()
+        .map(|s| s.stage.start)
+        .filter(|s| s.is_finite())
+        .fold(f32::INFINITY, f32::min);
+    let core = 0.75 * (1.0 - k).powf(0.8);
+    if age >= first_start && core > 0.0 {
+        out.push(FxDrawCpu {
             model: beam_model,
             world: fx_model_at(at, FX_BEAM_HEAD_SCALE * 1.5 * (0.8 + 0.4 * k)),
-            tint: 0.75 * fade,
-        },
-    ]
+            tint: core,
+        });
+    }
+    out
 }
 
 pub(super) struct SlgReal3d {
@@ -341,13 +603,15 @@ pub(super) struct SlgReal3d {
     /// 太空元素（仅 0x0111 加载；真实贴图放 `textures`，CPU 布局/投影在此）。
     /// 顺序 = 绘制顺序（先行星、后光斑）。
     space: Vec<SpaceElement>,
-    /// M2 0x1002 真实 CEffect 静态网格（`oe130A01.mox` / `oe521A01.mox`；**不计入** `models`
-    /// 的单位/小行星计数）。只有规则层 `beam_shots>0` 且有活动槽/未过期命中时才提交 draw。
+    /// M2 0x1002 真实 CEffect 静态网格（`oe130A01.mox` / `oe130A02.mox` / `oe521A01..06.mox`；
+    /// **不计入** `models` 的单位/小行星计数）。只有规则层 `beam_shots>0` 且有活动槽/未过期命中时才 draw。
     fx_models: Vec<ModelCpu>,
-    /// `fx_models` 中的光束模型下标（`oe130A01`）。
+    /// `fx_models` 中的光束星芒模型下标（`oe130A01`）。
     fx_beam: Option<usize>,
-    /// `fx_models` 中的命中模型下标（`oe521A01`）。
-    fx_hit: Option<usize>,
+    /// `fx_models` 中的光束束身模型下标（`oe130A02`；加载失败 = None → 只画星芒）。
+    fx_beam_body: Option<usize>,
+    /// 命中 CEffect 连播槽位：真实 `oe521A.tbl` 顺序 `Effect0..N`，每段带真实时序与模型下标。
+    fx_hits: Vec<FxHitSlot>,
     fx_gpu_models: Vec<ModelGpu>,
     /// 最近一帧实际提交的 effect mesh draw 数（诊断用）。
     #[allow(dead_code)]
@@ -693,6 +957,139 @@ fn load_model(
         return Err(format!("{mox_name} 的 LOD0 {mesh_file} 没有可绘制 part"));
     }
     Ok(ModelCpu { parts })
+}
+
+/// 加载一个真实 CEffect `.mox`（静态首帧）到独立 `fx_models`；失败只记 warning 并返回 `None`。
+/// 成功时把摘要（part/顶点/三角/贴图）压进 `fx_loaded` 供 info 明示真实资源。
+fn load_fx_model(
+    assets: &Assets,
+    mox_name: &str,
+    fx_models: &mut Vec<ModelCpu>,
+    textures: &mut HashMap<String, fmt_image::Surface>,
+    warnings: &mut Vec<String>,
+    fx_loaded: &mut Vec<String>,
+) -> Option<usize> {
+    match load_model(assets, mox_name, textures, warnings, true) {
+        Ok(m) => {
+            let parts = m.parts.len();
+            let verts: usize = m.parts.iter().map(|p| p.vertices.len()).sum();
+            let tris: usize = m.parts.iter().map(|p| p.indices.len() / 3).sum();
+            let tex: Vec<String> = m
+                .parts
+                .iter()
+                .filter_map(|p| p.texture_key.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let i = fx_models.len();
+            fx_models.push(m);
+            fx_loaded.push(format!(
+                "{mox_name}（{} part / {} 展开顶点 / {} 三角 / 贴图 {}）",
+                parts,
+                verts,
+                tris,
+                tex.join("+")
+            ));
+            Some(i)
+        }
+        Err(e) => {
+            warnings.push(format!(
+                "[M2 特效] {mox_name} 真实 CEffect 静态网格不可用，对应特效跳过：{e}"
+            ));
+            None
+        }
+    }
+}
+
+/// 评估 `m2watch` 一个候选 yaw（docs/221）：按两舰 AABB 并集 `corners` 的 8 个角求把全部角
+/// 放进 NDC 边距 `M2WATCH_NDC_MARGIN` 所需的最小视距（深度 = d + rz，`eye = target − d·forward`；
+/// 要求 |r| ≤ margin·tan·depth → d ≥ |r|/(margin·tan) − rz，取各角最大值）。
+/// 可行 = 距离有限、在 (0, max_dist]、夹到 min_dist 后全部角 depth>near 且 |ndc| ≤ margin+2e-3。
+/// 另给出两舰中心投影的 NDC 间距 `center_sep_ndc` 仅供日志/单测诊断（不作可行性门槛；
+/// yaw=90° 在 pitch=-16° 下两舰上下错开、仍完整入屏）。不含 GPU 依赖；`dist = None` 表示不可行。
+/// NDC 的 y 向上为正（D3D 约定）。
+#[cfg(feature = "debug-tools")]
+#[allow(clippy::too_many_arguments)]
+fn evaluate_m2watch_yaw(
+    yaw_deg: f32,
+    pitch: f32,
+    target: [f32; 3],
+    corners: &[[f32; 3]],
+    watcher_pos: [f32; 3],
+    target_pos: [f32; 3],
+    tan_x: f32,
+    tan_y: f32,
+    near: f32,
+    min_dist: f32,
+    max_dist: f32,
+) -> M2WatchCandidate {
+    let eps = 2e-3;
+    let yaw = yaw_deg.to_radians();
+    let forward = forward_from_ypr(yaw, pitch);
+    let right = norm3(cross3([0.0, 1.0, 0.0], forward));
+    let up = cross3(forward, right);
+    let mut dist = 0.0f32;
+    for c in corners {
+        let d = [c[0] - target[0], c[1] - target[1], c[2] - target[2]];
+        let rx = dot3(d, right).abs();
+        let ry = dot3(d, up).abs();
+        let rz = dot3(d, forward);
+        dist = dist.max(rx / (M2WATCH_NDC_MARGIN * tan_x) - rz);
+        dist = dist.max(ry / (M2WATCH_NDC_MARGIN * tan_y) - rz);
+    }
+    let mut feasible = dist.is_finite() && dist > 0.0 && dist <= max_dist;
+    let cand_dist = if feasible { dist.clamp(min_dist, max_dist) } else { 0.0 };
+    let mut ndc = [f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY];
+    let mut center_sep = 0.0f32;
+    if feasible {
+        for c in corners {
+            let d = [c[0] - target[0], c[1] - target[1], c[2] - target[2]];
+            let depth = dot3(d, forward) + cand_dist;
+            if !(depth > near) {
+                feasible = false;
+                break;
+            }
+            let nx = dot3(d, right) / (depth * tan_x);
+            let ny = dot3(d, up) / (depth * tan_y);
+            if !(nx.is_finite() && ny.is_finite()) {
+                feasible = false;
+                break;
+            }
+            ndc[0] = ndc[0].min(nx);
+            ndc[1] = ndc[1].max(nx);
+            ndc[2] = ndc[2].min(ny);
+            ndc[3] = ndc[3].max(ny);
+        }
+        if feasible
+            && (ndc[0] < -M2WATCH_NDC_MARGIN - eps
+                || ndc[1] > M2WATCH_NDC_MARGIN + eps
+                || ndc[2] < -M2WATCH_NDC_MARGIN - eps
+                || ndc[3] > M2WATCH_NDC_MARGIN + eps)
+        {
+            feasible = false;
+        }
+        if feasible {
+            let project = |p: [f32; 3]| -> Option<(f32, f32)> {
+                let d = [p[0] - target[0], p[1] - target[1], p[2] - target[2]];
+                let depth = dot3(d, forward) + cand_dist;
+                (depth > near)
+                    .then(|| (dot3(d, right) / (depth * tan_x), dot3(d, up) / (depth * tan_y)))
+            };
+            match (project(watcher_pos), project(target_pos)) {
+                (Some((ax, ay)), Some((bx, by))) => {
+                    center_sep = ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt();
+                }
+                _ => feasible = false,
+            }
+        }
+    }
+    M2WatchCandidate {
+        yaw_deg,
+        dist: feasible.then_some(cand_dist),
+        ndc_bounds: ndc,
+        center_sep_ndc: center_sep,
+        chosen: false,
+    }
 }
 
 impl SlgReal3d {
@@ -1063,52 +1460,78 @@ impl SlgReal3d {
             },
         ];
 
-        // ---- M2 0x1002 真实 CEffect 静态网格（oe130A01 光束 / oe521A01 命中）----
+        // ---- M2 0x1002 真实 CEffect 静态网格（oe130A01 星芒 / oe130A02 束身 / oe521A01..06 命中连播）----
         // 独立于 `models`（不改变既有单位/小行星模型计数与绘制）；加载失败只记 warning，
-        // 对应特效在 `draw_effects` 里自然为空，不影响默认 M1 画面。
+        // 对应特效在 `draw_effects` 里自然跳过，不影响默认 M1 画面。
         let mut fx_models: Vec<ModelCpu> = Vec::new();
-        let mut fx_beam: Option<usize> = None;
-        let mut fx_hit: Option<usize> = None;
         let mut fx_loaded: Vec<String> = Vec::new();
-        for (mox_name, is_hit) in [(FX_BEAM_MOX, false), (FX_HIT_MOX, true)] {
-            match load_model(assets, mox_name, &mut textures, &mut warnings, true) {
-                Ok(m) => {
-                    let parts = m.parts.len();
-                    let verts: usize = m.parts.iter().map(|p| p.vertices.len()).sum();
-                    let tris: usize = m.parts.iter().map(|p| p.indices.len() / 3).sum();
-                    let tex: Vec<String> = m
-                        .parts
-                        .iter()
-                        .filter_map(|p| p.texture_key.clone())
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .into_iter()
-                        .collect();
-                    let i = fx_models.len();
-                    fx_models.push(m);
-                    if is_hit {
-                        fx_hit = Some(i);
-                    } else {
-                        fx_beam = Some(i);
-                    }
-                    fx_loaded.push(format!(
-                        "{mox_name}（{} part / {} 展开顶点 / {} 三角 / 贴图 {}）",
-                        parts,
-                        verts,
-                        tris,
-                        tex.join("+")
-                    ));
-                }
-                Err(e) => warnings.push(format!(
-                    "[M2 特效] {mox_name} 真实 CEffect 静态网格不可用，对应特效禁用：{e}"
-                )),
+        let fx_beam = load_fx_model(
+            assets,
+            FX_BEAM_MOX,
+            &mut fx_models,
+            &mut textures,
+            &mut warnings,
+            &mut fx_loaded,
+        );
+        let fx_beam_body = load_fx_model(
+            assets,
+            FX_BEAM_BODY_MOX,
+            &mut fx_models,
+            &mut textures,
+            &mut warnings,
+            &mut fx_loaded,
+        );
+        // 命中 CEffect（id 520）：读真实 `oe521A.tbl`（Effect0..N → oe521A01..06.mox + 起始/淡入/保持/淡出秒数）。
+        let stages_result = assets
+            .read_path(FX_HIT_TABLE)
+            .map_err(|e| format!("读不到 {FX_HIT_TABLE}：{e}"))
+            .and_then(|b| parse_hit_stages(&b));
+        let stages: Vec<FxHitStage> = match stages_result {
+            Ok((stages, notes)) => {
+                warnings.extend(notes);
+                stages
             }
+            Err(e) => {
+                warnings.push(format!(
+                    "[M2 特效] {e}；命中特效回退单段 {FX_HIT_FALLBACK_MOX} {FX_HIT_FALLBACK_LIFETIME}s"
+                ));
+                vec![FxHitStage {
+                    mox: FX_HIT_FALLBACK_MOX.to_owned(),
+                    start: 0.0,
+                    fade_in: 0.0,
+                    hold: 0.0,
+                    fade_out: FX_HIT_FALLBACK_LIFETIME,
+                }]
+            }
+        };
+        let mut fx_hits: Vec<FxHitSlot> = Vec::new();
+        for stage in stages {
+            let model = load_fx_model(
+                assets,
+                &stage.mox,
+                &mut fx_models,
+                &mut textures,
+                &mut warnings,
+                &mut fx_loaded,
+            );
+            let base_scale = model
+                .and_then(|i| model_max_extent(&fx_models[i]))
+                .map(|ext| FX_HIT_TARGET_HALF_EXTENT / ext)
+                .unwrap_or(FX_HIT_BASE_SCALE);
+            fx_hits.push(FxHitSlot { stage, model, base_scale });
         }
+        let fx_hit_life = hit_sequence_lifetime(&fx_hits);
+        let fx_hit_loaded = fx_hits.iter().filter(|s| s.model.is_some()).count();
         let fx_note = if fx_loaded.is_empty() {
             "M2 0x1002 CEffect 静态特效未启用（资产缺失/解析失败，见 warning）".to_owned()
         } else {
             format!(
-                "M2 0x1002 CEffect 静态首帧近似（真实资产 {}；3D 加法混合；未实现原版 CEffect 关键帧/旋转/粒子/混合/音效，沿光束重复同一真实网格且展示尺度经放大，非 1:1）",
-                fx_loaded.join(" + ")
+                "M2 0x1002 CEffect 静态首帧近似（真实资产 {}；命中 oe521A.tbl {} 段中 {} 段加载，按真实表起始/淡入/保持/淡出时序连播 {:.3}s；束身沿屏幕光束方向铺 {} 段；3D 加法混合；未实现原版 CEffect 关键帧/旋转/粒子/混合/音效，展示尺度经放大且各段网格视觉尺寸归一化，非 1:1）",
+                fx_loaded.join(" + "),
+                fx_hits.len(),
+                fx_hit_loaded,
+                fx_hit_life,
+                FX_BEAM_BODY_SEGMENTS
             )
         };
 
@@ -1163,7 +1586,8 @@ impl SlgReal3d {
             space,
             fx_models,
             fx_beam,
-            fx_hit,
+            fx_beam_body,
+            fx_hits,
             fx_gpu_models: Vec::new(),
             fx_draws_last: 0,
         })
@@ -1271,9 +1695,15 @@ impl SlgReal3d {
     /// （0x0111：MU101=GA002@(2800,600,-6800)、MU201=ENEMY01@(-11300,600,6000)）——两套坐标不同；
     /// 只调相机在真实屏幕上同时看不到两舰。此处只动 debug 的 3D 实例平移，不改规则/伤害。
     ///
-    /// 机位：yaw=0（世界 +X 落在屏幕水平方向 → 两舰左右并排）、pitch=-16°（与 mp01_1_1 cam1 首帧
-    /// 相同）、target=两舰包围盒并集中心；距离按实际模型顶点包围盒 + fovY/aspect 求能放下两舰的
-    /// 最小距离，再留 NDC 边距 `M2WATCH_NDC_MARGIN`。返回 `None` = 实例缺失/包围盒非法。
+    /// 机位（docs/221）：pitch=-16° 与 mp01_1_1 cam1 首帧相同；yaw 候选 = 原版 cam1 首帧朝向
+    /// 125°（受光面）+ 90°/60°/45°。每个候选按两舰模型顶点 AABB 并集的 8 个角求「完整落在 NDC
+    /// 边距 `M2WATCH_NDC_MARGIN` 内」的最小距离（[`evaluate_m2watch_yaw`]）。选择规则：
+    /// * 125° 可行且所需距离 ≤ 旧 m2watch（docs/219）的 yaw=0 参考距离（2771.8）→ **保留 125°**
+    ///   （真实数据：d≈2451.0，比旧机位更近且沿用原版受光朝向）；
+    /// * 否则在 90/60/45° 的可行候选中取所需距离最小者（并列取靠前）。
+    /// target 仍为两舰 AABB 并集中心。每个候选的 yaw/所需距离/NDC/两舰中心投影间距都写进
+    /// [`M2WatchView::candidates`] 供日志与单测。
+    /// 返回 `None` = 实例缺失/包围盒非法/没有可行候选。
     #[cfg(feature = "debug-tools")]
     pub(super) fn debug_frame_m2watch(
         &mut self,
@@ -1282,8 +1712,6 @@ impl SlgReal3d {
         gap: f32,
     ) -> Option<M2WatchView> {
         const LOGICAL: (u32, u32) = (640, 480);
-        const PITCH_DEG: f32 = -16.0;
-        const M2WATCH_NDC_MARGIN: f32 = 0.86;
         if !(gap.is_finite() && gap != 0.0) {
             return None;
         }
@@ -1321,14 +1749,10 @@ impl SlgReal3d {
             (bmin[1] + bmax[1]) * 0.5,
             (bmin[2] + bmax[2]) * 0.5,
         ];
-        let yaw = 0.0f32;
-        let pitch = PITCH_DEG.to_radians();
-        let forward = forward_from_ypr(yaw, pitch);
-        let right = norm3(cross3([0.0, 1.0, 0.0], forward));
-        let up = cross3(forward, right);
+        let pitch = M2WATCH_PITCH_DEG.to_radians();
         let tan_y = (self.fov_y_rad * 0.5).tan();
         let tan_x = tan_y * (LOGICAL.0 as f32 / LOGICAL.1 as f32);
-        if !(tan_y.is_finite() && tan_y > 0.0) {
+        if !(tan_y.is_finite() && tan_y > 0.0 && tan_x.is_finite() && tan_x > 0.0) {
             return None;
         }
         let corners = [
@@ -1341,22 +1765,43 @@ impl SlgReal3d {
             [bmax[0], bmax[1], bmin[2]],
             [bmax[0], bmax[1], bmax[2]],
         ];
-        // 深度 = d + rz（eye = target − d·forward）；要求 |r| ≤ margin·tan·(d + rz)
-        // → d ≥ |r| / (margin·tan) − rz。取 8 个角的最大值。
-        let mut dist = 0.0f32;
-        for c in corners {
-            let d = [c[0] - target[0], c[1] - target[1], c[2] - target[2]];
-            let rx = dot3(d, right).abs();
-            let ry = dot3(d, up).abs();
-            let rz = dot3(d, forward);
-            dist = dist.max(rx / (M2WATCH_NDC_MARGIN * tan_x) - rz);
-            dist = dist.max(ry / (M2WATCH_NDC_MARGIN * tan_y) - rz);
-        }
         let max_dist = self.cam1.max.min(self.cam2.max);
-        if !dist.is_finite() || dist <= 0.0 {
-            return None;
-        }
-        dist = dist.clamp((self.near * 4.0).min(max_dist), max_dist);
+        let min_dist = (self.near * 4.0).min(max_dist);
+        let mut candidates: Vec<M2WatchCandidate> = M2WATCH_YAW_CANDIDATES_DEG
+            .iter()
+            .map(|&yaw_deg| {
+                evaluate_m2watch_yaw(
+                    yaw_deg, pitch, target, &corners, watcher_after, target_pos, tan_x, tan_y,
+                    self.near, min_dist, max_dist,
+                )
+            })
+            .collect();
+        // 旧 m2watch（docs/219）的 yaw=0 参考距离：只在 125° 可行且不比它远时保留 125°
+        // （原版 cam1 首帧朝向/受光面）；否则在 90/60/45° 的可行候选中取所需距离最小者。
+        let baseline0 = evaluate_m2watch_yaw(
+            0.0, pitch, target, &corners, watcher_after, target_pos, tan_x, tan_y, self.near,
+            min_dist, max_dist,
+        );
+        let primary_ok = candidates[0].dist.is_some()
+            && baseline0
+                .dist
+                .map_or(true, |b| candidates[0].dist.expect("checked is_some") <= b + 1e-3);
+        let chosen_idx = if primary_ok {
+            0
+        } else {
+            let mut best: Option<(usize, f32)> = None;
+            for (i, c) in candidates.iter().enumerate().skip(1) {
+                if let Some(d) = c.dist {
+                    if best.map_or(true, |(_, bd)| d < bd - 1e-3) {
+                        best = Some((i, d));
+                    }
+                }
+            }
+            best?.0
+        };
+        let yaw = candidates[chosen_idx].yaw_deg.to_radians();
+        let dist = candidates[chosen_idx].dist?;
+        candidates[chosen_idx].chosen = true;
 
         // 两套相机都给同一机位（`--camera cam2` 时也生效）；不切换 active，不改正式默认值。
         self.cam1.yaw = yaw;
@@ -1400,6 +1845,7 @@ impl SlgReal3d {
             screen_bounds,
             watcher_display,
             target_display,
+            candidates,
         })
     }
 
@@ -1518,9 +1964,12 @@ impl SlgReal3d {
     /// 把 [`BeamFxState`] 变成 effect mesh draw 列表（纯 CPU；不依赖 GPU）。
     fn plan_effect_draws(&self, fx: &[BeamFxState]) -> Vec<FxDrawCpu> {
         let mut out = Vec::new();
-        let (Some(beam_model), Some(hit_model)) = (self.fx_beam, self.fx_hit) else {
+        let Some(beam_model) = self.fx_beam else {
             return out;
         };
+        // 当前相机的 forward（束身 billboard 的朝向）；m2watch 下 active 相机即观测机位。
+        let rig = *self.active_rig();
+        let camera_forward = forward_from_ypr(rig.yaw, rig.pitch);
         for st in fx {
             let Some(start) = self.instance_translation(&st.attacker_id) else {
                 continue;
@@ -1533,17 +1982,25 @@ impl SlgReal3d {
                 (1u8, st.slot1_progress, st.slot1_hit_age),
             ] {
                 if let Some(p) = progress {
-                    out.extend(beam_plan(start, end, p, beam_model, slot));
+                    out.extend(beam_plan(
+                        start,
+                        end,
+                        p,
+                        beam_model,
+                        self.fx_beam_body,
+                        camera_forward,
+                        slot,
+                    ));
                 }
                 if let Some(age) = hit_age {
-                    out.extend(hit_plan(end, age, beam_model, hit_model));
+                    out.extend(hit_plan(end, age, beam_model, &self.fx_hits));
                 }
             }
         }
         out
     }
 
-    /// 提交真实 CEffect 静态网格的 **3D 加法混合** draw（`oe130A01` 光束 / `oe521A01` 命中）。
+    /// 提交真实 CEffect 静态网格的 **3D 加法混合** draw（`oe130A01`/`oe130A02` 光束 + `oe521A01..06` 命中连播）。
     ///
     /// 必须在 `draw`（懒上传 + `set_camera3d`）之后、`end_frame` 之前调用。默认 M1 局
     /// （规则层 `beam_shots==0`）`fx` 为空 → **不提交任何 draw**（默认截图不变）。
@@ -2229,8 +2686,9 @@ mod tests {
         assert!(warnings[0].contains("frea_01") && warnings[0].contains("禁用"), "{warnings:?}");
     }
 
-    /// `--cam-script m2watch`（docs/219）：3D MU101 挪到 3D MU201 旁 1500 后，机位同时容纳两舰，
-    /// 两套相机都设同一机位、不切换 active；两舰中心分居屏幕左右、各自在画面内。
+    /// `--cam-script m2watch`（docs/221）：3D MU101 挪到 3D MU201 旁 1500 后，机位在
+    /// 125°/90°/60°/45° 候选中选「可行且距离最小」者（首选原版 cam1 首帧朝向 125°），
+    /// 两套相机都设同一机位、不切换 active；两舰 AABB 并集 8 角完整落在 NDC 边距 0.86 内。
     #[test]
     #[cfg(feature = "debug-tools")]
     fn m2watch_view_moves_mu101_next_to_mu201_and_frames_both() {
@@ -2273,9 +2731,31 @@ mod tests {
         ]);
         assert!((gap - 1500.0).abs() < 0.01, "两舰 3D 间距应为 1500：{gap}");
 
-        // ② 相机：yaw=0（+X 水平）、pitch=-16°；active 仍是 cam1；cam2 也写入同一机位。
+        // ② 相机：pitch=-16°（原版 cam1 首帧）；候选 125/90/60/45° 全评估并记录；
+        // 125°（原版 cam1 首帧朝向/受光面）可行且不比旧 yaw=0 参考机位远 → 保留 125°；
+        // 否则在 90/60/45° 可行候选中取所需距离最小者。active 仍是 cam1；cam2 也写入同一机位。
         let (yaw, pitch, dist, target) = r.camera_pose();
-        assert_eq!(yaw, 0.0);
+        let chosen: Vec<&M2WatchCandidate> = view.candidates.iter().filter(|c| c.chosen).collect();
+        assert_eq!(chosen.len(), 1, "恰有一个选中候选：{:?}", view.candidates);
+        assert_eq!(view.candidates.len(), 4, "候选 = 125/90/60/45°：{:?}", view.candidates);
+        assert_eq!(view.candidates[0].yaw_deg, 125.0, "首选 = 原版 cam1 首帧朝向 125°");
+        assert!(view.candidates[0].chosen, "真实布局下 125° 可行且比旧 yaw=0（2771.8）近 → 应保留 125°：{:?}", view.candidates);
+        assert_eq!(chosen[0].yaw_deg, 125.0);
+        // 其余候选也全部可行并记录（90° 在 pitch=-16° 下两舰几乎同屏幕 x、上下错开，见 center_sep_ndc）。
+        assert!(view.candidates[1..].iter().all(|c| c.dist.is_some()), "90/60/45° 均应可行：{:?}", view.candidates);
+        for c in &view.candidates {
+            assert!(c.ndc_bounds[0] >= -0.861 && c.ndc_bounds[1] <= 0.861 && c.ndc_bounds[2] >= -0.861 && c.ndc_bounds[3] <= 0.861, "{c:?}");
+            assert!(c.center_sep_ndc > 0.0, "记录两舰中心投影间距：{c:?}");
+        }
+        assert!(view.candidates[1].dist.unwrap() < view.candidates[2].dist.unwrap() && view.candidates[2].dist.unwrap() < view.candidates[3].dist.unwrap());
+        // 回退规则（仅当 125° 不可行或比旧 yaw=0 参考 2771.8 更远时触发）：90/60/45° 中所需距离最小的是 90°（≈1945）。
+        let fallback = view.candidates.iter().skip(1).filter_map(|c| c.dist.map(|d| (c.yaw_deg, d)))
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).expect("有可行回退候选");
+        assert_eq!(fallback.0, 90.0, "回退应选候选里所需距离最小的 90°：{fallback:?}");
+        assert!((chosen[0].dist.expect("选中候选可行") - view.dist).abs() < 1e-3);
+        assert!((yaw - view.yaw).abs() < 1e-6, "yaw={yaw} view.yaw={}", view.yaw);
+        assert!((view.yaw.to_degrees() - 125.0).abs() < 1e-3, "选中 yaw 应为 125°：{}", view.yaw.to_degrees());
+        assert!((view.dist - 2451.0).abs() < 2.0, "125° 所需距离 ≈2451.0（旧 yaw=0 为 2771.8）：{}", view.dist);
         assert!((pitch + 16f32.to_radians()).abs() < 1e-6, "pitch={pitch}");
         assert!(!r.camera_is_cam2(), "m2watch 不切换 active 相机");
         assert_eq!(target, view.target);
@@ -2283,7 +2763,7 @@ mod tests {
         assert!((r.cam2.yaw - view.yaw).abs() < 1e-6 && (r.cam2.pitch - view.pitch).abs() < 1e-6);
         assert!((r.cam2.dist - view.dist).abs() < 1e-4 && r.cam2.target == view.target);
         assert!((r.cam1.min - 100.0).abs() < 1e-6 && (r.cam2.min - 30000.0).abs() < 1e-6, "min 不改");
-        // 两舰世界 AABB 8 个角都在 NDC 边距 0.86 内 → 完整在 640×480 画面内。
+        // 两舰世界 AABB 并集 8 个角都在 NDC 边距 0.86 内 → 完整在 640×480 画面内。
         assert!(
             view.ndc_bounds[0] >= -0.861 && view.ndc_bounds[1] <= 0.861,
             "水平 NDC 越界：{:?}",
@@ -2296,24 +2776,50 @@ mod tests {
         );
         assert!(view.screen_bounds[0] >= 0.0 && view.screen_bounds[2] <= 640.0, "{:?}", view.screen_bounds);
         assert!(view.screen_bounds[1] >= 0.0 && view.screen_bounds[3] <= 480.0, "{:?}", view.screen_bounds);
+        // 选中候选的 NDC 与最终用真实 view·projection 重算的 NDC 一致（误差 < 2e-3）。
+        for a in 0..4 {
+            assert!(
+                (chosen[0].ndc_bounds[a] - view.ndc_bounds[a]).abs() < 2e-3,
+                "候选 NDC vs 投影 NDC [{a}]：{:?} vs {:?}",
+                chosen[0].ndc_bounds,
+                view.ndc_bounds
+            );
+        }
         let bw = view.screen_bounds[2] - view.screen_bounds[0];
         let bh = view.screen_bounds[3] - view.screen_bounds[1];
-        assert!(bw > 400.0 && bw < 620.0, "两舰应占满大半屏宽且不出画：{bw}（{:?}）", view.screen_bounds);
-        assert!(bh > 20.0, "两舰应有可见高度：{bh}");
+        assert!(bw > 400.0 && bw < 620.0, "两舰应占大半屏宽且不出画：{bw}（{:?}）", view.screen_bounds);
+        assert!(bh > 150.0 && bh < 470.0, "两舰应有可见高度且不出画：{bh}（{:?}）", view.screen_bounds);
+        // 距离必须明显小于旧 yaw=0 机位（docs/219 的 2771.8）才算「拉近」。
+        assert!(view.dist < 2771.8, "新机位应比旧 yaw=0 的 d=2771.8 更近：{}", view.dist);
 
-        // ③ 两舰中心投影分居屏幕左右、都在画面内（MU201 左、MU101 右），且各自模型尺寸非零。
+        // ③ 两舰中心都在画面内且各自完整入屏（各自 AABB 8 角投影在 640×480 内）；
+        // yaw=125° 下 MU101 在 MU201 左侧、水平间距约 300px（不重叠）。
         let p201 = project_world_point(&r.camera, view.target_pos, (640, 480)).expect("MU201 投影");
         let p101 = project_world_point(&r.camera, view.watcher_after, (640, 480)).expect("MU101 投影");
-        assert!(p201.screen_x < 320.0 && p101.screen_x > 320.0, "MU201 x={} MU101 x={}", p201.screen_x, p101.screen_x);
-        assert!((p201.screen_y - 240.0).abs() < 1.0 && (p101.screen_y - 240.0).abs() < 1.0);
-        assert!((p101.screen_x - p201.screen_x) > 350.0, "两舰水平间距应足够大：{}", p101.screen_x - p201.screen_x);
-        // 单舰包围盒（MU101）在屏内且至少几十像素宽。
+        assert!(p201.screen_x > 0.0 && p201.screen_x < 640.0, "MU201 x={}", p201.screen_x);
+        assert!(p101.screen_x > 0.0 && p101.screen_x < 640.0, "MU101 x={}", p101.screen_x);
+        assert!(p101.screen_x < p201.screen_x, "yaw=125°：MU101 x={} 应在 MU201 x={} 左侧", p101.screen_x, p201.screen_x);
+        assert!(p201.screen_x - p101.screen_x > 250.0, "两舰屏幕水平间距应 >250px：{}", p201.screen_x - p101.screen_x);
+        assert!((p201.screen_y - 240.0).abs() < 160.0 && (p101.screen_y - 240.0).abs() < 160.0, "两舰中心应在画面中部：MU201 y={} MU101 y={}", p201.screen_y, p101.screen_y);
         let (a101min, a101max) = r.debug_instance_world_bounds(wi).unwrap();
         let (a201min, a201max) = r.debug_instance_world_bounds(ti).unwrap();
+        for (label, mn, mx) in [("MU101", a101min, a101max), ("MU201", a201min, a201max)] {
+            for ix in 0..2 {
+                for iy in 0..2 {
+                    for iz in 0..2 {
+                        let c = [if ix == 0 { mn[0] } else { mx[0] }, if iy == 0 { mn[1] } else { mx[1] }, if iz == 0 { mn[2] } else { mx[2] }];
+                        let p = project_world_point(&r.camera, c, (640, 480)).expect(label);
+                        assert!(p.ndc_x.abs() <= 0.861 && p.ndc_y.abs() <= 0.861, "{label} 角 {c:?} 越界 NDC=({},{})", p.ndc_x, p.ndc_y);
+                    }
+                }
+            }
+        }
         eprintln!(
-            "[m2watch] 机位 target={:?} yaw=0 pitch=-16° d={:.1}；NDC={:?} 屏幕包围盒={:?}；MU101 AABB={:?}..{:?}；MU201 AABB={:?}..{:?}",
-            view.target, view.dist, view.ndc_bounds, view.screen_bounds, a101min, a101max, a201min, a201max
+            "[m2watch] 机位 target={:?} 选中 yaw={:.1}° pitch=-16° d={:.1}；NDC={:?} 屏幕包围盒={:?}；MU101 屏幕中心=({:.1},{:.1}) MU201 屏幕中心=({:.1},{:.1})；MU101 AABB={:?}..{:?}；MU201 AABB={:?}..{:?}",
+            view.target, view.yaw.to_degrees(), view.dist, view.ndc_bounds, view.screen_bounds,
+            p101.screen_x, p101.screen_y, p201.screen_x, p201.screen_y, a101min, a101max, a201min, a201max
         );
+        eprintln!("[m2watch] 候选：{:?}", view.candidates);
 
         // ④ `--camera cam2`：active 仍是 cam2（不切回 cam1），也被设到同一观测机位。
         let mut r2 = SlgReal3d::load(&assets, 0x0111, true).expect("cam2 真实 3D 加载");
@@ -2321,7 +2827,8 @@ mod tests {
         let v2 = r2.debug_frame_m2watch("MU101", "MU201", 1500.0).expect("cam2 m2watch 机位");
         assert!(r2.camera_is_cam2(), "m2watch 不改 active 相机选择");
         let (y2, p2, d2, t2) = r2.camera_pose();
-        assert!(y2.abs() < 1e-6 && (p2 - v2.pitch).abs() < 1e-6 && (d2 - v2.dist).abs() < 1e-4 && t2 == v2.target);
+        assert!((y2 - v2.yaw).abs() < 1e-6 && (y2 - view.yaw).abs() < 1e-6 && (p2 - v2.pitch).abs() < 1e-6 && (d2 - v2.dist).abs() < 1e-4 && t2 == v2.target);
+        assert!((v2.dist - view.dist).abs() < 1e-3, "cam2 入口的 m2watch 机位应与 cam1 入口一致：{} vs {}", v2.dist, view.dist);
         assert!(v2.ndc_bounds[1] <= 0.861 && v2.ndc_bounds[0] >= -0.861, "{:?}", v2.ndc_bounds);
 
         // ⑤ 缺实例/非法 gap → None，且不在中途 panic。
@@ -2350,7 +2857,8 @@ mod tests {
     fn beam_plan_uses_real_mesh_instances_from_start_to_progress_head() {
         let s = [1500.0, 600.0, 6000.0];
         let e = [0.0, 600.0, 6000.0];
-        let plan = beam_plan(s, e, 0.5, 0, 0);
+        let fwd = forward_from_ypr(0.0, (-16f32).to_radians());
+        let plan = beam_plan(s, e, 0.5, 0, None, fwd, 0);
         assert_eq!(plan.len(), FX_BEAM_TRAIL_COUNT + 2, "12 trail + head + muzzle");
         // 头部 = 最后一个 trail 之后的第 1 项（倒数第 2）：位于 start→end 的 p=0.5 中点。
         let head = plan[FX_BEAM_TRAIL_COUNT];
@@ -2381,54 +2889,201 @@ mod tests {
         assert_eq!(muzzle.world.transform_point([0.0, 0.0, 0.0]), s);
         assert!(plan.iter().all(|d| d.model == 0));
         // p=0（发射瞬间）：头与全部轨迹都聚在起点 → 可见的枪口光斑。
-        let launch = beam_plan(s, e, 0.0, 0, 0);
+        let launch = beam_plan(s, e, 0.0, 0, None, fwd, 0);
         assert!(launch.iter().all(|d| {
             let p = d.world.transform_point([0.0, 0.0, 0.0]);
             (p[0] - 1500.0).abs() < 1e-3 && (p[1] - 600.0).abs() < 1e-3
         }));
         // 槽 1 略小（0.86×），避免与槽 0 头部完全重叠时不可区分。
-        let s1 = beam_plan(s, e, 0.5, 0, 1);
+        let s1 = beam_plan(s, e, 0.5, 0, None, fwd, 1);
         assert_eq!(s1[FX_BEAM_TRAIL_COUNT].world.rows[0][0], FX_BEAM_HEAD_SCALE * 0.86);
+
+        // 束身：真实 oe130A02 模型（model=3）追加在末尾，共 FX_BEAM_BODY_SEGMENTS 段。
+        let with_body = beam_plan(s, e, 0.5, 0, Some(3), fwd, 0);
+        let n = FX_BEAM_BODY_SEGMENTS;
+        assert_eq!(with_body.len(), FX_BEAM_TRAIL_COUNT + 2 + n, "12 trail + head + muzzle + 10 束身段");
+        assert!(with_body[..FX_BEAM_TRAIL_COUNT + 2].iter().all(|d| d.model == 0), "前 14 项仍是 oe130A01 星芒");
+        let body = &with_body[FX_BEAM_TRAIL_COUNT + 2..];
+        assert!(body.iter().all(|d| d.model == 3));
+        for (i, d) in body.iter().enumerate() {
+            let p = d.world.transform_point([0.0, 0.0, 0.0]);
+            let t = (i as f32 + 0.5) / n as f32;
+            assert!((p[0] - (1500.0 + (750.0 - 1500.0) * t)).abs() < 1e-3, "body[{i}] = {p:?}");
+            assert_eq!((p[1], p[2]), (600.0, 6000.0), "束身段在枪口→头部的直线上");
+            // 局部 X 轴（rows[0]）沿屏幕上的光束方向（−X）：y/z 分量为 0、x 为负。
+            let row0 = d.world.rows[0];
+            assert!(row0[0] < 0.0 && row0[1].abs() < 1e-4 && row0[2].abs() < 1e-4, "body[{i}] local X = {row0:?}");
+            // 实际覆盖长度 = 24×|row0| = 段长×OVERLAP（相邻段重叠无缝）。
+            let covered = (row0[0] * row0[0] + row0[1] * row0[1] + row0[2] * row0[2]).sqrt() * 24.0;
+            assert!((covered - (750.0 / n as f32) * FX_BEAM_BODY_OVERLAP).abs() < 1e-2, "body[{i}] covered={covered}");
+            // 局部 Y 轴（rows[1]）朝上且垂直于相机 forward（在屏幕平面内）。
+            let row1 = d.world.rows[1];
+            assert!(row1[1] > 0.0, "body[{i}] local Y 应朝上：{row1:?}");
+            assert!(dot3([row1[0], row1[1], row1[2]], fwd).abs() < 1e-3, "body[{i}] local Y 应在屏幕平面：{row1:?}");
+            // 粗细 = 24×|row1| = FX_BEAM_BODY_THICKNESS_SCALE。
+            let thick = (row1[0] * row1[0] + row1[1] * row1[1] + row1[2] * row1[2]).sqrt() * 24.0;
+            assert!((thick - FX_BEAM_BODY_THICKNESS_SCALE * 24.0).abs() < 1e-2, "body[{i}] thick={thick}");
+        }
+        // 槽 1 束身/星芒统一 0.86×。
+        let b1 = beam_plan(s, e, 0.5, 0, Some(3), fwd, 1);
+        let b1_body = &b1[FX_BEAM_TRAIL_COUNT + 2..];
+        let thick1 = (b1_body[0].world.rows[1][0].powi(2) + b1_body[0].world.rows[1][1].powi(2) + b1_body[0].world.rows[1][2].powi(2)).sqrt() * 24.0;
+        assert!((thick1 - FX_BEAM_BODY_THICKNESS_SCALE * 24.0 * 0.86).abs() < 1e-2, "槽 1 束身 0.86×：{thick1}");
+        // progress=0（长度 0）或光束正对相机（屏幕投影退化）→ 只有 12+2 个星芒，不画退化束身。
+        let launch_body = beam_plan(s, e, 0.0, 0, Some(3), fwd, 0);
+        assert_eq!(launch_body.len(), FX_BEAM_TRAIL_COUNT + 2, "progress=0：束身长度为 0 不画");
+        let along_camera = [s[0] + fwd[0] * 1000.0, s[1] + fwd[1] * 1000.0, s[2] + fwd[2] * 1000.0];
+        let degenerate = beam_plan(s, along_camera, 1.0, 0, Some(3), fwd, 0);
+        assert_eq!(degenerate.len(), FX_BEAM_TRAIL_COUNT + 2, "正对相机：屏幕投影退化不画束身");
+    }
+
+    /// 纯函数用合成命中表：3 段（不同起始/淡入/保持/淡出/模型/基线缩放）。
+    fn synthetic_hit_slots() -> Vec<FxHitSlot> {
+        vec![
+            FxHitSlot {
+                stage: FxHitStage { mox: "a.mox".into(), start: 0.0, fade_in: 0.1, hold: 0.1, fade_out: 0.4 },
+                model: Some(1),
+                base_scale: 0.5,
+            },
+            FxHitSlot {
+                stage: FxHitStage { mox: "b.mox".into(), start: 0.15, fade_in: 0.05, hold: 0.05, fade_out: 0.25 },
+                model: Some(2),
+                base_scale: 0.25,
+            },
+            FxHitSlot {
+                stage: FxHitStage { mox: "c.mox".into(), start: 0.2, fade_in: 0.05, hold: 0.05, fade_out: 0.3 },
+                model: Some(1),
+                base_scale: 0.5,
+            },
+        ]
     }
 
     #[test]
-    fn hit_plan_fades_grows_and_expires_for_distant_route() {
+    fn hit_stage_alpha_matches_ceffect_update_fade_in_hold_fade_out() {
+        let st = FxHitStage { mox: "x.mox".into(), start: 0.2, fade_in: 0.1, hold: 0.05, fade_out: 0.4 };
+        assert!((st.total() - 0.75).abs() < 1e-6);
+        assert_eq!(st.alpha_at(0.199), 0.0, "起始偏移前不画");
+        assert_eq!(st.alpha_at(0.2), 0.0, "起始瞬间 t/fade_in = 0");
+        assert!((st.alpha_at(0.25) - 0.5).abs() < 1e-5, "淡入中点 0.5");
+        assert!((st.alpha_at(0.299) - 0.99).abs() < 1e-4);
+        assert_eq!(st.alpha_at(0.31), 1.0, "淡入结束→保持期满亮");
+        assert_eq!(st.alpha_at(0.35), 1.0, "保持期末尾仍满亮");
+        assert!((st.alpha_at(0.35 + 0.2) - 0.5).abs() < 1e-5, "淡出中点 0.5");
+        assert!((st.alpha_at(0.35 + 0.4 - 0.001) - 0.0025).abs() < 1e-4, "淡出末尾→0");
+        assert_eq!(st.alpha_at(0.75), 0.0, "total 到点结束");
+        assert_eq!(st.alpha_at(1.0), 0.0);
+        assert_eq!(st.alpha_at(-0.1), 0.0);
+        assert_eq!(st.alpha_at(f32::NAN), 0.0);
+        assert_eq!(st.alpha_at(f32::INFINITY), 0.0);
+        // fade_in=0 / fade_out=0 的边界（defensive）：不除零。
+        let zero = FxHitStage { mox: "z.mox".into(), start: 0.0, fade_in: 0.0, hold: 0.01, fade_out: 0.0 };
+        assert_eq!(zero.alpha_at(0.0), 1.0);
+        assert_eq!(zero.alpha_at(0.009), 1.0);
+        assert_eq!(zero.alpha_at(0.011), 0.0, "无淡出时段也在 total 到期");
+    }
+
+    #[test]
+    fn hit_plan_sequences_multiple_real_mesh_stages_and_expires_at_total_life() {
         let at = [-11300.0, 600.0, 6000.0];
-        let a0 = hit_plan(at, 0.0, 0, 1);
-        assert_eq!(a0.len(), 2, "命中瞬间：真实 oe521A01 + 目标点 oe130A01 亮斑");
-        assert_eq!(a0[0].model, 1, "主闪光 = oe521A01（fx_models[1]）");
-        assert_eq!(a0[1].model, 0, "辅助亮斑 = oe130A01");
+        let slots = synthetic_hit_slots();
+        assert!((hit_sequence_lifetime(&slots) - 0.6).abs() < 1e-6, "合成表总寿命 = max(0.6, 0.5, 0.6)");
+        // age=0.02：只有第 1 段（a）在淡入（alpha=0.2）→ 1 段 + 白热核心（model 0）。
+        let a0 = hit_plan(at, 0.02, 0, &slots);
+        assert_eq!(a0.len(), 2, "淡入首段 + oe130A01 核心");
+        assert_eq!(a0[0].model, 1, "第 1 段 = slots[0].model");
+        assert_eq!(a0[1].model, 0, "辅助核心 = oe130A01");
+        assert!((a0[0].tint - 0.95 * 0.2).abs() < 1e-5, "tint = 0.95×alpha(0.02)=0.19：{}", a0[0].tint);
         assert_eq!(a0[0].world.transform_point([0.0, 0.0, 0.0]), at, "命中点 = 目标 3D 位置");
-        let s0 = a0[0].world.rows[0][0];
-        let mid = hit_plan(at, FX_HIT_LIFETIME * 0.5, 0, 1);
-        assert_eq!(mid.len(), 2);
-        assert!(mid[0].tint < a0[0].tint && mid[0].tint > 0.0, "tint 应随时间衰减");
-        assert!(mid[0].world.rows[0][0] > s0, "命中闪光应随时间放大");
-        assert!(mid[1].tint < a0[1].tint);
-        // 寿命边界：恰好到 0.6s 过期；负数/NaN/∞ 不画。
-        assert!(hit_plan(at, FX_HIT_LIFETIME, 0, 1).is_empty());
-        assert!(hit_plan(at, FX_HIT_LIFETIME + 0.001, 0, 1).is_empty());
-        assert!(hit_plan(at, -0.01, 0, 1).is_empty());
-        assert!(hit_plan(at, f32::NAN, 0, 1).is_empty());
-        assert!(hit_plan(at, f32::INFINITY, 0, 1).is_empty());
+        // age=0.12：a 满亮；b/c 未开始 → 1 段 + 核心。
+        let a12 = hit_plan(at, 0.12, 0, &slots);
+        assert_eq!(a12.len(), 2);
+        assert!((a12[0].tint - 0.95).abs() < 1e-5, "a 仍在淡入结束/保持段：{}", a12[0].tint);
+        // age=0.2：a 满亮、b 刚满、c 刚开始淡入(alpha≈0)；可见 a + b + 核心 = 3。
+        let mid = hit_plan(at, 0.2, 0, &slots);
+        assert_eq!(mid.len(), 3, "多段连播：a + b + 核心（c 起始瞬间 alpha=0 跳过）");
+        assert_eq!(mid[0].model, 1);
+        assert_eq!(mid[1].model, 2);
+        assert_eq!(mid[2].model, 0, "核心最后");
+        // 放大：同一段在 age=0.02（k=.0333）→ age=0.2（k=.3333）scale 变大。
+        assert!(mid[0].world.rows[0][0] > a0[0].world.rows[0][0], "命中段随 age 放大");
+        assert!((mid[0].world.rows[0][0] - 0.5 * (0.75 + 0.65 / 3.0)).abs() < 1e-5);
+        assert!((mid[1].world.rows[0][0] - 0.25 * (0.75 + 0.65 / 3.0)).abs() < 1e-5);
+        // age=0.32：三段同时可见（a 淡出中 alpha=.70、b .72、c 刚进淡出 .9333）→ 3 段 + 核心 = 4。
+        let all = hit_plan(at, 0.32, 0, &slots);
+        assert_eq!(all.len(), 4, "三段连播 + 核心");
+        let models: Vec<usize> = all.iter().map(|d| d.model).collect();
+        assert_eq!(models, vec![1, 2, 1, 0], "顺序 = 表顺序 a,b,c → 核心");
+        assert!(all[0].tint < mid[0].tint && all[0].tint > 0.0, "a 进入淡出：tint 下降");
+        assert!(all[1].world.rows[0][0] > mid[1].world.rows[0][0], "b 继续放大");
+        assert!(all[2].tint > 0.0 && all[2].tint < 0.95, "c 淡出中");
+        // age=0.5：b（total .5）已结束；a、c 仍在淡出 → 2 段 + 核心 = 3。
+        let late = hit_plan(at, 0.5, 0, &slots);
+        assert_eq!(late.len(), 3, "b 先结束 → a + c + 核心");
+        let models: Vec<usize> = late.iter().map(|d| d.model).collect();
+        assert_eq!(models, vec![1, 1, 0]);
+        // 总寿命边界：0.6s 到点过期；负数/NaN/∞ 不画；空槽位不画。
+        assert!(hit_plan(at, 0.6, 0, &slots).is_empty(), "总寿命 0.6s 到点过期");
+        assert!(hit_plan(at, 0.6001, 0, &slots).is_empty());
+        assert!(hit_plan(at, -0.01, 0, &slots).is_empty());
+        assert!(hit_plan(at, f32::NAN, 0, &slots).is_empty());
+        assert!(hit_plan(at, f32::INFINITY, 0, &slots).is_empty());
+        assert!(hit_plan(at, 0.1, 0, &[]).is_empty(), "空槽位不画");
+        // 某段加载失败（model=None）→ 跳过该段并 warning 口径由加载层负责；其余段照播、总寿命不变。
+        let mut partial = synthetic_hit_slots();
+        partial[1].model = None;
+        assert!((hit_sequence_lifetime(&partial) - 0.6).abs() < 1e-6, "失败段仍占真实表寿命");
+        let p2 = hit_plan(at, 0.26, 0, &partial);
+        assert_eq!(p2.len(), 3, "失败段 b 跳过：a + c + 核心");
+        assert!(p2.iter().all(|d| d.model != 2), "失败模型不提交 draw");
+        // 全部加载失败 → 空（不会只画核心）。
+        let mut none = synthetic_hit_slots();
+        for s in &mut none {
+            s.model = None;
+        }
+        assert!(hit_plan(at, 0.26, 0, &none).is_empty());
+        // 起始偏移前（age < 最小 start）全部段 alpha=0 → 空（真实 CEffect::Create 后首批子效果未开始）。
+        let mut delayed = synthetic_hit_slots();
+        for s in &mut delayed {
+            s.stage.start += 0.1;
+        }
+        assert!(hit_plan(at, 0.05, 0, &delayed).is_empty());
+        assert!(!hit_plan(at, 0.15, 0, &delayed).is_empty());
     }
 
     #[test]
-    fn real_effect_assets_load_into_separate_fx_models_without_changing_unit_counts() {
-        let r = SlgReal3d::load_default(0x0111).expect("mp01_1_1 真实 3D 加载");
+    fn real_hit_table_parses_six_stages_with_real_timings_and_all_meshes_load() {
+        let assets = Assets::open_default().expect("真实资产");
+        let r = SlgReal3d::load(&assets, 0x0111, false).expect("mp01_1_1 真实 3D 加载");
         // 既有单位/小行星计数不变（effects 不进 `models`）。
         assert_eq!(r.models.len(), 10);
         assert_eq!(r.draws, 23);
-        assert_eq!(r.fx_models.len(), 2, "oe130A01 + oe521A01 应加载；warnings={:?}", r.warnings);
-        let bi = r.fx_beam.expect("oe130A01 光束模型下标");
-        let hi = r.fx_hit.expect("oe521A01 命中模型下标");
-        assert!(bi != hi);
-        let beam = &r.fx_models[bi];
+        // fx_models 加载顺序：0=oe130A01（星芒）、1=oe130A02（束身）、2..7=oe521A01..06（命中连播）。
+        assert_eq!(r.fx_models.len(), 8, "oe130A01 + oe130A02 + oe521A01..06；warnings={:?}", r.warnings);
+        assert_eq!(r.fx_beam, Some(0), "oe130A01 星芒下标");
+        assert_eq!(r.fx_beam_body, Some(1), "oe130A02 束身下标");
+        assert!(r.warnings.iter().all(|w| !w.contains("M2 特效")), "真实资产不应有 M2 特效 warning：{:?}", r.warnings);
+        // 束身真实网格：oe130A02.mox → oe130A02_0.x（2 张 ±12 交叉 quad = 4 三角 / 12 角顶点 / 贴图 oe131U00 64×64）。
+        let body = &r.fx_models[1];
+        assert_eq!(body.parts.len(), 1);
+        assert_eq!(body.parts[0].texture_key.as_deref(), Some("oe131u00.bmp"));
+        assert_eq!(body.parts[0].indices.len() / 3, 4, "oe130A02_0.x = 2 quad = 4 三角");
+        assert_eq!(body.parts[0].vertices.len(), 12);
+        let mut bmax = 0.0f32;
+        for v in &body.parts[0].vertices {
+            for x in v.position {
+                bmax = bmax.max(x.abs());
+            }
+        }
+        assert!((bmax - 12.0).abs() < 1e-3, "oe130A02 网格 ±12 世界单位（占位帧矩阵被忽略）：{bmax}");
+        assert!(body.parts[0].material.additive && !body.parts[0].material.lighting);
+        let surf = r.textures.get("oe131u00.bmp").expect("真实 oe131U00.bmp 已解码");
+        assert_eq!((surf.width, surf.height), (64, 64));
+        // 星芒真实网格：oe130A01_0.x（3 张交叉 quad，±10.5，128×128 oe130U00）。
+        let beam = &r.fx_models[0];
         assert_eq!(beam.parts.len(), 1);
         assert_eq!(beam.parts[0].texture_key.as_deref(), Some("oe130u00.bmp"));
         assert_eq!(beam.parts[0].indices.len() / 3, 6, "3 张交叉 quad = 6 三角");
         assert_eq!(beam.parts[0].vertices.len(), 18);
-        assert!(beam.parts[0].material.additive && !beam.parts[0].material.lighting, "加法、无 D3D 光照");
         let mut max_abs = 0.0f32;
         for v in &beam.parts[0].vertices {
             for x in v.position {
@@ -2438,12 +3093,76 @@ mod tests {
         assert!((max_abs - 10.5).abs() < 1e-3, "网格应是真实 ±10.5 世界单位（占位帧矩阵被忽略），max={max_abs}");
         let surf = r.textures.get("oe130u00.bmp").expect("真实 oe130U00.bmp 已解码");
         assert_eq!((surf.width, surf.height), (128, 128));
-        assert!(r.textures.contains_key("oe521u00.bmp"), "真实 oe521U00.bmp 已解码");
-        let hit = &r.fx_models[hi];
-        assert_eq!(hit.parts.iter().map(|p| p.indices.len() / 3).sum::<usize>(), 6, "oe521A01_0.x = 3 quad = 6 三角");
-        assert!(hit.parts.iter().all(|p| p.material.additive && !p.material.lighting));
-        assert!(r.info.contains("oe130A01.mox") && r.info.contains("oe521A01.mox"), "info 明示真实资源：{}", r.info);
-        assert!(r.info.contains("静态首帧近似") && r.info.contains("非 1:1"), "info 明示近似边界");
+        // 命中真实表：oe521A.tbl Effect0..5 → 顺序/时序/模型（与 Iks3DGrp CEffect::AddSfx/Update 一致）。
+        assert_eq!(r.fx_hits.len(), 6, "oe521A.tbl Effect0..Effect5 → 6 段");
+        let expected: [(&str, f32, f32, f32, f32, usize, usize, &str); 6] = [
+            ("oe521A01.mox", 0.067, 0.033, 0.001, 0.233, 2, 6, "oe521u00.bmp"),
+            ("oe521A02.mox", 0.2, 0.033, 0.001, 0.233, 3, 6, "oe521u00.bmp"),
+            ("oe521A03.mox", 0.333, 0.033, 0.001, 0.233, 4, 6, "oe521u00.bmp"),
+            ("oe521A04.mox", 0.133, 0.1, 0.001, 0.499, 5, 2, "oe521u21.bmp"),
+            ("oe521A05.mox", 0.267, 0.1, 0.001, 0.499, 6, 2, "oe521u21.bmp"),
+            ("oe521A06.mox", 0.4, 0.1, 0.001, 0.499, 7, 2, "oe521u21.bmp"),
+        ];
+        for (i, (mox, start, fin, hold, fout, model_idx, tris, tex)) in expected.iter().enumerate() {
+            let slot = &r.fx_hits[i];
+            assert_eq!(slot.stage.mox, *mox, "第 {i} 段 mox 名");
+            assert!((slot.stage.start - start).abs() < 1e-6, "{mox} #1 start");
+            assert!((slot.stage.fade_in - fin).abs() < 1e-6, "{mox} #2 fade_in");
+            assert!((slot.stage.hold - hold).abs() < 1e-6, "{mox} #3 hold");
+            assert!((slot.stage.fade_out - fout).abs() < 1e-6, "{mox} #4 fade_out");
+            assert_eq!(slot.model, Some(*model_idx), "{mox} 加载到 fx_models[{model_idx}]");
+            let model = &r.fx_models[*model_idx];
+            let got_tris: usize = model.parts.iter().map(|p| p.indices.len() / 3).sum();
+            assert_eq!(got_tris, *tris, "{mox} 三角数");
+            assert!(model.parts.iter().all(|p| p.material.additive && !p.material.lighting), "{mox} 加法、无 D3D 光照");
+            assert!(model.parts.iter().all(|p| p.texture_key.as_deref() == Some(*tex)), "{mox} 贴图 {tex}");
+            // 展示归一化：base_scale × 网格最大坐标绝对值 = FX_HIT_TARGET_HALF_EXTENT。
+            let ext = model_max_extent(model).expect("网格非零");
+            assert!((slot.base_scale * ext - FX_HIT_TARGET_HALF_EXTENT).abs() < 1e-3, "{mox} 视觉归一化");
+        }
+        assert_eq!(r.fx_hits[0].model, Some(2));
+        assert!(r.textures.contains_key("oe521u00.bmp") && r.textures.contains_key("oe521u21.bmp"), "两张命中贴图均解码");
+        assert_eq!(r.textures["oe521u00.bmp"].width, 128);
+        assert_eq!(r.textures["oe521u21.bmp"].width, 64);
+        // 真实表总寿命 1.0s（A06：0.4+0.1+0.001+0.499）。
+        assert!((hit_sequence_lifetime(&r.fx_hits) - 1.0).abs() < 1e-5);
+        assert!((hit_sequence_lifetime(&r.fx_hits) - FX_HIT_LIFETIME).abs() < 1e-6);
+        // 真实表 alpha 曲线（CEffect::Update）：A01 起 .067 / 淡入 .033 / 保持 .001 / 淡出 .233。
+        let a1 = &r.fx_hits[0].stage;
+        assert_eq!(a1.alpha_at(0.066), 0.0, "A01 起始偏移前不画");
+        assert!((a1.alpha_at(0.067 + 0.0165) - 0.5).abs() < 1e-4, "A01 淡入中点≈0.5");
+        assert!((a1.alpha_at(0.067 + 0.0335) - 1.0).abs() < 1e-5, "A01 保持期=1");
+        assert!((a1.alpha_at(0.067 + 0.034 + 0.233 * 0.5) - 0.5).abs() < 1e-4, "A01 淡出中点≈0.5");
+        assert_eq!(a1.alpha_at(0.067 + 0.033 + 0.001 + 0.233), 0.0, "A01 在 0.334s 结束");
+        assert_eq!(r.fx_hits[3].stage.alpha_at(0.13), 0.0, "A04（ring）0.133s 才起");
+        assert!((r.fx_hits[3].stage.alpha_at(0.183) - 0.5).abs() < 1e-4, "A04 淡入中点≈0.5");
+        assert!((r.fx_hits[5].stage.alpha_at(0.45) - 0.5).abs() < 1e-4, "A06 淡入中点≈0.5");
+        // 连播：age=0.2 → A01 淡出中 + A04 淡入中 + 核心 = 3；age=0.25 → A01+A02+A04+核心=4；
+        //       age=0.35 → A01 已结束(.334)，A02+A03+A04+A05+核心=5；age=0.42 → A02..A06 五段 + 核心=6。
+        let at = [0.0, 0.0, 0.0];
+        let p02 = hit_plan(at, 0.2, 0, &r.fx_hits);
+        assert_eq!(p02.len(), 3, "age=0.2：A01 淡出中 + A04 淡入中 + 白热核心");
+        assert_eq!(p02.iter().map(|d| d.model).collect::<Vec<_>>(), vec![2, 5, 0]);
+        let p025 = hit_plan(at, 0.25, 0, &r.fx_hits);
+        assert_eq!(p025.len(), 4, "age=0.25：A01 淡出 + A02 满亮 + A04 满亮 + 核心");
+        assert_eq!(p025.iter().map(|d| d.model).collect::<Vec<_>>(), vec![2, 3, 5, 0]);
+        let p035 = hit_plan(at, 0.35, 0, &r.fx_hits);
+        assert_eq!(p035.len(), 5, "age=0.35：A02/A03/A04/A05 + 核心（A01 在 .334 已结束）");
+        assert_eq!(p035.iter().map(|d| d.model).collect::<Vec<_>>(), vec![3, 4, 5, 6, 0]);
+        let p042 = hit_plan(at, 0.42, 0, &r.fx_hits);
+        assert_eq!(p042.len(), 6, "age=0.42：A02..A06 五段 + 核心");
+        assert_eq!(p042.iter().map(|d| d.model).collect::<Vec<_>>(), vec![3, 4, 5, 6, 7, 0]);
+        assert_eq!(p042[0].model, r.fx_hits[1].model.unwrap());
+        assert!(p042[0].tint < 0.95 && p042[0].tint > 0.0);
+        assert!(hit_plan(at, 0.0, 0, &r.fx_hits).is_empty(), "age=0：A01 尚未到 .067 起始偏移 → 不画");
+        assert!(hit_plan(at, 0.066, 0, &r.fx_hits).is_empty());
+        assert!(!hit_plan(at, 0.068, 0, &r.fx_hits).is_empty(), "A01 起始后即画");
+        assert!(hit_plan(at, 1.0, 0, &r.fx_hits).is_empty(), "1.0s 表总寿命到点过期");
+        assert!(hit_plan(at, 1.0001, 0, &r.fx_hits).is_empty());
+        // info 明示真实资源 + 连播 + 静态首帧近似边界。
+        for needle in ["oe130A01.mox", "oe130A02.mox", "oe521A01.mox", "oe521A06.mox", "oe521A.tbl", "静态首帧近似", "非 1:1"] {
+            assert!(r.info.contains(needle), "info 应含 {needle}：{}", r.info);
+        }
         eprintln!("[fx] info: {}", r.info);
     }
 
@@ -2467,6 +3186,8 @@ mod tests {
         assert!(r.plan_effect_draws(&[missing]).is_empty());
         // m2watch 机位：把 MU101 挪到 MU201 旁 1500（与 --cam-script m2watch 同样的 3D 实例平移）。
         let v = r.debug_frame_m2watch("MU101", "MU201", 1500.0).expect("m2watch 机位");
+        let beam_model = r.fx_beam.unwrap();
+        let body_model = r.fx_beam_body.expect("真实 oe130A02 束身已加载");
         let live = BeamFxState {
             attacker_id: "MU101".into(),
             target_id: "MU201".into(),
@@ -2476,28 +3197,51 @@ mod tests {
             slot1_hit_age: None,
         };
         let plan = r.plan_effect_draws(&[live.clone()]);
-        assert_eq!(plan.len(), 2 * (FX_BEAM_TRAIL_COUNT + 2), "槽 0 + 槽 1 各 14 个实例");
+        // 槽 0（p=0.5，有长度）= 12 trail + head + muzzle + 10 束身段 = 24；
+        // 槽 1（p=0）束身长度 0 不画 = 12 + 2 = 14；合计 38。
+        assert_eq!(
+            plan.len(),
+            (FX_BEAM_TRAIL_COUNT + 2 + FX_BEAM_BODY_SEGMENTS) + (FX_BEAM_TRAIL_COUNT + 2),
+            "槽 0 24 个 + 槽 1 14 个实例"
+        );
+        assert_eq!(plan.iter().filter(|d| d.model == body_model).count(), FX_BEAM_BODY_SEGMENTS, "束身段数");
+        assert_eq!(plan.iter().filter(|d| d.model == beam_model).count(), 2 * (FX_BEAM_TRAIL_COUNT + 2), "星芒数（两槽各 14）");
         // 槽 0 头部在世界 x = watcher_after.x + (target.x − watcher.x)·0.5 = target.x + 750。
         let head0 = plan[FX_BEAM_TRAIL_COUNT].world.transform_point([0.0, 0.0, 0.0]);
         assert!((head0[0] - (v.target_pos[0] + 750.0)).abs() < 1e-2, "head0={head0:?} target={:?}", v.target_pos);
         assert!((head0[1] - v.target_pos[1]).abs() < 1e-2 && (head0[2] - v.target_pos[2]).abs() < 1e-2);
-        // 槽 0 命中：目标点出现 oe521A01（model=hi）命中闪光 + oe130A01 亮斑；位置 = 死前目标 3D 位置。
+        // 槽 0 命中后 0.25s：A01 淡出 + A02 满亮 + A04 满亮 + 白热核心（4 draw）；槽 1 仍飞（24）。
         let hit_flash = BeamFxState {
             attacker_id: "MU101".into(),
             target_id: "MU201".into(),
             slot0_progress: None,
             slot1_progress: Some(0.66),
-            slot0_hit_age: Some(0.0),
+            slot0_hit_age: Some(0.25),
             slot1_hit_age: None,
         };
-        let plan2 = r.plan_effect_draws(&[hit_flash]);
-        assert_eq!(plan2.len(), (FX_BEAM_TRAIL_COUNT + 2) + 2, "槽1 飞行 + 槽0 命中闪光");
-        let hit_draw = plan2.iter().find(|d| d.model == r.fx_hit.unwrap()).expect("oe521A01 命中 draw");
+        let plan2 = r.plan_effect_draws(&[hit_flash.clone()]);
+        assert_eq!(plan2.len(), (FX_BEAM_TRAIL_COUNT + 2 + FX_BEAM_BODY_SEGMENTS) + 4, "槽1 飞行 + 槽0 命中连播 4 draw");
+        // plan_effect_draws 按槽顺序产出：槽 0 已命中 → 先 4 个命中连播 draw；槽 1 仍飞 → 后 24 个束身/星芒 draw。
+        let hit_models: Vec<usize> = plan2[..4].iter().map(|d| d.model).collect();
+        assert_eq!(
+            hit_models,
+            vec![r.fx_hits[0].model.unwrap(), r.fx_hits[1].model.unwrap(), r.fx_hits[3].model.unwrap(), beam_model],
+            "命中 draw = 真实表 A01→A02→A04 + oe130A01 核心（按 age=0.25 的可见段）"
+        );
+        let hit_draw = plan2.iter().find(|d| d.model == r.fx_hits[0].model.unwrap()).expect("oe521A01 命中 draw");
         let hp = hit_draw.world.transform_point([0.0, 0.0, 0.0]);
         assert!((hp[0] - v.target_pos[0]).abs() < 1e-2 && (hp[1] - v.target_pos[1]).abs() < 1e-2 && (hp[2] - v.target_pos[2]).abs() < 1e-2);
-        // 1404 默认（cam1 首帧、未移 3D 实例）也能规划：MU101 在 [2800,600,-6800]、MU201 在 [-11300,600,6000]。
+        // 命中年龄 0 → 真实表 A01 尚未到起始偏移（0.067s）→ 只有槽 1 飞行（24）。
+        let early = BeamFxState { slot0_hit_age: Some(0.0), ..hit_flash.clone() };
+        assert_eq!(
+            r.plan_effect_draws(&[early]).len(),
+            FX_BEAM_TRAIL_COUNT + 2 + FX_BEAM_BODY_SEGMENTS,
+            "age=0（起始偏移前）不画命中段"
+        );
+        // 默认（cam1 首帧、未移 3D 实例）也能规划：MU101 在 [2800,600,-6800]、MU201 在 [-11300,600,6000]。
         let d = SlgReal3d::load_default(0x0111).expect("mp01_1_1 真实 3D 加载");
         let default_plan = d.plan_effect_draws(&[live]);
+        assert_eq!(default_plan.len(), (FX_BEAM_TRAIL_COUNT + 2 + FX_BEAM_BODY_SEGMENTS) + (FX_BEAM_TRAIL_COUNT + 2));
         let dh = default_plan[FX_BEAM_TRAIL_COUNT].world.transform_point([0.0, 0.0, 0.0]);
         assert!((dh[0] - (-4250.0)).abs() < 1e-2, "默认 cam1 路径的进度插值头应在 start/end 中点：{dh:?}");
     }
