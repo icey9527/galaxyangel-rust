@@ -101,18 +101,27 @@ def main() -> int:
         "开火持续 1.007s > Q+764 1.000s 结束（sub_4520C0）：再扣燃料 9200 → 8400（本发两笔共 1600）",
         "光束槽0命中 MU201「巴莫尔级巡洋舰」：HP 30000→16001，伤害 13999",
         "飞行3.007s≥Q+760×0.001 3.000s",
-        "真实命中已取证；MU101 HP 184161→1、受保护 MU103 HP 91000→1",
+        # docs/200：槽 1（1856 请求→1888 启动→独立 3.0s 飞行→Q+756 基数 50000 命中击毁）
+        "槽1触发（+1856=1，sub_4520C0）",
+        "光束槽1命中 MU201「巴莫尔级巡洋舰」：HP 16001→0，伤害 16001",
+        "raw=34999.99940",
+        "×基数50000×攻击0.35",
+        "飞行3.017s≥Q+760×0.001 3.000s",
+        "光束槽1击毁 MU201「巴莫尔级巡洋舰」",
+        "槽1命中已取证；MU101 HP 168657→1、受保护 MU103 HP 91000→1",
     ]:
         must(needle in log, f"beamtest 日志含：{needle}")
     must(log.count("光束槽0命中 MU201「巴莫尔级巡洋舰」") == 1, "光束槽0 命中只结算一次")
+    must(log.count("光束槽1命中 MU201「巴莫尔级巡洋舰」") == 1, "光束槽1 命中只结算一次")
     must("燃料→9200" in log, "开火首笔燃料 10000→9200")
     # docs/195：HUD 控制台开场 200ms 淡入（pgcbase+pgcbt01），frame2/10 为半透明新基线。
     expect_hash(h, "slg_0111_01_waiting.png", "69DA8DD12A3CBE30")
     expect_hash(h, "slg_0111_02_after_command.png", "218EB98CA01D6EFB")
-    # 命中当 tick MU101/MU103 被压到 1 HP，EF 同 tick 击毁 → code7 提前到 frame 188（< MID 200），
-    # 因此没有 03_mid，直接 04_verdict / 05_finished（同哈希）。
-    expect_hash(h, "slg_0111_04_verdict.png", "B2B8FA179F1BE70B")
-    expect_hash(h, "slg_0111_05_finished.png", "B2B8FA179F1BE70B")
+    # docs/200：槽 1 命中（t≈4.02s）后 code7 在 frame278（晚于 MID 200），所以 03_mid 又出现
+    # （此时槽 0 已命中、槽 1 仍在飞行；哈希与 docs/193 的 03_mid 相同）。04/05 为新的收尾画面。
+    expect_hash(h, "slg_0111_03_mid.png", "15346B5389B74806")
+    expect_hash(h, "slg_0111_04_verdict.png", "098843A8C48D3EAD")
+    expect_hash(h, "slg_0111_05_finished.png", "098843A8C48D3EAD")
 
     # ---------- 2) 默认 0111 ----------
     print("\n[2/3] 默认 0111（--expect advance；MU101 出生距离 >10000 零输出）")
