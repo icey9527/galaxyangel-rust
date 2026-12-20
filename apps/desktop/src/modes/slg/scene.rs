@@ -1917,7 +1917,23 @@ impl SlgScene {
         }
     }
 
-    /// docs/203：`--cam-script hpstates` / `hpstateshover` 真机验证 ShortCut 图标 HP 三态
+/// docs/208：`--cam-script ratgreen` 真机验证满 SP 绿闪 `pgumax1..5.rat`（`sub_46E940` L76317-29：
+/// 槽>0 且 `unit+556`(SP) ≥ 100 才 Show）。mp01_1_1 的 AW 解析 SP 全为 0，故只在本 debug 探针里把
+/// 6 个 AW 的 SP（与光环 SP）置 100（不改 HP/燃料/规则；仅 debug-tools 构建）。
+#[cfg(feature = "debug-tools")]
+pub fn debug_rat_sp_full(&mut self) {
+    let mut n = 0;
+    for u in self.units.iter_mut().filter(|u| u.is_aw()) {
+        u.sp = 100;
+        u.halo_sp = 100;
+        n += 1;
+    }
+    let line = format!("[HUD-调试] AW {n} 槽 SP（+556）与光环SP（+852）置 100 → 槽1..5 应显示 pgumax1..5 真 .rat 绿闪（仅 --cam-script ratgreen）");
+    self.push_log(line.clone());
+    println!("[SLG] {line}");
+}
+
+/// docs/203：`--cam-script hpstates` / `hpstateshover` 真机验证 ShortCut 图标 HP 三态
     /// `_1`（中血）/`_2`（低血）/`_2B`（失效）与悬停 `_1f`（仅 debug 改 MU100..MU102 的 HP 字段，
     /// 不改 SP/燃料/AI/规则；MU102 仅把 max_hp 置 0 触发 _2B，当前 HP 仍 30000、alive 不变）。
     #[cfg(feature = "debug-tools")]

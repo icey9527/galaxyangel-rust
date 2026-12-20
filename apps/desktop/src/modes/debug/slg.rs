@@ -173,8 +173,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" => low,
-            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/none，拿到 {raw:?}")),
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" => low,
+            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/none，拿到 {raw:?}")),
             }
         }
     };
@@ -234,8 +234,9 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "collapseaway" => "collapseaway",
         "cambutton" => "cambutton",
         "cambuttontwice" => "cambuttontwice",
+        "ratgreen" => "ratgreen",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
@@ -609,6 +610,12 @@ impl Sandbox {
                             evs.push(InputEvent::PointerMove { x: 232.0, y: 460.0 });
                             evs.push(InputEvent::Click { x: 232.0, y: 460.0 });
                             self.cambutton_twice_pending = true;
+                        }
+                        "ratgreen" => {
+                            // docs/208：AW 槽 SP 置 100 → 槽1..5 满 SP 绿闪 pgumax1..5.rat 真机目视（其余不改）。
+                            if let Some(scene) = self.scene.as_mut() {
+                                scene.debug_rat_sp_full();
+                            }
                         }
                         _ => {}
                     }
