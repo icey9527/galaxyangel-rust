@@ -8,7 +8,9 @@
 //! `TimeFont` 的 `pgtbase + pgtime0..9`、`ShortCut` 的 `pgubar0..5 + pgubt1..6_0`。
 //! **docs/190 新增**：焦点态 `f`（`pgcbt02..07f`、`pgcpad0f/1f`、`pgubt1..6_0f`，priority 33026，
 //! 尺寸比静息大 1~2px、坐标左上外扩 1px）与手柄按下/拖动常亮态 `L`（`pgcpad0L/1L`，33025）。
-//! **未接**：`B` 禁用态（`pgcbt04B/05B/pgcpad0B`）、`pgcbt00` 动态显隐、`pgusel/pguem`、`pgured/pgumax`
+//! **docs/197 新增**：ShortCut 每槽燃料/EN 警告 `pguem1`/`pguem2`（ShortCut #5/#6，9×9 @(34,309) prio33280；
+//! `Move(...,0,30*i,2)` 相对偏移到 6 槽；条件 `q=unit+548/+544`：`q<1e-4`→em2、`q<0.25`→em1、否则隐）。
+//! **未接**：`B` 禁用态（`pgcbt04B/05B/pgcpad0B`）、`pgcbt00`（点击底条后的折叠态）、`pgusel`、`pgured/pgumax`
 //! （50 帧 .rat）、`pgsrc30.rat` 源模式切换、雷达 `pgrbase` 滑入/按钮、消息窗 `pgwin/pgfwin`
 //! 与文本、动态 UnitStatus（`pguawin/pguaset/pguact` + PrimeObj HP 条）、BossMarker、整屏
 //! `pubase.tbm`（MachineInfo）/`pibase.t32`（MapInfo）页、鼠标指针。**不是完整原版 HUD**。
@@ -43,6 +45,9 @@ pub(super) struct SlgHud {
     pub bars: Vec<HudTex>,
     /// `pgubt1_0..pgubt6_0`（每槽基础图标）。
     pub icons: Vec<HudTex>,
+    /// ShortCut #5/#6 `pguem1`/`pguem2`（低燃料警告，9×9 @(34,309) prio33280；docs/197）。
+    pub em1: Option<HudTex>,
+    pub em2: Option<HudTex>,
     pub warnings: Vec<String>,
     pub info: String,
 }
@@ -180,6 +185,18 @@ impl SlgHud {
                 Err(e) => warnings.push(format!("pgubt{}_0f：{e}", i + 1)),
             }
         }
+        // ShortCut #5/#6 pguem1/pguem2（docs/185 §1.1/§2.3 资源；docs/197 条件）。
+        let mut load_em = |key: u32, label: &str| -> Option<HudTex> {
+            match load_tex(assets, &table, "ShortCut", key) {
+                Ok(t) => t,
+                Err(e) => {
+                    warnings.push(format!("{label}：{e}"));
+                    None
+                }
+            }
+        };
+        let em1 = load_em(5, "pguem1");
+        let em2 = load_em(6, "pguem2");
 
         let info = format!(
             "真实 HUD（SLGF_32 首帧确定项，docs/185 §2.7 的 1–5 + docs/190 焦点/按下态）已载入：控制台 {} 张（pgcbase/pgcbt01..07/pgcpad0/1）+ pgtbase {} + pgtime {} 张 + 快捷槽条 {} + 图标 {} + 焦点 f {} 张（pgcbt02..07f/pgcpad0f/1f/pgubt1..6_0f）+ 手柄按下 L {} 张（pgcpad0L/1L）；未接 B 禁用态、pgcbt00、pgusel/pguem、pgured/pgumax(.rat)、pgsrc30.rat、雷达/消息窗/动态 UnitStatus/按钮点击动作/整屏 pubase/pibase（不是完整原版 HUD）",
@@ -200,9 +217,28 @@ impl SlgHud {
             digits,
             bars,
             icons,
+            em1,
+            em2,
             warnings,
             info,
         })
+    }
+}
+
+/// 每槽低燃料/EN 警告等级（docs/185 §2.3 的 `pguem1/pguem2`；子代理核对伪 C
+/// `sub_46E2C0` 区段 L76242-76313）：`q = unit+548 / unit+544`（当前燃料 / 最大燃料），
+/// `q < 1e-4` → em2，`q < 0.25` → em1，否则不显示。`+544<=0` 的除零情形 mp01 不存在，直接不显示。
+pub(super) fn fuel_warning_level(fuel: i64, max_fuel: i64) -> Option<u8> {
+    if max_fuel <= 0 || fuel < 0 {
+        return None;
+    }
+    let q = fuel as f64 / max_fuel as f64;
+    if q < 1e-4 {
+        Some(2)
+    } else if q < 0.25 {
+        Some(1)
+    } else {
+        None
     }
 }
 
@@ -252,6 +288,14 @@ mod tests {
         // docs/190：焦点 f 14 张（Console 8 + ShortCut 6）与手柄按下 L 2 张（真实 T32，无 warning）。
         assert_eq!(hud.hover.len(), 14, "warnings={:?}", hud.warnings);
         assert_eq!(hud.pad_pressed.len(), 2);
+        // docs/197：pguem1/pguem2 真实 T32（ShortCut #5/#6，9×9 @34,309 prio33280）。
+        let em1 = hud.em1.as_ref().expect("pguem1");
+        let em2 = hud.em2.as_ref().expect("pguem2");
+        for t in [em1, em2] {
+            assert_eq!((t.x, t.y, t.surface.width, t.surface.height, t.priority), (34, 309, 9, 9, 33280));
+        }
+        assert_eq!(hud.em1.as_ref().unwrap().name, "pguem1.t32");
+        assert_eq!(hud.em2.as_ref().unwrap().name, "pguem2.t32");
         let b2f = hud.hover.iter().find(|t| t.name == "pgcbt02f.t32").expect("pgcbt02f");
         assert_eq!((b2f.x, b2f.y, b2f.surface.width, b2f.surface.height, b2f.priority), (221, 449, 22, 22, 33026));
         let p1f = hud.hover.iter().find(|t| t.name == "pgcpad1f.t32").expect("pgcpad1f");
@@ -267,5 +311,17 @@ mod tests {
         let d0 = hud.digits[0].as_ref().expect("pgtime0");
         assert_eq!((d0.surface.width, d0.surface.height), (13, 20));
         assert!(hud.warnings.is_empty(), "warnings={:?}", hud.warnings);
+    }
+
+    #[test]
+    fn fuel_warning_thresholds_match_pguem_evidence() {
+        assert_eq!(fuel_warning_level(0, 10000), Some(2), "空燃料→em2");
+        assert_eq!(fuel_warning_level(1, 30000), Some(2), "1/30000≈3.33e-5 < 1e-4→em2");
+        assert_eq!(fuel_warning_level(3, 30000), Some(1), "3/30000=1e-4 不 <1e-4 但 <0.25→em1");
+        assert_eq!(fuel_warning_level(2499, 10000), Some(1), "0.2499<0.25→em1");
+        assert_eq!(fuel_warning_level(2500, 10000), None, "0.25 边界→隐");
+        assert_eq!(fuel_warning_level(10000, 10000), None, "满燃料→隐");
+        assert_eq!(fuel_warning_level(8400, 10000), None, "beamtest 84%→隐");
+        assert_eq!(fuel_warning_level(5, 0), None, "最大燃料 0 不显示（避免除零）");
     }
 }

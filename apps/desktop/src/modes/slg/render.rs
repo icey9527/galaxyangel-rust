@@ -322,6 +322,19 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
         layers.push((chosen.priority, seq, chosen.x, chosen.y, chosen));
         seq += 1;
     }
+    // docs/197：ShortCut 每槽低燃料警告 pguem1/pguem2（ShortCut #5/#6 真 T32，9×9 @(34,309) prio33280；
+    // 原版 `Move(...,0,30*i,2)` 相对偏移到槽 i）。条件 q=unit+548/+544：q<1e-4→em2、q<0.25→em1、否则隐。
+    for (i, (fuel, max_fuel)) in scene.aw_slot_fuels().into_iter().enumerate() {
+        let Some(level) = super::hud::fuel_warning_level(fuel, max_fuel) else {
+            continue;
+        };
+        let t = if level == 2 { hud.em2.as_ref() } else { hud.em1.as_ref() };
+        if let Some(t) = t {
+            let y = t.y + 30 * i as i32;
+            layers.push((t.priority, seq, t.x, y, t));
+            seq += 1;
+        }
+    }
     // 时间数字：7 槽 x 来自 docs/185 §2.2 静态表，y=13；priority 头内 32784。
     const TIME_X: [i32; 7] = [529, 541, 553, 574, 586, 606, 618];
     let digits = super::hud::time_digits_for(scene.timer_remaining());

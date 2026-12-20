@@ -173,8 +173,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" => low,
-            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/none，拿到 {raw:?}")),
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" => low,
+            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/none，拿到 {raw:?}")),
             }
         }
     };
@@ -225,8 +225,9 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "hoverpad" => "hoverpad",
         "draghold" => "draghold",
         "beamtest" => "beamtest",
+        "lowfuel" => "lowfuel",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
@@ -535,6 +536,12 @@ impl Sandbox {
                             // 并让随后自动 Confirm 的全军攻击只作用于 MU101（其余保持待机）。
                             if let Some(scene) = self.scene.as_mut() {
                                 scene.debug_beam_test();
+                            }
+                        }
+                        "lowfuel" => {
+                            // docs/197：仅把 MU102/MU103 燃料调低以验证真实 HUD pguem1/2；不改战斗规则。
+                            if let Some(scene) = self.scene.as_mut() {
+                                scene.debug_low_fuel();
                             }
                         }
                         _ => {}

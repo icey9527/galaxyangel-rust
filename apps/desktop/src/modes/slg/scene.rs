@@ -1704,6 +1704,30 @@ impl SlgScene {
         }
     }
 
+    /// docs/197：`--cam-script lowfuel` 真机验证 HUD pguem 警告（仅 debug 改 MU102/MU103 燃料，不改任何战斗/规则）。
+    #[cfg(feature = "debug-tools")]
+    pub fn debug_low_fuel(&mut self) {
+        let mut changes: Vec<(String, i64, i64, &'static str)> = Vec::new();
+        for u in self.units.iter_mut() {
+            if u.mu_id == "MU102" && u.max_fuel > 0 {
+                let old = u.fuel;
+                u.fuel = (u.max_fuel * 20 / 100).max(1);
+                changes.push((u.mu_id.clone(), old, u.fuel, "20% → pguem1"));
+            } else if u.mu_id == "MU103" && u.max_fuel > 0 {
+                let old = u.fuel;
+                u.fuel = 0;
+                changes.push((u.mu_id.clone(), old, u.fuel, "0% → pguem2"));
+            }
+        }
+        for (mu, old, new, why) in changes {
+            let line = format!(
+                "[HUD-调试] {mu} 燃料 {old}→{new}（{why}；仅 --cam-script lowfuel，用于真机验证 pguem1/2 警告图标，不改战斗规则）"
+            );
+            self.push_log(line.clone());
+            println!("[SLG] {line}");
+        }
+    }
+
     ///
     /// 原版 0x1002 需先移动进入 `Q+316<d<Q+312`（1000..4000）；M1 单位静止且出生距离 >10000，
     /// 正常对局第一版永不满足门控。本调试方法把 MU101 移到 MU201 旁 1500（真实区间内），
@@ -2125,6 +2149,17 @@ impl SlgScene {
     /// HUD 左列快捷槽可用 AW 槽数（docs/185 §2.3：6 槽；有单位的槽才亮图标；这里按 AW 单位数截到 6）。
     pub(super) fn aw_slot_count(&self) -> usize {
         self.units.iter().filter(|u| u.is_aw()).count().min(6)
+    }
+
+    /// 左列快捷槽 0..5 对应 AW 单位的 `(当前燃料, 最大燃料)`（docs/197：HUD `pguem1/2` 条件用）。
+    /// 与 `aw_slot_count` 同一顺序（`units` 中前 6 个 AW，含阵亡单位，保持与现有槽图标一致）。
+    pub(super) fn aw_slot_fuels(&self) -> Vec<(i64, i64)> {
+        self.units
+            .iter()
+            .filter(|u| u.is_aw())
+            .take(6)
+            .map(|u| (u.fuel, u.max_fuel))
+            .collect()
     }
 
     pub fn ef_total(&self) -> usize {
