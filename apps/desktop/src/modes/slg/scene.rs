@@ -1078,6 +1078,8 @@ impl SlgScene {
                     if let Some(stats) = self.units[i].combat.as_mut() {
                         stats.beam_elapsed = elapsed;
                         stats.beam_window_closed = true;
+                        // docs/199：sub_4520C0 在 >Q+764 时置 unit+1856=1（槽 1 请求）。
+                        stats.beam_slot1_requested = true;
                     }
                     self.units[i].fuel = (before_fuel - fuel_cost).max(0);
                     self.units[i].cooldown = 0.0;
@@ -1094,6 +1096,14 @@ impl SlgScene {
                     );
                     self.push_log(line.clone());
                     println!("[SLG] {line}");
+                    let slot1_line = format!(
+                        "[M2-0x1002 t={:.2}s] {} 槽1触发（+1856=1，sub_4520C0）：光束对象 slot1 请求启动，按文档还需本槽独立飞行满 Q+760×0.001 {:.3}s 才命中（docs/199）",
+                        self.battle_elapsed,
+                        mu,
+                        (params.q760 * 0.001) as f32
+                    );
+                    self.push_log(slot1_line.clone());
+                    println!("[SLG] {slot1_line}");
                 } else if let Some(stats) = self.units[i].combat.as_mut() {
                     stats.beam_elapsed = elapsed;
                 }
@@ -1172,40 +1182,102 @@ impl SlgScene {
                                 self.push_log(kill_line.clone());
                                 println!("[SLG] {kill_line}");
                             }
-                            // debug 专用：真实命中已取证后，把 MU101（占位坦克，EF 都在打它）与
-                            // 受保护 MU103 都压到 1 HP，让 M1 占位战局很快自然判负 code=7 收尾
-                            // （否则加成后的 MU101 会一直吸火，沙箱在 max-frames 内没有 outcome）。
-                            // 不改光束伤害、MU201 HP 或 SP。
-                            #[cfg(feature = "debug-tools")]
-                            if self.debug_beam_only {
-                                let mut before_101 = None;
-                                if let Some(m) =
-                                    self.units.iter_mut().find(|u| u.mu_id == "MU101" && u.alive)
-                                {
-                                    before_101 = Some(m.hp);
-                                    m.hp = 1;
-                                }
-                                let mut before_103 = None;
-                                if let Some(m) =
-                                    self.units.iter_mut().find(|u| u.mu_id == "MU103" && u.alive)
-                                {
-                                    before_103 = Some(m.hp);
-                                    m.hp = 1;
-                                }
-                                if before_101.is_some() && before_103.is_some() {
-                                    let line = format!(
-                                        "[M2-0x1002 调试] 真实命中已取证；MU101 HP {}→1、受保护 MU103 HP {}→1（仅促使 M1 占位战局自然收尾进入 code=7；不改命中伤害/MU201）",
-                                        before_101.unwrap_or_default(),
-                                        before_103.unwrap_or_default()
-                                    );
-                                    self.push_log(line.clone());
-                                    println!("[SLG] {line}");
-                                }
-                            }
+                            // docs/200：debug 收尾延后到槽 1 命中之后（debug_beam_after_slot_hit(1)），
+                            // 以便真机 beamtest 同时验证槽 0 与槽 1 两次命中；槽 0 命中时不再压 HP。
                         }
                     }
                 } else if let Some(stats) = self.units[i].combat.as_mut() {
                     stats.beam_flight = flight;
+                }
+            }
+            // docs/199/200：槽 1（+1856 请求 → 光束对象 4576A0 每帧 457890：1888=1、obj+348=0 →
+            // 457CA0 按 slot=1 选 Q+756 基数）。请求在窗口关闭当 tick 置位，从下一 tick 开始累计飞行。
+            if attacker.beam_slot1_requested && !attacker.beam_slot1_hit_done {
+                let flight = if attacker.beam_slot1_started {
+                    attacker.beam_slot1_flight + dt
+                } else {
+                    // 启动帧：457890 置 obj+348=0，随后本帧 457CA0 计入 dt。
+                    dt
+                };
+                let hit_delay = (params.q760 * 0.001) as f32;
+                if flight > 0.05 && flight >= hit_delay {
+                    if let Some(stats) = self.units[i].combat.as_mut() {
+                        stats.beam_slot1_started = true;
+                        stats.beam_slot1_flight = flight;
+                        stats.beam_slot1_hit_done = true;
+                    }
+                    let target_live = self.units[target_idx].alive;
+                    let target_combat = self.units[target_idx].combat.clone();
+                    let attacker_now = self.units[i].combat.clone();
+                    if target_live {
+                        if let (Some(att), Some(target)) = (attacker_now, target_combat) {
+                            let base = params.damage_base(1);
+                            let raw = beam_damage_raw(&att, &target, base);
+                            let old_hp = self.units[target_idx].hp;
+                            let (new_hp, dealt, killed) = apply_beam_damage(old_hp, raw);
+                            self.units[target_idx].hp = new_hp;
+                            self.units[target_idx].hits_taken += 1;
+                            let attacker_mu = self.units[i].mu_id.clone();
+                            let target_mu = self.units[target_idx].mu_id.clone();
+                            let target_name = self.units[target_idx].name.clone();
+                            let attacker_aw = self.units[i].is_aw();
+                            let target_aw = self.units[target_idx].is_aw();
+                            let (dx, dy, dz) = (
+                                self.units[target_idx].pos[0] - self.units[i].pos[0],
+                                self.units[target_idx].pos[1] - self.units[i].pos[1],
+                                self.units[target_idx].pos[2] - self.units[i].pos[2],
+                            );
+                            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                            let line = format!(
+                                "[M2-0x1002 t={:.2}s] {} 光束槽1命中 {}「{}」：HP {}→{}，伤害 {}（raw={:.5} = (SP倍率{:.2}+1)×基数{}×攻击{:.2} − (目标SP倍率{:.2}+1)×防御{:.2}×装甲{}；距离{:.1}∈({:.0},{:.0})；飞行{:.3}s≥Q+760×0.001 {:.3}s；当前燃料{}；SP {}，倍率{:.2}）",
+                                self.battle_elapsed,
+                                attacker_mu,
+                                target_mu,
+                                target_name,
+                                old_hp,
+                                new_hp,
+                                dealt,
+                                raw,
+                                att.sp_ratio,
+                                base as f32,
+                                att.attack,
+                                target.sp_ratio,
+                                target.defense,
+                                target.armor,
+                                dist,
+                                params.min_range,
+                                params.max_range,
+                                flight,
+                                hit_delay,
+                                self.units[i].fuel,
+                                att.sp,
+                                att.sp_ratio,
+                            );
+                            self.push_log(line.clone());
+                            println!("[SLG] {line}");
+                            if killed {
+                                self.units[target_idx].alive = false;
+                                self.units[target_idx].target_mu = None;
+                                if attacker_aw && !target_aw {
+                                    self.ef_destroyed_by_aw += 1;
+                                } else if !attacker_aw && target_aw {
+                                    self.aw_lost += 1;
+                                }
+                                let kill_line = format!(
+                                    "[M2-0x1002 t={:.2}s] {} 光束槽1击毁 {}「{}」",
+                                    self.battle_elapsed, attacker_mu, target_mu, target_name
+                                );
+                                self.push_log(kill_line.clone());
+                                println!("[SLG] {kill_line}");
+                            }
+                            // debug 专用收尾：槽 1 命中已取证后压 MU101/MU103 HP 让战局自然 code=7。
+                            #[cfg(feature = "debug-tools")]
+                            self.debug_beam_after_slot_hit(1);
+                        }
+                    }
+                } else if let Some(stats) = self.units[i].combat.as_mut() {
+                    stats.beam_slot1_started = true;
+                    stats.beam_slot1_flight = flight;
                 }
             }
             return true;
@@ -1239,6 +1311,10 @@ impl SlgScene {
                 stats.beam_window_closed = false;
                 stats.beam_flight = 0.0;
                 stats.beam_hit_done = false;
+                stats.beam_slot1_requested = false;
+                stats.beam_slot1_started = false;
+                stats.beam_slot1_flight = 0.0;
+                stats.beam_slot1_hit_done = false;
             }
             me.fuel = (me.fuel - fuel_cost).max(0);
             me.cooldown = fire_window;
@@ -1701,6 +1777,34 @@ impl SlgScene {
             if let Some(c) = unit.combat.as_mut() {
                 c.apply_save_growth(records);
             }
+        }
+    }
+
+    /// debug 专用收尾（docs/200）：槽 1 命中已取证后，把 MU101（占位坦克）与受保护 MU103 压到 1 HP，
+    /// 让 M1 占位战局同一 tick 自然判负 code=7 收尾；不改光束伤害/MU201 HP/SP。槽 0 命中时不再提前触发。
+    #[cfg(feature = "debug-tools")]
+    fn debug_beam_after_slot_hit(&mut self, slot: usize) {
+        if slot != 1 || !self.debug_beam_only {
+            return;
+        }
+        let mut before_101 = None;
+        if let Some(m) = self.units.iter_mut().find(|u| u.mu_id == "MU101" && u.alive) {
+            before_101 = Some(m.hp);
+            m.hp = 1;
+        }
+        let mut before_103 = None;
+        if let Some(m) = self.units.iter_mut().find(|u| u.mu_id == "MU103" && u.alive) {
+            before_103 = Some(m.hp);
+            m.hp = 1;
+        }
+        if before_101.is_some() && before_103.is_some() {
+            let line = format!(
+                "[M2-0x1002 调试] 槽1命中已取证；MU101 HP {}→1、受保护 MU103 HP {}→1（仅促使 M1 占位战局自然收尾进入 code=7；不改命中伤害/MU201）",
+                before_101.unwrap_or_default(),
+                before_103.unwrap_or_default()
+            );
+            self.push_log(line.clone());
+            println!("[SLG] {line}");
         }
     }
 

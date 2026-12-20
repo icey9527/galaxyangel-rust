@@ -1447,6 +1447,67 @@ fn m2_beam_slice_debug_beamtest_mu101_deals_13999_to_mu201() {
 }
 
 #[test]
+fn m2_beam_slot1_requests_after_1s_then_hits_3s_later_and_kills_mu201() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_beam_test();
+    scene.issue_all_attack();
+    scene.tick(1.0 / 60.0);
+    let c = scene.unit("MU101").unwrap().combat.as_ref().unwrap();
+    assert_eq!(c.beam_shots, 1);
+    assert!(!c.beam_slot1_requested, "开火首 tick 未到 1.0s，不置 1856");
+    assert!(!c.beam_slot1_started);
+    assert!(!c.beam_slot1_hit_done);
+    // 推进到槽 0 命中（3.0s 飞行）。
+    let mut ticks = 1u32;
+    while ticks < 260 && !scene.unit("MU101").unwrap().combat.as_ref().unwrap().beam_hit_done {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+    }
+    let c = scene.unit("MU101").unwrap().combat.as_ref().unwrap();
+    assert!(c.beam_hit_done, "槽 0 应在 260 tick 内命中；ticks={ticks}");
+    assert!(c.beam_slot1_requested, "开火持续 >1.0s 时 4520C0 置 1856=1");
+    assert!(c.beam_slot1_started, "457890 已把槽 1 的 1888 置 1 并启动");
+    assert!(!c.beam_slot1_hit_done, "槽 1 不能 1.0s 就命中（仍需独立飞行 3.0s）");
+    assert!(c.beam_slot1_flight > 1.9 && c.beam_slot1_flight < 2.2, "slot1 flight={}", c.beam_slot1_flight);
+    let mu201 = scene.unit("MU201").unwrap();
+    assert_eq!(mu201.hp, 16001, "槽 1 未命中前 HP 只被槽 0 扣一次");
+    assert_eq!(mu201.hits_taken, 1);
+    assert!(mu201.alive);
+    // 继续到槽 1 飞行满 3.0s。
+    while ticks < 400 && !scene.unit("MU101").unwrap().combat.as_ref().unwrap().beam_slot1_hit_done {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+    }
+    let c = scene.unit("MU101").unwrap().combat.as_ref().unwrap();
+    assert!(c.beam_slot1_hit_done, "槽 1 应在 400 tick 内命中；flight={} ticks={ticks}", c.beam_slot1_flight);
+    assert!(c.beam_slot1_flight >= 3.0 && c.beam_slot1_flight < 3.2, "slot1 flight={}", c.beam_slot1_flight);
+    assert!(c.beam_slot1_started);
+    assert_eq!(c.beam_shots, 1, "仍只开火一次（SP 回充未接）");
+    assert_eq!(c.beam_flight >= 3.0, true, "槽 0 flight={}", c.beam_flight);
+    let mu201 = scene.unit("MU201").unwrap();
+    assert_eq!(mu201.hp, 0, "槽 1 基数 50000：raw≈34999≥16001 → 击毁");
+    assert!(!mu201.alive);
+    assert_eq!(mu201.hits_taken, 2, "槽 0 一次 + 槽 1 一次");
+    let logs = scene.logs().join("\n");
+    assert!(logs.contains("槽1触发（+1856=1，sub_4520C0）"), "需有槽 1 请求日志：{logs}");
+    assert!(
+        logs.contains("光束槽1命中 MU201「巴莫尔级巡洋舰」：HP 16001→0，伤害 16001"),
+        "槽 1 命中日志（HP 16001→0，伤害=剩余HP 16001）：{logs}"
+    );
+    assert!(logs.contains("×基数50000×攻击0.35"), "槽 1 用 Q+756 #251=50000 基数：{logs}");
+    assert!(logs.contains("飞行3.0"), "槽 1 独立飞行满 3.0s：{logs}");
+    assert!(logs.contains("光束槽1击毁 MU201「巴莫尔级巡洋舰」"), "槽 1 击毁日志：{logs}");
+    // 命中后不重复结算（即使槽 0/1 后续 tick 仍需经过旧对象清尾）。
+    for _ in 0..10 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert_eq!(scene.unit("MU201").unwrap().hits_taken, 2, "槽 1 只结算一次");
+    assert_eq!(scene.unit("MU201").unwrap().hp, 0);
+}
+
+#[test]
 fn hud_console_fade_in_200ms_tracks_render_clock_even_while_waiting() {
     let Some(mut scene) = start_real(0x0111) else {
         return;
