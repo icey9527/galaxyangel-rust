@@ -1619,6 +1619,49 @@ fn shortcut_halo_bars_start_at_current_values_and_decay_toward_current() {
 }
 
 #[test]
+fn hud_console_pgcbt02_click_toggles_camera_path_and_is_consumed_including_during_fade() {
+    use super::scene::HudConsoleMode;
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    // 展开态点击 pgcbt02/02f（20×20@(222,450)）：被 HUD 消费 → 调 sub_42DA20(cam 切换)，awaiting 保持 true；
+    // headless 下没有 real3d，共用路径打印 no-op 日志；真机 cambutton 走真实 SlgReal3d::toggle_camera。
+    scene.handle(InputEvent::Click { x: 232.0, y: 460.0 });
+    assert!(scene.awaiting_order(), "点 pgcbt02 只切相机，不当作开打");
+    assert_eq!(scene.hud_console_mode(), HudConsoleMode::Open);
+    assert_eq!(scene.logs().iter().filter(|l| l.contains("[HUD-按钮] 点击 pgcbt02（232.0,460.0）")).count(), 1);
+    let logs = scene.logs().join("\n");
+    assert!(logs.contains("[HUD-按钮] 点击 pgcbt02（232.0,460.0）→ sub_42DA20(ctx,0)：cam1↔cam2（清 ctx+2352/2356、+1180；sub_45B290 L64348）"), "{logs}");
+    // 相机切换走 `toggle_camera`（stdout `[SLG-CAM]`，不入 scene.logs）；真机 cambutton 由 stdout 日志核验。
+    // 底条折叠开始后（Collapsing）：原版 +1228>0 早退不处理按钮 → pgcbt02 的 Click 被吞且不触发切换。
+    scene.handle(InputEvent::Click { x: 300.0, y: 476.0 });
+    assert!(matches!(scene.hud_console_mode(), HudConsoleMode::Collapsing { .. }));
+    scene.handle(InputEvent::Click { x: 232.0, y: 460.0 });
+    assert!(scene.awaiting_order(), "淡出计时中 pgcbt02 点击被吞，不开打");
+    assert_eq!(scene.logs().iter().filter(|l| l.contains("[HUD-按钮] 点击 pgcbt02（232.0,460.0）")).count(), 1, "淡出中不再次切换相机");
+    for _ in 0..15 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert_eq!(scene.hud_console_mode(), HudConsoleMode::Collapsed);
+    // 折叠态点击底条重开 → 12 tick 淡入回 Open → pgcbt02 可再次点击（第二次切换）。
+    scene.handle(InputEvent::Click { x: 300.0, y: 476.0 });
+    for _ in 0..12 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert_eq!(scene.hud_console_mode(), HudConsoleMode::Open);
+    scene.handle(InputEvent::Click { x: 232.0, y: 460.0 });
+    assert!(scene.awaiting_order());
+    assert_eq!(scene.logs().iter().filter(|l| l.contains("[HUD-按钮] 点击 pgcbt02（232.0,460.0）")).count(), 2, "重开后 pgcbt02 再次可点");
+    // 按钮矩形外（x=242 是开区间上界）仍按 M1 占位开打。
+    scene.handle(InputEvent::Click { x: 242.0, y: 460.0 });
+    assert!(!scene.awaiting_order(), "pgcbt02 矩形外 Click 仍开打");
+    let mut s2 = start_real(0x0111).unwrap();
+    s2.handle(InputEvent::Click { x: 222.0, y: 450.0 });
+    assert!(s2.awaiting_order(), "左上角 (222,450) 命中 pgcbt02");
+    assert!(s2.logs().iter().any(|l| l.contains("[HUD-按钮] 点击 pgcbt02（222.0,450.0）")));
+}
+
+#[test]
 fn hud_console_fade_in_200ms_tracks_render_clock_even_while_waiting() {
     let Some(mut scene) = start_real(0x0111) else {
         return;

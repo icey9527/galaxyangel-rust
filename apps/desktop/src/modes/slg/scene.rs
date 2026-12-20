@@ -77,6 +77,15 @@ pub(super) fn hud_bar_collapsed_at(x: f32, y: f32) -> bool {
     x >= 217.0 && x < 423.0 && y >= 472.0 && y < 480.0
 }
 
+/// docs/206：控制台相机切换按钮 `pgcbt02`（Console #7，20×20@(222,450) prio33024；
+/// 悬停 `pgcbt02f` 22×22@(221,449) prio33026）。点击命中按常态 20×20 矩形。
+pub(super) const HUD_CAM_BUTTON_RECT: (f32, f32, f32, f32) = (222.0, 450.0, 20.0, 20.0);
+
+pub(super) fn hud_cam_button_at(x: f32, y: f32) -> bool {
+    let (rx, ry, rw, rh) = HUD_CAM_BUTTON_RECT;
+    x >= rx && x < rx + rw && y >= ry && y < ry + rh
+}
+
 /// 鼠标在 HUD 手柄 `pgcpad1`（旋转）/`pgcpad0`（平移）上的拖动状态（docs/185 §4）。
 #[derive(Clone, Copy, Debug)]
 enum CamPadDrag {
@@ -1750,13 +1759,7 @@ impl SlgScene {
     fn handle_slg_key(&mut self, vk: u16) {
         match vk & 0x7FFF {
             0x43 => {
-                if let Some(r3d) = self.real3d.as_mut() {
-                    let cam2 = r3d.toggle_camera();
-                    println!(
-                        "[SLG-CAM] C → 当前相机 {}",
-                        if cam2 { "cam2（全景机位；docs/182 初值+对焦目标，未平滑）" } else { "cam1" }
-                    );
-                }
+                self.toggle_camera("C");
             }
             0x62 => self.cam_pan(0.0, 32.0),   // Numpad2：向下平移
             0x64 => self.cam_pan(32.0, 0.0),   // Numpad4：向左平移
@@ -1765,6 +1768,20 @@ impl SlgScene {
             0x6B => self.cam_zoom(-96.0),      // Numpad+：拉近
             0x6D => self.cam_zoom(96.0),       // Numpad-：拉远
             _ => {}
+        }
+    }
+
+    /// docs/189/206：cam1↔cam2 切换（`sub_42DA20(ctx,0)`）。`C` 键（0x43）与控制台 `pgcbt02/02f`
+    /// 点击共用同一路径：`SlgReal3d::toggle_camera`。无真实 3D 时只记日志不 panic。
+    fn toggle_camera(&mut self, via: &str) {
+        if let Some(r3d) = self.real3d.as_mut() {
+            let cam2 = r3d.toggle_camera();
+            println!(
+                "[SLG-CAM] {via} → 当前相机 {}",
+                if cam2 { "cam2（全景机位；docs/182 初值+对焦目标，未平滑）" } else { "cam1" }
+            );
+        } else {
+            println!("[SLG-CAM] {via} → 无真实 3D（toggle_camera no-op）");
         }
     }
 
@@ -2390,16 +2407,28 @@ impl SlgScene {
     fn hud_console_click(&mut self, x: f32, y: f32) -> bool {
         match self.hud_console_mode {
             HudConsoleMode::Open | HudConsoleMode::Expanding { .. } => {
-                if !hud_bar_expanded_at(x, y) {
-                    return false;
+                if hud_bar_expanded_at(x, y) {
+                    self.hud_console_mode = HudConsoleMode::Collapsing { elapsed_ms: 0.0 };
+                    let line = format!(
+                        "[HUD-折叠] 点击展开底条 pgcbt01（{x:.1},{y:.1}）→ 控制台淡出 200ms，0.25s 后 CloseGObj 并换折叠底条 pgcbt00（sub_45B290 L63940/L63621）"
+                    );
+                    self.push_log(line.clone());
+                    println!("[SLG] {line}");
+                    return true;
                 }
-                self.hud_console_mode = HudConsoleMode::Collapsing { elapsed_ms: 0.0 };
-                let line = format!(
-                    "[HUD-折叠] 点击展开底条 pgcbt01（{x:.1},{y:.1}）→ 控制台淡出 200ms，0.25s 后 CloseGObj 并换折叠底条 pgcbt00（sub_45B290 L63940/L63621）"
-                );
-                self.push_log(line.clone());
-                println!("[SLG] {line}");
-                true
+                if hud_cam_button_at(x, y) {
+                    // docs/206：sub_45B290 L64330-64350：pgcbt02/02f 悬停命中且 +1180（按下本帧）&& !+1192
+                    // → 清 ctx+2352/+2356、清 +1180、调 sub_42DA20(ctx,0)（翻 ctx+7816 相机 + 换 ctx+10552）。
+                    // 本实现：同一 Click 先被 HUD 消费，不开打；相机切换复用 C 键路径（SlgReal3d::toggle_camera）。
+                    let line = format!(
+                        "[HUD-按钮] 点击 pgcbt02（{x:.1},{y:.1}）→ sub_42DA20(ctx,0)：cam1↔cam2（清 ctx+2352/2356、+1180；sub_45B290 L64348）"
+                    );
+                    self.push_log(line.clone());
+                    println!("[SLG] {line}");
+                    self.toggle_camera("HUD pgcbt02 点击");
+                    return true;
+                }
+                false
             }
             HudConsoleMode::Collapsed => {
                 if !hud_bar_collapsed_at(x, y) {
@@ -2415,7 +2444,9 @@ impl SlgScene {
             }
             HudConsoleMode::Collapsing { .. } => {
                 // 原版 +1228 计时中不处理任何按钮输入（直接 goto LABEL_461）；底条区域点击被 HUD 吞掉。
-                hud_bar_expanded_at(x, y) || hud_bar_collapsed_at(x, y)
+                // 控制台矩形（pgcbase 206×47@(217,433)）内的按钮点击同样吞掉，不当作开打。
+                let console_rect = x >= 217.0 && x < 423.0 && y >= 433.0 && y < 480.0;
+                hud_bar_expanded_at(x, y) || hud_bar_collapsed_at(x, y) || console_rect
             }
         }
     }

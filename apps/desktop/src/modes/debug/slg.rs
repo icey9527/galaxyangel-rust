@@ -173,8 +173,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" => low,
-            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/none，拿到 {raw:?}")),
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" => low,
+            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/none，拿到 {raw:?}")),
             }
         }
     };
@@ -232,8 +232,9 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "collapse" => "collapse",
         "collapseexpand" => "collapseexpand",
         "collapseaway" => "collapseaway",
+        "cambutton" => "cambutton",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
@@ -591,6 +592,12 @@ impl Sandbox {
                             evs.push(InputEvent::PointerMove { x: 320.0, y: 476.0 });
                             evs.push(InputEvent::Click { x: 320.0, y: 476.0 });
                             self.collapse_away_pending = true;
+                        }
+                        "cambutton" => {
+                            // docs/206：悬停/点击控制台相机按钮 pgcbt02（20×20@(222,450)；悬停 pgcbt02f 22×22@(221,449)）
+                            // → sub_42DA20(ctx,0) cam1↔cam2，且该 Click 不得触发 M1 开打。
+                            evs.push(InputEvent::PointerMove { x: 232.0, y: 460.0 });
+                            evs.push(InputEvent::Click { x: 232.0, y: 460.0 });
                         }
                         _ => {}
                     }
