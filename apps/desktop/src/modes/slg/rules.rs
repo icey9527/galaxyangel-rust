@@ -16,9 +16,13 @@
 //! - `sp_ratio` = `unit+564`：`SP==100 ? 1.0 : SP*0.01*机师 #3`；开火消耗 100：
 //!   `SP>100` 时 `SP-=100` 且按上式重算倍率；`SP<=100` 时 `SP=0` 且倍率保持（`sub_451E30`）。
 //!
+//! **第二轮已接：机师 `#14` 成长合并**（docs/192）：`g=#14-1`（`#14=0` 不合并）；取当前存档
+//! 6×48B trailer 记录 `records[g]` 的 `dword7→a5(clamp -2..2)`、`dword1→a6(clamp 0..20)`；
+//! `#11/#13` 合并 `clamp01(0.5*(base + a6*0.01f32 + TABLE_A[a5+2]))`，`TABLE_A=[-0.8,-0.4,0,0.4,0.8]`。
+//! `CombatStats::new` 无存档上下文时按新档零记录（a5=a6=0）合并；真实 ADV 对局由
+//! `apply_save_growth` 用 `AdvDriver::save_mirror().trailer_records` 覆盖。
+//!
 //! **已知边界（不是 1:1）**：
-//! - 机师 `#14` 成长/军衔合并（`sub_44B2B0` 用隐藏数组把基值 `*0.5` 合并）未接入，
-//!   `attack/defense` 取 PA/PE 原始基础值 `#13/#11` —— 伤害系数为未成长近似。
 //! - 射界角 `Q+320`、目标提前量、光束飞行/命中时刻、连射/冷却、槽 1 尚未接入；
 //!   命中在通过距离门控后立即结算（`sub_457CA0` 的实际结算在光束抵达目标帧）。
 //! - `sub_451E30` 没有 SP≥100 或燃料足的开火门槛（SP≤100 仍开火：SP→0、倍率保持；
@@ -96,11 +100,14 @@ pub(crate) struct PilotCombat {
     pub attack: f32,
     /// `pilot+68` ← PA/PE `#11`（→ `unit+980`，防御系数）。
     pub defense: f32,
+    /// `pilot` 成长合并索引 `g = #14>0 ? #14-1 : -1`（`sub_44B2B0` 51922-51927）。
+    pub growth_g: i32,
 }
 
 impl PilotCombat {
     /// 从真实机师段读原始基础值；缺键 → `None`（该单位不进入真实切片）。
     pub(crate) fn from_pilot(p: &PilotDef) -> Option<Self> {
+        let g_raw = p.f32(14).unwrap_or(0.0) as i64;
         Some(Self {
             // PE 表 #4 是 "0.00"（带小数点）：原版 CIdxRead::GetIntFromIdx 按 atoi 取 0，
             // fmt-slg 的严格 i32() 会拒绝，故按 f32 读再截断（PA 的 "100" 同样得 100）。
@@ -108,6 +115,7 @@ impl PilotCombat {
             sp_max_ratio: p.f32(3)?,
             attack: p.f32(13)?,
             defense: p.f32(11)?,
+            growth_g: if g_raw > 0 { (g_raw - 1) as i32 } else { -1 },
         })
     }
 
@@ -118,6 +126,37 @@ impl PilotCombat {
         } else {
             (sp_max_ratio as f64 * (sp as f64) * 0.0099999998) as f32
         }
+    }
+}
+
+/// 成长偏移表 A（`sub_44B2B0` 0x44B4E7 起的 5 项 float32；伪 C 只列了后 3 项）：
+/// `a5 ∈ [-2,2]` → `[-0.8,-0.4,0.0,0.4,0.8]`。
+pub(crate) const GROWTH_TABLE_A: [f64; 5] = [-0.8, -0.4, 0.0, 0.4, 0.8];
+
+/// 读当前存档 6×48B trailer 记录中 `g` 对应的成长轴：`a5=clamp(dword7,-2,2)`、
+/// `a6=clamp(dword1,0,20)`（`slg::Init` 伪 C 17887-17981；`sub_44B2B0` 51959）。
+/// `g<0`（`#14=0` 不合并）或 `g>=5`（Init 只填前 5 条）→ `(0,0)`。
+pub(crate) fn growth_axes(records: &[[u8; 48]; 6], g: i32) -> (i32, i32) {
+    if g < 0 || g >= 5 {
+        return (0, 0);
+    }
+    let r = &records[g as usize];
+    let d1 = i32::from_le_bytes([r[4], r[5], r[6], r[7]]);
+    let d7 = i32::from_le_bytes([r[28], r[29], r[30], r[31]]);
+    (d7.clamp(-2, 2), d1.clamp(0, 20))
+}
+
+/// `sub_44B2B0` 对 `#7/#10/#11/#12/#13` 的成长合并：
+/// `clamp01(0.5 * (base + (double)a6 * 0.01f32 + TABLE_A[a5+2]))`；NaN → 0。
+pub(crate) fn merge_pilot_coeff(base: f32, a5: i32, a6: i32) -> f32 {
+    let t = GROWTH_TABLE_A[(a5.clamp(-2, 2) + 2) as usize];
+    let v = 0.5 * (f64::from(base) + f64::from(a6) * 0.009999999776482582 + t);
+    if v.is_nan() || v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v as f32
     }
 }
 
@@ -134,23 +173,57 @@ pub(crate) struct CombatStats {
     pub attack: f32,
     /// `unit+980` 防御系数。
     pub defense: f32,
+    /// `/14` 合并前 PA/PE 原始基础值（`#13/#11`）。
+    pub attack_base: f32,
+    pub defense_base: f32,
+    /// 成长合并索引（`-1` = 不合并）。
+    pub growth_g: i32,
     /// `unit+948` = UN `#133` 防壁/装甲整数。
     pub armor: i64,
     /// 0x1002 已开火次数（第一版：开火消耗 SP 后未接回充，通常只开火 1 次）。
     pub beam_shots: u32,
+    /// 0x1002 开火持续阶段累计时间（`unit+1776` 的切片；`sub_4520C0` 每帧 `+= dt`）。
+    pub beam_elapsed: f32,
+    /// 开火持续阶段是否已越过 `Q+764` 并结算第二笔燃料（`sub_4520C0` 结束分支）。
+    pub beam_window_closed: bool,
 }
 
 impl CombatStats {
     pub(crate) fn new(pilot: &PilotCombat, armor: i64) -> Self {
+        // 新档/无存档上下文：records[1] 的 dword1=dword7=0 → a5=0,a6=0（tableA[0]=0.0）。
+        // 真实对局由 `apply_save_growth` 用 SaveMirror 的 6×48B 记录覆盖。
+        let (attack, defense) = if pilot.growth_g >= 0 {
+            (
+                merge_pilot_coeff(pilot.attack, 0, 0),
+                merge_pilot_coeff(pilot.defense, 0, 0),
+            )
+        } else {
+            (pilot.attack, pilot.defense)
+        };
         Self {
             sp: pilot.initial_sp,
             sp_max_ratio: pilot.sp_max_ratio,
             sp_ratio: PilotCombat::sp_ratio(pilot.initial_sp, pilot.sp_max_ratio),
-            attack: pilot.attack,
-            defense: pilot.defense,
+            attack,
+            defense,
+            attack_base: pilot.attack,
+            defense_base: pilot.defense,
+            growth_g: pilot.growth_g,
             armor,
             beam_shots: 0,
+            beam_elapsed: 0.0,
+            beam_window_closed: false,
         }
+    }
+
+    /// 用当前存档的 6×48B trailer 记录重算成长合并后的攻/防系数（`g<0` 保持基值）。
+    pub(crate) fn apply_save_growth(&mut self, records: &[[u8; 48]; 6]) {
+        if self.growth_g < 0 {
+            return;
+        }
+        let (a5, a6) = growth_axes(records, self.growth_g);
+        self.attack = merge_pilot_coeff(self.attack_base, a5, a6);
+        self.defense = merge_pilot_coeff(self.defense_base, a5, a6);
     }
 
     /// `sub_451E30` 开火消耗：先扣 100 SP（`SP<=100 → 0`），`SP>100` 才重算倍率。
@@ -210,6 +283,7 @@ mod tests {
             sp_max_ratio: max,
             attack: att,
             defense: def,
+            growth_g: 1,
         };
         CombatStats::new(&p, armor)
     }
@@ -246,24 +320,64 @@ mod tests {
 
     #[test]
     fn damage_formula_mp01_beam_example_slot0() {
-        // 槽 0 基数 20000；att=(1.0+1)*20000*0.70f32；tgt armor=0 → 0
-        // 关键：0.70 在游戏里是 f32 (0.699999988...)，double 乘积 27999.99952…，
-        // (__int64) 截断后 = 27999（不是 28000）。
+        // 槽 0 基数 20000；PI1002 g=1、新档 a5=0/a6=0 → attack=0.35f32、defense=0.10f32。
+        // att=(1.0+1)*20000*0.35f32=13999.99976… → 截断 13999；tgt armor=0 → 0。
         let att = stats(100, 0.4, 0.70, 0.5, 100);
         let tgt = stats(0, 0.0, 0.2, 0.2, 0);
         let raw = beam_damage_raw(&att, &tgt, 20000.0);
-        assert!(raw > 27999.9 && raw < 28000.0, "raw={raw}");
-        assert_eq!(apply_beam_damage(30000, raw), (2001, 27999, false));
+        assert!(raw > 13999.9 && raw < 14000.0, "raw={raw}");
+        assert_eq!(apply_beam_damage(30000, raw), (16001, 13999, false));
     }
 
     #[test]
     fn damage_formula_slot1_and_target_terms() {
-        // 槽 1 基数 50000：att=2*50000*0.70f32=69999.9988…；tgt=(0+1)*0.2f32*100≈20.0000003
+        // 槽 1 基数 50000：att=2*50000*0.35f32=34999.9994…；tgt=(0+1)*0.1f32*100≈10.0000001
         let att = stats(100, 0.4, 0.70, 0.5, 100);
         let tgt = stats(0, 0.0, 0.2, 0.2, 100);
         let raw = beam_damage_raw(&att, &tgt, 50000.0);
-        assert!(raw > 69979.9 && raw < 69980.0, "raw={raw}");
-        assert_eq!(apply_beam_damage(100000, raw), (30021, 69979, false));
+        assert!(raw > 34989.9 && raw < 34990.0, "raw={raw}");
+        assert_eq!(apply_beam_damage(100000, raw), (65011, 34989, false));
+    }
+
+    #[test]
+    fn pilot_growth_merge_matches_table_and_save_records() {
+        // 新档/零记录：a5=0,a6=0 → 0.5*(base+0+0)；PI1002 #11=0.20/#13=0.70 → 0.10/0.35。
+        assert_eq!(merge_pilot_coeff(0.20, 0, 0), 0.10_f32);
+        assert_eq!(merge_pilot_coeff(0.70, 0, 0), 0.35_f32);
+        // ga08 例（records[1] dword1=4,dword7=1）：a5=1→tableA[3]=0.4、a6=4→0.04。
+        let mut rec = [[0u8; 48]; 6];
+        rec[1][4..8].copy_from_slice(&4i32.to_le_bytes());
+        rec[1][28..32].copy_from_slice(&1i32.to_le_bytes());
+        assert_eq!(growth_axes(&rec, 1), (1, 4));
+        assert!((merge_pilot_coeff(0.20, 1, 4) - 0.32).abs() < 1e-6);
+        assert!((merge_pilot_coeff(0.70, 1, 4) - 0.57).abs() < 1e-6);
+        // 无合并 g=-1 / 越界 g>=5 → (0,0)
+        assert_eq!(growth_axes(&rec, -1), (0, 0));
+        assert_eq!(growth_axes(&rec, 5), (0, 0));
+        // 越界记录值被夹：dword7 clamp [-2,2]、dword1 clamp [0,20]
+        rec[1][4..8].copy_from_slice(&99i32.to_le_bytes());
+        rec[1][28..32].copy_from_slice(&(-9i32).to_le_bytes());
+        assert_eq!(growth_axes(&rec, 1), (-2, 20));
+        // clamp01 上界：base=1.0 + a6=20(0.2) + tableA 0.8 → 1.0
+        assert_eq!(merge_pilot_coeff(1.0, 2, 20), 1.0);
+        // CombatStats::apply_save_growth：g>=0 时用记录覆盖；g<0 保持基值。
+        let p = PilotCombat {
+            initial_sp: 100,
+            sp_max_ratio: 0.4,
+            attack: 0.70,
+            defense: 0.20,
+            growth_g: 1,
+        };
+        let mut s = CombatStats::new(&p, 0);
+        assert_eq!((s.attack, s.defense), (0.35, 0.10));
+        let mut rec2 = [[0u8; 48]; 6];
+        rec2[1][4..8].copy_from_slice(&4i32.to_le_bytes());
+        rec2[1][28..32].copy_from_slice(&1i32.to_le_bytes());
+        s.apply_save_growth(&rec2);
+        assert!((s.attack - 0.57).abs() < 1e-6 && (s.defense - 0.32).abs() < 1e-6);
+        let p2 = PilotCombat { growth_g: -1, ..p };
+        let s2 = CombatStats::new(&p2, 0);
+        assert_eq!((s2.attack, s2.defense), (0.70, 0.20));
     }
 
     #[test]

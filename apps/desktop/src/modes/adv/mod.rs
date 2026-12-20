@@ -3897,7 +3897,19 @@ impl AdvScene {
             return false;
         };
         match crate::modes::slg::SlgScene::start(assets, payload) {
-            Ok(slg) => {
+            Ok(mut slg) => {
+                // M2 第二版（docs/192）：机师成长合并取当前存档 6×48B trailer 记录真值
+                // （原版 slg::Init 读 SaveData+0x2DC 前 5 条 → sub_44B2B0 0.5*(base+0.01*a6+tableA[a5])）。
+                let records = self.driver.save_mirror().trailer_records;
+                slg.apply_save_pilot_growth(&records);
+                if let Some(mu101) = slg.unit("MU101") {
+                    if let Some(c) = mu101.combat.as_ref() {
+                        println!(
+                            "  [SLG-M2] 机师成长合并（存档 trailer records[{}]）：MU101 攻 {:.2}→{:.3} 防 {:.2}→{:.3}",
+                            c.growth_g, c.attack_base, c.attack, c.defense_base, c.defense
+                        );
+                    }
+                }
                 println!(
                     "  [SLG] \\Exit(2) → SLG M1 开发占位（payload=0x{payload:04X} = w004&0xFFFF；Exit 帧快照 w101={w101}）：\
                      {}；{} 个我方 / {} 个敌方、计时 {:.0}s；**简化规则占位，非原版 1:1**（docs/177）\n  [SLG] {}",

@@ -1307,7 +1307,7 @@ fn small_constants_and_table_names() {
 
 #[test]
 fn m2_real_spaparam_pilot_stats_loaded_from_assets() {
-    let Some(scene) = start_real(0x0111) else {
+    let Some(mut scene) = start_real(0x0111) else {
         return;
     };
     assert!(
@@ -1322,14 +1322,31 @@ fn m2_real_spaparam_pilot_stats_loaded_from_assets() {
     assert_eq!(c.sp, 100);
     assert_eq!(c.sp_ratio, 1.0);
     assert_eq!(c.sp_max_ratio, 0.40);
-    assert!((c.attack - 0.70).abs() < 1e-6, "attack={}", c.attack);
-    assert!((c.defense - 0.20).abs() < 1e-6, "defense={}", c.defense);
+    // PI1002 #14=2 → g=1；新档零记录 a5=0,a6=0 → 0.5*base：攻 0.70→0.35、防 0.20→0.10。
+    assert_eq!(c.growth_g, 1);
+    assert!((c.attack_base - 0.70).abs() < 1e-6);
+    assert!((c.defense_base - 0.20).abs() < 1e-6);
+    assert!((c.attack - 0.35).abs() < 1e-6, "attack={}", c.attack);
+    assert!((c.defense - 0.10).abs() < 1e-6, "defense={}", c.defense);
     assert_eq!(c.armor, 100, "UN1002 #133=100");
     assert_eq!(c.beam_shots, 0);
     // MU201 = UN2107 + PI2001：EF 侧也有真实系数（装甲=UN2107 #133=0）。
     let mu201 = scene.unit("MU201").expect("MU201");
     let t = mu201.combat.as_ref().expect("MU201 真实系数");
     assert_eq!(t.armor, 0);
+    assert_eq!(t.growth_g, -1, "PE PI2001 #14=0 不合并");
+    assert!((t.attack - 0.50).abs() < 1e-6 && t.defense.abs() < 1e-6);
+    // 存档覆盖：ga08 例 records[1] dword1=4、dword7=1 → a5=1(tableA=0.4)、a6=4(0.04)：
+    // PI1002 攻 0.5*(0.70+0.04+0.4)=0.57、防 0.5*(0.20+0.04+0.4)=0.32；PI2001 不受影响。
+    let mut rec = [[0u8; 48]; 6];
+    rec[1][4..8].copy_from_slice(&4i32.to_le_bytes());
+    rec[1][28..32].copy_from_slice(&1i32.to_le_bytes());
+    scene.apply_save_pilot_growth(&rec);
+    let c2 = scene.unit("MU101").unwrap().combat.as_ref().unwrap();
+    assert!((c2.attack - 0.57).abs() < 1e-6, "likely 0.57 got {}", c2.attack);
+    assert!((c2.defense - 0.32).abs() < 1e-6, "likely 0.32 got {}", c2.defense);
+    let t2 = scene.unit("MU201").unwrap().combat.as_ref().unwrap();
+    assert!((t2.attack - 0.50).abs() < 1e-6 && t2.defense.abs() < 1e-6);
     // 非 0x1002 类不进入真实光束切片（仍 M1 占位）；真实系数照样装载。
     assert!(scene.unit("MU100").unwrap().combat.is_some());
     assert!(!super::scene::is_beam_class_1002("UN1001"));
@@ -1341,7 +1358,7 @@ fn m2_real_spaparam_pilot_stats_loaded_from_assets() {
 
 #[test]
 #[cfg(feature = "debug-tools")]
-fn m2_beam_slice_debug_beamtest_mu101_kills_27999_from_mu201() {
+fn m2_beam_slice_debug_beamtest_mu101_deals_13999_to_mu201() {
     let Some(mut scene) = start_real(0x0111) else {
         return;
     };
@@ -1363,15 +1380,33 @@ fn m2_beam_slice_debug_beamtest_mu101_kills_27999_from_mu201() {
     assert_eq!(c.sp, 0, "SP 100→0");
     assert_eq!(c.sp_ratio, 1.0, "SP<=100 时倍率保持 1.0");
     assert_eq!(mu101.fuel, 9200, "燃料 10000-800");
+    assert!(!c.beam_window_closed, "开火首 tick 尚未越过 Q+764=1.0s");
 
     let mu201 = scene.unit("MU201").unwrap();
-    assert_eq!(mu201.hp, 2001, "30000 - 27999（f32 0.70 截断）");
+    assert_eq!(mu201.hp, 16001, "30000 - 13999（0.5*0.70=0.35f32 截断）");
     assert_eq!(mu201.hits_taken, 1);
     assert!(mu201.alive);
     let logs = scene.logs().join("\n");
     assert!(logs.contains("[M2-0x1002 t="), "日志需有真实光束记录：{logs}");
-    assert!(logs.contains("27999"), "日志需记真实伤害 27999：{logs}");
-    assert!(logs.contains("raw=27999.99"), "raw double 值 27999.999…：{logs}");
+    assert!(logs.contains("13999"), "日志需记伤害 13999：{logs}");
+    assert!(logs.contains("raw=13999.99"), "raw double 值 13999.999…：{logs}");
+    // 开火持续阶段 sub_4520C0：+1776 累积 dt，> Q+764(1.0s) 时结束并再扣一笔 800。
+    let mut ticks = 1u32;
+    while ticks < 200 && !scene.unit("MU101").unwrap().combat.as_ref().unwrap().beam_window_closed {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+    }
+    let mu101 = scene.unit("MU101").unwrap();
+    let c = mu101.combat.as_ref().unwrap();
+    assert!(c.beam_window_closed, "应在 200 tick 内越过 1.0s 并结束开火持续阶段");
+    assert!(c.beam_elapsed > 1.0 && c.beam_elapsed < 1.2, "elapsed={}", c.beam_elapsed);
+    assert_eq!(mu101.fuel, 8400, "持续结束再扣 800：10000→9200→8400");
+    assert_eq!(c.beam_shots, 1, "第一版仍只开火一次（连射/回充未接）");
+    assert_eq!(mu101.shots_fired, 1);
+    assert_eq!(scene.unit("MU201").unwrap().hp, 16001, "第二笔燃料不再重复伤害");
+    let logs = scene.logs().join("\n");
+    assert!(logs.contains("再扣燃料 9200 → 8400"), "日志需记第二笔燃料：{logs}");
+    assert!(logs.contains("开火持续"), "日志需记 Q+764 结束：{logs}");
     // 只允许 MU101 开火（debug_beam_only）：MU100 仍待机且未开火。
     let mu100 = scene.unit("MU100").unwrap();
     assert_eq!(mu100.order, ORDER_IDLE);

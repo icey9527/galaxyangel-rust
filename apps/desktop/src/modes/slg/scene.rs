@@ -970,7 +970,7 @@ impl SlgScene {
                 },
             };
             // 2) M2 第一版：0x1002 光束真实切片（docs/191）。返回 true = 本帧已由真实规则接管。
-            if self.step_beam_unit(i, target_idx) {
+            if self.step_beam_unit(i, target_idx, dt) {
                 continue;
             }
             // 3) 占位冷却。
@@ -1034,7 +1034,7 @@ impl SlgScene {
     /// `Q+316 < d < Q+312`；`sub_451E30` SP/燃料消耗；`sub_457CA0` 伤害公式与击坠判定。
     /// 未接：射界角 `Q+320`/提前量、光束飞行与命中时刻、连射与 SP 回充（通常只开火 1 次）、
     /// 机师 `#14` 成长/军衔合并（攻防系数取 PA/PE 原始基础值）。命中在开火帧立即结算。
-    fn step_beam_unit(&mut self, i: usize, target_idx: usize) -> bool {
+    fn step_beam_unit(&mut self, i: usize, target_idx: usize, dt: f32) -> bool {
         if !is_beam_class_1002(&self.units[i].un_type) {
             return false;
         }
@@ -1044,6 +1044,41 @@ impl SlgScene {
         let Some(attacker) = self.units[i].combat.clone() else {
             return false;
         };
+        // 开火持续阶段（sub_4520C0）：`+1776 += dt`，`> Q+764`（1.0s）时结束并再扣一笔
+        // `Q+324` 燃料（第二笔 800）。第一版不模拟光束飞行，只结算该燃料尾款与日志；
+        // 之后仍受 `beam_shots==0` 单发上限约束（连射/SP 回充未接）。
+        if attacker.beam_shots > 0 {
+            if !attacker.beam_window_closed {
+                let elapsed = attacker.beam_elapsed + dt;
+                let fire_window = params.fire_window_sec as f32;
+                if elapsed > fire_window {
+                    let fuel_cost = params.fuel_cost;
+                    let before_fuel = self.units[i].fuel;
+                    if let Some(stats) = self.units[i].combat.as_mut() {
+                        stats.beam_elapsed = elapsed;
+                        stats.beam_window_closed = true;
+                    }
+                    self.units[i].fuel = (before_fuel - fuel_cost).max(0);
+                    self.units[i].cooldown = 0.0;
+                    let mu = self.units[i].mu_id.clone();
+                    let line = format!(
+                        "[M2-0x1002 t={:.2}s] {} 开火持续 {:.3}s > Q+764 {:.3}s 结束（sub_4520C0）：再扣燃料 {} → {}（本发两笔共 {}）",
+                        self.battle_elapsed,
+                        mu,
+                        elapsed,
+                        fire_window,
+                        before_fuel,
+                        self.units[i].fuel,
+                        fuel_cost * 2,
+                    );
+                    self.push_log(line.clone());
+                    println!("[SLG] {line}");
+                } else if let Some(stats) = self.units[i].combat.as_mut() {
+                    stats.beam_elapsed = elapsed;
+                }
+            }
+            return true;
+        }
         let Some(target) = self.units[target_idx].combat.clone() else {
             return true; // 光束类但目标无机师系数：不结算，也不退回占位
         };
@@ -1069,6 +1104,8 @@ impl SlgScene {
             if let Some(stats) = me.combat.as_mut() {
                 stats.consume_fire_sp();
                 stats.beam_shots += 1;
+                stats.beam_elapsed = 0.0;
+                stats.beam_window_closed = false;
             }
             me.fuel = (me.fuel - fuel_cost).max(0);
             me.cooldown = fire_window;
@@ -1548,11 +1585,24 @@ impl SlgScene {
     }
 
     /// 仅 `--cam-script beamtest`：调试 M2 0x1002 真实切片（docs/191）。
+    /// 用当前存档的 6×48B trailer 记录重算所有已装载单位的机师成长系数（docs/192）。
+    ///
+    /// `SlgScene::start` 只拿到资产：默认按新档零记录（a5=0,a6=0）合并；真实 ADV 对局在
+    /// `adv/mod.rs::start_slg` 中用 `AdvDriver::save_mirror().trailer_records` 覆盖为存档真值。
+    /// `#14=0` 的单位不合并；`g = #14-1` 取 records[g].dword7/dword1（夹 [-2,2]/[0,20]）。
+    pub(crate) fn apply_save_pilot_growth(&mut self, records: &[[u8; 48]; 6]) {
+        for unit in &mut self.units {
+            if let Some(c) = unit.combat.as_mut() {
+                c.apply_save_growth(records);
+            }
+        }
+    }
+
     ///
     /// 原版 0x1002 需先移动进入 `Q+316<d<Q+312`（1000..4000）；M1 单位静止且出生距离 >10000，
     /// 正常对局第一版永不满足门控。本调试方法把 MU101 移到 MU201 旁 1500（真实区间内），
-    /// 并让全军攻击命令只给 MU101 下令，以真机验证真实伤害 27999（f32 0.70 截断）：
-    /// MU201 HP 30000→2001。
+    /// 并让全军攻击命令只给 MU101 下令，以真机验证新档零记录下的伤害 13999
+    /// （PI1002 #14=2 → g=1，a5=a6=0 → attack=0.5*0.70=0.35f32 截断）：MU201 HP 30000→16001。
     /// 不改位置以外的任何数据、不写 HP；不是玩家可用功能。
     #[cfg(feature = "debug-tools")]
     pub fn debug_beam_test(&mut self) {
