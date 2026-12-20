@@ -720,6 +720,34 @@ fn camera_pad_drag_and_scroll_do_not_issue_m1_attack() {
     }
 }
 
+/// docs/190：真实 HUD 焦点 f / 手柄按下 L 态依赖的指针状态——PointerMove 记录悬停位置（无拖动态），
+/// 按在手柄上 cam_drag_pad 返回 Some(true/false)，松开/离开清空。
+#[test]
+fn hud_hover_and_drag_state_tracks_pointer() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert_eq!(scene.hud_mouse(), None);
+    assert_eq!(scene.cam_drag_pad(), None);
+    scene.handle(InputEvent::PointerMove { x: 385.0, y: 460.0 });
+    assert_eq!(scene.hud_mouse(), Some([385.0, 460.0]));
+    assert_eq!(scene.cam_drag_pad(), None, "仅悬停不处于拖动");
+    assert!(scene.awaiting_order(), "纯悬停不改 M1 等待态");
+    scene.handle(InputEvent::PointerDown { x: 288.0, y: 452.0 });
+    assert_eq!(scene.cam_drag_pad(), Some(true), "按住 pgcpad1 → 旋转 L 态");
+    scene.handle(InputEvent::PointerMove { x: 300.0, y: 452.0 });
+    assert_eq!(scene.cam_drag_pad(), Some(true));
+    scene.handle(InputEvent::PointerUp { x: 300.0, y: 452.0 });
+    assert_eq!(scene.cam_drag_pad(), None, "松开后回 f/静息");
+    assert_eq!(scene.hud_mouse(), Some([300.0, 452.0]), "松开后保留悬停位置");
+    scene.handle(InputEvent::PointerDown { x: 351.0, y: 452.0 });
+    assert_eq!(scene.cam_drag_pad(), Some(false), "按住 pgcpad0 → 平移 L 态");
+    scene.handle(InputEvent::PointerLeave);
+    assert_eq!(scene.cam_drag_pad(), None);
+    assert_eq!(scene.hud_mouse(), None, "离开后清悬停");
+    assert!(scene.awaiting_order());
+}
+
 /// docs/177 §4.6（2026-12-20 真机反馈修正）：进 SLG 后先冻结在 frame 0 等玩家第一条指令；
 /// **不再**一进场景就自动开打（旧行为：转场吞掉的点击不算数 → 2.5s 后 MU103 阵亡 → GameOver
 /// → 回标题）。Confirm 后才开始走 dt/开火/计时，并约 9.5s 全歼。

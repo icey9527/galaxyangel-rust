@@ -498,6 +498,8 @@ pub(crate) struct SlgScene {
     /// 相机手柄拖动状态 / 本次按下是否落在手柄上（释放时合成的 Click 不得当开打）。
     cam_drag: Option<CamPadDrag>,
     cam_click_suppressed: bool,
+    /// 最近一次鼠标位置（PointerMove/PointerDown 更新，PointerLeave 清空）：真实 HUD 的悬停 f 态用（docs/190）。
+    mouse_pos: Option<[f32; 2]>,
 }
 
 impl SlgScene {
@@ -764,6 +766,7 @@ impl SlgScene {
             hud_tried: false,
             cam_drag: None,
             cam_click_suppressed: false,
+            mouse_pos: None,
         };
         let (aw_alive, ef_alive) = scene.living();
         let init = format!(
@@ -1201,6 +1204,7 @@ impl SlgScene {
                 }
             }
             InputEvent::PointerDown { x, y } => {
+                self.mouse_pos = Some([x, y]);
                 self.cam_drag = match cam_pad_at(x, y) {
                     Some(true) => Some(CamPadDrag::Rotate { last: [x, y] }),
                     Some(false) => Some(CamPadDrag::Pan { last: [x, y] }),
@@ -1209,6 +1213,7 @@ impl SlgScene {
                 self.cam_click_suppressed = self.cam_drag.is_some();
             }
             InputEvent::PointerMove { x, y } => {
+                self.mouse_pos = Some([x, y]);
                 if let Some(drag) = self.cam_drag {
                     match drag {
                         CamPadDrag::Rotate { last } => {
@@ -1225,7 +1230,10 @@ impl SlgScene {
                 }
             }
             InputEvent::PointerUp { .. } => self.cam_drag = None,
-            InputEvent::PointerLeave => self.cam_drag = None,
+            InputEvent::PointerLeave => {
+                self.cam_drag = None;
+                self.mouse_pos = None;
+            }
             InputEvent::SlgKey(vk) => self.handle_slg_key(vk),
             InputEvent::Confirm => {
                 self.cam_click_suppressed = false;
@@ -1267,6 +1275,20 @@ impl SlgScene {
     fn cam_zoom(&mut self, a: f32) {
         if let Some(r3d) = self.real3d.as_mut() {
             r3d.zoom_camera(a);
+        }
+    }
+
+    /// 最近鼠标位置（内容坐标 640×480）；供 docs/190 真实 HUD 悬停 f 态命中测试。
+    pub(super) fn hud_mouse(&self) -> Option<[f32; 2]> {
+        self.mouse_pos
+    }
+
+    /// 当前是否正按住相机手柄：Some(true)=pgcpad1 旋转（显示 L 态）、Some(false)=pgcpad0 平移（显示 L 态）、None=未按住。
+    pub(super) fn cam_drag_pad(&self) -> Option<bool> {
+        match self.cam_drag {
+            Some(CamPadDrag::Rotate { .. }) => Some(true),
+            Some(CamPadDrag::Pan { .. }) => Some(false),
+            None => None,
         }
     }
 

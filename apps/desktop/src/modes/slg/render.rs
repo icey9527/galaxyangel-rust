@@ -271,8 +271,33 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
     let mut c = Canvas::filled(W, H, [0, 0, 0, 0]);
     let mut layers: Vec<(u32, u32, i32, i32, &super::hud::HudTex)> = Vec::new();
     let mut seq = 0u32;
+    // docs/190：真实 HUD 焦点态（f）/手柄按下态（L）。鼠标位置来自 SlgScene::hud_mouse（内容坐标），
+    // 拖动中的手柄由 cam_drag_pad 决定；f/L 都是 SLGF_32 真实 T32（不是缩放/自绘），替换静息态绘制。
+    let mouse = scene.hud_mouse();
+    let pad_drag = scene.cam_drag_pad();
+    let hit = |t: &super::hud::HudTex| -> bool {
+        mouse.is_some_and(|[mx, my]| {
+            let w = t.surface.width as f32;
+            let h = t.surface.height as f32;
+            mx >= t.x as f32 && mx < t.x as f32 + w && my >= t.y as f32 && my < t.y as f32 + h
+        })
+    };
+    let state_tex = |base: &super::hud::HudTex, suffix: &str| -> Option<&super::hud::HudTex> {
+        let stem = base.name.strip_suffix(".t32").unwrap_or(&base.name);
+        let want = format!("{stem}{suffix}.t32");
+        hud.hover.iter().chain(hud.pad_pressed.iter()).find(|t| t.name == want)
+    };
     for t in &hud.console {
-        layers.push((t.priority, seq, t.x, t.y, t));
+        let stem = t.name.strip_suffix(".t32").unwrap_or(&t.name);
+        let pressed = (stem == "pgcpad1" && pad_drag == Some(true)) || (stem == "pgcpad0" && pad_drag == Some(false));
+        let chosen = if pressed {
+            state_tex(t, "L").unwrap_or(t)
+        } else if hit(t) {
+            state_tex(t, "f").unwrap_or(t)
+        } else {
+            t
+        };
+        layers.push((chosen.priority, seq, chosen.x, chosen.y, chosen));
         seq += 1;
     }
     if let Some(t) = &hud.time_base {
@@ -287,7 +312,8 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
     }
     for i in 0..hud.icons.len().min(aw_slots) {
         let t = &hud.icons[i];
-        layers.push((t.priority, seq, t.x, t.y, t));
+        let chosen = if hit(t) { state_tex(t, "f").unwrap_or(t) } else { t };
+        layers.push((chosen.priority, seq, chosen.x, chosen.y, chosen));
         seq += 1;
     }
     // 时间数字：7 槽 x 来自 docs/185 §2.2 静态表，y=13；priority 头内 32784。

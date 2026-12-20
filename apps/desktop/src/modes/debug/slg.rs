@@ -173,8 +173,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-                "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" => low,
-                _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/none，拿到 {raw:?}")),
+                "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" => low,
+                _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/none，拿到 {raw:?}")),
             }
         }
     };
@@ -221,8 +221,11 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "toggle" => "toggle",
         "numpadpan" => "numpadpan",
         "numpadzoom" => "numpadzoom",
+        "hoverbtn" => "hoverbtn",
+        "hoverpad" => "hoverpad",
+        "draghold" => "draghold",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
@@ -243,6 +246,8 @@ struct Sandbox {
     expected: Expected,
     max_frames: u64,
     cam_script: &'static str,
+    /// draghold：frame 3 按下并移动，直到 frame 12 才释放（让 frame 10 的截图看到 L 按下态）。
+    drag_release_pending: bool,
     phase: Phase,
     scene: Option<SlgScene>,
     result: Option<SlgResultScene>,
@@ -288,6 +293,7 @@ impl Sandbox {
             expected,
             max_frames,
             cam_script,
+            drag_release_pending: false,
             phase: Phase::Slg,
             scene: None,
             result: None,
@@ -327,6 +333,7 @@ impl Sandbox {
             expected,
             max_frames,
             cam_script,
+            drag_release_pending: false,
             phase: Phase::Done,
             scene: None,
             result: None,
@@ -511,6 +518,17 @@ impl Sandbox {
                                 evs.push(InputEvent::SlgKey(0x6D));
                             }
                         }
+                        "hoverbtn" => {
+                            evs.push(InputEvent::PointerMove { x: 385.0, y: 460.0 }); // pgcbt06 (374..394,450..470)
+                        }
+                        "hoverpad" => {
+                            evs.push(InputEvent::PointerMove { x: 288.0, y: 452.0 }); // pgcpad1 (270..307,434..471)
+                        }
+                        "draghold" => {
+                            evs.push(InputEvent::PointerDown { x: 288.0, y: 452.0 });
+                            evs.push(InputEvent::PointerMove { x: 500.0, y: 452.0 });
+                            self.drag_release_pending = true;
+                        }
                         _ => {}
                     }
                     println!(
@@ -523,6 +541,13 @@ impl Sandbox {
                         for ev in evs {
                             scene.handle(ev);
                         }
+                    }
+                }
+                if self.drag_release_pending && self.frame == 12 {
+                    self.drag_release_pending = false;
+                    println!("[slg-sandbox] frame={} 释放相机手柄拖动（draghold）", self.frame);
+                    if let Some(scene) = self.scene.as_mut() {
+                        scene.handle(InputEvent::PointerUp { x: 500.0, y: 452.0 });
                     }
                 }
                 // 自动输入（等待态留 4 帧供截图）。

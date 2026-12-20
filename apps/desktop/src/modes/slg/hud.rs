@@ -6,7 +6,9 @@
 //!
 //! **已接（docs/185 §2.7 的 1–5 确定项）**：`Console` 的 `pgcbase/pgcbt01..07/pgcpad0/pgcpad1`、
 //! `TimeFont` 的 `pgtbase + pgtime0..9`、`ShortCut` 的 `pgubar0..5 + pgubt1..6_0`。
-//! **未接**：`pgcbt00` 动态显隐、所有 `f/B/L` 焦点/禁用变体、`pgusel/pguem`、`pgured/pgumax`
+//! **docs/190 新增**：焦点态 `f`（`pgcbt02..07f`、`pgcpad0f/1f`、`pgubt1..6_0f`，priority 33026，
+//! 尺寸比静息大 1~2px、坐标左上外扩 1px）与手柄按下/拖动常亮态 `L`（`pgcpad0L/1L`，33025）。
+//! **未接**：`B` 禁用态（`pgcbt04B/05B/pgcpad0B`）、`pgcbt00` 动态显隐、`pgusel/pguem`、`pgured/pgumax`
 //! （50 帧 .rat）、`pgsrc30.rat` 源模式切换、雷达 `pgrbase` 滑入/按钮、消息窗 `pgwin/pgfwin`
 //! 与文本、动态 UnitStatus（`pguawin/pguaset/pguact` + PrimeObj HP 条）、BossMarker、整屏
 //! `pubase.tbm`（MachineInfo）/`pibase.t32`（MapInfo）页、鼠标指针。**不是完整原版 HUD**。
@@ -27,8 +29,13 @@ pub(super) struct HudTex {
 }
 
 pub(super) struct SlgHud {
-    /// `pgcbase` + `pgcbt01..07` + `pgcpad0/1`（静息可见态；f/B/L 变体未加载）。
+    /// `pgcbase` + `pgcbt01..07` + `pgcpad0/1`（静息可见态）。
     pub console: Vec<HudTex>,
+    /// 焦点态 `f`（docs/185 §2.1：焦点/拖动时更大、整体外扩 1px，priority 33026）：
+    /// `pgcbt02f..07f`、`pgcpad0f/1f` + ShortCut `pgubt1..6_0f`。**仍非全部**：`B` 禁用态未接。
+    pub hover: Vec<HudTex>,
+    /// 手柄按下/拖动常亮态 `L`（priority 33025，同尺寸同坐标）：`pgcpad0L`、`pgcpad1L`。
+    pub pad_pressed: Vec<HudTex>,
     pub time_base: Option<HudTex>,
     /// `pgtime0..9`（数字 0..9；缺项为 None）。
     pub digits: Vec<Option<HudTex>>,
@@ -103,6 +110,35 @@ impl SlgHud {
         if console.is_empty() {
             return Err("SLGF_32 控制台贴图一张也没加载成功".to_owned());
         }
+        // 焦点态 f（docs/185 §2.1 表；Console #8/#10/#12/#14/#16/#18/#20/#23）与手柄按下态 L（#21/#24）。
+        // 全部是真实 T32；缺任一张只 warning 并回退静息态（不致命）。
+        let mut hover: Vec<HudTex> = Vec::new();
+        let hover_specs: [(u32, &str); 8] = [
+            (8, "pgcbt02f"),
+            (10, "pgcbt03f"),
+            (12, "pgcbt04f"),
+            (14, "pgcbt05f"),
+            (16, "pgcbt06f"),
+            (18, "pgcbt07f"),
+            (20, "pgcpad0f"),
+            (23, "pgcpad1f"),
+        ];
+        for (key, label) in hover_specs {
+            match load_tex(assets, &table, "Console", key) {
+                Ok(Some(t)) => hover.push(t),
+                Ok(None) => warnings.push(format!("SLGF_32 [Console] #{key} 缺失（{label} 焦点态）")),
+                Err(e) => warnings.push(format!("{label}：{e}")),
+            }
+        }
+        let mut pad_pressed: Vec<HudTex> = Vec::new();
+        let pressed_specs: [(u32, &str); 2] = [(21, "pgcpad0L"), (24, "pgcpad1L")];
+        for (key, label) in pressed_specs {
+            match load_tex(assets, &table, "Console", key) {
+                Ok(Some(t)) => pad_pressed.push(t),
+                Ok(None) => warnings.push(format!("SLGF_32 [Console] #{key} 缺失（{label} 按下态）")),
+                Err(e) => warnings.push(format!("{label}：{e}")),
+            }
+        }
 
         // TimeFont：pgtbase #5；pgtime0..9 #10..#19（头内 pos 为 0,0，实际槽位由 render 设置）。
         let time_base = match load_tex(assets, &table, "TimeFont", 5) {
@@ -137,19 +173,29 @@ impl SlgHud {
                 Ok(None) => warnings.push(format!("SLGF_32 [ShortCut] #{} 缺失（pgubt{}_0）", 100 + 10 * i, i + 1)),
                 Err(e) => warnings.push(format!("pgubt{}_0：{e}", i + 1)),
             }
+            // 图标焦点态 pgubt{i+1}_0f（docs/185 §2.3：#101+10i；priority 33026）。
+            match load_tex(assets, &table, "ShortCut", 101 + 10 * i) {
+                Ok(Some(t)) => hover.push(t),
+                Ok(None) => warnings.push(format!("SLGF_32 [ShortCut] #{} 缺失（pgubt{}_0f 焦点态）", 101 + 10 * i, i + 1)),
+                Err(e) => warnings.push(format!("pgubt{}_0f：{e}", i + 1)),
+            }
         }
 
         let info = format!(
-            "真实 HUD（SLGF_32 首帧确定项，docs/185 §2.7 的 1–5）已载入：控制台 {} 张（pgcbase/pgcbt01..07/pgcpad0/1）+ pgtbase {} + pgtime {} 张 + 快捷槽条 {} + 图标 {}；未接 f/B/L 态、pgcbt00、pgusel/pguem、pgured/pgumax(.rat)、pgsrc30.rat、雷达/消息窗/动态 UnitStatus/按钮点击/整屏 pubase/pibase（不是完整原版 HUD）",
+            "真实 HUD（SLGF_32 首帧确定项，docs/185 §2.7 的 1–5 + docs/190 焦点/按下态）已载入：控制台 {} 张（pgcbase/pgcbt01..07/pgcpad0/1）+ pgtbase {} + pgtime {} 张 + 快捷槽条 {} + 图标 {} + 焦点 f {} 张（pgcbt02..07f/pgcpad0f/1f/pgubt1..6_0f）+ 手柄按下 L {} 张（pgcpad0L/1L）；未接 B 禁用态、pgcbt00、pgusel/pguem、pgured/pgumax(.rat)、pgsrc30.rat、雷达/消息窗/动态 UnitStatus/按钮点击动作/整屏 pubase/pibase（不是完整原版 HUD）",
             console.len(),
             usize::from(time_base.is_some()),
             digits.iter().filter(|d| d.is_some()).count(),
             bars.len(),
-            icons.len()
+            icons.len(),
+            hover.len(),
+            pad_pressed.len()
         );
 
         Ok(Self {
             console,
+            hover,
+            pad_pressed,
             time_base,
             digits,
             bars,
@@ -203,6 +249,17 @@ mod tests {
         assert!(hud.time_base.as_ref().is_some_and(|t| (t.x, t.y) == (486, 13)));
         assert_eq!(hud.bars.len(), 6);
         assert_eq!(hud.icons.len(), 6);
+        // docs/190：焦点 f 14 张（Console 8 + ShortCut 6）与手柄按下 L 2 张（真实 T32，无 warning）。
+        assert_eq!(hud.hover.len(), 14, "warnings={:?}", hud.warnings);
+        assert_eq!(hud.pad_pressed.len(), 2);
+        let b2f = hud.hover.iter().find(|t| t.name == "pgcbt02f.t32").expect("pgcbt02f");
+        assert_eq!((b2f.x, b2f.y, b2f.surface.width, b2f.surface.height, b2f.priority), (221, 449, 22, 22, 33026));
+        let p1f = hud.hover.iter().find(|t| t.name == "pgcpad1f.t32").expect("pgcpad1f");
+        assert_eq!((p1f.x, p1f.y, p1f.surface.width, p1f.surface.height, p1f.priority), (269, 433, 39, 39, 33026));
+        let p0l = hud.pad_pressed.iter().find(|t| t.name == "pgcpad0L.t32").expect("pgcpad0L");
+        assert_eq!((p0l.x, p0l.y, p0l.surface.width, p0l.surface.height, p0l.priority), (333, 434, 37, 37, 33025));
+        let i1f = hud.hover.iter().find(|t| t.name == "pgubt1_0f.t32").expect("pgubt1_0f");
+        assert_eq!((i1f.x, i1f.y, i1f.priority), (16, 291, 33026));
         let icon = &hud.icons[0];
         assert_eq!((icon.x, icon.y, icon.surface.width, icon.surface.height), (16, 291, 26, 26));
         assert_eq!((hud.bars[0].x, hud.bars[0].y), (1, 291));
