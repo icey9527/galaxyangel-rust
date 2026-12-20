@@ -121,8 +121,8 @@ def main() -> int:
     # docs/200：槽 1 命中（t≈4.02s）后 code7 在 frame278（晚于 MID 200），所以 03_mid 又出现
     # （此时槽 0 已命中、槽 1 仍在飞行；哈希与 docs/193 的 03_mid 相同）。04/05 为新的收尾画面。
     expect_hash(h, "slg_0111_03_mid.png", "AFFF4963DBE8B17F")
-    expect_hash(h, "slg_0111_04_verdict.png", "E3F677F5A87CC259")
-    expect_hash(h, "slg_0111_05_finished.png", "E3F677F5A87CC259")
+    expect_hash(h, "slg_0111_04_verdict.png", "4EBA656C68A9B343")
+    expect_hash(h, "slg_0111_05_finished.png", "D97D923838F6595C")
 
     # ---------- 2) 默认 0111 ----------
     print("\n[2/3] 默认 0111（--expect advance；MU101 出生距离 >10000 零输出）")
@@ -138,7 +138,7 @@ def main() -> int:
     expect_hash(h, "slg_0111_02_after_command.png", "E485B08F9A5601FC")
     # docs/202：默认局 mid（AW4/6）槽0..2 低血/阵亡 → _2 红；verdict（AW3/6）槽0..2 红、槽3..5 蓝。
     expect_hash(h, "slg_0111_03_mid.png", "5858425B6DA87864")
-    expect_hash(h, "slg_0111_04_verdict.png", "4042D79F297DAA6C")
+    expect_hash(h, "slg_0111_04_verdict.png", "C389A8471A0EED56")
 
     # ---------- 3) 0121 result ----------
     print("\n[3/3] 0121 result 回归")

@@ -3,7 +3,7 @@
 + HP 三态探针 hpstates/hpstateshover（_1 中血 / _2 低血 / _2B 失效 / _1f 悬停）
 + Console 底条折叠 collapse / 折叠再展开 collapseexpand（pgcbt00/00f、pgcbt01f、200ms 淡出淡入）
 + collapseaway（折叠后鼠标移开 → 普通 pgcbt00 蓝色条）+ cambutton（悬停/点击 pgcbt02 → cam2，不开打）
-+ cambuttontwice（同一按钮再点 → cam1；mid 恢复默认 cam1 仅按钮 f 差异）。
++ cambuttontwice（同一按钮再点 → cam1；mid 恢复默认 cam1 仅按钮 f 差异）+ ratgreen（AW SP=100 探针 → 槽1..5 满 SP 绿闪 pgumax1..5.rat）。
 
 用 release exe 真窗跑两条 debug cam-script 路线，解析日志并比对像素哈希：
   1) lowfuel：MU102 燃料 20%（→pguem1 黄 E）、MU103 燃料 0（→pguem2 红 E）；
@@ -17,7 +17,8 @@
   8) cambutton（docs/206）：frame3 悬停/点击 pgcbt02 → cam2（日志 [HUD-按钮]+[SLG-CAM]），鼠标停留 → pgcbt02f 22×22 高亮；
      C 键 toggle 对照：cam2 与默认 cam1 画面差异 bbox (0,0,537,362)，cambutton 与 toggle 仅按钮区 (221,449,243,471) 不同。
   9) cambuttontwice（docs/207）：frame3 点击 → cam2（02 与 cambutton 同哈希）；frame24 再点同一按钮 → cam1（03/04/05 与默认仅差按钮悬停区）。
-九条都跑默认 0111 `--auto confirm --expect advance`：前两条、5/6/7/8/9 应 PASS Advance frames=857 shots=5，
+ 10) ratgreen（docs/208）：只读 debug 把 AW SP/haloSP 置 100 → verdict 左列槽1..5 真 .rat 绿闪（槽1/2 与低血红闪叠加为棕黄）。
+十条都跑默认 0111 `--auto confirm --expect advance`：前两条、5/6/7/8/9/10 应 PASS Advance frames=857 shots=5，
 后两条（HP 调试改字段）应 PASS Advance frames=407 shots=5，exit 0。
 用法：`F:\\python311\\python.exe tools\\verify\\check_slg_hud.py`（先构建 release）。
 输出：`_tmp/slg_hud_selftest/{lowfuel,hoverslot}/`（png）与 `*.log`；退出码 0=全过。
@@ -99,7 +100,7 @@ def main() -> int:
     expect_hash(h, "slg_0111_02_after_command.png", "22E4BFDAC46E5A0D")
     # docs/202：HP 三态图标生效后，槽0..2（低血/阵亡 → _2）在 mid/verdict 变红；02 仍同旧基线。
     expect_hash(h, "slg_0111_03_mid.png", "C54593BDA0188216")
-    expect_hash(h, "slg_0111_04_verdict.png", "559E49CAE912F513")
+    expect_hash(h, "slg_0111_04_verdict.png", "6B7B3E2CBC050FA4")
     expect_hash(h, "slg_0111_05_finished.png", "559E49CAE912F513")
 
     # ---------- 2) hoverslot：pgusel + f ----------
@@ -112,7 +113,7 @@ def main() -> int:
     expect_hash(h, "slg_0111_02_after_command.png", "228641CE4C236359")
     # docs/202：悬停槽0（低血 _2 → 悬停 _2f）叠在 HP 三态图标之上；02 仍同旧基线。
     expect_hash(h, "slg_0111_03_mid.png", "72B1956C441A923F")
-    expect_hash(h, "slg_0111_04_verdict.png", "CDB7E4784B72096F")
+    expect_hash(h, "slg_0111_04_verdict.png", "F57CB2775521FA21")
     expect_hash(h, "slg_0111_05_finished.png", "CDB7E4784B72096F")
 
     # ---------- 3) hpstates：_1/_2/_2B 基础三态 ----------
@@ -125,9 +126,9 @@ def main() -> int:
     must("[HUD-调试] MU101 HP 5000→500/5000（10% → _2 低血" in log, "hpstates 日志：MU101 10% → _2")
     must("[HUD-调试] MU102 当前HP 12000、最大HP 12000→0（最大HP=0 → _2B 失效" in log, "hpstates 日志：MU102 maxHP=0 → _2B")
     expect_hash(h, "slg_0111_01_waiting.png", "3FCE77E7C8B49479")
-    expect_hash(h, "slg_0111_02_after_command.png", "AD88F0FBA3906C2C")
+    expect_hash(h, "slg_0111_02_after_command.png", "75C99ADA99765CCF")
     expect_hash(h, "slg_0111_03_mid.png", "AE80539C493EBD50")
-    expect_hash(h, "slg_0111_04_verdict.png", "435724B6600148B3")
+    expect_hash(h, "slg_0111_04_verdict.png", "E26C335643820588")
     expect_hash(h, "slg_0111_05_finished.png", "435724B6600148B3")
 
     # ---------- 4) hpstateshover：_1f + pgusel ----------
@@ -138,9 +139,9 @@ def main() -> int:
     must("相机输入脚本 hpstateshover（1 个事件）" in log, "hpstateshover 注入 1 个 PointerMove 事件")
     must("[HUD-调试] MU102 当前HP 12000、最大HP 12000→0（最大HP=0 → _2B 失效" in log, "hpstateshover 日志：MU102 → _2B")
     expect_hash(h, "slg_0111_01_waiting.png", "3FCE77E7C8B49479")
-    expect_hash(h, "slg_0111_02_after_command.png", "EC9AC56BCD3D9669")
+    expect_hash(h, "slg_0111_02_after_command.png", "50114654BD4A7124")
     expect_hash(h, "slg_0111_03_mid.png", "5B69172340E42F4B")
-    expect_hash(h, "slg_0111_04_verdict.png", "C3FF8F9CEA1F9348")
+    expect_hash(h, "slg_0111_04_verdict.png", "5E3A78A0290580A5")
     expect_hash(h, "slg_0111_05_finished.png", "C3FF8F9CEA1F9348")
 
     # ---------- 5) collapse：展开底条点击折叠 ----------
@@ -154,7 +155,7 @@ def main() -> int:
     expect_hash(h, "slg_0111_01_waiting.png", "3FCE77E7C8B49479")
     expect_hash(h, "slg_0111_02_after_command.png", "CA2EAE8A7D3AB950")
     expect_hash(h, "slg_0111_03_mid.png", "0405F8B565BDEAED")
-    expect_hash(h, "slg_0111_04_verdict.png", "8A01FBFDB9803121")
+    expect_hash(h, "slg_0111_04_verdict.png", "B8CB6AD34653E9FA")
     expect_hash(h, "slg_0111_05_finished.png", "8A01FBFDB9803121")
 
     # ---------- 6) collapseexpand：折叠后点击 pgcbt00 重新展开 ----------
@@ -168,7 +169,7 @@ def main() -> int:
     expect_hash(h, "slg_0111_01_waiting.png", "3FCE77E7C8B49479")
     expect_hash(h, "slg_0111_02_after_command.png", "CA2EAE8A7D3AB950")
     expect_hash(h, "slg_0111_03_mid.png", "16897706FC187CE4")
-    expect_hash(h, "slg_0111_04_verdict.png", "9EE9E5C777BAE9F2")
+    expect_hash(h, "slg_0111_04_verdict.png", "B5BAB3BF8ACBF9C3")
     expect_hash(h, "slg_0111_05_finished.png", "9EE9E5C777BAE9F2")
 
     # ---------- 7) collapseaway：折叠后鼠标移开 → 普通 pgcbt00 ----------
@@ -182,7 +183,7 @@ def main() -> int:
     expect_hash(h, "slg_0111_01_waiting.png", "3FCE77E7C8B49479")
     expect_hash(h, "slg_0111_02_after_command.png", "CA2EAE8A7D3AB950")
     expect_hash(h, "slg_0111_03_mid.png", "A90C10689637B5F0")
-    expect_hash(h, "slg_0111_04_verdict.png", "FECC258BBDC1DFA9")
+    expect_hash(h, "slg_0111_04_verdict.png", "FF2AD6BBBDAFA01E")
     expect_hash(h, "slg_0111_05_finished.png", "FECC258BBDC1DFA9")
 
     # ---------- 8) cambutton：pgcbt02 相机按钮点击 → cam2（不开打） ----------
@@ -197,7 +198,7 @@ def main() -> int:
     expect_hash(h, "slg_0111_01_waiting.png", "3FCE77E7C8B49479")
     expect_hash(h, "slg_0111_02_after_command.png", "58A73F0FE6BC39F4")
     expect_hash(h, "slg_0111_03_mid.png", "6A8FA50EF7F50D33")
-    expect_hash(h, "slg_0111_04_verdict.png", "A5A119EB24CA5DE1")
+    expect_hash(h, "slg_0111_04_verdict.png", "EE6A77BFA9052C61")
     expect_hash(h, "slg_0111_05_finished.png", "A5A119EB24CA5DE1")
 
     # ---------- 9) cambuttontwice：同一 pgcbt02 连点两次 cam1→cam2→cam1 ----------
@@ -214,8 +215,22 @@ def main() -> int:
     expect_hash(h, "slg_0111_01_waiting.png", "3FCE77E7C8B49479")
     expect_hash(h, "slg_0111_02_after_command.png", "58A73F0FE6BC39F4")
     expect_hash(h, "slg_0111_03_mid.png", "E2121DAE52109AF1")
-    expect_hash(h, "slg_0111_04_verdict.png", "78F227FC3BA11B09")
+    expect_hash(h, "slg_0111_04_verdict.png", "BC9C04A513D05900")
     expect_hash(h, "slg_0111_05_finished.png", "78F227FC3BA11B09")
+
+    # ---------- 10) ratgreen：AW SP=100 探针 → pgumax1..5 满 SP 绿闪 ----------
+    print("\n[10/10] ratgreen（frame3 debug SP=100 → 槽1..5 满 SP 绿闪真 .rat；verdict 目视绿/棕黄覆盖）")
+    rc, log, h = run_case("ratgreen", "ratgreen")
+    must(rc == 0, f"ratgreen 退出码={rc}（期望 0）")
+    must("PASS outcome=Some(Advance) phase=Done frames=857 shots=5" in log, "ratgreen PASS Advance frames=857 shots=5")
+    must("[HUD-调试] AW 6 槽 SP（+556）与光环SP（+852）置 100 → 槽1..5 应显示 pgumax1..5 真 .rat 绿闪" in log, "ratgreen 日志：AW SP 置 100 探针")
+    must("相机输入脚本 ratgreen（0 个事件）" in log, "ratgreen frame3 执行（无输入事件）")
+    must("判定 code=1" in log and "@t=13.51s frame=818 → 0.6s 收尾" in log, "ratgreen 不改战斗结果/timing")
+    expect_hash(h, "slg_0111_01_waiting.png", "3FCE77E7C8B49479")
+    expect_hash(h, "slg_0111_02_after_command.png", "0BA68E57586CA9BF")
+    expect_hash(h, "slg_0111_03_mid.png", "A3788EB7A9CDA823")
+    expect_hash(h, "slg_0111_04_verdict.png", "4750A7FA1555F48F")
+    expect_hash(h, "slg_0111_05_finished.png", "171847B05C84E5A7")
 
     print(f"\n通过断言 {len(PASSES)}，失败 {len(FAILS)}")
     if FAILS:
