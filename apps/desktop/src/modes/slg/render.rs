@@ -322,6 +322,21 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
         layers.push((chosen.priority, seq, chosen.x, chosen.y, chosen));
         seq += 1;
     }
+    // docs/198：占用槽悬停光标 `pgusel`（ShortCut #7，10×18 @(42,295) prio33024）。
+    // 原版 `sub_46E940`→`sub_46FBC0` L76837-90：仅占用槽（state!=6）、悬停命中且 `!ctx[8856]`
+    // （本实现映射为 `hud_slots_frozen()` = 已判定 code 或 finished）才显示；绝对 Move 到 (42,295+30i)。
+    if !scene.hud_slots_frozen() {
+        if let Some(sel) = hud.pgusel.as_ref() {
+            for i in 0..hud.icons.len().min(aw_slots) {
+                if hit(&hud.icons[i]) {
+                    let y = sel.y + 30 * i as i32;
+                    layers.push((sel.priority, seq, sel.x, y, sel));
+                    seq += 1;
+                    break;
+                }
+            }
+        }
+    }
     // docs/197：ShortCut 每槽低燃料警告 pguem1/pguem2（ShortCut #5/#6 真 T32，9×9 @(34,309) prio33280；
     // 原版 `Move(...,0,30*i,2)` 相对偏移到槽 i）。条件 q=unit+548/+544：q<1e-4→em2、q<0.25→em1、否则隐。
     for (i, (fuel, max_fuel)) in scene.aw_slot_fuels().into_iter().enumerate() {

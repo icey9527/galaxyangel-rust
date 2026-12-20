@@ -2162,6 +2162,12 @@ impl SlgScene {
             .collect()
     }
 
+    /// HUD 槽悬停光标 `pgusel` 的冻结门控（原版 `sub_46FBC0` L76866-76 的 `!ctx[8856]`）：
+    /// 本实现中 `ctx+8856` 对应 M1 的「已判定 code（收尾中）或已 finished」冻结；等待指令不算冻结。
+    pub(super) fn hud_slots_frozen(&self) -> bool {
+        self.last_code.is_some() || self.finished
+    }
+
     pub fn ef_total(&self) -> usize {
         self.ef_total
     }

@@ -10,6 +10,8 @@
 //! 尺寸比静息大 1~2px、坐标左上外扩 1px）与手柄按下/拖动常亮态 `L`（`pgcpad0L/1L`，33025）。
 //! **docs/197 新增**：ShortCut 每槽燃料/EN 警告 `pguem1`/`pguem2`（ShortCut #5/#6，9×9 @(34,309) prio33280；
 //! `Move(...,0,30*i,2)` 相对偏移到 6 槽；条件 `q=unit+548/+544`：`q<1e-4`→em2、`q<0.25`→em1、否则隐）。
+//! **docs/198 新增**：`pgusel`（ShortCut #7，10×18 @(42,295) prio33024）——鼠标悬停占用槽时
+//! 绝对 `Move` 到 `(42,295+30*i)` 显示；未占用/离出/冻结（`ctx+8856`）时隐藏。
 //! **未接**：`B` 禁用态（`pgcbt04B/05B/pgcpad0B`）、`pgcbt00`（点击底条后的折叠态）、`pgusel`、`pgured/pgumax`
 //! （50 帧 .rat）、`pgsrc30.rat` 源模式切换、雷达 `pgrbase` 滑入/按钮、消息窗 `pgwin/pgfwin`
 //! 与文本、动态 UnitStatus（`pguawin/pguaset/pguact` + PrimeObj HP 条）、BossMarker、整屏
@@ -48,6 +50,8 @@ pub(super) struct SlgHud {
     /// ShortCut #5/#6 `pguem1`/`pguem2`（低燃料警告，9×9 @(34,309) prio33280；docs/197）。
     pub em1: Option<HudTex>,
     pub em2: Option<HudTex>,
+    /// ShortCut #7 `pgusel.t32`（占用槽悬停光标，10×18 @(42,295) prio33024；docs/198）。
+    pub pgusel: Option<HudTex>,
     pub warnings: Vec<String>,
     pub info: String,
 }
@@ -197,6 +201,7 @@ impl SlgHud {
         };
         let em1 = load_em(5, "pguem1");
         let em2 = load_em(6, "pguem2");
+        let pgusel = load_em(7, "pgusel");
 
         let info = format!(
             "真实 HUD（SLGF_32 首帧确定项，docs/185 §2.7 的 1–5 + docs/190 焦点/按下态）已载入：控制台 {} 张（pgcbase/pgcbt01..07/pgcpad0/1）+ pgtbase {} + pgtime {} 张 + 快捷槽条 {} + 图标 {} + 焦点 f {} 张（pgcbt02..07f/pgcpad0f/1f/pgubt1..6_0f）+ 手柄按下 L {} 张（pgcpad0L/1L）；未接 B 禁用态、pgcbt00、pgusel/pguem、pgured/pgumax(.rat)、pgsrc30.rat、雷达/消息窗/动态 UnitStatus/按钮点击动作/整屏 pubase/pibase（不是完整原版 HUD）",
@@ -219,6 +224,7 @@ impl SlgHud {
             icons,
             em1,
             em2,
+            pgusel,
             warnings,
             info,
         })
@@ -296,6 +302,10 @@ mod tests {
         }
         assert_eq!(hud.em1.as_ref().unwrap().name, "pguem1.t32");
         assert_eq!(hud.em2.as_ref().unwrap().name, "pguem2.t32");
+        // docs/198：pgusel.t32（ShortCut #7，10×18 @42,295 prio33024）。
+        let sel = hud.pgusel.as_ref().expect("pgusel");
+        assert_eq!((sel.x, sel.y, sel.surface.width, sel.surface.height, sel.priority), (42, 295, 10, 18, 33024));
+        assert_eq!(sel.name, "pgusel.t32");
         let b2f = hud.hover.iter().find(|t| t.name == "pgcbt02f.t32").expect("pgcbt02f");
         assert_eq!((b2f.x, b2f.y, b2f.surface.width, b2f.surface.height, b2f.priority), (221, 449, 22, 22, 33026));
         let p1f = hud.hover.iter().find(|t| t.name == "pgcpad1f.t32").expect("pgcpad1f");

@@ -173,8 +173,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" => low,
-            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/none，拿到 {raw:?}")),
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" => low,
+            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/none，拿到 {raw:?}")),
             }
         }
     };
@@ -226,8 +226,9 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "draghold" => "draghold",
         "beamtest" => "beamtest",
         "lowfuel" => "lowfuel",
+        "hoverslot" => "hoverslot",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
@@ -525,6 +526,10 @@ impl Sandbox {
                         }
                         "hoverpad" => {
                             evs.push(InputEvent::PointerMove { x: 288.0, y: 452.0 }); // pgcpad1 (270..307,434..471)
+                        }
+                        "hoverslot" => {
+                            // docs/198：悬停占用槽 0 的图标（MU100，图标 16..42,291..317）→ pgubt1_0f + pgusel。
+                            evs.push(InputEvent::PointerMove { x: 25.0, y: 305.0 });
                         }
                         "draghold" => {
                             evs.push(InputEvent::PointerDown { x: 288.0, y: 452.0 });
