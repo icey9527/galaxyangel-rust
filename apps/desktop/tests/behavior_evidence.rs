@@ -2512,28 +2512,28 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // docs/189：--cam-script 新增 toggle/numpadpan/numpadzoom 真机注入（仅 debug-tools）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:528",
+        location: "apps/desktop/src/modes/debug/slg.rs:529",
         what: "调试沙箱 --debug slg --cam-script toggle：frame 3 注入 1×SlgKey(0x43)（模拟按 C 切 cam2；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/189）：--cam-script toggle 注入 InputEvent::SlgKey(0x43)，走与真机 C 键相同的 handle_slg_key→toggle_camera 路径，截图见 docs/189 §1；仅 debug-tools，正式发布不含。产品侧映射见 crates/rt-gfx/src/input.rs:556 与 scene.rs:1229 台账。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:532",
+        location: "apps/desktop/src/modes/debug/slg.rs:533",
         what: "调试沙箱 --debug slg --cam-script numpadpan：frame 3 注入 2×SlgKey(0x62)（模拟小键盘 2 向下平移；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/189）：--cam-script numpadpan 注入 2 次 SlgKey(0x62)（Numpad2→pan(0,+32)）+ 2 次 SlgKey(0x64)（Numpad4→pan(+32,0)）；仅 debug-tools；真机截图 docs/189 §1。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:535",
+        location: "apps/desktop/src/modes/debug/slg.rs:536",
         what: "调试沙箱 --debug slg --cam-script numpadpan：frame 3 注入 2×SlgKey(0x64)（模拟小键盘 4 向左平移；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/189）：同 numpadpan 脚本，注入 SlgKey(0x64)；仅 debug-tools；真机截图 docs/189 §1。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:540",
+        location: "apps/desktop/src/modes/debug/slg.rs:541",
         what: "调试沙箱 --debug slg --cam-script numpadzoom：frame 3 注入 20×SlgKey(0x6D)（模拟小键盘 − 拉远；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/189）：--cam-script numpadzoom 注入 20 次 SlgKey(0x6D)（NumpadSubtract→zoom(+96)）→ d=523→≈3269.8；仅 debug-tools；真机截图 docs/189 §1。",
@@ -2541,42 +2541,42 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // docs/190：--cam-script hoverbtn/hoverpad/draghold 真机注入（仅 debug-tools）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:544",
+        location: "apps/desktop/src/modes/debug/slg.rs:545",
         what: "调试沙箱 --debug slg --cam-script hoverbtn：frame 3 注入 PointerMove(385,460)（悬停 pgcbt06，真机 02 截图见真实焦点态 pgcbt06f；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/190 §1）：注入 PointerMove{x:385,y:460} 落在 pgcbt06 矩形(374..394,450..470)内 → SlgScene::hud_mouse 记录 → build_real_hud 选 pgcbt06f；仅 debug-tools；正式窗口鼠标经 rt-gfx PointerMove 同变体，未做 OS 级自动化。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:547",
+        location: "apps/desktop/src/modes/debug/slg.rs:548",
         what: "调试沙箱 --debug slg --cam-script hoverpad：frame 3 注入 PointerMove(288,452)（悬停 pgcpad1，真机 02 截图见真实焦点态 pgcpad1f；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/190 §1）：注入 PointerMove{x:288,y:452} 落在 pgcpad1 矩形(270..307,434..471)内 → 显示 pgcpad1f 39×39；仅 debug-tools；未做 OS 级鼠标自动化。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:554",
+        location: "apps/desktop/src/modes/debug/slg.rs:555",
         what: "调试沙箱 --debug slg --cam-script draghold：frame 3 注入 PointerDown(288,452)（按住 pgcpad1 旋转手柄；保持到 frame 12 才释放；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/190 §1）：draghold 在 frame 3 按下 pgcpad1 并移动 500,452，frame 10 截图 02 可见 L 按下态 pgcpad1L 与已旋转的 MU103；frame 12 PointerUp 后 03_mid 与 docs/188 drag 的 03_mid 哈希相同；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:555",
+        location: "apps/desktop/src/modes/debug/slg.rs:556",
         what: "调试沙箱 --debug slg --cam-script draghold：frame 3 注入 PointerMove(500,452)（按住拖动旋转相机 yaw+60.73°；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/190 §1）：与 docs/188 drag 相同的按下-移动路径（dx=212 → yaw+60.73°），但延迟到 frame 12 释放以让 02 截图看到 L 态；真机 PASS。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:631",
+        location: "apps/desktop/src/modes/debug/slg.rs:638",
         what: "调试沙箱 --debug slg --cam-script draghold：frame 12 注入 PointerUp(500,452) 释放相机手柄拖动（松开后回静息/悬停态；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/190 §1）：延迟释放使 02 截到 L 态、03_mid 与自己松开后的画面一致（哈希 415751d3… = docs/188 drag 的 03_mid）；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:551",
+        location: "apps/desktop/src/modes/debug/slg.rs:552",
         what: "调试沙箱 --debug slg --cam-script hoverslot：frame 3 注入 PointerMove(25,305)（悬停占用槽0图标 MU100 → pgubt1_0f + pgusel；docs/198；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/198）：注入 PointerMove{x:25,y:305} 落在图标槽0 矩形(16..42,291..317) 内 → SlgScene::hud_mouse 记录 → build_real_hud 绘制真实 pgubt1_0f 与 pgusel@(42,295)，冻结(code 判定后)时不绘 pgusel；真机截图与像素 diff 见 docs/198；仅 debug-tools。",
@@ -2584,7 +2584,7 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // docs/203：--cam-script hpstates/hpstateshover 真机 HP 三态探针（仅 debug-tools）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:582",
+        location: "apps/desktop/src/modes/debug/slg.rs:583",
         what: "调试沙箱 --debug slg --cam-script hpstateshover：frame 3 注入 PointerMove(25,305)（在 docs/203 的 HP 三态上再悬停槽0 MU100 → 中血 _1f + pgusel；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/203）：debug_hp_states 先把 MU100 HP 置 80%（7000→5600）；开打后 EF 占位首击使其落入 0.25<r≤0.5 的 _1 区间；PointerMove{x:25,y:305} 命中图标槽0 → build_real_hud 选真实 pgubt1_1f.t32 + pgusel@(42,295)，冻结后仅剩 _1f；待 docs/203 真机截图/哈希验收；仅 debug-tools。",
@@ -2592,35 +2592,35 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // docs/204：--cam-script collapse/collapseexpand 真机底条折叠证据（仅 debug-tools）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:586",
+        location: "apps/desktop/src/modes/debug/slg.rs:587",
         what: "调试沙箱 --debug slg --cam-script collapse：frame 3 注入 PointerMove(320,476)（悬停展开底条 pgcbt01 → pgcbt01f；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/204）：(320,476) 落在 pgcbt01/01f 矩形 (218..422,473..480)；build_real_hud 经 bar_expanded_f 选 pgcbt01f；仅 debug-tools，由 docs/204 真机截图验收。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:587",
+        location: "apps/desktop/src/modes/debug/slg.rs:588",
         what: "调试沙箱 --debug slg --cam-script collapse：frame 3 注入 Click(320,476) 点击展开底条 → 控制台折叠（不触发 M1 开打；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/204）：SlgScene::handle(Click) → hud_console_click 命中 pgcbt01 矩形 → HudConsoleMode::Collapsing；等待冻结保持；真机 after_command 半透明淡出、mid/verdict 仅剩 pgcbt00f；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:591",
+        location: "apps/desktop/src/modes/debug/slg.rs:592",
         what: "调试沙箱 --debug slg --cam-script collapseexpand：frame 3 注入 PointerMove(320,476)（底条悬停 f；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/204）：与 collapse 相同的底条悬停路径，用于先折叠再展开的往返验证；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:592",
+        location: "apps/desktop/src/modes/debug/slg.rs:593",
         what: "调试沙箱 --debug slg --cam-script collapseexpand：frame 3 注入 Click(320,476) 折叠控制台（随后 frame 24 再点折叠底条重开；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/204）：与 collapse 相同的点击折叠；第二击由 debug/slg.rs:609 定时注入；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:638",
+        location: "apps/desktop/src/modes/debug/slg.rs:645",
         what: "调试沙箱 --debug slg --cam-script collapseexpand：frame 24 注入 Click(320,476) 点击折叠底条 pgcbt00 → 控制台重新展开淡入（仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/204）：frame 3 折叠后 21 帧（≈0.35s，已过 0.25s 换条）→ 模式 Collapsed；Click(320,476) 命中 pgcbt00 矩形 (217..423,472..480) → Expanding；200ms 后回 Open；mid 截图恢复控制台；仅 debug-tools。",
@@ -2628,21 +2628,21 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // docs/205：--cam-script collapseaway 验证鼠标移开后折叠态显示普通 pgcbt00（仅 debug-tools）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:597",
+        location: "apps/desktop/src/modes/debug/slg.rs:598",
         what: "调试沙箱 --debug slg --cam-script collapseaway：frame 3 注入 PointerMove(320,476)（悬停展开底条后点击折叠；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/205）：与 docs/204 collapse 相同的底条悬停路径，用于折叠后移开鼠标验证普通 pgcbt00；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:598",
+        location: "apps/desktop/src/modes/debug/slg.rs:599",
         what: "调试沙箱 --debug slg --cam-script collapseaway：frame 3 注入 Click(320,476) 折叠控制台（随后 frame 22 移开鼠标；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/205）：与 docs/204 collapse 相同的底条点击折叠；第二击后 frame 22 PointerMove(100,100) 由 debug/slg.rs:627 注入；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:645",
+        location: "apps/desktop/src/modes/debug/slg.rs:652",
         what: "调试沙箱 --debug slg --cam-script collapseaway：frame 22 注入 PointerMove(100,100) 鼠标移开底条（折叠态由 pgcbt00f 悬停切回普通 pgcbt00；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/205）：frame 3 折叠 → 0.25s 后 Collapsed 且鼠标仍在 (320,476) 命中 pgcbt00 → 显示 00f；frame 22 移开鼠标 → build_real_hud hit(pgcbt00)==false → 普通 pgcbt00（206×8 深色条），mid 截图验收；仅 debug-tools。",
@@ -2650,14 +2650,14 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // docs/206：--cam-script cambutton 悬停+点击 pgcbt02 相机按钮（仅 debug-tools）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:604",
+        location: "apps/desktop/src/modes/debug/slg.rs:605",
         what: "调试沙箱 --debug slg --cam-script cambutton：frame 3 注入 PointerMove(232,460)（悬停控制台相机按钮 pgcbt02 20×20@(222,450) → pgcbt02f 22×22@(221,449)；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/206）：(232,460) 落在 pgcbt02/02f 矩形内；build_real_hud 经 hud.hover 的 pgcbt02f 选 f 贴图；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:605",
+        location: "apps/desktop/src/modes/debug/slg.rs:606",
         what: "调试沙箱 --debug slg --cam-script cambutton：frame 3 注入 Click(232,460) 点击 pgcbt02 → HUD 消费（不开打）并调 sub_42DA20 cam1↔cam2；仅 debug-tools",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/206）：SlgScene::handle(Click) → hud_console_click 命中 HUD_CAM_BUTTON_RECT → toggle_camera 与 C 键同路径；随后 auto confirm 才开打；仅 debug-tools。",
@@ -2665,21 +2665,21 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // docs/207：--cam-script cambuttontwice 同一 pgcbt02 连点两次 cam1→cam2→cam1（仅 debug-tools）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:609",
+        location: "apps/desktop/src/modes/debug/slg.rs:610",
         what: "调试沙箱 --debug slg --cam-script cambuttontwice：frame 3 注入 PointerMove(232,460)（悬停 pgcbt02 → pgcbt02f；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/207）：与 docs/206 cambutton 相同的悬停路径；第二次点击后鼠标仍在按钮上显示 f；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:610",
+        location: "apps/desktop/src/modes/debug/slg.rs:611",
         what: "调试沙箱 --debug slg --cam-script cambuttontwice：frame 3 注入 Click(232,460) 第一次点 pgcbt02 → cam2（仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/207）：HUD 消费点击 → toggle_camera cam1→cam2；frame24 第二次 Click 由 debug/slg.rs:652 定时注入回 cam1；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:652",
+        location: "apps/desktop/src/modes/debug/slg.rs:659",
         what: "调试沙箱 --debug slg --cam-script cambuttontwice：frame 24 注入 Click(232,460) 第二次点 pgcbt02 → 回 cam1（验证按钮可反复切换且始终不开打；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/207）：frame3 切 cam2，frame24 再切回 cam1；mid/verdict 应与默认 cam1 仅差 pgcbt02f 悬停区 (221,449,243,471)；仅 debug-tools。",
@@ -2703,21 +2703,21 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 2026-12-20 新增。这 4 处只是「代理自测时模拟玩家按键」的驱动代码：
     // 真正的产品交互在 scene.rs / slg_result/mod.rs（上面已各立 Unverified 台账）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:424",
+        location: "apps/desktop/src/modes/debug/slg.rs:425",
         what: "调试沙箱 --debug slg：--auto confirm 在第 4 帧自动注入 Confirm（模拟玩家按 Enter；仅 debug-tools 构建，不是原版输入映射）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/178）：`auto_event()` 把 `--auto confirm` 映射为 `InputEvent::Confirm`，经 `on_frame` 送给当前 `SlgScene::handle`；不改变 SLG 规则。它只存在于 `debug-tools` feature 的 `--debug` 子命令，正式 `--no-default-features` 发布不含；被送入的 SlgScene Confirm→全军攻击 是 M1 占位交互，原版无此映射（见 scene.rs:1143 台账）。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:425",
+        location: "apps/desktop/src/modes/debug/slg.rs:426",
         what: "调试沙箱 --debug slg：--auto click 在第 4 帧自动注入 Click{x:320,y:240}（模拟左键点击画面中央；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/178）：`auto_event()` 把 `--auto click` 映射为中央点 `InputEvent::Click{x:320.0,y:240.0}` 送给 `SlgScene::handle`，用于走 M1 占位的 Click→全军攻击 路径；不是原版点击语义。正式发布不含该代码；产品侧 Click 占位见 scene.rs:1143 台账。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:429",
+        location: "apps/desktop/src/modes/debug/slg.rs:430",
         what: "调试沙箱 --debug slg：--auto esc 在第 4 帧自动注入 Cancel（模拟玩家按 Esc；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/178）：`auto_event()` 把 `--auto esc` 映射为 `InputEvent::Cancel` 送给 `SlgScene::handle`，用于等待态「不下令开打」→ 观察 GameOver 占位路径；原版 Esc 在战斗中只开暂停菜单。正式发布不含该代码；产品侧 Cancel 占位见 scene.rs:1147 台账。",
@@ -2725,70 +2725,70 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // 2026-12-20 docs/188 新增：--cam-script 相机输入真机自测脚本（仅 debug-tools；共 9 个 InputEvent 注入点）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:506",
+        location: "apps/desktop/src/modes/debug/slg.rs:507",
         what: "调试沙箱 --debug slg --cam-script orbit：frame 3 注入 8×Left（方向键 ←，仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：仅 debug-tools 的 --cam-script orbit 会在 frame 3（等待截图后、自动 Confirm 前）向 SlgScene::handle 注入 8 次 InputEvent::Left，用来走与真机方向键相同的相机旋转路径并截图取证；正式发布不含该代码。产品侧 Left→sub_44E6B0(+32,0) 映射见 scene.rs:1194 台账。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:509",
+        location: "apps/desktop/src/modes/debug/slg.rs:510",
         what: "调试沙箱 --debug slg --cam-script orbit：frame 3 注入 2×Up（方向键 ↑，仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：--cam-script orbit 在 8×Left 之后注入 2 次 Up（pitch +0.16 rad/次）；仅 debug-tools；产品侧 Up 映射见 scene.rs:1192 台账。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:514",
+        location: "apps/desktop/src/modes/debug/slg.rs:515",
         what: "调试沙箱 --debug slg --cam-script zoom：frame 3 注入 50×Wheel{delta:-1}（滚轮向下拉远，仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：--cam-script zoom 注入 50 次 Wheel{delta:-1}，让相机 d=523→≈51171.6，真机截到小行星背景（docs/188 §1）；仅 debug-tools。产品侧 Wheel→sub_44E080 暂定映射见 scene.rs:1196 台账（滚轮来源 docs/185 标 C）。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:518",
+        location: "apps/desktop/src/modes/debug/slg.rs:519",
         what: "调试沙箱 --debug slg --cam-script drag：frame 3 注入 PointerDown{x:288,y:452}（落在 pgcpad1 旋转手柄内；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：--cam-script drag 在 pgcpad1（270..307,434..471）中心附近按下，模拟鼠标左键按住旋转手柄；仅 debug-tools。产品侧 PointerDown 命中逻辑见 scene.rs:1203 台账。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:519",
+        location: "apps/desktop/src/modes/debug/slg.rs:520",
         what: "调试沙箱 --debug slg --cam-script drag：frame 3 注入 PointerMove{x:500,y:452}（dx=212，驱动相机旋转；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：--cam-script drag 注入一次 PointerMove(288→500)，经 SlgScene::handle 的 PointerMove 分支调用 sub_44E6B0(212,0)→yaw +1.06 rad；仅 debug-tools。产品侧 PointerMove 逻辑见 scene.rs:1211 台账。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:520",
+        location: "apps/desktop/src/modes/debug/slg.rs:521",
         what: "调试沙箱 --debug slg --cam-script drag：frame 3 注入 PointerUp{x:500,y:452}（结束旋转拖动；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：--cam-script drag 注入 PointerUp 清 cam_drag；不合成 Click（真机窗口层的 Click 合成由 scene.rs 的 cam_click_suppressed 吞掉，单元测试覆盖）；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:523",
+        location: "apps/desktop/src/modes/debug/slg.rs:524",
         what: "调试沙箱 --debug slg --cam-script pan：frame 3 注入 PointerDown{x:351,y:452}（落在 pgcpad0 平移手柄内；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：--cam-script pan 在 pgcpad0（333..370,434..471）中心附近按下，模拟鼠标握住平移手柄；仅 debug-tools。产品侧 PointerDown 见 scene.rs:1203 台账。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:524",
+        location: "apps/desktop/src/modes/debug/slg.rs:525",
         what: "调试沙箱 --debug slg --cam-script pan：frame 3 注入 PointerMove{x:471,y:452}（dx=120，驱动相机平移；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：--cam-script pan 注入一次 PointerMove(351→471)，经 SlgScene::handle 调用 sub_44E2F0(120,0)→target(76.90,0,−12490.18)；仅 debug-tools。产品侧 PointerMove 见 scene.rs:1211。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:525",
+        location: "apps/desktop/src/modes/debug/slg.rs:526",
         what: "调试沙箱 --debug slg --cam-script pan：frame 3 注入 PointerUp{x:471,y:452}（结束平移拖动；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：--cam-script pan 注入 PointerUp 清 cam_drag；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:738",
+        location: "apps/desktop/src/modes/debug/slg.rs:745",
         what: "调试沙箱 --debug slg：结算画面静止帧（res_frame=86）后自动注入 Cancel（模拟玩家按 Esc；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/178）：`SlgResultScene` 静止帧被截图后，`Sandbox::frame` 在第 86 个结算帧自动 `handle(InputEvent::Cancel)`，让真实的 fade_out 播放头（69→118）与 `is_done()` 在真窗中走到并可截图；不改变结算逻辑。正式发布不含该代码；产品侧的结算 Cancel 是 M1 简化（见 slg_result/mod.rs:541 台账）。",
@@ -3181,7 +3181,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "2dcc0fc";
+pub const LEDGER_BASELINE_COMMIT: &str = "eff71df";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {
