@@ -2197,21 +2197,21 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 不是「已实现的原版行为」；标 Unverified 并写明卡在哪：原版真实输入（RMenu/命令环/任务
     // 状态机、按钮 350 命中与焦点/SE）属 M2/M3，M1 不做。
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1499",
+        location: "apps/desktop/src/modes/slg/scene.rs:1520",
         what: "SLG M1 开发占位：Confirm（Enter）→ 全军攻击（占位交互，非原版输入映射；docs/177 §4.3）",
         evidence: Evidence::Unverified {
             reason: "M1 开发占位：`SlgScene::handle` 把 Confirm 映射到 `issue_all_attack()`，只为让 mp01_1_1/mp01_2_1 的简化战斗能打完、验证 \\Exit(2)→SLG→ADV/结算接线。原版战斗输入走 RMenu/命令环/`sub_44FF40`（docs/174 §4.5），没有「Enter=全军攻击」这条映射；真实输入与任务状态机未做（docs/177 §9）。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1504",
+        location: "apps/desktop/src/modes/slg/scene.rs:1525",
         what: "SLG M1 开发占位：Click（左键）→ 全军攻击（占位交互，非原版输入映射；docs/177 §4.3）",
         evidence: Evidence::Unverified {
             reason: "同 Confirm 一条：`SlgScene::handle` 把未按在相机手柄上的左键 Click 映射到 `issue_all_attack()`，是 M1 占位交互；docs/188 起按在 `pgcpad1/pgcpad0` 上拖动释放合成的 Click 会被吞掉（不误开打）。原版左键在战斗里走按钮管理器/RMenu（docs/174 §4.5），不是点哪儿都全军攻击。真实输入未做（docs/177 §9）。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1512",
+        location: "apps/desktop/src/modes/slg/scene.rs:1533",
         what: "SLG M1 开发占位：Cancel（Esc）→ 不下令直接开打（等待态解除冻结，用于真机观察 GameOver 占位；非原版输入映射；docs/177 §4.6）",
         evidence: Evidence::Unverified {
             reason: "2026-12-20 真机反馈修正新增的 M1 占位交互：进 SLG 后先冻结等待第一条指令（避免转场吞点击 → 2.5s 自动全灭回标题），`SlgScene::handle` 的 Cancel 分支只在等待态把 `awaiting_order` 置 false（不写场景 logs、不改 AW 待机命令）让战斗按初始命令开打以观察 GameOver 占位。原版 Esc 在战斗中只开暂停菜单（docs/175 §6.1），没有「Esc=不下令开打」；真实输入属 M2/M3，未做（docs/177 §9）。",
@@ -2222,63 +2222,63 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 现状属「按已取证映射接入的第一版」：无 ringA/ringB 平滑、无地图边界 clamp、无目标盒推出、
     // cam1 up 固定 (0,1,0)、cam1 min 暂取 100、滚轮→缩放为暂定映射 → 全部标 Unverified。
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1456",
+        location: "apps/desktop/src/modes/slg/scene.rs:1477",
         what: "SLG 相机输入：方向键 ↑（Up）→ `sub_44E6B0(0,+32)`：pitch +0.16 rad/次（仅 |pitch|<0.4π 写入）；docs/185 §4 / docs/188",
         evidence: Evidence::Unverified {
             reason: "按 docs/185 §4 默认战斗相机映射接入（原版 sub_44E6B0 的 a3=+32 路径；docs/182 §4.3）。已用 --cam-script orbit 真机截图验证 pitch 变化（docs/188 §1）。未复刻 ringA/ringB 平滑、选中/UI 占用方向键时的分支、目标盒推出；属第一版近似，待原版运行截图逐帧核对。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1457",
+        location: "apps/desktop/src/modes/slg/scene.rs:1478",
         what: "SLG 相机输入：方向键 ↓（Down）→ `sub_44E6B0(0,-32)`：pitch −0.16 rad/次（仅 |pitch|<0.4π 写入）；docs/185 §4 / docs/188",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：方向键 ↑↓ pitch ±0.005/单位、±32/次（sub_44E6B0 a3=∓32）；本批接入，轨迹同 Up 一条；真机仅注入了 Up（orbit），Down 未单独真机截图；无平滑/UI 分支，待核对。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1458",
+        location: "apps/desktop/src/modes/slg/scene.rs:1479",
         what: "SLG 相机输入：方向键 ←（Left）→ `sub_44E6B0(+32,0)`：yaw +0.16 rad/次（>2π 才 fmod 2π）；docs/185 §4 / docs/188",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：←→ yaw ±0.005/单位、±32/次（sub_44E6B0 a2=±32；docs/182 §4.3）。已用 --cam-script orbit（8×Left）真机截图验证 MU103 转视角（docs/188 §1）；无平滑/ringB 边界 clamp，待原版运行核对。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1459",
+        location: "apps/desktop/src/modes/slg/scene.rs:1480",
         what: "SLG 相机输入：方向键 →（Right）→ `sub_44E6B0(-32,0)`：yaw −0.16 rad/次（>2π 才 fmod 2π）；docs/185 §4 / docs/188",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：←→ yaw ±32；本批接入，轨迹同 Left 一条（sub_44E6B0 a2=−32）；真机仅注入了 Left（orbit/drag），Right 未单独真机截图；无平滑，待核对。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1460",
+        location: "apps/desktop/src/modes/slg/scene.rs:1481",
         what: "SLG 相机输入：滚轮 Wheel{delta>0}→`zoom_camera(-96)` 拉近、delta<0→`zoom_camera(+96)` 拉远（`sub_44E080`：d'=d+d*a*0.001 夹 [min,max]）；滚轮→缩放为暂定映射；docs/188",
         evidence: Evidence::Unverified {
             reason: "原版机器码只证明小键盘 +/−（107/109）→ sub_44E080(∓96)（docs/185 §4）；滚轮在 sub_417A60 未找到（docs/185 标 C）。rt-gfx 目前没有小键盘事件，故本实现暂用已有 Wheel 事件按同值缩放，且 delta 只取符号。已用 --cam-script zoom（50×Wheel{-1}）真机验证 d→≈51171.6、小行星背景可见（docs/188 §1）；映射本身未取证。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1467",
+        location: "apps/desktop/src/modes/slg/scene.rs:1488",
         what: "SLG 相机输入：PointerDown 命中 `pgcpad1`（270..307,434..471）→进入旋转拖动；命中 `pgcpad0`（333..370,434..471）→进入平移拖动；并按在手柄上时抑制释放合成的 Click；docs/185 §4 / docs/188",
         evidence: Evidence::Unverified {
             reason: "手柄位置取自 docs/185 §2.1 的 T32 头坐标（pgcpad1 旋转 270,434 37×37；pgcpad0 平移 333,434 37×37）；拖动映射按 docs/185 §4（鼠标悬停手柄左键拖动）。未做悬停/按下态贴图（f 态）、中心回弹/惯性、按钮命中动画；已用 --cam-script drag/pan 真机验证旋转/平移且不误触开打（docs/188 §1）。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1476",
+        location: "apps/desktop/src/modes/slg/scene.rs:1497",
         what: "SLG 相机输入：按住手柄时 PointerMove 按像素增量驱动相机——Rotate：`sub_44E6B0(dx,dy)`（pitch+=dy*0.005, yaw+=dx*0.005）；Pan：`sub_44E2F0(dx,-dy)`（只动 ringB x/z）；docs/185 §4 / docs/188",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4 鼠标拖动口径（pgcpad1 旋转 dx/dy→yaw/pitch；pgcpad0 平移 dx,−dy→sub_44E2F0）；公式见 docs/182 §4.3 与 docs/188 §2。未复刻原版拖动中心回弹/逐帧队列细节；真机 --cam-script drag/pan 截图验证（docs/188 §1）。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1493",
+        location: "apps/desktop/src/modes/slg/scene.rs:1514",
         what: "SLG 相机输入：PointerUp 结束 `pgcpad0/1` 拖动；docs/188",
         evidence: Evidence::Unverified {
             reason: "本实现用 PointerUp 清 cam_drag 结束拖动；原版鼠标拖动结束的精确状态（释放后是否回弹/继续平滑）未逐指令取证；--cam-script drag/pan 注入 PointerUp 后相机保持最终姿态（docs/188 §1），无回弹。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1494",
+        location: "apps/desktop/src/modes/slg/scene.rs:1515",
         what: "SLG 相机输入：PointerLeave 清 cam_drag 与 mouse_pos（离开窗口/内容区结束拖动并清悬停态；docs/188 / docs/190）",
         evidence: Evidence::Unverified {
             reason: "防御性结束拖动（避免指针离开后丢 PointerUp 卡住）+ docs/190 清悬停位置；原版鼠标离开/失焦时行为未取证；未做真机 PointerLeave 注入（仅单元测试 hud_hover_and_drag_state_tracks_pointer 覆盖）。",
@@ -2504,7 +2504,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:1498",
+        location: "apps/desktop/src/modes/slg/scene.rs:1519",
         what: "SLG 原始战斗键分派 InputEvent::SlgKey(vk) → handle_slg_key：C(0x43) 切 cam1↔cam2；小键盘 2/4/6/8(0x62/64/66/68) 平移 (0,+32)/(+32,0)/(−32,0)/(0,−32)；小键盘 +/− (0x6B/0x6D) 缩放 ∓96；其余 VK（Space/0..5/H..O 含 Shift）静默忽略，不改 M1 等待/开打；docs/185 §4 / docs/189",
         evidence: Evidence::Unverified {
             reason: "按 docs/185 §4 sub_417A60 表接入（docs/189）。已真机 --cam-script toggle / numpadpan / numpadzoom 三路 PASS（617 帧/5 图；docs/189 §1）。C 切 cam2 的 target 取 cam1 焦点且无 ringA/ringB 平滑、cam1 min=100 暂取、无地图边界 clamp/盒推出、Space 对焦/0..5 选 AW/H..O 指令未接语义 → 属第一版近似，标 Unverified。",
@@ -3071,7 +3071,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "6870a15";
+pub const LEDGER_BASELINE_COMMIT: &str = "caa3fca";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {
