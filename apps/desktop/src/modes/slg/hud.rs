@@ -392,15 +392,25 @@ pub(super) fn hp_icon_state(hp: i64, max_hp: i64) -> u8 {
 }
 
 /// docs/209：`.rat` 闪烁层显示条件（`sub_46E940` L76262-76335），返回 `(pgured低血红闪, pgumax满SP绿闪)`：
-/// - 红 `pgured{i}`：占用槽 `HP/maxHP ≤ 0.25`（`max_hp<=0` 时按原版除零对应的“比值无效”→ 本实现按 0 处理 → 显示；
-///   阵亡 HP=0 → 0≤0.25 同样显示）；
+/// - 红 `pgured{i}`：占用槽 `HP/maxHP ≤ 0.25`（按 IEEE double 除法：`max_hp<0` 或 `max_hp=0,hp>0` → ±∞，
+///   `0/0` → NaN 比较为 false 不红；阵亡 `hp=0,max_hp>0` → 0≤0.25 显示。docs/213 修正 docs/209 的 max_hp=0 按 0 处理）；
 /// - 绿 `pgumax{i}`：仅 `slot>0`（槽0 无 pgumax0）且 `SP ≥ 100`；
 /// - `slot≥6` 一律不显示。
 pub(super) fn rat_visibility(slot: usize, hp: i64, max_hp: i64, sp: i64) -> (bool, bool) {
     if slot >= 6 {
         return (false, false);
     }
-    let ratio = if max_hp > 0 { hp as f64 / max_hp as f64 } else { 0.0 };
+    // docs/213：原版 `sub_46E940` L76266 是 double 除法 `r = hp / max_hp` 再与 0.25 比较；
+    // max_hp==0 时 C 的 +inf/-inf/NaN 语义必须保留（_2B 失效槽 max_hp=0、hp>0 → +inf → 不红）。
+    let ratio = if max_hp > 0 {
+        hp as f64 / max_hp as f64
+    } else if hp > 0 {
+        f64::INFINITY
+    } else if hp < 0 {
+        f64::NEG_INFINITY
+    } else {
+        f64::NAN
+    };
     (ratio <= 0.25, slot > 0 && sp >= 100)
 }
 
@@ -675,7 +685,9 @@ mod tests {
         assert_eq!(rat_visibility(0, 1751, 7000, 0), (false, false), "0.25014 → 不红");
         assert_eq!(rat_visibility(0, 3500, 7000, 0), (false, false), "0.5 → 不红（_1 中血）");
         assert_eq!(rat_visibility(2, 0, 12000, 0), (true, false), "阵亡 HP=0 → 红闪（原版 r=0≤0.25）");
-        assert_eq!(rat_visibility(2, 30000, 0, 0), (true, false), "max_hp=0 比值按 0 → 红闪");
+        // docs/213 修正：max_hp=0,hp>0 → +inf → 不红（_2B 失效槽不应叠红闪）；0/0 → NaN → 不红。
+        assert_eq!(rat_visibility(2, 30000, 0, 0), (false, false), "max_hp=0,hp>0 → +inf → 不红");
+        assert_eq!(rat_visibility(2, 0, 0, 0), (false, false), "0/0 → NaN → 不红");
         assert_eq!(rat_visibility(3, 7000, 7000, 100), (false, true), "HP 满不红，SP=100 → 绿");
         assert_eq!(rat_visibility(1, 5000, 5000, 99), (false, false), "SP=99 → 不绿");
         assert_eq!(rat_visibility(0, 7000, 7000, 100), (false, false), "槽0 无 pgumax0 → 永不绿");
