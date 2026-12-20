@@ -322,6 +322,76 @@ pub(super) fn hp_icon_state(hp: i64, max_hp: i64) -> u8 {
     }
 }
 
+/// docs/205：ShortCut 左列 PrimeObj 细条输入（原版 `sub_46FBC0` L76650-76831）：
+/// 单位当前 hp/max_hp/fuel/max_fuel/sp 与三条 HUD 光环条计数 `+844/+848/+852`
+/// （本实现 `Unit.halo_hp/halo_fuel/halo_sp`，初始=当前值，每 tick 向当前值按 `(diff*dt*4)` 衰减）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SlotBarInput {
+    pub hp: i64,
+    pub max_hp: i64,
+    pub halo_hp: i64,
+    pub fuel: i64,
+    pub max_fuel: i64,
+    pub halo_fuel: i64,
+    pub sp: i64,
+    pub halo_sp: i64,
+}
+
+/// 一根 2px 宽实心竖条：像素列 `x..x+2`、行 `top..bottom`（bottom 不含）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PrimeBar {
+    pub x: i32,
+    pub top: i32,
+    pub bottom: i32,
+}
+
+/// 槽 i 的竖条底边（模板常量 y=312/342/372/402/432/462；每槽 +30，docs/205）。
+pub(super) const SLOT_BAR_BOTTOMS: [i32; 6] = [312, 342, 372, 402, 432, 462];
+
+/// 由比例 r 与槽底 Y 生成 2px 宽竖条：原版矩形 y∈[Y−20r, Y]，D3D 像素中心填充 →
+/// 可见整数行 top..Y（top = ceil(Y−20r−0.5)）。r≤0 或非有限值不画。
+fn prime_bar(x: i32, base_y: i32, ratio: f32) -> Option<PrimeBar> {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return None;
+    }
+    let top = ((base_y as f32) - 20.0 * ratio - 0.5).ceil() as i32;
+    if top >= base_y {
+        return None;
+    }
+    Some(PrimeBar { x, top, bottom: base_y })
+}
+
+/// docs/205：`sub_46FBC0` L76650-76831 的每槽 6 根 PrimeObj 竖条（黄 3 + 红 3），
+/// 槽 0 不画第 3 根（x=12，原版 `if (this+1496+4*i) && (v120 != 12184)` 的门控）。
+/// - 黄（prio 33026，`0xFFFFFF00`）：x=2 当前 HP/maxHP；x=7 光环 hp `+844`/maxHP；x=12 当前 SP `+556`×0.01。
+/// - 红（prio 33025，`0xFFFF0000`）：x=2 当前燃料/maxFuel；x=7 光环燃料 `+848`/maxFuel；x=12 光环 SP `+852`×0.01。
+/// 返回 `(yellow, red)`；分母≤0 的项不画（原版比值按 0 处理）。
+pub(super) fn prime_bars_for_slot(slot: usize, u: &SlotBarInput) -> (Vec<PrimeBar>, Vec<PrimeBar>) {
+    if slot >= 6 {
+        return (Vec::new(), Vec::new());
+    }
+    let base_y = SLOT_BAR_BOTTOMS[slot];
+    let hp_r = if u.max_hp > 0 { u.hp as f32 / u.max_hp as f32 } else { 0.0 };
+    let halo_hp_r = if u.max_hp > 0 { u.halo_hp as f32 / u.max_hp as f32 } else { 0.0 };
+    let fuel_r = if u.max_fuel > 0 { u.fuel as f32 / u.max_fuel as f32 } else { 0.0 };
+    let halo_fuel_r = if u.max_fuel > 0 { u.halo_fuel as f32 / u.max_fuel as f32 } else { 0.0 };
+    let sp_r = u.sp as f32 * 0.01;
+    let halo_sp_r = u.halo_sp as f32 * 0.01;
+    let mut yellow = Vec::new();
+    let mut red = Vec::new();
+    if let Some(b) = prime_bar(2, base_y, hp_r) { yellow.push(b); }
+    if let Some(b) = prime_bar(7, base_y, halo_hp_r) { yellow.push(b); }
+    if slot > 0 {
+        if let Some(b) = prime_bar(12, base_y, sp_r) { yellow.push(b); }
+    }
+    if let Some(b) = prime_bar(2, base_y, fuel_r) { red.push(b); }
+    if let Some(b) = prime_bar(7, base_y, halo_fuel_r) { red.push(b); }
+    if slot > 0 {
+        if let Some(b) = prime_bar(12, base_y, halo_sp_r) { red.push(b); }
+    }
+    (yellow, red)
+}
+
 /// 把 M1 的剩余秒数换算成 docs/185 §2.2 的 7 个数字槽（`000:00.00` = 分分分:秒秒.厘秒厘秒）。
 /// 公式：百分钟=⌊t/6000⌋、十分钟=⌊t/600⌋%10、分钟个位=⌊(t%600)/60⌋、秒十位=⌊(t%60)/10⌋、
 /// 秒个位=t%10、十分位=⌊frac*10⌋、百分位=⌊(frac-十分位*0.1)*100⌋。这里用厘秒整数避免浮点误差。
@@ -438,5 +508,48 @@ mod tests {
         assert_eq!(hp_icon_state(0, 30000), 2, "HP 0→_2");
         assert_eq!(hp_icon_state(100, 0), 3, "最大 HP 0→_2B");
         assert_eq!(hp_icon_state(-1, 30000), 3, "负 HP/异常→_2B");
+    }
+
+    #[test]
+    fn prime_bars_follow_sub_46fbc0_geometry_and_ratios() {
+        let u = SlotBarInput {
+            hp: 3500,
+            max_hp: 7000,
+            halo_hp: 7000,
+            fuel: 1000,
+            max_fuel: 2000,
+            halo_fuel: 2000,
+            sp: 100,
+            halo_sp: 100,
+        };
+        // 槽0 底边 312，不画第3根（x=12）。
+        let (yellow, red) = prime_bars_for_slot(0, &u);
+        assert_eq!(yellow, vec![
+            PrimeBar { x: 2, top: 302, bottom: 312 }, // HP 50%：312-10=302
+            PrimeBar { x: 7, top: 292, bottom: 312 }, // 光环HP 100%：312-20=292
+        ]);
+        assert_eq!(red, vec![
+            PrimeBar { x: 2, top: 302, bottom: 312 }, // 燃料 50%
+            PrimeBar { x: 7, top: 292, bottom: 312 }, // 光环燃料 100%
+        ]);
+        // 槽1 底边 342，有第3根：黄=当前 SP×0.01、红=光环 SP×0.01。
+        let (yellow, red) = prime_bars_for_slot(1, &u);
+        assert_eq!(yellow, vec![
+            PrimeBar { x: 2, top: 332, bottom: 342 },
+            PrimeBar { x: 7, top: 322, bottom: 342 },
+            PrimeBar { x: 12, top: 322, bottom: 342 },
+        ]);
+        assert_eq!(red, vec![
+            PrimeBar { x: 2, top: 332, bottom: 342 },
+            PrimeBar { x: 7, top: 322, bottom: 342 },
+            PrimeBar { x: 12, top: 322, bottom: 342 },
+        ]);
+        // 槽5 底边 462；零值不画（分母0/无单位/阵亡 HP=0）；光环可高于当前（不封顶）。
+        let zero = SlotBarInput { hp: 0, max_hp: 0, halo_hp: 0, fuel: 0, max_fuel: 0, halo_fuel: 0, sp: 0, halo_sp: 0 };
+        assert_eq!(prime_bars_for_slot(5, &zero), (Vec::new(), Vec::new()));
+        let hi = SlotBarInput { hp: 0, max_hp: 7000, halo_hp: 14000, fuel: 0, max_fuel: 0, halo_fuel: 0, sp: 0, halo_sp: 0 };
+        let (yellow, _) = prime_bars_for_slot(5, &hi);
+        assert_eq!(yellow, vec![PrimeBar { x: 7, top: 422, bottom: 462 }], "光环HP 200% → 462-40=422");
+        assert_eq!(prime_bars_for_slot(6, &u), (Vec::new(), Vec::new()), "超过 6 槽不画");
     }
 }

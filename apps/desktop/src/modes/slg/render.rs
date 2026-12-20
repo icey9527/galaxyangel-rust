@@ -418,6 +418,20 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
         blit_hud_tex(&mut c, t, x, y, alpha_num);
     }
 
+    // docs/205：ShortCut 左列 PrimeObj 细条（sub_46FBC0 L76650-76831；不是 T32）。
+    // 每槽 6 根 2px 实心竖条：红 prio33025（当前燃料/光环燃料/光环SP）先画，黄 prio33026
+    // （当前HP/光环HP/当前SP）后画盖在上面；槽 i 底边 Y=312+30i，高 20×比例；槽0不画第3根。
+    let slot_bars = scene.aw_slot_bars();
+    for (slot, u) in slot_bars.iter().enumerate().take(aw_slots) {
+        let (yellow, red) = super::hud::prime_bars_for_slot(slot, u);
+        for b in &red {
+            fill_rect(&mut c, b.x, b.top, 2, b.bottom - b.top, [255, 0, 0, 255]);
+        }
+        for b in &yellow {
+            fill_rect(&mut c, b.x, b.top, 2, b.bottom - b.top, [255, 255, 0, 255]);
+        }
+    }
+
     // ---- M1 占位规则护栏小标签（非原版 HUD）----
     fill_rect(&mut c, 2, 2, 410, 54, premul([10, 14, 24], 185));
     if let Some(fb) = font_body {

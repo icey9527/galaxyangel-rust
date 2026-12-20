@@ -1597,6 +1597,28 @@ fn hud_console_bottom_bar_click_collapses_fades_then_expands_without_issuing_att
 }
 
 #[test]
+fn shortcut_halo_bars_start_at_current_values_and_decay_toward_current() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    let u = scene.unit("MU100").unwrap();
+    assert_eq!((u.halo_hp, u.halo_fuel, u.halo_sp), (u.hp, u.fuel, u.sp), "光环条初值=当前值（sub_46FBC0 前的 +844.. 初始化）");
+    let bars = scene.aw_slot_bars();
+    assert_eq!(bars.len(), 6, "6 个 AW 槽各有 PrimeObj 细条输入");
+    assert_eq!(bars[0], super::hud::SlotBarInput { hp: 7000, max_hp: 7000, halo_hp: 7000, fuel: bars[0].fuel, max_fuel: bars[0].max_fuel, halo_fuel: bars[0].fuel, sp: bars[0].sp, halo_sp: bars[0].sp });
+    // docs/203 debug 只改 hp/max_hp 不改光环：halo_hp 仍 7000，开打后一 tick 向当前 5600 衰减（diff*dt*4，首次平滑 dt 小 → 只减少量）。
+    scene.debug_hp_states();
+    let u = scene.unit("MU100").unwrap();
+    assert_eq!(u.halo_hp, 7000, "debug 改当前 HP 不直接改光环条");
+    assert_eq!(scene.unit("MU101").unwrap().halo_hp, 5000);
+    scene.issue_all_attack();
+    scene.tick(1.0 / 60.0);
+    let u = scene.unit("MU100").unwrap();
+    assert!(u.halo_hp < 7000 && u.halo_hp > 5600, "halo_hp 衰减中：{}", u.halo_hp);
+    assert_eq!(u.halo_fuel, u.fuel, "燃料未变→光环燃料不变");
+}
+
+#[test]
 fn hud_console_fade_in_200ms_tracks_render_clock_even_while_waiting() {
     let Some(mut scene) = start_real(0x0111) else {
         return;

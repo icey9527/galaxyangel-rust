@@ -273,6 +273,11 @@ pub(crate) struct M1Unit {
     pub max_fuel: i64,
     /// SP（`#109`，真表缺键 → 0）。
     pub sp: i64,
+    /// docs/205：三条 HUD 光环条计数（原版 `unit+844/+848/+852`），初始=当前值，
+    /// 每 tick 若大于当前值则按 `(diff*dt*4)` 向当前值衰减（至少 1）；给 PrimeObj 细条用。
+    pub halo_hp: i64,
+    pub halo_fuel: i64,
+    pub halo_sp: i64,
     /// M1 存活判据：`hp > 0`（不模拟 `unit+80` 的死亡演出计时）。
     pub alive: bool,
     /// 当前指令码 1..16（初始来自 `#111` 文本）。
@@ -780,6 +785,9 @@ impl SlgScene {
                     fuel,
                     max_fuel,
                     sp,
+                    halo_hp: hp,
+                    halo_fuel: fuel,
+                    halo_sp: sp,
                     alive: hp > 0,
                     order,
                     initial_order_text: initial_order_text.clone(),
@@ -997,6 +1005,22 @@ impl SlgScene {
     /// - 冷却 `+= 0.5s`（固定占位间隔）。
     /// 按 units 顺序（先 AW 后 EF）逐个处理，同帧内先手击毁对后手立即可见。
     fn step_units(&mut self, dt: f32) {
+        // docs/205：HUD 光环条回落（sub_46FBC0/unit update L88013-88041）：
+        // 若 +844/+848/+852 > 当前 +540/+548/+556，按 (diff*dt*4) 取整衰减（0 时至少 1）。
+        let decay = |halo: &mut i64, cur: i64| {
+            if *halo > cur {
+                let mut d = ((*halo - cur) as f64 * f64::from(dt) * 4.0) as i64;
+                if d == 0 {
+                    d = 1;
+                }
+                *halo -= d;
+            }
+        };
+        for u in self.units.iter_mut() {
+            decay(&mut u.halo_hp, u.hp);
+            decay(&mut u.halo_fuel, u.fuel);
+            decay(&mut u.halo_sp, u.sp);
+        }
         let n = self.units.len();
         for i in 0..n {
             if !self.units[i].alive || self.units[i].order != ORDER_ATTACK {
@@ -2423,6 +2447,25 @@ impl SlgScene {
             .filter(|u| u.is_aw())
             .take(6)
             .map(|u| (u.hp, u.max_hp))
+            .collect()
+    }
+
+    /// docs/205：左列 6 槽 PrimeObj 细条输入（前 6 个 AW 的当前/光环 HP、燃料、SP）。
+    pub(super) fn aw_slot_bars(&self) -> Vec<super::hud::SlotBarInput> {
+        self.units
+            .iter()
+            .filter(|u| u.is_aw())
+            .take(6)
+            .map(|u| super::hud::SlotBarInput {
+                hp: u.hp,
+                max_hp: u.max_hp,
+                halo_hp: u.halo_hp,
+                fuel: u.fuel,
+                max_fuel: u.max_fuel,
+                halo_fuel: u.halo_fuel,
+                sp: u.sp,
+                halo_sp: u.halo_sp,
+            })
             .collect()
     }
 

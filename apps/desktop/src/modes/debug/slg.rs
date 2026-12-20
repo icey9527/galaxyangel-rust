@@ -173,8 +173,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" => low,
-            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/none，拿到 {raw:?}")),
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" => low,
+            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/none，拿到 {raw:?}")),
             }
         }
     };
@@ -231,8 +231,9 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "hpstateshover" => "hpstateshover",
         "collapse" => "collapse",
         "collapseexpand" => "collapseexpand",
+        "collapseaway" => "collapseaway",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
@@ -257,6 +258,8 @@ struct Sandbox {
     drag_release_pending: bool,
     /// docs/204：collapseexpand 在 frame 3 折叠后，frame 24 再点折叠底条重新展开（验证两态切换）。
     collapse_expand_pending: bool,
+    /// docs/205：collapseaway 在 frame 3 折叠后，frame 22 把鼠标移开底条（验证非悬停普通 pgcbt00）。
+    collapse_away_pending: bool,
     phase: Phase,
     scene: Option<SlgScene>,
     result: Option<SlgResultScene>,
@@ -304,6 +307,7 @@ impl Sandbox {
             cam_script,
             drag_release_pending: false,
             collapse_expand_pending: false,
+            collapse_away_pending: false,
             phase: Phase::Slg,
             scene: None,
             result: None,
@@ -345,6 +349,7 @@ impl Sandbox {
             cam_script,
             drag_release_pending: false,
             collapse_expand_pending: false,
+            collapse_away_pending: false,
             phase: Phase::Done,
             scene: None,
             result: None,
@@ -581,6 +586,12 @@ impl Sandbox {
                             evs.push(InputEvent::Click { x: 320.0, y: 476.0 });
                             self.collapse_expand_pending = true;
                         }
+                        "collapseaway" => {
+                            // docs/205：先悬停点击折叠，随后把鼠标移开底条 → 折叠态应显示普通 pgcbt00（非 00f）。
+                            evs.push(InputEvent::PointerMove { x: 320.0, y: 476.0 });
+                            evs.push(InputEvent::Click { x: 320.0, y: 476.0 });
+                            self.collapse_away_pending = true;
+                        }
                         _ => {}
                     }
                     println!(
@@ -607,6 +618,13 @@ impl Sandbox {
                     println!("[slg-sandbox] frame={} 点击折叠底条 pgcbt00 重新展开控制台（collapseexpand）", self.frame);
                     if let Some(scene) = self.scene.as_mut() {
                         scene.handle(InputEvent::Click { x: 320.0, y: 476.0 });
+                    }
+                }
+                if self.collapse_away_pending && self.frame == 22 {
+                    self.collapse_away_pending = false;
+                    println!("[slg-sandbox] frame={} 鼠标移开底条（collapseaway：悬停 f → 普通 pgcbt00）", self.frame);
+                    if let Some(scene) = self.scene.as_mut() {
+                        scene.handle(InputEvent::PointerMove { x: 100.0, y: 100.0 });
                     }
                 }
                 // 自动输入（等待态留 4 帧供截图）。
