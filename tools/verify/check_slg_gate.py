@@ -74,6 +74,11 @@ def main() -> int:
         "hud_unit",
         ["cargo", "test", "-p", "desktop", "--bin", "desktop",
          "slg::hud::tests::"])[0]))
+    # docs/212：HUD `.rat` raw-dt 时钟单测在 modes::slg::tests 模块（非 slg::hud::tests），单列阶段纳入门禁。
+    results.append(("rat_clock_unit", run_stage(
+        "rat_clock_unit",
+        ["cargo", "test", "-p", "desktop", "--bin", "desktop",
+         "hud_rat_clock_advances_by_raw_dt_while_waiting_and_during_battle"])[0]))
     results.append(("third_direction", run_stage(
         "third_direction", [PY, "tools/verify/check_third_direction.py", "--strict"])[0]))
 
