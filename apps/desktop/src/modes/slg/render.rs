@@ -396,11 +396,15 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
         let alpha_num = match console_mode {
             super::scene::HudConsoleMode::Collapsed => 255,
             super::scene::HudConsoleMode::Collapsing { .. } | super::scene::HudConsoleMode::Expanding { .. } => {
-                // docs/204：底条 pgcbt01/00 不参与淡出/淡入（全亮）；其余控制台项整体淡出/淡入。
-                if t.name.starts_with("pgcbt01") || t.name.starts_with("pgcbt00") {
-                    255
-                } else {
+                // docs/204：只淡出/淡入控制台项 pgcbase、pgcbt02..07(f)、pgcpad0/1(f/L)；
+                // 底条 pgcbt01/00(f) 不参与（全亮）；时间/左列图标/pguem/pgusel 等非控制台层不受影响。
+                let is_console_item = t.name.starts_with("pgcbase")
+                    || t.name.starts_with("pgcpad")
+                    || (t.name.starts_with("pgcbt") && !t.name.starts_with("pgcbt01") && !t.name.starts_with("pgcbt00"));
+                if is_console_item {
                     (scene.hud_console_items_alpha() * 255.0).round() as u32
+                } else {
+                    255
                 }
             }
             super::scene::HudConsoleMode::Open => {
