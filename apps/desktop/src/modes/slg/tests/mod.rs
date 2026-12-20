@@ -1381,15 +1381,15 @@ fn m2_beam_slice_debug_beamtest_mu101_deals_13999_to_mu201() {
     assert_eq!(c.sp_ratio, 1.0, "SP<=100 时倍率保持 1.0");
     assert_eq!(mu101.fuel, 9200, "燃料 10000-800");
     assert!(!c.beam_window_closed, "开火首 tick 尚未越过 Q+764=1.0s");
+    assert!(!c.beam_hit_done, "开火首 tick 尚未飞行到 Q+760*0.001=3.0s");
 
     let mu201 = scene.unit("MU201").unwrap();
-    assert_eq!(mu201.hp, 16001, "30000 - 13999（0.5*0.70=0.35f32 截断）");
-    assert_eq!(mu201.hits_taken, 1);
+    assert_eq!(mu201.hp, 30000, "开火当帧不扣血（sub_457CA0 要飞行满 3.0s 才命中）");
+    assert_eq!(mu201.hits_taken, 0);
     assert!(mu201.alive);
     let logs = scene.logs().join("\n");
-    assert!(logs.contains("[M2-0x1002 t="), "日志需有真实光束记录：{logs}");
-    assert!(logs.contains("13999"), "日志需记伤害 13999：{logs}");
-    assert!(logs.contains("raw=13999.99"), "raw double 值 13999.999…：{logs}");
+    assert!(logs.contains("[M2-0x1002 t=0.00s] MU101 光束槽0发射（sub_451E30）"), "日志需有发射记录：{logs}");
+    assert!(logs.contains("预计命中伤害 raw=13999.99"), "发射时预计 raw 13999.999…：{logs}");
     // 开火持续阶段 sub_4520C0：+1776 累积 dt，> Q+764(1.0s) 时结束并再扣一笔 800。
     let mut ticks = 1u32;
     while ticks < 200 && !scene.unit("MU101").unwrap().combat.as_ref().unwrap().beam_window_closed {
@@ -1403,10 +1403,43 @@ fn m2_beam_slice_debug_beamtest_mu101_deals_13999_to_mu201() {
     assert_eq!(mu101.fuel, 8400, "持续结束再扣 800：10000→9200→8400");
     assert_eq!(c.beam_shots, 1, "第一版仍只开火一次（连射/回充未接）");
     assert_eq!(mu101.shots_fired, 1);
-    assert_eq!(scene.unit("MU201").unwrap().hp, 16001, "第二笔燃料不再重复伤害");
+    assert!(!c.beam_hit_done, "1.0s 持续结束时飞行仍未满 3.0s");
+    assert_eq!(scene.unit("MU201").unwrap().hp, 30000, "1.0s 时未命中，不扣血");
     let logs = scene.logs().join("\n");
     assert!(logs.contains("再扣燃料 9200 → 8400"), "日志需记第二笔燃料：{logs}");
     assert!(logs.contains("开火持续"), "日志需记 Q+764 结束：{logs}");
+    // 继续飞行直到 sub_457CA0 命中门控（>=Q+760*0.001=3.0s）。
+    let mut hit_ticks = ticks;
+    while hit_ticks < 400 && !scene.unit("MU101").unwrap().combat.as_ref().unwrap().beam_hit_done {
+        scene.tick(1.0 / 60.0);
+        hit_ticks += 1;
+    }
+    let mu101 = scene.unit("MU101").unwrap();
+    let c = mu101.combat.as_ref().unwrap();
+    assert!(
+        c.beam_hit_done,
+        "应在 400 tick 内飞行满 3.0s 并命中；flight={} shots={} elapsed={} window_closed={} ticks={} order={} alive={}",
+        c.beam_flight, c.beam_shots, c.beam_elapsed, c.beam_window_closed, hit_ticks, mu101.order, mu101.alive
+    );
+    assert!(c.beam_flight >= 3.0 && c.beam_flight < 3.2, "flight={}", c.beam_flight);
+    assert_eq!(c.beam_shots, 1);
+    assert_eq!(c.sp, 0);
+    assert_eq!(c.sp_ratio, 1.0);
+    let mu201 = scene.unit("MU201").unwrap();
+    assert_eq!(mu201.hp, 16001, "30000 - 13999（0.5*0.70=0.35f32 截断）");
+    assert_eq!(mu201.hits_taken, 1);
+    assert!(mu201.alive);
+    let logs = scene.logs().join("\n");
+    assert!(logs.contains("光束槽0命中 MU201「巴莫尔级巡洋舰」：HP 30000→16001，伤害 13999"), "命中日志：{logs}");
+    assert!(logs.contains("raw=13999.99976"), "命中帧 raw double 13999.99976…：{logs}");
+    assert!(logs.contains("飞行满 Q+760×0.001=3.000s 才结算"), "发射日志需说明飞行门控：{logs}");
+    assert!(logs.contains("≥Q+760×0.001 3.000s"), "命中日志需含飞行门控：{logs}");
+    // 命中只结算一次（sub_457CA0→sub_458C30 收尾）：继续 tick 不再扣 HP。
+    for _ in 0..30 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert_eq!(scene.unit("MU201").unwrap().hp, 16001, "命中后不重复结算");
+    assert_eq!(scene.unit("MU201").unwrap().hits_taken, 1);
     // 只允许 MU101 开火（debug_beam_only）：MU100 仍待机且未开火。
     let mu100 = scene.unit("MU100").unwrap();
     assert_eq!(mu100.order, ORDER_IDLE);

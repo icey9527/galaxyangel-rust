@@ -1031,9 +1031,11 @@ impl SlgScene {
     /// （无论是否满足开火门控），调用方不得再走 M1 占位；返回 `false` = 退回 M1 占位。
     ///
     /// 已接：SPAPARAM `PARAMS #250/#251/#210/#211/#213/#280/#281`；真实距离门控
-    /// `Q+316 < d < Q+312`；`sub_451E30` SP/燃料消耗；`sub_457CA0` 伤害公式与击坠判定。
-    /// 未接：射界角 `Q+320`/提前量、光束飞行与命中时刻、连射与 SP 回充（通常只开火 1 次）、
-    /// 机师 `#14` 成长/军衔合并（攻防系数取 PA/PE 原始基础值）。命中在开火帧立即结算。
+    /// `Q+316 < d < Q+312`；`sub_451E30` SP/首笔燃料；机师 `#14` 成长合并（存档记录，docs/192）；
+    /// `sub_4520C0` 持续 `>Q+764`(1.0s) 第二笔燃料；`sub_457CA0` 飞行满 `Q+760*0.001`(3.0s) 才
+    /// 命中、伤害公式与击坠判定（docs/193；仅计时器，无光束对象/轨迹/特效）。
+    /// 未接：射界角 `Q+320`/提前量/朝向、槽 1 生成/索敌/飞行、连射与 SP 回充（只开火 1 次）、
+    /// 扣血三标志门控与最后攻击者句柄。
     fn step_beam_unit(&mut self, i: usize, target_idx: usize, dt: f32) -> bool {
         if !is_beam_class_1002(&self.units[i].un_type) {
             return false;
@@ -1044,9 +1046,10 @@ impl SlgScene {
         let Some(attacker) = self.units[i].combat.clone() else {
             return false;
         };
-        // 开火持续阶段（sub_4520C0）：`+1776 += dt`，`> Q+764`（1.0s）时结束并再扣一笔
-        // `Q+324` 燃料（第二笔 800）。第一版不模拟光束飞行，只结算该燃料尾款与日志；
-        // 之后仍受 `beam_shots==0` 单发上限约束（连射/SP 回充未接）。
+        // 已开火后的每帧：①开火持续阶段（sub_4520C0）：`+1776 += dt`，`> Q+764`（1.0s）时
+        // 结束并再扣一笔 `Q+324` 燃料（第二笔 800）；②光束飞行（sub_457CA0 61663-61668）：
+        // `this+348 > 0.05` 且 `>= Q+760*0.001`（3.0s）才命中结算。本轮不建真实光束对象/
+        // 轨迹/特效，只按累计飞行时间到点结算一次；之后仍受 `beam_shots==0` 单发上限约束。
         if attacker.beam_shots > 0 {
             if !attacker.beam_window_closed {
                 let elapsed = attacker.beam_elapsed + dt;
@@ -1075,6 +1078,86 @@ impl SlgScene {
                     println!("[SLG] {line}");
                 } else if let Some(stats) = self.units[i].combat.as_mut() {
                     stats.beam_elapsed = elapsed;
+                }
+            }
+            // 命中门控与结算（sub_457CA0）：飞行满 `Q+760*0.001`（3.0s）才进伤害分支；
+            // 命中帧读攻击方当前 `+564`（首发后 SP=0、倍率保持 1.0）；槽 0 基数 Q+752。
+            if !attacker.beam_hit_done {
+                let flight = attacker.beam_flight + dt;
+                let hit_delay = (params.q760 * 0.001) as f32;
+                if flight > 0.05 && flight >= hit_delay {
+                    if let Some(stats) = self.units[i].combat.as_mut() {
+                        stats.beam_flight = flight;
+                        stats.beam_hit_done = true;
+                    }
+                    let target_live = self.units[target_idx].alive;
+                    let target_combat = self.units[target_idx].combat.clone();
+                    let attacker_now = self.units[i].combat.clone();
+                    if target_live {
+                        if let (Some(att), Some(target)) = (attacker_now, target_combat) {
+                            let base = params.damage_base(0);
+                            let raw = beam_damage_raw(&att, &target, base);
+                            let old_hp = self.units[target_idx].hp;
+                            let (new_hp, dealt, killed) = apply_beam_damage(old_hp, raw);
+                            self.units[target_idx].hp = new_hp;
+                            self.units[target_idx].hits_taken += 1;
+                            let attacker_mu = self.units[i].mu_id.clone();
+                            let target_mu = self.units[target_idx].mu_id.clone();
+                            let target_name = self.units[target_idx].name.clone();
+                            let attacker_aw = self.units[i].is_aw();
+                            let target_aw = self.units[target_idx].is_aw();
+                            let (dx, dy, dz) = (
+                                self.units[target_idx].pos[0] - self.units[i].pos[0],
+                                self.units[target_idx].pos[1] - self.units[i].pos[1],
+                                self.units[target_idx].pos[2] - self.units[i].pos[2],
+                            );
+                            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                            let line = format!(
+                                "[M2-0x1002 t={:.2}s] {} 光束槽0命中 {}「{}」：HP {}→{}，伤害 {}（raw={:.5} = (SP倍率{:.2}+1)×基数{}×攻击{:.2} − (目标SP倍率{:.2}+1)×防御{:.2}×装甲{}；距离{:.1}∈({:.0},{:.0})；飞行{:.3}s≥Q+760×0.001 {:.3}s；当前燃料{}；SP {}，倍率{:.2}）",
+                                self.battle_elapsed,
+                                attacker_mu,
+                                target_mu,
+                                target_name,
+                                old_hp,
+                                new_hp,
+                                dealt,
+                                raw,
+                                att.sp_ratio,
+                                base as f32,
+                                att.attack,
+                                target.sp_ratio,
+                                target.defense,
+                                target.armor,
+                                dist,
+                                params.min_range,
+                                params.max_range,
+                                flight,
+                                hit_delay,
+                                self.units[i].fuel,
+                                att.sp,
+                                att.sp_ratio,
+                            );
+                            self.push_log(line.clone());
+                            println!("[SLG] {line}");
+                            if killed {
+                                self.units[target_idx].alive = false;
+                                self.units[target_idx].target_mu = None;
+                                if attacker_aw && !target_aw {
+                                    self.ef_destroyed_by_aw += 1;
+                                } else if !attacker_aw && target_aw {
+                                    self.aw_lost += 1;
+                                }
+                                let kill_line = format!(
+                                    "[M2-0x1002 t={:.2}s] {} 光束槽0击毁 {}「{}」",
+                                    self.battle_elapsed, attacker_mu, target_mu, target_name
+                                );
+                                self.push_log(kill_line.clone());
+                                println!("[SLG] {kill_line}");
+                            }
+                        }
+                    }
+                } else if let Some(stats) = self.units[i].combat.as_mut() {
+                    stats.beam_flight = flight;
                 }
             }
             return true;
@@ -1106,72 +1189,47 @@ impl SlgScene {
                 stats.beam_shots += 1;
                 stats.beam_elapsed = 0.0;
                 stats.beam_window_closed = false;
+                stats.beam_flight = 0.0;
+                stats.beam_hit_done = false;
             }
             me.fuel = (me.fuel - fuel_cost).max(0);
             me.cooldown = fire_window;
             me.shots_fired += 1;
         }
-        // sub_457CA0 在命中帧读 `att+564`：此刻 SP 已扣，伤害必须用扣后的倍率。
+        // 开火当帧只记发射与预计伤害，不扣目标 HP：sub_457CA0 要飞行满 Q+760*0.001(3.0s)
+        // 才进入命中分支（命中帧读 `att+564`，此刻 SP 已扣，倍率用扣后值）。
         let attacker_after = self.units[i].combat.clone().unwrap_or_else(|| attacker.clone());
-        let raw = beam_damage_raw(&attacker_after, &target, base);
+        let raw_pred = beam_damage_raw(&attacker_after, &target, base);
         let attacker_aw = self.units[i].is_aw();
         if attacker_aw {
             self.shots_fired_aw += 1;
         } else {
             self.shots_fired_ef += 1;
         }
-
-        // 命中结算：sub_457CA0（raw>0 截断；hp>dmg 扣血，否则 HP=0 击坠）。
-        let old_hp = self.units[target_idx].hp;
-        let (new_hp, dealt, killed) = apply_beam_damage(old_hp, raw);
-        self.units[target_idx].hp = new_hp;
-        self.units[target_idx].hits_taken += 1;
         let attacker_mu = self.units[i].mu_id.clone();
         let target_mu = self.units[target_idx].mu_id.clone();
         let target_name = self.units[target_idx].name.clone();
-        let target_aw = self.units[target_idx].is_aw();
-        let after = attacker_after;
+        let hit_delay = (params.q760 * 0.001) as f32;
         let line = format!(
-            "[M2-0x1002 t={:.2}s] {} 光束槽0命中 {}「{}」：HP {}→{}，伤害 {}（raw={:.5} = (SP倍率{:.2}+1)×基数{}×攻击{:.2} − (目标SP倍率{:.2}+1)×防御{:.2}×装甲{}；距离{:.1}∈({:.0},{:.0})；燃料→{}；SP {}→{}，倍率→{:.2}）",
+            "[M2-0x1002 t={:.2}s] {} 光束槽0发射（sub_451E30）→ {}「{}」：距离{:.1}∈({:.0},{:.0})，基数{}，SP {}→{}，倍率{:.2}，燃料→{}；预计命中伤害 raw={:.5}→{}（飞行满 Q+760×0.001={:.3}s 才结算，sub_457CA0）",
             self.battle_elapsed,
             attacker_mu,
             target_mu,
             target_name,
-            old_hp,
-            new_hp,
-            dealt,
-            raw,
-            after.sp_ratio,
-            base as f32,
-            attacker.attack,
-            target.sp_ratio,
-            target.defense,
-            target.armor,
             dist,
             params.min_range,
             params.max_range,
-            self.units[i].fuel,
+            base as f32,
             attacker.sp,
-            after.sp,
-            after.sp_ratio,
+            attacker_after.sp,
+            attacker_after.sp_ratio,
+            self.units[i].fuel,
+            raw_pred,
+            raw_pred as i64,
+            hit_delay,
         );
         self.push_log(line.clone());
         println!("[SLG] {line}");
-        if killed {
-            self.units[target_idx].alive = false;
-            self.units[target_idx].target_mu = None;
-            if attacker_aw && !target_aw {
-                self.ef_destroyed_by_aw += 1;
-            } else if !attacker_aw && target_aw {
-                self.aw_lost += 1;
-            }
-            let kill_line = format!(
-                "[M2-0x1002 t={:.2}s] {} 光束击毁 {}「{}」",
-                self.battle_elapsed, attacker_mu, target_mu, target_name
-            );
-            self.push_log(kill_line.clone());
-            println!("[SLG] {kill_line}");
-        }
         true
     }
 
@@ -1603,7 +1661,10 @@ impl SlgScene {
     /// 正常对局第一版永不满足门控。本调试方法把 MU101 移到 MU201 旁 1500（真实区间内），
     /// 并让全军攻击命令只给 MU101 下令，以真机验证新档零记录下的伤害 13999
     /// （PI1002 #14=2 → g=1，a5=a6=0 → attack=0.5*0.70=0.35f32 截断）：MU201 HP 30000→16001。
-    /// 不改位置以外的任何数据、不写 HP；不是玩家可用功能。
+    /// 不写 MU101 SP / MU201 HP；但为了真机能看到飞行满 `Q+760*0.001=3.0s` 后的真实命中
+    /// （MU101 被挪到 EF 旁后会被 M1 占位 EF 在 ~1s 打死；受保护 MU103 会在 ~2.5s 被打死提前
+    /// 判负 code=7），debug 专用地临时提高 MU101 HP +200000（保住射击手到 3.0s）与受保护
+    /// MU103 HP +61000（让战局活到命中后自然判负）；日志明示，不改真实光束伤害与 MU201 数值。
     #[cfg(feature = "debug-tools")]
     pub fn debug_beam_test(&mut self) {
         self.debug_beam_only = true;
@@ -1620,9 +1681,21 @@ impl SlgScene {
             a.pos = [tpos[0] + 1500.0, tpos[1], tpos[2]];
             a.order = ORDER_IDLE;
             a.target_mu = None;
+            let hp_before = a.hp;
+            a.hp += 200000;
             let line = format!(
-                "[M2-0x1002 调试] 把 MU101 放到 MU201 旁 1500 处（原出生距离 >10000，需先移动才能进真实射程）；pos={:?}",
-                a.pos
+                "[M2-0x1002 调试] 把 MU101 放到 MU201 旁 1500 处（原出生距离 >10000，需先移动才能进真实射程）；pos={:?}；HP {}→{}（+200000 仅防 M1 占位 EF 在 3.0s 飞行命中前打死射击手；不改 SP/MU201 数据）",
+                a.pos, hp_before, a.hp
+            );
+            println!("[SLG] {line}");
+            self.push_log(line);
+        }
+        if let Some(m) = self.units.iter_mut().find(|u| u.mu_id == "MU103" && u.alive) {
+            let before = m.hp;
+            m.hp += 61000;
+            let line = format!(
+                "[M2-0x1002 调试] 受保护单位 MU103 HP {}→{}（+61000，仅让真机战局活过 3.0s 飞行门控；不改 MU201/MU101 数据）",
+                before, m.hp
             );
             println!("[SLG] {line}");
             self.push_log(line);
