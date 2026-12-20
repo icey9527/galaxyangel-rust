@@ -205,6 +205,12 @@ pub(crate) struct CombatStats {
     pub beam_slot1_flight: f32,
     /// 0x1002 槽 1 是否已到 `Q+760*0.001` 并在命中门控处结算。
     pub beam_slot1_hit_done: bool,
+    /// 0x1002 开火当帧锁定的目标 `mu_id`（可视光束的结束点/命中闪光位置；不参与规则）。
+    pub beam_target_mu: Option<String>,
+    /// 0x1002 槽 0 命中发生时的 `battle_elapsed`（命中闪光寿命计时用；`None`=未命中）。
+    pub beam_hit_at: Option<f32>,
+    /// 0x1002 槽 1 命中发生时的 `battle_elapsed`。
+    pub beam_slot1_hit_at: Option<f32>,
 }
 
 impl CombatStats {
@@ -238,6 +244,9 @@ impl CombatStats {
             beam_slot1_started: false,
             beam_slot1_flight: 0.0,
             beam_slot1_hit_done: false,
+            beam_target_mu: None,
+            beam_hit_at: None,
+            beam_slot1_hit_at: None,
         }
     }
 

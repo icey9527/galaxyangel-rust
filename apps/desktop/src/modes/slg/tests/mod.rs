@@ -1509,6 +1509,112 @@ fn m2_beam_slot1_requests_after_1s_then_hits_3s_later_and_kills_mu201() {
 }
 
 #[test]
+fn m2_beam_fx_states_follow_real_0x1002_timers_and_are_empty_without_beam() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    // 默认 M1 局：没有任何 `beam_shots>0` 的单位 → 可视特效输入为空（`draw_effects` 不提交 draw）。
+    assert!(scene.beam_fx_states().is_empty(), "未开火时不得产生任何光束/命中特效输入");
+    scene.debug_beam_test();
+    assert!(scene.beam_fx_states().is_empty(), "仅 debug 摆位、未开火仍无特效输入");
+    scene.issue_all_attack();
+    scene.tick(1.0 / 60.0);
+    let fx = scene.beam_fx_states();
+    assert_eq!(fx.len(), 1, "开火后恰一条光束输入：{fx:?}");
+    let f = &fx[0];
+    assert_eq!((f.attacker_id.as_str(), f.target_id.as_str()), ("MU101", "MU201"), "起点/终点 = 真实规则单位 id");
+    let p0 = f.slot0_progress.expect("开火后槽 0 进入飞行");
+    assert!(p0 >= 0.0 && p0 < 0.05, "开火当帧槽 0 进度≈0（起点枪口闪光）：{p0}");
+    assert!(f.slot1_progress.is_none(), "1.0s 前槽 1 未请求，不画槽 1");
+    assert!(f.slot0_hit_age.is_none() && f.slot1_hit_age.is_none(), "尚未命中，无命中闪光");
+    // 推进到开火持续 >1.0s：槽 0 仍在飞、槽 1 请求后立即有进度（从 0 开始）。
+    let mut ticks = 1u32;
+    while ticks < 90
+        && !scene
+            .unit("MU101")
+            .unwrap()
+            .combat
+            .as_ref()
+            .unwrap()
+            .beam_slot1_requested
+    {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+    }
+    assert!(
+        scene.unit("MU101").unwrap().combat.as_ref().unwrap().beam_slot1_requested,
+        "应在 90 tick 内发出槽 1 请求（ticks={ticks}）"
+    );
+    let fx = scene.beam_fx_states();
+    let f = &fx[0];
+    let p0 = f.slot0_progress.expect("槽 0 仍飞行");
+    let p1 = f.slot1_progress.expect("槽 1 请求当帧即可见（progress=0 的枪口光斑）");
+    assert!(p0 > 0.28 && p0 < 0.38, "t≈1.0s 槽 0 progress≈1/3：{p0}");
+    assert!(p1 >= 0.0 && p1 < 0.05, "槽 1 刚请求 progress≈0：{p1}");
+    assert!(f.slot0_hit_age.is_none());
+    // 推进到槽 0 命中（约 3.0s）：槽 0 progress→None、命中年龄≈0；槽 1 仍在飞（≈0.67）。
+    let mut hit_ticks = ticks;
+    while hit_ticks < 260
+        && !scene.unit("MU101").unwrap().combat.as_ref().unwrap().beam_hit_done
+    {
+        scene.tick(1.0 / 60.0);
+        hit_ticks += 1;
+    }
+    let fx = scene.beam_fx_states();
+    let f = &fx[0];
+    assert!(f.slot0_progress.is_none(), "槽 0 命中后不再画飞行轨迹");
+    let age0 = f.slot0_hit_age.expect("槽 0 命中后应给命中闪光年龄");
+    assert!(age0 < 0.05, "命中当帧年龄≈0：{age0}");
+    let p1 = f.slot1_progress.expect("槽 1 仍在飞");
+    assert!(p1 > 0.60 && p1 < 0.72, "t≈3.0s 槽 1 progress≈0.67：{p1}");
+    assert!(f.slot1_hit_age.is_none());
+    // 槽 0 命中后 0.6s：命中闪光年龄越过 FX_HIT_LIFETIME（real3d::hit_plan 不再画），槽 1 仍飞。
+    for _ in 0..40 {
+        scene.tick(1.0 / 60.0);
+    }
+    let fx = scene.beam_fx_states();
+    let f = &fx[0];
+    assert!(
+        f.slot0_hit_age.expect("命中年龄继续计") >= super::real3d::FX_HIT_LIFETIME,
+        "0.6s 后槽 0 命中闪光应过期：age={:?}",
+        f.slot0_hit_age
+    );
+    assert!(f.slot1_progress.is_some(), "槽 1 仍在飞");
+    // 推进到槽 1 命中（约 4.05s）：此时槽 0 年龄 ≈1.0s 已过期，槽 1 年龄≈0。
+    while hit_ticks < 400
+        && !scene
+            .unit("MU101")
+            .unwrap()
+            .combat
+            .as_ref()
+            .unwrap()
+            .beam_slot1_hit_done
+    {
+        scene.tick(1.0 / 60.0);
+        hit_ticks += 1;
+    }
+    let fx = scene.beam_fx_states();
+    let f = &fx[0];
+    assert!(f.slot0_progress.is_none() && f.slot1_progress.is_none(), "两槽都已命中，无飞行轨迹");
+    assert!(f.slot0_hit_age.expect("槽 0 age") > 0.9, "槽 0 命中已过约 1s：{:?}", f.slot0_hit_age);
+    assert!(f.slot1_hit_age.expect("槽 1 命中年龄") < 0.05, "槽 1 刚命中：{:?}", f.slot1_hit_age);
+    assert_eq!(f.target_id, "MU201", "目标已阵亡仍用开火时记录的真实目标作命中点");
+    // 再 0.25s：槽 1 命中年龄继续增长（闪光淡出由 real3d::hit_plan 按 FX_HIT_LIFETIME 处理）；
+    // 槽 0 早已过期。注：本局约 5.1s 收尾后 battle_elapsed 不再增长（age 冻结 <0.6），
+    // 因此这里不断言「收尾后输入清空」——收尾由 driver 切走场景，不再绘制 SLG。
+    for _ in 0..15 {
+        scene.tick(1.0 / 60.0);
+    }
+    let fx = scene.beam_fx_states();
+    if let Some(f) = fx.first() {
+        let age1 = f.slot1_hit_age.expect("槽 1 命中年龄");
+        assert!(age1 > 0.20, "0.25s 后槽 1 命中年龄应增长：{age1}");
+        assert!(f.slot0_hit_age.expect("槽 0 age") > 1.1);
+        assert!(f.slot0_progress.is_none() && f.slot1_progress.is_none());
+    }
+}
+
+#[test]
 fn debug_hp_states_maps_mid_low_broken_for_shortcut_icons() {
     let Some(mut scene) = start_real(0x0111) else {
         return;

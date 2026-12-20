@@ -4,9 +4,11 @@
 //! 对象由 [`Renderer`](crate::Renderer) 持有并通过 `begin_frame` / `end_frame`
 //! 的同一个编码器提交；由 `Renderer` 在 2D 精灵之前记录一个可选的 3D pass。
 //!
-//! 当前范围（第一里程碑）：不透明、静态、三角形列表、单张漫反射贴图；两条平行光
-//! 的 Lambert + ambient 近似光照；`Depth32Float`、sample_count 1、不剔除
-//! （`cull_mode = None`）、不混合（`blend = None`）。蒙皮/动画/透明另立阶段。
+//! 当前范围：不透明静态三角形列表 + 单张漫反射贴图；两条平行光的 Lambert + ambient
+//! 近似光照；`Depth32Float`、sample_count 1、不剔除（`cull_mode = None`）。
+//! 另有 `Material3d.additive = true` 的 **3D 加法混合 FX 管线**（`SrcAlpha/One`、不写深度、
+//! `LessEqual`），供真实 CEffect 黑底发光网格使用；默认 `false` 时仍是不混合的不透明管线。
+//! 蒙皮/动画另立阶段。
 
 use std::num::NonZeroU64;
 
@@ -146,6 +148,12 @@ pub struct Material3d {
     pub shininess: f32,
     /// 是否应用两盏方向光的 Lambert + ambient 光照。
     pub lighting: bool,
+    /// true = 走 **3D 加法混合 FX 管线**（`SrcAlpha/One`、不写深度、`LessEqual`）。
+    ///
+    /// 供 SLG 0x1002 的真实 CEffect 网格使用：这些 `.x` 的贴图是 24bpp BMP（黑底、alpha=255），
+    /// 只有加法混合才能把黑底当透明；普通不透明管线会把整张矩形画成黑块。
+    /// `false`（默认）= 原不透明管线，所有既有 draw 的语义不变。
+    pub additive: bool,
 }
 
 impl Default for Material3d {
@@ -157,6 +165,7 @@ impl Default for Material3d {
             ambient: [1.0, 1.0, 1.0],
             shininess: 1.0,
             lighting: true,
+            additive: false,
         }
     }
 }
@@ -363,6 +372,8 @@ impl DepthTarget {
 /// 持久的 3D GPU 资源：管线、绑定组、网格表、动态物体 uniform 环与 screen depth。
 pub(crate) struct Gfx3d {
     pub(crate) pipeline: wgpu::RenderPipeline,
+    /// 3D 加法混合 FX 管线（同一着色器/布局；色 `SrcAlpha/One`、alpha `One/One`、不写深度）。
+    pub(crate) pipeline_additive: wgpu::RenderPipeline,
     pub(crate) frame_bind_group: wgpu::BindGroup,
     pub(crate) object_bind_group: wgpu::BindGroup,
     /// 相邻物体 uniform 的字节步长（按 `min_uniform_buffer_offset_alignment` 对齐）。
@@ -428,50 +439,39 @@ impl Gfx3d {
             push_constant_ranges: &[],
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("rt-gfx 3d opaque pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<MeshVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &MeshVertex::ATTRS,
-                }],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                // 首版不剔除：先拿真实出图，再按 MOX Description.Cull 校准绕序。
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
+        let pipeline = build_3d_pipeline(
+            &device,
+            &shader,
+            &pipeline_layout,
+            color_format,
+            "rt-gfx 3d opaque pipeline",
+            None,
+            true,
+            wgpu::CompareFunction::Less,
+        );
+        // CEffect FX：真实 24bpp 黑底发光贴图靠加法混合（黑=+0）；不写深度，避免遮住后续单位；
+        // 比较用 LessEqual，同一位置多张交叉 quad / 沿光束重叠的实例都能累加。
+        let pipeline_additive = build_3d_pipeline(
+            &device,
+            &shader,
+            &pipeline_layout,
+            color_format,
+            "rt-gfx 3d additive fx pipeline",
+            Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
             }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview: None,
-            cache: None,
-        });
+            false,
+            wgpu::CompareFunction::LessEqual,
+        );
 
         let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rt-gfx 3d frame uniform"),
@@ -497,6 +497,7 @@ impl Gfx3d {
 
         Self {
             pipeline,
+            pipeline_additive,
             frame_bind_group,
             object_bind_group,
             object_stride,
@@ -690,6 +691,64 @@ impl Gfx3d {
     pub(crate) fn invalidate_depth(&mut self) {
         self.depth = None;
     }
+}
+
+/// 构建 3D 管线（不透明 / 加法 FX 共用同一着色器与布局，仅 blend + 深度状态不同）。
+#[allow(clippy::too_many_arguments)]
+fn build_3d_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    color_format: wgpu::TextureFormat,
+    label: &str,
+    blend: Option<wgpu::BlendState>,
+    depth_write_enabled: bool,
+    depth_compare: wgpu::CompareFunction,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &MeshVertex::ATTRS,
+            }],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            // 首版不剔除：先拿真实出图，再按 MOX Description.Cull 校准绕序。
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled,
+            depth_compare,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview: None,
+        cache: None,
+    })
 }
 
 fn align_up(value: usize, align: usize) -> usize {
@@ -897,6 +956,7 @@ mod tests {
             ambient: [0.4, 0.5, 0.6],
             shininess: 7.0,
             lighting: false,
+            ..Material3d::default()
         };
         let u = Object3dUniform::new(model, material);
         assert_eq!(u.model, model.rows);

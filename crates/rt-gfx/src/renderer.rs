@@ -878,8 +878,9 @@ fn record_3d_batches<'a>(
     if active.is_empty() {
         return;
     }
-    pass.set_pipeline(&gfx.pipeline);
-    pass.set_bind_group(0, &gfx.frame_bind_group, &[]);
+    // 每条 draw 按 `material.additive` 选管线：不透明（默认）或 3D 加法 FX。
+    // 两条管线共用同一管线布局，切管线后 frame/object 绑定组保持有效；只在首次需要时绑 frame。
+    let mut pipeline_additive: Option<bool> = None;
     for (slot, &draw_index) in active.iter().enumerate() {
         let Some(draw) = stage.draws.get(draw_index) else {
             continue;
@@ -893,6 +894,18 @@ fn record_3d_batches<'a>(
         else {
             continue;
         };
+        let additive = draw.material.additive;
+        if pipeline_additive != Some(additive) {
+            pass.set_pipeline(if additive {
+                &gfx.pipeline_additive
+            } else {
+                &gfx.pipeline
+            });
+            if pipeline_additive.is_none() {
+                pass.set_bind_group(0, &gfx.frame_bind_group, &[]);
+            }
+            pipeline_additive = Some(additive);
+        }
         let offset = slot.saturating_mul(gfx.object_stride) as u32;
         pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
         pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -4622,7 +4635,30 @@ mod tests {
             model: Mat4::IDENTITY,
             material,
         });
-        let active = [0_usize];
+        // 第二条：`additive=true` 走 3D 加法 FX 管线（真实 CEffect 走的就是它）。白贴图 × 纯蓝、无光照，
+        // 放在已有不透明三角形之上（同 z；FX 管线不写深度、LessEqual）→ 蓝通道 +255 且绿色仍保留。
+        // 若错走不透明管线，这里会变成 [0,0,255]（绿色被覆盖）；若没画（管线选择错），蓝通道不变。
+        let fx_vertices = [
+            vertex(-0.8, -0.8, 2.0),
+            vertex(-0.2, -0.8, 2.0),
+            vertex(-0.2, -0.2, 2.0),
+        ];
+        let fx_mesh = gfx
+            .create_mesh(&device, &queue, &fx_vertices, &[0, 1, 2])
+            .expect("创建加法 FX 测试网格失败");
+        stage.draws.push(StagedMeshDraw {
+            mesh: fx_mesh,
+            texture: TextureId(0),
+            model: Mat4::IDENTITY,
+            material: Material3d {
+                diffuse: [0.0, 0.0, 1.0, 1.0],
+                ambient: [1.0, 1.0, 1.0],
+                lighting: false,
+                additive: true,
+                ..Material3d::default()
+            },
+        });
+        let active = [0_usize, 1_usize];
         assert!(gfx.prepare_frame(&device, &queue, (W, H), &stage, &active));
         let depth = DepthTarget::new(&device, W, H);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -4718,6 +4754,11 @@ mod tests {
         assert!(
             corner[0] < 5 && corner[1] < 5 && corner[2] < 5,
             "三角形外应保留清屏黑色，实际 {corner:?}"
+        );
+        let fx_px = pixel((W as f32 * 0.28) as u32, (H as f32 * 0.78) as u32);
+        assert!(
+            fx_px[2] > 240 && fx_px[1] > 180 && fx_px[0] < 100,
+            "3D 加法 FX 应叠加蓝通道并保留底层绿色（不透明管线会覆盖绿色成 [0,0,255]）：{fx_px:?}"
         );
     }
 }

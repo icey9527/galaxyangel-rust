@@ -462,3 +462,38 @@ fn text_face_count_errors_are_explicit() {
     let e = extract_static_mesh(&f).expect_err("顶点索引越界应报错");
     assert!(format!("{e}").contains("越界"), "错误信息：{e}");
 }
+
+#[test]
+fn effect_loader_ignores_zero_placeholder_frame_matrix() {
+    use fmt_x::{load_static_x, load_static_x_effect};
+    let head = "xof 0303txt 0032\nFrame F {\n  FrameTransformMatrix {\n    0;0;0;0;, 0;0;0;0;, 0;0;0;0;, 0;0;0;1;;\n  }\n  Mesh m {\n    3;\n    0;0;0;, 1;0;0;, 0;1;0;;\n";
+    let mat = "    MeshMaterialList { 1; 1; 0; Material { 1;1;1;1;; 1; 0;0;0;; 0;0;0;; } }\n";
+    let text = format!("{head}    1;\n    3;0,1,2;;\n{mat}  }}\n}}\n");
+    // 普通 load_static_x 照旧应用该矩阵：0×12+1 会把顶点压到原点（真实 effect .x 的占位行为）。
+    let collapsed = load_static_x(text.as_bytes()).expect("普通加载可解析");
+    assert!(
+        collapsed.parts[0]
+            .positions
+            .iter()
+            .all(|p| p.iter().all(|x| *x == 0.0)),
+        "占位全零矩阵应把普通提取的顶点压到原点：{:?}",
+        collapsed.parts[0].positions
+    );
+    // effect 加载器只把全零 3×3 块换单位阵：顶点保留真实几何。
+    let fx = load_static_x_effect(text.as_bytes()).expect("effect 加载可解析");
+    assert_eq!(fx.parts.len(), 1);
+    let mut pts: Vec<[f32; 3]> = fx.parts[0].positions.clone();
+    pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    assert_eq!(pts, vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]);
+    // 非零帧矩阵（例如真实 oe521A01_0.x 的旋转+平移）仍按普通规则应用：平移 (10,0,0)。
+    let with_translation = "xof 0303txt 0032\nFrame F {\n  FrameTransformMatrix { 1;0;0;0;, 0;1;0;0;, 0;0;1;0;, 10;0;0;1;; }\n  Mesh m {\n    3;\n    0;0;0;, 1;0;0;, 0;1;0;;\n";
+    let moved_text = format!("{with_translation}    1;\n    3;0,1,2;;\n{mat}  }}\n}}\n");
+    let moved = load_static_x_effect(moved_text.as_bytes()).expect("非零帧矩阵照常应用");
+    let moved_x: Vec<f32> = moved.parts[0].positions.iter().map(|p| p[0]).collect();
+    assert!(
+        moved_x.iter().all(|x| (x - 10.0).abs() < 1e-6 || (x - 11.0).abs() < 1e-6),
+        "非零帧矩阵的平移仍应生效：{:?}",
+        moved.parts[0].positions
+    );
+    assert!(moved_x.iter().any(|x| (x - 11.0).abs() < 1e-6), "局部 x=1 的顶点应平移到 11");
+}

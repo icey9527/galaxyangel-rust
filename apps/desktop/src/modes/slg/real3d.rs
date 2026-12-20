@@ -158,6 +158,155 @@ struct SpaceSpriteLayout {
     depth: f32,
 }
 
+// ---------------------------------------------------------------------------
+// M2 0x1002 真实 CEffect 静态特效（**非原版 1:1**；见 docs/220）
+// ---------------------------------------------------------------------------
+//
+// 资源链（只读 `Assets`）：
+//   SPAPARAM #214 `SLG_EFFECT_MUZZLE_SmallLaser000` → Effects id 130 → `oe130A.tbl`
+//     → Effect0 `oe130A01.mox` → `[Mesh] #0 oe130A01_0.x`（3 张交叉 quad，21×21 世界单位）
+//     + `[TextureFilename] oe130U00.bmp`（128×128 24bpp BMP，蓝白光斑）；
+//   SPAPARAM #215 `SLG_EFFECT_SPATTACK_GA002_000` → Effects id 520 → `oe521A.tbl`
+//     → Effect0 `oe521A01.mox` → `oe521A01_0.x`（3 张 320×320 quad，带帧矩阵）
+//     + `oe521U00.bmp`（128×128 24bpp BMP，橙色爆炸）。
+//
+// 原版 `sub_457890`/`sub_457CA0` 给两槽各建一个 CEffect(id 130)，每帧把世界矩阵放在
+// `start + (end−start)·(1−(3.0−flight)/3.0)` 的当前光束位置；满 3.0s 命中时另建 CEffect(id 520)。
+// **本实现只做静态首帧近似**：取 `.mox [Mesh] #0` 的静态网格 + 静态贴图，经
+// `fmt_x::load_static_x_effect`（占位全零 FrameTransformMatrix 按单位阵）→ `MeshDraw`，
+// 用**加法混合 3D FX 管线**（`Material3d.additive`）绘制。未实现：`*_motion_0.x` 的
+// 关键帧缩放/旋转、CEffect 的粒子发射器、A/B/C 变体与 `oe521A02..06` 的时序、随机旋转、
+// 逐帧透明度、音效。沿光束重复同一真实网格、放大到可见尺度都是**展示近似**，不是原版数值。
+const FX_BEAM_MOX: &str = "oe130A01.mox";
+const FX_HIT_MOX: &str = "oe521A01.mox";
+/// 一条活动光束从起点到当前头部的真实 `oe130A01` 网格实例数。
+const FX_BEAM_TRAIL_COUNT: usize = 12;
+/// 单个 `oe130A01` 的展示缩放：真实网格 21×21 世界单位，×6=126 世界单位。原版 motion 把
+/// 它放大到 0.372×21≈7.8 世界单位（m2watch d≈2771.8 下不足 3px 不可见）；这是近似放大。
+const FX_BEAM_TRAIL_SCALE: f32 = 6.0;
+const FX_BEAM_HEAD_SCALE: f32 = 8.5;
+/// 命中后 `oe521A01` 闪光存活秒数（近似；原版由 CEffect 表时序/动画控制）。
+pub(super) const FX_HIT_LIFETIME: f32 = 0.6;
+/// `oe521A01` 网格半边 320 世界单位；×0.55 基线（随时间 0.75→1.40 倍）也是近似展示尺度。
+const FX_HIT_BASE_SCALE: f32 = 0.55;
+
+/// 一条由真实 0x1002 规则状态采集的特效输入（`SlgScene::beam_fx_states`；默认 M1 局为空）。
+///
+/// 位置不从规则层 `M1Unit.pos` 取：`SlgReal3d` 用 `attacker_id`/`target_id` 查 3D 实例的
+/// 世界平移（与真实 au 帧 / m2watch 调试移动一致）。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct BeamFxState {
+    /// 攻击方 `mu_id`（3D 实例 id，如 `MU101`）。
+    pub attacker_id: String,
+    /// 开火当帧记录的目标 `mu_id`（如 `MU201`）。
+    pub target_id: String,
+    /// 槽 0 飞行进度 `0..=1`（`Some` = 仍在飞行；`None` = 未发射/已命中）。
+    pub slot0_progress: Option<f32>,
+    /// 槽 1 飞行进度 `0..=1`。
+    pub slot1_progress: Option<f32>,
+    /// 槽 0 命中后经过的秒数（`Some`；`>= FX_HIT_LIFETIME` 不再画）。
+    pub slot0_hit_age: Option<f32>,
+    /// 槽 1 命中后经过的秒数。
+    pub slot1_hit_age: Option<f32>,
+}
+
+/// CPU 侧一条待提交的 effect mesh draw（纯函数输出；单测直接断言）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FxDrawCpu {
+    /// `fx_models` 下标（0=光束 `oe130A01`，1=命中 `oe521A01`，按加载顺序）。
+    model: usize,
+    /// 世界矩阵：统一缩放 + 平移到世界点（mesh 自带朝向；`oe130A01` 是 3 张交叉 quad）。
+    world: Mat4,
+    /// 加法亮度乘子（写进 `material.diffuse` RGB；0=不画）。
+    tint: f32,
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+/// 进度→光束头位置（`sub_457CA0` 的 `1−(3.0−flight)/3.0` 线性插值；`p` 夹到 `[0,1]`）。
+fn beam_head_pos(start: [f32; 3], end: [f32; 3], progress: f32) -> [f32; 3] {
+    let p = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    lerp3(start, end, p)
+}
+
+/// 统一缩放 `scale` + 平移 `pos` 的行主序世界矩阵（D3D 行向量约定）。
+fn fx_model_at(pos: [f32; 3], scale: f32) -> Mat4 {
+    Mat4 {
+        rows: [
+            [scale, 0.0, 0.0, 0.0],
+            [0.0, scale, 0.0, 0.0],
+            [0.0, 0.0, scale, 0.0],
+            [pos[0], pos[1], pos[2], 1.0],
+        ],
+    }
+}
+
+/// 一条飞行中的 0x1002 槽 → 真实 `oe130A01` 实例序列：
+/// 起点→头部均匀排布 `FX_BEAM_TRAIL_COUNT` 个（越靠头越大越亮）+ 头部亮斑 + 枪口闪光。
+/// 头部位置 = `beam_head_pos(start, end, progress)`。纯函数（不依赖 GPU/资产）。
+fn beam_plan(
+    start: [f32; 3],
+    end: [f32; 3],
+    progress: f32,
+    beam_model: usize,
+    slot: u8,
+) -> Vec<FxDrawCpu> {
+    let head = beam_head_pos(start, end, progress);
+    let slot_scale = if slot == 0 { 1.0 } else { 0.86 };
+    let mut out = Vec::with_capacity(FX_BEAM_TRAIL_COUNT + 2);
+    for i in 0..FX_BEAM_TRAIL_COUNT {
+        let t = (i + 1) as f32 / FX_BEAM_TRAIL_COUNT as f32;
+        out.push(FxDrawCpu {
+            model: beam_model,
+            world: fx_model_at(lerp3(start, head, t), FX_BEAM_TRAIL_SCALE * slot_scale * (0.5 + 0.5 * t)),
+            tint: 0.20 + 0.50 * t,
+        });
+    }
+    out.push(FxDrawCpu {
+        model: beam_model,
+        world: fx_model_at(head, FX_BEAM_HEAD_SCALE * slot_scale),
+        tint: 1.0,
+    });
+    out.push(FxDrawCpu {
+        model: beam_model,
+        world: fx_model_at(start, FX_BEAM_HEAD_SCALE * 0.8 * slot_scale),
+        tint: 0.85,
+    });
+    out
+}
+
+/// 命中闪光计划：`age` 秒内画真实 `oe521A01`（随时间放大、变暗）+ 目标点 `oe130A01` 亮斑；
+/// 过期（`age<0` / 非有限 / `>= FX_HIT_LIFETIME`）返回空。
+fn hit_plan(at: [f32; 3], age: f32, beam_model: usize, hit_model: usize) -> Vec<FxDrawCpu> {
+    if !age.is_finite() || age < 0.0 || age >= FX_HIT_LIFETIME {
+        return Vec::new();
+    }
+    let k = (age / FX_HIT_LIFETIME).clamp(0.0, 1.0);
+    let fade = (1.0 - k).powf(0.8);
+    vec![
+        FxDrawCpu {
+            model: hit_model,
+            world: fx_model_at(at, FX_HIT_BASE_SCALE * (0.75 + 0.65 * k)),
+            tint: 0.95 * fade,
+        },
+        FxDrawCpu {
+            model: beam_model,
+            world: fx_model_at(at, FX_BEAM_HEAD_SCALE * 1.5 * (0.8 + 0.4 * k)),
+            tint: 0.75 * fade,
+        },
+    ]
+}
+
 pub(super) struct SlgReal3d {
     models: Vec<ModelCpu>,
     instances: Vec<Instance>,
@@ -192,6 +341,17 @@ pub(super) struct SlgReal3d {
     /// 太空元素（仅 0x0111 加载；真实贴图放 `textures`，CPU 布局/投影在此）。
     /// 顺序 = 绘制顺序（先行星、后光斑）。
     space: Vec<SpaceElement>,
+    /// M2 0x1002 真实 CEffect 静态网格（`oe130A01.mox` / `oe521A01.mox`；**不计入** `models`
+    /// 的单位/小行星计数）。只有规则层 `beam_shots>0` 且有活动槽/未过期命中时才提交 draw。
+    fx_models: Vec<ModelCpu>,
+    /// `fx_models` 中的光束模型下标（`oe130A01`）。
+    fx_beam: Option<usize>,
+    /// `fx_models` 中的命中模型下标（`oe521A01`）。
+    fx_hit: Option<usize>,
+    fx_gpu_models: Vec<ModelGpu>,
+    /// 最近一帧实际提交的 effect mesh draw 数（诊断用）。
+    #[allow(dead_code)]
+    fx_draws_last: usize,
 }
 
 fn norm3(v: [f32; 3]) -> [f32; 3] {
@@ -454,6 +614,7 @@ fn load_model(
     mox_name: &str,
     textures: &mut HashMap<String, fmt_image::Surface>,
     warnings: &mut Vec<String>,
+    effect: bool,
 ) -> Result<ModelCpu, String> {
     let mox_bytes = assets.read_path(mox_name).map_err(|e| format!("读不到 {mox_name}：{e}"))?;
     let mox = fmt_x::parse_mox(&mox_bytes).map_err(|e| format!("解析 {mox_name} 失败：{e}"))?;
@@ -463,7 +624,13 @@ fn load_model(
         .ok_or_else(|| format!("{mox_name} 没有 [Mesh] 项"))?
         .clone();
     let x_bytes = assets.read_path(&mesh_file).map_err(|e| format!("读不到 {mesh_file}：{e}"))?;
-    let xm = fmt_x::load_static_x(&x_bytes).map_err(|e| format!("解析 {mesh_file} 失败：{e}"))?;
+    let xm = if effect {
+        // 真实 CEffect `.x` 的 FrameTransformMatrix 可能是全零占位（见 fmt_x::load_static_x_effect）。
+        fmt_x::load_static_x_effect(&x_bytes)
+    } else {
+        fmt_x::load_static_x(&x_bytes)
+    }
+    .map_err(|e| format!("解析 {mesh_file} 失败：{e}"))?;
     let mut parts = Vec::new();
     for (pi, part) in xm.parts.into_iter().enumerate() {
         if part.positions.is_empty() || part.indices.is_empty() {
@@ -516,7 +683,8 @@ fn load_model(
                 specular: part.material.specular,
                 ambient: [1.0, 1.0, 1.0],
                 shininess: part.material.power,
-                lighting: mox.description.light != 0,
+                lighting: !effect && mox.description.light != 0,
+                additive: effect,
             },
             texture_key,
         });
@@ -622,7 +790,7 @@ impl SlgReal3d {
             let model_idx = if let Some(&i) = model_by_name.get(&cache_key) {
                 i
             } else {
-                match load_model(assets, &mox_name, &mut textures, &mut warnings) {
+                match load_model(assets, &mox_name, &mut textures, &mut warnings, false) {
                     Ok(m) => {
                         let i = models.len();
                         models.push(m);
@@ -717,7 +885,7 @@ impl SlgReal3d {
             let model_idx = if let Some(&i) = model_by_name.get(&cache_key) {
                 i
             } else {
-                match load_model(assets, &mox_name, &mut textures, &mut warnings) {
+                match load_model(assets, &mox_name, &mut textures, &mut warnings, false) {
                     Ok(m) => {
                         let i = models.len();
                         models.push(m);
@@ -895,10 +1063,59 @@ impl SlgReal3d {
             },
         ];
 
+        // ---- M2 0x1002 真实 CEffect 静态网格（oe130A01 光束 / oe521A01 命中）----
+        // 独立于 `models`（不改变既有单位/小行星模型计数与绘制）；加载失败只记 warning，
+        // 对应特效在 `draw_effects` 里自然为空，不影响默认 M1 画面。
+        let mut fx_models: Vec<ModelCpu> = Vec::new();
+        let mut fx_beam: Option<usize> = None;
+        let mut fx_hit: Option<usize> = None;
+        let mut fx_loaded: Vec<String> = Vec::new();
+        for (mox_name, is_hit) in [(FX_BEAM_MOX, false), (FX_HIT_MOX, true)] {
+            match load_model(assets, mox_name, &mut textures, &mut warnings, true) {
+                Ok(m) => {
+                    let parts = m.parts.len();
+                    let verts: usize = m.parts.iter().map(|p| p.vertices.len()).sum();
+                    let tris: usize = m.parts.iter().map(|p| p.indices.len() / 3).sum();
+                    let tex: Vec<String> = m
+                        .parts
+                        .iter()
+                        .filter_map(|p| p.texture_key.clone())
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let i = fx_models.len();
+                    fx_models.push(m);
+                    if is_hit {
+                        fx_hit = Some(i);
+                    } else {
+                        fx_beam = Some(i);
+                    }
+                    fx_loaded.push(format!(
+                        "{mox_name}（{} part / {} 展开顶点 / {} 三角 / 贴图 {}）",
+                        parts,
+                        verts,
+                        tris,
+                        tex.join("+")
+                    ));
+                }
+                Err(e) => warnings.push(format!(
+                    "[M2 特效] {mox_name} 真实 CEffect 静态网格不可用，对应特效禁用：{e}"
+                )),
+            }
+        }
+        let fx_note = if fx_loaded.is_empty() {
+            "M2 0x1002 CEffect 静态特效未启用（资产缺失/解析失败，见 warning）".to_owned()
+        } else {
+            format!(
+                "M2 0x1002 CEffect 静态首帧近似（真实资产 {}；3D 加法混合；未实现原版 CEffect 关键帧/旋转/粒子/混合/音效，沿光束重复同一真实网格且展示尺度经放大，非 1:1）",
+                fx_loaded.join(" + ")
+            )
+        };
+
         let unit_instances = instances.iter().filter(|i| !i.is_background).count();
         let draws = models.iter().map(|m| m.parts.len()).sum::<usize>();
         let info = format!(
-            "真实 3D 已接：单位实例 {}（AW {} + EF {}），背景小行星 {} 实例（{} 组，aa 帧矩阵，未含随机缩放/公转），模型 {}，draws {}，展开顶点 {}，三角 {}；相机={}（eye=[{:.2},{:.2},{:.2}] target=[{:.2},{:.2},{:.2}] up=[{:.2},{:.2},{:.2}]，fovY={}° near={} far={}）；灯光方向=Light 帧世界矩阵第3行（L1=[{:.4},{:.4},{:.4}] L2=[{:.4},{:.4},{:.4}]）；{}；M1 规则与占位 HUD 仍在（非 1:1）",
+            "真实 3D 已接：单位实例 {}（AW {} + EF {}），背景小行星 {} 实例（{} 组，aa 帧矩阵，未含随机缩放/公转），模型 {}，draws {}，展开顶点 {}，三角 {}；相机={}（eye=[{:.2},{:.2},{:.2}] target=[{:.2},{:.2},{:.2}] up=[{:.2},{:.2},{:.2}]，fovY={}° near={} far={}）；灯光方向=Light 帧世界矩阵第3行（L1=[{:.4},{:.4},{:.4}] L2=[{:.4},{:.4},{:.4}]）；{}；{}；M1 规则与占位 HUD 仍在（非 1:1）",
             unit_instances,
             stage.aw_units.len(),
             stage.ef_units.len(),
@@ -916,6 +1133,7 @@ impl SlgReal3d {
             lights[0].direction[0], lights[0].direction[1], lights[0].direction[2],
             lights[1].direction[0], lights[1].direction[1], lights[1].direction[2],
             space_note,
+            fx_note,
         );
 
         Ok(Self {
@@ -943,6 +1161,11 @@ impl SlgReal3d {
             au_hits,
             au_fallbacks,
             space,
+            fx_models,
+            fx_beam,
+            fx_hit,
+            fx_gpu_models: Vec::new(),
+            fx_draws_last: 0,
         })
     }
 
@@ -1217,35 +1440,42 @@ impl SlgReal3d {
             textures.insert(key.clone(), renderer.upload(surf));
         }
         let mut gpu_models: Vec<ModelGpu> = Vec::with_capacity(self.models.len());
+        let mut fx_gpu_models: Vec<ModelGpu> = Vec::with_capacity(self.fx_models.len());
+        let mut failure: Option<String> = None;
         for (mi, model) in self.models.iter().enumerate() {
-            let mut parts: Vec<PartGpu> = Vec::with_capacity(model.parts.len());
-            for (pi, part) in model.parts.iter().enumerate() {
-                match renderer.create_mesh3d(&part.vertices, &part.indices) {
-                    Ok(handle) => parts.push(PartGpu {
-                        handle,
-                        texture_key: part.texture_key.clone(),
-                        material: part.material,
-                    }),
+            match upload_one_model(renderer, model, "unit", mi) {
+                Ok(m) => gpu_models.push(m),
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        if failure.is_none() {
+            for (mi, model) in self.fx_models.iter().enumerate() {
+                match upload_one_model(renderer, model, "fx", mi) {
+                    Ok(m) => fx_gpu_models.push(m),
                     Err(e) => {
-                        // 回滚已创建的 GPU 资源，保持「要么全有、要么全无」。
-                        for p in parts.drain(..) {
-                            renderer.free_mesh3d(p.handle);
-                        }
-                        for m in gpu_models.drain(..) {
-                            for p in m.parts {
-                                renderer.free_mesh3d(p.handle);
-                            }
-                        }
-                        for (_, id) in textures.drain() {
-                            renderer.free_texture(id);
-                        }
-                        return Err(format!("create_mesh3d model[{mi}] part[{pi}] 失败：{e}"));
+                        failure = Some(e);
+                        break;
                     }
                 }
             }
-            gpu_models.push(ModelGpu { parts });
+        }
+        if let Some(e) = failure {
+            // 回滚已创建的 GPU 资源，保持「要么全有、要么全无」。
+            for m in gpu_models.drain(..).chain(fx_gpu_models.drain(..)) {
+                for p in m.parts {
+                    renderer.free_mesh3d(p.handle);
+                }
+            }
+            for (_, id) in textures.drain() {
+                renderer.free_texture(id);
+            }
+            return Err(e);
         }
         self.gpu_models = gpu_models;
+        self.fx_gpu_models = fx_gpu_models;
         self.gpu_textures = textures;
         self.uploaded = true;
         Ok(())
@@ -1275,6 +1505,93 @@ impl SlgReal3d {
             }
         }
         Ok(())
+    }
+
+    /// 3D 实例世界平移（`mu_id`；m2watch 调试移动后的当前矩阵）——光束起点/终点/命中点用。
+    fn instance_translation(&self, unit_id: &str) -> Option<[f32; 3]> {
+        self.instances
+            .iter()
+            .find(|i| !i.is_background && i.unit_id == unit_id)
+            .map(|i| i.world.transform_point([0.0, 0.0, 0.0]))
+    }
+
+    /// 把 [`BeamFxState`] 变成 effect mesh draw 列表（纯 CPU；不依赖 GPU）。
+    fn plan_effect_draws(&self, fx: &[BeamFxState]) -> Vec<FxDrawCpu> {
+        let mut out = Vec::new();
+        let (Some(beam_model), Some(hit_model)) = (self.fx_beam, self.fx_hit) else {
+            return out;
+        };
+        for st in fx {
+            let Some(start) = self.instance_translation(&st.attacker_id) else {
+                continue;
+            };
+            let Some(end) = self.instance_translation(&st.target_id) else {
+                continue;
+            };
+            for (slot, progress, hit_age) in [
+                (0u8, st.slot0_progress, st.slot0_hit_age),
+                (1u8, st.slot1_progress, st.slot1_hit_age),
+            ] {
+                if let Some(p) = progress {
+                    out.extend(beam_plan(start, end, p, beam_model, slot));
+                }
+                if let Some(age) = hit_age {
+                    out.extend(hit_plan(end, age, beam_model, hit_model));
+                }
+            }
+        }
+        out
+    }
+
+    /// 提交真实 CEffect 静态网格的 **3D 加法混合** draw（`oe130A01` 光束 / `oe521A01` 命中）。
+    ///
+    /// 必须在 `draw`（懒上传 + `set_camera3d`）之后、`end_frame` 之前调用。默认 M1 局
+    /// （规则层 `beam_shots==0`）`fx` 为空 → **不提交任何 draw**（默认截图不变）。
+    /// 返回本帧实际提交的 mesh draw 数（每个 part 计 1）。
+    pub(super) fn draw_effects(&mut self, renderer: &mut Renderer, fx: &[BeamFxState]) -> usize {
+        let plan = if fx.is_empty() || !self.uploaded {
+            Vec::new()
+        } else {
+            let p = self.plan_effect_draws(fx);
+            if p.is_empty() {
+                Vec::new()
+            } else {
+                // 只有真正要画时才设置相机/灯光（保持无特效帧与原路径完全一致）。
+                renderer.set_camera3d(self.camera);
+                renderer.set_lights3d(&self.lights);
+                p
+            }
+        };
+        let mut drawn = 0usize;
+        for d in &plan {
+            let Some(model) = self.fx_gpu_models.get(d.model) else {
+                continue;
+            };
+            let tint = d.tint.clamp(0.0, 2.0);
+            for part in &model.parts {
+                // 真实 24bpp BMP（alpha=255，黑底=0）：必须有真实贴图才画，缺贴图跳过而非画白块。
+                let Some(texture) = part
+                    .texture_key
+                    .as_ref()
+                    .and_then(|k| self.gpu_textures.get(k).copied())
+                else {
+                    continue;
+                };
+                let mut material = part.material;
+                material.diffuse[0] *= tint;
+                material.diffuse[1] *= tint;
+                material.diffuse[2] *= tint;
+                renderer.draw_mesh3d(MeshDraw {
+                    mesh: part.handle,
+                    texture: Some(texture),
+                    model: d.world,
+                    material,
+                });
+                drawn += 1;
+            }
+        }
+        self.fx_draws_last = drawn;
+        drawn
     }
 
     /// 当前相机下可见的太空元素 2D 公告板布局（纯 CPU，不依赖 GPU；单测直接调用）。
@@ -1343,7 +1660,7 @@ impl SlgReal3d {
     }
 
     pub(super) fn release_gpu(&mut self, renderer: &mut Renderer) {
-        for m in self.gpu_models.drain(..) {
+        for m in self.gpu_models.drain(..).chain(self.fx_gpu_models.drain(..)) {
             for p in m.parts {
                 renderer.free_mesh3d(p.handle);
             }
@@ -1352,6 +1669,7 @@ impl SlgReal3d {
             renderer.free_texture(id);
         }
         self.uploaded = false;
+        self.fx_draws_last = 0;
     }
 
     /// 供测试/诊断：眼睛/目标（世界坐标）。
@@ -1359,6 +1677,32 @@ impl SlgReal3d {
     pub(super) fn eye_target(&self) -> ([f32; 3], [f32; 3]) {
         (self.eye, self.target)
     }
+}
+
+/// 上传一个 CPU 模型的所有 part；失败时回滚本模型已创建的 mesh（调用方负责其它模型/贴图）。
+fn upload_one_model(
+    renderer: &mut Renderer,
+    model: &ModelCpu,
+    label: &str,
+    mi: usize,
+) -> Result<ModelGpu, String> {
+    let mut parts: Vec<PartGpu> = Vec::with_capacity(model.parts.len());
+    for (pi, part) in model.parts.iter().enumerate() {
+        match renderer.create_mesh3d(&part.vertices, &part.indices) {
+            Ok(handle) => parts.push(PartGpu {
+                handle,
+                texture_key: part.texture_key.clone(),
+                material: part.material,
+            }),
+            Err(e) => {
+                for p in parts.drain(..) {
+                    renderer.free_mesh3d(p.handle);
+                }
+                return Err(format!("create_mesh3d {label} model[{mi}] part[{pi}] 失败：{e}"));
+            }
+        }
+    }
+    Ok(ModelGpu { parts })
 }
 
 #[cfg(test)]
@@ -1986,5 +2330,175 @@ mod tests {
         assert!(r3.debug_frame_m2watch("MU999", "MU201", 1500.0).is_none());
         assert!(r3.debug_frame_m2watch("MU101", "MU201", 0.0).is_none());
         assert_eq!(r3.camera_pose(), pose_before, "缺实例时不动相机");
+    }
+
+    #[test]
+    fn beam_head_pos_is_sub_457ca0_linear_progress_and_clamped() {
+        // sub_457CA0 L61598-61603：p = 1 − (3.0 − flight)/3.0；位置 = start + (end−start)·p。
+        let s = [1500.0, 600.0, 6000.0];
+        let e = [0.0, 600.0, 6000.0];
+        assert_eq!(beam_head_pos(s, e, 0.0), s, "p=0 → 起点");
+        assert_eq!(beam_head_pos(s, e, 0.25), [1125.0, 600.0, 6000.0]);
+        assert_eq!(beam_head_pos(s, e, 0.5), [750.0, 600.0, 6000.0], "p=0.5 = 中点");
+        assert_eq!(beam_head_pos(s, e, 1.0), e, "p=1 → 终点");
+        assert_eq!(beam_head_pos(s, e, -3.0), s, "进度夹到 0");
+        assert_eq!(beam_head_pos(s, e, 7.0), e, "进度夹到 1");
+        assert_eq!(beam_head_pos(s, e, f32::NAN), s, "NaN 进度退回起点");
+    }
+
+    #[test]
+    fn beam_plan_uses_real_mesh_instances_from_start_to_progress_head() {
+        let s = [1500.0, 600.0, 6000.0];
+        let e = [0.0, 600.0, 6000.0];
+        let plan = beam_plan(s, e, 0.5, 0, 0);
+        assert_eq!(plan.len(), FX_BEAM_TRAIL_COUNT + 2, "12 trail + head + muzzle");
+        // 头部 = 最后一个 trail 之后的第 1 项（倒数第 2）：位于 start→end 的 p=0.5 中点。
+        let head = plan[FX_BEAM_TRAIL_COUNT];
+        let hp = head.world.transform_point([0.0, 0.0, 0.0]);
+        assert!((hp[0] - 750.0).abs() < 1e-3 && (hp[1] - 600.0).abs() < 1e-3 && (hp[2] - 6000.0).abs() < 1e-3, "head={hp:?}");
+        assert_eq!(head.tint, 1.0, "头部最亮");
+        assert_eq!(head.world.rows[0][0], FX_BEAM_HEAD_SCALE);
+        assert_eq!(head.world.rows[2][2], FX_BEAM_HEAD_SCALE);
+        // 轨迹实例：t=1/12…1 → 位置在 start→head 之间单调推进，tint 单调变亮，scale 单调变大。
+        let mut prev_x = f32::INFINITY;
+        let mut prev_tint = 0.0;
+        let mut prev_scale = 0.0;
+        for (i, d) in plan[..FX_BEAM_TRAIL_COUNT].iter().enumerate() {
+            let p = d.world.transform_point([0.0, 0.0, 0.0]);
+            let t = (i + 1) as f32 / FX_BEAM_TRAIL_COUNT as f32;
+            assert!((p[0] - (1500.0 + (750.0 - 1500.0) * t)).abs() < 1e-3, "trail[{i}] x={}", p[0]);
+            assert!(p[0] < prev_x, "trail 从枪口向头部推进");
+            assert!(d.tint > prev_tint && d.tint <= 0.70);
+            assert!(d.world.rows[0][0] > prev_scale);
+            // 只做统一缩放+平移（行主序第 4 行平移 = 位置）。
+            assert_eq!(d.world.rows[3], [p[0], p[1], p[2], 1.0]);
+            prev_x = p[0];
+            prev_tint = d.tint;
+            prev_scale = d.world.rows[0][0];
+        }
+        // 枪口闪光固定在起点；模型 0=光束 oe130A01。
+        let muzzle = plan[FX_BEAM_TRAIL_COUNT + 1];
+        assert_eq!(muzzle.world.transform_point([0.0, 0.0, 0.0]), s);
+        assert!(plan.iter().all(|d| d.model == 0));
+        // p=0（发射瞬间）：头与全部轨迹都聚在起点 → 可见的枪口光斑。
+        let launch = beam_plan(s, e, 0.0, 0, 0);
+        assert!(launch.iter().all(|d| {
+            let p = d.world.transform_point([0.0, 0.0, 0.0]);
+            (p[0] - 1500.0).abs() < 1e-3 && (p[1] - 600.0).abs() < 1e-3
+        }));
+        // 槽 1 略小（0.86×），避免与槽 0 头部完全重叠时不可区分。
+        let s1 = beam_plan(s, e, 0.5, 0, 1);
+        assert_eq!(s1[FX_BEAM_TRAIL_COUNT].world.rows[0][0], FX_BEAM_HEAD_SCALE * 0.86);
+    }
+
+    #[test]
+    fn hit_plan_fades_grows_and_expires_for_distant_route() {
+        let at = [-11300.0, 600.0, 6000.0];
+        let a0 = hit_plan(at, 0.0, 0, 1);
+        assert_eq!(a0.len(), 2, "命中瞬间：真实 oe521A01 + 目标点 oe130A01 亮斑");
+        assert_eq!(a0[0].model, 1, "主闪光 = oe521A01（fx_models[1]）");
+        assert_eq!(a0[1].model, 0, "辅助亮斑 = oe130A01");
+        assert_eq!(a0[0].world.transform_point([0.0, 0.0, 0.0]), at, "命中点 = 目标 3D 位置");
+        let s0 = a0[0].world.rows[0][0];
+        let mid = hit_plan(at, FX_HIT_LIFETIME * 0.5, 0, 1);
+        assert_eq!(mid.len(), 2);
+        assert!(mid[0].tint < a0[0].tint && mid[0].tint > 0.0, "tint 应随时间衰减");
+        assert!(mid[0].world.rows[0][0] > s0, "命中闪光应随时间放大");
+        assert!(mid[1].tint < a0[1].tint);
+        // 寿命边界：恰好到 0.6s 过期；负数/NaN/∞ 不画。
+        assert!(hit_plan(at, FX_HIT_LIFETIME, 0, 1).is_empty());
+        assert!(hit_plan(at, FX_HIT_LIFETIME + 0.001, 0, 1).is_empty());
+        assert!(hit_plan(at, -0.01, 0, 1).is_empty());
+        assert!(hit_plan(at, f32::NAN, 0, 1).is_empty());
+        assert!(hit_plan(at, f32::INFINITY, 0, 1).is_empty());
+    }
+
+    #[test]
+    fn real_effect_assets_load_into_separate_fx_models_without_changing_unit_counts() {
+        let r = SlgReal3d::load_default(0x0111).expect("mp01_1_1 真实 3D 加载");
+        // 既有单位/小行星计数不变（effects 不进 `models`）。
+        assert_eq!(r.models.len(), 10);
+        assert_eq!(r.draws, 23);
+        assert_eq!(r.fx_models.len(), 2, "oe130A01 + oe521A01 应加载；warnings={:?}", r.warnings);
+        let bi = r.fx_beam.expect("oe130A01 光束模型下标");
+        let hi = r.fx_hit.expect("oe521A01 命中模型下标");
+        assert!(bi != hi);
+        let beam = &r.fx_models[bi];
+        assert_eq!(beam.parts.len(), 1);
+        assert_eq!(beam.parts[0].texture_key.as_deref(), Some("oe130u00.bmp"));
+        assert_eq!(beam.parts[0].indices.len() / 3, 6, "3 张交叉 quad = 6 三角");
+        assert_eq!(beam.parts[0].vertices.len(), 18);
+        assert!(beam.parts[0].material.additive && !beam.parts[0].material.lighting, "加法、无 D3D 光照");
+        let mut max_abs = 0.0f32;
+        for v in &beam.parts[0].vertices {
+            for x in v.position {
+                max_abs = max_abs.max(x.abs());
+            }
+        }
+        assert!((max_abs - 10.5).abs() < 1e-3, "网格应是真实 ±10.5 世界单位（占位帧矩阵被忽略），max={max_abs}");
+        let surf = r.textures.get("oe130u00.bmp").expect("真实 oe130U00.bmp 已解码");
+        assert_eq!((surf.width, surf.height), (128, 128));
+        assert!(r.textures.contains_key("oe521u00.bmp"), "真实 oe521U00.bmp 已解码");
+        let hit = &r.fx_models[hi];
+        assert_eq!(hit.parts.iter().map(|p| p.indices.len() / 3).sum::<usize>(), 6, "oe521A01_0.x = 3 quad = 6 三角");
+        assert!(hit.parts.iter().all(|p| p.material.additive && !p.material.lighting));
+        assert!(r.info.contains("oe130A01.mox") && r.info.contains("oe521A01.mox"), "info 明示真实资源：{}", r.info);
+        assert!(r.info.contains("静态首帧近似") && r.info.contains("非 1:1"), "info 明示近似边界");
+        eprintln!("[fx] info: {}", r.info);
+    }
+
+    #[test]
+    fn plan_effect_draws_empty_without_active_slots_and_hit() {
+        let mut r = SlgReal3d::load_default(0x0111).expect("mp01_1_1 真实 3D 加载");
+        // 空输入（默认 M1 局 `beam_shots==0`）→ 0 个 draw 计划。
+        assert!(r.plan_effect_draws(&[]).is_empty());
+        // 有输入但所有槽都无进度、命中年龄已过期 → 0。
+        let stale = BeamFxState {
+            attacker_id: "MU101".into(),
+            target_id: "MU201".into(),
+            slot0_progress: None,
+            slot1_progress: None,
+            slot0_hit_age: Some(FX_HIT_LIFETIME + 0.5),
+            slot1_hit_age: None,
+        };
+        assert!(r.plan_effect_draws(&[stale.clone()]).is_empty(), "过期命中不应画");
+        // 不存在的单位 id → 跳过，不 panic。
+        let missing = BeamFxState { attacker_id: "MU999".into(), slot0_progress: Some(0.5), ..stale.clone() };
+        assert!(r.plan_effect_draws(&[missing]).is_empty());
+        // m2watch 机位：把 MU101 挪到 MU201 旁 1500（与 --cam-script m2watch 同样的 3D 实例平移）。
+        let v = r.debug_frame_m2watch("MU101", "MU201", 1500.0).expect("m2watch 机位");
+        let live = BeamFxState {
+            attacker_id: "MU101".into(),
+            target_id: "MU201".into(),
+            slot0_progress: Some(0.5),
+            slot1_progress: Some(0.0),
+            slot0_hit_age: None,
+            slot1_hit_age: None,
+        };
+        let plan = r.plan_effect_draws(&[live.clone()]);
+        assert_eq!(plan.len(), 2 * (FX_BEAM_TRAIL_COUNT + 2), "槽 0 + 槽 1 各 14 个实例");
+        // 槽 0 头部在世界 x = watcher_after.x + (target.x − watcher.x)·0.5 = target.x + 750。
+        let head0 = plan[FX_BEAM_TRAIL_COUNT].world.transform_point([0.0, 0.0, 0.0]);
+        assert!((head0[0] - (v.target_pos[0] + 750.0)).abs() < 1e-2, "head0={head0:?} target={:?}", v.target_pos);
+        assert!((head0[1] - v.target_pos[1]).abs() < 1e-2 && (head0[2] - v.target_pos[2]).abs() < 1e-2);
+        // 槽 0 命中：目标点出现 oe521A01（model=hi）命中闪光 + oe130A01 亮斑；位置 = 死前目标 3D 位置。
+        let hit_flash = BeamFxState {
+            attacker_id: "MU101".into(),
+            target_id: "MU201".into(),
+            slot0_progress: None,
+            slot1_progress: Some(0.66),
+            slot0_hit_age: Some(0.0),
+            slot1_hit_age: None,
+        };
+        let plan2 = r.plan_effect_draws(&[hit_flash]);
+        assert_eq!(plan2.len(), (FX_BEAM_TRAIL_COUNT + 2) + 2, "槽1 飞行 + 槽0 命中闪光");
+        let hit_draw = plan2.iter().find(|d| d.model == r.fx_hit.unwrap()).expect("oe521A01 命中 draw");
+        let hp = hit_draw.world.transform_point([0.0, 0.0, 0.0]);
+        assert!((hp[0] - v.target_pos[0]).abs() < 1e-2 && (hp[1] - v.target_pos[1]).abs() < 1e-2 && (hp[2] - v.target_pos[2]).abs() < 1e-2);
+        // 1404 默认（cam1 首帧、未移 3D 实例）也能规划：MU101 在 [2800,600,-6800]、MU201 在 [-11300,600,6000]。
+        let d = SlgReal3d::load_default(0x0111).expect("mp01_1_1 真实 3D 加载");
+        let default_plan = d.plan_effect_draws(&[live]);
+        let dh = default_plan[FX_BEAM_TRAIL_COUNT].world.transform_point([0.0, 0.0, 0.0]);
+        assert!((dh[0] - (-4250.0)).abs() < 1e-2, "默认 cam1 路径的进度插值头应在 start/end 中点：{dh:?}");
     }
 }

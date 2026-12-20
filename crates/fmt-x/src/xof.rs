@@ -979,3 +979,38 @@ pub fn load_static_x(bytes: &[u8]) -> Result<XStaticMesh, XError> {
     let file = parse_xof(bytes)?;
     extract_static_mesh(&file)
 }
+
+/// 读取 CEffect 资源用的静态 `.x` 网格（`oe130A01_0.x` / `oe521A01_0.x` 等）。
+///
+/// 实测真实特效 `oe130A01_0.x` / `oe130A02_0.x` / `oe130B01_0.x` / `oe050A01_0.x` 的
+/// `Frame` 里 `FrameTransformMatrix` 是「3×3 块全零」的**占位矩阵**（运行时矩阵由
+/// `*_motion_0.x` 的 AnimationKey 重建）。若照普通 [`load_static_x`] 应用该矩阵，
+/// 所有顶点都会被压到原点、网格消失。本函数在提取前把这种全零 3×3 块的帧矩阵
+/// 替换为单位阵；其它帧矩阵（如 `oe521A01_0.x` 的非零旋转+平移）原样保留。
+/// 仅用于 effect 资源，`load_static_x` 对普通模型的行为不变。
+pub fn load_static_x_effect(bytes: &[u8]) -> Result<XStaticMesh, XError> {
+    let mut file = parse_xof(bytes)?;
+    for n in &mut file.nodes {
+        neutralize_placeholder_frame_matrices(n);
+    }
+    extract_static_mesh(&file)
+}
+
+fn neutralize_placeholder_frame_matrices(node: &mut XNode) {
+    if node.kind == "FrameTransformMatrix" {
+        if let Some(XValue::FloatList(v)) = node.values.first_mut() {
+            if v.len() >= 12 && v[..12].iter().all(|x| x.abs() <= 1e-12) {
+                // 只有 3×3 旋转/缩放块全零才视为占位；第 4 行平移照旧（实测也是 0,0,0）。
+                let identity = [
+                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                    1.0,
+                ];
+                v.clear();
+                v.extend_from_slice(&identity);
+            }
+        }
+    }
+    for c in &mut node.children {
+        neutralize_placeholder_frame_matrices(c);
+    }
+}

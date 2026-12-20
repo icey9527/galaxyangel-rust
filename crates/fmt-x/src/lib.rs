@@ -53,6 +53,6 @@ pub use dds::{decode_dds, DDS_HEADER_BYTES};
 pub use frames::{extract_frame_worlds, XFrameWorld};
 pub use mox::{MoxDescription, MoxFile, parse_mox};
 pub use xof::{
-    extract_static_mesh, load_static_x, parse_xof, XFile, XMaterial, XMeshPart, XMeshSummary,
-    XNode, XStaticMesh, XValue,
+    extract_static_mesh, load_static_x, load_static_x_effect, parse_xof, XFile, XMaterial,
+    XMeshPart, XMeshSummary, XNode, XStaticMesh, XValue,
 };

@@ -558,6 +558,9 @@ pub(crate) struct SlgScene {
     real3d: Option<super::real3d::SlgReal3d>,
     real3d_tried: bool,
     real3d_failed: bool,
+    /// 最近一次打印到 stdout 的 M2 真实 CEffect 静态网格 draw 数（仅变化时打一行 `[SLG-FX]`；
+    /// 默认 M1 局始终 0→0，不产生日志）。
+    fx_draws_seen: usize,
     /// 仅 `--debug slg --camera cam2` 设置的调试相机选择（由 debug-tools 门控的 setter 写入）。
     cam2_debug: bool,
     /// 真实 HUD 资源（SLGF_32 首帧确定项；docs/185）；懒加载，仅在真实 3D 叠层路径使用。
@@ -868,6 +871,7 @@ impl SlgScene {
             real3d: None,
             real3d_tried: false,
             real3d_failed: false,
+            fx_draws_seen: 0,
             cam2_debug: false,
             hud: None,
             hud_tried: false,
@@ -1192,6 +1196,8 @@ impl SlgScene {
                     if let Some(stats) = self.units[i].combat.as_mut() {
                         stats.beam_flight = flight;
                         stats.beam_hit_done = true;
+                        // 仅可视命中闪光寿命计时：记录命中发生时的战斗时钟（不改规则/伤害）。
+                        stats.beam_hit_at = Some(self.battle_elapsed);
                     }
                     let target_live = self.units[target_idx].alive;
                     let target_combat = self.units[target_idx].combat.clone();
@@ -1280,6 +1286,7 @@ impl SlgScene {
                         stats.beam_slot1_started = true;
                         stats.beam_slot1_flight = flight;
                         stats.beam_slot1_hit_done = true;
+                        stats.beam_slot1_hit_at = Some(self.battle_elapsed);
                     }
                     let target_live = self.units[target_idx].alive;
                     let target_combat = self.units[target_idx].combat.clone();
@@ -1375,6 +1382,8 @@ impl SlgScene {
         let fuel_cost = params.fuel_cost;
         let fire_window = params.fire_window_sec as f32;
 
+        // 可视光束的结束点/命中点 = 开火当帧的真实目标（3D 位置由 SlgReal3d 从实例世界平移取）。
+        let fire_target_mu = self.units[target_idx].mu_id.clone();
         // 消耗（先于伤害）：sub_451E30（SP 先扣，SP>100 才重算倍率；否则 SP=0 且倍率保持），
         // 燃料 Q+324 只扣第一笔（sub_4520C0 持续结束时的第二笔未接）。
         {
@@ -1390,6 +1399,9 @@ impl SlgScene {
                 stats.beam_slot1_started = false;
                 stats.beam_slot1_flight = 0.0;
                 stats.beam_slot1_hit_done = false;
+                stats.beam_target_mu = Some(fire_target_mu);
+                stats.beam_hit_at = None;
+                stats.beam_slot1_hit_at = None;
             }
             me.fuel = (me.fuel - fuel_cost).max(0);
             me.cooldown = fire_window;
@@ -1828,6 +1840,71 @@ impl SlgScene {
         self.victory_write.as_ref()
     }
 
+    /// M2 0x1002 可视特效输入（纯数据；**仅真实规则层 `beam_shots > 0` 的单位**才产生条目）。
+    ///
+    /// * 飞行中：`slotN_progress = clamp(flight / (Q+760×0.001), 0, 1)`（真实规则计时器：
+    ///   槽 0 `beam_flight`、槽 1 仅在 `beam_slot1_requested` 后 `beam_slot1_flight`）；
+    /// * 命中后：`slotN_hit_age = battle_elapsed − hit_at`（`hit_at` 在命中分支记录；
+    ///   超过 `FX_HIT_LIFETIME` 后 `SlgReal3d::hit_plan` 不再画）；
+    /// * 起点 = 攻击方 3D 实例世界平移、终点/命中点 = 开火当帧记录的真实目标 3D 实例世界平移
+    ///   （均由 `SlgReal3d` 查 3D 实例，不用规则层 `M1Unit.pos`）。
+    ///
+    /// 默认 M1 局（或任何 `beam_shots == 0` 的状态）返回空 Vec → `draw_effects` 不提交 draw。
+    pub(super) fn beam_fx_states(&self) -> Vec<super::real3d::BeamFxState> {
+        let Some(params) = self.spa_combat.as_ref() else {
+            return Vec::new();
+        };
+        let flight_sec = (params.q760 * 0.001) as f32;
+        let progress = |flight: f32| -> f32 {
+            if flight_sec > 0.0 {
+                (flight / flight_sec).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let age = |at: Option<f32>| at.map(|t| (self.battle_elapsed - t).max(0.0));
+        let mut out = Vec::new();
+        for u in &self.units {
+            let Some(c) = u.combat.as_ref() else {
+                continue;
+            };
+            if c.beam_shots == 0 {
+                continue;
+            }
+            let Some(target_id) = c.beam_target_mu.clone() else {
+                continue;
+            };
+            let slot0_progress = if c.beam_hit_done {
+                None
+            } else {
+                Some(progress(c.beam_flight))
+            };
+            let slot1_progress = if c.beam_slot1_requested && !c.beam_slot1_hit_done {
+                Some(progress(c.beam_slot1_flight))
+            } else {
+                None
+            };
+            let slot0_hit_age = age(c.beam_hit_at);
+            let slot1_hit_age = age(c.beam_slot1_hit_at);
+            if slot0_progress.is_none()
+                && slot1_progress.is_none()
+                && slot0_hit_age.is_none()
+                && slot1_hit_age.is_none()
+            {
+                continue;
+            }
+            out.push(super::real3d::BeamFxState {
+                attacker_id: u.mu_id.clone(),
+                target_id,
+                slot0_progress,
+                slot1_progress,
+                slot0_hit_age,
+                slot1_hit_age,
+            });
+        }
+        out
+    }
+
     /// 640×480 画面（2026-12-20：真实 3D 背景 + 太空元素近似 + M1 占位 HUD 叠层）：
     /// * 真实 3D 可用时：先向 `Renderer` 提交真实 3D（au 帧单位 + cam1 首帧 + 真灯光），
     ///   再返回 2D 列表：**太空元素**（仅 0x0111：`planet_01` 行星公告板 `ob20A_0.dds` 普通 alpha +
@@ -1839,6 +1916,8 @@ impl SlgScene {
     pub fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
         self.ensure_real3d();
         if self.real3d.is_some() && !self.real3d_failed {
+            // M2 0x1002 可视特效输入：默认 M1 局为空（`beam_shots==0`）→ 不提交 effect draw。
+            let fx_inputs = self.beam_fx_states();
             let mut r3d = self.real3d.take().expect("checked is_some");
             // 存活集合来自 M1 占位规则（不是原版规则）：阵亡单位不再出现在 3D 背景里。
             let alive: HashSet<String> = self
@@ -1848,7 +1927,20 @@ impl SlgScene {
                 .map(|u| u.mu_id.clone())
                 .collect();
             let res = r3d.draw(renderer, &alive);
+            // 真实 CEffect 静态网格（3D 加法混合）：仅规则层 `beam_shots>0` 且飞行中/命中后 0.6s 内。
+            let fx_drawn = if res.is_ok() {
+                r3d.draw_effects(renderer, &fx_inputs)
+            } else {
+                0
+            };
             self.real3d = Some(r3d);
+            if fx_drawn != self.fx_draws_seen {
+                println!(
+                    "[SLG-FX] M2 0x1002 真实 CEffect 静态网格 draw 数 {} → {}（battle_elapsed={:.3}s；oe130A01 光束/oe521A01 命中，3D 加法混合，非原版关键帧 1:1）",
+                    self.fx_draws_seen, fx_drawn, self.battle_elapsed
+                );
+                self.fx_draws_seen = fx_drawn;
+            }
             match res {
                 Ok(()) => {
                     // 2D 列表顺序 = 绘制顺序：先太空元素（3D 之后），再 HUD（盖在最上层）。

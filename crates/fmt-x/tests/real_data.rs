@@ -1166,3 +1166,62 @@ fn real_all_text_xof_files_parse_and_extract() {
     assert_eq!(text_files, 39, "gadat*.pak 里的 xof 0303txt 数（docs/179 侦察为 39）");
     assert_eq!(with_mesh, 39, "39 个文本 hk 盒都应能提取出网格");
 }
+
+#[test]
+fn real_effect_meshes_and_texture_load_with_placeholder_frames_ignored() {
+    let Some(dat) = Dat::open() else {
+        eprintln!("跳过：没有真实数据目录");
+        return;
+    };
+    // 真实 CEffect 网格：oe130A01.mox → oe130A01_0.x（3 张交叉 quad，12 顶点 / 6 三角），
+    // 占位全零 FrameTransformMatrix 必须被忽略，否则顶点全被压到原点。
+    let x = dat.must("oe130A01_0.x");
+    let fx = fmt_x::load_static_x_effect(&x).expect("oe130A01_0.x effect 加载");
+    assert_eq!(fx.summary.mesh_count, 1);
+    assert_eq!(fx.summary.vertex_count, 12);
+    assert_eq!(fx.summary.face_count, 6);
+    assert_eq!(fx.summary.triangle_count, 6);
+    assert_eq!(fx.summary.textures, vec!["oe130U00.bmp".to_string()]);
+    assert_eq!(fx.parts.len(), 1);
+    let part = &fx.parts[0];
+    assert_eq!(part.positions.len(), 18, "6 三角展开 18 角顶点");
+    assert_eq!(part.indices, (0..18).collect::<Vec<u32>>());
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    for p in &part.positions {
+        for a in 0..3 {
+            mn[a] = mn[a].min(p[a]);
+            mx[a] = mx[a].max(p[a]);
+        }
+    }
+    for a in 0..3 {
+        assert!((mn[a] + 10.5).abs() < 1e-4, "min[{a}]={}", mn[a]);
+        assert!((mx[a] - 10.5).abs() < 1e-4, "max[{a}]={}", mx[a]);
+    }
+    assert!(part.positions.iter().all(|p| p.iter().all(|v| v.is_finite())));
+    // 普通 load_static_x 仍会被占位矩阵压成 0（证明 effect 加载器是必要的，而非改了普通语义）。
+    let collapsed = load_static_x(&x).expect("普通提取仍可解析");
+    assert!(
+        collapsed.parts[0].positions.iter().all(|p| p.iter().all(|v| *v == 0.0)),
+        "普通 load_static_x 应照旧应用占位矩阵"
+    );
+    // 真实贴图 24bpp BMP 128×128。
+    let bmp = decode_bmp(&dat.must("oe130U00.bmp")).expect("oe130U00.bmp 解码");
+    assert_eq!((bmp.width, bmp.height), (128, 128));
+    // 真实命中特效 oe521A01_0.x：3 个 quad（每 quad 2 三角）、非零帧矩阵原样生效，320 半边。
+    let hit = fmt_x::load_static_x_effect(&dat.must("oe521A01_0.x")).expect("oe521A01_0.x effect 加载");
+    assert_eq!(hit.summary.mesh_count, 3);
+    assert_eq!(hit.summary.triangle_count, 6);
+    assert!(hit.parts.len() >= 1, "按材质/帧拆分后有 part");
+    let hit_bmp = decode_bmp(&dat.must("oe521U00.bmp")).expect("oe521U00.bmp 解码");
+    assert_eq!((hit_bmp.width, hit_bmp.height), (128, 128));
+    assert_eq!(hit.parts.iter().map(|p| p.texture.as_deref()).collect::<Vec<_>>(), vec![Some("oe521U00.bmp"); hit.parts.len()]);
+    // mox schema：oe130A01 / oe521A01 的 [Mesh] #0 分别是上面的 .x。
+    let m = parse_mox(&dat.must("oe130A01.mox")).expect("oe130A01.mox");
+    assert_eq!(m.mesh_names, vec!["oe130A01_0.x".to_string()]);
+    assert_eq!(m.description.light, 0, "CEffect 关闭 D3D 光照（加法发光）");
+    assert_eq!(m.motion_count, 1);
+    let m521 = parse_mox(&dat.must("oe521A01.mox")).expect("oe521A01.mox");
+    assert_eq!(m521.mesh_names, vec!["oe521A01_0.x".to_string()]);
+    assert_eq!(m521.description.light, 0);
+}

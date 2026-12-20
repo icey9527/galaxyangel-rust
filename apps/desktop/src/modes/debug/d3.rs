@@ -506,6 +506,7 @@ impl Scene3d {
                         ambient: [1.0, 1.0, 1.0],
                         shininess: part.material.power,
                         lighting: mox.description.light != 0,
+                        additive: false,
                     },
                     world,
                 });
