@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""SLG M2 第三轮光束切片真机自测/回归（docs/193、docs/194）。
+
+用 release exe 真窗 + 真 3D/HUD 跑三条路线，解析日志并比对截图哈希：
+  1) beamtest（--expect any，max-frames 320）：UN1002 槽0发射→1.0s 第二笔燃料→3.0s 飞行命中→
+     debug 压 MU103 到 1 HP 让占位战局自然收尾 code=7（GameOver）。
+  2) 默认 0111（--expect advance）：MU101 出生距离 >10000 零输出，M1 占位全歼 EF → Advance；
+     截图应与 docs/190/191/192 基线逐字节一致（零回归）。
+  3) 0121（--expect result）：结算路线 PASS。
+
+运行：`F:\python311\python.exe tools\verify\check_slg_m2_beam.py`（先构建 release）。
+日志与截图写到 `_tmp/m2_selftest/`；退出码 0=全部通过。
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+EXE = ROOT / "target" / "release" / "desktop.exe"
+OUT = ROOT / "_tmp" / "m2_selftest"
+SAVE_DIR = os.environ.get("GA_SAVE_DIR", r"D:\ga")
+
+FAILS: list[str] = []
+PASSES: list[str] = []
+
+
+def must(cond: bool, msg: str) -> None:
+    if cond:
+        PASSES.append(msg)
+    else:
+        FAILS.append(msg)
+        print(f"  [FAIL] {msg}")
+
+
+def run_case(name: str, args: list[str]) -> tuple[int, str, dict[str, str]]:
+    shots = OUT / name
+    if shots.exists():
+        shutil.rmtree(shots)
+    shots.mkdir(parents=True)
+    env = os.environ.copy()
+    env["GA_SAVE_DIR"] = SAVE_DIR
+    env["GA_SHOT_DIR"] = str(shots)
+    env["PYTHONIOENCODING"] = "utf-8"
+    p = subprocess.run(
+        [str(EXE), *args],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+    log = p.stdout + "\n" + p.stderr
+    (OUT / f"{name}.log").write_text(log, encoding="utf-8")
+    digests: dict[str, str] = {}
+    for f in sorted(shots.glob("*.png")):
+        digests[f.name] = hashlib.sha256(f.read_bytes()).hexdigest()[:16].upper()
+    return p.returncode, log, digests
+
+
+def expect_hash(digests: dict[str, str], name: str, want: str) -> None:
+    got = digests.get(name)
+    must(got == want, f"{name} 哈希={got}（期望 {want}）")
+
+
+def main() -> int:
+    if not EXE.is_file():
+        print(f"缺少 release exe：{EXE}")
+        return 2
+    if OUT.exists():
+        shutil.rmtree(OUT)
+    OUT.mkdir(parents=True)
+    print(f"exe={EXE}\nsha256={hashlib.sha256(EXE.read_bytes()).hexdigest()}\nlogs={OUT}")
+
+    # ---------- 1) beamtest ----------
+    print("\n[1/3] beamtest（UN1002 槽0 飞行门控延迟命中 + debug 收尾）")
+    rc, log, h = run_case(
+        "beam",
+        [
+            "--debug", "slg", "--payload", "0x0111", "--auto", "confirm",
+            "--expect", "any", "--cam-script", "beamtest", "--max-frames", "320",
+        ],
+    )
+    must(rc == 0, f"beamtest 退出码={rc}（期望 0）")
+    must("PASS outcome=Some(GameOver)" in log, "beamtest 沙箱 PASS outcome=GameOver")
+    must("判定 code=7" in log, "占位战局自然判负 code=7")
+    for needle in [
+        "把 MU101 放到 MU201 旁 1500 处",
+        "HP 5000→205000",
+        "受保护单位 MU103 HP 30000→91000",
+        "仅 MU101 下令攻击 MU201",
+        "光束槽0发射（sub_451E30）",
+        "预计命中伤害 raw=13999.99976→13999",
+        "飞行满 Q+760×0.001=3.000s 才结算",
+        "开火持续 1.007s > Q+764 1.000s 结束（sub_4520C0）：再扣燃料 9200 → 8400（本发两笔共 1600）",
+        "光束槽0命中 MU201「巴莫尔级巡洋舰」：HP 30000→16001，伤害 13999",
+        "飞行3.007s≥Q+760×0.001 3.000s",
+        "真实命中已取证；受保护 MU103 HP 91000→1",
+    ]:
+        must(needle in log, f"beamtest 日志含：{needle}")
+    must(log.count("光束槽0命中 MU201「巴莫尔级巡洋舰」") == 1, "光束槽0 命中只结算一次")
+    must("燃料→9200" in log, "开火首笔燃料 10000→9200")
+    expect_hash(h, "slg_0111_01_waiting.png", "2855866790A157BE")
+    expect_hash(h, "slg_0111_02_after_command.png", "F0C52D41506E7B03")
+    expect_hash(h, "slg_0111_03_mid.png", "15346B5389B74806")
+
+    # ---------- 2) 默认 0111 ----------
+    print("\n[2/3] 默认 0111（--expect advance；MU101 出生距离 >10000 零输出）")
+    rc, log, h = run_case(
+        "default",
+        ["--debug", "slg", "--payload", "0x0111", "--auto", "confirm", "--expect", "advance"],
+    )
+    must(rc == 0, f"默认 0111 退出码={rc}（期望 0）")
+    must("PASS outcome=Some(Advance)" in log, "默认 0111 PASS outcome=Advance")
+    must("判定 code=1" in log, "默认 0111 判定 code=1（全歼 EF）")
+    must("[M2-0x1002" not in log, "默认 0111 日志无 [M2-0x1002]（零输出）")
+    expect_hash(h, "slg_0111_01_waiting.png", "2855866790A157BE")
+    expect_hash(h, "slg_0111_02_after_command.png", "A1875598C21520CE")
+    expect_hash(h, "slg_0111_03_mid.png", "F23BD67F4A371EFD")
+    expect_hash(h, "slg_0111_04_verdict.png", "5A464C40677A9D19")
+
+    # ---------- 3) 0121 result ----------
+    print("\n[3/3] 0121 result 回归")
+    rc, log, h = run_case(
+        "result0121",
+        ["--debug", "slg", "--payload", "0x0121", "--auto", "confirm", "--expect", "result"],
+    )
+    must(rc == 0, f"0121 退出码={rc}（期望 0）")
+    must("PASS outcome=Some(Result)" in log, "0121 PASS outcome=Result")
+    expect_hash(h, "slg_0121_result_01_resting.png", "378EA9AF25553C8D")
+
+    print(f"\n通过断言 {len(PASSES)}，失败 {len(FAILS)}")
+    if FAILS:
+        for f in FAILS:
+            print(f"  ✗ {f}")
+        return 1
+    print("✅ SLG M2 beam 自测/回归全部通过")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
