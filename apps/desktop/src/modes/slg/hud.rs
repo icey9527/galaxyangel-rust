@@ -391,6 +391,19 @@ pub(super) fn hp_icon_state(hp: i64, max_hp: i64) -> u8 {
     }
 }
 
+/// docs/209：`.rat` 闪烁层显示条件（`sub_46E940` L76262-76335），返回 `(pgured低血红闪, pgumax满SP绿闪)`：
+/// - 红 `pgured{i}`：占用槽 `HP/maxHP ≤ 0.25`（`max_hp<=0` 时按原版除零对应的“比值无效”→ 本实现按 0 处理 → 显示；
+///   阵亡 HP=0 → 0≤0.25 同样显示）；
+/// - 绿 `pgumax{i}`：仅 `slot>0`（槽0 无 pgumax0）且 `SP ≥ 100`；
+/// - `slot≥6` 一律不显示。
+pub(super) fn rat_visibility(slot: usize, hp: i64, max_hp: i64, sp: i64) -> (bool, bool) {
+    if slot >= 6 {
+        return (false, false);
+    }
+    let ratio = if max_hp > 0 { hp as f64 / max_hp as f64 } else { 0.0 };
+    (ratio <= 0.25, slot > 0 && sp >= 100)
+}
+
 /// docs/205：ShortCut 左列 PrimeObj 细条输入（原版 `sub_46FBC0` L76650-76831）：
 /// 单位当前 hp/max_hp/fuel/max_fuel/sp 与三条 HUD 光环条计数 `+844/+848/+852`
 /// （本实现 `Unit.halo_hp/halo_fuel/halo_sp`，初始=当前值，每 tick 向当前值按 `(diff*dt*4)` 衰减）。
@@ -653,5 +666,20 @@ mod tests {
             assert_eq!((q.dest.w, q.dest.h), (22, 22), "pgumax stretch100%");
             assert_eq!((q.dest.x, q.dest.y), (18, 323 + 30 * (i as i32 - 1)), "pt=(18,{})", 323 + 30 * (i - 1));
         }
+    }
+
+    #[test]
+    fn rat_visibility_matches_sub_46e940_thresholds_and_slot0_rule() {
+        // 红：HP/maxHP ≤ 0.25（含 0.25 边界与阵亡 0）；>0.25 不红。
+        assert_eq!(rat_visibility(0, 1750, 7000, 0), (true, false), "0.25 → 红");
+        assert_eq!(rat_visibility(0, 1751, 7000, 0), (false, false), "0.25014 → 不红");
+        assert_eq!(rat_visibility(0, 3500, 7000, 0), (false, false), "0.5 → 不红（_1 中血）");
+        assert_eq!(rat_visibility(2, 0, 12000, 0), (true, false), "阵亡 HP=0 → 红闪（原版 r=0≤0.25）");
+        assert_eq!(rat_visibility(2, 30000, 0, 0), (true, false), "max_hp=0 比值按 0 → 红闪");
+        assert_eq!(rat_visibility(3, 7000, 7000, 100), (false, true), "HP 满不红，SP=100 → 绿");
+        assert_eq!(rat_visibility(1, 5000, 5000, 99), (false, false), "SP=99 → 不绿");
+        assert_eq!(rat_visibility(0, 7000, 7000, 100), (false, false), "槽0 无 pgumax0 → 永不绿");
+        assert_eq!(rat_visibility(6, 0, 100, 100), (false, false), "超过 6 槽不显示");
+        assert_eq!(rat_visibility(1, 1000, 5000, 100), (true, true), "低血 + 满SP 可同时触发（绿盖红）");
     }
 }

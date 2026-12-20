@@ -459,15 +459,15 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
     let rat_tick = scene.hud_rat_tick();
     let mut rat_layers: Vec<(u32, usize, &super::hud::HudRat, rt_rat_scene::SceneQuad)> = Vec::new();
     for (slot, u) in slot_bars.iter().enumerate().take(aw_slots) {
-        let hp_ratio = if u.max_hp > 0 { u.hp as f64 / u.max_hp as f64 } else { 0.0 };
-        if hp_ratio <= 0.25 {
+        let (show_red, show_green) = super::hud::rat_visibility(slot, u.hp, u.max_hp, u.sp);
+        if show_red {
             if let Some(Some(rat)) = hud.rats_red.get(slot) {
                 if let Some(q) = rat.plan_quad(rat_tick) {
                     rat_layers.push((rat.rat.priority, slot, rat, q));
                 }
             }
         }
-        if slot > 0 && u.sp >= 100 {
+        if show_green {
             if let Some(Some(rat)) = hud.rats_green.get(slot) {
                 if let Some(q) = rat.plan_quad(rat_tick) {
                     rat_layers.push((rat.rat.priority, 10 + slot, rat, q));
