@@ -65,6 +65,6 @@ pub use mox::{
 };
 pub use xof::{
     extract_animated_mesh, extract_static_mesh, load_static_x, load_static_x_animated,
-    load_static_x_effect, parse_xof, XAnimatedMesh, XFile, XMaterial, XMeshPart, XMeshSummary,
-    XNode, XStaticMesh, XValue,
+    load_static_x_effect, load_static_x_with_skeleton, parse_xof, XAnimatedMesh, XFile, XMaterial,
+    XMeshPart, XMeshSummary, XNode, XStaticMesh, XValue,
 };

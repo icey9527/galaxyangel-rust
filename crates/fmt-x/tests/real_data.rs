@@ -4,7 +4,7 @@
 use fmt_hub::{data_dir, HubArchive};
 use fmt_x::{
     decode_bmp, decode_dds, extract_frame_worlds, extract_static_mesh, load_static_x, parse_mox,
-    parse_xof, XFrameWorld, XValue,
+    load_static_x_with_skeleton, parse_xof, XFrameWorld, XValue,
 };
 
 struct Dat {
@@ -1409,4 +1409,177 @@ fn real_oe050_kill_explosion_meshes_and_particle_atlas_parse() {
     // 公告板 mox 保持 atlas=None（不影响已有 ob20A/ob60A 语义）。
     assert!(parse_mox(&dat.must("ob20A.mox")).expect("ob20A").particle_atlas.is_none());
     assert!(parse_mox(&dat.must("ob60A.mox")).expect("ob60A").particle_atlas.is_none());
+}
+
+/// docs/228：mox `[Mesh] #Frame` 骨架（`*_frame.x`）合并。真实 ou05A_0.x 的 3 个子网格 Frame
+/// 都是单位阵（只读它会把两门 laser 画在舰体原点）；ou05A_frame.x 把 ou05_laser_1/2 放在
+/// ou05_Turret_05/06 下（局部平移 −15.525/−6.775/−4.075 与 +15.45/−6.775/−4.075）。
+fn part_bounds(p: &fmt_x::XMeshPart) -> ([f32; 3], [f32; 3]) {
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    for v in &p.positions {
+        for k in 0..3 {
+            mn[k] = mn[k].min(v[k]);
+            mx[k] = mx[k].max(v[k]);
+        }
+    }
+    (mn, mx)
+}
+
+fn bounds_center(p: &fmt_x::XMeshPart) -> [f32; 3] {
+    let (mn, mx) = part_bounds(p);
+    [(mn[0] + mx[0]) * 0.5, (mn[1] + mx[1]) * 0.5, (mn[2] + mx[2]) * 0.5]
+}
+
+/// 骨架世界矩阵 = identity 时，合并结果应与旧 `load_static_x` 一致：拓扑/材质/位置逐位相同；
+/// 法线在合并路径里多了一次「逆转置方向 + 归一化」（identity 下只差末位 ULP），按 1e-5 比较。
+fn assert_identity_skeleton_matches_plain(a: &fmt_x::XStaticMesh, b: &fmt_x::XStaticMesh, what: &str) {
+    assert_eq!(a.summary, b.summary, "{what}: summary");
+    assert_eq!(a.parts.len(), b.parts.len(), "{what}: parts");
+    for (i, (pa, pb)) in a.parts.iter().zip(&b.parts).enumerate() {
+        assert_eq!(pa.mesh_name, pb.mesh_name, "{what}[{i}]: mesh_name");
+        assert_eq!(pa.material_index, pb.material_index, "{what}[{i}]: material_index");
+        assert_eq!(pa.material, pb.material, "{what}[{i}]: material");
+        assert_eq!(pa.texture, pb.texture, "{what}[{i}]: texture");
+        assert_eq!(pa.indices, pb.indices, "{what}[{i}]: indices");
+        assert_eq!(pa.positions, pb.positions, "{what}[{i}]: positions 应逐位相同（identity 骨架）");
+        assert_eq!(pa.uvs, pb.uvs, "{what}[{i}]: uvs");
+        for (k, (na, nb)) in pa.normals.iter().zip(&pb.normals).enumerate() {
+            for c in 0..3 {
+                assert!((na[c] - nb[c]).abs() < 1e-5, "{what}[{i}] normal[{k}][{c}]: {na:?} vs {nb:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn real_ou05a_laser_submeshes_follow_frame_skeleton_turret_05_06() {
+    let Some(dat) = Dat::open() else {
+        eprintln!("跳过：没有真实数据目录");
+        return;
+    };
+    let mesh = dat.must("ou05A_0.x");
+    let skel = dat.must("ou05A_frame.x");
+    // 旧路径（只烘焙 mesh x 自己的 Frame 矩阵）：3 个顶层 Frame 全是单位阵 → 两门 laser 中心都在原点。
+    let plain = load_static_x(&mesh).expect("ou05A_0.x");
+    let plain_lasers: Vec<_> = plain
+        .parts
+        .iter()
+        .filter(|p| p.mesh_name.as_deref() == Some("ou05U_laser"))
+        .collect();
+    assert_eq!(plain_lasers.len(), 2, "ou05U_laser 两个 part（laser_1/2）");
+    for p in &plain_lasers {
+        let c = bounds_center(p);
+        assert!(c[0].abs() < 0.05 && c[1].abs() < 0.05, "旧路径 laser 中心在原点附近：{c:?}");
+        assert!((c[2] + 7.0).abs() < 0.2, "旧路径 laser 局部 z 中心 ≈ −7：{c:?}");
+    }
+    // 骨架合并：laser_1 → ou05_Turret_05 (−15.525,−6.775,−4.075)，laser_2 → ou05_Turret_06 (+15.45,…)。
+    let merged = load_static_x_with_skeleton(&mesh, &skel).expect("ou05A_0.x + ou05A_frame.x");
+    assert_eq!(merged.parts.len(), plain.parts.len(), "part 数不变");
+    assert_eq!(merged.summary, plain.summary, "拓扑/材质摘要不变");
+    let body = merged
+        .parts
+        .iter()
+        .find(|p| p.mesh_name.as_deref() == Some("ou05U_body"))
+        .expect("body part");
+    let (bmn, bmx) = part_bounds(body);
+    assert!((bmn[0] + 15.52).abs() < 0.05 && (bmx[0] - 15.52).abs() < 0.05, "body 在原点不受影响：{bmn:?}..{bmx:?}");
+    let mut laser_centers: Vec<[f32; 3]> = merged
+        .parts
+        .iter()
+        .filter(|p| p.mesh_name.as_deref() == Some("ou05U_laser"))
+        .map(bounds_center)
+        .collect();
+    laser_centers.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap());
+    assert_eq!(laser_centers.len(), 2);
+    let want = [[-15.525, -6.775, -4.075 - 7.0], [15.45, -6.775, -4.075 - 7.0]];
+    for (i, c) in laser_centers.iter().enumerate() {
+        for k in 0..3 {
+            assert!(
+                (c[k] - want[i][k]).abs() < 0.1,
+                "laser[{i}] 中心 {c:?} 应在 Turret_05/06 世界位置 {want:?}"
+            );
+        }
+    }
+    // 法线随骨架（这里只有平移）保持归一、方向不变。
+    for p in merged.parts.iter().filter(|p| p.mesh_name.as_deref() == Some("ou05U_laser")) {
+        for n in &p.normals {
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            assert!((len - 1.0).abs() < 1e-4, "法线未归一：{n:?} len={len}");
+        }
+    }
+    // 骨架里找不到同名 Frame → 明确报错（调用方据此回退旧静态路径，不静默画到原点）。
+    let err = load_static_x_with_skeleton(&mesh, &dat.must("ou02A_frame.x")).expect_err("错骨架应报错");
+    assert!(err.to_string().contains("ou05_body"), "错误信息应指出缺失 Frame：{err}");
+}
+
+#[test]
+fn real_units_place_cannon_submeshes_on_skeleton_turrets_and_identity_units_match_old() {
+    let Some(dat) = Dat::open() else {
+        eprintln!("跳过：没有真实数据目录");
+        return;
+    };
+    // ou17A：cannon_1/2 在 ou17_Turret_01 (0,12.3,126.22) / ou17_Turret_02 (0,−20.8,143.19) 下，
+    // Turret_02 带 180° 绕 Z 旋转（cannon 局部 +y 变世界 −y）。
+    let mesh = dat.must("ou17A_0.x");
+    let plain = load_static_x(&mesh).expect("ou17A_0.x");
+    let merged = load_static_x_with_skeleton(&mesh, &dat.must("ou17A_frame.x")).expect("ou17A 骨架");
+    let old_cannons: Vec<_> = plain
+        .parts
+        .iter()
+        .filter(|p| p.mesh_name.as_deref() == Some("ou17U_cannon"))
+        .map(bounds_center)
+        .collect();
+    assert_eq!(old_cannons.len(), 2);
+    for c in &old_cannons {
+        assert!(c[2] < 12.0, "旧路径 cannon 中心应在原点附近（z≈7.8）：{c:?}");
+    }
+    let mut new_cannons: Vec<_> = merged
+        .parts
+        .iter()
+        .filter(|p| p.mesh_name.as_deref() == Some("ou17U_cannon"))
+        .map(bounds_center)
+        .collect();
+    new_cannons.sort_by(|a, b| a[1].partial_cmp(&b[1]).unwrap());
+    // cannon_2（y≈−24.84）排前；cannon_1（y≈16.34）排后；两者 z 均在 126..152。
+    assert!((new_cannons[0][0] + 0.114).abs() < 0.1, "cannon_2 x≈−0.114：{:?}", new_cannons[0]);
+    assert!((new_cannons[0][1] + 24.843).abs() < 0.1, "cannon_2 世界 y≈−24.843（180° 旋转后）：{:?}", new_cannons[0]);
+    assert!((new_cannons[0][2] - 150.964).abs() < 0.1, "cannon_2 z≈150.964：{:?}", new_cannons[0]);
+    assert!((new_cannons[1][0] - 0.114).abs() < 0.1, "cannon_1 x≈0.114：{:?}", new_cannons[1]);
+    assert!((new_cannons[1][1] - 16.343).abs() < 0.1, "cannon_1 世界 y≈16.343：{:?}", new_cannons[1]);
+    assert!((new_cannons[1][2] - 133.994).abs() < 0.1, "cannon_1 z≈133.994：{:?}", new_cannons[1]);
+    // 机炮法线经 180° 旋转后仍归一；body 仍按原状在原点。
+    for p in merged.parts.iter().filter(|p| p.mesh_name.as_deref() == Some("ou17U_cannon")) {
+        for n in &p.normals {
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            assert!((len - 1.0).abs() < 1e-4, "法线未归一：{n:?} len={len}");
+        }
+    }
+    // ou22A：左右 cannon 带 ±90° 绕 Z 旋转（局部 y 中心 4 → 世界 x 中心 ±56），世界平移 ±52。
+    let m22 = load_static_x_with_skeleton(&dat.must("ou22A_0.x"), &dat.must("ou22A_frame.x")).expect("ou22A 骨架");
+    let mut c22: Vec<_> = m22
+        .parts
+        .iter()
+        .filter(|p| p.mesh_name.as_deref() == Some("ou22U_cannon"))
+        .map(bounds_center)
+        .collect();
+    c22.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap());
+    assert_eq!(c22.len(), 2);
+    assert!((c22[0][0] + 56.0).abs() < 0.15, "ou22 cannon_2 世界 x≈−56：{:?}", c22[0]);
+    assert!((c22[1][0] - 56.0).abs() < 0.15, "ou22 cannon_1 世界 x≈+56：{:?}", c22[1]);
+    assert!((c22[0][2] - 10.0).abs() < 0.15 && (c22[1][2] - 10.0).abs() < 0.15, "cannon 世界 z≈10：{c22:?}");
+    // 单网格单位 ou02A：骨架里唯一 mesh Frame（ou02）世界矩阵为单位阵 → 与旧 load_static_x 完全一致。
+    let a2 = load_static_x(&dat.must("ou02A_0.x")).expect("ou02A_0.x");
+    let b2 = load_static_x_with_skeleton(&dat.must("ou02A_0.x"), &dat.must("ou02A_frame.x")).expect("ou02A 骨架");
+    assert_identity_skeleton_matches_plain(&a2, &b2, "ou02A");
+    // 小行星（ob80A/81A/82A）骨架也是 identity → 合并后与旧结果一致，不影响默认小行星画面。
+    let a80 = load_static_x(&dat.must("ob80A_0.x")).expect("ob80A_0.x");
+    let b80 = load_static_x_with_skeleton(&dat.must("ob80A_0.x"), &dat.must("ob80A_frame.x")).expect("ob80A 骨架");
+    assert_identity_skeleton_matches_plain(&a80, &b80, "ob80A");
+    // 多子网格单位都能合并（不报缺 Frame）。
+    for stem in ["ou34A", "ou36A", "ou39A"] {
+        let m = load_static_x_with_skeleton(&dat.must(&format!("{stem}_0.x")), &dat.must(&format!("{stem}_frame.x")))
+            .unwrap_or_else(|e| panic!("{stem} 骨架合并失败：{e}"));
+        assert!(!m.parts.is_empty(), "{stem} 有 part");
+    }
 }

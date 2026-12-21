@@ -1102,6 +1102,72 @@ pub fn load_static_x_animated(bytes: &[u8]) -> Result<XAnimatedMesh, XError> {
     extract_animated_mesh(&file)
 }
 
+/// 用 `.mox [Mesh] #Frame` 指向的**骨架** `.x`（`*_frame.x`）摆放 mesh `.x` 的局部几何（docs/228）。
+///
+/// 原版 Iks3DGrp mox 加载（`sub_1000FFF0`）先加载 `[Mesh] #Frame` 建 Frame 层级，再把每个 mesh `.x`
+/// 挂到同名 `Frame` 上。真实舰船 `ouXXA_0.x` 的子网格 Frame 往往只是单位阵：如 `ou05_laser_1/2`
+/// 本身平移为 0，真实位置在 `ou05A_frame.x` 的 `ou05_Turret_05/06` 父 Frame 下；
+/// `ou17_cannon_1/2`、`ou22_cannon_1/2`、`ou34_*` 等同理（还有旋转）。只读 mesh `.x` 会把炮塔/
+/// 激光器画在舰体原点，本函数按骨架世界矩阵把它们放回真实位置：
+///
+/// 1. [`extract_frame_worlds`](crate::extract_frame_worlds) 取骨架里每个 `Frame` 的世界矩阵；
+/// 2. 把 mesh `.x` 的 `FrameTransformMatrix` 全部重置为单位阵后取局部几何 + 每 part 的所属 Frame 名
+///    （同 [`load_static_x_animated`]）；
+/// 3. 每个 part 乘所属 Frame 的骨架世界矩阵（顶点 `p' = p·M`；法线按逆转置方向归一化）。
+///
+/// 任一 part 的 Frame 为匿名或在骨架里找不到 → `XError`（由调用方回退 [`load_static_x`]，不静默
+/// 画错位置）。骨架文件解析失败同样返回 `XError`。Frame 名按去首尾空白后的原名精确匹配，精确
+/// 找不到时再按 ASCII 大小写不敏感匹配一次。
+pub fn load_static_x_with_skeleton(
+    mesh_bytes: &[u8],
+    skeleton_bytes: &[u8],
+) -> Result<XStaticMesh, XError> {
+    let skeleton = parse_xof(skeleton_bytes)?;
+    let worlds = crate::frames::extract_frame_worlds(&skeleton)?;
+    let mut by_name: std::collections::HashMap<String, Mat> = std::collections::HashMap::new();
+    for w in worlds {
+        let Some(name) = w.name else { continue };
+        let key = name.trim().to_owned();
+        if !key.is_empty() {
+            by_name.entry(key).or_insert(Mat(w.matrix));
+        }
+    }
+    let mut mesh_file = parse_xof(mesh_bytes)?;
+    reset_all_frame_matrices(&mut mesh_file.nodes);
+    let animated = extract_animated_mesh(&mesh_file)?;
+    let mut mesh = animated.mesh;
+    for (i, part) in mesh.parts.iter_mut().enumerate() {
+        let frame = animated
+            .part_frames
+            .get(i)
+            .map(|s| s.trim())
+            .unwrap_or("");
+        if frame.is_empty() {
+            return Err(XError::new(format!(
+                "mesh part[{i}] 不属于任何有名字的 Frame，无法用骨架摆放"
+            )));
+        }
+        let world = by_name.get(frame).copied().or_else(|| {
+            by_name
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(frame))
+                .map(|(_, m)| *m)
+        });
+        let Some(world) = world else {
+            return Err(XError::new(format!(
+                "mesh part[{i}] 的 Frame {frame:?} 不在骨架里（无法用骨架摆放）"
+            )));
+        };
+        for p in &mut part.positions {
+            *p = world.point(*p);
+        }
+        for n in &mut part.normals {
+            *n = normalize(world.normal_dir(*n));
+        }
+    }
+    Ok(mesh)
+}
+
 /// 把树里所有 `FrameTransformMatrix` 的 16 个 float 重置为单位阵（motion 播放的局部空间）。
 fn reset_all_frame_matrices(nodes: &mut [XNode]) {
     fn walk(node: &mut XNode) {

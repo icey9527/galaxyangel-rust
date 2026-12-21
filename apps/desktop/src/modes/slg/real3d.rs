@@ -39,6 +39,11 @@ struct ModelCpu {
     /// 真实 motion 关键帧（仅当 `*_motion_0.x` 解析成功且每个 part 都绑定到同 Frame 的
     /// `Animation` 时 = Some；否则 None → 走既有静态首帧绘制，docs/223）。
     motion: Option<ModelMotion>,
+    /// 单位/小行星模型使用的真实骨架（`.mox [Mesh] #Frame` → `*_frame.x`，docs/228）：
+    /// Some(骨架文件名) 表示 parts 的局部几何已按该骨架的 Frame 世界矩阵摆放
+    /// （原版 Iks3DGrp mox 加载先读 #Frame 建 Frame 层级、再把 mesh `.x` 挂到同名 Frame）。
+    /// FX 模型（effect=true）不参与骨架合并 → None。
+    skeleton: Option<String>,
 }
 
 /// 一个真实 FX 模型的 motion 播放数据（`*_motion_0.x` 的 `AnimationSet`；docs/223）。
@@ -1556,13 +1561,44 @@ fn load_model(
         .ok_or_else(|| format!("{mox_name} 没有 [Mesh] 项"))?
         .clone();
     let x_bytes = assets.read_path(&mesh_file).map_err(|e| format!("读不到 {mesh_file}：{e}"))?;
+    let mut skeleton_used: Option<String> = None;
     let xm = if effect {
         // 真实 CEffect `.x` 的 FrameTransformMatrix 可能是全零占位（见 fmt_x::load_static_x_effect）。
         fmt_x::load_static_x_effect(&x_bytes)
+            .map_err(|e| format!("解析 {mesh_file} 失败：{e}"))?
     } else {
-        fmt_x::load_static_x(&x_bytes)
-    }
-    .map_err(|e| format!("解析 {mesh_file} 失败：{e}"))?;
+        // docs/228：真实单位 mox 的 `[Mesh] #Frame` 指向 `*_frame.x` 骨架；mesh `.x` 里的子网格
+        // Frame 往往只是单位阵（炮塔/激光器靠骨架父 Frame 的平移+旋转定位，如 ou05A 的
+        // ou05_laser_1/2 在 ou05_Turret_05/06 下、ou17A/ou36A/ou22A 的 cannon 在 Turret 下）。
+        // 原版 Iks3DGrp sub_1000FFF0 先加载 #Frame 建骨架，再把 mesh `.x` 挂到同名 Frame 上；
+        // 这里按骨架世界矩阵摆放局部几何。骨架缺失/解析失败/有 part 的 Frame 不在骨架里 →
+        // 记 warning 并回退旧 `load_static_x`（只烘焙 mesh `.x` 自己的 Frame 矩阵）。
+        if let Some(frame_file) = mox
+            .frame_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("NULL"))
+        {
+            match assets.read_path(frame_file).map_err(|e| format!("读不到 {frame_file}：{e}")).and_then(
+                |frame_bytes| {
+                    fmt_x::load_static_x_with_skeleton(&x_bytes, &frame_bytes)
+                        .map_err(|e| format!("{mesh_file} 按 {frame_file} 骨架摆放失败：{e}"))
+                },
+            ) {
+                Ok(m) => {
+                    skeleton_used = Some(frame_file.to_owned());
+                    m
+                }
+                Err(e) => {
+                    warnings.push(format!("{e}；回退 {mesh_file} 自身的 Frame 矩阵（静态）"));
+                    fmt_x::load_static_x(&x_bytes)
+                        .map_err(|e| format!("解析 {mesh_file} 失败：{e}"))?
+                }
+            }
+        } else {
+            fmt_x::load_static_x(&x_bytes).map_err(|e| format!("解析 {mesh_file} 失败：{e}"))?
+        }
+    };
     let mut parts = Vec::new();
     for (pi, part) in xm.parts.into_iter().enumerate() {
         if part.positions.is_empty() || part.indices.is_empty() {
@@ -1627,6 +1663,7 @@ fn load_model(
     Ok(ModelCpu {
         parts,
         motion: None,
+        skeleton: skeleton_used,
     })
 }
 
@@ -1997,6 +2034,7 @@ fn load_kill_fireball(
         fx_models.push(ModelCpu {
             parts: vec![part],
             motion: None,
+            skeleton: None,
         });
         frame_durations.push(fr.duration);
     }
@@ -2807,8 +2845,14 @@ impl SlgReal3d {
 
         let unit_instances = instances.iter().filter(|i| !i.is_background).count();
         let draws = models.iter().map(|m| m.parts.len()).sum::<usize>();
+        let skeleton_models = models.iter().filter(|m| m.skeleton.is_some()).count();
+        let skeleton_note = format!(
+            "模型骨架合并 {}/{}（mox [Mesh] #Frame → *_frame.x 的世界矩阵放置子网格：炮塔/激光器/机炮不再画在舰体原点；无骨架或任一 part 的 Frame 不在骨架里则回退静态矩阵，docs/228）",
+            skeleton_models,
+            models.len()
+        );
         let info = format!(
-            "真实 3D 已接：单位实例 {}（AW {} + EF {}），背景小行星 {} 实例（{} 组，aa 帧矩阵，未含随机缩放/公转），模型 {}，draws {}，展开顶点 {}，三角 {}；相机={}（eye=[{:.2},{:.2},{:.2}] target=[{:.2},{:.2},{:.2}] up=[{:.2},{:.2},{:.2}]，fovY={}° near={} far={}）；灯光方向=Light 帧世界矩阵第3行（L1=[{:.4},{:.4},{:.4}] L2=[{:.4},{:.4},{:.4}]）；{}；{}；M1 规则与占位 HUD 仍在（非 1:1）",
+            "真实 3D 已接：单位实例 {}（AW {} + EF {}），背景小行星 {} 实例（{} 组，aa 帧矩阵，未含随机缩放/公转），模型 {}，draws {}，展开顶点 {}，三角 {}；相机={}（eye=[{:.2},{:.2},{:.2}] target=[{:.2},{:.2},{:.2}] up=[{:.2},{:.2},{:.2}]，fovY={}° near={} far={}）；灯光方向=Light 帧世界矩阵第3行（L1=[{:.4},{:.4},{:.4}] L2=[{:.4},{:.4},{:.4}]）；{}；{}；{}；M1 规则与占位 HUD 仍在（非 1:1）",
             unit_instances,
             stage.aw_units.len(),
             stage.ef_units.len(),
@@ -2827,6 +2871,7 @@ impl SlgReal3d {
             lights[1].direction[0], lights[1].direction[1], lights[1].direction[2],
             space_note,
             fx_note,
+            skeleton_note,
         );
 
         Ok(Self {
@@ -5984,5 +6029,81 @@ mod tests {
         // ---- 默认空输入：零 FX 输入 → 空计划（默认 M1 局不提交任何 effect draw）。
         let rd = SlgReal3d::load_default(0x0111).expect("默认 3D");
         assert!(rd.plan_effect_draws(&[]).is_empty(), "默认空输入无 effect draw");
+    }
+
+    #[test]
+    fn real_unit_models_merge_mox_frame_skeleton_into_static_parts() {
+        // docs/228：默认局所有单位/小行星 mox 都带 `[Mesh] #Frame`；load_model 必须把 mesh `.x`
+        // 的局部几何按骨架世界矩阵摆放（炮塔/激光器/机炮不再画在舰体原点），默认模型计数不变。
+        let r = SlgReal3d::load_default(0x0111).expect("0111 默认 3D");
+        assert_eq!(r.models.len(), 10, "7 种单位 + 3 种小行星");
+        assert!(
+            r.models.iter().all(|m| m.skeleton.is_some()),
+            "0111 全部 10 个模型都应走 #Frame 骨架合并：{:?}",
+            r.models.iter().map(|m| &m.skeleton).collect::<Vec<_>>()
+        );
+        assert!(r.info.contains("模型骨架合并 10/10"), "info 应记录骨架合并：{}", r.info);
+        assert!(
+            !r.warnings.iter().any(|w| w.contains("骨架")),
+            "不应有骨架回退 warning：{:?}",
+            r.warnings
+        );
+        // UN1004（MU102，ou05A）：3 个 part，body 不动；两门 laser 中心在 Turret_05/06 下。
+        let mu102 = r.instances.iter().find(|i| !i.is_background && i.unit_id == "MU102").expect("MU102");
+        let m05 = &r.models[mu102.model];
+        assert_eq!(m05.skeleton.as_deref(), Some("ou05A_frame.x"));
+        assert_eq!(m05.parts.len(), 4, "ou05A: ou05U_body 按 2 个材质拆 2 part + laser_1 + laser_2");
+        let center = |p: &PartCpu| -> [f32; 3] {
+            let mut mn = [f32::INFINITY; 3];
+            let mut mx = [f32::NEG_INFINITY; 3];
+            for v in &p.vertices {
+                for k in 0..3 {
+                    mn[k] = mn[k].min(v.position[k]);
+                    mx[k] = mx[k].max(v.position[k]);
+                }
+            }
+            [(mn[0] + mx[0]) * 0.5, (mn[1] + mx[1]) * 0.5, (mn[2] + mx[2]) * 0.5]
+        };
+        let centers: Vec<[f32; 3]> = m05.parts.iter().map(center).collect();
+        let body: Vec<&[f32; 3]> = centers.iter().filter(|c| c[0].abs() < 10.0).collect();
+        assert_eq!(body.len(), 2, "body 两个 part 仍在原点附近：{centers:?}");
+        let (mut bx0, mut bx1) = (f32::INFINITY, f32::NEG_INFINITY);
+        for p in m05.parts.iter().filter(|p| center(p)[0].abs() < 10.0) {
+            for v in &p.vertices {
+                bx0 = bx0.min(v.position[0]);
+                bx1 = bx1.max(v.position[0]);
+            }
+        }
+        assert!((bx0 + 15.52).abs() < 0.05 && (bx1 - 15.52).abs() < 0.05, "body 宽度仍为 ±15.52（未被骨架挪动）：[{bx0},{bx1}]");
+        let mut lasers: Vec<[f32; 3]> = centers.iter().copied().filter(|c| c[0].abs() > 10.0).collect();
+        lasers.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap());
+        assert_eq!(lasers.len(), 2, "两门 laser part 应离开原点：{centers:?}");
+        assert!(
+            (lasers[0][0] + 15.525).abs() < 0.05 && (lasers[0][1] + 6.776).abs() < 0.05 && (lasers[0][2] + 11.075).abs() < 0.05,
+            "laser_1 中心≈(−15.525,−6.776,−11.075)：{:?}",
+            lasers[0]
+        );
+        assert!(
+            (lasers[1][0] - 15.45).abs() < 0.05 && (lasers[1][1] + 6.776).abs() < 0.05 && (lasers[1][2] + 11.075).abs() < 0.05,
+            "laser_2 中心≈(15.45,−6.776,−11.075)：{:?}",
+            lasers[1]
+        );
+        // UN1530（MU103，ou17A）：两门机炮在 Turret_01/02 下（世界 z≈134 / 151），不再是原点附近。
+        let mu103 = r.instances.iter().find(|i| !i.is_background && i.unit_id == "MU103").expect("MU103");
+        let m17 = &r.models[mu103.model];
+        assert_eq!(m17.skeleton.as_deref(), Some("ou17A_frame.x"));
+        let mut cannon_z: Vec<f32> = m17.parts.iter().map(|p| center(p)[2]).collect();
+        cannon_z.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!(cannon_z.iter().any(|z| (z - 133.994).abs() < 0.1), "ou17A 机炮之一 z≈133.994：{cannon_z:?}");
+        assert!(cannon_z.iter().any(|z| (z - 150.964).abs() < 0.1), "ou17A 另一机炮 z≈150.964：{cannon_z:?}");
+        assert!(!cannon_z.iter().any(|z| z.abs() < 20.0), "不应再有画在原点附近的机炮 part：{cannon_z:?}");
+        // 0121：14 个模型（11 单位 + 3 小行星）全部走骨架；UN1004 在 0121 为 MU104（GA004）。
+        let r2 = SlgReal3d::load_default(0x0121).expect("0121 默认 3D");
+        assert_eq!(r2.models.len(), 14);
+        assert!(r2.models.iter().all(|m| m.skeleton.is_some()), "0121 全部 14 个模型走骨架");
+        assert!(r2.info.contains("模型骨架合并 14/14"), "info：{}", r2.info);
+        assert!(!r2.warnings.iter().any(|w| w.contains("骨架")), "{:?}", r2.warnings);
+        let mu104 = r2.instances.iter().find(|i| !i.is_background && i.unit_id == "MU104").expect("MU104");
+        assert_eq!(r2.models[mu104.model].skeleton.as_deref(), Some("ou05A_frame.x"));
     }
 }
