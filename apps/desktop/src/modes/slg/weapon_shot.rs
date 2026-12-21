@@ -746,6 +746,527 @@ impl WeaponShots {
 }
 
 // ---------------------------------------------------------------------------
+// docs/237（仅 debug-tools）：槽3 WE202 中型导弹弹体（CShot 748B 的 debug 近似）
+// ---------------------------------------------------------------------------
+//
+// 真值来源 docs/236 §5.2/§5.3/§5.4/§5.5/§6：
+// * 出生：pos = 真实 muzzle04_1 世界位置（E+116），初始方向 = dirSpread（= dirRaw），初速 250（E+20），
+//   寿命 E+48 = weapon+216 = 30s，最大/最小速度 800/250（CShot+120/+124），加速 ±250/s（+204），
+//   最大转向角速率 45°/s（CShot+452 = weapon+188 = 0.78539813），目标偏移随机点 CShot+600..608。
+// * 每 tick：仅 `age < 20s (2/3×30)` 且目标存活时制导：
+//     aimPoint = target.pos + targetWorld3x3 × offset_local（offset 长度 ≤ 0.5×包围球半径，确定性替代）
+//     dirTo = normalize(aimPoint − pos)；angle = acos(clamp(dir·dirTo))
+//     angle ≤ 135° → accel = +250；>135° → accel = −250
+//     angle > dt·45°/s → 绕 normalize(dir×dirTo) 轴角旋转 dt·45°/s；否则直接对齐 dirTo
+//   位置积分 `pos += dir·speed_old·dt`（455C20 用旧速度；朝向已在本 tick 制导更新）；
+//   `speed_new = clamp(speed_old + accel·dt, 250, 800)`；生成当 tick age=0 不前进（与 WE200 同约定）。
+// * `age ≥ 20s`：不再制导/加速（保持当前航向与速度直飞，**明确近似**：原版 4751E0 仅闭合前 20s 归巢块，
+//   后续仅知由 455C20 积分；这里取“无制导、无加速度、恒速直线”最保守近似）。
+// * 命中：仅对记录的唯一目标做线段(prev→new)-MU201 真实模型包围球（半径 166.4759 + 自半径 0）判交；
+//   命中一次即弹死；**无 AOE/近炸/多目标**。伤害走同一 `4751E0` f32 公式：2×4000×0.35×1.5=4200。
+// * 目标死亡 → TargetDead；age ≥ 30s → MaxAge（近似：原版 CShot 寿命到期销毁路径未闭合，docs/236 §8.4）。
+// * 省略（明确标注，非 1:1）：wobble CShot+712..740（摆尾三角包络）、原版进程 RNG/随机表序列、748B CShot
+//   布局、sub_434B60 几何碰撞；目标偏移用确定性替身 RNG（每枚导弹固定）。
+
+pub(crate) const WE202_EVENT_WEAPON_TYPE: u16 = 0x0202;
+pub(crate) const WE202_EVENT_MAX_AGE: f32 = 30.0;
+pub(crate) const WE202_EVENT_HIT_CEFFECT: &str = "SLG_EFFECT_HIT_MiddleExplosion000";
+pub(crate) const WE202_EVENT_HIT_SE: &str = "SLGSE_hit03_";
+/// 弹体自半径（原版 CShot 几何未取证；与 WE200 同样按 0）。
+pub(crate) const WE202_SHOT_SELF_RADIUS: f32 = 0.0;
+/// 制导仅前 2/3 寿命：30 × 2/3 = 20s。
+pub(crate) const WE202_GUIDANCE_END_AGE: f32 = 20.0;
+/// 最大转向角速率 45°/s = 0.78539813 rad/s（`weapon+188`）。
+pub(crate) const WE202_TURN_ANGLE_RATE: f32 = 0.785_398_13;
+/// 加速/减速 ±250/s（`weapon+204`）。
+pub(crate) const WE202_SPEED_ACCEL: f32 = 250.0;
+pub(crate) const WE202_SPEED_MAX: f32 = 800.0;
+pub(crate) const WE202_SPEED_MIN: f32 = 250.0;
+/// 初速 250（`weapon+184` / E+20）。
+pub(crate) const WE202_INITIAL_SPEED: f32 = 250.0;
+/// 加速/减速角阈值：angle > 0.75π(135°) 减速，否则加速（E+44 / `CShot+472`）。
+pub(crate) const WE202_ACCEL_ANGLE_LIMIT: f32 = 0.75 * std::f32::consts::PI;
+
+fn we202_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn we202_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn we202_norm(v: [f32; 3]) -> [f32; 3] {
+    let l = we202_dot(v, v).sqrt();
+    if l > 1e-20 {
+        [v[0] / l, v[1] / l, v[2] / l]
+    } else {
+        v
+    }
+}
+fn we202_rot_axis(v: [f32; 3], axis: [f32; 3], ang: f32) -> [f32; 3] {
+    let a = we202_norm(axis);
+    let c = ang.cos();
+    let s = ang.sin();
+    let cr = we202_cross(a, v);
+    let d = we202_dot(a, v) * (1.0 - c);
+    [
+        v[0] * c + cr[0] * s + a[0] * d,
+        v[1] * c + cr[1] * s + a[1] * d,
+        v[2] * c + cr[2] * s + a[2] * d,
+    ]
+}
+
+/// SplitMix64（确定性替代 RNG；**非**原版 ctx+504 随机表）。
+fn we202_mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+fn we202_unit(st: &mut u64) -> f32 {
+    *st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    ((we202_mix64(*st) >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+/// 第 `shot_id` 枚导弹在目标**局部空间**的固定随机偏移（原版 CShot+600..608 的确定性替身）。
+///
+/// 原版：方向 = 三次 `(byte+1)/256` 组成向量归一；长度 = 半径 × `(byte+1)/512` ∈ (0, 0.5R]
+/// （docs/236 §5.3）。这里用 SplitMix64(shot_id) 生成单位方向与长度因子（∈(0,0.5]），
+/// 同一枚导弹每 tick/每次重跑恒定；不参与伤害/火控。返回值是目标局部坐标，瞄准点须再乘
+/// 目标世界矩阵 3×3 并加 target.pos（见 [`We202Missiles::advance`]）。
+pub(crate) fn we202_target_offset_local(shot_id: u64, target_radius: f32) -> [f32; 3] {
+    let mut st = we202_mix64(shot_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x575E_3230_324F_4646);
+    // 单位球内均匀方向（三个均匀数 → 归一）。
+    let ux = 2.0 * we202_unit(&mut st) - 1.0;
+    let uy = 2.0 * we202_unit(&mut st) - 1.0;
+    let uz = 2.0 * we202_unit(&mut st) - 1.0;
+    let dir = we202_norm([ux, uy, uz]);
+    // 长度因子 v60 ∈ (0, 0.5]：直接用 (0,1] 均匀数 × 0.5（对应原版 (byte+1)/512 的值域）。
+    let k = 0.5 * (we202_unit(&mut st) + 1.0 / 256.0).min(1.0);
+    let r = target_radius.max(0.0) * k;
+    [dir[0] * r, dir[1] * r, dir[2] * r]
+}
+
+/// 由 WE202 成功候选构造事件快照（复用 `We200Event` 结构以走同一 `4751E0` 伤害纯函数）。
+pub(crate) fn we202_event_from_candidate(
+    cand: &BarrelCandidate,
+    src: &We200SourceCoeffs,
+    tgt: &We200TargetCoeffs,
+    muzzle_frame_id: u16,
+) -> Option<We200Event> {
+    if !cand.fired {
+        return None;
+    }
+    let dir = cand.fire_dir;
+    Some(We200Event {
+        slot: cand.slot,
+        barrel: cand.barrel,
+        weapon_type: WE202_EVENT_WEAPON_TYPE,
+        class_mask: super::weapon::WE202_CLASS_MASK,
+        power: super::weapon::WE202_POWER,
+        fuel_cost: super::weapon::WE202_FUEL_COST,
+        speed: super::weapon::WE202_BULLET_SPEED,
+        max_age: WE202_EVENT_MAX_AGE,
+        e68: cand.e68,
+        e72: cand.e72,
+        a984: 0.0,
+        attack_a988: src.attack_a988,
+        a960: src.a960,
+        a964: src.a964,
+        a968: src.a968,
+        sp_ratio_a564: src.sp_ratio_a564,
+        armor_t948: tgt.armor_t948,
+        defense_t980: tgt.defense_t980,
+        t952: tgt.t952,
+        sp_ratio_t564: tgt.sp_ratio_t564,
+        muzzle_pos: cand.muzzle_pos,
+        dir,
+        up: cand.muzzle_up,
+        // E+128 = +160 maxRange × dir（WE202 的射程上限只用于火控候选门，不走 CShot+488 近炸）。
+        range_dir: dir.map(|v| v * super::weapon::WE202_MAX_RANGE),
+        muzzle_frame_id,
+        range: super::weapon::WE202_MAX_RANGE,
+        e140: 0,
+        // E+144 = !owner+1156 && weapon+392 → 1（WE202 +392=1；仅记录，不回 SP）。
+        e144: super::weapon::WE202_WEAPON_392,
+        hit_ceffect: WE202_EVENT_HIT_CEFFECT,
+        hit_se: WE202_EVENT_HIT_SE,
+        e208: 0,
+    })
+}
+
+/// 一枚 WE202 中型导弹（**不是**原版 748B CShot 内存对象；结构体 debug 近似）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct We202Missile {
+    pub id: u64,
+    pub slot: usize,
+    pub barrel: usize,
+    pub born_frame: u64,
+    pub spawn_pos: [f32; 3],
+    pub prev_pos: [f32; 3],
+    pub pos: [f32; 3],
+    /// 当前速度方向（单位向量；每 tick 制导后更新）。
+    pub dir: [f32; 3],
+    /// 当前速度大小（初速 250；制导期间 ±250/s；clamp [250,800]）。
+    pub speed: f32,
+    /// 年龄（秒；生成当 tick = 0，之后每 tick += dt）。
+    pub age: f32,
+    /// 累计飞行距离（世界单位；诊断/日志）。
+    pub traveled: f32,
+    pub active: bool,
+    pub end: ShotEnd,
+    /// 目标局部空间固定随机偏移（CShot+600..608 的确定性替身；长度 ≤ 0.5R）。
+    pub offset_local: [f32; 3],
+    /// 本 tick/最近一次制导时的目标瞄准点（target.pos + R×offset）。
+    pub aim_point: [f32; 3],
+    /// 本 tick 制导前的当前方向与期望方向夹角（rad；未制导 = 0）。
+    pub last_angle_rad: f32,
+    /// 本 tick 写入 CShot+116 的加速度（+250 / −250 / 0）。
+    pub last_accel: f32,
+    /// 最近一 tick 航向实际改变角（rad；诊断，≤ dt×45°/s）。
+    pub last_turn_rad: f32,
+    pub guidance_ticks: u32,
+    pub event: We200Event,
+}
+
+impl We202Missile {
+    pub(crate) fn step_len(&self, dt: f32) -> f32 {
+        self.speed * dt
+    }
+}
+
+/// 一次 WE202 命中的完整记录（日志/测试/快照共用）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct We202Hit {
+    pub shot_id: u64,
+    pub slot: usize,
+    pub barrel: usize,
+    pub born_frame: u64,
+    pub hit_frame: u64,
+    pub state: u8,
+    pub age: f32,
+    pub speed: f32,
+    pub dir: [f32; 3],
+    pub prev_pos: [f32; 3],
+    pub hit_pos: [f32; 3],
+    pub traveled: f32,
+    pub target_center: [f32; 3],
+    pub target_radius: f32,
+    pub aim_point: [f32; 3],
+    pub offset_local: [f32; 3],
+    pub closest_distance: f32,
+    pub hp_ratio: f32,
+    pub v53: f32,
+    pub raw: f32,
+    pub dmg: i64,
+    pub hp_before: i64,
+    pub hp_after: i64,
+    pub gate_open: bool,
+    pub hp_applied: bool,
+    pub killed: bool,
+    pub self_radius: f32,
+    pub e68: u32,
+    pub e72: u32,
+    pub a964: f32,
+    pub attack_a988: f32,
+    pub sp_ratio_a564: f32,
+    pub power: f32,
+}
+
+/// WE202 弹体系统（按生成顺序保存全部导弹；active=false 的保留作轨迹/测试记录）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct We202Missiles {
+    pub missiles: Vec<We202Missile>,
+    pub next_id: u64,
+    pub spawned: u64,
+    pub hits: u64,
+    pub hits_hp_applied: u64,
+    pub hits_gate_closed: u64,
+    pub hit_damage_total: i64,
+    pub hit_formula_damage_total: i64,
+    pub expired_max_age: u64,
+    pub expired_target_dead: u64,
+    pub hit_log: Vec<We202Hit>,
+    pub end_log: Vec<(u64, ShotEnd)>,
+    /// 诊断：观测到的速度上/下界与最大单 tick 转向角（应 ≤800 / ≥250 / ≤45°/s·dt）。
+    pub max_speed_seen: f32,
+    pub min_speed_seen: f32,
+    pub max_turn_step_rad: f32,
+    /// 最后一次 `advance` 实际产生的命中（供 scene 逐 tick 取用；不参与规则）。
+    pub last_hits: Vec<We202Hit>,
+}
+
+impl We202Missiles {
+    /// 由 `fired` 候选生成导弹（born at 478A80 之后：age=0、pos=spawn_pos=muzzlePos、初速 250）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_from_candidate(
+        &mut self,
+        cand: &BarrelCandidate,
+        frame: u64,
+        src: &We200SourceCoeffs,
+        tgt: &We200TargetCoeffs,
+        muzzle_frame_id: u16,
+        target_radius: f32,
+    ) -> Option<u64> {
+        if !cand.fired {
+            return None;
+        }
+        let event = we202_event_from_candidate(cand, src, tgt, muzzle_frame_id)?;
+        let id = self.next_id;
+        let offset_local = we202_target_offset_local(id, target_radius);
+        Some(self.spawn_event(event, offset_local, frame))
+    }
+
+    /// 由事件快照直接生成导弹（测试用；初速恒 250、pos=muzzlePos）。
+    pub(crate) fn spawn_event(&mut self, event: We200Event, offset_local: [f32; 3], frame: u64) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let p = event.muzzle_pos;
+        let dir = we202_norm(event.dir);
+        let speed = WE202_INITIAL_SPEED;
+        self.missiles.push(We202Missile {
+            id,
+            slot: event.slot,
+            barrel: event.barrel,
+            born_frame: frame,
+            spawn_pos: p,
+            prev_pos: p,
+            pos: p,
+            dir,
+            speed,
+            age: 0.0,
+            traveled: 0.0,
+            active: true,
+            end: ShotEnd::Active,
+            offset_local,
+            aim_point: [0.0; 3],
+            last_angle_rad: 0.0,
+            last_accel: 0.0,
+            last_turn_rad: 0.0,
+            guidance_ticks: 0,
+            event,
+        });
+        self.spawned += 1;
+        id
+    }
+
+    pub(crate) fn active_count(&self) -> usize {
+        self.missiles.iter().filter(|m| m.active).count()
+    }
+
+    /// 目标世界矩阵 3×3 乘局部偏移：`R × v`（行主序 rows[r*4+c]；`out[r]=Σ_c R[r][c]·v[c]`）。
+    fn rotate_target(rot: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+        [
+            rot[0][0] * v[0] + rot[0][1] * v[1] + rot[0][2] * v[2],
+            rot[1][0] * v[0] + rot[1][1] * v[1] + rot[1][2] * v[2],
+            rot[2][0] * v[0] + rot[2][1] * v[1] + rot[2][2] * v[2],
+        ]
+    }
+
+    /// 推进一步（每 tick 一次；**只推进调用前已存在的导弹**；本 tick 新生成的 age=0 不前进）。
+    ///
+    /// `target_rot` = 目标世界矩阵 3×3（行主序，`target.matrix[r*4+c]`），用于把固定局部偏移
+    /// 旋到世界空间：`aimPoint = target.pos + R×offset_local`。返回本 tick 新命中列表
+    /// （同时存 `last_hits`）。`state` 仅记入命中记录。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn advance(
+        &mut self,
+        dt: f32,
+        frame: u64,
+        state: u8,
+        target: &mut ShotTargetState,
+        target_pos: [f32; 3],
+        target_rot: [[f32; 3]; 3],
+        gate: &DamageGate,
+        ctx_13292: Option<f32>,
+    ) -> Vec<We202Hit> {
+        let mut new_hits: Vec<We202Hit> = Vec::new();
+        let n = self.missiles.len();
+        for idx in 0..n {
+            if !self.missiles[idx].active {
+                continue;
+            }
+            if !target.alive || target.hp <= 0 {
+                let m = &mut self.missiles[idx];
+                m.active = false;
+                m.end = ShotEnd::TargetDead;
+                self.expired_target_dead += 1;
+                self.end_log.push((m.id, ShotEnd::TargetDead));
+                continue;
+            }
+            let (prev, dir_before, speed_before, age_before, traveled_before, offset_local, id, slot, barrel, born_frame) = {
+                let m = &self.missiles[idx];
+                (m.pos, m.dir, m.speed, m.age, m.traveled, m.offset_local, m.id, m.slot, m.barrel, m.born_frame)
+            };
+            let age = age_before + dt;
+            let guided = age < WE202_GUIDANCE_END_AGE;
+            let mut dir = dir_before;
+            let mut accel = 0.0_f32;
+            let mut angle = 0.0_f32;
+            let mut turn_done = 0.0_f32;
+            let mut aim_point = [0.0_f32; 3];
+            if guided {
+                let rot_off = Self::rotate_target(&target_rot, offset_local);
+                aim_point = [
+                    target_pos[0] + rot_off[0],
+                    target_pos[1] + rot_off[1],
+                    target_pos[2] + rot_off[2],
+                ];
+                // 原版 aimPoint = target.pos + targetWorld3x3 × offset（docs/236 §5.4 L80824–80832）。
+                let to_aim = [aim_point[0] - prev[0], aim_point[1] - prev[1], aim_point[2] - prev[2]];
+                let dir_to = we202_norm(to_aim);
+                angle = we202_dot(dir, dir_to).clamp(-1.0, 1.0).acos();
+                accel = if angle > WE202_ACCEL_ANGLE_LIMIT {
+                    -WE202_SPEED_ACCEL
+                } else {
+                    WE202_SPEED_ACCEL
+                };
+                let max_step = dt * WE202_TURN_ANGLE_RATE;
+                let new_dir = if angle > max_step {
+                    let axis = we202_cross(dir, dir_to);
+                    let al = we202_dot(axis, axis).sqrt();
+                    if al > 1e-12 {
+                        we202_norm(we202_rot_axis(dir, axis, max_step))
+                    } else {
+                        dir_to
+                    }
+                } else {
+                    dir_to
+                };
+                turn_done = we202_dot(dir, new_dir).clamp(-1.0, 1.0).acos();
+                dir = new_dir;
+            }
+            // 位置积分：用本 tick 制导后的方向 × 旧速度（455C20 保存旧速度积分）。
+            let step = speed_before * dt;
+            let new_pos = [prev[0] + dir[0] * step, prev[1] + dir[1] * step, prev[2] + dir[2] * step];
+            // 命中：线段 prev→new 对唯一目标真实包围球（半径 + 自半径 0）。
+            let hit = target.sphere.segment_hit(prev, new_pos, WE202_SHOT_SELF_RADIUS);
+            if let Some(h) = hit {
+                let (raw, dmg, hp_after, killed, v53, hp_ratio) = {
+                    let e = &self.missiles[idx].event;
+                    let hp_ratio = if target.max_hp > 0 { target.hp as f32 / target.max_hp as f32 } else { 0.0 };
+                    let v53 = v53_coeff(hp_ratio, e.t952, ctx_13292).unwrap_or(1.0);
+                    let raw = damage_4751e0_raw(e, v53);
+                    let dmg = damage_4751e0_int(raw);
+                    let gate_open = gate.open();
+                    let hp_after = if gate_open && target.hp > 0 {
+                        if target.hp > dmg { target.hp - dmg } else { 0 }
+                    } else {
+                        target.hp
+                    };
+                    let killed = gate_open && target.hp > 0 && hp_after == 0;
+                    (raw, dmg, hp_after, killed, v53, hp_ratio)
+                };
+                let gate_open = gate.open();
+                let hp_before = target.hp;
+                let hp_applied = gate_open && hp_before > 0;
+                target.hp = hp_after;
+                if killed {
+                    target.alive = false;
+                }
+                let traveled = traveled_before + step * h.t;
+                let rec = {
+                    let m = &mut self.missiles[idx];
+                    m.age = age;
+                    m.prev_pos = prev;
+                    m.pos = h.pos;
+                    m.dir = dir;
+                    m.speed = speed_before;
+                    m.traveled = traveled;
+                    m.aim_point = aim_point;
+                    m.last_angle_rad = angle;
+                    m.last_accel = accel;
+                    m.last_turn_rad = turn_done;
+                    m.active = false;
+                    m.end = ShotEnd::Hit;
+                    We202Hit {
+                        shot_id: m.id,
+                        slot: m.slot,
+                        barrel: m.barrel,
+                        born_frame: m.born_frame,
+                        hit_frame: frame,
+                        state,
+                        age,
+                        speed: speed_before,
+                        dir,
+                        prev_pos: prev,
+                        hit_pos: h.pos,
+                        traveled,
+                        target_center: target.sphere.center,
+                        target_radius: target.sphere.radius,
+                        aim_point,
+                        offset_local,
+                        closest_distance: h.closest_distance,
+                        hp_ratio,
+                        v53,
+                        raw,
+                        dmg,
+                        hp_before,
+                        hp_after,
+                        gate_open,
+                        hp_applied,
+                        killed,
+                        self_radius: WE202_SHOT_SELF_RADIUS,
+                        e68: m.event.e68,
+                        e72: m.event.e72,
+                        a964: m.event.a964,
+                        attack_a988: m.event.attack_a988,
+                        sp_ratio_a564: m.event.sp_ratio_a564,
+                        power: m.event.power,
+                    }
+                };
+                self.hits += 1;
+                if hp_applied {
+                    self.hits_hp_applied += 1;
+                    self.hit_damage_total += hp_before - hp_after;
+                    self.hit_formula_damage_total += dmg;
+                } else {
+                    self.hits_gate_closed += 1;
+                }
+                self.hit_log.push(rec.clone());
+                new_hits.push(rec);
+                continue;
+            }
+            // 未命中：整步前进并更新速度。
+            let traveled = traveled_before + step;
+            let speed_new = (speed_before + accel * dt).clamp(WE202_SPEED_MIN, WE202_SPEED_MAX);
+            let mut end = ShotEnd::Active;
+            if age >= WE202_EVENT_MAX_AGE {
+                end = ShotEnd::MaxAge;
+            }
+            let m = &mut self.missiles[idx];
+            m.age = age;
+            m.prev_pos = prev;
+            m.pos = new_pos;
+            m.dir = dir;
+            m.speed = speed_new;
+            m.traveled = traveled;
+            m.aim_point = aim_point;
+            m.last_angle_rad = angle;
+            m.last_accel = accel;
+            m.last_turn_rad = turn_done;
+            if guided {
+                m.guidance_ticks += 1;
+            }
+            self.max_speed_seen = self.max_speed_seen.max(speed_new);
+            if self.min_speed_seen == 0.0 || speed_new < self.min_speed_seen {
+                self.min_speed_seen = speed_new;
+            }
+            self.max_turn_step_rad = self.max_turn_step_rad.max(turn_done);
+            if end != ShotEnd::Active {
+                m.active = false;
+                m.end = end;
+                self.expired_max_age += 1;
+                self.end_log.push((m.id, end));
+            }
+        }
+        self.last_hits = new_hits.clone();
+        new_hits
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 单测（纯模块）
 // ---------------------------------------------------------------------------
 
@@ -1275,5 +1796,420 @@ mod tests {
         // 一致重跑：HP 变化 = 315 × 命中数（扣血门开）。半径 80 远大于散布侧偏（≤~25）→ 必有命中。
         assert!(a.2 > 0, "目标半径 80 在 1000 处、散布 ≤2° → 应有命中：hits={}", a.2);
         assert_eq!(a.3, 30000 - 315 * a.2 as i64, "HP 递减=315×命中数");
+    }
+}
+
+#[cfg(test)]
+mod we202_tests {
+    use super::*;
+
+    const DT: f32 = 1.0 / 60.0;
+
+    fn src() -> We200SourceCoeffs {
+        We200SourceCoeffs {
+            sp_ratio_a564: 1.0,
+            a960: 0.30,
+            a964: 0.50,
+            a968: 0.0,
+            attack_a988: 0.35,
+        }
+    }
+    fn tgt() -> We200TargetCoeffs {
+        We200TargetCoeffs {
+            sp_ratio_t564: 0.0,
+            armor_t948: 0,
+            defense_t980: 0.0,
+            t952: 1.0,
+        }
+    }
+    fn mk_event(pos: [f32; 3], dir: [f32; 3]) -> We200Event {
+        let s = src();
+        let t = tgt();
+        let range = 4000.0_f32;
+        We200Event {
+            slot: 3,
+            barrel: 0,
+            weapon_type: WE202_EVENT_WEAPON_TYPE,
+            class_mask: 0x04,
+            power: 4000.0,
+            fuel_cost: 1,
+            speed: 250.0,
+            max_age: WE202_EVENT_MAX_AGE,
+            e68: 1,
+            e72: 1,
+            a984: 0.0,
+            attack_a988: s.attack_a988,
+            a960: s.a960,
+            a964: s.a964,
+            a968: s.a968,
+            sp_ratio_a564: s.sp_ratio_a564,
+            armor_t948: t.armor_t948,
+            defense_t980: t.defense_t980,
+            t952: t.t952,
+            sp_ratio_t564: t.sp_ratio_t564,
+            muzzle_pos: pos,
+            dir,
+            up: [0.0, 1.0, 0.0],
+            range_dir: [dir[0] * range, dir[1] * range, dir[2] * range],
+            muzzle_frame_id: 0,
+            range,
+            e140: 0,
+            e144: 1,
+            hit_ceffect: WE202_EVENT_HIT_CEFFECT,
+            hit_se: WE202_EVENT_HIT_SE,
+            e208: 0,
+        }
+    }
+    fn rot_identity() -> [[f32; 3]; 3] {
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    }
+    fn gate() -> DamageGate {
+        DamageGate { ctx_8852: 0, target_1440: 0x20, target_1180: 0 }
+    }
+    fn target_at(center: [f32; 3], radius: f32, hp: i64) -> ShotTargetState {
+        ShotTargetState {
+            alive: true,
+            sphere: TargetSphere { center, radius },
+            hp,
+            max_hp: 30000,
+        }
+    }
+
+    #[test]
+    fn initial_speed_250_spawn_pose_and_first_step_uses_old_speed() {
+        let mut sys = We202Missiles::default();
+        let id = sys.spawn_event(mk_event([0.0, 0.0, 100.0], [0.0, 0.0, 1.0]), [0.0, 0.0, 0.0], 7);
+        assert_eq!(id, 0);
+        let m0 = &sys.missiles[0];
+        assert_eq!(m0.speed, 250.0, "初速 E+20/+112 = 250");
+        assert_eq!(m0.pos, [0.0, 0.0, 100.0], "发射位置=真实 muzzle 世界位置");
+        assert_eq!(m0.age, 0.0);
+        assert_eq!(m0.dir, [0.0, 0.0, 1.0]);
+        let mut tgt = target_at([0.0, 0.0, 100000.0], 166.4759, 30000);
+        let hits = sys.advance(DT, 8, 2, &mut tgt, [0.0, 0.0, 100000.0], rot_identity(), &gate(), None);
+        assert!(hits.is_empty());
+        let m = &sys.missiles[0];
+        assert!((m.age - DT).abs() < 1e-7);
+        // 位置用旧速度 250 × dt（455C20）；加速后速度 = 250 + 250·dt。
+        assert!((m.pos[2] - (100.0 + 250.0 * DT)).abs() < 1e-3, "pos.z={}", m.pos[2]);
+        assert!((m.speed - (250.0 + 250.0 * DT)).abs() < 1e-3, "speed={}", m.speed);
+        assert!(m.speed - 250.0 <= 250.0 * DT + 1e-4, "每 tick 加速 ≤ 250/s·dt");
+        assert_eq!(m.last_accel, 250.0);
+        assert_eq!(sys.spawned, 1);
+        assert_eq!(sys.active_count(), 1);
+    }
+
+    #[test]
+    fn accelerates_clamped_to_max_800() {
+        let mut sys = We202Missiles::default();
+        sys.spawn_event(mk_event([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]), [0.0, 0.0, 0.0], 0);
+        let mut tgt = target_at([0.0, 0.0, 1_000_000.0], 1.0, 30000);
+        let mut prev = 250.0_f32;
+        for i in 0..900 {
+            sys.advance(DT, i + 1, 2, &mut tgt, [0.0, 0.0, 1_000_000.0], rot_identity(), &gate(), None);
+            let s = sys.missiles[0].speed;
+            assert!(s <= 800.0 + 1e-4, "速度不得超过 max 800：{s}");
+            assert!(s >= 250.0 - 1e-4, "速度不得低于 min 250：{s}");
+            assert!(s - prev <= 250.0 * DT + 1e-3, "每 tick 加速 ≤ 250/s·dt：{}→{}", prev, s);
+            prev = s;
+        }
+        assert!((sys.missiles[0].speed - 800.0).abs() < 1e-4, "最终应夹在 800：{}", sys.missiles[0].speed);
+        assert_eq!(sys.max_speed_seen, 800.0);
+        assert!(sys.missiles[0].active);
+    }
+
+    #[test]
+    fn over_135deg_decelerates_and_clamps_to_min_250() {
+        let mut sys = We202Missiles::default();
+        // 当前方向 −Z，目标在 +Z → 夹角 180° > 135° → accel = −250。
+        sys.spawn_event(mk_event([0.0, 0.0, 0.0], [0.0, 0.0, -1.0]), [0.0, 0.0, 0.0], 0);
+        let mut tgt = target_at([0.0, 0.0, 100000.0], 1.0, 30000);
+        let hits = sys.advance(DT, 1, 2, &mut tgt, [0.0, 0.0, 100000.0], rot_identity(), &gate(), None);
+        assert!(hits.is_empty());
+        let m = &sys.missiles[0];
+        assert!(m.last_angle_rad > WE202_ACCEL_ANGLE_LIMIT, "angle={}", m.last_angle_rad);
+        assert_eq!(m.last_accel, -250.0, ">135° 减速 −250/s");
+        assert_eq!(m.speed, 250.0, "250−250·dt 被 clamp 到 250");
+        assert!(m.speed >= 250.0 - 1e-6);
+        assert_eq!(sys.min_speed_seen, 250.0);
+    }
+
+    #[test]
+    fn turn_rate_limited_to_45deg_per_s_axis_angle() {
+        let mut sys = We202Missiles::default();
+        sys.spawn_event(mk_event([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]), [0.0, 0.0, 0.0], 0);
+        // 目标在 +X 远处 → 期望方向与当前方向夹角 ≈90°。
+        let tp = [100000.0, 0.0, 0.0];
+        let mut tgt = target_at(tp, 1.0, 30000);
+        let before = sys.missiles[0].dir;
+        sys.advance(DT, 1, 2, &mut tgt, tp, rot_identity(), &gate(), None);
+        let after = sys.missiles[0].dir;
+        let turned = before[2] * after[2] + before[0] * after[0] + before[1] * after[1];
+        let turned = turned.clamp(-1.0, 1.0).acos();
+        let max_step = DT * 45.0_f32.to_radians();
+        assert!(turned > 0.0 && turned <= max_step + 1e-5, "单 tick 转向 {turned} rad > dt×45°/s {max_step}");
+        assert!(sys.missiles[0].last_angle_rad > 1.4, "期望方向夹角≈90°: {}", sys.missiles[0].last_angle_rad);
+        assert!((sys.missiles[0].last_turn_rad - max_step).abs() < 1e-5, "本 tick 应刚好转满 45°/s×dt");
+        assert_eq!(sys.missiles[0].last_accel, 250.0, "≤135° 加速 +250/s");
+        assert!(sys.max_turn_step_rad <= max_step + 1e-5);
+        // 不允许瞬时转向：转过 dt 后仍明显没有对准 +X。
+        assert!(after[0] < 0.05, "不得瞬间对齐：after={after:?}");
+        // 连续 30 tick 内每 tick 转向都 ≤ dt×45°/s；累计 ≤ 30×0.75°=22.5°。
+        let mut total = turned;
+        let mut prev = after;
+        for i in 2..=30 {
+            sys.advance(DT, i, 2, &mut tgt, tp, rot_identity(), &gate(), None);
+            let d = sys.missiles[0].dir;
+            let a = (prev[0] * d[0] + prev[1] * d[1] + prev[2] * d[2]).clamp(-1.0, 1.0).acos();
+            assert!(a <= max_step + 1e-5, "tick {i}: 转向 {a} 超限");
+            total += a;
+            prev = d;
+        }
+        assert!(total <= 30.0 * max_step + 1e-4, "前 30 tick 累计转向 {total} 超 45°/s 上限");
+        assert!(total > 0.1, "应持续转向");
+    }
+
+    #[test]
+    fn guidance_only_before_20s_then_flies_straight() {
+        let mut sys = We202Missiles::default();
+        sys.spawn_event(mk_event([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]), [0.0, 0.0, 0.0], 0);
+        let tp = [100000.0, 0.0, 100.0];
+        let mut tgt = target_at(tp, 1.0, 30000);
+        let mut tick = 0u32;
+        while sys.missiles[0].age < 20.0 {
+            sys.advance(DT, tick as u64 + 1, 2, &mut tgt, tp, rot_identity(), &gate(), None);
+            tick += 1;
+            assert!(tick < 1300, "应到 20s");
+        }
+        let m = &sys.missiles[0];
+        assert!(m.age >= 20.0 && m.age < 20.0 + DT + 1e-4, "age={}", m.age);
+        assert!(m.guidance_ticks > 1000, "制导期间有转向: {}", m.guidance_ticks);
+        assert!(m.active);
+        let dir20 = m.dir;
+        let speed20 = m.speed;
+        for k in 0..120 {
+            sys.advance(DT, tick as u64 + k + 1, 2, &mut tgt, tp, rot_identity(), &gate(), None);
+            let m = &sys.missiles[0];
+            assert_eq!(m.dir, dir20, "age≥20s 不再制导：方向必须保持不变");
+            assert_eq!(m.speed, speed20, "age≥20s 保持速度直飞（明确近似）");
+            assert_eq!(m.last_accel, 0.0, "age≥20s 不再加减速");
+            assert_eq!(m.last_angle_rad, 0.0);
+            assert_eq!(m.last_turn_rad, 0.0);
+        }
+        assert!(sys.hits == 0 && sys.missiles[0].active);
+    }
+
+    #[test]
+    fn lifetime_30s_expires_as_max_age() {
+        let mut sys = We202Missiles::default();
+        sys.spawn_event(mk_event([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]), [0.0, 0.0, 0.0], 0);
+        let tp = [0.0, 0.0, 1_000_000.0];
+        let mut tgt = target_at(tp, 1.0, 30000);
+        let mut ticks = 0u64;
+        while sys.missiles[0].active && ticks < 5000 {
+            ticks += 1;
+            sys.advance(DT, ticks, 2, &mut tgt, tp, rot_identity(), &gate(), None);
+        }
+        assert!(!sys.missiles[0].active, "应在 30s 失效");
+        assert_eq!(sys.missiles[0].end, ShotEnd::MaxAge);
+        assert!((1800..=1802).contains(&ticks), "30s / (1/60) ≈ 1800 tick（f32 累加可能在 1800 或 1801 tick 到 30s）：ticks={ticks}");
+        assert!(sys.missiles[0].age >= 30.0 && sys.missiles[0].age < 30.0 + 0.05, "f32 逐 tick += 1/60 累加误差（~0.016s）age={:?} ticks={ticks} end={:?} active={}", sys.missiles[0].age, sys.missiles[0].end, sys.missiles[0].active);
+        assert_eq!(sys.expired_max_age, 1);
+        assert_eq!(sys.end_log, vec![(0, ShotEnd::MaxAge)]);
+        assert_eq!(sys.hits, 0);
+        // 失效后不再推进。
+        let pos = sys.missiles[0].pos;
+        sys.advance(DT, ticks + 1, 2, &mut tgt, tp, rot_identity(), &gate(), None);
+        assert_eq!(sys.missiles[0].pos, pos);
+    }
+
+    #[test]
+    fn segment_sphere_hits_once_and_deals_4200_as_f32_formula() {
+        let mut sys = We202Missiles::default();
+        sys.spawn_event(mk_event([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]), [0.0, 0.0, 0.0], 0);
+        let tp = [0.0, 0.0, 600.0];
+        let mut tgt = target_at(tp, 60.0, 30000);
+        let mut hit_at_tick = None;
+        for i in 1..=600 {
+            let hits = sys.advance(DT, i, 2, &mut tgt, tp, rot_identity(), &gate(), None);
+            if !hits.is_empty() {
+                hit_at_tick = Some(i);
+                assert_eq!(hits.len(), 1, "一次只能命中一个目标");
+                let h = &hits[0];
+                assert_eq!(h.slot, 3);
+                assert_eq!(h.barrel, 0);
+                assert_eq!(h.dmg, 4200, "2×4000×0.35×1.5 = 4200 (f32)");
+                assert!((h.raw - 4200.0).abs() < 1e-3, "raw={}", h.raw);
+                assert!((h.v53 - 1.0).abs() < 1e-6);
+                assert_eq!((h.e68, h.e72), (1, 1));
+                assert_eq!((h.a964, h.attack_a988, h.power), (0.5, 0.35, 4000.0));
+                assert!((h.sp_ratio_a564 - 1.0).abs() < 1e-6);
+                assert_eq!(h.hp_before, 30000);
+                assert_eq!(h.hp_after, 25800, "30000−4200=25800");
+                assert_eq!(h.hp_applied, true);
+                assert_eq!(h.killed, false);
+                assert_eq!(h.gate_open, true);
+                assert!(!sys.missiles[0].active);
+                assert_eq!(sys.missiles[0].end, ShotEnd::Hit);
+                break;
+            }
+        }
+        let tick = hit_at_tick.expect("应命中包围球");
+        assert!(tick > 60 && tick < 130, "初速 250 + 加速 250/s 飞到 540 约 1.68s（~101 tick）：tick={tick}");
+        assert_eq!(sys.hits, 1);
+        assert_eq!(sys.hit_log.len(), 1);
+        assert_eq!(sys.hit_damage_total, 4200);
+        assert_eq!(sys.hit_formula_damage_total, 4200);
+        assert_eq!(tgt.hp, 25800);
+        assert!(tgt.alive);
+        // 再推进多 tick：命中只结算一次，不会重复扣血。
+        for k in 1..=30 {
+            let hits = sys.advance(DT, tick + k, 2, &mut tgt, tp, rot_identity(), &gate(), None);
+            assert!(hits.is_empty(), "命中后弹体已死，不得二次命中");
+        }
+        assert_eq!(sys.hits, 1);
+        assert_eq!(tgt.hp, 25800);
+        // 单发 4200：30000 HP 需要 8 发（7×4200=29400 → 剩 600；第 8 发截断到 0）。
+        assert_eq!(30000 / 4200, 7);
+    }
+
+    #[test]
+    fn damage_total_4200_per_hit_after_gate_and_hp_truncation() {
+        let mut sys = We202Missiles::default();
+        sys.spawn_event(mk_event([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]), [0.0, 0.0, 0.0], 0);
+        let tp = [0.0, 0.0, 600.0];
+        // 目标只剩 3000 HP：第 8 发类场景 → 截断到 0，hp_applied=3000，formula 仍记 4200。
+        let mut tgt = target_at(tp, 60.0, 3000);
+        tgt.max_hp = 30000;
+        let mut hit = None;
+        for i in 1..=600 {
+            let hits = sys.advance(DT, i, 2, &mut tgt, tp, rot_identity(), &gate(), None);
+            if !hits.is_empty() {
+                hit = Some(hits[0].clone());
+                break;
+            }
+        }
+        let h = hit.expect("hit");
+        assert_eq!(h.dmg, 4200);
+        assert_eq!(h.hp_before, 3000);
+        assert_eq!(h.hp_after, 0, "HP 截断到 0，不取负");
+        assert!(h.killed);
+        assert!(!tgt.alive);
+        assert_eq!(sys.hit_damage_total, 3000, "HP 实扣=3000");
+        assert_eq!(sys.hit_formula_damage_total, 4200, "公式伤害仍计 4200");
+        assert_eq!(sys.hits_hp_applied, 1);
+        // 目标已死 → 新的导弹在 advance 入口直接 TargetDead，不命中/不扣血。
+        sys.spawn_event(mk_event([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]), [0.0, 0.0, 0.0], 1);
+        let hits2 = sys.advance(DT, 700, 2, &mut tgt, tp, rot_identity(), &gate(), None);
+        assert!(hits2.is_empty());
+        assert_eq!(sys.expired_target_dead, 1);
+        assert_eq!(sys.missiles[1].end, ShotEnd::TargetDead);
+        assert_eq!(sys.hits, 1, "不重复结算");
+    }
+
+    #[test]
+    fn deterministic_target_offset_inside_radius_and_world_rotated() {
+        let r = 166.4759_f32;
+        for id in 0..32u64 {
+            let a = we202_target_offset_local(id, r);
+            let b = we202_target_offset_local(id, r);
+            assert_eq!(a, b, "同一枚导弹固定偏移（确定性）");
+            let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+            assert!(len > 0.0 && len <= 0.5 * r + 1e-3, "偏移长度 {len} 应 ∈ (0, 0.5R={}]", 0.5 * r);
+            assert!(len <= r, "更必须在包围球半径 {r} 内");
+        }
+        assert_ne!(we202_target_offset_local(0, r), we202_target_offset_local(1, r));
+        // 瞄准点 = target.pos + R×offset（目标世界矩阵 3×3；不是直接加世界偏移）。
+        let mut sys = We202Missiles::default();
+        sys.spawn_event(mk_event([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]), [1.0, 0.0, 0.0], 0);
+        // 绕 Y 90°：R×[1,0,0] = [0,0,−1]；target.pos=[100,0,0] → aim=(100,0,−1)。
+        let rot = [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]];
+        let tp = [100.0, 0.0, 0.0];
+        let mut tgt = target_at(tp, r, 30000);
+        sys.advance(DT, 1, 2, &mut tgt, tp, rot, &gate(), None);
+        let m = &sys.missiles[0];
+        assert!((m.aim_point[0] - 100.0).abs() < 1e-4, "aim={:?}", m.aim_point);
+        assert!(m.aim_point[1].abs() < 1e-4, "aim={:?}", m.aim_point);
+        assert!((m.aim_point[2] + 1.0).abs() < 1e-4, "aim={:?}", m.aim_point);
+        // 同 id/同输入重跑：轨迹逐位一致（确定性）。
+        let mut sys2 = We202Missiles::default();
+        sys2.spawn_event(mk_event([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]), [1.0, 0.0, 0.0], 0);
+        let mut tgt2 = target_at(tp, r, 30000);
+        sys2.advance(DT, 1, 2, &mut tgt2, tp, rot, &gate(), None);
+        assert_eq!(sys.missiles[0], sys2.missiles[0]);
+    }
+
+    #[test]
+    fn target_dead_at_entry_marks_target_dead_without_damage() {
+        let mut sys = We202Missiles::default();
+        sys.spawn_event(mk_event([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]), [0.0, 0.0, 0.0], 0);
+        let tp = [0.0, 0.0, 600.0];
+        let mut tgt = target_at(tp, 60.0, 0);
+        tgt.alive = false;
+        let hits = sys.advance(DT, 1, 2, &mut tgt, tp, rot_identity(), &gate(), None);
+        assert!(hits.is_empty());
+        assert_eq!(sys.missiles[0].end, ShotEnd::TargetDead);
+        assert!(!sys.missiles[0].active);
+        assert_eq!(sys.expired_target_dead, 1);
+        assert_eq!(sys.hits, 0);
+        assert_eq!(tgt.hp, 0);
+    }
+
+    #[test]
+    fn spawn_from_candidate_requires_fired_and_uses_250_and_muzzle() {
+        use crate::modes::slg::weapon::{FramePose, WeaponFireControl, WeaponTarget, WeaponTickInputs, We202FireControl};
+        let mk = |fuel: i64| WeaponTickInputs {
+            turret: FramePose { pos: [0.0, 0.0, 0.0], forward: [0.0, 0.0, 1.0], up: [0.0, 1.0, 0.0] },
+            muzzles: [
+                FramePose { pos: [1.0, -7.5, 3.125], forward: [0.0, 0.0, 1.0], up: [0.0, 1.0, 0.0] },
+                FramePose { pos: [0.0; 3], forward: [0.0, 0.0, 1.0], up: [0.0, 1.0, 0.0] },
+            ],
+            target: WeaponTarget {
+                pos: [1.0, -7.5, 3003.125],
+                speed: 0.0,
+                forward: [0.0, 0.0, 1.0],
+                class_selector: 17,
+                target_1192_positive: true,
+            },
+            owner_type: 0x1000,
+            paused_448: false,
+            paused_452: false,
+            special_weapon64: false,
+            fuel,
+            owner_rng_threshold_sum: 1.30,
+        };
+        let inp = mk(10000);
+        let mut fc = We202FireControl::we202();
+        fc.preheat = 0.099;
+        let t = fc.tick(&inp, DT);
+        assert_eq!(t.candidates.len(), 1);
+        let cand = &t.candidates[0];
+        assert!(cand.fired);
+        let mut sys = We202Missiles::default();
+        let id = sys
+            .spawn_from_candidate(cand, 6, &src(), &tgt(), 3, 166.4759)
+            .expect("fired candidate spawns");
+        assert_eq!(id, 0);
+        let m = &sys.missiles[0];
+        assert_eq!(m.speed, 250.0);
+        assert_eq!(m.pos, [1.0, -7.5, 3.125], "出生位置 = 真实 muzzle04_1 世界位置");
+        assert_eq!(m.dir, cand.dir_raw, "初始方向 = dirSpread = dirRaw（散布 0）");
+        assert_eq!(m.event.weapon_type, 0x0202);
+        assert_eq!(m.event.power, 4000.0);
+        assert_eq!(m.event.max_age, 30.0);
+        assert_eq!(m.event.hit_ceffect, "SLG_EFFECT_HIT_MiddleExplosion000");
+        assert_eq!(m.event.hit_se, "SLGSE_hit03_");
+        let len = (m.offset_local[0].powi(2) + m.offset_local[1].powi(2) + m.offset_local[2].powi(2)).sqrt();
+        assert!(len <= 0.5 * 166.4759 + 1e-3);
+        // 未 fired 候选不生成。
+        let mut fc_low = We202FireControl::we202();
+        fc_low.preheat = 0.099;
+        let inp_low = mk(0);
+        let t2 = fc_low.tick(&inp_low, DT);
+        assert!(t2.candidates[0].would_fire && !t2.candidates[0].fired);
+        assert!(sys.spawn_from_candidate(&t2.candidates[0], 7, &src(), &tgt(), 3, 166.4759).is_none());
+        // 保留 WE200 的 WeaponFireControl 编译/初值不受影响。
+        let w = WeaponFireControl::we200();
+        assert_eq!(w.slot, 0);
     }
 }

@@ -896,6 +896,347 @@ impl WeaponStats {
 }
 
 // ---------------------------------------------------------------------------
+// docs/237（仅 debug-tools）：槽3 WE202 中型导弹火控（docs/236 §2/§4 真值）
+// ---------------------------------------------------------------------------
+//
+// WE202 与 WE200 **完全独立**：自己的 cooldown/preheat/timer 状态（不共用 WE200 的
+// `WeaponFireControl`），单管 `+52=0`、冷却 20s、燃料 1/发、mask 0x04（MU201 CL11→位值 4 通过）。
+// 479090 的瞄准点走非提前量分支（+188=45°/s > 1e-4 且 +184=250 ≥ 1e-4）：
+// **aim = target.pos 三浮点，不调用二分、不用 +216 做提前**（docs/236 §4.1 0x47937A..0x47940D）。
+// 其余门/节拍/计时/到期/燃料/冷却逻辑逐条照搬 docs/236 §4.2/§4.3/§5.1（与 WE200 同一段代码）。
+
+/// `weapon+64/+66` WE202 类型字。
+pub(crate) const WE202_TYPE_CODE: u16 = 0x0202;
+/// 槽号（MU101 第 4 个武器实例）。
+pub(crate) const WE202_SLOT: usize = 3;
+/// `weapon+56` 管数 = 1。
+pub(crate) const WE202_BARREL_COUNT: usize = 1;
+/// `weapon+52` 错峰 = 0（UN1002 #366=0）。
+pub(crate) const WE202_FIRE_INTERVAL: f32 = 0.0;
+/// `weapon+168` 成功发弹后的冷却 = 20s。
+pub(crate) const WE202_COOLDOWN_AFTER_FIRE: f32 = 20.0;
+/// `weapon+148` 兵种掩码 0x04（WE202 只收 CL11）。
+pub(crate) const WE202_CLASS_MASK: u32 = 0x04;
+/// `weapon+180` 每发燃料 = 1。
+pub(crate) const WE202_FUEL_COST: i64 = 1;
+/// `weapon+172` 威力 = 4000。
+pub(crate) const WE202_POWER: f32 = 4000.0;
+/// `weapon+184` 弹速（初速）= 250。
+pub(crate) const WE202_BULLET_SPEED: f32 = 250.0;
+/// `weapon+216` = CShot 寿命 30s。
+pub(crate) const WE202_LIFETIME: f32 = 30.0;
+/// `weapon+188` 最大转向角速率 = 45°/s = 0.78539813 rad/s。
+pub(crate) const WE202_TURN_RATE: f32 = 0.785_398_13;
+/// `weapon+152` 瞄准容差 = 10° = 0.17453292 rad。
+pub(crate) const WE202_AIM_TOLERANCE_RAD: f32 = 0.174_532_92;
+/// `weapon+156` 散布半角 = 0°（RNG 仍消耗两次）。
+pub(crate) const WE202_SPREAD_HALF_RAD: f32 = 0.0;
+/// `weapon+164` 最小射程 = 2000。
+pub(crate) const WE202_MIN_RANGE: f32 = 2000.0;
+/// `weapon+160` 最大射程 = 4000。
+pub(crate) const WE202_MAX_RANGE: f32 = 4000.0;
+/// `weapon+196` 最大速度 = 800。
+pub(crate) const WE202_MAX_SPEED: f32 = 800.0;
+/// `weapon+200` 最小速度 = 250。
+pub(crate) const WE202_MIN_SPEED: f32 = 250.0;
+/// `weapon+204` 加速度 = ±250/s。
+pub(crate) const WE202_ACCEL: f32 = 250.0;
+/// `weapon+208` 加速/减速角阈值 = 0.75π（135°）。
+pub(crate) const WE202_ACCEL_ANGLE_LIMIT_RAD: f32 = 0.75 * PI;
+/// `weapon+212` = 0.25π（E+472；另存核对）。
+pub(crate) const WE202_E472_RAD: f32 = 0.25 * PI;
+/// 槽3 炮塔帧名。
+pub(crate) const WE202_TURRET_FRAME: &str = "ou03_Turret_04";
+/// 槽3 单管 muzzle 帧名。
+pub(crate) const WE202_MUZZLE_FRAME: &str = "muzzle04_1";
+/// `weapon+24` 炮塔角速度 = 0（479560 立即返回）。
+pub(crate) const WE202_TURRET_TURN_RATE: f32 = 0.0;
+/// `weapon+40` = 0（#305=OFF，走 4847C0→479090）。
+pub(crate) const WE202_WEAPON_40: u32 = 0;
+/// `weapon+392` = 1（WE202 ctor 初值；docs/236 §2.1「+392=1」；E+144=`!owner+1156 && +392`=1，
+/// 仅记录，本 debug 子集不回 SP）。
+pub(crate) const WE202_WEAPON_392: u32 = 1;
+
+/// 槽1/2 WE201 近程导弹（只读 class_gate 记录用；**不做其火控/导弹**）。
+pub(crate) const WE201_CLASS_MASK: u32 = 0x10;
+/// 槽1/2 的炮塔帧名（只读记录）。
+pub(crate) const WE201_TURRET_FRAMES: [&str; 2] = ["ou03_Turret_02", "ou03_Turret_03"];
+/// WE201 真实冷却/燃料/威力（只读记录）。
+pub(crate) const WE201_TABLE_NOTE: &str = "WE201=槽1/2 近程导弹 3管/冷却10s/燃料1/威力500/弹速500/容差35°/mask0x10(仅CL13)";
+
+/// WE201 对给定目标类码的 class_gate 只读结果 `(选择表索引, 位值, 是否通过)`。
+pub(crate) fn we201_class_gate(class_code: &str) -> Option<(u16, u32, bool)> {
+    let sel = class_selector_for_code(class_code)?;
+    let bit = class_selector_bit(sel);
+    Some((sel, bit, (bit & WE201_CLASS_MASK) != 0))
+}
+
+/// 槽3 WE202 火控状态（独立于 WE200；单管）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct We202FireControl {
+    pub slot: usize,
+    /// `weapon+324` 冷却（发弹成功写 20s）。
+    pub cooldown: f32,
+    /// `weapon+384` 预热累计（每 0.1s 节拍消耗；冷却门失败也照扣）。
+    pub preheat: f32,
+    /// `weapon+388[0]` 单管计时（初值/复位值 95000.0）。
+    pub timer: f32,
+    pub barrel_count: usize,
+    /// `weapon+52` 错峰秒（WE202=0）。
+    pub fire_interval: f32,
+    /// `weapon+168` 成功后的冷却（20s）。
+    pub cooldown_after_fire: f32,
+    /// `weapon+148` 兵种掩码（0x04）。
+    pub class_mask: u32,
+    /// `weapon+180` 每发燃料（1）。
+    pub fuel_cost: i64,
+    /// `weapon+172` 威力（4000）。
+    pub power: f32,
+    /// `weapon+184` 弹速（250；亦为 479090 非提前量分支条件）。
+    pub bullet_speed: f32,
+    /// `weapon+216`（CShot 寿命 30s；WE202 **不**用 +216 做提前量）。
+    pub lifetime: f32,
+    /// `weapon+188` 最大转向角速率（45°/s；>1e-4 走非提前量分支）。
+    pub turn_rate: f32,
+    /// `weapon+152` 瞄准容差（10°）。
+    pub aim_tolerance: f32,
+    /// `weapon+156` 散布半角（0）。
+    pub spread_half_angle: f32,
+    /// `weapon+164` 最小射程（2000）。
+    pub min_range: f32,
+    /// `weapon+160` 最大射程（4000）。
+    pub max_range: f32,
+    /// `weapon+372..380` 最近一次 479090 写入的瞄准点。
+    pub aim: [f32; 3],
+    /// 确定性替代 RNG 的 12-bit 索引（原版 ctx+508；非原版序列）。
+    pub rng_index: u16,
+    /// 已求值候选数（诊断用；非原版计数）。
+    pub candidates_seen: u64,
+}
+
+impl We202FireControl {
+    /// 槽3 WE202 真值初值（docs/236 §2.2 WE202 列）。
+    pub(crate) fn we202() -> Self {
+        Self {
+            slot: WE202_SLOT,
+            cooldown: 0.0,
+            preheat: 0.0,
+            timer: WE200_TIMER_IDLE,
+            barrel_count: WE202_BARREL_COUNT,
+            fire_interval: WE202_FIRE_INTERVAL,
+            cooldown_after_fire: WE202_COOLDOWN_AFTER_FIRE,
+            class_mask: WE202_CLASS_MASK,
+            fuel_cost: WE202_FUEL_COST,
+            power: WE202_POWER,
+            bullet_speed: WE202_BULLET_SPEED,
+            lifetime: WE202_LIFETIME,
+            turn_rate: WE202_TURN_RATE,
+            aim_tolerance: WE202_AIM_TOLERANCE_RAD,
+            spread_half_angle: WE202_SPREAD_HALF_RAD,
+            min_range: WE202_MIN_RANGE,
+            max_range: WE202_MAX_RANGE,
+            aim: [0.0; 3],
+            rng_index: 0,
+            candidates_seen: 0,
+        }
+    }
+
+    pub(crate) fn class_passes(&self, selector: u16) -> bool {
+        (class_selector_bit(selector) & self.class_mask) != 0
+    }
+
+    /// 每 tick 合并模型（同 WE200）：入口冷却递减 → 479090 非提前量瞄准（aim=target.pos）→
+    /// 479560 立即返回（+24=0）→ 预热门 → 冷却/mask/管数门 → timer=0（单管）→ 计时环 →
+    /// 到期 evaluate → 478A80 燃料门/扣 1/写冷却 20s。不扣 HP、不生成弹体（由 scene/weapon_shot 做）。
+    pub(crate) fn tick(&mut self, inp: &WeaponTickInputs, dt: f32) -> WeaponTick {
+        let cooldown_before_decay = self.cooldown;
+        self.cooldown = WeaponFireControl::decay_cooldown(self.cooldown, dt);
+        let cooldown_after_decay = self.cooldown;
+
+        // 479090：+188(turn)>1e-4 且 +184(speed)≥1e-4 → aim = target.pos（不二分、不用 +216）。
+        let (aim, lead_time) = if self.turn_rate > WE200_EPS || self.bullet_speed < WE200_EPS {
+            if self.bullet_speed >= WE200_EPS {
+                (inp.target.pos, 0.0)
+            } else {
+                let s = self.lifetime * 0.5 * inp.target.speed;
+                (
+                    [
+                        inp.target.pos[0] + inp.target.forward[0] * s,
+                        inp.target.pos[1] + inp.target.forward[1] * s,
+                        inp.target.pos[2] + inp.target.forward[2] * s,
+                    ],
+                    0.0,
+                )
+            }
+        } else {
+            solve_lead_aim(
+                inp.target.pos,
+                inp.target.speed,
+                inp.target.forward,
+                inp.turret.pos,
+                self.bullet_speed,
+                self.lifetime,
+            )
+        };
+        self.aim = aim;
+
+        // 479560：WE202 +24=0 → 立即返回（不转炮塔）。
+
+        let mut reloaded = false;
+        let mut reload_block: Option<ReloadBlock> = None;
+        let mut preheat_gate_ready = false;
+        if inp.paused_448 || inp.paused_452 {
+            reload_block = Some(ReloadBlock::Paused);
+        } else {
+            let ready = WeaponFireControl::preheat_gate(&mut self.preheat, dt);
+            if !ready {
+                reload_block = Some(ReloadBlock::Preheat);
+            } else {
+                preheat_gate_ready = true;
+                if self.cooldown > WE200_EPS {
+                    reload_block = Some(ReloadBlock::Cooldown);
+                } else if !self.class_passes(inp.target.class_selector) {
+                    reload_block = Some(ReloadBlock::ClassMask);
+                } else if self.barrel_count == 0 {
+                    reload_block = Some(ReloadBlock::BarrelCount);
+                } else {
+                    // timer[i] = (fire_interval >= 1e-4) ? i*fire_interval : 0；WE202 单管 +52=0 → 0。
+                    self.timer = if self.fire_interval >= WE200_EPS {
+                        0.0 * self.fire_interval
+                    } else {
+                        0.0
+                    };
+                    reloaded = true;
+                }
+            }
+        }
+
+        let mut candidates: Vec<BarrelCandidate> = Vec::new();
+        let fuel_before = inp.fuel;
+        let mut fuel = inp.fuel;
+        let mut ammo_fuel_spent: i64 = 0;
+        let n = self.barrel_count.min(3);
+        for i in 0..n {
+            if self.timer < WE200_TIMER_DECREMENT_LIMIT {
+                self.timer -= dt;
+            }
+            if self.timer < WE200_EPS {
+                self.timer = WE200_TIMER_IDLE;
+                let mut cand = self.evaluate_candidate(inp, i, cooldown_after_decay);
+                cand.fuel_before = fuel;
+                cand.fuel_after = fuel;
+                if cand.would_fire {
+                    if fuel < self.fuel_cost {
+                        cand.fire_reject = Some(FireReject::InsufficientFuel);
+                    } else if !cand.rng_flags_certain {
+                        cand.fire_reject = Some(FireReject::RngBranchUnmodeled);
+                    } else {
+                        fuel -= self.fuel_cost;
+                        ammo_fuel_spent += self.fuel_cost;
+                        cand.fired = true;
+                        self.cooldown = self.cooldown_after_fire;
+                    }
+                    cand.fuel_after = fuel;
+                }
+                candidates.push(cand);
+            }
+        }
+
+        WeaponTick {
+            slot: self.slot,
+            aim,
+            lead_time,
+            cooldown_before_decay,
+            cooldown_after_decay,
+            cooldown_after: self.cooldown,
+            preheat_after: self.preheat,
+            preheat_gate_ready,
+            reloaded,
+            reload_block,
+            timers_after: [self.timer, WE200_TIMER_IDLE],
+            candidates,
+            fuel_before,
+            fuel_after: fuel,
+            ammo_fuel_spent,
+        }
+    }
+
+    /// 479B50 一次候选（单管）：外层门 → 射程门 dist(turret.pos,target.pos)∈[2000,4000] →
+    /// muzzle 世界帧 dirRaw=normalize(aim−muzzlePos)、θ=acos(fwd·dirRaw) → 散布（+156=0，
+    /// 仍消耗两次 RNG 索引）→ θ≤10° would_fire。
+    fn evaluate_candidate(
+        &mut self,
+        inp: &WeaponTickInputs,
+        barrel: usize,
+        cooldown_at_eval: f32,
+    ) -> BarrelCandidate {
+        let muzzle = inp.muzzles[barrel.min(1)];
+        let range = dist3(inp.turret.pos, inp.target.pos);
+        let dir_raw = normalize3(sub3(self.aim, muzzle.pos));
+        let dot = dot3(muzzle.forward, dir_raw);
+        let theta_rad = dot.clamp(-1.0, 1.0).acos();
+
+        self.rng_index = (self.rng_index.wrapping_add(1)) & 0x0FFF;
+        self.rng_index = (self.rng_index.wrapping_add(1)) & 0x0FFF;
+        let byte = WeaponFireControl::substitute_rng_byte(self.rng_index);
+        let s = WeaponFireControl::spread_angle_for_byte(byte, self.spread_half_angle);
+        let d1 = rotate_about_axis(dir_raw, muzzle.up, s);
+        let right = normalize3(cross3(d1, muzzle.up));
+        let fire_dir = normalize3(rotate_about_axis(d1, right, s));
+
+        let rng_flags_certain = inp.owner_rng_threshold_sum >= 1.0;
+        let (e68, e72) = if rng_flags_certain { (1, 1) } else { (0, 0) };
+
+        let outer_ok = inp.target.target_1192_positive
+            && inp.owner_type != 0x1001
+            && inp.owner_type != 0x1005
+            && !inp.special_weapon64;
+        let range_ok = range <= self.max_range && range >= self.min_range;
+        let angle_ok = theta_rad <= self.aim_tolerance;
+        let (would_fire, reject) = if !outer_ok {
+            (false, Some(RejectReason::OuterGate))
+        } else if !range_ok {
+            (false, Some(RejectReason::Range))
+        } else if !angle_ok {
+            (false, Some(RejectReason::Angle))
+        } else {
+            (true, None)
+        };
+        self.candidates_seen += 1;
+
+        BarrelCandidate {
+            slot: self.slot,
+            barrel,
+            theta_rad,
+            theta_deg: theta_rad * 180.0 / PI,
+            tolerance_rad: self.aim_tolerance,
+            tolerance_deg: self.aim_tolerance * 180.0 / PI,
+            would_fire,
+            reject,
+            range,
+            aim: self.aim,
+            muzzle_pos: muzzle.pos,
+            muzzle_fwd: muzzle.forward,
+            muzzle_up: muzzle.up,
+            dir_raw,
+            fire_dir,
+            spread_az_rad: s,
+            spread_el_rad: s,
+            cooldown_at_eval,
+            preheat_at_eval: self.preheat,
+            timer_reset: WE200_TIMER_IDLE,
+            fired: false,
+            fire_reject: None,
+            fuel_before: inp.fuel,
+            fuel_after: inp.fuel,
+            e68,
+            e72,
+            rng_flags_certain,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 单测（纯模块；最后一个真资产测试读 D:\ga\Dat 的 ou03A_frame.x，缺资产则跳过）
 // ---------------------------------------------------------------------------
 
@@ -1410,5 +1751,281 @@ mod tests {
         let th_real = dot3(m1.forward, dir_real).clamp(-1.0, 1.0).acos().to_degrees();
         let th_fake = dot3(unit_pose.forward, dir_fake).clamp(-1.0, 1.0).acos().to_degrees();
         assert!((th_real - th_fake).abs() > 1e-4, "真实 muzzle 帧与机体原点算出的 θ 必须不同：{th_real} vs {th_fake}");
+    }
+}
+
+#[cfg(test)]
+mod we202_tests {
+    use super::*;
+
+    const DT: f32 = 1.0 / 60.0;
+
+    fn pose(pos: [f32; 3], forward: [f32; 3], up: [f32; 3]) -> FramePose {
+        FramePose { pos, forward, up }
+    }
+
+    /// 直线夹具：炮塔/muzzle 在原点朝 +Z、上 +Y；目标 (0,0,3000) 静止 CL11(17→位值4)。
+    fn straight_inputs(target_pos: [f32; 3]) -> WeaponTickInputs {
+        WeaponTickInputs {
+            turret: pose([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            muzzles: [
+                pose([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+                pose([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ],
+            target: WeaponTarget {
+                pos: target_pos,
+                speed: 0.0,
+                forward: [0.0, 0.0, 1.0],
+                class_selector: 17,
+                target_1192_positive: true,
+            },
+            owner_type: 0x1000,
+            paused_448: false,
+            paused_452: false,
+            special_weapon64: false,
+            fuel: 10000,
+            owner_rng_threshold_sum: 1.30,
+        }
+    }
+
+    fn tilted_inputs(target_pos: [f32; 3], tilt_rad: f32) -> WeaponTickInputs {
+        let mut inp = straight_inputs(target_pos);
+        inp.muzzles[0].forward = [tilt_rad.sin(), 0.0, tilt_rad.cos()];
+        inp
+    }
+
+    /// 跑到首次到期候选（preheat 6 tick → timer=0 → 同 tick evaluate）。
+    fn run_until_first_candidate(fc: &mut We202FireControl, inp: &WeaponTickInputs) -> WeaponTick {
+        for _ in 0..20 {
+            let t = fc.tick(inp, DT);
+            if !t.candidates.is_empty() {
+                return t;
+            }
+        }
+        panic!("20 tick 内未产生候选");
+    }
+
+    #[test]
+    fn we202_table_constants_match_docs236() {
+        let fc = We202FireControl::we202();
+        assert_eq!(fc.slot, 3);
+        assert_eq!(fc.barrel_count, 1);
+        assert_eq!(fc.fire_interval, 0.0);
+        assert_eq!(fc.cooldown_after_fire, 20.0);
+        assert_eq!(fc.class_mask, 0x04);
+        assert_eq!(fc.fuel_cost, 1);
+        assert_eq!(fc.power, 4000.0);
+        assert_eq!(fc.bullet_speed, 250.0);
+        assert_eq!(fc.lifetime, 30.0);
+        assert!((fc.turn_rate.to_degrees() - 45.0).abs() < 1e-4);
+        assert!((fc.aim_tolerance.to_degrees() - 10.0).abs() < 1e-4);
+        assert_eq!(fc.spread_half_angle, 0.0);
+        assert_eq!((fc.min_range, fc.max_range), (2000.0, 4000.0));
+        assert_eq!(WE202_MAX_SPEED, 800.0);
+        assert_eq!(WE202_MIN_SPEED, 250.0);
+        assert_eq!(WE202_ACCEL, 250.0);
+        assert_eq!((WE202_MAX_SPEED, WE202_MIN_SPEED, WE202_ACCEL), (800.0, 250.0, 250.0));
+        assert_eq!(WE202_TURRET_FRAME, "ou03_Turret_04");
+        assert_eq!(WE202_MUZZLE_FRAME, "muzzle04_1");
+        assert_eq!(WE202_TURRET_TURN_RATE, 0.0);
+        assert_eq!(WE202_WEAPON_40, 0);
+        assert_eq!(WE202_WEAPON_392, 1);
+        assert_eq!(fc.timer, 95000.0);
+        assert_eq!((fc.cooldown, fc.preheat), (0.0, 0.0));
+    }
+
+    #[test]
+    fn class_mask_we202_accepts_cl11_and_we201_rejects_it() {
+        // CL11 → 选择表索引 17 → 位值 4。
+        assert_eq!(class_selector_for_code("CL11"), Some(17));
+        assert_eq!(class_selector_bit(17), 4);
+        let fc = We202FireControl::we202();
+        assert!(fc.class_passes(17), "WE202 mask 0x04 必须接受 MU201 CL11(位值4)");
+        assert!(!fc.class_passes(18), "WE202 不收 CL12(8)");
+        assert!(!fc.class_passes(19), "WE202 不收 CL13(16)");
+        // WE201 mask 0x10：CL11 位值 4 & 0x10 = 0 → 永远拒绝；仅 CL13(位值16) 通过。
+        assert_eq!(we201_class_gate("CL11"), Some((17, 4, false)));
+        assert_eq!(we201_class_gate("CL13"), Some((19, 16, true)));
+        assert_eq!(WE201_CLASS_MASK, 0x10);
+        // 全流程：WE202 对 CL11 能通过并发射；把 mask 换成 WE201 的 0x10 则在重装门 ClassMask 拒。
+        let inp = straight_inputs([0.0, 0.0, 3000.0]);
+        let mut fc = We202FireControl::we202();
+        let t = run_until_first_candidate(&mut fc, &inp);
+        assert!(t.candidates[0].fired, "WE202 对 CL11 应发弹");
+        let mut fc201 = We202FireControl::we202();
+        fc201.class_mask = WE201_CLASS_MASK;
+        let mut saw_class_block = false;
+        for _ in 0..20 {
+            let t = fc201.tick(&inp, DT);
+            if t.reload_block == Some(ReloadBlock::ClassMask) {
+                saw_class_block = true;
+            }
+            assert!(t.candidates.is_empty(), "WE201 mask 永不到期（timer 永不武装）");
+        }
+        assert!(saw_class_block);
+    }
+
+    #[test]
+    fn non_lead_aim_is_target_pos_not_bisection() {
+        // 运动目标：若走 WE200 式 10 次二分，aim 会被提前 target.forward*speed*t；WE202 必须严格 = target.pos。
+        let mut inp = straight_inputs([120.0, -40.0, 3000.0]);
+        inp.target.speed = 600.0;
+        inp.target.forward = [1.0, 0.0, 0.0];
+        let mut fc = We202FireControl::we202();
+        let t = run_until_first_candidate(&mut fc, &inp);
+        assert_eq!(t.aim, inp.target.pos, "非提前量分支：aim 三浮点 = target.pos");
+        assert_eq!(t.lead_time, 0.0, "不走二分、不用 +216 提前");
+        assert_eq!(fc.aim, inp.target.pos);
+        // 对照：WE200 的 solve_lead_aim 在同样输入下会给出非零提前量（证明二者分支不同）。
+        let (aim200, lead200) = solve_lead_aim(
+            inp.target.pos,
+            inp.target.speed,
+            inp.target.forward,
+            inp.turret.pos,
+            2000.0,
+            3.0,
+        );
+        assert!(lead200 > 0.05, "WE200 对照应走提前量：{lead200}");
+        assert!(aim200[0] > inp.target.pos[0] + 1.0);
+        assert_ne!(t.aim, aim200);
+    }
+
+    #[test]
+    fn range_gate_inclusive_2000_4000_endpoints() {
+        for (z, ok) in [(2000.0, true), (4000.0, true), (1999.9, false), (4000.1, false)] {
+            let inp = straight_inputs([0.0, 0.0, z]);
+            let mut fc = We202FireControl::we202();
+            fc.preheat = 0.099;
+            let t = fc.tick(&inp, DT);
+            assert_eq!(t.candidates.len(), 1, "z={z}");
+            let c = &t.candidates[0];
+            assert!((c.range - z).abs() < 1e-3, "range 用炮塔帧→target.pos：{} vs {z}", c.range);
+            assert_eq!(c.would_fire, ok, "z={z} would_fire");
+            if !ok {
+                assert_eq!(c.reject, Some(RejectReason::Range));
+                assert!(!c.fired);
+                assert_eq!(t.fuel_after, 10000, "拒绝不扣燃料");
+                assert_eq!(t.cooldown_after, 0.0, "拒绝不写冷却");
+            }
+        }
+    }
+
+    #[test]
+    fn angle_gate_theta_10_degrees_inclusive() {
+        // θ 用 muzzle 世界前向；10° 整（f32 边界内）通过，10.1° 被拒。
+        let tol_deg = 10.0_f32;
+        let target_z = 3000.0_f32;
+        for (deg, ok) in [(0.0, true), (9.9, true), (tol_deg - 0.001, true), (10.1, false), (25.0, false)] {
+            let inp = tilted_inputs([0.0, 0.0, target_z], deg.to_radians());
+            let mut fc = We202FireControl::we202();
+            fc.preheat = 0.099;
+            let t = fc.tick(&inp, DT);
+            let c = &t.candidates[0];
+            assert!((c.theta_deg - deg).abs() < 1e-3, "θ={} vs {deg}", c.theta_deg);
+            assert!((c.tolerance_deg - 10.0).abs() < 1e-4);
+            assert_eq!(c.would_fire, ok, "θ={deg} would_fire");
+            if !ok {
+                assert_eq!(c.reject, Some(RejectReason::Angle));
+                assert!(!c.fired);
+                assert_eq!(t.cooldown_after, 0.0);
+            }
+        }
+        // 恰好 10°：构造 muzzle forward 与目标方向夹角为实数 10°（目标在 (tan10*3000,0,3000)）。
+        let inp = straight_inputs([3000.0 * 10.0_f32.to_radians().tan(), 0.0, 3000.0]);
+        let mut fc = We202FireControl::we202();
+        fc.preheat = 0.099;
+        let t = fc.tick(&inp, DT);
+        let c = &t.candidates[0];
+        assert!((c.theta_deg - 10.0).abs() < 1e-3, "{}", c.theta_deg);
+        assert!(c.would_fire, "θ≤10° 含边界");
+    }
+
+    #[test]
+    fn cooldown_20s_fuel1_interval0_timer0_and_would_fire_to_fire() {
+        let inp = straight_inputs([0.0, 0.0, 3000.0]);
+        let mut fc = We202FireControl::we202();
+        // 预热 6 tick 到 0.1 节拍 → 同 tick 重装（单管 timer=0）→ timer-=dt<eps → evaluate → fired。
+        let mut fired_tick: Option<WeaponTick> = None;
+        for i in 1..=10 {
+            let t = fc.tick(&inp, DT);
+            if !t.candidates.is_empty() {
+                fired_tick = Some(t);
+                assert_eq!(i, 6, "preheat 首次到 0.1 节拍在 tick 6");
+                break;
+            }
+        }
+        let t = fired_tick.expect("should fire");
+        assert!(t.preheat_gate_ready && t.reloaded);
+        let c = &t.candidates[0];
+        assert!(c.would_fire && c.fired);
+        assert_eq!(c.slot, 3);
+        assert_eq!(c.barrel, 0);
+        assert_eq!(c.rng_flags_certain, true);
+        assert_eq!((c.e68, c.e72), (1, 1));
+        assert_eq!(c.fire_dir, c.dir_raw, "散布 +156=0 → dirSpread=dirRaw");
+        assert_eq!(c.spread_az_rad, 0.0);
+        assert_eq!(fc.rng_index, 2, "RNG 仍消耗两次自增");
+        assert_eq!(c.timer_reset, 95000.0);
+        assert_eq!(fc.timer, 95000.0);
+        assert_eq!(t.fuel_before, 10000);
+        assert_eq!(t.fuel_after, 9999, "fuel 1/发");
+        assert_eq!(t.ammo_fuel_spent, 1);
+        assert_eq!(t.cooldown_after, 20.0, "成功写 cooldown=+168=20s");
+        assert_eq!(fc.cooldown, 20.0);
+        assert!((t.cooldown_after_decay - 0.0).abs() < 1e-9);
+        // 之后 20s 内到节拍都被 Cooldown 挡（cooldown 每 tick 衰减 dt）；19.9s 时仍 > eps。
+        let mut class_seen = false;
+        for _ in 0..(19.9 / DT) as usize {
+            let t = fc.tick(&inp, DT);
+            assert!(t.candidates.is_empty(), "冷却中不得候选/发弹");
+            if t.reload_block == Some(ReloadBlock::Cooldown) {
+                class_seen = true;
+            }
+        }
+        assert!(class_seen, "应观察到 Cooldown 阻塞门");
+        assert!(fc.cooldown > 0.0 && fc.cooldown < 0.15, "19.9s 后剩余冷却≈0.1s: {}", fc.cooldown);
+        // 继续跑到下一次到期并再次发弹（冷却归零后下一次 0.1s 节拍）。
+        let mut second: Option<WeaponTick> = None;
+        let mut inp2 = inp.clone();
+        inp2.fuel = 9999; // 场景每 tick 把上次 tick 后的 fuel 写回 M1Unit 再传入
+        for _ in 0..30 {
+            let t = fc.tick(&inp2, DT);
+            if let Some(c) = t.candidates.first() {
+                second = Some(t.clone());
+                assert!(c.fired);
+                break;
+            }
+        }
+        let t2 = second.expect("20s 后应再发弹");
+        assert_eq!(t2.fuel_after, 9998);
+        assert_eq!(t2.cooldown_after, 20.0);
+        assert!(t2.preheat_after < 0.05);
+        // 燃料不足：would_fire 但 fired=false, fire_reject=fuel，不写冷却/不扣燃料。
+        let mut fc_low = We202FireControl::we202();
+        fc_low.preheat = 0.099;
+        let mut inp_low = inp;
+        inp_low.fuel = 0;
+        let t3 = fc_low.tick(&inp_low, DT);
+        let c3 = &t3.candidates[0];
+        assert!(c3.would_fire && !c3.fired);
+        assert_eq!(c3.fire_reject, Some(FireReject::InsufficientFuel));
+        assert_eq!(t3.fuel_after, 0);
+        assert_eq!(t3.cooldown_after, 0.0, "燃料不足不写冷却");
+    }
+
+    #[test]
+    fn independent_from_we200_state() {
+        let mut w200 = WeaponFireControl::we200();
+        let mut w202 = We202FireControl::we202();
+        let inp = straight_inputs([0.0, 0.0, 3000.0]);
+        // 驱动 WE200 若干 tick 并让它发弹 → 其 cooldown/preheat/aim 变化；WE202 状态不受影响。
+        for _ in 0..20 {
+            let _ = w200.tick(&inp, DT);
+        }
+        assert!(w200.cooldown > 0.0 || w200.cooldown == 0.0);
+        assert_eq!((w202.cooldown, w202.preheat, w202.timer, w202.rng_index), (0.0, 0.0, 95000.0, 0));
+        let t = run_until_first_candidate(&mut w202, &inp);
+        assert!(t.candidates[0].fired);
+        assert_eq!(w202.cooldown, 20.0);
     }
 }

@@ -207,9 +207,68 @@ impl We200SeKind {
     }
 }
 
+// ---------------------------------------------------------------------------
+// docs/237：WE202 槽3 中型导弹真实 SE（docs/236 §7.2）
+//   fire   `SLGSE_fire15_` → SE#49 → `seb_0515.wav`（#1=1）
+//   hit    `SLGSE_hit03_`  → SE#58 → `seb_0603.wav`（#1=2）
+//   flying `SLGSE_flying07_`→ SE#33 → `seb_0307.wav`（#1=2）
+// 全部按符号表名查 id，再按 id 查 SLG_SE.tbl 组，不硬编码编号。飞行 SE 的原版触发点/二级数组读者
+// 未闭合（docs/236 §7.2/§8.6）→ 本实现只在 WE202 发射成功时近似播一次（日志标 `flying07 launch-approx`）。
+// 三个 voice 与 WE200 的 fire04/hit05 完全独立（独立池/独立线程名/`[SLG-WE202-SFX]` 前缀）。
+// ---------------------------------------------------------------------------
+pub const WE202_FIRE_SYMBOL: &str = "SLGSE_fire15_";
+pub const WE202_HIT_SYMBOL: &str = "SLGSE_hit03_";
+pub const WE202_FLYING_SYMBOL: &str = "SLGSE_flying07_";
+pub const WE202_FIRE_FILE_FALLBACK: &str = "seb_0515.wav";
+pub const WE202_HIT_FILE_FALLBACK: &str = "seb_0603.wav";
+pub const WE202_FLYING_FILE_FALLBACK: &str = "seb_0307.wav";
+
+/// WE202 的三个 SE 种类（开火 / 命中 / 飞行（发射时近似一次））。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum We202SeKind {
+    Fire,
+    Hit,
+    Flying,
+}
+
+impl We202SeKind {
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::Fire => WE202_FIRE_SYMBOL,
+            Self::Hit => WE202_HIT_SYMBOL,
+            Self::Flying => WE202_FLYING_SYMBOL,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fire => "fire15",
+            Self::Hit => "hit03",
+            Self::Flying => "flying07 launch-approx",
+        }
+    }
+    fn fallback_file(self) -> &'static str {
+        match self {
+            Self::Fire => WE202_FIRE_FILE_FALLBACK,
+            Self::Hit => WE202_HIT_FILE_FALLBACK,
+            Self::Flying => WE202_FLYING_FILE_FALLBACK,
+        }
+    }
+    fn thread_name(self) -> &'static str {
+        match self {
+            Self::Fire => "slg-we202-fire",
+            Self::Hit => "slg-we202-hit",
+            Self::Flying => "slg-we202-flying",
+        }
+    }
+}
+
 /// 一个 WE200 SE 的实例池（最多 `#1` 个并发；真实 2）+ 计数器。日志前缀 `[SLG-WE200-SFX]`。
 struct We200Voice {
     kind: We200SeKind,
+    /// 日志前缀：WE200 = `[SLG-WE200-SFX]`；WE202 复用本池时 = `[SLG-WE202-SFX]`。
+    prefix: &'static str,
+    label: &'static str,
+    thread_name: &'static str,
     sound: Option<Arc<HitSound>>,
     file: String,
     se_id: Option<u32>,
@@ -230,8 +289,40 @@ struct We200Voice {
 
 impl We200Voice {
     fn new(kind: We200SeKind) -> Self {
+        Self::with_prefix(kind, "[SLG-WE200-SFX]")
+    }
+
+    fn new_we202(kind: We202SeKind) -> Self {
+        Self {
+            kind: We200SeKind::Fire,
+            prefix: "[SLG-WE202-SFX]",
+            label: kind.label(),
+            thread_name: kind.thread_name(),
+            sound: None,
+            file: kind.fallback_file().to_owned(),
+            se_id: None,
+            resolved_by_symbol: false,
+            max_instances: -1,
+            dedupe_ms: WE200_DEDUPE_MS,
+            slots: Vec::new(),
+            last_start: None,
+            requested: 0,
+            started: 0,
+            deduped: 0,
+            skipped_busy: 0,
+            skipped_unavailable: 0,
+            skipped_muted: 0,
+            logged_unavailable: false,
+            failed_once: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn with_prefix(kind: We200SeKind, prefix: &'static str) -> Self {
         Self {
             kind,
+            prefix,
+            label: kind.label(),
+            thread_name: kind.thread_name(),
             sound: None,
             file: kind.fallback_file().to_owned(),
             se_id: None,
@@ -287,7 +378,9 @@ impl We200Voice {
 
     /// 请求播一次（非阻塞）：回收已结束线程 → 静音/不可用/去重/池满判断 → 有空槽才 spawn 一个线程。
     fn play(&mut self, backend: &Arc<dyn HitSink>) {
-        let label = self.kind.label();
+        let label = self.label;
+        let prefix = self.prefix;
+        let thread_name = self.thread_name;
         self.requested += 1;
         let n = self.requested;
         // 回收已播完的槽位（join 线程，不泄漏）。
@@ -307,16 +400,16 @@ impl We200Voice {
             if !self.logged_unavailable {
                 self.logged_unavailable = true;
                 println!(
-                    "[SLG-WE200-SFX] warning: {label} 不可用（{}）→ silent（后续同类只计数不刷屏）",
+                    "{prefix} warning: {label} 不可用（{}）→ silent（后续同类只计数不刷屏）",
                     self.file
                 );
             }
-            println!("[SLG-WE200-SFX] {label} attempt #{n} → skip=unavailable");
+            println!("{prefix} {label} attempt #{n} → skip=unavailable");
             return;
         };
         if super::is_channel_muted(super::AudioChannel::Se) {
             self.skipped_muted += 1;
-            println!("[SLG-WE200-SFX] {label} attempt #{n} → skip=muted(SE)");
+            println!("{prefix} {label} attempt #{n} → skip=muted(SE)");
             return;
         }
         // 同一 id 短去重：窗口内连续请求合并（同 tick 多次 WE200 HIT/FIRE 只响一次）。
@@ -327,7 +420,7 @@ impl We200Voice {
         {
             self.deduped += 1;
             println!(
-                "[SLG-WE200-SFX] {label} attempt #{n} → skip=dedupe({}ms, active={live})",
+                "{prefix} {label} attempt #{n} → skip=dedupe({}ms, active={live})",
                 self.dedupe_ms
             );
             return;
@@ -338,7 +431,7 @@ impl We200Voice {
         let (Some(free_idx), true) = (free, live < cap) else {
             self.skipped_busy += 1;
             println!(
-                "[SLG-WE200-SFX] {label} attempt #{n} → skip=busy(active={live}/{cap}；SE#{} #1={} 活跃实例上限)",
+                "{prefix} {label} attempt #{n} → skip=busy(active={live}/{cap}；SE#{} #1={} 活跃实例上限)",
                 self.se_id.unwrap_or(0),
                 self.max_instances
             );
@@ -350,12 +443,11 @@ impl We200Voice {
         let failed_once = Arc::clone(&self.failed_once);
         let name = self.file.clone();
         let name_for_thread = name.clone();
-        let kind = self.kind;
         let spawned = std::thread::Builder::new()
-            .name(kind.thread_name().to_owned())
+            .name(thread_name.to_owned())
             .spawn(move || match backend.play(&sound, stop_for_thread) {
                 Ok(r) => println!(
-                    "[SLG-WE200-SFX] {label} play → {name_for_thread} ok: waveOut open={} prepare_ok={} write_ok={} write_fail={} buffers={} frames={} bytes={} unprepare_ok={} reset={} close={}（{:.3}s @ {} Hz）",
+                    "{prefix} {label} play → {name_for_thread} ok: waveOut open={} prepare_ok={} write_ok={} write_fail={} buffers={} frames={} bytes={} unprepare_ok={} reset={} close={}（{:.3}s @ {} Hz）",
                     r.open,
                     r.prepare_ok,
                     r.write_ok,
@@ -372,7 +464,7 @@ impl We200Voice {
                 Err(e) => {
                     if !failed_once.swap(true, Ordering::Relaxed) {
                         println!(
-                            "[SLG-WE200-SFX] warning: {label} play failed: {e}（静默降级；后续同类失败不再刷屏）"
+                            "{prefix} warning: {label} play failed: {e}（静默降级；后续同类失败不再刷屏）"
                         );
                     }
                 }
@@ -383,14 +475,14 @@ impl We200Voice {
                 self.started += 1;
                 self.last_start = Some(Instant::now());
                 println!(
-                    "[SLG-WE200-SFX] {label} attempt #{n} → started slot={free_idx}/{cap} file={name}（SE#{} #1={}）",
+                    "{prefix} {label} attempt #{n} → started slot={free_idx}/{cap} file={name}（SE#{} #1={}）",
                     self.se_id.unwrap_or(0),
                     self.max_instances
                 );
             }
             Err(e) => {
                 self.skipped_unavailable += 1;
-                println!("[SLG-WE200-SFX] warning: 无法创建 {} 线程：{e}（静默降级）", kind.thread_name());
+                println!("{prefix} warning: 无法创建 {thread_name} 线程：{e}（静默降级）");
             }
         }
     }
@@ -701,6 +793,13 @@ pub struct SlgSfx {
     we200_fire: We200Voice,
     /// docs/233：WE200 命中 SE（`SLGSE_hit05_` → SE60 → `seb_0605.wav`）实例池。
     we200_hit: We200Voice,
+    /// docs/237：WE202 开火 SE（`SLGSE_fire15_` → SE#49 → `seb_0515.wav`，#1=1）实例池。
+    we202_fire: We200Voice,
+    /// docs/237：WE202 命中 SE（`SLGSE_hit03_` → SE#58 → `seb_0603.wav`，#1=2）实例池。
+    we202_hit: We200Voice,
+    /// docs/237：WE202 飞行 SE（`SLGSE_flying07_` → SE#33 → `seb_0307.wav`，#1=2）实例池；
+    /// 原版触发点未闭合 → 只在发射成功时近似播一次。
+    we202_flying: We200Voice,
 }
 
 impl SlgSfx {
@@ -745,6 +844,9 @@ impl SlgSfx {
             play_failed_once: Arc::new(AtomicBool::new(false)),
             we200_fire: We200Voice::new(We200SeKind::Fire),
             we200_hit: We200Voice::new(We200SeKind::Hit),
+            we202_fire: We200Voice::new_we202(We202SeKind::Fire),
+            we202_hit: We200Voice::new_we202(We202SeKind::Hit),
+            we202_flying: We200Voice::new_we202(We202SeKind::Flying),
         }
     }
 
@@ -870,12 +972,78 @@ impl SlgSfx {
                 }
             }
         }
+        // docs/237：WE202 三个独立 SE（fire15/hit03/flying07）——同一真实符号表/SE 表链，独立池/前缀。
+        let mut resolved202: [Option<SlgSeMapping>; 3] = [None, None, None];
+        match (&se_bytes, &symbol_bytes) {
+            (Some(se), Ok(sym)) => {
+                for (i, kind) in [We202SeKind::Fire, We202SeKind::Hit, We202SeKind::Flying].into_iter().enumerate() {
+                    let symbol = kind.symbol();
+                    match resolve_se_by_symbol(se, sym, symbol) {
+                        Ok(m) => {
+                            let head: Vec<&str> = m.fields.iter().map(String::as_str).take(4).collect();
+                            println!(
+                                "[SLG-WE202-SFX] {symbol} → SE#{} → {SE_TABLE} #{} → {}（#1={}，字段=[{}]）",
+                                m.id,
+                                m.id,
+                                m.file,
+                                m.max_instances,
+                                head.join(", ")
+                            );
+                            self.voice_we202_mut(kind).configure(&m);
+                            resolved202[i] = Some(m);
+                        }
+                        Err(e) => {
+                            println!("[SLG-WE202-SFX] warning: {symbol} 映射失败（静默降级）：{e}");
+                            self.diagnostics.push(e);
+                        }
+                    }
+                }
+            }
+            (None, _) => println!("[SLG-WE202-SFX] warning: {SE_TABLE} 读不到（WE202 SE 静默降级）"),
+            (_, Err(e)) => println!("[SLG-WE202-SFX] warning: {SE_SYMBOL_TABLE} 读取失败：{e}（WE202 SE 静默降级）"),
+        }
+        for (i, kind) in [We202SeKind::Fire, We202SeKind::Hit, We202SeKind::Flying].into_iter().enumerate() {
+            let Some(m) = resolved202[i].as_ref() else {
+                continue;
+            };
+            match read_small(lib, &m.file, 64 * 1024) {
+                Ok(bytes) => match decode_hit_wav(&bytes, &m.file) {
+                    Ok(sound) => {
+                        println!(
+                            "[SLG-WE202-SFX] se{} {} decoded → {}",
+                            m.id,
+                            kind.label(),
+                            sound.describe()
+                        );
+                        self.voice_we202_mut(kind).sound = Some(Arc::new(sound));
+                    }
+                    Err(e) => {
+                        let msg = format!("se{} {} 解码失败：{e}", m.id, m.file);
+                        println!("[SLG-WE202-SFX] warning: {msg}（静默降级）");
+                        self.diagnostics.push(msg);
+                    }
+                },
+                Err(e) => {
+                    let msg = format!("se{} {} 读取失败：{e}", m.id, m.file);
+                    println!("[SLG-WE202-SFX] warning: {msg}（静默降级）");
+                    self.diagnostics.push(msg);
+                }
+            }
+        }
     }
 
     fn voice_mut(&mut self, kind: We200SeKind) -> &mut We200Voice {
         match kind {
             We200SeKind::Fire => &mut self.we200_fire,
             We200SeKind::Hit => &mut self.we200_hit,
+        }
+    }
+
+    fn voice_we202_mut(&mut self, kind: We202SeKind) -> &mut We200Voice {
+        match kind {
+            We202SeKind::Fire => &mut self.we202_fire,
+            We202SeKind::Hit => &mut self.we202_hit,
+            We202SeKind::Flying => &mut self.we202_flying,
         }
     }
 
@@ -1054,6 +1222,68 @@ impl SlgSfx {
         self.we200_hit.play(&self.backend);
     }
 
+    /// docs/237：播一次 WE202 开火 SE（`SLGSE_fire15_` → SE#49 → `seb_0515.wav`，#1=1，非阻塞）。
+    /// 仅由 `m2heavy` 的 WE202 LAUNCH 成功触发；与 WE200 的 fire04 池独立。
+    pub fn play_we202_fire(&mut self) {
+        self.we202_fire.play(&self.backend);
+    }
+
+    /// docs/237：播一次 WE202 命中 SE（`SLGSE_hit03_` → SE#58 → `seb_0603.wav`，#1=2，非阻塞）。
+    pub fn play_we202_hit(&mut self) {
+        self.we202_hit.play(&self.backend);
+    }
+
+    /// docs/237：播一次 WE202 飞行 SE（`SLGSE_flying07_` → SE#33 → `seb_0307.wav`，#1=2）。
+    /// **近似触发点**：原版在二级数组 +292 的读者/飞行中触发时机未闭合（docs/236 §7.2），
+    /// 这里只在 WE202 发射成功时播一次（不是原版 1:1 时序）。
+    pub fn play_we202_flying(&mut self) {
+        self.we202_flying.play(&self.backend);
+    }
+
+    /// WE202 各 SE 的解码缓存（测试/诊断）。
+    pub fn we202_fire_sound(&self) -> Option<&HitSound> {
+        self.we202_fire.sound.as_deref()
+    }
+    pub fn we202_hit_sound(&self) -> Option<&HitSound> {
+        self.we202_hit.sound.as_deref()
+    }
+    pub fn we202_flying_sound(&self) -> Option<&HitSound> {
+        self.we202_flying.sound.as_deref()
+    }
+    /// `(fire, hit, flying)` 解析出的 SE id（未解析 = None）。
+    pub fn we202_se_ids(&self) -> (Option<u32>, Option<u32>, Option<u32>) {
+        (self.we202_fire.se_id, self.we202_hit.se_id, self.we202_flying.se_id)
+    }
+    /// `(fire, hit, flying)` 是否都由真实符号表+SLG_SE.tbl 解析成功。
+    pub fn we202_resolved_by_table(&self) -> (bool, bool, bool) {
+        (
+            self.we202_fire.resolved_by_symbol,
+            self.we202_hit.resolved_by_symbol,
+            self.we202_flying.resolved_by_symbol,
+        )
+    }
+    pub fn we202_fire_file_name(&self) -> &str {
+        &self.we202_fire.file
+    }
+    pub fn we202_hit_file_name(&self) -> &str {
+        &self.we202_hit.file
+    }
+    pub fn we202_flying_file_name(&self) -> &str {
+        &self.we202_flying.file
+    }
+    pub fn we202_fire_counts(&self) -> (u64, u64, u64, u64, u64, u64) {
+        self.we202_fire.counts()
+    }
+    pub fn we202_hit_counts(&self) -> (u64, u64, u64, u64, u64, u64) {
+        self.we202_hit.counts()
+    }
+    pub fn we202_flying_counts(&self) -> (u64, u64, u64, u64, u64, u64) {
+        self.we202_flying.counts()
+    }
+    pub fn we202_max_instances(&self) -> (i32, i32, i32) {
+        (self.we202_fire.max_instances, self.we202_hit.max_instances, self.we202_flying.max_instances)
+    }
+
     /// WE200 开火音（解码缓存；诊断/测试用）。
     pub fn we200_fire_sound(&self) -> Option<&HitSound> {
         self.we200_fire.sound.as_deref()
@@ -1124,6 +1354,9 @@ impl SlgSfx {
         }
         self.we200_fire.stop();
         self.we200_hit.stop();
+        self.we202_fire.stop();
+        self.we202_hit.stop();
+        self.we202_flying.stop();
     }
 }
 

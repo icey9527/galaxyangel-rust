@@ -442,6 +442,19 @@ const FX_WE200_HIT_ATLAS_HALF_MIN: f32 = 6.0;
 const FX_WE200_HIT_ATLAS_HALF_MAX: f32 = 22.0;
 const FX_WE200_HIT_ATLAS_TINT: f32 = 1.0;
 
+/// docs/237（WE202 槽3，docs/236 §7）：枪口 CEffect 符号 `SLG_EFFECT_MUZZLE_LargeBeam002`
+/// → EFSm2Nm #103 → EffectsA #103 = `oe103A.tbl` → `oe103A01.mox`（真实网格+motion），表寿命 0.133s。
+pub(super) const FX_WE202_MUZZLE_SYMBOL: &str = "SLG_EFFECT_MUZZLE_LargeBeam002";
+/// docs/237：WE202 命中 CEffect 符号 `SLG_EFFECT_HIT_MiddleExplosion000` → EFSm2Nm #50 →
+/// EffectsA #50 = `oe050A.tbl`（与击毁爆炸同表；复用 `fx_kills` + `fx_kill_fireball`），寿命 2.41s。
+pub(super) const FX_WE202_HIT_SYMBOL: &str = "SLG_EFFECT_HIT_MiddleExplosion000";
+/// `oe103A.tbl` Effect0 总寿命：0 + 0 + 0.003 + 0.13 = 0.133s。
+pub(super) const FX_WE202_MUZZLE_LIFETIME: f32 = 0.133;
+/// `oe050A.tbl` 三段总寿命：2.41s（与击毁爆炸同表）。
+pub(super) const FX_WE202_HIT_LIFETIME: f32 = 2.41;
+/// 枪口加法亮度乘子（真实尺度 base_scale=1.0，不做展示归一）。
+const FX_WE202_MUZZLE_TINT: f32 = 1.0;
+
 /// `m2watch` 观测机位候选 yaw（度）：优先原版 cam1 首帧的 125°（受光面），其次 90°/60°/45°；
 /// 选「两舰 AABB 并集完整入屏且所需距离最小」者（并列保留靠前）。docs/221。
 #[cfg(feature = "debug-tools")]
@@ -668,6 +681,34 @@ pub(super) struct We200FxState {
 /// docs/233：WE200 CEffect 种类（枪口 / 命中）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum We200FxKind {
+    Muzzle,
+    Hit,
+}
+
+/// docs/237：WE202 槽3 一条 CEffect 可视输入（独立于 WE200 的 `We200FxState`；由
+/// `SlgScene` 的 WE202 运行态在真实 LAUNCH / HIT 时写入）。
+/// * `Muzzle`：`at` = 真实 `muzzle04_1` 世界位置（E+116），`dir` = 发射方向（E+120 = dirSpread），
+///   `up` = muzzle 世界 up（E+124）。
+/// * `Hit`：`at` = 导弹线段-包围球真实命中点 `hit_pos`，`dir` = 弹体方向；复用 `oe050A.tbl`
+///   （A01/A02 真实网格+motion + A03 粒子图集近似），在命中点独立起一个 2.41s 实例。
+/// `age` = `battle_elapsed − born_at`；`born_at` 用于确定性的粒子种子（同一次命中每帧恒定）。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct We202FxState {
+    pub kind: We202FxKind,
+    pub at: [f32; 3],
+    pub dir: [f32; 3],
+    pub up: [f32; 3],
+    pub age: f32,
+    pub seq: u32,
+    pub barrel: u8,
+    pub shot_id: u64,
+    pub born_frame: u64,
+    pub born_at: f32,
+}
+
+/// docs/237：WE202 CEffect 种类（枪口 `oe103A01` / 命中 `oe050A`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum We202FxKind {
     Muzzle,
     Hit,
 }
@@ -1342,6 +1383,47 @@ fn we200_hit_plan(
     out
 }
 
+/// docs/237：WE202 枪口 CEffect 绘制计划（`oe103A.tbl` Effect0 `oe103A01.mox` + 真实 motion）。
+/// 与 `we200_muzzle_plan` 同型：alpha 取真实表淡入/保持/淡出；`motion_t = max(0, age−start)`；
+/// 世界矩阵 = `fx_model_oriented_at(at, dir, up, 1.0)`（真实尺度）；`tint = FX_WE202_MUZZLE_TINT×alpha`。
+fn we202_muzzle_plan(
+    at: [f32; 3],
+    dir: [f32; 3],
+    up: [f32; 3],
+    age: f32,
+    slots: &[FxHitSlot],
+) -> Vec<FxDrawCpu> {
+    if !age.is_finite() || age < 0.0 || slots.is_empty() {
+        return Vec::new();
+    }
+    let lifetime = hit_sequence_lifetime(slots);
+    if !(lifetime.is_finite() && lifetime > 0.0) || age >= lifetime {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for slot in slots {
+        let Some(model) = slot.model else {
+            continue;
+        };
+        let alpha = slot.stage.alpha_at(age);
+        if alpha <= 0.0 {
+            continue;
+        }
+        let (scale, motion_t) = if slot.motion {
+            (slot.base_scale, Some((age - slot.stage.start).max(0.0)))
+        } else {
+            (slot.base_scale, None)
+        };
+        out.push(FxDrawCpu {
+            model,
+            world: fx_model_oriented_at(at, dir, up, scale),
+            tint: FX_WE202_MUZZLE_TINT * alpha,
+            motion_t,
+        });
+    }
+    out
+}
+
 /// docs/226：SplitMix64 finalizer（雪崩混合；纯函数）。
 #[inline]
 fn splitmix64_mix(mut z: u64) -> u64 {
@@ -1645,6 +1727,11 @@ pub(super) struct SlgReal3d {
     /// docs/233：最近一帧 WE200 CEffect 实际提交的 mesh draw 数（日志/诊断；默认局恒 0）。
     #[allow(dead_code)]
     pub(super) fx_we200_draws_last: usize,
+    /// docs/237：WE202 枪口 CEffect 槽位（真实 `oe103A.tbl` Effect0 → `oe103A01.mox` + motion）。
+    fx_we202_muzzle: Vec<FxHitSlot>,
+    /// docs/237：最近一帧 WE202 CEffect（枪口 oe103A01 + 命中 oe050A）实际提交的 mesh draw 数。
+    #[allow(dead_code)]
+    pub(super) fx_we202_draws_last: usize,
     /// docs/235：最近一帧 m2gunfight 的 WE200 击毁真实 `oe050A` 爆炸实际提交的 mesh draw 数
     /// （仅 `anchor_world=Some` 的 gunfight 条目；默认局/旧 0x1002 路径恒 0）。
     #[allow(dead_code)]
@@ -2885,6 +2972,96 @@ fn load_we200_fx(
     (muzzle_slots, hit_slots, hit_atlas, note)
 }
 
+/// docs/237：加载 WE202 槽3 的真实 CEffect 链（docs/236 §7）：
+/// * 枪口 `SLG_EFFECT_MUZZLE_LargeBeam002` → EFSm2Nm #103 → EffectsA #103 = `oe103A.tbl` →
+///   Effect0 `oe103A01.mox`（真实网格 + 真实 `_motion_0.x`，表 0.133s）。与 WE200 同型：真实
+///   资产尺度 `base_scale = 1.0`（不归一），沿 E+120 dir / E+124 up 定向。
+/// * 命中 `SLG_EFFECT_HIT_MiddleExplosion000` → EFSm2Nm #50 → EffectsA #50 = `oe050A.tbl`
+///   （要求与已加载击毁表同名；绘制直接复用 `fx_kills` + `fx_kill_fireball`，不重复加载模型）。
+/// 失败只 warning 并返回空槽位（不伪造特效，不 panic）。
+fn load_we202_fx(
+    assets: &Assets,
+    fx_models: &mut Vec<ModelCpu>,
+    textures: &mut HashMap<String, fmt_image::Surface>,
+    warnings: &mut Vec<String>,
+    fx_loaded: &mut Vec<String>,
+) -> (Vec<FxHitSlot>, String) {
+    let mut muzzle_slots: Vec<FxHitSlot> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    // ---- 枪口：oe103A ----
+    let muzzle_chain = fx_effect_id_from_symbol(assets, FX_WE202_MUZZLE_SYMBOL)
+        .and_then(|id| fx_effect_table_from_effects_a(assets, id).map(|t| (id, t)));
+    match muzzle_chain {
+        Ok((id, table)) => match assets
+            .read_path(&table)
+            .map_err(|e| format!("读不到 {table}：{e}"))
+            .and_then(|b| parse_fx_stages(&b, &table))
+        {
+            Ok((stages, stage_notes)) => {
+                warnings.extend(stage_notes);
+                let mut stage_desc = Vec::new();
+                for stage in &stages {
+                    let model = load_fx_model(assets, &stage.mox, fx_models, textures, warnings, fx_loaded);
+                    let (base_scale, motion, desc) = match model {
+                        Some(i) => {
+                            let ext = model_max_extent(&fx_models[i]).unwrap_or(0.0);
+                            let peak = fx_models[i].motion.as_ref().map(|m| m.peak_scalar());
+                            (
+                                1.0,
+                                fx_models[i].motion.is_some(),
+                                format!(
+                                    "{}（fx_models[{i}]：局部 ext={ext:.2}、motion peak={peak:?}、真实尺度 base_scale=1.0、{} 顶点/{} 三角）",
+                                    stage.mox,
+                                    fx_models[i].parts.iter().map(|p| p.vertices.len()).sum::<usize>(),
+                                    fx_models[i].parts.iter().map(|p| p.indices.len() / 3).sum::<usize>(),
+                                ),
+                            )
+                        }
+                        None => (1.0, false, format!("{}（加载失败，跳过）", stage.mox)),
+                    };
+                    stage_desc.push(format!(
+                        "{desc}；表 start={:.3}/fade_in={:.3}/hold={:.3}/fade_out={:.3} total={:.3}s",
+                        stage.start, stage.fade_in, stage.hold, stage.fade_out, stage.total()
+                    ));
+                    muzzle_slots.push(FxHitSlot { stage: stage.clone(), model, base_scale, motion });
+                }
+                let life = hit_sequence_lifetime(&muzzle_slots);
+                notes.push(format!(
+                    "枪口 {FX_WE202_MUZZLE_SYMBOL}→EFSm2Nm #{id}→{FX_EFFECTS_A_TABLE} #{id}={table}→{} 段[{}]，表总寿命 {life:.3}s；锚点=muzzle04_1 真实世界位置、沿发射方向 dir/up 定向；真实资产尺度无展示归一",
+                    stages.len(),
+                    stage_desc.join(" + ")
+                ));
+            }
+            Err(e) => warnings.push(format!("[M2 特效] WE202 枪口 {e}；枪口 CEffect 不播放")),
+        },
+        Err(e) => warnings.push(format!("[M2 特效] WE202 枪口符号链失败（{e}）；枪口 CEffect 不播放")),
+    }
+    // ---- 命中：oe050A（与击毁同表；只核对符号链并复用已加载模型） ----
+    let hit_chain = fx_effect_id_from_symbol(assets, FX_WE202_HIT_SYMBOL)
+        .and_then(|id| fx_effect_table_from_effects_a(assets, id).map(|t| (id, t)));
+    match hit_chain {
+        Ok((id, table)) if table.eq_ignore_ascii_case(FX_KILL_TABLE) => {
+            notes.push(format!(
+                "命中 {FX_WE202_HIT_SYMBOL}→EFSm2Nm #{id}→{FX_EFFECTS_A_TABLE} #{id}={table}（与击毁爆炸同表）：复用 fx_kills（A01 oe050A01 网格+motion 0.133s / A02 oe050A02 网格+motion 0.400s）+ fx_kill_fireball（A03 真实粒子发射器近似 2.410s）；在 WE202 命中点独立起 2.410s 实例（不覆盖/不共享 WE200 kill 实例）"
+            ));
+        }
+        Ok((id, table)) => warnings.push(format!(
+            "[M2 特效] WE202 命中符号链解析到 {table}（#{id}），与已加载击毁表 {FX_KILL_TABLE} 不同 → 不做命中 oe050A（不伪造）"
+        )),
+        Err(e) => warnings.push(format!("[M2 特效] WE202 命中符号链失败（{e}）；命中 CEffect 不播放")),
+    }
+    let mut note = String::from(
+        "docs/237 WE202 槽3 中型导弹 CEffect（仅 debug m2heavy 的 WE202 LAUNCH/HIT 触发；独立于 WE200/0x1002；命中弹体碰撞为包围球近似、A03 为固定种子静止粒子近似，非 1:1）",
+    );
+    if notes.is_empty() {
+        note.push_str("：未加载（见 warning）");
+    } else {
+        note.push('：');
+        note.push_str(&notes.join("；"));
+    }
+    (muzzle_slots, note)
+}
+
 /// 评估 `m2watch` 一个候选 yaw（docs/221）：按两舰 AABB 并集 `corners` 的 8 个角求把全部角
 /// 放进 NDC 边距 `M2WATCH_NDC_MARGIN` 所需的最小视距（深度 = d + rz，`eye = target − d·forward`；
 /// 要求 |r| ≤ margin·tan·depth → d ≥ |r|/(margin·tan) − rz，取各角最大值）。
@@ -3553,6 +3730,16 @@ impl SlgReal3d {
         );
         fx_note.push('；');
         fx_note.push_str(&fx_we200_note);
+        // docs/237：WE202 槽3 枪口/命中真实 CEffect（独立于 WE200；命中复用 fx_kills/fx_kill_fireball）。
+        let (fx_we202_muzzle, fx_we202_note) = load_we202_fx(
+            assets,
+            &mut fx_models,
+            &mut textures,
+            &mut warnings,
+            &mut fx_loaded,
+        );
+        fx_note.push('；');
+        fx_note.push_str(&fx_we202_note);
 
         let unit_instances = instances.iter().filter(|i| !i.is_background).count();
         let draws = models.iter().map(|m| m.parts.len()).sum::<usize>();
@@ -3620,6 +3807,8 @@ impl SlgReal3d {
             fx_we200_hits,
             fx_we200_hit_atlas,
             fx_we200_draws_last: 0,
+            fx_we202_muzzle,
+            fx_we202_draws_last: 0,
             fx_gunfight_kill_draws_last: 0,
             fx_gpu_models: Vec::new(),
             fx_draws_last: 0,
@@ -4740,6 +4929,18 @@ impl SlgReal3d {
         kills: &[KillFxState],
         we200: &[We200FxState],
     ) -> Vec<FxDrawCpu> {
+        self.plan_effect_draws_full4(fx, kills, we200, &[])
+    }
+
+    /// docs/237：`plan_effect_draws_full` + WE202 槽3 层（枪口 oe103A01 / 命中 oe050A）。
+    /// WE202 层追加在 WE200 之后（独立模型/独立计时；不与 WE200/0x1002 共用状态）。
+    fn plan_effect_draws_full4(
+        &self,
+        fx: &[BeamFxState],
+        kills: &[KillFxState],
+        we200: &[We200FxState],
+        we202: &[We202FxState],
+    ) -> Vec<FxDrawCpu> {
         let mut out = Vec::new();
         // 当前相机的 forward（束身 billboard 的朝向）；m2watch 下 active 相机即观测机位。
         let rig = *self.active_rig();
@@ -4832,6 +5033,8 @@ impl SlgReal3d {
         out.extend(self.plan_kill_draws(kills, camera_forward, zoom));
         // docs/233：WE200 普通机关炮真实 CEffect 层（只有 WE200 FIRE/HIT 输入才非空）。
         out.extend(self.plan_we200_draws(we200, camera_forward));
+        // docs/237：WE202 槽3 中型导弹 CEffect 层（只有 WE202 LAUNCH/HIT 输入才非空）。
+        out.extend(self.plan_we202_draws(we202, camera_forward));
         out
     }
 
@@ -4867,6 +5070,42 @@ impl SlgReal3d {
         out
     }
 
+    /// docs/237：把 [`We202FxState`] 列表变成 WE202 CEffect 的 mesh draw（纯 CPU）：
+    /// * 枪口 → `we202_muzzle_plan`（真实 `oe103A.tbl` Effect0 `oe103A01.mox` + motion，0.133s）；
+    /// * 命中 → 复用击毁表 `oe050A.tbl`（`fx_kills` + `fx_kill_fireball`）在命中点/弹体方向起独立
+    ///   实例；A03 粒子种子 = 命中序号 + shot_id 的稳定哈希（每枚导弹命中固定，不逐帧重抽）。
+    fn plan_we202_draws(
+        &self,
+        we202: &[We202FxState],
+        camera_forward: [f32; 3],
+    ) -> Vec<FxDrawCpu> {
+        let mut out = Vec::new();
+        for st in we202 {
+            match st.kind {
+                We202FxKind::Muzzle => out.extend(we202_muzzle_plan(
+                    st.at,
+                    st.dir,
+                    st.up,
+                    st.age,
+                    &self.fx_we202_muzzle,
+                )),
+                We202FxKind::Hit => {
+                    let seed = kill_fx_seed("WE202-HIT", st.seq, st.shot_id as f32 + st.born_at);
+                    out.extend(kill_plan_with_fireball(
+                        st.at,
+                        st.age,
+                        &self.fx_kills,
+                        self.fx_kill_fireball.as_ref(),
+                        camera_forward,
+                        self.fx_view_zoom,
+                        seed,
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     /// 提交真实 CEffect 静态网格的 **3D 加法混合** draw（`oe130A01`/`oe130A02` 光束 + `oe521A01..06` 命中连播）。
     ///
     /// 必须在 `draw`（懒上传 + `set_camera3d`）之后、`end_frame` 之前调用。默认 M1 局
@@ -4896,28 +5135,49 @@ impl SlgReal3d {
         kills: &[KillFxState],
         we200: &[We200FxState],
     ) -> usize {
-        let (base_plan, we200_plan) = if (fx.is_empty() && kills.is_empty() && we200.is_empty()) || !self.uploaded {
-            (Vec::new(), Vec::new())
-        } else {
-            let base = self.plan_effect_draws_with_kills(fx, kills);
-            let we200_plan = if we200.is_empty() {
-                Vec::new()
+        self.draw_effects_with_weapons(renderer, fx, kills, we200, &[])
+    }
+
+    /// docs/237：`draw_effects_with_we200` + WE202 槽3 层（枪口 `oe103A01` / 命中 `oe050A`）。
+    /// 返回本帧全部 effect mesh draw 数；WE200/WE202 各自提交数分别记在
+    /// [`Self::fx_we200_draws_last`] / [`Self::fx_we202_draws_last`]。
+    pub(super) fn draw_effects_with_weapons(
+        &mut self,
+        renderer: &mut Renderer,
+        fx: &[BeamFxState],
+        kills: &[KillFxState],
+        we200: &[We200FxState],
+        we202: &[We202FxState],
+    ) -> usize {
+        let (base_plan, we200_plan, we202_plan) =
+            if (fx.is_empty() && kills.is_empty() && we200.is_empty() && we202.is_empty()) || !self.uploaded {
+                (Vec::new(), Vec::new(), Vec::new())
             } else {
+                let base = self.plan_effect_draws_with_kills(fx, kills);
                 let rig = *self.active_rig();
                 let camera_forward = forward_from_ypr(rig.yaw, rig.pitch);
-                self.plan_we200_draws(we200, camera_forward)
+                let we200_plan = if we200.is_empty() {
+                    Vec::new()
+                } else {
+                    self.plan_we200_draws(we200, camera_forward)
+                };
+                let we202_plan = if we202.is_empty() {
+                    Vec::new()
+                } else {
+                    self.plan_we202_draws(we202, camera_forward)
+                };
+                if base.is_empty() && we200_plan.is_empty() && we202_plan.is_empty() {
+                    (Vec::new(), Vec::new(), Vec::new())
+                } else {
+                    // 只有真正要画时才设置相机/灯光（保持无特效帧与原路径完全一致）。
+                    renderer.set_camera3d(self.camera);
+                    renderer.set_lights3d(&self.lights);
+                    (base, we200_plan, we202_plan)
+                }
             };
-            if base.is_empty() && we200_plan.is_empty() {
-                (Vec::new(), Vec::new())
-            } else {
-                // 只有真正要画时才设置相机/灯光（保持无特效帧与原路径完全一致）。
-                renderer.set_camera3d(self.camera);
-                renderer.set_lights3d(&self.lights);
-                (base, we200_plan)
-            }
-        };
         let mut drawn = 0usize;
         let mut we200_drawn = 0usize;
+        let mut we202_drawn = 0usize;
         // docs/235：把本帧 gunfight 的 WE200 击毁 oe050A 层实际提交的 draw 单独计数（只读规划，
         // 不改变 base_plan 的提交顺序/结果）。仅 `anchor_world=Some` 的条目属于该层。
         let mut gunfight_kill_drawn = 0usize;
@@ -4947,7 +5207,7 @@ impl SlgReal3d {
                 }
             }
         }
-        for (is_we200, plan) in [(false, &base_plan), (true, &we200_plan)] {
+        for (is_we200, is_we202, plan) in [(false, false, &base_plan), (true, false, &we200_plan), (false, true, &we202_plan)] {
             for d in plan {
                 let Some(model) = self.fx_gpu_models.get(d.model) else {
                     continue;
@@ -4980,11 +5240,15 @@ impl SlgReal3d {
                     if is_we200 {
                         we200_drawn += 1;
                     }
+                    if is_we202 {
+                        we202_drawn += 1;
+                    }
                 }
             }
         }
         self.fx_draws_last = drawn;
         self.fx_we200_draws_last = we200_drawn;
+        self.fx_we202_draws_last = we202_drawn;
         self.fx_gunfight_kill_draws_last = gunfight_kill_drawn;
         drawn
     }
@@ -6001,7 +6265,7 @@ mod tests {
         // fx_models 加载顺序：0=oe130A01（星芒）、1=oe130A02（束身）、2..7=oe521A01..06（命中连播）、
         // 8=oe050A01、9=oe050A02（击毁网格+motion）、10..25=oe050A03 粒子图集 16 帧单 quad。
         // docs/233：26（0x1002 既有层）+ 4（WE200：oe150A01、oe080A01、oe080A02、oe080A03 单 quad 近似） = 30。
-        assert_eq!(r.fx_models.len(), 30, "oe130A01 + oe130A02 + oe521A01..06 + oe050A01/02 + 16 帧 A03 图集 + WE200 4；warnings={:?}", r.warnings);
+        assert_eq!(r.fx_models.len(), 31, "oe130A01 + oe130A02 + oe521A01..06 + oe050A01/02 + 16 帧 A03 图集 + WE200 4 + docs/237 WE202 枪口 oe103A01（命中复用 fx_kills 的 oe050A01/02，不另加模型）；warnings={:?}", r.warnings);
         assert_eq!(r.fx_beam, Some(0), "oe130A01 星芒下标");
         assert_eq!(r.fx_beam_body, Some(1), "oe130A02 束身下标");
         assert!(r.warnings.iter().all(|w| !w.contains("M2 特效")), "真实资产不应有 M2 特效 warning：{:?}", r.warnings);
@@ -6166,7 +6430,7 @@ mod tests {
         let r = SlgReal3d::load(&assets, 0x0111, false).expect("mp01_1_1 真实 3D 加载");
         eprintln!("[fx-kill] info: {}", r.info);
         assert!(r.warnings.is_empty(), "真实 oe050A 资产应零 warning：{:?}", r.warnings);
-        assert_eq!(r.fx_models.len(), 30, "docs/233：既有 26 + WE200 4 个（oe150A01/oe080A01/oe080A02/oe080A03 单 quad）");
+        assert_eq!(r.fx_models.len(), 31, "docs/233：既有 26 + WE200 4 个（oe150A01/oe080A01/oe080A02/oe080A03 单 quad）+ docs/237 WE202 1 个（oe103A01；命中复用 fx_kills）");
         assert_eq!(r.fx_kills.len(), 3, "oe050A.tbl → Effect0..2 三段");
         let expected = [
             ("oe050A01.mox", 0.033f32, 0.034f32, 0.033f32, 0.033f32, Some(8usize), "oe051u00.bmp", true),
@@ -7485,7 +7749,8 @@ mod tests {
         let assets = Assets::open_default().expect("真实资产");
         let r = SlgReal3d::load(&assets, 0x0111, false).expect("mp01_1_1 真实 3D 加载");
         assert!(r.warnings.iter().all(|w| !w.contains("M2 特效")), "真实 WE200 资产不应有 warning：{:?}", r.warnings);
-        assert_eq!(r.fx_models.len(), 30);
+        // docs/237：+1 = WE202 枪口 oe103A01（命中复用 fx_kills）。
+        assert_eq!(r.fx_models.len(), 31);
         // ── 枪口：oe150A.tbl Effect0 → oe150A01.mox（真实网格 + motion，1 段，0.100s）
         assert_eq!(r.fx_we200_muzzle.len(), 1, "oe150A.tbl 只有 Effect0 一段");
         let m = &r.fx_we200_muzzle[0];
@@ -7776,4 +8041,5 @@ mod tests {
         oldm.age = 0.1;
         assert!(r.plan_we200_draws(&[oldm], [0.0, 0.0, 1.0]).is_empty());
     }
+
 }

@@ -570,6 +570,33 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
     #[cfg(feature = "debug-tools")]
     if let Some(line) = scene.debug_m2approach_hud_line() {
         if scene.m2gunfight_demo_enabled() {
+            if scene.m2heavy_demo_enabled() {
+                // docs/237（仅 debug `--cam-script m2heavy`）：独立 6 行 debug 横幅 + 1 行动态状态
+                // （旧 m2gunfight / m2approach 分支像素逐字节不变）。面板 58..174，仍在真实 HUD 安全区。
+                fill_rect(&mut c, 0, 58, W as i32, 116, premul([10, 14, 24], 215));
+                if let Some(fb) = font_body {
+                    const HEAVY_BANNER: [&str; 6] = [
+                        "[SLG-DEMO] m2heavy：WE200槽0机关炮 + WE202槽3中型导弹（debug非默认/非1:1）",
+                        "无0x1002桥(oe130/oe521恒0)；省略避碰/自动索敌/真实CShot几何；线段-包围球近似",
+                        "WE202: 1管 cooldown20s fuel1 power4000 speed250 tol10° range2000..4000 +52=0",
+                        "WE202: 4751E0 f32 4200伤害/发；直击仅一次无AOE/近炸；寿命30s；制导仅前20s",
+                        "WE202: 转向45°/s 加速±250/s 速度[250,800]；归巢=target.pos+目标3x3×固定偏移",
+                        "FX: oe103A01枪口0.133s / oe050A命中2.41s；SE fire15/hit03/flying07(发射近似)",
+                    ];
+                    for (i, text) in HEAVY_BANNER.iter().enumerate() {
+                        draw_text(
+                            &mut c,
+                            fb,
+                            4,
+                            58 + 16 * i as i32,
+                            text,
+                            if i == 0 { C_HINT } else { C_DIM },
+                            632,
+                        );
+                    }
+                    draw_text(&mut c, fb, 4, 58 + 16 * 6, &format!("MU101→MU201 {line}"), C_TEXT, 632);
+                }
+            } else {
             // docs/234（仅 debug `--cam-script m2gunfight`）：独立 6 行 debug 横幅（旧 m2approach 像素不变）。
             // 每行按 SystemFont::advance().round() 实宽核对 ≤632px（draw_text 逐字取整）。
             fill_rect(&mut c, 0, 58, W as i32, 100, premul([10, 14, 24], 215));
@@ -593,6 +620,7 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
                     C_TEXT,
                     632,
                 );
+            }
             }
         } else {
         fill_rect(&mut c, 0, 58, W as i32, 84, premul([10, 14, 24], 215));
