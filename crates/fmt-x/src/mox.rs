@@ -9,6 +9,12 @@
 //! 注意：`[Mesh]` 的键名是 `Num` / `0`..（IIDX 把 `#Num` 存成名字键、`#0` 存成 ordinal 0）；
 //! 这里用 `get_int("Mesh","Num")` / `get_str("Mesh", &i.to_string())`。缺段/缺键按 0/None
 //! 容忍（别的 `.mox` 如场景对象 `ob41.mox` 可能没有某些键），但读到的类型不符由 IIDX 处理。
+//!
+//! 粒子图集（真实样本 `oe050A03.mox`）：`[Anim_0]`（`Num=16`,`Loop=0`）+ `[Mesh]`（`Num=16`,
+//! `Tex=oe050U00.bmp`）仍是 IIDX 容器，但不是静态 `.x` 网格。实测 `[Mesh]` ordinal 每帧占 10 个
+//! 槽位（`#0..#5`、`#10..#15`、…、`#150..#155`，共 16 帧），前 4 个是 UV 矩形、后 2 个是宽高；
+//! `[Anim_0]` 的 `#100..#115` 为每帧 0.064 秒。这里只按这个**已实测的布局**严格解析，布局不符
+//! 返回 `particle_atlas = None`（静态网格与公告板调用方完全不受影响）。
 
 use fmt_tbl::Iidx;
 
@@ -52,7 +58,11 @@ pub struct MoxFile {
     ///
     /// 前 4 个看起来像 UV 矩形（0,0,1,1），后 2 个像公告板世界宽高；本 crate 只原样解析，
     /// 不替调用方下语义结论。普通单位 mox 没有这 6 个 ordinal → `None`。
+    /// 粒子图集 `oe050A03.mox` 也有前 6 个数值槽（第一帧 UV/宽高）；调用方应先看
+    /// [`Self::particle_atlas`]。
     pub quad: Option<[f32; 6]>,
+    /// 粒子图集（仅当实测的 `[Anim_0]` + `[Mesh] Tex` 布局严格成立时 = Some）。
+    pub particle_atlas: Option<MoxParticleAtlas>,
     /// `[Mesh] #Frame` 的 frame 树 `.x` 文件名（可能为 None）。
     pub frame_name: Option<String>,
     /// `[Motion] #Num`（真实 `ou02A`=0；静态首里程碑只要求 0）。
@@ -63,10 +73,82 @@ pub struct MoxFile {
     pub lod: Vec<(u32, String)>,
 }
 
+/// 粒子图集的一帧（真实 `oe050A03.mox` `[Mesh] #(10*f)..#(10*f+5)`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoxParticleAtlasFrame {
+    /// UV 矩形 `[u0, v0, u1, v1]`（归一化 0..1；真实 4×4 图集按行优先）。
+    pub uv: [f32; 4],
+    /// 该帧名义宽高（世界单位；真实每帧 150×150）。
+    pub size: [f32; 2],
+    /// 该帧展示时长（秒；真实 `[Anim_0] #100..#115` 全为 0.064）。
+    pub duration: f32,
+}
+
+/// 真实 `oe050A03.mox` 的粒子图集元数据（只解析，不实现原版粒子发射器）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoxParticleAtlas {
+    /// `[Mesh] Tex`（真实 `oe050U00.bmp`，256×256 24bpp，4×4 格）。
+    pub texture: String,
+    /// 图集帧，按 `[Mesh]` ordinal 行优先顺序。
+    pub frames: Vec<MoxParticleAtlasFrame>,
+    /// `[Anim_0] Loop`（真实 0 = 非循环；播放端夹末帧）。
+    pub looped: bool,
+}
+
 fn u32_key(iidx: &Iidx<'_>, section: &str, key: &str) -> u32 {
     iidx.get_int(section, key)
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(0)
+}
+
+/// 严格解析真实 `oe050A03.mox` 型粒子图集；任何字段缺失/非法/布局不符 → None。
+fn parse_particle_atlas(iidx: &Iidx<'_>, tex: &str) -> Option<MoxParticleAtlas> {
+    let frames = usize::try_from(iidx.get_int("Anim_0", "Num")?).ok()?;
+    if frames == 0 || frames > 64 {
+        return None;
+    }
+    let mesh_num = usize::try_from(iidx.get_int("Mesh", "Num")?).ok()?;
+    if mesh_num != frames {
+        return None;
+    }
+    let looped = iidx.get_int("Anim_0", "Loop").unwrap_or(0) != 0;
+    let mut out = Vec::with_capacity(frames);
+    for f in 0..frames {
+        let base = (f as u32) * 10;
+        let num = |k: u32| -> Option<f32> {
+            iidx.get_by_id_str("Mesh", base + k)
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|x| x.is_finite())
+        };
+        let (u0, v0, u1, v1, w, h) = (num(0)?, num(1)?, num(2)?, num(3)?, num(4)?, num(5)?);
+        if !(0.0..=1.0).contains(&u0)
+            || !(0.0..=1.0).contains(&v0)
+            || !(0.0..=1.0).contains(&u1)
+            || !(0.0..=1.0).contains(&v1)
+            || u1 <= u0
+            || v1 <= v0
+            || w <= 0.0
+            || h <= 0.0
+        {
+            return None;
+        }
+        let duration = iidx
+            .get_by_id_str("Anim_0", 100 + f as u32)?
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|x| x.is_finite() && *x > 0.0)?;
+        out.push(MoxParticleAtlasFrame {
+            uv: [u0, v0, u1, v1],
+            size: [w, h],
+            duration,
+        });
+    }
+    Some(MoxParticleAtlas {
+        texture: tex.to_owned(),
+        frames: out,
+        looped,
+    })
 }
 
 /// 解析 `.mox`（IIDX 容器）。任何容器级错误返回 [`XError`]。
@@ -103,6 +185,9 @@ pub fn parse_mox(bytes: &[u8]) -> Result<MoxFile, XError> {
         }
         ok.then_some(q)
     };
+    let particle_atlas = tex
+        .as_deref()
+        .and_then(|t| parse_particle_atlas(&iidx, t));
     let frame_name = iidx.get_str("Mesh", "Frame").filter(|s| !s.is_empty());
     let motion_count = u32_key(&iidx, "Motion", "Num");
     let description = MoxDescription {
@@ -123,6 +208,7 @@ pub fn parse_mox(bytes: &[u8]) -> Result<MoxFile, XError> {
         mesh_names,
         tex,
         quad,
+        particle_atlas,
         frame_name,
         motion_count,
         description,

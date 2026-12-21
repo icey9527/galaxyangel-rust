@@ -1301,6 +1301,11 @@ impl SlgScene {
                             if killed {
                                 self.units[target_idx].alive = false;
                                 self.units[target_idx].target_mu = None;
+                                // docs/224（仅可视）：真实 0x1002 槽 0 命中把目标 alive 打到 false →
+                                // 记录击毁二次爆炸起点/目标（一次；不改任何规则数值）。
+                                if let Some(stats) = self.units[i].combat.as_mut() {
+                                    stats.mark_kill_fx(&target_mu, self.battle_elapsed);
+                                }
                                 if attacker_aw && !target_aw {
                                     self.ef_destroyed_by_aw += 1;
                                 } else if !attacker_aw && target_aw {
@@ -1390,6 +1395,10 @@ impl SlgScene {
                             if killed {
                                 self.units[target_idx].alive = false;
                                 self.units[target_idx].target_mu = None;
+                                // docs/224（仅可视）：真实 0x1002 槽 1 命中击毁 → 记录二次爆炸起点/目标。
+                                if let Some(stats) = self.units[i].combat.as_mut() {
+                                    stats.mark_kill_fx(&target_mu, self.battle_elapsed);
+                                }
                                 if attacker_aw && !target_aw {
                                     self.ef_destroyed_by_aw += 1;
                                 } else if !attacker_aw && target_aw {
@@ -1452,6 +1461,8 @@ impl SlgScene {
                 stats.beam_target_mu = Some(fire_target_mu);
                 stats.beam_hit_at = None;
                 stats.beam_slot1_hit_at = None;
+                stats.kill_fx_at = None;
+                stats.kill_fx_target_mu = None;
             }
             me.fuel = (me.fuel - fuel_cost).max(0);
             me.cooldown = fire_window;
@@ -1955,6 +1966,37 @@ impl SlgScene {
         out
     }
 
+    /// docs/224：击毁二次爆炸（真实 `oe050A.tbl` → `oe050A01..03`）的纯可视输入。
+    ///
+    /// 只认 [`CombatStats::kill_fx_at`]/[`CombatStats::kill_fx_target_mu`]：二者只在
+    /// `step_beam_unit` 的真实 0x1002 槽 0/1 命中 `killed` 分支写入（`beam_shots > 0` 必然成立）。
+    /// 默认 M1 局（`beam_shots == 0`）、M1 占位击毁、m2battle 收尾夹具的 MU103 死亡都不会产生条目。
+    /// 战斗已判定（`last_code.is_some()`）后不再提交（`battle_elapsed` 已冻结；避免击毁火球僵在
+    /// 结算画面，也保持 beamtest 的 04_verdict/05_finished 既有基线）。不改任何规则/伤害/HP/计时。
+    pub(super) fn kill_fx_states(&self) -> Vec<super::real3d::KillFxState> {
+        if self.last_code.is_some() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for u in &self.units {
+            let Some(c) = u.combat.as_ref() else {
+                continue;
+            };
+            if c.beam_shots == 0 {
+                continue;
+            }
+            let (Some(at), Some(target_id)) = (c.kill_fx_at, c.kill_fx_target_mu.as_ref()) else {
+                continue;
+            };
+            let age = (self.battle_elapsed - at).max(0.0);
+            out.push(super::real3d::KillFxState {
+                target_id: target_id.clone(),
+                age,
+            });
+        }
+        out
+    }
+
     /// 640×480 画面（2026-12-20：真实 3D 背景 + 太空元素近似 + M1 占位 HUD 叠层）：
     /// * 真实 3D 可用时：先向 `Renderer` 提交真实 3D（au 帧单位 + cam1 首帧 + 真灯光），
     ///   再返回 2D 列表：**太空元素**（仅 0x0111：`planet_01` 行星公告板 `ob20A_0.dds` 普通 alpha +
@@ -1968,6 +2010,8 @@ impl SlgScene {
         if self.real3d.is_some() && !self.real3d_failed {
             // M2 0x1002 可视特效输入：默认 M1 局为空（`beam_shots==0`）→ 不提交 effect draw。
             let fx_inputs = self.beam_fx_states();
+            // docs/224：真实 0x1002 命中击毁时的额外 oe050A 二次爆炸层（默认局/收尾后为空）。
+            let kill_inputs = self.kill_fx_states();
             let mut r3d = self.real3d.take().expect("checked is_some");
             // 存活集合来自 M1 占位规则（不是原版规则）：阵亡单位不再出现在 3D 背景里。
             let alive: HashSet<String> = self
@@ -1979,14 +2023,14 @@ impl SlgScene {
             let res = r3d.draw(renderer, &alive);
             // 真实 CEffect 静态网格（3D 加法混合）：仅规则层 `beam_shots>0` 且飞行中/命中后 0.6s 内。
             let fx_drawn = if res.is_ok() {
-                r3d.draw_effects(renderer, &fx_inputs)
+                r3d.draw_effects_with_kills(renderer, &fx_inputs, &kill_inputs)
             } else {
                 0
             };
             self.real3d = Some(r3d);
             if fx_drawn != self.fx_draws_seen {
                 println!(
-                    "[SLG-FX] M2 0x1002 真实 CEffect motion 关键帧 draw 数 {} → {}（battle_elapsed={:.3}s；oe130A01/oe130A02 光束 + oe521A.tbl 命中连播，真实 *_motion_0.x rotation/scale/translation，3D 加法混合，展示基线近似非原版 1:1）",
+                    "[SLG-FX] M2 0x1002 真实 CEffect motion 关键帧 draw 数 {} → {}（battle_elapsed={:.3}s；oe130A01/oe130A02 光束 + oe521A.tbl 命中连播 + oe050A.tbl 击毁二次爆炸（oe050A01/02 网格+motion；oe050A03 粒子图集单 billboard 近似），真实 3D 加法混合，展示基线近似非原版 1:1）",
                     self.fx_draws_seen, fx_drawn, self.battle_elapsed
                 );
                 self.fx_draws_seen = fx_drawn;
@@ -3142,6 +3186,15 @@ pub fn debug_rat_sp_full(&mut self) {
     #[cfg(test)]
     pub(crate) fn set_rule_for_test(&mut self, f: impl FnOnce(&mut StageRules)) {
         f(&mut self.rules);
+    }
+
+    /// docs/224：仅单测用——压低某个目标 HP 以验证「真实 0x1002 槽 0 命中击毁」的视觉触发分支。
+    /// 只改 HP 字段（不改规则/伤害公式/光束状态）；生产构建不编译。
+    #[cfg(test)]
+    pub(crate) fn set_unit_hp_for_test(&mut self, mu_id: &str, hp: i64) {
+        if let Some(u) = self.units.iter_mut().find(|u| u.mu_id == mu_id) {
+            u.hp = hp.max(1);
+        }
     }
 
     /// 无 GPU 自测入口：加载字体（若有）并构建当前 640×480 占位画布。

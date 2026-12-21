@@ -59,7 +59,9 @@ pub use motion::{
     extract_motion_keys, parse_motion_x, sample_quat, sample_vec3, MotionAnimation, MotionFile,
     MotionSample, MotionSet, QuatKey, Vec3Key,
 };
-pub use mox::{MoxDescription, MoxFile, parse_mox};
+pub use mox::{
+    parse_mox, MoxDescription, MoxFile, MoxParticleAtlas, MoxParticleAtlasFrame,
+};
 pub use xof::{
     extract_animated_mesh, extract_static_mesh, load_static_x, load_static_x_animated,
     load_static_x_effect, parse_xof, XAnimatedMesh, XFile, XMaterial, XMeshPart, XMeshSummary,

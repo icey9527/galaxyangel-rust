@@ -211,6 +211,11 @@ pub(crate) struct CombatStats {
     pub beam_hit_at: Option<f32>,
     /// 0x1002 槽 1 命中发生时的 `battle_elapsed`。
     pub beam_slot1_hit_at: Option<f32>,
+    /// 仅可视（docs/224）：真实 0x1002 槽 0/1 命中把目标 `alive` 从 true 打到 false 的
+    /// `battle_elapsed`。只在 `step_beam_unit` 的 `killed` 分支写入一次；不参与伤害/HP/计时/规则。
+    pub kill_fx_at: Option<f32>,
+    /// 上述击毁瞬间的目标 `mu_id`（目标已阵亡仍用于查 3D 实例位置播二次爆炸）。
+    pub kill_fx_target_mu: Option<String>,
 }
 
 impl CombatStats {
@@ -247,6 +252,8 @@ impl CombatStats {
             beam_target_mu: None,
             beam_hit_at: None,
             beam_slot1_hit_at: None,
+            kill_fx_at: None,
+            kill_fx_target_mu: None,
         }
     }
 
@@ -275,6 +282,15 @@ impl CombatStats {
     pub(crate) fn in_beam_range(&self, distance: f32, params: &SpaCombatParams) -> bool {
         let d = distance as f64;
         d > params.min_range && d < params.max_range
+    }
+
+    /// 仅可视：记录「真实 0x1002 命中导致目标死亡」的击毁瞬间（一次，不覆盖已有记录）。
+    /// 调用点只允许在 `step_beam_unit` 的 `killed` 分支；M1 占位击毁/debug 收尾夹具不调用。
+    pub(crate) fn mark_kill_fx(&mut self, target_mu: &str, at: f32) {
+        if self.kill_fx_at.is_none() && at.is_finite() {
+            self.kill_fx_at = Some(at);
+            self.kill_fx_target_mu = Some(target_mu.to_owned());
+        }
     }
 }
 

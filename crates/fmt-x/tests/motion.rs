@@ -660,3 +660,54 @@ fn synthetic_parser_accepts_minimal_and_rejects_malformed_keys() {
     let no_set = parse_xof(b"xof 0303txt 0032\nFrame Root {\n}\n").expect("文本 xof 解析");
     assert!(extract_motion_keys(&no_set).is_err(), "无 AnimationSet 应拒绝");
 }
+
+/// docs/224：击毁二次爆炸 `oe050A01/02` 是真实 motion 文件（另两个 A 变体结构同型）；
+/// `oe050A03` 是粒子图集（`[Motion] Num=0`，无 `_motion_0.x`），不在这里伪造 motion。
+#[test]
+fn real_oe050_kill_a01_a02_motions_parse_with_exact_curves() {
+    let Some(dat) = Dat::open() else {
+        eprintln!("跳过：没有真实数据目录");
+        return;
+    };
+    for (name, frame, anims, keys, dur, peak, mid_scale) in [
+        // A01：0 → 2 (@32ms) → 4 (@65ms) → 4 (@100ms)
+        ("oe050A01_motion_0.x", "oe051U", 1usize, 4usize, 0.100f32, 4.0f32, 3.0909f32),
+        // A02：13 keys，0 → 2 线性 (@400ms)
+        ("oe050A02_motion_0.x", "oe052U", 1, 13, 0.4, 2.0, 1.0),
+    ] {
+        let bytes = dat.must(name);
+        let m = parse_motion_x(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(m.sets.len(), 1, "{name}: 恰 1 个 AnimationSet");
+        let set = &m.sets[0];
+        assert_eq!(set.name, name.trim_end_matches("_motion_0.x"));
+        assert_eq!(set.animations.len(), anims, "{name}: Animation 数");
+        let a = &set.animations[0];
+        assert_eq!(a.target_frame, frame, "{name}: Ref Frame");
+        assert!(a.open_closed, "{name}: AnimationOptions=[1,0] 非循环");
+        assert!(a.rotation.iter().all(|k| k.quat == [1.0, 0.0, 0.0, 0.0]), "{name}: rotation 恒单位");
+        assert!(a.translation.iter().all(|k| k.value == [0.0; 3]), "{name}: translation 恒零");
+        assert_eq!(a.scale.len(), keys, "{name}: scale 关键帧数");
+        assert_eq!(set.animations.len(), 1);
+        assert_eq!(a.rotation.len(), keys, "{name}: rotation 同 key 数");
+        assert_eq!(a.translation.len(), keys, "{name}: translation 同 key 数");
+        assert!(approx(a.duration(), dur, 1e-6), "{name}: duration {} ≠ {dur}", a.duration());
+        assert_vec3(set.peak_scale(), [peak; 3], 1e-6, name);
+        // 首帧 scale=0，末帧 scale=peak，逐帧单调不减（真实 growth 曲线，不用启发式）。
+        assert_eq!(a.scale[0].time, 0.0);
+        assert_eq!(a.scale[0].value, [0.0; 3]);
+        assert!(approx(a.scale.last().unwrap().time, dur, 1e-6));
+        assert_vec3(a.scale.last().unwrap().value, [peak; 3], 1e-6, name);
+        for w in a.scale.windows(2) {
+            assert!(w[1].time > w[0].time, "{name}: 时间严格升序");
+            for i in 0..3 {
+                assert!(w[1].value[i] >= w[0].value[i], "{name}: scale 单调上升");
+            }
+        }
+        let s0 = a.sample(0.0);
+        assert_vec3(s0.scale, [0.0; 3], 1e-6, name);
+        let smid = a.sample(dur * 0.5);
+        assert_vec3(smid.scale, [mid_scale; 3], 2e-3, name);
+        let slast = a.sample(dur + 1.0);
+        assert_vec3(slast.scale, [peak; 3], 1e-6, name);
+    }
+}

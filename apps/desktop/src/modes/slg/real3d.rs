@@ -300,6 +300,21 @@ const FX_BEAM_MOX: &str = "oe130A01.mox";
 const FX_BEAM_BODY_MOX: &str = "oe130A02.mox";
 /// 真实命中 CEffect 表（`SPAPARAM #215 → Effects id 520 → oe521A.tbl`）。
 const FX_HIT_TABLE: &str = "oe521A.tbl";
+/// docs/224：真实击毁爆炸（`EFSm2Nm`: `SLG_EFFECT_HIT_MiddleExplosion000` → Effects id 50 →
+/// `EffectsA.tbl` row 50 = `oe050A.tbl`；A/B/C 为三套变体，此处同既有命中表一样只取 A 套）。
+const FX_KILL_TABLE: &str = "oe050A.tbl";
+/// 击毁爆炸层展示半尺寸（世界单位；真实 mox 网格 70×70 / 140×140，motion 峰值 scale A01=4、
+/// A02=2；展示归一化到比 oe521A 命中 burst 峰值半尺寸 154 更大，形成「先命中星芒→击毁大火球」）。
+const FX_KILL_FLASH_HALF_EXTENT: f32 = 200.0;
+const FX_KILL_FIRE_HALF_EXTENT: f32 = 230.0;
+/// A03 粒子图集单 billboard 展示倍率：真实图集每帧名义 150×150 → 世界全宽 600（半尺寸 300，
+/// 约 oe521A 命中 burst 峰值的 1.95×），在 m2watch 与 m2battle 宽景倍率下统一放大。
+const FX_KILL_FIREBALL_DISPLAY_SCALE: f32 = 4.0;
+/// 击毁层亮度（加法混合乘子；alpha 仍严格来自 `oe050A.tbl` 的淡入/保持/淡出）。
+const FX_KILL_MESH_TINT: f32 = 1.15;
+const FX_KILL_FIREBALL_TINT: f32 = 1.35;
+/// 真实 `oe050A.tbl` 全段表总寿命：A03 = 0.00+0.01+1.4+1.0 = 2.41s（A01 .133 / A02 .400）。
+pub(super) const FX_KILL_LIFETIME: f32 = 2.41;
 /// 表不可读/无有效段时的回退：单段 `oe521A01.mox` 0.6s 淡出（仅在表解析失败时用，并记 warning）。
 const FX_HIT_FALLBACK_MOX: &str = "oe521A01.mox";
 const FX_HIT_FALLBACK_LIFETIME: f32 = 0.6;
@@ -460,8 +475,11 @@ fn model_max_extent(model: &ModelCpu) -> Option<f32> {
 
 /// 解析 `oe521A.tbl`：`[Effect0..]` ordinal `#0`=mox 名、`#1`=起始偏移、`#2`=淡入、`#3`=保持、`#4`=淡出（秒）。
 /// 返回 `(按表顺序的有效段, 非致命 warning)`；一段都解析不出才算失败（调用方回退单段 0.6s）。
-fn parse_hit_stages(tbl_bytes: &[u8]) -> Result<(Vec<FxHitStage>, Vec<String>), String> {
-    let tbl = fmt_tbl::Iidx::parse(tbl_bytes).map_err(|e| format!("解析 {FX_HIT_TABLE} 失败：{e}"))?;
+fn parse_fx_stages(
+    tbl_bytes: &[u8],
+    table_name: &str,
+) -> Result<(Vec<FxHitStage>, Vec<String>), String> {
+    let tbl = fmt_tbl::Iidx::parse(tbl_bytes).map_err(|e| format!("解析 {table_name} 失败：{e}"))?;
     let mut stages = Vec::new();
     let mut notes = Vec::new();
     for n in 0..64u32 {
@@ -481,12 +499,12 @@ fn parse_hit_stages(tbl_bytes: &[u8]) -> Result<(Vec<FxHitStage>, Vec<String>), 
             }
             (true, ..) => {}
             (false, ..) => notes.push(format!(
-                "[M2 特效] {FX_HIT_TABLE} [{section}]（{name}）键 #1..#4 缺失/非法，跳过该段"
+                "[M2 特效] {table_name} [{section}]（{name}）键 #1..#4 缺失/非法，跳过该段"
             )),
         }
     }
     if stages.is_empty() {
-        return Err(format!("{FX_HIT_TABLE} 没有可解析的 [EffectN] 段"));
+        return Err(format!("{table_name} 没有可解析的 [EffectN] 段"));
     }
     Ok((stages, notes))
 }
@@ -509,6 +527,75 @@ pub(super) struct BeamFxState {
     pub slot0_hit_age: Option<f32>,
     /// 槽 1 命中后经过的秒数。
     pub slot1_hit_age: Option<f32>,
+}
+
+/// docs/224：一条真实 0x1002 命中击毁触发的二次爆炸输入（`SlgScene::kill_fx_states`）。
+/// 默认 M1 局 / debug 收尾夹具 / 战斗判定后均为空。`age` = 击毁后秒数。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct KillFxState {
+    /// 被真实 0x1002 命中击毁的目标 `mu_id`（3D 实例仍保留其世界平移，用于锚定）。
+    pub target_id: String,
+    /// 击毁后经过的秒数（`battle_elapsed − kill_fx_at`）。
+    pub age: f32,
+}
+
+/// docs/224：真实 `oe050A03.mox` 粒子图集 → 单相机向 billboard 的近似播放数据。
+///
+/// A03 不是静态 `.x` 网格：`[Motion] Num=0`，而是 `[Particle]/[Emitter]/[Anim_0]/[Mesh] Tex`
+/// 粒子图集（16 帧 4×4 UV、每帧名义 150×150、0.064s/帧、贴图 `oe050U00.bmp` 256×256）。
+/// 这里逐帧建成 16 个单 quad 模型（真实 UV/宽高/贴图），按时序只画当前一帧；**不实现**原版
+/// `Emitter`/`Particle` 随机旋转/速度/数量等动力学，所以是明确的近似层而非 1:1。
+#[derive(Clone, Debug)]
+struct FxKillFireball {
+    /// 真实表 A03 段的 alpha 时序（start/fade_in/hold/fade_out，用于 `CEffect::Update` 同型淡入淡出）。
+    stage: FxHitStage,
+    /// `fx_models` 下标（每帧一个独立单 quad 模型，真实 UV 不同）。
+    frame_models: Vec<usize>,
+    /// 每帧时长（秒；真实均为 0.064）。
+    frame_durations: Vec<f32>,
+    /// 真实 `[Anim_0] Loop`（真实为 false：夹末帧，不循环）。
+    looped: bool,
+}
+
+impl FxKillFireball {
+    /// 图集全部帧时长（秒；真实 16×0.064 = 1.024s）。
+    fn atlas_duration(&self) -> f32 {
+        self.frame_durations
+            .iter()
+            .copied()
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .sum()
+    }
+
+    /// 击毁后 `age` 秒应显示的图集帧下标；未到 `stage.start`/非法/空 → None。
+    /// 非循环（真实 Loop=0）：超过图集总时长夹末帧；若某资产声明循环则按总时长取模。
+    fn frame_at(&self, age: f32) -> Option<usize> {
+        if !age.is_finite() || age < self.stage.start || self.frame_models.is_empty() {
+            return None;
+        }
+        let mut t = (age - self.stage.start).max(0.0);
+        if self.frame_durations.len() != self.frame_models.len() {
+            return None;
+        }
+        let total = self.atlas_duration();
+        if !(total.is_finite() && total > 0.0) {
+            return None;
+        }
+        if self.looped {
+            t %= total;
+        }
+        let mut acc = 0.0f32;
+        for (i, d) in self.frame_durations.iter().enumerate() {
+            if !d.is_finite() || *d <= 0.0 {
+                return None;
+            }
+            acc += *d;
+            if t < acc {
+                return Some(i);
+            }
+        }
+        Some(self.frame_models.len() - 1)
+    }
 }
 
 /// CPU 侧一条待提交的 effect mesh draw（纯函数输出；单测直接断言）。
@@ -837,6 +924,99 @@ fn hit_plan_with_motion(
     out
 }
 
+/// 击毁二次爆炸的单 billboard 世界矩阵（docs/224）：相机 right/up 张成屏幕平面，
+/// 局部 XY quad 的 `scale` 倍，平移到真实目标位置 `at`（行向量约定 `p' = p * world`）。
+fn kill_billboard_world(at: [f32; 3], camera_forward: [f32; 3], scale: f32) -> Option<Mat4> {
+    if !at.iter().all(|x| x.is_finite()) || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let f = norm3(camera_forward);
+    if len3(f) < 1e-6 {
+        return None;
+    }
+    let right = norm3(cross3([0.0, 1.0, 0.0], f));
+    if len3(right) < 1e-4 {
+        return None;
+    }
+    let up = cross3(f, right);
+    let s = scale;
+    Some(Mat4 {
+        rows: [
+            [right[0] * s, right[1] * s, right[2] * s, 0.0],
+            [up[0] * s, up[1] * s, up[2] * s, 0.0],
+            [f[0] * s, f[1] * s, f[2] * s, 0.0],
+            [at[0], at[1], at[2], 1.0],
+        ],
+    })
+}
+
+/// docs/224：真实击毁二次爆炸计划（纯函数）：
+/// * `age` = 击毁后秒数；总寿命 = 各段 `total()` 最大值（真实 `oe050A.tbl` = 2.41s：
+///   A01 .033+.034+.033+.033=.133、A02 0+0+.167+.233=.400、A03 0+.01+1.4+1=2.41）；
+///   到总寿命/非法/空槽位 → 空。
+/// * 网格层 A01/A02（真实 `.x` + 真实 `_motion_0.x`）：alpha 用表；`motion_t = age − start`；
+///   有 motion 时基线已按峰值归一（峰值半尺寸 200 / 230 世界单位），静态回退保持满尺寸只做 alpha；
+///   `tint = FX_KILL_MESH_TINT·alpha`。
+/// * 粒子图集层 A03（`fireball = Some`）：用 A03 表 alpha；真实 16 帧 UV 图集按 `Anim_0` 的
+///   0.064s/帧推进，夹末帧；单相机向 billboard，世界尺度 `150×FX_KILL_FIREBALL_DISPLAY_SCALE`；
+///   `tint = FX_KILL_FIREBALL_TINT·alpha`；`motion_t=None`（不套用不存在的 motion）。
+/// 每段各自按表 alpha≤0 跳过；A01 的起始偏移 .033s 让「命中星芒先亮 → 击毁火球随后放大」。
+fn kill_plan_with_fireball(
+    at: [f32; 3],
+    age: f32,
+    kill_slots: &[FxHitSlot],
+    fireball: Option<&FxKillFireball>,
+    camera_forward: [f32; 3],
+) -> Vec<FxDrawCpu> {
+    if !age.is_finite() || age < 0.0 || kill_slots.is_empty() {
+        return Vec::new();
+    }
+    let lifetime = hit_sequence_lifetime(kill_slots);
+    if !(lifetime.is_finite() && lifetime > 0.0) || age >= lifetime {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for slot in kill_slots {
+        let Some(model) = slot.model else {
+            continue;
+        };
+        let alpha = slot.stage.alpha_at(age);
+        if alpha <= 0.0 {
+            continue;
+        }
+        let (scale, motion_t) = if slot.motion {
+            (slot.base_scale, Some((age - slot.stage.start).max(0.0)))
+        } else {
+            (slot.base_scale, None)
+        };
+        out.push(FxDrawCpu {
+            model,
+            world: fx_model_at(at, scale),
+            tint: FX_KILL_MESH_TINT * alpha,
+            motion_t,
+        });
+    }
+    if let Some(fb) = fireball {
+        let alpha = fb.stage.alpha_at(age);
+        if alpha > 0.0 {
+            if let Some(frame) = fb.frame_at(age) {
+                if let (Some(model), Some(world)) = (
+                    fb.frame_models.get(frame).copied(),
+                    kill_billboard_world(at, camera_forward, FX_KILL_FIREBALL_DISPLAY_SCALE),
+                ) {
+                    out.push(FxDrawCpu {
+                        model,
+                        world,
+                        tint: FX_KILL_FIREBALL_TINT * alpha,
+                        motion_t: None,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 一条 effect draw 的某 part 的**最终世界矩阵**（docs/223）：有 motion 且 `motion_t=Some(t)` →
 /// `局部关键帧矩阵(part, t) × world`（行向量约定 `p' = p * local * world`）；无 motion / 无时间 →
 /// `world` 原样。纯函数（draw_effects 与单测共用）。
@@ -895,6 +1075,10 @@ pub(super) struct SlgReal3d {
     fx_beam_body: Option<usize>,
     /// 命中 CEffect 连播槽位：真实 `oe521A.tbl` 顺序 `Effect0..N`，每段带真实时序与模型下标。
     fx_hits: Vec<FxHitSlot>,
+    /// docs/224：击毁二次爆炸槽位（真实 `oe050A.tbl` 顺序 `Effect0..2`，总寿命 2.41s）。
+    fx_kills: Vec<FxHitSlot>,
+    /// docs/224：A03 粒子图集单 billboard 近似层（None = 图集不可用/已 warning）。
+    fx_kill_fireball: Option<FxKillFireball>,
     fx_gpu_models: Vec<ModelGpu>,
     /// 最近一帧实际提交的 effect mesh draw 数（诊断用）。
     #[allow(dead_code)]
@@ -1446,6 +1630,215 @@ fn load_fx_model(
     }
 }
 
+/// docs/224：把真实 `oe050A03.mox` 的粒子图集（16 帧 4×4 UV/150×150/0.064s + `oe050U00.bmp`）
+/// 建成 16 个单 quad 模型，返回单 billboard 近似播放数据。任何一步失败只记 warning 并返回 None
+/// （A01/A02 真实网格层仍可照常播放，不会留下半改状态）。
+fn load_kill_fireball(
+    assets: &Assets,
+    mox_name: &str,
+    stage: &FxHitStage,
+    fx_models: &mut Vec<ModelCpu>,
+    textures: &mut HashMap<String, fmt_image::Surface>,
+    warnings: &mut Vec<String>,
+    fx_loaded: &mut Vec<String>,
+) -> Option<FxKillFireball> {
+    let mox_bytes = match assets.read_path(mox_name) {
+        Ok(b) => b,
+        Err(e) => {
+            warnings.push(format!("[M2 特效] {mox_name} 粒子图集读取失败，击毁 A03 层跳过：{e}"));
+            return None;
+        }
+    };
+    let mox = match fmt_x::parse_mox(&mox_bytes) {
+        Ok(m) => m,
+        Err(e) => {
+            warnings.push(format!("[M2 特效] {mox_name} 粒子图集解析失败，击毁 A03 层跳过：{e}"));
+            return None;
+        }
+    };
+    let Some(atlas) = mox.particle_atlas.as_ref() else {
+        warnings.push(format!(
+            "[M2 特效] {mox_name} 没有符合实测布局的粒子图集（[Anim_0] Num + [Mesh] Tex 16 帧），击毁 A03 层跳过"
+        ));
+        return None;
+    };
+    let key = atlas.texture.trim().to_ascii_lowercase();
+    if !textures.contains_key(&key) {
+        let decoded = assets
+            .read_path(&atlas.texture)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| fmt_x::decode_bmp(&raw).map_err(|e| e.to_string()));
+        match decoded {
+            Ok(bmp) => {
+                textures.insert(
+                    key.clone(),
+                    fmt_image::Surface {
+                        width: bmp.width,
+                        height: bmp.height,
+                        pixels: bmp.pixels,
+                    },
+                );
+            }
+            Err(e) => {
+                warnings.push(format!(
+                    "[M2 特效] {mox_name} 粒子图集贴图 {} 不可用，击毁 A03 层跳过：{e}",
+                    atlas.texture
+                ));
+                return None;
+            }
+        }
+    }
+    let mut frame_models = Vec::with_capacity(atlas.frames.len());
+    let mut frame_durations = Vec::with_capacity(atlas.frames.len());
+    for (fi, fr) in atlas.frames.iter().enumerate() {
+        let hw = fr.size[0] * 0.5;
+        let hh = fr.size[1] * 0.5;
+        let [u0, v0, u1, v1] = fr.uv;
+        if !(hw.is_finite() && hh.is_finite() && hw > 0.0 && hh > 0.0) || !(fr.duration > 0.0) {
+            warnings.push(format!("[M2 特效] {mox_name} 图集帧 {fi} 尺寸/时长非法，击毁 A03 层跳过"));
+            return None;
+        }
+        // 局部 XY 平面 quad，半边 = 真实图集帧名义宽高/2；UV 直接取真实 [Mesh] #(10*f)..#(10*f+3)。
+        let vertices = vec![
+            MeshVertex::new([-hw, hh, 0.0], [0.0, 0.0, 1.0], [u0, v0]),
+            MeshVertex::new([hw, hh, 0.0], [0.0, 0.0, 1.0], [u1, v0]),
+            MeshVertex::new([hw, -hh, 0.0], [0.0, 0.0, 1.0], [u1, v1]),
+            MeshVertex::new([-hw, -hh, 0.0], [0.0, 0.0, 1.0], [u0, v1]),
+        ];
+        let part = PartCpu {
+            vertices,
+            indices: vec![0, 1, 2, 0, 2, 3],
+            material: Material3d {
+                diffuse: [1.0, 1.0, 1.0, 1.0],
+                lighting: false,
+                additive: true,
+                ..Material3d::default()
+            },
+            texture_key: Some(key.clone()),
+        };
+        frame_models.push(fx_models.len());
+        fx_models.push(ModelCpu {
+            parts: vec![part],
+            motion: None,
+        });
+        frame_durations.push(fr.duration);
+    }
+    let fb = FxKillFireball {
+        stage: stage.clone(),
+        frame_models,
+        frame_durations,
+        looped: atlas.looped,
+    };
+    fx_loaded.push(format!(
+        "{mox_name}（粒子图集近似：{} 帧来自 [Mesh] #0/#10/…；贴图 {} {}×{}；每帧 {:.3}s 共 {:.3}s，Loop={} 夹末帧；单相机向 billboard，未实现原版 Emitter/Particle 动力学）",
+        fb.frame_models.len(),
+        atlas.texture,
+        textures.get(&key).map(|s| s.width).unwrap_or(0),
+        textures.get(&key).map(|s| s.height).unwrap_or(0),
+        fb.frame_durations.first().copied().unwrap_or(0.0),
+        fb.atlas_duration(),
+        if fb.looped { 1 } else { 0 }
+    ));
+    Some(fb)
+}
+
+/// docs/224：读取真实 `oe050A.tbl`（Effects id 50 → A 套）并加载击毁二次爆炸层：
+/// Effect0 `oe050A01.mox` / Effect1 `oe050A02.mox` 为真实 `.x` + `_motion_0.x`；
+/// Effect2 `oe050A03.mox` 为粒子图集（无 `.x`/motion）→ 单 billboard 图集近似。
+/// 返回 `(表顺序槽位, 可选图集层)`；表读不到/解析失败→空 + warning（不影响既有命中连播）。
+fn load_kill_fx(
+    assets: &Assets,
+    fx_models: &mut Vec<ModelCpu>,
+    textures: &mut HashMap<String, fmt_image::Surface>,
+    warnings: &mut Vec<String>,
+    fx_loaded: &mut Vec<String>,
+) -> (Vec<FxHitSlot>, Option<FxKillFireball>) {
+    let stages_result = assets
+        .read_path(FX_KILL_TABLE)
+        .map_err(|e| format!("读不到 {FX_KILL_TABLE}：{e}"))
+        .and_then(|b| parse_fx_stages(&b, FX_KILL_TABLE));
+    let stages: Vec<FxHitStage> = match stages_result {
+        Ok((stages, notes)) => {
+            warnings.extend(notes);
+            stages
+        }
+        Err(e) => {
+            warnings.push(format!(
+                "[M2 特效] {e}；击毁二次爆炸（oe050A01..03）不播放，仅保留 oe521A 命中连播"
+            ));
+            return (Vec::new(), None);
+        }
+    };
+    let mut slots = Vec::with_capacity(stages.len());
+    let mut fireball: Option<FxKillFireball> = None;
+    for stage in stages {
+        // 先只看 mox 是否为粒子图集（A03）；是则不走静态 .x 加载器，避免用错误路径尝试 `_0.x`。
+        let atlas_like = assets
+            .read_path(&stage.mox)
+            .ok()
+            .and_then(|b| fmt_x::parse_mox(&b).ok())
+            .and_then(|m| m.particle_atlas)
+            .is_some();
+        if atlas_like {
+            if fireball.is_some() {
+                warnings.push(format!(
+                    "[M2 特效] {} 是第二个粒子图集段（仅支持一个 A03 图集层），该段跳过",
+                    stage.mox
+                ));
+            } else {
+                fireball = load_kill_fireball(
+                    assets,
+                    &stage.mox,
+                    &stage,
+                    fx_models,
+                    textures,
+                    warnings,
+                    fx_loaded,
+                );
+            }
+            // 无论图集是否成功，该段仍占真实表寿命（2.41s 总寿命含 A03 的 2.41）。
+            slots.push(FxHitSlot {
+                stage,
+                model: None,
+                base_scale: 1.0,
+                motion: false,
+            });
+            continue;
+        }
+        let model = load_fx_model(
+            assets,
+            &stage.mox,
+            fx_models,
+            textures,
+            warnings,
+            fx_loaded,
+        );
+        let target_half = if stage.mox.eq_ignore_ascii_case("oe050A01.mox") {
+            FX_KILL_FLASH_HALF_EXTENT
+        } else {
+            FX_KILL_FIRE_HALF_EXTENT
+        };
+        let (base_scale, motion) = match model {
+            Some(i) => {
+                let ext = model_max_extent(&fx_models[i]);
+                match (ext, fx_models[i].motion.as_ref().map(|m| m.peak_scalar())) {
+                    (Some(ext), Some(peak)) => (target_half / (ext * peak), true),
+                    (Some(ext), None) => (target_half / ext, false),
+                    (None, peak) => (0.5, peak.is_some()),
+                }
+            }
+            None => (0.5, false),
+        };
+        slots.push(FxHitSlot {
+            stage,
+            model,
+            base_scale,
+            motion,
+        });
+    }
+    (slots, fireball)
+}
+
 /// 评估 `m2watch` 一个候选 yaw（docs/221）：按两舰 AABB 并集 `corners` 的 8 个角求把全部角
 /// 放进 NDC 边距 `M2WATCH_NDC_MARGIN` 所需的最小视距（深度 = d + rz，`eye = target − d·forward`；
 /// 要求 |r| ≤ margin·tan·depth → d ≥ |r|/(margin·tan) − rz，取各角最大值）。
@@ -1983,7 +2376,7 @@ impl SlgReal3d {
         let stages_result = assets
             .read_path(FX_HIT_TABLE)
             .map_err(|e| format!("读不到 {FX_HIT_TABLE}：{e}"))
-            .and_then(|b| parse_hit_stages(&b));
+            .and_then(|b| parse_fx_stages(&b, FX_HIT_TABLE));
         let stages: Vec<FxHitStage> = match stages_result {
             Ok((stages, notes)) => {
                 warnings.extend(notes);
@@ -2038,18 +2431,37 @@ impl SlgReal3d {
         }
         let fx_hit_life = hit_sequence_lifetime(&fx_hits);
         let fx_hit_loaded = fx_hits.iter().filter(|s| s.model.is_some()).count();
+        // docs/224：击毁二次爆炸（真实 oe050A.tbl → A01/A02 网格+motion + A03 粒子图集近似）。
+        // 加载在命中 6 段之后 → fx_models 0..7 原有下标不变，新模型追加在 8..。
+        let (fx_kills, fx_kill_fireball) = load_kill_fx(
+            assets,
+            &mut fx_models,
+            &mut textures,
+            &mut warnings,
+            &mut fx_loaded,
+        );
+        let fx_kill_life = hit_sequence_lifetime(&fx_kills);
+        let fx_kill_mesh_loaded = fx_kills.iter().filter(|s| s.model.is_some()).count();
+        let fx_kill_frames = fx_kill_fireball
+            .as_ref()
+            .map(|f| f.frame_models.len())
+            .unwrap_or(0);
         let fx_motion_loaded = fx_models.iter().filter(|m| m.motion.is_some()).count();
         let fx_note = if fx_loaded.is_empty() {
             "M2 0x1002 CEffect 静态特效未启用（资产缺失/解析失败，见 warning）".to_owned()
         } else {
             format!(
-                "M2 0x1002 CEffect 真实 motion 关键帧近似（真实资产 {}；其中 {} 个绑定真实 *_motion_0.x：rotation 四元数 nlerp / scale / translation，t=秒、首帧前夹首值、末帧后夹末帧不循环；命中 oe521A.tbl {} 段中 {} 段加载，按真实表起始/淡入/保持/淡出时序连播 {:.3}s，各段 t_local=age−start 共用同一时钟采样（A01–03 为 1 AnimSet 含 3 Animation / 0.266s，A04–06 为 1 Animation / 0.600s）；束身 oe130A02 沿屏幕光束方向铺 {} 段、局部时间=progress×3.0s（0.5s 后夹末帧）；3D 加法混合；展示基线按 motion 峰值归一，未实现原版粒子发射器/混合/音效，非 1:1）",
+                "M2 0x1002 CEffect 真实 motion 关键帧近似（真实资产 {}；其中 {} 个绑定真实 *_motion_0.x：rotation 四元数 nlerp / scale / translation，t=秒、首帧前夹首值、末帧后夹末帧不循环；命中 oe521A.tbl {} 段中 {} 段加载，按真实表起始/淡入/保持/淡出时序连播 {:.3}s，各段 t_local=age−start 共用同一时钟采样（A01–03 为 1 AnimSet 含 3 Animation / 0.266s，A04–06 为 1 Animation / 0.600s）；束身 oe130A02 沿屏幕光束方向铺 {} 段、局部时间=progress×3.0s（0.5s 后夹末帧）；击毁二次爆炸 oe050A.tbl {} 段中 {} 段网格加载（oe050A01/oe050A02 真实网格+motion；oe050A03 粒子图集 {} 帧单 billboard 近似，oe050U00.bmp 4×4/每帧 0.064s 夹末帧，原版 Emitter/Particle 动力学未实现），表总寿命 {:.3}s，仅真实 0x1002 命中击毁触发一次；3D 加法混合；展示基线按 motion 峰值归一，未实现原版粒子发射器/混合/音效，非 1:1）",
                 fx_loaded.join(" + "),
                 fx_motion_loaded,
                 fx_hits.len(),
                 fx_hit_loaded,
                 fx_hit_life,
-                FX_BEAM_BODY_SEGMENTS
+                FX_BEAM_BODY_SEGMENTS,
+                fx_kills.len(),
+                fx_kill_mesh_loaded,
+                fx_kill_frames,
+                fx_kill_life
             )
         };
 
@@ -2106,6 +2518,8 @@ impl SlgReal3d {
             fx_beam,
             fx_beam_body,
             fx_hits,
+            fx_kills,
+            fx_kill_fireball,
             fx_gpu_models: Vec::new(),
             fx_draws_last: 0,
             fx_view_zoom: 1.0,
@@ -2717,12 +3131,19 @@ impl SlgReal3d {
             .map(|i| i.world.transform_point([0.0, 0.0, 0.0]))
     }
 
-    /// 把 [`BeamFxState`] 变成 effect mesh draw 列表（纯 CPU；不依赖 GPU）。
+    /// 把 [`BeamFxState`] 变成 effect mesh draw 列表（纯 CPU；不依赖 GPU；无击毁输入）。
     fn plan_effect_draws(&self, fx: &[BeamFxState]) -> Vec<FxDrawCpu> {
+        self.plan_effect_draws_with_kills(fx, &[])
+    }
+
+    /// [`Self::plan_effect_draws`] + docs/224 击毁二次爆炸输入：先按真实 0x1002 规则产出
+    /// 飞行/命中连播 draw，再把每条 [`KillFxState`] 的 `oe050A` 层追加在末尾（加法叠加在命中星芒之上）。
+    fn plan_effect_draws_with_kills(
+        &self,
+        fx: &[BeamFxState],
+        kills: &[KillFxState],
+    ) -> Vec<FxDrawCpu> {
         let mut out = Vec::new();
-        let Some(beam_model) = self.fx_beam else {
-            return out;
-        };
         // 当前相机的 forward（束身 billboard 的朝向）；m2watch 下 active 相机即观测机位。
         let rig = *self.active_rig();
         let camera_forward = forward_from_ypr(rig.yaw, rig.pitch);
@@ -2730,78 +3151,100 @@ impl SlgReal3d {
         // 只有 `debug_frame_m2battle`（宽景 6 对）设为 `M2BATTLE_FX_ZOOM`（仅显示补偿）。
         let zoom = self.fx_view_zoom;
         let zooming = zoom.is_finite() && zoom > 0.0 && (zoom - 1.0).abs() > 1e-6;
-        // 真实 motion（docs/223）：光束星芒/束身与命中模型各自的 motion 数据（缺省 = None，旧静态路径）。
-        let beam_motion = self
-            .fx_models
-            .get(beam_model)
-            .and_then(|m| m.motion.as_ref());
-        let body_motion = self
-            .fx_beam_body
-            .and_then(|b| self.fx_models.get(b))
-            .and_then(|m| m.motion.as_ref());
-        for st in fx {
-            let Some(start) = self.instance_translation(&st.attacker_id) else {
-                continue;
-            };
-            let Some(end) = self.instance_translation(&st.target_id) else {
-                continue;
-            };
-            for (slot, progress, hit_age) in [
-                (0u8, st.slot0_progress, st.slot0_hit_age),
-                (1u8, st.slot1_progress, st.slot1_hit_age),
-            ] {
-                if let Some(p) = progress {
-                    // 光束局部时间（秒）= 飞行进度 × 真实飞行时长 3.0s；采样器在 0.5s 后夹末帧。
-                    let elapsed = if p.is_finite() {
-                        p.clamp(0.0, 1.0) * FX_BEAM_FLIGHT_SECONDS
-                    } else {
-                        0.0
-                    };
-                    let first = out.len();
-                    out.extend(beam_plan_animated(
-                        start,
-                        end,
-                        p,
-                        beam_model,
-                        beam_motion,
-                        self.fx_beam_body,
-                        body_motion,
-                        camera_forward,
-                        slot,
-                        elapsed,
-                    ));
-                    if zooming {
-                        // 前 12 星芒轨迹 + 头部亮斑 + 枪口闪光：围绕各自真实锚点放大；
-                        // 末尾 10 段真实 `oe130A02` 束身：只加粗（长度仍是真实 start→head）。
-                        let stars = (FX_BEAM_TRAIL_COUNT + 2).min(out.len() - first);
-                        for d in &mut out[first..first + stars] {
-                            scale_fx_draw_about_anchor(d, zoom);
+        if let Some(beam_model) = self.fx_beam {
+            // 真实 motion（docs/223）：光束星芒/束身与命中模型各自的 motion 数据（缺省 = None，旧静态路径）。
+            let beam_motion = self
+                .fx_models
+                .get(beam_model)
+                .and_then(|m| m.motion.as_ref());
+            let body_motion = self
+                .fx_beam_body
+                .and_then(|b| self.fx_models.get(b))
+                .and_then(|m| m.motion.as_ref());
+            for st in fx {
+                let Some(start) = self.instance_translation(&st.attacker_id) else {
+                    continue;
+                };
+                let Some(end) = self.instance_translation(&st.target_id) else {
+                    continue;
+                };
+                for (slot, progress, hit_age) in [
+                    (0u8, st.slot0_progress, st.slot0_hit_age),
+                    (1u8, st.slot1_progress, st.slot1_hit_age),
+                ] {
+                    if let Some(p) = progress {
+                        // 光束局部时间（秒）= 飞行进度 × 真实飞行时长 3.0s；采样器在 0.5s 后夹末帧。
+                        let elapsed = if p.is_finite() {
+                            p.clamp(0.0, 1.0) * FX_BEAM_FLIGHT_SECONDS
+                        } else {
+                            0.0
+                        };
+                        let first = out.len();
+                        out.extend(beam_plan_animated(
+                            start,
+                            end,
+                            p,
+                            beam_model,
+                            beam_motion,
+                            self.fx_beam_body,
+                            body_motion,
+                            camera_forward,
+                            slot,
+                            elapsed,
+                        ));
+                        if zooming {
+                            // 前 12 星芒轨迹 + 头部亮斑 + 枪口闪光：围绕各自真实锚点放大；
+                            // 末尾 10 段真实 `oe130A02` 束身：只加粗（长度仍是真实 start→head）。
+                            let stars = (FX_BEAM_TRAIL_COUNT + 2).min(out.len() - first);
+                            for d in &mut out[first..first + stars] {
+                                scale_fx_draw_about_anchor(d, zoom);
+                            }
+                            for d in &mut out[first + stars..] {
+                                if d.motion_t.is_some() {
+                                    // 带 motion 的束身：长度在展示基的 rows[2]，只放大横向 rows[0]/rows[1]。
+                                    scale_fx_thickness_motion(d, zoom);
+                                } else {
+                                    scale_fx_thickness(d, zoom);
+                                }
+                            }
                         }
-                        for d in &mut out[first + stars..] {
-                            if d.motion_t.is_some() {
-                                // 带 motion 的束身：长度在展示基的 rows[2]，只放大横向 rows[0]/rows[1]。
-                                scale_fx_thickness_motion(d, zoom);
-                            } else {
-                                scale_fx_thickness(d, zoom);
+                    }
+                    if let Some(age) = hit_age {
+                        let first = out.len();
+                        out.extend(hit_plan_with_motion(
+                            end,
+                            age,
+                            beam_model,
+                            beam_motion,
+                            &self.fx_hits,
+                        ));
+                        if zooming {
+                            // 真实 oe521A.tbl 六段命中连播 + oe130A01 核心：围绕真实命中点放大。
+                            for d in &mut out[first..] {
+                                scale_fx_draw_about_anchor(d, zoom);
                             }
                         }
                     }
                 }
-                if let Some(age) = hit_age {
-                    let first = out.len();
-                    out.extend(hit_plan_with_motion(
-                        end,
-                        age,
-                        beam_model,
-                        beam_motion,
-                        &self.fx_hits,
-                    ));
-                    if zooming {
-                        // 真实 oe521A.tbl 六段命中连播 + oe130A01 核心：围绕真实命中点放大。
-                        for d in &mut out[first..] {
-                            scale_fx_draw_about_anchor(d, zoom);
-                        }
-                    }
+            }
+        }
+        // docs/224：击毁二次爆炸层（oe050A.tbl）——追加在命中连播之后，围绕同一真实目标 3D 位置；
+        // 宽景倍率只围绕各自锚点放大线性部分（不移动锚点、不改计时）。
+        for k in kills {
+            let Some(at) = self.instance_translation(&k.target_id) else {
+                continue;
+            };
+            let first = out.len();
+            out.extend(kill_plan_with_fireball(
+                at,
+                k.age,
+                &self.fx_kills,
+                self.fx_kill_fireball.as_ref(),
+                camera_forward,
+            ));
+            if zooming {
+                for d in &mut out[first..] {
+                    scale_fx_draw_about_anchor(d, zoom);
                 }
             }
         }
@@ -2812,12 +3255,22 @@ impl SlgReal3d {
     ///
     /// 必须在 `draw`（懒上传 + `set_camera3d`）之后、`end_frame` 之前调用。默认 M1 局
     /// （规则层 `beam_shots==0`）`fx` 为空 → **不提交任何 draw**（默认截图不变）。
-    /// 返回本帧实际提交的 mesh draw 数（每个 part 计 1）。
+    /// 无击毁输入的旧入口（单测/兼容）。
     pub(super) fn draw_effects(&mut self, renderer: &mut Renderer, fx: &[BeamFxState]) -> usize {
-        let plan = if fx.is_empty() || !self.uploaded {
+        self.draw_effects_with_kills(renderer, fx, &[])
+    }
+
+    /// 返回本帧实际提交的 mesh draw 数（每个 part 计 1）。
+    pub(super) fn draw_effects_with_kills(
+        &mut self,
+        renderer: &mut Renderer,
+        fx: &[BeamFxState],
+        kills: &[KillFxState],
+    ) -> usize {
+        let plan = if (fx.is_empty() && kills.is_empty()) || !self.uploaded {
             Vec::new()
         } else {
-            let p = self.plan_effect_draws(fx);
+            let p = self.plan_effect_draws_with_kills(fx, kills);
             if p.is_empty() {
                 Vec::new()
             } else {
@@ -3872,8 +4325,9 @@ mod tests {
         // 既有单位/小行星计数不变（effects 不进 `models`）。
         assert_eq!(r.models.len(), 10);
         assert_eq!(r.draws, 23);
-        // fx_models 加载顺序：0=oe130A01（星芒）、1=oe130A02（束身）、2..7=oe521A01..06（命中连播）。
-        assert_eq!(r.fx_models.len(), 8, "oe130A01 + oe130A02 + oe521A01..06；warnings={:?}", r.warnings);
+        // fx_models 加载顺序：0=oe130A01（星芒）、1=oe130A02（束身）、2..7=oe521A01..06（命中连播）、
+        // 8=oe050A01、9=oe050A02（击毁网格+motion）、10..25=oe050A03 粒子图集 16 帧单 quad。
+        assert_eq!(r.fx_models.len(), 26, "oe130A01 + oe130A02 + oe521A01..06 + oe050A01/02 + 16 帧 A03 图集；warnings={:?}", r.warnings);
         assert_eq!(r.fx_beam, Some(0), "oe130A01 星芒下标");
         assert_eq!(r.fx_beam_body, Some(1), "oe130A02 束身下标");
         assert!(r.warnings.iter().all(|w| !w.contains("M2 特效")), "真实资产不应有 M2 特效 warning：{:?}", r.warnings);
@@ -4012,7 +4466,7 @@ mod tests {
             "oe130A02_motion_0.x",
             "oe521A01_motion_0.x",
             "oe521A06_motion_0.x",
-            "其中 8 个绑定真实 *_motion_0.x",
+            "其中 10 个绑定真实 *_motion_0.x",
             "nlerp",
             "t_local=age−start",
             "末帧后夹末帧不循环",
@@ -4023,6 +4477,210 @@ mod tests {
             assert!(r.info.contains(needle), "info 应含 {needle}：{}", r.info);
         }
         eprintln!("[fx] info: {}", r.info);
+    }
+
+    /// docs/224：真实 `oe050A.tbl` 三段的网格/motion/粒子图集元数据 + 纯函数击毁爆炸时序、
+    /// 锚定/尺寸/宽景倍率/过期边界。真实数据只读：
+    /// * A01 `oe050A01.mox` → `oe050A01_0.x`（±35 三交叉 quad，贴图 `oe051U00.bmp` 128²）
+    ///   + `oe050A01_motion_0.x`（4 keys，scale 0→2@32ms→4@65ms→4@100ms，峰值 4）；
+    /// * A02 `oe050A02.mox` → `oe050A02_0.x`（±70 三交叉 quad，`oe052U00.bmp` 128²）
+    ///   + `oe050A02_motion_0.x`（13 keys，scale 0→2 线性@400ms，峰值 2）；
+    /// * A03 `oe050A03.mox` → 粒子图集（16 帧 4×4、150×150、0.064s/帧、`oe050U00.bmp` 256²，无 motion）。
+    #[test]
+    fn real_oe050_kill_table_meshes_motion_atlas_and_plan() {
+        let assets = Assets::open_default().expect("真实资产");
+        let r = SlgReal3d::load(&assets, 0x0111, false).expect("mp01_1_1 真实 3D 加载");
+        eprintln!("[fx-kill] info: {}", r.info);
+        assert!(r.warnings.is_empty(), "真实 oe050A 资产应零 warning：{:?}", r.warnings);
+        assert_eq!(r.fx_models.len(), 26);
+        assert_eq!(r.fx_kills.len(), 3, "oe050A.tbl → Effect0..2 三段");
+        let expected = [
+            ("oe050A01.mox", 0.033f32, 0.034f32, 0.033f32, 0.033f32, Some(8usize), "oe051u00.bmp", true),
+            ("oe050A02.mox", 0.0, 0.0, 0.167, 0.233, Some(9), "oe052u00.bmp", true),
+            ("oe050A03.mox", 0.0, 0.01, 1.4, 1.0, None, "oe050u00.bmp", false),
+        ];
+        for (i, (mox, start, fin, hold, fout, model, _tex, motion)) in expected.iter().enumerate() {
+            let s = &r.fx_kills[i];
+            assert_eq!(s.stage.mox, *mox, "Effect{i} mox");
+            assert!((s.stage.start - start).abs() < 1e-6);
+            assert!((s.stage.fade_in - fin).abs() < 1e-6);
+            assert!((s.stage.hold - hold).abs() < 1e-6);
+            assert!((s.stage.fade_out - fout).abs() < 1e-6);
+            assert_eq!(s.model, *model, "{mox} 模型下标（A03 无静态网格 → None，由粒子图集层承担）");
+            assert_eq!(s.motion, *motion, "{mox} motion 标记");
+        }
+        assert!((r.fx_kills[0].stage.total() - 0.133).abs() < 1e-6);
+        assert!((r.fx_kills[1].stage.total() - 0.400).abs() < 1e-6);
+        assert!((r.fx_kills[2].stage.total() - 2.410).abs() < 1e-6);
+        assert!((hit_sequence_lifetime(&r.fx_kills) - 2.41).abs() < 1e-5, "真实表总寿命 2.41s（含 A03 粒子段）");
+        // A01/A02 真实网格+真实 motion：局部几何（占位帧矩阵被忽略）、贴图、归一化基线。
+        for (idx, tex, ext, peak, half) in [
+            (8usize, "oe051u00.bmp", 35.0f32, 4.0f32, FX_KILL_FLASH_HALF_EXTENT),
+            (9, "oe052u00.bmp", 70.0, 2.0, FX_KILL_FIRE_HALF_EXTENT),
+        ] {
+            let m = &r.fx_models[idx];
+            assert_eq!(m.parts.len(), 1);
+            assert_eq!(m.parts[0].texture_key.as_deref(), Some(tex));
+            assert_eq!(m.parts[0].indices.len() / 3, 6, "3 张交叉 quad = 6 三角");
+            assert!(m.parts[0].material.additive && !m.parts[0].material.lighting);
+            let ext_got = model_max_extent(m).expect("extent");
+            assert!((ext_got - ext).abs() < 1e-3, "fx_models[{idx}] ext {ext_got}");
+            let mo = m.motion.as_ref().expect("真实 motion 绑定");
+            assert_eq!(mo.animations.len(), 1);
+            assert!((mo.peak_scalar() - peak).abs() < 1e-6);
+            let slot = r.fx_kills.iter().find(|s| s.model == Some(idx)).unwrap();
+            let peak_footprint = slot.base_scale * ext_got * mo.peak_scalar();
+            assert!((peak_footprint - half).abs() < 1e-2, "峰值展示半尺寸 {peak_footprint} ≈ {half}");
+        }
+        assert!((r.fx_models[8].motion.as_ref().unwrap().duration() - 0.100).abs() < 1e-6, "A01 motion 0.100s");
+        assert!((r.fx_models[9].motion.as_ref().unwrap().duration() - 0.400).abs() < 1e-6, "A02 motion 0.400s");
+        // 贴图尺寸（真实 BMP 24bpp）。
+        assert_eq!((r.textures["oe051u00.bmp"].width, r.textures["oe051u00.bmp"].height), (128, 128));
+        assert_eq!((r.textures["oe052u00.bmp"].width, r.textures["oe052u00.bmp"].height), (128, 128));
+        assert_eq!((r.textures["oe050u00.bmp"].width, r.textures["oe050u00.bmp"].height), (256, 256));
+        // A03 真实粒子图集：16 帧，单 quad 模型 10..25，UV 来自真实 [Mesh]，0.064s/帧，非循环夹末帧。
+        let fb = r.fx_kill_fireball.as_ref().expect("A03 粒子图集近似层");
+        assert_eq!(fb.frame_models, (10..26).collect::<Vec<usize>>());
+        assert_eq!(fb.frame_durations.len(), 16);
+        assert!(fb.frame_durations.iter().all(|d| (*d - 0.064).abs() < 1e-6));
+        assert!(!fb.looped);
+        assert!((fb.atlas_duration() - 1.024).abs() < 1e-5, "16×0.064=1.024s");
+        assert_eq!(fb.stage.mox, "oe050A03.mox");
+        assert_eq!(fb.frame_at(0.0), Some(0));
+        assert_eq!(fb.frame_at(0.063), Some(0));
+        assert_eq!(fb.frame_at(0.064), Some(1));
+        assert_eq!(fb.frame_at(1.0), Some(15));
+        assert_eq!(fb.frame_at(99.0), Some(15), "非循环夹末帧");
+        assert_eq!(fb.frame_at(-0.1), None);
+        assert_eq!(fb.frame_at(f32::NAN), None);
+        for (idx, uv, uv_expect) in [
+            (10usize, r.fx_models[10].parts[0].vertices.iter().map(|v| v.uv).collect::<Vec<_>>(),
+             [[0.0, 0.0], [0.25, 0.0], [0.25, 0.25], [0.0, 0.25]]),
+            (25, r.fx_models[25].parts[0].vertices.iter().map(|v| v.uv).collect::<Vec<_>>(),
+             [[0.75, 0.75], [1.0, 0.75], [1.0, 1.0], [0.75, 1.0]]),
+        ] {
+            for k in 0..4 {
+                for c in 0..2 {
+                    assert!((uv[k][c] - uv_expect[k][c]).abs() < 1e-6, "fx_models[{idx}] v{k}.uv[{c}]={} ≠ {}", uv[k][c], uv_expect[k][c]);
+                }
+            }
+            let m = &r.fx_models[idx];
+            assert_eq!(m.parts[0].vertices.len(), 4);
+            assert_eq!(m.parts[0].indices, vec![0, 1, 2, 0, 2, 3], "1 quad = 2 三角");
+            assert_eq!(m.parts[0].texture_key.as_deref(), Some("oe050u00.bmp"));
+            assert!(m.parts[0].material.additive && !m.parts[0].material.lighting);
+            assert!(model_max_extent(m).is_some_and(|e| (e - 75.0).abs() < 1e-3), "真实图集帧半边 150/2=75");
+            assert!(m.motion.is_none(), "A03 无 motion，不伪造");
+        }
+        // info 明示真实表/资产/微动/图集近似/非 1:1。
+        for needle in [
+            "oe050A.tbl",
+            "oe050A01.mox",
+            "oe050A01_motion_0.x",
+            "oe050A02.mox",
+            "oe050A02_motion_0.x",
+            "oe050A03.mox",
+            "粒子图集",
+            "oe050U00.bmp 4×4/每帧 0.064s 夹末帧",
+            "其中 10 个绑定真实 *_motion_0.x",
+            "击毁二次爆炸 oe050A.tbl 3 段中 2 段网格加载",
+            "表总寿命 2.410s",
+            "仅真实 0x1002 命中击毁触发一次",
+            "非 1:1",
+        ] {
+            assert!(r.info.contains(needle), "info 应含 {needle}：{}", r.info);
+        }
+        // ---- 纯函数 kill_plan：表 alpha + 真实 motion_t + 粒子图集逐帧/夹末帧 ----
+        let at = [-11300.0, 600.0, 6000.0];
+        let fwd = forward_from_ypr(125f32.to_radians(), (-16f32).to_radians());
+        let plan = |age: f32| kill_plan_with_fireball(at, age, &r.fx_kills, r.fx_kill_fireball.as_ref(), fwd);
+        // age=0：A02 alpha=1 但 motion scale=0（真实首帧），A01 start=.033 未起，A03 fade_in=.01 为 0。
+        let p0 = plan(0.0);
+        assert_eq!(p0.iter().map(|d| d.model).collect::<Vec<_>>(), vec![9], "age=0 仅 A02 起始点（真实 motion t=0）");
+        assert_eq!(p0[0].motion_t, Some(0.0));
+        assert_eq!(p0[0].world.transform_point([0.0; 3]), at, "A02 锚定真实目标点");
+        // age=.04：A01 处于淡入（t=.007/.034），A02 满亮，A03 图集第 0 帧；顺序 = A01→A02→火球。
+        let p04 = plan(0.04);
+        assert_eq!(p04.iter().map(|d| d.model).collect::<Vec<_>>(), vec![8, 9, 10], "A01+A02+A03 图集帧0");
+        assert!((p04[0].motion_t.unwrap() - 0.007).abs() < 1e-5, "A01 t_local=age−stage.start: {:?}", p04[0].motion_t);
+        assert!((p04[0].tint - FX_KILL_MESH_TINT * (0.007 / 0.034)).abs() < 1e-5, "A01 淡入 alpha=t/fade_in");
+        assert!((p04[2].tint - FX_KILL_FIREBALL_TINT).abs() < 1e-6, "A03 淡入完成 alpha=1");
+        assert_eq!(p04[2].motion_t, None, "A03 无 motion");
+        assert_eq!(p04[2].world.transform_point([0.0; 3]), at, "火球锚定目标原点");
+        for (r_world, want) in [(p04[2].world.rows[0], 4.0f32), (p04[2].world.rows[1], 4.0), (p04[2].world.rows[2], 4.0)] {
+            assert!((len3([r_world[0], r_world[1], r_world[2]]) - want).abs() < 1e-5, "billboard 行范数=展示倍率");
+        }
+        // age=.07：A01 满亮（保持段）、A02 满亮、A03帧1。
+        let p07 = plan(0.07);
+        assert_eq!(p07.iter().map(|d| d.model).collect::<Vec<_>>(), vec![8, 9, 11]);
+        assert!((p07[0].tint - FX_KILL_MESH_TINT).abs() < 1e-5, "A01 保持 alpha=1");
+        assert!((p07[0].motion_t.unwrap() - 0.037).abs() < 1e-5);
+        // age=.14：A01 已结束（total=.133）；A02 满亮；A03 帧2。
+        let p14 = plan(0.14);
+        assert_eq!(p14.iter().map(|d| d.model).collect::<Vec<_>>(), vec![9, 12]);
+        // age=.25：A01 结束；A02 淡出中（t=.25→1−(.25−.167)/.233）；A03 图集帧3 满亮。
+        let p25 = plan(0.25);
+        assert_eq!(p25.iter().map(|d| d.model).collect::<Vec<_>>(), vec![9, 13]);
+        assert!((p25[0].motion_t.unwrap() - 0.25).abs() < 1e-5);
+        let a02_alpha = 1.0 - (0.25 - 0.167) / 0.233;
+        assert!((p25[0].tint - FX_KILL_MESH_TINT * a02_alpha).abs() < 1e-5, "A02 淡出 alpha={}", p25[0].tint);
+        assert!((p25[1].tint - FX_KILL_FIREBALL_TINT).abs() < 1e-6);
+        // age=.4：A02 total=.4 到点；A03 第 6 帧（.4/.064=6.25）仍在 hold。
+        let p4 = plan(0.4);
+        assert_eq!(p4.iter().map(|d| d.model).collect::<Vec<_>>(), vec![16], "A02 过期后火球仍在");
+        // age=1.1：图集 1.024s 已播完 → 夹末帧 25，A03 hold 到 1.41s。
+        let p11 = plan(1.1);
+        assert_eq!(p11.iter().map(|d| d.model).collect::<Vec<_>>(), vec![25]);
+        assert!((p11[0].tint - FX_KILL_FIREBALL_TINT).abs() < 1e-6);
+        // age=1.5：A03 淡出中，仍夹末帧；age=2.409 仍微亮，age=2.41 到总寿命过期。
+        let p15 = plan(1.5);
+        assert_eq!(p15[0].model, 25);
+        assert!((p15[0].tint - FX_KILL_FIREBALL_TINT * (1.0 - (1.5 - 1.41) / 1.0)).abs() < 1e-5, "A03 fade_out 线性");
+        assert!(!plan(2.409).is_empty());
+        assert!(plan(2.41).is_empty(), "总寿命 2.41s 到点过期");
+        assert!(plan(2.5).is_empty());
+        for bad in [-0.01, f32::NAN, f32::INFINITY] {
+            assert!(plan(bad).is_empty(), "非法 age={bad} 不画");
+        }
+        // 图集层不可用 → 仅真实 A01/A02 网格层；A02 过期后为空（回退可编译、不 panic）。
+        assert!(kill_plan_with_fireball(at, 0.4, &r.fx_kills, None, fwd).is_empty());
+        assert_eq!(kill_plan_with_fireball(at, 0.07, &r.fx_kills, None, fwd).len(), 2);
+        // 所有模型都不可用 → 不画核心/不 panic。
+        let mut none = r.fx_kills.clone();
+        for s in &mut none {
+            s.model = None;
+        }
+        assert!(kill_plan_with_fireball(at, 0.07, &none, None, fwd).is_empty());
+        // ---- draw 计划：空 kills 为空；真实目标锚点/宽景倍率围绕锚点 ----
+        let mut rr = SlgReal3d::load_default(0x0111).expect("mp01_1_1 真实 3D 加载");
+        assert!(rr.plan_effect_draws_with_kills(&[], &[]).is_empty(), "无光束/无击毁 → 0 draw");
+        let view = rr.debug_frame_m2watch("MU101", "MU201", 1500.0).expect("m2watch 机位");
+        let kill = [KillFxState { target_id: "MU201".into(), age: 0.25 }];
+        let dp = rr.plan_effect_draws_with_kills(&[], &kill);
+        assert_eq!(dp.iter().map(|d| d.model).collect::<Vec<_>>(), vec![9, 13], "击毁输入→ A02 + A03 帧3");
+        assert_eq!(dp.len(), 2);
+        let anchor = dp[1].world.transform_point([0.0; 3]);
+        for c in 0..3 {
+            assert!((anchor[c] - view.target_pos[c]).abs() < 1e-2, "火球锚点=真实目标3D位置: {anchor:?} vs {:?}", view.target_pos);
+        }
+        // 同一 kill 但目标 id 不存在 → 跳过（不 panic）。
+        assert!(rr.plan_effect_draws_with_kills(&[], &[KillFxState { target_id: "MU999".into(), age: 0.25 }]).is_empty());
+        // m2battle 宽景：倍率只放大线性部分（围绕各自真实锚点），火球/网格锚点不动。
+        let pairs = crate::modes::slg::M2BATTLE_PAIRS;
+        let bview = rr.debug_frame_m2battle(&pairs, 1500.0).expect("m2battle 机位");
+        let bp = rr.plan_effect_draws_with_kills(&[], &kill);
+        assert_eq!(bp.iter().map(|d| d.model).collect::<Vec<_>>(), vec![9, 13], "宽景同序");
+        let pair = bview.pairs.iter().find(|p| p.target_id == "MU201").expect("MU201 pair");
+        let banchor = bp[1].world.transform_point([0.0; 3]);
+        for c in 0..3 {
+            assert!((banchor[c] - pair.target_after[c]).abs() < 1e-2, "宽景火球锚点=布局后的目标位置");
+            assert!((banchor[c] - rr.instance_translation("MU201").unwrap()[c]).abs() < 1e-2);
+        }
+        let zoom = M2BATTLE_FX_ZOOM;
+        assert!((len3([bp[1].world.rows[0][0], bp[1].world.rows[0][1], bp[1].world.rows[0][2]]) - FX_KILL_FIREBALL_DISPLAY_SCALE * zoom).abs() < 1e-4, "火球展示尺寸×{zoom}");
+        assert!((len3([bp[1].world.rows[1][0], bp[1].world.rows[1][1], bp[1].world.rows[1][2]]) - FX_KILL_FIREBALL_DISPLAY_SCALE * zoom).abs() < 1e-4);
+        assert!((bp[0].world.rows[0][0] - r.fx_kills[1].base_scale * zoom).abs() < 1e-4, "A02 网格也围绕锚点×zoom");
+        assert_eq!(bp[0].world.rows[3], [rr.instance_translation("MU201").unwrap()[0], rr.instance_translation("MU201").unwrap()[1], rr.instance_translation("MU201").unwrap()[2], 1.0]);
     }
 
     #[test]

@@ -1293,3 +1293,66 @@ fn real_hit_sequence_and_alt_beam_effect_meshes_load_statically() {
         assert_eq!((bmp.width, bmp.height), (tex_w, tex_w), "{tex} 尺寸");
     }
 }
+
+/// docs/224：真实击毁爆炸表 `oe050A.tbl` → A01/A02 为静态 `.x` 网格（各带真实 motion），
+/// A03 是真实**粒子图集**（无静态 `.x`，`[Motion] Num=0`）：16 帧 4×4 UV + 每帧 0.064s +
+/// `oe050U00.bmp` 256×256。该测试只做只读解析，不依赖桌面渲染模块。
+#[test]
+fn real_oe050_kill_explosion_meshes_and_particle_atlas_parse() {
+    let Some(dat) = Dat::open() else {
+        return;
+    };
+    for (mox, xname, motion, tex, half, bmp_wh, peak) in [
+        ("oe050A01.mox", "oe050A01_0.x", "oe050A01_motion_0.x", "oe051U00.bmp", 35.0f32, 128u32, 4.0f32),
+        ("oe050A02.mox", "oe050A02_0.x", "oe050A02_motion_0.x", "oe052U00.bmp", 70.0, 128, 2.0),
+    ] {
+        let m = parse_mox(&dat.must(mox)).expect(mox);
+        assert_eq!(m.mesh_names, vec![xname.to_string()], "{mox} [Mesh] #0");
+        assert_eq!(m.motion_count, 1, "{mox} [Motion] Num=1");
+        assert!(m.particle_atlas.is_none(), "{mox} 不是粒子图集");
+        assert_eq!(m.description.light, 0, "{mox} CEffect 关闭 D3D 光照");
+        let xm = fmt_x::load_static_x_effect(&dat.must(xname)).expect(xname);
+        assert!(!xm.parts.is_empty(), "{xname}: 至少 1 part");
+        assert_eq!(xm.parts.iter().map(|p| p.indices.len() / 3).sum::<usize>(), 6, "{xname}: 3 张交叉 quad=6 三角");
+        assert!(xm.parts.iter().all(|p| p.texture.as_deref() == Some(tex)), "{xname} 贴图 {tex}");
+        let mut mx = 0.0f32;
+        for p in &xm.parts {
+            for v in &p.positions {
+                for c in v {
+                    mx = mx.max(c.abs());
+                }
+            }
+        }
+        assert!((mx - half).abs() < 1e-2, "{xname} 静态局部半边 {mx} ≠ {half}");
+        let bmp = decode_bmp(&dat.must(tex)).expect(tex);
+        assert_eq!((bmp.width, bmp.height), (bmp_wh, bmp_wh));
+        let mot = fmt_x::parse_motion_x(&dat.must(motion)).expect("真实 motion");
+        assert_eq!(mot.sets.len(), 1);
+        assert_eq!(mot.sets[0].animations.len(), 1);
+        assert_eq!(mot.sets[0].peak_scale(), [peak; 3]);
+    }
+    // A03：IIDX 容器解析成功，但没有 `.x` 网格名，也不是公告板；particle_atlas 给出 16 帧。
+    let a03 = parse_mox(&dat.must("oe050A03.mox")).expect("oe050A03.mox");
+    assert!(a03.mesh_names.is_empty(), "A03 无静态网格名（不伪造 _0.x）: {:?}", a03.mesh_names);
+    assert_eq!(a03.motion_count, 0, "A03 [Motion] Num=0，无 *_motion_0.x");
+    assert!(a03.tex.as_deref() == Some("oe050U00.bmp"));
+    let atlas = a03.particle_atlas.as_ref().expect("A03 粒子图集元数据");
+    assert_eq!(atlas.texture, "oe050U00.bmp");
+    assert!(!atlas.looped, "Anim_0 Loop=0 非循环");
+    assert_eq!(atlas.frames.len(), 16);
+    for (i, f) in atlas.frames.iter().enumerate() {
+        let col = (i % 4) as f32;
+        let row = (i / 4) as f32;
+        let want = [col * 0.25, row * 0.25, (col + 1.0) * 0.25, (row + 1.0) * 0.25];
+        for k in 0..4 {
+            assert!((f.uv[k] - want[k]).abs() < 1e-6, "帧 {i} UV[{k}] = {} ≠ {}", f.uv[k], want[k]);
+        }
+        assert_eq!(f.size, [150.0, 150.0], "帧 {i} 名义 150×150");
+        assert!((f.duration - 0.064).abs() < 1e-6, "帧 {i} 0.064s");
+    }
+    let bmp = decode_bmp(&dat.must("oe050U00.bmp")).expect("oe050U00.bmp");
+    assert_eq!((bmp.width, bmp.height), (256, 256), "4×4 图集贴图 256×256");
+    // 公告板 mox 保持 atlas=None（不影响已有 ob20A/ob60A 语义）。
+    assert!(parse_mox(&dat.must("ob20A.mox")).expect("ob20A").particle_atlas.is_none());
+    assert!(parse_mox(&dat.must("ob60A.mox")).expect("ob60A").particle_atlas.is_none());
+}

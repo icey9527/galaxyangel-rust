@@ -1500,12 +1500,23 @@ fn m2_beam_slot1_requests_after_1s_then_hits_3s_later_and_kills_mu201() {
     assert!(logs.contains("×基数50000×攻击0.35"), "槽 1 用 Q+756 #251=50000 基数：{logs}");
     assert!(logs.contains("飞行3.0"), "槽 1 独立飞行满 3.0s：{logs}");
     assert!(logs.contains("光束槽1击毁 MU201「巴莫尔级巡洋舰」"), "槽 1 击毁日志：{logs}");
+    // docs/224：真实 0x1002 槽 1 命中击毁 → 仅可视字段记录起点/目标一次，并立刻产出击毁二次爆炸输入。
+    let kill_at = c.kill_fx_at.expect("真实 0x1002 命中击毁应记 kill_fx_at");
+    assert_eq!(Some(kill_at), c.beam_slot1_hit_at, "击毁起点 = 槽 1 真实命中时刻");
+    assert_eq!(c.kill_fx_target_mu.as_deref(), Some("MU201"), "击毁爆炸锚定被击毁目标");
+    let ks = scene.kill_fx_states();
+    assert_eq!(ks.len(), 1, "一次击毁恰一条二次爆炸输入：{ks:?}");
+    assert_eq!(ks[0].target_id, "MU201");
+    assert!(ks[0].age >= 0.0 && ks[0].age < 0.05, "击毁当帧 age≈0：{}", ks[0].age);
     // 命中后不重复结算（即使槽 0/1 后续 tick 仍需经过旧对象清尾）。
     for _ in 0..10 {
         scene.tick(1.0 / 60.0);
     }
     assert_eq!(scene.unit("MU201").unwrap().hits_taken, 2, "槽 1 只结算一次");
     assert_eq!(scene.unit("MU201").unwrap().hp, 0);
+    let c = scene.unit("MU101").unwrap().combat.as_ref().unwrap();
+    assert_eq!(c.kill_fx_at, Some(kill_at), "后续 tick 不重置/不重复记录击毁瞬间");
+    assert_eq!(c.kill_fx_target_mu.as_deref(), Some("MU201"));
 }
 
 #[test]
@@ -1515,8 +1526,10 @@ fn m2_beam_fx_states_follow_real_0x1002_timers_and_are_empty_without_beam() {
     };
     // 默认 M1 局：没有任何 `beam_shots>0` 的单位 → 可视特效输入为空（`draw_effects` 不提交 draw）。
     assert!(scene.beam_fx_states().is_empty(), "未开火时不得产生任何光束/命中特效输入");
+    assert!(scene.kill_fx_states().is_empty(), "未开火/无真实击毁时不得产生击毁爆炸输入");
     scene.debug_beam_test();
     assert!(scene.beam_fx_states().is_empty(), "仅 debug 摆位、未开火仍无特效输入");
+    assert!(scene.kill_fx_states().is_empty());
     scene.issue_all_attack();
     scene.tick(1.0 / 60.0);
     let fx = scene.beam_fx_states();
@@ -1552,6 +1565,7 @@ fn m2_beam_fx_states_follow_real_0x1002_timers_and_are_empty_without_beam() {
     assert!(p0 > 0.28 && p0 < 0.38, "t≈1.0s 槽 0 progress≈1/3：{p0}");
     assert!(p1 >= 0.0 && p1 < 0.05, "槽 1 刚请求 progress≈0：{p1}");
     assert!(f.slot0_hit_age.is_none());
+    assert!(scene.kill_fx_states().is_empty(), "槽0命中但目标仍存活 → 不触发击毁爆炸");
     // 推进到槽 0 命中（约 3.0s）：槽 0 progress→None、命中年龄≈0；槽 1 仍在飞（≈0.67）。
     let mut hit_ticks = ticks;
     while hit_ticks < 260
@@ -1600,6 +1614,10 @@ fn m2_beam_fx_states_follow_real_0x1002_timers_and_are_empty_without_beam() {
     assert!(age0_at_kill > 0.9, "槽 0 命中已过约 1s：{age0_at_kill}");
     assert!(f.slot1_hit_age.expect("槽 1 命中年龄") < 0.05, "槽 1 刚命中：{:?}", f.slot1_hit_age);
     assert_eq!(f.target_id, "MU201", "目标已阵亡仍用开火时记录的真实目标作命中点");
+    let ks = scene.kill_fx_states();
+    assert_eq!(ks.len(), 1, "槽1真实击毁 MU201 → 一条二次爆炸输入：{ks:?}");
+    assert_eq!(ks[0].target_id, "MU201");
+    assert!(ks[0].age < 0.05, "击毁二次爆炸当帧 age≈0：{}", ks[0].age);
     // 再 0.25s：槽 1 命中年龄继续增长（闪光淡出由 real3d::hit_plan 按 oe521A.tbl 真实时序处理）；
     // 槽 0 此刻年龄 >1.15s 已越过 FX_HIT_LIFETIME=1.0（过期）。注：本局约 5.1s 收尾后 battle_elapsed 不再增长，
     // 因此这里不断言「收尾后输入清空」——收尾由 driver 切走场景，不再绘制 SLG。
@@ -1614,7 +1632,107 @@ fn m2_beam_fx_states_follow_real_0x1002_timers_and_are_empty_without_beam() {
         assert!(age0 > 1.1 && age0 >= super::real3d::FX_HIT_LIFETIME, "0.25s 后槽 0 已越过 1.0s 连播寿命：{age0}");
         assert!(age1 < super::real3d::FX_HIT_LIFETIME, "槽 1 仍在 1.0s 连播寿命内：{age1}");
         assert!(f.slot0_progress.is_none() && f.slot1_progress.is_none());
+        let ks = scene.kill_fx_states();
+        assert_eq!(ks.len(), 1, "判定前击毁爆炸输入仍为一条");
+        assert!(ks[0].age > 0.20 && ks[0].age < super::real3d::FX_KILL_LIFETIME, "击毁 age 继续增长：{}", ks[0].age);
     }
+}
+
+/// docs/224：真实 0x1002 **槽 0** 也可击毁低 HP 目标（不只槽 1）：只有 `step_beam_unit` 的
+/// `killed` 分支写 `kill_fx_at`/`kill_fx_target_mu`，恰一次；目标存活时无输入，后续槽 1
+/// 对已死目标不重复结算、不覆盖击毁瞬间；击毁 age 随战斗时钟增长，规则数值不改。
+#[test]
+fn m2_beam_slot0_kill_marks_kill_fx_once_and_states_follow_kill_age() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_beam_test();
+    // 仅单测压低目标 HP，使真实槽 0 伤害（13999）足以击毁；不改光束伤害/公式/计时。
+    scene.set_unit_hp_for_test("MU201", 5000);
+    scene.issue_all_attack();
+    scene.tick(1.0 / 60.0);
+    let c = scene.unit("MU101").unwrap().combat.as_ref().unwrap();
+    assert_eq!(c.beam_shots, 1);
+    assert!(c.kill_fx_at.is_none() && c.kill_fx_target_mu.is_none(), "刚开火、目标仍存活：未触发");
+    assert_eq!(scene.unit("MU201").unwrap().hp, 5000);
+    assert!(scene.unit("MU201").unwrap().alive);
+    assert!(scene.kill_fx_states().is_empty(), "存活时无击毁二次爆炸输入");
+    // 推进到槽 0 真实命中（约 3.0s）。
+    let mut ticks = 1u32;
+    while ticks < 260 && !scene.unit("MU101").unwrap().combat.as_ref().unwrap().beam_hit_done {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+    }
+    let c = scene.unit("MU101").unwrap().combat.as_ref().unwrap();
+    assert!(c.beam_hit_done, "槽 0 应在 260 tick 内命中；ticks={ticks}");
+    assert!(!c.beam_slot1_hit_done && c.beam_slot1_hit_at.is_none(), "槽 1 尚未命中");
+    let t_slot0_hit = c.beam_hit_at.expect("槽 0 命中时刻");
+    let t_kill = c.kill_fx_at.expect("真实槽 0 命中击毁应记 kill_fx_at");
+    assert_eq!(t_kill, t_slot0_hit, "击毁瞬间 = 槽 0 真实命中瞬间");
+    assert_eq!(c.kill_fx_target_mu.as_deref(), Some("MU201"), "击毁目标 = 真实槽 0 命中目标");
+    let mu201 = scene.unit("MU201").unwrap();
+    assert_eq!(mu201.hp, 0, "槽 0 伤害 13999 ≥ 压低后的 5000 HP");
+    assert!(!mu201.alive, "目标 alive true→false 由真实槽 0 命中触发");
+    assert_eq!(mu201.hits_taken, 1, "槽 0 只结算一次");
+    let logs = scene.logs().join("\n");
+    assert!(logs.contains("光束槽0击毁 MU201「巴莫尔级巡洋舰」"), "真实槽 0 击毁日志：{logs}");
+    let ks = scene.kill_fx_states();
+    assert_eq!(ks.len(), 1, "槽 0 击毁恰一条二次爆炸输入：{ks:?}");
+    assert_eq!(ks[0].target_id, "MU201");
+    assert!(ks[0].age >= 0.0 && ks[0].age < 0.05, "击毁当帧 age≈0：{}", ks[0].age);
+    // 推进到槽 1 飞行满 3.0s：MU201 早已阵亡 → 槽 1 绝不再次结算 MU201；击毁视觉字段只认首杀，不得覆盖。
+    while ticks < 400 && !scene.unit("MU101").unwrap().combat.as_ref().unwrap().beam_slot1_hit_done {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+    }
+    let c = scene.unit("MU101").unwrap().combat.as_ref().unwrap();
+    assert!(c.beam_slot1_hit_done, "槽 1 飞行仍会到点（旧对象清尾），ticks={ticks}");
+    assert_eq!(c.kill_fx_at, Some(t_kill), "槽 1 不得覆盖/重置击毁起点（一次）");
+    assert_eq!(c.kill_fx_target_mu.as_deref(), Some("MU201"));
+    let mu201 = scene.unit("MU201").unwrap();
+    assert_eq!(mu201.hits_taken, 1, "MU201 只被槽 0 结算一次（已阵亡目标不重复扣血）");
+    assert_eq!(mu201.hp, 0);
+    assert!(!mu201.alive);
+    let elapsed = scene.battle_elapsed();
+    if scene.last_code().is_none() {
+        let ks = scene.kill_fx_states();
+        assert_eq!(ks.len(), 1, "一次击毁、一条输入，不因槽 1 到点而增加");
+        assert_eq!(ks[0].target_id, "MU201");
+        let want_age = elapsed - t_kill;
+        assert!((ks[0].age - want_age).abs() < 1e-4, "age = battle_elapsed − kill_fx_at：{} vs {want_age}", ks[0].age);
+        assert!(ks[0].age > 0.9 && ks[0].age < super::real3d::FX_KILL_LIFETIME, "击毁后 ~1s 仍在表寿命内：{}", ks[0].age);
+    } else {
+        assert!(scene.kill_fx_states().is_empty(), "判定后不再提交击毁火球（冻结在结算画面）");
+    }
+}
+
+/// docs/224：默认 M1 局（0x0111）没有 `beam_shots>0`；所有 M1 占位击毁都不得写
+/// `kill_fx_at`/`kill_fx_target_mu`，也不得产生任何击毁爆炸/光束特效输入（零视觉变化）。
+#[test]
+fn m1_placeholder_kills_never_mark_kill_fx_or_produce_kill_states() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.issue_all_attack();
+    let mut ticks = 0u32;
+    while ticks < 2400 && scene.units().iter().all(|u| u.alive) {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+    }
+    let dead: Vec<&str> = scene.units().iter().filter(|u| !u.alive).map(|u| u.mu_id.as_str()).collect();
+    assert!(!dead.is_empty(), "默认 M1 局应在 {ticks} tick 内出现占位击毁（实际已死 {dead:?}）");
+    for u in scene.units() {
+        if let Some(c) = u.combat.as_ref() {
+            assert_eq!(c.beam_shots, 0, "默认局 {} 无真实 0x1002 开火", u.mu_id);
+            assert!(c.kill_fx_at.is_none(), "M1 占位击毁 {} 不得写 kill_fx_at", u.mu_id);
+            assert!(c.kill_fx_target_mu.is_none(), "M1 占位击毁 {} 不得写 kill_fx_target_mu", u.mu_id);
+        }
+    }
+    assert!(scene.kill_fx_states().is_empty(), "默认 M1 局：零击毁二次爆炸输入");
+    assert!(scene.beam_fx_states().is_empty(), "默认 M1 局：零光束/命中特效输入");
+    let logs = scene.logs().join("\n");
+    assert!(logs.contains("M1占位") && logs.contains("击毁"), "确有 M1 占位击毁发生：{dead:?}");
+    assert!(!logs.contains("[M2-0x1002"), "默认局无真实 0x1002 日志");
 }
 
 #[test]
@@ -2056,11 +2174,13 @@ fn m2battle_six_ships_fire_real_slices_kill_own_targets_and_naturally_gameover()
         assert_eq!(a.shots_fired, 1, "{aw} 不重复发射");
         assert_eq!(c.beam_target_mu.as_deref(), Some(*ef), "{aw} 目标锁定不变");
         assert!(c.beam_hit_at.is_some() && c.beam_slot1_hit_at.is_none());
+        assert!(c.kill_fx_at.is_none() && c.kill_fx_target_mu.is_none(), "{aw} 槽0命中后目标仍存活，不得触发击毁爆炸");
         assert_eq!(c.sp, 0);
         assert_eq!(a.fuel, a.max_fuel - 1600, "{aw} 两笔燃料 1600");
         assert!(logs_at_hit.iter().any(|l| l.contains(&format!("{aw} 光束槽0命中 {ef}"))), "{aw} 槽0命中日志：{logs_at_hit:?}");
     }
     assert!(logs_at_hit.iter().all(|l| !l.contains("光束槽1命中")), "槽 1 尚未命中：{logs_at_hit:?}");
+    assert!(scene.kill_fx_states().is_empty(), "六目标仍存活 → 无击毁二次爆炸输入");
     // 推进到 6 舰槽 1 全部命中（各自击毁独立目标）。
     while ticks < 400
         && !M2BATTLE_PAIRS.iter().all(|(aw, _)| {
@@ -2075,6 +2195,8 @@ fn m2battle_six_ships_fire_real_slices_kill_own_targets_and_naturally_gameover()
     assert!(t_slot1_done > 4.0 && t_slot1_done < 4.2, "槽 1 命中时刻≈4.02s：{t_slot1_done}");
     let fx_at_kill = scene.beam_fx_states();
     assert_eq!(fx_at_kill.len(), 6, "击毁瞬间 6 条输入都在（含命中年龄）");
+    let ks_at_kill = scene.kill_fx_states();
+    assert_eq!(ks_at_kill.len(), 6, "六舰各自真实槽1击毁 → 6 条二次爆炸输入：{ks_at_kill:?}");
     let mut target_seen: BTreeSet<&str> = BTreeSet::new();
     for (k, (aw, ef)) in M2BATTLE_PAIRS.iter().enumerate() {
         let a = scene.unit(aw).unwrap();
@@ -2087,16 +2209,27 @@ fn m2battle_six_ships_fire_real_slices_kill_own_targets_and_naturally_gameover()
         assert_eq!(a.shots_fired, 1, "{aw} 目标死后不再开火");
         assert!(c.beam_slot1_hit_done && c.beam_slot1_hit_at.is_some());
         assert_eq!(c.beam_target_mu.as_deref(), Some(*ef), "{aw} 记录的开火目标不变");
+        let kill_at = c.kill_fx_at.expect("真实槽1击毁应记 kill_fx_at");
+        assert_eq!(Some(kill_at), c.beam_slot1_hit_at, "{aw} 击毁起点=槽1真实命中时刻");
+        assert_eq!(c.kill_fx_target_mu.as_deref(), Some(*ef), "{aw} 击毁爆炸锚定自己的目标 {ef}");
         assert!(target_seen.insert(ef), "{ef} 只能被自己的 AW 击毁一次");
         let f = fx_at_kill.iter().find(|f| f.attacker_id == *aw).expect("本舰 fx");
         assert_eq!(f.target_id, *ef);
         assert!(f.slot0_progress.is_none() && f.slot1_progress.is_none(), "两槽命中后无飞行束");
         let age1 = f.slot1_hit_age.expect("槽 1 命中年龄");
         assert!(age1 < 0.05, "{aw} 槽 1 刚命中 age={age1}");
+        let k = ks_at_kill.iter().find(|k| k.target_id == *ef).expect("该目标一条击毁输入");
+        assert!((k.age - age1).abs() < 1e-4, "{ef} 击毁爆炸 age={} 应与槽1命中 age={age1} 同步", k.age);
+        assert_eq!(ks_at_kill.iter().filter(|k| k.target_id == *ef).count(), 1, "{ef} 恰一次击毁输入");
         let _ = k;
     }
     assert_eq!(scene.shots_fired().0, 6, "AW 开火总数仍为 6（各舰仅一轮）");
     assert_eq!(scene.living(), (6, 7), "EF 13−6=7 存活；AW 6 存活（EF 占位只扣血未击毁）");
+    assert_eq!(
+        scene.units().iter().filter(|u| u.combat.as_ref().is_some_and(|c| c.kill_fx_at.is_some())).count(),
+        6,
+        "仅 6 个真实 0x1002 击毁者记录 kill_fx_at（各一次）"
+    );
     assert_eq!(scene.unit("MU207").unwrap().hp, 10000, "非演示目标 MU207（UN2110，10000 HP）未被光束伤害");
     assert_eq!(scene.unit("MU209").unwrap().hp, 10000, "非演示目标 MU209 未被光束伤害");
     assert_eq!(scene.unit("MU203").unwrap().hp, 10000, "收尾 EF MU203 未被光束伤害");
@@ -2120,6 +2253,13 @@ fn m2battle_six_ships_fire_real_slices_kill_own_targets_and_naturally_gameover()
         assert!(f.slot0_hit_age.is_some_and(|a| a >= super::real3d::FX_HIT_LIFETIME), "槽 0 命中连播已过期：{:?}", f.slot0_hit_age);
         assert!(f.slot1_hit_age.is_some_and(|a| a >= super::real3d::FX_HIT_LIFETIME), "槽 1 命中连播已过期：{:?}", f.slot1_hit_age);
     }
+    // docs/224：5.05s 时击毁 age≈1.03s，在真实 oe050A.tbl 总寿命 2.41s 内（击毁火球仍在收尾）；
+    // 六条输入各自锚定原目标，不因槽 0 命中连播过期而消失；判定后（下方）才停止提交。
+    let ks_at_505 = scene.kill_fx_states();
+    assert_eq!(ks_at_505.len(), 6, "5.05s 判定前 6 条击毁输入仍在表寿命内：{ks_at_505:?}");
+    for k in &ks_at_505 {
+        assert!(k.age > 1.0 && k.age < super::real3d::FX_KILL_LIFETIME, "{} 击毁 age={} 应在 (1.0,2.41)", k.target_id, k.age);
+    }
     // 收尾夹具：等到 MU203 被临时下令攻击 MU103（battle_elapsed ≥ 5.15s；六舰两槽已完成）。
     let mut guard = 0u32;
     while scene.unit("MU203").unwrap().order != ORDER_ATTACK && guard < 60 {
@@ -2140,6 +2280,16 @@ fn m2battle_six_ships_fire_real_slices_kill_own_targets_and_naturally_gameover()
     assert_eq!(scene.unit("MU103").unwrap().hp, 0);
     assert_eq!(scene.last_code(), Some(7), "保护单位 MU103 阵亡 → 既有 code 7");
     assert!(scene.unit("MU203").unwrap().shots_fired >= 1, "MU203 的击毁走既有 M1 占位开火");
+    // docs/224：收尾夹具 MU103→1HP 被 M1 占位 MU203 击毁，绝不能被当成真实光束击毁：
+    // MU203 无 kill_fx 记录；全场只有 6 个真实 AW 击毁者各一条；判定后不再提交击毁火球。
+    let ph203 = scene.unit("MU203").unwrap().combat.as_ref().expect("MU203 combat");
+    assert!(ph203.beam_shots == 0 && ph203.kill_fx_at.is_none() && ph203.kill_fx_target_mu.is_none(), "收尾 MU103 占位击毁不得触发 kill_fx");
+    assert_eq!(
+        scene.units().iter().filter(|u| u.combat.as_ref().is_some_and(|c| c.kill_fx_at.is_some())).count(),
+        6,
+        "收尾夹具不得新增击毁记录（仍仅 6 个真实光束击毁者）"
+    );
+    assert!(scene.kill_fx_states().is_empty(), "已判定 code=7 后不再提交击毁二次爆炸输入");
     let logs_now = scene.logs().join("\n");
     assert!(logs_now.contains("MU203") && logs_now.contains("击毁 MU103"), "M1 占位击毁日志：{logs_now}");
     assert!(logs_now.contains("m2battle 收尾"), "收尾夹具日志：{logs_now}");
