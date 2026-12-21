@@ -256,6 +256,30 @@ const M2APPROACH_SAFETY_FINISH: f32 = 80.0;
 /// **显式 debug 注入**：在原版 0x0111 上给 MU101 建一个 `489E50` 三状态任务指向 MU201，从 au 帧
 /// 出生世界矩阵（GA002/ENEMY01）运行真实公式；不是默认局行为、也不是完整 1:1。
 #[cfg(feature = "debug-tools")]
+struct M2ApproachWeapon {
+    /// 纯火控状态机（docs/230 §1：`weapon.rs`；仅日志候选）。
+    fc: super::weapon::WeaponFireControl,
+    /// 真实 `ou03A_frame.x` 骨架命名帧世界矩阵（单位/模型空间，行主序）。
+    skeleton: super::weapon::SkeletonFrames,
+    /// MU201 `CL11` → 479090 选择表索引 17 → 位值 4；& WE200 mask 0x1C 通过。
+    target_class_selector: u16,
+    /// 目标单位表 `#4` 类码（`CL11`），日志/摘要用。
+    target_class_code: String,
+    /// 累计统计（门 tick 数 vs 候选数分开记；docs/230）。
+    stats: super::weapon::WeaponStats,
+    initial_cooldown: f32,
+    initial_preheat: f32,
+    initial_timers: [f32; 2],
+    initial_fuel: i64,
+    /// 下一次周期汇总日志的 tick（每 30 个驱动 tick ≈0.5s）。
+    next_periodic_log_frame: u64,
+    /// 首次驱动详细行只打一次。
+    logged_first_drive: bool,
+    /// 目标失效后停止驱动只打一次。
+    logged_stop: bool,
+}
+
+#[cfg(feature = "debug-tools")]
 struct M2ApproachDemo {
     owner_idx: usize,
     target_idx: usize,
@@ -298,6 +322,8 @@ struct M2ApproachDemo {
     /// 观测统计。
     min_dist: f32,
     max_s: f32,
+    /// docs/230：WE200 普通武器火控候选子集（仅 debug m2approach；None = 骨架/映射不可用 → 不产生候选）。
+    weapon: Option<M2ApproachWeapon>,
 }
 
 /// docs/227（仅 debug-tools）：`m2approach` 观测快照（debug 沙箱按真实状态触发额外截图用）。
@@ -329,6 +355,19 @@ pub(crate) struct M2ApproachSnapshot {
     pub state1_entered_frame: Option<u64>,
     pub state2_entered_frame: Option<u64>,
     pub finish_done: bool,
+    /// docs/230：WE200 火控候选子集是否启用（真实骨架已加载且目标类码映射成功）。
+    pub we200_enabled: bool,
+    /// 479B50 候选总数（到期管数；含 would_fire 与被拒）。
+    pub we200_candidates: u64,
+    pub we200_would_fire: u64,
+    /// 分管 would_fire 次数（barrel0 / barrel1）。
+    pub we200_barrel_fire: [u64; 2],
+    /// 被拒候选：射程门 / 角度门。
+    pub we200_rejected_range: u64,
+    pub we200_rejected_angle: u64,
+    /// 驱动 tick 数 / 重装次数。
+    pub we200_driven_ticks: u64,
+    pub we200_reloads: u64,
 }
 
 /// docs/227（仅 debug-tools）：F 与 (target−P) 方向的夹角（弧度；日志/快照用）。
@@ -341,6 +380,82 @@ fn theta_between(f: [f32; 3], to: [f32; 3]) -> f32 {
     }
     let c = (f[0] * to[0] + f[1] * to[1] + f[2] * to[2]) / (fl * tl);
     c.clamp(-1.0, 1.0).acos()
+}
+
+/// docs/230（仅 debug-tools）：由移动子集 `MotionUnitState` 的 rot(3×3)/pos 构造行主序单位世界矩阵
+/// （3D 实例读取失败时的兜底；正常路径优先用 real3d 的当前实例世界矩阵）。
+#[cfg(feature = "debug-tools")]
+fn m2approach_unit_world_rows(unit: &super::r#move::MotionUnitState) -> [f32; 16] {
+    let mut m = [0.0_f32; 16];
+    for r in 0..3 {
+        for c in 0..3 {
+            m[r * 4 + c] = unit.rot[r][c];
+        }
+        m[r * 4 + 3] = 0.0;
+    }
+    m[12] = unit.pos[0];
+    m[13] = unit.pos[1];
+    m[14] = unit.pos[2];
+    m[15] = 1.0;
+    m
+}
+
+/// docs/230（仅 debug-tools）：为 m2approach 建 WE200 火控候选子集运行时。
+/// 只读 `Assets::open_default()` 的 `ou03A_frame.x`（MU101 `ou03A.mox [Mesh] #Frame`）；
+/// 解析走 fmt-x `parse_xof + extract_frame_worlds`（真实骨架命名帧，不用机体原点/朝向代替）。
+/// 失败返回 Err（调用方只记一条 `[SLG-WE200] 未启用`，不产生候选、不影响既有 m2approach）。
+#[cfg(feature = "debug-tools")]
+fn m2approach_build_weapon(
+    target_class_code: &str,
+    owner_fuel: i64,
+) -> Result<M2ApproachWeapon, String> {
+    use super::weapon::{
+        class_selector_for_code, class_selector_bit, SkeletonFrames, WeaponFireControl, WeaponStats,
+        WE200_CLASS_MASK, WE200_MUZZLE_FRAMES, WE200_TURRET_FRAME, WE200_UNIT_SKELETON,
+    };
+    let assets = Assets::open_default()?;
+    let bytes = assets
+        .read_path(WE200_UNIT_SKELETON)
+        .map_err(|e| format!("读不到 {WE200_UNIT_SKELETON}：{e}"))?;
+    let skeleton = SkeletonFrames::from_x_bytes(&bytes)?;
+    for name in [
+        WE200_TURRET_FRAME,
+        WE200_MUZZLE_FRAMES[0],
+        WE200_MUZZLE_FRAMES[1],
+    ] {
+        if skeleton.get(name).is_none() {
+            return Err(format!("{WE200_UNIT_SKELETON} 缺少命名帧 {name}"));
+        }
+    }
+    let Some(target_class_selector) = class_selector_for_code(target_class_code) else {
+        return Err(format!(
+            "目标类码 {target_class_code:?} 不在 WE200 掩码映射（CL11/CL12/CL13）"
+        ));
+    };
+    let bit = class_selector_bit(target_class_selector);
+    if (bit & WE200_CLASS_MASK) == 0 {
+        return Err(format!(
+            "目标 {target_class_code}→选择表索引 {target_class_selector}→位值 {bit} 与 WE200 mask 0x{WE200_CLASS_MASK:X} 不匹配"
+        ));
+    }
+    let fc = WeaponFireControl::we200();
+    let initial_cooldown = fc.cooldown;
+    let initial_preheat = fc.preheat;
+    let initial_timers = fc.timers;
+    Ok(M2ApproachWeapon {
+        fc,
+        skeleton,
+        target_class_selector,
+        target_class_code: target_class_code.trim().to_owned(),
+        stats: WeaponStats::default(),
+        initial_cooldown,
+        initial_preheat,
+        initial_timers,
+        initial_fuel: owner_fuel,
+        next_periodic_log_frame: 30,
+        logged_first_drive: false,
+        logged_stop: false,
+    })
 }
 
 /// 指令码 → 画面/摘要用的中文标签。
@@ -2970,9 +3085,10 @@ pub fn debug_rat_sp_full(&mut self) {
         }
         let un = self.units[owner_idx].un_type.clone();
         let target_un = self.units[target_idx].un_type.clone();
+        let target_class = self.units[target_idx].class_code.clone();
         let spec = unit.spec;
         let f = unit.forward();
-        let banner = "[SLG-DEMO] m2approach 单舰无避碰真实移动子集（debug注入任务；非默认局/非完整1:1；省略47CBA0避碰/433440路径/47C9E0滚转/喊话/普通武器链）".to_owned();
+        let banner = "[SLG-DEMO] m2approach 单舰无避碰真实移动子集（debug注入任务；非默认局/非完整1:1；省略47CBA0避碰/433440路径/47C9E0滚转/喊话）；WE200普通武器火控仅日志候选（未生成弹体/未结算命中/不扣血/不扣燃料）；画面光束=既有0x1002特殊束debug bridge，非WE200机关炮".to_owned();
         let detail = format!(
             "[SLG-MOVE] setup：MU101（{un}）从原版 au 帧 GA002 出生世界矩阵起跑 pos=({:.1},{:.1},{:.1}) F=({:.4},{:.4},{:.4}) s=0 fuel={fuel}；\
              MU201（{target_un}）au 帧 ENEMY01 静止 pos=({:.1},{:.1},{:.1})；初始直线距离 {:.2}；\
@@ -3004,6 +3120,44 @@ pub fn debug_rat_sp_full(&mut self) {
             println!("[SLG] {l}");
             self.push_log(l.clone());
         }
+        // docs/230：WE200 普通武器火控候选子集（仅 debug m2approach；真实骨架帧 + 当前单位世界矩阵）。
+        let weapon = match m2approach_build_weapon(&target_class, fuel) {
+            Ok(w) => {
+                let bit = super::weapon::class_selector_bit(w.target_class_selector);
+                let msg = format!(
+                    "[SLG-WE200] setup：真实骨架 {} 已解析（{} 个命名帧；turret={}、muzzles={}/{} 均存在）| \
+                     目标 MU201（{target_un}）{target_class}→选择表索引 {}→位值 {}；& mask 0x{:X} = {}（通过）| \
+                     初值 cooldown={:.4} preheat={:.4} timers=[{:.1},{:.1}] fuel={}（只读）| \
+                     仅 debug m2approach：每 tick 合并一次冷却递减+固定 MU201 目标一次 479090（省略 478690 自动索敌全分支/同帧第二次 479090，非 1:1 每帧时序）| \
+                     仅火控候选日志：未生成弹体/未结算命中/不扣血/不扣燃料；散布=确定性近似（非原版 RNG 序列）",
+                    super::weapon::WE200_UNIT_SKELETON,
+                    w.skeleton.len(),
+                    super::weapon::WE200_TURRET_FRAME,
+                    super::weapon::WE200_MUZZLE_FRAMES[0],
+                    super::weapon::WE200_MUZZLE_FRAMES[1],
+                    w.target_class_selector,
+                    bit,
+                    super::weapon::WE200_CLASS_MASK,
+                    bit & super::weapon::WE200_CLASS_MASK,
+                    w.initial_cooldown,
+                    w.initial_preheat,
+                    w.initial_timers[0],
+                    w.initial_timers[1],
+                    w.initial_fuel,
+                );
+                println!("{msg}");
+                self.push_log(msg);
+                Some(w)
+            }
+            Err(e) => {
+                let msg = format!(
+                    "[SLG-WE200] 未启用：{e}（继续既有 m2approach；不产生任何 WE200 候选/日志）"
+                );
+                println!("{msg}");
+                self.push_log(msg);
+                None
+            }
+        };
         self.debug_m2approach = Some(M2ApproachDemo {
             owner_idx,
             target_idx,
@@ -3031,6 +3185,7 @@ pub fn debug_rat_sp_full(&mut self) {
             cam_wide: false,
             min_dist: initial_dist,
             max_s: 0.0,
+            weapon,
         });
     }
 
@@ -3140,7 +3295,7 @@ pub fn debug_rat_sp_full(&mut self) {
                     demo.logged_state1 = true;
                     let msg = format!(
                         "[SLG-DEMO t={:.2}s f={}] 状态1 TRANSITION 动作开始：47DBB0(owner, task+40, dt, a4=1 备用档 s∈[250,400]) 每帧转向/油门；\
-                         武器交接点 4847C0(owner,target,dt)：原版随后调用 → 本 debug 路线仅日志/计数（普通武器链未实现，不实际发弹/不伤 HP）",
+                         武器交接点 4847C0(owner,target,dt)：原版随后调用普通武器链 → 本 debug 路线只驱动 WE200 固定目标火控候选子集（仅日志：未生成弹体/未结算命中/不扣血/不扣燃料；省略478690自动索敌全分支/同帧第二次479090）",
                         self.battle_elapsed, demo.frames
                     );
                     println!("[SLG] {msg}");
@@ -3153,7 +3308,8 @@ pub fn debug_rat_sp_full(&mut self) {
                     demo.logged_state2 = true;
                     let msg = format!(
                         "[SLG-DEMO t={:.2}s f={}] 状态2 ATTACK-RUN 动作开始：owner+1184=1；47E0B0 加满油门(s_min=100,s_max=650,a=+200)直飞（不转向）；\
-                         武器交接点 4847C0 仅计数（普通武器链未实现）；0x1002 特殊束 debug bridge 仅在状态2动作帧且真实距离门 (1000,4000) 命中时显式调用（非 489E50 自然结果）",
+                         武器交接点 4847C0：本 debug 路线只驱动 WE200 固定目标火控候选子集（仅日志，不生成弹体/不结算命中/不扣血/不扣燃料）；\
+                         画面光束=既有 0x1002 特殊束 debug bridge，仅在状态2动作帧且真实距离门 (1000,4000) 命中时显式调用（非 489E50 自然结果，不是 WE200 机关炮）",
                         self.battle_elapsed, demo.frames
                     );
                     println!("[SLG] {msg}");
@@ -3228,6 +3384,235 @@ pub fn debug_rat_sp_full(&mut self) {
             println!("[SLG] {msg}");
             self.push_log(msg);
         }
+        // docs/230（仅 debug-tools，m2approach）：WE200 普通武器火控候选子集。
+        // 状态 1/2 的动作帧（与 4847C0 交接点同一条件）且目标存活 → 驱动一次；状态 0 不驱动、目标失效后停。
+        // **只记日志候选**：不生成弹体/不结算命中/不扣血/不扣燃料；散布为确定性近似（非原版 RNG 序列）。
+        // 合并 tick 在移动与 3D 实例世界矩阵同步（上方 debug_set_unit_world）之后调用，使用本 tick 当前矩阵。
+        let drive_state: Option<u8> = match step.action {
+            TaskAction::TurnAndThrottle(MoveMode::Spare) => Some(1),
+            TaskAction::FullThrottle => Some(2),
+            _ => None,
+        };
+        let target_alive = self.units[target_idx].alive;
+        if let (Some(state_drive), true) = (drive_state, target_alive) {
+            if let Some(w) = demo.weapon.as_mut() {
+                use super::weapon::{
+                    frame_pose, mat4_mul, WeaponTarget, WeaponTickInputs, WE200_MUZZLE_FRAMES,
+                    WE200_TURRET_FRAME,
+                };
+                // 单位世界矩阵 = 真实 3D 实例当前帧（本 tick 刚同步）；读不到才用移动子集 rot/pos 兜底。
+                let unit_rows = self
+                    .real3d
+                    .as_ref()
+                    .and_then(|r| r.debug_unit_world_rows(M2APPROACH_OWNER))
+                    .unwrap_or_else(|| m2approach_unit_world_rows(&demo.unit));
+                let turret_local = w
+                    .skeleton
+                    .get(WE200_TURRET_FRAME)
+                    .expect("m2approach_build_weapon 已校验 turret 帧存在");
+                let muzzle_locals = [
+                    w.skeleton
+                        .get(WE200_MUZZLE_FRAMES[0])
+                        .expect("m2approach_build_weapon 已校验 muzzle01_1 帧存在"),
+                    w.skeleton
+                        .get(WE200_MUZZLE_FRAMES[1])
+                        .expect("m2approach_build_weapon 已校验 muzzle01_2 帧存在"),
+                ];
+                // 骨架帧世界矩阵（局部）× 单位实例世界矩阵 → 世界姿态（行主序、行向量约定）。
+                let turret_world = mat4_mul(&turret_local, &unit_rows);
+                let muzzle_worlds = [
+                    mat4_mul(&muzzle_locals[0], &unit_rows),
+                    mat4_mul(&muzzle_locals[1], &unit_rows),
+                ];
+                let inputs = WeaponTickInputs {
+                    turret: frame_pose(&turret_world),
+                    muzzles: [frame_pose(&muzzle_worlds[0]), frame_pose(&muzzle_worlds[1])],
+                    target: WeaponTarget {
+                        pos: demo.target_pos,
+                        speed: 0.0, // MU201 静止（task 的 Lead 也用 target+112=0）
+                        forward: demo.target_forward,
+                        class_selector: w.target_class_selector,
+                        target_1192_positive: self.units[target_idx].alive,
+                    },
+                    owner_type: 0x1000, // UN1002；不等于 479B50 的 0x1001/0x1005 特殊码
+                    paused_448: false,
+                    paused_452: false,
+                    special_weapon64: false, // WE200 +64=0x200 != ctx+24=0x104
+                    fuel_readonly: self.units[owner_idx].fuel,
+                };
+                let tick = w.fc.tick(&inputs, dt);
+                let first_drive = w.stats.driven_ticks == 0;
+                if first_drive {
+                    // 周期汇总从首次驱动起每 30 个驱动 tick 一次（避免首 tick 就打“周期汇总”）。
+                    w.next_periodic_log_frame = demo.frames + M2APPROACH_TRACE_EVERY;
+                }
+                w.stats.record(&tick, state_drive, demo.frames);
+                let t = self.battle_elapsed;
+                let state_label = if state_drive == 1 { "TRANSITION" } else { "ATTACK-RUN" };
+                let unit_pose = frame_pose(&unit_rows);
+                if first_drive {
+                    let msg = format!(
+                        "[SLG-WE200 t={:.2}s f={} state={} {} dist={:.2}] 首次驱动（仅日志候选）：合并 tick=478690 入口冷却递减 + 固定 MU201 目标一次 479090；\
+                         省略 478690 自动索敌全分支/同帧第二次 479090（非 1:1 每帧时序）；单位世界矩阵=3D实例当前帧 pos=({:.3},{:.3},{:.3}) F=({:.4},{:.4},{:.4})；\
+                         turret=({:.3},{:.3},{:.3}) muzzle0=({:.3},{:.3},{:.3}) muzzle1=({:.3},{:.3},{:.3})；aim=({:.3},{:.3},{:.3}) lead_t={:.4}s；\
+                         cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（只读）| 未生成弹体/未结算命中/不扣血/不扣燃料；散布=确定性近似（非原版 RNG 序列）",
+                        t,
+                        demo.frames,
+                        state_drive,
+                        state_label,
+                        demo.task.dist,
+                        unit_pose.pos[0],
+                        unit_pose.pos[1],
+                        unit_pose.pos[2],
+                        unit_pose.forward[0],
+                        unit_pose.forward[1],
+                        unit_pose.forward[2],
+                        inputs.turret.pos[0],
+                        inputs.turret.pos[1],
+                        inputs.turret.pos[2],
+                        inputs.muzzles[0].pos[0],
+                        inputs.muzzles[0].pos[1],
+                        inputs.muzzles[0].pos[2],
+                        inputs.muzzles[1].pos[0],
+                        inputs.muzzles[1].pos[1],
+                        inputs.muzzles[1].pos[2],
+                        tick.aim[0],
+                        tick.aim[1],
+                        tick.aim[2],
+                        tick.lead_time,
+                        tick.cooldown_after,
+                        tick.preheat_after,
+                        tick.timers_after[0],
+                        tick.timers_after[1],
+                        tick.fuel_readonly,
+                    );
+                    println!("{msg}");
+                    self.push_log(msg);
+                }
+                // 每个 479B50 候选一行（≈每 0.15s 一发 / 2 管错峰 → 全程约百行，不刷屏）。
+                for c in &tick.candidates {
+                    let msg = format!(
+                        "[SLG-WE200 t={:.2}s f={} state={} {} dist={:.2}] slot={} barrel={} θ={:.4}° tol={:.4}° would_fire={} reject={} | \
+                         muzzlePos=({:.3},{:.3},{:.3}) aim=({:.3},{:.3},{:.3}) range={:.2} | cooldown={:.4} (cd_eval={:.4}) preheat={:.4} timer={:.1}（到期哨兵） timers=[{:.3},{:.3}] | \
+                         dirRaw=({:.4},{:.4},{:.4}) fireDir≈({:.4},{:.4},{:.4}) spread=±{:.4}°（确定性近似样本，非原版 RNG 序列） | \
+                         仅火控候选：未生成弹体/未结算命中/不扣血/不扣燃料（WE200 机关炮，不是画面 0x1002 光束）",
+                        t,
+                        demo.frames,
+                        state_drive,
+                        state_label,
+                        demo.task.dist,
+                        c.slot,
+                        c.barrel,
+                        c.theta_deg,
+                        c.tolerance_deg,
+                        c.would_fire,
+                        c.reject.map_or("none", |r| r.label()),
+                        c.muzzle_pos[0],
+                        c.muzzle_pos[1],
+                        c.muzzle_pos[2],
+                        c.aim[0],
+                        c.aim[1],
+                        c.aim[2],
+                        c.range,
+                        tick.cooldown_after,
+                        c.cooldown_at_eval,
+                        tick.preheat_after,
+                        c.timer_reset,
+                        tick.timers_after[0],
+                        tick.timers_after[1],
+                        c.dir_raw[0],
+                        c.dir_raw[1],
+                        c.dir_raw[2],
+                        c.fire_dir[0],
+                        c.fire_dir[1],
+                        c.fire_dir[2],
+                        c.spread_az_rad.to_degrees(),
+                    );
+                    println!("{msg}");
+                    self.push_log(msg);
+                }
+                // 周期汇总（每 30 个驱动 tick ≈0.5s）：门阻塞 tick 数与候选/拒绝计数。
+                if demo.frames >= w.next_periodic_log_frame {
+                    while w.next_periodic_log_frame <= demo.frames {
+                        w.next_periodic_log_frame += M2APPROACH_TRACE_EVERY;
+                    }
+                    let st = &w.stats;
+                    let msg = format!(
+                        "[SLG-WE200 t={:.2}s f={} state={} {} dist={:.2}] 周期汇总（每 {} 驱动 tick）：driven_ticks={} reloads={} | \
+                         门阻塞 preheat_ticks={} cooldown_gates={} class_gates={} barrel_gates={} paused_ticks={} | \
+                         候选 attempts={} would_fire={}(barrel0={},barrel1={}) rejected(range={},angle={},outer={},skipped_target_invalid_ticks={}) | \
+                         cooldown={:.4} preheat={:.4} timers=[{:.3},{:.3}] fuel={}（只读）| muzzle0=({:.3},{:.3},{:.3}) aim=({:.3},{:.3},{:.3}) | \
+                         仅日志候选：未生成弹体/未结算命中/不扣血/不扣燃料（不是画面 0x1002 光束）",
+                        t,
+                        demo.frames,
+                        state_drive,
+                        state_label,
+                        demo.task.dist,
+                        M2APPROACH_TRACE_EVERY,
+                        st.driven_ticks,
+                        st.reloads,
+                        st.preheat_blocked_ticks,
+                        st.cooldown_blocked_gates,
+                        st.class_blocked_gates,
+                        st.barrel_blocked_gates,
+                        st.paused_ticks,
+                        st.candidate_attempts,
+                        st.would_fire,
+                        st.would_fire_barrel[0],
+                        st.would_fire_barrel[1],
+                        st.rejected_range,
+                        st.rejected_angle,
+                        st.rejected_outer,
+                        st.skipped_target_invalid_ticks,
+                        tick.cooldown_after,
+                        tick.preheat_after,
+                        tick.timers_after[0],
+                        tick.timers_after[1],
+                        tick.fuel_readonly,
+                        inputs.muzzles[0].pos[0],
+                        inputs.muzzles[0].pos[1],
+                        inputs.muzzles[0].pos[2],
+                        tick.aim[0],
+                        tick.aim[1],
+                        tick.aim[2],
+                    );
+                    println!("{msg}");
+                    self.push_log(msg);
+                }
+            }
+        } else if !target_alive {
+            // MU201 阵亡后停：489E50 目标失效→47E170 Brake/return 1；不再调用 WE200 火控（无有效目标）。
+            if let Some(w) = demo.weapon.as_mut() {
+                if w.stats.driven_ticks > 0 {
+                    w.stats.skipped_target_invalid_ticks += 1;
+                    if !w.logged_stop {
+                        w.logged_stop = true;
+                        let st = &w.stats;
+                        let msg = format!(
+                            "[SLG-WE200 t={:.2}s f={}] 停止驱动：MU201 alive=false（目标失效；489E50 走 47E170 Brake/return 1）→ 此后不再调用 WE200 火控（无有效目标）；\
+                             此前 driven_ticks={} reloads={} candidates={} would_fire={}(barrel0={},barrel1={}) rejected(range={},angle={},outer={}) cooldown={:.4} timers=[{:.3},{:.3}] | \
+                             仅日志候选：未生成弹体/未结算命中/不扣血/不扣燃料",
+                            self.battle_elapsed,
+                            demo.frames,
+                            st.driven_ticks,
+                            st.reloads,
+                            st.candidate_attempts,
+                            st.would_fire,
+                            st.would_fire_barrel[0],
+                            st.would_fire_barrel[1],
+                            st.rejected_range,
+                            st.rejected_angle,
+                            st.rejected_outer,
+                            w.fc.cooldown,
+                            w.fc.timers[0],
+                            w.fc.timers[1],
+                        );
+                        println!("{msg}");
+                        self.push_log(msg);
+                    }
+                }
+            }
+        }
         // debug bridge：状态 2 的动作帧（47E0B0 + 4847C0 位置）且目标存活、尚未发过束 → 调既有 0x1002
         // 特殊束切片 step_beam_unit；它内部按真实距离门 (Q+316=1000, Q+312=4000) 决定发射时机。
         // 发射后只要目标还活着就每 tick 继续调 step_beam_unit：既有切片的束飞行/命中计时
@@ -3259,7 +3644,7 @@ pub fn debug_rat_sp_full(&mut self) {
                     demo.bridge_fired_at = Some(self.battle_elapsed);
                     let msg = format!(
                         "[SLG-DEMO t={:.2}s f={}] debug bridge：状态2 ATTACK-RUN 动作帧内显式调用既有 0x1002 特殊束切片 step_beam_unit（451E30 真实距离门：直线距离 {:.1} ∈ (1000,4000)）；\
-                         这是 debug bridge 到特殊束路径，**非普通武器链** 4847C0→479090→47950/479B50，也非 489E50 的自然结果；只发一次（此后每 tick 继续调 step_beam_unit 推进切片自身的束飞行/命中计时直到目标阵亡），伤害/计时按既有切片（不新增/不改公式）",
+                         这是 debug bridge 到特殊束路径，**非普通武器链** 4847C0→479090→47950/479B50，也非 489E50 的自然结果；**画面里的光束来自此既有 451E30 特殊束 debug bridge，不是 WE200 机关炮**；WE200 输出仅 `[SLG-WE200]` 日志候选（未生成弹体/未结算命中/不扣血/不扣燃料）。只发一次（此后每 tick 继续调 step_beam_unit 推进切片自身的束飞行/命中计时直到目标阵亡），伤害/计时按既有切片（不新增/不改公式）",
                         self.battle_elapsed, demo.frames, dist_now
                     );
                     println!("[SLG] {msg}");
@@ -3384,6 +3769,17 @@ pub fn debug_rat_sp_full(&mut self) {
             state1_entered_frame: d.state1_entered_frame,
             state2_entered_frame: d.state2_entered_frame,
             finish_done: d.finish_done,
+            we200_enabled: d.weapon.is_some(),
+            we200_candidates: d.weapon.as_ref().map_or(0, |w| w.stats.candidate_attempts),
+            we200_would_fire: d.weapon.as_ref().map_or(0, |w| w.stats.would_fire),
+            we200_barrel_fire: d
+                .weapon
+                .as_ref()
+                .map_or([0, 0], |w| w.stats.would_fire_barrel),
+            we200_rejected_range: d.weapon.as_ref().map_or(0, |w| w.stats.rejected_range),
+            we200_rejected_angle: d.weapon.as_ref().map_or(0, |w| w.stats.rejected_angle),
+            we200_driven_ticks: d.weapon.as_ref().map_or(0, |w| w.stats.driven_ticks),
+            we200_reloads: d.weapon.as_ref().map_or(0, |w| w.stats.reloads),
         })
     }
 
@@ -3411,19 +3807,80 @@ pub fn debug_rat_sp_full(&mut self) {
         let d = self.debug_m2approach.as_ref()?;
         let u = &d.unit;
         let f = u.forward();
-        Some(format!(
+        let mut s = format!(
             "[SLG-MOVE-SUMMARY] m2approach：ticks={} (≈{:.2}s) 初始AU距离={:.2} → 最终 task+64 dist={:.2}；task state={} {} task_done={}；\
              s={:.2} accel={:+.0} F=({:.4},{:.4},{:.4}) P=({:.2},{:.2},{:.2}) prev=({:.2},{:.2},{:.2})；\
              min_dist={:.2} max_s={:.2} fuel={} odometer={:.2}；进入状态1 f={:?} t={:?}，状态2 f={:?} t={:?}；\
              武器交接点帧数 state1={} state2={}；bridge_calls={} bridge_fired_at={:?} beam_shots={}；\
-             目标阵亡 t={:?}；finish_done={}；边界=无避碰单舰真实移动子集（省略47CBA0避碰/433440路径/47C9E0滚转/喊话/普通武器链），非默认局/非完整1:1",
+             目标阵亡 t={:?}；finish_done={}；边界=无避碰单舰真实移动子集（省略47CBA0避碰/433440路径/47C9E0滚转/喊话）；\
+             普通武器链只做了 WE200 固定目标火控候选子集（仅日志：未生成弹体/未结算命中/不扣血/不扣燃料）；非默认局/非完整1:1",
             d.frames, d.frames as f32 / 60.0, d.initial_dist, d.task.dist, d.task.state.code(), d.task.state.label(), d.task_done,
             u.s, u.accel, f[0], f[1], f[2], u.pos[0], u.pos[1], u.pos[2], u.prev_pos[0], u.prev_pos[1], u.prev_pos[2],
             d.min_dist, d.max_s, u.fuel, u.odometer, d.state1_entered_frame, d.state1_entered_at, d.state2_entered_frame, d.state2_entered_at,
             d.handoff_frames_state1, d.handoff_frames_state2, d.bridge_calls, d.bridge_fired_at,
             self.units[d.owner_idx].combat.as_ref().map_or(0, |c| c.beam_shots),
             d.target_died_at, d.finish_done
-        ))
+        );
+        if let Some(w) = &d.weapon {
+            let st = &w.stats;
+            s.push_str(&format!(
+                "\n[SLG-WE200-SUMMARY] m2approach：槽0 WE200 火控候选子集（仅日志；未生成弹体/未结算命中/不扣血/不扣燃料；非完整普通武器链、非 1:1 每帧时序）：\
+                 driven_ticks={}(state1={},state2={},skipped_target_invalid_ticks={}) reloads={}；\
+                 门阻塞 preheat_ticks={} cooldown_gates={} class_gates={} barrel_gates={} paused_ticks={}；\
+                 候选 attempts={} would_fire={}(barrel0={},barrel1={}) rejected(range={},angle={},outer={})；\
+                 首个候选 f={:?} 首个would_fire f={:?} 最后would_fire f={:?}；\
+                 初始 timers=[{:.2},{:.2}] cooldown={:.4} preheat={:.4} fuel={}（只读）→ 最终 timers=[{:.3},{:.3}] cooldown={:.4} preheat={:.4} fuel={}（只读；变化仅来自移动与0x1002 debug bridge，不来自WE200）；\
+                 骨架={}（{} 个命名帧；turret={} muzzle={}/{}；局部帧×MU101当前3D实例世界矩阵）；目标 {}→选择表索引{}→位值{} & mask 0x{:X}；\
+                 省略478690自动索敌全分支/已记录目标分支/同帧第二次479090；合并tick=入口冷却递减+固定MU201目标一次479090（在移动/3D世界矩阵同步后调用，未复刻原版帧内先后）；\
+                 preheat冷却门失败也消耗0.1节拍；60fps离散下 timer[1]=0.1 同tick已减dt → 次管约5帧(0.083s)后到期，每轮两发后需0.3s再重装（平均0.15s/发）；\
+                 散布=确定性替代样本（ctx+508 两次自增结构照搬；非原版进程RNG/ctx+504随机表序列）；未生成弹体/未结算命中/不扣血/不扣燃料/未触发枪口CEffect/SE；\
+                 画面光束=既有0x1002特殊束debug bridge（451E30），不是WE200机关炮",
+                st.driven_ticks,
+                st.state1_ticks,
+                st.state2_ticks,
+                st.skipped_target_invalid_ticks,
+                st.reloads,
+                st.preheat_blocked_ticks,
+                st.cooldown_blocked_gates,
+                st.class_blocked_gates,
+                st.barrel_blocked_gates,
+                st.paused_ticks,
+                st.candidate_attempts,
+                st.would_fire,
+                st.would_fire_barrel[0],
+                st.would_fire_barrel[1],
+                st.rejected_range,
+                st.rejected_angle,
+                st.rejected_outer,
+                st.first_attempt_frame,
+                st.first_would_fire_frame,
+                st.last_would_fire_frame,
+                w.initial_timers[0],
+                w.initial_timers[1],
+                w.initial_cooldown,
+                w.initial_preheat,
+                w.initial_fuel,
+                w.fc.timers[0],
+                w.fc.timers[1],
+                w.fc.cooldown,
+                w.fc.preheat,
+                self.units[d.owner_idx].fuel,
+                super::weapon::WE200_UNIT_SKELETON,
+                w.skeleton.len(),
+                super::weapon::WE200_TURRET_FRAME,
+                super::weapon::WE200_MUZZLE_FRAMES[0],
+                super::weapon::WE200_MUZZLE_FRAMES[1],
+                w.target_class_code,
+                w.target_class_selector,
+                super::weapon::class_selector_bit(w.target_class_selector),
+                super::weapon::WE200_CLASS_MASK,
+            ));
+        } else {
+            s.push_str(
+                "\n[SLG-WE200-SUMMARY] m2approach：WE200 火控候选子集未启用（真实骨架/目标类码映射不可用；无候选输出）",
+            );
+        }
+        Some(s)
     }
 
     /// docs/227（仅 debug-tools）：m2approach 演示是否启用（测试/诊断用；默认局恒 false）。

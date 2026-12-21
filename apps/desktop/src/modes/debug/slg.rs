@@ -1953,6 +1953,14 @@ mod tests {
             state1_entered_frame: None,
             state2_entered_frame: None,
             finish_done: false,
+            we200_enabled: false,
+            we200_candidates: 0,
+            we200_would_fire: 0,
+            we200_barrel_fire: [0, 0],
+            we200_rejected_range: 0,
+            we200_rejected_angle: 0,
+            we200_driven_ticks: 0,
+            we200_reloads: 0,
         }
     }
 

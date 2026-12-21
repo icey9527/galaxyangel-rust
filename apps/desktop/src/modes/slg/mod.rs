@@ -22,6 +22,10 @@ mod hud;
 #[cfg(feature = "debug-tools")]
 #[path = "move.rs"]
 mod r#move;
+/// docs/230 §1：WE200 普通武器火控候选子集（仅 debug-tools 的 `--cam-script m2approach`）。
+#[cfg(feature = "debug-tools")]
+#[path = "weapon.rs"]
+mod weapon;
 mod render;
 mod real3d;
 mod rules;

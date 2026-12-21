@@ -2857,3 +2857,280 @@ fn m2approach_real_run_freezes_placeholder_advances_through_states_and_ends_game
     assert!(seen_transition1, "0→1 迁移日志");
     assert!(seen_transition2, "1→2 迁移日志");
 }
+
+// ============================================================================
+// 13. docs/230（仅 debug-tools）：m2approach 的 WE200 普通武器火控候选子集（纯日志）
+// ============================================================================
+
+/// 从 `[SLG-WE200 ...]` 候选日志行里取 `key` 后的无符号整数。
+fn we200_u64_after(line: &str, key: &str) -> Option<u64> {
+    let start = line.find(key)? + key.len();
+    let digits: String = line[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// 取 `key` 后的浮点数（如 `θ=179.8253°` / `range=3283.21`）。
+fn we200_f32_after(line: &str, key: &str) -> Option<f32> {
+    let start = line.find(key)? + key.len();
+    let text: String = line[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-' || *c == '+')
+        .collect();
+    text.parse().ok()
+}
+
+#[test]
+fn m2approach_we200_fire_candidates_log_real_frames_rhythm_without_hp_or_fuel_cost() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    let hp_mu201_before = scene.unit("MU201").unwrap().hp;
+    let fuel_mu101_before = scene.unit("MU101").unwrap().fuel;
+    scene.debug_m2approach_setup();
+    let wipe = scene.debug_m2approach_snapshot().expect("snapshot after setup");
+    assert!(wipe.we200_enabled, "真实骨架 ou03A_frame.x + CL11→17→4 映射应启用 WE200 子集");
+    assert_eq!(wipe.we200_candidates, 0, "setup 不跑 tick、不产生候选");
+    assert_eq!(wipe.we200_would_fire, 0);
+    assert_eq!((wipe.we200_driven_ticks, wipe.we200_reloads), (0, 0));
+    let setup_logs = scene.logs();
+    assert!(
+        setup_logs.iter().any(|l| {
+            l.contains("[SLG-WE200] setup")
+                && l.contains("ou03A_frame.x")
+                && l.contains("ou03_Turret_01")
+                && l.contains("muzzle01_1")
+                && l.contains("muzzle01_2")
+                && l.contains("CL11")
+                && l.contains("未生成弹体/未结算命中/不扣血/不扣燃料")
+        }),
+        "setup 必须标真实骨架帧/类码映射/仅日志候选：{setup_logs:?}"
+    );
+    let summary0 = scene.debug_m2approach_summary().expect("summary at setup");
+    assert!(summary0.contains("[SLG-WE200-SUMMARY]"), "{summary0}");
+    assert!(summary0.contains("would_fire=0"), "{summary0}");
+    scene.handle(InputEvent::Confirm);
+    let dt = 1.0 / 60.0;
+    let mut frames = 0u32;
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut candidate_logs: Vec<String> = Vec::new();
+    let mut first_drive_log_seen = false;
+    let mut stop_log_seen = false;
+    let mut would_fire_ticks_checked = 0u32;
+    let mut saw_any_would_fire = false;
+    let mut outcome: Option<SlgOutcome> = None;
+    let mut prev_snap = wipe;
+    while frames < 2900 {
+        let hp_before = (
+            scene.unit("MU201").unwrap().hp,
+            scene.unit("MU103").unwrap().hp,
+            scene.unit("MU101").unwrap().hp,
+        );
+        let fuel_before = scene.unit("MU101").unwrap().fuel;
+        let shots_before = scene.unit("MU101").unwrap().shots_fired;
+        scene.tick(dt);
+        frames += 1;
+        let snap = scene.debug_m2approach_snapshot().expect("snapshot during run");
+        let logs_now = scene.logs();
+        for l in &logs_now {
+            if l.starts_with("[SLG-WE200 t=") && l.contains("barrel=") && seen.insert(l.clone()) {
+                candidate_logs.push(l.clone());
+            }
+            if l.contains("[SLG-WE200 t=") && l.contains("首次驱动") {
+                first_drive_log_seen = true;
+            }
+            if l.contains("[SLG-WE200 t=") && l.contains("停止驱动") {
+                stop_log_seen = true;
+            }
+        }
+        // 只在 WE200 候选成立、且 0x1002 debug bridge 尚未发射/命中的 tick 检查“不扣血/不扣燃料/不计发弹”。
+        if snap.we200_would_fire > prev_snap.we200_would_fire
+            && !snap.bridge_fired
+            && snap.beam_shots == 0
+            && prev_snap.beam_shots == 0
+        {
+            saw_any_would_fire = true;
+            would_fire_ticks_checked += 1;
+            assert_eq!(
+                (scene.unit("MU201").unwrap().hp, scene.unit("MU103").unwrap().hp, scene.unit("MU101").unwrap().hp),
+                hp_before,
+                "WE200 would_fire 候选不得扣任何单位 HP（f={frames}）"
+            );
+            let fuel_after = scene.unit("MU101").unwrap().fuel;
+            let delta = fuel_before - fuel_after;
+            assert!(
+                delta == 0 || delta == 15,
+                "WE200 would_fire 不得扣燃料（每发 5）：f={frames} Δfuel={delta}（只允许移动 odometer 的 15/次）"
+            );
+            assert_eq!(
+                scene.unit("MU101").unwrap().shots_fired, shots_before,
+                "WE200 仅日志候选：不得计入 shots_fired（f={frames}）"
+            );
+            assert!(scene.unit("MU201").unwrap().alive, "would_fire 不得击毁 MU201（f={frames}）");
+            assert_eq!(snap.beam_shots, 0, "f={frames} 此时仍无 0x1002 束");
+        }
+        // 状态 0 不驱动：驱动 tick 数增加只发生在 489E50 状态 1/2 动作帧。
+        if snap.we200_driven_ticks > prev_snap.we200_driven_ticks {
+            assert!(
+                snap.task_state == 1 || snap.task_state == 2,
+                "f={frames}: 驱动 tick 后 task_state={} 应为 1/2（状态0不驱动）",
+                snap.task_state
+            );
+            assert!(!snap.task_done, "f={frames}: 目标失效/task_done 后不再驱动");
+        }
+        prev_snap = snap.clone();
+        if snap.target_alive && snap.we200_candidates > 0 {
+            assert!(candidate_logs.len() > 0);
+        }
+        if !scene.busy() {
+            outcome = scene.take_outcome();
+            break;
+        }
+    }
+    let outcome = outcome.expect("m2approach 应在 2900 tick 内形成 outcome");
+    assert_eq!(outcome, SlgOutcome::GameOver);
+    let snap = scene.debug_m2approach_snapshot().unwrap();
+    assert!(snap.we200_enabled);
+    assert_eq!(snap.we200_candidates, snap.we200_would_fire + snap.we200_rejected_range + snap.we200_rejected_angle, "候选 = would_fire + 射程拒 + 角度拒（outer=0）");
+    assert!(snap.we200_would_fire >= 20, "真实轨迹进入射程/角度后应有持续候选，实际 would_fire={}", snap.we200_would_fire);
+    assert!(snap.we200_candidates > snap.we200_would_fire, "首个候选发生在进入 3500 射程前（被射程拒）");
+    assert!(snap.we200_rejected_range >= 1, "应有射程门拒绝：{}", snap.we200_rejected_range);
+    assert!(snap.we200_rejected_angle > 0, "MU101 不转向全速飞过 MU201 后目标在背后 θ≈180° → 应有角度门拒绝");
+    assert_eq!(snap.we200_barrel_fire[0] + snap.we200_barrel_fire[1], snap.we200_would_fire);
+    assert!(snap.we200_barrel_fire[0] >= 5 && snap.we200_barrel_fire[1] >= 5, "两管都应出候选：{:?}", snap.we200_barrel_fire);
+    assert!(snap.we200_barrel_fire[0].abs_diff(snap.we200_barrel_fire[1]) <= 1, "两管 would_fire 应基本成对：{:?}", snap.we200_barrel_fire);
+    assert!(snap.we200_driven_ticks > 500, "状态1/2 驱动 tick 数 {}", snap.we200_driven_ticks);
+    assert!(snap.we200_reloads > 10, "重装次数 {}", snap.we200_reloads);
+    assert!(saw_any_would_fire && would_fire_ticks_checked > 0, "至少有一个 tick 在 would_fire 当刻做过不扣血/不扣燃料核对");
+    assert!(first_drive_log_seen, "首次驱动日志 [SLG-WE200 ...] 首次驱动");
+    assert!(stop_log_seen, "MU201 阵亡后应记 [SLG-WE200 ...] 停止驱动");
+    // 火控不扣血/不扣燃料：MU201 在 0x1002 bridge 命中前 HP 一直 30000（逐 tick 断言见上）；
+    // 最终 fuel 只来自移动 odometer 与 0x1002 的 800/笔，不含 WE200 的 5/发。
+    let final_fuel = scene.unit("MU101").unwrap().fuel;
+    assert!(final_fuel < fuel_mu101_before, "移动/0x1002 会耗油（不是 WE200）");
+    let _ = hp_mu201_before;
+    // ---- 候选日志统计与节奏 ----
+    // 所有候选（含被拒）都在 `scene.logs()` 环形窗口里被当刻收集到了。
+    assert_eq!(candidate_logs.len() as u64, snap.we200_candidates, "候选日志行数应等于 479B50 候选次数（被拒也记）");
+    let mut would_fire_events: Vec<(u32, usize)> = Vec::new();
+    for l in &candidate_logs {
+        assert!(l.contains("仅火控候选：未生成弹体/未结算命中/不扣血/不扣燃料"), "{l}");
+        assert!(l.contains("WE200 机关炮，不是画面 0x1002 光束"), "{l}");
+        for key in ["slot=0 barrel=", "θ=", "tol=", "would_fire=", "reject=", "muzzlePos=", "aim=", "range=", "cooldown=", "preheat=", "timer=", "timers=["] {
+            assert!(l.contains(key), "候选行缺少 {key}：{l}");
+        }
+        assert!(l.contains("state=1 ") || l.contains("state=2 "), "只在状态1/2驱动：{l}");
+        let f = we200_u64_after(l, " f=").expect("候选行 f=") as u32;
+        let barrel = we200_u64_after(l, "barrel=").expect("候选行 barrel=") as usize;
+        assert!(barrel < 2);
+        if l.contains("would_fire=true") {
+            let theta = we200_f32_after(l, "θ=").expect("θ=");
+            assert!(theta <= 4.0 + 1e-6, "would_fire 必须 θ<=4°：{l}");
+            let range = we200_f32_after(l, "range=").expect("range=");
+            assert!((300.0..=3500.0).contains(&range), "would_fire 必须在 [300,3500]：{l}");
+            would_fire_events.push((f, barrel));
+        } else if l.contains("reject=angle") {
+            let theta = we200_f32_after(l, "θ=").expect("θ=");
+            assert!(theta > 170.0, "角度拒绝应来自穿过后目标在背后（θ≈180°）：{l}");
+            let range = we200_f32_after(l, "range=").expect("range=");
+            assert!((300.0..=3500.0).contains(&range), "角度拒绝时射程门应先通过：{l}");
+        } else if l.contains("reject=range") {
+            let range = we200_f32_after(l, "range=").expect("range=");
+            assert!(range < 300.0 || range > 3500.0, "射程拒绝必须 range 越界：{l}");
+        }
+    }
+    assert_eq!(would_fire_events.len() as u64, snap.we200_would_fire, "would_fire=true 行数应等于快照 would_fire 次数");
+    assert!(would_fire_events.len() >= 8, "至少 8 个成立候选才能看节奏：{}", would_fire_events.len());
+    // 逐管节奏（真实运行观测）：启动相位使首个成立候选为 barrel1（f=1579）——进入射程前 cooldown=0 的
+    // 重复重装覆盖了 barrel1 的 timer；预热节拍偶发延迟 1 帧的那一 tick，barrel1 的 timer=0.1 在无重装帧
+    // 到期并成为首发射；成功后才进入稳定轮次。稳定后每轮 (b0,b1)：
+    //   b0 → b1 = 5 帧（timer 名义 0.1s；重装同 tick 已减一次 dt → 60fps 离散 5 帧≈0.083s）
+    //   b1 → 下一轮 b0 = 13 帧（cooldown=0.15s 双门：b1 成功后两个 0.1s 预热节拍被挡 → 到再下一个节拍才重装）
+    //   b0 → 下一轮 b0 = 18 帧 = 0.3s / 2 发 → 平均 0.15s/发。
+    let f_first = would_fire_events[0].0;
+    let first_barrel = would_fire_events[0].1;
+    assert!(first_barrel <= 1, "首个成立候选 barrel 只能是 0/1");
+    let i0 = would_fire_events
+        .iter()
+        .position(|e| e.1 == 0)
+        .expect("应有 barrel0 成立候选");
+    assert!(i0 <= 1, "首个 b0 应为首发或紧随首发的 barrel1 之后：{:?}", &would_fire_events[..4.min(would_fire_events.len())]);
+    assert!(would_fire_events.len() >= i0 + 8, "至少需要 {} 个成立候选才能看节奏", i0 + 8);
+    for k in 0..8 {
+        let (f, b) = would_fire_events[i0 + k];
+        assert_eq!(
+            b,
+            k % 2,
+            "自首个 b0 起成立候选应按 b0,b1 交替：{:?}",
+            &would_fire_events[i0..i0 + 8]
+        );
+        if k > 0 {
+            let gap = f - would_fire_events[i0 + k - 1].0;
+            if k % 2 == 1 {
+                assert!((4..=7).contains(&gap), "b0→b1 间隔 {gap} 帧（名义 timer 0.1s；60fps 离散≈5 帧）");
+            } else {
+                assert!((11..=16).contains(&gap), "b1→下一轮 b0 间隔 {gap} 帧（cooldown 0.15s 双门 + 预热 0.1s）");
+            }
+        }
+    }
+    let f0 = would_fire_events[i0].0;
+    let g1 = would_fire_events[i0 + 1].0 - f0;
+    let g2 = would_fire_events[i0 + 2].0 - would_fire_events[i0 + 1].0;
+    let c1 = would_fire_events[i0 + 2].0 - f0;
+    let c2 = would_fire_events[i0 + 4].0 - would_fire_events[i0 + 2].0;
+    let c3 = would_fire_events[i0 + 6].0 - would_fire_events[i0 + 4].0;
+    assert!(
+        (17..=19).contains(&c1) && (17..=19).contains(&c2) && (17..=19).contains(&c3),
+        "每轮两发周期应≈18 帧=0.3s（b0→b0）：{c1},{c2},{c3}；平均 0.15s/发"
+    );
+    let f_last = would_fire_events.last().expect("至少 8 个成立候选").0;
+    for w in would_fire_events.windows(2) {
+        assert_ne!(w[0].1, w[1].1, "成功候选应 b0/b1 交替：{:?}", w);
+    }
+    // 首个成立候选必须在状态1 进入之后、且晚于首个被射程拒的候选（进入 3500 射程后）。
+    let s1 = snap.state1_entered_frame.expect("state1 entered");
+    let s2 = snap.state2_entered_frame.expect("state2 entered");
+    assert!(f_first as u64 > s1, "首个 would_fire f={f_first} 晚于 state1 进入 f={s1}");
+    assert!(f0 as u64 > s1);
+    assert!(f_last as u64 > s2, "应有状态2（ATTACK-RUN）内的 would_fire：f={f_last} > s2={s2}");
+    assert!(candidate_logs.iter().any(|l| l.contains("state=2 ") && l.contains("would_fire=true")), "状态2 应有成立候选日志");
+    assert!(candidate_logs.iter().any(|l| l.contains("would_fire=false") && l.contains("reject=range")), "应有射程门拒绝日志");
+    // 日志里的 would_fire 计数与快照一致；目标阵亡后不再有候选（最后一个 would_fire 在死亡前）。
+    assert!(snap.task_done, "目标阵亡后 489E50 task_done");
+    assert!(!snap.target_alive);
+    assert_eq!(scene.unit("MU201").unwrap().hp, 0, "最终 MU201 只由 0x1002 bridge 击毁");
+    assert_eq!(scene.unit("MU101").unwrap().shots_fired, 1, "MU101 仅 0x1002 bridge 计 1 发；WE200 候选不计发弹");
+    // 最终摘要：含 WE200 汇总（计数/门阻塞/初末 timer/cooldown/近似边界）。
+    let summary = scene.debug_m2approach_summary().expect("summary");
+    for key in [
+        "[SLG-WE200-SUMMARY]",
+        "would_fire=",
+        "barrel0=",
+        "barrel1=",
+        "rejected(range=",
+        "angle=",
+        "cooldown_gates=",
+        "preheat_ticks=",
+        "reloads=",
+        "初始 timers=[95000.00,95000.00]",
+        "cooldown=0.0000",
+        "骨架=ou03A_frame.x",
+        "ou03_Turret_01",
+        "muzzle01_1/muzzle01_2",
+        "CL11→选择表索引17→位值4 & mask 0x1C",
+        "未生成弹体/未结算命中/不扣血/不扣燃料",
+        "非原版进程RNG",
+        "不是WE200机关炮",
+    ] {
+        assert!(summary.contains(key), "WE200 摘要缺少 {key}：\n{summary}");
+    }
+    assert!(summary.contains(&format!("would_fire={}", snap.we200_would_fire)), "{summary}");
+    assert!(summary.contains(&format!("barrel0={},barrel1={}", snap.we200_barrel_fire[0], snap.we200_barrel_fire[1])), "{summary}");
+    eprintln!(
+        "[WE200-TEST] would_fire={} candidates={} rejected_range={} rejected_angle={} barrels={:?} first_would_fire=({},b{}) first_b0_f={} stagger_frames={} next_volley_frames={} final_fuel={} summary={}",
+        snap.we200_would_fire, snap.we200_candidates, snap.we200_rejected_range, snap.we200_rejected_angle, snap.we200_barrel_fire, f_first, first_barrel, f0, g1, g2, final_fuel,
+        summary.lines().find(|l| l.starts_with("[SLG-WE200-SUMMARY]")).unwrap_or("")
+    );
+}
