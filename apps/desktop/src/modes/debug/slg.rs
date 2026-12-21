@@ -31,7 +31,10 @@ use rt_gfx::{App, InputEvent, Renderer, SpriteDraw};
 use super::{scan, value, DebugCmd};
 use crate::assets_source::Assets;
 use crate::audio::slg_sfx::SlgSfx;
-use crate::modes::slg::{M2ApproachSnapshot, SlgOutcome, SlgResultSoa, SlgScene, SlgSfxEvent};
+use crate::modes::slg::{
+    M2ApproachSnapshot, SlgOutcome, SlgResultSoa, SlgScene, SlgSfxEvent,
+    M2APPROACH_WE200_FIRE_SHOT_DELAY, M2APPROACH_WE200_HIT_SHOT_DELAY,
+};
 #[cfg(feature = "debug-tools")]
 use crate::modes::slg::{M2BATTLE_FINISH_AT, M2BATTLE_PAIRS};
 use crate::modes::slg_result::SlgResultScene;
@@ -286,8 +289,8 @@ fn m2battle_due(
     out
 }
 
-/// docs/227：`--cam-script m2approach`（仅 debug-tools）的 8 张额外关键时刻截图
-/// （既有 5 张照旧生成；这 8 张只在该脚本下多存）。文件名 `slg_<payload>_m2approach_*.png`。
+/// docs/227/233：`--cam-script m2approach`（仅 debug-tools）的 10 张额外关键时刻截图
+/// （既有 5 张照旧生成；这 10 张只在该脚本下多存）。文件名 `slg_<payload>_m2approach_*.png`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum M2ApproachShot {
     /// 01：任务启动后第 1 tick（s_old=0 → 位置仍在初始 au 帧 GA002；MU101 追尾近景）。
@@ -306,10 +309,16 @@ enum M2ApproachShot {
     BridgeBeam,
     /// 08：MU201 被击毁后（阵亡 ≥0.35s；击毁爆炸可见）。
     TargetKilled,
+    /// 09（docs/233）：首次 WE200 FIRE（发弹成功）后 `M2APPROACH_WE200_FIRE_SHOT_DELAY` 个 tick
+    /// （真实枪口 CEffect `oe150A01` 寿命 0.100s 内、motion 已长大）；仅 debug 新图，旧 8 图时点不变。
+    We200Fire,
+    /// 10（docs/233）：首次 WE200 HIT（命中 MU201）后 `M2APPROACH_WE200_HIT_SHOT_DELAY` 个 tick
+    /// （真实命中 CEffect `oe080A01..03` 寿命 1.110s 内）；仅 debug 新图（同窗口有特效近景机位）。
+    We200Hit,
 }
 
 impl M2ApproachShot {
-    const COUNT: usize = 8;
+    const COUNT: usize = 10;
     const ALL: [M2ApproachShot; Self::COUNT] = [
         M2ApproachShot::Start,
         M2ApproachShot::ApproachMid,
@@ -319,6 +328,8 @@ impl M2ApproachShot {
         M2ApproachShot::State2,
         M2ApproachShot::BridgeBeam,
         M2ApproachShot::TargetKilled,
+        M2ApproachShot::We200Fire,
+        M2ApproachShot::We200Hit,
     ];
 
     fn index(self) -> usize {
@@ -331,6 +342,8 @@ impl M2ApproachShot {
             Self::State2 => 5,
             Self::BridgeBeam => 6,
             Self::TargetKilled => 7,
+            Self::We200Fire => 8,
+            Self::We200Hit => 9,
         }
     }
 
@@ -344,6 +357,8 @@ impl M2ApproachShot {
             Self::State2 => "06_state2",
             Self::BridgeBeam => "07_bridge_beam",
             Self::TargetKilled => "08_target_killed",
+            Self::We200Fire => "09_we200_fire",
+            Self::We200Hit => "10_we200_hit",
         }
     }
 
@@ -387,6 +402,12 @@ fn m2approach_due(
                 s.bridge_fired && s.bridge_fired_age.map_or(false, |a| a >= 1.5)
             }
             M2ApproachShot::TargetKilled => s.target_died_age.map_or(false, |a| a >= 0.35),
+            M2ApproachShot::We200Fire => s
+                .we200_fx_first_fire_frame
+                .map_or(false, |f| s.frames >= f + M2APPROACH_WE200_FIRE_SHOT_DELAY),
+            M2ApproachShot::We200Hit => s
+                .we200_fx_first_hit_frame
+                .map_or(false, |f| s.frames >= f + M2APPROACH_WE200_HIT_SHOT_DELAY),
         };
         if due {
             out.push(shot);
@@ -614,6 +635,10 @@ enum Phase {
 struct SfxTickPlan {
     hit: bool,
     start: bool,
+    /// docs/233：本 tick 真实 WE200 FIRE 事件数（每个发弹成功一次）→ `play_we200_fire()` × n。
+    we200_fire: u32,
+    /// docs/233：本 tick 真实 WE200 HIT 事件数（每次命中一次）→ `play_we200_hit()` × n。
+    we200_hit: u32,
 }
 
 fn plan_sfx_tick(events: &[SlgSfxEvent]) -> SfxTickPlan {
@@ -622,6 +647,8 @@ fn plan_sfx_tick(events: &[SlgSfxEvent]) -> SfxTickPlan {
         match ev {
             SlgSfxEvent::BeamStart => plan.start = true,
             SlgSfxEvent::BeamHit => plan.hit = true,
+            SlgSfxEvent::We200Fire => plan.we200_fire += 1,
+            SlgSfxEvent::We200Hit => plan.we200_hit += 1,
         }
     }
     plan
@@ -787,12 +814,15 @@ impl Sandbox {
         }
     }
 
-    /// 每帧 `scene.tick` 后 drain 真实 0x1002 音效事件并派发。
+    /// 每帧 `scene.tick` 后 drain 真实 0x1002 + WE200 音效事件并派发。
     ///
     /// * 默认 M1 / 未开火的局零事件 → 直接返回，不打开 SlgSfx（零音频开销）；
     /// * `BeamHit` → `play_hit()`（SE21，真实 `seb_0711.wav`；同帧多舰合并为一次）；
     /// * `BeamStart` → `play_start()`（SE20 资源缺失，只打一次静默日志）。
-    /// 事件只来自真实 0x1002 路径（`SlgScene::step_beam_unit`）；M1 占位永不产生。
+    /// * docs/233 `We200Fire` → `play_we200_fire()`（SE38 → `seb_0504.wav`，同 id 短去重 + `#1=2` 实例池）；
+    /// * docs/233 `We200Hit` → `play_we200_hit()`（SE60 → `seb_0605.wav`，独立实例池）。
+    /// 事件只来自真实 0x1002 路径（`SlgScene::step_beam_unit`）与 debug m2approach 的 WE200 链
+    /// （FIRE 发弹成功 / HIT 命中 MU201）；M1 占位永不产生。两路日志分别 `[SLG-SFX]` / `[SLG-WE200-SFX]`。
     fn drain_sfx_events(&mut self) {
         let Some(scene) = self.scene.as_mut() else {
             return;
@@ -802,14 +832,11 @@ impl Sandbox {
             return;
         }
         let plan = plan_sfx_tick(&events);
-        let hits = events
-            .iter()
-            .filter(|e| **e == SlgSfxEvent::BeamHit)
-            .count();
-        let starts = events.len() - hits;
+        let hits = events.iter().filter(|e| **e == SlgSfxEvent::BeamHit).count();
+        let starts = events.iter().filter(|e| **e == SlgSfxEvent::BeamStart).count();
         println!(
-            "[SLG-SFX] drain: BeamStart×{starts} BeamHit×{hits} → play_start={} play_hit={}（同 id #1=1 合并）",
-            plan.start, plan.hit
+            "[SLG-SFX] drain: BeamStart×{starts} BeamHit×{hits} → play_start={} play_hit={}（同 id #1=1 合并）；[SLG-WE200-SFX] drain: We200Fire×{} We200Hit×{} → play_we200_fire×{} play_we200_hit×{}（SE38/SE60 #1=2 实例池）",
+            plan.start, plan.hit, plan.we200_fire, plan.we200_hit, plan.we200_fire, plan.we200_hit
         );
         let sfx = self.sfx.get_or_insert_with(SlgSfx::open);
         if plan.hit {
@@ -817,6 +844,12 @@ impl Sandbox {
         }
         if plan.start {
             sfx.play_start();
+        }
+        for _ in 0..plan.we200_fire {
+            sfx.play_we200_fire();
+        }
+        for _ in 0..plan.we200_hit {
+            sfx.play_we200_hit();
         }
     }
 
@@ -1287,7 +1320,7 @@ impl Sandbox {
                         self.m2approach_done[shot.index()] = true;
                         if let Some(s) = snap.as_ref() {
                             println!(
-                                "[slg-sandbox] m2approach 时点 {}：ticks={} state={} dist={:.1} s={:.2} P=({:.1},{:.1},{:.1}) elapsed={:.3}s bridge_fired={} beam_shots={}（入队）",
+                                "[slg-sandbox] m2approach 时点 {}：ticks={} state={} dist={:.1} s={:.2} P=({:.1},{:.1},{:.1}) elapsed={:.3}s bridge_fired={} beam_shots={} we200_fx(muzzle_spawns={},hit_spawns={},muzzle_active={},hit_active={},first_fire={:?},first_hit={:?})（入队）",
                                 shot.suffix(),
                                 s.frames,
                                 s.task_state,
@@ -1298,7 +1331,13 @@ impl Sandbox {
                                 s.pos[2],
                                 s.battle_elapsed,
                                 s.bridge_fired,
-                                s.beam_shots
+                                s.beam_shots,
+                                s.we200_fx_muzzle_spawns,
+                                s.we200_fx_hit_spawns,
+                                s.we200_fx_muzzle_active,
+                                s.we200_fx_hit_active,
+                                s.we200_fx_first_fire_frame,
+                                s.we200_fx_first_hit_frame,
                             );
                         }
                         self.m2approach_queue.push_back(shot);
@@ -1910,14 +1949,41 @@ mod tests {
     /// m2battle 六舰同帧命中/发射都只请求一次播放；空事件不触发任何播放。
     #[test]
     fn sfx_tick_plan_coalesces_same_frame_multi_ship_events() {
-        assert_eq!(plan_sfx_tick(&[]), SfxTickPlan { hit: false, start: false });
+        assert_eq!(plan_sfx_tick(&[]), SfxTickPlan { hit: false, start: false, we200_fire: 0, we200_hit: 0 });
         let six_starts = vec![SlgSfxEvent::BeamStart; 6];
-        assert_eq!(plan_sfx_tick(&six_starts), SfxTickPlan { hit: false, start: true });
+        assert_eq!(plan_sfx_tick(&six_starts), SfxTickPlan { hit: false, start: true, we200_fire: 0, we200_hit: 0 });
         let six_hits = vec![SlgSfxEvent::BeamHit; 6];
-        assert_eq!(plan_sfx_tick(&six_hits), SfxTickPlan { hit: true, start: false });
+        assert_eq!(plan_sfx_tick(&six_hits), SfxTickPlan { hit: true, start: false, we200_fire: 0, we200_hit: 0 });
         let mut mixed = vec![SlgSfxEvent::BeamStart];
         mixed.extend(vec![SlgSfxEvent::BeamHit; 6]);
-        assert_eq!(plan_sfx_tick(&mixed), SfxTickPlan { hit: true, start: true });
+        assert_eq!(plan_sfx_tick(&mixed), SfxTickPlan { hit: true, start: true, we200_fire: 0, we200_hit: 0 });
+        // docs/233：WE200 FIRE/HIT 各自计数（不并入 0x1002 的 start/hit；同 tick 2 发也照实记 2 个请求，
+        // 由 SlgSfx 的 SE38/SE60 实例池再做 short dedupe / #1=2 上限）。
+        assert_eq!(
+            plan_sfx_tick(&[SlgSfxEvent::We200Fire]),
+            SfxTickPlan { hit: false, start: false, we200_fire: 1, we200_hit: 0 }
+        );
+        assert_eq!(
+            plan_sfx_tick(&[SlgSfxEvent::We200Hit]),
+            SfxTickPlan { hit: false, start: false, we200_fire: 0, we200_hit: 1 }
+        );
+        let mixed_we200 = vec![
+            SlgSfxEvent::BeamStart,
+            SlgSfxEvent::We200Fire,
+            SlgSfxEvent::We200Fire,
+            SlgSfxEvent::BeamHit,
+            SlgSfxEvent::We200Hit,
+            SlgSfxEvent::We200Hit,
+            SlgSfxEvent::We200Hit,
+        ];
+        assert_eq!(
+            plan_sfx_tick(&mixed_we200),
+            SfxTickPlan { hit: true, start: true, we200_fire: 2, we200_hit: 3 }
+        );
+        // 51 发完整序列（每 tick 1 FIRE，0.15s 间隔由规则层决定）：事件数守恒 → 51 次 play_we200_fire。
+        let fifty_one: Vec<SfxTickPlan> = (0..51).map(|_| plan_sfx_tick(&[SlgSfxEvent::We200Fire])).collect();
+        assert_eq!(fifty_one.iter().map(|p| p.we200_fire as u64).sum::<u64>(), 51);
+        assert!(fifty_one.iter().all(|p| !p.hit && !p.start && p.we200_hit == 0), "不得冒充 0x1002 事件");
         // m2watch 真实一局的事件序列（逐 tick drain）：Start(槽0) → Start(槽1) → Hit(槽0) → Hit(槽1)。
         let seq = [
             vec![SlgSfxEvent::BeamStart],
@@ -1976,6 +2042,12 @@ mod tests {
             we200_target_radius: 0.0,
             we200_target_vertices: 0,
             we200_killed_by: None,
+            we200_fx_muzzle_spawns: 0,
+            we200_fx_hit_spawns: 0,
+            we200_fx_muzzle_active: 0,
+            we200_fx_hit_active: 0,
+            we200_fx_first_fire_frame: None,
+            we200_fx_first_hit_frame: None,
             target_hp: 30000,
         }
     }
@@ -2003,7 +2075,7 @@ mod tests {
                 other => panic!("unexpected {other:?}"),
             }
         }
-        // 8 张额外截图文件名（既有 5 张与 m2watch/m2battle 命名不动、互不冲突）。
+        // 10 张额外截图文件名（既有 5 张与 m2watch/m2battle 命名不动、互不冲突）。
         let want = [
             "slg_0111_m2approach_01_start.png",
             "slg_0111_m2approach_02_approach_mid.png",
@@ -2013,8 +2085,10 @@ mod tests {
             "slg_0111_m2approach_06_state2.png",
             "slg_0111_m2approach_07_bridge_beam.png",
             "slg_0111_m2approach_08_target_killed.png",
+            "slg_0111_m2approach_09_we200_fire.png",
+            "slg_0111_m2approach_10_we200_hit.png",
         ];
-        assert_eq!(M2ApproachShot::COUNT, 8);
+        assert_eq!(M2ApproachShot::COUNT, 10);
         for (i, s) in M2ApproachShot::ALL.into_iter().enumerate() {
             assert_eq!(s.index(), i);
             assert_eq!(s.file(0x0111), want[i]);
@@ -2096,7 +2170,25 @@ mod tests {
         s.target_died_age = Some(0.35);
         assert_eq!(m2approach_due(&done, Some(s.clone())), vec![M2ApproachShot::TargetKilled]);
         done[M2ApproachShot::TargetKilled.index()] = true;
-        assert!(m2approach_due(&done, Some(s)).is_empty(), "8 项都截过后不再触发");
+        // docs/233：09/10 只在**真实** WE200 FIRE/HIT 之后按 debug 延迟触发（不是帧号拍脑袋）：
+        assert!(m2approach_due(&done, Some(s.clone())).is_empty(), "未 FIRE/HIT → 不出 09/10");
+        s.we200_fx_first_fire_frame = Some(1579);
+        s.frames = 1579 + M2APPROACH_WE200_FIRE_SHOT_DELAY - 1;
+        assert!(m2approach_due(&done, Some(s.clone())).is_empty(), "FIRE 后不足延迟不出 09");
+        s.frames = 1579 + M2APPROACH_WE200_FIRE_SHOT_DELAY;
+        assert_eq!(m2approach_due(&done, Some(s.clone())), vec![M2ApproachShot::We200Fire]);
+        s.frames = 1678 + M2APPROACH_WE200_HIT_SHOT_DELAY - 1;
+        s.we200_fx_first_hit_frame = Some(1678);
+        assert_eq!(m2approach_due(&done, Some(s.clone())), vec![M2ApproachShot::We200Fire], "HIT 后不足延迟不出 10");
+        s.frames = 1678 + M2APPROACH_WE200_HIT_SHOT_DELAY;
+        assert_eq!(
+            m2approach_due(&done, Some(s.clone())),
+            vec![M2ApproachShot::We200Fire, M2ApproachShot::We200Hit],
+            "09/10 可同帧到期（此处模拟未及时截 09），按 ALL 顺序入队"
+        );
+        done[M2ApproachShot::We200Fire.index()] = true;
+        done[M2ApproachShot::We200Hit.index()] = true;
+        assert!(m2approach_due(&done, Some(s)).is_empty(), "10 项都截过后不再触发");
         // 快照只能处于一个状态：按真实推进依次检查各状态的入队顺序（同帧多个 due 时按 ALL 顺序）。
         s = approach_snap();
         s.frames = 400;

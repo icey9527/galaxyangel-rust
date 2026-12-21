@@ -585,7 +585,7 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
                 fb,
                 4,
                 74,
-                "WE200=实弹：扣5燃料→包围球近似命中→4751E0伤害315（非CShot/无CEffect）",
+                "WE200=实弹：扣5燃料→包围球近似命中→4751E0伤害315；CEffect+SE真实（docs/233）",
                 C_DIM,
                 632,
             );
@@ -594,7 +594,7 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
                 fb,
                 4,
                 90,
-                "画面光束=0x1002特殊束debug bridge(451E30)，非WE200机关炮；状态2动作帧显式触发一次",
+                "CEffect：oe150A01/oe080A01..03（A03单billboard近似）；SE=SE38/SE60；光束=0x1002",
                 C_DIM,
                 632,
             );

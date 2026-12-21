@@ -395,6 +395,53 @@ const FX_HIT_BASE_SCALE: f32 = 0.55;
 /// `oe130A01` duration 0.5s：前 0.5s 按关键帧播放，之后夹末帧直到命中（docs/223）。
 const FX_BEAM_FLIGHT_SECONDS: f32 = 3.0;
 
+// ---------------------------------------------------------------------------
+// docs/233：WE200 普通机关炮真实 CEffect（仅 debug m2approach 的 WE200 FIRE/HIT 触发）
+// ---------------------------------------------------------------------------
+//
+// 资源链（全部只读真实资产；独立于 0x1002 的 oe130/oe521，不共用任何模型/计时）：
+//   WE #50 枪口 `SLG_EFFECT_MUZZLE_SmallShell000`
+//     → `EFSm2Nm.tbl` [EFFECT_Symbol2Number] 150 → `EffectsA.tbl` [Effects] #150 = `oe150A.tbl`
+//     → Effect0 `oe150A01.mox`（`[Mesh] oe150A01_0.x` 42 角顶点/14 三角/贴图 `oe150U00.bmp` 256²
+//       + 真实 `oe150A01_motion_0.x`：0.100s，scale 0→0.3 峰值 @65ms；表 start 0 / fade_in .066 /
+//       hold .001 / fade_out .033 → 寿命 0.100s）。
+//   WE #52 命中 `SLG_EFFECT_HIT_SmallShell000`
+//     → `EFSm2Nm.tbl` 80 → `EffectsA.tbl` #80 = `oe080A.tbl`：
+//       Effect0 `oe080A01.mox`（`oe080A01_0.x` ±8，6 三角，`oe070U00.bmp` 128²，motion 0.200s scale
+//         peak 1.0；表 0/.0/.1/.1，总 0.200s）
+//       Effect1 `oe080A02.mox`（`oe080A02_0.x` ±8，6 三角，`oe071U00.bmp` 128²，motion 0.333s scale
+//         peak 2.0；表 .1/.1/.01/.1，总 0.310s）
+//       Effect2 `oe080A03.mox`（**粒子 mox**：`[Particle] Num=1 type0`、`[Emitter] Num=1 type0`、
+//         `[Anim_0] Num=1 Loop=0`、`[Mesh] Tex=oe900U00.bmp` 64²、quad `[0,0,.25,.25,2,2]`；表
+//         0/.01/.1/1.0 → 总 1.110s）→ 当前**只做真实图集/单帧的单 billboard 展示近似**（见下）。
+// 命中表总寿命 = max(.2,.31,1.11) = 1.110s；枪口 = 0.100s。
+//
+// **缩放/朝向**：与 0x1002 的展示归一不同，WE200 用**真实资产 scale/motion 原尺度**（枪口峰值
+// 13.5 世界单位、命中火球 8/16 世界单位），朝向取 `478A80` 的 E+120 dir / E+124 up 正交基
+// （局部 +Z → dir，局部 +Y → up，局部 +X = up×dir；行主序行向量 p'=p*M）。因此命中特效在
+// m2approach 远距过肩机位只有几个像素——仅新增的 debug 新图 `10_we200_hit` 用特效近景机位
+// （`debug_frame_m2approach_fx_closeup`，只 debug、只该图时点）；默认局/旧 8 图相机完全不变。
+const FX_EFFECT_SYMBOL_TABLE: &str = "EFSm2Nm.tbl";
+const FX_EFFECTS_A_TABLE: &str = "EffectsA.tbl";
+const FX_EFFECT_SYMBOL_SECTION: &str = "EFFECT_Symbol2Number";
+const FX_EFFECTS_A_SECTION: &str = "Effects";
+/// WE #50 枪口 CEffect 符号名（真实表查得 id 150 → oe150A.tbl → oe150A01.mox）。
+pub(super) const FX_WE200_MUZZLE_SYMBOL: &str = "SLG_EFFECT_MUZZLE_SmallShell000";
+/// WE #52 命中 CEffect 符号名（真实表查得 id 80 → oe080A.tbl → oe080A01..03.mox）。
+pub(super) const FX_WE200_HIT_SYMBOL: &str = "SLG_EFFECT_HIT_SmallShell000";
+/// 真实 `oe150A.tbl` Effect0 总寿命：0 + 0.066 + 0.001 + 0.033 = 0.100s。
+pub(super) const FX_WE200_MUZZLE_LIFETIME: f32 = 0.1;
+/// 真实 `oe080A.tbl` 三段总寿命：max(0.200, 0.310, 1.110) = 1.110s。
+pub(super) const FX_WE200_HIT_LIFETIME: f32 = 1.11;
+/// 加法亮度乘子（alpha 仍严格取真实表淡入/保持/淡出）。
+const FX_WE200_MUZZLE_TINT: f32 = 1.0;
+const FX_WE200_HIT_TINT: f32 = 0.95;
+/// 命中 Effect2（粒子 mox）单 billboard 展示近似的半尺寸（世界单位）：从 6 线性长到 22；
+/// 真实图集帧是 2×2（半 1）→ 展示放大 6×..22×，**标注为展示近似**（非原版发射器）。
+const FX_WE200_HIT_ATLAS_HALF_MIN: f32 = 6.0;
+const FX_WE200_HIT_ATLAS_HALF_MAX: f32 = 22.0;
+const FX_WE200_HIT_ATLAS_TINT: f32 = 1.0;
+
 /// `m2watch` 观测机位候选 yaw（度）：优先原版 cam1 首帧的 125°（受光面），其次 90°/60°/45°；
 /// 选「两舰 AABB 并集完整入屏且所需距离最小」者（并列保留靠前）。docs/221。
 #[cfg(feature = "debug-tools")]
@@ -591,6 +638,34 @@ pub(super) struct KillFxState {
     pub killed_at: f32,
 }
 
+/// docs/233：WE200 一条真实枪口/命中 CEffect 的**可视输入**（纯数据；由 `SlgScene` 的
+/// `M2ApproachWeapon.fx` 在真实 FIRE/HIT 时写入，默认 M1 局/0x1002 bridge 永不产生）。
+/// * `Muzzle`：`at` = 真实 `E+116 muzzlePos`，`dir` = `E+120 fireDir`，`up` = `E+124`，`barrel`
+///   决定它是 `muzzle01_1`（0）还是 `muzzle01_2`（1）；`seq` = 第几次 FIRE（0 起）。
+/// * `Hit`：`at` = 弹体线段-球命中点（`We200Hit.hit_pos`），`dir` = 弹体方向（`hit.dir`），
+///   `up` = 由 dir 构造的正交 up（命中网格是 3 张交叉 quad，对绕 dir 的滚转不敏感）；
+///   `seq` = 第几次 HIT（0 起）。
+/// `age` = `battle_elapsed − born_at`（秒）；`>=` 真实表寿命即不再画（`plan_we200_draws` 内也判）。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct We200FxState {
+    pub kind: We200FxKind,
+    pub at: [f32; 3],
+    pub dir: [f32; 3],
+    pub up: [f32; 3],
+    pub age: f32,
+    pub seq: u32,
+    pub barrel: u8,
+    pub shot_id: u64,
+    pub born_frame: u64,
+}
+
+/// docs/233：WE200 CEffect 种类（枪口 / 命中）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum We200FxKind {
+    Muzzle,
+    Hit,
+}
+
 /// docs/226：真实 `oe050A03.mox` 粒子系统 → **固定种子、静止多粒子、逐粒子独立年龄**的展示近似。
 ///
 /// A03 不是静态 `.x` 网格：`[Motion] Num=0`，而是 `[Particle]/[Emitter]/[Anim_0]/[Mesh] Tex`
@@ -710,6 +785,58 @@ impl FxKillFireball {
     }
 }
 
+/// docs/233：`oe080A03.mox`（命中表 Effect2）的真实粒子 mox → **单 billboard 展示近似**。
+///
+/// 真实资产不是 `.x` 网格：`[Particle] Num=1 type0`、`[Emitter] Num=1 type0`、
+/// `[Anim_0] Num=1 Loop=0`、`[Mesh] Tex=oe900U00.bmp`（64×64）、`[Mesh] #0..#5 = 0,0,0.25,0.25,2,2`
+/// （图集唯一帧 UV 左上 1/4 格、名义 2×2 世界单位）。真实 `[Particle]` 字段：fade_in 0.0 /
+/// hold 0.9 / fade_out 0.1（寿命 1.0s），speed_base 100 / spin_base −9 / scale_* 0；`[Emitter]`
+/// 每 0.001s 发 1 个、半径基准 1、二次向量（0,0,−100）+ 随机长度 ≤200、欧拉随机 360°/360°。
+///
+/// **当前只实现真实图集帧/贴图的单 billboard 近似**：把唯一帧 `[0,0,.25,.25]` 建成一个 quad
+/// （真实 `oe900U00.bmp`），在命中点按相机朝向画 1 个；尺寸从 `FX_WE200_HIT_ATLAS_HALF_MIN`
+/// 线性长到 `FX_WE200_HIT_ATLAS_HALF_MAX`（展示放大，明确非原版世界尺度）；alpha = 真实表外层
+/// (`oe080A.tbl` Effect2 的 start/fade_in/hold/fade_out) × 真实 `[Particle]` 内层时序；**没有**
+/// 实现原版发射器（每 1ms 发射、二次向量/速度/随机方向、逐粒子独立年龄与自旋）。
+/// 因此本层是**近似**，命中主体可见层是真实网格+motion 的 `oe080A01` / `oe080A02`。
+#[derive(Clone, Debug)]
+struct We200HitAtlas {
+    /// 真实 `oe080A.tbl` Effect2 的时序（start/fade_in/hold/fade_out；总 1.110s）。
+    stage: FxHitStage,
+    /// `fx_models` 下标：单 quad（UV 取真实 `[Mesh] #0..#5`，贴图 `oe900U00.bmp`）。
+    model: usize,
+    /// 真实 `[Particle]` 内层时序：fade_in / hold / fade_out（0 / 0.9 / 0.1）。
+    particle_fade_in: f32,
+    particle_hold: f32,
+    particle_fade_out: f32,
+    /// 真实 `[Emitter]`/`[Particle]` 原始字段摘要（日志/诊断用；不参与绘制）。
+    spec_note: String,
+}
+
+impl We200HitAtlas {
+    /// 真实 `[Particle]` 内层 alpha（0..1）：fade_in / hold / fade_out 三分支。
+    fn inner_alpha(&self, age: f32) -> f32 {
+        if !age.is_finite() || age < 0.0 {
+            return 0.0;
+        }
+        let life = (self.particle_fade_in + self.particle_hold + self.particle_fade_out).max(0.0);
+        if !(life > 0.0) {
+            return 1.0;
+        }
+        if age < self.particle_fade_in {
+            return (age / self.particle_fade_in).clamp(0.0, 1.0);
+        }
+        if age <= self.particle_fade_in + self.particle_hold {
+            return 1.0;
+        }
+        if age >= life {
+            return 0.0;
+        }
+        (1.0 - (age - self.particle_fade_in - self.particle_hold) / self.particle_fade_out.max(1e-6))
+            .clamp(0.0, 1.0)
+    }
+}
+
 /// CPU 侧一条待提交的 effect mesh draw（纯函数输出；单测直接断言）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FxDrawCpu {
@@ -749,6 +876,39 @@ fn fx_model_at(pos: [f32; 3], scale: f32) -> Mat4 {
             [scale, 0.0, 0.0, 0.0],
             [0.0, scale, 0.0, 0.0],
             [0.0, 0.0, scale, 0.0],
+            [pos[0], pos[1], pos[2], 1.0],
+        ],
+    }
+}
+
+/// docs/233：按真实 `478A80` 的正交基（`fireDir`=E+120、`up`=E+124）定向的 CEffect 世界矩阵：
+/// 局部 +Z → `dir`（枪口火焰向前喷出 / 弹体飞行方向），局部 +Y → `up` 在垂直 dir 平面的分量，
+/// 局部 +X = Y×Z（右手基），再统一乘 `scale` 平移到 `pos`（行向量 `p' = p * M`）。
+/// 非法/退化输入回退到 `fx_model_at`（仅平移+缩放，不崩）。
+fn fx_model_oriented_at(pos: [f32; 3], dir: [f32; 3], up: [f32; 3], scale: f32) -> Mat4 {
+    if !pos.iter().all(|x| x.is_finite()) || !scale.is_finite() || scale <= 0.0 {
+        return fx_model_at(pos, scale);
+    }
+    let z = norm3(dir);
+    if len3(dir) < 1e-6 {
+        return fx_model_at(pos, scale);
+    }
+    let mut y = [up[0] - z[0] * dot3(up, z), up[1] - z[1] * dot3(up, z), up[2] - z[2] * dot3(up, z)];
+    if len3(y) < 1e-4 {
+        // up 与 dir 平行：任取一个垂直向量（命中路径的 up 已由 scene 保证不平行）。
+        let alt = if z[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+        y = [alt[0] - z[0] * dot3(alt, z), alt[1] - z[1] * dot3(alt, z), alt[2] - z[2] * dot3(alt, z)];
+        if len3(y) < 1e-4 {
+            return fx_model_at(pos, scale);
+        }
+    }
+    let y = norm3(y);
+    let x = cross3(y, z);
+    Mat4 {
+        rows: [
+            [x[0] * scale, x[1] * scale, x[2] * scale, 0.0],
+            [y[0] * scale, y[1] * scale, y[2] * scale, 0.0],
+            [z[0] * scale, z[1] * scale, z[2] * scale, 0.0],
             [pos[0], pos[1], pos[2], 1.0],
         ],
     }
@@ -1062,6 +1222,120 @@ fn kill_billboard_world(at: [f32; 3], camera_forward: [f32; 3], scale: f32) -> O
     })
 }
 
+/// docs/233：WE200 枪口 CEffect 绘制计划（纯函数；`oe150A.tbl` Effect0 `oe150A01.mox`）。
+///
+/// `age` = FIRE 后秒数；总寿命 = 各段 `total()` 最大值（真实 0.100s）。每段：
+/// alpha = `stage.alpha_at(age)`（真实表 `CEffect::Update` 淡入/保持/淡出）；`model=None` 跳过；
+/// `motion_t = Some(max(0, age − start))` 秒（真实 `oe150A01_motion_0.x`：scale 0→0.3，rotation
+/// 四元数 nlerp，末帧后夹末帧）；世界矩阵 = `fx_model_oriented_at(at, dir, up, base_scale)`
+/// （`base_scale = 1.0`：真实资产尺度，不做展示归一）；亮度 = `FX_WE200_MUZZLE_TINT × alpha`。
+/// 过期/非法/空槽位 → 空。`barrel` 只影响触发位置（两个 muzzle 帧本来就各发各的位置），动画状态
+/// 每次 FIRE 各起一个实例（与 CEffect 每事件 Create 一个实例同型；不按炮管共用时间轴）。
+fn we200_muzzle_plan(
+    at: [f32; 3],
+    dir: [f32; 3],
+    up: [f32; 3],
+    age: f32,
+    slots: &[FxHitSlot],
+) -> Vec<FxDrawCpu> {
+    if !age.is_finite() || age < 0.0 || slots.is_empty() {
+        return Vec::new();
+    }
+    let lifetime = hit_sequence_lifetime(slots);
+    if !(lifetime.is_finite() && lifetime > 0.0) || age >= lifetime {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for slot in slots {
+        let Some(model) = slot.model else {
+            continue;
+        };
+        let alpha = slot.stage.alpha_at(age);
+        if alpha <= 0.0 {
+            continue;
+        }
+        let (scale, motion_t) = if slot.motion {
+            (slot.base_scale, Some((age - slot.stage.start).max(0.0)))
+        } else {
+            (slot.base_scale, None)
+        };
+        out.push(FxDrawCpu {
+            model,
+            world: fx_model_oriented_at(at, dir, up, scale),
+            tint: FX_WE200_MUZZLE_TINT * alpha,
+            motion_t,
+        });
+    }
+    out
+}
+
+/// docs/233：WE200 命中 CEffect 绘制计划（纯函数；`oe080A.tbl` Effect0..2）。
+///
+/// `age` = HIT 后秒数；总寿命 = 各段 `total()` 最大值（真实 1.110s，含粒子段）。
+/// * 网格段（`oe080A01` / `oe080A02`，真实 `.x` + 真实 `_motion_0.x`）：alpha = 真实表
+///   `alpha_at(age)`；`motion_t = Some(max(0, age − start))`；世界矩阵 = 定向 `fx_model_oriented_at`
+///   （`at` = 真实线段-球命中点 `hit_pos`；真实尺度 `base_scale = 1.0`，不做展示归一）；
+///   亮度 = `FX_WE200_HIT_TINT × alpha`。
+/// * 粒子段（`atlas`，`oe080A03`）：真实表外层 alpha × 真实 `[Particle]` 内层 alpha；单 billboard
+///   （相机朝向）画真实图集唯一帧；半尺寸从 6 线性长到 22 世界单位（**展示放大**，非原版发射器）。
+/// 过期/非法/空槽位 → 空。
+fn we200_hit_plan(
+    at: [f32; 3],
+    dir: [f32; 3],
+    up: [f32; 3],
+    age: f32,
+    slots: &[FxHitSlot],
+    atlas: Option<&We200HitAtlas>,
+    camera_forward: [f32; 3],
+) -> Vec<FxDrawCpu> {
+    if !age.is_finite() || age < 0.0 {
+        return Vec::new();
+    }
+    let lifetime = hit_sequence_lifetime(slots);
+    if !(lifetime.is_finite() && lifetime > 0.0) || age >= lifetime {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for slot in slots {
+        let Some(model) = slot.model else {
+            continue;
+        };
+        let alpha = slot.stage.alpha_at(age);
+        if alpha <= 0.0 {
+            continue;
+        }
+        let (scale, motion_t) = if slot.motion {
+            (slot.base_scale, Some((age - slot.stage.start).max(0.0)))
+        } else {
+            (slot.base_scale, None)
+        };
+        out.push(FxDrawCpu {
+            model,
+            world: fx_model_oriented_at(at, dir, up, scale),
+            tint: FX_WE200_HIT_TINT * alpha,
+            motion_t,
+        });
+    }
+    if let Some(a) = atlas {
+        let outer = a.stage.alpha_at(age);
+        let inner = a.inner_alpha(age);
+        if outer > 0.0 && inner > 0.0 {
+            let k = (age / lifetime).clamp(0.0, 1.0);
+            let half = FX_WE200_HIT_ATLAS_HALF_MIN
+                + (FX_WE200_HIT_ATLAS_HALF_MAX - FX_WE200_HIT_ATLAS_HALF_MIN) * k;
+            if let Some(world) = kill_billboard_world(at, camera_forward, half) {
+                out.push(FxDrawCpu {
+                    model: a.model,
+                    world,
+                    tint: FX_WE200_HIT_ATLAS_TINT * outer * inner,
+                    motion_t: None,
+                });
+            }
+        }
+    }
+    out
+}
+
 /// docs/226：SplitMix64 finalizer（雪崩混合；纯函数）。
 #[inline]
 fn splitmix64_mix(mut z: u64) -> u64 {
@@ -1318,6 +1592,15 @@ pub(super) struct SlgReal3d {
     fx_kills: Vec<FxHitSlot>,
     /// docs/224：A03 粒子图集单 billboard 近似层（None = 图集不可用/已 warning）。
     fx_kill_fireball: Option<FxKillFireball>,
+    /// docs/233：WE200 枪口 CEffect 槽位（真实 `oe150A.tbl` Effect0 → `oe150A01.mox` + motion）。
+    fx_we200_muzzle: Vec<FxHitSlot>,
+    /// docs/233：WE200 命中 CEffect 槽位（真实 `oe080A.tbl` Effect0..2；A03 粒子段 model=None）。
+    fx_we200_hits: Vec<FxHitSlot>,
+    /// docs/233：WE200 命中表 Effect2 真实粒子图集 → 单 billboard 展示近似（None=不可用）。
+    fx_we200_hit_atlas: Option<We200HitAtlas>,
+    /// docs/233：最近一帧 WE200 CEffect 实际提交的 mesh draw 数（日志/诊断；默认局恒 0）。
+    #[allow(dead_code)]
+    pub(super) fx_we200_draws_last: usize,
     fx_gpu_models: Vec<ModelGpu>,
     /// 最近一帧实际提交的 effect mesh draw 数（诊断用）。
     #[allow(dead_code)]
@@ -2220,6 +2503,340 @@ fn load_kill_fx(
     (slots, fireball)
 }
 
+/// docs/233：真实 `EFSm2Nm.tbl` [EFFECT_Symbol2Number] `symbol → 编号`。
+/// 纯查表（只读容器字节）；找不到/非编号 → Err（不猜编号）。
+fn fx_effect_id_from_symbol(assets: &Assets, symbol: &str) -> Result<u32, String> {
+    let bytes = assets
+        .read_path(FX_EFFECT_SYMBOL_TABLE)
+        .map_err(|e| format!("读不到 {FX_EFFECT_SYMBOL_TABLE}：{e}"))?;
+    let iidx = fmt_tbl::Iidx::parse(&bytes)
+        .map_err(|e| format!("解析 {FX_EFFECT_SYMBOL_TABLE} 失败：{e}"))?;
+    let raw = iidx
+        .get_str(FX_EFFECT_SYMBOL_SECTION, symbol)
+        .ok_or_else(|| format!("{FX_EFFECT_SYMBOL_TABLE} [{FX_EFFECT_SYMBOL_SECTION}] 里没有 {symbol}"))?;
+    raw.trim()
+        .parse::<u32>()
+        .map_err(|e| format!("{FX_EFFECT_SYMBOL_TABLE} {symbol}={raw:?} 不是编号：{e}"))
+}
+
+/// docs/233：真实 `EffectsA.tbl` [Effects] `编号 → oeNNN?.tbl 表名`（EffectsA #150=oe150A.tbl、
+/// #80=oe080A.tbl）。`get_by_id_str` 按 ordinal `#id` 查，不是按行号顺序猜。
+fn fx_effect_table_from_effects_a(assets: &Assets, id: u32) -> Result<String, String> {
+    let bytes = assets
+        .read_path(FX_EFFECTS_A_TABLE)
+        .map_err(|e| format!("读不到 {FX_EFFECTS_A_TABLE}：{e}"))?;
+    let iidx = fmt_tbl::Iidx::parse(&bytes)
+        .map_err(|e| format!("解析 {FX_EFFECTS_A_TABLE} 失败：{e}"))?;
+    let name = iidx
+        .get_by_id_str(FX_EFFECTS_A_SECTION, id)
+        .ok_or_else(|| format!("{FX_EFFECTS_A_TABLE} [{FX_EFFECTS_A_SECTION}] 缺 #{id}"))?
+        .trim()
+        .to_owned();
+    if name.is_empty() {
+        return Err(format!("{FX_EFFECTS_A_TABLE} #{id} 的表名为空"));
+    }
+    Ok(name)
+}
+
+/// docs/233：`oe080A03.mox`（WE200 命中表 Effect2 粒子 mox）→ 单 billboard 展示近似。
+///
+/// 只解析近似需要的真实字段：`[Mesh] Tex`（`oe900U00.bmp`）、`[Mesh] #0..#5`（真实图集帧
+/// `[u0,v0,u1,v1,w,h]`）、`[Particle]` `#2/#3/#5`（fade_in/hold/fade_out）；把该帧建成 1 个带真实
+/// UV/贴图的 quad 追加进 `fx_models`。任何字段缺失/非法只 warning 并返回 None（A01/A02 不受影响）。
+/// **非原版发射器**：未实现 `[Emitter]` 的 1ms 间隔/二次向量/速度/随机欧拉角与逐粒子生命周期。
+fn load_we200_hit_atlas_approx(
+    assets: &Assets,
+    mox_name: &str,
+    stage: &FxHitStage,
+    fx_models: &mut Vec<ModelCpu>,
+    textures: &mut HashMap<String, fmt_image::Surface>,
+    warnings: &mut Vec<String>,
+    fx_loaded: &mut Vec<String>,
+) -> Option<We200HitAtlas> {
+    let bytes = match assets.read_path(mox_name) {
+        Ok(b) => b,
+        Err(e) => {
+            warnings.push(format!("[M2 特效] {mox_name} 读取失败，WE200 命中粒子段近似跳过：{e}"));
+            return None;
+        }
+    };
+    let iidx = match fmt_tbl::Iidx::parse(&bytes) {
+        Ok(i) => i,
+        Err(e) => {
+            warnings.push(format!("[M2 特效] {mox_name} 解析失败，WE200 命中粒子段近似跳过：{e}"));
+            return None;
+        }
+    };
+    let Some(tex) = iidx.get_str("Mesh", "Tex").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) else {
+        warnings.push(format!("[M2 特效] {mox_name} 无 [Mesh] Tex，WE200 命中粒子段近似跳过"));
+        return None;
+    };
+    let num = |k: u32| -> Option<f32> {
+        iidx.get_by_id_str("Mesh", k)
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|x| x.is_finite())
+    };
+    let quad = (|| Some((num(0)?, num(1)?, num(2)?, num(3)?, num(4)?, num(5)?)))();
+    let Some((u0, v0, u1, v1, w, h)) = quad else {
+        warnings.push(format!("[M2 特效] {mox_name} [Mesh] #0..#5 缺失/非法，WE200 命中粒子段近似跳过"));
+        return None;
+    };
+    if !(0.0..=1.0).contains(&u0)
+        || !(0.0..=1.0).contains(&v0)
+        || !(0.0..=1.0).contains(&u1)
+        || !(0.0..=1.0).contains(&v1)
+        || u1 <= u0
+        || v1 <= v0
+        || w <= 0.0
+        || h <= 0.0
+    {
+        warnings.push(format!(
+            "[M2 特效] {mox_name} [Mesh] #0..#5 非法（UV [{u0},{v0},{u1},{v1}] {w}×{h}），WE200 命中粒子段近似跳过"
+        ));
+        return None;
+    }
+    let key = tex.to_ascii_lowercase();
+    if !textures.contains_key(&key) {
+        let decoded = assets
+            .read_path(&tex)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| fmt_x::decode_bmp(&raw).map_err(|e| e.to_string()));
+        match decoded {
+            Ok(bmp) => {
+                textures.insert(
+                    key.clone(),
+                    fmt_image::Surface { width: bmp.width, height: bmp.height, pixels: bmp.pixels },
+                );
+            }
+            Err(e) => {
+                warnings.push(format!(
+                    "[M2 特效] {mox_name} 粒子图集贴图 {tex} 不可用，WE200 命中粒子段近似跳过：{e}"
+                ));
+                return None;
+            }
+        }
+    }
+    let (tex_w, tex_h) = textures.get(&key).map(|s| (s.width, s.height)).unwrap_or((0, 0));
+    // 单 quad：局部 XY 平面，半边 = 真实 [Mesh] #4/#5 的一半（oe080A03 = ±1 → 2×2），UV = 真实帧。
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let vertices = vec![
+        MeshVertex::new([-hw, hh, 0.0], [0.0, 0.0, 1.0], [u0, v0]),
+        MeshVertex::new([hw, hh, 0.0], [0.0, 0.0, 1.0], [u1, v0]),
+        MeshVertex::new([hw, -hh, 0.0], [0.0, 0.0, 1.0], [u1, v1]),
+        MeshVertex::new([-hw, -hh, 0.0], [0.0, 0.0, 1.0], [u0, v1]),
+    ];
+    let part = PartCpu {
+        vertices,
+        indices: vec![0, 1, 2, 0, 2, 3],
+        material: Material3d {
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            lighting: false,
+            additive: true,
+            ..Material3d::default()
+        },
+        texture_key: Some(key.clone()),
+    };
+    let model = fx_models.len();
+    fx_models.push(ModelCpu { parts: vec![part], motion: None, skeleton: None });
+    let pnum = |k: u32| -> Option<f32> {
+        iidx.get_by_id_str("Particle", k)
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|x| x.is_finite() && *x >= 0.0)
+    };
+    let particle_fade_in = pnum(2).unwrap_or(0.0);
+    let particle_hold = pnum(3).unwrap_or(0.0);
+    let particle_fade_out = pnum(5).unwrap_or(0.0);
+    let interval = iidx
+        .get_by_id_str("Emitter", 2)
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let euler0 = iidx
+        .get_by_id_str("Emitter", 6)
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let euler1 = iidx
+        .get_by_id_str("Emitter", 7)
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let speed = iidx
+        .get_by_id_str("Particle", 9)
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let spec_note = format!(
+        "[Particle] fade_in {particle_fade_in:.2}/hold {particle_hold:.2}/fade_out {particle_fade_out:.2}s、speed_base {speed:.0}；[Emitter] interval {interval:.3}s、欧拉随机 {euler0:.0}°/{euler1:.0}°（原版发射器未实现）"
+    );
+    fx_loaded.push(format!(
+        "{mox_name}（真实粒子 mox → 单 billboard 展示近似：贴图 {tex} {tex_w}×{tex_h}，真实图集唯一帧 UV [{u0},{v0},{u1},{v1}]、名义 {w}×{h}，局部 ±{} / ±{}；{spec_note}；展示半尺寸 {:.0}→{:.0} 线性增长；非原版发射器/非 1:1）",
+        hw, hh, FX_WE200_HIT_ATLAS_HALF_MIN, FX_WE200_HIT_ATLAS_HALF_MAX
+    ));
+    Some(We200HitAtlas {
+        stage: stage.clone(),
+        model,
+        particle_fade_in,
+        particle_hold,
+        particle_fade_out,
+        spec_note,
+    })
+}
+
+/// docs/233：读取 WE200 真实 CEffect 链并装载（追加到既有 `fx_models` 末尾，不改 0..25 下标）：
+/// * 枪口：`SLG_EFFECT_MUZZLE_SmallShell000` → EFSm2Nm 150 → EffectsA #150=`oe150A.tbl` →
+///   `oe150A01.mox`（真实网格+`oe150A01_motion_0.x`；`base_scale = 1.0` 真实尺度）。
+/// * 命中：`SLG_EFFECT_HIT_SmallShell000` → EFSm2Nm 80 → EffectsA #80=`oe080A.tbl` →
+///   `oe080A01/02.mox`（真实网格+motion，`base_scale = 1.0`）+ `oe080A03.mox`（粒子 → 单 billboard 近似）。
+/// 返回 `(muzzle_slots, hit_slots, hit_atlas, 说明文本)`；任何失败只 warning，不影响既有 0x1002 层。
+fn load_we200_fx(
+    assets: &Assets,
+    fx_models: &mut Vec<ModelCpu>,
+    textures: &mut HashMap<String, fmt_image::Surface>,
+    warnings: &mut Vec<String>,
+    fx_loaded: &mut Vec<String>,
+) -> (Vec<FxHitSlot>, Vec<FxHitSlot>, Option<We200HitAtlas>, String) {
+    let mut muzzle_slots: Vec<FxHitSlot> = Vec::new();
+    let mut hit_slots: Vec<FxHitSlot> = Vec::new();
+    let mut hit_atlas: Option<We200HitAtlas> = None;
+    let mut notes: Vec<String> = Vec::new();
+
+    // ---- 枪口 CEffect：符号 → id → EffectsA → oe 表 → 段 ----
+    let muzzle_chain = fx_effect_id_from_symbol(assets, FX_WE200_MUZZLE_SYMBOL)
+        .and_then(|id| fx_effect_table_from_effects_a(assets, id).map(|t| (id, t)));
+    match muzzle_chain {
+        Ok((id, table)) => match assets
+            .read_path(&table)
+            .map_err(|e| format!("读不到 {table}：{e}"))
+            .and_then(|b| parse_fx_stages(&b, &table))
+        {
+            Ok((stages, stage_notes)) => {
+                warnings.extend(stage_notes);
+                let mut stage_desc = Vec::new();
+                for stage in &stages {
+                    let model = load_fx_model(assets, &stage.mox, fx_models, textures, warnings, fx_loaded);
+                    let (base_scale, motion, desc) = match model {
+                        Some(i) => {
+                            let ext = model_max_extent(&fx_models[i]).unwrap_or(0.0);
+                            let peak = fx_models[i].motion.as_ref().map(|m| m.peak_scalar());
+                            (
+                                1.0,
+                                fx_models[i].motion.is_some(),
+                                format!(
+                                    "{}（fx_models[{i}]：局部 ext={ext:.2}、motion peak={peak:?}、真实尺度 base_scale=1.0、{} 顶点/{} 三角）",
+                                    stage.mox,
+                                    fx_models[i].parts.iter().map(|p| p.vertices.len()).sum::<usize>(),
+                                    fx_models[i].parts.iter().map(|p| p.indices.len() / 3).sum::<usize>(),
+                                ),
+                            )
+                        }
+                        None => (1.0, false, format!("{}（加载失败，跳过）", stage.mox)),
+                    };
+                    stage_desc.push(format!(
+                        "{desc}；表 start={:.3}/fade_in={:.3}/hold={:.3}/fade_out={:.3} total={:.3}s",
+                        stage.start, stage.fade_in, stage.hold, stage.fade_out, stage.total()
+                    ));
+                    muzzle_slots.push(FxHitSlot { stage: stage.clone(), model, base_scale, motion });
+                }
+                let life = hit_sequence_lifetime(&muzzle_slots);
+                notes.push(format!(
+                    "枪口 {FX_WE200_MUZZLE_SYMBOL}→EFSm2Nm #{id}→{FX_EFFECTS_A_TABLE} #{id}={table}→{} 段[{}]，表总寿命 {life:.3}s；沿 E+120 dir/E+124 up 定向（局部 +Z→dir）；真实资产尺度无展示归一；每次 FIRE 独立 CEffect 实例（两炮管各自 muzzle01_1/_2 位置）",
+                    stages.len(),
+                    stage_desc.join(" + ")
+                ));
+            }
+            Err(e) => warnings.push(format!("[M2 特效] WE200 枪口 {e}；枪口 CEffect 不播放")),
+        },
+        Err(e) => warnings.push(format!("[M2 特效] WE200 枪口符号链失败（{e}）；枪口 CEffect 不播放")),
+    }
+
+    // ---- 命中 CEffect：符号 → id → EffectsA → oe 表 → 段 ----
+    let hit_chain = fx_effect_id_from_symbol(assets, FX_WE200_HIT_SYMBOL)
+        .and_then(|id| fx_effect_table_from_effects_a(assets, id).map(|t| (id, t)));
+    match hit_chain {
+        Ok((id, table)) => match assets
+            .read_path(&table)
+            .map_err(|e| format!("读不到 {table}：{e}"))
+            .and_then(|b| parse_fx_stages(&b, &table))
+        {
+            Ok((stages, stage_notes)) => {
+                warnings.extend(stage_notes);
+                let mut stage_desc = Vec::new();
+                for stage in &stages {
+                    let particle_like = assets
+                        .read_path(&stage.mox)
+                        .ok()
+                        .and_then(|b| fmt_x::parse_mox(&b).ok())
+                        .is_some_and(|m| m.particle_atlas.is_some() || (m.tex.is_some() && m.mesh_names.is_empty()));
+                    if particle_like {
+                        if hit_atlas.is_some() {
+                            warnings.push(format!(
+                                "[M2 特效] WE200 命中表出现第二个粒子段 {}（只支持一个单 billboard 近似），该段跳过",
+                                stage.mox
+                            ));
+                            stage_desc.push(format!("{}（第二个粒子段，跳过）", stage.mox));
+                        } else {
+                            match load_we200_hit_atlas_approx(
+                                assets, &stage.mox, stage, fx_models, textures, warnings, fx_loaded,
+                            ) {
+                                Some(a) => {
+                                    stage_desc.push(format!(
+                                        "{}（粒子 mox → 单 billboard 近似，fx_models[{}]；表 start={:.3}/fade_in={:.3}/hold={:.3}/fade_out={:.3} total={:.3}s）",
+                                        stage.mox, a.model, stage.start, stage.fade_in, stage.hold, stage.fade_out, stage.total()
+                                    ));
+                                    hit_atlas = Some(a);
+                                }
+                                None => stage_desc.push(format!("{}（粒子图集近似不可用，跳过绘制；表寿命保留）", stage.mox)),
+                            }
+                        }
+                        hit_slots.push(FxHitSlot { stage: stage.clone(), model: None, base_scale: 1.0, motion: false });
+                        continue;
+                    }
+                    let model = load_fx_model(assets, &stage.mox, fx_models, textures, warnings, fx_loaded);
+                    let (motion, desc) = match model {
+                        Some(i) => {
+                            let ext = model_max_extent(&fx_models[i]).unwrap_or(0.0);
+                            let peak = fx_models[i].motion.as_ref().map(|m| m.peak_scalar());
+                            (
+                                fx_models[i].motion.is_some(),
+                                format!(
+                                    "{}（fx_models[{i}]：局部 ext={ext:.2}、motion peak={peak:?}、真实尺度 base_scale=1.0、{} 顶点/{} 三角）",
+                                    stage.mox,
+                                    fx_models[i].parts.iter().map(|p| p.vertices.len()).sum::<usize>(),
+                                    fx_models[i].parts.iter().map(|p| p.indices.len() / 3).sum::<usize>(),
+                                ),
+                            )
+                        }
+                        None => (false, format!("{}（加载失败，跳过）", stage.mox)),
+                    };
+                    stage_desc.push(format!(
+                        "{desc}；表 start={:.3}/fade_in={:.3}/hold={:.3}/fade_out={:.3} total={:.3}s",
+                        stage.start, stage.fade_in, stage.hold, stage.fade_out, stage.total()
+                    ));
+                    hit_slots.push(FxHitSlot { stage: stage.clone(), model, base_scale: 1.0, motion });
+                }
+                let life = hit_sequence_lifetime(&hit_slots);
+                let mesh_loaded = hit_slots.iter().filter(|s| s.model.is_some()).count();
+                notes.push(format!(
+                    "命中 {FX_WE200_HIT_SYMBOL}→EFSm2Nm #{id}→{FX_EFFECTS_A_TABLE} #{id}={table}→{} 段[{}]，网格段 {mesh_loaded} 段加载，表总寿命 {life:.3}s（含粒子段寿命）；锚定弹体线段-球真实命中点 hit_pos，沿弹体方向 dir 定向；真实资产尺度无展示归一",
+                    stages.len(),
+                    stage_desc.join(" + ")
+                ));
+            }
+            Err(e) => warnings.push(format!("[M2 特效] WE200 命中 {e}；命中 CEffect 不播放")),
+        },
+        Err(e) => warnings.push(format!("[M2 特效] WE200 命中符号链失败（{e}）；命中 CEffect 不播放")),
+    }
+
+    let mut note = String::from(
+        "docs/233 WE200 普通机关炮 CEffect（仅 WE200 FIRE/HIT 触发，与 0x1002 的 oe130/oe521 完全独立；非 1:1：命中弹体碰撞为包围球近似、粒子段为单 billboard 展示近似）",
+    );
+    if notes.is_empty() {
+        note.push_str("：未加载（见 warning）");
+    } else {
+        note.push('：');
+        note.push_str(&notes.join("；"));
+    }
+    (muzzle_slots, hit_slots, hit_atlas, note)
+}
+
 /// 评估 `m2watch` 一个候选 yaw（docs/221）：按两舰 AABB 并集 `corners` 的 8 个角求把全部角
 /// 放进 NDC 边距 `M2WATCH_NDC_MARGIN` 所需的最小视距（深度 = d + rz，`eye = target − d·forward`；
 /// 要求 |r| ≤ margin·tan·depth → d ≥ |r|/(margin·tan) − rz，取各角最大值）。
@@ -2852,7 +3469,7 @@ impl SlgReal3d {
             .map(|f| f.display_scale)
             .unwrap_or(0.0);
         let fx_motion_loaded = fx_models.iter().filter(|m| m.motion.is_some()).count();
-        let fx_note = if fx_loaded.is_empty() {
+        let mut fx_note = if fx_loaded.is_empty() {
             "M2 0x1002 CEffect 静态特效未启用（资产缺失/解析失败，见 warning）".to_owned()
         } else {
             format!(
@@ -2878,6 +3495,16 @@ impl SlgReal3d {
                 fx_kill_life
             )
         };
+        // docs/233：WE200 普通机关炮真实 CEffect（独立于 0x1002；模型追加在 fx_models 末尾 26..）。
+        let (fx_we200_muzzle, fx_we200_hits, fx_we200_hit_atlas, fx_we200_note) = load_we200_fx(
+            assets,
+            &mut fx_models,
+            &mut textures,
+            &mut warnings,
+            &mut fx_loaded,
+        );
+        fx_note.push('；');
+        fx_note.push_str(&fx_we200_note);
 
         let unit_instances = instances.iter().filter(|i| !i.is_background).count();
         let draws = models.iter().map(|m| m.parts.len()).sum::<usize>();
@@ -2941,6 +3568,10 @@ impl SlgReal3d {
             fx_hits,
             fx_kills,
             fx_kill_fireball,
+            fx_we200_muzzle,
+            fx_we200_hits,
+            fx_we200_hit_atlas,
+            fx_we200_draws_last: 0,
             fx_gpu_models: Vec::new(),
             fx_draws_last: 0,
             fx_view_zoom: 1.0,
@@ -3296,6 +3927,52 @@ impl SlgReal3d {
             ndc_bounds,
             screen_bounds,
         })
+    }
+
+    /// docs/233（**仅 debug `m2approach` 的新增特效截图 09/10**）：WE200 枪口/命中 CEffect 近景机位。
+    ///
+    /// 真实 WE200 CEffect 按真实资产尺度绘制（枪口峰值 13.5、命中火球 8/16 世界单位）：命中发生在
+    /// 远距过肩机位下只有几个像素。不改默认/旧路线相机，也不放大资产冒充；只在首次 FIRE/HIT 后
+    /// 的 1–2 个 tick 里把相机临时挪到 `at` 附近（由 `SlgScene::debug_m2approach_step` 调用，
+    /// 下一 tick 即恢复标准过肩/追尾取景）：
+    ///   eye = at − dir·back + right·side + up·lift，look = at（right = up×dir）。
+    /// 返回 `Some((eye, look, dist))`；退化输入 → None（不改相机）。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn debug_frame_m2approach_fx_closeup(
+        &mut self,
+        at: [f32; 3],
+        dir: [f32; 3],
+        up: [f32; 3],
+        back: f32,
+        side: f32,
+        lift: f32,
+    ) -> Option<([f32; 3], [f32; 3], f32)> {
+        if !at.iter().all(|x| x.is_finite()) || len3(dir) < 1e-6 {
+            return None;
+        }
+        let d = norm3(dir);
+        let mut upright = if len3(up) > 1e-6 { norm3(up) } else { [0.0, 1.0, 0.0] };
+        let mut right = cross3(upright, d);
+        if len3(right) < 1e-4 {
+            upright = if d[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+            right = cross3(upright, d);
+        }
+        let r = norm3(right);
+        let eye = [
+            at[0] - d[0] * back + r[0] * side + upright[0] * lift,
+            at[1] - d[1] * back + r[1] * side + upright[1] * lift,
+            at[2] - d[2] * back + r[2] * side + upright[2] * lift,
+        ];
+        let mut fwd = [at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]];
+        let dist = len3(fwd);
+        if !(dist.is_finite() && dist > 1e-3) {
+            return None;
+        }
+        fwd = [fwd[0] / dist, fwd[1] / dist, fwd[2] / dist];
+        let yaw = fwd[0].atan2(fwd[2]);
+        let pitch = -fwd[1].asin();
+        self.set_framing_cameras(yaw, pitch, dist, at);
+        Some((eye, at, dist))
     }
 
     /// 把 cam1/cam2 都设成同一观测机位并重建相机（不翻 `cam2_active`；仅 debug 取景）。
@@ -3916,6 +4593,17 @@ impl SlgReal3d {
         fx: &[BeamFxState],
         kills: &[KillFxState],
     ) -> Vec<FxDrawCpu> {
+        self.plan_effect_draws_full(fx, kills, &[])
+    }
+
+    /// docs/233：0x1002 层（束/命中/击毁）+ WE200 层（枪口/命中）合并的完整绘制计划。
+    /// WE200 层追加在最后（独立模型、独立计时；不与旧 FX 共用任何状态）。
+    fn plan_effect_draws_full(
+        &self,
+        fx: &[BeamFxState],
+        kills: &[KillFxState],
+        we200: &[We200FxState],
+    ) -> Vec<FxDrawCpu> {
         let mut out = Vec::new();
         // 当前相机的 forward（束身 billboard 的朝向）；m2watch 下 active 相机即观测机位。
         let rig = *self.active_rig();
@@ -4020,6 +4708,40 @@ impl SlgReal3d {
                 seed,
             ));
         }
+        // docs/233：WE200 普通机关炮真实 CEffect 层（只有 WE200 FIRE/HIT 输入才非空）。
+        out.extend(self.plan_we200_draws(we200, camera_forward));
+        out
+    }
+
+    /// docs/233：把 [`We200FxState`] 列表变成 WE200 CEffect 的 mesh draw（纯 CPU）：
+    /// 枪口 → `we200_muzzle_plan`（真实 `oe150A.tbl` Effect0，定向 E+120/E+124，真实尺度+motion）；
+    /// 命中 → `we200_hit_plan`（真实 `oe080A.tbl` 3 段：A01/A02 网格+motion + A03 粒子单 billboard 近似）。
+    fn plan_we200_draws(
+        &self,
+        we200: &[We200FxState],
+        camera_forward: [f32; 3],
+    ) -> Vec<FxDrawCpu> {
+        let mut out = Vec::new();
+        for st in we200 {
+            match st.kind {
+                We200FxKind::Muzzle => out.extend(we200_muzzle_plan(
+                    st.at,
+                    st.dir,
+                    st.up,
+                    st.age,
+                    &self.fx_we200_muzzle,
+                )),
+                We200FxKind::Hit => out.extend(we200_hit_plan(
+                    st.at,
+                    st.dir,
+                    st.up,
+                    st.age,
+                    &self.fx_we200_hits,
+                    self.fx_we200_hit_atlas.as_ref(),
+                    camera_forward,
+                )),
+            }
+        }
         out
     }
 
@@ -4039,52 +4761,79 @@ impl SlgReal3d {
         fx: &[BeamFxState],
         kills: &[KillFxState],
     ) -> usize {
-        let plan = if (fx.is_empty() && kills.is_empty()) || !self.uploaded {
-            Vec::new()
+        self.draw_effects_with_we200(renderer, fx, kills, &[])
+    }
+
+    /// docs/233：`draw_effects_with_kills` + WE200 枪口/命中层（仅 debug m2approach 的 WE200 FIRE/HIT
+    /// 输入才非空；默认局/0x1002 旧路线 `we200` 为空 → 与旧入口逐位相同）。返回本帧实际提交的
+    /// mesh draw 总数；其中 WE200 层提交数记在 [`Self::fx_we200_draws_last`]（日志/诊断）。
+    pub(super) fn draw_effects_with_we200(
+        &mut self,
+        renderer: &mut Renderer,
+        fx: &[BeamFxState],
+        kills: &[KillFxState],
+        we200: &[We200FxState],
+    ) -> usize {
+        let (base_plan, we200_plan) = if (fx.is_empty() && kills.is_empty() && we200.is_empty()) || !self.uploaded {
+            (Vec::new(), Vec::new())
         } else {
-            let p = self.plan_effect_draws_with_kills(fx, kills);
-            if p.is_empty() {
+            let base = self.plan_effect_draws_with_kills(fx, kills);
+            let we200_plan = if we200.is_empty() {
                 Vec::new()
+            } else {
+                let rig = *self.active_rig();
+                let camera_forward = forward_from_ypr(rig.yaw, rig.pitch);
+                self.plan_we200_draws(we200, camera_forward)
+            };
+            if base.is_empty() && we200_plan.is_empty() {
+                (Vec::new(), Vec::new())
             } else {
                 // 只有真正要画时才设置相机/灯光（保持无特效帧与原路径完全一致）。
                 renderer.set_camera3d(self.camera);
                 renderer.set_lights3d(&self.lights);
-                p
+                (base, we200_plan)
             }
         };
         let mut drawn = 0usize;
-        for d in &plan {
-            let Some(model) = self.fx_gpu_models.get(d.model) else {
-                continue;
-            };
-            let motion = self.fx_models.get(d.model).and_then(|m| m.motion.as_ref());
-            let tint = d.tint.clamp(0.0, 2.0);
-            for (pi, part) in model.parts.iter().enumerate() {
-                // 真实 24bpp BMP（alpha=255，黑底=0）：必须有真实贴图才画，缺贴图跳过而非画白块。
-                let Some(texture) = part
-                    .texture_key
-                    .as_ref()
-                    .and_then(|k| self.gpu_textures.get(k).copied())
-                else {
+        let mut we200_drawn = 0usize;
+        for (is_we200, plan) in [(false, &base_plan), (true, &we200_plan)] {
+            for d in plan {
+                let Some(model) = self.fx_gpu_models.get(d.model) else {
                     continue;
                 };
-                let mut material = part.material;
-                material.diffuse[0] *= tint;
-                material.diffuse[1] *= tint;
-                material.diffuse[2] *= tint;
-                // docs/223：最终矩阵 = 该 part 所属 Frame 的 motion 局部变换 × 展示世界矩阵
-                // （行向量约定：p' = p * local * world）。无 motion / motion_t=None → 原世界矩阵。
-                let world = fx_motion_world(motion, d.motion_t, pi, d.world);
-                renderer.draw_mesh3d(MeshDraw {
-                    mesh: part.handle,
-                    texture: Some(texture),
-                    model: world,
-                    material,
-                });
-                drawn += 1;
+                let motion = self.fx_models.get(d.model).and_then(|m| m.motion.as_ref());
+                let tint = d.tint.clamp(0.0, 2.0);
+                for (pi, part) in model.parts.iter().enumerate() {
+                    // 真实 24bpp BMP（alpha=255，黑底=0）：必须有真实贴图才画，缺贴图跳过而非画白块。
+                    let Some(texture) = part
+                        .texture_key
+                        .as_ref()
+                        .and_then(|k| self.gpu_textures.get(k).copied())
+                    else {
+                        continue;
+                    };
+                    let mut material = part.material;
+                    material.diffuse[0] *= tint;
+                    material.diffuse[1] *= tint;
+                    material.diffuse[2] *= tint;
+                    // docs/223：最终矩阵 = 该 part 所属 Frame 的 motion 局部变换 × 展示世界矩阵
+                    // （行向量约定：p' = p * local * world）。无 motion / motion_t=None → 原世界矩阵。
+                    let world = fx_motion_world(motion, d.motion_t, pi, d.world);
+                    renderer.draw_mesh3d(MeshDraw {
+                        mesh: part.handle,
+                        texture: Some(texture),
+                        model: world,
+                        material,
+                    });
+                    drawn += 1;
+                    if is_we200 {
+                        we200_drawn += 1;
+                    }
+                }
             }
         }
         self.fx_draws_last = drawn;
+        self.fx_we200_draws_last = we200_drawn;
         drawn
     }
 
@@ -5099,7 +5848,8 @@ mod tests {
         assert_eq!(r.draws, 23);
         // fx_models 加载顺序：0=oe130A01（星芒）、1=oe130A02（束身）、2..7=oe521A01..06（命中连播）、
         // 8=oe050A01、9=oe050A02（击毁网格+motion）、10..25=oe050A03 粒子图集 16 帧单 quad。
-        assert_eq!(r.fx_models.len(), 26, "oe130A01 + oe130A02 + oe521A01..06 + oe050A01/02 + 16 帧 A03 图集；warnings={:?}", r.warnings);
+        // docs/233：26（0x1002 既有层）+ 4（WE200：oe150A01、oe080A01、oe080A02、oe080A03 单 quad 近似） = 30。
+        assert_eq!(r.fx_models.len(), 30, "oe130A01 + oe130A02 + oe521A01..06 + oe050A01/02 + 16 帧 A03 图集 + WE200 4；warnings={:?}", r.warnings);
         assert_eq!(r.fx_beam, Some(0), "oe130A01 星芒下标");
         assert_eq!(r.fx_beam_body, Some(1), "oe130A02 束身下标");
         assert!(r.warnings.iter().all(|w| !w.contains("M2 特效")), "真实资产不应有 M2 特效 warning：{:?}", r.warnings);
@@ -5264,7 +6014,7 @@ mod tests {
         let r = SlgReal3d::load(&assets, 0x0111, false).expect("mp01_1_1 真实 3D 加载");
         eprintln!("[fx-kill] info: {}", r.info);
         assert!(r.warnings.is_empty(), "真实 oe050A 资产应零 warning：{:?}", r.warnings);
-        assert_eq!(r.fx_models.len(), 26);
+        assert_eq!(r.fx_models.len(), 30, "docs/233：既有 26 + WE200 4 个（oe150A01/oe080A01/oe080A02/oe080A03 单 quad）");
         assert_eq!(r.fx_kills.len(), 3, "oe050A.tbl → Effect0..2 三段");
         let expected = [
             ("oe050A01.mox", 0.033f32, 0.034f32, 0.033f32, 0.033f32, Some(8usize), "oe051u00.bmp", true),
@@ -6493,5 +7243,321 @@ mod tests {
         assert!(!r2.warnings.iter().any(|w| w.contains("骨架")), "{:?}", r2.warnings);
         let mu104 = r2.instances.iter().find(|i| !i.is_background && i.unit_id == "MU104").expect("MU104");
         assert_eq!(r2.models[mu104.model].skeleton.as_deref(), Some("ou05A_frame.x"));
+    }
+
+    // ===========================================================================
+    // docs/233：WE200 普通机关炮真实 CEffect（枪口 oe150A01 / 命中 oe080A01..03）
+    // ===========================================================================
+
+    #[test]
+    fn we200_effect_symbols_map_to_real_ids_and_tables_without_guessing() {
+        let assets = Assets::open_default().expect("真实资产");
+        // EFSm2Nm.tbl [EFFECT_Symbol2Number]：MUZZLE→150、HIT→80；再经 EffectsA.tbl [Effects] → oe 表名。
+        let mid = fx_effect_id_from_symbol(&assets, FX_WE200_MUZZLE_SYMBOL).expect("枪口符号→id");
+        let hid = fx_effect_id_from_symbol(&assets, FX_WE200_HIT_SYMBOL).expect("命中符号→id");
+        assert_eq!(mid, 150, "SLG_EFFECT_MUZZLE_SmallShell000 → EFSm2Nm #150");
+        assert_eq!(hid, 80, "SLG_EFFECT_HIT_SmallShell000 → EFSm2Nm #80");
+        assert_eq!(fx_effect_table_from_effects_a(&assets, mid).unwrap(), "oe150A.tbl");
+        assert_eq!(fx_effect_table_from_effects_a(&assets, hid).unwrap(), "oe080A.tbl");
+        // 不存在的符号/越界 id 必须 Err（不猜编号、不借用别的符号）。
+        assert!(fx_effect_id_from_symbol(&assets, "SLG_EFFECT_MUZZLE_NotExist").is_err());
+        assert!(fx_effect_table_from_effects_a(&assets, 9999).is_err());
+    }
+
+    #[test]
+    fn real_we200_effect_tables_load_mesh_motion_and_atlas_approx() {
+        let assets = Assets::open_default().expect("真实资产");
+        let r = SlgReal3d::load(&assets, 0x0111, false).expect("mp01_1_1 真实 3D 加载");
+        assert!(r.warnings.iter().all(|w| !w.contains("M2 特效")), "真实 WE200 资产不应有 warning：{:?}", r.warnings);
+        assert_eq!(r.fx_models.len(), 30);
+        // ── 枪口：oe150A.tbl Effect0 → oe150A01.mox（真实网格 + motion，1 段，0.100s）
+        assert_eq!(r.fx_we200_muzzle.len(), 1, "oe150A.tbl 只有 Effect0 一段");
+        let m = &r.fx_we200_muzzle[0];
+        assert_eq!(m.stage.mox, "oe150A01.mox");
+        assert_eq!(m.model, Some(26), "WE200 模型追加在既有 26 个之后：枪口=26");
+        assert!(m.motion && (m.base_scale - 1.0).abs() < 1e-6, "真实 motion + 真实资产尺度 base_scale=1.0");
+        assert!((m.stage.start - 0.0).abs() < 1e-6);
+        assert!((m.stage.fade_in - 0.066).abs() < 1e-6);
+        assert!((m.stage.hold - 0.001).abs() < 1e-6);
+        assert!((m.stage.fade_out - 0.033).abs() < 1e-6);
+        assert!((m.stage.total() - 0.100).abs() < 1e-6);
+        assert_eq!(hit_sequence_lifetime(&r.fx_we200_muzzle), 0.1);
+        let mm = &r.fx_models[26];
+        assert_eq!(mm.parts.len(), 1);
+        let mp = &mm.parts[0];
+        assert_eq!(mp.texture_key.as_deref(), Some("oe150u00.bmp"), "oe150A01 贴图 oe150U00.bmp");
+        assert_eq!(mp.vertices.len(), 42, "oe150A01_0.x 真实 42 角顶点");
+        assert_eq!(mp.indices.len() / 3, 14, "oe150A01_0.x 真实 14 三角");
+        assert!(mp.material.additive && !mp.material.lighting, "CEffect = 3D 加法混合、无光照");
+        assert!((model_max_extent(mm).unwrap() - 45.0).abs() < 1e-3, "局部几何 z 峰 45（±19.445,·,−9.5..45）");
+        let mo = mm.motion.as_ref().expect("oe150A01_motion_0.x 已绑定");
+        assert!((mo.duration() - 0.100).abs() < 1e-4, "motion 时长 0.100s：{}", mo.duration());
+        assert!((mo.peak_scalar() - 0.3).abs() < 1e-3, "motion scale 峰值 0.3：{}", mo.peak_scalar());
+        let surf = r.textures.get("oe150u00.bmp").expect("oe150U00.bmp 已解码");
+        assert_eq!((surf.width, surf.height), (256, 256));
+
+        // ── 命中：oe080A.tbl Effect0..2 → A01/A02 真实网格+motion + A03 粒子 mox → 单 billboard 近似
+        assert_eq!(r.fx_we200_hits.len(), 3, "oe080A.tbl 3 段");
+        let expected: [(&str, f32, f32, f32, f32, f32, usize, bool); 3] = [
+            ("oe080A01.mox", 0.0, 0.0, 0.1, 0.1, 0.2, 27, true),
+            ("oe080A02.mox", 0.1, 0.1, 0.01, 0.1, 0.31, 28, true),
+            ("oe080A03.mox", 0.0, 0.01, 0.1, 1.0, 1.11, 0, false),
+        ];
+        for (i, (mox, start, fin, hold, fout, total, model, motion)) in expected.iter().enumerate() {
+            let s = &r.fx_we200_hits[i];
+            assert_eq!(s.stage.mox, *mox, "第 {i} 段 mox");
+            assert!((s.stage.start - start).abs() < 1e-6, "{mox} start");
+            assert!((s.stage.fade_in - fin).abs() < 1e-6, "{mox} fade_in");
+            assert!((s.stage.hold - hold).abs() < 1e-6, "{mox} hold");
+            assert!((s.stage.fade_out - fout).abs() < 1e-6, "{mox} fade_out");
+            assert!((s.stage.total() - total).abs() < 1e-6, "{mox} total");
+            assert_eq!(s.motion, *motion, "{mox} motion 绑定");
+            assert!((s.base_scale - 1.0).abs() < 1e-6, "{mox} 真实尺度 base_scale=1.0");
+            if *model != 0 {
+                assert_eq!(s.model, Some(*model), "{mox} fx_models 下标");
+            } else {
+                assert_eq!(s.model, None, "A03 粒子段无网格模型（单 billboard 走 fx_we200_hit_atlas）");
+            }
+        }
+        assert!((hit_sequence_lifetime(&r.fx_we200_hits) - 1.11).abs() < 1e-6, "命中总寿命=max(.2,.31,1.11)=1.11s");
+        let a1 = &r.fx_models[27];
+        assert_eq!(a1.parts[0].texture_key.as_deref(), Some("oe070u00.bmp"));
+        assert_eq!((a1.parts[0].vertices.len(), a1.parts[0].indices.len() / 3), (18, 6), "A01 18 角顶点/6 三角");
+        assert!(a1.parts[0].material.additive && !a1.parts[0].material.lighting);
+        assert!((model_max_extent(a1).unwrap() - 8.0).abs() < 1e-3, "A01 局部 ±8");
+        let m1 = a1.motion.as_ref().expect("oe080A01_motion_0.x");
+        assert!((m1.duration() - 0.200).abs() < 1e-4);
+        assert!((m1.peak_scalar() - 1.0).abs() < 1e-3, "A01 motion scale 峰值 1.0");
+        assert_eq!(r.textures.get("oe070u00.bmp").map(|s| (s.width, s.height)), Some((128, 128)));
+        // A02：同一 .mox 的不同网格（oe080A02_0.x ±8）与更长的 motion（0.333s，scale 峰值 2.0）。
+        let a2 = &r.fx_models[28];
+        assert_eq!(a2.parts[0].texture_key.as_deref(), Some("oe071u00.bmp"));
+        assert_eq!((a2.parts[0].vertices.len(), a2.parts[0].indices.len() / 3), (18, 6), "A02 18 角顶点/6 三角");
+        assert!(a2.parts[0].material.additive && !a2.parts[0].material.lighting);
+        assert!((model_max_extent(a2).unwrap() - 8.0).abs() < 1e-3, "A02 局部 ±8（load_static_x_animated 未按 Frame 缩放）");
+        let m2 = a2.motion.as_ref().expect("oe080A02_motion_0.x");
+        assert!((m2.duration() - 0.333).abs() < 1e-3, "A02 motion 0.333s：{}", m2.duration());
+        assert!((m2.peak_scalar() - 2.0).abs() < 1e-3, "A02 motion scale 峰值 2.0：{}", m2.peak_scalar());
+        assert_eq!(r.textures.get("oe071u00.bmp").map(|s| (s.width, s.height)), Some((128, 128)));
+        // A03 粒子 mox → 单 quad 展示近似：真实图集唯一帧 UV [0,0,.25,.25]、名义 2×2（±1）、真实贴图 oe900U00 64²。
+        let atlas = r.fx_we200_hit_atlas.as_ref().expect("oe080A03 真实粒子图集近似已构建");
+        assert_eq!(atlas.model, 29, "单 quad 模型下标 29");
+        assert!((atlas.stage.total() - 1.11).abs() < 1e-6);
+        assert_eq!((atlas.particle_fade_in, atlas.particle_hold, atlas.particle_fade_out), (0.0, 0.9, 0.1));
+        let aq = &r.fx_models[29];
+        assert_eq!(aq.parts.len(), 1);
+        assert_eq!(aq.parts[0].texture_key.as_deref(), Some("oe900u00.bmp"));
+        assert_eq!((aq.parts[0].vertices.len(), aq.parts[0].indices.len() / 3), (4, 2), "单 quad：4 顶点/2 三角");
+        assert!(aq.parts[0].material.additive && !aq.parts[0].material.lighting);
+        assert_eq!(r.textures.get("oe900u00.bmp").map(|s| (s.width, s.height)), Some((64, 64)));
+        let mut us = [f32::INFINITY; 2];
+        let mut ux = [f32::NEG_INFINITY; 2];
+        for v in &aq.parts[0].vertices {
+            us[0] = us[0].min(v.uv[0]);
+            us[1] = us[1].min(v.uv[1]);
+            ux[0] = ux[0].max(v.uv[0]);
+            ux[1] = ux[1].max(v.uv[1]);
+        }
+        assert_eq!((us, ux), ([0.0, 0.0], [0.25, 0.25]), "A03 唯一帧真实 UV 左上 1/4 格 [0,0,.25,.25]");
+        assert!((model_max_extent(aq).unwrap() - 1.0).abs() < 1e-6, "A03 名义 quad 2×2 → 局部 ±1");
+        assert!(atlas.spec_note.contains("[Particle]"), "{}", atlas.spec_note);
+        // info 明确接入 docs/233 与近似边界。
+        assert!(r.info.contains("docs/233 WE200"), "info 缺 docs/233 说明");
+        assert!(r.info.contains("EFSm2Nm #150") && r.info.contains("EFSm2Nm #80"), "info 应含真实符号→id 链");
+        assert!(r.info.contains("oe150A.tbl") && r.info.contains("oe080A.tbl"), "info 应含真实表名");
+        assert!(r.info.contains("单 billboard 展示近似"), "info 应明确标注 A03 近似");
+        // 既有 0x1002 说明未被改动（“其中 10 个绑定真实 *_motion_0.x”与旧层一致）。
+        assert!(r.info.contains("其中 10 个绑定真实 *_motion_0.x"), "旧 0x1002 motion 计数不应被 WE200 污染");
+    }
+
+    #[test]
+    fn we200_muzzle_plan_uses_real_fade_curve_motion_clock_and_orientation() {
+        let assets = Assets::open_default().expect("真实资产");
+        let r = SlgReal3d::load(&assets, 0x0111, false).expect("加载");
+        let at = [100.0, 200.0, -300.0];
+        let dir = [0.0, 0.0, 1.0];
+        let up = [0.0, 1.0, 0.0];
+        let slots = &r.fx_we200_muzzle;
+        // age 0（fade_in=0.066s 起点 alpha=0）→ 空；负/NaN/≥寿命 0.100s → 空。
+        assert!(we200_muzzle_plan(at, dir, up, 0.0, slots).is_empty(), "age 0 alpha=0");
+        assert!(we200_muzzle_plan(at, dir, up, -0.01, slots).is_empty());
+        assert!(we200_muzzle_plan(at, dir, up, f32::NAN, slots).is_empty());
+        assert!(we200_muzzle_plan(at, dir, up, 0.100, slots).is_empty(), "age=寿命 0.100 → 过期");
+        assert!(we200_muzzle_plan(at, dir, up, 5.0, slots).is_empty());
+        // age 0.033s：alpha=0.033/0.066=0.5；motion_t=Some(0.033)；真实尺度（矩阵行长=1.0，scale 由 motion 施加）。
+        let p = we200_muzzle_plan(at, dir, up, 0.033, slots);
+        assert_eq!(p.len(), 1, "只有 Effect0 一个真实网格段");
+        let d = &p[0];
+        assert_eq!(d.model, 26);
+        assert!((d.tint - 0.5).abs() < 1e-3, "fade_in 线性：alpha(0.033)=0.5，实际 {}", d.tint);
+        assert!((d.motion_t.unwrap() - 0.033).abs() < 1e-6, "motion 时钟 = age − start = 0.033s");
+        // 定向：局部 +Z → dir（火焰向前），+Y → up，+X = up×dir；平移 = at；真实 base_scale=1.0。
+        let fwd = d.world.transform_point([0.0, 0.0, 1.0]);
+        assert!((fwd[0] - at[0]).abs() < 1e-4 && (fwd[1] - at[1]).abs() < 1e-4 && (fwd[2] - (at[2] + 1.0)).abs() < 1e-4, "局部 +Z→dir：{fwd:?}");
+        let top = d.world.transform_point([0.0, 1.0, 0.0]);
+        assert!((top[0] - at[0]).abs() < 1e-5 && (top[1] - (at[1] + 1.0)).abs() < 1e-5 && (top[2] - at[2]).abs() < 1e-5, "局部 +Y→up：{top:?}");
+        let right = d.world.transform_point([1.0, 0.0, 0.0]);
+        assert!((right[0] - (at[0] + 1.0)).abs() < 1e-5 && (right[1] - at[1]).abs() < 1e-5 && (right[2] - at[2]).abs() < 1e-5, "局部 +X→up×dir=(1,0,0)：{right:?}");
+        // 斜向 dir/up：局部 +Z 仍映到单位 dir，+Y 映到去掉 dir 分量后的 up 方向（正交化）。
+        let dd = [0.6f32, 0.0, 0.8];
+        let o = fx_model_oriented_at(at, dd, up, 1.0);
+        let f2 = o.transform_point([0.0, 0.0, 1.0]);
+        assert!((f2[0] - (at[0] + 0.6)).abs() < 1e-4 && (f2[1] - at[1]).abs() < 1e-4 && (f2[2] - (at[2] + 0.8)).abs() < 1e-4, "{f2:?}");
+        let y2 = o.transform_point([0.0, 1.0, 0.0]);
+        assert!((y2[1] - (at[1] + 1.0)).abs() < 1e-4 && (y2[0] - at[0]).abs() < 1e-4 && (y2[2] - at[2]).abs() < 1e-4, "{y2:?}");
+        // age 0.09s（hold 0.001 后 fade_out 0.033 中）：alpha=(0.100−0.090)/0.033≈0.303；最后 0.01s 仍可见。
+        let late = we200_muzzle_plan(at, dir, up, 0.09, slots);
+        assert_eq!(late.len(), 1, "fade_out 内仍画");
+        assert!((late[0].tint - (0.100 - 0.090) / 0.033).abs() < 1e-3, "fade_out alpha，实际 {}", late[0].tint);
+        // up∥dir 退化回退不会崩（仍产生有限矩阵）。
+        let degenerate = fx_model_oriented_at(at, [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], 1.0);
+        for v in degenerate.transform_point([0.0, 0.0, 1.0]) {
+            assert!(v.is_finite());
+        }
+        // 空槽位（模型缺失）→ 不画该段。
+        assert!(we200_muzzle_plan(at, dir, up, 0.033, &[]).is_empty());
+    }
+
+    #[test]
+    fn we200_hit_plan_plays_real_three_stage_timeline_with_atlas_approximation() {
+        let assets = Assets::open_default().expect("真实资产");
+        let r = SlgReal3d::load(&assets, 0x0111, false).expect("加载");
+        let at = [-10.0, 20.0, 30.0];
+        let dir = [1.0, 0.0, 0.0];
+        let up = [0.0, 1.0, 0.0];
+        let cf = [0.0, 0.0, 1.0];
+        let slots = &r.fx_we200_hits;
+        let atlas = r.fx_we200_hit_atlas.as_ref();
+        let plan = |age: f32| we200_hit_plan(at, dir, up, age, slots, atlas, cf);
+        // 负/NaN/≥1.110s → 空。
+        assert!(plan(-0.001).is_empty());
+        assert!(plan(f32::NAN).is_empty());
+        assert!(plan(1.11).is_empty(), "命中总寿命 1.110s → 过期");
+        assert!(plan(3.0).is_empty());
+        // age 0：A01（start 0/fade_in 0 → alpha=1，motion_t=0）在画；A02 start=0.1 未开始；A03 外层 fade_in=.01 起点 alpha=0。
+        let p0 = plan(0.0);
+        assert_eq!(p0.len(), 1, "age 0 只有 oe080A01：{p0:?}");
+        assert_eq!(p0[0].model, 27);
+        assert!((p0[0].tint - 0.95).abs() < 1e-6, "tint = HIT_TINT(0.95)×alpha(1)");
+        assert_eq!(p0[0].motion_t, Some(0.0));
+        // age 0.005：A01 + A03（外层 alpha=0.005/0.01=0.5，内层 fade_in=0 → 1，单 billboard tint=0.5）。
+        let p5 = plan(0.005);
+        assert_eq!(p5.len(), 2, "A01 + A03：{p5:?}");
+        let a = p5.iter().find(|d| d.model == 29).expect("A03 atlas quad");
+        assert!((a.tint - 0.5).abs() < 1e-3, "A03 = 外层 alpha 0.5 × 内层 alpha 1 → tint {}", a.tint);
+        assert!(a.motion_t.is_none(), "图集层无 motion（单 quad）");
+        // age 0.05：A01（hold 中 alpha=1）+ A03（外层 1，内层 hold 1）→ 2。
+        let p50 = plan(0.05);
+        assert_eq!(p50.len(), 2);
+        assert!(p50.iter().any(|d| d.model == 27 && (d.tint - 0.95).abs() < 1e-6));
+        assert!(p50.iter().any(|d| d.model == 29 && (d.tint - 1.0).abs() < 1e-6));
+        // age 0.15：A01 fade_out（0.2−0.15)/0.1=0.5 → tint 0.475，motion_t 0.15；A02 fade_in (0.15−0.1)/0.1=0.5 → tint
+        // 0.475，motion_t 0.05（age−start）；A03 外层 1 × 内层 1 → 3 段全画。
+        let p15 = plan(0.15);
+        assert_eq!(p15.len(), 3, "A01+A02+A03 三段同播：{p15:?}");
+        let d1 = p15.iter().find(|d| d.model == 27).unwrap();
+        assert!((d1.tint - 0.475).abs() < 1e-4, "A01 fade_out 0.5×0.95：{}", d1.tint);
+        assert!((d1.motion_t.unwrap() - 0.15).abs() < 1e-6);
+        let d2 = p15.iter().find(|d| d.model == 28).unwrap();
+        assert!((d2.tint - 0.475).abs() < 1e-4, "A02 fade_in 0.5×0.95：{}", d2.tint);
+        assert!((d2.motion_t.unwrap() - 0.05).abs() < 1e-6, "A02 motion_t = age−start = 0.05");
+        assert!((d2.world.transform_point([0.0, 0.0, 1.0])[0] - (at[0] + 1.0)).abs() < 1e-4, "A02 沿弹体 dir 定向");
+        // age 0.25：A01 过期（>0.200）→ 无；A02 已过 hold（0.1 start+0.1 fade_in+0.01 hold=0.21）进入 fade_out：
+        // alpha=1−(0.25−0.21)/0.1=0.6 → tint 0.57，motion_t=0.15 保留；A03 外层 fade_out 进度
+        // (0.25−0.110)/1.0=0.14 → 0.86，内层 hold=1 → tint 0.86。
+        let p25 = plan(0.25);
+        assert_eq!(p25.len(), 2, "A02 + A03：{p25:?}");
+        assert!(p25.iter().all(|d| d.model != 27), "A01 已过期");
+        let d2b = p25.iter().find(|d| d.model == 28).unwrap();
+        assert!((d2b.tint - 0.57).abs() < 1e-3, "A02 fade_out alpha 0.6×0.95=0.57：{}", d2b.tint);
+        assert!((d2b.motion_t.unwrap() - 0.15).abs() < 1e-6, "A02 motion_t 夹在 duration 内由采样器处理（此处 0.15<0.333）");
+        let d3 = p25.iter().find(|d| d.model == 29).unwrap();
+        assert!((d3.tint - 0.86).abs() < 1e-3, "A03 外层 fade_out 0.86×内层 1：{}", d3.tint);
+        // age 0.5：只剩 A03（A02 0.31 后过期）；半尺寸 = 6 + (22−6)×(0.5/1.11) ≈ 13.207（世界单位），
+        // billboard 世界矩阵行 0/1 长度为半尺寸、相机 forward=[0,0,1] 时局部 +Z → -forward。
+        let p50b = plan(0.5);
+        assert_eq!(p50b.len(), 1, "age 0.5 仅 A03 粒子近似层：{p50b:?}");
+        let geo = &p50b[0];
+        assert_eq!(geo.model, 29);
+        let half = 6.0 + (22.0 - 6.0) * (0.5 / 1.11);
+        let row0 = [geo.world.rows[0][0], geo.world.rows[0][1], geo.world.rows[0][2]];
+        let l0 = (row0[0] * row0[0] + row0[1] * row0[1] + row0[2] * row0[2]).sqrt();
+        assert!((l0 - half).abs() < 1e-2, "A03 展示半尺寸应 {half:.3}，实际 {l0:.3}");
+        let z = geo.world.transform_point([0.0, 0.0, 1.0]);
+        // kill_billboard_world 约定：局部 +Z 行 = 相机 forward（quad 在局部 XY 平面内，法向 ±Z 无区别）。
+        assert!(
+            (z[2] - (at[2] + half)).abs() < 1e-2,
+            "billboard 世界矩阵 +Z 行沿相机 forward：z={}，期望 {}",
+            z[2],
+            at[2] + half
+        );
+        // 内层 [Particle] 寿命 1.0s（0+0.9+0.1）< 外层表寿命 1.110s：单 billboard 近似在 age≥1.0s 已不可见
+        // （真实原版靠后续发射的新粒子撑到外层寿命——这是本近似的边界，明确记录）。
+        assert!(plan(1.0).is_empty(), "单 billboard 内层寿命 1.0s → age≥1.0 不画（外层仍 0.11s）");
+        let p_late = plan(0.999);
+        assert_eq!(p_late.len(), 1, "寿命末尾仅剩 A03：{p_late:?}");
+        assert!(p_late[0].tint > 0.0 && p_late[0].tint < 0.02, "末尾应很暗：{}", p_late[0].tint);
+        // 内层 [Particle] 时序（fade_in 0/hold 0.9/fade_out 0.1）：0.95s → 0.5；1.0s → 0；外层仍 =1−age/1.11。
+        let at95 = atlas.unwrap().inner_alpha(0.95);
+        assert!((at95 - 0.5).abs() < 1e-6, "inner_alpha(0.95)=0.5：{at95}");
+        assert_eq!(atlas.unwrap().inner_alpha(1.0), 0.0);
+        assert_eq!(atlas.unwrap().inner_alpha(0.45), 1.0);
+        let p95 = plan(0.95);
+        let t95 = p95.iter().find(|d| d.model == 29).unwrap().tint;
+        let outer95 = 1.0 - (0.95 - 0.11) / 1.0;
+        assert!((t95 - outer95 * 0.5).abs() < 1e-3, "0.95s：外层 {outer95}×内层 0.5，实际 {t95}");
+        // 空槽位/None atlas → 不画（不会崩）。
+        assert!(we200_hit_plan(at, dir, up, 0.15, &[], None, cf).is_empty());
+    }
+
+    #[test]
+    fn we200_draw_layer_is_additive_only_and_empty_inputs_keep_old_plan_bit_identical() {
+        let assets = Assets::open_default().expect("真实资产");
+        let r = SlgReal3d::load(&assets, 0x0111, false).expect("加载");
+        // 无任何输入：旧规划入口/完整入口都空；plan_we200_draws 空 → 不改变旧 draw。
+        assert!(r.plan_effect_draws(&[]).is_empty());
+        assert!(r.plan_effect_draws_with_kills(&[], &[]).is_empty());
+        assert!(r.plan_effect_draws_full(&[], &[], &[]).is_empty());
+        assert!(r.plan_we200_draws(&[], [0.0, 0.0, 1.0]).is_empty());
+        // 仅 WE200 输入：只产出 WE200 模型（26..29），与 0x1002 的 plan 相同 base（空）。
+        let base = r.plan_effect_draws_with_kills(&[], &[]);
+        let mz = We200FxState {
+            kind: We200FxKind::Muzzle,
+            at: [1.0, 2.0, 3.0],
+            dir: [0.0, 0.0, 1.0],
+            up: [0.0, 1.0, 0.0],
+            age: 0.033,
+            seq: 0,
+            barrel: 0,
+            shot_id: 1,
+            born_frame: 1579,
+        };
+        let hit = We200FxState {
+            kind: We200FxKind::Hit,
+            at: [10.0, 20.0, 30.0],
+            dir: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            age: 0.15,
+            seq: 0,
+            barrel: 0,
+            shot_id: 1,
+            born_frame: 1678,
+        };
+        let only_m = r.plan_effect_draws_full(&[], &[], std::slice::from_ref(&mz));
+        assert_eq!(only_m.len(), 1);
+        assert_eq!(only_m[0].model, 26);
+        let only_h = r.plan_effect_draws_full(&[], &[], std::slice::from_ref(&hit));
+        assert_eq!(only_h.len(), 3, "age 0.15 → A01+A02+A03");
+        assert_eq!(only_h.iter().map(|d| d.model).collect::<Vec<_>>(), vec![27, 28, 29]);
+        let both = r.plan_effect_draws_full(&[], &[], &[mz.clone(), hit.clone()]);
+        assert_eq!(both.len(), 4);
+        assert!(base.is_empty());
+        // 过期输入（age≥寿命）→ 0（与空输入等价）。
+        let mut old = hit.clone();
+        old.age = 1.11;
+        assert!(r.plan_we200_draws(&[old], [0.0, 0.0, 1.0]).is_empty());
+        let mut oldm = mz.clone();
+        oldm.age = 0.1;
+        assert!(r.plan_we200_draws(&[oldm], [0.0, 0.0, 1.0]).is_empty());
     }
 }

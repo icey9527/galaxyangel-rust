@@ -3070,6 +3070,25 @@ fn m2approach_we200_real_ballistics_uses_real_sphere_damages_315_and_kills_by_ac
     );
     assert_eq!(snap.we200_expired_max_age, 0, "3500/2000=1.75s < 3.0s → 正常不会先到寿命");
     assert_eq!(snap.we200_active_shots, 0, "收局时无在飞弹");
+    // docs/233：WE200 真实 CEffect 事件记账 —— 每次 FIRE 发弹成功 = 1 个枪口 CEffect，每次 HIT = 1 个命中 CEffect。
+    assert_eq!(
+        snap.we200_fx_muzzle_spawns, snap.we200_shots_spawned,
+        "每次 WE200 FIRE 成功恰好 spawn 1 个枪口 CEffect（oe150A01）：{} vs {}",
+        snap.we200_fx_muzzle_spawns, snap.we200_shots_spawned
+    );
+    assert_eq!(
+        snap.we200_fx_hit_spawns, snap.we200_hits,
+        "每次 WE200 HIT 恰好 spawn 1 个命中 CEffect（oe080A01..03）：{} vs {}",
+        snap.we200_fx_hit_spawns, snap.we200_hits
+    );
+    let first_fire = snap.we200_fx_first_fire_frame.expect("应有首次 WE200 FIRE 帧");
+    let first_hit = snap.we200_fx_first_hit_frame.expect("应有首次 WE200 HIT 帧");
+    assert!(first_hit > first_fire, "首 HIT 应晚于首 FIRE（真实弹体飞行）：first_fire={first_fire} first_hit={first_hit}");
+    assert_eq!(
+        (snap.we200_fx_muzzle_active, snap.we200_fx_hit_active),
+        (0, 0),
+        "收局时超过真实表寿命（枪口 0.100s / 命中 1.110s）的 FX 实例应已清空"
+    );
     // 击杀者：按实际命中路径（WE200 真实普通链 或 0x1002 bridge 收尾）——只允许这两者，且 HP 账本闭合。
     let killer = snap.we200_killed_by.expect("目标已阵亡 → 必有击杀者归因");
     assert!(matches!(killer, "WE200" | "0x1002"), "killer={killer}");
@@ -3148,7 +3167,10 @@ fn m2approach_we200_real_ballistics_uses_real_sphere_damages_315_and_kills_by_ac
         "A+964=0.50",
         "非原版 CShot 几何碰撞",
         "线段-目标包围球",
-        "未做开火/命中CEffect/SE、回SP",
+        "开火/命中 CEffect+SE 已接",
+        "docs/233",
+        "muzzle=真实 oe150A01（0.100s）",
+        "未做回SP",
         "不是WE200机关炮",
         "killed_by=Some(\"",
         "非原版748B CShot",
