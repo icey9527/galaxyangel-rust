@@ -3229,6 +3229,12 @@ fn m2gunfight_real_run_we200_only_kills_times_30000_with_real_reengage_cycles() 
     assert_eq!(wipe.task_state, 0, "任务从状态 0 APPROACH 起跑");
     assert_eq!(wipe.target_hp, 30000);
     assert_eq!((wipe.bridge_calls, wipe.bridge_fired, wipe.beam_shots), (0, false, 0));
+    // docs/235：未击毁前无 WE200 击毁爆炸状态（旧 m2approach/默认局也不会因本功能产生输入）。
+    assert!(wipe.we200_kill_fx_frame.is_none());
+    assert!(wipe.we200_kill_fx_age.is_none());
+    assert!(!wipe.we200_kill_fx_active);
+    assert!(wipe.we200_kill_fx_world.is_none());
+    assert!(scene.kill_fx_states().is_empty(), "尚未击毁 → 无 kill FX 输入");
     let setup_logs = scene.logs();
     assert!(
         setup_logs.iter().any(|l| {
@@ -3253,6 +3259,7 @@ fn m2gunfight_real_run_we200_only_kills_times_30000_with_real_reengage_cycles() 
     assert!(summary0.contains("beam_shots=0"), "{summary0}");
     assert!(summary0.contains("dmg=315/发"), "{summary0}");
     assert!(summary0.contains("ou36A.mox") && summary0.contains("radius=166.4759"), "{summary0}");
+    assert!(!summary0.contains("[SLG-WE200-KILLFX-SUMMARY]"), "尚未击毁不得声称触发击毁爆炸：{summary0}");
 
     scene.handle(InputEvent::Confirm);
     assert!(!scene.awaiting_order(), "Confirm 放行 tick");
@@ -3280,6 +3287,18 @@ fn m2gunfight_real_run_we200_only_kills_times_30000_with_real_reengage_cycles() 
     let mut outcome: Option<SlgOutcome> = None;
     let mut kill_frame: Option<u32> = None;
     let mut finish_frame: Option<u32> = None;
+    // docs/235：WE200 击毁 → 真实 oe050A 击毁爆炸（只此一次，锚点=MU201 阵亡时真实世界矩阵）。
+    let mut killfx_trigger_logs = 0u32;
+    let mut killfx_trigger_line = String::new();
+    let mut killfx_active_frames = 0u32;
+    let mut killfx_first_age: Option<f32> = None;
+    let mut killfx_a01a02_shot: Option<(u32, f32)> = None; // 第一次 age≥0.095（+6 tick，A01 峰值）
+    let mut killfx_early_shot: Option<(u32, f32)> = None; // 第一次 age≥0.19（+12 tick，A02+首粒）
+    let mut killfx_mid_shot: Option<(u32, f32)> = None; // 第一次 age≥0.99（+60 tick，A03 8 粒）
+    let mut killfx_late_shot: Option<(u32, f32)> = None; // 第一次 age≥1.84（+111 tick，尾段）
+    let mut killfx_natural_end_age: Option<f32> = None;
+    let mut killfx_finish_age: Option<f32> = None;
+    let mut killfx_end_state_checked = false;
     while frames < 9000 {
         let fuel_t = scene.unit("MU101").unwrap().fuel;
         let hp_before = scene.unit("MU201").unwrap().hp;
@@ -3313,6 +3332,10 @@ fn m2gunfight_real_run_we200_only_kills_times_30000_with_real_reengage_cycles() 
             if l.contains("m2gunfight 回转：state2→state0") {
                 saw_reengage_log = true;
                 reengage_logs += 1;
+            }
+            if l.starts_with("[SLG-WE200-KILLFX") && l.contains("TRIGGER：") {
+                killfx_trigger_logs += 1;
+                killfx_trigger_line = l.clone();
             }
             // 只禁止真正的 bridge 调用/光束发射日志（KILL 文案里的“不是 0x1002 debug bridge 顶替”是归因声明，不算调用）。
             assert!(
@@ -3419,6 +3442,111 @@ fn m2gunfight_real_run_we200_only_kills_times_30000_with_real_reengage_cycles() 
             assert!(!snap.target_alive, "收尾夹具只在目标阵亡后");
             assert_eq!(snap.we200_killed_by, Some("WE200"));
             finish_frame = Some(frames);
+            killfx_finish_age = snap.target_died_age;
+        }
+        // ---- docs/235：WE200 击毁 → 真实 oe050A 击毁爆炸（仅此一次；锚点=MU201 阵亡时真实世界矩阵）----
+        let killfx_states = scene.kill_fx_states();
+        if snap.target_alive {
+            assert!(killfx_states.is_empty(), "f={frames}: 目标仍存活 → 不得出现 oe050A 击毁爆炸输入");
+            assert!(
+                snap.we200_kill_fx_frame.is_none() && !snap.we200_kill_fx_active,
+                "f={frames}: 目标仍存活 → 无 WE200 击毁爆炸状态"
+            );
+        } else {
+            let died_age = snap.target_died_age.expect("阵亡后必有 target_died_age");
+            let kf_world = snap.we200_kill_fx_world.expect("阵亡后必有 MU201 世界矩阵快照");
+            let kf_frame = snap.we200_kill_fx_frame.expect("阵亡后必有击毁爆炸触发帧");
+            let kf_age = snap.we200_kill_fx_age.expect("阵亡后必有击毁爆炸 age");
+            assert_eq!(
+                Some(kf_frame),
+                kill_frame.map(u64::from),
+                "f={frames}: 击毁爆炸触发帧 = MU201 阵亡帧（最后 HIT）"
+            );
+            assert!(
+                (kf_age - died_age).abs() < 2e-4,
+                "f={frames}: kill FX age({kf_age}) = 目标阵亡后秒数({died_age})"
+            );
+            // MU201 真实 au 帧 ENEMY01 世界矩阵（docs/229）：位置 (-11300,600,6000) + yaw 朝向；由 real3d 实例读出。
+            let want_rows: [f32; 16] = [
+                -0.873772, 0.0, -0.486335, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.486335, 0.0, -0.873772, 0.0,
+                -11300.0, 600.0, 6000.0, 1.0,
+            ];
+            for (i, (got, want)) in kf_world.iter().zip(want_rows.iter()).enumerate() {
+                assert!(
+                    (got - want).abs() < 2e-2,
+                    "f={frames}: MU201 世界矩阵[{i}]={got} vs {want}"
+                );
+            }
+            let u201 = scene.unit("MU201").unwrap();
+            for c in 0..3 {
+                assert!(
+                    (kf_world[12 + c] - u201.pos[c]).abs() < 1e-3,
+                    "f={frames}: 锚点平移 = MU201 阵亡时真实位置[{c}]"
+                );
+                assert!(
+                    (kf_world[12 + c] - snap.target_pos[c]).abs() < 1e-3,
+                    "f={frames}: 锚点 = 目标 au 帧位置"
+                );
+            }
+            if died_age < 2.41 - 1e-4 {
+                assert!(
+                    snap.we200_kill_fx_active,
+                    "f={frames}: age={died_age:.4}s < 2.41s → 击毁爆炸仍 active"
+                );
+                assert_eq!(
+                    killfx_states.len(),
+                    1,
+                    "f={frames}: 恰好一条 oe050A 输入（只触发一次，不随每次 HIT/已死目标重复）"
+                );
+                let k = &killfx_states[0];
+                assert_eq!(k.target_id, "MU201");
+                assert_eq!(k.kill_seq, 0, "m2gunfight 无 0x1002 kill 记录 → kill_seq=0");
+                assert_eq!(
+                    k.anchor_world,
+                    Some(kf_world),
+                    "f={frames}: KillFxState.anchor_world = MU201 阵亡时真实世界矩阵（位置+朝向）"
+                );
+                assert!(
+                    (k.age - died_age).abs() < 1e-4,
+                    "f={frames}: age=battle_elapsed−killed_at=阵亡后秒数"
+                );
+                assert!(
+                    (k.killed_at - (snap.battle_elapsed - died_age)).abs() < 1e-3,
+                    "killed_at = 阵亡 tick 的 battle_elapsed"
+                );
+                assert!(k.age < 2.41, "只有真实总寿命 2.41s 内的输入");
+                killfx_active_frames += 1;
+                if killfx_first_age.is_none() {
+                    killfx_first_age = Some(k.age);
+                }
+                if killfx_a01a02_shot.is_none() && k.age >= 0.095 {
+                    killfx_a01a02_shot = Some((frames, k.age));
+                }
+                if killfx_early_shot.is_none() && k.age >= 0.19 {
+                    killfx_early_shot = Some((frames, k.age));
+                }
+                if killfx_mid_shot.is_none() && k.age >= 0.99 {
+                    killfx_mid_shot = Some((frames, k.age));
+                }
+                if killfx_late_shot.is_none() && k.age >= 1.84 {
+                    killfx_late_shot = Some((frames, k.age));
+                }
+            } else {
+                if killfx_natural_end_age.is_none() {
+                    killfx_natural_end_age = Some(died_age);
+                }
+                assert!(
+                    !snap.we200_kill_fx_active,
+                    "f={frames}: age={died_age:.4}s ≥ 2.41s → 击毁爆炸按真实寿命自然结束"
+                );
+                assert!(
+                    killfx_states.is_empty(),
+                    "f={frames}: 超过真实表总寿命 2.41s → 不再提交 oe050A draw 输入"
+                );
+                killfx_end_state_checked = true;
+            }
         }
         assert_eq!(snap.we200_fx_muzzle_spawns, snap.we200_shots_spawned, "每个 FIRE 恰好 spawn 1 个枪口 CEffect");
         assert_eq!(snap.we200_fx_hit_spawns, snap.we200_hits, "每个 HIT 恰好 spawn 1 个命中 CEffect");
@@ -3502,8 +3630,79 @@ fn m2gunfight_real_run_we200_only_kills_times_30000_with_real_reengage_cycles() 
     assert!(snap.finish_done, "收尾夹具已执行");
     let kf = kill_frame.expect("kill frame");
     let ff = finish_frame.expect("finish frame");
-    assert!(ff >= kf + 90, "收尾夹具在目标阵亡后约 1.6s（≈96 tick）：kill={kf} finish={ff}");
-    assert!((ff - kf) as f32 * dt <= 1.6 + 0.30, "收尾夹具不得早于 1.6s 过多：{}s", (ff - kf) as f32 * dt);
+    // docs/235：m2gunfight 收尾夹具延后到阵亡后 3.0s（> 真实 oe050A 总寿命 2.41s）→ 爆炸自然播满后才 GameOver。
+    assert!(ff >= kf + 180, "收尾夹具在目标阵亡后 3.0s（≈180 tick）：kill={kf} finish={ff}");
+    let finish_age = killfx_finish_age.expect("finish 时有 target_died_age");
+    assert!(
+        finish_age >= 3.0 && finish_age <= 3.0 + 0.10,
+        "收尾时阵亡后秒数≈3.0s（实际 {finish_age}s）"
+    );
+    assert!(
+        (ff - kf) as f32 * dt <= 3.0 + 0.30,
+        "收尾夹具不得早于 3.0s 过多：{}s",
+        (ff - kf) as f32 * dt
+    );
+    // docs/235：真实 oe050A 击毁爆炸只触发一次、各阶段按真实 age 到时、按 2.41s 寿命自然结束（GameOver 前）。
+    assert_eq!(
+        killfx_trigger_logs, 1,
+        "恰好一条 [SLG-WE200-KILLFX] TRIGGER 日志（不是每 HIT 触发）"
+    );
+    for key in [
+        "[SLG-WE200-KILLFX t=",
+        "TRIGGER：MU201 被 WE200 普通机关炮命中击毁（HP 75→0",
+        "oe050A.tbl",
+        "Effect0 oe050A01.mox",
+        "Effect1 oe050A02.mox",
+        "Effect2 oe050A03.mox",
+        "2.410s",
+        "pos=(-11300.000,600.000,6000.000)",
+        "-0.873772",
+        "-0.486335",
+        "仅此一次",
+        "无 0x1002 bridge/step_beam_unit/oe130/oe521/SE20/SE21",
+    ] {
+        assert!(
+            killfx_trigger_line.contains(key),
+            "KILLFX TRIGGER 日志缺少 {key}：{killfx_trigger_line}"
+        );
+    }
+    assert_eq!(killfx_first_age.expect("kill tick age"), 0.0, "阵亡当 tick 即写入（age=0）");
+    assert!(
+        killfx_active_frames >= 140,
+        "oe050A 状态在阵亡后存活约 2.41s（≈145 tick，实际 {killfx_active_frames}）"
+    );
+    let (f11, a11) = killfx_a01a02_shot.expect("A01/A02 真实网格期（+6 tick）");
+    let (f12, a12) = killfx_early_shot.expect("A02+首粒（+12 tick）");
+    let (f13, a13) = killfx_mid_shot.expect("A03 8 粒（+60 tick）");
+    let (f14, a14) = killfx_late_shot.expect("A03 尾段（+111 tick）");
+    assert_eq!(
+        (f11 - kf, f12 - kf, f13 - kf, f14 - kf),
+        (6, 12, 60, 111),
+        "阶段时点 = kill+6/+12/+60/+111 tick（即 age≈0.10/0.20/1.00/1.85s）"
+    );
+    assert!(
+        (a11 - 0.10).abs() < 0.005 && a11 < 0.133,
+        "A01 峰值截图 age={a11} 在真实 0.133s 寿命内"
+    );
+    assert!(
+        (a12 - 0.20).abs() < 0.005 && a12 < 0.400,
+        "A02 早期截图 age={a12} 在真实 0.400s 寿命内"
+    );
+    assert!((a13 - 1.0).abs() < 0.005, "A03 中段 age={a13}（外层 hold 内、稳态 8 粒）");
+    assert!(
+        (a14 - 1.85).abs() < 0.005 && a14 < 2.41,
+        "A03 尾段 age={a14}（<2.41s 寿命、外层淡出）"
+    );
+    assert!(killfx_end_state_checked, "熬到 2.41s 之后应观察到 kill_fx_states() 自然为空");
+    let natural_end = killfx_natural_end_age.expect("自然结束 age");
+    assert!(
+        natural_end >= 2.41 && natural_end < 2.41 + 1.0 / 60.0 + 1e-3,
+        "自然结束发生在 2.41s 后下一 tick：{natural_end}"
+    );
+    assert!(
+        killfx_finish_age.expect("finish age") >= 3.0,
+        "收尾夹具（GameOver）晚于 oe050A 真实总寿命 2.41s"
+    );
     assert!(frames < 9000, "整局帧数应在 9000 内：{frames}");
     // ---- 速度/无瞬移上界 ----
     assert!(max_s <= 650.0 + 200.0 * dt + 1e-3, "max_s={max_s}");
@@ -3545,15 +3744,24 @@ fn m2gunfight_real_run_we200_only_kills_times_30000_with_real_reengage_cycles() 
         "ou36A.mox",
         "radius=166.4759",
         "无 0x1002 特殊束/debug bridge/step_beam_unit",
+        "[SLG-WE200-KILLFX-SUMMARY] m2gunfight",
+        "oe050A.tbl",
+        "oe050A01.mox",
+        "oe050A02.mox",
+        "oe050A03.mox",
+        "总寿命 2.410s",
+        "pos=(-11300.000,600.000,6000.000)",
+        "killer=WE200",
     ] {
         assert!(summary.contains(key), "m2gunfight 摘要缺少 {key}：\n{summary}");
     }
+    assert!(summary.contains(&format!("触发 f={kf} ")), "摘要触发帧 = 阵亡帧 {kf}：\n{summary}");
     assert!(summary.contains(&format!("reengage_count(state2→0)={}", snap.reengage_count)), "{summary}");
     assert!(summary.contains(&format!("shots_spawned={} ", snap.we200_shots_spawned)), "{summary}");
     assert!(summary.contains(&format!("would_fire={}", snap.we200_would_fire)), "{summary}");
     assert!(summary.contains(&format!("ammo_fuel={}", snap.we200_ammo_fuel)), "{summary}");
     eprintln!(
-        "[M2GUNFIGHT-TEST] frames={frames} would_fire={} fired={} rejected_fuel={} hits={} formula={} hp_applied={} fuel 10000→{} (mile={} ammo={} blocks={} odo={:.2}) entries(state1={},state2={}) reengage={} kill_frame={kf} finish_frame={ff} bridge_calls={} beam_shots={} killer={:?} transitions={transitions:?}",
+        "[M2GUNFIGHT-TEST] frames={frames} would_fire={} fired={} rejected_fuel={} hits={} formula={} hp_applied={} fuel 10000→{} (mile={} ammo={} blocks={} odo={:.2}) entries(state1={},state2={}) reengage={} kill_frame={kf} finish_frame={ff} bridge_calls={} beam_shots={} killer={:?} killfx(trigger_f={kf},active_frames={killfx_active_frames},end_age={natural_end:.4},shots=+6/+12/+60/+111,age={a11:.3}/{a12:.3}/{a13:.3}/{a14:.3}) transitions={transitions:?}",
         snap.we200_would_fire,
         snap.we200_shots_spawned,
         snap.we200_rejected_fuel,

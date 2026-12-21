@@ -636,6 +636,12 @@ pub(super) struct KillFxState {
     /// 击杀时刻（真实 `kill_fx_at` = `battle_elapsed` 秒；参与粒子随机种子哈希，
     /// 与 `age` 不同——它不随帧变化，所以同一击毁每帧算出的种子恒定）。
     pub killed_at: f32,
+    /// docs/235：m2gunfight 的 WE200 击毁用**阵亡当 tick 的真实 MU201 世界矩阵**（行主序 16 float，
+    /// 行向量约定：前三行 3×3 = 朝向，`rows[3][0..3]` = 世界平移）。`Some` 时锚点直接取
+    /// `rows[12..15]`，A01/A02 网格（真实三交叉 quad）继承该 3×3 朝向；A03 发射器是真实世界空间
+    /// （`[Emitter] #13 local_space=0`）+ 相机向 billboard，偏移不乘目标朝向（与 docs/226 一致）。
+    /// `None` = 既有 0x1002 路径：仍按 `target_id` 的 3D 实例平移锚定、朝向恒等（逐位不变）。
+    pub anchor_world: Option<[f32; 16]>,
 }
 
 /// docs/233：WE200 一条真实枪口/命中 CEffect 的**可视输入**（纯数据；由 `SlgScene` 的
@@ -1452,6 +1458,34 @@ fn kill_plan_with_fireball(
     view_zoom: f32,
     seed: u64,
 ) -> Vec<FxDrawCpu> {
+    kill_plan_with_fireball_anchored(
+        at,
+        None,
+        age,
+        kill_slots,
+        fireball,
+        camera_forward,
+        view_zoom,
+        seed,
+    )
+}
+
+/// docs/235：`kill_plan_with_fireball` + 可选的**真实目标世界朝向**（行主序 3×3；`None` = 既有
+/// 0x1002 路径的恒等朝向，结果与 docs/226 逐位一致）。m2gunfight 把 MU201 阵亡当 tick 的真实
+/// 世界矩阵 `rows[0..3][0..3]` 传进来：A01/A02 的三交叉 quad 世界矩阵线性部分 = `scale × R`
+/// （平移仍是真实锚点 `at`，motion 仍由 `fx_motion_world` 乘在左侧，计时/alpha 不变）。
+/// A03 粒子是真实世界空间发射器（`[Emitter] #13 local_space=0`）+ 相机向 billboard，偏移/quad
+/// 不乘目标朝向——与 docs/226 的静止多粒子近似完全一致。
+fn kill_plan_with_fireball_anchored(
+    at: [f32; 3],
+    anchor_rot: Option<[[f32; 3]; 3]>,
+    age: f32,
+    kill_slots: &[FxHitSlot],
+    fireball: Option<&FxKillFireball>,
+    camera_forward: [f32; 3],
+    view_zoom: f32,
+    seed: u64,
+) -> Vec<FxDrawCpu> {
     if !age.is_finite() || age < 0.0 || kill_slots.is_empty() {
         return Vec::new();
     }
@@ -1478,9 +1512,19 @@ fn kill_plan_with_fireball(
         } else {
             (slot.base_scale * zoom, None)
         };
+        let world = match anchor_rot {
+            Some(rot) if rot.iter().flatten().all(|v| v.is_finite()) => {
+                let mut m = fx_model_at(at, scale);
+                for r in 0..3 {
+                    m.rows[r] = [rot[r][0] * scale, rot[r][1] * scale, rot[r][2] * scale, 0.0];
+                }
+                m
+            }
+            _ => fx_model_at(at, scale),
+        };
         out.push(FxDrawCpu {
             model,
-            world: fx_model_at(at, scale),
+            world,
             tint: FX_KILL_MESH_TINT * alpha,
             motion_t,
         });
@@ -1601,6 +1645,10 @@ pub(super) struct SlgReal3d {
     /// docs/233：最近一帧 WE200 CEffect 实际提交的 mesh draw 数（日志/诊断；默认局恒 0）。
     #[allow(dead_code)]
     pub(super) fx_we200_draws_last: usize,
+    /// docs/235：最近一帧 m2gunfight 的 WE200 击毁真实 `oe050A` 爆炸实际提交的 mesh draw 数
+    /// （仅 `anchor_world=Some` 的 gunfight 条目；默认局/旧 0x1002 路径恒 0）。
+    #[allow(dead_code)]
+    pub(super) fx_gunfight_kill_draws_last: usize,
     fx_gpu_models: Vec<ModelGpu>,
     /// 最近一帧实际提交的 effect mesh draw 数（诊断用）。
     #[allow(dead_code)]
@@ -3572,6 +3620,7 @@ impl SlgReal3d {
             fx_we200_hits,
             fx_we200_hit_atlas,
             fx_we200_draws_last: 0,
+            fx_gunfight_kill_draws_last: 0,
             fx_gpu_models: Vec::new(),
             fx_draws_last: 0,
             fx_view_zoom: 1.0,
@@ -3973,6 +4022,52 @@ impl SlgReal3d {
         let pitch = -fwd[1].asin();
         self.set_framing_cameras(yaw, pitch, dist, at);
         Some((eye, at, dist))
+    }
+
+    /// docs/235：m2gunfight 的 WE200 击毁 `oe050A` 爆炸截图专用观测机位（仅 debug 取景；仅 4 个
+    /// 时点窗口生效，下一 tick 自动恢复标准过肩/追尾机位）。只改相机，不移动爆炸锚点、不改朝向
+    /// 计算/真实计时/资产尺度。
+    /// * `eye = anchor − dir·back + right·side + up·lift`（`right = up×dir`；`dir` 指向 anchor）。
+    /// * `look = anchor + [0,1,0]·look_shift`：`look_shift>0` 时锚点落在画面中心**下方**，把整团
+    ///   爆炸放进 HUD 顶栏（y≈58..158）与底栏（y≈425..480）之间的安全区。
+    /// 返回 `Some((eye, look, dist))`；退化输入 → None（不改相机）。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn debug_frame_killfx_closeup(
+        &mut self,
+        anchor: [f32; 3],
+        dir: [f32; 3],
+        up: [f32; 3],
+        back: f32,
+        side: f32,
+        lift: f32,
+        look_shift: f32,
+    ) -> Option<([f32; 3], [f32; 3], f32)> {
+        if !anchor.iter().all(|x| x.is_finite())
+            || len3(dir) < 1e-6
+            || !back.is_finite()
+            || back <= 1e-3
+        {
+            return None;
+        }
+        let d = norm3(dir);
+        let upright = if len3(up) > 1e-6 { norm3(up) } else { [0.0, 1.0, 0.0] };
+        let right = norm3(cross3(upright, d));
+        let eye = [
+            anchor[0] - d[0] * back + right[0] * side + upright[0] * lift,
+            anchor[1] - d[1] * back + right[1] * side + upright[1] * lift,
+            anchor[2] - d[2] * back + right[2] * side + upright[2] * lift,
+        ];
+        let look = [anchor[0], anchor[1] + look_shift, anchor[2]];
+        let mut fwd = [look[0] - eye[0], look[1] - eye[1], look[2] - eye[2]];
+        let dist = len3(fwd);
+        if !(dist.is_finite() && dist > 1e-3) {
+            return None;
+        }
+        fwd = [fwd[0] / dist, fwd[1] / dist, fwd[2] / dist];
+        let yaw = fwd[0].atan2(fwd[2]);
+        let pitch = -fwd[1].asin();
+        self.set_framing_cameras(yaw, pitch, dist, look);
+        Some((eye, look, dist))
     }
 
     /// 把 cam1/cam2 都设成同一观测机位并重建相机（不翻 `cam2_active`；仅 debug 取景）。
@@ -4596,6 +4691,47 @@ impl SlgReal3d {
         self.plan_effect_draws_full(fx, kills, &[])
     }
 
+    /// docs/224/226/235：把 [`KillFxState`] 列表变成真实 `oe050A` 击毁爆炸 draw（A01/A02 真实
+    /// 网格+motion + A03 真实粒子发射器近似）。`anchor_world=Some(rows)` 的条目（仅 m2gunfight 的
+    /// WE200 击毁）以该真实世界矩阵平移为锚点、3×3 朝向为 A01/A02 网格朝向；`anchor_world=None`
+    /// （既有 0x1002 路径）仍按 `target_id` 的 3D 实例平移、恒等朝向 —— 与 docs/224/226 逐位一致。
+    fn plan_kill_draws(
+        &self,
+        kills: &[KillFxState],
+        camera_forward: [f32; 3],
+        zoom: f32,
+    ) -> Vec<FxDrawCpu> {
+        let mut out = Vec::new();
+        for k in kills {
+            let (at, anchor_rot) = match k.anchor_world {
+                Some(rows) => (
+                    [rows[12], rows[13], rows[14]],
+                    Some([
+                        [rows[0], rows[1], rows[2]],
+                        [rows[4], rows[5], rows[6]],
+                        [rows[8], rows[9], rows[10]],
+                    ]),
+                ),
+                None => match self.instance_translation(&k.target_id) {
+                    Some(at) => (at, None),
+                    None => continue,
+                },
+            };
+            let seed = kill_fx_seed(&k.target_id, k.kill_seq, k.killed_at);
+            out.extend(kill_plan_with_fireball_anchored(
+                at,
+                anchor_rot,
+                k.age,
+                &self.fx_kills,
+                self.fx_kill_fireball.as_ref(),
+                camera_forward,
+                zoom,
+                seed,
+            ));
+        }
+        out
+    }
+
     /// docs/233：0x1002 层（束/命中/击毁）+ WE200 层（枪口/命中）合并的完整绘制计划。
     /// WE200 层追加在最后（独立模型、独立计时；不与旧 FX 共用任何状态）。
     fn plan_effect_draws_full(
@@ -4693,21 +4829,7 @@ impl SlgReal3d {
         // 宽景倍率 `zoom` 传进 `kill_plan_with_fireball`：A01/A02 网格围绕真实锚点放大线性部分
         // （不移动锚点、不改计时）；A03 粒子的 quad 与随机偏移**同乘 zoom**（围绕效果原点缩放，
         // 保持 quad:半径=2:1）。粒子随机种子 = 目标 id + 击毁序号 + 击杀时刻的稳定哈希。
-        for k in kills {
-            let Some(at) = self.instance_translation(&k.target_id) else {
-                continue;
-            };
-            let seed = kill_fx_seed(&k.target_id, k.kill_seq, k.killed_at);
-            out.extend(kill_plan_with_fireball(
-                at,
-                k.age,
-                &self.fx_kills,
-                self.fx_kill_fireball.as_ref(),
-                camera_forward,
-                zoom,
-                seed,
-            ));
-        }
+        out.extend(self.plan_kill_draws(kills, camera_forward, zoom));
         // docs/233：WE200 普通机关炮真实 CEffect 层（只有 WE200 FIRE/HIT 输入才非空）。
         out.extend(self.plan_we200_draws(we200, camera_forward));
         out
@@ -4796,6 +4918,35 @@ impl SlgReal3d {
         };
         let mut drawn = 0usize;
         let mut we200_drawn = 0usize;
+        // docs/235：把本帧 gunfight 的 WE200 击毁 oe050A 层实际提交的 draw 单独计数（只读规划，
+        // 不改变 base_plan 的提交顺序/结果）。仅 `anchor_world=Some` 的条目属于该层。
+        let mut gunfight_kill_drawn = 0usize;
+        if self.uploaded {
+            let gf_kills: Vec<KillFxState> = kills
+                .iter()
+                .filter(|k| k.anchor_world.is_some())
+                .cloned()
+                .collect();
+            if !gf_kills.is_empty() {
+                let rig = *self.active_rig();
+                let camera_forward = forward_from_ypr(rig.yaw, rig.pitch);
+                let plan = self.plan_kill_draws(&gf_kills, camera_forward, self.fx_view_zoom);
+                for d in &plan {
+                    let Some(model) = self.fx_gpu_models.get(d.model) else {
+                        continue;
+                    };
+                    for part in &model.parts {
+                        let textured = part
+                            .texture_key
+                            .as_ref()
+                            .is_some_and(|k| self.gpu_textures.contains_key(k));
+                        if textured {
+                            gunfight_kill_drawn += 1;
+                        }
+                    }
+                }
+            }
+        }
         for (is_we200, plan) in [(false, &base_plan), (true, &we200_plan)] {
             for d in plan {
                 let Some(model) = self.fx_gpu_models.get(d.model) else {
@@ -4834,6 +4985,7 @@ impl SlgReal3d {
         }
         self.fx_draws_last = drawn;
         self.fx_we200_draws_last = we200_drawn;
+        self.fx_gunfight_kill_draws_last = gunfight_kill_drawn;
         drawn
     }
 
@@ -6382,7 +6534,7 @@ mod tests {
         let mut rr = SlgReal3d::load_default(0x0111).expect("mp01_1_1 真实 3D 加载");
         assert!(rr.plan_effect_draws_with_kills(&[], &[]).is_empty(), "无光束/无击毁 → 0 draw");
         let view = rr.debug_frame_m2watch("MU101", "MU201", 1500.0).expect("m2watch 机位");
-        let kill = [KillFxState { target_id: "MU201".into(), age: 1.25, kill_seq: 0, killed_at: 4.025 }];
+        let kill = [KillFxState { target_id: "MU201".into(), age: 1.25, kill_seq: 0, killed_at: 4.025, anchor_world: None }];
         let dp = rr.plan_effect_draws_with_kills(&[], &kill);
         // age 1.25：A02 已过期（total .4）→ 仅 8 个 A03 粒子（帧 13,11,9,7,5,3,1,0 → 模型 23,21,19,17,15,13,11,10）。
         assert_eq!(
@@ -6412,13 +6564,13 @@ mod tests {
         assert!((150.0 * FX_KILL_PARTICLE_DISPLAY_SCALE / (75.0 * FX_KILL_PARTICLE_DISPLAY_SCALE) - 2.0).abs() < 1e-6);
         // 同一 kill 重算逐位一致（每帧稳定）；不同 kill_seq/时刻 → 不同粒子位置。
         assert_eq!(dp, rr.plan_effect_draws_with_kills(&[], &kill), "同一次击毁重复计划逐位一致");
-        let kill_other = [KillFxState { target_id: "MU201".into(), age: 1.25, kill_seq: 1, killed_at: 4.025 }];
+        let kill_other = [KillFxState { target_id: "MU201".into(), age: 1.25, kill_seq: 1, killed_at: 4.025, anchor_world: None }];
         let dp_other = rr.plan_effect_draws_with_kills(&[], &kill_other);
         assert_ne!(dp, dp_other, "不同击毁序号 → 不同固定种子 → 不同随机分布");
         // 同一 kill 另一帧（age 1.1：k0 帧15 黑跳过 → k1..k7）：公共粒子 k=2..7 的世界矩阵逐位不变。
         let dp_early = rr.plan_effect_draws_with_kills(
             &[],
-            &[KillFxState { target_id: "MU201".into(), age: 1.1, kill_seq: 0, killed_at: 4.025 }],
+            &[KillFxState { target_id: "MU201".into(), age: 1.1, kill_seq: 0, killed_at: 4.025, anchor_world: None }],
         );
         assert_eq!(dp_early.iter().map(|d| d.model).collect::<Vec<_>>(), vec![23, 21, 19, 17, 15, 13, 11]);
         for j in 0..6 {
@@ -6427,7 +6579,7 @@ mod tests {
         }
         // 同一 kill 但目标 id 不存在 → 跳过（不 panic）。
         assert!(rr
-            .plan_effect_draws_with_kills(&[], &[KillFxState { target_id: "MU999".into(), age: 1.25, kill_seq: 0, killed_at: 4.025 }])
+            .plan_effect_draws_with_kills(&[], &[KillFxState { target_id: "MU999".into(), age: 1.25, kill_seq: 0, killed_at: 4.025, anchor_world: None }])
             .is_empty());
         // m2battle 宽景：A03 粒子 quad 与随机偏移同乘 zoom（围绕效果原点），A01/A02 网格围绕各自真实锚点。
         let pairs = crate::modes::slg::M2BATTLE_PAIRS;
@@ -6463,12 +6615,76 @@ mod tests {
             assert!(off_len <= 75.0 * FX_KILL_PARTICLE_DISPLAY_SCALE * zoom + 0.1, "宽景展示偏移 ≤255：{off_len}");
         }
         // A01/A02 网格也围绕各自真实锚点×zoom（age .07 时两者都在，粒子尚未出生）。
-        let kill_early = [KillFxState { target_id: "MU201".into(), age: 0.07, kill_seq: 0, killed_at: 4.025 }];
+        let kill_early = [KillFxState { target_id: "MU201".into(), age: 0.07, kill_seq: 0, killed_at: 4.025, anchor_world: None }];
         let bp2 = rr.plan_effect_draws_with_kills(&[], &kill_early);
         assert_eq!(bp2.iter().map(|d| d.model).collect::<Vec<_>>(), vec![8, 9], "age .07 宽景：A01+A02（无粒子）");
         assert!((bp2[0].world.rows[0][0] - r.fx_kills[0].base_scale * zoom).abs() < 1e-4, "A01 网格围绕真实锚点×zoom");
         assert!((bp2[1].world.rows[0][0] - r.fx_kills[1].base_scale * zoom).abs() < 1e-4, "A02 网格围绕真实锚点×zoom");
         assert_eq!(bp2[1].world.rows[3], [btarget[0], btarget[1], btarget[2], 1.0], "A02 锚点仍是目标真实位置（不随 zoom 移动）");
+    }
+
+    /// docs/235：m2gunfight 的 WE200 击毁用 MU201 阵亡当 tick 的真实世界矩阵做锚点/朝向；
+    /// `anchor_world=None`（旧 0x1002 路径）仍走 `target_id` 的 3D 实例平移（docs/226 逐位不变）。
+    #[test]
+    #[cfg(feature = "debug-tools")]
+    fn kill_fx_explicit_mu201_world_anchor_and_orientation() {
+        let mut rr = SlgReal3d::load_default(0x0111).expect("mp01_1_1 真实 3D 加载");
+        let _view = rr.debug_frame_m2watch("MU101", "MU201", 1500.0).expect("m2watch 机位");
+        // 真实 ENEMY01（MU201）au 世界矩阵：
+        //   [-0.873772,0,-0.486335; 0,1,0; 0.486335,0,-0.873772] + (-11300,600,6000)
+        let rows = rr.debug_unit_world_rows("MU201").expect("MU201 真实世界矩阵");
+        let at = [rows[12], rows[13], rows[14]];
+        assert_eq!(at, [-11300.0, 600.0, 6000.0], "MU201 真实世界位置（au 帧 ENEMY01）");
+        // 旧路径（None）与显式世界矩阵在同一锚点/同 age 下 A03 粒子逐位相同（世界空间+相机向 billboard）。
+        let base = [KillFxState { target_id: "MU201".into(), age: 1.0, kill_seq: 0, killed_at: 53.0, anchor_world: None }];
+        let anchored = [KillFxState { target_id: "MU201".into(), age: 1.0, kill_seq: 0, killed_at: 53.0, anchor_world: Some(rows) }];
+        let p0 = rr.plan_effect_draws_with_kills(&[], &base);
+        let p1 = rr.plan_effect_draws_with_kills(&[], &anchored);
+        assert_eq!(p0.len(), 8, "age 1.0：稳态 8 个 A03 粒子");
+        assert_eq!(p0, p1, "同锚点/同种子下 A03 粒子与旧路径逐位一致");
+        // 网格期 age .07：A01+A02；A01/A02 世界矩阵线性部分 = scale × MU201 3×3 朝向，平移=真实锚点。
+        let early = [KillFxState { target_id: "MU999".into(), age: 0.07, kill_seq: 0, killed_at: 53.0, anchor_world: Some(rows) }];
+        let e = rr.plan_effect_draws_with_kills(&[], &early);
+        assert_eq!(e.iter().map(|d| d.model).collect::<Vec<_>>(), vec![8, 9], "A01+A02 网格期");
+        for (d, slot) in e.iter().zip([&rr.fx_kills[0], &rr.fx_kills[1]]) {
+            assert_eq!(d.world.rows[3], [at[0], at[1], at[2], 1.0], "锚点=MU201 真实世界位置（不依赖硬编码/实例表）");
+            for r in 0..3 {
+                for c in 0..3 {
+                    let want = rows[r * 4 + c] * slot.base_scale;
+                    assert!(
+                        (d.world.rows[r][c] - want).abs() < 1e-4,
+                        "A01/A02 线性部分 = scale×真实朝向 row{r} col{c}: {} vs {want}",
+                        d.world.rows[r][c]
+                    );
+                }
+            }
+        }
+        // 朝向确实是真实 ENEMY01 行（行主序）且保持正交（每行模长=scale）。
+        let s = rr.fx_kills[0].base_scale;
+        assert!((e[0].world.rows[0][0] + 0.873772 * s).abs() < 2e-2, "row0 col0 = -0.873772×scale");
+        assert!((e[0].world.rows[0][2] + 0.486335 * s).abs() < 2e-2, "row0 col2 = -0.486335×scale");
+        assert!((e[0].world.rows[2][0] - 0.486335 * s).abs() < 2e-2, "row2 col0 = +0.486335×scale");
+        assert!((e[0].world.rows[2][2] + 0.873772 * s).abs() < 2e-2, "row2 col2 = -0.873772×scale");
+        for r in 0..3 {
+            let len = len3([e[0].world.rows[r][0], e[0].world.rows[r][1], e[0].world.rows[r][2]]);
+            assert!((len - s).abs() < 1e-2, "行{r} 模长=scale={s}（正交旋转）: {len}");
+        }
+        // 无实例 id 也可用显式世界矩阵锚定（不依赖 target_id 查表）；非法朝向回退恒等但不 panic。
+        let mut bad = rows;
+        bad[0] = f32::NAN;
+        let pb = rr.plan_effect_draws_with_kills(
+            &[],
+            &[KillFxState { target_id: "MU999".into(), age: 0.07, kill_seq: 0, killed_at: 53.0, anchor_world: Some(bad) }],
+        );
+        assert_eq!(pb.len(), 2);
+        assert_eq!(pb[0].world.rows[3], [at[0], at[1], at[2], 1.0], "非法朝向仍锚定真实平移");
+        // 既有 0x1002 路径（None）仍按 target_id 实例平移：缺 id → 跳过。
+        assert!(rr
+            .plan_effect_draws_with_kills(
+                &[],
+                &[KillFxState { target_id: "MU999".into(), age: 1.0, kill_seq: 0, killed_at: 53.0, anchor_world: None }]
+            )
+            .is_empty());
     }
 
     #[test]

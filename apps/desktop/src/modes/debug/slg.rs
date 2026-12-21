@@ -416,10 +416,11 @@ fn m2approach_due(
     out
 }
 
-/// docs/234：`--cam-script m2gunfight`（仅 debug-tools / 仅 0x0111）的 11 张额外关键时刻截图
-/// （既有 5 张照旧生成；这 11 张只在该脚本下多存）。文件名 `slg_<payload>_m2gunfight_*.png`。
+/// docs/234/235：`--cam-script m2gunfight`（仅 debug-tools / 仅 0x0111）的 15 张额外关键时刻截图
+/// （既有 5 张照旧生成；这 15 张只在该脚本下多存）。文件名 `slg_<payload>_m2gunfight_*.png`。
 /// 时点全部由**真实事件/真实状态机**驱动（不是固定帧号）：state1/2 进入、WE200 FIRE/HIT、
-/// state2→0 回转后的真实转向/再次 state1/state2、WE200 击毁、收尾夹具后。
+/// state2→0 回转后的真实转向/再次 state1/state2、WE200 击毁、击毁后真实 `oe050A` 爆炸
+/// （A01/A02 真实网格+motion → A03 粒子发射器近似 → 尾段淡出）各阶段、收尾夹具后。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum M2GunfightShot {
     /// 01：任务启动后第 1 tick（MU101 追尾近景；state0 dist≈19043）。
@@ -440,14 +441,25 @@ enum M2GunfightShot {
     ReengageState1,
     /// 09：第 2 次进入状态2 后 2 tick（第二轮 ATTACK-RUN；仅当目标仍存活走到这里）。
     SecondPassState2,
-    /// 10：MU201 被 WE200 击毁后 ≥0.35s（killed_by=WE200、无 0x1002 bridge；目标原位爆炸）。
+    /// 10：MU201 被 WE200 击毁后 +2 tick（≈0.033s；最后 HIT+2；killed_by=WE200、无 0x1002
+    /// bridge；此时只有黄色命中火球/目标消失/HP0，击毁大爆炸 A01 尚未起亮）。
     TargetKilledByWe200,
-    /// 11：收尾夹具当 tick（目标阵亡约 1.6s 后 MU103→0 → judge code=7 → GameOver；finish_done）。
+    /// 11：WE200 击毁后 +6 tick（age≈0.10s）：真实 A01 `oe050A01` 网格+motion 近峰值（scale≈4、
+    /// 表 alpha=1）+ A02 成长中。A01 真实总寿命仅 0.133s（8 tick），故早于用户示例的 +12 tick。
+    KillExplosionA01A02,
+    /// 12：击毁后 +12 tick（age≈0.20s）：A02 真实网格+motion 仍明显（半尺寸≈115、alpha≈0.86）
+    /// + A03 第 1 个粒子（birth 0.125s）。
+    KillExplosionEarly,
+    /// 13：击毁后 +60 tick（age≈1.00s）：A03 真实粒子发射器近似稳态 8 粒子并发、A03 外层 hold 满亮。
+    KillExplosionMid,
+    /// 14：击毁后 +111 tick（age≈1.85s）：A03 外层淡出中（≈0.56）、8 粒子各自内层 alpha 的尾段。
+    KillExplosionLate,
+    /// 15：收尾夹具当 tick（目标阵亡 3.0s 后 MU103→0 → judge code=7 → GameOver；finish_done）。
     Finished,
 }
 
 impl M2GunfightShot {
-    const COUNT: usize = 11;
+    const COUNT: usize = 15;
     const ALL: [M2GunfightShot; Self::COUNT] = [
         M2GunfightShot::Start,
         M2GunfightShot::ApproachMid,
@@ -459,6 +471,10 @@ impl M2GunfightShot {
         M2GunfightShot::ReengageState1,
         M2GunfightShot::SecondPassState2,
         M2GunfightShot::TargetKilledByWe200,
+        M2GunfightShot::KillExplosionA01A02,
+        M2GunfightShot::KillExplosionEarly,
+        M2GunfightShot::KillExplosionMid,
+        M2GunfightShot::KillExplosionLate,
         M2GunfightShot::Finished,
     ];
 
@@ -474,7 +490,11 @@ impl M2GunfightShot {
             Self::ReengageState1 => 7,
             Self::SecondPassState2 => 8,
             Self::TargetKilledByWe200 => 9,
-            Self::Finished => 10,
+            Self::KillExplosionA01A02 => 10,
+            Self::KillExplosionEarly => 11,
+            Self::KillExplosionMid => 12,
+            Self::KillExplosionLate => 13,
+            Self::Finished => 14,
         }
     }
 
@@ -490,7 +510,11 @@ impl M2GunfightShot {
             Self::ReengageState1 => "08_reengage_state1",
             Self::SecondPassState2 => "09_second_pass_state2",
             Self::TargetKilledByWe200 => "10_target_killed_by_we200",
-            Self::Finished => "11_finished",
+            Self::KillExplosionA01A02 => "11_we200_kill_explosion_a01_a02",
+            Self::KillExplosionEarly => "12_we200_kill_explosion_early",
+            Self::KillExplosionMid => "13_we200_kill_explosion_mid",
+            Self::KillExplosionLate => "14_we200_kill_explosion_late",
+            Self::Finished => "15_finished",
         }
     }
 
@@ -499,6 +523,15 @@ impl M2GunfightShot {
         format!("slg_{payload:04x}_m2gunfight_{}.png", self.suffix())
     }
 }
+
+/// docs/235：m2gunfight 击毁后 `oe050A` 三个阶段的截图时点（`target_died_age` 秒下界；真实
+/// `battle_elapsed` 逐 tick +1/60s → 依次落在 +2 / +6 / +12 / +60 / +111 tick）。只影响 debug
+/// 截图触发，不改规则/时序；真实表寿命 A01 .133 / A02 .400 / A03 2.410s。
+const M2_GUNFIGHT_KILLED_SHOT_AGE: f32 = 0.033;
+const M2_GUNFIGHT_EXPLOSION_A01A02_AGE: f32 = 0.095;
+const M2_GUNFIGHT_EXPLOSION_EARLY_AGE: f32 = 0.19;
+const M2_GUNFIGHT_EXPLOSION_MID_AGE: f32 = 0.99;
+const M2_GUNFIGHT_EXPLOSION_LATE_AGE: f32 = 1.84;
 
 /// 返回本帧新到时的 `m2gunfight` 额外截图（按 `ALL` 顺序）。条件 = 真实任务状态/回转计数/
 /// WE200 FIRE/HIT/击毁事件（不是帧号拍脑袋）：每项一旦满足即入队（pending 被占则等下一帧，不丢图）。
@@ -556,7 +589,29 @@ fn m2gunfight_due(
             }
             M2GunfightShot::TargetKilledByWe200 => {
                 s.we200_killed_by == Some("WE200")
-                    && s.target_died_age.is_some_and(|a| a >= 0.35)
+                    && s.target_died_age
+                        .is_some_and(|a| a >= M2_GUNFIGHT_KILLED_SHOT_AGE)
+            }
+            // docs/235：WE200 击毁后真实 oe050A 爆炸各阶段（只认 WE200 归因；0x1002 不触发）。
+            M2GunfightShot::KillExplosionA01A02 => {
+                s.we200_killed_by == Some("WE200")
+                    && s.target_died_age
+                        .is_some_and(|a| a >= M2_GUNFIGHT_EXPLOSION_A01A02_AGE)
+            }
+            M2GunfightShot::KillExplosionEarly => {
+                s.we200_killed_by == Some("WE200")
+                    && s.target_died_age
+                        .is_some_and(|a| a >= M2_GUNFIGHT_EXPLOSION_EARLY_AGE)
+            }
+            M2GunfightShot::KillExplosionMid => {
+                s.we200_killed_by == Some("WE200")
+                    && s.target_died_age
+                        .is_some_and(|a| a >= M2_GUNFIGHT_EXPLOSION_MID_AGE)
+            }
+            M2GunfightShot::KillExplosionLate => {
+                s.we200_killed_by == Some("WE200")
+                    && s.target_died_age
+                        .is_some_and(|a| a >= M2_GUNFIGHT_EXPLOSION_LATE_AGE)
             }
             // 收尾夹具与 judge code=7 在同一 tick：此时 04_verdict 已占用 pending → 本图入队，
             // 下一 tick 发射/捕获（scene 仍在 0.6s finish 窗口内 → 画面即 finished/verdict）。
@@ -835,7 +890,7 @@ struct Sandbox {
     m2approach_done: [bool; M2ApproachShot::COUNT],
     /// docs/227：`m2approach` 额外截图队列（`pending_shot` 占用时在此等待，不丢图、不改既有图时序）。
     m2approach_queue: VecDeque<M2ApproachShot>,
-    /// docs/234：`--cam-script m2gunfight` 的 11 张额外截图是否已入队（见 [`M2GunfightShot`]）。
+    /// docs/234/235：`--cam-script m2gunfight` 的 15 张额外截图是否已入队（见 [`M2GunfightShot`]）。
     m2gunfight_done: [bool; M2GunfightShot::COUNT],
     /// docs/234：`m2gunfight` 额外截图队列（`pending_shot` 占用时在此等待，不丢图、不改既有图时序）。
     m2gunfight_queue: VecDeque<M2GunfightShot>,
@@ -1523,8 +1578,9 @@ impl Sandbox {
                     }
                     self.extra_pump(renderer);
                 }
-                // docs/234：`--cam-script m2gunfight` 的 11 张额外关键时刻（真实任务状态/回转计数/WE200
-                // FIRE/HIT/击毁事件驱动；无 0x1002 bridge）。同样放在既有截图请求之后：既有 5 张时序不变。
+                // docs/234/235：`--cam-script m2gunfight` 的 15 张额外关键时刻（真实任务状态/回转计数/
+                // WE200 FIRE/HIT/击毁事件驱动；击毁后 oe050A 爆炸按真实 kill age 分阶段；无 0x1002 bridge）。
+                // 同样放在既有截图请求之后：既有 5 张时序不变。
                 if self.cam_script == "m2gunfight" {
                     let snap = self
                         .scene
@@ -1534,7 +1590,7 @@ impl Sandbox {
                         self.m2gunfight_done[shot.index()] = true;
                         if let Some(s) = snap.as_ref() {
                             println!(
-                                "[slg-sandbox] m2gunfight 时点 {}：ticks={} state={} dist={:.1} s={:.2} P=({:.1},{:.1},{:.1}) elapsed={:.3}s pass={} entries(state1={},state2={}) reengage(state2→0)={} theta={:.1}° HP={}/{} fuel={} we200(would_fire={},fired={},hits={},hp_dmg={},formula_dmg={},killed_by={:?}) bridge_fired={} bridge_calls={} beam_shots={} fx(muzzle_spawns={},hit_spawns={},muzzle_active={},hit_active={})（入队）",
+                                "[slg-sandbox] m2gunfight 时点 {}：ticks={} state={} dist={:.1} s={:.2} P=({:.1},{:.1},{:.1}) elapsed={:.3}s pass={} entries(state1={},state2={}) reengage(state2→0)={} theta={:.1}° HP={}/{} fuel={} we200(would_fire={},fired={},hits={},hp_dmg={},formula_dmg={},killed_by={:?}) bridge_fired={} bridge_calls={} beam_shots={} fx(muzzle_spawns={},hit_spawns={},muzzle_active={},hit_active={}) kill_fx(trigger_f={:?},age={:?},active={},died_age={:?})（入队）",
                                 shot.suffix(),
                                 s.frames,
                                 s.task_state,
@@ -1565,6 +1621,10 @@ impl Sandbox {
                                 s.we200_fx_hit_spawns,
                                 s.we200_fx_muzzle_active,
                                 s.we200_fx_hit_active,
+                                s.we200_kill_fx_frame,
+                                s.we200_kill_fx_age,
+                                s.we200_kill_fx_active,
+                                s.target_died_age,
                             );
                         }
                         self.m2gunfight_queue.push_back(shot);
@@ -2287,6 +2347,10 @@ mod tests {
             we200_fx_first_hit_frame: None,
             target_hp: 30000,
             target_max_hp: 30000,
+            we200_kill_fx_frame: None,
+            we200_kill_fx_age: None,
+            we200_kill_fx_active: false,
+            we200_kill_fx_world: None,
         }
     }
 
@@ -2498,9 +2562,13 @@ mod tests {
             "slg_0111_m2gunfight_08_reengage_state1.png",
             "slg_0111_m2gunfight_09_second_pass_state2.png",
             "slg_0111_m2gunfight_10_target_killed_by_we200.png",
-            "slg_0111_m2gunfight_11_finished.png",
+            "slg_0111_m2gunfight_11_we200_kill_explosion_a01_a02.png",
+            "slg_0111_m2gunfight_12_we200_kill_explosion_early.png",
+            "slg_0111_m2gunfight_13_we200_kill_explosion_mid.png",
+            "slg_0111_m2gunfight_14_we200_kill_explosion_late.png",
+            "slg_0111_m2gunfight_15_finished.png",
         ];
-        assert_eq!(M2GunfightShot::COUNT, 11);
+        assert_eq!(M2GunfightShot::COUNT, 15);
         for (i, s) in M2GunfightShot::ALL.into_iter().enumerate() {
             assert_eq!(s.index(), i);
             assert_eq!(s.file(0x0111), want[i]);
@@ -2508,9 +2576,21 @@ mod tests {
             assert!(!s.file(0x0111).contains("_m2approach_"));
         }
         let names: Vec<String> = M2GunfightShot::ALL.iter().map(|s| s.file(0x0111)).collect();
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), 15);
         assert!(names.iter().any(|n| n.contains("07_turn_state0_reengage")), "必须含回转截图");
         assert!(names.iter().any(|n| n.contains("10_target_killed_by_we200")), "必须含 WE200 击毁截图");
+        for want_name in [
+            "11_we200_kill_explosion_a01_a02",
+            "12_we200_kill_explosion_early",
+            "13_we200_kill_explosion_mid",
+            "14_we200_kill_explosion_late",
+            "15_finished",
+        ] {
+            assert!(
+                names.iter().any(|n| n.contains(want_name)),
+                "必须含 {want_name}：{names:?}"
+            );
+        }
     }
 
     #[test]
@@ -2625,31 +2705,73 @@ mod tests {
         for x in &due {
             done[x.index()] = true;
         }
-        // WE200 击毁：必须 killed_by=WE200 且阵亡 ≥0.35s；0x1002 归因不触发。
+        // WE200 击毁（docs/235）：10 在最后 HIT +2 tick（age≈0.033s）；0x1002 归因不触发任何击毁图。
         s.target_alive = false;
         s.target_hp = 0;
         s.we200_killed_by = Some("0x1002");
         s.target_died_age = Some(0.5);
         assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "0x1002 归因不得触发 WE200 击毁图");
         s.we200_killed_by = Some("WE200");
-        s.target_died_age = Some(0.20);
-        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "击毁后 0.20s 未到");
-        s.target_died_age = Some(0.35);
+        s.target_died_age = Some(0.0);
+        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "击毁当 tick（age=0）不截 10");
+        s.target_died_age = Some(1.0 / 60.0);
+        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "最后 HIT 后 +1 tick 不截 10");
+        s.target_died_age = Some(M2_GUNFIGHT_KILLED_SHOT_AGE);
         let due = m2gunfight_due(&done, Some(s.clone()));
-        assert_eq!(due, vec![M2GunfightShot::TargetKilledByWe200]);
+        assert_eq!(due, vec![M2GunfightShot::TargetKilledByWe200], "10 在最后 HIT 后 +2 tick（只有命中火球/目标消失）");
         for x in &due {
             done[x.index()] = true;
         }
-        // 收尾夹具当 tick（目标阵亡约 1.6s 后）：finish_done → 11_finished 入队（与 04_verdict 同 tick，
-        // 由 pending 次序顺延一帧捕获）。
+        // 11：A01/A02 真实网格期（age≈0.10s，+6 tick；A01 真实寿命仅 0.133s）。
+        s.target_died_age = Some(M2_GUNFIGHT_EXPLOSION_A01A02_AGE - 0.001);
+        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "A01 峰值时点未到");
+        s.target_died_age = Some(M2_GUNFIGHT_EXPLOSION_A01A02_AGE);
+        let due = m2gunfight_due(&done, Some(s.clone()));
+        assert_eq!(due, vec![M2GunfightShot::KillExplosionA01A02]);
+        for x in &due {
+            done[x.index()] = true;
+        }
+        // 12：A02 + 第 1 个 A03 粒子（age≈0.20s，+12 tick）。
+        s.target_died_age = Some(M2_GUNFIGHT_EXPLOSION_EARLY_AGE - 0.001);
+        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "A02 早期时点未到");
+        s.target_died_age = Some(M2_GUNFIGHT_EXPLOSION_EARLY_AGE);
+        let due = m2gunfight_due(&done, Some(s.clone()));
+        assert_eq!(due, vec![M2GunfightShot::KillExplosionEarly]);
+        for x in &due {
+            done[x.index()] = true;
+        }
+        // 13：A03 稳态 8 粒子（age≈1.00s，+60 tick）。
+        s.target_died_age = Some(M2_GUNFIGHT_EXPLOSION_MID_AGE - 0.001);
+        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "A03 中段时点未到");
+        s.target_died_age = Some(M2_GUNFIGHT_EXPLOSION_MID_AGE);
+        let due = m2gunfight_due(&done, Some(s.clone()));
+        assert_eq!(due, vec![M2GunfightShot::KillExplosionMid]);
+        for x in &due {
+            done[x.index()] = true;
+        }
+        // 14：A03 外层淡出尾段（age≈1.85s，+111 tick；< 2.41s 总寿命）。
+        s.target_died_age = Some(M2_GUNFIGHT_EXPLOSION_LATE_AGE - 0.001);
+        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "A03 尾段时点未到");
+        s.target_died_age = Some(M2_GUNFIGHT_EXPLOSION_LATE_AGE);
+        let due = m2gunfight_due(&done, Some(s.clone()));
+        assert_eq!(due, vec![M2GunfightShot::KillExplosionLate]);
+        for x in &due {
+            done[x.index()] = true;
+        }
+        assert!(
+            M2_GUNFIGHT_EXPLOSION_LATE_AGE < 2.41,
+            "late 必须在真实总寿命 2.41s 内"
+        );
+        // 收尾夹具当 tick（目标阵亡 3.0s 后，> 2.41s）：finish_done → 15_finished 入队（与 04_verdict
+        // 同 tick，由 pending 次序顺延一帧捕获）。
         s.finish_done = true;
-        s.target_died_age = Some(1.60);
+        s.target_died_age = Some(3.0);
         let due = m2gunfight_due(&done, Some(s.clone()));
         assert_eq!(due, vec![M2GunfightShot::Finished]);
         for x in &due {
             done[x.index()] = true;
         }
-        assert!(done.iter().all(|b| *b), "11 张全部到时：{done:?}");
+        assert!(done.iter().all(|b| *b), "15 张全部到时：{done:?}");
         assert!(m2gunfight_due(&done, Some(s)).is_empty(), "全部截过后不再触发");
     }
 

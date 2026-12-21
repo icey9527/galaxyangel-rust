@@ -257,6 +257,11 @@ const M2APPROACH_TRACE_EVERY: u64 = 30;
 /// 目标阵亡后等击毁爆炸演完再执行收尾夹具（秒；仅 debug 时点）。
 #[cfg(feature = "debug-tools")]
 const M2APPROACH_FINISH_DELAY: f32 = 1.6;
+/// docs/235：m2gunfight 的收尾夹具延迟（秒；仅 debug 时点，旧路线仍用 1.6）。真实 `oe050A.tbl`
+/// 总寿命 2.41s（A03 外层淡出到 2.41s），3.0s 让它在 GameOver 之前**自然播满**并在 Finish 前
+/// 拍到 late 尾段；只延后 debug 夹具，不改任何规则/伤害/HP/燃料/帧率。
+#[cfg(feature = "debug-tools")]
+const M2GUNFIGHT_FINISH_DELAY: f32 = 3.0;
 /// 安全上限：到点仍未触发收尾夹具也强制收尾（秒；防卡死）。
 #[cfg(feature = "debug-tools")]
 const M2APPROACH_SAFETY_FINISH: f32 = 80.0;
@@ -420,6 +425,25 @@ impl We200FxRuntime {
     }
 }
 
+/// docs/235（仅 debug-tools，仅 m2gunfight）：**WE200 普通机关炮击毁 MU201** 瞬间写入的一次性
+/// 真实 `oe050A` 击毁爆炸实例（独立于 `CombatStats.kill_fx_at` 的 0x1002 路径；旧路线/默认局
+/// 恒 None）。锚点/朝向 = 阵亡当 tick 的 MU201 真实世界矩阵（3D 实例 ENEMY01 的 au 帧世界矩阵，
+/// 同时等于 M1Unit.pos/matrix），不是拍脑袋坐标；`killed_at` = 该 tick 的 `battle_elapsed`（秒）。
+#[cfg(feature = "debug-tools")]
+#[derive(Clone, Debug, PartialEq)]
+struct We200KillFx {
+    target_id: &'static str,
+    /// 行主序 16 float：前三行 3×3 = 朝向，`[12..15]` = 世界平移。
+    world: [f32; 16],
+    killed_at: f32,
+    /// 写入当 tick 的 m2approach tick 计数（= 目标阵亡帧）。
+    frame: u64,
+    /// docs/235：仅 debug 新图 11..14 的爆炸近景机位方向（从相机指向锚点；阵亡当 tick 由
+    /// MU101→MU201 水平方向绕 Y 侧转 70°，之后不随 MU101 运动变化）。只用于取景，不参与绘制
+    /// 锚点/朝向/计时。
+    view_dir: [f32; 3],
+}
+
 /// docs/232（仅 debug-tools）：MU201 真实 `.mox` 网格经当前实例世界矩阵后的世界 AABB / 外接球数据。
 #[cfg(feature = "debug-tools")]
 #[derive(Clone, Debug)]
@@ -483,6 +507,10 @@ struct M2ApproachDemo {
     task_done: bool,
     /// 目标阵亡时刻（battle_elapsed；光束命中）。
     target_died_at: Option<f32>,
+    /// docs/235：仅 m2gunfight — WE200 命中把 MU201 HP 从 >0 打到 0 的**那一 tick**写入一次
+    /// （`Option` + `killed_by.is_none()` 双保险；此后 96 次命中/目标已死均不重复）。旧 m2approach
+    /// 恒 None（旧的 0x1002 击毁继续走 `CombatStats.kill_fx_at`，逐字节不变）。
+    we200_kill_fx: Option<We200KillFx>,
     /// 收尾夹具是否已执行（仅 debug）。
     finish_done: bool,
     /// 当前机位是否双舰宽景（false = MU101 追踪近景）。
@@ -586,6 +614,12 @@ pub(crate) struct M2ApproachSnapshot {
     pub target_hp: i64,
     /// MU201 max HP（30000；HUD/日志显示 HP/maxHP 用）。
     pub target_max_hp: i64,
+    /// docs/235：m2gunfight 的 WE200 击毁真实 `oe050A` 爆炸触发帧/年龄/是否仍在真实寿命内/
+    /// 阵亡当 tick 的 MU201 世界矩阵（仅 gunfight；旧 m2approach 与默认局恒 None/false）。
+    pub we200_kill_fx_frame: Option<u64>,
+    pub we200_kill_fx_age: Option<f32>,
+    pub we200_kill_fx_active: bool,
+    pub we200_kill_fx_world: Option<[f32; 16]>,
 }
 
 /// docs/227（仅 debug-tools）：F 与 (target−P) 方向的夹角（弧度；日志/快照用）。
@@ -1068,6 +1102,8 @@ pub(crate) struct SlgScene {
     fx_draws_seen: usize,
     /// docs/233：最近一次打印的 WE200 CEffect 实际提交 mesh draw 数（日志去重用；默认局恒 0）。
     fx_we200_draws_seen: usize,
+    /// docs/235：最近一次打印的 m2gunfight WE200 击毁 `oe050A` 爆炸实际提交 mesh draw 数（日志去重用）。
+    fx_kill_draws_seen: usize,
     /// 仅 `--debug slg --camera cam2` 设置的调试相机选择（由 debug-tools 门控的 setter 写入）。
     cam2_debug: bool,
     /// 真实 HUD 资源（SLGF_32 首帧确定项；docs/185）；懒加载，仅在真实 3D 叠层路径使用。
@@ -1400,6 +1436,7 @@ impl SlgScene {
             real3d_failed: false,
     fx_draws_seen: 0,
     fx_we200_draws_seen: 0,
+    fx_kill_draws_seen: 0,
             cam2_debug: false,
             hud: None,
             hud_tried: false,
@@ -2521,9 +2558,13 @@ impl SlgScene {
 
     /// docs/224/226：击毁二次爆炸（真实 `oe050A.tbl` → `oe050A01..03`）的纯可视输入。
     ///
-    /// 只认 [`CombatStats::kill_fx_at`]/[`CombatStats::kill_fx_target_mu`]：二者只在
-    /// `step_beam_unit` 的真实 0x1002 槽 0/1 命中 `killed` 分支写入（`beam_shots > 0` 必然成立）。
+    /// ① 既有 0x1002 路径：只认 [`CombatStats::kill_fx_at`]/[`CombatStats::kill_fx_target_mu`]：
+    /// 二者只在 `step_beam_unit` 的真实 0x1002 槽 0/1 命中 `killed` 分支写入（`beam_shots > 0`）。
     /// 默认 M1 局（`beam_shots == 0`）、M1 占位击毁、m2battle 收尾夹具的 MU103 死亡都不会产生条目。
+    /// ② docs/235 仅 m2gunfight：WE200 普通机关炮命中把 MU201 HP 从 >0 打到 0 的**那一 tick**
+    /// 在 `M2ApproachDemo.we200_kill_fx` 写入一次（`Option` 一次性；与 `beam_shots` 无关，旧
+    /// m2approach/默认局恒 None）。它复用**同一**真实 `oe050A` 段数据与 `KillFxState` 绘制，只把
+    /// `anchor_world` 设为阵亡当 tick 的真实 MU201 世界矩阵（平移+朝向）；总寿命 2.41s 到点自然停止。
     /// 战斗已判定（`last_code.is_some()`）后不再提交（`battle_elapsed` 已冻结；避免击毁火球僵在
     /// 结算画面，也保持 beamtest 的 04_verdict/05_finished 既有基线）。不改任何规则/伤害/HP/计时。
     ///
@@ -2553,8 +2594,26 @@ impl SlgScene {
                 age,
                 kill_seq,
                 killed_at: at,
+                anchor_world: None,
             });
             kill_seq += 1;
+        }
+        #[cfg(feature = "debug-tools")]
+        if let Some(k) = self
+            .debug_m2approach
+            .as_ref()
+            .and_then(|d| d.we200_kill_fx.as_ref())
+        {
+            let age = (self.battle_elapsed - k.killed_at).max(0.0);
+            if age < super::real3d::FX_KILL_LIFETIME {
+                out.push(super::real3d::KillFxState {
+                    target_id: k.target_id.to_owned(),
+                    age,
+                    kill_seq,
+                    killed_at: k.killed_at,
+                    anchor_world: Some(k.world),
+                });
+            }
         }
         out
     }
@@ -2653,8 +2712,12 @@ impl SlgScene {
                 0
             };
             let we200_drawn = if res.is_ok() { r3d.fx_we200_draws_last } else { 0 };
+            // docs/235：m2gunfight WE200 击毁的真实 oe050A 层单独计数（旧 0x1002 击毁层不受影响）。
+            let gunfight_kill_drawn = if res.is_ok() { r3d.fx_gunfight_kill_draws_last } else { 0 };
             // `[SLG-FX]` 日志只统计 0x1002 层（oe130/oe521/oe050），WE200 层单独记 `[SLG-WE200-FX]`。
-            let fx_drawn = fx_total_drawn.saturating_sub(we200_drawn);
+            let fx_drawn = fx_total_drawn
+                .saturating_sub(we200_drawn)
+                .saturating_sub(gunfight_kill_drawn);
             self.real3d = Some(r3d);
             if fx_drawn != self.fx_draws_seen {
                 println!(
@@ -2669,6 +2732,17 @@ impl SlgScene {
                     self.fx_we200_draws_seen, we200_drawn, self.battle_elapsed
                 );
                 self.fx_we200_draws_seen = we200_drawn;
+            }
+            if gunfight_kill_drawn != self.fx_kill_draws_seen {
+                let k_age = kill_inputs
+                    .iter()
+                    .find(|k| k.anchor_world.is_some())
+                    .map(|k| k.age);
+                println!(
+                    "[SLG-WE200-KILLFX] draw {} → {}（battle_elapsed={:.3}s；kill_age={:?}s；真实 oe050A.tbl 击毁爆炸：A01 oe050A01 真实网格+motion 0.133s / A02 oe050A02 真实网格+motion 0.400s / A03 oe050A03 真实粒子发射器近似 2.410s（0.125s/个、稳态最多8并发、每粒1.0s内层alpha、0.064s/帧、帧15纯黑跳过、固定种子）；锚点=MU201 阵亡时真实世界矩阵平移、A01/A02 网格继承其朝向；仅 m2gunfight WE200 击毁；与 0x1002 FX / WE200 muzzle-hit FX 独立计数；按 2.410s 表寿命自然结束）",
+                    self.fx_kill_draws_seen, gunfight_kill_drawn, self.battle_elapsed, k_age
+                );
+                self.fx_kill_draws_seen = gunfight_kill_drawn;
             }
             match res {
                 Ok(()) => {
@@ -3417,7 +3491,7 @@ pub fn debug_rat_sp_full(&mut self) {
             "[SLG-DEMO] m2gunfight：真实移动子集+WE200普通机关炮实弹子集（debug注入任务；无0x1002桥；非默认局/非完整1:1；省略47CBA0避碰/433440路径/完整478690自动索敌/CShot几何，包围球近似）；\
              MU101 真实 489E50 回转循环（state2 飞离≥4000→state0 47DBB0 Normal 减速转向→<4000→state1 47DBB0 Spare→<800→state2 47E0B0 加速攻击，可多轮）；\
              WE200=槽0 唯一伤害来源（真实火控 would_fire→478A80 扣5燃料/写0.15冷却→结构体弹体飞行速度2000/射程3500→线段-MU201真实模型包围球(ou36A radius166.476)近似命中→4751E0 f32 315伤害/发；真实枪口/命中 CEffect+SE：oe150A01 / oe080A01..03（A03单billboard近似）+ SE38/SE60）；\
-             绝无 0x1002 特殊束/step_beam_unit/无 oe130·oe521；目标阵亡后仅本路线 debug 收尾夹具（等约1.6s→MU103→既有 judge code=7→GameOver）"
+             绝无 0x1002 特殊束/step_beam_unit/无 oe130·oe521；WE200 击毁 MU201 时复用既有真实 oe050A.tbl 三段击毁爆炸（锚点=MU201 阵亡时真实世界矩阵；OE050A01/02 真实网格+motion、A03 真实粒子发射器近似；总寿命2.41s；仅此一次）；目标阵亡后仅本路线 debug 收尾夹具（等约3.0s→爆炸自然播满→MU103→既有 judge code=7→GameOver）"
                 .to_owned()
         } else {
             "[SLG-DEMO] m2approach 单舰无避碰真实移动子集（debug注入任务；非默认局/非完整1:1；省略47CBA0避碰/433440路径/47C9E0滚转/喊话）；WE200普通武器=debug实弹子集（478A80扣燃料/冷却→结构体弹体飞行→MU201真实模型包围球近似命中→4751E0公式扣血；非原版CShot几何碰撞/非748B）；WE200真实枪口/命中 CEffect+SE 已接（docs/233：SLG_EFFECT_MUZZLE/HIT_SmallShell000→oe150A/oe080A 表链→真实网格+motion / A03 粒子单billboard近似；SLGSE_fire04_/hit05_→SE38/SE60→seb_0504/0605.wav）；画面光束=既有0x1002特殊束debug bridge（非WE200机关炮）".to_owned()
@@ -3612,6 +3686,7 @@ pub fn debug_rat_sp_full(&mut self) {
             bridge_fired_at: None,
             task_done: false,
             target_died_at: None,
+            we200_kill_fx: None,
             finish_done: false,
             cam_wide: false,
             min_dist: initial_dist,
@@ -3900,6 +3975,74 @@ pub fn debug_rat_sp_full(&mut self) {
                 self.units[target_idx].hp = tgt_state.hp.max(0);
                 if !tgt_state.alive && self.units[target_idx].alive {
                     // WE200 命中把目标 HP 打到 0：真实普通链（debug 碰撞近似）结果。
+                    // docs/235（仅 m2gunfight）：在目标阵亡的**这一 tick** 快照 MU201 的真实世界矩阵
+                    // （3D 实例 ENEMY01 的 au 帧世界矩阵 = 目标实际位置+朝向；读不到才用 M1Unit.matrix
+                    // 兜底——setup 时已从同一矩阵同步），一次性写入 we200_kill_fx（Option + killed_by
+                    // 双保险；后续 HIT / 目标已死均不会再次进入本分支）。
+                    if gunfight && w.killed_by.is_none() && demo.we200_kill_fx.is_none() {
+                        let from_real3d = self
+                            .real3d
+                            .as_ref()
+                            .and_then(|r| r.debug_unit_world_rows(M2APPROACH_TARGET));
+                        let world = from_real3d.unwrap_or(self.units[target_idx].matrix);
+                        let killed_at = self.battle_elapsed;
+                        // 仅 debug 新图 11..14 的爆炸近景机位方向：阵亡当 tick 的 MU101→MU201 水平方向
+                        // 绕 Y 侧转 70°（固定在状态里，之后不随 MU101 飞过而旋转；不参与爆炸绘制）。
+                        let op = self.units[owner_idx].pos;
+                        let mut hx = world[12] - op[0];
+                        let mut hz = world[14] - op[2];
+                        let hl = (hx * hx + hz * hz).sqrt();
+                        if hl > 1e-3 {
+                            hx /= hl;
+                            hz /= hl;
+                        } else {
+                            hx = 0.0;
+                            hz = -1.0;
+                        }
+                        let ang = 70.0_f32.to_radians();
+                        let view_dir = [
+                            hx * ang.cos() + hz * ang.sin(),
+                            0.0,
+                            -hx * ang.sin() + hz * ang.cos(),
+                        ];
+                        demo.we200_kill_fx = Some(We200KillFx {
+                            target_id: M2APPROACH_TARGET,
+                            world,
+                            killed_at,
+                            frame: demo.frames,
+                            view_dir,
+                        });
+                        let pos = [world[12], world[13], world[14]];
+                        let rows_txt = world
+                            .iter()
+                            .map(|v| format!("{v:.6}"))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let kfx_msg = format!(
+                            "[SLG-WE200-KILLFX t={:.3}s f={}] TRIGGER：MU201 被 WE200 普通机关炮命中击毁（HP {}→0；killer=WE200；非 0x1002 bridge）→ 启动真实 oe050A.tbl 击毁爆炸链（EffectsA #50）：\
+                             Effect0 oe050A01.mox 真实网格+真实 motion 0.133s / Effect1 oe050A02.mox 真实网格+真实 motion 0.400s / Effect2 oe050A03.mox 真实粒子发射器近似 2.410s（0.125s/个、稳态最多8并发、每粒1.0s内层alpha、0.064s/帧、帧15纯黑跳过、固定种子静止粒子；docs/226）｜\
+                             三段 total 最大 = 2.410s（表总寿命；自然衰减，不随 GameOver 提前截断：m2gunfight 收尾夹具延后到阵亡后 {:.1}s）｜\
+                             锚点 = MU201 阵亡当 tick 的真实世界矩阵（source={}）pos=({:.3},{:.3},{:.3}) world=[{}]（行主序 16 float；平移 rows[12..15]，朝向 rows[0..2][0..2] 用于 A01/A02 真实网格；A03 是世界空间发射器+相机向 billboard）｜\
+                             仅此一次（we200_kill_fx=Some；不随每次 HIT 重复；目标已死后不会重复）｜无 0x1002 bridge/step_beam_unit/oe130/oe521/SE20/SE21",
+                            killed_at,
+                            demo.frames,
+                            hits.iter()
+                                .find(|h| h.killed)
+                                .map_or(-1, |h| h.hp_before),
+                            M2GUNFIGHT_FINISH_DELAY,
+                            if from_real3d.is_some() {
+                                "real3d.debug_unit_world_rows(MU201)=ENEMY01 au 世界矩阵（3D 实例当前帧）"
+                            } else {
+                                "M1Unit.matrix 兜底"
+                            },
+                            pos[0],
+                            pos[1],
+                            pos[2],
+                            rows_txt,
+                        );
+                        println!("{kfx_msg}");
+                        self.push_log(kfx_msg);
+                    }
                     self.units[target_idx].alive = false;
                     self.units[target_idx].target_mu = None;
                     if self.units[owner_idx].is_aw() && !self.units[target_idx].is_aw() {
@@ -4460,8 +4603,14 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                 .map(|t| self.battle_elapsed - t)
                 .unwrap_or(-1.0);
             // docs/234：m2gunfight 没有 80s 安全上限（目标存活时必须继续真实回转循环；只有在目标阵亡后
-            // 等约 1.6s 才触发收尾夹具）；旧 m2approach 保持原判定（含 80s 安全上限）。
-            let due = since_death >= M2APPROACH_FINISH_DELAY
+            // 才触发收尾夹具）。docs/235：m2gunfight 的延迟从 1.6s 改为 3.0s（> 真实 oe050A 总寿命
+            // 2.41s），让 WE200 击毁爆炸自然播满并在 PASS 前拍到 late 尾段；旧 m2approach 仍 1.6s。
+            let finish_delay = if gunfight {
+                M2GUNFIGHT_FINISH_DELAY
+            } else {
+                M2APPROACH_FINISH_DELAY
+            };
+            let due = since_death >= finish_delay
                 || (!gunfight && self.battle_elapsed >= M2APPROACH_SAFETY_FINISH);
             if due {
                 demo.finish_done = true;
@@ -4600,6 +4749,59 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                 }
             }
         }
+        // docs/235（仅 m2gunfight）：新图 11..14 的 `oe050A` 爆炸各阶段在**真实 kill age** 到时的那几个
+        // tick，把本 tick 相机临时改为围绕 MU201 真实锚点的爆炸近景（侧向 70°、看点在锚点上方 →
+        // 爆炸落在 HUD 顶栏/底栏之间的安全区；不移动锚点、不改朝向/计时/资产尺度、不改任何规则）。
+        // 每 tick 开头已按标准过肩/追尾取景，窗口一过下一 tick 自动恢复；窗口宽度 0.04s 只覆盖
+        // 到时后 2~3 个 tick（若 pending 截图顺延一帧仍能取到同一阶段）。
+        if gunfight {
+            if let Some(k) = demo.we200_kill_fx.as_ref() {
+                let age = (self.battle_elapsed - k.killed_at).max(0.0);
+                const KILLFX_SHOT_AGES: [(f32, f32, &str); 4] = [
+                    (0.095, 1500.0, "11_we200_kill_explosion_a01_a02"),
+                    (0.19, 1500.0, "12_we200_kill_explosion_early"),
+                    (0.99, 2200.0, "13_we200_kill_explosion_mid"),
+                    (1.84, 2200.0, "14_we200_kill_explosion_late"),
+                ];
+                for (th, back, shot) in KILLFX_SHOT_AGES {
+                    if age >= th && age < th + 0.04 {
+                        let anchor = [k.world[12], k.world[13], k.world[14]];
+                        // 让锚点落在画面中心下方 ≈50px（安全区中心）：shift/back = (50/240)·tan(15°)。
+                        const KILLFX_LOOK_SHIFT_PER_BACK: f32 = 0.0558;
+                        if let Some(r3d) = self.real3d.as_mut() {
+                            if let Some((eye, look, dist)) = r3d.debug_frame_killfx_closeup(
+                                anchor,
+                                k.view_dir,
+                                [0.0, 1.0, 0.0],
+                                back,
+                                0.0,
+                                0.0,
+                                back * KILLFX_LOOK_SHIFT_PER_BACK,
+                            ) {
+                                if age - th < 0.02 {
+                                    let msg = format!(
+                                        "[SLG-WE200-KILLFX] t={:.3}s f={} debug 新图 {} 爆炸近景机位（仅该时点窗口；不改锚点/朝向/计时/资产尺度）：kill_age={:.3}s eye=({:.2},{:.2},{:.2}) look=({:.2},{:.2},{:.2}) dist={:.1} back={:.0} view_dir=({:.3},{:.3},{:.3})；看点在 MU201 真实锚点上方 {:.1} → 爆炸团落在 HUD 顶栏与底栏之间安全区；下一 tick 恢复标准过肩/追尾机位",
+                                        self.battle_elapsed,
+                                        demo.frames,
+                                        shot,
+                                        age,
+                                        eye[0], eye[1], eye[2],
+                                        look[0], look[1], look[2],
+                                        dist,
+                                        back,
+                                        k.view_dir[0], k.view_dir[1], k.view_dir[2],
+                                        back * KILLFX_LOOK_SHIFT_PER_BACK,
+                                    );
+                                    println!("{msg}");
+                                    self.push_log(msg);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         self.debug_m2approach = Some(demo);
     }
 
@@ -4683,6 +4885,17 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
             we200_fx_first_hit_frame: d.weapon.as_ref().and_then(|w| w.fx.first_hit_frame),
             target_hp: self.units[d.target_idx].hp,
             target_max_hp: self.units[d.target_idx].max_hp,
+            we200_kill_fx_frame: d.we200_kill_fx.as_ref().map(|k| k.frame),
+            we200_kill_fx_age: d
+                .we200_kill_fx
+                .as_ref()
+                .map(|k| (self.battle_elapsed - k.killed_at).max(0.0)),
+            we200_kill_fx_active: d.we200_kill_fx.as_ref().is_some_and(|k| {
+                self.last_code.is_none()
+                    && (self.battle_elapsed - k.killed_at).max(0.0)
+                        < super::real3d::FX_KILL_LIFETIME
+            }),
+            we200_kill_fx_world: d.we200_kill_fx.as_ref().map(|k| k.world),
         })
     }
 
@@ -4954,6 +5167,28 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
             s.push_str(
                 "\n[SLG-WE200-SUMMARY] m2gunfight：WE200 debug 实弹子集未启用（无候选/弹体；无 0x1002 bridge）",
             );
+        }
+        if let Some(k) = &d.we200_kill_fx {
+            let pos = [k.world[12], k.world[13], k.world[14]];
+            let rows_txt = k
+                .world
+                .iter()
+                .map(|v| format!("{v:.6}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            s.push_str(&format!(
+                "\n[SLG-WE200-KILLFX-SUMMARY] m2gunfight：WE200 普通机关炮击毁 MU201 时触发真实 oe050A.tbl 击毁爆炸 1 次（EffectsA #50；killer=WE200；非 0x1002 bridge；不产生 oe130/oe521/SE20/SE21）：\
+                 触发 f={} t={:.3}s；锚点=MU201 阵亡当 tick 真实世界矩阵 pos=({:.3},{:.3},{:.3}) world=[{}]（行主序；平移 rows[12..15]，朝向 rows[0..2][0..2] 用于 A01/A02 网格；A03 世界空间+相机 billboard）；\
+                 段：Effect0 oe050A01.mox 真实网格+motion 0.133s / Effect1 oe050A02.mox 真实网格+motion 0.400s / Effect2 oe050A03.mox 真实粒子发射器近似（0.125s/个、稳态最多8并发、每粒1.0s内层alpha、0.064s/帧、帧15纯黑跳过、固定种子静止粒子；docs/226）｜总寿命 2.410s（A01/A02/A03 最大 total）；自然衰减到 2.410s 结束（不随每次 HIT/已死目标重复；m2gunfight 收尾夹具延后到阵亡后 {:.1}s → GameOver 前播满）；\
+                 与 0x1002 路径（CombatStats.kill_fx_at）独立：m2gunfight 的 beam_shots 恒 0/bridge_calls 恒 0",
+                k.frame,
+                k.killed_at,
+                pos[0],
+                pos[1],
+                pos[2],
+                rows_txt,
+                M2GUNFIGHT_FINISH_DELAY,
+            ));
         }
         s
     }
