@@ -1530,4 +1530,146 @@ mod tests {
         assert!(owner.fuel <= 10000 - 15 * 19, "燃料 {}", owner.fuel);
         assert!(owner.fuel > 9000, "燃料仍充足 {}", owner.fuel);
     }
+
+    /// docs/234：真实多轮回转单测（不依赖 bridge / WE200）：489E50 在第一次 ATTACK-RUN 飞离 ≥4000
+    /// 后回到 state0，经 47DBB0 Normal 真实减速+转向再接近，至少完成两次 state2→0→1→2 循环；
+    /// 全程逐帧无瞬移、速度/加速度在 UN1002 规格内、燃料只按 15/1000 里程扣。
+    #[test]
+    fn full_mission_multipass_reengage_cycles_are_real_and_bounded() {
+        let ga002 = [
+            -0.997564, 0.0, 0.069757, 0.0, 0.0, 1.0, 0.0, 0.0, -0.069757, 0.0, -0.997564, 0.0,
+            2800.0, 600.0, -6800.0, 1.0,
+        ];
+        let enemy01 = [
+            -0.873772, 0.0, -0.486335, 0.0, 0.0, 1.0, 0.0, 0.0, 0.486335, 0.0, -0.873772, 0.0,
+            -11300.0, 600.0, 6000.0, 1.0,
+        ];
+        let mut owner = MotionUnitState::un1002_from_world_rows(ga002, 10000);
+        let target = MoveTarget::stationary(
+            [enemy01[12], enemy01[13], enemy01[14]],
+            [enemy01[8], enemy01[9], enemy01[10]],
+        );
+        let mut task = MoveTask::new(target.pos);
+        let dt = 1.0 / 60.0;
+        let theta_deg = |u: &MotionUnitState| -> f32 {
+            let to = [
+                target.pos[0] - u.pos[0],
+                target.pos[1] - u.pos[1],
+                target.pos[2] - u.pos[2],
+            ];
+            let c = dot3(u.forward(), to) / (len3(u.forward()) * len3(to));
+            c.clamp(-1.0, 1.0).acos().to_degrees()
+        };
+        let mut prev_pos = owner.pos;
+        let mut prev_state = task.state;
+        let mut max_step = 0.0_f32;
+        let mut max_s = 0.0_f32;
+        let mut blocks = 0i64;
+        /// (帧, 迁移前状态, 迁移后状态, dist, s, θ°)。
+        let mut transitions: Vec<(u32, TaskState, TaskState, f32, f32, f32)> = Vec::new();
+        // 每两次 state2→0（回转）之间的 state0 帧数（用来证明回转不是一帧瞬移）。
+        let mut state0_frames_since_reengage: Option<u32> = None;
+        let mut turn_details: Vec<(u32, f32, f32)> = Vec::new(); // (state0帧数, θ入, θ出)
+        let mut turn_theta_in = 0.0_f32;
+        let mut state2_entries = 0u32;
+        let mut reengages = 0u32;
+        for f in 0..9000u32 {
+            let st = tick_489e50(&mut task, &mut owner, &target, dt);
+            let _ = st;
+            let info = advance_motion_47eaa0(&mut owner, dt);
+            if info.old_s > max_s {
+                max_s = info.old_s;
+            }
+            let step = len3([
+                owner.pos[0] - prev_pos[0],
+                owner.pos[1] - prev_pos[1],
+                owner.pos[2] - prev_pos[2],
+            ]);
+            max_step = max_step.max(step);
+            assert!(
+                step <= (650.0 + dt * 200.0) * dt + 1e-3,
+                "f={f}: 每帧位移 {step} 超过 (650+200·dt)·dt 上界（禁止瞬移）"
+            );
+            prev_pos = owner.pos;
+            // 由燃料差值累计里程扣费笔数（每笔 15）。
+            let paid = (10000 - owner.fuel) / 15;
+            if paid > blocks {
+                assert_eq!(paid, blocks + 1, "f={f}: 单 tick 最多一笔 15/1000 里程油");
+                assert!(owner.odometer < 1000.0, "f={f}: 扣费后 odometer 余数应回绕到 <1000：{}", owner.odometer);
+                blocks = paid;
+            }
+            if task.state != prev_state {
+                let theta = theta_deg(&owner);
+                transitions.push((f, prev_state, task.state, task.dist, owner.s, theta));
+                match task.state {
+                    TaskState::Transition => {
+                        if prev_state == TaskState::Approach {
+                            if let Some(n) = state0_frames_since_reengage.take() {
+                                turn_details.push((n, turn_theta_in, theta));
+                            }
+                        }
+                    }
+                    TaskState::AttackRun => {
+                        state2_entries += 1;
+                    }
+                    TaskState::Approach => {
+                        assert_eq!(prev_state, TaskState::AttackRun, "只有 state2 飞离 ≥4000 才回 state0");
+                        assert!(
+                            task.dist >= 4000.0,
+                            "f={f}: state2→0 必须在 dist≥4000（实际 {}）",
+                            task.dist
+                        );
+                        reengages += 1;
+                        state0_frames_since_reengage = Some(0);
+                        turn_theta_in = theta;
+                    }
+                }
+                prev_state = task.state;
+            }
+            if let Some(n) = state0_frames_since_reengage.as_mut() {
+                *n += 1;
+            }
+        }
+        assert!(reengages >= 2, "9000 tick 内应至少真实回转 2 次（实际 {reengages}；transitions={transitions:?}）");
+        assert!(state2_entries >= 3, "首轮 + 至少两轮再攻 = state2 至少进入 3 次（实际 {state2_entries}）");
+        // 每次回转后都在 9000 tick 内再次进入 state1 → state2。
+        for r in 0..reengages {
+            let reengage_idx = transitions
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.1 == TaskState::AttackRun && t.2 == TaskState::Approach)
+                .nth(r as usize)
+                .map(|(i, _)| i)
+                .expect("reengage transition");
+            let after = &transitions[reengage_idx + 1..];
+            let pos1 = after
+                .iter()
+                .position(|t| t.1 == TaskState::Approach && t.2 == TaskState::Transition)
+                .unwrap_or_else(|| panic!("第 {} 次回转后应再次 state0→1：{transitions:?}", r + 1));
+            let pos2 = after[pos1..]
+                .iter()
+                .position(|t| t.1 == TaskState::Transition && t.2 == TaskState::AttackRun)
+                .unwrap_or_else(|| panic!("第 {} 次回转后再接近应再次 state1→2：{transitions:?}", r + 1));
+            assert!(pos2 > 0, "再次进 state1 后才进 state2");
+            assert!(after[pos1].3 < 4000.0, "再次 state0→1 的 dist 应 <4000：{}", after[pos1].3);
+            assert!(after[pos1 + pos2].3 < 800.0, "再次 state1→2 的 dist 应 <800：{}", after[pos1 + pos2].3);
+        }
+        // state2→0 之后不是瞬移转向：state0 至少持续 150 帧，期间航向向目标真实转过 ≥60°。
+        assert!(turn_details.len() >= 2, "应记录到至少两次 state0 回转：{turn_details:?}");
+        for &(frames, theta_in, theta_out) in &turn_details {
+            assert!(frames >= 150, "回转 state0 应持续 ≥150 帧（真实减速/转向）：{frames}");
+            assert!(
+                theta_in - theta_out >= 60.0,
+                "回转期间航向应向目标真实转过 ≥60°：θ {theta_in}→{theta_out}"
+            );
+        }
+        assert!(max_s <= 650.0 + dt * 200.0 + 1e-3, "max_s={max_s}");
+        assert!(max_s >= 650.0 - 1e-3, "应达到 s_max=650，max_s={max_s}");
+        assert!(max_step > 0.0 && max_step <= (650.0 + dt * 200.0) * dt + 1e-3, "max_step={max_step}");
+        assert!(owner.fuel > 8000, "9000 tick 多轮后燃料仍应充足：fuel={}", owner.fuel);
+        let used = 10000 - owner.fuel;
+        assert_eq!(used % 15, 0, "纯移动只按 15/1000 扣燃料：used={used}");
+        assert_eq!(used, 15 * blocks, "燃料账本 = 15×⌊里程/1000⌋");
+    }
+
 }

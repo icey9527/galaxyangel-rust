@@ -3205,3 +3205,371 @@ fn m2approach_we200_real_ballistics_uses_real_sphere_damages_315_and_kills_by_ac
     );
     eprintln!("[WE200-TEST-SUMMARY] {}", summary.lines().find(|l| l.starts_with("[SLG-WE200-SUMMARY]")).unwrap_or(""));
 }
+
+// ============================================================================
+// 14. docs/234（仅 debug-tools）：`--cam-script m2gunfight` —— 真实移动子集多轮回转 +
+//     WE200 普通机关炮实弹子集（无 0x1002 bridge）单独击毁 MU201
+// ============================================================================
+
+#[test]
+fn m2gunfight_real_run_we200_only_kills_times_30000_with_real_reengage_cycles() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    let hp_mu201_before = scene.unit("MU201").unwrap().hp;
+    let fuel_mu101_before = scene.unit("MU101").unwrap().fuel;
+    assert_eq!(hp_mu201_before, 30000);
+    assert_eq!(fuel_mu101_before, 10000);
+    scene.debug_m2gunfight_setup();
+    assert!(scene.m2gunfight_demo_enabled(), "m2gunfight setup 应启用新路线");
+    assert!(scene.m2approach_demo_enabled());
+    let wipe = scene.debug_m2approach_snapshot().expect("snapshot after setup");
+    assert!(wipe.gunfight, "snapshot.gunfight=true");
+    assert!(wipe.we200_enabled, "真实骨架 + 类码映射 + 真实包围球 + CombatStats 应启用 WE200 实弹子集");
+    assert_eq!(wipe.task_state, 0, "任务从状态 0 APPROACH 起跑");
+    assert_eq!(wipe.target_hp, 30000);
+    assert_eq!((wipe.bridge_calls, wipe.bridge_fired, wipe.beam_shots), (0, false, 0));
+    let setup_logs = scene.logs();
+    assert!(
+        setup_logs.iter().any(|l| {
+            l.contains("[SLG-DEMO] m2gunfight：真实移动子集+WE200普通机关炮实弹子集")
+                && l.contains("无0x1002桥")
+                && l.contains("绝无 0x1002 特殊束/step_beam_unit")
+        }),
+        "m2gunfight 横幅日志：{setup_logs:?}"
+    );
+    assert!(
+        setup_logs.iter().any(|l| l.contains("[SLG-WE200] setup") && l.contains("仅 debug m2gunfight")),
+        "WE200 setup 日志应标仅 debug m2gunfight：{setup_logs:?}"
+    );
+    assert!(
+        !setup_logs.iter().any(|l| l.contains("m2approach 单舰无避碰真实移动子集")),
+        "不得打印旧 m2approach 横幅：{setup_logs:?}"
+    );
+    let summary0 = scene.debug_m2approach_summary().expect("summary at setup");
+    assert!(summary0.contains("[SLG-MOVE-SUMMARY] m2gunfight"), "{summary0}");
+    assert!(summary0.contains("[SLG-WE200-SUMMARY] m2gunfight"), "{summary0}");
+    assert!(summary0.contains("bridge_calls=0"), "{summary0}");
+    assert!(summary0.contains("beam_shots=0"), "{summary0}");
+    assert!(summary0.contains("dmg=315/发"), "{summary0}");
+    assert!(summary0.contains("ou36A.mox") && summary0.contains("radius=166.4759"), "{summary0}");
+
+    scene.handle(InputEvent::Confirm);
+    assert!(!scene.awaiting_order(), "Confirm 放行 tick");
+    // 只启动 debug 任务：其它 AW 不下令、MU101 也不走 M1 占位攻击令。
+    for u in scene.units().iter().filter(|u| u.is_aw()) {
+        assert_eq!(u.order, ORDER_IDLE, "{} 不应被下令", u.mu_id);
+    }
+
+    let dt = 1.0 / 60.0;
+    let mut frames = 0u32;
+    let mut prev_snap = wipe;
+    let mut prev_pos = scene.unit("MU101").unwrap().pos;
+    let mut total_dist = 0.0_f64;
+    let mut max_step = 0.0_f32;
+    let mut max_s = 0.0_f32;
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut fire_logs = 0u32;
+    let mut hit_logs = 0u32;
+    let mut kill_logs = 0u32;
+    let mut first_drive_seen = false;
+    let mut stop_seen = false;
+    let mut saw_reengage_log = false;
+    let mut reengage_logs = 0u32;
+    let mut transitions: Vec<(u32, u8, u8, f32)> = Vec::new();
+    let mut outcome: Option<SlgOutcome> = None;
+    let mut kill_frame: Option<u32> = None;
+    let mut finish_frame: Option<u32> = None;
+    while frames < 9000 {
+        let fuel_t = scene.unit("MU101").unwrap().fuel;
+        let hp_before = scene.unit("MU201").unwrap().hp;
+        let hp_mu101_before = scene.unit("MU101").unwrap().hp;
+        let hp_mu103_before = scene.unit("MU103").unwrap().hp;
+        scene.tick(dt);
+        frames += 1;
+        let snap = scene.debug_m2approach_snapshot().expect("snapshot during run");
+        // 日志：LOG_MAX=7 环形窗口 → 每 tick 收集并去重（FIRE/HIT/KILL/回转/驱动）。
+        for l in &scene.logs() {
+            if !seen.insert(l.clone()) {
+                continue;
+            }
+            if l.starts_with("[SLG-WE200 t=") {
+                if l.contains("FIRE shot=") {
+                    fire_logs += 1;
+                }
+                if l.contains(" HIT]") {
+                    hit_logs += 1;
+                }
+                if l.contains(" KILL：") {
+                    kill_logs += 1;
+                }
+                if l.contains("首次驱动") {
+                    first_drive_seen = true;
+                }
+                if l.contains("停止驱动") {
+                    stop_seen = true;
+                }
+            }
+            if l.contains("m2gunfight 回转：state2→state0") {
+                saw_reengage_log = true;
+                reengage_logs += 1;
+            }
+            // 只禁止真正的 bridge 调用/光束发射日志（KILL 文案里的“不是 0x1002 debug bridge 顶替”是归因声明，不算调用）。
+            assert!(
+                !l.contains("debug bridge：状态2 ATTACK-RUN 动作帧内显式调用")
+                    && !l.contains("step_beam_unit（451E30")
+                    && !l.starts_with("[M2-0x1002"),
+                "m2gunfight 不得出现 debug bridge / 0x1002 光束调用日志：{l}"
+            );
+        }
+        // ---- 无 0x1002 bridge：每 tick 调用计数/发射/beam_shots 恒 0 ----
+        assert_eq!(snap.bridge_calls, 0, "f={frames}: m2gunfight 不得调用 step_beam_unit");
+        assert!(!snap.bridge_fired, "f={frames}: 不得 bridge fired");
+        assert_eq!(snap.beam_shots, 0, "f={frames}: beam_shots 必须恒 0");
+        // ---- 真实状态机迁移记录 ----
+        if snap.task_state != prev_snap.task_state {
+            transitions.push((frames, prev_snap.task_state, snap.task_state, snap.dist));
+            if prev_snap.task_state == 2 && snap.task_state == 0 {
+                assert!(snap.dist >= 4000.0, "f={frames}: state2→0 须在 dist≥4000（实际 {}）", snap.dist);
+            }
+        }
+        // ---- 移动：逐帧无瞬移上界、M1Unit.pos 同步 ----
+        let u = scene.unit("MU101").unwrap();
+        let step = ((u.pos[0] - prev_pos[0]).powi(2)
+            + (u.pos[1] - prev_pos[1]).powi(2)
+            + (u.pos[2] - prev_pos[2]).powi(2))
+        .sqrt();
+        total_dist += step as f64;
+        max_step = max_step.max(step);
+        max_s = max_s.max(snap.speed);
+        assert!(
+            step <= (650.0 + 200.0 * dt) * dt + 1e-2,
+            "f={frames}: 每帧位移 {step} 超过 (650+200·dt)·dt 上界（禁止瞬移）"
+        );
+        assert_eq!(u.pos, snap.pos, "M1Unit.pos 与移动状态同步");
+        prev_pos = u.pos;
+        // ---- WE200：would_fire = fired + rejected_fuel；fired = 5 燃料/发 ----
+        let would_delta = snap.we200_would_fire - prev_snap.we200_would_fire;
+        let fired_delta = snap.we200_shots_spawned - prev_snap.we200_shots_spawned;
+        let rej_delta = snap.we200_rejected_fuel - prev_snap.we200_rejected_fuel;
+        assert_eq!(would_delta, fired_delta + rej_delta, "f={frames}: 每个 would_fire 要么 fired 要么燃料门拒发");
+        assert_eq!(rej_delta, 0, "f={frames}: 燃料应充足（rejected_fuel 不增）fuel={}", snap.owner_fuel);
+        assert_eq!(
+            snap.we200_shots_spawned,
+            snap.we200_would_fire - snap.we200_rejected_fuel,
+            "f={frames}: fired == would_fire − rejected_fuel"
+        );
+        assert_eq!(snap.we200_ammo_fuel, 5 * snap.we200_shots_spawned as i64, "f={frames}: ammo_fuel = 5×fired");
+        // ---- 命中/伤害：每命中 4751E0 公式 dmg 恒 315；HP 实扣 = min(hp_before, 315) ----
+        let hits_delta = snap.we200_hits - prev_snap.we200_hits;
+        let formula_delta = snap.we200_formula_damage_total - prev_snap.we200_formula_damage_total;
+        assert_eq!(formula_delta, 315 * hits_delta as i64, "f={frames}: 每命中公式伤害 315（docs/232）");
+        assert_eq!(snap.we200_formula_damage_total, 315 * snap.we200_hits as i64, "公式伤害合计 = hits×315");
+        assert_eq!(snap.we200_hits_hp_applied + snap.we200_hits_gate_closed, snap.we200_hits);
+        assert_eq!(snap.we200_hits_gate_closed, 0, "f={frames}: 扣血门假设通过 → 无门关闭命中");
+        let hp_drop = hp_before - snap.target_hp;
+        let applied_delta = snap.we200_total_damage - prev_snap.we200_total_damage;
+        assert_eq!(
+            hp_drop, applied_delta,
+            "f={frames}: MU201 HP 下降只能来自 WE200（无 bridge/无其它伤害）：drop={hp_drop} applied_delta={applied_delta}"
+        );
+        assert_eq!(snap.target_hp, scene.unit("MU201").unwrap().hp, "快照 HP = M1Unit.hp（唯一 HP 源）");
+        assert_eq!(snap.we200_total_damage, 30000 - snap.target_hp.max(0), "HP 实扣 = 30000 − HP");
+        assert_eq!(hits_delta as i64, if applied_delta > 0 { 1 } else { 0 }, "单发结算（每 tick 至多 1 命中：0.15s 冷却）");
+        assert!(hp_drop == 0 || hp_drop == 315 || hp_drop == prev_snap.target_hp.min(315), "f={frames}: HP 下降 {hp_drop} 非 315/截断");
+        // ---- 其它单位不受 WE200 影响 ----
+        assert_eq!(scene.unit("MU101").unwrap().hp, hp_mu101_before, "WE200 不扣 MU101 HP");
+        if prev_snap.target_alive && snap.target_alive {
+            assert_eq!(scene.unit("MU103").unwrap().hp, hp_mu103_before, "目标存活期间 MU103 不受影响");
+        }
+        // ---- 燃料：每 tick 下降 = ammo(5×fired) + 里程(0/15)（无 bridge 800）----
+        let fuel_after = scene.unit("MU101").unwrap().fuel;
+        let fuel_drop = fuel_t - fuel_after;
+        let ammo_delta = snap.we200_ammo_fuel - prev_snap.we200_ammo_fuel;
+        assert!(fuel_drop >= ammo_delta, "f={frames}: 燃料下降 {fuel_drop} 必须至少含 ammo {ammo_delta}");
+        let non_ammo = fuel_drop - ammo_delta;
+        assert!(
+            non_ammo == 0 || non_ammo == 15 || non_ammo == 30,
+            "f={frames}: 非弹耗燃料 {non_ammo} 只能来自里程 15/1000（无 bridge 800）"
+        );
+        assert_eq!(snap.owner_fuel, fuel_after);
+        // ---- 火控只在状态 1/2 动作帧驱动（prev snapshot 是 tick 入口状态；迁移 tick 仍走旧状态动作）----
+        if snap.we200_driven_ticks > prev_snap.we200_driven_ticks {
+            assert!(
+                prev_snap.task_state == 1 || prev_snap.task_state == 2,
+                "f={frames}: 只在状态1/2驱动（prev task_state={}）",
+                prev_snap.task_state
+            );
+            assert!(prev_snap.target_alive, "f={frames}: 目标已失效的下一 tick 起不再驱动火控");
+            assert!(!snap.task_done, "f={frames}: 任务不得提前 done");
+        }
+        // ---- 击杀归因 ----
+        if !snap.target_alive && prev_snap.target_alive {
+            assert_eq!(snap.we200_killed_by, Some("WE200"), "唯一伤害源=WE200 → killed_by 必须 WE200（非 0x1002）");
+            assert_eq!(snap.target_hp, 0, "HP 扣到 0 为止（不取负）");
+            assert_eq!(snap.we200_hits, 96, "96 发命中：95×315=29925 → HP 75；第 96 发 dmg315 → HP 0");
+            assert_eq!(snap.we200_formula_damage_total, 96 * 315, "96×315=30240 公式伤害（最后 240 溢出被 max(0,hp−dmg) 截断）");
+            assert_eq!(snap.we200_total_damage, 30000);
+            kill_frame = Some(frames);
+        }
+        if snap.we200_killed_by.is_some() {
+            assert_eq!(snap.we200_killed_by, Some("WE200"), "本路线 killed_by 只能是 WE200");
+        }
+        if snap.finish_done && finish_frame.is_none() {
+            assert!(!snap.target_alive, "收尾夹具只在目标阵亡后");
+            assert_eq!(snap.we200_killed_by, Some("WE200"));
+            finish_frame = Some(frames);
+        }
+        assert_eq!(snap.we200_fx_muzzle_spawns, snap.we200_shots_spawned, "每个 FIRE 恰好 spawn 1 个枪口 CEffect");
+        assert_eq!(snap.we200_fx_hit_spawns, snap.we200_hits, "每个 HIT 恰好 spawn 1 个命中 CEffect");
+        prev_snap = snap;
+        if !scene.busy() {
+            outcome = scene.take_outcome();
+            break;
+        }
+    }
+    let outcome = outcome.expect("m2gunfight 应在 9000 tick 内形成 outcome（GameOver）");
+    assert_eq!(outcome, SlgOutcome::GameOver);
+    assert_eq!(scene.last_code(), Some(7), "收尾夹具（MU103 阵亡）→ 既有 M1 judge code 7");
+    let snap = scene.debug_m2approach_snapshot().unwrap();
+    let summary = scene.debug_m2approach_summary().expect("summary");
+    // ---- 真实回转再接近：至少一次 state2→0→1，且之后再次进入 state2 ----
+    assert!(snap.reengage_count >= 1, "至少一次真实 state2→0 回转；reengage_count={}", snap.reengage_count);
+    assert!(snap.state1_entries >= 2, "state1 至少进入 2 次：{}", snap.state1_entries);
+    assert!(snap.state2_entries >= 2, "state2 至少进入 2 次（回转后再次 state2）：{}", snap.state2_entries);
+    let first_re = transitions
+        .iter()
+        .position(|t| t.1 == 2 && t.2 == 0)
+        .unwrap_or_else(|| panic!("应观察到 state2→0 迁移：{transitions:?}"));
+    let after = &transitions[first_re + 1..];
+    let pos1 = after
+        .iter()
+        .position(|t| t.1 == 0 && t.2 == 1)
+        .unwrap_or_else(|| panic!("state2→0 后应再次 state0→1：{transitions:?}"));
+    let pos2 = after[pos1..]
+        .iter()
+        .position(|t| t.1 == 1 && t.2 == 2)
+        .unwrap_or_else(|| panic!("再次 state1 后应再次 state1→2：{transitions:?}"));
+    assert!(pos2 > 0, "先再次 0→1 再 1→2");
+    assert!(after[pos1].3 < 4000.0, "再次 0→1 dist<4000：{}", after[pos1].3);
+    assert!(after[pos1 + pos2].3 < 800.0, "再次 1→2 dist<800：{}", after[pos1 + pos2].3);
+    assert!(saw_reengage_log && reengage_logs == snap.reengage_count as u32, "回转日志条数 = reengage_count（每 tick logs() 去重收集）：{reengage_logs} vs {}", snap.reengage_count);
+
+    // ---- 击杀/伤害/发弹账本 ----
+    assert!(snap.we200_enabled);
+    assert_eq!(snap.we200_killed_by, Some("WE200"), "MU201 必须由 WE200 击杀（非 0x1002）");
+    assert_eq!(snap.target_hp, 0, "MU201 最终 HP=0");
+    assert_eq!(snap.we200_hits, 96);
+    assert_eq!(snap.we200_hits_hp_applied, 96);
+    assert_eq!(snap.we200_hits_gate_closed, 0);
+    assert_eq!(snap.we200_total_damage, 30000, "HP 实扣合计 30000（95×315 + 末发 75）");
+    assert_eq!(snap.we200_formula_damage_total, 30240, "4751E0 公式伤害合计 = 命中数×315 = 96×315");
+    assert_eq!(snap.we200_shots_spawned, snap.we200_would_fire, "燃料充足：fired == would_fire");
+    assert_eq!(snap.we200_rejected_fuel, 0);
+    assert_eq!(fire_logs as u64, snap.we200_shots_spawned, "FIRE 日志条数 = fired（逐 tick 收集去重）");
+    assert_eq!(hit_logs as u64, snap.we200_hits, "HIT 日志条数 = hits");
+    assert_eq!(kill_logs, 1, "恰好一条 WE200 KILL 日志");
+    assert!(first_drive_seen, "首次驱动日志");
+    assert!(stop_seen, "目标阵亡后停止驱动日志");
+    assert_eq!(
+        snap.we200_expired_range + snap.we200_expired_max_age + snap.we200_hits + snap.we200_expired_target_dead,
+        snap.we200_shots_spawned,
+        "弹体去向完结：每发生成弹恰好结算一次（命中/射程/寿命/目标死亡）"
+    );
+    assert_eq!(snap.we200_expired_max_age, 0, "3500/2000=1.75s < 3.0s → 正常不会先到寿命");
+    assert_eq!(snap.we200_active_shots, 0, "收局时无在飞弹");
+    assert_eq!((snap.we200_fx_muzzle_active, snap.we200_fx_hit_active), (0, 0), "收局时超过真实表寿命的 WE200 FX 应已清空");
+    let first_fire = snap.we200_fx_first_fire_frame.expect("首次 WE200 FIRE 帧");
+    let first_hit = snap.we200_fx_first_hit_frame.expect("首次 WE200 HIT 帧");
+    assert!(first_hit > first_fire, "首 HIT 晚于首 FIRE（真实弹体飞行）：fire={first_fire} hit={first_hit}");
+    // ---- 无 bridge / 无 beam ----
+    assert_eq!(snap.bridge_calls, 0, "bridge_calls（step_beam_unit 调用数）恒 0");
+    assert!(!snap.bridge_fired);
+    assert_eq!(snap.beam_shots, 0, "beam_shots 恒 0");
+    // ---- 单位状态 ----
+    assert!(scene.unit("MU101").unwrap().alive, "MU101 仍存活（目标阵亡后 489E50 Brake）");
+    assert!(!scene.unit("MU201").unwrap().alive, "MU201 阵亡");
+    assert!(!scene.unit("MU103").unwrap().alive, "仅收尾夹具压 MU103 阵亡");
+    assert_eq!(scene.unit("MU103").unwrap().hp, 0);
+    assert_eq!(scene.unit("MU101").unwrap().order, ORDER_IDLE, "MU101 始终未走 M1 占位攻击令");
+    assert_eq!(scene.unit("MU101").unwrap().shots_fired, 0, "无 0x1002 切片/无 M1 占位开火 → shots_fired=0");
+    for u in scene.units().iter().filter(|u| u.is_aw() && u.mu_id != "MU101" && u.mu_id != "MU103") {
+        assert_eq!(u.order, ORDER_IDLE, "{} 始终待机", u.mu_id);
+        assert_eq!(u.shots_fired, 0);
+        assert!(u.alive);
+    }
+    assert!(snap.task_done, "目标失效 → 489E50 47E170 Brake/return 1");
+    assert!(snap.finish_done, "收尾夹具已执行");
+    let kf = kill_frame.expect("kill frame");
+    let ff = finish_frame.expect("finish frame");
+    assert!(ff >= kf + 90, "收尾夹具在目标阵亡后约 1.6s（≈96 tick）：kill={kf} finish={ff}");
+    assert!((ff - kf) as f32 * dt <= 1.6 + 0.30, "收尾夹具不得早于 1.6s 过多：{}s", (ff - kf) as f32 * dt);
+    assert!(frames < 9000, "整局帧数应在 9000 内：{frames}");
+    // ---- 速度/无瞬移上界 ----
+    assert!(max_s <= 650.0 + 200.0 * dt + 1e-3, "max_s={max_s}");
+    assert!(max_step > 0.0);
+    // ---- 燃料账本：= 10000 − 里程耗(15/1000, 来自 odometer/累计位移) − 5×发弹（无 bridge 800）----
+    let odo = summary
+        .lines()
+        .find(|l| l.starts_with("[SLG-MOVE-SUMMARY] m2gunfight"))
+        .and_then(|l| we200_f32_after(l, "odometer="))
+        .expect("summary odometer");
+    let final_fuel = scene.unit("MU101").unwrap().fuel;
+    let total_drop = fuel_mu101_before - final_fuel;
+    let ammo = snap.we200_ammo_fuel;
+    let mile_cost = total_drop - ammo;
+    assert!(mile_cost >= 0, "mile_cost={mile_cost}");
+    assert_eq!(mile_cost % 15, 0, "里程耗 = 15×⌊累计里程/1000⌋ → 15 的倍数；实际 {mile_cost}");
+    let blocks = mile_cost / 15;
+    let expected_blocks = ((total_dist as f32 - odo).max(0.0) / 1000.0).round() as i64;
+    assert!(
+        (blocks - expected_blocks).abs() <= 1,
+        "里程扣费笔数 {blocks} 应与累计位移/odometer余数闭合（total_dist={total_dist:.2}, odo={odo} → {expected_blocks}）"
+    );
+    assert_eq!(total_drop, mile_cost + ammo, "燃料账本闭合：里程 + WE200 ammo（无 bridge 燃料）");
+    assert_eq!(ammo, 5 * snap.we200_shots_spawned as i64);
+    assert!(final_fuel > 0, "结束时燃料仍为正：{final_fuel}");
+    assert_eq!(snap.owner_fuel, final_fuel);
+    // ---- 摘要（m2gunfight 独立摘要；不声称 bridge/0x1002）----
+    for key in [
+        "[SLG-MOVE-SUMMARY] m2gunfight",
+        "[SLG-WE200-SUMMARY] m2gunfight",
+        "reengage_count(state2→0)=",
+        "bridge_calls=0",
+        "beam_shots=0",
+        "killed_by=Some(\"WE200\")",
+        "formula_damage_total=30240",
+        "total_damage=30000",
+        "hits=96",
+        "dmg=315/发",
+        "ou36A.mox",
+        "radius=166.4759",
+        "无 0x1002 特殊束/debug bridge/step_beam_unit",
+    ] {
+        assert!(summary.contains(key), "m2gunfight 摘要缺少 {key}：\n{summary}");
+    }
+    assert!(summary.contains(&format!("reengage_count(state2→0)={}", snap.reengage_count)), "{summary}");
+    assert!(summary.contains(&format!("shots_spawned={} ", snap.we200_shots_spawned)), "{summary}");
+    assert!(summary.contains(&format!("would_fire={}", snap.we200_would_fire)), "{summary}");
+    assert!(summary.contains(&format!("ammo_fuel={}", snap.we200_ammo_fuel)), "{summary}");
+    eprintln!(
+        "[M2GUNFIGHT-TEST] frames={frames} would_fire={} fired={} rejected_fuel={} hits={} formula={} hp_applied={} fuel 10000→{} (mile={} ammo={} blocks={} odo={:.2}) entries(state1={},state2={}) reengage={} kill_frame={kf} finish_frame={ff} bridge_calls={} beam_shots={} killer={:?} transitions={transitions:?}",
+        snap.we200_would_fire,
+        snap.we200_shots_spawned,
+        snap.we200_rejected_fuel,
+        snap.we200_hits,
+        snap.we200_formula_damage_total,
+        snap.we200_total_damage,
+        final_fuel,
+        mile_cost,
+        ammo,
+        blocks,
+        odo,
+        snap.state1_entries,
+        snap.state2_entries,
+        snap.reengage_count,
+        snap.bridge_calls,
+        snap.beam_shots,
+        snap.we200_killed_by,
+    );
+}

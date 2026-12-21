@@ -416,6 +416,159 @@ fn m2approach_due(
     out
 }
 
+/// docs/234：`--cam-script m2gunfight`（仅 debug-tools / 仅 0x0111）的 11 张额外关键时刻截图
+/// （既有 5 张照旧生成；这 11 张只在该脚本下多存）。文件名 `slg_<payload>_m2gunfight_*.png`。
+/// 时点全部由**真实事件/真实状态机**驱动（不是固定帧号）：state1/2 进入、WE200 FIRE/HIT、
+/// state2→0 回转后的真实转向/再次 state1/state2、WE200 击毁、收尾夹具后。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum M2GunfightShot {
+    /// 01：任务启动后第 1 tick（MU101 追尾近景；state0 dist≈19043）。
+    Start,
+    /// 02：第一轮状态0 APPROACH 途中（dist≤12000）。
+    ApproachMid,
+    /// 03：第一轮进入状态1 后 6 tick（dist<4000；双舰过肩取景）。
+    State1,
+    /// 04：第一轮进入状态2 后 2 tick（dist<800；ATTACK-RUN）。
+    State2,
+    /// 05：首次 WE200 FIRE 后 `M2APPROACH_WE200_FIRE_SHOT_DELAY` tick（真实枪口 CEffect 近景）。
+    FirstWe200Fire,
+    /// 06：首次 WE200 HIT 后 `M2APPROACH_WE200_HIT_SHOT_DELAY` tick（真实命中 CEffect 近景）。
+    FirstHit,
+    /// 07：第一次 state2→state0 回转中（真实 47DBB0 Normal 减速转向，θ∈[60°,150°]；过肩双舰取景）。
+    TurnState0Reengage,
+    /// 08：回转后再次进入状态1（第 2 轮接近；state1 进入后 6 tick）。
+    ReengageState1,
+    /// 09：第 2 次进入状态2 后 2 tick（第二轮 ATTACK-RUN；仅当目标仍存活走到这里）。
+    SecondPassState2,
+    /// 10：MU201 被 WE200 击毁后 ≥0.35s（killed_by=WE200、无 0x1002 bridge；目标原位爆炸）。
+    TargetKilledByWe200,
+    /// 11：收尾夹具当 tick（目标阵亡约 1.6s 后 MU103→0 → judge code=7 → GameOver；finish_done）。
+    Finished,
+}
+
+impl M2GunfightShot {
+    const COUNT: usize = 11;
+    const ALL: [M2GunfightShot; Self::COUNT] = [
+        M2GunfightShot::Start,
+        M2GunfightShot::ApproachMid,
+        M2GunfightShot::State1,
+        M2GunfightShot::State2,
+        M2GunfightShot::FirstWe200Fire,
+        M2GunfightShot::FirstHit,
+        M2GunfightShot::TurnState0Reengage,
+        M2GunfightShot::ReengageState1,
+        M2GunfightShot::SecondPassState2,
+        M2GunfightShot::TargetKilledByWe200,
+        M2GunfightShot::Finished,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Start => 0,
+            Self::ApproachMid => 1,
+            Self::State1 => 2,
+            Self::State2 => 3,
+            Self::FirstWe200Fire => 4,
+            Self::FirstHit => 5,
+            Self::TurnState0Reengage => 6,
+            Self::ReengageState1 => 7,
+            Self::SecondPassState2 => 8,
+            Self::TargetKilledByWe200 => 9,
+            Self::Finished => 10,
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Start => "01_start",
+            Self::ApproachMid => "02_approach_mid",
+            Self::State1 => "03_state1",
+            Self::State2 => "04_state2",
+            Self::FirstWe200Fire => "05_first_we200_fire",
+            Self::FirstHit => "06_first_hit",
+            Self::TurnState0Reengage => "07_turn_state0_reengage",
+            Self::ReengageState1 => "08_reengage_state1",
+            Self::SecondPassState2 => "09_second_pass_state2",
+            Self::TargetKilledByWe200 => "10_target_killed_by_we200",
+            Self::Finished => "11_finished",
+        }
+    }
+
+    /// 额外截图文件名：`slg_0111_m2gunfight_01_start.png` …（既有 5 张命名不动）。
+    fn file(self, payload: u16) -> String {
+        format!("slg_{payload:04x}_m2gunfight_{}.png", self.suffix())
+    }
+}
+
+/// 返回本帧新到时的 `m2gunfight` 额外截图（按 `ALL` 顺序）。条件 = 真实任务状态/回转计数/
+/// WE200 FIRE/HIT/击毁事件（不是帧号拍脑袋）：每项一旦满足即入队（pending 被占则等下一帧，不丢图）。
+fn m2gunfight_due(
+    done: &[bool; M2GunfightShot::COUNT],
+    snap: Option<M2ApproachSnapshot>,
+) -> Vec<M2GunfightShot> {
+    let Some(s) = snap else {
+        return Vec::new();
+    };
+    if !s.gunfight {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (i, shot) in M2GunfightShot::ALL.into_iter().enumerate() {
+        if done[i] {
+            continue;
+        }
+        let due = match shot {
+            M2GunfightShot::Start => s.frames >= 1,
+            M2GunfightShot::ApproachMid => {
+                s.reengage_count == 0 && s.task_state == 0 && s.frames > 1 && s.dist <= 12000.0
+            }
+            M2GunfightShot::State1 => {
+                s.reengage_count == 0
+                    && s.task_state == 1
+                    && s.state1_entered_frame.is_some_and(|f| s.frames >= f + 6)
+            }
+            M2GunfightShot::State2 => {
+                s.reengage_count == 0
+                    && s.task_state == 2
+                    && s.state2_entered_frame.is_some_and(|f| s.frames >= f + 2)
+            }
+            M2GunfightShot::FirstWe200Fire => s
+                .we200_fx_first_fire_frame
+                .is_some_and(|f| s.frames >= f + M2APPROACH_WE200_FIRE_SHOT_DELAY),
+            M2GunfightShot::FirstHit => s
+                .we200_fx_first_hit_frame
+                .is_some_and(|f| s.frames >= f + M2APPROACH_WE200_HIT_SHOT_DELAY),
+            M2GunfightShot::TurnState0Reengage => {
+                s.reengage_count >= 1
+                    && s.task_state == 0
+                    && s.last_reengage_frame.is_some_and(|f| s.frames >= f + 8)
+                    && (60.0..=150.0).contains(&s.theta_deg)
+            }
+            M2GunfightShot::ReengageState1 => {
+                s.reengage_count >= 1
+                    && s.task_state == 1
+                    && s.last_state1_entered_frame.is_some_and(|f| s.frames >= f + 6)
+            }
+            M2GunfightShot::SecondPassState2 => {
+                s.state2_entries >= 2
+                    && s.task_state == 2
+                    && s.last_state2_entered_frame.is_some_and(|f| s.frames >= f + 2)
+            }
+            M2GunfightShot::TargetKilledByWe200 => {
+                s.we200_killed_by == Some("WE200")
+                    && s.target_died_age.is_some_and(|a| a >= 0.35)
+            }
+            // 收尾夹具与 judge code=7 在同一 tick：此时 04_verdict 已占用 pending → 本图入队，
+            // 下一 tick 发射/捕获（scene 仍在 0.6s finish 窗口内 → 画面即 finished/verdict）。
+            M2GunfightShot::Finished => s.finish_done,
+        };
+        if due {
+            out.push(shot);
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutoInput {
     Confirm,
@@ -546,8 +699,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" | "m2watch" | "m2battle" | "m2approach" => low,
-            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/none，拿到 {raw:?}")),
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" | "m2watch" | "m2battle" | "m2approach" | "m2gunfight" => low,
+            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/m2gunfight/none，拿到 {raw:?}")),
             }
         }
     };
@@ -612,8 +765,9 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "m2watch" => "m2watch",
         "m2battle" => "m2battle",
         "m2approach" => "m2approach",
+        "m2gunfight" => "m2gunfight",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/m2gunfight/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
@@ -681,6 +835,10 @@ struct Sandbox {
     m2approach_done: [bool; M2ApproachShot::COUNT],
     /// docs/227：`m2approach` 额外截图队列（`pending_shot` 占用时在此等待，不丢图、不改既有图时序）。
     m2approach_queue: VecDeque<M2ApproachShot>,
+    /// docs/234：`--cam-script m2gunfight` 的 11 张额外截图是否已入队（见 [`M2GunfightShot`]）。
+    m2gunfight_done: [bool; M2GunfightShot::COUNT],
+    /// docs/234：`m2gunfight` 额外截图队列（`pending_shot` 占用时在此等待，不丢图、不改既有图时序）。
+    m2gunfight_queue: VecDeque<M2GunfightShot>,
     phase: Phase,
     scene: Option<SlgScene>,
     /// 真实 0x1002 战斗音效（SE21 命中音 / SE20 静默日志）：**首次 drain 到真实事件时才打开**；
@@ -739,6 +897,8 @@ impl Sandbox {
             m2battle_queue: VecDeque::new(),
             m2approach_done: [false; M2ApproachShot::COUNT],
             m2approach_queue: VecDeque::new(),
+            m2gunfight_done: [false; M2GunfightShot::COUNT],
+            m2gunfight_queue: VecDeque::new(),
             phase: Phase::Slg,
             scene: None,
             sfx: None,
@@ -789,6 +949,8 @@ impl Sandbox {
             m2battle_queue: VecDeque::new(),
             m2approach_done: [false; M2ApproachShot::COUNT],
             m2approach_queue: VecDeque::new(),
+            m2gunfight_done: [false; M2GunfightShot::COUNT],
+            m2gunfight_queue: VecDeque::new(),
             phase: Phase::Done,
             scene: None,
             sfx: None,
@@ -924,6 +1086,13 @@ impl Sandbox {
                 if let Some(shot) = self.m2approach_queue.pop_front() {
                     let name = shot.file(self.payload);
                     println!("[slg-sandbox] m2approach 额外截图 → {name}");
+                    self.request_shot(renderer, name);
+                }
+            }
+            "m2gunfight" => {
+                if let Some(shot) = self.m2gunfight_queue.pop_front() {
+                    let name = shot.file(self.payload);
+                    println!("[slg-sandbox] m2gunfight 额外截图 → {name}");
                     self.request_shot(renderer, name);
                 }
             }
@@ -1177,6 +1346,16 @@ impl Sandbox {
                                 scene.debug_m2approach_view();
                             }
                         }
+                        "m2gunfight" => {
+                            // docs/234：真实移动子集 + WE200 普通机关炮实弹子集（仅 debug-tools / 仅 0x0111）。
+                            // 与 m2approach 同样的 au 真值/真实骨架/枪口帧/motion/包围球初始化，但**无**
+                            // 0x1002 特殊束/step_beam_unit/bridge：WE200 是唯一伤害来源，目标阵亡前真实
+                            // 489E50 按 state2→0（回转）→1→2 多轮再攻。仍由既有自动 Confirm 启动任务。
+                            if let Some(scene) = self.scene.as_mut() {
+                                scene.debug_m2gunfight_setup();
+                                scene.debug_m2approach_view();
+                            }
+                        }
                         _ => {}
                     }
                     println!(
@@ -1341,6 +1520,54 @@ impl Sandbox {
                             );
                         }
                         self.m2approach_queue.push_back(shot);
+                    }
+                    self.extra_pump(renderer);
+                }
+                // docs/234：`--cam-script m2gunfight` 的 11 张额外关键时刻（真实任务状态/回转计数/WE200
+                // FIRE/HIT/击毁事件驱动；无 0x1002 bridge）。同样放在既有截图请求之后：既有 5 张时序不变。
+                if self.cam_script == "m2gunfight" {
+                    let snap = self
+                        .scene
+                        .as_ref()
+                        .and_then(|s| s.debug_m2approach_snapshot());
+                    for shot in m2gunfight_due(&self.m2gunfight_done, snap.clone()) {
+                        self.m2gunfight_done[shot.index()] = true;
+                        if let Some(s) = snap.as_ref() {
+                            println!(
+                                "[slg-sandbox] m2gunfight 时点 {}：ticks={} state={} dist={:.1} s={:.2} P=({:.1},{:.1},{:.1}) elapsed={:.3}s pass={} entries(state1={},state2={}) reengage(state2→0)={} theta={:.1}° HP={}/{} fuel={} we200(would_fire={},fired={},hits={},hp_dmg={},formula_dmg={},killed_by={:?}) bridge_fired={} bridge_calls={} beam_shots={} fx(muzzle_spawns={},hit_spawns={},muzzle_active={},hit_active={})（入队）",
+                                shot.suffix(),
+                                s.frames,
+                                s.task_state,
+                                s.dist,
+                                s.speed,
+                                s.pos[0],
+                                s.pos[1],
+                                s.pos[2],
+                                s.battle_elapsed,
+                                s.reengage_count + 1,
+                                s.state1_entries,
+                                s.state2_entries,
+                                s.reengage_count,
+                                s.theta_deg,
+                                s.target_hp,
+                                s.target_max_hp,
+                                s.owner_fuel,
+                                s.we200_would_fire,
+                                s.we200_shots_spawned,
+                                s.we200_hits,
+                                s.we200_total_damage,
+                                s.we200_formula_damage_total,
+                                s.we200_killed_by,
+                                s.bridge_fired,
+                                s.bridge_calls,
+                                s.beam_shots,
+                                s.we200_fx_muzzle_spawns,
+                                s.we200_fx_hit_spawns,
+                                s.we200_fx_muzzle_active,
+                                s.we200_fx_hit_active,
+                            );
+                        }
+                        self.m2gunfight_queue.push_back(shot);
                     }
                     self.extra_pump(renderer);
                 }
@@ -2000,6 +2227,7 @@ mod tests {
 
     fn approach_snap() -> M2ApproachSnapshot {
         M2ApproachSnapshot {
+            gunfight: false,
             frames: 1,
             task_state: 0,
             task_done: false,
@@ -2012,6 +2240,7 @@ mod tests {
             target_alive: true,
             target_pos: [-11300.0, 600.0, 6000.0],
             bridge_fired: false,
+            bridge_calls: 0,
             bridge_fired_age: None,
             beam_shots: 0,
             target_died_age: None,
@@ -2019,6 +2248,13 @@ mod tests {
             state1_entered_frame: None,
             state2_entered_frame: None,
             finish_done: false,
+            state1_entries: 0,
+            state2_entries: 0,
+            reengage_count: 0,
+            last_state1_entered_frame: None,
+            last_state2_entered_frame: None,
+            last_reengage_frame: None,
+            owner_fuel: 10000,
             we200_enabled: false,
             we200_candidates: 0,
             we200_would_fire: 0,
@@ -2034,6 +2270,7 @@ mod tests {
             we200_hits_hp_applied: 0,
             we200_hits_gate_closed: 0,
             we200_total_damage: 0,
+            we200_formula_damage_total: 0,
             we200_expired_range: 0,
             we200_expired_max_age: 0,
             we200_expired_target_dead: 0,
@@ -2049,6 +2286,7 @@ mod tests {
             we200_fx_first_fire_frame: None,
             we200_fx_first_hit_frame: None,
             target_hp: 30000,
+            target_max_hp: 30000,
         }
     }
 
@@ -2219,4 +2457,200 @@ mod tests {
             vec![M2ApproachShot::State2, M2ApproachShot::BridgeBeam, M2ApproachShot::TargetKilled]
         );
     }
+
+    // ---- docs/234：`--cam-script m2gunfight`（真实移动子集 + WE200 实弹；无 0x1002 bridge） ----
+
+    fn gunfight_snap() -> M2ApproachSnapshot {
+        let mut s = approach_snap();
+        s.gunfight = true;
+        s.we200_enabled = true;
+        s
+    }
+
+    #[test]
+    fn m2gunfight_cam_script_parses_and_shot_names() {
+        for raw in ["m2gunfight", "M2Gunfight", "  M2GUNFIGHT  "] {
+            let args: Vec<String> = ["--cam-script", raw].iter().map(|s| s.to_string()).collect();
+            match parse(&args).unwrap() {
+                DebugCmd::SlgSandbox { cam_script, .. } => assert_eq!(cam_script, "m2gunfight"),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let bad: Vec<String> = ["--cam-script", "m2gunfight2"].iter().map(|s| s.to_string()).collect();
+        let err = parse(&bad).unwrap_err();
+        assert!(err.contains("m2gunfight"), "错误文案应列 m2gunfight：{err}");
+        // 旧脚本不被吞/不混用。
+        for (raw, want) in [("m2approach", "m2approach"), ("m2watch", "m2watch"), ("m2battle", "m2battle")] {
+            let args: Vec<String> = ["--cam-script", raw].iter().map(|s| s.to_string()).collect();
+            match parse(&args).unwrap() {
+                DebugCmd::SlgSandbox { cam_script, .. } => assert_eq!(cam_script, want),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let want = [
+            "slg_0111_m2gunfight_01_start.png",
+            "slg_0111_m2gunfight_02_approach_mid.png",
+            "slg_0111_m2gunfight_03_state1.png",
+            "slg_0111_m2gunfight_04_state2.png",
+            "slg_0111_m2gunfight_05_first_we200_fire.png",
+            "slg_0111_m2gunfight_06_first_hit.png",
+            "slg_0111_m2gunfight_07_turn_state0_reengage.png",
+            "slg_0111_m2gunfight_08_reengage_state1.png",
+            "slg_0111_m2gunfight_09_second_pass_state2.png",
+            "slg_0111_m2gunfight_10_target_killed_by_we200.png",
+            "slg_0111_m2gunfight_11_finished.png",
+        ];
+        assert_eq!(M2GunfightShot::COUNT, 11);
+        for (i, s) in M2GunfightShot::ALL.into_iter().enumerate() {
+            assert_eq!(s.index(), i);
+            assert_eq!(s.file(0x0111), want[i]);
+            assert!(s.file(0x0111).contains("_m2gunfight_"));
+            assert!(!s.file(0x0111).contains("_m2approach_"));
+        }
+        let names: Vec<String> = M2GunfightShot::ALL.iter().map(|s| s.file(0x0111)).collect();
+        assert_eq!(names.len(), 11);
+        assert!(names.iter().any(|n| n.contains("07_turn_state0_reengage")), "必须含回转截图");
+        assert!(names.iter().any(|n| n.contains("10_target_killed_by_we200")), "必须含 WE200 击毁截图");
+    }
+
+    #[test]
+    fn m2gunfight_due_follows_real_state_reengage_and_we200_events() {
+        let none = [false; M2GunfightShot::COUNT];
+        // 非 m2gunfight（旧 m2approach）快照永不触发新路线截图（隔离旧路线）。
+        let mut old = approach_snap();
+        old.frames = 500;
+        old.state1_entered_frame = Some(100);
+        old.target_died_age = Some(2.0);
+        old.finish_done = true;
+        assert!(m2gunfight_due(&none, Some(old)).is_empty());
+        assert!(m2gunfight_due(&none, None).is_empty());
+
+        let mut done = none;
+        let mut s = gunfight_snap(); // frames=1, state0, dist=19043.37, θ=128°, reengage=0
+        let due = m2gunfight_due(&done, Some(s.clone()));
+        assert_eq!(due, vec![M2GunfightShot::Start]);
+        for x in &due {
+            done[x.index()] = true;
+        }
+        // 第一轮接近中段（真实 dist ≤12000）。
+        s.frames = 100;
+        s.dist = 11000.0;
+        let due = m2gunfight_due(&done, Some(s.clone()));
+        assert_eq!(due, vec![M2GunfightShot::ApproachMid]);
+        for x in &due {
+            done[x.index()] = true;
+        }
+        // 第一轮 state1：进入 +6 tick 才到时。
+        s.task_state = 1;
+        s.state1_entries = 1;
+        s.state1_entered_frame = Some(200);
+        s.last_state1_entered_frame = Some(200);
+        s.frames = 205;
+        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "state1 进入未满 +6 tick");
+        s.frames = 206;
+        let due = m2gunfight_due(&done, Some(s.clone()));
+        assert_eq!(due, vec![M2GunfightShot::State1]);
+        for x in &due {
+            done[x.index()] = true;
+        }
+        // 第一轮 state2：进入 +2 tick。
+        s.task_state = 2;
+        s.state2_entries = 1;
+        s.state2_entered_frame = Some(300);
+        s.last_state2_entered_frame = Some(300);
+        s.frames = 301;
+        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "state2 进入未满 +2 tick");
+        s.frames = 302;
+        let due = m2gunfight_due(&done, Some(s.clone()));
+        assert_eq!(due, vec![M2GunfightShot::State2]);
+        for x in &due {
+            done[x.index()] = true;
+        }
+        // 首次 WE200 FIRE / HIT（真实事件帧 + 固定 delay）。
+        s.we200_fx_first_fire_frame = Some(320);
+        s.frames = 320 + M2APPROACH_WE200_FIRE_SHOT_DELAY - 1;
+        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "FIRE 近景时点未到");
+        s.frames = 320 + M2APPROACH_WE200_FIRE_SHOT_DELAY;
+        let due = m2gunfight_due(&done, Some(s.clone()));
+        assert_eq!(due, vec![M2GunfightShot::FirstWe200Fire]);
+        for x in &due {
+            done[x.index()] = true;
+        }
+        s.we200_fx_first_hit_frame = Some(340);
+        s.frames = 340 + M2APPROACH_WE200_HIT_SHOT_DELAY - 1;
+        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "HIT 近景时点未到");
+        s.frames = 340 + M2APPROACH_WE200_HIT_SHOT_DELAY;
+        let due = m2gunfight_due(&done, Some(s.clone()));
+        assert_eq!(due, vec![M2GunfightShot::FirstHit]);
+        for x in &due {
+            done[x.index()] = true;
+        }
+        // state2→0 回转：必须先有真实 reengage；θ 在 60..=150° 的转向中段才到时。
+        s.reengage_count = 1;
+        s.last_reengage_frame = Some(1000);
+        s.task_state = 0;
+        s.theta_deg = 175.0;
+        s.frames = 1030;
+        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "刚回转仍近乎背向 → 不截回转图");
+        s.theta_deg = 170.0;
+        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "θ>150° 未到回转中段");
+        s.theta_deg = 120.0;
+        s.frames = 1007;
+        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "回转后 +8 tick 未到");
+        s.frames = 1008;
+        let due = m2gunfight_due(&done, Some(s.clone()));
+        assert_eq!(due, vec![M2GunfightShot::TurnState0Reengage]);
+        for x in &due {
+            done[x.index()] = true;
+        }
+        // 回转后再次 state1（第 2 轮）。
+        s.task_state = 1;
+        s.state1_entries = 2;
+        s.last_state1_entered_frame = Some(1300);
+        s.frames = 1306;
+        let due = m2gunfight_due(&done, Some(s.clone()));
+        assert_eq!(due, vec![M2GunfightShot::ReengageState1]);
+        for x in &due {
+            done[x.index()] = true;
+        }
+        // 第二次进入 state2。
+        s.task_state = 2;
+        s.state2_entries = 2;
+        s.last_state2_entered_frame = Some(1400);
+        s.frames = 1401;
+        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "第二 pass state2 未到 +2");
+        s.frames = 1402;
+        let due = m2gunfight_due(&done, Some(s.clone()));
+        assert_eq!(due, vec![M2GunfightShot::SecondPassState2]);
+        for x in &due {
+            done[x.index()] = true;
+        }
+        // WE200 击毁：必须 killed_by=WE200 且阵亡 ≥0.35s；0x1002 归因不触发。
+        s.target_alive = false;
+        s.target_hp = 0;
+        s.we200_killed_by = Some("0x1002");
+        s.target_died_age = Some(0.5);
+        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "0x1002 归因不得触发 WE200 击毁图");
+        s.we200_killed_by = Some("WE200");
+        s.target_died_age = Some(0.20);
+        assert!(m2gunfight_due(&done, Some(s.clone())).is_empty(), "击毁后 0.20s 未到");
+        s.target_died_age = Some(0.35);
+        let due = m2gunfight_due(&done, Some(s.clone()));
+        assert_eq!(due, vec![M2GunfightShot::TargetKilledByWe200]);
+        for x in &due {
+            done[x.index()] = true;
+        }
+        // 收尾夹具当 tick（目标阵亡约 1.6s 后）：finish_done → 11_finished 入队（与 04_verdict 同 tick，
+        // 由 pending 次序顺延一帧捕获）。
+        s.finish_done = true;
+        s.target_died_age = Some(1.60);
+        let due = m2gunfight_due(&done, Some(s.clone()));
+        assert_eq!(due, vec![M2GunfightShot::Finished]);
+        for x in &due {
+            done[x.index()] = true;
+        }
+        assert!(done.iter().all(|b| *b), "11 张全部到时：{done:?}");
+        assert!(m2gunfight_due(&done, Some(s)).is_empty(), "全部截过后不再触发");
+    }
+
 }

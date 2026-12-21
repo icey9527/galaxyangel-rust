@@ -569,6 +569,32 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
     // 不是 WE200 机关炮 —— 横幅与日志必须分别标注（两套同时显示）。
     #[cfg(feature = "debug-tools")]
     if let Some(line) = scene.debug_m2approach_hud_line() {
+        if scene.m2gunfight_demo_enabled() {
+            // docs/234（仅 debug `--cam-script m2gunfight`）：独立 6 行 debug 横幅（旧 m2approach 像素不变）。
+            // 每行按 SystemFont::advance().round() 实宽核对 ≤632px（draw_text 逐字取整）。
+            fill_rect(&mut c, 0, 58, W as i32, 100, premul([10, 14, 24], 215));
+            if let Some(fb) = font_body {
+                const GUNFIGHT_BANNER: [&str; 5] = [
+                    "[SLG-DEMO] m2gunfight：真实移动子集+WE200普通机关炮实弹子集",
+                    "debug注入任务；非默认局/非完整1:1；无0x1002桥(无oe130/oe521)",
+                    "省略47CBA0避碰/433440路径/完整478690自动索敌/CShot(OcShot)几何；包围球近似",
+                    "WE200槽0：would_fire→扣5燃料/0.15s冷却→弹速2000/射程3500→4751E0 315伤害/发",
+                    "真实CEffect+SE(oe150A/oe080A01..03;SE38/60)；回转:2≥4000→0减速转向→1→<800→2",
+                ];
+                for (i, text) in GUNFIGHT_BANNER.iter().enumerate() {
+                    draw_text(&mut c, fb, 4, 58 + 16 * i as i32, text, if i == 0 { C_HINT } else { C_DIM }, 632);
+                }
+                draw_text(
+                    &mut c,
+                    fb,
+                    4,
+                    138,
+                    &format!("MU101→MU201 {line}"),
+                    C_TEXT,
+                    632,
+                );
+            }
+        } else {
         fill_rect(&mut c, 0, 58, W as i32, 84, premul([10, 14, 24], 215));
         if let Some(fb) = font_body {
             draw_text(
@@ -616,6 +642,7 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
                 C_TEXT,
                 632,
             );
+        }
         }
     }
     c

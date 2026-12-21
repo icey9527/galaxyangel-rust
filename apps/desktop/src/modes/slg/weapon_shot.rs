@@ -527,6 +527,9 @@ pub(crate) struct WeaponShots {
     pub hits_hp_applied: u64,
     pub hits_gate_closed: u64,
     pub hit_damage_total: i64,
+    /// docs/234：命中公式伤害合计 `Σ 每次命中(4751E0)的 dmg`（= `hit_log[*].dmg` 之和；扣血门关闭的命中不计）。
+    /// 与 `hit_damage_total`（HP 实扣，`max(0, hp-dmg)` 截断）区分：最后一发击毁时 `dmg` 可能大于剩余 HP。
+    pub hit_formula_damage_total: i64,
     pub expired_range: u64,
     pub expired_max_age: u64,
     pub expired_target_dead: u64,
@@ -706,6 +709,7 @@ impl WeaponShots {
                 if hp_applied {
                     self.hits_hp_applied += 1;
                     self.hit_damage_total += hp_before - hp_after;
+                    self.hit_formula_damage_total += dmg;
                 } else {
                     self.hits_gate_closed += 1;
                 }
