@@ -109,6 +109,14 @@ pub(crate) struct PilotCombat {
     pub defense: f32,
     /// `pilot` 成长合并索引 `g = #14>0 ? #14-1 : -1`（`sub_44B2B0` 51922-51927）。
     pub growth_g: i32,
+    /// PA/PE `#5` → `unit+960`（`sub_47A6C0`：`unit+960 = pilot+44`）。**不参与成长合并**
+    /// （`sub_44B2B0` 51940-51945 直接 `atof`）。
+    pub pilot5: f32,
+    /// PA/PE `#6` → `unit+964`（`unit+964 = pilot+48`）。**不参与成长合并**。
+    /// docs/232：4751E0 伤害乘区 `((E+72?A+964:0)+1)` 用的就是它；PI1002 真值 **0.50**。
+    pub pilot6: f32,
+    /// PA/PE `#7` → `unit+968`（`unit+968 = pilot+52`；参与成长合并）。
+    pub pilot7: f32,
 }
 
 impl PilotCombat {
@@ -123,6 +131,9 @@ impl PilotCombat {
             attack: p.f32(13)?,
             defense: p.f32(11)?,
             growth_g: if g_raw > 0 { (g_raw - 1) as i32 } else { -1 },
+            pilot5: p.f32(5)?,
+            pilot6: p.f32(6)?,
+            pilot7: p.f32(7)?,
         })
     }
 
@@ -187,6 +198,17 @@ pub(crate) struct CombatStats {
     pub growth_g: i32,
     /// `unit+948` = UN `#133` 防壁/装甲整数。
     pub armor: i64,
+    /// `unit+960` ← 机师 `#5` 原值（不成长合并；`478A80` 的 v17 = A+968 + A+960 + A+564 用）。
+    pub a960: f32,
+    /// `unit+964` ← 机师 `#6` 原值（不成长合并；`4751E0` 的 `A+964` 乘区源；PI1002=0.50）。
+    pub a964: f32,
+    /// `unit+968` ← 机师 `#7`（成长合并后；`478A80` 的 v17 用）。
+    pub a968: f32,
+    /// `#7` 合并前原始值（`apply_save_growth` 重算用）。
+    pub a968_base: f32,
+    /// `unit+952` ← UN `#134`（`atof`，float；`sub_448990` 51271-51273；`4751E0` 的 v53 系数源）。
+    /// MU201（UN2107）真值 **1.00** → v53 恒 1.0（与 `ctx+13292` 无关）。
+    pub t952: f32,
     /// 0x1002 已开火次数（第一版：开火消耗 SP 后未接回充，通常只开火 1 次）。
     pub beam_shots: u32,
     /// 0x1002 开火持续阶段累计时间（`unit+1776` 的切片；`sub_4520C0` 每帧 `+= dt`）。
@@ -219,7 +241,7 @@ pub(crate) struct CombatStats {
 }
 
 impl CombatStats {
-    pub(crate) fn new(pilot: &PilotCombat, armor: i64) -> Self {
+    pub(crate) fn new(pilot: &PilotCombat, armor: i64, t952: f32) -> Self {
         // 新档/无存档上下文：records[1] 的 dword1=dword7=0 → a5=0,a6=0（tableA[0]=0.0）。
         // 真实对局由 `apply_save_growth` 用 SaveMirror 的 6×48B 记录覆盖。
         let (attack, defense) = if pilot.growth_g >= 0 {
@@ -229,6 +251,11 @@ impl CombatStats {
             )
         } else {
             (pilot.attack, pilot.defense)
+        };
+        let a968 = if pilot.growth_g >= 0 {
+            merge_pilot_coeff(pilot.pilot7, 0, 0)
+        } else {
+            pilot.pilot7
         };
         Self {
             sp: pilot.initial_sp,
@@ -240,6 +267,11 @@ impl CombatStats {
             defense_base: pilot.defense,
             growth_g: pilot.growth_g,
             armor,
+            a960: pilot.pilot5,
+            a964: pilot.pilot6,
+            a968,
+            a968_base: pilot.pilot7,
+            t952,
             beam_shots: 0,
             beam_elapsed: 0.0,
             beam_window_closed: false,
@@ -265,6 +297,7 @@ impl CombatStats {
         let (a5, a6) = growth_axes(records, self.growth_g);
         self.attack = merge_pilot_coeff(self.attack_base, a5, a6);
         self.defense = merge_pilot_coeff(self.defense_base, a5, a6);
+        self.a968 = merge_pilot_coeff(self.a968_base, a5, a6);
     }
 
     /// `sub_451E30` 开火消耗：先扣 100 SP（`SP<=100 → 0`），`SP>100` 才重算倍率。
@@ -334,8 +367,11 @@ mod tests {
             attack: att,
             defense: def,
             growth_g: 1,
+            pilot5: 0.0,
+            pilot6: 0.0,
+            pilot7: 0.0,
         };
-        CombatStats::new(&p, armor)
+        CombatStats::new(&p, armor, 1.0)
     }
 
     #[test]
@@ -417,8 +453,11 @@ mod tests {
             attack: 0.70,
             defense: 0.20,
             growth_g: 1,
+            pilot5: 0.0,
+            pilot6: 0.0,
+            pilot7: 0.0,
         };
-        let mut s = CombatStats::new(&p, 0);
+        let mut s = CombatStats::new(&p, 0, 1.0);
         assert_eq!((s.attack, s.defense), (0.35, 0.10));
         let mut rec2 = [[0u8; 48]; 6];
         rec2[1][4..8].copy_from_slice(&4i32.to_le_bytes());
@@ -426,7 +465,7 @@ mod tests {
         s.apply_save_growth(&rec2);
         assert!((s.attack - 0.57).abs() < 1e-6 && (s.defense - 0.32).abs() < 1e-6);
         let p2 = PilotCombat { growth_g: -1, ..p };
-        let s2 = CombatStats::new(&p2, 0);
+        let s2 = CombatStats::new(&p2, 0, 1.0);
         assert_eq!((s2.attack, s2.defense), (0.70, 0.20));
     }
 

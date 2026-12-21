@@ -124,6 +124,26 @@ struct CamRig {
     max: f32,
 }
 
+/// docs/232（仅 debug-tools）：单个真实实例的模型顶点世界 AABB 与其外接球（WE200 命中判定用）。
+/// 全部来自 `ModelCpu.parts[*].vertices`（真实 `.mox` 网格经骨架摆放后的模型空间坐标）× 当前
+/// 实例世界矩阵 —— 不是拍脑袋半径，也不是原版 CShot 的几何碰撞。
+#[cfg(feature = "debug-tools")]
+#[derive(Clone, Debug)]
+pub(super) struct DebugBoundingSphere {
+    pub unit_id: String,
+    /// 世界 AABB 最小/最大角。
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    /// AABB 中心（作为包围球中心）。
+    pub center: [f32; 3],
+    /// 球半径 = 所有世界顶点到 `center` 的最大距离（比 AABB 半对角线更紧，仍覆盖全部顶点）。
+    pub radius: f32,
+    /// AABB 外接球半对角线（对照；≥ radius）。
+    pub aabb_half_diagonal: f32,
+    pub vertex_count: usize,
+    pub part_count: usize,
+}
+
 /// `--cam-script m2watch`（仅 debug-tools）观测机位的结果：3D 实例位置、机位与屏幕包围盒。
 #[cfg(feature = "debug-tools")]
 #[derive(Clone, Debug)]
@@ -3747,6 +3767,57 @@ impl SlgReal3d {
         } else {
             None
         }
+    }
+
+    /// docs/232（仅 debug-tools）：按 `unit_id` 取真实模型顶点的世界 AABB 与外接球
+    /// （WE200 命中判定的 debug 近似；数据 = `ModelCpu.parts[*].vertices` × 当前实例世界矩阵）。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn debug_unit_bounding_sphere(&self, unit_id: &str) -> Option<DebugBoundingSphere> {
+        let idx = self
+            .instances
+            .iter()
+            .position(|i| !i.is_background && i.unit_id == unit_id)?;
+        let inst = self.instances.get(idx)?;
+        let model = self.models.get(inst.model)?;
+        let mut mn = [f32::INFINITY; 3];
+        let mut mx = [f32::NEG_INFINITY; 3];
+        let mut pts: Vec<[f32; 3]> = Vec::new();
+        for part in &model.parts {
+            for v in &part.vertices {
+                let p = inst.world.transform_point(v.position);
+                if !p.iter().all(|x| x.is_finite()) {
+                    continue;
+                }
+                for a in 0..3 {
+                    mn[a] = mn[a].min(p[a]);
+                    mx[a] = mx[a].max(p[a]);
+                }
+                pts.push(p);
+            }
+        }
+        if pts.is_empty() || !mn.iter().all(|x| x.is_finite()) || !mx.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        let center = [(mn[0] + mx[0]) * 0.5, (mn[1] + mx[1]) * 0.5, (mn[2] + mx[2]) * 0.5];
+        let mut radius = 0.0_f32;
+        for p in &pts {
+            let d = ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2) + (p[2] - center[2]).powi(2)).sqrt();
+            if d.is_finite() && d > radius {
+                radius = d;
+            }
+        }
+        let aabb_half_diagonal = 0.5
+            * ((mx[0] - mn[0]).powi(2) + (mx[1] - mn[1]).powi(2) + (mx[2] - mn[2]).powi(2)).sqrt();
+        Some(DebugBoundingSphere {
+            unit_id: inst.unit_id.clone(),
+            min: mn,
+            max: mx,
+            center,
+            radius,
+            aabb_half_diagonal,
+            vertex_count: pts.len(),
+            part_count: model.parts.len(),
+        })
     }
 
     fn upload(&mut self, renderer: &mut Renderer) -> Result<(), String> {

@@ -237,6 +237,9 @@ const M2APPROACH_OWNER: &str = "MU101";
 /// 演示目标：EF 最近目标 MU201（UN2107，静止）。
 #[cfg(feature = "debug-tools")]
 const M2APPROACH_TARGET: &str = "MU201";
+/// docs/232：MU201 的真实模型资产名（mp01_1_1 `UN2107 #20`；只用于包围球来源日志）。
+#[cfg(feature = "debug-tools")]
+const M2APPROACH_TARGET_MOX: &str = "ou36A.mox";
 /// debug 取景：两舰直线距离 > 此值时追踪 MU101 近景；≤ 此值后每帧过肩双舰取景（相机在 MU101 后上方
 /// 沿 MU101→MU201 方向看；仅显示，不是原版规则）。真实首轮：并集 AABB 反算的最小距离在 4000 距离
 /// 把两舰缩成 ~5px 小点 → 改用过肩机位。
@@ -257,7 +260,7 @@ const M2APPROACH_SAFETY_FINISH: f32 = 80.0;
 /// 出生世界矩阵（GA002/ENEMY01）运行真实公式；不是默认局行为、也不是完整 1:1。
 #[cfg(feature = "debug-tools")]
 struct M2ApproachWeapon {
-    /// 纯火控状态机（docs/230 §1：`weapon.rs`；仅日志候选）。
+    /// 纯火控状态机（docs/230 §1：`weapon.rs`；docs/232：成功候选扣 5 燃料并 `fired`）。
     fc: super::weapon::WeaponFireControl,
     /// 真实 `ou03A_frame.x` 骨架命名帧世界矩阵（单位/模型空间，行主序）。
     skeleton: super::weapon::SkeletonFrames,
@@ -277,6 +280,36 @@ struct M2ApproachWeapon {
     logged_first_drive: bool,
     /// 目标失效后停止驱动只打一次。
     logged_stop: bool,
+    /// docs/232：实弹飞行/包围球近似命中/4751E0 伤害（`weapon_shot.rs`）。
+    shots: super::weapon_shot::WeaponShots,
+    /// 目标真实模型包围球（世界空间；MU201 静止 → setup 时求一次）。
+    target_sphere: super::weapon_shot::TargetSphere,
+    /// setup 时记录的真实网格包围球来源数据（日志/摘要/测试断言用）。
+    sphere_info: M2ApproachSphereInfo,
+    /// 目标系数快照（`T+564/T+948/T+980/T+952`，来自 `CombatStats`；生成事件时复制进 E）。
+    target_coeffs: super::weapon_shot::We200TargetCoeffs,
+    /// `4751E0` 扣血门三项（ctx+8852=0 / T+1440&0x20=1 / T+1180=0；bit0x20 为部分取证假设）。
+    damage_gate: super::weapon_shot::DamageGate,
+    /// `end_log` 已打印到的下标（EXPIRE 日志去重）。
+    logged_ends: usize,
+    /// 目标最终被谁击杀：`Some("WE200")` / `Some("0x1002")`（由各自命中路径写入）。
+    killed_by: Option<&'static str>,
+}
+
+/// docs/232（仅 debug-tools）：MU201 真实 `.mox` 网格经当前实例世界矩阵后的世界 AABB / 外接球数据。
+#[cfg(feature = "debug-tools")]
+#[derive(Clone, Debug)]
+struct M2ApproachSphereInfo {
+    /// 真实资产名（mp01_1_1 UN2107 `#20`；仅来源标注）。
+    model_mox: &'static str,
+    vertex_count: usize,
+    part_count: usize,
+    min: [f32; 3],
+    max: [f32; 3],
+    center: [f32; 3],
+    /// 顶点到中心最大距离（命中判定用的球半径）。
+    radius: f32,
+    aabb_half_diagonal: f32,
 }
 
 #[cfg(feature = "debug-tools")]
@@ -368,6 +401,30 @@ pub(crate) struct M2ApproachSnapshot {
     /// 驱动 tick 数 / 重装次数。
     pub we200_driven_ticks: u64,
     pub we200_reloads: u64,
+    /// docs/232：478A80 实际发弹数（would_fire 且燃料足）；与 `we200_would_fire`（479B50 门通过）区分。
+    pub we200_shots_spawned: u64,
+    /// 燃料不足被拒发次数（would_fire=true 但 unit+548<5：不写冷却/不生成弹）。
+    pub we200_rejected_fuel: u64,
+    /// WE200 弹耗燃料合计（5×shots_spawned；与移动里程耗/bridge 两笔 800 区分）。
+    pub we200_ammo_fuel: i64,
+    /// 命中次数 / 其中扣血门打开 HP 实际减少数 / 扣血门关闭未减数。
+    pub we200_hits: u64,
+    pub we200_hits_hp_applied: u64,
+    pub we200_hits_gate_closed: u64,
+    /// 命中造成的 HP 减少合计（只算真的扣了 HP 的）。
+    pub we200_total_damage: i64,
+    pub we200_expired_range: u64,
+    pub we200_expired_max_age: u64,
+    pub we200_expired_target_dead: u64,
+    pub we200_active_shots: usize,
+    /// 目标真实模型包围球（MU201 真实网格顶点×世界矩阵；世界空间）。
+    pub we200_target_center: [f32; 3],
+    pub we200_target_radius: f32,
+    pub we200_target_vertices: usize,
+    /// 目标最终被谁击杀：Some("WE200") / Some("0x1002") / None（尚存活或 WE200 未启用）。
+    pub we200_killed_by: Option<&'static str>,
+    /// MU201 当前 HP（每 tick 快照；WE200 与 bridge 共写同一 M1Unit.hp）。
+    pub target_hp: i64,
 }
 
 /// docs/227（仅 debug-tools）：F 与 (target−P) 方向的夹角（弧度；日志/快照用）。
@@ -408,6 +465,9 @@ fn m2approach_unit_world_rows(unit: &super::r#move::MotionUnitState) -> [f32; 16
 fn m2approach_build_weapon(
     target_class_code: &str,
     owner_fuel: i64,
+    target_sphere: super::weapon_shot::TargetSphere,
+    sphere_info: M2ApproachSphereInfo,
+    target_coeffs: super::weapon_shot::We200TargetCoeffs,
 ) -> Result<M2ApproachWeapon, String> {
     use super::weapon::{
         class_selector_for_code, class_selector_bit, SkeletonFrames, WeaponFireControl, WeaponStats,
@@ -455,6 +515,14 @@ fn m2approach_build_weapon(
         next_periodic_log_frame: 30,
         logged_first_drive: false,
         logged_stop: false,
+        shots: super::weapon_shot::WeaponShots::default(),
+        target_sphere,
+        sphere_info,
+        target_coeffs,
+        // 4751E0 扣血门：ctx+8852==0 / T+1180==0（均按初始化 0 取证）；T+1440 bit0x20 为部分取证假设。
+        damage_gate: super::weapon_shot::DamageGate { ctx_8852: 0, target_1440: 0x20, target_1180: 0 },
+        logged_ends: 0,
+        killed_by: None,
     })
 }
 
@@ -1074,9 +1142,11 @@ impl SlgScene {
                     .unwrap_or_default();
                 // M2 第一版：机师原始基础值（#3/#4/#11/#13）+ UN #133 → 真实战斗系数。
                 let armor = i64::from(def.i32(133).unwrap_or(0));
+                // docs/232：4751E0 的 v53 系数源 `unit+952` ← UN `#134`（原版 atof，float；缺键→0）。
+                let t952 = def.f32(134).unwrap_or(0.0);
                 let combat = pilot_def
                     .and_then(PilotCombat::from_pilot)
-                    .map(|pc| CombatStats::new(&pc, armor));
+                    .map(|pc| CombatStats::new(&pc, armor, t952));
                 units.push(M1Unit {
                     mu_id: spawn.unit_id.clone(),
                     un_type: spawn.unit_type.clone(),
@@ -3088,7 +3158,7 @@ pub fn debug_rat_sp_full(&mut self) {
         let target_class = self.units[target_idx].class_code.clone();
         let spec = unit.spec;
         let f = unit.forward();
-        let banner = "[SLG-DEMO] m2approach 单舰无避碰真实移动子集（debug注入任务；非默认局/非完整1:1；省略47CBA0避碰/433440路径/47C9E0滚转/喊话）；WE200普通武器火控仅日志候选（未生成弹体/未结算命中/不扣血/不扣燃料）；画面光束=既有0x1002特殊束debug bridge，非WE200机关炮".to_owned();
+        let banner = "[SLG-DEMO] m2approach 单舰无避碰真实移动子集（debug注入任务；非默认局/非完整1:1；省略47CBA0避碰/433440路径/47C9E0滚转/喊话）；WE200普通武器=debug实弹子集（478A80扣燃料/冷却→结构体弹体飞行→MU201真实模型包围球近似命中→4751E0公式扣血；非原版CShot几何碰撞/非748B/无CEffect音效）；画面光束=既有0x1002特殊束debug bridge，非WE200机关炮".to_owned();
         let detail = format!(
             "[SLG-MOVE] setup：MU101（{un}）从原版 au 帧 GA002 出生世界矩阵起跑 pos=({:.1},{:.1},{:.1}) F=({:.4},{:.4},{:.4}) s=0 fuel={fuel}；\
              MU201（{target_un}）au 帧 ENEMY01 静止 pos=({:.1},{:.1},{:.1})；初始直线距离 {:.2}；\
@@ -3120,16 +3190,85 @@ pub fn debug_rat_sp_full(&mut self) {
             println!("[SLG] {l}");
             self.push_log(l.clone());
         }
-        // docs/230：WE200 普通武器火控候选子集（仅 debug m2approach；真实骨架帧 + 当前单位世界矩阵）。
-        let weapon = match m2approach_build_weapon(&target_class, fuel) {
+        // docs/232：WE200 普通武器 debug 实弹子集（仅 m2approach；真实骨架帧 + 当前单位世界矩阵 +
+        // MU201 真实网格顶点包围球近似 + 4751E0 公式）。
+        let target_combat = self.units[target_idx].combat.clone();
+        let owner_combat = self.units[owner_idx].combat.clone();
+        let sphere_dbg = self
+            .real3d
+            .as_ref()
+            .and_then(|r| r.debug_unit_bounding_sphere(M2APPROACH_TARGET));
+        let weapon_result: Result<M2ApproachWeapon, String> =
+            match (sphere_dbg, owner_combat.as_ref(), target_combat.as_ref()) {
+                (Some(sb), Some(_oc), Some(tc)) => {
+                    let sphere_info = M2ApproachSphereInfo {
+                        model_mox: M2APPROACH_TARGET_MOX,
+                        vertex_count: sb.vertex_count,
+                        part_count: sb.part_count,
+                        min: sb.min,
+                        max: sb.max,
+                        center: sb.center,
+                        radius: sb.radius,
+                        aabb_half_diagonal: sb.aabb_half_diagonal,
+                    };
+                    let target_sphere =
+                        super::weapon_shot::TargetSphere { center: sb.center, radius: sb.radius };
+                    let target_coeffs = super::weapon_shot::We200TargetCoeffs {
+                        sp_ratio_t564: tc.sp_ratio,
+                        armor_t948: tc.armor,
+                        defense_t980: tc.defense,
+                        t952: tc.t952,
+                    };
+                    m2approach_build_weapon(&target_class, fuel, target_sphere, sphere_info, target_coeffs)
+                }
+                (None, _, _) => Err(
+                    "取不到 MU201 的真实模型顶点包围球（real3d 未加载或无网格顶点）".to_owned(),
+                ),
+                (_, None, _) => Err("MU101 的 CombatStats 不可用（机师系数缺失）".to_owned()),
+                (_, _, None) => Err("MU201 的 CombatStats 不可用（机师系数缺失）".to_owned()),
+            };
+        let weapon = match weapon_result {
             Ok(w) => {
                 let bit = super::weapon::class_selector_bit(w.target_class_selector);
+                // setup 的“预期单发伤害”与命中结算用同一纯函数（E+68=E+72=1 由 478A80 的 PI1002 else 分支确定）。
+                let (raw, dmg, v53, src) = match (owner_combat.as_ref(), target_combat.as_ref()) {
+                    (Some(oc), Some(tc)) => {
+                        let src = super::weapon_shot::We200SourceCoeffs {
+                            sp_ratio_a564: oc.sp_ratio,
+                            a960: oc.a960,
+                            a964: oc.a964,
+                            a968: oc.a968,
+                            attack_a988: oc.attack,
+                        };
+                        let tc2 = super::weapon_shot::We200TargetCoeffs {
+                            sp_ratio_t564: tc.sp_ratio,
+                            armor_t948: tc.armor,
+                            defense_t980: tc.defense,
+                            t952: tc.t952,
+                        };
+                        let v53 = super::weapon_shot::v53_coeff(1.0, tc2.t952, None).unwrap_or(0.0);
+                        let raw = super::weapon_shot::raw_4751e0_with(
+                            1,
+                            1,
+                            super::weapon::WE200_POWER,
+                            &src,
+                            &tc2,
+                            v53,
+                        );
+                        (raw, super::weapon_shot::damage_4751e0_int(raw), v53, Some(src))
+                    }
+                    _ => (0.0, 0, 0.0, None),
+                };
+                let sinfo = &w.sphere_info;
                 let msg = format!(
                     "[SLG-WE200] setup：真实骨架 {} 已解析（{} 个命名帧；turret={}、muzzles={}/{} 均存在）| \
                      目标 MU201（{target_un}）{target_class}→选择表索引 {}→位值 {}；& mask 0x{:X} = {}（通过）| \
-                     初值 cooldown={:.4} preheat={:.4} timers=[{:.1},{:.1}] fuel={}（只读）| \
+                     初值 cooldown={:.4} preheat={:.4} timers=[{:.1},{:.1}] fuel={}（unit+548；发弹每发 −5，另扣里程）| \
+                     目标真实包围球（mox={}，{} parts / {} 顶点 × 实例世界矩阵）：AABB min=({:.3},{:.3},{:.3}) max=({:.3},{:.3},{:.3}) center=({:.3},{:.3},{:.3}) radius={:.4} aabbHalfDiag={:.4}（世界单位；MU201 静止→setup 求一次；碰撞=线段-包围球 debug 近似，自半径 {}，非原版 CShot 几何碰撞）| \
+                     4751E0 系数：A+564={:.2} W+172={:.1} A+988={:.3} A+964={:.3} E+68={} E+72={} T+564={:.2} T+948={} T+980={:.2} T+952={:.3} → v53={:.3} raw={:.3} dmg={}（docs/232 更正 docs/231 的 262；A+964=机师#6 原值不合并）| \
+                     扣血门 ctx+8852=0 / T+1440&0x20=1（部分取证假设）/ T+1180=0 | \
                      仅 debug m2approach：每 tick 合并一次冷却递减+固定 MU201 目标一次 479090（省略 478690 自动索敌全分支/同帧第二次 479090，非 1:1 每帧时序）| \
-                     仅火控候选日志：未生成弹体/未结算命中/不扣血/不扣燃料；散布=确定性近似（非原版 RNG 序列）",
+                     实弹=结构体 We200Shot（非原版 748B CShot）；散布=确定性替代 RNG（非原版进程 RNG 序列）；开火/命中 CEffect/SE、回 SP 未做",
                     super::weapon::WE200_UNIT_SKELETON,
                     w.skeleton.len(),
                     super::weapon::WE200_TURRET_FRAME,
@@ -3144,6 +3283,28 @@ pub fn debug_rat_sp_full(&mut self) {
                     w.initial_timers[0],
                     w.initial_timers[1],
                     w.initial_fuel,
+                    sinfo.model_mox,
+                    sinfo.part_count,
+                    sinfo.vertex_count,
+                    sinfo.min[0], sinfo.min[1], sinfo.min[2],
+                    sinfo.max[0], sinfo.max[1], sinfo.max[2],
+                    sinfo.center[0], sinfo.center[1], sinfo.center[2],
+                    sinfo.radius,
+                    sinfo.aabb_half_diagonal,
+                    super::weapon_shot::WE200_SHOT_SELF_RADIUS,
+                    src.map_or(0.0, |s| s.sp_ratio_a564),
+                    super::weapon::WE200_POWER,
+                    src.map_or(0.0, |s| s.attack_a988),
+                    src.map_or(0.0, |s| s.a964),
+                    1,
+                    1,
+                    w.target_coeffs.sp_ratio_t564,
+                    w.target_coeffs.armor_t948,
+                    w.target_coeffs.defense_t980,
+                    w.target_coeffs.t952,
+                    v53,
+                    raw,
+                    dmg,
                 );
                 println!("{msg}");
                 self.push_log(msg);
@@ -3151,7 +3312,7 @@ pub fn debug_rat_sp_full(&mut self) {
             }
             Err(e) => {
                 let msg = format!(
-                    "[SLG-WE200] 未启用：{e}（继续既有 m2approach；不产生任何 WE200 候选/日志）"
+                    "[SLG-WE200] 未启用：{e}（继续既有 m2approach；不产生任何 WE200 候选/弹体/日志）"
                 );
                 println!("{msg}");
                 self.push_log(msg);
@@ -3295,7 +3456,7 @@ pub fn debug_rat_sp_full(&mut self) {
                     demo.logged_state1 = true;
                     let msg = format!(
                         "[SLG-DEMO t={:.2}s f={}] 状态1 TRANSITION 动作开始：47DBB0(owner, task+40, dt, a4=1 备用档 s∈[250,400]) 每帧转向/油门；\
-                         武器交接点 4847C0(owner,target,dt)：原版随后调用普通武器链 → 本 debug 路线只驱动 WE200 固定目标火控候选子集（仅日志：未生成弹体/未结算命中/不扣血/不扣燃料；省略478690自动索敌全分支/同帧第二次479090）",
+                         武器交接点 4847C0(owner,target,dt)：原版随后调用普通武器链 → 本 debug 路线只驱动 WE200 固定目标 debug 实弹子集（478A80 fired→扣5燃料/写0.15冷却→结构体 We200Shot 飞行→真实模型包围球近似命中→4751E0公式扣血；省略478690自动索敌全分支/同帧第二次479090；碰撞/时序/音效近似见 docs/232）",
                         self.battle_elapsed, demo.frames
                     );
                     println!("[SLG] {msg}");
@@ -3308,7 +3469,7 @@ pub fn debug_rat_sp_full(&mut self) {
                     demo.logged_state2 = true;
                     let msg = format!(
                         "[SLG-DEMO t={:.2}s f={}] 状态2 ATTACK-RUN 动作开始：owner+1184=1；47E0B0 加满油门(s_min=100,s_max=650,a=+200)直飞（不转向）；\
-                         武器交接点 4847C0：本 debug 路线只驱动 WE200 固定目标火控候选子集（仅日志，不生成弹体/不结算命中/不扣血/不扣燃料）；\
+                         武器交接点 4847C0：本 debug 路线只驱动 WE200 固定目标 debug 实弹子集（fired 候选扣5燃料/写0.15冷却并生成结构体弹体，逐 tick 飞行→真实模型包围球近似命中→4751E0扣血）；\
                          画面光束=既有 0x1002 特殊束 debug bridge，仅在状态2动作帧且真实距离门 (1000,4000) 命中时显式调用（非 489E50 自然结果，不是 WE200 机关炮）",
                         self.battle_elapsed, demo.frames
                     );
@@ -3384,15 +3545,124 @@ pub fn debug_rat_sp_full(&mut self) {
             println!("[SLG] {msg}");
             self.push_log(msg);
         }
-        // docs/230（仅 debug-tools，m2approach）：WE200 普通武器火控候选子集。
-        // 状态 1/2 的动作帧（与 4847C0 交接点同一条件）且目标存活 → 驱动一次；状态 0 不驱动、目标失效后停。
-        // **只记日志候选**：不生成弹体/不结算命中/不扣血/不扣燃料；散布为确定性近似（非原版 RNG 序列）。
-        // 合并 tick 在移动与 3D 实例世界矩阵同步（上方 debug_set_unit_world）之后调用，使用本 tick 当前矩阵。
+        // docs/230/232（仅 debug-tools，m2approach）：WE200 普通武器 debug 实弹子集。
+        // ① 先推进**已存在**弹体（每 tick；含非驱动帧）：age+=dt、pos+=dir*2000*dt、线段-目标真实模型
+        //    包围球近似命中 → 4751E0 公式扣 MU201 HP（唯一 HP 源 = M1Unit.hp）；超 3500 射程/目标死亡失效。
+        // ② 再在状态 1/2 动作帧（与 4847C0 交接点同一条件）且目标存活时驱动一次火控；成功候选
+        //    （fired）在本 tick 末尾生成结构体弹体（age=0），下一 tick 起才前进。
         let drive_state: Option<u8> = match step.action {
             TaskAction::TurnAndThrottle(MoveMode::Spare) => Some(1),
             TaskAction::FullThrottle => Some(2),
             _ => None,
         };
+        if let Some(w) = demo.weapon.as_mut() {
+            if w.shots.active_count() > 0 {
+                use super::weapon_shot::ShotTargetState;
+                let mut tgt_state = ShotTargetState {
+                    alive: self.units[target_idx].alive,
+                    sphere: w.target_sphere,
+                    hp: self.units[target_idx].hp,
+                    max_hp: self.units[target_idx].max_hp,
+                };
+                let hits = w.shots.advance(
+                    dt,
+                    demo.frames,
+                    drive_state.unwrap_or(0),
+                    &mut tgt_state,
+                    &w.damage_gate,
+                    None, // ctx+13292 未取证；T+952==1.0 → v53 恒 1.0，不依赖该阈值
+                );
+                // HP 回写 M1Unit（bridge 的 apply_beam_damage 读的就是同一个 self.units[..].hp）。
+                self.units[target_idx].hp = tgt_state.hp.max(0);
+                if !tgt_state.alive && self.units[target_idx].alive {
+                    // WE200 命中把目标 HP 打到 0：真实普通链（debug 碰撞近似）结果。
+                    self.units[target_idx].alive = false;
+                    self.units[target_idx].target_mu = None;
+                    if self.units[owner_idx].is_aw() && !self.units[target_idx].is_aw() {
+                        self.ef_destroyed_by_aw += 1;
+                    }
+                    w.killed_by = Some("WE200");
+                }
+                let t_hit = self.battle_elapsed;
+                for h in &hits {
+                    let msg = format!(
+                        "[SLG-WE200 t={:.2}s f={} state={} HIT] shot={} slot={} barrel={} | age={:.4}s speed={:.2} traveled={:.2} prevPos=({:.3},{:.3},{:.3}) hitPos=({:.3},{:.3},{:.3}) | \
+                         线段-球：targetCenter=({:.3},{:.3},{:.3}) targetRadius={:.3} selfRadius={:.3} closestDist={:.3}（≤半径 → 命中；真实模型包围球debug近似，非原版CShot几何碰撞）| \
+                         4751E0：hp_ratio={:.5} v53={:.3} A+564={:.2} W+172={:.1} A+988={:.3} A+964={:.3} E+68={} E+72={} T+564={:.2} T+948={} T+980={:.2} T+952={:.3} → raw={:.4} → dmg={}（trunc/max10）| \
+                         HP {}→{} gate(ctx+8852==0,T+1440&0x20!=0(部分取证假设),T+1180==0)={} hpApplied={} killed={} | 未做命中CEffect/SE、回SP",
+                        t_hit,
+                        demo.frames,
+                        h.state,
+                        h.shot_id,
+                        h.slot,
+                        h.barrel,
+                        h.age,
+                        h.speed,
+                        h.traveled,
+                        h.prev_pos[0], h.prev_pos[1], h.prev_pos[2],
+                        h.hit_pos[0], h.hit_pos[1], h.hit_pos[2],
+                        h.target_center[0], h.target_center[1], h.target_center[2],
+                        h.target_radius,
+                        h.self_radius,
+                        h.closest_distance,
+                        h.hp_ratio,
+                        h.v53,
+                        h.sp_ratio_a564,
+                        h.power,
+                        h.attack_a988,
+                        h.a964,
+                        h.e68,
+                        h.e72,
+                        w.target_coeffs.sp_ratio_t564,
+                        w.target_coeffs.armor_t948,
+                        w.target_coeffs.defense_t980,
+                        w.target_coeffs.t952,
+                        h.raw,
+                        h.dmg,
+                        h.hp_before,
+                        h.hp_after,
+                        h.gate_open,
+                        h.hp_applied,
+                        h.killed,
+                    );
+                    println!("{msg}");
+                    self.push_log(msg);
+                    if h.killed {
+                        let kmsg = format!(
+                            "[SLG-WE200 t={:.2}s f={}] KILL：MU201 被 WE200 普通机关炮命中击毁（HP {}→0；WE200 是真实普通武器 debug 链：478A80→结构体弹体→真实模型包围球近似命中→4751E0 公式；**不是** 0x1002 debug bridge 顶替；碰撞近似/扣血门bit0x20假设/无CEffect音效见 docs/232）",
+                            t_hit, demo.frames, h.hp_before
+                        );
+                        println!("{kmsg}");
+                        self.push_log(kmsg);
+                    }
+                }
+                // 非命中失效（射程/寿命/目标死亡）各打一行。
+                let total_ends = w.shots.end_log.len();
+                let mut from = w.logged_ends.min(total_ends);
+                while from < total_ends {
+                    let (id, end) = w.shots.end_log[from];
+                    from += 1;
+                    let s = w.shots.shots.iter().find(|s| s.id == id);
+                    let emsg = format!(
+                        "[SLG-WE200 t={:.2}s f={} state={} EXPIRE] shot={} end={} age={:.4}s traveled={:.2} pos=({:.3},{:.3},{:.3}) | 失效原因：{}（射程/寿命/目标死亡；不结算伤害）",
+                        t_hit,
+                        demo.frames,
+                        drive_state.unwrap_or(0),
+                        id,
+                        end.label(),
+                        s.map_or(0.0, |s| s.age),
+                        s.map_or(0.0, |s| s.traveled),
+                        s.map_or(0.0, |s| s.pos[0]),
+                        s.map_or(0.0, |s| s.pos[1]),
+                        s.map_or(0.0, |s| s.pos[2]),
+                        end.label(),
+                    );
+                    println!("{emsg}");
+                    self.push_log(emsg);
+                }
+                w.logged_ends = total_ends;
+            }
+        }
         let target_alive = self.units[target_idx].alive;
         if let (Some(state_drive), true) = (drive_state, target_alive) {
             if let Some(w) = demo.weapon.as_mut() {
@@ -3424,6 +3694,18 @@ pub fn debug_rat_sp_full(&mut self) {
                     mat4_mul(&muzzle_locals[0], &unit_rows),
                     mat4_mul(&muzzle_locals[1], &unit_rows),
                 ];
+                // 本 tick 攻击者系数快照（生成事件 E+76..E+96 用；来自真实 CombatStats）。
+                let owner_coeffs_now = self.units[owner_idx].combat.as_ref().map(|oc| {
+                    super::weapon_shot::We200SourceCoeffs {
+                        sp_ratio_a564: oc.sp_ratio,
+                        a960: oc.a960,
+                        a964: oc.a964,
+                        a968: oc.a968,
+                        attack_a988: oc.attack,
+                    }
+                });
+                let owner_rng_sum = owner_coeffs_now
+                    .map_or(0.0, |c| c.a968 + c.a960 + c.sp_ratio_a564);
                 let inputs = WeaponTickInputs {
                     turret: frame_pose(&turret_world),
                     muzzles: [frame_pose(&muzzle_worlds[0]), frame_pose(&muzzle_worlds[1])],
@@ -3438,9 +3720,15 @@ pub fn debug_rat_sp_full(&mut self) {
                     paused_448: false,
                     paused_452: false,
                     special_weapon64: false, // WE200 +64=0x200 != ctx+24=0x104
-                    fuel_readonly: self.units[owner_idx].fuel,
+                    fuel: self.units[owner_idx].fuel,
+                    owner_rng_threshold_sum: owner_rng_sum,
                 };
                 let tick = w.fc.tick(&inputs, dt);
+                // docs/232：478A80 的 AW 燃料扣减写回（唯一燃料源 = M1Unit.fuel；demo.unit.fuel 同步）。
+                if tick.fuel_after != tick.fuel_before {
+                    self.units[owner_idx].fuel = tick.fuel_after;
+                    demo.unit.fuel = tick.fuel_after;
+                }
                 let first_drive = w.stats.driven_ticks == 0;
                 if first_drive {
                     // 周期汇总从首次驱动起每 30 个驱动 tick 一次（避免首 tick 就打“周期汇总”）。
@@ -3452,10 +3740,10 @@ pub fn debug_rat_sp_full(&mut self) {
                 let unit_pose = frame_pose(&unit_rows);
                 if first_drive {
                     let msg = format!(
-                        "[SLG-WE200 t={:.2}s f={} state={} {} dist={:.2}] 首次驱动（仅日志候选）：合并 tick=478690 入口冷却递减 + 固定 MU201 目标一次 479090；\
+                        "[SLG-WE200 t={:.2}s f={} state={} {} dist={:.2}] 首次驱动（debug 实弹子集）：合并 tick=478690 入口冷却递减 + 固定 MU201 目标一次 479090；\
                          省略 478690 自动索敌全分支/同帧第二次 479090（非 1:1 每帧时序）；单位世界矩阵=3D实例当前帧 pos=({:.3},{:.3},{:.3}) F=({:.4},{:.4},{:.4})；\
                          turret=({:.3},{:.3},{:.3}) muzzle0=({:.3},{:.3},{:.3}) muzzle1=({:.3},{:.3},{:.3})；aim=({:.3},{:.3},{:.3}) lead_t={:.4}s；\
-                         cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（只读）| 未生成弹体/未结算命中/不扣血/不扣燃料；散布=确定性近似（非原版 RNG 序列）",
+                         cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后）| 成功候选：扣5燃料/冷却0.15/生成结构体弹体（We200Shot，非748B CShot），飞行/包围球近似命中/4751E0扣血见 FIRE/HIT 行；散布=确定性近似（非原版 RNG 序列）；开火CEffect/SE未做",
                         t,
                         demo.frames,
                         state_drive,
@@ -3484,18 +3772,19 @@ pub fn debug_rat_sp_full(&mut self) {
                         tick.preheat_after,
                         tick.timers_after[0],
                         tick.timers_after[1],
-                        tick.fuel_readonly,
+                        tick.fuel_after,
                     );
                     println!("{msg}");
                     self.push_log(msg);
                 }
                 // 每个 479B50 候选一行（≈每 0.15s 一发 / 2 管错峰 → 全程约百行，不刷屏）。
                 for c in &tick.candidates {
+                    let spread_deg = (c.spread_az_rad.abs() + c.spread_el_rad.abs()).to_degrees();
                     let msg = format!(
                         "[SLG-WE200 t={:.2}s f={} state={} {} dist={:.2}] slot={} barrel={} θ={:.4}° tol={:.4}° would_fire={} reject={} | \
                          muzzlePos=({:.3},{:.3},{:.3}) aim=({:.3},{:.3},{:.3}) range={:.2} | cooldown={:.4} (cd_eval={:.4}) preheat={:.4} timer={:.1}（到期哨兵） timers=[{:.3},{:.3}] | \
                          dirRaw=({:.4},{:.4},{:.4}) fireDir≈({:.4},{:.4},{:.4}) spread=±{:.4}°（确定性近似样本，非原版 RNG 序列） | \
-                         仅火控候选：未生成弹体/未结算命中/不扣血/不扣燃料（WE200 机关炮，不是画面 0x1002 光束）",
+                         fired={} fireReject={} fuel {}→{}（478A80：unit+548 -= weapon+180=5 仅当 fired；不足→拒发/不写冷却/不生成弹）E+68={} E+72={} rngCertain={}",
                         t,
                         demo.frames,
                         state_drive,
@@ -3526,10 +3815,84 @@ pub fn debug_rat_sp_full(&mut self) {
                         c.fire_dir[0],
                         c.fire_dir[1],
                         c.fire_dir[2],
-                        c.spread_az_rad.to_degrees(),
+                        spread_deg,
+                        c.fired,
+                        c.fire_reject.map_or("none", |r| r.label()),
+                        c.fuel_before,
+                        c.fuel_after,
+                        c.e68,
+                        c.e72,
+                        c.rng_flags_certain,
                     );
                     println!("{msg}");
                     self.push_log(msg);
+                    // docs/232：478A80 真正发弹（fired）→ 在本 tick 末尾生成结构体弹体 + FIRE 日志。
+                    if c.fired {
+                        let src = owner_coeffs_now;
+                        let tc = w.target_coeffs;
+                        let frame_id = w
+                            .skeleton
+                            .index_of(WE200_MUZZLE_FRAMES[c.barrel.min(1)])
+                            .unwrap_or(0);
+                        let spawned = match src.as_ref() {
+                            Some(src) => w.shots.spawn_from_candidate(
+                                c,
+                                demo.frames,
+                                src,
+                                &tc,
+                                frame_id,
+                            ),
+                            None => None,
+                        };
+                        if let Some(id) = spawned {
+                            let si = &w.sphere_info;
+                            let fmsg = format!(
+                                "[SLG-WE200 t={:.2}s f={} state={}] FIRE shot={} slot={} barrel={} bornFrame={} | \
+                                 muzzleFrameId={}（E+132，本子集=骨架命名帧下标）muzzlePos=({:.4},{:.4},{:.4})（E+116）dir=({:.6},{:.6},{:.6})（E+120，spread={:.4}° 确定性替代）up=({:.3},{:.3},{:.3})（E+124）| \
+                                 E: weaponType=0x{:04X} mask=0x{:X} power={:.1} fuelCost={} speed={:.1} maxAge={:.3}s range={:.1} minRange={:.1} E+68={} E+72={} E+140={} E+144={} E+68/E+72=1（PI1002 else；v17=1.30≥1.0）E+148={:?}（命中CEffect占位，不播）E+152={:?}（命中SE占位，不播）E+208={} | \
+                                 fuel {}→{}（-5；mile_fuel 另扣：本 tick 前移动已写回 fuel）| \
+                                 生成结构体 We200Shot（非原版 748B CShot）；出生 age=0 pos=muzzlePos；本 tick 不前进，下一 tick 起 age+=dt、pos+=dir*2000*dt | \
+                                 目标真实模型包围球(debug近似)：model={} parts={} verts={} center=({:.3},{:.3},{:.3}) radius={:.3} aabbHalfDiag={:.3} | 碰撞非原版CShot几何；开火CEffect/SE未做",
+                                t,
+                                demo.frames,
+                                state_drive,
+                                id,
+                                c.slot,
+                                c.barrel,
+                                demo.frames,
+                                frame_id,
+                                c.muzzle_pos[0], c.muzzle_pos[1], c.muzzle_pos[2],
+                                c.fire_dir[0], c.fire_dir[1], c.fire_dir[2],
+                                spread_deg,
+                                c.muzzle_up[0], c.muzzle_up[1], c.muzzle_up[2],
+                                super::weapon_shot::WE200_EVENT_WEAPON_TYPE,
+                                super::weapon::WE200_CLASS_MASK,
+                                super::weapon::WE200_POWER,
+                                super::weapon::WE200_FUEL_COST,
+                                super::weapon::WE200_BULLET_SPEED,
+                                super::weapon_shot::WE200_EVENT_MAX_AGE,
+                                super::weapon::WE200_MAX_RANGE,
+                                super::weapon::WE200_MIN_RANGE,
+                                c.e68,
+                                c.e72,
+                                super::weapon_shot::WE200_EVENT_E140,
+                                super::weapon_shot::WE200_EVENT_E144,
+                                super::weapon_shot::WE200_EVENT_HIT_CEFFECT,
+                                super::weapon_shot::WE200_EVENT_HIT_SE,
+                                super::weapon_shot::WE200_EVENT_E208,
+                                c.fuel_before,
+                                c.fuel_after,
+                                si.model_mox,
+                                si.part_count,
+                                si.vertex_count,
+                                si.center[0], si.center[1], si.center[2],
+                                si.radius,
+                                si.aabb_half_diagonal,
+                            );
+                            println!("{fmsg}");
+                            self.push_log(fmsg);
+                        }
+                    }
                 }
                 // 周期汇总（每 30 个驱动 tick ≈0.5s）：门阻塞 tick 数与候选/拒绝计数。
                 if demo.frames >= w.next_periodic_log_frame {
@@ -3541,8 +3904,9 @@ pub fn debug_rat_sp_full(&mut self) {
                         "[SLG-WE200 t={:.2}s f={} state={} {} dist={:.2}] 周期汇总（每 {} 驱动 tick）：driven_ticks={} reloads={} | \
                          门阻塞 preheat_ticks={} cooldown_gates={} class_gates={} barrel_gates={} paused_ticks={} | \
                          候选 attempts={} would_fire={}(barrel0={},barrel1={}) rejected(range={},angle={},outer={},skipped_target_invalid_ticks={}) | \
-                         cooldown={:.4} preheat={:.4} timers=[{:.3},{:.3}] fuel={}（只读）| muzzle0=({:.3},{:.3},{:.3}) aim=({:.3},{:.3},{:.3}) | \
-                         仅日志候选：未生成弹体/未结算命中/不扣血/不扣燃料（不是画面 0x1002 光束）",
+                         fired(478A80实际发弹)={} rejected_fuel={} | ammo_fuel={}（WE200 -5×fired）total_fuel={}（=初始−里程耗−ammo_fuel−bridge两笔800；mile_fuel 与 ammo_fuel 分开）| \
+                         弹体 spawned={} active={} hits={}(hpApplied={},gateClosed={}) total_damage={} expired(range={},maxAge={},targetDead={}) | cooldown={:.4} preheat={:.4} timers=[{:.3},{:.3}] | muzzle0=({:.3},{:.3},{:.3}) aim=({:.3},{:.3},{:.3}) | \
+                         目标HP={}/{} killedBy={:?} | 弹体=结构体We200Shot；碰撞=真实模型包围球debug近似（非原版CShot几何）；伤害=4751E0公式；扣血门bit0x20部分取证假设",
                         t,
                         demo.frames,
                         state_drive,
@@ -3564,17 +3928,32 @@ pub fn debug_rat_sp_full(&mut self) {
                         st.rejected_angle,
                         st.rejected_outer,
                         st.skipped_target_invalid_ticks,
+                        st.shots_spawned,
+                        st.rejected_fuel,
+                        st.ammo_fuel_spent,
+                        tick.fuel_after,
+                        w.shots.spawned,
+                        w.shots.active_count(),
+                        w.shots.hits,
+                        w.shots.hits_hp_applied,
+                        w.shots.hits_gate_closed,
+                        w.shots.hit_damage_total,
+                        w.shots.expired_range,
+                        w.shots.expired_max_age,
+                        w.shots.expired_target_dead,
                         tick.cooldown_after,
                         tick.preheat_after,
                         tick.timers_after[0],
                         tick.timers_after[1],
-                        tick.fuel_readonly,
                         inputs.muzzles[0].pos[0],
                         inputs.muzzles[0].pos[1],
                         inputs.muzzles[0].pos[2],
                         tick.aim[0],
                         tick.aim[1],
                         tick.aim[2],
+                        self.units[target_idx].hp,
+                        self.units[target_idx].max_hp,
+                        w.killed_by,
                     );
                     println!("{msg}");
                     self.push_log(msg);
@@ -3591,7 +3970,7 @@ pub fn debug_rat_sp_full(&mut self) {
                         let msg = format!(
                             "[SLG-WE200 t={:.2}s f={}] 停止驱动：MU201 alive=false（目标失效；489E50 走 47E170 Brake/return 1）→ 此后不再调用 WE200 火控（无有效目标）；\
                              此前 driven_ticks={} reloads={} candidates={} would_fire={}(barrel0={},barrel1={}) rejected(range={},angle={},outer={}) cooldown={:.4} timers=[{:.3},{:.3}] | \
-                             仅日志候选：未生成弹体/未结算命中/不扣血/不扣燃料",
+                             fired(实际发弹)={} rejected_fuel={} ammo_fuel={} shots(spawned={},hits={},hpApplied={},gateClosed={},damage={},expiredRange={}) killedBy={:?} activeLeft={}",
                             self.battle_elapsed,
                             demo.frames,
                             st.driven_ticks,
@@ -3606,6 +3985,17 @@ pub fn debug_rat_sp_full(&mut self) {
                             w.fc.cooldown,
                             w.fc.timers[0],
                             w.fc.timers[1],
+                            st.shots_spawned,
+                            st.rejected_fuel,
+                            st.ammo_fuel_spent,
+                            w.shots.spawned,
+                            w.shots.hits,
+                            w.shots.hits_hp_applied,
+                            w.shots.hits_gate_closed,
+                            w.shots.hit_damage_total,
+                            w.shots.expired_range,
+                            w.killed_by,
+                            w.shots.active_count(),
                         );
                         println!("{msg}");
                         self.push_log(msg);
@@ -3644,7 +4034,7 @@ pub fn debug_rat_sp_full(&mut self) {
                     demo.bridge_fired_at = Some(self.battle_elapsed);
                     let msg = format!(
                         "[SLG-DEMO t={:.2}s f={}] debug bridge：状态2 ATTACK-RUN 动作帧内显式调用既有 0x1002 特殊束切片 step_beam_unit（451E30 真实距离门：直线距离 {:.1} ∈ (1000,4000)）；\
-                         这是 debug bridge 到特殊束路径，**非普通武器链** 4847C0→479090→47950/479B50，也非 489E50 的自然结果；**画面里的光束来自此既有 451E30 特殊束 debug bridge，不是 WE200 机关炮**；WE200 输出仅 `[SLG-WE200]` 日志候选（未生成弹体/未结算命中/不扣血/不扣燃料）。只发一次（此后每 tick 继续调 step_beam_unit 推进切片自身的束飞行/命中计时直到目标阵亡），伤害/计时按既有切片（不新增/不改公式）",
+                         这是 debug bridge 到特殊束路径，**非普通武器链** 4847C0→479090→47950/479B50，也非 489E50 的自然结果；**画面里的光束来自此既有 451E30 特殊束 debug bridge，不是 WE200 机关炮**；WE200 是另一条独立的 debug 普通武器链（478A80→结构体弹体→真实模型包围球近似→4751E0，见 `[SLG-WE200] FIRE/HIT/EXPIRE` 日志），与光束互不顶替，两者都写同一个 M1Unit.hp（WE200 先扣会使光束剩余 HP 变少：如实记录，不改光束公式）。只发一次（此后每 tick 继续调 step_beam_unit 推进切片自身的束飞行/命中计时直到目标阵亡），伤害/计时按既有切片（不新增/不改公式）",
                         self.battle_elapsed, demo.frames, dist_now
                     );
                     println!("[SLG] {msg}");
@@ -3652,12 +4042,30 @@ pub fn debug_rat_sp_full(&mut self) {
                 }
             }
         }
-        // 目标阵亡时刻（0x1002 命中击毁）记录。
+        // 击杀归因：WE200 命中路径已写 Some("WE200")；否则若本 tick 目标已死 → 是既有 0x1002 bridge。
+        if !self.units[target_idx].alive {
+            if let Some(w) = demo.weapon.as_mut() {
+                if w.killed_by.is_none() {
+                    w.killed_by = Some("0x1002");
+                }
+            }
+        }
+        // 目标阵亡时刻（击杀者按实际命中路径记录）记录。
         if !self.units[target_idx].alive && demo.target_died_at.is_none() {
             demo.target_died_at = Some(self.battle_elapsed);
+            let killer = demo
+                .weapon
+                .as_ref()
+                .and_then(|w| w.killed_by)
+                .unwrap_or("0x1002");
             let msg = format!(
-                "[SLG-MOVE t={:.2}s f={}] MU201 目标已被 0x1002 光束切片击毁（alive=false, hp={}）；下一 tick 489E50 将走目标失效→47E170/return 1",
-                self.battle_elapsed, demo.frames, self.units[target_idx].hp
+                "[SLG-MOVE t={:.2}s f={}] MU201 目标已被 {} 击毁（alive=false, hp={}）；下一 tick 489E50 将走目标失效→47E170/return 1；WE200 命中数={} 总伤害={}（若 killer=WE200 则 0x1002 bridge 未参与/未顶替；若 killer=0x1002 则 WE200 已先扣到当前 HP 后由光束收尾）",
+                self.battle_elapsed,
+                demo.frames,
+                killer,
+                self.units[target_idx].hp,
+                demo.weapon.as_ref().map_or(0, |w| w.shots.hits),
+                demo.weapon.as_ref().map_or(0, |w| w.shots.hit_damage_total),
             );
             println!("[SLG] {msg}");
             self.push_log(msg);
@@ -3780,6 +4188,22 @@ pub fn debug_rat_sp_full(&mut self) {
             we200_rejected_angle: d.weapon.as_ref().map_or(0, |w| w.stats.rejected_angle),
             we200_driven_ticks: d.weapon.as_ref().map_or(0, |w| w.stats.driven_ticks),
             we200_reloads: d.weapon.as_ref().map_or(0, |w| w.stats.reloads),
+            we200_shots_spawned: d.weapon.as_ref().map_or(0, |w| w.shots.spawned),
+            we200_rejected_fuel: d.weapon.as_ref().map_or(0, |w| w.stats.rejected_fuel),
+            we200_ammo_fuel: d.weapon.as_ref().map_or(0, |w| w.stats.ammo_fuel_spent),
+            we200_hits: d.weapon.as_ref().map_or(0, |w| w.shots.hits),
+            we200_hits_hp_applied: d.weapon.as_ref().map_or(0, |w| w.shots.hits_hp_applied),
+            we200_hits_gate_closed: d.weapon.as_ref().map_or(0, |w| w.shots.hits_gate_closed),
+            we200_total_damage: d.weapon.as_ref().map_or(0, |w| w.shots.hit_damage_total),
+            we200_expired_range: d.weapon.as_ref().map_or(0, |w| w.shots.expired_range),
+            we200_expired_max_age: d.weapon.as_ref().map_or(0, |w| w.shots.expired_max_age),
+            we200_expired_target_dead: d.weapon.as_ref().map_or(0, |w| w.shots.expired_target_dead),
+            we200_active_shots: d.weapon.as_ref().map_or(0, |w| w.shots.active_count()),
+            we200_target_center: d.weapon.as_ref().map_or([0.0; 3], |w| w.target_sphere.center),
+            we200_target_radius: d.weapon.as_ref().map_or(0.0, |w| w.target_sphere.radius),
+            we200_target_vertices: d.weapon.as_ref().map_or(0, |w| w.sphere_info.vertex_count),
+            we200_killed_by: d.weapon.as_ref().and_then(|w| w.killed_by),
+            target_hp: self.units[d.target_idx].hp,
         })
     }
 
@@ -3813,7 +4237,7 @@ pub fn debug_rat_sp_full(&mut self) {
              min_dist={:.2} max_s={:.2} fuel={} odometer={:.2}；进入状态1 f={:?} t={:?}，状态2 f={:?} t={:?}；\
              武器交接点帧数 state1={} state2={}；bridge_calls={} bridge_fired_at={:?} beam_shots={}；\
              目标阵亡 t={:?}；finish_done={}；边界=无避碰单舰真实移动子集（省略47CBA0避碰/433440路径/47C9E0滚转/喊话）；\
-             普通武器链只做了 WE200 固定目标火控候选子集（仅日志：未生成弹体/未结算命中/不扣血/不扣燃料）；非默认局/非完整1:1",
+             普通武器链只做了 WE200 固定目标 debug 实弹子集（478A80扣燃料/冷却→结构体弹体→真实模型包围球近似命中→4751E0扣血；非原版CShot几何/无CEffect音效）；非默认局/非完整1:1",
             d.frames, d.frames as f32 / 60.0, d.initial_dist, d.task.dist, d.task.state.code(), d.task.state.label(), d.task_done,
             u.s, u.accel, f[0], f[1], f[2], u.pos[0], u.pos[1], u.pos[2], u.prev_pos[0], u.prev_pos[1], u.prev_pos[2],
             d.min_dist, d.max_s, u.fuel, u.odometer, d.state1_entered_frame, d.state1_entered_at, d.state2_entered_frame, d.state2_entered_at,
@@ -3824,16 +4248,23 @@ pub fn debug_rat_sp_full(&mut self) {
         if let Some(w) = &d.weapon {
             let st = &w.stats;
             s.push_str(&format!(
-                "\n[SLG-WE200-SUMMARY] m2approach：槽0 WE200 火控候选子集（仅日志；未生成弹体/未结算命中/不扣血/不扣燃料；非完整普通武器链、非 1:1 每帧时序）：\
+                "\n[SLG-WE200-SUMMARY] m2approach：槽0 WE200 debug 实弹子集（仅 debug m2approach；非完整普通武器链、非 1:1 每帧时序）：\
                  driven_ticks={}(state1={},state2={},skipped_target_invalid_ticks={}) reloads={}；\
                  门阻塞 preheat_ticks={} cooldown_gates={} class_gates={} barrel_gates={} paused_ticks={}；\
                  候选 attempts={} would_fire={}(barrel0={},barrel1={}) rejected(range={},angle={},outer={})；\
+                 478A80 实际发弹 shots_spawned={} rejected_fuel={} ammo_fuel={}（每发5；fuel 初始{} → 最终{}，其中 ammo_fuel={}，其余={} 为移动里程耗+bridge(每发两笔800=1600×beam_shots)）| \
                  首个候选 f={:?} 首个would_fire f={:?} 最后would_fire f={:?}；\
-                 初始 timers=[{:.2},{:.2}] cooldown={:.4} preheat={:.4} fuel={}（只读）→ 最终 timers=[{:.3},{:.3}] cooldown={:.4} preheat={:.4} fuel={}（只读；变化仅来自移动与0x1002 debug bridge，不来自WE200）；\
+                 初始 timers=[{:.2},{:.2}] cooldown={:.4} preheat={:.4} → 最终 timers=[{:.3},{:.3}] cooldown={:.4} preheat={:.4}；\
+                 弹体 spawned={} active={} hits={}(hpApplied={},gateClosed={}) total_damage={} expired(range={},maxAge={},targetDead={}) | \
+                 目标 MU201 HP={}/{} killed_by={:?} | \
+                 包围球（真实网格顶点×世界矩阵；debug 近似，非原版 CShot 几何碰撞）：mox={} parts={} vertices={} AABB=({:.3},{:.3},{:.3})..({:.3},{:.3},{:.3}) center=({:.3},{:.3},{:.3}) radius={:.4} aabbHalfDiag={:.4} selfRadius={:.2}；\
+                 伤害 4751E0（PI1002→UN2107 真值）：A+564=1.00 W+172=300 A+988=0.35 A+964=0.50 E+68=1 E+72=1 T+564=0.00 T+948=0 T+980=0.00 T+952=1.000 → v53=1.000（T+952==1.0 与 ctx+13292 无关）raw=315.000 → dmg=315/发（docs/232 更正 docs/231 的 262：A+964=机师#6 原值 0.50，不参与成长合并）；\
+                 扣血门 ctx+8852==0 / T+1440&0x20!=0（bit0x20 部分取证假设）/ T+1180==0；\
                  骨架={}（{} 个命名帧；turret={} muzzle={}/{}；局部帧×MU101当前3D实例世界矩阵）；目标 {}→选择表索引{}→位值{} & mask 0x{:X}；\
                  省略478690自动索敌全分支/已记录目标分支/同帧第二次479090；合并tick=入口冷却递减+固定MU201目标一次479090（在移动/3D世界矩阵同步后调用，未复刻原版帧内先后）；\
                  preheat冷却门失败也消耗0.1节拍；60fps离散下 timer[1]=0.1 同tick已减dt → 次管约5帧(0.083s)后到期，每轮两发后需0.3s再重装（平均0.15s/发）；\
-                 散布=确定性替代样本（ctx+508 两次自增结构照搬；非原版进程RNG/ctx+504随机表序列）；未生成弹体/未结算命中/不扣血/不扣燃料/未触发枪口CEffect/SE；\
+                 散布=确定性替代样本（ctx+508 两次自增结构照搬；非原版进程RNG/ctx+504随机表序列）；弹体=结构体 We200Shot（非原版748B CShot）；每 tick age+=dt/pos+=dir*2000*dt，生成 tick age=0 不前进；\
+                 超 3500 射程或 age≥3.0s 或目标死亡失效；命中=线段-目标包围球（自半径0）；未做开火/命中CEffect/SE、回SP、受击表现；\
                  画面光束=既有0x1002特殊束debug bridge（451E30），不是WE200机关炮",
                 st.driven_ticks,
                 st.state1_ticks,
@@ -3852,6 +4283,13 @@ pub fn debug_rat_sp_full(&mut self) {
                 st.rejected_range,
                 st.rejected_angle,
                 st.rejected_outer,
+                st.shots_spawned,
+                st.rejected_fuel,
+                st.ammo_fuel_spent,
+                w.initial_fuel,
+                self.units[d.owner_idx].fuel,
+                st.ammo_fuel_spent,
+                w.initial_fuel - self.units[d.owner_idx].fuel - st.ammo_fuel_spent,
                 st.first_attempt_frame,
                 st.first_would_fire_frame,
                 st.last_would_fire_frame,
@@ -3859,12 +4297,37 @@ pub fn debug_rat_sp_full(&mut self) {
                 w.initial_timers[1],
                 w.initial_cooldown,
                 w.initial_preheat,
-                w.initial_fuel,
                 w.fc.timers[0],
                 w.fc.timers[1],
                 w.fc.cooldown,
                 w.fc.preheat,
-                self.units[d.owner_idx].fuel,
+                w.shots.spawned,
+                w.shots.active_count(),
+                w.shots.hits,
+                w.shots.hits_hp_applied,
+                w.shots.hits_gate_closed,
+                w.shots.hit_damage_total,
+                w.shots.expired_range,
+                w.shots.expired_max_age,
+                w.shots.expired_target_dead,
+                self.units[d.target_idx].hp,
+                self.units[d.target_idx].max_hp,
+                w.killed_by,
+                w.sphere_info.model_mox,
+                w.sphere_info.part_count,
+                w.sphere_info.vertex_count,
+                w.sphere_info.min[0],
+                w.sphere_info.min[1],
+                w.sphere_info.min[2],
+                w.sphere_info.max[0],
+                w.sphere_info.max[1],
+                w.sphere_info.max[2],
+                w.sphere_info.center[0],
+                w.sphere_info.center[1],
+                w.sphere_info.center[2],
+                w.sphere_info.radius,
+                w.sphere_info.aabb_half_diagonal,
+                super::weapon_shot::WE200_SHOT_SELF_RADIUS,
                 super::weapon::WE200_UNIT_SKELETON,
                 w.skeleton.len(),
                 super::weapon::WE200_TURRET_FRAME,
@@ -3877,7 +4340,7 @@ pub fn debug_rat_sp_full(&mut self) {
             ));
         } else {
             s.push_str(
-                "\n[SLG-WE200-SUMMARY] m2approach：WE200 火控候选子集未启用（真实骨架/目标类码映射不可用；无候选输出）",
+                "\n[SLG-WE200-SUMMARY] m2approach：WE200 debug 实弹子集未启用（真实骨架/目标类码映射/真实模型包围球/CombatStats 任一不可用；无候选/弹体输出）",
             );
         }
         Some(s)

@@ -585,7 +585,7 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
                 fb,
                 4,
                 74,
-                "WE200火控=仅日志候选（未生成弹体/未结算命中/不扣血/不扣燃料；散布为确定性近似）",
+                "WE200=实弹：扣5燃料→包围球近似命中→4751E0伤害315（非CShot/无CEffect）",
                 C_DIM,
                 632,
             );

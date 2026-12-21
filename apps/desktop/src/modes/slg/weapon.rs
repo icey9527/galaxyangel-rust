@@ -15,9 +15,13 @@
 //!   <=3500` → 取当前管 muzzle 世界帧 `muzzlePos/fwd/up` → `θ=acos(clamp(fwd·normalize(aim−
 //!   muzzlePos),−1,1))`（**散布前**角度）→ 散布旋转（**确定性近似**，见下）→ `θ<=4°` 则
 //!   `would_fire=true`。
-//! * 成功候选只做 `478A80` 的**一项状态效果**：`cooldown = weapon+168 = 0.15s`。不生成弹体、不
-//!   结算命中、不扣目标 HP、不扣燃料（`fuel_readonly` 只是只读快照）、不触发枪口 CEffect/音效。
-//!   失败候选（射程/角度）不写冷却。
+//! * 成功候选（`would_fire=true`，即 479B50 的射程/角度门全过）继续走 `478A80` 的 AW 子集：
+//!   `unit+548`（燃料）`< weapon+180=5` → 清理并 return：**不写冷却、不生成弹**；足则
+//!   `fuel -= 5`、`weapon+324 = weapon+168 = 0.15s`，并 `fired=true`（弹体由 `weapon_shot.rs` /
+//!   scene 在本 tick 生成；E+68=E+72=1 是 PI1002 的确定 else 分支，见 `478A80`）。
+//!   失败候选（射程/角度）不写冷却、不扣燃料。
+//!   **本模块仍不做**：枪口 CEffect/开火 SE、`4838F0`/`owner+1444|=4`、`4915E0/4748C0` 748B 布局；
+//!   弹体飞行/命中/HP 扣减在 `weapon_shot.rs`（docs/232）。
 //!
 //! ## 明确近似 / 省略
 //! * 散布：原版用 `ctx+508` 两次自增后取 `ctx+504` 随机表同一最终 index 的 byte，
@@ -52,7 +56,7 @@ pub(crate) const WE200_FIRE_INTERVAL: f32 = 0.1;
 pub(crate) const WE200_COOLDOWN_AFTER_FIRE: f32 = 0.15;
 /// `weapon+148` 兵种掩码 0x1C（WE200 #100..#102 = CL11/CL12/CL13 → 位值 4|8|16）。
 pub(crate) const WE200_CLASS_MASK: u32 = 0x1C;
-/// `weapon+180` 每发燃料（本子集**只读**、不扣）。
+/// `weapon+180` 每发燃料（`478A80`：`unit+548 < 5` 拒绝发弹；足则 `unit+548 -= 5`）。
 pub(crate) const WE200_FUEL_COST: i64 = 5;
 /// `weapon+172` 威力。
 pub(crate) const WE200_POWER: f32 = 300.0;
@@ -213,6 +217,15 @@ impl SkeletonFrames {
     pub(crate) fn len(&self) -> usize {
         self.frames.len()
     }
+
+    /// 命名帧在骨架文件里的下标（`0..len`）；`E+132` 的 muzzle 帧 id 在 debug 子集用这个下标代入。
+    pub(crate) fn index_of(&self, name: &str) -> Option<u16> {
+        self.frames
+            .iter()
+            .position(|(n, _)| n == name)
+            .or_else(|| self.frames.iter().position(|(n, _)| n.eq_ignore_ascii_case(name)))
+            .map(|i| i as u16)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -333,6 +346,24 @@ pub(crate) struct WeaponTarget {
     pub target_1192_positive: bool,
 }
 
+/// `478A80` else 分支未建模时的拒发原因（PI1002 不会触发：v17=1.30≥1.0 必走 else）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FireReject {
+    /// `unit+548 < weapon+180`：燃料不足，原版清理并 return（不写冷却/不生成弹）。
+    InsufficientFuel,
+    /// `478A80` 的 RNG 分支需要原版随机表而本子集未建模（v17<1.0 的 owner 才会到）。
+    RngBranchUnmodeled,
+}
+
+impl FireReject {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            FireReject::InsufficientFuel => "fuel",
+            FireReject::RngBranchUnmodeled => "rng-branch-unmodeled",
+        }
+    }
+}
+
 /// 一次 `tick_weapon_479090` 的全部输入（世界空间）。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WeaponTickInputs {
@@ -349,8 +380,12 @@ pub(crate) struct WeaponTickInputs {
     pub paused_452: bool,
     /// `weapon+64 == ctx+24`（WE200：0x200 != 0x104 → false）。
     pub special_weapon64: bool,
-    /// 只读燃料快照（当前 `M1Unit.fuel`）；本模块不改它。
-    pub fuel_readonly: i64,
+    /// 本 tick 开始前 owner 的当前燃料（`unit+548` 快照 = `M1Unit.fuel`）。
+    /// `478A80` 在此快照上扣 `weapon+180=5/发`，结果见 `WeaponTick::fuel_after`。
+    pub fuel: i64,
+    /// `478A80` 首抽随机门用的 `v17 = A+968 + A+960 + A+564`（E+92 + E+84 + E+96）。
+    /// v17 ≥ 1.0 时无论随机 byte 都必走 else 分支（E+68=1,E+72=1）；PI1002 新档 = 0+0.30+1.0 = 1.30。
+    pub owner_rng_threshold_sum: f32,
 }
 
 /// 预热/重装门未通过的类别（计数/日志用；`None` = 通过了全部门并已重装）。
@@ -389,7 +424,8 @@ impl RejectReason {
     }
 }
 
-/// 一次 `479B50` 候选（某管到期时）。**只是候选**：`would_fire=true` 也不生成弹体/不扣燃料/不扣血。
+/// 一次 `479B50` 候选（某管到期时），并带上 `478A80` 的燃料/冷却/弹体生成结果。
+/// `would_fire=true` 是 479B50 门通过；是否真的生成弹看 `fired`（燃料不足时为 false）。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BarrelCandidate {
     pub slot: usize,
@@ -422,8 +458,18 @@ pub(crate) struct BarrelCandidate {
     pub preheat_at_eval: f32,
     /// 到期先写入的哨兵 95000.0（再调 479B50）。
     pub timer_reset: f32,
-    /// 只读燃料快照（不因本候选变化）。
-    pub fuel_readonly: i64,
+    /// `478A80`：是否真的消耗燃料、写冷却并生成弹体（= would_fire 且燃料足且 RNG 分支确定）。
+    pub fired: bool,
+    /// `would_fire=true` 但 `478A80` 拒发的原因（燃料不足 / RNG 分支未建模）。
+    pub fire_reject: Option<FireReject>,
+    /// 本候选处理前/后的 owner 燃料（`unit+548` 快照；`fuel_after = fuel_before - 5` 当且仅当 `fired`）。
+    pub fuel_before: i64,
+    pub fuel_after: i64,
+    /// `478A80` 写入事件的 `E+68` / `E+72`（PI1002：1 / 1）。
+    pub e68: u32,
+    pub e72: u32,
+    /// `v17 >= 1.0` → `E+68=E+72=1` 与原版随机 byte 无关（确定）。
+    pub rng_flags_certain: bool,
 }
 
 /// 一次合并 tick 的结果。
@@ -450,7 +496,11 @@ pub(crate) struct WeaponTick {
     pub timers_after: [f32; 2],
     /// 本 tick 到期的管（0..=2 个）。
     pub candidates: Vec<BarrelCandidate>,
-    pub fuel_readonly: i64,
+    /// 本 tick 开始/结束的 owner 燃料（`unit+548`；变化 = `ammo_fuel_spent`）。
+    pub fuel_before: i64,
+    pub fuel_after: i64,
+    /// 本 tick 实际扣掉的弹耗燃料（= 5 × fired 候选数）。
+    pub ammo_fuel_spent: i64,
 }
 
 /// WE200 火控状态（`cooldown/preheat/timers` 等）。
@@ -471,7 +521,7 @@ pub(crate) struct WeaponFireControl {
     pub cooldown_after_fire: f32,
     /// `weapon+148` 兵种掩码。
     pub class_mask: u32,
-    /// `weapon+180` 每发燃料（只读规格；不扣）。
+    /// `weapon+180` 每发燃料（478A80 扣 `unit+548`）。
     pub fuel_cost: i64,
     /// `weapon+172` 威力（只读规格）。
     pub power: f32,
@@ -561,7 +611,8 @@ impl WeaponFireControl {
     }
 
     /// 每 tick 一次：冷却递减（478690 入口部分）→ 479090（固定目标）→ 479560 立即返回 →
-    /// 预热门/重装/计时表/479B50 候选。**不**扣燃料/HP，**不**生成弹体。
+    /// 预热门/重装/计时表/479B50 候选 →（成功候选）478A80 的燃料门/扣 5/冷却 0.15/
+    /// `fired=true`。**不**扣 HP，**不**生成弹体（由 `weapon_shot.rs`/scene 做）。
     pub(crate) fn tick(&mut self, inp: &WeaponTickInputs, dt: f32) -> WeaponTick {
         // ---- 合并 tick 入口：478690 的冷却递减（原版每帧对所有武器，含禁用）----
         let cooldown_before_decay = self.cooldown;
@@ -618,6 +669,9 @@ impl WeaponFireControl {
 
         // ---- 479090 第 3 步：无论是否重装都跑计时表/到期触发 ----
         let mut candidates: Vec<BarrelCandidate> = Vec::new();
+        let fuel_before = inp.fuel;
+        let mut fuel = inp.fuel;
+        let mut ammo_fuel_spent: i64 = 0;
         let barrel_count = self.barrel_count.min(2);
         for i in 0..barrel_count {
             if self.timers[i] < WE200_TIMER_DECREMENT_LIMIT {
@@ -626,10 +680,25 @@ impl WeaponFireControl {
             if self.timers[i] < WE200_EPS {
                 // 先写哨兵 95000.0（ASM 0x0047952E mov [ecx],0x47b98c00），再调 479B50。
                 self.timers[i] = WE200_TIMER_IDLE;
-                let cand = self.evaluate_candidate(inp, i, cooldown_after_decay);
+                let mut cand = self.evaluate_candidate(inp, i, cooldown_after_decay);
+                cand.fuel_before = fuel;
+                cand.fuel_after = fuel;
                 if cand.would_fire {
-                    // 478A80 的 AW 分支：weapon+324 = weapon+168 = 0.15s（其它效果本子集全部省略）。
-                    self.cooldown = self.cooldown_after_fire;
+                    // ---- 478A80：AW 源（owner 为 0x1000 类）先比 unit+548 与 weapon+180=5 ----
+                    // 不足 → 清理事件并 return：不写冷却、不扣燃料、不生成弹（E+68/E+72 也不写）。
+                    if fuel < self.fuel_cost {
+                        cand.fire_reject = Some(FireReject::InsufficientFuel);
+                    } else if !cand.rng_flags_certain {
+                        // 本子集未复刻原版 ctx+504 随机表 → v17<1.0 的 owner 无法判分支，拒发并记因。
+                        cand.fire_reject = Some(FireReject::RngBranchUnmodeled);
+                    } else {
+                        fuel -= self.fuel_cost;
+                        ammo_fuel_spent += self.fuel_cost;
+                        cand.fired = true;
+                        // 478A80：weapon+324 = weapon+168 = 0.15s（冷却写）。
+                        self.cooldown = self.cooldown_after_fire;
+                    }
+                    cand.fuel_after = fuel;
                 }
                 candidates.push(cand);
             }
@@ -648,7 +717,9 @@ impl WeaponFireControl {
             reload_block,
             timers_after: self.timers,
             candidates,
-            fuel_readonly: inp.fuel_readonly,
+            fuel_before,
+            fuel_after: fuel,
+            ammo_fuel_spent,
         }
     }
 
@@ -679,6 +750,12 @@ impl WeaponFireControl {
         let d1 = rotate_about_axis(dir_raw, muzzle.up, s);
         let right = normalize3(cross3(d1, muzzle.up));
         let fire_dir = normalize3(rotate_about_axis(d1, right, s));
+
+        // ---- 478A80 首抽随机门（E+68/E+72）：v17 = E+92+E+84+E+96 = A+968+A+960+A+564 ----
+        // 第一抽 byte+1 / 256 > v17 时才走“随机失败”分支（E+68=1,E+72=0）；
+        // v17 >= 1.0 时恒走 else（E+68=1,E+72=1）→ 与原版随机 byte 无关，本子集可确定写入。
+        let rng_flags_certain = inp.owner_rng_threshold_sum >= 1.0;
+        let (e68, e72) = if rng_flags_certain { (1, 1) } else { (0, 0) };
 
         // ---- 479B50 外层门（夹具恒通过；不通过时原版整段不执行）----
         let outer_ok = inp.target.target_1192_positive
@@ -721,7 +798,13 @@ impl WeaponFireControl {
             cooldown_at_eval,
             preheat_at_eval: self.preheat,
             timer_reset: WE200_TIMER_IDLE,
-            fuel_readonly: inp.fuel_readonly,
+            fired: false,
+            fire_reject: None,
+            fuel_before: inp.fuel,
+            fuel_after: inp.fuel,
+            e68,
+            e72,
+            rng_flags_certain,
         }
     }
 }
@@ -744,6 +827,12 @@ pub(crate) struct WeaponStats {
     pub candidate_attempts: u64,
     pub would_fire: u64,
     pub would_fire_barrel: [u64; 2],
+    /// `478A80` 真正生成弹体的次数（= would_fire 且燃料足且 RNG 分支确定）。
+    pub shots_spawned: u64,
+    /// `would_fire=true` 但 `unit+548 < 5` 被拒发（不写冷却/不生成弹）。
+    pub rejected_fuel: u64,
+    /// `478A80` 实际扣掉的弹耗燃料合计（= 5 × shots_spawned）。
+    pub ammo_fuel_spent: i64,
     pub rejected_outer: u64,
     pub rejected_range: u64,
     pub rejected_angle: u64,
@@ -780,6 +869,16 @@ impl WeaponStats {
             if c.would_fire {
                 self.would_fire += 1;
                 self.would_fire_barrel[c.barrel.min(1)] += 1;
+                if c.fired {
+                    self.shots_spawned += 1;
+                    self.ammo_fuel_spent += (c.fuel_before - c.fuel_after).max(0);
+                } else {
+                    match c.fire_reject {
+                        Some(FireReject::InsufficientFuel) => self.rejected_fuel += 1,
+                        Some(FireReject::RngBranchUnmodeled) => {}
+                        None => {}
+                    }
+                }
                 if self.first_would_fire_frame.is_none() {
                     self.first_would_fire_frame = Some(frame);
                 }
@@ -827,7 +926,8 @@ mod tests {
             paused_448: false,
             paused_452: false,
             special_weapon64: false,
-            fuel_readonly: 10000,
+            fuel: 10000,
+            owner_rng_threshold_sum: 1.30,
         }
     }
 
@@ -953,7 +1053,12 @@ mod tests {
         assert!((fc.cooldown - 0.15).abs() < 1e-6, "成功候选 → cooldown=weapon+168=0.15");
         assert!((t0.cooldown_after - 0.15).abs() < 1e-6);
         assert_eq!(fc.fuel_cost, 5);
-        assert_eq!(c0.fuel_readonly, 10000, "燃料只读快照不被扣");
+        // docs/232：成功候选走 478A80 AW 子集 —— 扣 5 燃料并标记真的生成弹体。
+        assert!(c0.fired, "would_fire 且燃料足 → fired=true");
+        assert_eq!(c0.fire_reject, None);
+        assert_eq!((c0.fuel_before, c0.fuel_after), (10000, 9995), "unit+548 -= weapon+180=5");
+        assert_eq!((t0.fuel_before, t0.fuel_after, t0.ammo_fuel_spent), (10000, 9995, 5));
+        assert_eq!((c0.e68, c0.e72, c0.rng_flags_certain), (1, 1, true), "v17=1.30≥1.0 → 确定 else 分支");
         // 之后记录 60 tick 的候选（tick, barrel）与阻塞门。
         let mut events: Vec<(u32, usize)> = vec![(0, 0)];
         let mut blocked_cooldown: Vec<u32> = Vec::new();

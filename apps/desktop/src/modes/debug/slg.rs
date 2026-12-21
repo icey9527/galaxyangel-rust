@@ -1961,6 +1961,22 @@ mod tests {
             we200_rejected_angle: 0,
             we200_driven_ticks: 0,
             we200_reloads: 0,
+            we200_shots_spawned: 0,
+            we200_rejected_fuel: 0,
+            we200_ammo_fuel: 0,
+            we200_hits: 0,
+            we200_hits_hp_applied: 0,
+            we200_hits_gate_closed: 0,
+            we200_total_damage: 0,
+            we200_expired_range: 0,
+            we200_expired_max_age: 0,
+            we200_expired_target_dead: 0,
+            we200_active_shots: 0,
+            we200_target_center: [0.0; 3],
+            we200_target_radius: 0.0,
+            we200_target_vertices: 0,
+            we200_killed_by: None,
+            target_hp: 30000,
         }
     }
 

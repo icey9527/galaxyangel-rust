@@ -26,6 +26,10 @@ mod r#move;
 #[cfg(feature = "debug-tools")]
 #[path = "weapon.rs"]
 mod weapon;
+/// docs/232 §1：WE200 实弹飞行 / 目标真实模型包围球近似命中 / 4751E0 伤害（仅 debug-tools 的 m2approach）。
+#[cfg(feature = "debug-tools")]
+#[path = "weapon_shot.rs"]
+mod weapon_shot;
 mod render;
 mod real3d;
 mod rules;
