@@ -1986,7 +1986,7 @@ impl SlgScene {
             self.real3d = Some(r3d);
             if fx_drawn != self.fx_draws_seen {
                 println!(
-                    "[SLG-FX] M2 0x1002 真实 CEffect 静态网格 draw 数 {} → {}（battle_elapsed={:.3}s；oe130A01/oe130A02 光束 + oe521A.tbl 命中连播，3D 加法混合，静态首帧近似非原版关键帧 1:1）",
+                    "[SLG-FX] M2 0x1002 真实 CEffect motion 关键帧 draw 数 {} → {}（battle_elapsed={:.3}s；oe130A01/oe130A02 光束 + oe521A.tbl 命中连播，真实 *_motion_0.x rotation/scale/translation，3D 加法混合，展示基线近似非原版 1:1）",
                     self.fx_draws_seen, fx_drawn, self.battle_elapsed
                 );
                 self.fx_draws_seen = fx_drawn;

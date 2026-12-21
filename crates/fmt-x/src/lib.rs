@@ -3,6 +3,8 @@
 //! * [`xof`]：DirectX `.x`（`xof 0303bin` 与 `xof 0303txt` 两种编码）的 token/节点解析 +
 //!   渲染就绪的三角网格提取（四边面扇形三角化、逐角法线/UV、按材质拆分、Frame 变换）；
 //! * [`frames`]：`Frame` 世界矩阵提取（`extract_frame_worlds`，单位出生帧 / 灯光帧 / 小行星…）；
+//! * [`motion`]：真实 CEffect `*_motion_0.x` 的 `AnimationSet` 关键帧解析（rotation/scale/translation，
+//!   时间换算为秒）与纯函数采样（首帧前夹首值、线性/nlerp 插值、末帧后夹末值＝不循环）；
 //! * [`mox`]：`.mox` 的薄 schema（用既有的 `fmt_tbl::Iidx` 容器解析，不重造 IIDX）；
 //! * [`bmp`]：24bpp `BI_RGB` BMP（底向上/顶向下）→ top-down RGBA8。
 //! * [`dds`]：**只接受实测的单一 DDS 格式**（32bpp 无压缩 BGRA8 标准掩码，`ob20A_0.dds`）→
@@ -14,14 +16,16 @@
 //! 状态（2026-12-20）：真实样本 `ou02A.mox`（幸运星，MU100→UN1001）的 `_0.._3.x`
 //! 静态网格 + 8 张 BMP 已覆盖；`xof 0303txt`（`hk01_1_1.x` 及同库 39 个 hk 文本盒）
 //! 的解析 + 文本 Mesh 提取已覆盖；`au/aa/ao01_1_1.x` 的 Frame 世界矩阵已覆盖。
-//! 蒙皮（`SkinWeights`/`XSkinMeshHeader` 实例）、动画、顶点色、非 24bpp BMP **仍未支持**
-//! （不静默画错）。后续里程碑再扩。
+//! 蒙皮（`SkinWeights`/`XSkinMeshHeader` 实例）、顶点色、非 24bpp BMP **仍未支持**
+//! （不静默画错）。motion 动画只支持实测的 CEffect `AnimationSet` 子集（rotation/scale/translation，
+//! 不循环、无缓动/动画混合；docs/223）。
 
 use std::fmt;
 
 pub mod bmp;
 pub mod dds;
 pub mod frames;
+pub mod motion;
 pub mod mox;
 pub mod xof;
 mod xof_text;
@@ -51,8 +55,13 @@ impl std::error::Error for XError {}
 pub use bmp::{decode_bmp, Bitmap};
 pub use dds::{decode_dds, DDS_HEADER_BYTES};
 pub use frames::{extract_frame_worlds, XFrameWorld};
+pub use motion::{
+    extract_motion_keys, parse_motion_x, sample_quat, sample_vec3, MotionAnimation, MotionFile,
+    MotionSample, MotionSet, QuatKey, Vec3Key,
+};
 pub use mox::{MoxDescription, MoxFile, parse_mox};
 pub use xof::{
-    extract_static_mesh, load_static_x, load_static_x_effect, parse_xof, XFile, XMaterial,
-    XMeshPart, XMeshSummary, XNode, XStaticMesh, XValue,
+    extract_animated_mesh, extract_static_mesh, load_static_x, load_static_x_animated,
+    load_static_x_effect, parse_xof, XAnimatedMesh, XFile, XMaterial, XMeshPart, XMeshSummary,
+    XNode, XStaticMesh, XValue,
 };

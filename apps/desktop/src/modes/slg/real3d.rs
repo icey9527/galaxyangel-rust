@@ -36,6 +36,55 @@ struct PartCpu {
 
 struct ModelCpu {
     parts: Vec<PartCpu>,
+    /// 真实 motion 关键帧（仅当 `*_motion_0.x` 解析成功且每个 part 都绑定到同 Frame 的
+    /// `Animation` 时 = Some；否则 None → 走既有静态首帧绘制，docs/223）。
+    motion: Option<ModelMotion>,
+}
+
+/// 一个真实 FX 模型的 motion 播放数据（`*_motion_0.x` 的 `AnimationSet`；docs/223）。
+///
+/// * `animations[p]` ↔ `ModelCpu.parts[p]`：素材实测每个 part 恰属一个被动画的 `Frame`
+///   （`oe521A01..03`：1 个 `AnimationSet` 含 3 个 `Animation`，共用同一 `t_local` 时钟；
+///   `oe130A01/02`、`oe521A04..06`：1 个 `Animation`）。
+/// * `t` 的单位是**秒**（key time 毫秒 ÷ 1000；无 348 等倍率）；采样器对 t<首帧/NaN 回退首值、
+///   区间线性/nlerp 插值、t>末帧夹末帧（不循环，`AnimationOptions=[1,0]`）。
+struct ModelMotion {
+    animations: Vec<fmt_x::MotionAnimation>,
+    /// 全部 Animation 三条轨道末帧时间的最大值（秒）。
+    #[allow(dead_code)]
+    duration: f32,
+    /// 各轴 scale 峰值（展示归一化：峰值姿势 ≈ 旧静态展示尺寸，避免双重放大）。
+    peak_scale: [f32; 3],
+}
+
+impl ModelMotion {
+    /// 全轴最大 scale 峰值（空/非法 → 1.0；下限 1e-3 防除零）。
+    fn peak_scalar(&self) -> f32 {
+        let p = self
+            .peak_scale
+            .iter()
+            .copied()
+            .filter(|x| x.is_finite())
+            .fold(0.0f32, f32::max);
+        if p > 1e-3 {
+            p
+        } else {
+            1.0
+        }
+    }
+
+    /// 该 model 的 motion 时长（秒）。
+    fn duration(&self) -> f32 {
+        self.duration
+    }
+
+    /// 第 `part` 个 part 在局部时间 `t_sec` 的 Frame 局部变换（行主序 Mat4；`p' = p * local`）。
+    fn part_local_matrix(&self, part: usize, t_sec: f32) -> Option<Mat4> {
+        let anim = self.animations.get(part)?;
+        Some(Mat4 {
+            rows: anim.sample(t_sec).local_matrix(),
+        })
+    }
 }
 
 struct PartGpu {
@@ -240,8 +289,12 @@ struct SpaceSpriteLayout {
 // * 命中连播：读 `oe521A.tbl` 的 `[Effect0..Effect5]`（#0 mox 名、#1 起始偏移、#2 淡入、#3 保持、
 //   #4 淡出，秒），按真实表的起始/时长在命中后 1.0s 内依次放 `oe521A01..06.mox` 并按
 //   `CEffect::Update` 的 alpha 公式（淡入/保持/淡出）衰减；某些 mesh 不可用则跳过并 warning。
-// **仍是静态首帧网格近似**：不解析 `*_motion_0.x` 的缩放/旋转关键帧、粒子发射器、音效；
-// 束身沿光束等分、展示尺度放大与各段统一视觉尺寸都是近似，不是原版数值。
+// docs/223（第三轮增强）：同时解析并播放 8 个真实 `*_motion_0.x`（`fmt_x::parse_motion_x`）的
+// rotation/scale/translation 关键帧：命中段 `t_local = age − stage.start`（秒；A01–03 的 3 个
+// Animation 共用一个 `t_local`、duration 0.266s，A04–06 duration 0.600s；末帧后夹末帧不循环）；
+// 光束 `oe130A01/oe130A02` 用 `progress × 3.0s` 作局部时间、末帧后保持（3s 展示寿命沿用）。
+// **仍不是原版 1:1**：束身沿光束等分、展示基线缩放（按 motion 峰值归一，峰值 footprint 与旧静态
+// 展示一致）、各段统一视觉尺寸、合成白热核心、宽景倍率都是展示近似；未实现粒子发射器/音效/混合。
 const FX_BEAM_MOX: &str = "oe130A01.mox";
 /// 束身：真实 `oe130A02.mox`（横向蓝色光束贴图 `oe131U00.bmp`）。加载失败则退到只画星芒。
 const FX_BEAM_BODY_MOX: &str = "oe130A02.mox";
@@ -269,8 +322,16 @@ const FX_BEAM_BODY_OVERLAP: f32 = 1.25;
 /// （A01..A03 的 ±200 burst 与 A04..A06 的 ±850 ring 属不同建模尺度；原版 motion 缩放未解码，
 /// 这里只做展示归一化，非原版数值）。
 const FX_HIT_TARGET_HALF_EXTENT: f32 = 110.0;
+/// 命中段 motion 的展示峰值放大：峰值 footprint = `FX_HIT_TARGET_HALF_EXTENT × 1.4`（= 旧版
+/// `base_scale × (0.75+0.65k)` 在 k=1 的峰值 154 世界单位）。有 motion 的段**不再**乘随 k 增长的
+/// 启发式缩放，尺寸变化完全来自真实 scale 关键帧（峰值归一化，避免双重放大；docs/223）。
+const FX_HIT_PEAK_GROWTH: f32 = 1.4;
 /// 回退/未知网格尺寸时的基线缩放（旧版 `oe521A01` ×0.55）。
 const FX_HIT_BASE_SCALE: f32 = 0.55;
+/// 一条 0x1002 槽的真实飞行时长（规则 `Q+760×0.001` = 3000×0.001 = 3.0s）。`BeamFxState` 只带
+/// 飞行进度，光束 motion 的局部时间 = `progress × FX_BEAM_FLIGHT_SECONDS`（真实 age 秒）——
+/// `oe130A01` duration 0.5s：前 0.5s 按关键帧播放，之后夹末帧直到命中（docs/223）。
+const FX_BEAM_FLIGHT_SECONDS: f32 = 3.0;
 
 /// `m2watch` 观测机位候选 yaw（度）：优先原版 cam1 首帧的 125°（受光面），其次 90°/60°/45°；
 /// 选「两舰 AABB 并集完整入屏且所需距离最小」者（并列保留靠前）。docs/221。
@@ -361,8 +422,14 @@ struct FxHitSlot {
     stage: FxHitStage,
     /// `fx_models` 下标；`None` = 该 mox 加载失败（已记 warning，`hit_plan` 跳过该段）。
     model: Option<usize>,
-    /// 展示基线缩放（`FX_HIT_TARGET_HALF_EXTENT / 网格最大坐标绝对值`；随 age 再乘 0.75→1.40）。
+    /// 展示基线缩放：
+    /// * 有 motion：`FX_HIT_TARGET_HALF_EXTENT × FX_HIT_PEAK_GROWTH / (局部网格最大坐标 × motion scale 峰值)`
+    ///   ——峰值姿势 footprint 与旧静态展示一致，形状/尺寸变化由真实关键帧驱动；
+    /// * 无 motion 回退：`FX_HIT_TARGET_HALF_EXTENT / 静态网格最大坐标绝对值`（旧公式，随 age 乘
+    ///   0.75→1.40）。
     base_scale: f32,
+    /// 该段模型是否带真实 motion 关键帧（true → 不乘旧版 0.75→1.40 启发式，改用 motion time）。
+    motion: bool,
 }
 
 /// 命中连播的总寿命 = 各段 `total()` 的最大值（真实 `oe521A.tbl` = 1.0s）。
@@ -450,9 +517,12 @@ struct FxDrawCpu {
     /// `fx_models` 下标（0=光束 `oe130A01`，1=命中 `oe521A01`，按加载顺序）。
     model: usize,
     /// 世界矩阵：统一缩放 + 平移到世界点（mesh 自带朝向；`oe130A01` 是 3 张交叉 quad）。
+    /// 若 `motion_t` 为 Some 且模型带 motion：最终矩阵 = 该 part 的 Frame 局部关键帧矩阵 × 此世界矩阵。
     world: Mat4,
     /// 加法亮度乘子（写进 `material.diffuse` RGB；0=不画）。
     tint: f32,
+    /// Some(t) = motion 局部时间（秒）；None = 无 motion / 静态回退（世界矩阵原样提交）。
+    motion_t: Option<f32>,
 }
 
 fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -505,6 +575,17 @@ fn scale_fx_thickness(d: &mut FxDrawCpu, k: f32) {
     }
 }
 
+/// 带 motion 的束身（docs/223）：展示基 rows[0] = 相机 forward（横向宽度）、rows[1] = 相机 up（横向宽度）、
+/// rows[2] = 屏幕上的光束方向（**长度**）。宽景补偿只放大 rows[0]/rows[1]（横向两轴），
+/// 不放大 rows[2] —— 束身覆盖长度仍是真实 `start→head` 分段的 progress 长度。
+fn scale_fx_thickness_motion(d: &mut FxDrawCpu, k: f32) {
+    for r in 0..2 {
+        for c in 0..3 {
+            d.world.rows[r][c] *= k;
+        }
+    }
+}
+
 /// 束身 `oe130A02` 段：沿 `start→head` 等分 `FX_BEAM_BODY_SEGMENTS` 段，每段一张真实交叉 quad
 /// 网格做**相机朝向 billboard**：局部 X 轴 = 光束方向投影到相机屏幕平面（去掉沿 `camera_forward`
 /// 的分量）、局部 Y 轴 = 相机 up（`forward × cross(up, forward)`，不随光束左右方向翻转）、
@@ -512,12 +593,20 @@ fn scale_fx_thickness(d: &mut FxDrawCpu, k: f32) {
 /// 这样真实贴图 `oe131U00.bmp` 的横向蓝色光束线正好落在 start→head 的屏幕连线上。
 /// 网格全宽 24（半边 12）+ 粗细缩放 `FX_BEAM_BODY_THICKNESS_SCALE`；段长×`FX_BEAM_BODY_OVERLAP`
 /// 重叠避免缝。纯函数；光束正对相机（屏幕投影退化）或长度≈0 时返回空（头部星芒照画）。
+///
+/// docs/223：`motion = Some(oe130A02 motion)` 时给每条 draw 设 `motion_t = elapsed`（秒；3s 飞行
+/// 进度换算，采样器在 0.5s 后夹末帧），并把展示基线的 `sx`/`sy` 除以 motion scale 峰值
+/// （A02：x 峰值 3.0、y/z 峰值 1.5）→ 峰值姿势的覆盖长度/粗细与旧展示一致，增长完全由真实
+/// scale 关键帧驱动（不从 0 双重放大）；`motion = None` 时世界矩阵与旧实现逐位相同。
+#[allow(clippy::too_many_arguments)]
 fn beam_body_plan(
     start: [f32; 3],
     head: [f32; 3],
     camera_forward: [f32; 3],
     body_model: usize,
     slot: u8,
+    motion: Option<&ModelMotion>,
+    elapsed: f32,
 ) -> Vec<FxDrawCpu> {
     let axis = [head[0] - start[0], head[1] - start[1], head[2] - start[2]];
     let length = len3(axis);
@@ -537,13 +626,30 @@ fn beam_body_plan(
     let up = cross3(f, cam_right);
     let slot_scale = if slot == 0 { 1.0 } else { 0.86 };
     let seg_len = length / FX_BEAM_BODY_SEGMENTS as f32;
-    let sx = seg_len * FX_BEAM_BODY_OVERLAP / 24.0; // 真实网格全宽 24（±12）
-    let sy = FX_BEAM_BODY_THICKNESS_SCALE * slot_scale;
-    let rows = [
-        [right[0] * sx, right[1] * sx, right[2] * sx, 0.0],
-        [up[0] * sy, up[1] * sy, up[2] * sy, 0.0],
-        [f[0] * sy, f[1] * sy, f[2] * sy, 0.0],
-    ];
+    let peak = motion.map(|m| m.peak_scale).unwrap_or([1.0; 3]);
+    let peak_axis = |x: f32| if x.is_finite() && x > 1e-3 { x } else { 1.0 };
+    // 真实网格全宽 24（±12）；motion scale 峰值归一后，峰值姿势覆盖仍为 seg_len×OVERLAP。
+    let sx = seg_len * FX_BEAM_BODY_OVERLAP / (24.0 * peak_axis(peak[0]));
+    let sy = FX_BEAM_BODY_THICKNESS_SCALE * slot_scale / peak_axis(peak[1]);
+    let motion_t = motion.map(|_| elapsed.max(0.0));
+    let rows = if motion.is_some() {
+        // docs/223：带 motion 时，A02 的真实旋转（恒 90° 绕 Y：quat (0.7071,0,0.7071,0)）把网格的
+        // 局部 X（长度轴，scale x 峰值 3.0）转到局部 Z。所以展示基取：
+        //   局部 Z → 屏幕上的光束方向 right（长度；motion x-scale 3.0 峰值覆盖 seg_len×OVERLAP）、
+        //   局部 Y → 相机 up（宽度）、局部 X → 相机 forward（另一个交叉 quad 的宽度）。
+        // motion 局部矩阵 × 此基 = [长度行; up 行; forward 行]，峰值姿势与旧静态展示尺寸一致。
+        [
+            [f[0] * sy, f[1] * sy, f[2] * sy, 0.0],
+            [up[0] * sy, up[1] * sy, up[2] * sy, 0.0],
+            [right[0] * sx, right[1] * sx, right[2] * sx, 0.0],
+        ]
+    } else {
+        [
+            [right[0] * sx, right[1] * sx, right[2] * sx, 0.0],
+            [up[0] * sy, up[1] * sy, up[2] * sy, 0.0],
+            [f[0] * sy, f[1] * sy, f[2] * sy, 0.0],
+        ]
+    };
     let tint_k = if slot == 0 { 1.0 } else { 0.80 };
     let mut out = Vec::with_capacity(FX_BEAM_BODY_SEGMENTS);
     for i in 0..FX_BEAM_BODY_SEGMENTS {
@@ -556,16 +662,78 @@ fn beam_body_plan(
             },
             // 真实 oe131U00 贴图较暗（均值 ~6/255），加法叠亮；越靠头越亮。
             tint: 1.35 * tint_k * (0.85 + 0.15 * t_mid),
+            motion_t,
         });
     }
     out
 }
 
-/// 一条飞行中的 0x1002 槽 → 真实 `oe130A01` 实例序列：
+/// 一条飞行中的 0x1002 槽 → 真实 `oe130A01` 实例序列（docs/223：可带真实 motion）：
 /// 起点→头部均匀排布 `FX_BEAM_TRAIL_COUNT` 个（越靠头越大越亮）+ 头部亮斑 + 枪口闪光，
 /// 末尾追加真实 `oe130A02` 横向光束束身（`FX_BEAM_BODY_SEGMENTS` 段，若已加载）。
 /// 头部位置 = `beam_head_pos(start, end, progress)`。纯函数（不依赖 GPU/资产）。
 /// 顺序：trail[0..12] → head → muzzle → body[0..N]（因此 head 恒在 `FX_BEAM_TRAIL_COUNT`）。
+///
+/// `beam_motion = Some`（oe130A01）：每个星芒的展示缩放除以 motion scale 峰值（1.8），
+/// `motion_t = elapsed` 秒（`progress × 3.0s`）；真实 rotation（四元数 nlerp）与 scale 由
+/// `draw_effects` 用该 part 的局部矩阵乘到 `world` 左侧。`None` 时输出与旧实现完全一致。
+#[allow(clippy::too_many_arguments)]
+fn beam_plan_animated(
+    start: [f32; 3],
+    end: [f32; 3],
+    progress: f32,
+    beam_model: usize,
+    beam_motion: Option<&ModelMotion>,
+    body_model: Option<usize>,
+    body_motion: Option<&ModelMotion>,
+    camera_forward: [f32; 3],
+    slot: u8,
+    elapsed: f32,
+) -> Vec<FxDrawCpu> {
+    let head = beam_head_pos(start, end, progress);
+    let slot_scale = if slot == 0 { 1.0 } else { 0.86 };
+    let star_peak = beam_motion.map(|m| m.peak_scalar()).unwrap_or(1.0);
+    let star_t = beam_motion.map(|_| elapsed.max(0.0));
+    let mut out = Vec::with_capacity(FX_BEAM_TRAIL_COUNT + 2 + FX_BEAM_BODY_SEGMENTS);
+    for i in 0..FX_BEAM_TRAIL_COUNT {
+        let t = (i + 1) as f32 / FX_BEAM_TRAIL_COUNT as f32;
+        out.push(FxDrawCpu {
+            model: beam_model,
+            world: fx_model_at(
+                lerp3(start, head, t),
+                FX_BEAM_TRAIL_SCALE * slot_scale * (0.5 + 0.5 * t) / star_peak,
+            ),
+            tint: 0.20 + 0.50 * t,
+            motion_t: star_t,
+        });
+    }
+    out.push(FxDrawCpu {
+        model: beam_model,
+        world: fx_model_at(head, FX_BEAM_HEAD_SCALE * slot_scale / star_peak),
+        tint: 1.0,
+        motion_t: star_t,
+    });
+    out.push(FxDrawCpu {
+        model: beam_model,
+        world: fx_model_at(start, FX_BEAM_HEAD_SCALE * 0.8 * slot_scale / star_peak),
+        tint: 0.85,
+        motion_t: star_t,
+    });
+    if let Some(body) = body_model {
+        out.extend(beam_body_plan(
+            start,
+            head,
+            camera_forward,
+            body,
+            slot,
+            body_motion,
+            elapsed,
+        ));
+    }
+    out
+}
+
+/// 无 motion 的旧签名包装（既有纯函数单测保持不动；输出与旧实现逐位相同）。
 fn beam_plan(
     start: [f32; 3],
     end: [f32; 3],
@@ -575,41 +743,46 @@ fn beam_plan(
     camera_forward: [f32; 3],
     slot: u8,
 ) -> Vec<FxDrawCpu> {
-    let head = beam_head_pos(start, end, progress);
-    let slot_scale = if slot == 0 { 1.0 } else { 0.86 };
-    let mut out = Vec::with_capacity(FX_BEAM_TRAIL_COUNT + 2 + FX_BEAM_BODY_SEGMENTS);
-    for i in 0..FX_BEAM_TRAIL_COUNT {
-        let t = (i + 1) as f32 / FX_BEAM_TRAIL_COUNT as f32;
-        out.push(FxDrawCpu {
-            model: beam_model,
-            world: fx_model_at(lerp3(start, head, t), FX_BEAM_TRAIL_SCALE * slot_scale * (0.5 + 0.5 * t)),
-            tint: 0.20 + 0.50 * t,
-        });
-    }
-    out.push(FxDrawCpu {
-        model: beam_model,
-        world: fx_model_at(head, FX_BEAM_HEAD_SCALE * slot_scale),
-        tint: 1.0,
-    });
-    out.push(FxDrawCpu {
-        model: beam_model,
-        world: fx_model_at(start, FX_BEAM_HEAD_SCALE * 0.8 * slot_scale),
-        tint: 0.85,
-    });
-    if let Some(body) = body_model {
-        out.extend(beam_body_plan(start, head, camera_forward, body, slot));
-    }
-    out
+    beam_plan_animated(
+        start,
+        end,
+        progress,
+        beam_model,
+        None,
+        body_model,
+        None,
+        camera_forward,
+        slot,
+        0.0,
+    )
 }
 
-/// 命中 CEffect 连播计划（纯函数）：
+/// 命中 CEffect 连播计划（纯函数；docs/223 起支持真实 motion）：
 /// * `age` = 命中后秒数；总寿命 = 各段 `total()` 最大值（真实 `oe521A.tbl` = 1.0s）；
 /// * 按真实表顺序遍历 `hit_slots`：`model=None`（加载失败）跳过；alpha = `stage.alpha_at(age)`
-///   ≤0 跳过；否则画该段真实网格：统一按 `base_scale·(0.75+0.65k)` 放大（k=age/lifetime）、
-///   `tint = 0.95·alpha`（alpha 即 CEffect::Update 的淡入/保持/淡出乘子）；
-/// * 有可见段时再在目标点叠一个真实 `oe130A01` 白热核心（随时间放大淡出，`0.75·(1-k)^0.8`）。
+///   ≤0 跳过；否则画该段真实网格，`tint = 0.95·alpha`（alpha 即 CEffect::Update 的
+///   淡入/保持/淡出乘子）；
+/// * 有 motion 的段（`slot.motion`）：`motion_t = Some(max(0, age − stage.start))` 秒——
+///   A01–03 的 3 个 `Animation` 共用一个 `t_local`，duration 0.266s；A04–06 duration 0.600s；
+///   采样器对 `t_local > duration` 夹末帧（不循环）。尺寸 = `base_scale`（已按 motion scale 峰值
+///   归一：峰值 footprint = 110×1.4 = 154 世界单位），**不再乘**旧版 `(0.75+0.65k)` 启发式增长；
+/// * 无 motion 回退的段：旧公式 `base_scale·(0.75+0.65k)`，`motion_t = None`；
+/// * 有可见段时再在目标点叠一个真实 `oe130A01` 白热核心（展示近似；同样带 motion，
+///   `motion_t = age`，展示缩放按峰值归一，`tint = 0.75·(1-k)^0.8`）。
 /// 过期（`age<0` / 非有限 / `>= lifetime` / 空槽位）返回空。
 fn hit_plan(at: [f32; 3], age: f32, beam_model: usize, hit_slots: &[FxHitSlot]) -> Vec<FxDrawCpu> {
+    hit_plan_with_motion(at, age, beam_model, None, hit_slots)
+}
+
+/// [`hit_plan`] 的 motion 版本：`beam_motion = Some(oe130A01 motion)` → 白热核心也按真实
+/// rotation/scale 关键帧摆动（`motion_t = age`，0.5s 后夹末帧）。
+fn hit_plan_with_motion(
+    at: [f32; 3],
+    age: f32,
+    beam_model: usize,
+    beam_motion: Option<&ModelMotion>,
+    hit_slots: &[FxHitSlot],
+) -> Vec<FxDrawCpu> {
     if !age.is_finite() || age < 0.0 || hit_slots.is_empty() {
         return Vec::new();
     }
@@ -627,10 +800,17 @@ fn hit_plan(at: [f32; 3], age: f32, beam_model: usize, hit_slots: &[FxHitSlot]) 
         if alpha <= 0.0 {
             continue;
         }
+        // 真实 motion：局部时间 = age − stage.start（秒；≥0 由 alpha>0 保证）；末帧后由采样器夹末帧。
+        let (scale, motion_t) = if slot.motion {
+            (slot.base_scale, Some((age - slot.stage.start).max(0.0)))
+        } else {
+            (slot.base_scale * (0.75 + 0.65 * k), None)
+        };
         out.push(FxDrawCpu {
             model,
-            world: fx_model_at(at, slot.base_scale * (0.75 + 0.65 * k)),
+            world: fx_model_at(at, scale),
             tint: 0.95 * alpha,
+            motion_t,
         });
     }
     if out.is_empty() {
@@ -643,13 +823,33 @@ fn hit_plan(at: [f32; 3], age: f32, beam_model: usize, hit_slots: &[FxHitSlot]) 
         .fold(f32::INFINITY, f32::min);
     let core = 0.75 * (1.0 - k).powf(0.8);
     if age >= first_start && core > 0.0 {
+        let star_peak = beam_motion.map(|m| m.peak_scalar()).unwrap_or(1.0);
         out.push(FxDrawCpu {
             model: beam_model,
-            world: fx_model_at(at, FX_BEAM_HEAD_SCALE * 1.5 * (0.8 + 0.4 * k)),
+            world: fx_model_at(
+                at,
+                FX_BEAM_HEAD_SCALE * 1.5 * (0.8 + 0.4 * k) / star_peak,
+            ),
             tint: core,
+            motion_t: beam_motion.map(|_| age.max(0.0)),
         });
     }
     out
+}
+
+/// 一条 effect draw 的某 part 的**最终世界矩阵**（docs/223）：有 motion 且 `motion_t=Some(t)` →
+/// `局部关键帧矩阵(part, t) × world`（行向量约定 `p' = p * local * world`）；无 motion / 无时间 →
+/// `world` 原样。纯函数（draw_effects 与单测共用）。
+fn fx_motion_world(
+    motion: Option<&ModelMotion>,
+    motion_t: Option<f32>,
+    part: usize,
+    world: Mat4,
+) -> Mat4 {
+    match (motion_t, motion.and_then(|m| m.part_local_matrix(part, motion_t.unwrap_or(0.0)))) {
+        (Some(_), Some(local)) => local.mul(&world),
+        _ => world,
+    }
 }
 
 pub(super) struct SlgReal3d {
@@ -1042,11 +1242,152 @@ fn load_model(
     if parts.is_empty() {
         return Err(format!("{mox_name} 的 LOD0 {mesh_file} 没有可绘制 part"));
     }
-    Ok(ModelCpu { parts })
+    Ok(ModelCpu {
+        parts,
+        motion: None,
+    })
 }
 
-/// 加载一个真实 CEffect `.mox`（静态首帧）到独立 `fx_models`；失败只记 warning 并返回 `None`。
-/// 成功时把摘要（part/顶点/三角/贴图）压进 `fx_loaded` 供 info 明示真实资源。
+/// 为刚加载的 FX 静态模型绑定真实 motion（docs/223）：读 `<mox 名>_motion_0.x` →
+/// `parse_motion_x` → `AnimationSet`；并用 `fmt_x::load_static_x_animated` 重新提取**Frame 局部**
+/// 几何（±160 quad；所有 Frame 矩阵重置为单位阵），逐 part 按 `part_frames[p]` 绑定同 `Ref` 名的
+/// `Animation`。任一环节失败只记 warning 并返回 false（保持静态回退，不崩、不改已有 parts）。
+fn attach_fx_motion(
+    assets: &Assets,
+    mox_name: &str,
+    x_bytes: &[u8],
+    model: &mut ModelCpu,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let stem = mox_name
+        .strip_suffix(".mox")
+        .or_else(|| mox_name.strip_suffix(".MOX"))
+        .unwrap_or(mox_name);
+    let motion_name = format!("{stem}_motion_0.x");
+    let bytes = match assets.read_path(&motion_name) {
+        Ok(b) => b,
+        Err(e) => {
+            warnings.push(format!(
+                "[M2 特效] {mox_name} 缺 motion 资源 {motion_name}（回退静态首帧网格）：{e}"
+            ));
+            return false;
+        }
+    };
+    let file = match fmt_x::parse_motion_x(&bytes) {
+        Ok(f) => f,
+        Err(e) => {
+            warnings.push(format!(
+                "[M2 特效] {motion_name} 解析失败（{mox_name} 回退静态首帧网格）：{e}"
+            ));
+            return false;
+        }
+    };
+    let Some(set) = file.first_set() else {
+        warnings.push(format!(
+            "[M2 特效] {motion_name} 没有 AnimationSet（{mox_name} 回退静态首帧网格）"
+        ));
+        return false;
+    };
+    let animated = match fmt_x::load_static_x_animated(x_bytes) {
+        Ok(m) => m,
+        Err(e) => {
+            warnings.push(format!(
+                "[M2 特效] {mox_name} 局部网格提取失败（回退静态首帧网格）：{e}"
+            ));
+            return false;
+        }
+    };
+    if animated.mesh.parts.len() != model.parts.len() {
+        warnings.push(format!(
+            "[M2 特效] {motion_name}：局部网格 part 数 {} ≠ 静态 part 数 {}（{mox_name} 回退静态首帧网格）",
+            animated.mesh.parts.len(),
+            model.parts.len()
+        ));
+        return false;
+    }
+    // 先完整校验并把动画按 part 顺序排好，任何一处绑不上就整体回退（不留下半改状态）。
+    let mut animations: Vec<fmt_x::MotionAnimation> = Vec::with_capacity(model.parts.len());
+    for (pi, part) in animated.mesh.parts.iter().enumerate() {
+        let frame = &animated.part_frames[pi];
+        let Some(anim) = set.animation_for_frame(frame) else {
+            warnings.push(format!(
+                "[M2 特效] {motion_name}：Frame {frame}（part {pi}）没有对应 Animation（{mox_name} 回退静态首帧网格）"
+            ));
+            return false;
+        };
+        let n = part.positions.len();
+        if n == 0 || part.indices.is_empty() || part.normals.len() != n || part.uvs.len() != n {
+            warnings.push(format!(
+                "[M2 特效] {motion_name}：Frame {frame}（part {pi}）局部网格为空/属性数不一致（{mox_name} 回退静态首帧网格）"
+            ));
+            return false;
+        }
+        animations.push(anim.clone());
+    }
+    // 局部几何替换静态烘焙几何；材质/贴图沿用静态加载结果（同一 Mesh 同一材质顺序）。
+    for (pi, part) in animated.mesh.parts.into_iter().enumerate() {
+        let vertices: Vec<MeshVertex> = (0..part.positions.len())
+            .map(|i| MeshVertex::new(part.positions[i], part.normals[i], part.uvs[i]))
+            .collect();
+        model.parts[pi].vertices = vertices;
+        model.parts[pi].indices = part.indices;
+    }
+    let peak_scale = set.peak_scale();
+    model.motion = Some(ModelMotion {
+        animations,
+        duration: set.duration(),
+        peak_scale,
+    });
+    true
+}
+
+/// 读取 CEffect `.mox` 对应的 `.x` 字节并尝试绑定 motion（`attach_fx_motion`；失败只 warning）。
+fn bind_fx_motion(
+    assets: &Assets,
+    mox_name: &str,
+    model: &mut ModelCpu,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let mox_bytes = match assets.read_path(mox_name) {
+        Ok(b) => b,
+        Err(e) => {
+            warnings.push(format!(
+                "[M2 特效] {mox_name} 读不到（motion 绑定跳过，保持静态首帧网格）：{e}"
+            ));
+            return false;
+        }
+    };
+    let mox = match fmt_x::parse_mox(&mox_bytes) {
+        Ok(m) => m,
+        Err(e) => {
+            warnings.push(format!(
+                "[M2 特效] {mox_name} 解析失败（motion 绑定跳过，保持静态首帧网格）：{e}"
+            ));
+            return false;
+        }
+    };
+    let Some(mesh_file) = mox.mesh_names.first() else {
+        warnings.push(format!(
+            "[M2 特效] {mox_name} 没有 [Mesh] 项（motion 绑定跳过，保持静态首帧网格）"
+        ));
+        return false;
+    };
+    let x_bytes = match assets.read_path(mesh_file) {
+        Ok(b) => b,
+        Err(e) => {
+            warnings.push(format!(
+                "[M2 特效] {mox_name} 读不到 {mesh_file}（motion 绑定跳过，保持静态首帧网格）：{e}"
+            ));
+            return false;
+        }
+    };
+    attach_fx_motion(assets, mox_name, &x_bytes, model, warnings)
+}
+
+/// 加载一个真实 CEffect `.mox` 到独立 `fx_models`；失败只记 warning 并返回 `None`。
+/// docs/223：加载静态网格（回退基线）后尝试绑定同名 `<mox 名>_motion_0.x` 真实关键帧；
+/// 成功时 parts 换成 Frame 局部几何 + `ModelMotion`，失败保持静态首帧网格并 warning。
+/// 成功时把摘要（part/顶点/三角/贴图/motion）压进 `fx_loaded` 供 info 明示真实资源。
 fn load_fx_model(
     assets: &Assets,
     mox_name: &str,
@@ -1056,7 +1397,8 @@ fn load_fx_model(
     fx_loaded: &mut Vec<String>,
 ) -> Option<usize> {
     match load_model(assets, mox_name, textures, warnings, true) {
-        Ok(m) => {
+        Ok(mut m) => {
+            let _ = bind_fx_motion(assets, mox_name, &mut m, warnings);
             let parts = m.parts.len();
             let verts: usize = m.parts.iter().map(|p| p.vertices.len()).sum();
             let tris: usize = m.parts.iter().map(|p| p.indices.len() / 3).sum();
@@ -1067,14 +1409,31 @@ fn load_fx_model(
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect();
+            let motion_note = match &m.motion {
+                Some(mo) => {
+                    let stem = mox_name
+                        .strip_suffix(".mox")
+                        .or_else(|| mox_name.strip_suffix(".MOX"))
+                        .unwrap_or(mox_name);
+                    format!(
+                        "；motion {stem}_motion_0.x {} Animation（{} keys/帧, {:.3}s, 峰值scale×{:.2}）",
+                        mo.animations.len(),
+                        mo.animations.first().map(|a| a.scale.len()).unwrap_or(0),
+                        mo.duration(),
+                        mo.peak_scalar()
+                    )
+                }
+                None => "；motion 未绑定（静态首帧回退）".to_owned(),
+            };
             let i = fx_models.len();
             fx_models.push(m);
             fx_loaded.push(format!(
-                "{mox_name}（{} part / {} 展开顶点 / {} 三角 / 贴图 {}）",
+                "{mox_name}（{} part / {} 展开顶点 / {} 三角 / 贴图 {}{}）",
                 parts,
                 verts,
                 tris,
-                tex.join("+")
+                tex.join("+"),
+                motion_note
             ));
             Some(i)
         }
@@ -1653,20 +2012,40 @@ impl SlgReal3d {
                 &mut warnings,
                 &mut fx_loaded,
             );
-            let base_scale = model
-                .and_then(|i| model_max_extent(&fx_models[i]))
-                .map(|ext| FX_HIT_TARGET_HALF_EXTENT / ext)
-                .unwrap_or(FX_HIT_BASE_SCALE);
-            fx_hits.push(FxHitSlot { stage, model, base_scale });
+            let (base_scale, motion) = match model {
+                Some(i) => {
+                    let ext = model_max_extent(&fx_models[i]);
+                    match (ext, fx_models[i].motion.as_ref().map(|m| m.peak_scalar())) {
+                        // 真实 motion（docs/223）：局部 quad ±160，展示基线按 motion scale 峰值归一
+                        // （峰值 footprint = 110×1.4 = 154 世界单位）；尺寸/旋转/位移全由关键帧驱动。
+                        (Some(ext), Some(peak)) => (
+                            FX_HIT_TARGET_HALF_EXTENT * FX_HIT_PEAK_GROWTH / (ext * peak),
+                            true,
+                        ),
+                        // 静态首帧回退：旧归一化 + 旧版 (0.75+0.65k) 增长。
+                        (Some(ext), None) => (FX_HIT_TARGET_HALF_EXTENT / ext, false),
+                        (None, peak) => (FX_HIT_BASE_SCALE, peak.is_some()),
+                    }
+                }
+                None => (FX_HIT_BASE_SCALE, false),
+            };
+            fx_hits.push(FxHitSlot {
+                stage,
+                model,
+                base_scale,
+                motion,
+            });
         }
         let fx_hit_life = hit_sequence_lifetime(&fx_hits);
         let fx_hit_loaded = fx_hits.iter().filter(|s| s.model.is_some()).count();
+        let fx_motion_loaded = fx_models.iter().filter(|m| m.motion.is_some()).count();
         let fx_note = if fx_loaded.is_empty() {
             "M2 0x1002 CEffect 静态特效未启用（资产缺失/解析失败，见 warning）".to_owned()
         } else {
             format!(
-                "M2 0x1002 CEffect 静态首帧近似（真实资产 {}；命中 oe521A.tbl {} 段中 {} 段加载，按真实表起始/淡入/保持/淡出时序连播 {:.3}s；束身沿屏幕光束方向铺 {} 段；3D 加法混合；未实现原版 CEffect 关键帧/旋转/粒子/混合/音效，展示尺度经放大且各段网格视觉尺寸归一化，非 1:1）",
+                "M2 0x1002 CEffect 真实 motion 关键帧近似（真实资产 {}；其中 {} 个绑定真实 *_motion_0.x：rotation 四元数 nlerp / scale / translation，t=秒、首帧前夹首值、末帧后夹末帧不循环；命中 oe521A.tbl {} 段中 {} 段加载，按真实表起始/淡入/保持/淡出时序连播 {:.3}s，各段 t_local=age−start 共用同一时钟采样（A01–03 为 1 AnimSet 含 3 Animation / 0.266s，A04–06 为 1 Animation / 0.600s）；束身 oe130A02 沿屏幕光束方向铺 {} 段、局部时间=progress×3.0s（0.5s 后夹末帧）；3D 加法混合；展示基线按 motion 峰值归一，未实现原版粒子发射器/混合/音效，非 1:1）",
                 fx_loaded.join(" + "),
+                fx_motion_loaded,
                 fx_hits.len(),
                 fx_hit_loaded,
                 fx_hit_life,
@@ -2351,6 +2730,15 @@ impl SlgReal3d {
         // 只有 `debug_frame_m2battle`（宽景 6 对）设为 `M2BATTLE_FX_ZOOM`（仅显示补偿）。
         let zoom = self.fx_view_zoom;
         let zooming = zoom.is_finite() && zoom > 0.0 && (zoom - 1.0).abs() > 1e-6;
+        // 真实 motion（docs/223）：光束星芒/束身与命中模型各自的 motion 数据（缺省 = None，旧静态路径）。
+        let beam_motion = self
+            .fx_models
+            .get(beam_model)
+            .and_then(|m| m.motion.as_ref());
+        let body_motion = self
+            .fx_beam_body
+            .and_then(|b| self.fx_models.get(b))
+            .and_then(|m| m.motion.as_ref());
         for st in fx {
             let Some(start) = self.instance_translation(&st.attacker_id) else {
                 continue;
@@ -2363,15 +2751,24 @@ impl SlgReal3d {
                 (1u8, st.slot1_progress, st.slot1_hit_age),
             ] {
                 if let Some(p) = progress {
+                    // 光束局部时间（秒）= 飞行进度 × 真实飞行时长 3.0s；采样器在 0.5s 后夹末帧。
+                    let elapsed = if p.is_finite() {
+                        p.clamp(0.0, 1.0) * FX_BEAM_FLIGHT_SECONDS
+                    } else {
+                        0.0
+                    };
                     let first = out.len();
-                    out.extend(beam_plan(
+                    out.extend(beam_plan_animated(
                         start,
                         end,
                         p,
                         beam_model,
+                        beam_motion,
                         self.fx_beam_body,
+                        body_motion,
                         camera_forward,
                         slot,
+                        elapsed,
                     ));
                     if zooming {
                         // 前 12 星芒轨迹 + 头部亮斑 + 枪口闪光：围绕各自真实锚点放大；
@@ -2381,13 +2778,24 @@ impl SlgReal3d {
                             scale_fx_draw_about_anchor(d, zoom);
                         }
                         for d in &mut out[first + stars..] {
-                            scale_fx_thickness(d, zoom);
+                            if d.motion_t.is_some() {
+                                // 带 motion 的束身：长度在展示基的 rows[2]，只放大横向 rows[0]/rows[1]。
+                                scale_fx_thickness_motion(d, zoom);
+                            } else {
+                                scale_fx_thickness(d, zoom);
+                            }
                         }
                     }
                 }
                 if let Some(age) = hit_age {
                     let first = out.len();
-                    out.extend(hit_plan(end, age, beam_model, &self.fx_hits));
+                    out.extend(hit_plan_with_motion(
+                        end,
+                        age,
+                        beam_model,
+                        beam_motion,
+                        &self.fx_hits,
+                    ));
                     if zooming {
                         // 真实 oe521A.tbl 六段命中连播 + oe130A01 核心：围绕真实命中点放大。
                         for d in &mut out[first..] {
@@ -2424,8 +2832,9 @@ impl SlgReal3d {
             let Some(model) = self.fx_gpu_models.get(d.model) else {
                 continue;
             };
+            let motion = self.fx_models.get(d.model).and_then(|m| m.motion.as_ref());
             let tint = d.tint.clamp(0.0, 2.0);
-            for part in &model.parts {
+            for (pi, part) in model.parts.iter().enumerate() {
                 // 真实 24bpp BMP（alpha=255，黑底=0）：必须有真实贴图才画，缺贴图跳过而非画白块。
                 let Some(texture) = part
                     .texture_key
@@ -2438,10 +2847,13 @@ impl SlgReal3d {
                 material.diffuse[0] *= tint;
                 material.diffuse[1] *= tint;
                 material.diffuse[2] *= tint;
+                // docs/223：最终矩阵 = 该 part 所属 Frame 的 motion 局部变换 × 展示世界矩阵
+                // （行向量约定：p' = p * local * world）。无 motion / motion_t=None → 原世界矩阵。
+                let world = fx_motion_world(motion, d.motion_t, pi, d.world);
                 renderer.draw_mesh3d(MeshDraw {
                     mesh: part.handle,
                     texture: Some(texture),
-                    model: d.world,
+                    model: world,
                     material,
                 });
                 drawn += 1;
@@ -3344,16 +3756,19 @@ mod tests {
                 stage: FxHitStage { mox: "a.mox".into(), start: 0.0, fade_in: 0.1, hold: 0.1, fade_out: 0.4 },
                 model: Some(1),
                 base_scale: 0.5,
+                motion: false,
             },
             FxHitSlot {
                 stage: FxHitStage { mox: "b.mox".into(), start: 0.15, fade_in: 0.05, hold: 0.05, fade_out: 0.25 },
                 model: Some(2),
                 base_scale: 0.25,
+                motion: false,
             },
             FxHitSlot {
                 stage: FxHitStage { mox: "c.mox".into(), start: 0.2, fade_in: 0.05, hold: 0.05, fade_out: 0.3 },
                 model: Some(1),
                 base_scale: 0.5,
+                motion: false,
             },
         ]
     }
@@ -3516,9 +3931,36 @@ mod tests {
             assert_eq!(got_tris, *tris, "{mox} 三角数");
             assert!(model.parts.iter().all(|p| p.material.additive && !p.material.lighting), "{mox} 加法、无 D3D 光照");
             assert!(model.parts.iter().all(|p| p.texture_key.as_deref() == Some(*tex)), "{mox} 贴图 {tex}");
-            // 展示归一化：base_scale × 网格最大坐标绝对值 = FX_HIT_TARGET_HALF_EXTENT。
+            // docs/223：真实 motion 已绑定 → parts 是 Frame 局部几何（±160 quad），
+            // 展示峰值归一化：base_scale × ext × motion scale 峰值 = 110 × 1.4 = 154 世界单位。
+            assert!(slot.motion, "{mox} 应绑定真实 motion（非静态回退）");
+            let mo = model.motion.as_ref().unwrap_or_else(|| panic!("{mox} motion 数据缺失"));
             let ext = model_max_extent(model).expect("网格非零");
-            assert!((slot.base_scale * ext - FX_HIT_TARGET_HALF_EXTENT).abs() < 1e-3, "{mox} 视觉归一化");
+            assert!((ext - 160.0).abs() < 1e-3, "{mox} 局部 quad ±160：{ext}");
+            let peak = mo.peak_scalar();
+            assert!(
+                (slot.base_scale * ext * peak - FX_HIT_TARGET_HALF_EXTENT * FX_HIT_PEAK_GROWTH).abs() < 1e-2,
+                "{mox} 峰值视觉归一化：{}×{}×{} = {} ≠ 154",
+                slot.base_scale, ext, peak, slot.base_scale * ext * peak
+            );
+        }
+        // docs/223：8 个真实 motion 全部绑定；每个 AnimSet 的 Animation 数与真实 duration。
+        for (idx, n_anim, dur, peak) in [
+            (0usize, 1usize, 0.5f32, 1.8f32),   // oe130A01 星芒
+            (1, 1, 0.5, 3.0),                   // oe130A02 束身（x 轴峰值 3.0）
+            (2, 3, 0.266, 2.0),                 // oe521A01（1 AnimSet / 3 Animation）
+            (3, 3, 0.266, 2.0),                 // oe521A02
+            (4, 3, 0.266, 2.0),                 // oe521A03
+            (5, 1, 0.6, 8.0377),                // oe521A04
+            (6, 1, 0.6, 8.0377),                // oe521A05
+            (7, 1, 0.6, 8.0377),                // oe521A06
+        ] {
+            let mo = r.fx_models[idx].motion.as_ref().unwrap_or_else(|| panic!("fx_models[{idx}] 缺 motion"));
+            assert_eq!(mo.animations.len(), n_anim, "fx_models[{idx}] Animation 数");
+            assert_eq!(mo.animations.len(), r.fx_models[idx].parts.len(), "每 part 绑定一个 Animation");
+            assert!((mo.duration() - dur).abs() < 1e-3, "fx_models[{idx}] duration {}", mo.duration());
+            assert!((mo.peak_scalar() - peak).abs() < 1e-2, "fx_models[{idx}] 峰值 scale {}", mo.peak_scalar());
+            assert_eq!(mo.peak_scale.len(), 3);
         }
         assert_eq!(r.fx_hits[0].model, Some(2));
         assert!(r.textures.contains_key("oe521u00.bmp") && r.textures.contains_key("oe521u21.bmp"), "两张命中贴图均解码");
@@ -3559,8 +4001,25 @@ mod tests {
         assert!(!hit_plan(at, 0.068, 0, &r.fx_hits).is_empty(), "A01 起始后即画");
         assert!(hit_plan(at, 1.0, 0, &r.fx_hits).is_empty(), "1.0s 表总寿命到点过期");
         assert!(hit_plan(at, 1.0001, 0, &r.fx_hits).is_empty());
-        // info 明示真实资源 + 连播 + 静态首帧近似边界。
-        for needle in ["oe130A01.mox", "oe130A02.mox", "oe521A01.mox", "oe521A06.mox", "oe521A.tbl", "静态首帧近似", "非 1:1"] {
+        // info 明示真实资源 + 8 个 motion 文件 + 采样方式 + 近似边界。
+        for needle in [
+            "oe130A01.mox",
+            "oe130A02.mox",
+            "oe521A01.mox",
+            "oe521A06.mox",
+            "oe521A.tbl",
+            "oe130A01_motion_0.x",
+            "oe130A02_motion_0.x",
+            "oe521A01_motion_0.x",
+            "oe521A06_motion_0.x",
+            "其中 8 个绑定真实 *_motion_0.x",
+            "nlerp",
+            "t_local=age−start",
+            "末帧后夹末帧不循环",
+            "0.266s",
+            "0.600s",
+            "非 1:1",
+        ] {
             assert!(r.info.contains(needle), "info 应含 {needle}：{}", r.info);
         }
         eprintln!("[fx] info: {}", r.info);
@@ -3867,8 +4326,22 @@ mod tests {
         let beam_model = r.fx_beam.expect("oe130A01");
         let body_model = r.fx_beam_body.expect("oe130A02");
         let cam_fwd = forward_from_ypr(r.cam1.yaw, r.cam1.pitch);
-        let raw_beam = beam_plan(start, end, 0.5, beam_model, Some(body_model), cam_fwd, 0);
-        let raw_hits = hit_plan(end, 0.25, beam_model, &r.fx_hits);
+        // docs/223：与 plan_effect_draws 用同一组真实 motion 纯函数作对照（展示倍率只影响尺寸/粗细）。
+        let beam_motion = r.fx_models[beam_model].motion.as_ref();
+        let body_motion = r.fx_models[body_model].motion.as_ref();
+        let raw_beam = beam_plan_animated(
+            start,
+            end,
+            0.5,
+            beam_model,
+            beam_motion,
+            Some(body_model),
+            body_motion,
+            cam_fwd,
+            0,
+            0.5 * FX_BEAM_FLIGHT_SECONDS,
+        );
+        let raw_hits = hit_plan_with_motion(end, 0.25, beam_model, beam_motion, &r.fx_hits);
         assert_eq!(raw_beam.len(), FX_BEAM_TRAIL_COUNT + 2 + FX_BEAM_BODY_SEGMENTS);
         assert_eq!(plan.len(), raw_beam.len() + raw_hits.len(), "展示倍率不改变 draw 条数：{}", plan.len());
         let n_stars = FX_BEAM_TRAIL_COUNT + 2;
@@ -3878,6 +4351,7 @@ mod tests {
                 let raw = &raw_beam[i];
                 assert_eq!(g.model, raw.model, "光束 draw[{i}] 模型不变");
                 assert_eq!(g.tint, raw.tint, "光束 draw[{i}] 亮度/alpha 曲线不变");
+                assert_eq!(g.motion_t, raw.motion_t, "光束 draw[{i}] motion 时间不变（被 zoom 保持）");
                 assert_eq!(g.world.rows[3], raw.world.rows[3], "光束 draw[{i}] 锚点/段位置仍是真实值");
                 if i < n_stars {
                     assert!((g.world.rows[0][0] - raw.world.rows[0][0] * zoom).abs() < 1e-3, "星芒[{i}] 尺度 ×zoom");
@@ -3885,20 +4359,40 @@ mod tests {
                 } else {
                     let j = i - n_stars;
                     assert!(j < FX_BEAM_BODY_SEGMENTS);
-                    assert!(
-                        (g.world.rows[0][0] - raw.world.rows[0][0]).abs() < 1e-4,
-                        "束身段[{j}] 沿束长度不放大（rows[0] 保持真实 start→head 进度）"
-                    );
-                    assert!(
-                        (g.world.rows[1][1] - raw.world.rows[1][1] * zoom).abs() < 1e-3,
-                        "束身段[{j}] 只加粗（rows[1] ×zoom）"
-                    );
-                    assert!((g.world.rows[2][2] - raw.world.rows[2][2] * zoom).abs() < 1e-3);
+                    if raw.motion_t.is_some() {
+                        // docs/223：带 motion 的束身展示基 rows[2] = 光束方向（长度，不放大）；
+                        // rows[0]（相机 forward 宽度）/rows[1]（up 宽度）只加粗 ×zoom。
+                        for c in 0..3 {
+                            assert!(
+                                (g.world.rows[2][c] - raw.world.rows[2][c]).abs() < 1e-2,
+                                "束身段[{j}] 沿束长度不放大（rows[2][{c}] 保持真实 start→head 进度）"
+                            );
+                            assert!(
+                                (g.world.rows[0][c] - raw.world.rows[0][c] * zoom).abs() < 1e-2,
+                                "束身段[{j}] 横向 rows[0][{c}] ×zoom"
+                            );
+                            assert!(
+                                (g.world.rows[1][c] - raw.world.rows[1][c] * zoom).abs() < 1e-2,
+                                "束身段[{j}] 横向 rows[1][{c}] ×zoom"
+                            );
+                        }
+                    } else {
+                        assert!(
+                            (g.world.rows[0][0] - raw.world.rows[0][0]).abs() < 1e-4,
+                            "束身段[{j}] 沿束长度不放大（rows[0] 保持真实 start→head 进度）"
+                        );
+                        assert!(
+                            (g.world.rows[1][1] - raw.world.rows[1][1] * zoom).abs() < 1e-3,
+                            "束身段[{j}] 只加粗（rows[1] ×zoom）"
+                        );
+                        assert!((g.world.rows[2][2] - raw.world.rows[2][2] * zoom).abs() < 1e-3);
+                    }
                 }
             } else {
                 let raw = &raw_hits[i - raw_beam.len()];
                 assert_eq!(g.model, raw.model, "命中连播 draw 模型不变");
                 assert_eq!(g.tint, raw.tint, "命中连播 alpha/tint 曲线不变");
+                assert_eq!(g.motion_t, raw.motion_t, "命中连播 draw motion 时间不变");
                 assert_eq!(g.world.rows[3], raw.world.rows[3], "命中锚点仍是真实目标位置");
                 assert!((g.world.rows[0][0] - raw.world.rows[0][0] * zoom).abs() < 1e-3, "命中连播展示尺度 ×zoom");
             }
@@ -3909,14 +4403,323 @@ mod tests {
         let ds = rd.instance_translation("MU100").unwrap();
         let de = rd.instance_translation("MU201").unwrap();
         let dfwd = forward_from_ypr(rd.cam1.yaw, rd.cam1.pitch);
-        let d_raw_beam = beam_plan(ds, de, 0.5, beam_model, Some(body_model), dfwd, 0);
-        let d_raw_hits = hit_plan(de, 0.25, beam_model, &rd.fx_hits);
+        let d_beam_motion = rd.fx_models[beam_model].motion.as_ref();
+        let d_body_motion = rd.fx_models[body_model].motion.as_ref();
+        let d_raw_beam = beam_plan_animated(
+            ds,
+            de,
+            0.5,
+            beam_model,
+            d_beam_motion,
+            Some(body_model),
+            d_body_motion,
+            dfwd,
+            0,
+            0.5 * FX_BEAM_FLIGHT_SECONDS,
+        );
+        let d_raw_hits = hit_plan_with_motion(de, 0.25, beam_model, d_beam_motion, &rd.fx_hits);
         let d_plan = rd.plan_effect_draws(std::slice::from_ref(&state));
         assert_eq!(d_plan.len(), d_raw_beam.len() + d_raw_hits.len());
         for (g, raw) in d_plan.iter().zip(d_raw_beam.iter().chain(d_raw_hits.iter())) {
             assert_eq!(g.model, raw.model);
             assert_eq!(g.tint, raw.tint);
+            assert_eq!(g.motion_t, raw.motion_t);
             assert_eq!(g.world.rows, raw.world.rows, "倍率 1.0：与未缩放输出逐位一致");
         }
+    }
+
+    fn row3_len(r: [f32; 4]) -> f32 {
+        (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt()
+    }
+
+    /// docs/223：真实 motion 关键帧 —— 命中段按 `t_local = age − stage.start`（秒）采样：
+    /// A01–03：1 AnimSet / 3 Animation 共用同一 t_local（0.266s，scale 1→2@32ms→1）；
+    /// A04–06：1 Animation（0.600s）；末帧后夹末帧不循环；NaN/负 t 安全；有 motion 的段不再乘
+    /// 旧版 `(0.75+0.65k)` 启发式；无 motion 回退仍按旧公式；空槽位返回空。
+    #[test]
+    fn motion_hit_plan_samples_real_keyframes_clamps_end_and_drops_heuristic_growth() {
+        let r = SlgReal3d::load_default(0x0111).expect("mp01_1_1 真实 3D 加载");
+        let beam = r.fx_beam.expect("oe130A01 已加载");
+        let beam_motion = r.fx_models[beam].motion.as_ref().expect("oe130A01 motion");
+        let at = [100.0f32, 200.0, 300.0];
+        // ---- A01（slot 0, start 0.067）：age = start + 0.032 → t_local = 0.032（scale 峰值 2.0）。
+        let s0 = &r.fx_hits[0];
+        assert!(s0.motion, "A01 应绑定真实 motion");
+        let model0 = s0.model.expect("A01 模型");
+        let mo0 = r.fx_models[model0].motion.as_ref().expect("A01 motion");
+        let age_peak = s0.stage.start + 0.032;
+        let plan = hit_plan_with_motion(at, age_peak, beam, Some(beam_motion), &r.fx_hits);
+        let a01 = plan.iter().find(|d| d.model == model0).expect("A01 draw");
+        let t = a01.motion_t.expect("A01 motion_t");
+        assert!((t - 0.032).abs() < 1e-5, "t_local = age − start = 0.032，got {t}");
+        assert_eq!(a01.world.rows[3], [at[0], at[1], at[2], 1.0], "命中锚点 = 目标位置（world 平移不变）");
+        assert!(
+            (a01.world.rows[0][0] - s0.base_scale).abs() < 1e-6,
+            "有 motion 的段不乘 (0.75+0.65k)：{} vs base {}",
+            a01.world.rows[0][0],
+            s0.base_scale
+        );
+        assert_eq!(a01.tint, 0.95 * s0.stage.alpha_at(age_peak));
+        // 3 个 Animation（同一 AnimSet）共用同一个 t_local；不同 part 的采样矩阵不同。
+        assert_eq!(mo0.animations.len(), 3, "oe521A01：1 AnimSet 含 3 个 Animation");
+        let l0 = mo0.part_local_matrix(0, t).expect("part0 local");
+        let l1 = mo0.part_local_matrix(1, t).expect("part1 local");
+        assert_ne!(l0.rows, l1.rows, "3 个 Animation 是各自 Frame 的关键帧，不是同一个矩阵");
+        assert!((row3_len(l0.rows[0]) - 2.0).abs() < 1e-4, "A01 t=0.032 scale=2.0：{}", row3_len(l0.rows[0]));
+        assert!((row3_len(l1.rows[0]) - 2.0).abs() < 1e-4, "A01 三个 Animation 同一时钟同 scale 曲线");
+        // t=0.20 → scale 1.2857（区间线性插值）；末帧 0.266 → 1.0；超末帧夹末帧。
+        let l_late = mo0.part_local_matrix(0, 0.20).expect("t=0.20");
+        assert!((row3_len(l_late.rows[0]) - 9.0 / 7.0).abs() < 2e-3, "A01 t=0.20 scale=1.2857：{}", row3_len(l_late.rows[0]));
+        let l_end = mo0.part_local_matrix(0, 0.266).expect("t=0.266");
+        assert!((row3_len(l_end.rows[0]) - 1.0).abs() < 1e-4, "A01 末帧 scale=1.0");
+        assert_eq!(l_end.rows, mo0.part_local_matrix(0, 9.0).expect("超末帧").rows, "t>0.266 夹末帧（不循环）");
+        assert_eq!(l_end.rows, mo0.part_local_matrix(0, 0.2665).expect("略超末帧").rows, "略超 0.266 也夹末帧");
+        // 负 t / NaN → 首帧姿势（scale 1.0），不 panic、不产生 NaN。
+        let l_nan = mo0.part_local_matrix(0, f32::NAN).expect("NaN 安全");
+        assert!(l_nan.rows.iter().flatten().all(|x| x.is_finite()), "NaN t 不产生 NaN 矩阵");
+        assert_eq!(l_nan.rows, mo0.part_local_matrix(0, 0.0).expect("t=0").rows, "NaN → 与首帧相同");
+        assert_eq!(
+            mo0.part_local_matrix(0, -3.0).expect("负 t").rows,
+            mo0.part_local_matrix(0, 0.0).expect("t=0").rows,
+            "负 t → 首帧"
+        );
+        assert!((row3_len(l_nan.rows[0]) - 1.0).abs() < 1e-4, "首帧 scale=1.0");
+        // 同一段晚一些（age = start + 0.20）：world 展示缩放仍 = base_scale（不再随 k 增长）。
+        let age_late = s0.stage.start + 0.20;
+        let plan_late = hit_plan(at, age_late, beam, &r.fx_hits);
+        let a01_late = plan_late.iter().find(|d| d.model == model0).expect("A01 late draw");
+        assert_eq!(a01_late.world.rows[0][0], s0.base_scale, "world 展示缩放恒定（尺寸变化来自关键帧）");
+        assert!((a01_late.motion_t.unwrap() - 0.20).abs() < 1e-5);
+        // 合成最终矩阵（draw_effects 同一 helper）：final = local × world；
+        // 平移行 = 锚点 + base_scale × local 平移（A01 part0 t=0.2 → [1.432,1.725,0.065] 的小偏移）。
+        let t_late = a01_late.motion_t.unwrap();
+        let final_world = fx_motion_world(Some(mo0), a01_late.motion_t, 0, a01_late.world);
+        let sample = mo0.animations[0].sample(t_late);
+        for i in 0..3 {
+            let want = at[i] + s0.base_scale * sample.translation[i];
+            assert!(
+                (final_world.rows[3][i] - want).abs() < 1e-3,
+                "final 平移[{i}]={} want {want}（锚点 + base×真实 translation）",
+                final_world.rows[3][i]
+            );
+        }
+        assert!(
+            (row3_len(final_world.rows[0]) - s0.base_scale * row3_len(l_late.rows[0])).abs() < 1e-4,
+            "最终行范数 = base_scale × 真实 motion scale"
+        );
+        // 旋转真实参与：t=0.032 与 t=0.20 的 rotation 不同 → 局部矩阵方向不同（非只缩放）。
+        let dir_at = |l: &Mat4| norm3([l.rows[0][0], l.rows[0][1], l.rows[0][2]]);
+        let dot_rot = dot3(dir_at(&l0), dir_at(&l_late));
+        assert!(dot_rot < 0.9999, "A01 旋转随关键帧变化（row0 方向点积 {dot_rot}）");
+        // 末帧夹紧在淡出末段：age = start+0.2665 仍可见（alpha>0）且采样 == 末帧。
+        let age_clamp = s0.stage.start + 0.2665;
+        assert!(s0.stage.alpha_at(age_clamp) > 0.0, "age={age_clamp} 仍在 A01 淡出末段");
+        let plan_clamp = hit_plan_with_motion(at, age_clamp, beam, Some(beam_motion), &r.fx_hits);
+        let a01_clamp = plan_clamp.iter().find(|d| d.model == model0).expect("A01 clamp draw");
+        assert!(a01_clamp.motion_t.unwrap() > 0.266);
+        let w_clamp = fx_motion_world(Some(mo0), a01_clamp.motion_t, 0, a01_clamp.world);
+        let w_end = fx_motion_world(Some(mo0), Some(0.266), 0, a01_clamp.world);
+        assert_eq!(w_clamp.rows, w_end.rows, "t_local=0.2665 采样 = 末帧（夹末帧）");
+        // ---- 白热核心（oe130A01）也带 motion_t = hit age（0.5s 后夹末帧），展示基线按峰值 1.8 归一。
+        let core = plan.last().expect("核心 draw");
+        assert_eq!(core.model, beam);
+        assert_eq!(core.motion_t, Some(age_peak), "核心 motion_t = hit age");
+        let k = (age_peak / hit_sequence_lifetime(&r.fx_hits)).clamp(0.0, 1.0);
+        assert!(
+            (core.world.rows[0][0] - FX_BEAM_HEAD_SCALE * 1.5 * (0.8 + 0.4 * k) / 1.8).abs() < 1e-3,
+            "核心展示缩放按 A01 峰值 1.8 归一"
+        );
+        // ---- A05（slot 4, start 0.267）：1 个 Animation / 19 keys / 0.6s；t_local=0.3 → scale 4.871。
+        let s4 = &r.fx_hits[4];
+        assert_eq!(s4.stage.mox, "oe521A05.mox");
+        assert!(s4.motion);
+        let mo4 = r.fx_models[s4.model.unwrap()].motion.as_ref().expect("A05 motion");
+        assert_eq!(mo4.animations.len(), 1, "oe521A05：1 AnimSet / 1 Animation");
+        assert!((mo4.duration() - 0.6).abs() < 1e-3);
+        let age4 = s4.stage.start + 0.3;
+        let plan4 = hit_plan(at, age4, beam, &r.fx_hits);
+        let a05 = plan4.iter().find(|d| d.model == s4.model.unwrap()).expect("A05 draw");
+        let t05 = a05.motion_t.expect("A05 motion_t");
+        assert!((t05 - 0.3).abs() < 1e-5, "A05 t_local = 0.3，got {t05}");
+        let l05 = mo4.part_local_matrix(0, t05).expect("A05 part0 local");
+        assert!((row3_len(l05.rows[0]) - 4.871).abs() < 3e-3, "A05 t≈0.3 scale=4.871：{}", row3_len(l05.rows[0]));
+        assert!((row3_len(l05.rows[1]) - 4.871).abs() < 3e-3, "A05 y-scale 与 x 相同");
+        assert!((row3_len(l05.rows[2]) - 1.0).abs() < 1e-4, "A05 z-scale 恒 1.0");
+        let l4_end = mo4.part_local_matrix(0, 0.6).expect("A05 end");
+        assert!((row3_len(l4_end.rows[0]) - 8.0377).abs() < 2e-3, "A05 末帧 scale=8.0377");
+        assert_eq!(l4_end.rows, mo4.part_local_matrix(0, 5.0).expect("A05 past end").rows, "A05 t>0.6 夹末帧");
+        assert!((a05.world.rows[0][0] - s4.base_scale).abs() < 1e-6, "A05 world 展示缩放 = base（无启发式增长）");
+        let peak05 = s4.base_scale * 160.0 * mo4.peak_scalar();
+        assert!((peak05 - FX_HIT_TARGET_HALF_EXTENT * FX_HIT_PEAK_GROWTH).abs() < 1e-2, "A05 峰值 footprint = 154：{peak05}");
+        // A04–A06 的真实位移：A05 首帧 translation [44.38,-1.094,44.886]（world 偏移 = base×T，远小于锚点）。
+        let s4_sample0 = mo4.animations[0].sample(0.0);
+        assert!((s4_sample0.translation[0] - 44.38).abs() < 1e-2 && (s4_sample0.translation[1] + 1.094).abs() < 1e-2);
+        let fw05_start = fx_motion_world(Some(mo4), Some(0.0), 0, fx_model_at(at, s4.base_scale));
+        assert!((fw05_start.rows[3][0] - (at[0] + s4.base_scale * 44.38)).abs() < 1e-2, "A05 世界偏移 = base × 真实 translation");
+        // 无 motion 回退：旧公式 (0.75+0.65k) 增长、motion_t=None；helper 原样返回 world。
+        let fallback: Vec<FxHitSlot> = r
+            .fx_hits
+            .iter()
+            .map(|s| FxHitSlot {
+                motion: false,
+                ..s.clone()
+            })
+            .collect();
+        // 用 A04（start 0.133 / total 0.733）在 age=0.2 与 age=0.5 都可见，便于比较旧公式增长。
+        let sa4 = &r.fx_hits[3];
+        let a04_model = sa4.model.expect("A04 模型");
+        let f_early = hit_plan(at, 0.2, beam, &fallback);
+        let f_late = hit_plan(at, 0.5, beam, &fallback);
+        let a1_early = f_early.iter().find(|d| d.model == a04_model).expect("fallback early A04");
+        let a1_late = f_late.iter().find(|d| d.model == a04_model).expect("fallback late A04");
+        assert!(a1_early.motion_t.is_none() && a1_late.motion_t.is_none(), "无 motion 回退不设 motion_t");
+        assert!(a1_late.world.rows[0][0] > a1_early.world.rows[0][0], "回退路径保留旧版随时间放大");
+        assert!((a1_early.world.rows[0][0] - sa4.base_scale * (0.75 + 0.65 * 0.2)).abs() < 1e-5);
+        assert_eq!(
+            fx_motion_world(None, None, 0, a1_early.world).rows,
+            a1_early.world.rows,
+            "无 motion：原世界矩阵原样提交"
+        );
+        // 空槽位 → 空计划（默认 M1 局无 FX 输入）。
+        assert!(hit_plan(at, 0.2, beam, &[]).is_empty());
+    }
+
+    /// docs/223：光束 `oe130A01` / `oe130A02` 用 `elapsed = progress × 3.0s` 作局部时间（秒）：
+    /// 前 0.5s 按真实关键帧 growth（scale 从 0 起），之后夹末帧直到命中；展示基线按峰值归一
+    /// （峰值姿势与旧静态展示同尺寸）；束身展示基 rows[2]=屏幕光束方向（长度），真实 90°Y 旋转
+    /// 把网格 X 长度轴转到局部 Z。无 motion 旧路径逐位不变；默认空输入无 draw。
+    #[test]
+    fn motion_beam_plan_uses_progress_time_real_keyframes_and_peak_normalized_display() {
+        let r = SlgReal3d::load_default(0x0111).expect("mp01_1_1 真实 3D 加载");
+        let s = r.instance_translation("MU101").expect("MU101");
+        let e = r.instance_translation("MU201").expect("MU201");
+        let fwd = forward_from_ypr(0.0, 0.0f32);
+        let star_model = r.fx_beam.expect("oe130A01");
+        let star = r.fx_models[star_model].motion.as_ref().expect("oe130A01 motion");
+        let body_model = r.fx_beam_body.expect("oe130A02");
+        let body = r.fx_models[body_model].motion.as_ref().expect("oe130A02 motion");
+        let n_stars = FX_BEAM_TRAIL_COUNT + 2;
+        // ---- 飞行中段：progress=0.9 → elapsed = 2.7s（>0.5s → 星芒/束身夹末帧）。
+        let elapsed = 2.7f32;
+        let plan = beam_plan_animated(s, e, 0.9, star_model, Some(star), Some(body_model), Some(body), fwd, 0, elapsed);
+        assert_eq!(plan.len(), n_stars + FX_BEAM_BODY_SEGMENTS);
+        assert!(plan[..n_stars].iter().all(|d| d.motion_t == Some(elapsed)), "星芒 motion_t = elapsed（秒）");
+        assert!(plan[n_stars..].iter().all(|d| d.motion_t == Some(elapsed)), "束身 motion_t = elapsed（秒）");
+        let head = &plan[FX_BEAM_TRAIL_COUNT];
+        assert!(
+            (head.world.rows[0][0] - FX_BEAM_HEAD_SCALE / 1.8).abs() < 1e-4,
+            "星芒展示基线 = HEAD / motion 峰值 1.8"
+        );
+        let hp = head.world.transform_point([0.0, 0.0, 0.0]);
+        let want_head = beam_head_pos(s, e, 0.9);
+        assert!(
+            (hp[0] - want_head[0]).abs() < 1e-3 && (hp[1] - want_head[1]).abs() < 1e-3 && (hp[2] - want_head[2]).abs() < 1e-3,
+            "head 锚点 = start→head 进度位置"
+        );
+        let l_end = star.part_local_matrix(0, elapsed).expect("star local @2.7s");
+        let l_05 = star.part_local_matrix(0, 0.5).expect("star local @0.5s");
+        assert_eq!(l_end.rows, l_05.rows, "elapsed 2.7s > 0.5s → 夹末帧（与 t=0.5 相同）");
+        assert!((row3_len(l_end.rows[0]) - 1.8).abs() < 1e-4, "oe130A01 末帧 scale=1.8");
+        let fw_head = fx_motion_world(Some(star), head.motion_t, 0, head.world);
+        assert!(
+            (row3_len(fw_head.rows[0]) - FX_BEAM_HEAD_SCALE).abs() < 1e-3,
+            "峰值归一后末帧实际星芒尺度 = 旧展示 8.5：{}",
+            row3_len(fw_head.rows[0])
+        );
+        assert_eq!(fw_head.rows[3], head.world.rows[3], "oe130A01 translation 恒 0 → 头部锚点不变");
+        // 真实 rotation：t=0.25 与 t=0.5 的局部矩阵 row0 方向不同（四元数 nlerp 摆动）。
+        let l_025 = star.part_local_matrix(0, 0.25).expect("star local @0.25s");
+        let dir_at = |l: &Mat4| norm3([l.rows[0][0], l.rows[0][1], l.rows[0][2]]);
+        let dot_rot = dot3(dir_at(&l_025), dir_at(&l_end));
+        assert!(dot_rot < 0.999, "oe130A01 星芒真实四元数旋转随时间改变行方向（dot={dot_rot}）");
+        // ---- 发射初段：elapsed = 0.02s → 真实 scale 从 0 起到 0.2378（展示基线不动）。
+        let early_elapsed = 0.02f32;
+        let early = beam_plan_animated(
+            s,
+            e,
+            early_elapsed / FX_BEAM_FLIGHT_SECONDS,
+            star_model,
+            Some(star),
+            Some(body_model),
+            Some(body),
+            fwd,
+            0,
+            early_elapsed,
+        );
+        let early_head = &early[FX_BEAM_TRAIL_COUNT];
+        assert_eq!(early_head.motion_t, Some(early_elapsed));
+        let l_early = star.part_local_matrix(0, early_elapsed).expect("star local @0.02s");
+        let sc = row3_len(l_early.rows[0]);
+        assert!((sc - 0.23775).abs() < 3e-3, "t=0.02 的 oe130A01 scale≈0.2378，got {sc}");
+        let fw_early = fx_motion_world(Some(star), early_head.motion_t, 0, early_head.world);
+        assert!(
+            (row3_len(fw_early.rows[0]) - FX_BEAM_HEAD_SCALE / 1.8 * sc).abs() < 1e-3,
+            "effective scale = 展示基线 × 真实关键帧 scale"
+        );
+        // ---- 束身：t=0.5 末帧 local 矩阵（A02 恒 90°绕Y × scale [3.0,1.5,1.5]）。
+        let l_body_end = body.part_local_matrix(0, 0.5).expect("body local @0.5s");
+        assert!((l_body_end.rows[0][2] - 3.0).abs() < 3e-3, "A02 末帧 local row0 = 3·Z：{:?}", l_body_end.rows[0]);
+        assert!((l_body_end.rows[1][1] - 1.5).abs() < 2e-3, "A02 末帧 local row1 = 1.5·Y：{:?}", l_body_end.rows[1]);
+        assert!((l_body_end.rows[2][0] + 1.5).abs() < 2e-3, "A02 末帧 local row2 = -1.5·X：{:?}", l_body_end.rows[2]);
+        assert_eq!(l_body_end.rows, body.part_local_matrix(0, 9.0).expect("body past end").rows, "A02 超 0.5s 夹末帧");
+        let body0 = &plan[n_stars];
+        let fw_body = fx_motion_world(Some(body), body0.motion_t, 0, body0.world);
+        let axis_len = len3([want_head[0] - s[0], want_head[1] - s[1], want_head[2] - s[2]]);
+        let seg_len = axis_len / FX_BEAM_BODY_SEGMENTS as f32;
+        // 最终矩阵 row0 = local row0 (3·Z) × world → 3 × right·sx：覆盖 24×|row0| = seg_len×OVERLAP。
+        let covered = row3_len(fw_body.rows[0]) * 24.0;
+        assert!(
+            (covered - seg_len * FX_BEAM_BODY_OVERLAP).abs() < 0.5,
+            "束身峰值覆盖 = seg_len×OVERLAP（{covered} vs {}）",
+            seg_len * FX_BEAM_BODY_OVERLAP
+        );
+        let thick = row3_len(fw_body.rows[1]) * 24.0;
+        assert!(
+            (thick - FX_BEAM_BODY_THICKNESS_SCALE * 24.0).abs() < 0.5,
+            "束身峰值粗细 = THICKNESS×24：{thick}"
+        );
+        assert!(row3_len(fw_body.rows[2]) * 24.0 > 0.0, "另一个交叉 quad 的宽度轴有效");
+        // 最终长度行方向 = 屏幕上的光束方向（start→head 在相机屏幕平面的投影 right）；段 0 的
+        // 锚点仍是 start→head 的 t_mid=0.05 处（相机朝前分量由可见的垂直 quad 沿 view 深度表达）。
+        let len_dir = norm3([fw_body.rows[0][0], fw_body.rows[0][1], fw_body.rows[0][2]]);
+        let axis = norm3([want_head[0] - s[0], want_head[1] - s[1], want_head[2] - s[2]]);
+        let cam_f = norm3(fwd);
+        let along_cam = dot3(axis, cam_f);
+        let right = norm3([
+            axis[0] - cam_f[0] * along_cam,
+            axis[1] - cam_f[1] * along_cam,
+            axis[2] - cam_f[2] * along_cam,
+        ]);
+        assert!(dot3(len_dir, right) > 0.99, "束身长度方向沿 start→head 的屏幕投影：{len_dir:?} vs right {right:?}");
+        assert!(dot3(len_dir, cam_f).abs() < 1e-3, "束身长度在相机屏幕平面内（垂直于 camera forward）");
+        let bp = body0.world.transform_point([0.0, 0.0, 0.0]);
+        let mid = lerp3(s, want_head, 0.05);
+        assert!(
+            (bp[0] - mid[0]).abs() < 1e-2 && (bp[1] - mid[1]).abs() < 1e-2 && (bp[2] - mid[2]).abs() < 1e-2,
+            "束身第 0 段锚点 = start→head 中点 t_mid=0.05"
+        );
+        // 发射瞬间（elapsed=0）束身 scale=0 → 世界矩阵退化；星芒在枪口（p=0 头聚在起点）。
+        let launch = beam_plan_animated(s, e, 0.0, star_model, Some(star), Some(body_model), Some(body), fwd, 0, 0.0);
+        assert_eq!(launch.len(), n_stars, "progress=0：束身长度为 0 不画（星芒仍在枪口）");
+        let launch_head = launch[FX_BEAM_TRAIL_COUNT].world.transform_point([0.0, 0.0, 0.0]);
+        assert!((launch_head[0] - s[0]).abs() < 1e-3 && (launch_head[1] - s[1]).abs() < 1e-3);
+        assert!((row3_len(star.part_local_matrix(0, 0.0).unwrap().rows[0])).abs() < 1e-6, "t=0 的 A01 scale=0");
+        // 光束正对相机（屏幕投影退化）→ 不画束身。
+        let along_cam = [s[0] + fwd[0] * 1000.0, s[1] + fwd[1] * 1000.0, s[2] + fwd[2] * 1000.0];
+        let degenerate = beam_plan_animated(s, along_cam, 1.0, star_model, Some(star), Some(body_model), Some(body), fwd, 0, 3.0);
+        assert_eq!(degenerate.len(), n_stars, "正对相机：束身不画");
+        // ---- 无 motion 旧路径：`beam_plan`（motion=None）逐位保持旧世界矩阵、motion_t=None。
+        let legacy = beam_plan(s, e, 0.9, star_model, Some(body_model), fwd, 0);
+        assert!(legacy.iter().all(|d| d.motion_t.is_none()), "旧路径不设 motion_t");
+        assert_eq!(legacy.len(), plan.len());
+        for (a, b) in legacy.iter().zip(plan.iter()) {
+            assert_eq!(a.model, b.model);
+            assert_eq!(a.tint, b.tint);
+            assert_eq!(a.world.rows[3], b.world.rows[3], "旧/新路径锚点一致（位置锚定不破坏）");
+        }
+        assert_eq!(legacy[FX_BEAM_TRAIL_COUNT].world.rows[0][0], FX_BEAM_HEAD_SCALE, "无 motion 回退：旧展示尺度不变");
+        // ---- 默认空输入：零 FX 输入 → 空计划（默认 M1 局不提交任何 effect draw）。
+        let rd = SlgReal3d::load_default(0x0111).expect("默认 3D");
+        assert!(rd.plan_effect_draws(&[]).is_empty(), "默认空输入无 effect draw");
     }
 }

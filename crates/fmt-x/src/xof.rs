@@ -99,7 +99,7 @@ impl XNode {
         self.children.iter().filter(move |c| c.kind == kind)
     }
 
-    fn int_lists(&self) -> Vec<&[u32]> {
+    pub(crate) fn int_lists(&self) -> Vec<&[u32]> {
         self.values
             .iter()
             .filter_map(|v| match v {
@@ -109,7 +109,7 @@ impl XNode {
             .collect()
     }
 
-    fn float_lists(&self) -> Vec<&[f32]> {
+    pub(crate) fn float_lists(&self) -> Vec<&[f32]> {
         self.values
             .iter()
             .filter_map(|v| match v {
@@ -294,18 +294,24 @@ impl<'a> Reader<'a> {
     }
 
     /// 跳过匿名 `{ ... }`（例如动画引用块）：按 token 读，depth 到 0 返回。
-    fn skip_anonymous_block(&mut self, depth: usize) -> Result<(), XError> {
+    /// 返回该匿名块**顶层第一个 NAME**（若有）：二进制 xof 的 `Animation` 引用 `Ref` 就是
+    /// `{ <Frame 名> }`（docs/223）；别的匿名块（`{ Material }` 等）返回值由调用方忽略。
+    fn skip_anonymous_block(&mut self, depth: usize) -> Result<Option<String>, XError> {
         if depth > 64 {
             return Err(XError::new("xof 花括号嵌套过深（>64）"));
         }
         let mut level = 1usize;
+        let mut first_name: Option<String> = None;
         while level > 0 {
             let tok = self.u16("匿名块 token")?;
             match tok {
                 TOK_OBRACE => level += 1,
                 TOK_CBRACE => level -= 1,
                 TOK_NAME => {
-                    let _ = self.name("匿名块 NAME")?;
+                    let nm = self.name("匿名块 NAME")?;
+                    if level == 1 && first_name.is_none() {
+                        first_name = Some(nm);
+                    }
                 }
                 TOK_INTEGER_LIST | TOK_FLOAT_LIST => {
                     let n = self.u32("匿名块列表计数")? as usize;
@@ -319,7 +325,7 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        Ok(())
+        Ok(first_name)
     }
 
     /// 解析对象的 `{ ... }` 内容（OBRACE 已消费），到匹配的 CBRACE 返回。
@@ -332,8 +338,19 @@ impl<'a> Reader<'a> {
             match tok {
                 TOK_CBRACE => return Ok(()),
                 TOK_OBRACE => {
-                    // 匿名块：不参与静态网格，跳过。
-                    self.skip_anonymous_block(depth + 1)?;
+                    // 匿名块：不参与静态网格。唯 `Animation` 的 `{ Frame名 }` 引用块保留为
+                    // `Ref` 子节点（motion 的 Animation→Frame 绑定；docs/223）。
+                    let ref_name = self.skip_anonymous_block(depth + 1)?;
+                    if node.kind == "Animation" {
+                        if let Some(nm) = ref_name {
+                            node.children.push(XNode {
+                                kind: "Ref".into(),
+                                name: Some(nm),
+                                values: Vec::new(),
+                                children: Vec::new(),
+                            });
+                        }
+                    }
                 }
                 TOK_DOT | TOK_COMMA | TOK_SEMICOLON => {}
                 TOK_NAME => {
@@ -512,6 +529,16 @@ pub struct XStaticMesh {
     pub summary: XMeshSummary,
 }
 
+/// motion（关键帧动画）用静态网格提取结果（docs/223）：几何是 **Frame 局部空间**（所有
+/// `FrameTransformMatrix` 被重置为单位阵，由调用方用 `*_motion_0.x` 的关键帧矩阵重建每帧变换）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct XAnimatedMesh {
+    pub mesh: XStaticMesh,
+    /// 与 `mesh.parts` 一一对应：该 part 所属 `Frame` 的节点名（如 `oe521U_00_1`），用于绑定
+    /// `AnimationSet` 里同 `Ref` 名的 `Animation`。
+    pub part_frames: Vec<String>,
+}
+
 /// 行主序 4×4 仿射矩阵（`out = v_row * M`；平移在 m[12..15]）。
 #[derive(Clone, Copy)]
 pub(crate) struct Mat(pub(crate) [f32; 16]);
@@ -660,6 +687,11 @@ fn parse_face_counts(
 struct Extractor {
     parts: Vec<XMeshPart>,
     summary: XMeshSummary,
+    /// 是否记录每个 part 的所属 Frame 名（仅 animated 提取启用）。
+    track_frames: bool,
+    /// 当前正在遍历的 Frame 名（最近一层 `Frame`）。
+    current_frame: String,
+    part_frames: Vec<String>,
 }
 
 impl Extractor {
@@ -686,12 +718,21 @@ impl Extractor {
                         }
                     }
                 }
+                let prev_frame = self.current_frame.clone();
+                if let Some(name) = &node.name {
+                    self.current_frame = name.clone();
+                }
+                let mut res = Ok(());
                 for c in &node.children {
                     if c.kind == "Frame" || c.kind == "Mesh" {
-                        self.walk(c, world, depth + 1)?;
+                        res = self.walk(c, world, depth + 1);
+                        if res.is_err() {
+                            break;
+                        }
                     }
                 }
-                Ok(())
+                self.current_frame = prev_frame;
+                res
             }
             "Mesh" => self.extract_mesh(node, parent),
             _ => Ok(()),
@@ -946,6 +987,11 @@ impl Extractor {
             }
             flat += c;
         }
+        if self.track_frames {
+            for _ in 0..parts.len() {
+                self.part_frames.push(self.current_frame.clone());
+            }
+        }
         self.parts.extend(parts);
         self.summary.mesh_count += 1;
         self.summary.vertex_count += n_vertices;
@@ -962,6 +1008,9 @@ pub fn extract_static_mesh(file: &XFile) -> Result<XStaticMesh, XError> {
     let mut ex = Extractor {
         parts: Vec::new(),
         summary: XMeshSummary::default(),
+        track_frames: false,
+        current_frame: String::new(),
+        part_frames: Vec::new(),
     };
     for n in &file.nodes {
         if n.kind == "Frame" || n.kind == "Mesh" {
@@ -971,6 +1020,31 @@ pub fn extract_static_mesh(file: &XFile) -> Result<XStaticMesh, XError> {
     Ok(XStaticMesh {
         parts: ex.parts,
         summary: ex.summary,
+    })
+}
+
+/// 从已解析的 `.x` 节点树提取**未烘焙 Frame 矩阵**的局部网格，并记录每个 part 的所属 Frame 名
+/// （motion 绑定用；见 [`load_static_x_animated`]）。
+pub fn extract_animated_mesh(file: &XFile) -> Result<XAnimatedMesh, XError> {
+    let mut ex = Extractor {
+        parts: Vec::new(),
+        summary: XMeshSummary::default(),
+        track_frames: true,
+        current_frame: String::new(),
+        part_frames: Vec::new(),
+    };
+    for n in &file.nodes {
+        if n.kind == "Frame" || n.kind == "Mesh" {
+            ex.walk(n, Mat::IDENTITY, 0)?;
+        }
+    }
+    debug_assert_eq!(ex.part_frames.len(), ex.parts.len());
+    Ok(XAnimatedMesh {
+        mesh: XStaticMesh {
+            parts: ex.parts,
+            summary: ex.summary,
+        },
+        part_frames: ex.part_frames,
     })
 }
 
@@ -1012,5 +1086,42 @@ fn neutralize_placeholder_frame_matrices(node: &mut XNode) {
     }
     for c in &mut node.children {
         neutralize_placeholder_frame_matrices(c);
+    }
+}
+
+/// 读取 CEffect 的 `.x` 网格为 **Frame 局部几何 + part→Frame 名**（motion 播放用，docs/223）。
+///
+/// 与 [`load_static_x_effect`] 的区别：所有 `FrameTransformMatrix`（含真实旋转/平移，如
+/// `oe521A01_0.x` 的 t=0 姿势，以及 `oe130A01/02_0.x` 的零占位）都重置为单位阵。实测
+/// `*_motion_0.x` 的关键帧是 Frame 的**绝对局部变换**（t=0 值与静态矩阵完全一致），因此
+/// 网格必须以局部坐标提取、逐 part 乘关键帧矩阵；不能叠在已烘焙矩阵之后。绑不上的 part
+/// 由调用方检查 `part_frames` 后回退 [`load_static_x_effect`]。
+pub fn load_static_x_animated(bytes: &[u8]) -> Result<XAnimatedMesh, XError> {
+    let mut file = parse_xof(bytes)?;
+    reset_all_frame_matrices(&mut file.nodes);
+    extract_animated_mesh(&file)
+}
+
+/// 把树里所有 `FrameTransformMatrix` 的 16 个 float 重置为单位阵（motion 播放的局部空间）。
+fn reset_all_frame_matrices(nodes: &mut [XNode]) {
+    fn walk(node: &mut XNode) {
+        if node.kind == "FrameTransformMatrix" {
+            let identity = [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ];
+            for v in &mut node.values {
+                if let XValue::FloatList(xs) = v {
+                    if xs.len() >= 16 {
+                        xs[..16].copy_from_slice(&identity);
+                    }
+                }
+            }
+        }
+        for c in &mut node.children {
+            walk(c);
+        }
+    }
+    for n in nodes {
+        walk(n);
     }
 }
