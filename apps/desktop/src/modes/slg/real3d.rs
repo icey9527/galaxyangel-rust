@@ -166,6 +166,22 @@ pub(super) struct M2WatchCandidate {
     pub chosen: bool,
 }
 
+/// `--cam-script m2approach`（仅 debug-tools；docs/227）的观测机位结果：当前双舰 AABB 并集中心、
+/// 固定 yaw=125°/pitch=−16°、按 8 角点反算的视距与逻辑屏包围盒。**只是 debug 取景**，不改规则。
+#[cfg(feature = "debug-tools")]
+#[derive(Clone, Debug)]
+pub(super) struct M2ApproachView {
+    /// 取景目标点（双舰世界 AABB 并集中心；追尾机位 = MU101 自身 AABB 中心）。
+    pub target: [f32; 3],
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub dist: f32,
+    /// 取景角点在 640×480 逻辑屏的 NDC 范围 `[xmin, xmax, ymin, ymax]`（y 向上为正）。
+    pub ndc_bounds: [f32; 4],
+    /// 同上换算到逻辑屏像素 `[x0, y0, x1, y1]`。
+    pub screen_bounds: [f32; 4],
+}
+
 /// `--cam-script m2battle`（仅 debug-tools）观测机位：一对演示舰的 3D 布局与屏幕投影。
 #[cfg(feature = "debug-tools")]
 #[derive(Clone, Debug)]
@@ -3002,6 +3018,307 @@ impl SlgReal3d {
     pub(super) fn camera_pose(&self) -> (f32, f32, f32, [f32; 3]) {
         let rig = *self.active_rig();
         (rig.yaw, rig.pitch, rig.dist, rig.target)
+    }
+
+    /// 仅 `--cam-script m2approach`（debug-tools）：读某个单位 3D 实例当前世界矩阵（行主序 16 float）。
+    /// 0x0111 的实例来自 au 帧（`GA002`/`ENEMY01`）——也就是原版 `CUnit` 出生世界矩阵的真源
+    /// （docs/179：`+4` 显示名命中 au 帧时不用 `#105` 兜底矩阵）；移动子集从它取初始 P/朝向。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn debug_unit_world_rows(&self, unit_id: &str) -> Option<[f32; 16]> {
+        let i = self
+            .instances
+            .iter()
+            .position(|i| !i.is_background && i.unit_id == unit_id)?;
+        let mut out = [0.0_f32; 16];
+        for r in 0..4 {
+            for c in 0..4 {
+                out[r * 4 + c] = self.instances[i].world.rows[r][c];
+            }
+        }
+        Some(out)
+    }
+
+    /// 仅 `--cam-script m2approach`（debug-tools）：把单位的 3D 世界矩阵写成
+    /// `rows[0..3] = rot（前三行 3×3，第 4 列 0）`、`rows[3] = [pos, 1]`（单位置入）。
+    /// `rot` 来自移动子集旋转后的朝向矩阵（与 `M1Unit` 同步）。返回 false = 找不到实例。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn debug_set_unit_world(
+        &mut self,
+        unit_id: &str,
+        rot: [[f32; 3]; 3],
+        pos: [f32; 3],
+    ) -> bool {
+        let Some(i) = self
+            .instances
+            .iter()
+            .position(|i| !i.is_background && i.unit_id == unit_id)
+        else {
+            return false;
+        };
+        let w = &mut self.instances[i].world;
+        for r in 0..3 {
+            w.rows[r] = [rot[r][0], rot[r][1], rot[r][2], 0.0];
+        }
+        w.rows[3] = [pos[0], pos[1], pos[2], 1.0];
+        true
+    }
+
+    /// 仅 `--cam-script m2approach`（debug-tools）：**双舰自动取景**（docs/227）。
+    /// 每帧在 MU101 真实移动后调用：以两舰当前世界 AABB 并集中心为目标、固定原版 cam1 首帧朝向
+    /// yaw=125° / pitch=−16°，按并集 8 角点投影进 NDC 边距 0.86 反算最小距离；cam1/cam2 同设，
+    /// 不切 active 相机。仅 debug 取景，不改规则/默认相机初值。返回 None = 实例/包围盒非法。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn debug_frame_m2approach(
+        &mut self,
+        owner_id: &str,
+        target_id: &str,
+    ) -> Option<M2ApproachView> {
+        const LOGICAL: (u32, u32) = (640, 480);
+        let oi = self
+            .instances
+            .iter()
+            .position(|i| !i.is_background && i.unit_id == owner_id)?;
+        let ti = self
+            .instances
+            .iter()
+            .position(|i| !i.is_background && i.unit_id == target_id)?;
+        if oi == ti {
+            return None;
+        }
+        let owner_pos = self.instances[oi].world.transform_point([0.0; 3]);
+        let target_pos = self.instances[ti].world.transform_point([0.0; 3]);
+        let (omin, omax) = self.debug_instance_world_bounds(oi)?;
+        let (tmin, tmax) = self.debug_instance_world_bounds(ti)?;
+        let mut bmin = [0.0_f32; 3];
+        let mut bmax = [0.0_f32; 3];
+        for a in 0..3 {
+            bmin[a] = omin[a].min(tmin[a]);
+            bmax[a] = omax[a].max(tmax[a]);
+        }
+        let target = [
+            (bmin[0] + bmax[0]) * 0.5,
+            (bmin[1] + bmax[1]) * 0.5,
+            (bmin[2] + bmax[2]) * 0.5,
+        ];
+        let corners = [
+            [bmin[0], bmin[1], bmin[2]],
+            [bmin[0], bmin[1], bmax[2]],
+            [bmin[0], bmax[1], bmin[2]],
+            [bmin[0], bmax[1], bmax[2]],
+            [bmax[0], bmin[1], bmin[2]],
+            [bmax[0], bmin[1], bmax[2]],
+            [bmax[0], bmax[1], bmin[2]],
+            [bmax[0], bmax[1], bmax[2]],
+        ];
+        let pitch = M2WATCH_PITCH_DEG.to_radians();
+        let tan_y = (self.fov_y_rad * 0.5).tan();
+        let tan_x = tan_y * (LOGICAL.0 as f32 / LOGICAL.1 as f32);
+        if !(tan_y.is_finite() && tan_y > 0.0 && tan_x.is_finite() && tan_x > 0.0) {
+            return None;
+        }
+        let max_dist = self.cam1.max.min(self.cam2.max);
+        let min_dist = (self.near * 4.0).min(max_dist);
+        // 首选原版 cam1 首帧朝向 125°；不可行才依次退到 90/60/45°（同 m2watch 候选表）。
+        let mut chosen: Option<(f32, f32)> = None;
+        for &yaw_deg in M2WATCH_YAW_CANDIDATES_DEG.iter() {
+            let c = evaluate_m2watch_yaw(
+                yaw_deg, pitch, target, &corners, owner_pos, target_pos, tan_x, tan_y,
+                self.near, min_dist, max_dist,
+            );
+            if let Some(d) = c.dist {
+                chosen = Some((yaw_deg, d));
+                break;
+            }
+        }
+        let (yaw_deg, dist) = chosen?;
+        self.set_framing_cameras(yaw_deg.to_radians(), pitch, dist, target);
+        let (ndc_bounds, screen_bounds) = self.framing_screen_bounds(&corners, LOGICAL)?;
+        Some(M2ApproachView {
+            target,
+            yaw_deg,
+            pitch_deg: M2WATCH_PITCH_DEG,
+            dist,
+            ndc_bounds,
+            screen_bounds,
+        })
+    }
+
+    /// 仅 `--cam-script m2approach`（debug-tools）：**单舰追尾取景**（APPROACH 早段，两舰相距太远
+    /// 双舰取景只剩几个像素时用）。只框 MU101 自己的世界 AABB，固定 yaw=125°/pitch=−16°，
+    /// 角点落在 NDC `±0.50`（避开顶部 debug 横幅、左列 HUD 槽与底部控制台）；cam1/cam2 同设。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn debug_frame_m2approach_chase(
+        &mut self,
+        owner_id: &str,
+    ) -> Option<M2ApproachView> {
+        const LOGICAL: (u32, u32) = (640, 480);
+        const HALF_MARGIN: f32 = 0.50;
+        let oi = self
+            .instances
+            .iter()
+            .position(|i| !i.is_background && i.unit_id == owner_id)?;
+        let owner_pos = self.instances[oi].world.transform_point([0.0; 3]);
+        let (omin, omax) = self.debug_instance_world_bounds(oi)?;
+        let target = [
+            (omin[0] + omax[0]) * 0.5,
+            (omin[1] + omax[1]) * 0.5,
+            (omin[2] + omax[2]) * 0.5,
+        ];
+        let corners = [
+            [omin[0], omin[1], omin[2]],
+            [omin[0], omin[1], omax[2]],
+            [omin[0], omax[1], omin[2]],
+            [omin[0], omax[1], omax[2]],
+            [omax[0], omin[1], omin[2]],
+            [omax[0], omin[1], omax[2]],
+            [omax[0], omax[1], omin[2]],
+            [omax[0], omax[1], omax[2]],
+        ];
+        let yaw_deg = M2WATCH_YAW_CANDIDATES_DEG[0];
+        let pitch = M2WATCH_PITCH_DEG.to_radians();
+        let tan_y = (self.fov_y_rad * 0.5).tan();
+        let tan_x = tan_y * (LOGICAL.0 as f32 / LOGICAL.1 as f32);
+        if !(tan_y.is_finite() && tan_y > 0.0 && tan_x.is_finite() && tan_x > 0.0) {
+            return None;
+        }
+        let max_dist = self.cam1.max.min(self.cam2.max);
+        let min_dist = (self.near * 4.0).min(max_dist);
+        let c = evaluate_framing_yaw(
+            yaw_deg, pitch, target, &corners, &[(owner_pos, owner_pos)], tan_x, tan_y,
+            self.near, min_dist, max_dist, HALF_MARGIN, HALF_MARGIN,
+        );
+        let dist = c.dist?;
+        self.set_framing_cameras(yaw_deg.to_radians(), pitch, dist, target);
+        let (ndc_bounds, screen_bounds) = self.framing_screen_bounds(&corners, LOGICAL)?;
+        Some(M2ApproachView {
+            target,
+            yaw_deg,
+            pitch_deg: M2WATCH_PITCH_DEG,
+            dist,
+            ndc_bounds,
+            screen_bounds,
+        })
+    }
+
+    /// docs/227（仅 debug-tools）：`--cam-script m2approach` 的**过肩双舰取景**。真实首轮机位评估：
+    /// 「按并集 AABB 反算最小距离」在 4000 距离把两舰缩成 ~5px 小点（画面近乎全黑）；
+    /// 改为：相机在 MU101 后上方、沿 MU101→MU201 方向的右侧偏移处（eye = P − dir·BACK + right·SIDE + up·UP），
+    /// 看向 MU101 前方 `LOOK` 处的点；由 E→L 反算 yaw/pitch/dist 写入 cam1/cam2（仅 debug 取景）。
+    /// MU101 始终在画面中部偏左下且大而清，MU201 在其右上方同框（远处是小点、随距离缩小变大），
+    /// 两舰不互相遮挡。BACK/SIDE/UP/LOOK 都是显示用常数（世界单位），**不是**原版相机规则。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn debug_frame_m2approach_shoulder(
+        &mut self,
+        owner_id: &str,
+        target_id: &str,
+    ) -> Option<M2ApproachView> {
+        const LOGICAL: (u32, u32) = (640, 480);
+        const BACK: f32 = 240.0;
+        const SIDE: f32 = 60.0;
+        const UP: f32 = 36.0;
+        const LOOK: f32 = 90.0;
+        let oi = self
+            .instances
+            .iter()
+            .position(|i| !i.is_background && i.unit_id == owner_id)?;
+        let ti = self
+            .instances
+            .iter()
+            .position(|i| !i.is_background && i.unit_id == target_id)?;
+        if oi == ti {
+            return None;
+        }
+        let p = self.instances[oi].world.transform_point([0.0; 3]);
+        let t = self.instances[ti].world.transform_point([0.0; 3]);
+        let mut dir = [t[0] - p[0], 0.0, t[2] - p[2]];
+        let len = (dir[0] * dir[0] + dir[2] * dir[2]).sqrt();
+        if !(len.is_finite() && len > 1e-3) {
+            return None;
+        }
+        dir[0] /= len;
+        dir[2] /= len;
+        // right = up × dir（水平右手侧；y 向上）。
+        let right = [dir[2], 0.0, -dir[0]];
+        let eye = [
+            p[0] - dir[0] * BACK + right[0] * SIDE,
+            p[1] + UP,
+            p[2] - dir[2] * BACK + right[2] * SIDE,
+        ];
+        let look = [p[0] + dir[0] * LOOK, p[1], p[2] + dir[2] * LOOK];
+        let mut fwd = [look[0] - eye[0], look[1] - eye[1], look[2] - eye[2]];
+        let d = (fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]).sqrt();
+        if !(d.is_finite() && d > 1e-3) {
+            return None;
+        }
+        fwd = [fwd[0] / d, fwd[1] / d, fwd[2] / d];
+        // forward_from_ypr：f = (cos p·sin y, −sin p, cos p·cos y) → y=atan2(f.x,f.z)、pitch=−asin(f.y)。
+        let yaw = fwd[0].atan2(fwd[2]);
+        let pitch = -fwd[1].asin();
+        self.set_framing_cameras(yaw, pitch, d, look);
+        let (omin, omax) = self.debug_instance_world_bounds(oi)?;
+        let (tmin, tmax) = self.debug_instance_world_bounds(ti)?;
+        let mut corners: Vec<[f32; 3]> = Vec::with_capacity(16);
+        for (mn, mx) in [(omin, omax), (tmin, tmax)] {
+            for k in 0..8 {
+                corners.push([
+                    if k & 1 == 0 { mn[0] } else { mx[0] },
+                    if k & 2 == 0 { mn[1] } else { mx[1] },
+                    if k & 4 == 0 { mn[2] } else { mx[2] },
+                ]);
+            }
+        }
+        let (ndc_bounds, screen_bounds) = self.framing_screen_bounds(&corners, LOGICAL)?;
+        Some(M2ApproachView {
+            target: look,
+            yaw_deg: yaw.to_degrees(),
+            pitch_deg: pitch.to_degrees(),
+            dist: d,
+            ndc_bounds,
+            screen_bounds,
+        })
+    }
+
+    /// 把 cam1/cam2 都设成同一观测机位并重建相机（不翻 `cam2_active`；仅 debug 取景）。
+    #[cfg(feature = "debug-tools")]
+    fn set_framing_cameras(&mut self, yaw: f32, pitch: f32, dist: f32, target: [f32; 3]) {
+        self.cam1.yaw = yaw;
+        self.cam1.pitch = pitch;
+        self.cam1.dist = dist;
+        self.cam1.target = target;
+        self.cam2.yaw = yaw;
+        self.cam2.pitch = pitch;
+        self.cam2.dist = dist;
+        self.cam2.target = target;
+        self.rebuild_camera();
+    }
+
+    /// 给定世界角点，按当前相机投影求 NDC 包围盒与 640×480 逻辑屏像素包围盒。
+    #[cfg(feature = "debug-tools")]
+    fn framing_screen_bounds(
+        &self,
+        corners: &[[f32; 3]],
+        logical: (u32, u32),
+    ) -> Option<([f32; 4], [f32; 4])> {
+        let mut ndc = [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for c in corners {
+            let p = project_world_point(&self.camera, *c, logical)?;
+            ndc[0] = ndc[0].min(p.ndc_x);
+            ndc[1] = ndc[1].max(p.ndc_x);
+            ndc[2] = ndc[2].min(p.ndc_y);
+            ndc[3] = ndc[3].max(p.ndc_y);
+        }
+        let screen = [
+            (ndc[0] * 0.5 + 0.5) * logical.0 as f32,
+            (0.5 - ndc[3] * 0.5) * logical.1 as f32,
+            (ndc[1] * 0.5 + 0.5) * logical.0 as f32,
+            (0.5 - ndc[2] * 0.5) * logical.1 as f32,
+        ];
+        Some((ndc, screen))
     }
 
     /// 仅 `--cam-script m2watch`（debug-tools）：为真机观察 0x1002 两槽命中，把 3D 的 MU101 实例

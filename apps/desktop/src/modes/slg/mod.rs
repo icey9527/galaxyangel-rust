@@ -18,6 +18,10 @@
 #![allow(dead_code)]
 
 mod hud;
+/// docs/227 §1–2：无避碰单舰真实移动子集（仅 debug-tools 的 `--cam-script m2approach`）。
+#[cfg(feature = "debug-tools")]
+#[path = "move.rs"]
+mod r#move;
 mod render;
 mod real3d;
 mod rules;
@@ -28,6 +32,8 @@ mod tests;
 pub(crate) use scene::SlgScene;
 #[cfg(feature = "debug-tools")]
 pub(crate) use scene::SlgSfxEvent;
+#[cfg(feature = "debug-tools")]
+pub(crate) use scene::M2ApproachSnapshot;
 #[cfg(feature = "debug-tools")]
 pub(crate) use scene::{M2BATTLE_FINISH_AT, M2BATTLE_PAIRS};
 

@@ -2623,3 +2623,237 @@ fn slg_sfx_events_m2battle_six_ships_emit_six_per_tick_over_four_ticks() {
         assert!(scene.drain_sfx_events().is_empty(), "m2battle 收尾不得再推音效事件");
     }
 }
+
+// ============================================================================
+// 12. docs/227（仅 debug-tools）：`--cam-script m2approach` 单舰无避碰真实移动子集
+// ============================================================================
+
+#[test]
+fn m2approach_setup_uses_au_spawn_truth_and_keeps_other_units_untouched() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert!(!scene.m2approach_demo_enabled(), "默认 0111 未启用 m2approach");
+    assert!(scene.debug_m2approach_snapshot().is_none());
+    let before: Vec<(String, [f32; 3], i64, i64, bool, u8, Option<String>)> = scene
+        .units()
+        .iter()
+        .map(|u| (u.mu_id.clone(), u.pos, u.hp, u.fuel, u.alive, u.order, u.target_mu.clone()))
+        .collect();
+    // M1 占位的 #105 兜底矩阵坐标（不是原版出生位）；order 仍待机。
+    assert_eq!(scene.unit("MU101").unwrap().pos, [-23800.0, -500.0, -23500.0]);
+    assert_eq!(scene.unit("MU101").unwrap().order, ORDER_IDLE);
+    scene.debug_m2approach_setup();
+    assert!(scene.m2approach_demo_enabled());
+    let snap = scene.debug_m2approach_snapshot().expect("snapshot");
+    assert_eq!(snap.frames, 0, "setup 不跑 tick");
+    assert_eq!(snap.task_state, 0, "任务从状态 0 APPROACH 起跑（不写内部状态冒充）");
+    assert!(!snap.task_done && !snap.bridge_fired && snap.target_alive && !snap.finish_done);
+    // au 帧真值（与 3D 实例首帧同一坐标）：MU101 GA002、MU201 ENEMY01。
+    let u101 = scene.unit("MU101").unwrap();
+    assert_eq!(u101.pos, [2800.0, 600.0, -6800.0], "MU101 = au 帧 GA002");
+    assert_eq!((u101.matrix[12], u101.matrix[13], u101.matrix[14]), (2800.0, 600.0, -6800.0));
+    assert!((u101.matrix[10] + 0.997564).abs() < 1e-5, "朝向行 2（F.z）来自 au 帧 GA002");
+    assert_eq!(u101.order, ORDER_IDLE, "移动任务不改 M1 order（待机→不触发占位开火）");
+    assert_eq!(u101.target_mu.as_deref(), Some("MU201"));
+    assert_eq!(u101.fuel, 10000);
+    let u201 = scene.unit("MU201").unwrap();
+    assert_eq!(u201.pos, [-11300.0, 600.0, 6000.0], "MU201 = au 帧 ENEMY01");
+    assert_eq!((u201.hp, u201.max_hp), (30000, 30000));
+    // 其它 17 个单位完全不变（位置/HP/燃料/存活/命令/目标）。
+    for (u, b) in scene.units().iter().zip(before.iter()) {
+        if u.mu_id == "MU101" || u.mu_id == "MU201" {
+            continue;
+        }
+        assert_eq!(
+            (u.pos, u.hp, u.fuel, u.alive, u.order, u.target_mu.clone()),
+            (b.1, b.2, b.3, b.4, b.5, b.6.clone()),
+            "{} 不得被 setup 改动",
+            u.mu_id
+        );
+    }
+    let logs = scene.logs();
+    assert!(
+        logs.iter().any(|l| l.contains("[SLG-DEMO] m2approach 单舰无避碰真实移动子集（debug注入任务；非默认局/非完整1:1")),
+        "横幅日志必须标 debug 注入/非 1:1：{logs:?}"
+    );
+    assert!(
+        logs.iter().any(|l| l.contains("初始直线距离 19043.37")),
+        "au 帧初始距离 19043.37（非 #105 兜底 11381）：{logs:?}"
+    );
+    // 未收到 Confirm（awaiting_order=true）→ tick 不跑任务、位置不动。
+    scene.tick(1.0 / 60.0);
+    let snap2 = scene.debug_m2approach_snapshot().unwrap();
+    assert_eq!(snap2.frames, 0);
+    assert_eq!(scene.unit("MU101").unwrap().pos, [2800.0, 600.0, -6800.0]);
+    assert!(scene.awaiting_order());
+}
+
+#[test]
+fn m2approach_setup_rejected_on_0121_without_mutation() {
+    let Some(mut scene) = start_real(0x0121) else {
+        return;
+    };
+    let before: Vec<(String, [f32; 3], i64, i64, bool, u8, Option<String>)> = scene
+        .units()
+        .iter()
+        .map(|u| (u.mu_id.clone(), u.pos, u.hp, u.fuel, u.alive, u.order, u.target_mu.clone()))
+        .collect();
+    scene.debug_m2approach_setup();
+    assert!(!scene.m2approach_demo_enabled(), "0x0121 不得启用 m2approach");
+    assert!(scene.debug_m2approach_snapshot().is_none());
+    let logs = scene.logs();
+    assert!(
+        logs.iter().any(|l| l.contains("仅支持 0x0111") && l.contains("0x0121")),
+        "应记拒绝原因：{logs:?}"
+    );
+    let after: Vec<(String, [f32; 3], i64, i64, bool, u8, Option<String>)> = scene
+        .units()
+        .iter()
+        .map(|u| (u.mu_id.clone(), u.pos, u.hp, u.fuel, u.alive, u.order, u.target_mu.clone()))
+        .collect();
+    assert_eq!(before, after, "拒绝时不得改任何单位");
+}
+
+#[test]
+fn m2approach_real_run_freezes_placeholder_advances_through_states_and_ends_gameover_via_fixture() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_m2approach_setup();
+    scene.handle(InputEvent::Confirm);
+    assert!(!scene.awaiting_order(), "Confirm 放行 tick");
+    // Confirm 的下令分支只启动 debug 任务：其它 AW 仍待机（不进入 M1 占位全军攻击）。
+    for u in scene.units().iter().filter(|u| u.is_aw() && u.mu_id != "MU101") {
+        assert_eq!(u.order, ORDER_IDLE, "{} 不应被下令", u.mu_id);
+        assert_eq!(u.shots_fired, 0);
+    }
+    assert_eq!(scene.unit("MU101").unwrap().order, ORDER_IDLE);
+    let hp_before: Vec<i64> = scene.units().iter().map(|u| u.hp).collect();
+    let dt = 1.0 / 60.0;
+    let mut frames = 0u32;
+    let mut prev_pos = scene.unit("MU101").unwrap().pos;
+    let mut max_step = 0.0_f32;
+    let mut max_s = 0.0_f32;
+    let mut max_accel = 0.0_f32;
+    let mut state1_frame: Option<u64> = None;
+    let mut state2_frame: Option<u64> = None;
+    let mut saw_bridge = false;
+    let mut saw_done = false;
+    let mut saw_finish = false;
+    let mut seen_bridge_log = false;
+    let mut seen_transition1 = false;
+    let mut seen_transition2 = false;
+    let mut outcome: Option<SlgOutcome> = None;
+    let mut frozen_checked = false;
+    let mut did_sample_s = false;
+    while frames < 2900 {
+        scene.tick(dt);
+        frames += 1;
+        let snap = scene.debug_m2approach_snapshot().expect("snapshot during run");
+        if snap.task_state == 1 && state1_frame.is_none() {
+            state1_frame = Some(snap.frames);
+        }
+        if snap.task_state == 2 && state2_frame.is_none() {
+            state2_frame = Some(snap.frames);
+        }
+        saw_bridge |= snap.bridge_fired;
+        saw_done |= snap.task_done;
+        saw_finish |= snap.finish_done;
+        // `logs()` 是 LOG_MAX 环形窗口（末尾可能被后续 [SLG-MOVE] 摘要挤出）→ 事件发生当刻核对并记住。
+        if !seen_bridge_log && snap.bridge_fired {
+            seen_bridge_log = scene
+                .logs()
+                .iter()
+                .any(|l| l.contains("debug bridge") && l.contains("非普通武器链"));
+        }
+        if !seen_transition1 || !seen_transition2 {
+            let logs_now = scene.logs();
+            if logs_now.iter().any(|l| l.contains("0.1s节拍状态迁移 → state 1")) {
+                seen_transition1 = true;
+            }
+            if logs_now.iter().any(|l| l.contains("0.1s节拍状态迁移 → state 2")) {
+                seen_transition2 = true;
+            }
+        }
+        let u = scene.unit("MU101").unwrap();
+        let step = ((u.pos[0] - prev_pos[0]).powi(2)
+            + (u.pos[1] - prev_pos[1]).powi(2)
+            + (u.pos[2] - prev_pos[2]).powi(2))
+        .sqrt();
+        max_step = max_step.max(step);
+        max_s = max_s.max(snap.speed);
+        max_accel = max_accel.max(snap.accel.abs());
+        // 无瞬移：每帧位移 ≤ 旧速度*dt；速度的 f32 累加瞬时最多越过 650 一步（+200*dt），
+        // 故上界 = (650 + 200*dt)*dt（真机首轮已实测 max_s=653.33 的 455C20 端点语义）。
+        assert!(
+            step <= (650.0 + 200.0 * dt) * dt + 1e-2,
+            "f={frames} step={step} 超过无瞬移上界（snap.speed={}）",
+            snap.speed
+        );
+        assert_eq!(u.pos, snap.pos, "M1Unit.pos 与移动状态同步");
+        prev_pos = u.pos;
+        if frames == 200 && !frozen_checked {
+            frozen_checked = true;
+            // 3.3s：M1 占位默认局此时已互射掉血；m2approach 下全部单位 HP 原封不动。
+            for (u, hp) in scene.units().iter().zip(hp_before.iter()) {
+                assert_eq!(u.hp, *hp, "f=200: {} HP 不应被 M1 占位战斗改动", u.mu_id);
+            }
+            let s = scene.debug_m2approach_snapshot().unwrap();
+            // 前 ~1.3s 在低速转向（s_min=100 一带），200 tick（3.33s）时距离已从 19043.37 降到 ~18400。
+            assert!(s.dist < 18600.0, "200 tick 后应已明显接近：dist={}", s.dist);
+            assert_eq!(s.task_state, 0);
+            assert!(s.frames >= 195, "任务 tick 数 {}", s.frames);
+        }
+        if frames == 280 {
+            did_sample_s = true;
+            let s = scene.debug_m2approach_snapshot().unwrap();
+            assert!(s.dist < 18000.0, "280 tick 距离 {}", s.dist);
+        }
+        if !scene.busy() {
+            outcome = scene.take_outcome();
+            break;
+        }
+    }
+    let outcome = outcome.expect("m2approach 应在 2900 tick 内形成 outcome（GameOver）");
+    assert_eq!(outcome, SlgOutcome::GameOver);
+    assert_eq!(scene.last_code(), Some(7), "收尾夹具（受保护 MU103 阵亡）→ 既有 M1 judge code 7");
+    let f1 = state1_frame.expect("应进入状态 1");
+    let f2 = state2_frame.expect("应进入状态 2");
+    assert!(f1 > 1400 && f1 < 1650, "状态1 进入 tick {f1}（au 初距 19043 → ~25s）");
+    assert!(f2 > 1900 && f2 < 2150, "状态2 进入 tick {f2}（dist<800）");
+    assert!(saw_bridge, "状态2 动作帧内 debug bridge 应发射 0x1002 束");
+    assert!(saw_done, "目标被击毁后 489E50 应走目标失效→return 1");
+    assert!(saw_finish, "收尾夹具应执行");
+    assert!(frozen_checked && did_sample_s);
+    assert!(max_s <= 650.0 + 200.0 * dt + 1e-3, "max_s={max_s}");
+    assert!(max_accel <= 200.0 + 1e-4, "max |accel| = {max_accel}");
+    let snap = scene.debug_m2approach_snapshot().unwrap();
+    assert!(!snap.target_alive, "MU201 应已被既有 0x1002 两槽命中击毁");
+    assert!(snap.beam_shots >= 1, "beam_shots={}", snap.beam_shots);
+    assert!(snap.task_done);
+    assert!(!scene.unit("MU103").unwrap().alive, "收尾夹具压受保护 MU103");
+    assert_eq!(scene.unit("MU101").unwrap().order, ORDER_IDLE, "MU101 始终未走 M1 占位攻击令");
+    // `step_beam_unit` 发射时会给单位的统计计数 +1（既有切片口径：全切片只有这一笔 0x1002 光束）；
+    // M1 占位开火循环在 m2approach 下根本没跑过（shots_fired_aw 的占位分支未走）。
+    assert_eq!(
+        scene.unit("MU101").unwrap().shots_fired,
+        1,
+        "MU101 仅在 debug bridge 的 0x1002 切片发射时被计入 1 笔；M1 占位开火 0 笔"
+    );
+    // 其它 AW 始终未被下令、HP 未被占位战斗改（MU103 仅收尾夹具）。
+    for u in scene.units().iter().filter(|u| u.is_aw() && u.mu_id != "MU101") {
+        assert_eq!(u.order, ORDER_IDLE, "{} 始终待机", u.mu_id);
+        assert_eq!(u.shots_fired, 0);
+        if u.mu_id != "MU103" {
+            assert!(u.alive);
+        }
+    }
+    let summary = scene.debug_m2approach_summary().expect("summary");
+    assert!(summary.contains("[SLG-MOVE-SUMMARY] m2approach"), "{summary}");
+    assert!(summary.contains("初始AU距离=19043.37"), "{summary}");
+    assert!(summary.contains("task_done=true"), "{summary}");
+    assert!(seen_bridge_log, "必须标 debug bridge 非普通武器链（发射当刻的日志）");
+    assert!(seen_transition1, "0→1 迁移日志");
+    assert!(seen_transition2, "1→2 迁移日志");
+}

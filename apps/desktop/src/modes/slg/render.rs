@@ -563,6 +563,50 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
         };
         draw_text(&mut c, fb, 6, 38, hint, C_HINT, 400);
     }
+    // docs/227（仅 debug-tools `--cam-script m2approach`）：画面横幅。未启用该脚本时
+    // `debug_m2approach_hud_line()` 恒 None → 这里一像素都不画（默认局 HUD 逐字节不变）。
+    #[cfg(feature = "debug-tools")]
+    if let Some(line) = scene.debug_m2approach_hud_line() {
+        fill_rect(&mut c, 0, 58, W as i32, 66, premul([10, 14, 24], 215));
+        if let Some(fb) = font_body {
+            draw_text(
+                &mut c,
+                fb,
+                4,
+                58,
+                "[SLG-DEMO] m2approach 单舰无避碰真实移动子集（debug注入任务；非默认局/非完整1:1）",
+                C_HINT,
+                632,
+            );
+            draw_text(
+                &mut c,
+                fb,
+                4,
+                74,
+                "省略47CBA0避碰/433440路径/47C9E0滚转/喊话/普通武器链；4847C0交接仅计数",
+                C_DIM,
+                632,
+            );
+            draw_text(
+                &mut c,
+                fb,
+                4,
+                90,
+                "0x1002特殊束=debug bridge（非普通武器链）· 状态2动作帧内显式触发一次",
+                C_DIM,
+                632,
+            );
+            draw_text(
+                &mut c,
+                fb,
+                4,
+                106,
+                &format!("MU101→MU201 {line}"),
+                C_TEXT,
+                632,
+            );
+        }
+    }
     c
 }
 

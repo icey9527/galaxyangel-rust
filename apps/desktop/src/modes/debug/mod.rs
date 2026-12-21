@@ -220,7 +220,7 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
     Subcommand {
         name: "slg",
         aliases: &[],
-        args: "[--payload HEX] [--auto confirm|click|esc|none] [--expect advance|result|gameover|any] [--max-frames N] [--camera cam1|cam2] [--cam-script orbit|zoom|drag|pan|toggle|numpadpan|numpadzoom|hoverbtn|hoverpad|draghold|beamtest|lowfuel|hoverslot|hpstates|hpstateshover|collapse|collapseexpand|collapseaway|cambutton|cambuttontwice|ratgreen|horizon|m2watch|m2battle]",
+        args: "[--payload HEX] [--auto confirm|click|esc|none] [--expect advance|result|gameover|any] [--max-frames N] [--camera cam1|cam2] [--cam-script orbit|zoom|drag|pan|toggle|numpadpan|numpadzoom|hoverbtn|hoverpad|draghold|beamtest|lowfuel|hoverslot|hpstates|hpstateshover|collapse|collapseexpand|collapseaway|cambutton|cambuttontwice|ratgreen|horizon|m2watch|m2battle|m2approach]",
         lines: &[
             "开真窗口（640×480 GPU）直接起 SLG 场景：自动注入输入 + GA_SHOT_DIR 回读截图 + 退出码",
             "  代理/CI 自测用：不需要人手工读档；payload=0x0111 默认 auto=confirm expect=advance（约 9.5s 全歼回 ADV）",
@@ -233,6 +233,7 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
             "  截图（需 GA_SHOT_DIR 环境变量）：slg_<payload>_01_waiting / 02_after_command / 03_mid / 04_verdict / 05_finished；",
             "    --cam-script m2watch 另外多存 4 张：slg_<payload>_m2watch_01_launch / 02_slot1_request / 03_slot0_hit / 04_slot1_kill（既有 5 张不变；建议 --max-frames 650 --expect gameover）；",
             "    --cam-script m2battle 另外多存 5 张：slg_<payload>_m2battle_01_launch / 02_beams / 03_slot0_hit / 04_slot1_kill / 05_aftermath（既有 5 张不变；仅 0x0111；缺表/缺单位时不启用夹具并保持原 5 张流程）；",
+            "    --cam-script m2approach（docs/229；仅 0x0111、仅 debug）：单舰无避碰真实移动子集 —— frame 3 显式 debug 注入 489E50 三状态任务 MU101→MU201（从 au 帧出生世界矩阵起跑：47DBB0 转向/油门分档 + 47E0B0/47E170 + 455C20 普通分支 + 47EAA0 y夹/燃料；省略 47CBA0 避碰/433440 路径/47C9E0 滚转/喊话/普通武器链，4847C0 只计数；状态2 动作帧内 debug bridge 显式调既有 0x1002 切片）；其它单位静止、不走 M1 占位开火；另外多存 8 张 slg_<payload>_m2approach_01_start / 02_approach_mid / 03_near_far / 04_state1 / 05_mid_spare / 06_state2 / 07_bridge_beam / 08_target_killed（既有 5 张不变）；",
             "    #26=ON 时另有 result_01_resting / result_02_fading / result_03_done（GPU 回读 PNG，同一路径与 adv/title 相同）",
             "  例：GA_SHOT_DIR=target/slg_shots target/release/desktop.exe --debug slg --payload 0x0111",
         ],

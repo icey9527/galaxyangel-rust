@@ -227,6 +227,122 @@ const M2BATTLE_GUARD_HP: i64 = 200_000;
 #[cfg(feature = "debug-tools")]
 const M2BATTLE_FINISH_EF: &str = "MU203";
 
+// ---------------------------------------------------------------------------
+// docs/227（仅 debug-tools）：`--cam-script m2approach` 单舰无避碰真实移动子集
+// ---------------------------------------------------------------------------
+
+/// 演示执行者：AW 槽第一个 MU101（UN1002）。
+#[cfg(feature = "debug-tools")]
+const M2APPROACH_OWNER: &str = "MU101";
+/// 演示目标：EF 最近目标 MU201（UN2107，静止）。
+#[cfg(feature = "debug-tools")]
+const M2APPROACH_TARGET: &str = "MU201";
+/// debug 取景：两舰直线距离 > 此值时追踪 MU101 近景；≤ 此值后每帧过肩双舰取景（相机在 MU101 后上方
+/// 沿 MU101→MU201 方向看；仅显示，不是原版规则）。真实首轮：并集 AABB 反算的最小距离在 4000 距离
+/// 把两舰缩成 ~5px 小点 → 改用过肩机位。
+#[cfg(feature = "debug-tools")]
+const M2APPROACH_WIDE_FROM: f32 = 4500.0;
+/// 轨迹摘要日志间隔（tick 数；60fps → 每 0.5s 一行 `[SLG-MOVE]`）。
+#[cfg(feature = "debug-tools")]
+const M2APPROACH_TRACE_EVERY: u64 = 30;
+/// 目标阵亡后等击毁爆炸演完再执行收尾夹具（秒；仅 debug 时点）。
+#[cfg(feature = "debug-tools")]
+const M2APPROACH_FINISH_DELAY: f32 = 1.6;
+/// 安全上限：到点仍未触发收尾夹具也强制收尾（秒；防卡死）。
+#[cfg(feature = "debug-tools")]
+const M2APPROACH_SAFETY_FINISH: f32 = 80.0;
+
+/// docs/227（仅 debug-tools）：`--cam-script m2approach` 的“单舰无避碰真实移动子集”演示态。
+/// **显式 debug 注入**：在原版 0x0111 上给 MU101 建一个 `489E50` 三状态任务指向 MU201，从 au 帧
+/// 出生世界矩阵（GA002/ENEMY01）运行真实公式；不是默认局行为、也不是完整 1:1。
+#[cfg(feature = "debug-tools")]
+struct M2ApproachDemo {
+    owner_idx: usize,
+    target_idx: usize,
+    /// MU101 的 UN1002 运动状态（47DBB0/47E0B0/47E170/455C20/47EAA0 子集；`slg::r#move`）。
+    unit: super::r#move::MotionUnitState,
+    /// `489E50` 任务（三状态 + 0.1s 节拍）。
+    task: super::r#move::MoveTask,
+    /// 目标当前位置/朝向（au 帧 ENEMY01；静止：speed=0）。
+    target_pos: [f32; 3],
+    target_forward: [f32; 3],
+    /// task 已跑的 tick 数（= `step_units` 收到 1/60s dt 的次数）。
+    frames: u64,
+    /// 初始直线距离（au 帧，19043.37；≠ M1 `#105` 兜底矩阵的 11381）。
+    initial_dist: f32,
+    /// `issue_all_attack` 的 debug 注入确认日志只打一次。
+    command_logged: bool,
+    /// 下一次 `[SLG-MOVE]` 轨迹摘要的 tick 阈值。
+    next_trace: u64,
+    /// 首次进入状态 1 / 2 的 tick 与时刻（battle_elapsed 秒）。
+    state1_entered_frame: Option<u64>,
+    state2_entered_frame: Option<u64>,
+    state1_entered_at: Option<f32>,
+    state2_entered_at: Option<f32>,
+    logged_state1: bool,
+    logged_state2: bool,
+    /// 武器交接点（原版会调 `4847C0`）在状态 1/2 动作帧上的计数；本 debug 路线不实际发普通武器。
+    handoff_frames_state1: u64,
+    handoff_frames_state2: u64,
+    /// debug bridge：状态 2（FullThrottle 动作帧）且距离落在真实 0x1002 距离门时调用 `step_beam_unit`。
+    bridge_calls: u64,
+    bridge_fired_at: Option<f32>,
+    /// 任务已返回 1（目标失效 → 47E170 刹停）；随后继续 455C20 减速到停。
+    task_done: bool,
+    /// 目标阵亡时刻（battle_elapsed；光束命中）。
+    target_died_at: Option<f32>,
+    /// 收尾夹具是否已执行（仅 debug）。
+    finish_done: bool,
+    /// 当前机位是否双舰宽景（false = MU101 追踪近景）。
+    cam_wide: bool,
+    /// 观测统计。
+    min_dist: f32,
+    max_s: f32,
+}
+
+/// docs/227（仅 debug-tools）：`m2approach` 观测快照（debug 沙箱按真实状态触发额外截图用）。
+#[cfg(feature = "debug-tools")]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct M2ApproachSnapshot {
+    /// task 已跑 tick 数。
+    pub frames: u64,
+    /// task+60 状态（0/1/2）。
+    pub task_state: u8,
+    pub task_done: bool,
+    /// task+64 本 tick 的直线距离（task 失效后保持最后值）。
+    pub dist: f32,
+    pub pos: [f32; 3],
+    pub forward: [f32; 3],
+    pub speed: f32,
+    pub accel: f32,
+    /// F 与 (target−P) 的夹角（度）。
+    pub theta_deg: f32,
+    pub target_alive: bool,
+    pub target_pos: [f32; 3],
+    pub bridge_fired: bool,
+    /// 光束 bridge 发射后经过的 battle_elapsed 秒。
+    pub bridge_fired_age: Option<f32>,
+    pub beam_shots: u32,
+    /// 目标阵亡后经过的 battle_elapsed 秒。
+    pub target_died_age: Option<f32>,
+    pub battle_elapsed: f32,
+    pub state1_entered_frame: Option<u64>,
+    pub state2_entered_frame: Option<u64>,
+    pub finish_done: bool,
+}
+
+/// docs/227（仅 debug-tools）：F 与 (target−P) 方向的夹角（弧度；日志/快照用）。
+#[cfg(feature = "debug-tools")]
+fn theta_between(f: [f32; 3], to: [f32; 3]) -> f32 {
+    let fl = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+    let tl = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
+    if fl <= 0.0 || tl <= 0.0 {
+        return 0.0;
+    }
+    let c = (f[0] * to[0] + f[1] * to[1] + f[2] * to[2]) / (fl * tl);
+    c.clamp(-1.0, 1.0).acos()
+}
+
 /// 指令码 → 画面/摘要用的中文标签。
 pub(crate) fn order_label(order: u8) -> &'static str {
     match order {
@@ -633,6 +749,10 @@ pub(crate) struct SlgScene {
     debug_hold_kill_finish: bool,
     /// docs/226（仅 debug `m2watch`）：延后收尾夹具的到点时刻（秒；None = 未排期/未启用）。
     debug_kill_finish_at: Option<f32>,
+    /// docs/227（仅 debug-tools `--cam-script m2approach`）：单舰无避碰真实移动子集演示态。
+    /// 默认局/其它脚本恒 None → 旧 M1 占位行为逐字不变。
+    #[cfg(feature = "debug-tools")]
+    debug_m2approach: Option<M2ApproachDemo>,
     /// 真实 0x1002 音效事件队列（仅 debug-tools；纯数据、不依赖 audio；由
     /// [`Self::drain_sfx_events`] 取走）。M1 占位 / 未开火 / 正式构建恒为空。
     #[cfg(feature = "debug-tools")]
@@ -945,6 +1065,8 @@ impl SlgScene {
             debug_hold_kill_finish: false,
             debug_kill_finish_at: None,
             #[cfg(feature = "debug-tools")]
+            debug_m2approach: None,
+            #[cfg(feature = "debug-tools")]
             sfx_events: VecDeque::new(),
         };
         let (aw_alive, ef_alive) = scene.living();
@@ -1104,6 +1226,14 @@ impl SlgScene {
             decay(&mut u.halo_hp, u.hp);
             decay(&mut u.halo_fuel, u.fuel);
             decay(&mut u.halo_sp, u.sp);
+        }
+        // docs/227（仅 debug-tools）：`--cam-script m2approach` 的单舰真实移动子集接管本局单位更新：
+        // 只推进 MU101 的 489E50 任务 + 47DBB0/E0B0/E170 + 47EAA0→455C20 普通分支；其余单位保持静止，
+        // 不走 M1 占位开火/伤害。默认局/其它脚本该字段恒 None → 下面的旧 M1 占位逻辑逐字不变。
+        #[cfg(feature = "debug-tools")]
+        if self.debug_m2approach.is_some() {
+            self.debug_m2approach_step(dt);
+            return;
         }
         let n = self.units.len();
         for i in 0..n {
@@ -2739,6 +2869,569 @@ pub fn debug_rat_sp_full(&mut self) {
         self.debug_m2battle
     }
 
+    // =====================================================================
+    // docs/227（仅 debug-tools）：`--cam-script m2approach` 单舰无避碰真实移动子集
+    // =====================================================================
+
+    /// docs/227（仅 debug-tools）：`--cam-script m2approach` 规则层夹具 —— **显式 debug 注入**一个
+    /// `489E50` 三状态任务（owner=MU101、target=MU201），从原版 au 帧出生世界矩阵（GA002 / ENEMY01）
+    /// 的 P/朝向开始运行“无避碰单舰真实移动子集”（47DBB0 / 47E0B0 / 47E170 / 455C20 普通分支 /
+    /// 47EAA0 y夹+燃料）。仅把 M1 的占位坐标同步到 au 真值（`#105` 兜底矩阵不是原版出生位；
+    /// 3D 从第 0 帧起就用 au 帧），**不移动任何单位、不写内部 state**；任务从 state 0 clock 0 起跑。
+    ///
+    /// 明确边界：非默认局、非完整 1:1；省略 47CBA0 避碰、433440 路径规划、47C9E0 滚转、喊话、
+    /// 普通武器链（4847C0 只计数）；0x1002 光束仅在状态 2 动作帧内以 debug bridge 显式触发一次。
+    /// 其它单位保持默认/静止（本 debug 路线不进入 M1 占位开火/伤害）。
+    #[cfg(feature = "debug-tools")]
+    pub fn debug_m2approach_setup(&mut self) {
+        use super::r#move::{MotionUnitState, MoveTask};
+        if self.debug_m2approach.is_some() {
+            println!("[SLG-DEMO] m2approach 已设置，跳过重复 setup");
+            return;
+        }
+        if self.payload != 0x0111 {
+            let line = format!(
+                "[SLG-DEMO] m2approach 未启用：仅支持 0x0111（拿到 payload=0x{:04X}）；不改任何单位/规则",
+                self.payload
+            );
+            println!("[SLG] {line}");
+            self.push_log(line);
+            return;
+        }
+        let owner_idx = self
+            .units
+            .iter()
+            .position(|u| u.mu_id == M2APPROACH_OWNER && u.alive && u.is_aw());
+        let target_idx = self
+            .units
+            .iter()
+            .position(|u| u.mu_id == M2APPROACH_TARGET && u.alive && !u.is_aw());
+        let (Some(owner_idx), Some(target_idx)) = (owner_idx, target_idx) else {
+            let line = "[SLG-DEMO] m2approach 未启用：找不到存活的 MU101（AW）/MU201（EF）；不改任何单位/规则"
+                .to_owned();
+            println!("[SLG] {line}");
+            self.push_log(line);
+            return;
+        };
+        self.ensure_real3d();
+        let owner_rows = self
+            .real3d
+            .as_ref()
+            .and_then(|r| r.debug_unit_world_rows(M2APPROACH_OWNER));
+        let target_rows = self
+            .real3d
+            .as_ref()
+            .and_then(|r| r.debug_unit_world_rows(M2APPROACH_TARGET));
+        let (Some(owner_rows), Some(target_rows)) = (owner_rows, target_rows) else {
+            let line = "[SLG-DEMO] m2approach 未启用：真实 3D 未加载或找不到 MU101/MU201 的 au 帧世界矩阵（不改任何单位/规则）"
+                .to_owned();
+            println!("[SLG] {line}");
+            self.push_log(line);
+            return;
+        };
+        let fuel = self.units[owner_idx].fuel;
+        let unit = MotionUnitState::un1002_from_world_rows(owner_rows, fuel);
+        let target_pos = [target_rows[12], target_rows[13], target_rows[14]];
+        let target_forward = [target_rows[8], target_rows[9], target_rows[10]];
+        let initial_dist = ((target_pos[0] - unit.pos[0]).powi(2)
+            + (target_pos[1] - unit.pos[1]).powi(2)
+            + (target_pos[2] - unit.pos[2]).powi(2))
+        .sqrt();
+        let task = MoveTask::new(target_pos);
+        // 同步 M1 占位坐标为 au 真值（与 3D 实例同一套坐标；不是把舰“瞬移”——3D 实例从首帧就在此）。
+        {
+            let m = &mut self.units[owner_idx];
+            m.pos = unit.pos;
+            for r in 0..3 {
+                for c in 0..3 {
+                    m.matrix[r * 4 + c] = unit.rot[r][c];
+                }
+                m.matrix[r * 4 + 3] = 0.0;
+            }
+            m.matrix[12] = unit.pos[0];
+            m.matrix[13] = unit.pos[1];
+            m.matrix[14] = unit.pos[2];
+            m.matrix[15] = 1.0;
+            m.target_mu = Some(M2APPROACH_TARGET.to_owned());
+        }
+        {
+            let m = &mut self.units[target_idx];
+            m.pos = target_pos;
+            for r in 0..3 {
+                for c in 0..3 {
+                    m.matrix[r * 4 + c] = target_rows[r * 4 + c];
+                }
+                m.matrix[r * 4 + 3] = 0.0;
+            }
+            m.matrix[12] = target_pos[0];
+            m.matrix[13] = target_pos[1];
+            m.matrix[14] = target_pos[2];
+            m.matrix[15] = 1.0;
+        }
+        let un = self.units[owner_idx].un_type.clone();
+        let target_un = self.units[target_idx].un_type.clone();
+        let spec = unit.spec;
+        let f = unit.forward();
+        let banner = "[SLG-DEMO] m2approach 单舰无避碰真实移动子集（debug注入任务；非默认局/非完整1:1；省略47CBA0避碰/433440路径/47C9E0滚转/喊话/普通武器链）".to_owned();
+        let detail = format!(
+            "[SLG-MOVE] setup：MU101（{un}）从原版 au 帧 GA002 出生世界矩阵起跑 pos=({:.1},{:.1},{:.1}) F=({:.4},{:.4},{:.4}) s=0 fuel={fuel}；\
+             MU201（{target_un}）au 帧 ENEMY01 静止 pos=({:.1},{:.1},{:.1})；初始直线距离 {:.2}；\
+             UN1002 spec：正常 s∈[{:.0},{:.0}] ω {:.0}°→{:.0}°；备用 s∈[{:.0},{:.0}] ω {:.0}°→{:.0}°；A={:.0}；far={:.0} near={:.0}；\
+             任务由 debug 注入：task+60=0 APPROACH、task+8=0（0.1s 决策节拍；未写内部状态冒充）",
+            unit.pos[0],
+            unit.pos[1],
+            unit.pos[2],
+            f[0],
+            f[1],
+            f[2],
+            target_pos[0],
+            target_pos[1],
+            target_pos[2],
+            initial_dist,
+            spec.s_min_normal,
+            spec.s_max_normal,
+            spec.omega_normal_at_min_deg,
+            spec.omega_normal_at_max_deg,
+            spec.s_min_spare,
+            spec.s_max_spare,
+            spec.omega_spare_at_min_deg,
+            spec.omega_spare_at_max_deg,
+            spec.accel,
+            spec.far,
+            spec.near,
+        );
+        for l in [&banner, &detail] {
+            println!("[SLG] {l}");
+            self.push_log(l.clone());
+        }
+        self.debug_m2approach = Some(M2ApproachDemo {
+            owner_idx,
+            target_idx,
+            unit,
+            task,
+            target_pos,
+            target_forward,
+            frames: 0,
+            initial_dist,
+            command_logged: false,
+            next_trace: 1,
+            state1_entered_frame: None,
+            state2_entered_frame: None,
+            state1_entered_at: None,
+            state2_entered_at: None,
+            logged_state1: false,
+            logged_state2: false,
+            handoff_frames_state1: 0,
+            handoff_frames_state2: 0,
+            bridge_calls: 0,
+            bridge_fired_at: None,
+            task_done: false,
+            target_died_at: None,
+            finish_done: false,
+            cam_wide: false,
+            min_dist: initial_dist,
+            max_s: 0.0,
+        });
+    }
+
+    /// docs/227（仅 debug-tools）：`--cam-script m2approach` 初始观测机位（frame 3，任务开跑前）。
+    /// 两舰 au 距离 ~19043：先给 MU101 追尾近景（看清起点舰体）；`dist ≤ 4500` 后由 step 自动切
+    /// 过肩双舰取景（相机在 MU101 后上方、沿 MU101→MU201 方向看；MU101 大而清、MU201 同框）。
+    /// 仅 debug 取景，不改默认相机。
+    #[cfg(feature = "debug-tools")]
+    pub fn debug_m2approach_view(&mut self) {
+        if self.debug_m2approach.is_none() {
+            let line = "[SLG-CAM] m2approach：规则层演示未启用，跳过观测机位（不改相机）".to_owned();
+            println!("[SLG] {line}");
+            self.push_log(line);
+            return;
+        }
+        let initial_dist = self.debug_m2approach.as_ref().map_or(0.0, |d| d.initial_dist);
+        let view = {
+            let Some(r3d) = self.real3d.as_mut() else {
+                let line = "[SLG-CAM] m2approach：真实 3D 未加载，跳过观测机位（不改相机）".to_owned();
+                println!("[SLG] {line}");
+                self.push_log(line);
+                return;
+            };
+            r3d.debug_frame_m2approach_chase(M2APPROACH_OWNER)
+        };
+        match view {
+            Some(v) => {
+                let line = format!(
+                    "[SLG-CAM] m2approach 初始观测机位（追踪 MU101 近景）：yaw={:.0}° pitch={:.0}° d={:.1} target=({:.1},{:.1},{:.1}) NDC x[{:.3},{:.3}] y[{:.3},{:.3}]；\
+                     两舰初始 au 距离 {:.1}；>{:.0} 时追踪 MU101 近景，≤{:.0} 后每帧过肩双舰取景（相机在 MU101 后上方、沿 MU101→MU201 方向：MU101 大而清、MU201 同框；仅 debug 取景）",
+                    v.yaw_deg, v.pitch_deg, v.dist, v.target[0], v.target[1], v.target[2],
+                    v.ndc_bounds[0], v.ndc_bounds[1], v.ndc_bounds[2], v.ndc_bounds[3],
+                    initial_dist, M2APPROACH_WIDE_FROM, M2APPROACH_WIDE_FROM
+                );
+                println!("[SLG] {line}");
+                self.push_log(line);
+                if let Some(d) = self.debug_m2approach.as_mut() {
+                    d.cam_wide = false;
+                }
+            }
+            None => {
+                let line = "[SLG-CAM] m2approach：找不到 MU101 的 3D 实例或其世界包围盒非法，跳过初始观测机位（不改相机）".to_owned();
+                println!("[SLG] {line}");
+                self.push_log(line);
+            }
+        }
+    }
+
+    /// docs/227（仅 debug-tools）：`--cam-script m2approach` 每 tick（由 `step_units` 在 m2approach 模式接管）：
+    /// 1. `489E50` 状态机（→ `47DBB0` / `47E0B0` / `47E170`；`4847C0` 只计数）；
+    /// 2. `47EAA0` 宏观步：y 夹 + `455C20` 普通分支（旧速度位移）+ `0x1000` 类燃料；
+    /// 3. 同步 `M1Unit.pos/matrix/fuel` 与 3D 实例世界矩阵（3D 渲染能看到 MU101 移动/转向）；
+    /// 4. debug 取景（追踪 MU101 ↔ 过肩双舰取景）；
+    /// 5. 状态 2 动作帧且真实距离门 (1000,4000) 命中时，显式调既有 `step_beam_unit`（debug bridge，仅一次）。
+    #[cfg(feature = "debug-tools")]
+    fn debug_m2approach_step(&mut self, dt: f32) {
+        use super::r#move::{
+            advance_motion_47eaa0, tick_489e50, MoveMode, MoveTarget, TaskAction, TaskState,
+        };
+        let Some(mut demo) = self.debug_m2approach.take() else {
+            return;
+        };
+        let owner_idx = demo.owner_idx;
+        let target_idx = demo.target_idx;
+        // 0x1002 切片可能扣过燃料（两笔 800）→ 以 M1Unit.fuel 为准读回；47EAA0 再按 #118=15/1000 扣油。
+        demo.unit.fuel = self.units[owner_idx].fuel;
+        demo.frames += 1;
+        let target = MoveTarget {
+            pos: demo.target_pos,
+            speed: 0.0, // MU201 静止（M1 占位单位无速度字段；au 帧无运动）
+            forward: demo.target_forward,
+            valid: self.units[target_idx].alive,
+            flag_48: 0.0, // docs/227 §4：target+48 语义未证 → 只走 near=800 条件
+        };
+        let step = tick_489e50(&mut demo.task, &mut demo.unit, &target, dt);
+        // 0.1s 决策节拍里的状态迁移（日志 + 时刻统计）。
+        if let Some(new_state) = step.transition {
+            let t = self.battle_elapsed;
+            let msg = format!(
+                "[SLG-MOVE t={:.2}s f={}] 0.1s节拍状态迁移 → state {} {}（本 tick 由节拍前状态执行动作；task+64 dist={:.2}；task+8 余 {:.4}s）",
+                t,
+                demo.frames,
+                new_state.code(),
+                new_state.label(),
+                demo.task.dist,
+                demo.task.clock
+            );
+            println!("[SLG] {msg}");
+            self.push_log(msg);
+            match new_state {
+                TaskState::Transition => {
+                    demo.state1_entered_frame = Some(demo.frames);
+                    demo.state1_entered_at = Some(t);
+                }
+                TaskState::AttackRun => {
+                    demo.state2_entered_frame = Some(demo.frames);
+                    demo.state2_entered_at = Some(t);
+                }
+                TaskState::Approach => {}
+            }
+        }
+        // 每种动作的首次日志 / 交接点计数。
+        match step.action {
+            TaskAction::TurnAndThrottle(MoveMode::Spare) => {
+                demo.handoff_frames_state1 += 1;
+                if !demo.logged_state1 {
+                    demo.logged_state1 = true;
+                    let msg = format!(
+                        "[SLG-DEMO t={:.2}s f={}] 状态1 TRANSITION 动作开始：47DBB0(owner, task+40, dt, a4=1 备用档 s∈[250,400]) 每帧转向/油门；\
+                         武器交接点 4847C0(owner,target,dt)：原版随后调用 → 本 debug 路线仅日志/计数（普通武器链未实现，不实际发弹/不伤 HP）",
+                        self.battle_elapsed, demo.frames
+                    );
+                    println!("[SLG] {msg}");
+                    self.push_log(msg);
+                }
+            }
+            TaskAction::FullThrottle => {
+                demo.handoff_frames_state2 += 1;
+                if !demo.logged_state2 {
+                    demo.logged_state2 = true;
+                    let msg = format!(
+                        "[SLG-DEMO t={:.2}s f={}] 状态2 ATTACK-RUN 动作开始：owner+1184=1；47E0B0 加满油门(s_min=100,s_max=650,a=+200)直飞（不转向）；\
+                         武器交接点 4847C0 仅计数（普通武器链未实现）；0x1002 特殊束 debug bridge 仅在状态2动作帧且真实距离门 (1000,4000) 命中时显式调用（非 489E50 自然结果）",
+                        self.battle_elapsed, demo.frames
+                    );
+                    println!("[SLG] {msg}");
+                    self.push_log(msg);
+                }
+            }
+            TaskAction::Brake => {
+                if !demo.task_done {
+                    demo.task_done = true;
+                    let msg = format!(
+                        "[SLG-MOVE t={:.2}s f={}] 目标失效（MU201 alive=false）→ 489E50 调 47E170 刹车并 return 1（任务结束）；此后仅 455C20 把速度刹到 0",
+                        self.battle_elapsed, demo.frames
+                    );
+                    println!("[SLG] {msg}");
+                    self.push_log(msg);
+                }
+            }
+            TaskAction::TurnAndThrottle(MoveMode::Normal) => {}
+        }
+        // 47EAA0 宏观步（任务动作之后）：y 夹 + 455C20 普通分支（旧速度位移）+ 燃料。
+        let info = advance_motion_47eaa0(&mut demo.unit, dt);
+        demo.max_s = demo.max_s.max(info.old_s);
+        demo.min_dist = demo.min_dist.min(demo.task.dist);
+        // 写回 M1Unit（pos/matrix/fuel；M1 占位单位在 3D 里也读这个坐标做 BEAM 距离门等）与 3D 实例世界矩阵。
+        self.units[owner_idx].pos = demo.unit.pos;
+        self.units[owner_idx].fuel = demo.unit.fuel;
+        {
+            let m = &mut self.units[owner_idx].matrix;
+            for r in 0..3 {
+                for c in 0..3 {
+                    m[r * 4 + c] = demo.unit.rot[r][c];
+                }
+                m[r * 4 + 3] = 0.0;
+            }
+            m[12] = demo.unit.pos[0];
+            m[13] = demo.unit.pos[1];
+            m[14] = demo.unit.pos[2];
+            m[15] = 1.0;
+        }
+        // 3D 同步 + debug 取景（真实 3D 存在时）。
+        let mut cam_switch: Option<String> = None;
+        if let Some(r3d) = self.real3d.as_mut() {
+            let _ = r3d.debug_set_unit_world(M2APPROACH_OWNER, demo.unit.rot, demo.unit.pos);
+            let wide = demo.task.dist <= M2APPROACH_WIDE_FROM;
+            if wide {
+                match r3d.debug_frame_m2approach_shoulder(M2APPROACH_OWNER, M2APPROACH_TARGET) {
+                    Some(v) => {
+                        if !demo.cam_wide {
+                            cam_switch = Some(format!(
+                                "[SLG-CAM t={:.2}s f={}] m2approach 机位切换：追踪 MU101 近景 → 过肩双舰取景（dist {:.1} ≤ {:.0}；相机在 MU101 后方 240/右偏 60/上 36、看向前方 90 处，沿 MU101→MU201 方向）；yaw={:.1}° pitch={:.1}° d={:.1} target=({:.1},{:.1},{:.1}) 两舰 AABB 并集 NDC x[{:.3},{:.3}] y[{:.3},{:.3}]（仅 debug 取景）",
+                                self.battle_elapsed, demo.frames, demo.task.dist, M2APPROACH_WIDE_FROM,
+                                v.yaw_deg, v.pitch_deg, v.dist, v.target[0], v.target[1], v.target[2],
+                                v.ndc_bounds[0], v.ndc_bounds[1], v.ndc_bounds[2], v.ndc_bounds[3]
+                            ));
+                        }
+                    }
+                    None => {
+                        if !demo.cam_wide {
+                            cam_switch = Some(format!(
+                                "[SLG-CAM t={:.2}s f={}] m2approach 双舰取景不可用（实例/包围盒非法），保持上一机位（仅 debug 取景）",
+                                self.battle_elapsed, demo.frames
+                            ));
+                        }
+                    }
+                }
+            } else {
+                let _ = r3d.debug_frame_m2approach_chase(M2APPROACH_OWNER);
+            }
+            demo.cam_wide = wide;
+        }
+        if let Some(msg) = cam_switch {
+            println!("[SLG] {msg}");
+            self.push_log(msg);
+        }
+        // debug bridge：状态 2 的动作帧（47E0B0 + 4847C0 位置）且目标存活、尚未发过束 → 调既有 0x1002
+        // 特殊束切片 step_beam_unit；它内部按真实距离门 (Q+316=1000, Q+312=4000) 决定发射时机。
+        // 发射后只要目标还活着就每 tick 继续调 step_beam_unit：既有切片的束飞行/命中计时
+        // （+1856 槽1 请求、3.0s 飞行、命中结算）都在这一个函数里推进；不调用它计时就停住（首次
+        // 真机跑已暴露：只调“发射那一 tick”导致 BeamStart 后永不 BeamHit）。
+        // **不是** 4847C0→479090→479B50 普通武器链的自然结果；伤害/计时全部沿用既有切片。
+        let attack_run_action = matches!(step.action, TaskAction::FullThrottle);
+        if self.units[target_idx].alive && !demo.task_done {
+            let shots_before = self.units[owner_idx]
+                .combat
+                .as_ref()
+                .map_or(0, |c| c.beam_shots);
+            if shots_before > 0 {
+                // 已发射：继续推进既有 0x1002 切片的飞行/命中计时（每 tick 一次，直到目标阵亡）。
+                let _ = self.step_beam_unit(owner_idx, target_idx, dt);
+            } else if attack_run_action {
+                // 尚未发射：只在状态 2 动作帧（47E0B0 + 4847C0 位置）尝试；切片内部按真实距离门决定是否出膛。
+                demo.bridge_calls += 1;
+                let dx = self.units[target_idx].pos[0] - self.units[owner_idx].pos[0];
+                let dy = self.units[target_idx].pos[1] - self.units[owner_idx].pos[1];
+                let dz = self.units[target_idx].pos[2] - self.units[owner_idx].pos[2];
+                let dist_now = (dx * dx + dy * dy + dz * dz).sqrt();
+                let _ = self.step_beam_unit(owner_idx, target_idx, dt);
+                let shots_after = self.units[owner_idx]
+                    .combat
+                    .as_ref()
+                    .map_or(0, |c| c.beam_shots);
+                if shots_after > 0 {
+                    demo.bridge_fired_at = Some(self.battle_elapsed);
+                    let msg = format!(
+                        "[SLG-DEMO t={:.2}s f={}] debug bridge：状态2 ATTACK-RUN 动作帧内显式调用既有 0x1002 特殊束切片 step_beam_unit（451E30 真实距离门：直线距离 {:.1} ∈ (1000,4000)）；\
+                         这是 debug bridge 到特殊束路径，**非普通武器链** 4847C0→479090→47950/479B50，也非 489E50 的自然结果；只发一次（此后每 tick 继续调 step_beam_unit 推进切片自身的束飞行/命中计时直到目标阵亡），伤害/计时按既有切片（不新增/不改公式）",
+                        self.battle_elapsed, demo.frames, dist_now
+                    );
+                    println!("[SLG] {msg}");
+                    self.push_log(msg);
+                }
+            }
+        }
+        // 目标阵亡时刻（0x1002 命中击毁）记录。
+        if !self.units[target_idx].alive && demo.target_died_at.is_none() {
+            demo.target_died_at = Some(self.battle_elapsed);
+            let msg = format!(
+                "[SLG-MOVE t={:.2}s f={}] MU201 目标已被 0x1002 光束切片击毁（alive=false, hp={}）；下一 tick 489E50 将走目标失效→47E170/return 1",
+                self.battle_elapsed, demo.frames, self.units[target_idx].hp
+            );
+            println!("[SLG] {msg}");
+            self.push_log(msg);
+        }
+        // 收尾夹具（仅 debug 演示；不改默认局）：目标阵亡后等爆炸演完（或安全上限）→ 把受保护单位
+        // MU103 置阵亡，让既有 M1 占位 judge 自然判 code 7 → GameOver，给本 debug 路线确定 outcome。
+        if !demo.finish_done {
+            let since_death = demo
+                .target_died_at
+                .map(|t| self.battle_elapsed - t)
+                .unwrap_or(-1.0);
+            let due = since_death >= M2APPROACH_FINISH_DELAY
+                || self.battle_elapsed >= M2APPROACH_SAFETY_FINISH;
+            if due {
+                demo.finish_done = true;
+                let msg = if let Some(m) = self
+                    .units
+                    .iter_mut()
+                    .find(|u| u.mu_id == "MU103" && u.alive)
+                {
+                    let old = m.hp;
+                    m.hp = 0;
+                    m.alive = false;
+                    format!(
+                        "[SLG-DEMO t={:.2}s f={}] m2approach 收尾夹具（仅 debug 演示；不改默认局）：受保护单位 MU103 HP {}→0/阵亡 → 既有 M1 占位 judge 自然判负 code=7 → GameOver（原版此时并无此效果；只为给本 debug 路线确定 outcome）",
+                        self.battle_elapsed, demo.frames, old
+                    )
+                } else {
+                    format!(
+                        "[SLG-DEMO t={:.2}s f={}] m2approach 收尾夹具到点但找不到存活 MU103（无法触发 code 7）",
+                        self.battle_elapsed, demo.frames
+                    )
+                };
+                println!("[SLG] {msg}");
+                self.push_log(msg);
+            }
+        }
+        // 轨迹摘要日志（每 30 tick ≈ 0.5s）。
+        if demo.frames >= demo.next_trace {
+            while demo.next_trace <= demo.frames {
+                demo.next_trace += M2APPROACH_TRACE_EVERY;
+            }
+            let f = demo.unit.forward();
+            let to = [
+                demo.target_pos[0] - demo.unit.pos[0],
+                demo.target_pos[1] - demo.unit.pos[1],
+                demo.target_pos[2] - demo.unit.pos[2],
+            ];
+            let theta_deg = theta_between(f, to).to_degrees();
+            let msg = format!(
+                "[SLG-MOVE t={:.2}s f={}] state={} {} | s={:.2} accel={:+.0} s∈[{:.0},{:.0}] | F=({:.3},{:.3},{:.3}) P=({:.1},{:.1},{:.1}) | dist={:.1} θ={:.1}° fuel={} | 交接 state1={} state2={} bridge_calls={}",
+                self.battle_elapsed,
+                demo.frames,
+                demo.task.state.code(),
+                demo.task.state.label(),
+                demo.unit.s,
+                demo.unit.accel,
+                demo.unit.s_min,
+                demo.unit.s_max,
+                f[0],
+                f[1],
+                f[2],
+                demo.unit.pos[0],
+                demo.unit.pos[1],
+                demo.unit.pos[2],
+                demo.task.dist,
+                theta_deg,
+                demo.unit.fuel,
+                demo.handoff_frames_state1,
+                demo.handoff_frames_state2,
+                demo.bridge_calls
+            );
+            println!("[SLG] {msg}");
+            self.push_log(msg);
+        }
+        self.debug_m2approach = Some(demo);
+    }
+
+    /// docs/227（仅 debug-tools）：m2approach 观测快照（无 m2approach 时 None；默认局不变）。
+    #[cfg(feature = "debug-tools")]
+    pub fn debug_m2approach_snapshot(&self) -> Option<M2ApproachSnapshot> {
+        let d = self.debug_m2approach.as_ref()?;
+        let unit = &self.units[d.owner_idx];
+        let f = d.unit.forward();
+        let to = [
+            d.target_pos[0] - d.unit.pos[0],
+            d.target_pos[1] - d.unit.pos[1],
+            d.target_pos[2] - d.unit.pos[2],
+        ];
+        Some(M2ApproachSnapshot {
+            frames: d.frames,
+            task_state: d.task.state.code(),
+            task_done: d.task_done,
+            dist: d.task.dist,
+            pos: d.unit.pos,
+            forward: f,
+            speed: d.unit.s,
+            accel: d.unit.accel,
+            theta_deg: theta_between(f, to).to_degrees(),
+            target_alive: unit.alive && self.units[d.target_idx].alive,
+            target_pos: d.target_pos,
+            bridge_fired: d.bridge_fired_at.is_some(),
+            bridge_fired_age: d.bridge_fired_at.map(|t| (self.battle_elapsed - t).max(0.0)),
+            beam_shots: unit.combat.as_ref().map_or(0, |c| c.beam_shots),
+            target_died_age: d
+                .target_died_at
+                .map(|t| (self.battle_elapsed - t).max(0.0)),
+            battle_elapsed: self.battle_elapsed,
+            state1_entered_frame: d.state1_entered_frame,
+            state2_entered_frame: d.state2_entered_frame,
+            finish_done: d.finish_done,
+        })
+    }
+
+    /// docs/227（仅 debug-tools）：m2approach 画面横幅的动态状态行（render.rs 叠在 3D 之上）；
+    /// 未启用 m2approach 时 None（默认局画面逐字节不变）。
+    #[cfg(feature = "debug-tools")]
+    pub(crate) fn debug_m2approach_hud_line(&self) -> Option<String> {
+        let d = self.debug_m2approach.as_ref()?;
+        Some(format!(
+            "state {} {} s={:.0} a={:+.0} dist={:.0} P=({:.0},{:.0},{:.0})",
+            d.task.state.code(),
+            d.task.state.label(),
+            d.unit.s,
+            d.unit.accel,
+            d.task.dist,
+            d.unit.pos[0],
+            d.unit.pos[1],
+            d.unit.pos[2],
+        ))
+    }
+
+    /// docs/227（仅 debug-tools）：m2approach 轨迹摘要（真机运行结束由 debug 沙箱打印）。
+    #[cfg(feature = "debug-tools")]
+    pub fn debug_m2approach_summary(&self) -> Option<String> {
+        let d = self.debug_m2approach.as_ref()?;
+        let u = &d.unit;
+        let f = u.forward();
+        Some(format!(
+            "[SLG-MOVE-SUMMARY] m2approach：ticks={} (≈{:.2}s) 初始AU距离={:.2} → 最终 task+64 dist={:.2}；task state={} {} task_done={}；\
+             s={:.2} accel={:+.0} F=({:.4},{:.4},{:.4}) P=({:.2},{:.2},{:.2}) prev=({:.2},{:.2},{:.2})；\
+             min_dist={:.2} max_s={:.2} fuel={} odometer={:.2}；进入状态1 f={:?} t={:?}，状态2 f={:?} t={:?}；\
+             武器交接点帧数 state1={} state2={}；bridge_calls={} bridge_fired_at={:?} beam_shots={}；\
+             目标阵亡 t={:?}；finish_done={}；边界=无避碰单舰真实移动子集（省略47CBA0避碰/433440路径/47C9E0滚转/喊话/普通武器链），非默认局/非完整1:1",
+            d.frames, d.frames as f32 / 60.0, d.initial_dist, d.task.dist, d.task.state.code(), d.task.state.label(), d.task_done,
+            u.s, u.accel, f[0], f[1], f[2], u.pos[0], u.pos[1], u.pos[2], u.prev_pos[0], u.prev_pos[1], u.prev_pos[2],
+            d.min_dist, d.max_s, u.fuel, u.odometer, d.state1_entered_frame, d.state1_entered_at, d.state2_entered_frame, d.state2_entered_at,
+            d.handoff_frames_state1, d.handoff_frames_state2, d.bridge_calls, d.bridge_fired_at,
+            self.units[d.owner_idx].combat.as_ref().map_or(0, |c| c.beam_shots),
+            d.target_died_at, d.finish_done
+        ))
+    }
+
+    /// docs/227（仅 debug-tools）：m2approach 演示是否启用（测试/诊断用；默认局恒 false）。
+    #[cfg(feature = "debug-tools")]
+    pub fn m2approach_demo_enabled(&self) -> bool {
+        self.debug_m2approach.is_some()
+    }
+
     /// 仅 `--debug slg --camera cam2`：让真实 3D 首次加载时用 cam2 初值调试相机
     /// （docs/182 §6.2；不是原版首帧路径，只用于查看场景背景/小行星）。
     #[cfg(feature = "debug-tools")]
@@ -2894,6 +3587,28 @@ pub fn debug_rat_sp_full(&mut self) {
         }
         // 直接调用（测试/集成）也视为「收到第一条指令」：放行 `tick`。
         self.awaiting_order = false;
+        // docs/227（仅 debug-tools）：`--cam-script m2approach` 的 debug 注入确认：只让已建立的
+        // 489E50 任务（MU101→MU201）开始随 tick 运行；**不**给其它单位下攻击令，也**不**进入
+        // M1 占位开火/伤害（其它单位保持默认待机/静止）。默认局/其它脚本 debug_m2approach 恒 None。
+        #[cfg(feature = "debug-tools")]
+        if self.debug_m2approach.is_some() {
+            let first = match self.debug_m2approach.as_mut() {
+                Some(d) => {
+                    let f = !d.command_logged;
+                    d.command_logged = true;
+                    f
+                }
+                None => false,
+            };
+            if first {
+                let line = "[SLG-DEMO] m2approach：收到确认（auto confirm）→ debug 注入的 489E50 任务启动（MU101→MU201，状态0 APPROACH，task+8 起算）；\
+                            不给其它单位下攻击令、不进入 M1 占位开火/伤害（其余单位保持默认/静止）；非默认局、非完整 1:1"
+                    .to_owned();
+                println!("[SLG] {line}");
+                self.push_log(line);
+            }
+            return;
+        }
         // docs/222（仅 debug-tools）：`--cam-script m2battle` 多舰 0x1002 切片演示 ——
         // 6 个白名单 AW 各自攻击固定独立目标（不是原版多舰 AI/目标分配，也不改默认全军攻击分配）。
         #[cfg(feature = "debug-tools")]

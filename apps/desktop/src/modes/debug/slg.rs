@@ -31,7 +31,7 @@ use rt_gfx::{App, InputEvent, Renderer, SpriteDraw};
 use super::{scan, value, DebugCmd};
 use crate::assets_source::Assets;
 use crate::audio::slg_sfx::SlgSfx;
-use crate::modes::slg::{SlgOutcome, SlgResultSoa, SlgScene, SlgSfxEvent};
+use crate::modes::slg::{M2ApproachSnapshot, SlgOutcome, SlgResultSoa, SlgScene, SlgSfxEvent};
 #[cfg(feature = "debug-tools")]
 use crate::modes::slg::{M2BATTLE_FINISH_AT, M2BATTLE_PAIRS};
 use crate::modes::slg_result::SlgResultScene;
@@ -286,6 +286,115 @@ fn m2battle_due(
     out
 }
 
+/// docs/227：`--cam-script m2approach`（仅 debug-tools）的 8 张额外关键时刻截图
+/// （既有 5 张照旧生成；这 8 张只在该脚本下多存）。文件名 `slg_<payload>_m2approach_*.png`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum M2ApproachShot {
+    /// 01：任务启动后第 1 tick（s_old=0 → 位置仍在初始 au 帧 GA002；MU101 追尾近景）。
+    Start,
+    /// 02：状态0 APPROACH 途中（dist≤12000；MU101 已明显离开出生点；追尾近景）。
+    ApproachMid,
+    /// 03：即将进入 far 阈值前（状态0 且 dist≤4300；双舰自动取景）。
+    NearFar,
+    /// 04：状态1 TRANSITION（dist<4000；双舰取景）。
+    State1,
+    /// 05：状态1 备用档中段（dist≤2200；双舰靠近中）。
+    MidSpare,
+    /// 06：状态2 ATTACK-RUN（dist<800；47E0B0 直飞，owner+1184=1）。
+    State2,
+    /// 07：debug bridge 0x1002 束飞行中（发射后 ≥1.5s；两舰取景可见光束）。
+    BridgeBeam,
+    /// 08：MU201 被击毁后（阵亡 ≥0.35s；击毁爆炸可见）。
+    TargetKilled,
+}
+
+impl M2ApproachShot {
+    const COUNT: usize = 8;
+    const ALL: [M2ApproachShot; Self::COUNT] = [
+        M2ApproachShot::Start,
+        M2ApproachShot::ApproachMid,
+        M2ApproachShot::NearFar,
+        M2ApproachShot::State1,
+        M2ApproachShot::MidSpare,
+        M2ApproachShot::State2,
+        M2ApproachShot::BridgeBeam,
+        M2ApproachShot::TargetKilled,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Start => 0,
+            Self::ApproachMid => 1,
+            Self::NearFar => 2,
+            Self::State1 => 3,
+            Self::MidSpare => 4,
+            Self::State2 => 5,
+            Self::BridgeBeam => 6,
+            Self::TargetKilled => 7,
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Start => "01_start",
+            Self::ApproachMid => "02_approach_mid",
+            Self::NearFar => "03_near_far",
+            Self::State1 => "04_state1",
+            Self::MidSpare => "05_mid_spare",
+            Self::State2 => "06_state2",
+            Self::BridgeBeam => "07_bridge_beam",
+            Self::TargetKilled => "08_target_killed",
+        }
+    }
+
+    /// 额外截图文件名：`slg_0111_m2approach_01_start.png` …（既有 5 张命名不动）。
+    fn file(self, payload: u16) -> String {
+        format!("slg_{payload:04x}_m2approach_{}.png", self.suffix())
+    }
+}
+
+/// 返回本帧新到时的 `m2approach` 额外截图（按 `ALL` 顺序）。条件 = **真实任务/移动状态**
+/// （不是帧号拍脑袋）：每项一旦满足就持续为真（`pending_shot` 被既有 5 张占用时入队等下一帧，不丢图）。
+fn m2approach_due(
+    done: &[bool; M2ApproachShot::COUNT],
+    snap: Option<M2ApproachSnapshot>,
+) -> Vec<M2ApproachShot> {
+    let Some(s) = snap else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (i, shot) in M2ApproachShot::ALL.into_iter().enumerate() {
+        if done[i] {
+            continue;
+        }
+        let due = match shot {
+            M2ApproachShot::Start => s.frames >= 1,
+            M2ApproachShot::ApproachMid => s.task_state == 0 && s.frames > 1 && s.dist <= 12000.0,
+            // frames==0（setup 当帧、任务尚未 tick，dist 还是 0）不得误判成“已接近”！
+            M2ApproachShot::NearFar => s.frames > 0 && s.task_state == 0 && s.dist <= 4300.0,
+            M2ApproachShot::State1 => {
+                s.task_state == 1
+                    && s.state1_entered_frame
+                        .map_or(false, |f| s.frames >= f + 6)
+            }
+            M2ApproachShot::MidSpare => s.frames > 0 && s.task_state == 1 && s.dist <= 2200.0,
+            M2ApproachShot::State2 => {
+                s.task_state == 2
+                    && s.state2_entered_frame
+                        .map_or(false, |f| s.frames >= f + 2)
+            }
+            M2ApproachShot::BridgeBeam => {
+                s.bridge_fired && s.bridge_fired_age.map_or(false, |a| a >= 1.5)
+            }
+            M2ApproachShot::TargetKilled => s.target_died_age.map_or(false, |a| a >= 0.35),
+        };
+        if due {
+            out.push(shot);
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutoInput {
     Confirm,
@@ -416,8 +525,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" | "m2watch" | "m2battle" => low,
-            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/none，拿到 {raw:?}")),
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" | "m2watch" | "m2battle" | "m2approach" => low,
+            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/none，拿到 {raw:?}")),
             }
         }
     };
@@ -481,8 +590,9 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "horizon" => "horizon",
         "m2watch" => "m2watch",
         "m2battle" => "m2battle",
+        "m2approach" => "m2approach",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
@@ -540,6 +650,10 @@ struct Sandbox {
     m2battle_done: [bool; M2BattleShot::COUNT],
     /// docs/222：`m2battle` 额外截图队列（`pending_shot` 占用时在此等待，不丢图、不改既有图时序）。
     m2battle_queue: VecDeque<M2BattleShot>,
+    /// docs/227：`--cam-script m2approach` 的 8 张额外截图是否已入队（见 [`M2ApproachShot`]）。
+    m2approach_done: [bool; M2ApproachShot::COUNT],
+    /// docs/227：`m2approach` 额外截图队列（`pending_shot` 占用时在此等待，不丢图、不改既有图时序）。
+    m2approach_queue: VecDeque<M2ApproachShot>,
     phase: Phase,
     scene: Option<SlgScene>,
     /// 真实 0x1002 战斗音效（SE21 命中音 / SE20 静默日志）：**首次 drain 到真实事件时才打开**；
@@ -596,6 +710,8 @@ impl Sandbox {
             m2watch_queue: VecDeque::new(),
             m2battle_done: [false; M2BattleShot::COUNT],
             m2battle_queue: VecDeque::new(),
+            m2approach_done: [false; M2ApproachShot::COUNT],
+            m2approach_queue: VecDeque::new(),
             phase: Phase::Slg,
             scene: None,
             sfx: None,
@@ -644,6 +760,8 @@ impl Sandbox {
             m2watch_queue: VecDeque::new(),
             m2battle_done: [false; M2BattleShot::COUNT],
             m2battle_queue: VecDeque::new(),
+            m2approach_done: [false; M2ApproachShot::COUNT],
+            m2approach_queue: VecDeque::new(),
             phase: Phase::Done,
             scene: None,
             sfx: None,
@@ -766,6 +884,13 @@ impl Sandbox {
                 if let Some(shot) = self.m2battle_queue.pop_front() {
                     let name = shot.file(self.payload);
                     println!("[slg-sandbox] m2battle 额外截图 → {name}");
+                    self.request_shot(renderer, name);
+                }
+            }
+            "m2approach" => {
+                if let Some(shot) = self.m2approach_queue.pop_front() {
+                    let name = shot.file(self.payload);
+                    println!("[slg-sandbox] m2approach 额外截图 → {name}");
                     self.request_shot(renderer, name);
                 }
             }
@@ -1008,6 +1133,17 @@ impl Sandbox {
                                 scene.debug_m2battle_view();
                             }
                         }
+                        "m2approach" => {
+                            // docs/227：单舰无避碰真实移动子集（仅 debug-tools / 仅 0x0111）。先建立
+                            // debug 注入任务（MU101→MU201，从 au 帧出生世界矩阵起跑真实 489E50 状态机 +
+                            // 47DBB0/E0B0/E170 + 455C20 普通分支），再设初始观测机位（追踪 MU101 近景）；
+                            // 不注入 InputEvent，后续仍由既有自动 Confirm（frame 4）进入 issue_all_attack
+                            // 的 m2approach 分支（只确认任务启动，不下 M1 全军攻击令/不进入占位战斗）。
+                            if let Some(scene) = self.scene.as_mut() {
+                                scene.debug_m2approach_setup();
+                                scene.debug_m2approach_view();
+                            }
+                        }
                         _ => {}
                     }
                     println!(
@@ -1137,6 +1273,35 @@ impl Sandbox {
                             shot.suffix()
                         );
                         self.m2battle_queue.push_back(shot);
+                    }
+                    self.extra_pump(renderer);
+                }
+                // docs/227：`--cam-script m2approach` 的八个额外关键时刻（真实任务状态/距离 + 0x1002
+                // 事件触发；不是固定帧号）。同样放在既有截图请求之后：既有 5 张/其它脚本时序不变。
+                if self.cam_script == "m2approach" {
+                    let snap = self
+                        .scene
+                        .as_ref()
+                        .and_then(|s| s.debug_m2approach_snapshot());
+                    for shot in m2approach_due(&self.m2approach_done, snap.clone()) {
+                        self.m2approach_done[shot.index()] = true;
+                        if let Some(s) = snap.as_ref() {
+                            println!(
+                                "[slg-sandbox] m2approach 时点 {}：ticks={} state={} dist={:.1} s={:.2} P=({:.1},{:.1},{:.1}) elapsed={:.3}s bridge_fired={} beam_shots={}（入队）",
+                                shot.suffix(),
+                                s.frames,
+                                s.task_state,
+                                s.dist,
+                                s.speed,
+                                s.pos[0],
+                                s.pos[1],
+                                s.pos[2],
+                                s.battle_elapsed,
+                                s.bridge_fired,
+                                s.beam_shots
+                            );
+                        }
+                        self.m2approach_queue.push_back(shot);
                     }
                     self.extra_pump(renderer);
                 }
@@ -1358,6 +1523,14 @@ fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u6
         eprintln!("[slg-sandbox] FAIL: on_ready 未建立状态");
         return ExitCode::FAILURE;
     };
+    // docs/227：`--cam-script m2approach` 的最终轨迹摘要（未启用该脚本时 None → 不打印）。
+    if let Some(summary) = sb
+        .scene
+        .as_ref()
+        .and_then(|s| s.debug_m2approach_summary())
+    {
+        println!("{summary}");
+    }
     let verdict = sb.verdict();
     let outcome = sb.outcome;
     let frames = sb.frame;
@@ -1755,5 +1928,179 @@ mod tests {
         let plans: Vec<SfxTickPlan> = seq.iter().map(|e| plan_sfx_tick(e)).collect();
         assert_eq!(plans.iter().filter(|p| p.hit).count(), 2, "槽 0/槽 1 命中各一次 play_hit");
         assert_eq!(plans.iter().filter(|p| p.start).count(), 2, "槽 0/槽 1 发射各一次 play_start");
+    }
+
+    // ---- docs/227：`--cam-script m2approach`（单舰无避碰真实移动子集） ----
+
+    fn approach_snap() -> M2ApproachSnapshot {
+        M2ApproachSnapshot {
+            frames: 1,
+            task_state: 0,
+            task_done: false,
+            dist: 19043.37,
+            pos: [2800.0, 600.0, -6800.0],
+            forward: [-0.069757, 0.0, -0.997564],
+            speed: 0.0,
+            accel: -200.0,
+            theta_deg: 128.0,
+            target_alive: true,
+            target_pos: [-11300.0, 600.0, 6000.0],
+            bridge_fired: false,
+            bridge_fired_age: None,
+            beam_shots: 0,
+            target_died_age: None,
+            battle_elapsed: 1.0 / 60.0,
+            state1_entered_frame: None,
+            state2_entered_frame: None,
+            finish_done: false,
+        }
+    }
+
+    #[test]
+    fn m2approach_cam_script_parses_and_shot_names() {
+        for raw in ["m2approach", "M2Approach", "  M2APPROACH  "] {
+            let args: Vec<String> = ["--cam-script", raw].iter().map(|s| s.to_string()).collect();
+            match parse(&args).unwrap() {
+                DebugCmd::SlgSandbox { cam_script, .. } => assert_eq!(cam_script, "m2approach"),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let bad: Vec<String> = ["--cam-script", "m2approach2"].iter().map(|s| s.to_string()).collect();
+        let err = parse(&bad).unwrap_err();
+        assert!(
+            err.contains("m2approach") && err.contains("m2approach2"),
+            "错误文案应列 m2approach：{err}"
+        );
+        // 既有脚本不被吞。
+        for (raw, want) in [("m2watch", "m2watch"), ("m2battle", "m2battle"), ("beamtest", "beamtest")] {
+            let args: Vec<String> = ["--cam-script", raw].iter().map(|s| s.to_string()).collect();
+            match parse(&args).unwrap() {
+                DebugCmd::SlgSandbox { cam_script, .. } => assert_eq!(cam_script, want),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        // 8 张额外截图文件名（既有 5 张与 m2watch/m2battle 命名不动、互不冲突）。
+        let want = [
+            "slg_0111_m2approach_01_start.png",
+            "slg_0111_m2approach_02_approach_mid.png",
+            "slg_0111_m2approach_03_near_far.png",
+            "slg_0111_m2approach_04_state1.png",
+            "slg_0111_m2approach_05_mid_spare.png",
+            "slg_0111_m2approach_06_state2.png",
+            "slg_0111_m2approach_07_bridge_beam.png",
+            "slg_0111_m2approach_08_target_killed.png",
+        ];
+        assert_eq!(M2ApproachShot::COUNT, 8);
+        for (i, s) in M2ApproachShot::ALL.into_iter().enumerate() {
+            assert_eq!(s.index(), i);
+            assert_eq!(s.file(0x0111), want[i]);
+        }
+        let names: std::collections::BTreeSet<String> =
+            M2ApproachShot::ALL.iter().map(|s| s.file(0x0111)).collect();
+        assert_eq!(names.len(), M2ApproachShot::COUNT);
+        for s in M2ApproachShot::ALL {
+            assert!(!s.file(0x0111).starts_with("slg_0111_01"), "不与旧 5 张冲突");
+            assert_ne!(s.file(0x0111), M2WatchShot::Launch.file(0x0111));
+            assert_ne!(s.file(0x0111), M2BattleShot::Launch.file(0x0111));
+        }
+    }
+
+    #[test]
+    fn m2approach_due_follows_real_task_state_distance_and_events() {
+        let none = [false; M2ApproachShot::COUNT];
+        assert!(m2approach_due(&none, None).is_empty(), "未启用 m2approach → 不截");
+        // 01 Start：任务至少跑过 1 tick（首 tick s_old=0 → 位置仍在初始 au 帧）。
+        let mut s = approach_snap();
+        s.frames = 0;
+        assert!(m2approach_due(&none, Some(s.clone())).is_empty(), "frames=0 不截 Start");
+        s.frames = 1;
+        assert_eq!(m2approach_due(&none, Some(s.clone())), vec![M2ApproachShot::Start]);
+        let mut done = none;
+        done[M2ApproachShot::Start.index()] = true;
+        // 02 ApproachMid：只在状态 0 且 dist≤12000 才截（19043→12000）。
+        s.frames = 2;
+        assert!(m2approach_due(&done, Some(s.clone())).is_empty(), "dist=19043 不截途中");
+        s.dist = 12001.0;
+        assert!(m2approach_due(&done, Some(s.clone())).is_empty());
+        s.dist = 12000.0;
+        assert_eq!(m2approach_due(&done, Some(s.clone())), vec![M2ApproachShot::ApproachMid]);
+        done[M2ApproachShot::ApproachMid.index()] = true;
+        // 03 NearFar：只在状态 0 且 dist≤4300 才截。
+        assert!(m2approach_due(&done, Some(s.clone())).is_empty(), "dist=12000 不截 NearFar");
+        s.dist = 4301.0;
+        assert!(m2approach_due(&done, Some(s.clone())).is_empty());
+        s.dist = 4300.0;
+        assert_eq!(m2approach_due(&done, Some(s.clone())), vec![M2ApproachShot::NearFar]);
+        done[M2ApproachShot::NearFar.index()] = true;
+        // 04 State1：必须 task_state==1 且进入后 ≥6 tick（0.1s 节拍后画面稳定）；dist 已 <4000。
+        s.task_state = 1;
+        s.dist = 3984.0;
+        s.state1_entered_frame = Some(100);
+        s.frames = 105;
+        assert!(m2approach_due(&done, Some(s.clone())).is_empty(), "进入状态1仅 5 tick 不截");
+        s.frames = 106;
+        assert_eq!(m2approach_due(&done, Some(s.clone())), vec![M2ApproachShot::State1]);
+        done[M2ApproachShot::State1.index()] = true;
+        // 05 MidSpare：状态 1 且 dist≤2200。
+        s.dist = 2201.0;
+        assert!(m2approach_due(&done, Some(s.clone())).is_empty());
+        s.dist = 2200.0;
+        assert_eq!(m2approach_due(&done, Some(s.clone())), vec![M2ApproachShot::MidSpare]);
+        done[M2ApproachShot::MidSpare.index()] = true;
+        // 06 State2：必须 task_state==2 且进入后 ≥2 tick（迁移当帧仍走状态1动作）。
+        s.task_state = 2;
+        s.state2_entered_frame = Some(200);
+        s.frames = 201;
+        s.dist = 782.0;
+        assert!(m2approach_due(&done, Some(s.clone())).is_empty(), "状态2 迁移后第 1 tick 不截");
+        s.frames = 202;
+        assert_eq!(m2approach_due(&done, Some(s.clone())), vec![M2ApproachShot::State2]);
+        done[M2ApproachShot::State2.index()] = true;
+        // 07 BridgeBeam：必须真的从 debug bridge 发过 0x1002 束且飞行 age≥1.5s。
+        s.bridge_fired_age = Some(1.4);
+        assert!(m2approach_due(&done, Some(s.clone())).is_empty(), "未 fired 不截");
+        s.bridge_fired = true;
+        s.bridge_fired_age = Some(1.49);
+        assert!(m2approach_due(&done, Some(s.clone())).is_empty(), "age<1.5 不截");
+        s.bridge_fired_age = Some(1.5);
+        assert_eq!(m2approach_due(&done, Some(s.clone())), vec![M2ApproachShot::BridgeBeam]);
+        done[M2ApproachShot::BridgeBeam.index()] = true;
+        // 08 TargetKilled：必须目标真的阵亡且 age≥0.35s。
+        s.target_alive = false;
+        s.target_died_age = Some(0.34);
+        assert!(m2approach_due(&done, Some(s.clone())).is_empty());
+        s.target_died_age = Some(0.35);
+        assert_eq!(m2approach_due(&done, Some(s.clone())), vec![M2ApproachShot::TargetKilled]);
+        done[M2ApproachShot::TargetKilled.index()] = true;
+        assert!(m2approach_due(&done, Some(s)).is_empty(), "8 项都截过后不再触发");
+        // 快照只能处于一个状态：按真实推进依次检查各状态的入队顺序（同帧多个 due 时按 ALL 顺序）。
+        s = approach_snap();
+        s.frames = 400;
+        s.dist = 4200.0; // 状态0 途中：Start/ApproachMid/NearFar
+        assert_eq!(
+            m2approach_due(&none, Some(s.clone())),
+            vec![M2ApproachShot::Start, M2ApproachShot::ApproachMid, M2ApproachShot::NearFar]
+        );
+        s.task_state = 1; // 状态1：State1/MidSpare
+        s.dist = 2100.0;
+        s.state1_entered_frame = Some(100);
+        s.frames = 400;
+        let mut done_start = none;
+        done_start[M2ApproachShot::Start.index()] = true;
+        assert_eq!(
+            m2approach_due(&done_start, Some(s.clone())),
+            vec![M2ApproachShot::State1, M2ApproachShot::MidSpare]
+        );
+        s.task_state = 2; // 状态2 + bridge + 目标阵亡：State2/BridgeBeam/TargetKilled
+        s.dist = 500.0;
+        s.state2_entered_frame = Some(200);
+        s.bridge_fired = true;
+        s.bridge_fired_age = Some(2.0);
+        s.target_died_age = Some(1.0);
+        s.beam_shots = 1;
+        assert_eq!(
+            m2approach_due(&done_start, Some(s)),
+            vec![M2ApproachShot::State2, M2ApproachShot::BridgeBeam, M2ApproachShot::TargetKilled]
+        );
     }
 }
