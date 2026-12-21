@@ -455,6 +455,20 @@ pub(super) const FX_WE202_HIT_LIFETIME: f32 = 2.41;
 /// 枪口加法亮度乘子（真实尺度 base_scale=1.0，不做展示归一）。
 const FX_WE202_MUZZLE_TINT: f32 = 1.0;
 
+/// docs/238：WE202 槽3 真实弹体（weapon 表 `#4 = oe403A.mox`；docs/236 §7.3）。
+/// `oe403A.mox [Mesh] Num=4` → `oe403A_0..3.x`。按既有结论 docs/181 §2.1（`[Mesh] #0..#N` 是同一
+/// 模型的 LOD 档，**不是**应叠加的部件）：本次只画 **LOD0 = `oe403A_0.x`**（最高细节；`_1/_2` 为
+/// LOD1/2 不叠加；`_3.x` 是 16B 空 xof 头 = 空 LOD3）。LOD0 含 2 part / 672 展开顶点 / 224 三角，
+/// 贴图 `oe403U00.bmp` 128×128；几何 x/y∈[−3,3]、z∈[−5.8185, 25.050]（真实世界单位）。
+/// `[Mesh] #Frame = oe403A_frame.x`（SCENE_ROOT → oe403_Root_01 → { oe403 @ z=+9.9,
+/// oe403_nozzle_01 @ z=−7.1925 }；局部 +Z = 弹头方向，喷口在 −Z 后方）。
+/// **真实 3D 网格、普通不透明受光管线、真实尺度 1.0**——不是 billboard、不是合成几何。
+pub(super) const WE202_MISSILE_MOX: &str = "oe403A.mox";
+/// 真实资产尺度（模型单位 = 世界单位；LOD0 几何 z∈[−5.8185, 25.050]、x/y∈[−3, 3]）。不改世界尺度。
+pub(super) const WE202_MISSILE_SCALE: f32 = 1.0;
+/// LOD0 模型 AABB 沿局部 +Z 的中点（(25.050 + −5.8185)/2 = 9.6157；相机看点用，display-only）。
+pub(super) const WE202_MISSILE_CENTER_AHEAD: f32 = 9.6157;
+
 /// `m2watch` 观测机位候选 yaw（度）：优先原版 cam1 首帧的 125°（受光面），其次 90°/60°/45°；
 /// 选「两舰 AABB 并集完整入屏且所需距离最小」者（并列保留靠前）。docs/221。
 #[cfg(feature = "debug-tools")]
@@ -713,6 +727,21 @@ pub(super) enum We202FxKind {
     Hit,
 }
 
+/// docs/238：WE202 槽3 **真实弹体**一帧的可视输入（仅 debug `m2heavy`；由 `SlgScene` 直接读
+/// 活动 `We202Missile` 状态生成，纯只读，不改位置/朝向/物理/规则）。
+/// * `pos` = `We202Missile.pos`（本 tick 真实弹体世界位置；命中 tick 已是命中点且 `active=false`）；
+/// * `dir` = `We202Missile.dir`（本 tick 制导后的单位速度方向 = 弹体 +Z）；
+/// * `speed` / `age` / `born_frame` 仅诊断日志/测试一致性用，不参与定位。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct We202MissileState {
+    pub shot_id: u64,
+    pub pos: [f32; 3],
+    pub dir: [f32; 3],
+    pub speed: f32,
+    pub age: f32,
+    pub born_frame: u64,
+}
+
 /// docs/226：真实 `oe050A03.mox` 粒子系统 → **固定种子、静止多粒子、逐粒子独立年龄**的展示近似。
 ///
 /// A03 不是静态 `.x` 网格：`[Motion] Num=0`，而是 `[Particle]/[Emitter]/[Anim_0]/[Mesh] Tex`
@@ -959,6 +988,38 @@ fn fx_model_oriented_at(pos: [f32; 3], dir: [f32; 3], up: [f32; 3], scale: f32) 
             [pos[0], pos[1], pos[2], 1.0],
         ],
     }
+}
+
+/// docs/238：WE202 真实弹体的世界矩阵（纯函数，单测直接用）：
+/// 真实位置 `pos`（= `We202Missile.pos`）+ 真实速度方向 `dir`（局部 +Z → dir；局部 +Y 用
+/// 世界 Y 在垂直 dir 平面上的投影，退化方向由 `fx_model_oriented_at` 回退到 [1,0,0] /
+/// [0,0,1]，不产生 NaN），统一缩放 = 真实尺度 `WE202_MISSILE_SCALE = 1.0`。
+/// 几何原点/轴向来自 `oe403A_*` 真资产（尾部附近为原点，弹体沿 +Z 伸出约 25.4、尾端 −5.82）。
+fn we202_missile_world(pos: [f32; 3], dir: [f32; 3]) -> Mat4 {
+    fx_model_oriented_at(pos, dir, [0.0, 1.0, 0.0], WE202_MISSILE_SCALE)
+}
+
+/// docs/238：把本 tick 的**活动** WE202 导弹状态变成真实弹体 draw 计划（纯 CPU；每枚活动导弹 1 条，
+/// 多枚通用）。只读 `pos/dir`；非法/非有限输入跳过（不崩、不画错位置）。`model` = `fx_models`
+/// 中 `oe403A.mox` 的下标；发射/命中/到期/目标阵亡后的过滤由调用方 `We202Missile.active` 完成。
+fn we202_missile_plan(model: usize, states: &[We202MissileState]) -> Vec<FxDrawCpu> {
+    let mut out = Vec::new();
+    for st in states {
+        if !st.pos.iter().all(|v| v.is_finite()) || !st.dir.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        if !(st.age.is_finite() && st.age >= 0.0) {
+            continue;
+        }
+        out.push(FxDrawCpu {
+            model,
+            world: we202_missile_world(st.pos, st.dir),
+            // 普通不透明受光弹体：亮度乘子 1.0（材质 diffuse/灯照保持原值），不做加法发光。
+            tint: 1.0,
+            motion_t: None,
+        });
+    }
+    out
 }
 
 /// 宽景展示补偿（仅 `m2battle` 且 `fx_view_zoom != 1.0`）：把一条 effect draw 的网格缩放
@@ -1732,6 +1793,12 @@ pub(super) struct SlgReal3d {
     /// docs/237：最近一帧 WE202 CEffect（枪口 oe103A01 + 命中 oe050A）实际提交的 mesh draw 数。
     #[allow(dead_code)]
     pub(super) fx_we202_draws_last: usize,
+    /// docs/238：`fx_models` 中 WE202 真实弹体 `oe403A.mox` 的下标（= 旧 31 个之后的 31；仅
+    /// debug heavy 加载，默认/旧路线 = None → 不加载、不绘制、旧下标 0..30 不变）。
+    fx_we202_missile: Option<usize>,
+    /// docs/238：最近一帧真实弹体实际提交的 mesh draw 数（每个 part 计 1；一条活动导弹 = LOD0 的 2）。
+    #[allow(dead_code)]
+    pub(super) fx_we202_missile_draws_last: usize,
     /// docs/235：最近一帧 m2gunfight 的 WE200 击毁真实 `oe050A` 爆炸实际提交的 mesh draw 数
     /// （仅 `anchor_world=Some` 的 gunfight 条目；默认局/旧 0x1002 路径恒 0）。
     #[allow(dead_code)]
@@ -2119,6 +2186,186 @@ fn load_model(
         motion: None,
         skeleton: skeleton_used,
     })
+}
+
+/// docs/238：加载 WE202 真实弹体 `oe403A.mox` → 合并后的 `ModelCpu`（只读；不改任何 crates/fmt-x）。
+///
+/// 结构（只读核验见 docs/238 §2）：`[Mesh] Num=4` → `oe403A_0.x / _1.x / _2.x / _3.x`。按既有
+/// 结论 docs/181 §2.1 / docs/180（`[Mesh] #0..#N` = 同一模型的 LOD 档，不是应叠加的部件），**只取
+/// LOD0 = `oe403A_0.x`**（最高细节：2 part / 672 展开顶点 / 224 三角 / 贴图 `oe403U00.bmp` 128²）；
+/// `_1/_2` 为 LOD1/2（336/114 顶点细节件 + 不同贴图）不叠加，`_3.x` 是 16B 空 xof 头（空 LOD3）。
+/// `[Mesh] #Frame = oe403A_frame.x`：`fmt_x::load_static_x_with_skeleton` 先读骨架命名 Frame 世界
+/// 矩阵（`oe403`，平移 z=+9.9），再把 LOD0 局部几何挂到同名 Frame；骨架失败才回退该 mesh 自身的
+/// 静态 Frame 矩阵并记 warning。真实 BMP（`oe403U00.bmp`）经 `fmt_x::decode_bmp` 解码为 RGBA8
+/// （24bpp → alpha=255）缓存进 `textures`。材质：`lighting = [Description] Light != 0`（真实=1）、
+/// `additive = false`（普通不透明受光管线，**不是**黑底发光加法 FX）。
+fn load_we202_missile_model(
+    assets: &Assets,
+    textures: &mut HashMap<String, fmt_image::Surface>,
+    warnings: &mut Vec<String>,
+) -> Result<ModelCpu, String> {
+    let mox_bytes = assets
+        .read_path(WE202_MISSILE_MOX)
+        .map_err(|e| format!("读不到 {WE202_MISSILE_MOX}：{e}"))?;
+    let mox = fmt_x::parse_mox(&mox_bytes).map_err(|e| format!("解析 {WE202_MISSILE_MOX} 失败：{e}"))?;
+    if mox.mesh_names.is_empty() {
+        return Err(format!("{WE202_MISSILE_MOX} 的 [Mesh] 没有网格文件名（不是 3D 弹体模型）"));
+    }
+    let frame_bytes = match mox
+        .frame_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("NULL"))
+    {
+        Some(frame_file) => match assets.read_path(frame_file) {
+            Ok(b) => Some((frame_file.to_owned(), b)),
+            Err(e) => {
+                warnings.push(format!(
+                    "[SLG-WE202-MESH] 骨架 {frame_file} 读不到（各 mesh 回退自身静态 Frame 矩阵）：{e}"
+                ));
+                None
+            }
+        },
+        None => None,
+    };
+    let lighting = mox.description.light != 0;
+    let mut parts: Vec<PartCpu> = Vec::new();
+    let mut skeleton_used: Option<String> = None;
+    // docs/181 §2.1 / docs/180：`[Mesh] #0..#N` 是同一模型的 LOD 档（_0 最高细节 → _N 最低），
+    // **不是**应叠加的部件；本实现只画 LOD0（跟拍近景用最高细节；原版 LOD 距离阈值未实现）。
+    for mesh_file in mox.mesh_names.iter().take(1) {
+        let mesh_name = mesh_file.trim();
+        let x_bytes = match assets.read_path(mesh_name) {
+            Ok(b) => b,
+            Err(e) => {
+                warnings.push(format!("[SLG-WE202-MESH] {mesh_name} 读不到（跳过该 mesh）：{e}"));
+                continue;
+            }
+        };
+        let xm = match frame_bytes.as_ref() {
+            Some((frame_file, fb)) => match fmt_x::load_static_x_with_skeleton(&x_bytes, fb) {
+                Ok(m) => {
+                    skeleton_used.get_or_insert_with(|| frame_file.clone());
+                    m
+                }
+                Err(e) => {
+                    warnings.push(format!(
+                        "[SLG-WE202-MESH] {mesh_name} 按骨架 {frame_file} 摆放失败（回退静态）：{e}"
+                    ));
+                    fmt_x::load_static_x(&x_bytes).map_err(|e| format!("解析 {mesh_name} 失败：{e}"))?
+                }
+            },
+            None => fmt_x::load_static_x(&x_bytes).map_err(|e| format!("解析 {mesh_name} 失败：{e}"))?,
+        };
+        for (pi, part) in xm.parts.into_iter().enumerate() {
+            if part.positions.is_empty() || part.indices.is_empty() {
+                continue;
+            }
+            let n = part.positions.len();
+            if part.normals.len() != n || part.uvs.len() != n {
+                return Err(format!("{mesh_name}[{pi}] 顶点/法线/UV 数量不一致"));
+            }
+            let vertices: Vec<MeshVertex> = (0..n)
+                .map(|i| MeshVertex::new(part.positions[i], part.normals[i], part.uvs[i]))
+                .collect();
+            let texture_key = if let Some(tex) = &part.texture {
+                let key = tex.trim().to_ascii_lowercase();
+                if !textures.contains_key(&key) {
+                    match assets
+                        .read_path(tex)
+                        .map_err(|e| e.to_string())
+                        .and_then(|raw| fmt_x::decode_bmp(&raw).map_err(|e| e.to_string()))
+                    {
+                        Ok(bmp) => {
+                            textures.insert(
+                                key.clone(),
+                                fmt_image::Surface {
+                                    width: bmp.width,
+                                    height: bmp.height,
+                                    pixels: bmp.pixels,
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            warnings.push(format!(
+                                "[SLG-WE202-MESH] {mesh_name}[{pi}] 贴图 {tex} 不可用：{e}"
+                            ));
+                        }
+                    }
+                }
+                if textures.contains_key(&key) {
+                    Some(key)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            parts.push(PartCpu {
+                vertices,
+                indices: part.indices,
+                material: Material3d {
+                    diffuse: part.material.diffuse,
+                    emissive: part.material.emissive,
+                    specular: part.material.specular,
+                    ambient: [1.0, 1.0, 1.0],
+                    shininess: part.material.power,
+                    lighting,
+                    additive: false,
+                },
+                texture_key,
+            });
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!(
+            "{WE202_MISSILE_MOX} 的 {} 个 [Mesh] 都没有可绘制 part",
+            mox.mesh_names.len()
+        ));
+    }
+    Ok(ModelCpu {
+        parts,
+        motion: None,
+        skeleton: skeleton_used,
+    })
+}
+
+/// docs/238：把真实弹体模型追加到 `fx_models` 末尾（旧 0..30 下标/旧绘制严格不动）；返回
+/// (模型下标, 说明文本)。失败只记 warning 并返回 None（不画弹体、不伪造几何）。
+fn load_we202_missile_layer(
+    assets: &Assets,
+    fx_models: &mut Vec<ModelCpu>,
+    textures: &mut HashMap<String, fmt_image::Surface>,
+    warnings: &mut Vec<String>,
+) -> (Option<usize>, String) {
+    match load_we202_missile_model(assets, textures, warnings) {
+        Ok(m) => {
+            let n_parts = m.parts.len();
+            let verts: usize = m.parts.iter().map(|p| p.vertices.len()).sum();
+            let tris: usize = m.parts.iter().map(|p| p.indices.len() / 3).sum();
+            let mut texs: Vec<String> = Vec::new();
+            for p in &m.parts {
+                if let Some(k) = &p.texture_key {
+                    if !texs.contains(k) {
+                        texs.push(k.clone());
+                    }
+                }
+            }
+            let additive_parts = m.parts.iter().filter(|p| p.material.additive).count();
+            let lit_parts = m.parts.iter().filter(|p| p.material.lighting).count();
+            let idx = fx_models.len();
+            fx_models.push(m);
+            let note = format!(
+                "WE202 真实弹体 {WE202_MISSILE_MOX}（fx_models[{idx}]，追加在旧 {} 个之后、旧下标不变；[Mesh] Num=4 → oe403A_0..3.x 为同一模型的 LOD0..3，按 docs/181 §2.1 只画 LOD0=oe403A_0.x（_1/_2 为 LOD1/2 不叠加；_3 为 16B 空头）；[Mesh] #Frame=oe403A_frame.x 骨架（oe403 世界平移 z=+9.9；oe403_nozzle_01 z=−7.1925 为喷口命名帧，本次不画尾焰）；LOD0：{n_parts} parts / {verts} 展开顶点 / {tris} 三角；真实 BMP 贴图 {texs:?}（24bpp→RGBA8 alpha=255）；lighting={lit_parts}/{n_parts} additive={additive_parts}/{n_parts} → 普通不透明受光管线；真实尺度 base_scale=1.0，不改世界尺度；仅 debug m2heavy 对活动 We202Missile 绘制，位置=真实 pos、+Z→真实 dir）",
+                idx
+            );
+            (Some(idx), note)
+        }
+        Err(e) => (
+            None,
+            format!("WE202 真实弹体未加载（不绘制弹体、不伪造）：{e}"),
+        ),
+    }
 }
 
 /// 为刚加载的 FX 静态模型绑定真实 motion（docs/223）：读 `<mox 名>_motion_0.x` →
@@ -3221,7 +3468,27 @@ impl SlgReal3d {
         Self::load(&assets, payload, true)
     }
 
+    /// docs/238（仅 debug-tools）：debug `m2heavy` 的真实 3D + WE202 真实弹体模型
+    /// （`oe403A.mox`，追加在旧 fx_models 末尾）。默认/旧路线仍走 [`Self::load_default`]，
+    /// 不加载弹体、不改变任何旧下标/旧像素。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn load_default_heavy(payload: u16) -> Result<Self, String> {
+        let assets = Assets::open_default().map_err(|e| format!("Assets::open_default 失败：{e}"))?;
+        Self::load_with_missile(&assets, payload, false, true)
+    }
+
     pub(super) fn load(assets: &Assets, payload: u16, cam2_debug: bool) -> Result<Self, String> {
+        Self::load_with_missile(assets, payload, cam2_debug, false)
+    }
+
+    /// `load_missile=true` 才把 WE202 真实弹体 `oe403A.mox` 追加进 `fx_models`（仅 debug m2heavy；
+    /// 默认/旧路线/既有单测传 false → 与 docs/237 的 31 个 fx_models 完全一致）。
+    pub(super) fn load_with_missile(
+        assets: &Assets,
+        payload: u16,
+        cam2_debug: bool,
+        load_missile: bool,
+    ) -> Result<Self, String> {
         let table_name = match payload {
             0x0111 => "mp01_1_1.tbl",
             0x0121 => "mp01_2_1.tbl",
@@ -3740,6 +4007,18 @@ impl SlgReal3d {
         );
         fx_note.push('；');
         fx_note.push_str(&fx_we202_note);
+        // docs/238：WE202 真实弹体（仅 debug m2heavy loader 传 load_missile=true → 追加到末尾；
+        // 默认/旧路线不加载、不改变旧 31 个下标/旧绘制）。
+        let (fx_we202_missile, fx_we202_missile_note) = if load_missile {
+            load_we202_missile_layer(assets, &mut fx_models, &mut textures, &mut warnings)
+        } else {
+            (
+                None,
+                "WE202 真实弹体仅 debug m2heavy 加载（本路线不加载/不绘制弹体）".to_owned(),
+            )
+        };
+        fx_note.push('；');
+        fx_note.push_str(&fx_we202_missile_note);
 
         let unit_instances = instances.iter().filter(|i| !i.is_background).count();
         let draws = models.iter().map(|m| m.parts.len()).sum::<usize>();
@@ -3809,6 +4088,8 @@ impl SlgReal3d {
             fx_we200_draws_last: 0,
             fx_we202_muzzle,
             fx_we202_draws_last: 0,
+            fx_we202_missile,
+            fx_we202_missile_draws_last: 0,
             fx_gunfight_kill_draws_last: 0,
             fx_gpu_models: Vec::new(),
             fx_draws_last: 0,
@@ -4257,6 +4538,95 @@ impl SlgReal3d {
         let pitch = -fwd[1].asin();
         self.set_framing_cameras(yaw, pitch, dist, look);
         Some((eye, look, dist))
+    }
+
+    /// docs/238（仅 debug `m2heavy` 的 06 真实弹体跟拍）：围绕**当前时刻真实 `We202Missile` 位置**
+    /// 的侧后上方跟随近景（每 tick 由 `SlgScene::debug_m2approach_step` 用该 tick 的
+    /// `We202Missile.pos/dir` 重算 → 跟随真实飞行，弹体本身不被移动/缩放/改朝向）。
+    ///
+    /// * `center = pos + dir·center_ahead`：真实弹体 LOD0 AABB 沿 +Z 的中点（`oe403A_0.x` 几何
+    ///   z∈[−5.8185, 25.050]；`center_ahead = WE202_MISSILE_CENTER_AHEAD = 9.6157`），只用于相机看点；
+    /// * `eye = center − dir·back + right·side + up·lift`（`right = norm(up × dir)`）；
+    /// * 看点 `look = center + up·(dist·look_shift_per_depth)` → 弹体落在画面中心下方约
+    ///   `look_shift_per_depth·dist/(2·tan(fovY/2))·H` px（HUD 顶栏与底栏之间的安全区）；
+    /// * 真实资产尺度 1.0 不放大：FOV 30° 下侧后 ~104 单位处的 30.87 单位长 LOD0 弹体约占 ~245×55 px。
+    ///
+    /// 返回 `Some((eye, look, dist))`；非法/退化输入 → None（不改相机）。
+    #[cfg(feature = "debug-tools")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn debug_frame_m2we202_missile_closeup(
+        &mut self,
+        pos: [f32; 3],
+        dir: [f32; 3],
+        up: [f32; 3],
+        center_ahead: f32,
+        back: f32,
+        side: f32,
+        lift: f32,
+        look_shift_per_depth: f32,
+    ) -> Option<([f32; 3], [f32; 3], f32)> {
+        if !pos.iter().all(|x| x.is_finite())
+            || !dir.iter().all(|x| x.is_finite())
+            || len3(dir) < 1e-6
+            || !center_ahead.is_finite()
+            || !back.is_finite()
+            || back <= 1e-3
+            || !side.is_finite()
+            || !lift.is_finite()
+        {
+            return None;
+        }
+        let d = norm3(dir);
+        let mut upright = if up.iter().all(|x| x.is_finite()) && len3(up) > 1e-6 {
+            norm3(up)
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let mut right = cross3(upright, d);
+        if len3(right) < 1e-4 {
+            // dir 与 up 平行（垂直俯冲/爬升）：换稳定参考轴，避免 NaN。
+            upright = if d[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+            right = cross3(upright, d);
+        }
+        if len3(right) < 1e-6 {
+            return None;
+        }
+        let r = norm3(right);
+        // 真实弹体 AABB 沿 +Z 的中点（不是改弹体位置；仅相机看点）。
+        let center = [
+            pos[0] + d[0] * center_ahead,
+            pos[1] + d[1] * center_ahead,
+            pos[2] + d[2] * center_ahead,
+        ];
+        let eye = [
+            center[0] - d[0] * back + r[0] * side + upright[0] * lift,
+            center[1] - d[1] * back + r[1] * side + upright[1] * lift,
+            center[2] - d[2] * back + r[2] * side + upright[2] * lift,
+        ];
+        let dist = len3([center[0] - eye[0], center[1] - eye[1], center[2] - eye[2]]);
+        if !(dist.is_finite() && dist > 1e-3) {
+            return None;
+        }
+        let shift = if look_shift_per_depth.is_finite() {
+            dist * look_shift_per_depth
+        } else {
+            0.0
+        };
+        let look = [
+            center[0] + upright[0] * shift,
+            center[1] + upright[1] * shift,
+            center[2] + upright[2] * shift,
+        ];
+        let mut fwd = [look[0] - eye[0], look[1] - eye[1], look[2] - eye[2]];
+        let look_dist = len3(fwd);
+        if !(look_dist.is_finite() && look_dist > 1e-3) {
+            return None;
+        }
+        fwd = [fwd[0] / look_dist, fwd[1] / look_dist, fwd[2] / look_dist];
+        let yaw = fwd[0].atan2(fwd[2]);
+        let pitch = -fwd[1].asin();
+        self.set_framing_cameras(yaw, pitch, look_dist, look);
+        Some((eye, look, look_dist))
     }
 
     /// 把 cam1/cam2 都设成同一观测机位并重建相机（不翻 `cam2_active`；仅 debug 取景）。
@@ -4781,6 +5151,43 @@ impl SlgReal3d {
         })
     }
 
+    /// docs/238：WE202 真实弹体模型在 `fx_models` 中的下标（仅 debug m2heavy loader 加载后 Some；
+    /// 默认/旧路线 None）。
+    pub(super) fn we202_missile_model_index(&self) -> Option<usize> {
+        self.fx_we202_missile
+    }
+
+    /// docs/238（仅 debug-tools）：`--cam-script m2heavy` 的 debug setup 发生在沙箱第 3 帧，而
+    /// `SlgScene::sprites` 已在第 1 帧用默认 loader 建好真实 3D（不含弹体）。这里对**已加载**的
+    /// real3d 惰性追加真实弹体 `oe403A.mox`（`fx_models[31]` + 3 张真实 BMP → `textures`）；若 GPU
+    /// 资源已上传，则 `release_gpu(renderer)` 释放旧句柄并让本帧 `draw` 重新完整上传（含新模型）。
+    /// 只在 `m2heavy_demo_enabled()` 时由 `sprites` 调用 → 默认/旧路线永不加载、不重上传、像素不变。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn enable_we202_missile(&mut self, renderer: &mut Renderer) -> Result<String, String> {
+        if let Some(i) = self.fx_we202_missile {
+            return Ok(format!("真实弹体 fx_models[{i}] 已加载"));
+        }
+        let assets = Assets::open_default().map_err(|e| format!("Assets::open_default 失败：{e}"))?;
+        let (idx, note) =
+            load_we202_missile_layer(&assets, &mut self.fx_models, &mut self.textures, &mut self.warnings);
+        match idx {
+            Some(i) => {
+                self.fx_we202_missile = Some(i);
+                self.info.push('；');
+                self.info.push_str(&note);
+                if self.uploaded {
+                    // 已上传过旧 31 个 FX 模型 → 释放并发起一次完整重上传（含新模型/新贴图）。
+                    self.release_gpu(renderer);
+                }
+                Ok(note)
+            }
+            None => {
+                self.warnings.push(format!("[SLG-WE202-MESH] {note}"));
+                Err(note)
+            }
+        }
+    }
+
     fn upload(&mut self, renderer: &mut Renderer) -> Result<(), String> {
         if self.uploaded {
             return Ok(());
@@ -5149,9 +5556,35 @@ impl SlgReal3d {
         we200: &[We200FxState],
         we202: &[We202FxState],
     ) -> usize {
-        let (base_plan, we200_plan, we202_plan) =
-            if (fx.is_empty() && kills.is_empty() && we200.is_empty() && we202.is_empty()) || !self.uploaded {
-                (Vec::new(), Vec::new(), Vec::new())
+        self.draw_effects_with_weapons_and_missiles(renderer, fx, kills, we200, we202, &[])
+    }
+
+    /// docs/238：`draw_effects_with_weapons` + WE202 槽3 **真实弹体**（`oe403A.mox`）层。
+    ///
+    /// `missiles` = 本 tick 活动的 `We202Missile` 可视状态（仅 debug m2heavy 非空；默认/旧路线恒空
+    /// → 与旧入口逐位相同）。每枚活动导弹提交一条真实弹体 draw（模型 LOD0 的 2 个 part，每个 part 计 1
+    /// 个 mesh draw；普通不透明受光管线 `material.additive=false`，真实尺度 1.0，位置=真实
+    /// `We202Missile.pos`、局部 +Z→真实 `dir`）。命中/到期/目标阵亡后 `active=false` → 调用方
+    /// 不再给出该条目 → 0 draw。返回本帧全部 mesh draw 数（含弹体）；弹体单独计入
+    /// [`Self::fx_we202_missile_draws_last`]，WE202 CEffect 计数不含弹体。
+    pub(super) fn draw_effects_with_weapons_and_missiles(
+        &mut self,
+        renderer: &mut Renderer,
+        fx: &[BeamFxState],
+        kills: &[KillFxState],
+        we200: &[We200FxState],
+        we202: &[We202FxState],
+        missiles: &[We202MissileState],
+    ) -> usize {
+        let (base_plan, we200_plan, we202_plan, missile_plan) =
+            if (fx.is_empty()
+                && kills.is_empty()
+                && we200.is_empty()
+                && we202.is_empty()
+                && missiles.is_empty())
+                || !self.uploaded
+            {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
             } else {
                 let base = self.plan_effect_draws_with_kills(fx, kills);
                 let rig = *self.active_rig();
@@ -5166,18 +5599,28 @@ impl SlgReal3d {
                 } else {
                     self.plan_we202_draws(we202, camera_forward)
                 };
-                if base.is_empty() && we200_plan.is_empty() && we202_plan.is_empty() {
-                    (Vec::new(), Vec::new(), Vec::new())
+                // docs/238：真实弹体层（旧 31 个 fx_models 之后的下标；仅 heavy loader 才有 Some）。
+                let missile_plan = match self.fx_we202_missile {
+                    Some(m) if !missiles.is_empty() => we202_missile_plan(m, missiles),
+                    _ => Vec::new(),
+                };
+                if base.is_empty()
+                    && we200_plan.is_empty()
+                    && we202_plan.is_empty()
+                    && missile_plan.is_empty()
+                {
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new())
                 } else {
                     // 只有真正要画时才设置相机/灯光（保持无特效帧与原路径完全一致）。
                     renderer.set_camera3d(self.camera);
                     renderer.set_lights3d(&self.lights);
-                    (base, we200_plan, we202_plan)
+                    (base, we200_plan, we202_plan, missile_plan)
                 }
             };
         let mut drawn = 0usize;
         let mut we200_drawn = 0usize;
         let mut we202_drawn = 0usize;
+        let mut missile_drawn = 0usize;
         // docs/235：把本帧 gunfight 的 WE200 击毁 oe050A 层实际提交的 draw 单独计数（只读规划，
         // 不改变 base_plan 的提交顺序/结果）。仅 `anchor_world=Some` 的条目属于该层。
         let mut gunfight_kill_drawn = 0usize;
@@ -5246,9 +5689,39 @@ impl SlgReal3d {
                 }
             }
         }
+        // docs/238：WE202 真实弹体（普通不透明受光管线）——只在 `missile_plan` 非空时提交；
+        // 真实贴图缺失的 part 与 FX 层一样跳过（不画白块）；缺模型/无效下标跳过。
+        for d in &missile_plan {
+            let Some(model) = self.fx_gpu_models.get(d.model) else {
+                continue;
+            };
+            let tint = d.tint.clamp(0.0, 2.0);
+            for part in model.parts.iter() {
+                let Some(texture) = part
+                    .texture_key
+                    .as_ref()
+                    .and_then(|k| self.gpu_textures.get(k).copied())
+                else {
+                    continue;
+                };
+                let mut material = part.material;
+                material.diffuse[0] *= tint;
+                material.diffuse[1] *= tint;
+                material.diffuse[2] *= tint;
+                renderer.draw_mesh3d(MeshDraw {
+                    mesh: part.handle,
+                    texture: Some(texture),
+                    model: d.world,
+                    material,
+                });
+                drawn += 1;
+                missile_drawn += 1;
+            }
+        }
         self.fx_draws_last = drawn;
         self.fx_we200_draws_last = we200_drawn;
         self.fx_we202_draws_last = we202_drawn;
+        self.fx_we202_missile_draws_last = missile_drawn;
         self.fx_gunfight_kill_draws_last = gunfight_kill_drawn;
         drawn
     }
@@ -8040,6 +8513,323 @@ mod tests {
         let mut oldm = mz.clone();
         oldm.age = 0.1;
         assert!(r.plan_we200_draws(&[oldm], [0.0, 0.0, 1.0]).is_empty());
+    }
+
+    // =========================================================================
+    // docs/238：WE202 槽3 真实弹体 `oe403A.mox`（真实 3D 网格，不是 billboard/合成几何）
+    // =========================================================================
+
+    /// docs/238：只读核验 `oe403A.mox` 的真实结构并走真实 loader：
+    /// * 默认/旧路线 loader 不加载弹体 → `fx_models` 仍 31 个、旧下标 0..30 逐项不变；
+    /// * debug m2heavy loader 追加 `fx_models[31]`：`[Mesh] #0..#3` 是同一模型的 LOD0..3（docs/181
+    ///   §2.1），只画 LOD0=`oe403A_0.x` → 2 part / 672 展开顶点 / 224 三角；真实 BMP 贴图
+    ///   `oe403U00.bmp` 128²（alpha=255）；LOD1/2（oe403A_1/2.x）存在但不叠加、_3.x 为 16B 空头；
+    /// * 骨架 `oe403A_frame.x`（oe403 z=+9.9）已应用到几何：真实尺度 x/y∈[−3,3]、z∈[−5.8185,25.050]；
+    /// * 材质 = 普通不透明受光（additive=false、lighting=true），不是发光加法团。
+    #[test]
+    fn we202_missile_model_is_real_oe403a_mesh_at_real_scale() {
+        let assets = Assets::open_default().expect("Assets::open_default");
+        // 默认/旧路线（含 m2approach/m2gunfight）：load(..., false) → 不加载弹体。
+        let old = SlgReal3d::load(&assets, 0x0111, false).expect("旧路线真实 3D 加载");
+        assert_eq!(old.fx_models.len(), 31, "旧路线 fx_models 仍 31 个（不加载弹体）");
+        assert_eq!(old.we202_missile_model_index(), None, "旧路线不启用真实弹体");
+        // debug m2heavy loader：追加到旧 31 个之后（旧索引 0..30 不动）。
+        let r = SlgReal3d::load_with_missile(&assets, 0x0111, false, true).expect("heavy 真实 3D 加载");
+        assert_eq!(r.fx_models.len(), 32, "旧 31 + 真实弹体 oe403A.mox = 32");
+        assert_eq!(r.we202_missile_model_index(), Some(31));
+        for i in 0..31 {
+            let (a, b) = (&old.fx_models[i], &r.fx_models[i]);
+            assert_eq!(a.parts.len(), b.parts.len(), "旧 fx_models[{i}] part 数不变");
+            assert_eq!(
+                a.parts.iter().map(|p| p.vertices.len()).sum::<usize>(),
+                b.parts.iter().map(|p| p.vertices.len()).sum::<usize>(),
+                "旧 fx_models[{i}] 展开顶点数不变"
+            );
+            assert_eq!(
+                a.parts.iter().map(|p| p.indices.len()).sum::<usize>(),
+                b.parts.iter().map(|p| p.indices.len()).sum::<usize>(),
+                "旧 fx_models[{i}] 索引数不变"
+            );
+            assert_eq!(
+                a.motion.is_some(),
+                b.motion.is_some(),
+                "旧 fx_models[{i}] motion 是否绑定不变"
+            );
+        }
+        // 真实 mox 结构（经 fmt_x::parse_mox，只读解析器未改动）。
+        let mox_bytes = assets.read_path(WE202_MISSILE_MOX).expect("读 oe403A.mox");
+        let mox = fmt_x::parse_mox(&mox_bytes).expect("parse_mox oe403A.mox");
+        assert_eq!(
+            mox.mesh_names,
+            vec!["oe403A_0.x", "oe403A_1.x", "oe403A_2.x", "oe403A_3.x"],
+            "[Mesh] Num=4：oe403A_0..3.x（docs/236 §7.3）"
+        );
+        assert_eq!(mox.frame_name.as_deref(), Some("oe403A_frame.x"));
+        assert_eq!(mox.motion_count, 0, "oe403A.mox [Motion] Num=0 → 无 motion，静态首帧真实网格");
+        assert_eq!(mox.description.light, 1, "[Description] Light=1");
+        // LOD1/2 真实存在（只读核验；不叠加绘制）：各自含同款 96 顶点基础件 + 更少细节件。
+        let assets_dir_probe = |name: &str| -> fmt_x::XStaticMesh {
+            let fb = assets.read_path("oe403A_frame.x").expect("oe403A_frame.x");
+            fmt_x::load_static_x_with_skeleton(&assets.read_path(name).expect(name), &fb).expect(name)
+        };
+        let lod1 = assets_dir_probe("oe403A_1.x");
+        let lod2 = assets_dir_probe("oe403A_2.x");
+        assert_eq!((lod1.parts.len(), lod2.parts.len()), (2, 2), "LOD1/2 各 2 part（不叠加）");
+        assert_eq!(
+            (lod1.summary.triangle_count, lod2.summary.triangle_count),
+            (144, 70),
+            "LOD1=144 三角 / LOD2=70 三角（只读核验）"
+        );
+        let lod3 = assets_dir_probe("oe403A_3.x");
+        assert_eq!(lod3.parts.len(), 0, "LOD3=oe403A_3.x 16B 空 xof 头 → 0 part");
+        let m = &r.fx_models[31];
+        assert!(m.motion.is_none());
+        assert_eq!(m.skeleton.as_deref(), Some("oe403A_frame.x"), "真实骨架已用于摆放");
+        assert_eq!(m.parts.len(), 2, "只画 LOD0 oe403A_0.x 的 2 个 part（LOD1/2 不叠加）");
+        let verts: usize = m.parts.iter().map(|p| p.vertices.len()).sum();
+        let tris: usize = m.parts.iter().map(|p| p.indices.len() / 3).sum();
+        assert_eq!(verts, 672, "LOD0 展开顶点 = 96 + 576");
+        assert_eq!(tris, 224, "LOD0 三角 = 32 + 192");
+        let mut keys: Vec<&str> = m.parts.iter().filter_map(|p| p.texture_key.as_deref()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys, vec!["oe403u00.bmp"]);
+        assert!(m.parts.iter().all(|p| p.texture_key.is_some()), "LOD0 两个 part 都绑定真实贴图");
+        assert!(
+            m.parts.iter().all(|p| !p.material.additive),
+            "真实弹体走普通不透明管线（additive=false），不得用加法混合把实体变发光团"
+        );
+        assert!(m.parts.iter().all(|p| p.material.lighting), "Light=1 → 受光");
+        // 真实 BMP：24bpp → RGBA8，alpha 恒 255；LOD0 贴图尺寸 128²。
+        for (key, dim) in [("oe403u00.bmp", 128u32)] {
+            let surf = r.textures.get(key).unwrap_or_else(|| panic!("缺真实贴图 {key}"));
+            assert_eq!((surf.width, surf.height), (dim, dim), "{key} 真实尺寸");
+            assert_eq!(surf.pixels.len(), (dim * dim * 4) as usize);
+            assert!(
+                surf.pixels.chunks_exact(4).all(|p| p[3] == 255),
+                "{key} 是 24bpp BMP → alpha 恒 255（普通不透明）"
+            );
+        }
+        // 真实尺度与朝向约定：+Z 为弹头方向；骨架 oe403 的 z=+9.9 已应用。
+        let mut mn = [f32::INFINITY; 3];
+        let mut mx = [f32::NEG_INFINITY; 3];
+        for p in &m.parts {
+            for v in &p.vertices {
+                for k in 0..3 {
+                    mn[k] = mn[k].min(v.position[k]);
+                    mx[k] = mx[k].max(v.position[k]);
+                }
+            }
+        }
+        for (k, want) in [(-3.0f32, 3.0f32), (-3.0, 3.0), (-5.8185, 25.050)]
+            .into_iter()
+            .enumerate()
+        {
+            assert!((mn[k] - want.0).abs() < 0.02, "bbox min[{k}]={} ≈ {}", mn[k], want.0);
+            assert!((mx[k] - want.1).abs() < 0.02, "bbox max[{k}]={} ≈ {}", mx[k], want.1);
+        }
+        assert!(
+            ((mn[2] + mx[2]) * 0.5 - WE202_MISSILE_CENTER_AHEAD).abs() < 0.005,
+            "WE202_MISSILE_CENTER_AHEAD 与真实 LOD0 几何 z 中点一致：{} vs {}",
+            (mn[2] + mx[2]) * 0.5,
+            WE202_MISSILE_CENTER_AHEAD
+        );
+        assert_eq!(WE202_MISSILE_SCALE, 1.0, "真实尺度 1.0，不为好看放大世界尺度");
+    }
+
+    /// docs/238：弹体世界矩阵 = 真实 `We202Missile.pos` + `dir`（局部 +Z→速度方向，局部 +Y→
+    /// 世界 Y 在垂直 dir 平面的分量）；真实尺度（基向量长度 1）；退化/NaN 方向不产生 NaN；
+    /// 绘制计划支持多枚活动导弹、非法输入跳过、模型下标指向真实弹体、tint=1 不发光。
+    #[test]
+    fn we202_missile_pose_follows_pos_dir_and_supports_multiple() {
+        let pos = [100.0f32, -20.0, 300.0];
+        let dir = norm3([0.3, 0.1, -0.9]);
+        let w = we202_missile_world(pos, dir);
+        let o = w.transform_point([0.0, 0.0, 0.0]);
+        for k in 0..3 {
+            assert!((o[k] - pos[k]).abs() < 1e-4, "局部原点 = 真实 pos[{k}]");
+        }
+        let oz = w.transform_point([0.0, 0.0, 1.0]);
+        let zd = norm3([oz[0] - o[0], oz[1] - o[1], oz[2] - o[2]]);
+        assert!(dot3(zd, dir) > 0.99999, "局部 +Z → 真实速度 dir（点积 {}）", dot3(zd, dir));
+        let oy = w.transform_point([0.0, 1.0, 0.0]);
+        let yd = norm3([oy[0] - o[0], oy[1] - o[1], oy[2] - o[2]]);
+        assert!(yd[1] > 0.9, "up 以世界 Y 为稳定参考：{yd:?}");
+        assert!(dot3(yd, dir).abs() < 1e-4, "up 与 dir 正交");
+        // 真实尺度 1.0：三个基向量长度都是 1（未放大弹体）。
+        for ax in [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+            let t = w.transform_dir(ax);
+            assert!((len3(t) - 1.0).abs() < 1e-5, "基向量长度 = 1（真实尺度）：{:?} → {}", ax, len3(t));
+        }
+        // 真实弹体长度沿 +Z（LOD0）：尾部 z=−5.8185 → 鼻端 z=+25.050（从 pos 沿 dir 前伸）。
+        let nose = w.transform_point([0.0, 0.0, 25.050]);
+        let tail = w.transform_point([0.0, 0.0, -5.8185]);
+        let along = dot3([nose[0] - tail[0], nose[1] - tail[1], nose[2] - tail[2]], dir);
+        assert!((along - 30.8685).abs() < 0.01, "真实弹体长度 30.87 世界单位（未缩放）：{along}");
+        assert!(dot3([nose[0] - pos[0], nose[1] - pos[1], nose[2] - pos[2]], dir) > 0.0, "鼻端在 pos 前方");
+        // 退化方向（垂直飞行 / 零向量 / NaN）不得产生 NaN。
+        for d in [[0.0f32, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 0.0], [f32::NAN, 0.0, 0.0]] {
+            let wd = we202_missile_world(pos, d);
+            assert!(
+                wd.rows.iter().flatten().all(|x| x.is_finite()),
+                "退化 dir {d:?} → 世界矩阵必须有限：{:?}",
+                wd.rows
+            );
+            let o = wd.transform_point([0.0, 0.0, 0.0]);
+            for k in 0..3 {
+                assert!((o[k] - pos[k]).abs() < 1e-3, "退化方向仍锚定真实 pos[{k}]");
+            }
+        }
+        // 多枚活动导弹：每枚 1 条 draw，世界矩阵各自 = 真实 pos/dir（不是 muzzle 静态、不共用）。
+        let states = vec![
+            We202MissileState {
+                shot_id: 7,
+                pos: [10.0, 20.0, 30.0],
+                dir: [0.0, 0.0, 1.0],
+                speed: 250.0,
+                age: 0.0,
+                born_frame: 100,
+            },
+            We202MissileState {
+                shot_id: 8,
+                pos: [-40.0, 5.0, 12.5],
+                dir: [1.0, 0.0, 0.0],
+                speed: 420.0,
+                age: 0.7,
+                born_frame: 150,
+            },
+        ];
+        let plan = we202_missile_plan(31, &states);
+        assert_eq!(plan.len(), 2, "两枚活动导弹 → 2 条弹体 draw");
+        for (d, st) in plan.iter().zip(&states) {
+            assert_eq!(d.model, 31, "模型下标 = fx_models[31] oe403A.mox");
+            assert_eq!(d.motion_t, None);
+            assert_eq!(d.tint, 1.0, "亮度乘子 1.0（不发光）");
+            let o = d.world.transform_point([0.0, 0.0, 0.0]);
+            for k in 0..3 {
+                assert!((o[k] - st.pos[k]).abs() < 1e-4, "shot#{} 世界原点 = 真实 pos", st.shot_id);
+            }
+            let z = d.world.transform_dir([0.0, 0.0, 1.0]);
+            assert!(dot3(norm3(z), norm3(st.dir)) > 0.99999, "shot#{} +Z → 真实 dir", st.shot_id);
+        }
+        assert_ne!(plan[0].world.rows, plan[1].world.rows, "不同导弹位置/朝向各自独立");
+        assert!(we202_missile_plan(31, &[]).is_empty(), "无活动导弹 → 0 draw（命中/到期/阵亡后）");
+        let bad = [We202MissileState { pos: [f32::NAN, 0.0, 0.0], ..states[0].clone() }];
+        assert!(we202_missile_plan(31, &bad).is_empty(), "非法位置跳过（不崩、不画错点）");
+    }
+
+    /// docs/238：06 跟拍机位纯几何验收（无 GPU）：用真实 `oe403A.mox` 顶点（骨架已烘焙）× 真实
+    /// 弹体姿态（`we202_missile_world`）→ 投影到与 Renderer 相同的 view·proj（640×480 / FOV 30°）：
+    /// 全部 672 个 LOD0 顶点都在 near 之外、NDC 内、640×480 的 HUD 顶栏 58..174 与底栏 425..480 之间
+    /// （y∈[174,425]）；真实尺度下弹身投影宽度 ≥180 px（清晰可见，不靠放大）。
+    #[test]
+    fn we202_missile_follow_camera_frames_real_hull_inside_hud_safe_band() {
+        let assets = Assets::open_default().expect("Assets::open_default");
+        let mut r =
+            SlgReal3d::load_with_missile(&assets, 0x0111, false, true).expect("heavy 真实 3D 加载");
+        let model = r.we202_missile_model_index().expect("弹体模型下标");
+        let pos = [-5200.0f32, 430.0, 1800.0];
+        let dir = norm3([-0.46f32, 0.03, -0.89]);
+        let (eye, look, dist) = r
+            .debug_frame_m2we202_missile_closeup(
+                pos,
+                dir,
+                [0.0, 1.0, 0.0],
+                WE202_MISSILE_CENTER_AHEAD,
+                40.0,
+                95.0,
+                22.0,
+                0.0558,
+            )
+            .expect("跟拍机位应可建立");
+        assert!(eye.iter().all(|x| x.is_finite()) && look.iter().all(|x| x.is_finite()));
+        // 机位已写入 cam1/cam2（下一 tick 标准机位会重新覆盖 → 仅该窗口生效）。
+        assert!((r.cam1.dist - dist).abs() < 1e-3);
+        assert!((r.cam2.dist - dist).abs() < 1e-3);
+        assert!(dist > 80.0 && dist < 140.0, "真实尺度弹体眼距 ≈106：{dist}");
+        // 眼位 = 中点 − dir·40 + right·95 + up·22（不改弹体位置；仅相机）。
+        let center = [
+            pos[0] + dir[0] * WE202_MISSILE_CENTER_AHEAD,
+            pos[1] + dir[1] * WE202_MISSILE_CENTER_AHEAD,
+            pos[2] + dir[2] * WE202_MISSILE_CENTER_AHEAD,
+        ];
+        let right = norm3(cross3([0.0, 1.0, 0.0], dir));
+        let want_eye = [
+            center[0] - dir[0] * 40.0 + right[0] * 95.0,
+            center[1] - dir[1] * 40.0 + right[1] * 95.0 + 22.0,
+            center[2] - dir[2] * 40.0 + right[2] * 95.0,
+        ];
+        for k in 0..3 {
+            assert!((eye[k] - want_eye[k]).abs() < 1e-3, "eye[{k}] 公式");
+        }
+        // 投影真实弹体全部顶点（世界 = 真实 pos/dir × 真实网格顶点）。
+        let world = we202_missile_world(pos, dir);
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut max_depth = 0.0f32;
+        let mut min_depth = f32::INFINITY;
+        let mut n = 0usize;
+        for p in &r.fx_models[model].parts {
+            for v in &p.vertices {
+                let wp = world.transform_point(v.position);
+                let pr = project_world_point(&r.camera, wp, (640, 480))
+                    .unwrap_or_else(|| panic!("真实弹体顶点 {wp:?} 必须在相机前方"));
+                assert!(pr.depth > r.near, "顶点在 near={} 之外（depth={}）", r.near, pr.depth);
+                assert!(pr.ndc_z >= 0.0 && pr.ndc_z <= 1.0, "ndc_z ∈ [0,1]：{}", pr.ndc_z);
+                assert!(pr.ndc_x.abs() <= 1.0 && pr.ndc_y.abs() <= 1.0, "顶点在屏幕内：{} {}", pr.ndc_x, pr.ndc_y);
+                min_x = min_x.min(pr.screen_x);
+                max_x = max_x.max(pr.screen_x);
+                min_y = min_y.min(pr.screen_y);
+                max_y = max_y.max(pr.screen_y);
+                min_depth = min_depth.min(pr.depth);
+                max_depth = max_depth.max(pr.depth);
+                n += 1;
+            }
+        }
+        assert_eq!(n, 672, "投影 LOD0 全部展开顶点");
+        println!(
+            "[we202-missile-camera-test] dist={dist:.2} eye=({:.2},{:.2},{:.2}) look=({:.2},{:.2},{:.2}) depth∈[{min_depth:.1},{max_depth:.1}] screen x∈[{min_x:.1},{max_x:.1}] y∈[{min_y:.1},{max_y:.1}]",
+            eye[0], eye[1], eye[2], look[0], look[1], look[2]
+        );
+        let w_px = max_x - min_x;
+        let h_px = max_y - min_y;
+        assert!(w_px >= 180.0, "真实尺度弹身投影宽 {w_px:.1}px ≥180（清晰可见）");
+        assert!(w_px <= 560.0, "不撑爆画面：{w_px:.1}px");
+        assert!(h_px >= 30.0, "弹体投影高 {h_px:.1}px ≥30（有厚度、不是一条线）");
+        // HUD 安全区：顶栏 58..174、底栏 425..480（docs/237 横幅/底栏）；弹体全部顶点在 174..425 内。
+        assert!(min_y >= 174.0, "弹体不得伸入 HUD 顶栏：min_y={min_y:.1}");
+        assert!(max_y <= 425.0, "弹体不得伸入 HUD 底栏：max_y={max_y:.1}");
+        let cy = (min_y + max_y) * 0.5;
+        assert!(cy > 250.0 && cy < 340.0, "弹体在画面中心下方安全区（cy={cy:.1}）");
+        // 垂直俯冲退化方向：机位仍有限（不 NaN）。
+        let (eye2, look2, dist2) = r
+            .debug_frame_m2we202_missile_closeup(
+                pos,
+                [0.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                WE202_MISSILE_CENTER_AHEAD,
+                40.0,
+                95.0,
+                22.0,
+                0.0558,
+            )
+            .expect("dir 与 up 平行时换参考轴仍可建立机位");
+        assert!(eye2.iter().chain(look2.iter()).all(|x| x.is_finite()) && dist2.is_finite() && dist2 > 1.0);
+        // 非法输入 → None（不改相机）。
+        assert!(r
+            .debug_frame_m2we202_missile_closeup(
+                [f32::NAN, 0.0, 0.0],
+                dir,
+                [0.0, 1.0, 0.0],
+                WE202_MISSILE_CENTER_AHEAD,
+                40.0,
+                95.0,
+                22.0,
+                0.0558
+            )
+            .is_none());
     }
 
 }

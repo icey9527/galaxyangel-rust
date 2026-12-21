@@ -34,7 +34,7 @@ use crate::audio::slg_sfx::SlgSfx;
 use crate::modes::slg::{
     M2ApproachSnapshot, SlgOutcome, SlgResultSoa, SlgScene, SlgSfxEvent,
     M2APPROACH_WE200_FIRE_SHOT_DELAY, M2APPROACH_WE200_HIT_SHOT_DELAY,
-    M2HEAVY_WE202_FIRE_SHOT_DELAY, M2HEAVY_WE202_HIT_SHOT_DELAY,
+    M2HEAVY_WE202_FIRE_SHOT_DELAY, M2HEAVY_WE202_FLIGHT_SHOT_DELAY, M2HEAVY_WE202_HIT_SHOT_DELAY,
 };
 #[cfg(feature = "debug-tools")]
 use crate::modes::slg::{M2BATTLE_FINISH_AT, M2BATTLE_PAIRS};
@@ -640,8 +640,9 @@ enum M2HeavyShot {
     State2,
     /// 05：首次 WE202 LAUNCH 后 `M2HEAVY_WE202_FIRE_SHOT_DELAY` tick（近景拍真实枪口 oe103A01）。
     FirstWe202Launch,
-    /// 06：首发 WE202 在飞（LAUNCH 后 ≥14 tick、active>0、尚未命中）——弹体模型未绘制，本图是
-    /// 真实轨迹时刻的过肩机位 + 日志（不假画弹体）。
+    /// 06：首发 WE202 在飞（docs/238：LAUNCH 后 ≥`M2HEAVY_WE202_FLIGHT_SHOT_DELAY`=48 tick ≈0.80s、
+    /// active>0、尚未命中）——此时用**真实弹体** `oe403A.mox`（真实 3D 网格，真实尺度 1.0）的
+    /// 侧后跟拍近景，画面中可见真实导弹弹身/喷口。
     We202Flight,
     /// 07：首次 WE202 HIT 后 `M2HEAVY_WE202_HIT_SHOT_DELAY` tick（近景拍真实命中 oe050A 爆炸/HP 大降）。
     We202Hit,
@@ -756,7 +757,8 @@ fn m2heavy_due(
                 .is_some_and(|f| s.frames >= f + M2HEAVY_WE202_FIRE_SHOT_DELAY),
             M2HeavyShot::We202Flight => {
                 s.target_alive
-                    && s.we202_fx_first_fire_frame.is_some_and(|f| s.frames >= f + 14)
+                    && s.we202_fx_first_fire_frame
+                        .is_some_and(|f| s.frames >= f + M2HEAVY_WE202_FLIGHT_SHOT_DELAY)
                     && s.we202_active_shots > 0
                     && s.we202_hits == 0
             }
@@ -3150,10 +3152,11 @@ mod tests {
         let due = m2heavy_due(&done, Some(s.clone()));
         assert_eq!(due, vec![M2HeavyShot::FirstWe202Launch]);
         for x in &due { done[x.index()] = true; }
-        // 飞行中：LAUNCH+14 且 active>0、hits==0。
-        s.frames = 1013; s.we202_active_shots = 1; s.we202_hits = 0;
-        assert!(m2heavy_due(&done, Some(s.clone())).is_empty(), "飞行中时点未到（<+14）");
-        s.frames = 1014;
+        // 飞行中（docs/238）：LAUNCH+FLIGHT_SHOT_DELAY(=48) 且 active>0、hits==0。
+        s.we202_active_shots = 1; s.we202_hits = 0;
+        s.frames = 1000 + M2HEAVY_WE202_FLIGHT_SHOT_DELAY - 1;
+        assert!(m2heavy_due(&done, Some(s.clone())).is_empty(), "飞行中跟拍时点未到（<+48）");
+        s.frames = 1000 + M2HEAVY_WE202_FLIGHT_SHOT_DELAY;
         let due = m2heavy_due(&done, Some(s.clone()));
         assert_eq!(due, vec![M2HeavyShot::We202Flight]);
         for x in &due { done[x.index()] = true; }

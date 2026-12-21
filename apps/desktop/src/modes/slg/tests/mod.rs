@@ -3868,6 +3868,10 @@ fn m2heavy_real_run_we200_we202_kill_mu201_with_real_counts_and_fuel() {
     let mut killfx_end_state_checked = false;
     let mut killfx_finish_age: Option<f32> = None;
     let mut max_we202_active = 0usize;
+    // docs/238：真实弹体可视输入只读一致性（每 tick 与 active We202Missile 数一致；06 跟拍时点的
+    // 真实位置/方向/速度/年龄）。
+    let mut we202_mesh06: Option<(u32, f32, f32, [f32; 3], [f32; 3])> = None;
+    let mut we202_mesh_ticks = 0u32;
     let mut we202_target_dead_after_kill = 0u64;
     while frames < 12000 {
         let fuel_t = scene.unit("MU101").unwrap().fuel;
@@ -3878,6 +3882,46 @@ fn m2heavy_real_run_we200_we202_kill_mu201_with_real_counts_and_fuel() {
         frames += 1;
         let snap = scene.debug_m2approach_snapshot().expect("snapshot during run");
         max_we202_active = max_we202_active.max(snap.we202_active_shots);
+        // docs/238：真实弹体可视输入 = 只读活动 We202Missile 的 pos/dir/speed/age（不改任何物理）。
+        let missile_states = scene.we202_missile_states();
+        assert_eq!(
+            missile_states.len(),
+            snap.we202_active_shots,
+            "f={frames}: 每枚 active We202Missile 恰好一条真实弹体可视输入"
+        );
+        for st in &missile_states {
+            assert!(
+                st.pos.iter().all(|v| v.is_finite()) && st.dir.iter().all(|v| v.is_finite()),
+                "f={frames}: 真实弹体 pos/dir 必须有限"
+            );
+            let dl = (st.dir[0] * st.dir[0] + st.dir[1] * st.dir[1] + st.dir[2] * st.dir[2]).sqrt();
+            assert!((dl - 1.0).abs() < 1e-3, "f={frames}: dir 单位向量 |dir|={dl}");
+            assert!(st.age >= 0.0 && st.age < 30.0, "f={frames}: 0≤age<30s（到寿后 active=false）");
+            assert!(
+                st.speed >= 250.0 - 1e-3 && st.speed <= 800.0 + 1e-3,
+                "f={frames}: speed ∈ [250,800]：{}",
+                st.speed
+            );
+            assert!(st.born_frame > 0, "f={frames}: born_frame 有效（真实生成 tick）");
+        }
+        if !missile_states.is_empty() {
+            we202_mesh_ticks += 1;
+        }
+        if snap
+            .we202_fx_first_fire_frame
+            .is_some_and(|f| frames as u64 == f + super::scene::M2HEAVY_WE202_FLIGHT_SHOT_DELAY)
+        {
+            let st = missile_states
+                .first()
+                .expect("06 跟拍时点（LAUNCH+48tick）必须仍有一枚活动真实弹体在飞");
+            we202_mesh06 = Some((frames, st.age, st.speed, st.pos, st.dir));
+        }
+        if snap.we202_hits > 0 && snap.we202_active_shots == 0 {
+            assert!(
+                missile_states.is_empty(),
+                "f={frames}: 命中/目标死亡后不得再有真实弹体可视输入（停止绘制）"
+            );
+        }
         for l in &scene.logs() {
             if !seen.insert(l.clone()) {
                 continue;
@@ -4061,6 +4105,17 @@ fn m2heavy_real_run_we200_we202_kill_mu201_with_real_counts_and_fuel() {
     let final_snap = scene.debug_m2approach_snapshot().expect("final snapshot");
     let summary = scene.debug_m2approach_summary().expect("final summary");
     println!("{summary}");
+    // docs/238：06 跟拍时点（首发 LAUNCH +48 tick ≈0.80s）必须真实在飞：记录位置/方向/速度/年龄，
+    // 并核对整段飞行内「active 弹体帧数」= 每次发弹后的在飞 tick 数（这里仅要求 >0 且 06 存在）。
+    let mesh06 = we202_mesh06.expect("m2heavy 应真实到达 06 跟拍时点（LAUNCH+48tick）");
+    println!(
+        "[we202-mesh-test] 06: f={} age={:.4}s speed={:.2} pos=({:.3},{:.3},{:.3}) dir=({:.5},{:.5},{:.5})；可视弹体 tick 数={we202_mesh_ticks}（逐 tick = active We202Missile 数）",
+        mesh06.0, mesh06.1, mesh06.2, mesh06.3[0], mesh06.3[1], mesh06.3[2], mesh06.4[0], mesh06.4[1], mesh06.4[2]
+    );
+    assert!(mesh06.1 > 0.5 && mesh06.1 < 1.2, "06 跟拍 age ≈0.80s（实测 {}）", mesh06.1);
+    assert!(mesh06.2 > 350.0 && mesh06.2 <= 800.0, "06 跟拍 speed ≈450（实测 {}）", mesh06.2);
+    assert!(we202_mesh_ticks > 0, "真实弹体可视输入应在飞行期非空");
+    assert!(scene.we202_missile_states().is_empty(), "整局结束（判定后）不再给出真实弹体可视输入");
     assert!(final_snap.finish_done, "frames={frames}: 收尾夹具应已执行（MU103→0→GameOver）");
     assert!(final_snap.we200_killed_by == Some("WE200") || final_snap.we200_killed_by == Some("WE202"), "最终 killer={:?}", final_snap.we200_killed_by);
     assert_eq!(final_snap.we200_kill_fx_frame, kill_frame.map(u64::from), "kill FX 触发帧 = 第一次阵亡帧");

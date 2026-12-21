@@ -47,7 +47,9 @@ pub(crate) use scene::{M2BATTLE_FINISH_AT, M2BATTLE_PAIRS};
 #[cfg(feature = "debug-tools")]
 pub(crate) use scene::{M2APPROACH_WE200_FIRE_SHOT_DELAY, M2APPROACH_WE200_HIT_SHOT_DELAY};
 #[cfg(feature = "debug-tools")]
-pub(crate) use scene::{M2HEAVY_WE202_FIRE_SHOT_DELAY, M2HEAVY_WE202_HIT_SHOT_DELAY};
+pub(crate) use scene::{
+    M2HEAVY_WE202_FIRE_SHOT_DELAY, M2HEAVY_WE202_FLIGHT_SHOT_DELAY, M2HEAVY_WE202_HIT_SHOT_DELAY,
+};
 
 /// `P+0xCC98` 的 196 字节结果块（docs/175 §3/§5）：`count` + `arrA..arrF` 各 8 个 u32。
 #[derive(Debug, Clone, PartialEq, Eq)]

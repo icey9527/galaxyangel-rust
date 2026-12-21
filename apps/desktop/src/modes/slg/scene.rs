@@ -298,6 +298,27 @@ const WE200_HIT_CLOSEUP: (f32, f32, f32) = (40.0, 70.0, 40.0);
 pub(crate) const M2HEAVY_WE202_FIRE_SHOT_DELAY: u64 = 2;
 #[cfg(feature = "debug-tools")]
 pub(crate) const M2HEAVY_WE202_HIT_SHOT_DELAY: u64 = 8;
+/// docs/238（仅 debug m2heavy）：06 `06_we202_missile_flight` 的新时点 = 首次 WE202 LAUNCH 后
+/// 第 48 个 m2approach tick（≈0.80s、age≈0.80s；真实飞行期 f≈1580，命中在 f=1858 之前很久）。
+/// 这时导弹已离舰 ~300 世界单位（初速 250 加速到 ~450），真实尺度弹体不再贴着 MU101 舰体，
+/// 侧后跟拍可清楚看到完整弹身（真实 LOD0 30.87×6 单位，FOV 30° 下 ~245px 长）。
+pub(crate) const M2HEAVY_WE202_FLIGHT_SHOT_DELAY: u64 = 48;
+/// 06 跟拍机位（display-only；相对真实弹体 AABB 中点、沿真实 dir/right/up）：
+/// `back=40`（略靠后）、`side=95`（侧方）、`lift=22`（上方）→ 眼距 ≈106 世界单位，视角与弹轴
+/// 夹角 ≈69°（弹身投影 ≈ 真实长度的 93%）；`look_shift_per_depth=0.0558` 把弹体放到画面中心
+/// 下方 ≈50px（y≈290，HUD 顶栏 58..174 与底栏 425..480 之间）。不改资产尺度/弹体位置/朝向。
+#[cfg(feature = "debug-tools")]
+const WE202_MISSILE_CLOSEUP_BACK: f32 = 40.0;
+#[cfg(feature = "debug-tools")]
+const WE202_MISSILE_CLOSEUP_SIDE: f32 = 95.0;
+#[cfg(feature = "debug-tools")]
+const WE202_MISSILE_CLOSEUP_LIFT: f32 = 22.0;
+#[cfg(feature = "debug-tools")]
+const WE202_MISSILE_CLOSEUP_LOOK_SHIFT_PER_DEPTH: f32 = 0.0558;
+/// 06 跟拍机位窗口宽度（tick）：floor=48，保证 pending 截图顺延 1..4 帧仍在跟随同一真实弹体；
+/// 窗口内每 tick 都由该 tick 的真实 `We202Missile.pos/dir` 重算 → 真正跟拍，不是静态机位。
+#[cfg(feature = "debug-tools")]
+pub(crate) const M2HEAVY_WE202_FLIGHT_SHOT_WINDOW: u64 = 4;
 /// WE202 枪口近景机位 `(back, side, lift)`：oe103A01 真实尺度未知 → 与 WE200 同型从侧下方拉远到 ~124；
 /// 若资产实际峰值过大/过小只调此取景参数（不改资产尺度/不归一）。
 #[cfg(feature = "debug-tools")]
@@ -1258,6 +1279,8 @@ pub(crate) struct SlgScene {
     fx_we200_draws_seen: usize,
     /// docs/237：上一帧 `[SLG-WE202-FX]` draw 计数（变化才打日志）。
     fx_we202_draws_seen: usize,
+    /// docs/238：上一帧 `[SLG-WE202-MESH]` 真实弹体 draw 计数（变化或 >0 时逐帧打日志）。
+    fx_we202_mesh_draws_seen: usize,
     /// docs/235：最近一次打印的 m2gunfight WE200 击毁 `oe050A` 爆炸实际提交 mesh draw 数（日志去重用）。
     fx_kill_draws_seen: usize,
     /// 仅 `--debug slg --camera cam2` 设置的调试相机选择（由 debug-tools 门控的 setter 写入）。
@@ -1591,9 +1614,10 @@ impl SlgScene {
             real3d_tried: false,
             real3d_failed: false,
     fx_draws_seen: 0,
-    fx_we200_draws_seen: 0,
-    fx_we202_draws_seen: 0,
-    fx_kill_draws_seen: 0,
+            fx_we200_draws_seen: 0,
+            fx_we202_draws_seen: 0,
+            fx_we202_mesh_draws_seen: 0,
+            fx_kill_draws_seen: 0,
             cam2_debug: false,
             hud: None,
             hud_tried: false,
@@ -2898,6 +2922,48 @@ impl SlgScene {
         Vec::new()
     }
 
+    /// docs/238：WE202 槽3 **真实弹体**每帧可视输入（纯只读：直接读活动 `We202Missile` 的
+    /// 真实 `pos/dir/speed/age/born_frame`，不改任何字段、不推进积分、不影响火控/伤害/冷却）。
+    ///
+    /// 只返回 `active == true` 的导弹（生成当 tick age=0 已 active → 可见；命中/到期/目标死亡后
+    /// `active=false` → 立即不再返回 → 停止绘制）。多枚通用（按生成顺序）。仅 debug m2heavy 的
+    /// WE202 运行态存在条目；默认局、旧 m2approach/m2gunfight 的 `we202=None` → 恒空。
+    /// 已判定（`last_code.is_some()`）后返回空（同其它 FX 层；收尾后不再画）。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn we202_missile_states(&self) -> Vec<super::real3d::We202MissileState> {
+        use super::real3d::We202MissileState;
+        if self.last_code.is_some() {
+            return Vec::new();
+        }
+        let Some(h) = self
+            .debug_m2approach
+            .as_ref()
+            .and_then(|d| d.weapon.as_ref())
+            .and_then(|w| w.we202.as_ref())
+        else {
+            return Vec::new();
+        };
+        h.shots
+            .missiles
+            .iter()
+            .filter(|m| m.active)
+            .map(|m| We202MissileState {
+                shot_id: m.id,
+                pos: m.pos,
+                dir: m.dir,
+                speed: m.speed,
+                age: m.age,
+                born_frame: m.born_frame,
+            })
+            .collect()
+    }
+
+    /// 非 debug-tools 构建：WE202 运行态/真实弹体不存在 → 恒空（正式构建零额外绘制）。
+    #[cfg(not(feature = "debug-tools"))]
+    pub(super) fn we202_missile_states(&self) -> Vec<super::real3d::We202MissileState> {
+        Vec::new()
+    }
+
     /// 640×480 画面（2026-12-20：真实 3D 背景 + 太空元素近似 + M1 占位 HUD 叠层）：
     /// * 真实 3D 可用时：先向 `Renderer` 提交真实 3D（au 帧单位 + cam1 首帧 + 真灯光），
     ///   再返回 2D 列表：**太空元素**（仅 0x0111：`planet_01` 行星公告板 `ob20A_0.dds` 普通 alpha +
@@ -2908,6 +2974,32 @@ impl SlgScene {
     ///   行为与 [`Self::sprites_with_sink`] 完全一致。
     pub fn sprites(&mut self, renderer: &mut Renderer) -> Vec<SpriteDraw> {
         self.ensure_real3d();
+        // docs/238：仅 debug m2heavy——沙箱里真实 3D 可能已在 cam-script（m2heavy setup）生效之前的
+        // 第 1 帧用默认 loader 加载；此时在 setup 后的第一帧惰性追加真实弹体模型（一次性；旧 31 个
+        // fx_models 下标/旧绘制不变；默认/旧路线永不进入此分支 → 不加载、不重上传、像素不变）。
+        #[cfg(feature = "debug-tools")]
+        {
+            let mut mesh_enable_log: Option<(String, bool)> = None;
+            if self.m2heavy_demo_enabled() {
+                if let Some(r3d) = self.real3d.as_mut() {
+                    if r3d.we202_missile_model_index().is_none() {
+                        match r3d.enable_we202_missile(renderer) {
+                            Ok(note) => mesh_enable_log = Some((note, true)),
+                            Err(note) => mesh_enable_log = Some((note, false)),
+                        }
+                    }
+                }
+            }
+            if let Some((note, ok)) = mesh_enable_log {
+                let msg = if ok {
+                    format!("[SLG-WE202-MESH] debug m2heavy 启用真实弹体（仅本路线；默认/旧路线不加载、不绘制）：{note}")
+                } else {
+                    format!("[SLG-WE202-MESH] 真实弹体未启用（不绘制弹体、不伪造）：{note}")
+                };
+                println!("{msg}");
+                self.push_log(msg);
+            }
+        }
         if self.real3d.is_some() && !self.real3d_failed {
             // M2 0x1002 可视特效输入：默认 M1 局为空（`beam_shots==0`）→ 不提交 effect draw。
             let fx_inputs = self.beam_fx_states();
@@ -2918,6 +3010,9 @@ impl SlgScene {
             let we200_inputs = self.we200_fx_states();
             // docs/237：WE202 槽3 枪口 oe103A01 / 命中 oe050A CEffect 层（仅 debug m2heavy；其余恒空）。
             let we202_inputs = self.we202_fx_states();
+            // docs/238：WE202 槽3 真实弹体（活动 We202Missile 的真实 pos/dir；仅 debug m2heavy；
+            // 默认/旧路线/命中或到期后恒空）。
+            let we202_missile_inputs = self.we202_missile_states();
             let mut r3d = self.real3d.take().expect("checked is_some");
             // 存活集合来自 M1 占位规则（不是原版规则）：阵亡单位不再出现在 3D 背景里。
             let alive: HashSet<String> = self
@@ -2929,18 +3024,28 @@ impl SlgScene {
             let res = r3d.draw(renderer, &alive);
             // 真实 CEffect 静态网格（3D 加法混合）：仅规则层 `beam_shots>0` 且飞行中/命中后 0.6s 内。
             let fx_total_drawn = if res.is_ok() {
-                r3d.draw_effects_with_weapons(renderer, &fx_inputs, &kill_inputs, &we200_inputs, &we202_inputs)
+                r3d.draw_effects_with_weapons_and_missiles(
+                    renderer,
+                    &fx_inputs,
+                    &kill_inputs,
+                    &we200_inputs,
+                    &we202_inputs,
+                    &we202_missile_inputs,
+                )
             } else {
                 0
             };
             let we200_drawn = if res.is_ok() { r3d.fx_we200_draws_last } else { 0 };
             let we202_drawn = if res.is_ok() { r3d.fx_we202_draws_last } else { 0 };
+            let we202_mesh_drawn = if res.is_ok() { r3d.fx_we202_missile_draws_last } else { 0 };
+            let we202_mesh_model = if res.is_ok() { r3d.we202_missile_model_index() } else { None };
             // docs/235：m2gunfight WE200 击毁的真实 oe050A 层单独计数（旧 0x1002 击毁层不受影响）。
             let gunfight_kill_drawn = if res.is_ok() { r3d.fx_gunfight_kill_draws_last } else { 0 };
             // `[SLG-FX]` 日志只统计 0x1002 层（oe130/oe521/oe050），WE200 层单独记 `[SLG-WE200-FX]`。
             let fx_drawn = fx_total_drawn
                 .saturating_sub(we200_drawn)
                 .saturating_sub(we202_drawn)
+                .saturating_sub(we202_mesh_drawn)
                 .saturating_sub(gunfight_kill_drawn);
             self.real3d = Some(r3d);
             if fx_drawn != self.fx_draws_seen {
@@ -2963,6 +3068,51 @@ impl SlgScene {
                     self.fx_we202_draws_seen, we202_drawn, self.battle_elapsed
                 );
                 self.fx_we202_draws_seen = we202_drawn;
+            }
+            // docs/238：WE202 真实弹体逐帧日志（有弹体时每帧一行；draw 归零时补一行收尾）。
+            // 内容：模型下标/真实资产、本帧实际提交 draw 数（每枚 LOD0 2 part）、真实弹体世界位置/
+            // 速度方向/速度/年龄/活跃数，与活动 We202Missile 逐字段一致（纯只读日志）。
+            if we202_mesh_drawn != self.fx_we202_mesh_draws_seen || we202_mesh_drawn > 0 {
+                let (frame, active, first) = {
+                    #[cfg(feature = "debug-tools")]
+                    {
+                        (
+                            self.debug_m2approach.as_ref().map_or(0, |d| d.frames),
+                            self.we202_missile_states().len(),
+                            we202_missile_inputs.first().cloned(),
+                        )
+                    }
+                    #[cfg(not(feature = "debug-tools"))]
+                    {
+                        (0u64, 0usize, None::<super::real3d::We202MissileState>)
+                    }
+                };
+                match first {
+                    Some(m) => {
+                        let dl = (m.dir[0] * m.dir[0] + m.dir[1] * m.dir[1] + m.dir[2] * m.dir[2]).sqrt();
+                        println!(
+                            "[SLG-WE202-MESH] f={frame} t={:.3}s draw {} → {}（真实弹体 fx_models[{:?}] oe403A.mox：LOD0=oe403A_0.x（LOD1/2 不叠加）+oe403A_frame.x 真 3D 网格 2 part、普通不透明受光、真实尺度 1.0；active={active} 枚；shot#{} pos=({:.3},{:.3},{:.3}) dir=({:.5},{:.5},{:.5}) |dir|={:.4} speed={:.2} age={:.4}s；位置/朝向 = 本 tick 真实 We202Missile.pos/dir，未改弹道/规则）",
+                            self.battle_elapsed,
+                            self.fx_we202_mesh_draws_seen,
+                            we202_mesh_drawn,
+                            we202_mesh_model,
+                            m.shot_id,
+                            m.pos[0], m.pos[1], m.pos[2],
+                            m.dir[0], m.dir[1], m.dir[2],
+                            dl, m.speed, m.age,
+                        );
+                    }
+                    None => {
+                        println!(
+                            "[SLG-WE202-MESH] f={frame} t={:.3}s draw {} → {}（活动 We202Missile=0：命中/到期/目标死亡/判定后不再绘制；真实弹体 fx_models[{:?}] 模型仍加载但不提交 draw）",
+                            self.battle_elapsed,
+                            self.fx_we202_mesh_draws_seen,
+                            we202_mesh_drawn,
+                            we202_mesh_model,
+                        );
+                    }
+                }
+                self.fx_we202_mesh_draws_seen = we202_mesh_drawn;
             }
             if gunfight_kill_drawn != self.fx_kill_draws_seen {
                 let k_age = kill_inputs
@@ -5572,6 +5722,62 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                         }
                     }
                 }
+                // docs/238（仅 m2heavy）：06_we202_missile_flight 的真实弹体跟拍机位。窗口 =
+                // 首发 LAUNCH 后 `FLIGHT_SHOT_DELAY(48)` .. `+WINDOW(4)` tick（≈0.80s，真实飞行期；
+                // 与 05 的 +2..+10、07 的 hit+8..+18 都不重叠）。每 tick 都用**本 tick**的活动
+                // We202Missile 真实 pos/dir 重算相机 → 跟随真实飞行；不移动/缩放弹体、不改朝向/
+                // 物理/规则。窗口结束下一 tick 自动恢复标准过肩/追尾机位。
+                let flight_win = fx2.first_fire_frame.is_some_and(|f| {
+                    demo.frames >= f + M2HEAVY_WE202_FLIGHT_SHOT_DELAY
+                        && demo.frames
+                            <= f + M2HEAVY_WE202_FLIGHT_SHOT_DELAY + M2HEAVY_WE202_FLIGHT_SHOT_WINDOW
+                });
+                if flight_win {
+                    if let Some(m) = h.shots.missiles.iter().find(|m| m.active) {
+                        let (shot_id, pos, dir, speed, age) = (m.id, m.pos, m.dir, m.speed, m.age);
+                        let first_tick = fx2.first_fire_frame.is_some_and(|f| {
+                            demo.frames == f + M2HEAVY_WE202_FLIGHT_SHOT_DELAY
+                        });
+                        let mut cam_log: Option<String> = None;
+                        if let Some(r3d) = self.real3d.as_mut() {
+                            if let Some((eye, look, dist)) = r3d.debug_frame_m2we202_missile_closeup(
+                                pos,
+                                dir,
+                                [0.0, 1.0, 0.0],
+                                super::real3d::WE202_MISSILE_CENTER_AHEAD,
+                                WE202_MISSILE_CLOSEUP_BACK,
+                                WE202_MISSILE_CLOSEUP_SIDE,
+                                WE202_MISSILE_CLOSEUP_LIFT,
+                                WE202_MISSILE_CLOSEUP_LOOK_SHIFT_PER_DEPTH,
+                            ) {
+                                if first_tick {
+                                    cam_log = Some(format!(
+                                        "[SLG-WE202-MESH] t={:.3}s f={} 06_we202_missile_flight debug 跟拍机位（仅该时点窗口；不改弹体位置/朝向/尺度/规则）：shot#{} age={:.4}s speed={:.2} pos=({:.3},{:.3},{:.3}) dir=({:.5},{:.5},{:.5}) eye=({:.2},{:.2},{:.2}) look=({:.2},{:.2},{:.2}) dist={:.2} hard-coded(back={:.0},side={:.0},lift={:.0}) look_shift_per_depth={:.4}；看点=真实弹体 LOD0 AABB 中点 pos+dir×{:.4}（oe403A_0.x z∈[−5.8185,25.050]），真实尺度 1.0 不放大；窗口内每 tick 按该 tick 真实 pos/dir 重算，结束后恢复标准机位",
+                                        self.battle_elapsed,
+                                        demo.frames,
+                                        shot_id,
+                                        age,
+                                        speed,
+                                        pos[0], pos[1], pos[2],
+                                        dir[0], dir[1], dir[2],
+                                        eye[0], eye[1], eye[2],
+                                        look[0], look[1], look[2],
+                                        dist,
+                                        WE202_MISSILE_CLOSEUP_BACK,
+                                        WE202_MISSILE_CLOSEUP_SIDE,
+                                        WE202_MISSILE_CLOSEUP_LIFT,
+                                        WE202_MISSILE_CLOSEUP_LOOK_SHIFT_PER_DEPTH,
+                                        super::real3d::WE202_MISSILE_CENTER_AHEAD,
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(msg) = cam_log {
+                            println!("{msg}");
+                            self.push_log(msg);
+                        }
+                    }
+                }
                 // docs/237：11_target_killed（阵亡后 ~0.033..0.095s）击毁瞬间近景：killer 按实际
                 // （WE200 槽0 或 WE202 槽3）。锚点/朝向/时序不变，仅该时点窗口临时换机位；0.095s 起
                 // 交给下方 gunfight 的 oe050A 阶段近景（同一真实爆炸实例，不重复触发）。
@@ -6246,7 +6452,11 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
         }
         self.real3d_tried = true;
         #[cfg(feature = "debug-tools")]
-        let loaded = if self.cam2_debug {
+        let loaded = if self.m2heavy_demo_enabled() {
+            // docs/238：仅 debug m2heavy 额外加载 WE202 真实弹体 `oe403A.mox`（追加到 fx_models，
+            // 旧下标/旧绘制不动）；默认局/旧 m2approach/m2gunfight 仍走原 loader（不加载弹体）。
+            super::real3d::SlgReal3d::load_default_heavy(self.payload)
+        } else if self.cam2_debug {
             super::real3d::SlgReal3d::load_default_cam2(self.payload)
         } else {
             super::real3d::SlgReal3d::load_default(self.payload)
