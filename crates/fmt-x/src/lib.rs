@@ -61,6 +61,7 @@ pub use motion::{
 };
 pub use mox::{
     parse_mox, MoxDescription, MoxFile, MoxParticleAtlas, MoxParticleAtlasFrame,
+    MoxParticleEmitterSpec, MoxParticleSpec,
 };
 pub use xof::{
     extract_animated_mesh, extract_static_mesh, load_static_x, load_static_x_animated,

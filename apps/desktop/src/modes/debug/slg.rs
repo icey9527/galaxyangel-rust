@@ -47,6 +47,15 @@ const RESULT_CANCEL_FRAME: u64 = 86;
 /// 结算画面淡出中途截图（Cancel 后 24 帧 ≈ 69+24=93，fade_out=118 之前）。
 const RESULT_FADE_SHOT_FRAME: u64 = RESULT_CANCEL_FRAME + 24;
 
+/// docs/226：`m2watch` / `m2battle` 的 **04_slot1_kill 调试截图门槛**（`battle_elapsed` 秒）。
+///
+/// 槽 1 命中/击毁真实发生在 ≈4.025s；旧门槛 4.26s（kill age ≈0.24s）下，真实 A03 粒子发射器
+/// `0.125s/个` 的新时序只出生了 2 个粒子。这里**只把调试截图门槛**后移到 5.03s：kill age ≈1.0s、
+/// 外层 A03 仍 hold（`1.41s` 前 alpha=1）、稳态 8 个粒子并发（年龄 0.0..0.875s，最老粒子帧 13
+/// 尚未到纯黑帧 15）→ 截图能看到完整多粒子团簇。规则/真实时序/`05_aftermath`(5.15s) 均不变；
+/// 已判定（ended）时仍按旧逻辑补发事件已发生但未截的项。
+const M2_KILL_SHOT_AT: f32 = 5.03;
+
 /// docs/219：`--cam-script m2watch` 的额外关键时刻截图（既有 5 张照旧生成，这 4 张只在该脚本下多存）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum M2WatchShot {
@@ -56,7 +65,7 @@ enum M2WatchShot {
     Slot1Request,
     /// 03：槽 0 命中后约 0.23s（HP 30000→16001；战斗约 3.24s；docs/221 命中连播可见窗口）。
     Slot0Hit,
-    /// 04：槽 1 命中击毁后约 0.23s（HP 16001→0、MU201 消失；战斗约 4.26s）。
+    /// 04：槽 1 命中击毁后约 1.0s（HP 16001→0、MU201 消失；战斗约 5.03s；docs/226 多粒子团簇）。
     Slot1Kill,
 }
 
@@ -146,7 +155,8 @@ fn m2watch_due(
             // 0.233s 满亮）；把 03/04 的截图门槛从命中当帧（age≈0.03，尚未到 A01 起始偏移）后移到
             // 命中后 ~0.23s，截到真实橙红 burst+ring 同时可见的画面。仍以真实事件 + 战斗时间下界触发。
             M2WatchShot::Slot0Hit => c.beam_hit_done && (ended || elapsed >= 3.24),
-            M2WatchShot::Slot1Kill => c.beam_slot1_hit_done && (ended || elapsed >= 4.26),
+            // docs/226：04 门槛后移到 5.03s（kill age≈1.0s → A03 多粒子稳态 8 并发，外层仍 hold）。
+            M2WatchShot::Slot1Kill => c.beam_slot1_hit_done && (ended || elapsed >= M2_KILL_SHOT_AT),
         };
         if due {
             out.push(shot);
@@ -165,7 +175,7 @@ enum M2BattleShot {
     Beams,
     /// 03：六舰槽 0 全部命中后约 0.23s（战斗约 3.24s；每艘 EF 目标各自受击的橙红 burst+ring）。
     Slot0Hit,
-    /// 04：六舰槽 1 全部命中/击毁后约 0.24s（战斗约 4.26s；六处击毁爆炸同时可见）。
+    /// 04：六舰槽 1 全部命中/击毁后约 1.0s（战斗约 5.03s；六处多粒子团簇同时可见；docs/226）。
     Slot1Kill,
     /// 05：全部真实结算/特效过期后的余波（battle_elapsed≥5.15s；目标已消失、无残留 CEffect）。
     Aftermath,
@@ -265,7 +275,8 @@ fn m2battle_due(
             M2BattleShot::Launch => c.launched == total && (ended || elapsed >= 0.02),
             M2BattleShot::Beams => c.slot1_requested == total && (ended || elapsed >= 2.45),
             M2BattleShot::Slot0Hit => c.slot0_hit == total && (ended || elapsed >= 3.24),
-            M2BattleShot::Slot1Kill => c.slot1_hit == total && (ended || elapsed >= 4.26),
+            // docs/226：04 门槛后移到 5.03s（kill age≈1.0s、8 粒子并发）；05 余波仍等 5.15s。
+            M2BattleShot::Slot1Kill => c.slot1_hit == total && (ended || elapsed >= M2_KILL_SHOT_AT),
             M2BattleShot::Aftermath => c.slot1_hit == total && (ended || elapsed >= M2BATTLE_FINISH_AT),
         };
         if due {
@@ -1559,10 +1570,18 @@ mod tests {
         assert!(m2watch_due(&done, 3.23, false, Some(hit0)).is_empty());
         assert_eq!(m2watch_due(&done, 3.24, false, Some(hit0)), vec![M2WatchShot::Slot0Hit]);
         done[M2WatchShot::Slot0Hit.index()] = true;
-        // 04：必须 beam_slot1_hit_done；4.26s 前不截（命中后约 0.23s）。
+        // 04：必须 beam_slot1_hit_done；docs/226 后移到 5.03s（kill age≈1.0s 多粒子团簇；旧 4.26s 不再截）。
         let hit1 = M2WatchCombat { beam_slot1_hit_done: true, ..hit0 };
         assert!(m2watch_due(&done, 4.25, false, Some(hit1)).is_empty());
-        assert_eq!(m2watch_due(&done, 4.26, false, Some(hit1)), vec![M2WatchShot::Slot1Kill]);
+        assert!(
+            m2watch_due(&done, 4.26, false, Some(hit1)).is_empty(),
+            "旧 4.26s（kill age≈0.24s，仅 2 粒子）不再触发 04"
+        );
+        assert!(m2watch_due(&done, M2_KILL_SHOT_AT - 0.01, false, Some(hit1)).is_empty());
+        assert_eq!(
+            m2watch_due(&done, M2_KILL_SHOT_AT, false, Some(hit1)),
+            vec![M2WatchShot::Slot1Kill]
+        );
         done[M2WatchShot::Slot1Kill.index()] = true;
         assert!(m2watch_due(&done, 99.0, false, Some(hit1)).is_empty(), "四项都截过后不再触发");
         // 全部未截但事件都发生 + 时间足够 → 按文件名顺序一次全出。
@@ -1674,12 +1693,24 @@ mod tests {
         assert!(m2battle_due(&done, 3.23, false, Some(hit6)).is_empty());
         assert_eq!(m2battle_due(&done, 3.24, false, Some(hit6)), vec![M2BattleShot::Slot0Hit]);
         done[M2BattleShot::Slot0Hit.index()] = true;
-        // 04：必须 6 舰槽 1 全部命中/击毁；4.26s 前不截。
+        // 04：必须 6 舰槽 1 全部命中/击毁；docs/226 后移到 5.03s（旧 4.26s 不再截）。
         let kill5 = M2BattleCombat { slot0_hit: 6, slot1_hit: 5, ..req6 };
         assert!(m2battle_due(&done, 9.0, false, Some(kill5)).is_empty());
         let kill6 = M2BattleCombat { slot1_hit: 6, ..kill5 };
         assert!(m2battle_due(&done, 4.25, false, Some(kill6)).is_empty());
-        assert_eq!(m2battle_due(&done, 4.26, false, Some(kill6)), vec![M2BattleShot::Slot1Kill]);
+        assert!(
+            m2battle_due(&done, 4.26, false, Some(kill6)).is_empty(),
+            "旧 4.26s 不再触发 04（多粒子团簇需 kill age≈1.0s）"
+        );
+        assert!(m2battle_due(&done, M2_KILL_SHOT_AT - 0.01, false, Some(kill6)).is_empty());
+        assert_eq!(
+            m2battle_due(&done, M2_KILL_SHOT_AT, false, Some(kill6)),
+            vec![M2BattleShot::Slot1Kill]
+        );
+        assert!(
+            M2_KILL_SHOT_AT < M2BATTLE_FINISH_AT,
+            "04 截图门槛 5.03s 必须早于 05 余波/收尾夹具 5.15s（此时尚未判定/停发）"
+        );
         done[M2BattleShot::Slot1Kill.index()] = true;
         // 05：余波要等战斗时钟到 M2BATTLE_FINISH_AT（5.15s）；之前不截。
         assert!(m2battle_due(&done, M2BATTLE_FINISH_AT - 0.01, false, Some(kill6)).is_empty());

@@ -1350,8 +1350,62 @@ fn real_oe050_kill_explosion_meshes_and_particle_atlas_parse() {
         assert_eq!(f.size, [150.0, 150.0], "帧 {i} 名义 150×150");
         assert!((f.duration - 0.064).abs() < 1e-6, "帧 {i} 0.064s");
     }
+    // docs/226：真实 [Emitter] Num=1 type0 字段（iidx 只读复核）：
+    // #0=0 类型 / #1=0 模板 / #2=0.125 间隔 / #3="" Frame / #4=75 半径随机 / #5=0 基准 /
+    // #6/#7=360/360 随机欧拉角 / #8=(0,0,0) / #9=0 / #10=0 / #11/#12=360/360 / #13=0 世界空间。
+    let em = atlas.emitter.as_ref().expect("A03 [Emitter] type0 严格解析");
+    assert_eq!(em.kind, 0, "Emitter #0 type0");
+    assert_eq!(em.particle_template, 0, "Emitter #1 → Particle 模板 0");
+    assert!((em.interval - 0.125).abs() < 1e-7, "Emitter #2 发射间隔 0.125s");
+    assert_eq!(em.frame, "", "Emitter #3 Frame 名（键存在，空串）");
+    assert!((em.radius_random - 75.0).abs() < 1e-6, "Emitter #4 半径随机幅度 75");
+    assert_eq!(em.radius_base, 0.0, "Emitter #5 半径基准 0");
+    assert_eq!(em.euler_random_deg, [360.0, 360.0], "Emitter #6/#7 随机欧拉角 360/360");
+    assert_eq!(em.translation_jitter, [0.0, 0.0, 0.0], "Emitter #8 第二向量平移 (0,0,0)");
+    assert_eq!(em.secondary_length_random, 0.0, "Emitter #9 第二向量随机长度 0");
+    assert_eq!(em.secondary_length_base, 0.0, "Emitter #10 第二向量基准长度 0");
+    assert_eq!(em.secondary_random_deg, [360.0, 360.0], "Emitter #11/#12 第二随机角 360/360");
+    assert!(!em.local_space, "Emitter #13 = 0 局部空间标志关（世界空间）");
+    // 真实 [Particle] Num=1 type0 字段：#2=0.0 fade_in / #3=0.45 hold / #4=0 保持抖动 /
+    // #5=0.55 fade_out / #6=0 淡出抖动 / #7=#8=(0,0,0) / #9..#12=0 / #13=#14=(0,0,0) → 出生后静止。
+    let ps = atlas.particle.as_ref().expect("A03 [Particle] type0 严格解析");
+    assert_eq!((ps.kind, ps.animation), (0, 0), "Particle #0 type0 / #1 Anim_0");
+    assert_eq!(ps.fade_in, 0.0, "Particle #2 fade_in 0.0");
+    assert!((ps.hold - 0.45).abs() < 1e-7, "Particle #3 hold 0.45s");
+    assert_eq!(ps.hold_jitter, 0.0, "Particle #4 hold 抖动 0");
+    assert!((ps.fade_out - 0.55).abs() < 1e-7, "Particle #5 fade_out 0.55s");
+    assert_eq!(ps.fade_out_jitter, 0.0, "Particle #6 fade_out 抖动 0");
+    assert_eq!(ps.scale_jitter, [0.0, 0.0, 0.0], "Particle #7 初缩放抖动全 0");
+    assert_eq!(ps.scale_speed, [0.0, 0.0, 0.0], "Particle #8 缩放速度全 0");
+    assert_eq!((ps.speed_base, ps.speed_random), (0.0, 0.0), "Particle #9/#10 速度基准/随机全 0");
+    assert_eq!((ps.spin_base, ps.spin_random), (0.0, 0.0), "Particle #11/#12 全 0");
+    assert_eq!(ps.angle_base_deg, [0.0, 0.0, 0.0], "Particle #13 基础角 (0,0,0)");
+    assert_eq!(ps.angle_random_deg, [0.0, 0.0, 0.0], "Particle #14 角随机范围 (0,0,0)");
     let bmp = decode_bmp(&dat.must("oe050U00.bmp")).expect("oe050U00.bmp");
     assert_eq!((bmp.width, bmp.height), (256, 256), "4×4 图集贴图 256×256");
+    // 图集第 16 格（cell 3,3，末帧 15）整格纯黑（隐藏缺陷来源；由渲染层数据驱动跳过）。
+    let px = |x: u32, y: u32| {
+        let o = ((y * 256 + x) as usize) * 4;
+        [bmp.pixels[o], bmp.pixels[o + 1], bmp.pixels[o + 2]]
+    };
+    let mut cell15_max = 0u8;
+    for y in 192..256u32 {
+        for x in 192..256u32 {
+            let p = px(x, y);
+            cell15_max = cell15_max.max(p[0]).max(p[1]).max(p[2]);
+        }
+    }
+    assert_eq!(cell15_max, 0, "图集 cell(3,3) 帧 15 整格纯黑（RGB 全 0，24bpp 无 alpha）");
+    let mut any_lit_other = false;
+    for y in 0..192u32 {
+        for x in 0..256u32 {
+            let p = px(x, y);
+            if p[0] != 0 || p[1] != 0 || p[2] != 0 {
+                any_lit_other = true;
+            }
+        }
+    }
+    assert!(any_lit_other, "帧 0..14 至少有亮像素（不是整张黑图）");
     // 公告板 mox 保持 atlas=None（不影响已有 ob20A/ob60A 语义）。
     assert!(parse_mox(&dat.must("ob20A.mox")).expect("ob20A").particle_atlas.is_none());
     assert!(parse_mox(&dat.must("ob60A.mox")).expect("ob60A").particle_atlas.is_none());

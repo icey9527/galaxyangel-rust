@@ -307,9 +307,15 @@ const FX_KILL_TABLE: &str = "oe050A.tbl";
 /// A02=2；展示归一化到比 oe521A 命中 burst 峰值半尺寸 154 更大，形成「先命中星芒→击毁大火球」）。
 const FX_KILL_FLASH_HALF_EXTENT: f32 = 200.0;
 const FX_KILL_FIRE_HALF_EXTENT: f32 = 230.0;
-/// A03 粒子图集单 billboard 展示倍率：真实图集每帧名义 150×150 → 世界全宽 600（半尺寸 300，
-/// 约 oe521A 命中 burst 峰值的 1.95×），在 m2watch 与 m2battle 宽景倍率下统一放大。
-const FX_KILL_FIREBALL_DISPLAY_SCALE: f32 = 4.0;
+/// docs/226：A03 真实粒子发射器的**展示归一倍率**（明确是展示近似，非原版世界尺度）。
+/// 真实 `oe050A03.mox`：图集每帧 nominal 150×150、发射球半径随机幅度 75（`[Emitter] #4`）
+/// → 原生 **quad 全宽 : 偏移半径 = 150 : 75 = 2 : 1**。二者同乘本倍率后：
+/// * 单粒子 quad 300×300（模型顶点仍是真实 ±75，展示矩阵 ×2）；
+/// * 粒子中心偏移半径 ≤ 150；
+/// * 整团包络半尺寸 = 75×2(quad 半边) + 75×2(最大偏移) = 300 = 旧单 quad 600 的半宽
+///   （约 oe521A 命中 burst 峰值的 1.95×），所以仍保留「击毁大火球」的整体量感，
+///   但不再是一个 600×600 的方火球。宽景 `fx_view_zoom=1.70` 时 quad 与偏移**同乘 1.70**。
+const FX_KILL_PARTICLE_DISPLAY_SCALE: f32 = 2.0;
 /// 击毁层亮度（加法混合乘子；alpha 仍严格来自 `oe050A.tbl` 的淡入/保持/淡出）。
 const FX_KILL_MESH_TINT: f32 = 1.15;
 const FX_KILL_FIREBALL_TINT: f32 = 1.35;
@@ -537,14 +543,24 @@ pub(super) struct KillFxState {
     pub target_id: String,
     /// 击毁后经过的秒数（`battle_elapsed − kill_fx_at`）。
     pub age: f32,
+    /// 击毁序号（`SlgScene::kill_fx_states` 按单位表稳定顺序从 0 计数；参与粒子随机种子哈希）。
+    pub kill_seq: u32,
+    /// 击杀时刻（真实 `kill_fx_at` = `battle_elapsed` 秒；参与粒子随机种子哈希，
+    /// 与 `age` 不同——它不随帧变化，所以同一击毁每帧算出的种子恒定）。
+    pub killed_at: f32,
 }
 
-/// docs/224：真实 `oe050A03.mox` 粒子图集 → 单相机向 billboard 的近似播放数据。
+/// docs/226：真实 `oe050A03.mox` 粒子系统 → **固定种子、静止多粒子、逐粒子独立年龄**的展示近似。
 ///
 /// A03 不是静态 `.x` 网格：`[Motion] Num=0`，而是 `[Particle]/[Emitter]/[Anim_0]/[Mesh] Tex`
 /// 粒子图集（16 帧 4×4 UV、每帧名义 150×150、0.064s/帧、贴图 `oe050U00.bmp` 256×256）。
-/// 这里逐帧建成 16 个单 quad 模型（真实 UV/宽高/贴图），按时序只画当前一帧；**不实现**原版
-/// `Emitter`/`Particle` 随机旋转/速度/数量等动力学，所以是明确的近似层而非 1:1。
+/// 真实规格（docs/226 只读调研）：`[Emitter] Num=1` type0 → 每 0.125s 发 1 个粒子（半径
+/// `rand·75` 球内、两随机欧拉角 360°/360°）；`[Particle] Num=1` type0 → 粒子寿命
+/// `fade_in 0.0 + hold 0.45 + fade_out 0.55 = 1.0s`，初缩放抖动/缩放速度/速度/角度全 0
+/// → 粒子**出生后静止**在各自随机点，独立按年龄播图集；帧 15（cell 3,3）整格纯黑（加法混合
+/// 贡献 0）→ 跳过不画。这里逐帧建成 16 个真实 UV/宽高/贴图的单 quad 模型；多粒子的随机点
+/// 用**每次击毁固定种子**的 SplitMix64 生成并锁定（同一次击毁每帧/每次重跑/每粒子恒定），
+/// 这是对原版发射器的确定性展示近似（非逐位复刻原版 RNG/渲染），不是 1:1。
 #[derive(Clone, Debug)]
 struct FxKillFireball {
     /// 真实表 A03 段的 alpha 时序（start/fade_in/hold/fade_out，用于 `CEffect::Update` 同型淡入淡出）。
@@ -553,8 +569,17 @@ struct FxKillFireball {
     frame_models: Vec<usize>,
     /// 每帧时长（秒；真实均为 0.064）。
     frame_durations: Vec<f32>,
-    /// 真实 `[Anim_0] Loop`（真实为 false：夹末帧，不循环）。
+    /// 真实 `[Anim_0] Loop`（真实为 false：非循环）。
     looped: bool,
+    /// 真实 `[Emitter]` type0 字段（interval / radius_random / euler_random_deg …）。
+    emitter: fmt_x::MoxParticleEmitterSpec,
+    /// 真实 `[Particle]` type0 字段（fade_in / hold / fade_out / 全 0 动力学 …）。
+    particle: fmt_x::MoxParticleSpec,
+    /// 每帧 UV 格在真实贴图上是否整格纯黑（真实帧 15 = true）。纯黑在加法混合下贡献 0，
+    /// 直接跳过该帧（避免黑块/无谓 draw）。
+    frame_black: Vec<bool>,
+    /// 展示归一倍率（[`FX_KILL_PARTICLE_DISPLAY_SCALE`]；真实资产 150:75 保持 2:1）。
+    display_scale: f32,
 }
 
 impl FxKillFireball {
@@ -567,13 +592,13 @@ impl FxKillFireball {
             .sum()
     }
 
-    /// 击毁后 `age` 秒应显示的图集帧下标；未到 `stage.start`/非法/空 → None。
-    /// 非循环（真实 Loop=0）：超过图集总时长夹末帧；若某资产声明循环则按总时长取模。
-    fn frame_at(&self, age: f32) -> Option<usize> {
-        if !age.is_finite() || age < self.stage.start || self.frame_models.is_empty() {
+    /// **单个粒子的年龄**（秒，出生时刻 = 0）→ 应显示的图集帧下标；非法/空/超出非循环图集 → None。
+    /// 真实 `[Anim_0]` 16 帧 × 0.064s = 1.024s：`floor(age/0.064)` 夹 0..15；粒子寿命 1.0s 内
+    /// 最大到帧 15（age ≥ 0.96s，纯黑 → 由 `frame_black` 跳过）。
+    fn frame_at_age(&self, age: f32) -> Option<usize> {
+        if !age.is_finite() || age < 0.0 || self.frame_models.is_empty() {
             return None;
         }
-        let mut t = (age - self.stage.start).max(0.0);
         if self.frame_durations.len() != self.frame_models.len() {
             return None;
         }
@@ -581,8 +606,12 @@ impl FxKillFireball {
         if !(total.is_finite() && total > 0.0) {
             return None;
         }
+        let mut t = age;
         if self.looped {
             t %= total;
+        } else if t >= total {
+            // 真实 Loop=0：图集播完不再有帧（粒子寿命 1.0s < 1.024s，正常不会走到这里）。
+            return None;
         }
         let mut acc = 0.0f32;
         for (i, d) in self.frame_durations.iter().enumerate() {
@@ -594,7 +623,49 @@ impl FxKillFireball {
                 return Some(i);
             }
         }
-        Some(self.frame_models.len() - 1)
+        None
+    }
+
+    /// 该帧是否整格纯黑（真实帧 15 = true，加法混合下贡献 0 → 跳过不画）。
+    fn frame_is_black(&self, frame: usize) -> bool {
+        self.frame_black.get(frame).copied().unwrap_or(false)
+    }
+
+    /// 单粒子寿命（秒）= 内层 `fade_in + hold + fade_out`（真实 0.0+0.45+0.55 = 1.0s）。
+    fn particle_lifetime(&self) -> f32 {
+        let p = &self.particle;
+        let life = p.fade_in.max(0.0) + p.hold.max(0.0) + p.fade_out.max(0.0);
+        if life.is_finite() && life > 0.0 {
+            life
+        } else {
+            0.0
+        }
+    }
+
+    /// 本击毁的累计发射数：birth_k = `stage.start + (k+1)·interval` < `stage.total()` 的最大 k+1。
+    /// 真实 A03：start=0.0、interval=0.125、total=2.41 → birth 0.125..2.375 → **19 个粒子**
+    /// （k=0..18）。上限 256 仅防坏资产死循环（真实 19）。
+    fn emission_count(&self) -> usize {
+        let interval = self.emitter.interval;
+        let total = self.stage.total();
+        if !(interval.is_finite() && interval > 0.0 && total.is_finite() && total > 0.0) {
+            return 0;
+        }
+        let mut n = 0usize;
+        while n < 256 {
+            let birth = self.stage.start + (n as f32 + 1.0) * interval;
+            if !(birth < total) {
+                break;
+            }
+            n += 1;
+        }
+        n
+    }
+
+    /// 第 `k` 个粒子的出生时刻（秒，相对击毁瞬间）：`stage.start + (k+1)·interval`
+    /// （真实 A03：0.125, 0.25, …, 2.375）。
+    fn particle_birth(&self, k: usize) -> f32 {
+        self.stage.start + (k as f32 + 1.0) * self.emitter.interval
     }
 }
 
@@ -925,7 +996,7 @@ fn hit_plan_with_motion(
 }
 
 /// 击毁二次爆炸的单 billboard 世界矩阵（docs/224）：相机 right/up 张成屏幕平面，
-/// 局部 XY quad 的 `scale` 倍，平移到真实目标位置 `at`（行向量约定 `p' = p * world`）。
+/// 局部 XY quad 的 `scale` 倍，平移到世界位置 `at`（行向量约定 `p' = p * world`）。
 fn kill_billboard_world(at: [f32; 3], camera_forward: [f32; 3], scale: f32) -> Option<Mat4> {
     if !at.iter().all(|x| x.is_finite()) || !scale.is_finite() || scale <= 0.0 {
         return None;
@@ -950,16 +1021,112 @@ fn kill_billboard_world(at: [f32; 3], camera_forward: [f32; 3], scale: f32) -> O
     })
 }
 
-/// docs/224：真实击毁二次爆炸计划（纯函数）：
+/// docs/226：SplitMix64 finalizer（雪崩混合；纯函数）。
+#[inline]
+fn splitmix64_mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// SplitMix64 下一步（状态推进 + 输出）。
+#[inline]
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    splitmix64_mix(*state)
+}
+
+/// `[0, 1)` 均匀 f32（24 位尾数，严格 < 1）。
+#[inline]
+fn fx_rand_unit(state: &mut u64) -> f32 {
+    ((splitmix64_next(state) >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+/// docs/226：**每次击毁固定种子**的稳定哈希（FNV-1a 64 + SplitMix64 finalizer）。
+/// 输入 = 目标 `mu_id` 字节 + 击毁序号 `kill_seq` + 击杀时刻 `killed_at` 的 f32 位模式。
+/// 同一次击毁每帧/每次重跑输入不变 → 种子恒定（粒子偏移不逐帧重抽）；不同目标/序号/时刻 →
+/// 不同种子（m2battle 六处击毁分布各异）。种子只用于**展示近似**的随机点，**不参与规则/伤害**。
+fn kill_fx_seed(target_id: &str, kill_seq: u32, killed_at: f32) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for b in target_id.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h = splitmix64_mix(h ^ (kill_seq as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    splitmix64_mix(h ^ killed_at.to_bits() as u64)
+}
+
+/// docs/226：第 `k` 个粒子在效果原点局部球内的**固定**偏移（raw 世界单位）。
+/// 按真实 `[Emitter]` 字段：`r = radius_base + rand·radius_random`（真实 = rand·75，≤75）；
+/// 两个随机角 `a_i = rand·euler_random_deg[i]`（真实各 [0, 360°)）把 `(0,0,r)` 先绕 X 轴、
+/// 再绕 Y 轴旋转（Euler X→Y；两角各 360° 时覆盖整球，|offset| = r）。
+/// 每粒子子种子 = `mix(seed ⊕ (k+1)·黄金常数)` —— 只依赖击毁种子与粒子序号，不依赖帧号、
+/// 不依赖当前存活粒子数、不逐帧重抽；同一次击毁同一 k 的偏移永远相同。
+/// 真实 `translation_jitter` / `secondary_*` 全 0，未参与（若资产非 0 会在加载时记 warning）。
+fn kill_particle_offset(seed: u64, k: usize, emitter: &fmt_x::MoxParticleEmitterSpec) -> [f32; 3] {
+    let mut st = splitmix64_mix(seed ^ (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let ur = fx_rand_unit(&mut st);
+    let ua1 = fx_rand_unit(&mut st);
+    let ua2 = fx_rand_unit(&mut st);
+    let r = (emitter.radius_base + ur * emitter.radius_random).max(0.0);
+    let a1 = ua1 * emitter.euler_random_deg[0].to_radians();
+    let a2 = ua2 * emitter.euler_random_deg[1].to_radians();
+    // (0,0,r) 先绕 X 轴转 a1 → (0, −r·sin a1, r·cos a1)，再绕 Y 轴转 a2：
+    //   x' = r·cos a1·sin a2；y' = −r·sin a1；z' = r·cos a1·cos a2（模长 = r）。
+    let (s1, c1) = a1.sin_cos();
+    let (s2, c2) = a2.sin_cos();
+    let r_c1 = r * c1;
+    [r_c1 * s2, -r * s1, r_c1 * c2]
+}
+
+/// docs/226：粒子**内层** alpha（真实 `[Particle] #2 fade_in / #3 hold / #5 fade_out` 秒）：
+/// * `age < 0` / 非有限 / 寿命 ≤ 0 → 0（未出生/非法）；
+/// * `age < fade_in` → `age / fade_in`（真实 fade_in = 0 → 出生即满亮）；
+/// * `age < fade_in + hold` → 1；
+/// * `age < fade_in + hold + fade_out` → `1 − (age − fade_in − hold) / fade_out`；
+/// * 否则 0（`age ≥ 寿命` 死亡）。
+/// 真实 A03：age < 0.45 → 1；0.45 ≤ age < 1.0 线性 → 0；age ≥ 1.0 → 0。
+fn kill_particle_inner_alpha(p: &fmt_x::MoxParticleSpec, age: f32) -> f32 {
+    if !age.is_finite() || age < 0.0 {
+        return 0.0;
+    }
+    let fade_in = p.fade_in.max(0.0);
+    let hold = p.hold.max(0.0);
+    let fade_out = p.fade_out.max(0.0);
+    let total = fade_in + hold + fade_out;
+    if !(total.is_finite() && total > 0.0) || age >= total {
+        return 0.0;
+    }
+    if age < fade_in {
+        (age / fade_in).clamp(0.0, 1.0)
+    } else if age < fade_in + hold {
+        1.0
+    } else if fade_out > 0.0 {
+        (1.0 - (age - fade_in - hold) / fade_out).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// docs/226：真实击毁二次爆炸计划（纯函数）：
 /// * `age` = 击毁后秒数；总寿命 = 各段 `total()` 最大值（真实 `oe050A.tbl` = 2.41s：
 ///   A01 .033+.034+.033+.033=.133、A02 0+0+.167+.233=.400、A03 0+.01+1.4+1=2.41）；
 ///   到总寿命/非法/空槽位 → 空。
 /// * 网格层 A01/A02（真实 `.x` + 真实 `_motion_0.x`）：alpha 用表；`motion_t = age − start`；
 ///   有 motion 时基线已按峰值归一（峰值半尺寸 200 / 230 世界单位），静态回退保持满尺寸只做 alpha；
-///   `tint = FX_KILL_MESH_TINT·alpha`。
-/// * 粒子图集层 A03（`fireball = Some`）：用 A03 表 alpha；真实 16 帧 UV 图集按 `Anim_0` 的
-///   0.064s/帧推进，夹末帧；单相机向 billboard，世界尺度 `150×FX_KILL_FIREBALL_DISPLAY_SCALE`；
-///   `tint = FX_KILL_FIREBALL_TINT·alpha`；`motion_t=None`（不套用不存在的 motion）。
+///   `tint = FX_KILL_MESH_TINT·alpha`；世界矩阵线性部分乘 `view_zoom`（仅显示补偿）。
+/// * 粒子发射器层 A03（`fireball = Some`）：用 A03 表**外层** alpha × 每粒子**内层** alpha；
+///   发射器按真实 `interval` 每 `birth_k = stage.start + (k+1)·interval` 生 1 个粒子，
+///   `k = 0..emission_count()`（真实 2.41/0.125 → 19 个，birth 0.125..2.375s）；
+///   粒子年龄 `p_age = age − birth_k`，`0 ≤ p_age < 1.0` 存活（`≥1.0` 死亡）；
+///   图集帧 = 逐粒子自出生起按 `Anim_0` 的 0.064s/帧推进（`frame_at_age`），
+///   帧 15 整格纯黑（`frame_black`）→ 跳过不画；每个存活粒子一个独立 `FxDrawCpu`：
+///   * 位置 = 目标点 `at` + `kill_particle_offset(seed, k, emitter) × display_scale × view_zoom`
+///     （真实球内半径 ≤75 raw → 展示 ×2 → ≤150；宽景 1.70 时与 quad 同倍率放大）；
+///   * quad = 真实图集帧单 quad（±75，UV/150×150/贴图），相机向 billboard，尺度
+///     `display_scale × view_zoom`（×2 → 300×300；**quad:偏移半径 = 150:75 = 2:1** 保持）；
+///   * `tint = FX_KILL_FIREBALL_TINT × 外层 alpha × 内层 alpha`；`motion_t = None`。
+///   粒子**无速度/无旋转/无缩放增长**（真实动力学字段全 0），静止在各自随机点播自己的年龄帧。
 /// 每段各自按表 alpha≤0 跳过；A01 的起始偏移 .033s 让「命中星芒先亮 → 击毁火球随后放大」。
 fn kill_plan_with_fireball(
     at: [f32; 3],
@@ -967,6 +1134,8 @@ fn kill_plan_with_fireball(
     kill_slots: &[FxHitSlot],
     fireball: Option<&FxKillFireball>,
     camera_forward: [f32; 3],
+    view_zoom: f32,
+    seed: u64,
 ) -> Vec<FxDrawCpu> {
     if !age.is_finite() || age < 0.0 || kill_slots.is_empty() {
         return Vec::new();
@@ -975,6 +1144,11 @@ fn kill_plan_with_fireball(
     if !(lifetime.is_finite() && lifetime > 0.0) || age >= lifetime {
         return Vec::new();
     }
+    let zoom = if view_zoom.is_finite() && view_zoom > 0.0 {
+        view_zoom
+    } else {
+        1.0
+    };
     let mut out = Vec::new();
     for slot in kill_slots {
         let Some(model) = slot.model else {
@@ -985,9 +1159,9 @@ fn kill_plan_with_fireball(
             continue;
         }
         let (scale, motion_t) = if slot.motion {
-            (slot.base_scale, Some((age - slot.stage.start).max(0.0)))
+            (slot.base_scale * zoom, Some((age - slot.stage.start).max(0.0)))
         } else {
-            (slot.base_scale, None)
+            (slot.base_scale * zoom, None)
         };
         out.push(FxDrawCpu {
             model,
@@ -997,20 +1171,44 @@ fn kill_plan_with_fireball(
         });
     }
     if let Some(fb) = fireball {
-        let alpha = fb.stage.alpha_at(age);
-        if alpha > 0.0 {
-            if let Some(frame) = fb.frame_at(age) {
-                if let (Some(model), Some(world)) = (
-                    fb.frame_models.get(frame).copied(),
-                    kill_billboard_world(at, camera_forward, FX_KILL_FIREBALL_DISPLAY_SCALE),
-                ) {
-                    out.push(FxDrawCpu {
-                        model,
-                        world,
-                        tint: FX_KILL_FIREBALL_TINT * alpha,
-                        motion_t: None,
-                    });
+        let outer_alpha = fb.stage.alpha_at(age);
+        let scale = fb.display_scale * zoom;
+        let life = fb.particle_lifetime();
+        if outer_alpha > 0.0 && scale.is_finite() && scale > 0.0 && life > 0.0 {
+            for k in 0..fb.emission_count() {
+                let birth = fb.particle_birth(k);
+                let p_age = age - birth;
+                if p_age < 0.0 || p_age >= life {
+                    continue;
                 }
+                let inner = kill_particle_inner_alpha(&fb.particle, p_age);
+                if inner <= 0.0 {
+                    continue;
+                }
+                let Some(frame) = fb.frame_at_age(p_age) else {
+                    continue;
+                };
+                if fb.frame_is_black(frame) {
+                    continue;
+                }
+                let Some(model) = fb.frame_models.get(frame).copied() else {
+                    continue;
+                };
+                let off = kill_particle_offset(seed, k, &fb.emitter);
+                let center = [
+                    at[0] + off[0] * scale,
+                    at[1] + off[1] * scale,
+                    at[2] + off[2] * scale,
+                ];
+                let Some(world) = kill_billboard_world(center, camera_forward, scale) else {
+                    continue;
+                };
+                out.push(FxDrawCpu {
+                    model,
+                    world,
+                    tint: FX_KILL_FIREBALL_TINT * outer_alpha * inner,
+                    motion_t: None,
+                });
             }
         }
     }
@@ -1630,9 +1828,42 @@ fn load_fx_model(
     }
 }
 
-/// docs/224：把真实 `oe050A03.mox` 的粒子图集（16 帧 4×4 UV/150×150/0.064s + `oe050U00.bmp`）
-/// 建成 16 个单 quad 模型，返回单 billboard 近似播放数据。任何一步失败只记 warning 并返回 None
-/// （A01/A02 真实网格层仍可照常播放，不会留下半改状态）。
+/// docs/226：真实贴图上一格 UV 是否**整格纯黑**（RGB 全 0；alpha 恒 255 不算）。
+/// UV 是归一化 top-down `[u0,v0,u1,v1]`；真实 `oe050U00.bmp` 的帧 15（cell 3,3 = 0.75..1.0）
+/// 整格纯黑 → true。加法混合下纯黑贡献 0，可跳过该帧（无黑块、无谓 draw）。
+fn fx_atlas_cell_is_black(surf: &fmt_image::Surface, uv: [f32; 4]) -> bool {
+    let [u0, v0, u1, v1] = uv;
+    if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite()) {
+        return false;
+    }
+    let w = surf.width as f32;
+    let h = surf.height as f32;
+    if !(w > 0.0 && h > 0.0) || surf.pixels.len() < (surf.width as usize) * (surf.height as usize) * 4 {
+        return false;
+    }
+    let clamp_x = |v: f32| v.max(0.0).min(w) as u32;
+    let clamp_y = |v: f32| v.max(0.0).min(h) as u32;
+    let x0 = clamp_x(u0.min(u1) * w);
+    let x1 = clamp_x(u0.max(u1) * w);
+    let y0 = clamp_y(v0.min(v1) * h);
+    let y1 = clamp_y(v0.max(v1) * h);
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let o = ((y as usize) * (surf.width as usize) + x as usize) * 4;
+            if surf.pixels[o] != 0 || surf.pixels[o + 1] != 0 || surf.pixels[o + 2] != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// docs/226：把真实 `oe050A03.mox` 的粒子图集（16 帧 4×4 UV/150×150/0.064s + `oe050U00.bmp`）
+/// 建成 16 个单 quad 模型，并用真实 `[Emitter]`/`[Particle]` type0 字段返回多粒子发射器近似数据。
+/// 任何一步失败只记 warning 并返回 None（A01/A02 真实网格层仍可照常播放，不会留下半改状态）。
 fn load_kill_fireball(
     assets: &Assets,
     mox_name: &str,
@@ -1662,6 +1893,18 @@ fn load_kill_fireball(
         ));
         return None;
     };
+    let Some(emitter) = atlas.emitter.clone() else {
+        warnings.push(format!(
+            "[M2 特效] {mox_name} 的 [Emitter] 不是已实测的 type0 布局（Num=1/type0/单模板/#0..#13），击毁 A03 粒子层跳过"
+        ));
+        return None;
+    };
+    let Some(particle) = atlas.particle.clone() else {
+        warnings.push(format!(
+            "[M2 特效] {mox_name} 的 [Particle] 不是已实测的 type0 布局（Num=1/type0/Anim_0/#0..#14），击毁 A03 粒子层跳过"
+        ));
+        return None;
+    };
     let key = atlas.texture.trim().to_ascii_lowercase();
     if !textures.contains_key(&key) {
         let decoded = assets
@@ -1688,6 +1931,40 @@ fn load_kill_fireball(
             }
         }
     }
+    // 真实 A03 动力学字段全 0（静止粒子）；本近似只实现这一形态。若别的资产非 0，如实 warning。
+    let static_only = emitter.translation_jitter == [0.0; 3]
+        && !emitter.local_space
+        && emitter.secondary_length_random == 0.0
+        && emitter.secondary_length_base == 0.0
+        && particle.scale_jitter == [0.0; 3]
+        && particle.scale_speed == [0.0; 3]
+        && particle.speed_base == 0.0
+        && particle.speed_random == 0.0
+        && particle.spin_base == 0.0
+        && particle.spin_random == 0.0
+        && particle.angle_base_deg == [0.0; 3]
+        && particle.angle_random_deg == [0.0; 3]
+        && particle.hold_jitter == 0.0
+        && particle.fade_out_jitter == 0.0;
+    if !static_only {
+        warnings.push(format!(
+            "[M2 特效] {mox_name} 粒子动力学字段非 0（速度/自旋/缩放/第二向量/局部空间/时长抖动之一），当前近似只实现 A03 式静止粒子，忽略这些动力学"
+        ));
+    }
+    let frame_black: Vec<bool> = match textures.get(&key) {
+        Some(surf) => atlas
+            .frames
+            .iter()
+            .map(|fr| fx_atlas_cell_is_black(surf, fr.uv))
+            .collect(),
+        None => {
+            warnings.push(format!(
+                "[M2 特效] {mox_name} 粒子图集贴图 {} 解码后缺失，击毁 A03 层跳过",
+                atlas.texture
+            ));
+            return None;
+        }
+    };
     let mut frame_models = Vec::with_capacity(atlas.frames.len());
     let mut frame_durations = Vec::with_capacity(atlas.frames.len());
     for (fi, fr) in atlas.frames.iter().enumerate() {
@@ -1728,23 +2005,53 @@ fn load_kill_fireball(
         frame_models,
         frame_durations,
         looped: atlas.looped,
+        emitter: emitter.clone(),
+        particle: particle.clone(),
+        frame_black,
+        display_scale: FX_KILL_PARTICLE_DISPLAY_SCALE,
+    };
+    let black_frames: Vec<usize> = fb
+        .frame_black
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| b.then_some(i))
+        .collect();
+    let black_note = if black_frames.is_empty() {
+        "无纯黑帧".to_owned()
+    } else {
+        format!(
+            "整格纯黑帧 {:?} 跳过不画（加法混合贡献 0）",
+            black_frames
+        )
     };
     fx_loaded.push(format!(
-        "{mox_name}（粒子图集近似：{} 帧来自 [Mesh] #0/#10/…；贴图 {} {}×{}；每帧 {:.3}s 共 {:.3}s，Loop={} 夹末帧；单相机向 billboard，未实现原版 Emitter/Particle 动力学）",
+        "{mox_name}（真实粒子发射器近似：[Emitter] type0 每 {:.3}s 发 1 个、球半径 rand×{:.0}+{:.0}、随机欧拉角 {:.0}°/{:.0}°；[Particle] type0 fade_in {:.2}/hold {:.2}/fade_out {:.2}s（寿命 {:.2}s）、初缩放抖动/缩放速度/速度/角度全 0 → 静止粒子；{} 帧图集来自 [Mesh] #0/#10/…，贴图 {} {}×{}，每帧 {:.3}s 共 {:.3}s，Loop={}；{}；固定种子 SplitMix64 随机点、每击毁 {} 粒子、稳态最多 8 个并发，quad×{:.1} = 300 全宽:偏移半径≤150 = 2:1 展示归一）",
+        emitter.interval,
+        emitter.radius_random,
+        emitter.radius_base,
+        emitter.euler_random_deg[0],
+        emitter.euler_random_deg[1],
+        particle.fade_in,
+        particle.hold,
+        particle.fade_out,
+        fb.particle_lifetime(),
         fb.frame_models.len(),
         atlas.texture,
         textures.get(&key).map(|s| s.width).unwrap_or(0),
         textures.get(&key).map(|s| s.height).unwrap_or(0),
         fb.frame_durations.first().copied().unwrap_or(0.0),
         fb.atlas_duration(),
-        if fb.looped { 1 } else { 0 }
+        if fb.looped { 1 } else { 0 },
+        black_note,
+        fb.emission_count(),
+        fb.display_scale,
     ));
     Some(fb)
 }
 
 /// docs/224：读取真实 `oe050A.tbl`（Effects id 50 → A 套）并加载击毁二次爆炸层：
 /// Effect0 `oe050A01.mox` / Effect1 `oe050A02.mox` 为真实 `.x` + `_motion_0.x`；
-/// Effect2 `oe050A03.mox` 为粒子图集（无 `.x`/motion）→ 单 billboard 图集近似。
+/// Effect2 `oe050A03.mox` 为真实粒子发射器（无 `.x`/motion）→ 固定种子静止多粒子近似。
 /// 返回 `(表顺序槽位, 可选图集层)`；表读不到/解析失败→空 + warning（不影响既有命中连播）。
 fn load_kill_fx(
     assets: &Assets,
@@ -2446,12 +2753,36 @@ impl SlgReal3d {
             .as_ref()
             .map(|f| f.frame_models.len())
             .unwrap_or(0);
+        let fx_kill_p_interval = fx_kill_fireball
+            .as_ref()
+            .map(|f| f.emitter.interval)
+            .unwrap_or(0.0);
+        let fx_kill_p_radius = fx_kill_fireball
+            .as_ref()
+            .map(|f| f.emitter.radius_random)
+            .unwrap_or(0.0);
+        let fx_kill_p_angles = fx_kill_fireball
+            .as_ref()
+            .map(|f| f.emitter.euler_random_deg)
+            .unwrap_or([0.0, 0.0]);
+        let fx_kill_p_fade = fx_kill_fireball
+            .as_ref()
+            .map(|f| (f.particle.fade_in, f.particle.hold, f.particle.fade_out))
+            .unwrap_or((0.0, 0.0, 0.0));
+        let fx_kill_p_count = fx_kill_fireball
+            .as_ref()
+            .map(|f| f.emission_count())
+            .unwrap_or(0);
+        let fx_kill_p_scale = fx_kill_fireball
+            .as_ref()
+            .map(|f| f.display_scale)
+            .unwrap_or(0.0);
         let fx_motion_loaded = fx_models.iter().filter(|m| m.motion.is_some()).count();
         let fx_note = if fx_loaded.is_empty() {
             "M2 0x1002 CEffect 静态特效未启用（资产缺失/解析失败，见 warning）".to_owned()
         } else {
             format!(
-                "M2 0x1002 CEffect 真实 motion 关键帧近似（真实资产 {}；其中 {} 个绑定真实 *_motion_0.x：rotation 四元数 nlerp / scale / translation，t=秒、首帧前夹首值、末帧后夹末帧不循环；命中 oe521A.tbl {} 段中 {} 段加载，按真实表起始/淡入/保持/淡出时序连播 {:.3}s，各段 t_local=age−start 共用同一时钟采样（A01–03 为 1 AnimSet 含 3 Animation / 0.266s，A04–06 为 1 Animation / 0.600s）；束身 oe130A02 沿屏幕光束方向铺 {} 段、局部时间=progress×3.0s（0.5s 后夹末帧）；击毁二次爆炸 oe050A.tbl {} 段中 {} 段网格加载（oe050A01/oe050A02 真实网格+motion；oe050A03 粒子图集 {} 帧单 billboard 近似，oe050U00.bmp 4×4/每帧 0.064s 夹末帧，原版 Emitter/Particle 动力学未实现），表总寿命 {:.3}s，仅真实 0x1002 命中击毁触发一次；3D 加法混合；展示基线按 motion 峰值归一，未实现原版粒子发射器/混合/音效，非 1:1）",
+                "M2 0x1002 CEffect 真实 motion 关键帧近似（真实资产 {}；其中 {} 个绑定真实 *_motion_0.x：rotation 四元数 nlerp / scale / translation，t=秒、首帧前夹首值、末帧后夹末帧不循环；命中 oe521A.tbl {} 段中 {} 段加载，按真实表起始/淡入/保持/淡出时序连播 {:.3}s，各段 t_local=age−start 共用同一时钟采样（A01–03 为 1 AnimSet 含 3 Animation / 0.266s，A04–06 为 1 Animation / 0.600s）；束身 oe130A02 沿屏幕光束方向铺 {} 段、局部时间=progress×3.0s（0.5s 后夹末帧）；击毁二次爆炸 oe050A.tbl {} 段中 {} 段网格加载（oe050A01/oe050A02 真实网格+motion；oe050A03 真实粒子发射器近似：{} 帧图集 oe050U00.bmp 4×4/每帧 0.064s，[Emitter] type0 每 {:.3}s 发 1 个、球半径 rand×{:.0}、随机欧拉角 {:.0}°/{:.0}°，[Particle] type0 fade_in {:.2}/hold {:.2}/fade_out {:.2}s、初缩放抖动/缩放速度/速度/角度全 0 → 出生后静止；固定种子 SplitMix64 随机点每击毁 {} 粒子、稳态最多 8 并发，帧15 整格纯黑跳过；quad×{:.1}=300 全宽:偏移半径≤150=2:1 展示归一），表总寿命 {:.3}s，仅真实 0x1002 命中击毁触发一次；3D 加法混合；展示基线按 motion 峰值归一，粒子发射器为固定种子静止多粒子展示近似（非原版 RNG/发射时钟逐位），未实现原版混合/音效，非 1:1）",
                 fx_loaded.join(" + "),
                 fx_motion_loaded,
                 fx_hits.len(),
@@ -2461,6 +2792,15 @@ impl SlgReal3d {
                 fx_kills.len(),
                 fx_kill_mesh_loaded,
                 fx_kill_frames,
+                fx_kill_p_interval,
+                fx_kill_p_radius,
+                fx_kill_p_angles[0],
+                fx_kill_p_angles[1],
+                fx_kill_p_fade.0,
+                fx_kill_p_fade.1,
+                fx_kill_p_fade.2,
+                fx_kill_p_count,
+                fx_kill_p_scale,
                 fx_kill_life
             )
         };
@@ -3228,25 +3568,24 @@ impl SlgReal3d {
                 }
             }
         }
-        // docs/224：击毁二次爆炸层（oe050A.tbl）——追加在命中连播之后，围绕同一真实目标 3D 位置；
-        // 宽景倍率只围绕各自锚点放大线性部分（不移动锚点、不改计时）。
+        // docs/226：击毁二次爆炸层（oe050A.tbl）——追加在命中连播之后，围绕同一真实目标 3D 位置。
+        // 宽景倍率 `zoom` 传进 `kill_plan_with_fireball`：A01/A02 网格围绕真实锚点放大线性部分
+        // （不移动锚点、不改计时）；A03 粒子的 quad 与随机偏移**同乘 zoom**（围绕效果原点缩放，
+        // 保持 quad:半径=2:1）。粒子随机种子 = 目标 id + 击毁序号 + 击杀时刻的稳定哈希。
         for k in kills {
             let Some(at) = self.instance_translation(&k.target_id) else {
                 continue;
             };
-            let first = out.len();
+            let seed = kill_fx_seed(&k.target_id, k.kill_seq, k.killed_at);
             out.extend(kill_plan_with_fireball(
                 at,
                 k.age,
                 &self.fx_kills,
                 self.fx_kill_fireball.as_ref(),
                 camera_forward,
+                zoom,
+                seed,
             ));
-            if zooming {
-                for d in &mut out[first..] {
-                    scale_fx_draw_about_anchor(d, zoom);
-                }
-            }
         }
         out
     }
@@ -4538,21 +4877,70 @@ mod tests {
         assert_eq!((r.textures["oe051u00.bmp"].width, r.textures["oe051u00.bmp"].height), (128, 128));
         assert_eq!((r.textures["oe052u00.bmp"].width, r.textures["oe052u00.bmp"].height), (128, 128));
         assert_eq!((r.textures["oe050u00.bmp"].width, r.textures["oe050u00.bmp"].height), (256, 256));
-        // A03 真实粒子图集：16 帧，单 quad 模型 10..25，UV 来自真实 [Mesh]，0.064s/帧，非循环夹末帧。
-        let fb = r.fx_kill_fireball.as_ref().expect("A03 粒子图集近似层");
+        // A03 真实粒子发射器：16 帧图集（单 quad 模型 10..25）+ 真实 [Emitter]/[Particle] type0 字段。
+        let fb = r.fx_kill_fireball.as_ref().expect("A03 粒子发射器近似层");
         assert_eq!(fb.frame_models, (10..26).collect::<Vec<usize>>());
         assert_eq!(fb.frame_durations.len(), 16);
         assert!(fb.frame_durations.iter().all(|d| (*d - 0.064).abs() < 1e-6));
         assert!(!fb.looped);
         assert!((fb.atlas_duration() - 1.024).abs() < 1e-5, "16×0.064=1.024s");
         assert_eq!(fb.stage.mox, "oe050A03.mox");
-        assert_eq!(fb.frame_at(0.0), Some(0));
-        assert_eq!(fb.frame_at(0.063), Some(0));
-        assert_eq!(fb.frame_at(0.064), Some(1));
-        assert_eq!(fb.frame_at(1.0), Some(15));
-        assert_eq!(fb.frame_at(99.0), Some(15), "非循环夹末帧");
-        assert_eq!(fb.frame_at(-0.1), None);
-        assert_eq!(fb.frame_at(f32::NAN), None);
+        // [Emitter] type0 真实字段：0.125s / 75 / 360°/360° / 全 0 第二向量与局部空间标志 0。
+        let em = &fb.emitter;
+        assert_eq!(em.kind, 0);
+        assert_eq!(em.particle_template, 0);
+        assert!((em.interval - 0.125).abs() < 1e-7, "Emitter #2 发射间隔 0.125s");
+        assert_eq!(em.frame, "", "Emitter #3 Frame 名真实为空串（键存在）");
+        assert!((em.radius_random - 75.0).abs() < 1e-6, "Emitter #4 半径随机幅度 75");
+        assert_eq!(em.radius_base, 0.0, "Emitter #5 半径基准 0");
+        assert_eq!(em.euler_random_deg, [360.0, 360.0], "Emitter #6/#7 随机欧拉角 360°/360°");
+        assert_eq!(em.translation_jitter, [0.0, 0.0, 0.0], "Emitter #8");
+        assert_eq!(em.secondary_length_random, 0.0, "Emitter #9");
+        assert_eq!(em.secondary_length_base, 0.0, "Emitter #10");
+        assert_eq!(em.secondary_random_deg, [360.0, 360.0], "Emitter #11/#12");
+        assert!(!em.local_space, "Emitter #13 = 0 世界空间");
+        // [Particle] type0 真实字段：fade_in 0.0 / hold 0.45 / fade_out 0.55，其余动力学全 0 → 静止。
+        let ps = &fb.particle;
+        assert_eq!((ps.kind, ps.animation), (0, 0), "Particle #0 type0 / #1 Anim_0");
+        assert_eq!(ps.fade_in, 0.0, "Particle #2 淡入 0");
+        assert!((ps.hold - 0.45).abs() < 1e-7, "Particle #3 满亮保持 0.45s");
+        assert_eq!(ps.hold_jitter, 0.0, "Particle #4");
+        assert!((ps.fade_out - 0.55).abs() < 1e-7, "Particle #5 淡出 0.55s");
+        assert_eq!(ps.fade_out_jitter, 0.0, "Particle #6");
+        assert_eq!(ps.scale_jitter, [0.0, 0.0, 0.0], "Particle #7 初缩放抖动全 0");
+        assert_eq!(ps.scale_speed, [0.0, 0.0, 0.0], "Particle #8 缩放速度全 0");
+        assert_eq!((ps.speed_base, ps.speed_random), (0.0, 0.0), "Particle #9/#10 速度全 0");
+        assert_eq!((ps.spin_base, ps.spin_random), (0.0, 0.0), "Particle #11/#12 全 0");
+        assert_eq!(ps.angle_base_deg, [0.0, 0.0, 0.0], "Particle #13 基础角全 0");
+        assert_eq!(ps.angle_random_deg, [0.0, 0.0, 0.0], "Particle #14 角随机全 0");
+        assert!((fb.particle_lifetime() - 1.0).abs() < 1e-6, "粒子寿命 0+0.45+0.55 = 1.0s");
+        assert_eq!(fb.display_scale, FX_KILL_PARTICLE_DISPLAY_SCALE);
+        assert!((fb.display_scale - 2.0).abs() < 1e-6, "展示归一 2.0：quad 300×300 / 偏移半径≤150");
+        // 发射时序：birth_k=(k+1)*0.125；2.41s 表寿命内累计 19 个（birth 0.125..2.375）。
+        assert_eq!(fb.emission_count(), 19, "每击毁累计 ≈19 粒子（k=0..18）");
+        for k in 0..19 {
+            assert!((fb.particle_birth(k) - (k as f32 + 1.0) * 0.125).abs() < 1e-6, "birth[{k}]");
+        }
+        assert!((fb.particle_birth(0) - 0.125).abs() < 1e-6);
+        assert!((fb.particle_birth(18) - 2.375).abs() < 1e-6);
+        assert!(fb.particle_birth(19) >= 2.41, "第 20 个 birth 2.5s 超出表寿命 2.41s，不发射");
+        // 逐粒子图集：0.064s/帧、非循环；帧 15（0.96..1.024s）整格纯黑 → 跳过不画。
+        assert_eq!(fb.frame_at_age(0.0), Some(0));
+        assert_eq!(fb.frame_at_age(0.063), Some(0));
+        assert_eq!(fb.frame_at_age(0.064), Some(1));
+        assert_eq!(fb.frame_at_age(0.959), Some(14), "age 0.959 → floor(14.98)=14");
+        // 注：0.96f32 略小于 15×0.064f32（0.9600001），恰在边界时按累计时长仍落帧 14；0.961 起严格帧 15。
+        assert_eq!(fb.frame_at_age(0.961), Some(15), "age≥~0.96 → 帧15（纯黑）");
+        assert_eq!(fb.frame_at_age(1.0), Some(15), "1.0s 内最大帧 15");
+        assert_eq!(fb.frame_at_age(1.024), None, "非循环：超过图集 1.024s 无帧");
+        assert_eq!(fb.frame_at_age(-0.1), None);
+        assert_eq!(fb.frame_at_age(f32::NAN), None);
+        // 帧 15 整格纯黑（由真实贴图 RGB 逐像素判定），其它 15 帧有亮像素。
+        assert!(fb.frame_is_black(15), "真实图集帧 15（cell 3,3）整格纯黑");
+        for f in 0..15 {
+            assert!(!fb.frame_is_black(f), "帧 {f} 不是纯黑，应正常画");
+        }
+        assert_eq!(fb.frame_black.iter().filter(|b| **b).count(), 1);
         for (idx, uv, uv_expect) in [
             (10usize, r.fx_models[10].parts[0].vertices.iter().map(|v| v.uv).collect::<Vec<_>>(),
              [[0.0, 0.0], [0.25, 0.0], [0.25, 0.25], [0.0, 0.25]]),
@@ -4580,8 +4968,16 @@ mod tests {
             "oe050A02.mox",
             "oe050A02_motion_0.x",
             "oe050A03.mox",
-            "粒子图集",
-            "oe050U00.bmp 4×4/每帧 0.064s 夹末帧",
+            "真实粒子发射器近似",
+            "oe050U00.bmp 4×4/每帧 0.064s",
+            "[Emitter] type0 每 0.125s 发 1 个",
+            "球半径 rand×75",
+            "随机欧拉角 360°/360°",
+            "[Particle] type0 fade_in 0.00/hold 0.45/fade_out 0.55s",
+            "初缩放抖动/缩放速度/速度/角度全 0 → 出生后静止",
+            "固定种子 SplitMix64 随机点每击毁 19 粒子、稳态最多 8 并发",
+            "帧15 整格纯黑跳过",
+            "quad×2.0=300 全宽:偏移半径≤150=2:1",
             "其中 10 个绑定真实 *_motion_0.x",
             "击毁二次爆炸 oe050A.tbl 3 段中 2 段网格加载",
             "表总寿命 2.410s",
@@ -4590,97 +4986,306 @@ mod tests {
         ] {
             assert!(r.info.contains(needle), "info 应含 {needle}：{}", r.info);
         }
-        // ---- 纯函数 kill_plan：表 alpha + 真实 motion_t + 粒子图集逐帧/夹末帧 ----
+        // ---- 纯函数 kill_plan：表 alpha + 真实 motion_t + 多粒子发射器时序/位置/alpha ----
         let at = [-11300.0, 600.0, 6000.0];
         let fwd = forward_from_ypr(125f32.to_radians(), (-16f32).to_radians());
-        let plan = |age: f32| kill_plan_with_fireball(at, age, &r.fx_kills, r.fx_kill_fireball.as_ref(), fwd);
-        // age=0：A02 alpha=1 但 motion scale=0（真实首帧），A01 start=.033 未起，A03 fade_in=.01 为 0。
+        let seed = kill_fx_seed("MU201", 0, 4.025);
+        let planf = |age: f32, seed: u64| {
+            kill_plan_with_fireball(at, age, &r.fx_kills, r.fx_kill_fireball.as_ref(), fwd, 1.0, seed)
+        };
+        let plan = |age: f32| planf(age, seed);
+        let models = |p: &[FxDrawCpu]| p.iter().map(|d| d.model).collect::<Vec<_>>();
+        // 固定种子哈希：同输入恒定；目标/序号/击杀时刻任一不同 → 种子不同。
+        assert_eq!(seed, kill_fx_seed("MU201", 0, 4.025));
+        assert_ne!(seed, kill_fx_seed("MU202", 0, 4.025));
+        assert_ne!(seed, kill_fx_seed("MU201", 1, 4.025));
+        assert_ne!(seed, kill_fx_seed("MU201", 0, 4.05));
+        // 粒子偏移：半径 ≤75 raw；同 k 恒定；不同 k 不同；不同种子不同。
+        let fb = r.fx_kill_fireball.as_ref().unwrap();
+        let offs: Vec<[f32; 3]> = (0..19).map(|k| kill_particle_offset(seed, k, &fb.emitter)).collect();
+        for (k, o) in offs.iter().enumerate() {
+            let len = len3(*o);
+            assert!(len.is_finite() && len <= 75.0 + 1e-3, "粒子 {k} 偏移半径 {len} 必须 ≤75 raw");
+            assert_eq!(*o, kill_particle_offset(seed, k, &fb.emitter), "同 k 不逐帧重抽");
+        }
+        assert!(offs.iter().any(|o| len3(*o) > 5.0), "至少应有明显离开中心的粒子");
+        assert_ne!(offs[0], offs[1], "不同粒子偏移不同");
+        assert_ne!(offs[1], offs[2]);
+        assert_ne!(
+            kill_particle_offset(kill_fx_seed("MU202", 0, 4.025), 0, &fb.emitter),
+            offs[0],
+            "不同击毁种子 → 不同偏移"
+        );
+        let spread = offs.iter().map(|o| o[0].abs() + o[1].abs() + o[2].abs()).sum::<f32>();
+        assert!(spread > 100.0, "19 个粒子应分散在球内：{spread}");
+        // 内层 alpha：age<0 / NaN → 0；出生即满亮（fade_in=0）；0.45..1.0 线性淡出；≥1.0 死亡。
+        for (age, want) in [
+            (-0.01f32, 0.0f32),
+            (0.0, 1.0),
+            (0.2, 1.0),
+            (0.45, 1.0),
+            (0.725, 0.5),
+            (0.999, 1.0 / 550.0),
+            (1.0, 0.0),
+            (1.2, 0.0),
+        ] {
+            let got = kill_particle_inner_alpha(&fb.particle, age);
+            assert!((got - want).abs() < 1e-5, "内层 alpha({age})={got} ≠ {want}");
+        }
+        assert_eq!(kill_particle_inner_alpha(&fb.particle, f32::NAN), 0.0);
+        // 自定义 fade_in 非 0 的通用分段：0..fade_in 线性升，hold 满亮，fade_out 线性降。
+        let mut custom = fb.particle.clone();
+        custom.fade_in = 0.2;
+        custom.hold = 0.3;
+        custom.fade_out = 0.5;
+        assert!((kill_particle_inner_alpha(&custom, 0.1) - 0.5).abs() < 1e-6);
+        assert!((kill_particle_inner_alpha(&custom, 0.25) - 1.0).abs() < 1e-6);
+        assert!((kill_particle_inner_alpha(&custom, 0.75) - 0.5).abs() < 1e-6);
+        assert_eq!(kill_particle_inner_alpha(&custom, 1.0), 0.0);
+        // age=0：A02 alpha=1 但 motion scale=0（真实首帧），A01 start=.033 未起，A03 首粒 0.125s 尚未出生。
         let p0 = plan(0.0);
-        assert_eq!(p0.iter().map(|d| d.model).collect::<Vec<_>>(), vec![9], "age=0 仅 A02 起始点（真实 motion t=0）");
+        assert_eq!(models(&p0), vec![9], "age=0 仅 A02 起始点（真实 motion t=0）");
         assert_eq!(p0[0].motion_t, Some(0.0));
         assert_eq!(p0[0].world.transform_point([0.0; 3]), at, "A02 锚定真实目标点");
-        // age=.04：A01 处于淡入（t=.007/.034），A02 满亮，A03 图集第 0 帧；顺序 = A01→A02→火球。
+        // t<0.125：没有任何 A03 粒子（模型 >=10 一个都没有）。
+        for age in [0.0f32, 0.04, 0.07, 0.124] {
+            assert!(!plan(age).iter().any(|d| d.model >= 10), "age={age} <0.125 不应有 A03 粒子");
+        }
+        // age=.04：A01 淡入（t=.007/.034）+ A02 满亮，无粒子。
         let p04 = plan(0.04);
-        assert_eq!(p04.iter().map(|d| d.model).collect::<Vec<_>>(), vec![8, 9, 10], "A01+A02+A03 图集帧0");
+        assert_eq!(models(&p04), vec![8, 9], "A01+A02，A03 尚未发射");
         assert!((p04[0].motion_t.unwrap() - 0.007).abs() < 1e-5, "A01 t_local=age−stage.start: {:?}", p04[0].motion_t);
         assert!((p04[0].tint - FX_KILL_MESH_TINT * (0.007 / 0.034)).abs() < 1e-5, "A01 淡入 alpha=t/fade_in");
-        assert!((p04[2].tint - FX_KILL_FIREBALL_TINT).abs() < 1e-6, "A03 淡入完成 alpha=1");
-        assert_eq!(p04[2].motion_t, None, "A03 无 motion");
-        assert_eq!(p04[2].world.transform_point([0.0; 3]), at, "火球锚定目标原点");
-        for (r_world, want) in [(p04[2].world.rows[0], 4.0f32), (p04[2].world.rows[1], 4.0), (p04[2].world.rows[2], 4.0)] {
-            assert!((len3([r_world[0], r_world[1], r_world[2]]) - want).abs() < 1e-5, "billboard 行范数=展示倍率");
-        }
-        // age=.07：A01 满亮（保持段）、A02 满亮、A03帧1。
+        // age=.07：A01 满亮（保持段）、A02 满亮、仍无粒子。
         let p07 = plan(0.07);
-        assert_eq!(p07.iter().map(|d| d.model).collect::<Vec<_>>(), vec![8, 9, 11]);
+        assert_eq!(models(&p07), vec![8, 9]);
         assert!((p07[0].tint - FX_KILL_MESH_TINT).abs() < 1e-5, "A01 保持 alpha=1");
         assert!((p07[0].motion_t.unwrap() - 0.037).abs() < 1e-5);
-        // age=.14：A01 已结束（total=.133）；A02 满亮；A03 帧2。
-        let p14 = plan(0.14);
-        assert_eq!(p14.iter().map(|d| d.model).collect::<Vec<_>>(), vec![9, 12]);
-        // age=.25：A01 结束；A02 淡出中（t=.25→1−(.25−.167)/.233）；A03 图集帧3 满亮。
+        // age=.125：首粒刚出生（age=0 → 帧 0=模型 10，满亮）；A01 仍余辉、A02 满亮。
+        let p125 = plan(0.125);
+        let tail: Vec<usize> = p125.iter().filter(|d| d.model >= 10).map(|d| d.model).collect();
+        assert_eq!(tail, vec![10], "0.125s 首粒出生：帧 0");
+        let pf = p125.iter().find(|d| d.model == 10).unwrap();
+        assert!((pf.tint - FX_KILL_FIREBALL_TINT).abs() < 1e-5, "新生粒子：外层×内层 alpha=1");
+        assert_eq!(pf.motion_t, None, "A03 粒子无 motion");
+        assert_eq!(
+            pf.world.transform_point([0.0; 3]),
+            [
+                at[0] + offs[0][0] * FX_KILL_PARTICLE_DISPLAY_SCALE,
+                at[1] + offs[0][1] * FX_KILL_PARTICLE_DISPLAY_SCALE,
+                at[2] + offs[0][2] * FX_KILL_PARTICLE_DISPLAY_SCALE,
+            ],
+            "首粒偏移=固定种子偏移×展示2.0"
+        );
+        // quad 行范数 = 展示倍率 2.0（真实 ±75 → 300×300 全宽）；与偏移半径 150 保持 2:1。
+        for row in 0..3 {
+            let rw = pf.world.rows[row];
+            assert!((len3([rw[0], rw[1], rw[2]]) - 2.0).abs() < 1e-5, "billboard 行范数=展示倍率 2.0");
+        }
+        // age=.133：A01 过期；A02 + 粒子 0（age .008 → 帧 0）。
+        assert_eq!(models(&plan(0.133)), vec![9, 10]);
+        // age=.14：A02 满亮 + 粒子 0（age .015 → 帧 0）。
+        assert_eq!(models(&plan(0.14)), vec![9, 10]);
+        // age=.25：A02 淡出中；A03 仅 2 个粒子（k=0: age .125 → 帧 1=11；k=1: age 0 → 帧 0=10）。
         let p25 = plan(0.25);
-        assert_eq!(p25.iter().map(|d| d.model).collect::<Vec<_>>(), vec![9, 13]);
+        assert_eq!(models(&p25), vec![9, 11, 10], "0.25s 仅 2 个 A03 粒子（+A02）");
         assert!((p25[0].motion_t.unwrap() - 0.25).abs() < 1e-5);
         let a02_alpha = 1.0 - (0.25 - 0.167) / 0.233;
         assert!((p25[0].tint - FX_KILL_MESH_TINT * a02_alpha).abs() < 1e-5, "A02 淡出 alpha={}", p25[0].tint);
-        assert!((p25[1].tint - FX_KILL_FIREBALL_TINT).abs() < 1e-6);
-        // age=.4：A02 total=.4 到点；A03 第 6 帧（.4/.064=6.25）仍在 hold。
+        let a03_outer = r.fx_kills[2].stage.alpha_at(0.25);
+        assert_eq!(a03_outer, 1.0, "A03 外层 0.01s 淡入后 hold 满亮");
+        assert!((p25[1].tint - FX_KILL_FIREBALL_TINT).abs() < 1e-5, "k=0 age .125 内层 alpha=1");
+        assert!((p25[2].tint - FX_KILL_FIREBALL_TINT).abs() < 1e-5, "k=1 age 0 内层 alpha=1");
+        // 同一次击毁：同一 age 重复调用逐位一致（位置/颜色/模型稳定）。
+        assert_eq!(plan(0.25), p25, "同 age 重算逐位一致");
+        assert_eq!(planf(0.25, seed), p25);
+        // 跨帧：同一粒子 k 的世界位置不随年龄变化（静止，无漂移/旋转/缩放增长），只有图集帧与 alpha 变。
+        let p30 = plan(0.30);
+        let p35 = plan(0.35);
+        let ppos = |p: &[FxDrawCpu], k: usize| {
+            let d = p.iter().filter(|d| d.model >= 10).nth(k).unwrap();
+            (d.world.rows[3], d.model)
+        };
+        let (pos30_0, mod30_0) = ppos(&p30, 0);
+        let (pos35_0, mod35_0) = ppos(&p35, 0);
+        let (pos30_1, mod30_1) = ppos(&p30, 1);
+        let (pos35_1, mod35_1) = ppos(&p35, 1);
+        assert_eq!([pos30_0[0], pos30_0[1], pos30_0[2]], [pos35_0[0], pos35_0[1], pos35_0[2]], "粒子 k=0 世界位置跨帧静止");
+        assert_eq!([pos30_1[0], pos30_1[1], pos30_1[2]], [pos35_1[0], pos35_1[1], pos35_1[2]], "粒子 k=1 世界位置跨帧静止");
+        assert_eq!((mod30_0, mod30_1), (12, 10), "age .30：k0 age .175→帧2(12)，k1 age .05→帧0(10)");
+        assert_eq!((mod35_0, mod35_1), (13, 11), "age .35：k0 age .225→帧3(13)，k1 age .10→帧1(11)");
+        let lin = |p: &[FxDrawCpu], k: usize| {
+            let d = p.iter().filter(|d| d.model >= 10).nth(k).unwrap();
+            (d.world.rows[0], d.world.rows[1], d.world.rows[2])
+        };
+        assert_eq!(lin(&p30, 0), lin(&p35, 0), "无旋转/缩放增长（线性部分恒定）");
+        // age=.4：A02 total=.4 到点过期；A03 3 个粒子：k0 age .275→帧4(14)，k1 .15→帧2(12)，k2 .025→帧0(10)。
         let p4 = plan(0.4);
-        assert_eq!(p4.iter().map(|d| d.model).collect::<Vec<_>>(), vec![16], "A02 过期后火球仍在");
-        // age=1.1：图集 1.024s 已播完 → 夹末帧 25，A03 hold 到 1.41s。
+        assert_eq!(models(&p4), vec![14, 12, 10], "A02 过期后 3 个粒子");
+        // age=.5：4 个粒子：k0 age .375→帧5(15)，k1 .25→帧3(13)，k2 .125→帧1(11)，k3 0→帧0(10)。
+        assert_eq!(models(&plan(0.5)), vec![15, 13, 11, 10]);
+        // age=.7：5 个粒子；k1 恰好 age=.45 → 内层 alpha=1（hold 边界）。
+        let p7 = plan(0.7);
+        assert_eq!(models(&p7), vec![18, 17, 15, 13, 11]);
+        // age=1.0：均匀出生时钟 → k0 age .875→帧13(23)，…，k6 age .125→帧1(11)，k7 age 0→帧0(10)，共 8 个。
+        let p10 = plan(1.0);
+        assert_eq!(models(&p10), vec![23, 21, 19, 17, 15, 13, 11, 10], "age 1.0s：稳态 8 个粒子并发");
+        assert_eq!(p10.iter().filter(|d| d.model >= 10).count(), 8);
+        // age=1.1：k0 age .975 → 帧15 纯黑被跳过 → 7 个可见；k1..k7 为帧13..0。
         let p11 = plan(1.1);
-        assert_eq!(p11.iter().map(|d| d.model).collect::<Vec<_>>(), vec![25]);
-        assert!((p11[0].tint - FX_KILL_FIREBALL_TINT).abs() < 1e-6);
-        // age=1.5：A03 淡出中，仍夹末帧；age=2.409 仍微亮，age=2.41 到总寿命过期。
+        assert_eq!(models(&p11), vec![23, 21, 19, 17, 15, 13, 11], "帧15 纯黑跳过（k0 age .975）");
+        assert!(p11.iter().all(|d| d.model != 25), "帧15 模型 25 永不提交 draw");
+        // age=1.09：k0 age .965（帧15 纯黑）→ 仍 7 个可见。
+        assert_eq!(models(&plan(1.09)), vec![23, 21, 19, 17, 15, 13, 11]);
+        // age=1.25：稳态最大 8 个并发（k=2..9）：age .875,.75,.625,.5,.375,.25,.125,0 → 帧13..0。
+        let p125b = plan(1.25);
+        assert_eq!(models(&p125b), vec![23, 21, 19, 17, 15, 13, 11, 10], "1.25s 并发 8 个");
+        // 内层淡出 × 外层淡出：age=1.5（外层 .91）：k=4 age .875 内层 = 1−(.875−.45)/.55。
         let p15 = plan(1.5);
-        assert_eq!(p15[0].model, 25);
-        assert!((p15[0].tint - FX_KILL_FIREBALL_TINT * (1.0 - (1.5 - 1.41) / 1.0)).abs() < 1e-5, "A03 fade_out 线性");
-        assert!(!plan(2.409).is_empty());
+        assert_eq!(models(&p15), vec![23, 21, 19, 17, 15, 13, 11, 10]);
+        let outer15 = 1.0 - (1.5 - 1.41) / 1.0;
+        let inner_k4 = kill_particle_inner_alpha(&fb.particle, 1.5 - 0.625);
+        assert!((p15[0].tint - FX_KILL_FIREBALL_TINT * outer15 * inner_k4).abs() < 1e-5, "外层×内层相乘：{}", p15[0].tint);
+        let inner_k5 = kill_particle_inner_alpha(&fb.particle, 1.5 - 0.75);
+        assert!((p15[1].tint - FX_KILL_FIREBALL_TINT * outer15 * inner_k5).abs() < 1e-5);
+        assert!((inner_k4 - (1.0 - (0.875 - 0.45) / 0.55)).abs() < 1e-6);
+        // 外层 fade_out 线性到 0：age=2.409 外层 .001 仍微亮（8 粒）；2.41 到总寿命过期；2.5 空。
+        let p2409 = plan(2.409);
+        assert_eq!(p2409.len(), 8, "2.409s 仍有 8 个粒子微亮");
+        let outer2409 = 1.0 - (2.409 - 1.41);
+        assert!(
+            (p2409[0].tint
+                - FX_KILL_FIREBALL_TINT
+                    * outer2409
+                    * kill_particle_inner_alpha(&fb.particle, 2.409 - 1.5))
+                .abs()
+                < 1e-4
+        );
         assert!(plan(2.41).is_empty(), "总寿命 2.41s 到点过期");
         assert!(plan(2.5).is_empty());
         for bad in [-0.01, f32::NAN, f32::INFINITY] {
             assert!(plan(bad).is_empty(), "非法 age={bad} 不画");
         }
+        // 累计发射 19：任何时刻 A03 存活粒子数 ≤8（0..2.41s 毫秒采样）。
+        let mut max_alive = 0usize;
+        let mut seen_births = 0usize;
+        for i in 0..=2410 {
+            let t = i as f32 * 0.001;
+            let alive = (0..fb.emission_count())
+                .filter(|k| {
+                    let pa = t - fb.particle_birth(*k);
+                    pa >= 0.0 && pa < fb.particle_lifetime()
+                })
+                .count();
+            max_alive = max_alive.max(alive);
+            seen_births = seen_births.max(
+                (0..fb.emission_count())
+                    .filter(|k| fb.particle_birth(*k) <= t)
+                    .count(),
+            );
+        }
+        assert_eq!(max_alive, 8, "稳态同时存活最多 8 个粒子");
+        assert_eq!(seen_births, 19, "2.41s 内累计发射 19 个粒子");
         // 图集层不可用 → 仅真实 A01/A02 网格层；A02 过期后为空（回退可编译、不 panic）。
-        assert!(kill_plan_with_fireball(at, 0.4, &r.fx_kills, None, fwd).is_empty());
-        assert_eq!(kill_plan_with_fireball(at, 0.07, &r.fx_kills, None, fwd).len(), 2);
+        assert!(kill_plan_with_fireball(at, 0.4, &r.fx_kills, None, fwd, 1.0, seed).is_empty());
+        assert_eq!(kill_plan_with_fireball(at, 0.07, &r.fx_kills, None, fwd, 1.0, seed).len(), 2);
         // 所有模型都不可用 → 不画核心/不 panic。
         let mut none = r.fx_kills.clone();
         for s in &mut none {
             s.model = None;
         }
-        assert!(kill_plan_with_fireball(at, 0.07, &none, None, fwd).is_empty());
-        // ---- draw 计划：空 kills 为空；真实目标锚点/宽景倍率围绕锚点 ----
+        assert!(kill_plan_with_fireball(at, 0.07, &none, None, fwd, 1.0, seed).is_empty());
+        // ---- draw 计划：空 kills 为空；真实目标锚点 + 多粒子固定种子偏移 / 宽景同倍率缩放 ----
         let mut rr = SlgReal3d::load_default(0x0111).expect("mp01_1_1 真实 3D 加载");
         assert!(rr.plan_effect_draws_with_kills(&[], &[]).is_empty(), "无光束/无击毁 → 0 draw");
         let view = rr.debug_frame_m2watch("MU101", "MU201", 1500.0).expect("m2watch 机位");
-        let kill = [KillFxState { target_id: "MU201".into(), age: 0.25 }];
+        let kill = [KillFxState { target_id: "MU201".into(), age: 1.25, kill_seq: 0, killed_at: 4.025 }];
         let dp = rr.plan_effect_draws_with_kills(&[], &kill);
-        assert_eq!(dp.iter().map(|d| d.model).collect::<Vec<_>>(), vec![9, 13], "击毁输入→ A02 + A03 帧3");
-        assert_eq!(dp.len(), 2);
-        let anchor = dp[1].world.transform_point([0.0; 3]);
-        for c in 0..3 {
-            assert!((anchor[c] - view.target_pos[c]).abs() < 1e-2, "火球锚点=真实目标3D位置: {anchor:?} vs {:?}", view.target_pos);
+        // age 1.25：A02 已过期（total .4）→ 仅 8 个 A03 粒子（帧 13,11,9,7,5,3,1,0 → 模型 23,21,19,17,15,13,11,10）。
+        assert_eq!(
+            dp.iter().map(|d| d.model).collect::<Vec<_>>(),
+            vec![23, 21, 19, 17, 15, 13, 11, 10],
+            "击毁输入→ 8 个 A03 粒子"
+        );
+        assert_eq!(dp.len(), 8);
+        let r_emitter = rr.fx_kill_fireball.as_ref().expect("A03").emitter.clone();
+        let rseed = kill_fx_seed("MU201", 0, 4.025);
+        for (i, d) in dp.iter().enumerate() {
+            let k = i + 2; // age 1.25 时最老的存活粒子是 k=2（birth .375）
+            let o = kill_particle_offset(rseed, k, &r_emitter);
+            let pos = d.world.transform_point([0.0; 3]);
+            for c in 0..3 {
+                let want = view.target_pos[c] + o[c] * FX_KILL_PARTICLE_DISPLAY_SCALE;
+                assert!((pos[c] - want).abs() < 1e-2, "粒子 {k} 中心 = 真实目标点 + 固定种子偏移×2.0: {pos:?} vs want {want}");
+            }
+            let off_len = len3([pos[0] - view.target_pos[0], pos[1] - view.target_pos[1], pos[2] - view.target_pos[2]]);
+            assert!(off_len <= 75.0 * FX_KILL_PARTICLE_DISPLAY_SCALE + 1e-2, "展示偏移 ≤150：{off_len}");
+            for row in 0..3 {
+                let rw = d.world.rows[row];
+                assert!((len3([rw[0], rw[1], rw[2]]) - FX_KILL_PARTICLE_DISPLAY_SCALE).abs() < 1e-4, "quad 展示尺度=2.0");
+            }
+        }
+        // quad 全宽 300 : 最大偏移半径 150 = 2:1（真实 150:75 同倍率）。
+        assert!((150.0 * FX_KILL_PARTICLE_DISPLAY_SCALE / (75.0 * FX_KILL_PARTICLE_DISPLAY_SCALE) - 2.0).abs() < 1e-6);
+        // 同一 kill 重算逐位一致（每帧稳定）；不同 kill_seq/时刻 → 不同粒子位置。
+        assert_eq!(dp, rr.plan_effect_draws_with_kills(&[], &kill), "同一次击毁重复计划逐位一致");
+        let kill_other = [KillFxState { target_id: "MU201".into(), age: 1.25, kill_seq: 1, killed_at: 4.025 }];
+        let dp_other = rr.plan_effect_draws_with_kills(&[], &kill_other);
+        assert_ne!(dp, dp_other, "不同击毁序号 → 不同固定种子 → 不同随机分布");
+        // 同一 kill 另一帧（age 1.1：k0 帧15 黑跳过 → k1..k7）：公共粒子 k=2..7 的世界矩阵逐位不变。
+        let dp_early = rr.plan_effect_draws_with_kills(
+            &[],
+            &[KillFxState { target_id: "MU201".into(), age: 1.1, kill_seq: 0, killed_at: 4.025 }],
+        );
+        assert_eq!(dp_early.iter().map(|d| d.model).collect::<Vec<_>>(), vec![23, 21, 19, 17, 15, 13, 11]);
+        for j in 0..6 {
+            // dp_early[j+1] = k=(j+1)+1 = j+2；dp[j] = k=j+2（同一粒子，不同帧号模型）。
+            assert_eq!(dp_early[j + 1].world, dp[j].world, "同一粒子 k={} 跨帧世界矩阵恒定（静止）", j + 2);
         }
         // 同一 kill 但目标 id 不存在 → 跳过（不 panic）。
-        assert!(rr.plan_effect_draws_with_kills(&[], &[KillFxState { target_id: "MU999".into(), age: 0.25 }]).is_empty());
-        // m2battle 宽景：倍率只放大线性部分（围绕各自真实锚点），火球/网格锚点不动。
+        assert!(rr
+            .plan_effect_draws_with_kills(&[], &[KillFxState { target_id: "MU999".into(), age: 1.25, kill_seq: 0, killed_at: 4.025 }])
+            .is_empty());
+        // m2battle 宽景：A03 粒子 quad 与随机偏移同乘 zoom（围绕效果原点），A01/A02 网格围绕各自真实锚点。
         let pairs = crate::modes::slg::M2BATTLE_PAIRS;
         let bview = rr.debug_frame_m2battle(&pairs, 1500.0).expect("m2battle 机位");
         let bp = rr.plan_effect_draws_with_kills(&[], &kill);
-        assert_eq!(bp.iter().map(|d| d.model).collect::<Vec<_>>(), vec![9, 13], "宽景同序");
+        assert_eq!(
+            bp.iter().map(|d| d.model).collect::<Vec<_>>(),
+            vec![23, 21, 19, 17, 15, 13, 11, 10],
+            "宽景同序 8 粒子"
+        );
         let pair = bview.pairs.iter().find(|p| p.target_id == "MU201").expect("MU201 pair");
-        let banchor = bp[1].world.transform_point([0.0; 3]);
-        for c in 0..3 {
-            assert!((banchor[c] - pair.target_after[c]).abs() < 1e-2, "宽景火球锚点=布局后的目标位置");
-            assert!((banchor[c] - rr.instance_translation("MU201").unwrap()[c]).abs() < 1e-2);
-        }
         let zoom = M2BATTLE_FX_ZOOM;
-        assert!((len3([bp[1].world.rows[0][0], bp[1].world.rows[0][1], bp[1].world.rows[0][2]]) - FX_KILL_FIREBALL_DISPLAY_SCALE * zoom).abs() < 1e-4, "火球展示尺寸×{zoom}");
-        assert!((len3([bp[1].world.rows[1][0], bp[1].world.rows[1][1], bp[1].world.rows[1][2]]) - FX_KILL_FIREBALL_DISPLAY_SCALE * zoom).abs() < 1e-4);
-        assert!((bp[0].world.rows[0][0] - r.fx_kills[1].base_scale * zoom).abs() < 1e-4, "A02 网格也围绕锚点×zoom");
-        assert_eq!(bp[0].world.rows[3], [rr.instance_translation("MU201").unwrap()[0], rr.instance_translation("MU201").unwrap()[1], rr.instance_translation("MU201").unwrap()[2], 1.0]);
+        let btarget = rr.instance_translation("MU201").unwrap();
+        for c in 0..3 {
+            assert!((btarget[c] - pair.target_after[c]).abs() < 1e-2, "宽景目标锚点=布局后的目标位置");
+        }
+        for (i, d) in bp.iter().enumerate() {
+            let k = i + 2;
+            let o = kill_particle_offset(rseed, k, &r_emitter);
+            let pos = d.world.transform_point([0.0; 3]);
+            for c in 0..3 {
+                let want = btarget[c] + o[c] * FX_KILL_PARTICLE_DISPLAY_SCALE * zoom;
+                assert!((pos[c] - want).abs() < 5e-2, "宽景粒子 {k} 偏移与 quad 同乘 zoom={zoom}：{pos:?} vs {want}");
+            }
+            for row in 0..3 {
+                let rw = d.world.rows[row];
+                assert!(
+                    (len3([rw[0], rw[1], rw[2]]) - FX_KILL_PARTICLE_DISPLAY_SCALE * zoom).abs() < 1e-4,
+                    "宽景 quad 尺度=2.0×1.7=3.4"
+                );
+            }
+            let off_len = len3([pos[0] - btarget[0], pos[1] - btarget[1], pos[2] - btarget[2]]);
+            assert!(off_len <= 75.0 * FX_KILL_PARTICLE_DISPLAY_SCALE * zoom + 0.1, "宽景展示偏移 ≤255：{off_len}");
+        }
+        // A01/A02 网格也围绕各自真实锚点×zoom（age .07 时两者都在，粒子尚未出生）。
+        let kill_early = [KillFxState { target_id: "MU201".into(), age: 0.07, kill_seq: 0, killed_at: 4.025 }];
+        let bp2 = rr.plan_effect_draws_with_kills(&[], &kill_early);
+        assert_eq!(bp2.iter().map(|d| d.model).collect::<Vec<_>>(), vec![8, 9], "age .07 宽景：A01+A02（无粒子）");
+        assert!((bp2[0].world.rows[0][0] - r.fx_kills[0].base_scale * zoom).abs() < 1e-4, "A01 网格围绕真实锚点×zoom");
+        assert!((bp2[1].world.rows[0][0] - r.fx_kills[1].base_scale * zoom).abs() < 1e-4, "A02 网格围绕真实锚点×zoom");
+        assert_eq!(bp2[1].world.rows[3], [btarget[0], btarget[1], btarget[2], 1.0], "A02 锚点仍是目标真实位置（不随 zoom 移动）");
     }
 
     #[test]

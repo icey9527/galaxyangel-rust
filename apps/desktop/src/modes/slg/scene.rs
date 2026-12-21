@@ -627,6 +627,12 @@ pub(crate) struct SlgScene {
     debug_m2battle: bool,
     /// m2battle 收尾夹具是否已执行（一次性；见 [`Self::debug_m2battle_step_finish`]）。
     debug_m2battle_finish_done: bool,
+    /// docs/226（仅 debug `m2watch`）：`debug_m2watch_view()` 设置 → 槽 1 命中后把「压 MU101/MU103
+    /// HP→1」的 M1 收尾夹具延后到 `battle_elapsed ≥ debug_kill_finish_at`，让 04_slot1_kill 在
+    /// kill age≈1.0s（A03 多粒子稳态 8 并发）截到后才自然 code=7。默认/beamtest/m2battle 恒 false。
+    debug_hold_kill_finish: bool,
+    /// docs/226（仅 debug `m2watch`）：延后收尾夹具的到点时刻（秒；None = 未排期/未启用）。
+    debug_kill_finish_at: Option<f32>,
     /// 真实 0x1002 音效事件队列（仅 debug-tools；纯数据、不依赖 audio；由
     /// [`Self::drain_sfx_events`] 取走）。M1 占位 / 未开火 / 正式构建恒为空。
     #[cfg(feature = "debug-tools")]
@@ -936,6 +942,8 @@ impl SlgScene {
             debug_beam_only: false,
             debug_m2battle: false,
             debug_m2battle_finish_done: false,
+            debug_hold_kill_finish: false,
+            debug_kill_finish_at: None,
             #[cfg(feature = "debug-tools")]
             sfx_events: VecDeque::new(),
         };
@@ -1182,6 +1190,9 @@ impl SlgScene {
         // 收尾夹具（让既有 M1 占位/判定把战局自然带到 code 7 → GameOver）。默认/其它脚本不触发。
         #[cfg(feature = "debug-tools")]
         self.debug_m2battle_step_finish();
+        // docs/226（仅 debug-tools）：m2watch 延后收尾夹具到点后压 HP（在单位更新后、judge 前）。
+        #[cfg(feature = "debug-tools")]
+        self.debug_m2watch_step_finish();
     }
 
     /// M2 第一版：0x1002 光束开火/伤害（docs/191）。返回 `true` 表示本帧由真实规则接管
@@ -2028,18 +2039,24 @@ impl SlgScene {
         out
     }
 
-    /// docs/224：击毁二次爆炸（真实 `oe050A.tbl` → `oe050A01..03`）的纯可视输入。
+    /// docs/224/226：击毁二次爆炸（真实 `oe050A.tbl` → `oe050A01..03`）的纯可视输入。
     ///
     /// 只认 [`CombatStats::kill_fx_at`]/[`CombatStats::kill_fx_target_mu`]：二者只在
     /// `step_beam_unit` 的真实 0x1002 槽 0/1 命中 `killed` 分支写入（`beam_shots > 0` 必然成立）。
     /// 默认 M1 局（`beam_shots == 0`）、M1 占位击毁、m2battle 收尾夹具的 MU103 死亡都不会产生条目。
     /// 战斗已判定（`last_code.is_some()`）后不再提交（`battle_elapsed` 已冻结；避免击毁火球僵在
     /// 结算画面，也保持 beamtest 的 04_verdict/05_finished 既有基线）。不改任何规则/伤害/HP/计时。
+    ///
+    /// docs/226：`kill_seq` = 按 `self.units` 稳定顺序数到的第几个真实击毁（从 0 起；每帧一致，
+    /// 因为 `kill_fx_at` 一次写入后不变）；`killed_at` = 真实 `kill_fx_at`（秒，恒定）。
+    /// 二者只用于 `real3d` 给 A03 粒子随机偏移算**固定种子**（同一次击毁每帧/每次重跑一致），
+    /// 不参与任何规则/伤害/计时。
     pub(super) fn kill_fx_states(&self) -> Vec<super::real3d::KillFxState> {
         if self.last_code.is_some() {
             return Vec::new();
         }
         let mut out = Vec::new();
+        let mut kill_seq = 0u32;
         for u in &self.units {
             let Some(c) = u.combat.as_ref() else {
                 continue;
@@ -2054,7 +2071,10 @@ impl SlgScene {
             out.push(super::real3d::KillFxState {
                 target_id: target_id.clone(),
                 age,
+                kill_seq,
+                killed_at: at,
             });
+            kill_seq += 1;
         }
         out
     }
@@ -2092,7 +2112,7 @@ impl SlgScene {
             self.real3d = Some(r3d);
             if fx_drawn != self.fx_draws_seen {
                 println!(
-                    "[SLG-FX] M2 0x1002 真实 CEffect motion 关键帧 draw 数 {} → {}（battle_elapsed={:.3}s；oe130A01/oe130A02 光束 + oe521A.tbl 命中连播 + oe050A.tbl 击毁二次爆炸（oe050A01/02 网格+motion；oe050A03 粒子图集单 billboard 近似），真实 3D 加法混合，展示基线近似非原版 1:1）",
+                    "[SLG-FX] M2 0x1002 真实 CEffect motion 关键帧 draw 数 {} → {}（battle_elapsed={:.3}s；oe130A01/oe130A02 光束 + oe521A.tbl 命中连播 + oe050A.tbl 击毁二次爆炸（oe050A01/02 网格+motion；oe050A03 真实粒子发射器近似：0.125s/个、半径≤75、每粒子1.0s内层alpha、0.064s/帧、帧15纯黑跳过、固定种子静止多粒子、quad:半径=2:1），真实 3D 加法混合，展示近似非原版 1:1）",
                     self.fx_draws_seen, fx_drawn, self.battle_elapsed
                 );
                 self.fx_draws_seen = fx_drawn;
@@ -2140,13 +2160,49 @@ impl SlgScene {
         }
     }
 
-    /// debug 专用收尾（docs/200）：槽 1 命中已取证后，把 MU101（占位坦克）与受保护 MU103 压到 1 HP，
+    /// debug 专用收尾（docs/200/226）：槽 1 命中已取证后，把 MU101（占位坦克）与受保护 MU103 压到 1 HP，
     /// 让 M1 占位战局同一 tick 自然判负 code=7 收尾；不改光束伤害/MU201 HP/SP。槽 0 命中时不再提前触发。
+    ///
+    /// docs/226：`--cam-script m2watch`（`debug_m2watch_view` 设 `debug_hold_kill_finish`）把压 HP 的
+    /// **debug 时点**延后到 `battle_elapsed ≥ 5.10s`：等 04_slot1_kill 在 5.03s（kill age≈1.0s、A03
+    /// 多粒子 8 并发）截到后再让 M1 占位判负停发，避免 5.03s 前提前 code=7。beamtest 等其它 debug
+    /// 路线不设该开关 → 仍立即压 HP（原行为/原哈希不变）。只动 debug 时点，不改规则/伤害/真实时序。
     #[cfg(feature = "debug-tools")]
     fn debug_beam_after_slot_hit(&mut self, slot: usize) {
         if slot != 1 || !self.debug_beam_only {
             return;
         }
+        if self.debug_hold_kill_finish {
+            if self.debug_kill_finish_at.is_none() {
+                let at = 5.10f32;
+                self.debug_kill_finish_at = Some(at);
+                let line = format!(
+                    "[M2-0x1002 调试] 槽1命中已取证；m2watch 收尾夹具（MU101/MU103 HP→1）延后到 battle_elapsed≥{at:.2}s（等 04_slot1_kill 截 A03 多粒子 8 并发；仅 debug 时点，不改命中/伤害/规则）"
+                );
+                self.push_log(line.clone());
+                println!("[SLG] {line}");
+            }
+            return;
+        }
+        self.debug_apply_beam_finish_hp();
+    }
+
+    /// docs/226（仅 debug-tools）：m2watch 延后收尾夹具到点（`battle_elapsed ≥ debug_kill_finish_at`）
+    /// 执行一次：压 MU101/MU103 HP→1（与旧 `debug_beam_after_slot_hit` 同一逻辑/同一日志），随后
+    /// 由 `tick` 的 judge 走既有 M1 占位规则自然 code=7。只改 debug 时点。
+    #[cfg(feature = "debug-tools")]
+    fn debug_m2watch_step_finish(&mut self) {
+        if let Some(at) = self.debug_kill_finish_at {
+            if self.battle_elapsed >= at {
+                self.debug_kill_finish_at = None;
+                self.debug_apply_beam_finish_hp();
+            }
+        }
+    }
+
+    /// docs/200/226：把 MU101 与受保护 MU103 压到 1 HP（仅 debug 收尾夹具；不改光束伤害/MU201）。
+    #[cfg(feature = "debug-tools")]
+    fn debug_apply_beam_finish_hp(&mut self) {
         let mut before_101 = None;
         if let Some(m) = self.units.iter_mut().find(|u| u.mu_id == "MU101" && u.alive) {
             before_101 = Some(m.hp);
@@ -2298,6 +2354,9 @@ pub fn debug_rat_sp_full(&mut self) {
     /// 再把 cam1/cam2 调到能同时容纳两舰的观测机位（不切 active 相机、不改任何规则/伤害）。
     #[cfg(feature = "debug-tools")]
     pub fn debug_m2watch_view(&mut self) {
+        // docs/226：m2watch 的 04 截图后移到 5.03s（kill age≈1.0s）；槽 1 命中后的 M1 收尾夹具
+        // （压 HP→1 → code=7）同步延后到 5.10s，避免 5.03s 前提前判负停发 kill_fx。只动 debug 时点。
+        self.debug_hold_kill_finish = true;
         let Some(r3d) = self.real3d.as_mut() else {
             let line = "[SLG-CAM] m2watch：真实 3D 未加载，跳过观测机位（仍保留 debug_beam_test 的规则调试）".to_owned();
             println!("[SLG] {line}");

@@ -15,6 +15,14 @@
 //! 槽位（`#0..#5`、`#10..#15`、…、`#150..#155`，共 16 帧），前 4 个是 UV 矩形、后 2 个是宽高；
 //! `[Anim_0]` 的 `#100..#115` 为每帧 0.064 秒。这里只按这个**已实测的布局**严格解析，布局不符
 //! 返回 `particle_atlas = None`（静态网格与公告板调用方完全不受影响）。
+//!
+//! 真实 A03 还是粒子发射器（docs/226）：`[Emitter] Num=1` / `[Particle] Num=1` 的 type 0 模板。
+//! 该布局同样在这里严格解析成 [`MoxParticleEmitterSpec`] / [`MoxParticleSpec`]（挂在
+//! [`MoxParticleAtlas::emitter`] / [`MoxParticleAtlas::particle`]）；type 非 0 / 字段缺失或非法 /
+//! `Num != 1` 时对应字段为 `None`，不影响旧的图集元数据与既有 mox/公告板 API。
+//! 真实 `oe050A03`：interval `0.125`s、radius 随机幅度 `75`、基准 `0`、两随机角 `360°`/`360°`；
+//! 粒子 fade_in `0.0` / hold `0.45` / fade_out `0.55`，初缩放抖动/缩放速度/速度/角度全 0
+//! → 每个粒子出生后**静止**在各自随机点独立播图集。
 
 use fmt_tbl::Iidx;
 
@@ -84,7 +92,79 @@ pub struct MoxParticleAtlasFrame {
     pub duration: f32,
 }
 
-/// 真实 `oe050A03.mox` 的粒子图集元数据（只解析，不实现原版粒子发射器）。
+/// `[Emitter]` type 0：真实 `oe050A03.mox` 的粒子发射器字段（ordinal `#0..#13`，全部原样保留）。
+///
+/// 语义按只读逆向（docs/226）：每 `interval` 秒发射 1 个粒子；位置在效果原点局部球内，
+/// 半径 = `radius_base + rand·radius_random`，方向由 `euler_random_deg` 两个随机角在 `[0, 范围]`
+/// 内取欧拉旋转作用于 `(0, 0, r)`。`[0, 范围]` 是 `rand ∈ [0,1)` 的约定。
+/// `translation_jitter` / `secondary_*`（第二向量）真实值全 0，本 crate 只原样解析。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoxParticleEmitterSpec {
+    /// `#0` 类型（只支持 0；真实 0）。
+    pub kind: u32,
+    /// `#1` Particle 模板下标（只支持 0；真实 0）。
+    pub particle_template: u32,
+    /// `#2` 发射间隔（秒；真实 0.125）。
+    pub interval: f32,
+    /// `#3` `Frame` 名（真实为空串）。
+    pub frame: String,
+    /// `#4` 半径随机幅度（世界单位；真实 75）。
+    pub radius_random: f32,
+    /// `#5` 半径基准（世界单位；真实 0）。
+    pub radius_base: f32,
+    /// `#6`/`#7` 随机欧拉角范围（度；真实 360 / 360）。
+    pub euler_random_deg: [f32; 2],
+    /// `#8` 第二向量平移（真实 (0,0,0)）。
+    pub translation_jitter: [f32; 3],
+    /// `#9` 第二向量随机长度（真实 0）。
+    pub secondary_length_random: f32,
+    /// `#10` 第二向量长度基准（真实 0）。
+    pub secondary_length_base: f32,
+    /// `#11`/`#12` 第二向量随机角（度；真实 360 / 360）。
+    pub secondary_random_deg: [f32; 2],
+    /// `#13` 局部空间标志（真实 0 = 世界空间）。
+    pub local_space: bool,
+}
+
+/// `[Particle]` type 0：真实 `oe050A03.mox` 的粒子模板字段（ordinal `#0..#14`，全部原样保留）。
+///
+/// 真实 A03 的 `fade_in=0.0`、`hold=0.45`、`fade_out=0.55`（粒子寿命 1.0s）；
+/// `scale_jitter` / `scale_speed` / `speed_*` / `spin_*` / `angle_*` 全 0 → 出生后位置/朝向/尺寸静止。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoxParticleSpec {
+    /// `#0` 类型（只支持 0；真实 0）。
+    pub kind: u32,
+    /// `#1` 动画下标（`Anim_0` = 0；真实 0，本解析只支持 0）。
+    pub animation: u32,
+    /// `#2` 淡入时长（秒；真实 0.0）。
+    pub fade_in: f32,
+    /// `#3` 满亮保持时长（秒；真实 0.45）。
+    pub hold: f32,
+    /// `#4` 保持时长抖动（秒；真实 0）。
+    pub hold_jitter: f32,
+    /// `#5` 淡出时长（秒；真实 0.55）。
+    pub fade_out: f32,
+    /// `#6` 淡出时长抖动（秒；真实 0）。
+    pub fade_out_jitter: f32,
+    /// `#7` 初缩放抖动（真实 (0,0,0)）。
+    pub scale_jitter: [f32; 3],
+    /// `#8` 缩放速度（真实 (0,0,0)）。
+    pub scale_speed: [f32; 3],
+    /// `#9` 速度基准（真实 0）。
+    pub speed_base: f32,
+    /// `#10` 速度随机幅度（真实 0）。
+    pub speed_random: f32,
+    /// `#11` 自旋基准（真实 0；与 `#12` 的“自旋 vs 角度”拆分未逐条证实，值原样保留）。
+    pub spin_base: f32,
+    /// `#12` 自旋随机幅度（真实 0）。
+    pub spin_random: f32,
+    /// `#13` 基础角（度；真实 (0,0,0)）。
+    pub angle_base_deg: [f32; 3],
+    /// `#14` 角随机范围（度；真实 (0,0,0)）。
+    pub angle_random_deg: [f32; 3],
+}
+
+/// 真实 `oe050A03.mox` 的粒子图集元数据（图集帧 + 可选 type0 发射器/粒子模板字段）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MoxParticleAtlas {
     /// `[Mesh] Tex`（真实 `oe050U00.bmp`，256×256 24bpp，4×4 格）。
@@ -93,12 +173,158 @@ pub struct MoxParticleAtlas {
     pub frames: Vec<MoxParticleAtlasFrame>,
     /// `[Anim_0] Loop`（真实 0 = 非循环；播放端夹末帧）。
     pub looped: bool,
+    /// `[Emitter]` type 0 字段（真实 A03 = Some；type 非 0 / Num≠1 / 字段缺失非法 = None）。
+    pub emitter: Option<MoxParticleEmitterSpec>,
+    /// `[Particle]` type 0 字段（真实 A03 = Some；否则 None）。
+    pub particle: Option<MoxParticleSpec>,
 }
 
 fn u32_key(iidx: &Iidx<'_>, section: &str, key: &str) -> u32 {
     iidx.get_int(section, key)
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(0)
+}
+
+/// 取 ordinal 浮点字段；缺失/非数字/非有限 → None。
+fn ordinal_f32(iidx: &Iidx<'_>, section: &str, id: u32) -> Option<f32> {
+    iidx.get_by_id_str(section, id)?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|x| x.is_finite())
+}
+
+/// 取 ordinal 无符号整型字段；缺失/非整数 → None。
+fn ordinal_u32(iidx: &Iidx<'_>, section: &str, id: u32) -> Option<u32> {
+    iidx.get_by_id_str(section, id)?.trim().parse::<u32>().ok()
+}
+
+/// 取 `"x,y,z"` 三分量（真实 mox 的向量字段形态）；必须恰好 3 段且全有限。
+fn ordinal_vec3(iidx: &Iidx<'_>, section: &str, id: u32) -> Option<[f32; 3]> {
+    let raw = iidx.get_by_id_str(section, id)?;
+    let mut parts = raw.split(',');
+    let mut out = [0.0f32; 3];
+    for slot in &mut out {
+        *slot = parts
+            .next()?
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|x| x.is_finite())?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+/// 严格解析 `[Emitter] Num=1` 的 type 0 模板（真实 `oe050A03.mox`）。
+/// 只支持 type 0、单模板（`particle_template == 0`）；任何字段缺失/非法 → None。
+fn parse_particle_emitter_type0(iidx: &Iidx<'_>) -> Option<MoxParticleEmitterSpec> {
+    if iidx.get_int("Emitter", "Num")? != 1 {
+        return None;
+    }
+    let kind = ordinal_u32(iidx, "Emitter", 0)?;
+    if kind != 0 {
+        return None;
+    }
+    let particle_template = ordinal_u32(iidx, "Emitter", 1)?;
+    if particle_template != 0 {
+        return None;
+    }
+    let interval = ordinal_f32(iidx, "Emitter", 2)?;
+    if interval <= 0.0 {
+        return None;
+    }
+    let frame = iidx.get_by_id_str("Emitter", 3)?;
+    let radius_random = ordinal_f32(iidx, "Emitter", 4)?;
+    let radius_base = ordinal_f32(iidx, "Emitter", 5)?;
+    if radius_random < 0.0 || radius_base < 0.0 {
+        return None;
+    }
+    let e0 = ordinal_f32(iidx, "Emitter", 6)?;
+    let e1 = ordinal_f32(iidx, "Emitter", 7)?;
+    if e0 < 0.0 || e1 < 0.0 {
+        return None;
+    }
+    let translation_jitter = ordinal_vec3(iidx, "Emitter", 8)?;
+    let secondary_length_random = ordinal_f32(iidx, "Emitter", 9)?;
+    let secondary_length_base = ordinal_f32(iidx, "Emitter", 10)?;
+    if secondary_length_random < 0.0 || secondary_length_base < 0.0 {
+        return None;
+    }
+    let s0 = ordinal_f32(iidx, "Emitter", 11)?;
+    let s1 = ordinal_f32(iidx, "Emitter", 12)?;
+    if s0 < 0.0 || s1 < 0.0 {
+        return None;
+    }
+    let local_space_flag = ordinal_u32(iidx, "Emitter", 13)?;
+    if local_space_flag > 1 {
+        return None;
+    }
+    Some(MoxParticleEmitterSpec {
+        kind,
+        particle_template,
+        interval,
+        frame,
+        radius_random,
+        radius_base,
+        euler_random_deg: [e0, e1],
+        translation_jitter,
+        secondary_length_random,
+        secondary_length_base,
+        secondary_random_deg: [s0, s1],
+        local_space: local_space_flag != 0,
+    })
+}
+
+/// 严格解析 `[Particle] Num=1` 的 type 0 模板（真实 `oe050A03.mox`）。
+/// 只支持 type 0、`Anim_0`（下标 0）；任何字段缺失/非法 → None。
+fn parse_particle_type0(iidx: &Iidx<'_>) -> Option<MoxParticleSpec> {
+    if iidx.get_int("Particle", "Num")? != 1 {
+        return None;
+    }
+    let kind = ordinal_u32(iidx, "Particle", 0)?;
+    if kind != 0 {
+        return None;
+    }
+    let animation = ordinal_u32(iidx, "Particle", 1)?;
+    if animation != 0 {
+        return None;
+    }
+    let fade_in = ordinal_f32(iidx, "Particle", 2)?;
+    let hold = ordinal_f32(iidx, "Particle", 3)?;
+    let hold_jitter = ordinal_f32(iidx, "Particle", 4)?;
+    let fade_out = ordinal_f32(iidx, "Particle", 5)?;
+    let fade_out_jitter = ordinal_f32(iidx, "Particle", 6)?;
+    if fade_in < 0.0 || hold < 0.0 || fade_out < 0.0 || hold_jitter < 0.0 || fade_out_jitter < 0.0 {
+        return None;
+    }
+    let scale_jitter = ordinal_vec3(iidx, "Particle", 7)?;
+    let scale_speed = ordinal_vec3(iidx, "Particle", 8)?;
+    let speed_base = ordinal_f32(iidx, "Particle", 9)?;
+    let speed_random = ordinal_f32(iidx, "Particle", 10)?;
+    let spin_base = ordinal_f32(iidx, "Particle", 11)?;
+    let spin_random = ordinal_f32(iidx, "Particle", 12)?;
+    let angle_base_deg = ordinal_vec3(iidx, "Particle", 13)?;
+    let angle_random_deg = ordinal_vec3(iidx, "Particle", 14)?;
+    Some(MoxParticleSpec {
+        kind,
+        animation,
+        fade_in,
+        hold,
+        hold_jitter,
+        fade_out,
+        fade_out_jitter,
+        scale_jitter,
+        scale_speed,
+        speed_base,
+        speed_random,
+        spin_base,
+        spin_random,
+        angle_base_deg,
+        angle_random_deg,
+    })
 }
 
 /// 严格解析真实 `oe050A03.mox` 型粒子图集；任何字段缺失/非法/布局不符 → None。
@@ -148,6 +374,8 @@ fn parse_particle_atlas(iidx: &Iidx<'_>, tex: &str) -> Option<MoxParticleAtlas> 
         texture: tex.to_owned(),
         frames: out,
         looped,
+        emitter: parse_particle_emitter_type0(iidx),
+        particle: parse_particle_type0(iidx),
     })
 }
 
