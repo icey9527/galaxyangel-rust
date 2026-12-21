@@ -13,9 +13,9 @@ use crate::assets_source::Assets;
 
 use super::scene::{
     order_code_from_text, order_label, placeholder_result_row, table_name_for_payload, SlgScene,
-    SlgTextureSink, DEFAULT_SHOTS_TO_KILL, DT_CLAMP_SECONDS, DT_LOW_FLAG_THRESHOLD, DT_RING_LEN,
-    FINISH_WAIT_SECONDS, LOG_MAX, M1_FIRE_INTERVAL_SECONDS, M1_SUPPORTED_PAYLOADS, MAX_SHOTS_TO_KILL,
-    ORDER_ATTACK, ORDER_IDLE, SLG_M1_TAG,
+    SlgSfxEvent, SlgTextureSink, DEFAULT_SHOTS_TO_KILL, DT_CLAMP_SECONDS, DT_LOW_FLAG_THRESHOLD,
+    DT_RING_LEN, FINISH_WAIT_SECONDS, LOG_MAX, M1_FIRE_INTERVAL_SECONDS, M1_SUPPORTED_PAYLOADS,
+    MAX_SHOTS_TO_KILL, ORDER_ATTACK, ORDER_IDLE, SLG_M1_TAG,
 };
 use super::hud::hp_icon_state;
 use super::{SlgOutcome, SlgResultSoa};
@@ -2385,4 +2385,241 @@ fn m2battle_setup_rejected_on_0121_without_mutation() {
         scene.units().iter().all(|u| u.combat.as_ref().map_or(true, |c| c.beam_shots == 0)),
         "拒绝后无单位进入 0x1002 切片"
     );
+}
+
+// ============================================================================
+// 12. 真实 0x1002 音效事件（纯数据队列；仅 debug-tools；不碰 audio）
+// ============================================================================
+
+/// 默认 M1 局（0x0111，不启用任何真实切片夹具）：从 Confirm 开打到 outcome，全程
+/// 逐 tick drain 不得出现任何音效事件（M1 占位命中/击毁也不得 push）。
+#[test]
+#[cfg(feature = "debug-tools")]
+fn slg_sfx_events_default_m1_0111_are_empty() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert!(scene.drain_sfx_events().is_empty(), "等待指令期间无音效事件");
+    scene.handle(InputEvent::Confirm);
+    let mut ticks = 0u32;
+    let mut events: Vec<(u32, SlgSfxEvent)> = Vec::new();
+    while ticks < 2400 && scene.busy() {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+        events.extend(scene.drain_sfx_events().into_iter().map(|e| (ticks, e)));
+    }
+    assert!(!scene.busy(), "默认 0111 应在 {ticks} tick 内形成 outcome");
+    assert!(events.is_empty(), "默认 M1 0111 全程必须零音效事件：{events:?}");
+    assert!(scene.drain_sfx_events().is_empty(), "drain 后队列为空");
+    for u in scene.units() {
+        if let Some(c) = u.combat.as_ref() {
+            assert_eq!(c.beam_shots, 0, "默认局 {} 无真实 0x1002 开火", u.mu_id);
+        }
+    }
+    let logs = scene.logs().join("\n");
+    assert!(!logs.contains("M2-0x1002"), "默认局无真实 0x1002 日志");
+    assert!(logs.contains("M1占位"), "默认局 M1 占位应照常运行（有占位击毁/命中）");
+}
+
+/// 真实 0x1002 切片（debug_beam_test）：槽 0 发射 → 槽 1 请求 → 槽 0 命中 → 槽 1 命中/击毁。
+/// 事件恰为 2×BeamStart + 2×BeamHit，顺序与真实状态翻转一致；命中事件恰在命中结算当 tick。
+#[test]
+#[cfg(feature = "debug-tools")]
+fn slg_sfx_events_real_beamtest_two_starts_and_two_hits_in_order() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert!(scene.drain_sfx_events().is_empty(), "默认 0111 未启用真实切片 → 无事件");
+    scene.debug_beam_test();
+    assert!(scene.drain_sfx_events().is_empty(), "只摆位/未开火不得产生事件");
+    scene.issue_all_attack();
+    let mut ticks = 0u32;
+    let mut events: Vec<(u32, SlgSfxEvent)> = Vec::new();
+    let mut hit_ticks: Vec<u32> = Vec::new();
+    while ticks < 400 {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+        let evs = scene.drain_sfx_events();
+        for ev in &evs {
+            events.push((ticks, *ev));
+            if *ev == SlgSfxEvent::BeamHit {
+                let c = scene.unit("MU101").unwrap().combat.as_ref().unwrap();
+                let mu201 = scene.unit("MU201").unwrap();
+                if hit_ticks.is_empty() {
+                    // 槽 0 命中：槽 1 尚未到点、目标仍存活（HP 30000→16001，恰一次结算）。
+                    assert!(c.beam_hit_done && !c.beam_slot1_hit_done, "第一次命中应为槽 0");
+                    assert_eq!((mu201.hp, mu201.hits_taken, mu201.alive), (16001, 1, true));
+                } else {
+                    // 槽 1 命中击毁：同一次命中也必须 push（不是只在存活分支 push）。
+                    assert!(c.beam_hit_done && c.beam_slot1_hit_done, "第二次命中应为槽 1");
+                    assert_eq!((mu201.hp, mu201.hits_taken, mu201.alive), (0, 2, false));
+                }
+                hit_ticks.push(ticks);
+            }
+        }
+        if hit_ticks.len() >= 2 && c_slot1_done(&scene) && scene.last_code().is_some() {
+            break;
+        }
+    }
+    // 命中后继续推进若干 tick：不得补推/重复推命中事件。
+    for _ in 0..10 {
+        scene.tick(1.0 / 60.0);
+        let more = scene.drain_sfx_events();
+        assert!(more.is_empty(), "命中后不得重复推事件：{more:?}");
+    }
+    assert_eq!(hit_ticks.len(), 2, "槽 0 / 槽 1 命中各一次（击毁也推）：{events:?}");
+    let starts: Vec<u32> = events
+        .iter()
+        .filter(|(_, e)| *e == SlgSfxEvent::BeamStart)
+        .map(|(t, _)| *t)
+        .collect();
+    assert_eq!(starts.len(), 2, "槽 0 发射 + 槽 1 请求/启动各一次 BeamStart：{events:?}");
+    assert_eq!(events[0], (1, SlgSfxEvent::BeamStart), "首 tick 槽 0 开火即 BeamStart");
+    assert_eq!(
+        events.iter().filter(|(_, e)| *e == SlgSfxEvent::BeamHit).count(),
+        2,
+        "恰两次 BeamHit：{events:?}"
+    );
+    let order: Vec<SlgSfxEvent> = events.iter().map(|(_, e)| *e).collect();
+    assert_eq!(
+        order,
+        vec![
+            SlgSfxEvent::BeamStart,
+            SlgSfxEvent::BeamStart,
+            SlgSfxEvent::BeamHit,
+            SlgSfxEvent::BeamHit
+        ],
+        "事件顺序：槽0发射 → 槽1请求 → 槽0命中 → 槽1命中"
+    );
+    // 64 上限内（本局共 4 条）；drain 后为空。
+    assert!(scene.drain_sfx_events().is_empty());
+}
+
+/// 仅测试辅助：MU101 槽 1 已命中（避免在测试里直接触碰带占位符的字段名）。
+#[cfg(feature = "debug-tools")]
+fn c_slot1_done(scene: &SlgScene) -> bool {
+    scene
+        .unit("MU101")
+        .and_then(|u| u.combat.as_ref())
+        .is_some_and(|c| c.beam_slot1_hit_done)
+}
+
+/// 槽 0 真实命中即可击毁（仅单测压低目标 HP）：击毁那次命中仍 push 一次 `BeamHit`。
+/// 之后 MU101 的占位目标重选到最近的存活敌人 MU202，槽 1 到点对 MU202 结算（真实命中）
+/// 再 push 一次；对已阵亡的 MU201 不再结算、不重复 push。
+#[test]
+#[cfg(feature = "debug-tools")]
+fn slg_sfx_events_slot0_kill_pushes_hit_then_slot1_retarget_hit_pushes_again() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_beam_test();
+    scene.set_unit_hp_for_test("MU201", 5000);
+    scene.issue_all_attack();
+    let mut ticks = 0u32;
+    let mut events: Vec<(u32, SlgSfxEvent)> = Vec::new();
+    let mut hit_no = 0usize;
+    while ticks < 400 {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+        for ev in scene.drain_sfx_events() {
+            events.push((ticks, ev));
+            if ev == SlgSfxEvent::BeamHit {
+                let c = scene.unit("MU101").unwrap().combat.as_ref().unwrap();
+                hit_no += 1;
+                if hit_no == 1 {
+                    // 槽 0 命中击毁 MU201：击毁也 push（不是只在存活分支 push）。
+                    let mu201 = scene.unit("MU201").unwrap();
+                    assert!(c.beam_hit_done && !c.beam_slot1_hit_done, "这次应属槽 0");
+                    assert_eq!((mu201.hp, mu201.hits_taken, mu201.alive), (0, 1, false), "槽 0 击毁");
+                    assert_eq!(c.kill_fx_target_mu.as_deref(), Some("MU201"), "确为真实 0x1002 击毁");
+                } else {
+                    // 槽 1 到点：目标重选为最近的存活敌人 MU202（真实命中结算）→ 再 push 一次。
+                    assert!(c.beam_hit_done && c.beam_slot1_hit_done, "第二次应属槽 1");
+                    let mu201 = scene.unit("MU201").unwrap();
+                    assert_eq!((mu201.hp, mu201.hits_taken, mu201.alive), (0, 1, false), "已阵亡 MU201 不重复结算");
+                    let mu202 = scene.unit("MU202").unwrap();
+                    assert_eq!((mu202.hp, mu202.hits_taken, mu202.alive), (0, 1, false), "槽 1 命中重选后的 MU202");
+                }
+            }
+        }
+        if c_slot1_done(&scene) && scene.last_code().is_some() {
+            break;
+        }
+    }
+    assert_eq!(hit_no, 2, "槽 0 击毁 MU201 + 槽 1 命中重选目标 MU202，各一次 BeamHit：{events:?}");
+    assert!(c_slot1_done(&scene), "槽 1 飞行仍会到点");
+    let hits = events.iter().filter(|(_, e)| *e == SlgSfxEvent::BeamHit).count();
+    assert_eq!(hits, 2, "两次真实命中结算 → 两次 BeamHit：{events:?}");
+    let starts = events.iter().filter(|(_, e)| *e == SlgSfxEvent::BeamStart).count();
+    assert_eq!(starts, 2, "两槽各一次 BeamStart：{events:?}");
+    // 之后不再有新事件。
+    for _ in 0..10 {
+        scene.tick(1.0 / 60.0);
+        assert!(scene.drain_sfx_events().is_empty(), "收尾阶段不得再 push");
+    }
+}
+
+/// m2battle 六舰同帧真实结算：每个 tick 的 drain 恰为 6 条同类事件（槽 0 发射、槽 1 请求、
+/// 槽 0 命中、槽 1 命中/击毁），总共 12×BeamStart + 12×BeamHit，分布在 4 个 tick；
+/// 沙箱按帧归并后只触发 2 次 play_start / 2 次 play_hit（#1=1）。
+#[test]
+#[cfg(feature = "debug-tools")]
+fn slg_sfx_events_m2battle_six_ships_emit_six_per_tick_over_four_ticks() {
+    use super::scene::M2BATTLE_PAIRS;
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_m2battle_setup();
+    scene.issue_all_attack();
+    let mut ticks = 0u32;
+    let mut per_tick: Vec<(u32, usize, usize)> = Vec::new(); // (tick, starts, hits)
+    let mut ticks_with_events = 0usize;
+    let mut total_starts = 0usize;
+    let mut total_hits = 0usize;
+    while ticks < 400 {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+        let evs = scene.drain_sfx_events();
+        if !evs.is_empty() {
+            let starts = evs.iter().filter(|e| **e == SlgSfxEvent::BeamStart).count();
+            let hits = evs.iter().filter(|e| **e == SlgSfxEvent::BeamHit).count();
+            assert_eq!(starts + hits, evs.len());
+            per_tick.push((ticks, starts, hits));
+            ticks_with_events += 1;
+            total_starts += starts;
+            total_hits += hits;
+        }
+        let all_done = M2BATTLE_PAIRS.iter().all(|(aw, _)| {
+            scene
+                .unit(aw)
+                .and_then(|u| u.combat.as_ref())
+                .is_some_and(|c| c.beam_slot1_hit_done)
+        });
+        if all_done && total_hits == 12 && total_starts == 12 {
+            break;
+        }
+    }
+    assert_eq!(total_starts, 12, "6 舰 × 2 槽发射各一次：{per_tick:?}");
+    assert_eq!(total_hits, 12, "6 舰 × 2 槽命中各一次（槽 1 含 6 次击毁）：{per_tick:?}");
+    assert_eq!(ticks_with_events, 4, "6 舰同帧同步 → 事件只落在 4 个 tick：{per_tick:?}");
+    assert_eq!(
+        per_tick.iter().map(|(_, s, h)| (*s, *h)).collect::<Vec<_>>(),
+        vec![(6, 0), (6, 0), (0, 6), (0, 6)],
+        "顺序：槽0发射 ×6 → 槽1请求 ×6 → 槽0命中 ×6 → 槽1命中/击毁 ×6：{per_tick:?}"
+    );
+    // 沙箱按帧归并（与 plan_sfx_tick 同口径）：4 个事件 tick → 2 次 play_start + 2 次 play_hit。
+    let play_starts = per_tick.iter().filter(|(_, s, _)| *s > 0).count();
+    let play_hits = per_tick.iter().filter(|(_, _, h)| *h > 0).count();
+    assert_eq!((play_starts, play_hits), (2, 2), "六舰同帧命中只请求一次 play_hit");
+    // 命中均已结算：6 个独立目标全灭、各 hits_taken=2。
+    for (_, ef) in M2BATTLE_PAIRS {
+        let e = scene.unit(ef).unwrap();
+        assert_eq!((e.hp, e.hits_taken, e.alive), (0, 2, false), "{ef}");
+    }
+    // 之后继续 tick（收尾到 5.15s）不得再有任何音效事件。
+    for _ in 0..10 {
+        scene.tick(1.0 / 60.0);
+        assert!(scene.drain_sfx_events().is_empty(), "m2battle 收尾不得再推音效事件");
+    }
 }

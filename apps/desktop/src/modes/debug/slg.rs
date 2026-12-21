@@ -30,7 +30,8 @@ use rt_gfx::{App, InputEvent, Renderer, SpriteDraw};
 
 use super::{scan, value, DebugCmd};
 use crate::assets_source::Assets;
-use crate::modes::slg::{SlgOutcome, SlgResultSoa, SlgScene};
+use crate::audio::slg_sfx::SlgSfx;
+use crate::modes::slg::{SlgOutcome, SlgResultSoa, SlgScene, SlgSfxEvent};
 #[cfg(feature = "debug-tools")]
 use crate::modes::slg::{M2BATTLE_FINISH_AT, M2BATTLE_PAIRS};
 use crate::modes::slg_result::SlgResultScene;
@@ -484,6 +485,27 @@ enum Phase {
     Done,
 }
 
+/// 一帧真实 0x1002 音效事件的归并结果（#1=1：同 id 最多一个活跃实例）。
+///
+/// m2battle 六舰同一 tick 命中会产生 6 条 `BeamHit`，沙箱只调一次 `play_hit()`；
+/// 六条 `BeamStart` 只调一次 `play_start()`（SE20 缺失日志自身只打一次）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SfxTickPlan {
+    hit: bool,
+    start: bool,
+}
+
+fn plan_sfx_tick(events: &[SlgSfxEvent]) -> SfxTickPlan {
+    let mut plan = SfxTickPlan::default();
+    for ev in events {
+        match ev {
+            SlgSfxEvent::BeamStart => plan.start = true,
+            SlgSfxEvent::BeamHit => plan.hit = true,
+        }
+    }
+    plan
+}
+
 struct Sandbox {
     assets: Option<Assets>,
     payload: u16,
@@ -509,6 +531,9 @@ struct Sandbox {
     m2battle_queue: VecDeque<M2BattleShot>,
     phase: Phase,
     scene: Option<SlgScene>,
+    /// 真实 0x1002 战斗音效（SE21 命中音 / SE20 静默日志）：**首次 drain 到真实事件时才打开**；
+    /// 默认 M1 占位局零事件 → 不打开容器、不解码、不碰音频。退出/Drop/收尾时停止并回收线程。
+    sfx: Option<SlgSfx>,
     result: Option<SlgResultScene>,
     outcome: Option<SlgOutcome>,
     frame: u64,
@@ -562,6 +587,7 @@ impl Sandbox {
             m2battle_queue: VecDeque::new(),
             phase: Phase::Slg,
             scene: None,
+            sfx: None,
             result: None,
             outcome: None,
             frame: 0,
@@ -609,6 +635,7 @@ impl Sandbox {
             m2battle_queue: VecDeque::new(),
             phase: Phase::Done,
             scene: None,
+            sfx: None,
             result: None,
             outcome: None,
             frame: 0,
@@ -628,6 +655,46 @@ impl Sandbox {
             res_shot_fade: false,
             res_shot_done: false,
             result_soa: None,
+        }
+    }
+
+    /// 每帧 `scene.tick` 后 drain 真实 0x1002 音效事件并派发。
+    ///
+    /// * 默认 M1 / 未开火的局零事件 → 直接返回，不打开 SlgSfx（零音频开销）；
+    /// * `BeamHit` → `play_hit()`（SE21，真实 `seb_0711.wav`；同帧多舰合并为一次）；
+    /// * `BeamStart` → `play_start()`（SE20 资源缺失，只打一次静默日志）。
+    /// 事件只来自真实 0x1002 路径（`SlgScene::step_beam_unit`）；M1 占位永不产生。
+    fn drain_sfx_events(&mut self) {
+        let Some(scene) = self.scene.as_mut() else {
+            return;
+        };
+        let events = scene.drain_sfx_events();
+        if events.is_empty() {
+            return;
+        }
+        let plan = plan_sfx_tick(&events);
+        let hits = events
+            .iter()
+            .filter(|e| **e == SlgSfxEvent::BeamHit)
+            .count();
+        let starts = events.len() - hits;
+        println!(
+            "[SLG-SFX] drain: BeamStart×{starts} BeamHit×{hits} → play_start={} play_hit={}（同 id #1=1 合并）",
+            plan.start, plan.hit
+        );
+        let sfx = self.sfx.get_or_insert_with(SlgSfx::open);
+        if plan.hit {
+            sfx.play_hit();
+        }
+        if plan.start {
+            sfx.play_start();
+        }
+    }
+
+    /// 停止并回收仍在播的命中音（退出 / 收尾 / Drop；幂等）。
+    fn stop_sfx(&mut self) {
+        if let Some(sfx) = self.sfx.as_mut() {
+            sfx.stop();
         }
     }
 
@@ -1001,6 +1068,8 @@ impl Sandbox {
                         && !self.shot_mid;
                     want_verdict = scene.last_code().is_some() && !self.shot_verdict;
                 }
+                // 真实 0x1002 音效事件：tick 后立刻 drain 派发（默认 M1 局零事件 → 不碰音频）。
+                self.drain_sfx_events();
                 if want_mid {
                     self.shot_mid = true;
                     self.request_shot(renderer, format!("slg_{:04x}_03_mid.png", self.payload));
@@ -1155,6 +1224,10 @@ impl Sandbox {
         //    —— 与 adv/title 相同的两条约束：request_capture 在 sprites 前、读回在下一帧。
         let done_now = self.phase == Phase::Done;
         let can_exit = done_now && self.pending_shot.is_none();
+        // 收尾/退出：停掉并回收仍在播的命中音（通常 0.95s 短音早已自然结束；幂等）。
+        if done_now {
+            self.stop_sfx();
+        }
         (sprites, can_exit)
     }
 
@@ -1192,6 +1265,14 @@ impl Sandbox {
             ));
         }
         Ok(())
+    }
+}
+
+impl Drop for Sandbox {
+    /// 兜底：沙箱在任意路径被丢弃（关窗 / 失败 / 测试）时，停掉并回收仍在播的命中音线程，
+    /// 不留下 waveOut 句柄或悬挂线程。`SlgSfx::Drop` 自身也做同样的事（幂等）。
+    fn drop(&mut self) {
+        self.stop_sfx();
     }
 }
 
@@ -1257,7 +1338,11 @@ fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u6
     }));
 
     let run_result = app.run();
-    let slot = shared.borrow();
+    // 先停掉并回收仍在播的 SLG 命中音（仅真实 0x1002 切片会启动它），再取判定字段。
+    let mut slot = shared.borrow_mut();
+    if let Some(sb) = slot.as_mut() {
+        sb.stop_sfx();
+    }
     let Some(sb) = slot.as_ref() else {
         eprintln!("[slg-sandbox] FAIL: on_ready 未建立状态");
         return ExitCode::FAILURE;
@@ -1615,5 +1700,29 @@ mod tests {
         );
         // 没开火时即便 ended 也不出任何图。
         assert!(m2battle_due(&none, 0.5, true, Some(M2BattleCombat::default())).is_empty());
+    }
+
+    /// 一帧 drain 到的事件 → 至多一次 `play_hit` / 一次 `play_start`（#1=1 同 id 单实例）。
+    /// m2battle 六舰同帧命中/发射都只请求一次播放；空事件不触发任何播放。
+    #[test]
+    fn sfx_tick_plan_coalesces_same_frame_multi_ship_events() {
+        assert_eq!(plan_sfx_tick(&[]), SfxTickPlan { hit: false, start: false });
+        let six_starts = vec![SlgSfxEvent::BeamStart; 6];
+        assert_eq!(plan_sfx_tick(&six_starts), SfxTickPlan { hit: false, start: true });
+        let six_hits = vec![SlgSfxEvent::BeamHit; 6];
+        assert_eq!(plan_sfx_tick(&six_hits), SfxTickPlan { hit: true, start: false });
+        let mut mixed = vec![SlgSfxEvent::BeamStart];
+        mixed.extend(vec![SlgSfxEvent::BeamHit; 6]);
+        assert_eq!(plan_sfx_tick(&mixed), SfxTickPlan { hit: true, start: true });
+        // m2watch 真实一局的事件序列（逐 tick drain）：Start(槽0) → Start(槽1) → Hit(槽0) → Hit(槽1)。
+        let seq = [
+            vec![SlgSfxEvent::BeamStart],
+            vec![SlgSfxEvent::BeamStart],
+            vec![SlgSfxEvent::BeamHit],
+            vec![SlgSfxEvent::BeamHit],
+        ];
+        let plans: Vec<SfxTickPlan> = seq.iter().map(|e| plan_sfx_tick(e)).collect();
+        assert_eq!(plans.iter().filter(|p| p.hit).count(), 2, "槽 0/槽 1 命中各一次 play_hit");
+        assert_eq!(plans.iter().filter(|p| p.start).count(), 2, "槽 0/槽 1 发射各一次 play_start");
     }
 }

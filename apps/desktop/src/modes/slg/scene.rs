@@ -183,6 +183,19 @@ pub(crate) fn is_beam_class_1002(un_type: &str) -> bool {
     }
 }
 
+/// 真实 0x1002 光束路径产生的音效事件（**纯数据**；`SlgScene` 不依赖 audio）。
+///
+/// 只由 [`SlgScene::step_beam_unit`] 的真实 0x1002 切片产生（含 `debug-tools` 的
+/// m2watch / m2battle 夹具）；M1 占位路径永不入队。正式构建（无 `debug-tools`）里
+/// 队列本身不参与编译（见 [`SlgScene::drain_sfx_events`] 恒返回空）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlgSfxEvent {
+    /// 发射：槽 0 开火（`sub_451E30`）或槽 1 请求/启动（`sub_4520C0` → `457890`），每个槽各一次。
+    BeamStart,
+    /// 命中结算（`sub_457CA0` 的槽 0 / 槽 1 分支，每次真实命中各一次，**包含击毁**）。
+    BeamHit,
+}
+
 /// docs/222（仅 debug-tools）：`--cam-script m2battle` 多舰 0x1002 切片演示的固定配对。
 ///
 /// **这是 debug 演示夹具，不是原版多舰 AI/编制/目标分配**：6 艘 AW 里只有 MU101 是原版已核实的
@@ -614,6 +627,10 @@ pub(crate) struct SlgScene {
     debug_m2battle: bool,
     /// m2battle 收尾夹具是否已执行（一次性；见 [`Self::debug_m2battle_step_finish`]）。
     debug_m2battle_finish_done: bool,
+    /// 真实 0x1002 音效事件队列（仅 debug-tools；纯数据、不依赖 audio；由
+    /// [`Self::drain_sfx_events`] 取走）。M1 占位 / 未开火 / 正式构建恒为空。
+    #[cfg(feature = "debug-tools")]
+    sfx_events: VecDeque<SlgSfxEvent>,
 }
 
 impl SlgScene {
@@ -919,6 +936,8 @@ impl SlgScene {
             debug_beam_only: false,
             debug_m2battle: false,
             debug_m2battle_finish_done: false,
+            #[cfg(feature = "debug-tools")]
+            sfx_events: VecDeque::new(),
         };
         let (aw_alive, ef_alive) = scene.living();
         let init = format!(
@@ -1233,6 +1252,8 @@ impl SlgScene {
                     );
                     self.push_log(slot1_line.clone());
                     println!("[SLG] {slot1_line}");
+                    // 真实 0x1002 槽 1 请求/启动：原版 sub_4520C0 置 +1856 → 457890 启槽 1 并触发 SE20。
+                    self.push_sfx_event(SlgSfxEvent::BeamStart);
                 } else if let Some(stats) = self.units[i].combat.as_mut() {
                     stats.beam_elapsed = elapsed;
                 }
@@ -1298,6 +1319,8 @@ impl SlgScene {
                             );
                             self.push_log(line.clone());
                             println!("[SLG] {line}");
+                            // 真实 0x1002 槽 0 命中结算（原版 sub_457CA0 播 SE21）；击毁同属这一次命中。
+                            self.push_sfx_event(SlgSfxEvent::BeamHit);
                             if killed {
                                 self.units[target_idx].alive = false;
                                 self.units[target_idx].target_mu = None;
@@ -1392,6 +1415,8 @@ impl SlgScene {
                             );
                             self.push_log(line.clone());
                             println!("[SLG] {line}");
+                            // 真实 0x1002 槽 1 命中结算（原版 sub_457CA0 播 SE21）；击毁同属这一次命中。
+                            self.push_sfx_event(SlgSfxEvent::BeamHit);
                             if killed {
                                 self.units[target_idx].alive = false;
                                 self.units[target_idx].target_mu = None;
@@ -1502,6 +1527,8 @@ impl SlgScene {
         );
         self.push_log(line.clone());
         println!("[SLG] {line}");
+        // 真实 0x1002 槽 0 发射（原版 sub_451E30 → 457890 播 SE20）。
+        self.push_sfx_event(SlgSfxEvent::BeamStart);
         true
     }
 
@@ -1899,6 +1926,41 @@ impl SlgScene {
     /// 在判定后 0.6 s 收尾形成 outcome 的那一刻构造。
     pub fn victory_write(&self) -> Option<&SlgVictoryWrite> {
         self.victory_write.as_ref()
+    }
+
+    /// 真实 0x1002 路径入队一个音效事件（仅 `debug-tools` 构建有效；其它构建编译为空操作）。
+    ///
+    /// 队列只服务于 debug 沙箱的 [`Self::drain_sfx_events`]；设 64 条上限（m2battle 一轮共 24 条），
+    /// 防止未来忘记 drain 时无界增长。**默认 M1 占位路径永不调用本函数**。
+    fn push_sfx_event(&mut self, event: SlgSfxEvent) {
+        #[cfg(feature = "debug-tools")]
+        {
+            const SFX_EVENT_QUEUE_CAP: usize = 64;
+            if self.sfx_events.len() >= SFX_EVENT_QUEUE_CAP {
+                self.sfx_events.pop_front();
+            }
+            self.sfx_events.push_back(event);
+        }
+        #[cfg(not(feature = "debug-tools"))]
+        {
+            let _ = event;
+        }
+    }
+
+    /// 取走自上次 drain 以来真实 0x1002 路径产生的音效事件（FIFO、一次取空）。
+    ///
+    /// 只有 `debug-tools` 构建的真实 0x1002 切片（[`Self::step_beam_unit`]，含 m2watch/m2battle
+    /// 夹具）会入队；默认 M1 占位局 / 正式构建（`--no-default-features`）恒为空。
+    /// 事件是纯数据，本方法不碰音频、不阻塞。
+    pub fn drain_sfx_events(&mut self) -> Vec<SlgSfxEvent> {
+        #[cfg(feature = "debug-tools")]
+        {
+            self.sfx_events.drain(..).collect()
+        }
+        #[cfg(not(feature = "debug-tools"))]
+        {
+            Vec::new()
+        }
     }
 
     /// M2 0x1002 可视特效输入（纯数据；**仅真实规则层 `beam_shots > 0` 的单位**才产生条目）。

@@ -42,6 +42,10 @@ pub mod player;
 pub mod source;
 pub mod sys_sfx;
 
+/// SLG 真实 0x1002 切片（仅 debug-tools 的 m2watch/m2battle）的 SE21 命中音 / SE20 静默日志。
+#[cfg(feature = "debug-tools")]
+pub mod slg_sfx;
+
 #[cfg(target_os = "windows")]
 pub mod waveout;
 
