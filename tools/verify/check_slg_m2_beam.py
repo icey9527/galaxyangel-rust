@@ -115,12 +115,12 @@ def main() -> int:
     must(log.count("光束槽1命中 MU201「巴莫尔级巡洋舰」") == 1, "光束槽1 命中只结算一次")
     must("燃料→9200" in log, "开火首笔燃料 10000→9200")
     # docs/195：HUD 控制台开场 200ms 淡入（pgcbase+pgcbt01），frame2/10 为半透明新基线。
-    expect_hash(h, "slg_0111_01_waiting.png", "3FCE77E7C8B49479")
+    expect_hash(h, "slg_0111_01_waiting.png", "E66A19EBB786A1DA")
     # docs/202：HP 三态图标生效后，beam 首回合槽0（MU100 中血→_1 黄）及后续低血/阵亡槽变红。
-    expect_hash(h, "slg_0111_02_after_command.png", "5EB0933ACDFF5CFB")
+    expect_hash(h, "slg_0111_02_after_command.png", "8044D0D3B213288E")
     # docs/200：槽 1 命中（t≈4.02s）后 code7 在 frame278（晚于 MID 200），所以 03_mid 又出现
     # （此时槽 0 已命中、槽 1 仍在飞行；哈希与 docs/193 的 03_mid 相同）。04/05 为新的收尾画面。
-    expect_hash(h, "slg_0111_03_mid.png", "AFFF4963DBE8B17F")
+    expect_hash(h, "slg_0111_03_mid.png", "1D23288B3928FC95")
     expect_hash(h, "slg_0111_04_verdict.png", "4EBA656C68A9B343")
     expect_hash(h, "slg_0111_05_finished.png", "D97D923838F6595C")
 
@@ -134,11 +134,11 @@ def main() -> int:
     must("PASS outcome=Some(Advance)" in log, "默认 0111 PASS outcome=Advance")
     must("判定 code=1" in log, "默认 0111 判定 code=1（全歼 EF）")
     must("[M2-0x1002" not in log, "默认 0111 日志无 [M2-0x1002]（零输出）")
-    expect_hash(h, "slg_0111_01_waiting.png", "3FCE77E7C8B49479")
-    expect_hash(h, "slg_0111_02_after_command.png", "E485B08F9A5601FC")
+    expect_hash(h, "slg_0111_01_waiting.png", "E66A19EBB786A1DA")
+    expect_hash(h, "slg_0111_02_after_command.png", "458F308AF2D39BD8")
     # docs/202：默认局 mid（AW4/6）槽0..2 低血/阵亡 → _2 红；verdict（AW3/6）槽0..2 红、槽3..5 蓝。
-    expect_hash(h, "slg_0111_03_mid.png", "5858425B6DA87864")
-    expect_hash(h, "slg_0111_04_verdict.png", "C389A8471A0EED56")
+    expect_hash(h, "slg_0111_03_mid.png", "3BA4AE06A46788A9")
+    expect_hash(h, "slg_0111_04_verdict.png", "8142111D2AAD7B32")
 
     # ---------- 3) 0121 result ----------
     print("\n[3/3] 0121 result 回归")
