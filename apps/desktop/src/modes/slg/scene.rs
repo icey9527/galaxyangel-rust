@@ -183,6 +183,37 @@ pub(crate) fn is_beam_class_1002(un_type: &str) -> bool {
     }
 }
 
+/// docs/222（仅 debug-tools）：`--cam-script m2battle` 多舰 0x1002 切片演示的固定配对。
+///
+/// **这是 debug 演示夹具，不是原版多舰 AI/编制/目标分配**：6 艘 AW 里只有 MU101 是原版已核实的
+/// `UN1002`；其余 5 艘（UN1001/UN1004/UN1530/UN1520×2）在演示里**临时**按 0x1002 的真实规则
+/// （`step_beam_unit` 的同一套 SP/燃料/距离门/1.0s 持续窗口/3.0s 飞行门/两槽伤害公式/独立计时）
+/// 代打一轮——不是原版这些舰种的真实行为。每个 AW 配一个独立 `UN2107`（30000 HP、独立
+/// `CombatStats`、机师 PI2001/PI2003）目标；槽 0 / 槽 1 各自真实结算，击毁走既有分支。
+#[cfg(feature = "debug-tools")]
+pub(crate) const M2BATTLE_PAIRS: [(&str, &str); 6] = [
+    ("MU100", "MU201"),
+    ("MU101", "MU202"),
+    ("MU102", "MU204"),
+    ("MU103", "MU206"),
+    ("MU104", "MU208"),
+    ("MU105", "MU211"),
+];
+/// 演示配对的距离（0x1002 真实距离门 `(1000, 4000)` 内；沿用 m2watch 的 1500）。
+#[cfg(feature = "debug-tools")]
+pub(crate) const M2BATTLE_GAP: f32 = 1500.0;
+/// 六舰两槽真实结算完毕后的收尾时点（`battle_elapsed` 秒）：晚于槽 1 命中 CEffect 的 1.0s
+/// 寿命（4.02s + 1.0s）→ `05_aftermath` 余波图无残留特效。
+#[cfg(feature = "debug-tools")]
+pub(crate) const M2BATTLE_FINISH_AT: f32 = 5.15;
+/// m2battle 演示用的 AW 占位防护 HP 增量（**仅 debug 夹具**：防 M1 占位 EF 在 3.0s 飞行命中前
+/// 提前击毁射击手；只改 `hp` 不改 `max_hp`/光束伤害公式/目标 HP/SP/燃料）。
+#[cfg(feature = "debug-tools")]
+const M2BATTLE_GUARD_HP: i64 = 200_000;
+/// 收尾用的 M1 占位 EF：原局初始待机且存活；演示结束后临时改令攻击受保护 MU103。
+#[cfg(feature = "debug-tools")]
+const M2BATTLE_FINISH_EF: &str = "MU203";
+
 /// 指令码 → 画面/摘要用的中文标签。
 pub(crate) fn order_label(order: u8) -> &'static str {
     match order {
@@ -579,6 +610,10 @@ pub(crate) struct SlgScene {
     mouse_pos: Option<[f32; 2]>,
     /// 仅 `--cam-script beamtest` 设置的调试状态：全军攻击命令只让 MU101 开火（docs/191）。
     debug_beam_only: bool,
+    /// 仅 `--cam-script m2battle`（debug-tools）：多舰 0x1002 切片演示夹具已启用（docs/222）。
+    debug_m2battle: bool,
+    /// m2battle 收尾夹具是否已执行（一次性；见 [`Self::debug_m2battle_step_finish`]）。
+    debug_m2battle_finish_done: bool,
 }
 
 impl SlgScene {
@@ -882,6 +917,8 @@ impl SlgScene {
             cam_click_suppressed: false,
             mouse_pos: None,
             debug_beam_only: false,
+            debug_m2battle: false,
+            debug_m2battle_finish_done: false,
         };
         let (aw_alive, ef_alive) = scene.living();
         let init = format!(
@@ -1122,6 +1159,10 @@ impl SlgScene {
                 self.push_log(line);
             }
         }
+        // docs/222（仅 debug-tools）：m2battle 六舰两槽真实结算完毕且战斗时钟到点后，执行一次性
+        // 收尾夹具（让既有 M1 占位/判定把战局自然带到 code 7 → GameOver）。默认/其它脚本不触发。
+        #[cfg(feature = "debug-tools")]
+        self.debug_m2battle_step_finish();
     }
 
     /// M2 第一版：0x1002 光束开火/伤害（docs/191）。返回 `true` 表示本帧由真实规则接管
@@ -1134,7 +1175,16 @@ impl SlgScene {
     /// 未接：射界角 `Q+320`/提前量/朝向、槽 1 生成/索敌/飞行、连射与 SP 回充（只开火 1 次）、
     /// 扣血三标志门控与最后攻击者句柄。
     fn step_beam_unit(&mut self, i: usize, target_idx: usize, dt: f32) -> bool {
-        if !is_beam_class_1002(&self.units[i].un_type) {
+        // docs/222（仅 debug-tools）：`m2battle` 演示白名单里的 6 艘 AW 临时强制走 0x1002 切片
+        // （其中 5 艘原版类型不是 UN1002 —— 演示代打，不是原版真实行为；正式/默认局 forced 恒 false）。
+        #[cfg(feature = "debug-tools")]
+        let forced = self.debug_m2battle
+            && M2BATTLE_PAIRS
+                .iter()
+                .any(|(aw, _)| self.units[i].mu_id == *aw);
+        #[cfg(not(feature = "debug-tools"))]
+        let forced = false;
+        if !forced && !is_beam_class_1002(&self.units[i].un_type) {
             return false;
         }
         let Some(params) = self.spa_combat.clone() else {
@@ -2213,6 +2263,317 @@ pub fn debug_rat_sp_full(&mut self) {
         }
     }
 
+    /// docs/222（仅 debug-tools）：`--cam-script m2battle` 多舰演示的规则层夹具，在 frame 3 由
+    /// debug 沙箱调用（随后 `issue_all_attack` 给白名单 6 舰各自下令）。
+    ///
+    /// 只做这些（全部是 debug 编队/防护夹具，**不改真实光束公式/计时/伤害**）：
+    /// * 对 `M2BATTLE_PAIRS` 每一对：把 AW 的规则层 `pos`（及 `matrix` 平移）挪到配对 EF 的
+    ///   `pos + (1500,0,0)` → 真实距离门 `1000 < d < 4000` 成立（沿用 m2watch 的 1500）；
+    /// * 6 艘 AW `hp += 200000`（不改 `max_hp`）防 M1 占位 EF 在 3.0s 飞行命中前打死射击手；
+    /// * 记 `debug_m2battle=true` → `step_units` 对白名单强制走 `step_beam_unit`（5 艘非 UN1002
+    ///   临时按 0x1002 代打，日志明示）；其它 AW 设待机，避免 M1 占位抢先击毁演示目标。
+    ///
+    /// 目标 EF（UN2107，HP 30000，机师 PI2001/PI2003 → 各自独立 `CombatStats`）的 HP/SP/燃料与
+    /// 公式一律不动。仅 0x0111（6 AW + 13 EF）可用；缺表/缺单位 → 不改任何东西并记日志。
+    #[cfg(feature = "debug-tools")]
+    pub fn debug_m2battle_setup(&mut self) {
+        if self.debug_m2battle {
+            println!("[SLG-DEMO] m2battle 已设置，跳过重复 setup（不改任何数值）");
+            return;
+        }
+        // ① 先完整校验（任何问题 → 不半布置）。
+        let mut problems: Vec<String> = Vec::new();
+        if self.payload != 0x0111 {
+            problems.push(format!("payload=0x{:04X}（m2battle 固定用 0x0111 的 6 AW / 13 EF）", self.payload));
+        }
+        if self.spa_combat.is_none() {
+            problems.push("SPAPARAM.tbl 的 0x1002 参数未装载（真实切片不可用）".to_owned());
+        }
+        let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(M2BATTLE_PAIRS.len());
+        let mut seen_targets: HashSet<usize> = HashSet::new();
+        if problems.is_empty() {
+            for &(aw, ef) in M2BATTLE_PAIRS.iter() {
+                let ai = self.units.iter().position(|u| u.mu_id == aw && u.alive && u.is_aw());
+                let ei = self
+                    .units
+                    .iter()
+                    .position(|u| u.mu_id == ef && u.alive && !u.is_aw());
+                match (ai, ei) {
+                    (Some(a), Some(e)) => {
+                        if !seen_targets.insert(e) {
+                            problems.push(format!("目标 {ef} 被重复配对（必须每个 AW 独立目标）"));
+                        }
+                        if self.units[a].combat.is_none() {
+                            problems.push(format!("{aw} 无 CombatStats（机师表 #3/#4/#11/#13 缺键）"));
+                        }
+                        if self.units[e].combat.is_none() {
+                            problems.push(format!("{ef} 无 CombatStats（机师表 #3/#4/#11/#13 缺键）"));
+                        }
+                        pairs.push((a, e));
+                    }
+                    _ => problems.push(format!("缺单位或已阵亡：{aw}→{ef}")),
+                }
+            }
+        }
+        if !problems.is_empty() {
+            let line = format!(
+                "[SLG-DEMO] m2battle 演示夹具未启用（{}）；不改任何单位/默认规则",
+                problems.join("；")
+            );
+            println!("[SLG] {line}");
+            self.push_log(line);
+            return;
+        }
+        // ② 校验通过后才改规则层。
+        let whitelist: Vec<&str> = M2BATTLE_PAIRS.iter().map(|p| p.0).collect();
+        let mut fixture_lines: Vec<String> = Vec::new();
+        for &(a, e) in &pairs {
+            let tpos = self.units[e].pos;
+            let apos_before = self.units[a].pos;
+            let apos = [tpos[0] + M2BATTLE_GAP, tpos[1], tpos[2]];
+            let hp_before = self.units[a].hp;
+            let (aw, ef, aw_un, ef_un, ef_hp, ef_max) = {
+                let ua = &self.units[a];
+                let ue = &self.units[e];
+                (
+                    ua.mu_id.clone(),
+                    ue.mu_id.clone(),
+                    ua.un_type.clone(),
+                    ue.un_type.clone(),
+                    ue.hp,
+                    ue.max_hp,
+                )
+            };
+            let dx = tpos[0] - apos[0];
+            let dy = tpos[1] - apos[1];
+            let dz = tpos[2] - apos[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            {
+                let ua = &mut self.units[a];
+                ua.pos = apos;
+                ua.matrix[12] = apos[0];
+                ua.matrix[13] = apos[1];
+                ua.matrix[14] = apos[2];
+                ua.hp += M2BATTLE_GUARD_HP;
+                ua.order = ORDER_IDLE;
+                ua.order_text = "待机".to_string();
+                ua.target_mu = None;
+                ua.cooldown = 0.0;
+            }
+            let hp_after = self.units[a].hp;
+            let mut line = format!(
+                "[M2-0x1002 调试] m2battle 夹具：{aw}（{aw_un}）→ {ef}（{ef_un}，HP {ef_hp}/{ef_max}，独立 CombatStats→独立受击）：\
+                 AW 规则坐标 {:?} → {:?}（= 目标 pos + (1500,0,0)，真实距离 {dist:.1}∈(1000,4000)）；\
+                 AW HP {hp_before}→{hp_after}（+{M2BATTLE_GUARD_HP} 仅防 M1 占位 EF 在 3.0s 飞行命中前打死射击手；不改目标 HP/SP/燃料/光束公式）",
+                apos_before, apos,
+            );
+            if !is_beam_class_1002(&aw_un) {
+                line.push_str("；该舰原版类型不是 UN1002 —— 演示中临时按 0x1002 公式/计时器代打（非原版真实行为）");
+            }
+            fixture_lines.push(line);
+        }
+        // 其它 AW 保持待机：demo 只让白名单 6 舰开火（避免 M1 占位伤害抢先击毁演示目标）。
+        for u in self.units.iter_mut() {
+            if u.is_aw() && !whitelist.contains(&u.mu_id.as_str()) {
+                u.order = ORDER_IDLE;
+                u.order_text = "待机".to_string();
+                u.target_mu = None;
+            }
+        }
+        self.debug_m2battle = true;
+        self.debug_m2battle_finish_done = false;
+        let banner = "[SLG-DEMO] m2battle 多舰 0x1002 切片演示（仅 debug-tools；非原版多舰 AI/编制/移动；各舰临时按 0x1002 真实公式与真实 oe130/oe521 网格特效代打一轮；默认局不变）".to_owned();
+        println!("[SLG] {banner}");
+        self.push_log(banner);
+        for line in fixture_lines {
+            println!("[SLG] {line}");
+            self.push_log(line);
+        }
+    }
+
+    /// docs/222（仅 debug-tools）：m2battle 收尾夹具（由 `step_units` 末尾每 tick 调；一次性）。
+    ///
+    /// 触发 = 6 个演示攻击方的两槽都已真实结算（`beam_slot1_hit_done`）**且** `battle_elapsed ≥
+    /// M2BATTLE_FINISH_AT`（5.15s，晚于槽 1 命中 CEffect 的 1.0s 寿命 → 余波图干净）。
+    /// 动作：把受保护 MU103 的 HP 压到 1（其 200000 防护夹具已完成使命），并让原本待机、存活的
+    /// M1 占位 EF `MU203` 临时改令攻击 MU103 → 下一 tick 既有 M1 占位开火击毁 → 既有 `judge()`
+    /// 的 code 7 → GameOver → 既有 0.6s 收尾 → outcome。
+    /// **只用于让演示自然退出**：不改光束伤害/公式/目标 HP/判定逻辑；默认局/其它脚本不触发。
+    #[cfg(feature = "debug-tools")]
+    fn debug_m2battle_step_finish(&mut self) {
+        if !self.debug_m2battle || self.debug_m2battle_finish_done {
+            return;
+        }
+        if self.last_code.is_some() || self.finished {
+            return;
+        }
+        if self.battle_elapsed < M2BATTLE_FINISH_AT {
+            return;
+        }
+        let all_done = M2BATTLE_PAIRS.iter().all(|(aw, _)| {
+            self.units
+                .iter()
+                .find(|u| u.mu_id == *aw)
+                .and_then(|u| u.combat.as_ref())
+                .is_some_and(|c| c.beam_slot1_hit_done)
+        });
+        if !all_done {
+            return;
+        }
+        let Some(before_103) = self
+            .units
+            .iter()
+            .find(|u| u.mu_id == "MU103" && u.alive)
+            .map(|u| u.hp)
+        else {
+            return;
+        };
+        let target_ids: Vec<&str> = M2BATTLE_PAIRS.iter().map(|p| p.1).collect();
+        let finisher = if self
+            .units
+            .iter()
+            .any(|u| u.mu_id == M2BATTLE_FINISH_EF && u.alive && !u.is_aw())
+        {
+            Some(M2BATTLE_FINISH_EF.to_string())
+        } else {
+            self.units
+                .iter()
+                .find(|u| u.alive && !u.is_aw() && !target_ids.contains(&u.mu_id.as_str()))
+                .map(|u| u.mu_id.clone())
+        };
+        let Some(ef) = finisher else {
+            return;
+        };
+        if let Some(m) = self.units.iter_mut().find(|u| u.mu_id == "MU103") {
+            m.hp = 1;
+        }
+        if let Some(f) = self.units.iter_mut().find(|u| u.mu_id == ef) {
+            f.order = ORDER_ATTACK;
+            f.order_text = "攻击".to_string();
+            f.target_mu = Some("MU103".to_string());
+            f.cooldown = 0.0;
+        }
+        self.debug_m2battle_finish_done = true;
+        let elapsed = self.battle_elapsed;
+        let line = format!(
+            "[M2-0x1002 调试] m2battle 收尾（battle_elapsed={elapsed:.2}s，六舰两槽真实结算均已完成）：受保护 MU103 HP {before_103}→1；\
+             原本待机且存活的 M1 占位 EF {ef} 临时改令攻击 MU103 → 下一 tick 由既有 M1 占位开火击毁 → judge code 7 → GameOver → 0.6s 收尾\
+             （仅 debug 收尾夹具；不改光束伤害/公式/目标 HP/默认局）"
+        );
+        println!("[SLG] {line}");
+        self.push_log(line);
+    }
+
+    /// 仅 `--cam-script m2battle`（debug-tools；docs/222）：在 `debug_m2battle_setup()` 之后调用。
+    /// 让 `SlgReal3d::debug_frame_m2battle` 把 12 个演示 3D 实例摆成 2×3 编队并对全部实例取景；
+    /// 不改规则/伤害，不切 active 相机。
+    #[cfg(feature = "debug-tools")]
+    pub fn debug_m2battle_view(&mut self) {
+        if !self.debug_m2battle {
+            let line = "[SLG-CAM] m2battle：规则层演示夹具未启用，跳过多舰观测机位（不改相机/3D 实例）".to_owned();
+            println!("[SLG] {line}");
+            self.push_log(line);
+            return;
+        }
+        let Some(r3d) = self.real3d.as_mut() else {
+            let line = "[SLG-CAM] m2battle：真实 3D 未加载，跳过多舰观测机位（仍保留规则层演示夹具）".to_owned();
+            println!("[SLG] {line}");
+            self.push_log(line);
+            return;
+        };
+        match r3d.debug_frame_m2battle(&M2BATTLE_PAIRS, M2BATTLE_GAP) {
+            Some(v) => {
+                let cands = v
+                    .candidates
+                    .iter()
+                    .map(|c| match c.dist {
+                        Some(d) => format!(
+                            "yaw={:.0}°→d={:.1}/NDC x[{:.3},{:.3}] y[{:.3},{:.3}]/对间中心平均距{:.3}NDC{}",
+                            c.yaw_deg,
+                            d,
+                            c.ndc_bounds[0],
+                            c.ndc_bounds[1],
+                            c.ndc_bounds[2],
+                            c.ndc_bounds[3],
+                            c.center_sep_ndc,
+                            if c.chosen { "【选中】" } else { "" }
+                        ),
+                        None => format!(
+                            "yaw={:.0}°→不可行（NDC x[{:.3},{:.3}] y[{:.3},{:.3}]）",
+                            c.yaw_deg,
+                            c.ndc_bounds[0],
+                            c.ndc_bounds[1],
+                            c.ndc_bounds[2],
+                            c.ndc_bounds[3]
+                        ),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("；");
+                let pairs = v
+                    .pairs
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{}（{}）屏({:.1},{:.1})→{}（{}）屏({:.1},{:.1})",
+                            p.attacker_id,
+                            p.attacker_display,
+                            p.attacker_screen[0],
+                            p.attacker_screen[1],
+                            p.target_id,
+                            p.target_display,
+                            p.target_screen[0],
+                            p.target_screen[1]
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("；");
+                let others = if v.other_instances_visible.is_empty() {
+                    "无".to_owned()
+                } else {
+                    v.other_instances_visible.join("、")
+                };
+                let line = format!(
+                    "[SLG-CAM] m2battle 多舰观测机位：{np} 对 {ni} 实例；每对 3D 攻击方 = 布局目标点 − 屏幕右向 × {gap:.0}（沿用 yaw=125°/pitch=−16° 屏幕平面，只平移世界矩阵 rows[3]、保留旋转；各对同深度）；\
+                     target={t:?}（{ni} 实例世界 AABB 并集中心）选中 yaw={yaw:.1}° pitch={pitch:.1}° d={dist:.1}（cam1/cam2 同设，active 不切；\
+                     NDC x[{x0:.3},{x1:.3}] y[{y0:.3},{y1:.3}]，允许框 ±{mx:.2}/±{my:.2}；逻辑屏 640×480 包围盒 x[{sx0:.1},{sx1:.1}] y[{sy0:.1},{sy1:.1}]）；\
+                     宽景 CEffect 展示倍率 ×{zoom:.2}（仅 m2battle 显示补偿：真实 timer/锚点/公式/伤害不变，束身只加粗不拉长；默认/m2watch=1.0）；\
+                     各对屏幕中心：{pairs}；候选：[{cands}]；其他落入画内的非演示单位：{others}",
+                    np = v.pairs.len(),
+                    ni = v.pairs.len() * 2,
+                    gap = M2BATTLE_GAP,
+                    t = v.target,
+                    yaw = v.yaw.to_degrees(),
+                    pitch = v.pitch.to_degrees(),
+                    dist = v.dist,
+                    x0 = v.ndc_bounds[0],
+                    x1 = v.ndc_bounds[1],
+                    y0 = v.ndc_bounds[2],
+                    y1 = v.ndc_bounds[3],
+                    mx = 0.84f32,
+                    my = 0.74f32,
+                    sx0 = v.screen_bounds[0],
+                    sx1 = v.screen_bounds[2],
+                    sy0 = v.screen_bounds[1],
+                    sy1 = v.screen_bounds[3],
+                    zoom = v.fx_view_zoom,
+                );
+                println!("[SLG] {line}");
+                self.push_log(line);
+            }
+            None => {
+                let line = "[SLG-CAM] m2battle：找不到全部 12 个 3D 演示实例或机位/包围盒非法，跳过多舰观测机位（不改相机）".to_owned();
+                println!("[SLG] {line}");
+                self.push_log(line);
+            }
+        }
+    }
+
+    /// docs/222：m2battle 演示夹具当前是否启用（测试/诊断用；默认局恒 false）。
+    #[cfg(feature = "debug-tools")]
+    pub fn m2battle_demo_enabled(&self) -> bool {
+        self.debug_m2battle
+    }
+
     /// 仅 `--debug slg --camera cam2`：让真实 3D 首次加载时用 cam2 初值调试相机
     /// （docs/182 §6.2；不是原版首帧路径，只用于查看场景背景/小行星）。
     #[cfg(feature = "debug-tools")]
@@ -2368,6 +2729,33 @@ pub fn debug_rat_sp_full(&mut self) {
         }
         // 直接调用（测试/集成）也视为「收到第一条指令」：放行 `tick`。
         self.awaiting_order = false;
+        // docs/222（仅 debug-tools）：`--cam-script m2battle` 多舰 0x1002 切片演示 ——
+        // 6 个白名单 AW 各自攻击固定独立目标（不是原版多舰 AI/目标分配，也不改默认全军攻击分配）。
+        #[cfg(feature = "debug-tools")]
+        if self.debug_m2battle {
+            let mut assigned: Vec<String> = Vec::new();
+            for &(aw, ef) in M2BATTLE_PAIRS.iter() {
+                let Some(ai) = self.units.iter().position(|u| u.mu_id == aw && u.alive) else {
+                    continue;
+                };
+                let Some(ei) = self.units.iter().position(|u| u.mu_id == ef && u.alive) else {
+                    continue;
+                };
+                self.units[ai].order = ORDER_ATTACK;
+                self.units[ai].order_text = "攻击".to_string();
+                self.units[ai].target_mu = Some(self.units[ei].mu_id.clone());
+                assigned.push(format!("{aw}→{ef}"));
+            }
+            let line = format!(
+                "[M2-0x1002 调试] m2battle 演示下令：{} 艘 AW 各自攻击独立 EF 目标（{}）；其余 AW 待机\
+                 （仅 debug-tools 演示夹具，不是原版多舰 AI/编制/目标分配；不改默认全军攻击）",
+                assigned.len(),
+                assigned.join(", ")
+            );
+            println!("[SLG] {line}");
+            self.push_log(line);
+            return;
+        }
         // M2 调试切片（docs/191）：`--cam-script beamtest` 下只让 MU101 打最近敌人，
         // 其余 AW 保持待机 —— 避免 M1 占位伤害抢先击毁光束目标、掩盖真实 28000 伤害。
         if self.debug_beam_only {

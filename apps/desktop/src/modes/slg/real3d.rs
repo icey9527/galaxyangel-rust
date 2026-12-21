@@ -112,6 +112,47 @@ pub(super) struct M2WatchCandidate {
     pub chosen: bool,
 }
 
+/// `--cam-script m2battle`（仅 debug-tools）观测机位：一对演示舰的 3D 布局与屏幕投影。
+#[cfg(feature = "debug-tools")]
+#[derive(Clone, Debug)]
+pub(super) struct M2BattlePairView {
+    pub attacker_id: String,
+    pub target_id: String,
+    pub attacker_display: String,
+    pub target_display: String,
+    /// 调整前 3D 攻击方世界平移（au 帧 / 回退矩阵）。
+    pub attacker_before: [f32; 3],
+    /// 布局后的 3D 攻击方世界平移（= 目标布局点 + 屏幕左向 × gap）。
+    pub attacker_after: [f32; 3],
+    pub target_before: [f32; 3],
+    pub target_after: [f32; 3],
+    /// 640×480 逻辑屏中心（真实 view·projection；`attacker` = 光束起点，`target` = 命中点）。
+    pub attacker_screen: [f32; 2],
+    pub target_screen: [f32; 2],
+}
+
+/// `--cam-script m2battle` 多舰观测机位的结果（仅 debug-tools；不改规则/伤害）。
+#[cfg(feature = "debug-tools")]
+#[derive(Clone, Debug)]
+pub(super) struct M2BattleView {
+    pub pairs: Vec<M2BattlePairView>,
+    /// 机位看向的目标 = 12 个演示实例世界 AABB 并集的中心。
+    pub target: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub dist: f32,
+    /// 全部演示实例各自 AABB 的 8 角（12×8=96 个）投影在 640×480 逻辑屏的 NDC 范围 `[xmin, xmax, ymin, ymax]`。
+    pub ndc_bounds: [f32; 4],
+    /// 同上换算到逻辑屏（640×480）的像素包围盒 `[x0, y0, x1, y1]`。
+    pub screen_bounds: [f32; 4],
+    /// 候选 yaw 评估记录（首选原版 cam1 首帧朝向 125°；不可行时取 90/60/45° 中所需距离最小者）。
+    pub candidates: Vec<M2WatchCandidate>,
+    /// 不在演示 12 实例里、但仍投影到 NDC [-1,1]² 内的其他存活单位（诊断：确认画面里没有“闲杂舰”）。
+    pub other_instances_visible: Vec<String>,
+    /// 宽景 CEffect 展示倍率（仅显示；见 `M2BATTLE_FX_ZOOM`）。
+    pub fx_view_zoom: f32,
+}
+
 /// 太空元素种类（0x0111 的近似；**不是**原版 1:1 的 CFlare / 3D billboard 渲染）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpaceKind {
@@ -241,6 +282,28 @@ const M2WATCH_PITCH_DEG: f32 = -16.0;
 /// 两舰 AABB 并集 8 角必须落在此 NDC 边距内（view depth 为负的角也算不完整入屏）。
 #[cfg(feature = "debug-tools")]
 const M2WATCH_NDC_MARGIN: f32 = 0.86;
+
+/// `m2battle` 多舰观测机位（仅 debug-tools；docs/222）：2 列 × 3 行摆放 6 对演示舰。
+/// 列/行间距是世界单位，在 yaw=125°/pitch=-16° 的相机屏幕平面（right/up 基向量）上度量，
+/// 使各对同深度、屏幕尺寸一致，且互不重叠。
+#[cfg(feature = "debug-tools")]
+const M2BATTLE_COL_PITCH: f32 = 2500.0;
+#[cfg(feature = "debug-tools")]
+const M2BATTLE_ROW_PITCH: f32 = 1350.0;
+/// 多舰演示画面必须完整落在的 NDC 半宽/半高：x∈[-0.84,0.84]→640×480 屏 x[51.2,588.8]，
+/// y∈[-0.74,0.74]→屏 y[62.4,417.6]。该矩形避开左上 M1 护栏文字（y<56）、右上时间、
+/// 左列快捷槽（x<34）与底部真实控制台（y>434），HUD 不被 3D 遮挡。
+#[cfg(feature = "debug-tools")]
+const M2BATTLE_MARGIN_X: f32 = 0.84;
+#[cfg(feature = "debug-tools")]
+const M2BATTLE_MARGIN_Y: f32 = 0.74;
+/// `m2battle` 宽景演示的 **CEffect 展示倍率**（仅显示、仅 debug-tools）：6 对同屏时相机比
+/// m2watch 单舰视角远 ~3.1×，若不补偿则真实 oe521A 命中连播只剩十几像素。这里把每艘舰自己的
+/// CEffect 网格围绕其真实锚点放大 `M2BATTLE_FX_ZOOM` 倍（束身只加粗、不拉长，长度仍是真实的
+/// start→head 进度），让爆炸/星芒在 640×480 宽景里仍清晰可读。**不改变**真实计时、真实锚点
+/// （f32 位置）、真实公式/伤害；默认局与 m2watch 是 1.0（不经过任何缩放分支，位级不变）。
+#[cfg(feature = "debug-tools")]
+const M2BATTLE_FX_ZOOM: f32 = 1.7;
 
 /// `oe521A.tbl` 一个 `[EffectN]` 段 = 一个命中子效果（字段语义由 Iks3DGrp.dll `CEffect::AddSfx`
 /// 按键 #1..#4 读取 + `CEffect::Update` 的 `elapsed - start`、淡入/保持/淡出 alpha 公式核对；docs/221）。
@@ -419,6 +482,26 @@ fn fx_model_at(pos: [f32; 3], scale: f32) -> Mat4 {
             [0.0, 0.0, scale, 0.0],
             [pos[0], pos[1], pos[2], 1.0],
         ],
+    }
+}
+
+/// 宽景展示补偿（仅 `m2battle` 且 `fx_view_zoom != 1.0`）：把一条 effect draw 的网格缩放
+/// 线性部分 ×k（围绕它自己的真实锚点/段中心；平移 `rows[3]` 不变 → 爆炸中心/星芒位置仍是真实锚点）。
+fn scale_fx_draw_about_anchor(d: &mut FxDrawCpu, k: f32) {
+    for r in 0..3 {
+        for c in 0..3 {
+            d.world.rows[r][c] *= k;
+        }
+    }
+}
+
+/// 束身段太细/太短会看不清：展示补偿只放大 `up`/`forward` 两轴（厚度，rows[1]/rows[2]），
+/// **不放大**沿光束方向的 `rows[0]` —— 束身覆盖的长度仍是真实 `start→head` 进度，不越界。
+fn scale_fx_thickness(d: &mut FxDrawCpu, k: f32) {
+    for r in 1..3 {
+        for c in 0..3 {
+            d.world.rows[r][c] *= k;
+        }
     }
 }
 
@@ -616,6 +699,9 @@ pub(super) struct SlgReal3d {
     /// 最近一帧实际提交的 effect mesh draw 数（诊断用）。
     #[allow(dead_code)]
     fx_draws_last: usize,
+    /// CEffect 展示倍率（仅显示；默认 1.0 = 原样，不经过缩放分支）。只有 `debug_frame_m2battle`
+    /// 会设为 `M2BATTLE_FX_ZOOM`（宽景补偿）；真实计时/位置/伤害/公式一律不变。
+    fx_view_zoom: f32,
 }
 
 fn norm3(v: [f32; 3]) -> [f32; 3] {
@@ -1023,6 +1109,46 @@ fn evaluate_m2watch_yaw(
     min_dist: f32,
     max_dist: f32,
 ) -> M2WatchCandidate {
+    evaluate_framing_yaw(
+        yaw_deg,
+        pitch,
+        target,
+        corners,
+        &[(watcher_pos, target_pos)],
+        tan_x,
+        tan_y,
+        near,
+        min_dist,
+        max_dist,
+        M2WATCH_NDC_MARGIN,
+        M2WATCH_NDC_MARGIN,
+    )
+}
+
+/// 通用的候选机位评估（docs/221 的 `evaluate_m2watch_yaw` 泛化版；docs/222 m2battle 多实例复用）。
+/// 把 `corners` 全部放进对称 NDC 框 `|x| ≤ margin_x`、`|y| ≤ margin_y` 所需的最小距离：
+/// 深度 = d + rz（`eye = target − d·forward`），要求 |r| ≤ margin·tan·depth
+/// → `d ≥ |r|/(margin·tan) − rz`，取各角最大值。可行 = 距离有限、在 (0, max_dist]、夹到
+/// min_dist 后全部角 depth>near 且 NDC 在框内（+2e-3 容差）。
+/// `focus` = 参与日志诊断的成对世界点（每对取两点的投影 NDC 距离，`center_sep_ndc` = 平均值；
+/// m2watch 只有一对 → 与原实现完全一致；m2battle = 6 对发射方/目标中心间距的均值）。
+/// 不含 GPU 依赖；`dist = None` 表示不可行。NDC 的 y 向上为正（D3D 约定）。
+#[cfg(feature = "debug-tools")]
+#[allow(clippy::too_many_arguments)]
+fn evaluate_framing_yaw(
+    yaw_deg: f32,
+    pitch: f32,
+    target: [f32; 3],
+    corners: &[[f32; 3]],
+    focus: &[([f32; 3], [f32; 3])],
+    tan_x: f32,
+    tan_y: f32,
+    near: f32,
+    min_dist: f32,
+    max_dist: f32,
+    margin_x: f32,
+    margin_y: f32,
+) -> M2WatchCandidate {
     let eps = 2e-3;
     let yaw = yaw_deg.to_radians();
     let forward = forward_from_ypr(yaw, pitch);
@@ -1034,8 +1160,8 @@ fn evaluate_m2watch_yaw(
         let rx = dot3(d, right).abs();
         let ry = dot3(d, up).abs();
         let rz = dot3(d, forward);
-        dist = dist.max(rx / (M2WATCH_NDC_MARGIN * tan_x) - rz);
-        dist = dist.max(ry / (M2WATCH_NDC_MARGIN * tan_y) - rz);
+        dist = dist.max(rx / (margin_x * tan_x) - rz);
+        dist = dist.max(ry / (margin_y * tan_y) - rz);
     }
     let mut feasible = dist.is_finite() && dist > 0.0 && dist <= max_dist;
     let cand_dist = if feasible { dist.clamp(min_dist, max_dist) } else { 0.0 };
@@ -1061,10 +1187,10 @@ fn evaluate_m2watch_yaw(
             ndc[3] = ndc[3].max(ny);
         }
         if feasible
-            && (ndc[0] < -M2WATCH_NDC_MARGIN - eps
-                || ndc[1] > M2WATCH_NDC_MARGIN + eps
-                || ndc[2] < -M2WATCH_NDC_MARGIN - eps
-                || ndc[3] > M2WATCH_NDC_MARGIN + eps)
+            && (ndc[0] < -margin_x - eps
+                || ndc[1] > margin_x + eps
+                || ndc[2] < -margin_y - eps
+                || ndc[3] > margin_y + eps)
         {
             feasible = false;
         }
@@ -1075,11 +1201,24 @@ fn evaluate_m2watch_yaw(
                 (depth > near)
                     .then(|| (dot3(d, right) / (depth * tan_x), dot3(d, up) / (depth * tan_y)))
             };
-            match (project(watcher_pos), project(target_pos)) {
-                (Some((ax, ay)), Some((bx, by))) => {
-                    center_sep = ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt();
+            let mut sep_sum = 0.0f32;
+            let mut sep_n = 0usize;
+            for &(pa, pb) in focus {
+                match (project(pa), project(pb)) {
+                    (Some((ax, ay)), Some((bx, by))) => {
+                        sep_sum += ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt();
+                        sep_n += 1;
+                    }
+                    _ => {
+                        sep_n = 0;
+                        break;
+                    }
                 }
-                _ => feasible = false,
+            }
+            if sep_n == 0 || sep_n != focus.len() {
+                feasible = false;
+            } else {
+                center_sep = sep_sum / sep_n as f32;
             }
         }
     }
@@ -1590,6 +1729,7 @@ impl SlgReal3d {
             fx_hits,
             fx_gpu_models: Vec::new(),
             fx_draws_last: 0,
+            fx_view_zoom: 1.0,
         })
     }
 
@@ -1849,6 +1989,243 @@ impl SlgReal3d {
         })
     }
 
+    /// 仅 `--cam-script m2battle`（debug-tools；docs/222）多舰 0x1002 切片演示的观测机位：
+    /// 把 `pairs` 里的攻击方/目标 3D 实例（保留各自旋转，只平移世界矩阵最后一行）摆成
+    /// 「2 列 × 3 行」编队；每一对：目标在布局点，攻击方在 `目标 − right0 × gap`
+    /// （right0 = yaw=125°/pitch=-16° 的相机屏幕右向）→ 光束在屏幕上水平、各对同深度。
+    /// 再把 cam1 与 cam2 都设到能容纳全部演示实例（逐实例世界 AABB 的 8 角）的最近机位（pitch=-16°；
+    /// yaw 候选 125/90/60/45°，125° 可行即用，否则取可行候选里所需距离最小者）。
+    /// 画面必须完整落在对称 NDC 框 `±M2BATTLE_MARGIN_X / ±M2BATTLE_MARGIN_Y` 内（避开 HUD）。
+    /// 任何 id 缺失/重复/非法 gap → 不改任何东西，返回 `None`。
+    /// **仅 3D 展示布局**：不碰规则/伤害/默认机位；默认相机状态只由这条 debug 脚本改写。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn debug_frame_m2battle(
+        &mut self,
+        pairs: &[(&str, &str)],
+        gap: f32,
+    ) -> Option<M2BattleView> {
+        const LOGICAL: (u32, u32) = (640, 480);
+        if !(gap.is_finite() && gap > 0.0) || pairs.is_empty() {
+            return None;
+        }
+        // ① 先校验全部实例存在且不重复（缺一个就整个不动，避免“半布置”）。
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut idx_pairs: Vec<(usize, usize)> = Vec::with_capacity(pairs.len());
+        for &(aid, tid) in pairs {
+            if aid == tid || !seen.insert(aid) || !seen.insert(tid) {
+                return None;
+            }
+            let ai = self
+                .instances
+                .iter()
+                .position(|i| !i.is_background && i.unit_id == aid)?;
+            let ti = self
+                .instances
+                .iter()
+                .position(|i| !i.is_background && i.unit_id == tid)?;
+            idx_pairs.push((ai, ti));
+        }
+        // ② 布局基准 / 屏幕基向量：沿用首选 yaw=125°、pitch=-16°（原版 cam1 首帧朝向）。
+        let base = self.instances[idx_pairs[0].1].world.transform_point([0.0; 3]);
+        let yaw0 = M2WATCH_YAW_CANDIDATES_DEG[0].to_radians();
+        let pitch = M2WATCH_PITCH_DEG.to_radians();
+        let forward0 = forward_from_ypr(yaw0, pitch);
+        let right0 = norm3(cross3([0.0, 1.0, 0.0], forward0));
+        let up0 = cross3(forward0, right0);
+        let cols = 2usize;
+        let rows = (pairs.len() + cols - 1) / cols;
+        let mut pair_view: Vec<M2BattlePairView> = Vec::with_capacity(pairs.len());
+        for (k, &(ai, ti)) in idx_pairs.iter().enumerate() {
+            let attacker_before = self.instances[ai].world.transform_point([0.0; 3]);
+            let target_before = self.instances[ti].world.transform_point([0.0; 3]);
+            let row = k / cols;
+            let col = k % cols;
+            // 行 0 在屏幕上方（+up0），列 0 在屏幕左侧（−right0）。
+            let row_off = ((rows as f32 - 1.0) * 0.5 - row as f32) * M2BATTLE_ROW_PITCH;
+            let col_off = (col as f32 - (cols as f32 - 1.0) * 0.5) * M2BATTLE_COL_PITCH;
+            let mut target_after = [0.0f32; 3];
+            for a in 0..3 {
+                target_after[a] = base[a] + right0[a] * col_off + up0[a] * row_off;
+            }
+            let attacker_after = [
+                target_after[0] - right0[0] * gap,
+                target_after[1] - right0[1] * gap,
+                target_after[2] - right0[2] * gap,
+            ];
+            for (i, after, before) in [
+                (ai, attacker_after, attacker_before),
+                (ti, target_after, target_before),
+            ] {
+                // 保留旋转/缩放：只平移世界矩阵最后一行（行主序 rows[3][0..3]）。
+                let w = &mut self.instances[i].world;
+                w.rows[3][0] += after[0] - before[0];
+                w.rows[3][1] += after[1] - before[1];
+                w.rows[3][2] += after[2] - before[2];
+            }
+            pair_view.push(M2BattlePairView {
+                attacker_id: self.instances[ai].unit_id.clone(),
+                target_id: self.instances[ti].unit_id.clone(),
+                attacker_display: self.instances[ai].display_name.clone(),
+                target_display: self.instances[ti].display_name.clone(),
+                attacker_before,
+                attacker_after,
+                target_before,
+                target_after,
+                attacker_screen: [0.0; 2],
+                target_screen: [0.0; 2],
+            });
+        }
+        // ③ 取景角点 = 每个演示实例自己的世界 AABB 8 角（12×8=96 个），target = 并集中心。
+        // 注意：**不能**用 12 实例并集大盒的 8 个角来做透视拟合 —— 编队横跨数千世界单位，并集盒
+        // 的 8 角是"幻影"点（把不同实例的极值 x/y/z 自由组合），透视下会把所需距离放大 ~1.5×，
+        // 舰船在屏幕上就会小一圈。逐实例 AABB 角点只包围真实舰船，取景更紧（仍保守）。
+        let mut bmin = [f32::INFINITY; 3];
+        let mut bmax = [f32::NEG_INFINITY; 3];
+        let mut inst_bounds: Vec<([f32; 3], [f32; 3])> = Vec::with_capacity(idx_pairs.len() * 2);
+        for &(ai, ti) in &idx_pairs {
+            for i in [ai, ti] {
+                let (mn, mx) = self.debug_instance_world_bounds(i)?;
+                for a in 0..3 {
+                    bmin[a] = bmin[a].min(mn[a]);
+                    bmax[a] = bmax[a].max(mx[a]);
+                }
+                inst_bounds.push((mn, mx));
+            }
+        }
+        let target = [
+            (bmin[0] + bmax[0]) * 0.5,
+            (bmin[1] + bmax[1]) * 0.5,
+            (bmin[2] + bmax[2]) * 0.5,
+        ];
+        let tan_y = (self.fov_y_rad * 0.5).tan();
+        let tan_x = tan_y * (LOGICAL.0 as f32 / LOGICAL.1 as f32);
+        if !(tan_y.is_finite() && tan_y > 0.0 && tan_x.is_finite() && tan_x > 0.0) {
+            return None;
+        }
+        let mut corners: Vec<[f32; 3]> = Vec::with_capacity(inst_bounds.len() * 8);
+        for &(mn, mx) in &inst_bounds {
+            for ix in 0..2 {
+                for iy in 0..2 {
+                    for iz in 0..2 {
+                        corners.push([
+                            if ix == 0 { mn[0] } else { mx[0] },
+                            if iy == 0 { mn[1] } else { mx[1] },
+                            if iz == 0 { mn[2] } else { mx[2] },
+                        ]);
+                    }
+                }
+            }
+        }
+        let max_dist = self.cam1.max.min(self.cam2.max);
+        let min_dist = (self.near * 4.0).min(max_dist);
+        let focus: Vec<([f32; 3], [f32; 3])> = pair_view
+            .iter()
+            .map(|p| (p.attacker_after, p.target_after))
+            .collect();
+        let mut candidates: Vec<M2WatchCandidate> = M2WATCH_YAW_CANDIDATES_DEG
+            .iter()
+            .map(|&yaw_deg| {
+                evaluate_framing_yaw(
+                    yaw_deg,
+                    pitch,
+                    target,
+                    &corners,
+                    &focus,
+                    tan_x,
+                    tan_y,
+                    self.near,
+                    min_dist,
+                    max_dist,
+                    M2BATTLE_MARGIN_X,
+                    M2BATTLE_MARGIN_Y,
+                )
+            })
+            .collect();
+        // 首选 125°（原版 cam1 首帧朝向/受光面）可行即用；否则取其它可行候选里所需距离最小者。
+        let chosen_idx = if candidates[0].dist.is_some() {
+            0
+        } else {
+            let mut best: Option<(usize, f32)> = None;
+            for (i, c) in candidates.iter().enumerate().skip(1) {
+                if let Some(d) = c.dist {
+                    if best.map_or(true, |(_, bd)| d < bd - 1e-3) {
+                        best = Some((i, d));
+                    }
+                }
+            }
+            best?.0
+        };
+        let yaw = candidates[chosen_idx].yaw_deg.to_radians();
+        let dist = candidates[chosen_idx].dist?;
+        candidates[chosen_idx].chosen = true;
+        // cam1/cam2 同设（`--camera cam2` 下也生效）；不切换 active，不改默认值（只读当前 min/max）。
+        self.cam1.yaw = yaw;
+        self.cam1.pitch = pitch;
+        self.cam1.dist = dist;
+        self.cam1.target = target;
+        self.cam2.yaw = yaw;
+        self.cam2.pitch = pitch;
+        self.cam2.dist = dist;
+        self.cam2.target = target;
+        self.rebuild_camera();
+        // 宽景 CEffect 展示补偿（仅显示倍率；真实计时/锚点/伤害/位置不变；默认/m2watch 不设置 → 1.0）。
+        self.fx_view_zoom = M2BATTLE_FX_ZOOM;
+
+        let mut ndc_bounds = [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for &c in &corners {
+            let p = project_world_point(&self.camera, c, LOGICAL)?;
+            ndc_bounds[0] = ndc_bounds[0].min(p.ndc_x);
+            ndc_bounds[1] = ndc_bounds[1].max(p.ndc_x);
+            ndc_bounds[2] = ndc_bounds[2].min(p.ndc_y);
+            ndc_bounds[3] = ndc_bounds[3].max(p.ndc_y);
+        }
+        let screen_bounds = [
+            (ndc_bounds[0] * 0.5 + 0.5) * LOGICAL.0 as f32,
+            (0.5 - ndc_bounds[3] * 0.5) * LOGICAL.1 as f32,
+            (ndc_bounds[1] * 0.5 + 0.5) * LOGICAL.0 as f32,
+            (0.5 - ndc_bounds[2] * 0.5) * LOGICAL.1 as f32,
+        ];
+        for p in pair_view.iter_mut() {
+            let pa = project_world_point(&self.camera, p.attacker_after, LOGICAL)?;
+            let pt = project_world_point(&self.camera, p.target_after, LOGICAL)?;
+            p.attacker_screen = [pa.screen_x, pa.screen_y];
+            p.target_screen = [pt.screen_x, pt.screen_y];
+        }
+        // 诊断：不在演示 12 实例里、却落入画面的其他单位（背景小行星不算）。
+        let mut other_instances_visible = Vec::new();
+        for (i, inst) in self.instances.iter().enumerate() {
+            if inst.is_background || idx_pairs.iter().any(|&(ai, ti)| i == ai || i == ti) {
+                continue;
+            }
+            let pos = inst.world.transform_point([0.0; 3]);
+            if let Some(p) = project_world_point(&self.camera, pos, LOGICAL) {
+                if p.ndc_x.abs() <= 1.0 && p.ndc_y.abs() <= 1.0 && (0.0..=1.0).contains(&p.ndc_z) {
+                    other_instances_visible.push(format!(
+                        "{}（{}）NDC({:.2},{:.2}) 屏({:.0},{:.0})",
+                        inst.unit_id, inst.display_name, p.ndc_x, p.ndc_y, p.screen_x, p.screen_y
+                    ));
+                }
+            }
+        }
+        Some(M2BattleView {
+            pairs: pair_view,
+            target,
+            yaw,
+            pitch,
+            dist,
+            ndc_bounds,
+            screen_bounds,
+            candidates,
+            other_instances_visible,
+            fx_view_zoom: self.fx_view_zoom,
+        })
+    }
+
     /// 单个实例（模型顶点 × 世界矩阵）的世界 AABB。仅 debug-tools 的 m2watch 用。
     #[cfg(feature = "debug-tools")]
     fn debug_instance_world_bounds(&self, idx: usize) -> Option<([f32; 3], [f32; 3])> {
@@ -1970,6 +2347,10 @@ impl SlgReal3d {
         // 当前相机的 forward（束身 billboard 的朝向）；m2watch 下 active 相机即观测机位。
         let rig = *self.active_rig();
         let camera_forward = forward_from_ypr(rig.yaw, rig.pitch);
+        // 展示倍率：默认/`m2watch` 恒 1.0 → 下面 `if zooming` 分支不执行（位级不变）；
+        // 只有 `debug_frame_m2battle`（宽景 6 对）设为 `M2BATTLE_FX_ZOOM`（仅显示补偿）。
+        let zoom = self.fx_view_zoom;
+        let zooming = zoom.is_finite() && zoom > 0.0 && (zoom - 1.0).abs() > 1e-6;
         for st in fx {
             let Some(start) = self.instance_translation(&st.attacker_id) else {
                 continue;
@@ -1982,6 +2363,7 @@ impl SlgReal3d {
                 (1u8, st.slot1_progress, st.slot1_hit_age),
             ] {
                 if let Some(p) = progress {
+                    let first = out.len();
                     out.extend(beam_plan(
                         start,
                         end,
@@ -1991,9 +2373,27 @@ impl SlgReal3d {
                         camera_forward,
                         slot,
                     ));
+                    if zooming {
+                        // 前 12 星芒轨迹 + 头部亮斑 + 枪口闪光：围绕各自真实锚点放大；
+                        // 末尾 10 段真实 `oe130A02` 束身：只加粗（长度仍是真实 start→head）。
+                        let stars = (FX_BEAM_TRAIL_COUNT + 2).min(out.len() - first);
+                        for d in &mut out[first..first + stars] {
+                            scale_fx_draw_about_anchor(d, zoom);
+                        }
+                        for d in &mut out[first + stars..] {
+                            scale_fx_thickness(d, zoom);
+                        }
+                    }
                 }
                 if let Some(age) = hit_age {
+                    let first = out.len();
                     out.extend(hit_plan(end, age, beam_model, &self.fx_hits));
+                    if zooming {
+                        // 真实 oe521A.tbl 六段命中连播 + oe130A01 核心：围绕真实命中点放大。
+                        for d in &mut out[first..] {
+                            scale_fx_draw_about_anchor(d, zoom);
+                        }
+                    }
                 }
             }
         }
@@ -3244,5 +3644,279 @@ mod tests {
         assert_eq!(default_plan.len(), (FX_BEAM_TRAIL_COUNT + 2 + FX_BEAM_BODY_SEGMENTS) + (FX_BEAM_TRAIL_COUNT + 2));
         let dh = default_plan[FX_BEAM_TRAIL_COUNT].world.transform_point([0.0, 0.0, 0.0]);
         assert!((dh[0] - (-4250.0)).abs() < 1e-2, "默认 cam1 路径的进度插值头应在 start/end 中点：{dh:?}");
+    }
+
+    /// docs/222：`--cam-script m2battle` 多舰机位（仅 debug-tools）。
+    /// 6 对 12 实例：只平移 `rows[3]`、保留旋转；每对「目标 − 攻击方 = 1500 × 屏幕右向」→ 光束在
+    /// 相机里水平、各对同深度；2 列 × 3 行互不重叠；cam1/cam2 同设、active 不变、125° 被选中；
+    /// 全部 AABB 角落在 NDC 框 ±0.84/±0.74（避开 HUD 的屏幕安全区）内。
+    #[test]
+    #[cfg(feature = "debug-tools")]
+    fn m2battle_view_moves_twelve_instances_into_six_pair_formation_and_frames_all() {
+        let assets = Assets::open_default().expect("真实资产");
+        let mut r = SlgReal3d::load(&assets, 0x0111, false).expect("mp01_1_1 真实 3D 加载");
+        let pairs = crate::modes::slg::M2BATTLE_PAIRS;
+        let idx = |r: &SlgReal3d, id: &str| {
+            r.instances
+                .iter()
+                .position(|i| !i.is_background && i.unit_id == id)
+                .unwrap_or_else(|| panic!("缺 3D 实例 {id}"))
+        };
+        let mut idxs = Vec::new();
+        let mut worlds_before = Vec::new();
+        let mut pos_before = Vec::new();
+        for (aw, ef) in pairs {
+            let ai = idx(&r, aw);
+            let ti = idx(&r, ef);
+            idxs.push((ai, ti));
+            worlds_before.push((r.instances[ai].world, r.instances[ti].world));
+            pos_before.push((
+                r.instances[ai].world.transform_point([0.0; 3]),
+                r.instances[ti].world.transform_point([0.0; 3]),
+            ));
+        }
+        let view = r.debug_frame_m2battle(&pairs, 1500.0).expect("m2battle 机位");
+        assert_eq!(view.pairs.len(), 6, "6 对");
+        assert!(!r.instances[idxs[0].0].display_name.is_empty(), "攻击方保留真实 au 帧显示名");
+        // ① 相机：125° 首选可行即选中；pitch=-16°；cam1/cam2 同设；active 不切。
+        assert_eq!(view.candidates.len(), 4, "候选 125/90/60/45°");
+        assert_eq!(view.candidates[0].yaw_deg, 125.0);
+        assert!(view.candidates[0].chosen, "2×3 编队下 125° 应可行且被选中：{:?}", view.candidates);
+        assert_eq!(view.candidates.iter().filter(|c| c.chosen).count(), 1);
+        assert!((view.yaw.to_degrees() - 125.0).abs() < 1e-3);
+        assert!((view.pitch.to_degrees() + 16.0).abs() < 1e-3, "pitch=-16°");
+        let (cy, cp, cd, ct) = r.camera_pose();
+        assert!((cy - view.yaw).abs() < 1e-6 && (cp - view.pitch).abs() < 1e-6);
+        assert!((cd - view.dist).abs() < 1e-3 && ct == view.target);
+        assert!(!r.camera_is_cam2(), "m2battle 不切换 active 相机");
+        assert!((r.cam2.yaw - view.yaw).abs() < 1e-6 && (r.cam2.pitch - view.pitch).abs() < 1e-6);
+        assert!((r.cam2.dist - view.dist).abs() < 1e-3 && r.cam2.target == view.target);
+        assert!((r.cam1.min - 100.0).abs() < 1e-6 && (r.cam2.min - 30000.0).abs() < 1e-6, "min 不改");
+        // ② 只平移最后一行、保留旋转/缩放；每对间距 = 1500、沿所选相机的屏幕右向（光束水平）。
+        let fwd = forward_from_ypr(view.yaw, view.pitch);
+        let right = norm3(cross3([0.0, 1.0, 0.0], fwd));
+        let up = cross3(fwd, right);
+        let mut all_centers: Vec<[f32; 3]> = Vec::new();
+        for (k, &(ai, ti)) in idxs.iter().enumerate() {
+            let p = &view.pairs[k];
+            assert_eq!(p.attacker_id, pairs[k].0);
+            assert_eq!(p.target_id, pairs[k].1);
+            for row in 0..3 {
+                assert_eq!(r.instances[ai].world.rows[row], worlds_before[k].0.rows[row], "攻击方旋转不得改：{}", p.attacker_id);
+                assert_eq!(r.instances[ti].world.rows[row], worlds_before[k].1.rows[row], "目标旋转不得改：{}", p.target_id);
+            }
+            assert_eq!(r.instances[ai].world.rows[3][3], worlds_before[k].0.rows[3][3]);
+            assert_eq!(r.instances[ti].world.rows[3][3], worlds_before[k].1.rows[3][3]);
+            let at = r.instances[ai].world.transform_point([0.0; 3]);
+            let tt = r.instances[ti].world.transform_point([0.0; 3]);
+            for a in 0..3 {
+                assert!((at[a] - p.attacker_after[a]).abs() < 1e-2, "{} 平移后世界位置", p.attacker_id);
+                assert!((tt[a] - p.target_after[a]).abs() < 1e-2, "{} 平移后世界位置", p.target_id);
+            }
+            let dv = [tt[0] - at[0], tt[1] - at[1], tt[2] - at[2]];
+            assert!((len3(dv) - 1500.0).abs() < 1e-2, "每对 3D 间距 1500：{}", len3(dv));
+            assert!(dot3(dv, fwd).abs() < 1e-2, "光束与相机水平 → 两端同深度：{}", dot3(dv, fwd));
+            assert!((dot3(dv, right) - 1500.0).abs() < 1e-2, "目标在攻击方屏幕右侧 1500：{}", dot3(dv, right));
+            assert!(dot3(dv, up).abs() < 1e-2, "光束无屏幕纵向分量：{}", dot3(dv, up));
+            all_centers.push(at);
+            all_centers.push(tt);
+            // 屏幕中心：攻击方在左、目标在右；与真实投影一致（误差 < 0.5px）。
+            assert!(p.attacker_screen[0] < p.target_screen[0], "{} 应在 {} 左侧：{:?}", p.attacker_id, p.target_id, p.attacker_screen);
+            let pa = project_world_point(&r.camera, at, (640, 480)).unwrap();
+            let pt = project_world_point(&r.camera, tt, (640, 480)).unwrap();
+            assert!((pa.screen_x - p.attacker_screen[0]).abs() < 0.5 && (pa.screen_y - p.attacker_screen[1]).abs() < 0.5);
+            assert!((pt.screen_x - p.target_screen[0]).abs() < 0.5 && (pt.screen_y - p.target_screen[1]).abs() < 0.5);
+            // 设置前后位置：目标/攻击方都真的挪到了新布局（除非本来就在，不太可能全相等）。
+            assert!(len3([at[0] - pos_before[k].0[0], at[1] - pos_before[k].0[1], at[2] - pos_before[k].0[2]]) > 100.0, "{} 应被移动", p.attacker_id);
+            assert!(len3([tt[0] - pos_before[k].1[0], tt[1] - pos_before[k].1[1], tt[2] - pos_before[k].1[2]]) > 100.0, "{} 应被移动", p.target_id);
+        }
+        // 12 个中心两两不重合（列距 2500 − 对距 1500 = 1000 是最小中心距；各舰 AABB 远小于此）。
+        let mut min_sep = f32::INFINITY;
+        for a in 0..all_centers.len() {
+            for b in (a + 1)..all_centers.len() {
+                min_sep = min_sep.min(len3([
+                    all_centers[a][0] - all_centers[b][0],
+                    all_centers[a][1] - all_centers[b][1],
+                    all_centers[a][2] - all_centers[b][2],
+                ]));
+            }
+        }
+        assert!(min_sep > 900.0, "编队中心最小间距应 >900 世界单位（行距 1350 / 跨列 1000）：{min_sep}");
+        // 2 列 × 3 行屏幕排布：同列左→右、同行上→下。
+        let sx = |i: usize| view.pairs[i].target_screen[0];
+        let sy = |i: usize| view.pairs[i].target_screen[1];
+        for row in 0..3 {
+            assert!(sx(row * 2) < sx(row * 2 + 1), "第 {row} 行：左列目标应在右列目标左侧");
+            assert!(
+                (sy(row * 2) - sy(row * 2 + 1)).abs() < 4.0,
+                "第 {row} 行：同一行的两对同深度同高度（光束水平）→ 目标屏幕 y 应一致：{} vs {}",
+                sy(row * 2),
+                sy(row * 2 + 1)
+            );
+        }
+        for col in 0..2 {
+            assert!(sy(col) < sy(2 + col) && sy(2 + col) < sy(4 + col), "第 {col} 列：行 0 上 → 行 1 中 → 行 2 下");
+        }
+        // ③ 全部 12 实例 AABB 角在 NDC 框内（±0.84 / ±0.74），且屏幕包围盒避开 HUD。
+        assert!(
+            view.ndc_bounds[0] >= -0.841 && view.ndc_bounds[1] <= 0.841,
+            "水平 NDC 越界（±0.84）：{:?}",
+            view.ndc_bounds
+        );
+        assert!(
+            view.ndc_bounds[2] >= -0.741 && view.ndc_bounds[3] <= 0.741,
+            "垂直 NDC 越界（±0.74）：{:?}",
+            view.ndc_bounds
+        );
+        let sb = view.screen_bounds;
+        assert!(sb[0] >= 44.0 && sb[2] <= 636.0, "屏幕水平越界/压左侧 HUD：{sb:?}");
+        assert!(sb[1] >= 56.0 && sb[3] <= 432.0, "屏幕垂直越界/压顶栏或底部控制台：{sb:?}");
+        let bw = sb[2] - sb[0];
+        let bh = sb[3] - sb[1];
+        assert!(bw > 380.0 && bh > 260.0, "应占干净画面区的大部分：{bw}×{bh}（{sb:?}）");
+        // 选中候选 NDC 与最终投影一致（<3e-3）。
+        for a in 0..4 {
+            assert!(
+                (view.candidates[0].ndc_bounds[a] - view.ndc_bounds[a]).abs() < 3e-3,
+                "候选 NDC vs 投影 NDC [{a}]：{:?} vs {:?}",
+                view.candidates[0].ndc_bounds,
+                view.ndc_bounds
+            );
+        }
+        // 每个实例 8 角分别投影都在框内（各自完整入屏，不只并集）。
+        for &(ai, ti) in &idxs {
+            for i in [ai, ti] {
+                let (mn, mx) = r.debug_instance_world_bounds(i).unwrap();
+                for ix in 0..2 {
+                    for iy in 0..2 {
+                        for iz in 0..2 {
+                            let c = [
+                                if ix == 0 { mn[0] } else { mx[0] },
+                                if iy == 0 { mn[1] } else { mx[1] },
+                                if iz == 0 { mn[2] } else { mx[2] },
+                            ];
+                            let p = project_world_point(&r.camera, c, (640, 480)).expect("角投影");
+                            assert!(
+                                p.ndc_x.abs() <= 0.841 && p.ndc_y.abs() <= 0.741,
+                                "实例 {} 角越界 NDC=({}, {})",
+                                r.instances[i].unit_id,
+                                p.ndc_x,
+                                p.ndc_y
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "[m2battle] d={:.2} target={:?} ndc={:?} screen={:?} min_sep={min_sep:.1} others={:?}",
+            view.dist, view.target, view.ndc_bounds, view.screen_bounds, view.other_instances_visible
+        );
+        for c in &view.candidates {
+            eprintln!("[m2battle] 候选 yaw={} dist={:?} ndc={:?} sep={:.3}", c.yaw_deg, c.dist, c.ndc_bounds, c.center_sep_ndc);
+        }
+        for p in &view.pairs {
+            eprintln!(
+                "[m2battle] {}（{}）{:?}→{:?} 屏({:.1},{:.1})→屏({:.1},{:.1})",
+                p.attacker_id, p.attacker_display, p.attacker_after, p.target_after,
+                p.attacker_screen[0], p.attacker_screen[1], p.target_screen[0], p.target_screen[1]
+            );
+        }
+        // ④ `--camera cam2` 入口：active 仍 cam2，机位与 cam1 入口一致。
+        let mut r2 = SlgReal3d::load(&assets, 0x0111, true).expect("cam2 真实 3D 加载");
+        assert!(r2.camera_is_cam2());
+        let v2 = r2.debug_frame_m2battle(&pairs, 1500.0).expect("cam2 m2battle 机位");
+        assert!(r2.camera_is_cam2(), "m2battle 不改 active 相机选择");
+        assert_eq!(v2.pairs.len(), 6);
+        assert!((v2.yaw - view.yaw).abs() < 1e-6 && (v2.dist - view.dist).abs() < 1e-2, "{} vs {}", v2.dist, view.dist);
+        assert!(v2.ndc_bounds[1] <= 0.841 && v2.ndc_bounds[3] <= 0.741, "{:?}", v2.ndc_bounds);
+        // ⑤ 缺实例/重复/非法 gap → None，且不移动实例、不动相机。
+        let mut r3 = SlgReal3d::load(&assets, 0x0111, false).expect("mp01_1_1 真实 3D 加载");
+        let pose3 = r3.camera_pose();
+        let w100 = idx(&r3, "MU100");
+        let w101 = idx(&r3, "MU101");
+        let world100 = r3.instances[w100].world;
+        let world101 = r3.instances[w101].world;
+        assert!(r3.debug_frame_m2battle(&[("MU100", "MU999")], 1500.0).is_none(), "缺目标实例");
+        assert!(r3.debug_frame_m2battle(&[("MU100", "MU201"), ("MU101", "MU201")], 1500.0).is_none(), "共享/重复目标");
+        assert!(r3.debug_frame_m2battle(&[("MU100", "MU100")], 1500.0).is_none(), "自配对");
+        assert!(r3.debug_frame_m2battle(&pairs, 0.0).is_none(), "gap=0");
+        assert!(r3.debug_frame_m2battle(&pairs, -1.0).is_none(), "gap<0");
+        assert!(r3.debug_frame_m2battle(&[], 1500.0).is_none(), "空 pairs");
+        assert_eq!(r3.camera_pose(), pose3, "失败调用不得改相机");
+        assert_eq!(r3.instances[w100].world, world100, "失败调用不得移动 MU100");
+        assert_eq!(r3.instances[w101].world, world101, "失败调用不得移动 MU101");
+        // ⑥ 宽景 CEffect 展示倍率（仅显示、仅 m2battle）：默认/失败调用后仍 1.0；m2battle=1.7。
+        // 命中锚点/星芒位置/束身长度仍是真实值（与未缩放纯函数逐项对照），只放大尺寸/加粗束身。
+        assert_eq!(r3.fx_view_zoom, 1.0, "默认/失败调用后 CEffect 展示倍率必须 1.0");
+        assert!((r.fx_view_zoom - M2BATTLE_FX_ZOOM).abs() < 1e-6, "m2battle 设置展示倍率 1.7：{}", r.fx_view_zoom);
+        assert!((view.fx_view_zoom - M2BATTLE_FX_ZOOM).abs() < 1e-6);
+        let zoom = r.fx_view_zoom;
+        assert!((zoom - 1.7).abs() < 1e-6);
+        let start = r.instance_translation("MU100").unwrap();
+        let end = r.instance_translation("MU201").unwrap();
+        let state = BeamFxState {
+            attacker_id: "MU100".into(),
+            target_id: "MU201".into(),
+            slot0_progress: Some(0.5),
+            slot1_progress: None,
+            slot0_hit_age: Some(0.25),
+            slot1_hit_age: None,
+        };
+        let plan = r.plan_effect_draws(std::slice::from_ref(&state));
+        let beam_model = r.fx_beam.expect("oe130A01");
+        let body_model = r.fx_beam_body.expect("oe130A02");
+        let cam_fwd = forward_from_ypr(r.cam1.yaw, r.cam1.pitch);
+        let raw_beam = beam_plan(start, end, 0.5, beam_model, Some(body_model), cam_fwd, 0);
+        let raw_hits = hit_plan(end, 0.25, beam_model, &r.fx_hits);
+        assert_eq!(raw_beam.len(), FX_BEAM_TRAIL_COUNT + 2 + FX_BEAM_BODY_SEGMENTS);
+        assert_eq!(plan.len(), raw_beam.len() + raw_hits.len(), "展示倍率不改变 draw 条数：{}", plan.len());
+        let n_stars = FX_BEAM_TRAIL_COUNT + 2;
+        for i in 0..plan.len() {
+            let g = &plan[i];
+            if i < raw_beam.len() {
+                let raw = &raw_beam[i];
+                assert_eq!(g.model, raw.model, "光束 draw[{i}] 模型不变");
+                assert_eq!(g.tint, raw.tint, "光束 draw[{i}] 亮度/alpha 曲线不变");
+                assert_eq!(g.world.rows[3], raw.world.rows[3], "光束 draw[{i}] 锚点/段位置仍是真实值");
+                if i < n_stars {
+                    assert!((g.world.rows[0][0] - raw.world.rows[0][0] * zoom).abs() < 1e-3, "星芒[{i}] 尺度 ×zoom");
+                    assert!((g.world.rows[1][1] - raw.world.rows[1][1] * zoom).abs() < 1e-3);
+                } else {
+                    let j = i - n_stars;
+                    assert!(j < FX_BEAM_BODY_SEGMENTS);
+                    assert!(
+                        (g.world.rows[0][0] - raw.world.rows[0][0]).abs() < 1e-4,
+                        "束身段[{j}] 沿束长度不放大（rows[0] 保持真实 start→head 进度）"
+                    );
+                    assert!(
+                        (g.world.rows[1][1] - raw.world.rows[1][1] * zoom).abs() < 1e-3,
+                        "束身段[{j}] 只加粗（rows[1] ×zoom）"
+                    );
+                    assert!((g.world.rows[2][2] - raw.world.rows[2][2] * zoom).abs() < 1e-3);
+                }
+            } else {
+                let raw = &raw_hits[i - raw_beam.len()];
+                assert_eq!(g.model, raw.model, "命中连播 draw 模型不变");
+                assert_eq!(g.tint, raw.tint, "命中连播 alpha/tint 曲线不变");
+                assert_eq!(g.world.rows[3], raw.world.rows[3], "命中锚点仍是真实目标位置");
+                assert!((g.world.rows[0][0] - raw.world.rows[0][0] * zoom).abs() < 1e-3, "命中连播展示尺度 ×zoom");
+            }
+        }
+        // 默认 3D（倍率 1.0）：与未缩放纯函数输出逐位一致（不经过任何缩放分支）。
+        let mut rd = SlgReal3d::load(&assets, 0x0111, false).expect("默认 3D");
+        assert_eq!(rd.fx_view_zoom, 1.0);
+        let ds = rd.instance_translation("MU100").unwrap();
+        let de = rd.instance_translation("MU201").unwrap();
+        let dfwd = forward_from_ypr(rd.cam1.yaw, rd.cam1.pitch);
+        let d_raw_beam = beam_plan(ds, de, 0.5, beam_model, Some(body_model), dfwd, 0);
+        let d_raw_hits = hit_plan(de, 0.25, beam_model, &rd.fx_hits);
+        let d_plan = rd.plan_effect_draws(std::slice::from_ref(&state));
+        assert_eq!(d_plan.len(), d_raw_beam.len() + d_raw_hits.len());
+        for (g, raw) in d_plan.iter().zip(d_raw_beam.iter().chain(d_raw_hits.iter())) {
+            assert_eq!(g.model, raw.model);
+            assert_eq!(g.tint, raw.tint);
+            assert_eq!(g.world.rows, raw.world.rows, "倍率 1.0：与未缩放输出逐位一致");
+        }
     }
 }

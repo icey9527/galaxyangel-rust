@@ -31,6 +31,8 @@ use rt_gfx::{App, InputEvent, Renderer, SpriteDraw};
 use super::{scan, value, DebugCmd};
 use crate::assets_source::Assets;
 use crate::modes::slg::{SlgOutcome, SlgResultSoa, SlgScene};
+#[cfg(feature = "debug-tools")]
+use crate::modes::slg::{M2BATTLE_FINISH_AT, M2BATTLE_PAIRS};
 use crate::modes::slg_result::SlgResultScene;
 
 /// 自动输入在进 SLG 后的第几帧注入（先留等待态给截图 `slg_XX_01_waiting.png`）。
@@ -144,6 +146,126 @@ fn m2watch_due(
             // 命中后 ~0.23s，截到真实橙红 burst+ring 同时可见的画面。仍以真实事件 + 战斗时间下界触发。
             M2WatchShot::Slot0Hit => c.beam_hit_done && (ended || elapsed >= 3.24),
             M2WatchShot::Slot1Kill => c.beam_slot1_hit_done && (ended || elapsed >= 4.26),
+        };
+        if due {
+            out.push(shot);
+        }
+    }
+    out
+}
+
+/// docs/222：`--cam-script m2battle`（仅 debug-tools 多舰 0x1002 切片演示）的 5 张额外关键时刻
+/// 截图（既有 5 张照旧生成；这 5 张只在该脚本下多存）。文件名 `slg_<payload>_m2battle_*.png`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum M2BattleShot {
+    /// 01：六舰槽 0 发射后约 0.02s（全部刚出膛的火花/短束）。
+    Launch,
+    /// 02：槽 1 全部请求后、战斗中段（约 2.45s：六条槽 0 束约 80% + 六条槽 1 束约 48%，共 12 束）。
+    Beams,
+    /// 03：六舰槽 0 全部命中后约 0.23s（战斗约 3.24s；每艘 EF 目标各自受击的橙红 burst+ring）。
+    Slot0Hit,
+    /// 04：六舰槽 1 全部命中/击毁后约 0.24s（战斗约 4.26s；六处击毁爆炸同时可见）。
+    Slot1Kill,
+    /// 05：全部真实结算/特效过期后的余波（battle_elapsed≥5.15s；目标已消失、无残留 CEffect）。
+    Aftermath,
+}
+
+impl M2BattleShot {
+    const COUNT: usize = 5;
+    const ALL: [M2BattleShot; Self::COUNT] = [
+        M2BattleShot::Launch,
+        M2BattleShot::Beams,
+        M2BattleShot::Slot0Hit,
+        M2BattleShot::Slot1Kill,
+        M2BattleShot::Aftermath,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Launch => 0,
+            Self::Beams => 1,
+            Self::Slot0Hit => 2,
+            Self::Slot1Kill => 3,
+            Self::Aftermath => 4,
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Launch => "01_launch",
+            Self::Beams => "02_beams",
+            Self::Slot0Hit => "03_slot0_hit",
+            Self::Slot1Kill => "04_slot1_kill",
+            Self::Aftermath => "05_aftermath",
+        }
+    }
+
+    /// 额外截图文件名：`slg_0111_m2battle_01_launch.png` …（既有 5 张命名不动）。
+    fn file(self, payload: u16) -> String {
+        format!("slg_{payload:04x}_m2battle_{}.png", self.suffix())
+    }
+}
+
+/// `m2battle` 触发判定用的聚合状态快照：6 个演示 AW 中已「发射 / 槽 1 请求 / 槽 0 命中 /
+/// 槽 1 命中」的艘数（全部来自各舰自己的真实 0x1002 切片计时器，互不共享）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct M2BattleCombat {
+    launched: usize,
+    slot1_requested: usize,
+    slot0_hit: usize,
+    slot1_hit: usize,
+}
+
+impl M2BattleCombat {
+    fn from_scene(scene: &SlgScene) -> Option<Self> {
+        let units = scene.units();
+        let mut c = Self::default();
+        for (aw, _) in M2BATTLE_PAIRS.iter() {
+            let stats = units
+                .iter()
+                .find(|u| u.mu_id == *aw)
+                .and_then(|u| u.combat.as_ref())?;
+            if stats.beam_shots >= 1 {
+                c.launched += 1;
+            }
+            if stats.beam_window_closed && stats.beam_slot1_requested {
+                c.slot1_requested += 1;
+            }
+            if stats.beam_hit_done {
+                c.slot0_hit += 1;
+            }
+            if stats.beam_slot1_hit_done {
+                c.slot1_hit += 1;
+            }
+        }
+        Some(c)
+    }
+}
+
+/// 返回本帧新到时的 `m2battle` 额外截图（按 `ALL` 顺序）。条件 = 「6 舰真实 0x1002 状态事件全部
+/// 到位 + 战斗时间下界」（与 `m2watch_due` 同型：事件没发生绝不提前截；`ended` 时把事件已发生
+/// 但时间阈值未到的项按顺序补发）。
+fn m2battle_due(
+    done: &[bool; M2BattleShot::COUNT],
+    elapsed: f32,
+    ended: bool,
+    combat: Option<M2BattleCombat>,
+) -> Vec<M2BattleShot> {
+    let Some(c) = combat else {
+        return Vec::new();
+    };
+    let total = M2BATTLE_PAIRS.len();
+    let mut out = Vec::new();
+    for (i, shot) in M2BattleShot::ALL.into_iter().enumerate() {
+        if done[i] {
+            continue;
+        }
+        let due = match shot {
+            M2BattleShot::Launch => c.launched == total && (ended || elapsed >= 0.02),
+            M2BattleShot::Beams => c.slot1_requested == total && (ended || elapsed >= 2.45),
+            M2BattleShot::Slot0Hit => c.slot0_hit == total && (ended || elapsed >= 3.24),
+            M2BattleShot::Slot1Kill => c.slot1_hit == total && (ended || elapsed >= 4.26),
+            M2BattleShot::Aftermath => c.slot1_hit == total && (ended || elapsed >= M2BATTLE_FINISH_AT),
         };
         if due {
             out.push(shot);
@@ -282,8 +404,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" | "m2watch" => low,
-            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/none，拿到 {raw:?}")),
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" | "m2watch" | "m2battle" => low,
+            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/none，拿到 {raw:?}")),
             }
         }
     };
@@ -346,8 +468,9 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "ratgreen" => "ratgreen",
         "horizon" => "horizon",
         "m2watch" => "m2watch",
+        "m2battle" => "m2battle",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
@@ -380,6 +503,10 @@ struct Sandbox {
     m2watch_done: [bool; M2WatchShot::COUNT],
     /// docs/219：`m2watch` 额外截图队列。既有截图 `pending_shot` 占用时在此等待（不丢图、不改既有图时序）。
     m2watch_queue: VecDeque<M2WatchShot>,
+    /// docs/222：`--cam-script m2battle` 的 5 张额外截图是否已入队（见 [`M2BattleShot`]）。
+    m2battle_done: [bool; M2BattleShot::COUNT],
+    /// docs/222：`m2battle` 额外截图队列（`pending_shot` 占用时在此等待，不丢图、不改既有图时序）。
+    m2battle_queue: VecDeque<M2BattleShot>,
     phase: Phase,
     scene: Option<SlgScene>,
     result: Option<SlgResultScene>,
@@ -431,6 +558,8 @@ impl Sandbox {
             cambutton_twice_pending: false,
             m2watch_done: [false; M2WatchShot::COUNT],
             m2watch_queue: VecDeque::new(),
+            m2battle_done: [false; M2BattleShot::COUNT],
+            m2battle_queue: VecDeque::new(),
             phase: Phase::Slg,
             scene: None,
             result: None,
@@ -476,6 +605,8 @@ impl Sandbox {
             cambutton_twice_pending: false,
             m2watch_done: [false; M2WatchShot::COUNT],
             m2watch_queue: VecDeque::new(),
+            m2battle_done: [false; M2BattleShot::COUNT],
+            m2battle_queue: VecDeque::new(),
             phase: Phase::Done,
             scene: None,
             result: None,
@@ -539,16 +670,28 @@ impl Sandbox {
         }
     }
 
-    /// `--cam-script m2watch`：把队列里最前面的额外截图发出（`pending_shot` 一次只能有一个；
-    /// 被既有 5 张的 pending 占用时继续等下一帧，不覆盖、不丢图）。
-    fn m2watch_pump(&mut self, renderer: &mut Renderer) {
-        if self.cam_script != "m2watch" || self.pending_shot.is_some() {
+    /// `--cam-script m2watch` / `m2battle`：把对应队列里最前面的额外截图发出（`pending_shot`
+    /// 一次只能有一个；被既有 5 张的 pending 占用时继续等下一帧，不覆盖、不丢图）。
+    fn extra_pump(&mut self, renderer: &mut Renderer) {
+        if self.pending_shot.is_some() {
             return;
         }
-        if let Some(shot) = self.m2watch_queue.pop_front() {
-            let name = shot.file(self.payload);
-            println!("[slg-sandbox] m2watch 额外截图 → {name}");
-            self.request_shot(renderer, name);
+        match self.cam_script {
+            "m2watch" => {
+                if let Some(shot) = self.m2watch_queue.pop_front() {
+                    let name = shot.file(self.payload);
+                    println!("[slg-sandbox] m2watch 额外截图 → {name}");
+                    self.request_shot(renderer, name);
+                }
+            }
+            "m2battle" => {
+                if let Some(shot) = self.m2battle_queue.pop_front() {
+                    let name = shot.file(self.payload);
+                    println!("[slg-sandbox] m2battle 额外截图 → {name}");
+                    self.request_shot(renderer, name);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -615,8 +758,8 @@ impl Sandbox {
     fn frame(&mut self, renderer: &mut Renderer) -> (Vec<SpriteDraw>, bool) {
         // 1) 先取回上一帧请求的截图（若没有 pending 直接返回 false）。
         let _ = self.flush_shot(renderer);
-        // 1b) `m2watch` 额外截图队列：pending 空出来就发下一张（Phase::Done 等最后一张时也走这里）。
-        self.m2watch_pump(renderer);
+        // 1b) `m2watch` / `m2battle` 额外截图队列：pending 空出来就发下一张（Phase::Done 等最后一张时也走这里）。
+        self.extra_pump(renderer);
 
         if let Some(msg) = &self.failed {
             println!("[slg-sandbox] FAIL: {msg}");
@@ -777,6 +920,16 @@ impl Sandbox {
                                 scene.debug_m2watch_view();
                             }
                         }
+                        "m2battle" => {
+                            // docs/222：多舰 0x1002 切片演示（仅 debug-tools / 仅 0x0111）。先做规则层
+                            // 夹具（6 AW 进各自目标的 1500 射程、HP 防护、白名单），再把 12 个 3D 实例
+                            // 摆成 2×3 编队并取景；不注入任何 InputEvent，后续仍由既有自动 Confirm
+                            // （frame 4）触发 issue_all_attack 的 m2battle 演示下令分支。
+                            if let Some(scene) = self.scene.as_mut() {
+                                scene.debug_m2battle_setup();
+                                scene.debug_m2battle_view();
+                            }
+                        }
                         _ => {}
                     }
                     println!(
@@ -882,7 +1035,30 @@ impl Sandbox {
                         );
                         self.m2watch_queue.push_back(shot);
                     }
-                    self.m2watch_pump(renderer);
+                    self.extra_pump(renderer);
+                }
+                // docs/222：`--cam-script m2battle` 的五个额外关键时刻（6 舰聚合的真实 0x1002 状态 +
+                // battle_elapsed 下界）。同样放在既有截图请求之后：既有 5 张/其它脚本时序不变。
+                if self.cam_script == "m2battle" {
+                    let mut due: Vec<(M2BattleShot, f32, usize, usize)> = Vec::new();
+                    if let Some(scene) = self.scene.as_ref() {
+                        let elapsed = scene.battle_elapsed();
+                        let ended = scene.last_code().is_some();
+                        let combat = M2BattleCombat::from_scene(scene);
+                        let (aw_alive, ef_alive) = scene.living();
+                        for shot in m2battle_due(&self.m2battle_done, elapsed, ended, combat) {
+                            due.push((shot, elapsed, aw_alive, ef_alive));
+                        }
+                    }
+                    for (shot, elapsed, aw_alive, ef_alive) in due {
+                        self.m2battle_done[shot.index()] = true;
+                        println!(
+                            "[slg-sandbox] m2battle 时点 {}：battle_elapsed={elapsed:.3}s AW存活={aw_alive} EF存活={ef_alive}（入队）",
+                            shot.suffix()
+                        );
+                        self.m2battle_queue.push_back(shot);
+                    }
+                    self.extra_pump(renderer);
                 }
                 // 取 outcome（可能在上一段 tick 形成）。
                 let out = self.scene.as_mut().and_then(|s| s.take_outcome());
@@ -1329,5 +1505,115 @@ mod tests {
         );
         // 没开火（beam_shots==0）时即便 ended 也不出 01。
         assert!(m2watch_due(&done_none, 0.5, true, Some(M2WatchCombat::default())).is_empty());
+    }
+
+    // ---- docs/222：`--cam-script m2battle`（多舰 0x1002 切片演示） ----
+
+    /// m2battle 被 `parse()` 接受（小写/混合大小写），且不影响其它脚本/拒绝列表。
+    #[test]
+    fn m2battle_cam_script_parses() {
+        for raw in ["m2battle", "M2Battle", "  M2BATTLE  "] {
+            let args: Vec<String> = ["--cam-script", raw].iter().map(|s| s.to_string()).collect();
+            match parse(&args).unwrap() {
+                DebugCmd::SlgSandbox { cam_script, .. } => assert_eq!(cam_script, "m2battle"),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let bad: Vec<String> = ["--cam-script", "m2battle2"].iter().map(|s| s.to_string()).collect();
+        let err = parse(&bad).unwrap_err();
+        assert!(err.contains("m2battle") && err.contains("m2battle2"), "错误文案应列 m2battle：{err}");
+        // m2watch 仍是 m2watch（不被 m2battle 分支吞掉）。
+        let args: Vec<String> = ["--cam-script", "m2watch"].iter().map(|s| s.to_string()).collect();
+        match parse(&args).unwrap() {
+            DebugCmd::SlgSandbox { cam_script, .. } => assert_eq!(cam_script, "m2watch"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// 5 张 m2battle 额外截图的文件名（既有 5 张与 m2watch 4 张命名不动、互不冲突）。
+    #[test]
+    fn m2battle_extra_shot_names() {
+        assert_eq!(M2BattleShot::Launch.file(0x0111), "slg_0111_m2battle_01_launch.png");
+        assert_eq!(M2BattleShot::Beams.file(0x0111), "slg_0111_m2battle_02_beams.png");
+        assert_eq!(M2BattleShot::Slot0Hit.file(0x0111), "slg_0111_m2battle_03_slot0_hit.png");
+        assert_eq!(M2BattleShot::Slot1Kill.file(0x0111), "slg_0111_m2battle_04_slot1_kill.png");
+        assert_eq!(M2BattleShot::Aftermath.file(0x0111), "slg_0111_m2battle_05_aftermath.png");
+        for (i, s) in M2BattleShot::ALL.into_iter().enumerate() {
+            assert_eq!(s.index(), i);
+        }
+        let names: std::collections::BTreeSet<String> =
+            M2BattleShot::ALL.iter().map(|s| s.file(0x0111)).collect();
+        assert_eq!(names.len(), M2BattleShot::COUNT, "5 个文件名互不重复");
+        assert!(!names.contains(&M2WatchShot::Launch.file(0x0111)));
+        assert!(!M2BattleShot::Launch.file(0x0111).starts_with("slg_0111_01"));
+        // 夹具常量：6 对且 12 个 MU 全不重复（各 AW 独立目标，无共享 target）。
+        let mut ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        assert_eq!(M2BATTLE_PAIRS.len(), 6);
+        for (aw, ef) in M2BATTLE_PAIRS.iter() {
+            assert!(aw.starts_with("MU1"), "{aw}");
+            assert!(ef.starts_with("MU2"), "{ef}");
+            assert!(ids.insert(aw), "重复 AW {aw}");
+            assert!(ids.insert(ef), "重复/共享单位 {ef}");
+        }
+        assert!(M2BATTLE_FINISH_AT > 4.26 && M2BATTLE_FINISH_AT < 6.0, "余波时点应在槽1命中后、且在 max-frames 650 内");
+    }
+
+    /// 触发条件：必须 6 舰状态事件全部到位 + 时间下界；少 1 艘不截；ended 时按顺序补发。
+    #[test]
+    fn m2battle_due_requires_all_six_events_and_time_thresholds() {
+        let none = [false; M2BattleShot::COUNT];
+        let partial = M2BattleCombat {
+            launched: 5,
+            ..Default::default()
+        };
+        assert!(m2battle_due(&none, 10.0, false, None).is_empty());
+        assert!(m2battle_due(&none, 10.0, false, Some(M2BattleCombat::default())).is_empty());
+        // 5/6 舰发射（少一艘）→ 不出 01；默认战斗时间下界 0.02s。
+        assert!(m2battle_due(&none, 10.0, false, Some(partial)).is_empty());
+        let launched = M2BattleCombat { launched: 6, ..Default::default() };
+        assert!(m2battle_due(&none, 0.01, false, Some(launched)).is_empty());
+        assert_eq!(m2battle_due(&none, 0.02, false, Some(launched)), vec![M2BattleShot::Launch]);
+        let mut done = none;
+        done[M2BattleShot::Launch.index()] = true;
+        // 02：必须 6 舰槽 1 都已请求；2.45s 前不截。
+        let req5 = M2BattleCombat { launched: 6, slot1_requested: 5, ..launched };
+        assert!(m2battle_due(&done, 9.0, false, Some(req5)).is_empty(), "5/6 槽1请求不截");
+        let req6 = M2BattleCombat { launched: 6, slot1_requested: 6, ..launched };
+        assert!(m2battle_due(&done, 2.44, false, Some(req6)).is_empty());
+        assert_eq!(m2battle_due(&done, 2.45, false, Some(req6)), vec![M2BattleShot::Beams]);
+        done[M2BattleShot::Beams.index()] = true;
+        // 03：必须 6 舰槽 0 全部命中；3.24s 前不截。
+        let hit5 = M2BattleCombat { slot0_hit: 5, ..req6 };
+        assert!(m2battle_due(&done, 9.0, false, Some(hit5)).is_empty());
+        let hit6 = M2BattleCombat { slot0_hit: 6, ..req6 };
+        assert!(m2battle_due(&done, 3.23, false, Some(hit6)).is_empty());
+        assert_eq!(m2battle_due(&done, 3.24, false, Some(hit6)), vec![M2BattleShot::Slot0Hit]);
+        done[M2BattleShot::Slot0Hit.index()] = true;
+        // 04：必须 6 舰槽 1 全部命中/击毁；4.26s 前不截。
+        let kill5 = M2BattleCombat { slot0_hit: 6, slot1_hit: 5, ..req6 };
+        assert!(m2battle_due(&done, 9.0, false, Some(kill5)).is_empty());
+        let kill6 = M2BattleCombat { slot1_hit: 6, ..kill5 };
+        assert!(m2battle_due(&done, 4.25, false, Some(kill6)).is_empty());
+        assert_eq!(m2battle_due(&done, 4.26, false, Some(kill6)), vec![M2BattleShot::Slot1Kill]);
+        done[M2BattleShot::Slot1Kill.index()] = true;
+        // 05：余波要等战斗时钟到 M2BATTLE_FINISH_AT（5.15s）；之前不截。
+        assert!(m2battle_due(&done, M2BATTLE_FINISH_AT - 0.01, false, Some(kill6)).is_empty());
+        assert_eq!(
+            m2battle_due(&done, M2BATTLE_FINISH_AT, false, Some(kill6)),
+            vec![M2BattleShot::Aftermath]
+        );
+        done[M2BattleShot::Aftermath.index()] = true;
+        assert!(m2battle_due(&done, 99.0, false, Some(kill6)).is_empty(), "5 项都截过后不再触发");
+        // 全部未截 + 事件都发生 + 时间足够 → 按文件名顺序一次全出。
+        assert_eq!(m2battle_due(&none, 99.0, false, Some(kill6)), M2BattleShot::ALL.to_vec());
+        // ended=true（时间停止增长）：事件已发生的补发；只发生槽 0 的不含 04/05。
+        assert_eq!(m2battle_due(&none, 3.0, true, Some(hit6)), vec![M2BattleShot::Launch, M2BattleShot::Beams, M2BattleShot::Slot0Hit]);
+        assert_eq!(
+            m2battle_due(&none, 0.5, true, Some(kill6)),
+            M2BattleShot::ALL.to_vec(),
+            "ended 时按顺序补发事件已发生的剩余项"
+        );
+        // 没开火时即便 ended 也不出任何图。
+        assert!(m2battle_due(&none, 0.5, true, Some(M2BattleCombat::default())).is_empty());
     }
 }

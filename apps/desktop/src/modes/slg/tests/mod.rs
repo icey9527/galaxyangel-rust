@@ -1857,3 +1857,382 @@ fn hud_console_fade_in_200ms_tracks_render_clock_even_while_waiting() {
     assert_eq!(scene.hud_fade_alpha(), 1.0, "累计 ≥200ms 后满 α");
     assert!(scene.awaiting_order(), "淡入完成不改变等待态");
 }
+
+// ============================================================================
+// 11. docs/222：`--cam-script m2battle` 多舰 0x1002 切片演示（仅 debug-tools）
+// ============================================================================
+
+/// setup 后：6 艘 AW 各自进入自己独立 EF 目标的 1500 射程（规则层 `pos`/`matrix` 同步），
+/// 各目标有独立 `CombatStats`、HP/SP 不被改；白名单 6 舰在 `issue_all_attack` 各自拿到独立
+/// target；其余 AW 待机；日志明示“仅 debug 演示/5 艘非 UN1002 代打”。重复 setup 不叠加 HP。
+#[test]
+#[cfg(feature = "debug-tools")]
+fn m2battle_setup_six_pairs_in_range_with_independent_targets() {
+    use super::scene::M2BATTLE_PAIRS;
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert!(!scene.m2battle_demo_enabled(), "默认 0111 未启用 m2battle 夹具");
+    assert!(scene.beam_fx_states().is_empty(), "默认局未开打前无任何 M2 FX");
+    let target_hp_before: Vec<(String, i64, i64, [f32; 3])> = M2BATTLE_PAIRS
+        .iter()
+        .map(|(_, ef)| {
+            let u = scene.unit(ef).unwrap();
+            (u.mu_id.clone(), u.hp, u.max_hp, u.pos)
+        })
+        .collect();
+    let aw_hp_before: Vec<(String, i64, i64)> = M2BATTLE_PAIRS
+        .iter()
+        .map(|(aw, _)| {
+            let u = scene.unit(aw).unwrap();
+            (u.mu_id.clone(), u.hp, u.max_hp)
+        })
+        .collect();
+    // 默认出生距离：真实 0x1002 距离门 (1000,4000) 不满足（>10000）。
+    for (aw, ef) in M2BATTLE_PAIRS {
+        let a = scene.unit(aw).unwrap().pos;
+        let e = scene.unit(ef).unwrap().pos;
+        let d = ((a[0] - e[0]).powi(2) + (a[1] - e[1]).powi(2) + (a[2] - e[2]).powi(2)).sqrt();
+        assert!(d > 4000.0, "默认 {aw}→{ef} 应在射程外：{d}");
+    }
+    scene.debug_m2battle_setup();
+    assert!(scene.m2battle_demo_enabled(), "setup 后夹具启用");
+    let logs = scene.logs().join("\n");
+    assert!(
+        logs.contains("[SLG-DEMO] m2battle 多舰 0x1002 切片演示（仅 debug-tools；非原版多舰 AI/编制/移动；各舰临时按 0x1002 真实公式与真实 oe130/oe521 网格特效代打一轮；默认局不变）"),
+        "必须有明确的 debug 演示横幅：{logs}"
+    );
+    assert!(logs.contains("该舰原版类型不是 UN1002 —— 演示中临时按 0x1002 公式/计时器代打"), "{logs}");
+    assert!(logs.contains("+200000"), "日志需说明 HP 防护夹具：{logs}");
+    // 6 舰入射程、同步矩阵平移、HP 防护只加在 AW 上。
+    let mut target_ids_used = BTreeSet::new();
+    let mut non1002 = 0usize;
+    for (k, (aw, ef)) in M2BATTLE_PAIRS.iter().enumerate() {
+        assert!(target_ids_used.insert(*ef), "每个 AW 必须独立目标：{ef} 重复");
+        let a = scene.unit(aw).unwrap();
+        let e = scene.unit(ef).unwrap();
+        assert!(a.alive && e.alive);
+        assert!(a.is_aw() && !e.is_aw());
+        assert_eq!(e.un_type, "UN2107", "{ef}");
+        assert_eq!(e.max_hp, 30000, "{ef} 目标 HP 真实值");
+        assert_eq!((e.hp, e.max_hp, e.pos), (target_hp_before[k].1, target_hp_before[k].2, target_hp_before[k].3), "{ef} 目标 HP/位置不得被夹具改");
+        let tc = e.combat.as_ref().expect("目标有独立 CombatStats");
+        assert_eq!(tc.armor, 0, "{ef} 装甲");
+        assert_eq!(tc.defense, 0.0, "{ef} 防御系数");
+        assert_eq!((tc.sp, tc.beam_shots), (0, 0), "目标的战斗状态独立且未开火");
+        let d = ((a.pos[0] - e.pos[0]).powi(2) + (a.pos[1] - e.pos[1]).powi(2) + (a.pos[2] - e.pos[2]).powi(2)).sqrt();
+        assert!((d - 1500.0).abs() < 1e-2, "{aw}→{ef} 距离应 1500：{d}");
+        assert!(d > 1000.0 && d < 4000.0, "真实距离门内");
+        assert!((a.pos[0] - (e.pos[0] + 1500.0)).abs() < 1e-3 && a.pos[1] == e.pos[1] && a.pos[2] == e.pos[2]);
+        assert_eq!((a.matrix[12], a.matrix[13], a.matrix[14]), (a.pos[0], a.pos[1], a.pos[2]), "规则层 pos 与 matrix 平移同步");
+        // 防护夹具：只改 hp（不改 max_hp），+200000。
+        assert_eq!((a.hp, a.max_hp), (aw_hp_before[k].1 + 200_000, aw_hp_before[k].2), "{aw} HP 防护夹具");
+        let ac = a.combat.as_ref().expect("AW 有 CombatStats");
+        assert_eq!(ac.beam_shots, 0, "setup 不开火");
+        assert_eq!(a.shots_fired, 0);
+        assert_eq!(a.order, ORDER_IDLE, "setup 后先待机（等 issue_all_attack）");
+        assert!(a.target_mu.is_none());
+        if a.un_type != "UN1002" {
+            non1002 += 1;
+        }
+        // 真正走 0x1002 切片的只有 MU101（其余是演示白名单代打）。
+        if *aw == "MU101" {
+            assert_eq!(a.un_type, "UN1002");
+        }
+    }
+    assert_eq!(non1002, 5, "6 艘中仅 MU101 原版是 UN1002，其余 5 艘是 debug 演示代打");
+    // 其它 7 个非演示 EF（如 MU207/MU203）未被改 HP；没有共享目标。
+    for id in ["MU203", "MU207", "MU213"] {
+        let u = scene.unit(id).unwrap();
+        assert_eq!(u.combat.as_ref().unwrap().beam_shots, 0);
+        assert!(u.hp == 30000 || u.hp == 10000, "{id} 未被夹具改 HP");
+    }
+    // 尚未下令：仍冻结、没有任何光束输入。
+    assert!(scene.awaiting_order());
+    assert!(scene.beam_fx_states().is_empty());
+    // 重复 setup：不叠加 HP。
+    let hp_snap: Vec<i64> = M2BATTLE_PAIRS.iter().map(|(aw, _)| scene.unit(aw).unwrap().hp).collect();
+    scene.debug_m2battle_setup();
+    for (k, (aw, _)) in M2BATTLE_PAIRS.iter().enumerate() {
+        assert_eq!(scene.unit(aw).unwrap().hp, hp_snap[k], "重复 setup 不得再叠加 HP：{aw}");
+    }
+    // 下令：每个白名单 AW 各自 target=配对 EF、order=攻击；其余 AW 仍待机。
+    scene.issue_all_attack();
+    assert!(!scene.awaiting_order());
+    for (aw, ef) in M2BATTLE_PAIRS {
+        let a = scene.unit(aw).unwrap();
+        assert_eq!(a.order, ORDER_ATTACK, "{aw}");
+        assert_eq!(a.target_mu.as_deref(), Some(ef), "{aw} 独立目标");
+        assert_eq!(a.order_text, "攻击");
+    }
+    let whitelist = M2BATTLE_PAIRS.map(|p| p.0);
+    let other_aw_attacking = scene
+        .units()
+        .iter()
+        .filter(|u| u.is_aw() && !whitelist.contains(&u.mu_id.as_str()) && u.order == ORDER_ATTACK)
+        .count();
+    assert_eq!(other_aw_attacking, 0, "演示外的 AW 不参与（0111 全 6 艘都已列入白名单）");
+    assert!(scene.logs().iter().any(|l| l.contains("m2battle 演示下令：6 艘 AW 各自攻击独立 EF 目标")), "{:?}", scene.logs());
+    // 下令后未 tick：仍没有任何开火/伤害。
+    assert!(scene.beam_fx_states().is_empty());
+    assert!(scene.units().iter().all(|u| u.shots_fired == 0));
+}
+
+/// 真机同型 tick：6 艘 AW 同帧各自进入真实 0x1002 切片；槽 0/槽 1 各自独立计时/命中/击毁
+/// 自己那个目标（30000→16001 等不同伤害→0，两次 hits_taken，不重复结算）；各舰只打一轮
+/// （beam_shots=1、shots_fired=1）；20 艘单位里非演示目标不受影响；到 5.15s 收尾夹具让
+/// 既有 judge code 7 → GameOver，总 tick 远小于 650。
+#[test]
+#[cfg(feature = "debug-tools")]
+fn m2battle_six_ships_fire_real_slices_kill_own_targets_and_naturally_gameover() {
+    use super::scene::M2BATTLE_PAIRS;
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    // 真实 f32→f64 运算：MU104/105 的 attack=0.70f32 → raw=13999.99976… → 截断 13999（不是 14000）；
+    // MU100 的 0.25 与 MU103 的 0.50 是二进制精确值 → 10000；MU102 的 0.40f32 → 16000.00024… → 16000。
+    let expected_after_slot0 = [20000i64, 16001, 14000, 20000, 16001, 16001];
+    let expected_slot0_dmg = [10000i64, 13999, 16000, 10000, 13999, 13999];
+    assert_eq!(scene.unit("MU203").unwrap().order, ORDER_IDLE, "收尾 EF MU203 初始待机");
+    scene.debug_m2battle_setup();
+    scene.issue_all_attack();
+    // 首个 tick：6 舰同帧各自开火（真实切片），目标未扣血（3.0s 飞行门）。
+    scene.tick(1.0 / 60.0);
+    assert_eq!(scene.unit("MU203").unwrap().target_mu, None, "收尾夹具未触发前 MU203 不开火");
+    let mut beam_shooters = 0usize;
+    for (aw, ef) in M2BATTLE_PAIRS {
+        let a = scene.unit(aw).unwrap();
+        let e = scene.unit(ef).unwrap();
+        let c = a.combat.as_ref().unwrap();
+        assert_eq!(c.beam_shots, 1, "{aw} 应进入 0x1002 切片并开火一次");
+        assert_eq!(a.shots_fired, 1, "{aw} shots_fired");
+        assert_eq!(c.beam_target_mu.as_deref(), Some(ef), "{aw} 开火锁定独立目标 {ef}");
+        assert!(!c.beam_window_closed && !c.beam_hit_done && !c.beam_slot1_requested);
+        assert_eq!(c.sp, 0, "{aw} SP 扣到 0（PI1001/1002/1004 初始 100；其余本来就 0）");
+        assert_eq!(a.fuel, a.max_fuel - 800, "{aw} 首笔燃料 800");
+        assert_eq!(e.hp, 30000, "{ef} 飞行满 3.0s 前不得扣血");
+        assert_eq!(e.hits_taken, 0);
+        assert!(e.alive);
+        beam_shooters += 1;
+    }
+    assert_eq!(beam_shooters, 6);
+    assert_eq!(scene.shots_fired().0, 6, "AW 真实切片开火 6 次（EF 占位开火另计）");
+    let fx = scene.beam_fx_states();
+    assert_eq!(fx.len(), 6, "6 条独立光束输入：{fx:?}");
+    let mut fx_att: BTreeSet<&str> = BTreeSet::new();
+    for f in &fx {
+        assert!(fx_att.insert(f.attacker_id.as_str()), "攻击方不重复：{}", f.attacker_id);
+        let pair = M2BATTLE_PAIRS.iter().find(|(aw, _)| *aw == f.attacker_id).expect("白名单攻击方");
+        assert_eq!(f.target_id, pair.1, "{} 的终点 = 自己的目标", f.attacker_id);
+        assert!(f.slot0_progress.is_some_and(|p| p >= 0.0 && p < 0.05), "{} 槽 0 刚出膛", f.attacker_id);
+        assert!(f.slot1_progress.is_none(), "{} 1.0s 前无槽 1", f.attacker_id);
+        assert!(f.slot0_hit_age.is_none() && f.slot1_hit_age.is_none());
+    }
+    assert_eq!(fx_att.len(), 6, "6 个不同攻击方，各 1 条");
+    // 推进到 6 舰槽 0 全部命中。
+    let mut ticks = 1u32;
+    while ticks < 260
+        && !M2BATTLE_PAIRS.iter().all(|(aw, _)| {
+            scene.unit(aw).unwrap().combat.as_ref().unwrap().beam_hit_done
+        })
+    {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+    }
+    let all_slot0 = M2BATTLE_PAIRS.iter().all(|(aw, _)| {
+        let c = scene.unit(aw).unwrap().combat.as_ref().unwrap();
+        c.beam_window_closed && c.beam_slot1_requested && c.beam_hit_done && !c.beam_slot1_hit_done
+    });
+    assert!(all_slot0, "六舰槽 0 应在 260 tick 内全部命中且槽 1 已请求、尚未命中（ticks={ticks}）");
+    let logs_at_hit = scene.logs();
+    for (k, (aw, ef)) in M2BATTLE_PAIRS.iter().enumerate() {
+        let a = scene.unit(aw).unwrap();
+        let e = scene.unit(ef).unwrap();
+        let c = a.combat.as_ref().unwrap();
+        assert_eq!(e.hp, expected_after_slot0[k], "{ef} 槽 0 后 HP（{aw} 独立伤害 {}）", expected_slot0_dmg[k]);
+        assert_eq!(e.hits_taken, 1, "{ef} 槽 0 只结算一次");
+        assert!(e.alive, "{ef} 槽 0 后仍存活（HP>0）");
+        assert_eq!(c.beam_shots, 1, "{aw} 首版单发上限：只打一轮");
+        assert_eq!(a.shots_fired, 1, "{aw} 不重复发射");
+        assert_eq!(c.beam_target_mu.as_deref(), Some(*ef), "{aw} 目标锁定不变");
+        assert!(c.beam_hit_at.is_some() && c.beam_slot1_hit_at.is_none());
+        assert_eq!(c.sp, 0);
+        assert_eq!(a.fuel, a.max_fuel - 1600, "{aw} 两笔燃料 1600");
+        assert!(logs_at_hit.iter().any(|l| l.contains(&format!("{aw} 光束槽0命中 {ef}"))), "{aw} 槽0命中日志：{logs_at_hit:?}");
+    }
+    assert!(logs_at_hit.iter().all(|l| !l.contains("光束槽1命中")), "槽 1 尚未命中：{logs_at_hit:?}");
+    // 推进到 6 舰槽 1 全部命中（各自击毁独立目标）。
+    while ticks < 400
+        && !M2BATTLE_PAIRS.iter().all(|(aw, _)| {
+            scene.unit(aw).unwrap().combat.as_ref().unwrap().beam_slot1_hit_done
+        })
+    {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+    }
+    assert!(M2BATTLE_PAIRS.iter().all(|(aw, _)| scene.unit(aw).unwrap().combat.as_ref().unwrap().beam_slot1_hit_done), "六舰槽 1 应在 400 tick 内全部命中（ticks={ticks}）");
+    let t_slot1_done = scene.battle_elapsed();
+    assert!(t_slot1_done > 4.0 && t_slot1_done < 4.2, "槽 1 命中时刻≈4.02s：{t_slot1_done}");
+    let fx_at_kill = scene.beam_fx_states();
+    assert_eq!(fx_at_kill.len(), 6, "击毁瞬间 6 条输入都在（含命中年龄）");
+    let mut target_seen: BTreeSet<&str> = BTreeSet::new();
+    for (k, (aw, ef)) in M2BATTLE_PAIRS.iter().enumerate() {
+        let a = scene.unit(aw).unwrap();
+        let e = scene.unit(ef).unwrap();
+        let c = a.combat.as_ref().unwrap();
+        assert_eq!(e.hp, 0, "{ef} 槽 1 击毁 HP→0");
+        assert!(!e.alive, "{ef} alive=false");
+        assert_eq!(e.hits_taken, 2, "{ef} 恰两次命中（槽0+槽1），无重复结算/无共享 target 二次结算");
+        assert_eq!(c.beam_shots, 1);
+        assert_eq!(a.shots_fired, 1, "{aw} 目标死后不再开火");
+        assert!(c.beam_slot1_hit_done && c.beam_slot1_hit_at.is_some());
+        assert_eq!(c.beam_target_mu.as_deref(), Some(*ef), "{aw} 记录的开火目标不变");
+        assert!(target_seen.insert(ef), "{ef} 只能被自己的 AW 击毁一次");
+        let f = fx_at_kill.iter().find(|f| f.attacker_id == *aw).expect("本舰 fx");
+        assert_eq!(f.target_id, *ef);
+        assert!(f.slot0_progress.is_none() && f.slot1_progress.is_none(), "两槽命中后无飞行束");
+        let age1 = f.slot1_hit_age.expect("槽 1 命中年龄");
+        assert!(age1 < 0.05, "{aw} 槽 1 刚命中 age={age1}");
+        let _ = k;
+    }
+    assert_eq!(scene.shots_fired().0, 6, "AW 开火总数仍为 6（各舰仅一轮）");
+    assert_eq!(scene.living(), (6, 7), "EF 13−6=7 存活；AW 6 存活（EF 占位只扣血未击毁）");
+    assert_eq!(scene.unit("MU207").unwrap().hp, 10000, "非演示目标 MU207（UN2110，10000 HP）未被光束伤害");
+    assert_eq!(scene.unit("MU209").unwrap().hp, 10000, "非演示目标 MU209 未被光束伤害");
+    assert_eq!(scene.unit("MU203").unwrap().hp, 10000, "收尾 EF MU203 未被光束伤害");
+    // 槽 1 命中后继续推进：目标不再被结算（hits_taken 不涨、HP 保持 0），各舰不再发射。
+    while scene.battle_elapsed() < 5.05 {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+        assert!(scene.last_code().is_none(), "5.15s 收尾夹具前不应判负");
+    }
+    for (aw, ef) in M2BATTLE_PAIRS {
+        let a = scene.unit(aw).unwrap();
+        let e = scene.unit(ef).unwrap();
+        assert_eq!(e.hits_taken, 2, "{ef} 死后不再被结算");
+        assert_eq!(e.hp, 0);
+        assert!(!e.alive);
+        assert_eq!(a.shots_fired, 1);
+        assert_eq!(a.combat.as_ref().unwrap().beam_shots, 1);
+    }
+    // 5.05s：槽 1 命中连播已过 1.0s 寿命 → 所有年龄 ≥ FX_HIT_LIFETIME（绘制端 hit_plan 不再画）。
+    for f in scene.beam_fx_states() {
+        assert!(f.slot0_hit_age.is_some_and(|a| a >= super::real3d::FX_HIT_LIFETIME), "槽 0 命中连播已过期：{:?}", f.slot0_hit_age);
+        assert!(f.slot1_hit_age.is_some_and(|a| a >= super::real3d::FX_HIT_LIFETIME), "槽 1 命中连播已过期：{:?}", f.slot1_hit_age);
+    }
+    // 收尾夹具：等到 MU203 被临时下令攻击 MU103（battle_elapsed ≥ 5.15s；六舰两槽已完成）。
+    let mut guard = 0u32;
+    while scene.unit("MU203").unwrap().order != ORDER_ATTACK && guard < 60 {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+        guard += 1;
+    }
+    assert_eq!(scene.unit("MU203").unwrap().order, ORDER_ATTACK, "收尾夹具应把 MU203 改令攻击");
+    assert_eq!(scene.unit("MU203").unwrap().target_mu.as_deref(), Some("MU103"));
+    assert!(scene.battle_elapsed() >= super::scene::M2BATTLE_FINISH_AT, "收尾时点 ≥ 5.15s：{}", scene.battle_elapsed());
+    assert_eq!(scene.unit("MU103").unwrap().hp, 1, "受保护 MU103 HP 压到 1（仅收尾夹具）");
+    assert!(scene.unit("MU103").unwrap().alive, "收尾当 tick 尚未死");
+    assert!(scene.last_code().is_none(), "收尾当 tick 还未判定");
+    // 下一 tick：既有 M1 占位 MU203 开火击毁 MU103 → 既有 judge code 7。
+    scene.tick(1.0 / 60.0);
+    ticks += 1;
+    assert!(!scene.unit("MU103").unwrap().alive, "MU103 被 M1 占位 MU203 击毁");
+    assert_eq!(scene.unit("MU103").unwrap().hp, 0);
+    assert_eq!(scene.last_code(), Some(7), "保护单位 MU103 阵亡 → 既有 code 7");
+    assert!(scene.unit("MU203").unwrap().shots_fired >= 1, "MU203 的击毁走既有 M1 占位开火");
+    let logs_now = scene.logs().join("\n");
+    assert!(logs_now.contains("MU203") && logs_now.contains("击毁 MU103"), "M1 占位击毁日志：{logs_now}");
+    assert!(logs_now.contains("m2battle 收尾"), "收尾夹具日志：{logs_now}");
+    // 再等既有 0.6s 收尾 → outcome GameOver；全程 tick 数（≈scene.frame）< 420，远小于 --max-frames 650。
+    let mut more = 0u32;
+    while scene.busy() && more < 80 {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+        more += 1;
+    }
+    assert!(!scene.busy(), "应在 0.6s 收尾后形成 outcome");
+    assert_eq!(scene.take_outcome(), Some(SlgOutcome::GameOver), "既有失败路径 → GameOver");
+    assert_eq!(scene.last_code(), Some(7));
+    assert_eq!(scene.living(), (5, 7), "收尾后：MU103 阵亡（AW 5）、6 个演示目标阵亡（EF 7）");
+    assert!(scene.frame_count() < 420, "m2battle 全流程 tick={} 应 <420（--max-frames 650 余量充足）", scene.frame_count());
+    eprintln!(
+        "[m2battle-test] ticks={ticks} scene.frame={} slot1_done_at={t_slot1_done:.3}s code_frame={:?}",
+        scene.frame_count(), scene.code_frame()
+    );
+}
+
+/// 默认 0x0111（不启用 m2battle）：其它 5 艘非 UN1002 AW 绝不被强制进入真实切片；
+/// 只有原版 UN1002 的 MU101 有资格但出生距离 >10000 不满足距离门 → 全程无光束、无 FX、
+/// 无 [SLG-DEMO]/M2-0x1002 日志；单位位置也不因任何 demo 夹具改变。
+#[test]
+#[cfg(feature = "debug-tools")]
+fn m2battle_default_0111_stays_m1_no_forced_beam_no_fx() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert!(!scene.m2battle_demo_enabled());
+    let pos_before: Vec<[f32; 3]> = scene.units().iter().map(|u| u.pos).collect();
+    scene.issue_all_attack();
+    for _ in 0..120 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert!(!scene.m2battle_demo_enabled(), "未调用 setup → 永不启用 m2battle 夹具");
+    for u in scene.units() {
+        if let Some(c) = u.combat.as_ref() {
+            assert_eq!(c.beam_shots, 0, "默认局 {} 不得开真实光束（非 UN1002 不得被白名单强制；MU101 在射程外）", u.mu_id);
+        }
+        // 默认 0111 单位类型不被任何 demo 夹具改写（只有原版 UN1002 的 MU101 本来就走光束类判断）。
+        if u.is_aw() {
+            assert!(
+                ["UN1001", "UN1002", "UN1004", "UN1530", "UN1520"].contains(&u.un_type.as_str()),
+                "默认 0111 AW 类型不变：{} {}",
+                u.mu_id,
+                u.un_type
+            );
+        }
+    }
+    assert!(scene.beam_fx_states().is_empty(), "默认 0111：无任何 0x1002 光束/命中特效输入");
+    for (u, p) in scene.units().iter().zip(pos_before) {
+        assert_eq!(u.pos, p, "默认局 {} 位置不受 demo 夹具影响", u.mu_id);
+    }
+    let logs = scene.logs().join("\n");
+    assert!(!logs.contains("m2battle") && !logs.contains("M2-0x1002") && !logs.contains("SLG-DEMO"), "默认局日志不得出现 demo/切片字样：{logs}");
+    // 默认 M1 占位仍在打（伤害是 M1 占位，不是 0x1002 切片）。
+    assert!(scene.shots_fired().0 > 0 && scene.shots_fired().1 > 0, "默认 M1 占位双方照常开火：{:?}", scene.shots_fired());
+}
+
+/// m2battle 只支持 0x0111：在 0x0121 上 setup 被完整拒绝（不改位置/HP/命令/目标，无夹具、
+/// 不产生 M2 FX），默认 0121 M1 局行为不受影响。
+#[test]
+#[cfg(feature = "debug-tools")]
+fn m2battle_setup_rejected_on_0121_without_mutation() {
+    let Some(mut scene) = start_real(0x0121) else {
+        return;
+    };
+    let snap: Vec<(String, [f32; 3], i64, u8, Option<String>, u32)> = scene
+        .units()
+        .iter()
+        .map(|u| (u.mu_id.clone(), u.pos, u.hp, u.order, u.target_mu.clone(), u.shots_fired))
+        .collect();
+    scene.debug_m2battle_setup();
+    assert!(!scene.m2battle_demo_enabled(), "0x0121 不得启用 m2battle 夹具");
+    for (u, s) in scene.units().iter().zip(snap) {
+        assert_eq!(
+            (u.mu_id.clone(), u.pos, u.hp, u.order, u.target_mu.clone(), u.shots_fired),
+            s,
+            "{} 不得被半布置/改数值",
+            u.mu_id
+        );
+    }
+    let logs = scene.logs().join("\n");
+    assert!(logs.contains("m2battle 演示夹具未启用") && logs.contains("payload=0x0121"), "应记拒绝原因：{logs}");
+    scene.issue_all_attack();
+    for _ in 0..90 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert!(scene.beam_fx_states().is_empty(), "拒绝后默认 0121 无 M2 0x1002 FX");
+    assert!(
+        scene.units().iter().all(|u| u.combat.as_ref().map_or(true, |c| c.beam_shots == 0)),
+        "拒绝后无单位进入 0x1002 切片"
+    );
+}

@@ -26,6 +26,8 @@ mod scene;
 mod tests;
 
 pub(crate) use scene::SlgScene;
+#[cfg(feature = "debug-tools")]
+pub(crate) use scene::{M2BATTLE_FINISH_AT, M2BATTLE_PAIRS};
 
 /// `P+0xCC98` 的 196 字节结果块（docs/175 §3/§5）：`count` + `arrA..arrF` 各 8 个 u32。
 #[derive(Debug, Clone, PartialEq, Eq)]
