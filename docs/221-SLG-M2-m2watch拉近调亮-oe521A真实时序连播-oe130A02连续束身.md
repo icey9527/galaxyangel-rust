@@ -1,5 +1,7 @@
 # docs/221 SLG M2 m2watch 机位拉近调亮 + 真实 oe521A.tbl 命中连播 + oe130A02 连续束身（第二轮，基于 9a6975a）
 
+> **已被 docs/223 部分取代（2026-12-21，HEAD 9b4f796 + 未提交 motion 改动）**：本文件是「静态首帧网格近似」阶段的记录。docs/223 接入了 8 个真实 `*_motion_0.x` 关键帧（rotation/scale/translation）后，含 FX 的 m2watch 截图哈希已改变（`waiting` 仍为 3FCE77E7…）；**默认 0111/0121、beamtest、HUD 十场景哈希仍不变**。新哈希/新口径以 docs/223 为准；本文件 m2watch 各图哈希与「未解码 motion」的边界描述仅作历史证据。
+
 > 2026-12-21，子代理 `impl-fx-v2`。基线 = `9a6975a`（docs/220），**未 git commit / 未 push**；只动 debug/视觉与真实资源只读读取，不改正式伤害/燃料/HP/规则逻辑，不改 `tools/verify/check_slg_*.py`，**未新增任何 InputEvent 站点**（`input_audit` 11 passed）。
 > 结论：真机 `--cam-script m2watch` 四图可见更近的原版 cam1 朝向（yaw=125°、pitch=-16°、d≈2451.0）两舰（MU201 明显更大更亮）、**连续的蓝白光束**（真实 `oe130A02` 横向光束贴图 + `oe130A01` 星芒）与**按真实表时序连播的橙红命中爆炸**（`oe521A01..06.mox`，1.0s）。**仍是静态首帧网格近似，不是原版 CEffect 1:1**（未解码 motion 关键帧/粒子/音效，展示尺度与各段视觉尺寸做了归一化）。
 

@@ -1,5 +1,7 @@
 # docs/222 SLG M2 `--cam-script m2battle`：多舰 0x1002 切片演示（6 AW × 6 独立 EF 目标，仅 debug-tools）
 
+> **已被 docs/223 部分取代（2026-12-21，HEAD 9b4f796 + 未提交 motion 改动）**：本文件记录的是「静态首帧网格近似」阶段的演示哈希。docs/223 接入 8 个真实 `*_motion_0.x` 关键帧后，m2battle 的 `02_after_command` / `03_mid` / `01_launch` / `02_beams` / `03_slot0_hit` / `04_slot1_kill` 6 图哈希已改变，`01_waiting` / `04_verdict` / `05_finished` / `05_aftermath` 4 图不变；**默认 0111/0121、beamtest、HUD 十场景哈希仍不变**，规则/伤害/相机/夹具未动。新哈希表与 motion 口径以 docs/223 为准。
+
 > 2026-12-21，子代理 `impl-m2battle`。基线/HEAD = `b286bb2`（docs/221 之后）；**未 git commit / 未 push**；未改 `tools/verify/check_slg_*.py`；**未新增 InputEvent 站点**（只在注释里提到 InputEvent；`input_audit` 仍 PASS）。
 > 结论：release 真机 `--cam-script m2battle` **PASS outcome=Some(GameOver) frames=357 shots=10、exit 0**；一屏同时看到 6 艘 AW 一起开火（6 条真实 `oe130A02`+`oe130A01` 连续蓝白光束）、6 个 EF 各自被独立命中（橙色 burst+ring）并各自击毁（六颗白热爆炸）。**这是 debug 演示夹具，不是原版多舰 AI**：只有 MU101 原版是 `UN1002`，其余 5 艘 AW 由 debug 白名单临时按 0x1002 真实公式/计时器代打一轮；默认 M1 局、旧 `m2watch`、beamtest 的行为与哈希均不变。
 
