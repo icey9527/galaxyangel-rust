@@ -64,6 +64,10 @@ DEBUG_ENV_NAMES = {
     "GA_BTN_DEBUG",
     "GA_GFX_TRACE",
     "GA_LIST",
+    # docs/239：仅自动化 smoke，让 `--slg-preview` 复用既有 auto=confirm 跑到 GameOver；
+    # 只在 debug-tools 的 debug/slg.rs run_preview 读取，默认 auto=none 等待真实玩家输入；
+    # 不写进用户帮助，不是玩法开关。
+    "GA_PREVIEW_AUTO_CONFIRM",
 }
 
 # 不是环境变量的 GA_*：`GA_` 只是巧合前缀。
