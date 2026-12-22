@@ -299,3 +299,30 @@ fn help_section_source_covers_every_subcommand() {
         assert!(!sub.lines.is_empty(), "{} 应当有说明行", sub.name);
     }
 }
+
+/// docs/239：`--debug slg` 的帮助（SUBCOMMANDS 表驱动，`--help` 调试节直接打印这份表）必须列出
+/// `m2key` 与 `m2heavy`，并说明 m2key 是 frame 3 注入 SlgKey(0x4D) / M 键的真实输入入口。
+#[test]
+fn slg_help_lists_m2key_and_m2heavy() {
+    let slg = SUBCOMMANDS
+        .iter()
+        .find(|s| s.name == "slg")
+        .expect("SUBCOMMANDS 应有 slg 子命令");
+    assert!(
+        slg.args.contains("m2heavy") && slg.args.contains("m2key"),
+        "slg 参数摘要应列出 m2heavy/m2key：{}",
+        slg.args
+    );
+    assert!(
+        slg.lines
+            .iter()
+            .any(|l| l.contains("m2key") && l.contains("SlgKey(0x4D)") && l.contains("M 键")),
+        "slg 帮助应有一行说明 m2key 的 frame 3 M 键注入入口：{:?}",
+        slg.lines
+    );
+    assert!(
+        slg.lines.iter().any(|l| l.contains("--cam-script m2heavy")),
+        "slg 帮助应有一行说明 m2heavy：{:?}",
+        slg.lines
+    );
+}

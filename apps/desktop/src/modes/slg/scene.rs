@@ -2572,6 +2572,11 @@ impl SlgScene {
     /// 未接（原版语义已取证，但需要选中/指令系统）：`Space`(0x20) 对焦/清焦、`0..5`(0x30..0x35)
     /// 选 AW 槽、`H/M/A/F/G/S/R`（Shift→alt）与 `I/O` 下达指令（`sub_44FF40`）；本轮只把
     /// 原始键码送到这里（静默忽略），不改 M1 占位规则/开打状态。
+    ///
+    /// docs/239（仅 debug-tools，仅 0x0111）：`M`(0x4D) 在 `awaiting_order` 且尚未启用任何
+    /// debug_m2approach 时 = **装载真实战斗预览**（`debug_m2heavy_setup` + `debug_m2approach_view`；
+    /// WE200+WE202 debug 注入任务，不是原版指令 M=移动）；装载后仍保持 `awaiting_order`，等玩家
+    /// Enter/左键正常 Confirm 开打；重复按 M 不重复 setup。未按 M 的默认局/旧路线不变。
     fn handle_slg_key(&mut self, vk: u16) {
         match vk & 0x7FFF {
             0x43 => {
@@ -2583,7 +2588,34 @@ impl SlgScene {
             0x68 => self.cam_pan(0.0, -32.0),  // Numpad8：向上平移
             0x6B => self.cam_zoom(-96.0),      // Numpad+：拉近
             0x6D => self.cam_zoom(96.0),       // Numpad-：拉远
+            0x4D => {
+                // docs/239（仅 debug-tools，仅 0x0111）：M = 装载真实战斗预览（非原版指令 M）。
+                // 无 debug-tools 构建里此臂为空（M 键无效，行为与之前一致）。
+                #[cfg(feature = "debug-tools")]
+                self.debug_preview_load_on_m();
+            }
             _ => {}
+        }
+    }
+
+    /// docs/239（仅 debug-tools，仅 0x0111）：`M`(0x4D) 的真实战斗预览装载入口。
+    ///
+    /// 触发条件：`awaiting_order == true`（尚未开打/尚未下令）、`payload == 0x0111`、
+    /// `debug_m2approach.is_none()`（尚未启用任何 debug 移动路线；含已按 M 装载 / 旧 m2heavy 直装）。
+    /// 动作 = [`Self::debug_m2heavy_setup`] + [`Self::debug_m2approach_view`]（与 `--cam-script m2heavy`
+    /// 同一套规则/3D/FX 引擎），**不改 `awaiting_order`**（仍等玩家 Enter/左键正常 Confirm 才开打）。
+    /// 成功装载打印清晰提示（普通 stdout + push_log）；重复按 M / 其它 payload / 已开打 / 已启用路线 = no-op。
+    #[cfg(feature = "debug-tools")]
+    fn debug_preview_load_on_m(&mut self) {
+        if !self.awaiting_order || self.payload != 0x0111 || self.debug_m2approach.is_some() {
+            return;
+        }
+        self.debug_m2heavy_setup();
+        self.debug_m2approach_view();
+        if self.m2heavy_demo_enabled() {
+            let line = "真实战斗预览已装载（WE200+WE202，debug 注入任务/非原版默认局）；按 Enter 或鼠标左键开始；M 只装载一次".to_owned();
+            println!("[SLG] {line}");
+            self.push_log(line);
         }
     }
 

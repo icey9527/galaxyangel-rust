@@ -4,7 +4,7 @@
 //!
 //! | 类别 | 开关 | 谁用 |
 //! |---|---|---|
-//! | 游戏开关 | `--adv` / `--mode` / `--fullscreen` / `--logical-size` | 玩家 |
+//! | 游戏开关 | `--adv` / `--slg-preview` / `--mode` / `--fullscreen` / `--logical-size` | 玩家 |
 //! | 调试入口 | `--debug <子命令> [选项]` | 只 `debug-tools` feature 下存在 |
 //!
 //! 判定标准只有一条：**玩家玩的时候会不会用到**。会 → 顶层；不会 → `--debug`。
@@ -64,6 +64,12 @@ pub(crate) enum Action {
     Help,
     /// `--adv`（可带 `--script` / `--mode`）：真脚本 + 真台词。
     Adv,
+    /// `--slg-preview`（docs/239）：真实战斗预览（MU101 对 MU201；按 Enter/左键开始，Esc/关窗退出）。
+    ///
+    /// 顶层**玩家**入口（不进 `--debug`）：复用 SLG 沙箱的 `m2key` 路线（frame 3 注入 M 键装载
+    /// debug 注入任务，等待真实玩家 Confirm 才开打）。仅 `debug-tools` 构建有实现；无该 feature 时
+    /// `main.rs` 打印「此构建不含预览」并返回非零。
+    SlgPreview,
     /// 没有已知开关：开窗只画 `pawwin.t32`。
     Default,
     /// `--debug <子命令>`：所有调试功能的统一入口。
@@ -148,24 +154,52 @@ impl Cli {
 
         let encoding = parse_encoding_arg(args)?;
 
-        // 动作判定。`--debug` 必须**最先**判断：它的子命令名（`title` / `ui` …）
-        // 与旧的平铺开关同名，先判断别的会把调试入口整个吃掉。
+        // docs/239：顶层玩家入口 `--slg-preview`（真实战斗预览；不进 `--debug`）。
+        let preview = args.iter().any(|a| a == "--slg-preview");
+
+        // 动作判定。`--help` 永远优先；之后 `--debug` 必须**最先**判断：它的子命令名
+        // （`title` / `ui` …）与旧的平铺开关同名，先判断别的会把调试入口整个吃掉。
         let action = if args.iter().any(|a| a == "--help" || a == "-h") {
             Action::Help
-        } else if let Some(debug) = debug_action(args)? {
-            debug
-        } else if args.iter().any(|a| a == "--adv") {
-            // `--adv`：跑真脚本，显示真台词（M3 整合模式）
-            Action::Adv
         } else {
-            // 退化到默认入口之前先拦一道：旧的调试开关（`--ui` / `--title` …）
-            // 现在都挪进了 `--debug`。如果放任它们走到这里，`desktop --ui` 会
-            // **不报错地**打开一个只画 `pawwin.t32` 的窗口 —— 看起来像「--ui 的
-            // 效果变了」，其实参数根本没生效。这比报错难查得多，所以这里直接拒绝。
-            if let Some(message) = legacy_switch_error(args) {
-                return Err(message);
+            if preview {
+                // `--slg-preview` 是独立顶层玩家入口：不与 `--adv` / `--debug`（及其子命令）混用；
+                // 与 `--fullscreen` / `--logical-size` / `--encoding` 等通用开关可共存。
+                // 必须在 debug_action 之前判冲突，否则 `--slg-preview --debug ...` 会被 Debug 吃掉。
+                if args.iter().any(|a| a == "--adv") {
+                    return Err(
+                        "--slg-preview 不能与 --adv 混用：真实战斗预览是独立玩家入口；\n\
+                         请单独运行 desktop --slg-preview（或改用 desktop --adv）。"
+                            .to_owned(),
+                    );
+                }
+                if args.iter().any(|a| a == "--debug") {
+                    return Err(
+                        "--slg-preview 不能与 --debug 混用：它是顶层玩家入口，不是调试子命令；\n\
+                         请单独运行 desktop --slg-preview（调试沙箱用 desktop --debug slg ...）。"
+                            .to_owned(),
+                    );
+                }
+                // 旧的平铺调试开关同样拒绝（不能让 `--slg-preview --ui` 静默开预览）。
+                if let Some(message) = legacy_switch_error(args) {
+                    return Err(message);
+                }
+                Action::SlgPreview
+            } else if let Some(debug) = debug_action(args)? {
+                debug
+            } else if args.iter().any(|a| a == "--adv") {
+                // `--adv`：跑真脚本，显示真台词（M3 整合模式）
+                Action::Adv
+            } else {
+                // 退化到默认入口之前先拦一道：旧的调试开关（`--ui` / `--title` …）
+                // 现在都挪进了 `--debug`。如果放任它们走到这里，`desktop --ui` 会
+                // **不报错地**打开一个只画 `pawwin.t32` 的窗口 —— 看起来像「--ui 的
+                // 效果变了」，其实参数根本没生效。这比报错难查得多，所以这里直接拒绝。
+                if let Some(message) = legacy_switch_error(args) {
+                    return Err(message);
+                }
+                Action::Default
             }
-            Action::Default
         };
 
         Ok(Self {
@@ -317,42 +351,71 @@ fn parse_size(raw: &str) -> Option<(u32, u32)> {
 /// 不会出现「加了子命令没写帮助」）；发布构建里那段代码不参与编译，
 /// 所以调试节整节消失。
 pub(crate) fn print_help() {
-    println!("GA 初代 桌面壳");
-    println!();
-    println!("用法: desktop [选项]");
-    println!();
-    println!("游戏:");
-    println!(
-        "  (无参数)       开 {SCREEN_WIDTH}x{SCREEN_HEIGHT} 窗口，绘制 {}",
-        crate::modes::TALK_WIN
-    );
-    println!("  --adv          开窗，跑真脚本并显示真台词（M3 整合模式）");
-    println!("  --adv --script HASH");
-    println!("                 指定脚本的容器 hash（十六进制）；默认取一份已知的");
-    println!("  --adv --mode story|shipwalk|battle|cutscene");
-    println!("                 游戏模式（默认 story）。不同模式显示不同的 UI 窗口集。");
-    println!("                 story   = 对话框 + 立绘框");
-    println!("                 shipwalk = 再加地点/时间 HUD（舰内游走）");
-    println!("                 battle / cutscene = 窗口集尚未逆向，目前不显示任何常驻窗口");
-    println!();
-    println!("显示（与具体模式无关，可配合任一开窗入口）：");
-    println!("  --fullscreen   开窗即全屏（无边框、当前显示器）。");
-    println!("                 逻辑分辨率不变，4:3 画面等比铺满并居中，左右留黑边；");
-    println!("                 窗口模式下运行时也可按 F11 来回切换。");
-    println!("  --logical-size WxH");
-    println!("                 把**逻辑分辨率**换成 W×H（默认 {SCREEN_WIDTH}x{SCREEN_HEIGHT}）。");
-    println!("                 给高清 / 超分 mod 用：换成 1280x960 后，所有按逻辑坐标");
-    println!("                 画的元素仍然铺满同一块屏幕，但可以容纳 4 倍细节。");
-    println!("                 ⚠ 贴图与布局表的尺寸要由 mod 自己换成新分辨率，");
-    println!("                 这个开关只负责告诉渲染器「现在的坐标系有多大」。");
-    println!("  --encoding <936|932>");
-    println!("                 指定原版资源文本代码页（936=中文 / 932=日文，覆盖 GA_config.ini）。");
-    println!();
-    println!("  -h, --help     显示本帮助");
+    print!("{}", help_text());
     print_debug_help();
     println!();
     println!("窗口模式下按 Esc 退出；F11 切换全屏。");
     println!("资源目录默认 D:\\ga\\Dat，可用环境变量 GA_DAT_DIR 覆盖。");
+}
+
+/// 帮助文本主体（游戏 + 显示节；纯函数，供单测断言 `--help` 文案确实含各入口说明）。
+///
+/// 调试节由 [`print_debug_help`] 追加（表驱动，见 [`crate::modes::debug::print_help_section`]）。
+pub(crate) fn help_text() -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let _ = writeln!(s, "GA 初代 桌面壳");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "用法: desktop [选项]");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "游戏:");
+    let _ = writeln!(
+        s,
+        "  (无参数)       开 {SCREEN_WIDTH}x{SCREEN_HEIGHT} 窗口，绘制 {}",
+        crate::modes::TALK_WIN
+    );
+    let _ = writeln!(s, "  --adv          开窗，跑真脚本并显示真台词（M3 整合模式）");
+    let _ = writeln!(s, "  --adv --script HASH");
+    let _ = writeln!(s, "                 指定脚本的容器 hash（十六进制）；默认取一份已知的");
+    let _ = writeln!(s, "  --adv --mode story|shipwalk|battle|cutscene");
+    let _ = writeln!(s, "                 游戏模式（默认 story）。不同模式显示不同的 UI 窗口集。");
+    let _ = writeln!(s, "                 story   = 对话框 + 立绘框");
+    let _ = writeln!(s, "                 shipwalk = 再加地点/时间 HUD（舰内游走）");
+    let _ = writeln!(s, "                 battle / cutscene = 窗口集尚未逆向，目前不显示任何常驻窗口");
+    let _ = writeln!(
+        s,
+        "  --slg-preview  真实战斗预览：MU101 对 MU201，按 Enter/左键开始，Esc/关窗退出；"
+    );
+    let _ = writeln!(
+        s,
+        "                 当前为 debug 注入任务的预览，不是完整原版默认局"
+    );
+    #[cfg(not(feature = "debug-tools"))]
+    {
+        let _ = writeln!(s, "                 （此构建不含预览：需要 debug-tools feature）");
+    }
+    let _ = writeln!(s);
+    let _ = writeln!(s, "显示（与具体模式无关，可配合任一开窗入口）：");
+    let _ = writeln!(s, "  --fullscreen   开窗即全屏（无边框、当前显示器）。");
+    let _ = writeln!(s, "                 逻辑分辨率不变，4:3 画面等比铺满并居中，左右留黑边；");
+    let _ = writeln!(s, "                 窗口模式下运行时也可按 F11 来回切换。");
+    let _ = writeln!(s, "  --logical-size WxH");
+    let _ = writeln!(
+        s,
+        "                 把**逻辑分辨率**换成 W×H（默认 {SCREEN_WIDTH}x{SCREEN_HEIGHT}）。"
+    );
+    let _ = writeln!(s, "                 给高清 / 超分 mod 用：换成 1280x960 后，所有按逻辑坐标");
+    let _ = writeln!(s, "                 画的元素仍然铺满同一块屏幕，但可以容纳 4 倍细节。");
+    let _ = writeln!(s, "                 ⚠ 贴图与布局表的尺寸要由 mod 自己换成新分辨率，");
+    let _ = writeln!(s, "                 这个开关只负责告诉渲染器「现在的坐标系有多大」。");
+    let _ = writeln!(s, "  --encoding <936|932>");
+    let _ = writeln!(
+        s,
+        "                 指定原版资源文本代码页（936=中文 / 932=日文，覆盖 GA_config.ini）。"
+    );
+    let _ = writeln!(s);
+    let _ = writeln!(s, "  -h, --help     显示本帮助");
+    s
 }
 
 /// 开发构建里追加调试节；发布构建里这一节**整节不存在**。
@@ -577,5 +640,90 @@ mod tests {
         // `print_help` 直接 println!，单测里抓不到 stdout，故这条只验证
         // `--help` 被识别成 Help；帮助文案由任务报告里贴的实际输出核对。
         assert_eq!(parse(&["--help"]).expect("应当解析成功").action, Action::Help);
+    }
+
+    // ---- docs/239：`--slg-preview` 顶层玩家入口（真实战斗预览） ----
+
+    /// `--slg-preview` 是顶层玩家动作：单独可用，可与通用显示/编码开关共存；不改已有入口语义。
+    #[test]
+    fn slg_preview_parses_as_top_level_game_action() {
+        assert_eq!(
+            parse(&["--slg-preview"]).expect("应当解析成功").action,
+            Action::SlgPreview
+        );
+        let cli = parse(&[
+            "--slg-preview",
+            "--fullscreen",
+            "--logical-size",
+            "1280x960",
+            "--encoding",
+            "936",
+        ])
+        .expect("--slg-preview 可与通用显示/编码开关共存");
+        assert_eq!(cli.action, Action::SlgPreview);
+        assert!(cli.fullscreen);
+        assert_eq!(cli.logical_size, Some((1280, 960)));
+        assert!(cli.encoding.is_some());
+        // 已有入口语义不变。
+        assert_eq!(parse(&["--adv"]).expect("应当解析成功").action, Action::Adv);
+        assert_eq!(parse(&[]).expect("应当解析成功").action, Action::Default);
+    }
+
+    /// `--slg-preview` 不能与 `--adv` / `--debug`（及其子命令）混用：给清晰用法错误，不 panic。
+    #[test]
+    fn slg_preview_conflicts_are_clear_errors() {
+        for args in [
+            vec!["--slg-preview", "--adv"],
+            vec!["--adv", "--slg-preview"],
+            vec!["--slg-preview", "--debug"],
+            vec!["--slg-preview", "--debug", "slg", "--payload", "0x0111"],
+            vec!["--debug", "slg", "--cam-script", "m2key", "--slg-preview"],
+        ] {
+            let err = parse(&args).expect_err("冲突组合应当报错");
+            assert!(
+                err.contains("--slg-preview"),
+                "冲突报错要点名 --slg-preview（{args:?}）：{err}"
+            );
+            let other = if args.contains(&"--adv") { "--adv" } else { "--debug" };
+            assert!(
+                err.contains(other),
+                "冲突报错要点名 {other}（{args:?}）：{err}"
+            );
+            assert!(
+                err.contains("--help") || err.contains("请单独运行"),
+                "冲突报错要给用法指引（{args:?}）：{err}"
+            );
+        }
+        // `--help` 仍优先于冲突（帮助永远要能打出来）。
+        assert_eq!(
+            parse(&["--slg-preview", "--adv", "--help"])
+                .expect("--help 应当优先")
+                .action,
+            Action::Help
+        );
+    }
+
+    /// `--help` 文案必须包含 `--slg-preview` 的玩家说明（诚实标注 debug 注入预览/非完整默认局）。
+    #[test]
+    fn help_text_describes_slg_preview() {
+        let text = help_text();
+        assert!(text.contains("--slg-preview"), "{text}");
+        assert!(
+            text.contains("真实战斗预览：MU101 对 MU201，按 Enter/左键开始，Esc/关窗退出"),
+            "{text}"
+        );
+        assert!(
+            text.contains("当前为 debug 注入任务的预览，不是完整原版默认局"),
+            "{text}"
+        );
+        assert!(
+            text.contains("--fullscreen") && text.contains("--logical-size"),
+            "原有帮助节不能丢：{text}"
+        );
+        assert!(text.contains("--adv"), "{text}");
+        #[cfg(not(feature = "debug-tools"))]
+        assert!(text.contains("此构建不含预览"), "{text}");
+        #[cfg(feature = "debug-tools")]
+        assert!(!text.contains("此构建不含预览"), "{text}");
     }
 }

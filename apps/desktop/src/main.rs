@@ -13,6 +13,7 @@
 //! |---|---|
 //! | `-h` / `--help` | [`cli::print_help`] |
 //! | `--adv`（±`--script` / `--mode`） | [`modes::adv::windowed_adv`] |
+//! | `--slg-preview` | [`modes::debug::slg::run_preview`]（真实战斗预览；**仅 debug-tools**，无 feature 构建打印「此构建不含预览」并失败） |
 //! | `--debug <子命令>` | [`modes::debug::run`]（**仅 debug-tools**） |
 //! | （无参数） | [`modes::plain::windowed`] |
 //!
@@ -124,12 +125,35 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Action::Adv => modes::adv::windowed_adv(cli.script.as_deref(), cli.mode),
+        // docs/239：顶层玩家入口 `--slg-preview`（真实战斗预览；不是 `--debug` 子命令）。
+        // 仅 debug-tools 有实现；无该 feature 的构建在 run_slg_preview() 里明确报「此构建不含预览」并失败。
+        Action::SlgPreview => run_slg_preview(),
         // 整个文件**唯一**的调试分派处：具体子命令怎么跑由 `modes::debug::run`
         // 决定，所以新增调试功能不需要在这一层加 cfg。
         #[cfg(feature = "debug-tools")]
         Action::Debug(cmd) => modes::debug::run(cmd),
         // 无参数启动 = 单窗口完整游戏（标题/子界面 → 新游戏或读档同窗无缝切入 ADV）。
         Action::Default => modes::title::windowed_game(cli.mode),
+    }
+}
+
+/// docs/239：`--slg-preview` 的编译期分派。
+///
+/// * 默认 release（含 `debug-tools`）→ [`modes::debug::slg::run_preview`]（复用 SLG 沙箱：640×480 真窗口，
+///   payload=0x0111、cam_script=`m2key`、auto=none 等待真实 Enter/左键、max_frames=200000、camera=cam1）；
+/// * 无 `debug-tools` 的构建 → 明确打印「此构建不含预览」并返回非零（不静默退回默认窗口）。
+fn run_slg_preview() -> ExitCode {
+    #[cfg(feature = "debug-tools")]
+    {
+        modes::debug::slg::run_preview()
+    }
+    #[cfg(not(feature = "debug-tools"))]
+    {
+        eprintln!(
+            "此构建不含预览（--slg-preview 需要 debug-tools feature；当前是不含调试功能的发布构建）。\n\
+             看可用开关：desktop --help"
+        );
+        ExitCode::FAILURE
     }
 }
 

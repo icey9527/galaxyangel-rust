@@ -875,6 +875,20 @@ fn auto_name(a: AutoInput) -> &'static str {
     }
 }
 
+/// 把 [`AutoInput`] 映射为自动注入的那**一次**输入事件；`None` = 不注入（`--slg-preview` 的
+/// `auto=none` 即此路径：等待真实窗口 Enter/左键事件经 `Sandbox::input` 转发给 `SlgScene::handle`）。
+fn auto_input_event(auto: AutoInput) -> Option<InputEvent> {
+    match auto {
+        AutoInput::Confirm => Some(InputEvent::Confirm),
+        AutoInput::Click => Some(InputEvent::Click {
+            x: 320.0,
+            y: 240.0,
+        }),
+        AutoInput::Esc => Some(InputEvent::Cancel),
+        AutoInput::None => None,
+    }
+}
+
 fn parse_payload(raw: &str) -> Result<u16, String> {
     let t = raw.trim();
     let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
@@ -936,8 +950,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" | "m2watch" | "m2battle" | "m2approach" | "m2gunfight" | "m2heavy" => low,
-            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/m2gunfight/m2heavy/none，拿到 {raw:?}")),
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" | "m2watch" | "m2battle" | "m2approach" | "m2gunfight" | "m2heavy" | "m2key" => low,
+            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/m2gunfight/m2heavy/m2key/none，拿到 {raw:?}")),
             }
         }
     };
@@ -1004,12 +1018,74 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "m2approach" => "m2approach",
         "m2gunfight" => "m2gunfight",
         "m2heavy" => "m2heavy",
+        "m2key" => "m2key",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/m2gunfight/m2heavy/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/m2gunfight/m2heavy/m2key/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
-    sandbox_run(payload, auto, expected, max_frames, camera, cam_script)
+    sandbox_run(payload, auto, expected, max_frames, camera, cam_script, false)
+}
+
+// ---------------------------------------------------------------------------
+// docs/239：顶层玩家入口 `--slg-preview`（真实战斗预览；复用同一 SLG 沙箱）
+// ---------------------------------------------------------------------------
+
+/// `--slg-preview` 的固定运行参数（docs/239）：payload=0x0111、cam_script=`m2key`（frame 3 注入
+/// M 键装载预览）、auto=none（**等待真实玩家 Enter/左键，不自动开打**）、expect=any、camera=cam1。
+const PREVIEW_PAYLOAD: u16 = 0x0111;
+const PREVIEW_MAX_FRAMES: u64 = 200_000;
+const PREVIEW_CAMERA: &str = "cam1";
+const PREVIEW_CAM_SCRIPT: &str = "m2key";
+
+/// 预览参数（纯函数，供单测断言「auto none 时预览不会自动开打」）。
+///
+/// `smoke=true` 仅对应环境变量 `GA_PREVIEW_AUTO_CONFIRM=1` 的自动化 smoke：复用既有
+/// `auto=confirm`（frame 4 注入一次 Confirm）+ `expect=gameover`，不写进用户帮助。
+fn preview_run_params(smoke: bool) -> (u16, AutoInput, Expected, u64, &'static str, &'static str) {
+    let (auto, expected) = if smoke {
+        (AutoInput::Confirm, Expected::GameOver)
+    } else {
+        (AutoInput::None, Expected::Any)
+    };
+    (
+        PREVIEW_PAYLOAD,
+        auto,
+        expected,
+        PREVIEW_MAX_FRAMES,
+        PREVIEW_CAMERA,
+        PREVIEW_CAM_SCRIPT,
+    )
+}
+
+/// docs/239：`--slg-preview` 入口（仅 debug-tools；面向玩家的真实战斗预览）。
+///
+/// 复用现有 [`sandbox_run`]（同一 640×480 真窗口 / GPU 渲染 / 真实 3D / 截图 / summary / 收尾）：
+/// * payload=0x0111、camera=cam1、cam_script=`m2key`：frame 3 由沙箱向真实 `SlgScene::handle`
+///   注入 `InputEvent::SlgKey(0x4D)`（M 键），走 `SlgScene::debug_preview_load_on_m` 正常输入入口，
+///   装载 `debug_m2heavy_setup()` + `debug_m2approach_view()`（WE200+WE202）；
+/// * auto=none / expect=any：之后**不注入任何输入**，等待玩家真实 Enter 或鼠标左键 → 窗口事件层
+///   转成 `InputEvent::Confirm` / `Click` → `SlgScene::handle` → `issue_all_attack` 开打；
+/// * Esc / 关窗退出：rt-gfx 的 `exit_on_escape(true)` 把 Esc 当作退出（发 `Quit` 并结束事件循环，
+///   **不会**把 `Cancel` 送给 SlgScene 误触发「不下令开打」）；没有 outcome 且未失败 = 正常退出（0）。
+/// * `GA_PREVIEW_AUTO_CONFIRM=1`（仅自动化 smoke，不写进用户帮助）：改用既有 auto=confirm /
+///   expect=gameover，由 frame 4 的自动 Confirm 跑完整场预览直到 GameOver。
+///
+/// 限制（诚实边界）：这是进入真实战斗引擎的**预览入口**；任务由 debug 注入（非原版默认局/非完整 1:1），
+/// 仅在默认 release（含 debug-tools feature）可用；无 debug-tools 的构建由 main.rs 打印「此构建不含预览」并失败。
+pub(crate) fn run_preview() -> ExitCode {
+    let smoke = std::env::var("GA_PREVIEW_AUTO_CONFIRM")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    let (payload, auto, expected, max_frames, camera, cam_script) = preview_run_params(smoke);
+    println!("[slg-preview] --slg-preview：真实战斗预览（640x480 真窗口；MU101 对 MU201；debug 注入任务/非原版默认局）");
+    println!("[slg-preview] 按 Enter 或鼠标左键开始；Esc 或关窗退出（Esc 直接退出，不会开打）");
+    if smoke {
+        println!("[slg-preview] GA_PREVIEW_AUTO_CONFIRM=1（仅自动化 smoke）：auto=confirm expect=gameover（frame 4 注入一次 Confirm）");
+    } else {
+        println!("[slg-preview] auto=none：等待真实玩家 Enter/鼠标左键；不自动 Confirm");
+    }
+    sandbox_run(payload, auto, expected, max_frames, camera, cam_script, true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1362,7 +1438,8 @@ impl Sandbox {
                     self.request_shot(renderer, name);
                 }
             }
-            "m2heavy" => {
+            "m2heavy" | "m2key" => {
+                // docs/239：`m2key` 复用 m2heavy 的 13 个时点/文件名/入队逻辑（入口不同：M 键装载）。
                 if let Some(shot) = self.m2heavy_queue.pop_front() {
                     let name = shot.file(self.payload);
                     println!("[slg-sandbox] m2heavy 额外截图 → {name}");
@@ -1374,15 +1451,7 @@ impl Sandbox {
     }
 
     fn auto_event(&self) -> Option<InputEvent> {
-        match self.auto {
-            AutoInput::Confirm => Some(InputEvent::Confirm),
-            AutoInput::Click => Some(InputEvent::Click {
-                x: 320.0,
-                y: 240.0,
-            }),
-            AutoInput::Esc => Some(InputEvent::Cancel),
-            AutoInput::None => None,
-        }
+        auto_input_event(self.auto)
     }
 
     fn start_result(&mut self, renderer: &mut Renderer) {
@@ -1626,6 +1695,21 @@ impl Sandbox {
                                 scene.debug_m2approach_view();
                             }
                         }
+                        "m2key" => {
+                            // docs/239：**不直接调用 debug_m2heavy_setup**；向真实 `SlgScene::handle`
+                            // 注入 M 键（SlgKey 0x4D），让 SlgScene 正常输入入口（awaiting_order +
+                            // payload==0x0111 + 尚未启用 debug_m2approach）装载 m2heavy 预览。
+                            // 之后仍由既有自动 Confirm（AUTO_INPUT_FRAME=4）照常走正常 Confirm 开打。
+                            // 仅 0x0111：其它 payload 不注入（M 在 SlgScene 里也只对 0x0111 生效）。
+                            if self.payload == 0x0111 {
+                                evs.push(InputEvent::SlgKey(0x4D));
+                            } else {
+                                println!(
+                                    "[slg-sandbox] cam-script m2key 仅支持 payload=0x0111（当前 0x{:04X}）→ 不注入 M 键；后续按默认局流程",
+                                    self.payload
+                                );
+                            }
+                        }
                         "m2gunfight" => {
                             // docs/234：真实移动子集 + WE200 普通机关炮实弹子集（仅 debug-tools / 仅 0x0111）。
                             // 与 m2approach 同样的 au 真值/真实骨架/枪口帧/motion/包围球初始化，但**无**
@@ -1859,7 +1943,8 @@ impl Sandbox {
                 // docs/237：`--cam-script m2heavy` 的 13 张额外关键时刻（真实任务状态/回转计数/
                 // WE202 LAUNCH/HIT/HP 降/最终击杀/oe050A 击毁爆炸；无 0x1002 bridge）。
                 // 放在既有 5 张与 m2gunfight 块之后：旧路线时序/图一字不变。
-                if self.cam_script == "m2heavy" {
+                if self.cam_script == "m2heavy" || self.cam_script == "m2key" {
+                    // docs/239：`m2key` 与 `m2heavy` 共用同一套 13 时点/队列/日志（入口不同）。
                     let snap = self
                         .scene
                         .as_ref()
@@ -2034,9 +2119,11 @@ impl Drop for Sandbox {
     }
 }
 
-fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u64, camera: &'static str, cam_script: &'static str) -> ExitCode {
+fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u64, camera: &'static str, cam_script: &'static str, preview: bool) -> ExitCode {
+    // docs/239：`preview=true` 仅由顶层 `--slg-preview`（run_preview）传入；`--debug slg` 恒 false。
+    let kind = if preview { "预览启动（--slg-preview）" } else { "启动" };
     println!(
-        "[slg-sandbox] 启动：payload=0x{payload:04X} auto={} expect={} max_frames={max_frames} camera={camera} cam_script={cam_script} shots={}",
+        "[slg-sandbox] {kind}：payload=0x{payload:04X} auto={} expect={} max_frames={max_frames} camera={camera} cam_script={cam_script} shots={}",
         auto_name(auto),
         expected.name(),
         crate::modes::shot_dir_from_env().map(|p| p.display().to_string()).unwrap_or_else(|| "(未设 GA_SHOT_DIR)".to_owned())
@@ -2047,7 +2134,16 @@ fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u6
     let frame_shared = Rc::clone(&shared);
 
     // 先把 `App` 建出来、拿句柄（回调闭包拿不到 `&mut App`）。
-    let app = App::new("GA - SLG sandbox", (640, 480));
+    //
+    // docs/239：显式 `exit_on_escape(true)`（与 rt-gfx 默认一致）：真实窗口里按 Esc 走 Quit 并结束
+    // 事件循环，**不会**把 `Cancel` 送给 `SlgScene::handle`（否则 awaiting_order 时 Esc 会「不下令开打」，
+    // 预览里就变成 Esc 误开打）。`--debug slg --auto esc` 仍是沙箱直接注入 Cancel 的独立测试路径。
+    let title = if preview {
+        "GA - SLG 真实战斗预览（Enter/左键开始；Esc/关窗退出）"
+    } else {
+        "GA - SLG sandbox"
+    };
+    let app = App::new(title, (640, 480)).exit_on_escape(true);
     let exiter = app.exit_handle();
 
     let app = app.on_ready(Box::new(move |_renderer: &mut Renderer| {
@@ -2124,6 +2220,15 @@ fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u6
     if let Err(e) = run_result {
         eprintln!("[slg-sandbox] FAIL: 窗口循环失败：{e}");
         return ExitCode::FAILURE;
+    }
+    // docs/239：`--slg-preview` 的玩家正常退出路径（auto=none 时 Esc / 关窗 → App 事件循环返回）。
+    // 没有 outcome 且未 failed（例如玩家在开打前退出）= 正常退出，返回成功而不是 FAIL；已打到 outcome
+    // 的（含 GA_PREVIEW_AUTO_CONFIRM=1 的 smoke）继续走下面的 verdict/PASS 逻辑。
+    if preview && outcome.is_none() && failed.is_none() {
+        println!(
+            "[slg-sandbox] 预览结束（玩家 Esc/关窗；未形成 outcome，属正常退出）：frames={frames} shots={shots}"
+        );
+        return ExitCode::SUCCESS;
     }
     if let Some(soa) = &result_soa {
         println!(
@@ -3214,6 +3319,69 @@ mod tests {
         for x in &due { done[x.index()] = true; }
         assert!(done.iter().all(|b| *b), "13 张全部到时：{done:?}");
         assert!(m2heavy_due(&done, Some(s)).is_empty(), "全部截过后不再触发");
+    }
+
+    // ---- docs/239：`--cam-script m2key`（frame 3 注入 M 键）与 `--slg-preview` 参数 ----
+
+    /// `m2key` 被 parse()/run() 的 cam-script 列表接受（大小写/空白归一），错误文案列出 m2key；
+    /// 旧脚本（含 m2heavy）仍解析为自身；不改变 `m2heavy` 的 13 张命名。
+    #[test]
+    fn m2key_cam_script_parses_and_keeps_old_scripts() {
+        for raw in ["m2key", "M2Key", "  M2KEY  "] {
+            let args: Vec<String> = ["--cam-script", raw].iter().map(|s| s.to_string()).collect();
+            match parse(&args).unwrap() {
+                DebugCmd::SlgSandbox { cam_script, .. } => assert_eq!(cam_script, "m2key"),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let bad: Vec<String> = ["--cam-script", "m2key2"].iter().map(|s| s.to_string()).collect();
+        let err = parse(&bad).unwrap_err();
+        assert!(err.contains("m2key") && err.contains("m2key2"), "错误文案应列 m2key：{err}");
+        // 旧脚本不被吞/不混用。
+        for (raw, want) in [
+            ("m2heavy", "m2heavy"),
+            ("m2gunfight", "m2gunfight"),
+            ("m2approach", "m2approach"),
+            ("m2watch", "m2watch"),
+            ("m2battle", "m2battle"),
+            ("none", "none"),
+        ] {
+            let args: Vec<String> = ["--cam-script", raw].iter().map(|s| s.to_string()).collect();
+            match parse(&args).unwrap() {
+                DebugCmd::SlgSandbox { cam_script, .. } => assert_eq!(cam_script, want),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        // m2key 复用 m2heavy 的 13 张额外截图命名（既有 5 张 + 13 张 = 18 张不变）。
+        assert_eq!(M2HeavyShot::COUNT, 13);
+        assert_eq!(M2HeavyShot::Start.file(0x0111), "slg_0111_m2heavy_01_start.png");
+        assert_eq!(M2HeavyShot::Finished.file(0x0111), "slg_0111_m2heavy_13_finished.png");
+        assert!(!M2HeavyShot::Start.file(0x0111).contains("m2key"));
+    }
+
+    /// `--slg-preview` 的固定参数：payload=0x0111、cam_script=`m2key`、auto=none（不自动开打）、
+    /// expect=any、max_frames=200000、camera=cam1；只有 smoke 开关才复用 auto=confirm/expect=gameover。
+    #[test]
+    fn preview_run_params_wait_for_real_player_and_use_m2key() {
+        let (payload, auto, expected, max_frames, camera, cam_script) = preview_run_params(false);
+        assert_eq!(payload, 0x0111);
+        assert_eq!(auto, AutoInput::None, "预览默认 auto=none：不得自动 Confirm 开打");
+        assert_eq!(expected, Expected::Any);
+        assert_eq!(max_frames, 200_000);
+        assert_eq!(camera, "cam1");
+        assert_eq!(cam_script, "m2key", "预览复用 m2key（frame 3 注入 M 键走真实 handle）");
+        // smoke 仅由 GA_PREVIEW_AUTO_CONFIRM=1 触发：复用既有 auto=confirm / expect=gameover。
+        let (p2, a2, e2, _, c2, s2) = preview_run_params(true);
+        assert_eq!((p2, c2, s2), (0x0111, "cam1", "m2key"));
+        assert_eq!(a2, AutoInput::Confirm);
+        assert_eq!(e2, Expected::GameOver);
+        // 默认参数确实不自动发事件（AutoInput::None → auto_input_event()==None）。
+        assert!(
+            auto_input_event(auto).is_none(),
+            "auto=none 不得注入任何事件（预览不会自动开打）"
+        );
+        assert_eq!(auto_input_event(AutoInput::Confirm), Some(InputEvent::Confirm));
+        assert_eq!(auto_name(auto), "none");
     }
 
 }

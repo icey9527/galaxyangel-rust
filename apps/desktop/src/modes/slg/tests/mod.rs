@@ -4170,3 +4170,169 @@ fn m2heavy_real_run_we200_we202_kill_mu201_with_real_counts_and_fuel() {
     let _ = (kill_hp_before, kill_formula_before, first_hit_hp_drop, we202_target_dead_after_kill, killfx_finish_age, transitions);
     let _ = we202_target_dead_after_kill;
 }
+
+// ============================================================================
+// 16. docs/239：M 键（SlgKey 0x4D）真实战斗预览装载入口（仅 debug-tools）
+// ============================================================================
+
+/// 未按 M：默认 0x0111 的等待态/Confirm/全军攻击路径完全不变（不启用任何 debug 路线）。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn default_0111_without_m_stays_default_waiting_confirm_path() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert!(scene.awaiting_order());
+    assert!(scene.debug_m2approach_snapshot().is_none(), "未按 M 不得启用任何 debug 路线");
+    assert!(!scene.m2heavy_demo_enabled());
+    assert!(!scene.m2gunfight_demo_enabled());
+    // 不按 M、等 60 帧：等待态保持冻结（frame=0），没有任何自动开打/装载。
+    for _ in 0..60 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert!(scene.awaiting_order(), "等待态不得自动开打");
+    assert_eq!(scene.frame_count(), 0, "等待态 tick 必须冻结");
+    assert!(scene.debug_m2approach_snapshot().is_none());
+    assert!(!scene.logs().iter().any(|l| l.contains("真实战斗预览已装载")));
+    // 其它键（相机 C 切机位）不影响等待态，也不触发预览。
+    scene.handle(InputEvent::SlgKey(0x43));
+    assert!(scene.awaiting_order());
+    assert!(scene.debug_m2approach_snapshot().is_none());
+    // 正常 Confirm 走默认 M1 全军攻击（不是 m2heavy）。
+    scene.handle(InputEvent::Confirm);
+    assert!(!scene.awaiting_order());
+    assert!(scene.debug_m2approach_snapshot().is_none(), "Confirm 不得装载预览（必须由 M 键触发）");
+    assert!(scene.logs().iter().any(|l| l.contains("全军攻击")), "默认 Confirm 应仍下令全军攻击");
+    let (outcome, frames) = run_until_outcome(&mut scene, 5000);
+    assert_eq!(outcome, Some(SlgOutcome::Advance), "默认 0x0111 应仍为 Advance");
+    assert_eq!(scene.living().1, 0, "默认 M1 占位局仍全歼 13 EF");
+    assert!(scene.debug_m2approach_snapshot().is_none(), "默认局结束后也不得出现 debug 路线");
+    assert!(!scene.m2heavy_demo_enabled());
+    println!("[m-key-default-test] frames={frames} outcome={outcome:?}");
+}
+
+/// M 键（SlgKey 0x4D）在 awaiting_order + 0x0111 + 尚未启用 debug_m2approach 时：
+/// 走正常输入入口装载 m2heavy 预览（WE200+WE202），仍 awaiting；重复按 M 不重复 setup；
+/// 等 60 帧不自动开打；随后正常 Confirm 才启动引擎并跑出与 m2heavy 相同的规则结果。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn m_key_loads_real_battle_preview_once_waits_for_confirm_and_runs_m2heavy() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert!(scene.awaiting_order());
+    scene.handle(InputEvent::SlgKey(0x4D));
+    assert!(scene.awaiting_order(), "M 只装载预览，不得自动开打（仍 awaiting_order）");
+    let snap = scene.debug_m2approach_snapshot().expect("M 应装载 m2heavy 预览");
+    assert!(snap.heavy && snap.gunfight, "M → debug_m2heavy_setup（heavy+gunfight）");
+    assert!(snap.we200_enabled && snap.we202_enabled, "WE200+WE202 都应启用");
+    assert_eq!((snap.frames, snap.bridge_calls, snap.beam_shots), (0, 0, 0));
+    assert!(scene.m2heavy_demo_enabled());
+    let prompt = "真实战斗预览已装载（WE200+WE202，debug 注入任务/非原版默认局）；按 Enter 或鼠标左键开始；M 只装载一次";
+    let logs = scene.logs();
+    assert_eq!(logs.iter().filter(|l| l.contains(prompt)).count(), 1, "M 装载提示（push_log）应恰好 1 条");
+    assert_eq!(logs.iter().filter(|l| l.contains("[SLG-DEMO] m2heavy：")).count(), 1, "setup 横幅恰好 1 条");
+    assert_eq!(logs.iter().filter(|l| l.contains("[SLG-WE202] setup：")).count(), 1, "WE202 setup 恰好 1 条");
+    // 重复按 M（含 Shift+M 0x804D）：不重复 setup / 不重复日志 / 不推进任务。
+    scene.handle(InputEvent::SlgKey(0x4D));
+    scene.handle(InputEvent::SlgKey(0x4D));
+    scene.handle(InputEvent::SlgKey(0x804D));
+    assert!(scene.awaiting_order());
+    let logs = scene.logs();
+    assert_eq!(logs.iter().filter(|l| l.contains(prompt)).count(), 1, "重复 M 不得重复装载提示");
+    assert_eq!(logs.iter().filter(|l| l.contains("[SLG-DEMO] m2heavy：")).count(), 1, "重复 M 不得重复 setup");
+    assert_eq!(logs.iter().filter(|l| l.contains("[SLG-WE202] setup：")).count(), 1, "重复 M 不得重复 WE202 setup");
+    assert_eq!(scene.debug_m2approach_snapshot().unwrap().frames, 0, "重复 M 不得推进任务");
+    // 装载后不确认：60 帧仍 awaiting 且任务未动（预览的 auto=none 即此路径）。
+    for _ in 0..60 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert!(scene.awaiting_order(), "M 后必须等 Enter/左键 Confirm 才开打");
+    assert_eq!(scene.frame_count(), 0, "未确认前 tick 冻结");
+    assert_eq!(scene.unit("MU201").unwrap().hp, 30000, "未确认前不得扣血");
+    assert_eq!(scene.debug_m2approach_snapshot().unwrap().frames, 0);
+    // 正常 Confirm 才启动 m2heavy 引擎并跑完整局。
+    scene.handle(InputEvent::Confirm);
+    assert!(!scene.awaiting_order());
+    let (outcome, frames) = run_until_outcome(&mut scene, 12000);
+    assert_eq!(outcome, Some(SlgOutcome::GameOver), "m2heavy 预览确认后应到 GameOver");
+    let snap = scene.debug_m2approach_snapshot().expect("m2heavy snapshot at end");
+    assert!(snap.heavy);
+    assert_eq!((snap.we200_would_fire, snap.we200_shots_spawned, snap.we200_hits), (86, 86, 82));
+    assert_eq!((snap.we200_total_damage, snap.we200_formula_damage_total), (25800, 25830));
+    assert_eq!((snap.we202_would_fire, snap.we202_shots_spawned, snap.we202_hits), (1, 1, 1));
+    assert_eq!((snap.we202_total_damage, snap.we202_formula_damage_total), (4200, 4200));
+    assert_eq!(snap.target_hp, 0);
+    assert_eq!(snap.we200_killed_by, Some("WE200"));
+    assert_eq!(snap.owner_fuel, 9149);
+    assert_eq!((snap.bridge_calls, snap.bridge_fired, snap.beam_shots), (0, false, 0));
+    println!(
+        "[m-key-m2heavy-test] frames={frames} outcome={outcome:?} hp={} fuel={} we200(would={},fired={},hits={},dmg={},formula={}) we202(would={},fired={},hits={},dmg={},formula={}) killer={:?}",
+        snap.target_hp, snap.owner_fuel,
+        snap.we200_would_fire, snap.we200_shots_spawned, snap.we200_hits,
+        snap.we200_total_damage, snap.we200_formula_damage_total,
+        snap.we202_would_fire, snap.we202_shots_spawned, snap.we202_hits,
+        snap.we202_total_damage, snap.we202_formula_damage_total,
+        snap.we200_killed_by,
+    );
+}
+
+/// M 键只在 awaiting_order + payload==0x0111 + 尚未启用 debug_m2approach 时生效：
+/// 非 0x0111 不触发；已 Confirm 开打后不触发；Esc/Cancel 的既有等待态语义不变。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn m_key_does_not_trigger_for_other_payloads_or_after_battle_started() {
+    // 非 0x0111：M 键无效。
+    let Some(mut s121) = start_real(0x0121) else {
+        return;
+    };
+    assert!(s121.awaiting_order());
+    s121.handle(InputEvent::SlgKey(0x4D));
+    assert!(s121.awaiting_order(), "0x0121 的 M 键不得开打");
+    assert!(s121.debug_m2approach_snapshot().is_none(), "0x0121 不得启用 m2heavy 预览");
+    assert!(!s121.m2heavy_demo_enabled());
+    assert!(!s121.logs().iter().any(|l| l.contains("真实战斗预览已装载")), "0x0121 不得打印装载提示");
+    // 0x0111 已 Confirm 开打后再按 M：不得装载/不得改变默认局任何单位状态。
+    let Some(mut s111) = start_real(0x0111) else {
+        return;
+    };
+    s111.handle(InputEvent::Confirm);
+    assert!(!s111.awaiting_order());
+    let before: Vec<(String, i64, u8)> = s111.units().iter().map(|u| (u.mu_id.clone(), u.hp, u.order)).collect();
+    s111.handle(InputEvent::SlgKey(0x4D));
+    assert!(s111.debug_m2approach_snapshot().is_none(), "已开打后 M 不得装载预览");
+    assert!(!s111.m2heavy_demo_enabled());
+    assert!(!s111.logs().iter().any(|l| l.contains("真实战斗预览已装载")));
+    let after: Vec<(String, i64, u8)> = s111.units().iter().map(|u| (u.mu_id.clone(), u.hp, u.order)).collect();
+    assert_eq!(before, after, "已开打后 M 不得改任何单位状态");
+    // Esc/Cancel 的既有等待态语义不变：仍是不下令开打（可看 GameOver 占位），不会装载预览。
+    let Some(mut s_esc) = start_real(0x0111) else {
+        return;
+    };
+    s_esc.handle(InputEvent::Cancel);
+    assert!(!s_esc.awaiting_order(), "Esc/Cancel 仍走既有不下令开打语义（默认局不变）");
+    assert!(s_esc.debug_m2approach_snapshot().is_none());
+}
+
+/// M 装载后，鼠标左键（正常 `InputEvent::Click`，非相机手柄/非 HUD 控制条）同样能开始 m2heavy 预览。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn m_key_preview_accepts_normal_left_click_to_start() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.handle(InputEvent::SlgKey(0x4D));
+    assert!(scene.awaiting_order(), "M 装载后仍等待");
+    assert!(scene.debug_m2approach_snapshot().is_some_and(|s| s.heavy && s.gunfight));
+    // 正常左键 Click（画面中央，非相机手柄 270..370/434..471、非底条折叠区）→ 开打。
+    scene.handle(InputEvent::Click { x: 320.0, y: 240.0 });
+    assert!(!scene.awaiting_order(), "M 装载后鼠标左键 Click 应走正常开打路径");
+    assert!(scene.m2heavy_demo_enabled(), "左键开打后仍是 m2heavy 路线");
+    let snap = scene.debug_m2approach_snapshot().expect("m2heavy snapshot");
+    assert!(snap.heavy && snap.gunfight && snap.we200_enabled && snap.we202_enabled);
+    let logs = scene.logs().join("\n");
+    assert!(logs.contains("收到确认"), "issue_all_attack 的 debug 确认日志应出现：{logs}");
+    scene.tick(1.0 / 60.0);
+    let snap = scene.debug_m2approach_snapshot().unwrap();
+    assert!(snap.frames >= 1, "开打后第一 tick 应推进 489E50 任务：frames={}", snap.frames);
+}
