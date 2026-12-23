@@ -87,8 +87,9 @@ target\release\desktop.exe --slg-preview
 2. **正常 ADV 里的 M 键端到端**：本轮代码有独立真机 smoke（`--slg-preview`）和真实数据 SlgScene 单测，
    但“标题读档→ADV→SLG 等待态按 M”的整条正常路径尚未在无人值守真机上完整跑通（人工鼠标可做，但按用户要求已停止桌面自动化）；
    命令行自测请优先用 `--slg-preview` / `--debug slg --cam-script m2key`。
-3. **没有音效**：正常 `AdvScene` 还没接 SLG 音效泵（`drain_sfx_events` 只在 debug 沙箱消费），预览在正常剧情里静音；
-   方案见 docs/242 §5/§6。
+3. ~~**没有音效**~~：已由 [docs/243](243-正常AdvScene的SLG音效泵-方案S1-共享tick计划与懒加载.md) 接入——正常 `AdvScene`
+   每帧 `tick → take_outcome → drain_sfx_events → pump_slg_sfx → apply_slg_outcome`；本文件成文时（docs/241）预览静音，
+   现状以 docs/243 为准。
 4. 预览命中仍是包围球近似；导弹制导/目标偏移/无 AOE 等近似同 docs/237/238。
 5. 相机：预览与旧调试路线共用自动跟拍，用户相机输入会被覆盖；返回时恢复快照相机。
 6. `--no-default-features` 发布构建没有预览/真实引擎（沿用 docs/239 的边界）。
