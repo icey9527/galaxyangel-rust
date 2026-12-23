@@ -43,7 +43,9 @@ target\release\desktop.exe --slg-preview
 - 兼容性：预览/预览返回只存在于默认 release（含 debug-tools feature）。显式 `--no-default-features` 构建：
   `--slg-preview` 打印“此构建不含预览”并 exit 1；M 键分支编译为空臂。
 
-## 3. 真机结果（`target\release\desktop.exe`，2026-12-22 13:55:56，10,537,984 B，SHA256 `D855E0CDE2CBA4CB…`）
+## 3. 真机结果（最终 `target\release\desktop.exe`，2026-12-23 22:39:03，10,537,984 B，SHA256 `1D5F26AE8743F1E4…`）
+
+> 开发中间构建 2026-12-22 13:55:56（`D855E0CD…`）与最终构建同尺寸、同行为；下表日志/截图在最终构建上复跑一致。
 
 ### 3.1 独立 `--slg-preview` 自动 smoke（`GA_PREVIEW_AUTO_CONFIRM=1`）
 
