@@ -334,7 +334,7 @@ fn blit_rat_quad(c: &mut Canvas, rat: &super::hud::HudRat, q: &rt_rat_scene::Sce
 /// 雷达/消息窗/UnitStatus/pgured(.rat) 等（见 hud.rs 顶部）。
 /// 左上角仅保留一个半透明 **M1 占位规则护栏小标签**（明确「M1 占位规则 · 真实 HUD 首帧部分 · 非 1:1」
 /// + AW/EF 存活数 + Enter/Esc 提示）；不是原版 HUD 元素，真实 HUD 齐备且 M2 规则接管后删除。
-fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<&SystemFont>) -> Canvas {
+pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<&SystemFont>) -> Canvas {
     let mut c = Canvas::filled(W, H, [0, 0, 0, 0]);
     let mut layers: Vec<(u32, u32, i32, i32, &super::hud::HudTex)> = Vec::new();
     let mut seq = 0u32;
@@ -531,37 +531,86 @@ fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<
     }
 
     // ---- M1 占位规则护栏小标签（非原版 HUD）----
-    fill_rect(&mut c, 2, 2, 410, 54, premul([10, 14, 24], 185));
-    if let Some(fb) = font_body {
-        draw_text(&mut c, fb, 6, 4, "M1 占位规则 · 真实 HUD 首帧部分 · 非 1:1", C_DIM, 400);
-        let (aw_alive, ef_alive) = scene.living();
-        let code = scene.last_code();
-        let status = if scene.awaiting_order() {
-            "等待指令".to_owned()
-        } else if let Some(code) = code {
-            format!("code={code} {}", if code <= 5 { "（胜）" } else { "（负）" })
-        } else {
-            format!("进行中 f={}", scene.frame_count())
-        };
-        draw_text(
-            &mut c,
-            fb,
-            6,
-            22,
-            &format!(
-                "AW {aw_alive}/{}  EF {ef_alive}/{}  {status}",
-                scene.aw_total(),
-                scene.ef_total()
-            ),
-            C_TEXT,
-            400,
-        );
-        let hint = if scene.awaiting_order() {
-            "Enter/左键 全军攻击开打 · Esc 不下令（M1 占位）"
-        } else {
-            "Enter/左键 全军攻击（M1 占位规则）"
-        };
-        draw_text(&mut c, fb, 6, 38, hint, C_HINT, 400);
+    // docs/241：玩家真实战斗预览（M 键 / `--slg-preview` / m2key；preview_demo_enabled）时，
+    // 复用本护栏的样式/位置改为干净、诚实的预览提示（“真实战斗预览/单舰子集/非原版完整战斗/
+    // 不结算原版胜负”），**不**显示任何 `[SLG-DEMO]` debug 横幅或动态 debug 行（下方
+    // `debug_m2approach_hud_line()` 对 preview 返回 None）。未按 M 的默认局与旧调试路线
+    // （preview=false）继续走原分支，像素/文本逐字节不变。
+    if scene.preview_demo_enabled() {
+        // 4 行短提示（SystemFont 15px 实际 CJK 宽约 19px → 每行 ≤ ~440px，全部落在 512px 面板内、
+        // 不遮右侧时间）；面板高 72（y=2..74），不占旧 debug 横幅的 y=58..174 区域。
+        fill_rect(&mut c, 2, 2, 512, 72, premul([10, 14, 24], 185));
+        if let Some(fb) = font_body {
+            draw_text(
+                &mut c,
+                fb,
+                6,
+                4,
+                "真实战斗预览 · MU101 对 MU201（单舰子集）",
+                C_HINT,
+                400,
+            );
+            draw_text(
+                &mut c,
+                fb,
+                6,
+                20,
+                "WE200+WE202 真实实弹 · 非原版完整战斗/非默认局",
+                C_DIM,
+                400,
+            );
+            let u201 = scene.unit("MU201").map(|u| (u.hp, u.max_hp)).unwrap_or((0, 0));
+            // 状态行：预览结束/等待/进行中。**不显示** code/胜/负/outcome（预览不结算原版胜负）。
+            let status = if scene.preview_finished() {
+                "预览结束：MU201 被击毁（不结算原版胜负）".to_owned()
+            } else if scene.awaiting_order() {
+                "等待指令 · Enter/左键 开始预览".to_owned()
+            } else {
+                format!("预览中 f={} · MU201 HP {}/{}", scene.frame_count(), u201.0, u201.1)
+            };
+            draw_text(&mut c, fb, 6, 36, &status, C_TEXT, 400);
+            let hint = if scene.preview_finished() {
+                "按 Backspace 或 Enter 返回 M1 等待 · 不回写剧情"
+            } else if scene.awaiting_order() {
+                "按 Backspace 取消并返回 M1 等待 · 不结算原版胜负"
+            } else {
+                "按 Backspace 结束预览并返回 M1 等待 · 不结算胜负"
+            };
+            draw_text(&mut c, fb, 6, 52, hint, C_HINT, 400);
+        }
+    } else {
+        fill_rect(&mut c, 2, 2, 410, 54, premul([10, 14, 24], 185));
+        if let Some(fb) = font_body {
+            draw_text(&mut c, fb, 6, 4, "M1 占位规则 · 真实 HUD 首帧部分 · 非 1:1", C_DIM, 400);
+            let (aw_alive, ef_alive) = scene.living();
+            let code = scene.last_code();
+            let status = if scene.awaiting_order() {
+                "等待指令".to_owned()
+            } else if let Some(code) = code {
+                format!("code={code} {}", if code <= 5 { "（胜）" } else { "（负）" })
+            } else {
+                format!("进行中 f={}", scene.frame_count())
+            };
+            draw_text(
+                &mut c,
+                fb,
+                6,
+                22,
+                &format!(
+                    "AW {aw_alive}/{}  EF {ef_alive}/{}  {status}",
+                    scene.aw_total(),
+                    scene.ef_total()
+                ),
+                C_TEXT,
+                400,
+            );
+            let hint = if scene.awaiting_order() {
+                "Enter/左键 全军攻击开打 · Esc 不下令（M1 占位）"
+            } else {
+                "Enter/左键 全军攻击（M1 占位规则）"
+            };
+            draw_text(&mut c, fb, 6, 38, hint, C_HINT, 400);
+        }
     }
     // docs/227/230（仅 debug-tools `--cam-script m2approach`）：画面横幅。未启用该脚本时
     // `debug_m2approach_hud_line()` 恒 None → 这里一像素都不画（默认局 HUD 逐字节不变）。

@@ -605,6 +605,15 @@ struct M2ApproachDemo {
     /// docs/237：true = `--cam-script m2heavy`（m2gunfight 基础 + 槽3 WE202 中型导弹；无 0x1002 bridge）。
     /// 只有 `debug_m2heavy_setup` 设置；旧 m2gunfight 恒 false（旧数值/日志/截图逐字节不变）。
     heavy: bool,
+    /// docs/241：**玩家主动进入的真实战斗预览**（M 键 / `--slg-preview` / `m2key`）为 true；
+    /// 旧调试路线 `debug_m2approach_setup` / `debug_m2gunfight_setup` / `debug_m2heavy_setup` 恒 false。
+    /// 只由这个独立状态决定“预览皮肤 / 不压 MU103 / 不进入 M1 judge-finalize / 可返回”，
+    /// **不**用 heavy/gunfight 推断（旧 m2heavy 仍是 debug 横幅 + 夹具 + GameOver）。
+    preview: bool,
+    /// docs/241：仅 preview=true：MU201 已被真实武器击毁且击毁爆炸演出（3.0s）播完后置 true；
+    /// 表示“真实战斗预览结束”，**不是** M1 判定/outcome（last_code/win/outcome 保持 None）。
+    /// 结束帧冻结等待玩家 Backspace（或 Enter/左键）返回 M1 等待；standalone 等待 Esc/关窗退出。
+    preview_finished: bool,
     owner_idx: usize,
     target_idx: usize,
     /// MU101 的 UN1002 运动状态（47DBB0/47E0B0/47E170/455C20/47EAA0 子集；`slg::r#move`）。
@@ -794,6 +803,51 @@ pub(crate) struct M2ApproachSnapshot {
     pub we202_fx_first_hit_frame: Option<u64>,
     /// docs/237：击毁爆炸触发时的真实 killer（WE200/WE202；未触发 None）。
     pub kill_fx_killer: Option<&'static str>,
+}
+
+/// docs/241（仅 debug-tools）：进入真实战斗预览前对**会被预览 setup/step 改动的全部 M1 状态**
+/// 拍的快照。返回时原样恢复 → `awaiting_order=true`，之后 Enter/左键 仍走默认 M1 占位到
+/// Advance/Result 与写回，数值与“从未按过 M”的默认局一致（只有日志多一条返回提示）。
+///
+/// 3D 侧另存：MU101/MU201 的世界矩阵（预览中 MU101 被真实移动子集写、MU201 阵亡后不绘制）
+/// 与相机两套 rig + active（预览取景每 tick 覆写）。`rebuild_camera` 由 rig 重算 eye/target/camera。
+#[cfg(feature = "debug-tools")]
+#[derive(Clone)]
+struct PreviewSnapshot {
+    units: Vec<M1Unit>,
+    timer: f32,
+    frame: u64,
+    battle_elapsed: f32,
+    dt_ring: [f32; DT_RING_LEN],
+    dt_ring_idx: usize,
+    smooth_dt: f32,
+    low_dt_flag: bool,
+    last_code: Option<u8>,
+    win: Option<bool>,
+    code_frame: Option<u64>,
+    finish_elapsed: f32,
+    outcome: Option<SlgOutcome>,
+    finished: bool,
+    outcome_taken: bool,
+    victory_write: Option<SlgVictoryWrite>,
+    shots_fired_aw: u32,
+    shots_fired_ef: u32,
+    ef_destroyed_by_aw: u32,
+    aw_lost: u32,
+    log: VecDeque<String>,
+    log_seq: u64,
+    awaiting_order: bool,
+    sfx_events: VecDeque<SlgSfxEvent>,
+    fx_draws_seen: usize,
+    fx_we200_draws_seen: usize,
+    fx_we202_draws_seen: usize,
+    fx_we202_mesh_draws_seen: usize,
+    fx_kill_draws_seen: usize,
+    /// `SlgReal3d::debug_unit_world_rows` 的 4×4 行主序世界矩阵（MU101 会被移动子集覆写）。
+    owner_world: Option<[f32; 16]>,
+    target_world: Option<[f32; 16]>,
+    /// `SlgReal3d::debug_camera_snapshot`（cam1/cam2 rig + cam2_active；无真实 3D 时 None）。
+    camera: Option<super::real3d::SlgCameraSnapshot>,
 }
 
 /// docs/227（仅 debug-tools）：F 与 (target−P) 方向的夹角（弧度；日志/快照用）。
@@ -1315,6 +1369,10 @@ pub(crate) struct SlgScene {
     /// 默认局/其它脚本恒 None → 旧 M1 占位行为逐字不变。
     #[cfg(feature = "debug-tools")]
     debug_m2approach: Option<M2ApproachDemo>,
+    /// docs/241（仅 debug-tools）：玩家真实战斗预览（M 键装载）进入前的 M1 状态快照；
+    /// 返回（Backspace / 预览结束后 Enter·左键）时恢复并清空。默认局/旧调试路线恒 None。
+    #[cfg(feature = "debug-tools")]
+    preview_snapshot: Option<PreviewSnapshot>,
     /// 真实 0x1002 音效事件队列（仅 debug-tools；纯数据、不依赖 audio；由
     /// [`Self::drain_sfx_events`] 取走）。M1 占位 / 未开火 / 正式构建恒为空。
     #[cfg(feature = "debug-tools")]
@@ -1635,6 +1693,8 @@ impl SlgScene {
             #[cfg(feature = "debug-tools")]
             debug_m2approach: None,
             #[cfg(feature = "debug-tools")]
+            preview_snapshot: None,
+            #[cfg(feature = "debug-tools")]
             sfx_events: VecDeque::new(),
         };
         let (aw_alive, ef_alive) = scene.living();
@@ -1696,6 +1756,25 @@ impl SlgScene {
         if dt.is_finite() && dt > 0.0 {
             self.hud_rat_elapsed_ms += dt * 1000.0;
         }
+        // docs/241（仅 debug-tools）：玩家真实战斗预览的独立状态。preview=true 时：
+        // ① MU201 击毁 + 爆炸演出 3.0s 后 `preview_finished` → 冻结结束帧等玩家返回/退出；
+        // ② 战斗计时照走（step_units 内的真实移动/实弹/爆炸依赖 battle_elapsed），但**不**
+        //    扣 M1 900s 计时、**不**走 M1 judge/finalize → 永不产生 last_code/outcome/GameOver。
+        // 默认局与旧调试路线（preview=false）走下面原有分支，逐字不变。
+        #[cfg(feature = "debug-tools")]
+        let preview_active = self.debug_m2approach.as_ref().is_some_and(|d| d.preview);
+        #[cfg(feature = "debug-tools")]
+        let preview_done = self
+            .debug_m2approach
+            .as_ref()
+            .is_some_and(|d| d.preview && d.preview_finished);
+        #[cfg(not(feature = "debug-tools"))]
+        let preview_active = false;
+        #[cfg(not(feature = "debug-tools"))]
+        let preview_done = false;
+        if preview_done {
+            return;
+        }
         // **M1 开发占位（真机反馈修正，docs/177 §4.6）**：等玩家第一条指令期间完全冻结：
         // 不采样 dt、不推进单位/计时/收尾、frame 保持 0（`busy()` 仍为 true，宿主的帧循环
         // 与 `sprites()` 照常运行以显示等待提示）。收到指令后下面才开始原有步进。
@@ -1730,6 +1809,8 @@ impl SlgScene {
         if self.last_code.is_none() {
             self.battle_elapsed += v;
             self.step_units(v);
+            // docs/241：preview 时冻结 M1 计时并跳过 M1 judge（预览不结算原版胜负、不会 900s 超时判负）。
+            if !preview_active {
             // `if (!ctx+8856) ctx+64 -= v184`；`<0→0; >5999→5999`。
             self.timer = (self.timer - v).clamp(0.0, TIMER_MAX_SECONDS);
             if let Some(code) = self.judge() {
@@ -1761,10 +1842,11 @@ impl SlgScene {
                     self.table_name, self.battle_elapsed, self.frame
                 );
             }
+            }
         }
 
         // step 8：ctx+428 += v184；>0.6f → 形成结果（原版紧接着 sub_42E020(1)）。
-        if self.last_code.is_some() {
+        if self.last_code.is_some() && !preview_active {
             self.finish_elapsed += v;
             if self.finish_elapsed > FINISH_WAIT_SECONDS {
                 self.finalize();
@@ -2506,6 +2588,16 @@ impl SlgScene {
             InputEvent::SlgKey(vk) => self.handle_slg_key(vk),
             InputEvent::Confirm => {
                 self.cam_click_suppressed = false;
+                // docs/241：预览装载/进行中不落 M1 全军攻击；预览结束帧的 Enter = 返回 M1 等待。
+                // 注意：预览已装载但仍 awaiting_order 时，Enter 仍是“确认开打”（走 issue_all_attack
+                // 的 debug_m2approach 分支，只启动预览任务不下 M1 全军攻击令）。
+                #[cfg(feature = "debug-tools")]
+                if self.debug_preview_active() && !self.awaiting_order {
+                    if self.debug_preview_is_finished() {
+                        self.debug_preview_return("Enter（预览结束）");
+                    }
+                    return;
+                }
                 self.awaiting_order = false;
                 self.issue_all_attack();
             }
@@ -2515,11 +2607,26 @@ impl SlgScene {
                 } else if self.hud_console_click(x, y) {
                     // docs/204：底部细条点击只折叠/展开 HUD 控制台，不当作开打指令。
                 } else {
+                    // docs/241：预览装载/进行中左键不落 M1 开打；预览结束帧的左键 = 返回 M1 等待。
+                    #[cfg(feature = "debug-tools")]
+                    if self.debug_preview_active() && !self.awaiting_order {
+                        if self.debug_preview_is_finished() {
+                            self.debug_preview_return("Click（预览结束）");
+                        }
+                        return;
+                    }
                     self.awaiting_order = false;
                     self.issue_all_attack();
                 }
             }
             InputEvent::Cancel => {
+                // docs/241：**不**把 Esc 当作预览返回键（standalone 的 Esc 由窗口层直接退出；
+                // normal SlgScene 的 Esc 在未装载预览时保持原 Cancel 语义）。预览已装载时
+                // Cancel 若仍走「不下令开打」会与 debug_m2approach 抢占 tick → 这里只忽略。
+                #[cfg(feature = "debug-tools")]
+                if self.debug_preview_active() {
+                    return;
+                }
                 if self.awaiting_order {
                     self.awaiting_order = false;
                     println!(
@@ -2579,6 +2686,15 @@ impl SlgScene {
     /// Enter/左键正常 Confirm 开打；重复按 M 不重复 setup。未按 M 的默认局/旧路线不变。
     fn handle_slg_key(&mut self, vk: u16) {
         match vk & 0x7FFF {
+            0x08 => {
+                // docs/241（仅 debug-tools）：Backspace = 结束真实战斗预览并返回 M1 等待
+                // （装载后/进行中/结束帧均可；未装载预览时 no-op）。不是原版指令键；normal
+                // SlgScene 的 Esc 语义不变，standalone 的 Esc 仍由窗口层直接退出。
+                #[cfg(feature = "debug-tools")]
+                if self.debug_preview_active() {
+                    self.debug_preview_return("Backspace");
+                }
+            }
             0x43 => {
                 self.toggle_camera("C");
             }
@@ -2610,13 +2726,191 @@ impl SlgScene {
         if !self.awaiting_order || self.payload != 0x0111 || self.debug_m2approach.is_some() {
             return;
         }
-        self.debug_m2heavy_setup();
+        // docs/241：先确保真实 3D 已存在（若此前未加载则按默认 loader 惰性加载），再对
+        // **所有会被预览 setup/step 改动的 M1 状态 + 3D 世界矩阵 + 相机 rig** 拍快照。
+        // setup 不改相机/3D 世界；view 才覆写相机 → 快照在 setup+view 之前。
+        self.ensure_real3d();
+        let (owner_world, target_world, camera) = match self.real3d.as_ref() {
+            Some(r3d) => (
+                r3d.debug_unit_world_rows(M2APPROACH_OWNER),
+                r3d.debug_unit_world_rows(M2APPROACH_TARGET),
+                r3d.debug_camera_snapshot(),
+            ),
+            None => (None, None, None),
+        };
+        let snapshot = PreviewSnapshot {
+            units: self.units.clone(),
+            timer: self.timer,
+            frame: self.frame,
+            battle_elapsed: self.battle_elapsed,
+            dt_ring: self.dt_ring,
+            dt_ring_idx: self.dt_ring_idx,
+            smooth_dt: self.smooth_dt,
+            low_dt_flag: self.low_dt_flag,
+            last_code: self.last_code,
+            win: self.win,
+            code_frame: self.code_frame,
+            finish_elapsed: self.finish_elapsed,
+            outcome: self.outcome,
+            finished: self.finished,
+            outcome_taken: self.outcome_taken,
+            victory_write: self.victory_write.clone(),
+            shots_fired_aw: self.shots_fired_aw,
+            shots_fired_ef: self.shots_fired_ef,
+            ef_destroyed_by_aw: self.ef_destroyed_by_aw,
+            aw_lost: self.aw_lost,
+            log: self.log.clone(),
+            log_seq: self.log_seq,
+            awaiting_order: self.awaiting_order,
+            sfx_events: self.sfx_events.clone(),
+            fx_draws_seen: self.fx_draws_seen,
+            fx_we200_draws_seen: self.fx_we200_draws_seen,
+            fx_we202_draws_seen: self.fx_we202_draws_seen,
+            fx_we202_mesh_draws_seen: self.fx_we202_mesh_draws_seen,
+            fx_kill_draws_seen: self.fx_kill_draws_seen,
+            owner_world,
+            target_world,
+            camera,
+        };
+        // 只有玩家入口以 preview=true 调 setup；旧调试路线仍走 debug_m2heavy_setup()（preview=false）。
+        self.debug_m2heavy_preview_setup();
         self.debug_m2approach_view();
-        if self.m2heavy_demo_enabled() {
-            let line = "真实战斗预览已装载（WE200+WE202，debug 注入任务/非原版默认局）；按 Enter 或鼠标左键开始；M 只装载一次".to_owned();
+        if self.debug_preview_active() {
+            self.preview_snapshot = Some(snapshot);
+            let line = "真实战斗预览已装载：MU101 对 MU201（WE200+WE202 单舰子集，非原版完整战斗）；按 Enter/左键 开始 · Backspace 取消并返回 M1 等待 · 预览不结算原版胜负/不回写剧情".to_owned();
             println!("[SLG] {line}");
             self.push_log(line);
         }
+    }
+
+    /// docs/241（仅 debug-tools）：当前是否处于玩家真实战斗预览态（`preview=true`）。
+    #[cfg(feature = "debug-tools")]
+    fn debug_preview_active(&self) -> bool {
+        self.debug_m2approach.as_ref().is_some_and(|d| d.preview)
+    }
+
+    /// docs/241（仅 debug-tools）：预览是否已自然结束（MU201 击毁 + 爆炸演出播完；不是 M1 outcome）。
+    #[cfg(feature = "debug-tools")]
+    fn debug_preview_is_finished(&self) -> bool {
+        self.debug_m2approach
+            .as_ref()
+            .is_some_and(|d| d.preview && d.preview_finished)
+    }
+
+    /// docs/241（仅 debug-tools）：当前展示的路线是否为玩家真实战斗预览（HUD 皮肤/沙箱用）。
+    #[cfg(feature = "debug-tools")]
+    pub fn preview_demo_enabled(&self) -> bool {
+        self.debug_preview_active()
+    }
+
+    /// docs/241（仅 debug-tools）：预览是否已自然结束（standalone `--slg-preview` 结束判定用）。
+    #[cfg(feature = "debug-tools")]
+    pub fn preview_finished(&self) -> bool {
+        self.debug_preview_is_finished()
+    }
+
+    /// 无 debug-tools 构建：不存在真实战斗预览路线，恒 false（HUD render 调用同一 API）。
+    #[cfg(not(feature = "debug-tools"))]
+    pub fn preview_demo_enabled(&self) -> bool {
+        false
+    }
+
+    /// 无 debug-tools 构建：不存在真实战斗预览路线，恒 false。
+    #[cfg(not(feature = "debug-tools"))]
+    pub fn preview_finished(&self) -> bool {
+        false
+    }
+
+    /// docs/241（仅 debug-tools）：退出真实战斗预览（Backspace 任意时刻 / 预览结束帧 Enter·左键）：
+    /// 恢复进入预览前的全部 M1 状态 + 3D 世界矩阵/相机 rig → `awaiting_order=true` 的正常等待，
+    /// 清 `debug_m2approach`/`preview_snapshot` 与相关 finisher 状态；之后 Enter/左键 仍走默认 M1
+    /// 占位（all-attack → judge → finalize → Advance/Result → victory_write）。预览期间冻结 M1
+    /// 计时/judge，所以不会产生 last_code/outcome/GameOver，也不会回写剧情。
+    ///
+    /// 只允许在 preview=true 时调用；旧调试路线（preview=false）的夹具/GameOver 语义不受影响。
+    #[cfg(feature = "debug-tools")]
+    fn debug_preview_return(&mut self, via: &str) {
+        if !self.debug_preview_active() {
+            return;
+        }
+        let Some(snap) = self.preview_snapshot.take() else {
+            // 理论上装载成功一定有快照；缺失时至少退出预览路线回等待，并如实记录（不伪造恢复）。
+            self.debug_m2approach = None;
+            self.awaiting_order = true;
+            self.tex_sig.clear();
+            let line = format!(
+                "[SLG-PREVIEW] 预览返回（{via}）：缺少进入预览前的快照，仅退出预览路线并回到 awaiting_order=true（其余数值未恢复）"
+            );
+            println!("[SLG] {line}");
+            self.push_log(line);
+            return;
+        };
+        let preview_frames = self.debug_m2approach.as_ref().map_or(0, |d| d.frames);
+        let was_finished = self
+            .debug_m2approach
+            .as_ref()
+            .is_some_and(|d| d.preview_finished);
+        // 恢复全部 M1 状态（逐字段与进入预览前一致）。
+        self.units = snap.units;
+        self.timer = snap.timer;
+        self.frame = snap.frame;
+        self.battle_elapsed = snap.battle_elapsed;
+        self.dt_ring = snap.dt_ring;
+        self.dt_ring_idx = snap.dt_ring_idx;
+        self.smooth_dt = snap.smooth_dt;
+        self.low_dt_flag = snap.low_dt_flag;
+        self.last_code = snap.last_code;
+        self.win = snap.win;
+        self.code_frame = snap.code_frame;
+        self.finish_elapsed = snap.finish_elapsed;
+        self.outcome = snap.outcome;
+        self.finished = snap.finished;
+        self.outcome_taken = snap.outcome_taken;
+        self.victory_write = snap.victory_write;
+        self.shots_fired_aw = snap.shots_fired_aw;
+        self.shots_fired_ef = snap.shots_fired_ef;
+        self.ef_destroyed_by_aw = snap.ef_destroyed_by_aw;
+        self.aw_lost = snap.aw_lost;
+        self.log = snap.log;
+        self.log_seq = snap.log_seq;
+        self.awaiting_order = snap.awaiting_order;
+        self.sfx_events = snap.sfx_events;
+        self.fx_draws_seen = snap.fx_draws_seen;
+        self.fx_we200_draws_seen = snap.fx_we200_draws_seen;
+        self.fx_we202_draws_seen = snap.fx_we202_draws_seen;
+        self.fx_we202_mesh_draws_seen = snap.fx_we202_mesh_draws_seen;
+        self.fx_kill_draws_seen = snap.fx_kill_draws_seen;
+        // 3D：MU101/MU201 真实世界矩阵恢复；相机两套 rig + active 恢复后重建相机（eye/target/camera）。
+        if let Some(r3d) = self.real3d.as_mut() {
+            if let Some(w) = snap.owner_world {
+                let _ = r3d.debug_restore_unit_world_rows(M2APPROACH_OWNER, &w);
+            }
+            if let Some(w) = snap.target_world {
+                let _ = r3d.debug_restore_unit_world_rows(M2APPROACH_TARGET, &w);
+            }
+            if let Some(cam) = snap.camera {
+                r3d.debug_restore_camera(cam);
+            }
+        }
+        // 预览结束后离开：清空预览路线（含 finisher/weapon 状态）；相机拖动/按键抑制复位。
+        self.debug_m2approach = None;
+        self.cam_drag = None;
+        self.cam_click_suppressed = false;
+        // HUD：签名含 preview 状态；再显式清一次缓存签名，保证下一帧立刻重绘回 M1 等待皮肤。
+        self.tex_sig.clear();
+        let line = format!(
+            "[SLG-PREVIEW] 预览返回（{via}）：已恢复进入预览前的 M1 状态 → awaiting_order={} frame={} timer={:.3}s battle_elapsed={:.3}s last_code={:?} outcome={:?}；debug_m2approach=None；预览帧数={preview_frames} preview_finished={was_finished}；MU103 hp={} alive={}；按 Enter/左键 仍走默认 M1 占位（不结算原版胜负）",
+            self.awaiting_order,
+            self.frame,
+            self.timer,
+            self.battle_elapsed,
+            self.last_code,
+            self.outcome,
+            self.unit("MU103").map_or(-1, |u| u.hp),
+            self.unit("MU103").is_some_and(|u| u.alive),
+        );
+        println!("[SLG] {line}");
+        self.push_log(line);
     }
 
     /// docs/189/206：cam1↔cam2 切换（`sub_42DA20(ctx,0)`）。`C` 键（0x43）与控制台 `pgcbt02/02f`
@@ -3794,7 +4088,7 @@ pub fn debug_rat_sp_full(&mut self) {
     /// 其它单位保持默认/静止（本 debug 路线不进入 M1 占位开火/伤害）。
     #[cfg(feature = "debug-tools")]
     pub fn debug_m2approach_setup(&mut self) {
-        self.debug_m2approach_setup_impl(false, false);
+        self.debug_m2approach_setup_impl(false, false, false);
     }
 
     /// docs/234（仅 debug-tools，仅 0x0111）：`--cam-script m2gunfight` 规则层夹具。
@@ -3803,7 +4097,7 @@ pub fn debug_rat_sp_full(&mut self) {
     /// state2→0→1→2 回转多次再攻。旧 `debug_m2approach_setup` 的行为/日志/截图时点完全不变。
     #[cfg(feature = "debug-tools")]
     pub fn debug_m2gunfight_setup(&mut self) {
-        self.debug_m2approach_setup_impl(true, false);
+        self.debug_m2approach_setup_impl(true, false, false);
     }
 
     /// docs/237（仅 debug-tools，仅 0x0111）：`--cam-script m2heavy` 规则层夹具。
@@ -3812,15 +4106,39 @@ pub fn debug_rat_sp_full(&mut self) {
     /// 旧 `m2gunfight` / `m2approach` 完全不受影响（独立 `heavy` 标志）。
     #[cfg(feature = "debug-tools")]
     pub fn debug_m2heavy_setup(&mut self) {
-        self.debug_m2approach_setup_impl(true, true);
+        self.debug_m2approach_setup_impl(true, true, false);
+    }
+
+    /// docs/241（仅 debug-tools，仅 0x0111）：**玩家真实战斗预览**的规则层入口（preview=true）。
+    /// 仅由 `debug_preview_load_on_m`（M 键 / `--slg-preview` / `--cam-script m2key`）调用：
+    /// 同一套真实移动子集 + WE200 槽0 机关炮 + WE202 槽3 导弹 + 击毁 oe050A 爆炸；区别只在
+    /// `M2ApproachDemo.preview=true` → 预览皮肤（不画 debug 横幅）/不压 MU103/不进入 M1
+    /// judge·finalize·outcome/可返回 M1 等待。旧 `debug_m2heavy_setup()` 仍恒 preview=false。
+    #[cfg(feature = "debug-tools")]
+    pub fn debug_m2heavy_preview_setup(&mut self) {
+        self.debug_m2approach_setup_impl(true, true, true);
     }
 
     #[cfg(feature = "debug-tools")]
-    fn debug_m2approach_setup_impl(&mut self, gunfight: bool, heavy: bool) {
+    fn debug_m2approach_setup_impl(&mut self, gunfight: bool, heavy: bool, preview: bool) {
         use super::r#move::{MotionUnitState, MoveTask};
-        let route = if heavy { "m2heavy" } else if gunfight { "m2gunfight" } else { "m2approach" };
+        // docs/241：route 仅用于日志文本；preview 路线的日志明确标 preview（不影响旧路线文本）。
+        let route = if preview {
+            "preview"
+        } else if heavy {
+            "m2heavy"
+        } else if gunfight {
+            "m2gunfight"
+        } else {
+            "m2approach"
+        };
         if self.debug_m2approach.is_some() {
             println!("[SLG-DEMO] {route} 已设置，跳过重复 setup");
+            return;
+        }
+        if preview && self.preview_snapshot.is_some() {
+            // 理论上不可能（preview_snapshot 只在装载成功后 Some，return 时清空/None 才可再装载）。
+            println!("[SLG-PREVIEW] preview 已在预览态，跳过重复 setup");
             return;
         }
         if self.payload != 0x0111 {
@@ -3909,7 +4227,12 @@ pub fn debug_rat_sp_full(&mut self) {
         let target_class = self.units[target_idx].class_code.clone();
         let spec = unit.spec;
         let f = unit.forward();
-        let banner = if heavy {
+        let banner = if preview {
+            "[SLG-PREVIEW] 真实战斗预览（玩家主动进入；非原版完整战斗/非默认局）：MU101 对 MU201 单舰子集——真实 489E50 移动回转 + WE200 槽0 机关炮 + WE202 槽3 中型导弹实弹 + 击毁 oe050A 爆炸；\
+             无 0x1002 特殊束；省略避碰(47CBA0)/路径(433440)/自动索敌全分支/CShot 几何（线段-包围球近似）；\
+             MU201 真实 HP→0 后不压 MU103、不进入 M1 judge/finalize/outcome（不结算原版胜负、不回写剧情）；击毁爆炸演完（3.0s）后预览结束，Backspace 可随时返回 M1 等待"
+                .to_owned()
+        } else if heavy {
             "[SLG-DEMO] m2heavy：真实移动子集+WE200槽0机关炮+WE202槽3中型导弹实弹（debug注入任务；无0x1002桥；非默认局/非完整1:1；省略47CBA0避碰/433440路径/完整478690自动索敌/CShot几何，包围球近似）；\
              MU101 真实 489E50 回转循环（state2 飞离≥4000→state0 47DBB0 Normal 减速转向→<4000→state1 47DBB0 Spare→<800→state2 47E0B0 加速攻击，可多轮）；\
              WE200=槽0 机关炮（不变：would_fire→扣5燃料/0.15冷却→2000弹速/3500射程→315伤害/发；oe150A01/oe080A01..03+SE38/SE60）；\
@@ -4141,6 +4464,8 @@ pub fn debug_rat_sp_full(&mut self) {
         self.debug_m2approach = Some(M2ApproachDemo {
             gunfight,
             heavy,
+            preview,
+            preview_finished: false,
             owner_idx,
             target_idx,
             unit,
@@ -4185,6 +4510,7 @@ pub fn debug_rat_sp_full(&mut self) {
     #[cfg(feature = "debug-tools")]
     pub fn debug_m2approach_view(&mut self) {
         let route = match self.debug_m2approach.as_ref() {
+            Some(d) if d.preview => "preview",
             Some(d) if d.gunfight => "m2gunfight",
             _ => "m2approach",
         };
@@ -4247,7 +4573,17 @@ pub fn debug_rat_sp_full(&mut self) {
         let target_idx = demo.target_idx;
         let gunfight = demo.gunfight;
         let heavy = demo.heavy;
-        let route = if heavy { "m2heavy" } else if gunfight { "m2gunfight" } else { "m2approach" };
+        // docs/241：preview 路线的日志标签用 "preview"（只影响文案；旧路线保持原文）。
+        let preview = demo.preview;
+        let route = if preview {
+            "preview"
+        } else if heavy {
+            "m2heavy"
+        } else if gunfight {
+            "m2gunfight"
+        } else {
+            "m2approach"
+        };
         // 0x1002 切片可能扣过燃料（两笔 800）→ 以 M1Unit.fuel 为准读回；47EAA0 再按 #118=15/1000 扣油。
         demo.unit.fuel = self.units[owner_idx].fuel;
         demo.frames += 1;
@@ -5560,9 +5896,40 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                 }
             }
         }
+        // docs/241：preview=true → **绝不**执行压 MU103 的 debug 收尾夹具、**绝不**进入 M1
+        // judge/finalize/outcome。MU201 真实 HP→0 且击毁 oe050A 爆炸演出（3.0s > 2.41s 总寿命）
+        // 播完后，只置独立的 `preview_finished`（预览结束，不是原版胜负）。
+        if demo.preview {
+            if !demo.preview_finished {
+                let since_death = demo
+                    .target_died_at
+                    .map(|t| self.battle_elapsed - t)
+                    .unwrap_or(-1.0);
+                if since_death >= M2GUNFIGHT_FINISH_DELAY {
+                    demo.preview_finished = true;
+                    let t = self.battle_elapsed;
+                    let killer = demo
+                        .weapon
+                        .as_ref()
+                        .and_then(|w| w.killed_by)
+                        .unwrap_or("WE200/WE202");
+                    let u201 = &self.units[target_idx];
+                    let (u103_hp, u103_alive) = self
+                        .units
+                        .iter()
+                        .find(|u| u.mu_id == "MU103")
+                        .map_or((-1, false), |u| (u.hp, u.alive));
+                    let line = format!(
+                        "[SLG-PREVIEW t={:.2}s f={}] 真实战斗预览结束：MU201 被击毁（WE200/WE202真实子集；不结算原版胜负）｜killer={killer} MU201 hp={} alive={}；MU103 hp={} alive={}（未被夹具改动）；last_code=None win=None outcome=None；不进入 M1 judge/finalize；按 Backspace 或 Enter/左键 返回 M1 等待",
+                        t, demo.frames, u201.hp, u201.alive, u103_hp, u103_alive
+                    );
+                    println!("[SLG] {line}");
+                    self.push_log(line);
+                }
+            }
         // 收尾夹具（仅 debug 演示；不改默认局）：目标阵亡后等爆炸演完（或安全上限）→ 把受保护单位
         // MU103 置阵亡，让既有 M1 占位 judge 自然判 code 7 → GameOver，给本 debug 路线确定 outcome。
-        if !demo.finish_done {
+        } else if !demo.finish_done {
             let since_death = demo
                 .target_died_at
                 .map(|t| self.battle_elapsed - t)
@@ -6043,6 +6410,12 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
     #[cfg(feature = "debug-tools")]
     pub(crate) fn debug_m2approach_hud_line(&self) -> Option<String> {
         let d = self.debug_m2approach.as_ref()?;
+        // docs/241：玩家真实战斗预览**不**画旧 debug 横幅/动态状态行（render.rs 的
+        // `if let Some(line)` 整块因此跳过；preview 皮肤由 build_real_hud 的预览护栏标签负责）。
+        // 旧调试路线（preview=false，含 m2heavy/m2gunfight/m2approach）逐字不变。
+        if d.preview {
+            return None;
+        }
         if d.gunfight {
             let w = d.weapon.as_ref();
             if d.heavy {
@@ -6642,7 +7015,12 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                 None => false,
             };
             if first {
-                let line = if self.debug_m2approach.as_ref().is_some_and(|d| d.gunfight) {
+                let line = if self.debug_m2approach.as_ref().is_some_and(|d| d.preview) {
+                    // docs/241：玩家真实战斗预览开始（不打印旧 debug 演示文案；不改旧路线日志）。
+                    "真实战斗预览开始（收到确认）：MU101 对 MU201（WE200+WE202 单舰子集，非原版完整战斗）→ 真实移动/实弹/击毁爆炸；\
+                     不进入 M1 占位开火/judge/finalize/outcome；按 Backspace 可随时结束预览并返回 M1 等待；预览不结算原版胜负、不回写剧情"
+                        .to_owned()
+                } else if self.debug_m2approach.as_ref().is_some_and(|d| d.gunfight) {
                     "[SLG-DEMO] m2gunfight：收到确认（auto confirm）→ debug 注入的 489E50 任务启动（MU101→MU201，状态0 APPROACH，task+8 起算）；\
                      WE200 槽0 普通机关炮实弹子集仅在状态1/2驱动；**无 0x1002 bridge**（绝不调用 step_beam_unit）；\
                      不给其它单位下攻击令、不进入 M1 占位开火/伤害（其余单位保持默认/静止）；非默认局、非完整 1:1"
@@ -7088,6 +7466,16 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
         super::render::build(self, self.font_body.as_ref(), self.font_title.as_ref())
     }
 
+    /// docs/241：无 GPU 自测入口——构建真实 HUD 叠层画布（真实 `SLGF_32` 贴图；含预览皮肤 vs
+    /// 旧 debug 横幅的像素级对比）。返回 `(canvas, 是否加载到正文字体)`；HUD 资源不可用 → None。
+    #[cfg(all(test, feature = "debug-tools"))]
+    pub(crate) fn real_hud_canvas_for_test(&mut self) -> Option<(fmt_font::Canvas, bool)> {
+        self.ensure_fonts();
+        let hud = super::hud::SlgHud::load_default().ok()?;
+        let canvas = super::render::build_real_hud(self, &hud, self.font_body.as_ref());
+        Some((canvas, self.font_body.is_some()))
+    }
+
     #[cfg(test)]
     pub(crate) fn last_canvas_for_test(&self) -> Option<&fmt_font::Canvas> {
         self.last_canvas.as_ref()
@@ -7145,6 +7533,21 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
             self.aw_total,
             self.ef_total,
             self.finished
+        );
+        // docs/241：HUD 皮肤/文字缓存签名必须含 preview 状态（以及 preview_finished），否则
+        // 按 M 装载/预览结束时 awaiting/frame/units 可能未变 → 旧画布不重绘，debug 横幅或
+        // 旧等待文案会残留在屏幕上。默认局/旧路线的像素不变（只是缓存键多了常量字段）。
+        #[cfg(feature = "debug-tools")]
+        let (preview, preview_done) = self
+            .debug_m2approach
+            .as_ref()
+            .map_or((false, false), |d| (d.preview, d.preview_finished));
+        #[cfg(not(feature = "debug-tools"))]
+        let (preview, preview_done) = (false, false);
+        let _ = write!(
+            s,
+            ";preview={};preview_done={}",
+            preview as u8, preview_done as u8
         );
         for u in &self.units {
             let _ = write!(

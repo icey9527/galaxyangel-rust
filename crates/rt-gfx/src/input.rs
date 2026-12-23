@@ -553,6 +553,10 @@ pub fn to_game_coords(px: f32, py: f32, viewport_w: u32, viewport_h: u32) -> Opt
 /// [`apply_modifiers`] 写入高 bit 0x8000）。
 pub fn slg_key_vk(code: KeyCode) -> Option<u16> {
     Some(match code {
+        // docs/241：SLG 战斗原始键新增 Backspace(0x08) —— 仅用于玩家真实战斗预览的
+        // “结束预览并返回 M1 等待”。不是原版 ADV/map 语义键（Released 仍无事件），
+        // 也不改变任何既有键映射。
+        KeyCode::Backspace => 0x08,
         KeyCode::KeyC => 0x43,
         KeyCode::Numpad2 => 0x62,
         KeyCode::Numpad4 => 0x64,
@@ -1627,17 +1631,36 @@ mod tests {
         );
     }
 
-    /// 退格：原版没有任何证据，所以不认。
+    /// 退格：docs/241 起仅作为 SLG 战斗原始键（Pressed → SlgKey(0x08)，用于退出真实战斗预览）；
+    /// 原版 ADV/map 语义表没有它 → Released 仍无事件、不产生任何 ADV/map 事件。
     #[test]
-    fn backspace_is_not_mapped() {
+    fn backspace_is_only_an_slg_raw_key() {
         assert_eq!(
             key_to_input(
                 PhysicalKey::Code(KeyCode::Backspace),
                 ElementState::Pressed,
                 false
             ),
+            Some(InputEvent::SlgKey(0x08)),
+            "Backspace 只在 Pressed 发 SLG 原始键 0x08（docs/241 预览返回）"
+        );
+        assert_eq!(
+            key_to_input(
+                PhysicalKey::Code(KeyCode::Backspace),
+                ElementState::Released,
+                false
+            ),
             None,
-            "退格在原版 sub_4239D0 的分支里不存在（0x08 的 102 处命中全是结构体大小）"
+            "退格在原版 ADV/map 语义表（sub_4239D0）里不存在 → Released 仍无事件"
+        );
+        assert_eq!(
+            key_to_input(
+                PhysicalKey::Code(KeyCode::Backspace),
+                ElementState::Pressed,
+                true
+            ),
+            None,
+            "Backspace 自动重复被丢弃（只认首次按下）"
         );
     }
 

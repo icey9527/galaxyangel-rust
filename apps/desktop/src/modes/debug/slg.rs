@@ -1040,11 +1040,13 @@ const PREVIEW_CAM_SCRIPT: &str = "m2key";
 
 /// 预览参数（纯函数，供单测断言「auto none 时预览不会自动开打」）。
 ///
-/// `smoke=true` 仅对应环境变量 `GA_PREVIEW_AUTO_CONFIRM=1` 的自动化 smoke：复用既有
-/// `auto=confirm`（frame 4 注入一次 Confirm）+ `expect=gameover`，不写进用户帮助。
+/// docs/241：预览**不形成 M1 outcome**（无 GameOver/Advance），因此 expect 恒为 `any`（旧
+/// `expect=gameover` 仅属于旧调试路线 `m2heavy` 等）。`smoke=true` 仅对应环境变量
+/// `GA_PREVIEW_AUTO_CONFIRM=1` 的自动化 smoke：用既有 `auto=confirm`（frame 4 注入一次
+/// Confirm）跑完整场真实子集预览直到自然结束，不写进用户帮助。
 fn preview_run_params(smoke: bool) -> (u16, AutoInput, Expected, u64, &'static str, &'static str) {
     let (auto, expected) = if smoke {
-        (AutoInput::Confirm, Expected::GameOver)
+        (AutoInput::Confirm, Expected::Any)
     } else {
         (AutoInput::None, Expected::Any)
     };
@@ -1066,10 +1068,15 @@ fn preview_run_params(smoke: bool) -> (u16, AutoInput, Expected, u64, &'static s
 ///   装载 `debug_m2heavy_setup()` + `debug_m2approach_view()`（WE200+WE202）；
 /// * auto=none / expect=any：之后**不注入任何输入**，等待玩家真实 Enter 或鼠标左键 → 窗口事件层
 ///   转成 `InputEvent::Confirm` / `Click` → `SlgScene::handle` → `issue_all_attack` 开打；
+/// * Backspace（SlgKey 0x08）：预览中随时结束预览并返回 M1 等待（仍在本独立沙箱场景内；
+///   可再次按 M 装载，或 Esc/关窗退出）；预览自然结束后按 Backspace/Enter/左键 同样返回等待。
 /// * Esc / 关窗退出：rt-gfx 的 `exit_on_escape(true)` 把 Esc 当作退出（发 `Quit` 并结束事件循环，
 ///   **不会**把 `Cancel` 送给 SlgScene 误触发「不下令开打」）；没有 outcome 且未失败 = 正常退出（0）。
-/// * `GA_PREVIEW_AUTO_CONFIRM=1`（仅自动化 smoke，不写进用户帮助）：改用既有 auto=confirm /
-///   expect=gameover，由 frame 4 的自动 Confirm 跑完整场预览直到 GameOver。
+/// * 预览自然结束（MU201 被真实 WE200/WE202 击毁 + 击毁爆炸播完 3.0s → `preview_finished=true`）：
+///   打印 `[slg-preview] PREVIEW ENDED: MU201 destroyed ... MU103 alive ... outcome=None`，
+///   成功退出 0（**不是** PASS outcome=GameOver）；手动模式保持结束帧显示，Esc/关窗退出 0。
+/// * `GA_PREVIEW_AUTO_CONFIRM=1`（仅自动化 smoke，不写进用户帮助）：用既有 auto=confirm 由
+///   frame 4 的自动 Confirm 跑完整场预览，自然结束后自动结束退出 0。
 ///
 /// 限制（诚实边界）：这是进入真实战斗引擎的**预览入口**；任务由 debug 注入（非原版默认局/非完整 1:1），
 /// 仅在默认 release（含 debug-tools feature）可用；无 debug-tools 的构建由 main.rs 打印「此构建不含预览」并失败。
@@ -1078,10 +1085,11 @@ pub(crate) fn run_preview() -> ExitCode {
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
     let (payload, auto, expected, max_frames, camera, cam_script) = preview_run_params(smoke);
-    println!("[slg-preview] --slg-preview：真实战斗预览（640x480 真窗口；MU101 对 MU201；debug 注入任务/非原版默认局）");
-    println!("[slg-preview] 按 Enter 或鼠标左键开始；Esc 或关窗退出（Esc 直接退出，不会开打）");
+    println!("[slg-preview] --slg-preview：真实战斗预览（640x480 真窗口；MU101 对 MU201；WE200+WE202 单舰子集，非原版完整战斗/非默认局）");
+    println!("[slg-preview] 按 Enter 或鼠标左键开始；预览中按 Backspace 结束预览并返回等待；Esc 或关窗退出（Esc 直接退出，不会开打）");
+    println!("[slg-preview] 预览结束 = MU201 被真实子集击毁 + 击毁爆炸播完（不压 MU103、不进入 M1 judge/finalize；outcome=None 属预期，不是失败）");
     if smoke {
-        println!("[slg-preview] GA_PREVIEW_AUTO_CONFIRM=1（仅自动化 smoke）：auto=confirm expect=gameover（frame 4 注入一次 Confirm）");
+        println!("[slg-preview] GA_PREVIEW_AUTO_CONFIRM=1（仅自动化 smoke）：auto=confirm（frame 4 注入一次 Confirm）→ 跑完整场预览直到自然结束");
     } else {
         println!("[slg-preview] auto=none：等待真实玩家 Enter/鼠标左键；不自动 Confirm");
     }
@@ -1167,6 +1175,11 @@ struct Sandbox {
     m2heavy_done: [bool; M2HeavyShot::COUNT],
     /// docs/237：`m2heavy` 额外截图队列（`pending_shot` 占用时在此等待，不丢图、不改既有图时序）。
     m2heavy_queue: VecDeque<M2HeavyShot>,
+    /// docs/241：真实战斗预览（`--slg-preview` / `--cam-script m2key`，payload 0x0111）自然结束
+    /// 检测/结束提示/结束截图状态。旧调试路线恒 false。
+    preview_end_seen: bool,
+    preview_end_shot_pending: bool,
+    preview_end_shot_requested: bool,
     phase: Phase,
     scene: Option<SlgScene>,
     /// 真实 0x1002 战斗音效（SE21 命中音 / SE20 静默日志）：**首次 drain 到真实事件时才打开**；
@@ -1229,6 +1242,9 @@ impl Sandbox {
             m2gunfight_queue: VecDeque::new(),
             m2heavy_done: [false; M2HeavyShot::COUNT],
             m2heavy_queue: VecDeque::new(),
+            preview_end_seen: false,
+            preview_end_shot_pending: false,
+            preview_end_shot_requested: false,
             phase: Phase::Slg,
             scene: None,
             sfx: None,
@@ -1283,6 +1299,9 @@ impl Sandbox {
             m2gunfight_queue: VecDeque::new(),
             m2heavy_done: [false; M2HeavyShot::COUNT],
             m2heavy_queue: VecDeque::new(),
+            preview_end_seen: false,
+            preview_end_shot_pending: false,
+            preview_end_shot_requested: false,
             phase: Phase::Done,
             scene: None,
             sfx: None,
@@ -1452,6 +1471,12 @@ impl Sandbox {
 
     fn auto_event(&self) -> Option<InputEvent> {
         auto_input_event(self.auto)
+    }
+
+    /// docs/241：本沙箱路线是否走**玩家真实战斗预览**（`--slg-preview` 与 `--cam-script m2key`
+    /// 都经 frame 3 的 M 键进入 preview=true；仅 0x0111）。旧 `m2heavy` 等路线恒 false。
+    fn is_preview_route(&self) -> bool {
+        self.payload == 0x0111 && self.cam_script == "m2key"
     }
 
     fn start_result(&mut self, renderer: &mut Renderer) {
@@ -1972,6 +1997,42 @@ impl Sandbox {
                     }
                     self.extra_pump(renderer);
                 }
+                // docs/241：玩家真实战斗预览（`--slg-preview` / `m2key`）自然结束检测。MU201 被
+                // 真实 WE200/WE202 击毁且击毁 oe050A 爆炸播完 3.0s → SlgScene `preview_finished=true`
+                // 冻结结束帧（**不产生** last_code/outcome/finished）。打印诚实结果并拍结束帧；
+                // auto!=none 的自动化 smoke 在结束帧渲染/截图后退出 0；auto=none 保持结束画面
+                // 等玩家 Esc/关窗（或 Backspace 返回 M1 等待后再 Esc）。
+                if self.is_preview_route() {
+                    if let Some(scene) = self.scene.as_ref() {
+                        if scene.preview_finished() {
+                            if !self.preview_end_seen {
+                                self.preview_end_seen = true;
+                                self.preview_end_shot_pending = true;
+                                let (hp201, alive201) =
+                                    scene.unit("MU201").map_or((-1, false), |u| (u.hp, u.alive));
+                                let (hp103, alive103) =
+                                    scene.unit("MU103").map_or((-1, false), |u| (u.hp, u.alive));
+                                let (aw, ef) = scene.living();
+                                println!(
+                                    "[slg-preview] PREVIEW ENDED: MU201 destroyed hp={hp201} alive={alive201} | MU103 hp={hp103} alive={alive103} | last_code={:?} outcome=None finished={} | AW存活={aw} EF存活={ef} frame={} battle_elapsed={:.3}s",
+                                    scene.last_code(),
+                                    scene.is_finished(),
+                                    scene.frame_count(),
+                                    scene.battle_elapsed()
+                                );
+                                println!("[slg-preview] 真实战斗预览结束：MU201 被击毁（WE200/WE202真实子集；不结算原版胜负）——outcome=None 属预期，不是失败");
+                            }
+                        }
+                    }
+                    if self.preview_end_shot_pending && self.pending_shot.is_none() {
+                        self.preview_end_shot_pending = false;
+                        self.preview_end_shot_requested = true;
+                        self.request_shot(
+                            renderer,
+                            format!("slg_{:04x}_06_preview_finished.png", self.payload),
+                        );
+                    }
+                }
                 // 取 outcome（可能在上一段 tick 形成）。
                 let out = self.scene.as_mut().and_then(|s| s.take_outcome());
                 if let Some(out) = out {
@@ -2000,6 +2061,15 @@ impl Sandbox {
                 }
                 if let Some(scene) = self.scene.as_mut() {
                     sprites = scene.sprites(renderer);
+                }
+                // docs/241：自动化 smoke（auto!=none）在预览自然结束帧渲染/结束截图请求之后收尾；
+                // `can_exit` 会等 `pending_shot` 被下一帧 flush 掉再真正关窗。auto=none 不自动退出。
+                if self.is_preview_route()
+                    && self.preview_end_seen
+                    && self.auto != AutoInput::None
+                    && self.preview_end_shot_requested
+                {
+                    self.phase = Phase::Done;
                 }
             }
             Phase::Result => {
@@ -2096,6 +2166,29 @@ impl Sandbox {
     fn verdict(&self) -> Result<(), String> {
         if let Some(msg) = &self.failed {
             return Err(msg.clone());
+        }
+        // docs/241：真实战斗预览路线（`--slg-preview` 与 `--cam-script m2key`，仅 0x0111）的独立
+        // verdict：成功 = `preview_finished=true` 且**没有** M1 last_code/outcome/finished
+        // （预览不结算原版胜负）。不看旧 `--expect`（旧 `expect gameover` 语义只属于旧调试路线）。
+        if self.is_preview_route() {
+            let Some(scene) = self.scene.as_ref() else {
+                return Err("预览路线没有 SlgScene".to_owned());
+            };
+            if !scene.preview_finished() {
+                return Err(format!(
+                    "预览未自然结束（preview_finished=false frame={} phase={:?}）",
+                    self.frame, self.phase
+                ));
+            }
+            if scene.last_code().is_some() || self.outcome.is_some() || scene.is_finished() {
+                return Err(format!(
+                    "预览不应产生 M1 判定/outcome（last_code={:?} outcome={:?} finished={}）",
+                    scene.last_code(),
+                    self.outcome,
+                    scene.is_finished()
+                ));
+            }
+            return Ok(());
         }
         let Some(out) = self.outcome else {
             return Err(format!("没有拿到 outcome（frame={} phase={:?}）", self.frame, self.phase));
@@ -2216,14 +2309,49 @@ fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u6
     let phase = sb.phase;
     let failed = sb.failed.clone();
     let result_soa = sb.result_soa.clone();
+    let preview_route = cam_script == "m2key" && payload == 0x0111;
+    let preview_nat = preview_route && sb.scene.as_ref().is_some_and(|s| s.preview_finished());
+    // docs/241：结束时再次读取单位状态（MU201 阵亡、MU103 仍存活、last_code/outcome 保持 None）。
+    let preview_units = preview_route.then(|| {
+        let s = sb.scene.as_ref().expect("preview route has scene");
+        let u201 = s.unit("MU201").map_or((-1, false), |u| (u.hp, u.alive));
+        let u103 = s.unit("MU103").map_or((-1, false), |u| (u.hp, u.alive));
+        (u201, u103, s.last_code(), s.is_finished())
+    });
     drop(slot);
     if let Err(e) = run_result {
         eprintln!("[slg-sandbox] FAIL: 窗口循环失败：{e}");
         return ExitCode::FAILURE;
     }
-    // docs/239：`--slg-preview` 的玩家正常退出路径（auto=none 时 Esc / 关窗 → App 事件循环返回）。
-    // 没有 outcome 且未 failed（例如玩家在开打前退出）= 正常退出，返回成功而不是 FAIL；已打到 outcome
-    // 的（含 GA_PREVIEW_AUTO_CONFIRM=1 的 smoke）继续走下面的 verdict/PASS 逻辑。
+    // docs/241：玩家真实战斗预览路线（`--slg-preview` / `m2key`，payload 0x0111）的结束判定。
+    // 成功 = 无 failed 且（自然结束 preview_finished=true 且无 last_code/outcome/finished；或玩家
+    // 中途 Esc/关窗/Backspace 返回 → outcome=None 的正常退出）。**不再**出现 `PASS outcome=
+    // Some(GameOver)`；旧调试路线（m2heavy 等）继续走下面的 verdict/PASS/GameOver 语义。
+    if preview_route {
+        if let Some(msg) = &failed {
+            println!("[slg-sandbox] FAIL: {msg}（frames={frames} shots={shots} phase={phase:?}）");
+            return ExitCode::FAILURE;
+        }
+        if preview_nat {
+            let ((hp201, alive201), (hp103, alive103), last_code, finished) =
+                preview_units.unwrap_or(((-1, false), (-1, false), None, false));
+            println!(
+                "[slg-preview] PREVIEW ENDED: MU201 destroyed hp={hp201} alive={alive201} | MU103 hp={hp103} alive={alive103} | last_code={last_code:?} outcome=None finished={finished} | frames={frames} shots={shots} → exit 0（真实子集预览：WE200+WE202；不结算原版胜负、不写回剧情）"
+            );
+            return ExitCode::SUCCESS;
+        }
+        if outcome.is_none() {
+            println!(
+                "[slg-preview] 预览在自然结束前退出（Esc/关窗/Backspace 返回）：frames={frames} shots={shots} outcome=None → exit 0（未形成原版胜负）"
+            );
+            return ExitCode::SUCCESS;
+        }
+        println!(
+            "[slg-sandbox] FAIL: 预览路线不应形成 M1 outcome={outcome:?}（frames={frames} shots={shots}）"
+        );
+        return ExitCode::FAILURE;
+    }
+    // docs/239（保留）：`--slg-preview` 的玩家正常退出路径（旧兼容；新逻辑已在上面 preview_route 处理）。
     if preview && outcome.is_none() && failed.is_none() {
         println!(
             "[slg-sandbox] 预览结束（玩家 Esc/关窗；未形成 outcome，属正常退出）：frames={frames} shots={shots}"
@@ -3360,7 +3488,8 @@ mod tests {
     }
 
     /// `--slg-preview` 的固定参数：payload=0x0111、cam_script=`m2key`、auto=none（不自动开打）、
-    /// expect=any、max_frames=200000、camera=cam1；只有 smoke 开关才复用 auto=confirm/expect=gameover。
+    /// expect=any、max_frames=200000、camera=cam1；docs/241 起 smoke 开关也复用 auto=confirm +
+    /// expect=any（预览不形成 outcome，自然结束由 preview_finished 判定，不再期待 GameOver）。
     #[test]
     fn preview_run_params_wait_for_real_player_and_use_m2key() {
         let (payload, auto, expected, max_frames, camera, cam_script) = preview_run_params(false);
@@ -3370,11 +3499,12 @@ mod tests {
         assert_eq!(max_frames, 200_000);
         assert_eq!(camera, "cam1");
         assert_eq!(cam_script, "m2key", "预览复用 m2key（frame 3 注入 M 键走真实 handle）");
-        // smoke 仅由 GA_PREVIEW_AUTO_CONFIRM=1 触发：复用既有 auto=confirm / expect=gameover。
+        // smoke 仅由 GA_PREVIEW_AUTO_CONFIRM=1 触发：复用既有 auto=confirm，但 expect 仍是 any
+        // （预览不形成 M1 outcome；独立 verdict 看 preview_finished 且 last_code/outcome 为空）。
         let (p2, a2, e2, _, c2, s2) = preview_run_params(true);
         assert_eq!((p2, c2, s2), (0x0111, "cam1", "m2key"));
         assert_eq!(a2, AutoInput::Confirm);
-        assert_eq!(e2, Expected::GameOver);
+        assert_eq!(e2, Expected::Any, "预览不形成 GameOver；expect 不得再是 gameover");
         // 默认参数确实不自动发事件（AutoInput::None → auto_input_event()==None）。
         assert!(
             auto_input_event(auto).is_none(),

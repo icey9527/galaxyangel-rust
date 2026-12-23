@@ -124,6 +124,17 @@ struct CamRig {
     max: f32,
 }
 
+/// docs/241（仅 debug-tools）：真实 3D 相机状态快照（cam1/cam2 各自 rig + 当前 active）。
+/// 玩家真实战斗预览（M 键）装载前拍下；返回 M1 等待时原样恢复并 `rebuild_camera()`（eye/target/
+/// camera 都由 rig 重算）→ 不残留预览取景的 yaw/pitch/dist/target，也不覆盖用户进入前的相机输入。
+#[cfg(feature = "debug-tools")]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SlgCameraSnapshot {
+    cam1: CamRig,
+    cam2: CamRig,
+    cam2_active: bool,
+}
+
 /// docs/232（仅 debug-tools）：单个真实实例的模型顶点世界 AABB 与其外接球（WE200 命中判定用）。
 /// 全部来自 `ModelCpu.parts[*].vertices`（真实 `.mox` 网格经骨架摆放后的模型空间坐标）× 当前
 /// 实例世界矩阵 —— 不是拍脑袋半径，也不是原版 CShot 的几何碰撞。
@@ -4231,6 +4242,46 @@ impl SlgReal3d {
         }
         w.rows[3] = [pos[0], pos[1], pos[2], 1.0];
         true
+    }
+
+    /// docs/241（仅 debug-tools）：玩家真实战斗预览返回时，按 4×4 行主序世界矩阵原样写回实例
+    /// （快照来自 [`Self::debug_unit_world_rows`]；比 `debug_set_unit_world` 多保留第 4 列/第 4 行）。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn debug_restore_unit_world_rows(&mut self, unit_id: &str, rows: &[f32; 16]) -> bool {
+        let Some(i) = self
+            .instances
+            .iter()
+            .position(|i| !i.is_background && i.unit_id == unit_id)
+        else {
+            return false;
+        };
+        for r in 0..4 {
+            for c in 0..4 {
+                self.instances[i].world.rows[r][c] = rows[r * 4 + c];
+            }
+        }
+        true
+    }
+
+    /// docs/241（仅 debug-tools）：拍下两套相机 rig + active 状态（预览取景会每 tick 覆写它们）。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn debug_camera_snapshot(&self) -> Option<SlgCameraSnapshot> {
+        Some(SlgCameraSnapshot {
+            cam1: self.cam1,
+            cam2: self.cam2,
+            cam2_active: self.cam2_active,
+        })
+    }
+
+    /// docs/241（仅 debug-tools）：恢复相机 rig + active 并重建相机（eye/target/camera 全由 rig
+    /// 重算）。返回恢复后 active 相机是否 cam2（日志/测试用）。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn debug_restore_camera(&mut self, snap: SlgCameraSnapshot) -> bool {
+        self.cam1 = snap.cam1;
+        self.cam2 = snap.cam2;
+        self.cam2_active = snap.cam2_active;
+        self.rebuild_camera();
+        self.cam2_active
     }
 
     /// 仅 `--cam-script m2approach`（debug-tools）：**双舰自动取景**（docs/227）。

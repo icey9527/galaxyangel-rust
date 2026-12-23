@@ -384,11 +384,15 @@ pub(crate) fn help_text() -> String {
     let _ = writeln!(s, "                 battle / cutscene = 窗口集尚未逆向，目前不显示任何常驻窗口");
     let _ = writeln!(
         s,
-        "  --slg-preview  真实战斗预览：MU101 对 MU201，按 Enter/左键开始，Esc/关窗退出；"
+        "  --slg-preview  真实战斗预览：MU101 对 MU201（WE200+WE202 单舰子集），按 Enter/左键开始，"
     );
     let _ = writeln!(
         s,
-        "                 当前为 debug 注入任务的预览，不是完整原版默认局"
+        "                 中按 Backspace 结束并返回等待；预览结束看 MU201 被击毁（不结算原版胜负），Esc/关窗退出；"
+    );
+    let _ = writeln!(
+        s,
+        "                 当前为真实子集预览（非原版完整战斗/非默认局），不结算原版胜负、不回写剧情"
     );
     #[cfg(not(feature = "debug-tools"))]
     {
@@ -703,17 +707,18 @@ mod tests {
         );
     }
 
-    /// `--help` 文案必须包含 `--slg-preview` 的玩家说明（诚实标注 debug 注入预览/非完整默认局）。
+    /// `--help` 文案必须包含 `--slg-preview` 的玩家说明（docs/241：诚实标注真实子集预览/非原版
+    /// 完整战斗/不结算原版胜负/Backspace 返回等待）。
     #[test]
     fn help_text_describes_slg_preview() {
         let text = help_text();
         assert!(text.contains("--slg-preview"), "{text}");
         assert!(
-            text.contains("真实战斗预览：MU101 对 MU201，按 Enter/左键开始，Esc/关窗退出"),
+            text.contains("真实战斗预览：MU101 对 MU201（WE200+WE202 单舰子集），按 Enter/左键开始"),
             "{text}"
         );
         assert!(
-            text.contains("当前为 debug 注入任务的预览，不是完整原版默认局"),
+            text.contains("当前为真实子集预览（非原版完整战斗/非默认局），不结算原版胜负、不回写剧情"),
             "{text}"
         );
         assert!(

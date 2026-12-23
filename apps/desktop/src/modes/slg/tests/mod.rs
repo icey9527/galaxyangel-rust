@@ -4211,28 +4211,66 @@ fn default_0111_without_m_stays_default_waiting_confirm_path() {
     println!("[m-key-default-test] frames={frames} outcome={outcome:?}");
 }
 
-/// M 键（SlgKey 0x4D）在 awaiting_order + 0x0111 + 尚未启用 debug_m2approach 时：
-/// 走正常输入入口装载 m2heavy 预览（WE200+WE202），仍 awaiting；重复按 M 不重复 setup；
-/// 等 60 帧不自动开打；随后正常 Confirm 才启动引擎并跑出与 m2heavy 相同的规则结果。
+// ============================================================================
+// 16b. docs/241：玩家真实战斗预览（preview=true）皮肤/无夹具/可返回
+// ============================================================================
+
+/// 全部 M1Unit 字段的完整 Debug 指纹（M1Unit 派生 Debug → 覆盖 hp/fuel/sp/halo/pos/matrix/
+/// order/target/cooldown/shots_fired/hits_taken/combat……）。用于断言“预览返回后 units 恢复
+/// 初值”“非参战单位未被夹具改动”“返回后再 Confirm 的最终 units 与未按 M 基线一致”。
+#[cfg(feature = "debug-tools")]
+fn units_fingerprint(scene: &SlgScene) -> Vec<String> {
+    scene.units().iter().map(|u| format!("{u:?}")).collect()
+}
+
+/// 推进直到 preview_finished（MU201 真实击毁 + 3.0s 击毁爆炸演出播完）；返回推进的 tick 数。
+#[cfg(feature = "debug-tools")]
+fn run_until_preview_finished(scene: &mut SlgScene, max_ticks: u32) -> u32 {
+    let mut ticks = 0;
+    while ticks < max_ticks {
+        if scene.preview_finished() {
+            return ticks;
+        }
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+    }
+    ticks
+}
+
+/// docs/241：M 键（SlgKey 0x4D）在 awaiting_order + 0x0111 + 尚未启用 debug_m2approach 时：
+/// 走正常输入入口装载**玩家真实战斗预览**（preview=true；WE200+WE202），仍 awaiting；重复按 M
+/// 不重复 setup；等 60 帧不自动开打；随后正常 Confirm 才启动引擎，真实打到 MU201 HP=0 →
+/// 击毁爆炸演出 3.0s → preview_finished=true；不产生 last_code/outcome/GameOver、不压 MU103。
 #[cfg(feature = "debug-tools")]
 #[test]
-fn m_key_loads_real_battle_preview_once_waits_for_confirm_and_runs_m2heavy() {
+fn m_key_loads_real_battle_preview_once_waits_for_confirm_and_runs_to_preview_finished() {
     let Some(mut scene) = start_real(0x0111) else {
         return;
+    };
+    let initial_units = units_fingerprint(&scene);
+    let mu103_initial = {
+        let u = scene.unit("MU103").expect("MU103");
+        (u.hp, u.alive)
     };
     assert!(scene.awaiting_order());
     scene.handle(InputEvent::SlgKey(0x4D));
     assert!(scene.awaiting_order(), "M 只装载预览，不得自动开打（仍 awaiting_order）");
-    let snap = scene.debug_m2approach_snapshot().expect("M 应装载 m2heavy 预览");
-    assert!(snap.heavy && snap.gunfight, "M → debug_m2heavy_setup（heavy+gunfight）");
+    assert!(scene.preview_demo_enabled(), "M → preview=true（玩家真实战斗预览）");
+    assert!(!scene.preview_finished());
+    let snap = scene.debug_m2approach_snapshot().expect("M 应装载预览");
+    assert!(snap.heavy && snap.gunfight, "预览复用 m2heavy 引擎（heavy+gunfight）但 preview 独立为 true");
     assert!(snap.we200_enabled && snap.we202_enabled, "WE200+WE202 都应启用");
     assert_eq!((snap.frames, snap.bridge_calls, snap.beam_shots), (0, 0, 0));
-    assert!(scene.m2heavy_demo_enabled());
-    let prompt = "真实战斗预览已装载（WE200+WE202，debug 注入任务/非原版默认局）；按 Enter 或鼠标左键开始；M 只装载一次";
+    let prompt = "真实战斗预览已装载：MU101 对 MU201（WE200+WE202 单舰子集，非原版完整战斗）；按 Enter/左键 开始 · Backspace 取消并返回 M1 等待 · 预览不结算原版胜负/不回写剧情";
     let logs = scene.logs();
     assert_eq!(logs.iter().filter(|l| l.contains(prompt)).count(), 1, "M 装载提示（push_log）应恰好 1 条");
-    assert_eq!(logs.iter().filter(|l| l.contains("[SLG-DEMO] m2heavy：")).count(), 1, "setup 横幅恰好 1 条");
+    assert_eq!(
+        logs.iter().filter(|l| l.contains("[SLG-PREVIEW] 真实战斗预览（玩家主动进入")).count(),
+        1,
+        "预览 setup 横幅恰好 1 条"
+    );
     assert_eq!(logs.iter().filter(|l| l.contains("[SLG-WE202] setup：")).count(), 1, "WE202 setup 恰好 1 条");
+    assert!(!logs.iter().any(|l| l.contains("[SLG-DEMO] m2heavy")), "preview 不得写旧 m2heavy debug 横幅日志");
     // 重复按 M（含 Shift+M 0x804D）：不重复 setup / 不重复日志 / 不推进任务。
     scene.handle(InputEvent::SlgKey(0x4D));
     scene.handle(InputEvent::SlgKey(0x4D));
@@ -4240,7 +4278,11 @@ fn m_key_loads_real_battle_preview_once_waits_for_confirm_and_runs_m2heavy() {
     assert!(scene.awaiting_order());
     let logs = scene.logs();
     assert_eq!(logs.iter().filter(|l| l.contains(prompt)).count(), 1, "重复 M 不得重复装载提示");
-    assert_eq!(logs.iter().filter(|l| l.contains("[SLG-DEMO] m2heavy：")).count(), 1, "重复 M 不得重复 setup");
+    assert_eq!(
+        logs.iter().filter(|l| l.contains("[SLG-PREVIEW] 真实战斗预览（玩家主动进入")).count(),
+        1,
+        "重复 M 不得重复 setup"
+    );
     assert_eq!(logs.iter().filter(|l| l.contains("[SLG-WE202] setup：")).count(), 1, "重复 M 不得重复 WE202 setup");
     assert_eq!(scene.debug_m2approach_snapshot().unwrap().frames, 0, "重复 M 不得推进任务");
     // 装载后不确认：60 帧仍 awaiting 且任务未动（预览的 auto=none 即此路径）。
@@ -4251,12 +4293,36 @@ fn m_key_loads_real_battle_preview_once_waits_for_confirm_and_runs_m2heavy() {
     assert_eq!(scene.frame_count(), 0, "未确认前 tick 冻结");
     assert_eq!(scene.unit("MU201").unwrap().hp, 30000, "未确认前不得扣血");
     assert_eq!(scene.debug_m2approach_snapshot().unwrap().frames, 0);
-    // 正常 Confirm 才启动 m2heavy 引擎并跑完整局。
+    // 正常 Confirm 才启动预览引擎并真实跑到 preview_finished。
     scene.handle(InputEvent::Confirm);
     assert!(!scene.awaiting_order());
-    let (outcome, frames) = run_until_outcome(&mut scene, 12000);
-    assert_eq!(outcome, Some(SlgOutcome::GameOver), "m2heavy 预览确认后应到 GameOver");
-    let snap = scene.debug_m2approach_snapshot().expect("m2heavy snapshot at end");
+    assert_eq!(scene.last_code(), None);
+    let frames = run_until_preview_finished(&mut scene, 12000);
+    assert!(scene.preview_finished(), "真实击毁 + 3.0s 爆炸演出后应 preview_finished=true（frames={frames}）");
+    assert_eq!(scene.last_code(), None, "预览不得产生 M1 判定 code");
+    assert!(scene.victory_write().is_none(), "预览不构造 victory_write");
+    assert!(!scene.is_finished(), "预览不进入 M1 finalize/finished");
+    assert_eq!(scene.take_outcome(), None, "预览不产生 outcome/GameOver");
+    let (hp201, alive201) = {
+        let u201 = scene.unit("MU201").expect("MU201");
+        (u201.hp, u201.alive)
+    };
+    assert_eq!((hp201, alive201), (0, false), "MU201 真实 HP→0 阵亡");
+    let (hp103, alive103) = {
+        let u103 = scene.unit("MU103").expect("MU103");
+        (u103.hp, u103.alive)
+    };
+    assert!(alive103, "MU103 必须仍存活（绝不压 MU103 夹具）");
+    assert_eq!((hp103, alive103), mu103_initial, "MU103 HP/alive 不得被夹具改动");
+    // 其它单位（除 MU101 真实移动/耗油与 MU201 真实阵亡外）未被夹具改动：
+    for (before, after) in initial_units.iter().zip(scene.units().iter()) {
+        let id = &after.mu_id;
+        if id == "MU101" || id == "MU201" {
+            continue;
+        }
+        assert_eq!(before, &format!("{after:?}"), "非参战单位 {id} 不得被预览夹具改动");
+    }
+    let snap = scene.debug_m2approach_snapshot().expect("preview snapshot at end");
     assert!(snap.heavy);
     assert_eq!((snap.we200_would_fire, snap.we200_shots_spawned, snap.we200_hits), (86, 86, 82));
     assert_eq!((snap.we200_total_damage, snap.we200_formula_damage_total), (25800, 25830));
@@ -4266,19 +4332,264 @@ fn m_key_loads_real_battle_preview_once_waits_for_confirm_and_runs_m2heavy() {
     assert_eq!(snap.we200_killed_by, Some("WE200"));
     assert_eq!(snap.owner_fuel, 9149);
     assert_eq!((snap.bridge_calls, snap.bridge_fired, snap.beam_shots), (0, false, 0));
+    assert!(!snap.finish_done, "preview 不得走旧压 MU103 收尾夹具（finish_done 恒 false）");
+    // 结束帧冻结：继续 tick 不推进/不产生 outcome。
+    let frame_at_end = scene.frame_count();
+    let elapsed_at_end = scene.battle_elapsed();
+    let timer_at_end = scene.timer_remaining();
+    for _ in 0..120 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert_eq!(scene.frame_count(), frame_at_end, "预览结束帧应冻结（不再推进）");
+    assert_eq!(scene.battle_elapsed(), elapsed_at_end);
+    assert_eq!(scene.timer_remaining(), timer_at_end, "预览期间/结束后 M1 计时冻结");
+    assert_eq!(scene.last_code(), None);
+    assert_eq!(scene.take_outcome(), None);
     println!(
-        "[m-key-m2heavy-test] frames={frames} outcome={outcome:?} hp={} fuel={} we200(would={},fired={},hits={},dmg={},formula={}) we202(would={},fired={},hits={},dmg={},formula={}) killer={:?}",
-        snap.target_hp, snap.owner_fuel,
-        snap.we200_would_fire, snap.we200_shots_spawned, snap.we200_hits,
-        snap.we200_total_damage, snap.we200_formula_damage_total,
-        snap.we202_would_fire, snap.we202_shots_spawned, snap.we202_hits,
-        snap.we202_total_damage, snap.we202_formula_damage_total,
-        snap.we200_killed_by,
+        "[m-key-preview-test] frames={frames} preview_finished=true last_code=None outcome=None MU201=({hp201},{}) MU103=({hp103},{}) killer={:?}",
+        alive201 as u8, alive103 as u8, snap.we200_killed_by
     );
 }
 
+/// docs/241（D）：正常默认 SlgScene（真实数据）里按 M 装载 → Confirm → 真实打到 MU201 死 →
+/// preview_finished → Backspace 返回 → awaiting_order 恢复、units/timer/frame/battle_elapsed
+/// 恢复初值 → 再 Confirm 仍走默认 M1 占位到 Advance，结果/victory_write/units/帧数与未按 M 基线一致。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn preview_finish_returns_to_m1_wait_and_confirm_advances_like_untouched_baseline() {
+    // 基线：从未按 M。
+    let Some(mut baseline) = start_real(0x0111) else {
+        return;
+    };
+    baseline.handle(InputEvent::Confirm);
+    let (base_outcome, base_frames) = run_until_outcome(&mut baseline, 5000);
+    assert_eq!(base_outcome, Some(SlgOutcome::Advance), "默认 0x0111 基线应到 Advance");
+    let base_vw = baseline.victory_write().cloned().expect("基线 victory_write");
+    let base_units = units_fingerprint(&baseline);
+    let base_code = baseline.last_code();
+    // 日志对比时剔除：预览返回提示（[SLG-PREVIEW]）与真实 3D/HUD 的惰性加载日志（[SLG-3D]/[SLG-HUD]；
+    // 无 GPU 单测里 M 装载时首次 ensure_real3d 才加载它们，真机在首帧就已加载）。
+    let m1_logs = |logs: Vec<String>| -> Vec<String> {
+        logs.into_iter()
+            .filter(|l| {
+                !l.contains("[SLG-PREVIEW]")
+                    && !l.contains("[SLG-3D]")
+                    && !l.contains("[SLG-HUD]")
+            })
+            .collect()
+    };
+    let base_logs: Vec<String> = m1_logs(baseline.logs());
+
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    let initial_units = units_fingerprint(&scene);
+    let initial_timer = scene.timer_remaining();
+    let initial_elapsed = scene.battle_elapsed();
+    let initial_mu103_hp = scene.unit("MU103").unwrap().hp;
+    let initial_mu201_hp = scene.unit("MU201").unwrap().hp;
+    let initial_logs = scene.logs();
+    // 等待态按 M → 仍 awaiting，仍冻结。
+    scene.handle(InputEvent::SlgKey(0x4D));
+    assert!(scene.preview_demo_enabled() && scene.awaiting_order());
+    scene.tick(1.0 / 60.0);
+    assert_eq!(scene.frame_count(), 0, "M 装载后未 Confirm 仍冻结");
+    // Confirm → 真实预览跑到自然结束。
+    scene.handle(InputEvent::Confirm);
+    let pf = run_until_preview_finished(&mut scene, 12000);
+    assert!(scene.preview_finished(), "预览应自然结束（{pf} ticks）");
+    assert_eq!(scene.last_code(), None);
+    assert!(scene.victory_write().is_none());
+    assert_eq!(scene.take_outcome(), None, "预览结束不产生 outcome");
+    assert!(scene.unit("MU103").unwrap().alive);
+    assert!(!scene.unit("MU201").unwrap().alive);
+    // Backspace 返回：恢复进入预览前的状态并回 awaiting_order=true。
+    scene.handle(InputEvent::SlgKey(0x08));
+    assert!(scene.awaiting_order(), "返回后应回到 awaiting_order=true 的正常等待");
+    assert!(scene.debug_m2approach_snapshot().is_none(), "返回后 debug_m2approach=None");
+    assert!(!scene.preview_demo_enabled());
+    assert!(!scene.preview_finished());
+    assert_eq!(scene.frame_count(), 0, "frame 恢复初值 0");
+    assert_eq!(scene.timer_remaining(), initial_timer, "timer 恢复初值");
+    assert_eq!(scene.battle_elapsed(), initial_elapsed, "battle_elapsed 恢复初值");
+    assert_eq!(scene.last_code(), None);
+    assert!(scene.victory_write().is_none());
+    assert!(!scene.is_finished());
+    assert_eq!(scene.living(), (6, 13), "存活数恢复初值");
+    assert_eq!(units_fingerprint(&scene), initial_units, "units 全部字段恢复初值（含 MU201 HP=30000/alive=true、MU103 未动）");
+    assert_eq!(scene.unit("MU201").unwrap().hp, initial_mu201_hp);
+    assert_eq!(scene.unit("MU103").unwrap().hp, initial_mu103_hp);
+    // 返回日志：预览期间的日志被恢复丢弃；log = 进入预览前日志 +（M 装载时惰性加载的 3D/HUD 日志）
+    // + 一条返回提示。
+    let logs_after_return = scene.logs();
+    assert_eq!(logs_after_return.last().unwrap().contains("预览返回（Backspace）"), true);
+    assert!(logs_after_return.iter().any(|l| l.contains("[SLG-3D]")));
+    assert_eq!(
+        m1_logs(logs_after_return.clone()),
+        m1_logs(initial_logs.clone()),
+        "剔除返回提示/惰性 3D·HUD 加载日志后，返回后日志 = 进入预览前日志（预览期间日志已丢弃）"
+    );
+    // 非预览态 Backspace 是 no-op（不改等待态/不改单位/不加日志）。
+    scene.handle(InputEvent::SlgKey(0x08));
+    scene.handle(InputEvent::SlgKey(0x4D)); // M 可再次装载（快照仍从恢复后的初值拍）
+    assert!(scene.preview_demo_enabled());
+    scene.handle(InputEvent::SlgKey(0x08)); // Backspace = 取消并返回
+    assert!(scene.awaiting_order());
+    assert!(scene.debug_m2approach_snapshot().is_none());
+    assert_eq!(scene.frame_count(), 0);
+    assert_eq!(scene.timer_remaining(), initial_timer);
+    assert_eq!(units_fingerprint(&scene), initial_units);
+    let logs_after_second_return = scene.logs();
+    assert_eq!(logs_after_second_return.last().unwrap().contains("预览返回（Backspace）"), true);
+    let ret_lines: Vec<String> = logs_after_second_return.iter().filter(|l| l.contains("预览返回（")).cloned().collect();
+    assert_eq!(ret_lines.len(), 2, "两次进入→返回各一条返回提示（第二次是未 Confirm 的取消）: {ret_lines:?}");
+    // 再 Confirm → 默认 M1 占位全流程，与未按 M 基线等价。
+    scene.handle(InputEvent::Confirm);
+    let (out, frames) = run_until_outcome(&mut scene, 5000);
+    assert_eq!(out, Some(SlgOutcome::Advance), "返回后 Confirm 仍应正常 M1 Advance");
+    assert_eq!(frames, base_frames, "M1 帧数应与基线一致");
+    assert_eq!(scene.last_code(), base_code);
+    assert_eq!(scene.victory_write().cloned(), Some(base_vw), "victory_write 与未按 M 基线一致");
+    assert_eq!(units_fingerprint(&scene), base_units, "最终 units 与基线一致");
+    let scene_logs: Vec<String> = m1_logs(scene.logs());
+    assert_eq!(scene_logs, base_logs, "去掉返回提示后 M1 日志与基线一致");
+    println!(
+        "[preview-return-test] baseline_frames={base_frames} preview_frames={pf} outcome_after_return={out:?} victory_write_equal=true"
+    );
+}
+
+/// docs/241（D）：预览中途按 Backspace 取消 → 恢复初值 → 再 Confirm 仍走 M1 并到 Advance；
+/// 同时验证预览期间 M1 计时冻结（timer 极小也不触发 900s/code 6 GameOver）。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn preview_can_be_cancelled_mid_fight_timer_frozen_and_m1_still_matches_baseline() {
+    let Some(mut baseline) = start_real(0x0111) else {
+        return;
+    };
+    baseline.handle(InputEvent::Confirm);
+    let (base_outcome, base_frames) = run_until_outcome(&mut baseline, 5000);
+    let base_vw = baseline.victory_write().cloned();
+    let base_units = units_fingerprint(&baseline);
+
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    let initial_units = units_fingerprint(&scene);
+    let initial_timer = scene.timer_remaining();
+    scene.handle(InputEvent::SlgKey(0x4D));
+    scene.handle(InputEvent::Confirm);
+    // 推进到真实 WE200 已发弹（仍在飞/目标仍活）的中途。
+    let mut ticks = 0u32;
+    while ticks < 3000 {
+        let fired = scene.debug_m2approach_snapshot().is_some_and(|s| s.we200_shots_spawned > 0);
+        let alive = scene.unit("MU201").is_some_and(|u| u.alive);
+        if fired && alive {
+            break;
+        }
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+    }
+    let snap_mid = scene.debug_m2approach_snapshot().expect("preview snapshot mid");
+    assert!(snap_mid.frames > 0, "预览应已推进真实移动子集");
+    assert!(snap_mid.we200_shots_spawned > 0, "应已真实发弹（WE200 spawned={}）", snap_mid.we200_shots_spawned);
+    assert!(snap_mid.target_alive && snap_mid.target_hp > 0, "中途目标仍应存活 HP={}", snap_mid.target_hp);
+    assert!(!scene.preview_finished());
+    // 预览期间 M1 计时必须冻结：把 timer 压到 0.2s 再跑 1s，既不变 0 也不判 code 6。
+    scene.force_timer_for_test(0.2);
+    for _ in 0..60 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert_eq!(scene.timer_remaining(), 0.2, "预览期间不得扣 M1 计时（冻结）");
+    assert_eq!(scene.last_code(), None, "预览期间不得走 M1 judge（timer 到点也不产生 code 6）");
+    assert_eq!(scene.take_outcome(), None);
+    assert!(!scene.is_finished());
+    assert!(scene.preview_demo_enabled() && !scene.preview_finished());
+    // 中途 Backspace → 恢复进入预览前（timer 也回到初值 900s）。
+    scene.handle(InputEvent::SlgKey(0x08));
+    assert!(scene.awaiting_order(), "中途返回应回到 awaiting_order=true");
+    assert!(scene.debug_m2approach_snapshot().is_none(), "中途返回后 debug_m2approach=None");
+    assert_eq!(scene.frame_count(), 0);
+    assert_eq!(scene.timer_remaining(), initial_timer, "timer 恢复初值 900s（不是预览中压低的 0.2）");
+    assert_eq!(scene.battle_elapsed(), 0.0);
+    assert_eq!(scene.last_code(), None);
+    assert_eq!(scene.living(), (6, 13));
+    assert_eq!(units_fingerprint(&scene), initial_units, "中途返回后 units 全部字段恢复初值");
+    assert!(scene.logs().last().unwrap().contains("预览返回（Backspace）"));
+    // 再 Confirm → 默认 M1，与基线等价。
+    scene.handle(InputEvent::Confirm);
+    let (out, frames) = run_until_outcome(&mut scene, 5000);
+    assert_eq!(out, base_outcome, "中途返回后再 Confirm 应是默认 M1 Advance");
+    assert_eq!(frames, base_frames, "M1 帧数应与未按 M 基线一致（dt 环/统计已恢复）");
+    assert_eq!(scene.victory_write().cloned(), base_vw);
+    assert_eq!(units_fingerprint(&scene), base_units);
+    println!(
+        "[preview-mid-return-test] mid_ticks={ticks} we200_spawned={} target_hp={} baseline_frames={base_frames}",
+        snap_mid.we200_shots_spawned, snap_mid.target_hp
+    );
+}
+
+/// docs/241（B）：preview=true 的 HUD 不得画旧 6 行 `[SLG-DEMO] m2heavy` debug 横幅/动态行；
+/// 旧 `--cam-script m2heavy` 仍保留（动态行 Some + 横幅面板像素）。纯 CPU 真实 HUD 画布对比。
+#[cfg(all(feature = "debug-tools", test))]
+#[test]
+fn preview_hud_replaces_debug_banner_and_old_heavy_keeps_it() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    let Some((default_hud, has_font)) = scene.real_hud_canvas_for_test() else {
+        eprintln!("跳过：真实 HUD 资源不可用");
+        return;
+    };
+    // 未按 M：默认 M1 护栏标签分支（动态 debug 行 None）。
+    assert!(!scene.preview_demo_enabled());
+    assert!(scene.debug_m2approach_hud_line().is_none(), "默认局无 debug 动态行");
+    // 按 M：preview=true → 旧 debug 横幅整块不画（动态行 None）；HUD 必须重绘成预览皮肤。
+    scene.handle(InputEvent::SlgKey(0x4D));
+    assert!(scene.preview_demo_enabled());
+    assert!(
+        scene.debug_m2approach_hud_line().is_none(),
+        "preview 时旧 debug 横幅动态行必须为 None（render 的 if let Some(line) 整块跳过）"
+    );
+    let (preview_hud, _) = scene.real_hud_canvas_for_test().expect("HUD 重载");
+    assert_eq!((preview_hud.width, preview_hud.height), (640, 480));
+    let px = |c: &fmt_font::Canvas, x: usize, y: usize| -> [u8; 4] {
+        let i = (y * c.width as usize + x) * 4;
+        [c.pixels[i], c.pixels[i + 1], c.pixels[i + 2], c.pixels[i + 3]]
+    };
+    if has_font {
+        assert_ne!(default_hud.pixels, preview_hud.pixels, "按 M 后 HUD 必须重绘（签名含 preview 状态）");
+    }
+    // 旧 m2heavy 路线：仍是 debug 横幅（动态行 Some；横幅面板 y=58..174 全宽不透明）。
+    let Some(mut old) = start_real(0x0111) else {
+        return;
+    };
+    old.debug_m2heavy_setup();
+    old.debug_m2approach_view();
+    assert!(!old.preview_demo_enabled(), "旧 debug_m2heavy_setup 恒 preview=false");
+    assert!(old.m2heavy_demo_enabled());
+    let old_line = old.debug_m2approach_hud_line().expect("旧 m2heavy 必须保留 debug 动态行");
+    assert!(old_line.contains("W200") && old_line.contains("W202"), "旧动态行内容不变：{old_line}");
+    assert!(old.m2heavy_demo_enabled());
+    let (old_hud, _) = old.real_hud_canvas_for_test().expect("HUD old");
+    let old_px = px(&old_hud, 630, 170);
+    let new_px = px(&preview_hud, 630, 170);
+    assert!(old_px[3] > 0, "旧 m2heavy 在 debug 横幅区域 (630,170) 应有面板像素：{old_px:?}");
+    assert_eq!(new_px, [0, 0, 0, 0], "preview HUD 不得在旧 debug 横幅区域 (630,170) 画任何东西：{new_px:?}");
+    assert_ne!(old_px, new_px);
+    // 预览进行中与结束帧：旧动态行都必须是 None，且结束帧 HUD 必须再次重绘（结束提示）。
+    scene.handle(InputEvent::Confirm);
+    let _ = run_until_preview_finished(&mut scene, 12000);
+    assert!(scene.preview_finished());
+    assert!(scene.debug_m2approach_hud_line().is_none());
+    let (end_hud, _) = scene.real_hud_canvas_for_test().expect("HUD end");
+    assert_eq!(px(&end_hud, 630, 170), [0, 0, 0, 0], "预览结束帧也不得画 debug 横幅");
+    assert_ne!(end_hud.pixels, preview_hud.pixels, "预览结束帧 HUD 必须重绘（preview_finished 进入签名）");
+    assert!(scene.summary().contains("预览"));
+    println!("[preview-hud-test] has_font={has_font} old_banner_px={old_px:?} preview_banner_px={new_px:?} end_redrawn=true");
+}
+
 /// M 键只在 awaiting_order + payload==0x0111 + 尚未启用 debug_m2approach 时生效：
-/// 非 0x0111 不触发；已 Confirm 开打后不触发；Esc/Cancel 的既有等待态语义不变。
+/// 非 0x0111 不触发；已 Confirm 开打后不触发；未装载预览时 Esc/Cancel 的既有等待态语义不变。
 #[cfg(feature = "debug-tools")]
 #[test]
 fn m_key_does_not_trigger_for_other_payloads_or_after_battle_started() {
@@ -4289,21 +4600,28 @@ fn m_key_does_not_trigger_for_other_payloads_or_after_battle_started() {
     assert!(s121.awaiting_order());
     s121.handle(InputEvent::SlgKey(0x4D));
     assert!(s121.awaiting_order(), "0x0121 的 M 键不得开打");
-    assert!(s121.debug_m2approach_snapshot().is_none(), "0x0121 不得启用 m2heavy 预览");
+    assert!(s121.debug_m2approach_snapshot().is_none(), "0x0121 不得启用预览");
+    assert!(!s121.preview_demo_enabled());
     assert!(!s121.m2heavy_demo_enabled());
     assert!(!s121.logs().iter().any(|l| l.contains("真实战斗预览已装载")), "0x0121 不得打印装载提示");
+    // 0x0121 的 Backspace 也无 no-op（不改变等待态/不加日志）。
+    let logs_before = s121.logs().len();
+    s121.handle(InputEvent::SlgKey(0x08));
+    assert!(s121.awaiting_order());
+    assert_eq!(s121.logs().len(), logs_before, "未装载预览时 Backspace 必须 no-op");
     // 0x0111 已 Confirm 开打后再按 M：不得装载/不得改变默认局任何单位状态。
     let Some(mut s111) = start_real(0x0111) else {
         return;
     };
     s111.handle(InputEvent::Confirm);
     assert!(!s111.awaiting_order());
-    let before: Vec<(String, i64, u8)> = s111.units().iter().map(|u| (u.mu_id.clone(), u.hp, u.order)).collect();
+    let before: Vec<String> = s111.units().iter().map(|u| format!("{u:?}")).collect();
     s111.handle(InputEvent::SlgKey(0x4D));
     assert!(s111.debug_m2approach_snapshot().is_none(), "已开打后 M 不得装载预览");
+    assert!(!s111.preview_demo_enabled());
     assert!(!s111.m2heavy_demo_enabled());
     assert!(!s111.logs().iter().any(|l| l.contains("真实战斗预览已装载")));
-    let after: Vec<(String, i64, u8)> = s111.units().iter().map(|u| (u.mu_id.clone(), u.hp, u.order)).collect();
+    let after: Vec<String> = s111.units().iter().map(|u| format!("{u:?}")).collect();
     assert_eq!(before, after, "已开打后 M 不得改任何单位状态");
     // Esc/Cancel 的既有等待态语义不变：仍是不下令开打（可看 GameOver 占位），不会装载预览。
     let Some(mut s_esc) = start_real(0x0111) else {
@@ -4312,27 +4630,40 @@ fn m_key_does_not_trigger_for_other_payloads_or_after_battle_started() {
     s_esc.handle(InputEvent::Cancel);
     assert!(!s_esc.awaiting_order(), "Esc/Cancel 仍走既有不下令开打语义（默认局不变）");
     assert!(s_esc.debug_m2approach_snapshot().is_none());
+    assert!(!s_esc.preview_demo_enabled());
+    let (out, _) = run_until_outcome(&mut s_esc, 3000);
+    assert_eq!(out, Some(SlgOutcome::GameOver), "默认局 Esc 仍是不下令开打 → M1 GameOver 占位");
 }
 
-/// M 装载后，鼠标左键（正常 `InputEvent::Click`，非相机手柄/非 HUD 控制条）同样能开始 m2heavy 预览。
+/// M 装载（preview=true）后，鼠标左键（正常 `InputEvent::Click`，非相机手柄/非 HUD 控制条）
+/// 同样能开始预览；预览已装载时 normal SlgScene 的 Esc/Cancel 被忽略（不开打、不返回、不压计时）。
+/// 只有 Backspace 才是返回键；未装载预览时 Esc 语义已在上一测试确认不变。
 #[cfg(feature = "debug-tools")]
 #[test]
-fn m_key_preview_accepts_normal_left_click_to_start() {
+fn m_key_preview_accepts_normal_left_click_to_start_and_ignores_cancel_while_loaded() {
     let Some(mut scene) = start_real(0x0111) else {
         return;
     };
     scene.handle(InputEvent::SlgKey(0x4D));
     assert!(scene.awaiting_order(), "M 装载后仍等待");
+    assert!(scene.preview_demo_enabled());
     assert!(scene.debug_m2approach_snapshot().is_some_and(|s| s.heavy && s.gunfight));
+    // 预览已装载时 Esc/Cancel：不开打（awaiting 仍 true）、不返回（仍 preview_demo_enabled）、不推进。
+    scene.handle(InputEvent::Cancel);
+    assert!(scene.awaiting_order(), "预览已装载时 Esc/Cancel 不得把预览变成 M1 不下令开打");
+    assert!(scene.preview_demo_enabled(), "Esc 不是预览返回键（Backspace 才是）");
+    assert_eq!(scene.frame_count(), 0);
     // 正常左键 Click（画面中央，非相机手柄 270..370/434..471、非底条折叠区）→ 开打。
     scene.handle(InputEvent::Click { x: 320.0, y: 240.0 });
     assert!(!scene.awaiting_order(), "M 装载后鼠标左键 Click 应走正常开打路径");
-    assert!(scene.m2heavy_demo_enabled(), "左键开打后仍是 m2heavy 路线");
-    let snap = scene.debug_m2approach_snapshot().expect("m2heavy snapshot");
+    assert!(scene.preview_demo_enabled(), "左键开打后仍是 preview=true 预览路线");
+    let snap = scene.debug_m2approach_snapshot().expect("preview snapshot");
     assert!(snap.heavy && snap.gunfight && snap.we200_enabled && snap.we202_enabled);
     let logs = scene.logs().join("\n");
-    assert!(logs.contains("收到确认"), "issue_all_attack 的 debug 确认日志应出现：{logs}");
+    assert!(logs.contains("真实战斗预览开始（收到确认）"), "issue_all_attack 的预览确认日志应出现：{logs}");
+    assert!(!logs.contains("[SLG-DEMO] m2gunfight：收到确认"), "预览不得打印旧 debug 演示确认日志");
     scene.tick(1.0 / 60.0);
     let snap = scene.debug_m2approach_snapshot().unwrap();
     assert!(snap.frames >= 1, "开打后第一 tick 应推进 489E50 任务：frames={}", snap.frames);
+    assert_eq!(scene.last_code(), None, "预览不得产生 M1 判定");
 }

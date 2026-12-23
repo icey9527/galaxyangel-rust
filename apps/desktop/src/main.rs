@@ -140,7 +140,9 @@ fn main() -> ExitCode {
 /// docs/239：`--slg-preview` 的编译期分派。
 ///
 /// * 默认 release（含 `debug-tools`）→ [`modes::debug::slg::run_preview`]（复用 SLG 沙箱：640×480 真窗口，
-///   payload=0x0111、cam_script=`m2key`、auto=none 等待真实 Enter/左键、max_frames=200000、camera=cam1）；
+///   payload=0x0111、cam_script=`m2key`、auto=none 等待真实 Enter/左键、max_frames=200000、camera=cam1；
+///   docs/241：M 键装载 preview=true 的真实战斗预览 → 干净预览皮肤/不压 MU103/不进入 M1 judge-finalize；
+///   MU201 真实击毁 + 3.0s 爆炸演出后 preview_finished=true 冻结结束帧，打印 PREVIEW ENDED/outcome=None 并成功退出 0）；
 /// * 无 `debug-tools` 的构建 → 明确打印「此构建不含预览」并返回非零（不静默退回默认窗口）。
 fn run_slg_preview() -> ExitCode {
     #[cfg(feature = "debug-tools")]
