@@ -4333,6 +4333,59 @@ fn m_key_loads_real_battle_preview_once_waits_for_confirm_and_runs_to_preview_fi
     assert_eq!(snap.owner_fuel, 9149);
     assert_eq!((snap.bridge_calls, snap.bridge_fired, snap.beam_shots), (0, false, 0));
     assert!(!snap.finish_done, "preview 不得走旧压 MU103 收尾夹具（finish_done 恒 false）");
+    // ---- docs/245：MU201 侧槽0 WE670 **真实还击**（A 方案：按实测写死，不放宽）----
+    // 真实数值下 MU101 的 WE200/WE202 先把 MU201 打死：MU201 HP 30000 vs MU101 HP 5000，
+    // 而 WE670 要 15 发 × 345 才够；实测 MU201 阵亡时 MU101 还剩 1895 HP、WE670 命中 9 发。
+    assert!(snap.we670_enabled, "preview 路线必须启用 WE670 还击");
+    assert!(snap.we670_turret_turned, "479560 炮塔必须真的转过（否则 θ 恒 155° 一发打不出去）");
+    assert!(
+        snap.we670_shots_spawned > 0,
+        "WE670 必须真的发过弹（实测 27 发），实际 {}",
+        snap.we670_shots_spawned
+    );
+    assert!(
+        snap.we670_hits > 0,
+        "WE670 必须真的命中过 MU101（实测 9 发），实际 {}",
+        snap.we670_hits
+    );
+    assert_eq!(
+        snap.we670_total_damage,
+        snap.we670_hits as i64 * 345,
+        "每发实扣 345（公式伤害）；命中 {} 发 → 实扣 {}",
+        snap.we670_hits,
+        snap.we670_total_damage
+    );
+    assert_eq!(
+        snap.mu101_hp + snap.we670_total_damage,
+        5000,
+        "MU101 起始 5000 − WE670 实扣 = 当前 HP（实测 5000−3105=1895）"
+    );
+    assert!(
+        snap.mu101_hp > 0 && snap.mu101_alive,
+        "**真实数值下 MU201 先被 WE200 击毁**，MU101 尚存活（HP={}）：这是实测结果，不是放宽",
+        snap.mu101_hp
+    );
+    assert_eq!(
+        snap.mu101_killed_frame, None,
+        "本路线 MU101 未被击毁（击毁分支由 m2efduel 路线用真实数据覆盖）"
+    );
+    assert_eq!(
+        snap.we670_ammo_fuel,
+        snap.we670_shots_spawned as i64 * 5,
+        "每发扣 5 燃料（WE670 #16）"
+    );
+    println!(
+        "[docs245-preview] WE670 fired={} hits={} dmg={} firedDmg={} MU101={}/{} killedFrame={:?} turretYaw={:.2}° turretPitch={:.2}°",
+        snap.we670_shots_spawned,
+        snap.we670_hits,
+        snap.we670_total_damage,
+        snap.we670_formula_damage_total,
+        snap.mu101_hp,
+        snap.mu101_alive,
+        snap.mu101_killed_frame,
+        snap.we670_turret_yaw_deg,
+        snap.we670_turret_pitch_deg,
+    );
     // 结束帧冻结：继续 tick 不推进/不产生 outcome。
     let frame_at_end = scene.frame_count();
     let elapsed_at_end = scene.battle_elapsed();
@@ -4348,6 +4401,242 @@ fn m_key_loads_real_battle_preview_once_waits_for_confirm_and_runs_to_preview_fi
     println!(
         "[m-key-preview-test] frames={frames} preview_finished=true last_code=None outcome=None MU201=({hp201},{}) MU103=({hp103},{}) killer={:?}",
         alive201 as u8, alive103 as u8, snap.we200_killed_by
+    );
+}
+
+/// docs/245（F）：**`preview=false` 零侵入**——旧 `--cam-script m2heavy` 路线绝不建 EF 还击、
+/// 绝不打任何 `[SLG-WE670` 前缀的日志、绝不产生 WE670 SFX 事件、HUD 访问器恒 None。
+///
+/// 这是"`preview=false` 一行都不执行、日志也不打"这条硬约束的**机器可验证**证明。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn ef_return_fire_only_runs_in_preview_and_non_preview_route_is_byte_identical() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    // 旧 m2heavy 路线（preview=false）。
+    scene.debug_m2heavy_setup();
+    assert!(!scene.preview_demo_enabled(), "m2heavy 必须 preview=false");
+    assert_eq!(scene.preview_we670_hud(), None, "preview=false 不得暴露 WE670 HUD");
+    assert_eq!(scene.preview_mu101_destroyed(), None, "preview=false 不得暴露击毁状态");
+    assert_eq!(scene.preview_we670_spec_line(), None, "preview=false 不得生成武器规格行");
+    scene.handle(InputEvent::Confirm);
+    let mut all_logs: Vec<String> = Vec::new();
+    for _ in 0..600 {
+        scene.tick(1.0 / 60.0);
+        all_logs = scene.logs();
+        assert!(
+            !all_logs.iter().any(|l| l.contains("SLG-WE670")),
+            "preview=false 路线**不得**出现任何 [SLG-WE670] 日志，实际：{all_logs:?}"
+        );
+        assert!(
+            !all_logs.iter().any(|l| l.contains("**调试压制**")),
+            "preview=false 路线不得出现 m2efduel 压制提示"
+        );
+        assert!(
+            !all_logs.iter().any(|l| l.contains("479560") && l.contains("炮塔转向")),
+            "preview=false 路线不得打炮塔转向日志"
+        );
+    }
+    // 没有任何 WE670 SFX 事件（事件源只在 EF 还击里产生）。
+    let ev = scene.drain_sfx_events();
+    assert!(
+        !ev.iter().any(|e| matches!(
+            e,
+            SlgSfxEvent::We670Fire | SlgSfxEvent::We670Hit
+        )),
+        "preview=false 路线不得产生 WE670 音效事件"
+    );
+}
+
+/// docs/245（G）：真实数据下 **MU201 起手（初始距离 19043.37）绝不开火**——
+/// `max_range=4000` 是表值，不许为好看调大；且炮塔会真的开始转（`479560`）。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn ef_return_fire_out_of_range_at_setup_and_turret_starts_to_turn() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_m2heavy_preview_setup();
+    assert!(scene.preview_demo_enabled());
+    scene.handle(InputEvent::Confirm);
+    // 推进到 EF 还击第一次被驱动的整秒内（此时距离仍远 > 4000）。
+    let mut early_logs: Vec<String> = Vec::new();
+    for _ in 0..30 {
+        scene.tick(1.0 / 60.0);
+        early_logs = scene.logs();
+        let (hp, _mx, fired, _hits, _ld, _fr, killed) = scene
+            .preview_we670_hud()
+            .expect("preview 路线必须有 WE670 HUD");
+        assert_eq!(hp, 5000, "MU101 HP 必须从 5000 起（真值）");
+        assert_eq!(fired, 0, "起手 30 帧内绝不该发弹（距离 19043 > 4000）");
+        assert!(!killed, "起手不可能击毁");
+    }
+    // 必须出现炮塔转向/射程拒的日志痕迹（证明 479560 真的在跑，而不是什么都没做）。
+    let joined = early_logs.join("\n");
+    assert!(
+        joined.contains("SLG-WE670") || joined.contains("WE670"),
+        "preview 路线的 WE670 日志必须存在，实际：{joined}"
+    );
+    let _ = early_logs;
+}
+
+/// docs/245（H）：WE670 的 SFX 符号 / 枪口·命中 CEffect 必须逐字等于真值
+/// （`SLGSE_fire02_`→`seb_0502.wav`、`SLGSE_hit05_`→`seb_0605.wav`、muzzle `*_Muzzle_LargeBeam000`、
+/// hit `*_Hit_LargeShell000`、MU101 击毁 `*_DESTROY_MinimumExplosion008`）。
+#[test]
+fn we670_symbols_are_real_table_values() {
+    use crate::modes::slg::weapon::{
+        MU101_DESTROY_CEFFECT, WE670_FIRE_SE_SYMBOL, WE670_HIT_CEFFECT, WE670_HIT_SE_SYMBOL,
+        WE670_MUZZLE_CEFFECT,
+    };
+    assert_eq!(WE670_MUZZLE_CEFFECT, "SLG_EFFECT_MUZZLE_LargeBeam000", "#50");
+    assert_eq!(WE670_HIT_CEFFECT, "SLG_EFFECT_HIT_LargeShell000", "#52");
+    assert_eq!(WE670_FIRE_SE_SYMBOL, "SLGSE_fire02_", "#8 → SE36 seb_0502.wav");
+    assert_eq!(WE670_HIT_SE_SYMBOL, "SLGSE_hit05_", "#9 → SE60 seb_0605.wav");
+    assert_eq!(
+        MU101_DESTROY_CEFFECT, "SLG_EFFECT_DESTROY_MinimumExplosion008",
+        "MU101 #40 → EFSm2Nm #338 → oe338A（**不是** MU201 的 oe050A）"
+    );
+    // MU201 的击毁 FX 与 MU101 的必须**不是**同一张表（docs/245 §4.4）。
+    assert_ne!(MU101_DESTROY_CEFFECT, "SLG_EFFECT_DESTROY_MinimumExplosion005");
+}
+
+/// docs/245（I）：HUD 文案必须含真实规格（3 管 / 2.0s / 射程 / 3° / 345），
+/// 且必须明写"单舰子集"边界，不许把子集包装成完整还原。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn preview_we670_spec_line_states_real_values_and_subset_boundary() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_m2heavy_preview_setup();
+    let line = scene.preview_we670_spec_line().expect("preview 路线必须有规格行");
+    for needle in [
+        "WE670", "电磁轨道炮", "3", "2.0", "1000", "4000", "3°", "345", "MU101",
+    ] {
+        assert!(line.contains(needle), "规格行必须含 {needle:?}，实际：{line}");
+    }
+    assert!(
+        line.contains("槽0") || line.contains("slot0") || line.contains("单槽"),
+        "必须写明只有槽0（其余 5 槽未接）：{line}"
+    );
+    assert!(
+        line.contains("子集"),
+        "必须写明这是子集（不得假装完整还原）：{line}"
+    );
+}
+
+/// docs/245（E）：`--cam-script m2efduel` 的规则层场景（**真实数据**）——
+/// 「调试：MU101 侧 WE200/WE202 发弹压到 0（**调试压制，非原版行为**），只观察 MU201 槽0 WE670
+/// 还击」→ 断言 MU101 被 15 发 × 345 打到 0、走 `oe338A`(1.0s) 后 `preview_finished`、
+/// 结束语义是「MU101 被击毁」且 `last_code/outcome/win` 恒 None（不结算原版胜负）。
+///
+/// 这条测试给「MU101 被击毁」分支提供**真实数据**证据；纯 `--slg-preview`（双方都开火）在真实
+/// 数值下是 MU201 先被打死（MU101 剩 1895），由上面那条测试固定。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn m2efduel_suppresses_mu101_weapons_and_we670_kills_mu101_at_15_hits() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    let mu101_initial = {
+        let u = scene.unit("MU101").expect("MU101");
+        (u.hp, u.max_hp, u.alive)
+    };
+    assert_eq!(mu101_initial, (5000, 5000, true), "MU101 真实 HP 5000/5000（真值，不得调）");
+    scene.debug_m2efduel_setup();
+    assert!(scene.preview_demo_enabled(), "m2efduel 复用 preview=true（只有 preview 驱动 EF 还击）");
+    assert!(scene.awaiting_order(), "setup 不改 awaiting_order");
+    // 调试压制提示必须出现且明确标注"不是原版行为"（在首次驱动 tick 打）。
+    scene.handle(InputEvent::Confirm);
+    assert!(!scene.awaiting_order());
+    assert_eq!(scene.last_code(), None, "预览不得产生 M1 判定 code");
+
+    // MU201 的 WE670 命中/伤害逐步核对：**按 HIT 日志逐发核对**（HP 差值在 tick 边界上会把
+    // 多个命中合并成 345 的倍数甚至跨 tick 拼成非倍数，不可靠）。
+    let mut hit_dmgs: Vec<i64> = Vec::new();
+    let mut hit_log_seen = 0usize;
+    let mut damage_applied_total = 0i64;
+    let mut ticks = 0u32;
+    let mut suppress_logged = false;
+    while ticks < 30000 && !scene.preview_finished() {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+        if scene
+            .logs()
+            .iter()
+            .any(|l| l.contains("**调试压制**") && l.contains("不是原版行为"))
+        {
+            suppress_logged = true;
+        }
+        // 日志环只有 7 条 → 每 tick 扫描新增的 `[SLG-WE670 ... HIT]` 行并立刻解析伤害。
+        {
+            let logs = scene.logs();
+            let hits: Vec<&String> = logs.iter().filter(|l| l.contains(" HIT] shot=")).collect();
+            for l in hits.iter().skip(hit_log_seen.min(hits.len())) {
+                if let Some(p) = l.find("dmg=") {
+                    let rest = &l[p + 4..];
+                    let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(d) = num.parse::<i64>() {
+                        hit_dmgs.push(d);
+                    }
+                }
+            }
+            hit_log_seen = hits.len();
+        }
+    }
+    assert!(
+        suppress_logged,
+        "m2efduel 必须打印「调试压制/不是原版行为」提示（否则就是假装原版行为）"
+    );
+    assert!(scene.preview_finished(), "MU101 被打到 0 + oe338A 1.0s 后应 preview_finished（ticks={ticks}）");
+    assert_eq!(
+        scene.preview_mu101_destroyed(),
+        Some(true),
+        "结束语义必须是「MU101 被击毁」这一分支"
+    );
+    let (hp101, alive101) = {
+        let u = scene.unit("MU101").expect("MU101");
+        (u.hp, u.alive)
+    };
+    assert_eq!((hp101, alive101), (0, false), "MU101 真实 HP 归零阵亡");
+    // MU201 必须还活着（本路线 MU101 不开火）。
+    let (hp201, alive201) = {
+        let u = scene.unit("MU201").expect("MU201");
+        (u.hp, u.alive)
+    };
+    assert!(alive201 && hp201 > 0, "m2efduel 里 MU201 不该被击毁（hp={hp201} alive={alive201}）");
+    // 每发伤害必须严格 345（14 发 4830 余 170，第 15 发归零）；若出现 34 说明走了 E+68=0 分支，
+    // 必须被记到 seen_other 里而不是被静默忽略（本子集的确定性替代固定走 1/1 → 345）。
+    // **每一发公式伤害都必须是 345**（PI2001 的 E+68/E+72 走 94.9% 的 1/1 分支；本子集确定性替代）。
+    assert!(!hit_dmgs.is_empty(), "必须至少有一条 HIT 日志（否则 count 统计无意义）");
+    assert!(
+        hit_dmgs.iter().all(|d| *d == 345),
+        "每发公式伤害都应 345，实际：{:?}",
+        hit_dmgs
+    );
+    // 命中数 = 15（5000 HP / 345）；末发把 170 打到 0 → HP 不为负所以实扣总和正好 5000。
+    assert_eq!(hit_dmgs.len(), 15, "5000 HP / 345 = 15 发命中（实际 {} 发）", hit_dmgs.len());
+    let (hp_now, _mx, fired, hits, _ld, _fr, killed) =
+        scene.preview_we670_hud().expect("m2efduel 应有 WE670 HUD");
+    assert_eq!(hits, 15, "HUD 命中数必须 = 15（发弹 {fired}）");
+    assert!(killed, "HUD 的 killed 标志必须为 true");
+    assert_eq!(hp_now, 0, "MU101 HP 归零");
+    // 结束语义：不结算原版胜负。
+    assert_eq!(scene.last_code(), None);
+    assert!(scene.victory_write().is_none());
+    assert!(!scene.is_finished());
+    assert_eq!(scene.take_outcome(), None);
+    // 结束帧冻结。
+    let frame_at_end = scene.frame_count();
+    for _ in 0..60 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert_eq!(scene.frame_count(), frame_at_end, "预览结束帧应冻结");
+    println!(
+        "[m2efduel-test] ticks={ticks} MU101=({hp101},{}) MU201=({hp201},{}) hitDmgs={hit_dmgs:?}",
+        alive101 as u8, alive201 as u8
     );
 }
 

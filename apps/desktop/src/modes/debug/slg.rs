@@ -950,7 +950,7 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" | "m2watch" | "m2battle" | "m2approach" | "m2gunfight" | "m2heavy" | "m2key" => low,
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" | "m2watch" | "m2battle" | "m2approach" | "m2gunfight" | "m2heavy" | "m2key" | "m2efduel" => low,
             _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/m2gunfight/m2heavy/m2key/none，拿到 {raw:?}")),
             }
         }
@@ -1019,6 +1019,7 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "m2gunfight" => "m2gunfight",
         "m2heavy" => "m2heavy",
         "m2key" => "m2key",
+        "m2efduel" => "m2efduel",
         other => {
             eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/m2gunfight/m2heavy/m2key/none，拿到 {other:?}");
             return ExitCode::FAILURE;
@@ -1391,7 +1392,7 @@ impl Sandbox {
                     self.request_shot(renderer, name);
                 }
             }
-            "m2heavy" | "m2key" => {
+            "m2heavy" | "m2key" | "m2efduel" => {
                 // docs/239：`m2key` 复用 m2heavy 的 13 个时点/文件名/入队逻辑（入口不同：M 键装载）。
                 if let Some(shot) = self.m2heavy_queue.pop_front() {
                     let name = shot.file(self.payload);
@@ -1410,7 +1411,7 @@ impl Sandbox {
     /// docs/241：本沙箱路线是否走**玩家真实战斗预览**（`--slg-preview` 与 `--cam-script m2key`
     /// 都经 frame 3 的 M 键进入 preview=true；仅 0x0111）。旧 `m2heavy` 等路线恒 false。
     fn is_preview_route(&self) -> bool {
-        self.payload == 0x0111 && self.cam_script == "m2key"
+        self.payload == 0x0111 && (self.cam_script == "m2key" || self.cam_script == "m2efduel")
     }
 
     fn start_result(&mut self, renderer: &mut Renderer) {
@@ -1651,6 +1652,16 @@ impl Sandbox {
                             // docs/237：m2gunfight 基础 + 槽3 WE202 中型导弹（仅 debug-tools / 仅 0x0111）。
                             if let Some(scene) = self.scene.as_mut() {
                                 scene.debug_m2heavy_setup();
+                                scene.debug_m2approach_view();
+                            }
+                        }
+                        "m2efduel" => {
+                            // docs/245：`--cam-script m2efduel` —— 调试对局：MU101 侧 WE200/WE202
+                            // 发弹被压到 0（**调试压制，非原版行为**），只观察 MU201 槽0 WE670 还击。
+                            // 与 preview 完全同一套真实移动/火控/弹道/345 伤害/FX/SE 代码（preview=true，
+                            // 因为只有 preview 才驱动 EF 还击），差别只是 `ef_duel_suppress_mu101`。
+                            if let Some(scene) = self.scene.as_mut() {
+                                scene.debug_m2efduel_setup();
                                 scene.debug_m2approach_view();
                             }
                         }
@@ -1944,17 +1955,37 @@ impl Sandbox {
                                 self.preview_end_shot_pending = true;
                                 let (hp201, alive201) =
                                     scene.unit("MU201").map_or((-1, false), |u| (u.hp, u.alive));
+                                let (hp101, alive101) =
+                                    scene.unit("MU101").map_or((-1, false), |u| (u.hp, u.alive));
                                 let (hp103, alive103) =
                                     scene.unit("MU103").map_or((-1, false), |u| (u.hp, u.alive));
                                 let (aw, ef) = scene.living();
-                                println!(
-                                    "[slg-preview] PREVIEW ENDED: MU201 destroyed hp={hp201} alive={alive201} | MU103 hp={hp103} alive={alive103} | last_code={:?} outcome=None finished={} | AW存活={aw} EF存活={ef} frame={} battle_elapsed={:.3}s",
-                                    scene.last_code(),
-                                    scene.is_finished(),
-                                    scene.frame_count(),
-                                    scene.battle_elapsed()
-                                );
-                                println!("[slg-preview] 真实战斗预览结束：MU201 被击毁（WE200/WE202真实子集；不结算原版胜负）——outcome=None 属预期，不是失败");
+                                // docs/245：结束文案/结论文按**真实结果**分叉（MU201 槽0 WE670 还击
+                                // 可能先打掉 MU101；谁先死就写谁，不预设、不改判据）。
+                                let mu101_killed =
+                                    scene.preview_mu101_destroyed().unwrap_or(false);
+                                let we670 = scene.preview_we670_hud();
+                                let (w_fired, w_hits, w_last) = we670
+                                    .map_or((0, 0, None), |t| (t.2, t.3, t.4));
+                                if mu101_killed {
+                                    println!(
+                                        "[slg-preview] PREVIEW ENDED: MU101 destroyed hp={hp101} alive={alive101}（by MU201 槽0 WE670）| MU201 hp={hp201} alive={alive201} | MU103 hp={hp103} alive={alive103} | WE670 fired={w_fired} hits={w_hits} lastDmg={w_last:?} | last_code={:?} outcome=None finished={} | AW存活={aw} EF存活={ef} frame={} battle_elapsed={:.3}s",
+                                        scene.last_code(),
+                                        scene.is_finished(),
+                                        scene.frame_count(),
+                                        scene.battle_elapsed()
+                                    );
+                                    println!("[slg-preview] 真实战斗预览结束：MU101 被击毁（MU201 槽0 WE670 真实子集；不结算原版胜负）——outcome=None 属预期，不是失败");
+                                } else {
+                                    println!(
+                                        "[slg-preview] PREVIEW ENDED: MU201 destroyed hp={hp201} alive={alive201} | MU101 hp={hp101} alive={alive101} | MU103 hp={hp103} alive={alive103} | WE670 fired={w_fired} hits={w_hits} | last_code={:?} outcome=None finished={} | AW存活={aw} EF存活={ef} frame={} battle_elapsed={:.3}s",
+                                        scene.last_code(),
+                                        scene.is_finished(),
+                                        scene.frame_count(),
+                                        scene.battle_elapsed()
+                                    );
+                                    println!("[slg-preview] 真实战斗预览结束：MU201 被击毁（WE200/WE202真实子集；不结算原版胜负）——outcome=None 属预期，不是失败");
+                                }
                             }
                         }
                     }
@@ -2243,14 +2274,20 @@ fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u6
     let phase = sb.phase;
     let failed = sb.failed.clone();
     let result_soa = sb.result_soa.clone();
-    let preview_route = cam_script == "m2key" && payload == 0x0111;
+    let preview_route = (cam_script == "m2key" || cam_script == "m2efduel") && payload == 0x0111;
     let preview_nat = preview_route && sb.scene.as_ref().is_some_and(|s| s.preview_finished());
     // docs/241：结束时再次读取单位状态（MU201 阵亡、MU103 仍存活、last_code/outcome 保持 None）。
     let preview_units = preview_route.then(|| {
         let s = sb.scene.as_ref().expect("preview route has scene");
         let u201 = s.unit("MU201").map_or((-1, false), |u| (u.hp, u.alive));
+        let u101 = s.unit("MU101").map_or((-1, false), |u| (u.hp, u.alive));
         let u103 = s.unit("MU103").map_or((-1, false), |u| (u.hp, u.alive));
-        (u201, u103, s.last_code(), s.is_finished())
+        // docs/245：谁被击毁 + WE670 真实统计（收尾打印用；不参与 PASS/FAIL 判据）。
+        let mu101_killed = s.preview_mu101_destroyed().unwrap_or(false);
+        let we670 = s
+            .preview_we670_hud()
+            .map_or((0, 0, None), |t| (t.2, t.3, t.4));
+        (u201, u101, u103, s.last_code(), s.is_finished(), mu101_killed, we670)
     });
     drop(slot);
     if let Err(e) = run_result {
@@ -2267,11 +2304,33 @@ fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u6
             return ExitCode::FAILURE;
         }
         if preview_nat {
-            let ((hp201, alive201), (hp103, alive103), last_code, finished) =
-                preview_units.unwrap_or(((-1, false), (-1, false), None, false));
-            println!(
-                "[slg-preview] PREVIEW ENDED: MU201 destroyed hp={hp201} alive={alive201} | MU103 hp={hp103} alive={alive103} | last_code={last_code:?} outcome=None finished={finished} | frames={frames} shots={shots} → exit 0（真实子集预览：WE200+WE202；不结算原版胜负、不写回剧情）"
-            );
+            let (
+                (hp201, alive201),
+                (hp101, alive101),
+                (hp103, alive103),
+                last_code,
+                finished,
+                mu101_killed,
+                (w_fired, w_hits, w_last),
+            ) = preview_units.unwrap_or((
+                (-1, false),
+                (-1, false),
+                (-1, false),
+                None,
+                false,
+                false,
+                (0, 0, None),
+            ));
+            // docs/245：按真实结果分叉（MU201 槽0 WE670 可能先打掉 MU101）。
+            if mu101_killed {
+                println!(
+                    "[slg-preview] PREVIEW ENDED: MU101 destroyed hp={hp101} alive={alive101}（by MU201 槽0 WE670）| MU201 hp={hp201} alive={alive201} | MU103 hp={hp103} alive={alive103} | WE670 fired={w_fired} hits={w_hits} lastDmg={w_last:?} | last_code={last_code:?} outcome=None finished={finished} | frames={frames} shots={shots} → exit 0（真实子集预览：WE670 还击；不结算原版胜负、不写回剧情）"
+                );
+            } else {
+                println!(
+                    "[slg-preview] PREVIEW ENDED: MU201 destroyed hp={hp201} alive={alive201} | MU101 hp={hp101} alive={alive101} | MU103 hp={hp103} alive={alive103} | WE670 fired={w_fired} hits={w_hits} | last_code={last_code:?} outcome=None finished={finished} | frames={frames} shots={shots} → exit 0（真实子集预览：WE200+WE202；不结算原版胜负、不写回剧情）"
+                );
+            }
             return ExitCode::SUCCESS;
         }
         if outcome.is_none() {
@@ -2663,23 +2722,23 @@ mod tests {
     /// m2battle 六舰同帧命中/发射都只请求一次播放；空事件不触发任何播放。
     #[test]
     fn sfx_tick_plan_coalesces_same_frame_multi_ship_events() {
-        assert_eq!(plan_sfx_tick(&[]), SfxTickPlan { hit: false, start: false, we200_fire: 0, we200_hit: 0, we202_fire: 0, we202_hit: 0, we202_fly: 0 });
+        assert_eq!(plan_sfx_tick(&[]), SfxTickPlan { hit: false, start: false, we200_fire: 0, we200_hit: 0, we202_fire: 0, we202_hit: 0, we202_fly: 0 , ..SfxTickPlan::default() });
         let six_starts = vec![SlgSfxEvent::BeamStart; 6];
-        assert_eq!(plan_sfx_tick(&six_starts), SfxTickPlan { hit: false, start: true, we200_fire: 0, we200_hit: 0, we202_fire: 0, we202_hit: 0, we202_fly: 0 });
+        assert_eq!(plan_sfx_tick(&six_starts), SfxTickPlan { hit: false, start: true, we200_fire: 0, we200_hit: 0, we202_fire: 0, we202_hit: 0, we202_fly: 0 , ..SfxTickPlan::default() });
         let six_hits = vec![SlgSfxEvent::BeamHit; 6];
-        assert_eq!(plan_sfx_tick(&six_hits), SfxTickPlan { hit: true, start: false, we200_fire: 0, we200_hit: 0, we202_fire: 0, we202_hit: 0, we202_fly: 0 });
+        assert_eq!(plan_sfx_tick(&six_hits), SfxTickPlan { hit: true, start: false, we200_fire: 0, we200_hit: 0, we202_fire: 0, we202_hit: 0, we202_fly: 0 , ..SfxTickPlan::default() });
         let mut mixed = vec![SlgSfxEvent::BeamStart];
         mixed.extend(vec![SlgSfxEvent::BeamHit; 6]);
-        assert_eq!(plan_sfx_tick(&mixed), SfxTickPlan { hit: true, start: true, we200_fire: 0, we200_hit: 0, we202_fire: 0, we202_hit: 0, we202_fly: 0 });
+        assert_eq!(plan_sfx_tick(&mixed), SfxTickPlan { hit: true, start: true, we200_fire: 0, we200_hit: 0, we202_fire: 0, we202_hit: 0, we202_fly: 0 , ..SfxTickPlan::default() });
         // docs/233：WE200 FIRE/HIT 各自计数（不并入 0x1002 的 start/hit；同 tick 2 发也照实记 2 个请求，
         // 由 SlgSfx 的 SE38/SE60 实例池再做 short dedupe / #1=2 上限）。
         assert_eq!(
             plan_sfx_tick(&[SlgSfxEvent::We200Fire]),
-            SfxTickPlan { hit: false, start: false, we200_fire: 1, we200_hit: 0, we202_fire: 0, we202_hit: 0, we202_fly: 0 }
+            SfxTickPlan { hit: false, start: false, we200_fire: 1, we200_hit: 0, we202_fire: 0, we202_hit: 0, we202_fly: 0 , ..SfxTickPlan::default() }
         );
         assert_eq!(
             plan_sfx_tick(&[SlgSfxEvent::We200Hit]),
-            SfxTickPlan { hit: false, start: false, we200_fire: 0, we200_hit: 1, we202_fire: 0, we202_hit: 0, we202_fly: 0 }
+            SfxTickPlan { hit: false, start: false, we200_fire: 0, we200_hit: 1, we202_fire: 0, we202_hit: 0, we202_fly: 0 , ..SfxTickPlan::default() }
         );
         let mixed_we200 = vec![
             SlgSfxEvent::BeamStart,
@@ -2692,7 +2751,7 @@ mod tests {
         ];
         assert_eq!(
             plan_sfx_tick(&mixed_we200),
-            SfxTickPlan { hit: true, start: true, we200_fire: 2, we200_hit: 3, we202_fire: 0, we202_hit: 0, we202_fly: 0 }
+            SfxTickPlan { hit: true, start: true, we200_fire: 2, we200_hit: 3, we202_fire: 0, we202_hit: 0, we202_fly: 0 , ..SfxTickPlan::default() }
         );
         // 51 发完整序列（每 tick 1 FIRE，0.15s 间隔由规则层决定）：事件数守恒 → 51 次 play_we200_fire。
         let fifty_one: Vec<SfxTickPlan> = (0..51).map(|_| plan_sfx_tick(&[SlgSfxEvent::We200Fire])).collect();
@@ -2808,6 +2867,23 @@ mod tests {
             we202_fx_first_fire_frame: None,
             we202_fx_first_hit_frame: None,
             kill_fx_killer: None,
+            // docs/245：旧 m2approach 路线不启用 WE670 还击。
+            we670_enabled: false,
+            we670_turret_yaw_deg: 0.0,
+            we670_turret_pitch_deg: 0.0,
+            we670_turret_turned: false,
+            we670_candidates: 0,
+            we670_would_fire: 0,
+            we670_shots_spawned: 0,
+            we670_hits: 0,
+            we670_total_damage: 0,
+            we670_formula_damage_total: 0,
+            we670_rejected_range: 0,
+            we670_rejected_angle: 0,
+            we670_ammo_fuel: 0,
+            mu101_hp: 5000,
+            mu101_alive: true,
+            mu101_killed_frame: None,
         }
     }
 

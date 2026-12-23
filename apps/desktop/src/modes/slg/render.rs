@@ -38,6 +38,8 @@ const C_EF: [u8; 3] = [255, 175, 145];
 const C_DEAD: [u8; 3] = [165, 100, 105];
 const C_AIMED: [u8; 3] = [255, 215, 95];
 const C_HINT: [u8; 3] = [255, 232, 130];
+/// docs/245：预览 HUD 的 MU101 低血/被击毁提示色（红；复用 docs/208 pgured 思路但不闪）。
+const C_BAD: [u8; 3] = [255, 120, 120];
 
 fn fill_rect(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, rgba: [u8; 4]) {
     let x0 = x.max(0);
@@ -537,46 +539,93 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
     // `debug_m2approach_hud_line()` 对 preview 返回 None）。未按 M 的默认局与旧调试路线
     // （preview=false）继续走原分支，像素/文本逐字节不变。
     if scene.preview_demo_enabled() {
-        // 4 行短提示（SystemFont 15px 实际 CJK 宽约 19px → 每行 ≤ ~440px，全部落在 512px 面板内、
-        // 不遮右侧时间）；面板高 72（y=2..74），不占旧 debug 横幅的 y=58..174 区域。
-        fill_rect(&mut c, 2, 2, 512, 72, premul([10, 14, 24], 185));
+        // docs/246：预览 HUD 8 行（标题/口径/状态/MU101 HP/WE670 累计/武器规格/边界/按键）。
+        // 真机踩坑：docs/245 首版的副行与规格行实测 628px / 971px，被 `draw_text` 的 max_w 像素截断
+        // 成半句（“非原版/未接”之类的诚实口径会被切掉）。现在每行都用 `simhei 15px` 实测宽度
+        // （`PIL ImageFont.getlength`）控制在 ≤470px，仍落在 512px 面板内、不遮右侧时间；
+        // 行距 16、8 行（y=4..131）→ 面板高 132（y=2..134），仍不占旧 debug 横幅的 y=58..174
+        // 区域（预览路线本就不画旧横幅）。
+        fill_rect(&mut c, 2, 2, 512, 132, premul([10, 14, 24], 185));
         if let Some(fb) = font_body {
             draw_text(
                 &mut c,
                 fb,
                 6,
                 4,
-                "真实战斗预览 · MU101 对 MU201（单舰子集）",
+                "真实战斗预览 · 非原版完整战斗 · 单舰子集",
                 C_HINT,
-                400,
+                470,
             );
             draw_text(
                 &mut c,
                 fb,
                 6,
                 20,
-                "WE200+WE202 真实实弹 · 非原版完整战斗/非默认局",
+                "MU101 对 MU201 ｜ WE200+WE202 → MU201 ｜ WE670 → MU101",
                 C_DIM,
-                400,
+                470,
             );
             let u201 = scene.unit("MU201").map(|u| (u.hp, u.max_hp)).unwrap_or((0, 0));
             // 状态行：预览结束/等待/进行中。**不显示** code/胜/负/outcome（预览不结算原版胜负）。
             let status = if scene.preview_finished() {
-                "预览结束：MU201 被击毁（不结算原版胜负）".to_owned()
+                // docs/245：结束文案按**真实结果**分叉（谁先死就写谁，不预设）。
+                match scene.preview_mu101_destroyed() {
+                    Some(true) => "预览结束：MU101 被击毁（不结算原版胜负）".to_owned(),
+                    _ => "预览结束：MU201 被击毁（不结算原版胜负）".to_owned(),
+                }
             } else if scene.awaiting_order() {
                 "等待指令 · Enter/左键 开始预览".to_owned()
             } else {
                 format!("预览中 f={} · MU201 HP {}/{}", scene.frame_count(), u201.0, u201.1)
             };
-            draw_text(&mut c, fb, 6, 36, &status, C_TEXT, 400);
+            draw_text(&mut c, fb, 6, 36, &status, C_TEXT, 470);
+            // docs/245：MU101 HP 行 + 最近一次 WE670 命中反馈（真实数值，不是编的 −345 常量）。
+            if let Some((hp, max_hp, fired, hits, last_dmg, last_frame, killed)) =
+                scene.preview_we670_hud()
+            {
+                let line = match (last_dmg, last_frame, killed) {
+                    (Some(d), Some(fr), _) => {
+                        format!("MU101 HP {hp}/{max_hp} ← WE670 −{d}（f={fr}）")
+                    }
+                    _ => format!("MU101 HP {hp}/{max_hp}（未被 WE670 命中）"),
+                };
+                // MU101 低血/被击毁 → 变红（docs/208 pgured 低血红闪思路的简化：不闪，只换色）。
+                let color = if killed || hp * 4 <= max_hp.max(1) {
+                    C_BAD
+                } else {
+                    C_TEXT
+                };
+                draw_text(&mut c, fb, 6, 52, &line, color, 470);
+                draw_text(
+                    &mut c,
+                    fb,
+                    6,
+                    68,
+                    &format!("WE670：发弹 {fired} · 命中 {hits} · 345/发（15 发击毁 MU101）"),
+                    C_DIM,
+                    470,
+                );
+            }
+            // docs/245/246：MU201 槽0 WE670 真实规格行（射程/容差/散布/冷却/管数 全来自真表）。
+            // 拆成两行（规格真值 + 射程/角度/子集边界），避免单行 971px 被截断成半句。
+            let spec = scene
+                .preview_we670_spec_line()
+                .unwrap_or_else(|| "MU201 槽0 WE670：不适用".to_owned());
+            let mut spec_lines = spec.split('\n');
+            if let Some(l1) = spec_lines.next() {
+                draw_text(&mut c, fb, 6, 84, l1, C_HINT, 470);
+            }
+            if let Some(l2) = spec_lines.next() {
+                draw_text(&mut c, fb, 6, 100, l2, C_DIM, 470);
+            }
             let hint = if scene.preview_finished() {
                 "按 Backspace 或 Enter 返回 M1 等待 · 不回写剧情"
             } else if scene.awaiting_order() {
-                "按 Backspace 取消并返回 M1 等待 · 不结算原版胜负"
+                "按 Backspace 取消并返回 M1 等待"
             } else {
-                "按 Backspace 结束预览并返回 M1 等待 · 不结算胜负"
+                "按 Backspace 结束预览并返回 M1 等待"
             };
-            draw_text(&mut c, fb, 6, 52, hint, C_HINT, 400);
+            draw_text(&mut c, fb, 6, 116, hint, C_HINT, 470);
         }
     } else {
         fill_rect(&mut c, 2, 2, 410, 54, premul([10, 14, 24], 185));

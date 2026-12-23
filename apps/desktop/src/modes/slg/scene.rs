@@ -207,6 +207,14 @@ pub(crate) enum SlgSfxEvent {
     /// docs/237：WE202 飞行 SE `SLGSE_flying07_` → SE#33 → `seb_0307.wav`。
     /// **近似触发点**：原版触发时机未闭合（docs/236 §7.2），只在发射成功时播一次。
     We202Fly,
+    /// docs/245：MU201 槽0 **WE670** 开火成功（`478A80` 发弹成功，每次 FIRE 一条）→
+    /// `SLGSE_fire02_` → SE#36 → `seb_0502.wav`。**只**由 preview 的 EF 还击 FIRE 入队
+    /// （不是 0x1002 SE20、也不是 WE200 的 SE38 → 不同 wav/不同池）。
+    We670Fire,
+    /// docs/245：**WE670** 命中 MU101（`4751E0` 命中分支，每次 HIT 一条，含扣血门关闭）→
+    /// `SLGSE_hit05_` → SE#60 → `seb_0605.wav`。与 WE200 命中**同一个真实 SE id/wav**，
+    /// 但作为**独立事件类型**入队（便于日志/测试区分是谁打谁），播放侧共用 SE60 池。
+    We670Hit,
 }
 
 /// docs/222（仅 debug-tools）：`--cam-script m2battle` 多舰 0x1002 切片演示的固定配对。
@@ -481,6 +489,67 @@ impl We200FxRuntime {
     }
 }
 
+/// docs/245（仅 debug-tools，**仅 preview=true**）：MU201 槽0 真实武器 WE670 **还击 MU101** 运行态。
+///
+/// 与 `M2ApproachWeapon`（owner=MU101 移动 / target=MU201 静止）**并存且方向相反**：
+/// * owner = MU201（`M2APPROACH_TARGET`，静止）——真实 `ou36A_frame.x` 骨架的 `ou36_Turret_01`
+///   与 3 根 muzzle 帧 `muzzle01_1..3`；
+/// * target = MU101（`M2APPROACH_OWNER`，移动）——**目标速度不能写 0**：用 `demo.unit.s` /
+///   `demo.unit.forward()`，否则 WE670 的提前量二分（`+216=8s`）会退化成直瞄。
+///
+/// 真值来源（docs/245）：`Wepon1.idx` WE670（3 管 / `+52=0` / 冷却 2.0s / 威力 500 / 燃料 5 /
+/// 弹速 1500 / 提前上界 8s / 容差 3° / 散布 3° / 射程 [1000,4000] / mask 0x0F）、
+/// `Unit_EF1.idx` UN2107 槽0（`ou36_Turret_01` + `muzzle01_1..3`）、`PI2001` 系数（`A+564=0`、
+/// `A+988=0.50`、`A+964=0.50`、`A+960=0.05`、`A+968=0`）、`PI1002` 目标系数
+/// （`T+564=1.0`、`T+948=100`、`T+980=0.10`、`T+952=1.0`）→ `4751E0` f32 **345/发**。
+///
+/// **只在 `demo.preview == true` 时构建/驱动**（`preview=false` 一行都不执行、日志也不打）。
+#[cfg(feature = "debug-tools")]
+struct EfReturnFire {
+    /// 参数化火控（WE670 profile；3 管计时表是 `Vec`）。
+    fc: super::weapon::ProfileFireControl,
+    /// MU201 真实骨架 `ou36A_frame.x`（`ou36_Turret_01` / `muzzle01_1..3` 均来自这里）。
+    skeleton: super::weapon::SkeletonFrames,
+    /// MU101 的 `class_code`（`CL02`）→ 选择表索引 2 → 位值 2；`& mask 0x0F = 2` 通过。
+    target_class_selector: u16,
+    target_class_code: String,
+    stats: super::weapon::WeaponStats,
+    initial_cooldown: f32,
+    initial_preheat: f32,
+    initial_timers: Vec<f32>,
+    initial_fuel: i64,
+    /// 弹体系统（复用 `weapon_shot.rs` 的 `WeaponShots`；`weapon_type=0x0670` 由 profile 传入）。
+    shots: super::weapon_shot::WeaponShots,
+    /// MU101 的真实模型包围球（世界空间；MU101 会移动 → 每 tick 重算）。
+    target_sphere: super::weapon_shot::TargetSphere,
+    /// MU101 的 mox 名（来源标注）。
+    target_mox: String,
+    /// MU101 目标系数（`T+564/T+948/T+980/T+952` 来自 `CombatStats`）。
+    target_coeffs: super::weapon_shot::We200TargetCoeffs,
+    damage_gate: super::weapon_shot::DamageGate,
+    /// WE670 真实枪口/命中 CEffect 实例（复用 `We200FxRuntime`：纯“实例 + 统计”，与 owner 无关）。
+    fx: We200FxRuntime,
+    /// 已打印的 `end_log` 下标。
+    logged_ends: usize,
+    /// 下一行周期汇总日志的 tick。
+    next_periodic_log_frame: u64,
+    logged_first_drive: bool,
+    /// 首次进入射程门（`would_fire` 第一次可能）的 tick 与当时距离（日志/测试用）。
+    first_in_range_frame: Option<u64>,
+    first_in_range_dist: Option<f32>,
+    /// 累计 479B50 候选里 `reject=Range` / `Angle` 的计数（日志核对）。
+    rejected_range: u64,
+    rejected_angle: u64,
+    /// 最近一次命中 MU101 的伤害（HUD `← WE670 命中 −345` 用）与帧号。
+    last_hit_dmg: Option<i64>,
+    last_hit_frame: Option<u64>,
+    /// MU101 被本武器击毁的时刻（`battle_elapsed`）与当 tick 的 MU101 真实世界矩阵。
+    killed_at: Option<f32>,
+    killed_world: Option<[f32; 16]>,
+    /// 击杀时刻的帧号（日志）。
+    killed_frame: Option<u64>,
+}
+
 /// docs/237（仅 debug-tools，仅 m2heavy）：槽3 WE202 中型导弹运行态。与 `We200Runtime`（`M2ApproachWeapon.fc`）
 /// **完全独立**：自己的火控状态（cooldown/preheat/timer）、统计、导弹系统、CEffect 实例；燃料写回
 /// 同一 `M1Unit.fuel`（唯一燃料源；WE200 先扣、WE202 后扣，顺序同 4847C0 槽循环）。
@@ -669,6 +738,18 @@ struct M2ApproachDemo {
     max_s: f32,
     /// docs/230：WE200 普通武器火控候选子集（仅 debug m2approach；None = 骨架/映射不可用 → 不产生候选）。
     weapon: Option<M2ApproachWeapon>,
+    /// docs/245：MU201 槽0 真实武器 WE670 还击 MU101（**仅 preview=true 时 Some**；其它路线恒 None
+    /// → 一行不执行、日志也不打）。
+    ef_return_fire: Option<EfReturnFire>,
+    /// docs/245：MU101 被 WE670 击毁后「死亡后停止移动子集」的日志只打一次。
+    logged_ef_kill_freeze: bool,
+    /// docs/245：m2efduel 的「调试压制」日志只打一次。
+    logged_ef_duel_suppress: bool,
+    /// docs/245（**仅 debug-tools 的 `--cam-script m2efduel`**）：把 MU101 侧的普通武器
+    /// （WE200 槽0 + WE202 槽3）**压制为 0 发**，只观察 MU201 的 WE670 还击。
+    /// **这是调试压制，不是原版行为**（原版不会让玩家舰不开火）；只在 preview=true 且该标志
+    /// 为 true 时生效，其它路线恒 false → 一行都不执行。
+    ef_duel_suppress_mu101: bool,
 }
 
 /// docs/227（仅 debug-tools）：`m2approach` 观测快照（debug 沙箱按真实状态触发额外截图用）。
@@ -803,6 +884,27 @@ pub(crate) struct M2ApproachSnapshot {
     pub we202_fx_first_hit_frame: Option<u64>,
     /// docs/237：击毁爆炸触发时的真实 killer（WE200/WE202；未触发 None）。
     pub kill_fx_killer: Option<&'static str>,
+    /// docs/245：MU201 侧槽0 WE670 还击是否启用（preview=false 恒 false）。
+    pub we670_enabled: bool,
+    /// 479560 炮塔转向累积角（度）与最近一 tick 是否转过。
+    pub we670_turret_yaw_deg: f32,
+    pub we670_turret_pitch_deg: f32,
+    pub we670_turret_turned: bool,
+    /// WE670 火控/弹体统计（preview=false 恒 0）。
+    pub we670_candidates: u64,
+    pub we670_would_fire: u64,
+    pub we670_shots_spawned: u64,
+    pub we670_hits: u64,
+    pub we670_total_damage: i64,
+    pub we670_formula_damage_total: i64,
+    pub we670_rejected_range: u64,
+    pub we670_rejected_angle: u64,
+    pub we670_ammo_fuel: i64,
+    /// MU101 当前 HP/alive（WE670 的唯一 HP 源；preview=false 保持初始 5000/true）。
+    pub mu101_hp: i64,
+    pub mu101_alive: bool,
+    /// MU101 被 WE670 击毁的 m2approach tick（None = 未击毁）。
+    pub mu101_killed_frame: Option<u64>,
 }
 
 /// docs/241（仅 debug-tools）：进入真实战斗预览前对**会被预览 setup/step 改动的全部 M1 状态**
@@ -841,6 +943,8 @@ struct PreviewSnapshot {
     fx_draws_seen: usize,
     fx_we200_draws_seen: usize,
     fx_we202_draws_seen: usize,
+    /// docs/245：WE670 层 draw 计数快照（默认局/旧路线恒 0）。
+    fx_we670_draws_seen: usize,
     fx_we202_mesh_draws_seen: usize,
     fx_kill_draws_seen: usize,
     /// `SlgReal3d::debug_unit_world_rows` 的 4×4 行主序世界矩阵（MU101 会被移动子集覆写）。
@@ -948,6 +1052,90 @@ fn m2approach_build_weapon(
         killed_by: None,
         fx: We200FxRuntime::default(),
         we202: None,
+    })
+}
+
+/// docs/245（仅 debug-tools，仅 preview=true）：为 **MU201 槽0 WE670 还击 MU101** 建运行态。
+///
+/// 只读 `Assets::open_default()` 的 `ou36A_frame.x`（UN2107 `#20 = ou36A.mox [Mesh] #Frame`）；
+/// 解析走 `SkeletonFrames::from_x_bytes`（真实骨架命名帧）。三个 muzzle 帧
+/// `muzzle01_1..3` 与炮塔 `ou36_Turret_01` 必须全部存在（docs/245 §4.3，实测 36 帧）。
+/// 目标类码由 MU101 的真实 `class_code`（`CL02`）映射 → 索引 2 → 位值 2；`& WE670 mask 0x0F = 2` 通过。
+/// 失败返回 Err（调用方只记一条 `[SLG-WE670] 未启用`，不产生候选/弹体/日志）。
+#[cfg(feature = "debug-tools")]
+fn m2approach_build_ef_return_fire(
+    target_class_code: &str,
+    owner_fuel: i64,
+    target_sphere: super::weapon_shot::TargetSphere,
+    target_coeffs: super::weapon_shot::We200TargetCoeffs,
+) -> Result<EfReturnFire, String> {
+    use super::weapon::{
+        class_selector_bit, class_selector_for_code, SkeletonFrames, WE670, WE670_MUZZLE_FRAMES,
+        WE670_TURRET_FRAME, WE670_UNIT_SKELETON,
+    };
+    let assets = Assets::open_default()?;
+    let bytes = assets
+        .read_path(WE670_UNIT_SKELETON)
+        .map_err(|e| format!("读不到 {WE670_UNIT_SKELETON}：{e}"))?;
+    let skeleton = SkeletonFrames::from_x_bytes(&bytes)?;
+    for name in [
+        WE670_TURRET_FRAME,
+        WE670_MUZZLE_FRAMES[0],
+        WE670_MUZZLE_FRAMES[1],
+        WE670_MUZZLE_FRAMES[2],
+    ] {
+        if skeleton.get(name).is_none() {
+            return Err(format!("{WE670_UNIT_SKELETON} 缺少命名帧 {name}"));
+        }
+    }
+    let Some(target_class_selector) = class_selector_for_code(target_class_code) else {
+        return Err(format!(
+            "目标类码 {target_class_code:?} 不在选择表映射（CL01/CL02/CL11/CL12/CL13）"
+        ));
+    };
+    let bit = class_selector_bit(target_class_selector);
+    if (bit & WE670.class_mask) == 0 {
+        return Err(format!(
+            "目标 {target_class_code}→选择表索引 {target_class_selector}→位值 {bit} 与 WE670 mask 0x{:X} 不匹配",
+            WE670.class_mask
+        ));
+    }
+    let fc = super::weapon::ProfileFireControl::from_profile(0, WE670);
+    let initial_cooldown = fc.cooldown;
+    let initial_preheat = fc.preheat;
+    let initial_timers = fc.timers.clone();
+    Ok(EfReturnFire {
+        fc,
+        skeleton,
+        target_class_selector,
+        target_class_code: target_class_code.trim().to_owned(),
+        stats: super::weapon::WeaponStats::default(),
+        initial_cooldown,
+        initial_preheat,
+        initial_timers,
+        initial_fuel: owner_fuel,
+        shots: super::weapon_shot::WeaponShots::default(),
+        target_sphere,
+        target_mox: "ou03A.mox".to_owned(),
+        target_coeffs,
+        damage_gate: super::weapon_shot::DamageGate {
+            ctx_8852: 0,
+            target_1440: 0x20,
+            target_1180: 0,
+        },
+        fx: We200FxRuntime::default(),
+        logged_ends: 0,
+        next_periodic_log_frame: 30,
+        logged_first_drive: false,
+        first_in_range_frame: None,
+        first_in_range_dist: None,
+        rejected_range: 0,
+        rejected_angle: 0,
+        last_hit_dmg: None,
+        last_hit_frame: None,
+        killed_at: None,
+        killed_world: None,
+        killed_frame: None,
     })
 }
 
@@ -1333,6 +1521,9 @@ pub(crate) struct SlgScene {
     fx_we200_draws_seen: usize,
     /// docs/237：上一帧 `[SLG-WE202-FX]` draw 计数（变化才打日志）。
     fx_we202_draws_seen: usize,
+    /// docs/245：上一帧 `[SLG-WE670-FX]` draw 计数（枪口 oe101A/命中 oe070A/MU101 击毁 oe338A；
+    /// 仅 preview 非 0，默认局/旧路线恒 0）。
+    fx_we670_draws_seen: usize,
     /// docs/238：上一帧 `[SLG-WE202-MESH]` 真实弹体 draw 计数（变化或 >0 时逐帧打日志）。
     fx_we202_mesh_draws_seen: usize,
     /// docs/235：最近一次打印的 m2gunfight WE200 击毁 `oe050A` 爆炸实际提交 mesh draw 数（日志去重用）。
@@ -1674,6 +1865,7 @@ impl SlgScene {
     fx_draws_seen: 0,
             fx_we200_draws_seen: 0,
             fx_we202_draws_seen: 0,
+            fx_we670_draws_seen: 0,
             fx_we202_mesh_draws_seen: 0,
             fx_kill_draws_seen: 0,
             cam2_debug: false,
@@ -2766,6 +2958,7 @@ impl SlgScene {
             fx_draws_seen: self.fx_draws_seen,
             fx_we200_draws_seen: self.fx_we200_draws_seen,
             fx_we202_draws_seen: self.fx_we202_draws_seen,
+            fx_we670_draws_seen: self.fx_we670_draws_seen,
             fx_we202_mesh_draws_seen: self.fx_we202_mesh_draws_seen,
             fx_kill_draws_seen: self.fx_kill_draws_seen,
             owner_world,
@@ -2807,6 +3000,90 @@ impl SlgScene {
     #[cfg(feature = "debug-tools")]
     pub fn preview_finished(&self) -> bool {
         self.debug_preview_is_finished()
+    }
+
+    /// docs/245（仅 debug-tools）：预览 HUD 的 WE670 还击状态快照，`(MU101 hp, MU101 max_hp,
+    /// WE670 发弹数, WE670 命中数, 最近一次命中伤害, 最近一次命中帧, MU101 是否已被 WE670 击毁)`。
+    /// 与真实规则状态一一对应（不发弹时全 0、None）；无 debug-tools / 非预览路线 → `None`
+    /// （render.rs 因此**不画** WE670 行，默认局/旧路线像素逐字节不变）。
+    #[cfg(feature = "debug-tools")]
+    pub fn preview_we670_hud(&self) -> Option<(i64, i64, u64, u64, Option<i64>, Option<u64>, bool)> {
+        let d = self.debug_m2approach.as_ref()?;
+        if !d.preview {
+            return None;
+        }
+        let mu101 = &self.units[d.owner_idx];
+        let ef = d.ef_return_fire.as_ref()?;
+        Some((
+            mu101.hp,
+            mu101.max_hp,
+            ef.shots.spawned,
+            ef.shots.hits,
+            ef.last_hit_dmg,
+            ef.last_hit_frame,
+            ef.killed_at.is_some(),
+        ))
+    }
+
+    /// 无 debug-tools 构建：不存在 WE670 还击 → 恒 None（render.rs 不画该行）。
+    #[cfg(not(feature = "debug-tools"))]
+    pub fn preview_we670_hud(&self) -> Option<(i64, i64, u64, u64, Option<i64>, Option<u64>, bool)> {
+        None
+    }
+
+    /// docs/245（仅 debug-tools）：预览结束时谁被击毁：`Some(true)` = MU101 被 MU201 的 WE670
+    /// 击毁、`Some(false)` = MU201 被 MU101 的 WE200/WE202 击毁、`None` = 未结束/非预览。
+    /// HUD 结束文案与 `--slg-preview`/`adv-slg` 的收尾判定都用它（不预设谁先死）。
+    #[cfg(feature = "debug-tools")]
+    pub fn preview_mu101_destroyed(&self) -> Option<bool> {
+        let d = self.debug_m2approach.as_ref()?;
+        if !d.preview {
+            return None;
+        }
+        let mu101_dead = d
+            .ef_return_fire
+            .as_ref()
+            .is_some_and(|ef| ef.killed_at.is_some());
+        Some(mu101_dead)
+    }
+
+    /// 无 debug-tools 构建：恒 None。
+    #[cfg(not(feature = "debug-tools"))]
+    pub fn preview_mu101_destroyed(&self) -> Option<bool> {
+        None
+    }
+
+    /// docs/245（仅 debug-tools）：MU201 槽0 WE670 的真实规格行（HUD 用；非预览路线 → None，
+    /// 因此旧路线不画、像素不变）。
+    #[cfg(feature = "debug-tools")]
+    pub fn preview_we670_spec_line(&self) -> Option<String> {
+        let d = self.debug_m2approach.as_ref()?;
+        if !d.preview {
+            return None;
+        }
+        if d.ef_return_fire.is_none() {
+            return Some(
+                "MU201 槽0 WE670 未启用（骨架/类码不可用）· MU201 不还击".to_owned(),
+            );
+        }
+        // docs/246：两行返回（`\n` 分隔）—— 单行 971px 会被 HUD 的 max_w 截断成半句，
+        // 把「仅槽0/其余 5 槽未接/单舰子集」这类诚实边界切掉。
+        // 第 1 行：武器真值（名称/管数/冷却/威力/目标）；第 2 行：射程/容差/散布 + 子集边界。
+        Some(format!(
+            "MU201 槽0 WE670「电磁轨道炮」×{}管 {:.1}s/齐射 → MU101 345/发\n射程[{:.0},{:.0}] 容差{:.0}° 散布{:.0}° · 子集仅槽0 其余5槽未接",
+            super::weapon::WE670.barrel_count,
+            super::weapon::WE670.cooldown,
+            super::weapon::WE670.min_range,
+            super::weapon::WE670.max_range,
+            super::weapon::WE670.tolerance_rad.to_degrees(),
+            super::weapon::WE670.spread_rad.to_degrees(),
+        ))
+    }
+
+    /// 无 debug-tools 构建：恒 None。
+    #[cfg(not(feature = "debug-tools"))]
+    pub fn preview_we670_spec_line(&self) -> Option<String> {
+        None
     }
 
     /// 无 debug-tools 构建：不存在真实战斗预览路线，恒 false（HUD render 调用同一 API）。
@@ -2878,6 +3155,7 @@ impl SlgScene {
         self.fx_draws_seen = snap.fx_draws_seen;
         self.fx_we200_draws_seen = snap.fx_we200_draws_seen;
         self.fx_we202_draws_seen = snap.fx_we202_draws_seen;
+        self.fx_we670_draws_seen = snap.fx_we670_draws_seen;
         self.fx_we202_mesh_draws_seen = snap.fx_we202_mesh_draws_seen;
         self.fx_kill_draws_seen = snap.fx_kill_draws_seen;
         // 3D：MU101/MU201 真实世界矩阵恢复；相机两套 rig + active 恢复后重建相机（eye/target/camera）。
@@ -3187,6 +3465,93 @@ impl SlgScene {
         Vec::new()
     }
 
+    /// docs/245：WE670（MU201 槽0）真实枪口/命中/MU101 击毁 CEffect 可视输入。
+    ///
+    /// 只从 `EfReturnFire.fx`（WE670 FIRE 发弹成功 / HIT 命中 / MU101 阵亡时写入）取；
+    /// **仅 preview=true 时**该运行态存在，默认局/旧 m2approach/m2gunfight/m2heavy 恒空
+    /// → 不产生任何 draw、像素不变。age 按真实表寿命过滤（枪口 `oe101A.tbl` 0.466s、
+    /// 命中 `oe070A.tbl` 1.31s、MU101 击毁 `oe338A.tbl` 1.0s）。
+    ///
+    /// 注意：与其它层不同，**MU101 被击毁后预览才刚进入结束演出**（`preview_finished` 在
+    /// 爆炸播完后才置位），所以这里不因 `last_code.is_some()` 提前清空；仍以真实寿命为准。
+    #[cfg(feature = "debug-tools")]
+    pub(super) fn we670_fx_states(&self) -> Vec<super::real3d::We670FxState> {
+        use super::real3d::{We670FxKind, We670FxState};
+        if self.last_code.is_some() {
+            return Vec::new();
+        }
+        let Some(ef) = self
+            .debug_m2approach
+            .as_ref()
+            .and_then(|d| d.ef_return_fire.as_ref())
+        else {
+            return Vec::new();
+        };
+        let now = self.battle_elapsed;
+        let mut out = Vec::with_capacity(ef.fx.muzzles.len() + ef.fx.hits.len() + 1);
+        for e in &ef.fx.muzzles {
+            let age = (now - e.born_at).max(0.0);
+            if age >= super::real3d::FX_WE670_MUZZLE_LIFETIME {
+                continue;
+            }
+            out.push(We670FxState {
+                kind: We670FxKind::Muzzle,
+                at: e.at,
+                dir: e.dir,
+                up: e.up,
+                age,
+                seq: e.seq,
+                barrel: e.barrel,
+                shot_id: e.shot_id,
+                born_frame: e.born_frame,
+                born_at: e.born_at,
+            });
+        }
+        for e in &ef.fx.hits {
+            let age = (now - e.born_at).max(0.0);
+            if age >= super::real3d::FX_WE670_HIT_LIFETIME {
+                continue;
+            }
+            out.push(We670FxState {
+                kind: We670FxKind::Hit,
+                at: e.at,
+                dir: e.dir,
+                up: e.up,
+                age,
+                seq: e.seq,
+                barrel: e.barrel,
+                shot_id: e.shot_id,
+                born_frame: e.born_frame,
+                born_at: e.born_at,
+            });
+        }
+        // MU101 击毁 oe338A（1.0s）：锚点/朝向 = 阵亡当 tick 的真实世界矩阵（固定，不随帧变）。
+        if let (Some(t0), Some(w)) = (ef.killed_at, ef.killed_world) {
+            let age = (now - t0).max(0.0);
+            if age < super::real3d::FX_MU101_DESTROY_LIFETIME {
+                out.push(We670FxState {
+                    kind: We670FxKind::Destroy,
+                    at: [w[12], w[13], w[14]],
+                    dir: [w[8], w[9], w[10]],
+                    up: [w[4], w[5], w[6]],
+                    age,
+                    seq: 0,
+                    barrel: 0,
+                    shot_id: 0,
+                    born_frame: ef.killed_frame.unwrap_or(0),
+                    born_at: t0,
+                });
+            }
+        }
+        out
+    }
+
+    /// 非 debug-tools 构建：WE670 CEffect 运行态不存在 → 恒空（正式构建零额外绘制）。
+    #[cfg(not(feature = "debug-tools"))]
+    pub(super) fn we670_fx_states(&self) -> Vec<super::real3d::We670FxState> {
+        Vec::new()
+    }
+
     /// docs/237：WE202 槽3 枪口/命中 CEffect 可视输入（仅 debug m2heavy 的 WE202 LAUNCH/HIT 链）。
     /// 枪口寿命 0.133s（oe103A.tbl）；命中寿命 2.410s（oe050A.tbl）。已判定后不画（同其它层）。
     #[cfg(feature = "debug-tools")]
@@ -3341,6 +3706,9 @@ impl SlgScene {
             // docs/238：WE202 槽3 真实弹体（活动 We202Missile 的真实 pos/dir；仅 debug m2heavy；
             // 默认/旧路线/命中或到期后恒空）。
             let we202_missile_inputs = self.we202_missile_states();
+            // docs/245：WE670（MU201 槽0）枪口 oe101A / 命中 oe070A / MU101 击毁 oe338A 层
+            // （仅 preview 的 EF 还击；默认局/旧路线恒空）。
+            let we670_inputs = self.we670_fx_states();
             let mut r3d = self.real3d.take().expect("checked is_some");
             // 存活集合来自 M1 占位规则（不是原版规则）：阵亡单位不再出现在 3D 背景里。
             let alive: HashSet<String> = self
@@ -3352,13 +3720,14 @@ impl SlgScene {
             let res = r3d.draw(renderer, &alive);
             // 真实 CEffect 静态网格（3D 加法混合）：仅规则层 `beam_shots>0` 且飞行中/命中后 0.6s 内。
             let fx_total_drawn = if res.is_ok() {
-                r3d.draw_effects_with_weapons_and_missiles(
+                r3d.draw_effects_with_weapons_missiles_and_we670(
                     renderer,
                     &fx_inputs,
                     &kill_inputs,
                     &we200_inputs,
                     &we202_inputs,
                     &we202_missile_inputs,
+                    &we670_inputs,
                 )
             } else {
                 0
@@ -3369,12 +3738,15 @@ impl SlgScene {
             let we202_mesh_model = if res.is_ok() { r3d.we202_missile_model_index() } else { None };
             // docs/235：m2gunfight WE200 击毁的真实 oe050A 层单独计数（旧 0x1002 击毁层不受影响）。
             let gunfight_kill_drawn = if res.is_ok() { r3d.fx_gunfight_kill_draws_last } else { 0 };
+            // docs/245：WE670 层实际提交数（枪口/命中/MU101 击毁；仅 preview 非 0）。
+            let we670_drawn = if res.is_ok() { r3d.fx_we670_draws_last } else { 0 };
             // `[SLG-FX]` 日志只统计 0x1002 层（oe130/oe521/oe050），WE200 层单独记 `[SLG-WE200-FX]`。
             let fx_drawn = fx_total_drawn
                 .saturating_sub(we200_drawn)
                 .saturating_sub(we202_drawn)
                 .saturating_sub(we202_mesh_drawn)
-                .saturating_sub(gunfight_kill_drawn);
+                .saturating_sub(gunfight_kill_drawn)
+                .saturating_sub(we670_drawn);
             self.real3d = Some(r3d);
             if fx_drawn != self.fx_draws_seen {
                 println!(
@@ -3389,6 +3761,13 @@ impl SlgScene {
                     self.fx_we200_draws_seen, we200_drawn, self.battle_elapsed
                 );
                 self.fx_we200_draws_seen = we200_drawn;
+            }
+            if we670_drawn != self.fx_we670_draws_seen {
+                println!(
+                    "[SLG-WE670-FX] draw {} → {}（battle_elapsed={:.3}s；WE670 真实枪口 oe101A01..06 0.466s / 命中 oe070A01..03 1.31s / MU101 击毁 oe338A01 1.0s 层；与 0x1002 FX / WE200 FX / WE202 FX 独立计数；真实资产尺度+motion，命中 A03 为真实图集单 billboard 展示近似，非原版发射器；各部分计 1 draw）",
+                    self.fx_we670_draws_seen, we670_drawn, self.battle_elapsed
+                );
+                self.fx_we670_draws_seen = we670_drawn;
             }
             if we202_drawn != self.fx_we202_draws_seen {
                 println!(
@@ -4121,6 +4500,23 @@ pub fn debug_rat_sp_full(&mut self) {
         self.debug_m2approach_setup_impl(true, true, true);
     }
 
+    /// docs/245（**仅 debug-tools，仅 0x0111**）：`--cam-script m2efduel` 规则层入口。
+    ///
+    /// 场景语义 = 「**调试：MU101 不开火，仅观察 MU201 槽0 WE670 还击**」。与 `preview` 完全
+    /// 同一套真实移动/火控/弹道/伤害/FX/SE 代码，唯一差别是 `ef_duel_suppress_mu101=true`
+    /// → **MU101 侧的 WE200/WE202 发弹数被压到 0**（不调任何数值：WE670 的 3 管/2.0s 冷却/
+    /// 345 伤害/射程[1000,4000]/容差3°/散布3° 全部真值，MU101 的 HP 5000 也是真值）。
+    ///
+    /// **明确边界**：MU101 不开火是**调试压制，不是原版行为**（原版玩家舰会正常用 WE200/WE202
+    /// 还击）。本路线只为给「MU101 被击毁」分支提供**真实数据**证据（15 发 × 345）。
+    #[cfg(feature = "debug-tools")]
+    pub fn debug_m2efduel_setup(&mut self) {
+        self.debug_m2approach_setup_impl(true, true, true);
+        if let Some(d) = self.debug_m2approach.as_mut() {
+            d.ef_duel_suppress_mu101 = true;
+        }
+    }
+
     #[cfg(feature = "debug-tools")]
     fn debug_m2approach_setup_impl(&mut self, gunfight: bool, heavy: bool, preview: bool) {
         use super::r#move::{MotionUnitState, MoveTask};
@@ -4463,6 +4859,137 @@ pub fn debug_rat_sp_full(&mut self) {
                 None
             }
         };
+        // docs/245（**仅 preview=true**）：MU201 槽0 WE670 还击 MU101。preview=false 时整段不执行
+        // （不读资产、不建运行态、不打任何日志）→ 旧 m2approach/m2gunfight/m2heavy 与默认局逐字不变。
+        let owner_un = self.units[owner_idx].un_type.clone();
+        let ef_return_fire: Option<EfReturnFire> = if preview {
+            let owner_sphere = self
+                .real3d
+                .as_ref()
+                .and_then(|r| r.debug_unit_bounding_sphere(M2APPROACH_OWNER));
+            let owner_combat = self.units[owner_idx].combat.clone();
+            match (owner_sphere, owner_combat.as_ref(), self.units[target_idx].combat.as_ref()) {
+                (Some(os), Some(_oc), Some(_tc)) => {
+                    let target_sphere =
+                        super::weapon_shot::TargetSphere { center: os.center, radius: os.radius };
+                    let target_coeffs = super::weapon_shot::We200TargetCoeffs {
+                        sp_ratio_t564: self.units[owner_idx]
+                            .combat
+                            .as_ref()
+                            .map_or(0.0, |c| c.sp_ratio),
+                        armor_t948: self.units[owner_idx]
+                            .combat
+                            .as_ref()
+                            .map_or(0, |c| c.armor),
+                        defense_t980: self.units[owner_idx]
+                            .combat
+                            .as_ref()
+                            .map_or(0.0, |c| c.defense),
+                        t952: self.units[owner_idx].combat.as_ref().map_or(1.0, |c| c.t952),
+                    };
+                    let owner_class = self.units[owner_idx].class_code.clone();
+                    match m2approach_build_ef_return_fire(
+                        &owner_class,
+                        self.units[target_idx].fuel,
+                        target_sphere,
+                        target_coeffs,
+                    ) {
+                        Ok(mut ef) => {
+                            ef.target_mox = "ou03A.mox".to_owned();
+                            let src = self.units[target_idx].combat.as_ref().map(|oc| {
+                                super::weapon_shot::We200SourceCoeffs {
+                                    sp_ratio_a564: oc.sp_ratio,
+                                    a960: oc.a960,
+                                    a964: oc.a964,
+                                    a968: oc.a968,
+                                    attack_a988: oc.attack,
+                                }
+                            });
+                            let v53 = super::weapon_shot::v53_coeff(1.0, target_coeffs.t952, None).unwrap_or(1.0);
+                            let raw = src.map_or(0.0, |sc| {
+                                super::weapon_shot::raw_4751e0_with(
+                                    1,
+                                    1,
+                                    super::weapon::WE670.power,
+                                    &sc,
+                                    &target_coeffs,
+                                    v53,
+                                )
+                            });
+                            let dmg = super::weapon_shot::damage_4751e0_int(raw);
+                            let mu101 = &self.units[owner_idx];
+                            let msg = format!(
+                                "[SLG-WE670] setup：MU201（{target_un}）槽0 真实武器 WE670「电磁轨道炮」还击 MU101（**仅 preview=true**；preview=false 一行不执行）| \
+                                 真实骨架 {} 已解析（{} 个命名帧；turret={}、muzzles={}/{}/{} 均存在）| \
+                                 真实 Wepon1.idx WE670：3 管 +52=0.0（无错峰→同 tick 三管齐射）/ cooldown +168=2.0s / power +172=500 / fuel +180=5 / speed +184=1500 / lead_max +216=8.0s / tol +152=3° / spread +156=3° / range [1000,4000] / mask +148=0x0F / turn +188=0（普通弹道→提前量二分 10 次，非导弹分支）| \
+                                 目标 MU101（{owner_un}）{owner_class}→选择表索引 {}→位值 {}；& mask 0x{:X} = {}（通过）| \
+                                 MU101 真实模型包围球（mox={}，{} parts / {} 顶点 × 实例世界矩阵）：center=({:.3},{:.3},{:.3}) radius={:.4}（**MU101 会移动 → 每 tick 重算**）| \
+                                 4751E0 系数（攻方 PI2001 / 受方 PI1002）：A+564={:.2} W+172={:.1} A+988={:.3} A+964={:.3} A+960={:.2} A+968={:.2} T+564={:.2} T+948={} T+980={:.2} T+952={:.3} → v53={:.3} raw={:.3} dmg={}（docs/245 §3.2；f32 逐项）| \
+                                 MU101 HP {}/{} → 需 {} 发击毁（ceil(max/345)）| \
+                                 E+68/E+72：PI2001 的 v17=A+968+A+960+A+564={:.2} < 1.0 → **不是数学确定**（约 94.9% 走 else 得 1/1→345、约 5.1% 进第二抽可能 E+68=0→34）；本子集不复刻原版 ctx+504/+508 随机表 → 候选 `rngSubstituted=true` 并如实打日志；扣血门 ctx+8852=0 / T+1440&0x20=1（部分取证假设）/ T+1180=0 | \
+                                 起手距离 {:.2} > 4000 → **起初不能开火**（射程门 [1000,4000] 用炮塔帧 ou36_Turret_01 算，不为好看调射程）；MU101 真实接近到 ≤4000 才开火",
+                                super::weapon::WE670_UNIT_SKELETON,
+                                ef.skeleton.len(),
+                                super::weapon::WE670_TURRET_FRAME,
+                                super::weapon::WE670_MUZZLE_FRAMES[0],
+                                super::weapon::WE670_MUZZLE_FRAMES[1],
+                                super::weapon::WE670_MUZZLE_FRAMES[2],
+                                ef.target_class_selector,
+                                super::weapon::class_selector_bit(ef.target_class_selector),
+                                super::weapon::WE670.class_mask,
+                                super::weapon::class_selector_bit(ef.target_class_selector)
+                                    & super::weapon::WE670.class_mask,
+                                ef.target_mox,
+                                os.part_count,
+                                os.vertex_count,
+                                os.center[0], os.center[1], os.center[2],
+                                os.radius,
+                                src.map_or(0.0, |c| c.sp_ratio_a564),
+                                super::weapon::WE670.power,
+                                src.map_or(0.0, |c| c.attack_a988),
+                                src.map_or(0.0, |c| c.a964),
+                                src.map_or(0.0, |c| c.a960),
+                                src.map_or(0.0, |c| c.a968),
+                                target_coeffs.sp_ratio_t564,
+                                target_coeffs.armor_t948,
+                                target_coeffs.defense_t980,
+                                target_coeffs.t952,
+                                v53,
+                                raw,
+                                dmg,
+                                mu101.hp,
+                                mu101.max_hp,
+                                (mu101.max_hp + dmg.max(1) - 1) / dmg.max(1),
+                                src.map_or(0.0, |c| c.a968 + c.a960 + c.sp_ratio_a564),
+                                initial_dist,
+                            );
+                            // **不进环形日志**（`LOG_MAX=7`）：setup 已有 banner/detail/WE200/WE202 四行，
+                            // 再压一行会把 `[SLG-PREVIEW]` setup 横幅挤出窗口（既有断言「恰好 1 条」）。
+                            // 真机 stdout 完整可见；屏幕日志由首次驱动 tick 的 `[SLG-WE670] 首次驱动` 行补
+                            // 同样的关键规格（管数/冷却/射程/伤害/需几发/起手距离）。
+                            println!("{msg}");
+                            Some(ef)
+                        }
+                        Err(e) => {
+                            let msg = format!(
+                                "[SLG-WE670] 未启用（preview 继续跑 MU101→MU201 单方面；MU201 不开火）：{e}"
+                            );
+                            println!("{msg}");
+                            self.push_log(msg);
+                            None
+                        }
+                    }
+                }
+                _ => {
+                    let msg = "[SLG-WE670] 未启用（preview 继续跑 MU101→MU201 单方面；MU201 不开火）：取不到 MU101 的真实模型包围球或双方 CombatStats".to_owned();
+                    println!("{msg}");
+                    self.push_log(msg);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         self.debug_m2approach = Some(M2ApproachDemo {
             gunfight,
             heavy,
@@ -4502,7 +5029,483 @@ pub fn debug_rat_sp_full(&mut self) {
             min_dist: initial_dist,
             max_s: 0.0,
             weapon,
+            ef_return_fire,
+            logged_ef_kill_freeze: false,
+            ef_duel_suppress_mu101: false,
+            logged_ef_duel_suppress: false,
         });
+    }
+
+    /// docs/245（**仅 preview=true**）：MU201 槽0 WE670 还击 MU101 的每 tick 驱动。
+    ///
+    /// 与 WE200 同序（docs/230/232 的 4847C0→479090→479B50→478A80 链），只是 owner/target 反过来：
+    /// ① 先推进**已存在**的 WE670 弹体（每 tick；线段-MU101 真实包围球近似命中 → `4751E0` 扣
+    ///    `M1Unit.hp`，MU101 的 HP 与 `alive` 是唯一 HP 源）；② 再驱动一次参数化火控
+    ///    （`ProfileFireControl::tick`：冷却递减 + 提前量二分 + 预热门 + 冷却/掩码/管数门 + 3 管
+    ///    同帧齐装 + 479B50 射程/角度门 + 478A80 燃料门）；成功候选在本 tick 末尾生成弹体。
+    ///
+    /// MU101 移动：目标位置/朝向/速度取自 3D 实例当前帧与移动子集（**速度不写 0**，WE670 的
+    /// 提前量二分 `+216=8s` 才有意义）。MU101 被击毁 → 记 `killed_at/killed_world`（预览结束
+    /// 由上层 `preview_finished` 语义处理，仍在 MU101 真实世界矩阵处播 `oe338A` 1.0s）。
+    ///
+    /// 明确近似（docs/245 §7）：`+301..304 → +24` 的落点未逐字段闭合 → **不转炮塔**（`479560`
+    /// 直通，射击只用 muzzle 帧世界矩阵）；`E+68/E+72` 对 PI2001 是 RNG 依赖 → 确定性替代并如实
+    /// 标注；碰撞仍是线段-包围球（非 CShot 几何）。
+    #[cfg(feature = "debug-tools")]
+    fn debug_ef_return_fire_step(&mut self, demo: &mut M2ApproachDemo, dt: f32) {
+        let owner_idx = demo.target_idx; // MU201（射击方，静止）
+        let target_idx = demo.owner_idx; // MU101（被还击方，移动）
+        let preview = demo.preview;
+        if !preview {
+            return;
+        }
+        // MU201 世界矩阵：3D 实例当前帧（静止；读不到才用 M1Unit.matrix 兜底）。
+        let owner_rows = self
+            .real3d
+            .as_ref()
+            .and_then(|r| r.debug_unit_world_rows(M2APPROACH_TARGET))
+            .unwrap_or(self.units[owner_idx].matrix);
+        // MU101 世界矩阵：移动子集每 tick 写进 3D 实例（读不到才用 demo.unit 拼）。
+        let target_rows = self
+            .real3d
+            .as_ref()
+            .and_then(|r| r.debug_unit_world_rows(M2APPROACH_OWNER))
+            .unwrap_or_else(|| m2approach_unit_world_rows(&demo.unit));
+        let target_pos = [target_rows[12], target_rows[13], target_rows[14]];
+        let target_forward = [target_rows[8], target_rows[9], target_rows[10]];
+        // MU101 真实速度（移动子集当前 s；WE670 的提前量二分必须用它，**不能写 0**）。
+        let target_speed = demo.unit.s;
+        let mu101_alive = self.units[target_idx].alive;
+        let mu201_alive = self.units[owner_idx].alive;
+        // MU101 真实包围球（每 tick 重算：MU101 在动）。
+        let sphere_now = self
+            .real3d
+            .as_ref()
+            .and_then(|r| r.debug_unit_bounding_sphere(M2APPROACH_OWNER));
+        let mut ended_lines: Vec<String> = Vec::new();
+        let mut hit_lines: Vec<String> = Vec::new();
+        let mut fire_lines: Vec<String> = Vec::new();
+        let mut tick_lines: Vec<String> = Vec::new();
+        let mut new_candidates: Vec<(usize, [f32; 3], [f32; 3], u16, u64, bool)> = Vec::new();
+        let mut sfx_events: Vec<SlgSfxEvent> = Vec::new();
+        let mut kill_now: Option<(f32, [f32; 16], i64)> = None;
+        let mut tier_log: Option<String> = None;
+        let mut periodic_log: Option<String> = None;
+        let battle_elapsed = self.battle_elapsed;
+        let frames = demo.frames;
+        let mut fuel_after_write: Option<i64> = None;
+        if let Some(ef) = demo.ef_return_fire.as_mut() {
+            if let Some(sb) = sphere_now {
+                ef.target_sphere = super::weapon_shot::TargetSphere { center: sb.center, radius: sb.radius };
+            }
+            // ---- ① 推进已存在弹体 ----
+            if ef.shots.active_count() > 0 {
+                use super::weapon_shot::ShotTargetState;
+                let mut tgt_state = ShotTargetState {
+                    alive: mu101_alive,
+                    sphere: ef.target_sphere,
+                    hp: self.units[target_idx].hp,
+                    max_hp: self.units[target_idx].max_hp,
+                };
+                let hits = ef.shots.advance(
+                    dt,
+                    frames,
+                    0, // WE670 只在 preview 驱动（不是 MU101 的 489E50 状态动作帧）
+                    &mut tgt_state,
+                    &ef.damage_gate,
+                    None,
+                );
+                let hp_after = tgt_state.hp.max(0);
+                self.units[target_idx].hp = hp_after;
+                if !tgt_state.alive && self.units[target_idx].alive {
+                    self.units[target_idx].alive = false;
+                    self.units[target_idx].target_mu = None;
+                    self.aw_lost = self.aw_lost.saturating_add(1);
+                    ef.killed_at = Some(battle_elapsed);
+                    ef.killed_world = Some(target_rows);
+                    ef.killed_frame = Some(frames);
+                    kill_now = Some((battle_elapsed, target_rows, hp_after));
+                }
+                for h in &hits {
+                    ef.last_hit_dmg = Some(h.dmg);
+                    ef.last_hit_frame = Some(frames);
+                    hit_lines.push(format!(
+                        "[SLG-WE670 t={:.2}s f={} HIT] shot={} slot={} barrel={} | age={:.4}s speed={:.2} traveled={:.2} prevPos=({:.3},{:.3},{:.3}) hitPos=({:.3},{:.3},{:.3}) | 线段-球：targetCenter=({:.3},{:.3},{:.3}) targetRadius={:.3} selfRadius={:.3} closestDist={:.3}（≤半径 → 命中；MU101 真实模型包围球 debug 近似，非原版 CShot 几何）| 4751E0：hp_ratio={:.5} v53={:.3} A+564={:.2} W+172={:.1} A+988={:.3} A+964={:.3} E+68={} E+72={} T+564={:.2} T+948={} T+980={:.2} T+952={:.3} → raw={:.4} → dmg={}（trunc/max10）| MU101 HP {}→{} gate={} hpApplied={} killed={} | E+68/E+72 非确定（PI2001 v17=0.05，约 94.9% 得 1/1；本子集确定性替代）",
+                        battle_elapsed,
+                        frames,
+                        h.shot_id,
+                        h.slot,
+                        h.barrel,
+                        h.age,
+                        h.speed,
+                        h.traveled,
+                        h.prev_pos[0], h.prev_pos[1], h.prev_pos[2],
+                        h.hit_pos[0], h.hit_pos[1], h.hit_pos[2],
+                        h.target_center[0], h.target_center[1], h.target_center[2],
+                        h.target_radius,
+                        h.self_radius,
+                        h.closest_distance,
+                        h.hp_ratio,
+                        h.v53,
+                        h.sp_ratio_a564,
+                        h.power,
+                        h.attack_a988,
+                        h.a964,
+                        h.e68,
+                        h.e72,
+                        ef.target_coeffs.sp_ratio_t564,
+                        ef.target_coeffs.armor_t948,
+                        ef.target_coeffs.defense_t980,
+                        ef.target_coeffs.t952,
+                        h.raw,
+                        h.dmg,
+                        h.hp_before,
+                        h.hp_after,
+                        h.gate_open,
+                        h.hp_applied,
+                        h.killed,
+                    ));
+                    let fseq = ef.fx.record_hit(
+                        h.shot_id,
+                        h.hit_pos,
+                        h.dir,
+                        h.barrel as u8,
+                        frames,
+                        battle_elapsed,
+                    );
+                    sfx_events.push(SlgSfxEvent::We670Hit);
+                    hit_lines.push(format!(
+                        "[SLG-WE670-FX] t={:.2}s f={} HIT shot={} barrel={}｜命中 CEffect={}（EFSm2Nm #70 → EffectsA #70=oe070A.tbl → Effect0/1/2，表总寿命 1.31s）｜锚点 hitPos=({:.3},{:.3},{:.3})（弹体线段-球真实命中点）dir=({:.3},{:.3},{:.3})｜记录 #{}，activeHits={}｜同 tick 入队 [SLG-WE670-SFX] hit05（SE60，与 WE200 同一 SE 池）",
+                        battle_elapsed,
+                        frames,
+                        h.shot_id,
+                        h.barrel,
+                        super::weapon::WE670_HIT_CEFFECT,
+                        h.hit_pos[0], h.hit_pos[1], h.hit_pos[2],
+                        h.dir[0], h.dir[1], h.dir[2],
+                        fseq,
+                        ef.fx.hits.len(),
+                    ));
+                }
+                let total_ends = ef.shots.end_log.len();
+                let mut from = ef.logged_ends.min(total_ends);
+                while from < total_ends {
+                    let (id, end) = ef.shots.end_log[from];
+                    from += 1;
+                    let sh = ef.shots.shots.iter().find(|s| s.id == id);
+                    ended_lines.push(format!(
+                        "[SLG-WE670 t={:.2}s f={} EXPIRE] shot={} end={} age={:.4}s traveled={:.2} pos=({:.3},{:.3},{:.3}) | 失效原因：{}（射程/寿命/目标死亡；不结算伤害）",
+                        battle_elapsed,
+                        frames,
+                        id,
+                        end.label(),
+                        sh.map_or(0.0, |s| s.age),
+                        sh.map_or(0.0, |s| s.traveled),
+                        sh.map_or(0.0, |s| s.pos[0]),
+                        sh.map_or(0.0, |s| s.pos[1]),
+                        sh.map_or(0.0, |s| s.pos[2]),
+                        end.label(),
+                    ));
+                }
+                ef.logged_ends = total_ends;
+            }
+            // ---- ② 驱动火控（MU101 存活且 MU201 存活时；MU101 死后不再开火）----
+            if mu101_alive && mu201_alive {
+                use super::weapon::{
+                    frame_pose, mat4_mul, ProfileTickInputs, WE670_MUZZLE_FRAMES, WE670_TURRET_FRAME,
+                };
+                let turret_local = ef
+                    .skeleton
+                    .get(WE670_TURRET_FRAME)
+                    .expect("m2approach_build_ef_return_fire 已校验 turret 帧存在");
+                let muzzle_locals = [
+                    ef.skeleton
+                        .get(WE670_MUZZLE_FRAMES[0])
+                        .expect("已校验 muzzle01_1 帧存在"),
+                    ef.skeleton
+                        .get(WE670_MUZZLE_FRAMES[1])
+                        .expect("已校验 muzzle01_2 帧存在"),
+                    ef.skeleton
+                        .get(WE670_MUZZLE_FRAMES[2])
+                        .expect("已校验 muzzle01_3 帧存在"),
+                ];
+                let turret_world = mat4_mul(&turret_local, &owner_rows);
+                let muzzle_worlds = [
+                    mat4_mul(&muzzle_locals[0], &owner_rows),
+                    mat4_mul(&muzzle_locals[1], &owner_rows),
+                    mat4_mul(&muzzle_locals[2], &owner_rows),
+                ];
+                let src_coeffs = self.units[owner_idx].combat.as_ref().map(|oc| {
+                    super::weapon_shot::We200SourceCoeffs {
+                        sp_ratio_a564: oc.sp_ratio,
+                        a960: oc.a960,
+                        a964: oc.a964,
+                        a968: oc.a968,
+                        attack_a988: oc.attack,
+                    }
+                });
+                let rng_sum = src_coeffs.map_or(0.0, |c| c.a968 + c.a960 + c.sp_ratio_a564);
+                let inputs = ProfileTickInputs {
+                    turret: frame_pose(&turret_world),
+                    muzzles: muzzle_worlds.iter().map(frame_pose).collect(),
+                    target: super::weapon::WeaponTarget {
+                        pos: target_pos,
+                        speed: target_speed,
+                        forward: target_forward,
+                        class_selector: ef.target_class_selector,
+                        target_1192_positive: mu101_alive,
+                    },
+                    owner_type: 0x2000, // UN2107（0x2xxx；不等于 479B50 的 0x1001/0x1005 特殊码）
+                    paused_448: false,
+                    paused_452: false,
+                    special_weapon64: false, // WE670 +64=0x670 != ctx+24=0x104
+                    fuel: self.units[owner_idx].fuel,
+                    owner_rng_threshold_sum: rng_sum,
+                };
+                let was_first = ef.stats.driven_ticks == 0;
+                let tick = ef.fc.tick(&inputs, dt);
+                if tick.fuel_after != tick.fuel_before {
+                    fuel_after_write = Some(tick.fuel_after);
+                }
+                ef.stats.record_parts(
+                    tick.reloaded,
+                    tick.reload_block,
+                    &tick.candidates,
+                    0,
+                    frames,
+                );
+                if was_first {
+                    ef.next_periodic_log_frame = frames + M2APPROACH_TRACE_EVERY;
+                    ef.logged_first_drive = true;
+                    tick_lines.push(format!(
+                        "[SLG-WE670 t={:.2}s f={}] 首次驱动（preview 真机实物：MU201 静止 / MU101 移动）：合并 tick=478690 入口冷却递减 + 一次 479090；\
+                         MU201 世界矩阵 pos=({:.3},{:.3},{:.3}) F=({:.4},{:.4},{:.4})；turret=({:.3},{:.3},{:.3}) muzzle0/1/2=({:.3},{:.3},{:.3})/({:.3},{:.3},{:.3})/({:.3},{:.3},{:.3})；\
+                         MU101 target pos=({:.3},{:.3},{:.3}) speed={:.3}（**真实速度，不写 0**）F=({:.4},{:.4},{:.4})；aim=({:.3},{:.3},{:.3}) lead_t={:.4}s（10 次二分，上界 +216=8s）；\
+                         cooldown={:.4} preheat={:.4} timers={:?} fuel={}（MU201 unit+548）| E+68/E+72 非确定（PI2001 v17={:.2}）：本子集按 94.9% 的 else 分支确定性替代 1/1 → 345/发；5.1% 可能的 34 未建模 | 起手距离 {:.2} > 4000 → 射程门拒（不开火）",
+                        battle_elapsed,
+                        frames,
+                        inputs.turret.pos[0], inputs.turret.pos[1], inputs.turret.pos[2],
+                        demo.target_forward[0], demo.target_forward[1], demo.target_forward[2],
+                        inputs.turret.pos[0], inputs.turret.pos[1], inputs.turret.pos[2],
+                        inputs.muzzles[0].pos[0], inputs.muzzles[0].pos[1], inputs.muzzles[0].pos[2],
+                        inputs.muzzles[1].pos[0], inputs.muzzles[1].pos[1], inputs.muzzles[1].pos[2],
+                        inputs.muzzles[2].pos[0], inputs.muzzles[2].pos[1], inputs.muzzles[2].pos[2],
+                        target_pos[0], target_pos[1], target_pos[2],
+                        target_speed,
+                        target_forward[0], target_forward[1], target_forward[2],
+                        tick.aim[0], tick.aim[1], tick.aim[2],
+                        tick.lead_time,
+                        tick.cooldown_after,
+                        tick.preheat_after,
+                        tick.timers_after,
+                        tick.fuel_after,
+                        rng_sum,
+                        demo.task.dist,
+                    ));
+                }
+                if ef.first_in_range_frame.is_none() && tick.candidates.iter().any(|c| c.reject.is_none()) {
+                    ef.first_in_range_frame = Some(frames);
+                    ef.first_in_range_dist = Some(demo.task.dist);
+                    tick_lines.push(format!(
+                        "[SLG-WE670 t={:.2}s f={}] 首次进入 WE670 射程门（MU101 真实接近到 ≤4000；射程用炮塔帧 {} 到 MU101 距离算）：dist={:.2}；此后按 +168=2.0s 冷却齐射（3 管同帧）",
+                        battle_elapsed,
+                        frames,
+                        WE670_TURRET_FRAME,
+                        demo.task.dist,
+                    ));
+                }
+                for c in &tick.candidates {
+                    if c.reject.is_some() {
+                        match c.reject {
+                            Some(super::weapon::RejectReason::Range) => ef.rejected_range += 1,
+                            Some(super::weapon::RejectReason::Angle) => ef.rejected_angle += 1,
+                            _ => {}
+                        }
+                    }
+                    tick_lines.push(format!(
+                        "[SLG-WE670 t={:.2}s f={}] slot={} barrel={} θ={:.4}° tol={:.4}° would_fire={} reject={} | muzzlePos=({:.3},{:.3},{:.3}) aim=({:.3},{:.3},{:.3}) range={:.2}（门 [1000,4000]）| cooldown={:.4} (cd_eval={:.4}) preheat={:.4} timers={:?} | dirRaw=({:.4},{:.4},{:.4}) fireDir≈({:.4},{:.4},{:.4}) spread=±{:.4}°（确定性近似样本，非原版 RNG 序列）| fired={} fireReject={} fuel {}→{} E+68={} E+72={} rngCertain={} rngSubstituted={}",
+                        battle_elapsed,
+                        frames,
+                        c.slot,
+                        c.barrel,
+                        c.theta_deg,
+                        c.tolerance_deg,
+                        c.would_fire,
+                        c.reject.map_or("none", |r| r.label()),
+                        c.muzzle_pos[0], c.muzzle_pos[1], c.muzzle_pos[2],
+                        c.aim[0], c.aim[1], c.aim[2],
+                        c.range,
+                        tick.cooldown_after,
+                        c.cooldown_at_eval,
+                        tick.preheat_after,
+                        tick.timers_after,
+                        c.dir_raw[0], c.dir_raw[1], c.dir_raw[2],
+                        c.fire_dir[0], c.fire_dir[1], c.fire_dir[2],
+                        (c.spread_az_rad.abs() + c.spread_el_rad.abs()).to_degrees(),
+                        c.fired,
+                        c.fire_reject.map_or("none", |r| r.label()),
+                        c.fuel_before,
+                        c.fuel_after,
+                        c.e68,
+                        c.e72,
+                        c.rng_flags_certain,
+                        c.rng_substituted,
+                    ));
+                    if c.fired {
+                        let frame_id = ef
+                            .skeleton
+                            .index_of(WE670_MUZZLE_FRAMES[c.barrel.min(2)])
+                            .unwrap_or(0);
+                        new_candidates.push((
+                            c.barrel,
+                            c.fire_dir,
+                            c.muzzle_pos,
+                            frame_id,
+                            c.e68 as u64 * 10 + c.e72 as u64,
+                            c.rng_substituted,
+                        ));
+                        fire_lines.push(format!(
+                            "[SLG-WE670 t={:.2}s f={} FIRE] slot=0 barrel={} muzzleFrame={} muzzleFrameId={} muzzlePos=({:.4},{:.4},{:.4}) dir=({:.6},{:.6},{:.6})（spread={:.4}° 确定性替代）up=({:.3},{:.3},{:.3}) | E: weaponType=0x{:04X} mask=0x{:X} power={:.1} fuelCost={} speed={:.1} maxAge={:.3}s range={:.1} minRange={:.1} E+68={} E+72={}（PI2001 非确定：约 94.9% 得 1/1）| MU201 fuel {}→{}（-5；MU101 的 WE200 另一本账）",
+                            battle_elapsed,
+                            frames,
+                            c.barrel,
+                            WE670_MUZZLE_FRAMES[c.barrel.min(2)],
+                            frame_id,
+                            c.muzzle_pos[0], c.muzzle_pos[1], c.muzzle_pos[2],
+                            c.fire_dir[0], c.fire_dir[1], c.fire_dir[2],
+                            (c.spread_az_rad.abs() + c.spread_el_rad.abs()).to_degrees(),
+                            c.muzzle_up[0], c.muzzle_up[1], c.muzzle_up[2],
+                            super::weapon::WE670.code,
+                            super::weapon::WE670.class_mask,
+                            super::weapon::WE670.power,
+                            super::weapon::WE670.fuel_cost,
+                            super::weapon::WE670.bullet_speed,
+                            super::weapon::WE670.lead_max,
+                            super::weapon::WE670.max_range,
+                            super::weapon::WE670.min_range,
+                            c.e68,
+                            c.e72,
+                            c.fuel_before,
+                            c.fuel_after,
+                        ));
+                    }
+                }
+                // 生成弹体（本 tick 末尾，age=0；下一 tick 起前进）。
+                for (barrel, _dir, _mp, frame_id, _ej, _subst) in &new_candidates {
+                    let cand = tick
+                        .candidates
+                        .iter()
+                        .find(|c| c.barrel == *barrel && c.fired);
+                    let Some(cand) = cand else { continue };
+                    let Some(src) = src_coeffs else { continue };
+                    let spawned = ef.shots.spawn_from_profile_candidate(
+                        cand,
+                        frames,
+                        &super::weapon::WE670,
+                        &src,
+                        &ef.target_coeffs,
+                        *frame_id,
+                    );
+                    if let Some(id) = spawned {
+                        let fseq = ef.fx.record_muzzle(
+                            id,
+                            cand.muzzle_pos,
+                            cand.fire_dir,
+                            cand.muzzle_up,
+                            cand.barrel as u8,
+                            frames,
+                            battle_elapsed,
+                        );
+                        sfx_events.push(SlgSfxEvent::We670Fire);
+                        fire_lines.push(format!(
+                            "[SLG-WE670-FX] t={:.2}s f={} FIRE shot={} barrel={}｜枪口 CEffect={}（EFSm2Nm #101 → EffectsA #101=oe101A.tbl → Effect0..5，表总寿命 0.466s）｜锚点 muzzlePos=({:.3},{:.3},{:.3})（真实骨架 muzzle01_{} 世界位置）dir=({:.3},{:.3},{:.3})｜记录 #{}，activeMuzzles={}｜同 tick 入队 [SLG-WE670-SFX] fire02（SE36/seb_0502.wav）",
+                            battle_elapsed,
+                            frames,
+                            id,
+                            cand.barrel,
+                            super::weapon::WE670_MUZZLE_CEFFECT,
+                            cand.muzzle_pos[0], cand.muzzle_pos[1], cand.muzzle_pos[2],
+                            cand.barrel + 1,
+                            cand.fire_dir[0], cand.fire_dir[1], cand.fire_dir[2],
+                            fseq,
+                            ef.fx.muzzles.len(),
+                        ));
+                    }
+                }
+                if frames == ef.next_periodic_log_frame || frames > ef.next_periodic_log_frame {
+                    ef.next_periodic_log_frame = frames + M2APPROACH_TRACE_EVERY;
+                    let st = &ef.stats;
+                    periodic_log = Some(format!(
+                        "[SLG-WE670 t={:.2}s f={} 周期汇总] MU201 槽0 WE670：driven={} reload={}（门：preheat={} cooldown={} mask={} barrel={} paused={}）候选={} would_fire={} 分管[{},{},{}] 拒：range={} angle={} outer={} | 实弹={} 命中={} 扣血={} 公式伤害={} 燃料={}（MU201）| MU101 HP {}/{} dist={:.1} | fx: muzzle={} hit={}",
+                        battle_elapsed,
+                        frames,
+                        st.driven_ticks,
+                        st.reloads,
+                        st.preheat_blocked_ticks,
+                        st.cooldown_blocked_gates,
+                        st.class_blocked_gates,
+                        st.barrel_blocked_gates,
+                        st.paused_ticks,
+                        st.candidate_attempts,
+                        st.would_fire,
+                        st.would_fire_barrel[0],
+                        st.would_fire_barrel[1],
+                        st.would_fire_barrel_2,
+                        ef.rejected_range,
+                        ef.rejected_angle,
+                        st.rejected_outer,
+                        ef.shots.spawned,
+                        ef.shots.hits,
+                        ef.shots.hit_damage_total,
+                        ef.shots.hit_formula_damage_total,
+                        tick.fuel_after,
+                        self.units[target_idx].hp,
+                        self.units[target_idx].max_hp,
+                        demo.task.dist,
+                        ef.fx.muzzle_spawned,
+                        ef.fx.hit_spawned,
+                    ));
+                }
+            }
+            ef.fx.prune(battle_elapsed);
+        }
+        if let Some(f) = fuel_after_write {
+            self.units[owner_idx].fuel = f;
+        }
+        for l in ended_lines
+            .into_iter()
+            .chain(hit_lines)
+            .chain(fire_lines)
+            .chain(tick_lines)
+        {
+            println!("{l}");
+            self.push_log(l);
+        }
+        if let Some(l) = periodic_log {
+            println!("{l}");
+            self.push_log(l);
+        }
+        if let Some(l) = tier_log.take() {
+            println!("{l}");
+            self.push_log(l);
+        }
+        for e in sfx_events {
+            self.push_sfx_event(e);
+        }
+        if let Some((t, world, hp)) = kill_now {
+            let pos = [world[12], world[13], world[14]];
+            let rows_txt = world
+                .iter()
+                .map(|v| format!("{v:.6}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let msg = format!(
+                "[SLG-WE670 t={:.2}s f={}] KILL：MU101 被 MU201 槽0 WE670「电磁轨道炮」命中击毁（HP {}→0；真实普通武器链 4847C0→479090→479B50→478A80→结构体弹体→线段-MU101真实包围球近似→4751E0 f32 345/发；**不是** 0x1002 bridge）｜锚点 = MU101 阵亡当 tick 的真实世界矩阵 pos=({:.3},{:.3},{:.3}) world=[{}]｜击毁 FX=SLG_EFFECT_DESTROY_MinimumExplosion008（EFSm2Nm #338 → EffectsA #338=oe338A.tbl → Effect0 oe338A01.mox，表 total 1.0s；**不复用 oe050A**）｜预览结束语义见 [SLG-PREVIEW]（last_code/outcome 保持 None，不结算原版胜负）",
+                t, frames, hp, pos[0], pos[1], pos[2], rows_txt
+            );
+            println!("{msg}");
+            self.push_log(msg);
+        }
     }
 
     /// docs/227（仅 debug-tools）：`--cam-script m2approach` 初始观测机位（frame 3，任务开跑前）。
@@ -4596,7 +5599,33 @@ pub fn debug_rat_sp_full(&mut self) {
             valid: self.units[target_idx].alive,
             flag_48: 0.0, // docs/227 §4：target+48 语义未证 → 只走 near=800 条件
         };
-        let step = tick_489e50(&mut demo.task, &mut demo.unit, &target, dt);
+        // docs/245（**仅 preview=true**）：MU101 被 MU201 槽0 WE670 击毁后，冻结 489E50 移动子集
+        // （原版会走 `47E170` 失效路径刹车，本子集直接停在阵亡位姿），避免"已阵亡的舰还在飞"。
+        // preview=false 时 `ef_return_fire` 恒 None → 本段一行不执行。
+        let ef_killed_mu101 = demo.preview
+            && demo
+                .ef_return_fire
+                .as_ref()
+                .is_some_and(|ef| ef.killed_at.is_some());
+        let step = if ef_killed_mu101 {
+            if !demo.logged_ef_kill_freeze {
+                demo.logged_ef_kill_freeze = true;
+                let msg = format!(
+                    "[SLG-WE670 t={:.2}s f={}] MU101 已被 MU201 槽0 WE670 击毁 → 死亡后停止驱动 489E50 移动子集（原版会走 47E170 失效路径刹车并 return 1；本子集直接冻结在阵亡位姿，不再写 pos/rot/速度）；MU101 仍保留其真实世界矩阵作为 oe338A 击毁爆炸的锚点；预览结束语义见 [SLG-PREVIEW]（last_code/outcome/win 保持 None）",
+                    self.battle_elapsed, demo.frames
+                );
+                println!("[SLG] {msg}");
+                self.push_log(msg);
+            }
+            super::r#move::TaskStep {
+                action: super::r#move::TaskAction::Brake,
+                done: true,
+                handoff: false,
+                transition: None,
+            }
+        } else {
+            tick_489e50(&mut demo.task, &mut demo.unit, &target, dt)
+        };
         // 0.1s 决策节拍里的状态迁移（日志 + 时刻统计）。
         if let Some(new_state) = step.transition {
             let t = self.battle_elapsed;
@@ -4789,6 +5818,20 @@ pub fn debug_rat_sp_full(&mut self) {
             TaskAction::FullThrottle => Some(2),
             _ => None,
         };
+        // docs/245（**仅 `--cam-script m2efduel`**）：把 MU101 侧的 WE200/WE202 发弹压到 **0 发**，
+        // 只观察 MU201 槽0 WE670 还击。**这是调试压制，不是原版行为**（原版玩家舰会正常还击）；
+        // 不调任何数值（WE670 的 3 管/2.0s/345/射程[1000,4000] 与 MU101 的 HP 5000 全是真值）。
+        // 其它路线该标志恒 false → 一行都不执行，旧路线日志/像素/统计逐字不变。
+        let ef_duel_suppress = demo.ef_duel_suppress_mu101;
+        if ef_duel_suppress && !demo.logged_ef_duel_suppress {
+            demo.logged_ef_duel_suppress = true;
+            let msg = format!(
+                "[SLG-WE670 t={:.2}s f={}] **调试压制**：MU101 侧 WE200 槽0 / WE202 槽3 发弹数被压到 0（仅 `--cam-script m2efduel`；**不是原版行为** —— 原版玩家舰会正常用 WE200/WE202 还击）→ 本路线只观察 MU201 槽0 WE670 还击；MU101 的 HP 5000 / WE670 的 3 管·2.0s 冷却·345/发·射程[1000,4000]·容差3°·散布3° 全部真值未调；目的：给「MU101 被击毁」分支提供真实数据证据（15 发×345=5175 ≥ 5000）",
+                self.battle_elapsed, demo.frames
+            );
+            println!("[SLG] {msg}");
+            self.push_log(msg);
+        }
         if let Some(w) = demo.weapon.as_mut() {
             if w.shots.active_count() > 0 {
                 use super::weapon_shot::ShotTargetState;
@@ -5173,7 +6216,7 @@ pub fn debug_rat_sp_full(&mut self) {
             }
         }
         let target_alive = self.units[target_idx].alive;
-        if let (Some(state_drive), true) = (drive_state, target_alive) {
+        if let (Some(state_drive), true) = (drive_state, target_alive && !ef_duel_suppress) {
             if let Some(w) = demo.weapon.as_mut() {
                 use super::weapon::{
                     frame_pose, mat4_mul, WeaponTarget, WeaponTickInputs, WE200_MUZZLE_FRAMES,
@@ -5860,6 +6903,12 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                 }
             }
         }
+        // docs/245（**仅 preview=true**）：MU201 槽0 真实武器 WE670 还击 MU101 —— 与 WE200 的
+        // 「owner 移动 / target 静止」方向相反，跑在同一 tick 内（不另开 step，避免与 battle_elapsed
+        // 与时序冲突）。preview=false 时 `ef_return_fire` 恒 None → 本段一行不执行、日志也不打。
+        if demo.preview {
+            self.debug_ef_return_fire_step(&mut demo, dt);
+        }
         // 击杀归因：WE200 命中路径已写 Some("WE200")；否则若本 tick 目标已死 → 是既有 0x1002 bridge。
         if !self.units[target_idx].alive {
             if let Some(w) = demo.weapon.as_mut() {
@@ -5903,11 +6952,24 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
         // 播完后，只置独立的 `preview_finished`（预览结束，不是原版胜负）。
         if demo.preview {
             if !demo.preview_finished {
+                // docs/241：MU201 被击毁 → 等 oe050A 击毁爆炸（3.0s）播完。
                 let since_death = demo
                     .target_died_at
                     .map(|t| self.battle_elapsed - t)
                     .unwrap_or(-1.0);
-                if since_death >= M2GUNFIGHT_FINISH_DELAY {
+                // docs/245：**MU101 被 MU201 槽0 WE670 击毁** → 等 oe338A 击毁爆炸（1.0s）播完后同样
+                // 置 `preview_finished`（走 docs/241 的冻结/快照恢复路径；last_code/outcome/win 恒 None，
+                // 不结算原版胜负、不写回剧情）。两个方向谁先死都如实记录，不预设。
+                let mu101_killed_at = demo
+                    .ef_return_fire
+                    .as_ref()
+                    .and_then(|ef| ef.killed_at);
+                let since_mu101_death = mu101_killed_at
+                    .map(|t| self.battle_elapsed - t)
+                    .unwrap_or(-1.0);
+                let mu101_kill_due = mu101_killed_at.is_some()
+                    && since_mu101_death >= super::real3d::FX_MU101_DESTROY_LIFETIME;
+                if since_death >= M2GUNFIGHT_FINISH_DELAY || mu101_kill_due {
                     demo.preview_finished = true;
                     let t = self.battle_elapsed;
                     let killer = demo
@@ -5916,15 +6978,61 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                         .and_then(|w| w.killed_by)
                         .unwrap_or("WE200/WE202");
                     let u201 = &self.units[target_idx];
+                    let u101 = &self.units[owner_idx];
                     let (u103_hp, u103_alive) = self
                         .units
                         .iter()
                         .find(|u| u.mu_id == "MU103")
                         .map_or((-1, false), |u| (u.hp, u.alive));
-                    let line = format!(
-                        "[SLG-PREVIEW t={:.2}s f={}] 真实战斗预览结束：MU201 被击毁（WE200/WE202真实子集；不结算原版胜负）｜killer={killer} MU201 hp={} alive={}；MU103 hp={} alive={}（未被夹具改动）；last_code=None win=None outcome=None；不进入 M1 judge/finalize；按 Backspace 或 Enter/左键 返回 M1 等待",
-                        t, demo.frames, u201.hp, u201.alive, u103_hp, u103_alive
-                    );
+                    let ef_stats = demo.ef_return_fire.as_ref().map(|ef| {
+                        (
+                            ef.shots.spawned,
+                            ef.shots.hits,
+                            ef.shots.hit_damage_total,
+                            ef.killed_at.is_some(),
+                            ef.rejected_range,
+                            ef.rejected_angle,
+                            ef.first_in_range_frame,
+                            ef.first_in_range_dist,
+                        )
+                    });
+                    let line = if mu101_killed_at.is_some() {
+                        // docs/245：MU101 被 MU201 的 WE670 打掉（与 docs/241 的 MU201 被击毁句式对称）。
+                        let (spawned, hits, dmg, _, rej_range, rej_angle, first_f, first_d) = ef_stats
+                            .unwrap_or((0, 0, 0, true, 0, 0, None, None));
+                        format!(
+                            "[SLG-PREVIEW t={:.2}s f={}] 真实战斗预览结束：MU101 被击毁（MU201 槽0 WE670 真实子集；不结算原版胜负）｜MU201 hp={} alive={} · MU101 hp={} alive={}；MU103 hp={} uv={}（未被夹具改动）；WE670 发弹={} 命中={} 扣血={}（3 管齐射/冷却2.0s/射程[1000,4000]）· 首次进入射程 f={:?} dist={:?} · 拒发 range={} angle={}；击毁爆炸 oe338A01（1.0s，真实 SLG_EFFECT_DESTROY_MinimumExplosion008→EFSm2Nm #338）已播完；last_code=None win=None outcome=None；不进入 M1 judge/finalize、不写回剧情；按 Backspace 或 Enter/左键 返回 M1 等待",
+                            t,
+                            demo.frames,
+                            u201.hp,
+                            u201.alive,
+                            u101.hp,
+                            u101.alive,
+                            u103_hp,
+                            u103_alive,
+                            spawned,
+                            hits,
+                            dmg,
+                            first_f,
+                            first_d,
+                            rej_range,
+                            rej_angle,
+                        )
+                    } else {
+                        format!(
+                            "[SLG-PREVIEW t={:.2}s f={}] 真实战斗预览结束：MU201 被击毁（WE200/WE202真实子集；不结算原版胜负）｜killer={killer} MU201 hp={} alive={}；MU101 hp={} alive={}（未被 WE670 击毁）· MU103 hp={} alive={}（未被夹具改动）；WE670 发弹={:?} 命中={:?}；last_code=None win=None outcome=None；不进入 M1 judge/finalize；按 Backspace 或 Enter/左键 返回 M1 等待",
+                            t,
+                            demo.frames,
+                            u201.hp,
+                            u201.alive,
+                            u101.hp,
+                            u101.alive,
+                            u103_hp,
+                            u103_alive,
+                            ef_stats.map(|s| s.0),
+                            ef_stats.map(|s| s.1),
+                        )
+                    };
                     println!("[SLG] {line}");
                     self.push_log(line);
                 }
@@ -6294,6 +7402,8 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
             d.target_pos[2] - d.unit.pos[2],
         ];
         let z = d.weapon.as_ref().and_then(|w| w.we202.as_ref());
+        // docs/245：WE670 还击状态（preview=false → None，所有 we670_* 字段恒 0/false）。
+        let ef = d.ef_return_fire.as_ref();
         Some(M2ApproachSnapshot {
             gunfight: d.gunfight,
             heavy: d.heavy,
@@ -6404,6 +7514,22 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
             we202_fx_first_fire_frame: z.and_then(|h| h.fx.first_fire_frame),
             we202_fx_first_hit_frame: z.and_then(|h| h.fx.first_hit_frame),
             kill_fx_killer: d.we200_kill_fx.as_ref().map(|k| k.killer),
+            we670_enabled: ef.is_some(),
+            we670_turret_yaw_deg: ef.map_or(0.0, |e| e.fc.yaw_accum.to_degrees()),
+            we670_turret_pitch_deg: ef.map_or(0.0, |e| e.fc.pitch_accum.to_degrees()),
+            we670_turret_turned: ef.is_some_and(|e| e.fc.turret_turned),
+            we670_candidates: ef.map_or(0, |e| e.stats.candidate_attempts),
+            we670_would_fire: ef.map_or(0, |e| e.stats.would_fire),
+            we670_shots_spawned: ef.map_or(0, |e| e.shots.spawned),
+            we670_hits: ef.map_or(0, |e| e.shots.hits),
+            we670_total_damage: ef.map_or(0, |e| e.shots.hit_damage_total),
+            we670_formula_damage_total: ef.map_or(0, |e| e.shots.hit_formula_damage_total),
+            we670_rejected_range: ef.map_or(0, |e| e.stats.rejected_range),
+            we670_rejected_angle: ef.map_or(0, |e| e.stats.rejected_angle),
+            we670_ammo_fuel: ef.map_or(0, |e| e.shots.spawned as i64 * 5),
+            mu101_hp: self.units[d.owner_idx].hp,
+            mu101_alive: self.units[d.owner_idx].alive,
+            mu101_killed_frame: ef.and_then(|e| e.killed_frame),
         })
     }
 
@@ -7560,6 +8686,17 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
             ";preview={};preview_done={}",
             preview as u8, preview_done as u8
         );
+        // docs/245：预览 HUD 新增 MU101 HP / `← WE670 命中 −N` / MU201 武器行 / MU101 被击毁结束文案
+        // → 这些状态变化必须进签名，否则 HUD 画布缓存不会重绘（MU101 挨打时 frame/units 未必变）。
+        #[cfg(feature = "debug-tools")]
+        if let Some((hp, max_hp, fired, hits, last_dmg, last_frame, killed)) = self.preview_we670_hud()
+        {
+            let _ = write!(
+                s,
+                ";w670={hp}/{max_hp}:{fired}:{hits}:{:?}:{:?}:{}",
+                last_dmg, last_frame, killed as u8
+            );
+        }
         for u in &self.units {
             let _ = write!(
                 s,

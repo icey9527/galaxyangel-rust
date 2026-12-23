@@ -92,6 +92,115 @@ pub(crate) const WE200_TURRET_FRAME: &str = "ou03_Turret_01";
 /// 槽 0 WE200 的两根炮管 muzzle 帧名（按管号 0/1）。
 pub(crate) const WE200_MUZZLE_FRAMES: [&str; 2] = ["muzzle01_1", "muzzle01_2"];
 
+// ---------------------------------------------------------------------------
+// docs/245 §5.1 A：武器参数化（`WeaponProfile`）与 MU201 槽0 真实武器 WE670
+// ---------------------------------------------------------------------------
+//
+// 真值来源：`Wepon1.idx` 段 `WE670`（38 条记录）、`Unit_EF1.idx` UN2107 `#300..`（槽0）、
+// 真骨架 `ou36A_frame.x`（docs/245 §1.3/§2.5/§4.3）。`WE200_*` 常量组**一个都不改**：
+// 它们仍然描述 WE200，而 `WeaponProfile` 是同一批字段的“可换装”版本。
+//
+// WE670 与 WE200 的实质差异（docs/245 §2.5）：
+//   `+64` 类型字 0x200→**0x670**；管数 2→**3**；`+52` 错峰 0.1→**0**（三管同帧齐发）；
+//   `+152` 容差 4°→**3°**；`+156` 散布 2°→**3°**；射程 [300,3500]→**[1000,4000]**；
+//   `+168` 冷却 0.15→**2.0s**；`+172` 威力 300→**500**；`+184` 弹速 2000→**1500**；
+//   `+216` 提前上界 3→**8s**；`+148` mask 0x1C→**0x0F**；
+//   提前量分支**相同**（`+188=0` 且 `+184=1500≥1e-4` → 同一段 10 次二分）。
+
+/// 一把普通武器的真实表参数（`weapon+64/+56/+52/+168/+172/+180/+184/+216/+152/+156/+160/+164/+148/+188`）。
+///
+/// **不是** 1:1 的武器对象：只包含火控/弹道/伤害子集用到的字段（docs/230/232/245 已取证的那部分）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WeaponProfile {
+    /// `weapon+64` 类型字（WE200=0x0200、WE670=0x0670；只用于事件 `E+0` 与日志）。
+    pub code: u16,
+    /// `weapon+56` 管数。
+    pub barrel_count: usize,
+    /// `weapon+52` 逐管错峰秒（0 = 同帧齐发）。
+    pub stagger: f32,
+    /// `weapon+168` 成功发弹后的冷却秒。
+    pub cooldown: f32,
+    /// `weapon+172` 威力（4751E0 的 `W+172`）。
+    pub power: f32,
+    /// `weapon+180` 每发燃料。
+    pub fuel_cost: i64,
+    /// `weapon+184` 弹速（世界单位/秒）。
+    pub bullet_speed: f32,
+    /// `weapon+216` 提前量二分上界（秒）。
+    pub lead_max: f32,
+    /// `weapon+152` 瞄准容差（rad）。
+    pub tolerance_rad: f32,
+    /// `weapon+156` 散布半角（rad）。
+    pub spread_rad: f32,
+    /// `weapon+160` 最大射程。
+    pub max_range: f32,
+    /// `weapon+164` 最小射程。
+    pub min_range: f32,
+    /// `weapon+148` 兵种掩码。
+    pub class_mask: u32,
+    /// `weapon+188` 最大转向角速率（决定 479090 的瞄准分支：`>=1e-4` 走非提前量分支）。
+    /// **注意与 `+24` 不是同一字段**，见 [`Self::turret_yaw_rate`]。
+    pub turn_rate: f32,
+    /// `weapon+24`（= `#301 × 0.017453292`）479560 的**两轴共同角速率上限**（rad/s）。
+    /// ASM 0x004798F6 与 0x00479990 两处都是 `dt × [ebx+0x18]`（即 `+24`），故水平/垂直同速率。
+    /// `|+24| <= 1e-4` → 479560 立刻 return（不转炮塔；MU101 四槽即此情形）。
+    pub turret_rate: f32,
+    /// `weapon+28`（= `#302 × 0.017453292`）**水平轴限位**（rad，绝对值比较；ASM
+    /// 0x004799AF..0x004799BE：`|+16 + Δyaw| > |+28|` → 本帧不提交水平轴）。
+    pub turret_yaw_limit: f32,
+    /// `weapon+32`（= `#304 × 0.017453292`）**垂直轴上限**（rad；0x00479A59 `fcom [ebx+0x20]`）。
+    pub turret_pitch_hi: f32,
+    /// `weapon+36`（= `#303 × 0.017453292` 取负）**垂直轴下限**（rad；0x00479A67 `fcom [ebx+0x24]`）。
+    /// 窗口 = `[+36, +32]`。
+    pub turret_pitch_lo: f32,
+    /// `weapon+188>1e-4` 的等价物（导弹类武器为 true → 走非提前量分支）。
+    pub missile_like: bool,
+}
+
+/// MU201 槽0 真实武器 `WE670`（`电磁轨道炮`）：3 管 / 无错峰 / 冷却 2.0s / 威力 500 /
+/// 燃料 5/发 / 弹速 1500 / 提前量上界 8s / 容差 3° / 散布 3° / 射程 [1000,4000] /
+/// mask 0x0F（CL11|CL12|CL02|CL01）/ `+188=0` → 普通弹道（非导弹）。
+pub(crate) const WE670: WeaponProfile = WeaponProfile {
+    code: 0x0670,
+    barrel_count: 3,
+    stagger: 0.0,
+    cooldown: 2.0,
+    power: 500.0,
+    fuel_cost: 5,
+    bullet_speed: 1500.0,
+    lead_max: 8.0,
+    tolerance_rad: 0.052_359_88,
+    spread_rad: 0.052_359_88,
+    max_range: 4000.0,
+    min_range: 1000.0,
+    class_mask: 0x0F,
+    turn_rate: 0.0,
+    // UN2107 槽0 `#301..#304 = 45,165,60,10`（度）× 0.017453292（docs/245 §1.2；「#301→+24」沿用
+    // docs/236 对 MU101 已验证的同一映射，仍是 docs/245 §7.1 的未闭合项）。按 ASM 实测语义：
+    // `+24=45°`（**两轴共同**角速率）、`+28=165°`（水平限位）、`+32=60°`/`+36=−10°`（垂直窗口）。
+    turret_rate: 0.785_398_16,
+    turret_yaw_limit: 2.879_793_3,
+    turret_pitch_hi: 1.047_197_6,
+    turret_pitch_lo: -0.174_532_93,
+    missile_like: false,
+};
+/// MU201（UN2107）真实骨架文件（`ou36A.mox [Mesh] #Frame`）。
+pub(crate) const WE670_UNIT_SKELETON: &str = "ou36A_frame.x";
+/// 槽0 炮塔帧名（真实骨架 `ou36A_frame.x`）。
+pub(crate) const WE670_TURRET_FRAME: &str = "ou36_Turret_01";
+/// 槽0 三根炮管的 muzzle 帧名（按管号 0/1/2；UN2107 `#310+0..` 表值）。
+pub(crate) const WE670_MUZZLE_FRAMES: [&str; 3] = ["muzzle01_1", "muzzle01_2", "muzzle01_3"];
+/// WE670 `#8` 开火 SE 符号名（`SLGSE_fire02_` → SE#36 → `seb_0502.wav`）。
+pub(crate) const WE670_FIRE_SE_SYMBOL: &str = "SLGSE_fire02_";
+/// WE670 `#9` 命中 SE 符号名（`SLGSE_hit05_` → SE#60 → `seb_0605.wav`；与 WE200 同一 SE 编号）。
+pub(crate) const WE670_HIT_SE_SYMBOL: &str = "SLGSE_hit05_";
+/// WE670 `#50` 枪口 CEffect 符号名（`EFSm2Nm` #101 → `EffectsA` #101 → `oe101A.tbl` 6 段 0.466s）。
+pub(crate) const WE670_MUZZLE_CEFFECT: &str = "SLG_EFFECT_MUZZLE_LargeBeam000";
+/// WE670 `#52` 命中 CEffect 符号名（`EFSm2Nm` #70 → `EffectsA` #70 → `oe070A.tbl` 3 段 1.31s）。
+pub(crate) const WE670_HIT_CEFFECT: &str = "SLG_EFFECT_HIT_LargeShell000";
+/// MU101（UN1002）`#40` 击毁主 FX 符号（`EFSm2Nm` #338 → `oe338A.tbl` 1 段 1.0s）。
+pub(crate) const MU101_DESTROY_CEFFECT: &str = "SLG_EFFECT_DESTROY_MinimumExplosion008";
+
 /// 479090 开头的 32 项选择表（ASM 0x004790D3..0x00479133 初始化：`[0]=0,[1]=1,[2]=2,[17]=4,[18]=8,[19]=16`）。
 ///
 /// 伪 C 把其中一些零项折叠成 `memset`；这里按 ASM 展开为 32 项。检查式：
@@ -118,6 +227,11 @@ pub(crate) fn class_selector_for_code(class_code: &str) -> Option<u16> {
         .strip_prefix("CL")
         .or_else(|| trimmed.strip_prefix("cl"))?;
     match digits.parse::<u16>().ok()? {
+        // docs/245 §1.2：WE670 `#100..#103` = CL11/CL12/CL02/CL01 → `weapon+148 = 0x0F`。
+        // MU101 = `CL02` → 选择表索引 2 → 位值 2（`CLASS_SELECTOR_TABLE[2] = 2`）；
+        // CL01 → 索引 1 → 位值 1。二者对 WE200 的 mask 0x1C 仍是 0（不改变旧行为）。
+        1 => Some(1),
+        2 => Some(2),
         11 => Some(17),
         12 => Some(18),
         13 => Some(19),
@@ -329,6 +443,176 @@ pub(crate) fn solve_lead_aim(
 }
 
 // ---------------------------------------------------------------------------
+// 479560 炮塔/枪口转向（docs/245 §1.2 / ASM 0x00479560..0x00479B49）
+// ---------------------------------------------------------------------------
+//
+// 为什么必须有这一段：MU201 出生帧 `ou36A_frame.x` 的炮塔基向量是**机体朝前**(0,0,1)，
+// 而 MU101 从后方接近 → 479B50 的角度门 `θ=acos(dot(muzzle_fwd, dirRaw))` 实测
+// **155°**，永远打不中；而 WE670 槽0 的 `#301=45`（`weapon+24=0.78539816`）**不是 0**，
+// 所以原版 `479560` 会真的转炮塔。MU101 四槽 `#301..304=0` → `|+24|<=1e-4` 立刻
+// return（既有 WE200/WE202 行为**一行未改**）。
+//
+// **已从 ASM 读出并照抄的语义**（`sub_479560`）：
+//   * 入口 `fabs(weapon+24) <= 1e-4` → return（不转、不写 `+224`）。
+//   * 两轴累积角字段：`weapon+16`（yaw 累积）、`weapon+20`（pitch 累积）。
+//   * 两轴速率上限：`weapon+24`（`#301×0.017453292`）、`weapon+28`（`#302×0.017453292`）。
+//   * 每轴增量上限 = `dt × 轴速率`（ASM 0x004798F6 `fld dt; fmul [ebx+0x18]` /
+//     0x00479A52 `fld dt×…; fadd [ebx+0x14]`）；超出则截断到上限并置「本帧到限」标志。
+//   * 两轴限位比较：`+32`（0x00479A59 `fcom [ebx+0x20]`）与 `+36`
+//     （0x00479A67 `fcom [ebx+0x24]`）；累积角 + 增量越界 → 该轴不推进。
+//   * 累积角更新后**重建炮塔/枪口世界矩阵并写回帧系统**（0x00479A83 `0x4a3d3f` 建旋转，
+//     0x00479AC2..0x00479AFD 对该武器 `+60` 的每根 muzzle 帧做 `帧矩阵 × 旋转` 后
+//     `SetFrameWorldMatrix`）。因此 `479B50` 随后读到的是**已转向**的枪口基向量。
+//
+// **未逐指令复刻**（如实标注，不假装 1:1）：
+//   1. 原版用 `0x4a2cd3`（矩阵求逆/局部化）+ `0x495c20` 求两轴夹角；本子集用等价的
+//      「把 `aim−turretPos` 投到炮塔局部基再 atan2」求同样的两个角。
+//   2. 原版把结果写回 Iks3D 的帧系统（`SetFrameWorldMatrix`，`weapon+224` 等）；本子集
+//      直接改写本 tick 用的 `FramePose`（对 `479B50` 可观测等价，但不改真实 3D 帧系统 →
+//      画面里舰体/炮塔网格不会真的转，这一点写进文档限制）。
+//   3. 原版的「本帧到限」标志（`esp+0x6c/0x68`）只用于跳过后续轴限位检查；本子集不建模
+//      该标志的副作用（不影响射击判定）。
+
+/// `479560` 一转的结果（诊断/日志；`turned=false` 等价于原版立刻 return）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TurretSlew {
+    /// 提交后的 yaw 累积角（`weapon+16`）与本 tick 增量。
+    pub yaw_accum: f32,
+    pub yaw_delta: f32,
+    /// 提交后的 pitch 累积角（`weapon+20`）与本 tick 增量。
+    pub pitch_accum: f32,
+    pub pitch_delta: f32,
+    /// 是否真的转动了（`|+24|<=1e-4` → false）。
+    pub turned: bool,
+    /// 该轴本帧增量被角速率上限截断（原版「到限」标志的可观测部分）。
+    pub yaw_rate_limited: bool,
+    pub pitch_rate_limited: bool,
+    /// 该轴被限位挡住：yaw 用 `|+28|` 绝对值；pitch 用窗口 `[+36, +32]`。
+    pub yaw_limit_blocked: bool,
+    pub pitch_limit_blocked: bool,
+}
+
+/// `479560`（炮塔/枪口转向）子集：把 `turret`/`muzzles`（**本 tick 的原始骨架帧位姿**）按两轴
+/// 累积角 `yaw_accum/pitch_accum` 转向 `aim`，并把新的累积角写回。
+///
+/// ASM 实测语义（`sub_479560`，0x00479560..0x00479B49）：
+/// 1. `fabs(+24) <= 1e-4` → **立即 return**（不转、不写 `+224`）。MU101 四槽走此路径 →
+///    既有 WE200/WE202 行为**一位都不变**。
+/// 2. 两轴增量 `Δ = clamp(期望角 − 累积角, ±|+24|·dt)`；ASM 0x004798F6 / 0x00479990 两处
+///    **都**用 `dt × [ebx+0x18]`（`+24`）→ 水平与垂直同一速率。
+/// 3. **先提交水平轴**：`|+16 + Δyaw| <= |+28|` 才写 `+16` 并重建/写回帧矩阵。
+/// 4. **再提交垂直轴**：`+36 <= (+20 + Δpitch) <= +32` 才写 `+20` 并重建/写回；
+///    越窗直接到函数尾（水平轴已生效）。
+///
+/// **关键点（累积而非增量）**：原版把结果写回 Iks3D 帧系统，所以下一帧读到的已经是转过炮塔的
+/// 矩阵；本子集每 tick 拿到的是**未旋转**的骨架帧位姿，因此必须把**累积角整体**作用到输入
+/// 位姿上（等价于「持久化旋转」），否则每帧只转 1 帧的增量、永远打不到目标。
+///
+/// **未逐指令复刻**（如实标注）：原版用 `0x4a2cd3`（矩阵求逆）+ `0x495c20` 求两轴夹角；本子集
+/// 用等价的「把 `aim − turretPos` 投到炮塔局部基再 `atan2`」。原版写回帧系统（`SetFrameWorldMatrix`）
+/// 会让画面里炮塔网格真转；本子集只改本 tick 的 `FramePose`（对 `479B50` 可观测等价，
+/// 但 3D 画面里舰体/炮塔网格**不会**真转 —— 列入文档限制）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn slew_turret_479560(
+    turret: &mut FramePose,
+    muzzles: &mut [FramePose],
+    aim: [f32; 3],
+    rate: f32,
+    yaw_limit: f32,
+    pitch_hi: f32,
+    pitch_lo: f32,
+    yaw_accum: &mut f32,
+    pitch_accum: &mut f32,
+    dt: f32,
+) -> TurretSlew {
+    let mut out = TurretSlew {
+        yaw_accum: *yaw_accum,
+        pitch_accum: *pitch_accum,
+        ..TurretSlew::default()
+    };
+    if rate.abs() <= 1e-4 {
+        return out;
+    }
+    if !(dt.is_finite() && dt > 0.0) {
+        return out;
+    }
+    let to = sub3(aim, turret.pos);
+    if len3(to) <= 1e-6 {
+        return out;
+    }
+    let dir = normalize3(to);
+    // 输入位姿是**未旋转**的骨架帧基（行主序行向量约定：forward=M[8..10]、up=M[4..6]）。
+    let fwd0 = normalize3(turret.forward);
+    let up0 = normalize3(turret.up);
+    let right0 = normalize3(cross3(up0, fwd0));
+    let lx = dot3(dir, right0);
+    let ly = dot3(dir, up0);
+    let lz = dot3(dir, fwd0);
+    // 期望角（相对未旋转基）：yaw 绕 up（右旋为正）、pitch 绕 right（抬头为正）。
+    let want_yaw = lx.atan2(lz);
+    let want_pitch = (-ly).atan2((lx * lx + lz * lz).sqrt());
+
+    let cap = (rate * dt).abs();
+    let mut d_yaw = want_yaw - *yaw_accum;
+    if d_yaw.abs() > cap {
+        d_yaw = cap.copysign(d_yaw);
+        out.yaw_rate_limited = true;
+    }
+    let mut d_pitch = want_pitch - *pitch_accum;
+    if d_pitch.abs() > cap {
+        d_pitch = cap.copysign(d_pitch);
+        out.pitch_rate_limited = true;
+    }
+
+    // 步骤 3：先提交水平轴（绝对值限位 `+28`）。
+    let new_yaw = *yaw_accum + d_yaw;
+    if yaw_limit.abs() > 1e-4 && new_yaw.abs() > yaw_limit.abs() {
+        out.yaw_limit_blocked = true;
+    } else {
+        *yaw_accum = new_yaw;
+        out.yaw_delta = d_yaw;
+        out.turned = true;
+    }
+
+    // 步骤 4：再提交垂直轴（窗口 `[+36, +32]`）。
+    let new_pitch = *pitch_accum + d_pitch;
+    let no_window = pitch_hi.abs() <= 1e-4 && pitch_lo.abs() <= 1e-4;
+    if no_window || (new_pitch <= pitch_hi.max(pitch_lo) && new_pitch >= pitch_lo.min(pitch_hi)) {
+        *pitch_accum = new_pitch;
+        out.pitch_delta = d_pitch;
+        out.turned = true;
+    } else {
+        out.pitch_limit_blocked = true;
+    }
+    out.yaw_accum = *yaw_accum;
+    out.pitch_accum = *pitch_accum;
+
+    if !out.turned {
+        return out;
+    }
+    // 把**累积角整体**作用到输入位姿（等价于持久化旋转）：先 yaw 绕 up0，再 pitch 绕旋转后的 right。
+    let pivot = turret.pos;
+    let yaw_now = *yaw_accum;
+    let pitch_now = *pitch_accum;
+    turret.forward = normalize3(rotate_about_axis(fwd0, up0, yaw_now));
+    turret.up = normalize3(rotate_about_axis(up0, up0, yaw_now));
+    let r1 = normalize3(cross3(turret.up, turret.forward));
+    turret.forward = normalize3(rotate_about_axis(turret.forward, r1, pitch_now));
+    turret.up = normalize3(rotate_about_axis(turret.up, r1, pitch_now));
+    for m in muzzles.iter_mut() {
+        let rel = sub3(m.pos, pivot);
+        let r = rotate_about_axis(rel, up0, yaw_now);
+        let r = rotate_about_axis(r, r1, pitch_now);
+        m.pos = [pivot[0] + r[0], pivot[1] + r[1], pivot[2] + r[2]];
+        let f = rotate_about_axis(m.forward, up0, yaw_now);
+        m.forward = normalize3(rotate_about_axis(f, r1, pitch_now));
+        let u = rotate_about_axis(m.up, up0, yaw_now);
+        m.up = normalize3(rotate_about_axis(u, r1, pitch_now));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // 输入 / 输出 / 状态
 // ---------------------------------------------------------------------------
 
@@ -470,6 +754,10 @@ pub(crate) struct BarrelCandidate {
     pub e72: u32,
     /// `v17 >= 1.0` → `E+68=E+72=1` 与原版随机 byte 无关（确定）。
     pub rng_flags_certain: bool,
+    /// docs/245 §3.4：`v17 < 1.0` 时 `E+68/E+72` 依赖原版 `ctx+504/+508` 随机表（未复刻）→
+    /// 本候选的 `e68/e72` 是**确定性替代**（取 94.9% 的 else 分支 `1/1`）。日志必须打出来。
+    /// WE200（PI1002 `v17=1.30`）/WE202 恒 false（它们的 `E+68/E+72=1` 是数学必然）。
+    pub rng_substituted: bool,
 }
 
 /// 一次合并 tick 的结果。
@@ -805,6 +1093,7 @@ impl WeaponFireControl {
             e68,
             e72,
             rng_flags_certain,
+            rng_substituted: false,
         }
     }
 }
@@ -827,6 +1116,8 @@ pub(crate) struct WeaponStats {
     pub candidate_attempts: u64,
     pub would_fire: u64,
     pub would_fire_barrel: [u64; 2],
+    /// docs/245：第 3 根管的 would_fire 计数（WE670 3 管；WE200/WE202 恒 0，旧字段逐位不变）。
+    pub would_fire_barrel_2: u64,
     /// `478A80` 真正生成弹体的次数（= would_fire 且燃料足且 RNG 分支确定）。
     pub shots_spawned: u64,
     /// `would_fire=true` 但 `unit+548 < 5` 被拒发（不写冷却/不生成弹）。
@@ -844,16 +1135,30 @@ pub(crate) struct WeaponStats {
 impl WeaponStats {
     /// 记录一次驱动 tick（`state` = 1/2：本 tick 实际执行的状态动作）。
     pub(crate) fn record(&mut self, tick: &WeaponTick, state: u8, frame: u64) {
+        self.record_parts(tick.reloaded, tick.reload_block, &tick.candidates, state, frame);
+    }
+
+    /// [`Self::record`] 的“零件”版本（docs/245：`ProfileFireControl` 的 tick 结果不含 WE200 专用
+    /// 字段 `timers_after: [f32;2]`，但门/候选计数语义完全一致）。**WE200 走 `record` → 本函数**，
+    /// 计数规则逐字不变。
+    pub(crate) fn record_parts(
+        &mut self,
+        reloaded: bool,
+        reload_block: Option<ReloadBlock>,
+        candidates: &[BarrelCandidate],
+        state: u8,
+        frame: u64,
+    ) {
         self.driven_ticks += 1;
         match state {
             1 => self.state1_ticks += 1,
             2 => self.state2_ticks += 1,
             _ => {}
         }
-        if tick.reloaded {
+        if reloaded {
             self.reloads += 1;
         }
-        match tick.reload_block {
+        match reload_block {
             Some(ReloadBlock::Paused) => self.paused_ticks += 1,
             Some(ReloadBlock::Preheat) => self.preheat_blocked_ticks += 1,
             Some(ReloadBlock::Cooldown) => self.cooldown_blocked_gates += 1,
@@ -861,14 +1166,19 @@ impl WeaponStats {
             Some(ReloadBlock::BarrelCount) => self.barrel_blocked_gates += 1,
             None => {}
         }
-        for c in &tick.candidates {
+        for c in candidates {
             if self.first_attempt_frame.is_none() {
                 self.first_attempt_frame = Some(frame);
             }
             self.candidate_attempts += 1;
             if c.would_fire {
                 self.would_fire += 1;
-                self.would_fire_barrel[c.barrel.min(1)] += 1;
+                match c.barrel {
+                    0 => self.would_fire_barrel[0] += 1,
+                    1 => self.would_fire_barrel[1] += 1,
+                    // docs/245：WE670 第 3 根管（WE200/WE202 永不产生 barrel=2）。
+                    _ => self.would_fire_barrel_2 += 1,
+                }
                 if c.fired {
                     self.shots_spawned += 1;
                     self.ammo_fuel_spent += (c.fuel_before - c.fuel_after).max(0);
@@ -891,6 +1201,351 @@ impl WeaponStats {
                     None => {}
                 }
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// docs/245 §5.1 A：**参数化**普通武器火控（WE670 用；WE200/WE202 既有实现一字不改）
+// ---------------------------------------------------------------------------
+//
+// 为什么另起一个类型而不是把 `WeaponFireControl` 改成 `Vec<f32>` 计时表：
+// `WeaponFireControl` 的字段/日志/单测是 WE200 62 条断言的基线，改它的存储形态等于把
+// 「WE200 逐字不变」这条硬约束交给运气。这里把 docs/245 已经证明**同构**的那条链
+// （478690 冷却递减 → 479090 提前量二分/预热门/冷却门/掩码门/管数门/重装 → 计时环 →
+// 479B50 外层门/射程门/角度门 → 478A80 燃料门/扣燃料/写冷却）用 `WeaponProfile`
+// 参数化重写一遍，语义逐条对应 WE200 的实现，唯一差异就是**参数来自 profile**、
+// **管数是变长**（WE670 = 3）、**muzzle 帧表是变长**。
+//
+// 与 WE200 的字段级对应：
+//   `profile.stagger`→`+52`、`profile.cooldown`→`+168`、`profile.power`→`+172`、
+//   `profile.fuel_cost`→`+180`、`profile.bullet_speed`→`+184`、`profile.lead_max`→`+216`、
+//   `profile.tolerance_rad`→`+152`、`profile.spread_rad`→`+156`、
+//   `profile.max_range/min_range`→`+160/+164`、`profile.class_mask`→`+148`。
+//
+// **E+68/E+72 的非确定性**（docs/245 §3.4）：PI2001 的 `v17 = A+968 + A+960 + A+564 = 0.05`，
+// 首抽阈值 `(byte+1)/256`，`0.05 < 阈值` 当 `byte+1 > 12.8` → **243/256 ≈ 94.9% 得 E+68=E+72=1
+// （345/发）**，约 5.1% 进第二抽（`A+984` 未取证）可能得 `E+68=0`（34/发）。本子集不复刻原版
+// `ctx+504/+508` 随机表，因此**显式标注为确定性替代**：`rng_flags_certain=false` 时仍按
+// `E+68=E+72=1` 发弹，并在候选上置 `rng_substituted=true`（日志必须打出这一行，**不许假装是 1**）。
+
+/// `ProfileFireControl::tick` 的输入（与 [`WeaponTickInputs`] 同语义，但 muzzle 帧表是变长：
+/// WE670 = 3 管）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ProfileTickInputs {
+    /// 炮塔帧（WE670：`ou36_Turret_01`）世界姿态。
+    pub turret: FramePose,
+    /// 每根炮管的 muzzle 帧世界姿态（按管号 0..barrel_count）。
+    pub muzzles: Vec<FramePose>,
+    pub target: WeaponTarget,
+    /// 单位类型字（UN2107 = 0x2107，不等于 0x1001/0x1005）。
+    pub owner_type: u16,
+    pub paused_448: bool,
+    pub paused_452: bool,
+    /// `weapon+64 == ctx+24`（WE670：0x670 != 0x104 → false）。
+    pub special_weapon64: bool,
+    /// `unit+548` 当前燃料。
+    pub fuel: i64,
+    /// `478A80` 首抽门用的 `v17 = A+968 + A+960 + A+564`（PI2001 = 0.05）。
+    pub owner_rng_threshold_sum: f32,
+}
+
+/// `ProfileFireControl::tick` 的结果。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ProfileTick {
+    pub slot: usize,
+    pub aim: [f32; 3],
+    pub lead_time: f32,
+    pub cooldown_before_decay: f32,
+    pub cooldown_after_decay: f32,
+    pub cooldown_after: f32,
+    pub preheat_after: f32,
+    pub preheat_gate_ready: bool,
+    pub reloaded: bool,
+    pub reload_block: Option<ReloadBlock>,
+    /// 每管计时（长度 = `profile.barrel_count`）。
+    pub timers_after: Vec<f32>,
+    pub candidates: Vec<BarrelCandidate>,
+    pub fuel_before: i64,
+    pub fuel_after: i64,
+    pub ammo_fuel_spent: i64,
+    /// `v17 < 1.0` → 本武器的 `E+68/E+72` 依赖原版 RNG（docs/245 §3.4）。
+    /// true 时所有候选的 `e68/e72` 是**确定性替代**（94.9% 的 else 分支）。
+    pub rng_nondeterministic: bool,
+    /// 本 tick 479560 炮塔转向结果（`+24==0` 的武器恒 `turned=false` 且两轴增量 0）。
+    pub slew: TurretSlew,
+    /// 转向后的炮塔 pose（`479B50` 实际用的那个；`turned=false` 时 = 输入值）。
+    pub turret_after: FramePose,
+    /// 转向后的各管 muzzle pose（长度 = `profile.barrel_count`）。
+    pub muzzles_after: Vec<FramePose>,
+}
+
+/// 参数化普通武器火控状态（`weapon+324/+384/+388/+372` + 本次装备的 [`WeaponProfile`]）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ProfileFireControl {
+    pub slot: usize,
+    pub profile: WeaponProfile,
+    /// `weapon+324` 冷却。
+    pub cooldown: f32,
+    /// `weapon+384` 预热累计。
+    pub preheat: f32,
+    /// `weapon+388[i]` 每管计时（长度 = `profile.barrel_count`，初值 95000.0）。
+    pub timers: Vec<f32>,
+    /// `weapon+372..380` 最近一次 479090 写入的瞄准点。
+    pub aim: [f32; 3],
+    /// 确定性替代 RNG 的 12-bit 索引（原版 `ctx+508`；非原版序列）。
+    pub rng_index: u16,
+    /// 已求值候选数（诊断；非原版计数）。
+    pub candidates_seen: u64,
+    /// `479560` 两轴累积角：`weapon+16`（水平/yaw）与 `weapon+20`（垂直/pitch）。
+    /// 仅当 `profile.turret_yaw_rate`/`turret_pitch_rate` 非零时被使用（WE670 槽0：45°/165°）。
+    pub yaw_accum: f32,
+    pub pitch_accum: f32,
+    /// 本 tick 479560 是否真正转动了炮塔（诊断/日志用；`+24==0` 的武器恒 false）。
+    pub turret_turned: bool,
+}
+
+impl ProfileFireControl {
+    /// 按 profile 构造（`+324=0`、`+384=0`、`+388[i]=95000.0`）。
+    pub(crate) fn from_profile(slot: usize, profile: WeaponProfile) -> Self {
+        let n = profile.barrel_count;
+        Self {
+            slot,
+            profile,
+            cooldown: 0.0,
+            preheat: 0.0,
+            timers: vec![WE200_TIMER_IDLE; n],
+            aim: [0.0; 3],
+            rng_index: 0,
+            candidates_seen: 0,
+            yaw_accum: 0.0,
+            pitch_accum: 0.0,
+            turret_turned: false,
+        }
+    }
+
+    pub(crate) fn class_passes(&self, selector: u16) -> bool {
+        (class_selector_bit(selector) & self.profile.class_mask) != 0
+    }
+
+    /// 每 tick 合并模型（与 [`WeaponFireControl::tick`] 逐条同构；参数全部来自 profile）：
+    /// 478690 入口冷却递减 → 479090 提前量（`+188=0 && +184≥1e-4` → 10 次二分）→ 479560
+    /// （`+24=0` 立即返回，WE670 槽0 表值 `#301=45°` 的落点未闭合，本子集不转炮塔）→
+    /// 预热门 → 冷却/掩码/管数门 → `timer[i] = i·stagger` → 计时环 → 479B50 → 478A80。
+    pub(crate) fn tick(&mut self, inp: &ProfileTickInputs, dt: f32) -> ProfileTick {
+        let cooldown_before_decay = self.cooldown;
+        self.cooldown = WeaponFireControl::decay_cooldown(self.cooldown, dt);
+        let cooldown_after_decay = self.cooldown;
+
+        // 479090 瞄准点：WE670 `+188=0`（非导弹）、`+184=1500 ≥ 1e-4` → **同一段 10 次二分**。
+        let (aim, lead_time) = if self.profile.missile_like || self.profile.turn_rate > WE200_EPS {
+            // 非提前量分支（WE202/WV 类）：本 profile 不覆盖，按 target.pos 直瞄并记录。
+            if self.profile.bullet_speed >= WE200_EPS {
+                (inp.target.pos, 0.0)
+            } else {
+                (inp.target.pos, 0.0)
+            }
+        } else {
+            solve_lead_aim(
+                inp.target.pos,
+                inp.target.speed,
+                inp.target.forward,
+                inp.turret.pos,
+                self.profile.bullet_speed,
+                self.profile.lead_max,
+            )
+        };
+        self.aim = aim;
+
+        // ---- 479560 炮塔/枪口转向（docs/245）----
+        // MU101 四槽 `+24=0` → `slew_turret_479560` 立即返回、**pose 一位都不改**（旧路线零侵入）；
+        // WE670 槽0 `+24=45°` → 按 45°/s（yaw）/165°/s（pitch）转向 aim，限位 ±60°/±10°。
+        let mut turret = inp.turret;
+        let mut muzzles: Vec<FramePose> = inp.muzzles.clone();
+        let slew = slew_turret_479560(
+            &mut turret,
+            &mut muzzles,
+            aim,
+            self.profile.turret_rate,
+            self.profile.turret_yaw_limit,
+            self.profile.turret_pitch_hi,
+            self.profile.turret_pitch_lo,
+            &mut self.yaw_accum,
+            &mut self.pitch_accum,
+            dt,
+        );
+        self.turret_turned = slew.turned;
+        // 用转向后的 pose 求候选（原版 479560 写在帧系统里，479B50 随后读到的就是转向后的矩阵）。
+        let inp_turned = ProfileTickInputs {
+            turret,
+            muzzles,
+            ..inp.clone()
+        };
+        let inp = &inp_turned;
+
+        let mut reloaded = false;
+        let mut reload_block: Option<ReloadBlock> = None;
+        let mut preheat_gate_ready = false;
+        if inp.paused_448 || inp.paused_452 {
+            reload_block = Some(ReloadBlock::Paused);
+        } else {
+            let ready = WeaponFireControl::preheat_gate(&mut self.preheat, dt);
+            if !ready {
+                reload_block = Some(ReloadBlock::Preheat);
+            } else {
+                preheat_gate_ready = true;
+                if self.cooldown > WE200_EPS {
+                    reload_block = Some(ReloadBlock::Cooldown);
+                } else if !self.class_passes(inp.target.class_selector) {
+                    reload_block = Some(ReloadBlock::ClassMask);
+                } else if self.profile.barrel_count == 0 {
+                    reload_block = Some(ReloadBlock::BarrelCount);
+                } else {
+                    // `timer[i] = (stagger >= 1e-4) ? i·stagger : 0`；WE670 `+52=0` → 三管同帧齐装。
+                    for i in 0..self.profile.barrel_count {
+                        self.timers[i] = if self.profile.stagger >= WE200_EPS {
+                            (i as f32) * self.profile.stagger
+                        } else {
+                            0.0
+                        };
+                    }
+                    reloaded = true;
+                }
+            }
+        }
+
+        let mut candidates: Vec<BarrelCandidate> = Vec::new();
+        let fuel_before = inp.fuel;
+        let mut fuel = inp.fuel;
+        let mut ammo_fuel_spent: i64 = 0;
+        for i in 0..self.profile.barrel_count {
+            if self.timers[i] < WE200_TIMER_DECREMENT_LIMIT {
+                self.timers[i] -= dt;
+            }
+            if self.timers[i] < WE200_EPS {
+                // 先写哨兵 95000.0（ASM 0x0047952E），再调 479B50。
+                self.timers[i] = WE200_TIMER_IDLE;
+                let mut cand = self.evaluate_candidate(inp, i, cooldown_after_decay);
+                cand.fuel_before = fuel;
+                cand.fuel_after = fuel;
+                if cand.would_fire {
+                    if fuel < self.profile.fuel_cost {
+                        cand.fire_reject = Some(FireReject::InsufficientFuel);
+                    } else {
+                        // 478A80：扣 `+180` 燃料、写 `+324=+168` 冷却、生成弹体。
+                        fuel -= self.profile.fuel_cost;
+                        ammo_fuel_spent += self.profile.fuel_cost;
+                        cand.fired = true;
+                        self.cooldown = self.profile.cooldown;
+                    }
+                    cand.fuel_after = fuel;
+                }
+                candidates.push(cand);
+            }
+        }
+
+        let rng_nondeterministic = inp.owner_rng_threshold_sum < 1.0;
+        ProfileTick {
+            slot: self.slot,
+            aim,
+            lead_time,
+            cooldown_before_decay,
+            cooldown_after_decay,
+            cooldown_after: self.cooldown,
+            preheat_after: self.preheat,
+            preheat_gate_ready,
+            reloaded,
+            reload_block,
+            timers_after: self.timers.clone(),
+            candidates,
+            fuel_before,
+            fuel_after: fuel,
+            ammo_fuel_spent,
+            rng_nondeterministic,
+            slew,
+            turret_after: inp.turret,
+            muzzles_after: inp.muzzles.clone(),
+        }
+    }
+
+    /// 479B50 一次候选（第 `barrel` 管）；与 WE200 同序：外层门 → 射程门（**炮塔帧**到目标）→
+    /// 角度门（**该管 muzzle 帧**前向与 `normalize(aim−muzzlePos)` 的夹角度 ≤ `+152`）。
+    fn evaluate_candidate(
+        &mut self,
+        inp: &ProfileTickInputs,
+        barrel: usize,
+        cooldown_at_eval: f32,
+    ) -> BarrelCandidate {
+        let muzzle = inp
+            .muzzles
+            .get(barrel)
+            .copied()
+            .or_else(|| inp.muzzles.first().copied())
+            .unwrap_or(FramePose { pos: inp.turret.pos, forward: inp.turret.forward, up: inp.turret.up });
+        let range = dist3(inp.turret.pos, inp.target.pos);
+        let dir_raw = normalize3(sub3(self.aim, muzzle.pos));
+        let dot = dot3(muzzle.forward, dir_raw);
+        let theta_rad = dot.clamp(-1.0, 1.0).acos();
+
+        // 散布：原版 `479B50` 仍消耗两次 `ctx+508` 自增 + `ctx+504[byte]`；WE670 `+156=3°`。
+        self.rng_index = (self.rng_index.wrapping_add(1)) & 0x0FFF;
+        self.rng_index = (self.rng_index.wrapping_add(1)) & 0x0FFF;
+        let byte = WeaponFireControl::substitute_rng_byte(self.rng_index);
+        let s = WeaponFireControl::spread_angle_for_byte(byte, self.profile.spread_rad);
+        let d1 = rotate_about_axis(dir_raw, muzzle.up, s);
+        let right = normalize3(cross3(d1, muzzle.up));
+        let fire_dir = normalize3(rotate_about_axis(d1, right, s));
+
+        // 478A80 首抽门：v17 = A+968 + A+960 + A+564。v17 ≥ 1.0 → 必然 else（E+68=E+72=1）。
+        let rng_flags_certain = inp.owner_rng_threshold_sum >= 1.0;
+        let (e68, e72) = (1, 1);
+
+        let outer_ok = inp.target.target_1192_positive
+            && inp.owner_type != 0x1001
+            && inp.owner_type != 0x1005
+            && !inp.special_weapon64;
+        let range_ok = range <= self.profile.max_range && range >= self.profile.min_range;
+        let angle_ok = theta_rad <= self.profile.tolerance_rad;
+        let (would_fire, reject) = if !outer_ok {
+            (false, Some(RejectReason::OuterGate))
+        } else if !range_ok {
+            (false, Some(RejectReason::Range))
+        } else if !angle_ok {
+            (false, Some(RejectReason::Angle))
+        } else {
+            (true, None)
+        };
+        self.candidates_seen += 1;
+
+        BarrelCandidate {
+            slot: self.slot,
+            barrel,
+            theta_rad,
+            theta_deg: theta_rad * 180.0 / PI,
+            tolerance_rad: self.profile.tolerance_rad,
+            tolerance_deg: self.profile.tolerance_rad * 180.0 / PI,
+            would_fire,
+            reject,
+            range,
+            aim: self.aim,
+            muzzle_pos: muzzle.pos,
+            muzzle_fwd: muzzle.forward,
+            muzzle_up: muzzle.up,
+            dir_raw,
+            fire_dir,
+            spread_az_rad: s,
+            spread_el_rad: s,
+            cooldown_at_eval,
+            preheat_at_eval: self.preheat,
+            timer_reset: WE200_TIMER_IDLE,
+            fired: false,
+            fire_reject: None,
+            fuel_before: inp.fuel,
+            fuel_after: inp.fuel,
+            e68,
+            e72,
+            rng_flags_certain,
+            rng_substituted: !rng_flags_certain,
         }
     }
 }
@@ -1232,6 +1887,7 @@ impl We202FireControl {
             e68,
             e72,
             rng_flags_certain,
+            rng_substituted: false,
         }
     }
 }
@@ -1246,6 +1902,322 @@ mod tests {
 
     fn pose(pos: [f32; 3], forward: [f32; 3], up: [f32; 3]) -> FramePose {
         FramePose { pos, forward, up }
+    }
+
+    /// WE670 的直线夹具输入（炮塔/3 管都在原点朝 +Z、上 +Y；目标在 `target_pos`）。
+    fn we670_inputs(target_pos: [f32; 3], speed: f32) -> ProfileTickInputs {
+        ProfileTickInputs {
+            turret: pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            muzzles: vec![pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]); 3],
+            target: WeaponTarget {
+                pos: target_pos,
+                speed,
+                forward: [1.0, 0.0, 0.0],
+                class_selector: 2, // CL02（MU101 真值）
+                target_1192_positive: true,
+            },
+            owner_type: 0x2107, // UN2107
+            paused_448: false,
+            paused_452: false,
+            special_weapon64: false,
+            fuel: 30000,
+            owner_rng_threshold_sum: 0.05, // PI2001 真值 v17
+        }
+    }
+
+    /// docs/245：WE670 profile 逐字段等于真实 `Wepon1.idx` 表值（不是"看起来差不多"）。
+    #[test]
+    fn we670_profile_matches_real_table() {
+        assert_eq!(WE670.code, 0x0670, "#1 类型字");
+        assert_eq!(WE670.barrel_count, 3, "#309 管数");
+        assert_eq!(WE670.stagger, 0.0, "#306→+52=0 → 三管同帧齐射");
+        assert_eq!(WE670.cooldown, 2.0, "#13 冷却");
+        assert_eq!(WE670.power, 500.0, "#14 威力");
+        assert_eq!(WE670.fuel_cost, 5, "#16 每发燃料");
+        assert_eq!(WE670.bullet_speed, 1500.0, "#17 弹速");
+        assert_eq!(WE670.lead_max, 8.0, "#19 提前量上界");
+        assert!((WE670.tolerance_rad.to_degrees() - 3.0).abs() < 1e-4, "#10 容差 3°");
+        assert!((WE670.spread_rad.to_degrees() - 3.0).abs() < 1e-4, "#30 散布 3°");
+        assert_eq!(WE670.min_range, 1000.0, "#12 最小射程");
+        assert_eq!(WE670.max_range, 4000.0, "#11 最大射程");
+        assert_eq!(WE670.class_mask, 0x0F, "#100..#103 = CL11/12/02/01 → 0x0F");
+        assert_eq!(WE670.turn_rate, 0.0, "#18=0 普通弹道（非导弹分支）");
+        assert!(!WE670.missile_like);
+        // #301..#304 = 45/165/60/10（度）× 0.017453292
+        assert!((WE670.turret_rate - 45.0_f32.to_radians()).abs() < 1e-5, "#301→+24 两轴速率");
+        assert!((WE670.turret_yaw_limit - 165.0_f32.to_radians()).abs() < 1e-5, "#302→+28 水平限位");
+        assert!((WE670.turret_pitch_hi - 60.0_f32.to_radians()).abs() < 1e-5, "#304→+32 垂直上限");
+        assert!((WE670.turret_pitch_lo + 10.0_f32.to_radians()).abs() < 1e-5, "#303→+36 垂直下限");
+    }
+
+    /// docs/245：MU101 的 `CL02` 必须在 WE670 掩码内；且不得混进 WE200 的 0x1C（旧行为不变）。
+    #[test]
+    fn we670_class_mask_accepts_mu101_cl02() {
+        assert_eq!(class_selector_for_code("CL02"), Some(2), "CL02 → 选择表索引 2");
+        assert_eq!(class_selector_bit(2), 2, "索引 2 → 位值 2");
+        assert_ne!(class_selector_bit(2) & WE670.class_mask, 0, "2 & 0x0F 必须非 0");
+        assert_eq!(class_selector_bit(2) & WE200_CLASS_MASK, 0, "CL02 不在 WE200 掩码里");
+    }
+
+    /// docs/245：**速率 0 → `479560` 立即 return，pose 一位都不改**（旧路线零侵入的核证）。
+    #[test]
+    fn slew_returns_untouched_when_rate_is_zero() {
+        let mut turret = pose([1.0, 2.0, 3.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+        let mut muzzles = vec![pose([1.0, 3.0, 4.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0])];
+        let before = (turret, muzzles.clone());
+        let mut yaw = 0.0_f32;
+        let mut pitch = 0.0_f32;
+        let r = slew_turret_479560(
+            &mut turret,
+            &mut muzzles,
+            [100.0, 2.0, 3.0],
+            0.0,
+            165.0_f32.to_radians(),
+            60.0_f32.to_radians(),
+            -10.0_f32.to_radians(),
+            &mut yaw,
+            &mut pitch,
+            1.0 / 60.0,
+        );
+        assert!(!r.turned, "速率 0 → 不转");
+        assert_eq!((turret, muzzles), before, "速率 0 时 pose 必须一位都不改");
+        assert_eq!((yaw, pitch), (0.0, 0.0));
+    }
+
+    /// docs/245：`+24=45°/s` → 首帧只转 `45°/s × dt`，累积足够帧后指向目标（整体旋转）。
+    #[test]
+    fn slew_rate_limits_first_frame_and_accumulates() {
+        let mut turret = pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+        let mut muzzles = vec![pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0])];
+        let mut yaw = 0.0_f32;
+        let mut pitch = 0.0_f32;
+        let dt = 1.0 / 60.0;
+        let r = slew_turret_479560(
+            &mut turret,
+            &mut muzzles,
+            [100.0, 0.0, 0.0],
+            WE670.turret_rate,
+            WE670.turret_yaw_limit,
+            WE670.turret_pitch_hi,
+            WE670.turret_pitch_lo,
+            &mut yaw,
+            &mut pitch,
+            dt,
+        );
+        assert!(r.turned);
+        assert!(r.yaw_rate_limited, "首帧 90° 需求 > 45°/s×dt → 必须被速率截断");
+        let cap = WE670.turret_rate * dt;
+        assert!((yaw - cap).abs() < 1e-5, "首帧只转 {cap}，实际 {yaw}");
+        for _ in 0..200 {
+            let mut t2 = pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+            let mut m2 = vec![pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0])];
+            slew_turret_479560(
+                &mut t2,
+                &mut m2,
+                [100.0, 0.0, 0.0],
+                WE670.turret_rate,
+                WE670.turret_yaw_limit,
+                WE670.turret_pitch_hi,
+                WE670.turret_pitch_lo,
+                &mut yaw,
+                &mut pitch,
+                dt,
+            );
+        }
+        assert!(
+            (yaw - std::f32::consts::FRAC_PI_2).abs() < 0.02,
+            "累积 201 帧后应≈ +90°，实际 {}°",
+            yaw.to_degrees()
+        );
+        // 累积角**整体**应用：这一帧用未旋转基算出，但结果必须指向 +X。
+        let mut t3 = pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+        let mut m3 = vec![pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0])];
+        slew_turret_479560(
+            &mut t3,
+            &mut m3,
+            [100.0, 0.0, 0.0],
+            WE670.turret_rate,
+            WE670.turret_yaw_limit,
+            WE670.turret_pitch_hi,
+            WE670.turret_pitch_lo,
+            &mut yaw,
+            &mut pitch,
+            dt,
+        );
+        assert!(t3.forward[0] > 0.99, "转向后 forward 应≈ +X，实际 {t3:?}");
+        assert!(m3[0].forward[0] > 0.99, "枪口方向必须跟着转，实际 {m3:?}");
+    }
+
+    /// docs/245：垂直轴是**窗口** `[+36, +32]` —— 越窗不提交该轴，且**不回滚**已提交的水平轴。
+    #[test]
+    fn slew_pitch_window_blocks_without_rolling_back_yaw() {
+        let mut turret = pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+        let mut muzzles = vec![pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0])];
+        let mut yaw = 0.0_f32;
+        let mut pitch = 0.0_f32;
+        // `dt=2.0` → 速率允许 45°/s×2.0 = 90°（足够走到 90°），所以下方目标能被"走到"，
+        // 此时越窗纯由**限位窗口**决定（若 dt 太小则先被速率截断到窗口内，测不出限位）。
+        let r = slew_turret_479560(
+            &mut turret,
+            &mut muzzles,
+            [0.0, -100.0, 0.001],
+            WE670.turret_rate,
+            WE670.turret_yaw_limit,
+            WE670.turret_pitch_hi,
+            WE670.turret_pitch_lo,
+            &mut yaw,
+            &mut pitch,
+            2.0,
+        );
+        assert!(r.pitch_limit_blocked, "目标在正下方需 90°，超出窗口 [−10°,+60°] → pitch 必须被挡");
+        assert!(pitch.abs() < 1e-6, "被挡的 pitch 不得累积，实际 {pitch}");
+        assert!(
+            r.yaw_accum.abs() < std::f32::consts::FRAC_PI_2,
+            "yaw 不应被 pitch 失败连带回滚"
+        );
+    }
+
+    /// docs/245：WE670 走**普通弹道**提前量分支（10 次二分），不是导弹分支；
+    /// 且 MU101 移动时瞄准点必须前置。
+    #[test]
+    fn we670_uses_lead_bisection_not_missile_branch() {
+        let mut fc = ProfileFireControl::from_profile(0, WE670);
+        let inputs = we670_inputs([0.0, 0.0, 3000.0], 400.0);
+        let t = fc.tick(&inputs, 1.0 / 60.0);
+        assert!(t.lead_time > 0.0, "必须走提前量分支，实际 lead_time={}", t.lead_time);
+        assert!(t.aim[0] > 1.0, "瞄准点必须沿前进方向前置（aim.x={}）", t.aim[0]);
+        assert!(
+            t.aim[0] < 400.0 * t.lead_time + 1e-3,
+            "前置量不得超过 speed×lead_time"
+        );
+    }
+
+    /// docs/245 §3.4：PI2001 `v17 = 0.05 < 1.0` → `E+68/E+72` 非确定；必须标 `rng_substituted`。
+    #[test]
+    fn we670_rng_flags_not_certain_for_pi2001() {
+        let mut fc = ProfileFireControl::from_profile(0, WE670);
+        let inputs = we670_inputs([0.0, 0.0, 2000.0], 0.0);
+        let mut t = fc.tick(&inputs, 1.0 / 60.0);
+        for _ in 0..40 {
+            if !t.candidates.is_empty() {
+                break;
+            }
+            t = fc.tick(&inputs, 1.0 / 60.0);
+        }
+        assert!(!t.candidates.is_empty(), "40 帧内应产生候选（预热 0.1s + 计时表）");
+        assert!(t.rng_nondeterministic, "v17=0.05 < 1.0 → 必须标非确定");
+        for c in &t.candidates {
+            assert!(!c.rng_flags_certain, "不得声称 E+68/E+72 确定");
+            assert!(c.rng_substituted, "必须是确定性替代并标记出来");
+            assert_eq!((c.e68, c.e72), (1, 1), "替代取 94.9% 的 else 分支");
+        }
+    }
+
+    /// docs/245：3 管**同帧**齐射（`+52=0`）、每管扣 5 燃料、成功后冷却 **2.0s**。
+    #[test]
+    fn we670_fires_three_barrels_same_frame_and_cools_down_2s() {
+        let mut fc = ProfileFireControl::from_profile(0, WE670);
+        let inputs = we670_inputs([0.0, 0.0, 2000.0], 0.0);
+        let mut fired_barrels: Vec<usize> = Vec::new();
+        let mut cool = 0.0_f32;
+        let mut fuel_used = 0i64;
+        for _ in 0..120 {
+            let t = fc.tick(&inputs, 1.0 / 60.0);
+            let fired: Vec<&BarrelCandidate> = t.candidates.iter().filter(|c| c.fired).collect();
+            if !fired.is_empty() {
+                for c in &fired {
+                    fired_barrels.push(c.barrel);
+                    fuel_used += c.fuel_before - c.fuel_after;
+                }
+                cool = t.cooldown_after;
+                break;
+            }
+        }
+        assert_eq!(fired_barrels, vec![0, 1, 2], "三管必须**同帧**齐发（+52=0）");
+        assert_eq!(fuel_used, 15, "3 管 × 5 燃料 = 15");
+        assert!((cool - 2.0).abs() < 1e-5, "成功齐射后冷却 2.0s，实际 {cool}");
+        let inputs2 = ProfileTickInputs { fuel: 29985, ..we670_inputs([0.0, 0.0, 2000.0], 0.0) };
+        for _ in 0..60 {
+            let t = fc.tick(&inputs2, 1.0 / 60.0);
+            assert!(!t.candidates.iter().any(|c| c.fired), "冷却 2.0s 内不得再发弹");
+        }
+    }
+
+    /// docs/245：真实起手距离 19043.37 > `max_range=4000` → **一开始不能开火**（射程门拒）。
+    #[test]
+    fn we670_out_of_range_at_19043_refuses_to_fire() {
+        let mut fc = ProfileFireControl::from_profile(0, WE670);
+        let inputs = we670_inputs([0.0, 0.0, 19043.37], 0.0);
+        let mut saw_candidate = false;
+        for _ in 0..60 {
+            let t = fc.tick(&inputs, 1.0 / 60.0);
+            for c in &t.candidates {
+                saw_candidate = true;
+                assert!(!c.would_fire, "19043 > 4000 绝不能 would_fire");
+                assert!(!c.fired);
+                assert_eq!(c.reject, Some(RejectReason::Range), "必须是射程门拒");
+            }
+        }
+        assert!(saw_candidate, "60 帧内应至少求值到候选（预热 0.1s）");
+    }
+
+    /// docs/245：`4751E0` 对 MU101（PI1002 受方）必须是 **345**。
+    #[test]
+    fn we670_damage_vs_mu101_is_345() {
+        use super::super::weapon_shot::{
+            damage_4751e0_int, raw_4751e0_with, v53_coeff, We200SourceCoeffs, We200TargetCoeffs,
+        };
+        let src = We200SourceCoeffs {
+            sp_ratio_a564: 0.0, // PI2001 #4
+            a960: 0.05,         // 机师 #5
+            a964: 0.50,         // 机师 #6
+            a968: 0.0,          // 机师 #7
+            attack_a988: 0.50,  // 机师 #13
+        };
+        let tgt = We200TargetCoeffs {
+            sp_ratio_t564: 1.0, // PI1002
+            armor_t948: 100,
+            defense_t980: 0.10,
+            t952: 1.0,
+        };
+        let v53 = v53_coeff(1.0, tgt.t952, None).expect("T+952=1.0 → 恒 1.0");
+        let raw = raw_4751e0_with(1, 1, WE670.power, &src, &tgt, v53);
+        assert!((raw - 345.0).abs() < 1e-3, "raw 应 = 345.000，实际 {raw}");
+        assert_eq!(damage_4751e0_int(raw), 345, "整数化后 = 345");
+    }
+
+    /// docs/245：`E+68 == 0` → `raw *= 0.1` → **34**/发（不是 345）。
+    #[test]
+    fn we670_damage_with_e68_zero_is_34() {
+        use super::super::weapon_shot::{
+            damage_4751e0_int, raw_4751e0_with, v53_coeff, We200SourceCoeffs, We200TargetCoeffs,
+        };
+        let src = We200SourceCoeffs {
+            sp_ratio_a564: 0.0,
+            a960: 0.05,
+            a964: 0.50,
+            a968: 0.0,
+            attack_a988: 0.50,
+        };
+        let tgt = We200TargetCoeffs {
+            sp_ratio_t564: 1.0,
+            armor_t948: 100,
+            defense_t980: 0.10,
+            t952: 1.0,
+        };
+        let v53 = v53_coeff(1.0, tgt.t952, None).unwrap();
+        let raw = raw_4751e0_with(0, 1, WE670.power, &src, &tgt, v53);
+        assert_eq!(damage_4751e0_int(raw), 34, "E+68=0 → raw×0.1 → 34");
+    }
+
+    /// docs/245：MU101 HP 5000 / 345 = **15 发**击毁（14 发余 170）。
+    #[test]
+    fn we670_kill_count_vs_mu101_is_15() {
+        let (hp, dmg) = (5000i64, 345i64);
+        assert_eq!((hp + dmg - 1) / dmg, 15, "ceil(5000/345) = 15");
+        assert_eq!(dmg * 14, 4830);
+        assert!(hp - dmg * 14 > 0, "14 发后仍有余血 170");
+        assert!(hp - dmg * 15 <= 0, "15 发归零");
     }
 
     /// 直线夹具：炮塔/枪口都在原点、朝 +Z、上 +Y；目标在 (0,0,z)；MU201 静止、CL11→17。

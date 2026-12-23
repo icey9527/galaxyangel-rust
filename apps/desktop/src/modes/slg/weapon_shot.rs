@@ -214,6 +214,58 @@ impl We200Event {
     pub(crate) fn rng_sum(&self) -> f32 {
         self.a968 + self.a960 + self.sp_ratio_a564
     }
+
+    /// docs/245 §5.1 C：由**参数化武器 profile**（WE670）的成功候选构造事件。
+    ///
+    /// 与 [`Self::from_candidate`] 逐字段同构，但 `E+0` / `E+4` / `E+8` / `E+16` / `E+20` /
+    /// `E+48` / `E+136` / `E+148` / `E+152` 全部来自 `profile`（**不把 0x670 塞进 0x200**）。
+    /// `E+68`/`E+72` 仍取候选的 RNG 结果（PI2001 非确定，见 `BarrelCandidate::rng_substituted`）。
+    pub(crate) fn from_profile_candidate(
+        cand: &BarrelCandidate,
+        profile: &super::weapon::WeaponProfile,
+        src: &We200SourceCoeffs,
+        tgt: &We200TargetCoeffs,
+        muzzle_frame_id: u16,
+    ) -> Option<Self> {
+        if !cand.fired {
+            return None;
+        }
+        let dir = cand.fire_dir;
+        let range = profile.max_range;
+        Some(Self {
+            slot: cand.slot,
+            barrel: cand.barrel,
+            weapon_type: profile.code,
+            class_mask: profile.class_mask,
+            power: profile.power,
+            fuel_cost: profile.fuel_cost,
+            speed: profile.bullet_speed,
+            max_age: profile.lead_max,
+            e68: cand.e68,
+            e72: cand.e72,
+            a984: 0.0,
+            attack_a988: src.attack_a988,
+            a960: src.a960,
+            a964: src.a964,
+            a968: src.a968,
+            sp_ratio_a564: src.sp_ratio_a564,
+            armor_t948: tgt.armor_t948,
+            defense_t980: tgt.defense_t980,
+            t952: tgt.t952,
+            sp_ratio_t564: tgt.sp_ratio_t564,
+            muzzle_pos: cand.muzzle_pos,
+            dir,
+            up: cand.muzzle_up,
+            range_dir: [dir[0] * range, dir[1] * range, dir[2] * range],
+            muzzle_frame_id,
+            range,
+            e140: WE200_EVENT_E140,
+            e144: WE200_EVENT_E144,
+            hit_ceffect: super::weapon::WE670_HIT_CEFFECT,
+            hit_se: super::weapon::WE670_HIT_SE_SYMBOL,
+            e208: WE200_EVENT_E208,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -554,6 +606,31 @@ impl WeaponShots {
             return None;
         }
         let event = We200Event::from_candidate(cand, src, tgt, muzzle_frame_id)?;
+        self.spawn_event(event, frame)
+    }
+
+    /// docs/245 §5.1 C：由 **参数化武器 profile**（WE670）的 `fired` 候选生成弹体。
+    ///
+    /// 与 [`Self::spawn_from_candidate`] 的差别只有**参数来源**：`E+0` 类型字 = `profile.code`
+    /// （WE670 = `0x0670`，**绝不**塞进 WE200 的 `0x0200`）、`E+8` power = `profile.power`、
+    /// `E+16` fuel = `profile.fuel_cost`、`E+20` speed = `profile.bullet_speed`、
+    /// `E+48` max_age = `profile.lead_max`（= `weapon+216`）、`E+136` range = `profile.max_range`、
+    /// `E+148`/`E+152` = WE670 的真实 CEffect/SE 符号名、`E+4` mask = `profile.class_mask`。
+    /// **伤害公式仍然只有一份**（`raw_4751e0_with`），事件里的双方系数照传。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_from_profile_candidate(
+        &mut self,
+        cand: &BarrelCandidate,
+        frame: u64,
+        profile: &super::weapon::WeaponProfile,
+        src: &We200SourceCoeffs,
+        tgt: &We200TargetCoeffs,
+        muzzle_frame_id: u16,
+    ) -> Option<u64> {
+        if !cand.fired {
+            return None;
+        }
+        let event = We200Event::from_profile_candidate(cand, profile, src, tgt, muzzle_frame_id)?;
         self.spawn_event(event, frame)
     }
 

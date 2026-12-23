@@ -10671,6 +10671,15 @@ pub(crate) struct AdvSlgProbe {
     /// `MU201` / `MU103` 的 `(hp, alive)`；单位不存在时 `None`。
     pub mu201: Option<(i64, bool)>,
     pub mu103: Option<(i64, bool)>,
+    /// docs/245：`MU101` 的 `(hp, alive)`（被 MU201 槽0 WE670 还击的目标；单位不存在时 `None`）。
+    pub mu101: Option<(i64, bool)>,
+    /// docs/245：预览结束时**被击毁的是不是 MU101**（`Some(true)` = MU101 被 WE670 击毁、
+    /// `Some(false)` = MU201 被 WE200/WE202 击毁、`None` = 未结束/非预览）。收尾判定用它，
+    /// **不预设谁先死**。
+    pub preview_mu101_destroyed: Option<bool>,
+    /// docs/245：WE670 还击的真实统计
+    /// `(发弹数, 命中数, 扣血合计, 最近一次命中伤害, MU101 是否已被 WE670 击毁)`。
+    pub we670: Option<(u64, u64, i64, Option<i64>, bool)>,
     /// 存档镜像 `blob[19]`（胜利回写 +750 的落点）/ `blob[21]`（+6）。
     pub blob19: u32,
     pub blob21: u32,
@@ -10710,6 +10719,9 @@ impl AdvSession {
             timer: slg.map_or(0.0, |s| s.timer_remaining()),
             mu201: slg.and_then(|s| s.unit("MU201")).map(|u| (u.hp, u.alive)),
             mu103: slg.and_then(|s| s.unit("MU103")).map(|u| (u.hp, u.alive)),
+            mu101: slg.and_then(|s| s.unit("MU101")).map(|u| (u.hp, u.alive)),
+            preview_mu101_destroyed: slg.and_then(|s| s.preview_mu101_destroyed()),
+            we670: slg.and_then(|s| s.preview_we670_hud()).map(|t| (t.2, t.3, 0, t.4, t.6)),
             blob19: mirror.blob_u32(19),
             blob21: mirror.blob_u32(21),
             script: scene.driver.script_name().to_owned(),

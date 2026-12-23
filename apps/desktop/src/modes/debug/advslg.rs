@@ -229,6 +229,13 @@ pub(crate) struct Obs {
     /// `MU201` 当前 HP（预览/战斗的击毁帧判据）。
     pub(crate) mu201_hp: i64,
     pub(crate) mu201_alive: bool,
+    /// docs/245：`MU101` 当前 HP/alive（MU201 槽0 WE670 还击的目标；被击毁也走预览结束路径）。
+    pub(crate) mu101_hp: i64,
+    pub(crate) mu101_alive: bool,
+    /// docs/245：预览结束时被击毁的是不是 MU101（`None` = 未结束/非预览）。
+    pub(crate) preview_mu101_destroyed: Option<bool>,
+    /// docs/245：WE670 真实统计 `(发弹, 命中, 最近一次命中伤害, MU101 是否已被 WE670 击毁)`。
+    pub(crate) we670: Option<(u64, u64, Option<i64>, bool)>,
     pub(crate) script: String,
     pub(crate) jumps_has_0104: bool,
     pub(crate) adv_ended: bool,
@@ -249,6 +256,10 @@ impl Obs {
             aw_alive: p.aw_alive,
             mu201_hp: p.mu201.map(|(h, _)| h).unwrap_or(-1),
             mu201_alive: p.mu201.map(|(_, a)| a).unwrap_or(false),
+            mu101_hp: p.mu101.map(|(h, _)| h).unwrap_or(-1),
+            mu101_alive: p.mu101.map(|(_, a)| a).unwrap_or(false),
+            preview_mu101_destroyed: p.preview_mu101_destroyed,
+            we670: p.we670.map(|(f, h, _, d, k)| (f, h, d, k)),
             script: p.script.clone(),
             jumps_has_0104: p.jumps.iter().any(|j| j.contains("IDS0104")),
             adv_ended: p.adv_ended,
@@ -441,8 +452,14 @@ impl Pilot {
                     self.goto(Phase::PreviewReturn);
                     return self.shot("05_preview_finished").into_iter().collect();
                 }
-                // MU201 击毁帧：先把「目标真的没了」钉进证据链，再看结束图。
-                if !self.kill_shot_done && !o.mu201_alive && o.mu201_hp <= 0 {
+                // docs/245：击毁帧判据从「MU201 死了」扩成「**任意一方**死了」——MU201 槽0 WE670
+                // 还击 MU101 也是本预览的合法战果（谁先死按真实结果，不预设）。
+                let mu201_dead = !o.mu201_alive && o.mu201_hp <= 0;
+                let mu101_dead = o
+                    .preview_mu101_destroyed
+                    .unwrap_or(false)
+                    || (!o.mu101_alive && o.mu101_hp <= 0);
+                if !self.kill_shot_done && (mu201_dead || mu101_dead) {
                     self.kill_shot_done = true;
                     if let Some(c) = self.shot("04_preview_kill") {
                         return vec![c];

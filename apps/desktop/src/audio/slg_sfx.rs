@@ -263,6 +263,18 @@ impl We202SeKind {
     }
 }
 
+// ---------------------------------------------------------------------------
+// docs/245：MU201 槽0 真实武器 **WE670** 的 SE（docs/245 §4.5 实测真值）
+//   fire `SLGSE_fire02_` → SE#36 → `seb_0502.wav`（#1=3，三管齐射；与 WE200 的 fire04 不同 wav）
+//   hit  `SLGSE_hit05_`  → SE#60 → `seb_0605.wav`（与 WE200 命中同一个真实 SE id/wav）
+// 事件类型独立（`SlgSfxEvent::We670Fire/We670Hit`），voice 池独立（独立前缀/线程名/实例计数），
+// 便于日志与测试区分「谁打谁」；命中的 wav 与 WE200 相同是**真值**，不是复制粘贴错误。
+// ---------------------------------------------------------------------------
+pub const WE670_FIRE_SYMBOL: &str = "SLGSE_fire02_";
+pub const WE670_HIT_SYMBOL: &str = "SLGSE_hit05_";
+pub const WE670_FIRE_FILE_FALLBACK: &str = "seb_0502.wav";
+pub const WE670_HIT_FILE_FALLBACK: &str = "seb_0605.wav";
+
 /// 一个 WE200 SE 的实例池（最多 `#1` 个并发；真实 2）+ 计数器。日志前缀 `[SLG-WE200-SFX]`。
 struct We200Voice {
     kind: We200SeKind,
@@ -316,6 +328,16 @@ impl We200Voice {
             logged_unavailable: false,
             failed_once: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// docs/245：WE670 的两个 SE 复用同一实例池实现（只换前缀/标签/线程名/回退文件名）；
+    /// 不与 WE200/WE202 共享计数与去重状态。
+    fn new_we670(prefix: &'static str, label: &'static str, file: &str, thread: &'static str) -> Self {
+        let mut me = Self::with_prefix(We200SeKind::Fire, prefix);
+        me.label = label;
+        me.thread_name = thread;
+        me.file = file.to_owned();
+        me
     }
 
     fn with_prefix(kind: We200SeKind, prefix: &'static str) -> Self {
@@ -778,6 +800,10 @@ pub(crate) struct SfxTickPlan {
     /// docs/237：本 tick WE202 飞行 SE（SE33）近似请求数 → `play_we202_flying()` × n
     /// （原版触发点未闭合；发射成功时各入队一次）。
     pub(crate) we202_fly: u32,
+    /// docs/245：本 tick 真实 WE670 FIRE 事件数（三管齐射 → 每管一条）→ `play_we670_fire()` × n。
+    pub(crate) we670_fire: u32,
+    /// docs/245：本 tick WE670 命中 MU101 事件数 → `play_we670_hit()` × n（SE60，与 WE200 同 wav）。
+    pub(crate) we670_hit: u32,
 }
 
 /// 一帧事件 → 归并结果（纯函数；只按事件类型计数，**不**读资源/不碰设备）。
@@ -795,6 +821,8 @@ pub(crate) fn plan_sfx_tick(events: &[SlgSfxEvent]) -> SfxTickPlan {
             SlgSfxEvent::We202Fire => plan.we202_fire += 1,
             SlgSfxEvent::We202Hit => plan.we202_hit += 1,
             SlgSfxEvent::We202Fly => plan.we202_fly += 1,
+            SlgSfxEvent::We670Fire => plan.we670_fire += 1,
+            SlgSfxEvent::We670Hit => plan.we670_hit += 1,
         }
     }
     plan
@@ -837,6 +865,12 @@ pub(crate) fn play_sfx_tick_with<F: FnOnce() -> SlgSfx>(
         plan.start, plan.hit, plan.we200_fire, plan.we200_hit, plan.we200_fire, plan.we200_hit,
         plan.we202_fire, plan.we202_hit, plan.we202_fly, plan.we202_fire, plan.we202_hit, plan.we202_fly
     );
+    if plan.we670_fire > 0 || plan.we670_hit > 0 {
+        println!(
+            "[SLG-WE670-SFX] drain: We670Fire×{} We670Hit×{} → play_we670_fire×{} play_we670_hit×{}（SE36 seb_0502.wav / SE60 seb_0605.wav；独立 voice 池）",
+            plan.we670_fire, plan.we670_hit, plan.we670_fire, plan.we670_hit
+        );
+    }
     slot.get_or_insert_with(open).play_plan(&plan);
 }
 
@@ -886,6 +920,11 @@ pub struct SlgSfx {
     /// docs/237：WE202 飞行 SE（`SLGSE_flying07_` → SE#33 → `seb_0307.wav`，#1=2）实例池；
     /// 原版触发点未闭合 → 只在发射成功时近似播一次。
     we202_flying: We200Voice,
+    /// docs/245：WE670（MU201 槽0）开火 SE（`SLGSE_fire02_` → SE#36 → `seb_0502.wav`）实例池。
+    we670_fire: We200Voice,
+    /// docs/245：WE670 命中 MU101 的 SE（`SLGSE_hit05_` → SE#60 → `seb_0605.wav`，与 WE200 命中
+    /// 同一个真实 SE id）实例池；独立计数/去重。
+    we670_hit: We200Voice,
 }
 
 impl SlgSfx {
@@ -933,6 +972,18 @@ impl SlgSfx {
             we202_fire: We200Voice::new_we202(We202SeKind::Fire),
             we202_hit: We200Voice::new_we202(We202SeKind::Hit),
             we202_flying: We200Voice::new_we202(We202SeKind::Flying),
+            we670_fire: We200Voice::new_we670(
+                "[SLG-WE670-SFX]",
+                "fire02",
+                WE670_FIRE_FILE_FALLBACK,
+                "slg-we670-fire",
+            ),
+            we670_hit: We200Voice::new_we670(
+                "[SLG-WE670-SFX]",
+                "hit05",
+                WE670_HIT_FILE_FALLBACK,
+                "slg-we670-hit",
+            ),
         }
     }
 
@@ -1112,6 +1163,67 @@ impl SlgSfx {
                 Err(e) => {
                     let msg = format!("se{} {} 读取失败：{e}", m.id, m.file);
                     println!("[SLG-WE202-SFX] warning: {msg}（静默降级）");
+                    self.diagnostics.push(msg);
+                }
+            }
+        }
+
+        // docs/245：WE670 两个 SE（fire02/hit05）——同一真实符号表/SE 表链，独立池/前缀。
+        let mut resolved670: [Option<SlgSeMapping>; 2] = [None, None];
+        match (&se_bytes, &symbol_bytes) {
+            (Some(se), Ok(sym)) => {
+                for (i, symbol) in [WE670_FIRE_SYMBOL, WE670_HIT_SYMBOL].into_iter().enumerate() {
+                    match resolve_se_by_symbol(se, sym, symbol) {
+                        Ok(m) => {
+                            let head: Vec<&str> =
+                                m.fields.iter().map(String::as_str).take(4).collect();
+                            println!(
+                                "[SLG-WE670-SFX] {symbol} → SE#{} → {SE_TABLE} #{} → {}（#1={}，字段=[{}]）",
+                                m.id,
+                                m.id,
+                                m.file,
+                                m.max_instances,
+                                head.join(", ")
+                            );
+                            if i == 0 {
+                                self.we670_fire.configure(&m);
+                            } else {
+                                self.we670_hit.configure(&m);
+                            }
+                            resolved670[i] = Some(m);
+                        }
+                        Err(e) => {
+                            println!("[SLG-WE670-SFX] warning: {symbol} 映射失败（静默降级）：{e}");
+                            self.diagnostics.push(e);
+                        }
+                    }
+                }
+            }
+            (None, _) => println!("[SLG-WE670-SFX] warning: {SE_TABLE} 读不到（WE670 SE 静默降级）"),
+            (_, Err(e)) => println!(
+                "[SLG-WE670-SFX] warning: {SE_SYMBOL_TABLE} 读取失败：{e}（WE670 SE 静默降级）"
+            ),
+        }
+        for (i, m) in resolved670.iter().flatten().enumerate() {
+            match read_small(lib, &m.file, 64 * 1024) {
+                Ok(bytes) => match decode_hit_wav(&bytes, &m.file) {
+                    Ok(sound) => {
+                        println!("[SLG-WE670-SFX] se{} decoded → {}", m.id, sound.describe());
+                        if i == 0 {
+                            self.we670_fire.sound = Some(Arc::new(sound));
+                        } else {
+                            self.we670_hit.sound = Some(Arc::new(sound));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("se{} {} 解码失败：{e}", m.id, m.file);
+                        println!("[SLG-WE670-SFX] warning: {msg}（静默降级）");
+                        self.diagnostics.push(msg);
+                    }
+                },
+                Err(e) => {
+                    let msg = format!("se{} {} 读取失败：{e}", m.id, m.file);
+                    println!("[SLG-WE670-SFX] warning: {msg}（静默降级）");
                     self.diagnostics.push(msg);
                 }
             }
@@ -1326,6 +1438,47 @@ impl SlgSfx {
         self.we202_flying.play(&self.backend);
     }
 
+    /// docs/245：播一次 WE670 开火 SE（`SLGSE_fire02_` → SE#36 → `seb_0502.wav`，**非阻塞**）。
+    /// 仅由 preview 的 EF 还击 FIRE（`478A80` 发弹成功）触发；与 WE200 的 fire04 池独立。
+    pub fn play_we670_fire(&mut self) {
+        self.we670_fire.play(&self.backend);
+    }
+
+    /// docs/245：播一次 WE670 命中 MU101 的 SE（`SLGSE_hit05_` → SE#60 → `seb_0605.wav`）。
+    /// **真值**：与 WE200 命中同一个 SE id/wav，但本池独立计数/去重。
+    pub fn play_we670_hit(&mut self) {
+        self.we670_hit.play(&self.backend);
+    }
+
+    /// WE670 两个 SE 的解析结果：`(fire SE id, hit SE id)`（未解析 = None）。
+    pub fn we670_se_ids(&self) -> (Option<u32>, Option<u32>) {
+        (self.we670_fire.se_id, self.we670_hit.se_id)
+    }
+    pub fn we670_resolved_by_table(&self) -> (bool, bool) {
+        (
+            self.we670_fire.resolved_by_symbol,
+            self.we670_hit.resolved_by_symbol,
+        )
+    }
+    pub fn we670_fire_file_name(&self) -> &str {
+        &self.we670_fire.file
+    }
+    pub fn we670_hit_file_name(&self) -> &str {
+        &self.we670_hit.file
+    }
+    pub fn we670_fire_sound(&self) -> Option<&HitSound> {
+        self.we670_fire.sound.as_deref()
+    }
+    pub fn we670_hit_sound(&self) -> Option<&HitSound> {
+        self.we670_hit.sound.as_deref()
+    }
+    pub fn we670_fire_counts(&self) -> (u64, u64, u64, u64, u64, u64) {
+        self.we670_fire.counts()
+    }
+    pub fn we670_hit_counts(&self) -> (u64, u64, u64, u64, u64, u64) {
+        self.we670_hit.counts()
+    }
+
     /// WE202 各 SE 的解码缓存（测试/诊断）。
     pub fn we202_fire_sound(&self) -> Option<&HitSound> {
         self.we202_fire.sound.as_deref()
@@ -1457,6 +1610,12 @@ impl SlgSfx {
         for _ in 0..plan.we202_fly {
             self.play_we202_flying();
         }
+        for _ in 0..plan.we670_fire {
+            self.play_we670_fire();
+        }
+        for _ in 0..plan.we670_hit {
+            self.play_we670_hit();
+        }
     }
 
     /// 停止并 `join` 当前命中音线程（退出 / Drop / 场景收尾；幂等）。
@@ -1474,6 +1633,8 @@ impl SlgSfx {
         self.we202_fire.stop();
         self.we202_hit.stop();
         self.we202_flying.stop();
+        self.we670_fire.stop();
+        self.we670_hit.stop();
     }
 }
 
@@ -1924,7 +2085,7 @@ mod tests {
     /// 共享 plan：逐事件类型/槽位生成计数，与 debug 沙箱 `sfx_tick_plan_coalesces_*` 同口径。
     /// 只依赖事件类型（不碰资源/声卡）。
     #[test]
-    fn plan_sfx_tick_covers_all_seven_event_kinds() {
+    fn plan_sfx_tick_covers_all_nine_event_kinds() {
         assert_eq!(plan_sfx_tick(&[]), SfxTickPlan::default(), "空事件 → 全零计划");
         // 0x1002：同 id #1=1 → bool 合并（多舰同帧只请求一次）。
         assert_eq!(
@@ -1937,13 +2098,16 @@ mod tests {
             SfxTickPlan { hit: true, ..SfxTickPlan::default() },
             "6×BeamHit → play_hit 一次"
         );
-        // 单事件逐项（7 个变体全覆盖，含飞行/命中各自独立计数）。
+        // 单事件逐项（**9 个变体全覆盖**，含飞行/命中各自独立计数）。
         let cases = [
             (SlgSfxEvent::We200Fire, SfxTickPlan { we200_fire: 1, ..SfxTickPlan::default() }),
             (SlgSfxEvent::We200Hit, SfxTickPlan { we200_hit: 1, ..SfxTickPlan::default() }),
             (SlgSfxEvent::We202Fire, SfxTickPlan { we202_fire: 1, ..SfxTickPlan::default() }),
             (SlgSfxEvent::We202Hit, SfxTickPlan { we202_hit: 1, ..SfxTickPlan::default() }),
             (SlgSfxEvent::We202Fly, SfxTickPlan { we202_fly: 1, ..SfxTickPlan::default() }),
+            // docs/245：WE670 是**独立事件类型**（不复用 WE200 的），三管齐射 → 每管一条。
+            (SlgSfxEvent::We670Fire, SfxTickPlan { we670_fire: 1, ..SfxTickPlan::default() }),
+            (SlgSfxEvent::We670Hit, SfxTickPlan { we670_hit: 1, ..SfxTickPlan::default() }),
         ];
         for (ev, expected) in cases {
             assert_eq!(plan_sfx_tick(&[ev]), expected, "{ev:?} 的计划");
@@ -1971,7 +2135,18 @@ mod tests {
                 we202_fire: 1,
                 we202_hit: 1,
                 we202_fly: 1,
-            }
+            ..SfxTickPlan::default() }
+        );
+        // docs/245：WE670 三管齐射 → we670_fire=3；且**不得**串到 we200_fire（事件类型独立）。
+        assert_eq!(
+            plan_sfx_tick(&[SlgSfxEvent::We670Fire; 3]),
+            SfxTickPlan { we670_fire: 3, ..SfxTickPlan::default() },
+            "3×We670Fire → we670_fire=3 且 we200_fire 必须为 0（独立事件类型）"
+        );
+        assert_eq!(
+            plan_sfx_tick(&[SlgSfxEvent::We670Hit; 3]),
+            SfxTickPlan { we670_hit: 3, ..SfxTickPlan::default() },
+            "3×We670Hit → we670_hit=3 且 we200_hit 必须为 0"
         );
     }
 
@@ -2000,7 +2175,7 @@ mod tests {
             we202_fire: 1,
             we202_hit: 1,
             we202_fly: 1,
-        });
+        ..SfxTickPlan::default() });
         assert_eq!(sfx.counts().0, 1, "hit → play_hit 一次");
         assert_eq!(sfx.counts().3, 1, "start → play_start 一次");
         assert_eq!(sfx.we200_fire_counts().0, 2, "we200_fire=2 → play_we200_fire×2");
