@@ -159,7 +159,7 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 这 4 条是「同一行为、两个扫描行」的补登记：原有条目落在 `if matches!`
     // 那一行，扫描器同时也认 `return ...` 那一行，两边都要有。
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:597",
+        location: "crates/rt-gfx/src/input.rs:601",
         what: "Ctrl 按住态的**事件构造行**（`SkipHeld(state == Pressed)`）：按下发 true、松开发 false，与原版 `GetAsyncKeyState` 轮询等价",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -168,7 +168,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:640",
+        location: "crates/rt-gfx/src/input.rs:644",
         what: "PageUp 的**键判定行**：只认 `PageUp`，映射成 `BacklogPrev`（KEYDOWN 唯一出口，两个边沿都发是误读 `docs/74`）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -189,17 +189,17 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 一、物理键 → InputEvent（`crates/rt-gfx/src/input.rs`）
     // =====================================================================
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:596",
+        location: "crates/rt-gfx/src/input.rs:600",
         what: "Ctrl（左右任一，按住）→ InputEvent::SkipHeld(true)",
         evidence: Evidence::MachineCode { doc: "31-输入映射.md", line: 160, addr: "Ctrl" },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:710",
+        location: "crates/rt-gfx/src/input.rs:714",
         what: "Ctrl 松开 → InputEvent::SkipHeld(false)",
         evidence: Evidence::MachineCode { doc: "31-输入映射.md", line: 160, addr: "Ctrl" },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:690",
+        location: "crates/rt-gfx/src/input.rs:694",
         what: "方向键 ↑ → InputEvent::Up",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -208,7 +208,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:691",
+        location: "crates/rt-gfx/src/input.rs:695",
         what: "方向键 ↓ → InputEvent::Down",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -217,7 +217,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:692",
+        location: "crates/rt-gfx/src/input.rs:696",
         what: "方向键 ← → InputEvent::Left",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -226,7 +226,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:693",
+        location: "crates/rt-gfx/src/input.rs:697",
         what: "方向键 → → InputEvent::Right",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -235,7 +235,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:707",
+        location: "crates/rt-gfx/src/input.rs:711",
         what: "回车 / 小键盘回车 → InputEvent::Confirm",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -244,7 +244,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:710",
+        location: "crates/rt-gfx/src/input.rs:714",
         // `docs/70` 把门控查清了：空格在 `[+0x130]` 为 5/6/8 时走二级 VK 表
         // （`0x423A47` → `0x423A01`），为 7 时走 `0x4239FC` 的**专属空格分支**，
         // 两条都调 `0x42B010`。
@@ -261,7 +261,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:714",
+        location: "crates/rt-gfx/src/input.rs:718",
         what: "A → InputEvent::ToggleAuto（自动播页开关）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -270,7 +270,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:635",
+        location: "crates/rt-gfx/src/input.rs:639",
         what: "PageUp → InputEvent::BacklogPrev（开 backlog / 上一条）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -279,7 +279,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:635",
+        location: "crates/rt-gfx/src/input.rs:639",
         what: "PageDown → InputEvent::BacklogNext（backlog 下一条）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -359,7 +359,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:724",
+        location: "crates/rt-gfx/src/input.rs:728",
         what: "Esc → InputEvent::Cancel（Esc 本身只发 Cancel，不在这一层决定退出）",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -368,7 +368,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:728",
+        location: "crates/rt-gfx/src/input.rs:732",
         what: "W / S / D 故意不映射（落到 `_ => None`），与原版一致",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -377,7 +377,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:728",
+        location: "crates/rt-gfx/src/input.rs:732",
         what: "Backspace 故意不映射（落到 `_ => None`），与原版一致",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -386,7 +386,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:895",
+        location: "crates/rt-gfx/src/input.rs:899",
         what: "button_to_input（单条原始消息）：鼠标左键按下（视口内）→ PointerDown{x,y}；Click 合成由 MouseButtonTracker 负责",
         evidence: Evidence::MachineCode {
             doc: "164-map精确点击命中与真窗口pointer-down-up.md",
@@ -395,7 +395,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:991",
+        location: "crates/rt-gfx/src/input.rs:995",
         what: "MouseButtonTracker：左键松开若曾记录按下点 → 先发 PointerUp 再补发 Click{x:按下点}（供其余界面；地图闸门丢弃合成 Click）",
         evidence: Evidence::MachineCode {
             doc: "164-map精确点击命中与真窗口pointer-down-up.md",
@@ -416,7 +416,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         //     （`handle()` 里的 `InputEvent::PointerCancel => self.handle_pointer_cancel()`，
         //     改造后在工作区第 2410 行；扫描器要求它必须登记，
         //     否则 `scanned_sites_are_all_registered` 会红）。
-        location: "crates/rt-gfx/src/input.rs:913",
+        location: "crates/rt-gfx/src/input.rs:917",
         what: "鼠标右键按下 → InputEvent::PointerCancel（原版 `sub_423E30` 的按状态分派：\
                ① 状态 16(Backlog) → 退 Backlog；② 状态 5..8 且自动播页开着 → 只关自动；\
                ③ 否则切 UI 显隐。旧的 `ToggleUi` 映射跳过了 ①②，\
@@ -1160,7 +1160,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:699",
+        location: "crates/rt-gfx/src/input.rs:703",
         what: "rt-gfx 键盘映射：物理 KeyCode::Tab → InputEvent::Tab（Released 边沿、repeat 丢弃）",
         evidence: Evidence::MachineCode {
             doc: "147-舰内游走map模式M4-淡变相位与Tab输入等.md",
@@ -1169,7 +1169,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:740",
+        location: "crates/rt-gfx/src/input.rs:744",
         what: "rt-gfx apply_modifiers：Shift 按住时的 Tab → InputEvent::BackTab（其余事件原样；Shift 不单独产事件）",
         evidence: Evidence::MachineCode {
             doc: "147-舰内游走map模式M4-淡变相位与Tab输入等.md",
@@ -1268,7 +1268,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:887",
+        location: "crates/rt-gfx/src/input.rs:891",
         what: "button_to_input（单条原始映射）：鼠标左键松开（视口内）→ PointerUp{x,y}；黑边/无光标 → None（由 MouseButtonTracker 发未裁剪坐标）",
         evidence: Evidence::MachineCode {
             doc: "164-map精确点击命中与真窗口pointer-down-up.md",
@@ -1277,7 +1277,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:890",
+        location: "crates/rt-gfx/src/input.rs:894",
         what: "button_to_input：左键松开 → InputEvent::PointerUp{x,y}（视口内逆变换到游戏坐标）",
         evidence: Evidence::MachineCode {
             doc: "164-map精确点击命中与真窗口pointer-down-up.md",
@@ -1286,7 +1286,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:900",
+        location: "crates/rt-gfx/src/input.rs:904",
         what: "button_to_input：左键按下（视口内）→ InputEvent::PointerDown{x,y}（无 CursorMoved 时不发假坐标）",
         evidence: Evidence::MachineCode {
             doc: "164-map精确点击命中与真窗口pointer-down-up.md",
@@ -1295,7 +1295,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:964",
+        location: "crates/rt-gfx/src/input.rs:968",
         what: "MouseButtonTracker：左键按下（视口内）→ 记下按下点，黑边/无光标不发事件（不记按下）",
         evidence: Evidence::MachineCode {
             doc: "164-map精确点击命中与真窗口pointer-down-up.md",
@@ -1304,7 +1304,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:972",
+        location: "crates/rt-gfx/src/input.rs:976",
         what: "MouseButtonTracker：左键按下 → InputEvent::PointerDown{x,y}",
         evidence: Evidence::MachineCode {
             doc: "164-map精确点击命中与真窗口pointer-down-up.md",
@@ -1313,7 +1313,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:974",
+        location: "crates/rt-gfx/src/input.rs:978",
         what: "MouseButtonTracker：左键松开 → 取走按下记录，随后发 PointerUp（视口内正常坐标；视口外未裁剪坐标；无光标 (-1,-1)）",
         evidence: Evidence::MachineCode {
             doc: "164-map精确点击命中与真窗口pointer-down-up.md",
@@ -1322,7 +1322,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:986",
+        location: "crates/rt-gfx/src/input.rs:990",
         what: "MouseButtonTracker：左键松开（有光标）→ InputEvent::PointerUp{x,y}",
         evidence: Evidence::MachineCode {
             doc: "164-map精确点击命中与真窗口pointer-down-up.md",
@@ -1331,7 +1331,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:987",
+        location: "crates/rt-gfx/src/input.rs:991",
         what: "MouseButtonTracker：左键松开（无光标缓存）→ InputEvent::PointerUp{x:-1,y:-1}",
         evidence: Evidence::MachineCode {
             doc: "164-map精确点击命中与真窗口pointer-down-up.md",
@@ -1340,7 +1340,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:996",
+        location: "crates/rt-gfx/src/input.rs:1000",
         what: "MouseButtonTracker：右键按下 → 一次 InputEvent::PointerCancel（松开不重复）；中键/其它键无事件（原版右键 0x423E30）",
         evidence: Evidence::MachineCode {
             doc: "63-鼠标右键语义.md",
@@ -2197,21 +2197,21 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 不是「已实现的原版行为」；标 Unverified 并写明卡在哪：原版真实输入（RMenu/命令环/任务
     // 状态机、按钮 350 命中与焦点/SE）属 M2/M3，M1 不做。
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:2507",
+        location: "apps/desktop/src/modes/slg/scene.rs:2589",
         what: "SLG M1 开发占位：Confirm（Enter）→ 全军攻击（占位交互，非原版输入映射；docs/177 §4.3）",
         evidence: Evidence::Unverified {
             reason: "M1 开发占位：`SlgScene::handle` 把 Confirm 映射到 `issue_all_attack()`，只为让 mp01_1_1/mp01_2_1 的简化战斗能打完、验证 \\Exit(2)→SLG→ADV/结算接线。原版战斗输入走 RMenu/命令环/`sub_44FF40`（docs/174 §4.5），没有「Enter=全军攻击」这条映射；真实输入与任务状态机未做（docs/177 §9）。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:2512",
+        location: "apps/desktop/src/modes/slg/scene.rs:2604",
         what: "SLG M1 开发占位：Click（左键）→ 全军攻击（占位交互，非原版输入映射；docs/177 §4.3）；docs/204 起先经 hud_console_click：命中底部细条 pgcbt01/00 时被 HUD 折叠/展开消费，不开打",
         evidence: Evidence::Unverified {
             reason: "同 Confirm 一条：`SlgScene::handle` 把未按在相机手柄/底部细条上的左键 Click 映射到 `issue_all_attack()`，是 M1 占位交互；docs/188 起按在 `pgcpad1/pgcpad0` 上拖动释放合成的 Click 被吞掉；docs/204 起命中 pgcbt01/01f(218..422,473..480) 或 pgcbt00/00f(217..423,472..480) 的 Click 只切换 HUD 控制台折叠/展开（sub_45B290 L63940/L64002），不解等待冻结、不开打（真机 collapse/collapseexpand 见 docs/204）。原版左键在战斗里走按钮管理器/RMenu（docs/174 §4.5），不是点哪儿都全军攻击。真实输入未做（docs/177 §9）。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:2522",
+        location: "apps/desktop/src/modes/slg/scene.rs:2622",
         what: "SLG M1 开发占位：Cancel（Esc）→ 不下令直接开打（等待态解除冻结，用于真机观察 GameOver 占位；非原版输入映射；docs/177 §4.6）",
         evidence: Evidence::Unverified {
             reason: "2026-12-20 真机反馈修正新增的 M1 占位交互：进 SLG 后先冻结等待第一条指令（避免转场吞点击 → 2.5s 自动全灭回标题），`SlgScene::handle` 的 Cancel 分支只在等待态把 `awaiting_order` 置 false（不写场景 logs、不改 AW 待机命令）让战斗按初始命令开打以观察 GameOver 占位。原版 Esc 在战斗中只开暂停菜单（docs/175 §6.1），没有「Esc=不下令开打」；真实输入属 M2/M3，未做（docs/177 §9）。",
@@ -2222,63 +2222,63 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 现状属「按已取证映射接入的第一版」：无 ringA/ringB 平滑、无地图边界 clamp、无目标盒推出、
     // cam1 up 固定 (0,1,0)、cam1 min 暂取 100、滚轮→缩放为暂定映射 → 全部标 Unverified。
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:2464",
+        location: "apps/desktop/src/modes/slg/scene.rs:2546",
         what: "SLG 相机输入：方向键 ↑（Up）→ `sub_44E6B0(0,+32)`：pitch +0.16 rad/次（仅 |pitch|<0.4π 写入）；docs/185 §4 / docs/188",
         evidence: Evidence::Unverified {
             reason: "按 docs/185 §4 默认战斗相机映射接入（原版 sub_44E6B0 的 a3=+32 路径；docs/182 §4.3）。已用 --cam-script orbit 真机截图验证 pitch 变化（docs/188 §1）。未复刻 ringA/ringB 平滑、选中/UI 占用方向键时的分支、目标盒推出；属第一版近似，待原版运行截图逐帧核对。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:2465",
+        location: "apps/desktop/src/modes/slg/scene.rs:2547",
         what: "SLG 相机输入：方向键 ↓（Down）→ `sub_44E6B0(0,-32)`：pitch −0.16 rad/次（仅 |pitch|<0.4π 写入）；docs/185 §4 / docs/188",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：方向键 ↑↓ pitch ±0.005/单位、±32/次（sub_44E6B0 a3=∓32）；本批接入，轨迹同 Up 一条；真机仅注入了 Up（orbit），Down 未单独真机截图；无平滑/UI 分支，待核对。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:2466",
+        location: "apps/desktop/src/modes/slg/scene.rs:2548",
         what: "SLG 相机输入：方向键 ←（Left）→ `sub_44E6B0(+32,0)`：yaw +0.16 rad/次（>2π 才 fmod 2π）；docs/185 §4 / docs/188",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：←→ yaw ±0.005/单位、±32/次（sub_44E6B0 a2=±32；docs/182 §4.3）。已用 --cam-script orbit（8×Left）真机截图验证 MU103 转视角（docs/188 §1）；无平滑/ringB 边界 clamp，待原版运行核对。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:2467",
+        location: "apps/desktop/src/modes/slg/scene.rs:2549",
         what: "SLG 相机输入：方向键 →（Right）→ `sub_44E6B0(-32,0)`：yaw −0.16 rad/次（>2π 才 fmod 2π）；docs/185 §4 / docs/188",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：←→ yaw ±32；本批接入，轨迹同 Left 一条（sub_44E6B0 a2=−32）；真机仅注入了 Left（orbit/drag），Right 未单独真机截图；无平滑，待核对。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:2468",
+        location: "apps/desktop/src/modes/slg/scene.rs:2550",
         what: "SLG 相机输入：滚轮 Wheel{delta>0}→`zoom_camera(-96)` 拉近、delta<0→`zoom_camera(+96)` 拉远（`sub_44E080`：d'=d+d*a*0.001 夹 [min,max]）；滚轮→缩放为暂定映射；docs/188",
         evidence: Evidence::Unverified {
             reason: "原版机器码只证明小键盘 +/−（107/109）→ sub_44E080(∓96)（docs/185 §4）；滚轮在 sub_417A60 未找到（docs/185 标 C）。rt-gfx 目前没有小键盘事件，故本实现暂用已有 Wheel 事件按同值缩放，且 delta 只取符号。已用 --cam-script zoom（50×Wheel{-1}）真机验证 d→≈51171.6、小行星背景可见（docs/188 §1）；映射本身未取证。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:2475",
+        location: "apps/desktop/src/modes/slg/scene.rs:2557",
         what: "SLG 相机输入：PointerDown 命中 `pgcpad1`（270..307,434..471）→进入旋转拖动；命中 `pgcpad0`（333..370,434..471）→进入平移拖动；并按在手柄上时抑制释放合成的 Click；docs/185 §4 / docs/188",
         evidence: Evidence::Unverified {
             reason: "手柄位置取自 docs/185 §2.1 的 T32 头坐标（pgcpad1 旋转 270,434 37×37；pgcpad0 平移 333,434 37×37）；拖动映射按 docs/185 §4（鼠标悬停手柄左键拖动）。未做悬停/按下态贴图（f 态）、中心回弹/惯性、按钮命中动画；已用 --cam-script drag/pan 真机验证旋转/平移且不误触开打（docs/188 §1）。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:2484",
+        location: "apps/desktop/src/modes/slg/scene.rs:2566",
         what: "SLG 相机输入：按住手柄时 PointerMove 按像素增量驱动相机——Rotate：`sub_44E6B0(dx,dy)`（pitch+=dy*0.005, yaw+=dx*0.005）；Pan：`sub_44E2F0(dx,-dy)`（只动 ringB x/z）；docs/185 §4 / docs/188",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4 鼠标拖动口径（pgcpad1 旋转 dx/dy→yaw/pitch；pgcpad0 平移 dx,−dy→sub_44E2F0）；公式见 docs/182 §4.3 与 docs/188 §2。未复刻原版拖动中心回弹/逐帧队列细节；真机 --cam-script drag/pan 截图验证（docs/188 §1）。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:2501",
+        location: "apps/desktop/src/modes/slg/scene.rs:2583",
         what: "SLG 相机输入：PointerUp 结束 `pgcpad0/1` 拖动；docs/188",
         evidence: Evidence::Unverified {
             reason: "本实现用 PointerUp 清 cam_drag 结束拖动；原版鼠标拖动结束的精确状态（释放后是否回弹/继续平滑）未逐指令取证；--cam-script drag/pan 注入 PointerUp 后相机保持最终姿态（docs/188 §1），无回弹。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:2502",
+        location: "apps/desktop/src/modes/slg/scene.rs:2584",
         what: "SLG 相机输入：PointerLeave 清 cam_drag 与 mouse_pos（离开窗口/内容区结束拖动并清悬停态；docs/188 / docs/190）",
         evidence: Evidence::Unverified {
             reason: "防御性结束拖动（避免指针离开后丢 PointerUp 卡住）+ docs/190 清悬停位置；原版鼠标离开/失焦时行为未取证；未做真机 PointerLeave 注入（仅单元测试 hud_hover_and_drag_state_tracks_pointer 覆盖）。",
@@ -2287,224 +2287,231 @@ pub const BEHAVIORS: &[Behavior] = &[
     // ── docs/189：rt-gfx 原始战斗键码通道 InputEvent::SlgKey(VK)（真机 --cam-script toggle/numpadpan/numpadzoom）
     // 映射表 slg_key_vk（crates/rt-gfx/src/input.rs）：VK 码按 Win32 定义 + docs/185 §4 表。
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:556",
+        location: "crates/rt-gfx/src/input.rs:559",
+        what: "SLG 原始键映射 slg_key_vk：Backspace → VK 0x08（Pressed 发 SlgKey(0x08) → handle_slg_key → 真实战斗预览结束/中途返回 M1 等待；docs/241）",
+        evidence: Evidence::Unverified {
+            reason: "docs/241：Backspace 只为“结束真实战斗预览并返回 M1 等待”新增，仅在 SlgKey 按下时发事件、Released 不发；不改任何既有键。真实数据 SlgScene 单测覆盖“中途 Backspace 返回、计时冻结、返回后再 Confirm 与基线一致”；`--slg-preview` 自动 smoke 走自然结束，未做 OS 级 Backspace 真机自动化，故标 Unverified。",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/input.rs:560",
         what: "SLG 原始键映射 slg_key_vk：KeyC → VK 0x43（Pressed 发 SlgKey(0x43) → handle_slg_key → toggle_camera 切 cam1↔cam2；docs/185 §4 / docs/189）",
         evidence: Evidence::Unverified {
             reason: "按 docs/185 §4 的 VK 表与 Win32 VK_C=0x43 映射；原版 sub_417A60 读 WM_KEYDOWN。已用 --cam-script toggle 真机验证按 C 切到 cam2 全景（docs/189 §1）。切 cam2 时 target 取 cam1 焦点、无 ringA/ringB 平滑属近似（docs/189 §2）；键码只在 rt-gfx 单测与注入脚本中验证，未做 OS 级按键自动化，故标 Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:557",
+        location: "crates/rt-gfx/src/input.rs:561",
         what: "SLG 原始键映射 slg_key_vk：Numpad2 → VK 0x62（Pressed 发 SlgKey(0x62) → handle_slg_key → pan(0,+32) 相机向下平移；docs/185 §4 sub_44E2F0）",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：小键盘 2 → sub_44E2F0(0,+32) 平移 ringB；已用 --cam-script numpadpan（2×SlgKey(0x62)）真机截图验证（docs/189 §1）。无地图边界 clamp/平滑属近似，故标 Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:558",
+        location: "crates/rt-gfx/src/input.rs:562",
         what: "SLG 原始键映射 slg_key_vk：Numpad4 → VK 0x64（SlgKey(0x64) → pan(+32,0) 相机向左平移；docs/185 §4 sub_44E2F0）",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：小键盘 4 → sub_44E2F0(+32,0)；已用 --cam-script numpadpan（2×SlgKey(0x64)）真机验证 MU103 移到中央偏右完整入镜（docs/189 §1）。无边界 clamp/平滑，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:559",
+        location: "crates/rt-gfx/src/input.rs:563",
         what: "SLG 原始键映射 slg_key_vk：Numpad6 → VK 0x66（SlgKey(0x66) → pan(−32,0) 相机向右平移；docs/185 §4 sub_44E2F0）",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：小键盘 6 → sub_44E2F0(−32,0)。映射已接入 handle_slg_key；真机 --cam-script numpadpan 只注入了 Numpad2/Numpad4（0x62/0x64），Numpad6 未单独真机截图（rt-gfx 单测覆盖 VK），无边界 clamp/平滑，故标 Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:560",
+        location: "crates/rt-gfx/src/input.rs:564",
         what: "SLG 原始键映射 slg_key_vk：Numpad8 → VK 0x68（SlgKey(0x68) → pan(0,−32) 相机向上平移；docs/185 §4 sub_44E2F0）",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：小键盘 8 → sub_44E2F0(0,−32)。映射已接入 handle_slg_key；真机 --cam-script numpadpan 未注入 0x68（用 2/4 演示），rt-gfx 单测覆盖 VK；无边界 clamp/平滑，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:561",
+        location: "crates/rt-gfx/src/input.rs:565",
         what: "SLG 原始键映射 slg_key_vk：NumpadAdd → VK 0x6B（SlgKey(0x6B) → zoom_camera(−96) 拉近；docs/185 §4 sub_44E080）",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：小键盘 +（VK 107）→ sub_44E080(−96.0) 拉近；本仓接入 zoom_camera(−96)（d'=d+d*a*0.001 夹 [min,max]）。rt-gfx 单测覆盖 VK；真机 --cam-script numpadzoom 只注入了 Numpad−（0x6D），+ 未单独真机截图，故标 Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:562",
+        location: "crates/rt-gfx/src/input.rs:566",
         what: "SLG 原始键映射 slg_key_vk：NumpadSubtract → VK 0x6D（SlgKey(0x6D) → zoom_camera(+96) 拉远；docs/185 §4 sub_44E080）",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：小键盘 −（VK 109）→ sub_44E080(+96.0) 拉远；已用 --cam-script numpadzoom（20×SlgKey(0x6D)）真机验证 d=523→≈3269.8、MU103 缩小且右上角出现真实小行星（docs/189 §1）。d 只取单步无平滑惯性，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:563",
+        location: "crates/rt-gfx/src/input.rs:567",
         what: "SLG 原始键映射 slg_key_vk：Space → VK 0x20（只在 Pressed 发 SlgKey(0x20)；Released 仍发既有 ToggleUi 给 ADV 切 UI；docs/185 §4）",
         evidence: Evidence::Unverified {
             reason: "原版 docs/185 §4：Space(sub_44F950) 对焦选中单位/无选中清焦；本批只建立原始键通道并送入 handle_slg_key，因尚无选中单位/焦点状态模型而静默忽略（未接语义）；映射与 ADV 既有 ToggleUi 共存由 rt-gfx 单测覆盖，SLG 对焦未实现，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:564",
+        location: "crates/rt-gfx/src/input.rs:568",
         what: "SLG 原始键映射 slg_key_vk：Digit0 → VK 0x30（Pressed 发 SlgKey(0x30)；为 0..5 选 AW 槽预留；docs/185 §4 sub_44E860）",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：数字 0..5 → sub_44E860(0..5) 选 AW 槽并令相机/焦点跟随；本批只映射到原始 VK 并送入 handle_slg_key，尚无选中状态/HUD 焦点态 → 静默忽略，未实现，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:565",
+        location: "crates/rt-gfx/src/input.rs:569",
         what: "SLG 原始键映射 slg_key_vk：Digit1 → VK 0x31（为 0..5 选 AW 槽预留；仅送入 handle_slg_key 后忽略；docs/185 §4）",
         evidence: Evidence::Unverified {
             reason: "同上一条（0..5 选 AW 槽，docs/185 §4 sub_44E860）：只建立原始键通道，选中语义未接、静默忽略，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:566",
+        location: "crates/rt-gfx/src/input.rs:570",
         what: "SLG 原始键映射 slg_key_vk：Digit2 → VK 0x32（为 0..5 选 AW 槽预留；仅送入 handle_slg_key 后忽略；docs/185 §4）",
         evidence: Evidence::Unverified {
             reason: "同上（0..5 选 AW 槽，docs/185 §4 sub_44E860）：只建立原始键通道，选中语义未接、静默忽略，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:567",
+        location: "crates/rt-gfx/src/input.rs:571",
         what: "SLG 原始键映射 slg_key_vk：Digit3 → VK 0x33（为 0..5 选 AW 槽预留；仅送入 handle_slg_key 后忽略；docs/185 §4）",
         evidence: Evidence::Unverified {
             reason: "同上（0..5 选 AW 槽，docs/185 §4 sub_44E860）：只建立原始键通道，选中语义未接、静默忽略，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:568",
+        location: "crates/rt-gfx/src/input.rs:572",
         what: "SLG 原始键映射 slg_key_vk：Digit4 → VK 0x34（为 0..5 选 AW 槽预留；仅送入 handle_slg_key 后忽略；docs/185 §4）",
         evidence: Evidence::Unverified {
             reason: "同上（0..5 选 AW 槽，docs/185 §4 sub_44E860）：只建立原始键通道，选中语义未接、静默忽略，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:569",
+        location: "crates/rt-gfx/src/input.rs:573",
         what: "SLG 原始键映射 slg_key_vk：Digit5 → VK 0x35（为 0..5 选 AW 槽预留；仅送入 handle_slg_key 后忽略；docs/185 §4）",
         evidence: Evidence::Unverified {
             reason: "同上（0..5 选 AW 槽，docs/185 §4 sub_44E860）：只建立原始键通道，选中语义未接、静默忽略，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:570",
+        location: "crates/rt-gfx/src/input.rs:574",
         what: "SLG 原始键映射 slg_key_vk：KeyH → VK 0x48（为指令 H=1 待机 / Shift+H=11 预留；仅送入 handle_slg_key 后忽略；docs/185 §4 sub_44FF40）",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：H/M/A/F/G/S/R → sub_44FF40(cmd) 指令 1..7，Shift(alt)→11..16；本批只建立原始键通道（含 Shift bit15 编码），尚无单位选中/指令任务目标系统 → handle_slg_key 静默忽略，未实现，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:571",
+        location: "crates/rt-gfx/src/input.rs:575",
         what: "SLG 原始键映射 slg_key_vk：KeyM → VK 0x4D（为指令 M=2 移动 / Shift+M=12 预留；仅送入 handle_slg_key 后忽略；docs/185 §4）",
         evidence: Evidence::Unverified {
             reason: "同上（docs/185 §4 指令键 sub_44FF40）：只建立原始键通道，指令语义未接、静默忽略；Shift+M→12 语义 C 未定，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:572",
+        location: "crates/rt-gfx/src/input.rs:576",
         what: "SLG 原始键映射 slg_key_vk：KeyA → VK 0x41（为指令 A=3 攻击 / Shift+A=13 预留；Pressed 发 SlgKey，Released 仍发 ToggleAuto 给 ADV；docs/185 §4）",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：A→sub_44FF40(3) 攻击（Shift+A→13 任务对象 C）；本批只映射 VK，handle_slg_key 静默忽略；ADV 自动模式抬起仍 ToggleAuto（rt-gfx 单测覆盖两事件独立），未实现 SLG 指令，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:573",
+        location: "crates/rt-gfx/src/input.rs:577",
         what: "SLG 原始键映射 slg_key_vk：KeyF → VK 0x46（为指令 F=4 必杀预留；仅送入 handle_slg_key 后忽略；docs/185 §4）",
         evidence: Evidence::Unverified {
             reason: "同上（docs/185 §4 指令键 sub_44FF40）：只建立原始键通道，必杀指令/技能系统未接、静默忽略，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:574",
+        location: "crates/rt-gfx/src/input.rs:578",
         what: "SLG 原始键映射 slg_key_vk：KeyG → VK 0x47（为指令 G=5 护卫 / Shift+G=15 预留；仅送入 handle_slg_key 后忽略；docs/185 §4）",
         evidence: Evidence::Unverified {
             reason: "同上（docs/185 §4 指令键 sub_44FF40）：只建立原始键通道，指令语义未接、静默忽略，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:575",
+        location: "crates/rt-gfx/src/input.rs:579",
         what: "SLG 原始键映射 slg_key_vk：KeyS → VK 0x53（为指令 S=6 补给 / Shift+S=16 预留；仅送入 handle_slg_key 后忽略；docs/185 §4）",
         evidence: Evidence::Unverified {
             reason: "同上（docs/185 §4 指令键 sub_44FF40）：只建立原始键通道，指令语义未接、静默忽略，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:576",
+        location: "crates/rt-gfx/src/input.rs:580",
         what: "SLG 原始键映射 slg_key_vk：KeyR → VK 0x52（为指令 R=7 修理预留；仅送入 handle_slg_key 后忽略；docs/185 §4）",
         evidence: Evidence::Unverified {
             reason: "同上（docs/185 §4 指令键 sub_44FF40）：只建立原始键通道，修理/补给指令系统未接、静默忽略，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:577",
+        location: "crates/rt-gfx/src/input.rs:581",
         what: "SLG 原始键映射 slg_key_vk：KeyI → VK 0x49（为指令码 9 预留；仅送入 handle_slg_key 后忽略；docs/185 §4）",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：I→sub_44FF40(9)（疑命令环/详细信息，B）；只建立原始键通道，命令环/详细信息 UI 未接、静默忽略，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:578",
+        location: "crates/rt-gfx/src/input.rs:582",
         what: "SLG 原始键映射 slg_key_vk：KeyO → VK 0x4F（为指令码 10 预留；仅送入 handle_slg_key 后忽略；docs/185 §4）",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：O→sub_44FF40(10)（疑打开 RMenu，B）；只建立原始键通道，RMenu 未接、静默忽略，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:655",
+        location: "crates/rt-gfx/src/input.rs:659",
         what: "SLG 原始键自动重复：Numpad2 在 repeatable 白名单（按住时系统自动重复仍发 SlgKey(0x62)，连续平移；docs/189）",
         evidence: Evidence::Unverified {
             reason: "原版 sub_417A60 每个 WM_KEYDOWN（含系统重复）都会处理小键盘平移；本实现允许小键盘 2/4/6/8/+/− 的 winit repeat 继续发 SlgKey。没做原版精确重复率/时间戳过滤，真机脚本未发送 repeat=true，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:656",
+        location: "crates/rt-gfx/src/input.rs:660",
         what: "SLG 原始键自动重复：Numpad4 在 repeatable 白名单（按住连续平移；docs/189）",
         evidence: Evidence::Unverified {
             reason: "同 Numpad2（原版每个 WM_KEYDOWN 含重复都处理小键盘平移）；允许 repeat 继续发 SlgKey(0x64)。精确重复率未对照、真机脚本未发 repeat=true，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:657",
+        location: "crates/rt-gfx/src/input.rs:661",
         what: "SLG 原始键自动重复：Numpad6 在 repeatable 白名单（按住连续平移；docs/189）",
         evidence: Evidence::Unverified {
             reason: "同 Numpad2：允许 repeat 继续发 SlgKey(0x66)；精确重复率未对照、真机未发 repeat=true，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:658",
+        location: "crates/rt-gfx/src/input.rs:662",
         what: "SLG 原始键自动重复：Numpad8 在 repeatable 白名单（按住连续平移；docs/189）",
         evidence: Evidence::Unverified {
             reason: "同 Numpad2：允许 repeat 继续发 SlgKey(0x68)；精确重复率未对照、真机未发 repeat=true，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:659",
+        location: "crates/rt-gfx/src/input.rs:663",
         what: "SLG 原始键自动重复：NumpadAdd 在 repeatable 白名单（按住连续 zoom_camera(−96)；docs/189）",
         evidence: Evidence::Unverified {
             reason: "允许小键盘 + 的 repeat 继续发 SlgKey(0x6B) 连续拉近；原版重复率/过滤未逐指令核对、真机未发 repeat=true，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:660",
+        location: "crates/rt-gfx/src/input.rs:664",
         what: "SLG 原始键自动重复：NumpadSubtract 在 repeatable 白名单（按住连续 zoom_camera(+96)；docs/189）",
         evidence: Evidence::Unverified {
             reason: "允许小键盘 − 的 repeat 继续发 SlgKey(0x6D) 连续拉远；原版重复率/过滤未逐指令核对、真机未发 repeat=true，Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:663",
+        location: "crates/rt-gfx/src/input.rs:667",
         what: "key_to_input：Pressed 且命中 slg_key_vk 时返回 Some(InputEvent::SlgKey(vk))（C/小键盘/Space/0..5/H..O；只有 SlgScene::handle 消费；docs/189）",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4 原版 sub_417A60 读 WM_KEYDOWN；本仓 ADV/map 既有键语义仍只在 Released 发生（docs/74 §5.1），SlgKey 只在 Pressed 新增，Space/KeyA 抬起原语义保留（rt-gfx 单测覆盖）；真机 --cam-script 直接注入 SlgKey，winit→key_to_input 链路由 rt-gfx 单测覆盖而非 OS 级按键自动化，故标 Unverified。",
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:741",
+        location: "crates/rt-gfx/src/input.rs:745",
         what: "apply_modifiers：Shift 按住时 SlgKey(vk) → SlgKey(vk | 0x8000)（为 Shift+H/M/A/G/S→11..16 指令预留；当前 handle_slg_key 未消费高 bit；docs/189）",
         evidence: Evidence::Unverified {
             reason: "docs/185 §4：this[14] Shift 修饰位决定 alt 指令 11..16；本仓在窗口层 ModifiersChanged→apply_modifiers 中给 SlgKey 写 bit15。仅单测覆盖编码（Shift+H=0x8048）；SLG 指令语义未接、未做真机 Shift 注入，Unverified。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/slg/scene.rs:2506",
+        location: "apps/desktop/src/modes/slg/scene.rs:2588",
         what: "SLG 原始战斗键分派 InputEvent::SlgKey(vk) → handle_slg_key：C(0x43) 切 cam1↔cam2；小键盘 2/4/6/8(0x62/64/66/68) 平移 (0,+32)/(+32,0)/(−32,0)/(0,−32)；小键盘 +/− (0x6B/0x6D) 缩放 ∓96；其余 VK（Space/0..5/H..O 含 Shift）静默忽略，不改 M1 等待/开打；docs/185 §4 / docs/189",
         evidence: Evidence::Unverified {
             reason: "按 docs/185 §4 sub_417A60 表接入（docs/189）。已真机 --cam-script toggle / numpadpan / numpadzoom 三路 PASS（617 帧/5 图；docs/189 §1）。C 切 cam2 的 target 取 cam1 焦点且无 ringA/ringB 平滑、cam1 min=100 暂取、无地图边界 clamp/盒推出、Space 对焦/0..5 选 AW/H..O 指令未接语义 → 属第一版近似，标 Unverified。",
@@ -2512,28 +2519,28 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // docs/189：--cam-script 新增 toggle/numpadpan/numpadzoom 真机注入（仅 debug-tools）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1553",
+        location: "apps/desktop/src/modes/debug/slg.rs:1578",
         what: "调试沙箱 --debug slg --cam-script toggle：frame 3 注入 1×SlgKey(0x43)（模拟按 C 切 cam2；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/189）：--cam-script toggle 注入 InputEvent::SlgKey(0x43)，走与真机 C 键相同的 handle_slg_key→toggle_camera 路径，截图见 docs/189 §1；仅 debug-tools，正式发布不含。产品侧映射见 crates/rt-gfx/src/input.rs:556 与 scene.rs:1229 台账。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1557",
+        location: "apps/desktop/src/modes/debug/slg.rs:1582",
         what: "调试沙箱 --debug slg --cam-script numpadpan：frame 3 注入 2×SlgKey(0x62)（模拟小键盘 2 向下平移；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/189）：--cam-script numpadpan 注入 2 次 SlgKey(0x62)（Numpad2→pan(0,+32)）+ 2 次 SlgKey(0x64)（Numpad4→pan(+32,0)）；仅 debug-tools；真机截图 docs/189 §1。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1560",
+        location: "apps/desktop/src/modes/debug/slg.rs:1585",
         what: "调试沙箱 --debug slg --cam-script numpadpan：frame 3 注入 2×SlgKey(0x64)（模拟小键盘 4 向左平移；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/189）：同 numpadpan 脚本，注入 SlgKey(0x64)；仅 debug-tools；真机截图 docs/189 §1。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1565",
+        location: "apps/desktop/src/modes/debug/slg.rs:1590",
         what: "调试沙箱 --debug slg --cam-script numpadzoom：frame 3 注入 20×SlgKey(0x6D)（模拟小键盘 − 拉远；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/189）：--cam-script numpadzoom 注入 20 次 SlgKey(0x6D)（NumpadSubtract→zoom(+96)）→ d=523→≈3269.8；仅 debug-tools；真机截图 docs/189 §1。",
@@ -2541,42 +2548,42 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // docs/190：--cam-script hoverbtn/hoverpad/draghold 真机注入（仅 debug-tools）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1569",
+        location: "apps/desktop/src/modes/debug/slg.rs:1594",
         what: "调试沙箱 --debug slg --cam-script hoverbtn：frame 3 注入 PointerMove(385,460)（悬停 pgcbt06，真机 02 截图见真实焦点态 pgcbt06f；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/190 §1）：注入 PointerMove{x:385,y:460} 落在 pgcbt06 矩形(374..394,450..470)内 → SlgScene::hud_mouse 记录 → build_real_hud 选 pgcbt06f；仅 debug-tools；正式窗口鼠标经 rt-gfx PointerMove 同变体，未做 OS 级自动化。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1572",
+        location: "apps/desktop/src/modes/debug/slg.rs:1597",
         what: "调试沙箱 --debug slg --cam-script hoverpad：frame 3 注入 PointerMove(288,452)（悬停 pgcpad1，真机 02 截图见真实焦点态 pgcpad1f；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/190 §1）：注入 PointerMove{x:288,y:452} 落在 pgcpad1 矩形(270..307,434..471)内 → 显示 pgcpad1f 39×39；仅 debug-tools；未做 OS 级鼠标自动化。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1579",
+        location: "apps/desktop/src/modes/debug/slg.rs:1604",
         what: "调试沙箱 --debug slg --cam-script draghold：frame 3 注入 PointerDown(288,452)（按住 pgcpad1 旋转手柄；保持到 frame 12 才释放；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/190 §1）：draghold 在 frame 3 按下 pgcpad1 并移动 500,452，frame 10 截图 02 可见 L 按下态 pgcpad1L 与已旋转的 MU103；frame 12 PointerUp 后 03_mid 与 docs/188 drag 的 03_mid 哈希相同；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1580",
+        location: "apps/desktop/src/modes/debug/slg.rs:1605",
         what: "调试沙箱 --debug slg --cam-script draghold：frame 3 注入 PointerMove(500,452)（按住拖动旋转相机 yaw+60.73°；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/190 §1）：与 docs/188 drag 相同的按下-移动路径（dx=212 → yaw+60.73°），但延迟到 frame 12 释放以让 02 截图看到 L 态；真机 PASS。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1741",
+        location: "apps/desktop/src/modes/debug/slg.rs:1766",
         what: "调试沙箱 --debug slg --cam-script draghold：frame 12 注入 PointerUp(500,452) 释放相机手柄拖动（松开后回静息/悬停态；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/190 §1）：延迟释放使 02 截到 L 态、03_mid 与自己松开后的画面一致（哈希 415751d3… = docs/188 drag 的 03_mid）；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1576",
+        location: "apps/desktop/src/modes/debug/slg.rs:1601",
         what: "调试沙箱 --debug slg --cam-script hoverslot：frame 3 注入 PointerMove(25,305)（悬停占用槽0图标 MU100 → pgubt1_0f + pgusel；docs/198；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/198）：注入 PointerMove{x:25,y:305} 落在图标槽0 矩形(16..42,291..317) 内 → SlgScene::hud_mouse 记录 → build_real_hud 绘制真实 pgubt1_0f 与 pgusel@(42,295)，冻结(code 判定后)时不绘 pgusel；真机截图与像素 diff 见 docs/198；仅 debug-tools。",
@@ -2584,7 +2591,7 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // docs/203：--cam-script hpstates/hpstateshover 真机 HP 三态探针（仅 debug-tools）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1607",
+        location: "apps/desktop/src/modes/debug/slg.rs:1632",
         what: "调试沙箱 --debug slg --cam-script hpstateshover：frame 3 注入 PointerMove(25,305)（在 docs/203 的 HP 三态上再悬停槽0 MU100 → 中血 _1f + pgusel；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/203）：debug_hp_states 先把 MU100 HP 置 80%（7000→5600）；开打后 EF 占位首击使其落入 0.25<r≤0.5 的 _1 区间；PointerMove{x:25,y:305} 命中图标槽0 → build_real_hud 选真实 pgubt1_1f.t32 + pgusel@(42,295)，冻结后仅剩 _1f；待 docs/203 真机截图/哈希验收；仅 debug-tools。",
@@ -2592,35 +2599,35 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // docs/204：--cam-script collapse/collapseexpand 真机底条折叠证据（仅 debug-tools）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1611",
+        location: "apps/desktop/src/modes/debug/slg.rs:1636",
         what: "调试沙箱 --debug slg --cam-script collapse：frame 3 注入 PointerMove(320,476)（悬停展开底条 pgcbt01 → pgcbt01f；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/204）：(320,476) 落在 pgcbt01/01f 矩形 (218..422,473..480)；build_real_hud 经 bar_expanded_f 选 pgcbt01f；仅 debug-tools，由 docs/204 真机截图验收。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1612",
+        location: "apps/desktop/src/modes/debug/slg.rs:1637",
         what: "调试沙箱 --debug slg --cam-script collapse：frame 3 注入 Click(320,476) 点击展开底条 → 控制台折叠（不触发 M1 开打；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/204）：SlgScene::handle(Click) → hud_console_click 命中 pgcbt01 矩形 → HudConsoleMode::Collapsing；等待冻结保持；真机 after_command 半透明淡出、mid/verdict 仅剩 pgcbt00f；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1616",
+        location: "apps/desktop/src/modes/debug/slg.rs:1641",
         what: "调试沙箱 --debug slg --cam-script collapseexpand：frame 3 注入 PointerMove(320,476)（底条悬停 f；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/204）：与 collapse 相同的底条悬停路径，用于先折叠再展开的往返验证；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1617",
+        location: "apps/desktop/src/modes/debug/slg.rs:1642",
         what: "调试沙箱 --debug slg --cam-script collapseexpand：frame 3 注入 Click(320,476) 折叠控制台（随后 frame 24 再点折叠底条重开；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/204）：与 collapse 相同的点击折叠；第二击由 debug/slg.rs:609 定时注入；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1748",
+        location: "apps/desktop/src/modes/debug/slg.rs:1773",
         what: "调试沙箱 --debug slg --cam-script collapseexpand：frame 24 注入 Click(320,476) 点击折叠底条 pgcbt00 → 控制台重新展开淡入（仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/204）：frame 3 折叠后 21 帧（≈0.35s，已过 0.25s 换条）→ 模式 Collapsed；Click(320,476) 命中 pgcbt00 矩形 (217..423,472..480) → Expanding；200ms 后回 Open；mid 截图恢复控制台；仅 debug-tools。",
@@ -2628,21 +2635,21 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // docs/205：--cam-script collapseaway 验证鼠标移开后折叠态显示普通 pgcbt00（仅 debug-tools）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1622",
+        location: "apps/desktop/src/modes/debug/slg.rs:1647",
         what: "调试沙箱 --debug slg --cam-script collapseaway：frame 3 注入 PointerMove(320,476)（悬停展开底条后点击折叠；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/205）：与 docs/204 collapse 相同的底条悬停路径，用于折叠后移开鼠标验证普通 pgcbt00；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1623",
+        location: "apps/desktop/src/modes/debug/slg.rs:1648",
         what: "调试沙箱 --debug slg --cam-script collapseaway：frame 3 注入 Click(320,476) 折叠控制台（随后 frame 22 移开鼠标；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/205）：与 docs/204 collapse 相同的底条点击折叠；第二击后 frame 22 PointerMove(100,100) 由 debug/slg.rs:627 注入；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1755",
+        location: "apps/desktop/src/modes/debug/slg.rs:1780",
         what: "调试沙箱 --debug slg --cam-script collapseaway：frame 22 注入 PointerMove(100,100) 鼠标移开底条（折叠态由 pgcbt00f 悬停切回普通 pgcbt00；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/205）：frame 3 折叠 → 0.25s 后 Collapsed 且鼠标仍在 (320,476) 命中 pgcbt00 → 显示 00f；frame 22 移开鼠标 → build_real_hud hit(pgcbt00)==false → 普通 pgcbt00（206×8 深色条），mid 截图验收；仅 debug-tools。",
@@ -2650,14 +2657,14 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // docs/206：--cam-script cambutton 悬停+点击 pgcbt02 相机按钮（仅 debug-tools）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1629",
+        location: "apps/desktop/src/modes/debug/slg.rs:1654",
         what: "调试沙箱 --debug slg --cam-script cambutton：frame 3 注入 PointerMove(232,460)（悬停控制台相机按钮 pgcbt02 20×20@(222,450) → pgcbt02f 22×22@(221,449)；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/206）：(232,460) 落在 pgcbt02/02f 矩形内；build_real_hud 经 hud.hover 的 pgcbt02f 选 f 贴图；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1630",
+        location: "apps/desktop/src/modes/debug/slg.rs:1655",
         what: "调试沙箱 --debug slg --cam-script cambutton：frame 3 注入 Click(232,460) 点击 pgcbt02 → HUD 消费（不开打）并调 sub_42DA20 cam1↔cam2；仅 debug-tools",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/206）：SlgScene::handle(Click) → hud_console_click 命中 HUD_CAM_BUTTON_RECT → toggle_camera 与 C 键同路径；随后 auto confirm 才开打；仅 debug-tools。",
@@ -2665,21 +2672,21 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // docs/207：--cam-script cambuttontwice 同一 pgcbt02 连点两次 cam1→cam2→cam1（仅 debug-tools）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1634",
+        location: "apps/desktop/src/modes/debug/slg.rs:1659",
         what: "调试沙箱 --debug slg --cam-script cambuttontwice：frame 3 注入 PointerMove(232,460)（悬停 pgcbt02 → pgcbt02f；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/207）：与 docs/206 cambutton 相同的悬停路径；第二次点击后鼠标仍在按钮上显示 f；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1635",
+        location: "apps/desktop/src/modes/debug/slg.rs:1660",
         what: "调试沙箱 --debug slg --cam-script cambuttontwice：frame 3 注入 Click(232,460) 第一次点 pgcbt02 → cam2（仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/207）：HUD 消费点击 → toggle_camera cam1→cam2；frame24 第二次 Click 由 debug/slg.rs:652 定时注入回 cam1；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1762",
+        location: "apps/desktop/src/modes/debug/slg.rs:1787",
         what: "调试沙箱 --debug slg --cam-script cambuttontwice：frame 24 注入 Click(232,460) 第二次点 pgcbt02 → 回 cam1（验证按钮可反复切换且始终不开打；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/207）：frame3 切 cam2，frame24 再切回 cam1；mid/verdict 应与默认 cam1 仅差 pgcbt02f 悬停区 (221,449,243,471)；仅 debug-tools。",
@@ -2725,70 +2732,70 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // 2026-12-20 docs/188 新增：--cam-script 相机输入真机自测脚本（仅 debug-tools；共 9 个 InputEvent 注入点）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1531",
+        location: "apps/desktop/src/modes/debug/slg.rs:1556",
         what: "调试沙箱 --debug slg --cam-script orbit：frame 3 注入 8×Left（方向键 ←，仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：仅 debug-tools 的 --cam-script orbit 会在 frame 3（等待截图后、自动 Confirm 前）向 SlgScene::handle 注入 8 次 InputEvent::Left，用来走与真机方向键相同的相机旋转路径并截图取证；正式发布不含该代码。产品侧 Left→sub_44E6B0(+32,0) 映射见 scene.rs:1194 台账。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1534",
+        location: "apps/desktop/src/modes/debug/slg.rs:1559",
         what: "调试沙箱 --debug slg --cam-script orbit：frame 3 注入 2×Up（方向键 ↑，仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：--cam-script orbit 在 8×Left 之后注入 2 次 Up（pitch +0.16 rad/次）；仅 debug-tools；产品侧 Up 映射见 scene.rs:1192 台账。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1539",
+        location: "apps/desktop/src/modes/debug/slg.rs:1564",
         what: "调试沙箱 --debug slg --cam-script zoom：frame 3 注入 50×Wheel{delta:-1}（滚轮向下拉远，仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：--cam-script zoom 注入 50 次 Wheel{delta:-1}，让相机 d=523→≈51171.6，真机截到小行星背景（docs/188 §1）；仅 debug-tools。产品侧 Wheel→sub_44E080 暂定映射见 scene.rs:1196 台账（滚轮来源 docs/185 标 C）。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1543",
+        location: "apps/desktop/src/modes/debug/slg.rs:1568",
         what: "调试沙箱 --debug slg --cam-script drag：frame 3 注入 PointerDown{x:288,y:452}（落在 pgcpad1 旋转手柄内；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：--cam-script drag 在 pgcpad1（270..307,434..471）中心附近按下，模拟鼠标左键按住旋转手柄；仅 debug-tools。产品侧 PointerDown 命中逻辑见 scene.rs:1203 台账。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1544",
+        location: "apps/desktop/src/modes/debug/slg.rs:1569",
         what: "调试沙箱 --debug slg --cam-script drag：frame 3 注入 PointerMove{x:500,y:452}（dx=212，驱动相机旋转；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：--cam-script drag 注入一次 PointerMove(288→500)，经 SlgScene::handle 的 PointerMove 分支调用 sub_44E6B0(212,0)→yaw +1.06 rad；仅 debug-tools。产品侧 PointerMove 逻辑见 scene.rs:1211 台账。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1545",
+        location: "apps/desktop/src/modes/debug/slg.rs:1570",
         what: "调试沙箱 --debug slg --cam-script drag：frame 3 注入 PointerUp{x:500,y:452}（结束旋转拖动；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：--cam-script drag 注入 PointerUp 清 cam_drag；不合成 Click（真机窗口层的 Click 合成由 scene.rs 的 cam_click_suppressed 吞掉，单元测试覆盖）；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1548",
+        location: "apps/desktop/src/modes/debug/slg.rs:1573",
         what: "调试沙箱 --debug slg --cam-script pan：frame 3 注入 PointerDown{x:351,y:452}（落在 pgcpad0 平移手柄内；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：--cam-script pan 在 pgcpad0（333..370,434..471）中心附近按下，模拟鼠标握住平移手柄；仅 debug-tools。产品侧 PointerDown 见 scene.rs:1203 台账。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1549",
+        location: "apps/desktop/src/modes/debug/slg.rs:1574",
         what: "调试沙箱 --debug slg --cam-script pan：frame 3 注入 PointerMove{x:471,y:452}（dx=120，驱动相机平移；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：--cam-script pan 注入一次 PointerMove(351→471)，经 SlgScene::handle 调用 sub_44E2F0(120,0)→target(76.90,0,−12490.18)；仅 debug-tools。产品侧 PointerMove 见 scene.rs:1211。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1550",
+        location: "apps/desktop/src/modes/debug/slg.rs:1575",
         what: "调试沙箱 --debug slg --cam-script pan：frame 3 注入 PointerUp{x:471,y:452}（结束平移拖动；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/188）：--cam-script pan 注入 PointerUp 清 cam_drag；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:2021",
+        location: "apps/desktop/src/modes/debug/slg.rs:2091",
         what: "调试沙箱 --debug slg：结算画面静止帧（res_frame=86）后自动注入 Cancel（模拟玩家按 Esc；仅 debug-tools 构建）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/178）：`SlgResultScene` 静止帧被截图后，`Sandbox::frame` 在第 86 个结算帧自动 `handle(InputEvent::Cancel)`，让真实的 fade_out 播放头（69→118）与 `is_done()` 在真窗中走到并可截图；不改变结算逻辑。正式发布不含该代码；产品侧的结算 Cancel 是 M1 简化（见 slg_result/mod.rs:541 台账）。",
@@ -2796,14 +2803,14 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     // docs/218：--cam-script horizon 太空元素真机验收（仅 debug-tools；cam2 抬到地平线并拉近）。
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1654",
+        location: "apps/desktop/src/modes/debug/slg.rs:1679",
         what: "调试沙箱 --debug slg --cam-script horizon：frame 3 注入 7×Down（cam2 俯仰抬到地平线上方 ~1.17°；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/218）：horizon 仅用于把真实 planet_01/frea_01 投影进屏内做 release+PNG 目视验收；7×Down 是现有相机输入事件，不改变正式玩法相机/规则；仅 debug-tools。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/debug/slg.rs:1657",
+        location: "apps/desktop/src/modes/debug/slg.rs:1682",
         what: "调试沙箱 --debug slg --cam-script horizon：frame 3 注入 14×Wheel(+1) 拉近 cam2（使世界点落在 3D 远平面内且屏幕内；仅 debug-tools）",
         evidence: Evidence::Unverified {
             reason: "代理真机自测工具（docs/218）：现有滚轮输入，仅用于真机验收史实行星/光斑投影；不写正式相机常量；仅 debug-tools。",
@@ -2839,7 +2846,7 @@ pub const ADV_A_GROUP_BUTTONS: &[(&str, &str, u32)] = &[
 /// 表现为「按住 PageUp 打开 backlog 但不翻页」。
 pub const PAGE_KEY_EDGE_SITES: &[Behavior] = &[
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:635",
+        location: "crates/rt-gfx/src/input.rs:639",
         what: "PageUp/PageDown 在「只认 KEYUP」规则之前提前返回（两键共用同一个 if）",
         evidence: Evidence::MachineCode {
             doc: "74-按键触发时机核查.md",
@@ -2848,7 +2855,7 @@ pub const PAGE_KEY_EDGE_SITES: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:641",
+        location: "crates/rt-gfx/src/input.rs:645",
         what: "PageUp 的 BacklogPrev 事件构造行（KEYDOWN 唯一出口）",
         evidence: Evidence::MachineCode {
             doc: "74-按键触发时机核查.md",
@@ -2857,7 +2864,7 @@ pub const PAGE_KEY_EDGE_SITES: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:643",
+        location: "crates/rt-gfx/src/input.rs:647",
         what: "PageDown 的 BacklogNext 事件构造行（KEYDOWN 唯一出口）",
         evidence: Evidence::MachineCode {
             doc: "74-按键触发时机核查.md",
@@ -2865,7 +2872,7 @@ pub const PAGE_KEY_EDGE_SITES: &[Behavior] = &[
             addr: "0x423D4D",
         },
     },    Behavior {
-        location: "crates/rt-gfx/src/input.rs:710",
+        location: "crates/rt-gfx/src/input.rs:714",
         what: "PageUp 的返回分支（`if matches!(code, PageUp)` 内层）",
         evidence: Evidence::MachineCode {
             doc: "74-按键触发时机核查.md",
@@ -2874,7 +2881,7 @@ pub const PAGE_KEY_EDGE_SITES: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "crates/rt-gfx/src/input.rs:722",
+        location: "crates/rt-gfx/src/input.rs:726",
         what: "`match` 里的 PageUp | PageDown 兜底分支（提前返回后必然走不到，仅保穷尽性）",
         evidence: Evidence::Unverified {
             reason: "这是**死代码**：两个键已在函数开头的 if 里提前返回，match 永远收不到它们。\
@@ -3132,7 +3139,7 @@ pub const NON_BEHAVIOR_SITES: &[(&str, &str)] = &[
         "标题/鉴赏等 title 模块界面不消费 SLG 战斗原始键 InputEvent::SlgKey；为穷尽 match 忽略（docs/189）。非生产行为。",
     ),
     (
-        "apps/desktop/src/modes/debug/slg.rs:1705",
+        "apps/desktop/src/modes/debug/slg.rs:1730",
         "调试沙箱 --cam-script m2key 仅在 frame 3 注入 InputEvent::SlgKey(0x4D)（M）以走真实 SlgScene::handle 的预览装载分支（docs/239）；仅 debug-tools 自测驱动，不是原版输入映射，也不改变默认局。玩家入口是顶层 --slg-preview 与正常等待态 M 键（产品行为已由 scene.rs 的 M 键分支及单测覆盖）。",
     ),
 ];
@@ -3200,7 +3207,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "7e145c1";
+pub const LEDGER_BASELINE_COMMIT: &str = "46cde75";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {
