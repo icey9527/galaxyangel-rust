@@ -4506,8 +4506,7 @@ fn we670_symbols_are_real_table_values() {
 /// 且必须明写"单舰子集"边界，不许把子集包装成完整还原。
 #[cfg(feature = "debug-tools")]
 #[test]
-fn preview_we670_spec_line_states_real_values_and_subset_boundary() {
-    let Some(mut scene) = start_real(0x0111) else {
+fn preview_we670_spec_line_states_real_values_and_subset_boundary() {    let Some(mut scene) = start_real(0x0111) else {
         return;
     };
     scene.debug_m2heavy_preview_setup();
@@ -4524,6 +4523,92 @@ fn preview_we670_spec_line_states_real_values_and_subset_boundary() {
     assert!(
         line.contains("子集"),
         "必须写明这是子集（不得假装完整还原）：{line}"
+    );
+}
+
+/// docs/248：预览 HUD 的**槽3 WE672** 行必须是「真表结论」口径，且**非预览路线恒 None**。
+///
+/// 硬约束（逐条断言，不许放宽）：
+/// 1. 含真值 `0x0D` 与 `CL02`（说明拒发原因），含「不参与」；
+/// 2. **不许**出现「还击」「待接」「TODO」「未接」之类把真值结论写成待办的字样
+///    （docs/245 §4.2 吃过一次「诚实口径被截断/写软」的教训）；
+/// 3. 实测宽度 ≤470px（`render.rs` 的 `draw_text` max_w；用与 HUD 同源的字符宽度估算）。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn preview_we672_slot_line_states_real_mask_reason_and_absent_on_old_routes() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    // 旧 m2heavy 路线（preview=false）：一个像素都不画。
+    scene.debug_m2heavy_setup();
+    assert_eq!(
+        scene.preview_we672_slot_line(),
+        None,
+        "preview=false 不得生成槽3 行（旧路线像素逐字节不变）"
+    );
+
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_m2heavy_preview_setup();
+    let line = scene.preview_we672_slot_line().expect("preview 路线必须有槽3 行");
+    // 1) 真值口径齐全。
+    for needle in ["槽3", "WE672", "反舰导弹", "0x0D", "CL02", "不参与"] {
+        assert!(line.contains(needle), "槽3 行必须含 {needle:?}，实际：{line}");
+    }
+    // 2) 不许把真值结论写成「待办」或「还击」。
+    for forbidden in ["还击", "待接", "TODO", "未接", "稍后", "以后"] {
+        assert!(
+            !line.contains(forbidden),
+            "槽3 行不得含 {forbidden:?}（真值结论不是待办）：{line}"
+        );
+    }
+    // 3) 宽度必须落在 HUD 的 max_w 内（与 render.rs 的 470 对齐）。
+    //    这里用与 SystemFont 同源的近似：CJK 全宽 15px、ASCII 半宽约 8px（保守上界）。
+    let approx: usize = line
+        .chars()
+        .map(|c| if (c as u32) < 0x2E80 { 8 } else { 15 })
+        .sum();
+    assert!(
+        approx <= 470,
+        "槽3 行实测宽度上界 {approx}px 超过 HUD max_w 470（会被截断）：{line}"
+    );
+}
+
+/// docs/248：`--slg-preview` / `m2efduel` 的**槽3 不接火控**必须在**规则层**可验证：
+/// MU201 的 WE672 不会产生任何候选/弹体/扣血，MU101 的 HP 变化**只**来自槽0 WE670。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn we672_never_fires_in_preview_and_mu101_hp_comes_only_from_we670() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_m2heavy_preview_setup();
+    scene.handle(InputEvent::Confirm);
+    let mut saw_we670_fire = false;
+    let mut saw_we672 = false;
+    for _ in 0..900 {
+        scene.tick(1.0 / 60.0);
+        for l in scene.logs() {
+            if l.contains("SLG-WE670") {
+                saw_we670_fire = true;
+            }
+            // 槽3 未接火控 → 任何 `WE672` 的**火控/发弹**日志都不该出现。
+            if l.contains("WE672") && (l.contains(" FIRE") || l.contains("HIT") || l.contains("would_fire")) {
+                saw_we672 = true;
+            }
+        }
+    }
+    assert!(saw_we670_fire, "槽0 WE670 必须仍在驱动（本次改动不得影响它）");
+    assert!(!saw_we672, "槽3 WE672 未接火控 → 不得出现任何槽3 火控/发弹日志");
+    // MU101 的 HP 只能是「5000 − 命中数 × 345」（槽3 若偷偷扣血就会破坏这个恒等式）。
+    let (hp, max_hp, fired, hits, _ld, _fr, _killed) =
+        scene.preview_we670_hud().expect("preview 必须暴露 WE670 HUD");
+    assert_eq!(max_hp, 5000, "MU101 真实 max HP");
+    assert_eq!(
+        hp,
+        5000 - (hits as i64) * 345,
+        "MU101 HP 必须 = 5000 − 命中×345（fired={fired} hits={hits}）；槽3 不得参与扣血"
     );
 }
 

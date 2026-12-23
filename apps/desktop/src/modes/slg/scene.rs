@@ -3113,6 +3113,34 @@ impl SlgScene {
         None
     }
 
+    /// docs/248（仅 debug-tools）：预览 HUD 的**槽3 WE672 真实状态行**。
+    ///
+    /// 真表结论：`Wepon1.idx` WE672 `#100/#101/#102 = CL11/CL12/CL01` →
+    /// `weapon+148 = 4|8|1 = 0x0D`（`sub_431CB0` 的 `sscanf("%x")` 解析 17/18/1）；
+    /// MU101 = `CL02` → 选择表索引 2 → 位值 2 → `2 & 0x0D == 0` →
+    /// `479090` 第 4 道门恒假 → **槽3 永远不出候选**。这条行不是「未完成」，是**真值结论**；
+    /// 文案里**不许**出现「还击」「待接」「TODO」。
+    ///
+    /// 非预览路线 → `None`（旧路线/默认局一个像素都不画）。
+    #[cfg(feature = "debug-tools")]
+    pub fn preview_we672_slot_line(&self) -> Option<String> {
+        let d = self.debug_m2approach.as_ref()?;
+        if !d.preview {
+            return None;
+        }
+        Some(format!(
+            "槽3 WE672「{}」mask 0x{:02X} 不含 CL02 → 不参与（真表）",
+            super::weapon::WE672_NAME,
+            super::weapon::WE672_CLASS_MASK,
+        ))
+    }
+
+    /// 无 debug-tools 构建：恒 None。
+    #[cfg(not(feature = "debug-tools"))]
+    pub fn preview_we672_slot_line(&self) -> Option<String> {
+        None
+    }
+
     /// 无 debug-tools 构建：不存在真实战斗预览路线，恒 false（HUD render 调用同一 API）。
     #[cfg(not(feature = "debug-tools"))]
     pub fn preview_demo_enabled(&self) -> bool {

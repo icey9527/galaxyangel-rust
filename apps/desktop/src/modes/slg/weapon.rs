@@ -201,6 +201,169 @@ pub(crate) const WE670_HIT_CEFFECT: &str = "SLG_EFFECT_HIT_LargeShell000";
 /// MU101（UN1002）`#40` 击毁主 FX 符号（`EFSm2Nm` #338 → `oe338A.tbl` 1 段 1.0s）。
 pub(crate) const MU101_DESTROY_CEFFECT: &str = "SLG_EFFECT_DESTROY_MinimumExplosion008";
 
+// ---------------------------------------------------------------------------
+// docs/248：MU201 槽3 真实武器 **WE672**（`反舰导弹`）真值 —— **只做常量 + 只读 gate，不接火控**
+// ---------------------------------------------------------------------------
+//
+// 真值来源：`Wepon1.idx` 段 `WE672`（61 条记录）与 `Unit_EF1.idx` UN2107 槽3（`#360..#371`），
+// 均由 `_tmp/we672_probe.py`（`tools/iidx_dump.py` 只读流式）逐键 dump 核对，**没有一条是猜的**。
+//
+// ## 为什么**不**把槽3 接进火控（这是结论，不是「未完成」）
+//
+// 1. **class gate 恒拒**：WE672 `#100/#101/#102 = CL11/CL12/CL01`。按 `sub_448990`
+//    L51511-51541 的位落点（`sub_431CB0` 用 `sscanf("%x")` 解析 `CLxx` 的两位十六进制）：
+//    `CL11 -> 0x11 = 17 -> |= 4`、`CL12 -> 0x12 = 18 -> |= 8`、`CL01 -> 0x01 = 1 -> |= 1`
+//    => `weapon+148 = 4|8|1 = 0x0D`。MU101 = `CL02` -> 选择表索引 2 -> 位值 **2**
+//    => `2 & 0x0D == 0` => `479090` 的第 4 道门 `(v44[target+436] & weapon+148) != 0`
+//    **恒假** -> 永不出候选。**槽0 WE670 的 mask 是 0x0F（含 CL02）才通过**。
+// 2. **炮塔不转**：UN2107 槽3 `#301..#304 = 0,0,0,0` => `weapon+24 = 0` => `479560` 入口
+//    `fabs(+24) <= 1e-4` 立即 return（同 MU101 四槽）。只有槽0/1 是 `45,165,60,10`。
+//
+// 因此「为了让它打 MU101 而改 mask / 改 #301」= 伪造真值，**禁止**。本文件只提供真值常量与
+// 只读 gate 查询（[`we672_class_gate`]），供 HUD/日志与单测**机器证明**这条拒发路径。
+//
+// ## 勘误 docs/245 §1.4
+//
+// docs/245 §1.4 的 WE672 列写 `mask = 0x07(CL11/12/01)` 并据此断言「四把全部能打 MU101 ✓」。
+// 两处都错：正确 mask 是 **`0x0D`**（`0x07` 与它自己列的 `CL11/CL12/CL01` 也不自洽），
+// 而 `CL02` 位值 2 与 `0x0D` 无交集 => **WE672 打不了 MU101**。docs/248 已记录该勘误。
+//
+// WE672 还是**导弹**（不是普通弹道）：`#18 = 20`（>1e-4 => `479090` 走**非提前量分支**）、
+// `#4/#5/#6 = oe412A/B/C.mox`（有弹体模型）、`#199 = 1`（二级数组 1 项）、
+// `#211 = oe412_nozzle_01`、`#213 = SLGSE_flying07_`、`#35/#36/#37 = 600/300/100`（加减速块）。
+
+/// MU201（UN2107）六个武器槽里**槽3**的槽号（UN2107 `#190=6`；槽步长 20）。
+pub(crate) const WE672_SLOT: usize = 3;
+/// WE672 `#1` -> `weapon+64` 类型字（`0x672`；WE670 是 `0x670`）。
+pub(crate) const WE672_TYPE_CODE: u16 = 0x0672;
+/// UN2107 槽3 `#369` -> `weapon+56` 管数 = **2**（`muzzle04_1` / `muzzle04_2`）。
+pub(crate) const WE672_BARREL_COUNT: usize = 2;
+/// UN2107 槽3 `#366` -> `+52`（`#366 × 0.001`）；槽3 真值 0 => 两管同帧齐发。
+pub(crate) const WE672_FIRE_INTERVAL: f32 = 0.0;
+/// WE672 `#13` -> `weapon+168` 成功发弹后冷却 = **30 s**（真值；WE670 是 2.0）。
+pub(crate) const WE672_COOLDOWN_AFTER_FIRE: f32 = 30.0;
+/// WE672 `#14` -> `weapon+172` 威力 = **3000**。
+pub(crate) const WE672_POWER: f32 = 3000.0;
+/// WE672 `#16` -> `weapon+180` 每发燃料 = **1**。
+pub(crate) const WE672_FUEL_COST: i64 = 1;
+/// WE672 `#17` -> `weapon+184` 弹速 = **300**（世界单位/秒）。
+pub(crate) const WE672_BULLET_SPEED: f32 = 300.0;
+/// WE672 `#19` -> `weapon+216` 提前量/寿命上界 = **20 s**。
+pub(crate) const WE672_LEAD_MAX: f32 = 20.0;
+/// WE672 `#10` -> `weapon+152` 瞄准容差 = **50°** = `0.87266463` rad。
+pub(crate) const WE672_AIM_TOLERANCE_RAD: f32 = 0.872_664_6;
+/// WE672 `#10`（度，日志/测试用）。
+pub(crate) const WE672_AIM_TOLERANCE_DEG: f32 = 50.0;
+/// WE672 `#30` -> `weapon+156` 散布半角 = **0°**（仍消耗两次 RNG，与 WE670 的 3° 不同）。
+pub(crate) const WE672_SPREAD_HALF_RAD: f32 = 0.0;
+/// WE672 `#12` -> `weapon+164` 最小射程 = **2500**。
+pub(crate) const WE672_MIN_RANGE: f32 = 2500.0;
+/// WE672 `#11` -> `weapon+160` 最大射程 = **5000**。
+pub(crate) const WE672_MAX_RANGE: f32 = 5000.0;
+/// WE672 `#100..#102 = CL11/CL12/CL01` -> `weapon+148` 兵种掩码。
+///
+/// 按 `sub_431CB0`（`sscanf("%x")`：`CL11->17->4`、`CL12->18->8`、`CL01->1->1`）=> **`0x0D`**。
+/// **不含 CL02**（MU101 的类码）=> gate 恒拒，见上方注释与 [`we672_class_gate`]。
+pub(crate) const WE672_CLASS_MASK: u32 = 0x0D;
+/// WE672 `#18` -> `weapon+188` 最大转向角速率 = **20°/s** = `0.34906585` rad/s。
+///
+/// `> 1e-4` => `479090` 走**非提前量分支**（`aim = target.pos`），与 WE202 同类；**不是**普通弹道。
+pub(crate) const WE672_TURN_RATE: f32 = 0.349_065_9;
+/// `weapon+188 > 1e-4` 等价物：WE672 是导弹（true）。
+pub(crate) const WE672_MISSILE_LIKE: bool = true;
+/// UN2107 槽3 `#361..#364 = 0,0,0,0` -> `weapon+24/+28/+32/+36` 全 0。
+///
+/// `479560` 入口 `fabs(+24) <= 1e-4` => **立即 return**（槽3 炮塔永不转；槽0 是 45°/s）。
+pub(crate) const WE672_TURRET_RATE: f32 = 0.0;
+/// `#302` -> `+28`（槽3 为 0 => 无限位）。
+pub(crate) const WE672_TURRET_YAW_LIMIT: f32 = 0.0;
+/// `#304` -> `+32`（槽3 为 0）。
+pub(crate) const WE672_TURRET_PITCH_HI: f32 = 0.0;
+/// `#303` -> `+36` 取负（槽3 为 0）。
+pub(crate) const WE672_TURRET_PITCH_LO: f32 = 0.0;
+/// `#305` = `OFF` -> `weapon+40 = 0`（与 docs/245 §2.6 的 `4847C0` OFF 路径一致；
+/// **不是** `478690` 的 ON 自动索敌路）。本子集不接该路径，仅记录真值。
+pub(crate) const WE672_WEAPON_40: u32 = 0;
+/// UN2107 槽3 `#360` 炮塔帧名（真实骨架 `ou36A_frame.x`）。
+///
+/// 世界枢轴 `(0,0,0)`，与槽0 的 `ou36_Turret_01` `(0,12.3000,126.2154)` **不同**。
+pub(crate) const WE672_TURRET_FRAME: &str = "ou36_Turret_04";
+/// UN2107 槽3 `#370/#371` 两根炮管的 muzzle 帧名。
+///
+/// 真实骨架实测局部位置 `(-31.30296,-8.45,24.24221)` / `(31.30300,-8.45,24.24221)`，
+/// `fwd=(0,0,1)`、`up=(0,1,0)`。
+pub(crate) const WE672_MUZZLE_FRAMES: [&str; 2] = ["muzzle04_1", "muzzle04_2"];
+/// WE672 `#2` 类型码字符串（`MS` 段 = 导弹类）。
+pub(crate) const WE672_TYPE_CODE_STR: &str = "MS2E";
+/// WE672 `#3` 名称（GBK `b7 b4 bd a2 b5 bc b5 af`）。
+pub(crate) const WE672_NAME: &str = "反舰导弹";
+/// WE672 `#7` 类别码。
+pub(crate) const WE672_CATEGORY: &str = "WC02";
+/// WE672 `#4/#5/#6` 弹体模型（A/B/C 三套；**有弹体**，与 WE670 的 `NULL` 不同）。
+pub(crate) const WE672_BODY_MODELS: [&str; 3] = ["oe412A.mox", "oe412B.mox", "oe412C.mox"];
+/// WE672 `#8` 开火 SE 符号（`SE#48` -> `seb_0514.wav`，`#1=1`；与 WE670 的 fire02 不同）。
+pub(crate) const WE672_FIRE_SE_SYMBOL: &str = "SLGSE_fire14_";
+/// WE672 `#9` 命中 SE 符号（`SE#58` -> `seb_0603.wav`，`#1=2`；与 WE202 命中**同一个** SE id）。
+pub(crate) const WE672_HIT_SE_SYMBOL: &str = "SLGSE_hit03_";
+/// WE672 `#213` 飞行 SE 符号（`SE#33` -> `seb_0307.wav`，`#1=2`；导弹专属，WE670 没有）。
+pub(crate) const WE672_FLYING_SE_SYMBOL: &str = "SLGSE_flying07_";
+/// WE672 `#211` 弹体 nozzle 帧名（导弹喷口帧）。
+pub(crate) const WE672_NOZZLE_FRAME: &str = "oe412_nozzle_01";
+/// WE672 `#50` 枪口 CEffect 符号（`EFSm2Nm` **#102** -> `EffectsA` #102 -> `oe102A.tbl` 2 段）。
+///
+/// 与 WE670 的 `LargeBeam000`(#101/oe101A) **不是同一张表**。
+pub(crate) const WE672_MUZZLE_CEFFECT: &str = "SLG_EFFECT_MUZZLE_LargeBeam001";
+/// WE672 `#52` 命中 CEffect 符号（`EFSm2Nm` **#40** -> `EffectsA` #40 -> `oe040A.tbl` 4 段）。
+///
+/// 与 WE670 的 `HIT_LargeShell000`(#70/oe070A) **不是同一张表**。
+pub(crate) const WE672_HIT_CEFFECT: &str = "SLG_EFFECT_HIT_LargeExplosion000";
+/// WE672 `#199` 二级数组项数 = 1（导弹 CShot 二级项；WE670 缺该键 = 0）。
+pub(crate) const WE672_SECONDARY_COUNT: i32 = 1;
+/// WE672 `#35/#36/#37` -> `+196/+200/+204`（导弹加减速块）。
+pub(crate) const WE672_SPEED_MAX: f32 = 600.0;
+pub(crate) const WE672_SPEED_MIN: f32 = 300.0;
+pub(crate) const WE672_ACCEL: f32 = 100.0;
+/// WE672 `#38/#39`（0.25/0.75，`×π` 后进 `+208/+212`）。
+pub(crate) const WE672_ANGLE_LIMIT_PI: f32 = 0.25;
+pub(crate) const WE672_ANGLE_LIMIT2_PI: f32 = 0.75;
+
+/// WE672 的只读 [`WeaponProfile`]（**仅供真值核对/单测/HUD 文案**）。
+///
+/// 本子集**不**用它驱动火控：不接的理由见本段顶部注释（class gate 恒拒 + 炮塔速率 0）。
+/// 若将来真要接，必须先推翻上面两条真值之一 —— 那是取证问题，不是实现问题。
+pub(crate) const WE672: WeaponProfile = WeaponProfile {
+    code: WE672_TYPE_CODE,
+    barrel_count: WE672_BARREL_COUNT,
+    stagger: WE672_FIRE_INTERVAL,
+    cooldown: WE672_COOLDOWN_AFTER_FIRE,
+    power: WE672_POWER,
+    fuel_cost: WE672_FUEL_COST,
+    bullet_speed: WE672_BULLET_SPEED,
+    lead_max: WE672_LEAD_MAX,
+    tolerance_rad: WE672_AIM_TOLERANCE_RAD,
+    spread_rad: WE672_SPREAD_HALF_RAD,
+    max_range: WE672_MAX_RANGE,
+    min_range: WE672_MIN_RANGE,
+    class_mask: WE672_CLASS_MASK,
+    turn_rate: WE672_TURN_RATE,
+    turret_rate: WE672_TURRET_RATE,
+    turret_yaw_limit: WE672_TURRET_YAW_LIMIT,
+    turret_pitch_hi: WE672_TURRET_PITCH_HI,
+    turret_pitch_lo: WE672_TURRET_PITCH_LO,
+    missile_like: WE672_MISSILE_LIKE,
+};
+
+/// WE672 对给定目标类码的 class_gate 只读结果 `(选择表索引, 位值, 掩码, 是否通过)`。
+///
+/// 这就是 `479090` 第 4 道门 `(v44[target+436] & weapon+148) != 0` 的可执行形式：
+/// MU101（`CL02`）=> `(2, 2, 0x0D, false)` => **恒拒**（真表结论，不是实现缺陷）。
+/// 类码不在映射表 => `None`（不猜索引）。
+pub(crate) fn we672_class_gate(class_code: &str) -> Option<(u16, u32, u32, bool)> {
+    let sel = class_selector_for_code(class_code)?;
+    let bit = class_selector_bit(sel);
+    Some((sel, bit, WE672_CLASS_MASK, (bit & WE672_CLASS_MASK) != 0))
+}
+
 /// 479090 开头的 32 项选择表（ASM 0x004790D3..0x00479133 初始化：`[0]=0,[1]=1,[2]=2,[17]=4,[18]=8,[19]=16`）。
 ///
 /// 伪 C 把其中一些零项折叠成 `memset`；这里按 ASM 展开为 32 项。检查式：
@@ -3061,5 +3224,249 @@ mod we202_tests {
         let t = run_until_first_candidate(&mut w202, &inp);
         assert!(t.candidates[0].fired);
         assert_eq!(w202.cooldown, 20.0);
+    }
+
+    // -----------------------------------------------------------------------
+    // docs/248：MU201 槽3 WE672 真值（**只读常量 + gate 证明**；不接火控）
+    // -----------------------------------------------------------------------
+
+    /// docs/248：WE672 profile 逐字段等于真实 `Wepon1.idx` 表值（**没有一条是猜的**）。
+    ///
+    /// 每个断言都带来源键号，便于日后复核；任何一条改动都必须先推翻真表。
+    #[test]
+    fn we672_profile_matches_real_table() {
+        assert_eq!(WE672.code, 0x0672, "#1 类型字（WE670 是 0x0670）");
+        assert_eq!(WE672_TYPE_CODE_STR, "MS2E", "#2 类型码（MS = 导弹类）");
+        assert_eq!(WE672_NAME, "反舰导弹", "#3 名称");
+        assert_eq!(WE672_CATEGORY, "WC02", "#7 类别码");
+        assert_eq!(WE672.barrel_count, 2, "#309 管数（槽3 = 2）");
+        assert_eq!(WE672.stagger, 0.0, "槽3 #366=0 → 两管同帧齐发");
+        assert_eq!(WE672.cooldown, 30.0, "#13 冷却 30s");
+        assert_eq!(WE672.power, 3000.0, "#14 威力 3000");
+        assert_eq!(WE672.fuel_cost, 1, "#16 每发燃料 1");
+        assert_eq!(WE672.bullet_speed, 300.0, "#17 弹速 300");
+        assert_eq!(WE672.lead_max, 20.0, "#19 提前量/寿命上界 20s");
+        assert!(
+            (WE672.tolerance_rad.to_degrees() - 50.0).abs() < 1e-3,
+            "#10 容差 50°，实际 {}",
+            WE672.tolerance_rad.to_degrees()
+        );
+        assert_eq!(WE672.spread_rad, 0.0, "#30 散布 0°（与 WE670 的 3° 不同）");
+        assert_eq!(WE672.min_range, 2500.0, "#12 最小射程 2500");
+        assert_eq!(WE672.max_range, 5000.0, "#11 最大射程 5000");
+        // ⚠ 关键真值：mask = 4|8|1 = 0x0D（**不是** docs/245 §1.4 写的 0x07）
+        assert_eq!(WE672.class_mask, 0x0D, "#100..#102 = CL11/CL12/CL01 → 0x0D");
+        assert_ne!(WE672.class_mask, 0x07, "docs/245 §1.4 的 0x07 是错的（勘误见 docs/248）");
+        // 导弹，不是普通弹道。
+        assert!((WE672.turn_rate - 20.0_f32.to_radians()).abs() < 1e-5, "#18 转向 20°/s");
+        assert!(WE672.missile_like, "#18 > 1e-4 → 走非提前量分支（导弹）");
+        assert_ne!(WE672.missile_like, WE670.missile_like, "WE672 与 WE670 的分支不同");
+        // 槽3 #301..#304 全 0 → 479560 入口即 return。
+        assert_eq!(WE672.turret_rate, 0.0, "槽3 #301=0 → 479560 立即 return");
+        assert_eq!(WE672.turret_yaw_limit, 0.0, "槽3 #302=0");
+        assert_eq!(WE672.turret_pitch_hi, 0.0, "槽3 #304=0");
+        assert_eq!(WE672.turret_pitch_lo, 0.0, "槽3 #303=0");
+        assert_eq!(WE672_TURRET_FRAME, "ou36_Turret_04", "#360 炮塔帧");
+        assert_eq!(WE672_MUZZLE_FRAMES, ["muzzle04_1", "muzzle04_2"], "#370/#371 muzzle 帧");
+        assert_eq!(WE672_WEAPON_40, 0, "#305=OFF → +40=0（4847C0 路径）");
+        assert_eq!(WE672_SLOT, 3, "槽号 3");
+    }
+
+    /// docs/248：`sub_431CB0` 的 `sscanf("%x")` 解析值 → `|=` 位落点，逐类码钉死。
+    ///
+    /// 这是 WE672 mask 的唯一合法推导路径（照 `sub_448990` L51511-51541 的 switch）：
+    /// `CL11→0x11=17→4`、`CL12→0x12=18→8`、`CL01→0x01=1→1`。
+    #[test]
+    fn we672_class_mask_is_derived_from_sub_431cb0_hex_parse() {
+        // CLxx 的两位十六进制解析（sub_431CB0：sscanf("%x", 去掉前两字符)）。
+        let parse = |code: &str| u16::from_str_radix(&code[2..], 16).expect("CLxx 必须是十六进制");
+        assert_eq!(parse("CL11"), 0x11, "CL11 → 0x11 = 17");
+        assert_eq!(parse("CL12"), 0x12, "CL12 → 0x12 = 18");
+        assert_eq!(parse("CL01"), 0x01, "CL01 → 0x01 = 1");
+        assert_eq!(parse("CL02"), 0x02, "CL02 → 0x02 = 2（MU101）");
+        // switch 落点（case 1/2/17/18/19）。
+        let bit_of = |v: u16| match v {
+            1 => 1u32,
+            2 => 2,
+            17 => 4,
+            18 => 8,
+            19 => 16,
+            _ => 0,
+        };
+        let mask = bit_of(parse("CL11")) | bit_of(parse("CL12")) | bit_of(parse("CL01"));
+        assert_eq!(mask, 0x0D, "4|8|1 = 0x0D");
+        assert_eq!(mask, WE672_CLASS_MASK, "常量必须等于按真表推导出的 mask");
+        // 与选择表索引/位值的一致性（class_selector_for_code 是另一条独立映射）。
+        assert_eq!(class_selector_for_code("CL11"), Some(17));
+        assert_eq!(class_selector_for_code("CL12"), Some(18));
+        assert_eq!(class_selector_for_code("CL01"), Some(1));
+        assert_eq!(class_selector_bit(17), 4);
+        assert_eq!(class_selector_bit(18), 8);
+        assert_eq!(class_selector_bit(1), 1);
+    }
+
+    /// docs/248：**MU101（CL02）被 WE672 的 class gate 拒绝** —— 机器证明，不是文字结论。
+    ///
+    /// 这就是槽3 不接火控的**唯一**原因：`479090` 第 4 道门恒假 → 永不出候选 → 接了也恒 0 发。
+    #[test]
+    fn we672_class_gate_rejects_mu101_cl02() {
+        let (sel, bit, mask, pass) = we672_class_gate("CL02").expect("CL02 在映射表里");
+        assert_eq!(sel, 2, "MU101 CL02 → 选择表索引 2");
+        assert_eq!(bit, 2, "索引 2 → 位值 2");
+        assert_eq!(mask, 0x0D, "WE672 mask");
+        assert_eq!(bit & mask, 0, "2 & 0x0D 必须为 0 → 门恒假");
+        assert!(!pass, "WE672 打不了 MU101（真表结论）");
+        // 对照：WE670 的 0x0F 含 CL02 位 → 通过（这才是槽0 能还击的原因）。
+        assert_ne!(class_selector_bit(2) & WE670.class_mask, 0, "WE670 0x0F 含 CL02");
+        // 对照：WE672 能打的三个类（CL11/CL12/CL01）都要通过自证。
+        for (code, want_bit) in [("CL11", 4u32), ("CL12", 8), ("CL01", 1)] {
+            let (_, b, m, p) = we672_class_gate(code).expect("映射存在");
+            assert_eq!(b, want_bit, "{code} 位值");
+            assert_eq!(b & m, want_bit, "{code} 在 mask 内");
+            assert!(p, "{code} 必须通过 WE672 gate");
+        }
+        // 不在映射表的类码不猜索引。
+        assert_eq!(we672_class_gate("CL99"), None);
+    }
+
+    /// docs/248：WE672 若**假设**允许打 MU101，`4751E0` 的实算伤害 —— 明确标为**不可达假设值**。
+    ///
+    /// 用与 WE670 同一份 `raw_4751e0_with`（**不写死**）：攻方系数同 PI2001、受方同 PI1002，
+    /// 只把 `W+172` 换成 WE672 的 3000 → `((0+1)×3000×0.50 − 20) × 1.5 = 2220`。
+    ///
+    /// **这个值永远不会出现**：class gate 在 479090 第 4 道门就把 MU101 拒了。
+    /// 测试只证明「公式与参数对得上」，不证明「能打」。
+    #[test]
+    fn we672_hypothetical_damage_vs_mu101_is_2220_but_unreachable() {
+        use super::super::weapon_shot::{
+            damage_4751e0_int, raw_4751e0_with, v53_coeff, We200SourceCoeffs, We200TargetCoeffs,
+        };
+        // 先自证前提：gate 是拒的（否则这个「假设值」就没有「假设」二字的意义）。
+        let (_, _, _, pass) = we672_class_gate("CL02").unwrap();
+        assert!(!pass, "2220 之所以叫假设值，就是因为 gate 拒");
+
+        let src = We200SourceCoeffs {
+            sp_ratio_a564: 0.0, // PI2001 #4
+            a960: 0.05,         // 机师 #5
+            a964: 0.50,         // 机师 #6
+            a968: 0.0,          // 机师 #7
+            attack_a988: 0.50,  // 机师 #13
+        };
+        let tgt = We200TargetCoeffs {
+            sp_ratio_t564: 1.0, // PI1002
+            armor_t948: 100,
+            defense_t980: 0.10,
+            t952: 1.0,
+        };
+        let v53 = v53_coeff(1.0, tgt.t952, None).expect("T+952=1.0 → 恒 1.0");
+        let raw = raw_4751e0_with(1, 1, WE672.power, &src, &tgt, v53);
+        // ((0+1)*3000*0.50 - (1+1)*100*0.10) * (0.50+1) * 1.0 = (1500-20)*1.5 = 2220
+        assert!((raw - 2220.0).abs() < 1e-2, "raw 应 = 2220.00，实际 {raw}");
+        assert_eq!(damage_4751e0_int(raw), 2220, "整数化 = 2220");
+        // 同一公式对 WE670 仍是 345（证明换的只是 W+172，不是公式）。
+        let raw670 = raw_4751e0_with(1, 1, WE670.power, &src, &tgt, v53);
+        assert_eq!(damage_4751e0_int(raw670), 345, "WE670 仍 345");
+        // 若 MU101 真能挨这 2220：5000/2220 → 3 发（2 发 4440，余 560）。同样是**不可达**推演。
+        assert_eq!((5000i64 + 2219) / 2220, 3, "ceil(5000/2220)=3（不可达推演）");
+    }
+
+    /// docs/248：槽3 `+24 = 0` → `slew_turret_479560` **立即 return、pose 一位都不改**。
+    ///
+    /// 与 MU101 四槽同一路径；这也是「多炮塔子树基础设施不落」的依据（覆盖永不可达）。
+    #[test]
+    fn we672_turret_slew_is_noop_because_rate_is_zero() {
+        assert_eq!(WE672.turret_rate, 0.0, "槽3 #301=0");
+        let mut turret = pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+        let mut muzzles = vec![
+            pose([-31.302_96, -8.45, 24.242_21], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            pose([31.303, -8.45, 24.242_21], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        ];
+        let before = (turret, muzzles.clone());
+        let mut yaw = 0.0_f32;
+        let mut pitch = 0.0_f32;
+        // 即使目标在正后方（需要 180° 转向），速率 0 也一动不动。
+        let r = slew_turret_479560(
+            &mut turret,
+            &mut muzzles,
+            [0.0, 0.0, -5000.0],
+            WE672.turret_rate,
+            WE672.turret_yaw_limit,
+            WE672.turret_pitch_hi,
+            WE672.turret_pitch_lo,
+            &mut yaw,
+            &mut pitch,
+            1.0 / 60.0,
+        );
+        assert!(!r.turned, "速率 0 → turned=false");
+        assert_eq!((turret, muzzles), before, "速率 0 时 pose 必须一位都不改");
+        assert_eq!((yaw, pitch), (0.0, 0.0), "累积角恒 0");
+    }
+
+    /// docs/248：WE672 的 CEffect / SE 符号必须逐字等于真表，且**与 WE670 不同表**。
+    #[test]
+    fn we672_symbols_are_real_table_values_and_differ_from_we670() {
+        assert_eq!(WE672_MUZZLE_CEFFECT, "SLG_EFFECT_MUZZLE_LargeBeam001", "#50");
+        assert_eq!(WE672_HIT_CEFFECT, "SLG_EFFECT_HIT_LargeExplosion000", "#52");
+        assert_eq!(WE672_FIRE_SE_SYMBOL, "SLGSE_fire14_", "#8 → SE#48 seb_0514.wav");
+        assert_eq!(WE672_HIT_SE_SYMBOL, "SLGSE_hit03_", "#9 → SE#58 seb_0603.wav");
+        assert_eq!(WE672_FLYING_SE_SYMBOL, "SLGSE_flying07_", "#213 → SE#33 seb_0307.wav");
+        assert_eq!(WE672_NOZZLE_FRAME, "oe412_nozzle_01", "#211 nozzle 帧");
+        assert_eq!(WE672_SECONDARY_COUNT, 1, "#199 二级数组 1 项");
+        assert_eq!(WE672_BODY_MODELS, ["oe412A.mox", "oe412B.mox", "oe412C.mox"], "#4/#5/#6");
+        // 与 WE670 **不是**同一张 FX 表（照抄 WE670 的符号会是 bug）。
+        assert_ne!(WE672_MUZZLE_CEFFECT, WE670_MUZZLE_CEFFECT, "枪口表不同");
+        assert_ne!(WE672_HIT_CEFFECT, WE670_HIT_CEFFECT, "命中表不同");
+        assert_ne!(WE672_FIRE_SE_SYMBOL, WE670_FIRE_SE_SYMBOL, "开火 SE 不同");
+        // 命中 SE 与 WE202 同一个 id 是**真值**，不是复制错误（两者 #9 都是 hit03）。
+        assert_eq!(WE672_HIT_SE_SYMBOL, "SLGSE_hit03_");
+    }
+
+    /// docs/248：槽3 不参与火控 → `ProfileFireControl::from_profile(3, WE672)` 即使跑起来也
+    /// 只会在 class gate 上被拒（**不是**「能发弹只是我们不接」）。
+    ///
+    /// 这条测试把「不接」的理由从文字变成可执行判据：用真实 profile 驱动 60 帧，
+    /// 断言 `would_fire == 0`、`shots == 0`，且每个候选的 `reload_block == ClassMask`。
+    #[test]
+    fn we672_profile_would_be_class_blocked_even_if_driven() {
+        let mut fc = ProfileFireControl::from_profile(WE672_SLOT, WE672);
+        assert_eq!(fc.timers.len(), 2, "槽3 = 2 管");
+        let inp = ProfileTickInputs {
+            turret: pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            muzzles: vec![
+                pose([-31.302_96, -8.45, 24.242_21], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+                pose([31.303, -8.45, 24.242_21], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ],
+            // MU101 在 3000 距离（在 WE672 的 [2500,5000] 射程内；**排除了射程门干扰**）。
+            target: WeaponTarget {
+                pos: [0.0, 0.0, 3000.0],
+                speed: 0.0,
+                forward: [1.0, 0.0, 0.0],
+                class_selector: 2, // CL02（MU101 真值）
+                target_1192_positive: true,
+            },
+            owner_type: 0x2107,
+            paused_448: false,
+            paused_452: false,
+            special_weapon64: false,
+            fuel: 30000,
+            owner_rng_threshold_sum: 0.05, // PI2001 v17
+        };
+        let mut class_blocked = 0u64;
+        let mut candidates = 0usize;
+        let mut fired = 0usize;
+        for _ in 0..60 {
+            let t = fc.tick(&inp, 1.0 / 60.0);
+            if t.reload_block == Some(ReloadBlock::ClassMask) {
+                class_blocked += 1;
+            }
+            candidates += t.candidates.len();
+            fired += t.candidates.iter().filter(|c| c.fired).count();
+        }
+        assert!(class_blocked > 0, "必须观察到 ClassMask 阻塞（证明 gate 真的在拦）");
+        assert_eq!(candidates, 0, "class gate 恒拒 → 永不出候选（射程内也一样）");
+        assert_eq!(fired, 0, "永不发弹");
+        // 反向对照：同一输入下 WE670（mask 0x0F）能通过 gate。
+        assert!(ProfileFireControl::from_profile(0, WE670).class_passes(2), "WE670 通过 CL02");
+        assert!(!fc.class_passes(2), "WE672 不通过 CL02");
     }
 }

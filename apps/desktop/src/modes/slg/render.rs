@@ -543,9 +543,10 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
         // 真机踩坑：docs/245 首版的副行与规格行实测 628px / 971px，被 `draw_text` 的 max_w 像素截断
         // 成半句（“非原版/未接”之类的诚实口径会被切掉）。现在每行都用 `simhei 15px` 实测宽度
         // （`PIL ImageFont.getlength`）控制在 ≤470px，仍落在 512px 面板内、不遮右侧时间；
-        // 行距 16、9 行（y=4..147）→ 面板高 148（y=2..150），仍不占旧 debug 横幅的 y=58..174
-        // 区域（预览路线本就不画旧横幅）。
-        fill_rect(&mut c, 2, 2, 512, 148, premul([10, 14, 24], 185));
+        // docs/248：新增第 10 行（槽3 WE672 真实状态，实测 447px），行距 16、10 行（y=4..163）
+        // → 面板高 164（y=2..166），仍不占旧 debug 横幅的 y=58..174 区域（预览路线本就不画旧横幅），
+        // 也不遮 640×480 画布底部的坐标条（y≥446）。
+        fill_rect(&mut c, 2, 2, 512, 164, premul([10, 14, 24], 185));
         if let Some(fb) = font_body {
             draw_text(
                 &mut c,
@@ -622,6 +623,12 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
             if let Some(turret) = scene.preview_turret_pose_line() {
                 draw_text(&mut c, fb, 6, 116, &turret, C_HINT, 470);
             }
+            // docs/248：槽3 WE672 的**真实状态行**。它**永远**是「不参与」，因为真表的
+            // `weapon+148 = 0x0D` 不含 MU101 的 `CL02`（`479090` 第 4 道门恒假）。
+            // 这一行是**诚实口径**，不是"未完成"——不许写成"还击"/"待接"。
+            if let Some(slot3) = scene.preview_we672_slot_line() {
+                draw_text(&mut c, fb, 6, 132, &slot3, C_DIM, 470);
+            }
             let hint = if scene.preview_finished() {
                 "按 Backspace 或 Enter 返回 M1 等待 · 不回写剧情"
             } else if scene.awaiting_order() {
@@ -629,7 +636,7 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
             } else {
                 "按 Backspace 结束预览并返回 M1 等待"
             };
-            draw_text(&mut c, fb, 6, 132, hint, C_HINT, 470);
+            draw_text(&mut c, fb, 6, 148, hint, C_HINT, 470);
         }
     } else {
         fill_rect(&mut c, 2, 2, 410, 54, premul([10, 14, 24], 185));
