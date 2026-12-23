@@ -745,6 +745,8 @@ struct M2ApproachDemo {
     logged_ef_kill_freeze: bool,
     /// docs/245：m2efduel 的「调试压制」日志只打一次。
     logged_ef_duel_suppress: bool,
+    /// docs/247：预览炮塔子网格覆盖首次生效的日志只打一次（旧路线恒 false，不进这条路径）。
+    logged_preview_turret_overlay: bool,
     /// docs/245（**仅 debug-tools 的 `--cam-script m2efduel`**）：把 MU101 侧的普通武器
     /// （WE200 槽0 + WE202 槽3）**压制为 0 发**，只观察 MU201 的 WE670 还击。
     /// **这是调试压制，不是原版行为**（原版不会让玩家舰不开火）；只在 preview=true 且该标志
@@ -3086,6 +3088,31 @@ impl SlgScene {
         None
     }
 
+    /// docs/247（仅 debug-tools）：预览 HUD 的炮塔角度行（`479560` 累积角的**真实**数值，
+    /// 不是编的常量）。`None` = 非预览路线/WE670 未启用 → render.rs 不画该行（旧路线像素不变）。
+    ///
+    /// 文案里明写「画面已转」：本行数值与 `draw` 里施加到 `ou36_Turret_01` 子树的旋转同源
+    /// （`ProfileFireControl::turret_yaw_rad/turret_pitch_rad`），所以屏幕上炮管朝向确实跟着转。
+    #[cfg(feature = "debug-tools")]
+    pub fn preview_turret_pose_line(&self) -> Option<String> {
+        let d = self.debug_m2approach.as_ref()?;
+        if !d.preview {
+            return None;
+        }
+        let ef = d.ef_return_fire.as_ref()?;
+        let yaw = ef.fc.turret_yaw_rad().to_degrees();
+        let pitch = ef.fc.turret_pitch_rad().to_degrees();
+        Some(format!(
+            "炮塔 yaw {yaw:.1}° / pitch {pitch:.1}°（479560 子集，画面已转）"
+        ))
+    }
+
+    /// 无 debug-tools 构建：恒 None。
+    #[cfg(not(feature = "debug-tools"))]
+    pub fn preview_turret_pose_line(&self) -> Option<String> {
+        None
+    }
+
     /// 无 debug-tools 构建：不存在真实战斗预览路线，恒 false（HUD render 调用同一 API）。
     #[cfg(not(feature = "debug-tools"))]
     pub fn preview_demo_enabled(&self) -> bool {
@@ -3710,6 +3737,52 @@ impl SlgScene {
             // （仅 preview 的 EF 还击；默认局/旧路线恒空）。
             let we670_inputs = self.we670_fx_states();
             let mut r3d = self.real3d.take().expect("checked is_some");
+            // docs/247（仅 preview）：把 479560 累积角交给渲染层，让真实炮塔子网格
+            // （`ou36_Turret_01` → `ou36_cannon_1`）跟着转。非预览路线/WE670 未启用/两轴为 0 →
+            // 清空覆盖 → `draw` 逐字节走旧路径（默认 0111 与旧 m2heavy/m2gunfight/m2approach 不变）。
+            #[cfg(feature = "debug-tools")]
+            {
+                let pose = self
+                    .debug_m2approach
+                    .as_ref()
+                    .filter(|d| d.preview)
+                    .and_then(|d| d.ef_return_fire.as_ref())
+                    .map(|ef| (ef.fc.turret_yaw_rad(), ef.fc.turret_pitch_rad()));
+                match pose {
+                    Some((yaw, pitch)) => {
+                        let applied = r3d.set_preview_turret_pose(M2APPROACH_TARGET, yaw, pitch);
+                        // docs/247：首次真正把旋转施加到炮塔子树时打一行（**不是**每帧刷屏），
+                        // 让真机日志能自证「画面炮塔确实在转」而不是只在 HUD 里报数。
+                        // 只在**真的转起来**（>3°）时打这一行：装载首帧的累积角是 1e-5 量级，
+                        // 那时打日志会写成「yaw=-0.0°」，看起来像没转 —— 不如等它转出可见角度。
+                        let first_overlay = match self.debug_m2approach.as_mut() {
+                            Some(d)
+                                if applied
+                                    && !d.logged_preview_turret_overlay
+                                    && yaw.abs().max(pitch.abs()) > 3f32.to_radians() =>
+                            {
+                                d.logged_preview_turret_overlay = true;
+                                true
+                            }
+                            _ => false,
+                        };
+                        if first_overlay {
+                            let pivot = r3d.turret_pivot(M2APPROACH_TARGET);
+                            let part_count = r3d.turret_part_count(M2APPROACH_TARGET);
+                            let line = format!(
+                                "[SLG-WE670-TURRET] 炮塔子网格覆盖已生效：ou36_Turret_01 子树 part={part_count} | pivot={pivot:?} | yaw={:.1}° pitch={:.1}°（与火控同一份累积角；旧路线不建此覆盖）",
+                                yaw.to_degrees(),
+                                pitch.to_degrees(),
+                            );
+                            // 与 `[SLG-WE670]`/`[SLG-WE670-FX]` 一致：既进日志环也打到 stdout，
+                            // 这样真机日志能直接自证「炮塔覆盖确实生效」，不用只信截图。
+                            println!("{line}");
+                            self.push_log(line);
+                        }
+                    }
+                    None => r3d.clear_preview_turret_pose(),
+                }
+            }
             // 存活集合来自 M1 占位规则（不是原版规则）：阵亡单位不再出现在 3D 背景里。
             let alive: HashSet<String> = self
                 .units
@@ -5033,6 +5106,7 @@ pub fn debug_rat_sp_full(&mut self) {
             logged_ef_kill_freeze: false,
             ef_duel_suppress_mu101: false,
             logged_ef_duel_suppress: false,
+            logged_preview_turret_overlay: false,
         });
     }
 

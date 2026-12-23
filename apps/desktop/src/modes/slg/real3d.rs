@@ -34,6 +34,42 @@ struct PartCpu {
     texture_key: Option<String>,
 }
 
+/// docs/247：一个单位在**本帧**的预览炮塔姿态（`479560` 累积角的画面表达）。
+///
+/// 只由 `preview=true` 的 EF 还击火控写入；默认局/旧 m2approach/m2gunfight/m2heavy 从不写入
+/// → `turret_poses` 恒空 → `draw` 的每个 part 都用 `inst.world`（与旧实现逐字节相同）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TurretPose {
+    /// `479560` 累积水平角（弧度，绕炮塔局部 up）。
+    pub yaw: f32,
+    /// `479560` 累积垂直角（弧度，绕炮塔局部 right）。
+    pub pitch: f32,
+}
+
+impl TurretPose {
+    /// 两轴都为 0 → 不需要覆盖（返回 `None`，`draw` 走旧路径）。
+    ///
+    /// docs/247：`weapon` 模块是 debug-tools-only（预览路线本身也只在 debug-tools 构建里存在），
+    /// 所以非 debug 构建里这个函数恒 `None` —— 那时 `turret_poses` 也永远不会被写入。
+    #[cfg(feature = "debug-tools")]
+    fn rotation_about(&self, pivot: [f32; 3]) -> Option<rt_gfx::Mat4> {
+        if self.yaw.abs() <= 1e-6 && self.pitch.abs() <= 1e-6 {
+            return None;
+        }
+        // 炮塔帧自身局部旋转是单位阵（docs/247 探针），所以「绕局部 +Y/+X 转」在模型空间
+        // 就是 `Ry(yaw)·Rx(pitch)`，枢轴是该帧的世界平移。
+        let rot = super::weapon::turret_rotation_matrix(self.yaw, self.pitch);
+        let m = super::weapon::mat4_rotate_about(&rot, pivot);
+        Some(rt_gfx::Mat4::from_rows(m))
+    }
+
+    /// 非 debug-tools 构建：不存在预览路线，恒 `None`（`draw` 走旧路径）。
+    #[cfg(not(feature = "debug-tools"))]
+    fn rotation_about(&self, _pivot: [f32; 3]) -> Option<rt_gfx::Mat4> {
+        None
+    }
+}
+
 struct ModelCpu {
     parts: Vec<PartCpu>,
     /// 真实 motion 关键帧（仅当 `*_motion_0.x` 解析成功且每个 part 都绑定到同 Frame 的
@@ -44,6 +80,26 @@ struct ModelCpu {
     /// （原版 Iks3DGrp mox 加载先读 #Frame 建 Frame 层级、再把 mesh `.x` 挂到同名 Frame）。
     /// FX 模型（effect=true）不参与骨架合并 → None。
     skeleton: Option<String>,
+    /// docs/247：预览炮塔转向的**节点覆盖**描述（仅 MU201 的 `ou36A.mox` 有值）。
+    /// `None` = 该模型没有任何可转动的炮塔节点 → `draw` 走逐字节不变的旧路径。
+    turret: Option<ModelTurret>,
+}
+
+/// docs/247：一个模型里「可被 `479560` 累积角转动」的真实炮塔节点。
+///
+/// 探针实测（`ou36A_frame.x` + `ou36A_0.x`）：`SCENE_ROOT → ou36_Root_01 → ou36_body →
+/// ou36_Turret_01 → {ou36_cannon_1（槽0 三管共用的炮管网格）, muzzle01_1..3（无网格，仅 FX/位姿锚点）}`。
+/// 因此**只有** `ou36_Turret_01` 子树里的网格 part 参与覆盖；`ou36_body`（船体）、
+/// `ou36_Turret_02..06`（其余 5 槽）、`ou36_nozzle_01/02` 一律不动。
+///
+/// `ou36_Turret_01` 自身的局部旋转是单位阵（探针实测 row0=(1,0,0) row1=(0,1,0) row2=(0,0,1)），
+/// 所以「绕炮塔局部 up/right 转」在这个模型里就等价于「绕模型 +Y/+X 转」，枢轴 = 该帧世界平移。
+#[derive(Clone, Debug, PartialEq)]
+struct ModelTurret {
+    /// 炮塔帧在**模型空间**的枢轴（`ou36_Turret_01` 骨架世界矩阵第 3 行）。
+    pivot: [f32; 3],
+    /// 与 `parts` 一一对应：true = 该 part 属于炮塔子树（转动时施加旋转）。
+    parts: Vec<bool>,
 }
 
 /// 一个真实 FX 模型的 motion 播放数据（`*_motion_0.x` 的 `AnimationSet`；docs/223）。
@@ -100,6 +156,8 @@ struct PartGpu {
 
 struct ModelGpu {
     parts: Vec<PartGpu>,
+    /// docs/247：与 `ModelCpu.turret` 同源（`None` = 无炮塔节点 → `draw` 走旧路径）。
+    turret: Option<ModelTurret>,
 }
 
 struct Instance {
@@ -1906,6 +1964,11 @@ pub(super) struct SlgReal3d {
     near: f32,
     far: f32,
     lights: [Light3d; 2],
+    /// docs/247：预览炮塔转向的**当前姿态**（`unit_id` → 本帧旋转）。**默认空** → `draw`
+    /// 逐字节走旧路径；只有 `preview=true` 且 `479560` 真的转过（`yaw/pitch != 0`）时才有条目。
+    turret_poses: HashMap<String, TurretPose>,
+    /// docs/247：最近一次 `draw` 里真正施加了炮塔旋转的 part 数（诊断/日志/单测；默认 0）。
+    turret_overlay_draws: usize,
     /// 第一次成功上传后的 GPU 资源（与 `models`/`textures` 同序/同名）。
     gpu_models: Vec<ModelGpu>,
     gpu_textures: HashMap<String, TextureId>,
@@ -2239,6 +2302,77 @@ fn project_world_point(camera: &Camera3d, point: [f32; 3], logical: (u32, u32)) 
     })
 }
 
+/// docs/247：MU201（UN2107）槽0 的可转动炮塔节点名（真实骨架 `ou36A_frame.x`）。
+///
+/// 探针实测层级：`SCENE_ROOT → ou36_Root_01 → ou36_body → ou36_Turret_01 →
+/// {ou36_cannon_1（槽0 炮管网格）, muzzle01_1/2/3（无网格）}`。`ou36_Turret_01` 的局部
+/// `FrameTransformMatrix` 是单位旋转 + 平移 `(0,12.30,126.2154)`，所以绕它自身 +Y/+X 转
+/// 就等于绕模型 +Y/+X 转（枢轴 = 该帧的世界平移）。
+const TURRET_NODE: &str = "ou36_Turret_01";
+
+/// 从 mesh `.x` + 骨架 `.x` 里找出「`node` 子树里有哪些 part」及其枢轴（docs/247）。
+///
+/// 返回 `None` = 该模型没有 `node` 这个帧（或它下面没有网格）→ 调用方不建立覆盖。
+/// 这个函数**只读**：`fmt_x::extract_animated_mesh` 给的 `part_frames` 与
+/// `load_static_x_with_skeleton` 内部用的映射同源（同一份 `parse_xof` + 同一套 walk 顺序），
+/// 因此下标与最终 `parts` 一一对应。
+fn turret_subtree(
+    mesh_bytes: &[u8],
+    skeleton_bytes: &[u8],
+    node: &str,
+) -> Result<Option<ModelTurret>, String> {
+    let skeleton = fmt_x::parse_xof(skeleton_bytes).map_err(|e| format!("解析骨架失败：{e}"))?;
+    let worlds = fmt_x::extract_frame_worlds(&skeleton)
+        .map_err(|e| format!("提取骨架帧矩阵失败：{e}"))?;
+    let Some(pivot) = worlds
+        .iter()
+        .find(|w| w.name.as_deref().map(str::trim) == Some(node))
+        .map(|w| [w.matrix[12], w.matrix[13], w.matrix[14]])
+    else {
+        return Ok(None);
+    };
+    // 该帧子树里的所有 Frame 名（含自身）。网格 part 的 Frame 直接是其中一员即算「在炮塔上」。
+    let mut subtree: Vec<String> = Vec::new();
+    collect_subtree_names(&skeleton.nodes, node, &mut subtree, false);
+    if subtree.is_empty() {
+        return Ok(None);
+    }
+    let mesh_file = fmt_x::parse_xof(mesh_bytes).map_err(|e| format!("解析 mesh 失败：{e}"))?;
+    let animated = fmt_x::extract_animated_mesh(&mesh_file)
+        .map_err(|e| format!("提取 mesh part→Frame 失败：{e}"))?;
+    let flags: Vec<bool> = animated
+        .part_frames
+        .iter()
+        .map(|f| {
+            let f = f.trim();
+            !f.is_empty() && subtree.iter().any(|n| n == f)
+        })
+        .collect();
+    if !flags.iter().any(|&b| b) {
+        return Ok(None);
+    }
+    Ok(Some(ModelTurret { pivot, parts: flags }))
+}
+
+/// 收集 `Frame` 节点 `target` 自身及其所有后代 `Frame` 的名字（深度优先；未命中时递归子节点）。
+fn collect_subtree_names(nodes: &[fmt_x::XNode], target: &str, out: &mut Vec<String>, inside: bool) {
+    for n in nodes {
+        let mut now_inside = inside;
+        if n.kind == "Frame" {
+            let name = n.name.as_deref().map(str::trim).unwrap_or("");
+            if inside {
+                if !name.is_empty() {
+                    out.push(name.to_owned());
+                }
+            } else if name == target {
+                out.push(name.to_owned());
+                now_inside = true;
+            }
+        }
+        collect_subtree_names(&n.children, target, out, now_inside);
+    }
+}
+
 fn load_model(
     assets: &Assets,
     mox_name: &str,
@@ -2292,7 +2426,31 @@ fn load_model(
             fmt_x::load_static_x(&x_bytes).map_err(|e| format!("解析 {mesh_file} 失败：{e}"))?
         }
     };
+    // docs/247：识别该模型里的「可转动炮塔子树」（仅 MU201 的 ou36A 命中；其余模型 None →
+    // 一个字节的绘制都不变）。必须在 `xm.parts` 被消费前算，且失败只记 warning、绝不改几何。
+    let turret = if effect {
+        None
+    } else {
+        skeleton_used.as_deref().and_then(|frame_file| {
+            match assets.read_path(frame_file) {
+                Ok(frame_bytes) => match turret_subtree(&x_bytes, &frame_bytes, TURRET_NODE) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        warnings.push(format!("{mesh_file} 炮塔子树识别失败（不做转向覆盖）：{e}"));
+                        None
+                    }
+                },
+                Err(e) => {
+                    warnings.push(format!(
+                        "读不到 {frame_file}（炮塔子树识别跳过，不做转向覆盖）：{e}"
+                    ));
+                    None
+                }
+            }
+        })
+    };
     let mut parts = Vec::new();
+    let mut turret_flags: Vec<bool> = Vec::new();
     for (pi, part) in xm.parts.into_iter().enumerate() {
         if part.positions.is_empty() || part.indices.is_empty() {
             continue;
@@ -2349,6 +2507,10 @@ fn load_model(
             },
             texture_key,
         });
+        // 与「实际 push 的 part」对齐（空 part 被 continue 跳过，不能直接用 pi）。
+        if let Some(t) = &turret {
+            turret_flags.push(t.parts.get(pi).copied().unwrap_or(false));
+        }
     }
     if parts.is_empty() {
         return Err(format!("{mox_name} 的 LOD0 {mesh_file} 没有可绘制 part"));
@@ -2357,6 +2519,8 @@ fn load_model(
         parts,
         motion: None,
         skeleton: skeleton_used,
+        // 一个可转 part 都没有 → 视为无炮塔节点（draw 走旧路径，绝不空转矩阵）。
+        turret: turret.map(|t| ModelTurret { pivot: t.pivot, parts: turret_flags }),
     })
 }
 
@@ -2499,6 +2663,7 @@ fn load_we202_missile_model(
         parts,
         motion: None,
         skeleton: skeleton_used,
+        turret: None,
     })
 }
 
@@ -2908,6 +3073,7 @@ fn load_kill_fireball(
             parts: vec![part],
             motion: None,
             skeleton: None,
+            turret: None,
         });
         frame_durations.push(fr.duration);
     }
@@ -3192,7 +3358,7 @@ fn load_we200_hit_atlas_approx(
         texture_key: Some(key.clone()),
     };
     let model = fx_models.len();
-    fx_models.push(ModelCpu { parts: vec![part], motion: None, skeleton: None });
+    fx_models.push(ModelCpu { parts: vec![part], motion: None, skeleton: None, turret: None });
     let pnum = |k: u32| -> Option<f32> {
         iidx.get_by_id_str("Particle", k)
             .and_then(|s| s.trim().parse::<f32>().ok())
@@ -3346,7 +3512,7 @@ fn load_mu101_destroy_particle_approx(
         texture_key: Some(key.clone()),
     };
     let model = fx_models.len();
-    fx_models.push(ModelCpu { parts: vec![part], motion: None, skeleton: None });
+    fx_models.push(ModelCpu { parts: vec![part], motion: None, skeleton: None, turret: None });
     let pnum = |k: u32| -> Option<f32> {
         iidx.get_by_id_str("Particle", k)
             .and_then(|v| v.trim().parse::<f32>().ok())
@@ -4732,6 +4898,8 @@ impl SlgReal3d {
             fx_gpu_models: Vec::new(),
             fx_draws_last: 0,
             fx_view_zoom: 1.0,
+            turret_poses: HashMap::new(),
+            turret_overlay_draws: 0,
         })
     }
 
@@ -4871,7 +5039,71 @@ impl SlgReal3d {
         true
     }
 
-    /// docs/241（仅 debug-tools）：玩家真实战斗预览返回时，按 4×4 行主序世界矩阵原样写回实例
+    /// docs/247（仅 preview）：设置某单位的预览炮塔姿态（`479560` 累积角 → 画面里真实炮塔子网格）。
+    ///
+    /// 只有 `preview=true` 的 EF 还击火控调用它；`yaw/pitch` 两轴都为 0 时**移除**该条目
+    /// （等价于「不覆盖」）。默认局/旧 m2approach/m2gunfight/m2heavy 从不调用 → 表恒空 →
+    /// `draw` 逐字节走旧路径。返回是否留下了覆盖条目（诊断/日志用）。
+    pub(super) fn set_preview_turret_pose(&mut self, unit_id: &str, yaw: f32, pitch: f32) -> bool {
+        if !(yaw.is_finite() && pitch.is_finite()) {
+            self.turret_poses.remove(unit_id);
+            return false;
+        }
+        if yaw.abs() <= 1e-6 && pitch.abs() <= 1e-6 {
+            self.turret_poses.remove(unit_id);
+            return false;
+        }
+        self.turret_poses.insert(unit_id.to_owned(), TurretPose { yaw, pitch });
+        true
+    }
+
+    /// docs/247：清掉全部预览炮塔姿态（预览退出/快照恢复时用；之后 `draw` 回到旧路径）。
+    pub(super) fn clear_preview_turret_pose(&mut self) {
+        self.turret_poses.clear();
+        self.turret_overlay_draws = 0;
+    }
+
+    /// docs/247：该单位当前是否留有预览炮塔覆盖（单测/诊断）。
+    pub(super) fn preview_turret_pose(&self, unit_id: &str) -> Option<TurretPose> {
+        self.turret_poses.get(unit_id).copied()
+    }
+
+    /// docs/247：最近一次 `draw` 里施加了炮塔旋转的 part 数（单测/日志；默认 0）。
+    pub(super) fn turret_overlay_draws(&self) -> usize {
+        self.turret_overlay_draws
+    }
+
+    /// docs/247：该单位实例的炮塔枢轴（模型空间；无炮塔节点/无实例 → None）。
+    pub(super) fn turret_pivot(&self, unit_id: &str) -> Option<[f32; 3]> {
+        let inst = self
+            .instances
+            .iter()
+            .find(|i| !i.is_background && i.unit_id == unit_id)?;
+        self.models
+            .get(inst.model)
+            .and_then(|m| m.turret.as_ref())
+            .map(|t| t.pivot)
+    }
+
+    /// docs/247：该单位实例模型里属于炮塔子树的 part 数（`draw` 每帧会给这些 part 乘旋转；
+    /// 0 = 没有可转 part）。日志/单测用，与 `turret_overlay_draws`（上一帧实际施加数）不同：
+    /// 后者在 `sprites()` 阶段还没跑本帧 `draw`，直接读会读到 0。
+    pub(super) fn turret_part_count(&self, unit_id: &str) -> usize {
+        let Some(inst) = self
+            .instances
+            .iter()
+            .find(|i| !i.is_background && i.unit_id == unit_id)
+        else {
+            return 0;
+        };
+        self.models
+            .get(inst.model)
+            .and_then(|m| m.turret.as_ref())
+            .map(|t| t.parts.iter().filter(|b| **b).count())
+            .unwrap_or(0)
+    }
+
+    /// docs/247（仅 debug-tools）：玩家真实战斗预览返回时，按 4×4 行主序世界矩阵原样写回实例
     /// （快照来自 [`Self::debug_unit_world_rows`]；比 `debug_set_unit_world` 多保留第 4 列/第 4 行）。
     #[cfg(feature = "debug-tools")]
     pub(super) fn debug_restore_unit_world_rows(&mut self, unit_id: &str, rows: &[f32; 16]) -> bool {
@@ -5919,22 +6151,44 @@ impl SlgReal3d {
     /// 真实 3D 提交（在 `begin_frame` 之后、`end_frame` 之前即 `SlgScene::sprites` 内调用）。
     /// `alive` = 当前存活单位的 `mu_id` 集合（来自 `SlgScene.units`；M1 占位规则决定存活，
     /// 这里只负责「阵亡的单位不再 draw」，不等于原版击破规则/特效）。
+    ///
+    /// docs/247：`turret_poses` 非空且命中某个实例时，该实例**炮塔子树的 part** 用
+    /// `rot · inst.world` 作模型矩阵（绕真实炮塔枢轴转），其余 part 仍用 `inst.world`；
+    /// 表为空（默认/旧路线）时逐字节等同旧实现。
     pub(super) fn draw(&mut self, renderer: &mut Renderer, alive: &HashSet<String>) -> Result<(), String> {
         if !self.uploaded {
             self.upload(renderer)?;
         }
         renderer.set_camera3d(self.camera);
         renderer.set_lights3d(&self.lights);
+        self.turret_overlay_draws = 0;
         for inst in &self.instances {
             if !inst.is_background && !alive.contains(&inst.unit_id) {
                 continue;
             }
-            for part in &self.gpu_models[inst.model].parts {
+            let model = &self.gpu_models[inst.model];
+            // docs/247：该实例的预览炮塔姿态（背景实例恒无；表空/无炮塔节点/两轴为 0 → None → 旧路径）。
+            let rot = if inst.is_background {
+                None
+            } else {
+                self.turret_poses
+                    .get(&inst.unit_id)
+                    .zip(model.turret.as_ref())
+                    .and_then(|(p, t)| p.rotation_about(t.pivot))
+            };
+            for (pi, part) in model.parts.iter().enumerate() {
                 let texture = part.texture_key.as_ref().and_then(|k| self.gpu_textures.get(k).copied());
+                let model_m = match (&rot, model.turret.as_ref()) {
+                    (Some(r), Some(t)) if t.parts.get(pi).copied().unwrap_or(false) => {
+                        self.turret_overlay_draws += 1;
+                        r.mul(&inst.world)
+                    }
+                    _ => inst.world,
+                };
                 renderer.draw_mesh3d(MeshDraw {
                     mesh: part.handle,
                     texture,
-                    model: inst.world,
+                    model: model_m,
                     material: part.material,
                 });
             }
@@ -6595,7 +6849,7 @@ fn upload_one_model(
             }
         }
     }
-    Ok(ModelGpu { parts })
+    Ok(ModelGpu { parts, turret: model.turret.clone() })
 }
 
 #[cfg(test)]

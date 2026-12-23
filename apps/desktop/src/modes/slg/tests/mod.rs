@@ -4536,6 +4536,100 @@ fn preview_we670_spec_line_states_real_values_and_subset_boundary() {
 /// 数值下是 MU201 先被打死（MU101 剩 1895），由上面那条测试固定。
 #[cfg(feature = "debug-tools")]
 #[test]
+fn preview_turret_rotation_is_rigid_and_matches_the_fire_control_angle() {
+    // docs/247：画面炮塔旋转 = 火控累积角，且必须是**刚体旋转**（长度/夹角保持），
+    // 否则炮管会被拉长/压扁 —— 这是“画面与火控同源”的最小可验证不变量。
+    let yaw = 132.4_f32.to_radians();
+    let pitch = 51.3_f32.to_radians();
+    let rot = super::weapon::turret_rotation_matrix(yaw, pitch);
+    // 纯旋转：3×3 的行/列都是单位向量、两两正交。
+    let rows = [
+        [rot[0], rot[1], rot[2]],
+        [rot[4], rot[5], rot[6]],
+        [rot[8], rot[9], rot[10]],
+    ];
+    for r in rows {
+        let len = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+        assert!((len - 1.0).abs() < 1e-5, "行必须是单位向量，实际 {len}");
+    }
+    for i in 0..3 {
+        for j in (i + 1)..3 {
+            let d = rows[i][0] * rows[j][0] + rows[i][1] * rows[j][1] + rows[i][2] * rows[j][2];
+            assert!(d.abs() < 1e-5, "行 {i}/{j} 必须正交，实际 dot={d}");
+        }
+    }
+    // 纯旋转：第 4 列（3/7/11）与第 4 行（12/13/14）必须为 0，齐次位（15）为 1。
+    // 用 epsilon 比较（`sin/cos` 的乘积会留 ~1e-8 的尾数，不是位精确 0）。
+    for i in [3, 7, 11, 12, 13, 14] {
+        assert!(rot[i].abs() < 1e-6, "纯旋转不得有平移/投影分量：rot[{i}]={}", rot[i]);
+    }
+    assert!((rot[15] - 1.0).abs() < 1e-6, "齐次位必须为 1，实际 {}", rot[15]);
+
+    // 绕枢轴：枢轴点自身不动（`p' = (p − pivot)·rot + pivot`）。
+    let pivot = [0.0, 12.3, 126.2154];
+    let about = super::weapon::mat4_rotate_about(&rot, pivot);
+    let p = [
+        pivot[0] * about[0] + pivot[1] * about[4] + pivot[2] * about[8] + about[12],
+        pivot[0] * about[1] + pivot[1] * about[5] + pivot[2] * about[9] + about[13],
+        pivot[0] * about[2] + pivot[1] * about[6] + pivot[2] * about[10] + about[14],
+    ];
+    for i in 0..3 {
+        assert!((p[i] - pivot[i]).abs() < 1e-3, "枢轴点必须不动：{p:?} vs {pivot:?}");
+    }
+
+    // muzzle01_1 的局部偏移长度在旋转前后保持（刚体）。
+    let m = [0.0_f32, 5.78932, 14.01549];
+    let q = [
+        m[0] * about[0] + m[1] * about[4] + m[2] * about[8] + about[12],
+        m[0] * about[1] + m[1] * about[5] + m[2] * about[9] + about[13],
+        m[0] * about[2] + m[1] * about[6] + m[2] * about[10] + about[14],
+    ];
+    let d0 = ((m[0] - pivot[0]).powi(2) + (m[1] - pivot[1]).powi(2) + (m[2] - pivot[2]).powi(2)).sqrt();
+    let d1 = ((q[0] - pivot[0]).powi(2) + (q[1] - pivot[1]).powi(2) + (q[2] - pivot[2]).powi(2)).sqrt();
+    assert!((d0 - d1).abs() < 1e-3, "muzzle 到枢轴距离必须保持：{d0} vs {d1}");
+    assert!(d0 > 1.0, "muzzle01_1 必须离枢轴有真实距离（真值 15.164）");
+
+    // yaw=0/pitch=0 → 恒等（旧路线/未转向时与旧矩阵逐位一致）。
+    let id = super::weapon::turret_rotation_matrix(0.0, 0.0);
+    assert_eq!(id, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+}
+
+/// docs/247：预览 HUD 的炮塔角度行必须**来自火控真实累积角**，不是常量；
+/// 非预览路线（默认局 / 旧 m2heavy）恒 None → 那一行一个像素都不画。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn preview_turret_pose_line_reports_live_angle_and_is_absent_on_old_routes() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_m2heavy_setup();
+    assert_eq!(
+        scene.preview_turret_pose_line(),
+        None,
+        "preview=false 不得生成炮塔角度行（旧路线像素逐字节不变）"
+    );
+
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_m2heavy_preview_setup();
+    let first = scene.preview_turret_pose_line().expect("preview 路线必须有炮塔角度行");
+    for needle in ["炮塔", "yaw", "pitch", "479560", "画面已转"] {
+        assert!(first.contains(needle), "炮塔行必须含 {needle:?}，实际：{first}");
+    }
+    assert!(first.contains("yaw 0.0°"), "预览开始时炮塔未转（累积角 0）：{first}");
+
+    // 跑一段：MU201 会转向 MU101，角度必须真的变化（不是写死的 0）。
+    scene.handle(InputEvent::Confirm);
+    for _ in 0..900 {
+        scene.tick(1.0 / 60.0);
+    }
+    let later = scene.preview_turret_pose_line().expect("仍在预览");
+    assert_ne!(later, first, "炮塔角度必须随火控转向变化：{first} → {later}");
+}
+
+#[cfg(feature = "debug-tools")]
+#[test]
 fn m2efduel_suppresses_mu101_weapons_and_we670_kills_mu101_at_15_hits() {
     let Some(mut scene) = start_real(0x0111) else {
         return;

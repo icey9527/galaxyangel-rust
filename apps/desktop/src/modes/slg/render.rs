@@ -539,13 +539,13 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
     // `debug_m2approach_hud_line()` 对 preview 返回 None）。未按 M 的默认局与旧调试路线
     // （preview=false）继续走原分支，像素/文本逐字节不变。
     if scene.preview_demo_enabled() {
-        // docs/246：预览 HUD 8 行（标题/口径/状态/MU101 HP/WE670 累计/武器规格/边界/按键）。
+        // docs/247：预览 HUD 9 行（标题/口径/状态/MU101 HP/WE670 累计/武器规格×2/炮塔角度/按键）。
         // 真机踩坑：docs/245 首版的副行与规格行实测 628px / 971px，被 `draw_text` 的 max_w 像素截断
         // 成半句（“非原版/未接”之类的诚实口径会被切掉）。现在每行都用 `simhei 15px` 实测宽度
         // （`PIL ImageFont.getlength`）控制在 ≤470px，仍落在 512px 面板内、不遮右侧时间；
-        // 行距 16、8 行（y=4..131）→ 面板高 132（y=2..134），仍不占旧 debug 横幅的 y=58..174
+        // 行距 16、9 行（y=4..147）→ 面板高 148（y=2..150），仍不占旧 debug 横幅的 y=58..174
         // 区域（预览路线本就不画旧横幅）。
-        fill_rect(&mut c, 2, 2, 512, 132, premul([10, 14, 24], 185));
+        fill_rect(&mut c, 2, 2, 512, 148, premul([10, 14, 24], 185));
         if let Some(fb) = font_body {
             draw_text(
                 &mut c,
@@ -618,6 +618,10 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
             if let Some(l2) = spec_lines.next() {
                 draw_text(&mut c, fb, 6, 100, l2, C_DIM, 470);
             }
+            // docs/247：炮塔转向角度行（`479560` 累积角的真实数值；非预览/未启用 → 不画）。
+            if let Some(turret) = scene.preview_turret_pose_line() {
+                draw_text(&mut c, fb, 6, 116, &turret, C_HINT, 470);
+            }
             let hint = if scene.preview_finished() {
                 "按 Backspace 或 Enter 返回 M1 等待 · 不回写剧情"
             } else if scene.awaiting_order() {
@@ -625,7 +629,7 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
             } else {
                 "按 Backspace 结束预览并返回 M1 等待"
             };
-            draw_text(&mut c, fb, 6, 116, hint, C_HINT, 470);
+            draw_text(&mut c, fb, 6, 132, hint, C_HINT, 470);
         }
     } else {
         fill_rect(&mut c, 2, 2, 410, 54, premul([10, 14, 24], 185));

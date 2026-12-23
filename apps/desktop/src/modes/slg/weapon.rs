@@ -264,6 +264,42 @@ pub(crate) fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     out
 }
 
+/// `479560` 两轴累积角的行主序旋转矩阵（行向量约定 `p' = p·R`；docs/247）。
+///
+/// 与 [`slew_turret_479560`] 的位姿旋转**逐条同构**：先绕 up `(0,1,0)` 转 `yaw`，再绕
+/// 「yaw 之后的局部 right」转 `pitch`。后者可合并为 `Ry · Rx`（`Rx` 用未旋转的 right `(1,0,0)`）：
+/// 绕 `R1(a)` 转 θ 等于 `R1 ∘ Rot(a,θ) ∘ R1⁻¹`，故 `T = R1 ∘ Rx` → 行向量下 `M = Ry · Rx`。
+///
+/// 该矩阵用于**预览画面里真实炮塔子网格的节点覆盖**：`ou36_Turret_01` 的骨架局部旋转是单位阵，
+/// 因此它的局部 up/right 就是单位基的 +Y/+X，可直接在这个矩阵里用（docs/247 §2 探针实测）。
+pub(crate) fn turret_rotation_matrix(yaw: f32, pitch: f32) -> [f32; 16] {
+    let (cy, sy) = (yaw.cos(), yaw.sin());
+    let (cp, sp) = (pitch.cos(), pitch.sin());
+    // 绕 +Y 转 yaw：e0→(cy,0,-sy)、e2→(sy,0,cy)（与 rotate_about_axis 的 Rodrigues 同号）。
+    let ry = [
+        cy, 0.0, -sy, 0.0, 0.0, 1.0, 0.0, 0.0, sy, 0.0, cy, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    // 绕 +X 转 pitch（抬头为正）：e1→(0,cp,sp)、e2→(0,-sp,cp)。
+    let rx = [
+        1.0, 0.0, 0.0, 0.0, 0.0, cp, sp, 0.0, 0.0, -sp, cp, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    mat4_mul(&ry, &rx)
+}
+
+/// 绕枢轴 `pivot` 施加旋转 `rot` 的行主序矩阵（行向量）：`p' = (p − pivot)·rot + pivot`。
+///
+/// 展开成单个 4×4 后可直接左乘（行向量约定下「先绕枢轴转、再乘父矩阵」写成 `M · 父矩阵`），
+/// 平移分量 = `pivot − pivot·rot`。`rot` 为纯旋转时长度/夹角全部保持（刚体）。
+pub(crate) fn mat4_rotate_about(rot: &[f32; 16], pivot: [f32; 3]) -> [f32; 16] {
+    let mut m = *rot;
+    // pivot − pivot·rot（只用 3×3 部分；rot 的第 3 行为 0,0,0,1）。
+    for c in 0..3 {
+        let moved = pivot[0] * rot[c] + pivot[1] * rot[4 + c] + pivot[2] * rot[8 + c];
+        m[12 + c] = pivot[c] - moved;
+    }
+    m
+}
+
 /// 帧的世界姿态：位置=第 3 行 `M[12..14]`、前向=第 2 行 `M[8..10]`、上向=第 1 行 `M[4..6]`。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FramePose {
@@ -1326,6 +1362,32 @@ impl ProfileFireControl {
 
     pub(crate) fn class_passes(&self, selector: u16) -> bool {
         (class_selector_bit(selector) & self.profile.class_mask) != 0
+    }
+
+    /// `479560` 累积水平角（`weapon+16`；弧度，绕 up 右旋为正）——docs/247 只读访问器。
+    ///
+    /// 与 [`Self::turret_pitch_rad`] 一起构成「画面里炮塔该转到哪」的唯一真值来源：本子集的
+    /// 火控已经把该角**整体**作用到本 tick 的 muzzle 位姿（`slew_turret_479560` 末尾），
+    /// 所以 FX 锚点/射击判定早就用的是转向后位置；这两个访问器供**渲染层**把同样的角施加到
+    /// 真实炮塔子网格上（此前 3D 画面里炮塔网格恒为未旋转姿态）。
+    pub(crate) fn turret_yaw_rad(&self) -> f32 {
+        self.yaw_accum
+    }
+
+    /// `479560` 累积垂直角（`weapon+20`；弧度，抬头为正）——docs/247 只读访问器。
+    pub(crate) fn turret_pitch_rad(&self) -> f32 {
+        self.pitch_accum
+    }
+
+    /// 本帧炮塔旋转矩阵（`Ry(yaw)·Rx(pitch)`，行主序/行向量；docs/247）。两轴恒为 0（`+24==0`
+    /// 的武器，如 MU101 的 WE200/WE202 四槽）时返回单位阵 → 渲染层走「不做覆盖」的原路径。
+    pub(crate) fn turret_rotation(&self) -> [f32; 16] {
+        turret_rotation_matrix(self.yaw_accum, self.pitch_accum)
+    }
+
+    /// 炮塔是否真的需要画面覆盖（两轴都接近 0 → false；`+24==0` 的武器恒 false）。
+    pub(crate) fn turret_pose_visible(&self) -> bool {
+        self.yaw_accum.abs() > 1e-5 || self.pitch_accum.abs() > 1e-5
     }
 
     /// 每 tick 合并模型（与 [`WeaponFireControl::tick`] 逐条同构；参数全部来自 profile）：
