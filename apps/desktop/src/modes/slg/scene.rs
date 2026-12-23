@@ -2965,7 +2965,9 @@ impl SlgScene {
 
     /// 真实 0x1002 路径入队一个音效事件（仅 `debug-tools` 构建有效；其它构建编译为空操作）。
     ///
-    /// 队列只服务于 debug 沙箱的 [`Self::drain_sfx_events`]；设 64 条上限（m2battle 一轮共 24 条），
+    /// 队列由 [`Self::drain_sfx_events`] 取走；有两个消费者（docs/242 §5.1）：
+    /// `--debug slg` 沙箱的 `Sandbox::drain_sfx_events` 与正常 `AdvScene` 的 SLG 分支泵
+    /// （两者都走共享的 `audio::slg_sfx::play_sfx_tick`）。设 64 条上限（m2battle 一轮共 24 条），
     /// 防止未来忘记 drain 时无界增长。**默认 M1 占位路径永不调用本函数**。
     fn push_sfx_event(&mut self, event: SlgSfxEvent) {
         #[cfg(feature = "debug-tools")]
@@ -7464,6 +7466,15 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
     pub(crate) fn canvas_preview_for_test(&mut self) -> fmt_font::Canvas {
         self.ensure_fonts();
         super::render::build(self, self.font_body.as_ref(), self.font_title.as_ref())
+    }
+
+    /// docs/242 单测辅助：当前 SFX 事件队列里还没被取走的条数。
+    ///
+    /// 宿主（debug 沙箱 / 正常 `AdvScene` 泵）必须**每 tick** drain 一次；这个访问器让
+    /// 测试能在 `tick` 之后直接断言「泵已取空」，而不是靠间接计数猜。
+    #[cfg(all(test, feature = "debug-tools"))]
+    pub(crate) fn pending_sfx_event_count_for_test(&self) -> usize {
+        self.sfx_events.len()
     }
 
     /// docs/241：无 GPU 自测入口——构建真实 HUD 叠层画布（真实 `SLGF_32` 贴图；含预览皮肤 vs

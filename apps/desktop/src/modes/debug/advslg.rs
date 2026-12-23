@@ -1,0 +1,1397 @@
+//! `--debug adv-slg`：**正常 AdvScene 驱动到 SLG 的无人值守真机自测**（docs/244）。
+//!
+//! ```text
+//! cargo run --offline -p desktop -- --debug adv-slg
+//! target\release\desktop.exe --debug adv-slg --slot 0 --max-frames 20000
+//! target\release\desktop.exe --debug adv-slg --no-m          # 对照：不按 M，直接默认 M1
+//! target\release\desktop.exe --debug adv-slg --interrupt-frames 600
+//! ```
+//!
+//! # 它测的是哪条路（这条路的每一环都是生产代码）
+//!
+//! ```text
+//! SlotTable/default_save_dir → load_slot(0) = ga01.sav
+//!   → AdvSession::start(..., loaded_save = Some(..), returns_to_title = false)
+//!        └ AdvanceSession 内部 = prepare_adv_driver（读档续播 0130.scn@PC 2473 / var1 首屏）
+//!   → AdvScene::tick（真实 dt，与玩家窗口同一个帧循环）
+//!   → [本命令在每个需要 Confirm 的对话页注入 InputEvent::Confirm]
+//!   → 真实脚本 0130.scn 第 178-181 行 <9998->IDS3100 + w004=0273 + w101=0104 + \Exit(2)
+//!   → AdvScene::start_slg() → 真实 SlgScene（mp01_1_1.tbl，awaiting_order=true，frame=0）
+//!   → [注入 SlgKey(0x4D) = 按 M] → SlgScene::debug_preview_load_on_m（真实输入入口，非直接 setup）
+//!   → [注入 Confirm] → 真实子集预览跑帧（WE200/WE202，真 3D/真 HUD/无 debug 横幅）
+//!   → 自然结束（preview_finished）或 --interrupt-frames 后 [注入 SlgKey(0x08) = Backspace]
+//!   → [注入 Confirm] 回 M1 等待（快照恢复：MU201 HP 回 30000、MU103 活着、last_code=None）
+//!   → [注入 Confirm] 默认 M1 全军攻击 → code=1 → 回写 blob[19]+750 / blob[21]+6
+//!   → finish_slg_to_next_adv_chapter → 0140.scn / IDS0104 → 继续 tick 不崩
+//! ```
+//!
+//! # 三条硬约束（用户明确要求）
+//!
+//! 1. **绝不使用真实鼠标/键盘**：本文件没有任何 `SetCursorPos` / `mouse_event` /
+//!    `keybd_event` / `PostMessage`；所有输入都是进程内 `InputEvent` 直接交给
+//!    `AdvSession::handle`（与玩家按键抵达的是**同一个**入口，只是不经过 OS）。
+//! 2. **不是 `--debug slg` 的独立沙箱**：上下文永远是真实 `AdvScene`（存档载入 +
+//!    `AdvScene::tick`/`handle`），SLG 由脚本 `\Exit(2)` 起出来，不是 `SlgScene::start` 直起。
+//! 3. **不影响默认局/旧 debug 子命令/`--slg-preview`**：本文件只在
+//!    `--debug adv-slg` 时被调用（`modes/debug/mod.rs` 一条分派臂）。
+//!
+//! # 与 `--debug slg` 沙箱的差别（为什么不能复用 `Sandbox`）
+//!
+//! | 项 | `--debug slg`（`debug/slg.rs` 的 `Sandbox`） | 本命令 |
+//! |---|---|---|
+//! | 上下文 | 直接 `SlgScene::start` | 真实 `AdvSession` → `AdvScene::tick` → `start_slg` |
+//! | 时间 | 固定 1/60 模拟帧 | **真实墙钟 dt**（`App::on_frame` 给的 dt，与玩家窗口同源） |
+//! | 音效 | `Sandbox::drain_sfx_events` 自己消费 | `AdvScene::tick` 的 SLG 分支（docs/242 泵） |
+//! | 输入 | 沙箱按帧号注入 | 本命令的状态机按**观测到的状态**注入 |
+//! | 截图 | 固定的 5 张 + 相机脚本额外图 | 关键阶段图（等待/M 装载/预览中/结束/回 M1/M1 判定/回 ADV） |
+//!
+//! 渲染与截图**复用**同一套 rt-gfx 路径（`Renderer::request_capture` +
+//! `modes::save_captured_frame`），没有复制任何渲染细节。
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::cell::RefCell;
+
+use rt_gfx::{App, InputEvent, Renderer, SpriteDraw};
+
+use super::{present, scan, value, DebugCmd};
+use crate::adv_text::GameMode;
+use crate::modes::adv::{AdvSession, AdvSlgProbe};
+use crate::modes::title::saveload::{default_save_dir, load_slot};
+
+// ---------------------------------------------------------------------------
+// 参数
+// ---------------------------------------------------------------------------
+
+/// 自动推进 ADV 时，每隔多少帧注入一次 `Confirm`。
+///
+/// 为什么要「每隔几帧」而不是每帧：一屏对白要两次确认（第一次补完打字机、第二次进下一页），
+/// 并且 `\gFade(0,0,2.0)` 的 2 秒转场期间输入会被明确拒绝（`[转场] … 暂不推进`）。
+/// 12 帧 ≈ 0.2 s @60fps，足够打字机推进，也不会把「同一个拒绝」刷屏。
+const ADV_CONFIRM_EVERY: u64 = 12;
+
+/// 进 SLG 后等多少帧再拍等待态图（HUD 淡入 / RAT 计时，见 docs/242 §1.5）。
+const SLG_SETTLE_FRAMES: u64 = 40;
+
+/// 按 M 之后等多少帧再拍「已装载」图（装载日志 + HUD 重绘签名）。
+const M_SETTLE_FRAMES: u64 = 20;
+
+/// 预览返回 / M1 开始前的稳定帧数（让快照恢复后的 HUD/相机重绘一帧）。
+const RETURN_SETTLE_FRAMES: u64 = 20;
+
+/// 预览自然结束后再 tick 多少帧才收尾（留 1 帧给结束图落盘）。
+const AFTER_DONE_FRAMES: u64 = 60;
+
+/// 跳章后等多少帧再拍回 ADV 图。
+///
+/// 为什么要等：`finish_slg_to_next_adv_chapter` 落到 0140.scn 后同一帧继续取指，
+/// 实测立刻又被剧本转到 `9999.scn`（IDS2000 章节转场）——那一瞬间是**淡出黑帧**。
+/// 立刻拍只能拿到全黑图，证明不了「ADV 真的活了」。等转场淡入铺开再拍才有画面。
+const ADV_AFTER_SHOT_FRAMES: u64 = 90;
+
+/// 默认帧上限（真实墙钟下：预览约 55 s + M1 约 10 s，60fps 约 4000 帧；留足余量）。
+const DEFAULT_MAX_FRAMES: u64 = 20_000;
+
+/// 预览中段的截图时点（`battle_elapsed` 秒；真实子集的首次开火/命中都在 1~3 s 之间）。
+const PREVIEW_MID_AT: f32 = 1.0;
+
+/// 解析后的运行参数。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Opts {
+    /// 存档槽（0 = `ga01.sav`）。
+    pub(crate) slot: usize,
+    /// `--no-m`：不按 M，验证「默认 M1 直通」的对照路径。
+    pub(crate) no_m: bool,
+    /// `Some(n)`：预览跑 n 帧后按 Backspace 中途返回（不跑完整个预览）。
+    pub(crate) interrupt_frames: Option<u64>,
+    /// 渲染帧上限（防挂死）。
+    pub(crate) max_frames: u64,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            slot: 0,
+            no_m: false,
+            interrupt_frames: None,
+            max_frames: DEFAULT_MAX_FRAMES,
+        }
+    }
+}
+
+/// 解析 `--debug adv-slg [--slot N] [--no-m] [--interrupt-frames N] [--max-frames N]`。
+pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
+    scan(
+        "adv-slg",
+        args,
+        &["--slot", "--max-frames", "--interrupt-frames"],
+        &["--no-m"],
+        0,
+    )?;
+    let slot = match value(args, "--slot")? {
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| format!("--debug adv-slg: --slot 需要 0..11 的数字，拿到 {raw:?}"))?,
+        None => 0,
+    };
+    if slot > 11 {
+        return Err(format!(
+            "--debug adv-slg: --slot 越界（0..11 对应 ga01..ga12.sav），拿到 {slot}"
+        ));
+    }
+    let interrupt_frames = match value(args, "--interrupt-frames")? {
+        Some(raw) => {
+            let n = raw.parse::<u64>().map_err(|_| {
+                format!("--debug adv-slg: --interrupt-frames 需要正整数，拿到 {raw:?}")
+            })?;
+            if n == 0 {
+                return Err("--debug adv-slg: --interrupt-frames 必须 > 0".to_owned());
+            }
+            Some(n)
+        }
+        None => None,
+    };
+    let max_frames = match value(args, "--max-frames")? {
+        Some(raw) => {
+            let n = raw.parse::<u64>().map_err(|_| {
+                format!("--debug adv-slg: --max-frames 需要正整数，拿到 {raw:?}")
+            })?;
+            if n == 0 {
+                return Err("--debug adv-slg: --max-frames 必须 > 0".to_owned());
+            }
+            n
+        }
+        None => DEFAULT_MAX_FRAMES,
+    };
+    Ok(DebugCmd::AdvSlg {
+        slot,
+        no_m: present(args, "--no-m"),
+        interrupt_frames,
+        max_frames,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 纯逻辑状态机（单测直接打这张表，不需要窗口/GPU/存档）
+// ---------------------------------------------------------------------------
+
+/// 自动驱动的阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// 推进真实 ADV，直到 `\Exit(2)` 起出 SLG。
+    ToSlg,
+    /// SLG 等待态（`awaiting_order=true`、`frame=0`）：拍等待图，然后按 M（或 `--no-m` 直接进 M1）。
+    SlgWaiting,
+    /// 已注入 M，等 `preview_loaded`（仍 `awaiting`）。
+    MLoaded,
+    /// 预览在跑（真实子集帧）。
+    PreviewRunning,
+    /// 预览返回 M1 等待（Confirm 返回或 Backspace 返回）。
+    PreviewReturn,
+    /// 恢复后的 M1 等待：拍图 → 注入 Confirm 开打。
+    M1Start,
+    /// 默认 M1 跑帧，等 `code=1` / 脚本跳章。
+    M1Running,
+    /// 已跳 0140.scn / IDS0104：拍回 ADV 图。
+    BackToAdv,
+    /// 收尾：再多 tick 若干帧证明不崩。
+    VerifyDone,
+    /// 结束。
+    Done,
+}
+
+/// 状态机输出的一条指令（运行时负责真正执行）。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Cmd {
+    /// 进程内注入一个输入事件（`AdvSession::handle`；**不经过 OS**）。
+    Inject(InputEvent),
+    /// 请求截一张图（名字见 [`Auto::shot_name`]）。
+    Shot(String),
+    /// 本阶段失败（打印原因、退出码非 0）。
+    Fail(String),
+    /// 全部通过，可以收尾退出。
+    Finish,
+}
+
+/// 一帧的观测（由 [`AdvSlgProbe`] 转成，单测里可以手搓）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Obs {
+    pub(crate) slg_present: bool,
+    pub(crate) awaiting: bool,
+    pub(crate) slg_frame: u64,
+    pub(crate) preview_loaded: bool,
+    pub(crate) preview_finished: bool,
+    pub(crate) battle_elapsed: f32,
+    pub(crate) last_code: Option<u8>,
+    pub(crate) ef_alive: usize,
+    pub(crate) aw_alive: usize,
+    /// `MU201` 当前 HP（预览/战斗的击毁帧判据）。
+    pub(crate) mu201_hp: i64,
+    pub(crate) mu201_alive: bool,
+    pub(crate) script: String,
+    pub(crate) jumps_has_0104: bool,
+    pub(crate) adv_ended: bool,
+    pub(crate) title_requested: bool,
+}
+
+impl Obs {
+    pub(crate) fn from_probe(p: &AdvSlgProbe) -> Self {
+        Self {
+            slg_present: p.slg_present,
+            awaiting: p.awaiting,
+            slg_frame: p.slg_frame,
+            preview_loaded: p.preview_loaded,
+            preview_finished: p.preview_finished,
+            battle_elapsed: p.battle_elapsed,
+            last_code: p.last_code,
+            ef_alive: p.ef_alive,
+            aw_alive: p.aw_alive,
+            mu201_hp: p.mu201.map(|(h, _)| h).unwrap_or(-1),
+            mu201_alive: p.mu201.map(|(_, a)| a).unwrap_or(false),
+            script: p.script.clone(),
+            jumps_has_0104: p.jumps.iter().any(|j| j.contains("IDS0104")),
+            adv_ended: p.adv_ended,
+            title_requested: p.title_requested,
+        }
+    }
+
+    /// 是否已经跳到下一章（`0140.scn` / `IDS0104`，docs/177 §7.2）——M1 `code=1` 的 `type 1` 落点。
+    ///
+    /// ⚠ 判据用**驱动层跳转台账**（`jumps` 里出现 `IDS0104`）而不是「当前 `script` 恰好叫 0140.scn」：
+    /// 实测 `finish_slg_to_next_adv_chapter` 跳到 0140 之后，同一帧的 `advance()` 会继续取指，
+    /// 很快又按剧本跳到 `9999.scn`（IDS2000 章节转场）。用脚本名判会在「刚好多跑了几帧」时假红。
+    fn back_to_next_chapter(&self) -> bool {
+        self.jumps_has_0104 || self.script.starts_with("0140")
+    }
+}
+
+/// 自动驱动状态机：**只依赖观测**，不碰窗口/GPU/文件。
+///
+/// 为什么把它单独抽出来：真机跑一轮约 60~90 秒，无法在单测里跑；
+/// 而「等待 SLG → 注入 M → 等装载 → Confirm → 预览 → 返回 → Confirm → M1 → 跳章」
+/// 这条推进链才是最容易写错的地方（漏一次输入 = 永久卡住、多发一次 Confirm = 跳过阶段）。
+/// 抽成纯函数后可以用合成观测序列把每一步钉死。
+#[derive(Debug, Clone)]
+pub(crate) struct Pilot {
+    pub(crate) phase: Phase,
+    /// 本阶段已过帧数（进入阶段的第一帧 = 1）。
+    pub(crate) phase_frames: u64,
+    /// 全局帧数（`--max-frames` 判据）。
+    pub(crate) total_frames: u64,
+    max_frames: u64,
+    no_m: bool,
+    interrupt_frames: Option<u64>,
+    /// M 键只按一次。
+    m_pressed: bool,
+    /// 预览中段图只拍一次。
+    mid_shot_done: bool,
+    /// MU201 被击毁那一帧只拍一次（预览的「战果」证据：目标真被击毁，不是只有 HUD 提示）。
+    kill_shot_done: bool,
+    /// 是否见过 `preview_finished`（决定返回 M1 要不要再注入 Confirm）。
+    finished_seen: bool,
+    /// 收尾计数。
+    done_frames: u64,
+    /// 已经发过的截图标签（去重，避免同一阶段重复拍）。
+    shot_tags: Vec<&'static str>,
+    finished: bool,
+}
+
+impl Pilot {
+    pub(crate) fn new(opts: &Opts) -> Self {
+        Self {
+            phase: Phase::ToSlg,
+            phase_frames: 0,
+            total_frames: 0,
+            max_frames: opts.max_frames,
+            no_m: opts.no_m,
+            interrupt_frames: opts.interrupt_frames,
+            m_pressed: false,
+            mid_shot_done: false,
+            kill_shot_done: false,
+            finished_seen: false,
+            done_frames: 0,
+            shot_tags: Vec::new(),
+            finished: false,
+        }
+    }
+
+    fn goto(&mut self, phase: Phase) {
+        if self.phase != phase {
+            println!(
+                "[adv-slg] 阶段 {} → {}（全局帧 {}）",
+                phase_name(self.phase),
+                phase_name(phase),
+                self.total_frames
+            );
+        }
+        self.phase = phase;
+        self.phase_frames = 0;
+    }
+
+    fn shot(&mut self, tag: &'static str) -> Option<Cmd> {
+        if self.shot_tags.contains(&tag) {
+            return None;
+        }
+        self.shot_tags.push(tag);
+        Some(Cmd::Shot(tag.to_owned()))
+    }
+
+    /// 推进一帧：返回本帧要执行的指令（0..n 条）。
+    pub(crate) fn decide(&mut self, o: &Obs) -> Vec<Cmd> {
+        self.total_frames = self.total_frames.saturating_add(1);
+        self.phase_frames = self.phase_frames.saturating_add(1);
+        if self.total_frames > self.max_frames {
+            return vec![Cmd::Fail(format!(
+                "超过 --max-frames {}（停在阶段 {}）",
+                self.max_frames,
+                phase_name(self.phase)
+            ))];
+        }
+        if self.finished {
+            return vec![Cmd::Finish];
+        }
+        // 任何阶段：ADV 若已经请求回标题（GameOver 的 CleanExit/ReturnToTitle），直接失败。
+        if o.title_requested && self.phase != Phase::Done {
+            return vec![Cmd::Fail(
+                "ADV 请求回标题（SLG 走了 GameOver/\\Exit(4)）—— 全链路失败".to_owned(),
+            )];
+        }
+        match self.phase {
+            Phase::ToSlg => {
+                if o.slg_present {
+                    self.goto(Phase::SlgWaiting);
+                    return Vec::new();
+                }
+                if o.adv_ended {
+                    return vec![Cmd::Fail(
+                        "ADV 已演完/卡住但没有起出 SLG（没走到 \\Exit(2)）".to_owned(),
+                    )];
+                }
+                if self.total_frames % ADV_CONFIRM_EVERY == 0 {
+                    return vec![Cmd::Inject(InputEvent::Confirm)];
+                }
+                Vec::new()
+            }
+            Phase::SlgWaiting => {
+                if !o.slg_present {
+                    return vec![Cmd::Fail("SLG 意外出栈（等待态消失）".to_owned())];
+                }
+                if self.phase_frames <= SLG_SETTLE_FRAMES {
+                    if self.phase_frames == SLG_SETTLE_FRAMES {
+                        if let Some(c) = self.shot("01_slg_waiting") {
+                            return vec![c];
+                        }
+                    }
+                    return Vec::new();
+                }
+                if self.no_m {
+                    self.goto(Phase::M1Start);
+                    // 下一帧 M1Start 再发 Confirm（stage 首帧 = 1）。
+                    return Vec::new();
+                }
+                if !self.m_pressed {
+                    self.m_pressed = true;
+                    self.goto(Phase::MLoaded);
+                    return vec![Cmd::Inject(InputEvent::SlgKey(0x4D))];
+                }
+                Vec::new()
+            }
+            Phase::MLoaded => {
+                if !o.slg_present || !o.awaiting {
+                    return vec![Cmd::Fail(format!(
+                        "按 M 后 SLG 不在等待态（slg={} awaiting={} preview={}）",
+                        o.slg_present, o.awaiting, o.preview_loaded
+                    ))];
+                }
+                if !o.preview_loaded {
+                    if self.phase_frames > 120 {
+                        return vec![Cmd::Fail(
+                            "按 M 后 120 帧内没有装载预览（preview_loaded 恒 false）".to_owned(),
+                        )];
+                    }
+                    return Vec::new();
+                }
+                if self.phase_frames >= M_SETTLE_FRAMES {
+                    if let Some(c) = self.shot("02_m_loaded") {
+                        return vec![c];
+                    }
+                    self.goto(Phase::PreviewRunning);
+                    return vec![Cmd::Inject(InputEvent::Confirm)];
+                }
+                Vec::new()
+            }
+            Phase::PreviewRunning => {
+                if !o.slg_present {
+                    return vec![Cmd::Fail("预览中 SLG 突然出栈".to_owned())];
+                }
+                if let Some(n) = self.interrupt_frames {
+                    if self.phase_frames >= n {
+                        let mut out = Vec::new();
+                        if let Some(c) = self.shot("04_preview_interrupted") {
+                            out.push(c);
+                        }
+                        out.push(Cmd::Inject(InputEvent::SlgKey(0x08)));
+                        self.goto(Phase::PreviewReturn);
+                        return out;
+                    }
+                }
+                if o.preview_finished {
+                    self.finished_seen = true;
+                    self.goto(Phase::PreviewReturn);
+                    return self.shot("05_preview_finished").into_iter().collect();
+                }
+                // MU201 击毁帧：先把「目标真的没了」钉进证据链，再看结束图。
+                if !self.kill_shot_done && !o.mu201_alive && o.mu201_hp <= 0 {
+                    self.kill_shot_done = true;
+                    if let Some(c) = self.shot("04_preview_kill") {
+                        return vec![c];
+                    }
+                }
+                if !self.mid_shot_done && o.battle_elapsed >= PREVIEW_MID_AT {
+                    self.mid_shot_done = true;
+                    if let Some(c) = self.shot("03_preview_combat") {
+                        return vec![c];
+                    }
+                }
+                Vec::new()
+            }
+            Phase::PreviewReturn => {
+                if self.phase_frames == 1 && self.finished_seen {
+                    // 自然结束帧：Enter/左键返回 M1 等待（docs/241）。
+                    return vec![Cmd::Inject(InputEvent::Confirm)];
+                }
+                if !o.slg_present {
+                    return vec![Cmd::Fail("预览返回后 SLG 不在屏".to_owned())];
+                }
+                if o.preview_loaded {
+                    if self.phase_frames > 120 {
+                        return vec![Cmd::Fail(
+                            "预览返回后 120 帧内仍在预览态（恢复失败）".to_owned(),
+                        )];
+                    }
+                    return Vec::new();
+                }
+                if !o.awaiting || o.slg_frame != 0 {
+                    if self.phase_frames > 120 {
+                        return vec![Cmd::Fail(format!(
+                            "预览返回后未恢复 M1 等待（awaiting={} frame={}）",
+                            o.awaiting, o.slg_frame
+                        ))];
+                    }
+                    return Vec::new();
+                }
+                if self.phase_frames >= RETURN_SETTLE_FRAMES {
+                    if let Some(c) = self.shot("06_m1_waiting") {
+                        return vec![c];
+                    }
+                    self.goto(Phase::M1Start);
+                }
+                Vec::new()
+            }
+            Phase::M1Start => {
+                // 同一帧里「注入 Confirm + 换到 M1Running」：M1Start 本身没有要等的东西，
+                // 拖到下一帧只会让测试和日志多一个空转步骤（也更容易数错帧）。
+                if self.phase_frames == 1 {
+                    self.goto(Phase::M1Running);
+                    return vec![Cmd::Inject(InputEvent::Confirm)];
+                }
+                self.goto(Phase::M1Running);
+                Vec::new()
+            }
+            Phase::M1Running => {
+                if o.back_to_next_chapter() {
+                    self.goto(Phase::BackToAdv);
+                    return Vec::new();
+                }
+                if !o.slg_present && o.last_code.is_none() {
+                    return vec![Cmd::Fail(
+                        "M1 后 SLG 出栈但没有跳到 0140.scn/IDS0104（未形成 Advance）".to_owned(),
+                    )];
+                }
+                Vec::new()
+            }
+            Phase::BackToAdv => {
+                if self.phase_frames < ADV_AFTER_SHOT_FRAMES {
+                    return Vec::new();
+                }
+                if let Some(c) = self.shot("07_back_to_adv") {
+                    return vec![c];
+                }
+                self.goto(Phase::VerifyDone);
+                Vec::new()
+            }
+            Phase::VerifyDone => {
+                self.done_frames = self.done_frames.saturating_add(1);
+                if self.done_frames >= AFTER_DONE_FRAMES {
+                    self.goto(Phase::Done);
+                    self.finished = true;
+                    return vec![Cmd::Finish];
+                }
+                Vec::new()
+            }
+            Phase::Done => vec![Cmd::Finish],
+        }
+    }
+}
+
+fn phase_name(p: Phase) -> &'static str {
+    match p {
+        Phase::ToSlg => "ToSlg",
+        Phase::SlgWaiting => "SlgWaiting",
+        Phase::MLoaded => "MLoaded",
+        Phase::PreviewRunning => "PreviewRunning",
+        Phase::PreviewReturn => "PreviewReturn",
+        Phase::M1Start => "M1Start",
+        Phase::M1Running => "M1Running",
+        Phase::BackToAdv => "BackToAdv",
+        Phase::VerifyDone => "VerifyDone",
+        Phase::Done => "Done",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 断言台账
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct Checks {
+    items: Vec<(String, bool, String)>,
+}
+
+impl Checks {
+    fn add(&mut self, name: impl Into<String>, pass: bool, detail: impl Into<String>) {
+        let name = name.into();
+        let detail = detail.into();
+        println!(
+            "[adv-slg] {} {}：{}",
+            if pass { "✓" } else { "✗" },
+            name,
+            detail
+        );
+        self.items.push((name, pass, detail));
+    }
+
+    fn failures(&self) -> usize {
+        self.items.iter().filter(|(_, ok, _)| !ok).count()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 运行时
+// ---------------------------------------------------------------------------
+
+/// 进入 SLG 时记下的基线（返回 M1 / 回写断言都用它做差）。
+#[derive(Debug, Clone, Copy)]
+struct Baseline {
+    timer: f32,
+    mu201_hp: i64,
+    mu103_hp: i64,
+    blob19: u32,
+    blob21: u32,
+}
+
+struct Auto {
+    opts: Opts,
+    pilot: Pilot,
+    session: Option<AdvSession>,
+    /// 读档结果：只在 `on_ready` 里被 take 一次（`LoadedSaveGame` 不是 `Copy`，
+    /// 而 `on_ready` 是 `FnMut` 闭包，会被 `resumed` 再调）。
+    pending_save: Option<crate::modes::title::saveload::LoadedSaveGame>,
+    shot_dir: Option<PathBuf>,
+    pending_shot: Option<String>,
+    shots_written: u32,
+    checks: Checks,
+    baseline: Option<Baseline>,
+    failed: Option<String>,
+    exit_now: bool,
+}
+
+impl Auto {
+    fn new(opts: Opts, save: crate::modes::title::saveload::LoadedSaveGame) -> Self {
+        Self {
+            pilot: Pilot::new(&opts),
+            session: None,
+            pending_save: Some(save),
+            shot_dir: crate::modes::shot_dir_from_env(),
+            pending_shot: None,
+            shots_written: 0,
+            checks: Checks::default(),
+            baseline: None,
+            failed: None,
+            exit_now: false,
+            opts,
+        }
+    }
+
+    fn shot_name(&self, tag: &str) -> String {
+        format!("advslg_slot{}_{}.png", self.opts.slot, tag)
+    }
+
+    fn flush_shot(&mut self, renderer: &mut Renderer) {
+        let Some(tag) = self.pending_shot.clone() else {
+            return;
+        };
+        let Some(frame) = renderer.take_capture() else {
+            return;
+        };
+        self.pending_shot = None;
+        self.shots_written += 1;
+        let Some(dir) = self.shot_dir.as_ref() else {
+            return;
+        };
+        let name = self.shot_name(&tag);
+        match crate::modes::save_captured_frame(dir, &name, &frame) {
+            Ok(path) => println!(
+                "[adv-slg] 截图 #{} → {} ({}x{})",
+                self.shots_written,
+                path.display(),
+                frame.width,
+                frame.height
+            ),
+            Err(e) => println!("[adv-slg] 截图写盘失败：{e}"),
+        }
+    }
+
+    fn request_shot(&mut self, renderer: &mut Renderer, tag: &str) {
+        if self.shot_dir.is_none() || self.pending_shot.is_some() {
+            return;
+        }
+        renderer.request_capture();
+        self.pending_shot = Some(tag.to_owned());
+    }
+
+    fn tick_frame(&mut self, dt: f32, renderer: &mut Renderer) -> Vec<SpriteDraw> {
+        self.flush_shot(renderer);
+        if let Some(msg) = self.failed.clone() {
+            println!("[adv-slg] FAIL: {msg}");
+            self.exit_now = true;
+            return Vec::new();
+        }
+        if self.session.is_none() {
+            self.failed = Some("会话未建立".to_owned());
+            self.exit_now = true;
+            return Vec::new();
+        }
+        // ① 用「上一帧结束后的状态」决定本帧注入什么（探针是 `&self`，先取完再可变借用）。
+        let obs = Obs::from_probe(&self.session.as_ref().expect("刚判过 is_some").debug_slg_probe());
+        let cmds = self.pilot.decide(&obs);
+        let mut want_shot: Option<String> = None;
+        {
+            let session = self.session.as_mut().expect("刚判过 is_some");
+            for cmd in cmds {
+                match cmd {
+                    Cmd::Inject(ev) => {
+                        println!(
+                            "[adv-slg] frame={} phase={} 注入 {:?}",
+                            self.pilot.total_frames,
+                            phase_name(self.pilot.phase),
+                            ev
+                        );
+                        session.handle(ev);
+                    }
+                    Cmd::Shot(tag) => want_shot = Some(tag),
+                    Cmd::Fail(msg) => {
+                        self.failed = Some(msg);
+                    }
+                    Cmd::Finish => {
+                        self.exit_now = true;
+                    }
+                }
+            }
+            // ② 真实 dt 推进（与玩家窗口同一条 `AdvScene::tick`；SLG 音效泵已在其 SLG 分支里）。
+            session.tick(dt.max(0.0));
+        }
+        // ③ 渲染（SLG 在屏时 `sprites` 画真实 3D + HUD）。
+        let sprites = self
+            .session
+            .as_mut()
+            .expect("刚判过 is_some")
+            .sprites(renderer);
+        // ④ 截图请求放在渲染之后：capture 本轮 end_frame 的这批 batch。
+        if let Some(tag) = want_shot {
+            self.request_shot(renderer, &tag);
+        }
+        // ⑤ 用 tick 后的最新状态做过检（判定/回写断言都用它）。
+        let after = self.session.as_ref().expect("刚判过 is_some").debug_slg_probe();
+        self.check_after_tick(&after);
+        sprites
+    }
+
+    fn check_after_tick(&mut self, p: &AdvSlgProbe) {
+        // 等待态：进 SLG 后的第一帧就断言「真的在等待、frame=0、表是 mp01_1_1」。
+        if p.slg_present && p.awaiting && self.baseline.is_none() && self.pilot.phase == Phase::SlgWaiting {
+            self.baseline = Some(Baseline {
+                timer: p.timer,
+                mu201_hp: p.mu201.map(|(h, _)| h).unwrap_or(-1),
+                mu103_hp: p.mu103.map(|(h, _)| h).unwrap_or(-1),
+                blob19: p.blob19,
+                blob21: p.blob21,
+            });
+            self.checks.add(
+                "slg_waiting_state",
+                p.slg_frame == 0 && p.awaiting && p.table.contains("mp01_1_1"),
+                format!(
+                    "table={} awaiting={} frame={} timer={:.3}s AW={}/6 EF={}/13 MU201.hp={:?} MU103.hp={:?}",
+                    p.table,
+                    p.awaiting,
+                    p.slg_frame,
+                    p.timer,
+                    p.aw_alive,
+                    p.ef_alive,
+                    p.mu201.map(|(h, _)| h),
+                    p.mu103.map(|(h, _)| h)
+                ),
+            );
+        }
+        // M 装载后：预览已装载、仍等待、仍是 frame 0（不自动开打）。
+        if self.pilot.phase == Phase::MLoaded && !self.has_check("m_loaded_preview") && p.preview_loaded && p.awaiting {
+            self.checks.add(
+                "m_loaded_preview",
+                p.preview_loaded && p.awaiting && p.slg_frame == 0,
+                format!(
+                    "preview_loaded={} awaiting={} frame={} last_code={:?}",
+                    p.preview_loaded, p.awaiting, p.slg_frame, p.last_code
+                ),
+            );
+        }
+        // 预览返回：快照恢复的语义断言（docs/241）。
+        if self.pilot.phase == Phase::PreviewReturn
+            && !p.preview_loaded
+            && p.awaiting
+            && !self.has_check("preview_return_restored")
+        {
+            let base = self.baseline;
+            let (mu201, mu103) = (
+                p.mu201.map(|(h, a)| (h, a)).unwrap_or((-1, false)),
+                p.mu103.map(|(h, a)| (h, a)).unwrap_or((-1, false)),
+            );
+            let ok = mu201.0 == 30000
+                && mu201.0 == base.map(|b| b.mu201_hp).unwrap_or(30000)
+                && mu201.1
+                && mu103.1
+                && mu103.0 == base.map(|b| b.mu103_hp).unwrap_or(30000)
+                && p.last_code.is_none()
+                && p.slg_frame == 0
+                && base.map(|b| (p.timer - b.timer).abs() < 0.5).unwrap_or(true);
+            self.checks.add(
+                "preview_return_restored",
+                ok,
+                format!(
+                    "MU201={}hp alive={}（基线 {:?}）| MU103={}hp alive={}（基线 {:?}）| last_code={:?} | frame={} timer={:.3}s（基线 {:.3}s）",
+                    mu201.0,
+                    mu201.1,
+                    base.map(|b| b.mu201_hp),
+                    mu103.0,
+                    mu103.1,
+                    base.map(|b| b.mu103_hp),
+                    p.last_code,
+                    p.slg_frame,
+                    p.timer,
+                    base.map(|b| b.timer).unwrap_or(f32::NAN)
+                ),
+            );
+        }
+        // M1 结果：全歼 + code=1（观测不到 last_code 时看 EF 存活数为 0）。
+        if self.pilot.phase == Phase::BackToAdv && !self.has_check("m1_advance") {
+            // 判据认**跳转台账**：`[跳转] → IDS0104（0140.scn）` 一旦入账就说明
+            // `\Exit(2)` 快照 → 章节推进这条路走通了。当前 `script` 可能已经继续
+            // 跳到 `9999.scn`（IDS2000 章节转场），所以不能要求它仍叫 0140.scn。
+            let jumped_0104 = p.jumps.iter().any(|j| j.contains("IDS0104"));
+            let ok = jumped_0104;
+            self.checks.add(
+                "m1_advance",
+                ok,
+                format!(
+                    "跳转台账含 IDS0104={jumped_0104}（期望 true）| 当前 script={} | EF存活={} | slg={}",
+                    p.script, p.ef_alive, p.slg_present
+                ),
+            );
+            self.checks.add(
+                "m1_verdict",
+                p.last_code == Some(1) || p.ef_alive == 0,
+                format!(
+                    "last_code={:?}（期望 Some(1)，观测可能在收尾瞬间已被消费）| EF存活={}",
+                    p.last_code, p.ef_alive
+                ),
+            );
+            if let Some(base) = self.baseline {
+                let d19 = p.blob19.wrapping_sub(base.blob19);
+                let d21 = p.blob21.wrapping_sub(base.blob21);
+                self.checks.add(
+                    "victory_writeback",
+                    d19 == 750 && d21 == 6,
+                    format!(
+                        "blob[19] +{d19}（期望 750，{} → {}）| blob[21] +{d21}（期望 6，{} → {}）",
+                        base.blob19, p.blob19, base.blob21, p.blob21
+                    ),
+                );
+            }
+            self.checks.add(
+                "adv_alive_after_slg",
+                !p.adv_ended,
+                format!("adv_ended={} script={} busy={}", p.adv_ended, p.script, p.busy)
+            );
+        }
+    }
+
+    fn has_check(&self, name: &str) -> bool {
+        self.checks.items.iter().any(|(n, _, _)| n == name)
+    }
+
+    fn summary(&self) -> (u32, u32, Option<String>) {
+        let total = self.checks.items.len() as u32;
+        let failed = self.checks.failures() as u32;
+        (total, failed, self.failed.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 入口
+// ---------------------------------------------------------------------------
+
+/// `--debug adv-slg` 的执行体（仅 `debug-tools`）。
+pub(super) fn run(opts: Opts) -> ExitCode {
+    println!("=== [adv-slg] 正常 AdvScene → SLG 无人值守自测（docs/244；仅 debug-tools 自测，不是给玩家用的功能）===");
+    println!(
+        "[adv-slg] 参数：slot={}（ga{:02}.sav）no_m={} interrupt_frames={:?} max_frames={}",
+        opts.slot,
+        opts.slot + 1,
+        opts.no_m,
+        opts.interrupt_frames,
+        opts.max_frames
+    );
+    println!("[adv-slg] 输入全部是进程内 InputEvent（Confirm / SlgKey(0x4D) / SlgKey(0x08)）；不碰 OS 鼠标键盘");
+
+    // 1) 真实存档载入（与标题读档同一条 API）。
+    let dir = default_save_dir();
+    println!("[adv-slg] 存档目录：{}（GA_SAVE_DIR 优先）", dir.display());
+    let loaded = match load_slot(&dir, opts.slot) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[adv-slg] FAIL: 读档失败：{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "[adv-slg] 读档成功：槽 {} · {}（{} B）· 时间 {:?}",
+        loaded.slot + 1,
+        loaded.path.display(),
+        std::fs::metadata(&loaded.path).map(|m| m.len()).unwrap_or(0),
+        loaded.time
+    );
+
+    if opts.no_m {
+        println!("[adv-slg] --no-m：不按 M，直接走默认 M1 占位（对照组路径）");
+    } else {
+        println!("[adv-slg] 默认：SLG 等待态按 M 装载真实战斗预览 → Confirm 开打 → 返回 M1 → 再 Confirm 走默认 M1");
+    }
+
+    let shared: Rc<RefCell<Option<Auto>>> = Rc::new(RefCell::new(None));
+    let ready_shared = Rc::clone(&shared);
+    let frame_shared = Rc::clone(&shared);
+    // 先建 `Auto`（含读档结果），`on_ready` 只做「take 一次 + 起会话」。
+    // 这样 `LoadedSaveGame`（非 `Copy`）不会和 `FnMut` 闭包打架。
+    *shared.borrow_mut() = Some(Auto::new(opts.clone(), loaded));
+
+    let app = App::new("GA - adv-slg 自测（无键鼠注入；Esc/关窗退出）", (640, 480));
+    let exiter = app.exit_handle();
+    let exiter_ready = exiter.clone();
+    let exiter_frame = exiter.clone();
+    let anim = app.animate_handle();
+
+    let app = app.on_ready(Box::new(move |renderer: &mut Renderer| {
+        // `resumed` 可能再来一次（最小化/恢复）：第二次没有存档可 take，直接返回空列表。
+        let mut slot = ready_shared.borrow_mut();
+        if let Some(mut auto) = slot.take() {
+            if let Some(save) = auto.pending_save.take() {
+                match AdvSession::start(
+                    None,
+                    GameMode::Story,
+                    renderer,
+                    exiter_ready.clone(),
+                    // 系统 UI 音效：本自测不需要（也不想多读一份 ga_syssnd.idx）。
+                    None,
+                    Some(save),
+                    // returns_to_title = false → Exit4Policy::CleanExit（GameOver 时干净退出）。
+                    false,
+                    false,
+                ) {
+                    Ok(session) => {
+                        println!(
+                            "[adv-slg] AdvSession::start 成功（真实 AdvScene；含存档续播/var1 首屏）"
+                        );
+                        auto.session = Some(session);
+                    }
+                    Err(e) => {
+                        auto.failed = Some(format!("AdvSession::start 失败：{e}"));
+                        auto.exit_now = true;
+                    }
+                }
+            }
+            *slot = Some(auto);
+        }
+        drop(slot);
+        Vec::new()
+    }));
+
+    let app = app.on_frame(Box::new(move |dt: f32, renderer: &mut Renderer| {
+        // 始终逐帧（真实墙钟 dt）；本自测不需要静止等待。
+        anim.set(true);
+        let mut slot = frame_shared.borrow_mut();
+        let Some(auto) = slot.as_mut() else {
+            return Vec::new();
+        };
+        let sprites = auto.tick_frame(dt, renderer);
+        if auto.exit_now {
+            exiter_frame.request_exit();
+        }
+        sprites
+    }));
+
+    let run_result = app.run();
+    let mut slot = shared.borrow_mut();
+    let Some(auto) = slot.as_mut() else {
+        eprintln!("[adv-slg] FAIL: on_ready 未建立状态");
+        return ExitCode::FAILURE;
+    };
+    if let Some(mut session) = auto.session.take() {
+        session.shutdown_audio();
+    }
+    let (total, failed, fail_msg) = auto.summary();
+    let shots = auto.shots_written;
+    let frames = auto.pilot.total_frames;
+    let phase = auto.pilot.phase;
+    let err = run_result.err();
+
+    println!("[adv-slg] 断言 {}/{} 通过；帧数 {}；截图 {} 张；最终阶段 {:?}", total - failed, total, frames, shots, phase);
+    if let Some(msg) = &fail_msg {
+        println!("[adv-slg] 失败原因：{msg}");
+    }
+    if let Some(e) = &err {
+        println!("[adv-slg] 窗口循环错误：{e}");
+    }
+    if failed > 0 || fail_msg.is_some() || err.is_some() {
+        println!("[adv-slg] FAIL：全链路未通过（exit 1）");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[adv-slg] PASS：真实 AdvScene→SLG→M 预览→返回 M1→默认 M1 Advance→0140.scn 全链路通过（exit 0；仅 debug-tools 自测）"
+    );
+    ExitCode::SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// 单测：状态机推进 + 帮助/解析（不依赖窗口、GPU、存档）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pilot(opts: Opts) -> Pilot {
+        Pilot::new(&opts)
+    }
+
+    fn base_obs() -> Obs {
+        Obs {
+            script: "0130.scn".to_owned(),
+            ..Obs::default()
+        }
+    }
+
+    fn slg_waiting_obs() -> Obs {
+        Obs {
+            slg_present: true,
+            awaiting: true,
+            slg_frame: 0,
+            script: "0130.scn".to_owned(),
+            aw_alive: 6,
+            ef_alive: 13,
+            ..Obs::default()
+        }
+    }
+
+    fn has_inject(cmds: &[Cmd], ev: &InputEvent) -> bool {
+        cmds.iter().any(|c| matches!(c, Cmd::Inject(e) if e == ev))
+    }
+
+    /// 把状态机一路推到 `want` 阶段（或失败），返回期间产生的全部指令。
+    ///
+    /// 为什么不在测试里写死「跑 N 帧」：阶段推进是按观测驱动的，帧数只是上限；
+    /// 写死帧数会让测试在「正好卡在换阶段那一帧」时假红/假绿。
+    fn drive_until(p: &mut Pilot, obs: &Obs, want: Phase, cap: u64) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        for _ in 0..cap {
+            if p.phase == want {
+                return out;
+            }
+            out.extend(p.decide(obs));
+        }
+        assert_eq!(p.phase, want, "在 {cap} 帧内没有推进到 {want:?}");
+        out
+    }
+
+    fn shots_of(cmds: &[Cmd]) -> Vec<String> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                Cmd::Shot(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 第一阶段：ADV 没有 SLG 时按节奏发 Confirm；SLG 一出现就停手并进等待态。
+    #[test]
+    fn to_slg_injects_confirm_then_stops_when_slg_appears() {
+        let mut p = pilot(Opts::default());
+        let mut injected = 0;
+        for _ in 0..ADV_CONFIRM_EVERY * 3 {
+            let cmds = p.decide(&base_obs());
+            if has_inject(&cmds, &InputEvent::Confirm) {
+                injected += 1;
+            }
+        }
+        assert_eq!(injected, 3, "每 {ADV_CONFIRM_EVERY} 帧一次 Confirm");
+        let cmds = p.decide(&slg_waiting_obs());
+        assert!(cmds.is_empty(), "看到 SLG 的那一帧不该再注入 Confirm");
+        assert_eq!(p.phase, Phase::SlgWaiting);
+        // 之后再决定也不会把 Confirm 送进 SLG 等待态
+        for _ in 0..SLG_SETTLE_FRAMES - 1 {
+            let cmds = p.decide(&slg_waiting_obs());
+            assert!(!has_inject(&cmds, &InputEvent::Confirm), "等待态绝不能被 Confirm 开打");
+        }
+    }
+
+    /// 等待态：先拍等待图 → 按 M（**只按一次**）→ 等装载 → 拍装载图 → Enter 开打。
+    #[test]
+    fn waiting_press_m_once_then_confirm_after_loaded() {
+        let mut p = pilot(Opts::default());
+        p.phase = Phase::SlgWaiting;
+        let mut shots = Vec::new();
+        let mut m_presses = 0;
+        let mut confirms_before_loaded = 0;
+        for _ in 0..(SLG_SETTLE_FRAMES + M_SETTLE_FRAMES + 4) {
+            let obs = if p.m_pressed {
+                Obs {
+                    preview_loaded: true,
+                    ..slg_waiting_obs()
+                }
+            } else {
+                slg_waiting_obs()
+            };
+            let cmds = p.decide(&obs);
+            for c in &cmds {
+                if let Cmd::Shot(t) = c {
+                    shots.push(t.clone());
+                }
+                if has_inject(std::slice::from_ref(c), &InputEvent::SlgKey(0x4D)) {
+                    m_presses += 1;
+                }
+                if has_inject(std::slice::from_ref(c), &InputEvent::Confirm) {
+                    if !obs.preview_loaded {
+                        confirms_before_loaded += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(m_presses, 1, "M 键只能按一次");
+        assert_eq!(confirms_before_loaded, 0, "装载前不能 Confirm（否则就是绕过 M 直接默认 M1）");
+        assert!(shots.contains(&"01_slg_waiting".to_owned()), "应拍等待态图：{shots:?}");
+        assert!(shots.contains(&"02_m_loaded".to_owned()), "应拍装载后图：{shots:?}");
+        assert_eq!(p.phase, Phase::PreviewRunning, "装载后按 Enter 进入预览");
+    }
+
+    /// `--no-m`：不按 M，等待态直接 Confirm 进默认 M1（对照路径）。
+    #[test]
+    fn no_m_goes_straight_to_m1_without_pressing_m() {
+        let mut p = pilot(Opts {
+            no_m: true,
+            ..Opts::default()
+        });
+        p.phase = Phase::SlgWaiting;
+        // 等待态 → M1Start：这一段里绝不能出现 M 键
+        let to_m1 = drive_until(&mut p, &slg_waiting_obs(), Phase::M1Start, 200);
+        assert!(
+            !to_m1.iter().any(|c| has_inject(std::slice::from_ref(c), &InputEvent::SlgKey(0x4D))),
+            "--no-m 绝不能按 M"
+        );
+        // M1Start 第一帧注入 Confirm 开打（对照路径的「默认 M1」入口）
+        let first = p.decide(&slg_waiting_obs());
+        assert!(
+            has_inject(&first, &InputEvent::Confirm),
+            "对照路径要在等待态注入 Confirm 开打：{first:?}"
+        );
+        assert_eq!(p.phase, Phase::M1Running);
+    }
+
+    /// 预览自然结束：拍结束图 → Confirm 返回 → 恢复断言窗口 → 拍回 M1 图 → M1。
+    #[test]
+    fn preview_finished_returns_to_m1_then_confirm_runs_m1() {
+        let mut p = pilot(Opts::default());
+        p.phase = Phase::PreviewRunning;
+        let mut shots = Vec::new();
+        let running = Obs {
+            preview_loaded: true,
+            awaiting: false,
+            slg_frame: 500,
+            ..slg_waiting_obs()
+        };
+        // 预览中
+        for _ in 0..30 {
+            for c in p.decide(&running) {
+                if let Cmd::Shot(t) = c {
+                    shots.push(t);
+                }
+            }
+        }
+        // 自然结束
+        let finished = Obs {
+            preview_loaded: true,
+            preview_finished: true,
+            awaiting: false,
+            ..running.clone()
+        };
+        for c in p.decide(&finished) {
+            if let Cmd::Shot(t) = c {
+                shots.push(t);
+            }
+        }
+        assert_eq!(p.phase, Phase::PreviewReturn);
+        assert!(shots.contains(&"05_preview_finished".to_owned()), "{shots:?}");
+        // 返回帧：Confirm
+        let restored = slg_waiting_obs();
+        let mut confirmed = false;
+        // 推到 M1Start 就停手：再往后一帧就会注入 M1 的 Confirm（那是下一步要断言的东西）。
+        for _ in 0..(RETURN_SETTLE_FRAMES + 40) {
+            if p.phase == Phase::M1Start {
+                break;
+            }
+            let cmds = p.decide(&restored);
+            confirmed |= has_inject(&cmds, &InputEvent::Confirm);
+            for c in &cmds {
+                if let Cmd::Shot(t) = c {
+                    shots.push(t.clone());
+                }
+            }
+        }
+        assert!(confirmed, "自然结束后要注入 Confirm 返回 M1 等待");
+        assert!(shots.contains(&"06_m1_waiting".to_owned()), "{shots:?}");
+        assert_eq!(p.phase, Phase::M1Start, "返回帧之后才进 M1Start");
+        // M1：同一帧里注入 Confirm 并换到 M1Running（然后跳到 0140 收尾）
+        let m1 = p.decide(&restored);
+        assert!(has_inject(&m1, &InputEvent::Confirm), "{m1:?}");
+        assert_eq!(p.phase, Phase::M1Running);
+        for _ in 0..600 {
+            let _ = p.decide(&Obs {
+                slg_present: true,
+                awaiting: false,
+                last_code: Some(1),
+                ef_alive: 0,
+                script: "0130.scn".to_owned(),
+                ..Obs::default()
+            });
+        }
+        let next = Obs {
+            slg_present: false,
+            script: "0140.scn".to_owned(),
+            jumps_has_0104: true,
+            ..Obs::default()
+        };
+        let cmds = p.decide(&next);
+        assert_eq!(p.phase, Phase::BackToAdv);
+        assert!(has_inject(&cmds, &InputEvent::Confirm) == false);
+        // 等转场淡入 → 拍回 ADV 图 → 收尾
+        for _ in 0..(ADV_AFTER_SHOT_FRAMES + AFTER_DONE_FRAMES + 10) {
+            let _ = p.decide(&next);
+        }
+        assert_eq!(p.phase, Phase::Done);
+    }
+
+    /// 中途 Backspace：预览跑 N 帧后按 0x08 → 直接回 M1 等待（不需要再 Confirm 返回）。
+    #[test]
+    fn interrupt_frames_sends_backspace_and_returns_to_m1() {
+        let mut p = pilot(Opts {
+            interrupt_frames: Some(10),
+            ..Opts::default()
+        });
+        p.phase = Phase::PreviewRunning;
+        let running = Obs {
+            preview_loaded: true,
+            awaiting: false,
+            ..slg_waiting_obs()
+        };
+        let mut backspace_at = None;
+        for i in 1..=20u64 {
+            let cmds = p.decide(&running);
+            if has_inject(&cmds, &InputEvent::SlgKey(0x08)) {
+                backspace_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(backspace_at, Some(10), "应在第 10 帧按 Backspace");
+        assert_eq!(p.phase, Phase::PreviewReturn);
+        assert_eq!(p.pilot_ret_confirm_needed(), false);
+    }
+
+    impl Pilot {
+        /// 测试辅助：Backspace 路径返回时**不需要**再注入 Confirm（已经回到了等待态）。
+        fn pilot_ret_confirm_needed(&self) -> bool {
+            self.finished_seen
+        }
+    }
+
+    /// ADV 演完但没起出 SLG：必须失败，不能静默卡住。
+    #[test]
+    fn adv_end_without_slg_is_a_failure() {
+        let mut p = pilot(Opts::default());
+        let cmds = p.decide(&Obs {
+            adv_ended: true,
+            ..Obs::default()
+        });
+        assert!(matches!(cmds.as_slice(), [Cmd::Fail(_)]), "{cmds:?}");
+    }
+
+    /// 超帧上限必须失败（防挂死）。
+    #[test]
+    fn max_frames_is_a_failure() {
+        let mut p = pilot(Opts {
+            max_frames: 5,
+            ..Opts::default()
+        });
+        let mut last = Vec::new();
+        for _ in 0..6 {
+            last = p.decide(&base_obs());
+        }
+        assert!(matches!(last.as_slice(), [Cmd::Fail(_)]), "{last:?}");
+    }
+
+    /// 阶段图名字唯一、且顺序覆盖「等待/M 装载/预览/结束/回 M1/回 ADV」。
+    #[test]
+    fn shot_tags_cover_the_full_chain() {
+        let mut p = pilot(Opts::default());
+        let mut tags: Vec<String> = Vec::new();
+        let loaded = Obs {
+            preview_loaded: true,
+            ..slg_waiting_obs()
+        };
+        let running = Obs {
+            preview_loaded: true,
+            awaiting: false,
+            battle_elapsed: PREVIEW_MID_AT + 0.1,
+            ..slg_waiting_obs()
+        };
+        let finished = Obs {
+            preview_finished: true,
+            ..running.clone()
+        };
+        let next = Obs {
+            script: "0140.scn".to_owned(),
+            jumps_has_0104: true,
+            ..Obs::default()
+        };
+        // ToSlg → SlgWaiting（喂「SLG 已在屏」的观测，进入等待态不产生指令）
+        tags.extend(shots_of(&drive_until(
+            &mut p,
+            &slg_waiting_obs(),
+            Phase::SlgWaiting,
+            200,
+        )));
+        // SlgWaiting → MLoaded（会拍等待态图 + 按 M）
+        tags.extend(shots_of(&drive_until(&mut p, &slg_waiting_obs(), Phase::MLoaded, 200)));
+        // MLoaded → PreviewRunning（会拍装载后图 + Confirm）
+        tags.extend(shots_of(&drive_until(&mut p, &loaded, Phase::PreviewRunning, 200)));
+        // 预览中 → 中段图
+        tags.extend(shots_of(&p.decide(&running)));
+        // MU201 击毁帧
+        let killed = Obs {
+            mu201_hp: 0,
+            mu201_alive: false,
+            ..running.clone()
+        };
+        tags.extend(shots_of(&p.decide(&killed)));
+        // 自然结束 → PreviewReturn 结束图
+        tags.extend(shots_of(&p.decide(&finished)));
+        assert_eq!(p.phase, Phase::PreviewReturn);
+        // 返回 M1 等待 → 回 M1 图
+        tags.extend(shots_of(&drive_until(&mut p, &slg_waiting_obs(), Phase::M1Start, 300)));
+        // M1Start 注入 → M1Running → 跳到 0140 → BackToAdv
+        let _ = p.decide(&slg_waiting_obs());
+        let _ = p.decide(&slg_waiting_obs());
+        tags.extend(shots_of(&drive_until(&mut p, &next, Phase::BackToAdv, 200)));
+        // BackToAdv：等转场淡入后才拍回 ADV 图
+        tags.extend(shots_of(&drive_until(&mut p, &next, Phase::VerifyDone, 200)));
+        for tag in [
+            "01_slg_waiting",
+            "02_m_loaded",
+            "03_preview_combat",
+            "04_preview_kill",
+            "05_preview_finished",
+            "06_m1_waiting",
+            "07_back_to_adv",
+        ] {
+            assert!(tags.contains(&tag.to_owned()), "缺阶段图 {tag}：{tags:?}");
+        }
+        let mut uniq = tags.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), tags.len(), "同一阶段图不该重复拍：{tags:?}");
+    }
+
+    /// 解析：默认值、`--no-m`、数值校验（坏参数必须报错，不能静默忽略）。
+    #[test]
+    fn parse_defaults_and_validation() {
+        let owned = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            parse(&owned(&[])).expect("默认应当解析成功"),
+            DebugCmd::AdvSlg {
+                slot: 0,
+                no_m: false,
+                interrupt_frames: None,
+                max_frames: DEFAULT_MAX_FRAMES,
+            }
+        );
+        assert_eq!(
+            parse(&owned(&[
+                "--slot",
+                "2",
+                "--no-m",
+                "--interrupt-frames",
+                "300",
+                "--max-frames",
+                "9000",
+            ]))
+            .expect("应当解析成功"),
+            DebugCmd::AdvSlg {
+                slot: 2,
+                no_m: true,
+                interrupt_frames: Some(300),
+                max_frames: 9000,
+            }
+        );
+        assert!(parse(&owned(&["--slot", "12"])).is_err(), "槽越界必须报错");
+        assert!(parse(&owned(&["--slot", "x"])).is_err());
+        assert!(parse(&owned(&["--interrupt-frames", "0"])).is_err());
+        assert!(parse(&owned(&["--max-frames", "0"])).is_err());
+        assert!(parse(&owned(&["--nosuch"])).is_err(), "拼错开关必须报错");
+    }
+
+    /// 帮助节必须登记 `adv-slg`，并标注「仅 debug-tools 自测」+ 明确不使用真实键鼠。
+    #[test]
+    fn help_section_documents_adv_slg_as_debug_only() {
+        let sub = super::super::SUBCOMMANDS
+            .iter()
+            .find(|s| s.name == "adv-slg")
+            .expect("SUBCOMMANDS 应登记 adv-slg");
+        assert!(sub.args.contains("--slot"), "参数摘要应列出 --slot：{}", sub.args);
+        assert!(sub.args.contains("--no-m"));
+        assert!(sub.args.contains("--max-frames"));
+        let text = sub.lines.join("\n");
+        assert!(text.contains("仅 debug-tools"), "必须标明仅调试构建：{text}");
+        assert!(
+            text.contains("不使用真实鼠标") || text.contains("无键鼠"),
+            "必须说明不注入真实输入：{text}"
+        );
+        assert!(text.contains("--no-m"), "必须说明对照路径：{text}");
+    }
+}

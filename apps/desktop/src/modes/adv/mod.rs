@@ -1576,6 +1576,19 @@ struct AdvScene {
     slg: Option<crate::modes::slg::SlgScene>,
     /// 已出栈、等下一次 `sprites()` / `release_gpu()` 释放 GPU 贴图的 SLG。
     slg_gc: Vec<crate::modes::slg::SlgScene>,
+    /// ★ docs/242 §6.1：正常 ADV 驱动 SLG 的**音效泵**（仅 `debug-tools`）。
+    ///
+    /// M 键装载的真实战斗预览（docs/239/241）会往 `SlgScene::sfx_events` 产真实
+    /// WE200/WE202/0x1002 事件；这里是与 `--debug slg` 沙箱之外**唯一**的消费点，
+    /// 每帧 `slg.tick()` 后 `drain_sfx_events()` → 共享 [`crate::audio::slg_sfx::play_sfx_tick`]。
+    ///
+    /// **懒加载**：默认 M1（占位开火）全程零事件 → 事件为空时直接 return，
+    /// 从不构造 `SlgSfx`（不读容器、不建线程、不打印日志）；首次非空事件才 `open()`。
+    /// 音频设备不可用/无后端时 `SlgSfx` 自身只打一次 warning 并静音运行（不 panic）。
+    /// SLG 出栈（[`Self::apply_slg_outcome`]）时置 `None` → `Drop → stop()` 停并 join 线程，
+    /// 不把战斗枪声带进下一章。
+    #[cfg(feature = "debug-tools")]
+    slg_sfx: Option<crate::audio::slg_sfx::SlgSfx>,
     /// ★ `slg_result`（director type 3）的 M1 最小真实数据结算画面（docs/175 §4 / docs/177）：
     /// `#26=ON` 的关卡胜利后进入；`Some` 时独占画面；ESC/点击 → 淡出 → 按 Exit(2) 快照
     /// `w101` 回 ADV 下一章。
@@ -2646,6 +2659,8 @@ impl AdvScene {
             map_gc: Vec::new(),
             slg: None,
             slg_gc: Vec::new(),
+            #[cfg(feature = "debug-tools")]
+            slg_sfx: None,
             slg_result: None,
             slg_result_gc: Vec::new(),
             slg_result_soa: None,
@@ -2810,6 +2825,41 @@ impl AdvScene {
     fn take_sfx(&mut self) -> Option<crate::audio::sys_sfx::SysSfx> {
         self.sfx.take()
     }
+
+    /// docs/242 单测入口：注入一个**假后端**的 SLG 音效播放器（不打开声卡）。
+    ///
+    /// 只能用 `SlgSfx::open_with_backend(...)` 构造（生产 `open()` 会读容器 + 建 waveOut）；
+    /// 测试注入后既能证明「泵真的把事件交给了播放器」（计数），也能证明「无设备时静默降级」。
+    #[cfg(all(test, feature = "debug-tools"))]
+    fn attach_slg_sfx_for_test(&mut self, sfx: crate::audio::slg_sfx::SlgSfx) {
+        self.slg_sfx = Some(sfx);
+    }
+
+    /// docs/242 单测读取入口：当前 SLG 音效播放器（`None` = 从未构造 / 已出栈释放）。
+    #[cfg(all(test, feature = "debug-tools"))]
+    fn slg_sfx_for_test(&self) -> Option<&crate::audio::slg_sfx::SlgSfx> {
+        self.slg_sfx.as_ref()
+    }
+
+    /// docs/242 §5.4/§6.1：SLG 音效泵的**唯一**派发点（正常 ADV 驱动的 M 键真实战斗预览）。
+    ///
+    /// 调用顺序必须是 `slg.tick` → `take_outcome` → `drain_sfx_events` → **本函数** → `apply_slg_outcome`
+    /// （见 [`Self::tick`] 的 SLG 分支）。理由：
+    /// * docs/241 的 `PreviewSnapshot` 会把 `sfx_events` 一起拍快照/恢复；泵不每帧 drain 的话，
+    ///   Backspace 返回后旧事件会被恢复进队列 → 补播上一局枪声；拖到「预览结束才 drain」还会丢最后一帧。
+    /// * `apply_slg_outcome` 要先把 `slg_sfx` 置 `None`（`Drop → stop()` 停并 join），
+    ///   所以事件必须在那之前派发完。
+    ///
+    /// **空事件 = 完全 no-op**：共享入口首行 `is_empty()` 直接 return，不构造 `SlgSfx`
+    ///（不读容器、不建线程、不打印），因此默认 M1（占位开火零事件）行为/日志零变化。
+    #[cfg(feature = "debug-tools")]
+    fn pump_slg_sfx(&mut self, events: &[crate::modes::slg::SlgSfxEvent]) {
+        crate::audio::slg_sfx::play_sfx_tick(&mut self.slg_sfx, events);
+    }
+
+    /// 非 `debug-tools` 构建：`SlgSfxEvent`/`audio::slg_sfx` 都不参与编译，泵是空操作。
+    #[cfg(not(feature = "debug-tools"))]
+    fn pump_slg_sfx<T>(&mut self, _events: &[T]) {}
 
     fn apply_runtime_config(&mut self, settings: &fmt_save::GasSettings) {
         let cfg = RuntimeConfig::from_gas(settings);
@@ -3938,6 +3988,13 @@ impl AdvScene {
         let Some(mut slg) = self.slg.take() else {
             return;
         };
+        // docs/242 §6.1 改 4：SLG 已出栈 → 立即停掉并回收 SLG 音效线程（`Drop → stop()` 置停止标志
+        // 并 join；线程在 ≤1 个缓冲 + 100 ms 淡出后退出），不把预览/战斗枪声带进下一章。
+        // 只在 debug-tools 构建存在（`audio::slg_sfx` 本身是 debug-only 模块）。
+        #[cfg(feature = "debug-tools")]
+        {
+            self.slg_sfx = None;
+        }
         let code = slg.last_code();
         if let Some(w) = slg.victory_write().cloned() {
             // docs/175 §8：victory 回写（M1 最小集合）——记录 [9..11] + blob[19]/[21] + VM rebind。
@@ -4440,11 +4497,12 @@ impl AdvScene {
         //   只推进 SLG；到点 `take_outcome()` → 回写/路由（type 1 / 3 / 17）。
         //   `SlgScene::busy()` 在形成 outcome 后即 false，所以这里**同一帧**必须把 outcome 取走。
         if self.slg.is_some() {
-            let outcome = {
+            let (outcome, events) = {
                 let slg = self.slg.as_mut().expect("刚判过 is_some，这里必有值");
                 slg.tick(dt.max(0.0));
-                slg.take_outcome()
+                (slg.take_outcome(), slg.drain_sfx_events())
             };
+            self.pump_slg_sfx(&events);
             if let Some(out) = outcome {
                 self.apply_slg_outcome(out);
             }
@@ -10565,6 +10623,101 @@ impl AdvSession {
     /// `GamePhase::Adv → Title` 换阶段时由宿主动用（`\Exit(4)` 回标题 / 关窗收尾）。
     pub(crate) fn shutdown_audio(&mut self) {
         self.0.driver.shutdown_audio();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// docs/244：`--debug adv-slg` 的**只读**观测探针
+// ---------------------------------------------------------------------------
+
+/// 一帧的「真实 AdvScene + SLG」只读快照，供 `--debug adv-slg` 的自动驱动状态机判定。
+///
+/// # 为什么放在这里（而不是 debug/advslg.rs）
+///
+/// 这些量全是 `AdvScene` 的**私有字段**（`slg` / `state_ended` / `title_requested`），
+/// `driver` 也是私有。要么把 6 个字段改成 `pub(crate)`（把私有不必要地放大到整棵树），
+/// 要么在**同一个模块里**开一个只读出口 —— 选后者：字段可见性一个都没动，
+/// 且这个出口只有 `debug-tools` 构建才存在（`--no-default-features` 里连类型都没有，
+/// 不占编译产物、不影响默认局）。
+///
+/// # 为什么是「快照」而不是直接暴露引用
+///
+/// 状态机会在**同一帧里**先后读两次（注入前判定 / tick 后过检）。返回自有数据后，
+/// 调用方不必持着 `&AdvScene`，也就不会和 `handle`/`tick` 的可变借用打架。
+#[cfg(feature = "debug-tools")]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct AdvSlgProbe {
+    /// SLG（director type 2）是否在屏。
+    pub slg_present: bool,
+    /// SLG 等待态（`awaiting_order`；冻结在 frame 0，等玩家第一条指令）。
+    pub awaiting: bool,
+    /// SLG 自己跑的帧数（等待态恒 0）。
+    pub slg_frame: u64,
+    /// 真实战斗预览已按 M 装载（`preview=true`；不是 M1 outcome）。
+    pub preview_loaded: bool,
+    /// 预览已自然结束（MU201 击毁 + 击毁爆炸播完）。
+    pub preview_finished: bool,
+    /// 预览/战斗真实经过秒数。
+    pub battle_elapsed: f32,
+    /// 判定 code（1..7；未判定 `None`）。
+    pub last_code: Option<u8>,
+    /// `(我方 AW 存活数, 敌方存活数)`。
+    pub aw_alive: usize,
+    pub ef_alive: usize,
+    /// SLG 表名（`mp01_1_1` 等）。
+    pub table: String,
+    /// SLG 计时剩余秒数。
+    pub timer: f32,
+    /// `MU201` / `MU103` 的 `(hp, alive)`；单位不存在时 `None`。
+    pub mu201: Option<(i64, bool)>,
+    pub mu103: Option<(i64, bool)>,
+    /// 存档镜像 `blob[19]`（胜利回写 +750 的落点）/ `blob[21]`（+6）。
+    pub blob19: u32,
+    pub blob21: u32,
+    /// 当前 ADV 脚本名（`0130.scn` → `0140.scn` 是 M1 Advance 的落点）。
+    pub script: String,
+    /// 驱动层已入账的 `\>` 跳转目标（含 `IDS0104` 即跳到新章）。
+    pub jumps: Vec<String>,
+    /// ADV 脚本已演完 / 已卡住。
+    pub adv_ended: bool,
+    /// ADV 已请求回标题（GameOver 的 `\Exit(4)` 交还宿主）。
+    pub title_requested: bool,
+    /// `AdvScene::busy()`：本帧是否还需要继续逐帧。
+    pub busy: bool,
+}
+
+#[cfg(feature = "debug-tools")]
+impl AdvSession {
+    /// docs/244（仅 `debug-tools`）：取一帧的真实 ADV + SLG 只读观测。
+    ///
+    /// 只读：不解锁、不推进、不改任何状态（`&self`）。
+    pub(crate) fn debug_slg_probe(&self) -> AdvSlgProbe {
+        let scene = &self.0;
+        let slg = scene.slg.as_ref();
+        let mirror = scene.driver.save_mirror();
+        let (aw_alive, ef_alive) = slg.map_or((0, 0), |s| s.living());
+        AdvSlgProbe {
+            slg_present: slg.is_some(),
+            awaiting: slg.is_some_and(|s| s.awaiting_order()),
+            slg_frame: slg.map_or(0, |s| s.frame_count()),
+            preview_loaded: slg.is_some_and(|s| s.preview_demo_enabled()),
+            preview_finished: slg.is_some_and(|s| s.preview_finished()),
+            battle_elapsed: slg.map_or(0.0, |s| s.battle_elapsed()),
+            last_code: slg.and_then(|s| s.last_code()),
+            aw_alive,
+            ef_alive,
+            table: slg.map_or_else(String::new, |s| s.table_name().to_owned()),
+            timer: slg.map_or(0.0, |s| s.timer_remaining()),
+            mu201: slg.and_then(|s| s.unit("MU201")).map(|u| (u.hp, u.alive)),
+            mu103: slg.and_then(|s| s.unit("MU103")).map(|u| (u.hp, u.alive)),
+            blob19: mirror.blob_u32(19),
+            blob21: mirror.blob_u32(21),
+            script: scene.driver.script_name().to_owned(),
+            jumps: scene.driver.jumps().to_vec(),
+            adv_ended: scene.state_ended,
+            title_requested: scene.title_requested,
+            busy: scene.busy(),
+        }
     }
 }
 
@@ -27288,5 +27441,199 @@ mod slg_m1_integration_tests {
         assert!(n > 60, "至少打 1 秒游戏时间，实际 {n} 帧");
         assert!(scene.driver.jumps().iter().any(|j| j == "IDS0104"));
         assert!(scene.slg_result.is_none(), "mp01_1_1 #26=OFF → Advance");
+    }
+
+    // -----------------------------------------------------------------------
+    // docs/242 §7.2：正常 AdvScene 的 SLG 音效泵（方案 S1，仅 debug-tools）
+    // -----------------------------------------------------------------------
+
+    /// 计数假后端（docs/242 §7.2）：不打开 waveOut、不放声，只数 `HitSink::play` 被调次数。
+    #[cfg(feature = "debug-tools")]
+    struct CountingSink(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    #[cfg(feature = "debug-tools")]
+    impl crate::audio::slg_sfx::HitSink for CountingSink {
+        fn play(
+            &self,
+            _sound: &crate::audio::slg_sfx::HitSound,
+            _stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> Result<crate::audio::slg_sfx::HitPlayReport, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::audio::slg_sfx::HitPlayReport::default())
+        }
+    }
+
+    /// docs/242 §7.2-1（回归护栏）：默认 M1（不按 M、不产真实事件）全程 **不构造 `SlgSfx`**。
+    ///
+    /// 证明「懒加载」：构造后、等待态 60 帧、Confirm 后打到 Advance 的每一帧，`slg_sfx` 都是
+    /// `None`（= 不读容器、不建线程、不打 `[SLG-SFX] drain`）；流程/回写仍与
+    /// `exit_2_real_mp01_1_1_plays_to_advance_and_returns_to_next_chapter` 的基线一致。
+    #[cfg(feature = "debug-tools")]
+    #[test]
+    fn adv_slg_sfx_pump_noop_on_default_m1() {
+        let Some(mut scene) = start_exit2_scene(104, 273) else { return };
+        scene.advance();
+        assert!(scene.slg.is_some(), "\\Exit(2) → SlgScene（mp01_1_1）");
+        assert!(scene.slg_sfx_for_test().is_none(), "构造后默认 None（还没见到任何事件）");
+        // 等待态：零输入 60 帧，也不得构造。
+        for _ in 0..60 {
+            scene.tick(1.0 / 60.0);
+        }
+        assert!(scene.slg_sfx_for_test().is_none(), "等待态零事件 → 不得懒建 SlgSfx");
+        assert_eq!(scene.slg.as_ref().unwrap().pending_sfx_event_count_for_test(), 0);
+
+        // 默认 Confirm（不按 M → M1 占位开火，从不 push_sfx_event）打到 Advance。
+        scene.handle(InputEvent::Confirm);
+        let mut n = 0;
+        while scene.slg.is_some() && n < 60 * 120 {
+            scene.tick(1.0 / 60.0);
+            n += 1;
+            assert!(
+                scene.slg_sfx_for_test().is_none(),
+                "默认 M1 第 {n} 帧：零事件 → 泵不得构造 SlgSfx（零音频开销）"
+            );
+            if let Some(slg) = scene.slg.as_ref() {
+                assert_eq!(slg.pending_sfx_event_count_for_test(), 0, "默认 M1 第 {n} 帧队列应恒空");
+            }
+        }
+        assert!(scene.slg.is_none(), "默认 M1 应打完出栈");
+        assert!(scene.slg_sfx_for_test().is_none(), "出栈后仍无 SlgSfx");
+        assert!(scene.driver.jumps().iter().any(|j| j == "IDS0104"), "仍按 w101=104 跳 IDS0104");
+        assert!(scene.slg_result.is_none(), "mp01_1_1 #26=OFF → Advance");
+        assert_eq!(scene.slg_gc.len(), 1, "出栈的 SlgScene 照旧进 gc");
+        assert_eq!(scene.driver.save_mirror().blob_u32(19), 750, "胜利回写仍 750（默认 M1 不变）");
+    }
+
+    /// docs/242 §7.2-2（接线 + 每 tick 取空 + 出栈清理 + 无设备降级）：
+    /// 正常 `AdvScene` 里按 M 装载真实预览 → Confirm 开打 → 真实数据泵出 WE200/WE202 事件 →
+    /// 注入的**假后端**播放器计数 > 0（事件真的被消费并派发）；容器打不开时静音不 panic；
+    /// 每帧 `tick` 之后事件队列必须为空（`PreviewSnapshot` 恢复时不会补播旧事件）；
+    /// Backspace 返回后仍在屏不释放；再 Enter 走默认 M1 到 Advance → `slg_sfx = None`（出栈清理）。
+    #[cfg(feature = "debug-tools")]
+    #[test]
+    fn adv_slg_sfx_pump_consumes_m_preview_events_without_audio_device() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let Some(mut scene) = start_exit2_scene(104, 273) else { return };
+        scene.advance();
+        assert!(scene.slg.is_some());
+        // 注入：容器打不开 + 计数假后端（等价于「无音频设备/坏资源」的生产降级路径，不打开声卡）。
+        let counter = std::sync::Arc::new(AtomicUsize::new(0));
+        let sfx = crate::audio::slg_sfx::SlgSfx::open_with_backend(
+            Err("test: no audio device".into()),
+            std::sync::Arc::new(CountingSink(counter.clone())),
+        );
+        scene.attach_slg_sfx_for_test(sfx);
+        // 等待态按 M：只装载真实预览（WE200+WE202），仍 awaiting_order（不自动开打）。
+        scene.handle(InputEvent::SlgKey(0x4D));
+        let slg = scene.slg.as_ref().unwrap();
+        assert!(slg.awaiting_order(), "M 只装载预览，不得自动开打");
+        assert!(slg.preview_demo_enabled(), "M → preview=true");
+        assert!(slg.debug_m2approach_snapshot().is_some(), "M 应装载 preview");
+        assert_eq!(slg.pending_sfx_event_count_for_test(), 0, "装载本身不产事件");
+        // Confirm → 真实预览开始（不产生 outcome）。
+        scene.handle(InputEvent::Confirm);
+        assert!(!scene.slg.as_ref().unwrap().awaiting_order());
+        assert!(scene.slg.as_ref().unwrap().last_code().is_none());
+        // 推进到预览自然结束（preview_finished；参考 SlgScene 侧同一条预览约 3270 帧 / 54s）。
+        // **每帧**都断言：tick 之后事件队列必须已被泵取空（这是 docs/242 §5.4 的核心约定）。
+        // 预览的 WE200 要在接近目标后才发弹（约 20s+ 游戏时间），所以这里一直跑到结束。
+        let mut total = 0usize;
+        let mut first_fire_frame: Option<usize> = None;
+        while total < 12_000
+            && !scene
+                .slg
+                .as_ref()
+                .is_some_and(|s| s.preview_finished())
+        {
+            scene.tick(1.0 / 60.0);
+            total += 1;
+            if let Some(slg) = scene.slg.as_ref() {
+                assert_eq!(
+                    slg.pending_sfx_event_count_for_test(),
+                    0,
+                    "预览第 {total} 帧 tick 之后队列必须已被泵 drain 空（否则 PreviewSnapshot 会恢复旧事件）"
+                );
+            }
+            if first_fire_frame.is_none()
+                && scene
+                    .slg_sfx_for_test()
+                    .is_some_and(|s| s.we200_fire_counts().0 > 0)
+            {
+                first_fire_frame = Some(total);
+            }
+        }
+        let first_fire_frame = first_fire_frame.expect("预览中应有真实 WE200 开火事件被泵消费");
+        let n = first_fire_frame;
+        let sfx = scene.slg_sfx_for_test().expect("注入的播放器应仍在位");
+        assert!(sfx.we200_fire_counts().0 > 0, "事件 → drain → plan → play_we200_fire（requested>0）");
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            0,
+            "容器/设备不可用 → 后端一次都不被调（静音降级，不 panic）"
+        );
+        assert!(!sfx.diagnostics().is_empty(), "降级有诊断记录");
+        assert!(scene.slg.as_ref().is_some_and(|s| s.preview_finished()), "预览应自然结束（{total} 帧）");
+        assert!(
+            scene.slg.as_mut().unwrap().take_outcome().is_none(),
+            "预览不产生 outcome（不结算原版胜负）"
+        );
+        let we200_fire = scene.slg_sfx_for_test().unwrap().we200_fire_counts().0;
+        let we200_hit = scene.slg_sfx_for_test().unwrap().we200_hit_counts().0;
+        assert_eq!(counter.load(Ordering::SeqCst), 0, "全程未打开设备");
+        // Backspace 返回 M1 等待：Scene 仍在屏 → 播放器仍保留（停/清在出栈才做）。
+        scene.handle(InputEvent::SlgKey(0x08));
+        let slg = scene.slg.as_ref().unwrap();
+        assert!(slg.awaiting_order(), "Backspace → 回 M1 等待");
+        assert_eq!(slg.pending_sfx_event_count_for_test(), 0, "返回后队列为空（快照恢复的是空队列，不补播旧枪声）");
+        assert!(scene.slg_sfx_for_test().is_some(), "仍在屏：播放器保留到出栈");
+        // 再 Enter：走默认 M1 占位打到 Advance → 出栈 → slg_sfx = None（Drop → stop/join）。
+        scene.handle(InputEvent::Confirm);
+        let frames = tick_slg_until_routed(&mut scene);
+        assert!(frames < 60 * 120, "返回后默认 M1 应能打完（实际 {frames} 帧）");
+        assert!(scene.slg.is_none(), "默认 M1 打到出栈");
+        assert!(scene.slg_sfx_for_test().is_none(), "出栈（apply_slg_outcome）后必须释放 SlgSfx");
+        assert!(scene.driver.jumps().iter().any(|j| j == "IDS0104"), "仍走到 IDS0104");
+        assert!(scene.slg_result.is_none());
+        assert_eq!(counter.load(Ordering::SeqCst), 0, "全程假后端未被调（无设备降级）");
+        println!(
+            "[adv-slg-sfx-pump-test] first_fire_frame={n} preview_frames={total} we200_fire={we200_fire} we200_hit={we200_hit} backend_calls={}",
+            counter.load(Ordering::SeqCst)
+        );
+    }
+
+    /// docs/242 §5.4/§6.1（顺序钉死，防回归）：`AdvScene::tick` 的 SLG 分支必须
+    /// `tick → take_outcome → drain_sfx_events → pump_slg_sfx → apply_slg_outcome`。
+    ///
+    /// 源码顺序断言（与 `rat_priority_bands_are_interleaved_with_ui_in_priority_order` 同风格）：
+    /// 若把 pump 挪到 `apply_slg_outcome` 之后（播放器已被 None），或 `drain` 挪到 outcome 之后 /
+    /// 只在某些帧调用，就会破坏 docs/242 §5.4 的「每 tick 取空 + 先派发后停播」约定。
+    #[test]
+    fn adv_slg_tick_branch_orders_tick_outcome_drain_pump_apply() {
+        const SRC: &str = include_str!("mod.rs");
+        let cut = SRC.find("#[cfg(test)]").expect("mod.rs 必须有测试区");
+        let prod = &SRC[..cut];
+        let anchor = prod.find("slg.tick(dt.max(0.0));").expect("SLG tick 分支必须还在");
+        let start = prod[..anchor].rfind("if self.slg.is_some() {").expect("SLG tick 分支的 if");
+        let end = prod[start..]
+            .find("return;\n        }")
+            .map(|i| start + i)
+            .expect("SLG tick 分支的 return");
+        let branch = &prod[start..end];
+        let at = |needle: &str| -> usize {
+            branch
+                .find(needle)
+                .unwrap_or_else(|| panic!("SLG tick 分支缺少 `{needle}`；分支实际内容：\n{branch}"))
+        };
+        let tick = at("slg.tick(dt.max(0.0));");
+        let take = at("slg.take_outcome()");
+        let drain = at("slg.drain_sfx_events()");
+        let pump = at("self.pump_slg_sfx(&events);");
+        let apply = at("self.apply_slg_outcome(out);");
+        assert!(tick < take, "tick 必须先于 take_outcome");
+        assert!(take <= drain, "take_outcome 必须先于 drain_sfx_events");
+        assert!(drain < pump, "drain_sfx_events 必须先于泵派发（同一帧的事件）");
+        assert!(pump < apply, "泵必须在 apply_slg_outcome（会把 slg_sfx 置 None）之前派发");
+        assert_eq!(branch.matches("drain_sfx_events()").count(), 1, "每 tick 恰好 drain 一次（无条件）");
+        assert_eq!(branch.matches("pump_slg_sfx(").count(), 1, "每 tick 恰好 pump 一次");
     }
 }

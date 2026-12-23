@@ -38,6 +38,7 @@ use fmt_slg::{SlgSeTable, SymbolTable};
 use super::gain;
 use super::library::Library;
 use super::player::{self, ChunkSource, PlayOptions};
+use crate::modes::slg::SlgSfxEvent;
 
 /// `SLG_SE.tbl` 在只读容器里的名字。
 pub const SE_TABLE: &str = "SLG_SE.tbl";
@@ -754,6 +755,91 @@ struct RunningHit {
     handle: std::thread::JoinHandle<()>,
 }
 
+/// 一帧真实 SLG 音效事件的归并结果（docs/242 §6.1；`#1=1`：同 id 最多一个活跃实例）。
+///
+/// 由 [`plan_sfx_tick`] 从 [`SlgSfxEvent`] 纯数据归并而来，**不碰音频**：两个宿主
+/// （`--debug slg` 沙箱与正常 `AdvScene` 的 SLG 分支）共用同一份归并/派发实现，
+/// 避免两份 7 臂 match 漂移（docs/242 §6.1 的「为什么抽共享」）。
+///
+/// m2battle 六舰同一 tick 命中会产生 6 条 `BeamHit`，只调一次 [`SlgSfx::play_hit`]；
+/// 六条 `BeamStart` 只调一次 [`SlgSfx::play_start`]（SE20 缺失日志自身只打一次）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SfxTickPlan {
+    pub(crate) hit: bool,
+    pub(crate) start: bool,
+    /// docs/233：本 tick 真实 WE200 FIRE 事件数（每个发弹成功一次）→ `play_we200_fire()` × n。
+    pub(crate) we200_fire: u32,
+    /// docs/233：本 tick 真实 WE200 HIT 事件数（每次命中一次）→ `play_we200_hit()` × n。
+    pub(crate) we200_hit: u32,
+    /// docs/237：本 tick 真实 WE202 LAUNCH 成功数 → `play_we202_fire()` × n（SE49）。
+    pub(crate) we202_fire: u32,
+    /// docs/237：本 tick 真实 WE202 HIT 数 → `play_we202_hit()` × n（SE58）。
+    pub(crate) we202_hit: u32,
+    /// docs/237：本 tick WE202 飞行 SE（SE33）近似请求数 → `play_we202_flying()` × n
+    /// （原版触发点未闭合；发射成功时各入队一次）。
+    pub(crate) we202_fly: u32,
+}
+
+/// 一帧事件 → 归并结果（纯函数；只按事件类型计数，**不**读资源/不碰设备）。
+///
+/// 从 `modes/debug/slg.rs` 原样搬到本模块（docs/242 §6.1 改 1），让正常 `AdvScene`
+/// 的 SLG 分支也能用；debug 沙箱改为调用这里的同名函数，行为/日志零变化。
+pub(crate) fn plan_sfx_tick(events: &[SlgSfxEvent]) -> SfxTickPlan {
+    let mut plan = SfxTickPlan::default();
+    for ev in events {
+        match ev {
+            SlgSfxEvent::BeamStart => plan.start = true,
+            SlgSfxEvent::BeamHit => plan.hit = true,
+            SlgSfxEvent::We200Fire => plan.we200_fire += 1,
+            SlgSfxEvent::We200Hit => plan.we200_hit += 1,
+            SlgSfxEvent::We202Fire => plan.we202_fire += 1,
+            SlgSfxEvent::We202Hit => plan.we202_hit += 1,
+            SlgSfxEvent::We202Fly => plan.we202_fly += 1,
+        }
+    }
+    plan
+}
+
+/// 一帧事件 →（空则直接返回，不构造 `SlgSfx`）→ 打 drain 日志 → 懒建/复用播放器 → 派发。
+///
+/// 两个宿主共用：
+/// * `--debug slg` 沙箱（`Sandbox::drain_sfx_events`，docs/219/233/237）；
+/// * 正常 `AdvScene` 的 SLG 分支（docs/242 §6.1 改 3，M 键真实战斗预览）。
+///
+/// **空事件立即 return**：不构造 `SlgSfx`、不读容器、不建线程、**不打印任何日志**
+/// —— 默认 M1（占位开火从不产生事件）因此零行为/零日志变化。
+///
+/// 非空时打印的那一行 `[SLG-SFX] drain: …` 与 `modes/debug/slg.rs` 的沙箱现状**逐字相同**
+/// （格式、参数顺序、空格都不动；docs/239 的 stdout 基线不受影响），随后按
+/// [`Self::play_plan`] 的固定顺序调用播放接口。
+pub(crate) fn play_sfx_tick(slot: &mut Option<SlgSfx>, events: &[SlgSfxEvent]) {
+    play_sfx_tick_with(slot, events, SlgSfx::open);
+}
+
+/// [`play_sfx_tick`] 的可注入版：`open` 只在**首次非空事件**时被调用一次（懒建）。
+///
+/// 生产调用方用 [`SlgSfx::open`]（读只读容器 + 真实 SE 表）；单测可以用
+/// `|| SlgSfx::open_with_backend(Err(...), 假后端)` 证明「懒建」与「无设备降级」而
+/// **不打开声卡、不放出声**。
+pub(crate) fn play_sfx_tick_with<F: FnOnce() -> SlgSfx>(
+    slot: &mut Option<SlgSfx>,
+    events: &[SlgSfxEvent],
+    open: F,
+) {
+    if events.is_empty() {
+        return;
+    }
+    let plan = plan_sfx_tick(events);
+    let hits = events.iter().filter(|e| **e == SlgSfxEvent::BeamHit).count();
+    let starts = events.iter().filter(|e| **e == SlgSfxEvent::BeamStart).count();
+    println!(
+        "[SLG-SFX] drain: BeamStart×{starts} BeamHit×{hits} → play_start={} play_hit={}（同 id #1=1 合并）；[SLG-WE200-SFX] drain: We200Fire×{} We200Hit×{} → play_we200_fire×{} play_we200_hit×{}（SE38/SE60 #1=2 实例池）；[SLG-WE202-SFX] drain: We202Fire×{} We202Hit×{} We202Fly×{} → play_we202_fire×{} play_we202_hit×{} play_we202_flying×{}（SE49 #1=1 / SE58 #1=2 / SE33 #1=2，独立 voice 池）",
+        plan.start, plan.hit, plan.we200_fire, plan.we200_hit, plan.we200_fire, plan.we200_hit,
+        plan.we202_fire, plan.we202_hit, plan.we202_fly, plan.we202_fire, plan.we202_hit, plan.we202_fly
+    );
+    slot.get_or_insert_with(open).play_plan(&plan);
+}
+
 /// SLG 真实 0x1002 命中音播放器（SE21 / `seb_0711.wav`）。
 ///
 /// 生命周期跟着一个 debug SLG 沙箱（`Sandbox.sfx`）；`Drop` / [`Self::stop`] 停止并
@@ -1342,6 +1428,37 @@ impl SlgSfx {
         self.we200_hit.live()
     }
 
+    /// 按一帧归并结果真正派发（docs/242 §6.1）。
+    ///
+    /// 调用顺序与 `modes/debug/slg.rs` 沙箱原有 `drain_sfx_events` **完全一致**：
+    /// `hit` → `start` → WE200 fire/hit → WE202 fire/hit/fly。
+    /// 同一帧的 `BeamStart`/`BeamHit` 已由 [`plan_sfx_tick`] 合并成 bool（`#1=1`），
+    /// WE200/WE202 按条数循环（`#1=2` 的池/短去重由各 `We200Voice` 自己处理，
+    /// **不要在这里再加去重**，否则与沙箱/原版语义漂移）。
+    pub(crate) fn play_plan(&mut self, plan: &SfxTickPlan) {
+        if plan.hit {
+            self.play_hit();
+        }
+        if plan.start {
+            self.play_start();
+        }
+        for _ in 0..plan.we200_fire {
+            self.play_we200_fire();
+        }
+        for _ in 0..plan.we200_hit {
+            self.play_we200_hit();
+        }
+        for _ in 0..plan.we202_fire {
+            self.play_we202_fire();
+        }
+        for _ in 0..plan.we202_hit {
+            self.play_we202_hit();
+        }
+        for _ in 0..plan.we202_fly {
+            self.play_we202_flying();
+        }
+    }
+
     /// 停止并 `join` 当前命中音线程（退出 / Drop / 场景收尾；幂等）。
     ///
     /// 停止标志已置 → 线程在下一个缓冲边界（≤约 1 个缓冲 + 100 ms 淡出）退出，
@@ -1781,5 +1898,147 @@ mod tests {
         // 坏 RIFF → Err，不伪造样本。
         assert!(decode_hit_wav(&[0u8; 13], "seb_0504.wav").is_err());
         assert!(decode_hit_wav(&[0u8; 13], "seb_0605.wav").is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // docs/242 §7.1：共享 plan / dispatch（debug 沙箱与正常 AdvScene 泵共用）
+    // -----------------------------------------------------------------------
+
+    /// **空事件是彻底 no-op**：不构造 `SlgSfx`（`slot` 仍是 `None`）、不读容器、不建线程。
+    /// 这是「默认 M1 零音频开销」的唯一保证点 —— 只要它成立，默认 0111 行为不可能变化。
+    #[test]
+    fn play_sfx_tick_empty_events_never_constructs_player() {
+        let mut slot: Option<SlgSfx> = None;
+        play_sfx_tick(&mut slot, &[]);
+        assert!(slot.is_none(), "空事件绝不能懒建 SlgSfx（不读容器/不建线程/不打日志）");
+        // 已有播放器时也不得被停掉/重建（只 no-op）。
+        let sink = FakeSink::new(1);
+        let mut slot = Some(sfx_with_fake(Arc::clone(&sink), true));
+        play_sfx_tick(&mut slot, &[]);
+        assert!(slot.is_some());
+        assert_eq!(slot.as_ref().unwrap().counts().0, 0, "空事件不得调 play_hit");
+        assert_eq!(slot.as_ref().unwrap().counts().3, 0, "空事件不得调 play_start");
+        assert_eq!(sink.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// 共享 plan：逐事件类型/槽位生成计数，与 debug 沙箱 `sfx_tick_plan_coalesces_*` 同口径。
+    /// 只依赖事件类型（不碰资源/声卡）。
+    #[test]
+    fn plan_sfx_tick_covers_all_seven_event_kinds() {
+        assert_eq!(plan_sfx_tick(&[]), SfxTickPlan::default(), "空事件 → 全零计划");
+        // 0x1002：同 id #1=1 → bool 合并（多舰同帧只请求一次）。
+        assert_eq!(
+            plan_sfx_tick(&[SlgSfxEvent::BeamStart; 6]),
+            SfxTickPlan { start: true, ..SfxTickPlan::default() },
+            "6×BeamStart → play_start 一次"
+        );
+        assert_eq!(
+            plan_sfx_tick(&[SlgSfxEvent::BeamHit; 6]),
+            SfxTickPlan { hit: true, ..SfxTickPlan::default() },
+            "6×BeamHit → play_hit 一次"
+        );
+        // 单事件逐项（7 个变体全覆盖，含飞行/命中各自独立计数）。
+        let cases = [
+            (SlgSfxEvent::We200Fire, SfxTickPlan { we200_fire: 1, ..SfxTickPlan::default() }),
+            (SlgSfxEvent::We200Hit, SfxTickPlan { we200_hit: 1, ..SfxTickPlan::default() }),
+            (SlgSfxEvent::We202Fire, SfxTickPlan { we202_fire: 1, ..SfxTickPlan::default() }),
+            (SlgSfxEvent::We202Hit, SfxTickPlan { we202_hit: 1, ..SfxTickPlan::default() }),
+            (SlgSfxEvent::We202Fly, SfxTickPlan { we202_fly: 1, ..SfxTickPlan::default() }),
+        ];
+        for (ev, expected) in cases {
+            assert_eq!(plan_sfx_tick(&[ev]), expected, "{ev:?} 的计划");
+        }
+        // 混合帧：WE200 两发 + WE200 三命中 + 0x1002 起手/命中，互不冒充。
+        let mixed = [
+            SlgSfxEvent::BeamStart,
+            SlgSfxEvent::We200Fire,
+            SlgSfxEvent::We200Fire,
+            SlgSfxEvent::BeamHit,
+            SlgSfxEvent::We200Hit,
+            SlgSfxEvent::We200Hit,
+            SlgSfxEvent::We200Hit,
+            SlgSfxEvent::We202Fire,
+            SlgSfxEvent::We202Hit,
+            SlgSfxEvent::We202Fly,
+        ];
+        assert_eq!(
+            plan_sfx_tick(&mixed),
+            SfxTickPlan {
+                hit: true,
+                start: true,
+                we200_fire: 2,
+                we200_hit: 3,
+                we202_fire: 1,
+                we202_hit: 1,
+                we202_fly: 1,
+            }
+        );
+    }
+
+    /// `SlgSfx::play_plan` 的调用顺序与 debug 沙箱原内联实现一致：
+    /// `hit` → `start` → WE200 fire → WE200 hit → WE202 fire → WE202 hit → WE202 fly。
+    ///
+    /// 用假后端 + 直接读各池的 `requested` 计数证明「计划里的 n 就是请求了 n 次」；
+    /// 不打开声卡、不依赖资源。
+    #[test]
+    fn play_plan_dispatches_each_kind_with_plan_counts() {
+        let _guard = crate::audio::TEST_AUDIO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sink = FakeSink::new(1);
+        let mut sfx = sfx_with_fake(Arc::clone(&sink), true);
+        // 全零计划：一个接口都不调（不打印、不起线程）。
+        sfx.play_plan(&SfxTickPlan::default());
+        assert_eq!(sfx.counts().0, 0);
+        assert_eq!(sfx.counts().3, 0);
+        assert_eq!(sfx.we200_fire_counts().0, 0);
+        assert_eq!(sink.calls.load(Ordering::SeqCst), 0);
+        // 单帧混合计划：每类按计数字段请求对应次数（voices 自己的去重/池上限另算 requested）。
+        sfx.play_plan(&SfxTickPlan {
+            hit: true,
+            start: true,
+            we200_fire: 2,
+            we200_hit: 3,
+            we202_fire: 1,
+            we202_hit: 1,
+            we202_fly: 1,
+        });
+        assert_eq!(sfx.counts().0, 1, "hit → play_hit 一次");
+        assert_eq!(sfx.counts().3, 1, "start → play_start 一次");
+        assert_eq!(sfx.we200_fire_counts().0, 2, "we200_fire=2 → play_we200_fire×2");
+        assert_eq!(sfx.we200_hit_counts().0, 3, "we200_hit=3 → play_we200_hit×3");
+        assert_eq!(sfx.we202_fire_counts().0, 1);
+        assert_eq!(sfx.we202_hit_counts().0, 1);
+        assert_eq!(sfx.we202_flying_counts().0, 1);
+        sfx.stop();
+    }
+
+    /// 共享入口的非空路径：懒建播放器 + 派发（后端坏 → 静默降级，不 panic）。
+    /// 这里用 `open_with_backend(Err(容器))`：WE200/WE202 声音不可用 → 只计数跳过；
+    /// 证明「无设备/坏资源时泵仍然跑完、不 panic」。
+    #[test]
+    fn play_sfx_tick_nonempty_lazily_opens_and_degrades_without_device() {
+        let _guard = crate::audio::TEST_AUDIO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sink = FakeSink::new(1);
+        let mut slot: Option<SlgSfx> = None;
+        // 首次非空事件 → 走可注入的 `open`（生产是 `SlgSfx::open`；这里用「容器打不开」
+        // 的构造器，与生产无设备降级路径完全一致，且不依赖资源目录）。
+        let sink_for_open = Arc::clone(&sink);
+        play_sfx_tick_with(&mut slot, &[SlgSfxEvent::We200Fire, SlgSfxEvent::BeamHit], || {
+            SlgSfx::open_with_backend(
+                Err("测试用：没有容器".to_owned()),
+                sink_for_open as Arc<dyn HitSink>,
+            )
+        });
+        let sfx = slot.as_ref().expect("非空事件后播放器应被懒建");
+        assert_eq!(sfx.we200_fire_counts().0, 1, "事件被消费 → plan → play_we200_fire");
+        assert_eq!(sfx.counts().0, 1, "BeamHit → play_hit");
+        assert!(!sfx.diagnostics().is_empty(), "容器打不开 → 有诊断，未 panic");
+        assert_eq!(sink.calls.load(Ordering::SeqCst), 0, "声音不可用 → 后端一次都不被调");
+        // 已有播放器时，`open` 闭包绝不能再被调用（懒建只发生一次）。
+        play_sfx_tick_with(&mut slot, &[SlgSfxEvent::We202Fire], || {
+            panic!("已有播放器时不得重新 open")
+        });
+        assert_eq!(slot.as_ref().unwrap().we202_fire_counts().0, 1);
+        // 非空 → 不 panic，且事件真的到达播放器（计数可观察）。
+        slot = None;
     }
 }

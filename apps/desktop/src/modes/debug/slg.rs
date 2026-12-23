@@ -30,9 +30,9 @@ use rt_gfx::{App, InputEvent, Renderer, SpriteDraw};
 
 use super::{scan, value, DebugCmd};
 use crate::assets_source::Assets;
-use crate::audio::slg_sfx::SlgSfx;
+use crate::audio::slg_sfx::{play_sfx_tick, SlgSfx};
 use crate::modes::slg::{
-    M2ApproachSnapshot, SlgOutcome, SlgResultSoa, SlgScene, SlgSfxEvent,
+    M2ApproachSnapshot, SlgOutcome, SlgResultSoa, SlgScene,
     M2APPROACH_WE200_FIRE_SHOT_DELAY, M2APPROACH_WE200_HIT_SHOT_DELAY,
     M2HEAVY_WE202_FIRE_SHOT_DELAY, M2HEAVY_WE202_FLIGHT_SHOT_DELAY, M2HEAVY_WE202_HIT_SHOT_DELAY,
 };
@@ -1103,43 +1103,6 @@ enum Phase {
     Done,
 }
 
-/// 一帧真实 0x1002 音效事件的归并结果（#1=1：同 id 最多一个活跃实例）。
-///
-/// m2battle 六舰同一 tick 命中会产生 6 条 `BeamHit`，沙箱只调一次 `play_hit()`；
-/// 六条 `BeamStart` 只调一次 `play_start()`（SE20 缺失日志自身只打一次）。
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct SfxTickPlan {
-    hit: bool,
-    start: bool,
-    /// docs/233：本 tick 真实 WE200 FIRE 事件数（每个发弹成功一次）→ `play_we200_fire()` × n。
-    we200_fire: u32,
-    /// docs/233：本 tick 真实 WE200 HIT 事件数（每次命中一次）→ `play_we200_hit()` × n。
-    we200_hit: u32,
-    /// docs/237：本 tick 真实 WE202 LAUNCH 成功数 → `play_we202_fire()` × n（SE49）。
-    we202_fire: u32,
-    /// docs/237：本 tick 真实 WE202 HIT 数 → `play_we202_hit()` × n（SE58）。
-    we202_hit: u32,
-    /// docs/237：本 tick WE202 飞行 SE（SE33）近似请求数 → `play_we202_flying()` × n
-    /// （原版触发点未闭合；发射成功时各入队一次）。
-    we202_fly: u32,
-}
-
-fn plan_sfx_tick(events: &[SlgSfxEvent]) -> SfxTickPlan {
-    let mut plan = SfxTickPlan::default();
-    for ev in events {
-        match ev {
-            SlgSfxEvent::BeamStart => plan.start = true,
-            SlgSfxEvent::BeamHit => plan.hit = true,
-            SlgSfxEvent::We200Fire => plan.we200_fire += 1,
-            SlgSfxEvent::We200Hit => plan.we200_hit += 1,
-            SlgSfxEvent::We202Fire => plan.we202_fire += 1,
-            SlgSfxEvent::We202Hit => plan.we202_hit += 1,
-            SlgSfxEvent::We202Fly => plan.we202_fly += 1,
-        }
-    }
-    plan
-}
-
 struct Sandbox {
     assets: Option<Assets>,
     payload: u16,
@@ -1341,39 +1304,10 @@ impl Sandbox {
             return;
         };
         let events = scene.drain_sfx_events();
-        if events.is_empty() {
-            return;
-        }
-        let plan = plan_sfx_tick(&events);
-        let hits = events.iter().filter(|e| **e == SlgSfxEvent::BeamHit).count();
-        let starts = events.iter().filter(|e| **e == SlgSfxEvent::BeamStart).count();
-        println!(
-            "[SLG-SFX] drain: BeamStart×{starts} BeamHit×{hits} → play_start={} play_hit={}（同 id #1=1 合并）；[SLG-WE200-SFX] drain: We200Fire×{} We200Hit×{} → play_we200_fire×{} play_we200_hit×{}（SE38/SE60 #1=2 实例池）；[SLG-WE202-SFX] drain: We202Fire×{} We202Hit×{} We202Fly×{} → play_we202_fire×{} play_we202_hit×{} play_we202_flying×{}（SE49 #1=1 / SE58 #1=2 / SE33 #1=2，独立 voice 池）",
-            plan.start, plan.hit, plan.we200_fire, plan.we200_hit, plan.we200_fire, plan.we200_hit,
-            plan.we202_fire, plan.we202_hit, plan.we202_fly, plan.we202_fire, plan.we202_hit, plan.we202_fly
-        );
-        let sfx = self.sfx.get_or_insert_with(SlgSfx::open);
-        if plan.hit {
-            sfx.play_hit();
-        }
-        if plan.start {
-            sfx.play_start();
-        }
-        for _ in 0..plan.we200_fire {
-            sfx.play_we200_fire();
-        }
-        for _ in 0..plan.we200_hit {
-            sfx.play_we200_hit();
-        }
-        for _ in 0..plan.we202_fire {
-            sfx.play_we202_fire();
-        }
-        for _ in 0..plan.we202_hit {
-            sfx.play_we202_hit();
-        }
-        for _ in 0..plan.we202_fly {
-            sfx.play_we202_flying();
-        }
+        // docs/242 §6.1：归并 + 日志 + 懒建播放器 + 派发全部走 `audio::slg_sfx` 的共享入口
+        //（正常 AdvScene 的 SLG 分支用同一个函数，避免两份 7 臂 match 漂移）。
+        // 空事件 → 内部立即 return：不构造 SlgSfx、不打印、不建线程（行为与旧内联版逐字一致）。
+        play_sfx_tick(&mut self.sfx, &events);
     }
 
     /// 停止并回收仍在播的命中音（退出 / 收尾 / Drop；幂等）。
@@ -2389,6 +2323,10 @@ fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u6
 #[cfg(test)]
 mod tests {
     use super::*;
+    // docs/242 §6.1：`SfxTickPlan` / `plan_sfx_tick` 已搬到 `audio::slg_sfx`（与正常
+    // AdvScene 的泵共用同一份实现）。本文件的断言内容一字未改，只补 import。
+    use crate::audio::slg_sfx::{plan_sfx_tick, SfxTickPlan};
+    use crate::modes::slg::SlgSfxEvent;
 
     #[test]
     fn payload_parses_hex_with_or_without_prefix() {

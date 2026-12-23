@@ -63,6 +63,7 @@
 //! * `--adv` 等游戏入口（不是调试功能，不在这里）
 
 mod advrun;
+mod advslg;
 mod d3;
 mod dump_window;
 mod headless;
@@ -242,6 +243,25 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
         ],
     },
     Subcommand {
+        name: "adv-slg",
+        aliases: &[],
+        args: "[--slot N] [--no-m] [--interrupt-frames N] [--max-frames N]",
+        lines: &[
+            "仅 debug-tools 自测（不是给玩家用的功能）：无人值守跑「真实存档 → 正常 AdvScene → SLG → M 键真实战斗预览 → 返回 M1 → 默认 M1 Advance」全链路",
+            "  **不使用真实鼠标/键盘**：没有任何 SetCursorPos / mouse_event / keybd_event / PostMessage；",
+            "  所有输入都是进程内 InputEvent（Confirm / SlgKey(0x4D) M / SlgKey(0x08) Backspace）直接交给真实 AdvSession::handle",
+            "  --slot N           真实存档槽（0 = ga01.sav；读档走 SlotTable/load_slot，与标题读档同一条 API；尊重 GA_SAVE_DIR）",
+            "  --no-m             对照路径：SLG 等待态不按 M，直接 Confirm 走默认 M1（用于核对回写/跳章，截图哈希与沙箱不同属正常）",
+            "  --interrupt-frames N  预览跑 N 帧后按 Backspace 中途返回 M1（不跑完整个预览；默认跑完直至 preview_finished）",
+            "  --max-frames N     渲染帧上限（默认 20000；超时退出码 1）",
+            "  阶段日志：[adv-slg] 阶段名 + 注入事件 + 断言摘要；退出码 0 = 全链路通过，非 0 = 失败并打印原因",
+            "  截图（需 GA_SHOT_DIR）：advslg_slotN_01_slg_waiting / 02_m_loaded / 03_preview_combat / 04_preview_kill /",
+            "    05_preview_finished / 06_m1_waiting / 07_back_to_adv（--interrupt-frames 时第 4 张改为 04_preview_interrupted）",
+            "  例：GA_SHOT_DIR=target/advslg target/release/desktop.exe --debug adv-slg",
+            "  ⚠ 仍只用 MU101↔MU201 单舰子集（docs/241 边界）；正常存档带机师成长，数值与 --debug slg 沙箱不同，不要对齐沙箱哈希",
+        ],
+    },
+    Subcommand {
         name: "3d",
         aliases: &[],
         args: "[--unit MU100 | --units A,B | --all] [--payload 0x0111|0x0121] [--camera debug|real] [--eye dx,dy,dz] [--dist D] [--lod N] [--matrix unit|au] [--model-scale S]",
@@ -344,6 +364,18 @@ pub(crate) enum DebugCmd {
         model_scale: f32,
         camera: String,
     },
+    /// `--debug adv-slg`（docs/244）：正常 AdvScene 驱动的 SLG 全链路无人值守自测。
+    ///
+    /// 见 [`advslg`] 的模块文档（为什么不是 `--debug slg` 的独立沙箱、为什么不碰真实键鼠）。
+    AdvSlg {
+        /// 存档槽（0 = `ga01.sav`）。
+        slot: usize,
+        /// `--no-m`：不按 M，验证默认 M1 直通的对照路径。
+        no_m: bool,
+        /// `Some(n)`：预览 n 帧后 Backspace 中途返回。
+        interrupt_frames: Option<u64>,
+        max_frames: u64,
+    },
 }
 
 impl DebugCmd {
@@ -373,6 +405,7 @@ impl DebugCmd {
             "play-audio" => play_audio::parse(rest),
             "slg" => slg::parse(rest),
             "3d" => d3::parse(rest),
+            "adv-slg" => advslg::parse(rest),
             other => Err(usage_error(&format!("未知的调试子命令 {other:?}"))),
         }
     }
@@ -439,6 +472,17 @@ pub(crate) fn run(cmd: DebugCmd) -> ExitCode {
                 "real" => d3::CameraMode::Real,
                 _ => d3::CameraMode::Debug,
             },
+        }),
+        DebugCmd::AdvSlg {
+            slot,
+            no_m,
+            interrupt_frames,
+            max_frames,
+        } => advslg::run(advslg::Opts {
+            slot,
+            no_m,
+            interrupt_frames,
+            max_frames,
         }),
     }
 }
