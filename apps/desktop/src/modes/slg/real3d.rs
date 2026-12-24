@@ -2129,7 +2129,10 @@ fn parse_triple(raw: &str, what: &str) -> Result<[f32; 3], String> {
 }
 
 /// 解析 `.x` 字节为「大写帧名 → 16 个行主序世界矩阵数」。
-fn frames_from_bytes(bytes: &[u8], name: &str) -> Result<HashMap<String, [f32; 16]>, String> {
+///
+/// docs/254：`pub(super)` 让 `scene.rs` 的默认可玩流程接近步（`slg-real`）能读同一份 au 帧
+/// 真值而不必加载整个 3D（无 GPU/无窗口也能跑，单测可覆盖）。
+pub(super) fn frames_from_bytes(bytes: &[u8], name: &str) -> Result<HashMap<String, [f32; 16]>, String> {
     let file = fmt_x::parse_xof(&bytes).map_err(|e| format!("解析 {name} 失败：{e}"))?;
     let worlds = fmt_x::extract_frame_worlds(&file).map_err(|e| format!("提取 {name} 帧矩阵失败：{e}"))?;
     Ok(worlds
@@ -4996,10 +4999,15 @@ impl SlgReal3d {
         (rig.yaw, rig.pitch, rig.dist, rig.target)
     }
 
-    /// 仅 `--cam-script m2approach`（debug-tools）：读某个单位 3D 实例当前世界矩阵（行主序 16 float）。
+    /// 读某个单位 3D 实例当前世界矩阵（行主序 16 float）。
+    ///
+    /// 门：docs/254 收窄到 `slg-real`（`debug-tools` ⇒ `slg-real`）。默认可玩流程的
+    /// MU101→MU201 接近步（`scene.rs::m1_real_approach_step`）把移动结果写回 3D 实例、
+    /// 让真实 3D 渲染看到 MU101 机动，所以规则层（`slg-real`）就需要这两个访问器；
+    /// 其余 debug 夹具（相机/包围球/预览快照）仍在 `debug-tools` 门里。
     /// 0x0111 的实例来自 au 帧（`GA002`/`ENEMY01`）——也就是原版 `CUnit` 出生世界矩阵的真源
     /// （docs/179：`+4` 显示名命中 au 帧时不用 `#105` 兜底矩阵）；移动子集从它取初始 P/朝向。
-    #[cfg(feature = "debug-tools")]
+    #[cfg(feature = "slg-real")]
     pub(super) fn debug_unit_world_rows(&self, unit_id: &str) -> Option<[f32; 16]> {
         let i = self
             .instances
@@ -5014,10 +5022,12 @@ impl SlgReal3d {
         Some(out)
     }
 
-    /// 仅 `--cam-script m2approach`（debug-tools）：把单位的 3D 世界矩阵写成
+    /// 把单位的 3D 世界矩阵写成
+    ///
+    /// 门：docs/254 收窄到 `slg-real`（同 [`Self::debug_unit_world_rows`]）。
     /// `rows[0..3] = rot（前三行 3×3，第 4 列 0）`、`rows[3] = [pos, 1]`（单位置入）。
     /// `rot` 来自移动子集旋转后的朝向矩阵（与 `M1Unit` 同步）。返回 false = 找不到实例。
-    #[cfg(feature = "debug-tools")]
+    #[cfg(feature = "slg-real")]
     pub(super) fn debug_set_unit_world(
         &mut self,
         unit_id: &str,

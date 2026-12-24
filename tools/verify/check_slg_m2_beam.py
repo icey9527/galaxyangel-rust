@@ -125,7 +125,7 @@ def main() -> int:
     expect_hash(h, "slg_0111_05_finished.png", "D97D923838F6595C")
 
     # ---------- 2) 默认 0111 ----------
-    print("\n[2/3] 默认 0111（--expect advance；MU101 出生距离 >10000 零输出）")
+    print("\n[2/3] 默认 0111（--expect advance；docs/254 起 MU101 走真实 0x1002）")
     rc, log, h = run_case(
         "default",
         ["--debug", "slg", "--payload", "0x0111", "--auto", "confirm", "--expect", "advance"],
@@ -133,12 +133,35 @@ def main() -> int:
     must(rc == 0, f"默认 0111 退出码={rc}（期望 0）")
     must("PASS outcome=Some(Advance)" in log, "默认 0111 PASS outcome=Advance")
     must("判定 code=1" in log, "默认 0111 判定 code=1（全歼 EF）")
-    must("[M2-0x1002" not in log, "默认 0111 日志无 [M2-0x1002]（零输出）")
+    # docs/254 路线 A′：默认局 MU101 真的机动到 MU201 射程内并用真实 0x1002 打死它。
+    # 旧断言「日志无 [M2-0x1002]（零输出）」记录的是**旧缺陷**（主角舰全程零输出）；
+    # 这里按新真值换成**更严格的逐条精确断言**（不是放宽：0 条 → 精确 2 发命中且数值全钉）。
+    must("[SLG-REAL] 默认可玩流程真实对已接通" in log, "默认 0111 真实对已接通（MU101→MU201）")
+    must("初始距离 19043" in log, "坐标桥：初始距离 19043（au 真值，不是地图 #105 坐标）")
+    must(
+        "[M2-0x1002 t=25.29s] MU101 光束槽0发射" in log,
+        "槽0 发射 @t=25.29s（距离 3993.0 ∈ (1000,4000)）",
+    )
+    must("停止推进并冻结位姿" in log, "进入真实距离门后停止推进（不撞上去）")
+    must(
+        "MU101 光束槽0命中 MU201" in log and "HP 30000→16001，伤害 13999" in log,
+        "槽0 命中：MU201 30000→16001，真实伤害 13999",
+    )
+    must(
+        "MU101 光束槽1命中 MU201" in log and "HP 16001→0，伤害 16001" in log,
+        "槽1 命中：MU201 16001→0，真实伤害 16001（击毁）",
+    )
+    # 反向：真实对只有 MU101 一条 —— 其余 17 单位不得产生任何光束日志。
+    must(
+        log.count("[M2-0x1002") == 6,
+        f"真实对只有 MU101 一条：光束日志恰 6 行，实际 {log.count('[M2-0x1002')} 行",
+    )
     expect_hash(h, "slg_0111_01_waiting.png", "E66A19EBB786A1DA")
-    expect_hash(h, "slg_0111_02_after_command.png", "458F308AF2D39BD8")
+    expect_hash(h, "slg_0111_02_after_command.png", "62D46DAD91007D16")
     # docs/202：默认局 mid（AW4/6）槽0..2 低血/阵亡 → _2 红；verdict（AW3/6）槽0..2 红、槽3..5 蓝。
-    expect_hash(h, "slg_0111_03_mid.png", "3BA4AE06A46788A9")
-    expect_hash(h, "slg_0111_04_verdict.png", "8142111D2AAD7B32")
+    # docs/254 起：MU101 会机动并开火，战斗 13.51s → 29.32s，故 mid/verdict 必然变（口径变更）。
+    expect_hash(h, "slg_0111_03_mid.png", "C195789FE8361E55")
+    expect_hash(h, "slg_0111_04_verdict.png", "02A0DFC57496F0A6")
 
     # ---------- 3) 0121 result ----------
     print("\n[3/3] 0121 result 回归")

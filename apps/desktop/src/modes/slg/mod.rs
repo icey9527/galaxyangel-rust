@@ -18,8 +18,14 @@
 #![allow(dead_code)]
 
 mod hud;
-/// docs/227 §1–2：无避碰单舰真实移动子集（仅 debug-tools 的 `--cam-script m2approach`）。
-#[cfg(feature = "debug-tools")]
+/// docs/227 §1–2：无避碰单舰真实移动子集。
+///
+/// docs/254：门从 `debug-tools` 收窄到 **`slg-real`** —— 这一层是**纯规则/纯计算**
+/// （`489E50` 三状态机 + `47DBB0` 转向油门 + `47EAA0` 宏观步 + `455C20` 位移），
+/// 默认构建（`debug-tools` ⇒ `slg-real`）逐字不变；`--no-default-features` 构建里
+/// 它仍然不存在（发布版不带真实规则）。默认可玩流程的 MU101→MU201 接近步
+/// （`scene.rs::m1_real_approach_step`）用它，`--cam-script m2approach` 也用它。
+#[cfg(feature = "slg-real")]
 #[path = "move.rs"]
 mod r#move;
 /// docs/230 §1：WE200 普通武器火控候选子集（仅 debug-tools 的 `--cam-script m2approach`）。

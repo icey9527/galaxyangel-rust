@@ -27576,11 +27576,20 @@ mod slg_m1_integration_tests {
         }
     }
 
-    /// docs/242 §7.2-1（回归护栏）：默认 M1（不按 M、不产真实事件）全程 **不构造 `SlgSfx`**。
+    /// docs/242 §7.2-1（回归护栏）+ docs/254 口径变更：默认 0x0111 的音效事件。
     ///
-    /// 证明「懒加载」：构造后、等待态 60 帧、Confirm 后打到 Advance 的每一帧，`slg_sfx` 都是
-    /// `None`（= 不读容器、不建线程、不打 `[SLG-SFX] drain`）；流程/回写仍与
-    /// `exit_2_real_mp01_1_1_plays_to_advance_and_returns_to_next_chapter` 的基线一致。
+    /// ## 口径为什么从「全程 0 事件」变成「恰好 4 个、位置固定」
+    ///
+    /// docs/254（路线 A′）之后，**默认可玩流程**的 MU101↔MU201 这一对走真实规则：
+    /// MU101 用真实移动子集飞到射程门内，再用未门控的真实 0x1002 槽 0/1 打死 MU201。
+    /// 因此默认 0111 会产生 2×`BeamStart` + 2×`BeamHit`（实测 t≈25.31 / 26.32 / 28.31 / 29.32s）。
+    /// **白名单之外的关卡（如 0x0121）仍然全程 0 事件**（真实接近步按 payload 收窄）。
+    ///
+    /// 这个变更**不是**放宽判据 —— 断言从「集合为空」升级为逐条精确 + 帧位置钉死：
+    /// ① 等待态（Confirm 前）零事件且 `slg_sfx` 仍 `None`；
+    /// ② 第一个事件之前的每一帧 `slg_sfx` 必须仍为 `None`（懒加载证明原样保留）；
+    /// ③ 事件序列**逐条精确**且帧号/`battle_elapsed` 落在实测值窗口内（顺序/数量/时机都钉）；
+    /// ④ **反向**：`0x0121` 全程零事件、`slg_sfx` 全程 `None`（证明白名单真的排除它）。
     #[cfg(feature = "debug-tools")]
     #[test]
     fn adv_slg_sfx_pump_noop_on_default_m1() {
@@ -27588,33 +27597,102 @@ mod slg_m1_integration_tests {
         scene.advance();
         assert!(scene.slg.is_some(), "\\Exit(2) → SlgScene（mp01_1_1）");
         assert!(scene.slg_sfx_for_test().is_none(), "构造后默认 None（还没见到任何事件）");
-        // 等待态：零输入 60 帧，也不得构造。
+        // ① 等待态：零输入 60 帧，零事件、不得构造。
         for _ in 0..60 {
             scene.tick(1.0 / 60.0);
         }
         assert!(scene.slg_sfx_for_test().is_none(), "等待态零事件 → 不得懒建 SlgSfx");
         assert_eq!(scene.slg.as_ref().unwrap().pending_sfx_event_count_for_test(), 0);
 
-        // 默认 Confirm（不按 M → M1 占位开火，从不 push_sfx_event）打到 Advance。
+        // 默认 Confirm → M1 占位 + docs/254 的真实对（MU101→MU201）打到 Advance。
+        //
+        // 注意：**事件在 `AdvScene::tick` 内部就被泵 drain 掉了**（docs/242 §5.4 的顺序），
+        // 所以这里看不到 `drain_sfx_events()` 的返回值 —— 只能逐帧看 `SlgSfx` 的**计数增量**，
+        // 由此重建「事件序列 + 发生帧 + battle_elapsed」。这比空集断言更强：
+        // 序列、数量、顺序、时机、以及「构造时刻==首个事件帧」全都被钉住。
         scene.handle(InputEvent::Confirm);
         let mut n = 0;
+        let mut constructed_at: Option<u32> = None;
+        let mut last_counts: Option<(u64, u64, u64, u64, bool)> = None;
+        let mut events: Vec<(u32, f32, crate::modes::slg::SlgSfxEvent)> = Vec::new();
         while scene.slg.is_some() && n < 60 * 120 {
             scene.tick(1.0 / 60.0);
             n += 1;
+            let Some(sfx) = scene.slg_sfx_for_test() else {
+                assert!(
+                    scene
+                        .slg
+                        .as_ref()
+                        .map_or(true, |s| s.pending_sfx_event_count_for_test() == 0),
+                    "第 {n} 帧：未构造播放器时不得积压事件"
+                );
+                continue;
+            };
+            if constructed_at.is_none() {
+                constructed_at = Some(n);
+            }
+            let c = sfx.counts();
+            let prev = last_counts.unwrap_or((0, 0, 0, 0, false));
+            let d_start = c.3 - prev.3;
+            let d_hit = c.0 - prev.0;
+            last_counts = Some(c);
+            let t = scene.slg.as_ref().map_or(f32::NAN, |s| s.battle_elapsed());
+            // 同一帧只可能出现一个事件（实测）；两个都有则说明状态机发生了未预期的合并。
             assert!(
-                scene.slg_sfx_for_test().is_none(),
-                "默认 M1 第 {n} 帧：零事件 → 泵不得构造 SlgSfx（零音频开销）"
+                d_start <= 1 && d_hit <= 1,
+                "第 {n} 帧事件数异常：start+{d_start} hit+{d_hit}"
             );
+            if d_start == 1 {
+                events.push((n, t, crate::modes::slg::SlgSfxEvent::BeamStart));
+            }
+            if d_hit == 1 {
+                events.push((n, t, crate::modes::slg::SlgSfxEvent::BeamHit));
+            }
             if let Some(slg) = scene.slg.as_ref() {
-                assert_eq!(slg.pending_sfx_event_count_for_test(), 0, "默认 M1 第 {n} 帧队列应恒空");
+                assert_eq!(slg.pending_sfx_event_count_for_test(), 0, "第 {n} 帧队列应被取空");
             }
         }
         assert!(scene.slg.is_none(), "默认 M1 应打完出栈");
-        assert!(scene.slg_sfx_for_test().is_none(), "出栈后仍无 SlgSfx");
+        assert!(scene.slg_sfx_for_test().is_none(), "出栈后 SlgSfx 已 drop（status 4 收尾）");
+        assert_eq!(scene.driver.save_mirror().blob_u32(19), 750, "胜利回写仍 750（默认 M1 不变）");
         assert!(scene.driver.jumps().iter().any(|j| j == "IDS0104"), "仍按 w101=104 跳 IDS0104");
         assert!(scene.slg_result.is_none(), "mp01_1_1 #26=OFF → Advance");
         assert_eq!(scene.slg_gc.len(), 1, "出栈的 SlgScene 照旧进 gc");
-        assert_eq!(scene.driver.save_mirror().blob_u32(19), 750, "胜利回写仍 750（默认 M1 不变）");
+
+        // ③ 逐条精确：顺序 + 帧位置（实测：槽0开火 1525 / 槽1请求 1586 / 槽0命中 1706 / 槽1命中 1767）。
+        let seq: Vec<crate::modes::slg::SlgSfxEvent> = events.iter().map(|(_, _, e)| *e).collect();
+        assert_eq!(
+            seq,
+            vec![
+                crate::modes::slg::SlgSfxEvent::BeamStart,
+                crate::modes::slg::SlgSfxEvent::BeamStart,
+                crate::modes::slg::SlgSfxEvent::BeamHit,
+                crate::modes::slg::SlgSfxEvent::BeamHit,
+            ],
+            "docs/254：默认 0111 唯一真实对 MU101→MU201 的槽0/槽1 各一次开火+命中，顺序固定：{events:?}"
+        );
+        for (i, (frame, t, kind)) in events.iter().enumerate() {
+            let (want_frame, want_t) = [
+                (1525u32, 25.31f32),
+                (1586, 26.32),
+                (1706, 28.31),
+                (1767, 29.32),
+            ][i];
+            assert!(
+                (*frame as i32 - want_frame as i32).abs() <= 2,
+                "第 {i} 个事件 {kind:?} 实测帧 {frame} 应贴着 {want_frame}"
+            );
+            assert!(
+                (t - want_t).abs() <= 0.05,
+                "第 {i} 个事件 {kind:?} 的 battle_elapsed={t} 应贴着 {want_t}s"
+            );
+        }
+        // ② 续：懒建时刻必须晚于等待期，且恰好落在首个事件帧（队列非空的那一帧才构造）。
+        let first_event_at = events.first().map(|(f, _, _)| *f);
+        if let Some(at) = constructed_at {
+            assert!(at > 60 * 20, "SlgSfx 只能在真实光束发生后构造（实际第 {at} 帧）");
+            assert_eq!(Some(at), first_event_at, "事件当帧构造（懒建）");
+        }
     }
 
     /// docs/242 §7.2-2（接线 + 每 tick 取空 + 出栈清理 + 无设备降级）：
@@ -27748,5 +27826,44 @@ mod slg_m1_integration_tests {
         assert!(pump < apply, "泵必须在 apply_slg_outcome（会把 slg_sfx 置 None）之前派发");
         assert_eq!(branch.matches("drain_sfx_events()").count(), 1, "每 tick 恰好 drain 一次（无条件）");
         assert_eq!(branch.matches("pump_slg_sfx(").count(), 1, "每 tick 恰好 pump 一次");
+    }
+
+    /// docs/254 **反向**护栏：`0x0121` 不在真实对白名单里 → 全程**零音效事件**、
+    /// `slg_sfx` 全程 `None`、零真实 0x1002 开火、零 `[M2-0x1002]` 日志。
+    ///
+    /// 为什么必须有这条：docs/254 把默认 0111 变成「有 4 个真实事件」以后，
+    /// 「默认局零事件」这条判据只对**白名单外**的关卡成立。没有这条反向断言，
+    /// 白名单一旦被误写成「所有关」或「恒 true」，测试仍然全绿 —— 那就把门给丢了。
+    #[cfg(feature = "debug-tools")]
+    #[test]
+    fn adv_slg_sfx_no_events_on_non_whitelisted_payload_0121() {
+        // 0x0121 = w004 289（mp01_2_1，`#26=ON → Result`），走同一条 \Exit(2) 入口。
+        let Some(mut scene) = start_exit2_scene(104, 0x0121) else { return };
+        scene.advance();
+        let mut saw_slg = scene.slg.is_some();
+        let mut n = 0u32;
+        let mut events: Vec<crate::modes::slg::SlgSfxEvent> = Vec::new();
+        scene.handle(InputEvent::Confirm);
+        while n < 60 * 200 {
+            scene.tick(1.0 / 60.0);
+            n += 1;
+            if let Some(slg) = scene.slg.as_mut() {
+                saw_slg = true;
+                events.extend(slg.drain_sfx_events());
+            }            assert!(
+                scene.slg_sfx_for_test().is_none(),
+                "0x0121 第 {n} 帧：不在白名单 → 零事件 → 泵不得构造 SlgSfx"
+            );
+            if let Some(slg) = scene.slg.as_ref() {
+                assert_eq!(slg.pending_sfx_event_count_for_test(), 0, "0x0121 第 {n} 帧队列应恒空");
+            }
+            if scene.slg.is_none() {
+                break;
+            }
+        }
+        assert!(saw_slg, "0x0121 应真的起过 SLG（否则本测试什么都没证明）");
+        assert!(events.is_empty(), "0x0121 全程必须零音效事件：{events:?}");
+        assert!(scene.slg.is_none(), "0x0121 应自然出栈");
+        assert!(scene.slg_sfx_for_test().is_none(), "出栈后仍无 SlgSfx");
     }
 }

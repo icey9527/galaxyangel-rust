@@ -46,7 +46,18 @@ default = ["debug-tools"]
 #   如果 `rt-gfx` 自己 default 带调试，`cargo build -p desktop
 #   --no-default-features` 会**静默地**把图形层的调试代码编进去，
 #   那正是「发正式版却带着调试代码」的经典翻车方式。
-debug-tools = ["rt-gfx/debug-tools"]
+#
+# docs/254：`slg-real` 是比 `debug-tools` **更窄**的一层 —— 只有 SLG 的真实战斗
+# **规则层**（`slg/move.rs` 的 489E50/47DBB0/47EAA0/455C20 子集 + 3D 世界矩阵读写
+# 访问器 + 默认可玩流程里的 MU101→MU201 接近步），**不含**任何 `--debug` 入口。
+# 这样「真实规则能不能在默认局跑」与「调试入口在不在」是两件事：
+# * `debug-tools` ⇒ `slg-real`（默认构建 = 今天的调试构建，行为逐字节不变）；
+# * `--no-default-features` ⇒ 两者都没有（发布版仍然不带真实火控/接近步，
+#   docs/254 §限制）；
+# * 将来若要发「带真实规则、不带调试入口」的形态，就是
+#   `--no-default-features --features slg-real`（本仓 `cargo check` 也覆盖该组合）。
+slg-real = []
+debug-tools = ["slg-real", "rt-gfx/debug-tools"]
 
 [dependencies]
 # 资源链路：容器 → 名字哈希 → IIDX 表 → 贴图解码。四层都是现成的，这里只做编排。

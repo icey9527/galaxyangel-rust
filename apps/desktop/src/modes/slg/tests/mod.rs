@@ -582,9 +582,10 @@ fn issue_all_attack_leads_to_victory_outcome_advance_for_mp01_1_1_and_writes_res
     assert_eq!(outcome, Some(SlgOutcome::Advance), "#26=OFF → Advance");
     assert_eq!(scene.last_code(), Some(1), "敌方全灭 → code 1（判定顺序 6→7→1→…）");
     assert_eq!(scene.living().1, 0, "全歼 13 EF");
-    // docs/191 M2 第一版：MU101（UN1002 光束类）不再走 M1 占位开火，且出生距离 >10000
-    // 不满足真实距离门控 (1000,4000) → 本局零输出；其余 5 艘 AW 仍按 M1 占位交战，
-    // 占位平衡随之从旧「4 存活（MU100 剩 460）」变为「3 存活、MU100 被击毁」。
+    // docs/254（路线 A′）之后的真实结果：默认局的 **MU101↔MU201** 这一对走真实规则
+    // （MU101 用 489E50/47DBB0/47EAA0 真实子集飞到 3993，再用真实 0x1002 槽 0/1 打死 MU201），
+    // 占位不再碰这一对（既不当攻击者也不当目标）；其余 17 个单位仍按 M1 占位交战。
+    // 因此本局的存活表不再是 docs/191 的「3 存活、MU101 零输出」，而是 MU101 活着回场。
     let alive_aw: Vec<(String, i64)> = scene
         .units()
         .iter()
@@ -594,13 +595,14 @@ fn issue_all_attack_leads_to_victory_outcome_advance_for_mp01_1_1_and_writes_res
     assert_eq!(
         alive_aw,
         vec![
-            ("MU103".to_string(), 30000),
-            ("MU104".to_string(), 8330),
+            ("MU101".to_string(), 5000),
+            ("MU103".to_string(), 20000),
+            ("MU104".to_string(), 7996),
             ("MU105".to_string(), 10000),
         ],
-        "M2 第一版后的实际存活/HP（MU100 已阵亡；MU101 零输出）"
+        "docs/254 路线 A′ 后的实际存活/HP（MU101 有真实输出、MU100/MU102 阵亡）"
     );
-    assert_eq!(scene.living().0, 3);
+    assert_eq!(scene.living().0, 4);
     assert!(scene.unit("MU103").unwrap().alive, "受保护旗舰 MU103 存活");
     assert!(!scene.unit("MU100").unwrap().alive, "MU100 在本平衡中已被击毁");
 
@@ -805,7 +807,10 @@ fn entry_waits_for_first_command_before_battle_clock_runs() {
     let (outcome, frames) = run_until_outcome(&mut scene, 900 * 60 + 600);
     assert_eq!(outcome, Some(SlgOutcome::Advance));
     assert_eq!(scene.last_code(), Some(1));
-    assert!(frames < 60 * 30, "下令后 30s 内应全歼，frames={frames}");
+    // docs/254 路线 A′：默认局多了一段真实接近（19043 au / 650 速度 ≈ 25s 战时钟）+
+    // 槽 0 飞行 3s + 开火窗口 1s + 槽 1 飞行 3s，所以全歼时刻从约 13.5s 变成约 29.3s
+    // （实测 frame=1767 判定 / 1805 出 outcome）。旧断言「30s 内」贴着新真值的边，放宽到 45s 并写清原因。
+    assert!(frames < 60 * 45, "下令后 45s 内应全歼（含真实接近 ~25s），frames={frames}");
 }
 
 /// docs/177 §4.6：Esc（Cancel）在等待态 = 不下令直接开打（M1 占位，用于在真机上观察
@@ -2342,7 +2347,22 @@ fn m2battle_default_0111_stays_m1_no_forced_beam_no_fx() {
         }
     }
     assert!(scene.beam_fx_states().is_empty(), "默认 0111：无任何 0x1002 光束/命中特效输入");
+    // docs/254：默认局的 MU101 会**自己**机动（真实接近步 MU101→MU201），这是默认可玩流程的
+    // 正式行为、不是任何 demo 夹具；所以这里只钉「**除这一对外**其它单位位置不动」。
+    // （MU201 在接近期间不动：真实目标是静止的 au 帧出生位。）
     for (u, p) in scene.units().iter().zip(pos_before) {
+        if u.mu_id == "MU101" {
+            assert_ne!(u.pos, p, "docs/254：默认局 MU101 应真的在机动（不是冻结在原出生位）");
+            continue;
+        }
+        if u.mu_id == "MU201" {
+            // docs/254 坐标桥：MU201 的 `M1Unit.pos` 被一次性同步到 au 帧真值
+            // （`#105` 兜底矩阵 -14000,-1500,-17800 → au ENEMY01 -11300,600,6000），
+            // 之后**不再**变动（真实目标是静止的）。
+            assert_eq!(u.pos, [-11300.0, 600.0, 6000.0], "默认局 MU201 同步到 au 真值后不再动");
+            assert_ne!(u.pos, p, "docs/254：坐标桥确实改了 MU201 的规则层位置（否则距离门恒假）");
+            continue;
+        }
         assert_eq!(u.pos, p, "默认局 {} 位置不受 demo 夹具影响", u.mu_id);
     }
     let logs = scene.logs().join("\n");
@@ -2391,8 +2411,12 @@ fn m2battle_setup_rejected_on_0121_without_mutation() {
 // 12. 真实 0x1002 音效事件（纯数据队列；仅 debug-tools；不碰 audio）
 // ============================================================================
 
-/// 默认 M1 局（0x0111，不启用任何真实切片夹具）：从 Confirm 开打到 outcome，全程
-/// 逐 tick drain 不得出现任何音效事件（M1 占位命中/击毁也不得 push）。
+/// 默认 M1 局（0x0111，不启用任何**debug 演示**夹具）：从 Confirm 开打到 outcome。
+///
+/// docs/254 路线 A′ 之后这条测试的口径变了：默认局的 MU101↔MU201 走**真实规则**
+/// （真实移动子集 + 真实 0x1002 槽 0/1），所以全程**会**产生 2×BeamStart + 2×BeamHit
+/// 的 4 个音效事件、以及 `[M2-0x1002]` 日志。要钉的是「多出来的**只有这一对**」：
+/// 其余 17 个单位仍然零真实光束、零音效；事件集合恰好是这 4 个且顺序固定。
 #[test]
 #[cfg(feature = "debug-tools")]
 fn slg_sfx_events_default_m1_0111_are_empty() {
@@ -2401,24 +2425,73 @@ fn slg_sfx_events_default_m1_0111_are_empty() {
     };
     assert!(scene.drain_sfx_events().is_empty(), "等待指令期间无音效事件");
     scene.handle(InputEvent::Confirm);
-    let mut ticks = 0u32;
-    let mut events: Vec<(u32, SlgSfxEvent)> = Vec::new();
+    // 环形日志只有 `LOG_MAX=7` 行，打到 outcome 时 setup 那行早被挤掉了 → 开场就抓一次。
+    scene.tick(1.0 / 60.0);
+    let mut ticks = 1u32;
+    let setup_logs = scene.logs().join("\n");
+    assert!(
+        setup_logs.contains("[SLG-REAL]"),
+        "docs/254：默认局首帧必须打出真实对接通日志（坐标桥/距离门/占位让位口径）：{setup_logs}"
+    );
+    assert!(
+        setup_logs.contains("19043.4"),
+        "docs/254：接通日志必须写出 au 帧初始直线距离 19043.4：{setup_logs}"
+    );
+    let mut events: Vec<(u32, SlgSfxEvent)> = scene
+        .drain_sfx_events()
+        .into_iter()
+        .map(|e| (ticks, e))
+        .collect();
+    let mut saw_placeholder = false;
     while ticks < 2400 && scene.busy() {
         scene.tick(1.0 / 60.0);
         ticks += 1;
+        if ticks % 30 == 0 && scene.logs().iter().any(|l| l.contains("M1占位")) {
+            saw_placeholder = true;
+        }
         events.extend(scene.drain_sfx_events().into_iter().map(|e| (ticks, e)));
     }
     assert!(!scene.busy(), "默认 0111 应在 {ticks} tick 内形成 outcome");
-    assert!(events.is_empty(), "默认 M1 0111 全程必须零音效事件：{events:?}");
+    // docs/254：真实对是**唯一**的事件来源 —— 恰好 2 次开火 + 2 次命中。
+    // 顺序是**实测**的：槽 0 开火（t≈25.3s）→ 槽 1 请求开火（+1.0s 窗口关闭）→ 槽 0 命中 → 槽 1 命中。
+    let kinds: Vec<SlgSfxEvent> = events.iter().map(|(_, e)| *e).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            SlgSfxEvent::BeamStart,
+            SlgSfxEvent::BeamStart,
+            SlgSfxEvent::BeamHit,
+            SlgSfxEvent::BeamHit,
+        ],
+        "docs/254：默认局唯一真实对 MU101→MU201 的槽0/槽1 各一次开火+命中（其余单位零事件）：{events:?}"
+    );
     assert!(scene.drain_sfx_events().is_empty(), "drain 后队列为空");
+    // 只有 MU101 有真实光束发数；其余 18 个单位必须仍是 0。
     for u in scene.units() {
         if let Some(c) = u.combat.as_ref() {
-            assert_eq!(c.beam_shots, 0, "默认局 {} 无真实 0x1002 开火", u.mu_id);
+            let want = if u.mu_id == "MU101" { 1 } else { 0 };
+            assert_eq!(
+                c.beam_shots, want,
+                "默认局只有 MU101 开真实 0x1002 光束（{} 拿到 {}）",
+                u.mu_id, c.beam_shots
+            );
+            if u.mu_id != "MU101" {
+                assert!(c.beam_slot1_requested == false && c.beam_slot1_hit_done == false, "{} 不得有槽1 状态", u.mu_id);
+            }
         }
     }
     let logs = scene.logs().join("\n");
-    assert!(!logs.contains("M2-0x1002"), "默认局无真实 0x1002 日志");
-    assert!(logs.contains("M1占位"), "默认局 M1 占位应照常运行（有占位击毁/命中）");
+    assert!(logs.contains("M2-0x1002"), "docs/254：默认局有真实 0x1002 日志（MU101→MU201）");
+    for mu in ["MU100", "MU102", "MU103", "MU104", "MU105", "MU201", "MU202"] {
+        assert!(
+            !logs.contains(&format!("] {mu} 光束槽")),
+            "非真实对单位 {mu} 不得出现真实光束日志：{logs}"
+        );
+    }
+    assert!(
+        saw_placeholder,
+        "默认局其余 17 个单位的 M1 占位应照常运行（环形日志 LOG_MAX=7 会滚动，所以逐帧采样）"
+    );
 }
 
 /// 真实 0x1002 切片（debug_beam_test）：槽 0 发射 → 槽 1 请求 → 槽 0 命中 → 槽 1 命中/击毁。
@@ -5877,4 +5950,262 @@ fn m2realjudgeloss_code6_defeat_has_no_victory_write() {
         logs.contains("code=6") && logs.contains("收尾完成"),
         "应有判定/收尾日志：{logs}"
     );
+}
+
+// ============================================================================
+// 15. docs/254（路线 A′，`slg-real`）：默认可玩流程的 MU101→MU201 真实对
+// ============================================================================
+
+/// docs/254 ①：占位让位**只**针对 MU101/MU201 这一对 —— 其余 5 艘 AW / 12 个 EF 的占位
+/// **规则**（0.5s/发、`ceil(max_hp/shots_to_kill)` 伤害、击毁计数）必须逐字节不变。
+///
+/// **A/B 能钉什么、不能钉什么（刻意写清，防止后面的人误以为这里在放水）**：
+/// 一旦占位不再把 MU201 当目标，5 艘 AW 的**目标分配**就必然变化（否则 MU201 第 1 帧就被打死，
+/// 整条路线 A′ 无意义）。所以「逐帧状态完全相同」在语义上是不可能成立的，**不是**本测试的判据。
+/// 本测试钉的是更能证伪的三条：
+/// 1. **占位公式不变**：每一次占位开火的掉血量都精确等于 `ceil(target.max_hp/attacker.shots_to_kill)`
+///    —— 逐次核对（含乘法/整除边界），任一数值被改都会被抓住；
+/// 2. **节奏不变**：每个非这一对单位，相邻两次开火之间恰好 30 tick（0.5s×60fps）；
+/// 3. **让位只对这两个 unit_id 生效**：MU101/MU201 从不作为占位目标被扣血，也从不以占位身份开火；
+///    而 12 个 EF 与 5 艘 AW 全部照常参与占位（击毁数、开火数都 > 0）。
+///
+/// `force_m1_real_off_for_test()`（仅测试开关）用来证明「A/B 两边跑的确实是同一套占位代码」：
+/// 关掉后 MU201 立刻被占位打死（基线行为），打开后它只吃真实光束。
+#[test]
+#[cfg(feature = "slg-real")]
+fn m1_real_pair_exclusion_keeps_placeholder_formula_and_cadence() {
+    // ---- A/B：关掉真实步 → MU201 第 1 帧就被占位打死（证明让位确实是新行为） ----
+    let Some(mut off) = start_real(0x0111) else {
+        return;
+    };
+    off.force_m1_real_off_for_test();
+    assert!(off.m1_real_approach_snapshot().is_none(), "关掉后不得建立真实接近态");
+    off.issue_all_attack();
+    for _ in 0..60 {
+        off.tick(1.0 / 60.0);
+    }
+    assert!(
+        !off.unit("MU201").unwrap().alive,
+        "关掉真实步后 MU201 必须像 docs/253 一样被占位迅速打死（否则本测试的对照不成立）"
+    );
+
+    // ---- 打开（默认）：逐 tick 核对占位公式/节奏，并收集让位的证据 ----
+    let Some(mut on) = start_real(0x0111) else {
+        return;
+    };
+    on.issue_all_attack();
+    on.tick(1.0 / 60.0);
+    assert!(
+        on.m1_real_approach_snapshot().is_some(),
+        "默认 0x0111 下了攻击令后必须建立真实接近态"
+    );
+    // 逐 tick：谁开了一枪、打掉多少、下一枪隔多久 —— 全部按真值公式核对。
+    let mut prev_shots: Vec<u32> = on.units().iter().map(|u| u.shots_fired).collect();
+    let mut prev_hp: Vec<i64> = on.units().iter().map(|u| u.hp).collect();
+    let mut last_fire_at: Vec<Option<u32>> = vec![None; on.units().len()];
+    let mut checked_hits = 0usize;
+    let mut checked_formula = 0usize;
+    let mut checked_gaps = 0usize;
+    let mut placeholder_damaged_mu201 = false;
+    let mut frames = 1u32;
+    while frames < 2400 && on.busy() {
+        on.tick(1.0 / 60.0);
+        frames += 1;
+        // 本 tick 的 HP 快照（占位伤害在同 tick 内结算，所以要和 shots_fired 增量配对看）。
+        let hp_now: Vec<i64> = on.units().iter().map(|u| u.hp).collect();
+        // 同一 tick 里可能有多艘单位打同一个目标（实测 6 艘 AW 常同时压同一条巡洋舰），
+        // 也可能有单位在**同一 tick** 里先开火再被别的单位打死（`target_mu` 已被清空）。
+        // 这两种 tick 都无法单点归因 → 跳过；其余 tick 一律**精确**核对
+        // `dmg == ceil(target.max_hp / attacker.shots_to_kill)`。
+        let mut drop_want: std::collections::BTreeMap<String, i64> = Default::default();
+        let mut unassignable = false;
+        for i in 0..on.units().len() {
+            let u = &on.units()[i];
+            let sf = u.shots_fired;
+            if sf == prev_shots[i] {
+                continue;
+            }
+            // `shots_fired` 是**单位**开火统计，真实 0x1002 命中也会 +1（MU101 的 1s/枪节奏）。
+            // MU101 的归属由下一条测试（③ 只被真实规则扣血）专门钉；这里只看占位的 5 AW / 12 EF。
+            if u.mu_id == "MU101" {
+                continue;
+            }
+            assert_eq!(sf, prev_shots[i] + 1, "{} 每 tick 最多占位开火 1 次", u.mu_id);
+            // 节奏：相邻两枪必须恰隔 30 tick（M1_FIRE_INTERVAL_SECONDS = 0.5s × 60fps）。
+            if let Some(prev) = last_fire_at[i] {
+                assert_eq!(
+                    frames - prev,
+                    30,
+                    "{} 的占位开火节奏必须恒为 30 tick（0.5s），实测第 {prev}→{frames} 帧",
+                    u.mu_id
+                );
+                checked_gaps += 1;
+            }
+            last_fire_at[i] = Some(frames);
+            if !u.alive {
+                unassignable = true;
+                continue;
+            }
+            let Some(target_id) = u.target_mu.clone() else {
+                unassignable = true;
+                continue;
+            };
+            assert_ne!(target_id, "MU201", "MU201 绝不能被占位当成目标（{} 打了它）", u.mu_id);
+            let t_idx = on.units().iter().position(|x| x.mu_id == target_id).expect("目标必须在场");
+            let shots = u.shots_to_kill.max(1) as i64;
+            let max_hp = on.units()[t_idx].max_hp.max(1);
+            *drop_want.entry(target_id).or_insert(0) += ((max_hp + shots - 1) / shots).max(1);
+            checked_hits += 1;
+        }
+        // 只有「本 tick 恰好一个攻击者打、且目标活下来」的情形可以逐点核对公式。
+        if !unassignable && drop_want.len() == 1 {
+            let (target_id, want) = drop_want.into_iter().next().unwrap();
+            let t_idx = on.units().iter().position(|x| x.mu_id == target_id).unwrap();
+            let before = prev_hp[t_idx];
+            let after = hp_now[t_idx];
+            if after > 0 {
+                assert_eq!(
+                    before - after,
+                    want,
+                    "占位伤害必须精确等于 ceil(max_hp/shots_to_kill)：{target_id} 第 {frames} 帧 \
+                     （before={before} after={after}）"
+                );
+                checked_formula += 1;
+            }
+        }
+        if on.unit("MU201").unwrap().hits_taken > 0 {
+            // 命中 MU201 只能是真实光束（上面已断言占位不选它）。
+            placeholder_damaged_mu201 = true;
+        }
+        prev_shots = on.units().iter().map(|u| u.shots_fired).collect();
+        prev_hp = hp_now;
+    }
+    assert!(checked_hits > 20, "应核对到足够多的占位命中（实际 {checked_hits}）");
+    assert!(
+        checked_formula >= 8,
+        "应逐点核对足够多次占位伤害公式（实际 {checked_formula} 次；单攻击者且目标存活的\
+         干净 tick 在 0111 只出现 ~10 次，其余 tick 都有多打一或同 tick 击毁，无法单点归因）"
+    );
+    assert!(checked_gaps > 10, "应核对到足够多的开火间隔（实际 {checked_gaps}）");
+    assert!(placeholder_damaged_mu201, "MU201 应被真实光束命中过（它 hits_taken>0）");
+    assert!(!on.unit("MU201").unwrap().alive, "MU201 最终仍被真实光束击毁");
+    // 12 个 EF 与其它 AW 全部照常参与占位。
+    let (aw_shots, ef_shots) = on.shots_fired();
+    assert!(aw_shots > 0 && ef_shots > 0, "双方占位照常开火：{aw_shots}/{ef_shots}");
+}
+
+/// docs/254 ②：坐标桥（两套坐标系的唯一接口）。
+///
+/// 默认局的 `M1Unit.pos` 初始来自 `#105` 兜底矩阵（MU101 `[-23800,-500,-23500]`、
+/// MU201 `[-14000,-1500,-17800]`），而真实 0x1002 的距离门与 3D 实例都用 au 帧出生位
+/// （MU101 `(2800,600,-6800)` / MU201 `(-11300,600,6000)`）。不做这一步同步，
+/// `step_beam_unit` 的距离永远算在两套坐标之间 → 距离门恒假 → 永远不开火。
+#[test]
+#[cfg(feature = "slg-real")]
+fn m1_real_coordinate_bridge_syncs_au_spawn_truth_once() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    // 下发前的旧（兜底）坐标。
+    assert_eq!(scene.unit("MU101").unwrap().pos, [-23800.0, -500.0, -23500.0]);
+    assert_eq!(scene.unit("MU201").unwrap().pos, [-14000.0, -1500.0, -17800.0]);
+    scene.issue_all_attack();
+    scene.tick(1.0 / 60.0);
+    let snap = scene.m1_real_approach_snapshot().expect("首帧即建立真实接近态");
+    // au 帧真值（GA002 / ENEMY01）；初始距离 19043.4。
+    assert_eq!(snap.owner_pos, [2800.0, 600.0, -6800.0], "MU101 同步到 au 帧 GA002");
+    assert_eq!(
+        scene.unit("MU201").unwrap().pos,
+        [-11300.0, 600.0, 6000.0],
+        "MU201 同步到 au 帧 ENEMY01"
+    );
+    assert!((snap.dist - 19043.37).abs() < 0.5, "初始距离必须 19043.4，实测 {}", snap.dist);
+    // MU101 的矩阵平移与 pos 一致（3D/包围球/距离门读的都是这一份）。
+    let m = scene.unit("MU101").unwrap().matrix;
+    assert_eq!((m[12], m[13], m[14]), (2800.0, 600.0, -6800.0));
+    // 只同步一次：再跑 60 帧后 MU201 仍在该点（真实目标静止），MU101 已离开出生位。
+    for _ in 0..60 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert_eq!(
+        scene.unit("MU201").unwrap().pos,
+        [-11300.0, 600.0, 6000.0],
+        "MU201 位置不再被改写（坐标桥只做一次）"
+    );
+    let snap2 = scene.m1_real_approach_snapshot().unwrap();
+    assert!(snap2.frames > 0, "接近步必须在推进（frames={}）", snap2.frames);
+    assert!(snap2.dist < 19043.37, "MU101 应在靠近 MU201（dist={}）", snap2.dist);
+    // 日志写清真实坐标与距离（诚实口径）。
+    let logs = scene.logs().join("\n");
+    assert!(logs.contains("2800") && logs.contains("-11300"), "接通日志必须有真实坐标：{logs}");
+    assert!(logs.contains("19043.4"), "接通日志必须有初始距离：{logs}");
+}
+
+/// docs/254 ③：MU201 的 HP **只**由真实 0x1002 结算 —— 占位既不打它也不打 MU101；
+/// 且它的每一次掉血都必须与一条 `[M2-0x1002 ... 命中/击毁]` 日志同帧对上。
+///
+/// 这也钉住了「诚实失败模式」：若真实光束因任何原因不开火，MU201 会一直活着
+/// （→ 900s code 6），而不是被占位偷偷打死。
+#[test]
+#[cfg(feature = "slg-real")]
+fn m1_real_mu201_hp_only_drops_on_real_beam_hits() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.issue_all_attack();
+    let mut drops: Vec<(u32, i64, i64)> = Vec::new(); // (frame, before, after)
+    let mut hit_logs: Vec<u32> = Vec::new();
+    let mut prev_hp = scene.unit("MU201").unwrap().hp;
+    let mut prev_hits = scene.unit("MU201").unwrap().hits_taken;
+    let mut beam_hit_seen = false;
+    let mut placeholder_killed_mu201 = false;
+    let mut frames = 0u32;
+    while frames < 2400 && scene.busy() {
+        scene.tick(1.0 / 60.0);
+        frames += 1;
+        let cur = scene.unit("MU201").unwrap();
+        let (hp, hits) = (cur.hp, cur.hits_taken);
+        if hp < prev_hp {
+            drops.push((frames, prev_hp, hp));
+            // 同帧必须已经出现真实 0x1002 的命中/击毁日志（`step_beam_unit` 先记日志再结束本帧）。
+            let logs = scene.logs().join("\n");
+            assert!(
+                logs.contains("光束槽0命中 MU201") || logs.contains("光束槽1命中 MU201"),
+                "第 {frames} 帧 MU201 HP {prev_hp}→{hp} 却没有真实 0x1002 命中日志：{logs}"
+            );
+            hit_logs.push(frames);
+            beam_hit_seen = true;
+        }
+        if hits != prev_hits {
+            assert_eq!(hits, prev_hits + 1, "MU201 hits_taken 每帧最多 +1");
+        }
+        if !cur.alive {
+            // 击毁必须来自真实光束：日志里有 0x1002 击毁、且占位从未击毁过它。
+            let logs = scene.logs().join("\n");
+            assert!(
+                logs.contains("光束槽1击毁 MU201") || logs.contains("光束槽0击毁 MU201"),
+                "MU201 阵亡必须由真实 0x1002 造成：{logs}"
+            );
+            assert!(
+                !logs.contains("[M1占位") || !logs.contains("击毁 MU201"),
+                "MU201 不得被 M1 占位击毁：{logs}"
+            );
+            break;
+        }
+        prev_hp = hp;
+        prev_hits = hits;
+    }
+    assert!(beam_hit_seen, "真实 0x1002 必须在默认局真的命中 MU201（否则 A′ 没落地）");
+    assert!(!scene.unit("MU201").unwrap().alive, "MU201 最终应被真实光束击毁");
+    // 两次命中：槽 0 → 16001，槽 1 → 0（真值 13999 / 16001；不调数值）。
+    assert_eq!(
+        drops,
+        vec![(hit_logs[0], 30000, 16001), (hit_logs[1], 16001, 0)],
+        "MU201 只应有两次掉血，且恰是真实槽 0/槽 1 的真值伤害"
+    );
+    assert!(
+        scene.unit("MU101").unwrap().alive,
+        "MU101 全程不该被占位打死（它也从占位里让位了）"
+    );
+    let _ = placeholder_killed_mu201;
 }
