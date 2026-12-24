@@ -236,3 +236,27 @@ target\release\desktop.exe（本轮 12:0x 重编，含 m2realjudgeloss + --time-
 ```
 
 > 精确 mtime / size / SHA256 未在关机前补齐（未完成）。下次 `Get-Item` + `Get-FileHash` 补记。
+
+---
+
+## 9. 主代理最终复验（2026-12-24 12:27，关机前收尾）
+
+最终 release：`target\release\desktop.exe`，2026-12-24 **12:27:07**，**10,823,680 B**，
+SHA256 `14994B3912D798806B2711CC5A2B3BF0C873F141E0F5F67A460B07BBEBC82C3B`。
+
+| 命令 | 结果 |
+|---|---|
+| `--debug slg --payload 0x0111 --auto confirm --expect advance` | exit 0；**默认五图哈希不变** `E66A19EB / 458F308A / 3BA4AE06 / 8142111D / 37434A59` |
+| `--debug slg --payload 0x0111 --cam-script m2realjudgeloss --time-scale 64 --auto confirm --expect gameover` | exit 0；**PASS outcome=Some(GameOver)** frames=849；`last_code=Some(6) win=Some(false)`、`timer剩=0.000s/初900s`、`finish_elapsed=0.600s`、`ticks=54019` |
+
+`read_image` 目视（`_tmp/slg_shots_252b/realloss/slg_0111_04_verdict.png`）：
+`判定：code=6（负）· 收尾 0.60/0.60s · 胜位 ctx+12684=0`，右上计时 `000:00.00`，
+第 2 行明写 `占位伤害已压制（调试）`。
+
+### 9.1 仍未闭合（下次第一件事）
+1. **单测 0 条**（本分支是硬缺口）。
+2. `--debug adv-slg --realjudge --loss` 真机未跑（代码已接好）。
+3. `m2heavy` 18 图与 `--debug adv-slg` 默认路线未在最终 exe 上复跑（只复跑了默认五图 + realloss）。
+4. MU101 先死 → 立即负 属 U1（M1 没有 `sub_482480` → `12672` 这条规则），未验证。
+5. 900s 分支的结论数字全部在 `--time-scale 64` 下取得（**加速属调试，非原版**；每渲染帧 64 个
+   1/60s 子步、每子步 dt 不变，故 `battle_elapsed`/`code_frame` 是真实逻辑时间）。
