@@ -5531,3 +5531,350 @@ fn m2realjudge_rejects_backspace_and_return_to_m1() {
     let n2 = scene.logs().iter().filter(|l| l.contains("全军攻击")).count();
     assert_eq!(n1, n2, "战斗中 Confirm/Click 不得重复下令开打");
 }
+
+// ============================================================================
+// 18. docs/252：`--cam-script m2realjudgeloss` —— **占位伤害压制**（900 s → code 6 负）
+//
+// 本路线 = `m2realjudge` + 显式调试压制双方的 M1 占位伤害（5 个非真实 AW + 12 个非 MU201 的 EF
+// 都不发弹/不扣血），目的只有一个：让 `#200`（13 EF 全灭）永远不成立，从而把 docs/250 §5.2 推演里
+// **唯一没被验证过**的那条真实分支（900 s 到 → code 6 负）跑出来（docs/252 §2）。
+//
+// 下面 5 条测试只盯 4 个最容易错的边界，**不伪造**任何数字：
+//  ① 开关互不串（只有 loss 路线 `real_judge && suppress_placeholder_damage`）；
+//  ② 双方占位弹数恒 0，且对照路线（不带压制）**真的会开火**（证明 0 不是空洞的）；
+//  ③ 真实子集 MU101↔MU201 照常打（记录数必须来自真实武器，不能被"压制占位"一起压掉）；
+//  ④ judge 不冻结（`battle_elapsed` 增 / `timer_remaining` 单调降），对照 preview 路线结束后冻结；
+//  ⑤ code 6 → `win=false` → `victory_write()==None`（**用测试钩子把 ctx+64 拨到 0 构造**，
+//     真机 900 s 走满的那次取证见 docs/252 §5.1——单测不重复跑 54000 帧）。
+// ============================================================================
+
+/// ① **开关语义互不串**：只有 `debug_m2realjudge_loss_setup()` 之后两个标志同时为 true；
+/// 默认局 / `m2realjudge`（不带压制）/ `m2heavy` / `m2heavy_preview` 都必须不是 loss 路线。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn m2realjudgeloss_switch_flags_are_isolated_from_other_routes() {
+    // ①-a 默认局：两个标志都 false（占位规则原样）。
+    let Some(plain) = start_real(0x0111) else {
+        return;
+    };
+    assert!(!plain.real_judge_demo_enabled(), "默认局不得是 realjudge 路线");
+    assert!(!plain.placeholder_damage_suppressed(), "默认局不得压制占位伤害");
+    assert!(plain.debug_m2approach_snapshot().is_none(), "默认局没有 debug 夹具");
+    assert_eq!(plain.time_scale(), 1, "默认局倍率恒 1");
+
+    // ①-b `m2realjudge`（不带 --loss）：real_judge=true，但**不得**带占位压制（docs/251 语义不变）。
+    let Some(mut rj) = start_real(0x0111) else {
+        return;
+    };
+    rj.debug_m2realjudge_setup();
+    assert!(rj.real_judge_demo_enabled(), "m2realjudge → real_judge=true");
+    assert!(
+        !rj.placeholder_damage_suppressed(),
+        "m2realjudge 不带 --loss 时**不得**压制占位（否则 docs/251 的 code 1 分支会被悄悄改掉）"
+    );
+    let snap = rj.debug_m2approach_snapshot().expect("realjudge snapshot");
+    assert!(snap.real_judge, "snapshot.real_judge 必须 true");
+    assert!(!snap.suppress_placeholder_damage, "snapshot.suppress_placeholder_damage 必须 false");
+    let rj_logs = rj.logs().join("\n");
+    assert!(rj_logs.contains("[SLG-REALJUDGE]"), "realjudge 应有 [SLG-REALJUDGE] 横幅：{rj_logs}");
+    assert!(
+        !rj_logs.contains("占位伤害已压制"),
+        "m2realjudge 不得出现压制横幅（只有 loss 才有）：{rj_logs}"
+    );
+
+    // ①-c `m2realjudgeloss`：两个标志都 true，且日志**明写**「非原版」。
+    let Some(mut loss) = start_real(0x0111) else {
+        return;
+    };
+    assert!(!loss.placeholder_damage_suppressed(), "setup 之前必须是 false");
+    loss.debug_m2realjudge_loss_setup();
+    assert!(loss.real_judge_demo_enabled(), "loss 路线也是 realjudge（judge 不冻结）");
+    assert!(loss.placeholder_damage_suppressed(), "loss 路线必须压制占位伤害");
+    assert!(loss.awaiting_order(), "setup 不得自动开打（仍等 Confirm）");
+    assert!(loss.preview_demo_enabled(), "loss 复用 preview 皮肤（不画 debug 横幅）");
+    let snap = loss.debug_m2approach_snapshot().expect("loss snapshot");
+    assert!(
+        snap.real_judge && snap.suppress_placeholder_damage,
+        "loss snapshot 必须 real_judge=true + suppress_placeholder_damage=true"
+    );
+    assert!(snap.heavy && snap.gunfight, "loss 复用 m2heavy 引擎（WE200+WE202），不新增引擎");
+    let loss_logs = loss.logs().join("\n");
+    assert!(
+        loss_logs.contains("占位伤害已压制（调试；非原版）"),
+        "loss 必须明写「调试；非原版」（否则会被误读成原版行为）：{loss_logs}"
+    );
+    assert!(loss_logs.contains("[SLG-REALJUDGE]"), "loss 也应有 realjudge 横幅：{loss_logs}");
+
+    // ①-d 旧 debug 路线（`m2heavy` / `m2heavy_preview`）：两个标志都 false。
+    for (name, preview) in [("m2heavy", false), ("m2heavy_preview", true)] {
+        let Some(mut scene) = start_real(0x0111) else {
+            return;
+        };
+        if preview {
+            scene.debug_m2heavy_preview_setup();
+        } else {
+            scene.debug_m2heavy_setup();
+        }
+        assert!(!scene.real_judge_demo_enabled(), "{name} 不得是 realjudge 路线");
+        assert!(!scene.placeholder_damage_suppressed(), "{name} 不得压制占位伤害");
+        let logs = scene.logs().join("\n");
+        assert!(!logs.contains("占位伤害已压制"), "{name} 不得出现压制横幅：{logs}");
+        let snap = scene.debug_m2approach_snapshot().expect("snapshot");
+        assert!(
+            !snap.suppress_placeholder_damage,
+            "{name} 的 snapshot.suppress_placeholder_damage 必须 false"
+        );
+    }
+}
+
+/// ② **压制真的生效**：loss 路线 300 帧（5 s 逻辑时间，占位每 0.5 s 一发）后，**双方**占位计数
+/// 全为 0；同一时间窗里不带压制的 `m2realjudge` **真的会开火**（否则这条断言是空洞的）。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn m2realjudgeloss_zeroes_placeholder_shots_on_both_sides_while_control_route_fires() {
+    const N: u32 = 300; // 5 s：不压制时每个占位单位约 10 发
+    // ②-a 对照：`m2realjudge`（不压制）—— 双方占位**照常**开火（证明下面的 0 不是"根本没人打"）。
+    let Some(mut control) = start_real(0x0111) else {
+        return;
+    };
+    control.debug_m2realjudge_setup();
+    assert!(!control.placeholder_damage_suppressed());
+    control.handle(InputEvent::Confirm);
+    for _ in 0..N {
+        control.tick(1.0 / 60.0);
+    }
+    let (c_aw, c_ef) = control.shots_fired();
+    println!(
+        "[m2realjudgeloss-test-control] {N} 帧：shots(aw/ef)={c_aw}/{c_ef} ef_destroyed_by_aw={} 存活={:?}",
+        control.ef_destroyed_by_aw_for_test(),
+        control.living()
+    );
+    assert!(
+        c_aw > 0 && c_ef > 0,
+        "对照路线（m2realjudge，不压制）双方占位都必须真的开火：{c_aw}/{c_ef}"
+    );
+
+    // ②-b loss 路线：同样 300 帧，**每帧**都断言占位伤害恒 0（不变量，不是只查末帧）。
+    let Some(mut loss) = start_real(0x0111) else {
+        return;
+    };
+    loss.debug_m2realjudge_loss_setup();
+    loss.handle(InputEvent::Confirm);
+    for i in 0..N {
+        loss.tick(1.0 / 60.0);
+        assert_eq!(
+            loss.shots_fired(),
+            (0, 0),
+            "第 {i} 帧：双方占位弹数必须恒 0（shots_fired_aw/ef）"
+        );
+        assert_eq!(
+            loss.ef_destroyed_by_aw_for_test(),
+            0,
+            "第 {i} 帧：占位不得击毁任何 EF（ef_destroyed_by_aw 只能来自真实子集，此时真实子集还没开打）"
+        );
+        assert_eq!(
+            loss.living().0,
+            loss.aw_total(),
+            "第 {i} 帧：不得有 AW 损失（aw_lost == 0）"
+        );
+    }
+    let (aw, ef) = loss.living();
+    assert_eq!(
+        (aw, ef),
+        (loss.aw_total(), loss.ef_total()),
+        "{N} 帧（5 s）后双方一人未损（占位伤害被压制、真实子集仍在接近中）"
+    );
+    assert!(loss.last_code().is_none(), "远未到 900 s，不得有 code");
+    assert!(loss.busy() && loss.take_outcome().is_none());
+}
+
+/// ③ **真实子集仍然活着**：loss 路线下 MU101↔MU201 的真实战斗照常推进（WE670 真还击、
+/// MU201 真掉血），同时**其余 17 个单位一滴血未掉**（占位被压制）——这是最容易出错的地方：
+/// 压错方向会连真实子集一起压掉。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn m2realjudgeloss_keeps_real_mu101_mu201_subset_fighting_while_others_untouched() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    // 记录初始 HP（除 MU101/MU201 外的 17 个单位必须逐字节不变）。
+    let before: Vec<(String, i64, i64)> = scene
+        .units()
+        .iter()
+        .map(|u| (u.mu_id.clone(), u.hp, u.max_hp))
+        .collect();
+    scene.debug_m2realjudge_loss_setup();
+    scene.handle(InputEvent::Confirm);
+    // 真实子集的首次 WE670 射击在逻辑帧 ~1514（t≈25.1s，射程门 [1000,4000]）——最多跑 2600 帧。
+    let mut ticks = 0u32;
+    let mut first_we670_frame: Option<u32> = None;
+    while ticks < 2600 {
+        scene.tick(1.0 / 60.0);
+        ticks += 1;
+        // 每帧钉死占位不变量（与 ② 同型，但这次真实子集正在开火）。
+        assert_eq!(scene.shots_fired(), (0, 0), "第 {ticks} 帧：占位弹数必须恒 0");
+        assert_eq!(
+            scene.ef_destroyed_by_aw_for_test(),
+            0,
+            "第 {ticks} 帧：此时 MU201 仍活 → 不允许有任何击毁计数"
+        );
+        let snap = scene.debug_m2approach_snapshot().expect("loss snapshot");
+        if first_we670_frame.is_none() && snap.we670_shots_spawned > 0 {
+            first_we670_frame = Some(ticks);
+        }
+        let mu201_hurt = snap.target_hp < snap.target_max_hp;
+        if first_we670_frame.is_some() && mu201_hurt {
+            break;
+        }
+    }
+    let snap = scene.debug_m2approach_snapshot().expect("loss snapshot");
+    println!(
+        "[m2realjudgeloss-test-real] ticks={ticks} 首帧 WE670 发弹={first_we670_frame:?} | \
+         MU201 HP={}/{} | MU101 HP={} | WE670 spawned={} hits={} | shots(aw/ef)={:?} 存活={:?}",
+        snap.target_hp,
+        snap.target_max_hp,
+        scene.unit("MU101").map_or(-1, |u| u.hp),
+        snap.we670_shots_spawned,
+        snap.we670_hits,
+        scene.shots_fired(),
+        scene.living()
+    );
+    // 真实子集活着的证据：**两条都必须在**（不是"或"）。
+    assert!(
+        snap.we670_shots_spawned > 0,
+        "{ticks} 帧内 MU201 槽0 WE670 必须真的发过弹（真实还击没被压制）：{}",
+        snap.we670_shots_spawned
+    );
+    assert!(
+        snap.target_hp < snap.target_max_hp,
+        "MU201 必须被真实武器真的打掉血：{} / {}",
+        snap.target_hp,
+        snap.target_max_hp
+    );
+    assert!(scene.unit("MU201").is_some_and(|u| u.alive), "此时 MU201 应仍存活（只验证掉血，不验证击杀）");
+    // MU101 挨 WE670 真打（若已命中过就必然掉血；没命中也不能说假话）。
+    let we670_hits = snap.we670_hits;
+    let mu101_hp = scene.unit("MU101").map_or(-1, |u| u.hp);
+    assert_eq!(
+        mu101_hp < 5000,
+        we670_hits > 0,
+        "MU101 掉血 ↔ WE670 命中数必须一致（hits={we670_hits} hp={mu101_hp}）"
+    );
+    // 其余 17 个单位：**占位被压制 → 一滴血都没掉**（这才是"压对了方向"的判据）。
+    for (id, hp0, max0) in &before {
+        if id == "MU101" || id == "MU201" {
+            continue;
+        }
+        let u = scene.unit(id).expect("unit");
+        assert_eq!((u.hp, u.alive), (*hp0, true), "{id} 不得被占位伤害动到（hp {hp0} → {}）", u.hp);
+        assert_eq!(*max0, u.max_hp);
+    }
+    assert_eq!(scene.living().0, scene.aw_total(), "aw_lost == 0");
+    assert!(scene.last_code().is_none(), "还没到 900 s，也没全灭");
+}
+
+/// ④ **judge 不冻结**：loss 路线 `battle_elapsed` 随 tick 增长、`timer_remaining()` 单调下降；
+/// 对照 preview 路线（`debug_m2heavy_preview_setup`）在 `preview_finished` 之后**全部冻结**。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn m2realjudgeloss_judge_keeps_running_while_preview_route_freezes_after_finished() {
+    // ④-a loss：逐帧严格增长/下降（不是只看首末差值）。
+    let Some(mut loss) = start_real(0x0111) else {
+        return;
+    };
+    loss.debug_m2realjudge_loss_setup();
+    loss.handle(InputEvent::Confirm);
+    let mut last_elapsed = loss.battle_elapsed();
+    let mut last_timer = loss.timer_remaining();
+    for i in 0..180 {
+        loss.tick(1.0 / 60.0);
+        let e = loss.battle_elapsed();
+        let t = loss.timer_remaining();
+        assert!(e > last_elapsed, "第 {i} 帧：battle_elapsed 必须增长（judge 不冻结）：{last_elapsed} → {e}");
+        assert!(t < last_timer, "第 {i} 帧：timer_remaining 必须单调下降：{last_timer} → {t}");
+        assert_eq!(loss.last_code(), None, "第 {i} 帧：还没判出来");
+        last_elapsed = e;
+        last_timer = t;
+    }
+    let consumed = loss.initial_timer_seconds() - loss.timer_remaining();
+    assert!(
+        (consumed - loss.battle_elapsed()).abs() < 2e-2,
+        "M1 计时扣减必须等于 battle_elapsed（不冻结）：扣了 {consumed}，battle_elapsed={}",
+        loss.battle_elapsed()
+    );
+    println!(
+        "[m2realjudgeloss-test-judge] 180 帧：battle_elapsed={:.3}s timer剩={:.3}s code={:?}",
+        loss.battle_elapsed(),
+        loss.timer_remaining(),
+        loss.last_code()
+    );
+
+    // ④-b 对照 preview：跑到 `preview_finished` 后 battle_elapsed / frame / timer 全部冻结。
+    let Some(mut pv) = start_real(0x0111) else {
+        return;
+    };
+    pv.debug_m2heavy_preview_setup();
+    assert!(!pv.real_judge_demo_enabled() && !pv.placeholder_damage_suppressed());
+    // 只用既有测试钩子把 MU201 的 HP 压到 1，让**真实首命中**直接击毁 → 免跑满 51 s 的近距离接近；
+    // 不改任何规则/伤害公式/火控，只为把「跑到 preview_finished」的调试运行时间压下来（docs/224 同款钩子）。
+    pv.set_unit_hp_for_test("MU201", 1);
+    pv.handle(InputEvent::Confirm);
+    let pf_ticks = run_until_preview_finished(&mut pv, 3000);
+    assert!(
+        pv.preview_finished(),
+        "preview 路线应在 {pf_ticks} tick 内到 preview_finished（MU201 hp=1 后首个真实命中即击毁 + 3.0s 爆炸）"
+    );
+    assert_eq!(pv.last_code(), None, "preview 不产生 code");
+    assert!(pv.victory_write().is_none());
+    let (e0, f0, t0) = (pv.battle_elapsed(), pv.frame_count(), pv.timer_remaining());
+    for _ in 0..120 {
+        pv.tick(1.0 / 60.0);
+    }
+    assert_eq!(pv.battle_elapsed(), e0, "preview 结束后 battle_elapsed 必须冻结");
+    assert_eq!(pv.frame_count(), f0, "preview 结束后 frame 必须冻结");
+    assert_eq!(pv.timer_remaining(), t0, "preview 结束后 M1 计时必须冻结");
+    println!(
+        "[m2realjudgeloss-test-judge] preview 冻结：preview_finished@{pf_ticks} ticks battle_elapsed={e0:.3}s frame={f0}"
+    );
+}
+
+/// ⑤ **code 6 → win=false → 失败不写存档**：`timer<=1e-4` 时 judge 走 code 6（`#220=ON` 负），
+/// 0.6 s 收尾形成 `GameOver`，且**不构造** `victory_write`（原版失败不写 `P+0x27C/P+0x2DC/P+0xCC98`）。
+///
+/// **诚实边界**：这里用既有测试钩子 `force_timer_for_test(0)` 把 `ctx+64` 直接拨到 0 ——
+/// 真机把 900 s 走满的那次取证在 docs/252 §5.1（54019 逻辑帧），单测不重复跑 54000 帧。
+/// 钩子只改 `ctx+64` 一个字段，不改任何单位/规则/判定顺序。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn m2realjudgeloss_code6_defeat_has_no_victory_write() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_m2realjudge_loss_setup();
+    scene.handle(InputEvent::Confirm);
+    for _ in 0..60 {
+        scene.tick(1.0 / 60.0);
+    }
+    scene.force_timer_for_test(0.0);
+    scene.tick(1.0 / 60.0);
+    assert_eq!(scene.last_code(), Some(6), "时间耗尽（#220=ON）→ code 6 负");
+    assert_eq!(scene.win_bit(), Some(false), "code 6 → 胜负位 false（ctx+12684=0）");
+    assert_eq!(scene.shots_fired(), (0, 0), "压制下双方占位弹数仍为 0");
+    assert_eq!(scene.ef_destroyed_by_aw_for_test(), 0, "真实子集还没开打 → 无击毁");
+    assert_eq!(scene.living().1, scene.ef_total(), "13 个 EF 全在（#200 不成立，code 1 不可达）");
+    assert!(scene.take_outcome().is_none(), "0.6 s 收尾未到 → 还没有 outcome");
+    let (outcome, frames) = run_until_outcome(&mut scene, 200);
+    assert_eq!(outcome, Some(SlgOutcome::GameOver), "负 → GameOver（type 17 由宿主处理）");
+    assert_eq!(scene.last_code(), Some(6), "last_code 粘性仍为 6");
+    assert!(frames >= 30, "0.6 s 收尾至少 30 帧，实际 {frames}");
+    assert!(
+        scene.victory_write().is_none(),
+        "失败不得产生结果写回包（不写 P+0x27C/P+0x2DC/P+0xCC98）"
+    );
+    assert!(scene.is_finished());
+    let logs = scene.logs().join("\n");
+    assert!(
+        logs.contains("code=6") && logs.contains("收尾完成"),
+        "应有判定/收尾日志：{logs}"
+    );
+}
