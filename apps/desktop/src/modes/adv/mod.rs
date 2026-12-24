@@ -10661,6 +10661,10 @@ pub(crate) struct AdvSlgProbe {
     pub battle_elapsed: f32,
     /// 判定 code（1..7；未判定 `None`）。
     pub last_code: Option<u8>,
+    /// docs/251：胜负位（原版 `ctx+12684` 的等价物；`m2realjudge` 真结算后才有值）。
+    pub win: Option<bool>,
+    /// docs/251：SLG 是否已 finalize（`finished`；`m2realjudge` 真结算后由 judge 置位）。
+    pub finished: bool,
     /// `(我方 AW 存活数, 敌方存活数)`。
     pub aw_alive: usize,
     pub ef_alive: usize,
@@ -10697,6 +10701,41 @@ pub(crate) struct AdvSlgProbe {
 
 #[cfg(feature = "debug-tools")]
 impl AdvSession {
+    /// docs/251（仅 `debug-tools`）：对当前在屏的 SLG 装载 `m2realjudge` 路线。
+    ///
+    /// 只由 `--debug adv-slg --realjudge` 调用；装载点是
+    /// `SlgScene::debug_m2realjudge_setup()` + `SlgScene::debug_m2approach_view()`，
+    /// 与 `--debug slg --cam-script m2realjudge` **完全同一条 debug 夹具入口**。
+    ///
+    /// **不发明玩家按键**（原版没有“真实判定开关”这种键）；SLG 仍在 `awaiting_order`，
+    /// 之后由调用方注入 `Confirm` 走正常开打入口。已装载/非等待态/SLG 不在屏 → no-op 并返回 false。
+    pub(crate) fn debug_load_m2realjudge(&mut self, time_scale: u32) -> bool {
+        let scene = &mut self.0;
+        let Some(slg) = scene.slg.as_mut() else {
+            println!("  [adv-slg] 装载 m2realjudge 失败：SLG 不在屏");
+            return false;
+        };
+        if !slg.awaiting_order() || slg.preview_demo_enabled() {
+            println!(
+                "  [adv-slg] 装载 m2realjudge 失败：awaiting={} preview_loaded={}（只允许在等待态首次装载）",
+                slg.awaiting_order(),
+                slg.preview_demo_enabled()
+            );
+            return false;
+        }
+        slg.debug_m2realjudge_setup();
+        slg.debug_m2approach_view();
+        if time_scale != 1 {
+            match slg.debug_set_time_scale(time_scale) {
+                Ok(()) => println!(
+                    "  [adv-slg] --time-scale {time_scale}×（仅 m2realjudge；**调试加速，非原版**）：每渲染帧 {time_scale} 个 1/60s 子步"
+                ),
+                Err(e) => eprintln!("  [adv-slg] --time-scale 未生效：{e}"),
+            }
+        }
+        slg.real_judge_demo_enabled()
+    }
+
     /// docs/244（仅 `debug-tools`）：取一帧的真实 ADV + SLG 只读观测。
     ///
     /// 只读：不解锁、不推进、不改任何状态（`&self`）。
@@ -10713,6 +10752,8 @@ impl AdvSession {
             preview_finished: slg.is_some_and(|s| s.preview_finished()),
             battle_elapsed: slg.map_or(0.0, |s| s.battle_elapsed()),
             last_code: slg.and_then(|s| s.last_code()),
+            win: slg.and_then(|s| s.win_bit()),
+            finished: slg.is_some_and(|s| s.is_finished()),
             aw_alive,
             ef_alive,
             table: slg.map_or_else(String::new, |s| s.table_name().to_owned()),

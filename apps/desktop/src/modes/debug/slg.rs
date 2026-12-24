@@ -35,6 +35,7 @@ use crate::modes::slg::{
     M2ApproachSnapshot, SlgOutcome, SlgResultSoa, SlgScene,
     M2APPROACH_WE200_FIRE_SHOT_DELAY, M2APPROACH_WE200_HIT_SHOT_DELAY,
     M2HEAVY_WE202_FIRE_SHOT_DELAY, M2HEAVY_WE202_FLIGHT_SHOT_DELAY, M2HEAVY_WE202_HIT_SHOT_DELAY,
+    MAX_TIME_SCALE,
 };
 #[cfg(feature = "debug-tools")]
 use crate::modes::slg::{M2BATTLE_FINISH_AT, M2BATTLE_PAIRS};
@@ -915,7 +916,15 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
     scan(
         "slg",
         args,
-        &["--payload", "--auto", "--expect", "--max-frames", "--camera", "--cam-script"],
+        &[
+            "--payload",
+            "--auto",
+            "--expect",
+            "--max-frames",
+            "--camera",
+            "--cam-script",
+            "--time-scale",
+        ],
         &[],
         0,
     )?;
@@ -950,11 +959,29 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" | "m2watch" | "m2battle" | "m2approach" | "m2gunfight" | "m2heavy" | "m2key" | "m2efduel" => low,
-            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/m2gunfight/m2heavy/m2key/none，拿到 {raw:?}")),
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" | "m2watch" | "m2battle" | "m2approach" | "m2gunfight" | "m2heavy" | "m2key" | "m2efduel" | "m2realjudge" => low,
+            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/m2gunfight/m2heavy/m2key/m2efduel/m2realjudge/none，拿到 {raw:?}")),
             }
         }
     };
+    // docs/251：`--time-scale N` 只对 `--cam-script m2realjudge` 有效（其它路线解析期就拒绝，
+    // 避免“以为加速了其实没加速”的静默失败）。默认 1 = 旧行为（一帧一步）。
+    let time_scale = match value(args, "--time-scale")? {
+        Some(raw) => raw
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n >= 1 && *n <= MAX_TIME_SCALE)
+            .ok_or_else(|| {
+                format!("--time-scale 需要 1..={MAX_TIME_SCALE} 的整数，拿到 {raw:?}")
+            })?,
+        None => 1,
+    };
+    if time_scale != 1 && cam_script != "m2realjudge" {
+        return Err(format!(
+            "--time-scale 只对 --cam-script m2realjudge 生效（当前 cam-script={cam_script:?}；\
+             其它路线必须保持 1× 以保证逐帧/逐像素回归）"
+        ));
+    }
     Ok(DebugCmd::SlgSandbox {
         payload,
         auto: auto_name(auto).to_owned(),
@@ -962,11 +989,20 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         max_frames,
         camera,
         cam_script,
+        time_scale,
     })
 }
 
 /// 执行 `--debug slg`。
-pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camera: &str, cam_script: &str) -> ExitCode {
+pub(super) fn run(
+    payload: u16,
+    auto: &str,
+    expect: &str,
+    max_frames: u64,
+    camera: &str,
+    cam_script: &str,
+    time_scale: u32,
+) -> ExitCode {
     let auto = match parse_auto(auto) {
         Ok(a) => a,
         Err(e) => {
@@ -1020,12 +1056,20 @@ pub(super) fn run(payload: u16, auto: &str, expect: &str, max_frames: u64, camer
         "m2heavy" => "m2heavy",
         "m2key" => "m2key",
         "m2efduel" => "m2efduel",
+        "m2realjudge" => "m2realjudge",
         other => {
             eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/m2gunfight/m2heavy/m2key/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
-    sandbox_run(payload, auto, expected, max_frames, camera, cam_script, false)
+    // docs/251：`--time-scale` 只对 `m2realjudge`（解析期已拒绝其它组合，这里再守一道）。
+    if time_scale != 1 && cam_script != "m2realjudge" {
+        eprintln!("--time-scale 只对 --cam-script m2realjudge 生效（当前 cam-script={cam_script:?}）");
+        return ExitCode::FAILURE;
+    }
+    sandbox_run(
+        payload, auto, expected, max_frames, camera, cam_script, time_scale, false,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,7 +1138,8 @@ pub(crate) fn run_preview() -> ExitCode {
     } else {
         println!("[slg-preview] auto=none：等待真实玩家 Enter/鼠标左键；不自动 Confirm");
     }
-    sandbox_run(payload, auto, expected, max_frames, camera, cam_script, true)
+    // docs/251：`--slg-preview` 恒 1×（预览路线不加速；旧行为不变）。
+    sandbox_run(payload, auto, expected, max_frames, camera, cam_script, 1, true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1111,6 +1156,13 @@ struct Sandbox {
     expected: Expected,
     max_frames: u64,
     cam_script: &'static str,
+    /// docs/251：`--time-scale N`（**只** `--cam-script m2realjudge` 允许；其它路线解析期就拒绝）。
+    ///
+    /// 语义 = **每个渲染帧跑 N 个 1/60 s 模拟 tick**（不是把 dt 乘大）：每一 tick 的 `dt` 仍是
+    /// `1/60`，所以 16 帧 dt 环 / `0.16` 钳位 / judge 时序 / 真实子集的冷却与积分**与 1× 逐 tick
+    /// 完全一致**，只是渲染帧数变少。**时间加速属调试，非原版**（原版没有加速输出；真实玩家看到的
+    /// 是 1×）。默认 1 → 所有旧路线行为不变。
+    time_scale: u32,
     /// draghold：frame 3 按下并移动，直到 frame 12 才释放（让 frame 10 的截图看到 L 按下态）。
     drag_release_pending: bool,
     /// docs/204：collapseexpand 在 frame 3 折叠后，frame 24 再点折叠底条重新展开（验证两态切换）。
@@ -1171,7 +1223,14 @@ struct Sandbox {
 }
 
 impl Sandbox {
-    fn new(payload: u16, auto: AutoInput, expected: Expected, max_frames: u64, cam_script: &'static str) -> Self {
+    fn new(
+        payload: u16,
+        auto: AutoInput,
+        expected: Expected,
+        max_frames: u64,
+        cam_script: &'static str,
+        time_scale: u32,
+    ) -> Self {
         let assets = match Assets::open_default() {
             Ok(a) => a,
             Err(e) => {
@@ -1182,6 +1241,7 @@ impl Sandbox {
                     expected,
                     max_frames,
                     cam_script,
+                    time_scale,
                 );
             }
         };
@@ -1192,6 +1252,7 @@ impl Sandbox {
             expected,
             max_frames,
             cam_script,
+            time_scale,
             drag_release_pending: false,
             collapse_expand_pending: false,
             collapse_away_pending: false,
@@ -1241,6 +1302,7 @@ impl Sandbox {
         expected: Expected,
         max_frames: u64,
         cam_script: &'static str,
+        time_scale: u32,
     ) -> Self {
         Self {
             assets: None,
@@ -1249,6 +1311,7 @@ impl Sandbox {
             expected,
             max_frames,
             cam_script,
+            time_scale,
             drag_release_pending: false,
             collapse_expand_pending: false,
             collapse_away_pending: false,
@@ -1662,6 +1725,34 @@ impl Sandbox {
                             // 因为只有 preview 才驱动 EF 还击），差别只是 `ef_duel_suppress_mu101`。
                             if let Some(scene) = self.scene.as_mut() {
                                 scene.debug_m2efduel_setup();
+                                scene.debug_m2approach_view();
+                            }
+                        }
+                        "m2realjudge" => {
+                            // docs/251（**仅 debug-tools / 仅 0x0111**）：真实战斗 + **真实判定**。
+                            // 与 preview 完全同一套视觉/火控（preview=true：不画 debug 横幅、真炮塔转向、
+                            // 真 FX/SE、WE670 还击），唯一差别 = **不冻结 judge**：`battle_elapsed`/`timer`
+                            // 照常累加、M1 七条判定照常跑 → last_code/win/outcome/victory_write 真产生；
+                            // 预览结束（preview_finished）也不再回 M1 等待，而是让 judge 决定结局。
+                            // 其余 17 个单位继续走 M1 占位（占位不碰 MU101/MU201），所以 code 1 需要
+                            // “真实打死 MU201 + 占位打死其余 12 个”（docs/250 §5.2）。
+                            // `--time-scale N`（可选）在这里生效（每渲染帧 N 个 1/60s 子步）。
+                            if self.payload != 0x0111 {
+                                println!(
+                                    "[slg-sandbox] cam-script m2realjudge 仅支持 payload=0x0111（当前 0x{:04X}）→ 不装载，按默认局流程",
+                                    self.payload
+                                );
+                            } else if let Some(scene) = self.scene.as_mut() {
+                                if self.time_scale != 1 {
+                                    match scene.debug_set_time_scale(self.time_scale) {
+                                        Ok(()) => println!(
+                                            "[slg-sandbox] --time-scale {}×（仅 m2realjudge；**调试加速，非原版**）：每渲染帧 {} 个 1/60s 子步",
+                                            self.time_scale, self.time_scale
+                                        ),
+                                        Err(e) => eprintln!("[slg-sandbox] --time-scale 未生效：{e}"),
+                                    }
+                                }
+                                scene.debug_m2realjudge_setup();
                                 scene.debug_m2approach_view();
                             }
                         }
@@ -2177,7 +2268,16 @@ impl Drop for Sandbox {
     }
 }
 
-fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u64, camera: &'static str, cam_script: &'static str, preview: bool) -> ExitCode {
+fn sandbox_run(
+    payload: u16,
+    auto: AutoInput,
+    expected: Expected,
+    max_frames: u64,
+    camera: &'static str,
+    cam_script: &'static str,
+    time_scale: u32,
+    preview: bool,
+) -> ExitCode {
     // docs/239：`preview=true` 仅由顶层 `--slg-preview`（run_preview）传入；`--debug slg` 恒 false。
     let kind = if preview { "预览启动（--slg-preview）" } else { "启动" };
     println!(
@@ -2205,7 +2305,7 @@ fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u6
     let exiter = app.exit_handle();
 
     let app = app.on_ready(Box::new(move |_renderer: &mut Renderer| {
-        let mut sb = Sandbox::new(payload, auto, expected, max_frames, cam_script);
+        let mut sb = Sandbox::new(payload, auto, expected, max_frames, cam_script, time_scale);
         let scene = match sb.assets.as_ref() {
             Some(assets) => SlgScene::start(assets, payload),
             None => Err("没有 Assets 入口".to_owned()),
@@ -2217,6 +2317,15 @@ fn sandbox_run(payload: u16, auto: AutoInput, expected: Expected, max_frames: u6
                     println!("[slg-sandbox] 调试相机 cam2（docs/182 初值公式；仅看全场景，不是原版首帧路径）");
                 }
                 println!("[slg-sandbox] SlgScene::start 成功（payload=0x{payload:04X}）");
+                // docs/251：`--time-scale N`（仅 m2realjudge；解析期已拒绝其它组合）。
+                if time_scale != 1 {
+                    match scene.debug_set_time_scale(time_scale) {
+                        Ok(()) => println!(
+                            "[slg-sandbox] --time-scale {time_scale}×：**每个渲染帧跑 {time_scale} 个 1/60s 子步**（每子步 dt 不变；16 帧环/0.16 钳位/judge 时序/冷却逐子步与 1× 一致）；**时间加速属调试，非原版**"
+                        ),
+                        Err(e) => eprintln!("[slg-sandbox] --time-scale 未生效：{e}"),
+                    }
+                }
                 println!("[slg-sandbox] {}", scene.summary());
                 sb.scene = Some(scene);
             }
@@ -2433,6 +2542,7 @@ mod tests {
                 max_frames,
                 camera,
                 cam_script,
+                time_scale,
             } => {
                 assert_eq!(payload, 0x0111);
                 assert_eq!(auto, "confirm");
@@ -2440,6 +2550,7 @@ mod tests {
                 assert_eq!(max_frames, 60 * 60);
                 assert_eq!(camera, "cam1");
                 assert_eq!(cam_script, "none");
+                assert_eq!(time_scale, 1, "默认 time-scale = 1（一帧一步，旧行为）");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -2455,6 +2566,7 @@ mod tests {
                 max_frames,
                 camera,
                 cam_script,
+                time_scale,
             } => {
                 assert_eq!(payload, 0x0121);
                 assert_eq!(auto, "click");
@@ -2462,6 +2574,7 @@ mod tests {
                 assert_eq!(max_frames, 123);
                 assert_eq!(camera, "cam1");
                 assert_eq!(cam_script, "none");
+                assert_eq!(time_scale, 1);
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -2774,6 +2887,7 @@ mod tests {
     fn approach_snap() -> M2ApproachSnapshot {
         M2ApproachSnapshot {
             gunfight: false,
+            real_judge: false,
             frames: 1,
             task_state: 0,
             task_done: false,
@@ -3529,3 +3643,96 @@ mod tests {
     }
 
 }
+    // ---- docs/251：`--cam-script m2realjudge` + `--time-scale N` ----
+
+    /// `m2realjudge` 被解析接受（大小写/空白宽容），旧脚本一个都没被吞。
+    #[test]
+    fn m2realjudge_cam_script_parses_and_keeps_old_scripts() {
+        for raw in ["m2realjudge", "M2RealJudge", "  M2REALJUDGE  "] {
+            let args: Vec<String> = ["--cam-script", raw].iter().map(|s| s.to_string()).collect();
+            match parse(&args).unwrap() {
+                DebugCmd::SlgSandbox { cam_script, time_scale, .. } => {
+                    assert_eq!(cam_script, "m2realjudge");
+                    assert_eq!(time_scale, 1, "默认 time-scale = 1");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        // 旧脚本仍是自己（没被 m2realjudge 前缀/别名吞掉）。
+        for (raw, want) in [
+            ("m2key", "m2key"),
+            ("m2heavy", "m2heavy"),
+            ("m2gunfight", "m2gunfight"),
+            ("m2approach", "m2approach"),
+            ("m2efduel", "m2efduel"),
+            ("none", "none"),
+        ] {
+            let args: Vec<String> = ["--cam-script", raw].iter().map(|s| s.to_string()).collect();
+            match parse(&args).unwrap() {
+                DebugCmd::SlgSandbox { cam_script, .. } => assert_eq!(cam_script, want),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        // 近似拼错必须报错，且错误文案里能看出正确名字。
+        let bad: Vec<String> = ["--cam-script", "m2realjudge2"].iter().map(|s| s.to_string()).collect();
+        let err = parse(&bad).unwrap_err();
+        assert!(err.contains("m2realjudge"), "错误文案应列 m2realjudge：{err}");
+    }
+
+    /// `--time-scale` 白名单：只接受 `m2realjudge` + 1..=64；其它组合解析期就拒绝（不许静默忽略）。
+    #[test]
+    fn time_scale_is_whitelisted_to_m2realjudge_only() {
+        let mk = |extra: &[&str]| -> Vec<String> { extra.iter().map(|s| (*s).to_string()).collect() };
+        // 1) m2realjudge 接受 1..=64。
+        for n in ["1", "2", "8", "64"] {
+            let args = mk(&["--cam-script", "m2realjudge", "--time-scale", n]);
+            match parse(&args).unwrap() {
+                DebugCmd::SlgSandbox { time_scale, .. } => {
+                    assert_eq!(time_scale, n.parse::<u32>().unwrap())
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        // 2) 越界/非数/0 拒绝。
+        for n in ["0", "65", "x", "-1"] {
+            let args = mk(&["--cam-script", "m2realjudge", "--time-scale", n]);
+            assert!(parse(&args).is_err(), "--time-scale {n} 必须拒绝");
+        }
+        // 3) 其它 cam-script 配 N≠1 拒绝（保证旧路线逐帧回归）；N=1 允许（等价默认）。
+        for script in ["none", "m2heavy", "m2key", "m2efduel", "m2approach", "m2gunfight", "toggle"] {
+            let args = mk(&["--cam-script", script, "--time-scale", "2"]);
+            let err = parse(&args).unwrap_err();
+            assert!(
+                err.contains("m2realjudge"),
+                "{script} + --time-scale 2 的报错应点名 m2realjudge：{err}"
+            );
+            let ok = mk(&["--cam-script", script, "--time-scale", "1"]);
+            match parse(&ok).unwrap() {
+                DebugCmd::SlgSandbox { time_scale, .. } => assert_eq!(time_scale, 1),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    /// `m2realjudge` 与 `m2heavy`/`m2efduel` 等**互斥**：一次只能装一条 debug 路线
+    /// （装载入口都是 `debug_m2approach_setup_impl`，第二次调用会覆盖；解析期不允许「同时」）。
+    #[test]
+    fn m2realjudge_is_mutually_exclusive_with_other_routes() {
+        // cam-script 只能有一个值 → 同时给两个时，`scan` 不认识重复键/`value` 取第一个，
+        // 无论如何都**只会**出现一条路线名（这里钉住"不会变成两条"这个结构事实）。
+        let args: Vec<String> = ["--cam-script", "m2realjudge", "--cam-script", "m2heavy"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // 重复键在既有校验里是错误（scan 的未知/重复检查）；若被接受，至少不得产生两条路线。
+        match parse(&args) {
+            Err(_) => {}
+            Ok(DebugCmd::SlgSandbox { cam_script, .. }) => {
+                assert!(
+                    cam_script == "m2realjudge" || cam_script == "m2heavy",
+                    "只允许一条路线名，实际 {cam_script}"
+                );
+            }
+            Ok(other) => panic!("unexpected {other:?}"),
+        }
+    }

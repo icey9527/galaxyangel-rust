@@ -539,6 +539,10 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
     // `debug_m2approach_hud_line()` 对 preview 返回 None）。未按 M 的默认局与旧调试路线
     // （preview=false）继续走原分支，像素/文本逐字节不变。
     if scene.preview_demo_enabled() {
+        // docs/251（**仅** `--cam-script m2realjudge`）：复用本预览面板的样式/几何，但文案按“真实判定”
+        // 改写（本路线**会**结算：code/win/outcome 都是真的）。`real_judge=false`（预览/旧路线）
+        // 走下面原有的字符串 → 预览像素逐字节不变。
+        let real_judge = scene.real_judge_demo_enabled();
         // docs/247：预览 HUD 9 行（标题/口径/状态/MU101 HP/WE670 累计/武器规格×2/炮塔角度/按键）。
         // 真机踩坑：docs/245 首版的副行与规格行实测 628px / 971px，被 `draw_text` 的 max_w 像素截断
         // 成半句（“非原版/未接”之类的诚实口径会被切掉）。现在每行都用 `simhei 15px` 实测宽度
@@ -553,7 +557,11 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
                 fb,
                 6,
                 4,
-                "真实战斗预览 · 非原版完整战斗 · 单舰子集",
+                if real_judge {
+                    "真实战斗 + 真实判定 · 非原版完整战斗 · 单舰子集"
+                } else {
+                    "真实战斗预览 · 非原版完整战斗 · 单舰子集"
+                },
                 C_HINT,
                 470,
             );
@@ -562,13 +570,36 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
                 fb,
                 6,
                 20,
-                "MU101 对 MU201 ｜ WE200+WE202 → MU201 ｜ WE670 → MU101",
+                if real_judge {
+                    "MU101↔MU201 真实子集 ｜ 其余 17 单位 M1 占位 ｜ judge 不冻结"
+                } else {
+                    "MU101 对 MU201 ｜ WE200+WE202 → MU201 ｜ WE670 → MU101"
+                },
                 C_DIM,
-                470,
+                // docs/251：real_judge 那行实测 472 px，`470` 会把结尾「结」截掉 → 给 500。
+                // 面板 512 宽、x=6 起画，500 仍安全（不遮右上时间）。
+                500,
             );
             let u201 = scene.unit("MU201").map(|u| (u.hp, u.max_hp)).unwrap_or((0, 0));
             // 状态行：预览结束/等待/进行中。**不显示** code/胜/负/outcome（预览不结算原版胜负）。
-            let status = if scene.preview_finished() {
+            // docs/251：`m2realjudge` 相反 —— 它就是来结算的，状态行显示真实 code/win/outcome。
+            let status = if real_judge {
+                match (scene.last_code(), scene.win_bit()) {
+                    (Some(code), Some(win)) => format!(
+                        "判定 code={code} {} · 收尾 {:.2}/0.60s · 胜位 ctx+12684={}",
+                        if win { "（胜）" } else { "（负）" },
+                        scene.finish_elapsed_seconds(),
+                        if win { 1 } else { 0 }
+                    ),
+                    _ => format!(
+                        "真实判定中 f={} · 计时剩 {:.1}s · EF 存活 {}/{}",
+                        scene.frame_count(),
+                        scene.timer_remaining(),
+                        scene.living().1,
+                        scene.ef_total()
+                    ),
+                }
+            } else if scene.preview_finished() {
                 // docs/245：结束文案按**真实结果**分叉（谁先死就写谁，不预设）。
                 match scene.preview_mu101_destroyed() {
                     Some(true) => "预览结束：MU101 被击毁（不结算原版胜负）".to_owned(),
@@ -630,7 +661,13 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
                 draw_text(&mut c, fb, 6, 132, &slot3, C_DIM, 470);
             }
             let hint = if scene.preview_finished() {
-                "按 Backspace 或 Enter 返回 M1 等待 · 不回写剧情"
+                if real_judge {
+                    "观战结束 · judge 接管（不恢复快照/不回 M1）"
+                } else {
+                    "按 Backspace 或 Enter 返回 M1 等待 · 不回写剧情"
+                }
+            } else if real_judge {
+                "真实战斗→真实判定→真结算（debug 路线；Backspace 无效）"
             } else if scene.awaiting_order() {
                 "按 Backspace 取消并返回 M1 等待"
             } else {

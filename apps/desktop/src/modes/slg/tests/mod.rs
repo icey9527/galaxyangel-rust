@@ -5135,3 +5135,399 @@ fn m_key_preview_accepts_normal_left_click_to_start_and_ignores_cancel_while_loa
     assert!(snap.frames >= 1, "开打后第一 tick 应推进 489E50 任务：frames={}", snap.frames);
     assert_eq!(scene.last_code(), None, "预览不得产生 M1 判定");
 }
+
+// ============================================================================
+// 17. docs/251：`--cam-script m2realjudge` —— 真实战斗 + **真实判定**（不冻结 judge）
+// ============================================================================
+
+/// 装载后**仍等待**；视觉/火控与 preview 同源，但 `real_judge=true` 独立于 `preview`
+/// （`preview` 是「冻结 judge」的那个语义，本路线把它关掉）。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn m2realjudge_setup_keeps_waiting_and_differs_from_preview_only_by_judge() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert!(scene.awaiting_order());
+    assert!(!scene.real_judge_demo_enabled(), "默认局不是 realjudge 路线");
+    scene.debug_m2realjudge_setup();
+    assert!(scene.awaiting_order(), "装载不得自动开打");
+    assert!(scene.real_judge_demo_enabled());
+    assert!(scene.preview_demo_enabled(), "realjudge 复用 preview 皮肤（不画 debug 横幅）");
+    let snap = scene.debug_m2approach_snapshot().expect("realjudge snapshot");
+    assert!(snap.real_judge, "snapshot.real_judge 应为 true");
+    assert!(snap.heavy && snap.gunfight, "复用 m2heavy 引擎（WE200+WE202）");
+    assert!(snap.we200_enabled && snap.we202_enabled);
+    assert_eq!((snap.frames, snap.bridge_calls, snap.beam_shots), (0, 0, 0), "无 0x1002 bridge");
+    let logs = scene.logs().join("\n");
+    assert!(logs.contains("[SLG-REALJUDGE]"), "应有 realjudge 横幅：{logs}");
+    assert!(!logs.contains("[SLG-DEMO] m2heavy"), "realjudge 不得写旧 m2heavy debug 横幅");
+    for _ in 0..30 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert!(scene.awaiting_order());
+    assert_eq!(scene.frame_count(), 0);
+    assert_eq!(scene.unit("MU201").unwrap().hp, 30000, "未确认前不得扣血");
+}
+
+/// **核心断言**：本路线**不冻结** judge —— `battle_elapsed`/`timer` 照常累加，真实 HP 进
+/// 七条判定，最终 `last_code`/`win`/`outcome`/`victory_write` 真产生（对比：preview 恒 None）。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn m2realjudge_does_not_freeze_judge_and_produces_real_code_and_outcome() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_m2realjudge_setup();
+    scene.handle(InputEvent::Confirm);
+    assert!(!scene.awaiting_order());
+    let t0 = scene.timer_remaining();
+    for _ in 0..120 {
+        scene.tick(1.0 / 60.0);
+    }
+    let t1 = scene.timer_remaining();
+    assert!(t1 < t0 - 1.0, "realjudge 必须照常扣 M1 计时（{t0:.3} -> {t1:.3}）；preview 会冻结");
+    assert!(scene.battle_elapsed() > 1.0);
+    let (outcome, frames) = run_until_outcome(&mut scene, 12_000);
+    let code = scene.last_code();
+    println!(
+        "[m2realjudge-test] frames={frames} code={code:?} win={:?} outcome={outcome:?} battle_elapsed={:.2}s timer剩={:.2}s",
+        scene.win_bit(),
+        scene.battle_elapsed(),
+        scene.timer_remaining()
+    );
+    assert!(code.is_some(), "realjudge 必须真的判出 code（不得像 preview 那样恒 None）");
+    assert!(outcome.is_some(), "realjudge 必须真的形成 outcome");
+    assert!(scene.is_finished());
+    assert_eq!(scene.win_bit(), code.map(|c| c <= 5), "win 位必须与 code<=5 一致");
+    let mu201 = scene.unit("MU201").expect("MU201");
+    assert!(
+        !mu201.alive && mu201.hp <= 0,
+        "MU201 应被真实武器击毁：hp={} alive={}",
+        mu201.hp,
+        mu201.alive
+    );
+    match outcome {
+        Some(SlgOutcome::Advance) | Some(SlgOutcome::Result) => {
+            assert!(scene.victory_write().is_some(), "胜利必须有结果写回包");
+            assert_eq!(code.map(|c| c <= 5), Some(true));
+        }
+        Some(SlgOutcome::GameOver) => {
+            assert!(scene.victory_write().is_none(), "失败不得有结果写回包");
+            assert_eq!(scene.win_bit(), Some(false));
+        }
+        None => panic!("不得是 None"),
+    }
+    let logs = scene.logs().join("\n");
+    assert!(logs.contains("判定 code=") || logs.contains("收尾完成"), "应有判定/收尾日志：{logs}");
+}
+
+/// **诚实分支 a**：`#200=ON` 要求 13 个 EF 全灭；MU201 由真实子集打死、其余 12 个由 M1 占位
+/// 打死 → 本路线**能拿到 code 1**（docs/250 §5.2 的结论只在"不压制占位"这个前提下是本路线的
+/// 实际行为；详见 docs/251 §5 实测）。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn m2realjudge_reaches_code1_by_real_mu201_plus_placeholder_rest() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_m2realjudge_setup();
+    scene.handle(InputEvent::Confirm);
+    let (outcome, frames) = run_until_outcome(&mut scene, 12_000);
+    let code = scene.last_code();
+    let (aw, ef) = scene.living();
+    println!(
+        "[m2realjudge-test-code1] frames={frames} code={code:?} win={:?} outcome={outcome:?} 存活 AW={aw} EF={ef}",
+        scene.win_bit()
+    );
+    assert_eq!(ef, 0, "#200=ON 要求敌方存活数 == 0（13 个 EF 全灭）才 code 1：实际 EF 存活 {ef}");
+    assert_eq!(code, Some(1), "全歼 -> code 1");
+    assert_eq!(scene.win_bit(), Some(true));
+    assert_eq!(outcome, Some(SlgOutcome::Advance), "mp01_1_1 #26=OFF -> Advance");
+    assert!(scene.victory_write().is_some());
+    let mu201 = scene.unit("MU201").expect("MU201");
+    assert_eq!(mu201.target_mu, None, "MU201 死后 target_mu 应清空");
+    assert!(!mu201.alive);
+    assert_eq!(scene.ef_destroyed_by_aw_for_test(), 13, "13 个 EF 全部阵亡（1 真实 + 12 占位）");
+}
+
+/// **诚实分支 b**：`--max-frames` 卡在判出之前 → `code=None`/未判（preview 式的"没结算"只在
+/// 这种情况下出现，且必须是明确记录的事实）。
+///
+/// **实测事实（必须如实记）**：12 个"非 MU201"的 EF 被 M1 占位**先**打死（占位 0.5s/发），
+/// MU101 真实接近到射程并打完 MU201 要 ~51s；因此 **MU201 阵亡当帧就已经是"13 EF 全灭"**。
+/// 所以"在 MU201 死后立刻停"拿不到 `code=None`；`code=None` 只能停在更早（都还没死）。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn m2realjudge_frame_limited_before_verdict_stays_code_none() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_m2realjudge_setup();
+    scene.handle(InputEvent::Confirm);
+    for _ in 0..600 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert_eq!(scene.last_code(), None, "600 帧（≈10s）时不应已有 code");
+    assert!(scene.unit("MU201").is_some_and(|u| u.alive), "MU201 应仍存活（还在射程外）");
+    assert!(scene.living().1 > 0, "其余 EF 仍有存活");
+    assert!(scene.timer_remaining() > 1.0, "远未到 900s 超时");
+    assert!(scene.busy(), "仍在战斗中 -> busy=true");
+    assert!(scene.take_outcome().is_none(), "未判 -> 无 outcome");
+    assert!(!scene.is_finished());
+    println!(
+        "[m2realjudge-test-nocode] frames=600 code=None EF存活={} MU201.alive={} timer剩={:.1}s battle_elapsed={:.2}s",
+        scene.living().1,
+        scene.unit("MU201").is_some_and(|u| u.alive),
+        scene.timer_remaining(),
+        scene.battle_elapsed()
+    );
+}
+
+/// **实测顺序钉死（诚实版）**：其余 12 个 EF 由 M1 占位**先**打死，MU201 是**最后一个**死的
+/// → `code 1` 与"MU201 死"落在**同一 tick**。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn m2realjudge_placeholder_clears_other_efs_before_real_mu201_dies() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_m2realjudge_setup();
+    scene.handle(InputEvent::Confirm);
+    let mut frames = 0u32;
+    let mut ef_when_mu201_died = None;
+    let mut ef_at_last_before = None;
+    while frames < 12_000 {
+        scene.tick(1.0 / 60.0);
+        frames += 1;
+        if scene.unit("MU201").is_some_and(|u| u.alive) {
+            ef_at_last_before = Some(scene.living().1);
+        }
+        if scene.unit("MU201").is_some_and(|u| !u.alive) {
+            ef_when_mu201_died = Some(scene.living().1);
+            break;
+        }
+    }
+    let (ef_before, ef_at_death) = (
+        ef_at_last_before.expect("MU201 生前最后一帧"),
+        ef_when_mu201_died.expect("MU201 阵亡帧"),
+    );
+    println!(
+        "[m2realjudge-test-order] MU201 阵亡帧前 EF 存活={ef_before} → 阵亡帧 EF 存活={ef_at_death}（frames={frames} code={:?}）",
+        scene.last_code()
+    );
+    assert_eq!(ef_before, 1, "MU201 生前最后一帧应只剩它自己（12 个 EF 已被占位清完）：实际 {ef_before}");
+    assert_eq!(ef_at_death, 0, "MU201 阵亡当帧 = 13 EF 全灭");
+    assert_eq!(
+        scene.last_code(),
+        Some(1),
+        "因此 code 1 与 MU201 阵亡在同一 tick 出现（不是更早、也不是更晚）"
+    );
+}
+
+/// **只有 `preview` 冻结 judge**；其它旧 debug 路线（m2approach/m2gunfight/m2heavy）本来就走
+/// judge（靠收尾夹具压 MU103 拿 code 7）。`m2realjudge` 与它们的关键差别是**没有夹具、也不恢复
+/// 快照**（真结算）。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn only_preview_freezes_judge_and_old_debug_routes_keep_their_fixture_semantics() {
+    // ① preview：冻结 M1 计时，600 帧内不产生 code / outcome（docs/241 语义不变）。
+    let Some(mut preview) = start_real(0x0111) else {
+        return;
+    };
+    preview.debug_m2heavy_preview_setup();
+    assert!(!preview.real_judge_demo_enabled());
+    preview.handle(InputEvent::Confirm);
+    let t0 = preview.timer_remaining();
+    for _ in 0..600 {
+        preview.tick(1.0 / 60.0);
+    }
+    assert!(
+        (preview.timer_remaining() - t0).abs() < 1e-3,
+        "preview 仍必须冻结 M1 计时（{t0:.3} -> {:.3}）",
+        preview.timer_remaining()
+    );
+    assert_eq!(preview.last_code(), None, "preview 不得产生 code");
+    assert!(!preview.is_finished());
+    assert!(preview.take_outcome().is_none());
+    // ①b `m2efduel` 也是 `preview=true`（只把 MU101 火力压到 0）→ 同样冻结，语义不变。
+    let Some(mut duel) = start_real(0x0111) else {
+        return;
+    };
+    duel.debug_m2efduel_setup();
+    assert!(!duel.real_judge_demo_enabled());
+    duel.handle(InputEvent::Confirm);
+    let d0 = duel.timer_remaining();
+    for _ in 0..600 {
+        duel.tick(1.0 / 60.0);
+    }
+    assert!(
+        (duel.timer_remaining() - d0).abs() < 1e-3,
+        "m2efduel（preview=true）仍必须冻结 M1 计时（{d0:.3} -> {:.3}）",
+        duel.timer_remaining()
+    );
+    assert_eq!(duel.last_code(), None, "m2efduel 不得产生 code");
+    // ② 旧 debug 路线（preview=false）：**不冻结**（计时照扣）——既有行为（docs/227/234/237），
+    //    它们靠收尾夹具压 MU103 → code 7，不改。
+    for (name, which) in [("m2heavy", 0u8), ("m2approach", 1), ("m2gunfight", 2)] {
+        let Some(mut scene) = start_real(0x0111) else {
+            return;
+        };
+        match which {
+            0 => scene.debug_m2heavy_setup(),
+            1 => scene.debug_m2approach_setup(),
+            _ => scene.debug_m2gunfight_setup(),
+        }
+        assert!(!scene.real_judge_demo_enabled(), "{name} 不得是 realjudge 路线");
+        assert!(!scene.preview_demo_enabled(), "{name} 不是 preview（会画 debug 横幅）");
+        scene.handle(InputEvent::Confirm);
+        let t0 = scene.timer_remaining();
+        for _ in 0..600 {
+            scene.tick(1.0 / 60.0);
+        }
+        assert!(
+            scene.timer_remaining() < t0 - 1.0,
+            "{name} 是旧 debug 路线（不冻结 judge），计时应照扣：{t0:.3} -> {:.3}",
+            scene.timer_remaining()
+        );
+        assert_eq!(scene.last_code(), None, "{name} 10s 内不应已有 code（夹具未到点）");
+        assert!(!scene.is_finished());
+    }
+    // ③ 默认局：照常 code 1 -> Advance。
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert!(!scene.real_judge_demo_enabled());
+    assert_eq!(scene.time_scale(), 1);
+    scene.handle(InputEvent::Confirm);
+    let (outcome, _) = run_until_outcome(&mut scene, 6000);
+    assert_eq!(outcome, Some(SlgOutcome::Advance), "默认局仍是 code 1 -> Advance");
+    assert_eq!(scene.last_code(), Some(1));
+}
+
+/// `--time-scale N` 语义：**只**对 `m2realjudge` 生效；N 个 1/60s 子步 = 一个渲染帧里推进
+/// N 个 M1 帧，而**每子步的 dt 不变**。
+///
+/// 判据用 **frame 恒 4×** + **`fast_battle_elapsed − 4×slow_battle_elapsed` 是常数**：
+/// dt 环前 16 个子步未填满（`v = k·dt/16`），这段"warm-up 欠账"是唯一偏差，它在环填满后
+/// 变成一个**固定常数**（不随帧数增长）→ 正好证明"每子步 dt 与 1× 完全相同"，
+/// 而不是"把 dt 乘 4"（那样比例会稳稳等于 4、且欠账会按 4 倍放大）。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn time_scale_only_applies_to_realjudge_and_runs_n_substeps_per_frame() {
+    // 1) 默认局/旧路线：拒绝设置。
+    let Some(mut plain) = start_real(0x0111) else {
+        return;
+    };
+    assert_eq!(plain.time_scale(), 1);
+    assert!(plain.debug_set_time_scale(4).is_err(), "默认局不得设 time-scale");
+    assert_eq!(plain.time_scale(), 1, "被拒绝后倍率不变");
+    let Some(mut heavy) = start_real(0x0111) else {
+        return;
+    };
+    heavy.debug_m2heavy_setup();
+    assert!(heavy.debug_set_time_scale(4).is_err(), "m2heavy 不得设 time-scale");
+    assert_eq!(heavy.time_scale(), 1);
+    // 2) realjudge：接受 1..=MAX；0/超上限拒绝。
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_m2realjudge_setup();
+    assert_eq!(scene.time_scale(), 1, "默认 1×");
+    assert!(scene.debug_set_time_scale(0).is_err(), "0 必须拒绝");
+    assert!(
+        scene.debug_set_time_scale(super::scene::MAX_TIME_SCALE + 1).is_err(),
+        "超上限必须拒绝"
+    );
+    scene.debug_set_time_scale(4).expect("realjudge 允许设置");
+    assert_eq!(scene.time_scale(), 4);
+    scene.debug_set_time_scale(1).expect("恢复 1×");
+    assert_eq!(scene.time_scale(), 1);
+    // 3) 4× vs 1×：frame 恒 4×；battle_elapsed 的差是固定常数（warm-up 欠账）。
+    let dt = 1.0f32 / 60.0;
+    let Some(mut fast) = start_real(0x0111) else {
+        return;
+    };
+    fast.debug_m2realjudge_setup();
+    fast.handle(InputEvent::Confirm);
+    fast.debug_set_time_scale(4).unwrap();
+    let Some(mut slow) = start_real(0x0111) else {
+        return;
+    };
+    slow.debug_m2realjudge_setup();
+    slow.handle(InputEvent::Confirm);
+    // 先让两边都过了 16 帧 dt 环 warm-up（fast 需要 16 子步 = 4 tick，这里给 100 tick 余量）。
+    for _ in 0..100 {
+        fast.tick(dt);
+        slow.tick(dt);
+    }
+    assert_eq!(fast.frame_count(), 4 * slow.frame_count(), "frame 恒为 4×（子步=帧）");
+    let gap_warm = fast.battle_elapsed() - 4.0 * slow.battle_elapsed();
+    for _ in 0..400 {
+        fast.tick(dt);
+        slow.tick(dt);
+    }
+    assert_eq!(fast.frame_count(), 4 * slow.frame_count(), "frame 恒为 4×（子步=帧）");
+    let gap_after = fast.battle_elapsed() - 4.0 * slow.battle_elapsed();
+    // 容差 2e-3：`battle_elapsed` 是 f32 逐帧累加（此处 ≈27s、2000+ 次加法），f32 舍入漂移
+    // 量级 ~1e-3；若实现是"把 dt 乘 4"则该差会按比例**增长**（400 tick 会差两个数量级以上）。
+    assert!(
+        (gap_after - gap_warm).abs() < 2e-3,
+        "warm-up 之后 4× 与 1× 的 battle_elapsed 之差必须是**固定常数**（每子步 dt 不变）：\
+         第 100 tick 差={gap_warm}，第 500 tick 差={gap_after}"
+    );
+    // 该常数 = 3×Σ_{k=1..15}(16−k)·dt/16 = 3×120/16·dt = 22.5·dt ——
+    // 这是"fast 只多了 warm-up 欠账、其余每子步与 1× 逐位相同"的解析结果。
+    // 若把 dt 乘 4（错误实现），比例会恒等于 4 且不存在这个常数欠账。
+    let expect_gap = 22.5 * dt;
+    assert!(
+        (gap_after - expect_gap).abs() < 2e-3,
+        "欠账应等于 22.5×dt = {expect_gap}（dt 环前 16 子步未填满），实际 {gap_after}"
+    );
+    // 比例 = 4 + 固定欠账/1×已跑时间 → warm-up 之后随帧数**单调趋近 4**（不会稳定在别的值）。
+    // 它是"每子步 dt 相同"的等价表述：欠账不随帧数增长，所以比例只能从上方收敛到 4。
+    let ratio = fast.battle_elapsed() / slow.battle_elapsed();
+    assert!(
+        ratio > 4.0 && ratio < 4.1,
+        "warm-up 之后比例应在 (4, 4.1) 且随帧数趋近 4（欠账固定）：ratio={ratio}"
+    );
+    let predicted = 4.0 + gap_after / slow.battle_elapsed();
+    assert!(
+        (ratio - predicted).abs() < 1e-5,
+        "比例必须严格等于 4 + 欠账/1×已跑时间（{predicted}），实际 {ratio}"
+    );
+}
+
+/// 本路线**没有**「返回 M1 等待」语义：Backspace 被拒绝；战斗中 Enter/左键无效。
+#[cfg(feature = "debug-tools")]
+#[test]
+fn m2realjudge_rejects_backspace_and_return_to_m1() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.debug_m2realjudge_setup();
+    assert!(scene.preview_demo_enabled());
+    scene.handle(InputEvent::SlgKey(0x08));
+    assert!(scene.awaiting_order(), "realjudge 的 Backspace 不得开打");
+    assert!(scene.real_judge_demo_enabled(), "Backspace 不得卸载 realjudge");
+    assert!(scene.preview_demo_enabled());
+    let logs = scene.logs().join("\n");
+    assert!(logs.contains("Backspace 被忽略"), "应如实记录拒绝原因：{logs}");
+    scene.handle(InputEvent::Confirm);
+    for _ in 0..240 {
+        scene.tick(1.0 / 60.0);
+    }
+    let elapsed_before = scene.battle_elapsed();
+    scene.handle(InputEvent::SlgKey(0x08));
+    assert!(scene.real_judge_demo_enabled(), "战斗中 Backspace 不得卸载路线");
+    assert!(!scene.awaiting_order(), "不得回到 M1 等待");
+    assert!(
+        (scene.battle_elapsed() - elapsed_before).abs() < 1e-6,
+        "Backspace 不得回滚 battle_elapsed"
+    );
+    let n1 = scene.logs().iter().filter(|l| l.contains("全军攻击")).count();
+    scene.handle(InputEvent::Confirm);
+    scene.handle(InputEvent::Click { x: 320.0, y: 240.0 });
+    let n2 = scene.logs().iter().filter(|l| l.contains("全军攻击")).count();
+    assert_eq!(n1, n2, "战斗中 Confirm/Click 不得重复下令开打");
+}

@@ -103,6 +103,16 @@ pub(crate) struct Opts {
     pub(crate) slot: usize,
     /// `--no-m`：不按 M，验证「默认 M1 直通」的对照路径。
     pub(crate) no_m: bool,
+    /// docs/251：`--realjudge`：SLG 等待态**直接装载 `m2realjudge` 路线**（真实战斗 + 真实判定），
+    /// 然后 Confirm 开打 → 等 judge 出 code → 真 finalize → outcome → 回写 → 跳章。
+    ///
+    /// 与 `--no-m` 的默认 M1 直通、以及默认的「M 键预览 → 返回 M1」是三条**互斥**的路线，
+    /// 解析期就拒绝组合。装载走 `SlgScene::debug_m2realjudge_setup()`（与
+    /// `--debug slg --cam-script m2realjudge` 同一条 debug 夹具入口，**不新增任何输入键**）。
+    pub(crate) realjudge: bool,
+    /// docs/251：`--realjudge` 下的 `--time-scale N`（每个渲染帧跑 N 个 1/60s 子步；
+    /// 通过 `SlgScene::debug_set_time_scale` 只对 `m2realjudge` 生效）。**调试加速，非原版**。
+    pub(crate) time_scale: u32,
     /// `Some(n)`：预览跑 n 帧后按 Backspace 中途返回（不跑完整个预览）。
     pub(crate) interrupt_frames: Option<u64>,
     /// 渲染帧上限（防挂死）。
@@ -114,19 +124,21 @@ impl Default for Opts {
         Self {
             slot: 0,
             no_m: false,
+            realjudge: false,
+            time_scale: 1,
             interrupt_frames: None,
             max_frames: DEFAULT_MAX_FRAMES,
         }
     }
 }
 
-/// 解析 `--debug adv-slg [--slot N] [--no-m] [--interrupt-frames N] [--max-frames N]`。
+/// 解析 `--debug adv-slg [--slot N] [--no-m] [--realjudge [--time-scale N]] [--interrupt-frames N] [--max-frames N]`。
 pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
     scan(
         "adv-slg",
         args,
-        &["--slot", "--max-frames", "--interrupt-frames"],
-        &["--no-m"],
+        &["--slot", "--max-frames", "--interrupt-frames", "--time-scale"],
+        &["--no-m", "--realjudge"],
         0,
     )?;
     let slot = match value(args, "--slot")? {
@@ -164,9 +176,44 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         }
         None => DEFAULT_MAX_FRAMES,
     };
+    // docs/251：`--realjudge` 与 `--no-m` 互斥（两条路线都要「SLG 等待态之后怎么开打」的决定权）。
+    let realjudge = present(args, "--realjudge");
+    let no_m = present(args, "--no-m");
+    if realjudge && no_m {
+        return Err(
+            "--debug adv-slg: --realjudge 与 --no-m 互斥（前者装载真实战斗+真实判定，后者走默认 M1 直通）"
+                .to_owned(),
+        );
+    }
+    let time_scale = match value(args, "--time-scale")? {
+        Some(raw) => raw
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n >= 1 && *n <= crate::modes::slg::MAX_TIME_SCALE)
+            .ok_or_else(|| {
+                format!(
+                    "--debug adv-slg: --time-scale 需要 1..={} 的整数，拿到 {raw:?}",
+                    crate::modes::slg::MAX_TIME_SCALE
+                )
+            })?,
+        None => 1,
+    };
+    if time_scale != 1 && !realjudge {
+        return Err(format!(
+            "--debug adv-slg: --time-scale 只对 --realjudge 生效（保证默认 M1/预览路线逐帧回归）"
+        ));
+    }
+    if realjudge && interrupt_frames.is_some() {
+        return Err(
+            "--debug adv-slg: --realjudge 无“中途返回 M1”语义（真结算），不能配 --interrupt-frames"
+                .to_owned(),
+        );
+    }
     Ok(DebugCmd::AdvSlg {
         slot,
-        no_m: present(args, "--no-m"),
+        no_m,
+        realjudge,
+        time_scale,
         interrupt_frames,
         max_frames,
     })
@@ -183,6 +230,10 @@ pub(crate) enum Phase {
     ToSlg,
     /// SLG 等待态（`awaiting_order=true`、`frame=0`）：拍等待图，然后按 M（或 `--no-m` 直接进 M1）。
     SlgWaiting,
+    /// docs/251（仅 `--realjudge`）：已装载 `m2realjudge`，等玩家侧 Confirm 开打（真实战斗 + 真实判定）。
+    RealJudgeLoaded,
+    /// docs/251（仅 `--realjudge`）：真实战斗在跑，等 judge 出 code（`last_code` 出现）。
+    RealJudgeRunning,
     /// 已注入 M，等 `preview_loaded`（仍 `awaiting`）。
     MLoaded,
     /// 预览在跑（真实子集帧）。
@@ -206,6 +257,12 @@ pub(crate) enum Phase {
 pub(crate) enum Cmd {
     /// 进程内注入一个输入事件（`AdvSession::handle`；**不经过 OS**）。
     Inject(InputEvent),
+    /// docs/251（仅 `--realjudge`）：直接对 SLG 装载 `m2realjudge` 规则层夹具。
+    ///
+    /// 为什么不是注入某个键：本路线**不发明玩家按键**（原版没有“真实判定开关”这种键），
+    /// 装载点与 `--debug slg --cam-script m2realjudge` 完全同一条调用
+    /// （`SlgScene::debug_m2realjudge_setup` + `debug_m2approach_view`），只作用于 debug 夹具层。
+    LoadRealJudge,
     /// 请求截一张图（名字见 [`Auto::shot_name`]）。
     Shot(String),
     /// 本阶段失败（打印原因、退出码非 0）。
@@ -224,6 +281,10 @@ pub(crate) struct Obs {
     pub(crate) preview_finished: bool,
     pub(crate) battle_elapsed: f32,
     pub(crate) last_code: Option<u8>,
+    /// docs/251：胜负位（原版 `ctx+12684` 等价物；`m2realjudge` 真结算后才有值）。
+    pub(crate) win: Option<bool>,
+    /// docs/251：SLG 是否已 finalize（`finished`）。
+    pub(crate) finished: bool,
     pub(crate) ef_alive: usize,
     pub(crate) aw_alive: usize,
     /// `MU201` 当前 HP（预览/战斗的击毁帧判据）。
@@ -252,6 +313,8 @@ impl Obs {
             preview_finished: p.preview_finished,
             battle_elapsed: p.battle_elapsed,
             last_code: p.last_code,
+            win: p.win,
+            finished: p.finished,
             ef_alive: p.ef_alive,
             aw_alive: p.aw_alive,
             mu201_hp: p.mu201.map(|(h, _)| h).unwrap_or(-1),
@@ -292,6 +355,15 @@ pub(crate) struct Pilot {
     pub(crate) total_frames: u64,
     max_frames: u64,
     no_m: bool,
+    /// docs/251：`--realjudge`（真实战斗 + 真实判定；与 `no_m` 互斥，解析期已保证）。
+    realjudge: bool,
+    /// docs/251：`--realjudge` 下**在屏时观测到**的判定 code / 胜负位 / 战斗时长。
+    ///
+    /// 为什么要在屏时抓：SLG 出栈（跳章）后 `scene.slg` 为 `None`，probe 取不到 `last_code`，
+    /// 于是 verdict 断言只能在"SLG 还在屏、judge 刚判出"那一刻取值。`None` = 本局没判出。
+    observed_code: Option<u8>,
+    observed_win: Option<bool>,
+    observed_elapsed: f32,
     interrupt_frames: Option<u64>,
     /// M 键只按一次。
     m_pressed: bool,
@@ -316,6 +388,10 @@ impl Pilot {
             total_frames: 0,
             max_frames: opts.max_frames,
             no_m: opts.no_m,
+            realjudge: opts.realjudge,
+            observed_code: None,
+            observed_win: None,
+            observed_elapsed: 0.0,
             interrupt_frames: opts.interrupt_frames,
             m_pressed: false,
             mid_shot_done: false,
@@ -396,6 +472,12 @@ impl Pilot {
                     }
                     return Vec::new();
                 }
+                if self.realjudge {
+                    // docs/251：装载 `m2realjudge`（真实战斗 + 真实判定）。先拍等待图，再装载；
+                    // 装载后**仍 awaiting**（不自动开打），由下一阶段 Confirm 开始真实战斗。
+                    self.goto(Phase::RealJudgeLoaded);
+                    return vec![Cmd::LoadRealJudge];
+                }
                 if self.no_m {
                     self.goto(Phase::M1Start);
                     // 下一帧 M1Start 再发 Confirm（stage 首帧 = 1）。
@@ -409,6 +491,7 @@ impl Pilot {
                 Vec::new()
             }
             Phase::MLoaded => {
+                // docs/251：这一段只走默认 M 键预览路线（`--realjudge` 走 RealJudgeLoaded）。
                 if !o.slg_present || !o.awaiting {
                     return vec![Cmd::Fail(format!(
                         "按 M 后 SLG 不在等待态（slg={} awaiting={} preview={}）",
@@ -429,6 +512,64 @@ impl Pilot {
                     }
                     self.goto(Phase::PreviewRunning);
                     return vec![Cmd::Inject(InputEvent::Confirm)];
+                }
+                Vec::new()
+            }
+            // docs/251（仅 `--realjudge`）：已装载 `m2realjudge`，仍 awaiting；拍装载图后
+            // 注入 Confirm 开启真实战斗（走 `SlgScene::handle(Confirm)` → `issue_all_attack`
+            // 的 realjudge 分支：**只启动真实任务 + 给其余 17 个单位下 M1 占位攻击令**）。
+            Phase::RealJudgeLoaded => {
+                if !o.slg_present || !o.awaiting {
+                    return vec![Cmd::Fail(format!(
+                        "装载 m2realjudge 后 SLG 不在等待态（slg={} awaiting={} preview={}）",
+                        o.slg_present, o.awaiting, o.preview_loaded
+                    ))];
+                }
+                if !o.preview_loaded {
+                    if self.phase_frames > 120 {
+                        return vec![Cmd::Fail(
+                            "装载 m2realjudge 后 120 帧内 preview_loaded 恒 false（未装载）".to_owned(),
+                        )];
+                    }
+                    return Vec::new();
+                }
+                if self.phase_frames >= M_SETTLE_FRAMES {
+                    if let Some(c) = self.shot("02_realjudge_loaded") {
+                        return vec![c];
+                    }
+                    self.goto(Phase::RealJudgeRunning);
+                    return vec![Cmd::Inject(InputEvent::Confirm)];
+                }
+                Vec::new()
+            }
+            // docs/251（仅 `--realjudge`）：真实战斗 + 真实判定在跑。观测 `last_code`（judge 真值）。
+            // 判出后**不再注入任何输入**：让 SLG 自己走 0.6s 收尾 → finalize → outcome →
+            // `AdvScene::apply_slg_outcome` → 回写/跳章；到 BackToAdv 由后面的公共断言核对。
+            Phase::RealJudgeRunning => {
+                if !o.slg_present {
+                    return vec![Cmd::Fail("m2realjudge 战斗中 SLG 无提示出栈".to_owned())];
+                }
+                if let Some(code) = o.last_code {
+                    if let Some(c) = self.shot("04_realjudge_verdict") {
+                        println!(
+                            "[adv-slg] m2realjudge 判定：code={code} win={:?} finished={} battle_elapsed={:.3}s（继续等 finalize/outcome/回写/跳章）",
+                            o.win, o.finished, o.battle_elapsed
+                        );
+                        return vec![c];
+                    }
+                    // 记下**观测到的真 code**（SLG 出栈后 probe 就取不到了；verdict 断言用它）。
+                    self.observed_code = Some(code);
+                    self.observed_win = o.win;
+                    self.observed_elapsed = o.battle_elapsed;
+                    self.goto(Phase::M1Running);
+                    return Vec::new();
+                }
+                // 战斗中段图（只拍一次）：真实 3D + HUD（预览皮肤）+ 我方/敌方存活。
+                if !self.mid_shot_done && o.battle_elapsed >= PREVIEW_MID_AT {
+                    self.mid_shot_done = true;
+                    if let Some(c) = self.shot("03_realjudge_combat") {
+                        return vec![c];
+                    }
                 }
                 Vec::new()
             }
@@ -474,6 +615,7 @@ impl Pilot {
                 Vec::new()
             }
             Phase::PreviewReturn => {
+                // docs/251：这一段只走「M 键预览 → 返回 M1」路线（`--realjudge` 不会进这里）。
                 if self.phase_frames == 1 && self.finished_seen {
                     // 自然结束帧：Enter/左键返回 M1 等待（docs/241）。
                     return vec![Cmd::Inject(InputEvent::Confirm)];
@@ -556,6 +698,8 @@ fn phase_name(p: Phase) -> &'static str {
     match p {
         Phase::ToSlg => "ToSlg",
         Phase::SlgWaiting => "SlgWaiting",
+        Phase::RealJudgeLoaded => "RealJudgeLoaded",
+        Phase::RealJudgeRunning => "RealJudgeRunning",
         Phase::MLoaded => "MLoaded",
         Phase::PreviewRunning => "PreviewRunning",
         Phase::PreviewReturn => "PreviewReturn",
@@ -707,6 +851,14 @@ impl Auto {
                         );
                         session.handle(ev);
                     }
+                    Cmd::LoadRealJudge => {
+                        println!(
+                            "[adv-slg] frame={} phase={} 装载 m2realjudge（真实战斗 + 真实判定；debug 夹具，不加玩家按键）",
+                            self.pilot.total_frames,
+                            phase_name(self.pilot.phase)
+                        );
+                        session.debug_load_m2realjudge(self.opts.time_scale);
+                    }
                     Cmd::Shot(tag) => want_shot = Some(tag),
                     Cmd::Fail(msg) => {
                         self.failed = Some(msg);
@@ -826,10 +978,27 @@ impl Auto {
             );
             self.checks.add(
                 "m1_verdict",
-                p.last_code == Some(1) || p.ef_alive == 0,
+                // docs/251 `--realjudge`：判据用**在屏时抓到的真 code**（SLG 出栈后 probe 取不到）。
+                // 其它路线保持原判据（last_code 或 EF 全灭）。
+                if self.opts.realjudge {
+                    self.pilot.observed_code == Some(1) && p.ef_alive == 0
+                } else {
+                    p.last_code == Some(1) || p.ef_alive == 0
+                },
                 format!(
-                    "last_code={:?}（期望 Some(1)，观测可能在收尾瞬间已被消费）| EF存活={}",
-                    p.last_code, p.ef_alive
+                    "last_code={:?}{} | EF存活={}",
+                    p.last_code,
+                    if self.opts.realjudge {
+                        format!(
+                            "（在屏观测 code={:?} win={:?} battle_elapsed={:.3}s，期望 Some(1)/Some(true)）",
+                            self.pilot.observed_code,
+                            self.pilot.observed_win,
+                            self.pilot.observed_elapsed
+                        )
+                    } else {
+                        "（期望 Some(1)，观测可能在收尾瞬间已被消费）".to_owned()
+                    },
+                    p.ef_alive
                 ),
             );
             if let Some(base) = self.baseline {
@@ -992,9 +1161,16 @@ pub(super) fn run(opts: Opts) -> ExitCode {
         println!("[adv-slg] FAIL：全链路未通过（exit 1）");
         return ExitCode::FAILURE;
     }
-    println!(
-        "[adv-slg] PASS：真实 AdvScene→SLG→M 预览→返回 M1→默认 M1 Advance→0140.scn 全链路通过（exit 0；仅 debug-tools 自测）"
-    );
+    if auto.opts.realjudge {
+        println!(
+            "[adv-slg] PASS：真实 AdvScene→SLG→**m2realjudge 真实战斗+真实判定**（在屏 code={:?} win={:?} @{:.3}s）→真 finalize→outcome→真回写（blob[19]/[21] 增量）→0140.scn 跳章→全链路通过（exit 0；仅 debug-tools 自测；无真实键鼠）",
+            auto.pilot.observed_code, auto.pilot.observed_win, auto.pilot.observed_elapsed
+        );
+    } else {
+        println!(
+            "[adv-slg] PASS：真实 AdvScene→SLG→M 预览→返回 M1→默认 M1 Advance→0140.scn 全链路通过（exit 0；仅 debug-tools 自测）"
+        );
+    }
     ExitCode::SUCCESS
 }
 
@@ -1364,6 +1540,8 @@ mod tests {
             DebugCmd::AdvSlg {
                 slot: 0,
                 no_m: false,
+                realjudge: false,
+                time_scale: 1,
                 interrupt_frames: None,
                 max_frames: DEFAULT_MAX_FRAMES,
             }
@@ -1382,6 +1560,8 @@ mod tests {
             DebugCmd::AdvSlg {
                 slot: 2,
                 no_m: true,
+                realjudge: false,
+                time_scale: 1,
                 interrupt_frames: Some(300),
                 max_frames: 9000,
             }

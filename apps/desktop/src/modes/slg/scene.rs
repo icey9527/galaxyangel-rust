@@ -124,6 +124,13 @@ pub(crate) const FINISH_WAIT_SECONDS: f32 = 0.6;
 pub(crate) const SPEED_X10: f32 = 10.0;
 pub(crate) const SPEED_X01: f32 = 0.1;
 
+/// docs/251：`--time-scale N` 的上限（每个渲染帧最多跑 N 个 1/60 s 子步）。
+///
+/// 上限 64 的理由：子步是**独立的 M1 帧**（frame/dt 环/judge 各一次），N 太大会让单渲染帧的
+/// 计算量失控（实时子集每步都要跑真实移动/弹簧/弹体/FX），而调试只需要“把 900 s 压缩一点”。
+/// 默认 1（= 旧行为），**只有 `--cam-script m2realjudge` 允许设**。**时间加速属调试，非原版**。
+pub(crate) const MAX_TIME_SCALE: u32 = 64;
+
 /// **M1 占位**开火间隔：所有单位固定 0.5 s/发（原版武器 `#19` 秒等字段不用于间隔）。
 pub(crate) const M1_FIRE_INTERVAL_SECONDS: f32 = 0.5;
 /// **M1 占位**：主武器 `#10` 缺失时的「击破所需发数」回退。
@@ -679,6 +686,14 @@ struct M2ApproachDemo {
     /// 只由这个独立状态决定“预览皮肤 / 不压 MU103 / 不进入 M1 judge-finalize / 可返回”，
     /// **不**用 heavy/gunfight 推断（旧 m2heavy 仍是 debug 横幅 + 夹具 + GameOver）。
     preview: bool,
+    /// docs/251：**真实战斗 + 真实判定**路线（仅 debug-tools 的 `--cam-script m2realjudge`）。
+    ///
+    /// 复用 `preview=true` 的全部视觉/火控（不画 debug 横幅、真炮塔转向、真 FX/SE、WE670 还击），
+    /// 但**不冻结** M1：`battle_elapsed`/`timer` 照常累加、`judge()` 照常跑 →
+    /// `last_code`/`win`/`outcome`/`victory_write` 正常产生（真结算，不恢复 `PreviewSnapshot`）。
+    ///
+    /// 只有 `debug_m2realjudge_setup()` 置 true；`preview`/`m2weight`/旧路线恒 false。
+    real_judge: bool,
     /// docs/241：仅 preview=true：MU201 已被真实武器击毁且击毁爆炸演出（3.0s）播完后置 true；
     /// 表示“真实战斗预览结束”，**不是** M1 判定/outcome（last_code/win/outcome 保持 None）。
     /// 结束帧冻结等待玩家 Backspace（或 Enter/左键）返回 M1 等待；standalone 等待 Esc/关窗退出。
@@ -762,6 +777,8 @@ pub(crate) struct M2ApproachSnapshot {
     pub gunfight: bool,
     /// docs/237：是否 m2heavy 路线（true 时 m2gunfight 也为 true，并启用槽3 WE202）。
     pub heavy: bool,
+    /// docs/251：是否 `m2realjudge` 路线（真实战斗 + **不冻结** judge；preview 恒 true）。
+    pub real_judge: bool,
     /// task 已跑 tick 数。
     pub frames: u64,
     /// task+60 状态（0/1/2）。
@@ -1570,6 +1587,14 @@ pub(crate) struct SlgScene {
     /// [`Self::drain_sfx_events`] 取走）。M1 占位 / 未开火 / 正式构建恒为空。
     #[cfg(feature = "debug-tools")]
     sfx_events: VecDeque<SlgSfxEvent>,
+    /// docs/251（仅 debug-tools / 仅 `m2realjudge`）：`--time-scale N` = **每个 `tick()` 调用跑
+    /// N 个 1/60 s 子步**（`tick()` 内部循环 `step_once`）。
+    ///
+    /// **恒 1 除 `m2realjudge` 路线显式设置** → 默认局与所有旧路线仍是一帧一步、逐位不变。
+    /// **时间加速属调试，非原版**：每一子步的 `dt` 仍是调用方给的原值（16 帧 dt 环 / `0.16`
+    /// 钳位 / 冷却 / 积分 / judge 时序与 1× **逐子步一致**），只是渲染帧数按 N 缩小。
+    #[cfg_attr(not(feature = "debug-tools"), allow(dead_code))]
+    real_judge_time_scale: u32,
 }
 
 impl SlgScene {
@@ -1890,6 +1915,7 @@ impl SlgScene {
             preview_snapshot: None,
             #[cfg(feature = "debug-tools")]
             sfx_events: VecDeque::new(),
+            real_judge_time_scale: 1,
         };
         let (aw_alive, ef_alive) = scene.living();
         let init = format!(
@@ -1955,15 +1981,13 @@ impl SlgScene {
         // ② 战斗计时照走（step_units 内的真实移动/实弹/爆炸依赖 battle_elapsed），但**不**
         //    扣 M1 900s 计时、**不**走 M1 judge/finalize → 永不产生 last_code/outcome/GameOver。
         // 默认局与旧调试路线（preview=false）走下面原有分支，逐字不变。
-        #[cfg(feature = "debug-tools")]
-        let preview_active = self.debug_m2approach.as_ref().is_some_and(|d| d.preview);
+        // docs/251：`m2realjudge`（`real_judge=true`）**不**在这两条门控里 —— 它要的正是“真实战斗照跑，
+        // 但 judge 不冻结”。`preview_active` 只表示“冻结 M1 的 preview 语义”，与“预览皮肤”无关。
         #[cfg(feature = "debug-tools")]
         let preview_done = self
             .debug_m2approach
             .as_ref()
-            .is_some_and(|d| d.preview && d.preview_finished);
-        #[cfg(not(feature = "debug-tools"))]
-        let preview_active = false;
+            .is_some_and(|d| d.preview && !d.real_judge && d.preview_finished);
         #[cfg(not(feature = "debug-tools"))]
         let preview_done = false;
         if preview_done {
@@ -1975,9 +1999,35 @@ impl SlgScene {
         if self.awaiting_order {
             return;
         }
+        // docs/251：`--time-scale N` = 本帧跑 N 个**独立子步**（每一子步仍是一帧的正常量化：
+        // frame +=1、dt 环采样、0.16 钳位、judge/收尾各一次）。N 恒 1（默认/所有旧路线）→
+        // 下面就是原来那一帧的全部逻辑，逐位不变。子步中途已形成 outcome（`!busy()`）→
+        // 立即收手（原版一帧只走一次状态机，这里只为压缩渲染帧数，不额外推进已结束的战局）。
+        for _ in 0..self.effective_time_scale() {
+            self.step_once(dt);
+            if self.finished {
+                break;
+            }
+        }
+    }
+
+    /// 一帧（一个 1/60 s 量化的状态机步）。`tick()` 默认只调一次；`m2realjudge` 的
+    /// `--time-scale N` 会在同一渲染帧里连调 N 次（每步的 `dt` 不变）。
+    fn step_once(&mut self, dt: f32) {
+        // docs/251：preview 冻结门控（real_judge 例外）。放在子步内是因为 `--time-scale` 的
+        // 子步之间状态可能变化（如 preview_finished 被置位）；N=1 时与放在外层完全等价。
+        #[cfg(feature = "debug-tools")]
+        let preview_active = self
+            .debug_m2approach
+            .as_ref()
+            .is_some_and(|d| d.preview && !d.real_judge);
+        #[cfg(not(feature = "debug-tools"))]
+        let preview_active = false;
         self.frame = self.frame.wrapping_add(1);
 
         // 原版 slg::Update 在进 sub_42E920 之前乘倍速（10×/0.1×）；M1 恒 1.0，不接按键。
+        // docs/251：`--time-scale N` **不**改这里 —— 它是“每帧跑 N 个 1/60 s 子步”（见 `tick`），
+        // 所以每一子步的 dt 仍是原值（16 帧环/0.16 钳位/冷却/积分逐子步与 1× 一致）。
         let raw = if dt.is_finite() && dt > 0.0 {
             dt * self.speed_multiplier
         } else {
@@ -2077,11 +2127,24 @@ impl SlgScene {
         #[cfg(feature = "debug-tools")]
         if self.debug_m2approach.is_some() {
             self.debug_m2approach_step(dt);
-            return;
+            // docs/251（**仅 `--cam-script m2realjudge`**）：真实子集只结算 MU101/MU201 这一对；
+            // 其余 17 个单位仍要按 M1 占位互打（否则 12 个 EF 永不死 → code 1 永远不可达，
+            // docs/250 §5.2）。所以本路线**不**在这里 return，继续走下面的占位循环，
+            // 但循环/选敌都避开这一对（`real_judge_pair`）。其它路线（preview/m2approach/
+            // m2gunfight/m2heavy/m2efduel）`real_judge=false` → 仍然立刻 return，逐字不变。
+            if !self.debug_m2approach.as_ref().is_some_and(|d| d.real_judge) {
+                return;
+            }
         }
+        // docs/251：本路线要跳过的两个单位下标（只有 real_judge 时 Some）。
+        let rj_pair = self.real_judge_pair();
         let n = self.units.len();
         for i in 0..n {
             if !self.units[i].alive || self.units[i].order != ORDER_ATTACK {
+                continue;
+            }
+            // docs/251：这一对的 HP 只由真实子集结算 → 占位不得当攻击者（也不得被选成目标）。
+            if rj_pair.is_some_and(|(o, t)| i == o || i == t) {
                 continue;
             }
             // 1) 目标：仍存活则沿用；否则重选最近存活敌人（占位规则）。
@@ -2103,6 +2166,23 @@ impl SlgScene {
                     }
                     None => continue,
                 },
+            };
+            // docs/251（仅 `m2realjudge`）：既有 `target_mu` 可能还指着 MU101/MU201（开局 `#111`
+            // 或全军攻击的默认分配）——本路线这两个单位的 HP 只由真实子集结算，占位不得打。
+            let target_idx = match rj_pair {
+                Some((o, t)) if target_idx == o || target_idx == t => {
+                    match self.nearest_living_enemy(i) {
+                        Some(n) => {
+                            self.units[i].target_mu = Some(self.units[n].mu_id.clone());
+                            n
+                        }
+                        None => {
+                            self.units[i].target_mu = None;
+                            continue;
+                        }
+                    }
+                }
+                _ => target_idx,
             };
             // 2) M2 第一版：0x1002 光束真实切片（docs/191）。返回 true = 本帧已由真实规则接管。
             if self.step_beam_unit(i, target_idx, dt) {
@@ -2520,9 +2600,15 @@ impl SlgScene {
     /// 与 `i` 阵营不同、存活的最近单位下标（平方距离，坐标取矩阵平移；并列取下标小者）。
     fn nearest_living_enemy(&self, i: usize) -> Option<usize> {
         let me = &self.units[i];
+        // docs/251（仅 debug `m2realjudge`）：M1 占位必须回避 MU101/MU201 这一对
+        // （它们只由真实子集结算 HP）。其它路线 `pair` 恒 None → 选择逻辑逐字不变。
+        let pair = self.real_judge_pair();
         let mut best: Option<(usize, f32)> = None;
         for (j, other) in self.units.iter().enumerate() {
             if !other.alive || other.faction == me.faction {
+                continue;
+            }
+            if pair.is_some_and(|(o, t)| j == o || j == t) {
                 continue;
             }
             let dx = other.pos[0] - me.pos[0];
@@ -2535,6 +2621,71 @@ impl SlgScene {
             }
         }
         best.map(|(j, _)| j)
+    }
+
+    /// docs/251（仅 debug-tools `--cam-script m2realjudge`）：M1 占位必须**回避**的两个单位下标
+    /// `(MU101 owner, MU201 target)`——这一对的 HP 只由真实子集（WE200/WE202/WE670）结算，
+    /// 占位既不能当攻击者也不能当目标，否则真实 HP 会被占位公式污染。
+    ///
+    /// 其它路线（默认局 / preview / m2approach / m2gunfight / m2heavy / m2efduel）恒 `None`
+    /// → 下面的占位规则与选敌逻辑一个字节都不变。
+    fn real_judge_pair(&self) -> Option<(usize, usize)> {
+        #[cfg(feature = "debug-tools")]
+        {
+            let d = self.debug_m2approach.as_ref()?;
+            if d.real_judge {
+                return Some((d.owner_idx, d.target_idx));
+            }
+        }
+        None
+    }
+
+    /// docs/251（仅 debug-tools / 仅 `m2realjudge`）：当前是否处于「真实战斗 + 真实判定」路线。
+    ///
+    /// 默认局与所有旧路线（preview/m2approach/m2gunfight/m2heavy/m2efduel）恒 `false`。
+    pub fn real_judge_demo_enabled(&self) -> bool {
+        #[cfg(feature = "debug-tools")]
+        {
+            if let Some(d) = self.debug_m2approach.as_ref() {
+                return d.real_judge;
+            }
+        }
+        false
+    }
+
+    /// docs/251（仅 debug-tools / 仅 `m2realjudge`）：`--time-scale N` 的当前倍率
+    /// （**只在本路线生效**；其它路线恒 1）。
+    pub fn time_scale(&self) -> u32 {
+        self.effective_time_scale()
+    }
+
+    /// `tick()` 实际使用的子步数：只有 `m2realjudge` 路线会 > 1（并夹到 1..=64）。
+    fn effective_time_scale(&self) -> u32 {
+        if self.real_judge_demo_enabled() {
+            self.real_judge_time_scale.clamp(1, MAX_TIME_SCALE)
+        } else {
+            1
+        }
+    }
+
+    /// docs/251（仅 debug-tools / 仅 `m2realjudge`）：设置 `--time-scale N`（1..=`MAX_TIME_SCALE`）。
+    ///
+    /// 拒绝 0/超上限/非本路线（返回 `Err`，**不改**任何状态）。**时间加速属调试，非原版**。
+    #[cfg(feature = "debug-tools")]
+    pub fn debug_set_time_scale(&mut self, scale: u32) -> Result<(), String> {
+        if !self.real_judge_demo_enabled() {
+            return Err(
+                "--time-scale 只对 --cam-script m2realjudge 生效（当前路线 real_judge=false；不改任何状态）"
+                    .to_owned(),
+            );
+        }
+        if scale == 0 || scale > MAX_TIME_SCALE {
+            return Err(format!(
+                "--time-scale 需要 1..={MAX_TIME_SCALE}，拿到 {scale}"
+            ));
+        }
+        self.real_judge_time_scale = scale;
+        Ok(())
     }
 
     /// 存活数 `(AW, EF)`。
@@ -2785,8 +2936,13 @@ impl SlgScene {
                 // docs/241：预览装载/进行中不落 M1 全军攻击；预览结束帧的 Enter = 返回 M1 等待。
                 // 注意：预览已装载但仍 awaiting_order 时，Enter 仍是“确认开打”（走 issue_all_attack
                 // 的 debug_m2approach 分支，只启动预览任务不下 M1 全军攻击令）。
+                // docs/251：`m2realjudge` 路线**没有**“返回 M1 等待”语义（真结算）；战斗中的
+                // Enter/左键一律忽略，结局由 judge 决定。
                 #[cfg(feature = "debug-tools")]
                 if self.debug_preview_active() && !self.awaiting_order {
+                    if self.real_judge_demo_enabled() {
+                        return;
+                    }
                     if self.debug_preview_is_finished() {
                         self.debug_preview_return("Enter（预览结束）");
                     }
@@ -2804,6 +2960,10 @@ impl SlgScene {
                     // docs/241：预览装载/进行中左键不落 M1 开打；预览结束帧的左键 = 返回 M1 等待。
                     #[cfg(feature = "debug-tools")]
                     if self.debug_preview_active() && !self.awaiting_order {
+                        // docs/251：`m2realjudge` 不返回 M1 等待（真结算）。
+                        if self.real_judge_demo_enabled() {
+                            return;
+                        }
                         if self.debug_preview_is_finished() {
                             self.debug_preview_return("Click（预览结束）");
                         }
@@ -2884,8 +3044,16 @@ impl SlgScene {
                 // docs/241（仅 debug-tools）：Backspace = 结束真实战斗预览并返回 M1 等待
                 // （装载后/进行中/结束帧均可；未装载预览时 no-op）。不是原版指令键；normal
                 // SlgScene 的 Esc 语义不变，standalone 的 Esc 仍由窗口层直接退出。
+                // docs/251：`m2realjudge` **没有**“返回 M1 等待”语义（真结算，结局由 judge 决定）
+                // → Backspace 明确拒绝并如实记一行日志，不静默吞掉（避免误以为“按了没用”）。
                 #[cfg(feature = "debug-tools")]
                 if self.debug_preview_active() {
+                    if self.real_judge_demo_enabled() {
+                        let line = "[SLG-REALJUDGE] Backspace 被忽略：本路线不恢复 PreviewSnapshot、不返回 M1 等待；结局由 M1 judge 决定（等 code 1/6/7 或 --max-frames 到）".to_owned();
+                        println!("[SLG] {line}");
+                        self.push_log(line);
+                        return;
+                    }
                     self.debug_preview_return("Backspace");
                 }
             }
@@ -3163,6 +3331,18 @@ impl SlgScene {
     #[cfg(feature = "debug-tools")]
     fn debug_preview_return(&mut self, via: &str) {
         if !self.debug_preview_active() {
+            return;
+        }
+        // docs/251：`m2realjudge` 路线**不**恢复快照（真结算）。这里再守一道：即使从别的入口
+        // 调到本函数，也绝不把已经跑出来的真实战果/判定擦掉。
+        if self.real_judge_demo_enabled() {
+            let line = format!(
+                "[SLG-REALJUDGE] 预览返回请求（{via}）被拒绝：m2realjudge 路线不恢复 PreviewSnapshot、不返回 M1 等待；\
+                 last_code={:?} win={:?} outcome={:?}（保留真实结算结果）",
+                self.last_code, self.win, self.outcome
+            );
+            println!("[SLG] {line}");
+            self.push_log(line);
             return;
         }
         let Some(snap) = self.preview_snapshot.take() else {
@@ -4570,7 +4750,7 @@ pub fn debug_rat_sp_full(&mut self) {
     /// 其它单位保持默认/静止（本 debug 路线不进入 M1 占位开火/伤害）。
     #[cfg(feature = "debug-tools")]
     pub fn debug_m2approach_setup(&mut self) {
-        self.debug_m2approach_setup_impl(false, false, false);
+        self.debug_m2approach_setup_impl(false, false, false, false);
     }
 
     /// docs/234（仅 debug-tools，仅 0x0111）：`--cam-script m2gunfight` 规则层夹具。
@@ -4579,7 +4759,7 @@ pub fn debug_rat_sp_full(&mut self) {
     /// state2→0→1→2 回转多次再攻。旧 `debug_m2approach_setup` 的行为/日志/截图时点完全不变。
     #[cfg(feature = "debug-tools")]
     pub fn debug_m2gunfight_setup(&mut self) {
-        self.debug_m2approach_setup_impl(true, false, false);
+        self.debug_m2approach_setup_impl(true, false, false, false);
     }
 
     /// docs/237（仅 debug-tools，仅 0x0111）：`--cam-script m2heavy` 规则层夹具。
@@ -4588,7 +4768,7 @@ pub fn debug_rat_sp_full(&mut self) {
     /// 旧 `m2gunfight` / `m2approach` 完全不受影响（独立 `heavy` 标志）。
     #[cfg(feature = "debug-tools")]
     pub fn debug_m2heavy_setup(&mut self) {
-        self.debug_m2approach_setup_impl(true, true, false);
+        self.debug_m2approach_setup_impl(true, true, false, false);
     }
 
     /// docs/241（仅 debug-tools，仅 0x0111）：**玩家真实战斗预览**的规则层入口（preview=true）。
@@ -4598,7 +4778,7 @@ pub fn debug_rat_sp_full(&mut self) {
     /// judge·finalize·outcome/可返回 M1 等待。旧 `debug_m2heavy_setup()` 仍恒 preview=false。
     #[cfg(feature = "debug-tools")]
     pub fn debug_m2heavy_preview_setup(&mut self) {
-        self.debug_m2approach_setup_impl(true, true, true);
+        self.debug_m2approach_setup_impl(true, true, true, false);
     }
 
     /// docs/245（**仅 debug-tools，仅 0x0111**）：`--cam-script m2efduel` 规则层入口。
@@ -4612,17 +4792,47 @@ pub fn debug_rat_sp_full(&mut self) {
     /// 还击）。本路线只为给「MU101 被击毁」分支提供**真实数据**证据（15 发 × 345）。
     #[cfg(feature = "debug-tools")]
     pub fn debug_m2efduel_setup(&mut self) {
-        self.debug_m2approach_setup_impl(true, true, true);
+        self.debug_m2approach_setup_impl(true, true, true, false);
         if let Some(d) = self.debug_m2approach.as_mut() {
             d.ef_duel_suppress_mu101 = true;
         }
     }
 
+    /// docs/251（**仅 debug-tools，仅 0x0111**）：`--cam-script m2realjudge` 规则层入口。
+    ///
+    /// 场景语义 = 「**真实战斗照常跑，但**不冻结** M1 的七条 judge**」：
+    ///
+    /// * 视觉/火控与 `preview`（docs/241）**完全同一套**：`preview=true` → 不画 debug 横幅、
+    ///   真炮塔转向（docs/247）、真 FX/SE（docs/233/237）、MU201 槽0 WE670 真还击（docs/245）；
+    /// * **不冻结**：`tick()` 里 `battle_elapsed`/`timer` 照常累加、`judge()` 照常跑
+    ///   → `last_code`/`win`/`outcome`/`victory_write` 正常产生（真结算）；
+    /// * **不拍/不恢复 `PreviewSnapshot`**：本路线没有“返回 M1 等待”语义（Backspace 被拒绝）；
+    /// * `preview_finished` 仍然只在「我方观战结束」时置位（MU201 或 MU101 被击毁 + 击毁爆炸播完），
+    ///   但**不再冻结 tick**：judge 决定结局（docs/250 §5.2 推演：只击毁 MU201 拿不到 code 1，
+    ///   其余 12 个 EF 要靠 M1 占位打完才可能 code 1；否则 900 s 到 → code 6 负）。
+    ///
+    /// **DEBUG 边界（不许当成原版）**：MU101/MU201 这一对由真实子集驱动（真实移动/WE200/WE202/
+    /// WE670/真实 HP），其余 17 个单位（5 AW + 12 EF）仍由 M1 **占位**规则互打（占位伤害/0.5 s 间隔），
+    /// 且占位不把这一对当攻击者或目标（避免占位伤害污染真实 HP）；结果数字仍是 M1 占位公式
+    /// （`arrC/D/E/F` 非 `sub_435840` 原版口径）。**默认局与其它路线一行不变**。
     #[cfg(feature = "debug-tools")]
-    fn debug_m2approach_setup_impl(&mut self, gunfight: bool, heavy: bool, preview: bool) {
+    pub fn debug_m2realjudge_setup(&mut self) {
+        self.debug_m2approach_setup_impl(true, true, true, true);
+    }
+
+    #[cfg(feature = "debug-tools")]
+    fn debug_m2approach_setup_impl(
+        &mut self,
+        gunfight: bool,
+        heavy: bool,
+        preview: bool,
+        real_judge: bool,
+    ) {
         use super::r#move::{MotionUnitState, MoveTask};
         // docs/241：route 仅用于日志文本；preview 路线的日志明确标 preview（不影响旧路线文本）。
-        let route = if preview {
+        let route = if real_judge {
+            "m2realjudge"
+        } else if preview {
             "preview"
         } else if heavy {
             "m2heavy"
@@ -4726,7 +4936,18 @@ pub fn debug_rat_sp_full(&mut self) {
         let target_class = self.units[target_idx].class_code.clone();
         let spec = unit.spec;
         let f = unit.forward();
-        let banner = if preview {
+        let banner = if real_judge {
+            "[SLG-REALJUDGE] 真实战斗 + 真实判定（仅 debug `--cam-script m2realjudge`；非原版完整战斗/非默认局）：\
+             MU101 对 MU201 用与 preview 完全同一套真实子集（真实 489E50 移动回转 + WE200 槽0 机关炮 + WE202 槽3 中型导弹实弹 + \
+             MU201 槽0 WE670 还击 + 真实枪口/命中/击毁 CEffect 与 SE + 真炮塔转向），**但 preview 的“冻结 judge”被去掉**：\
+             battle_elapsed/timer 照常累加、M1 七条判定（6→7→1→2→3→4→5）照常跑 → last_code/win/outcome/victory_write 正常产生，\
+             预览结束（preview_finished）也不再回 M1 等待，而是让 judge 决定结局并照常 finalize → outcome → 回写 → 跳章；\
+             不拍/不恢复 PreviewSnapshot（本路线无“返回 M1”语义）。\
+             其余 17 个单位（5 AW + 12 EF）仍由 M1 占位规则互打（占位伤害/0.5s 间隔；占位不把 MU101/MU201 当攻击者或目标）；\
+             因此 code 1 要求 13 个 EF 全灭 = “真实打死 MU201” + “占位打死其余 12 个”，只击毁 MU201 拿不到 code 1（docs/250 §5.2）；\
+             无 0x1002 特殊束/bridge（oe130/oe521 恒 0）；省略避碰(47CBA0)/路径(433440)/完整自动索敌/CShot 几何（线段-包围球近似）"
+                .to_owned()
+        } else if preview {
             "[SLG-PREVIEW] 真实战斗预览（玩家主动进入；非原版完整战斗/非默认局）：MU101 对 MU201 单舰子集——真实 489E50 移动回转 + WE200 槽0 机关炮 + WE202 槽3 中型导弹实弹 + 击毁 oe050A 爆炸；\
              无 0x1002 特殊束；省略避碰(47CBA0)/路径(433440)/自动索敌全分支/CShot 几何（线段-包围球近似）；\
              MU201 真实 HP→0 后不压 MU103、不进入 M1 judge/finalize/outcome（不结算原版胜负、不回写剧情）；击毁爆炸演完（3.0s）后预览结束，Backspace 可随时返回 M1 等待"
@@ -5095,6 +5316,7 @@ pub fn debug_rat_sp_full(&mut self) {
             gunfight,
             heavy,
             preview,
+            real_judge,
             preview_finished: false,
             owner_idx,
             target_idx,
@@ -5617,6 +5839,7 @@ pub fn debug_rat_sp_full(&mut self) {
     #[cfg(feature = "debug-tools")]
     pub fn debug_m2approach_view(&mut self) {
         let route = match self.debug_m2approach.as_ref() {
+            Some(d) if d.real_judge => "m2realjudge",
             Some(d) if d.preview => "preview",
             Some(d) if d.gunfight => "m2gunfight",
             _ => "m2approach",
@@ -5682,7 +5905,11 @@ pub fn debug_rat_sp_full(&mut self) {
         let heavy = demo.heavy;
         // docs/241：preview 路线的日志标签用 "preview"（只影响文案；旧路线保持原文）。
         let preview = demo.preview;
-        let route = if preview {
+        // docs/251：`m2realjudge` 独立标签（用于“仅本路线”的日志文案；数值/时序与 preview 同源）。
+        let real_judge = demo.real_judge;
+        let route = if real_judge {
+            "m2realjudge"
+        } else if preview {
             "preview"
         } else if heavy {
             "m2heavy"
@@ -7074,6 +7301,34 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                 if since_death >= M2GUNFIGHT_FINISH_DELAY || mu101_kill_due {
                     demo.preview_finished = true;
                     let t = self.battle_elapsed;
+                    // docs/251：`m2realjudge` 的“预览结束”只表示**我方观战结束**，不是战斗结束：
+                    // 计时/judge 继续跑（结局由 judge 决定）。这里只打一行诚实的现状，不改任何数值，
+                    // 也**不**沿用 preview 那句 “last_code=None / 不进入 judge” 的文案（那对本路线是假的）。
+                    if demo.real_judge {
+                        let (aw_alive, ef_alive) = self.living_counts();
+                        let line = format!(
+                            "[SLG-REALJUDGE t={:.2}s f={}] 观战结束（preview_finished=true）但**不结算**：\
+                             MU101 hp={} alive={} · MU201 hp={} alive={} · MU103 hp={} alive={}；\
+                             存活 AW {aw_alive}/{} EF {ef_alive}/{} · last_code={:?} win={:?}（judge 仍在跑；\
+                             本路线不恢复快照、不回 M1 等待；结局由 M1 七条判定决定：13 EF 全灭→code 1、900s 到→code 6、MU103 死→code 7）",
+                            t,
+                            demo.frames,
+                            self.units[owner_idx].hp,
+                            self.units[owner_idx].alive,
+                            self.units[target_idx].hp,
+                            self.units[target_idx].alive,
+                            self.unit("MU103").map_or(-1, |u| u.hp),
+                            self.unit("MU103").is_some_and(|u| u.alive),
+                            self.aw_total,
+                            self.ef_total,
+                            self.last_code,
+                            self.win,
+                        );
+                        println!("[SLG] {line}");
+                        self.push_log(line);
+                        self.debug_m2approach = Some(demo);
+                        return;
+                    }
                     let killer = demo
                         .weapon
                         .as_ref()
@@ -7509,6 +7764,7 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
         Some(M2ApproachSnapshot {
             gunfight: d.gunfight,
             heavy: d.heavy,
+            real_judge: d.real_judge,
             frames: d.frames,
             task_state: d.task.state.code(),
             task_done: d.task_done,
@@ -7643,6 +7899,7 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
         // docs/241：玩家真实战斗预览**不**画旧 debug 横幅/动态状态行（render.rs 的
         // `if let Some(line)` 整块因此跳过；preview 皮肤由 build_real_hud 的预览护栏标签负责）。
         // 旧调试路线（preview=false，含 m2heavy/m2gunfight/m2approach）逐字不变。
+        // docs/251：`m2realjudge` 同样 preview=true → 这里也返回 None（不画 debug 横幅，像素与 preview 同源）。
         if d.preview {
             return None;
         }
@@ -7694,6 +7951,52 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
     #[cfg(feature = "debug-tools")]
     pub fn debug_m2approach_summary(&self) -> Option<String> {
         let d = self.debug_m2approach.as_ref()?;
+        // docs/251：`m2realjudge` 用独立摘要（关键差异 = judge/结算真值；移动/武器明细沿用 heavy 段）。
+        if d.real_judge {
+            // 移动/WE200/WE202 明细与 `m2heavy` 是**同一套代码**（同一真实子集），只是路线名不同 →
+            // 把段内标签换成 m2realjudge（数值/字段一字不改；诚实标注见下方 REALJUDGE 段）。
+            let mut s = self.debug_m2heavy_summary(d).replace("m2heavy", "m2realjudge");
+            let (aw, ef) = self.living_counts();
+            let mut judge = format!(
+                "\n[SLG-REALJUDGE-SUMMARY] m2realjudge：真实战斗 + **真实判定**（不冻结 judge；不恢复 PreviewSnapshot）\
+                 ｜ticks={} (≈{:.2}s) battle_elapsed={:.3}s timer剩={:.3}s/初{:.0}s｜preview_finished={}｜\
+                 last_code={:?} win={:?} code_frame={:?} finish_elapsed={:.3}s outcome={:?} finished={} victory_write={}｜\
+                 存活 AW {aw}/{} EF {ef}/{}｜ef_destroyed_by_aw={} aw_lost={} shots(aw/ef)={}/{}｜\
+                 判定口径=真实 HP 直接进 M1 七条（6→7→1→2→3→4→5）；#200=ON 要求 13 个 EF 全灭 → \
+                 只击毁 MU201 拿不到 code 1（docs/250 §5.2 实测结论见 docs/251）；\
+                 边界=MU101/MU201 由真实子集驱动、其余 17 个单位仍是 M1 占位（占位不碰这一对）；\
+                 结果数字仍是 M1 占位公式（arrC/D/E/F 非 sub_435840 原版口径）；time_scale={}（调试加速，非原版）",
+                d.frames,
+                d.frames as f32 / 60.0,
+                self.battle_elapsed,
+                self.timer,
+                self.initial_timer,
+                d.preview_finished,
+                self.last_code,
+                self.win,
+                self.code_frame,
+                self.finish_elapsed,
+                self.outcome,
+                self.finished,
+                if self.victory_write.is_some() { "Some" } else { "None" },
+                self.aw_total,
+                self.ef_total,
+                self.ef_destroyed_by_aw,
+                self.aw_lost,
+                self.shots_fired_aw,
+                self.shots_fired_ef,
+                self.real_judge_time_scale,
+            );
+            if let Some(w) = self.victory_write.as_ref() {
+                judge.push_str(&format!(
+                    "\n[SLG-REALJUDGE-WRITEBACK] m2realjudge：胜利结果写回包（M1 占位口径）count={} arrA={:?} arrC={:?} arrD={:?} arrE={:?} arrF={:?} score_total={} kill_total={}",
+                    w.soa.count, w.soa.arr_a, w.soa.arr_c, w.soa.arr_d, w.soa.arr_e, w.soa.arr_f,
+                    w.score_total, w.kill_total
+                ));
+            }
+            s.push_str(&judge);
+            return Some(s);
+        }
         if d.gunfight {
             if d.heavy {
                 return Some(self.debug_m2heavy_summary(d));
@@ -8223,6 +8526,14 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
         self.last_code
     }
 
+    /// 胜负位（原版 `ctx+12684` 的等价物：`code<=5` → true，6/7 → false）。
+    ///
+    /// 原版这个位是**独立写**的（docs/250 §2：8 处写各自对应七条 code），M1 用 `code<=5`
+    /// 推断（结论等价、来源不同）。docs/251 的 `m2realjudge` 路线读它做真机证据。
+    pub fn win_bit(&self) -> Option<bool> {
+        self.win
+    }
+
     /// 占位命令：全部存活我方 → 攻击最近存活敌人（可重复调用；已判定后不收）。
     pub fn issue_all_attack(&mut self) {
         if self.last_code.is_some() || self.finished {
@@ -8235,6 +8546,8 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
         // 489E50 任务（MU101→MU201）开始随 tick 运行；**不**给其它单位下攻击令，也**不**进入
         // M1 占位开火/伤害（其它单位保持默认待机/静止）。默认局/其它脚本 debug_m2approach 恒 None。
         #[cfg(feature = "debug-tools")]
+        let real_judge_route = self.debug_m2approach.as_ref().is_some_and(|d| d.real_judge);
+        #[cfg(feature = "debug-tools")]
         if self.debug_m2approach.is_some() {
             let first = match self.debug_m2approach.as_mut() {
                 Some(d) => {
@@ -8245,7 +8558,16 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                 None => false,
             };
             if first {
-                let line = if self.debug_m2approach.as_ref().is_some_and(|d| d.preview) {
+                let line = if real_judge_route {
+                    // docs/251：真实战斗 + **真实判定**。MU101↔MU201 由真实子集驱动；其余 17 个单位
+                    // （5 AW + 12 EF）照旧走 M1 占位（否则 12 个 EF 永不掉血 → code 1 不可达）。
+                    "[SLG-REALJUDGE] 收到确认：真实战斗开始（MU101↔MU201 真实子集：489E50 移动 + WE200/WE202 实弹 + MU201 槽0 WE670 还击 + 真实 FX/SE/炮塔）；\
+                     **不冻结 judge**：battle_elapsed/timer 照常累加、M1 七条判定照常跑；\
+                     其余 17 个单位继续按 M1 占位互打（占位不把 MU101/MU201 当攻击者或目标）；\
+                     结局由 judge 决定（code 1 需 13 个 EF 全灭，故要“真实打死 MU201 + 占位打死其余 12 个”），\
+                     不是 preview 的“不结算”；诊断边界见 docs/251"
+                        .to_owned()
+                } else if self.debug_m2approach.as_ref().is_some_and(|d| d.preview) {
                     // docs/241：玩家真实战斗预览开始（不打印旧 debug 演示文案；不改旧路线日志）。
                     "真实战斗预览开始（收到确认）：MU101 对 MU201（WE200+WE202 单舰子集，非原版完整战斗）→ 真实移动/实弹/击毁爆炸；\
                      不进入 M1 占位开火/judge/finalize/outcome；按 Backspace 可随时结束预览并返回 M1 等待；预览不结算原版胜负、不回写剧情"
@@ -8263,7 +8585,10 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                 println!("[SLG] {line}");
                 self.push_log(line);
             }
-            return;
+            // docs/251：只有 `m2realjudge` 继续往下走「全军攻击」占位下令（其余路线逐字不变）。
+            if !real_judge_route {
+                return;
+            }
         }
         // docs/222（仅 debug-tools）：`--cam-script m2battle` 多舰 0x1002 切片演示 ——
         // 6 个白名单 AW 各自攻击固定独立目标（不是原版多舰 AI/目标分配，也不改默认全军攻击分配）。
@@ -8673,6 +8998,13 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
     #[cfg(test)]
     pub(crate) fn force_timer_for_test(&mut self, seconds: f32) {
         self.timer = seconds;
+    }
+
+    /// docs/251：仅单测用——本场「我方击毁的敌方单位数」（`ef_destroyed_by_aw`）。
+    /// `m2realjudge` 的测试用它核对「1 个真实 + 12 个占位 = 13」这一诚实事实。
+    #[cfg(test)]
+    pub(crate) fn ef_destroyed_by_aw_for_test(&self) -> u32 {
+        self.ef_destroyed_by_aw
     }
 
     #[cfg(test)]

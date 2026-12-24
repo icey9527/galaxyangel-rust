@@ -50,6 +50,9 @@ pub(crate) use scene::{M2APPROACH_WE200_FIRE_SHOT_DELAY, M2APPROACH_WE200_HIT_SH
 pub(crate) use scene::{
     M2HEAVY_WE202_FIRE_SHOT_DELAY, M2HEAVY_WE202_FLIGHT_SHOT_DELAY, M2HEAVY_WE202_HIT_SHOT_DELAY,
 };
+/// docs/251：`--cam-script m2realjudge` 的 `--time-scale N` 上限（调试加速，非原版）。
+#[cfg(feature = "debug-tools")]
+pub(crate) use scene::MAX_TIME_SCALE;
 
 /// `P+0xCC98` 的 196 字节结果块（docs/175 §3/§5）：`count` + `arrA..arrF` 各 8 个 u32。
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -221,7 +221,7 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
     Subcommand {
         name: "slg",
         aliases: &[],
-        args: "[--payload HEX] [--auto confirm|click|esc|none] [--expect advance|result|gameover|any] [--max-frames N] [--camera cam1|cam2] [--cam-script orbit|zoom|drag|pan|toggle|numpadpan|numpadzoom|hoverbtn|hoverpad|draghold|beamtest|lowfuel|hoverslot|hpstates|hpstateshover|collapse|collapseexpand|collapseaway|cambutton|cambuttontwice|ratgreen|horizon|m2watch|m2battle|m2approach|m2gunfight|m2heavy|m2key]",
+        args: "[--payload HEX] [--auto confirm|click|esc|none] [--expect advance|result|gameover|any] [--max-frames N] [--camera cam1|cam2] [--cam-script orbit|zoom|drag|pan|toggle|numpadpan|numpadzoom|hoverbtn|hoverpad|draghold|beamtest|lowfuel|hoverslot|hpstates|hpstateshover|collapse|collapseexpand|collapseaway|cambutton|cambuttontwice|ratgreen|horizon|m2watch|m2battle|m2approach|m2gunfight|m2heavy|m2key|m2efduel|m2realjudge] [--time-scale N]",
         lines: &[
             "开真窗口（640×480 GPU）直接起 SLG 场景：自动注入输入 + GA_SHOT_DIR 回读截图 + 退出码",
             "  代理/CI 自测用：不需要人手工读档；payload=0x0111 默认 auto=confirm expect=advance（约 9.5s 全歼回 ADV）",
@@ -238,6 +238,8 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
             "    --cam-script m2gunfight（docs/234/235；仅 0x0111、仅 debug）：真实移动子集+WE200普通机关炮实弹子集 —— 与 m2approach 同源 au 真值/真实骨架/枪口帧/motion/包围球初始化，但**无** 0x1002 特殊束/step_beam_unit/bridge；WE200 槽0 是唯一伤害来源（would_fire→扣5燃料/0.15冷却→弹速2000/射程3500→线段-真实模型包围球近似命中→4751E0 315伤害/发 + 真实枪口/命中 CEffect+SE）；489E50 真实 state2 飞离≥4000→state0 减速转向→<4000 state1→<800 state2 多轮回转，直到 MU201 hp≤0；**WE200 击毁 MU201 当 tick 复用既有真实 oe050A.tbl 三段击毁爆炸**（锚点/朝向=MU201 阵亡时真实世界矩阵；A01/A02 真实网格+motion、A03 真实粒子发射器近似 2.41s；仅一次、自然衰减；不产生 oe130/oe521/SE20/SE21）；目标阵亡 3.0s 后（爆炸播满）仅本路线 debug 收尾夹具（MU103→judge code7→GameOver）；另外多存 15 张 slg_<payload>_m2gunfight_01_start / 02_approach_mid / 03_state1 / 04_state2 / 05_first_we200_fire / 06_first_hit / 07_turn_state0_reengage / 08_reengage_state1 / 09_second_pass_state2 / 10_target_killed_by_we200 / 11_we200_kill_explosion_a01_a02 / 12_we200_kill_explosion_early / 13_we200_kill_explosion_mid / 14_we200_kill_explosion_late / 15_finished（既有 5 张不变）；",
             "    --cam-script m2heavy（docs/237/238；仅 0x0111、仅 debug）：m2gunfight 基础 + WE202 槽3 中型导弹（独立火控/冷却/预热/燃料/包围球近似命中 4200/发；真实枪口 oe103A01、命中/击毁 oe050A+SE；真实弹体 oe403A.mox 仅 heavy 加载）；13 张 slg_<payload>_m2heavy_* 额外图（含 06 真实弹体跟拍）；",
             "    --cam-script m2key（docs/239/241；仅 0x0111、仅 debug）：玩家真实战斗预览的入口自证路线——frame 3 **不直接 setup**，而是向真实 SlgScene::handle 注入 InputEvent::SlgKey(0x4D)（M 键走正常输入入口装载 preview=true 的预览皮肤/无夹具/可返回 M1）；frame 4 仍由既有自动 Confirm 开打；真实 WE200/WE202 击毁 MU201 + 3.0s 爆炸后 preview_finished=true（不压 MU103、不产生 last_code/outcome、**不是** PASS GameOver；独立预览 verdict：PASS preview-finished / 日志 [slg-preview] PREVIEW ENDED）；旧基线/18 图/3309/PASS GameOver 仍由旧路线 m2heavy 覆盖；",
+            "    --cam-script m2realjudge（docs/251；仅 0x0111、仅 debug）：**真实战斗 + 真实判定**——与 preview 完全同一套视觉/火控（不画 debug 横幅、真炮塔转向、真 FX/SE、MU201 槽0 WE670 真还击），唯一差别是**不冻结 judge**：battle_elapsed/timer 照常累加、M1 七条判定照常跑 → last_code/win/outcome/victory_write 真产生；观战结束（preview_finished）后**不回 M1 等待**（不恢复 PreviewSnapshot），由 judge 决定结局并照常 finalize；其余 17 个单位仍走 M1 占位（占位不碰 MU101/MU201），故 code 1 需“真实打死 MU201 + 占位打死其余 12 个”（docs/250 §5.2），否则 900s 到 → code 6 负；日志 [SLG-REALJUDGE] / [SLG-REALJUDGE-SUMMARY]；",
+            "  --time-scale N    （docs/251；**只**配 --cam-script m2realjudge）：每个渲染帧跑 N 个 1/60s 子步（1..=64；每子步 dt 不变 → 16 帧环/0.16 钳位/judge 时序/冷却逐子步与 1× 一致，只是渲染帧数按 N 缩小）。**时间加速属调试，非原版**；其它 cam-script 配 N≠1 直接报错（保证旧路线逐帧回归）；",
             "    #26=ON 时另有 result_01_resting / result_02_fading / result_03_done（GPU 回读 PNG，同一路径与 adv/title 相同）",
             "  例：GA_SHOT_DIR=target/slg_shots target/release/desktop.exe --debug slg --payload 0x0111",
         ],
@@ -245,7 +247,7 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
     Subcommand {
         name: "adv-slg",
         aliases: &[],
-        args: "[--slot N] [--no-m] [--interrupt-frames N] [--max-frames N]",
+                        args: "[--slot N] [--no-m] [--realjudge [--time-scale N]] [--interrupt-frames N] [--max-frames N]",
         lines: &[
             "仅 debug-tools 自测（不是给玩家用的功能）：无人值守跑「真实存档 → 正常 AdvScene → SLG → M 键真实战斗预览 → 返回 M1 → 默认 M1 Advance」全链路",
             "  **不使用真实鼠标/键盘**：没有任何 SetCursorPos / mouse_event / keybd_event / PostMessage；",
@@ -257,7 +259,10 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
             "  阶段日志：[adv-slg] 阶段名 + 注入事件 + 断言摘要；退出码 0 = 全链路通过，非 0 = 失败并打印原因",
             "  截图（需 GA_SHOT_DIR）：advslg_slotN_01_slg_waiting / 02_m_loaded / 03_preview_combat / 04_preview_kill /",
             "    05_preview_finished / 06_m1_waiting / 07_back_to_adv（--interrupt-frames 时第 4 张改为 04_preview_interrupted）",
-            "  例：GA_SHOT_DIR=target/advslg target/release/desktop.exe --debug adv-slg",
+                            "  docs/251：`--realjudge` 装载 `m2realjudge`（真实战斗 + **真实判定**，不冻结 judge）→ 真 finalize →",
+                            "    outcome → 真回写（blob[19]/[21]）→ 0140.scn 跳章；与 `--no-m` 互斥；可配 `--time-scale N`（1..=64，**调试加速，非原版**）",
+                            "  例：GA_SHOT_DIR=target/advslg target/release/desktop.exe --debug adv-slg",
+                            "  例：target/release/desktop.exe --debug adv-slg --realjudge --time-scale 8",
             "  ⚠ 仍只用 MU101↔MU201 单舰子集（docs/241 边界）；正常存档带机师成长，数值与 --debug slg 沙箱不同，不要对齐沙箱哈希",
         ],
     },
@@ -351,6 +356,11 @@ pub(crate) enum DebugCmd {
         camera: String,
         /// 相机输入脚本："none"（默认）/"orbit"/"zoom"/"drag"/"pan"（debug 真机自测注入）。
         cam_script: String,
+        /// docs/251：`--time-scale N`（**只** `--cam-script m2realjudge` 允许；默认 1 = 一帧一步）。
+        ///
+        /// 语义 = 每个渲染帧跑 N 个 1/60 s 子步（每子步 dt 不变 → 时序/钳位/judge 与 1× 逐子步一致）。
+        /// **时间加速属调试，非原版**。
+        time_scale: u32,
     },
     /// `--debug 3d`：真实 3D 首帧渲染沙箱（fmt-x 真模型 + rt-gfx 3D pass + GA_SHOT_DIR 回读）。
     Sandbox3d {
@@ -372,6 +382,11 @@ pub(crate) enum DebugCmd {
         slot: usize,
         /// `--no-m`：不按 M，验证默认 M1 直通的对照路径。
         no_m: bool,
+        /// docs/251：`--realjudge`：等待态直接装载 `m2realjudge`（真实战斗 + 真实判定），
+        /// 验证「真 code → 真 finalize → outcome → 回写 → 跳章」闭环。与 `--no-m` 互斥。
+        realjudge: bool,
+        /// docs/251：`--realjudge` 下的 `--time-scale N`（**调试加速，非原版**；默认 1）。
+        time_scale: u32,
         /// `Some(n)`：预览 n 帧后 Backspace 中途返回。
         interrupt_frames: Option<u64>,
         max_frames: u64,
@@ -445,7 +460,16 @@ pub(crate) fn run(cmd: DebugCmd) -> ExitCode {
         max_frames,
         camera,
         cam_script,
-    } => slg::run(payload, &auto, &expect, max_frames, &camera, &cam_script),
+        time_scale,
+    } => slg::run(
+        payload,
+        &auto,
+        &expect,
+        max_frames,
+        &camera,
+        &cam_script,
+        time_scale,
+    ),
         DebugCmd::Sandbox3d {
             units,
             all,
@@ -476,11 +500,15 @@ pub(crate) fn run(cmd: DebugCmd) -> ExitCode {
         DebugCmd::AdvSlg {
             slot,
             no_m,
+            realjudge,
+            time_scale,
             interrupt_frames,
             max_frames,
         } => advslg::run(advslg::Opts {
             slot,
             no_m,
+            realjudge,
+            time_scale,
             interrupt_frames,
             max_frames,
         }),
