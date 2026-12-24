@@ -247,9 +247,9 @@ target\release\desktop.exe --debug slg --payload 0x0111 --cam-script m2realjudge
 
 ```
 target\release\desktop.exe
-  mtime  = 2026-12-24 12:25:04 (+09:00)
+  mtime  = 2026-12-24 12:27:07 (+09:00)  ← 以仓内最终二进制为准（12:25:04 是子代理中途构建，已被覆盖）
   size   = 10823680 bytes
-  SHA256 = AA38E30FEAD75AF908DDCC999E7200D5D9CBB9AAE0EDB24AFAA0D8F43CE2AE8D
+  SHA256 = 14994B3912D798806B2711CC5A2B3BF0C873F141E0F5F67A460B07BBEBC82C3B
 ```
 
 构建：`cargo build --release --offline -p desktop`（30.23 s，0 error）。
@@ -257,7 +257,7 @@ target\release\desktop.exe
 
 > 注：本文件里 §5.1 的 900 s 实测与 §5.2 的截图取自同一套代码的**前一次** release 构建
 > （12:0x，仅 adv-slg 侧后续有增量改动，不影响 `--debug slg` 沙箱路径）；最终 §6 回归是在上面
-> 这个 12:25:04 二进制上跑的。
+> 这个 12:27:07 二进制上跑的（`build_release.ps1` 最终产物；子代理自己那次 12:25:04 / `AA38E30F…` 的构建已被覆盖，仅作历史）。
 
 未 commit（本次因**用户关机时限**提前收尾；`git status` 只剩一行测试字面量补字段：
 `apps/desktop/src/modes/debug/slg.rs` 的 `M2ApproachSnapshot { suppress_placeholder_damage: false }`
