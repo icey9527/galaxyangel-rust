@@ -2907,6 +2907,7 @@ mod tests {
         M2ApproachSnapshot {
             gunfight: false,
             real_judge: false,
+            suppress_placeholder_damage: false,
             frames: 1,
             task_state: 0,
             task_done: false,

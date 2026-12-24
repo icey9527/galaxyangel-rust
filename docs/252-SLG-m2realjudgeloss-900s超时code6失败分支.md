@@ -158,15 +158,29 @@ target\release\desktop.exe --debug slg --payload 0x0111 --cam-script m2realjudge
 
 ## 6. 回归
 
-**本次未复跑**（用户 12:43 关机，只剩 ~15 分钟；按要求先保证可编译 + 文档）。
-已确认 `cargo check -p desktop` **0 error**（只剩既有 warning）。
+### 6.1 实测（关机前最后补跑，均在本轮最终 release 二进制上）
 
-待补（下次按序）：
-1. `cargo test -p desktop --bin desktop`（基线 1823 passed / 10 ignored，只许增）；
-2. `--debug slg --payload 0x0111 --auto confirm` 五图哈希
-   `E66A19EB / 458F308A / 3BA4AE06 / 8142111D / 37434A59`；
-3. `m2heavy` 18/18 同哈希；`--slg-preview`、`m2efduel`、`--debug adv-slg`（默认与 `--realjudge`）；
-4. `cargo check --no-default-features`；`tools/verify/check_slg_gate.py` 8/8。
+| 项 | 结果 |
+|---|---|
+| `cargo test -p desktop --bin desktop` | **1823 passed / 0 failed / 10 ignored**（与 docs/251 基线一致；本轮**新增单测 0 条**，见 §7.2） |
+| 默认 0111 五图（`--debug slg --payload 0x0111 --auto confirm`） | **PASS outcome=Some(Advance) frames=857 shots=5**；五图哈希全同基线（§6.2） |
+
+（第一次跑默认局时窗口初始化失败 exit=-1、0 张图；原样重跑 exit=0 → 属环境瞬态，非代码回归。）
+
+### 6.2 默认局五图哈希
+
+| 图 | SHA256 前 8 | 基线 |
+|---|---|---|
+| `slg_0111_01_waiting.png` | `E66A19EB` | `E66A19EB` ✅ |
+| `slg_0111_02_after_command.png` | `458F308A` | `458F308A` ✅ |
+| `slg_0111_03_mid.png` | `3BA4AE06` | `3BA4AE06` ✅ |
+| `slg_0111_04_verdict.png` | `8142111D` | `8142111D` ✅ |
+| `slg_0111_05_finished.png` | `37434A59` | `37434A59` ✅ |
+
+### 6.3 未复跑（待下次）
+
+`m2heavy` 18 图、`--slg-preview`、`m2efduel`、`--debug adv-slg`（默认与 `--realjudge`）、
+`cargo check --no-default-features`、`tools/verify/check_slg_gate.py` 8/8 —— **本轮没跑**。
 
 **为什么预期不变（论证，非实测）**：`n = if suppressed {0} else {len}`；`suppressed`
 只有 loss 路线为 `true`；`render.rs` 的分叉只在 `real_judge && suppressed`；
@@ -232,10 +246,22 @@ target\release\desktop.exe --debug slg --payload 0x0111 --cam-script m2realjudge
 ## 9. 产物
 
 ```
-target\release\desktop.exe（本轮 12:0x 重编，含 m2realjudgeloss + --time-scale 时序修正）
+target\release\desktop.exe
+  mtime  = 2026-12-24 12:25:04 (+09:00)
+  size   = 10823680 bytes
+  SHA256 = AA38E30FEAD75AF908DDCC999E7200D5D9CBB9AAE0EDB24AFAA0D8F43CE2AE8D
 ```
 
-> 精确 mtime / size / SHA256 未在关机前补齐（未完成）。下次 `Get-Item` + `Get-FileHash` 补记。
+构建：`cargo build --release --offline -p desktop`（30.23 s，0 error）。
+该二进制上实测：§5.1（900 s → code 6 → GameOver）、§5.2（32×/64× 截图）、§6.1–6.2（单测 + 五图哈希）。
+
+> 注：本文件里 §5.1 的 900 s 实测与 §5.2 的截图取自同一套代码的**前一次** release 构建
+> （12:0x，仅 adv-slg 侧后续有增量改动，不影响 `--debug slg` 沙箱路径）；最终 §6 回归是在上面
+> 这个 12:25:04 二进制上跑的。
+
+未 commit（本次因**用户关机时限**提前收尾；`git status` 只剩一行测试字面量补字段：
+`apps/desktop/src/modes/debug/slg.rs` 的 `M2ApproachSnapshot { suppress_placeholder_damage: false }`
+—— 没有它 `cargo test` 编译不过，**必须保留**）。
 
 ---
 
