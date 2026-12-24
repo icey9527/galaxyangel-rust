@@ -353,9 +353,9 @@ target\release\desktop.exe --debug adv-slg
 
 ```
 target\release\desktop.exe
-  mtime  = 2026-12-24 11:30:47 (+09:00)
+  mtime  = 2026-12-24 11:39:11 (+09:00)
   size   = 10797568 bytes
-  SHA256 = 105ACF55480FC776505346A9EE6D46B9B54AE147B053BE4BEF425C16E2D006AE
+  SHA256 = 7C2FD290B36A2DEF7D2A6F8373B13A07D999D746C446C91F9A57AD72048989E0
 ```
 
 构建：`cargo build --release --offline -p desktop`（39.62 s，0 error）。
