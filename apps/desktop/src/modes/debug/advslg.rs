@@ -110,6 +110,11 @@ pub(crate) struct Opts {
     /// 解析期就拒绝组合。装载走 `SlgScene::debug_m2realjudge_setup()`（与
     /// `--debug slg --cam-script m2realjudge` 同一条 debug 夹具入口，**不新增任何输入键**）。
     pub(crate) realjudge: bool,
+    /// docs/252：`--loss`（**必须**与 `--realjudge` 同用）：把装载的路线换成
+    /// `m2realjudgeloss`（= realjudge + **显式调试压制双方 M1 占位伤害**）→ 12 个 EF 永不全灭
+    /// → 900 s 到 → **code 6 负** → GameOver → type 17 回标题/干净退出；
+    /// 断言「失败不写存档」（`victory_write=None`、存档 blob 逐字节不变）。
+    pub(crate) loss: bool,
     /// docs/251：`--realjudge` 下的 `--time-scale N`（每个渲染帧跑 N 个 1/60s 子步；
     /// 通过 `SlgScene::debug_set_time_scale` 只对 `m2realjudge` 生效）。**调试加速，非原版**。
     pub(crate) time_scale: u32,
@@ -125,6 +130,7 @@ impl Default for Opts {
             slot: 0,
             no_m: false,
             realjudge: false,
+            loss: false,
             time_scale: 1,
             interrupt_frames: None,
             max_frames: DEFAULT_MAX_FRAMES,
@@ -132,13 +138,13 @@ impl Default for Opts {
     }
 }
 
-/// 解析 `--debug adv-slg [--slot N] [--no-m] [--realjudge [--time-scale N]] [--interrupt-frames N] [--max-frames N]`。
+/// 解析 `--debug adv-slg [--slot N] [--no-m] [--realjudge [--loss] [--time-scale N]] [--interrupt-frames N] [--max-frames N]`。
 pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
     scan(
         "adv-slg",
         args,
         &["--slot", "--max-frames", "--interrupt-frames", "--time-scale"],
-        &["--no-m", "--realjudge"],
+        &["--no-m", "--realjudge", "--loss"],
         0,
     )?;
     let slot = match value(args, "--slot")? {
@@ -179,6 +185,17 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
     // docs/251：`--realjudge` 与 `--no-m` 互斥（两条路线都要「SLG 等待态之后怎么开打」的决定权）。
     let realjudge = present(args, "--realjudge");
     let no_m = present(args, "--no-m");
+    // docs/252：`--loss` 把 `--realjudge` 的路线换成 `m2realjudgeloss`（失败分支取证）。
+    let loss = present(args, "--loss");
+    if loss && !realjudge {
+        return Err(
+            "--debug adv-slg: --loss 必须与 --realjudge 同用（它只是把该路线换成 m2realjudgeloss）"
+                .to_owned(),
+        );
+    }
+    if no_m && loss {
+        return Err("--debug adv-slg: --loss 与 --no-m 互斥（前者走真实判定失败分支，后者走默认 M1 直通）".to_owned());
+    }
     if realjudge && no_m {
         return Err(
             "--debug adv-slg: --realjudge 与 --no-m 互斥（前者装载真实战斗+真实判定，后者走默认 M1 直通）"
@@ -213,6 +230,7 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         slot,
         no_m,
         realjudge,
+        loss,
         time_scale,
         interrupt_frames,
         max_frames,
@@ -234,6 +252,9 @@ pub(crate) enum Phase {
     RealJudgeLoaded,
     /// docs/251（仅 `--realjudge`）：真实战斗在跑，等 judge 出 code（`last_code` 出现）。
     RealJudgeRunning,
+    /// docs/252（仅 `--realjudge --loss`）：judge 判出 code=6（负）后等真结算把 SLG 出栈
+    /// （`apply_slg_outcome` → GameOver → type 17 交还宿主），然后做失败分支断言。
+    RealJudgeLossSettled,
     /// 已注入 M，等 `preview_loaded`（仍 `awaiting`）。
     MLoaded,
     /// 预览在跑（真实子集帧）。
@@ -263,6 +284,8 @@ pub(crate) enum Cmd {
     /// 装载点与 `--debug slg --cam-script m2realjudge` 完全同一条调用
     /// （`SlgScene::debug_m2realjudge_setup` + `debug_m2approach_view`），只作用于 debug 夹具层。
     LoadRealJudge,
+    /// docs/252（仅 `--realjudge --loss`）：装载 `m2realjudgeloss`（realjudge + 占位伤害压制）。
+    LoadRealJudgeLoss,
     /// 请求截一张图（名字见 [`Auto::shot_name`]）。
     Shot(String),
     /// 本阶段失败（打印原因、退出码非 0）。
@@ -357,6 +380,8 @@ pub(crate) struct Pilot {
     no_m: bool,
     /// docs/251：`--realjudge`（真实战斗 + 真实判定；与 `no_m` 互斥，解析期已保证）。
     realjudge: bool,
+    /// docs/252：`--realjudge --loss`（失败分支：900s → code 6 → GameOver → type 17）。
+    loss: bool,
     /// docs/251：`--realjudge` 下**在屏时观测到**的判定 code / 胜负位 / 战斗时长。
     ///
     /// 为什么要在屏时抓：SLG 出栈（跳章）后 `scene.slg` 为 `None`，probe 取不到 `last_code`，
@@ -389,6 +414,7 @@ impl Pilot {
             max_frames: opts.max_frames,
             no_m: opts.no_m,
             realjudge: opts.realjudge,
+            loss: opts.loss,
             observed_code: None,
             observed_win: None,
             observed_elapsed: 0.0,
@@ -439,7 +465,8 @@ impl Pilot {
             return vec![Cmd::Finish];
         }
         // 任何阶段：ADV 若已经请求回标题（GameOver 的 CleanExit/ReturnToTitle），直接失败。
-        if o.title_requested && self.phase != Phase::Done {
+        // docs/252：`--loss` 路线**预期**就是 GameOver → type 17 交还宿主，不算失败。
+        if o.title_requested && self.phase != Phase::Done && !self.loss {
             return vec![Cmd::Fail(
                 "ADV 请求回标题（SLG 走了 GameOver/\\Exit(4)）—— 全链路失败".to_owned(),
             )];
@@ -476,6 +503,10 @@ impl Pilot {
                     // docs/251：装载 `m2realjudge`（真实战斗 + 真实判定）。先拍等待图，再装载；
                     // 装载后**仍 awaiting**（不自动开打），由下一阶段 Confirm 开始真实战斗。
                     self.goto(Phase::RealJudgeLoaded);
+                    // docs/252：`--loss` 换装载 `m2realjudgeloss`（+ 显式调试压制占位伤害）。
+                    if self.loss {
+                        return vec![Cmd::LoadRealJudgeLoss];
+                    }
                     return vec![Cmd::LoadRealJudge];
                 }
                 if self.no_m {
@@ -546,6 +577,36 @@ impl Pilot {
             // 判出后**不再注入任何输入**：让 SLG 自己走 0.6s 收尾 → finalize → outcome →
             // `AdvScene::apply_slg_outcome` → 回写/跳章；到 BackToAdv 由后面的公共断言核对。
             Phase::RealJudgeRunning => {
+                // docs/252（`--loss`）：失败分支。judge 判出（必须 code=6 负）后等真结算把 SLG
+                // 出栈（`apply_slg_outcome` → GameOver → type 17 → 回标题/干净退出）。
+                if self.loss {
+                    if !o.slg_present && self.observed_code.is_none() {
+                        return vec![Cmd::Fail(
+                            "m2realjudgeloss：SLG 在判出前出栈（未形成失败结算）".to_owned(),
+                        )];
+                    }
+                    if let Some(code) = o.last_code {
+                        self.observed_code = Some(code);
+                        self.observed_win = o.win;
+                        self.observed_elapsed = o.battle_elapsed;
+                        if let Some(c) = self.shot("04_realjudge_loss_verdict") {
+                            println!(
+                                "[adv-slg] m2realjudgeloss 判定：code={code} win={:?} battle_elapsed={:.3}s（等 0.6s 收尾 → finalize → GameOver）",
+                                o.win, o.battle_elapsed
+                            );
+                            return vec![c];
+                        }
+                        self.goto(Phase::RealJudgeLossSettled);
+                        return Vec::new();
+                    }
+                    if !self.mid_shot_done && o.battle_elapsed >= PREVIEW_MID_AT {
+                        self.mid_shot_done = true;
+                        if let Some(c) = self.shot("03_realjudge_loss_combat") {
+                            return vec![c];
+                        }
+                    }
+                    return Vec::new();
+                }
                 if !o.slg_present {
                     return vec![Cmd::Fail("m2realjudge 战斗中 SLG 无提示出栈".to_owned())];
                 }
@@ -571,6 +632,25 @@ impl Pilot {
                         return vec![c];
                     }
                 }
+                Vec::new()
+            }
+            // docs/252（`--realjudge --loss`）：judge 判出 code=6 后，等真结算把 SLG 出栈
+            // （`apply_slg_outcome` → GameOver → type 17 交还宿主），然后收尾做失败分支断言。
+            Phase::RealJudgeLossSettled => {
+                if o.slg_present {
+                    if self.phase_frames > 600 {
+                        return vec![Cmd::Fail(
+                            "m2realjudgeloss：判出后 600 帧内 SLG 未出栈（真结算/GameOver 未发生）"
+                                .to_owned(),
+                        )];
+                    }
+                    return Vec::new();
+                }
+                // SLG 已出栈：拍一张交还宿主的图，然后进收尾（断言在 check_after_tick）。
+                if let Some(c) = self.shot("05_realjudge_loss_gameover") {
+                    return vec![c];
+                }
+                self.goto(Phase::VerifyDone);
                 Vec::new()
             }
             Phase::PreviewRunning => {
@@ -700,6 +780,7 @@ fn phase_name(p: Phase) -> &'static str {
         Phase::SlgWaiting => "SlgWaiting",
         Phase::RealJudgeLoaded => "RealJudgeLoaded",
         Phase::RealJudgeRunning => "RealJudgeRunning",
+        Phase::RealJudgeLossSettled => "RealJudgeLossSettled",
         Phase::MLoaded => "MLoaded",
         Phase::PreviewRunning => "PreviewRunning",
         Phase::PreviewReturn => "PreviewReturn",
@@ -750,6 +831,8 @@ struct Baseline {
     mu103_hp: i64,
     blob19: u32,
     blob21: u32,
+    /// docs/252：整块 `P+0x27C` 92 B blob 的指纹（失败分支要求逐字节不变）。
+    blob_hash: u64,
 }
 
 struct Auto {
@@ -859,6 +942,19 @@ impl Auto {
                         );
                         session.debug_load_m2realjudge(self.opts.time_scale);
                     }
+                    // docs/252：装载 `m2realjudgeloss`（realjudge + 显式调试压制双方占位伤害）。
+                    Cmd::LoadRealJudgeLoss => {
+                        println!(
+                            "[adv-slg] frame={} phase={} 装载 m2realjudgeloss（真实战斗 + 真实判定 + **占位伤害已压制（调试；非原版）**；debug 夹具，不加玩家按键）",
+                            self.pilot.total_frames,
+                            phase_name(self.pilot.phase)
+                        );
+                        if !session.debug_load_m2realjudgeloss(self.opts.time_scale) {
+                            self.failed = Some(
+                                "装载 m2realjudgeloss 失败（占位压制未生效 / SLG 非等待态）".to_owned(),
+                            );
+                        }
+                    }
                     Cmd::Shot(tag) => want_shot = Some(tag),
                     Cmd::Fail(msg) => {
                         self.failed = Some(msg);
@@ -888,6 +984,63 @@ impl Auto {
     }
 
     fn check_after_tick(&mut self, p: &AdvSlgProbe) {
+        // docs/252（`--realjudge --loss`）：失败分支的硬断言 —— 真 code 6 负、GameOver 交还宿主、
+        // **不写存档**（`victory_write=None`，92 B blob 逐字节不变；docs/250 §4.2 第 ⑩ 步）。
+        if self.opts.loss
+            && !self.has_check("loss_code6")
+            && !p.slg_present
+            && self.pilot.observed_code.is_some()
+        {
+            let base = self.baseline;
+            self.checks.add(
+                "loss_code6",
+                self.pilot.observed_code == Some(6) && self.pilot.observed_win == Some(false),
+                format!(
+                    "在屏观测 code={:?} win={:?} battle_elapsed={:.3}s（期望 Some(6)/Some(false)；ctx+64<=1e-4）",
+                    self.pilot.observed_code, self.pilot.observed_win, self.pilot.observed_elapsed
+                ),
+            );
+            self.checks.add(
+                "loss_type17_gameover",
+                p.title_requested || p.exiting,
+                format!(
+                    "outcome=GameOver → type 17 交还宿主：title_requested={} exiting={}（M1 占位策略，非原版 type 17 场景）",
+                    p.title_requested, p.exiting
+                ),
+            );
+            self.checks.add(
+                "loss_no_victory_write",
+                !p.victory_write,
+                format!(
+                    "victory_write={}（失败必须为 false → 不写 P+0x27C/P+0x2DC/P+0xCC98）",
+                    p.victory_write
+                ),
+            );
+            self.checks.add(
+                "loss_save_blob_unchanged",
+                base.is_some_and(|b| b.blob_hash == p.blob_hash && b.blob19 == p.blob19 && b.blob21 == p.blob21),
+                format!(
+                    "92B blob 指纹 {:#x} → {:#x}（基线 {:?}）｜blob[19] {} → {}｜blob[21] {} → {}（失败必须逐字节不变）",
+                    base.map(|b| b.blob_hash).unwrap_or(0),
+                    p.blob_hash,
+                    base.map(|b| b.blob_hash),
+                    base.map(|b| b.blob19).unwrap_or(0),
+                    p.blob19,
+                    base.map(|b| b.blob21).unwrap_or(0),
+                    p.blob21
+                ),
+            );
+            self.checks.add(
+                "loss_no_chapter_jump",
+                !p.jumps.iter().any(|j| j.contains("IDS0104")),
+                format!(
+                    "跳转台账含 IDS0104={}（失败不得跳章）| script={} | EF 存活={}",
+                    p.jumps.iter().any(|j| j.contains("IDS0104")),
+                    p.script,
+                    p.ef_alive
+                ),
+            );
+        }
         // 等待态：进 SLG 后的第一帧就断言「真的在等待、frame=0、表是 mp01_1_1」。
         if p.slg_present && p.awaiting && self.baseline.is_none() && self.pilot.phase == Phase::SlgWaiting {
             self.baseline = Some(Baseline {
@@ -896,6 +1049,7 @@ impl Auto {
                 mu103_hp: p.mu103.map(|(h, _)| h).unwrap_or(-1),
                 blob19: p.blob19,
                 blob21: p.blob21,
+                blob_hash: p.blob_hash,
             });
             self.checks.add(
                 "slg_waiting_state",
@@ -1085,6 +1239,9 @@ pub(super) fn run(opts: Opts) -> ExitCode {
     let exiter_ready = exiter.clone();
     let exiter_frame = exiter.clone();
     let anim = app.animate_handle();
+    // docs/252：`--loss` 路线要观察 **type 17 的回标题策略**（`Exit4Policy::ReturnToTitle`），
+    // 其它路线仍按既有 `CleanExit`（不改变任何旧行为）。
+    let loss_returns_to_title = opts.loss;
 
     let app = app.on_ready(Box::new(move |renderer: &mut Renderer| {
         // `resumed` 可能再来一次（最小化/恢复）：第二次没有存档可 take，直接返回空列表。
@@ -1100,7 +1257,8 @@ pub(super) fn run(opts: Opts) -> ExitCode {
                     None,
                     Some(save),
                     // returns_to_title = false → Exit4Policy::CleanExit（GameOver 时干净退出）。
-                    false,
+                    // docs/252：`--loss` 用 true → ReturnToTitle（GameOver → title_requested）。
+                    loss_returns_to_title,
                     false,
                 ) {
                     Ok(session) => {
@@ -1161,7 +1319,12 @@ pub(super) fn run(opts: Opts) -> ExitCode {
         println!("[adv-slg] FAIL：全链路未通过（exit 1）");
         return ExitCode::FAILURE;
     }
-    if auto.opts.realjudge {
+    if auto.opts.loss {
+        println!(
+            "[adv-slg] PASS：真实 AdvScene→SLG→**m2realjudgeloss（真实战斗+真实判定+占位伤害已压制·调试）**（在屏 code={:?} win={:?} @{:.3}s）→真 finalize→GameOver→type 17 交还宿主（回标题/干净退出）→**不写存档**（victory_write=None、blob 逐字节不变）→全链路通过（exit 0；仅 debug-tools 自测；无真实键鼠）",
+            auto.pilot.observed_code, auto.pilot.observed_win, auto.pilot.observed_elapsed
+        );
+    } else if auto.opts.realjudge {
         println!(
             "[adv-slg] PASS：真实 AdvScene→SLG→**m2realjudge 真实战斗+真实判定**（在屏 code={:?} win={:?} @{:.3}s）→真 finalize→outcome→真回写（blob[19]/[21] 增量）→0140.scn 跳章→全链路通过（exit 0；仅 debug-tools 自测；无真实键鼠）",
             auto.pilot.observed_code, auto.pilot.observed_win, auto.pilot.observed_elapsed
@@ -1541,6 +1704,7 @@ mod tests {
                 slot: 0,
                 no_m: false,
                 realjudge: false,
+                loss: false,
                 time_scale: 1,
                 interrupt_frames: None,
                 max_frames: DEFAULT_MAX_FRAMES,
@@ -1561,6 +1725,7 @@ mod tests {
                 slot: 2,
                 no_m: true,
                 realjudge: false,
+                loss: false,
                 time_scale: 1,
                 interrupt_frames: Some(300),
                 max_frames: 9000,

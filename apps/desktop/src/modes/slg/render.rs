@@ -571,7 +571,13 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
                 6,
                 20,
                 if real_judge {
-                    "MU101↔MU201 真实子集 ｜ 其余 17 单位 M1 占位 ｜ judge 不冻结"
+                    // docs/252：`m2realjudgeloss` 的占位伤害被显式调试压制 → 口径行必须如实改写
+                    // （仍然只影响这条新路线；`m2realjudge` 不带该开关时字符串逐字节不变）。
+                    if scene.placeholder_damage_suppressed() {
+                        "MU101↔MU201 真实子集 ｜ 占位伤害已压制（调试）｜ judge 不冻结"
+                    } else {
+                        "MU101↔MU201 真实子集 ｜ 其余 17 单位 M1 占位 ｜ judge 不冻结"
+                    }
                 } else {
                     "MU101 对 MU201 ｜ WE200+WE202 → MU201 ｜ WE670 → MU101"
                 },

@@ -694,6 +694,15 @@ struct M2ApproachDemo {
     ///
     /// 只有 `debug_m2realjudge_setup()` 置 true；`preview`/`m2weight`/旧路线恒 false。
     real_judge: bool,
+    /// docs/252（**仅 debug-tools 的 `--cam-script m2realjudgeloss`**）：显式**调试压制** ——
+    /// 双方**全部 M1 占位伤害归零**（5 个非真实 AW + 12 个非 MU201 的 EF 都不发弹、不扣血），
+    /// 只保留 `MU101↔MU201` 的真实子集（WE200/WE202/WE670）。
+    ///
+    /// 目的：让 12 个 EF 不被占位打死 → 900 s 到 → **code 6 负**（docs/250 §5.2 / docs/251 R3
+    /// 唯一没验证过的真实判定分支）。**非原版行为**（原版不会关掉占位规则），只在 loss 路线
+    /// 置 true；默认局 / `--slg-preview` / `m2efduel` / `m2heavy` / `m2approach` / `m2gunfight` /
+    /// `m2realjudge`（不带该开关时）恒 false → 占位循环逐字节不变。
+    suppress_placeholder_damage: bool,
     /// docs/241：仅 preview=true：MU201 已被真实武器击毁且击毁爆炸演出（3.0s）播完后置 true；
     /// 表示“真实战斗预览结束”，**不是** M1 判定/outcome（last_code/win/outcome 保持 None）。
     /// 结束帧冻结等待玩家 Backspace（或 Enter/左键）返回 M1 等待；standalone 等待 Esc/关窗退出。
@@ -779,6 +788,9 @@ pub(crate) struct M2ApproachSnapshot {
     pub heavy: bool,
     /// docs/251：是否 `m2realjudge` 路线（真实战斗 + **不冻结** judge；preview 恒 true）。
     pub real_judge: bool,
+    /// docs/252：是否 `m2realjudgeloss` 路线 = realjudge + **显式调试压制占位伤害**
+    /// （`--cam-script m2realjudge` 不带该开关、以及所有旧路线恒 false）。
+    pub suppress_placeholder_damage: bool,
     /// task 已跑 tick 数。
     pub frames: u64,
     /// task+60 状态（0/1/2）。
@@ -2138,7 +2150,14 @@ impl SlgScene {
         }
         // docs/251：本路线要跳过的两个单位下标（只有 real_judge 时 Some）。
         let rj_pair = self.real_judge_pair();
-        let n = self.units.len();
+        // docs/252（**仅 `--cam-script m2realjudgeloss`**，显式调试压制）：`n = 0` → 下面整段占位
+        // （选敌 / 冷却 / 占位伤害 `ceil(max_hp/shots_to_kill)` / 击毁计数）一行都不跑 ⇒ 双方占位伤害
+        // 恒 0，只留 MU101↔MU201 的真实子集。其它路线该标志恒 false → `n = units.len()`，逐字节不变。
+        let n = if self.placeholder_damage_suppressed() {
+            0
+        } else {
+            self.units.len()
+        };
         for i in 0..n {
             if !self.units[i].alive || self.units[i].order != ORDER_ATTACK {
                 continue;
@@ -2648,6 +2667,21 @@ impl SlgScene {
         {
             if let Some(d) = self.debug_m2approach.as_ref() {
                 return d.real_judge;
+            }
+        }
+        false
+    }
+
+    /// docs/252（仅 debug-tools / 仅 `--cam-script m2realjudgeloss`）：当前是否处于
+    /// 「占位伤害已压制」的调试路线（= `real_judge` + `suppress_placeholder_damage`）。
+    ///
+    /// 默认局、`--slg-preview`、`m2efduel`、`m2heavy`、`m2approach`、`m2gunfight`、以及
+    /// **不带该开关的 `m2realjudge`** 恒 `false`。
+    pub fn placeholder_damage_suppressed(&self) -> bool {
+        #[cfg(feature = "debug-tools")]
+        {
+            if let Some(d) = self.debug_m2approach.as_ref() {
+                return d.real_judge && d.suppress_placeholder_damage;
             }
         }
         false
@@ -4820,6 +4854,33 @@ pub fn debug_rat_sp_full(&mut self) {
         self.debug_m2approach_setup_impl(true, true, true, true);
     }
 
+    /// docs/252（**仅 debug-tools，仅 0x0111**）：`--cam-script m2realjudgeloss` 规则层入口
+    /// = `m2realjudge` **+ 显式调试压制双方的 M1 占位伤害**。
+    ///
+    /// 语义：真实战斗照常跑（WE200/WE202/WE670 真值、真炮塔、真 FX/SE、judge **不冻结**），
+    /// 但 5 个非真实 AW 与 12 个非 MU201 的 EF **不再发占位弹、不再扣血** → 12 个 EF 不会
+    /// 被占位清空 → `#200`（13 EF 全灭）永远不成立 → 900 s 到 → **code 6 负**（`ctx+64 <= 1e-4`，
+    /// `ctx+12684=0`，docs/250 §1.3/§4.2 第 ⑩ 步：失败不写任何存档）。
+    ///
+    /// **这是调试压制，不是原版行为**：原版不会关闭占位规则；本开关只为把 docs/250 §5.2 推演
+    /// 里唯一没被验证过的真实分支（900 s → code 6 负）跑出来。默认局与其它路线一行不变。
+    #[cfg(feature = "debug-tools")]
+    pub fn debug_m2realjudge_loss_setup(&mut self) {
+        self.debug_m2approach_setup_impl(true, true, true, true);
+        let Some(d) = self.debug_m2approach.as_mut() else {
+            // setup 拒绝（payload≠0x0111 / 找不到 MU101/MU201 / 3D 未加载）：它已自己打过日志。
+            return;
+        };
+        d.suppress_placeholder_damage = true;
+        let line = "[SLG-REALJUDGE] 占位伤害已压制（调试；非原版）：双方 M1 占位开火/伤害全部归零 \
+                    （5 个非真实 AW + 12 个非 MU201 的 EF 都不发弹、不扣血），只保留 MU101↔MU201 的真实子集 \
+                    （WE200/WE202/WE670）；因此 12 个 EF 不会被占位清空 → #200 不成立 → 只剩 900s 到 → code 6 负 \
+                    （docs/250 §5.2 / docs/252）。此开关仅 `--cam-script m2realjudgeloss` 置位，默认局与其它路线不变"
+            .to_owned();
+        println!("[SLG] {line}");
+        self.push_log(line);
+    }
+
     #[cfg(feature = "debug-tools")]
     fn debug_m2approach_setup_impl(
         &mut self,
@@ -5317,6 +5378,7 @@ pub fn debug_rat_sp_full(&mut self) {
             heavy,
             preview,
             real_judge,
+            suppress_placeholder_damage: false,
             preview_finished: false,
             owner_idx,
             target_idx,
@@ -5907,7 +5969,10 @@ pub fn debug_rat_sp_full(&mut self) {
         let preview = demo.preview;
         // docs/251：`m2realjudge` 独立标签（用于“仅本路线”的日志文案；数值/时序与 preview 同源）。
         let real_judge = demo.real_judge;
-        let route = if real_judge {
+        // docs/252：`m2realjudgeloss` 是 realjudge + 占位压制，日志标签单独标出来（数值/时序同源）。
+        let route = if demo.suppress_placeholder_damage {
+            "m2realjudgeloss"
+        } else if real_judge {
             "m2realjudge"
         } else if preview {
             "preview"
@@ -7765,6 +7830,7 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
             gunfight: d.gunfight,
             heavy: d.heavy,
             real_judge: d.real_judge,
+            suppress_placeholder_damage: d.suppress_placeholder_damage,
             frames: d.frames,
             task_state: d.task.state.code(),
             task_done: d.task_done,
@@ -7956,6 +8022,10 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
             // 移动/WE200/WE202 明细与 `m2heavy` 是**同一套代码**（同一真实子集），只是路线名不同 →
             // 把段内标签换成 m2realjudge（数值/字段一字不改；诚实标注见下方 REALJUDGE 段）。
             let mut s = self.debug_m2heavy_summary(d).replace("m2heavy", "m2realjudge");
+            // docs/252：loss 路线的段标签也换成 m2realjudgeloss（数值/字段一字不改）。
+            if d.suppress_placeholder_damage {
+                s = s.replace("m2realjudge", "m2realjudgeloss");
+            }
             let (aw, ef) = self.living_counts();
             let mut judge = format!(
                 "\n[SLG-REALJUDGE-SUMMARY] m2realjudge：真实战斗 + **真实判定**（不冻结 judge；不恢复 PreviewSnapshot）\
@@ -7965,6 +8035,8 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                  判定口径=真实 HP 直接进 M1 七条（6→7→1→2→3→4→5）；#200=ON 要求 13 个 EF 全灭 → \
                  只击毁 MU201 拿不到 code 1（docs/250 §5.2 实测结论见 docs/251）；\
                  边界=MU101/MU201 由真实子集驱动、其余 17 个单位仍是 M1 占位（占位不碰这一对）；\
+                 占位伤害压制={}（**仅 `--cam-script m2realjudgeloss` 的显式调试开关；非原版**：\
+                 压制时双方占位不产伤害 → 12 个 EF 不会死 → 只能 900s → code 6 负）；\
                  结果数字仍是 M1 占位公式（arrC/D/E/F 非 sub_435840 原版口径）；time_scale={}（调试加速，非原版）",
                 d.frames,
                 d.frames as f32 / 60.0,
@@ -7985,6 +8057,11 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                 self.aw_lost,
                 self.shots_fired_aw,
                 self.shots_fired_ef,
+                if self.placeholder_damage_suppressed() {
+                    "ON（调试压制；非原版）"
+                } else {
+                    "OFF"
+                },
                 self.real_judge_time_scale,
             );
             if let Some(w) = self.victory_write.as_ref() {
@@ -7992,6 +8069,32 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                     "\n[SLG-REALJUDGE-WRITEBACK] m2realjudge：胜利结果写回包（M1 占位口径）count={} arrA={:?} arrC={:?} arrD={:?} arrE={:?} arrF={:?} score_total={} kill_total={}",
                     w.soa.count, w.soa.arr_a, w.soa.arr_c, w.soa.arr_d, w.soa.arr_e, w.soa.arr_f,
                     w.score_total, w.kill_total
+                ));
+            }
+            // docs/252：`m2realjudgeloss` 的失败分支取证行（逐条对上 docs/250 §1.3 code 6 与 §4.2 第 ⑩ 步）。
+            if d.suppress_placeholder_damage {
+                let cond = self.timer <= 0.0001;
+                let mu103_alive = self.unit("MU103").is_some_and(|u| u.alive);
+                let mu101 = self.unit("MU101").map_or((-1, false), |u| (u.hp, u.alive));
+                judge.push_str(&format!(
+                    "\n[SLG-REALJUDGE-LOSS] m2realjudgeloss：失败分支真机取证（docs/252）｜\
+                     code 判定条件 ctx+64<=1e-4：timer_remaining={:.6}s → {}（docs/250 §1.3）｜\
+                     win 位 ctx+12684={:?}（失败必须 false）｜victory_write={}（失败**不得**产生结果写回包 → \
+                     不写 P+0x27C/P+0x2DC/P+0xCC98，docs/250 §4.2 第 ⑩ 步）｜outcome={:?}（outcome_taken={}:\
+                     沙箱读完即取走 → 打印时可能为 None；失败分支必须是 GameOver）｜\
+                     12 个非 MU201 的 EF 存活={}（占位压制 → 永不全灭 ⇒ code 1 不可达）｜MU103 alive={}（占位压制 ⇒ code 7 不可达）｜\
+                     MU101 hp={} alive={}｜占位伤害=**已压制（调试；非原版）**｜time_scale={}（调试加速，非原版）",
+                    self.timer,
+                    cond,
+                    self.win,
+                    if self.victory_write.is_some() { "Some（异常！）" } else { "None" },
+                    self.outcome,
+                    self.outcome_taken,
+                    self.living_counts().1,
+                    mu103_alive,
+                    mu101.0,
+                    mu101.1,
+                    self.real_judge_time_scale,
                 ));
             }
             s.push_str(&judge);

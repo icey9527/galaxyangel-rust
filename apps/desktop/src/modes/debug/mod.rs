@@ -221,7 +221,7 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
     Subcommand {
         name: "slg",
         aliases: &[],
-        args: "[--payload HEX] [--auto confirm|click|esc|none] [--expect advance|result|gameover|any] [--max-frames N] [--camera cam1|cam2] [--cam-script orbit|zoom|drag|pan|toggle|numpadpan|numpadzoom|hoverbtn|hoverpad|draghold|beamtest|lowfuel|hoverslot|hpstates|hpstateshover|collapse|collapseexpand|collapseaway|cambutton|cambuttontwice|ratgreen|horizon|m2watch|m2battle|m2approach|m2gunfight|m2heavy|m2key|m2efduel|m2realjudge] [--time-scale N]",
+        args: "[--payload HEX] [--auto confirm|click|esc|none] [--expect advance|result|gameover|any] [--max-frames N] [--camera cam1|cam2] [--cam-script orbit|zoom|drag|pan|toggle|numpadpan|numpadzoom|hoverbtn|hoverpad|draghold|beamtest|lowfuel|hoverslot|hpstates|hpstateshover|collapse|collapseexpand|collapseaway|cambutton|cambuttontwice|ratgreen|horizon|m2watch|m2battle|m2approach|m2gunfight|m2heavy|m2key|m2efduel|m2realjudge|m2realjudgeloss] [--time-scale N]",
         lines: &[
             "开真窗口（640×480 GPU）直接起 SLG 场景：自动注入输入 + GA_SHOT_DIR 回读截图 + 退出码",
             "  代理/CI 自测用：不需要人手工读档；payload=0x0111 默认 auto=confirm expect=advance（约 9.5s 全歼回 ADV）",
@@ -239,7 +239,8 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
             "    --cam-script m2heavy（docs/237/238；仅 0x0111、仅 debug）：m2gunfight 基础 + WE202 槽3 中型导弹（独立火控/冷却/预热/燃料/包围球近似命中 4200/发；真实枪口 oe103A01、命中/击毁 oe050A+SE；真实弹体 oe403A.mox 仅 heavy 加载）；13 张 slg_<payload>_m2heavy_* 额外图（含 06 真实弹体跟拍）；",
             "    --cam-script m2key（docs/239/241；仅 0x0111、仅 debug）：玩家真实战斗预览的入口自证路线——frame 3 **不直接 setup**，而是向真实 SlgScene::handle 注入 InputEvent::SlgKey(0x4D)（M 键走正常输入入口装载 preview=true 的预览皮肤/无夹具/可返回 M1）；frame 4 仍由既有自动 Confirm 开打；真实 WE200/WE202 击毁 MU201 + 3.0s 爆炸后 preview_finished=true（不压 MU103、不产生 last_code/outcome、**不是** PASS GameOver；独立预览 verdict：PASS preview-finished / 日志 [slg-preview] PREVIEW ENDED）；旧基线/18 图/3309/PASS GameOver 仍由旧路线 m2heavy 覆盖；",
             "    --cam-script m2realjudge（docs/251；仅 0x0111、仅 debug）：**真实战斗 + 真实判定**——与 preview 完全同一套视觉/火控（不画 debug 横幅、真炮塔转向、真 FX/SE、MU201 槽0 WE670 真还击），唯一差别是**不冻结 judge**：battle_elapsed/timer 照常累加、M1 七条判定照常跑 → last_code/win/outcome/victory_write 真产生；观战结束（preview_finished）后**不回 M1 等待**（不恢复 PreviewSnapshot），由 judge 决定结局并照常 finalize；其余 17 个单位仍走 M1 占位（占位不碰 MU101/MU201），故 code 1 需“真实打死 MU201 + 占位打死其余 12 个”（docs/250 §5.2），否则 900s 到 → code 6 负；日志 [SLG-REALJUDGE] / [SLG-REALJUDGE-SUMMARY]；",
-            "  --time-scale N    （docs/251；**只**配 --cam-script m2realjudge）：每个渲染帧跑 N 个 1/60s 子步（1..=64；每子步 dt 不变 → 16 帧环/0.16 钳位/judge 时序/冷却逐子步与 1× 一致，只是渲染帧数按 N 缩小）。**时间加速属调试，非原版**；其它 cam-script 配 N≠1 直接报错（保证旧路线逐帧回归）；",
+            "    --cam-script m2realjudgeloss（docs/252；仅 0x0111、仅 debug）：m2realjudge + **显式调试压制双方 M1 占位伤害**（5 个非真实 AW + 12 个非 MU201 的 EF 都不发弹/不扣血，只留 MU101↔MU201 真实子集）→ 12 个 EF 永不全灭 ⇒ code 1 不可达 → 900s 到 → **code 6 负**（ctx+64<=1e-4、ctx+12684=0）→ finalize → outcome=GameOver → type 17 回标题策略；**失败不写任何存档**（victory_write=None、blob 不变）。默认 expect=gameover；配 --time-scale N 加速到 900s。**占位压制是调试行为，非原版**；日志 [SLG-REALJUDGE] 占位伤害已压制 / [SLG-REALJUDGE-LOSS]；",
+            "  --time-scale N    （docs/251/252；**只**配 --cam-script m2realjudge / m2realjudgeloss）：每个渲染帧跑 N 个 1/60s 子步（1..=64；每子步 dt 不变 → 16 帧环/0.16 钳位/judge 时序/冷却逐子步与 1× 一致，只是渲染帧数按 N 缩小）。**时间加速属调试，非原版**；其它 cam-script 配 N≠1 直接报错（保证旧路线逐帧回归）；",
             "    #26=ON 时另有 result_01_resting / result_02_fading / result_03_done（GPU 回读 PNG，同一路径与 adv/title 相同）",
             "  例：GA_SHOT_DIR=target/slg_shots target/release/desktop.exe --debug slg --payload 0x0111",
         ],
@@ -385,6 +386,10 @@ pub(crate) enum DebugCmd {
         /// docs/251：`--realjudge`：等待态直接装载 `m2realjudge`（真实战斗 + 真实判定），
         /// 验证「真 code → 真 finalize → outcome → 回写 → 跳章」闭环。与 `--no-m` 互斥。
         realjudge: bool,
+        /// docs/252：`--loss`（必须与 `--realjudge` 同用）：装载 `m2realjudgeloss`
+        /// （realjudge + 显式调试压制双方占位伤害）→ 900s → code 6 负 → GameOver；
+        /// 断言失败不写存档（`victory_write=None`、存档 blob 逐字节不变）。
+        loss: bool,
         /// docs/251：`--realjudge` 下的 `--time-scale N`（**调试加速，非原版**；默认 1）。
         time_scale: u32,
         /// `Some(n)`：预览 n 帧后 Backspace 中途返回。
@@ -501,6 +506,7 @@ pub(crate) fn run(cmd: DebugCmd) -> ExitCode {
             slot,
             no_m,
             realjudge,
+            loss,
             time_scale,
             interrupt_frames,
             max_frames,
@@ -508,6 +514,7 @@ pub(crate) fn run(cmd: DebugCmd) -> ExitCode {
             slot,
             no_m,
             realjudge,
+            loss,
             time_scale,
             interrupt_frames,
             max_frames,

@@ -10687,6 +10687,16 @@ pub(crate) struct AdvSlgProbe {
     /// 存档镜像 `blob[19]`（胜利回写 +750 的落点）/ `blob[21]`（+6）。
     pub blob19: u32,
     pub blob21: u32,
+    /// docs/252：整块 `P+0x27C`（92 B blob）的内容指纹（FNV-1a 64）。
+    ///
+    /// 失败分支的硬判据之一：**存档 blob 逐字节不变**（docs/250 §4.2 第 ⑩ 步：失败不写
+    /// `P+0x27C`/`P+0x2DC`/`P+0xCC98`）。只在 `--debug adv-slg --realjudge --loss` 里做断言。
+    pub blob_hash: u64,
+    /// docs/252：`victory_write()` 是否为 `Some`（失败必须 `false`）。
+    pub victory_write: bool,
+    /// docs/252：宿主是否已收到退出请求（`\Exit(4)` 的 CleanExit 策略；
+    /// `title_requested` 是 ReturnToTitle 策略）。两者任一 = type 17 已交还宿主。
+    pub exiting: bool,
     /// 当前 ADV 脚本名（`0130.scn` → `0140.scn` 是 M1 Advance 的落点）。
     pub script: String,
     /// 驱动层已入账的 `\>` 跳转目标（含 `IDS0104` 即跳到新章）。
@@ -10700,7 +10710,54 @@ pub(crate) struct AdvSlgProbe {
 }
 
 #[cfg(feature = "debug-tools")]
+/// docs/252（仅 debug-tools）：`P+0x27C` 92 B blob 的内容指纹（FNV-1a 64）。
+///
+/// 只用于 `--debug adv-slg --realjudge --loss` 的「失败不写存档」断言：与基线指纹相同 =
+/// 整块 blob **逐字节未变**（docs/250 §4.2 第 ⑩ 步：失败不写 `P+0x27C`/`P+0x2DC`/`P+0xCC98`）。
+fn blob_fingerprint(blob: &[u8; 92]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in blob {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[cfg(feature = "debug-tools")]
 impl AdvSession {
+    /// docs/252（仅 `debug-tools`）：对当前在屏的 SLG 装载
+    /// `--cam-script m2realjudgeloss`（= `m2realjudge` + **显式调试压制双方 M1 占位伤害**）。
+    ///
+    /// 只由 `--debug adv-slg --realjudge --loss` 调用；装载点是
+    /// `SlgScene::debug_m2realjudge_loss_setup()` + `SlgScene::debug_m2approach_view()`。
+    /// **不发明玩家按键**；SLG 仍在 `awaiting_order`，之后由调用方注入 `Confirm`。
+    pub(crate) fn debug_load_m2realjudgeloss(&mut self, time_scale: u32) -> bool {
+        let scene = &mut self.0;
+        let Some(slg) = scene.slg.as_mut() else {
+            println!("  [adv-slg] 装载 m2realjudgeloss 失败：SLG 不在屏");
+            return false;
+        };
+        if !slg.awaiting_order() || slg.preview_demo_enabled() {
+            println!(
+                "  [adv-slg] 装载 m2realjudgeloss 失败：awaiting={} preview_loaded={}（只允许在等待态首次装载）",
+                slg.awaiting_order(),
+                slg.preview_demo_enabled()
+            );
+            return false;
+        }
+        slg.debug_m2realjudge_loss_setup();
+        slg.debug_m2approach_view();
+        if time_scale != 1 {
+            match slg.debug_set_time_scale(time_scale) {
+                Ok(()) => println!(
+                    "  [adv-slg] --time-scale {time_scale}×（仅 m2realjudgeloss；**调试加速，非原版**）：每渲染帧 {time_scale} 个 1/60s 子步"
+                ),
+                Err(e) => eprintln!("  [adv-slg] --time-scale 未生效：{e}"),
+            }
+        }
+        slg.placeholder_damage_suppressed()
+    }
+
     /// docs/251（仅 `debug-tools`）：对当前在屏的 SLG 装载 `m2realjudge` 路线。
     ///
     /// 只由 `--debug adv-slg --realjudge` 调用；装载点是
@@ -10765,6 +10822,9 @@ impl AdvSession {
             we670: slg.and_then(|s| s.preview_we670_hud()).map(|t| (t.2, t.3, 0, t.4, t.6)),
             blob19: mirror.blob_u32(19),
             blob21: mirror.blob_u32(21),
+            blob_hash: blob_fingerprint(&mirror.blob),
+            victory_write: slg.is_some_and(|s| s.victory_write().is_some()),
+            exiting: scene.exit_handle.is_requested(),
             script: scene.driver.script_name().to_owned(),
             jumps: scene.driver.jumps().to_vec(),
             adv_ended: scene.state_ended,

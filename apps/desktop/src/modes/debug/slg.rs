@@ -959,8 +959,8 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
         Some(raw) => {
             let low = raw.trim().to_ascii_lowercase();
             match low.as_str() {
-            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" | "m2watch" | "m2battle" | "m2approach" | "m2gunfight" | "m2heavy" | "m2key" | "m2efduel" | "m2realjudge" => low,
-            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/m2gunfight/m2heavy/m2key/m2efduel/m2realjudge/none，拿到 {raw:?}")),
+            "none" | "orbit" | "zoom" | "drag" | "pan" | "toggle" | "numpadpan" | "numpadzoom" | "hoverbtn" | "hoverpad" | "draghold" | "beamtest" | "lowfuel" | "hoverslot" | "hpstates" | "hpstateshover" | "collapse" | "collapseexpand" | "collapseaway" | "cambutton" | "cambuttontwice" | "ratgreen" | "horizon" | "m2watch" | "m2battle" | "m2approach" | "m2gunfight" | "m2heavy" | "m2key" | "m2efduel" | "m2realjudge" | "m2realjudgeloss" => low,
+            _ => return Err(format!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/m2gunfight/m2heavy/m2key/m2efduel/m2realjudge/m2realjudgeloss/none，拿到 {raw:?}")),
             }
         }
     };
@@ -976,12 +976,21 @@ pub(super) fn parse(args: &[String]) -> Result<DebugCmd, String> {
             })?,
         None => 1,
     };
-    if time_scale != 1 && cam_script != "m2realjudge" {
+    // docs/252：`m2realjudgeloss`（= realjudge + 占位压制）同样允许 `--time-scale`（900 s 必须加速）。
+    let time_scale_route = matches!(cam_script.as_str(), "m2realjudge" | "m2realjudgeloss");
+    if time_scale != 1 && !time_scale_route {
         return Err(format!(
-            "--time-scale 只对 --cam-script m2realjudge 生效（当前 cam-script={cam_script:?}；\
+            "--time-scale 只对 --cam-script m2realjudge / m2realjudgeloss 生效（当前 cam-script={cam_script:?}；\
              其它路线必须保持 1× 以保证逐帧/逐像素回归）"
         ));
     }
+    // docs/252：`m2realjudgeloss` 的预期结局是**失败**（900 s → code 6 → GameOver）。没显式给
+    // `--expect` 时默认按 gameover 判 PASS（给了就一直用调用方的值，不静默覆盖）。
+    let expected = if value(args, "--expect")?.is_none() && cam_script == "m2realjudgeloss" {
+        Expected::GameOver
+    } else {
+        expected
+    };
     Ok(DebugCmd::SlgSandbox {
         payload,
         auto: auto_name(auto).to_owned(),
@@ -1057,14 +1066,19 @@ pub(super) fn run(
         "m2key" => "m2key",
         "m2efduel" => "m2efduel",
         "m2realjudge" => "m2realjudge",
+        // docs/252：`m2realjudgeloss` = m2realjudge + 显式调试压制双方占位伤害（失败分支）。
+        "m2realjudgeloss" => "m2realjudgeloss",
         other => {
-            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/m2gunfight/m2heavy/m2key/none，拿到 {other:?}");
+            eprintln!("--cam-script 只支持 orbit/zoom/drag/pan/toggle/numpadpan/numpadzoom/hoverbtn/hoverpad/draghold/beamtest/lowfuel/hoverslot/hpstates/hpstateshover/collapse/collapseexpand/collapseaway/cambutton/cambuttontwice/ratgreen/horizon/m2watch/m2battle/m2approach/m2gunfight/m2heavy/m2key/m2efduel/m2realjudge/m2realjudgeloss/none，拿到 {other:?}");
             return ExitCode::FAILURE;
         }
     };
-    // docs/251：`--time-scale` 只对 `m2realjudge`（解析期已拒绝其它组合，这里再守一道）。
-    if time_scale != 1 && cam_script != "m2realjudge" {
-        eprintln!("--time-scale 只对 --cam-script m2realjudge 生效（当前 cam-script={cam_script:?}）");
+    // docs/251/252：`--time-scale` 只对 `m2realjudge` / `m2realjudgeloss`（解析期已拒绝其它组合，
+    // 这里再守一道）。
+    if time_scale != 1 && !matches!(cam_script, "m2realjudge" | "m2realjudgeloss") {
+        eprintln!(
+            "--time-scale 只对 --cam-script m2realjudge / m2realjudgeloss 生效（当前 cam-script={cam_script:?}）"
+        );
         return ExitCode::FAILURE;
     }
     sandbox_run(
@@ -1728,7 +1742,7 @@ impl Sandbox {
                                 scene.debug_m2approach_view();
                             }
                         }
-                        "m2realjudge" => {
+                        "m2realjudge" | "m2realjudgeloss" => {
                             // docs/251（**仅 debug-tools / 仅 0x0111**）：真实战斗 + **真实判定**。
                             // 与 preview 完全同一套视觉/火控（preview=true：不画 debug 横幅、真炮塔转向、
                             // 真 FX/SE、WE670 还击），唯一差别 = **不冻结 judge**：`battle_elapsed`/`timer`
@@ -1737,22 +1751,32 @@ impl Sandbox {
                             // 其余 17 个单位继续走 M1 占位（占位不碰 MU101/MU201），所以 code 1 需要
                             // “真实打死 MU201 + 占位打死其余 12 个”（docs/250 §5.2）。
                             // `--time-scale N`（可选）在这里生效（每渲染帧 N 个 1/60s 子步）。
+                            // docs/252：`m2realjudgeloss` = 同一套真实战斗 + **显式调试压制双方的
+                            // M1 占位伤害** → 12 个 EF 不会死 → 只剩 900 s 到 → code 6 负（失败分支）。
+                            let loss = self.cam_script == "m2realjudgeloss";
                             if self.payload != 0x0111 {
                                 println!(
-                                    "[slg-sandbox] cam-script m2realjudge 仅支持 payload=0x0111（当前 0x{:04X}）→ 不装载，按默认局流程",
+                                    "[slg-sandbox] cam-script {} 仅支持 payload=0x0111（当前 0x{:04X}）→ 不装载，按默认局流程",
+                                    self.cam_script,
                                     self.payload
                                 );
                             } else if let Some(scene) = self.scene.as_mut() {
+                                if loss {
+                                    scene.debug_m2realjudge_loss_setup();
+                                } else {
+                                    scene.debug_m2realjudge_setup();
+                                }
+                                // docs/252：`--time-scale N` **必须在装载之后**设（`debug_set_time_scale`
+                                // 要求 `real_judge=true`；docs/251 把它放在装载前 → 真机上一直静默不生效）。
                                 if self.time_scale != 1 {
                                     match scene.debug_set_time_scale(self.time_scale) {
                                         Ok(()) => println!(
-                                            "[slg-sandbox] --time-scale {}×（仅 m2realjudge；**调试加速，非原版**）：每渲染帧 {} 个 1/60s 子步",
+                                            "[slg-sandbox] --time-scale {}×（仅 m2realjudge/m2realjudgeloss；**调试加速，非原版**）：每渲染帧 {} 个 1/60s 子步（每子步 dt 不变）",
                                             self.time_scale, self.time_scale
                                         ),
                                         Err(e) => eprintln!("[slg-sandbox] --time-scale 未生效：{e}"),
                                     }
                                 }
-                                scene.debug_m2realjudge_setup();
                                 scene.debug_m2approach_view();
                             }
                         }
@@ -2317,15 +2341,10 @@ fn sandbox_run(
                     println!("[slg-sandbox] 调试相机 cam2（docs/182 初值公式；仅看全场景，不是原版首帧路径）");
                 }
                 println!("[slg-sandbox] SlgScene::start 成功（payload=0x{payload:04X}）");
-                // docs/251：`--time-scale N`（仅 m2realjudge；解析期已拒绝其它组合）。
-                if time_scale != 1 {
-                    match scene.debug_set_time_scale(time_scale) {
-                        Ok(()) => println!(
-                            "[slg-sandbox] --time-scale {time_scale}×：**每个渲染帧跑 {time_scale} 个 1/60s 子步**（每子步 dt 不变；16 帧环/0.16 钳位/judge 时序/冷却逐子步与 1× 一致）；**时间加速属调试，非原版**"
-                        ),
-                        Err(e) => eprintln!("[slg-sandbox] --time-scale 未生效：{e}"),
-                    }
-                }
+                // docs/252（修正 docs/251 的时序 bug）：`--time-scale N` **不能**在这里设 —— 此刻
+                // `real_judge` 还是 false（路线在 frame 3 才装载），`debug_set_time_scale` 会拒绝；
+                // 真正生效点在 frame 3 装载 `m2realjudge`/`m2realjudgeloss` **之后**（见下）。
+                // 1× （默认/所有旧路线）语义不变：仍是一帧一步。
                 println!("[slg-sandbox] {}", scene.summary());
                 sb.scene = Some(scene);
             }
