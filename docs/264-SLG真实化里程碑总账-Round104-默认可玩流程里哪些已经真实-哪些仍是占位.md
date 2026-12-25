@@ -1,0 +1,80 @@
+# SLG 真实化里程碑总账（Round 104）
+
+> 本文件是总览；每一项的取证、日志原文、反汇编依据都在对应的编号文档里。
+
+## 0. 一句话
+
+默认可玩流程（真实 ADV -> \\Exit(2) -> SLG -> 玩家确认 -> 战斗 -> 判定 -> 回写/跳章）里：
+**0x0111 的 MU101 <-> MU201 已经是真实战斗**（真实接近机动 + 真实 0x1002 光束 + MU201 槽0 WE670 真实还击）；
+**0x0121 的 MU102 -> MU209 是真实的单向 0x1002**。其余单位仍是 M1 占位；真实判定/真结算只在 debug 的 m2realjudge 路线。
+
+## 1. 默认可玩流程（默认构建）里已经真实的
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| 真实 3D 场景（真实模型/相机/关键帧动画/背景） | 真实 | docs/186-223 |
+| 真实 HUD（SLGF_32 资产/条件/图标 HP 三态/点击…） | 真实 | docs/187..215 |
+| 0111 MU101 真实接近机动（真实 489E50 子集、加速度/上限） | 真实 | docs/254 |
+| 0111 MU101→MU201 真实 0x1002（槽0 13999 + 槽1 16001 两发击毁） | 真实 | docs/254/257/261 |
+| 0111 MU201 槽0 WE670 真实还击（真实骨架/火控门/9 发 2 中，345/发） | 真实 | docs/258/261 |
+| 0121 MU102→MU209 真实 0x1002（13999 一发击毁） | 真实 | docs/257 |
+| 存档成长（w041 等按原版 32 位有符号读 → 0.350/0.100） | 真实 | docs/261 |
+| 成长存档下真实对仍成立（`--no-m`：两发击杀 + WE670 2 中） | 真实 | docs/260/261 |
+
+## 2. 复现命令与期望（release 16:26:45 `4D4C69F0…`，10,854,400 B）
+
+| 路线 | 命令 | 期望 |
+|---|---|---|
+| fresh 0111 | `target\\release\\desktop.exe --debug slg --payload 0x0111 --auto confirm --expect advance` | exit 0；`PASS outcome=Some(Advance) phase=Done frames=1806 shots=5`；WE670 setup + 9 FIRE / 2 HIT（shot3、shot5 @28.69s 各 345）；MU101 HP 5000→4655→4310；MU201 被槽1 16001 击毁 @29.32s；五图 `01 E66A19EBB786A1DA / 02 62D46DAD91007D16 / 03 C195789FE8361E55 / 04 EDC8BC7EB2E41062 / 05 B1215782AC158322` |
+| 0121 | `--debug slg --payload 0x0121 --auto confirm --expect result` | exit 0；`Result`；frames 2983、shots 7；无 WE670；MU102→MU209 一发击毁 |
+| 真实 ADV→默认 SLG | `--debug adv-slg --no-m --max-frames 20000` | exit 0、内置断言 5/5；成长 0.70→0.350 / 0.20→0.100；槽0 13999 @28.28s → 槽1 16001 @29.28s 击毁；WE670 9 FIRE / 2 HIT；MU101 5000→4655→4310；跳 `0140.scn` |
+| 真实战斗+真实判定 | `--debug adv-slg --realjudge` | exit 0、5/5；`m2realjudge 判定：code=1 win=Some(true) @~51.37s`；真回写 `blob[19]+750 / blob[21]+6`；跳 `0140.scn`（IDS0104） |
+| 门禁 | `F:\\python311\\python.exe tools\\verify\\check_slg_gate.py`（`PYTHONIOENCODING=utf-8`） | 8/8 PASS（其中 `check_slg_m2_beam.py` 72 断言、`check_slg_hud.py` 102 断言） |
+| 单测 | `cargo test --offline -p desktop --bin desktop` | 1844 passed / 0 failed / 10 ignored |
+
+## 3. 仍是 M1 占位的（诚实清单）
+
+- **0111**：除 MU101 / MU201 外的 17 个单位（5 AW + 12 EF）——移动、开火、伤害仍是 M1 占位（`ceil(max_hp / shots_to_kill)`）。
+- **0121**：除 MU102 / MU209 外的 19 个单位仍是占位；**0121 没有 WE670 还击**（docs/262 已核实不可行：四艘 UN2107 在占位战 1.01/2.51/3.51/1.01s 全灭，且 MU102 开火时最近炮塔→球面 13300 ≫ WE670 max_range 4000）。
+- **判定**：默认局仍是 M1 七条（`M1_ENABLE_EXTRA_CODES = false`；code 2/3/4 未启用，code 4 未实现）。真实判定 / 真 finalize / 真回写只在 `m2realjudge` / `m2realjudgeloss` 两个 debug cam-script 与 `--realjudge` 路线。
+- **slg-real 独立形态**：`cargo build --release --no-default-features --features slg-real` 编译通过（9,809,920 B `1685FE03…`，静态含 `[SLG-REAL] 默认可玩流程真实对已接通` / `[SLG-WE670] setup`，不含 `--cam-script` / `m2realjudge`），但**只到编译级**（无 debug CLI 入口，未运行级验证）；`--tests` 在该形态下仍编不过（50 errors）。
+- **rt-vm**：变量与运算仍是 i64（原版 32 位回绕的其它潜在差异未动；本轮只修了读存档记录进 VM 的符号扩展边界）。
+
+## 4. 这次会话（Round 96–103）大事记
+
+| Round | 提交 | 内容 |
+|---|---|---|
+| 97 | `375e595` / `3d6b39f` / `ca64523` | docs/258：默认局 0111 接 WE670 真实还击（EfReturnFireDrive 抽取 + standoff 2500 + 火控门）；`hud_hp_probe` 豁免两个 HUD 三态探针 |
+| 98 | `22fb85d` | docs/259：修 adv-slg `--realjudge --loss` 高倍 time-scale 观测窗假 FAIL（出栈快照 + 同帧出栈转阶段 + 04 门控）→ 64× 6/6 PASS |
+| 99 | `7ebfaf2` / `511ddd7` | docs/260：核实 `--no-m` 路线，发现成长存档下 WE670 0 命中；纳入回归（case 4） |
+| 100 | `0edaa63` / `39b5a62` | docs/261：修 w041 符号扩展 bug（原版 `sub_41DEF0` 读 32 位、`sub_41EB20` 有符号比较）→ 成长回 0.35，真实流程 WE670 9 发 2 中 |
+| 101 | `499d397` | docs/262：0121 WE670 还击不可行（只写文档，不改代码） |
+| 102 | `c7f22ca` / `a00c96c` | docs/263：18 处 cfg 门 `debug-tools` → `slg-real`，独立发布形态编译通过 |
+| 103 | `9c88b0a` | 把 `adv-slg --realjudge` 纳入回归（beam 第 5 个 case，61→72 断言） |
+
+## 5. 证据索引（本轮相关）
+
+- 253 调研（真实战斗接入默认可玩流程的可行路径）
+- 254 默认流程真实对 MU101→MU201（第一对真实）
+- 255 默认局 WE670 还击尝试（discarded；其中的诊断后来被 258 纠错）
+- 256 / 257 per-payload 表泛化 + 0121 改接 MU102→MU209
+- 258 默认局 WE670 还击（EfReturnFireDrive / standoff 2500 / 火控门 / HP 诊断）
+- 259 adv-slg `--loss` 高倍 time-scale 观测窗修复
+- 260 `--no-m` 流程核实（成长存档下 WE670 0 命中）
+- 261 w041 存档 dword 符号扩展核实与成长修复
+- 262 0121 的 WE670 还击不可行
+- 263 slg-real 独立发布形态编译通过
+
+## 6. 版本
+
+- HEAD `9c88b0a`（main，已推）；工作树干净
+- release `target\\release\\desktop.exe`：`2026-12-25 16:26:45`，10,854,400 B，SHA256 `4D4C69F0835202081A5AD7DBD136BB75AB71093D330A5334FD012CEEC42C7C6A`
+- `check_slg_gate.py` 8/8 PASS；`cargo test` 1844 passed / 10 ignored
+
+## 7. 建议的下一步（按价值）
+
+1. **真实判定接进默认局**：先把 code 4（到达点取胜）实现出来（docs/250 D7），再谈 `M1_ENABLE_EXTRA_CODES`。
+2. **把 WE200 / WE202 真实火控接进默认可玩流程**（目前只在 `--realjudge` 路线）。
+3. 更多单位的真实武器子集（UN2107 的 WE670 在 0121 已证不可行；UN1002 的 WE200 等是候选）。
+4. slg-real-only 形态的运行级验证（需要一个非 debug 的驱动入口，或接受只编译级）。
+5. rt-vm 32 位运算回绕等其它语义差异。
