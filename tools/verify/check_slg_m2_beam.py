@@ -280,20 +280,28 @@ def main() -> int:
         "成长合并：存档 trailer records[1] → MU101 攻 0.70→0.350 / 防 0.20→0.100（a5=0）",
     )
     # docs/265：MU101 的 WE200（槽0）/WE202（槽3）在 adv→默认 SLG 路线同样建态并真开火：
-    #   WE200 21 发 12 中 × 315 → 槽0 前 HP 28740 → 槽0 14741 → 槽1 前 12221 → 槽1 击毁（伤害 12221）；
+    #   WE200 21 发 12/13 中 × 315 → 槽0 前 HP 28740 → 槽0 14741 → 槽1 前 12221/11906 → 槽1 击毁；
     #   WE202 发射 1 枚 0 命中（在飞时 MU201 已被 0x1002 击毁）。
+    # 该路线实时 dt 有抖动（docs/260 起帧数就不钉）：同一份 release 上实测 WE200 命中 12 或 13 发
+    # （槽1 前 HP 12221 / 11906）。所以槽1 不钉某个常数，而是**逐算式钉死**：
+    # 槽1 实际伤害 == 槽1 前 HP（raw 16001 被剩余 HP 截断）且
+    # 30000 − 槽0 13999 − WE200命中数×315 − 槽1前HP == 0。命中数本身仍要求 ≥12。
     must(
         "MU101 光束槽0命中 MU201" in log
         and "HP 28740→14741，伤害 13999" in log
         and "攻击0.35" in log,
         "0x1002 槽0：攻击 0.35 → 伤害 13999（MU201 28740→14741；此前 WE200 4 中真扣 4×315）",
     )
+    adv_slot1 = re.search(
+        r"光束槽1命中 MU201「巴莫尔级巡洋舰」：HP (\d+)→0，伤害 (\d+)", log
+    )
     must(
         "MU101 光束槽1命中 MU201" in log
-        and "HP 12221→0，伤害 12221" in log
+        and adv_slot1 is not None
+        and int(adv_slot1.group(1)) == int(adv_slot1.group(2))
         and "攻击0.35" in log
         and "MU101 光束槽1击毁 MU201" in log,
-        "0x1002 槽1：攻击 0.35 → 击毁 MU201（HP 12221→0，实际伤害 12221；此前 WE200 又 8 中）",
+        "0x1002 槽1：攻击 0.35 → 击毁 MU201（HP 槽1前HP→0，实际伤害 == 槽1前HP）",
     )
     must(
         "[SLG-WE200] setup（默认可玩流程真实对）" in log
@@ -303,11 +311,24 @@ def main() -> int:
     adv_we200_fire = len(re.findall(r"^\[SLG-WE200 t=.*?\] FIRE shot=", log, re.M))
     adv_we200_hit = re.findall(r"^\[SLG-WE200 t=.*? HIT\] shot=.*$", log, re.M)
     must(adv_we200_fire == 21, f"adv→默认 SLG：WE200 实发 21 发，实际 {adv_we200_fire}")
-    must(adv_we200_hit and len(adv_we200_hit) == 12, f"adv→默认 SLG：WE200 命中 12 发，实际 {len(adv_we200_hit)}")
+    must(
+        adv_we200_hit and len(adv_we200_hit) >= 12,
+        f"adv→默认 SLG：WE200 命中 ≥12 发（实时 dt 抖动实测 12/13），实际 {len(adv_we200_hit)}",
+    )
     must(
         all("hpApplied=true" in l and "dmg=315（trunc/max10）" in l for l in adv_we200_hit),
-        "adv→默认 SLG：WE200 12 发 HIT 全部 hpApplied=true、dmg=315",
+        f"adv→默认 SLG：WE200 {len(adv_we200_hit)} 发 HIT 全部 hpApplied=true、dmg=315",
     )
+    if adv_slot1 is not None:
+        adv_slot1_hp = int(adv_slot1.group(1))
+        must(
+            adv_slot1_hp > 0
+            and 30000 - 13999 - len(adv_we200_hit) * 315 - adv_slot1_hp == 0
+            and "raw=34999.99940" in log,
+            f"adv→默认 SLG：MU201 HP 账平 30000 − 13999 − {len(adv_we200_hit)}×315 − {adv_slot1_hp} == 0（槽1 raw 16001 被剩余 HP 截断）",
+        )
+    else:
+        must(False, "adv→默认 SLG：缺槽1 命中行（HP x→0，伤害 x）")
     must(
         len(re.findall(r"^\[SLG-WE202 t=.*?\] LAUNCH shot=", log, re.M)) == 1
         and len(re.findall(r"^\[SLG-WE202 t=.*? HIT\] shot=", log, re.M)) == 0,
