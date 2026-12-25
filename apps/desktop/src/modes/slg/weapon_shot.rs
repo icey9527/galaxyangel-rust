@@ -215,10 +215,11 @@ impl We200Event {
         self.a968 + self.a960 + self.sp_ratio_a564
     }
 
-    /// docs/245 §5.1 C：由**参数化武器 profile**（WE670）的成功候选构造事件。
+    /// docs/245 §5.1 C / docs/271 §4.3：由**参数化武器 profile**（WE670、WE100 等）的成功候选构造事件。
     ///
     /// 与 [`Self::from_candidate`] 逐字段同构，但 `E+0` / `E+4` / `E+8` / `E+16` / `E+20` /
-    /// `E+48` / `E+136` / `E+148` / `E+152` 全部来自 `profile`（**不把 0x670 塞进 0x200**）。
+    /// `E+48` / `E+136` / `E+148` / `E+152` 全部来自 `profile`（**不把 WE670/WE200 的 FX 写死给
+    /// 其他武器**；WE100 用 `SmallShell` 的命中 CEffect 与自己的 `SLGSE_hit06_`）。
     /// `E+68`/`E+72` 仍取候选的 RNG 结果（PI2001 非确定，见 `BarrelCandidate::rng_substituted`）。
     pub(crate) fn from_profile_candidate(
         cand: &BarrelCandidate,
@@ -261,8 +262,8 @@ impl We200Event {
             range,
             e140: WE200_EVENT_E140,
             e144: WE200_EVENT_E144,
-            hit_ceffect: super::weapon::WE670_HIT_CEFFECT,
-            hit_se: super::weapon::WE670_HIT_SE_SYMBOL,
+            hit_ceffect: profile.hit_ceffect,
+            hit_se: profile.hit_se,
             e208: WE200_EVENT_E208,
         })
     }
@@ -609,13 +610,13 @@ impl WeaponShots {
         self.spawn_event(event, frame)
     }
 
-    /// docs/245 §5.1 C：由 **参数化武器 profile**（WE670）的 `fired` 候选生成弹体。
+    /// docs/245 §5.1 C / docs/271 §4.3：由 **参数化武器 profile**（WE670、WE100 等）的 `fired` 候选生成弹体。
     ///
     /// 与 [`Self::spawn_from_candidate`] 的差别只有**参数来源**：`E+0` 类型字 = `profile.code`
     /// （WE670 = `0x0670`，**绝不**塞进 WE200 的 `0x0200`）、`E+8` power = `profile.power`、
     /// `E+16` fuel = `profile.fuel_cost`、`E+20` speed = `profile.bullet_speed`、
     /// `E+48` max_age = `profile.lead_max`（= `weapon+216`）、`E+136` range = `profile.max_range`、
-    /// `E+148`/`E+152` = WE670 的真实 CEffect/SE 符号名、`E+4` mask = `profile.class_mask`。
+    /// `E+148`/`E+152` = **本 profile 自己的**命中 CEffect/SE 符号名、`E+4` mask = `profile.class_mask`。
     /// **伤害公式仍然只有一份**（`raw_4751e0_with`），事件里的双方系数照传。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_from_profile_candidate(

@@ -155,6 +155,14 @@ pub(crate) struct WeaponProfile {
     pub turret_pitch_lo: f32,
     /// `weapon+188>1e-4` 的等价物（导弹类武器为 true → 走非提前量分支）。
     pub missile_like: bool,
+    /// `#50` 枪口 CEffect 符号（WE670 的 `+260`；WE200 同字段的真值见 docs/231）。
+    pub muzzle_ceffect: &'static str,
+    /// `#8` 开火 SE 符号（WE670 的 `+68`）。
+    pub fire_se: &'static str,
+    /// `#52` 命中 CEffect 符号（WE670 的 `+264`，事件 `E+148` 的来源）。
+    pub hit_ceffect: &'static str,
+    /// `#9` 命中 SE 符号（WE670 的 `+72`，事件 `E+152` 的来源）。
+    pub hit_se: &'static str,
 }
 
 /// MU201 槽0 真实武器 `WE670`（`电磁轨道炮`）：3 管 / 无错峰 / 冷却 2.0s / 威力 500 /
@@ -183,6 +191,10 @@ pub(crate) const WE670: WeaponProfile = WeaponProfile {
     turret_pitch_hi: 1.047_197_6,
     turret_pitch_lo: -0.174_532_93,
     missile_like: false,
+    muzzle_ceffect: WE670_MUZZLE_CEFFECT,
+    fire_se: WE670_FIRE_SE_SYMBOL,
+    hit_ceffect: WE670_HIT_CEFFECT,
+    hit_se: WE670_HIT_SE_SYMBOL,
 };
 /// MU201（UN2107）真实骨架文件（`ou36A.mox [Mesh] #Frame`）。
 pub(crate) const WE670_UNIT_SKELETON: &str = "ou36A_frame.x";
@@ -200,6 +212,93 @@ pub(crate) const WE670_MUZZLE_CEFFECT: &str = "SLG_EFFECT_MUZZLE_LargeBeam000";
 pub(crate) const WE670_HIT_CEFFECT: &str = "SLG_EFFECT_HIT_LargeShell000";
 /// MU101（UN1002）`#40` 击毁主 FX 符号（`EFSm2Nm` #338 → `oe338A.tbl` 1 段 1.0s）。
 pub(crate) const MU101_DESTROY_CEFFECT: &str = "SLG_EFFECT_DESTROY_MinimumExplosion008";
+
+// ---------------------------------------------------------------------------
+// docs/271 §1.1/§1.2/§1.3/§1.4/§4.3/§7.1：AW 真实武器 **WE100**（独立垂直切片）
+// ---------------------------------------------------------------------------
+//
+// 真值来源：`Wepon1.idx` WE100、`Unit_AW1.idx` UN1001 槽0、`ou02A_frame.x`（docs/271 只读
+// 侦察）。本 profile **只供独立火控/实弹单测**；没有接默认局、没有改 `M1_REAL_AW_WEAPONS`。
+//
+// **未证项**：docs/271 §1.1 的 `weapon+64` 类型字 0x0100 只是由 `WE###→0x0###` 命名规律推出，
+// 没有运行时打印确认（§7.2 明确要求不要把推断当已证事实）。这里为填事件 `E+0` 暂用该推断值，
+// 单测**不把 0x0100 当表值断言**；接默认局前必须先从真实武器对象打印确认。
+
+/// UN1001（MU100）槽0（`Unit_AW1.idx` #190=6，槽0 = WE100）。
+pub(crate) const WE100_SLOT: usize = 0;
+/// `weapon+64` 暂用推断值 0x0100（**未运行时确认**；见上方说明）。
+pub(crate) const WE100_TYPE_CODE: u16 = 0x0100;
+/// `weapon+56` 管数 = 2（UN1001 槽0 #309=2）。
+pub(crate) const WE100_BARREL_COUNT: usize = 2;
+/// `weapon+52` 逐管错峰秒 = UN1001 槽0 `#306=100 × 0.001` = 0.10s。
+pub(crate) const WE100_STAGGER: f32 = 0.10;
+/// `weapon+168` 成功发弹后的冷却秒 = `Wepon1.idx` WE100 `#13=0.20`。
+pub(crate) const WE100_COOLDOWN: f32 = 0.20;
+/// `weapon+172` 威力 = WE100 `#14=150`。
+pub(crate) const WE100_POWER: f32 = 150.0;
+/// `weapon+180` 每发燃料 = WE100 `#16=1`。
+pub(crate) const WE100_FUEL_COST: i64 = 1;
+/// `weapon+184` 弹速 = WE100 `#17=2500`。
+pub(crate) const WE100_BULLET_SPEED: f32 = 2500.0;
+/// `weapon+216` 提前量上界/寿命 = WE100 `#19=3` 秒。
+pub(crate) const WE100_LEAD_MAX: f32 = 3.0;
+/// `weapon+152` 瞄准容差 = WE100 `#10=4°`。
+pub(crate) const WE100_AIM_TOLERANCE_RAD: f32 = 0.069_813_17;
+/// `weapon+156` 散布半角 = WE100 `#30=1°`。
+pub(crate) const WE100_SPREAD_HALF_RAD: f32 = 0.017_453_292;
+/// `weapon+160` 最大射程 = WE100 `#11=2000`。
+pub(crate) const WE100_MAX_RANGE: f32 = 2000.0;
+/// `weapon+164` 最小射程 = WE100 `#12=500`。
+pub(crate) const WE100_MIN_RANGE: f32 = 500.0;
+/// `weapon+148` 兵种掩码 = WE100 `#100..#102 = CL11/CL12/CL13` → 4|8|16 = 0x1C。
+pub(crate) const WE100_CLASS_MASK: u32 = 0x1C;
+/// UN1001 槽0 `#301..#304 = 0,0,0,0` → `weapon+24=0`（479560 立即返回，不转炮塔）。
+pub(crate) const WE100_TURRET_RATE: f32 = 0.0;
+/// MU100（UN1001）真实骨架（`ou02A.mox [Mesh] #Frame` = `ou02A_frame.x`）。
+pub(crate) const WE100_UNIT_SKELETON: &str = "ou02A_frame.x";
+/// UN1001 槽0 炮塔帧名（真实骨架 `ou02A_frame.x`）。
+pub(crate) const WE100_TURRET_FRAME: &str = "ou02_Turret_01";
+/// UN1001 槽0 两根炮管的 muzzle 帧名（按管号 0/1）。
+pub(crate) const WE100_MUZZLE_FRAMES: [&str; 2] = ["muzzle01_1", "muzzle01_2"];
+/// WE100 `#50` 枪口 CEffect 符号（docs/271 §1.4；与 WE200 逐字相同）。
+pub(crate) const WE100_MUZZLE_CEFFECT: &str = "SLG_EFFECT_MUZZLE_SmallShell000";
+/// WE100 `#52` 命中 CEffect 符号（docs/271 §1.4；与 WE200 逐字相同）。
+pub(crate) const WE100_HIT_CEFFECT: &str = "SLG_EFFECT_HIT_SmallShell000";
+/// WE100 `#8` 开火 SE 符号（docs/271 §1.4；`EF WE673` 同串见 docs/245 §1.4）。
+pub(crate) const WE100_FIRE_SE_SYMBOL: &str = "SLGSE_fire03_";
+/// WE100 `#9` 命中 SE 符号（docs/271 §1.4；`EF WE673` 同串见 docs/245 §1.4）。
+pub(crate) const WE100_HIT_SE_SYMBOL: &str = "SLGSE_hit06_";
+
+/// UN1001（MU100）槽0 真实武器 **WE100 火神炮**：2 管 / 错峰 0.10s / 冷却 0.20s / 威力 150 /
+/// 燃料 1/发 / 弹速 2500 / 提前量上界 3s / 容差 4° / 散布 1° / 射程 [500,2000] / mask 0x1C /
+/// `+188=0` 普通高速弹（不是 0x1002 光束、不是导弹）。
+///
+/// 仅用于独立垂直切片：`ProfileFireControl` + `WeaponShots` 的纯模块路径，不接默认局。
+pub(crate) const WE100: WeaponProfile = WeaponProfile {
+    code: WE100_TYPE_CODE,
+    barrel_count: WE100_BARREL_COUNT,
+    stagger: WE100_STAGGER,
+    cooldown: WE100_COOLDOWN,
+    power: WE100_POWER,
+    fuel_cost: WE100_FUEL_COST,
+    bullet_speed: WE100_BULLET_SPEED,
+    lead_max: WE100_LEAD_MAX,
+    tolerance_rad: WE100_AIM_TOLERANCE_RAD,
+    spread_rad: WE100_SPREAD_HALF_RAD,
+    max_range: WE100_MAX_RANGE,
+    min_range: WE100_MIN_RANGE,
+    class_mask: WE100_CLASS_MASK,
+    turn_rate: 0.0,
+    turret_rate: WE100_TURRET_RATE,
+    turret_yaw_limit: 0.0,
+    turret_pitch_hi: 0.0,
+    turret_pitch_lo: 0.0,
+    missile_like: false,
+    muzzle_ceffect: WE100_MUZZLE_CEFFECT,
+    fire_se: WE100_FIRE_SE_SYMBOL,
+    hit_ceffect: WE100_HIT_CEFFECT,
+    hit_se: WE100_HIT_SE_SYMBOL,
+};
 
 // ---------------------------------------------------------------------------
 // docs/248：MU201 槽3 真实武器 **WE672**（`反舰导弹`）真值 —— **只做常量 + 只读 gate，不接火控**
@@ -351,6 +450,10 @@ pub(crate) const WE672: WeaponProfile = WeaponProfile {
     turret_pitch_hi: WE672_TURRET_PITCH_HI,
     turret_pitch_lo: WE672_TURRET_PITCH_LO,
     missile_like: WE672_MISSILE_LIKE,
+    muzzle_ceffect: WE672_MUZZLE_CEFFECT,
+    fire_se: WE672_FIRE_SE_SYMBOL,
+    hit_ceffect: WE672_HIT_CEFFECT,
+    hit_se: WE672_HIT_SE_SYMBOL,
 };
 
 /// WE672 对给定目标类码的 class_gate 只读结果 `(选择表索引, 位值, 掩码, 是否通过)`。
@@ -3485,5 +3588,364 @@ mod we202_tests {
         // 反向对照：同一输入下 WE670（mask 0x0F）能通过 gate。
         assert!(ProfileFireControl::from_profile(0, WE670).class_passes(2), "WE670 通过 CL02");
         assert!(!fc.class_passes(2), "WE672 不通过 CL02");
+    }
+
+}
+
+// ---------------------------------------------------------------------------
+// docs/271：WE100 独立垂直切片（纯火控/实弹 + 真资产单测；不接默认局）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod we100_tests {
+    use super::*;
+
+    fn pose(pos: [f32; 3], forward: [f32; 3], up: [f32; 3]) -> FramePose {
+        FramePose { pos, forward, up }
+    }
+
+    /// WE100 直线夹具：炮塔在原点朝 +Z；两枪口在局部 x=±8.7（夹具用 y=z=0，方向 +Z）；
+    /// 目标 MU201 类码 CL11→选择表 17→位值 4，静止于 `target_pos`。
+    fn we100_inputs(target_pos: [f32; 3], fuel: i64) -> ProfileTickInputs {
+        ProfileTickInputs {
+            turret: pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            muzzles: vec![
+                pose([-8.7, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+                pose([8.7, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ],
+            target: WeaponTarget {
+                pos: target_pos,
+                speed: 0.0,
+                forward: [1.0, 0.0, 0.0],
+                class_selector: 17, // CL11（MU201 真值）→ 4，与 WE100 mask 0x1C 相交
+                target_1192_positive: true,
+            },
+            owner_type: 0x1000, // AW 单位（UN1001；不等于外层门排除的 0x1001/0x1005）
+            paused_448: false,
+            paused_452: false,
+            special_weapon64: false,
+            fuel,
+            fire_gate_closed: false,
+            owner_rng_threshold_sum: 1.50, // PI1001：a968 0 + a960 0.50 + A+564 1.0
+        }
+    }
+
+    /// PI1001（MU100）攻击系数 / MU201 受方系数（docs/271 §3.3；零成长新档真值）。
+    fn we100_mu201_coeffs() -> (
+        super::super::weapon_shot::We200SourceCoeffs,
+        super::super::weapon_shot::We200TargetCoeffs,
+    ) {
+        use super::super::weapon_shot::{We200SourceCoeffs, We200TargetCoeffs};
+        (
+            We200SourceCoeffs {
+                sp_ratio_a564: 1.0, // PI1001 #4=100 → SP ratio 1.0
+                a960: 0.50,         // PI1001 #5
+                a964: 1.00,         // PI1001 #6（原值，不合并）
+                a968: 0.0,          // PI1001 #7
+                attack_a988: 0.25,  // PI1001 #13=0.50 × #6=0.50（零成长）
+            },
+            We200TargetCoeffs {
+                sp_ratio_t564: 0.0, // MU201/PI2001 #4=0
+                armor_t948: 0,      // MU201 #133=0
+                defense_t980: 0.0,  // PI2001 #11=0
+                t952: 1.0,          // MU201 #134=1.00
+            },
+        )
+    }
+
+    /// docs/271 §1.1/§1.2/§1.3/§1.4：WE100 profile 逐字段等于真实表值。
+    ///
+    /// `code=0x0100` 是 docs/271 §7.2 的未证推断，**故意不在此真值断言里**。
+    #[test]
+    fn we100_profile_matches_real_table() {
+        assert_eq!(WE100_SLOT, 0, "UN1001 槽0");
+        assert_eq!(WE100.barrel_count, 2, "UN1001 槽0 #309=2 管");
+        assert_eq!(WE100.stagger, 0.10, "UN1001 槽0 #306=100 → +52=0.10s 错峰");
+        assert_eq!(WE100.cooldown, 0.20, "WE100 #13 冷却 0.20s");
+        assert_eq!(WE100.power, 150.0, "WE100 #14 威力 150");
+        assert_eq!(WE100.fuel_cost, 1, "WE100 #16 每发燃料 1");
+        assert_eq!(WE100.bullet_speed, 2500.0, "WE100 #17 弹速 2500");
+        assert_eq!(WE100.lead_max, 3.0, "WE100 #19 上界 3s");
+        assert!((WE100.tolerance_rad.to_degrees() - 4.0).abs() < 1e-4, "WE100 #10 容差 4°");
+        assert!((WE100.spread_rad.to_degrees() - 1.0).abs() < 1e-4, "WE100 #30 散布 1°");
+        assert_eq!(WE100.min_range, 500.0, "WE100 #12 最小射程 500");
+        assert_eq!(WE100.max_range, 2000.0, "WE100 #11 最大射程 2000");
+        assert_eq!(WE100.class_mask, 0x1C, "WE100 #100..#102=CL11/12/13 → 0x1C");
+        assert_eq!(WE100.turn_rate, 0.0, "WE100 #18=0 → 普通高速弹");
+        assert!(!WE100.missile_like, "WE100 不是导弹分支");
+        assert_eq!(WE100.turret_rate, 0.0, "UN1001 槽0 #301=0 → 479560 立即返回");
+        assert_eq!(
+            (WE100.turret_yaw_limit, WE100.turret_pitch_hi, WE100.turret_pitch_lo),
+            (0.0, 0.0, 0.0),
+            "UN1001 槽0 #302..#304 全 0"
+        );
+        assert_eq!(WE100_UNIT_SKELETON, "ou02A_frame.x", "UN1001 #20 骨架");
+        assert_eq!(WE100_TURRET_FRAME, "ou02_Turret_01", "UN1001 槽0 炮塔帧");
+        assert_eq!(WE100_MUZZLE_FRAMES, ["muzzle01_1", "muzzle01_2"], "UN1001 槽0 两管帧");
+
+        assert_eq!(WE100.muzzle_ceffect, "SLG_EFFECT_MUZZLE_SmallShell000", "WE100 #50");
+        assert_eq!(WE100.hit_ceffect, "SLG_EFFECT_HIT_SmallShell000", "WE100 #52");
+        assert_eq!(WE100.fire_se, "SLGSE_fire03_", "WE100 #8");
+        assert_eq!(WE100.hit_se, "SLGSE_hit06_", "WE100 #9");
+        assert_eq!(WE100.muzzle_ceffect, WE100_MUZZLE_CEFFECT);
+        assert_eq!(WE100.hit_ceffect, WE100_HIT_CEFFECT);
+        assert_eq!(WE100.fire_se, WE100_FIRE_SE_SYMBOL);
+        assert_eq!(WE100.hit_se, WE100_HIT_SE_SYMBOL);
+        // docs/271 §1.4：两个 CEffect 与 WE200 逐字相同；命中 SE 是 WE100 自己的 hit06（不是 WE200 hit05）。
+        assert_eq!(WE100_MUZZLE_CEFFECT, "SLG_EFFECT_MUZZLE_SmallShell000");
+        assert_eq!(WE100.hit_ceffect, super::super::weapon_shot::WE200_EVENT_HIT_CEFFECT);
+        assert_ne!(WE100.hit_se, super::super::weapon_shot::WE200_EVENT_HIT_SE);
+    }
+
+    /// docs/271 §1.3：真资产 `ou02A_frame.x` 必须能解析并含 `ou02_Turret_01` / `muzzle01_1,2`。
+    #[test]
+    fn real_ou02a_frame_x_has_we100_turret_and_two_muzzles() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过真资产测试：Assets::open_default 不可用");
+            return;
+        };
+        let bytes = match assets.read_path(WE100_UNIT_SKELETON) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("跳过真资产测试：读不到 {WE100_UNIT_SKELETON}：{e}");
+                return;
+            }
+        };
+        let sk = SkeletonFrames::from_x_bytes(&bytes).expect("ou02A_frame.x 应能被 fmt-x 解析");
+        let names: Vec<&str> = sk.names().collect();
+        for required in [WE100_TURRET_FRAME, WE100_MUZZLE_FRAMES[0], WE100_MUZZLE_FRAMES[1]] {
+            assert!(names.iter().any(|n| *n == required), "缺少帧 {required}：{names:?}");
+        }
+        let t = frame_pose(&sk.get(WE100_TURRET_FRAME).unwrap());
+        let m1 = frame_pose(&sk.get(WE100_MUZZLE_FRAMES[0]).unwrap());
+        let m2 = frame_pose(&sk.get(WE100_MUZZLE_FRAMES[1]).unwrap());
+        // 实解真资产的局部帧矩阵（fmt-x 行向量约定）：炮塔 (0,-9.000006,4.76)；两枪口
+        // (+8.690002,-9.000006,4.76) / (-8.710001,-9.000006,4.76) —— 相对炮塔 z=0、x≈±8.7。
+        assert!(t.pos[0].abs() < 1e-4, "turret x={}", t.pos[0]);
+        assert!((t.pos[1] + 9.0).abs() < 0.02, "turret y={}", t.pos[1]);
+        assert!((t.pos[2] - 4.76).abs() < 0.02, "turret z={}", t.pos[2]);
+        assert_eq!((t.forward, t.up), ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]));
+        for (name, m, expect_x) in [
+            (WE100_MUZZLE_FRAMES[0], m1, 8.7_f32),
+            (WE100_MUZZLE_FRAMES[1], m2, -8.7_f32),
+        ] {
+            assert!((m.pos[0] - expect_x).abs() < 0.02, "{name} x={}", m.pos[0]);
+            assert!((m.pos[1] - t.pos[1]).abs() < 1e-4, "{name} y 应随炮塔：{:?}", m.pos);
+            assert!((m.pos[2] - t.pos[2]).abs() < 1e-4, "{name} 相对炮塔 z=0：{:?}", m.pos);
+            assert_eq!((m.forward, m.up), ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]), "{name} 无自带偏转");
+        }
+        assert!(m1.pos[0] > 0.0 && m2.pos[0] < 0.0, "两枪口分居炮塔两侧");
+        eprintln!("[WE100-REAL-ASSET] turret={t:?} m1={m1:?} m2={m2:?}");
+    }
+
+    /// docs/271 §1.1/§1.2：WE100 两管错峰 0.10s、每发冷却写 0.20s、每管扣 1 燃料。
+    ///
+    /// 采用 1ms 步长量测；`479090` 在同一 tick 重装后立刻 `timer -= dt`，所以第二管实际
+    /// 比第一管晚 `0.10s − dt`（99ms）——这是既有 tick 语义，不是把 0.10 改小。
+    #[test]
+    fn we100_two_barrels_are_staggered_0_10s_and_cooldown_0_20s() {
+        let dt = 0.001_f32;
+        let inputs = we100_inputs([0.0, 0.0, 1000.0], 1000);
+        let mut fc = ProfileFireControl::from_profile(WE100_SLOT, WE100);
+        let mut fired: Vec<(usize, f32)> = Vec::new();
+        let mut fuel_spent = 0i64;
+        let mut elapsed = 0.0_f32;
+        for _ in 0..650 {
+            let t = fc.tick(&inputs, dt);
+            elapsed += dt;
+            assert!(!t.rng_nondeterministic, "PI1001 v17=1.50≥1.0 → E+68/E+72 确定");
+            for c in t.candidates.iter().filter(|c| c.fired) {
+                assert_eq!((c.e68, c.e72), (1, 1), "PI1001 必为 1/1");
+                assert!(c.rng_flags_certain && !c.rng_substituted, "不得标成 RNG 替代");
+                assert!((t.cooldown_after - WE100_COOLDOWN).abs() < 1e-6, "每次成功发弹写 0.20s 冷却");
+                fired.push((c.barrel, elapsed));
+                fuel_spent += c.fuel_before - c.fuel_after;
+            }
+        }
+        assert!(fired.len() >= 3, "0.65s 内应至少观察到 0/1 两管 + 下一轮首管，实际 {fired:?}");
+        assert_eq!(fired[0].0, 0, "重装后第一管先到");
+        assert_eq!(fired[1].0, 1, "第二管错峰后到");
+        let stagger_obs = fired[1].1 - fired[0].1;
+        assert!(
+            ((stagger_obs + dt) - WE100_STAGGER).abs() < 0.002,
+            "实测错峰 {stagger_obs}s + dt 应≈0.10s"
+        );
+        let cooldown_obs = fired[2].1 - fired[1].1;
+        assert!(
+            cooldown_obs + 1e-4 >= WE100_COOLDOWN && cooldown_obs <= WE100_COOLDOWN + 0.11,
+            "第二管成功后到下一轮首管实测 {cooldown_obs}s：不得早于 0.20s 冷却（上界含 0.1s 预热节拍）"
+        );
+        assert!(fuel_spent >= 3, "每次成功发弹燃料扣减必须真实计入，实际 {fuel_spent}");
+        eprintln!(
+            "[WE100-FIRE] first6={:?} stagger_obs={stagger_obs}s cooldown_gap_obs={cooldown_obs}s fuel_spent={fuel_spent}",
+            &fired[..fired.len().min(6)]
+        );
+    }
+
+    /// docs/271 §1.1：WE100 射程门 `[500,2000]` 含端点；界外必须 Range 拒、不得发弹/扣燃料。
+    #[test]
+    fn we100_range_gate_is_inclusive_500_to_2000() {
+        for (distance, expect_fire) in [(499.0_f32, false), (500.0, true), (2000.0, true), (2001.0, false)] {
+            let mut fc = ProfileFireControl::from_profile(WE100_SLOT, WE100);
+            let inputs = we100_inputs([0.0, 0.0, distance], 100);
+            let mut saw = false;
+            for _ in 0..20 {
+                let t = fc.tick(&inputs, 1.0 / 60.0);
+                if let Some(c) = t.candidates.first() {
+                    saw = true;
+                    if expect_fire {
+                        assert!(c.would_fire && c.fired, "distance={distance} 应通过射程门并实发");
+                        assert_eq!(c.reject, None, "distance={distance}");
+                        assert_eq!(t.ammo_fuel_spent, 1, "WE100 每发燃料 1");
+                    } else {
+                        assert!(!c.would_fire && !c.fired, "distance={distance} 不得发弹");
+                        assert_eq!(c.reject, Some(RejectReason::Range), "distance={distance} 必须射程门拒");
+                        assert_eq!(t.ammo_fuel_spent, 0, "射程拒不得扣燃料");
+                    }
+                    break;
+                }
+            }
+            assert!(saw, "distance={distance} 20 帧内应产生候选");
+        }
+    }
+
+    /// docs/271 §3.2/§3.3：PI1001 对 MU201 的 `4751E0` 真 f32 路径，标称 `raw=150 → dmg=150`。
+    #[test]
+    fn we100_damage_vs_mu201_is_150_per_shot() {
+        use super::super::weapon_shot::{damage_4751e0_int, raw_4751e0_with, v53_coeff};
+        let (src, tgt) = we100_mu201_coeffs();
+        assert_eq!(src.a968 + src.a960 + src.sp_ratio_a564, 1.50, "PI1001 v17=1.50≥1.0 → 必 1/1");
+        let v53 = v53_coeff(1.0, tgt.t952, None).expect("T+952=1.0 → v53 恒 1.0");
+        let raw = raw_4751e0_with(1, 1, WE100.power, &src, &tgt, v53);
+        assert!((raw - 150.0).abs() < 1e-4, "raw 应=150.0000，实际 {raw}");
+        assert_eq!(damage_4751e0_int(raw), 150, "整数化后 = 150/发");
+        // 反向对照：若 E+68=0，同一路径 ×0.1 → 15；WE100 的 v17 保证不会走该支。
+        let discounted = raw_4751e0_with(0, 1, WE100.power, &src, &tgt, v53);
+        assert_eq!(damage_4751e0_int(discounted), 15, "E+68=0 折价支仍由同一公式给出 15");
+    }
+
+    /// docs/271 §4.3/§7.1：独立垂直切片 —— `ProfileFireControl` 发弹 → `WeaponShots` 生成真实
+    /// profile 事件 → 飞行/线段-球命中 → `4751E0` 扣 MU201 HP；两发各 150、合计 300。
+    ///
+    /// 这是纯模块夹具：MU201 球用真实包围半径 166.476（docs/265 §1.4）但中心沿夹具直线放到
+    /// `(0,0,1000)`，不是真机/默认局，也不冒充实弹碰撞的逐项取证。
+    #[test]
+    fn we100_profile_fire_to_mu201_hits_for_150_each() {
+        use super::super::weapon_shot::{
+            DamageGate, ShotTargetState, TargetSphere, WeaponShots, WE200_EVENT_HIT_CEFFECT,
+            WE200_EVENT_HIT_SE,
+        };
+        let (src, tgt) = we100_mu201_coeffs();
+        let dt = 1.0 / 60.0;
+        let inputs = we100_inputs([0.0, 0.0, 1000.0], 100);
+        let mut fc = ProfileFireControl::from_profile(WE100_SLOT, WE100);
+        let mut shots = WeaponShots::default();
+        let mut frame = 0u64;
+        let mut fuel_spent = 0i64;
+        let mut barrels = Vec::new();
+        // 只驱动到两管各发一发（不在命中前继续开第三发，便于把 2×150 的账钉死）。
+        while shots.spawned < 2 {
+            frame += 1;
+            assert!(frame < 40, "40 帧内两管都应发出");
+            let tick = fc.tick(&inputs, dt);
+            assert!(!tick.rng_nondeterministic, "WE100/PI1001 的 RNG 双标志确定");
+            fuel_spent += tick.ammo_fuel_spent;
+            for c in tick.candidates.iter().filter(|c| c.fired) {
+                let id = shots
+                    .spawn_from_profile_candidate(c, frame, &WE100, &src, &tgt, c.barrel as u16)
+                    .expect("fired 候选必须生成弹体");
+                assert_eq!(id, shots.spawned - 1, "弹体 id 连续");
+                barrels.push(c.barrel);
+            }
+        }
+        assert_eq!(barrels, vec![0, 1], "两管按 0/1 顺序各发一发");
+        assert_eq!(fuel_spent, 2, "两发 × 1 燃料");
+        assert_eq!(shots.spawned, 2);
+        for shot in &shots.shots {
+            let e = &shot.event;
+            assert_eq!(e.hit_ceffect, WE100_HIT_CEFFECT, "WE100 用 SmallShell 命中 CEffect");
+            assert_eq!(e.hit_ceffect, WE200_EVENT_HIT_CEFFECT, "与 WE200 同款 SmallShell");
+            assert_eq!(e.hit_se, WE100_HIT_SE_SYMBOL, "WE100 自己的 #9");
+            assert_eq!(e.hit_se, "SLGSE_hit06_");
+            assert_ne!(e.hit_se, WE200_EVENT_HIT_SE, "不得沿用 WE670/WE200 的 hit05");
+            assert_eq!(e.power, 150.0);
+            assert_eq!(e.fuel_cost, 1);
+            assert_eq!(e.speed, 2500.0);
+            assert_eq!(e.max_age, 3.0);
+            assert_eq!(e.range, 2000.0);
+            assert_eq!(e.class_mask, 0x1C);
+            assert_eq!((e.e68, e.e72), (1, 1), "PI1001 必为 1/1");
+            assert_eq!((shot.speed, shot.range, shot.max_age), (2500.0, 2000.0, 3.0));
+        }
+
+        let mut target = ShotTargetState {
+            alive: true,
+            sphere: TargetSphere { center: [0.0, 0.0, 1000.0], radius: 166.476 },
+            hp: 30000,
+            max_hp: 30000,
+        };
+        let gate = DamageGate { ctx_8852: 0, target_1440: 0x20, target_1180: 0 };
+        for _ in 0..120 {
+            frame += 1;
+            shots.advance(dt, frame, 1, &mut target, &gate, None);
+            if shots.hits == 2 {
+                break;
+            }
+        }
+        assert_eq!(shots.hits, 2, "两发都应命中 MU201 夹具包围球");
+        assert_eq!(shots.hits_hp_applied, 2, "扣血门打开，两次都实扣");
+        assert_eq!(shots.hit_formula_damage_total, 300, "公式伤害 2×150");
+        assert_eq!(shots.hit_damage_total, 300, "HP 实扣 2×150");
+        assert_eq!(target.hp, 29700, "MU201 30000→29700");
+        for (i, hit) in shots.hit_log.iter().enumerate() {
+            assert!((hit.raw - 150.0).abs() < 1e-4, "hit[{i}] raw={}", hit.raw);
+            assert_eq!(hit.dmg, 150, "hit[{i}] dmg");
+            assert!(hit.hp_applied && hit.gate_open, "hit[{i}] 必须真实扣血");
+            assert_eq!(hit.hp_before - hit.hp_after, 150, "hit[{i}] HP 差");
+            assert_eq!(hit.power, 150.0, "hit[{i}] 用的是 WE100 W+172");
+            assert_eq!((hit.e68, hit.e72), (1, 1));
+        }
+        assert_eq!(target.hp, 30000 - 2 * 150, "总账 = 300");
+        eprintln!(
+            "[WE100-HIT] spawned={} hits={} formula_total={} hp_applied_total={} mu201_hp={} raws={:?}",
+            shots.spawned,
+            shots.hits,
+            shots.hit_formula_damage_total,
+            shots.hit_damage_total,
+            target.hp,
+            shots.hit_log.iter().map(|h| h.raw).collect::<Vec<_>>()
+        );
+    }
+
+    /// 参数化回归：`from_profile_candidate` 取的是传入 profile 的命中 FX，不是固定 WE670。
+    #[test]
+    fn profile_hit_fx_is_per_profile_we670_keeps_its_own_symbols() {
+        use super::super::weapon_shot::WeaponShots;
+        let (src, tgt) = we100_mu201_coeffs();
+        let mut fc = ProfileFireControl::from_profile(0, WE670);
+        let mut inputs = we100_inputs([0.0, 0.0, 2000.0], 30000);
+        inputs.muzzles = vec![pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]); 3];
+        inputs.target.class_selector = 2; // CL02（WE670 打 MU101）
+        inputs.owner_type = 0x2107;
+        inputs.owner_rng_threshold_sum = 0.05; // PI2001
+        let mut shots = WeaponShots::default();
+        for frame in 1..=40u64 {
+            let t = fc.tick(&inputs, 1.0 / 60.0);
+            for c in t.candidates.iter().filter(|c| c.fired) {
+                shots.spawn_from_profile_candidate(c, frame, &WE670, &src, &tgt, c.barrel as u16);
+            }
+            if shots.spawned > 0 {
+                break;
+            }
+        }
+        assert!(!shots.shots.is_empty(), "WE670 夹具应实发");
+        let e = &shots.shots[0].event;
+        assert_eq!(e.hit_ceffect, WE670_HIT_CEFFECT, "WE670 仍用 LargeShell");
+        assert_eq!(e.hit_se, WE670_HIT_SE_SYMBOL, "WE670 仍用 hit05");
+        assert_eq!(e.hit_ceffect, "SLG_EFFECT_HIT_LargeShell000");
+        assert_eq!(e.hit_se, "SLGSE_hit05_");
+        assert_eq!(e.power, WE670.power, "WE670 仍 500");
+        assert_ne!(e.hit_ceffect, WE100_HIT_CEFFECT, "不能把 WE100 的 SmallShell 带给 WE670");
+        assert_ne!(e.hit_se, WE100_HIT_SE_SYMBOL, "WE670 hit05 ≠ WE100 hit06");
     }
 }
