@@ -6911,3 +6911,188 @@ fn check_arrival_whole_block_abandon_and_empty_geometry() {
     scene.debug_install_arrival(Some(empty), true, ["MU100", "", "", "", "", "", "", ""]);
     assert_eq!(scene.check_arrival(), Some(4), "空几何：匹配 + 活着 → 胜");
 }
+
+// ============================================================================
+// docs/270（Round113）：D1 / D3 / D5 原版 judge 口径回归
+// ============================================================================
+
+/// 自造 STAGE 夹具：直接构造最小 `StageTable`（不读真资产），只填
+/// `get_raw("STAGE", key)` 所需的原始记录。`#221` 不传即“缺失”。
+fn stage_rules_fixture(entries: &[(u32, &str)]) -> fmt_slg::StageTable {
+    let stage = fmt_slg::StageDef {
+        title: "STFIX".to_string(),
+        num_2: 0,
+        num_3: 0,
+        aw_count: 0,
+        ef_count: 0,
+        mf_count: 0,
+        num_8: 0,
+        mo_count: 0,
+        boss_model: String::new(),
+        boss_pos: [0.0; 3],
+        param_20: 15,
+        param_21: 50,
+        switches_25_29: [None; 5],
+        win_texts: std::array::from_fn(|_| String::new()),
+        lose_texts: std::array::from_fn(|_| String::new()),
+        pilot_tables: std::array::from_fn(|_| String::new()),
+        unit_indices: std::array::from_fn(|_| String::new()),
+        weapon_table: String::new(),
+        mox_77: String::new(),
+        mox_78: String::new(),
+        x_80: String::new(),
+        x_81: String::new(),
+        x_82: String::new(),
+        dm_table: String::new(),
+        dm_face_32: String::new(),
+        dm_face_16: String::new(),
+        au_x: String::new(),
+        num_92: 0,
+        bgm: String::new(),
+        se_94: String::new(),
+        se_95: String::new(),
+        float_params_100_110: [0.0; 11],
+        effects_120_122: std::array::from_fn(|_| String::new()),
+        db_123_125: std::array::from_fn(|_| String::new()),
+    };
+    let raw = entries
+        .iter()
+        .map(|(key, value)| fmt_slg::RawEntry {
+            section: "STAGE".to_string(),
+            key: *key,
+            id: 0xFFFF_FFFF,
+            name: None,
+            value: value.as_bytes().to_vec(),
+        })
+        .collect();
+    fmt_slg::StageTable {
+        stage,
+        scenes: Vec::new(),
+        aw_units: Vec::new(),
+        ef_units: Vec::new(),
+        mf_units: Vec::new(),
+        mo_units: Vec::new(),
+        lf_units: Vec::new(),
+        raw,
+    }
+}
+
+/// D1：原版 `sub_431D30` 是大小写敏感、无 trim 的 `lstrcmpA`；只有精确
+/// `YES`/`ON`/`AND` 为真（→ 不置 0x40 → AND），其它文本才是 ANY。
+#[test]
+fn d1_protected_any_matches_sub_431d30_yes_on_and() {
+    for text in ["YES", "ON", "AND"] {
+        let table = stage_rules_fixture(&[(221, text), (222, "MU103")]);
+        let r = super::scene::StageRules::from_table(&table);
+        assert!(
+            !r.protected_any,
+            "{text:?} 命中 sub_431D30 → 不置 0x40 → AND（旧口径只认 AND，会把 YES/ON 误当 ANY）"
+        );
+        assert_eq!(
+            r.protected_list(),
+            vec!["MU103"],
+            "非空 #221 仍读 #222..#229"
+        );
+    }
+    for text in ["ANY", "OFF", "1", "yes", "on", "and", "Yes", " AND", "AND "] {
+        let table = stage_rules_fixture(&[(221, text), (222, "MU103")]);
+        let r = super::scene::StageRules::from_table(&table);
+        assert!(
+            r.protected_any,
+            "{text:?} 不命中精确的 YES/ON/AND → 置 0x40 → ANY"
+        );
+        assert_eq!(
+            r.protected_list(),
+            vec!["MU103"],
+            "非空 #221 仍读 #222..#229"
+        );
+    }
+}
+
+/// D3：原版只有 `GetStrFromIdx(221)` 为真才读 `#222..#229`；缺失/空时整块不读。
+/// 缺失不置 0x40（AND）；存在的空串不命中 sub_431D30（ANY），但名单同样恒空。
+#[test]
+fn d3_missing_or_empty_221_skips_protected_block() {
+    let missing = stage_rules_fixture(&[(222, "MU103"), (223, "MU100"), (224, "MU201")]);
+    let r = super::scene::StageRules::from_table(&missing);
+    assert!(
+        r.protected.iter().all(|s| s.is_empty()),
+        "缺 #221 时 #222..#229 整块不读，不能泄漏进 protected：{:?}",
+        r.protected
+    );
+    assert!(r.protected_list().is_empty());
+    assert!(!r.protected_any, "缺 #221 时 0x40 未置 → AND");
+
+    let empty = stage_rules_fixture(&[(221, ""), (222, "MU103"), (223, "MU100")]);
+    let r = super::scene::StageRules::from_table(&empty);
+    assert!(
+        r.protected.iter().all(|s| s.is_empty()),
+        "#221 为空时 #222..#229 整块不读：{:?}",
+        r.protected
+    );
+    assert!(r.protected_list().is_empty());
+    assert!(r.protected_any, "存在的空串不命中 sub_431D30 → 0x40（ANY）");
+
+    let control = stage_rules_fixture(&[(221, "AND"), (222, "MU103"), (223, "MU100")]);
+    let r = super::scene::StageRules::from_table(&control);
+    assert!(!r.protected_any);
+    assert_eq!(r.protected_list(), vec!["MU103", "MU100"]);
+}
+
+/// D5（code 1）：头单位 `byte[u+12] > 0x7F` 时原版不扫后面的单位，直接胜；
+/// 0x7F 仍是活链，不应误触。这里故意保留 13 个存活 EF，证明胜因不是“全歼”。
+#[test]
+fn d5_code1_head_kind_above_7f_wins_even_with_living_enemies() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert_eq!(scene.living().1, 13, "0111 开局 13 个 EF 全活");
+    assert_eq!(scene.debug_units_mut()[0].chain_kind, 0, "真表装载单位默认在活链内");
+    assert_eq!(scene.judge_for_test(), None, "对照：链头在链内、EF 未全灭 → 不判胜");
+
+    scene.debug_units_mut()[0].chain_kind = 0x7F;
+    assert_eq!(scene.judge_for_test(), None, "0x7F 仍是活链内，不能触发退化分支");
+
+    scene.debug_units_mut()[0].chain_kind = 0x80;
+    assert_eq!(
+        scene.judge_for_test(),
+        Some(1),
+        "链头 byte[u+12]>0x7F → code 1 直接胜"
+    );
+    assert_eq!(scene.living().1, 13, "仍有 13 个存活 EF：不是 living_counts().1 == 0 的路径");
+}
+
+/// D5（code 2）：`#201` ON 时，空链（头为分界/无单位）直接胜；默认总闸仍关。
+#[test]
+fn d5_code2_empty_chain_wins_but_extra_codes_gate_stays_closed() {
+    let Some(mut scene) = start_real(0x0121) else {
+        return;
+    };
+    assert!(scene.rules().specified_mu_dead_win, "0121 #201=ON");
+    assert_eq!(scene.rules().target_list(), vec!["MU201"]);
+    assert_eq!(
+        scene.check_extra_codes_enabled(),
+        None,
+        "对照：非空活链里仍有活着的指定 MU201 → 不判 code 2"
+    );
+    assert_eq!(scene.check_extra_codes(), None, "生产总闸 M1_ENABLE_EXTRA_CODES=false");
+
+    scene.debug_units_mut()[0].chain_kind = 0x80;
+    assert_eq!(
+        scene.check_extra_codes_enabled(),
+        Some(2),
+        "链头 byte[u+12]>0x7F 等价空链 → code 2 直接胜（不看名单是否找到）"
+    );
+    assert_eq!(
+        scene.check_extra_codes(),
+        None,
+        "总闸仍关：即使空链也不得在默认局判 code 2"
+    );
+
+    scene.debug_units_mut().clear();
+    assert_eq!(
+        scene.check_extra_codes_enabled(),
+        Some(2),
+        "单位表为空（空链）→ code 2 直接胜"
+    );
+}

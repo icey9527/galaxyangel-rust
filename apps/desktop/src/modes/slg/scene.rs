@@ -1503,6 +1503,10 @@ pub(crate) struct M1Unit {
     pub halo_sp: i64,
     /// M1 存活判据：`hp > 0`（不模拟 `unit+80` 的死亡演出计时）。
     pub alive: bool,
+    /// 原版 `byte[unit+12]` 的活链分界字节（docs/250 §3.1/§3.2）：`<= 0x7F` 在活链内，
+    /// `> 0x7F` 终止遍历。M1 不解析运行时对象，真表装载的全部单位按在链内建模（0）；
+    /// 仅边界夹具会把头单位改成 `> 0x7F`（docs/270 D5）。
+    pub chain_kind: u8,
     /// 当前指令码 1..16（初始来自 `#111` 文本）。
     pub order: u8,
     /// 初始 `#111` 原始文本（真）。
@@ -1563,9 +1567,10 @@ pub(crate) struct StageRules {
     pub arrival_win: bool,
     /// `#220`：时间到 → code 6 负。
     pub timeout_lose: bool,
-    /// `#221 != "AND"` → code 7 用 ANY 语义（否则 AND）。
+    /// `#221` 不命中原版 `sub_431D30`（不是精确的 `YES`/`ON`/`AND`）→ code 7 用 ANY 语义
+    /// （否则 AND）；`#221` 缺失时不置 0x40 → AND（docs/250 §3.1 / docs/270 D1/D3）。
     pub protected_any: bool,
-    /// `#222..#229` 保护名单（8 槽；空串 = 空槽）。
+    /// `#222..#229` 保护名单（8 槽；空串 = 空槽）。`#221` 缺失/空时整块不读 → 恒空。
     pub protected: [String; 8],
     /// `#202..#209` code 2 的指定 MU 名单（M1 骨架用）。
     pub target_mus: [String; 8],
@@ -1595,7 +1600,24 @@ impl StageRules {
                 Some("YES") | Some("ON") | Some("AND")
             )
         }
-        let any_text = text(t, 221).unwrap_or_default();
+        // docs/250 §3.1（sub_447710 case 7，伪 C 50499-50530；docs/270 D1/D3）：
+        //   #221 缺失 → 不置 0x40（AND），且 #222..#229 整块不读；
+        //   #221 存在 → sub_431D30(s) 为真（精确 YES/ON/AND）则 AND，否则置 0x40（ANY）。
+        // 空串在 M1 的“块不读”口径下与缺失同列（protected 恒空）；它若作为存在的值，
+        // 不命中 sub_431D30，protected_any 仍为 true（ANY）。
+        let any_text = text(t, 221);
+        let protected_any = any_text
+            .as_deref()
+            .is_some_and(|s| !sub_431d30_is_true(s));
+        let protected = if any_text.as_deref().is_some_and(|s| !s.is_empty()) {
+            std::array::from_fn(|i| {
+                text(t, 222 + i as u32)
+                    .and_then(|s| mu_slot(&s))
+                    .unwrap_or_default()
+            })
+        } else {
+            std::array::from_fn(|_| String::new())
+        };
         Self {
             all_enemy_dead_win: on(t, 200),
             specified_mu_dead_win: on(t, 201),
@@ -1604,12 +1626,8 @@ impl StageRules {
             // 真数据 22 图 `#211` 只有 ON/OFF ⇒ 与旧口径无差（0111/0121 仍为 false）。
             arrival_win: on_yes_on_and(t, 211),
             timeout_lose: on(t, 220),
-            protected_any: !any_text.trim().eq_ignore_ascii_case("AND"),
-            protected: std::array::from_fn(|i| {
-                text(t, 222 + i as u32)
-                    .and_then(|s| mu_slot(&s))
-                    .unwrap_or_default()
-            }),
+            protected_any,
+            protected,
             target_mus: std::array::from_fn(|i| {
                 text(t, 202 + i as u32)
                     .and_then(|s| mu_slot(&s))
@@ -1681,6 +1699,13 @@ fn onoff(v: bool) -> &'static str {
     } else {
         "OFF"
     }
+}
+
+/// 原版 `sub_431D30`（0x431D30..0x431D7A）的字符串布尔：依次 `lstrcmpA` 精确比较
+/// `"YES"` / `"ON"` / `"AND"`（0x4E3290 / 0x4E328C / 0x4E3288），区分大小写、不 trim。
+/// 仅这三个全大写常量返回真；其它文本（含小写、带空白）都是 false（docs/250 §3.1）。
+fn sub_431d30_is_true(text: &str) -> bool {
+    matches!(text, "YES" | "ON" | "AND")
 }
 
 /// `#112`/`#202..#209`/`#222..#229` 的 MU 槽文本 → `Option<String>`（空/`NULL`/`0` → 空槽）。
@@ -2113,6 +2138,7 @@ impl SlgScene {
                     halo_fuel: fuel,
                     halo_sp: sp,
                     alive: hp > 0,
+                    chain_kind: 0,
                     order,
                     initial_order_text: initial_order_text.clone(),
                     order_text: initial_order_text,
@@ -4503,6 +4529,14 @@ impl SlgScene {
         (aw, ef)
     }
 
+    /// 原版活链头 `byte[head+12] > 0x7F`：链头即哨兵/分界（等价于空链）。
+    /// `Vec` 为空也按空链处理（原版此时取到的是分界哨兵，docs/250 §3.1；docs/270 D5）。
+    fn head_ends_active_chain(&self) -> bool {
+        self.units
+            .first()
+            .map_or(true, |u| u.chain_kind > 0x7F)
+    }
+
     /// 胜负判定（docs/174 §7.3 的原版顺序：**6 → 7 → 1 → 2 → 3 → 4 → 5**）。
     /// 调用方保证当前尚未出结果（`last_code == None`）。
     fn judge(&self) -> Option<u8> {
@@ -4510,13 +4544,18 @@ impl SlgScene {
         if self.rules.timeout_lose && self.timer <= 0.0001 {
             return Some(6);
         }
-        // code 7（0x20；#221 非 AND 时再或 0x40）：保护名单公式（见 check_protected）。
+        // code 7（0x20；#221 不命中 sub_431D30（非 YES/ON/AND）时再或 0x40）：
+        // 保护名单公式（见 check_protected）。
         // 原版无条件 `ctx+7508 |= 0x20`，所以恒检查。
         if self.check_protected() {
             return Some(7);
         }
-        // code 1（0x01）：#200 ON，且找不到存活的敌单位（kind 位/头单位退化分支 M1 略）。
-        if self.rules.all_enemy_dead_win && self.living_counts().1 == 0 {
+        // code 1（0x01）：#200 ON。原版先取链头；`byte[head+12] > 0x7F` 直接胜
+        // （0x42FBB4 cmp byte[ecx+0xc],0x7f / 0x42FBB8 ja 0x42FBE6；伪 C 36456-36461）。
+        // 否则扫到活链分界，找不到“活着的敌单位”才胜（docs/270 D5）。
+        if self.rules.all_enemy_dead_win
+            && (self.head_ends_active_chain() || self.living_counts().1 == 0)
+        {
             return Some(1);
         }
         // code 2 / 3：M1 未启用（骨架，见 check_extra_codes）。
@@ -4542,7 +4581,7 @@ impl SlgScene {
     /// - `v[i]=1`；空槽 → `((~0x7508_mask)>>6)&1`：AND（0x20，bit6=0）→ **1**；
     ///   ANY（0x60，bit6=1）→ **0**；
     /// - 名单里的 MU 在活单位里找到 → `v[i]=0`；
-    /// - ANY（`#221 != AND`）：任一 `v[i]!=0` → 负（= 名单里任一 MU 阵亡）；
+    /// - ANY（`#221` 不命中 `sub_431D30`，即不是精确 `YES`/`ON`/`AND`）：任一 `v[i]!=0` → 负；
     ///   AND：全部 `v[i]!=0` → 负（= 名单里**全部** MU 阵亡；空槽恒 1 不挡）。
     ///
     /// 单名单 + AND（mp01_1_1 `[MU103]`、mp01_2_1 `[MU100]`）：该 MU 死 → 负。
@@ -4570,16 +4609,30 @@ impl SlgScene {
     /// **M1 未启用的 code 2/3 通用检查器骨架**（docs/174 §7.3）。
     ///
     /// - code 2（`#201` ON + `#202..#209` 名单）：8 个指定 MU 在活单位里全找不到 → 胜；
+    ///   活链头 `byte[head+12] > 0x7F`（空链）→ 直接胜（docs/270 D5）；
     /// - code 3（`#230` ≠ 0）：总击坠（M1 用本场 AW 击毁 EF 数）≥ 阈值 → 胜；
     /// - code 4（`#211` ON）**不在这里**：由独立开关 [`M1_ENABLE_ARRIVAL_CODE4`] 门控的
     ///   [`SlgScene::check_arrival`] 实现（docs/269），保持 `M1_ENABLE_EXTRA_CODES=false` 不动。
     ///
     /// 通过常量 [`M1_ENABLE_EXTRA_CODES`] 保持关闭：mp01_1_1 / mp01_2_1 靠 code 1 / 6 / 7 即可闭环。
-    fn check_extra_codes(&self) -> Option<u8> {
+    pub(super) fn check_extra_codes(&self) -> Option<u8> {
         if !M1_ENABLE_EXTRA_CODES {
             return None;
         }
+        self.check_extra_codes_enabled()
+    }
+
+    /// [`Self::check_extra_codes`] 去掉生产总闸后的分支体。
+    ///
+    /// docs/270：`pub(super)` 仅为单测直接覆盖 code 2（`M1_ENABLE_EXTRA_CODES` 是常量 false，
+    /// 默认局仍由 [`Self::check_extra_codes`] 的总闸挡住）。这里不读也不改那个常量。
+    pub(super) fn check_extra_codes_enabled(&self) -> Option<u8> {
         if self.rules.specified_mu_dead_win {
+            // 原版 0x42FC8E cmp byte[ecx+0xc],0x7f / 0x42FC92 ja 0x42FCFD：
+            // 链头即分界 → 空链直接胜（伪 C 36486-36491；docs/270 D5）。
+            if self.head_ends_active_chain() {
+                return Some(2);
+            }
             let targets = self.rules.target_list();
             if !targets.is_empty()
                 && targets.iter().all(|name| {
@@ -11256,6 +11309,11 @@ impl SlgScene {
 
     pub(super) fn debug_units_mut(&mut self) -> &mut Vec<M1Unit> {
         &mut self.units
+    }
+
+    /// docs/270：仅单测直接验 `judge()` 的 code 1 头单位退化分支（不经过 tick/计时/开火）。
+    pub(super) fn judge_for_test(&self) -> Option<u8> {
+        self.judge()
     }
 }
 
