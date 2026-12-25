@@ -29,11 +29,11 @@ mod hud;
 #[path = "move.rs"]
 mod r#move;
 /// docs/230 §1：WE200 普通武器火控候选子集（仅 debug-tools 的 `--cam-script m2approach`）。
-#[cfg(feature = "debug-tools")]
+#[cfg(feature = "slg-real")]
 #[path = "weapon.rs"]
 mod weapon;
 /// docs/232 §1：WE200 实弹飞行 / 目标真实模型包围球近似命中 / 4751E0 伤害（仅 debug-tools 的 m2approach）。
-#[cfg(feature = "debug-tools")]
+#[cfg(feature = "slg-real")]
 #[path = "weapon_shot.rs"]
 mod weapon_shot;
 mod render;

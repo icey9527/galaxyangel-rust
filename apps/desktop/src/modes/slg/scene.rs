@@ -274,7 +274,7 @@ const M2APPROACH_TARGET_MOX: &str = "ou36A.mox";
 #[cfg(feature = "debug-tools")]
 const M2APPROACH_WIDE_FROM: f32 = 4500.0;
 /// 轨迹摘要日志间隔（tick 数；60fps → 每 0.5s 一行 `[SLG-MOVE]`）。
-#[cfg(feature = "debug-tools")]
+#[cfg(feature = "slg-real")]
 const M2APPROACH_TRACE_EVERY: u64 = 30;
 /// 目标阵亡后等击毁爆炸演完再执行收尾夹具（秒；仅 debug 时点）。
 #[cfg(feature = "debug-tools")]
@@ -449,7 +449,7 @@ struct M1RealApproach {
     /// `None` = 未建（资产/包围球/系数任一不可用，或本构建不带 `debug-tools`，或 payload 不在
     /// [`M1_REAL_WE670_PAIRS`] 表内）→ 默认局退化为 docs/254 的「MU101 单方面开火」，
     /// 不崩、不 panic、不压任何数值。
-    #[cfg(feature = "debug-tools")]
+    #[cfg(feature = "slg-real")]
     ef_return_fire: Option<EfReturnFire>,
 }
 
@@ -550,7 +550,7 @@ struct M2ApproachWeapon {
 
 /// docs/233（仅 debug-tools）：WE200 一条真实枪口/命中 CEffect 实例记录。
 /// `born_at` = FIRE/HIT 当 tick 的 `battle_elapsed`（秒）；`age = battle_elapsed − born_at`。
-#[cfg(feature = "debug-tools")]
+#[cfg(feature = "slg-real")]
 #[derive(Clone, Debug)]
 struct We200FxInstance {
     /// 锚点：枪口 = `E+116 muzzlePos`；命中 = 弹体线段-球真实命中点 `We200Hit.hit_pos`。
@@ -570,7 +570,7 @@ struct We200FxInstance {
 /// docs/233（仅 debug-tools）：WE200 CEffect 运行态（仅 debug m2approach 的 WE200 链写）。
 /// `muzzles`/`hits` 保留到超过真实表寿命（0.100s / 1.110s）后由 `prune_we200_fx` 清掉；
 /// `first_*` 保留首次事件的位置/帧号供新截图时点与近景机位使用（不随时间清）。
-#[cfg(feature = "debug-tools")]
+#[cfg(feature = "slg-real")]
 #[derive(Clone, Debug, Default)]
 struct We200FxRuntime {
     muzzles: Vec<We200FxInstance>,
@@ -586,7 +586,7 @@ struct We200FxRuntime {
     first_hit_frame: Option<u64>,
 }
 
-#[cfg(feature = "debug-tools")]
+#[cfg(feature = "slg-real")]
 impl We200FxRuntime {
     fn record_muzzle(
         &mut self,
@@ -672,7 +672,7 @@ impl We200FxRuntime {
 /// （`T+564=1.0`、`T+948=100`、`T+980=0.10`、`T+952=1.0`）→ `4751E0` f32 **345/发**。
 ///
 /// **只在 `demo.preview == true` 时构建/驱动**（`preview=false` 一行都不执行、日志也不打）。
-#[cfg(feature = "debug-tools")]
+#[cfg(feature = "slg-real")]
 struct EfReturnFire {
     /// 参数化火控（WE670 profile；3 管计时表是 `Vec`）。
     fc: super::weapon::ProfileFireControl,
@@ -1162,7 +1162,7 @@ fn theta_between(f: [f32; 3], to: [f32; 3]) -> f32 {
 
 /// docs/230（仅 debug-tools）：由移动子集 `MotionUnitState` 的 rot(3×3)/pos 构造行主序单位世界矩阵
 /// （3D 实例读取失败时的兜底；正常路径优先用 real3d 的当前实例世界矩阵）。
-#[cfg(feature = "debug-tools")]
+#[cfg(feature = "slg-real")]
 fn m2approach_unit_world_rows(unit: &super::r#move::MotionUnitState) -> [f32; 16] {
     let mut m = [0.0_f32; 16];
     for r in 0..3 {
@@ -1256,7 +1256,7 @@ fn m2approach_build_weapon(
 /// * 默认可玩流程真实对（`slg-real` + `0x0111` + 已下攻击令，`verbose=false` 事件级日志，`fire_gate=true`）。
 ///
 /// 只读输入，不含任何状态：状态仍在 [`EfReturnFire`] 里。
-#[cfg(feature = "debug-tools")]
+#[cfg(feature = "slg-real")]
 struct EfReturnFireDrive {
     /// 射击方（静止）的 MU 名：preview 恒 `MU201`。
     shooter_mu: String,
@@ -1291,7 +1291,7 @@ struct EfReturnFireDrive {
 /// `muzzle01_1..3` 与炮塔 `ou36_Turret_01` 必须全部存在（docs/245 §4.3，实测 36 帧）。
 /// 目标类码由 MU101 的真实 `class_code`（`CL02`）映射 → 索引 2 → 位值 2；`& WE670 mask 0x0F = 2` 通过。
 /// 失败返回 Err（调用方只记一条 `[SLG-WE670] 未启用`，不产生候选/弹体/日志）。
-#[cfg(feature = "debug-tools")]
+#[cfg(feature = "slg-real")]
 fn m2approach_build_ef_return_fire(
     target_class_code: &str,
     owner_fuel: i64,
@@ -2747,7 +2747,7 @@ impl SlgScene {
         // docs/258：**MU201 槽0 WE670 还击 MU101** 在默认局建态（只在 `M1_REAL_WE670_PAIRS`
         // 表内的 payload 才建，目前仅 0x0111；同 preview 走同一个 build 函数、同一套真值）。
         // 失败**静默**降级为 docs/254 的单方面开火（只记一条事件级日志），绝不压任何数值。
-        #[cfg(feature = "debug-tools")]
+        #[cfg(feature = "slg-real")]
         let ef_return_fire = if self.hud_hp_probe {
             // docs/258：HUD 三态探针（人工 HP）豁免 WE670 还击 —— 探针不是真实战斗场景。
             None
@@ -2770,7 +2770,7 @@ impl SlgScene {
             target_forward,
             frames: 0,
             stopped: false,
-            #[cfg(feature = "debug-tools")]
+            #[cfg(feature = "slg-real")]
             ef_return_fire,
         });
         true
@@ -2781,7 +2781,7 @@ impl SlgScene {
     ///
     /// 走与 preview **完全相同**的 [`m2approach_build_ef_return_fire`]（同一份真实资产解析、
     /// 同一套系数、同一个 `345/发`）—— 这里只负责取参数。任一前置不可用 → `None`（降级）。
-    #[cfg(feature = "debug-tools")]
+    #[cfg(feature = "slg-real")]
     fn m1_real_build_ef_return_fire(
         &mut self,
         owner_idx: usize,
@@ -3024,7 +3024,7 @@ impl SlgScene {
     ///
     /// **必须每 tick 都调**，包括 MU101 进 standoff 冻结位姿之后 —— 冻结的是位移，不是战斗：
     /// 已发弹体要继续飞、火控要继续冷却/齐射。未建态（`ef_return_fire == None`）时是空操作。
-    #[cfg(feature = "debug-tools")]
+    #[cfg(feature = "slg-real")]
     fn m1_real_drive_ef_return_fire(&mut self, st: &mut M1RealApproach, dt: f32) {
         if st.ef_return_fire.is_none() {
             return;
@@ -6334,7 +6334,7 @@ pub fn debug_rat_sp_full(&mut self) {
     /// MU101 进入**可命中几何**之后才运行：某个真实 muzzle 世界位置到 MU101 真实包围球表面的
     /// 最短距离 ≤ WE670 真实 `max_range`（4000，真值未改）。门关时**不开火、不耗燃料、不耗冷却**；
     /// **已发弹体照常推进**（上一 tick 发出的不受影响）。preview `fire_gate=false` → 一位不改。
-    #[cfg(feature = "debug-tools")]
+    #[cfg(feature = "slg-real")]
     fn ef_return_fire_step(
         &mut self,
         slot: &mut Option<EfReturnFire>,

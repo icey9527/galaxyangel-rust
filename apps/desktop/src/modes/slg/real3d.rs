@@ -196,7 +196,7 @@ pub(super) struct SlgCameraSnapshot {
 /// docs/232（仅 debug-tools）：单个真实实例的模型顶点世界 AABB 与其外接球（WE200 命中判定用）。
 /// 全部来自 `ModelCpu.parts[*].vertices`（真实 `.mox` 网格经骨架摆放后的模型空间坐标）× 当前
 /// 实例世界矩阵 —— 不是拍脑袋半径，也不是原版 CShot 的几何碰撞。
-#[cfg(feature = "debug-tools")]
+#[cfg(feature = "slg-real")]
 #[derive(Clone, Debug)]
 pub(super) struct DebugBoundingSphere {
     pub unit_id: String,
@@ -6022,7 +6022,7 @@ impl SlgReal3d {
 
     /// docs/232（仅 debug-tools）：按 `unit_id` 取真实模型顶点的世界 AABB 与外接球
     /// （WE200 命中判定的 debug 近似；数据 = `ModelCpu.parts[*].vertices` × 当前实例世界矩阵）。
-    #[cfg(feature = "debug-tools")]
+    #[cfg(feature = "slg-real")]
     pub(super) fn debug_unit_bounding_sphere(&self, unit_id: &str) -> Option<DebugBoundingSphere> {
         let idx = self
             .instances
