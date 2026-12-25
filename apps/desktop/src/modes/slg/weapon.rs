@@ -301,6 +301,112 @@ pub(crate) const WE100: WeaponProfile = WeaponProfile {
 };
 
 // ---------------------------------------------------------------------------
+// docs/271 §1.1/§1.2/§1.3/§1.4/§3.1/§3.3：AW 真实武器 **WE810**（独立垂直切片）
+// ---------------------------------------------------------------------------
+//
+// 真值来源：`Wepon1.idx` WE810、`Unit_AW1.idx` UN1530 槽0、`ou17A_frame.x`（docs/271 只读
+// 侦察）。本 profile **只供独立火控/实弹单测**；没有接默认局、没有改 `M1_REAL_AW_WEAPONS`。
+//
+// **未证项**：docs/271 §1.1 的 `weapon+64` 类型字 0x0810 只是由 `WE###→0x0###` 命名规律推出，
+// 没有运行时打印确认（§7.2 明确要求不要把推断当已证事实）。这里为填事件 `E+0` 暂用该推断值，
+// 单测**不把 0x0810 当表值断言**；接默认局前必须先从真实武器对象打印确认。
+//
+// **RNG 非确定（与 WE100 的关键差别）**：PI1000 的 `v17 = A+968 + A+960 + A+564 = 0 + 0.20 + 0
+// = 0.20 < 1.0`（docs/271 §3.3），`E+68/E+72` 由 `478A80` 的随机阈值决定，**不是常量 1**。
+// 本切片沿用 `ProfileFireControl` 的既定政策（docs/245 §3.4）：`rng_flags_certain=false` 时仍按
+// `E+68=E+72=1` 发弹，并在候选上置 `rng_substituted=true`。因此 **1/1 分支的 375/发是“确定性
+// 替代”分支的标称值，不是原版必然**；若原版最终 `E+68=0`，同一公式 ×0.1 → 37/发。
+//
+// WE810 是 `GS1F` 普通高速弹（`+188=0`、`+184=1500`、3 管、冷却 2s、威力 500、射程
+// [1000,4000]；WE670 是 `GS1E`，同走普通弹链但类型串不同），但：`+148` 掩码是 0x1C（不是
+// WE670 的 0x0F）、`+64` 类型字推断为 0x0810（不是 0x0670）、`v17=0.20` 非确定（WE670/PI2001
+// 是 0.05）。**它不是 0x1002 光束**：枪口 CEffect 名带 `LargeBeam` 只是视觉资产名
+// （docs/271 §1.4/§5）。
+
+/// UN1530（MU103）槽0（`Unit_AW1.idx` #190=6，槽0 = WE810）。
+pub(crate) const WE810_SLOT: usize = 0;
+/// `weapon+64` 暂用推断值 0x0810（**未运行时确认**；见上方说明）。
+pub(crate) const WE810_TYPE_CODE: u16 = 0x0810;
+/// `weapon+56` 管数 = 3（UN1530 槽0 `muzzle01_1/2/3`）。
+pub(crate) const WE810_BARREL_COUNT: usize = 3;
+/// `weapon+52` 逐管错峰秒 = UN1530 槽0 `#306=0` → 三管同帧齐射。
+pub(crate) const WE810_STAGGER: f32 = 0.0;
+/// `weapon+168` 成功发弹后的冷却秒 = `Wepon1.idx` WE810 `#13=2`。
+pub(crate) const WE810_COOLDOWN: f32 = 2.0;
+/// `weapon+172` 威力 = WE810 `#14=500`。
+pub(crate) const WE810_POWER: f32 = 500.0;
+/// `weapon+180` 每发燃料 = WE810 `#16=5`。
+pub(crate) const WE810_FUEL_COST: i64 = 5;
+/// `weapon+184` 弹速 = WE810 `#17=1500`。
+pub(crate) const WE810_BULLET_SPEED: f32 = 1500.0;
+/// `weapon+216` 提前量上界/寿命 = WE810 `#19=8` 秒。
+pub(crate) const WE810_LEAD_MAX: f32 = 8.0;
+/// `weapon+152` 瞄准容差 = WE810 `#10=3°`。
+pub(crate) const WE810_AIM_TOLERANCE_RAD: f32 = 0.052_359_88;
+/// `weapon+156` 散布半角 = WE810 `#30=3°`。
+pub(crate) const WE810_SPREAD_HALF_RAD: f32 = 0.052_359_88;
+/// `weapon+160` 最大射程 = WE810 `#11=4000`。
+pub(crate) const WE810_MAX_RANGE: f32 = 4000.0;
+/// `weapon+164` 最小射程 = WE810 `#12=1000`。
+pub(crate) const WE810_MIN_RANGE: f32 = 1000.0;
+/// `weapon+148` 兵种掩码 = WE810 `#100..#102 = CL11/CL12/CL13` → 4|8|16 = 0x1C。
+pub(crate) const WE810_CLASS_MASK: u32 = 0x1C;
+/// UN1530 槽0 `#301=45` → `weapon+24 = 45° × 0.017453292 = 0.78539816 rad/s`（479560 两轴共同速率）。
+pub(crate) const WE810_TURRET_RATE: f32 = 0.785_398_16;
+/// UN1530 槽0 `#302=165` → `weapon+28 = 165°`（479560 水平轴绝对限位）。
+pub(crate) const WE810_TURRET_YAW_LIMIT: f32 = 2.879_793_3;
+/// UN1530 槽0 `#304=60` → `weapon+32 = 60°`（479560 垂直轴上限）。
+pub(crate) const WE810_TURRET_PITCH_HI: f32 = 1.047_197_6;
+/// UN1530 槽0 `#303=10` → `weapon+36 = −10°`（479560 垂直轴下限）。
+pub(crate) const WE810_TURRET_PITCH_LO: f32 = -0.174_532_93;
+/// MU103（UN1530）真实骨架（`ou17A.mox [Mesh] #Frame` = `ou17A_frame.x`，docs/271 §1.3）。
+pub(crate) const WE810_UNIT_SKELETON: &str = "ou17A_frame.x";
+/// UN1530 槽0 炮塔帧名（docs/271 §1.2 表值；§1.3 在 `ou17A_frame.x` 字节里 `ASCII_FOUND`）。
+pub(crate) const WE810_TURRET_FRAME: &str = "ou17_Turret_01";
+/// UN1530 槽0 三根炮管的 muzzle 帧名（docs/271 §1.2 表值 `muzzle01_1/2/3`；§1.3 `ASCII_FOUND`）。
+pub(crate) const WE810_MUZZLE_FRAMES: [&str; 3] = ["muzzle01_1", "muzzle01_2", "muzzle01_3"];
+/// WE810 `#50` 枪口 CEffect 符号（docs/271 §1.4；与 WE670 的 `#50` 逐字相同，见 docs/245 §4.1）。
+pub(crate) const WE810_MUZZLE_CEFFECT: &str = "SLG_EFFECT_MUZZLE_LargeBeam000";
+/// WE810 `#52` 命中 CEffect 符号（docs/271 §1.4；与 WE670 的 `#52` 逐字相同，见 docs/245 §4.1）。
+pub(crate) const WE810_HIT_CEFFECT: &str = "SLG_EFFECT_HIT_LargeShell000";
+/// WE810 `#8` 开火 SE 符号（docs/271 §1.4；与 WE670 的 `#8` 逐字相同，见 docs/245 §4.2）。
+pub(crate) const WE810_FIRE_SE_SYMBOL: &str = "SLGSE_fire02_";
+/// WE810 `#9` 命中 SE 符号（docs/271 §1.4；与 WE670/WE200 的命中 SE 同名，见 docs/245 §4.2）。
+pub(crate) const WE810_HIT_SE_SYMBOL: &str = "SLGSE_hit05_";
+
+/// UN1530（MU103）槽0 真实武器 **WE810 电磁轨道炮**：3 管 / 无错峰（同帧齐射）/ 冷却 2.0s /
+/// 威力 500 / 燃料 5/发 / 弹速 1500 / 提前量上界 8s / 容差 3° / 散布 3° / 射程 [1000,4000] /
+/// mask 0x1C（CL11|CL12|CL13）/ `+188=0` 普通高速弹（**不是 0x1002 光束、不是导弹**）/
+/// 炮塔 `+24=45°/s`、水平限位 165°、垂直窗口 [−10°, +60°]（479560 会真的转）。
+///
+/// 仅用于独立垂直切片：`ProfileFireControl` + `WeaponShots` 的纯模块路径，不接默认局。
+pub(crate) const WE810: WeaponProfile = WeaponProfile {
+    code: WE810_TYPE_CODE,
+    barrel_count: WE810_BARREL_COUNT,
+    stagger: WE810_STAGGER,
+    cooldown: WE810_COOLDOWN,
+    power: WE810_POWER,
+    fuel_cost: WE810_FUEL_COST,
+    bullet_speed: WE810_BULLET_SPEED,
+    lead_max: WE810_LEAD_MAX,
+    tolerance_rad: WE810_AIM_TOLERANCE_RAD,
+    spread_rad: WE810_SPREAD_HALF_RAD,
+    max_range: WE810_MAX_RANGE,
+    min_range: WE810_MIN_RANGE,
+    class_mask: WE810_CLASS_MASK,
+    turn_rate: 0.0,
+    turret_rate: WE810_TURRET_RATE,
+    turret_yaw_limit: WE810_TURRET_YAW_LIMIT,
+    turret_pitch_hi: WE810_TURRET_PITCH_HI,
+    turret_pitch_lo: WE810_TURRET_PITCH_LO,
+    missile_like: false,
+    muzzle_ceffect: WE810_MUZZLE_CEFFECT,
+    fire_se: WE810_FIRE_SE_SYMBOL,
+    hit_ceffect: WE810_HIT_CEFFECT,
+    hit_se: WE810_HIT_SE_SYMBOL,
+};
+
+// ---------------------------------------------------------------------------
 // docs/248：MU201 槽3 真实武器 **WE672**（`反舰导弹`）真值 —— **只做常量 + 只读 gate，不接火控**
 // ---------------------------------------------------------------------------
 //
@@ -3947,5 +4053,524 @@ mod we100_tests {
         assert_eq!(e.power, WE670.power, "WE670 仍 500");
         assert_ne!(e.hit_ceffect, WE100_HIT_CEFFECT, "不能把 WE100 的 SmallShell 带给 WE670");
         assert_ne!(e.hit_se, WE100_HIT_SE_SYMBOL, "WE670 hit05 ≠ WE100 hit06");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// docs/271：WE810 独立垂直切片（纯火控/实弹 + 真资产单测；不接默认局）
+// ---------------------------------------------------------------------------
+//
+// 证据边界（先读再改）：
+//   * 参数全部来自 docs/271 §1.1（Wepon1.idx WE810）/§1.2（UN1530 槽0）——没有新造或调整数值。
+//   * `code=0x0810` 是 docs/271 §7.2 的未证推断，单测**不断言它的真值**（只验 profile→event 透传）。
+//   * PI1000 的 `v17=0.20<1.0` → `E+68/E+72` 非确定。本切片**只**断言现有确定性替代政策下的
+//     1/1 分支（375/发）以及候选上的 `rng_substituted=true`；不声称原版必然 1/1。
+//   * 炮塔转向复用既有 `slew_turret_479560`（docs/245/247 的已标注近似），本轮没有新写转向。
+//   * 夹具的炮塔/枪口/目标球心是**直线夹具几何**，不是从实机世界矩阵取的姿态；真资产只验
+//     `ou17A_frame.x` 可解析 + 帧名存在 + 局部矩阵（见 real_ou17a_frame_x_has_we810_turret_and_three_muzzles）。
+
+#[cfg(test)]
+mod we810_tests {
+    use super::*;
+
+    fn pose(pos: [f32; 3], forward: [f32; 3], up: [f32; 3]) -> FramePose {
+        FramePose { pos, forward, up }
+    }
+
+    /// WE810 直线夹具：炮塔在原点朝 +Z；三枪口是**夹具几何**（局部 x=−10/0/+10、y=z=0、
+    /// 方向 +Z；docs/271 没有给出 UN1530 muzzle 的局部矩阵数值，所以这里不冒充真资产姿态）；
+    /// 目标 MU201 类码 CL11→选择表 17→位值 4，静止于 `target_pos`。
+    fn we810_inputs(target_pos: [f32; 3], fuel: i64) -> ProfileTickInputs {
+        ProfileTickInputs {
+            turret: pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            muzzles: vec![
+                pose([-10.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+                pose([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+                pose([10.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ],
+            target: WeaponTarget {
+                pos: target_pos,
+                speed: 0.0,
+                forward: [1.0, 0.0, 0.0],
+                class_selector: 17, // CL11（MU201 真值）→ 4，与 WE810 mask 0x1C 相交
+                target_1192_positive: true,
+            },
+            // 夹具取 AW 单位字 0x1000（只用于通过 479B50 外层门；UN1530 的完整类型字本轮未取证）。
+            owner_type: 0x1000,
+            paused_448: false,
+            paused_452: false,
+            special_weapon64: false,
+            fuel,
+            fire_gate_closed: false,
+            owner_rng_threshold_sum: 0.20, // PI1000：a968 0 + a960 0.20 + A+564 0
+        }
+    }
+
+    /// PI1000（MU103）攻击系数 / MU201 受方系数（docs/271 §3.3；零成长新档真值）。
+    fn we810_mu201_coeffs() -> (
+        super::super::weapon_shot::We200SourceCoeffs,
+        super::super::weapon_shot::We200TargetCoeffs,
+    ) {
+        use super::super::weapon_shot::{We200SourceCoeffs, We200TargetCoeffs};
+        (
+            We200SourceCoeffs {
+                sp_ratio_a564: 0.0, // PI1000 #4=0 → SP ratio 0
+                a960: 0.20,         // PI1000 #5
+                a964: 0.50,         // PI1000 #6（原值，不合并）
+                a968: 0.0,          // PI1000 #7
+                attack_a988: 0.50,  // PI1000 #13=0.50；#14=0 → 不合并（docs/271 §3.3）
+            },
+            We200TargetCoeffs {
+                sp_ratio_t564: 0.0, // MU201/PI2001 #4=0
+                armor_t948: 0,      // MU201 #133=0
+                defense_t980: 0.0,  // PI2001 #11=0
+                t952: 1.0,          // MU201 #134=1.00
+            },
+        )
+    }
+
+    /// docs/271 §1.1/§1.2/§1.3/§1.4：WE810 profile 逐字段等于真实表值。
+    ///
+    /// `code=0x0810` 是 docs/271 §7.2 的未证推断，**故意不在此真值断言里**。
+    #[test]
+    fn we810_profile_matches_real_table() {
+        assert_eq!(WE810_SLOT, 0, "UN1530 槽0");
+        assert_eq!(WE810.barrel_count, 3, "UN1530 槽0 三管（muzzle01_1/2/3）");
+        assert_eq!(WE810.stagger, 0.0, "UN1530 槽0 #306=0 → 三管同帧齐射（不是错峰）");
+        assert_eq!(WE810.cooldown, 2.0, "WE810 #13 冷却 2s");
+        assert_eq!(WE810.power, 500.0, "WE810 #14 威力 500");
+        assert_eq!(WE810.fuel_cost, 5, "WE810 #16 每发燃料 5");
+        assert_eq!(WE810.bullet_speed, 1500.0, "WE810 #17 弹速 1500");
+        assert_eq!(WE810.lead_max, 8.0, "WE810 #19 提前量上界/寿命 8s");
+        assert!((WE810.tolerance_rad.to_degrees() - 3.0).abs() < 1e-4, "WE810 #10 容差 3°");
+        assert!((WE810.spread_rad.to_degrees() - 3.0).abs() < 1e-4, "WE810 #30 散布 3°");
+        assert_eq!(WE810.min_range, 1000.0, "WE810 #12 最小射程 1000");
+        assert_eq!(WE810.max_range, 4000.0, "WE810 #11 最大射程 4000");
+        assert_eq!(WE810.class_mask, 0x1C, "WE810 #100..#102=CL11/12/13 → 0x1C");
+        assert_eq!(WE810.turn_rate, 0.0, "WE810 #18=0 → 普通高速弹（非导弹）");
+        assert!(!WE810.missile_like, "WE810 不是导弹分支");
+        // 兵种门：MU201 的 CL11 位值 4 必须落在 0x1C 里；CL02 不在（WE810 与 WE670 的 mask 不同）。
+        assert_eq!(class_selector_bit(17) & WE810.class_mask, 4, "CL11 → 4 ∈ 0x1C");
+        assert_eq!(class_selector_bit(2) & WE810.class_mask, 0, "CL02 不在 WE810 掩码内");
+
+        // UN1530 槽0 #301..#304 = 45,165,60,10（度）× 0.017453292（docs/271 §1.2/§3.1）。
+        assert!((WE810.turret_rate - 45.0_f32.to_radians()).abs() < 1e-5, "#301=45° → +24 两轴共同速率");
+        assert!((WE810.turret_yaw_limit - 165.0_f32.to_radians()).abs() < 1e-5, "#302=165° → +28 水平限位");
+        assert!((WE810.turret_pitch_hi - 60.0_f32.to_radians()).abs() < 1e-5, "#304=60° → +32 垂直上限");
+        assert!((WE810.turret_pitch_lo + 10.0_f32.to_radians()).abs() < 1e-5, "#303=10° → +36 垂直下限（取负）");
+        assert!(WE810.turret_rate > 1e-4, "UN1530 槽0 炮塔会转（479560 不立即返回）");
+
+        assert_eq!(WE810_UNIT_SKELETON, "ou17A_frame.x", "UN1530 #20 骨架");
+        assert_eq!(WE810_TURRET_FRAME, "ou17_Turret_01", "UN1530 槽0 炮塔帧");
+        assert_eq!(
+            WE810_MUZZLE_FRAMES,
+            ["muzzle01_1", "muzzle01_2", "muzzle01_3"],
+            "UN1530 槽0 三管 muzzle 帧"
+        );
+
+        assert_eq!(WE810.muzzle_ceffect, "SLG_EFFECT_MUZZLE_LargeBeam000", "WE810 #50");
+        assert_eq!(WE810.hit_ceffect, "SLG_EFFECT_HIT_LargeShell000", "WE810 #52");
+        assert_eq!(WE810.fire_se, "SLGSE_fire02_", "WE810 #8");
+        assert_eq!(WE810.hit_se, "SLGSE_hit05_", "WE810 #9");
+        assert_eq!(WE810.muzzle_ceffect, WE810_MUZZLE_CEFFECT);
+        assert_eq!(WE810.hit_ceffect, WE810_HIT_CEFFECT);
+        assert_eq!(WE810.fire_se, WE810_FIRE_SE_SYMBOL);
+        assert_eq!(WE810.hit_se, WE810_HIT_SE_SYMBOL);
+        // docs/271 §1.4 的表值：WE810 四串与 docs/245 §4 的 WE670 四串逐字相同（符号级事实；
+        // 本轮没有重跑 SE/EffectsA 到编号的映射，不据此声称资产编号已复核）。
+        assert_eq!(WE810.muzzle_ceffect, WE670_MUZZLE_CEFFECT);
+        assert_eq!(WE810.hit_ceffect, WE670_HIT_CEFFECT);
+        assert_eq!(WE810.fire_se, WE670_FIRE_SE_SYMBOL);
+        assert_eq!(WE810.hit_se, WE670_HIT_SE_SYMBOL);
+        // 与 WE100/WE200 的 SmallShell 命中 CEffect 不同；别把 WE810 当 0x1002 的 SmallBeam。
+        assert_ne!(WE810.hit_ceffect, WE100_HIT_CEFFECT);
+        assert_ne!(WE810.hit_ceffect, "SLG_EFFECT_HIT_SmallBeam000");
+    }
+
+    /// docs/271 §1.3：真资产 `ou17A_frame.x` 必须能解析并含 `ou17_Turret_01` / `muzzle01_1/2/3`。
+    ///
+    /// docs/271 只做了 `ASCII_FOUND`（名字存在），没有逐项 dump UN1530 的帧层级/世界矩阵。本轮用
+    /// `SkeletonFrames::from_x_bytes` 实解后观察到：`ou17_Turret_01 = (0,12.3,126.21545)`，
+    /// 三根 muzzle 的世界位置 = `(0,18.089321,140.23094)` / `(-2.35,19.149998,135.07567)` /
+    /// `(2.399999,19.149998,135.07567)`，forward `(0,0,1)`、up `(0,1,0)` —— 与 docs/245 §4.3 的
+    /// `ou36A_frame.x`（WE670）同值。这里把实解值钉住（容差 0.02），并保留打印。
+    #[test]
+    fn real_ou17a_frame_x_has_we810_turret_and_three_muzzles() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过真资产测试：Assets::open_default 不可用");
+            return;
+        };
+        let bytes = match assets.read_path(WE810_UNIT_SKELETON) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("跳过真资产测试：读不到 {WE810_UNIT_SKELETON}：{e}");
+                return;
+            }
+        };
+        let sk = SkeletonFrames::from_x_bytes(&bytes).expect("ou17A_frame.x 应能被 fmt-x 解析");
+        let names: Vec<&str> = sk.names().collect();
+        for required in [
+            WE810_TURRET_FRAME,
+            WE810_MUZZLE_FRAMES[0],
+            WE810_MUZZLE_FRAMES[1],
+            WE810_MUZZLE_FRAMES[2],
+        ] {
+            assert!(names.iter().any(|n| *n == required), "缺少帧 {required}：{names:?}");
+        }
+        let t = frame_pose(&sk.get(WE810_TURRET_FRAME).unwrap());
+        // 既有仓内取证（crates/fmt-x/tests/real_data.rs `real_units_place_cannon_submeshes...`）：
+        // ou17_Turret_01 局部位置 ≈ (0, 12.3, 126.22)。这里只做与仓内已钉真值的一致性检查。
+        assert!(t.pos[0].abs() < 0.05, "ou17_Turret_01 x={}", t.pos[0]);
+        assert!((t.pos[1] - 12.3).abs() < 0.05, "ou17_Turret_01 y={}", t.pos[1]);
+        assert!((t.pos[2] - 126.22).abs() < 0.05, "ou17_Turret_01 z={}", t.pos[2]);
+        assert_eq!((t.forward, t.up), ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]));
+        let ms: Vec<FramePose> = WE810_MUZZLE_FRAMES
+            .iter()
+            .map(|n| frame_pose(&sk.get(n).unwrap()))
+            .collect();
+        // 本轮 fmt-x 实解值（与 docs/245 §4.3 的 ou36A 三 muzzle 同值）。
+        for (name, m, expect) in [
+            (WE810_MUZZLE_FRAMES[0], &ms[0], [0.0_f32, 18.08932, 140.23094]),
+            (WE810_MUZZLE_FRAMES[1], &ms[1], [-2.35, 19.15, 135.07567]),
+            (WE810_MUZZLE_FRAMES[2], &ms[2], [2.40, 19.15, 135.07567]),
+        ] {
+            for k in 0..3 {
+                assert!(
+                    (m.pos[k] - expect[k]).abs() < 0.02,
+                    "{name} pos[{k}]={} 期望≈{}",
+                    m.pos[k],
+                    expect[k]
+                );
+            }
+            assert_eq!((m.forward, m.up), ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]), "{name} 无自带偏转");
+        }
+        eprintln!("[WE810-REAL-ASSET] turret={t:?} muzzles={ms:?} frames={}", names.len());
+    }
+
+    /// docs/271 §1.1/§1.2/§3.3：WE810 三管**无错峰**（同帧齐射）、每发冷却写 2.0s、每发扣 5 燃料；
+    /// PI1000 `v17=0.20<1.0` → 候选必须标 `rng_substituted`，1/1 只是确定性替代。
+    ///
+    /// 1ms 步长：第 0.1s 预热满 → 三管同 tick 齐射（`#306=0` → timer 全 0）；下一轮不得早于 2.0s。
+    #[test]
+    fn we810_three_barrels_fire_same_tick_and_cooldown_is_2s() {
+        let dt = 0.001_f32;
+        let inputs = we810_inputs([0.0, 0.0, 2000.0], 1000);
+        let mut fc = ProfileFireControl::from_profile(WE810_SLOT, WE810);
+        let mut fired: Vec<(usize, f32)> = Vec::new();
+        let mut fuel_spent = 0i64;
+        let mut elapsed = 0.0_f32;
+        for _ in 0..2300 {
+            let t = fc.tick(&inputs, dt);
+            elapsed += dt;
+            assert!(t.rng_nondeterministic, "PI1000 v17=0.20<1.0 → 必须标 RNG 非确定");
+            for c in t.candidates.iter().filter(|c| c.fired) {
+                assert_eq!((c.e68, c.e72), (1, 1), "现有确定性替代取 1/1 分支");
+                assert!(!c.rng_flags_certain, "不得声称 PI1000 的 E+68/E+72 确定");
+                assert!(c.rng_substituted, "必须显式标 rng_substituted（不是原版必然 1/1）");
+                assert!((t.cooldown_after - WE810_COOLDOWN).abs() < 1e-6, "每次成功发弹写 2.0s 冷却");
+                fired.push((c.barrel, elapsed));
+                fuel_spent += c.fuel_before - c.fuel_after;
+            }
+        }
+        assert!(fired.len() >= 6, "2.3s 内应至少看到两轮三管齐射，实际 {fired:?}");
+        assert!((fired[0].1 - 0.1).abs() < 0.002, "首轮在预热满 0.1s 时齐射，实际 {}", fired[0].1);
+        for (salvo_idx, salvo) in fired.chunks(3).take(2).enumerate() {
+            assert_eq!(
+                salvo.iter().map(|x| x.0).collect::<Vec<_>>(),
+                vec![0, 1, 2],
+                "第 {salvo_idx} 轮必须三管同 tick、按 0/1/2 齐射"
+            );
+            let t0 = salvo[0].1;
+            for (barrel, tt) in salvo {
+                assert_eq!(*tt, t0, "第 {salvo_idx} 轮 barrel {barrel} 必须与 0 管同 tick（stagger=0）");
+            }
+        }
+        let cooldown_obs = fired[3].1 - fired[0].1;
+        assert!(
+            cooldown_obs + 1e-4 >= WE810_COOLDOWN && cooldown_obs <= WE810_COOLDOWN + 0.11,
+            "一轮齐射成功后到下一轮实测 {cooldown_obs}s：不得早于 2.0s 冷却（上界含 0.1s 预热节拍）"
+        );
+        assert_eq!(fuel_spent, fired.len() as i64 * 5, "每发 5 燃料，共 {} 发", fired.len());
+        eprintln!(
+            "[WE810-FIRE] first9={:?} cooldown_gap_obs={cooldown_obs}s fuel_spent={fuel_spent}",
+            &fired[..fired.len().min(9)]
+        );
+    }
+
+    /// docs/271 §1.1：WE810 射程门 `[1000,4000]` 含端点；界外必须 Range 拒、不得发弹/扣燃料。
+    #[test]
+    fn we810_range_gate_is_inclusive_1000_to_4000() {
+        for (distance, expect_fire) in [
+            (999.0_f32, false),
+            (1000.0, true),
+            (4000.0, true),
+            (4001.0, false),
+        ] {
+            let mut fc = ProfileFireControl::from_profile(WE810_SLOT, WE810);
+            let inputs = we810_inputs([0.0, 0.0, distance], 100);
+            let mut saw = false;
+            for _ in 0..20 {
+                let t = fc.tick(&inputs, 1.0 / 60.0);
+                if !t.candidates.is_empty() {
+                    saw = true;
+                    assert_eq!(t.candidates.len(), 3, "distance={distance} 三管同 tick 产生候选");
+                    if expect_fire {
+                        for c in &t.candidates {
+                            assert!(c.would_fire && c.fired, "distance={distance} 应通过射程门并实发");
+                            assert_eq!(c.reject, None, "distance={distance}");
+                        }
+                        assert_eq!(t.ammo_fuel_spent, 15, "三管 × 5 燃料");
+                    } else {
+                        for c in &t.candidates {
+                            assert!(!c.would_fire && !c.fired, "distance={distance} 不得发弹");
+                            assert_eq!(c.reject, Some(RejectReason::Range), "distance={distance} 必须射程门拒");
+                        }
+                        assert_eq!(t.ammo_fuel_spent, 0, "射程拒不得扣燃料");
+                    }
+                    break;
+                }
+            }
+            assert!(saw, "distance={distance} 20 帧内应产生候选");
+        }
+    }
+
+    /// docs/271 §3.2/§3.3：PI1000→MU201 的 `4751E0` 真 f32 路径。
+    ///
+    /// `v17 = 0 + 0.20 + 0 = 0.20 < 1.0` → `E+68/E+72` 非确定。**只断言 1/1 分支** raw=375
+    /// （现有 `rng_substituted` 政策实际走的替代分支）；并列出其它分支说明 375 不是原版必然。
+    #[test]
+    fn we810_damage_vs_mu201_substituted_1_1_branch_is_375() {
+        use super::super::weapon_shot::{damage_4751e0_int, raw_4751e0_with, v53_coeff};
+        let (src, tgt) = we810_mu201_coeffs();
+        let v17 = src.a968 + src.a960 + src.sp_ratio_a564;
+        assert!((v17 - 0.20).abs() < 1e-6, "PI1000 v17=0.20，实际 {v17}");
+        assert!(v17 < 1.0, "v17<1.0 → E+68/E+72 非确定，不得写成固定 1");
+        let v53 = v53_coeff(1.0, tgt.t952, None).expect("T+952=1.0 → v53 恒 1.0");
+
+        // 现有确定性替代政策取 1/1 分支：((0+1)*500*0.50 − 0) * (0.50+1) * 1.0 = 375。
+        let raw_11 = raw_4751e0_with(1, 1, WE810.power, &src, &tgt, v53);
+        assert!((raw_11 - 375.0).abs() < 1e-3, "1/1 分支 raw 应=375，实际 {raw_11}");
+        assert_eq!(damage_4751e0_int(raw_11), 375, "1/1 分支 dmg=375（确定性替代路径）");
+
+        // 反向对照（同一公式，不是另一条路径）：说明 375 只属于 1/1 分支。
+        // E+68=0 → ×0.1 → 37.5 → 截断 37；E+72=0 → A+964 不计 → 250；两者都 0 → 25。
+        let raw_01 = raw_4751e0_with(0, 1, WE810.power, &src, &tgt, v53);
+        assert!((raw_01 - 37.5).abs() < 1e-3, "E+68=0 折价支 raw=37.5，实际 {raw_01}");
+        assert_eq!(damage_4751e0_int(raw_01), 37, "E+68=0 支 dmg=37");
+        let raw_10 = raw_4751e0_with(1, 0, WE810.power, &src, &tgt, v53);
+        assert!((raw_10 - 250.0).abs() < 1e-3, "E+72=0 支 raw=250，实际 {raw_10}");
+        assert_eq!(damage_4751e0_int(raw_10), 250);
+        let raw_00 = raw_4751e0_with(0, 0, WE810.power, &src, &tgt, v53);
+        assert!((raw_00 - 25.0).abs() < 1e-3, "0/0 支 raw=25，实际 {raw_00}");
+        assert_eq!(damage_4751e0_int(raw_00), 25);
+    }
+
+    /// docs/271 §4.1：独立垂直切片 —— `ProfileFireControl` 三管齐射 → `WeaponShots` 生成真实
+    /// profile 事件 → 飞行/线段-球命中 → `4751E0` 扣 MU201 HP；三发各 375（**1/1 替代分支**）、
+    /// 合计 1125。
+    ///
+    /// 这是纯模块夹具：MU201 球用真实包围半径 166.476（docs/265 §1.4）但中心沿夹具直线放到
+    /// `(0,0,1000)`；三枪口是夹具几何。**375 是 `rng_substituted=true` 的确定性替代分支**，
+    /// 不是原版随机序列的必然结果。
+    #[test]
+    fn we810_profile_fire_to_mu201_hits_for_375_each_substituted() {
+        use super::super::weapon_shot::{
+            DamageGate, ShotTargetState, TargetSphere, WeaponShots, WE200_EVENT_HIT_CEFFECT,
+        };
+        let (src, tgt) = we810_mu201_coeffs();
+        let dt = 1.0 / 60.0;
+        let inputs = we810_inputs([0.0, 0.0, 1000.0], 100);
+        let mut fc = ProfileFireControl::from_profile(WE810_SLOT, WE810);
+        let mut shots = WeaponShots::default();
+        let mut frame = 0u64;
+        let mut fuel_spent = 0i64;
+        let mut barrels = Vec::new();
+        while shots.spawned < 3 {
+            frame += 1;
+            assert!(frame < 40, "40 帧内三管都应发出");
+            let tick = fc.tick(&inputs, dt);
+            assert!(tick.rng_nondeterministic, "WE810/PI1000 v17=0.20 → RNG 非确定");
+            fuel_spent += tick.ammo_fuel_spent;
+            for c in tick.candidates.iter().filter(|c| c.fired) {
+                assert!(!c.rng_flags_certain, "不得声称 PI1000 的 E+68/E+72 确定");
+                assert!(c.rng_substituted, "必须显式标 rng_substituted");
+                assert_eq!((c.e68, c.e72), (1, 1), "替代取 1/1 分支");
+                let id = shots
+                    .spawn_from_profile_candidate(c, frame, &WE810, &src, &tgt, c.barrel as u16)
+                    .expect("fired 候选必须生成弹体");
+                assert_eq!(id, shots.spawned - 1, "弹体 id 连续");
+                barrels.push(c.barrel);
+            }
+        }
+        assert_eq!(barrels, vec![0, 1, 2], "三管按 0/1/2 同帧各发一发");
+        assert_eq!(fuel_spent, 15, "三发 × 5 燃料");
+        assert_eq!(shots.spawned, 3);
+        for shot in &shots.shots {
+            let e = &shot.event;
+            assert_eq!(e.weapon_type, WE810_TYPE_CODE, "E+0 取 profile.code（0x0810 是未证推断，仅验透传）");
+            assert_ne!(e.weapon_type, WE670.code, "不得把 WE670 的 0x0670 写给 WE810");
+            assert_eq!(e.class_mask, 0x1C, "WE810 #100..#102");
+            assert_eq!(e.power, 500.0, "WE810 #14");
+            assert_eq!(e.fuel_cost, 5, "WE810 #16");
+            assert_eq!(e.speed, 1500.0, "WE810 #17");
+            assert_eq!(e.max_age, 8.0, "WE810 #19");
+            assert_eq!(e.range, 4000.0, "WE810 #11");
+            assert_eq!(e.hit_ceffect, WE810_HIT_CEFFECT, "WE810 #52 LargeShell");
+            assert_eq!(e.hit_se, WE810_HIT_SE_SYMBOL, "WE810 #9 hit05");
+            assert_ne!(e.hit_ceffect, WE200_EVENT_HIT_CEFFECT, "不得沿用 WE200/WE100 的 SmallShell");
+            assert_eq!((e.e68, e.e72), (1, 1), "事件带的是确定性替代分支 1/1");
+            assert_eq!((shot.speed, shot.range, shot.max_age), (1500.0, 4000.0, 8.0));
+        }
+
+        let mut target = ShotTargetState {
+            alive: true,
+            sphere: TargetSphere { center: [0.0, 0.0, 1000.0], radius: 166.476 },
+            hp: 30000,
+            max_hp: 30000,
+        };
+        let gate = DamageGate { ctx_8852: 0, target_1440: 0x20, target_1180: 0 };
+        for _ in 0..120 {
+            frame += 1;
+            shots.advance(dt, frame, 1, &mut target, &gate, None);
+            if shots.hits == 3 {
+                break;
+            }
+        }
+        assert_eq!(shots.hits, 3, "三发都应命中 MU201 夹具包围球");
+        assert_eq!(shots.hits_hp_applied, 3, "扣血门打开，三次都实扣");
+        assert_eq!(shots.hit_formula_damage_total, 1125, "公式伤害 3×375（1/1 替代分支）");
+        assert_eq!(shots.hit_damage_total, 1125, "HP 实扣 3×375");
+        assert_eq!(target.hp, 30000 - 1125, "MU201 30000→28875");
+        for (i, hit) in shots.hit_log.iter().enumerate() {
+            assert!((hit.raw - 375.0).abs() < 1e-3, "hit[{i}] raw={}（1/1 替代分支）", hit.raw);
+            assert_eq!(hit.dmg, 375, "hit[{i}] dmg");
+            assert!(hit.hp_applied && hit.gate_open, "hit[{i}] 必须真实扣血");
+            assert_eq!(hit.hp_before - hit.hp_after, 375, "hit[{i}] HP 差");
+            assert_eq!(hit.power, 500.0, "hit[{i}] 用的是 WE810 W+172");
+            assert_eq!((hit.e68, hit.e72), (1, 1), "hit[{i}] 1/1 替代分支");
+        }
+        eprintln!(
+            "[WE810-HIT] spawned={} hits={} formula_total={} hp_applied_total={} mu201_hp={} raws={:?} (rng_substituted=true; 1/1 branch only)",
+            shots.spawned,
+            shots.hits,
+            shots.hit_formula_damage_total,
+            shots.hit_damage_total,
+            target.hp,
+            shots.hit_log.iter().map(|h| h.raw).collect::<Vec<_>>()
+        );
+    }
+
+    /// docs/271 §1.2/§3.1：UN1530 槽0 炮塔会转 —— `#301=45°/s` 两轴同速率，目标偏航 40° 时
+    /// 先被角度门拒（`RejectReason::Angle`），累积到 3° 容差内才三管齐射。
+    ///
+    /// 复用既有 `slew_turret_479560`（docs/245/247 的已标注近似）；本测试只证明 WE810 profile 的
+    /// 炮塔字段接到了这条既有路径上，不声称 1:1 复刻原版帧系统。
+    #[test]
+    fn we810_turret_slews_at_45deg_per_s_then_fires_when_aligned() {
+        let dt = 1.0 / 60.0;
+        let mut inputs = we810_inputs([0.0, 0.0, 2000.0], 100);
+        let yaw_deg = 40.0_f32;
+        let (sy, cy) = yaw_deg.to_radians().sin_cos();
+        inputs.target.pos = [2000.0 * sy, 0.0, 2000.0 * cy];
+        let mut fc = ProfileFireControl::from_profile(WE810_SLOT, WE810);
+        let mut first_candidate_frame: Option<u32> = None;
+        let mut first_fire_frame: Option<u32> = None;
+        let mut saw_angle_reject = false;
+        let mut fired_barrels: Vec<usize> = Vec::new();
+        let mut yaw_at_first_fire = 0.0_f32;
+        for frame in 1..=90u32 {
+            let t = fc.tick(&inputs, dt);
+            if frame == 1 {
+                assert!(t.slew.turned, "WE810 turret_rate=45°/s → 479560 真的转");
+                assert!(t.slew.yaw_rate_limited, "首帧 40° 需求 > 45°/s×dt → 必须被速率截断");
+                assert!(
+                    (t.slew.yaw_delta.to_degrees() - 45.0 * dt).abs() < 1e-3,
+                    "首帧 yaw 增量应 = 45°/s×dt = 0.75°，实际 {}°",
+                    t.slew.yaw_delta.to_degrees()
+                );
+                assert_eq!(t.slew.pitch_delta, 0.0, "水平面目标 → pitch 增量 0");
+            }
+            if let Some(c) = t.candidates.first() {
+                if first_candidate_frame.is_none() {
+                    first_candidate_frame = Some(frame);
+                }
+                if c.would_fire {
+                    if first_fire_frame.is_none() {
+                        first_fire_frame = Some(frame);
+                        yaw_at_first_fire = fc.turret_yaw_rad();
+                        fired_barrels = t.candidates.iter().filter(|c| c.fired).map(|c| c.barrel).collect();
+                    }
+                } else {
+                    assert_eq!(
+                        c.reject,
+                        Some(RejectReason::Angle),
+                        "转向未到位前只能被角度门拒（距离 2000 在 [1000,4000] 内）"
+                    );
+                    assert!(c.theta_deg > 3.0, "未到位 theta 必须 > 3°，实际 {}", c.theta_deg);
+                    saw_angle_reject = true;
+                }
+            }
+        }
+        assert!(saw_angle_reject, "初始未对准（40°）必须出现角度门拒");
+        let first_cand = first_candidate_frame.expect("预热满 0.1s 后应产生候选");
+        assert!(first_cand == 6 || first_cand == 7, "dt=1/60 预热 0.1s → 首候选在第 6~7 帧，实际 {first_cand}");
+        let ff = first_fire_frame.expect("90 帧内应转到位并三管齐射");
+        // 40° / 45°·s⁻¹ = 0.8889s = 53.33 帧；候选节拍 0.1s（6 帧）→ 从首候选起第 9 个候选开火。
+        assert_eq!(ff, first_cand + 48, "首轮实发应在首候选后 8 个 0.1s 节拍（转到位后的第一个候选）");
+        assert_eq!(fired_barrels, vec![0, 1, 2], "转到位后三管同帧齐射");
+        assert!(
+            (yaw_at_first_fire.to_degrees() - 40.0).abs() < 0.05,
+            "开火时 yaw≈40°，实际 {}°",
+            yaw_at_first_fire.to_degrees()
+        );
+        assert_eq!(fc.turret_pitch_rad(), 0.0, "目标在水平面 → pitch 保持 0");
+        eprintln!(
+            "[WE810-SLEW] first_cand={first_cand} first_fire={ff} yaw_at_fire={}°",
+            yaw_at_first_fire.to_degrees()
+        );
+    }
+
+    /// docs/271 §1.4/§4.3：`from_profile_candidate` 的事件字段来自传入的 WE810 profile。
+    ///
+    /// 注意 WE810 的四个 FX 符号与 WE670 逐字相同（docs/271 §1.4 表 + docs/245 §4），所以这里
+    /// 不能用“符号不同”来证明参数化；改用 **mask 0x1C vs 0x0F、code 0x0810 vs 0x0670、命中
+    /// CEffect 不是 WE200 的 SmallShell** 来证明事件没有写死 WE670/WE200 的字段。
+    #[test]
+    fn we810_event_carries_we810_profile_fields_and_symbols() {
+        use super::super::weapon_shot::{We200Event, WE200_EVENT_HIT_CEFFECT, WE200_EVENT_HIT_SE};
+        let (src, tgt) = we810_mu201_coeffs();
+        let inputs = we810_inputs([0.0, 0.0, 2000.0], 100);
+        let mut fc = ProfileFireControl::from_profile(WE810_SLOT, WE810);
+        let mut fired = Vec::new();
+        for _ in 0..20 {
+            let t = fc.tick(&inputs, 1.0 / 60.0);
+            fired = t.candidates.into_iter().filter(|c| c.fired).collect();
+            if !fired.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(fired.len(), 3, "一轮三管齐射");
+        let e = We200Event::from_profile_candidate(&fired[0], &WE810, &src, &tgt, 0)
+            .expect("fired 候选必须能构造事件");
+        assert_eq!(e.weapon_type, WE810_TYPE_CODE, "E+0 取 WE810.code（0x0810 未证，只验透传）");
+        assert_ne!(e.weapon_type, WE670.code, "不得把 WE670 的 0x0670 写给 WE810");
+        assert_eq!(e.class_mask, 0x1C, "E+4 取 WE810 #100..#102");
+        assert_ne!(e.class_mask, WE670.class_mask, "WE810 mask 0x1C ≠ WE670 0x0F");
+        assert_eq!(e.power, 500.0);
+        assert_eq!(e.fuel_cost, 5);
+        assert_eq!(e.speed, 1500.0);
+        assert_eq!(e.max_age, 8.0);
+        assert_eq!(e.range, 4000.0);
+        assert_eq!(e.hit_ceffect, WE810_HIT_CEFFECT);
+        assert_eq!(e.hit_se, WE810_HIT_SE_SYMBOL);
+        // 符号级：WE810 的命中 CEffect/SE 与 WE670 同名（docs/271 §1.4 表值，docs/245 §4 已查编号）。
+        assert_eq!(e.hit_ceffect, WE670_HIT_CEFFECT);
+        assert_eq!(e.hit_se, WE670_HIT_SE_SYMBOL);
+        // 但命中 CEffect 不是 WE200/WE100 的 SmallShell；WE810 也不是 0x1002 的 SmallBeam。
+        assert_ne!(e.hit_ceffect, WE200_EVENT_HIT_CEFFECT);
+        assert_ne!(e.hit_ceffect, "SLG_EFFECT_HIT_SmallBeam000");
+        // WE810 的命中 SE 与 WE200/WE670 同为 SLGSE_hit05_（docs/271 §1.4 注）；这里只断言符号串。
+        assert_eq!(e.hit_se, WE200_EVENT_HIT_SE);
+        assert_eq!((e.e68, e.e72), (1, 1), "候选带的是确定性替代 1/1 分支");
     }
 }
