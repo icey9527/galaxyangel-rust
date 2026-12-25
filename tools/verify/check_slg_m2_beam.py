@@ -87,7 +87,7 @@ def main() -> int:
     print(f"exe={EXE}\nsha256={hashlib.sha256(EXE.read_bytes()).hexdigest()}\nlogs={OUT}")
 
     # ---------- 1) beamtest ----------
-    print("\n[1/4] beamtest（UN1002 槽0 飞行门控延迟命中 + debug 收尾）")
+    print("\n[1/5] beamtest（UN1002 槽0 飞行门控延迟命中 + debug 收尾）")
     rc, log, h = run_case(
         "beam",
         [
@@ -133,7 +133,7 @@ def main() -> int:
     expect_hash(h, "slg_0111_05_finished.png", "D97D923838F6595C")
 
     # ---------- 2) 默认 0111 ----------
-    print("\n[2/4] 默认 0111（--expect advance；docs/254 起 MU101 走真实 0x1002）")
+    print("\n[2/5] 默认 0111（--expect advance；docs/254 起 MU101 走真实 0x1002）")
     rc, log, h = run_case(
         "default",
         ["--debug", "slg", "--payload", "0x0111", "--auto", "confirm", "--expect", "advance"],
@@ -172,7 +172,7 @@ def main() -> int:
     expect_hash(h, "slg_0111_04_verdict.png", "EDC8BC7EB2E41062")
 
     # ---------- 3) 0121 result ----------
-    print("\n[3/4] 0121 result 回归")
+    print("\n[3/5] 0121 result 回归")
     rc, log, h = run_case(
         "result0121",
         ["--debug", "slg", "--payload", "0x0121", "--auto", "confirm", "--expect", "result"],
@@ -182,7 +182,7 @@ def main() -> int:
     expect_hash(h, "slg_0121_result_01_resting.png", "378EA9AF25553C8D")
 
     # ---------- 4) adv-slg --no-m（真实 ADV→默认 SLG 可玩流程，docs/260） ----------
-    print("\n[4/4] adv-slg --no-m（真实 AdvScene→默认 SLG；成长存档；不按 M）")
+    print("\n[4/5] adv-slg --no-m（真实 AdvScene→默认 SLG；成长存档；不按 M）")
     rc, log, h = run_case(
         "advslg_no_m",
         ["--debug", "adv-slg", "--no-m", "--max-frames", "20000"],
@@ -249,6 +249,53 @@ def main() -> int:
         set(h) == {"advslg_slot0_01_slg_waiting.png", "advslg_slot0_07_back_to_adv.png"},
         f"adv-slg --no-m 截图 2 张（实际 {sorted(h)}）",
     )
+
+
+    # ---------- 5) adv-slg --realjudge（真实 ADV→SLG，m2realjudge：真实战斗+真实判定+真回写+跳章；docs/251/261） ----------
+    print("\n[5/5] adv-slg --realjudge（真实 AdvScene→m2realjudge 真实战斗+真实判定→真回写→0140.scn）")
+    rc, log, h = run_case("advslg_realjudge", ["--debug", "adv-slg", "--realjudge"])
+    must(rc == 0, f"adv-slg --realjudge 退出码={rc}（期望 0）")
+    must("断言 5/5 通过" in log, "adv-slg --realjudge 内置断言 5/5 通过")
+    must("最终阶段 Done" in log, "adv-slg --realjudge 最终阶段 Done")
+    must(
+        "[adv-slg] PASS：真实 AdvScene→SLG→**m2realjudge 真实战斗+真实判定**" in log,
+        "adv-slg --realjudge PASS（真实战斗+真实判定全链路）",
+    )
+    must(
+        "m2realjudge 判定：code=1 win=Some(true)" in log,
+        "真实判定 code=1 win=true（在屏观测）",
+    )
+    # docs/261：原版 VM 变量 32 位有符号 → 0.75 是 bug，修复后成长真值 0.350/0.100。
+    must(
+        "[SLG-M2] 机师成长合并（存档 trailer records[1]）：MU101 攻 0.70→0.350 防 0.20→0.100"
+        in log,
+        "成长合并：0.350 / 0.100（docs/261 修复后真值）",
+    )
+    must(
+        "[SLG-WE200] setup" in log and "[SLG-WE670] setup" in log,
+        "m2realjudge 装载真实 WE200 火控 与 WE670 还击",
+    )
+    must("胜利回写（M1 最小集合，docs/175 §8）" in log, "胜利回写真集合（M1 最小集合）")
+    must(
+        "✓ victory_writeback：blob[19] +750" in log and "blob[21] +6" in log,
+        "真回写：blob[19] +750、blob[21] +6",
+    )
+    must(
+        "跳转台账含 IDS0104=true" in log and "0140.scn" in log,
+        "真判定后按 Exit(2) 快照跳 0140.scn（IDS0104）",
+    )
+    must(
+        set(h)
+        == {
+            "advslg_slot0_01_slg_waiting.png",
+            "advslg_slot0_02_realjudge_loaded.png",
+            "advslg_slot0_03_realjudge_combat.png",
+            "advslg_slot0_04_realjudge_verdict.png",
+            "advslg_slot0_07_back_to_adv.png",
+        },
+        f"adv-slg --realjudge 截图 5 张（实际 {sorted(h)}）",
+    )
+    # 不断言 frames / 帧号 / 秒数 / 截图哈希（真实 dt 抖动）。
 
     print(f"\n通过断言 {len(PASSES)}，失败 {len(FAILS)}")
     if FAILS:
