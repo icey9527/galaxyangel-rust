@@ -11,7 +11,7 @@
 //!   立即返回，不转炮塔）→ 预热 `+384` 门 → 冷却 `+324` / 兵种掩码 `+148` / 管数 `+56` 门 →
 //!   重装 `timer[i]=i*0.1` → 每管 `if timer<90000 { timer-=dt }` → `timer<1e-4` 时先写哨兵
 //!   95000.0 再调 `479B50(weapon, target, dt, i)`。
-//! * `479B50`：存活/类型/特殊码外层门（夹具假定通过）→ 射程门 `300<=dist(turretPos,targetPos)
+//! * `479B50`：外层门（docs/277 §1.1；活目标恒过，死目标仅 0x1001/0x1005/special 过）→ 射程门 `300<=dist(turretPos,targetPos)
 //!   <=3500` → 取当前管 muzzle 世界帧 `muzzlePos/fwd/up` → `θ=acos(clamp(fwd·normalize(aim−
 //!   muzzlePos),−1,1))`（**散布前**角度）→ 散布旋转（**确定性近似**，见下）→ `θ<=4°` 则
 //!   `would_fire=true`。
@@ -31,8 +31,10 @@
 //!   `s,s` 结构照搬。`ctx+508` 初值未知 → 本夹具取 0。
 //! * `478690` 的冷却递减在**每次 tick 入口**做（原版在状态机动作之后、`47EAA0` 尾部）；
 //!   本合并 tick 在移动/3D 世界矩阵同步之后调用，使用的是**本 tick 当前**的 MU101 实例世界矩阵。
-//! * `479B50` 的 `target+1192>0`（存活门）、`owner` 类型 `!=0x1001/0x1005`、`weapon+64!=ctx+24`
-//!   作为输入标志；夹具恒通过，未触发时计入 `rejected_outer`。
+//! * `479B50` 外层门（docs/277 §1.1，asm `0x479B7E..0x479BAF`）：`target+1192<=0`（活着）**或**
+//!   `owner_type∈{0x1001,0x1005}` **或** `weapon+64==ctx+24` 才进开火体；否则 `ret`。
+//!   Rust 的 `target_1192_positive` 实传 `units[target].alive`（true = 活着 = 原版 `1192<=0`）。
+//!   → 活着谁都能打；死了才只有 0x1001/0x1005 或 special_weapon64 进得去。未通过时计入 `rejected_outer`。
 //! * `479560` 只实现“MU101 `weapon+24=0` → 立即返回”；不实现非零炮塔角速度的转向/限位。
 //! * `479090` 的非提前量分支（`weapon+188>1e-4` 或 `weapon+184<1e-4`）不适用于 WE200，未实现。
 //! * 每管计时初值按 95000.0（`0x47B98C00`；伪 C 的 1203342336 是 IDA 值取整，ASM 为准）。
@@ -1214,6 +1216,23 @@ pub(crate) fn slew_turret_479560(
 // 输入 / 输出 / 状态
 // ---------------------------------------------------------------------------
 
+// ---- docs/277 §1.3：`owner_type`（= `unit+432`，479B50 真正读的字）真值 ----
+// 它是 pilot id 的数字（`AW_UNIT #102` 的 `"PI1001"` → `sub_431CB0` 去前 2 字符 `%x` → 0x1001），
+// **不是** UN 类型码（`unit+430`）。逐单位真值（docs/277 §1.3 表）：
+//   MU100=PI1001→0x1001、MU101=PI1002→0x1002、MU102=PI1004→0x1004、
+//   MU103=PI1000→0x1000、MU104/MU105=PI1500→0x1500、MU201=PI2001→0x2001。
+// 生产路径实际用到的是 MU101（WE200/WE202 owner）与 MU201（WE670 owner）；其余单位只在切片单测夹具里。
+
+/// MU101（UN1002 / PI1002）的 `owner_type` = `unit+432` = 0x1002（不是 0x1000）。
+pub(crate) const OWNER_TYPE_MU101: u16 = 0x1002;
+/// MU201（UN2107 / PI2001）的 `owner_type` = `unit+432` = 0x2001（不是 0x2107 / 0x2000）。
+pub(crate) const OWNER_TYPE_MU201: u16 = 0x2001;
+/// `479B50` 外层门：目标已死时仍放行的 `owner_type` 豁免码之一（原版 `cmp ax,0x1001`）。
+/// 注意它同时是 MU100 的 `owner_type`（PI1001）——原版对 0x1001 是**放行**，不是拒绝。
+pub(crate) const OUTER_GATE_DEAD_TARGET_EXEMPT_1001: u16 = 0x1001;
+/// `479B50` 外层门：目标已死时仍放行的 `owner_type` 豁免码之一（原版 `cmp ax,0x1005`）。
+pub(crate) const OUTER_GATE_DEAD_TARGET_EXEMPT_1005: u16 = 0x1005;
+
 /// 固定目标（MU201）的本 tick 火控输入。`class_selector` = 选择表索引（CL11→17→4）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WeaponTarget {
@@ -1224,7 +1243,10 @@ pub(crate) struct WeaponTarget {
     pub forward: [f32; 3],
     /// `target+436` 的 32 项选择表索引（见 [`class_selector_for_code`]）。
     pub class_selector: u16,
-    /// `target+1192 > 0.0`（479B50 外层存活门；夹具按存活目标 true）。
+    /// Rust 侧实传 `units[target].alive`：**true = 活着** = 原版 `target+1192 <= 0.0`
+    /// （479B50 外层门第一支；docs/277 §1.1，asm 0x479B7E..0x479B8F）。
+    /// 字段名里的 `positive` 指原版 `+1192` 死亡计时字段为正（已死），不是“活着”的符号；
+    /// 极性以本注释与 `outer_ok` 为准：true → 外层门直接放行。
     pub target_1192_positive: bool,
 }
 
@@ -1259,7 +1281,8 @@ pub(crate) struct WeaponTickInputs {
     /// 两根炮管 muzzle 帧（`muzzle01_1/2`）世界姿态（按管号 0/1）。
     pub muzzles: [FramePose; 2],
     pub target: WeaponTarget,
-    /// 单位类型字（`unit+432`；UN1002 = 0x1000，不等于 0x1001/0x1005 特殊码）。
+    /// `owner_type` = `unit+432` = pilot id 数字（docs/277 §1.3：MU101 = PI1002 → 0x1002）。
+    /// 不是 UN 类型码；0x1001/0x1005 是外层门对**死目标**的豁免码，不是拒绝名单。
     pub owner_type: u16,
     /// `ctx+448 != 0` / `ctx+452 != 0`：暂停门（479090 入口 `.paused_448 || .paused_452` 为真时
     /// 不加预热、不重装；已武装计时表照常跑）。
@@ -1293,7 +1316,7 @@ pub(crate) enum ReloadBlock {
 /// 479B50 的拒绝原因（`would_fire=false` 时）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RejectReason {
-    /// 外层门（target+1192<=0 / 特殊类型 / weapon+64==ctx+24）。
+    /// 外层门未通过：目标已死（原版 `target+1192>0`；Rust `target_1192_positive=false`）**且** `owner_type∉{0x1001,0x1005}` **且** `weapon+64 != ctx+24`（docs/277 §1.1）。
     OuterGate,
     /// 射程门：`dist(turretPos,targetPos) ∉ [300,3500]`。
     Range,
@@ -1648,11 +1671,15 @@ impl WeaponFireControl {
         let rng_flags_certain = inp.owner_rng_threshold_sum >= 1.0;
         let (e68, e72) = if rng_flags_certain { (1, 1) } else { (0, 0) };
 
-        // ---- 479B50 外层门（夹具恒通过；不通过时原版整段不执行）----
+        // ---- 479B50 外层门（docs/277 §1.1，asm 0x479B7E..0x479BAF）----
+        // 原版：`target+1192 <= 0`（活着）→ 开火体；否则 `owner+432 ∈ {0x1001,0x1005}` → 开火体；
+        // 否则 `weapon+64 == ctx+24` → 开火体；否则 ret。
+        // Rust 的 `target_1192_positive` 实传 `units[target].alive`（true = 活着）。
+        // → 活着谁都能打；死了才只有 0x1001/0x1005 或 special_weapon64 进得去（豁免名单，不是拒绝名单）。
         let outer_ok = inp.target.target_1192_positive
-            && inp.owner_type != 0x1001
-            && inp.owner_type != 0x1005
-            && !inp.special_weapon64;
+            || inp.owner_type == OUTER_GATE_DEAD_TARGET_EXEMPT_1001
+            || inp.owner_type == OUTER_GATE_DEAD_TARGET_EXEMPT_1005
+            || inp.special_weapon64;
         // ---- 射程门：炮塔帧位置到 target.pos ∈ [300, 3500]（含端点）----
         let range_ok = range <= self.max_range && range >= self.min_range;
         // ---- 瞄准门：散布前 θ <= weapon+152（4°）----
@@ -1843,7 +1870,8 @@ pub(crate) struct ProfileTickInputs {
     /// 每根炮管的 muzzle 帧世界姿态（按管号 0..barrel_count）。
     pub muzzles: Vec<FramePose>,
     pub target: WeaponTarget,
-    /// 单位类型字（UN2107 = 0x2107，不等于 0x1001/0x1005）。
+    /// `owner_type` = `unit+432` = pilot id 数字（docs/277 §1.3：MU201 = PI2001 → 0x2001）。
+    /// 0x1001/0x1005 是外层门对**死目标**的豁免码，不是拒绝名单。
     pub owner_type: u16,
     pub paused_448: bool,
     pub paused_452: bool,
@@ -2156,10 +2184,13 @@ impl ProfileFireControl {
         let rng_flags_certain = inp.owner_rng_threshold_sum >= 1.0;
         let (e68, e72) = (1, 1);
 
+        // ---- 479B50 外层门（docs/277 §1.1，asm 0x479B7E..0x479BAF）----
+        // 活着（Rust `target_1192_positive=true` = 原版 `1192<=0`）→ 放行；
+        // 死了才只有 owner_type ∈ {0x1001,0x1005} 或 special_weapon64 进得去。
         let outer_ok = inp.target.target_1192_positive
-            && inp.owner_type != 0x1001
-            && inp.owner_type != 0x1005
-            && !inp.special_weapon64;
+            || inp.owner_type == OUTER_GATE_DEAD_TARGET_EXEMPT_1001
+            || inp.owner_type == OUTER_GATE_DEAD_TARGET_EXEMPT_1005
+            || inp.special_weapon64;
         let range_ok = range <= self.profile.max_range && range >= self.profile.min_range;
         let angle_ok = theta_rad <= self.profile.tolerance_rad;
         let (would_fire, reject) = if !outer_ok {
@@ -2498,10 +2529,13 @@ impl We202FireControl {
         let rng_flags_certain = inp.owner_rng_threshold_sum >= 1.0;
         let (e68, e72) = if rng_flags_certain { (1, 1) } else { (0, 0) };
 
+        // ---- 479B50 外层门（docs/277 §1.1，asm 0x479B7E..0x479BAF）----
+        // 活着（Rust `target_1192_positive=true` = 原版 `1192<=0`）→ 放行；
+        // 死了才只有 owner_type ∈ {0x1001,0x1005} 或 special_weapon64 进得去。
         let outer_ok = inp.target.target_1192_positive
-            && inp.owner_type != 0x1001
-            && inp.owner_type != 0x1005
-            && !inp.special_weapon64;
+            || inp.owner_type == OUTER_GATE_DEAD_TARGET_EXEMPT_1001
+            || inp.owner_type == OUTER_GATE_DEAD_TARGET_EXEMPT_1005
+            || inp.special_weapon64;
         let range_ok = range <= self.max_range && range >= self.min_range;
         let angle_ok = theta_rad <= self.aim_tolerance;
         let (would_fire, reject) = if !outer_ok {
@@ -2572,7 +2606,7 @@ mod tests {
                 class_selector: 2, // CL02（MU101 真值）
                 target_1192_positive: true,
             },
-            owner_type: 0x2107, // UN2107
+            owner_type: OWNER_TYPE_MU201, // docs/277 §1.3：MU201 = PI2001 → 0x2001（不是 0x2107）
             paused_448: false,
             paused_452: false,
             special_weapon64: false,
@@ -2818,6 +2852,66 @@ mod tests {
         assert!(saw_candidate, "60 帧内应至少求值到候选（预热 0.1s）");
     }
 
+    /// docs/277 §1.1：`ProfileFireControl`（WE670 / MU201）外层门极性同原版 479B50。
+    /// 活目标任何 owner_type 都放行；死目标只有 0x1001/0x1005/special 放行，普通 owner 被拒。
+    #[test]
+    fn we670_outer_gate_polarity_matches_original_479b50() {
+        // 夹具真值：WE670 owner = MU201 = PI2001 → unit+432 = 0x2001（不是 UN 码 0x2107）。
+        let base = we670_inputs([0.0, 0.0, 2000.0], 0.0);
+        assert_eq!(base.owner_type, 0x2001, "docs/277 §1.3：MU201 = PI2001 → 0x2001");
+        // 活目标：任意 owner_type（含 0x1001/0x1005）+ 任意 special → 过外层门并 would_fire。
+        for owner_type in [OWNER_TYPE_MU201, 0x1001, 0x1005, OWNER_TYPE_MU101, 0xFFFF] {
+            for special in [false, true] {
+                let mut fc = ProfileFireControl::from_profile(0, WE670);
+                fc.preheat = 0.099;
+                let mut inp = we670_inputs([0.0, 0.0, 2000.0], 0.0);
+                inp.owner_type = owner_type;
+                inp.special_weapon64 = special;
+                assert!(inp.target.target_1192_positive, "夹具：目标活着");
+                let t = fc.tick(&inp, DT);
+                assert!(!t.candidates.is_empty(), "owner={owner_type:#06x} special={special}");
+                assert!(
+                    t.candidates.iter().all(|c| c.reject == None && c.would_fire),
+                    "活目标 + owner={owner_type:#06x} special={special} 应过外层门"
+                );
+            }
+        }
+        // 死目标：普通 owner_type → OuterGate；0x1001 / 0x1005 / special → 放行（射程内 → would_fire）。
+        for (owner_type, special, expect_pass) in [
+            (OWNER_TYPE_MU201, false, false),
+            (OWNER_TYPE_MU101, false, false),
+            (0x1000, false, false),
+            (0x1001, false, true),
+            (0x1005, false, true),
+            (OWNER_TYPE_MU201, true, true),
+        ] {
+            let mut fc = ProfileFireControl::from_profile(0, WE670);
+            fc.preheat = 0.099;
+            let mut inp = we670_inputs([0.0, 0.0, 2000.0], 0.0);
+            inp.target.target_1192_positive = false;
+            inp.owner_type = owner_type;
+            inp.special_weapon64 = special;
+            let t = fc.tick(&inp, DT);
+            assert!(!t.candidates.is_empty(), "owner={owner_type:#06x} special={special}");
+            for c in &t.candidates {
+                if expect_pass {
+                    assert_eq!(
+                        c.reject, None,
+                        "死目标 + owner={owner_type:#06x} special={special} 应过外层门"
+                    );
+                    assert!(c.would_fire);
+                } else {
+                    assert_eq!(
+                        c.reject,
+                        Some(RejectReason::OuterGate),
+                        "死目标 + 普通 owner={owner_type:#06x} 必须被外层门拒"
+                    );
+                    assert!(!c.would_fire);
+                }
+            }
+        }
+    }
+
     /// docs/245：`4751E0` 对 MU101（PI1002 受方）必须是 **345**。
     #[test]
     fn we670_damage_vs_mu101_is_345() {
@@ -2892,7 +2986,7 @@ mod tests {
                 class_selector: 17, // CL11 → 4
                 target_1192_positive: true,
             },
-            owner_type: 0x1000,
+            owner_type: OWNER_TYPE_MU101, // docs/277 §1.3：MU101 = PI1002 → 0x1002（不是 0x1000）
             paused_448: false,
             paused_452: false,
             special_weapon64: false,
@@ -3214,27 +3308,94 @@ mod tests {
         assert!(t2.candidates[0].would_fire, "暂停只压重装，不压已武装计时器");
     }
 
+    /// docs/277 §1.3/§1.1：owner_type 常量与 479B50 豁免码真值（pilot id 数字，不是 UN 类型码）。
     #[test]
-    fn outer_gate_failures_are_counted_and_do_not_set_cooldown() {
-        let mut fc = WeaponFireControl::we200();
-        fc.preheat = 0.099;
-        let mut inp = straight_inputs([0.0, 0.0, 1000.0]);
-        inp.target.target_1192_positive = false;
-        let t = fc.tick(&inp, DT);
-        assert_eq!(t.candidates.len(), 1);
-        assert_eq!(t.candidates[0].reject, Some(RejectReason::OuterGate));
-        assert!(!t.candidates[0].would_fire);
-        assert_eq!(fc.cooldown, 0.0);
-        // 特殊类型 0x1001 / weapon+64==ctx+24 同样外层拒绝（先于射程门）。
-        for (owner_type, special) in [(0x1001u16, false), (0x1005, false), (0x1000, true)] {
+    fn owner_type_constants_match_docs277_truth() {
+        assert_eq!(OWNER_TYPE_MU101, 0x1002, "MU101 = PI1002 → unit+432 = 0x1002（不是 0x1000）");
+        assert_eq!(OWNER_TYPE_MU201, 0x2001, "MU201 = PI2001 → unit+432 = 0x2001（不是 0x2107/0x2000）");
+        assert_eq!(OUTER_GATE_DEAD_TARGET_EXEMPT_1001, 0x1001, "原版 cmp ax,0x1001 → 死目标豁免");
+        assert_eq!(OUTER_GATE_DEAD_TARGET_EXEMPT_1005, 0x1005, "原版 cmp ax,0x1005 → 死目标豁免");
+        // 夹具真值：WE670 owner = MU201；WE200 owner = MU101。
+        assert_eq!(we670_inputs([0.0, 0.0, 2000.0], 0.0).owner_type, 0x2001);
+        assert_eq!(straight_inputs([0.0, 0.0, 1000.0]).owner_type, 0x1002);
+    }
+
+    /// docs/277 §1.1（原版 asm `0x479B7E..0x479BAF`）：`target+1192<=0`（活着）**或**
+    /// `owner_type∈{0x1001,0x1005}` **或** `weapon+64==ctx+24` → 开火体；否则 ret。
+    /// 本测试钉“死目标”一侧的豁免：死目标 + 0x1001 / 0x1005 / special_weapon64 都过外层门。
+    /// （旧版把这三者钉成 `OuterGate`，是 docs/230 的反极性误读；docs/277 §1.1 已更正。）
+    #[test]
+    fn outer_gate_dead_target_exempts_owner_0x1001_0x1005_and_special() {
+        for (owner_type, special) in [
+            (OUTER_GATE_DEAD_TARGET_EXEMPT_1001, false),
+            (OUTER_GATE_DEAD_TARGET_EXEMPT_1005, false),
+            (OWNER_TYPE_MU101, true),
+        ] {
             let mut fc = WeaponFireControl::we200();
             fc.preheat = 0.099;
-            let mut inp = straight_inputs([0.0, 0.0, 100.0]); // 射程外也应先报 outer
+            let mut inp = straight_inputs([0.0, 0.0, 100.0]); // 射程外（WE200 [300,3500]）
+            inp.target.target_1192_positive = false; // 目标已死
             inp.owner_type = owner_type;
             inp.special_weapon64 = special;
             let t = fc.tick(&inp, DT);
-            assert_eq!(t.candidates[0].reject, Some(RejectReason::OuterGate));
-            assert_eq!(fc.cooldown, 0.0);
+            assert_eq!(t.candidates.len(), 1);
+            assert_eq!(
+                t.candidates[0].reject,
+                Some(RejectReason::Range),
+                "死目标 + owner_type={owner_type:#06x} special={special} 应过外层门（放行），停在射程门"
+            );
+            assert!(!t.candidates[0].would_fire);
+            assert_eq!(fc.cooldown, 0.0, "射程门拒不得写冷却");
+        }
+    }
+
+    /// docs/277 §1.1：原版对**活着**目标（`target+1192<=0`；Rust `target_1192_positive=true`）
+    /// 不设 owner_type 门 —— 活着谁都能打。任意 owner_type（含 0x1001/0x1005）与
+    /// special_weapon64 在活目标下都过外层门 → 射程内/角度对齐时直接 would_fire。
+    #[test]
+    fn outer_gate_alive_target_passes_for_any_owner_type() {
+        for owner_type in [
+            0x1001u16, 0x1005, OWNER_TYPE_MU101, 0x1000, 0x1004, 0x1500, OWNER_TYPE_MU201, 0xFFFF,
+        ] {
+            for special in [false, true] {
+                let mut fc = WeaponFireControl::we200();
+                fc.preheat = 0.099;
+                let mut inp = straight_inputs([0.0, 0.0, 1000.0]);
+                inp.owner_type = owner_type;
+                inp.special_weapon64 = special;
+                assert!(inp.target.target_1192_positive, "夹具：目标活着");
+                let t = fc.tick(&inp, DT);
+                assert_eq!(t.candidates.len(), 1);
+                assert_eq!(
+                    t.candidates[0].reject, None,
+                    "活目标 + owner_type={owner_type:#06x} special={special} 不得被外层门拒"
+                );
+                assert!(t.candidates[0].would_fire, "活目标应过外层门并 would_fire");
+            }
+        }
+    }
+
+    /// docs/277 §1.1：死目标（`target_1192_positive=false` = 原版 `target+1192>0`）+
+    /// 非豁免 owner_type（不是 0x1001/0x1005）且 special_weapon64=false → 外层门拒
+    /// `RejectReason::OuterGate`（先于射程门），候选照常计数、不写冷却。
+    #[test]
+    fn outer_gate_dead_target_with_ordinary_owner_type_is_rejected() {
+        for owner_type in [OWNER_TYPE_MU101, 0x1000, 0x1004, 0x1500, OWNER_TYPE_MU201, 0xFFFF] {
+            let mut fc = WeaponFireControl::we200();
+            fc.preheat = 0.099;
+            let mut inp = straight_inputs([0.0, 0.0, 1000.0]); // 射程内 + 角度对齐：只可能被外层门拒
+            inp.target.target_1192_positive = false;
+            inp.owner_type = owner_type;
+            assert!(!inp.special_weapon64);
+            let t = fc.tick(&inp, DT);
+            assert_eq!(t.candidates.len(), 1, "owner_type={owner_type:#06x}");
+            assert_eq!(
+                t.candidates[0].reject,
+                Some(RejectReason::OuterGate),
+                "死目标 + 普通 owner_type={owner_type:#06x} 必须被外层门拒"
+            );
+            assert!(!t.candidates[0].would_fire, "owner_type={owner_type:#06x}");
+            assert_eq!(fc.cooldown, 0.0, "外层门拒不得写冷却");
         }
     }
 
@@ -3408,7 +3569,7 @@ mod we202_tests {
                 class_selector: 17,
                 target_1192_positive: true,
             },
-            owner_type: 0x1000,
+            owner_type: OWNER_TYPE_MU101, // docs/277 §1.3：MU101 = PI1002 → 0x1002（不是 0x1000）
             paused_448: false,
             paused_452: false,
             special_weapon64: false,
@@ -3461,6 +3622,64 @@ mod we202_tests {
         assert_eq!(WE202_WEAPON_392, 1);
         assert_eq!(fc.timer, 95000.0);
         assert_eq!((fc.cooldown, fc.preheat), (0.0, 0.0));
+    }
+
+    /// docs/277 §1.1/§1.3：`We202FireControl`（MU101 槽3）外层门极性同原版 479B50；
+    /// 夹具 owner 真值 = MU101 = PI1002 → unit+432 = 0x1002（不是 0x1000）。
+    #[test]
+    fn we202_outer_gate_polarity_matches_original_479b50() {
+        let base = straight_inputs([0.0, 0.0, 3000.0]);
+        assert_eq!(base.owner_type, 0x1002, "docs/277 §1.3：MU101 = PI1002 → 0x1002");
+        // 活目标：任意 owner_type（含 0x1001/0x1005）+ 任意 special → 过外层门并 would_fire。
+        for owner_type in [OWNER_TYPE_MU101, 0x1001, 0x1005, OWNER_TYPE_MU201, 0xFFFF] {
+            for special in [false, true] {
+                let mut fc = We202FireControl::we202();
+                fc.preheat = 0.099;
+                let mut inp = straight_inputs([0.0, 0.0, 3000.0]);
+                inp.owner_type = owner_type;
+                inp.special_weapon64 = special;
+                assert!(inp.target.target_1192_positive, "夹具：目标活着");
+                let t = fc.tick(&inp, DT);
+                assert_eq!(t.candidates.len(), 1);
+                assert_eq!(
+                    t.candidates[0].reject, None,
+                    "活目标 + owner={owner_type:#06x} special={special} 不得被外层门拒"
+                );
+                assert!(t.candidates[0].would_fire);
+            }
+        }
+        // 死目标：普通 owner_type → OuterGate；0x1001 / 0x1005 / special → 放行（射程内 → would_fire）。
+        for (owner_type, special, expect_pass) in [
+            (OWNER_TYPE_MU101, false, false),
+            (0x1000, false, false),
+            (OWNER_TYPE_MU201, false, false),
+            (0x1001, false, true),
+            (0x1005, false, true),
+            (OWNER_TYPE_MU101, true, true),
+        ] {
+            let mut fc = We202FireControl::we202();
+            fc.preheat = 0.099;
+            let mut inp = straight_inputs([0.0, 0.0, 3000.0]);
+            inp.target.target_1192_positive = false;
+            inp.owner_type = owner_type;
+            inp.special_weapon64 = special;
+            let t = fc.tick(&inp, DT);
+            assert_eq!(t.candidates.len(), 1);
+            if expect_pass {
+                assert_eq!(
+                    t.candidates[0].reject, None,
+                    "死目标 + owner={owner_type:#06x} special={special} 应过外层门"
+                );
+                assert!(t.candidates[0].would_fire);
+            } else {
+                assert_eq!(
+                    t.candidates[0].reject,
+                    Some(RejectReason::OuterGate),
+                    "死目标 + 普通 owner={owner_type:#06x} 必须被外层门拒"
+                );
+                assert!(!t.candidates[0].would_fire);
+            }
+        }
     }
 
     #[test]
@@ -3876,7 +4095,7 @@ mod we202_tests {
                 class_selector: 2, // CL02（MU101 真值）
                 target_1192_positive: true,
             },
-            owner_type: 0x2107,
+            owner_type: OWNER_TYPE_MU201, // docs/277 §1.3：MU201 = PI2001 → 0x2001（不是 0x2107）
             paused_448: false,
             paused_452: false,
             special_weapon64: false,
@@ -3933,7 +4152,9 @@ mod we100_tests {
                 class_selector: 17, // CL11（MU201 真值）→ 4，与 WE100 mask 0x1C 相交
                 target_1192_positive: true,
             },
-            owner_type: 0x1000, // AW 单位（UN1001；不等于外层门排除的 0x1001/0x1005）
+            // docs/277 §1.3：MU100 = PI1001 → unit+432 = 0x1001（不是 0x1000）。
+            // 0x1001 是 479B50 外层门对**死目标**的豁免码（原版放行），不是拒绝名单。
+            owner_type: 0x1001,
             paused_448: false,
             paused_452: false,
             special_weapon64: false,
@@ -3971,6 +4192,11 @@ mod we100_tests {
     /// `code=0x0100` 是 docs/271 §7.2 的未证推断，**故意不在此真值断言里**。
     #[test]
     fn we100_profile_matches_real_table() {
+        assert_eq!(
+            we100_inputs([0.0, 0.0, 1000.0], 1000).owner_type,
+            0x1001,
+            "docs/277 §1.3：MU100 = PI1001 → unit+432 = 0x1001（不是 0x1000）"
+        );
         assert_eq!(WE100_SLOT, 0, "UN1001 槽0");
         assert_eq!(WE100.barrel_count, 2, "UN1001 槽0 #309=2 管");
         assert_eq!(WE100.stagger, 0.10, "UN1001 槽0 #306=100 → +52=0.10s 错峰");
@@ -4122,6 +4348,59 @@ mod we100_tests {
         }
     }
 
+    /// docs/277 §1.3/§1.1：MU100（UN1001）的 `owner_type` = `unit+432` = PI1001 → **0x1001**
+    /// （pilot id 数字，不是 UN 类型码；旧夹具误填 0x1000）。外层门按原版 479B50：
+    /// 活目标任何 owner 都放行；死目标 + 0x1001 属豁免（asm `cmp ax,0x1001 / je 开火体`）也放行；
+    /// 死目标 + 普通 owner_type 才拒。
+    #[test]
+    fn we100_mu100_owner_type_is_0x1001_and_outer_gate_matches_original() {
+        let alive = we100_inputs([0.0, 0.0, 1000.0], 1000);
+        assert_eq!(alive.owner_type, 0x1001, "MU100 = PI1001 → unit+432 = 0x1001（不是 0x1000）");
+        // 活目标：真值 0x1001 下照常过外层门并实发。
+        let mut fc = ProfileFireControl::from_profile(WE100_SLOT, WE100);
+        let mut fired = false;
+        for _ in 0..20 {
+            let t = fc.tick(&alive, 1.0 / 60.0);
+            if let Some(c) = t.candidates.first() {
+                assert_eq!(c.reject, None, "活目标 + MU100(0x1001) 不得被外层门拒");
+                assert!(c.would_fire && c.fired, "活目标 + MU100(0x1001) 应过外层门并实发");
+                fired = true;
+                break;
+            }
+        }
+        assert!(fired, "20 帧内应产生候选");
+        // 死目标 + 0x1001：原版外层门豁免 → 仍放行、实发。
+        let mut dead_exempt = alive;
+        dead_exempt.target.target_1192_positive = false;
+        let mut fc = ProfileFireControl::from_profile(WE100_SLOT, WE100);
+        let mut fired = false;
+        for _ in 0..20 {
+            let t = fc.tick(&dead_exempt, 1.0 / 60.0);
+            if let Some(c) = t.candidates.first() {
+                assert_eq!(c.reject, None, "死目标 + owner_type=0x1001 是豁免，不是拒绝");
+                assert!(c.would_fire && c.fired, "死目标 + 0x1001 应过外层门并实发");
+                fired = true;
+                break;
+            }
+        }
+        assert!(fired, "死目标 + 0x1001 应过外层门");
+        // 死目标 + 普通 owner_type（MU101=0x1002）→ 外层门拒。
+        let mut dead_ordinary = dead_exempt;
+        dead_ordinary.owner_type = OWNER_TYPE_MU101;
+        let mut fc = ProfileFireControl::from_profile(WE100_SLOT, WE100);
+        let mut saw = false;
+        for _ in 0..20 {
+            let t = fc.tick(&dead_ordinary, 1.0 / 60.0);
+            if let Some(c) = t.candidates.first() {
+                assert_eq!(c.reject, Some(RejectReason::OuterGate), "死目标 + 普通 owner_type 必须被拒");
+                assert!(!c.would_fire && !c.fired);
+                saw = true;
+                break;
+            }
+        }
+        assert!(saw, "20 帧内应产生候选");
+    }
+
     /// docs/271 §3.2/§3.3：PI1001 对 MU201 的 `4751E0` 真 f32 路径，标称 `raw=150 → dmg=150`。
     #[test]
     fn we100_damage_vs_mu201_is_150_per_shot() {
@@ -4239,7 +4518,7 @@ mod we100_tests {
         let mut inputs = we100_inputs([0.0, 0.0, 2000.0], 30000);
         inputs.muzzles = vec![pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]); 3];
         inputs.target.class_selector = 2; // CL02（WE670 打 MU101）
-        inputs.owner_type = 0x2107;
+        inputs.owner_type = OWNER_TYPE_MU201; // docs/277 §1.3：MU201 = PI2001 → 0x2001
         inputs.owner_rng_threshold_sum = 0.05; // PI2001
         let mut shots = WeaponShots::default();
         for frame in 1..=40u64 {
@@ -4302,7 +4581,8 @@ mod we810_tests {
                 class_selector: 17, // CL11（MU201 真值）→ 4，与 WE810 mask 0x1C 相交
                 target_1192_positive: true,
             },
-            // 夹具取 AW 单位字 0x1000（只用于通过 479B50 外层门；UN1530 的完整类型字本轮未取证）。
+            // docs/277 §1.3：MU103（UN1530）的 pilot 是 PI1000 → owner_type = unit+432 = 0x1000。
+            // （旧注释“UN1530 完整类型字未取证”已被 docs/277 真表补全；数值 0x1000 正确。）
             owner_type: 0x1000,
             paused_448: false,
             paused_452: false,
@@ -4341,6 +4621,11 @@ mod we810_tests {
     /// `code=0x0810` 是 docs/271 §7.2 的未证推断，**故意不在此真值断言里**。
     #[test]
     fn we810_profile_matches_real_table() {
+        assert_eq!(
+            we810_inputs([0.0, 0.0, 2000.0], 1000).owner_type,
+            0x1000,
+            "docs/277 §1.3：MU103 = PI1000 → unit+432 = 0x1000"
+        );
         assert_eq!(WE810_SLOT, 0, "UN1530 槽0");
         assert_eq!(WE810.barrel_count, 3, "UN1530 槽0 三管（muzzle01_1/2/3）");
         assert_eq!(WE810.stagger, 0.0, "UN1530 槽0 #306=0 → 三管同帧齐射（不是错峰）");
@@ -4817,7 +5102,8 @@ mod we400_tests {
                 class_selector: 17, // CL11（MU201 真值）→ 位值 4，与 WE400 mask 0x0C 相交
                 target_1192_positive: true,
             },
-            owner_type: 0x1000, // AW 单位（不等于外层门排除的 0x1001/0x1005）
+            // docs/277 §1.3：MU102（UN1004）的 pilot 是 PI1004 → owner_type = unit+432 = 0x1004（不是 0x1000）。
+            owner_type: 0x1004,
             paused_448: false,
             paused_452: false,
             special_weapon64: false,
@@ -4856,6 +5142,11 @@ mod we400_tests {
     /// 那个暂用常量，真值边界见 docs/274。
     #[test]
     fn we400_profile_matches_real_table() {
+        assert_eq!(
+            we400_inputs([0.0, 0.0, 4000.0], 1000).owner_type,
+            0x1004,
+            "docs/277 §1.3：MU102 = PI1004 → unit+432 = 0x1004（不是 0x1000）"
+        );
         assert_eq!(WE400_SLOT, 0, "UN1004 槽0");
         assert_eq!(WE400.barrel_count, 1, "UN1004 槽0 #309=1 管");
         assert_eq!(WE400.stagger, 0.0, "UN1004 槽0 #306=0（单管无错峰）");
@@ -5295,7 +5586,8 @@ mod we821_tests {
                 class_selector: 17, // MU201 CL11 → 位值 4
                 target_1192_positive: true,
             },
-            owner_type: 0x1000,
+            // docs/277 §1.3：MU104/MU105（UN1520）的 pilot 是 PI1500 → owner_type = unit+432 = 0x1500。
+            owner_type: 0x1500,
             paused_448: false,
             paused_452: false,
             special_weapon64: false,
@@ -5333,6 +5625,11 @@ mod we821_tests {
     /// `code=0x0821` 是未证推断，**不是表值断言**；只验 profile.code 透传的是该暂用常量。
     #[test]
     fn we821_profile_matches_real_table() {
+        assert_eq!(
+            we821_inputs([0.0, 0.0, 3000.0], 1000).owner_type,
+            0x1500,
+            "docs/277 §1.3：MU104/MU105 = PI1500 → unit+432 = 0x1500（不是 0x1000）"
+        );
         assert_eq!(WE821_SLOT, 0, "UN1520 槽0");
         assert_eq!(WE821.barrel_count, 2, "UN1520 槽0 #309=2 管");
         assert_eq!(WE821.stagger, 0.33, "UN1520 槽0 #306=330 → 0.33s 错峰");

@@ -1935,7 +1935,9 @@ impl We821Missiles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modes::slg::weapon::{FramePose, WeaponFireControl, WeaponTarget, WeaponTickInputs};
+    use crate::modes::slg::weapon::{
+        FramePose, WeaponFireControl, WeaponTarget, WeaponTickInputs, OWNER_TYPE_MU101,
+    };
 
     const DT: f32 = 1.0 / 60.0;
 
@@ -1982,7 +1984,7 @@ mod tests {
                 class_selector: 17,
                 target_1192_positive: true,
             },
-            owner_type: 0x1000,
+            owner_type: OWNER_TYPE_MU101, // docs/277 §1.3：MU101 = PI1002 → 0x1002
             paused_448: false,
             paused_452: false,
             special_weapon64: false,
@@ -2819,7 +2821,10 @@ mod we202_tests {
 
     #[test]
     fn spawn_from_candidate_requires_fired_and_uses_250_and_muzzle() {
-        use crate::modes::slg::weapon::{FramePose, WeaponFireControl, WeaponTarget, WeaponTickInputs, We202FireControl};
+        use crate::modes::slg::weapon::{
+            FramePose, WeaponFireControl, WeaponTarget, WeaponTickInputs, We202FireControl,
+            OWNER_TYPE_MU101,
+        };
         let mk = |fuel: i64| WeaponTickInputs {
             turret: FramePose { pos: [0.0, 0.0, 0.0], forward: [0.0, 0.0, 1.0], up: [0.0, 1.0, 0.0] },
             muzzles: [
@@ -2833,7 +2838,7 @@ mod we202_tests {
                 class_selector: 17,
                 target_1192_positive: true,
             },
-            owner_type: 0x1000,
+            owner_type: OWNER_TYPE_MU101, // docs/277 §1.3：MU101 = PI1002 → 0x1002
             paused_448: false,
             paused_452: false,
             special_weapon64: false,

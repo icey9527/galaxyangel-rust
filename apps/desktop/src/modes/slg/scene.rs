@@ -3654,8 +3654,8 @@ impl SlgScene {
         let target_alive = self.units[target_idx].alive;
         if state != 0 && target_alive {
             use super::weapon::{
-                frame_pose, mat4_mul, WeaponTarget, WeaponTickInputs, WE200_MUZZLE_FRAMES,
-                WE200_TURRET_FRAME, WE202_MUZZLE_FRAME, WE202_TURRET_FRAME,
+                frame_pose, mat4_mul, WeaponTarget, WeaponTickInputs, OWNER_TYPE_MU101,
+                WE200_MUZZLE_FRAMES, WE200_TURRET_FRAME, WE202_MUZZLE_FRAME, WE202_TURRET_FRAME,
             };
             // 单位世界矩阵 = 真实 3D 实例当前帧（本 tick 刚同步）；读不到才用移动子集 rot/pos 兜底。
             let unit_rows = self
@@ -3702,7 +3702,8 @@ impl SlgScene {
                     class_selector: w.target_class_selector,
                     target_1192_positive: self.units[target_idx].alive,
                 },
-                owner_type: 0x1000, // UN1002；不等于 479B50 的 0x1001/0x1005 特殊码
+                // docs/277 §1.3：owner_type = unit+432 = pilot id 数字；MU101 = PI1002 → 0x1002。
+                owner_type: OWNER_TYPE_MU101,
                 paused_448: false,
                 paused_452: false,
                 special_weapon64: false, // WE200 +64=0x200 != ctx+24=0x104
@@ -3839,7 +3840,7 @@ impl SlgScene {
                         class_selector: w.target_class_selector,
                         target_1192_positive: self.units[target_idx].alive,
                     },
-                    owner_type: 0x1000,
+                    owner_type: OWNER_TYPE_MU101, // docs/277 §1.3：MU101 = PI1002 → 0x1002
                     paused_448: false,
                     paused_452: false,
                     special_weapon64: false, // WE202 +64=0x202 != ctx+24=0x104
@@ -7522,7 +7523,8 @@ pub fn debug_rat_sp_full(&mut self) {
             // ---- ② 驱动火控（MU101 存活且 MU201 存活时；MU101 死后不再开火）----
             if mu101_alive && mu201_alive {
                 use super::weapon::{
-                    frame_pose, mat4_mul, ProfileTickInputs, WE670_MUZZLE_FRAMES, WE670_TURRET_FRAME,
+                    frame_pose, mat4_mul, ProfileTickInputs, OWNER_TYPE_MU201, WE670_MUZZLE_FRAMES,
+                    WE670_TURRET_FRAME,
                 };
                 let turret_local = ef
                     .skeleton
@@ -7599,7 +7601,8 @@ pub fn debug_rat_sp_full(&mut self) {
                         class_selector: ef.target_class_selector,
                         target_1192_positive: mu101_alive,
                     },
-                    owner_type: 0x2000, // UN2107（0x2xxx；不等于 479B50 的 0x1001/0x1005 特殊码）
+                    // docs/277 §1.3：owner_type = unit+432 = pilot id 数字；MU201 = PI2001 → 0x2001。
+                    owner_type: OWNER_TYPE_MU201,
                     paused_448: false,
                     paused_452: false,
                     special_weapon64: false, // WE670 +64=0x670 != ctx+24=0x104
@@ -8580,8 +8583,8 @@ pub fn debug_rat_sp_full(&mut self) {
         if let (Some(state_drive), true) = (drive_state, target_alive && !ef_duel_suppress) {
             if let Some(w) = demo.weapon.as_mut() {
                 use super::weapon::{
-                    frame_pose, mat4_mul, WeaponTarget, WeaponTickInputs, WE200_MUZZLE_FRAMES,
-                    WE200_TURRET_FRAME,
+                    frame_pose, mat4_mul, WeaponTarget, WeaponTickInputs, OWNER_TYPE_MU101,
+                    WE200_MUZZLE_FRAMES, WE200_TURRET_FRAME,
                 };
                 // 单位世界矩阵 = 真实 3D 实例当前帧（本 tick 刚同步）；读不到才用移动子集 rot/pos 兜底。
                 let unit_rows = self
@@ -8629,7 +8632,8 @@ pub fn debug_rat_sp_full(&mut self) {
                         class_selector: w.target_class_selector,
                         target_1192_positive: self.units[target_idx].alive,
                     },
-                    owner_type: 0x1000, // UN1002；不等于 479B50 的 0x1001/0x1005 特殊码
+                    // docs/277 §1.3：owner_type = unit+432 = pilot id 数字；MU101 = PI1002 → 0x1002。
+                    owner_type: OWNER_TYPE_MU101,
                     paused_448: false,
                     paused_452: false,
                     special_weapon64: false, // WE200 +64=0x200 != ctx+24=0x104
@@ -8923,7 +8927,7 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                             class_selector: w.target_class_selector,
                             target_1192_positive: self.units[target_idx].alive,
                         },
-                        owner_type: 0x1000,
+                        owner_type: OWNER_TYPE_MU101, // docs/277 §1.3：MU101 = PI1002 → 0x1002
                         paused_448: false,
                         paused_452: false,
                         special_weapon64: false, // WE202 +64=0x202 != ctx+24=0x104
