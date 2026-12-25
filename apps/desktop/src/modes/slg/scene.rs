@@ -343,28 +343,43 @@ const WE202_MUZZLE_CLOSEUP: (f32, f32, f32) = (60.0, 150.0, -25.0);
 const WE202_HIT_CLOSEUP_BACK: f32 = 900.0;
 
 // ---------------------------------------------------------------------------
-// docs/254（`slg-real`）：默认可玩流程里的 MU101→MU201 真实接近步
+// docs/254 + docs/257（`slg-real`）：默认可玩流程里的真实对（per-payload 表）
 //
 // 这是 docs/253 §4 路线 A′ 的落地：真实 0x1002 光束切片（`step_beam_unit`）本来就不在
-// 任何 cfg 门里、发布构建里每 tick 都在跑，只因默认局 MU101↔MU201 相距 19043 au（射程门
+// 任何 cfg 门里、发布构建里每 tick 都在跑，只因默认局真实对初始距离超过射程门
 // `Q+316 < d < Q+312` = (1000, 4000)）而**全程零输出**。这里只做三件事：
-//   1. 把 MU101/MU201 的 `M1Unit.pos/matrix` 一次性同步到 au 帧出生真值（两套坐标的桥，
+//   1. 把 owner/target 的 `M1Unit.pos/matrix` 一次性同步到 au 帧出生真值（两套坐标的桥，
 //      docs/253 §3-2：不同步 → 距离门永远拿 #105 兜底坐标和 au 坐标相加，永远为假）；
-//   2. 用 `move.rs` 的**真实** `489E50`/`47DBB0`/`47EAA0` 子集驱动 MU101 飞向 MU201，
+//   2. 用 `move.rs` 的**真实** `489E50`/`47DBB0`/`47EAA0` 子集驱动 owner 飞向 target，
 //      并把结果写回规则层 + 3D 实例（`debug_set_unit_world`）；
 //   3. 进入真实距离门（与 `step_beam_unit` 同一个谓词 `CombatStats::in_beam_range`）
 //      后**停止推进**并冻结位姿，让未门控的真实光束自己开火。
 // **不是**原版完整 AI/避碰/路径规划；**不碰**相机；**没有**逐帧日志（只有 setup/停进的
-// 事件级三行）。其余 17 个单位仍是 M1 占位（唯一例外见 `real_pair()`）。
+// 事件级三行）。其余单位仍是 M1 占位（本关真实对见 [`M1_REAL_PAIRS`]）。
 // ---------------------------------------------------------------------------
 
-/// 默认可玩流程里**唯一**接通的真实对的执行者（AW UN1002）。
-/// 与 `M2APPROACH_OWNER` 同值，但**不依赖** `debug-tools` 门（默认局要用）。
+/// docs/257：默认可玩流程真实对的 **per-payload 表**（唯一真源）。
+///
+/// `payload → (owner_mu, target_mu)`：
+/// * `0x0111` → `("MU101", "MU201")`：MU101=UN1002「功夫战机」，MU201=UN2107「巴莫尔级巡洋舰」HP30000；
+/// * `0x0121` → `("MU102", "MU209")`：MU102=UN1002「功夫战机」，MU209=UN2110「斯帕德级驱逐舰」HP10000。
+///
+/// 同一个 `MU101` 槽位在两关装的舰种不同（0111=UN1002，0121=UN1001「幸运星」），
+/// 所以 owner/target **不能**写成全局常量；0121 上真正能走 0x1002 的是 MU102。
 #[cfg(feature = "slg-real")]
-const M1_REAL_OWNER: &str = "MU101";
-/// 默认可玩流程里**唯一**接通的真实对的目标（EF UN2107）。
+pub(crate) const M1_REAL_PAIRS: &[(u16, &str, &str)] = &[
+    (0x0111, "MU101", "MU201"),
+    (0x0121, "MU102", "MU209"),
+];
+
+/// docs/257：按 payload 查 [`M1_REAL_PAIRS`]；不在表内 → `None`（该关没有真实对）。
 #[cfg(feature = "slg-real")]
-const M1_REAL_TARGET: &str = "MU201";
+pub(crate) fn m1_real_ids_for_payload(payload: u16) -> Option<(&'static str, &'static str)> {
+    M1_REAL_PAIRS
+        .iter()
+        .find(|(p, _, _)| *p == payload)
+        .map(|(_, owner, target)| (*owner, *target))
+}
 
 /// docs/254：默认可玩流程的 MU101→MU201 真实接近态（`slg-real`）。
 ///
@@ -406,24 +421,30 @@ pub(crate) struct M1RealApproachSnapshot {
     pub task_state: u8,
 }
 
-/// docs/254（`slg-real`）：读 `STAGE #87` 的 au 帧矩阵，取默认可玩流程真实对（MU101/MU201）
-/// 的出生世界矩阵。**规则层用**（不依赖 GPU/窗口/3D 实例）：与 `real3d` 构造 3D 实例同一数据
+/// docs/254 + docs/257（`slg-real`）：读 `STAGE #87` 的 au 帧矩阵，取默认可玩流程本关真实对
+/// （`owner_id` / `target_id`，来自 [`M1_REAL_PAIRS`]）的出生世界矩阵。
+/// **规则层用**（不依赖 GPU/窗口/3D 实例）：与 `real3d` 构造 3D 实例同一数据
 /// 源、同一匹配规则（`spawn.display_name` 大写 → 帧名），但只解析矩阵，不加载模型/贴图。
 /// 任一环节读不到/缺帧 → `None`（调用方静默跳过，绝不 panic）。
 #[cfg(feature = "slg-real")]
-fn read_m1_real_au_rows<F>(read: &mut F, stage: &StageTable) -> Option<([f32; 16], [f32; 16])>
+fn read_m1_real_au_rows<F>(
+    read: &mut F,
+    stage: &StageTable,
+    owner_id: &str,
+    target_id: &str,
+) -> Option<([f32; 16], [f32; 16])>
 where
     F: FnMut(&str) -> Result<Vec<u8>, String>,
 {
     let owner_name = stage
         .aw_units
         .iter()
-        .find(|s| s.unit_id == M1_REAL_OWNER)
+        .find(|s| s.unit_id == owner_id)
         .map(|s| s.display_name.trim().to_ascii_uppercase())?;
     let target_name = stage
         .ef_units
         .iter()
-        .find(|s| s.unit_id == M1_REAL_TARGET)
+        .find(|s| s.unit_id == target_id)
         .map(|s| s.display_name.trim().to_ascii_uppercase())?;
     let au_x = stage.stage.au_x.trim().to_owned();
     if au_x.is_empty() || au_x.eq_ignore_ascii_case("NULL") {
@@ -2033,11 +2054,14 @@ impl SlgScene {
             sfx_events: VecDeque::new(),
             real_judge_time_scale: 1,
             #[cfg(feature = "slg-real")]
-            m1_real_au: if payload == 0x0111 {
-                read_m1_real_au_rows(&mut read, &stage)
+            m1_real_au: if matches!(payload, 0x0111 | 0x0121) {
+                // docs/257：per-payload 表决定本关的 owner/target（0111=MU101→MU201，0121=MU102→MU209）。
+                m1_real_ids_for_payload(payload).and_then(|(owner_id, target_id)| {
+                    read_m1_real_au_rows(&mut read, &stage, owner_id, target_id)
+                })
             } else {
-                // 其它关**不读**（docs/254 §限定关卡）：保持 `files_read` 与旧基线逐字一致，
-                // 也不给没取证的关开口子（`m1_real_route()` 同样按 payload 收窄）。
+                // 白名单之外（既不在 M1_SUPPORTED_PAYLOADS 也不在 M1_REAL_PAIRS）**不读**：
+                // 保持 `files_read` 与旧基线逐字一致，也不给没取证的关开口子。
                 None
             },
             #[cfg(feature = "slg-real")]
@@ -2276,7 +2300,7 @@ impl SlgScene {
         // docs/254（**仅**默认可玩流程）：同样是 MU101→MU201 这一对，但驱动者是**未门控的**
         // `step_beam_unit`（真实 0x1002 槽 0），不是 debug 武器链。两者互斥（路线也互斥）。
         #[cfg(feature = "slg-real")]
-        let m1_pair = self.m1_real_pair();
+        let m1_pair = self.m1_real_active_pair();
         // docs/252（**仅 `--cam-script m2realjudgeloss`**，显式调试压制）：`n = 0` → 下面整段占位
         // （选敌 / 冷却 / 占位伤害 `ceil(max_hp/shots_to_kill)` / 击毁计数）一行都不跑 ⇒ 双方占位伤害
         // 恒 0，只留 MU101↔MU201 的真实子集。其它路线该标志恒 false → `n = units.len()`，逐字节不变。
@@ -2428,30 +2452,36 @@ impl SlgScene {
     // docs/254（`slg-real`）：默认可玩流程的 MU101→MU201 真实接近步
     // =====================================================================
 
-    /// docs/254：本局是否启用**默认可玩流程的真实对**（不是任何 debug 演示夹具 / `--cam-script`
-    /// 沙箱路线，且是已被端到端取证的那一关）。
+    /// docs/254 + docs/257：本局是否启用**默认可玩流程的真实对**（不是任何 debug 演示夹具 /
+    /// `--cam-script` 沙箱路线，且 payload 在 [`M1_REAL_PAIRS`] 表内）。
     ///
     /// 让路的理由各不相同但都必需：`debug_m2approach` 覆盖 m2approach/m2gunfight/m2heavy/
     /// m2key 预览/m2efduel/m2realjudge/m2realjudgeloss（它们各自接管 MU101 的位置/HP）；
     /// `beamtest`/`m2watch` 走 `debug_beam_only` + `debug_hold_kill_finish`；`m2battle` 走
     /// `debug_m2battle`。这些都**不是**默认可玩流程，本接近步一行都不许动它们。
     ///
-    /// **限定关卡 `0x0111`**：这是 docs/253 路线 A′ 端到端取证的那一关（真实 3D + au 帧真值 +
-    /// 真实 0x1002 槽 0/1 命中都被既有夹具/单测钉住）。其它关（如 `0x0121`）**不**启用，
-    /// 理由是实测出来的、不是省事：
-    /// * `0x0121` 的 MU101↔MU201 初始距离 **36868.7**（au 帧真值）→ 真实速度上限 650 时
-    ///   需要 **52.2s** 战时钟才进 (1000,4000)，后面还要 3s 槽 0 飞行 + 1s 窗口 + 3s 槽 1
-    ///   飞行，全程把这一关的回归基线（`--max-frames 3600` ≈ 60s）撑破；
-    /// * 更关键的是语义：一旦占位让位，该关的 MU201 就**只能**被真实 0x1002 打死。`0x0121` 的
-    ///   MU201 是最后几个存活 EF 之一，于是「占位战局自然结束」这条路被换成了「等 MU101 飞
-    ///   半张地图再打死它」—— 那不是本任务的范围，也不该在没逐条取证（射界角/槽 1/多敌 AI）
-    ///   的关上开这个口子。
-    ///
-    /// 扩展点：确认了某一关的真实对口径（含 judge 时序、`--max-frames` 预算、5 张截图哈希
-    /// 重钉）后，把 payload 加进 [`Self::m1_real_payload`] 的白名单即可，其余代码无需改。
+    /// **per-payload 表**（docs/257）：[`M1_REAL_PAIRS`] 目前有两条：
+    /// * `0x0111` → MU101(UN1002)→MU201(UN2107, HP30000)：docs/254 已端到端取证；
+    /// * `0x0121` → MU102(UN1002)→MU209(UN2110, HP10000)：docs/257 已端到端取证
+    ///   （`0x0121` 的 MU101 是 UN1001「幸运星」，不是 0x1002 类，不能当 owner；
+    ///   docs/256 的失败尝试就是把 MU101 当成了 owner）。
+    /// 表外 payload → `false`（不读 au、不建接近态、不钉目标）。
     #[cfg(feature = "slg-real")]
     fn m1_real_payload(&self) -> bool {
-        self.payload == 0x0111
+        debug_assert_eq!(
+            matches!(self.payload, 0x0111 | 0x0121),
+            self.m1_real_pair().is_some(),
+            "白名单与 M1_REAL_PAIRS 表必须同口径"
+        );
+        matches!(self.payload, 0x0111 | 0x0121)
+    }
+
+    /// docs/257：本关真实对的 `(owner_id, target_id)` —— **per-payload 表查表**
+    /// （[`M1_REAL_PAIRS`]；表外 → `None`）。这是默认可玩流程真实对 owner/target 的
+    /// 唯一来源（docs/254 的全局常量 `M1_REAL_OWNER`/`M1_REAL_TARGET` 已删除）。
+    #[cfg(feature = "slg-real")]
+    fn m1_real_pair(&self) -> Option<(&'static str, &'static str)> {
+        m1_real_ids_for_payload(self.payload)
     }
 
     #[cfg(feature = "slg-real")]
@@ -2465,7 +2495,10 @@ impl SlgScene {
         // **必须已经真的下了攻击令**：真实接近步是「全军攻击」的后果，不是自动战斗。
         // 玩家按 Esc（不下令开打）时本步一行都不该跑 —— 那一局的占位平衡与 docs/253 之前
         // 逐字节一致（`no_attack_flagship_dies_or_timeout_gives_gameover` 就是这条护栏）。
-        let Some(owner) = self.units.iter().find(|u| u.mu_id == M1_REAL_OWNER) else {
+        let Some((owner_id, _target_id)) = self.m1_real_pair() else {
+            return false;
+        };
+        let Some(owner) = self.units.iter().find(|u| u.mu_id == owner_id) else {
             return false;
         };
         if owner.order != ORDER_ATTACK {
@@ -2484,9 +2517,10 @@ impl SlgScene {
         true
     }
 
-    /// docs/254：默认局已接通真实对的 `(MU101, MU201)` 下标（未启用 → `None`）。
+    /// docs/254 + docs/257：默认局已接通真实对的 `(owner_idx, target_idx)` 下标（未启用 → `None`）。
+    /// 具体是哪两个 unit_id 由 [`Self::m1_real_pair`]（per-payload 表）决定。
     #[cfg(feature = "slg-real")]
-    fn m1_real_pair(&self) -> Option<(usize, usize)> {
+    fn m1_real_active_pair(&self) -> Option<(usize, usize)> {
         self.m1_real.as_ref().map(|s| (s.owner_idx, s.target_idx))
     }
 
@@ -2498,7 +2532,7 @@ impl SlgScene {
         }
         #[cfg(feature = "slg-real")]
         {
-            return self.m1_real_pair();
+            return self.m1_real_active_pair();
         }
         #[cfg(not(feature = "slg-real"))]
         {
@@ -2518,7 +2552,8 @@ impl SlgScene {
         }
     }
 
-    /// docs/254（`slg-real`）：一次性建立默认可玩流程的 MU101→MU201 真实接近态。
+    /// docs/254 + docs/257（`slg-real`）：一次性建立默认可玩流程本关真实对
+    /// （per-payload 表：[`M1_REAL_PAIRS`]）的真实接近态。
     ///
     /// 条件：默认可玩流程 + au 帧出生真值可用 + 两只单位都存活。任一不满足 → **静默** `false`
     /// （默认局在没有 3D/资产的情况下照旧纯 M1 占位，不打印、不 panic）。
@@ -2533,20 +2568,23 @@ impl SlgScene {
         if !self.m1_real_route() {
             return false;
         }
+        let Some((owner_id, target_id)) = self.m1_real_pair() else {
+            return false;
+        };
         let Some((owner_rows, target_rows)) = self.m1_real_au else {
             return false;
         };
         let Some(owner_idx) = self
             .units
             .iter()
-            .position(|u| u.mu_id == M1_REAL_OWNER && u.is_aw() && u.alive)
+            .position(|u| u.mu_id == owner_id && u.is_aw() && u.alive)
         else {
             return false;
         };
         let Some(target_idx) = self
             .units
             .iter()
-            .position(|u| u.mu_id == M1_REAL_TARGET && !u.is_aw() && u.alive)
+            .position(|u| u.mu_id == target_id && !u.is_aw() && u.alive)
         else {
             return false;
         };
@@ -2572,7 +2610,7 @@ impl SlgScene {
             m.matrix[13] = unit.pos[1];
             m.matrix[14] = unit.pos[2];
             m.matrix[15] = 1.0;
-            m.target_mu = Some(M1_REAL_TARGET.to_owned());
+            m.target_mu = Some(target_id.to_owned());
         }
         {
             let m = &mut self.units[target_idx];
@@ -2594,14 +2632,16 @@ impl SlgScene {
             .map(|p| (p.min_range, p.max_range))
             .unwrap_or((f64::NAN, f64::NAN));
         let line = format!(
-            "[SLG-REAL] 默认可玩流程真实对已接通：{owner}→{tgt}（当前**唯一**接通的一对；其余 17 个单位仍是 M1 占位）。\
+            "[SLG-REAL] 默认可玩流程真实对已接通：{owner}→{tgt}（当前**唯一**接通的一对；其余 {rest} 个单位仍是 M1 占位）。\
              坐标桥（docs/253 §3-2，只在默认局首帧做一次）：{owner} au=({ox:.0},{oy:.0},{oz:.0}) / \
              {tgt} au=({tx:.0},{ty:.0},{tz:.0})，初始距离 {initial_dist:.1}；\
              真实 0x1002 距离门 = ({min_r:.0}, {max_r:.0})（SPAPARAM #211/#210，step_beam_unit 同一谓词）；\
              占位已让位：这一对的 HP 只由真实规则结算，**{tgt} 只能被真实 0x1002 击杀**（若真实光束不开火它会一直活着）；\
              接近用真实 489E50/47DBB0/47EAA0 子集（docs/227），不碰相机、无逐帧日志",
-            owner = M1_REAL_OWNER,
-            tgt = M1_REAL_TARGET,
+            owner = owner_id,
+            tgt = target_id,
+            // docs/257：从硬编码的 17 改成按本关实际单位数计算（0111: 19-2=17 逐字不变；0121: 21-2=19）。
+            rest = self.units.len().saturating_sub(2),
             ox = unit.pos[0],
             oy = unit.pos[1],
             oz = unit.pos[2],
@@ -2624,7 +2664,8 @@ impl SlgScene {
         true
     }
 
-    /// docs/254（`slg-real`，仅默认可玩流程）：每 tick 推进 MU101→MU201 的真实接近，
+    /// docs/254 + docs/257（`slg-real`，仅默认可玩流程）：每 tick 推进本关真实对
+    /// （per-payload 表 owner→target）的真实接近，
     /// 进入真实射程门后冻结位姿。事件级日志只有 setup / 停进 / 目标阵亡三行（**无逐帧日志**）。
     #[cfg(feature = "slg-real")]
     fn m1_real_approach_step(&mut self, dt: f32) {
@@ -2640,6 +2681,9 @@ impl SlgScene {
             self.m1_real = Some(st);
             return;
         }
+        // docs/257：日志/3D 写回用的 unit_id 一律取自已建态的索引（per-payload 表决定），不再用全局常量。
+        let owner_id = self.units[st.owner_idx].mu_id.clone();
+        let target_id = self.units[st.target_idx].mu_id.clone();
         let owner_alive = self.units[st.owner_idx].alive;
         let target_alive = self.units[st.target_idx].alive;
         if !owner_alive || !target_alive {
@@ -2647,12 +2691,12 @@ impl SlgScene {
             let line = if target_alive {
                 format!(
                     "[SLG-REAL t={:.2}s] {} 已阵亡 → 停止接近（真实对失效，不再推进位移；其余单位照旧占位）",
-                    self.battle_elapsed, M1_REAL_OWNER
+                    self.battle_elapsed, owner_id
                 )
             } else {
                 format!(
                     "[SLG-REAL t={:.2}s] {} 已被真实 0x1002 击毁 → 停止接近（占位已让位：它只能被真实光束打死）",
-                    self.battle_elapsed, M1_REAL_TARGET
+                    self.battle_elapsed, target_id
                 )
             };
             println!("[SLG] {line}");
@@ -2673,11 +2717,11 @@ impl SlgScene {
                 .as_ref()
                 .map(|p| (p.min_range, p.max_range))
                 .unwrap_or((f64::NAN, f64::NAN));
-            // 3D 实例里的 MU101 世界平移（与规则层同步的证据；无 3D → None）。
+            // 3D 实例里的 owner 世界平移（与规则层同步的证据；无 3D → None）。
             let inst = self
                 .real3d
                 .as_ref()
-                .and_then(|r| r.debug_unit_world_rows(M1_REAL_OWNER))
+                .and_then(|r| r.debug_unit_world_rows(&owner_id))
                 .map(|m| format!("({:.1},{:.1},{:.1})", m[12], m[13], m[14]))
                 .unwrap_or_else(|| "无 3D".to_string());
             let line = format!(
@@ -2687,7 +2731,7 @@ impl SlgScene {
                  step_beam_unit 用真实规则判定开火/命中）",
                 self.battle_elapsed,
                 self.frame,
-                M1_REAL_OWNER,
+                owner_id,
                 dist,
                 st.unit.pos[0],
                 st.unit.pos[1],
@@ -2726,7 +2770,7 @@ impl SlgScene {
             m.matrix[15] = 1.0;
         }
         if let Some(r3d) = self.real3d.as_mut() {
-            let _ = r3d.debug_set_unit_world(M1_REAL_OWNER, st.unit.rot, st.unit.pos);
+            let _ = r3d.debug_set_unit_world(&owner_id, st.unit.rot, st.unit.pos);
         }
         self.m1_real = Some(st);
     }
@@ -9271,22 +9315,22 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
             assigned.join(", ")
         );
         self.push_log(line);
-        // docs/254（`slg-real`）：默认可玩流程里 MU101 的指令目标**固定**为 MU201 ——
-        // 上面 `nearest_living_enemy` 给的是“最近敌人”（默认局第 1 tick 就会是 MU201，但那是
-        // 因为 MU201 恰好最近，语义不对）。这里显式钉死：真实接近步的目标 = 真实 0x1002 的
-        // 目标 = MU201，三者必须是同一个索引，否则 MU101 会飞向 A 却对 B 算距离门。
-        // **只在真实对真正启用的那一关**（`m1_real_payload()`）钉；其它关（如 `0x0121`）
-        // 的 `issue_all_attack` 目标分配逐字不变。
+        // docs/254 + docs/257（`slg-real`）：默认可玩流程里 owner 的指令目标**固定**为
+        // per-payload 表（[`M1_REAL_PAIRS`]）给的 target —— 0111: MU101→MU201；
+        // 0121: MU102→MU209。上面 `nearest_living_enemy` 给的是“最近敌人”；这里显式钉死：
+        // 真实接近步的目标 = 真实 0x1002 的目标 = 表里的 target，三者必须是同一个索引，
+        // 否则 owner 会飞向 A 却对 B 算距离门。
+        // 表外 payload → `m1_real_pair()` 为 `None` → `issue_all_attack` 目标分配逐字不变。
         #[cfg(feature = "slg-real")]
-        if self.m1_real_payload() {
+        if let Some((owner_id, target_id)) = self.m1_real_pair() {
             let target = self
                 .units
                 .iter()
-                .position(|u| u.mu_id == M1_REAL_TARGET && !u.is_aw() && u.alive);
+                .position(|u| u.mu_id == target_id && !u.is_aw() && u.alive);
             let owner = self
                 .units
                 .iter()
-                .position(|u| u.mu_id == M1_REAL_OWNER && u.is_aw() && u.alive);
+                .position(|u| u.mu_id == owner_id && u.is_aw() && u.alive);
             if let (Some(o), Some(t)) = (owner, target) {
                 self.units[o].target_mu = Some(self.units[t].mu_id.clone());
                 // 空闲命令文本只是玩家看到的一行；真实目标由上面两个索引决定。

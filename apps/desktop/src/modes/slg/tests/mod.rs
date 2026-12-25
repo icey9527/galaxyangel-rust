@@ -6209,3 +6209,127 @@ fn m1_real_mu201_hp_only_drops_on_real_beam_hits() {
     );
     let _ = placeholder_killed_mu201;
 }
+
+// ============================================================================
+// docs/257：默认局真实对 per-payload 表（0111=MU101→MU201，0121=MU102→MU209）
+// ============================================================================
+
+/// docs/257：真实对 owner/target 的**唯一来源**是 per-payload 表（不是全局常量）。
+/// 负向断言：表外 payload 没有真实对 —— 这是 docs/254 的「非白名单 → 零事件」护栏
+/// 在 0121 进入白名单后的替身（`adv_slg_sfx_real_pair_on_0121_mu102_to_mu209_exact_events`
+/// 改为正向断言）。
+#[cfg(feature = "slg-real")]
+#[test]
+fn m1_real_pairs_table_is_per_payload_and_excludes_unknown() {
+    use super::scene::{m1_real_ids_for_payload, M1_REAL_PAIRS};
+    assert_eq!(
+        M1_REAL_PAIRS,
+        &[(0x0111u16, "MU101", "MU201"), (0x0121, "MU102", "MU209")],
+        "docs/257：真实对按 payload 查表（0111=MU101→MU201，0121=MU102→MU209）"
+    );
+    assert_eq!(m1_real_ids_for_payload(0x0111), Some(("MU101", "MU201")));
+    assert_eq!(m1_real_ids_for_payload(0x0121), Some(("MU102", "MU209")));
+    for p in [0x0000u16, 0x0110, 0x0112, 0x0120, 0x0122, 0x0211, 0xFFFF] {
+        assert_eq!(m1_real_ids_for_payload(p), None, "payload 0x{p:04X} 不得有真实对");
+    }
+}
+
+/// docs/257 第0步可行性数字（钉死，防回归）：
+/// * 0121 的 MU101 是 UN1001「幸运星」（不是 0x1002 类）；真正的 UN1002 是 MU102「功夫战机」；
+/// * 目标 MU209 = UN2110「斯帕德级驱逐舰」HP10000，au 出生真值 (-10900,1400,-17500)/(18600,600,-7100)，
+///   **初始距离 31289.775**；
+/// * 目标无舰种门（`in_beam_range` 只判距离）；MU102 槽0 raw=13999.99976 → HP10000 一发击杀。
+#[cfg(feature = "slg-real")]
+#[test]
+fn m1_real_0121_mu102_to_mu209_initial_distance_and_slot0_kill() {
+    let Some(scene) = start_real(0x0121) else { return; };
+    let mu101 = scene.unit("MU101").unwrap();
+    let mu102 = scene.unit("MU102").unwrap();
+    let mu209 = scene.unit("MU209").unwrap();
+    assert_eq!((mu101.un_type.as_str(), mu101.name.as_str()), ("UN1001", "幸运星"));
+    assert_eq!((mu102.un_type.as_str(), mu102.name.as_str()), ("UN1002", "功夫战机"));
+    assert_eq!((mu209.un_type.as_str(), mu209.name.as_str()), ("UN2110", "斯帕德级驱逐舰"));
+    assert_eq!((mu209.max_hp, mu209.hp), (10000, 10000));
+    assert!(super::scene::is_beam_class_1002(&mu102.un_type), "MU102 是 0x1002 类");
+    assert!(!super::scene::is_beam_class_1002(&mu101.un_type), "0121 的 MU101 不是 0x1002 类");
+    let r3d = super::real3d::SlgReal3d::load_default(0x0121).expect("0x0121 real3d/au");
+    let a = r3d.debug_unit_world_rows("MU102").expect("au MU102");
+    let b = r3d.debug_unit_world_rows("MU209").expect("au MU209");
+    assert_eq!([a[12], a[13], a[14]], [-10900.0, 1400.0, -17500.0], "MU102 au 出生平移");
+    assert_eq!([b[12], b[13], b[14]], [18600.0, 600.0, -7100.0], "MU209 au 出生平移");
+    let dist = ((b[12] - a[12]).powi(2) + (b[13] - a[13]).powi(2) + (b[14] - a[14]).powi(2)).sqrt();
+    assert!((dist - 31289.775).abs() < 0.01, "MU102→MU209 au 初始距离 {dist}");
+    let att = mu102.combat.as_ref().expect("MU102 combat");
+    let tgt = mu209.combat.as_ref().expect("MU209 combat");
+    assert_eq!((att.sp_ratio, att.attack, att.defense, att.armor), (1.0, 0.35, 0.1, 100));
+    assert_eq!((tgt.sp_ratio, tgt.defense, tgt.armor), (0.0, 0.0, 0));
+    let raw0 = super::rules::beam_damage_raw(att, tgt, 20000.0);
+    assert!((raw0 - 13999.99976).abs() < 1e-3, "槽0 raw={raw0}");
+    let (hp, dealt, killed) = super::rules::apply_beam_damage(mu209.hp, raw0);
+    assert_eq!((hp, dealt, killed), (0, 10000, true), "MU209 HP10000 被槽0 一发击杀");
+}
+
+/// docs/257：0121 默认流程（全军攻击）下，真实对是 MU102→MU209，且 MU209 只能被真实 0x1002 击杀。
+/// 钉：目标被钉成 MU209（不是 MU201）；MU209 只掉一次血 10000→0 且同帧有 MU102 槽0 命中日志；
+/// 只有 MU102 开过真实光束（beam_shots>0 的单位只有它）；最终 code=1 → Result；帧数在默认 3600 预算内。
+#[cfg(feature = "slg-real")]
+#[test]
+fn m1_real_0121_default_route_mu102_real_beam_kills_mu209() {
+    let Some(mut scene) = start_real(0x0121) else { return; };
+    scene.issue_all_attack();
+    assert_eq!(
+        scene.unit("MU102").unwrap().target_mu.as_deref(),
+        Some("MU209"),
+        "docs/257：per-payload 表把 MU102 的指令目标钉成 MU209"
+    );
+    let mut frames = 0u32;
+    let mut outcome = None;
+    let mut drops: Vec<(u32, i64, i64)> = Vec::new();
+    let mut prev_hp = scene.unit("MU209").unwrap().hp;
+    let mut hit_log_ok = false;
+    let mut placeholder_hit = false;
+    while frames < 4000 {
+        scene.tick(1.0 / 60.0);
+        frames += 1;
+        let hp = scene.unit("MU209").unwrap().hp;
+        if hp != prev_hp {
+            let logs = scene.logs().join("\n");
+            drops.push((frames, prev_hp, hp));
+            if logs.contains("MU102 光束槽0命中 MU209") {
+                hit_log_ok = true;
+            }
+            if logs.contains("击毁 MU209「斯帕德级驱逐舰」 伤害") {
+                placeholder_hit = true;
+            }
+            prev_hp = hp;
+        }
+        if !scene.busy() {
+            outcome = scene.take_outcome();
+            break;
+        }
+    }
+    assert_eq!(outcome, Some(SlgOutcome::Result), "0121 #26=ON → Result");
+    assert_eq!(scene.last_code(), Some(1), "全歼 code=1");
+    assert!(frames < 3600, "默认 3600 帧预算内完成（实际 {frames} 帧）");
+    assert_eq!(drops.len(), 1, "MU209 只应掉血一次：{drops:?}");
+    let (drop_frame, from, to) = drops[0];
+    assert_eq!((from, to), (10000, 0), "槽0 一发 13999 真值伤害 → HP 10000 归零");
+    assert!(hit_log_ok, "掉血同帧必须有 MU102 光束槽0命中 MU209 的日志");
+    assert!(!placeholder_hit, "MU209 不得被 M1 占位击毁");
+    let snap = scene.m1_real_approach_snapshot().expect("0121 真实接近态已建立");
+    assert_eq!(scene.units()[snap.owner_idx].mu_id, "MU102");
+    assert_eq!(scene.units()[snap.target_idx].mu_id, "MU209");
+    assert!(snap.stopped, "进距离门后应冻结位姿");
+    assert!(scene.unit("MU102").unwrap().alive, "MU102 全程存活");
+    let beam_users: Vec<&str> = scene
+        .units()
+        .iter()
+        .filter(|u| u.combat.as_ref().is_some_and(|c| c.beam_shots > 0))
+        .map(|u| u.mu_id.as_str())
+        .collect();
+    assert_eq!(beam_users, vec!["MU102"], "只有 MU102 开过真实 0x1002 光束");
+    assert_eq!(scene.unit("MU102").unwrap().combat.as_ref().unwrap().beam_shots, 1);
+    assert_eq!(scene.unit("MU209").unwrap().hp, 0);
+    assert!(!scene.unit("MU209").unwrap().alive);
+    println!("[0121-real] outcome=Result code=1 frames={frames} MU209 drop@f={drop_frame} 10000→0");
+}
