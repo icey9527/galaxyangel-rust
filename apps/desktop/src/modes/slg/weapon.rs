@@ -504,6 +504,99 @@ pub(crate) const WE400: WeaponProfile = WeaponProfile {
 };
 
 // ---------------------------------------------------------------------------
+// docs/271 §1.1/§1.2/§1.3/§1.4/§2.2/§3.1–§3.3 / docs/275：WE821「反舰导弹」独立垂直切片
+// ---------------------------------------------------------------------------
+//
+// WE821 是 `Wepon1.idx` 普通武器链里的**制导导弹**（`MS2F`，非 `0x1002`）。真值来自 docs/271；
+// Round121 用 `_tmp/round121_we821_probe.py` 只读直读 `Wepon1.idx` WE821 与 `Unit_AW1.idx`
+// UN1520 槽0 复核（`_tmp/round121_we821_probe.log`）。
+//
+// **未证项**：`weapon+64` 类型字 0x0821 仅由 `WE### → 0x0###` 命名规律推断，没有运行时打印；
+// 本 profile 暂填该值以驱动事件 `E+0`，单测不把它当已证表值（只验 profile 透传）。
+// `v17 = A+968(0) + A+960(.10) + A+564(0) = 0.10 < 1.0` → PI1500 的 `E+68/E+72` 非确定；
+// 本切片沿用 `ProfileFireControl` 既有政策：显式 `rng_substituted=true` 的 1/1 确定性替代分支
+// （标称 3150/发），**不声称原版必然 1/1**。槽0 OFF；不接默认局、不改 `M1_REAL_AW_WEAPONS`。
+
+/// UN1520（MU104/MU105）的槽0（`Unit_AW1.idx #190=7`；槽0 = WE821）。
+pub(crate) const WE821_SLOT: usize = 0;
+/// `weapon+64` 暂用推断值 0x0821（**未运行时确认**；仅透传/日志）。
+pub(crate) const WE821_TYPE_CODE: u16 = 0x0821;
+/// `weapon+56` 管数 = UN1520 槽0 `#309=2`。
+pub(crate) const WE821_BARREL_COUNT: usize = 2;
+/// `weapon+52` 逐管错峰 = UN1520 槽0 `#306=330 × 0.001` = 0.33s。
+pub(crate) const WE821_STAGGER: f32 = 0.33;
+/// `weapon+168` 冷却 = `Wepon1.idx` WE821 `#13=5` s。
+pub(crate) const WE821_COOLDOWN: f32 = 5.0;
+/// `weapon+172` 表值威力 = WE821 `#14=3000`。
+pub(crate) const WE821_POWER: f32 = 3000.0;
+/// `weapon+180` 每发燃料 = WE821 `#16=1`。
+pub(crate) const WE821_FUEL_COST: i64 = 1;
+/// `weapon+184` 弹速（初速）= WE821 `#17=300`。
+pub(crate) const WE821_BULLET_SPEED: f32 = 300.0;
+/// `weapon+216` 寿命 = WE821 `#19=20` s（导弹**不**用它做提前量）。
+pub(crate) const WE821_LEAD_MAX: f32 = 20.0;
+/// `weapon+152` 瞄准容差 = WE821 `#10=30°` ≈ 0.5235988 rad。
+pub(crate) const WE821_AIM_TOLERANCE_RAD: f32 = 0.523_598_8;
+/// `weapon+156` 散布半角 = WE821 `#30=0°`（仍消耗两次 RNG 索引）。
+pub(crate) const WE821_SPREAD_HALF_RAD: f32 = 0.0;
+/// `weapon+160` 最大射程 = WE821 `#11=4000`（仅候选门；CShot 不走 range 失效）。
+pub(crate) const WE821_MAX_RANGE: f32 = 4000.0;
+/// `weapon+164` 最小射程 = WE821 `#12=2000`。
+pub(crate) const WE821_MIN_RANGE: f32 = 2000.0;
+/// `weapon+148` 兵种掩码 = `#100/#101 = CL11/CL12` → 4|8 = 0x0C。
+pub(crate) const WE821_CLASS_MASK: u32 = 0x0C;
+/// `weapon+188` 最大转向角速率 = WE821 `#18=20°/s` ≈ 0.34906585 rad/s。
+/// `>1e-4` → 479090 非提前量直瞄 `aim=target.pos`；也是弹体制导角速率上限。
+pub(crate) const WE821_TURN_RATE: f32 = 0.349_065_85;
+/// UN1520 槽0 `#301..#304=0,0,0,0` → `weapon+24=0`（479560 立即返回，炮塔不转）。
+pub(crate) const WE821_TURRET_RATE: f32 = 0.0;
+/// UN1520 真实骨架文件（`ou22A.mox [Mesh] #Frame = ou22A_frame.x`）。
+pub(crate) const WE821_UNIT_SKELETON: &str = "ou22A_frame.x";
+/// UN1520 槽0 炮塔帧名（`#300`）。
+pub(crate) const WE821_TURRET_FRAME: &str = "ou22_Turret_01";
+/// UN1520 槽0 两根炮管 muzzle 帧名（`#310/#311`）。
+pub(crate) const WE821_MUZZLE_FRAMES: [&str; 2] = ["muzzle01_1", "muzzle01_2"];
+/// WE821 `#50` 枪口 CEffect 符号。
+pub(crate) const WE821_MUZZLE_CEFFECT: &str = "SLG_EFFECT_MUZZLE_LargeBeam001";
+/// WE821 `#52` 命中 CEffect 符号。
+pub(crate) const WE821_HIT_CEFFECT: &str = "SLG_EFFECT_HIT_LargeExplosion000";
+/// WE821 `#8` 开火 SE 符号。
+pub(crate) const WE821_FIRE_SE_SYMBOL: &str = "SLGSE_fire14_";
+/// WE821 `#9` 命中 SE 符号（与 WE202/WE672 同串 `SLGSE_hit03_`）。
+pub(crate) const WE821_HIT_SE_SYMBOL: &str = "SLGSE_hit03_";
+
+/// UN1520（MU104/MU105）槽0 真实武器 **WE821 反舰导弹**：2 管 / 错峰 0.33s / 冷却 5.0s /
+/// 威力 3000 / 燃料 1/发 / 初速 300 / 寿命 20s / 容差 30° / 散布 0° / 射程 [2000,4000] /
+/// mask 0x0C / 弹体转向 20°/s / 炮塔不转（`+24=0`）/ `+188>1e-4` 制导直瞄。
+///
+/// 仅用于独立垂直切片：`ProfileFireControl` + `We821Missiles` 的纯模块路径，不接默认局。
+pub(crate) const WE821: WeaponProfile = WeaponProfile {
+    code: WE821_TYPE_CODE,
+    barrel_count: WE821_BARREL_COUNT,
+    stagger: WE821_STAGGER,
+    cooldown: WE821_COOLDOWN,
+    power: WE821_POWER,
+    fuel_cost: WE821_FUEL_COST,
+    bullet_speed: WE821_BULLET_SPEED,
+    lead_max: WE821_LEAD_MAX,
+    tolerance_rad: WE821_AIM_TOLERANCE_RAD,
+    spread_rad: WE821_SPREAD_HALF_RAD,
+    max_range: WE821_MAX_RANGE,
+    min_range: WE821_MIN_RANGE,
+    class_mask: WE821_CLASS_MASK,
+    turn_rate: WE821_TURN_RATE,
+    turret_rate: WE821_TURRET_RATE,
+    turret_yaw_limit: 0.0,
+    turret_pitch_hi: 0.0,
+    turret_pitch_lo: 0.0,
+    missile_like: true,
+    muzzle_ceffect: WE821_MUZZLE_CEFFECT,
+    fire_se: WE821_FIRE_SE_SYMBOL,
+    hit_ceffect: WE821_HIT_CEFFECT,
+    hit_se: WE821_HIT_SE_SYMBOL,
+};
+
+// ---------------------------------------------------------------------------
 // docs/248：MU201 槽3 真实武器 **WE672**（`反舰导弹`）真值 —— **只做常量 + 只读 gate，不接火控**
 // ---------------------------------------------------------------------------
 //
@@ -5174,5 +5267,405 @@ mod we400_tests {
             "[WE400-FIRE] fired={:?} cooldown_gap_obs={cooldown_obs}s fuel_spent={fuel_spent}",
             &fired[..fired.len().min(4)]
         );
+    }
+}
+
+#[cfg(test)]
+mod we821_tests {
+    use super::*;
+
+    fn pose(pos: [f32; 3], forward: [f32; 3], up: [f32; 3]) -> FramePose {
+        FramePose { pos, forward, up }
+    }
+
+    /// WE821 / UN1520 槽0 直线夹具：炮塔与两根 muzzle 都在原点朝 +Z；目标 MU201 类码 CL11
+    /// （选择表 17 → 位值 4，与 WE821 mask 0x0C 相交）。`owner_rng_threshold_sum=0.10` 是
+    /// PI1500 真值（A+968=0 + A+960=0.10 + A+564=0）→ v17<1.0，RNG 双标志非确定。
+    fn we821_inputs(target_pos: [f32; 3], fuel: i64) -> ProfileTickInputs {
+        ProfileTickInputs {
+            turret: pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            muzzles: vec![
+                pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+                pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ],
+            target: WeaponTarget {
+                pos: target_pos,
+                speed: 0.0,
+                forward: [1.0, 0.0, 0.0],
+                class_selector: 17, // MU201 CL11 → 位值 4
+                target_1192_positive: true,
+            },
+            owner_type: 0x1000,
+            paused_448: false,
+            paused_452: false,
+            special_weapon64: false,
+            fuel,
+            fire_gate_closed: false,
+            owner_rng_threshold_sum: 0.10, // PI1500：a968 0 + a960 .10 + A+564 0
+        }
+    }
+
+    /// PI1500（MU104/MU105）攻击系数 / MU201 受方系数（docs/271 §3.3；零成长新档真值）。
+    fn pi1500_mu201_coeffs() -> (
+        super::super::weapon_shot::We200SourceCoeffs,
+        super::super::weapon_shot::We200TargetCoeffs,
+    ) {
+        use super::super::weapon_shot::{We200SourceCoeffs, We200TargetCoeffs};
+        (
+            We200SourceCoeffs {
+                sp_ratio_a564: 0.0, // PI1500 #4=0 → SP 倍率 0
+                a960: 0.10,         // PI1500 #5
+                a964: 0.50,         // PI1500 #6（原值，不合并）
+                a968: 0.0,          // PI1500 #7
+                attack_a988: 0.70,  // PI1500 #13=0.70；#14=0 → 不合并
+            },
+            We200TargetCoeffs {
+                sp_ratio_t564: 0.0,
+                armor_t948: 0,
+                defense_t980: 0.0,
+                t952: 1.0,
+            },
+        )
+    }
+
+    /// docs/271 §1.1/§1.2/§1.3/§1.4/§3.1：WE821 profile 逐字段等于表值。
+    ///
+    /// `code=0x0821` 是未证推断，**不是表值断言**；只验 profile.code 透传的是该暂用常量。
+    #[test]
+    fn we821_profile_matches_real_table() {
+        assert_eq!(WE821_SLOT, 0, "UN1520 槽0");
+        assert_eq!(WE821.barrel_count, 2, "UN1520 槽0 #309=2 管");
+        assert_eq!(WE821.stagger, 0.33, "UN1520 槽0 #306=330 → 0.33s 错峰");
+        assert_eq!(WE821.cooldown, 5.0, "WE821 #13 冷却 5s");
+        assert_eq!(WE821.power, 3000.0, "WE821 #14 表值威力 3000（不是最终伤害）");
+        assert_eq!(WE821.fuel_cost, 1, "WE821 #16 每发燃料 1");
+        assert_eq!(WE821.bullet_speed, 300.0, "WE821 #17 弹速/初速 300");
+        assert_eq!(WE821.lead_max, 20.0, "WE821 #19 寿命 20s");
+        assert!((WE821.tolerance_rad.to_degrees() - 30.0).abs() < 1e-4, "WE821 #10 容差 30°");
+        assert_eq!(WE821.spread_rad, 0.0, "WE821 #30 散布半角 0°");
+        assert_eq!(WE821.min_range, 2000.0, "WE821 #12 最小射程 2000");
+        assert_eq!(WE821.max_range, 4000.0, "WE821 #11 最大射程 4000");
+        assert_eq!(WE821.class_mask, 0x0C, "WE821 #100/#101=CL11/CL12 → 0x0C");
+        assert_eq!(class_selector_bit(17) & WE821.class_mask, 4, "CL11 → 4 ∈ 0x0C");
+        assert_eq!(class_selector_bit(18) & WE821.class_mask, 8, "CL12 → 8 ∈ 0x0C");
+        assert_eq!(class_selector_bit(2) & WE821.class_mask, 0, "CL02 不在 WE821 掩码内");
+        assert!((WE821.turn_rate.to_degrees() - 20.0).abs() < 1e-4, "WE821 #18 弹体转向 20°/s");
+        assert!(WE821.missile_like, "WE821 是制导导弹（+188>1e-4）");
+        assert_eq!(WE821.turret_rate, 0.0, "UN1520 槽0 #301=0 → 479560 立即返回（不是弹体转向）");
+        assert_eq!(
+            (WE821.turret_yaw_limit, WE821.turret_pitch_hi, WE821.turret_pitch_lo),
+            (0.0, 0.0, 0.0),
+            "UN1520 槽0 #302..#304 全 0"
+        );
+        assert_eq!(WE821_UNIT_SKELETON, "ou22A_frame.x", "UN1520 #20 骨架");
+        assert_eq!(WE821_TURRET_FRAME, "ou22_Turret_01", "UN1520 槽0 炮塔帧");
+        assert_eq!(WE821_MUZZLE_FRAMES, ["muzzle01_1", "muzzle01_2"], "UN1520 槽0 两管 muzzle");
+
+        assert_eq!(WE821.muzzle_ceffect, "SLG_EFFECT_MUZZLE_LargeBeam001", "WE821 #50");
+        assert_eq!(WE821.hit_ceffect, "SLG_EFFECT_HIT_LargeExplosion000", "WE821 #52");
+        assert_eq!(WE821.fire_se, "SLGSE_fire14_", "WE821 #8");
+        assert_eq!(WE821.hit_se, "SLGSE_hit03_", "WE821 #9");
+        assert_eq!(WE821.muzzle_ceffect, WE821_MUZZLE_CEFFECT);
+        assert_eq!(WE821.hit_ceffect, WE821_HIT_CEFFECT);
+        assert_eq!(WE821.fire_se, WE821_FIRE_SE_SYMBOL);
+        assert_eq!(WE821.hit_se, WE821_HIT_SE_SYMBOL);
+        // 不能沿用 WE200/WE202 的 MiddleExplosion / SmallShell 等。
+        assert_ne!(WE821.hit_ceffect, super::super::weapon_shot::WE202_EVENT_HIT_CEFFECT);
+        assert_ne!(WE821.muzzle_ceffect, "SLG_EFFECT_MUZZLE_LargeBeam002");
+        assert_eq!(WE821.code, WE821_TYPE_CODE, "未证推断码仅透传，不是表值断言");
+    }
+
+    /// docs/271 §1.3：真资产 `ou22A_frame.x` 经 fmt-x 实解，必须含 `ou22_Turret_01` / 两 muzzle。
+    /// docs/271 只做 ASCII_FOUND；本轮实解局部矩阵并打印（数值结论见 docs/275）。
+    #[test]
+    fn real_ou22a_frame_x_has_we821_turret_and_two_muzzles() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过真资产测试：Assets::open_default 不可用");
+            return;
+        };
+        let bytes = match assets.read_path(WE821_UNIT_SKELETON) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("跳过真资产测试：读不到 {WE821_UNIT_SKELETON}：{e}");
+                return;
+            }
+        };
+        let sk = SkeletonFrames::from_x_bytes(&bytes).expect("ou22A_frame.x 应能被 fmt-x 解析");
+        let names: Vec<&str> = sk.names().collect();
+        for required in [WE821_TURRET_FRAME, WE821_MUZZLE_FRAMES[0], WE821_MUZZLE_FRAMES[1]] {
+            assert!(names.iter().any(|n| *n == required), "缺少帧 {required}：{names:?}");
+        }
+        let t = frame_pose(&sk.get(WE821_TURRET_FRAME).unwrap());
+        let m1 = frame_pose(&sk.get(WE821_MUZZLE_FRAMES[0]).unwrap());
+        let m2 = frame_pose(&sk.get(WE821_MUZZLE_FRAMES[1]).unwrap());
+        for (label, p) in [("turret", t), ("muzzle1", m1), ("muzzle2", m2)] {
+            assert!(p.pos.iter().all(|v| v.is_finite()), "{label} pos 非有限：{:?}", p.pos);
+            assert!(p.forward.iter().all(|v| v.is_finite()), "{label} forward 非有限");
+            assert!(p.up.iter().all(|v| v.is_finite()), "{label} up 非有限");
+        }
+        let close = |a: [f32; 3], b: [f32; 3], tol: f32| {
+            a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() <= tol)
+        };
+        // Round121 fmt-x 实解（_tmp/round121_we821_targeted.log）：炮塔在原点；两 muzzle 不同姿态：
+        // muzzle1 前向 +Z；muzzle2 位于 (0,-54.5,79.79379)、前向带俯仰 (0,-0.315649,0.948876)。
+        assert!(close(t.pos, [0.0, 0.0, 0.0], 0.02), "turret pos={:?}", t.pos);
+        assert!(close(t.forward, [0.0, 0.0, 1.0], 1e-4), "turret forward={:?}", t.forward);
+        assert!(close(t.up, [0.0, 1.0, 0.0], 1e-4), "turret up={:?}", t.up);
+        assert!(close(m1.pos, [0.0, -6.75, 179.4185], 0.02), "muzzle1 pos={:?}", m1.pos);
+        assert!(close(m1.forward, [0.0, 0.0, 1.0], 1e-4), "muzzle1 forward={:?}", m1.forward);
+        assert!(close(m1.up, [0.0, 1.0, 0.0], 1e-4), "muzzle1 up={:?}", m1.up);
+        assert!(close(m2.pos, [0.0, -54.5, 79.79379], 0.02), "muzzle2 pos={:?}", m2.pos);
+        assert!(close(m2.forward, [0.0, -0.315649, 0.948876], 5e-4), "muzzle2 forward={:?}", m2.forward);
+        assert!(close(m2.up, [0.0, 0.948876, 0.315649], 5e-4), "muzzle2 up={:?}", m2.up);
+        assert!((m1.pos[1] - m2.pos[1]).abs() > 1.0, "两 muzzle 是不同命名帧（位置不同）");
+        eprintln!(
+            "[WE821-REAL-ASSET] frames={} turret={t:?} muzzle1={m1:?} muzzle2={m2:?}",
+            names.len()
+        );
+    }
+
+    /// docs/271 §2.2：`+188=20°/s>1e-4` 且 `+184=300≥1e-4` → 479090 非提前量直瞄 `target.pos`；
+    /// 即便目标运动/有 forward，也不调用 10 次二分、不把 216×0.5×speed 加到 aim 上。
+    #[test]
+    fn we821_aim_is_direct_target_pos_not_lead_or_zero_speed() {
+        let mut inputs = we821_inputs([0.0, 0.0, 4000.0], 1000);
+        inputs.target.speed = 200.0;
+        inputs.target.forward = [1.0, 0.0, 0.0];
+        let mut fc = ProfileFireControl::from_profile(WE821_SLOT, WE821);
+        let t = fc.tick(&inputs, 1.0 / 60.0);
+        assert_eq!(t.aim, inputs.target.pos, "导弹直瞄 target.pos，不加提前量");
+        assert_eq!(t.lead_time, 0.0, "非二分分支，无迭代提前时间");
+        assert_eq!(fc.aim, t.aim);
+    }
+
+    /// docs/271 §1.1/§3.1 + docs/275：两管错峰 0.33s、冷却 5.0s、每发燃料 1；PI1500 `v17=0.10`
+    /// → 每个候选必须明确标 `rng_substituted=true` / `rng_flags_certain=false`；1/1 只是替代分支。
+    /// 1ms 步长：错峰观测含 1 tick 相位（与 WE100/WE400 同一测量口径：obs+dt≈配置值）。
+    #[test]
+    fn we821_two_barrels_stagger_0_33s_and_cooldown_is_5s_substituted() {
+        let dt = 0.001_f32;
+        let inputs = we821_inputs([0.0, 0.0, 4000.0], 1000);
+        let mut fc = ProfileFireControl::from_profile(WE821_SLOT, WE821);
+        let mut fired: Vec<(usize, f32)> = Vec::new();
+        let mut fuel_spent = 0i64;
+        let mut elapsed = 0.0_f32;
+        for _ in 0..6600 {
+            let t = fc.tick(&inputs, dt);
+            elapsed += dt;
+            assert!(t.rng_nondeterministic, "PI1500 v17=0.10<1.0 → RNG 双标志非确定");
+            for c in t.candidates.iter().filter(|c| c.fired) {
+                assert_eq!((c.e68, c.e72), (1, 1), "当前确定性替代分支取 1/1");
+                assert!(!c.rng_flags_certain && c.rng_substituted, "必须显式标为替代，不能声称确定");
+                assert!((t.cooldown_after - WE821_COOLDOWN).abs() < 1e-6, "每次成功发弹写 5.0s 冷却");
+                assert_eq!(c.fuel_before - c.fuel_after, 1, "每发扣 1 燃料");
+                fired.push((c.barrel, elapsed));
+                fuel_spent += t.ammo_fuel_spent;
+            }
+        }
+        assert!(fired.len() >= 4, "6.6s 内至少两轮四发，实际 {fired:?}");
+        assert_eq!(
+            fired.iter().take(4).map(|x| x.0).collect::<Vec<_>>(),
+            vec![0, 1, 0, 1],
+            "两管按 barrel 0→1 错峰，下一轮再 0→1"
+        );
+        assert!((fired[0].1 - 0.1).abs() < 0.002, "预热满 0.1s 首管发，实际 {}", fired[0].1);
+        let stagger_obs = fired[1].1 - fired[0].1;
+        assert!(
+            (stagger_obs + dt - WE821_STAGGER).abs() < 0.002,
+            "错峰实测 {stagger_obs}s（+dt 相位）应≈0.33s"
+        );
+        assert!(stagger_obs < WE821_STAGGER, "定时器 1ms 步进实测略短于连续配置，仍按上界钉住");
+        let second_cycle_gap = fired[2].1 - fired[1].1;
+        assert!(
+            second_cycle_gap + 1e-4 >= WE821_COOLDOWN && second_cycle_gap <= WE821_COOLDOWN + 0.11,
+            "第二管成功后到下一轮首管实测 {second_cycle_gap}s：≥5.0s 冷却（上界含 0.1s 预热节拍）"
+        );
+        assert_eq!(fuel_spent, fired.len() as i64, "每发 1 燃料，共 {} 发", fired.len());
+        eprintln!(
+            "[WE821-FIRE] fired={:?} stagger_obs={stagger_obs}s second_cycle_gap={second_cycle_gap}s fuel_spent={fuel_spent} rng_substituted=true",
+            &fired[..fired.len().min(4)]
+        );
+    }
+
+    /// docs/271 §1.1：射程门 `[2000,4000]` 含端点；界外必须 Range 拒，不扣燃料。
+    #[test]
+    fn we821_range_gate_is_inclusive_2000_to_4000() {
+        for (distance, expect_fire) in [
+            (1999.9_f32, false),
+            (2000.0, true),
+            (4000.0, true),
+            (4000.1, false),
+        ] {
+            let mut fc = ProfileFireControl::from_profile(WE821_SLOT, WE821);
+            fc.preheat = 0.099; // 首帧预热到点 → 当帧重装并让 barrel0 到期
+            let inputs = we821_inputs([0.0, 0.0, distance], 100);
+            let t = fc.tick(&inputs, 1.0 / 60.0);
+            let c = t.candidates.first().expect("首帧应产生 barrel0 候选");
+            if expect_fire {
+                assert!(c.would_fire && c.fired, "distance={distance} 应过射程门并实发");
+                assert_eq!(c.reject, None, "distance={distance}");
+                assert_eq!(t.ammo_fuel_spent, 1, "每发燃料 1");
+                assert_eq!(t.fuel_after, 99, "燃料 100→99");
+            } else {
+                assert!(!c.would_fire && !c.fired, "distance={distance} 不得发弹");
+                assert_eq!(c.reject, Some(RejectReason::Range), "distance={distance} 必须射程门拒");
+                assert_eq!(t.ammo_fuel_spent, 0, "射程拒不得扣燃料");
+                assert_eq!(t.fuel_after, 100, "射程拒燃料不变");
+            }
+        }
+    }
+
+    /// docs/271 §3.2/§3.3：PI1500→MU201 的 4751E0 真 f32 路径。
+    ///
+    /// 表值威力 3000；`v17=0.10<1.0` → RNG 非确定。**只把 1/1 当既有政策的确定性替代分支**：
+    /// `(1×3000×0.70)×(0.50+1)×1.0=3150`；同式反向对照 0/1→315、1/0→2100、0/0→210。
+    /// 不声称 3150 是原版必然，也不把 3000/3150 混为同一个数。
+    #[test]
+    fn we821_damage_vs_mu201_substituted_1_1_branch_is_3150() {
+        use super::super::weapon_shot::{damage_4751e0_int, raw_4751e0_with, v53_coeff};
+        let (src, tgt) = pi1500_mu201_coeffs();
+        let v17 = src.a968 + src.a960 + src.sp_ratio_a564;
+        assert!((v17 - 0.10).abs() < 1e-6, "PI1500 v17=0.10，实际 {v17}");
+        assert!(v17 < 1.0, "v17<1.0 → E+68/E+72 非确定，不得当确定 1/1");
+        let v53 = v53_coeff(1.0, tgt.t952, None).expect("T+952=1.0 → v53 恒 1.0");
+        let raw = raw_4751e0_with(1, 1, WE821.power, &src, &tgt, v53);
+        assert!((raw - 3150.0).abs() < 1e-3, "1/1 替代分支 raw 应≈3150，实际 {raw}");
+        assert_eq!(damage_4751e0_int(raw), 3150, "1/1 替代分支 dmg=3150/发");
+        assert_eq!(WE821.power, 3000.0, "表值威力仍是 3000；3150 来自同一公式的系数乘区");
+        let raw_01 = raw_4751e0_with(0, 1, WE821.power, &src, &tgt, v53);
+        assert_eq!(damage_4751e0_int(raw_01), 315, "E+68=0 折价支 dmg=315");
+        let raw_10 = raw_4751e0_with(1, 0, WE821.power, &src, &tgt, v53);
+        assert_eq!(damage_4751e0_int(raw_10), 2100, "E+72=0 不计 A+964 支 dmg=2100");
+        let raw_00 = raw_4751e0_with(0, 0, WE821.power, &src, &tgt, v53);
+        assert_eq!(damage_4751e0_int(raw_00), 210, "0/0 支 dmg=210（3150 不是必然）");
+        eprintln!(
+            "[WE821-DMG] v17={v17} raw(1/1)={raw} dmg(1/1)=3150 dmg(0/1)=315 dmg(1/0)=2100 dmg(0/0)=210"
+        );
+    }
+
+    /// docs/271 §4.2 + docs/275：完整纯模块垂直切片 —— `ProfileFireControl(WE821)` 两管错峰实发
+    /// → `We821Missiles::spawn_from_candidate`（事件取 WE821 profile）→ 制导飞行 → 线段-球命中
+    /// → 同一 4751E0 公式。PI1500 的 1/1 是显式替代分支：每发 3150，两发实扣 6300，
+    /// MU201 HP 30000→23700；不重复扣血。
+    ///
+    /// 纯模块夹具：MU201 真实包围半径 166.476，球心在 [0,0,4000] 的弹道直线上；不是实机世界矩阵。
+    #[test]
+    fn we821_profile_fire_to_mu201_hits_for_3150_each_substituted() {
+        use super::super::weapon_shot::{
+            DamageGate, ShotEnd, ShotTargetState, TargetSphere, We821Missiles,
+            WE821_INITIAL_SPEED,
+        };
+        let (src, tgt) = pi1500_mu201_coeffs();
+        let dt = 1.0 / 60.0;
+        // 目标放在最小射程端点 2000：两枚导弹在 5s 冷却后的第二波之前命中，
+        // 让本测试只观察同一轮的两管（barrel 0→1），不混入第二波。
+        let inputs = we821_inputs([0.0, 0.0, 2000.0], 1000);
+        let mut fc = ProfileFireControl::from_profile(WE821_SLOT, WE821);
+        fc.preheat = 0.099; // 首帧预热到点，便于 1200 帧窗口内跑完整弹道
+        let mut sys = We821Missiles::default();
+        let tp = [0.0, 0.0, 2000.0];
+        let rot_id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut target = ShotTargetState {
+            alive: true,
+            sphere: TargetSphere { center: tp, radius: 166.476 },
+            hp: 30000,
+            max_hp: 30000,
+        };
+        let gate = DamageGate { ctx_8852: 0, target_1440: 0x20, target_1180: 0 };
+        let mut spawned_barrels: Vec<usize> = Vec::new();
+        let mut spawned_frames: Vec<u64> = Vec::new();
+        let mut fuel_spent = 0i64;
+        let mut hit_events = 0usize;
+        for frame in 1..=1200u64 {
+            // 先推进旧弹，再跑火控/生成新弹：新弹 age=0 当 tick 不前进（同 scene 顺序）。
+            let hits = sys.advance(dt, frame, 1, &mut target, tp, rot_id, &gate, None);
+            hit_events += hits.len();
+            let tick = fc.tick(&inputs, dt);
+            assert!(tick.rng_nondeterministic, "PI1500 v17=0.10<1.0：全程必须标 RNG 非确定");
+            fuel_spent += tick.ammo_fuel_spent;
+            for c in tick.candidates.iter().filter(|c| c.fired) {
+                assert_eq!((c.e68, c.e72), (1, 1), "仅验证显式替代分支的 1/1");
+                assert!(!c.rng_flags_certain && c.rng_substituted, "必须标为替代");
+                assert!((tick.cooldown_after - 5.0).abs() < 1e-6, "成功发弹写 5s 冷却");
+                let id = sys
+                    .spawn_from_candidate(c, frame, &src, &tgt, c.barrel as u16, 166.476)
+                    .expect("fired 候选必须生成 WE821 导弹");
+                assert_eq!(id, sys.spawned - 1, "弹体 id 连续");
+                spawned_barrels.push(c.barrel);
+                spawned_frames.push(frame);
+            }
+            if sys.hits >= 2 {
+                break;
+            }
+        }
+        assert_eq!(sys.spawned, 2, "两管各一发");
+        assert_eq!(spawned_barrels, vec![0, 1], "按 barrel 0→1 错峰实发");
+        assert_eq!(hit_events, 2, "两发各命中一次");
+        assert_eq!(sys.hits, 2);
+        assert_eq!(sys.hits_hp_applied, 2);
+        assert_eq!(sys.hits_gate_closed, 0);
+        assert_eq!(fuel_spent, 2, "两发共扣 2 燃料（每发 1）");
+        assert_eq!(sys.hit_formula_damage_total, 6300, "2×3150 公式伤害");
+        assert_eq!(sys.hit_damage_total, 6300, "HP 实扣 6300");
+        assert_eq!(target.hp, 23700, "MU201 30000→23700");
+        assert!(target.alive, "两发未击毁");
+        assert_eq!(sys.expired_max_age, 0);
+        assert_eq!(sys.expired_target_dead, 0);
+        assert!(sys.missiles.iter().all(|m| !m.active && m.end == ShotEnd::Hit), "两弹均以 Hit 结束");
+        let h0 = sys.hit_log[0].clone();
+        let h1 = sys.hit_log[1].clone();
+        assert_eq!((h0.hp_before, h0.hp_after), (30000, 26850));
+        assert_eq!((h1.hp_before, h1.hp_after), (26850, 23700));
+        for (i, h) in [&h0, &h1].iter().enumerate() {
+            assert_eq!(h.dmg, 3150, "hit[{i}] 1/1 替代分支 dmg=3150");
+            assert!((h.raw - 3150.0).abs() < 1e-3, "hit[{i}] raw={}", h.raw);
+            assert_eq!((h.e68, h.e72), (1, 1), "hit[{i}] 替代分支 1/1");
+            assert_eq!(h.power, 3000.0, "hit[{i}] 公式输入仍是表值 3000");
+            assert!(h.hp_applied && h.gate_open && !h.killed, "hit[{i}]");
+            assert!(h.age < WE821.lead_max, "hit[{i}] 命中前于 20s 寿命：age={}", h.age);
+            assert!(h.speed >= 300.0 - 1e-4 && h.speed <= 600.0 + 1e-4, "hit[{i}] speed={}", h.speed);
+        }
+        for (i, m) in sys.missiles.iter().enumerate() {
+            assert!(m.speed > 0.0, "missile[{i}] 已推进");
+            assert_eq!(m.spawn_pos, [0.0; 3], "missile[{i}] 出生在 muzzlePos");
+            assert_eq!(m.event.weapon_type, WE821_TYPE_CODE, "missile[{i}] E+0 透传未证推断码");
+            assert_eq!(m.event.class_mask, 0x0C, "missile[{i}] E+4 = mask");
+            assert_eq!(m.event.power, 3000.0, "missile[{i}] E+8 = WE821 #14");
+            assert_eq!(m.event.fuel_cost, 1, "missile[{i}] E+16");
+            assert_eq!(m.event.speed, WE821_INITIAL_SPEED, "missile[{i}] E+20 = 300 初速");
+            assert_eq!(m.event.max_age, 20.0, "missile[{i}] E+48 = 20s 寿命");
+            assert_eq!(m.event.range, 4000.0, "missile[{i}] E+136 = max range");
+            assert_eq!(m.event.hit_ceffect, "SLG_EFFECT_HIT_LargeExplosion000");
+            assert_eq!(m.event.hit_se, "SLGSE_hit03_");
+            assert_eq!(m.dir, we202_norm_public(m.dir), "missile[{i}] dir 保持单位向量");
+        }
+        // 命中后再推进：不得二次扣血。
+        let again = sys.advance(dt, 1201, 1, &mut target, tp, rot_id, &gate, None);
+        assert!(again.is_empty());
+        assert_eq!(sys.hits, 2);
+        assert_eq!(target.hp, 23700);
+        eprintln!(
+            "[WE821-HIT] spawned={} hits={} hp_applied={} formula_total={} hp_total={} mu201_hp={} raws=[{},{}] dmg=[{},{}] spawned_frames={:?} hit_ages=[{},{}] speed_at_hit=[{},{}] rng_substituted=true",
+            sys.spawned,
+            sys.hits,
+            sys.hits_hp_applied,
+            sys.hit_formula_damage_total,
+            sys.hit_damage_total,
+            target.hp,
+            h0.raw,
+            h1.raw,
+            h0.dmg,
+            h1.dmg,
+            spawned_frames,
+            h0.age,
+            h1.age,
+            h0.speed,
+            h1.speed
+        );
+    }
+
+    fn we202_norm_public(v: [f32; 3]) -> [f32; 3] {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if l > 1e-20 { [v[0] / l, v[1] / l, v[2] / l] } else { v }
     }
 }
