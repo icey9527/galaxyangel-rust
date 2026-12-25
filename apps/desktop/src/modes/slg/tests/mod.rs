@@ -4902,6 +4902,13 @@ fn preview_finish_returns_to_m1_wait_and_confirm_advances_like_untouched_baselin
     let Some(mut baseline) = start_real(0x0111) else {
         return;
     };
+    // docs/258：真机默认局首帧就带真实 3D；headless 的 `SlgScene::start` 是 `real3d=None`，
+    // 而按 M 装载预览会 `ensure_real3d` 惰性加载 3D。若不补齐，基线（无 3D → 建不了 WE670 还击）
+    // 与返回后的场景（有 3D → WE670 真的还击并扣 MU101 345×2）会因 headless 夹具差异而不等。
+    // 给基线也挂上同一份真实 3D → 两边都跑完整「0x1002 + WE670 双向交火」再比，断言更强。
+    if !baseline.attach_real3d_for_test(0x0111) {
+        return;
+    }
     baseline.handle(InputEvent::Confirm);
     let (base_outcome, base_frames) = run_until_outcome(&mut baseline, 5000);
     assert_eq!(base_outcome, Some(SlgOutcome::Advance), "默认 0x0111 基线应到 Advance");
@@ -4924,6 +4931,9 @@ fn preview_finish_returns_to_m1_wait_and_confirm_advances_like_untouched_baselin
     let Some(mut scene) = start_real(0x0111) else {
         return;
     };
+    if !scene.attach_real3d_for_test(0x0111) {
+        return;
+    }
     let initial_units = units_fingerprint(&scene);
     let initial_timer = scene.timer_remaining();
     let initial_elapsed = scene.battle_elapsed();
@@ -5007,6 +5017,10 @@ fn preview_can_be_cancelled_mid_fight_timer_frozen_and_m1_still_matches_baseline
     let Some(mut baseline) = start_real(0x0111) else {
         return;
     };
+    // docs/258：同上 —— 基线也挂真实 3D（真机首帧即有 3D），两边都含 WE670 还击再比对。
+    if !baseline.attach_real3d_for_test(0x0111) {
+        return;
+    }
     baseline.handle(InputEvent::Confirm);
     let (base_outcome, base_frames) = run_until_outcome(&mut baseline, 5000);
     let base_vw = baseline.victory_write().cloned();
@@ -5015,6 +5029,9 @@ fn preview_can_be_cancelled_mid_fight_timer_frozen_and_m1_still_matches_baseline
     let Some(mut scene) = start_real(0x0111) else {
         return;
     };
+    if !scene.attach_real3d_for_test(0x0111) {
+        return;
+    }
     let initial_units = units_fingerprint(&scene);
     let initial_timer = scene.timer_remaining();
     scene.handle(InputEvent::SlgKey(0x4D));
@@ -6332,4 +6349,134 @@ fn m1_real_0121_default_route_mu102_real_beam_kills_mu209() {
     assert_eq!(scene.unit("MU209").unwrap().hp, 0);
     assert!(!scene.unit("MU209").unwrap().alive);
     println!("[0121-real] outcome=Result code=1 frames={frames} MU209 drop@f={drop_frame} 10000→0");
+}
+// ============================================================================
+// docs/258：默认局 WE670 还击（仅 0x0111）+ standoff 2500 + 火控门
+// ============================================================================
+
+/// docs/258：WE670 还击与 standoff 都是 **per-payload** 门：
+/// * 只有 `0x0111` 有 `(shooter=MU201, mover=MU101)` 的 WE670 还击；
+/// * `0x0121` 的 `M1_REAL_WE670_PAIRS` / `m1_real_standoff_for_payload` 都必须 `None`
+///   （0121 保持 docs/257 的 2983 帧 / 3991.3 冻结 / 零 WE670 事件，逐字节不变）。
+#[cfg(feature = "slg-real")]
+#[test]
+fn m1_real_we670_and_standoff_are_per_payload_only_0111() {
+    use super::scene::{
+        m1_real_ids_for_payload, m1_real_standoff_for_payload, m1_real_we670_for_payload,
+        M1_REAL_WE670_PAIRS,
+    };
+    assert_eq!(
+        M1_REAL_WE670_PAIRS,
+        &[(0x0111u16, "MU201", "MU101")],
+        "docs/258：只有 0111 的 MU201 槽0 WE670 还击 MU101"
+    );
+    assert_eq!(m1_real_we670_for_payload(0x0111), Some(("MU201", "MU101")));
+    for p in [0x0121u16, 0x0000, 0x0110, 0x0112, 0x0120, 0x0122, 0x0211, 0xFFFF] {
+        assert_eq!(m1_real_we670_for_payload(p), None, "payload 0x{p:04X} 不得开 WE670 还击");
+    }
+    // 表一致性：0111 的 WE670 shooter/mover 必须恰好是真实对 (owner=MU101, target=MU201) 的反向。
+    let (owner, target) = m1_real_ids_for_payload(0x0111).unwrap();
+    let (shooter, mover) = m1_real_we670_for_payload(0x0111).unwrap();
+    assert_eq!((owner, target), (mover, shooter), "shooter/mover 与真实对互为反向");
+    assert_eq!(m1_real_standoff_for_payload(0x0111), Some(2500.0), "0111 standoff=2500");
+    assert_eq!(m1_real_standoff_for_payload(0x0121), None, "0121 standoff 不变（进距离门即停）");
+    for p in [0x0000u16, 0x0110, 0x0112, 0x0120, 0x0122, 0xFFFF] {
+        assert_eq!(m1_real_standoff_for_payload(p), None, "payload 0x{p:04X} 无 standoff");
+    }
+}
+
+/// docs/258：默认可玩流程 0x0111 真的发生 **双向交火**：
+/// * MU201 槽0 WE670 建态（真实骨架/包围球/系数，raw=345）；
+/// * 火控门在 MU101 进入可命中几何后才打开（muzzle 到真实包围球表面 ≤ WE670 真实 max_range 4000）；
+/// * 9 发实弹（3 轮 × 3 管，2.0s 冷却）、至少 1 发线段-球命中 → `4751E0` 真值 345/发 **真的扣在
+///   `M1Unit.hp`**（MU101 HP 严格下降，且每次下降恰 345、与 `[SLG-WE670 ... HIT]` 的 hpApplied=true 同帧）；
+/// * MU201 仍被 MU101 的真实 0x1002 槽 1 击毁、`Advance` 不变、MU101 存活。
+///
+/// 不钉具体命中数（headless 用 1/60 固定步长，真机是 ~1/110 实时步长 → 弹道相位略异）；
+/// 钉的是「一定有命中、一定真扣血、每次恰 345、不靠占位」这些不随相位变化的性质。
+#[cfg(all(feature = "slg-real", feature = "debug-tools"))]
+#[test]
+fn m1_real_0111_we670_default_return_fire_hits_and_applies_hp() {
+    let Some(mut scene) = start_real(0x0111) else { return; };
+    if !scene.attach_real3d_for_test(0x0111) {
+        return; // headless 环境读不到真实 3D 资产 → 与其它依赖真实资产的测试同型跳过
+    }
+    scene.issue_all_attack();
+    let mut frames = 0u32;
+    let mut outcome = None;
+    let mut prev = scene.unit("MU101").unwrap().hp;
+    let mut hp_after_drop: Vec<i64> = Vec::new();
+    // `scene.logs()` 是 7 行环形缓冲 → 早期事件（setup/火控门）与各 tick 的 HIT/击毁必须逐 tick 抓。
+    let (mut seen_setup, mut seen_gate, mut seen_hit, mut seen_hp_applied) = (false, false, false, false);
+    let (mut seen_beam_kill, mut seen_mu101_killed) = (false, false);
+    while frames < 2400 && scene.busy() {
+        scene.tick(1.0 / 60.0);
+        frames += 1;
+        {
+            let l = scene.logs().join("\n");
+            if l.contains("[SLG-WE670] setup（默认可玩流程真实对）") {
+                seen_setup = true;
+            }
+            if l.contains("火控门打开") {
+                seen_gate = true;
+            }
+            if l.contains(" HIT] shot=") {
+                seen_hit = true;
+            }
+            if l.contains("hpApplied=true") {
+                seen_hp_applied = true;
+            }
+            if l.contains("光束槽1击毁 MU201") {
+                seen_beam_kill = true;
+            }
+            if l.contains("击毁 MU101") {
+                seen_mu101_killed = true;
+            }
+        }
+        let hp = scene.unit("MU101").unwrap().hp;
+        if hp != prev {
+            // headless 固定 1/60 步长下两发命中可能落在同一 tick（真机 ~1/110 分两 tick）；
+            // 所以按「这一 tick 的掉血必是 345 的整数倍」钉，总数与 [HIT] 条数逐一核对。
+            let d = prev - hp;
+            assert!(d > 0 && d % 345 == 0, "WE670 命中只扣 4751E0 真值 345 的整数倍（实测 {prev}→{hp}，Δ={d}）");
+            hp_after_drop.push(hp);
+            prev = hp;
+        }
+        if !scene.busy() {
+            outcome = scene.take_outcome();
+        }
+    }
+    assert!(seen_setup, "WE670 应在默认局建态（[SLG-WE670] setup 行）");
+    assert!(seen_gate, "火控门应打开（muzzle→MU101 包围球表面 ≤ WE670 真值 max_range）");
+    assert!(seen_hit, "应有 [SLG-WE670 ... HIT] 行");
+    assert!(seen_hp_applied, "命中行必须写 hpApplied=true（真扣血）");
+    let (spawned, hits, hits_hp_applied, hit_damage_total) =
+        scene.m1_real_we670_stats().expect("0111 默认局必须已建 WE670 还击态");
+    let fires = spawned;
+    assert_eq!(fires, 9, "3 轮 × 3 管 = 9 发（25.1/27.1/29.1s 各一轮；实测 {fires}）");
+    assert!(hits >= 1, "WE670 实弹必须至少命中 1 发（实测 {hits}）");
+    assert_eq!(hits_hp_applied, hits, "每一发 [HIT] 都必须真的扣血（hpApplied == hits）");
+    assert_eq!(hit_damage_total, hits as i64 * 345, "HP 实扣总量必须 == 命中数 × 345");
+    assert!(!hp_after_drop.is_empty(), "MU101 HP 必须真的下降过");
+    assert_eq!(
+        5000 - scene.unit("MU101").unwrap().hp,
+        hit_damage_total,
+        "MU101 的 M1Unit.hp 掉血总量必须 == WE670 的 hit_damage_total（hits={hits}，drops={hp_after_drop:?}）"
+    );
+    assert!(scene.unit("MU101").unwrap().hp < 5000, "MU101 真的掉血（hc={}）", scene.unit("MU101").unwrap().hp);
+    assert!(scene.unit("MU101").unwrap().alive, "MU101 仍存活（345×命中数 << 5000）");
+    // MU101 掉的血不是占位打的：全程不得出现「击毁 MU101」；0x1002 仍在打 MU201。
+    assert!(!seen_mu101_killed, "MU101 不得被占位击毁");
+    assert!(!scene.unit("MU201").unwrap().alive, "MU201 仍被真实 0x1002 击毁（结局不变）");
+    assert!(seen_beam_kill, "MU201 仍由真实 0x1002 槽1击毁");
+    assert_eq!(outcome, Some(SlgOutcome::Advance), "结局仍 Advance（code=1）");
+    assert_eq!(scene.last_code(), Some(1));
+    let snap = scene.m1_real_approach_snapshot().expect("0111 真实接近态已建立");
+    assert!(snap.stopped, "MU101 到达 standoff 2500 后冻结");
+    assert!((snap.dist - 2497.1).abs() < 3.0, "冻结距离应贴着 2500（实测 {}）", snap.dist);
+    assert!(frames < 2400, "默认预算内完成（实测 {frames} 帧）");
+    println!(
+        "[0111-we670] frames={frames} fires={fires} hits={hits} MU101 hp drops={hp_after_drop:?} final_hp={} dist={:.1}",
+        scene.unit("MU101").unwrap().hp, snap.dist
+    );
 }

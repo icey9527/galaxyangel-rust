@@ -161,7 +161,7 @@ def main() -> int:
     # docs/202：默认局 mid（AW4/6）槽0..2 低血/阵亡 → _2 红；verdict（AW3/6）槽0..2 红、槽3..5 蓝。
     # docs/254 起：MU101 会机动并开火，战斗 13.51s → 29.32s，故 mid/verdict 必然变（口径变更）。
     expect_hash(h, "slg_0111_03_mid.png", "C195789FE8361E55")
-    expect_hash(h, "slg_0111_04_verdict.png", "02A0DFC57496F0A6")
+    expect_hash(h, "slg_0111_04_verdict.png", "EDC8BC7EB2E41062")
 
     # ---------- 3) 0121 result ----------
     print("\n[3/3] 0121 result 回归")

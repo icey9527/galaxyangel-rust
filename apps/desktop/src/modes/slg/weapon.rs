@@ -834,6 +834,10 @@ pub(crate) struct WeaponTarget {
 pub(crate) enum FireReject {
     /// `unit+548 < weapon+180`：燃料不足，原版清理并 return（不写冷却/不生成弹）。
     InsufficientFuel,
+    /// docs/258：默认局 WE670 的**火控门**（`ProfileTickInputs.fire_gate_closed`）——
+    /// 目标尚未进入可命中几何，本 tick 不提交发弹（不扣燃料、不写冷却、不生成弹体）；
+    /// 预热/冷却/瞄准/转塔照常。所有既有调用点 `fire_gate_closed=false` → 不出现。
+    FireGate,
     /// `478A80` 的 RNG 分支需要原版随机表而本子集未建模（v17<1.0 的 owner 才会到）。
     RngBranchUnmodeled,
 }
@@ -842,6 +846,7 @@ impl FireReject {
     pub(crate) fn label(self) -> &'static str {
         match self {
             FireReject::InsufficientFuel => "fuel",
+            FireReject::FireGate => "fire-gate",
             FireReject::RngBranchUnmodeled => "rng-branch-unmodeled",
         }
     }
@@ -1384,6 +1389,8 @@ impl WeaponStats {
                 } else {
                     match c.fire_reject {
                         Some(FireReject::InsufficientFuel) => self.rejected_fuel += 1,
+                        // docs/258：默认局火控门拒发（preview/既有路线 `fire_gate_closed=false` 不出现）。
+                        Some(FireReject::FireGate) => {}
                         Some(FireReject::RngBranchUnmodeled) => {}
                         None => {}
                     }
@@ -1445,6 +1452,11 @@ pub(crate) struct ProfileTickInputs {
     pub special_weapon64: bool,
     /// `unit+548` 当前燃料。
     pub fuel: i64,
+    /// docs/258：默认局 WE670 的**火控门**输入（默认局 `fire_gate=true` 时由 scene 填）。
+    /// 门关 → 478A80 的发弹提交被拒（`FireReject::FireGate`：不扣燃料、不写冷却、不生成弹体）；
+    /// 入口冷却递减 / 479090 瞄准 / 479560 转塔 / 预热门 / 479B50 候选求值**照常**（与原版同拍）。
+    /// 所有既有调用点恒 `false` → preview 逐字不变。
+    pub fire_gate_closed: bool,
     /// `478A80` 首抽门用的 `v17 = A+968 + A+960 + A+564`（PI2001 = 0.05）。
     pub owner_rng_threshold_sum: f32,
 }
@@ -1656,6 +1668,9 @@ impl ProfileFireControl {
                 if cand.would_fire {
                     if fuel < self.profile.fuel_cost {
                         cand.fire_reject = Some(FireReject::InsufficientFuel);
+                    } else if inp.fire_gate_closed {
+                        // docs/258：火控门关 → 不提交 478A80 的发弹（不扣燃料/不写冷却/不生成弹体）。
+                        cand.fire_reject = Some(FireReject::FireGate);
                     } else {
                         // 478A80：扣 `+180` 燃料、写 `+324=+168` 冷却、生成弹体。
                         fuel -= self.profile.fuel_cost;
@@ -2146,6 +2161,7 @@ mod tests {
             paused_452: false,
             special_weapon64: false,
             fuel: 30000,
+            fire_gate_closed: false,
             owner_rng_threshold_sum: 0.05, // PI2001 真值 v17
         }
     }
@@ -3449,6 +3465,7 @@ mod we202_tests {
             paused_452: false,
             special_weapon64: false,
             fuel: 30000,
+            fire_gate_closed: false,
             owner_rng_threshold_sum: 0.05, // PI2001 v17
         };
         let mut class_blocked = 0u64;
