@@ -407,6 +407,103 @@ pub(crate) const WE810: WeaponProfile = WeaponProfile {
 };
 
 // ---------------------------------------------------------------------------
+// docs/271 §1.1/§1.2/§1.3/§1.4/§2.2/§3.1–§3.4：AW 真实武器 **WE400**（独立垂直切片）
+// ---------------------------------------------------------------------------
+//
+// 真值来源：`Wepon1.idx` WE400、`Unit_AW1.idx` UN1004 槽0、`ou05A_frame.x`（docs/271 只读
+// 侦察；Round120 又用 `_tmp/round120_we400_probe.py` 只读复核了表值）。本 profile **只供独立
+// 火控/即时命中单测**；没有接默认局、没有改 `M1_REAL_AW_WEAPONS`。
+//
+// **未证项**：`weapon+64` 类型字 0x0400 只是由 `WE###→0x0###` 命名规律推出，没有运行时打印
+// 确认（docs/271 §1.1/§7.2）。这里为填事件 `E+0` 暂用该推断值，单测**不把它当真值断言**。
+//
+// **WE400 不是 0x1002 光束**：它是普通武器链的零弹速 CShot（`+184=0`、`+188=0`）。
+// `4748C0` P L80248–80249 / L80350–80356：`CShot+448=0`、`CShot+452=0`，并把 `E+128`
+// （`max_range × dirSpread`）复制到 `CShot+488..496`；`4751E0` P L81236–81248 的零速支用
+// `sub_431650(CShot+500, CShot+500+CShot+488, target+88, target+88[+48]×0.5)` 做**有限线段-
+// 球**判交，命中后仅首次（`CShot+528==0`）按 `4751E0` 结算。没有 0x1002 的 SP/持续窗口。
+//
+// **伤害 2000 vs 2400**：`power` 只是公式的 `W+172=2000`。PI1004 零成长
+// `v17=A+968+A+960+A+564=0+0.10+1.0=1.10≥1.0` → `E+68=E+72=1` 确定；对 MU201
+// `(2.0×2000×0.40)×(0.50+1.0)×1.0 = 2400`。测试走同一 `raw_4751e0_with`，不写死常量当公式。
+
+/// UN1004（MU102）槽0（`Unit_AW1.idx` #190=6，槽0 = WE400）。
+pub(crate) const WE400_SLOT: usize = 0;
+/// `weapon+64` 暂用推断值 0x0400（**未运行时确认**；见上方说明）。
+pub(crate) const WE400_TYPE_CODE: u16 = 0x0400;
+/// `weapon+56` 管数 = 1（UN1004 槽0 #309=1）。
+pub(crate) const WE400_BARREL_COUNT: usize = 1;
+/// `weapon+52` 逐管错峰秒 = UN1004 槽0 `#306=0`。
+pub(crate) const WE400_STAGGER: f32 = 0.0;
+/// `weapon+168` 成功发弹后的冷却秒 = `Wepon1.idx` WE400 `#13=3`。
+pub(crate) const WE400_COOLDOWN: f32 = 3.0;
+/// `weapon+172` 威力 = WE400 `#14=2000`（公式输入；PI1004 对 MU201 标称 2400）。
+pub(crate) const WE400_POWER: f32 = 2000.0;
+/// `weapon+180` 每发燃料 = WE400 `#16=50`。
+pub(crate) const WE400_FUEL_COST: i64 = 50;
+/// `weapon+184` 弹速 = WE400 `#17=0`（零弹速 → 4751E0 即时线段命中支）。
+pub(crate) const WE400_BULLET_SPEED: f32 = 0.0;
+/// `weapon+216` 提前量上界/寿命 = WE400 `#19=1.0` 秒。
+pub(crate) const WE400_LEAD_MAX: f32 = 1.0;
+/// `weapon+152` 瞄准容差 = WE400 `#10=2°`。
+pub(crate) const WE400_AIM_TOLERANCE_RAD: f32 = 0.034_906_585;
+/// `weapon+156` 散布半角 = WE400 `#30=1°`。
+pub(crate) const WE400_SPREAD_HALF_RAD: f32 = 0.017_453_292;
+/// `weapon+160` 最大射程 = WE400 `#11=5000`。
+pub(crate) const WE400_MAX_RANGE: f32 = 5000.0;
+/// `weapon+164` 最小射程 = WE400 `#12=3500`。
+pub(crate) const WE400_MIN_RANGE: f32 = 3500.0;
+/// `weapon+148` 兵种掩码 = WE400 `#100/#101 = CL11/CL12` → 4|8 = 0x0C。
+pub(crate) const WE400_CLASS_MASK: u32 = 0x0C;
+/// UN1004 槽0 `#301..#304 = 0,0,0,0` → `weapon+24=0`（479560 立即返回，不转炮塔）。
+pub(crate) const WE400_TURRET_RATE: f32 = 0.0;
+/// MU102（UN1004）真实骨架（`ou05A.mox [Mesh] #Frame` = `ou05A_frame.x`）。
+pub(crate) const WE400_UNIT_SKELETON: &str = "ou05A_frame.x";
+/// UN1004 槽0 炮塔帧名（docs/271 §1.2/§1.3）。
+pub(crate) const WE400_TURRET_FRAME: &str = "ou05_Turret_01";
+/// UN1004 槽0 单管 muzzle 帧名（`muzzle01_1`）。
+pub(crate) const WE400_MUZZLE_FRAMES: [&str; 1] = ["muzzle01_1"];
+/// WE400 `#50` 枪口 CEffect 符号（docs/271 §1.4；本轮只读复核）。
+pub(crate) const WE400_MUZZLE_CEFFECT: &str = "SLG_EFFECT_MUZZLE_SmallLaser000";
+/// WE400 `#52` 命中 CEffect 符号（docs/271 §1.4；本轮只读复核）。
+pub(crate) const WE400_HIT_CEFFECT: &str = "SLG_EFFECT_HIT_SmallBeam000";
+/// WE400 `#8` 开火 SE 符号（docs/271 §1.4；本轮只读复核）。
+pub(crate) const WE400_FIRE_SE_SYMBOL: &str = "SLGSE_fire19_";
+/// WE400 `#9` 命中 SE 符号（docs/271 §1.4；本轮只读复核）。
+pub(crate) const WE400_HIT_SE_SYMBOL: &str = "SLGSE_hit01_";
+
+/// UN1004（MU102）槽0 真实武器 **WE400 大口径光束炮**：单管 / 无错峰 / 冷却 3.0s / 威力 2000 /
+/// 燃料 50/发 / 弹速 0（零速即时线段命中）/ 提前量上界 1.0s / 容差 2° / 散布 1° /
+/// 射程 [3500,5000] / mask 0x0C / 炮塔不转（`+24=0`）/ `+188=0`。
+///
+/// 仅用于独立垂直切片：`ProfileFireControl` + `WeaponShots` 的零速支，不接默认局。
+pub(crate) const WE400: WeaponProfile = WeaponProfile {
+    code: WE400_TYPE_CODE,
+    barrel_count: WE400_BARREL_COUNT,
+    stagger: WE400_STAGGER,
+    cooldown: WE400_COOLDOWN,
+    power: WE400_POWER,
+    fuel_cost: WE400_FUEL_COST,
+    bullet_speed: WE400_BULLET_SPEED,
+    lead_max: WE400_LEAD_MAX,
+    tolerance_rad: WE400_AIM_TOLERANCE_RAD,
+    spread_rad: WE400_SPREAD_HALF_RAD,
+    max_range: WE400_MAX_RANGE,
+    min_range: WE400_MIN_RANGE,
+    class_mask: WE400_CLASS_MASK,
+    turn_rate: 0.0,
+    turret_rate: WE400_TURRET_RATE,
+    turret_yaw_limit: 0.0,
+    turret_pitch_hi: 0.0,
+    turret_pitch_lo: 0.0,
+    missile_like: false,
+    muzzle_ceffect: WE400_MUZZLE_CEFFECT,
+    fire_se: WE400_FIRE_SE_SYMBOL,
+    hit_ceffect: WE400_HIT_CEFFECT,
+    hit_se: WE400_HIT_SE_SYMBOL,
+};
+
+// ---------------------------------------------------------------------------
 // docs/248：MU201 槽3 真实武器 **WE672**（`反舰导弹`）真值 —— **只做常量 + 只读 gate，不接火控**
 // ---------------------------------------------------------------------------
 //
@@ -1783,13 +1880,30 @@ impl ProfileFireControl {
         self.cooldown = WeaponFireControl::decay_cooldown(self.cooldown, dt);
         let cooldown_after_decay = self.cooldown;
 
-        // 479090 瞄准点：WE670 `+188=0`（非导弹）、`+184=1500 ≥ 1e-4` → **同一段 10 次二分**。
-        let (aim, lead_time) = if self.profile.missile_like || self.profile.turn_rate > WE200_EPS {
-            // 非提前量分支（WE202/WV 类）：本 profile 不覆盖，按 target.pos 直瞄并记录。
+        // 479090 瞄准点（P L83179–83212）：`+188>eps || +184<eps` 进非二分分支。
+        //   `+184≥eps`（导弹/极慢弹）→ aim = target.pos；
+        //   `+184<eps`（WE400 零弹速）→ aim = target.pos + (+216×0.5×target.speed)×target.forward。
+        // 只有 `+188≤eps && +184≥eps`（WE670/WE100/WE810 普通高速弹）才走 10 次二分。
+        // 旧实现对零弹速错误地进入 solve_lead_aim(speed=0)；这里按伪 C 显式补零速支，
+        // 既有高速弹 profile 的条件与结果逐位不变。
+        let (aim, lead_time) = if self.profile.missile_like
+            || self.profile.turn_rate > WE200_EPS
+            || self.profile.bullet_speed < WE200_EPS
+        {
             if self.profile.bullet_speed >= WE200_EPS {
+                // 非提前量分支（WE202/WV 类）：按 target.pos 直瞄并记录。
                 (inp.target.pos, 0.0)
             } else {
-                (inp.target.pos, 0.0)
+                // 零速支简单提前（P L83201–83210）：v13 = +216×0.5×target.speed。
+                let lead = self.profile.lead_max * 0.5 * inp.target.speed;
+                (
+                    [
+                        inp.target.pos[0] + inp.target.forward[0] * lead,
+                        inp.target.pos[1] + inp.target.forward[1] * lead,
+                        inp.target.pos[2] + inp.target.forward[2] * lead,
+                    ],
+                    0.0,
+                )
             }
         } else {
             solve_lead_aim(
@@ -4572,5 +4686,493 @@ mod we810_tests {
         // WE810 的命中 SE 与 WE200/WE670 同为 SLGSE_hit05_（docs/271 §1.4 注）；这里只断言符号串。
         assert_eq!(e.hit_se, WE200_EVENT_HIT_SE);
         assert_eq!((e.e68, e.e72), (1, 1), "候选带的是确定性替代 1/1 分支");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// docs/274：WE400 独立垂直切片（零弹速即时命中；纯火控/几何 + 真资产单测；不接默认局）
+// ---------------------------------------------------------------------------
+//
+// 证据边界（先读再改）：
+//   * 参数全部来自 docs/271 §1.1（Wepon1.idx WE400）/§1.2（UN1004 槽0）/§1.3/§1.4；
+//     Round120 用 `_tmp/round120_we400_probe.py` 只读复核，未调任何数值。
+//   * `code=0x0400` 是 docs/271 §7.2 的未证推断，单测**不断言它的真值**（只验 profile→event 透传）。
+//   * PI1004 `v17=1.10≥1.0` → E+68/E+72 必为 1/1；对 MU201 零成长标称 raw=2400（威力表值 2000）。
+//   * 零速命中：`zero_speed_cshot_hit` 只做 `sub_431650` 线段-球几何（有效半径 = 目标半径×0.5）；
+//     `WeaponShots::advance` 的零速支走同一 4751E0 伤害公式，命中后只结算一次。
+//   * 夹具的炮塔/枪口/目标球心是直线夹具几何；真资产只验 `ou05A_frame.x` 可解析 + 帧名/局部矩阵。
+
+#[cfg(test)]
+mod we400_tests {
+    use super::*;
+
+    fn pose(pos: [f32; 3], forward: [f32; 3], up: [f32; 3]) -> FramePose {
+        FramePose { pos, forward, up }
+    }
+
+    /// WE400 直线夹具：炮塔/单管 muzzle 在原点朝 +Z；目标 MU201 类码 CL11→位值 4，
+    /// 静止于 `target_pos`。`owner_rng_threshold_sum=1.10` 是 PI1004 的真值
+    /// （A+968=0 + A+960=0.10 + A+564=1.0）。
+    fn we400_inputs(target_pos: [f32; 3], fuel: i64) -> ProfileTickInputs {
+        ProfileTickInputs {
+            turret: pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            muzzles: vec![pose([0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0])],
+            target: WeaponTarget {
+                pos: target_pos,
+                speed: 0.0,
+                forward: [1.0, 0.0, 0.0],
+                class_selector: 17, // CL11（MU201 真值）→ 位值 4，与 WE400 mask 0x0C 相交
+                target_1192_positive: true,
+            },
+            owner_type: 0x1000, // AW 单位（不等于外层门排除的 0x1001/0x1005）
+            paused_448: false,
+            paused_452: false,
+            special_weapon64: false,
+            fuel,
+            fire_gate_closed: false,
+            owner_rng_threshold_sum: 1.10, // PI1004：a968 0 + a960 0.10 + A+564 1.0
+        }
+    }
+
+    /// PI1004（MU102）攻击系数 / MU201 受方系数（docs/271 §3.3；零成长新档真值）。
+    fn we400_mu201_coeffs() -> (
+        super::super::weapon_shot::We200SourceCoeffs,
+        super::super::weapon_shot::We200TargetCoeffs,
+    ) {
+        use super::super::weapon_shot::{We200SourceCoeffs, We200TargetCoeffs};
+        (
+            We200SourceCoeffs {
+                sp_ratio_a564: 1.0, // PI1004 #4=100 → SP ratio 1.0
+                a960: 0.10,         // PI1004 #5
+                a964: 0.50,         // PI1004 #6（原值，不合并）
+                a968: 0.0,          // PI1004 #7
+                attack_a988: 0.40,  // PI1004 #13=0.80 × #6=0.50（零成长）
+            },
+            We200TargetCoeffs {
+                sp_ratio_t564: 0.0, // MU201/PI2001 #4=0
+                armor_t948: 0,      // MU201 #133=0
+                defense_t980: 0.0,  // PI2001 #11=0
+                t952: 1.0,          // MU201 #134=1.00
+            },
+        )
+    }
+
+    /// docs/271 §1.1/§1.2/§1.3/§1.4：WE400 profile 逐字段等于真实表值。
+    ///
+    /// `code=0x0400` 是未证推断，**故意不在此真值断言里**；只验 profile 的 `code` 字段就是
+    /// 那个暂用常量，真值边界见 docs/274。
+    #[test]
+    fn we400_profile_matches_real_table() {
+        assert_eq!(WE400_SLOT, 0, "UN1004 槽0");
+        assert_eq!(WE400.barrel_count, 1, "UN1004 槽0 #309=1 管");
+        assert_eq!(WE400.stagger, 0.0, "UN1004 槽0 #306=0（单管无错峰）");
+        assert_eq!(WE400.cooldown, 3.0, "WE400 #13 冷却 3s");
+        assert_eq!(WE400.power, 2000.0, "WE400 #14 威力 2000（公式输入，不是最终伤害）");
+        assert_eq!(WE400.fuel_cost, 50, "WE400 #16 每发燃料 50");
+        assert_eq!(WE400.bullet_speed, 0.0, "WE400 #17 弹速 0 → 零弹速支");
+        assert_eq!(WE400.lead_max, 1.0, "WE400 #19 上界/寿命 1.0s");
+        assert!((WE400.tolerance_rad.to_degrees() - 2.0).abs() < 1e-4, "WE400 #10 容差 2°");
+        assert!((WE400.spread_rad.to_degrees() - 1.0).abs() < 1e-4, "WE400 #30 散布 1°");
+        assert_eq!(WE400.min_range, 3500.0, "WE400 #12 最小射程 3500");
+        assert_eq!(WE400.max_range, 5000.0, "WE400 #11 最大射程 5000");
+        assert_eq!(WE400.class_mask, 0x0C, "WE400 #100/#101=CL11/CL12 → 0x0C");
+        assert_eq!(class_selector_bit(17) & WE400.class_mask, 4, "CL11 → 4 ∈ 0x0C");
+        assert_eq!(class_selector_bit(18) & WE400.class_mask, 8, "CL12 → 8 ∈ 0x0C");
+        assert_eq!(class_selector_bit(2) & WE400.class_mask, 0, "CL02 不在 WE400 掩码内");
+        assert_eq!(WE400.turn_rate, 0.0, "WE400 #18=0（不是导弹转向）");
+        assert!(!WE400.missile_like, "WE400 不是导弹分支");
+        assert_eq!(WE400.turret_rate, 0.0, "UN1004 槽0 #301=0 → 479560 立即返回");
+        assert_eq!(
+            (WE400.turret_yaw_limit, WE400.turret_pitch_hi, WE400.turret_pitch_lo),
+            (0.0, 0.0, 0.0),
+            "UN1004 槽0 #302..#304 全 0"
+        );
+        assert_eq!(WE400_UNIT_SKELETON, "ou05A_frame.x", "UN1004 #20 骨架");
+        assert_eq!(WE400_TURRET_FRAME, "ou05_Turret_01", "UN1004 槽0 炮塔帧");
+        assert_eq!(WE400_MUZZLE_FRAMES, ["muzzle01_1"], "UN1004 槽0 单管 muzzle 帧");
+
+        assert_eq!(WE400.muzzle_ceffect, "SLG_EFFECT_MUZZLE_SmallLaser000", "WE400 #50");
+        assert_eq!(WE400.hit_ceffect, "SLG_EFFECT_HIT_SmallBeam000", "WE400 #52");
+        assert_eq!(WE400.fire_se, "SLGSE_fire19_", "WE400 #8");
+        assert_eq!(WE400.hit_se, "SLGSE_hit01_", "WE400 #9");
+        assert_eq!(WE400.muzzle_ceffect, WE400_MUZZLE_CEFFECT);
+        assert_eq!(WE400.hit_ceffect, WE400_HIT_CEFFECT);
+        assert_eq!(WE400.fire_se, WE400_FIRE_SE_SYMBOL);
+        assert_eq!(WE400.hit_se, WE400_HIT_SE_SYMBOL);
+        // 不能沿用 WE200/WE100 的 SmallShell/hit05；WE400 是 SmallBeam/hit01（符号级真值）。
+        assert_ne!(WE400.hit_ceffect, super::super::weapon_shot::WE200_EVENT_HIT_CEFFECT);
+        assert_ne!(WE400.hit_se, super::super::weapon_shot::WE200_EVENT_HIT_SE);
+        assert_eq!(WE400.code, WE400_TYPE_CODE, "暂用未证推断码，仅透传；不是表值断言");
+    }
+
+    /// docs/271 §1.3：真资产 `ou05A_frame.x` 必须能解析并含 `ou05_Turret_01` / `muzzle01_1`。
+    ///
+    /// docs/271 只做了 ASCII_FOUND；本轮 fmt-x 实解并打印局部矩阵（位置数值先观察，见 docs/274）。
+    #[test]
+    fn real_ou05a_frame_x_has_we400_turret_and_muzzle() {
+        let Ok(assets) = crate::assets_source::Assets::open_default() else {
+            eprintln!("跳过真资产测试：Assets::open_default 不可用");
+            return;
+        };
+        let bytes = match assets.read_path(WE400_UNIT_SKELETON) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("跳过真资产测试：读不到 {WE400_UNIT_SKELETON}：{e}");
+                return;
+            }
+        };
+        let sk = SkeletonFrames::from_x_bytes(&bytes).expect("ou05A_frame.x 应能被 fmt-x 解析");
+        let names: Vec<&str> = sk.names().collect();
+        for required in [WE400_TURRET_FRAME, WE400_MUZZLE_FRAMES[0]] {
+            assert!(names.iter().any(|n| *n == required), "缺少帧 {required}：{names:?}");
+        }
+        let t = frame_pose(&sk.get(WE400_TURRET_FRAME).unwrap());
+        let m = frame_pose(&sk.get(WE400_MUZZLE_FRAMES[0]).unwrap());
+        // Round120 fmt-x 实解：炮塔与单管 muzzle 局部位置同为 (0,-5.874999,24.049988)。
+        assert!(t.pos[0].abs() < 1e-4, "turret x={}", t.pos[0]);
+        assert!((t.pos[1] + 5.875).abs() < 0.02, "turret y={}", t.pos[1]);
+        assert!((t.pos[2] - 24.05).abs() < 0.02, "turret z={}", t.pos[2]);
+        assert!(m.pos[0].abs() < 1e-4, "muzzle x={}", m.pos[0]);
+        assert!((m.pos[1] - t.pos[1]).abs() < 1e-4, "muzzle y 应随炮塔：{:?}", m.pos);
+        assert!((m.pos[2] - t.pos[2]).abs() < 1e-4, "muzzle 与炮塔局部位置一致：{:?}", m.pos);
+        assert_eq!((t.forward, t.up), ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]), "炮塔局部前向/上向");
+        assert_eq!((m.forward, m.up), ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]), "muzzle 无自带偏转");
+        eprintln!("[WE400-REAL-ASSET] turret={t:?} muzzle={m:?} frames={}", names.len());
+    }
+
+    /// docs/271 §2.2 / P L83191–83210：WE400 `+184=0` 走零速简单提前，不进 `solve_lead_aim`。
+    /// `aim = target.pos + (+216×0.5×target.speed)×target.forward`；本夹具：
+    /// `[0,0,4000] + (1.0×0.5×200)×[1,0,0] = [100,0,4000]`，`lead_time` 不适用取 0。
+    #[test]
+    fn we400_zero_speed_aim_uses_simple_lead_not_bisection() {
+        let mut inputs = we400_inputs([0.0, 0.0, 4000.0], 1000);
+        inputs.target.speed = 200.0;
+        inputs.target.forward = [1.0, 0.0, 0.0];
+        let mut fc = ProfileFireControl::from_profile(WE400_SLOT, WE400);
+        let t = fc.tick(&inputs, 1.0 / 60.0);
+        assert!((t.aim[0] - 100.0).abs() < 1e-3, "零速简单提前 x 应=100，实际 {:?}", t.aim);
+        assert_eq!(t.aim[1], 0.0);
+        assert_eq!(t.aim[2], 4000.0, "提前只加在 target.forward 方向，不是目标位置");
+        assert_ne!(t.aim, inputs.target.pos, "必须不是直瞄 target.pos");
+        assert_eq!(t.lead_time, 0.0, "零速支不是二分求解，无迭代提前时间");
+        assert_eq!(fc.aim, t.aim, "fc.aim 与返回值一致");
+    }
+
+    /// docs/271 §3.4 / P L81236–81248：零速即时命中的几何本体。
+    ///
+    /// 目标真实半径 200（夹具）→ 原版 `a4=target+48×0.5=100`：
+    /// * 轴线穿过球心 → 命中，进入点在 `z=900`（`t=0.18`，段长 5000）；
+    /// * 横向偏移 150：整球会命中但半半径不命中 → 钉住 `×0.5`；
+    /// * 末端外 90 / 110：90 在端点进入半半径、110 不命中 → 钉住“有限线段”而非无限直线；
+    /// * 起点后方 → 不命中（线段不外推）。
+    #[test]
+    fn we400_zero_speed_hit_geometry_uses_half_radius_and_finite_segment() {
+        use super::super::weapon_shot::{zero_speed_cshot_hit, TargetSphere};
+        let dir = [0.0, 0.0, 5000.0];
+        let center = TargetSphere { center: [0.0, 0.0, 1000.0], radius: 200.0 };
+        let hit = zero_speed_cshot_hit([0.0; 3], dir, &center).expect("轴线应命中半半径球");
+        assert!((hit.t - 0.18).abs() < 1e-5, "进入参数 t=900/5000=0.18，实际 {}", hit.t);
+        assert!((hit.pos[2] - 900.0).abs() < 1e-2, "进入点 z≈900，实际 {:?}", hit.pos);
+        assert!(hit.closest_distance < 1e-3, "轴线过球心，最近距离≈0");
+
+        let full_only = TargetSphere { center: [0.0, 150.0, 1000.0], radius: 200.0 };
+        assert!(
+            zero_speed_cshot_hit([0.0; 3], dir, &full_only).is_none(),
+            "横向 150 落在整球 R=200 内、但超出原版半半径 R/2=100，必须不命中"
+        );
+        let just_inside = TargetSphere { center: [0.0, 99.9, 1000.0], radius: 200.0 };
+        assert!(zero_speed_cshot_hit([0.0; 3], dir, &just_inside).is_some(), "99.9<100 应命中");
+        let just_outside = TargetSphere { center: [0.0, 100.1, 1000.0], radius: 200.0 };
+        assert!(zero_speed_cshot_hit([0.0; 3], dir, &just_outside).is_none(), "100.1>100 不命中");
+
+        let end_inside = TargetSphere { center: [0.0, 0.0, 5090.0], radius: 200.0 };
+        let near_end = zero_speed_cshot_hit([0.0; 3], dir, &end_inside).expect("线段末端距球心 90<100 应命中");
+        assert!((near_end.t - 0.998).abs() < 1e-4, "球心 5090、半半径 100 → 进入点 4990 → t=0.998，实际 {}", near_end.t);
+        let touches_at_end = TargetSphere { center: [0.0, 0.0, 5100.0], radius: 200.0 };
+        let at_end = zero_speed_cshot_hit([0.0; 3], dir, &touches_at_end).expect("球面恰在 b 端点接触应命中");
+        assert!((at_end.t - 1.0).abs() < 1e-4, "只在 b 端点接触，t 必须=1，实际 {}", at_end.t);
+        assert!((at_end.pos[2] - 5000.0).abs() < 1e-2, "命中点=线段终点 b，实际 {:?}", at_end.pos);
+        let beyond_end = TargetSphere { center: [0.0, 0.0, 5101.0], radius: 200.0 };
+        assert!(
+            zero_speed_cshot_hit([0.0; 3], dir, &beyond_end).is_none(),
+            "球心在终点外 101>100，无限直线会命中但有限线段不得命中"
+        );
+        let behind = TargetSphere { center: [0.0, 0.0, -150.0], radius: 200.0 };
+        assert!(zero_speed_cshot_hit([0.0; 3], dir, &behind).is_none(), "起点后方不命中");
+    }
+
+    /// docs/271 §3.2/§3.3：PI1004→MU201 的 `4751E0` 真 f32 路径。
+    ///
+    /// 表值威力 2000；`v17=1.10≥1.0` → E+68=E+72=1 确定；
+    /// `raw=((1+1)×2000×0.40)×((1?0.50:0)+1)×1.0 = 2400` → dmg 2400。
+    #[test]
+    fn we400_damage_vs_mu201_is_2400_from_power_2000() {
+        use super::super::weapon_shot::{damage_4751e0_int, raw_4751e0_with, v53_coeff};
+        let (src, tgt) = we400_mu201_coeffs();
+        let v17 = src.a968 + src.a960 + src.sp_ratio_a564;
+        assert!((v17 - 1.10).abs() < 1e-6, "PI1004 v17=1.10，实际 {v17}");
+        assert!(v17 >= 1.0, "v17≥1.0 → E+68/E+72 必为 1/1（不是替代、不是随机）");
+        let v53 = v53_coeff(1.0, tgt.t952, None).expect("T+952=1.0 → v53 恒 1.0");
+        let raw = raw_4751e0_with(1, 1, WE400.power, &src, &tgt, v53);
+        assert!((raw - 2400.0).abs() < 1e-3, "raw 应≈2400，实际 {raw}");
+        assert_eq!(damage_4751e0_int(raw), 2400, "零成长标称 dmg=2400/发");
+        assert_eq!(WE400.power, 2000.0, "表值威力仍是 2000；2400 来自同一公式的系数乘区");
+        // 反向对照（同一公式，不是另一条路径）：E+68=0 → ×0.1 → 240；E+72=0 → 不计 A+964 → 1600。
+        let raw_01 = raw_4751e0_with(0, 1, WE400.power, &src, &tgt, v53);
+        assert_eq!(damage_4751e0_int(raw_01), 240, "E+68=0 折价支 dmg=240");
+        let raw_10 = raw_4751e0_with(1, 0, WE400.power, &src, &tgt, v53);
+        assert_eq!(damage_4751e0_int(raw_10), 1600, "E+72=0 支 dmg=1600");
+        let raw_00 = raw_4751e0_with(0, 0, WE400.power, &src, &tgt, v53);
+        assert_eq!(damage_4751e0_int(raw_00), 160, "0/0 支 dmg=160");
+    }
+
+    /// docs/271 §4.2/§3.4 + docs/274：独立垂直切片 —— `ProfileFireControl` 单管实发 →
+    /// `WeaponShots::spawn_from_profile_candidate` 生成零速事件 → 下一 tick 即时线段-球命中 →
+    /// 同一 `4751E0` 结算；一发 raw=2400、HP 30000→27600；再次 advance 不重复扣血。
+    ///
+    /// 纯模块夹具：目标用真实 MU201 包围半径 166.476，但球心放在实际散布方向的 4000 处
+    /// （保证确定性散布后的零速射线穿过球心）；不是实机世界矩阵/默认局。
+    #[test]
+    fn we400_profile_fire_to_mu201_hits_immediately_for_2400_once() {
+        use super::super::weapon_shot::{
+            DamageGate, ShotEnd, ShotTargetState, TargetSphere, WeaponShots,
+            WE200_EVENT_HIT_CEFFECT, WE200_EVENT_HIT_SE,
+        };
+        let (src, tgt) = we400_mu201_coeffs();
+        let dt = 1.0 / 60.0;
+        let inputs = we400_inputs([0.0, 0.0, 4000.0], 1000);
+        let mut fc = ProfileFireControl::from_profile(WE400_SLOT, WE400);
+        let mut shots = WeaponShots::default();
+        let mut frame = 0u64;
+        let mut fuel_spent = 0i64;
+        while shots.spawned < 1 {
+            frame += 1;
+            assert!(frame < 40, "40 帧内应完成预热并实发");
+            let tick = fc.tick(&inputs, dt);
+            assert!(!tick.rng_nondeterministic, "PI1004 v17=1.10≥1.0 → E+68/E+72 确定");
+            fuel_spent += tick.ammo_fuel_spent;
+            for c in tick.candidates.iter().filter(|c| c.fired) {
+                assert_eq!(c.barrel, 0, "WE400 单管，只有 barrel 0");
+                assert_eq!((c.e68, c.e72), (1, 1), "PI1004 必为 1/1");
+                assert!(c.rng_flags_certain && !c.rng_substituted, "不得标成 RNG 替代");
+                assert!((tick.cooldown_after - 3.0).abs() < 1e-6, "每次成功发弹写 3.0s 冷却");
+                let id = shots
+                    .spawn_from_profile_candidate(c, frame, &WE400, &src, &tgt, c.barrel as u16)
+                    .expect("fired 候选必须生成弹体");
+                assert_eq!(id, shots.spawned - 1, "弹体 id 连续");
+            }
+        }
+        assert_eq!(fuel_spent, 50, "一发扣 50 燃料");
+        assert_eq!(shots.spawned, 1);
+        let shot = &shots.shots[0];
+        let e = &shot.event;
+        assert_eq!(e.weapon_type, WE400_TYPE_CODE, "E+0 取 WE400.code（0x0400 未证，仅验透传）");
+        assert_eq!(e.class_mask, 0x0C, "E+4 = WE400 #100/#101");
+        assert_eq!(e.power, 2000.0, "E+8 = WE400 表值威力 2000");
+        assert_eq!(e.fuel_cost, 50, "E+16 = WE400 #16");
+        assert_eq!(e.speed, 0.0, "E+20 = WE400 #17 零弹速");
+        assert_eq!(e.max_age, 1.0, "E+48 = WE400 #19");
+        assert_eq!(e.range, 5000.0, "E+136 = WE400 #11");
+        assert_eq!(e.range_dir.len(), 3);
+        assert_eq!(e.hit_ceffect, WE400_HIT_CEFFECT, "WE400 #52 SmallBeam");
+        assert_eq!(e.hit_ceffect, "SLG_EFFECT_HIT_SmallBeam000");
+        assert_eq!(e.hit_se, WE400_HIT_SE_SYMBOL, "WE400 #9 hit01");
+        assert_eq!(e.hit_se, "SLGSE_hit01_");
+        assert_ne!(e.hit_ceffect, WE200_EVENT_HIT_CEFFECT, "不得沿用 WE200/WE100 的 SmallShell");
+        assert_ne!(e.hit_se, WE200_EVENT_HIT_SE, "不得沿用 WE670/WE200 的 hit05");
+        assert_eq!((shot.speed, shot.range, shot.max_age), (0.0, 5000.0, 1.0));
+        assert_eq!(shot.end, ShotEnd::Active, "刚生成 age=0，等待下一 tick 的零速命中判定");
+
+        // 让真实 MU201 半径球心落在确定性散布后的零速射线上（纯模块夹具几何）。
+        let d = e.dir;
+        let mut target = ShotTargetState {
+            alive: true,
+            sphere: TargetSphere {
+                center: [d[0] * 4000.0, d[1] * 4000.0, d[2] * 4000.0],
+                radius: 166.476,
+            },
+            hp: 30000,
+            max_hp: 30000,
+        };
+        let gate = DamageGate { ctx_8852: 0, target_1440: 0x20, target_1180: 0 };
+        let hit_frame = frame + 1;
+        let new_hits = shots.advance(dt, hit_frame, 1, &mut target, &gate, None);
+        assert_eq!(new_hits.len(), 1, "零弹速下一 tick 即命中一次，无需飞行");
+        assert_eq!(shots.hits, 1);
+        assert_eq!(shots.hits_hp_applied, 1, "扣血门打开，实扣");
+        assert_eq!(shots.hit_formula_damage_total, 2400, "公式伤害 2400");
+        assert_eq!(shots.hit_damage_total, 2400, "HP 实扣 2400");
+        assert_eq!(target.hp, 27600, "MU201 30000→27600");
+        assert!(target.alive, "未击毁");
+        assert_eq!(shots.expired_range, 0, "零速即时命中，不应计 Range 失效");
+        let hit = shots.hit_log[0].clone();
+        assert!((hit.raw - 2400.0).abs() < 1e-3, "hit raw={}", hit.raw);
+        assert_eq!(hit.dmg, 2400, "hit dmg=2400（不是表值 2000）");
+        assert_eq!((hit.e68, hit.e72), (1, 1), "确定 1/1");
+        assert_eq!(hit.speed, 0.0, "零弹速");
+        assert_eq!(hit.traveled, 0.0, "无飞行距离");
+        assert_eq!(hit.hit_frame, hit_frame);
+        assert_eq!(hit.age, dt, "命中时 age=dt（生成当 tick age=0）");
+        assert_eq!(hit.hp_before, 30000);
+        assert_eq!(hit.hp_after, 27600);
+        assert!(hit.gate_open && hit.hp_applied && !hit.killed);
+        let after_hit = &shots.shots[0];
+        assert_eq!(after_hit.end, ShotEnd::Hit, "首次命中后不再参与后续结算");
+        assert!(!after_hit.active);
+        assert_eq!(after_hit.pos, [0.0; 3], "CShot+500 不移动到命中点");
+        assert_eq!(after_hit.traveled, 0.0);
+
+        // 再推进：已命中弹体 inactive；原版由 +528=1 锁住，不会二次扣血。
+        let again = shots.advance(dt, hit_frame + 1, 1, &mut target, &gate, None);
+        assert!(again.is_empty(), "不得重复命中");
+        assert_eq!(shots.hits, 1);
+        assert_eq!(target.hp, 27600, "HP 不得二次扣减");
+        eprintln!(
+            "[WE400-HIT] spawned={} hits={} formula_total={} hp_applied_total={} mu201_hp={} raw={} dmg={} age={}",
+            shots.spawned,
+            shots.hits,
+            shots.hit_formula_damage_total,
+            shots.hit_damage_total,
+            target.hp,
+            hit.raw,
+            hit.dmg,
+            hit.age
+        );
+    }
+
+    /// docs/271 §3.4：零速支**未命中**时不得扣血/生成 hit 记录；CShot 原地保留（不位移、
+    /// `traveled` 恒 0），到 `+84=E+48=1.0s` 寿命才失效（`ShotEnd::MaxAge`，不是 Range）。
+    #[test]
+    fn we400_zero_speed_miss_retains_shot_then_expires_at_1s() {
+        use super::super::weapon_shot::{
+            DamageGate, ShotEnd, ShotTargetState, TargetSphere, WeaponShots,
+        };
+        let (src, tgt) = we400_mu201_coeffs();
+        let dt = 1.0 / 60.0;
+        let inputs = we400_inputs([0.0, 0.0, 4000.0], 1000);
+        let mut fc = ProfileFireControl::from_profile(WE400_SLOT, WE400);
+        let mut shots = WeaponShots::default();
+        let mut frame = 0u64;
+        while shots.spawned < 1 {
+            frame += 1;
+            assert!(frame < 40, "40 帧内应实发");
+            let tick = fc.tick(&inputs, dt);
+            for c in tick.candidates.iter().filter(|c| c.fired) {
+                shots.spawn_from_profile_candidate(c, frame, &WE400, &src, &tgt, 0);
+            }
+        }
+        let d = shots.shots[0].event.dir;
+        // 横向偏 1000（>> 半半径 83.238）：零速射线必定未命中；目标 HP 不得变化。
+        let mut target = ShotTargetState {
+            alive: true,
+            sphere: TargetSphere {
+                center: [d[0] * 4000.0 + 1000.0, d[1] * 4000.0, d[2] * 4000.0],
+                radius: 166.476,
+            },
+            hp: 30000,
+            max_hp: 30000,
+        };
+        let gate = DamageGate { ctx_8852: 0, target_1440: 0x20, target_1180: 0 };
+        let mut ticks = 0u32;
+        for _ in 0..90 {
+            ticks += 1;
+            let new_hits = shots.advance(dt, frame + u64::from(ticks), 1, &mut target, &gate, None);
+            assert!(new_hits.is_empty(), "未命中不得产生 hit 记录");
+            if !shots.shots[0].active {
+                break;
+            }
+        }
+        assert_eq!(shots.hits, 0, "未命中：hits=0");
+        assert_eq!(shots.hits_hp_applied, 0);
+        assert_eq!(shots.hit_formula_damage_total, 0);
+        assert_eq!(shots.hit_damage_total, 0);
+        assert_eq!(target.hp, 30000, "未命中不得扣血");
+        assert_eq!(shots.expired_range, 0, "零速支不按累计飞行距离失效");
+        assert_eq!(shots.expired_max_age, 1, "只按 1.0s 寿命失效一次");
+        let shot = &shots.shots[0];
+        assert_eq!(shot.end, ShotEnd::MaxAge);
+        assert!(!shot.active);
+        assert_eq!(shot.pos, [0.0; 3], "未命中仍停在 muzzle");
+        assert_eq!(shot.traveled, 0.0);
+        assert!(ticks >= 59 && ticks <= 62, "1.0s / dt(1/60) ≈ 60 tick，实际 {ticks}");
+        assert!((shot.age - 1.0).abs() < 0.02, "失效时 age≈1.0，实际 {}", shot.age);
+        eprintln!(
+            "[WE400-MISS] hits={} expired_max_age={} ticks={} age={} end={:?} hp={}",
+            shots.hits, shots.expired_max_age, ticks, shot.age, shot.end, target.hp
+        );
+    }
+
+    /// docs/271 §1.1：WE400 射程门 `[3500,5000]` 含端点；界外必须 Range 拒、不得发弹/扣燃料。
+    #[test]
+    fn we400_range_gate_is_inclusive_3500_to_5000() {
+        for (distance, expect_fire) in [
+            (3499.0_f32, false),
+            (3500.0, true),
+            (5000.0, true),
+            (5001.0, false),
+        ] {
+            let mut fc = ProfileFireControl::from_profile(WE400_SLOT, WE400);
+            let inputs = we400_inputs([0.0, 0.0, distance], 100);
+            let mut saw = false;
+            for _ in 0..20 {
+                let t = fc.tick(&inputs, 1.0 / 60.0);
+                if let Some(c) = t.candidates.first() {
+                    saw = true;
+                    assert_eq!(t.candidates.len(), 1, "WE400 单管，每候选节拍只有 barrel 0");
+                    if expect_fire {
+                        assert!(c.would_fire && c.fired, "distance={distance} 应通过射程门并实发");
+                        assert_eq!(c.reject, None, "distance={distance}");
+                        assert_eq!(t.ammo_fuel_spent, 50, "WE400 每发燃料 50");
+                        assert_eq!(t.fuel_after, 50, "燃料 100→50");
+                    } else {
+                        assert!(!c.would_fire && !c.fired, "distance={distance} 不得发弹");
+                        assert_eq!(c.reject, Some(RejectReason::Range), "distance={distance} 必须射程门拒");
+                        assert_eq!(t.ammo_fuel_spent, 0, "射程拒不得扣燃料");
+                        assert_eq!(t.fuel_after, 100, "射程拒燃料不变");
+                    }
+                    break;
+                }
+            }
+            assert!(saw, "distance={distance} 20 帧内应产生候选");
+        }
+    }
+
+    /// docs/271 §1.1/§3.1：WE400 单管、冷却 3s、每发扣 50 燃料；PI1004 的 RNG 双标志确定 1/1。
+    ///
+    /// 1ms 步长：0.1s 预热满 → 单管发；下次不得早于 3.0s 冷却（含 0.1s 预热节拍上界）。
+    #[test]
+    fn we400_cooldown_is_3s_single_barrel() {
+        let dt = 0.001_f32;
+        let inputs = we400_inputs([0.0, 0.0, 4000.0], 1000);
+        let mut fc = ProfileFireControl::from_profile(WE400_SLOT, WE400);
+        let mut fired: Vec<(usize, f32)> = Vec::new();
+        let mut fuel_spent = 0i64;
+        let mut elapsed = 0.0_f32;
+        for _ in 0..3300 {
+            let t = fc.tick(&inputs, dt);
+            elapsed += dt;
+            assert!(!t.rng_nondeterministic, "PI1004 v17=1.10≥1.0 → RNG 双标志确定");
+            for c in t.candidates.iter().filter(|c| c.fired) {
+                assert_eq!(c.barrel, 0, "WE400 单管");
+                assert_eq!((c.e68, c.e72), (1, 1), "PI1004 必为 1/1");
+                assert!(c.rng_flags_certain && !c.rng_substituted, "不得标成 RNG 替代");
+                assert!((t.cooldown_after - WE400_COOLDOWN).abs() < 1e-6, "每次成功发弹写 3.0s 冷却");
+                fired.push((c.barrel, elapsed));
+                fuel_spent += c.fuel_before - c.fuel_after;
+            }
+        }
+        assert!(fired.len() >= 2, "3.3s 内应至少看到两发，实际 {fired:?}");
+        assert!((fired[0].1 - 0.1).abs() < 0.002, "首发在预热满 0.1s，实际 {}", fired[0].1);
+        let cooldown_obs = fired[1].1 - fired[0].1;
+        assert!(
+            cooldown_obs + 1e-4 >= WE400_COOLDOWN && cooldown_obs <= WE400_COOLDOWN + 0.11,
+            "首发成功后到下一发实测 {cooldown_obs}s：不得早于 3.0s 冷却（上界含 0.1s 预热节拍）"
+        );
+        assert_eq!(fuel_spent, fired.len() as i64 * 50, "每发 50 燃料，共 {} 发", fired.len());
+        assert!(fuel_spent >= 100, "至少两发 × 50 燃料");
+        eprintln!(
+            "[WE400-FIRE] fired={:?} cooldown_gap_obs={cooldown_obs}s fuel_spent={fuel_spent}",
+            &fired[..fired.len().min(4)]
+        );
     }
 }

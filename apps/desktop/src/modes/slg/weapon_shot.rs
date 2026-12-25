@@ -338,6 +338,44 @@ impl TargetSphere {
 }
 
 // ---------------------------------------------------------------------------
+// docs/271 §3.4 / docs/274：WE400 零弹速 CShot 的即时线段-球（4751E0 P L81236–81248）
+// ---------------------------------------------------------------------------
+
+/// `4751E0` 零速支的阈值：`*(float*)(this+448) < 0.000099999997`（P L80895 / L81236）。
+pub(crate) const WE400_ZERO_SPEED_EPS: f32 = 0.000_099_999_997;
+
+/// `4751E0` 零弹速支的**唯一几何**（P L81236–81248）：
+///
+/// * 起点 `a = CShot+500`（`4748C0` P L80225 初值 = `CShot+88` muzzlePos）；
+/// * 终点 `b = a + CShot+488`（`4748C0` P L80350–80356 零速时把 `E+128 = max_range × dir`
+///   复制到 `CShot+488..496`；本切片事件对应 `event.range_dir`）；
+/// * 球心 `target+88`（本切片 `TargetSphere.center`）；
+/// * 半径 `*(float*)(target+48) × 0.5`（P L81236/L81247；本切片 `TargetSphere.radius × 0.5`，
+///   即真实模型世界包围球半径的一半）。**不是**移动弹的 `radius + self_radius` 整球，
+///   也没有自半径。
+///
+/// `sub_431650`（VA `0x00431650..0x00431A56`，P L37330–37468）对有限线段 `[a,b]` 与球求交：
+/// 判别式 `<0` 返回 0；两根同侧（两端点都在球外且同侧）返回 0；否则返回 1。本函数复用
+/// [`TargetSphere::segment_hit`] 的有限线段-球最近点/进入点实现，只把有效半径换成 `R×0.5`。
+/// 纯几何：不含 `+528` 单次门、不结算伤害、不创建 CEffect/SE。
+pub(crate) fn zero_speed_cshot_hit(
+    start: [f32; 3],
+    range_dir: [f32; 3],
+    target: &TargetSphere,
+) -> Option<SegmentHit> {
+    let end = [
+        start[0] + range_dir[0],
+        start[1] + range_dir[1],
+        start[2] + range_dir[2],
+    ];
+    let half_radius_sphere = TargetSphere {
+        center: target.center,
+        radius: (target.radius * 0.5).max(0.0),
+    };
+    half_radius_sphere.segment_hit(start, end, 0.0)
+}
+
+// ---------------------------------------------------------------------------
 // 4751E0 伤害（纯函数）
 // ---------------------------------------------------------------------------
 
@@ -695,6 +733,122 @@ impl WeaponShots {
                 shot.end = ShotEnd::TargetDead;
                 self.expired_target_dead += 1;
                 self.end_log.push((shot.id, ShotEnd::TargetDead));
+                continue;
+            }
+            // docs/274：WE400 零弹速 CShot（`CShot+448 < eps`）走 4751E0 P L81236–81679：
+            // 不积分位置；每 tick 用 `CShot+500 → +500 + CShot+488` 的**有限线段**对
+            // `目标半径×0.5` 的球判交；命中仅首次（`CShot+528==0`）结算 4751E0；未命中时
+            // CShot 原地保留，直到 `+84=E+48` 的寿命（本切片 age ≥ max_age → MaxAge）。
+            // 原版命中后对象可能仍存活到寿命末（仅 +528 锁伤害）；本子集在首次命中后即
+            // 置 inactive（等价于不再结算，少的是视觉对象存续，不是伤害次数）。
+            if self.shots[idx].speed < WE400_ZERO_SPEED_EPS {
+                let (prev, dir, age_before, max_age, range_dir) = {
+                    let s = &self.shots[idx];
+                    (s.pos, s.dir, s.age, s.max_age, s.event.range_dir)
+                };
+                let age = age_before + dt;
+                let hit = zero_speed_cshot_hit(prev, range_dir, &target.sphere);
+                if let Some(h) = hit {
+                    let (raw, dmg, hp_after, killed, v53, hp_ratio) = {
+                        let e = &self.shots[idx].event;
+                        let hp_ratio =
+                            if target.max_hp > 0 { target.hp as f32 / target.max_hp as f32 } else { 0.0 };
+                        let v53 = v53_coeff(hp_ratio, e.t952, ctx_13292).unwrap_or(1.0);
+                        let raw = damage_4751e0_raw(e, v53);
+                        let dmg = damage_4751e0_int(raw);
+                        let gate_open = gate.open();
+                        let hp_after = if gate_open && target.hp > 0 {
+                            if target.hp > dmg {
+                                target.hp - dmg
+                            } else {
+                                0
+                            }
+                        } else {
+                            target.hp
+                        };
+                        let killed = gate_open && target.hp > 0 && hp_after == 0;
+                        (raw, dmg, hp_after, killed, v53, hp_ratio)
+                    };
+                    let gate_open = gate.open();
+                    let hp_before = target.hp;
+                    let hp_applied = gate_open && hp_before > 0;
+                    target.hp = hp_after;
+                    if killed {
+                        target.alive = false;
+                    }
+                    let hit_record = {
+                        let s = &mut self.shots[idx];
+                        s.age = age;
+                        s.prev_pos = prev;
+                        // 原版零速支不改 CShot+500；命中点只进 +516..524/CEffect。
+                        s.pos = prev;
+                        s.traveled = 0.0;
+                        s.active = false;
+                        s.end = ShotEnd::Hit;
+                        We200Hit {
+                            shot_id: s.id,
+                            slot: s.slot,
+                            barrel: s.barrel,
+                            born_frame: s.born_frame,
+                            hit_frame: frame,
+                            state,
+                            age,
+                            speed: 0.0,
+                            dir,
+                            prev_pos: prev,
+                            hit_pos: h.pos,
+                            traveled: 0.0,
+                            target_center: target.sphere.center,
+                            target_radius: target.sphere.radius,
+                            closest_distance: h.closest_distance,
+                            hp_ratio,
+                            v53,
+                            raw,
+                            dmg,
+                            hp_before,
+                            hp_after,
+                            gate_open,
+                            hp_applied,
+                            killed,
+                            self_radius: WE200_SHOT_SELF_RADIUS,
+                            e68: s.event.e68,
+                            e72: s.event.e72,
+                            a964: s.event.a964,
+                            attack_a988: s.event.attack_a988,
+                            sp_ratio_a564: s.event.sp_ratio_a564,
+                            power: s.event.power,
+                        }
+                    };
+                    self.hits += 1;
+                    if hp_applied {
+                        self.hits_hp_applied += 1;
+                        self.hit_damage_total += hp_before - hp_after;
+                        self.hit_formula_damage_total += dmg;
+                    } else {
+                        self.hits_gate_closed += 1;
+                    }
+                    self.hit_log.push(hit_record.clone());
+                    new_hits.push(hit_record);
+                    continue;
+                }
+                // 未命中：零弹速 CShot 不位移、不累计 traveled；只推进 age，寿命到才失效。
+                let mut end = ShotEnd::Active;
+                if age >= max_age {
+                    end = ShotEnd::MaxAge;
+                }
+                let shot = &mut self.shots[idx];
+                shot.age = age;
+                shot.prev_pos = prev;
+                shot.pos = prev;
+                shot.traveled = 0.0;
+                if end != ShotEnd::Active {
+                    shot.active = false;
+                    shot.end = end;
+                    if end == ShotEnd::MaxAge {
+                        self.expired_max_age += 1;
+                    }
+                    self.end_log.push((shot.id, end));
+                }
                 continue;
             }
             let (prev, dir, speed, range, max_age, age_before, traveled_before) = {
