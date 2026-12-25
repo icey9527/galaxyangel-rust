@@ -119,3 +119,12 @@
 - 三重真值门：① `aw_state` 恒 0（0121 standoff=None，在 0x1002 距离门首帧 d=3991.3 就冻结，从未在 dist<4000 下跑 tick_489e50）；② WE200 真实射程门 [300,3500]，实测 turret→target.pos = 3990.97；③ WE202 类掩码 CL12→位值 8 & 0x04 = 0 → ClassMask 拒。
 - 不改真值就没有开火路径 → 回滚，未改单测/脚本/断言。提交 `966aa82`（docs/267）。
 - 回滚后重建 release：`20:12:45`，10,904,576 B，`394F9F32…`（源码同 HEAD）；09:xx 起在最终二进制上重跑 `check_slg_gate.py` **8/8 PASS**。
+
+
+### 8.5 Round 111–113（新 goal）：真实判定补完 + 口径差
+
+- **Round 111（docs/268，只写文档）**：code 4「到达点取胜」原版取证。语义：门 `#211 ON && ctx+744!=0 && ctx+8==-1`；名单 `ctx+7576+8i` ← STAGE `#212..#219`；存活门 `float[u+1192]<=0`（死亡计时）；几何 `mid=(P[a]+P[c])*0.5`、`d=normalize(mid−u.pos)`、要求 `dot(d,N[k])>0` 对所有四边形成立。**更正 docs/250/174**：`dot ≤ 0` 是整条放弃（不是命中）。数据源 STAGE `#82` → `hgXX_Y_Z.x`。5 张依赖图 payload：0x0411 / 0x0521 / 0x0711 / 0x0912 / 0x1111。未证：`lstrcmpA` 网格名失配 → 原版 `ctx+744` 可能恒 0（code 4 或为死代码）。
+- **Round 112（docs/269）**：**落地 code 4** —— `crates/fmt-x/src/arrival.rs`（`ArrivalMesh`、`parse_arrival_mesh`、`edge_dots/contains`、`normalize3`）+ `StageRules.arrival_mus`（`#212..#219`）+ `check_arrival()`（照原版顺序，含「整条放弃」语义）+ `load_arrival_mesh()` + **独立开关 `M1_ENABLE_ARRIVAL_CODE4 = false`**。单测 +4 → 1850 passed。真机 code=4 未做（payload 白名单被单测钉死、开关默认关、5 图出生点全在区域外）。提交 `7286a33` → `e89f95b`。
+- **Round 113（docs/270）**：修 docs/250 的 **D1 / D3 / D5** 口径差 —— `sub_431d30_is_true()` 精确 YES/ON/AND（区分大小写不 trim）；`#221` 缺失/空 → 保护名单整块不读；`M1Unit.chain_kind` + code 1 链头 `>0x7F` 直接胜 / code 2 空链分支。单测 +4 → **1854 passed**。0111/0121 行为与哈希未变。提交 `9d5fd17` → `411a4b4`。
+- 当前 HEAD `411a4b4`；release `2026-12-25 22:36:38`，10,906,112 B，`A694924A…`；gate 8/8。
+- 仍未做：D2（活链成员资格 vs alive，需死亡演出/出链建模）、D4（handle 比对）、D6（code 3 公式，仅 mp03_1_1）、D7 的剩余部分；更多单位真实武器子集（WE100/WE400/WE810/WE821 无取证）。
