@@ -4,15 +4,18 @@
 用 release exe 真窗 + 真 3D/HUD 跑四条路线，解析日志并比对截图哈希：
   1) beamtest（--expect any，max-frames 320）：UN1002 槽0发射→1.0s 第二笔燃料→3.0s 飞行命中→
      debug 压 MU103 到 1 HP 让占位战局自然收尾 code=7（GameOver）。
-  2) 默认 0111（--expect advance）：MU101 出生距离 >10000 零输出，M1 占位全歼 EF → Advance；
-     截图应与 docs/190/191/192 基线逐字节一致（零回归）。
+  2) 默认 0111（--expect advance）：MU101 走真实接近 + 真实 0x1002（槽0/槽1）+ 槽0 WE200 机关炮 +
+     槽3 WE202 中型导弹（docs/265），MU201 槽0 WE670 还击；MU201 仍被 0x1002 槽1 击毁 →
+     Advance / frames=1806。WE200 21 发 13 中（315/发）把 MU201 的 HP 账改成
+     30000→(4×315)28740→(槽0 13999)14741→(9×315)11906→(槽1 11906)0；WE202 发射 1 枚 0 命中。
   3) 0121（--expect result）：结算路线 PASS。
   4) adv-slg --no-m（docs/260 + docs/261）：真实 AdvScene 读档（ga01.sav）→ 默认可玩 SLG（不按 M、无 preview）
      → 存档 trailer records[1].dword3=0xFFFFFFFE 按 i32 符号扩展成 w041=-2 → IDS3001 四档全假
      → w013=0 → w045=0 → records[1].dword7=0（a5=0）→ MU101 攻 0.35 / 防 0.10（与 fresh 同）：
-     0x1002 槽0 13999（HP 30000→16001）→ 槽1 16001 击毁（t≈29.28s）→ WE670 还击 3 轮 × 3 管 = 9 发、
+     0x1002 槽0 13999（HP 28740→14741）→ 槽1 12221 击毁（t≈29.27s）→ WE670 还击 3 轮 × 3 管 = 9 发、
      命中 2 发（drain 行 We670Hit 求和 = 2；两发命中间隔随 dt 可能同帧×2 或分两帧×1+×1，各 345，
-     MU101 HP 5000→4655→4310）。
+     MU101 HP 5000→4655→4310）；docs/265 起 MU101 的 WE200 还真实实发 21 发 12 中（315/发，全 hpApplied），
+     槽3 WE202 发射 1 枚 0 命中。
      不断言 frames 具体数字（真实 dt 抖动）；截图只断 2 张 + 文件名（07 随 dt 抖动）。
 
 运行：`F:\python311\python.exe tools\verify\check_slg_m2_beam.py`（先构建 release）。
@@ -151,13 +154,79 @@ def main() -> int:
         "槽0 发射 @t=25.29s（距离 3993.0 ∈ (1000,4000)）",
     )
     must("停止推进并冻结位姿" in log, "进入真实距离门后停止推进（不撞上去）")
+    # docs/265：MU201 的 HP 账现在有 0x1002 + WE200 两个真实来源（不再只有两次掉血）：
+    #   30000 →(WE200 4 中×315)→ 28740 →(槽0 13999)→ 14741 →(WE200 9 中×315)→ 11906
+    #   →(槽1 raw 16001，剩余 11906 → 实际伤害 11906)→ 0（槽1 击毁）。
     must(
-        "MU101 光束槽0命中 MU201" in log and "HP 30000→16001，伤害 13999" in log,
-        "槽0 命中：MU201 30000→16001，真实伤害 13999",
+        "MU101 光束槽0命中 MU201" in log and "HP 28740→14741，伤害 13999" in log,
+        "槽0 命中：MU201 28740→14741，真实伤害 13999（此前 WE200 已真扣 4×315）",
     )
     must(
-        "MU101 光束槽1命中 MU201" in log and "HP 16001→0，伤害 16001" in log,
-        "槽1 命中：MU201 16001→0，真实伤害 16001（击毁）",
+        "MU101 光束槽1命中 MU201" in log and "HP 11906→0，伤害 11906" in log,
+        "槽1 命中：MU201 11906→0，伤害 11906（击毁；此前 WE200 又真扣 9×315）",
+    )
+    must("MU101 光束槽1击毁 MU201" in log, "MU201 仍由真实 0x1002 槽1 击毁（结局不变）")
+    # docs/265：MU101 槽0 WE200 机关炮（真实骨架/真实火控/4751E0 真值 315/发）。
+    must(
+        "[SLG-WE200] setup（默认可玩流程真实对）：MU101 槽0 真实 WE200" in log,
+        "默认局 WE200 槽0 机关炮已建态（真实骨架 ou03A_frame.x / 真实包围球 / 同一套系数）",
+    )
+    must(
+        "[SLG-WE200 t=26.19s f=1579 state=1 TRANSITION] FIRE shot=0 " in log,
+        "WE200 首发 @t=26.19s f=1579（进真实射程 [300,3500] 后 state1 首轮；两管错峰 0.1s）",
+    )
+    we200_fire = len(re.findall(r"^\[SLG-WE200 t=.*?\] FIRE shot=", log, re.M))
+    we200_hit_lines = re.findall(r"^\[SLG-WE200 t=.*? HIT\] shot=.*$", log, re.M)
+    must(we200_fire == 21, f"WE200 实发 21 发（26.19–29.19s；口径=真实 FIRE 行），实际 {we200_fire}")
+    must(len(we200_hit_lines) == 13, f"WE200 命中 13 发（线段-球，口径=真实 HIT 行），实际 {len(we200_hit_lines)}")
+    must(
+        all("hpApplied=true" in l and "dmg=315（trunc/max10）" in l for l in we200_hit_lines),
+        "WE200 13 发 HIT 全部 hpApplied=true、dmg=315（4751E0 f32 真值；无调数值）",
+    )
+    must(
+        30000 - 13 * 315 - 13999 - 11906 == 0,
+        "MU201 HP 账平：30000 − WE200 13×315(=4095) − 槽0 13999 − 槽1 11906 == 0",
+    )
+    must(
+        "HP 28740→14741" in log and "HP 14741→14426" in log and "HP 12221→11906" in log,
+        "WE200 命中在槽0 前（…→28740）与槽0 后（14741→…→11906）都真实写回 M1Unit.hp（同一份 HP）",
+    )
+    # docs/265：MU101 槽3 WE202 中型导弹（独立火控；真实 muzzle04_1 出生；与 WE200 各自计时/冷却/燃料）。
+    must(
+        "[SLG-WE202] setup（默认可玩流程真实对）：MU101 槽3 真实 WE202" in log,
+        "默认局 WE202 槽3 中型导弹已建态（真实骨架 ou03_Turret_04/muzzle04_1 / 独立火控）",
+    )
+    must(
+        "[SLG-WE202 t=25.41s f=1532 state=1 TRANSITION] LAUNCH shot=0 slot=3 barrel=0" in log,
+        "WE202 真实发射 @t=25.41s f=1532 shot=0（槽3 单管 muzzle04_1 出生）",
+    )
+    we202_launch = len(re.findall(r"^\[SLG-WE202 t=.*?\] LAUNCH shot=", log, re.M))
+    we202_hit = len(re.findall(r"^\[SLG-WE202 t=.*? HIT\] shot=", log, re.M))
+    must(we202_launch == 1, f"WE202 实发 1 枚（20s 冷却内只发 1 枚），实际 {we202_launch}")
+    must(we202_hit == 0, f"WE202 0 命中（在飞时 MU201 已被 0x1002 击毁；不伪造命中），实际 {we202_hit}")
+    # docs/265：SFX 事件入队（独立 WE200/WE202 voice 池；不影响 beam 队列）。
+    must(
+        sum(int(n) for n in re.findall(r"We200Fire×(\d+)", log)) == 21,
+        "WE200 FIRE 音效事件 21 条（drain 行求和）",
+    )
+    must(
+        sum(int(n) for n in re.findall(r"We200Hit×(\d+)", log)) == 13,
+        "WE200 HIT 音效事件 13 条（drain 行求和）",
+    )
+    must(
+        sum(int(n) for n in re.findall(r"We202Fire×(\d+)", log)) == 1
+        and sum(int(n) for n in re.findall(r"We202Fly×(\d+)", log)) == 1
+        and sum(int(n) for n in re.findall(r"We202Hit×(\d+)", log)) == 0,
+        "WE202 音效事件：Fire×1 / Fly×1 / Hit×0",
+    )
+    # docs/258/265：MU201 槽0 WE670 还击未受新武器影响（MU201 活到 29.32s）：9 发 2 中 × 345。
+    we670_fire = len(re.findall(r"^\[SLG-WE670 t=.* FIRE\]", log, re.M))
+    we670_hit = len(re.findall(r"^\[SLG-WE670 t=.* HIT\]", log, re.M))
+    must(we670_fire == 9, f"WE670 实发 9 发（3 轮 × 3 管），实际 {we670_fire}")
+    must(we670_hit == 2, f"WE670 命中 2 发，实际 {we670_hit}")
+    must(
+        "MU101 HP 5000→4655" in log and "MU101 HP 4655→4310" in log,
+        "MU101 HP 5000→4655→4310（WE670 2 发 × 345；新武器不打 MU101）",
     )
     # 反向：真实对只有 MU101 一条 —— 其余 17 单位不得产生任何光束日志。
     must(
@@ -169,7 +238,10 @@ def main() -> int:
     # docs/202：默认局 mid（AW4/6）槽0..2 低血/阵亡 → _2 红；verdict（AW3/6）槽0..2 红、槽3..5 蓝。
     # docs/254 起：MU101 会机动并开火，战斗 13.51s → 29.32s，故 mid/verdict 必然变（口径变更）。
     expect_hash(h, "slg_0111_03_mid.png", "C195789FE8361E55")
-    expect_hash(h, "slg_0111_04_verdict.png", "EDC8BC7EB2E41062")
+    # docs/265：WE200/WE202 真实开火改变 HUD 的武器/燃料读数 → verdict/finished 两图按新真值重钉
+    # （01/02/03 不变；两次实测逐字节一致）。
+    expect_hash(h, "slg_0111_04_verdict.png", "54D93D195E9C9AAD")
+    expect_hash(h, "slg_0111_05_finished.png", "2241F28C4B424F14")
 
     # ---------- 3) 0121 result ----------
     print("\n[3/5] 0121 result 回归")
@@ -207,18 +279,39 @@ def main() -> int:
         in log,
         "成长合并：存档 trailer records[1] → MU101 攻 0.70→0.350 / 防 0.20→0.100（a5=0）",
     )
+    # docs/265：MU101 的 WE200（槽0）/WE202（槽3）在 adv→默认 SLG 路线同样建态并真开火：
+    #   WE200 21 发 12 中 × 315 → 槽0 前 HP 28740 → 槽0 14741 → 槽1 前 12221 → 槽1 击毁（伤害 12221）；
+    #   WE202 发射 1 枚 0 命中（在飞时 MU201 已被 0x1002 击毁）。
     must(
         "MU101 光束槽0命中 MU201" in log
-        and "HP 30000→16001，伤害 13999" in log
+        and "HP 28740→14741，伤害 13999" in log
         and "攻击0.35" in log,
-        "0x1002 槽0：攻击 0.35 → 伤害 13999（MU201 HP 30000→16001，非秒杀）",
+        "0x1002 槽0：攻击 0.35 → 伤害 13999（MU201 28740→14741；此前 WE200 4 中真扣 4×315）",
     )
     must(
         "MU101 光束槽1命中 MU201" in log
-        and "HP 16001→0，伤害 16001" in log
+        and "HP 12221→0，伤害 12221" in log
         and "攻击0.35" in log
         and "MU101 光束槽1击毁 MU201" in log,
-        "0x1002 槽1：攻击 0.35 → 伤害 16001 击毁 MU201（HP 16001→0）",
+        "0x1002 槽1：攻击 0.35 → 击毁 MU201（HP 12221→0，实际伤害 12221；此前 WE200 又 8 中）",
+    )
+    must(
+        "[SLG-WE200] setup（默认可玩流程真实对）" in log
+        and "[SLG-WE202] setup（默认可玩流程真实对）" in log,
+        "adv→默认 SLG 路线：WE200/WE202 均按同一套真实资产/火控建态",
+    )
+    adv_we200_fire = len(re.findall(r"^\[SLG-WE200 t=.*?\] FIRE shot=", log, re.M))
+    adv_we200_hit = re.findall(r"^\[SLG-WE200 t=.*? HIT\] shot=.*$", log, re.M)
+    must(adv_we200_fire == 21, f"adv→默认 SLG：WE200 实发 21 发，实际 {adv_we200_fire}")
+    must(adv_we200_hit and len(adv_we200_hit) == 12, f"adv→默认 SLG：WE200 命中 12 发，实际 {len(adv_we200_hit)}")
+    must(
+        all("hpApplied=true" in l and "dmg=315（trunc/max10）" in l for l in adv_we200_hit),
+        "adv→默认 SLG：WE200 12 发 HIT 全部 hpApplied=true、dmg=315",
+    )
+    must(
+        len(re.findall(r"^\[SLG-WE202 t=.*?\] LAUNCH shot=", log, re.M)) == 1
+        and len(re.findall(r"^\[SLG-WE202 t=.*? HIT\] shot=", log, re.M)) == 0,
+        "adv→默认 SLG：WE202 实发 1 枚 0 命中",
     )
     must(
         "跳转台账含 IDS0104=true" in log and "0140.scn" in log,

@@ -100,8 +100,8 @@ def main() -> int:
     expect_hash(h, "slg_0111_02_after_command.png", "C8EA59067C4CD539")
     # docs/202：HP 三态图标生效后，槽0..2（低血/阵亡 → _2）在 mid/verdict 变红；02 仍同旧基线。
     expect_hash(h, "slg_0111_03_mid.png", "7ADC66C721F42972")
-    expect_hash(h, "slg_0111_04_verdict.png", "D60AC6D17EF1531E")
-    expect_hash(h, "slg_0111_05_finished.png", "041578511137B358")
+    expect_hash(h, "slg_0111_04_verdict.png", "F4E81D368E3E2DD1")
+    expect_hash(h, "slg_0111_05_finished.png", "B06A2A11E1762499")
 
     # ---------- 2) hoverslot：pgusel + f ----------
     print("\n[2/2] hoverslot（槽0 焦点 f + pgusel；冻结后 pgusel 消失）")
@@ -113,8 +113,8 @@ def main() -> int:
     expect_hash(h, "slg_0111_02_after_command.png", "12C11983C33DD4E5")
     # docs/202：悬停槽0（低血 _2 → 悬停 _2f）叠在 HP 三态图标之上；02 仍同旧基线。
     expect_hash(h, "slg_0111_03_mid.png", "BA1DEEF904F3864B")
-    expect_hash(h, "slg_0111_04_verdict.png", "6540A0C3DE66E3C2")
-    expect_hash(h, "slg_0111_05_finished.png", "D3FACC42D0F93593")
+    expect_hash(h, "slg_0111_04_verdict.png", "4522495155B4B570")
+    expect_hash(h, "slg_0111_05_finished.png", "1618B51E45534930")
 
     # ---------- 3) hpstates：_1/_2/_2B 基础三态 ----------
     print("\n[3/4] hpstates（_1 黄 / _2 红 / _2B 深蓝 / _0 青）")
@@ -155,8 +155,8 @@ def main() -> int:
     expect_hash(h, "slg_0111_01_waiting.png", "E66A19EBB786A1DA")
     expect_hash(h, "slg_0111_02_after_command.png", "798E57A42D9B117F")
     expect_hash(h, "slg_0111_03_mid.png", "3E5375078E7DA574")
-    expect_hash(h, "slg_0111_04_verdict.png", "65562302820D83FD")
-    expect_hash(h, "slg_0111_05_finished.png", "8D65AD53AC26C712")
+    expect_hash(h, "slg_0111_04_verdict.png", "1AD7B005FDABFF20")
+    expect_hash(h, "slg_0111_05_finished.png", "3365718A1F28F409")
 
     # ---------- 6) collapseexpand：折叠后点击 pgcbt00 重新展开 ----------
     print("\n[6/9] collapseexpand（frame3 折叠 → frame24 点击 pgcbt00 → 重开 pgcbt01f；mid 恢复控制台）")
@@ -169,8 +169,8 @@ def main() -> int:
     expect_hash(h, "slg_0111_01_waiting.png", "E66A19EBB786A1DA")
     expect_hash(h, "slg_0111_02_after_command.png", "798E57A42D9B117F")
     expect_hash(h, "slg_0111_03_mid.png", "5AE20A0C5595EC21")
-    expect_hash(h, "slg_0111_04_verdict.png", "8811D2DAA77D46A1")
-    expect_hash(h, "slg_0111_05_finished.png", "806D7BEBB74E4AC8")
+    expect_hash(h, "slg_0111_04_verdict.png", "8C14D6C3FC27B6BF")
+    expect_hash(h, "slg_0111_05_finished.png", "BF357E1B4A349BD1")
 
     # ---------- 7) collapseaway：折叠后鼠标移开 → 普通 pgcbt00 ----------
     print("\n[7/9] collapseaway（frame3 折叠 → frame22 PointerMove(100,100) → mid/verdict 只剩普通蓝色 pgcbt00）")
@@ -183,8 +183,8 @@ def main() -> int:
     expect_hash(h, "slg_0111_01_waiting.png", "E66A19EBB786A1DA")
     expect_hash(h, "slg_0111_02_after_command.png", "798E57A42D9B117F")
     expect_hash(h, "slg_0111_03_mid.png", "5E9127A0429B5CEB")
-    expect_hash(h, "slg_0111_04_verdict.png", "89C1427EA957D181")
-    expect_hash(h, "slg_0111_05_finished.png", "94DE796136E10154")
+    expect_hash(h, "slg_0111_04_verdict.png", "5E267F8875CCD876")
+    expect_hash(h, "slg_0111_05_finished.png", "3FC4FA318A7D11AF")
 
     # ---------- 8) cambutton：pgcbt02 相机按钮点击 → cam2（不开打） ----------
     print("\n[8/9] cambutton（frame3 PointerMove(232,460)+Click → pgcbt02f 高亮 + cam1→cam2；PASS frames=1806）")
@@ -198,8 +198,8 @@ def main() -> int:
     expect_hash(h, "slg_0111_01_waiting.png", "E66A19EBB786A1DA")
     expect_hash(h, "slg_0111_02_after_command.png", "0EFEB6EC21939B99")
     expect_hash(h, "slg_0111_03_mid.png", "6707729CFBBF1040")
-    expect_hash(h, "slg_0111_04_verdict.png", "3490062C3CB01515")
-    expect_hash(h, "slg_0111_05_finished.png", "A7DB8735FB74A5A4")
+    expect_hash(h, "slg_0111_04_verdict.png", "565DC6D7580A4A75")
+    expect_hash(h, "slg_0111_05_finished.png", "62A681A0E292ECB9")
 
     # ---------- 9) cambuttontwice：同一 pgcbt02 连点两次 cam1→cam2→cam1 ----------
     print("\n[9/9] cambuttontwice（frame3 点 → cam2；frame24 再点 → cam1；mid/verdict 与默认仅按钮 f 区差异）")
@@ -215,8 +215,8 @@ def main() -> int:
     expect_hash(h, "slg_0111_01_waiting.png", "E66A19EBB786A1DA")
     expect_hash(h, "slg_0111_02_after_command.png", "0EFEB6EC21939B99")
     expect_hash(h, "slg_0111_03_mid.png", "6DDE41F80C418655")
-    expect_hash(h, "slg_0111_04_verdict.png", "09C1F2F66AA50DD5")
-    expect_hash(h, "slg_0111_05_finished.png", "224EB69EED9CDFAE")
+    expect_hash(h, "slg_0111_04_verdict.png", "C945DA1D07AF9BB5")
+    expect_hash(h, "slg_0111_05_finished.png", "E9431B6FD7498944")
 
     # ---------- 10) ratgreen：AW SP=100 探针 → pgumax1..5 满 SP 绿闪 ----------
     print("\n[10/10] ratgreen（frame3 debug SP=100 → 槽1..5 满 SP 绿闪真 .rat；verdict 目视绿/棕黄覆盖）")
@@ -229,8 +229,8 @@ def main() -> int:
     expect_hash(h, "slg_0111_01_waiting.png", "E66A19EBB786A1DA")
     expect_hash(h, "slg_0111_02_after_command.png", "20B8E55DDA75902F")
     expect_hash(h, "slg_0111_03_mid.png", "0BF0F640F8F4A30D")
-    expect_hash(h, "slg_0111_04_verdict.png", "6B381BFE5D38E656")
-    expect_hash(h, "slg_0111_05_finished.png", "C5159B7711740164")
+    expect_hash(h, "slg_0111_04_verdict.png", "452FC44660342C75")
+    expect_hash(h, "slg_0111_05_finished.png", "68D91F6E85F52DA0")
 
     print(f"\n通过断言 {len(PASSES)}，失败 {len(FAILS)}")
     if FAILS:

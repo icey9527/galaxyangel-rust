@@ -6163,6 +6163,12 @@ fn m1_real_coordinate_bridge_syncs_au_spawn_truth_once() {
 ///
 /// 这也钉住了「诚实失败模式」：若真实光束因任何原因不开火，MU201 会一直活着
 /// （→ 900s code 6），而不是被占位偷偷打死。
+///
+/// **docs/265 范围说明**：本测试用 `start_real(0x0111)`（headless，**不挂 real3d**）——
+/// WE200/WE202 建态需要 MU201 的真实模型包围球（`real3d.debug_unit_bounding_sphere`），
+/// 无 3D 时静默降级为 `aw_weapon=None`，所以本夹具里 MU201 的 HP 仍只由 0x1002 改变。
+/// 挂真 3D 的默认局（= 真机）里 WE200/WE202 也会真扣 MU201 的 HP，
+/// 见 `m1_real_0111_we200_we202_default_fire_hits_and_apply_hp`。
 #[test]
 #[cfg(feature = "slg-real")]
 fn m1_real_mu201_hp_only_drops_on_real_beam_hits() {
@@ -6478,5 +6484,186 @@ fn m1_real_0111_we670_default_return_fire_hits_and_applies_hp() {
     println!(
         "[0111-we670] frames={frames} fires={fires} hits={hits} MU101 hp drops={hp_after_drop:?} final_hp={} dist={:.1}",
         scene.unit("MU101").unwrap().hp, snap.dist
+    );
+}
+
+// ============================================================================
+// docs/265：默认局 MU101 槽0 WE200 机关炮 + 槽3 WE202 中型导弹（仅 0x0111）
+// ============================================================================
+
+/// docs/265：WE200/WE202 的 per-payload 门 —— 只有 0x0111 的 MU101→MU201 有；
+/// `0x0121` 与表外 payload 全 `None`（0121 行为不变）；表与 `M1_REAL_PAIRS` 同向。
+#[cfg(feature = "slg-real")]
+#[test]
+fn m1_real_aw_weapons_are_per_payload_only_0111() {
+    use super::scene::{
+        m1_real_aw_weapons_for_payload, m1_real_ids_for_payload, M1_REAL_AW_WEAPONS,
+    };
+    assert_eq!(
+        M1_REAL_AW_WEAPONS,
+        &[(0x0111u16, "MU101", "MU201")],
+        "docs/265：只有 0111 的 MU101 槽0 WE200 / 槽3 WE202 打 MU201"
+    );
+    assert_eq!(m1_real_aw_weapons_for_payload(0x0111), Some(("MU101", "MU201")));
+    for p in [0x0121u16, 0x0000, 0x0110, 0x0112, 0x0120, 0x0122, 0x0211, 0xFFFF] {
+        assert_eq!(
+            m1_real_aw_weapons_for_payload(p),
+            None,
+            "payload 0x{p:04X} 不得开 WE200/WE202"
+        );
+    }
+    // 与真实对同向（owner=MU101, target=MU201），不是 WE670 的反向。
+    assert_eq!(
+        m1_real_aw_weapons_for_payload(0x0111),
+        m1_real_ids_for_payload(0x0111)
+    );
+}
+
+/// docs/265：默认局 0x0111（挂真实 3D，等价真机首帧）的 **MU101 → MU201 真实普通武器**：
+/// * `[SLG-WE200] setup（默认可玩流程真实对）` / `[SLG-WE202] setup（默认可玩流程真实对）` 均建态；
+/// * WE200 真发弹（≥1）、真命中（≥1），每发命中 `hpApplied=true`、`dmg=315`（4751E0 f32 真值），
+///   `hit_damage_total == hits × 315`，且 MU201 的 `M1Unit.hp` 真的被扣（不是影子字段）；
+/// * WE202 槽3 至少真实 LAUNCH 1 枚（独立 `We202FireControl`，cooldown 20s）；
+/// * MU201 的**每一次**掉血都伴随一条真实武器日志（WE200/WE202 HIT 或 0x1002 命中）——
+///   占位既不打它也不打 MU101；
+/// * MU201 仍被 0x1002 槽1 击毁、`Advance`/`code=1` 不变；MU101 存活、WE670 仍真扣 345/发。
+///
+/// 同时钉「无 3D 静默降级」：不挂 real3d 的夹具不建 WE200/WE202 态（`m1_real_aw_stats()==None`），
+/// 所以既有 headless 测试（`m1_real_mu201_hp_only_drops_on_real_beam_hits` 等）只看到 0x1002。
+#[cfg(all(feature = "slg-real", feature = "debug-tools"))]
+#[test]
+fn m1_real_0111_we200_we202_default_fire_hits_and_apply_hp() {
+    // 无 real3d：不建 WE200/WE202 态（静默降级，不 panic、不打印）。
+    let Some(mut no3d) = start_real(0x0111) else {
+        return;
+    };
+    no3d.issue_all_attack();
+    no3d.tick(1.0 / 60.0);
+    assert!(
+        no3d.m1_real_aw_stats().is_none(),
+        "无 real3d 时不建 WE200/WE202 态（取不到 MU201 真实包围球 → 静默降级）"
+    );
+
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    if !scene.attach_real3d_for_test(0x0111) {
+        return; // 与其它依赖真实资产的测试同型跳过
+    }
+    scene.issue_all_attack();
+    let (mut seen_setup200, mut seen_setup202) = (false, false);
+    let (mut seen_first200, mut seen_first202) = (false, false);
+    let (mut seen_fire200, mut seen_hit200, mut seen_hp_applied) = (false, false, false);
+    let (mut seen_launch202,) = (false,);
+    let mut seen_beam_kill = false;
+    let mut seen_placeholder_kill_mu201 = false;
+    let mut prev = scene.unit("MU201").unwrap().hp;
+    let mut drop_ticks = 0u32;
+    let mut frames = 0u32;
+    let mut outcome = None;
+    while frames < 2400 && scene.busy() {
+        scene.tick(1.0 / 60.0);
+        frames += 1;
+        let l = scene.logs().join("\n");
+        if l.contains("[SLG-WE200] setup（默认可玩流程真实对）") {
+            seen_setup200 = true;
+        }
+        if l.contains("[SLG-WE202] setup（默认可玩流程真实对）") {
+            seen_setup202 = true;
+        }
+        if l.contains("[SLG-WE200") && l.contains("首次驱动（默认可玩流程真实对") {
+            seen_first200 = true;
+        }
+        if l.contains("[SLG-WE202") && l.contains("首次驱动（默认可玩流程真实对") {
+            seen_first202 = true;
+        }
+        if l.contains("[SLG-WE200") && l.contains(" FIRE shot=") {
+            seen_fire200 = true;
+        }
+        if l.contains("[SLG-WE200") && l.contains(" HIT] shot=") {
+            seen_hit200 = true;
+        }
+        if l.contains("[SLG-WE200") && l.contains("hpApplied=true") {
+            seen_hp_applied = true;
+        }
+        if l.contains("[SLG-WE202") && l.contains("] LAUNCH shot=") {
+            seen_launch202 = true;
+        }
+        if l.contains("光束槽1击毁 MU201") {
+            seen_beam_kill = true;
+        }
+        if l.contains("[M1占位") && l.contains("击毁 MU201") {
+            seen_placeholder_kill_mu201 = true;
+        }
+        // MU201 的每一次掉血都必须同 tick 有真实武器日志（WE200/WE202 HIT 或 0x1002 命中）。
+        let cur = scene.unit("MU201").unwrap().hp;
+        if cur != prev {
+            drop_ticks += 1;
+            let real_weapon_log = (l.contains("[SLG-WE200") && l.contains(" HIT] shot="))
+                || (l.contains("[SLG-WE202") && l.contains(" HIT] shot="))
+                || l.contains("光束槽0命中 MU201")
+                || l.contains("光束槽1命中 MU201");
+            assert!(
+                real_weapon_log,
+                "第 {frames} 帧 MU201 HP {prev}→{cur} 没有真实武器（WE200/WE202/0x1002）命中日志：{l}"
+            );
+            assert!(cur < prev, "MU201 HP 只能下降：{prev}→{cur}");
+            prev = cur;
+        }
+        if !scene.busy() {
+            outcome = scene.take_outcome();
+        }
+    }
+    assert!(seen_setup200, "WE200 应在默认局建态（[SLG-WE200] setup（默认可玩流程真实对））");
+    assert!(seen_setup202, "WE202 应在默认局建态（[SLG-WE202] setup（默认可玩流程真实对））");
+    assert!(seen_first200, "WE200 应在默认局首次驱动（状态 1/2 动作帧）");
+    assert!(seen_first202, "WE202 应在默认局首次驱动（状态 1/2 动作帧）");
+    assert!(seen_fire200, "WE200 应有真实 FIRE");
+    assert!(seen_hit200, "WE200 应有真实 HIT");
+    assert!(seen_hp_applied, "WE200 命中行必须 hpApplied=true（真写 M1Unit.hp）");
+    assert!(seen_launch202, "WE202 槽3 应有真实 LAUNCH");
+    let (spawned, hits, hits_hp_applied, hit_damage_total, launched, hits202, applied202, dmg202) =
+        scene.m1_real_aw_stats().expect("0111 默认局（有 3D）必须已建 WE200/WE202 态");
+    assert!(spawned >= 1, "WE200 至少实发 1 发（实测 {spawned}）");
+    assert!(hits >= 1, "WE200 至少实命中 1 发（实测 {hits}）");
+    assert_eq!(hits_hp_applied, hits, "WE200 每一发 HIT 都必须真扣血（hpApplied == hits）");
+    assert_eq!(
+        hit_damage_total,
+        hits as i64 * 315,
+        "WE200 HP 实扣总量必须 == 命中数 × 4751E0 真值 315（hits={hits}，实扣={hit_damage_total}）"
+    );
+    assert_eq!(
+        dmg202,
+        applied202 as i64 * 4200,
+        "WE202 HP 实扣总量 == 命中数 × 4751E0 真值 4200"
+    );
+    assert!(launched >= 1, "WE202 槽3 至少真实 LAUNCH 1 枚（实测 {launched}）");
+    assert_eq!(
+        applied202, hits202,
+        "WE202 每一发 HIT 都必须真扣血（hpApplied == hits）"
+    );
+    assert!(drop_ticks >= 2, "MU201 的 HP 必须被真实武器真的扣过（掉血 tick 数 {drop_ticks}）");
+    assert!(!seen_placeholder_kill_mu201, "MU201 不得被 M1 占位击毁");
+    assert!(
+        scene.unit("MU201").unwrap().alive == false,
+        "MU201 最终应被真实武器击毁"
+    );
+    assert_eq!(outcome, Some(SlgOutcome::Advance), "结局仍 Advance（code=1）");
+    assert_eq!(scene.last_code(), Some(1), "判定 code=1");
+    assert!(seen_beam_kill, "MU201 仍由真实 0x1002 槽1 击毁（WE200 来不及打死它）");
+    // MU101 只被 WE670 打（345/发）；WE200/WE202 目标只有 MU201，不会反过来伤 MU101。
+    let (_, _, _, we670_dmg) = scene.m1_real_we670_stats().expect("WE670 态");
+    assert_eq!(
+        5000 - scene.unit("MU101").unwrap().hp,
+        we670_dmg,
+        "MU101 的掉血总量必须只等于 WE670 的 hit_damage_total（{}）",
+        we670_dmg
+    );
+    assert!(scene.unit("MU101").unwrap().alive, "MU101 仍存活");
+    assert!(frames < 2400, "默认预算内完成（实测 {frames} 帧）");
+    println!(
+        "[0111-we200] frames={frames} we200_fires={spawned} we200_hits={hits} we200_dmg={hit_damage_total} we202_launched={launched} we202_hits={hits202} we202_dmg={dmg202} MU201_final_hp={} MU101_hp={}",
+        scene.unit("MU201").unwrap().hp,
+        scene.unit("MU101").unwrap().hp
     );
 }
