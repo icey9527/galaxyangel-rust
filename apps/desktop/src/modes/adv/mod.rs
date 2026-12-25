@@ -1576,6 +1576,20 @@ struct AdvScene {
     slg: Option<crate::modes::slg::SlgScene>,
     /// 已出栈、等下一次 `sprites()` / `release_gpu()` 释放 GPU 贴图的 SLG。
     slg_gc: Vec<crate::modes::slg::SlgScene>,
+    /// docs/259（仅 debug-tools）：SLG 出栈那一刻（`apply_slg_outcome`，`self.slg.take()` 之后、
+    /// `slg` 还在手上时）的判定快照 `(last_code, win_bit, battle_elapsed)`。**只读观测字段**，
+    /// 不参与任何生产路由/回写/数值。
+    ///
+    /// 为什么需要：高倍 `--time-scale`（如 64×）下一次 `AdvScene::tick` 会跑完「判出 code +
+    /// 0.6 s 收尾 + SLG 出栈」，`SlgScene` 随即进 `slg_gc`，事后 `debug_slg_probe` 取不到
+    /// `last_code`；`AdvSlgProbe` 把它透传成 `last_code_on_exit` 等，供调试状态机在
+    /// 「没有在屏判定帧」时取证兜底（loss 断言仍严格比 `Some(6)` / `Some(false)`）。
+    #[cfg(feature = "debug-tools")]
+    slg_exit_code: Option<u8>,
+    #[cfg(feature = "debug-tools")]
+    slg_exit_win: Option<bool>,
+    #[cfg(feature = "debug-tools")]
+    slg_exit_elapsed: f32,
     /// ★ docs/242 §6.1：正常 ADV 驱动 SLG 的**音效泵**（仅 `debug-tools`）。
     ///
     /// M 键装载的真实战斗预览（docs/239/241）会往 `SlgScene::sfx_events` 产真实
@@ -2659,6 +2673,12 @@ impl AdvScene {
             map_gc: Vec::new(),
             slg: None,
             slg_gc: Vec::new(),
+            #[cfg(feature = "debug-tools")]
+            slg_exit_code: None,
+            #[cfg(feature = "debug-tools")]
+            slg_exit_win: None,
+            #[cfg(feature = "debug-tools")]
+            slg_exit_elapsed: 0.0,
             #[cfg(feature = "debug-tools")]
             slg_sfx: None,
             slg_result: None,
@@ -3996,6 +4016,16 @@ impl AdvScene {
             self.slg_sfx = None;
         }
         let code = slg.last_code();
+        // docs/259（仅 debug-tools）：出栈快照 —— `self.slg.take()` 之后 `slg` 仍在手上，
+        // 把 (last_code, win_bit, battle_elapsed) 记到只读观测字段；SLG 即将进 `slg_gc`，
+        // 之后 `debug_slg_probe` 的 `slg.and_then(|s| s.last_code())` 恒为 None。
+        // 不改变下面任何 outcome 路由 / victory 回写 / 数值。
+        #[cfg(feature = "debug-tools")]
+        {
+            self.slg_exit_code = code;
+            self.slg_exit_win = slg.win_bit();
+            self.slg_exit_elapsed = slg.battle_elapsed();
+        }
         if let Some(w) = slg.victory_write().cloned() {
             // docs/175 §8：victory 回写（M1 最小集合）——记录 [9..11] + blob[19]/[21] + VM rebind。
             self.driver.note_slg_victory(&w);
@@ -10661,6 +10691,14 @@ pub(crate) struct AdvSlgProbe {
     pub battle_elapsed: f32,
     /// 判定 code（1..7；未判定 `None`）。
     pub last_code: Option<u8>,
+    /// docs/259：SLG 出栈那一刻（`apply_slg_outcome`）从 `SlgScene` 取下的判定快照。
+    /// 未出栈时 `last_code_on_exit=None` / `win_on_exit=None` / `elapsed_on_exit=0.0`。
+    /// 高倍 `--time-scale` 下「判出 + 0.6 s 收尾 + 出栈」落在同一渲染帧时，探针的
+    /// `slg_present`/`last_code` 永远采不到判定帧，loss 分支改用这里的出栈快照；
+    /// 断言不因此放宽（仍要求 `Some(6)` && `Some(false)`）。
+    pub last_code_on_exit: Option<u8>,
+    pub win_on_exit: Option<bool>,
+    pub elapsed_on_exit: f32,
     /// docs/251：胜负位（原版 `ctx+12684` 的等价物；`m2realjudge` 真结算后才有值）。
     pub win: Option<bool>,
     /// docs/251：SLG 是否已 finalize（`finished`；`m2realjudge` 真结算后由 judge 置位）。
@@ -10809,6 +10847,9 @@ impl AdvSession {
             preview_finished: slg.is_some_and(|s| s.preview_finished()),
             battle_elapsed: slg.map_or(0.0, |s| s.battle_elapsed()),
             last_code: slg.and_then(|s| s.last_code()),
+            last_code_on_exit: scene.slg_exit_code,
+            win_on_exit: scene.slg_exit_win,
+            elapsed_on_exit: scene.slg_exit_elapsed,
             win: slg.and_then(|s| s.win_bit()),
             finished: slg.is_some_and(|s| s.is_finished()),
             aw_alive,

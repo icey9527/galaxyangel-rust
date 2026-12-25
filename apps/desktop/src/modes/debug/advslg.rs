@@ -304,6 +304,12 @@ pub(crate) struct Obs {
     pub(crate) preview_finished: bool,
     pub(crate) battle_elapsed: f32,
     pub(crate) last_code: Option<u8>,
+    /// docs/259：SLG 出栈那一刻（`apply_slg_outcome`）的判定快照。只有出栈后才有值；
+    /// 高倍 `--time-scale` 下「判出 code + 0.6 s 收尾 + 出栈」落在同一渲染帧时，探针的
+    /// `slg_present`/`last_code` 取不到在屏判定帧，loss 分支用这里的快照兜底（断言不放宽）。
+    pub(crate) last_code_on_exit: Option<u8>,
+    pub(crate) win_on_exit: Option<bool>,
+    pub(crate) elapsed_on_exit: f32,
     /// docs/251：胜负位（原版 `ctx+12684` 等价物；`m2realjudge` 真结算后才有值）。
     pub(crate) win: Option<bool>,
     /// docs/251：SLG 是否已 finalize（`finished`）。
@@ -336,6 +342,9 @@ impl Obs {
             preview_finished: p.preview_finished,
             battle_elapsed: p.battle_elapsed,
             last_code: p.last_code,
+            last_code_on_exit: p.last_code_on_exit,
+            win_on_exit: p.win_on_exit,
+            elapsed_on_exit: p.elapsed_on_exit,
             win: p.win,
             finished: p.finished,
             ef_alive: p.ef_alive,
@@ -382,6 +391,8 @@ pub(crate) struct Pilot {
     realjudge: bool,
     /// docs/252：`--realjudge --loss`（失败分支：900s → code 6 → GameOver → type 17）。
     loss: bool,
+    /// docs/259：`--time-scale`（只用于观测日志写明倍率，不参与判定）。
+    time_scale: u32,
     /// docs/251：`--realjudge` 下**在屏时观测到**的判定 code / 胜负位 / 战斗时长。
     ///
     /// 为什么要在屏时抓：SLG 出栈（跳章）后 `scene.slg` 为 `None`，probe 取不到 `last_code`，
@@ -389,6 +400,10 @@ pub(crate) struct Pilot {
     observed_code: Option<u8>,
     observed_win: Option<bool>,
     observed_elapsed: f32,
+    /// docs/259：上面的 `observed_*` 是否取自 **SLG 出栈快照**（`last_code_on_exit`）。
+    /// `true` = 高倍 `--time-scale` 下没有任何可用的在屏判定帧 → 04 截图跳过；
+    /// 断言仍严格比 `Some(6)` / `Some(false)`（只改变取证来源，不放松判据）。
+    pub(crate) observed_at_exit: bool,
     interrupt_frames: Option<u64>,
     /// M 键只按一次。
     m_pressed: bool,
@@ -415,9 +430,11 @@ impl Pilot {
             no_m: opts.no_m,
             realjudge: opts.realjudge,
             loss: opts.loss,
+            time_scale: opts.time_scale,
             observed_code: None,
             observed_win: None,
             observed_elapsed: 0.0,
+            observed_at_exit: false,
             interrupt_frames: opts.interrupt_frames,
             m_pressed: false,
             mid_shot_done: false,
@@ -580,10 +597,29 @@ impl Pilot {
                 // docs/252（`--loss`）：失败分支。judge 判出（必须 code=6 负）后等真结算把 SLG
                 // 出栈（`apply_slg_outcome` → GameOver → type 17 → 回标题/干净退出）。
                 if self.loss {
+                    // docs/259：高倍 `--time-scale`（如 64×）下一次 `AdvScene::tick` 可连跑
+                    // 「判出 code + 0.6 s 收尾（约 37 子步）+ SLG 出栈」，探针可能整帧都采不到
+                    // `slg_present && last_code=Some(6)`。`apply_slg_outcome` 已在出栈那一刻
+                    // 把 `(last_code, win_bit, battle_elapsed)` 记进出栈快照；这里用快照兜底，
+                    // 并如实记录「无在屏判定帧 → 跳过 04 截图」。**断言不放宽**：
+                    // check_after_tick 的 loss_code6 仍要求 `Some(6)` && `Some(false)`。
                     if !o.slg_present && self.observed_code.is_none() {
-                        return vec![Cmd::Fail(
-                            "m2realjudgeloss：SLG 在判出前出栈（未形成失败结算）".to_owned(),
-                        )];
+                        let Some(code) = o.last_code_on_exit else {
+                            return vec![Cmd::Fail(
+                                "m2realjudgeloss：SLG 在判出前出栈（未形成失败结算；出栈快照 last_code=None）"
+                                    .to_owned(),
+                            )];
+                        };
+                        self.observed_code = Some(code);
+                        self.observed_win = o.win_on_exit;
+                        self.observed_elapsed = o.elapsed_on_exit;
+                        self.observed_at_exit = true;
+                        println!(
+                            "[adv-slg] m2realjudgeloss 出栈快照：code={code} win={:?} battle_elapsed={:.3}s（{}× 无在屏判定帧：判定与 0.6s 收尾/出栈落在同一渲染帧 → 跳过 04_realjudge_loss_verdict 截图；断言仍要求 code=6/win=false）",
+                            o.win_on_exit, o.elapsed_on_exit, self.time_scale
+                        );
+                        self.goto(Phase::RealJudgeLossSettled);
+                        return Vec::new();
                     }
                     if let Some(code) = o.last_code {
                         self.observed_code = Some(code);
@@ -596,6 +632,14 @@ impl Pilot {
                             );
                             return vec![c];
                         }
+                        self.goto(Phase::RealJudgeLossSettled);
+                        return Vec::new();
+                    }
+                    // docs/259：在屏采到 code 的那一帧，tick 里 SLG 可能已完成 0.6 s 收尾并出栈；
+                    // 下一帧观测是 `slg_present=false` / `last_code=None` 但 `observed_code=Some`
+                    // （首条 Fail 不命中、`last_code` 分支也不命中）。旧逻辑会停在本阶段空转到
+                    // `--max-frames`（64× 复现到的第二种假 FAIL）→ 按观测转进收尾阶段等 05。
+                    if self.observed_code.is_some() && !o.slg_present {
                         self.goto(Phase::RealJudgeLossSettled);
                         return Vec::new();
                     }
@@ -792,6 +836,13 @@ fn phase_name(p: Phase) -> &'static str {
     }
 }
 
+/// docs/259：失败分支（`--realjudge --loss`）的判定码/胜负位唯一判据 —— 无论取自
+/// 「在屏观测」还是「`apply_slg_outcome` 出栈快照」，都**只**接受 `code==Some(6)` 且
+/// `win==Some(false)`；出栈快照只是换了取证来源，不放宽断言。
+fn loss_code6_verdict_ok(code: Option<u8>, win: Option<bool>) -> bool {
+    code == Some(6) && win == Some(false)
+}
+
 // ---------------------------------------------------------------------------
 // 断言台账
 // ---------------------------------------------------------------------------
@@ -966,6 +1017,28 @@ impl Auto {
             }
             // ② 真实 dt 推进（与玩家窗口同一条 `AdvScene::tick`；SLG 音效泵已在其 SLG 分支里）。
             session.tick(dt.max(0.0));
+            // ②b docs/259：`04_realjudge_loss_verdict` 要截的是「SLG 在屏的判定帧」。Shot 指令在
+            // `decide`（tick 前）发出、renderer 请求却在 tick 之后才交；高倍 `--time-scale` 下本帧
+            // tick 可能已跑完 0.6 s 收尾并把 SLG 出栈（`sprites` 随即画回 ADV）——此时硬拍只会得到
+            // 一张挂着 verdict 名字的 ADV 舰桥图（64× 基线实测）。所以 tick 后再确认一次：
+            // 只有 `slg_present && last_code.is_some()` 才真正请求；否则如实跳过并打日志。
+            // 32× 下 tick 后 SLG 仍带着 last_code 在屏 → 与旧逻辑同一帧请求，行为不变。
+            if want_shot.as_deref() == Some("04_realjudge_loss_verdict") {
+                let after_tick = session.debug_slg_probe();
+                if !(after_tick.slg_present && after_tick.last_code.is_some()) {
+                    println!(
+                        "[adv-slg] {}× 无在屏判定帧（tick 前 last_code={:?}；tick 后 slg_present={} last_code={:?}，判定与 0.6s 收尾/出栈落在同一渲染帧）：跳过 04_realjudge_loss_verdict 截图（判据改用 apply_slg_outcome 出栈快照 last_code={:?} win={:?} @{:.3}s）",
+                        self.opts.time_scale,
+                        obs.last_code,
+                        after_tick.slg_present,
+                        after_tick.last_code,
+                        after_tick.last_code_on_exit,
+                        after_tick.win_on_exit,
+                        after_tick.elapsed_on_exit
+                    );
+                    want_shot = None;
+                }
+            }
         }
         // ③ 渲染（SLG 在屏时 `sprites` 画真实 3D + HUD）。
         let sprites = self
@@ -994,9 +1067,10 @@ impl Auto {
             let base = self.baseline;
             self.checks.add(
                 "loss_code6",
-                self.pilot.observed_code == Some(6) && self.pilot.observed_win == Some(false),
+                loss_code6_verdict_ok(self.pilot.observed_code, self.pilot.observed_win),
                 format!(
-                    "在屏观测 code={:?} win={:?} battle_elapsed={:.3}s（期望 Some(6)/Some(false)；ctx+64<=1e-4）",
+                    "{}观测 code={:?} win={:?} battle_elapsed={:.3}s（期望 Some(6)/Some(false)；ctx+64<=1e-4）",
+                    if self.pilot.observed_at_exit { "出栈快照（无在屏判定帧）" } else { "在屏" },
                     self.pilot.observed_code, self.pilot.observed_win, self.pilot.observed_elapsed
                 ),
             );
@@ -1320,10 +1394,19 @@ pub(super) fn run(opts: Opts) -> ExitCode {
         return ExitCode::FAILURE;
     }
     if auto.opts.loss {
-        println!(
-            "[adv-slg] PASS：真实 AdvScene→SLG→**m2realjudgeloss（真实战斗+真实判定+占位伤害已压制·调试）**（在屏 code={:?} win={:?} @{:.3}s）→真 finalize→GameOver→type 17 交还宿主（回标题/干净退出）→**不写存档**（victory_write=None、blob 逐字节不变）→全链路通过（exit 0；仅 debug-tools 自测；无真实键鼠）",
-            auto.pilot.observed_code, auto.pilot.observed_win, auto.pilot.observed_elapsed
-        );
+        if auto.pilot.observed_at_exit {
+            // docs/259：高倍 `--time-scale` 下没有可用的在屏判定帧，code/win/elapsed 取自
+            // `apply_slg_outcome` 的出栈快照；如实标注来源，不冒充「在屏」。
+            println!(
+                "[adv-slg] PASS：真实 AdvScene→SLG→**m2realjudgeloss（真实战斗+真实判定+占位伤害已压制·调试）**（出栈快照 code={:?} win={:?} @{:.3}s；{}× 无在屏判定帧，04 截图已按实跳过）→真 finalize→GameOver→type 17 交还宿主（回标题/干净退出）→**不写存档**（victory_write=None、blob 逐字节不变）→全链路通过（exit 0；仅 debug-tools 自测；无真实键鼠）",
+                auto.pilot.observed_code, auto.pilot.observed_win, auto.pilot.observed_elapsed, auto.opts.time_scale
+            );
+        } else {
+            println!(
+                "[adv-slg] PASS：真实 AdvScene→SLG→**m2realjudgeloss（真实战斗+真实判定+占位伤害已压制·调试）**（在屏 code={:?} win={:?} @{:.3}s）→真 finalize→GameOver→type 17 交还宿主（回标题/干净退出）→**不写存档**（victory_write=None、blob 逐字节不变）→全链路通过（exit 0；仅 debug-tools 自测；无真实键鼠）",
+                auto.pilot.observed_code, auto.pilot.observed_win, auto.pilot.observed_elapsed
+            );
+        }
     } else if auto.opts.realjudge {
         println!(
             "[adv-slg] PASS：真实 AdvScene→SLG→**m2realjudge 真实战斗+真实判定**（在屏 code={:?} win={:?} @{:.3}s）→真 finalize→outcome→真回写（blob[19]/[21] 增量）→0140.scn 跳章→全链路通过（exit 0；仅 debug-tools 自测；无真实键鼠）",
@@ -1755,5 +1838,165 @@ mod tests {
             "必须说明不注入真实输入：{text}"
         );
         assert!(text.contains("--no-m"), "必须说明对照路径：{text}");
+    }
+
+    fn loss_pilot(time_scale: u32) -> Pilot {
+        let mut p = pilot(Opts {
+            realjudge: true,
+            loss: true,
+            time_scale,
+            ..Opts::default()
+        });
+        p.phase = Phase::RealJudgeRunning;
+        p
+    }
+
+    /// docs/259：64× 一次 tick 内「判出 code=6 + 0.6 s 收尾 + SLG 出栈」→ 探针整帧采不到
+    /// `slg_present && last_code=Some(6)`。loss 分支必须用 `apply_slg_outcome` 的出栈快照兜底：
+    /// 不 Fail、不空转、记为出栈观测、跳过 04 截图（无在屏判定帧），并继续走 05/收尾。
+    #[test]
+    fn loss_falls_back_to_exit_snapshot_when_no_on_screen_verdict_frame() {
+        let mut p = loss_pilot(64);
+        let after_pop = Obs {
+            slg_present: false,
+            last_code: None,
+            last_code_on_exit: Some(6),
+            win_on_exit: Some(false),
+            elapsed_on_exit: 900.622,
+            title_requested: true,
+            script: "9998.scn".to_owned(),
+            ..Obs::default()
+        };
+        let cmds = p.decide(&after_pop);
+        assert!(cmds.is_empty(), "出栈快照兜底不能发 Fail / 04 截图：{cmds:?}");
+        assert_eq!(p.phase, Phase::RealJudgeLossSettled);
+        assert_eq!(p.observed_code, Some(6));
+        assert_eq!(p.observed_win, Some(false));
+        assert!((p.observed_elapsed - 900.622).abs() < 1e-4);
+        assert!(p.observed_at_exit, "必须如实标记取自出栈快照");
+        assert!(!p.shot_tags.contains(&"04_realjudge_loss_verdict"), "04 截图必须跳过");
+        assert!(loss_code6_verdict_ok(p.observed_code, p.observed_win));
+        // 后续阶段照常：SLG 已出栈 → 拍 05 → VerifyDone（不依赖 04）。
+        let cmds = p.decide(&after_pop);
+        assert_eq!(shots_of(&cmds), vec!["05_realjudge_loss_gameover".to_owned()]);
+        assert_eq!(p.phase, Phase::RealJudgeLossSettled);
+        let _ = p.decide(&after_pop);
+        assert_eq!(p.phase, Phase::VerifyDone);
+    }
+
+    /// docs/259：断言没放宽 —— 出栈快照同样必须 code==6 && win==Some(false) 才算过；
+    /// None / 胜局 / 胜负位缺失都不过。
+    #[test]
+    fn loss_verdict_predicate_stays_strict_for_exit_snapshot() {
+        assert!(loss_code6_verdict_ok(Some(6), Some(false)));
+        for (code, win) in [
+            (Some(6), Some(true)),
+            (Some(6), None),
+            (Some(1), Some(false)),
+            (None, Some(false)),
+            (Some(5), Some(false)),
+            (Some(7), Some(false)),
+        ] {
+            assert!(!loss_code6_verdict_ok(code, win), "code={code:?} win={win:?} 不得通过");
+        }
+    }
+
+    /// docs/259：出栈快照只有在 SLG 真的出栈（`!slg_present`）且还没拿到在屏观测时才兜底；
+    /// SLG 还在屏时快照不得抢先覆盖判定。
+    #[test]
+    fn loss_exit_snapshot_is_ignored_while_slg_still_present() {
+        let mut p = loss_pilot(64);
+        let running_without_code = Obs {
+            slg_present: true,
+            last_code: None,
+            last_code_on_exit: Some(6),
+            win_on_exit: Some(false),
+            elapsed_on_exit: 900.622,
+            battle_elapsed: 0.0,
+            ..Obs::default()
+        };
+        let cmds = p.decide(&running_without_code);
+        assert!(cmds.is_empty(), "{cmds:?}");
+        assert_eq!(p.phase, Phase::RealJudgeRunning);
+        assert_eq!(p.observed_code, None);
+        assert!(!p.observed_at_exit);
+    }
+
+    /// docs/259：第二种 64× 时序 —— decide 先在屏采到 code=6 并请求 04，但同一帧 tick 收完尾出栈；
+    /// 下一帧 `slg_present=false` 且 `last_code=None`。旧逻辑既不 Fail 也不转阶段，空转到
+    /// --max-frames；现在必须转 RealJudgeLossSettled 并继续拍 05，且保留在屏观测值（不被快照覆盖）。
+    #[test]
+    fn loss_transitions_to_settled_when_slg_pops_in_same_tick_after_on_screen_code() {
+        let mut p = loss_pilot(64);
+        let on_screen = Obs {
+            slg_present: true,
+            last_code: Some(6),
+            win: Some(false),
+            battle_elapsed: 900.022,
+            script: "9998.scn".to_owned(),
+            ..Obs::default()
+        };
+        let cmds = p.decide(&on_screen);
+        assert_eq!(shots_of(&cmds), vec!["04_realjudge_loss_verdict".to_owned()]);
+        assert_eq!(p.observed_code, Some(6));
+        assert!(!p.observed_at_exit);
+        let popped = Obs {
+            slg_present: false,
+            last_code: None,
+            last_code_on_exit: Some(6),
+            win_on_exit: Some(false),
+            elapsed_on_exit: 900.622,
+            title_requested: true,
+            script: "9998.scn".to_owned(),
+            ..Obs::default()
+        };
+        let cmds = p.decide(&popped);
+        assert!(cmds.is_empty(), "出栈后应转阶段而不是 Fail/空转：{cmds:?}");
+        assert_eq!(p.phase, Phase::RealJudgeLossSettled);
+        assert_eq!(p.observed_code, Some(6));
+        assert_eq!(p.observed_win, Some(false));
+        assert!((p.observed_elapsed - 900.022).abs() < 1e-4, "保留在屏观测的 elapsed");
+        assert!(!p.observed_at_exit, "在屏观测过就不算出栈快照兜底");
+        let cmds = p.decide(&popped);
+        assert_eq!(shots_of(&cmds), vec!["05_realjudge_loss_gameover".to_owned()]);
+        assert_eq!(p.phase, Phase::RealJudgeLossSettled);
+        let _ = p.decide(&popped);
+        assert_eq!(p.phase, Phase::VerifyDone);
+    }
+
+    /// docs/259：SLG 出栈但连出栈快照都没有 last_code（真·判出前出栈）→ 仍必须 Fail（原断言保留）。
+    #[test]
+    fn loss_fails_when_slg_pops_without_code_and_without_exit_snapshot() {
+        let mut p = loss_pilot(64);
+        let popped = Obs {
+            slg_present: false,
+            last_code: None,
+            last_code_on_exit: None,
+            win_on_exit: None,
+            title_requested: true,
+            ..Obs::default()
+        };
+        let cmds = p.decide(&popped);
+        assert!(matches!(cmds.as_slice(), [Cmd::Fail(_)]), "{cmds:?}");
+        assert_eq!(p.phase, Phase::RealJudgeRunning);
+    }
+
+    /// docs/259：探针 → Obs 透传三个出栈快照字段（缺省 None/None/0.0）。
+    #[test]
+    fn obs_from_probe_carries_exit_snapshot() {
+        let probe = AdvSlgProbe {
+            last_code_on_exit: Some(6),
+            win_on_exit: Some(false),
+            elapsed_on_exit: 900.622,
+            ..AdvSlgProbe::default()
+        };
+        let o = Obs::from_probe(&probe);
+        assert_eq!(o.last_code_on_exit, Some(6));
+        assert_eq!(o.win_on_exit, Some(false));
+        assert!((o.elapsed_on_exit - 900.622).abs() < 1e-4);
+        let empty = Obs::from_probe(&AdvSlgProbe::default());
+        assert_eq!(empty.last_code_on_exit, None);
+        assert_eq!(empty.win_on_exit, None);
+        assert_eq!(empty.elapsed_on_exit, 0.0);
     }
 }
