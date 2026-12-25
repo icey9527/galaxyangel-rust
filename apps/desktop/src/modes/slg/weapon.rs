@@ -1225,6 +1225,9 @@ pub(crate) fn slew_turret_479560(
 
 /// MU101（UN1002 / PI1002）的 `owner_type` = `unit+432` = 0x1002（不是 0x1000）。
 pub(crate) const OWNER_TYPE_MU101: u16 = 0x1002;
+/// docs/277 §1.3 / docs/279：MU100（UN1001 / PI1001）的 `owner_type` = `unit+432` = **0x1001**。
+/// 它在 479B50 外层门里同时是“对死目标也放行”的豁免码（原版 `cmp ax,0x1001 / je 开火体`）。
+pub(crate) const OWNER_TYPE_MU100: u16 = 0x1001;
 /// MU201（UN2107 / PI2001）的 `owner_type` = `unit+432` = 0x2001（不是 0x2107 / 0x2000）。
 pub(crate) const OWNER_TYPE_MU201: u16 = 0x2001;
 /// `479B50` 外层门：目标已死时仍放行的 `owner_type` 豁免码之一（原版 `cmp ax,0x1001`）。

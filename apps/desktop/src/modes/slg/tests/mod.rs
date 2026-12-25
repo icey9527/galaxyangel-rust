@@ -7096,3 +7096,318 @@ fn d5_code2_empty_chain_wins_but_extra_codes_gate_stays_closed() {
         "单位表为空（空链）→ code 2 直接胜"
     );
 }
+
+
+/// docs/279：**默认关** —— 开关关时 MU100/WE100 第二实例一行都不跑：
+/// 不建态、不同步 au、不打印、不让位（MU100 仍按旧 M1 占位开火）。
+#[test]
+#[cfg(feature = "slg-real")]
+fn m1_mu100_we100_switch_off_is_default_off_and_placeholder_still_attacks() {
+    let Some(mut off) = start_real(0x0111) else {
+        return;
+    };
+    assert_eq!(
+        super::scene::M1_ENABLE_MU100_WE100,
+        false,
+        "总开关必须默认 false（0111/0121 默认局行为不变的前提）"
+    );
+    let pos_before = off.unit("MU100").unwrap().pos;
+    off.issue_all_attack();
+    off.tick(1.0 / 60.0);
+    assert!(off.m1_real_mu100_snapshot().is_none(), "默认关：MU100 不得建态");
+    assert!(off.m1_real_we100_stats().is_none(), "默认关：WE100 不得建态");
+    assert_eq!(
+        off.unit("MU100").unwrap().pos,
+        pos_before,
+        "默认关：MU100 规则层坐标不动（不同步 au、不推进）"
+    );
+    assert_ne!(
+        off.unit("MU100").unwrap().pos,
+        [1400.0, 0.0, -5600.0],
+        "默认关：不得把 MU100 同步到 GA001 au 出生点"
+    );
+    assert!(
+        !off.logs().iter().any(|l| l.contains("[SLG-WE100")),
+        "默认关：不得有任何 [SLG-WE100 日志"
+    );
+    for _ in 0..60 {
+        off.tick(1.0 / 60.0);
+    }
+    assert!(
+        off.unit("MU100").unwrap().shots_fired > 0,
+        "默认关：MU100 仍按旧 M1 占位开火（没有被让位）"
+    );
+}
+
+/// docs/279：MU100 / WE100 第二实例的**垂直验收夹具**（开关只由测试夹具打开）。
+///
+/// 跨过 docs/277 §4 的时间线阻塞：默认 0111 在 29.32s 全歼结束、MU100 最早 ~32.9s 才进
+/// WE100 射程。夹具 `enable_m1_mu100_only_fixture_for_test` 关掉 MU101 主实例并压制全部
+/// M1 占位伤害，只留 MU100 的真实 489E50 接近 + WE100 火控/实弹（**不改任何数值**）。
+///
+/// 钉住的真值（本机实测，确定性）：
+/// * 首帧坐标桥：MU100 = GA001 `(1400,0,-5600)`，初距 17210.752；
+/// * state1：f=1779（t≈29.65s）dist=3953.3 < far=4000；
+/// * 停点：f=2170 dist=1796.71（≈1800，`dist <= 1800` 的第一个 tick）；
+/// * 两管最小 θ = 0.3897° / 0.3947°（均 ≤ 4°）；
+/// * 首发 f=2131；到 f=2400：would_fire=30 / fired=30 / hits=26 / 每发 raw=150 → dmg=150；
+///   MU201 HP 30000→26100 = 26×150；MU100 fuel 10000→9820（30 发 ×1 + 走 15000 距离 ×10/1000）；
+/// * MU100 的占位 `shots_fired` 恒 0、MU201 `hits_taken` 恒 0（没有占位/光束重复结算）；
+/// * 零 `[M2-0x1002` / `[SLG-WE200` / `[SLG-WE670` 日志（MU100 不调用 step_beam_unit）。
+#[test]
+#[cfg(feature = "slg-real")]
+fn m1_mu100_we100_second_instance_vertical_slice() {
+    let Some(assets) = open_assets() else {
+        return;
+    };
+    let mut scene = match SlgScene::start_mu100_we100_for_test(0x0111, |name| assets.read_path(name)) {
+        Ok(s) => s,
+        Err(e) => panic!("start_mu100_we100_for_test 失败：{e}"),
+    };
+    if !scene.attach_real3d_for_test(0x0111) {
+        return; // 与其它依赖真实资产的测试同型跳过
+    }
+    scene.enable_m1_mu100_only_fixture_for_test();
+    scene.issue_all_attack();
+    scene.tick(1.0 / 60.0);
+    // ---- 首帧：坐标桥 + 初距 ----
+    let snap0 = scene.m1_real_mu100_snapshot().expect("夹具打开后 MU100 第二实例必须建态");
+    assert_eq!(snap0.owner_idx, 0, "MU100 在 units 里的下标");
+    assert_eq!(scene.unit("MU201").unwrap().mu_id, "MU201");
+    assert_eq!(snap0.target_idx, 6, "MU201 在 units 里的下标");
+    assert_eq!(snap0.owner_pos, [1400.0, 0.0, -5600.0], "MU100 同步 au 帧 GA001");
+    assert!(
+        (snap0.dist - 17210.752).abs() < 0.01,
+        "初距必须 17210.752，实测 {}",
+        snap0.dist
+    );
+    assert_eq!(
+        scene.unit("MU201").unwrap().pos,
+        [-11300.0, 600.0, 6000.0],
+        "MU201 同步 au 帧 ENEMY01（共享目标）"
+    );
+    assert_eq!(scene.unit("MU100").unwrap().target_mu.as_deref(), Some("MU201"), "显式钉 MU100→MU201");
+    assert_eq!(snap0.task_state, 0, "首帧 489E50 仍在 APPROACH");
+    let w0 = scene.m1_real_we100_stats().expect("WE100 运行态必须建态（真实 3D/资产可用）");
+    assert_eq!((w0.initial_cooldown, w0.initial_preheat), (0.0, 0.0), "WE100 初值 +324=0 / +384=0");
+    assert_eq!(w0.initial_timers, vec![95000.0, 95000.0], "WE100 两管计时初值 95000.0");
+    assert_eq!(w0.initial_fuel, 10000, "MU100 初始燃料");
+    assert!(w0.stats.driven_ticks == 0, "首帧 state0：不驱动火控");
+
+    // ---- 推进 2400 帧（40s）：飞完、进 state1、停 1800、开火、命中 ----
+    let mut first_state1_seen: Option<(u64, f32)> = None;
+    let mut stopped_seen: Option<(u64, f32)> = None;
+    let mut saw_placeholder_damage_to_mu201 = false;
+    let mut mu100_placeholder_shots = 0u32;
+    let mut mu100_placeholder_cooldown = 0.0f32;
+    let mut mu201_hits_taken = 0u32;
+    // HUD 日志环只有 LOG_MAX=7 行 → 每 tick 累积，验收时对整个时间线断言。
+    let mut all_logs = String::new();
+    for _ in 0..2399 {
+        scene.tick(1.0 / 60.0);
+        for l in scene.logs() {
+            all_logs.push_str(&l);
+            all_logs.push('\n');
+        }
+        if let Some(s) = scene.m1_real_mu100_snapshot() {
+            if first_state1_seen.is_none() && s.first_state1.is_some() {
+                first_state1_seen = s.first_state1;
+            }
+            if stopped_seen.is_none() && s.stopped_at.is_some() {
+                stopped_seen = s.stopped_at;
+            }
+        }
+        mu100_placeholder_shots = scene.unit("MU100").unwrap().shots_fired;
+        mu100_placeholder_cooldown = scene.unit("MU100").unwrap().cooldown;
+        mu201_hits_taken = scene.unit("MU201").unwrap().hits_taken;
+        if mu100_placeholder_shots > 0 || mu201_hits_taken > 0 {
+            saw_placeholder_damage_to_mu201 = true;
+        }
+    }
+    let snap = scene.m1_real_mu100_snapshot().expect("MU100 第二实例仍在");
+    let w = scene.m1_real_we100_stats().expect("WE100 运行态仍在");
+    let logs = all_logs;
+
+    // ① 进 state1（dist < far=4000，UN1001 真表）
+    let (s1_frame, s1_dist) = first_state1_seen.expect("必须观测到 MU100 进入 state1");
+    assert!(s1_dist < 4000.0, "state1 当帧 dist 必须 < far=4000，实测 {s1_dist}");
+    assert!(s1_dist > 3900.0, "state1 应在刚越过 far=4000 时进入（0.1s 节拍），实测 {s1_dist}");
+    assert_eq!(snap.aw_state, 1, "冻结时沿用 state1（Spare）动作状态 → 交接 WE100 火控");
+    assert_eq!(snap.task_state, 1, "489E50 任务当前状态 = TRANSITION(1)");
+    assert_eq!(s1_frame, 1779, "实测 state1 帧（docs/277 §4 手算 ~28.9s 进 state1，UN1001 真表实测 29.65s）");
+    assert_eq!(first_state1_seen, snap.first_state1);
+    assert!(
+        logs.contains("进入 state1（489E50 TRANSITION / Spare；dist"),
+        "state1 必须有事件级日志"
+    );
+
+    // ② 停点 ≈ 1800（自己的 stop，不调 m1_real_beam_gate）
+    let (stop_frame, stop_dist) = stopped_seen.expect("必须观测到 MU100 判停");
+    assert!(snap.stopped, "MU100 已停止推进");
+    assert_eq!(stop_frame, 2170, "实测判停帧");
+    assert_eq!(snap.stopped_at, Some((stop_frame, stop_dist)));
+    assert!(
+        (1790.0..=1800.0).contains(&stop_dist),
+        "判停当帧 dist 必须刚跨过 1800（1800−0.1s×速度），实测 {stop_dist}"
+    );
+    assert!(
+        (snap.dist - stop_dist).abs() < 1e-3,
+        "冻结后 dist 不再变：{} vs {stop_dist}",
+        snap.dist
+    );
+    assert!((snap.dist - 1800.0).abs() <= 10.0, "停点 ≈1800，实测 {}", snap.dist);
+    assert_eq!(
+        scene.unit("MU100").unwrap().pos, snap.owner_pos,
+        "规则层 pos = 快照 pos（与 3D 写回同源）"
+    );
+    let m = scene.unit("MU100").unwrap().matrix;
+    assert_eq!(
+        (m[12], m[13], m[14]),
+        (snap.owner_pos[0], snap.owner_pos[1], snap.owner_pos[2]),
+        "M1Unit.matrix 平移与 pos 一致"
+    );
+    assert!(logs.contains("已推进到自己的停点 1800"), "停进必须有事件级日志");
+    assert!(logs.contains("不调用 m1_real_beam_gate / step_beam_unit"), "口径必须写明");
+
+    // ③ 两管 θ ≤ 4°（真实 ou02A_frame.x 帧 × 本 tick MU100 世界矩阵）
+    assert!(
+        w.min_theta_deg[0].is_finite() && w.min_theta_deg[1].is_finite(),
+        "两管都必须产生过候选：{:?}",
+        w.min_theta_deg
+    );
+    assert!(
+        w.min_theta_deg[0] <= 4.0 && w.min_theta_deg[1] <= 4.0,
+        "两管最小 θ 都必须 ≤ 4°：{:?}",
+        w.min_theta_deg
+    );
+    assert!(w.min_theta_deg[0] < 1.0 && w.min_theta_deg[1] < 1.0, "实测 θ 应远小于 4°：{:?}", w.min_theta_deg);
+
+    // ④ 实发 / 实中 / 每发 raw=150 走 CombatStats（零成长 PI1001 → 1.50）
+    assert_eq!(w.stats.would_fire, 30, "would_fire 实测 30");
+    assert_eq!(w.shots_spawned, 30, "fired 实测 30（每发都真的生成弹体）");
+    assert_eq!(w.stats.shots_spawned, w.shots_spawned, "stats 与 shots 同源");
+    assert_eq!(w.stats.would_fire_barrel, [15, 15], "两管各 15 发");
+    assert_eq!(w.stats.rejected_outer, 0, "owner_type=0x1001 活目标：外层门 0 拒（不得是 OuterGate）");
+    assert!(w.stats.rejected_range > 0, "接近途中射程门照常拒（>0，实测 {}）", w.stats.rejected_range);
+    assert_eq!(w.stats.rejected_angle, 0, "角度门 0 拒（两管都对齐）");
+    assert_eq!(w.stats.rejected_fuel, 0, "燃料充足");
+    assert_eq!(w.stats.ammo_fuel_spent, 30, "30 发 × WE100 +180=1 燃料");
+    assert_eq!(w.stats.state2_ticks, 0, "未到 near=500 → 不进 ATTACK-RUN");
+    assert_eq!(w.stats.driven_ticks, w.stats.state1_ticks, "只在 state1 动作帧驱动");
+    assert!(w.stats.driven_ticks > 0 && w.stats.reloads > 0, "火控确实被驱动/重装过");
+    assert_eq!(w.first_fire_frame, Some(2131), "实测首发帧");
+    assert_eq!(w.hits, 26, "实测命中 26 发（其余 4 发仍在飞）");
+    assert_eq!(w.hits_hp_applied, w.hits, "每一发 HIT 都真扣血");
+    assert_eq!(w.hit_formula_damage_total, w.hits as i64 * 150, "公式伤害 = 命中数 × 150");
+    assert_eq!(w.hit_damage_total, w.hits as i64 * 150, "HP 实扣 = 命中数 × 150");
+    assert_eq!(w.hit_rows.len() as u64, w.hits);
+    for (i, (raw, dmg, power, hp_before, hp_after, applied, gate)) in w.hit_rows.iter().enumerate() {
+        assert!((raw - 150.0).abs() < 1e-4, "hit[{i}] raw={raw} 应=150（PI1001 零成长走 CombatStats）");
+        assert_eq!(*dmg, 150, "hit[{i}] dmg");
+        assert_eq!(*power, 150.0, "hit[{i}] W+172=150（不是写死的实际伤害）");
+        assert!(*applied && *gate, "hit[{i}] 必须真实扣血（gate_open && hp_applied）");
+        assert_eq!(hp_before - hp_after, 150, "hit[{i}] HP 差必须 = dmg 150");
+    }
+    assert_eq!(
+        scene.unit("MU201").unwrap().hp,
+        30000 - 150 * w.hits as i64,
+        "MU201 共享 HP 账 = 30000 − 150×命中数（只被 WE100 扣）"
+    );
+    assert_eq!(w.target_hp, scene.unit("MU201").unwrap().hp);
+    assert!(scene.unit("MU201").unwrap().alive, "MU201 仍存活（未被打死）");
+    assert_eq!(w.killed_by, None);
+    assert_eq!(w.fuel, scene.unit("MU100").unwrap().fuel, "燃料写回同一份 M1Unit.fuel");
+    assert_eq!(
+        w.fuel,
+        10000 - 30 - 150,
+        "fuel = 10000 − 30 发×1 − 走 15000 距离×10/1000 = 9820，实测 {}",
+        w.fuel
+    );
+    assert_eq!(snap.fuel, w.fuel);
+    assert!(logs.contains("[SLG-WE100") && logs.contains(" FIRE] shot="), "必须有 FIRE 事件日志");
+    assert!(logs.contains(" HIT] shot="), "必须有 HIT 事件日志");
+    assert!(logs.contains("raw=150.0000 → dmg=150"), "日志必须打 raw/dmg");
+    assert!(logs.contains("owner_type=0x1001"), "日志必须打 owner_type");
+    assert!(logs.contains("rng_threshold_sum=1.50"), "日志必须打 rng 阈值和（CombatStats 实取 1.50）");
+
+    // ⑤ 不被占位重复结算；零 step_beam_unit（不调用 m1_real_beam_gate / 光束）
+    assert!(!saw_placeholder_damage_to_mu201, "MU100 不得作为占位攻击者（shots_fired 恒 0）");
+    assert_eq!(mu100_placeholder_shots, 0, "MU100 的占位 shots_fired 必须恒 0");
+    assert_eq!(mu100_placeholder_cooldown, 0.0, "MU100 的占位冷却不得被占位循环推进");
+    assert_eq!(mu201_hits_taken, 0, "MU201 的 hits_taken 恒 0 → 没有占位/光束命中，只有 WE100");
+    assert!(
+        !logs.contains("[M2-0x1002"),
+        "零 step_beam_unit / 零 0x1002 光束日志（MU100 是 UN1001，不是 0x1002 类）"
+    );
+    assert!(!logs.contains("[SLG-WE200"), "夹具关掉主实例：不得有 WE200 日志");
+    assert!(!logs.contains("[SLG-WE670"), "夹具关掉主实例：不得有 WE670 日志");
+    assert!(
+        !logs.contains("[M1占位 t="),
+        "占位伤害已压制：不得有占位击毁日志（`[M1占位命令]` 全军攻击行是命令日志，允许）"
+    );
+    assert_eq!(scene.last_code(), None, "夹具计时线未结束（无判定）");
+    assert!(scene.busy(), "仍在进行中");
+
+    eprintln!(
+        "[MU100-WE100-ACCEPT] state1=f{} d={:.2} | stop=f{} d={:.2} | theta={:?}° | fired={} hits={} raw=150×{} | mu201_hp={} | mu100_fuel={} | mu100_placeholder_shots=0 | beam_logs=0",
+        s1_frame, s1_dist, stop_frame, stop_dist, w.min_theta_deg, w.shots_spawned, w.hits, w.hits,
+        scene.unit("MU201").unwrap().hp, w.fuel
+    );
+}
+
+/// docs/279：**开关开、默认规则不变**时的真实后果（文档化，不是可玩性验收）：
+/// 把 MU100 从占位攻击者里拿掉后，0111 的占位平衡变化 → 保护旗舰 MU103 在 t=3.51s 全灭，
+/// code=7 GameOver（f=218 判定）。所以总开关必须保持默认 **false**；默认开是产品决策。
+/// 同时证明：开关开时 MU100 确实被真实 489E50 接管（位置在动、占位 shots_fired=0），
+/// 且远未到 state1（WE100 零驱动零发弹）。
+#[test]
+#[cfg(feature = "slg-real")]
+fn m1_mu100_we100_switch_on_default_rules_ends_code7_so_switch_stays_off() {
+    let Some(assets) = open_assets() else {
+        return;
+    };
+    let mut scene = match SlgScene::start_mu100_we100_for_test(0x0111, |name| assets.read_path(name)) {
+        Ok(s) => s,
+        Err(e) => panic!("start_mu100_we100_for_test 失败：{e}"),
+    };
+    if !scene.attach_real3d_for_test(0x0111) {
+        return;
+    }
+    scene.issue_all_attack();
+    let mut frames = 0u32;
+    let mut outcome = None;
+    let mut all_logs = String::new();
+    while frames < 400 && scene.busy() {
+        scene.tick(1.0 / 60.0);
+        frames += 1;
+        for l in scene.logs() {
+            all_logs.push_str(&l);
+            all_logs.push('\n');
+        }
+    }
+    if !scene.busy() {
+        outcome = scene.take_outcome();
+    }
+    let snap = scene.m1_real_mu100_snapshot().expect("开关开：MU100 必须建态");
+    let w = scene.m1_real_we100_stats().expect("开关开：WE100 运行态必须建态");
+    assert!(snap.frames > 0, "MU100 已被真实 489E50 驱动（frames>0）");
+    assert_ne!(snap.owner_pos, [1400.0, 0.0, -5600.0], "MU100 已离开出生点");
+    assert_eq!(snap.aw_state, 0, "3.5s 内远未到 far=4000 → 未进 state1");
+    assert_eq!(snap.first_state1, None);
+    // 开关开、默认规则：MU100 不再当占位攻击者 → 占位平衡变化 → 它在 t≈2.02s 被 EF 占位击毁，
+    // 第二实例随即判停（`!owner_alive` 分支）；远未到 state1。
+    assert!(snap.stopped, "MU100 阵亡后第二实例必须判停");
+    assert_eq!(snap.stopped_at.map(|(f, _)| f), Some(129), "实测阵亡/判停帧 129（t≈2.02s）");
+    assert!(!scene.unit("MU100").unwrap().alive, "开关开时 MU100 被 EF 占位击毁（平衡变化）");
+    assert_eq!(w.stats.driven_ticks, 0, "state0：WE100 零驱动");
+    assert_eq!(w.shots_spawned, 0, "WE100 零发弹");
+    assert_eq!(scene.unit("MU100").unwrap().shots_fired, 0, "MU100 已被让位：占位零开火");
+    assert_eq!(outcome, Some(SlgOutcome::GameOver), "默认规则下开关开会改变占位平衡 → GameOver");
+    assert_eq!(scene.last_code(), Some(7), "code=7 保护单位全灭（MU103 旗舰）");
+    assert_eq!(frames, 253, "实测 253 帧形成 outcome（f=218 判 code7 + 0.6s 收尾）");
+    assert!(all_logs.contains("判定 code=7"), "日志必须有 code=7 判定行");
+    assert!(
+        all_logs.contains("[SLG-WE100") && all_logs.contains("setup（默认可玩流程第二实例"),
+        "WE100 运行态确实建过态（setup 日志）"
+    );
+}
