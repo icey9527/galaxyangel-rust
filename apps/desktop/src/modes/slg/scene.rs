@@ -1559,7 +1559,7 @@ pub(crate) struct StageRules {
     pub specified_mu_dead_win: bool,
     /// `#210`：时间到且此 ON → code 5 胜。
     pub timeout_win: bool,
-    /// `#211`：指定单位到达 → code 4 胜（**M1 未启用**，骨架）。
+    /// `#211`：指定单位到达 → code 4 胜（docs/268/269；默认开关 [`M1_ENABLE_ARRIVAL_CODE4`] 关）。
     pub arrival_win: bool,
     /// `#220`：时间到 → code 6 负。
     pub timeout_lose: bool,
@@ -1569,6 +1569,8 @@ pub(crate) struct StageRules {
     pub protected: [String; 8],
     /// `#202..#209` code 2 的指定 MU 名单（M1 骨架用）。
     pub target_mus: [String; 8],
+    /// `#212..#219` code 4「到达点取胜」的到达 MU 名单（8 槽；空串 = 空槽；docs/268 §2.4 / docs/269）。
+    pub arrival_mus: [String; 8],
     /// `#230` code 3 击坠阈值（0 = 不启用）。
     pub kill_threshold: i64,
     /// `#26`（`switches_25_29[1]`）：胜后 `true → Result`，`false → Advance`。
@@ -1576,7 +1578,8 @@ pub(crate) struct StageRules {
 }
 
 impl StageRules {
-    fn from_table(t: &StageTable) -> Self {
+    /// docs/269：`pub(super)` 仅为单测从真实 STAGE 表复核 `#212..#219` 解析（行为不变）。
+    pub(super) fn from_table(t: &StageTable) -> Self {
         fn on(t: &StageTable, key: u32) -> bool {
             t.get_raw("STAGE", key)
                 .and_then(|e| e.parse_on_off())
@@ -1585,12 +1588,21 @@ impl StageRules {
         fn text(t: &StageTable, key: u32) -> Option<String> {
             t.get_raw("STAGE", key).map(|e| e.text())
         }
+        /// 原版 `sub_431D30`：`lstrcmpA` 依次比 `"YES"` / `"ON"` / `"AND"`（区分大小写，docs/268 §2.4）。
+        fn on_yes_on_and(t: &StageTable, key: u32) -> bool {
+            matches!(
+                text(t, key).as_deref().map(str::trim),
+                Some("YES") | Some("ON") | Some("AND")
+            )
+        }
         let any_text = text(t, 221).unwrap_or_default();
         Self {
             all_enemy_dead_win: on(t, 200),
             specified_mu_dead_win: on(t, 201),
             timeout_win: on(t, 210),
-            arrival_win: on(t, 211),
+            // docs/268 §2.4：`#211` 的原版门是 `sub_431D30(s)`（YES/ON/AND），不是 parse_on_off。
+            // 真数据 22 图 `#211` 只有 ON/OFF ⇒ 与旧口径无差（0111/0121 仍为 false）。
+            arrival_win: on_yes_on_and(t, 211),
             timeout_lose: on(t, 220),
             protected_any: !any_text.trim().eq_ignore_ascii_case("AND"),
             protected: std::array::from_fn(|i| {
@@ -1600,6 +1612,11 @@ impl StageRules {
             }),
             target_mus: std::array::from_fn(|i| {
                 text(t, 202 + i as u32)
+                    .and_then(|s| mu_slot(&s))
+                    .unwrap_or_default()
+            }),
+            arrival_mus: std::array::from_fn(|i| {
+                text(t, 212 + i as u32)
                     .and_then(|s| mu_slot(&s))
                     .unwrap_or_default()
             }),
@@ -1627,8 +1644,17 @@ impl StageRules {
             .collect()
     }
 
+    /// `#212..#219` 到达名单（非空槽，按槽序；docs/269）。
+    pub fn arrival_list(&self) -> Vec<&str> {
+        self.arrival_mus
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
     fn describe(&self) -> String {
-        format!(
+        let mut s = format!(
             "#200={} #201={} #210={} #211={} #220={} #221={} protected={:?} #230={} #26={}",
             onoff(self.all_enemy_dead_win),
             onoff(self.specified_mu_dead_win),
@@ -1639,7 +1665,13 @@ impl StageRules {
             self.protected_list(),
             self.kill_threshold,
             onoff(self.result_route_on),
-        )
+        );
+        // docs/269：到达名单只在非空时追加 —— 0111/0121 的 `#212..#219` 全空，载入日志逐字不变。
+        let arrival = self.arrival_list();
+        if !arrival.is_empty() {
+            let _ = write!(s, " arrival={arrival:?}");
+        }
+        s
     }
 }
 
@@ -1706,6 +1738,9 @@ pub(crate) struct SlgScene {
     files_read: Vec<String>,
     load_notes: Vec<String>,
     rules: StageRules,
+    /// docs/269：STAGE `#82` 的到达区域四边形几何（code 4）。**仅** [`M1_ENABLE_ARRIVAL_CODE4`]
+    /// 打开且 `#211` ON 时在 [`SlgScene::start_with`] 里读取；默认恒 `None`（0111/0121 不读 `#82`）。
+    arrival_mesh: Option<fmt_x::ArrivalMesh>,
     /// M2 第一版：SPAPARAM `PARAMS` 的 0x1002 参数（表缺失/坏表 → None，退回 M1 占位）。
     spa_combat: Option<SpaCombatParams>,
     units: Vec<M1Unit>,
@@ -2099,6 +2134,13 @@ impl SlgScene {
 
         let initial_timer = stage.stage.param_20 as f32 * 60.0;
         let rules = StageRules::from_table(&stage);
+        // docs/269：code 4 的到达几何（STAGE `#82` → hgXX_Y_Z.x）。
+        // **只在独立开关打开且 `#211` ON 时读**：默认开关关 → 0111/0121 不读 #82、files_read/日志/哈希逐字不变。
+        let arrival_mesh = if M1_ENABLE_ARRIVAL_CODE4 && rules.arrival_win {
+            load_arrival_mesh(&stage, &mut read, &mut files_read, &mut load_notes)
+        } else {
+            None
+        };
         let aw_total = units.iter().filter(|u| u.is_aw()).count();
         let ef_total = units.len() - aw_total;
         let mut scene = Self {
@@ -2108,6 +2150,7 @@ impl SlgScene {
             files_read,
             load_notes,
             rules,
+            arrival_mesh,
             spa_combat,
             units,
             aw_total,
@@ -4476,9 +4519,16 @@ impl SlgScene {
         if self.rules.all_enemy_dead_win && self.living_counts().1 == 0 {
             return Some(1);
         }
-        // code 2 / 3 / 4：M1 未启用（骨架，见 check_extra_codes）。
+        // code 2 / 3：M1 未启用（骨架，见 check_extra_codes）。
         if let Some(code) = self.check_extra_codes() {
             return Some(code);
+        }
+        // code 4（到达点取胜）：docs/268/269。**独立开关**（默认关）—— 与 M1_ENABLE_EXTRA_CODES 无关；
+        // 位置在原版顺序 code 3 之后、code 5 之前。开关关 → 一次也不调用（0111/0121 行为不变）。
+        if M1_ENABLE_ARRIVAL_CODE4 {
+            if let Some(code) = self.check_arrival() {
+                return Some(code);
+            }
         }
         // code 5（0x04）：#210 ON && ctx+8==-1 && ctx+64 <= 0.0001 → 胜（与 #220 互斥）。
         if self.rules.timeout_win && self.timer <= 0.0001 {
@@ -4517,11 +4567,12 @@ impl SlgScene {
         }
     }
 
-    /// **M1 未启用的 code 2/3/4 通用检查器骨架**（docs/174 §7.3）。
+    /// **M1 未启用的 code 2/3 通用检查器骨架**（docs/174 §7.3）。
     ///
     /// - code 2（`#201` ON + `#202..#209` 名单）：8 个指定 MU 在活单位里全找不到 → 胜；
     /// - code 3（`#230` ≠ 0）：总击坠（M1 用本场 AW 击毁 EF 数）≥ 阈值 → 胜；
-    /// - code 4（`#211` ON）：需要到达点几何判定（`ctx+744..768` 的点表/法线），M1 **未实现**。
+    /// - code 4（`#211` ON）**不在这里**：由独立开关 [`M1_ENABLE_ARRIVAL_CODE4`] 门控的
+    ///   [`SlgScene::check_arrival`] 实现（docs/269），保持 `M1_ENABLE_EXTRA_CODES=false` 不动。
     ///
     /// 通过常量 [`M1_ENABLE_EXTRA_CODES`] 保持关闭：mp01_1_1 / mp01_2_1 靠 code 1 / 6 / 7 即可闭环。
     fn check_extra_codes(&self) -> Option<u8> {
@@ -4546,8 +4597,67 @@ impl SlgScene {
         {
             return Some(3);
         }
-        // code 4（到达）：M1 骨架返回 None —— 几何判定未实现，见函数文档。
+        // code 4（到达）：见 check_arrival（独立开关，不随本骨架开启）。
         None
+    }
+
+    /// code 4「到达点取胜」（docs/268 §1.3 / docs/269）：
+    ///
+    /// 门：`#211` ON（`rules.arrival_win`）且 `#82` 到达网格已装载（`arrival_mesh.is_some()`，=
+    /// 原版 `ctx+744 != 0`）。然后照原版的循环顺序：
+    ///
+    /// ```text
+    /// v172 = 0
+    /// for u in 全体单位（M1 = self.units 顺序）:
+    ///     if !u.alive { continue }                    // u+1192 <= 0（还没死）
+    ///     for 槽 in #212..#219（按槽序）:
+    ///         if 槽空 || 槽名 != u.mu_id { continue }  // id/gen 匹配 → M1 用 MU 名
+    ///         v172 = 1
+    ///         if 四边形数 == 0 { continue }            // 原版 ctx+760 == 0：本槽不做几何检查
+    ///         for k in 0..四边形数:
+    ///             if !(dot(normalize(mid_k − u.pos), N[k]) > 0.0) {
+    ///                 return None                     // ★ 任一 ≤0/NaN → 整条 code 4 放弃（去查 code 5）
+    ///             }
+    /// if v172 != 0 { Some(4) } else { None }
+    /// ```
+    ///
+    /// 「整条放弃」是原版怪癖（`0x430016 jne 0x4300B0`）：只要有一个「匹配的槽 × 活着的单位」没过
+    /// 几何，同 tick 其它单位即便在区域内也不判胜（下一逻辑帧重来）。所以这里**不能**在第一个通过
+    /// 几何的匹配单位处提前 `return Some(4)`。
+    ///
+    /// M1 近似：原版按句柄 `(id&0xFFF, gen&0xFFFFF)` 匹配 + 活链遍历；M1 没有句柄/代次，按
+    /// `mu_id`（ASCII 不区分大小写，同 check_protected 口径）匹配，`u.alive`（hp>0）近似
+    /// `float[u+1192] <= 0`（docs/268 §2.5 / §8 C4-6）。
+    pub(super) fn check_arrival(&self) -> Option<u8> {
+        if !self.rules.arrival_win {
+            return None;
+        }
+        let mesh = self.arrival_mesh.as_ref()?;
+        let mut matched = false;
+        for u in &self.units {
+            if !u.alive {
+                continue;
+            }
+            for name in self.rules.arrival_mus.iter() {
+                if name.is_empty() || !u.mu_id.eq_ignore_ascii_case(name) {
+                    continue;
+                }
+                matched = true;
+                if mesh.quads.is_empty() {
+                    // 原版 ctx+760 == 0：本槽无几何要查 → 下一槽（v172 已置 1）。
+                    continue;
+                }
+                if !mesh.contains(u.pos) {
+                    // ★ 任一四边形 dot ≤ 0 / NaN → 整条 code 4 放弃（不是只跳这个单位/槽）。
+                    return None;
+                }
+            }
+        }
+        if matched {
+            Some(4)
+        } else {
+            None
+        }
     }
 
     /// 收尾到点：形成 outcome（一次性），胜利时构造结果写回包。
@@ -11078,6 +11188,76 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
 
 /// **M1 占位**：`ctx+7508` 的 code 2/3/4 骨架总开关（见 [`SlgScene::check_extra_codes`]）。
 const M1_ENABLE_EXTRA_CODES: bool = false;
+
+/// docs/269：code 4「到达点取胜」的**独立**总开关。**默认 `false`**。
+///
+/// 与 [`M1_ENABLE_EXTRA_CODES`] 无关（那个保持 `false`，code 2/3 仍不启用）：
+/// - 关：`judge()` 不调用 [`SlgScene::check_arrival`]，`start_with` 不读 STAGE `#82`
+///   → 0111/0121 默认局的读表清单/日志/胜负/哈希逐字不变；
+/// - 开：`#211` ON 且 `#82` 解析成功时按 docs/268 §1.3 的几何判 code 4（`hgXX_Y_Z.x` 的 4/5 个
+///   四边形，全部 `dot(normalize(mid−pos), N) > 0` 才胜）。**原版 code 4 是否真是活代码仍未证**
+///   （docs/268 §4 的 `lstrcmpA` 网格名失配疑点），所以不默认打开。
+const M1_ENABLE_ARRIVAL_CODE4: bool = false;
+
+/// docs/269：读 STAGE `#82` 的到达区域网格（`hgXX_Y_Z.x`）→ [`fmt_x::ArrivalMesh`]。
+///
+/// 只在 [`M1_ENABLE_ARRIVAL_CODE4`] 打开且 `#211` ON 时由 [`SlgScene::start_with`] 调用。
+/// 读不到 / `NULL` / 解析失败 → `None` + 记一条 note（**不致命**，与 M1 对可选资源的既有口径一致；
+/// 原版 `#82` 失败只是 `ctx+744=0`，不报错）。成功才把文件名记进 `files_read`。
+fn load_arrival_mesh<F>(
+    stage: &StageTable,
+    read: &mut F,
+    files_read: &mut Vec<String>,
+    load_notes: &mut Vec<String>,
+) -> Option<fmt_x::ArrivalMesh>
+where
+    F: FnMut(&str) -> Result<Vec<u8>, String>,
+{
+    let name = stage.stage.x_82.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case("NULL") {
+        load_notes.push("code 4：STAGE #82 为空/NULL → 无到达几何（code 4 不判）".to_string());
+        return None;
+    }
+    match read(name) {
+        Ok(bytes) => match fmt_x::parse_arrival_mesh(&bytes) {
+            Ok(mesh) => {
+                files_read.push(name.to_string());
+                Some(mesh)
+            }
+            Err(e) => {
+                load_notes.push(format!(
+                    "code 4：到达网格 {name} 解析失败（code 4 不判，其余照旧）：{e}"
+                ));
+                None
+            }
+        },
+        Err(e) => {
+            load_notes.push(format!(
+                "code 4：到达网格 {name} 读取失败（code 4 不判，其余照旧）：{e}"
+            ));
+            None
+        }
+    }
+}
+
+/// docs/269：**仅单测**的夹具入口 —— 直接装/改 code 4 的到达几何与名单（默认流程不经过这里）。
+#[cfg(test)]
+impl SlgScene {
+    pub(super) fn debug_install_arrival(
+        &mut self,
+        mesh: Option<fmt_x::ArrivalMesh>,
+        arrival_win: bool,
+        arrival_mus: [&str; 8],
+    ) {
+        self.rules.arrival_win = arrival_win;
+        self.rules.arrival_mus = arrival_mus.map(|s| s.to_string());
+        self.arrival_mesh = mesh;
+    }
+
+    pub(super) fn debug_units_mut(&mut self) -> &mut Vec<M1Unit> {
+        &mut self.units
+    }
+}
 
 /// 手写 `Debug`（不打印字体/贴图句柄；只给测试的 `unwrap_err` / 日志一个短摘要）。
 impl std::fmt::Debug for SlgScene {

@@ -22,6 +22,7 @@
 
 use std::fmt;
 
+pub mod arrival;
 pub mod bmp;
 pub mod dds;
 pub mod frames;
@@ -52,6 +53,7 @@ impl fmt::Display for XError {
 
 impl std::error::Error for XError {}
 
+pub use arrival::{parse_arrival_mesh, ArrivalMesh};
 pub use bmp::{decode_bmp, Bitmap};
 pub use dds::{decode_dds, DDS_HEADER_BYTES};
 pub use frames::{extract_frame_worlds, XFrameWorld};

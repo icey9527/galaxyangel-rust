@@ -6667,3 +6667,247 @@ fn m1_real_0111_we200_we202_default_fire_hits_and_apply_hp() {
         scene.unit("MU101").unwrap().hp
     );
 }
+
+// ============================================================================
+// docs/269（Round112）：code 4「到达点取胜」—— 名单解析 / 真实网格几何 / 判定顺序
+//
+// 独立开关 `M1_ENABLE_ARRIVAL_CODE4=false`：默认局（0111/0121）不读 `#82`、不调用 check_arrival。
+// 这里用真 STAGE 表（5 张到达图）验 `#212..#219` 解析；用真 `#82` 网格验几何；用真 0111 场景 +
+// 夹具（直接改 M1Unit.pos / 装 mesh）验 check_arrival 的门、名单、活着、整条放弃语义。
+// ============================================================================
+
+/// 5 张到达图的 STAGE 真值（docs/268 §3）：payload、`#82` 文件、顶点数/四边形数、`#212..#219`。
+const ARRIVAL_STAGE_TRUTH: [(u16, &str, usize, usize, &[&str]); 5] = [
+    (0x0411, "hg04_1_1.x", 10, 5, &["MU301", "MU302", "MU303", "MU304", "MU305"]),
+    (0x0521, "hg05_2_1.x", 10, 5, &["MU100"]),
+    (0x0711, "hg07_1_1.x", 10, 5, &["MU301", "MU302", "MU303", "MU304", "MU305"]),
+    (0x0912, "hg09_2_1.x", 8, 4, &["MU100"]),
+    (0x1111, "hg11_1_1.x", 10, 5, &["MU100"]),
+];
+
+fn real_arrival_mesh(assets: &Assets, name: &str) -> fmt_x::ArrivalMesh {
+    let bytes = assets
+        .read_path(name)
+        .unwrap_or_else(|e| panic!("真实资产读不到到达网格 {name}：{e}"));
+    fmt_x::parse_arrival_mesh(&bytes).unwrap_or_else(|e| panic!("{name} 解析失败：{e}"))
+}
+
+#[test]
+fn arrival_mus_212_to_219_parse_from_real_stage_tables() {
+    let Some(assets) = open_assets() else {
+        return;
+    };
+    for (payload, x82, _npts, _nquads, names) in ARRIVAL_STAGE_TRUTH {
+        let table = table_name_for_payload(payload);
+        let bytes = assets
+            .read_path(&table)
+            .unwrap_or_else(|e| panic!("真实资产读不到 {table}：{e}"));
+        let stage = fmt_slg::StageTable::parse(&bytes)
+            .unwrap_or_else(|e| panic!("{table} 解析失败：{e}"));
+        assert_eq!(stage.stage.x_82.trim(), x82, "{table} 的 #82");
+        let r = super::scene::StageRules::from_table(&stage);
+        assert!(r.arrival_win, "{table} 的 #211=ON → arrival_win");
+        assert_eq!(r.arrival_list(), names, "{table} 的 #212..#219");
+        assert!(
+            r.arrival_mus[names.len()..].iter().all(|s| s.is_empty()),
+            "{table} 的空槽应全为空串：{:?}",
+            r.arrival_mus
+        );
+    }
+
+    // 默认两图：`#211=OFF`、`#212..#219` 全空 → 名单解析不改任何默认值，载入日志不追加 arrival=。
+    for payload in [0x0111u16, 0x0121] {
+        let table = table_name_for_payload(payload);
+        let bytes = assets
+            .read_path(&table)
+            .unwrap_or_else(|e| panic!("真实资产读不到 {table}：{e}"));
+        let stage = fmt_slg::StageTable::parse(&bytes).expect("默认图表可解析");
+        let r = super::scene::StageRules::from_table(&stage);
+        assert!(!r.arrival_win, "{table} 的 #211=OFF");
+        assert!(r.arrival_list().is_empty(), "{table} 的 #212..#219 应全空");
+    }
+    let Some(scene) = start_real(0x0111) else {
+        return;
+    };
+    assert!(
+        !scene.logs()[0].contains("arrival="),
+        "默认 0111 的载入日志不应多出 arrival=（describe 只在名单非空时追加）"
+    );
+    assert!(
+        !scene.files_read().iter().any(|f| f.ends_with(".x")),
+        "默认 0111 不应读任何 .x（开关默认关）：{:?}",
+        scene.files_read()
+    );
+}
+
+#[test]
+fn arrival_mesh_real_five_meshes_center_inside_spawn_outside() {
+    let Some(assets) = open_assets() else {
+        return;
+    };
+    for (_payload, x82, npts, nquads, _names) in ARRIVAL_STAGE_TRUTH {
+        let mesh = real_arrival_mesh(&assets, x82);
+        assert_eq!(mesh.points.len(), npts, "{x82} 顶点数");
+        assert_eq!(mesh.quads.len(), nquads, "{x82} 四边形数");
+        assert_eq!(mesh.normals.len(), nquads, "{x82} 面法线数");
+        let (mut minx, mut maxx, mut minz, mut maxz) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+        for p in &mesh.points {
+            minx = minx.min(p[0]);
+            maxx = maxx.max(p[0]);
+            minz = minz.min(p[2]);
+            maxz = maxz.max(p[2]);
+        }
+        let center = [(minx + maxx) * 0.5, 0.0, (minz + maxz) * 0.5];
+        let dots = mesh.edge_dots(center);
+        assert!(
+            dots.iter().all(|d| *d > 0.0),
+            "{x82} 区域中心 {center:?} 应全部 dot>0：{dots:?}"
+        );
+        assert!(mesh.contains(center), "{x82} 中心应为内点");
+        // MU100 出生点（docs/268 §3）：有负 dot → 外点。
+        let spawn = [-25100.0, 0.0, -26300.0];
+        let dots = mesh.edge_dots(spawn);
+        assert!(
+            dots.iter().any(|d| *d < 0.0),
+            "{x82} 出生点 {spawn:?} 应有负 dot：{dots:?}"
+        );
+        assert!(!mesh.contains(spawn), "{x82} 出生点应为外点");
+    }
+}
+
+/// 把 MU100 挪到 mp05 区域中心（docs/268 §3：x=z=27250）。只改测试夹具的 pos，不改任何真值。
+fn put_mu100_at_center(scene: &mut SlgScene, pos: [f32; 3]) {
+    let u = scene
+        .debug_units_mut()
+        .iter_mut()
+        .find(|u| u.mu_id == "MU100")
+        .expect("0111 有 MU100");
+    u.pos = pos;
+}
+
+#[test]
+fn check_arrival_gates_list_alive_and_geometry() {
+    let Some(assets) = open_assets() else {
+        return;
+    };
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    let mesh = real_arrival_mesh(&assets, "hg05_2_1.x");
+    let center = [27250.0, 0.0, 27250.0];
+    let spawn = scene.unit("MU100").unwrap().pos;
+    assert!(!mesh.contains(spawn), "MU100 出生点应在区域外：{spawn:?}");
+    assert!(mesh.contains(center), "mp05 区域中心应在区域内");
+
+    // 内点 + 名单匹配，但 #211 OFF → 不判。
+    put_mu100_at_center(&mut scene, center);
+    scene.debug_install_arrival(Some(mesh.clone()), false, ["MU100", "", "", "", "", "", "", ""]);
+    assert_eq!(scene.check_arrival(), None, "#211 OFF → 不判 code 4");
+
+    // #211 ON 但网格未装载（ctx+744=0）→ 不判。
+    scene.debug_install_arrival(None, true, ["MU100", "", "", "", "", "", "", ""]);
+    assert_eq!(scene.check_arrival(), None, "无到达网格 → 不判 code 4");
+
+    // 网格已装、内点，但名单不含 MU100 → 不判。
+    scene.debug_install_arrival(Some(mesh.clone()), true, ["MU999", "", "", "", "", "", "", ""]);
+    assert_eq!(scene.check_arrival(), None, "名单不含该单位 → 不判 code 4");
+
+    // 名单全空 → 不判（v172 不会置 1）。
+    scene.debug_install_arrival(Some(mesh.clone()), true, [""; 8]);
+    assert_eq!(scene.check_arrival(), None, "空名单 → 不判 code 4");
+
+    // 全部满足 → Some(4)。名单里只有 MU100（其它活单位在区域外不影响）。
+    scene.debug_install_arrival(Some(mesh.clone()), true, ["MU100", "", "", "", "", "", "", ""]);
+    assert_eq!(scene.check_arrival(), Some(4), "名单内活单位在区域内 → code 4");
+
+    // 外点 → None。
+    put_mu100_at_center(&mut scene, spawn);
+    assert_eq!(scene.check_arrival(), None, "名单内活单位在区域外 → 不判");
+
+    // 边界（某条边的 mid：normalize 零向量 → NaN → 放弃）→ None。
+    let q = mesh.quads[0];
+    let pa = mesh.points[q[0] as usize];
+    let pc = mesh.points[q[2] as usize];
+    let mid = [(pa[0] + pc[0]) * 0.5, (pa[1] + pc[1]) * 0.5, (pa[2] + pc[2]) * 0.5];
+    put_mu100_at_center(&mut scene, mid);
+    assert_eq!(scene.check_arrival(), None, "落在边 mid 上 → 零向量 NaN → 不判");
+
+    // 死者不算：内点但 alive=false → 不判（u+1192<=0 的 M1 近似）。
+    put_mu100_at_center(&mut scene, center);
+    scene
+        .debug_units_mut()
+        .iter_mut()
+        .find(|u| u.mu_id == "MU100")
+        .unwrap()
+        .alive = false;
+    assert_eq!(scene.check_arrival(), None, "名单内单位已死 → 不判");
+}
+
+#[test]
+fn check_arrival_whole_block_abandon_and_empty_geometry() {
+    let Some(assets) = open_assets() else {
+        return;
+    };
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    let mesh = real_arrival_mesh(&assets, "hg05_2_1.x");
+    let center = [27250.0, 0.0, 27250.0];
+    let spawn101 = scene.unit("MU101").unwrap().pos;
+    assert!(!mesh.contains(spawn101), "MU101 出生点应在区域外：{spawn101:?}");
+    // MU100 进区域，MU101 留在出生点（外）。名单两个都含 → 原版整条放弃（不是「先到先胜」）。
+    put_mu100_at_center(&mut scene, center);
+    scene.debug_install_arrival(
+        Some(mesh.clone()),
+        true,
+        ["MU100", "MU101", "", "", "", "", "", ""],
+    );
+    assert_eq!(
+        scene.check_arrival(),
+        None,
+        "同 tick 有一个匹配的活单位没过几何 → 整条 code 4 放弃（即便 MU100 在内）"
+    );
+
+    // 只留 MU100 在名单里（MU101 在外但不在名单）→ Some(4)。
+    scene.debug_install_arrival(Some(mesh.clone()), true, ["MU100", "", "", "", "", "", "", ""]);
+    assert_eq!(scene.check_arrival(), Some(4), "不在名单里的外点单位不影响");
+
+    // 两个都在名单：MU101 也进区域 → Some(4)。
+    scene
+        .debug_units_mut()
+        .iter_mut()
+        .find(|u| u.mu_id == "MU101")
+        .unwrap()
+        .pos = center;
+    scene.debug_install_arrival(
+        Some(mesh.clone()),
+        true,
+        ["MU100", "MU101", "", "", "", "", "", ""],
+    );
+    assert_eq!(scene.check_arrival(), Some(4), "两个匹配单位都在区域内 → code 4");
+
+    // 名单里的 MU101 已死（仍在外点）→ 跳过（不算匹配、不触发放弃）→ MU100 内点胜。
+    scene
+        .debug_units_mut()
+        .iter_mut()
+        .find(|u| u.mu_id == "MU101")
+        .unwrap()
+        .pos = spawn101;
+    scene
+        .debug_units_mut()
+        .iter_mut()
+        .find(|u| u.mu_id == "MU101")
+        .unwrap()
+        .alive = false;
+    assert_eq!(scene.check_arrival(), Some(4), "名单内已死单位不参与几何放弃");
+
+    // 空四边形表（原版 ctx+760 == 0）：匹配 + 活着就胜，不做几何检查。
+    let empty = fmt_x::ArrivalMesh {
+        points: Vec::new(),
+        quads: Vec::new(),
+        normals: Vec::new(),
+    };
+    put_mu100_at_center(&mut scene, spawn101); // 真实网格外
+    scene.debug_install_arrival(Some(empty), true, ["MU100", "", "", "", "", "", "", ""]);
+    assert_eq!(scene.check_arrival(), Some(4), "空几何：匹配 + 活着 → 胜");
+}
