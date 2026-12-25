@@ -1458,15 +1458,24 @@ impl SaveMirror {
     /// `w027..w095` 的字段对应：`j=0→r[0]`, `1→r[2]`, `2→r[1]`, `3→r[3]`,
     /// `4→r[5]`, `5→r[4]`, `6→r[6]`, `7→r[7]`, `8→r[9]`, `9→r[10]`, `10→r[11]`。
     pub(crate) fn vm_bindings(&self) -> Vec<(u16, i64)> {
+        // ★ docs/261：原版 VM 变量槽是 **32 位有符号 int**（`sub_41DEF0` 读 w041 →
+        // `0x41E344 mov eax,dword ptr [esp+0x24]`；`sub_41E490` 写槽 →
+        // `0x41E5B1 mov dword ptr [ebx+ebp*4+0x30a0],eax`；比较 `sub_41EB20` →
+        // `0x41EBF7 setge al` / `0x41EBC2 setle al` 32 位有符号）。存档 dword
+        // 读进 VM 必须按 i32 符号扩展；若零扩展，`w041 = 0xFFFFFFFE` 会变成
+        // 4294967294 → `IDS3001` 的 `w004 >= w005(3)` 误真 → 成长分档从 0 错成 2。
+        // 这里所有绑定字段（快照/blob/记录/head28）在原版都走 `int` 返回，
+        // 故统一 `as i32 as i64`。
+        let sx = |v: u32| i64::from(v as i32);
         let mut out = Vec::with_capacity(109);
         // 原版 `sub_41C920`：读档从 0x1CC 快照恢复 w004..w023（伪 C 22940-22941，
         // 机器码 `0x41D2B7`/`0x41D2CB`）；新游戏 `sub_41C250` 恢复 w004..w013（伪 C 22587）。
         // `sub_41DEF0` 的 w004..w013 走 `this+12448+4*n`（this+12464 = w004）。
         for i in 0..20usize {
-            out.push((4 + i as u16, self.words_004_023[i] as i64));
+            out.push((4 + i as u16, sx(self.words_004_023[i])));
         }
         for i in 0..3usize {
-            out.push((24 + i as u16, self.blob_u32(i) as i64));
+            out.push((24 + i as u16, sx(self.blob_u32(i))));
         }
         const FIELDS: [usize; 11] = [0, 2, 1, 3, 5, 4, 6, 7, 9, 10, 11];
         for (g, start, count) in [
@@ -1480,16 +1489,16 @@ impl SaveMirror {
         ] {
             for j in 0..count {
                 let v = if g < 6 { self.record_get(g, FIELDS[j]) } else { 0 };
-                out.push((start + j as u16, v as i64));
+                out.push((start + j as u16, sx(v)));
             }
         }
-        out.push((98, self.head28[0] as i64));
-        out.push((99, self.head28[6] as i64));
-        out.push((100, self.head28[5] as i64));
-        out.push((101, self.head28[2] as i64));
-        out.push((102, self.head28[1] as i64));
+        out.push((98, sx(self.head28[0])));
+        out.push((99, sx(self.head28[6])));
+        out.push((100, sx(self.head28[5])));
+        out.push((101, sx(self.head28[2])));
+        out.push((102, sx(self.head28[1])));
         for j in 0..16usize {
-            out.push((103 + j as u16, self.blob_u32(3 + j) as i64));
+            out.push((103 + j as u16, sx(self.blob_u32(3 + j))));
         }
         out
     }
@@ -9104,6 +9113,58 @@ mod playability_e2e_tests {
         assert_eq!(d.var("w029"), 20, "rec0 r[1]");
         assert_eq!(d.var("w039"), 0x40, "rec1 r[2]");
         assert_eq!(d.save_mirror().head28, progress.unknown_18);
+    }
+
+    /// ★ docs/261：存档 dword → VM 变量必须 **i32 符号扩展**。
+    ///
+    /// 原版 VM 变量槽是 32 位有符号 `int`：`sub_41DEF0` 读 `w041` 返回
+    /// `0x41E344 mov eax,dword ptr [esp+0x24]`；`sub_41EB20` 的比较是
+    /// `0x41EBF7 setge al` / `0x41EBC2 setle al`（32 位有符号）。
+    /// `records[1].dword3 = 0xFFFFFFFE` ⇒ `w041 = -2`。
+    /// `IDS3001` 四档阈值（`w005=3,w006=0,w007=-3,w008=-4`）对 −2 全假 ⇒
+    /// `w013 = 0` ⇒ `w045 = 0` ⇒ `records[1].dword7 = 0`（a5=0）。
+    ///
+    /// 变异：把 `vm_bindings` 的 `as i32 as i64` 改回 `u32 as i64`（零扩展）⇒
+    /// `w041 = 4294967294` ⇒ `w004 >= w005(3)` 为真 ⇒ `w045 = 2` ⇒ 本条转红。
+    #[test]
+    fn restore_save_mirror_sign_extends_i32_for_signed_script_compare() {
+        let src = concat!(
+            "IDS3100:{\n",
+            "w004 = w041\n",
+            "w005 = 3\nw006 = 0\nw007 = -3\nw008 = -4\n",
+            "w013 = 0\n",
+            "[\nw004 <= w008\n]{\nw013 = -2\n}\n",
+            "[\nw004 <= w007\n]{\nw013 = -1\n}\n",
+            "[\nw004 >= w005\n]{\nw013 = 2\n}\n",
+            "[\nw004 >= w006\n]{\nw013 = 1\n}\n",
+            "w045 = w013\n",
+            "}/",
+        );
+        let script = scn_parser::parse(src).expect("应能解析");
+        let mut trailer = fmt_save::gap0::ProgressTrailer::default();
+        trailer.records[1][12..16].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+        let progress = fmt_save::ProgressSave {
+            time: fmt_save::SaveTime::default(),
+            block1_len: 28,
+            unknown_18: [0; 7],
+            record_len: 460,
+            record: fmt_save::ProgressRecord::default(),
+            after_record: trailer.to_bytes(),
+        };
+        let mut d = AdvDriver::new(script);
+        d.restore_save_mirror(&progress);
+        assert_eq!(d.var("w041"), -2, "record dword3=0xFFFFFFFE 必须符号扩展成 -2");
+        assert_eq!(d.save_mirror().record_get(1, 3), 0xFFFF_FFFE, "镜像里仍是原 dword");
+        d.start_first().expect("应能启动");
+        let _ = d.advance().expect("应能推进");
+        assert_eq!(d.var("w004"), -2, "w004 = w041 仍是 -2");
+        assert_eq!(d.var("w013"), 0, "−2 对 3/0/−3/−4 四档全假 → 0 档");
+        assert_eq!(d.var("w045"), 0);
+        assert_eq!(
+            d.save_mirror().record_get(1, 7),
+            0,
+            "w045=0 → records[1].dword7=0（a5=0 → 攻 0.35 / 防 0.10）"
+        );
     }
 
     /// docs/138：读档要把 `GAP0` trailer 的 `word/byte`（原版 `SaveData+0x278` 三字节

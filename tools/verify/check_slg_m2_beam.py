@@ -7,9 +7,12 @@
   2) 默认 0111（--expect advance）：MU101 出生距离 >10000 零输出，M1 占位全歼 EF → Advance；
      截图应与 docs/190/191/192 基线逐字节一致（零回归）。
   3) 0121（--expect result）：结算路线 PASS。
-  4) adv-slg --no-m（docs/260）：真实 AdvScene 读档（ga01.sav）→ 默认可玩 SLG（不按 M、无 preview）
-     → 成长存档（trailer records[1]）下 MU101 攻 0.75：0x1002 槽0 一发 30000 秒杀 MU201 →
-     WE670 还击 2 轮 × 3 管 = 6 发、0 命中（We670Hit×0，如实钉住；不许为好看调数值）。
+  4) adv-slg --no-m（docs/260 + docs/261）：真实 AdvScene 读档（ga01.sav）→ 默认可玩 SLG（不按 M、无 preview）
+     → 存档 trailer records[1].dword3=0xFFFFFFFE 按 i32 符号扩展成 w041=-2 → IDS3001 四档全假
+     → w013=0 → w045=0 → records[1].dword7=0（a5=0）→ MU101 攻 0.35 / 防 0.10（与 fresh 同）：
+     0x1002 槽0 13999（HP 30000→16001）→ 槽1 16001 击毁（t≈29.28s）→ WE670 还击 3 轮 × 3 管 = 9 发、
+     命中 2 发（drain 行 We670Hit 求和 = 2；两发命中间隔随 dt 可能同帧×2 或分两帧×1+×1，各 345，
+     MU101 HP 5000→4655→4310）。
      不断言 frames 具体数字（真实 dt 抖动）；截图只断 2 张 + 文件名（07 随 dt 抖动）。
 
 运行：`F:\python311\python.exe tools\verify\check_slg_m2_beam.py`（先构建 release）。
@@ -195,37 +198,51 @@ def main() -> int:
         "判定 code=1" in log and "收尾完成 → Advance（code=1）" in log,
         "默认 M1 判定 code=1 → Advance",
     )
-    # 成长存档（docs/260）：start_slg 用 SaveMirror.trailer_records 覆盖；
-    # records[1] 的 dword7=2 → a5=2 → 攻 0.5*(0.70+0+0.8)=0.75、防 0.5*(0.20+0+0.8)=0.50。
-    # fresh 沙盒（无存档上下文，a5=a6=0）是 0.35 / 0.10。这是真值，不许为好看改数值。
+    # docs/261：原版 VM 变量是 32 位有符号 int（sub_41DEF0 读 w041 → 0x41E344 mov eax,[esp+0x24]；
+    # sub_41EB20 → 0x41EBF7 setge al / 0x41EBC2 setle al）。records[1].dword3=0xFFFFFFFE 读成 -2；
+    # IDS3001（w005=3,w006=0,w007=-3,w008=-4）四档全假 → w013=0 → w045=0 → records[1].dword7=0
+    # → a5=0 → 攻 0.5*(0.70+0)=0.35、防 0.5*(0.20+0)=0.10。这是修正后的真值，不许为好看改数值。
     must(
-        "[SLG-M2] 机师成长合并（存档 trailer records[1]）：MU101 攻 0.70→0.750 防 0.20→0.500"
+        "[SLG-M2] 机师成长合并（存档 trailer records[1]）：MU101 攻 0.70→0.350 防 0.20→0.100"
         in log,
-        "成长合并：存档 trailer records[1] → MU101 攻 0.70→0.750 / 防 0.20→0.500",
+        "成长合并：存档 trailer records[1] → MU101 攻 0.70→0.350 / 防 0.20→0.100（a5=0）",
     )
     must(
         "MU101 光束槽0命中 MU201" in log
-        and "HP 30000→0，伤害 30000" in log
-        and "攻击0.75" in log,
-        "成长档 0x1002 槽0：攻击 0.75 → 伤害 30000 一发击毁 MU201（HP 30000→0）",
+        and "HP 30000→16001，伤害 13999" in log
+        and "攻击0.35" in log,
+        "0x1002 槽0：攻击 0.35 → 伤害 13999（MU201 HP 30000→16001，非秒杀）",
+    )
+    must(
+        "MU101 光束槽1命中 MU201" in log
+        and "HP 16001→0，伤害 16001" in log
+        and "攻击0.35" in log
+        and "MU101 光束槽1击毁 MU201" in log,
+        "0x1002 槽1：攻击 0.35 → 伤害 16001 击毁 MU201（HP 16001→0）",
     )
     must(
         "跳转台账含 IDS0104=true" in log and "0140.scn" in log,
         "Advance 后按 Exit(2) 快照跳 0140.scn（IDS0104）",
     )
-    # 还击：成长存档下 MU201 槽0 真实 WE670 仍开火（2 轮 × 3 管 = 6 发），但 0 命中。
-    # 如实钉住 We670Hit×0（不是放宽、不是压制火力）：成长后的 MU101 防御 0.50 → WE670 raw=225；
-    # 而 0x1002 槽0 在 ~28.27s 就把 MU201 打死了，WE670 没有命中窗口（首轮 3 发 end=range，
-    # 第二轮 3 发在 MU201 阵亡时仍在飞）。
+    # 还击（docs/261 新真值）：a5=0 → MU101 防御 0.10 → WE670 raw=345（与 fresh 同）。
+    # MU201 活到 ~29.28s（槽1 才击毁）→ WE670 开火 3 轮 × 3 管 = 9 发，shot 3 / shot 5 命中 2 发
+    # （各 345，MU101 HP 5000→4655→4310）。
     must("[SLG-WE670] setup（默认可玩流程真实对）" in log, "默认局 WE670 还击已建态（setup）")
-    must("We670Hit×0" in log, "WE670 还击未命中：drain 行含 We670Hit×0")
+    must(
+        re.search(r"We670Hit×[1-9]\d*", log) is not None,
+        "WE670 还击命中：drain 行含非零 We670Hit×N",
+    )
     we670_fire = sum(int(n) for n in re.findall(r"We670Fire×(\d+)", log))
     we670_hit = sum(int(n) for n in re.findall(r"We670Hit×(\d+)", log))
-    must(we670_fire == 6, f"WE670 实发 6 发（2 轮 × 3 管），实际 {we670_fire}")
-    must(we670_hit == 0, f"WE670 命中 0 发，实际 {we670_hit}")
+    must(we670_fire == 9, f"WE670 实发 9 发（3 轮 × 3 管），实际 {we670_fire}")
+    must(we670_hit == 2, f"WE670 命中 2 发，实际 {we670_hit}")
     must(
-        len(re.findall(r"^\[SLG-WE670 t=.* HIT\]", log, re.M)) == 0,
-        "日志无 WE670 HIT 行",
+        len(re.findall(r"^\[SLG-WE670 t=.* HIT\]", log, re.M)) == 2,
+        "日志恰 2 条 WE670 HIT 行",
+    )
+    must(
+        "MU101 HP 5000→4655" in log and "MU101 HP 4655→4310" in log,
+        "MU101 HP 5000→4655→4310（WE670 2 发 × 345）",
     )
     # 截图：只断 2 张 + 文件名（01 稳定；07 随实时 dt 抖动，哈希两次实测不同，不断哈希）。
     must(
