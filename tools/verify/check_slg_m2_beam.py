@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""SLG M2 第三轮光束切片真机自测/回归（docs/193、docs/194）。
+"""SLG M2 第三轮光束切片真机自测/回归（docs/193、docs/194、docs/260）。
 
-用 release exe 真窗 + 真 3D/HUD 跑三条路线，解析日志并比对截图哈希：
+用 release exe 真窗 + 真 3D/HUD 跑四条路线，解析日志并比对截图哈希：
   1) beamtest（--expect any，max-frames 320）：UN1002 槽0发射→1.0s 第二笔燃料→3.0s 飞行命中→
      debug 压 MU103 到 1 HP 让占位战局自然收尾 code=7（GameOver）。
   2) 默认 0111（--expect advance）：MU101 出生距离 >10000 零输出，M1 占位全歼 EF → Advance；
      截图应与 docs/190/191/192 基线逐字节一致（零回归）。
   3) 0121（--expect result）：结算路线 PASS。
+  4) adv-slg --no-m（docs/260）：真实 AdvScene 读档（ga01.sav）→ 默认可玩 SLG（不按 M、无 preview）
+     → 成长存档（trailer records[1]）下 MU101 攻 0.75：0x1002 槽0 一发 30000 秒杀 MU201 →
+     WE670 还击 2 轮 × 3 管 = 6 发、0 命中（We670Hit×0，如实钉住；不许为好看调数值）。
+     不断言 frames 具体数字（真实 dt 抖动）；截图只断 2 张 + 文件名（07 随 dt 抖动）。
 
 运行：`F:\python311\python.exe tools\verify\check_slg_m2_beam.py`（先构建 release）。
 日志与截图写到 `_tmp/m2_selftest/`；退出码 0=全部通过。
@@ -15,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -79,7 +84,7 @@ def main() -> int:
     print(f"exe={EXE}\nsha256={hashlib.sha256(EXE.read_bytes()).hexdigest()}\nlogs={OUT}")
 
     # ---------- 1) beamtest ----------
-    print("\n[1/3] beamtest（UN1002 槽0 飞行门控延迟命中 + debug 收尾）")
+    print("\n[1/4] beamtest（UN1002 槽0 飞行门控延迟命中 + debug 收尾）")
     rc, log, h = run_case(
         "beam",
         [
@@ -125,7 +130,7 @@ def main() -> int:
     expect_hash(h, "slg_0111_05_finished.png", "D97D923838F6595C")
 
     # ---------- 2) 默认 0111 ----------
-    print("\n[2/3] 默认 0111（--expect advance；docs/254 起 MU101 走真实 0x1002）")
+    print("\n[2/4] 默认 0111（--expect advance；docs/254 起 MU101 走真实 0x1002）")
     rc, log, h = run_case(
         "default",
         ["--debug", "slg", "--payload", "0x0111", "--auto", "confirm", "--expect", "advance"],
@@ -164,7 +169,7 @@ def main() -> int:
     expect_hash(h, "slg_0111_04_verdict.png", "EDC8BC7EB2E41062")
 
     # ---------- 3) 0121 result ----------
-    print("\n[3/3] 0121 result 回归")
+    print("\n[3/4] 0121 result 回归")
     rc, log, h = run_case(
         "result0121",
         ["--debug", "slg", "--payload", "0x0121", "--auto", "confirm", "--expect", "result"],
@@ -172,6 +177,61 @@ def main() -> int:
     must(rc == 0, f"0121 退出码={rc}（期望 0）")
     must("PASS outcome=Some(Result)" in log, "0121 PASS outcome=Result")
     expect_hash(h, "slg_0121_result_01_resting.png", "378EA9AF25553C8D")
+
+    # ---------- 4) adv-slg --no-m（真实 ADV→默认 SLG 可玩流程，docs/260） ----------
+    print("\n[4/4] adv-slg --no-m（真实 AdvScene→默认 SLG；成长存档；不按 M）")
+    rc, log, h = run_case(
+        "advslg_no_m",
+        ["--debug", "adv-slg", "--no-m", "--max-frames", "20000"],
+    )
+    must(rc == 0, f"adv-slg --no-m 退出码={rc}（期望 0）")
+    must("断言 5/5 通过" in log, "adv-slg --no-m 内置断言 5/5 通过")
+    must("最终阶段 Done" in log, "adv-slg --no-m 最终阶段 Done")
+    must(
+        "[adv-slg] PASS：真实 AdvScene→SLG" in log,
+        "adv-slg --no-m PASS（真实 AdvScene→SLG 全链路）",
+    )
+    must(
+        "判定 code=1" in log and "收尾完成 → Advance（code=1）" in log,
+        "默认 M1 判定 code=1 → Advance",
+    )
+    # 成长存档（docs/260）：start_slg 用 SaveMirror.trailer_records 覆盖；
+    # records[1] 的 dword7=2 → a5=2 → 攻 0.5*(0.70+0+0.8)=0.75、防 0.5*(0.20+0+0.8)=0.50。
+    # fresh 沙盒（无存档上下文，a5=a6=0）是 0.35 / 0.10。这是真值，不许为好看改数值。
+    must(
+        "[SLG-M2] 机师成长合并（存档 trailer records[1]）：MU101 攻 0.70→0.750 防 0.20→0.500"
+        in log,
+        "成长合并：存档 trailer records[1] → MU101 攻 0.70→0.750 / 防 0.20→0.500",
+    )
+    must(
+        "MU101 光束槽0命中 MU201" in log
+        and "HP 30000→0，伤害 30000" in log
+        and "攻击0.75" in log,
+        "成长档 0x1002 槽0：攻击 0.75 → 伤害 30000 一发击毁 MU201（HP 30000→0）",
+    )
+    must(
+        "跳转台账含 IDS0104=true" in log and "0140.scn" in log,
+        "Advance 后按 Exit(2) 快照跳 0140.scn（IDS0104）",
+    )
+    # 还击：成长存档下 MU201 槽0 真实 WE670 仍开火（2 轮 × 3 管 = 6 发），但 0 命中。
+    # 如实钉住 We670Hit×0（不是放宽、不是压制火力）：成长后的 MU101 防御 0.50 → WE670 raw=225；
+    # 而 0x1002 槽0 在 ~28.27s 就把 MU201 打死了，WE670 没有命中窗口（首轮 3 发 end=range，
+    # 第二轮 3 发在 MU201 阵亡时仍在飞）。
+    must("[SLG-WE670] setup（默认可玩流程真实对）" in log, "默认局 WE670 还击已建态（setup）")
+    must("We670Hit×0" in log, "WE670 还击未命中：drain 行含 We670Hit×0")
+    we670_fire = sum(int(n) for n in re.findall(r"We670Fire×(\d+)", log))
+    we670_hit = sum(int(n) for n in re.findall(r"We670Hit×(\d+)", log))
+    must(we670_fire == 6, f"WE670 实发 6 发（2 轮 × 3 管），实际 {we670_fire}")
+    must(we670_hit == 0, f"WE670 命中 0 发，实际 {we670_hit}")
+    must(
+        len(re.findall(r"^\[SLG-WE670 t=.* HIT\]", log, re.M)) == 0,
+        "日志无 WE670 HIT 行",
+    )
+    # 截图：只断 2 张 + 文件名（01 稳定；07 随实时 dt 抖动，哈希两次实测不同，不断哈希）。
+    must(
+        set(h) == {"advslg_slot0_01_slg_waiting.png", "advslg_slot0_07_back_to_adv.png"},
+        f"adv-slg --no-m 截图 2 张（实际 {sorted(h)}）",
+    )
 
     print(f"\n通过断言 {len(PASSES)}，失败 {len(FAILS)}")
     if FAILS:
