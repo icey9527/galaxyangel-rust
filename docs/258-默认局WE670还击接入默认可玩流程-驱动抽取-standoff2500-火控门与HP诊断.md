@@ -377,3 +377,46 @@ MU101 不能再开 `0x1002` → MU201 存活 → 900s 判负/超时，3600 帧 `
 2. **verify 脚本重钉**：归 lead（`check_slg_m2_beam.py` 1 条、`check_slg_hud.py` §5.4、`behavior_evidence.rs` 未动）。
 3. `docs/255` 的勘误未回写原文件（仅在本文 §2.3 记录）；`docs/258` 为最终记录。
 4. 如需把默认局 WE670 的 9 个 `We670Fire` + 2 个 `We670Hit` 也纳入 adv 级精确 SFX 事件断言，需要给 adv 集成测试挂真实 3D（当前 headless 无 3D → `EfReturnFire` 不建态，`adv_slg_sfx_pump_noop_on_default_m1` 仍只见 4 个 beam 事件并通过）。
+
+---
+
+## 11. 主代理收尾（2026-12-25 13:30）：HUD 探针豁免 WE670 + 重钉 + 最终 release
+
+### 11.1 新增：hud_hp_probe 豁免（只对两个 HUD 三态探针）
+
+§7 报告 check_slg_hud.py 的 hpstates / hpstateshover 两个 debug 探针 exit 1：它们在第 3 帧把 MU101 的 HP 强注成 **500**，
+而默认局真实 WE670 还击两发（345×2，t≈28.69s）会把 500 HP 的 MU101 打死 → 探针走不到它要验的 verdict/finished 画面。
+
+处理（scene.rs）：新增字段 hud_hp_probe: bool（初值 false）→ debug_hp_states() 首行置 true →
+默认局的 WE670 建态门 let ef_return_fire = if self.hud_hp_probe { None } else { match m1_real_we670_for_payload(...) }。
+**只在这两个人工注入 HP 的 HUD 渲染探针里豁免 WE670 还击**（0x1002 真实对与占位照旧）；
+正常游玩不变（真实 MU101 是 5000 HP，两发后 4310 存活）。探针本身是 debug 夹具（其文档写明「不改战斗规则」）。
+
+豁免后两个探针都回到 xit 0 / frames=1806。10 个案例的  4_verdict/ 5_finished 哈希仍全部改变（20 个）——
+原因是 **standoff 2500 让 MU101 停在 2497 而不是 3993**（位置变了 → 画面变了），不是探针异常。已按新真值重钉。
+
+### 11.2 重钉（口径变更，非放宽）
+
+| 脚本 | 变更 | 结果 |
+|---|---|---|
+| `check_slg_m2_beam.py` | `02A0DFC57496F0A6` → **`EDC8BC7EB2E41062`**（04_verdict） | 45 断言 / 0 失败 |
+| `check_slg_hud.py` | 20 个哈希（10 案例 × 04/05）按重跑实测值重钉；01/02/03 全部未变 | 102 断言 / 0 失败 |
+
+### 11.3 台账重钉
+
+源码行号漂移（scene.rs +577）→ `behavior_evidence` 红。`remap_ledger.py 0d80c8c`（107 条 / 13 漂移）+
+`LEDGER_BASELINE_COMMIT = "375e595"` → **21 passed**。提交顺序：`375e595`（实现+文档+脚本）→ `3d6b39f`（台账）。
+
+### 11.4 最终 release（本文件 §9 的 12:56:57 那份被下面这份取代）
+
+| 项 | 值 |
+|---|---|
+| 路径 | `target\release\desktop.exe` |
+| mtime | **`2026-12-25 13:11:26`** |
+| size | **`10,849,792`** B |
+| SHA256 | `F63426F3E7A42AA6…`（完整值见 11.5） |
+| 说明 | 等于 §9 那份（721b5d9f…）**加上** `hud_hp_probe` 豁免后的重编 |
+
+重新验证（该二进制上）：默认 0111 `exit 0 / PASS / frames=1806`，WE670 2 HIT @t=28.69s，MU101 5000→4655→4310；
+五图 `E66A19EBB786A1DA / 62D46DAD91007D16 / C195789FE8361E55 / EDC8BC7EB2E41062 / B1215782AC158322`；
+cargo test **1837 passed / 0 failed / 10 ignored**；`--no-default-features` check 绿；`check_slg_gate.py` **8/8 PASS**。
