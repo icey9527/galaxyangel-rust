@@ -136,6 +136,51 @@ impl MoveSpec {
         }
     }
 
+    /// docs/280（Round126）：UN1004（MU102）的真值；斜率/截距按 ctor 的 f32 运算顺序现算。
+    ///
+    /// 真表 `Unit_AW1.idx` `#110..#134`（本轮 `_tmp/round126_mu102_probe.log`，只读直读）：
+    /// `#110=80, #111=60°, #112=400, #113=15°, #114=200, #115=50°, #116=320, #117=30°,
+    ///  #118=20, #119=50, #120=0x33f, #130=5000, #131=1000`。
+    /// 与 UN1001/UN1002 的差别是**原版表值**：`A=50`（一半）、`s_max_normal=400`、
+    /// `fuel_per_1000=20`、`far=5000`、`near=1000`。`#112/#114/#116` 在本段里是普通字符串
+    /// 记录（`'400'/'200'/'320'`），其余整数键是短字符串；均按表原文取值。
+    /// `#132/#133/#134`（0.40 / 200 / 1.00）不在 `MoveSpec`，本轮不动。
+    pub(crate) fn un1004() -> Self {
+        let s_min_normal = 80.0_f32;
+        let s_max_normal = 400.0_f32;
+        let omega_n_min = 60.0_f32.to_radians();
+        let omega_n_max = 15.0_f32.to_radians();
+        // 与 ctor 同式：slope = (ωmax−ωmin)/(s_max−s_min)；intercept = ωmin − slope·s_min。
+        let slope_normal = (omega_n_max - omega_n_min) / (s_max_normal - s_min_normal);
+        let intercept_normal = omega_n_min - slope_normal * s_min_normal;
+
+        let s_min_spare = 200.0_f32;
+        let s_max_spare = 320.0_f32;
+        let omega_s_min = 50.0_f32.to_radians();
+        let omega_s_max = 30.0_f32.to_radians();
+        let slope_spare = (omega_s_max - omega_s_min) / (s_max_spare - s_min_spare);
+        let intercept_spare = omega_s_min - slope_spare * s_min_spare;
+
+        Self {
+            s_min_normal,
+            omega_normal_at_min_deg: 60.0,
+            s_max_normal,
+            omega_normal_at_max_deg: 15.0,
+            s_min_spare,
+            omega_spare_at_min_deg: 50.0,
+            s_max_spare,
+            omega_spare_at_max_deg: 30.0,
+            fuel_per_1000: 20,
+            accel: 50.0,
+            far: 5000.0,
+            near: 1000.0,
+            slope_normal,
+            intercept_normal,
+            slope_spare,
+            intercept_spare,
+        }
+    }
+
     /// `(s_min, s_max)`：正常档 `+876/+884`；备用档 `+892/+900`。
     pub(crate) fn profile(&self, mode: MoveMode) -> (f32, f32) {
         match mode {
@@ -235,6 +280,12 @@ impl MotionUnitState {
     /// docs/279：MU100（UN1001）从 au 帧世界矩阵（`GA001`）初始化。
     pub(crate) fn un1001_from_world_rows(rows: [f32; 16], fuel: i64) -> Self {
         Self::from_world_rows_with_spec(rows, fuel, MoveSpec::un1001())
+    }
+
+    /// docs/280：MU102（UN1004）从 au 帧世界矩阵（`GA004`）初始化。
+    /// `type_1000 = ((0x1004 & 0xF000) == 0x1000)` 成立（docs/277 §3 同类判据）。
+    pub(crate) fn un1004_from_world_rows(rows: [f32; 16], fuel: i64) -> Self {
+        Self::from_world_rows_with_spec(rows, fuel, MoveSpec::un1004())
     }
 
     /// 前向 F = 朝向矩阵第 2 行（`+164/+168/+172`）。
@@ -940,6 +991,70 @@ mod tests {
         assert_eq!((u.spec.far, u.spec.near, u.spec.accel), (4000.0, 500.0, 100.0));
         assert!(u.throttle_enabled && u.type_1000 && !u.attack_run, "UN1001 & 0xF000 == 0x1000");
         assert_eq!(u.fuel, 10000);
+    }
+
+    /// docs/280（Round126）：UN1004（MU102）的 `MoveSpec` 逐字段等于真表 `#110..#134`
+    /// （本轮只读直读 `_tmp/round126_mu102_probe.log`：80/60/400/15/200/50/320/30/20/50、far 5000、near 1000）。
+    #[test]
+    fn un1004_spec_matches_table_truth_and_f32_slopes() {
+        let s = MoveSpec::un1004();
+        assert_eq!((s.s_min_normal, s.s_max_normal), (80.0, 400.0));
+        assert_eq!((s.omega_normal_at_min_deg, s.omega_normal_at_max_deg), (60.0, 15.0));
+        assert_eq!((s.s_min_spare, s.s_max_spare), (200.0, 320.0));
+        assert_eq!((s.omega_spare_at_min_deg, s.omega_spare_at_max_deg), (50.0, 30.0));
+        assert_eq!(s.fuel_per_1000, 20);
+        assert_eq!(s.accel, 50.0);
+        assert_eq!((s.far, s.near), (5000.0, 1000.0));
+        // f32 现算的斜率/截距与 ctor 同式（按位相等）。
+        let sn = (15.0_f32.to_radians() - 60.0_f32.to_radians()) / (400.0_f32 - 80.0_f32);
+        let bn = 60.0_f32.to_radians() - sn * 80.0_f32;
+        let ss = (30.0_f32.to_radians() - 50.0_f32.to_radians()) / (320.0_f32 - 200.0_f32);
+        let bs = 50.0_f32.to_radians() - ss * 200.0_f32;
+        assert_eq!(s.slope_normal.to_bits(), sn.to_bits());
+        assert_eq!(s.intercept_normal.to_bits(), bn.to_bits());
+        assert_eq!(s.slope_spare.to_bits(), ss.to_bits());
+        assert_eq!(s.intercept_spare.to_bits(), bs.to_bits());
+        // 端点 ω：正常 80→60°/s、400→15°/s；备用 200→50°/s、320→30°/s。
+        approx(s.omega_max(80.0, MoveMode::Normal).to_degrees(), 60.0, 2e-3);
+        approx(s.omega_max(400.0, MoveMode::Normal).to_degrees(), 15.0, 2e-3);
+        approx(s.omega_max(200.0, MoveMode::Spare).to_degrees(), 50.0, 2e-3);
+        approx(s.omega_max(320.0, MoveMode::Spare).to_degrees(), 30.0, 2e-3);
+        approx(s.omega_max(80.0, MoveMode::Normal), 60.0_f32.to_radians(), 2e-5);
+        approx(s.omega_max(400.0, MoveMode::Normal), 15.0_f32.to_radians(), 2e-5);
+        assert!(s.slope_normal < 0.0 && s.slope_spare < 0.0);
+        assert_eq!(s.profile(MoveMode::Normal), (80.0, 400.0));
+        assert_eq!(s.profile(MoveMode::Spare), (200.0, 320.0));
+        // 与 UN1001/UN1002 不同（不是借用的替身）。
+        let t = MoveSpec::un1001();
+        let q = MoveSpec::un1002();
+        assert_ne!(s.accel, t.accel);
+        assert_ne!(s.far, t.far);
+        assert_ne!(s.near, t.near);
+        assert_ne!(s.s_max_normal, t.s_max_normal);
+        assert_ne!(s.fuel_per_1000, t.fuel_per_1000);
+        assert_ne!(s.s_max_spare, t.s_max_spare);
+        assert_ne!(s.s_max_normal, q.s_max_normal);
+        assert_ne!(s.far, q.far);
+    }
+
+    /// docs/280：`un1004_from_world_rows` 走同一个 `from_world_rows_with_spec`，带 UN1004 spec；
+    /// `s_max = 400`（待机后 `+120`）、`far=5000/near=1000/A=50`、`type_1000=true`（0x1004 & 0xF000）。
+    #[test]
+    fn un1004_from_world_rows_initializes_un1004_spec() {
+        let rows = [
+            -0.5, 0.0, 0.8660254, 0.0, 0.0, 1.0, 0.0, 0.0, -0.8660254, 0.0, -0.5, 0.0,
+            -2300.0, 900.0, -2600.0, 1.0,
+        ];
+        let u = MotionUnitState::un1004_from_world_rows(rows, 20000);
+        assert_eq!(u.spec, MoveSpec::un1004());
+        assert_eq!(u.pos, [-2300.0, 900.0, -2600.0], "GA004 出生平移");
+        assert_eq!(u.prev_pos, u.pos);
+        assert_eq!(u.forward(), [-0.8660254, 0.0, -0.5]);
+        assert_eq!((u.s, u.accel, u.s_min), (0.0, 0.0, 0.0));
+        assert_eq!(u.s_max, 400.0, "待机后 +120 = UN1004 s_max_normal=400");
+        assert_eq!((u.spec.far, u.spec.near, u.spec.accel), (5000.0, 1000.0, 50.0));
+        assert!(u.throttle_enabled && u.type_1000 && !u.attack_run, "UN1004 & 0xF000 == 0x1000");
+        assert_eq!(u.fuel, 20000, "真表 #102=20000");
     }
 
     #[test]
