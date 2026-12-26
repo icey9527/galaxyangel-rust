@@ -562,6 +562,18 @@ pub(crate) const M1_ENABLE_MU104_WE821: bool = false;
 /// 默认关 → 不读 au、不建态、不驱动、不让位；0111/0121 逐字节不变。
 pub(crate) const M1_ENABLE_MU202_MOVE: bool = false;
 
+/// docs/286（Round132）：**MU202（EF，UN2107）→ MU100 的 WE670 槽0 火控开关**。默认 **false**。
+///
+/// 只在 [`M1_ENABLE_MU202_MOVE`] 也打开（机动实例建态）时生效：`489E50` 的 `TaskStep.handoff`
+/// （state1 TRANSITION / state2 ATTACK-RUN 的动作帧为 true）被消费 → 每帧驱动 MU202 自己的
+/// `EfReturnFire`（真实 `ou36A_frame.x` 骨架：`ou36_Turret_01` + `muzzle01_1..3`；WE670 真值；
+/// `owner_type=0x2001`（PI2001）；目标 = MU202 的初始目标 MU100，不是 MU101）。
+/// 目标系数取 `units[MU100].combat` 的 `CombatStats` 真值（T+564=1.0、T+948=100、T+980=0.20、
+/// T+952=0.70）→ `4751e0` f32 → 315/发（`ctx_13292` 未取证，沿用既有 `None→v53=1.0` 口径）。
+/// 默认关 → 不建火控、不读 `ou36A_frame.x`（仅 MU202 火控路径）、不产生任何 WE670 事件/伤害；
+/// Round131 的「只移动」实例与 MU201 的现有还击（→MU101，345/发）逐字节不变。
+pub(crate) const M1_ENABLE_MU202_FIRE: bool = false;
+
 /// docs/285：MU202 的 EF 机动对（唯一真源；只有 `0x0111`）。目标 MU100 静止于 au 帧 `GA001`
 /// （**子集口径**：本实例不驱动 MU100 的机动；`M1_ENABLE_MU100_WE100` 默认关时它本来也静止）。
 #[cfg(feature = "slg-real")]
@@ -737,6 +749,13 @@ struct M1RealMu202Mover {
     first_state1: Option<(u64, f32)>,
     /// 首次进入 state2（ATTACK-RUN）的 `(frame, dist)`（dist < near=1000）。
     first_state2: Option<(u64, f32)>,
+    /// docs/286：MU202 槽0 WE670 火控（仅在 `M1_ENABLE_MU202_FIRE` 打开且真实 3D 包围球可用时 `Some`）。
+    /// 默认关 → `None`：Round131 的「只移动」行为逐字节不变。
+    ef_return_fire: Option<EfReturnFire>,
+    /// docs/286：最近一帧 `489E50` 的 handoff（state1/2 动作帧为 true）—— WE670 火控的使能来源。
+    last_handoff: bool,
+    /// docs/286：累计消费的 handoff 帧数（`handoff && 火控已建态`）。
+    handoff_frames: u64,
 }
 
 /// docs/285（Round131）：MU202 EF 机动实例的只读快照（单测/诊断用）。
@@ -769,6 +788,41 @@ pub(crate) struct M1RealMu202Snapshot {
     pub fuel: i64,
     /// `+1184`：state2 每帧置 1。
     pub attack_run: bool,
+    /// docs/286：489E50 最近一帧的 handoff 标记（state1/2 动作帧 true）。
+    pub last_handoff: bool,
+    /// docs/286：已消费的 handoff 帧数（火控建态时为每帧 `handoff=true` 的累计）。
+    pub handoff_frames: u64,
+    /// docs/286：WE670 火控是否已建态（默认关 → false）。
+    pub we670_built: bool,
+}
+
+/// docs/286：MU202 槽0 WE670 火控的只读诊断快照（仅单测用；None = 未建态）。
+#[cfg(all(feature = "slg-real", feature = "debug-tools", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct M1RealMu202We670Snapshot {
+    /// 实弹生成数（`WeaponShots::spawned`）。
+    pub spawned: u64,
+    /// 命中数（`WeaponShots::hits`）。
+    pub hits: u64,
+    /// 实际扣血命中数（`hits_hp_applied`）。
+    pub hits_hp_applied: u64,
+    /// HP 实扣总量（`hit_damage_total`）。
+    pub hit_damage_total: i64,
+    /// 公式伤害累计（`hit_formula_damage_total`）。
+    pub hit_formula_damage_total: i64,
+    pub last_hit_dmg: Option<i64>,
+    pub last_hit_frame: Option<u64>,
+    pub first_in_range_frame: Option<u64>,
+    pub killed_at: Option<f32>,
+    pub killed_frame: Option<u64>,
+    /// 最近一次火控 tick 实际使用的 `owner_type`（MU202 = PI2001 → 0x2001）。
+    pub owner_type_used: u16,
+    /// 目标系数快照（MU100 = PI1001 的 CombatStats 真值）。
+    pub target_coeffs: super::weapon_shot::We200TargetCoeffs,
+    /// 本实例的 MU202 规则层燃料（射击扣除 -5 的源/写回同一字段）。
+    pub owner_fuel: i64,
+    /// 火控实际被 tick 的帧数（`WeaponStats.driven_ticks`）—— 用于证明只在 handoff 帧驱动。
+    pub driven_ticks: u64,
 }
 
 /// docs/279：MU100（UN1001）→ MU201 的 **WE100 运行态**（第二实例，默认关的新开关）。
@@ -1528,6 +1582,8 @@ struct EfReturnFire {
     killed_frame: Option<u64>,
     /// docs/258：默认局 WE670 火控门首次打开的事件级日志只打一次（preview 不走该门，恒 false）。
     logged_fire_gate: bool,
+    /// docs/286：本实例火控最近一次 tick 实际传给 479B50 的 `owner_type`（诊断/单测核对 0x2001）。
+    owner_type_used: u16,
 }
 
 /// docs/237（仅 debug-tools，仅 m2heavy）：槽3 WE202 中型导弹运行态。与 `We200Runtime`（`M2ApproachWeapon.fc`）
@@ -2092,6 +2148,13 @@ struct EfReturnFireDrive {
     /// MU101 真实包围球表面的距离 ≤ WE670 真实 `max_range`）才让 WE670 火控 tick / 开火。
     /// preview 恒 false（不加门，逐字不变）。
     fire_gate: bool,
+    /// docs/286：`owner_type = unit+432 = pilot id 数字`（0x2001=PI2001）。Mu201/MU202 同 PI2001 → 0x2001；
+    /// preview 恒 `OWNER_TYPE_MU201`（0x2001，逐字节不变）。
+    owner_type: u16,
+    /// docs/286：`489E50` 的 handoff（state1/2 动作帧）是否允许本 tick 驱动火控。
+    /// MU201 的还击（静止）/preview 不经过 489E50 → 恒 true；MU202 的 EF 机动实例 → 取 `TaskStep.handoff`。
+    /// false 时仍推进已发弹体（①），只跳过火控 tick（②）。
+    handoff: bool,
 }
 
 /// docs/245（仅 debug-tools，仅 preview=true）：为 **MU201 槽0 WE670 还击 MU101** 建运行态。
@@ -2176,6 +2239,7 @@ fn m2approach_build_ef_return_fire(
         killed_world: None,
         killed_frame: None,
         logged_fire_gate: false,
+        owner_type_used: super::weapon::OWNER_TYPE_MU201,
     })
 }
 
@@ -2753,6 +2817,10 @@ pub(crate) struct SlgScene {
     /// docs/285（`slg-real`）：MU202 机动实例的运行态开关（初值 = [`M1_ENABLE_MU202_MOVE`]=false）。
     #[cfg(feature = "slg-real")]
     m1_mu202_move_on: bool,
+    /// docs/286（`slg-real`）：MU202 WE670 火控的运行态开关（初值 = [`M1_ENABLE_MU202_FIRE`]=false；
+    /// 只有测试夹具用 `force_m1_mu202_fire_for_test` 打开）。需要 [`Self::m1_mu202_move_on`] 也为 true。
+    #[cfg(feature = "slg-real")]
+    m1_mu202_fire_on: bool,
     /// docs/254（`slg-real`）：**仅单测**用来做 A/B 对照（关掉接近步 → 逐字节回到旧默认局）。
     #[cfg(feature = "slg-real")]
     m1_real_off: bool,
@@ -3240,6 +3308,9 @@ impl SlgScene {
             m1_real_mu202: None,
             #[cfg(feature = "slg-real")]
             m1_mu202_move_on: enable_mu202,
+            // docs/286：编译期常量 false（生产恒关）；测试夹具用 force_m1_mu202_fire_for_test 打开。
+            #[cfg(feature = "slg-real")]
+            m1_mu202_fire_on: M1_ENABLE_MU202_FIRE,
             #[cfg(feature = "slg-real")]
             m1_real_off: false,
             hud_hp_probe: false,
@@ -4808,7 +4879,12 @@ impl SlgScene {
         let Some(mut st) = self.m1_real_mu202.take() else {
             return;
         };
+        // docs/286：以规则层 `M1Unit.fuel` 为准读回（WE670 每发 -5 写在同一字段；EF 0x2000 类移动本身
+        // 不扣油）。若不做这一步，下面的 `units.fuel = st.unit.fuel` 写回会把射击消耗覆盖回 30000。
+        st.unit.fuel = self.units[st.owner_idx].fuel;
         if st.stopped {
+            // docs/286：已停（owner/target 阵亡）→ 不再消费 handoff（新弹停发），已发弹体继续推进到失效。
+            self.m1_real_drive_mu202_we670(&mut st, dt, false);
             self.m1_real_mu202 = Some(st);
             return;
         }
@@ -4837,6 +4913,8 @@ impl SlgScene {
             };
             println!("{line}");
             self.push_log(line);
+            // docs/286：射手/目标阵亡后已发 WE670 弹体仍照常推进（目标已死 → TargetDead 失效）。
+            self.m1_real_drive_mu202_we670(&mut st, dt, false);
             self.m1_real_mu202 = Some(st);
             return;
         }
@@ -4850,6 +4928,9 @@ impl SlgScene {
             flag_48: 0.0,
         };
         let step = tick_489e50(&mut st.task, &mut st.unit, &target, dt);
+        // docs/286：消费 handoff —— `TaskStep.handoff` 是原版「state1/2 动作帧会调 4847C0」的标记；
+        // 本实例用它作 WE670 火控使能（state0 不驱动火控；state1 TRANSITION / state2 ATTACK-RUN 才驱动）。
+        st.last_handoff = step.handoff;
         debug_assert!(
             matches!(
                 step.action,
@@ -4859,13 +4940,18 @@ impl SlgScene {
             ),
             "目标有效 → 489E50 不会 Brake"
         );
-        // 只记录状态迁移事件；EF 侧没有武器消费者（handoff 忽略）。
+        let fire_now = st.ef_return_fire.is_some();
         match st.task.state {
             TaskState::Transition if st.first_state1.is_none() => {
                 st.first_state1 = Some((self.frame, dist));
+                let tail = if fire_now {
+                    "消费 handoff → WE670 槽0 火控（state1 动作帧起每帧 tick）"
+                } else {
+                    "只移动，不含任何武器（handoff 不消费）"
+                };
                 let line = format!(
                     "[SLG-EF-MOVE t={:.2}s f={}] {owner_id} 进入 state1（489E50 TRANSITION / Spare；dist {:.1} < far={:.0}，UN2107 真表）：\
-                     s={:.2} a={:.2} s_min={:.0} s_max={:.0}｜只移动，不含任何武器（handoff 不消费）",
+                     s={:.2} a={:.2} s_min={:.0} s_max={:.0}｜{tail}",
                     self.battle_elapsed, self.frame, dist, st.unit.spec.far,
                     st.unit.s, st.unit.accel, st.unit.s_min, st.unit.s_max
                 );
@@ -4874,9 +4960,14 @@ impl SlgScene {
             }
             TaskState::AttackRun if st.first_state2.is_none() => {
                 st.first_state2 = Some((self.frame, dist));
+                let tail = if fire_now {
+                    "消费 handoff：WE670 槽0 火控 tick（EF 武器实例，不调用 AW 的 4847C0 通用槽循环）"
+                } else {
+                    "只移动切片：不调用 4847C0、不开火"
+                };
                 let line = format!(
                     "[SLG-EF-MOVE t={:.2}s f={}] {owner_id} 进入 state2（489E50 ATTACK-RUN / FullThrottle；dist {:.1} < near={:.0}，UN2107 真表）：\
-                     s={:.2} a={:.2}｜只移动切片：不调用 4847C0、不开火",
+                     s={:.2} a={:.2}｜{tail}",
                     self.battle_elapsed, self.frame, dist, st.unit.spec.near,
                     st.unit.s, st.unit.accel
                 );
@@ -4906,7 +4997,60 @@ impl SlgScene {
         if let Some(r3d) = self.real3d.as_mut() {
             let _ = r3d.debug_set_unit_world(&owner_id, st.unit.rot, st.unit.pos);
         }
+        // docs/286：handoff → WE670 火控（默认关时 ef_return_fire=None → 空操作，Round131 逐字节不变）。
+        if fire_now && step.handoff {
+            st.handoff_frames = st.handoff_frames.saturating_add(1);
+        }
+        self.m1_real_drive_mu202_we670(&mut st, dt, step.handoff);
         self.m1_real_mu202 = Some(st);
+    }
+
+    /// docs/286：MU202 槽0 WE670 的每 tick 驱动（**消费 handoff**）。未建火控 → 空操作。
+    ///
+    /// * `handoff=true`（489E50 state1/2 动作帧）：`ef_return_fire_step` 先推进已发弹体，再在本
+    ///   tick 驱动火控（MU202 自己的 `EfReturnFire`，与 MU201 的实例完全独立）；
+    /// * `handoff=false`（state0 / 阵亡）：只推进已发弹体，不驱动火控；
+    /// * 真实世界矩阵：owner=MU202 用 3D 实例（本 tick 已 `debug_set_unit_world` 同步）兜底
+    ///   `units[MU202].matrix`；目标 MU100 静止子集（speed=0），用 3D 实例当前帧兜底规则层矩阵。
+    #[cfg(feature = "slg-real")]
+    fn m1_real_drive_mu202_we670(&mut self, st: &mut M1RealMu202Mover, dt: f32, handoff: bool) {
+        if st.ef_return_fire.is_none() {
+            return;
+        }
+        let owner_id = self.units[st.owner_idx].mu_id.clone();
+        let target_id = self.units[st.target_idx].mu_id.clone();
+        let dist = super::r#move::len3([
+            st.target_pos[0] - st.unit.pos[0],
+            st.target_pos[1] - st.unit.pos[1],
+            st.target_pos[2] - st.unit.pos[2],
+        ]);
+        let mover_world_rows = self
+            .real3d
+            .as_ref()
+            .and_then(|r| r.debug_unit_world_rows(&target_id))
+            .unwrap_or(self.units[st.target_idx].matrix);
+        let drive = EfReturnFireDrive {
+            shooter_mu: owner_id,
+            mover_mu: target_id,
+            // 方向：owner = MU202（射击方），target = MU100（被射击方，MU202 的初始目标）。
+            owner_idx: st.owner_idx,
+            target_idx: st.target_idx,
+            frames: st.frames as u64,
+            // MU100 在本子集静止于 au GA001（本实例不驱动目标机动）→ 真实速度 0。
+            target_speed: 0.0,
+            target_dist: dist,
+            target_forward: st.target_forward,
+            mover_world_rows,
+            verbose: false,
+            // 与默认局 MU201 还击同一道火控门：真实 muzzle→真实包围球表面 ≤ WE670 max_range 才启用火控。
+            fire_gate: true,
+            // docs/286：MU202 = PI2001 → unit+432 = 0x2001（OWNER_TYPE_MU201 就是 0x2001 真值）。
+            owner_type: super::weapon::OWNER_TYPE_MU201,
+            handoff,
+        };
+        let mut slot = st.ef_return_fire.take();
+        self.ef_return_fire_step(&mut slot, drive, dt);
+        st.ef_return_fire = slot;
     }
 
     /// docs/285：一次性建立 MU202 的 EF 机动实例（真实 UN2107 机动 + 坐标桥；**无武器**）。
@@ -4982,15 +5126,50 @@ impl SlgScene {
         }
         if let Some(r3d) = self.real3d.as_mut() {
             let _ = r3d.debug_set_unit_world(owner_id, unit.rot, unit.pos);
+            // docs/286：火控开关开时，目标 MU100 的真实 3D 世界矩阵也对齐到 au `GA001`
+            // （与规则层桥同源 → 目标包围球/世界矩阵都来自真实模型）。
+            if self.m1_mu202_fire_on {
+                let trot = [
+                    [target_rows[0], target_rows[1], target_rows[2]],
+                    [target_rows[4], target_rows[5], target_rows[6]],
+                    [target_rows[8], target_rows[9], target_rows[10]],
+                ];
+                let _ = r3d.debug_set_unit_world(target_id, trot, target_pos);
+            }
         }
+        // docs/286：默认关（`M1_ENABLE_MU202_FIRE=false`）→ ef_return_fire=None（Round131 只移动逐字节不变）。
+        let fire_on = self.m1_mu202_fire_on;
+        let ef_return_fire = if fire_on {
+            self.m1_real_mu202_build_we670(owner_idx, target_idx, owner_id, target_id)
+        } else {
+            None
+        };
+        let fire_now = ef_return_fire.is_some();
+        let fire_note = if fire_now {
+            "含 WE670 槽0 火控：消费 489E50 handoff（state1/2 动作帧）驱动；目标 MU100"
+        } else if fire_on {
+            "火控开关开但 WE670 未建态 → 只移动、不含开火"
+        } else {
+            "只移动、不含开火"
+        };
+        let weapon_note = if fire_now {
+            "**没有停点/不调用 step_beam_unit**；武器只有 WE670 槽0（真实骨架+4751E0→MU100 HP）"
+        } else {
+            "**没有停点/不调用 step_beam_unit/不建任何武器**"
+        };
+        let damage_note = if fire_now {
+            format!("占位让位：{owner_id} 不再作为占位攻击者；伤害只来自真实 WE670")
+        } else {
+            format!("占位让位：{owner_id} 不再作为占位攻击者；本实例不产生任何伤害")
+        };
         let spec = unit.spec;
         let line = format!(
-            "[SLG-EF-MOVE] setup（MU202 EF 侧真实机动实例；默认关开关 M1_ENABLE_MU202_MOVE 仅由测试夹具打开；**只移动、不含开火**）：\
+            "[SLG-EF-MOVE] setup（MU202 EF 侧真实机动实例；默认关开关 M1_ENABLE_MU202_MOVE 仅由测试夹具打开；**{fire_note}**）：\
              {owner_id}→{target_id}｜真实 UN2107 机动表 #110..#134：normal {:.0}..{:.0}（ω {:.0}°→{:.0}°）/ spare {:.0}..{:.0}（ω {:.0}°→{:.0}°）/ \
              A={:.0} / fuel_per_1000={} / far={:.0} / near={:.0} / type_1000=false（0x2107 & 0xF000 == 0x2000，不扣油）｜\
              坐标桥：{owner_id} au=({:.1},{:.1},{:.1}) → {target_id} au=({:.1},{:.1},{:.1})（静止；本实例不驱动目标机动），初始距离 {:.3}｜\
-             489E50 三状态：state1 门 dist < far={:.0}、state2 门 dist < near={:.0}；**没有停点/不调用 step_beam_unit/不建任何武器**｜\
-             占位让位：{owner_id} 不再作为占位攻击者；本实例不产生任何伤害｜\
+             489E50 三状态：state1 门 dist < far={:.0}、state2 门 dist < near={:.0}；{weapon_note}｜\
+             {damage_note}｜\
              原版依据（docs/285 §B）：MF 0x2000 的 #111=攻击 经 4825E0 case 2 → 489DB0 → 489E50（与 AW 同一工厂/同一任务类型）",
             spec.s_min_normal,
             spec.s_max_normal,
@@ -5028,8 +5207,139 @@ impl SlgScene {
             stopped_at: None,
             first_state1: None,
             first_state2: None,
+            ef_return_fire,
+            last_handoff: false,
+            handoff_frames: 0,
         });
         true
+    }
+
+    /// docs/286：为 MU202 建 **槽0 WE670 火控**（`EfReturnFire`）—— 目标 = MU202 的初始目标 MU100。
+    ///
+    /// 与 MU201 的还击走**同一个** [`m2approach_build_ef_return_fire`]（同一份 `ou36A_frame.x`
+    /// 骨架：`ou36_Turret_01` + `muzzle01_1..3`、同一套 WE670 真值/profile），区别只有：
+    /// * 目标类码 = MU100 的 `class_code`（`CL02`，与 MU101 同 → WE670 mask 0x0F 通过）；
+    /// * 目标系数 = `units[MU100].combat` 的 `CombatStats` 真值（PI1001：T+564=1.0、T+948=100、
+    ///   T+980=0.20、T+952=0.70）→ `raw_4751e0_with` 315.0 → dmg 315/发（**不是** MU101 的 345）；
+    /// * 目标包围球 = `real3d.debug_unit_bounding_sphere("MU100")` 的真实模型近似；
+    /// * `owner_type = 0x2001`（MU202 = PI2001，同 MU201）。
+    ///
+    /// 任一前置（真实 3D 包围球 / `CombatStats` / 骨架）不可用 → 记一条事件级日志并返回 None
+    /// （该实例退化为 Round131 的只移动，不崩溃、不压任何数值）。
+    #[cfg(feature = "slg-real")]
+    fn m1_real_mu202_build_we670(
+        &mut self,
+        owner_idx: usize,
+        target_idx: usize,
+        owner_id: &str,
+        target_id: &str,
+    ) -> Option<EfReturnFire> {
+        use super::weapon::WE670;
+        let Some(sb) = self
+            .real3d
+            .as_ref()
+            .and_then(|r| r.debug_unit_bounding_sphere(target_id))
+        else {
+            let line = format!(
+                "[SLG-WE670] 未启用（MU202 火控实例）：取不到 {target_id} 真实模型包围球 → {owner_id} 的 WE670 不开火（退化为只移动；不压任何数值）"
+            );
+            println!("{line}");
+            self.push_log(line);
+            return None;
+        };
+        let (Some(owner_combat), Some(target_combat)) = (
+            self.units[owner_idx].combat.clone(),
+            self.units[target_idx].combat.clone(),
+        ) else {
+            let line = format!(
+                "[SLG-WE670] 未启用（MU202 火控实例）：{owner_id}/{target_id} 的 CombatStats 不可用（机师系数缺失）→ WE670 不开火（退化为只移动；不压任何数值）"
+            );
+            println!("{line}");
+            self.push_log(line);
+            return None;
+        };
+        let target_coeffs = super::weapon_shot::We200TargetCoeffs {
+            sp_ratio_t564: target_combat.sp_ratio,
+            armor_t948: target_combat.armor,
+            defense_t980: target_combat.defense,
+            t952: target_combat.t952,
+        };
+        let target_sphere =
+            super::weapon_shot::TargetSphere { center: sb.center, radius: sb.radius };
+        let target_class = self.units[target_idx].class_code.clone();
+        match m2approach_build_ef_return_fire(
+            &target_class,
+            self.units[owner_idx].fuel,
+            target_sphere,
+            target_coeffs,
+        ) {
+            Ok(mut ef) => {
+                // MU100 = UN1001，mox 为 ou02A.mox（仅来源标注；不参与结算）。
+                ef.target_mox = "ou02A.mox".to_owned();
+                let src = super::weapon_shot::We200SourceCoeffs {
+                    sp_ratio_a564: owner_combat.sp_ratio,
+                    a960: owner_combat.a960,
+                    a964: owner_combat.a964,
+                    a968: owner_combat.a968,
+                    attack_a988: owner_combat.attack,
+                };
+                let v53 = super::weapon_shot::v53_coeff(1.0, target_coeffs.t952, None).unwrap_or(1.0);
+                let raw = super::weapon_shot::raw_4751e0_with(
+                    1,
+                    1,
+                    WE670.power,
+                    &src,
+                    &target_coeffs,
+                    v53,
+                );
+                let dmg = super::weapon_shot::damage_4751e0_int(raw);
+                let max_hp = self.units[target_idx].max_hp;
+                let line = format!(
+                    "[SLG-WE670] setup（MU202 EF 机动实例 → {target_id}）：{owner_id} 槽0 真实 WE670「电磁轨道炮」火控（消费 489E50 handoff；仅测试夹具/开关 M1_ENABLE_MU202_FIRE 打开时建态）｜\
+                     真实骨架 {}（{} 命名帧；turret={}、muzzles={}/{}/{} 均在）｜WE670 真值：3 管 / cooldown +168=2.0s / power +172=500 / fuel +180=5 / speed +184=1500 / lead_max +216=8.0s / tol +152=3° / spread +156=3° / range [1000,4000] / mask 0x{:X}｜\
+                     owner_type=0x{:04X}（{owner_id} = PI2001）｜目标 {target_id}（{}）类码 {target_class} → WE670 mask 通过｜\
+                     {target_id} HP {}/{} → 需 {} 发击毁（ceil(max_hp/dmg)）｜\
+                     4751E0 目标真值：T+564={:.2} T+948={} T+980={:.4} T+952={:.2}（PI1001/UN1001 的 CombatStats，**不是** MU101 的 345/发）｜\
+                     源真值：A+564={:.2} A+988={:.3} A+964={:.3} E+68=1 E+72=1（PI2001 v17=0.05 的确定性替代）｜v53={:.3}（ctx_13292 未取证 → 既有 None 口径 1.0）→ raw={:.4} → dmg={}｜\
+                     火控门：真实 muzzle 到 {target_id} 真实包围球表面 ≤ WE670 真实 max_range {:.1}｜handoff 门：仅 489E50 state1/2 动作帧驱动火控（state0 不消费 handoff）｜\
+                     日志为事件级（setup/火控门打开/首次进射程门/每发 FIRE/每发 HIT/击毁）",
+                    super::weapon::WE670_UNIT_SKELETON,
+                    ef.skeleton.len(),
+                    super::weapon::WE670_TURRET_FRAME,
+                    super::weapon::WE670_MUZZLE_FRAMES[0],
+                    super::weapon::WE670_MUZZLE_FRAMES[1],
+                    super::weapon::WE670_MUZZLE_FRAMES[2],
+                    WE670.class_mask,
+                    super::weapon::OWNER_TYPE_MU201,
+                    self.units[target_idx].un_type,
+                    max_hp,
+                    max_hp,
+                    (max_hp + dmg.max(1) - 1) / dmg.max(1),
+                    target_coeffs.sp_ratio_t564,
+                    target_coeffs.armor_t948,
+                    target_coeffs.defense_t980,
+                    target_coeffs.t952,
+                    src.sp_ratio_a564,
+                    src.attack_a988,
+                    src.a964,
+                    v53,
+                    raw,
+                    dmg,
+                    WE670.max_range,
+                );
+                println!("{line}");
+                self.push_log(line);
+                Some(ef)
+            }
+            Err(e) => {
+                let line = format!(
+                    "[SLG-WE670] 未启用（MU202 火控实例）：{e} → {owner_id} 的 WE670 不开火（退化为只移动；不压任何数值）"
+                );
+                println!("{line}");
+                self.push_log(line);
+                None
+            }
+        }
     }
 
     /// docs/279：为 MU100 建 **WE100 运行态**（`ProfileFireControl::from_profile(WE100_SLOT, WE100)` +
@@ -7759,6 +8069,10 @@ impl SlgScene {
             verbose: false,
             // docs/258：默认局火控门（只在 MU101 进入可命中几何后才启用 WE670 火控）。
             fire_gate: true,
+            // docs/286：MU201 = PI2001 → 0x2001（真值，不随 owner 变；MU202 同 PI2001）。
+            owner_type: super::weapon::OWNER_TYPE_MU201,
+            // MU201 的还击不经过 489E50（静止炮塔）→ 每 tick 都允许火控（逐字节不变）。
+            handoff: true,
         };
         let mut slot = st.ef_return_fire.take();
         self.ef_return_fire_step(&mut slot, drive, dt);
@@ -8463,6 +8777,32 @@ impl SlgScene {
             type_1000: st.unit.type_1000,
             fuel: self.units[st.owner_idx].fuel,
             attack_run: st.unit.attack_run,
+            last_handoff: st.last_handoff,
+            handoff_frames: st.handoff_frames,
+            we670_built: st.ef_return_fire.is_some(),
+        })
+    }
+
+    /// docs/286：**仅单测/诊断** —— MU202 槽0 WE670 火控的只读统计（`None` = 未建态 / 默认关）。
+    #[cfg(all(feature = "slg-real", feature = "debug-tools", test))]
+    pub fn m1_real_mu202_we670_stats(&self) -> Option<M1RealMu202We670Snapshot> {
+        let st = self.m1_real_mu202.as_ref()?;
+        let ef = st.ef_return_fire.as_ref()?;
+        Some(M1RealMu202We670Snapshot {
+            spawned: ef.shots.spawned,
+            hits: ef.shots.hits,
+            hits_hp_applied: ef.shots.hits_hp_applied,
+            hit_damage_total: ef.shots.hit_damage_total,
+            hit_formula_damage_total: ef.shots.hit_formula_damage_total,
+            last_hit_dmg: ef.last_hit_dmg,
+            last_hit_frame: ef.last_hit_frame,
+            first_in_range_frame: ef.first_in_range_frame,
+            killed_at: ef.killed_at,
+            killed_frame: ef.killed_frame,
+            owner_type_used: ef.owner_type_used,
+            target_coeffs: ef.target_coeffs,
+            owner_fuel: self.units[st.owner_idx].fuel,
+            driven_ticks: ef.stats.driven_ticks,
         })
     }
 
@@ -8935,6 +9275,12 @@ impl SlgScene {
     #[cfg(all(feature = "slg-real", test))]
     pub(crate) fn force_m1_mu202_move_for_test(&mut self, on: bool) {
         self.m1_mu202_move_on = on;
+    }
+    /// docs/286：**仅单测**的夹具开关 —— 打开/关闭 MU202 槽0 WE670 火控（默认 = `M1_ENABLE_MU202_FIRE` = false）。
+    /// 需要 `m1_mu202_move_on` 也为 true（机动实例才建态）。生产路径没有这个入口。
+    #[cfg(all(feature = "slg-real", test))]
+    pub(crate) fn force_m1_mu202_fire_for_test(&mut self, on: bool) {
+        self.m1_mu202_fire_on = on;
     }
 
     /// docs/285：**仅单测夹具** —— 用“MU202 EF 机动开关已打开”构造真实场景（等价于编译期把
@@ -12261,6 +12607,9 @@ pub fn debug_rat_sp_full(&mut self) {
             mover_world_rows: m2approach_unit_world_rows(&demo.unit),
             verbose: true,
             fire_gate: false,
+            // docs/286：preview 的 owner 恒 MU201（PI2001 → 0x2001）；不经过 489E50 → handoff 恒真。
+            owner_type: super::weapon::OWNER_TYPE_MU201,
+            handoff: true,
         };
         self.ef_return_fire_step(&mut demo.ef_return_fire, drive, dt);
     }
@@ -12283,6 +12632,19 @@ pub fn debug_rat_sp_full(&mut self) {
         let owner_idx = drive.owner_idx; // MU201（射击方，静止）
         let target_idx = drive.target_idx; // MU101（被还击方，移动）
         let verbose = drive.verbose;
+        // docs/286：日志里的双方名字来自 drive（默认 MU201/MU101 逐字不变；MU202→MU100 时如实标注）。
+        let shooter = drive.shooter_mu.as_str();
+        let mover = drive.mover_mu.as_str();
+        let other_weapon_note: String = if drive.mover_mu == "MU101" {
+            "MU101 的 WE200 另一本账".to_owned()
+        } else {
+            format!("{} 的武器另计", drive.mover_mu)
+        };
+        let kill_dmg_note = if drive.mover_mu == "MU101" {
+            "4751E0 f32 345/发"
+        } else {
+            "4751E0 f32 按该目标 CombatStats 真值/发"
+        };
         // MU201 世界矩阵：3D 实例当前帧（静止；读不到才用 M1Unit.matrix 兜底）。
         let owner_rows = self
             .real3d
@@ -12354,7 +12716,7 @@ pub fn debug_rat_sp_full(&mut self) {
                     ef.last_hit_dmg = Some(h.dmg);
                     ef.last_hit_frame = Some(frames);
                     hit_lines.push(format!(
-                        "[SLG-WE670 t={:.2}s f={} HIT] shot={} slot={} barrel={} | age={:.4}s speed={:.2} traveled={:.2} prevPos=({:.3},{:.3},{:.3}) hitPos=({:.3},{:.3},{:.3}) | 线段-球：targetCenter=({:.3},{:.3},{:.3}) targetRadius={:.3} selfRadius={:.3} closestDist={:.3}（≤半径 → 命中；MU101 真实模型包围球 debug 近似，非原版 CShot 几何）| 4751E0：hp_ratio={:.5} v53={:.3} A+564={:.2} W+172={:.1} A+988={:.3} A+964={:.3} E+68={} E+72={} T+564={:.2} T+948={} T+980={:.2} T+952={:.3} → raw={:.4} → dmg={}（trunc/max10）| MU101 HP {}→{} gate={} hpApplied={} killed={} | E+68/E+72 非确定（PI2001 v17=0.05，约 94.9% 得 1/1；本子集确定性替代）",
+                        "[SLG-WE670 t={:.2}s f={} HIT] shot={} slot={} barrel={} | age={:.4}s speed={:.2} traveled={:.2} prevPos=({:.3},{:.3},{:.3}) hitPos=({:.3},{:.3},{:.3}) | 线段-球：targetCenter=({:.3},{:.3},{:.3}) targetRadius={:.3} selfRadius={:.3} closestDist={:.3}（≤半径 → 命中；{mover} 真实模型包围球 debug 近似，非原版 CShot 几何）| 4751E0：hp_ratio={:.5} v53={:.3} A+564={:.2} W+172={:.1} A+988={:.3} A+964={:.3} E+68={} E+72={} T+564={:.2} T+948={} T+980={:.2} T+952={:.3} → raw={:.4} → dmg={}（trunc/max10）| {mover} HP {}→{} gate={} hpApplied={} killed={} | E+68/E+72 非确定（PI2001 v17=0.05，约 94.9% 得 1/1；本子集确定性替代）",
                         battle_elapsed,
                         frames,
                         h.shot_id,
@@ -12434,11 +12796,14 @@ pub fn debug_rat_sp_full(&mut self) {
                 ef.logged_ends = total_ends;
             }
             // ---- ② 驱动火控（MU101 存活且 MU201 存活时；MU101 死后不再开火）----
-            if mu101_alive && mu201_alive {
+            // docs/286：`drive.handoff` 是 MU202 的 `489E50` 交接门（state1/2 动作帧才 true）；
+            // MU201 的静止还击 / preview 恒 true → 逐字节不变。
+            if mu101_alive && mu201_alive && drive.handoff {
                 use super::weapon::{
-                    frame_pose, mat4_mul, ProfileTickInputs, OWNER_TYPE_MU201, WE670_MUZZLE_FRAMES,
+                    frame_pose, mat4_mul, ProfileTickInputs, WE670_MUZZLE_FRAMES,
                     WE670_TURRET_FRAME,
                 };
+                // docs/286：owner_type 来自 drive（MU201/MU202 同 PI2001 → 0x2001）。
                 let turret_local = ef
                     .skeleton
                     .get(WE670_TURRET_FRAME)
@@ -12514,8 +12879,9 @@ pub fn debug_rat_sp_full(&mut self) {
                         class_selector: ef.target_class_selector,
                         target_1192_positive: mu101_alive,
                     },
-                    // docs/277 §1.3：owner_type = unit+432 = pilot id 数字；MU201 = PI2001 → 0x2001。
-                    owner_type: OWNER_TYPE_MU201,
+                    // docs/277 §1.3：owner_type = unit+432 = pilot id 数字；MU201/MU202 = PI2001 → 0x2001。
+                    // docs/286：来自 drive（默认/preview 恒 OWNER_TYPE_MU201 = 0x2001）。
+                    owner_type: drive.owner_type,
                     paused_448: false,
                     paused_452: false,
                     special_weapon64: false, // WE670 +64=0x670 != ctx+24=0x104
@@ -12524,6 +12890,7 @@ pub fn debug_rat_sp_full(&mut self) {
                     owner_rng_threshold_sum: rng_sum,
                 };
                 let was_first = ef.stats.driven_ticks == 0;
+                ef.owner_type_used = drive.owner_type;
                 let tick = ef.fc.tick(&inputs, dt);
                 if tick.fuel_after != tick.fuel_before {
                     fuel_after_write = Some(tick.fuel_after);
@@ -12572,7 +12939,7 @@ pub fn debug_rat_sp_full(&mut self) {
                     ef.first_in_range_dist = Some(drive.target_dist);
                     // docs/258：**事件级**（preview 与默认局都打；默认局的「首次进入射程门」证据）。
                     tick_lines.push(format!(
-                        "[SLG-WE670 t={:.2}s f={}] 首次进入 WE670 射程门（MU101 真实接近到 ≤4000；射程用炮塔帧 {} 到 MU101 距离算）：dist={:.2}；此后按 +168=2.0s 冷却齐射（3 管同帧）",
+                        "[SLG-WE670 t={:.2}s f={}] 首次进入 WE670 射程门（{mover} 真实接近到 ≤4000；射程用炮塔帧 {} 到 {mover} 距离算）：dist={:.2}；此后按 +168=2.0s 冷却齐射（3 管同帧）",
                         battle_elapsed,
                         frames,
                         WE670_TURRET_FRAME,
@@ -12633,7 +13000,7 @@ pub fn debug_rat_sp_full(&mut self) {
                             c.rng_substituted,
                         ));
                         fire_lines.push(format!(
-                            "[SLG-WE670 t={:.2}s f={} FIRE] slot=0 barrel={} muzzleFrame={} muzzleFrameId={} muzzlePos=({:.4},{:.4},{:.4}) dir=({:.6},{:.6},{:.6})（spread={:.4}° 确定性替代）up=({:.3},{:.3},{:.3}) | E: weaponType=0x{:04X} mask=0x{:X} power={:.1} fuelCost={} speed={:.1} maxAge={:.3}s range={:.1} minRange={:.1} E+68={} E+72={}（PI2001 非确定：约 94.9% 得 1/1）| MU201 fuel {}→{}（-5；MU101 的 WE200 另一本账）",
+                            "[SLG-WE670 t={:.2}s f={} FIRE] slot=0 barrel={} muzzleFrame={} muzzleFrameId={} muzzlePos=({:.4},{:.4},{:.4}) dir=({:.6},{:.6},{:.6})（spread={:.4}° 确定性替代）up=({:.3},{:.3},{:.3}) | E: weaponType=0x{:04X} mask=0x{:X} power={:.1} fuelCost={} speed={:.1} maxAge={:.3}s range={:.1} minRange={:.1} E+68={} E+72={}（PI2001 非确定：约 94.9% 得 1/1）| {shooter} fuel {}→{}（-5；{other_weapon_note}）",
                             battle_elapsed,
                             frames,
                             c.barrel,
@@ -12769,7 +13136,7 @@ pub fn debug_rat_sp_full(&mut self) {
                 .collect::<Vec<_>>()
                 .join(",");
             let msg = format!(
-                "[SLG-WE670 t={:.2}s f={}] KILL：MU101 被 MU201 槽0 WE670「电磁轨道炮」命中击毁（HP {}→0；真实普通武器链 4847C0→479090→479B50→478A80→结构体弹体→线段-MU101真实包围球近似→4751E0 f32 345/发；**不是** 0x1002 bridge）｜锚点 = MU101 阵亡当 tick 的真实世界矩阵 pos=({:.3},{:.3},{:.3}) world=[{}]｜击毁 FX=SLG_EFFECT_DESTROY_MinimumExplosion008（EFSm2Nm #338 → EffectsA #338=oe338A.tbl → Effect0 oe338A01.mox，表 total 1.0s；**不复用 oe050A**）｜预览结束语义见 [SLG-PREVIEW]（last_code/outcome 保持 None，不结算原版胜负）",
+                "[SLG-WE670 t={:.2}s f={}] KILL：{mover} 被 {shooter} 槽0 WE670「电磁轨道炮」命中击毁（HP {}→0；真实普通武器链 4847C0→479090→479B50→478A80→结构体弹体→线段-{mover}真实包围球近似→{kill_dmg_note}；**不是** 0x1002 bridge）｜锚点 = {mover} 阵亡当 tick 的真实世界矩阵 pos=({:.3},{:.3},{:.3}) world=[{}]｜击毁 FX=SLG_EFFECT_DESTROY_MinimumExplosion008（EFSm2Nm #338 → EffectsA #338=oe338A.tbl → Effect0 oe338A01.mox，表 total 1.0s；**不复用 oe050A**）｜预览结束语义见 [SLG-PREVIEW]（last_code/outcome 保持 None，不结算原版胜负）",
                 t, frames, hp, pos[0], pos[1], pos[2], rows_txt
             );
             println!("{msg}");
