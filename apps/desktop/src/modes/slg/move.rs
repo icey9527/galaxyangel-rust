@@ -267,6 +267,61 @@ impl MoveSpec {
         }
     }
 
+    /// docs/285（Round131）：UN2107（EF 巴莫尔级巡洋舰，MU201/202/204/206/208/211）的真值；
+    /// 斜率/截距按 ctor 的 f32 运算顺序现算。
+    ///
+    /// 真表 `Unit_EF1.idx` `#110..#134`（`_tmp/_dump_unit_ef1.txt`，`[UN2107]` 段）：
+    /// `#110=8, #111=12°, #112=160, #113=3°, #114=12, #115=10°, #116=140, #117=4°,
+    ///  #118=10, #119=25, #120=0x00000200, #130=5000, #131=1000`。
+    /// 与 AW 的 UN1001/UN1002/UN1004/UN1530/UN1520 都不同（`s_max_normal=160`、`A=25`）。
+    /// `#120=0x200`（只允许 8/9/10）不进 MoveSpec；`#132/#133/#134`（0.20 / 0 / 1.00）不在 MoveSpec。
+    pub(crate) fn un2107() -> Self {
+        let s_min_normal = 8.0_f32;
+        let s_max_normal = 160.0_f32;
+        let omega_n_min = 12.0_f32.to_radians();
+        let omega_n_max = 3.0_f32.to_radians();
+        // 与 ctor 同式：slope = (ωmax−ωmin)/(s_max−s_min)；intercept = ωmin − slope·s_min。
+        let slope_normal = (omega_n_max - omega_n_min) / (s_max_normal - s_min_normal);
+        let intercept_normal = omega_n_min - slope_normal * s_min_normal;
+
+        let s_min_spare = 12.0_f32;
+        let s_max_spare = 140.0_f32;
+        let omega_s_min = 10.0_f32.to_radians();
+        let omega_s_max = 4.0_f32.to_radians();
+        let slope_spare = (omega_s_max - omega_s_min) / (s_max_spare - s_min_spare);
+        let intercept_spare = omega_s_min - slope_spare * s_min_spare;
+
+        Self {
+            s_min_normal,
+            omega_normal_at_min_deg: 12.0,
+            s_max_normal,
+            omega_normal_at_max_deg: 3.0,
+            s_min_spare,
+            omega_spare_at_min_deg: 10.0,
+            s_max_spare,
+            omega_spare_at_max_deg: 4.0,
+            fuel_per_1000: 10,
+            accel: 25.0,
+            far: 5000.0,
+            near: 1000.0,
+            slope_normal,
+            intercept_normal,
+            slope_spare,
+            intercept_spare,
+        }
+    }
+
+    /// docs/285（Round131）：UN2110（EF 斯帕德级驱逐舰，MU203/205/207/209/210/212/213）的真值。
+    ///
+    /// 真表 `Unit_EF1.idx` `#110..#134`（`_tmp/_dump_unit_ef1.txt`，`[UN2110]` 段）：
+    /// `#110=8, #111=15°, #112=240, #113=4°, #114=12, #115=14°, #116=200, #117=8°,
+    ///  #118=10, #119=40, #120=0x00000200, #130=4000, #131=500`。
+    /// **与 AW 的 UN1520（斯帕德级，MU104/MU105）`#110..#131` 逐字段相同**（docs/284 §4.3）→
+    /// 直接委托 `un1520()`；`#120` 掩码不同（0x200 vs 0x317）不进 MoveSpec，`#132..#134` 相同且不在 MoveSpec。
+    pub(crate) fn un2110() -> Self {
+        Self::un1520()
+    }
+
     /// `(s_min, s_max)`：正常档 `+876/+884`；备用档 `+892/+900`。
     pub(crate) fn profile(&self, mode: MoveMode) -> (f32, f32) {
         match mode {
@@ -384,6 +439,25 @@ impl MotionUnitState {
     /// `type_1000 = ((0x1520 & 0xF000) == 0x1000)` 成立。
     pub(crate) fn un1520_from_world_rows(rows: [f32; 16], fuel: i64) -> Self {
         Self::from_world_rows_with_spec(rows, fuel, MoveSpec::un1520())
+    }
+
+    /// docs/285（Round131）：UN2107（MU201/202/204/206/208/211）从 au 帧世界矩阵初始化。
+    ///
+    /// `type_1000 = ((0x2107 & 0xF000) == 0x1000)` → **false**（0x2000 类 MF）。
+    /// 原版只在 0x1000 类上做「燃料 0 强制刹车」（`47DBB0` L86070）与「每 1000 位移扣油」
+    /// （`47EAA0` L87534）；EF 的 UN 类型码是 0x2107 → 两个门都不进。见 `docs/285` §A。
+    pub(crate) fn un2107_from_world_rows(rows: [f32; 16], fuel: i64) -> Self {
+        let mut u = Self::from_world_rows_with_spec(rows, fuel, MoveSpec::un2107());
+        u.type_1000 = false;
+        u
+    }
+
+    /// docs/285（Round131）：UN2110（MU203/205/207/209/210/212/213）从 au 帧世界矩阵初始化。
+    /// `type_1000 = ((0x2110 & 0xF000) == 0x1000)` → false（0x2000 类 MF）。
+    pub(crate) fn un2110_from_world_rows(rows: [f32; 16], fuel: i64) -> Self {
+        let mut u = Self::from_world_rows_with_spec(rows, fuel, MoveSpec::un2110());
+        u.type_1000 = false;
+        u
     }
 
     /// 前向 F = 朝向矩阵第 2 行（`+164/+168/+172`）。
@@ -1292,6 +1366,125 @@ mod tests {
         assert_eq!((u.spec.far, u.spec.near, u.spec.accel), (4000.0, 500.0, 40.0));
         assert!(u.throttle_enabled && u.type_1000 && !u.attack_run, "UN1520 & 0xF000 == 0x1000");
         assert_eq!(u.fuel, 10000, "真表 #102=10000");
+    }
+
+    /// docs/285（Round131）：UN2107（MU201/202/204/206/208/211）的 `MoveSpec` 逐字段等于
+    /// `Unit_EF1.idx` 真表 `#110..#134`（`_tmp/_dump_unit_ef1.txt` `[UN2107]`：
+    /// 8/12°/160/3°、12/10°/140/4°、10/25、far 5000、near 1000）；
+    /// UN2110 与 UN1520 的 `#110..#131` 逐字段相同 → `un2110()` 与 `un1520()` 按位相等。
+    #[test]
+    fn un2107_un2110_specs_match_ef1_table_truth_and_f32_slopes() {
+        let s = MoveSpec::un2107();
+        assert_eq!((s.s_min_normal, s.s_max_normal), (8.0, 160.0));
+        assert_eq!((s.omega_normal_at_min_deg, s.omega_normal_at_max_deg), (12.0, 3.0));
+        assert_eq!((s.s_min_spare, s.s_max_spare), (12.0, 140.0));
+        assert_eq!((s.omega_spare_at_min_deg, s.omega_spare_at_max_deg), (10.0, 4.0));
+        assert_eq!(s.fuel_per_1000, 10);
+        assert_eq!(s.accel, 25.0);
+        assert_eq!((s.far, s.near), (5000.0, 1000.0));
+        // f32 现算的斜率/截距与 ctor 同式（按位相等）。
+        let sn = (3.0_f32.to_radians() - 12.0_f32.to_radians()) / (160.0_f32 - 8.0_f32);
+        let bn = 12.0_f32.to_radians() - sn * 8.0_f32;
+        let ss = (4.0_f32.to_radians() - 10.0_f32.to_radians()) / (140.0_f32 - 12.0_f32);
+        let bs = 10.0_f32.to_radians() - ss * 12.0_f32;
+        assert_eq!(s.slope_normal.to_bits(), sn.to_bits());
+        assert_eq!(s.intercept_normal.to_bits(), bn.to_bits());
+        assert_eq!(s.slope_spare.to_bits(), ss.to_bits());
+        assert_eq!(s.intercept_spare.to_bits(), bs.to_bits());
+        // 端点 ω：正常 8→12°/s、160→3°/s；备用 12→10°/s、140→4°/s。
+        approx(s.omega_max(8.0, MoveMode::Normal).to_degrees(), 12.0, 2e-3);
+        approx(s.omega_max(160.0, MoveMode::Normal).to_degrees(), 3.0, 2e-3);
+        approx(s.omega_max(12.0, MoveMode::Spare).to_degrees(), 10.0, 2e-3);
+        approx(s.omega_max(140.0, MoveMode::Spare).to_degrees(), 4.0, 2e-3);
+        approx(s.omega_max(8.0, MoveMode::Normal), 12.0_f32.to_radians(), 2e-5);
+        approx(s.omega_max(160.0, MoveMode::Normal), 3.0_f32.to_radians(), 2e-5);
+        assert!(s.slope_normal < 0.0 && s.slope_spare < 0.0);
+        assert_eq!(s.profile(MoveMode::Normal), (8.0, 160.0));
+        assert_eq!(s.profile(MoveMode::Spare), (12.0, 140.0));
+        // 不是任何 AW 构造器的替身，也不是 UN2110 的替身。
+        for other in [
+            MoveSpec::un1001(),
+            MoveSpec::un1002(),
+            MoveSpec::un1004(),
+            MoveSpec::un1530(),
+            MoveSpec::un1520(),
+            MoveSpec::un2110(),
+        ] {
+            assert_ne!(s, other, "UN2107 必须用自己的真表");
+        }
+        // UN1530 同为 A=25、far=5000、near=1000，但 s_max_normal(160 vs 150) 与 ω 曲线不同 → 两个 spec 不相等。
+        assert_eq!(
+            (s.accel, s.far, s.near),
+            (MoveSpec::un1530().accel, MoveSpec::un1530().far, MoveSpec::un1530().near),
+            "UN2107 与 UN1530 的 A/far/near 碰巧相同（真表）"
+        );
+        assert_ne!(s.s_max_normal, MoveSpec::un1530().s_max_normal);
+        assert_ne!(s.omega_normal_at_min_deg, MoveSpec::un1530().omega_normal_at_min_deg);
+        assert_ne!(s, MoveSpec::un1530());
+
+        let e = MoveSpec::un2110();
+        let a = MoveSpec::un1520();
+        assert_eq!(
+            (e.s_min_normal, e.s_max_normal, e.omega_normal_at_min_deg, e.omega_normal_at_max_deg),
+            (8.0, 240.0, 15.0, 4.0)
+        );
+        assert_eq!(
+            (e.s_min_spare, e.s_max_spare, e.omega_spare_at_min_deg, e.omega_spare_at_max_deg),
+            (12.0, 200.0, 14.0, 8.0)
+        );
+        assert_eq!((e.fuel_per_1000, e.accel), (10, 40.0));
+        assert_eq!((e.far, e.near), (4000.0, 500.0));
+        // UN2110 与 UN1520 的 #110..#134 浮点字段逐位相同（等同委托）。
+        assert_eq!(e, a, "docs/284 §4.3：UN2110 的 #110..#131 与 UN1520 逐字段相同");
+        assert_eq!(e.slope_normal.to_bits(), a.slope_normal.to_bits());
+        assert_eq!(e.intercept_normal.to_bits(), a.intercept_normal.to_bits());
+        assert_eq!(e.slope_spare.to_bits(), a.slope_spare.to_bits());
+        assert_eq!(e.intercept_spare.to_bits(), a.intercept_spare.to_bits());
+        assert_ne!(e, s, "UN2110 ≠ UN2107");
+    }
+
+    /// docs/285（Round131）：`un2107_from_world_rows` / `un2110_from_world_rows` 走
+    /// `from_world_rows_with_spec` 的同一套初始化，但 `type_1000=false`：
+    /// 原版 `(unit+430 & 0xF000) == 0x1000`（0x2107/0x2110 → 0x2000 类 MF → false）决定
+    /// 「燃料 0 强制刹车」（`47DBB0` L86070）与「位移扣油」（`47EAA0` L87534）两个门。
+    #[test]
+    fn un2107_un2110_from_world_rows_initialize_spec_and_type_1000_false() {
+        let rows_202 = [
+            -0.621148, 0.0, 0.783694, 0.0, 0.0, 1.0, 0.0, 0.0, -0.783694, 0.0, -0.621148, 0.0,
+            -7600.0, -2100.0, 13000.0, 1.0,
+        ];
+        let u = MotionUnitState::un2107_from_world_rows(rows_202, 30000);
+        assert_eq!(u.spec, MoveSpec::un2107());
+        assert_eq!(u.pos, [-7600.0, -2100.0, 13000.0], "MU202 的 au 帧 ENEMY02 平移（docs/284 §1）");
+        assert_eq!(u.prev_pos, u.pos);
+        assert_eq!(u.forward(), [-0.783694, 0.0, -0.621148], "F = rows[2][0..3]");
+        assert_eq!((u.s, u.accel, u.s_min), (0.0, 0.0, 0.0));
+        assert_eq!(u.s_max, 160.0, "待机后 +120 = UN2107 s_max_normal=160");
+        assert_eq!((u.spec.far, u.spec.near, u.spec.accel), (5000.0, 1000.0, 25.0));
+        assert!(u.throttle_enabled && !u.attack_run);
+        assert!(!u.type_1000, "UN2107 & 0xF000 == 0x2000 → 不是 0x1000 类");
+        assert_eq!((u.fuel, u.odometer, u.throttle_flags, u.accel_mode), (30000, 0.0, 0, 0));
+        // 对照：同一组 rows 用 UN1520 构造 → type_1000=true（0x1520 & 0xF000 == 0x1000）。
+        let aw = MotionUnitState::un1520_from_world_rows(rows_202, 30000);
+        assert!(aw.type_1000);
+        assert_eq!(aw.pos, u.pos);
+
+        let rows_203 = [
+            0.127065, 0.0, 0.991894, 0.0, 0.0, 1.0, 0.0, 0.0, -0.991894, 0.0, 0.127065, 0.0,
+            -1300.0, 1400.0, 11200.0, 1.0,
+        ];
+        let v = MotionUnitState::un2110_from_world_rows(rows_203, 10000);
+        assert_eq!(v.spec, MoveSpec::un2110());
+        assert_eq!(v.spec, MoveSpec::un1520(), "UN2110 的 spec 与 UN1520 按位相同");
+        assert_eq!(v.pos, [-1300.0, 1400.0, 11200.0], "MU203 的 au 帧 ENEMY03 平移（docs/284 §1）");
+        assert_eq!(v.prev_pos, v.pos);
+        assert_eq!(v.forward(), [-0.991894, 0.0, 0.127065]);
+        assert_eq!((v.s, v.accel, v.s_min), (0.0, 0.0, 0.0));
+        assert_eq!(v.s_max, 240.0, "待机后 +120 = UN2110 s_max_normal=240");
+        assert_eq!((v.spec.far, v.spec.near, v.spec.accel), (4000.0, 500.0, 40.0));
+        assert!(v.throttle_enabled && !v.attack_run);
+        assert!(!v.type_1000, "UN2110 & 0xF000 == 0x2000 → 不是 0x1000 类");
+        assert_eq!((v.fuel, v.odometer, v.throttle_flags, v.accel_mode), (10000, 0.0, 0, 0));
     }
 
     #[test]

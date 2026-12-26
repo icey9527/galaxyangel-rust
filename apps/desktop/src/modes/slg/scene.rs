@@ -553,6 +553,30 @@ const M1_REAL_MU103_STANDOFF: f32 = 3800.0;
 /// 默认关 → 两个 owner 都不建态、不读 au、不驱动、不让位。
 pub(crate) const M1_ENABLE_MU104_WE821: bool = false;
 
+/// docs/285（Round131）：**MU202（EF，UN2107 巴莫尔级巡洋舰）→ MU100 的 EF 侧真实机动实例开关**。默认 **false**。
+///
+/// 只做**移动**（不含开火）：MU202 用它自己的真表 `MoveSpec::un2107()` + `un2107_from_world_rows`
+/// （au `ENEMY02` → 目标 MU100 au `GA001`）跑 `tick_489e50` 三状态机 + `advance_motion_47eaa0`
+/// 位移；**不建**武器/火控/弹体，**不**调用 `step_beam_unit`，**不**做任何伤害。
+/// 原版 EF 攻击任务经 `4825E0` case 2 → `489DB0` → `489E50` 的证据见 docs/285 §B。
+/// 默认关 → 不读 au、不建态、不驱动、不让位；0111/0121 逐字节不变。
+pub(crate) const M1_ENABLE_MU202_MOVE: bool = false;
+
+/// docs/285：MU202 的 EF 机动对（唯一真源；只有 `0x0111`）。目标 MU100 静止于 au 帧 `GA001`
+/// （**子集口径**：本实例不驱动 MU100 的机动；`M1_ENABLE_MU100_WE100` 默认关时它本来也静止）。
+#[cfg(feature = "slg-real")]
+pub(crate) const M1_REAL_MU202_PAIR: (u16, &str, &str) = (0x0111, "MU202", "MU100");
+
+/// docs/285：按 payload 查 [`M1_REAL_MU202_PAIR`]；表外 → `None`。
+#[cfg(feature = "slg-real")]
+pub(crate) fn m1_real_mu202_for_payload(payload: u16) -> Option<(&'static str, &'static str)> {
+    if M1_REAL_MU202_PAIR.0 == payload {
+        Some((M1_REAL_MU202_PAIR.1, M1_REAL_MU202_PAIR.2))
+    } else {
+        None
+    }
+}
+
 /// docs/282/283：`payload → (owner, target)` 的 WE821 per-owner 表（唯一真源；只有 `0x0111`）。
 /// 同一 payload 可有多行（MU104 第五实例 + MU105 第六实例，共享同一个开关、同一套 WE821 数值/profile）。
 #[cfg(feature = "slg-real")]
@@ -685,6 +709,66 @@ pub(crate) struct M1RealApproachSnapshot {
     pub owner_pos: [f32; 3],
     /// `489E50` 当前状态（`0` APPROACH / `1` TRANSITION / `2` ATTACK-RUN）。
     pub task_state: u8,
+}
+
+/// docs/285（Round131，`slg-real`）：EF 侧 MU202（UN2107）→ MU100 的**只移动**实例状态。
+/// 与 AW 实例同一套 `MotionUnitState`/`MoveTask`/`tick_489e50`，但没有任何武器运行态。
+#[cfg(feature = "slg-real")]
+struct M1RealMu202Mover {
+    /// MU202 在 `units` 里的下标。
+    owner_idx: usize,
+    /// MU100 在 `units` 里的下标。
+    target_idx: usize,
+    /// MU202 的运动状态（`un2107_from_world_rows`：`MoveSpec::un2107()` 真表，`type_1000=false`）。
+    unit: super::r#move::MotionUnitState,
+    /// `489E50` 三状态任务。
+    task: super::r#move::MoveTask,
+    /// MU100 静止的 au 世界位置（`+88..96`）。
+    target_pos: [f32; 3],
+    /// MU100 的朝向 F（`+164..172`；静止目标只用于 Lead）。
+    target_forward: [f32; 3],
+    /// 已推进 tick 数。
+    frames: u32,
+    /// 已停止（仅在 owner/target 阵亡时置位；本实例**没有**停点——原版 489E50 没有 standoff）。
+    stopped: bool,
+    /// 判停 `(frame, dist)`。
+    stopped_at: Option<(u64, f32)>,
+    /// 首次进入 state1（TRANSITION）的 `(frame, dist)`（dist < far=5000）。
+    first_state1: Option<(u64, f32)>,
+    /// 首次进入 state2（ATTACK-RUN）的 `(frame, dist)`（dist < near=1000）。
+    first_state2: Option<(u64, f32)>,
+}
+
+/// docs/285（Round131）：MU202 EF 机动实例的只读快照（单测/诊断用）。
+#[cfg(feature = "slg-real")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct M1RealMu202Snapshot {
+    pub owner_idx: usize,
+    pub target_idx: usize,
+    pub frames: u32,
+    pub stopped: bool,
+    /// 当前 MU202→MU100(au) 的直线距离（`M1Unit.pos` 欧氏距离）。
+    pub dist: f32,
+    /// MU202 当前规则层位置。
+    pub owner_pos: [f32; 3],
+    /// MU100 的 au 世界位置（本实例的静止目标点）。
+    pub target_pos: [f32; 3],
+    /// `489E50` 当前状态（`0` APPROACH / `1` TRANSITION / `2` ATTACK-RUN）。
+    pub task_state: u8,
+    pub first_state1: Option<(u64, f32)>,
+    pub first_state2: Option<(u64, f32)>,
+    pub stopped_at: Option<(u64, f32)>,
+    /// 当前速度 `+112`、油门 `+116`、速度界 `+124/+120`（诊断「按 un2107 速度/加速度动起来」）。
+    pub s: f32,
+    pub accel: f32,
+    pub s_min: f32,
+    pub s_max: f32,
+    /// `((0x2107 & 0xF000) == 0x1000)` → 该实例为 false。
+    pub type_1000: bool,
+    /// 当前燃料（EF 0x2000 类不扣油 → 恒等于初值）。
+    pub fuel: i64,
+    /// `+1184`：state2 每帧置 1。
+    pub attack_run: bool,
 }
 
 /// docs/279：MU100（UN1001）→ MU201 的 **WE100 运行态**（第二实例，默认关的新开关）。
@@ -1188,6 +1272,38 @@ where
         .iter()
         .find(|s| s.unit_id == target_id)
         .map(|s| s.display_name.trim().to_ascii_uppercase())?;
+    let au_x = stage.stage.au_x.trim().to_owned();
+    if au_x.is_empty() || au_x.eq_ignore_ascii_case("NULL") {
+        return None;
+    }
+    let bytes = read(&au_x).ok()?;
+    let frames = super::real3d::frames_from_bytes(&bytes, &au_x).ok()?;
+    Some((*frames.get(&owner_name)?, *frames.get(&target_name)?))
+}
+
+/// docs/285（Round131）：与 [`read_m1_real_au_rows`] 相同的 au 帧矩阵读取，但 owner/target 各自
+/// **在 AW 与 EF 两组出生记录里都找**（EF 侧实例：owner=MU202 是 EF、target=MU100 是 AW）。
+/// AW 侧既有调用仍走 `read_m1_real_au_rows`，本函数只给 EF 机动实例用（默认关不调用）。
+#[cfg(feature = "slg-real")]
+fn read_m1_real_au_rows_any<F>(
+    read: &mut F,
+    stage: &StageTable,
+    owner_id: &str,
+    target_id: &str,
+) -> Option<([f32; 16], [f32; 16])>
+where
+    F: FnMut(&str) -> Result<Vec<u8>, String>,
+{
+    let spawn_of = |id: &str| {
+        stage
+            .aw_units
+            .iter()
+            .chain(stage.ef_units.iter())
+            .find(|s| s.unit_id == id)
+            .map(|s| s.display_name.trim().to_ascii_uppercase())
+    };
+    let owner_name = spawn_of(owner_id)?;
+    let target_name = spawn_of(target_id)?;
     let au_x = stage.stage.au_x.trim().to_owned();
     if au_x.is_empty() || au_x.eq_ignore_ascii_case("NULL") {
         return None;
@@ -2627,6 +2743,16 @@ pub(crate) struct SlgScene {
     /// `force_m1_mu104_we821_for_test` 打开；默认游玩恒 false。
     #[cfg(feature = "slg-real")]
     m1_mu104_we821_on: bool,
+    /// docs/285（`slg-real`）：MU202（EF UN2107）→ MU100 的 au 出生帧真值 `(MU202=ENEMY02, MU100=GA001)`。
+    /// 只有开关 [`M1_ENABLE_MU202_MOVE`] 打开且 payload==0x0111 才读；默认关 → `None`（不读文件、`files_read` 不变）。
+    #[cfg(feature = "slg-real")]
+    m1_real_mu202_au: Option<([f32; 16], [f32; 16])>,
+    /// docs/285（`slg-real`）：MU202 EF 侧真实机动态（只移动，无武器）。默认关 → 恒 `None`。
+    #[cfg(feature = "slg-real")]
+    m1_real_mu202: Option<M1RealMu202Mover>,
+    /// docs/285（`slg-real`）：MU202 机动实例的运行态开关（初值 = [`M1_ENABLE_MU202_MOVE`]=false）。
+    #[cfg(feature = "slg-real")]
+    m1_mu202_move_on: bool,
     /// docs/254（`slg-real`）：**仅单测**用来做 A/B 对照（关掉接近步 → 逐字节回到旧默认局）。
     #[cfg(feature = "slg-real")]
     m1_real_off: bool,
@@ -2666,6 +2792,11 @@ pub(crate) struct SlgScene {
     /// 默认局没有任何入口能置位（恒 false）。
     #[cfg(all(feature = "slg-real", test))]
     m1_mu105_only_fixture: bool,
+    /// docs/285：**仅单测夹具** —— 「只有 MU202（EF）真实机动」的长计时线：关闭其它全部真实实例
+    /// （MU101 主实例、MU100/102/103/WE821），压制全部 M1 占位伤害，只留 MU202 的
+    /// `MoveSpec::un2107` + `tick_489e50` 接近（只移动、不开火）。默认局没有任何入口能置位（恒 false）。
+    #[cfg(all(feature = "slg-real", test))]
+    m1_mu202_only_fixture: bool,
 }
 
 impl SlgScene {
@@ -2696,6 +2827,7 @@ impl SlgScene {
             M1_ENABLE_MU102_WE400,
             M1_ENABLE_MU103_WE810,
             M1_ENABLE_MU104_WE821,
+            M1_ENABLE_MU202_MOVE,
         )
     }
 
@@ -2712,13 +2844,14 @@ impl SlgScene {
         enable_mu102: bool,
         enable_mu103: bool,
         enable_mu104: bool,
+        enable_mu202: bool,
     ) -> Result<Self, String>
     where
         F: FnMut(&str) -> Result<Vec<u8>, String>,
     {
         // 不带 `slg-real` 时这些开关不参与任何建态（保持无新增警告）。
         #[cfg(not(feature = "slg-real"))]
-        let _ = (enable_mu100, enable_mu102, enable_mu103, enable_mu104);
+        let _ = (enable_mu100, enable_mu102, enable_mu103, enable_mu104, enable_mu202);
         let table_name = table_name_for_payload(payload);
         if !M1_SUPPORTED_PAYLOADS.contains(&payload) {
             return Err(format!(
@@ -3093,6 +3226,20 @@ impl SlgScene {
             m1_real_we821: Vec::new(),
             #[cfg(feature = "slg-real")]
             m1_mu104_we821_on: enable_mu104,
+            // docs/285（Round131）：MU202（EF）→ MU100 的 au 出生帧（ENEMY02 / GA001）。默认关 → 不读、None。
+            #[cfg(feature = "slg-real")]
+            m1_real_mu202_au: if enable_mu202 && payload == 0x0111 {
+                m1_real_mu202_for_payload(payload)
+                    .and_then(|(owner_id, target_id)| {
+                        read_m1_real_au_rows_any(&mut read, &stage, owner_id, target_id)
+                    })
+            } else {
+                None
+            },
+            #[cfg(feature = "slg-real")]
+            m1_real_mu202: None,
+            #[cfg(feature = "slg-real")]
+            m1_mu202_move_on: enable_mu202,
             #[cfg(feature = "slg-real")]
             m1_real_off: false,
             hud_hp_probe: false,
@@ -3106,6 +3253,8 @@ impl SlgScene {
             m1_mu104_only_fixture: false,
             #[cfg(all(feature = "slg-real", test))]
             m1_mu105_only_fixture: false,
+            #[cfg(all(feature = "slg-real", test))]
+            m1_mu202_only_fixture: false,
         };
         let (aw_alive, ef_alive) = scene.living();
         let init = format!(
@@ -3334,6 +3483,10 @@ impl SlgScene {
         // 关 → 空操作）。排在最后：顺序固定 MU101 → MU100 → MU102 → MU103 → MU104 → MU105。
         #[cfg(feature = "slg-real")]
         self.m1_real_we821_step(dt);
+        // docs/285（Round131，`slg-real`）：MU202（EF，UN2107）→ MU100 的 EF 侧**只移动**实例
+        // （默认关的新开关；关 → 空操作）。排在所有 AW 实例之后，不建武器/不接火控。
+        #[cfg(feature = "slg-real")]
+        self.m1_real_mu202_step(dt);
         // docs/227（仅 debug-tools）：`--cam-script m2approach` 的单舰真实移动子集接管本局单位更新：
         // 只推进 MU101 的 489E50 任务 + 47DBB0/E0B0/E170 + 47EAA0→455C20 普通分支；其余单位保持静止，
         // 不走 M1 占位开火/伤害。默认局/其它脚本该字段恒 None → 下面的旧 M1 占位逻辑逐字不变。
@@ -3369,6 +3522,10 @@ impl SlgScene {
         // docs/282/283（默认关的共享开关）：WE821 家族（MU104/MU105）已真实的 owner —— 占位不得再当攻击者。
         #[cfg(feature = "slg-real")]
         let m1_we821_owners = self.m1_real_we821_owner_idxs();
+        // docs/285（默认关的新开关）：MU202（EF，UN2107）已真实的 owner —— 占位不得再当攻击者。
+        // （只移动实例没有武器；由它接管的只有位移，不允许占位替它开火/结算伤害。）
+        #[cfg(feature = "slg-real")]
+        let m1_ef_move_owner = self.m1_real_mu202_owner_idx();
         // docs/252（**仅 `--cam-script m2realjudgeloss`**，显式调试压制）：`n = 0` → 下面整段占位
         // （选敌 / 冷却 / 占位伤害 `ceil(max_hp/shots_to_kill)` / 击毁计数）一行都不跑 ⇒ 双方占位伤害
         // 恒 0，只留 MU101↔MU201 的真实子集。其它路线该标志恒 false → `n = units.len()`，逐字节不变。
@@ -3404,6 +3561,11 @@ impl SlgScene {
             // → 占位不得对它结算（也不当攻击者）。
             #[cfg(feature = "slg-real")]
             if m1_we821_owners.contains(&i) {
+                continue;
+            }
+            // docs/285：MU202 EF 机动实例的 owner 已真实化（只移动）→ 占位不得对它结算（也不当攻击者）。
+            #[cfg(feature = "slg-real")]
+            if m1_ef_move_owner == Some(i) {
                 continue;
             }
             // docs/254（默认可玩流程的唯一真实对）：
@@ -4096,6 +4258,7 @@ impl SlgScene {
             || self.m1_mu103_only_fixture
             || self.m1_mu104_only_fixture
             || self.m1_mu105_only_fixture
+            || self.m1_mu202_only_fixture
         {
             return;
         }
@@ -4262,6 +4425,7 @@ impl SlgScene {
             || self.m1_mu103_only_fixture
             || self.m1_mu104_only_fixture
             || self.m1_mu105_only_fixture
+            || self.m1_mu202_only_fixture
         {
             return false;
         }
@@ -4554,6 +4718,316 @@ impl SlgScene {
             weapon,
             first_state1: None,
             stopped_at: None,
+        });
+        true
+    }
+
+    // =====================================================================
+    // docs/285（Round131，`slg-real`）：MU202（EF，UN2107）→ MU100 的 EF 侧真实机动实例
+    // （默认关开关 `M1_ENABLE_MU202_MOVE`；**只移动，不含开火**）
+    // =====================================================================
+
+    /// docs/285：MU202 EF 机动实例是否可建态/可驱动。默认关（`m1_mu202_move_on=false`）→ 恒 false。
+    /// 原版依据（docs/285 §B）：MU202 的 `#111='攻击'`（索引 2）、`#132='MU100'`、`#134` bit0x80 置位 →
+    /// `4825E0` case 2 建 `489DB0` 攻击任务；本实例就是该任务在 Rust 侧的最小「只移动」切片。
+    #[cfg(feature = "slg-real")]
+    fn m1_real_mu202_route(&self) -> bool {
+        // 其它「只有 X 真实」夹具激活时，MU202 实例不建态（对称于其它实例对夹具的排斥）。
+        #[cfg(all(feature = "slg-real", test))]
+        if self.m1_mu100_only_fixture
+            || self.m1_mu102_only_fixture
+            || self.m1_mu103_only_fixture
+            || self.m1_mu104_only_fixture
+            || self.m1_mu105_only_fixture
+        {
+            return false;
+        }
+        if !self.m1_mu202_move_on || self.m1_real_off || self.finished || self.last_code.is_some() {
+            return false;
+        }
+        if self.hud_hp_probe {
+            return false;
+        }
+        let Some((owner_id, target_id)) = m1_real_mu202_for_payload(self.payload) else {
+            return false;
+        };
+        let Some(owner) = self
+            .units
+            .iter()
+            .find(|u| u.mu_id == owner_id && !u.is_aw() && u.alive)
+        else {
+            return false;
+        };
+        // 原版 EF 攻击任务来自 #111 初始指令（`order=攻击`）与记录目标 `#132=MU100`；
+        // 玩家「全军攻击」只改 AW 的指令（issue_all_attack 跳过非 AW），不改 EF 的。
+        if owner.order != ORDER_ATTACK {
+            return false;
+        }
+        if owner.target_mu.as_deref() != Some(target_id) {
+            return false;
+        }
+        if !self
+            .units
+            .iter()
+            .any(|u| u.mu_id == target_id && u.is_aw() && u.alive)
+        {
+            return false;
+        }
+        #[cfg(feature = "debug-tools")]
+        {
+            if self.debug_m2approach.is_some()
+                || self.debug_beam_only
+                || self.debug_m2battle
+                || self.debug_hold_kill_finish
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// docs/285：MU202 已建态时的 owner 下标（占位让位用）。默认关 → None。
+    #[cfg(feature = "slg-real")]
+    fn m1_real_mu202_owner_idx(&self) -> Option<usize> {
+        self.m1_real_mu202.as_ref().map(|s| s.owner_idx)
+    }
+
+    /// docs/285：每 tick 驱动 MU202 的 EF 机动（`step_units` 在其它真实实例之后调用）。
+    /// 默认关 → 空操作。只跑 `489E50` 三状态 + `47EAA0` 位移；**不建武器/不开火/不扣血**。
+    /// 没有停点（原版 489E50 没有 standoff）：从 dist 20769 一路进 state1（dist < far=5000）、
+    /// 再进 state2（dist < near=1000，ATTACK-RUN）；state2 远离到 ≥ far 则回 state0（原版回环）。
+    #[cfg(feature = "slg-real")]
+    fn m1_real_mu202_step(&mut self, dt: f32) {
+        use super::r#move::{
+            advance_motion_47eaa0, tick_489e50, MoveMode, MoveTarget, TaskAction, TaskState,
+        };
+
+        if self.m1_real_mu202.is_none() && !self.m1_real_mu202_init() {
+            return;
+        }
+        let Some(mut st) = self.m1_real_mu202.take() else {
+            return;
+        };
+        if st.stopped {
+            self.m1_real_mu202 = Some(st);
+            return;
+        }
+        let owner_id = self.units[st.owner_idx].mu_id.clone();
+        let target_id = self.units[st.target_idx].mu_id.clone();
+        let owner_alive = self.units[st.owner_idx].alive;
+        let target_alive = self.units[st.target_idx].alive;
+        let dist = super::r#move::len3([
+            st.target_pos[0] - self.units[st.owner_idx].pos[0],
+            st.target_pos[1] - self.units[st.owner_idx].pos[1],
+            st.target_pos[2] - self.units[st.owner_idx].pos[2],
+        ]);
+        if !owner_alive || !target_alive {
+            st.stopped = true;
+            st.stopped_at = Some((self.frame, dist));
+            let line = if target_alive {
+                format!(
+                    "[SLG-EF-MOVE t={:.2}s f={}] {owner_id}（EF 机动实例）已阵亡 → 停止推进（只移动切片；无武器、无已发弹体）",
+                    self.battle_elapsed, self.frame
+                )
+            } else {
+                format!(
+                    "[SLG-EF-MOVE t={:.2}s f={}] {target_id} 已阵亡 → {owner_id} 的 489E50 目标失效 → 停止推进（只移动切片）",
+                    self.battle_elapsed, self.frame
+                )
+            };
+            println!("{line}");
+            self.push_log(line);
+            self.m1_real_mu202 = Some(st);
+            return;
+        }
+        // 原版 489E50 一帧（UN2107 真表 far=5000/near=1000/A=25）+ 47EAA0 宏观步。
+        // 目标 MU100 静止于 au 帧 GA001（speed=0 → Lead = pos）；本实例不驱动 MU100 的机动。
+        let target = MoveTarget {
+            pos: st.target_pos,
+            speed: 0.0,
+            forward: st.target_forward,
+            valid: true,
+            flag_48: 0.0,
+        };
+        let step = tick_489e50(&mut st.task, &mut st.unit, &target, dt);
+        debug_assert!(
+            matches!(
+                step.action,
+                TaskAction::TurnAndThrottle(MoveMode::Normal)
+                    | TaskAction::TurnAndThrottle(MoveMode::Spare)
+                    | TaskAction::FullThrottle
+            ),
+            "目标有效 → 489E50 不会 Brake"
+        );
+        // 只记录状态迁移事件；EF 侧没有武器消费者（handoff 忽略）。
+        match st.task.state {
+            TaskState::Transition if st.first_state1.is_none() => {
+                st.first_state1 = Some((self.frame, dist));
+                let line = format!(
+                    "[SLG-EF-MOVE t={:.2}s f={}] {owner_id} 进入 state1（489E50 TRANSITION / Spare；dist {:.1} < far={:.0}，UN2107 真表）：\
+                     s={:.2} a={:.2} s_min={:.0} s_max={:.0}｜只移动，不含任何武器（handoff 不消费）",
+                    self.battle_elapsed, self.frame, dist, st.unit.spec.far,
+                    st.unit.s, st.unit.accel, st.unit.s_min, st.unit.s_max
+                );
+                println!("{line}");
+                self.push_log(line);
+            }
+            TaskState::AttackRun if st.first_state2.is_none() => {
+                st.first_state2 = Some((self.frame, dist));
+                let line = format!(
+                    "[SLG-EF-MOVE t={:.2}s f={}] {owner_id} 进入 state2（489E50 ATTACK-RUN / FullThrottle；dist {:.1} < near={:.0}，UN2107 真表）：\
+                     s={:.2} a={:.2}｜只移动切片：不调用 4847C0、不开火",
+                    self.battle_elapsed, self.frame, dist, st.unit.spec.near,
+                    st.unit.s, st.unit.accel
+                );
+                println!("{line}");
+                self.push_log(line);
+            }
+            _ => {}
+        }
+        let _ = advance_motion_47eaa0(&mut st.unit, dt);
+        st.frames = st.frames.saturating_add(1);
+        // 写回规则层（pos + 3×3 朝向 + 平移 + 燃料）+ 3D 实例世界矩阵。
+        self.units[st.owner_idx].pos = st.unit.pos;
+        self.units[st.owner_idx].fuel = st.unit.fuel;
+        {
+            let m = &mut self.units[st.owner_idx];
+            for r in 0..3 {
+                for c in 0..3 {
+                    m.matrix[r * 4 + c] = st.unit.rot[r][c];
+                }
+                m.matrix[r * 4 + 3] = 0.0;
+            }
+            m.matrix[12] = st.unit.pos[0];
+            m.matrix[13] = st.unit.pos[1];
+            m.matrix[14] = st.unit.pos[2];
+            m.matrix[15] = 1.0;
+        }
+        if let Some(r3d) = self.real3d.as_mut() {
+            let _ = r3d.debug_set_unit_world(&owner_id, st.unit.rot, st.unit.pos);
+        }
+        self.m1_real_mu202 = Some(st);
+    }
+
+    /// docs/285：一次性建立 MU202 的 EF 机动实例（真实 UN2107 机动 + 坐标桥；**无武器**）。
+    /// 前置：开关开（默认 false）+ payload 0x0111 + MU202 存活且 `order=攻击`、`target_mu=MU100` + au 帧可用。
+    #[cfg(feature = "slg-real")]
+    fn m1_real_mu202_init(&mut self) -> bool {
+        if self.m1_real_mu202.is_some() {
+            return true;
+        }
+        if !self.m1_real_mu202_route() {
+            return false;
+        }
+        let Some((owner_id, target_id)) = m1_real_mu202_for_payload(self.payload) else {
+            return false;
+        };
+        let Some((owner_rows, target_rows)) = self.m1_real_mu202_au else {
+            return false;
+        };
+        let Some(owner_idx) = self
+            .units
+            .iter()
+            .position(|u| u.mu_id == owner_id && !u.is_aw() && u.alive)
+        else {
+            return false;
+        };
+        let Some(target_idx) = self
+            .units
+            .iter()
+            .position(|u| u.mu_id == target_id && u.is_aw() && u.alive)
+        else {
+            return false;
+        };
+        let fuel = self.units[owner_idx].fuel;
+        // docs/285 §A：`MoveSpec::un2107()` 真表 + `type_1000=false`（0x2107 & 0xF000 == 0x2000）。
+        let unit = super::r#move::MotionUnitState::un2107_from_world_rows(owner_rows, fuel);
+        let target_pos = [target_rows[12], target_rows[13], target_rows[14]];
+        let target_forward = [target_rows[8], target_rows[9], target_rows[10]];
+        let initial_dist = super::r#move::len3([
+            target_pos[0] - unit.pos[0],
+            target_pos[1] - unit.pos[1],
+            target_pos[2] - unit.pos[2],
+        ]);
+        // ---- 目标坐标桥：MU100 的规则层 pos/matrix 同步 au 帧 GA001（幂等：默认局无其它实例时由本实例完成）----
+        {
+            let m = &mut self.units[target_idx];
+            m.pos = target_pos;
+            for r in 0..3 {
+                for c in 0..3 {
+                    m.matrix[r * 4 + c] = target_rows[r * 4 + c];
+                }
+                m.matrix[r * 4 + 3] = 0.0;
+            }
+            m.matrix[12] = target_pos[0];
+            m.matrix[13] = target_pos[1];
+            m.matrix[14] = target_pos[2];
+            m.matrix[15] = 1.0;
+        }
+        // ---- 坐标桥（只做一次）：MU202 规则层 pos/matrix → au 帧 ENEMY02，3D 实例同点 ----
+        {
+            let m = &mut self.units[owner_idx];
+            m.pos = unit.pos;
+            for r in 0..3 {
+                for c in 0..3 {
+                    m.matrix[r * 4 + c] = unit.rot[r][c];
+                }
+                m.matrix[r * 4 + 3] = 0.0;
+            }
+            m.matrix[12] = unit.pos[0];
+            m.matrix[13] = unit.pos[1];
+            m.matrix[14] = unit.pos[2];
+            m.matrix[15] = 1.0;
+            m.target_mu = Some(target_id.to_owned());
+        }
+        if let Some(r3d) = self.real3d.as_mut() {
+            let _ = r3d.debug_set_unit_world(owner_id, unit.rot, unit.pos);
+        }
+        let spec = unit.spec;
+        let line = format!(
+            "[SLG-EF-MOVE] setup（MU202 EF 侧真实机动实例；默认关开关 M1_ENABLE_MU202_MOVE 仅由测试夹具打开；**只移动、不含开火**）：\
+             {owner_id}→{target_id}｜真实 UN2107 机动表 #110..#134：normal {:.0}..{:.0}（ω {:.0}°→{:.0}°）/ spare {:.0}..{:.0}（ω {:.0}°→{:.0}°）/ \
+             A={:.0} / fuel_per_1000={} / far={:.0} / near={:.0} / type_1000=false（0x2107 & 0xF000 == 0x2000，不扣油）｜\
+             坐标桥：{owner_id} au=({:.1},{:.1},{:.1}) → {target_id} au=({:.1},{:.1},{:.1})（静止；本实例不驱动目标机动），初始距离 {:.3}｜\
+             489E50 三状态：state1 门 dist < far={:.0}、state2 门 dist < near={:.0}；**没有停点/不调用 step_beam_unit/不建任何武器**｜\
+             占位让位：{owner_id} 不再作为占位攻击者；本实例不产生任何伤害｜\
+             原版依据（docs/285 §B）：MF 0x2000 的 #111=攻击 经 4825E0 case 2 → 489DB0 → 489E50（与 AW 同一工厂/同一任务类型）",
+            spec.s_min_normal,
+            spec.s_max_normal,
+            spec.omega_normal_at_min_deg,
+            spec.omega_normal_at_max_deg,
+            spec.s_min_spare,
+            spec.s_max_spare,
+            spec.omega_spare_at_min_deg,
+            spec.omega_spare_at_max_deg,
+            spec.accel,
+            spec.fuel_per_1000,
+            spec.far,
+            spec.near,
+            unit.pos[0],
+            unit.pos[1],
+            unit.pos[2],
+            target_pos[0],
+            target_pos[1],
+            target_pos[2],
+            initial_dist,
+            spec.far,
+            spec.near,
+        );
+        println!("{line}");
+        self.push_log(line);
+        self.m1_real_mu202 = Some(M1RealMu202Mover {
+            owner_idx,
+            target_idx,
+            unit,
+            task: super::r#move::MoveTask::new(target_pos),
+            target_pos,
+            target_forward,
+            frames: 0,
+            stopped: false,
+            stopped_at: None,
+            first_state1: None,
+            first_state2: None,
         });
         true
     }
@@ -4975,6 +5449,7 @@ impl SlgScene {
             || self.m1_mu103_only_fixture
             || self.m1_mu104_only_fixture
             || self.m1_mu105_only_fixture
+            || self.m1_mu202_only_fixture
         {
             return false;
         }
@@ -5685,6 +6160,7 @@ impl SlgScene {
             || self.m1_mu102_only_fixture
             || self.m1_mu104_only_fixture
             || self.m1_mu105_only_fixture
+            || self.m1_mu202_only_fixture
         {
             return false;
         }
@@ -6435,6 +6911,9 @@ impl SlgScene {
         #[cfg(all(feature = "slg-real", test))]
         {
             if self.m1_mu100_only_fixture || self.m1_mu102_only_fixture || self.m1_mu103_only_fixture {
+                return false;
+            }
+            if self.m1_mu202_only_fixture {
                 return false;
             }
             // 「只有 MU104 真实」/「只有 MU105 真实」夹具：只留各自那一个 owner（默认局两者恒 false）。
@@ -7956,6 +8435,37 @@ impl SlgScene {
         })
     }
 
+    /// docs/285：**仅单测/诊断** —— MU202（EF，UN2107）只移动实例的只读快照（`None` = 未建态 / 默认关）。
+    #[cfg(feature = "slg-real")]
+    pub fn m1_real_mu202_snapshot(&self) -> Option<M1RealMu202Snapshot> {
+        let st = self.m1_real_mu202.as_ref()?;
+        let a = self.units[st.owner_idx].pos;
+        Some(M1RealMu202Snapshot {
+            owner_idx: st.owner_idx,
+            target_idx: st.target_idx,
+            frames: st.frames,
+            stopped: st.stopped,
+            dist: super::r#move::len3([
+                st.target_pos[0] - a[0],
+                st.target_pos[1] - a[1],
+                st.target_pos[2] - a[2],
+            ]),
+            owner_pos: a,
+            target_pos: st.target_pos,
+            task_state: st.task.state.code(),
+            first_state1: st.first_state1,
+            first_state2: st.first_state2,
+            stopped_at: st.stopped_at,
+            s: st.unit.s,
+            accel: st.unit.accel,
+            s_min: st.unit.s_min,
+            s_max: st.unit.s_max,
+            type_1000: st.unit.type_1000,
+            fuel: self.units[st.owner_idx].fuel,
+            attack_run: st.unit.attack_run,
+        })
+    }
+
     /// docs/279：**仅单测/诊断** —— WE100 运行态累计统计（`None` = 未建态 / 默认关）。
     #[cfg(feature = "slg-real")]
     pub fn m1_real_we100_stats(&self) -> Option<M1RealWe100Snapshot> {
@@ -8255,6 +8765,7 @@ impl SlgScene {
         self.m1_real_mu102 = None;
         self.m1_real_mu103 = None;
         self.m1_real_we821.clear();
+        self.m1_real_mu202 = None;
     }
 
     /// docs/279：**仅单测夹具** —— 「只有 MU100 真实」的长计时线：关闭主实例（MU101）并压制
@@ -8284,7 +8795,7 @@ impl SlgScene {
     where
         F: FnMut(&str) -> Result<Vec<u8>, String>,
     {
-        Self::start_with_opts(payload, read, true, false, false, false)
+        Self::start_with_opts(payload, read, true, false, false, false, false)
     }
 
     /// docs/280：**仅单测夹具** —— 「只有 MU102 真实」的长计时线：关闭主实例（MU101）并压制
@@ -8313,7 +8824,7 @@ impl SlgScene {
     where
         F: FnMut(&str) -> Result<Vec<u8>, String>,
     {
-        Self::start_with_opts(payload, read, false, true, false, false)
+        Self::start_with_opts(payload, read, false, true, false, false, false)
     }
 
     /// docs/281：**仅单测夹具** —— 「只有 MU103 真实」的长计时线：关闭主实例（MU101）与
@@ -8345,7 +8856,7 @@ impl SlgScene {
     where
         F: FnMut(&str) -> Result<Vec<u8>, String>,
     {
-        Self::start_with_opts(payload, read, false, false, true, false)
+        Self::start_with_opts(payload, read, false, false, true, false, false)
     }
 
     /// docs/282：**仅单测夹具** —— 「只有 MU104 真实」的长计时线：关闭主实例（MU101）与
@@ -8391,7 +8902,7 @@ impl SlgScene {
     where
         F: FnMut(&str) -> Result<Vec<u8>, String>,
     {
-        Self::start_with_opts(payload, read, false, false, false, true)
+        Self::start_with_opts(payload, read, false, false, false, true, false)
     }
 
     /// docs/283：**仅单测夹具** —— 与 [`SlgScene::start_mu104_we821_for_test`] 同一个共享开关
@@ -8401,7 +8912,40 @@ impl SlgScene {
     where
         F: FnMut(&str) -> Result<Vec<u8>, String>,
     {
-        Self::start_with_opts(payload, read, false, false, false, true)
+        Self::start_with_opts(payload, read, false, false, false, true, false)
+    }
+
+    /// docs/285：**仅单测夹具** —— 「只有 MU202（EF，UN2107）真实机动」的长计时线：
+    /// 关掉主实例（MU101）与 MU100/MU102/MU103/WE821 真实实例，压制全部 M1 占位伤害，
+    /// 只留 MU202 的 `MoveSpec::un2107` + `tick_489e50` 接近（只移动，无开火/无伤害）。
+    /// 存在的理由：默认 0111 在 29.32s 全歼结束，而 MU202 初距 20769、`far=5000` →
+    /// 进 state1 约 100s，默认局走不到。默认局没有任何入口能置位（`m1_mu202_only_fixture` 恒 false）。
+    #[cfg(all(feature = "slg-real", test))]
+    pub(crate) fn enable_m1_mu202_only_fixture_for_test(&mut self) {
+        self.m1_mu202_only_fixture = true;
+        self.m1_real = None;
+        self.m1_real_mu100 = None;
+        self.m1_real_mu102 = None;
+        self.m1_real_mu103 = None;
+        self.m1_real_we821.clear();
+    }
+
+    /// docs/285：**仅单测**的夹具开关 —— 打开/关闭 MU202 EF 机动实例（默认 false）。
+    /// 生产路径没有任何入口能改 `m1_mu202_move_on`；默认局恒 = 编译期常量 `false`。
+    #[cfg(all(feature = "slg-real", test))]
+    pub(crate) fn force_m1_mu202_move_for_test(&mut self, on: bool) {
+        self.m1_mu202_move_on = on;
+    }
+
+    /// docs/285：**仅单测夹具** —— 用“MU202 EF 机动开关已打开”构造真实场景（等价于编译期把
+    /// `M1_ENABLE_MU202_MOVE` 置 true：会多读 `ENEMY02`/`GA001` 的 au 帧）。生产路径没有这个入口；
+    /// 默认 `SlgScene::start` 仍走 `M1_ENABLE_MU202_MOVE=false`。
+    #[cfg(all(feature = "slg-real", test))]
+    pub(crate) fn start_mu202_move_for_test<F>(payload: u16, read: F) -> Result<Self, String>
+    where
+        F: FnMut(&str) -> Result<Vec<u8>, String>,
+    {
+        Self::start_with_opts(payload, read, false, false, false, false, true)
     }
 
     /// docs/258：**仅单测** —— 挂上真实 3D 实例（`SlgReal3d::load_default(payload)`），使 headless
@@ -8836,6 +9380,7 @@ impl SlgScene {
             || self.m1_mu103_only_fixture
             || self.m1_mu104_only_fixture
             || self.m1_mu105_only_fixture
+            || self.m1_mu202_only_fixture
         {
             return true;
         }

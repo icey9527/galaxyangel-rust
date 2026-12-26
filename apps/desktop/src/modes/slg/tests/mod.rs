@@ -9275,3 +9275,328 @@ fn m1_mu105_we821_switch_on_default_rules_shared_switch_builds_both_owners() {
         "MU105 的 setup 日志来自 [SLG-WE821"
     );
 }
+
+// ============================================================================
+// docs/285（Round131）：EF 侧机动垂切 —— MU202（UN2107）默认关的「只移动」实例
+// ============================================================================
+
+/// docs/285（Round131）：**默认关**护栏 —— `M1_ENABLE_MU202_MOVE == false`；默认 `SlgScene::start`
+/// 不建 MU202 EF 机动实例、不读 `ENEMY02`/`GA001` 的 au 帧（files_read 不变）、不打任何 `[SLG-EF-MOVE` 日志；
+/// MU202 仍按旧 M1 占位开火/不被让位（0111/0121 两条默认路线都逐项不变）。
+#[test]
+#[cfg(feature = "slg-real")]
+fn m1_mu202_ef_mobility_switch_is_default_off_and_placeholder_still_attacks() {
+    use super::scene::M1_ENABLE_MU202_MOVE;
+    assert!(!M1_ENABLE_MU202_MOVE, "默认开关必须是 false");
+    let Some(assets) = open_assets() else {
+        return;
+    };
+    for payload in [0x0111u16, 0x0121u16] {
+        let mut scene = match SlgScene::start(&assets, payload) {
+            Ok(s) => s,
+            Err(e) => panic!("start(0x{payload:04x}) 失败：{e}"),
+        };
+        assert!(
+            scene.m1_real_mu202_snapshot().is_none(),
+            "0x{payload:04x}：默认关在首帧前不得建 MU202 EF 机动实例"
+        );
+        let before_202 = scene.unit("MU202").map(|u| (u.pos, u.matrix, u.hp, u.shots_fired));
+        if payload == 0x0111 {
+            let u = scene.unit("MU202").expect("0111 有 MU202");
+            assert_eq!(u.order, ORDER_ATTACK, "0x{payload:04x}：MU202 初始指令仍是攻击(3)");
+            assert_eq!(u.target_mu.as_deref(), Some("MU100"), "0x{payload:04x}：MU202 初始记录目标仍是 MU100");
+        }
+        scene.issue_all_attack();
+        scene.tick(1.0 / 60.0);
+        if let Some((pos0, mat0, _hp0, shots0)) = before_202 {
+            if let Some(u) = scene.unit("MU202") {
+                if u.alive && u.order == ORDER_ATTACK {
+                    assert!(
+                        u.shots_fired > shots0,
+                        "0x{payload:04x}：默认关 MU202 首 tick 仍按旧 M1 占位开火（未被让位）"
+                    );
+                }
+                assert_eq!(u.pos, pos0, "0x{payload:04x}：默认关 MU202 规则层位置不得被 EF 机动改动");
+                assert_eq!(u.matrix, mat0, "0x{payload:04x}：默认关 MU202 矩阵不得被 EF 机动改动");
+            }
+        }
+        for _ in 0..119 {
+            scene.tick(1.0 / 60.0);
+        }
+        assert!(
+            scene.m1_real_mu202_snapshot().is_none(),
+            "0x{payload:04x}：默认关 120 tick 后 MU202 EF 机动实例仍不得建态"
+        );
+        assert!(
+            !scene.logs().iter().any(|l| l.contains("[SLG-EF-MOVE")),
+            "0x{payload:04x}：默认关不得出现任何 [SLG-EF-MOVE 日志"
+        );
+        if let Some((pos0, mat0, hp0, shots0)) = before_202 {
+            let u = scene.unit("MU202").unwrap();
+            assert_eq!(u.pos, pos0, "0x{payload:04x}：默认关 MU202 规则层位置不得被 EF 机动改动");
+            assert_eq!(u.matrix, mat0, "0x{payload:04x}：默认关 MU202 矩阵不得被 EF 机动改动");
+            assert!(u.hp <= hp0, "0x{payload:04x}：默认关 MU202 仍走旧占位战（HP 只降不升）");
+            if payload == 0x0111 {
+                assert_eq!(u.order, ORDER_ATTACK, "0111 的 MU202 初始/默认仍是攻击(3)");
+                assert!(
+                    u.shots_fired > shots0 || !u.alive,
+                    "0111：默认关 MU202 仍留在旧占位战里（开火过或被占位打死；未被让位）"
+                );
+            }
+        }
+    }
+}
+
+/// docs/285（Round131）：**MU202（EF，UN2107）→ MU100 的 EF 侧「只移动」实例垂直验收夹具**
+/// （开关 `M1_ENABLE_MU202_MOVE` 只由测试夹具打开；`enable_m1_mu202_only_fixture_for_test` 关掉
+/// 其它全部真实实例并压制全部 M1 占位伤害；**不改任何数值**）。
+///
+/// 钉住的真值（本机实测，确定性；UN2107 的 `Unit_EF1.idx #110..#134`）：
+/// * 首帧：MU202 = au ENEMY02 `(-7600,-2100,13000)`、MU100 = au GA001 `(1400,0,-5600)`，
+///   初距 20769.45；`task_state=0`；`s_min=8,s_max=160`；`type_1000=false`；`fuel=30000`；
+/// * Normal 档从静止加速：`accel=+25`、每 tick `Δs = 25/60 = 0.4166667`，封顶 `s=160.0`；
+/// * state1：f=6158，dist=4987.2725 (< far=5000；**UN2107 的 far 是 5000，不是 4000**)；
+///   进 Spare 档：`s_min=12,s_max=140`、封顶 `s=140.0`；
+/// * dist<4000 时仍在 state1（f≈6600 一带）→ 满足「进 state1 且 dist<4000」；
+/// * state2：f=7868，dist=988.82385 (< near=1000)；当帧位置 `(971.79,-99.96,-4716.93)`；
+///   `attack_run=true`；只移动切片：**不调用 4847C0/不开火/不扣血**；
+/// * EF 0x2000 类不扣油：fuel 恒 30000；MU100 HP 恒 7000（真表满血）、MU202 HP 恒 30000；
+///   MU202/MU100 的占位 `shots_fired` 恒 0（占位已压制；本实例也不开火）。
+#[test]
+#[cfg(feature = "slg-real")]
+fn m1_mu202_ef_un2107_mobility_only_vertical_slice() {
+    let Some(assets) = open_assets() else {
+        return;
+    };
+    let mut scene = match SlgScene::start_mu202_move_for_test(0x0111, |name| assets.read_path(name)) {
+        Ok(s) => s,
+        Err(e) => panic!("start_mu202_move_for_test 失败：{e}"),
+    };
+    scene.enable_m1_mu202_only_fixture_for_test();
+    scene.issue_all_attack();
+    scene.tick(1.0 / 60.0);
+
+    // ---- 首帧：EF 侧坐标桥（ENEMY02 / GA001）+ UN2107 真表初值 ----
+    let snap0 = scene.m1_real_mu202_snapshot().expect("夹具打开后 MU202 EF 机动实例必须建态");
+    assert_eq!(snap0.owner_idx, 7, "MU202 在 units 里的下标（6 AW 之后）");
+    assert_eq!(snap0.target_idx, 0, "MU100 在 units 里的下标（第一艘 AW）");
+    assert_eq!(snap0.owner_pos, [-7600.0, -2100.0, 13000.0], "MU202 同步 au 帧 ENEMY02");
+    assert_eq!(snap0.target_pos, [1400.0, 0.0, -5600.0], "MU100 同步 au 帧 GA001（静止目标）");
+    assert_eq!(scene.unit("MU100").unwrap().pos, [1400.0, 0.0, -5600.0], "目标坐标桥写入规则层");
+    assert_eq!(
+        scene.unit("MU202").unwrap().pos,
+        [-7600.0, -2100.0, 13000.0],
+        "owner 坐标桥写入规则层"
+    );
+    assert!(
+        (snap0.dist - 20769.45).abs() < 0.01,
+        "首帧初距必须 20769.45（docs/284 §5.1），实测 {}",
+        snap0.dist
+    );
+    assert_eq!(snap0.task_state, 0, "首帧 489E50 仍在 APPROACH(0)");
+    assert_eq!(snap0.frames, 1);
+    assert_eq!((snap0.s_min, snap0.s_max), (8.0, 160.0), "UN2107 Normal 档 8..160（真表 #110/#112）");
+    assert_eq!((snap0.s, snap0.accel), (0.026041668, -25.0), "首帧在转向减速支路（原版 47DBB0 分档）");
+    assert!(!snap0.type_1000, "UN2107 & 0xF000 == 0x2000 → 不是 0x1000 类");
+    assert_eq!(snap0.fuel, 30000, "EF 0x2000 类不扣油：初值 30000");
+    assert!(!snap0.attack_run);
+    assert_eq!((snap0.first_state1, snap0.first_state2, snap0.stopped_at), (None, None, None));
+    assert_eq!(scene.unit("MU202").unwrap().target_mu.as_deref(), Some("MU100"), "原版记录目标 MU100");
+    assert_eq!(scene.unit("MU202").unwrap().order, ORDER_ATTACK, "初始 #111=攻击(3)");
+    // 夹具隔离：其它真实实例都不建态（只有 MU202 移动）。
+    assert!(scene.m1_real_mu100_snapshot().is_none(), "本夹具不建 MU100 第二实例");
+    assert!(scene.m1_real_mu102_snapshot().is_none(), "本夹具不建 MU102 第三实例");
+    assert!(scene.m1_real_mu103_snapshot().is_none(), "本夹具不建 MU103 第四实例");
+    assert!(scene.m1_real_we821_stats().is_none(), "本夹具不建 WE821 运行态");
+    assert!(scene.m1_real_we100_stats().is_none(), "本夹具不建 WE100 运行态");
+    assert!(scene.m1_real_we400_stats().is_none(), "本夹具不建 WE400 运行态");
+    assert!(scene.m1_real_we810_stats().is_none(), "本夹具不建 WE810 运行态");
+    assert!(scene.m1_real_we821_stats_mu105().is_none(), "本夹具不建 MU105 的 WE821 运行态");
+
+    let mut log_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for l in scene.logs() {
+        log_set.insert(l);
+    }
+
+    // ---- 推进到 state2（7868 帧）：采加速斜率、state1/state2、位置/距离/状态 ----
+    let mut first_state1_seen: Option<(u64, f32)> = None;
+    let mut first_state2_seen: Option<(u64, f32)> = None;
+    let mut under_4000_state1: Option<(u64, f32, u8, f32, f32, f32)> = None;
+    let mut at_f500: Option<(u8, f32, f32, f32, f32)> = None;
+    let mut at_f6500: Option<(u8, f32, f32, f32, f32, f32)> = None;
+    let mut ramp_deltas: Vec<f32> = Vec::new();
+    let mut prev: Option<(f32, u8, f32, f32, f32)> = None; // (s, state, accel, s_min, s_max)
+    let mut max_s_state0 = 0.0f32;
+    let mut max_s_state1 = 0.0f32;
+    let mut dist_f500: Option<f32> = None;
+    let mut dist_f6000: Option<f32> = None;
+    let mut frame = 1u64;
+    while frame < 7868 {
+        scene.tick(1.0 / 60.0);
+        frame += 1;
+        for l in scene.logs() {
+            log_set.insert(l);
+        }
+        let s = scene.m1_real_mu202_snapshot().expect("MU202 EF 机动实例仍在");
+        if first_state1_seen.is_none() && s.first_state1.is_some() {
+            first_state1_seen = s.first_state1;
+        }
+        if first_state2_seen.is_none() && s.first_state2.is_some() {
+            first_state2_seen = s.first_state2;
+        }
+        if under_4000_state1.is_none() && s.dist < 4000.0 {
+            under_4000_state1 = Some((frame, s.dist, s.task_state, s.s, s.s_min, s.s_max));
+        }
+        if frame == 500 {
+            at_f500 = Some((s.task_state, s.s, s.accel, s.s_min, s.s_max));
+            dist_f500 = Some(s.dist);
+        }
+        if frame == 6000 {
+            dist_f6000 = Some(s.dist);
+        }
+        if frame == 6500 {
+            at_f6500 = Some((s.task_state, s.s, s.accel, s.s_min, s.s_max, s.dist));
+        }
+        if s.task_state == 0 {
+            max_s_state0 = max_s_state0.max(s.s);
+        }
+        if s.task_state == 1 {
+            max_s_state1 = max_s_state1.max(s.s);
+        }
+        // Normal 档、已对齐直飞、正在加速且未到顶 → 每 tick Δs 必须 = dt × A(un2107=25)。
+        if let Some((ps, p_state, p_accel, p_smin, p_smax)) = prev {
+            if ps > 0.5
+                && ps < 159.9
+                && p_state == 0
+                && s.task_state == 0
+                && p_accel == 25.0
+                && p_smin == 8.0
+                && p_smax == 160.0
+                && s.accel == 25.0
+            {
+                ramp_deltas.push(s.s - ps);
+            }
+        }
+        prev = Some((s.s, s.task_state, s.accel, s.s_min, s.s_max));
+    }
+    assert_eq!(frame, 7868, "循环恰好推进到 state2 当帧");
+    let snap = scene.m1_real_mu202_snapshot().expect("MU202 EF 机动实例仍在");
+    let logs: String = log_set.into_iter().collect::<Vec<_>>().join("\n");
+
+    // ① 按 UN2107 真表速度/加速度真的动起来
+    let (st500, s500, a500, smin500, smax500) = at_f500.expect("f=500 采样");
+    assert_eq!(st500, 0, "f=500 仍在 APPROACH(0)");
+    assert_eq!((s500, a500, smin500, smax500), (160.0, 25.0, 8.0, 160.0), "f=500 已到 Normal 档上限 s=160、a=+25");
+    // f32 积分器在 s≥s_min 时允许一步越过 s_max（move.rs `integrate_velocity_455c20`）：
+    // 实测最高 160.0834 = 160 + 25/60 的最后一跳，随后 `(s-s_max).abs()<1e-4 → s=s_max` 收敛到 160.0。
+    assert!(
+        (max_s_state0 - 160.0834).abs() < 1e-2,
+        "state0 最高速度≈s_max_normal 160 + 一步 A·dt 0.0834（真表 #112），实测 {max_s_state0}"
+    );
+    assert!(!ramp_deltas.is_empty(), "必须采到 Normal 档加速段（s<160、a=+25）");
+    for d in &ramp_deltas {
+        assert!(
+            (d - 25.0 / 60.0).abs() < 1e-4,
+            "Normal 档每 tick Δs 必须 = dt×A = 25/60 = 0.4166667，实测 {d}（{} 个样本）",
+            ramp_deltas.len()
+        );
+    }
+    let d500 = dist_f500.expect("f=500 dist");
+    let d6000 = dist_f6000.expect("f=6000 dist");
+    assert!(
+        d500 < 20769.45 && d6000 < d500 && d6000 > 5000.0,
+        "距离在 Normal 档单调下降：初距 20769.45 → f500 {d500} → f6000 {d6000}（>far=5000 仍在 state0）"
+    );
+    assert_ne!(snap.owner_pos, [-7600.0, -2100.0, 13000.0], "MU202 位置真的变了");
+    assert_eq!(
+        scene.unit("MU202").unwrap().pos, snap.owner_pos,
+        "规则层 pos = 快照 pos（与 3D 写回同源）"
+    );
+    let m = scene.unit("MU202").unwrap().matrix;
+    assert_eq!(
+        (m[12], m[13], m[14]),
+        (snap.owner_pos[0], snap.owner_pos[1], snap.owner_pos[2]),
+        "M1Unit.matrix 平移与 pos 一致"
+    );
+
+    // ② 进 state1：UN2107 真表 far=5000（不是 4000）
+    let (s1_frame, s1_dist) = first_state1_seen.expect("必须观测到 MU202 进入 state1");
+    assert_eq!(s1_frame, 6158, "实测 state1 帧（UN2107 真表 far=5000/A=25/s_max=160，初距 20769.45）");
+    assert!(s1_dist < 5000.0, "state1 当帧 dist 必须 < far=5000，实测 {s1_dist}");
+    assert!((s1_dist - 4987.2725).abs() < 0.01, "实测 state1 当帧 dist≈4987.2725，拿到 {s1_dist}");
+    assert!(logs.contains("MU202 进入 state1（489E50 TRANSITION / Spare；dist"), "state1 必须有事件级日志");
+    assert_eq!(snap.first_state1, Some((s1_frame, s1_dist)));
+    // state1 = Spare 档（s_min=12/s_max=140，A 仍 25）：封顶 s=140.0
+    let (st6500, s6500, a6500, smin6500, smax6500, d6500) = at_f6500.expect("f=6500 采样");
+    assert_eq!(st6500, 1, "f=6500 在 TRANSITION(1)");
+    assert_eq!((s6500, a6500, smin6500, smax6500), (140.0, 25.0, 12.0, 140.0), "Spare 档真值 12..140，封顶 s=140");
+    // 迁移当帧仍走旧档 Normal（s=160），随后在 Spare 档把 s 收敛到 s_max_spare=140（真表 #116）。
+    assert!(
+        max_s_state1 >= 140.0 && max_s_state1 <= 160.0835,
+        "state1 内速度只在迁移残速 160 → Spare 上限 140 之间，实测 {max_s_state1}"
+    );
+    assert!(d6500 < 5000.0 && d6500 > 4000.0, "f=6500 在 state1、dist≈{d6500} 仍 >4000");
+    // dist<4000 时仍在 state1（任务书「进 state1（dist<4000）」的验收）
+    let (u4_frame, u4_dist, u4_state, u4_s, u4_smin, u4_smax) = under_4000_state1.expect("必须观测到 state1 中 dist<4000");
+    assert_eq!(u4_state, 1, "dist<4000 时任务必须仍在 state1，实测 f={u4_frame} d={u4_dist}");
+    assert!(u4_dist < 4000.0 && u4_frame > 6158, "dist<4000 在 state1 之后（f={u4_frame}）");
+    assert_eq!((u4_s, u4_smin, u4_smax), (140.0, 12.0, 140.0), "state1 内以 Spare 档满速 140 飞");
+
+    // ③ 进 state2（ATTACK-RUN）：dist < near=1000
+    let (s2_frame, s2_dist) = first_state2_seen.expect("必须观测到 MU202 进入 state2");
+    assert_eq!(s2_frame, 7868, "实测 state2 帧（UN2107 真表 near=1000）");
+    assert!(s2_dist < 1000.0, "state2 当帧 dist 必须 < near=1000，实测 {s2_dist}");
+    assert!((s2_dist - 988.82385).abs() < 0.01, "实测 state2 当帧 dist≈988.82385，拿到 {s2_dist}");
+    assert_eq!(snap.task_state, 2, "当前 489E50 状态 = ATTACK-RUN(2)");
+    assert!(
+        !snap.attack_run,
+        "迁移当帧仍按旧状态(Spare)动作：+1184 尚未置位（下一帧进 ATTACK-RUN 分支才置 1）"
+    );
+    assert_eq!(snap.first_state2, Some((s2_frame, s2_dist)));
+    assert!(logs.contains("MU202 进入 state2（489E50 ATTACK-RUN / FullThrottle；dist"), "state2 必须有事件级日志");
+    assert_eq!(snap.frames, 7868, "frames = 7868");
+    assert!(snap.stopped == false && snap.stopped_at.is_none(), "本实例没有停点；目标活着 → 不判停");
+    assert_eq!(snap.type_1000, false, "UN2107 是 0x2000 类：type_1000=false");
+    assert_eq!(snap.fuel, 30000, "EF 0x2000 类不扣油：全程 fuel 恒 30000");
+    assert_eq!(scene.unit("MU202").unwrap().fuel, 30000, "规则层燃料同步也恒 30000");
+    assert!(
+        (snap.dist - 986.4905).abs() < 0.01,
+        "state2 当帧推进后 dist≈986.4905，实测 {}",
+        snap.dist
+    );
+    assert!(
+        (snap.owner_pos[0] - 971.7914).abs() < 0.05
+            && (snap.owner_pos[1] + 99.96017).abs() < 0.05
+            && (snap.owner_pos[2] + 4716.932).abs() < 0.05,
+        "state2 当帧 MU202 位置≈(971.79,-99.96,-4716.93)，实测 {:?}",
+        snap.owner_pos
+    );
+    assert_eq!(logs.matches("[SLG-EF-MOVE] setup").count(), 1, "setup 恰好 1 条");
+    // state2 的下一帧（f=7869）才进 ATTACK-RUN 分支：+1184=1（attack_run）且仍不调用武器。
+    scene.tick(1.0 / 60.0);
+    let snap_next = scene.m1_real_mu202_snapshot().expect("MU202 EF 机动实例仍在");
+    assert_eq!(scene.frame_count(), 7869, "再推进 1 帧 → f=7869");
+    assert_eq!(snap_next.task_state, 2, "仍在 ATTACK-RUN(2)（dist 仍 < far=5000）");
+    assert!(snap_next.attack_run, "state2 分支每帧置 +1184=1（attack_run）");
+    assert_eq!(scene.unit("MU100").unwrap().hp, 7000, "进 ATTACK-RUN 也不开火：MU100 HP 仍 7000（真表满血）");
+    assert_eq!(scene.unit("MU202").unwrap().shots_fired, 0, "ATTACK-RUN 帧 MU202 仍零开火");
+
+    // ④ 只移动：无武器/无开火/无伤害/无占位重复结算
+    let u202 = scene.unit("MU202").unwrap();
+    let u100 = scene.unit("MU100").unwrap();
+    assert_eq!(u202.hp, 30000, "MU202 HP 不变（本实例不产生/承受任何伤害）");
+    assert_eq!(u100.hp, 7000, "MU100 HP 不变（未开火；真表满血 7000）");
+    assert_eq!(u202.shots_fired, 0, "MU202 占位开火 = 0（已让位，且本实例不调用任何武器）");
+    assert_eq!(u202.hits_taken, 0, "MU202 未被占位结算");
+    assert_eq!(u100.shots_fired, 0, "MU100 占位开火 = 0（夹具压制占位伤害）");
+    assert_eq!(u100.hits_taken, 0, "MU100 未被结算");
+    assert_eq!(scene.living(), (6, 13), "存活数保持 AW 6 / EF 13（零死亡）");
+    assert!(!logs.contains("[SLG-WE670"), "不得出现 WE670 事件");
+    assert!(!logs.contains("[SLG-WE100"), "不得出现 WE100 事件");
+    assert!(!logs.contains("[SLG-WE821"), "不得出现 WE821 事件");
+    assert!(!logs.contains(" LAUNCH]") && !logs.contains(" HIT]"), "不得有任何发射/命中日志");
+    assert!(
+        logs.contains("只移动、不含开火") && logs.contains("没有停点/不调用 step_beam_unit/不建任何武器"),
+        "setup 日志必须写明口径：只移动、无武器"
+    );
+}
