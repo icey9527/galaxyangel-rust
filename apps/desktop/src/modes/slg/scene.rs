@@ -540,28 +540,44 @@ pub(crate) fn m1_real_we810_for_payload(payload: u16) -> Option<(&'static str, &
 #[cfg(feature = "slg-real")]
 const M1_REAL_MU103_STANDOFF: f32 = 3800.0;
 
-/// docs/282（Round128）：**MU104 / WE821 第五实例的总开关**。默认 **false**。
+/// docs/282（Round128）+ docs/283（Round129）：**MU104 / MU105 → WE821 家族（第五 + 第六实例）的总开关**。默认 **false**。
 ///
 /// 与 [`M1_ENABLE_MU100_WE100`] / [`M1_ENABLE_MU102_WE400`] / [`M1_ENABLE_MU103_WE810`] 分开。
-/// 打开时：MU104 作为第五实例与 MU101（+ 其余实例若各自开关也开）并存：
+/// 打开时：表 [`M1_REAL_WE821_PAIRS`] 里的每个 owner（`0x0111` 下是 MU104 第五实例 + MU105 第六实例）
+/// 各自独立建态（per-owner `Vec<M1RealWe821Owner>`），与 MU101（+ 其余实例若各自开关也开）并存：
 /// `MoveSpec::un1520()`（真表）+ 自己的停点 3800 + `ProfileFireControl(WE821_SLOT, WE821)` +
 /// **`We821Missiles`（制导弹体，不是 `WeaponShots` 普通弹体）** + 目标真实包围球/系数 +
 /// `DamageGate`；`owner_type=0x1500`（PI1500）、`special_weapon64=false`、
 /// `owner_rng_threshold_sum` 取 `CombatStats`（零成长 PI1500=0.10 → 非确定 → 只走既有
 /// 1/1 确定性替代分支，`rng_substituted=true`；每发 raw=3150 只是该分支标称值）。
+/// 默认关 → 两个 owner 都不建态、不读 au、不驱动、不让位。
 pub(crate) const M1_ENABLE_MU104_WE821: bool = false;
 
-/// docs/282：MU104→MU201（WE821）的 per-payload 表（唯一真源；只有 `0x0111`）。
+/// docs/282/283：`payload → (owner, target)` 的 WE821 per-owner 表（唯一真源；只有 `0x0111`）。
+/// 同一 payload 可有多行（MU104 第五实例 + MU105 第六实例，共享同一个开关、同一套 WE821 数值/profile）。
 #[cfg(feature = "slg-real")]
-pub(crate) const M1_REAL_WE821_PAIRS: &[(u16, &str, &str)] = &[(0x0111, "MU104", "MU201")];
+pub(crate) const M1_REAL_WE821_PAIRS: &[(u16, &str, &str)] =
+    &[(0x0111, "MU104", "MU201"), (0x0111, "MU105", "MU201")];
 
-/// docs/282：按 payload 查 [`M1_REAL_WE821_PAIRS`]；表外 → `None`。
+/// docs/282：按 payload 查 [`M1_REAL_WE821_PAIRS`] 的**第一行**（MU104；Round128 接口保持）；
+/// 表外 → `None`。要多 owner 时用 [`m1_real_we821_pairs_for_payload`]。
 #[cfg(feature = "slg-real")]
 pub(crate) fn m1_real_we821_for_payload(payload: u16) -> Option<(&'static str, &'static str)> {
     M1_REAL_WE821_PAIRS
         .iter()
         .find(|(p, _, _)| *p == payload)
         .map(|(_, owner, target)| (*owner, *target))
+}
+
+/// docs/283：按 payload 取 [`M1_REAL_WE821_PAIRS`] 的**全部**行（表顺序：MU104 → MU105）；
+/// 表外 → 空表。共享开关下每个 owner 各自一个实例（per-owner Vec）。
+#[cfg(feature = "slg-real")]
+pub(crate) fn m1_real_we821_pairs_for_payload(payload: u16) -> Vec<(&'static str, &'static str)> {
+    M1_REAL_WE821_PAIRS
+        .iter()
+        .filter(|(p, _, _)| *p == payload)
+        .map(|(_, owner, target)| (*owner, *target))
+        .collect()
 }
 
 /// docs/282：MU104 的停点 —— **我方这条接近步的设计值，不是原版数值**。
@@ -572,9 +588,15 @@ pub(crate) fn m1_real_we821_for_payload(payload: u16) -> Option<(&'static str, &
 #[cfg(feature = "slg-real")]
 const M1_REAL_MU104_STANDOFF: f32 = 3800.0;
 
+/// docs/283：MU105 的停点 —— 与 MU104 同型同武器（UN1520 槽0 WE821，射程 `[2000, 4000]`），
+/// 同样取 **我方接近步设计值 3800.0**（不是原版数值；`3800 < far=4000` 且 `> near=500` →
+/// 能停在 state1（Spare）并由 state1 交接 WE821 火控）。
+#[cfg(feature = "slg-real")]
+const M1_REAL_MU105_STANDOFF: f32 = 3800.0;
+
 /// docs/279：**per-unit 停点**（owner_mu → 停进距离）。MU101 保持 2500；MU100 → 1800；
-/// MU102 → 3800；MU103 → 3800；MU104 → 3800；其它 owner → `None`。旧 `m1_real_standoff_for_payload`
-/// （MU101 路径用）逐字不变。
+/// MU102 → 3800；MU103 → 3800；MU104 → 3800；MU105 → 3800（docs/283）；其它 owner → `None`。
+/// 旧 `m1_real_standoff_for_payload`（MU101 路径用）逐字不变。
 #[cfg(feature = "slg-real")]
 pub(crate) fn m1_real_standoff_for_owner(owner_mu: &str) -> Option<f32> {
     match owner_mu {
@@ -583,7 +605,28 @@ pub(crate) fn m1_real_standoff_for_owner(owner_mu: &str) -> Option<f32> {
         "MU102" => Some(M1_REAL_MU102_STANDOFF),
         "MU103" => Some(M1_REAL_MU103_STANDOFF),
         "MU104" => Some(M1_REAL_MU104_STANDOFF),
+        "MU105" => Some(M1_REAL_MU105_STANDOFF),
         _ => None,
+    }
+}
+
+/// docs/283：WE821 家族日志里的实例标签（MU104 = 第五实例原文保持；MU105 = 第六实例）。
+#[cfg(feature = "slg-real")]
+fn m1_real_we821_label(owner_id: &str) -> &'static str {
+    match owner_id {
+        "MU104" => "MU104 第五实例",
+        "MU105" => "MU105 第六实例",
+        _ => "WE821 实例",
+    }
+}
+
+/// docs/283：WE821 家族实例序号（Round128 的 MU104 日志 `setup（默认可玩流程第五实例` 原文保持）。
+#[cfg(feature = "slg-real")]
+fn m1_real_we821_ordinal(owner_id: &str) -> &'static str {
+    if owner_id == "MU105" {
+        "第六实例"
+    } else {
+        "第五实例"
     }
 }
 
@@ -1037,13 +1080,14 @@ struct M1RealWe821 {
     fired_rng_certain: u64,
 }
 
-/// docs/282：MU104（UN1520）→ MU201 的真实接近态（第五实例）。各实例各有自己的
-/// `MotionUnitState`/`MoveTask`/`aw_state`；共享的只有 `self.units[MU201]` 这一份 HP 账。
+/// docs/282/283：一个 WE821 owner（MU104 第五实例 / MU105 第六实例，均 UN1520）→ MU201 的真实接近态。
+/// 每个 owner 各有自己的 `MotionUnitState`/`MoveTask`/`aw_state`/`M1RealWe821`；
+/// 共享的只有 `self.units[MU201]` 这一份 HP 账（先手命中/immediate kill 对后手立即可见）。
 #[cfg(feature = "slg-real")]
-struct M1RealMu104 {
+struct M1RealWe821Owner {
     owner_idx: usize,
     target_idx: usize,
-    /// MU104 的真实运动状态（`MoveSpec::un1520()`，真表 `#110..#134`）。
+    /// owner 的真实运动状态（`MoveSpec::un1520()`，真表 `#110..#134`）。
     unit: super::r#move::MotionUnitState,
     /// `489E50` 三状态任务（`far=4000` / `near=500` 取 UN1520 真值）。
     task: super::r#move::MoveTask,
@@ -1060,15 +1104,15 @@ struct M1RealMu104 {
     stopped_at: Option<(u64, f32)>,
 }
 
-/// docs/282：MU104 第五实例的只读快照（单测/诊断）。
+/// docs/282/283：一个 WE821 owner 的只读快照（单测/诊断）。
 #[cfg(feature = "slg-real")]
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct M1RealMu104Snapshot {
+pub(crate) struct M1RealWe821OwnerSnapshot {
     pub owner_idx: usize,
     pub target_idx: usize,
     pub frames: u32,
     pub stopped: bool,
-    /// MU104→MU201 的 au 欧氏距离（`M1Unit.pos`）。
+    /// owner→MU201 的 au 欧氏距离（`M1Unit.pos`）。
     pub dist: f32,
     pub owner_pos: [f32; 3],
     pub task_state: u8,
@@ -2567,18 +2611,20 @@ pub(crate) struct SlgScene {
     /// 打开；默认游玩恒 false。
     #[cfg(feature = "slg-real")]
     m1_mu103_we810_on: bool,
-    /// docs/282（`slg-real`）：MU104/WE821 第五实例的 au 出生帧真值 `(MU104, MU201)`。
+    /// docs/282/283（`slg-real`）：WE821 家族各 owner 的 au 出生帧真值
+    /// `(owner_id, target_id, owner_rows, target_rows)`，表顺序（MU104 → MU105）。
     /// 只有总开关 [`M1_ENABLE_MU104_WE821`] 打开且 payload 在 [`M1_REAL_WE821_PAIRS`] 表内才读；
-    /// 默认关 → `None`（不读文件、`files_read` 不变）。
+    /// 默认关 → 空表（不读文件、`files_read` 不变）。
     #[cfg(feature = "slg-real")]
-    m1_real_mu104_au: Option<([f32; 16], [f32; 16])>,
-    /// docs/282（`slg-real`）：MU104→MU201 的真实接近态 + WE821 运行态（第五实例）。
-    /// 默认关 → 恒 `None`（不建态、不驱动、不让位）。
+    m1_real_we821_au: Vec<(&'static str, &'static str, [f32; 16], [f32; 16])>,
+    /// docs/282/283（`slg-real`）：WE821 家族各 owner（MU104 第五实例、MU105 第六实例）的
+    /// 真实接近态 + WE821 运行态 —— **per-owner Vec**，表顺序（MU104 先、MU105 后）。
+    /// 默认关 → 空表（不建态、不驱动、不让位）。
     #[cfg(feature = "slg-real")]
-    m1_real_mu104: Option<M1RealMu104>,
-    /// docs/282（`slg-real`）：MU104/WE821 第五实例的运行态开关（初值 = 编译期常量
-    /// [`M1_ENABLE_MU104_WE821`] = `false`）。只有测试夹具用 `force_m1_mu104_we821_for_test`
-    /// 打开；默认游玩恒 false。
+    m1_real_we821: Vec<M1RealWe821Owner>,
+    /// docs/282/283（`slg-real`）：WE821 家族（MU104 + MU105）的共享运行态开关
+    /// （初值 = 编译期常量 [`M1_ENABLE_MU104_WE821`] = `false`）。只有测试夹具用
+    /// `force_m1_mu104_we821_for_test` 打开；默认游玩恒 false。
     #[cfg(feature = "slg-real")]
     m1_mu104_we821_on: bool,
     /// docs/254（`slg-real`）：**仅单测**用来做 A/B 对照（关掉接近步 → 逐字节回到旧默认局）。
@@ -2614,6 +2660,12 @@ pub(crate) struct SlgScene {
     /// 真实 489E50 接近 + WE821 火控/制导弹体。默认局没有任何入口能置位（恒 false）。
     #[cfg(all(feature = "slg-real", test))]
     m1_mu104_only_fixture: bool,
+    /// docs/283：**仅单测夹具** —— 「只有 MU105 真实」的长计时线：关闭主实例（MU101）与
+    /// MU100/MU102/MU103 实例，并且只让 MU104/MU105 这族里的 **MU105** 建态（MU104 不建），
+    /// 压制全部 M1 占位伤害，只留 MU105 第六实例的真实 489E50 接近 + WE821 火控/制导弹体。
+    /// 默认局没有任何入口能置位（恒 false）。
+    #[cfg(all(feature = "slg-real", test))]
+    m1_mu105_only_fixture: bool,
 }
 
 impl SlgScene {
@@ -2651,7 +2703,7 @@ impl SlgScene {
     /// `enable_mu104` = 是否打开 MU100/WE100 第二实例 / MU102/WE400 第三实例 / MU103/WE810 第四实例 /
     /// MU104/WE821 第五实例（生产 = 编译期常量，四者都 false；测试夹具用 `start_mu100_we100_for_test` /
     /// `start_mu102_we400_for_test` / `start_mu103_we810_for_test` / `start_mu104_we821_for_test` 各开
-    /// 一个 —— 只有这时才多读对应的 au 帧 `GA001` / `GA004` / `FRIENDLY01` / `FRIENDLY02`）。
+    /// 一个 —— 只有这时才多读对应的 au 帧 `GA001` / `GA004` / `FRIENDLY01` / `FRIENDLY02` / `FRIENDLY03`）。
     #[allow(clippy::too_many_arguments)]
     fn start_with_opts<F>(
         payload: u16,
@@ -3023,16 +3075,22 @@ impl SlgScene {
             m1_real_mu103: None,
             #[cfg(feature = "slg-real")]
             m1_mu103_we810_on: enable_mu103,
-            // docs/282：MU104/WE821 第五实例的 au 出生帧（FRIENDLY02 / ENEMY01）。默认关 → 不读、None。
+            // docs/282/283：WE821 家族（MU104=第五实例 FRIENDLY02、MU105=第六实例 FRIENDLY03）各自的
+            // au 出生帧（目标都是 ENEMY01）。默认关 → 不读、空表。
             #[cfg(feature = "slg-real")]
-            m1_real_mu104_au: if enable_mu104 && payload == 0x0111 {
-                m1_real_we821_for_payload(payload)
-                    .and_then(|(owner_id, target_id)| read_m1_real_au_rows(&mut read, &stage, owner_id, target_id))
+            m1_real_we821_au: if enable_mu104 && payload == 0x0111 {
+                m1_real_we821_pairs_for_payload(payload)
+                    .into_iter()
+                    .filter_map(|(owner_id, target_id)| {
+                        read_m1_real_au_rows(&mut read, &stage, owner_id, target_id)
+                            .map(|(owner_rows, target_rows)| (owner_id, target_id, owner_rows, target_rows))
+                    })
+                    .collect()
             } else {
-                None
+                Vec::new()
             },
             #[cfg(feature = "slg-real")]
-            m1_real_mu104: None,
+            m1_real_we821: Vec::new(),
             #[cfg(feature = "slg-real")]
             m1_mu104_we821_on: enable_mu104,
             #[cfg(feature = "slg-real")]
@@ -3046,6 +3104,8 @@ impl SlgScene {
             m1_mu103_only_fixture: false,
             #[cfg(all(feature = "slg-real", test))]
             m1_mu104_only_fixture: false,
+            #[cfg(all(feature = "slg-real", test))]
+            m1_mu105_only_fixture: false,
         };
         let (aw_alive, ef_alive) = scene.living();
         let init = format!(
@@ -3270,10 +3330,10 @@ impl SlgScene {
         // 排在最后：顺序固定 MU101 → MU100 → MU102 → MU103。
         #[cfg(feature = "slg-real")]
         self.m1_real_mu103_step(dt);
-        // docs/282（`slg-real`）：MU104/WE821 第五实例（默认关的新开关；关 → 空操作）。
-        // 排在最后：顺序固定 MU101 → MU100 → MU102 → MU103 → MU104。
+        // docs/282/283（`slg-real`）：WE821 家族（MU104 第五实例、MU105 第六实例，共享默认关开关；
+        // 关 → 空操作）。排在最后：顺序固定 MU101 → MU100 → MU102 → MU103 → MU104 → MU105。
         #[cfg(feature = "slg-real")]
-        self.m1_real_mu104_step(dt);
+        self.m1_real_we821_step(dt);
         // docs/227（仅 debug-tools）：`--cam-script m2approach` 的单舰真实移动子集接管本局单位更新：
         // 只推进 MU101 的 489E50 任务 + 47DBB0/E0B0/E170 + 47EAA0→455C20 普通分支；其余单位保持静止，
         // 不走 M1 占位开火/伤害。默认局/其它脚本该字段恒 None → 下面的旧 M1 占位逻辑逐字不变。
@@ -3306,9 +3366,9 @@ impl SlgScene {
         // docs/281（默认关的新开关）：MU103 第四实例的真实 owner —— 占位不得再当攻击者。
         #[cfg(feature = "slg-real")]
         let m1_we810_owner = self.m1_real_mu103_owner_idx();
-        // docs/282（默认关的新开关）：MU104 第五实例的真实 owner —— 占位不得再当攻击者。
+        // docs/282/283（默认关的共享开关）：WE821 家族（MU104/MU105）已真实的 owner —— 占位不得再当攻击者。
         #[cfg(feature = "slg-real")]
-        let m1_we821_owner = self.m1_real_mu104_owner_idx();
+        let m1_we821_owners = self.m1_real_we821_owner_idxs();
         // docs/252（**仅 `--cam-script m2realjudgeloss`**，显式调试压制）：`n = 0` → 下面整段占位
         // （选敌 / 冷却 / 占位伤害 `ceil(max_hp/shots_to_kill)` / 击毁计数）一行都不跑 ⇒ 双方占位伤害
         // 恒 0，只留 MU101↔MU201 的真实子集。其它路线该标志恒 false → `n = units.len()`，逐字节不变。
@@ -3340,9 +3400,10 @@ impl SlgScene {
             if m1_we810_owner == Some(i) {
                 continue;
             }
-            // docs/282：MU104 第五实例的 owner 已真实化 → 占位不得对它结算（也不当攻击者）。
+            // docs/282/283：WE821 家族（MU104 第五实例 / MU105 第六实例）的 owner 已真实化
+            // → 占位不得对它结算（也不当攻击者）。
             #[cfg(feature = "slg-real")]
-            if m1_we821_owner == Some(i) {
+            if m1_we821_owners.contains(&i) {
                 continue;
             }
             // docs/254（默认可玩流程的唯一真实对）：
@@ -4034,6 +4095,7 @@ impl SlgScene {
             || self.m1_mu102_only_fixture
             || self.m1_mu103_only_fixture
             || self.m1_mu104_only_fixture
+            || self.m1_mu105_only_fixture
         {
             return;
         }
@@ -4196,7 +4258,11 @@ impl SlgScene {
     fn m1_real_mu100_route(&self) -> bool {
         // docs/280：**仅单测夹具**「只有 MU102 真实」：MU100 第二实例不建态（即使其开关开）。
         #[cfg(all(feature = "slg-real", test))]
-        if self.m1_mu102_only_fixture || self.m1_mu103_only_fixture || self.m1_mu104_only_fixture {
+        if self.m1_mu102_only_fixture
+            || self.m1_mu103_only_fixture
+            || self.m1_mu104_only_fixture
+            || self.m1_mu105_only_fixture
+        {
             return false;
         }
         if !self.m1_mu100_we100_on || self.m1_real_off || self.finished || self.last_code.is_some() {
@@ -4905,7 +4971,11 @@ impl SlgScene {
     fn m1_real_mu102_route(&self) -> bool {
         // docs/279：**仅单测夹具**「只有 MU100 真实」：MU102 第三实例不建态。
         #[cfg(all(feature = "slg-real", test))]
-        if self.m1_mu100_only_fixture || self.m1_mu103_only_fixture || self.m1_mu104_only_fixture {
+        if self.m1_mu100_only_fixture
+            || self.m1_mu103_only_fixture
+            || self.m1_mu104_only_fixture
+            || self.m1_mu105_only_fixture
+        {
             return false;
         }
         if !self.m1_mu102_we400_on || self.m1_real_off || self.finished || self.last_code.is_some() {
@@ -5611,7 +5681,11 @@ impl SlgScene {
     fn m1_real_mu103_route(&self) -> bool {
         // 仅单测夹具「只有 MU100 / 只有 MU102 真实」：MU103 第四实例不建态。
         #[cfg(all(feature = "slg-real", test))]
-        if self.m1_mu100_only_fixture || self.m1_mu102_only_fixture || self.m1_mu104_only_fixture {
+        if self.m1_mu100_only_fixture
+            || self.m1_mu102_only_fixture
+            || self.m1_mu104_only_fixture
+            || self.m1_mu105_only_fixture
+        {
             return false;
         }
         if !self.m1_mu103_we810_on || self.m1_real_off || self.finished || self.last_code.is_some() {
@@ -6350,16 +6424,26 @@ impl SlgScene {
     }
 
     // =====================================================================
-    // docs/282（Round128，`slg-real`）：MU104 / WE821 第五实例（默认关的新开关）
+    // docs/282（Round128）+ docs/283（Round129），`slg-real`：WE821 家族
+    //   MU104 第五实例 / MU105 第六实例 —— per-owner Vec + 共享开关 M1_ENABLE_MU104_WE821
     // =====================================================================
 
-    /// docs/282：第五实例是否可建态/可驱动。默认关（`m1_mu104_we821_on=false`）→ 恒 false。
+    /// docs/283：某个 WE821 owner 是否可建态/可驱动。共享开关默认关 → 恒 false。
     #[cfg(feature = "slg-real")]
-    fn m1_real_mu104_route(&self) -> bool {
-        // 仅单测夹具「只有 MU100 / MU102 / MU103 真实」：MU104 第五实例不建态。
+    fn m1_real_we821_route_for(&self, owner_id: &str) -> bool {
+        // 仅单测夹具「只有 MU100 / MU102 / MU103 真实」：WE821 家族不建态。
         #[cfg(all(feature = "slg-real", test))]
-        if self.m1_mu100_only_fixture || self.m1_mu102_only_fixture || self.m1_mu103_only_fixture {
-            return false;
+        {
+            if self.m1_mu100_only_fixture || self.m1_mu102_only_fixture || self.m1_mu103_only_fixture {
+                return false;
+            }
+            // 「只有 MU104 真实」/「只有 MU105 真实」夹具：只留各自那一个 owner（默认局两者恒 false）。
+            if self.m1_mu104_only_fixture && owner_id != "MU104" {
+                return false;
+            }
+            if self.m1_mu105_only_fixture && owner_id != "MU105" {
+                return false;
+            }
         }
         if !self.m1_mu104_we821_on || self.m1_real_off || self.finished || self.last_code.is_some() {
             return false;
@@ -6367,12 +6451,6 @@ impl SlgScene {
         if self.hud_hp_probe {
             return false;
         }
-        if m1_real_we821_for_payload(self.payload).is_none() {
-            return false;
-        }
-        let Some((owner_id, _)) = m1_real_we821_for_payload(self.payload) else {
-            return false;
-        };
         let Some(owner) = self.units.iter().find(|u| u.mu_id == owner_id && u.is_aw() && u.alive) else {
             return false;
         };
@@ -6392,32 +6470,55 @@ impl SlgScene {
         true
     }
 
-    /// docs/282：MU104 已建态时的 owner 下标（占位让位用）。默认关 → None。
+    /// docs/282/283：WE821 家族已建态的所有 owner 下标（占位让位用）。默认关 → 空表。
     #[cfg(feature = "slg-real")]
-    fn m1_real_mu104_owner_idx(&self) -> Option<usize> {
-        self.m1_real_mu104.as_ref().map(|s| s.owner_idx)
+    fn m1_real_we821_owner_idxs(&self) -> Vec<usize> {
+        self.m1_real_we821.iter().map(|s| s.owner_idx).collect()
     }
 
-    /// docs/282：每 tick 驱动 MU104 第五实例（`step_units` 在 `m1_real_mu103_step` 之后调用）。
-    /// 默认关 → 空操作。事件级日志：setup / state1 / 停进 / LAUNCH / HIT / EXPIRE / 击毁。
+    /// docs/282/283：每 tick 驱动 WE821 家族（`step_units` 在 `m1_real_mu103_step` 之后调用）。
+    /// 默认关 → 空操作。表顺序（MU104 → MU105）：各自惰性建态；同一 tick 内先驱动的 owner
+    /// 对共享 `units[MU201].hp` 的结算对后驱动的 owner 立即可见。
     #[cfg(feature = "slg-real")]
-    fn m1_real_mu104_step(&mut self, dt: f32) {
-        use super::r#move::{advance_motion_47eaa0, tick_489e50, MoveMode, MoveTarget, TaskAction};
-
-        if self.m1_real_mu104.is_none() && !self.m1_real_mu104_init() {
+    fn m1_real_we821_step(&mut self, dt: f32) {
+        let pairs = m1_real_we821_pairs_for_payload(self.payload);
+        for (owner_id, _) in pairs {
+            let already = self
+                .m1_real_we821
+                .iter()
+                .any(|s| self.units[s.owner_idx].mu_id == owner_id);
+            if !already {
+                self.m1_real_we821_init(owner_id);
+            }
+        }
+        if self.m1_real_we821.is_empty() {
             return;
         }
-        let Some(mut st) = self.m1_real_mu104.take() else {
-            return;
-        };
+        let mut pending = std::mem::take(&mut self.m1_real_we821);
+        let mut stepped = Vec::with_capacity(pending.len());
+        while !pending.is_empty() {
+            let st = pending.remove(0);
+            let st = self.m1_real_we821_step_one(st, dt);
+            stepped.push(st);
+        }
+        self.m1_real_we821 = stepped;
+    }
+
+    /// docs/282/283：驱动一个 WE821 owner（原 Round128 `m1_real_mu104_step` 主体，逐字保留语义；
+    /// 只有 owner 名字/自己的停点/日志标签按 per-owner 取）。
+    #[cfg(feature = "slg-real")]
+    fn m1_real_we821_step_one(&mut self, mut st: M1RealWe821Owner, dt: f32) -> M1RealWe821Owner {
+        use super::r#move::{advance_motion_47eaa0, tick_489e50, MoveMode, MoveTarget, TaskAction};
+
         if st.stopped {
             // 冻结的是位移，不是战斗：WE821 火控/在飞导弹照旧每 tick 驱动。
             self.m1_real_drive_we821(&mut st, dt);
-            self.m1_real_mu104 = Some(st);
-            return;
+            return st;
         }
         let owner_id = self.units[st.owner_idx].mu_id.clone();
         let target_id = self.units[st.target_idx].mu_id.clone();
+        let label = m1_real_we821_label(&owner_id);
+        let standoff = m1_real_standoff_for_owner(&owner_id).unwrap_or(M1_REAL_MU104_STANDOFF);
         let owner_alive = self.units[st.owner_idx].alive;
         let target_alive = self.units[st.target_idx].alive;
         let dist = super::r#move::len3([
@@ -6430,7 +6531,7 @@ impl SlgScene {
             st.stopped_at = Some((self.frame, dist));
             let line = if target_alive {
                 format!(
-                    "[SLG-WE821 t={:.2}s f={}] {owner_id} 已阵亡 → 停止接近（MU104 第五实例失效；在飞 WE821 导弹仍按真实规则推进）",
+                    "[SLG-WE821 t={:.2}s f={}] {owner_id} 已阵亡 → 停止接近（{label}失效；在飞 WE821 导弹仍按真实规则推进）",
                     self.battle_elapsed, self.frame
                 )
             } else {
@@ -6442,13 +6543,12 @@ impl SlgScene {
             println!("{line}");
             self.push_log(line);
             self.m1_real_drive_we821(&mut st, dt);
-            self.m1_real_mu104 = Some(st);
-            return;
+            return st;
         }
-        // docs/282：**per-unit 停点** —— MU104 用 `dist <= 3800`（我方设计值，WE821 射程
+        // docs/282/283：**per-unit 停点** —— MU104/MU105 都用 `dist <= 3800`（我方设计值，WE821 射程
         // [2000,4000] 内，`< far=4000` 且 `> near=500`），**不调用** `m1_real_beam_gate` /
-        // `step_beam_unit`（MU104 是 UN1520，不是 0x1002 类）。
-        if dist <= M1_REAL_MU104_STANDOFF {
+        // `step_beam_unit`（UN1520，不是 0x1002 类）。
+        if dist <= standoff {
             st.stopped = true;
             st.stopped_at = Some((self.frame, dist));
             let inst = self
@@ -6459,11 +6559,11 @@ impl SlgScene {
                 .unwrap_or_else(|| "无 3D".to_string());
             let line = format!(
                 "[SLG-WE821 t={:.2}s f={}] {owner_id} 已推进到自己的停点 {:.0}（WE821 射程 [2000,4000] 内；**我方接近步设计值，非原版数值**）：\
-                 d={:.1}；规则层 P=({:.1},{:.1},{:.1})，3D 实例 P={inst}（同步）→ **停止推进并冻结位姿**（不调用 m1_real_beam_gate / step_beam_unit：MU104 是 UN1520，不是 0x1002 类）；\
+                 d={:.1}；规则层 P=({:.1},{:.1},{:.1})，3D 实例 P={inst}（同步）→ **停止推进并冻结位姿**（不调用 m1_real_beam_gate / step_beam_unit：{owner_id} 是 UN1520，不是 0x1002 类）；\
                  后续每 tick 仍由真实 WE821 火控（ProfileFireControl，state1 已交接）判定开火/制导弹体飞行命中",
                 self.battle_elapsed,
                 self.frame,
-                M1_REAL_MU104_STANDOFF,
+                standoff,
                 dist,
                 st.unit.pos[0],
                 st.unit.pos[1],
@@ -6472,8 +6572,7 @@ impl SlgScene {
             println!("{line}");
             self.push_log(line);
             self.m1_real_drive_we821(&mut st, dt);
-            self.m1_real_mu104 = Some(st);
-            return;
+            return st;
         }
         // 真实 489E50 一帧（UN1520 的 far=4000/near=500/A=40 真值）+ 47EAA0 宏观步。
         let target = MoveTarget {
@@ -6497,7 +6596,7 @@ impl SlgScene {
             let line = format!(
                 "[SLG-WE821 t={:.2}s f={}] {owner_id} 进入 state1（489E50 TRANSITION / Spare；dist {:.1} < far=4000，UN1520 真表）：\
                  由 state1 交接 WE821 火控（aw_state=1）；继续接近到停点 {:.0}",
-                self.battle_elapsed, self.frame, dist, M1_REAL_MU104_STANDOFF
+                self.battle_elapsed, self.frame, dist, standoff
             );
             println!("{line}");
             self.push_log(line);
@@ -6524,22 +6623,36 @@ impl SlgScene {
             let _ = r3d.debug_set_unit_world(&owner_id, st.unit.rot, st.unit.pos);
         }
         self.m1_real_drive_we821(&mut st, dt);
-        self.m1_real_mu104 = Some(st);
+        st
     }
 
-    /// docs/282：一次性建立 MU104 第五实例（真实 UN1520 机动 + 坐标桥 + WE821 运行态）。
+    /// docs/282/283：一次性建立一个 WE821 owner 实例（真实 UN1520 机动 + 坐标桥 + WE821 运行态）。
+    /// `owner_id_wanted` = 表 [`M1_REAL_WE821_PAIRS`] 里的 owner 名（MU104 第五实例 / MU105 第六实例）；
+    /// 已建过 → true（幂等）。
     #[cfg(feature = "slg-real")]
-    fn m1_real_mu104_init(&mut self) -> bool {
-        if self.m1_real_mu104.is_some() {
+    fn m1_real_we821_init(&mut self, owner_id_wanted: &str) -> bool {
+        if self
+            .m1_real_we821
+            .iter()
+            .any(|s| self.units[s.owner_idx].mu_id == owner_id_wanted)
+        {
             return true;
         }
-        if !self.m1_real_mu104_route() {
+        if !self.m1_real_we821_route_for(owner_id_wanted) {
             return false;
         }
-        let Some((owner_id, target_id)) = m1_real_we821_for_payload(self.payload) else {
+        let Some((owner_id, target_id)) = m1_real_we821_pairs_for_payload(self.payload)
+            .into_iter()
+            .find(|(owner, _)| *owner == owner_id_wanted)
+        else {
             return false;
         };
-        let Some((owner_rows, target_rows)) = self.m1_real_mu104_au else {
+        let Some((_, _, owner_rows, target_rows)) = self
+            .m1_real_we821_au
+            .iter()
+            .find(|(owner, _, _, _)| *owner == owner_id)
+            .copied()
+        else {
             return false;
         };
         let Some(owner_idx) = self
@@ -6581,7 +6694,7 @@ impl SlgScene {
             m.matrix[14] = target_pos[2];
             m.matrix[15] = 1.0;
         }
-        // ---- 坐标桥（只做一次）：MU104 规则层 pos/matrix → au 帧 FRIENDLY02，3D 实例同点 ----
+        // ---- 坐标桥（每个 owner 只做一次）：规则层 pos/matrix → 自己的 au 帧（MU104=FRIENDLY02 / MU105=FRIENDLY03），3D 实例同点 ----
         {
             let m = &mut self.units[owner_idx];
             m.pos = unit.pos;
@@ -6602,14 +6715,16 @@ impl SlgScene {
         }
         let weapon = self.m1_real_build_we821(owner_idx, target_idx, owner_id, target_id);
         let spec = unit.spec;
+        let label = m1_real_we821_label(owner_id);
+        let standoff = m1_real_standoff_for_owner(owner_id).unwrap_or(M1_REAL_MU104_STANDOFF);
         let line = format!(
-            "[SLG-WE821] setup（MU104 第五实例；默认关开关 M1_ENABLE_MU104_WE821 仅由测试夹具打开）：{owner_id}→{target_id}｜\
+            "[SLG-WE821] setup（{label}；默认关开关 M1_ENABLE_MU104_WE821 仅由测试夹具打开）：{owner_id}→{target_id}｜\
              真实 UN1520 机动表 #110..#134：normal {:.0}..{:.0}（ω {:.0}°→{:.0}°）/ spare {:.0}..{:.0}（ω {:.0}°→{:.0}°）/ \
              A={:.0} / fuel_per_1000={} / far={:.0} / near={:.0} / type_1000=true｜\
              坐标桥：{owner_id} au=({:.1},{:.1},{:.1}) → {target_id} au=({:.1},{:.1},{:.1})，初始距离 {:.3}｜\
              停点 {:.0}（**我方接近步设计值，非原版数值**；WE821 射程 [2000,4000] 内，< far=4000）｜\
              占位让位：{owner_id} 不再作为占位攻击者；{target_id} 仍只由真实规则结算（共享同一份 HP 账）｜\
-             **不调用** m1_real_beam_gate / step_beam_unit（MU104 是 UN1520，不是 0x1002 类）｜\
+             **不调用** m1_real_beam_gate / step_beam_unit（{owner_id} 是 UN1520，不是 0x1002 类）｜\
              owner_type=0x1500（PI1500） / special_weapon64=false / owner_rng_threshold_sum 取 CombatStats（零成长 0.10 < 1.0 → E+68/E+72 非确定，按既有 1/1 替代分支）｜\
              日志为事件级（setup / state1 / 停进 / 每发 LAUNCH / 每发 HIT / EXPIRE / 击毁），无逐帧/逐候选/周期汇总",
             spec.s_min_normal,
@@ -6631,11 +6746,11 @@ impl SlgScene {
             target_pos[1],
             target_pos[2],
             initial_dist,
-            M1_REAL_MU104_STANDOFF,
+            standoff,
         );
         println!("{line}");
         self.push_log(line);
-        self.m1_real_mu104 = Some(M1RealMu104 {
+        self.m1_real_we821.push(M1RealWe821Owner {
             owner_idx,
             target_idx,
             unit,
@@ -6668,13 +6783,15 @@ impl SlgScene {
             class_selector_bit, class_selector_for_code, ProfileFireControl, SkeletonFrames, WE821,
             WE821_CLASS_MASK, WE821_MUZZLE_FRAMES, WE821_SLOT, WE821_TURRET_FRAME, WE821_UNIT_SKELETON,
         };
+        let ordinal = m1_real_we821_ordinal(owner_id);
+        let label = m1_real_we821_label(owner_id);
         let Some(sb) = self
             .real3d
             .as_ref()
             .and_then(|r| r.debug_unit_bounding_sphere(target_id))
         else {
             let line = format!(
-                "[SLG-WE821] 未启用（默认局 MU104 第五实例）：取不到 {target_id} 真实模型包围球 → {owner_id} 的 WE821 不开火（不压任何数值）"
+                "[SLG-WE821] 未启用（默认局 {label}）：取不到 {target_id} 真实模型包围球 → {owner_id} 的 WE821 不开火（不压任何数值）"
             );
             println!("{line}");
             self.push_log(line);
@@ -6685,7 +6802,7 @@ impl SlgScene {
             self.units[target_idx].combat.clone(),
         ) else {
             let line = format!(
-                "[SLG-WE821] 未启用（默认局 MU104 第五实例）：{owner_id}/{target_id} 的 CombatStats 不可用（机师系数缺失）→ WE821 不开火（不压任何数值）"
+                "[SLG-WE821] 未启用（默认局 {label}）：{owner_id}/{target_id} 的 CombatStats 不可用（机师系数缺失）→ WE821 不开火（不压任何数值）"
             );
             println!("{line}");
             self.push_log(line);
@@ -6694,7 +6811,7 @@ impl SlgScene {
         let target_class = self.units[target_idx].class_code.clone();
         let Some(target_class_selector) = class_selector_for_code(&target_class) else {
             let line = format!(
-                "[SLG-WE821] 未启用（默认局 MU104 第五实例）：目标类码 {target_class:?} 不在选择表映射（CL11/CL12/CL13）→ WE821 不开火"
+                "[SLG-WE821] 未启用（默认局 {label}）：目标类码 {target_class:?} 不在选择表映射（CL11/CL12/CL13）→ WE821 不开火"
             );
             println!("{line}");
             self.push_log(line);
@@ -6703,7 +6820,7 @@ impl SlgScene {
         let bit = class_selector_bit(target_class_selector);
         if (bit & WE821_CLASS_MASK) == 0 {
             let line = format!(
-                "[SLG-WE821] 未启用（默认局 MU104 第五实例）：目标 {target_class}→选择表索引 {target_class_selector}→位值 {bit} 与 WE821 mask 0x{WE821_CLASS_MASK:X} 不匹配 → WE821 不开火"
+                "[SLG-WE821] 未启用（默认局 {label}）：目标 {target_class}→选择表索引 {target_class_selector}→位值 {bit} 与 WE821 mask 0x{WE821_CLASS_MASK:X} 不匹配 → WE821 不开火"
             );
             println!("{line}");
             self.push_log(line);
@@ -6716,7 +6833,7 @@ impl SlgScene {
             Ok(s) => s,
             Err(e) => {
                 let line = format!(
-                    "[SLG-WE821] 未启用（默认局 MU104 第五实例）：{e} → {owner_id} 的 WE821 不开火（不压任何数值）"
+                    "[SLG-WE821] 未启用（默认局 {label}）：{e} → {owner_id} 的 WE821 不开火（不压任何数值）"
                 );
                 println!("{line}");
                 self.push_log(line);
@@ -6730,7 +6847,7 @@ impl SlgScene {
         ] {
             if skeleton.get(name).is_none() {
                 let line = format!(
-                    "[SLG-WE821] 未启用（默认局 MU104 第五实例）：{WE821_UNIT_SKELETON} 缺少命名帧 {name} → WE821 不开火（不压任何数值）"
+                    "[SLG-WE821] 未启用（默认局 {label}）：{WE821_UNIT_SKELETON} 缺少命名帧 {name} → WE821 不开火（不压任何数值）"
                 );
                 println!("{line}");
                 self.push_log(line);
@@ -6762,7 +6879,7 @@ impl SlgScene {
         let tgt_hp = self.units[target_idx].hp;
         let tgt_max = self.units[target_idx].max_hp;
         let line = format!(
-            "[SLG-WE821] setup（默认可玩流程第五实例；默认关开关仅由测试夹具打开）：{owner_id} 槽0 真实 WE821「反舰导弹」→ {target_id}｜\
+            "[SLG-WE821] setup（默认可玩流程{ordinal}；默认关开关仅由测试夹具打开）：{owner_id} 槽0 真实 WE821「反舰导弹」→ {target_id}｜\
              真实骨架 {WE821_UNIT_SKELETON}（{} 命名帧；turret={WE821_TURRET_FRAME}、muzzles={}/{} 均在）｜\
              真实 Wepon1.idx WE821：{} 管 / 错峰 +52={:.2}s / cooldown +168={:.2}s / power +172={:.0} / fuel +180={} / speed +184={:.0} / \
              lead_max +216={:.1}s / tol +152={:.0}° / spread +156={:.0}° / range [{:.0},{:.0}] / mask 0x{:X} / turn +188={:.0}°/s｜\
@@ -6832,7 +6949,7 @@ impl SlgScene {
     /// 炮塔全 0 → `slew_turret_479560` 立即返回，不转）；每个 `fired` 候选 →
     /// `We821Missiles::spawn_from_candidate(..., &WE821, ...)`（真实 WE821 profile 事件 → 制导弹体）。
     #[cfg(feature = "slg-real")]
-    fn m1_real_drive_we821(&mut self, st: &mut M1RealMu104, dt: f32) {
+    fn m1_real_drive_we821(&mut self, st: &mut M1RealWe821Owner, dt: f32) {
         let Some(mut w) = st.weapon.take() else {
             return;
         };
@@ -6970,7 +7087,8 @@ impl SlgScene {
         if state != 0 && target_alive {
             use super::weapon::{
                 frame_pose, mat4_mul, ProfileTickInputs, WeaponTarget, OWNER_TYPE_MU104,
-                WE821, WE821_MUZZLE_FRAMES, WE821_TURRET_FRAME, WE821_UNIT_SKELETON,
+                OWNER_TYPE_MU105, WE821, WE821_MUZZLE_FRAMES, WE821_TURRET_FRAME,
+                WE821_UNIT_SKELETON,
             };
             let Some(src) = self.units[owner_idx].combat.as_ref().map(|oc| {
                 super::weapon_shot::We200SourceCoeffs {
@@ -7014,8 +7132,8 @@ impl SlgScene {
                     class_selector: w.target_class_selector,
                     target_1192_positive: target_alive,
                 },
-                // docs/277 §1.3：MU104/MU105 = PI1500 → unit+432 = 0x1500（活目标照常放行）。
-                owner_type: OWNER_TYPE_MU104,
+                // docs/277 §1.3 / docs/283：MU104 与 MU105 = PI1500 → unit+432 = 0x1500（同一值，活目标照常放行）。
+                owner_type: if owner_id == "MU105" { OWNER_TYPE_MU105 } else { OWNER_TYPE_MU104 },
                 paused_448: false,
                 paused_452: false,
                 special_weapon64: false, // WE821 +64=0x821 != ctx+24=0x104
@@ -7088,7 +7206,7 @@ impl SlgScene {
                 let msg = format!(
                     "[SLG-WE821 t={:.2}s f={} state={} LAUNCH] shot={id} slot={} barrel={} bornFrame={} muzzleFrameId={} | θ={:.4}°（tol +152={:.1}°）/ range={:.2}（turret→target；WE821 [{:.0},{:.0}] 含端点）/ aim=({:.3},{:.3},{:.3}) / muzzlePos=({:.3},{:.3},{:.3}) dir=({:.4},{:.4},{:.4}) up=({:.3},{:.3},{:.3}) | \
                      E+0={} E+8={:.0} E+16={} E+20={:.0} E+48={:.1} E+68={} E+72={} | 4751E0：raw={raw:.4} → dmg={dmg}（同一个 raw_4751e0_with/damage_4751e0_int；1/1 替代分支）| \
-                     fuel {}→{}（WE821 +180=1/发）cooldown→{:.2} | owner_type=0x1500 / special_weapon64=false / rng_threshold_sum={rng_sum:.2}（< 1.0 → E+68/E+72 非确定；rng_substituted={}，不声称原版必然 1/1）| 真实骨架 {WE821_UNIT_SKELETON} 帧 × MU104 世界矩阵｜\
+                     fuel {}→{}（WE821 +180=1/发）cooldown→{:.2} | owner_type=0x1500 / special_weapon64=false / rng_threshold_sum={rng_sum:.2}（< 1.0 → E+68/E+72 非确定；rng_substituted={}，不声称原版必然 1/1）| 真实骨架 {WE821_UNIT_SKELETON} 帧 × {owner_id} 世界矩阵｜\
                      生成制导弹体 We821Missile（非 748B CShot）：初速 300、限速 [300,600]、±100/s、最大转向 20°/s、前 2/3 寿命≈13.333s 制导、20s 寿命；offsetLocal=({:.4},{:.4},{:.4})（|offset|≤0.5R={:.4}，确定性替身，非原版随机表）；出生 age=0 pos=muzzlePos 本 tick 不前进",
                     self.battle_elapsed,
                     frame,
@@ -8002,12 +8120,16 @@ impl SlgScene {
         })
     }
 
-    /// docs/282：**仅单测/诊断** —— MU104 第五实例的只读快照（`None` = 未建态 / 默认关）。
+    /// docs/282/283：**仅单测/诊断** —— 指定 WE821 owner（"MU104" / "MU105"）的只读快照
+    /// （`None` = 该 owner 未建态 / 默认关）。
     #[cfg(feature = "slg-real")]
-    pub fn m1_real_mu104_snapshot(&self) -> Option<M1RealMu104Snapshot> {
-        let st = self.m1_real_mu104.as_ref()?;
+    pub fn m1_real_we821_owner_snapshot(&self, owner_id: &str) -> Option<M1RealWe821OwnerSnapshot> {
+        let st = self
+            .m1_real_we821
+            .iter()
+            .find(|s| self.units[s.owner_idx].mu_id == owner_id)?;
         let a = self.units[st.owner_idx].pos;
-        Some(M1RealMu104Snapshot {
+        Some(M1RealWe821OwnerSnapshot {
             owner_idx: st.owner_idx,
             target_idx: st.target_idx,
             frames: st.frames,
@@ -8026,10 +8148,25 @@ impl SlgScene {
         })
     }
 
-    /// docs/282：**仅单测/诊断** —— WE821 运行态累计统计（`None` = 未建态 / 默认关）。
+    /// docs/282：MU104 第五实例只读快照（= `m1_real_we821_owner_snapshot("MU104")`；Round128 接口保持）。
     #[cfg(feature = "slg-real")]
-    pub fn m1_real_we821_stats(&self) -> Option<M1RealWe821Snapshot> {
-        let st = self.m1_real_mu104.as_ref()?;
+    pub fn m1_real_mu104_snapshot(&self) -> Option<M1RealWe821OwnerSnapshot> {
+        self.m1_real_we821_owner_snapshot("MU104")
+    }
+
+    /// docs/283：MU105 第六实例只读快照（= `m1_real_we821_owner_snapshot("MU105")`）。
+    #[cfg(feature = "slg-real")]
+    pub fn m1_real_mu105_snapshot(&self) -> Option<M1RealWe821OwnerSnapshot> {
+        self.m1_real_we821_owner_snapshot("MU105")
+    }
+
+    /// docs/282/283：**仅单测/诊断** —— 指定 WE821 owner 的运行态累计统计（`None` = 未建态 / 默认关）。
+    #[cfg(feature = "slg-real")]
+    pub fn m1_real_we821_stats_for_owner(&self, owner_id: &str) -> Option<M1RealWe821Snapshot> {
+        let st = self
+            .m1_real_we821
+            .iter()
+            .find(|s| self.units[s.owner_idx].mu_id == owner_id)?;
         let w = st.weapon.as_ref()?;
         Some(M1RealWe821Snapshot {
             stats: w.stats.clone(),
@@ -8084,6 +8221,18 @@ impl SlgScene {
         })
     }
 
+    /// docs/282：MU104 第五实例的 WE821 运行态累计统计（Round128 接口保持）。
+    #[cfg(feature = "slg-real")]
+    pub fn m1_real_we821_stats(&self) -> Option<M1RealWe821Snapshot> {
+        self.m1_real_we821_stats_for_owner("MU104")
+    }
+
+    /// docs/283：MU105 第六实例的 WE821 运行态累计统计。
+    #[cfg(feature = "slg-real")]
+    pub fn m1_real_we821_stats_mu105(&self) -> Option<M1RealWe821Snapshot> {
+        self.m1_real_we821_stats_for_owner("MU105")
+    }
+
     /// docs/254（`slg-real`）：默认居里真实对是否已接通（HUD 护栏标签/日志口径用）。
     pub fn m1_real_pair_active(&self) -> bool {
         #[cfg(feature = "slg-real")]
@@ -8105,7 +8254,7 @@ impl SlgScene {
         self.m1_real_mu100 = None;
         self.m1_real_mu102 = None;
         self.m1_real_mu103 = None;
-        self.m1_real_mu104 = None;
+        self.m1_real_we821.clear();
     }
 
     /// docs/279：**仅单测夹具** —— 「只有 MU100 真实」的长计时线：关闭主实例（MU101）并压制
@@ -8117,7 +8266,7 @@ impl SlgScene {
         self.m1_real = None;
         self.m1_real_mu102 = None;
         self.m1_real_mu103 = None;
-        self.m1_real_mu104 = None;
+        self.m1_real_we821.clear();
     }
 
     /// docs/279：**仅单测**的夹具开关 —— 打开/关闭 MU100/WE100 第二实例（默认 false）。
@@ -8146,7 +8295,7 @@ impl SlgScene {
         self.m1_real = None;
         self.m1_real_mu100 = None;
         self.m1_real_mu103 = None;
-        self.m1_real_mu104 = None;
+        self.m1_real_we821.clear();
     }
 
     /// docs/280：**仅单测**的夹具开关 —— 打开/关闭 MU102/WE400 第三实例（默认 false）。
@@ -8178,7 +8327,7 @@ impl SlgScene {
         self.m1_real = None;
         self.m1_real_mu100 = None;
         self.m1_real_mu102 = None;
-        self.m1_real_mu104 = None;
+        self.m1_real_we821.clear();
     }
 
     /// docs/281：**仅单测**的夹具开关 —— 打开/关闭 MU103/WE810 第四实例（默认 false）。
@@ -8202,6 +8351,7 @@ impl SlgScene {
     /// docs/282：**仅单测夹具** —— 「只有 MU104 真实」的长计时线：关闭主实例（MU101）与
     /// MU100/MU102/MU103 实例（若开关也开）并压制全部 M1 占位伤害，只留 MU104 第五实例的
     /// 真实接近 + WE821 火控/制导弹体。默认局没有任何入口能置位（`m1_mu104_only_fixture` 恒 false）。
+    /// docs/283：本夹具只放行 WE821 家族里的 MU104（`m1_mu104_only_fixture` → route 对 MU105 返回 false）。
     #[cfg(all(feature = "slg-real", test))]
     pub(crate) fn enable_m1_mu104_only_fixture_for_test(&mut self) {
         self.m1_mu104_only_fixture = true;
@@ -8209,20 +8359,45 @@ impl SlgScene {
         self.m1_real_mu100 = None;
         self.m1_real_mu102 = None;
         self.m1_real_mu103 = None;
+        self.m1_real_we821.clear();
     }
 
-    /// docs/282：**仅单测**的夹具开关 —— 打开/关闭 MU104/WE821 第五实例（默认 false）。
-    /// 生产路径没有任何入口能改 `m1_mu104_we821_on`；默认局恒 = 编译期常量 `false`。
+    /// docs/283：**仅单测夹具** —— 「只有 MU105 真实」的长计时线：关闭主实例（MU101）与
+    /// MU100/MU102/MU103 实例，并只让 WE821 家族里的 MU105 第六实例建态（MU104 不建），
+    /// 压制全部 M1 占位伤害。默认局没有任何入口能置位（`m1_mu105_only_fixture` 恒 false）。
+    #[cfg(all(feature = "slg-real", test))]
+    pub(crate) fn enable_m1_mu105_only_fixture_for_test(&mut self) {
+        self.m1_mu105_only_fixture = true;
+        self.m1_real = None;
+        self.m1_real_mu100 = None;
+        self.m1_real_mu102 = None;
+        self.m1_real_mu103 = None;
+        self.m1_real_we821.clear();
+    }
+
+    /// docs/282/283：**仅单测**的夹具开关 —— 打开/关闭 WE821 家族（MU104 第五实例 + MU105 第六实例）
+    /// 的共享运行态开关（默认 false）。生产路径没有任何入口能改 `m1_mu104_we821_on`；默认局恒 =
+    /// 编译期常量 `false`。
     #[cfg(all(feature = "slg-real", test))]
     pub(crate) fn force_m1_mu104_we821_for_test(&mut self, on: bool) {
         self.m1_mu104_we821_on = on;
     }
 
-    /// docs/282：**仅单测夹具** —— 用“第五实例开关已打开”构造真实场景（等价于编译期把
-    /// `M1_ENABLE_MU104_WE821` 置 true：会多读 `FRIENDLY02`/`ENEMY01` 的 au 帧）。生产路径没有
-    /// 这个入口；默认 `SlgScene::start` 仍走 `M1_ENABLE_MU104_WE821=false`。
+    /// docs/282/283：**仅单测夹具** —— 用“WE821 家族共享开关已打开”构造真实场景（等价于编译期把
+    /// `M1_ENABLE_MU104_WE821` 置 true：会多读 `FRIENDLY02`/`FRIENDLY03`/`ENEMY01` 的 au 帧）。
+    /// 生产路径没有这个入口；默认 `SlgScene::start` 仍走 `M1_ENABLE_MU104_WE821=false`。
     #[cfg(all(feature = "slg-real", test))]
     pub(crate) fn start_mu104_we821_for_test<F>(payload: u16, read: F) -> Result<Self, String>
+    where
+        F: FnMut(&str) -> Result<Vec<u8>, String>,
+    {
+        Self::start_with_opts(payload, read, false, false, false, true)
+    }
+
+    /// docs/283：**仅单测夹具** —— 与 [`SlgScene::start_mu104_we821_for_test`] 同一个共享开关
+    /// （`M1_ENABLE_MU104_WE821`）构造真实场景；别名只为验收 MU105 第六实例时语义清晰。
+    #[cfg(all(feature = "slg-real", test))]
+    pub(crate) fn start_mu105_we821_for_test<F>(payload: u16, read: F) -> Result<Self, String>
     where
         F: FnMut(&str) -> Result<Vec<u8>, String>,
     {
@@ -8660,6 +8835,7 @@ impl SlgScene {
             || self.m1_mu102_only_fixture
             || self.m1_mu103_only_fixture
             || self.m1_mu104_only_fixture
+            || self.m1_mu105_only_fixture
         {
             return true;
         }
@@ -14986,10 +15162,11 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                 }
             }
         }
-        // docs/282（默认关的新开关）：MU104 第五实例的目标同样**显式钉死** MU104→MU201。
+        // docs/282/283（默认关的共享开关）：WE821 家族（MU104 第五实例 / MU105 第六实例）的目标同样
+        // **显式钉死** → MU201（表 [`M1_REAL_WE821_PAIRS`] 的每一行各自钉）。
         #[cfg(feature = "slg-real")]
         if self.m1_mu104_we821_on {
-            if let Some((owner_id, target_id)) = m1_real_we821_for_payload(self.payload) {
+            for (owner_id, target_id) in m1_real_we821_pairs_for_payload(self.payload) {
                 let target = self
                     .units
                     .iter()

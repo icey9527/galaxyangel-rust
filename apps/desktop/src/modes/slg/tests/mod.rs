@@ -7439,7 +7439,9 @@ fn m1_mu102_we400_switch_off_is_default_off_and_placeholder_still_attacks() {
     assert_eq!(super::scene::m1_real_standoff_for_owner("MU103"), Some(3800.0), "MU103 已接（docs/281）停点 3800");
     // docs/282：Round128 把 MU104 接成第五实例 → 它现在有自己的停点 3800；表外 owner 仍 None。
     assert_eq!(super::scene::m1_real_standoff_for_owner("MU104"), Some(3800.0), "MU104 已接（docs/282）停点 3800");
-    assert_eq!(super::scene::m1_real_standoff_for_owner("MU105"), None, "未接的 owner 无停点");
+    // docs/283：Round129 把同型 MU105（同 UN1520 槽0 WE821）接成第六实例 → 同样有自己的停点 3800；表外 owner 仍 None。
+    assert_eq!(super::scene::m1_real_standoff_for_owner("MU105"), Some(3800.0), "MU105 已接（docs/283）停点 3800");
+    assert_eq!(super::scene::m1_real_standoff_for_owner("MU106"), None, "表外 owner 无停点");
     assert_eq!(super::scene::M1_REAL_WE400_PAIRS, &[(0x0111u16, "MU102", "MU201")], "第三实例表只有 0111→MU102→MU201");
     assert_eq!(super::scene::m1_real_we400_for_payload(0x0111), Some(("MU102", "MU201")));
     assert_eq!(super::scene::m1_real_we400_for_payload(0x0121), None, "0121 不开第三实例");
@@ -7838,7 +7840,9 @@ fn m1_mu103_we810_switch_off_is_default_off_and_placeholder_still_attacks() {
     assert_eq!(super::scene::m1_real_standoff_for_owner("MU101"), Some(2500.0), "MU101 停点 2500（旧路径不变）");
     // docs/282：Round128 把 MU104 接成第五实例 → 它现在有自己的停点 3800；表外 owner 仍 None。
     assert_eq!(super::scene::m1_real_standoff_for_owner("MU104"), Some(3800.0), "MU104 已接（docs/282）停点 3800");
-    assert_eq!(super::scene::m1_real_standoff_for_owner("MU105"), None, "未接的 owner 无停点");
+    // docs/283：Round129 把同型 MU105 接成第六实例 → 同样有自己的停点 3800；表外 owner 仍 None。
+    assert_eq!(super::scene::m1_real_standoff_for_owner("MU105"), Some(3800.0), "MU105 已接（docs/283）停点 3800");
+    assert_eq!(super::scene::m1_real_standoff_for_owner("MU106"), None, "表外 owner 无停点");
     assert_eq!(super::scene::M1_REAL_WE810_PAIRS, &[(0x0111u16, "MU103", "MU201")], "第四实例表只有 0111→MU103→MU201");
     assert_eq!(super::scene::m1_real_we810_for_payload(0x0111), Some(("MU103", "MU201")));
     assert_eq!(super::scene::m1_real_we810_for_payload(0x0121), None, "0121 不开第四实例");
@@ -8357,15 +8361,28 @@ fn m1_mu104_we821_switch_off_is_default_off_and_placeholder_still_attacks() {
     assert_eq!(super::scene::m1_real_standoff_for_owner("MU102"), Some(3800.0), "MU102 停点 3800（Round126 不变）");
     assert_eq!(super::scene::m1_real_standoff_for_owner("MU100"), Some(1800.0), "MU100 停点 1800（Round125 不变）");
     assert_eq!(super::scene::m1_real_standoff_for_owner("MU101"), Some(2500.0), "MU101 停点 2500（旧路径不变）");
-    assert_eq!(super::scene::m1_real_standoff_for_owner("MU105"), None, "未接的 owner 无停点");
-    assert_eq!(super::scene::M1_REAL_WE821_PAIRS, &[(0x0111u16, "MU104", "MU201")], "第五实例表只有 0111→MU104→MU201");
-    assert_eq!(super::scene::m1_real_we821_for_payload(0x0111), Some(("MU104", "MU201")));
+    // docs/283：Round129 把同型 MU105 接成第六实例（同一共享开关）→ MU105 现在也有停点 3800；表外 owner 仍 None。
+    assert_eq!(super::scene::m1_real_standoff_for_owner("MU105"), Some(3800.0), "MU105 已接（docs/283）停点 3800");
+    assert_eq!(super::scene::m1_real_standoff_for_owner("MU106"), None, "表外 owner 无停点");
+    assert_eq!(
+        super::scene::M1_REAL_WE821_PAIRS,
+        &[(0x0111u16, "MU104", "MU201"), (0x0111u16, "MU105", "MU201")],
+        "WE821 家族表 = 0111→MU104→MU201 与 0111→MU105→MU201（共享开关）"
+    );
+    assert_eq!(super::scene::m1_real_we821_for_payload(0x0111), Some(("MU104", "MU201")), "for_payload 保持返回表的第一行（MU104；Round128 接口）");
+    assert_eq!(
+        super::scene::m1_real_we821_pairs_for_payload(0x0111),
+        vec![("MU104", "MU201"), ("MU105", "MU201")],
+        "多 owner 查询返回整张表（表顺序 MU104 → MU105）"
+    );
     assert_eq!(super::scene::m1_real_we821_for_payload(0x0121), None, "0121 不开第五实例");
     let pos_before = off.unit("MU104").unwrap().pos;
     let matrix_before = off.unit("MU104").unwrap().matrix;
     off.issue_all_attack();
     off.tick(1.0 / 60.0);
     assert!(off.m1_real_mu104_snapshot().is_none(), "默认关：MU104 不得建态");
+    assert!(off.m1_real_mu105_snapshot().is_none(), "默认关：MU105 第六实例也不得建态");
+    assert!(off.m1_real_we821_stats_mu105().is_none(), "默认关：MU105 的 WE821 运行态不得建态");
     assert!(off.m1_real_we821_stats().is_none(), "默认关：WE821 不得建态");
     assert!(off.m1_real_mu103_snapshot().is_none(), "默认关：MU103 第四实例也不得建态");
     assert!(off.m1_real_mu102_snapshot().is_none(), "默认关：MU102 第三实例也不得建态");
@@ -8820,5 +8837,441 @@ fn m1_mu104_we821_switch_on_default_rules_owner_sunk_at_f158_so_switch_stays_off
     assert!(
         scene.m1_real_mu103_snapshot().is_none(),
         "MU103 第四实例开关仍 false → 不建态（开关互不串开）"
+    );
+}
+
+/// docs/283：MU105 / WE821 第六实例的**垂直验收夹具**（共享开关 `M1_ENABLE_MU104_WE821` 只由测试夹具打开）。
+/// 与 Round128 的 MU104 第五实例验收同型：`start_mu105_we821_for_test`（共享开关开，多读
+/// `FRIENDLY02`/`FRIENDLY03`/`ENEMY01` au 帧）+ `enable_m1_mu105_only_fixture_for_test`（关掉 MU101 主实例、
+/// MU100/MU102/MU103 实例与同族的 MU104，压制全部 M1 占位伤害，只留 MU105 第六实例的真实
+/// 489E50（UN1520 真表）接近 + WE821 火控/`We821Missiles` 制导弹体；**不改任何数值**）。
+#[test]
+#[cfg(feature = "slg-real")]
+fn m1_mu105_we821_sixth_instance_vertical_slice() {
+    let Some(assets) = open_assets() else {
+        return;
+    };
+    let mut scene = match SlgScene::start_mu105_we821_for_test(0x0111, |name| assets.read_path(name)) {
+        Ok(s) => s,
+        Err(e) => panic!("start_mu105_we821_for_test 失败：{e}"),
+    };
+    if !scene.attach_real3d_for_test(0x0111) {
+        return; // 与其它依赖真实资产的测试同型跳过
+    }
+    scene.enable_m1_mu105_only_fixture_for_test();
+    scene.issue_all_attack();
+    scene.tick(1.0 / 60.0);
+    // ---- 首帧：MU105 坐标桥 + 初值 ----
+    let snap0 = scene.m1_real_mu105_snapshot().expect("夹具打开后 MU105 第六实例必须建态");
+    assert_eq!(snap0.owner_idx, 5, "MU105 在 units 里的下标");
+    assert_eq!(snap0.target_idx, 6, "MU201 在 units 里的下标");
+    assert_eq!(snap0.owner_pos, [4200.0, -1200.0, -14600.0], "MU105 同步 au 帧 FRIENDLY03");
+    assert!(
+        (snap0.dist - 25842.793).abs() < 0.01,
+        "初距必须 25842.793（docs/276 §1 / docs/282 §1），实测 {}",
+        snap0.dist
+    );
+    assert_eq!(
+        scene.unit("MU201").unwrap().pos,
+        [-11300.0, 600.0, 6000.0],
+        "MU201 同步 au 帧 ENEMY01（共享目标）"
+    );
+    assert_eq!(scene.unit("MU105").unwrap().target_mu.as_deref(), Some("MU201"), "显式钉 MU105→MU201");
+    assert_eq!(snap0.task_state, 0, "首帧 489E50 仍在 APPROACH");
+    assert_eq!(snap0.aw_state, 0, "首帧尚未进 state1");
+    assert_eq!(snap0.first_state1, None);
+    assert_eq!(snap0.frames, 1);
+    assert_eq!(snap0.fuel, 10000, "UN1520 #102=10000");
+    let w0 = scene
+        .m1_real_we821_stats_mu105()
+        .expect("MU105 的 WE821 运行态必须建态（真实 3D/资产可用）");
+    assert_eq!((w0.initial_cooldown, w0.initial_preheat), (0.0, 0.0), "WE821 初值 +324=0 / +384=0");
+    assert_eq!(w0.initial_timers, vec![95000.0, 95000.0], "WE821 两管计时初值 95000.0（#309=2）");
+    assert_eq!(w0.initial_fuel, 10000, "MU105 初始燃料 = 真表 #102=10000");
+    assert_eq!(w0.stats.driven_ticks, 0, "首帧 state0：不驱动火控");
+    // 夹具隔离：MU105-only 不建 MU104 第五实例，也不建 MU100/MU102/MU103 各实例。
+    assert!(scene.m1_real_mu104_snapshot().is_none(), "MU105-only 夹具：MU104 第五实例不得建态");
+    assert!(scene.m1_real_we821_stats().is_none(), "MU105-only 夹具：MU104 的 WE821 运行态不得建态");
+    assert!(scene.m1_real_mu100_snapshot().is_none(), "本夹具不建 MU100 第二实例");
+    assert!(scene.m1_real_mu102_snapshot().is_none(), "本夹具不建 MU102 第三实例");
+    assert!(scene.m1_real_mu103_snapshot().is_none(), "本夹具不建 MU103 第四实例");
+    assert!(scene.m1_real_we100_stats().is_none(), "本夹具不建 WE100 运行态");
+    assert!(scene.m1_real_we400_stats().is_none(), "本夹具不建 WE400 运行态");
+    assert!(scene.m1_real_we810_stats().is_none(), "本夹具不建 WE810 运行态");
+
+    // ---- 推进到 MU201 被击毁：飞完、进 state1、停 3800、两管错峰发射、导弹制导/命中 ----
+    let mut first_state1_seen: Option<(u64, f32)> = None;
+    let mut stopped_seen: Option<(u64, f32)> = None;
+    let mut saw_placeholder_damage_to_mu201 = false;
+    let mut mu105_placeholder_shots = 0u32;
+    let mut mu105_placeholder_cooldown = 0.0f32;
+    let mut mu104_placeholder_shots = 0u32;
+    let mut mu201_hits_taken = 0u32;
+    let mut kill_frame: Option<u64> = None;
+    // HUD 日志环只有 LOG_MAX 行 → 每 tick 累积去重，验收时对整个时间线断言。
+    let mut log_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut frame = 1u64;
+    let max_frames = 40000u64;
+    let mut loops = 0u32;
+    while frame < max_frames && scene.unit("MU201").unwrap().alive && scene.busy() {
+        scene.tick(1.0 / 60.0);
+        frame += 1;
+        loops += 1;
+        for l in scene.logs() {
+            log_set.insert(l);
+        }
+        if let Some(s) = scene.m1_real_mu105_snapshot() {
+            if first_state1_seen.is_none() && s.first_state1.is_some() {
+                first_state1_seen = s.first_state1;
+            }
+            if stopped_seen.is_none() && s.stopped_at.is_some() {
+                stopped_seen = s.stopped_at;
+            }
+        }
+        if kill_frame.is_none() && !scene.unit("MU201").unwrap().alive {
+            kill_frame = Some(frame);
+        }
+        mu105_placeholder_shots = scene.unit("MU105").unwrap().shots_fired;
+        mu105_placeholder_cooldown = scene.unit("MU105").unwrap().cooldown;
+        mu104_placeholder_shots = scene.unit("MU104").unwrap().shots_fired;
+        mu201_hits_taken = scene.unit("MU201").unwrap().hits_taken;
+        if mu105_placeholder_shots > 0 || mu201_hits_taken > 0 {
+            saw_placeholder_damage_to_mu201 = true;
+        }
+    }
+    assert_eq!(frame, 7469, "最终帧 = 第 10 发命中击毁 MU201 当帧（实测）");
+    assert_eq!(loops, 7468, "首帧 tick 之后又推进了 7468 帧");
+    let snap = scene.m1_real_mu105_snapshot().expect("MU105 第六实例仍在");
+    let w = scene.m1_real_we821_stats_mu105().expect("MU105 WE821 运行态仍在");
+    let logs: String = log_set.into_iter().collect::<Vec<_>>().join("\n");
+
+    // ① 进 state1（dist < far=4000，UN1520 真表）
+    let (s1_frame, s1_dist) = first_state1_seen.expect("必须观测到 MU105 进入 state1");
+    assert!(s1_dist < 4000.0, "state1 当帧 dist 必须 < far=4000，实测 {s1_dist}");
+    assert!(s1_dist > 3900.0, "state1 应在刚越过 far=4000 时进入，实测 {s1_dist}");
+    assert_eq!(snap.aw_state, 1, "冻结时沿用 state1（Spare）动作状态 → 交接 WE821 火控");
+    assert_eq!(snap.task_state, 1, "489E50 任务当前状态 = TRANSITION(1)");
+    assert_eq!(s1_frame, 5751, "实测 state1 帧（MU105 初距 25842.793；UN1520 真表 A=40/s_max=240/far=4000）");
+    assert!((s1_dist - 3988.5923).abs() < 0.01, "实测 state1 当帧 dist≈3988.59，拿到 {s1_dist}");
+    assert_eq!(first_state1_seen, snap.first_state1);
+    assert!(logs.contains("进入 state1（489E50 TRANSITION / Spare；dist"), "state1 必须有事件级日志");
+    assert!(logs.contains("MU105 进入 state1"), "state1 日志必须属于 MU105");
+
+    // ② 停点 = 3800（自己的 stop；WE821 射程 [2000,4000]；不调 m1_real_beam_gate）
+    let (stop_frame, stop_dist) = stopped_seen.expect("必须观测到 MU105 判停");
+    assert!(snap.stopped, "MU105 已停止推进");
+    assert_eq!(stop_frame, 5802, "实测判停帧");
+    assert_eq!(snap.stopped_at, Some((stop_frame, stop_dist)));
+    assert!((stop_dist - 3800.0).abs() <= 10.0, "停点 ≈3800（±10），实测 {stop_dist}");
+    assert!(
+        (2000.0..=4000.0).contains(&stop_dist),
+        "停点必须在 WE821 射程 [2000,4000] 内，实测 {stop_dist}"
+    );
+    assert!(
+        stop_dist < 4000.0 && stop_dist > 500.0,
+        "停点 < far=4000 且 > near=500 → 停在 state1（Spare），不进 state2"
+    );
+    assert!(
+        (stop_dist - 3798.7593).abs() < 0.01,
+        "实测判停当帧 dist=3798.7593，拿到 {stop_dist}"
+    );
+    assert!((snap.dist - stop_dist).abs() < 1e-3, "冻结后 dist 不再变：{} vs {stop_dist}", snap.dist);
+    assert_eq!(snap.frames, 5801, "实测停前推进的 tick 数（f=1..5801；f=5802 判停当帧不推进）");
+    assert_eq!(
+        snap.owner_pos,
+        [-9019.162, 335.11703, 2973.7502],
+        "实测停点规则层位置（与 3D 实例写回同源）"
+    );
+    assert_eq!(scene.unit("MU105").unwrap().pos, snap.owner_pos, "规则层 pos = 快照 pos（与 3D 写回同源）");
+    let m = scene.unit("MU105").unwrap().matrix;
+    assert_eq!(
+        (m[12], m[13], m[14]),
+        (snap.owner_pos[0], snap.owner_pos[1], snap.owner_pos[2]),
+        "M1Unit.matrix 平移与 pos 一致"
+    );
+    assert!(logs.contains("已推进到自己的停点 3800"), "停进必须有事件级日志");
+    assert!(logs.contains("不调用 m1_real_beam_gate / step_beam_unit"), "口径必须写明");
+    assert!(logs.contains("MU105 是 UN1520，不是 0x1002 类"), "停进日志必须写明 MU105 的 UN1520 口径");
+
+    // ③ 两管错峰 0.33s 实发 / 5.0s 冷却 / θ≤30°（炮塔不转：限位全 0）
+    for (i, th) in w.min_theta_deg.iter().enumerate() {
+        assert!(th.is_finite(), "第 {i} 管必须产生过候选：{:?}", w.min_theta_deg);
+        assert!(*th <= 30.0, "第 {i} 管最小 θ 必须 ≤ WE821 容差 30°：{:?}", w.min_theta_deg);
+    }
+    assert!((w.min_theta_deg[0] - 0.10653118).abs() < 1e-3, "实测第 0 管最小 θ≈0.1065°，拿到 {:?}", w.min_theta_deg);
+    assert!((w.min_theta_deg[1] - 19.220812).abs() < 1e-3, "实测第 1 管最小 θ≈19.2208°，拿到 {:?}", w.min_theta_deg);
+    let first_theta = w.first_candidate_theta_deg.expect("必须记录首次候选的 θ");
+    assert!(first_theta[0].is_finite() && first_theta[0] <= 30.0, "首候选帧 0 号管 θ={}° ≤30°", first_theta[0]);
+    assert_eq!(
+        first_theta[1],
+        f32::INFINITY,
+        "首候选帧（f=5756）只有 0 号管到期：错峰 0.33s → 1 号管 19 帧后才出现（f=5775，θ≈19.22°）"
+    );
+    assert_eq!(w.stats.rejected_angle, 0, "所有候选角度门 0 拒（两管 θ 均在 30° 容差内）");
+    assert_eq!(w.stats.would_fire, 12, "would_fire 实测 12 = 6 轮 × 2 管");
+    assert_eq!(w.shots_spawned, 12, "fired 实测 12（每发都真的生成制导弹体）");
+    assert_eq!(w.stats.shots_spawned, w.shots_spawned, "stats 与 shots 同源");
+    assert_eq!(w.stats.would_fire_barrel, [6, 6], "第 0/1 管各 6 发");
+    assert_eq!(w.stats.would_fire_barrel_2, 0, "WE821 只有 2 管");
+    assert_eq!(w.fired_rng_substituted, 12, "12 发全部走了 rng_substituted（1/1 确定性替代分支）");
+    assert_eq!(w.fired_rng_certain, 0, "PI1500 v17=0.10 < 1.0 → 没有一发是「确定」分支");
+    assert_eq!(w.stats.rejected_outer, 0, "owner_type=0x1500 活目标：外层门 0 拒（不得是 OuterGate）");
+    assert_eq!(w.stats.rejected_range, 0, "进入 state1 时 dist 3988.59 已在 [2000,4000] 内 → 0 次 Range 拒");
+    assert_eq!(w.stats.rejected_fuel, 0, "燃料充足（10000）");
+    assert_eq!(w.stats.class_blocked_gates, 0, "CL11→位值 4 & mask 0x0C ≠ 0");
+    assert_eq!(w.stats.barrel_blocked_gates, 0);
+    assert_eq!(w.stats.ammo_fuel_spent, 12, "12 发 × WE821 +180=1 燃料 = 12");
+    assert_eq!(w.stats.state2_ticks, 0, "未到 near=500 → 不进 ATTACK-RUN");
+    assert_eq!(w.stats.driven_ticks, w.stats.state1_ticks, "只在 state1 动作帧驱动");
+    assert_eq!(w.stats.driven_ticks, 1718, "实测驱动拍数 = 7469 − 5751");
+    assert_eq!(w.stats.preheat_blocked_ticks, 1432, "预热/节拍门未满（0.1s 节拍）的拍数（实测）");
+    assert_eq!(w.stats.cooldown_blocked_gates, 280, "冷却 5.0s 门（实测）");
+    assert_eq!(w.stats.reloads, 6, "6 次重装 = 6 轮发弹（实测）");
+    assert_eq!(w.stats.candidate_attempts, 12, "6 轮 × 2 管 = 12 个候选（实测）");
+    assert_eq!(w.stats.first_attempt_frame, Some(5756), "首候选帧 = state1(5751) + 0.1s 预热节拍");
+    assert_eq!(w.stats.first_would_fire_frame, Some(5756), "首个 would_fire 帧（进 state1 时已在射程内）");
+    assert_eq!(w.stats.last_would_fire_frame, Some(7395), "末轮第 2 管发弹帧");
+    assert_eq!(w.first_fire_frame, Some(5756), "实测首发帧");
+    assert!(
+        logs.contains("f=5756 state=1 LAUNCH] shot=0 slot=0 barrel=0")
+            && logs.contains("f=5775 state=1 LAUNCH] shot=1 slot=0 barrel=1"),
+        "两管错峰：f=5756 0 号管 → f=5775 1 号管（19 帧 ≈ 0.3167s，离散相位）"
+    );
+    assert!(
+        logs.contains("f=6080 state=1 LAUNCH] shot=2 slot=0 barrel=0")
+            && logs.contains("f=6099 state=1 LAUNCH] shot=3 slot=0 barrel=1"),
+        "第二轮：f=6080 / f=6099（5.0s 冷却门后，实测）"
+    );
+    assert_eq!(logs.matches(" LAUNCH] shot=").count(), 12, "时间线里恰好 12 条 LAUNCH");
+    assert_eq!(logs.matches(" HIT] shot=").count(), 10, "时间线里恰好 10 条 HIT");
+
+    // ④ 制导弹体：初速/加速/限速/转向/前 2/3 制导/命中
+    assert!(w.max_speed_seen > 599.9 && w.max_speed_seen <= 600.0, "加速到上限 600：{}", w.max_speed_seen);
+    assert!(w.min_speed_seen >= 300.0 && w.min_speed_seen < 302.0, "初速 300 首 tick 加速到 301.667：{}", w.min_speed_seen);
+    assert!((w.min_speed_seen - 301.66666).abs() < 1e-3, "实测 min_speed_seen=301.66666，拿到 {}", w.min_speed_seen);
+    let max_step = (1.0f32 / 60.0) * super::weapon_shot::WE821_TURN_ANGLE_RATE;
+    assert!(w.max_turn_step_rad > 0.0, "导弹必须真的转向过（最大单 tick 转向 > 0）");
+    assert!(
+        w.max_turn_step_rad <= max_step + 2e-5,
+        "单 tick 转向 ≤ dt×20°/s={max_step}（+2e-5 为 f32 acos 舍入；非放宽配置），实测 {}",
+        w.max_turn_step_rad
+    );
+    assert!(
+        (w.max_turn_step_rad - 0.0058287857).abs() < 1e-4,
+        "实测最大单 tick 转向≈0.0058287857 rad，拿到 {}",
+        w.max_turn_step_rad
+    );
+    assert_eq!(w.hits_during_guidance, 10, "10 发全部在制导段（age < 13.333s）命中");
+
+    // ⑤ 每发 raw=3150 走 CombatStats（零成长 PI1500 → v17=0.10 < 1.0 → 1/1 替代分支）
+    assert_eq!(w.hits, 10, "实测命中 10 发");
+    assert_eq!(w.hits_hp_applied, w.hits, "每一发 HIT 都真扣血");
+    assert_eq!(w.hit_formula_damage_total, 10 * 3150, "公式伤害 = 10 × 3150 = 31500");
+    assert_eq!(w.hit_damage_total, 30000, "HP 实扣 = 30000（第 10 发只扣剩余 1650）");
+    assert_eq!(w.hit_rows.len() as u64, w.hits);
+    for (i, (raw, dmg, power, hp_before, hp_after, applied, gate)) in w.hit_rows.iter().enumerate() {
+        assert!((raw - 3150.0).abs() < 1e-3, "hit[{i}] raw={raw} 应=3150（PI1500 零成长 1/1 替代分支）");
+        assert_eq!(*dmg, 3150, "hit[{i}] dmg");
+        assert_eq!(*power, 3000.0, "hit[{i}] W+172=3000（表值威力，不是写死的实际伤害 3150）");
+        assert!(*applied && *gate, "hit[{i}] 必须真实扣血（gate_open && hp_applied）");
+        let expect_before = 30000 - 3150 * i as i64;
+        assert_eq!(*hp_before, expect_before, "hit[{i}] HP before");
+        assert_eq!(*hp_after, (expect_before - 3150).max(0), "hit[{i}] HP after");
+        assert_eq!(hp_before - hp_after, 3150_i64.min(*hp_before), "hit[{i}] HP 差 = min(3150, hp_before)");
+    }
+    assert_eq!(w.hit_rows[9].3, 1650, "第 10 发前 HP=1650（30000 − 9×3150）");
+    assert_eq!(w.hit_rows[9].4, 0, "第 10 发后 HP=0（击毁）");
+    assert_eq!(
+        w.hit_frames,
+        vec![6161, 6183, 6469, 6497, 6794, 6821, 7116, 7148, 7441, 7469],
+        "10 条命中帧（实测；首轮 6161/6183，末发 7469 = 击毁帧）"
+    );
+    assert_eq!(w.hit_speed_traveled_age.len(), 10, "10 条命中几何记录");
+    for (i, (speed, traveled, age)) in w.hit_speed_traveled_age.iter().enumerate() {
+        assert!((speed - 600.0).abs() < 1e-3, "hit[{i}] 命中时已加速到上限 600：speed={speed}");
+        assert!(*traveled > 3000.0 && *traveled < 3700.0, "hit[{i}] 制导飞行 traveled={traveled}（从 ~3800 处射出）");
+        assert!(*age > 6.0 && *age < 7.0, "hit[{i}] 飞行 age={age}s（初速 300 加速到 600 → ~6.5–6.8s）");
+    }
+    let (s0, tr0, a0) = w.hit_speed_traveled_age[0];
+    eprintln!(
+        "[MU105-WE821-ACCEPT] state1=f{} d={:.4} | stop=f{} d={:.4} frames={} pos={:?} | theta_min={:?}° theta_first={:?}° | \
+         launched={} (volleys={}, barrels={:?}) hits={} raw=3150×{} (formula={}, hp_applied={}) | mu201_hp={} killed_by={:?} kill=f{:?} | \
+         hit_frames={:?} | age0={:.7}s traveled0={:.4} speed0={:.4} | max_speed={} min_speed={} max_turn={} guidance_hits={} | \
+         mu105_fuel={} | mu105_placeholder_shots=0 | beam_logs=0 | expired(dead={}, maxage={}) | first_fire={:?}",
+        s1_frame, s1_dist, stop_frame, stop_dist, snap.frames, snap.owner_pos, w.min_theta_deg, first_theta,
+        w.shots_spawned, w.shots_spawned / 2, w.stats.would_fire_barrel, w.hits,
+        w.hits, w.hit_formula_damage_total, w.hit_damage_total,
+        scene.unit("MU201").unwrap().hp, w.killed_by, kill_frame, w.hit_frames, a0, tr0, s0,
+        w.max_speed_seen, w.min_speed_seen, w.max_turn_step_rad, w.hits_during_guidance,
+        w.fuel, w.expired_target_dead, w.expired_max_age, w.first_fire_frame
+    );
+    assert_eq!(w.expired_max_age, 0, "12 发 = 10 命中 + 2 发目标阵亡后失效 → 无到寿");
+    assert_eq!(w.expired_range, 0, "无射程失效（同 WE202 近似：射程只用于火控候选门）");
+    assert_eq!(w.expired_target_dead, 2, "目标阵亡后仍在飞的 2 发走 TargetDead（12 − 10）");
+    assert_eq!(w.hit_geometry.len(), 10, "10 条命中几何");
+    for (i, (aim, off, closest, radius)) in w.hit_geometry.iter().enumerate() {
+        let off_len = (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]).sqrt();
+        assert!(off_len > 0.0 && off_len <= 0.5 * radius + 1e-4, "hit[{i}] 目标局部偏移 |offset|={off_len} ≤ 0.5R={}", 0.5 * radius);
+        assert!(*closest <= *radius, "hit[{i}] closestDist={closest} ≤ targetRadius={radius}");
+        assert!((radius - 166.47588).abs() < 0.01, "hit[{i}] 目标真实模型包围球半径 166.47588，拿到 {radius}");
+        let d_aim = ((aim[0] + 11295.53).powi(2) + (aim[1] - 588.733).powi(2) + (aim[2] - 5968.416).powi(2)).sqrt();
+        assert!(d_aim <= *radius + 0.01, "hit[{i}] 瞄准点必须落在目标真实包围球内（距球心 {d_aim} ≤ {radius}）");
+    }
+
+    // ⑥ 共享 HP 账 / 击毁归属 / 燃料
+    assert_eq!(scene.unit("MU201").unwrap().hp, 0, "MU201 共享 HP 账 = 30000 − 9×3150 − 1650 = 0（只被 WE821 扣）");
+    assert_eq!(w.target_hp, scene.unit("MU201").unwrap().hp);
+    assert_eq!(kill_frame, Some(7469), "MU201 在第 10 发命中当帧阵亡");
+    assert!(!scene.unit("MU201").unwrap().alive, "MU201 已被 WE821 击毁");
+    assert!(scene.unit("MU105").unwrap().alive, "MU105 存活（本夹具无占位伤害）");
+    assert_eq!(w.killed_by, Some("WE821"), "击毁归属 WE821");
+    assert_eq!(scene.ef_destroyed_by_aw_for_test(), 1, "EF 击毁计数 +1（真实规则：MU105 为 WE821 的 AW owner）");
+    assert_eq!(w.fuel, scene.unit("MU105").unwrap().fuel, "燃料写回同一份 M1Unit.fuel");
+    assert_eq!(snap.fuel, w.fuel);
+    assert_eq!(
+        w.fuel,
+        10000 - 12 * 1 - 22 * 10,
+        "fuel = 10000 − 12 发×1 − 走 ~22044 距离×10/1000（floor 22 次×10）= 9768，实测 {}",
+        w.fuel
+    );
+    assert_eq!(w.fuel, 9768, "实测末值 9768");
+    assert_eq!(w.initial_fuel, 10000);
+
+    // ⑦ 日志（事件级；整个时间线去重累积）
+    assert!(logs.contains("[SLG-WE821") && logs.contains(" LAUNCH] shot="), "必须有 LAUNCH 事件日志");
+    assert!(logs.contains(" HIT] shot="), "必须有 HIT 事件日志");
+    assert!(logs.contains("raw=3150.0000 → dmg=3150"), "日志必须打 raw/dmg");
+    assert!(logs.contains("owner_type=0x1500"), "日志必须打 owner_type=0x1500（PI1500）");
+    assert!(logs.contains("rng_threshold_sum=0.10"), "日志必须打 rng 阈值和（CombatStats 实取 0.10）");
+    assert!(logs.contains("rng_substituted=true"), "日志必须标明 1/1 是替代分支（非原版必然）");
+    assert!(logs.contains("E+8=3000") && logs.contains("E+20=300"), "LAUNCH 日志必须打 WE821 威力 3000 / 初速 300");
+    assert!(logs.contains("E+0=2081"), "LAUNCH 日志打 profile.code=0x0821→2081（docs/275 未证推断，仅透传）");
+    assert!(logs.contains("错峰 +52=0.33s"), "setup 日志必须打错峰 0.33s");
+    assert!(logs.contains("KILL：MU201 被 MU105 槽0 真实 WE821"), "击毁必须有事件级日志（owner = MU105）");
+    assert!(logs.contains("setup（MU105 第六实例"), "第六实例 setup 日志");
+    assert!(logs.contains("setup（默认可玩流程第六实例"), "MU105 的 WE821 运行态 setup 日志");
+    assert!(logs.contains("真实骨架 ou22A_frame.x（48 命名帧；turret=ou22_Turret_01、muzzles=muzzle01_1/muzzle01_2 均在）"));
+    assert!(logs.contains("真实 UN1520 机动表 #110..#134"));
+    assert!(!logs.contains("setup（MU104 第五实例"), "MU105-only 夹具不得建 MU104 第五实例");
+    assert!(!logs.contains("setup（默认可玩流程第五实例"), "MU105-only 夹具不得建 MU104 的 WE821 运行态");
+    assert!(!logs.contains("MU105 已阵亡"), "MU105 全程存活 → 不得有阵亡日志");
+
+    // ⑧ 不被占位重复结算；零 step_beam_unit（不调用 m1_real_beam_gate / 光束）
+    assert!(!saw_placeholder_damage_to_mu201, "MU105 不得作为占位攻击者（shots_fired 恒 0）");
+    assert_eq!(mu105_placeholder_shots, 0, "MU105 的占位 shots_fired 必须恒 0");
+    assert_eq!(mu105_placeholder_cooldown, 0.0, "MU105 的占位冷却不得被占位循环推进");
+    assert_eq!(mu104_placeholder_shots, 0, "MU105-only 夹具压制全部占位伤害 → MU104 的占位 shots_fired 也恒 0");
+    assert_eq!(mu201_hits_taken, 0, "MU201 的 hits_taken 恒 0 → 没有占位/光束命中，只有 WE821");
+    assert!(!logs.contains("[M2-0x1002"), "零 step_beam_unit / 零 0x1002 光束日志（MU105 是 UN1520，不是 0x1002 类）");
+    assert!(!logs.contains("[SLG-WE200"), "夹具关掉主实例：不得有 WE200 日志");
+    assert!(!logs.contains("[SLG-WE670"), "夹具关掉主实例：不得有 WE670 日志");
+    assert!(!logs.contains("[SLG-WE100"), "本夹具不建 MU100 第二实例：不得有 WE100 日志");
+    assert!(!logs.contains("[SLG-WE400"), "本夹具不建 MU102 第三实例：不得有 WE400 日志");
+    assert!(!logs.contains("[SLG-WE810"), "本夹具不建 MU103 第四实例：不得有 WE810 日志");
+    assert!(!logs.contains("[M1占位 t="), "占位伤害已压制：不得有占位击毁日志");
+    assert_eq!(scene.last_code(), None, "夹具计时线未结束（无判定：其余占位单位仍存活）");
+    assert!(scene.busy(), "仍在进行中");
+    assert!(5756 < stop_frame, "首发 f=5756 在停点 f={stop_frame} 之前：进入 state1 时已在射程内");
+    assert_eq!(scene.m1_real_we821_owner_snapshot("MU105").map(|s| s.owner_idx), Some(5));
+}
+
+/// docs/282/283：**共享开关 `M1_ENABLE_MU104_WE821` 开、默认规则不变** → 两个 owner（MU104 第五实例 +
+/// MU105 第六实例）都交给真实 489E50/WE821 接管。Round128 的
+/// `m1_mu104_we821_switch_on_default_rules_owner_sunk_at_f158_so_switch_stays_off` 在共享开关下仍逐位绿
+/// （outcome/frames/last_code 未因 MU105 也真实而改变：仍 1802 帧 / code=1 @f=1767）——本测试补上
+/// MU105 自己的观测，钉住「同一开关确实同时建两个 owner」以及「MU105 也退出占位攻击者」。
+#[test]
+#[cfg(feature = "slg-real")]
+fn m1_mu105_we821_switch_on_default_rules_shared_switch_builds_both_owners() {
+    let Some(assets) = open_assets() else {
+        return;
+    };
+    let mut scene = match SlgScene::start_mu105_we821_for_test(0x0111, |name| assets.read_path(name)) {
+        Ok(s) => s,
+        Err(e) => panic!("start_mu105_we821_for_test 失败：{e}"),
+    };
+    if !scene.attach_real3d_for_test(0x0111) {
+        return;
+    }
+    scene.issue_all_attack();
+    let mut frames = 0u32;
+    let mut outcome = None;
+    let mut all_logs = String::new();
+    while frames < 4000 && scene.busy() {
+        scene.tick(1.0 / 60.0);
+        frames += 1;
+        for l in scene.logs() {
+            if !all_logs.contains(&l) {
+                all_logs.push_str(&l);
+                all_logs.push('\n');
+            }
+        }
+    }
+    if !scene.busy() {
+        outcome = scene.take_outcome();
+    }
+    let s104 = scene.m1_real_mu104_snapshot().expect("共享开关开：MU104 第五实例必须建态");
+    let s105 = scene.m1_real_mu105_snapshot().expect("共享开关开：MU105 第六实例也必须建态");
+    let w104 = scene.m1_real_we821_stats().expect("MU104 的 WE821 运行态必须建态");
+    let w105 = scene.m1_real_we821_stats_mu105().expect("MU105 的 WE821 运行态必须建态");
+    eprintln!(
+        "[MU105-WE821-SHARED-PROBE] frames={frames} outcome={outcome:?} last_code={:?} | s104={s104:?} | s105={s105:?} | \
+         w104(stats={:?}, shots={}, hits={}, fuel={}, first_fire={:?}) | w105(stats={:?}, shots={}, hits={}, fuel={}, first_fire={:?}) | \
+         mu105_placeholder_shots={} mu105_cooldown={} mu105_alive={} mu105_hp={} mu105_pos={:?} | \
+         mu104_alive={} mu104_hp={} | mu105_target={:?} | logs_setup105={} logs_kill105={}",
+        scene.last_code(),
+        w104.stats, w104.shots_spawned, w104.hits, w104.fuel, w104.first_fire_frame,
+        w105.stats, w105.shots_spawned, w105.hits, w105.fuel, w105.first_fire_frame,
+        scene.unit("MU105").unwrap().shots_fired, scene.unit("MU105").unwrap().cooldown,
+        scene.unit("MU105").unwrap().alive, scene.unit("MU105").unwrap().hp, scene.unit("MU105").unwrap().pos,
+        scene.unit("MU104").unwrap().alive, scene.unit("MU104").unwrap().hp,
+        scene.unit("MU105").unwrap().target_mu,
+        all_logs.contains("setup（MU105 第六实例"), all_logs.contains("KILL：MU201 被 MU105")
+    );
+    // 基本（已由 Round128 同场景实测）：共享开关开 + 默认规则 → 仍 Advance / code=1 / 1802 帧
+    assert_eq!(outcome, Some(SlgOutcome::Advance), "默认规则其余单位照打：全歼 → Advance（仍 1802 帧）");
+    assert_eq!(scene.last_code(), Some(1));
+    assert_eq!(frames, 1802, "共享开关开 + 默认规则：实测 1802 帧（与 Round128 MU104-only 同值）");
+    assert!(all_logs.contains("setup（MU105 第六实例"), "MU105 第六实例确实建态（setup 日志）");
+    assert!(all_logs.contains("setup（MU104 第五实例"), "MU104 第五实例确实建态（setup 日志）");
+    assert_eq!(s104.frames, 158, "MU104 仍在 f=158 被击毁前走了 158 tick（Round128 实测不变）");
+    assert!(s105.frames > 0, "MU105 也被真实 489E50 驱动（frames>0）");
+    assert_eq!(s105.frames, 1767, "实测 MU105 走到判定帧 f=1767（全歼当帧才停）");
+    assert_ne!(s105.owner_pos, [4200.0, -1200.0, -14600.0], "MU105 已离开 FRIENDLY03 出生点");
+    assert_eq!(
+        s105.owner_pos,
+        [656.7795, -788.5418, -9872.647],
+        "实测 MU105 在 f=1767 的规则层位置（真实 489E50/UN1520 表）"
+    );
+    assert!((s105.dist - 19920.682).abs() < 0.01, "实测 f=1767 时 MU105→MU201 dist=19920.682，拿到 {}", s105.dist);
+    assert_eq!(s105.task_state, 0, "仍在 APPROACH（19920.7 远 > far=4000）");
+    assert_eq!(s105.aw_state, 0, "未进 state1");
+    assert_eq!(s105.first_state1, None);
+    assert!(!s105.stopped, "MU105 没被判停（目标已全歼判定 → 不再推进）");
+    assert_eq!(s105.stopped_at, None);
+    assert_eq!(scene.unit("MU105").unwrap().target_mu.as_deref(), Some("MU201"), "共享开关也把 MU105 的目标钉到 MU201");
+    assert_eq!(scene.unit("MU105").unwrap().alive, true, "MU105 在 29.32s 全歼前仍存活");
+    assert_eq!(scene.unit("MU105").unwrap().hp, 6666, "MU105 被 EF 占位打过（hp 6666；真实 489E50 不豁免占位对它的伤害）");
+    assert_eq!(scene.unit("MU105").unwrap().shots_fired, 0, "MU105 已被让位：占位零开火");
+    assert_eq!(scene.unit("MU105").unwrap().cooldown, 0.0, "MU105 的占位冷却未被推进");
+    assert_eq!(w105.stats.driven_ticks, 0, "29s 内 MU105 远未到 far=4000 → state0，WE821 零驱动");
+    assert_eq!(w105.stats.would_fire, 0, "WE821 零 would_fire");
+    assert_eq!(w105.shots_spawned, 0, "WE821 零发弹");
+    assert_eq!(w105.hits, 0, "WE821 零命中");
+    assert_eq!(w105.first_fire_frame, None);
+    assert_eq!(w105.fuel, 9950, "MU105 真实移动 ~5910 → floor(5.91)×10 = 50 燃料 → 9950（未发弹）");
+    assert_eq!(w105.fuel, scene.unit("MU105").unwrap().fuel, "MU105 燃料写回同一份 M1Unit.fuel");
+    let we821_lines: Vec<&str> = all_logs.lines().filter(|l| l.starts_with("[SLG-WE821")).collect();
+    assert!(
+        !we821_lines.iter().any(|l| l.contains(" LAUNCH] shot=") || l.contains(" HIT] shot=")),
+        "29s 内两个 owner 都远未到 state1 → WE821 零 LAUNCH / 零 HIT"
+    );
+    assert!(
+        we821_lines.iter().any(|l| l.contains("MU104 已阵亡 → 停止接近")),
+        "Round128 的 MU104 f=159 停止接近日志仍在"
+    );
+    assert!(
+        we821_lines.iter().any(|l| l.contains("setup（MU105 第六实例")),
+        "MU105 的 setup 日志来自 [SLG-WE821"
     );
 }
