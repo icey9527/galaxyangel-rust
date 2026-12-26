@@ -1231,6 +1231,9 @@ pub(crate) const OWNER_TYPE_MU100: u16 = 0x1001;
 /// docs/277 §1.3 / docs/280：MU102（UN1004 / PI1004）的 `owner_type` = `unit+432` = **0x1004**
 /// （不是 UN 类型码 0x1004 的巧合：PI1004 去前缀 `%x` 也是 0x1004；不属 0x1001/0x1005 豁免）。
 pub(crate) const OWNER_TYPE_MU102: u16 = 0x1004;
+/// docs/277 §1.3 / docs/281：MU103（UN1530 / PI1000）的 `owner_type` = `unit+432` = **0x1000**
+/// （pilot id 数字，不是 UN 类型码 0x1530；不属 0x1001/0x1005 死目标豁免，活目标照常放行）。
+pub(crate) const OWNER_TYPE_MU103: u16 = 0x1000;
 /// MU201（UN2107 / PI2001）的 `owner_type` = `unit+432` = 0x2001（不是 0x2107 / 0x2000）。
 pub(crate) const OWNER_TYPE_MU201: u16 = 0x2001;
 /// `479B50` 外层门：目标已死时仍放行的 `owner_type` 豁免码之一（原版 `cmp ax,0x1001`）。

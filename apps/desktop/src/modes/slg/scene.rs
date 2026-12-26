@@ -506,14 +506,50 @@ pub(crate) fn m1_real_we400_for_payload(payload: u16) -> Option<(&'static str, &
 #[cfg(feature = "slg-real")]
 const M1_REAL_MU102_STANDOFF: f32 = 3800.0;
 
+/// docs/281（Round127）：**MU103 / WE810 第四实例的总开关**。默认 **false**。
+///
+/// 与 [`M1_ENABLE_MU100_WE100`] / [`M1_ENABLE_MU102_WE400`] 分开（同 Round126 的理由：
+/// 前两条开关各自的「开关开 + 默认规则」单测钉的是只多出那一个真实实例时的后果；
+/// 且 MU103 是 protected 旗舰，退出占位攻击者会直接改 0111 的全局平衡）。默认关时
+/// 0111/0121 与 Round125/Round126 的既有单测逐位不变。
+/// 打开时：MU103 作为第四实例与 MU101（+ MU100/MU102 若各自开关也开）并存：
+/// `MoveSpec::un1530()`（真表）+ 自己的停点 3800 + `ProfileFireControl(WE810_SLOT, WE810)` +
+/// `WeaponShots` + 目标真实包围球/系数 + `DamageGate`；`owner_type=0x1000`（PI1000）、
+/// `special_weapon64=false`、`owner_rng_threshold_sum` 取 `CombatStats`（零成长 PI1000=0.20
+/// → 非确定 → 只走既有 1/1 确定性替代分支，`rng_substituted=true`）。
+pub(crate) const M1_ENABLE_MU103_WE810: bool = false;
+
+/// docs/281：MU103→MU201（WE810）的 per-payload 表（唯一真源；只有 `0x0111`）。
+#[cfg(feature = "slg-real")]
+pub(crate) const M1_REAL_WE810_PAIRS: &[(u16, &str, &str)] = &[(0x0111, "MU103", "MU201")];
+
+/// docs/281：按 payload 查 [`M1_REAL_WE810_PAIRS`]；表外 → `None`。
+#[cfg(feature = "slg-real")]
+pub(crate) fn m1_real_we810_for_payload(payload: u16) -> Option<(&'static str, &'static str)> {
+    M1_REAL_WE810_PAIRS
+        .iter()
+        .find(|(p, _, _)| *p == payload)
+        .map(|(_, owner, target)| (*owner, *target))
+}
+
+/// docs/281：MU103 的停点 —— **我方这条接近步的设计值，不是原版数值**。
+/// WE810 射程 `[1000, 4000]`：3800 离 max 留 200（炮塔/枪口局部偏移及真实模型包围球半径
+/// 166.476 之内），离 min 留 2800；`3800 < far=5000` 且 `> near=1000` → 能停在 state1
+/// （Spare）并由 state1 交接武器。MU103 的停进判据是 `dist <= 本值`，**不调用**
+/// `m1_real_beam_gate`（0x1002 专属）/`step_beam_unit`。
+#[cfg(feature = "slg-real")]
+const M1_REAL_MU103_STANDOFF: f32 = 3800.0;
+
 /// docs/279：**per-unit 停点**（owner_mu → 停进距离）。MU101 保持 2500；MU100 → 1800；
-/// 其它 owner → `None`。旧 `m1_real_standoff_for_payload`（MU101 路径用）逐字不变。
+/// MU102 → 3800；MU103 → 3800；其它 owner → `None`。旧 `m1_real_standoff_for_payload`
+/// （MU101 路径用）逐字不变。
 #[cfg(feature = "slg-real")]
 pub(crate) fn m1_real_standoff_for_owner(owner_mu: &str) -> Option<f32> {
     match owner_mu {
         "MU101" => Some(M1_REAL_STANDOFF),
         "MU100" => Some(M1_REAL_MU100_STANDOFF),
         "MU102" => Some(M1_REAL_MU102_STANDOFF),
+        "MU103" => Some(M1_REAL_MU103_STANDOFF),
         _ => None,
     }
 }
@@ -790,6 +826,137 @@ pub(crate) struct M1RealWe400Snapshot {
     pub expired_max_age: u64,
     pub expired_range: u64,
     pub expired_target_dead: u64,
+}
+
+/// docs/281：MU103（UN1530）→ MU201 的 **WE810 运行态**（第四实例，默认关的新开关）。
+///
+/// 与 `M1RealWe100` 同构：火控 `ProfileFireControl::from_profile(WE810_SLOT, WE810)`（3 管 /
+/// 0.0s 错峰（三管同帧齐射）/ 2.0s 冷却 / 500 威力 / 5 燃料 / 1500 弹速 / 8.0s 提前量上界 /
+/// 3° 容差 / 3° 散布 / 射程 [1000,4000] / mask 0x1C / 炮塔 45°/s、限位 165°/60°/−10°）；
+/// 弹体 `WeaponShots`（1500 弹速移动弹）；伤害公式只有一份（`raw_4751e0_with` /
+/// `damage_4751e0_int`）。PI1000 `v17=0.20<1.0` → 既有 1/1 确定性替代分支（375/发）。
+#[cfg(feature = "slg-real")]
+struct M1RealWe810 {
+    /// 参数化火控（WE810 profile）。
+    fc: super::weapon::ProfileFireControl,
+    /// 真实 `ou17A_frame.x` 命名帧（`ou17_Turret_01` / `muzzle01_1/2/3`）。
+    skeleton: super::weapon::SkeletonFrames,
+    /// MU201 的 `class_code`（CL11）→ 选择表索引 17 → 位值 4；& WE810 mask 0x1C = 4 通过。
+    target_class_selector: u16,
+    target_class_code: String,
+    stats: super::weapon::WeaponStats,
+    initial_cooldown: f32,
+    initial_preheat: f32,
+    initial_timers: Vec<f32>,
+    initial_fuel: i64,
+    /// 实弹（`WeaponShots::advance` 线段-球 → 4751E0）。
+    shots: super::weapon_shot::WeaponShots,
+    /// 目标真实模型包围球（世界空间；MU201 静止 → setup 时求一次）。
+    target_sphere: super::weapon_shot::TargetSphere,
+    /// 目标系数快照（`T+564/T+948/T+980/T+952`，来自 `CombatStats`）。
+    target_coeffs: super::weapon_shot::We200TargetCoeffs,
+    /// `4751E0` 扣血门三项（与 WE200/WE100/WE400 同一份取证值）。
+    damage_gate: super::weapon_shot::DamageGate,
+    /// 已打印的 `end_log` 下标（EXPIRE 去重）。
+    logged_ends: usize,
+    /// 目标最终被谁击杀（本实例只写 `Some("WE810")`）。
+    killed_by: Option<&'static str>,
+    /// 三管各自观测到的最小 θ（度）——验收「三管 θ≤3°」用。
+    min_theta_deg: [f32; 3],
+    /// 首次真实发弹的帧（日志/验收）。
+    first_fire_frame: Option<u64>,
+    /// 479560 炮塔转向真正发生过的 tick 数（`tick.slew.turned`）——验收「炮塔转向」。
+    slew_turned_ticks: u64,
+    /// 首次产生候选（预热满 0.1s 的第一拍）时三管的 θ（度）——验收「先转向到位、θ 收敛到 ≤3°」。
+    first_candidate_theta_deg: Option<[f32; 3]>,
+    /// 已发弹候选里 `rng_substituted=true`（1/1 确定性替代分支）的条数——PI1000 `v17=0.20<1.0`。
+    fired_rng_substituted: u64,
+    /// 已发弹候选里 `rng_flags_certain=true` 的条数（WE810 必须恒 0）。
+    fired_rng_certain: u64,
+}
+
+/// docs/281：MU103（UN1530）→ MU201 的真实接近态（第四实例）。与 `m1_real`（MU101）/
+/// `m1_real_mu100`（MU100）/`m1_real_mu102`（MU102）并存：各用自己的 `MotionUnitState`/
+/// `MoveTask`/`aw_state`；共享的只有 `self.units[MU201]` 这一份 HP 账（与
+/// `self.units[MU103]` 这一份燃料）。
+#[cfg(feature = "slg-real")]
+struct M1RealMu103 {
+    owner_idx: usize,
+    target_idx: usize,
+    /// MU103 的真实运动状态（`MoveSpec::un1530()`，真表 `#110..#134`）。
+    unit: super::r#move::MotionUnitState,
+    /// `489E50` 三状态任务（`far=5000` / `near=1000` 取 UN1530 真值）。
+    task: super::r#move::MoveTask,
+    target_pos: [f32; 3],
+    target_forward: [f32; 3],
+    frames: u32,
+    stopped: bool,
+    /// 本 tick 的 `489E50` 动作状态（1=TRANSITION/Spare、2=ATTACK-RUN/FullThrottle、0=否）；
+    /// 冻结位姿后沿用最后一个非 0 值（冻结的是位移，不是战斗）。
+    aw_state: u8,
+    weapon: Option<M1RealWe810>,
+    /// 首次进入 state1（`TurnAndThrottle(Spare)` 动作帧）的 `(frame, dist)`。
+    first_state1: Option<(u64, f32)>,
+    /// 首次判停（`dist <= 3800`）的 `(frame, dist)`。
+    stopped_at: Option<(u64, f32)>,
+}
+
+/// docs/281：MU103 第四实例的只读快照（单测/诊断）。
+#[cfg(feature = "slg-real")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct M1RealMu103Snapshot {
+    pub owner_idx: usize,
+    pub target_idx: usize,
+    pub frames: u32,
+    pub stopped: bool,
+    /// MU103→MU201 的 au 欧氏距离（`M1Unit.pos`）。
+    pub dist: f32,
+    pub owner_pos: [f32; 3],
+    pub task_state: u8,
+    pub aw_state: u8,
+    pub first_state1: Option<(u64, f32)>,
+    pub stopped_at: Option<(u64, f32)>,
+    pub fuel: i64,
+}
+
+/// docs/281：WE810 运行态快照（单测/验收）。数值全部来自真实运行（没有写死伤害）。
+#[cfg(feature = "slg-real")]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct M1RealWe810Snapshot {
+    pub stats: super::weapon::WeaponStats,
+    pub shots_spawned: u64,
+    pub hits: u64,
+    pub hits_hp_applied: u64,
+    pub hit_formula_damage_total: i64,
+    pub hit_damage_total: i64,
+    /// 三管各自观测到的最小 θ（度）。
+    pub min_theta_deg: [f32; 3],
+    /// 每发命中的 `(raw, dmg, power, hp_before, hp_after, hp_applied, gate_open)`。
+    pub hit_rows: Vec<(f32, i64, f32, i64, i64, bool, bool)>,
+    pub fuel: i64,
+    pub target_hp: i64,
+    pub killed_by: Option<&'static str>,
+    pub first_fire_frame: Option<u64>,
+    pub initial_cooldown: f32,
+    pub initial_preheat: f32,
+    pub initial_timers: Vec<f32>,
+    pub initial_fuel: i64,
+    /// 每次命中的 `(speed, traveled, age)` 观测。
+    pub hit_speed_traveled_age: Vec<(f32, f32, f32)>,
+    /// 每次命中的 `hit_frame`（验收节奏/命中帧）。
+    pub hit_frames: Vec<u64>,
+    pub expired_max_age: u64,
+    pub expired_range: u64,
+    pub expired_target_dead: u64,
+    /// 479560 两轴累积角（弧度）与真正转过的 tick 数——验收「WE810 炮塔 45°/s 转向」。
+    pub turret_yaw_rad: f32,
+    pub turret_pitch_rad: f32,
+    pub slew_turned_ticks: u64,
+    /// 首次候选时三管的 θ（度）。
+    pub first_candidate_theta_deg: Option<[f32; 3]>,
+    /// 已发弹候选里走 1/1 替代分支（`rng_substituted=true`）/ 确定分支（`rng_flags_certain=true`）的条数。
+    pub fired_rng_substituted: u64,
+    pub fired_rng_certain: u64,
 }
 
 /// docs/254 + docs/257（`slg-real`）：读 `STAGE #87` 的 au 帧矩阵，取默认可玩流程本关真实对
@@ -2226,6 +2393,20 @@ pub(crate) struct SlgScene {
     /// 打开；默认游玩恒 false。
     #[cfg(feature = "slg-real")]
     m1_mu102_we400_on: bool,
+    /// docs/281（`slg-real`）：MU103/WE810 第四实例的 au 出生帧真值 `(MU103, MU201)`。
+    /// 只有总开关 [`M1_ENABLE_MU103_WE810`] 打开且 payload 在 [`M1_REAL_WE810_PAIRS`] 表内才读；
+    /// 默认关 → `None`（不读文件、`files_read` 不变）。
+    #[cfg(feature = "slg-real")]
+    m1_real_mu103_au: Option<([f32; 16], [f32; 16])>,
+    /// docs/281（`slg-real`）：MU103→MU201 的真实接近态 + WE810 运行态（第四实例）。
+    /// 默认关 → 恒 `None`（不建态、不驱动、不让位）。
+    #[cfg(feature = "slg-real")]
+    m1_real_mu103: Option<M1RealMu103>,
+    /// docs/281（`slg-real`）：MU103/WE810 第四实例的运行态开关（初值 = 编译期常量
+    /// [`M1_ENABLE_MU103_WE810`] = `false`）。只有测试夹具用 `force_m1_mu103_we810_for_test`
+    /// 打开；默认游玩恒 false。
+    #[cfg(feature = "slg-real")]
+    m1_mu103_we810_on: bool,
     /// docs/254（`slg-real`）：**仅单测**用来做 A/B 对照（关掉接近步 → 逐字节回到旧默认局）。
     #[cfg(feature = "slg-real")]
     m1_real_off: bool,
@@ -2247,6 +2428,13 @@ pub(crate) struct SlgScene {
     /// 489E50 接近 + WE400 火控/实弹。默认局没有任何入口能置位（恒 false）。
     #[cfg(all(feature = "slg-real", test))]
     m1_mu102_only_fixture: bool,
+    /// docs/281：**仅单测夹具** —— 「只有 MU103 真实」的长计时线：关闭主实例（MU101）与
+    /// MU100/MU102 第二/第三实例（若开关也开）并压制全部 M1 占位伤害，只留 MU103 第四实例的
+    /// 真实 489E50 接近 + WE810 火控/实弹。默认局没有任何入口能置位（恒 false）。
+    /// 存在的理由：默认 0111 在 29.32s 全歼结束，而 MU103 初距 21771.771、UN1530 `A=25`/
+    /// `s_max=150` → 进 state1（far=5000）约 115s、到停点 3800 约 124s，默认局根本走不到。
+    #[cfg(all(feature = "slg-real", test))]
+    m1_mu103_only_fixture: bool,
 }
 
 impl SlgScene {
@@ -2270,25 +2458,33 @@ impl SlgScene {
     where
         F: FnMut(&str) -> Result<Vec<u8>, String>,
     {
-        Self::start_with_opts(payload, read, M1_ENABLE_MU100_WE100, M1_ENABLE_MU102_WE400)
+        Self::start_with_opts(
+            payload,
+            read,
+            M1_ENABLE_MU100_WE100,
+            M1_ENABLE_MU102_WE400,
+            M1_ENABLE_MU103_WE810,
+        )
     }
 
-    /// docs/279/280：`start_with` 的实现；`enable_mu100` / `enable_mu102` = 是否打开
-    /// MU100/WE100 第二实例 / MU102/WE400 第三实例（生产 = 编译期常量，二者都 false；
-    /// 测试夹具用 `start_mu100_we100_for_test` / `start_mu102_we400_for_test` 各开一个 ——
-    /// 只有这时才多读对应的 au 帧 `GA001` / `GA004`）。
+    /// docs/279/280/281：`start_with` 的实现；`enable_mu100` / `enable_mu102` / `enable_mu103` =
+    /// 是否打开 MU100/WE100 第二实例 / MU102/WE400 第三实例 / MU103/WE810 第四实例（生产 = 编译期
+    /// 常量，三者都 false；测试夹具用 `start_mu100_we100_for_test` / `start_mu102_we400_for_test` /
+    /// `start_mu103_we810_for_test` 各开一个 —— 只有这时才多读对应的 au 帧 `GA001` / `GA004` /
+    /// `FRIENDLY01`）。
     fn start_with_opts<F>(
         payload: u16,
         mut read: F,
         enable_mu100: bool,
         enable_mu102: bool,
+        enable_mu103: bool,
     ) -> Result<Self, String>
     where
         F: FnMut(&str) -> Result<Vec<u8>, String>,
     {
-        // 不带 `slg-real` 时这两个开关不参与任何建态（保持无新增警告）。
+        // 不带 `slg-real` 时这些开关不参与任何建态（保持无新增警告）。
         #[cfg(not(feature = "slg-real"))]
-        let _ = (enable_mu100, enable_mu102);
+        let _ = (enable_mu100, enable_mu102, enable_mu103);
         let table_name = table_name_for_payload(payload);
         if !M1_SUPPORTED_PAYLOADS.contains(&payload) {
             return Err(format!(
@@ -2633,6 +2829,18 @@ impl SlgScene {
             m1_real_mu102: None,
             #[cfg(feature = "slg-real")]
             m1_mu102_we400_on: enable_mu102,
+            // docs/281：MU103/WE810 第四实例的 au 出生帧（FRIENDLY01 / ENEMY01）。默认关 → 不读、None。
+            #[cfg(feature = "slg-real")]
+            m1_real_mu103_au: if enable_mu103 && payload == 0x0111 {
+                m1_real_we810_for_payload(payload)
+                    .and_then(|(owner_id, target_id)| read_m1_real_au_rows(&mut read, &stage, owner_id, target_id))
+            } else {
+                None
+            },
+            #[cfg(feature = "slg-real")]
+            m1_real_mu103: None,
+            #[cfg(feature = "slg-real")]
+            m1_mu103_we810_on: enable_mu103,
             #[cfg(feature = "slg-real")]
             m1_real_off: false,
             hud_hp_probe: false,
@@ -2640,6 +2848,8 @@ impl SlgScene {
             m1_mu100_only_fixture: false,
             #[cfg(all(feature = "slg-real", test))]
             m1_mu102_only_fixture: false,
+            #[cfg(all(feature = "slg-real", test))]
+            m1_mu103_only_fixture: false,
         };
         let (aw_alive, ef_alive) = scene.living();
         let init = format!(
@@ -2860,6 +3070,10 @@ impl SlgScene {
         // 排在 MU101、MU100 之后：顺序固定 MU101 → MU100 → MU102。
         #[cfg(feature = "slg-real")]
         self.m1_real_mu102_step(dt);
+        // docs/281（`slg-real`）：MU103/WE810 第四实例（默认关的新开关；关 → 空操作）。
+        // 排在最后：顺序固定 MU101 → MU100 → MU102 → MU103。
+        #[cfg(feature = "slg-real")]
+        self.m1_real_mu103_step(dt);
         // docs/227（仅 debug-tools）：`--cam-script m2approach` 的单舰真实移动子集接管本局单位更新：
         // 只推进 MU101 的 489E50 任务 + 47DBB0/E0B0/E170 + 47EAA0→455C20 普通分支；其余单位保持静止，
         // 不走 M1 占位开火/伤害。默认局/其它脚本该字段恒 None → 下面的旧 M1 占位逻辑逐字不变。
@@ -2889,6 +3103,9 @@ impl SlgScene {
         // docs/280（默认关的新开关）：MU102 第三实例的真实 owner —— 占位不得再当攻击者。
         #[cfg(feature = "slg-real")]
         let m1_we400_owner = self.m1_real_mu102_owner_idx();
+        // docs/281（默认关的新开关）：MU103 第四实例的真实 owner —— 占位不得再当攻击者。
+        #[cfg(feature = "slg-real")]
+        let m1_we810_owner = self.m1_real_mu103_owner_idx();
         // docs/252（**仅 `--cam-script m2realjudgeloss`**，显式调试压制）：`n = 0` → 下面整段占位
         // （选敌 / 冷却 / 占位伤害 `ceil(max_hp/shots_to_kill)` / 击毁计数）一行都不跑 ⇒ 双方占位伤害
         // 恒 0，只留 MU101↔MU201 的真实子集。其它路线该标志恒 false → `n = units.len()`，逐字节不变。
@@ -2913,6 +3130,11 @@ impl SlgScene {
             // docs/280：MU102 第三实例的 owner 已真实化 → 占位不得对它结算（也不当攻击者）。
             #[cfg(feature = "slg-real")]
             if m1_we400_owner == Some(i) {
+                continue;
+            }
+            // docs/281：MU103 第四实例的 owner 已真实化 → 占位不得对它结算（也不当攻击者）。
+            #[cfg(feature = "slg-real")]
+            if m1_we810_owner == Some(i) {
                 continue;
             }
             // docs/254（默认可玩流程的唯一真实对）：
@@ -3600,7 +3822,7 @@ impl SlgScene {
         // docs/279：**仅单测夹具**「只有 MU100 真实」：主实例（MU101 的 0x1002/WE200/WE202/WE670）
         // 整个不建态/不驱动（默认局恒 false → 一位不改）。
         #[cfg(all(feature = "slg-real", test))]
-        if self.m1_mu100_only_fixture || self.m1_mu102_only_fixture {
+        if self.m1_mu100_only_fixture || self.m1_mu102_only_fixture || self.m1_mu103_only_fixture {
             return;
         }
         if self.m1_real.is_none() && !self.m1_real_approach_init() {
@@ -3762,7 +3984,7 @@ impl SlgScene {
     fn m1_real_mu100_route(&self) -> bool {
         // docs/280：**仅单测夹具**「只有 MU102 真实」：MU100 第二实例不建态（即使其开关开）。
         #[cfg(all(feature = "slg-real", test))]
-        if self.m1_mu102_only_fixture {
+        if self.m1_mu102_only_fixture || self.m1_mu103_only_fixture {
             return false;
         }
         if !self.m1_mu100_we100_on || self.m1_real_off || self.finished || self.last_code.is_some() {
@@ -4471,7 +4693,7 @@ impl SlgScene {
     fn m1_real_mu102_route(&self) -> bool {
         // docs/279：**仅单测夹具**「只有 MU100 真实」：MU102 第三实例不建态。
         #[cfg(all(feature = "slg-real", test))]
-        if self.m1_mu100_only_fixture {
+        if self.m1_mu100_only_fixture || self.m1_mu103_only_fixture {
             return false;
         }
         if !self.m1_mu102_we400_on || self.m1_real_off || self.finished || self.last_code.is_some() {
@@ -5160,6 +5382,753 @@ impl SlgScene {
                     c.fuel_before,
                     c.fuel_after,
                     tick.cooldown_after,
+                );
+                println!("{msg}");
+                self.push_log(msg);
+            }
+        }
+        st.weapon = Some(w);
+    }
+
+    // =====================================================================
+    // docs/281（Round127，`slg-real`）：MU103 / WE810 第四实例（默认关的新开关）
+    // =====================================================================
+
+    /// docs/281：第四实例是否可建态/可驱动。默认关（`m1_mu103_we810_on=false`）→ 恒 false。
+    #[cfg(feature = "slg-real")]
+    fn m1_real_mu103_route(&self) -> bool {
+        // 仅单测夹具「只有 MU100 / 只有 MU102 真实」：MU103 第四实例不建态。
+        #[cfg(all(feature = "slg-real", test))]
+        if self.m1_mu100_only_fixture || self.m1_mu102_only_fixture {
+            return false;
+        }
+        if !self.m1_mu103_we810_on || self.m1_real_off || self.finished || self.last_code.is_some() {
+            return false;
+        }
+        if self.hud_hp_probe {
+            return false;
+        }
+        if m1_real_we810_for_payload(self.payload).is_none() {
+            return false;
+        }
+        let Some((owner_id, _)) = m1_real_we810_for_payload(self.payload) else {
+            return false;
+        };
+        let Some(owner) = self.units.iter().find(|u| u.mu_id == owner_id && u.is_aw() && u.alive) else {
+            return false;
+        };
+        if owner.order != ORDER_ATTACK {
+            return false;
+        }
+        #[cfg(feature = "debug-tools")]
+        {
+            if self.debug_m2approach.is_some()
+                || self.debug_beam_only
+                || self.debug_m2battle
+                || self.debug_hold_kill_finish
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// docs/281：MU103 已建态时的 owner 下标（占位让位用）。默认关 → None。
+    #[cfg(feature = "slg-real")]
+    fn m1_real_mu103_owner_idx(&self) -> Option<usize> {
+        self.m1_real_mu103.as_ref().map(|s| s.owner_idx)
+    }
+
+    /// docs/281：每 tick 驱动 MU103 第四实例（`step_units` 在 `m1_real_mu102_step` 之后调用）。
+    /// 默认关 → 空操作。事件级日志：setup / state1 / 停进 / 每发 FIRE / 每发 HIT / EXPIRE / 击毁。
+    #[cfg(feature = "slg-real")]
+    fn m1_real_mu103_step(&mut self, dt: f32) {
+        use super::r#move::{advance_motion_47eaa0, tick_489e50, MoveMode, MoveTarget, TaskAction};
+
+        if self.m1_real_mu103.is_none() && !self.m1_real_mu103_init() {
+            return;
+        }
+        let Some(mut st) = self.m1_real_mu103.take() else {
+            return;
+        };
+        if st.stopped {
+            // 冻结的是位移，不是战斗：WE810 火控/已发弹体照旧每 tick 驱动。
+            self.m1_real_drive_we810(&mut st, dt);
+            self.m1_real_mu103 = Some(st);
+            return;
+        }
+        let owner_id = self.units[st.owner_idx].mu_id.clone();
+        let target_id = self.units[st.target_idx].mu_id.clone();
+        let owner_alive = self.units[st.owner_idx].alive;
+        let target_alive = self.units[st.target_idx].alive;
+        let dist = super::r#move::len3([
+            st.target_pos[0] - self.units[st.owner_idx].pos[0],
+            st.target_pos[1] - self.units[st.owner_idx].pos[1],
+            st.target_pos[2] - self.units[st.owner_idx].pos[2],
+        ]);
+        if !owner_alive || !target_alive {
+            st.stopped = true;
+            st.stopped_at = Some((self.frame, dist));
+            let line = if target_alive {
+                format!(
+                    "[SLG-WE810 t={:.2}s f={}] {owner_id} 已阵亡 → 停止接近（MU103 第四实例失效；已发 WE810 弹体仍按真实规则推进）",
+                    self.battle_elapsed, self.frame
+                )
+            } else {
+                format!(
+                    "[SLG-WE810 t={:.2}s f={}] {target_id} 已被真实规则击毁 → {owner_id} 停止接近（共享 HP 账已归零；已发 WE810 弹体继续推进到失效）",
+                    self.battle_elapsed, self.frame
+                )
+            };
+            println!("{line}");
+            self.push_log(line);
+            self.m1_real_drive_we810(&mut st, dt);
+            self.m1_real_mu103 = Some(st);
+            return;
+        }
+        // docs/281：**per-unit 停点** —— MU103 用 `dist <= 3800`（我方设计值，WE810 射程
+        // [1000,4000] 内，`< far=5000` 且 `> near=1000`），**不调用** `m1_real_beam_gate` /
+        // `step_beam_unit`（MU103 是 UN1530，不是 0x1002 类）。顺序同 MU101/MU100/MU102：先判停，再 tick。
+        if dist <= M1_REAL_MU103_STANDOFF {
+            st.stopped = true;
+            st.stopped_at = Some((self.frame, dist));
+            let inst = self
+                .real3d
+                .as_ref()
+                .and_then(|r| r.debug_unit_world_rows(&owner_id))
+                .map(|m| format!("({:.1},{:.1},{:.1})", m[12], m[13], m[14]))
+                .unwrap_or_else(|| "无 3D".to_string());
+            let line = format!(
+                "[SLG-WE810 t={:.2}s f={}] {owner_id} 已推进到自己的停点 {:.0}（WE810 射程 [1000,4000] 内；**我方接近步设计值，非原版数值**）：\
+                 d={:.1}；规则层 P=({:.1},{:.1},{:.1})，3D 实例 P={inst}（同步）→ **停止推进并冻结位姿**（不调用 m1_real_beam_gate / step_beam_unit：MU103 是 UN1530，不是 0x1002 类）；\
+                 后续每 tick 仍由真实 WE810 火控（ProfileFireControl，state1 已交接）判定开火/命中",
+                self.battle_elapsed,
+                self.frame,
+                M1_REAL_MU103_STANDOFF,
+                dist,
+                st.unit.pos[0],
+                st.unit.pos[1],
+                st.unit.pos[2],
+            );
+            println!("{line}");
+            self.push_log(line);
+            self.m1_real_drive_we810(&mut st, dt);
+            self.m1_real_mu103 = Some(st);
+            return;
+        }
+        // 真实 489E50 一帧（UN1530 的 far=5000/near=1000/A=25 真值）+ 47EAA0 宏观步（速度位移/燃料）。
+        let target = MoveTarget {
+            pos: st.target_pos,
+            speed: 0.0, // MU201 静止
+            forward: st.target_forward,
+            valid: true,
+            flag_48: 0.0,
+        };
+        let step = tick_489e50(&mut st.task, &mut st.unit, &target, dt);
+        let aw_state = match step.action {
+            TaskAction::TurnAndThrottle(MoveMode::Spare) => 1,
+            TaskAction::FullThrottle => 2,
+            _ => 0,
+        };
+        if aw_state != 0 {
+            st.aw_state = aw_state;
+        }
+        if aw_state == 1 && st.first_state1.is_none() {
+            st.first_state1 = Some((self.frame, dist));
+            let line = format!(
+                "[SLG-WE810 t={:.2}s f={}] {owner_id} 进入 state1（489E50 TRANSITION / Spare；dist {:.1} < far=5000，UN1530 真表）：\
+                 由 state1 交接 WE810 火控（aw_state=1）；继续接近到停点 {:.0}",
+                self.battle_elapsed, self.frame, dist, M1_REAL_MU103_STANDOFF
+            );
+            println!("{line}");
+            self.push_log(line);
+        }
+        let _ = advance_motion_47eaa0(&mut st.unit, dt);
+        st.frames = st.frames.saturating_add(1);
+        // 写回规则层（pos + 3×3 朝向 + 平移 + 燃料）+ 3D 实例世界矩阵。
+        self.units[st.owner_idx].pos = st.unit.pos;
+        self.units[st.owner_idx].fuel = st.unit.fuel;
+        {
+            let m = &mut self.units[st.owner_idx];
+            for r in 0..3 {
+                for c in 0..3 {
+                    m.matrix[r * 4 + c] = st.unit.rot[r][c];
+                }
+                m.matrix[r * 4 + 3] = 0.0;
+            }
+            m.matrix[12] = st.unit.pos[0];
+            m.matrix[13] = st.unit.pos[1];
+            m.matrix[14] = st.unit.pos[2];
+            m.matrix[15] = 1.0;
+        }
+        if let Some(r3d) = self.real3d.as_mut() {
+            let _ = r3d.debug_set_unit_world(&owner_id, st.unit.rot, st.unit.pos);
+        }
+        self.m1_real_drive_we810(&mut st, dt);
+        self.m1_real_mu103 = Some(st);
+    }
+
+    /// docs/281：一次性建立 MU103 第四实例（真实 UN1530 机动 + 坐标桥 + WE810 运行态）。
+    /// 前置：第四实例开关开（默认 false）+ 0x0111 + MU103 已下攻击令 + 读到 `FRIENDLY01`/`ENEMY01` au 帧。
+    #[cfg(feature = "slg-real")]
+    fn m1_real_mu103_init(&mut self) -> bool {
+        if self.m1_real_mu103.is_some() {
+            return true;
+        }
+        if !self.m1_real_mu103_route() {
+            return false;
+        }
+        let Some((owner_id, target_id)) = m1_real_we810_for_payload(self.payload) else {
+            return false;
+        };
+        let Some((owner_rows, target_rows)) = self.m1_real_mu103_au else {
+            return false;
+        };
+        let Some(owner_idx) = self
+            .units
+            .iter()
+            .position(|u| u.mu_id == owner_id && u.is_aw() && u.alive)
+        else {
+            return false;
+        };
+        let Some(target_idx) = self
+            .units
+            .iter()
+            .position(|u| u.mu_id == target_id && !u.is_aw() && u.alive)
+        else {
+            return false;
+        };
+        let fuel = self.units[owner_idx].fuel;
+        // docs/281 真表 `#110..#134`：UN1530（不是 UN1001/UN1002/UN1004 的替身）。
+        let unit = super::r#move::MotionUnitState::un1530_from_world_rows(owner_rows, fuel);
+        let target_pos = [target_rows[12], target_rows[13], target_rows[14]];
+        let target_forward = [target_rows[8], target_rows[9], target_rows[10]];
+        let initial_dist = super::r#move::len3([
+            target_pos[0] - unit.pos[0],
+            target_pos[1] - unit.pos[1],
+            target_pos[2] - unit.pos[2],
+        ]);
+        // ---- 目标坐标桥：MU201 的规则层 pos/matrix 同步 au 帧 ENEMY01（幂等）----
+        {
+            let m = &mut self.units[target_idx];
+            m.pos = target_pos;
+            for r in 0..3 {
+                for c in 0..3 {
+                    m.matrix[r * 4 + c] = target_rows[r * 4 + c];
+                }
+                m.matrix[r * 4 + 3] = 0.0;
+            }
+            m.matrix[12] = target_pos[0];
+            m.matrix[13] = target_pos[1];
+            m.matrix[14] = target_pos[2];
+            m.matrix[15] = 1.0;
+        }
+        // ---- 坐标桥（只做一次）：MU103 规则层 pos/matrix → au 帧 FRIENDLY01，3D 实例同点 ----
+        {
+            let m = &mut self.units[owner_idx];
+            m.pos = unit.pos;
+            for r in 0..3 {
+                for c in 0..3 {
+                    m.matrix[r * 4 + c] = unit.rot[r][c];
+                }
+                m.matrix[r * 4 + 3] = 0.0;
+            }
+            m.matrix[12] = unit.pos[0];
+            m.matrix[13] = unit.pos[1];
+            m.matrix[14] = unit.pos[2];
+            m.matrix[15] = 1.0;
+            m.target_mu = Some(target_id.to_owned());
+        }
+        if let Some(r3d) = self.real3d.as_mut() {
+            let _ = r3d.debug_set_unit_world(owner_id, unit.rot, unit.pos);
+        }
+        let weapon = self.m1_real_build_we810(owner_idx, target_idx, owner_id, target_id);
+        let spec = unit.spec;
+        let line = format!(
+            "[SLG-WE810] setup（MU103 第四实例；默认关开关 M1_ENABLE_MU103_WE810 仅由测试夹具打开）：{owner_id}→{target_id}｜\
+             真实 UN1530 机动表 #110..#134：normal {:.0}..{:.0}（ω {:.0}°→{:.0}°）/ spare {:.0}..{:.0}（ω {:.0}°→{:.0}°）/ \
+             A={:.0} / fuel_per_1000={} / far={:.0} / near={:.0} / type_1000=true｜\
+             坐标桥：{owner_id} au=({:.1},{:.1},{:.1}) → {target_id} au=({:.1},{:.1},{:.1})，初始距离 {:.3}｜\
+             停点 {:.0}（**我方接近步设计值，非原版数值**；WE810 射程 [1000,4000] 内，< far=5000）｜\
+             占位让位：{owner_id} 不再作为占位攻击者；{target_id} 仍只由真实规则结算（共享同一份 HP 账）｜\
+             **不调用** m1_real_beam_gate / step_beam_unit（MU103 是 UN1530，不是 0x1002 类）｜\
+             owner_type=0x1000（PI1000） / special_weapon64=false / owner_rng_threshold_sum 取 CombatStats（零成长 0.20 < 1.0 → E+68/E+72 非确定，按既有 1/1 替代分支）｜\
+             日志为事件级（setup / state1 / 停进 / 每发 FIRE / 每发 HIT / EXPIRE / 击毁），无逐帧/逐候选/周期汇总",
+            spec.s_min_normal,
+            spec.s_max_normal,
+            spec.omega_normal_at_min_deg,
+            spec.omega_normal_at_max_deg,
+            spec.s_min_spare,
+            spec.s_max_spare,
+            spec.omega_spare_at_min_deg,
+            spec.omega_spare_at_max_deg,
+            spec.accel,
+            spec.fuel_per_1000,
+            spec.far,
+            spec.near,
+            unit.pos[0],
+            unit.pos[1],
+            unit.pos[2],
+            target_pos[0],
+            target_pos[1],
+            target_pos[2],
+            initial_dist,
+            M1_REAL_MU103_STANDOFF,
+        );
+        println!("{line}");
+        self.push_log(line);
+        self.m1_real_mu103 = Some(M1RealMu103 {
+            owner_idx,
+            target_idx,
+            unit,
+            task: super::r#move::MoveTask::new(target_pos),
+            target_pos,
+            target_forward,
+            frames: 0,
+            stopped: false,
+            aw_state: 0,
+            weapon,
+            first_state1: None,
+            stopped_at: None,
+        });
+        true
+    }
+
+    /// docs/281：为 MU103 建 **WE810 运行态**（`ProfileFireControl::from_profile(WE810_SLOT, WE810)` +
+    /// `WeaponShots` + 目标真实包围球/系数 + `DamageGate`）。真实骨架 `ou17A_frame.x` 的
+    /// `ou17_Turret_01` / `muzzle01_1` / `muzzle01_2` / `muzzle01_3`。任一前置不可用 → 只记一条
+    /// 事件级日志 + None（不压任何数值）。
+    #[cfg(feature = "slg-real")]
+    fn m1_real_build_we810(
+        &mut self,
+        owner_idx: usize,
+        target_idx: usize,
+        owner_id: &str,
+        target_id: &str,
+    ) -> Option<M1RealWe810> {
+        use super::weapon::{
+            class_selector_bit, class_selector_for_code, ProfileFireControl, SkeletonFrames, WE810,
+            WE810_CLASS_MASK, WE810_MUZZLE_FRAMES, WE810_SLOT, WE810_TURRET_FRAME, WE810_UNIT_SKELETON,
+        };
+        let Some(sb) = self
+            .real3d
+            .as_ref()
+            .and_then(|r| r.debug_unit_bounding_sphere(target_id))
+        else {
+            let line = format!(
+                "[SLG-WE810] 未启用（默认局 MU103 第四实例）：取不到 {target_id} 真实模型包围球 → {owner_id} 的 WE810 不开火（不压任何数值）"
+            );
+            println!("{line}");
+            self.push_log(line);
+            return None;
+        };
+        let (Some(owner_combat), Some(target_combat)) = (
+            self.units[owner_idx].combat.clone(),
+            self.units[target_idx].combat.clone(),
+        ) else {
+            let line = format!(
+                "[SLG-WE810] 未启用（默认局 MU103 第四实例）：{owner_id}/{target_id} 的 CombatStats 不可用（机师系数缺失）→ WE810 不开火（不压任何数值）"
+            );
+            println!("{line}");
+            self.push_log(line);
+            return None;
+        };
+        let target_class = self.units[target_idx].class_code.clone();
+        let Some(target_class_selector) = class_selector_for_code(&target_class) else {
+            let line = format!(
+                "[SLG-WE810] 未启用（默认局 MU103 第四实例）：目标类码 {target_class:?} 不在选择表映射（CL11/CL12/CL13）→ WE810 不开火"
+            );
+            println!("{line}");
+            self.push_log(line);
+            return None;
+        };
+        let bit = class_selector_bit(target_class_selector);
+        if (bit & WE810_CLASS_MASK) == 0 {
+            let line = format!(
+                "[SLG-WE810] 未启用（默认局 MU103 第四实例）：目标 {target_class}→选择表索引 {target_class_selector}→位值 {bit} 与 WE810 mask 0x{WE810_CLASS_MASK:X} 不匹配 → WE810 不开火"
+            );
+            println!("{line}");
+            self.push_log(line);
+            return None;
+        }
+        let skeleton = match Assets::open_default()
+            .and_then(|a| a.read_path(WE810_UNIT_SKELETON).map_err(|e| format!("读不到 {WE810_UNIT_SKELETON}：{e}")))
+            .and_then(|bytes| SkeletonFrames::from_x_bytes(&bytes))
+        {
+            Ok(s) => s,
+            Err(e) => {
+                let line = format!(
+                    "[SLG-WE810] 未启用（默认局 MU103 第四实例）：{e} → {owner_id} 的 WE810 不开火（不压任何数值）"
+                );
+                println!("{line}");
+                self.push_log(line);
+                return None;
+            }
+        };
+        for name in [
+            WE810_TURRET_FRAME,
+            WE810_MUZZLE_FRAMES[0],
+            WE810_MUZZLE_FRAMES[1],
+            WE810_MUZZLE_FRAMES[2],
+        ] {
+            if skeleton.get(name).is_none() {
+                let line = format!(
+                    "[SLG-WE810] 未启用（默认局 MU103 第四实例）：{WE810_UNIT_SKELETON} 缺少命名帧 {name} → WE810 不开火（不压任何数值）"
+                );
+                println!("{line}");
+                self.push_log(line);
+                return None;
+            }
+        }
+        let target_sphere = super::weapon_shot::TargetSphere { center: sb.center, radius: sb.radius };
+        let target_coeffs = super::weapon_shot::We200TargetCoeffs {
+            sp_ratio_t564: target_combat.sp_ratio,
+            armor_t948: target_combat.armor,
+            defense_t980: target_combat.defense,
+            t952: target_combat.t952,
+        };
+        let src = super::weapon_shot::We200SourceCoeffs {
+            sp_ratio_a564: owner_combat.sp_ratio,
+            a960: owner_combat.a960,
+            a964: owner_combat.a964,
+            a968: owner_combat.a968,
+            attack_a988: owner_combat.attack,
+        };
+        let rng_sum = src.a968 + src.a960 + src.sp_ratio_a564;
+        let v53 = super::weapon_shot::v53_coeff(1.0, target_coeffs.t952, None).unwrap_or(1.0);
+        let raw = super::weapon_shot::raw_4751e0_with(1, 1, WE810.power, &src, &target_coeffs, v53);
+        let dmg = super::weapon_shot::damage_4751e0_int(raw);
+        let fc = ProfileFireControl::from_profile(WE810_SLOT, WE810);
+        let initial_cooldown = fc.cooldown;
+        let initial_preheat = fc.preheat;
+        let initial_timers = fc.timers.clone();
+        let tgt_hp = self.units[target_idx].hp;
+        let tgt_max = self.units[target_idx].max_hp;
+        let line = format!(
+            "[SLG-WE810] setup（默认可玩流程第四实例；默认关开关仅由测试夹具打开）：{owner_id} 槽0 真实 WE810「电磁轨道炮」→ {target_id}｜\
+             真实骨架 {WE810_UNIT_SKELETON}（{} 命名帧；turret={WE810_TURRET_FRAME}、muzzles={}/{}/{} 均在）｜\
+             真实 Wepon1.idx WE810：{} 管 / 错峰 +52={:.2}s（三管同帧齐射）/ cooldown +168={:.2}s / power +172={:.0} / fuel +180={} / speed +184={:.0} / \
+             lead_max +216={:.1}s / tol +152={:.0}° / spread +156={:.0}° / range [{:.0},{:.0}] / mask 0x{:X} / turn +188={:.0}｜\
+             炮塔 +24={:.0}°/s、水平限位 +28={:.0}°、垂直上限 +32={:.0}° / 下限 +36={:.0}°（479560 会真的转；容差 3°）｜\
+             目标 {target_id}（{}）{target_class}→选择表索引 {target_class_selector}→位值 {bit}；& mask = {} 通过｜\
+             4751E0：v53={v53:.3} raw(1/1)={raw:.4} → dmg={dmg}（同一个 raw_4751e0_with/damage_4751e0_int；**不写死伤害**）｜\
+             owner_type=0x1000（PI1000）/ special_weapon64=false / owner_rng_threshold_sum={rng_sum:.2}（CombatStats 实取；< 1.0 → 非确定，既有政策走 1/1 替代分支，rng_substituted=true；不声称原版必然 1/1）｜\
+             真实目标包围球（真实模型顶点 × 当前世界矩阵）：center=({:.3},{:.3},{:.3}) radius={:.3}；{target_id} HP {tgt_hp}/{tgt_max}｜\
+             ProfileFireControl::from_profile(WE810_SLOT, WE810) + WeaponShots + DamageGate（与 WE810 切片同一内核，未调任何数值）｜\
+             **日志为事件级**（setup / state1 / 停进 / 每发 FIRE / 每发 HIT / 每发 EXPIRE / 击毁）",
+            skeleton.len(),
+            WE810_MUZZLE_FRAMES[0],
+            WE810_MUZZLE_FRAMES[1],
+            WE810_MUZZLE_FRAMES[2],
+            WE810.barrel_count,
+            WE810.stagger,
+            WE810.cooldown,
+            WE810.power,
+            WE810.fuel_cost,
+            WE810.bullet_speed,
+            WE810.lead_max,
+            WE810.tolerance_rad.to_degrees(),
+            WE810.spread_rad.to_degrees(),
+            WE810.min_range,
+            WE810.max_range,
+            WE810.class_mask,
+            WE810.turn_rate,
+            WE810.turret_rate.to_degrees(),
+            WE810.turret_yaw_limit.to_degrees(),
+            WE810.turret_pitch_hi.to_degrees(),
+            WE810.turret_pitch_lo.to_degrees(),
+            self.units[target_idx].un_type,
+            bit & WE810_CLASS_MASK,
+            sb.center[0],
+            sb.center[1],
+            sb.center[2],
+            sb.radius,
+        );
+        println!("{line}");
+        self.push_log(line);
+        Some(M1RealWe810 {
+            fc,
+            skeleton,
+            target_class_selector,
+            target_class_code: target_class.trim().to_owned(),
+            stats: super::weapon::WeaponStats::default(),
+            initial_cooldown,
+            initial_preheat,
+            initial_timers,
+            initial_fuel: self.units[owner_idx].fuel,
+            shots: super::weapon_shot::WeaponShots::default(),
+            target_sphere,
+            target_coeffs,
+            // 4751E0 扣血门：与 WE200/WE100/WE400 同一份取证值（ctx+8852=0 / T+1440 bit0x20 / T+1180=0）。
+            damage_gate: super::weapon_shot::DamageGate { ctx_8852: 0, target_1440: 0x20, target_1180: 0 },
+            logged_ends: 0,
+            killed_by: None,
+            min_theta_deg: [f32::INFINITY; 3],
+            first_fire_frame: None,
+            slew_turned_ticks: 0,
+            first_candidate_theta_deg: None,
+            fired_rng_substituted: 0,
+            fired_rng_certain: 0,
+        })
+    }
+
+    /// docs/281：MU103 第四实例的每 tick 驱动（WE810：三管同帧齐射 / 2.0s 冷却 / 1500 弹速移动弹）。
+    ///
+    /// 顺序同 `m1_real_drive_we100`：**先 `advance` 旧弹**（线段-球 → 4751E0 → 写回
+    /// `self.units[MU201].hp` 这一份共享账），**再**在 `aw_state != 0 && 目标存活` 时
+    /// `ProfileFireControl::tick`（炮塔/三枪口 = 真实 `ou17A_frame.x` 命名帧 × 本 tick MU103 世界矩阵；
+    /// 炮塔按 WE810 profile 的 45°/s 经既有 `slew_turret_479560` 转向）；每个 `fired` 候选 →
+    /// `spawn_from_profile_candidate(..., &WE810, ...)`（真实 WE810 profile 事件）。
+    #[cfg(feature = "slg-real")]
+    fn m1_real_drive_we810(&mut self, st: &mut M1RealMu103, dt: f32) {
+        let Some(mut w) = st.weapon.take() else {
+            return;
+        };
+        let owner_idx = st.owner_idx;
+        let target_idx = st.target_idx;
+        let frame = self.frame;
+        let state = st.aw_state;
+        let owner_id = self.units[owner_idx].mu_id.clone();
+        let target_id = self.units[target_idx].mu_id.clone();
+        // ---- 1) 先推进已存在的 WE810 弹体 ----
+        if w.shots.active_count() > 0 {
+            use super::weapon_shot::ShotTargetState;
+            let mut tgt_state = ShotTargetState {
+                alive: self.units[target_idx].alive,
+                sphere: w.target_sphere,
+                hp: self.units[target_idx].hp,
+                max_hp: self.units[target_idx].max_hp,
+            };
+            let hits = w.shots.advance(dt, frame, state, &mut tgt_state, &w.damage_gate, None);
+            self.units[target_idx].hp = tgt_state.hp.max(0);
+            let t_hit = self.battle_elapsed;
+            if !tgt_state.alive && self.units[target_idx].alive {
+                self.units[target_idx].alive = false;
+                self.units[target_idx].target_mu = None;
+                if self.units[owner_idx].is_aw() && !self.units[target_idx].is_aw() {
+                    self.ef_destroyed_by_aw += 1;
+                }
+                w.killed_by = Some("WE810");
+            }
+            for h in &hits {
+                let msg = format!(
+                    "[SLG-WE810 t={:.2}s f={} state={} HIT] shot={} slot={} barrel={} | age={:.4}s speed={:.2} traveled={:.2} prevPos=({:.3},{:.3},{:.3}) hitPos=({:.3},{:.3},{:.3}) | \
+                     线段-球：targetCenter=({:.3},{:.3},{:.3}) targetRadius={:.3} selfRadius={:.3} closestDist={:.3}（≤半径 → 命中；真实模型包围球 debug 近似，非原版 CShot 几何碰撞）| \
+                     4751E0：hp_ratio={:.5} v53={:.3} A+564={:.2} W+172={:.1} A+988={:.3} A+964={:.3} E+68={} E+72={} T+564={:.2} T+948={} T+980={:.2} T+952={:.3} → raw={:.4} → dmg={}（trunc/max10）| \
+                     HP {}→{} gate={} hpApplied={} killed={} | 写回 {target_id}.hp（M1Unit.hp，与 MU101/0x1002/WE200/WE100/WE400 同一份）；4751E0 真值、未调任何数值",
+                    t_hit,
+                    frame,
+                    h.state,
+                    h.shot_id,
+                    h.slot,
+                    h.barrel,
+                    h.age,
+                    h.speed,
+                    h.traveled,
+                    h.prev_pos[0], h.prev_pos[1], h.prev_pos[2],
+                    h.hit_pos[0], h.hit_pos[1], h.hit_pos[2],
+                    h.target_center[0], h.target_center[1], h.target_center[2],
+                    h.target_radius,
+                    h.self_radius,
+                    h.closest_distance,
+                    h.hp_ratio,
+                    h.v53,
+                    h.sp_ratio_a564,
+                    h.power,
+                    h.attack_a988,
+                    h.a964,
+                    h.e68,
+                    h.e72,
+                    w.target_coeffs.sp_ratio_t564,
+                    w.target_coeffs.armor_t948,
+                    w.target_coeffs.defense_t980,
+                    w.target_coeffs.t952,
+                    h.raw,
+                    h.dmg,
+                    h.hp_before,
+                    h.hp_after,
+                    h.gate_open,
+                    h.hp_applied,
+                    h.killed,
+                );
+                println!("{msg}");
+                self.push_log(msg);
+                if h.killed {
+                    let kmsg = format!(
+                        "[SLG-WE810 t={:.2}s f={}] KILL：{target_id} 被 {owner_id} 槽0 真实 WE810「电磁轨道炮」命中击毁（HP {}→0；4751E0 真值；普通武器链 478A80→结构体弹体→真实模型包围球近似命中，**不是** 0x1002 光束）",
+                        t_hit, frame, h.hp_before
+                    );
+                    println!("{kmsg}");
+                    self.push_log(kmsg);
+                }
+            }
+            let total_ends = w.shots.end_log.len();
+            let mut from = w.logged_ends.min(total_ends);
+            while from < total_ends {
+                let (id, end) = w.shots.end_log[from];
+                from += 1;
+                let sh = w.shots.shots.iter().find(|s| s.id == id);
+                let emsg = format!(
+                    "[SLG-WE810 t={:.2}s f={} state={} EXPIRE] shot={} end={} age={:.4}s traveled={:.2} pos=({:.3},{:.3},{:.3}) | 失效原因：{}（射程/寿命/目标死亡；不结算伤害）",
+                    t_hit,
+                    frame,
+                    state,
+                    id,
+                    end.label(),
+                    sh.map_or(0.0, |s| s.age),
+                    sh.map_or(0.0, |s| s.traveled),
+                    sh.map_or(0.0, |s| s.pos[0]),
+                    sh.map_or(0.0, |s| s.pos[1]),
+                    sh.map_or(0.0, |s| s.pos[2]),
+                    end.label(),
+                );
+                println!("{emsg}");
+                self.push_log(emsg);
+            }
+            w.logged_ends = total_ends;
+        }
+        // ---- 2) 再驱动 WE810 火控（仅 state != 0 且目标存活）----
+        let target_alive = self.units[target_idx].alive;
+        if state != 0 && target_alive {
+            use super::weapon::{
+                frame_pose, mat4_mul, ProfileTickInputs, WeaponTarget, OWNER_TYPE_MU103,
+                WE810, WE810_MUZZLE_FRAMES, WE810_TURRET_FRAME, WE810_UNIT_SKELETON,
+            };
+            let Some(src) = self.units[owner_idx].combat.as_ref().map(|oc| {
+                super::weapon_shot::We200SourceCoeffs {
+                    sp_ratio_a564: oc.sp_ratio,
+                    a960: oc.a960,
+                    a964: oc.a964,
+                    a968: oc.a968,
+                    attack_a988: oc.attack,
+                }
+            }) else {
+                st.weapon = Some(w);
+                return;
+            };
+            // 单位世界矩阵 = 3D 实例当前帧（读不到才用移动子集拼）；与 WE200/WE670/WE100/WE400 同法。
+            let owner_rows = self
+                .real3d
+                .as_ref()
+                .and_then(|r| r.debug_unit_world_rows(&owner_id))
+                .unwrap_or_else(|| m2approach_unit_world_rows(&st.unit));
+            let turret_local = w
+                .skeleton
+                .get(WE810_TURRET_FRAME)
+                .expect("m1_real_build_we810 已校验 turret 帧存在");
+            let muzzle_locals = [
+                w.skeleton.get(WE810_MUZZLE_FRAMES[0]).expect("已校验 muzzle01_1 帧存在"),
+                w.skeleton.get(WE810_MUZZLE_FRAMES[1]).expect("已校验 muzzle01_2 帧存在"),
+                w.skeleton.get(WE810_MUZZLE_FRAMES[2]).expect("已校验 muzzle01_3 帧存在"),
+            ];
+            let turret_world = mat4_mul(&turret_local, &owner_rows);
+            let muzzle_worlds = [
+                mat4_mul(&muzzle_locals[0], &owner_rows),
+                mat4_mul(&muzzle_locals[1], &owner_rows),
+                mat4_mul(&muzzle_locals[2], &owner_rows),
+            ];
+            let rng_sum = src.a968 + src.a960 + src.sp_ratio_a564;
+            let inputs = ProfileTickInputs {
+                turret: frame_pose(&turret_world),
+                muzzles: muzzle_worlds.iter().map(frame_pose).collect(),
+                target: WeaponTarget {
+                    pos: st.target_pos,
+                    speed: 0.0, // MU201 静止
+                    forward: st.target_forward,
+                    class_selector: w.target_class_selector,
+                    target_1192_positive: target_alive,
+                },
+                // docs/277 §1.3：MU103 = PI1000 → unit+432 = 0x1000（活目标照常放行）。
+                owner_type: OWNER_TYPE_MU103,
+                paused_448: false,
+                paused_452: false,
+                special_weapon64: false, // WE810 +64=0x810 != ctx+24=0x104
+                fuel: self.units[owner_idx].fuel,
+                fire_gate_closed: false,
+                owner_rng_threshold_sum: rng_sum,
+            };
+            let tick = w.fc.tick(&inputs, dt);
+            if tick.slew.turned {
+                w.slew_turned_ticks = w.slew_turned_ticks.saturating_add(1);
+            }
+            if w.first_candidate_theta_deg.is_none() && !tick.candidates.is_empty() {
+                let mut th = [f32::INFINITY; 3];
+                for c in &tick.candidates {
+                    if c.barrel < 3 {
+                        th[c.barrel] = c.theta_deg;
+                    }
+                }
+                w.first_candidate_theta_deg = Some(th);
+            }
+            if tick.fuel_after != tick.fuel_before {
+                self.units[owner_idx].fuel = tick.fuel_after;
+                st.unit.fuel = tick.fuel_after;
+            }
+            w.stats.record_parts(tick.reloaded, tick.reload_block, &tick.candidates, state, frame);
+            for c in &tick.candidates {
+                if c.barrel < 3 {
+                    w.min_theta_deg[c.barrel] = w.min_theta_deg[c.barrel].min(c.theta_deg);
+                }
+            }
+            let tgt_coeffs = w.target_coeffs;
+            let v53 = super::weapon_shot::v53_coeff(1.0, tgt_coeffs.t952, None).unwrap_or(1.0);
+            for c in tick.candidates.iter().filter(|c| c.fired) {
+                if c.rng_substituted {
+                    w.fired_rng_substituted = w.fired_rng_substituted.saturating_add(1);
+                }
+                if c.rng_flags_certain {
+                    w.fired_rng_certain = w.fired_rng_certain.saturating_add(1);
+                }
+                let Some(id) = w.shots.spawn_from_profile_candidate(
+                    c,
+                    frame,
+                    &WE810,
+                    &src,
+                    &tgt_coeffs,
+                    c.barrel as u16,
+                ) else {
+                    continue;
+                };
+                if w.first_fire_frame.is_none() {
+                    w.first_fire_frame = Some(frame);
+                }
+                let raw = super::weapon_shot::raw_4751e0_with(
+                    c.e68,
+                    c.e72,
+                    WE810.power,
+                    &src,
+                    &tgt_coeffs,
+                    v53,
+                );
+                let dmg = super::weapon_shot::damage_4751e0_int(raw);
+                let msg = format!(
+                    "[SLG-WE810 t={:.2}s f={} state={} FIRE] shot={id} slot={} barrel={} | θ={:.4}°（tol +152={:.1}°）/ range={:.2}（turret→target；WE810 [{:.0},{:.0}] 含端点）/ aim=({:.3},{:.3},{:.3}) / muzzlePos=({:.3},{:.3},{:.3}) dir=({:.4},{:.4},{:.4}) | \
+                     E+0={} E+8={:.0} E+16={} E+20={:.0} E+48={:.1} E+68={} E+72={} | 4751E0：raw={raw:.4} → dmg={dmg}（同一个 raw_4751e0_with/damage_4751e0_int；1/1 替代分支）| \
+                     fuel {}→{}（WE810 +180=5/发）cooldown→{:.2} | owner_type=0x1000 / special_weapon64=false / rng_threshold_sum={rng_sum:.2}（< 1.0 → E+68/E+72 非确定；rng_substituted={}，不声称原版必然 1/1）| 真实骨架 {WE810_UNIT_SKELETON} 帧 × MU103 世界矩阵｜三管同帧齐射（#306=0）",
+                    self.battle_elapsed,
+                    frame,
+                    state,
+                    c.slot,
+                    c.barrel,
+                    c.theta_deg,
+                    c.tolerance_deg,
+                    c.range,
+                    WE810.min_range,
+                    WE810.max_range,
+                    c.aim[0], c.aim[1], c.aim[2],
+                    c.muzzle_pos[0], c.muzzle_pos[1], c.muzzle_pos[2],
+                    c.fire_dir[0], c.fire_dir[1], c.fire_dir[2],
+                    WE810.code,
+                    WE810.power,
+                    WE810.fuel_cost,
+                    WE810.bullet_speed,
+                    WE810.lead_max,
+                    c.e68,
+                    c.e72,
+                    c.fuel_before,
+                    c.fuel_after,
+                    tick.cooldown_after,
+                    c.rng_substituted,
                 );
                 println!("{msg}");
                 self.push_log(msg);
@@ -5973,6 +6942,76 @@ impl SlgScene {
         })
     }
 
+    /// docs/281：**仅单测/诊断** —— MU103 第四实例的只读快照（`None` = 未建态 / 默认关）。
+    #[cfg(feature = "slg-real")]
+    pub fn m1_real_mu103_snapshot(&self) -> Option<M1RealMu103Snapshot> {
+        let st = self.m1_real_mu103.as_ref()?;
+        let a = self.units[st.owner_idx].pos;
+        Some(M1RealMu103Snapshot {
+            owner_idx: st.owner_idx,
+            target_idx: st.target_idx,
+            frames: st.frames,
+            stopped: st.stopped,
+            dist: super::r#move::len3([
+                st.target_pos[0] - a[0],
+                st.target_pos[1] - a[1],
+                st.target_pos[2] - a[2],
+            ]),
+            owner_pos: a,
+            task_state: st.task.state.code(),
+            aw_state: st.aw_state,
+            first_state1: st.first_state1,
+            stopped_at: st.stopped_at,
+            fuel: self.units[st.owner_idx].fuel,
+        })
+    }
+
+    /// docs/281：**仅单测/诊断** —— WE810 运行态累计统计（`None` = 未建态 / 默认关）。
+    #[cfg(feature = "slg-real")]
+    pub fn m1_real_we810_stats(&self) -> Option<M1RealWe810Snapshot> {
+        let st = self.m1_real_mu103.as_ref()?;
+        let w = st.weapon.as_ref()?;
+        Some(M1RealWe810Snapshot {
+            stats: w.stats.clone(),
+            shots_spawned: w.shots.spawned,
+            hits: w.shots.hits,
+            hits_hp_applied: w.shots.hits_hp_applied,
+            hit_formula_damage_total: w.shots.hit_formula_damage_total,
+            hit_damage_total: w.shots.hit_damage_total,
+            min_theta_deg: w.min_theta_deg,
+            hit_rows: w
+                .shots
+                .hit_log
+                .iter()
+                .map(|h| (h.raw, h.dmg, h.power, h.hp_before, h.hp_after, h.hp_applied, h.gate_open))
+                .collect(),
+            fuel: self.units[st.owner_idx].fuel,
+            target_hp: self.units[st.target_idx].hp,
+            killed_by: w.killed_by,
+            first_fire_frame: w.first_fire_frame,
+            initial_cooldown: w.initial_cooldown,
+            initial_preheat: w.initial_preheat,
+            initial_timers: w.initial_timers.clone(),
+            initial_fuel: w.initial_fuel,
+            hit_speed_traveled_age: w
+                .shots
+                .hit_log
+                .iter()
+                .map(|h| (h.speed, h.traveled, h.age))
+                .collect(),
+            hit_frames: w.shots.hit_log.iter().map(|h| h.hit_frame).collect(),
+            expired_max_age: w.shots.expired_max_age,
+            expired_range: w.shots.expired_range,
+            expired_target_dead: w.shots.expired_target_dead,
+            turret_yaw_rad: w.fc.yaw_accum,
+            turret_pitch_rad: w.fc.pitch_accum,
+            slew_turned_ticks: w.slew_turned_ticks,
+            first_candidate_theta_deg: w.first_candidate_theta_deg,
+            fired_rng_substituted: w.fired_rng_substituted,
+            fired_rng_certain: w.fired_rng_certain,
+        })
+    }
+
     /// docs/254（`slg-real`）：默认居里真实对是否已接通（HUD 护栏标签/日志口径用）。
     pub fn m1_real_pair_active(&self) -> bool {
         #[cfg(feature = "slg-real")]
@@ -5993,6 +7032,7 @@ impl SlgScene {
         self.m1_real = None;
         self.m1_real_mu100 = None;
         self.m1_real_mu102 = None;
+        self.m1_real_mu103 = None;
     }
 
     /// docs/279：**仅单测夹具** —— 「只有 MU100 真实」的长计时线：关闭主实例（MU101）并压制
@@ -6003,6 +7043,7 @@ impl SlgScene {
         self.m1_mu100_only_fixture = true;
         self.m1_real = None;
         self.m1_real_mu102 = None;
+        self.m1_real_mu103 = None;
     }
 
     /// docs/279：**仅单测**的夹具开关 —— 打开/关闭 MU100/WE100 第二实例（默认 false）。
@@ -6020,7 +7061,7 @@ impl SlgScene {
     where
         F: FnMut(&str) -> Result<Vec<u8>, String>,
     {
-        Self::start_with_opts(payload, read, true, false)
+        Self::start_with_opts(payload, read, true, false, false)
     }
 
     /// docs/280：**仅单测夹具** —— 「只有 MU102 真实」的长计时线：关闭主实例（MU101）并压制
@@ -6030,6 +7071,7 @@ impl SlgScene {
         self.m1_mu102_only_fixture = true;
         self.m1_real = None;
         self.m1_real_mu100 = None;
+        self.m1_real_mu103 = None;
     }
 
     /// docs/280：**仅单测**的夹具开关 —— 打开/关闭 MU102/WE400 第三实例（默认 false）。
@@ -6047,7 +7089,38 @@ impl SlgScene {
     where
         F: FnMut(&str) -> Result<Vec<u8>, String>,
     {
-        Self::start_with_opts(payload, read, false, true)
+        Self::start_with_opts(payload, read, false, true, false)
+    }
+
+    /// docs/281：**仅单测夹具** —— 「只有 MU103 真实」的长计时线：关闭主实例（MU101）与
+    /// MU100/MU102 第二/第三实例（若开关也开）并压制全部 M1 占位伤害，只留 MU103 第四实例的
+    /// 真实接近 + WE810。默认局没有任何入口能置位（`m1_mu103_only_fixture` 恒 false）。
+    /// 存在的理由：默认 0111 在 29.32s 全歼结束，MU103 初距 21771.771 / UN1530 `A=25` →
+    /// 进 state1（far=5000）约 115s、到停点 3800 约 124s，默认局看不到 WE810。
+    #[cfg(all(feature = "slg-real", test))]
+    pub(crate) fn enable_m1_mu103_only_fixture_for_test(&mut self) {
+        self.m1_mu103_only_fixture = true;
+        self.m1_real = None;
+        self.m1_real_mu100 = None;
+        self.m1_real_mu102 = None;
+    }
+
+    /// docs/281：**仅单测**的夹具开关 —— 打开/关闭 MU103/WE810 第四实例（默认 false）。
+    /// 生产路径没有任何入口能改 `m1_mu103_we810_on`；默认局恒 = 编译期常量 `false`。
+    #[cfg(all(feature = "slg-real", test))]
+    pub(crate) fn force_m1_mu103_we810_for_test(&mut self, on: bool) {
+        self.m1_mu103_we810_on = on;
+    }
+
+    /// docs/281：**仅单测夹具** —— 用“第四实例开关已打开”构造真实场景（等价于编译期把
+    /// `M1_ENABLE_MU103_WE810` 置 true：会多读 `FRIENDLY01`/`ENEMY01` 的 au 帧）。生产路径没有
+    /// 这个入口；默认 `SlgScene::start` 仍走 `M1_ENABLE_MU103_WE810=false`。
+    #[cfg(all(feature = "slg-real", test))]
+    pub(crate) fn start_mu103_we810_for_test<F>(payload: u16, read: F) -> Result<Self, String>
+    where
+        F: FnMut(&str) -> Result<Vec<u8>, String>,
+    {
+        Self::start_with_opts(payload, read, false, false, true)
     }
 
     /// docs/258：**仅单测** —— 挂上真实 3D 实例（`SlgReal3d::load_default(payload)`），使 headless
@@ -6477,7 +7550,7 @@ impl SlgScene {
     pub fn placeholder_damage_suppressed(&self) -> bool {
         // docs/279：**仅单测夹具**「只有 MU100 真实」的长计时线：压制全部 M1 占位伤害。
         #[cfg(all(feature = "slg-real", test))]
-        if self.m1_mu100_only_fixture || self.m1_mu102_only_fixture {
+        if self.m1_mu100_only_fixture || self.m1_mu102_only_fixture || self.m1_mu103_only_fixture {
             return true;
         }
         #[cfg(feature = "debug-tools")]
@@ -12790,6 +13863,23 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
         #[cfg(feature = "slg-real")]
         if self.m1_mu102_we400_on {
             if let Some((owner_id, target_id)) = m1_real_we400_for_payload(self.payload) {
+                let target = self
+                    .units
+                    .iter()
+                    .position(|u| u.mu_id == target_id && !u.is_aw() && u.alive);
+                let owner = self
+                    .units
+                    .iter()
+                    .position(|u| u.mu_id == owner_id && u.is_aw() && u.alive);
+                if let (Some(o), Some(t)) = (owner, target) {
+                    self.units[o].target_mu = Some(self.units[t].mu_id.clone());
+                }
+            }
+        }
+        // docs/281（默认关的新开关）：MU103 第四实例的目标同样**显式钉死** MU103→MU201。
+        #[cfg(feature = "slg-real")]
+        if self.m1_mu103_we810_on {
+            if let Some((owner_id, target_id)) = m1_real_we810_for_payload(self.payload) {
                 let target = self
                     .units
                     .iter()
