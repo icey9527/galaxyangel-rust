@@ -9,6 +9,7 @@
 //! | `sub_425BA0` (`0x425BA0`) | 打开 Backlog：判空 + 计算初始 `read` 游标 | [`Backlog::open`] |
 //! | `sub_425970` (`0x425970`) | 向上翻行（PageUp）：到达最旧槽位停止 | [`Backlog::prev`] |
 //! | `sub_425A70` (`0x425A70`) | 向下翻行（PageDown）：到达 `write` / `read+17` 边界停止 | [`Backlog::next`] |
+//! | `sub_425970` / `sub_425A70` / `sub_425BA0` 的 `flags[1]` / `flags[2]` | 到边置 `4`（禁用、显 `b` 图），可翻置 `0x40` | [`Backlog::can_prev`] / [`Backlog::can_next`] |
 //! | `this+0xF048` | **每槽 1 bit 的「大字体」属性**（100 位 = 13 B） | [`Backlog::large`] |
 //! | `this+0x25CE` | 当前「大字体」标志（由 `\FontSize(n)` 的 `n != 0` 写入） | [`Backlog::set_large`] |
 //!
@@ -117,9 +118,16 @@
 //! （原版缺陷，见 `DIF-S2-1b-011`）。Backlog **没有**其它 per-slot 字段；
 //! 唯一附着在槽上的元数据就是上面那 1 bit。
 //!
-//! 注：本模块当前尚未接入 `modes/adv/mod.rs`，故部分方法先以 `#[allow(dead_code)]` 保留。
-
-#![allow(dead_code, reason = "Backlog 已实现，将在后续步骤接入 modes/adv/mod.rs")]
+//! # [D] 与原版入场标志的一处已知差异
+//!
+//! 原版 `sub_425BA0` 入场时 `flags[1] = 0x40` 的条件是 `wrapped || write >= 17`，
+//! 与「真的还能上翻」并不等价：未回绕 `write = 18` 时 `read = 0` 已到顶，
+//! `↑` 仍亮着，试按一次（`sub_425970` 发现到顶）才置 `4` 禁用。
+//! 本实现按能力派生（[`Backlog::can_prev`]），入场即禁用 —— 与玩家实测
+//! 「到顶按钮未隐藏」的诉求一致，但不是逐帧复刻原版标志时序，标 [D]。
+//! 另一个边缘：`write = 17` 时伪 C 算出 `read = write - 18 = -1`，
+//! `sub_425FA0` 只显式处理 `>= 100`，原版实际显示什么未确认 [D]；
+//! 本实现保留安全的 `0`（未回绕）/ `99`（已回绕），不把 `-1` 转成 `usize`。
 
 use crate::adv_driver::PageSnapshot;
 
@@ -946,104 +954,86 @@ impl Backlog {
         true
     }
 
+    /// 上翻的候选游标；`None` = 已到顶（`sub_425970` 会把 `flags[1]` 置 `4`）。
+    ///
+    /// 纯计算、不改状态：[`Self::prev`] 与 [`Self::can_prev`] 共用这一份，
+    /// 保证「按钮禁用判据」与「真的翻不动」永远同源，不会各写一份漂移。
+    fn prev_candidate(&self) -> Option<usize> {
+        let cand = if self.read == 0 {
+            if self.wrapped {
+                Self::RING - 1
+            } else {
+                return None;
+            }
+        } else {
+            self.read - 1
+        };
+        if self.wrapped && cand == self.write {
+            return None;
+        }
+        Some(cand)
+    }
+
+    /// 下翻的候选游标；`None` = 已到底（`sub_425A70` 会把 `flags[2]` 置 `4`，
+    /// 且**再触发一次**下翻会退出 Backlog，见场景层的 next-or-close）。
+    fn next_candidate(&self) -> Option<usize> {
+        let cand = (self.read + 1) % Self::RING;
+        if cand == self.write {
+            return None;
+        }
+        if self.wrapped {
+            if self.write == (cand + VISIBLE_LINES) % Self::RING {
+                return None;
+            }
+        } else if self.write <= cand + VISIBLE_LINES {
+            return None;
+        }
+        Some(cand)
+    }
+
+    /// 还能不能上翻（C 组 `↑` 是否禁用；原版 `flags[1] == 4` 时显 `b` 图且禁点）。
+    ///
+    /// 只读谓词：按钮状态每帧重算，拿 `prev()` 试探会每帧翻一行。
+    /// 与 `prev()` 共用 `prev_candidate`，判据不会漂移（另有
+    /// `can_prev_next_agree_with_real_moves` 逐步钉住）。
+    pub(crate) fn can_prev(&self) -> bool {
+        !self.is_empty() && self.prev_candidate().is_some()
+    }
+
+    /// 还能不能下翻（C 组 `↓` 是否禁用；原版 `flags[2] == 4` 时显 `b` 图且禁点）。
+    ///
+    /// 进入 Backlog 时游标停在最新端 ⇒ 一进来 `↓` 就是灰的。
+    /// 与 `next()` 共用 `next_candidate`，只读、不动游标。
+    pub(crate) fn can_next(&self) -> bool {
+        !self.is_empty() && self.next_candidate().is_some()
+    }
+
     /// 向上翻一行（`sub_425970`，PageUp）。
     ///
     /// 移动成功返回 `true`；已在最旧边界（`0` 或 `(write + 1) % 100` / `write`）时保持不动并返回 `false`。
     pub(crate) fn prev(&mut self) -> bool {
-        let old = self.read;
-        let next = if old == 0 {
-            if self.wrapped {
-                Self::RING - 1
-            } else {
-                0
+        match self.prev_candidate() {
+            Some(cand) => {
+                self.read = cand;
+                true
             }
-        } else {
-            old - 1
-        };
-
-        if self.wrapped && next == self.write {
-            return false;
+            None => false,
         }
-        self.read = next;
-        self.read != old
-    }
-
-    /// 向上翻**还会不会动**（只读，不改游标）—— C 组 `↑` 按钮的禁用判据。
-    ///
-    /// # 为什么要单独一个只读谓词，而不是「调一次 `prev()` 看返回值」
-    ///
-    /// 因为 `prev()` 会移动游标。按钮状态是**每帧**都要重算的
-    /// （`AdvScene::button_states` → `push_buttons`），拿它去试探就会
-    /// 每帧翻一行 —— 玩家看到的画面会自己滚动。
-    ///
-    /// # 与原版判据的对应
-    ///
-    /// `docs/93` §4.4 第 3 步：进入 Backlog 时 `↑` 槽 `flags[1]` 按
-    /// 「历史是否超过 1 页」置 `0x40`（可滚 + 长按连发）或 `4`（禁用，显 `pabtn22b`）。
-    /// 等价说法就是「`prev()` 还能不能前进一格」，所以这里与 [`Backlog::prev`]
-    /// 的边界判断**必须逐步一致**（有 `can_prev_next_agree_with_real_moves` 钉住）。
-    pub(crate) fn can_prev(&self) -> bool {
-        if self.is_empty() {
-            return false;
-        }
-        let old = self.read;
-        let next = if old == 0 {
-            if self.wrapped {
-                Self::RING - 1
-            } else {
-                0
-            }
-        } else {
-            old - 1
-        };
-        if self.wrapped && next == self.write {
-            return false;
-        }
-        next != old
-    }
-
-    /// 向下翻**还会不会动**（只读，不改游标）—— C 组 `↓` 按钮的禁用判据。
-    ///
-    /// 进入 Backlog 时游标已经停在最新一端，所以原版 `flags[2]` 一进来就是 `4`
-    /// （`docs/93` §4.4 第 3 步）⇒ 玩家看到的 `↓` 是**灰的**
-    /// （`pabtn23b`）。边界判断与 [`Backlog::next`] 逐步一致。
-    pub(crate) fn can_next(&self) -> bool {
-        if self.is_empty() {
-            return false;
-        }
-        let old = self.read;
-        let cand = (old + 1) % Self::RING;
-        if cand == self.write {
-            return false;
-        }
-        if self.wrapped {
-            if self.write == (cand + VISIBLE_LINES) % Self::RING {
-                return false;
-            }
-        } else if self.write <= cand + VISIBLE_LINES {
-            return false;
-        }
-        cand != old
     }
 
     /// 向下翻一行（`sub_425A70`，PageDown）。
     ///
     /// 移动成功返回 `true`；到达 `write` 或 `read + 17` 底部边界时保持不动并返回 `false`。
+    /// 注意原版 `sub_425A70` 在到底**再被触发**时还会 `sub_425DA0` 退出 Backlog；
+    /// 那是场景层语义（按钮到边已禁用、点不到，只有滚轮/按键能触发），不在本函数里。
     pub(crate) fn next(&mut self) -> bool {
-        let old = self.read;
-        let cand = (old + 1) % Self::RING;
-        if cand == self.write {
-            return false;
-        }
-        if self.wrapped {
-            if self.write == (cand + VISIBLE_LINES) % Self::RING {
-                return false;
+        match self.next_candidate() {
+            Some(cand) => {
+                self.read = cand;
+                true
             }
-        } else if self.write <= cand + VISIBLE_LINES {
-            return false;
+            None => false,
         }
-        self.read = cand;
-        true
     }
 
     /// 从当前 `read` 游标起取最多 17 行，用于 Backlog 画面渲染。
@@ -1695,6 +1685,54 @@ mod tests {
         assert!(wrapped.next());
         assert_eq!(wrapped.cursors().1, w_tail);
         assert!(!wrapped.next());
+    }
+
+    #[test]
+    fn can_prev_can_next_track_edges_at_open_and_after_scroll() {
+        // 空缓冲：两边都不可翻。
+        let empty = Backlog::new();
+        assert!(!empty.can_prev() && !empty.can_next());
+
+        // 未回绕 16/17/18/19 行：打开即在底部，can_next 恒 false；
+        // can_prev 只在 read > 0（write > 18）时为 true。
+        // write=17 是伪 C 算出 read=-1 的边缘 [D]，本实现 read=0。
+        for (n, want_prev) in [(16usize, false), (17, false), (18, false), (19, true)] {
+            let mut bl = Backlog::new();
+            for i in 0..n {
+                bl.push_line(&format!("L{i}"));
+            }
+            assert!(bl.open(), "n={n} 应能打开");
+            assert_eq!(bl.can_prev(), want_prev, "n={n} can_prev");
+            assert!(!bl.can_next(), "n={n} 打开即在底部，can_next 必须 false");
+            assert_eq!(bl.can_prev(), bl.prev(), "n={n} can_prev 必须与 prev 同源");
+        }
+
+        // 长历史：上翻一格后 can_next 变 true；翻回底部后变回 false；
+        // 一路翻到顶后 can_prev 变 false。
+        let mut bl = Backlog::new();
+        for i in 0..40 {
+            bl.push_line(&format!("L{i}"));
+        }
+        assert!(bl.open());
+        assert!(bl.can_prev() && !bl.can_next());
+        assert!(bl.prev());
+        assert!(bl.can_prev() && bl.can_next());
+        assert!(bl.next());
+        assert!(bl.can_prev() && !bl.can_next(), "抵底这一格不退出、只禁用 ↓");
+        while bl.prev() {}
+        assert!(!bl.can_prev() && bl.can_next(), "到顶后 ↑ 禁用、↓ 可用");
+
+        // 已回绕：打开在底部；翻到最旧槽 (write+1)%100 后 can_prev false。
+        let mut wrapped = Backlog::new();
+        for i in 0..117 {
+            wrapped.push_line(&format!("W{i}"));
+        }
+        assert!(wrapped.open());
+        assert!(wrapped.can_prev() && !wrapped.can_next());
+        while wrapped.prev() {}
+        assert!(!wrapped.can_prev() && wrapped.can_next());
+        while wrapped.next() {}
+        assert!(wrapped.can_prev() && !wrapped.can_next());
     }
 
     #[test]

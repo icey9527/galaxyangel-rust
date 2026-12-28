@@ -3545,6 +3545,53 @@ mod tests {
     }
 
     #[test]
+    fn backlog_edges_disable_up_down_with_b_texture_and_no_hit() {
+        let set = synthetic_button_set();
+        let vis_c = Visible::for_adv(GameMode::Story, true, true, false, true, false);
+        assert_eq!(
+            vis_c,
+            Visible {
+                a: false,
+                b: false,
+                c: true
+            }
+        );
+
+        // 打开即在底部：↑ 可用、↓ 禁用显 b 图 id=27 且点不到。
+        let mut base = ButtonStates::all_normal();
+        base.apply_backlog_edges(true, false);
+        assert_eq!(base.get(Group::C, Icon::Up), State::Normal);
+        assert_eq!(base.get(Group::C, Icon::Down), State::Disabled);
+        let plan = ButtonPlan::build(&set, &base, vis_c);
+        assert_eq!(plan.find(Group::C, Icon::Down).unwrap().id, 27);
+        assert_eq!(
+            plan.find(Group::C, Icon::Down).unwrap().state,
+            State::Disabled
+        );
+        // ↓ 槽中心 (566+11, 370+11)：禁用不命中、不吞点击。
+        assert!(hit_test(&plan, 577.0, 381.0).is_none());
+        // 悬停也不能把禁用 ↓ 改回 Focus。
+        let hovered = ButtonStates::with_hover_from(&set, vis_c, Some((577.0, 381.0)), base);
+        assert_eq!(hovered.get(Group::C, Icon::Down), State::Disabled);
+        // ↑ 槽中心 (577, 353) 可命中。
+        let hit = hit_test(&plan, 577.0, 353.0).expect("↑ 可用时应命中");
+        assert_eq!((hit.group, hit.icon), (Group::C, Icon::Up));
+
+        // 到顶：↑ 禁用显 b 图 id=26，↓ 恢复可用。
+        base.apply_backlog_edges(false, true);
+        assert_eq!(base.get(Group::C, Icon::Up), State::Disabled);
+        assert_eq!(base.get(Group::C, Icon::Down), State::Normal);
+        let plan = ButtonPlan::build(&set, &base, vis_c);
+        assert_eq!(plan.find(Group::C, Icon::Up).unwrap().id, 26);
+        assert!(hit_test(&plan, 577.0, 353.0).is_none());
+        assert!(hit_test(&plan, 577.0, 381.0).is_some());
+
+        // 只有一页：两边都禁用；↰ 返回不受影响。
+        base.apply_backlog_edges(false, false);
+        assert_eq!(base.get(Group::C, Icon::Back), State::Normal);
+    }
+
+    #[test]
     fn page_cursor_slot_shown_and_hit_when_enabled() {
         let mut set = synthetic_button_set();
         for (id, res, pos_x, pos_y) in [

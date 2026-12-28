@@ -881,7 +881,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         // `0x418180` 的三道闸门里 `[scene+0x31D8]`/`[scene+0x31D4]` 全 EXE 无写入点，
         // 只否掉了「共用滚动引擎」，**没有**否掉这张独立消息表。
         location: "apps/desktop/src/modes/adv/mod.rs:5711",
-        what: "ADV：Wheel → 上滚打开或上翻 Backlog、下滚下翻；**不推进台词、不产生悬停/待点击态**",
+        what: "ADV：Wheel → 上滚打开或上翻 Backlog、下滚下翻（到底再下滚退出）；**不推进台词、不产生悬停/待点击态**",
         evidence: Evidence::MachineCode {
             doc: "re_map/03-stage2_diffs/S2-1b-ADV驱动与Backlog与输入分发.md",
             // 269 → 459：本批向该文档 §0.1 插入了收口内容，整节前移。
@@ -3199,7 +3199,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
     topic: "原版是否消费鼠标滚轮",
     supports: ("39-Iks基础层核对.md", 1104, "0x004048A0"),
     contradicts: ("31-输入映射.md", 181, "不认"),
-    resolution: "代码站在 docs/39 一边（window.rs:1104 → Wheel）。docs/39 §8.1 明确说 docs/31 关于滚轮的说法是「双重错误」，并给出真函数 0x004048A0 与 vtable +0x4C。docs/31:181 没有更正，属于**残留错误**，应报告给文档作者；本次不改 docs/。",
+    resolution: "代码站在「原版消费滚轮」一边，但链路以 docs/67/74 为准：vtable 0x4D36CC +0x4C 槽 sub_4048E0 → 内层 +0x54 sub_42BA70 → sub_423970；docs/39 写的 0x004048A0 是相邻 +0x40 槽误认，docs/31:181「不认」同为残留错误。ADV 已按 sub_423970 语义实现滚轮调出/翻页 Backlog（到底再下滚退出）。",
 }];
 
 // ---------------------------------------------------------------------------

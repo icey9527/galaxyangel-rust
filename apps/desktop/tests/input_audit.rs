@@ -139,6 +139,7 @@ pub const INPUT_EVENT_COVERAGE: &[(&str, Status)] = &[
     ),
     (
         "BacklogNext",
+        // PageDown 下翻；已到底再下翻退出 Backlog（docs/93 §4.4）。
         Status::Handled,
     ),
     // ---- 指针与滚轮 ----

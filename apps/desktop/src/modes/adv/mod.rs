@@ -5442,7 +5442,18 @@ impl AdvScene {
         if self.in_backlog && self.handle_backlog_rewind(event) {
             return;
         }
-        if self.choice.is_some() {
+        // Backlog 盖在选项框之上时（原版 state 6 可开 Backlog，`sub_425BA0`），
+        // 选项状态与光标原样保留、关闭后恢复（原版恢复选项栏 `[adv+0x158]`）；
+        // 期间除回跳状态机消费的事件外，`PointerMove` 等也不许穿透改选项光标。
+        if self.choice.is_some() && !self.in_backlog {
+            // 选项栏尾槽（Auto/↕/✕）先过按钮命中：否则 `handle_choice_key`
+            // 会把行外 Click 全部吞掉，↕ 点不开 Backlog（原版选项模式
+            // `N+2 -> sub_425BA0`，docs/93 §4.3）。
+            if let InputEvent::Click { x, y } = event {
+                if self.handle_button_click(x, y) {
+                    return;
+                }
+            }
             if self.handle_choice_key(event) {
                 return;
             }
@@ -5514,8 +5525,14 @@ impl AdvScene {
                 self.toggle_auto();
             }
             // Space = 切换 UI 显隐（`docs/31` §3.1，`0x4D4650 → sub_42B010`）。
+            // Backlog（state 16）期间忽略：原版 Space 只在 state 5/6/8 与 7
+            // 走 `0x423A01` 切 UI（docs/74 §4.7），state 16 的键表不含 Space；
+            // 藏掉 UI 却仍占着模态也会让画面与状态脱节。右键退 Backlog
+            // 走独立的 `PointerCancel`，不受此影响。
             InputEvent::ToggleUi => {
-                self.set_ui_visible(!self.ui_visible);
+                if !self.in_backlog {
+                    self.set_ui_visible(!self.ui_visible);
+                }
             }
             // 鼠标移动 = 更新自绘指针的位置，并按「是否悬停在可交互目标上」
             // 在 base 图与 `f` 图之间切换。
@@ -5723,9 +5740,12 @@ impl AdvScene {
                     }
                 } else if delta < 0 && self.in_backlog {
                     for _ in 0..steps {
-                        let anchor = self.backlog_anchor();
-                        self.backlog.next();
-                        self.restore_backlog_anchor(anchor);
+                        // 到底再下滚退出（`sub_425A70` 的 `bl == 1` →
+                        // `0x00425B84` 无条件调 `sub_425DA0`，docs/93 §4.4）；
+                        // 多步滚轮抵底后多出的步数同理触发退出，退出即停。
+                        if !self.backlog_next_or_close() {
+                            break;
+                        }
                     }
                 }
             }
@@ -5738,10 +5758,29 @@ impl AdvScene {
             }
             InputEvent::BacklogNext => {
                 if self.in_backlog {
-                    self.backlog.next();
+                    self.backlog_next_or_close();
                 }
             }
             _ => {}
+        }
+    }
+
+    /// 下翻一条；已到底再下翻则退出 Backlog。返回 `true` = 还留在 Backlog。
+    ///
+    /// 原版 `sub_425A70`：抵达末页的这一事件只置 `flags[2] = 4` 禁用 `↓`，
+    /// **再触发一次**（`bl == 1`）才在 `0x00425B84` 无条件调 `sub_425DA0`
+    /// 退出（docs/93 §4.4；docs/94 G1 记的正是这个缺口）。C 组 `↓` 到边
+    /// 已禁用、点不到，所以实际只有滚轮下滚 / PageDown 能触发退出；
+    /// 按钮路径因此不走这里（保持锚点恢复的 `next()`）。
+    /// 成功下翻时与滚轮/按钮同口径恢复键盘锚点。
+    fn backlog_next_or_close(&mut self) -> bool {
+        let anchor = self.backlog_anchor();
+        if self.backlog.next() {
+            self.restore_backlog_anchor(anchor);
+            true
+        } else {
+            self.close_backlog();
+            false
         }
     }
 
@@ -5867,9 +5906,10 @@ impl AdvScene {
             self.hover_page = None;
             self.sync_backlog_page();
             self.auto_left_ms = None;
-            self.wait_left = 0.0;
-            self.transition_pending = false;
-            self.transition_left = 0.0;
+            // Wait/阻塞过渡计时器**保留不清零**：tick() 已按 in_backlog
+            // 暂停递减，关闭后自动续跑。清零会让关闭后停在上一屏
+            // 等额外输入（原版 state 16 期间计时器如何处理未确认 [D]，
+            // 保留续跑至少不丢脚本进度）。
         }
     }
 
@@ -7198,9 +7238,9 @@ impl AdvScene {
     /// * **✕ 按钮（A/B 组）**：切换 UI 显隐（与空格 `ToggleUi` 同一个 `sub_42B010`；
     ///   右键只在「状态 5..8 且非 Backlog/非自动」时才走到同一步，见 [`Self::handle_pointer_cancel`]）；
     /// * **↕（A/B 组）与 C 组**：Backlog 已实现（docs/100 起）—— ↕ → `open_backlog()`，
-    ///   C 组返回/上翻/下翻 → `close_backlog()` / `backlog.prev()` / `backlog.next()`；
-    ///   未命中的组合落进 `_ =>` 兜底分支，明确打日志不静默吞掉（其日志文案仍写
-    ///   「Backlog 尚未实现」，属运行时字符串，本次注释清理未改，见 docs/172）。
+    ///   C 组返回/上翻/下翻 → `close_backlog()` / `backlog.prev()` / `backlog.next()`
+    ///   （`↓` 到边已禁用，按钮不触发到底退出，见 [`Self::backlog_next_or_close`]）；
+    ///   未命中的组合落进 `_ =>` 兜底分支，明确打日志不静默吞掉。
     fn handle_button_click(&mut self, x: f32, y: f32) -> bool {
         // 命中区与可见性来自 `self.button_visibility()`（包含 `ui_visible` / `game_mode` / `@0(` vs `@1(`）：
         // UI 隐藏或 ShipWalk 模式下 `visible == NONE`，按钮不可点、绝不拦截画面点击。
@@ -7288,11 +7328,10 @@ impl AdvScene {
                 self.restore_backlog_anchor(anchor);
             }
             // 兜底：未列出的 (组, 图标) 组合仅打日志，不静默吞掉。
-            // （↕ → open_backlog、C 组 → close/prev/next 已在上面处理，Backlog 不是「尚未实现」；
-            //   下面 println 文案仍是旧措辞，属运行时字符串，本次未改，见 docs/172。）
+            // （↕ → open_backlog、C 组 → close/prev/next 已在上面处理。）
             _ => {
                 println!(
-                    "  [按钮] {} 组 {:?} 的点击动作**未实现**（Backlog 尚未实现，见 docs/93-BC组按钮显示条件逆向.md）",
+                    "  [按钮] {} 组 {:?} 的点击动作**未实现**（见 docs/93-BC组按钮显示条件逆向.md）",
                     hit.group.label(),
                     hit.icon
                 );
@@ -10022,6 +10061,10 @@ impl AdvScene {
     /// 会把 GPU 纹理耗光（`sprites()` 里那段注释记的就是这个坑），
     /// 所以按文件名缓存在 `choice_tex` 里，只 upload 一次。
     fn push_choice(&mut self, sprites: &mut Vec<SpriteDraw>, renderer: &mut Renderer) {
+        // Backlog 盖住选项框时不画选项贴图（状态保留，关闭后恢复）。
+        if self.in_backlog {
+            return;
+        }
         let Some(state) = self.choice.as_ref() else { return };
 
         // 贴图：先确保三张都在缓存里，再按 draw_plan 的顺序 push。
@@ -15165,7 +15208,7 @@ mod tests {
         assert!(scene.wait_left > 0.0);
         scene.open_backlog();
         assert!(scene.in_backlog);
-        assert_eq!(scene.wait_left, 0.0, "打开 Backlog 时应清零 wait_left");
+        assert!(scene.wait_left > 0.0, "打开 Backlog 应保留 wait_left 以便关闭后续跑");
         let cursors_before = scene.backlog.cursors();
         let lines_before = scene.driver.state().lines.clone();
         for _ in 0..60 {
@@ -15173,6 +15216,15 @@ mod tests {
         }
         assert_eq!(scene.backlog.cursors(), cursors_before, "Backlog 打开期间不得推进脚本");
         assert_eq!(scene.driver.state().lines, lines_before);
+        assert!(scene.wait_left > 0.0, "Backlog 期间 Wait 计时应暂停而非清零");
+
+        // 关闭后 Wait 续跑并推进到下一句，不需要额外输入。
+        scene.close_backlog();
+        scene.tick(0.6);
+        assert_ne!(
+            scene.driver.state().lines, lines_before,
+            "关闭 Backlog 后 Wait 应续跑推进脚本"
+        );
     }
 
     #[test]
@@ -17351,6 +17403,93 @@ mod tests {
             (down.x, down.y),
             (566.0, 370.0),
             "禁用态的位置来自 `id=27` 的 T32 头，与常态同一格"
+        );
+    }
+
+    #[test]
+    fn wheel_opens_scrolls_and_bottom_wheel_down_closes_backlog() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n@1(\nLine 2\n@@)\n}/");
+        // 造足够长的历史：首屏已推入，再补 30 行。
+        for i in 0..30 {
+            scene.backlog.push_line(&format!("history {i}"));
+        }
+
+        // 未开时下滚：无动作（sub_423970 未开时下滚不打开）。
+        scene.handle(InputEvent::Wheel { delta: -1 });
+        assert!(!scene.in_backlog);
+
+        // 上滚一格调出，打开即在底部：↓ 禁用、↑ 可用。
+        scene.handle(InputEvent::Wheel { delta: 1 });
+        assert!(scene.in_backlog);
+        let at_open = scene.backlog.cursors();
+        assert!(!scene.backlog.can_next(), "打开即在底部，↓ 应禁用");
+        let states = scene.button_states(scene.button_visibility());
+        assert_eq!(
+            states.get(ui_buttons::Group::C, ui_buttons::Icon::Down),
+            ui_buttons::State::Disabled
+        );
+        assert_eq!(
+            states.get(ui_buttons::Group::C, ui_buttons::Icon::Up),
+            ui_buttons::State::Normal
+        );
+
+        // 上滚翻一条，↓ 恢复可用；下滚翻回底部，仍不退出。
+        scene.handle(InputEvent::Wheel { delta: 1 });
+        assert_ne!(scene.backlog.cursors(), at_open);
+        assert!(scene.backlog.can_next());
+        scene.handle(InputEvent::Wheel { delta: -1 });
+        assert!(scene.in_backlog, "抵达末页的这一格不退出");
+        assert_eq!(scene.backlog.cursors(), at_open);
+
+        // 到底再下滚：退出（sub_425A70 bl==1 -> sub_425DA0），且不穿透推进台词。
+        let pages = scene.pages_shown;
+        scene.handle(InputEvent::Wheel { delta: -1 });
+        assert!(!scene.in_backlog, "到底再下滚应退出 Backlog");
+        assert_eq!(scene.pages_shown, pages, "退出事件不得穿透推进台词");
+
+        // PageDown 同理：重开后已在底部，再按一次退出。
+        scene.handle(InputEvent::BacklogPrev);
+        assert!(scene.in_backlog);
+        scene.handle(InputEvent::BacklogNext);
+        assert!(!scene.in_backlog, "到底再 PageDown 应退出 Backlog");
+    }
+
+    #[test]
+    fn wheel_open_from_choice_preserves_choice_until_backlog_closes() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nLine 1\n@@)\n@1(\nLine 2\n@@)\n}/");
+        for i in 0..30 {
+            scene.backlog.push_line(&format!("history {i}"));
+        }
+        scene.apply_advance(adv_driver::Advance::Choices(vec![
+            "甲".to_owned(),
+            "乙".to_owned(),
+        ]));
+        assert!(scene.choice.is_some());
+        // 预置光标：否则第一次 Confirm 穿透也只是把 None 置 Some(0)，
+        // choice.is_some() 仍成立，测不出穿透（假阳性）。
+        scene.choice.as_mut().unwrap().cursor = Some(1);
+
+        // state 6 上滚开 Backlog；选项状态保留。
+        scene.handle(InputEvent::Wheel { delta: 1 });
+        assert!(scene.in_backlog);
+        assert!(scene.choice.is_some(), "Backlog 期间选项状态必须保留");
+
+        // Backlog 期间回车不得穿透确认选项（光标必须原样）。
+        scene.handle(InputEvent::Confirm);
+        assert!(scene.in_backlog);
+        assert_eq!(
+            scene.choice.as_ref().unwrap().cursor,
+            Some(1),
+            "回车不得穿透确认/移动选项光标"
+        );
+
+        // Esc 关 Backlog 后选项恢复可操作，光标不变。
+        scene.handle(InputEvent::Cancel);
+        assert!(!scene.in_backlog);
+        assert_eq!(
+            scene.choice.as_ref().unwrap().cursor,
+            Some(1),
+            "关闭 Backlog 后选项与光标必须恢复"
         );
     }
 

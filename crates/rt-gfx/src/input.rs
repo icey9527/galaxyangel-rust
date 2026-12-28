@@ -257,30 +257,20 @@ pub enum InputEvent {
     ///
     /// 早先这里写着「exe 里没有 `WM_MOUSEWHEEL` 的任何比较、`CGMan` 也没有
     /// `OnMouseWheel` 导出，所以原版没有滚轮」。**这个结论是错的**，两层都错：
+    /// 消息号 `0x020A` 在 `IksApp::MsgProc` 就被消费，exe 里当然扫不到比较。
     ///
-    /// * `IksApp.dll` 导出了 `OnMouseWheel`，占据窗口 vtable 的 `+0x4C` 槽；
-    /// * exe 的子类 vtable 在 `0x4D36C0`，它的 `+0x4C` 槽是**实函数 `0x4048A0`**，
-    ///   不是空桩。反汇编（MCP 实测）：
+    /// 真实链路（docs/67 §1.2、docs/74 §4.7 机器码）：
+    /// `WM_MOUSEWHEEL (0x020A)` → `IksApp` vtable `+0x4C` → 窗口子类
+    /// vtable `0x4D36CC` 的 `+0x4C` 槽 `sub_4048E0`（查开关位
+    /// `[ecx+0x344]&1` 与当前对象后三级转发）→ 内层 `+0x54` 槽
+    /// `sub_42BA70` → ADV 滚轮分派器 `sub_423970`。`sub_423970` 按
+    /// `[adv+0x130]` 状态、只看滚动量符号：state 5/6/8 上滚开
+    /// Backlog（`sub_425BA0`，实际只接受 5/6），state 16 上/下滚
+    /// 翻一条（`sub_425970` / `sub_425A70`，到底再下滚退出），
+    /// 其余状态不响应。docs/39 写的 `sub_4048A0 -> +0x48` 是相邻槽误认。
     ///
-    /// ```text
-    /// 0x4048A0  test byte ptr [ecx+344h], 1   ; 一个开关位，关着就直接返回
-    /// 0x4048A7  jz   locret_4048D2
-    /// 0x4048A9  mov  eax, [ecx+314h]          ; 当前子对象，空则返回
-    /// 0x4048AF  test eax, eax
-    /// 0x4048B1  jz   locret_4048D2
-    /// 0x4048B3  mov  eax, [ecx+310h]          ; 容器
-    /// 0x4048B9  mov  ecx, [eax]
-    /// 0x4048C4  mov  ecx, [ecx+18h]
-    /// 0x4048CF  call dword ptr [edx+48h]      ; 三级转发到内层 vtable +0x48
-    /// ```
-    ///
-    /// 也就是说：**开关打开 + 有当前对象** 时，滚轮会被转发给场景对象的
-    /// `+0x48` 槽。原版到底有没有用它翻 backlog，取决于那个开关位与
-    /// 内层 `+0x48` 的实现 —— 这一层还没查。
-    ///
-    /// 所以这个事件**可能**是原版行为，只是我还没确认到消费端。
-    /// 在查清之前：保留事件，但**不**把它当作 `PageUp`/`PageDown` 的等价物。
-    /// 参考 `docs/39-Iks基础层核对.md` §7.3 / §8.1。
+    /// 所以消费端已确认：ADV 场景层按上述语义处理本事件（符号定方向，
+    /// `delta` 是窗口层折算的行数、按多步驱动翻页）；到底再下滚退出。
     Wheel {
         /// 行数增量（`PixelDelta` 已折算成行，见 [`wheel_to_lines`]）
         delta: i32,
