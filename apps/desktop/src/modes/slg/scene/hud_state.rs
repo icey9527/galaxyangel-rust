@@ -1,0 +1,176 @@
+//! SLG 场景的 HUD 状态机、控制台点击分派与快捷槽只读访问器。
+//!
+//! 从 `scene.rs` 末尾拆出（docs/289）：作为 `scene` 的子模块，保留对 `SlgScene`
+//! 私有字段与内部方法的直接访问，同时避免改动 `scene.rs` 前部 13 条
+//! `behavior_evidence.rs` 输入取证行号。
+
+use super::{
+    hud_bar_collapsed_at, hud_bar_expanded_at, hud_cam_button_at, HudConsoleMode, SlgScene,
+    HUD_COLLAPSE_FADE_MS, HUD_COLLAPSE_SWITCH_MS, HUD_FADE_DURATION_MS,
+};
+
+impl SlgScene {
+    /// 真实 HUD 开场淡入系数 0..=1（`pgcbase`/`pgcbt01` 专用；docs/195）。
+    pub(crate) fn hud_fade_alpha(&self) -> f32 {
+        (self.hud_fade_elapsed_ms / HUD_FADE_DURATION_MS).clamp(0.0, 1.0)
+    }
+
+    /// docs/204：推进控制台折叠/展开状态机（`SetEffect` 淡出 200ms + 0.25s 后换底条；展开淡入 200ms）。
+    pub(super) fn advance_hud_console(&mut self, dt: f32) {
+        let ms = if dt.is_finite() && dt > 0.0 { dt * 1000.0 } else { 0.0 };
+        match self.hud_console_mode {
+            HudConsoleMode::Open | HudConsoleMode::Collapsed => {}
+            HudConsoleMode::Collapsing { elapsed_ms } => {
+                let next = elapsed_ms + ms;
+                if next >= HUD_COLLAPSE_SWITCH_MS {
+                    self.hud_console_mode = HudConsoleMode::Collapsed;
+                } else {
+                    self.hud_console_mode = HudConsoleMode::Collapsing { elapsed_ms: next };
+                }
+            }
+            HudConsoleMode::Expanding { elapsed_ms } => {
+                // 原版 SetEffect(1,200)：每 tick elapsed += min(dt_ms,17)。
+                let next = elapsed_ms + ms.min(17.0);
+                if next >= HUD_COLLAPSE_FADE_MS {
+                    self.hud_console_mode = HudConsoleMode::Open;
+                } else {
+                    self.hud_console_mode = HudConsoleMode::Expanding { elapsed_ms: next };
+                }
+            }
+        }
+    }
+
+    pub(in crate::modes::slg) fn hud_console_mode(&self) -> HudConsoleMode {
+        self.hud_console_mode
+    }
+
+    /// docs/208：HUD `.rat` 当前 tick（fps=60；pgured/pgumax 都 60fps、frame=50）。
+    pub(in crate::modes::slg) fn hud_rat_tick(&self) -> u32 {
+        (self.hud_rat_elapsed_ms * 0.06).max(0.0) as u32
+    }
+
+    /// 控制台非底条项（pgcbase、pgcbt02..07、pgcpad0/1）的淡入/淡出系数 0..=1；底条单独处理。
+    pub(in crate::modes::slg) fn hud_console_items_alpha(&self) -> f32 {
+        match self.hud_console_mode {
+            HudConsoleMode::Collapsing { elapsed_ms } => {
+                (1.0 - elapsed_ms / HUD_COLLAPSE_FADE_MS).clamp(0.0, 1.0)
+            }
+            HudConsoleMode::Expanding { elapsed_ms } => {
+                (elapsed_ms / HUD_COLLAPSE_FADE_MS).clamp(0.0, 1.0)
+            }
+            HudConsoleMode::Open | HudConsoleMode::Collapsed => 1.0,
+        }
+    }
+
+    /// docs/204：底条 `pgcbt01/01f`（展开）与 `pgcbt00/00f`（折叠）的点击处理。
+    /// 返回 true 表示本次 Click 被 HUD 底条消费（不进入 M1 开打）。淡出计时中（Collapsing）
+    /// 全函数早退（原版 `+1228>0` 时跳过输入处理）：底条区域点击被吞掉但不重复触发。
+    pub(super) fn hud_console_click(&mut self, x: f32, y: f32) -> bool {
+        match self.hud_console_mode {
+            HudConsoleMode::Open | HudConsoleMode::Expanding { .. } => {
+                if hud_bar_expanded_at(x, y) {
+                    self.hud_console_mode = HudConsoleMode::Collapsing { elapsed_ms: 0.0 };
+                    let line = format!(
+                        "[HUD-折叠] 点击展开底条 pgcbt01（{x:.1},{y:.1}）→ 控制台淡出 200ms，0.25s 后 CloseGObj 并换折叠底条 pgcbt00（sub_45B290 L63940/L63621）"
+                    );
+                    self.push_log(line.clone());
+                    println!("[SLG] {line}");
+                    return true;
+                }
+                if hud_cam_button_at(x, y) {
+                    // docs/206：sub_45B290 L64330-64350：pgcbt02/02f 悬停命中且 +1180（按下本帧）&& !+1192
+                    // → 清 ctx+2352/+2356、清 +1180、调 sub_42DA20(ctx,0)（翻 ctx+7816 相机 + 换 ctx+10552）。
+                    // 本实现：同一 Click 先被 HUD 消费，不开打；相机切换复用 C 键路径（SlgReal3d::toggle_camera）。
+                    let line = format!(
+                        "[HUD-按钮] 点击 pgcbt02（{x:.1},{y:.1}）→ sub_42DA20(ctx,0)：cam1↔cam2（清 ctx+2352/2356、+1180；sub_45B290 L64348）"
+                    );
+                    self.push_log(line.clone());
+                    println!("[SLG] {line}");
+                    self.toggle_camera("HUD pgcbt02 点击");
+                    return true;
+                }
+                false
+            }
+            HudConsoleMode::Collapsed => {
+                if !hud_bar_collapsed_at(x, y) {
+                    return false;
+                }
+                self.hud_console_mode = HudConsoleMode::Expanding { elapsed_ms: 0.0 };
+                let line = format!(
+                    "[HUD-折叠] 点击折叠底条 pgcbt00（{x:.1},{y:.1}）→ 重开 pgcbase 等并淡入 200ms，底条换回 pgcbt01（sub_45B290 L64002/L64148）"
+                );
+                self.push_log(line.clone());
+                println!("[SLG] {line}");
+                true
+            }
+            HudConsoleMode::Collapsing { .. } => {
+                // 原版 +1228 计时中不处理任何按钮输入（直接 goto LABEL_461）；底条区域点击被 HUD 吞掉。
+                // 控制台矩形（pgcbase 206×47@(217,433)）内的按钮点击同样吞掉，不当作开打。
+                let console_rect = x >= 217.0 && x < 423.0 && y >= 433.0 && y < 480.0;
+                hud_bar_expanded_at(x, y) || hud_bar_collapsed_at(x, y) || console_rect
+            }
+        }
+    }
+
+    /// HUD 左列快捷槽可用 AW 槽数（docs/185 §2.3：6 槽；有单位的槽才亮图标；这里按 AW 单位数截到 6）。
+    pub(in crate::modes::slg) fn aw_slot_count(&self) -> usize {
+        self.units.iter().filter(|u| u.is_aw()).count().min(6)
+    }
+
+    /// 左列快捷槽 0..5 对应 AW 单位的 `(当前燃料, 最大燃料)`（docs/197：HUD `pguem1/2` 条件用）。
+    /// 与 `aw_slot_count` 同一顺序（`units` 中前 6 个 AW，含阵亡单位，保持与现有槽图标一致）。
+    pub(in crate::modes::slg) fn aw_slot_fuels(&self) -> Vec<(i64, i64)> {
+        self.units
+            .iter()
+            .filter(|u| u.is_aw())
+            .take(6)
+            .map(|u| (u.fuel, u.max_fuel))
+            .collect()
+    }
+
+    /// 左列快捷槽 0..5 对应 AW 单位的 `(当前 HP, 最大 HP)`（docs/202：HUD 图标 HP 三态 `_0/_1/_2/_2B`）。
+    pub(in crate::modes::slg) fn aw_slot_hps(&self) -> Vec<(i64, i64)> {
+        self.units
+            .iter()
+            .filter(|u| u.is_aw())
+            .take(6)
+            .map(|u| (u.hp, u.max_hp))
+            .collect()
+    }
+
+    /// docs/205：左列 6 槽 PrimeObj 细条输入（前 6 个 AW 的当前/光环 HP、燃料、SP）。
+    pub(in crate::modes::slg) fn aw_slot_bars(&self) -> Vec<crate::modes::slg::hud::SlotBarInput> {
+        self.units
+            .iter()
+            .filter(|u| u.is_aw())
+            .take(6)
+            .map(|u| crate::modes::slg::hud::SlotBarInput {
+                hp: u.hp,
+                max_hp: u.max_hp,
+                halo_hp: u.halo_hp,
+                fuel: u.fuel,
+                max_fuel: u.max_fuel,
+                halo_fuel: u.halo_fuel,
+                sp: u.sp,
+                halo_sp: u.halo_sp,
+            })
+            .collect()
+    }
+
+    /// HUD 槽悬停光标 `pgusel` 的冻结门控（原版 `sub_46FBC0` L76866-76 的 `!ctx[8856]`）：
+    /// 本实现中 `ctx+8856` 对应 M1 的「已判定 code（收尾中）或已 finished」冻结；等待指令不算冻结。
+    pub(in crate::modes::slg) fn hud_slots_frozen(&self) -> bool {
+        self.last_code.is_some() || self.finished
+    }
+
+    /// docs/288：控制台缩放按钮 `pgcbt04B`（拉近禁用）/ `pgcbt05B`（拉远禁用）状态。
+    /// 未绑定目标选择柄时，`target_radius` 传 `None` 使用原版回退半径 `40.0`。
+    pub(in crate::modes::slg) fn hud_zoom_disabled(&self) -> (bool, bool) {
+        let Some(r3d) = self.real3d.as_ref() else {
+            return (false, false);
+        };
+        let (_, _, dist, _) = r3d.camera_pose();
+        let is_cam2 = r3d.camera_is_cam2();
+        crate::modes::slg::hud::zoom_disabled_flags(dist, is_cam2, None)
+    }
+}
