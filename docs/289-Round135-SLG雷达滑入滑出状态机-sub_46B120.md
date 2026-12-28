@@ -48,5 +48,11 @@
 ## 4. 补完与未实现项（如实标注）
 
 - **补完（更正初版误记）**：`sub_46B890`（`GA_chs_window.c` L162706–162745，229 B）与 `sub_46BB60`（L162747–162779，185 B）**均在**当前 `reverse/ida_pseudo/GA_chs_window.c` 导出末尾（此前大文件检索遗漏）。已于后续提交补齐 `HudRadarPhase::SwitchingMode` 交叉淡变与 `alt_mode` 收起淡出分支。
-- `sub_46BC20`（L74042–74607，3,618 B）32 段雷达环与单位红/蓝点绘制尚未接入，本轮仅完成底框/按钮资源与滑入淡入淡出滑出/模式交叉淡变状态机及纯辅助函数（含 `radar_ring_argb`）。
-- 雷达 `visible=true` 交互态尚未新增独立的 `slg_hud_selftest` 真机截图基线，后续接入 `sub_46BC20` 时一并补齐。
+- **Round 136（`sub_46BC20` / `sub_46CA90` 纯数学已落地）**：`sub_46BC20`（`GA_chs_window.c` L74042–74607，3,618 B）与备选模式 `sub_46CA90`（L74608–74720+，1,921 B）已核对。本轮在 `hud.rs` 补齐 `sub_46BC20` 纯几何/颜色辅助函数与单测：
+  - 两阶段 CRT 展开缩放 `radar_unfold_scale`（`sub_46BC20` L74188–74204 / `sub_46CA90` L74676–74689）：`<0.5` 时 `(2a, 0.25a)`，`>=0.5` 时 `(1, 1.75(a-0.5)+0.125)`。
+  - 探测半径 `radar_range_from_camera_dist`：`clamp(camera_dist * 1.5, 10000, 40000)`。
+  - 选中单位闪烁 `radar_blink_alpha`：周期 0.75s（`t < 0.2` 为 `5t`，否则 `1 - 1.5(t-0.2)`）。
+  - 阵营调色板 `radar_faction_rgb`：`0x40`（`subtype >= 0x1100` 取 `0x00FF20`，否则 `0x00E0FF`）、`0x50` 取 `0xFF0000`、`0x60` 取 `0xFFC000`、`0x70` 取 `0x00FF20`。
+  - 单位三角标记尺寸等比限幅 `radar_clamp_marker_size`：`bbox * 4.0` 钳位至 `[1000, 4000]`，上限 `RADAR_MAX_UNITS = 127`（`v95 >= 0x17D`）。
+  - 640×480 投影与 32 段圆环 `radar_project_to_panel` / `radar_ring_outline_points`（中心 `(581, 98)`，网格/圆环 X 半径 `74`，单位 X 半径 `68`，Y 半径 `59`）。
+- 雷达 `sub_46BC20` / `sub_46CA90` 的实时像素绘制接线与 `visible=true` 交互态独立 `slg_hud_selftest` 截图基线尚未接入 `render.rs`。
