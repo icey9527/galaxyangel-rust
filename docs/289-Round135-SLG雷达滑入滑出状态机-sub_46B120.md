@@ -45,8 +45,8 @@
   - `slg_hud_selftest`：102 断言，0 失败（10/10 整帧 PNG 基线保持一致）
   - `behavior_evidence` / `input_audit` / `hud_fade_unit` / `hud_unit` / `rat_clock_unit` / `third_direction`：全部 PASS
 
-## 4. 未实现项与限制（如实标注）
+## 4. 补完与未实现项（如实标注）
 
-- `sub_46BB60`、`sub_46B890`（在 `sub_46B120` L73737/L73817 被调用）不在当前 `reverse/ida_pseudo/GA_chs_window.c` 导出中，未臆测实现。
-- `sub_46BC20` 32 段雷达环与单位红/蓝点绘制尚未接入，本轮仅完成底框/按钮资源与滑入淡入淡出滑出状态机及纯辅助函数（含 `radar_ring_argb`）。
+- **补完（更正初版误记）**：`sub_46B890`（`GA_chs_window.c` L162706–162745，229 B）与 `sub_46BB60`（L162747–162779，185 B）**均在**当前 `reverse/ida_pseudo/GA_chs_window.c` 导出末尾（此前大文件检索遗漏）。已于后续提交补齐 `HudRadarPhase::SwitchingMode` 交叉淡变与 `alt_mode` 收起淡出分支。
+- `sub_46BC20`（L74042–74607，3,618 B）32 段雷达环与单位红/蓝点绘制尚未接入，本轮仅完成底框/按钮资源与滑入淡入淡出滑出/模式交叉淡变状态机及纯辅助函数（含 `radar_ring_argb`）。
 - 雷达 `visible=true` 交互态尚未新增独立的 `slg_hud_selftest` 真机截图基线，后续接入 `sub_46BC20` 时一并补齐。

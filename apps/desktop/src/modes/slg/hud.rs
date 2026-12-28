@@ -448,9 +448,9 @@ pub(super) fn zoom_disabled_flags(cam_dist: f32, is_cam2: bool, target_radius: O
 //   - 滑入 `sub_46B530` L73836-73906（x = 640 - sin(π*t*2.5)*123，钳制 ≥517）
 //   - 滑出 `sub_46B720` L73908-73964（x = 640 - cos(π*t*2.5)*123，钳制 ≤640）
 //   - 淡入 `sub_46B980` L73966-73984 / `sub_46BA10` L73986-74002（alpha = clamp(t*5, 0, 1)）
-//   - 淡出 `sub_46BA70` L74004-74040（alpha = clamp((0.2-t)*5, 0, 1)）
-// 未验证：`sub_46BB60`、`sub_46B890` 未在当前 `GA_chs_window.c` 导出内；
-// `sub_46BC20` 的 32 段圆环与单位点绘制尚未接入。
+//   - 淡出 `sub_46BA70` L74004-74040（ring）/ `sub_46BB60` L162747-162779（alt）（alpha = clamp((0.2-t)*5, 0, 1)）
+//   - 模式切换交叉淡变 `sub_46B890` L162706-162745（0.2s 内交叉插值 ring/alt）
+// 未实现：`sub_46BC20`（L74042-74607）的 32 段圆环与单位点绘制尚未接入。
 // =========================================================================
 
 pub(super) const RADAR_SLIDE_S: f32 = 0.2;
@@ -467,6 +467,8 @@ pub(super) enum HudRadarPhase {
     SlidingIn { elapsed_s: f32, last_x: f32 },
     FadingIn { elapsed_s: f32 },
     Open,
+    /// `sub_46B890`（L162706-162745）：点击 `pgrbtn2` 后 0.2s 交叉淡变 `ring_alpha` / `alt_alpha`。
+    SwitchingMode { elapsed_s: f32 },
     FadingOut { elapsed_s: f32 },
     SlidingOut { elapsed_s: f32, last_x: f32 },
 }
@@ -575,18 +577,19 @@ impl HudRadarState {
             // 过渡动画中忽略重复点击（原版 this[1289] 已切离 sub_46B120）。
             HudRadarPhase::SlidingIn { .. }
             | HudRadarPhase::FadingIn { .. }
+            | HudRadarPhase::SwitchingMode { .. }
             | HudRadarPhase::FadingOut { .. }
             | HudRadarPhase::SlidingOut { .. } => {}
         }
     }
 
-    /// 点击 `pgrbtn2`（仅 `Open` 待机态有效；`sub_46B120` L73784-73819）。
-    /// 注：原版切换时置 `this[1289]=sub_46B890`，该函数不在当前伪 C 导出内，此处先仅翻转 `alt_mode`。
+    /// 点击 `pgrbtn2`（仅 `Open` 待机态有效；`sub_46B120` L73784-73819 → `sub_46B890` L162706-162745）。
     pub(super) fn toggle_mode(&mut self) -> bool {
         if self.phase != HudRadarPhase::Open {
             return false;
         }
         self.alt_mode = !self.alt_mode;
+        self.phase = HudRadarPhase::SwitchingMode { elapsed_s: 0.0 };
         true
     }
 
@@ -632,7 +635,31 @@ impl HudRadarState {
                     self.phase = HudRadarPhase::FadingIn { elapsed_s: next_t };
                 }
             }
+            HudRadarPhase::SwitchingMode { elapsed_s } => {
+                // `sub_46B890` L162714-162744：alt_mode!=0 时 ring 淡出、alt 淡入；反之亦然。
+                let next_t = elapsed_s + dt;
+                if self.alt_mode {
+                    self.ring_alpha = radar_fade_out_alpha(next_t);
+                    self.alt_alpha = radar_fade_in_alpha(next_t);
+                } else {
+                    self.ring_alpha = radar_fade_in_alpha(next_t);
+                    self.alt_alpha = radar_fade_out_alpha(next_t);
+                }
+                if next_t > RADAR_FADE_S {
+                    if self.alt_mode {
+                        self.ring_alpha = 0.0;
+                        self.alt_alpha = 1.0;
+                    } else {
+                        self.ring_alpha = 1.0;
+                        self.alt_alpha = 0.0;
+                    }
+                    self.phase = HudRadarPhase::Open;
+                } else {
+                    self.phase = HudRadarPhase::SwitchingMode { elapsed_s: next_t };
+                }
+            }
             HudRadarPhase::FadingOut { elapsed_s } => {
+                // `sub_46B120` L73736-73739：`alt_mode` 走 `sub_46BB60`（L162747-162779），否则走 `sub_46BA70`。
                 let next_t = elapsed_s + dt;
                 let a = radar_fade_out_alpha(next_t);
                 if self.alt_mode {
@@ -679,7 +706,10 @@ impl HudRadarState {
             HudRadarPhase::SlidingIn { last_x, .. } | HudRadarPhase::SlidingOut { last_x, .. } => {
                 Some(last_x as i32)
             }
-            HudRadarPhase::FadingIn { .. } | HudRadarPhase::Open | HudRadarPhase::FadingOut { .. } => {
+            HudRadarPhase::FadingIn { .. }
+            | HudRadarPhase::Open
+            | HudRadarPhase::SwitchingMode { .. }
+            | HudRadarPhase::FadingOut { .. } => {
                 Some(RADAR_BASE_OPEN_X as i32)
             }
         }
@@ -691,7 +721,10 @@ impl HudRadarState {
             HudRadarPhase::Collapsed => 0.0,
             HudRadarPhase::SlidingIn { elapsed_s, .. } => radar_fade_in_alpha(elapsed_s),
             HudRadarPhase::SlidingOut { elapsed_s, .. } => radar_fade_out_alpha(elapsed_s),
-            HudRadarPhase::FadingIn { .. } | HudRadarPhase::Open | HudRadarPhase::FadingOut { .. } => 1.0,
+            HudRadarPhase::FadingIn { .. }
+            | HudRadarPhase::Open
+            | HudRadarPhase::SwitchingMode { .. }
+            | HudRadarPhase::FadingOut { .. } => 1.0,
         }
     }
 }
@@ -1172,11 +1205,19 @@ mod tests {
         assert_eq!(r.alt_alpha, 1.0);
         assert_eq!(r.panel_alpha(), 1.0);
 
-        // Open -> toggle mode (alt_mode: true -> false)
+        // Open -> toggle mode (alt_mode: true -> false) via sub_46B890 crossfade
         assert!(r.toggle_mode());
         assert!(!r.alt_mode);
+        assert!(matches!(r.phase, HudRadarPhase::SwitchingMode { .. }));
+        r.advance(0.1);
+        assert!((r.ring_alpha - 0.5).abs() < 1e-5);
+        assert!((r.alt_alpha - 0.5).abs() < 1e-5);
+        r.advance(0.11); // > 0.2s -> Open with ring=1, alt=0
+        assert_eq!(r.phase, HudRadarPhase::Open);
+        assert_eq!(r.ring_alpha, 1.0);
+        assert_eq!(r.alt_alpha, 0.0);
 
-        // Open -> FadingOut -> SlidingOut -> Collapsed
+        // Open -> FadingOut (sub_46BA70) -> SlidingOut -> Collapsed
         r.toggle_panel();
         assert!(matches!(r.phase, HudRadarPhase::FadingOut { .. }));
         r.advance(0.21);

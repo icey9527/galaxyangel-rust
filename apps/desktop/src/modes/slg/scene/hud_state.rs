@@ -69,9 +69,14 @@ impl SlgScene {
                 true
             }
             HudRadarPhase::Open if radar_btn1_at(x, y) => {
+                let fade_fn = if self.hud_radar.alt_mode {
+                    "sub_46BB60"
+                } else {
+                    "sub_46BA70"
+                };
                 self.hud_radar.toggle_panel();
                 let line = format!(
-                    "[HUD-雷达] 点击 pgrbtn1（{x:.1},{y:.1}）→ sub_46BA70 淡出 200ms 后 sub_46B720 滑出（x: 517→640）"
+                    "[HUD-雷达] 点击 pgrbtn1（{x:.1},{y:.1}）→ {fade_fn} 淡出 200ms 后 sub_46B720 滑出（x: 517→640）"
                 );
                 self.push_log(line.clone());
                 println!("[SLG] {line}");
@@ -80,7 +85,7 @@ impl SlgScene {
             HudRadarPhase::Open if radar_btn2_at(x, y) => {
                 if self.hud_radar.toggle_mode() {
                     let line = format!(
-                        "[HUD-雷达] 点击 pgrbtn2（{x:.1},{y:.1}）→ 切换 alt_mode={}（sub_46B890 未在伪 C 导出内）",
+                        "[HUD-雷达] 点击 pgrbtn2（{x:.1},{y:.1}）→ sub_46B890 交叉淡变 200ms，alt_mode={}",
                         self.hud_radar.alt_mode
                     );
                     self.push_log(line.clone());

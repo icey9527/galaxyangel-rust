@@ -423,7 +423,10 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
                     seq += 1;
                 }
             }
-            HudRadarPhase::FadingIn { .. } | HudRadarPhase::Open | HudRadarPhase::FadingOut { .. } => {
+            HudRadarPhase::FadingIn { .. }
+            | HudRadarPhase::Open
+            | HudRadarPhase::SwitchingMode { .. }
+            | HudRadarPhase::FadingOut { .. } => {
                 if let Some(base) = hud.radar_base.as_ref() {
                     layers.push((base.priority, seq, base.x, base.y, base));
                     seq += 1;
