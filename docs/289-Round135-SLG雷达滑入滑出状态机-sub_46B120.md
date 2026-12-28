@@ -55,13 +55,14 @@
   - 阵营调色板 `radar_faction_rgb`：`0x40`（`subtype >= 0x1100` 取 `0x00FF20`，否则 `0x00E0FF`）、`0x50` 取 `0xFF0000`、`0x60` 取 `0xFFC000`、`0x70` 取 `0x00FF20`。
   - 单位三角标记尺寸等比限幅 `radar_clamp_marker_size`：`bbox * 4.0` 钳位至 `[1000, 4000]`，上限 `RADAR_MAX_UNITS = 127`（`v95 >= 0x17D`）。
   - 640×480 投影与 32 段圆环 `radar_project_to_panel` / `radar_ring_outline_points`（中心 `(581, 98)`，网格/圆环/单位三角/中心点 X 半径 `74`，线段缓冲 X 半径 `68`，Y 半径 `59`）。
-- **Round 137–141（实时绘制与逆向对齐已落地）**：
+- **Round 137–143（实时绘制与逆向对齐已落地）**：
   - **Round 137（`d0955ec`）**：读完 `sub_46CA90` L74700–74922，补充 `RADAR_2D_*` 常量、投影/阵营/扫描线纯函数与单测，并在 `render.rs` 接入 `draw_radar_overlay`。
   - **Round 138（`a7e782a`）**：新增 `RadarUnitMarker` / `RadarOverlayInput` 与 `SlgScene::radar_overlay_input()`（`scene/hud_state.rs`），接入存活单位标记（上限 127）与 2D 扫描线。
   - **Round 139（`71224e5`）**：3D 雷达接入 `r3d.camera_pose()` 真实 `camera_target` 与 `camera_yaw` 航向旋转（`radar_rotate_xz_by_yaw`）。
   - **Round 140（`78e041e`）**：3D 雷达 Unit 剔除改为原版 3D 球面距离判定（`radar_in_3d_range`，`sub_46BC20` L74412–74415），并补齐 3D 雷达分支水平扫描线（L74337–74361）。
   - **Round 141（`343d89b`）**：修正单位标记 X 半径 `68.0 → 74.0`（L74536/L74561），新增 `radar_marker_triangle_local`（L74498–74515）将 3D 单位标记改为三角轮廓 + 中心点（`D3DPT_POINTLIST`）。
+  - **Round 143（`18b6c8c`）**：`RadarUnitMarker` 接入单位 4×4 行主序矩阵 `u.matrix`（对应原版 `v45 + 132`，`sub_46BC20` L74496），新增 `radar_transform_vec3_3x3` 对齐 `sub_4A2D84`（`GA_chs_window.c` L74517）向量乘 3×3 旋转部分，3D 三角顶点先按单位自身矩阵旋转再随 `-camera_yaw` 投影。
 - **仍保留的诚实未实现项**：
   - `SlgScene` 暂无 `selected_unit` 字段，`RadarUnitMarker.selected` 仍显式置 `false`（选中闪烁公式 `radar_blink_alpha` 已就绪）。
-  - 3D 雷达暂未叠加 `camera_pitch` 倾角变换与单位自身朝向角（当前三角朝本地 +Z，随 `-camera_yaw` 旋转）。
+  - 3D 雷达暂未叠加 `camera_pitch` 倾角变换。
   - `HudRadarState.visible` 默认仍为 `false`（对齐 `sub_46A860` 的 `a4=0`），以保留 10 项 `slg_hud_selftest` 既有 PNG SHA-256 基线；独立 `visible=true` 交互态截图基线尚未新增。
