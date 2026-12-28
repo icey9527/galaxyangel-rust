@@ -1960,6 +1960,9 @@ pub(super) struct SlgReal3d {
     cam1: CamRig,
     cam2: CamRig,
     cam2_active: bool,
+    /// `battle+24/+28`：地图全宽/全深（世界单位），两套相机共用。
+    map_w: i32,
+    map_d: i32,
     fov_y_rad: f32,
     near: f32,
     far: f32,
@@ -2102,6 +2105,34 @@ fn apply_pan(target: &mut [f32; 3], forward: [f32; 3], distance: f32, a2: f32, a
     let v20 = v18 * a3;
     target[0] += v21[0] * v20 + v21[2] * v24;
     target[2] += v21[2] * v20 - v21[0] * v24;
+}
+
+/// `GA_chs_window.c` `sub_445E20`（L49304）：STAGE #2/#3 为 0 时取 100，再按 32 位乘 1000。
+fn stage_map_extent(value: i32) -> i32 {
+    (if value == 0 { 100 } else { value }).wrapping_mul(1000)
+}
+
+/// `GA_chs_window.c` `sub_43D660`（L44560，asm 0x43D684/0x43D694 `shr`）：压入 ringB 前，
+/// x/z 取地图半尺寸减 500，y 恒限 ±4900。尺寸 1000 时界为 0；不足 1000 时界为负，
+/// 仍按原版先判上界：大于上界取上界，否则小于下界取下界（含恰等于上界时继续判下界），
+/// 不能用要求上下界有序的 `clamp`。NaN 在原版 `fcomp` 无序时落入下界分支，取 `-bound`。
+fn clamp_camera_target(target: &mut [f32; 3], map_w: i32, map_d: i32) {
+    let limit = |size: i32| ((size as u32 >> 1) as i32 - 500) as f32;
+    for (value, bound) in target.iter_mut().zip([limit(map_w), 4900.0, limit(map_d)]) {
+        if *value > bound {
+            *value = bound;
+        } else if *value < -bound || value.is_nan() {
+            *value = -bound;
+        }
+    }
+}
+
+impl CamRig {
+    fn pan(&mut self, a2: f32, a3: f32, map_w: i32, map_d: i32) {
+        let forward = forward_from_ypr(self.yaw, self.pitch);
+        apply_pan(&mut self.target, forward, self.dist, a2, a3);
+        clamp_camera_target(&mut self.target, map_w, map_d);
+    }
 }
 
 /// docs/185 §4 / `sub_44E080`：`d' = d + d*a*0.001`，夹到 `[min, max]`。
@@ -4503,7 +4534,14 @@ impl SlgReal3d {
             .iter()
             .find(|i| !i.is_background && i.unit_id.eq_ignore_ascii_case(focus_id.trim()))
             .ok_or_else(|| format!("STAGE #10 焦点单位 {focus_id:?} 没有成功加载 3D 实例"))?;
+        let map_w = stage_map_extent(stage.stage.num_2);
+        let map_d = stage_map_extent(stage.stage.num_3);
+        // cam2 ringB 初值原版即经 sub_43D660 压入；cam1 ctor 先原样填焦点、首帧
+        // sub_43E960 压入时才夹取——这里提前夹取，界内焦点和原点不变，首帧行为一致。
         let mut target = focus.world.transform_point([0.0, 0.0, 0.0]);
+        let mut cam2_target = [0.0; 3];
+        clamp_camera_target(&mut target, map_w, map_d);
+        clamp_camera_target(&mut cam2_target, map_w, map_d);
         // 行向量约定：目标世界矩阵第 2 行 = (0,1,0)·M（方向变换）。
         let up_raw = focus.world.transform_dir([0.0, 1.0, 0.0]);
         let up = if len3(up_raw) > 1e-6 { norm3(up_raw) } else { [0.0, 1.0, 0.0] };
@@ -4531,7 +4569,7 @@ impl SlgReal3d {
             let pitch2 = 0.35f32 * std::f32::consts::PI;
             let d2 = 119999.0f32;
             let f2 = [pitch2.cos() * yaw2.sin(), -pitch2.sin(), pitch2.cos() * yaw2.cos()];
-            let t2 = [0.0f32, 0.0, 0.0];
+            let t2 = cam2_target;
             let e2 = [t2[0] - d2 * f2[0], t2[1] - d2 * f2[1], t2[2] - d2 * f2[2]];
             eye = e2;
             target = t2;
@@ -4552,7 +4590,7 @@ impl SlgReal3d {
             yaw: 0.0,
             pitch: 0.35 * std::f32::consts::PI,
             dist: 119999.0,
-            target: [0.0, 0.0, 0.0],
+            target: cam2_target,
             min: 30000.0,
             max: 130000.0,
         };
@@ -4862,6 +4900,8 @@ impl SlgReal3d {
             cam1,
             cam2,
             cam2_active,
+            map_w,
+            map_d,
             fov_y_rad,
             near: proj[1],
             far: proj[2],
@@ -4950,13 +4990,10 @@ impl SlgReal3d {
     }
 
     /// 小键盘 2/4/6/8 / 鼠标 pgcpad0 拖动（docs/182 §4.3 / `sub_44E2F0`）：
-    /// a2=横向、a3=纵向（鼠标传 `dx, -dy`）。只平移 ringB 的 x/z；地图边界 clamp 未实现（C）。
+    /// a2=横向、a3=纵向（鼠标传 `dx, -dy`）。只平移 x/z，再按 `sub_43D660` 夹取 ringB 三轴。
     pub(super) fn pan_camera(&mut self, a2: f32, a3: f32) {
-        let rig = *self.active_rig();
-        let forward = forward_from_ypr(rig.yaw, rig.pitch);
-        let mut target = rig.target;
-        apply_pan(&mut target, forward, rig.dist, a2, a3);
-        self.active_rig_mut().target = target;
+        let (map_w, map_d) = (self.map_w, self.map_d);
+        self.active_rig_mut().pan(a2, a3, map_w, map_d);
         self.rebuild_camera();
     }
 
@@ -4985,7 +5022,9 @@ impl SlgReal3d {
     pub(super) fn toggle_camera(&mut self) -> bool {
         let now_cam2 = !self.cam2_active;
         if now_cam2 {
+            // 此处拷贝代替 cam2 下一帧的 ringB 压入；切回 cam1 只恢复，不重新压入。
             self.cam2.target = self.cam1.target;
+            clamp_camera_target(&mut self.cam2.target, self.map_w, self.map_d);
         }
         self.cam2_active = now_cam2;
         self.rebuild_camera();
@@ -7034,6 +7073,60 @@ mod tests {
         assert!((t[0] + f[2] * v24).abs() < 0.01, "t={t:?}");
         assert!((t[2] + 12600.0 - f[0] * v24).abs() < 0.01, "t={t:?}");
         assert_eq!(t[1], 0.0);
+    }
+
+    #[test]
+    fn camera_target_clamp_mp01() {
+        let size = stage_map_extent(32);
+        assert_eq!(size, 32000);
+        assert_eq!(stage_map_extent(0), 100000);
+        for original in [
+            [0.0, 0.0, -12600.0],
+            [15500.0, -4900.0, -15500.0],
+            [-15500.0, 4900.0, 15500.0],
+        ] {
+            let mut target = original;
+            clamp_camera_target(&mut target, size, size);
+            assert_eq!(target, original);
+        }
+        for sign in [-1.0, 1.0] {
+            let mut target = [sign * 15501.0, sign * 4901.0, -sign * 16000.0];
+            clamp_camera_target(&mut target, size, size);
+            assert_eq!(target, [sign * 15500.0, sign * 4900.0, -sign * 15500.0]);
+        }
+    }
+
+    #[test]
+    fn camera_target_clamp_small_maps() {
+        let mut target = [3.0, 42.0, -3.0];
+        clamp_camera_target(&mut target, 1000, 1003);
+        assert_eq!(target, [0.0, 42.0, -1.0]);
+        // 999 >> 1 = 499，上界 −1：0 超过上界，−1 恰等于上界则继续判下界。
+        let mut target = [0.0, 42.0, -1.0];
+        clamp_camera_target(&mut target, 999, 999);
+        assert_eq!(target, [-1.0, 42.0, 1.0]);
+        // NaN：原版 fcomp 无序落入下界分支 → -bound。
+        let mut target = [f32::NAN, f32::NAN, f32::NAN];
+        clamp_camera_target(&mut target, 32000, 32000);
+        assert_eq!(target, [-15500.0, -4900.0, -15500.0]);
+    }
+
+    #[test]
+    fn camera_pan_stops_at_map_edges() {
+        let mut rig = CamRig {
+            yaw: 0.0,
+            pitch: 0.0,
+            dist: 450.0,
+            target: [15499.0, 600.0, -9499.0],
+            min: 100.0,
+            max: 130000.0,
+        };
+        for _ in 0..2 {
+            rig.pan(-32.0, 32.0, 32000, 20000);
+            assert_eq!(rig.target, [15500.0, 600.0, -9500.0]);
+        }
+        rig.pan(32.0, -32.0, 32000, 20000);
+        assert_eq!(rig.target, [15468.0, 600.0, -9468.0]);
     }
 
     #[test]
