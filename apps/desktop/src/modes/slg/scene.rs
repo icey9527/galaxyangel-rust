@@ -56,8 +56,10 @@ pub(super) const HUD_COLLAPSE_SWITCH_MS: f32 = 250.0;
 
 /// docs/204：真实 HUD 控制台显隐阶段（对应 `this+1176` 展开/折叠位 + `this+1228` 计时）。
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(test, derive(Default))]
 pub(super) enum HudConsoleMode {
     /// 展开静息（开场 `pgcbase`/`pgcbt01` 200ms 淡入仍由 `hud_fade_elapsed_ms` 独立控制）。
+    #[cfg_attr(test, default)]
     Open,
     /// 展开→折叠淡出中；`elapsed_ms` 0..250，底条仍显示 `pgcbt01`/`01f`，其它项按 1-elapsed/200 淡出。
     Collapsing { elapsed_ms: f32 },
@@ -2629,6 +2631,7 @@ impl SlgTextureSink for Renderer {
 }
 
 /// SLG M1 场景（`mp01_1_1` / `mp01_2_1` 的**开发占位**最小闭环）。
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct SlgScene {
     // ---- 加载结果（真数据） ----
     payload: u16,
@@ -2685,6 +2688,7 @@ pub(crate) struct SlgScene {
     /// `Confirm`/`Click` → 全军攻击并开打；`Cancel`（Esc）→ 不下令直接开打（看 GameOver 占位）；
     /// 直接调用 `issue_all_attack()` 也等同开打（测试/集成用）。等待期间 `busy()` 仍为 true。
     awaiting_order: bool,
+    selected_aw_slot: Option<usize>,
 
     // ---- 统计 / 日志 ----
     shots_fired_aw: u32,
@@ -3222,6 +3226,7 @@ impl SlgScene {
             outcome_taken: false,
             frame: 0,
             awaiting_order: true,
+            selected_aw_slot: None,
             shots_fired_aw: 0,
             shots_fired_ef: 0,
             ef_destroyed_by_aw: 0,
@@ -10183,22 +10188,17 @@ impl SlgScene {
     // 公共 API（lead 的 AdvScene 按此调用）
     // =====================================================================
 
-    /// 输入处理：
     /// * **相机控制（docs/185 §4，真实 3D 已加载时生效）**：
     ///   - `Up/Down/Left/Right` → `sub_44E6B0(0,±32)` / `(±32,0)`：pitch/yaw ±32×0.005，pitch 限 |p|<0.4π；
     ///   - `Wheel` → `sub_44E080(∓96)`：向上滚拉近、向下滚拉远（原版小键盘 ±；滚轮映射 docs/185 标 C，暂按此语义）；
     ///   - 鼠标按在 `pgcpad1`（270..307,434..471）拖动 → `sub_44E6B0(dx,dy)` 旋转；
     ///     按在 `pgcpad0`（333..370,434..471）拖动 → `sub_44E2F0(dx,-dy)` 平移（只动 ringB x/z）；
     ///   - 按在手柄上产生的释放 `Click` 被吞掉，不会误触 M1 开打；未按在手柄上的 Click 仍走 M1 占位开打。
-    ///   - 未接：`C` 切 cam1↔cam2（rt-gfx `InputEvent` 目前没有字母键事件）、小键盘 2/4/6/8/±、`Space` 对焦、
-    ///     `0..5` 选机与 7 类指令键；这些待原始键码事件接入（docs/185 §4）。
+    ///   - `SlgKey`：`C` 切相机、小键盘平移/缩放；`Space` 对焦、`I/O` 菜单未接。
+    /// * **单舰指令（docs/290）**：`0..5` 选 AW 槽，`H/M/A/F/G/S/R` 仅对选中存活舰下令并开打。
     /// * **M1 占位交互（非原版输入映射）**：
     ///   - `Confirm`（Enter）或未被吞掉的 `Click`（左键）→ 开打 + [`Self::issue_all_attack`]；
-    ///   - `Cancel`（Esc）→ 不下令直接开打（可观察 GameOver 占位）；已开打后无操作；
-    ///   - 其它事件忽略（`_ => {}` 兜底，不 panic）。
-    ///
-    /// 进场景后先冻结（[`Self::awaiting_order`]）直到收到上述指令：避免真实窗口里转场
-    /// 吞掉点击后，战斗无人操作 2.5s 自动全灭回标题（docs/177 §4.6 真机反馈修正）。
+    ///   - `Cancel`（Esc）→ 不下令直接开打；此前冻结等待第一条指令（docs/177 §4.6）。
     pub fn handle(&mut self, event: rt_gfx::input::InputEvent) {
         match event {
             InputEvent::Up => self.cam_rotate(0.0, 32.0),
@@ -10339,16 +10339,15 @@ impl SlgScene {
 
     /// SLG 原始战斗键（`InputEvent::SlgKey(vk)`，docs/185 §4 / `sub_417A60`；docs/189）。
     ///
-    /// 本轮接入：`C`(0x43) 切 cam1↔cam2（`sub_42DA20`→`SlgReal3d::toggle_camera`）；
+    /// `C`(0x43) 切 cam1↔cam2（`sub_42DA20`→`SlgReal3d::toggle_camera`）；
     /// 小键盘 2/4/6/8(0x62/64/66/68)→`pan_camera`：2=(0,+32)、4=(+32,0)、6=(−32,0)、8=(0,−32)；
     /// 小键盘 +/− (0x6B/0x6D)→`zoom_camera(∓96)`。无真实 3D 时 no-op。
     ///
-    /// 未接（原版语义已取证，但需要选中/指令系统）：`Space`(0x20) 对焦/清焦、`0..5`(0x30..0x35)
-    /// 选 AW 槽、`H/M/A/F/G/S/R`（Shift→alt）与 `I/O` 下达指令（`sub_44FF40`）；本轮只把
-    /// 原始键码送到这里（静默忽略），不改 M1 占位规则/开打状态。
+    /// `0..5` 选 AW 槽（`sub_44E860`），`H/M/A/F/G/S/R` 下单舰指令（`sub_44FF40`）。
+    /// bit15 为 Shift：H/G/S 等价，M/A 仅记日志，F/R 无 alt。`Space` 对焦、`I/O` 菜单未接。
     ///
     /// docs/239（仅 debug-tools，仅 0x0111）：`M`(0x4D) 在 `awaiting_order` 且尚未启用任何
-    /// debug_m2approach 时 = **装载真实战斗预览**（`debug_m2heavy_setup` + `debug_m2approach_view`；
+    /// debug_m2approach 时 = **装载真实战斗预览**（`debug_m2heavy_preview_setup` + `debug_m2approach_view`；
     /// WE200+WE202 debug 注入任务，不是原版指令 M=移动）；装载后仍保持 `awaiting_order`，等玩家
     /// Enter/左键正常 Confirm 开打；重复按 M 不重复 setup。未按 M 的默认局/旧路线不变。
     fn handle_slg_key(&mut self, vk: u16) {
@@ -10379,28 +10378,73 @@ impl SlgScene {
             0x68 => self.cam_pan(0.0, -32.0),  // Numpad8：向上平移
             0x6B => self.cam_zoom(-96.0),      // Numpad+：拉近
             0x6D => self.cam_zoom(96.0),       // Numpad-：拉远
-            0x4D => {
-                // docs/239（仅 debug-tools，仅 0x0111）：M = 装载真实战斗预览（非原版指令 M）。
-                // 无 debug-tools 构建里此臂为空（M 键无效，行为与之前一致）。
-                #[cfg(feature = "debug-tools")]
+            slot_key @ 0x30..=0x35 => {
+                let slot = usize::from(slot_key - 0x30);
+                if slot < self.aw_slot_count() {
+                    self.selected_aw_slot = Some(slot);
+                }
+            }
+            _ if self.hud_slots_frozen() || self.preview_demo_enabled() => {}
+            #[cfg(feature = "debug-tools")]
+            _ if vk == 0x4D
+                && self.awaiting_order
+                && self.payload == 0x0111
+                && self.debug_m2approach.is_none() =>
+            {
                 self.debug_preview_load_on_m();
             }
-            _ => {}
+            _ => self.handle_aw_order_key(vk),
         }
+    }
+
+    fn handle_aw_order_key(&mut self, vk: u16) {
+        let Some(index) = self.selected_aw_unit_index() else {
+            return;
+        };
+        if !self.units[index].alive {
+            return;
+        }
+        let order = match vk {
+            0x48 | 0x8048 => ORDER_IDLE,
+            0x4D => ORDER_MOVE,
+            0x41 => ORDER_ATTACK,
+            0x46 => 4,
+            0x47 | 0x8047 => 5,
+            0x53 | 0x8053 => 6,
+            0x52 => 7,
+            0x804D | 0x8041 => {
+                let alt = if vk == 0x804D {
+                    "Shift+M (12)"
+                } else {
+                    "Shift+A (13)"
+                };
+                self.push_log(format!("[{SLG_M1_TAG}] {alt} 语义未证，不下令"));
+                return;
+            }
+            _ => return,
+        };
+        let target_mu = if order == ORDER_ATTACK {
+            self.nearest_living_enemy(index)
+                .map(|enemy| self.units[enemy].mu_id.clone())
+        } else {
+            None
+        };
+        let unit = &mut self.units[index];
+        unit.order = order;
+        unit.order_text = order_label(order).to_owned();
+        unit.target_mu = target_mu;
+        self.awaiting_order = false;
     }
 
     /// docs/239（仅 debug-tools，仅 0x0111）：`M`(0x4D) 的真实战斗预览装载入口。
     ///
     /// 触发条件：`awaiting_order == true`（尚未开打/尚未下令）、`payload == 0x0111`、
     /// `debug_m2approach.is_none()`（尚未启用任何 debug 移动路线；含已按 M 装载 / 旧 m2heavy 直装）。
-    /// 动作 = [`Self::debug_m2heavy_setup`] + [`Self::debug_m2approach_view`]（与 `--cam-script m2heavy`
+    /// 动作 = [`Self::debug_m2heavy_preview_setup`] + [`Self::debug_m2approach_view`]（与 `--cam-script m2heavy`
     /// 同一套规则/3D/FX 引擎），**不改 `awaiting_order`**（仍等玩家 Enter/左键正常 Confirm 才开打）。
-    /// 成功装载打印清晰提示（普通 stdout + push_log）；重复按 M / 其它 payload / 已开打 / 已启用路线 = no-op。
+    /// 预览中重复按 M 无效；未命中装载条件时由调用方按普通单舰指令处理。
     #[cfg(feature = "debug-tools")]
     fn debug_preview_load_on_m(&mut self) {
-        if !self.awaiting_order || self.payload != 0x0111 || self.debug_m2approach.is_some() {
-            return;
-        }
         // docs/241：先确保真实 3D 已存在（若此前未加载则按默认 loader 惰性加载），再对
         // **所有会被预览 setup/step 改动的 M1 状态 + 3D 世界矩阵 + 相机 rig** 拍快照。
         // setup 不改相机/3D 世界；view 才覆写相机 → 快照在 setup+view 之前。
@@ -16629,9 +16673,20 @@ where
     }
 }
 
-/// docs/269：**仅单测**的夹具入口 —— 直接装/改 code 4 的到达几何与名单（默认流程不经过这里）。
 #[cfg(test)]
 impl SlgScene {
+    pub(super) fn input_fixture(payload: u16, units: Vec<M1Unit>) -> Self {
+        Self {
+            payload,
+            awaiting_order: true,
+            speed_multiplier: 1.0,
+            real3d_tried: true,
+            units,
+            ..Self::default()
+        }
+    }
+
+    /// docs/269：直接装/改 code 4 的到达几何与名单（默认流程不经过这里）。
     pub(super) fn debug_install_arrival(
         &mut self,
         mesh: Option<fmt_x::ArrivalMesh>,

@@ -64,7 +64,14 @@ impl SlgScene {
         let mut max_abs_x = 10_000.0_f32;
         let mut max_abs_z = 10_000.0_f32;
         let mut markers = Vec::new();
-        for u in self.units.iter().filter(|u| u.alive).take(RADAR_MAX_UNITS) {
+        let selected = self.selected_aw_unit_index();
+        for (index, u) in self
+            .units
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| unit.alive)
+            .take(RADAR_MAX_UNITS)
+        {
             max_abs_x = max_abs_x.max(u.pos[0].abs());
             max_abs_z = max_abs_z.max(u.pos[2].abs());
             markers.push(RadarUnitMarker {
@@ -72,7 +79,7 @@ impl SlgScene {
                 matrix: u.matrix,
                 type_hi: if u.is_aw() { 0x40 } else { 0x50 },
                 subtype: 0,
-                selected: false,
+                selected: selected == Some(index),
             });
         }
         let time_s = (self.hud_rat_elapsed_ms * 0.001).max(0.0);
@@ -205,6 +212,19 @@ impl SlgScene {
                 hud_bar_expanded_at(x, y) || hud_bar_collapsed_at(x, y) || console_rect
             }
         }
+    }
+
+    pub(in crate::modes::slg) fn selected_aw_slot(&self) -> Option<usize> {
+        self.selected_aw_slot
+    }
+
+    pub(super) fn selected_aw_unit_index(&self) -> Option<usize> {
+        self.units
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| unit.is_aw())
+            .nth(self.selected_aw_slot()?)
+            .map(|(index, _)| index)
     }
 
     /// HUD 左列快捷槽可用 AW 槽数（docs/185 §2.3：6 槽；有单位的槽才亮图标；这里按 AW 单位数截到 6）。

@@ -12,7 +12,7 @@ use rt_gfx::TextureId;
 use crate::assets_source::Assets;
 
 use super::scene::{
-    order_code_from_text, order_label, placeholder_result_row, table_name_for_payload, SlgScene,
+    order_code_from_text, order_label, placeholder_result_row, table_name_for_payload, M1Unit, SlgScene,
     SlgSfxEvent, SlgTextureSink, DEFAULT_SHOTS_TO_KILL, DT_CLAMP_SECONDS, DT_LOW_FLAG_THRESHOLD,
     DT_RING_LEN, FINISH_WAIT_SECONDS, LOG_MAX, M1_FIRE_INTERVAL_SECONDS, M1_SUPPORTED_PAYLOADS,
     MAX_SHOTS_TO_KILL, ORDER_ATTACK, ORDER_IDLE, SLG_M1_TAG,
@@ -699,13 +699,222 @@ fn confirm_and_click_both_lead_to_victory() {
     }
 }
 
+fn input_unit(mu_id: &str, faction: Faction, position: f32) -> M1Unit {
+    let mut matrix = [0.0; 16];
+    matrix[12] = position;
+    M1Unit {
+        mu_id: mu_id.into(),
+        un_type: String::new(),
+        name: String::new(),
+        spawn_name: String::new(),
+        pilot_id: String::new(),
+        pilot: String::new(),
+        class_code: String::new(),
+        role: String::new(),
+        faction,
+        hp: 100,
+        max_hp: 100,
+        fuel: 100,
+        max_fuel: 100,
+        sp: 0,
+        halo_hp: 100,
+        halo_fuel: 100,
+        halo_sp: 0,
+        alive: true,
+        chain_kind: 0,
+        order: ORDER_IDLE,
+        initial_order_text: "待机".into(),
+        order_text: "待机".into(),
+        target_mu: None,
+        cooldown: 0.0,
+        class_row: 0,
+        command_mask: 0,
+        pos: [position, 0.0, 0.0],
+        matrix,
+        weapons: Vec::new(),
+        primary_weapon: None,
+        shots_to_kill: DEFAULT_SHOTS_TO_KILL,
+        shots_fired: 0,
+        hits_taken: 0,
+        combat: None,
+    }
+}
+
+fn input_scene(payload: u16) -> SlgScene {
+    let mut selected = input_unit("MU101", Faction::Aw, 100.0);
+    selected.target_mu = Some("MU200".into());
+    let mut dead = input_unit("MU202", Faction::Ef, 100.0);
+    dead.hp = 0;
+    dead.alive = false;
+    SlgScene::input_fixture(
+        payload,
+        vec![
+            input_unit("MU100", Faction::Aw, 0.0),
+            input_unit("MU200", Faction::Ef, 1.0),
+            dead,
+            selected,
+            input_unit("MU201", Faction::Ef, 110.0),
+        ],
+    )
+}
+
+#[test]
+fn slg_aw_input_selects_six_slots_without_starting_and_marks_only_the_selected_ship() {
+    let units = (0..6)
+        .map(|slot| input_unit(&format!("MU10{slot}"), Faction::Aw, slot as f32))
+        .collect();
+    let mut scene = SlgScene::input_fixture(0x0111, units);
+    let before = units_fingerprint(&scene);
+    assert_eq!(scene.selected_aw_slot(), None);
+    assert!(scene.radar_overlay_input().markers.iter().all(|marker| !marker.selected));
+    for slot in 0..6 {
+        scene.handle(InputEvent::SlgKey(0x30 + slot));
+        assert_eq!(scene.selected_aw_slot(), Some(usize::from(slot)));
+        let radar = scene.radar_overlay_input();
+        assert_eq!(radar.markers.iter().filter(|marker| marker.selected).count(), 1);
+        assert!(radar.markers[usize::from(slot)].selected);
+        assert!(scene.awaiting_order());
+    }
+    scene.tick(1.0 / 60.0);
+    assert_eq!(scene.frame_count(), 0);
+    assert_eq!(units_fingerprint(&scene), before);
+}
+
+#[test]
+fn slg_aw_input_orders_only_the_selected_living_ship_and_updates_target() {
+    for (key, order, label) in [
+        (0x48, 1, "待机"),
+        (0x4D, 2, "移动"),
+        (0x41, 3, "攻击"),
+        (0x46, 4, "必杀"),
+        (0x47, 5, "护卫"),
+        (0x53, 6, "补给"),
+        (0x52, 7, "修理"),
+        (0x8048, 1, "待机"),
+        (0x8047, 5, "护卫"),
+        (0x8053, 6, "补给"),
+    ] {
+        let mut scene = input_scene(0x0121);
+        let before = units_fingerprint(&scene);
+        scene.handle(InputEvent::SlgKey(0x31));
+        scene.handle(InputEvent::SlgKey(0x35));
+        assert_eq!(scene.selected_aw_slot(), Some(1));
+        let radar = scene.radar_overlay_input();
+        let marked: Vec<_> = radar.markers.iter().filter(|marker| marker.selected).collect();
+        assert_eq!(marked.len(), 1);
+        assert_eq!(marked[0].pos, [100.0, 0.0, 0.0]);
+        assert!(scene.awaiting_order());
+        assert_eq!(units_fingerprint(&scene), before);
+        scene.handle(InputEvent::SlgKey(key));
+        assert!(!scene.awaiting_order(), "vk={key:#x}");
+        assert_eq!(scene.frame_count(), 0);
+        for (unit, original) in scene.units().iter().zip(&before) {
+            if unit.mu_id == "MU101" {
+                assert_eq!((unit.order, unit.order_text.as_str()), (order, label));
+                assert_eq!(unit.target_mu.as_deref(), (order == 3).then_some("MU201"));
+                assert_eq!(unit.initial_order_text, "待机");
+            } else {
+                assert_eq!(&format!("{unit:?}"), original, "vk={key:#x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn slg_aw_input_unverified_alts_only_log_and_unbound_keys_do_nothing() {
+    let mut scene = input_scene(0x0111);
+    scene.handle(InputEvent::SlgKey(0x31));
+    let before = units_fingerprint(&scene);
+    for (key, alt) in [(0x804D, "Shift+M (12)"), (0x8041, "Shift+A (13)")] {
+        scene.handle(InputEvent::SlgKey(key));
+        assert!(scene.logs().last().unwrap().contains(alt));
+    }
+    for key in [0x8046, 0x8052, 0x20, 0x49, 0x4F] {
+        scene.handle(InputEvent::SlgKey(key));
+    }
+    assert_eq!(scene.logs().len(), 2);
+    assert!(!scene.preview_demo_enabled());
+    assert!(scene.awaiting_order());
+    assert_eq!(units_fingerprint(&scene), before);
+}
+
+#[test]
+fn slg_aw_input_ignores_missing_or_dead_selection_and_closed_battle() {
+    let mut dead = input_unit("MU100", Faction::Aw, 0.0);
+    dead.hp = 0;
+    dead.alive = false;
+    let mut scene = SlgScene::input_fixture(0x0121, vec![dead, input_unit("MU101", Faction::Aw, 5.0)]);
+    let before = units_fingerprint(&scene);
+    scene.handle(InputEvent::SlgKey(0x41));
+    scene.handle(InputEvent::SlgKey(0x30));
+    scene.handle(InputEvent::SlgKey(0x47));
+    assert!(scene.awaiting_order());
+    assert_eq!(units_fingerprint(&scene), before);
+    assert!(scene.radar_overlay_input().markers.iter().all(|marker| !marker.selected));
+
+    scene.handle(InputEvent::SlgKey(0x31));
+    scene.handle(InputEvent::SlgKey(0x41));
+    assert_eq!(scene.unit("MU101").unwrap().order, ORDER_ATTACK);
+    assert_eq!(scene.unit("MU101").unwrap().target_mu, None);
+    scene.set_rule_for_test(|rules| rules.timeout_lose = true);
+    scene.tick(1.0 / 60.0);
+    assert_eq!(scene.last_code(), Some(6));
+    assert!(scene.busy());
+    let judged = units_fingerprint(&scene);
+    scene.handle(InputEvent::SlgKey(0x48));
+    assert_eq!(units_fingerprint(&scene), judged);
+    assert_eq!(run_until_outcome(&mut scene, 120).0, Some(SlgOutcome::GameOver));
+    let finished = units_fingerprint(&scene);
+    scene.handle(InputEvent::SlgKey(0x52));
+    assert_eq!(units_fingerprint(&scene), finished);
+}
+
+#[cfg(feature = "debug-tools")]
+#[test]
+fn slg_aw_input_m_prefers_preview_even_if_loading_fails_and_moves_after_start() {
+    let mut scene = input_scene(0x0111);
+    scene.handle(InputEvent::SlgKey(0x31));
+    let before = units_fingerprint(&scene);
+    scene.handle(InputEvent::SlgKey(0x4D));
+    assert!(scene.logs().iter().any(|line| line.contains("preview 未启用")));
+    assert!(scene.awaiting_order());
+    assert_eq!(units_fingerprint(&scene), before);
+    scene.handle(InputEvent::SlgKey(0x41));
+    scene.handle(InputEvent::SlgKey(0x4D));
+    let selected = scene.unit("MU101").unwrap();
+    assert_eq!(selected.order, 2);
+    assert_eq!(selected.target_mu, None);
+}
+
+#[cfg(feature = "debug-tools")]
+#[test]
+fn slg_aw_input_real_preview_blocks_ship_orders_before_and_after_confirm() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    scene.handle(InputEvent::SlgKey(0x30));
+    scene.handle(InputEvent::SlgKey(0x804D));
+    assert!(!scene.preview_demo_enabled());
+    scene.handle(InputEvent::SlgKey(0x4D));
+    assert!(scene.preview_demo_enabled());
+    for waiting in [true, false] {
+        if !waiting {
+            scene.handle(InputEvent::Confirm);
+        }
+        let before = units_fingerprint(&scene);
+        for key in [0x41, 0x4D, 0x8053] {
+            scene.handle(InputEvent::SlgKey(key));
+        }
+        assert_eq!(scene.awaiting_order(), waiting);
+        assert_eq!(units_fingerprint(&scene), before);
+    }
+}
+
 /// docs/185 §4 相机输入接入（Round 7）：方向键/滚轮/手柄拖动在无真实 3D 的测试 sink 上安全忽略；
 /// 按在 pgcpad1/pgcpad0 上拖动后释放合成的 Click 不得误触 M1 全体攻击；非手柄位置的 Click 仍开打。
 #[test]
 fn camera_pad_drag_and_scroll_do_not_issue_m1_attack() {
-    let Some(mut scene) = start_real(0x0111) else {
-        return;
-    };
+    let mut scene = start_real(0x0111).unwrap_or_else(|| input_scene(0x0111));
     for ev in [
         InputEvent::Left,
         InputEvent::Up,
@@ -719,9 +928,7 @@ fn camera_pad_drag_and_scroll_do_not_issue_m1_attack() {
         InputEvent::SlgKey(0x6B), // 小键盘 +
         InputEvent::SlgKey(0x6D), // 小键盘 −
         InputEvent::SlgKey(0x20), // Space（对焦未接）
-        InputEvent::SlgKey(0x31), // 数字 1（选 AW 未接）
-        InputEvent::SlgKey(0x48), // H（指令未接）
-        InputEvent::SlgKey(0x8048), // Shift+H（指令 alt 未接）
+        InputEvent::SlgKey(0x31), // 数字 1 仅选 AW，不开打
         InputEvent::PointerDown { x: 288.0, y: 452.0 }, // pgcpad1 旋转手柄内
         InputEvent::PointerMove { x: 420.0, y: 452.0 },
         InputEvent::PointerUp { x: 420.0, y: 452.0 },
@@ -729,6 +936,7 @@ fn camera_pad_drag_and_scroll_do_not_issue_m1_attack() {
     ] {
         scene.handle(ev);
     }
+    assert_eq!(scene.selected_aw_slot(), Some(1));
     assert!(scene.awaiting_order(), "手柄拖动/滚轮/方向键/其释放 Click 不应触发 M1 全体攻击");
     assert_eq!(scene.frame_count(), 0);
     scene.handle(InputEvent::PointerDown { x: 320.0, y: 240.0 });
@@ -4291,7 +4499,6 @@ fn default_0111_without_m_stays_default_waiting_confirm_path() {
 /// 全部 M1Unit 字段的完整 Debug 指纹（M1Unit 派生 Debug → 覆盖 hp/fuel/sp/halo/pos/matrix/
 /// order/target/cooldown/shots_fired/hits_taken/combat……）。用于断言“预览返回后 units 恢复
 /// 初值”“非参战单位未被夹具改动”“返回后再 Confirm 的最终 units 与未按 M 基线一致”。
-#[cfg(feature = "debug-tools")]
 fn units_fingerprint(scene: &SlgScene) -> Vec<String> {
     scene.units().iter().map(|u| format!("{u:?}")).collect()
 }
