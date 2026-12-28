@@ -9911,3 +9911,417 @@ fn m1_mu202_ef_we670_fire_via_handoff_vertical_slice() {
     );
 }
 
+
+// ============================================================================
+// docs/287（Round133）：EF 第二户 —— MU206（UN2107）→ MU102（UN1004）的 移动 + WE670 开火
+// ============================================================================
+
+/// docs/287：**默认关**护栏 + 表结构 —— `M1_ENABLE_MU202_MOVE/FIRE == false`（共享开关，MU202+MU206）；
+/// `M1_REAL_EF_ATTACKERS == [(0x0111,"MU202","MU100"), (0x0111,"MU206","MU102")]`；
+/// 默认 `SlgScene::start`（0111/0121）不建 MU206/MU202 EF 实例、不读 au、无 `[SLG-EF-MOVE` 日志；
+/// 0111 的 MU206 仍按旧 M1 占位开火/位置不变。
+#[test]
+#[cfg(feature = "slg-real")]
+fn m1_mu206_ef_switch_is_default_off_and_table_has_two_attackers() {
+    use super::scene::{
+        m1_real_ef_attackers_for_payload, M1_ENABLE_MU202_FIRE, M1_ENABLE_MU202_MOVE,
+        M1_REAL_EF_ATTACKERS,
+    };
+    assert!(!M1_ENABLE_MU202_MOVE, "EF 攻击者 MOVE 开关默认必须 false");
+    assert!(!M1_ENABLE_MU202_FIRE, "EF 攻击者 FIRE 开关默认必须 false");
+    assert_eq!(
+        M1_REAL_EF_ATTACKERS,
+        &[(0x0111u16, "MU202", "MU100"), (0x0111u16, "MU206", "MU102")],
+        "EF 攻击者表：MU202→MU100、MU206→MU102（同一 0x0111）"
+    );
+    assert_eq!(
+        m1_real_ef_attackers_for_payload(0x0111),
+        vec![("MU202", "MU100"), ("MU206", "MU102")],
+        "0x0111 两行"
+    );
+    assert!(m1_real_ef_attackers_for_payload(0x0121).is_empty(), "0x0121 不在 EF 攻击者表");
+
+    let Some(assets) = open_assets() else {
+        return;
+    };
+    for payload in [0x0111u16, 0x0121u16] {
+        let mut scene = match SlgScene::start(&assets, payload) {
+            Ok(s) => s,
+            Err(e) => panic!("start(0x{payload:04x}) 失败：{e}"),
+        };
+        assert!(
+            scene.m1_real_mu206_snapshot().is_none() && scene.m1_real_mu202_snapshot().is_none(),
+            "0x{payload:04x}：默认关首帧前不得建 EF 攻击者实例"
+        );
+        let before_206 = scene.unit("MU206").map(|u| (u.pos, u.matrix, u.hp, u.shots_fired));
+        if payload == 0x0111 {
+            let u = scene.unit("MU206").expect("0111 有 MU206");
+            assert_eq!(u.order, ORDER_ATTACK, "0111：MU206 初始指令仍是攻击(3)");
+            assert_eq!(u.target_mu.as_deref(), Some("MU102"), "0111：MU206 初始记录目标仍是 MU102");
+            assert_eq!(u.pilot_id, "PI2001", "MU206 机师 PI2001");
+        }
+        scene.issue_all_attack();
+        scene.tick(1.0 / 60.0);
+        if let Some((pos0, mat0, _hp0, shots0)) = before_206 {
+            if let Some(u) = scene.unit("MU206") {
+                if u.alive && u.order == ORDER_ATTACK {
+                    assert!(
+                        u.shots_fired > shots0,
+                        "0x{payload:04x}：默认关 MU206 首 tick 仍按旧 M1 占位开火（未被让位）"
+                    );
+                }
+                assert_eq!(u.pos, pos0, "0x{payload:04x}：默认关 MU206 位置不得被 EF 机动改动");
+                assert_eq!(u.matrix, mat0, "0x{payload:04x}：默认关 MU206 矩阵不得被 EF 机动改动");
+            }
+        }
+        for _ in 0..119 {
+            scene.tick(1.0 / 60.0);
+        }
+        assert!(
+            scene.m1_real_mu206_snapshot().is_none() && scene.m1_real_mu202_snapshot().is_none(),
+            "0x{payload:04x}：默认关 120 tick 后 EF 攻击者实例仍不得建态"
+        );
+        assert!(
+            !scene.logs().iter().any(|l| l.contains("[SLG-EF-MOVE")),
+            "0x{payload:04x}：默认关不得出现任何 [SLG-EF-MOVE 日志"
+        );
+        if let Some((pos0, mat0, _hp0, _shots0)) = before_206 {
+            let u = scene.unit("MU206").unwrap();
+            assert_eq!(u.pos, pos0, "0x{payload:04x}：默认关 MU206 位置不变");
+            assert_eq!(u.matrix, mat0, "0x{payload:04x}：默认关 MU206 矩阵不变");
+        }
+    }
+}
+
+// docs/287：**MU206（EF，UN2107）→ MU102（UN1004/PI1004）的 WE670 槽0 开火垂直验收夹具**。
+///
+/// 夹具（只由测试打开）：`start_mu202_move_for_test`（同一组 EF 攻击者共享 MOVE 开关）→
+/// `enable_m1_mu206_only_fixture_for_test`（关掉其它真实实例 + 压制全部 M1 占位，EF 表只留 MU206）→
+/// `force_m1_mu202_fire_for_test(true)`（共享 FIRE 开关）→ `attach_real3d_for_test(0x0111)`（真实骨架/包围球/世界矩阵）。
+/// **不改任何数值**。
+///
+/// 钉住的真值（本机确定性，1/60 固定步长；UN2107/PI2001 → MU102 的 UN1004/PI1004 CombatStats）：
+/// * 首帧：MU206 owner_idx=11（au ENEMY06 `(6700,-500,7900)`）、MU102 target_idx=2（au GA004 `(-2300,900,-2600)`）、
+///   初距 13900；state0；`we670_built=true`；目标系数 T+564=1.0、T+948=200、T+980=0.25、T+952=1.0 →
+///   `raw_4751e0_with` = (250−100)×1.5×1.0 = **225.0 → dmg 225**（不是 MU100 的 315、不是 MU101 的 345）；
+///   `owner_type=0x2001`；
+/// * state1：f=3656（当帧 dist≈4990.08 < far=5000）；迁移当帧仍 state0 动作 → handoff=false；f=3657 起 handoff=true；
+/// * 火控门 / 首轮实弹：f=4022（3 管，`first_in_range_frame=4022`）；f=4021 时 spawned=0、driven=365；
+/// * state2：f=5366（当帧 dist≈991.57 < near=1000），迁移当帧 `attack_run=false`；
+///   f=5366：handoff_frames=1710=driven_ticks、spawned=33、hits=14、hit_damage_total=3150=14×225、
+///   MU102 HP 12000→8850、MU206 fuel 30000→29835（33×5）、9 个掉血 tick；
+/// * f=5367：ATTACK-RUN 动作帧 attack_run=true、handoff=true、handoff_frames=1711=driven_ticks、
+///   spawned 仍 33、HP 仍 8850；
+/// * 夹具隔离：MU202 不建（本夹具只留 MU206）；MU201 还击不建；其它 AW 真实实例不建；MU100 HP 7000 不变。
+#[test]
+#[cfg(all(feature = "slg-real", feature = "debug-tools"))]
+fn m1_mu206_ef_we670_fire_via_handoff_vertical_slice() {
+    use super::scene::{M1_ENABLE_MU202_FIRE, M1_ENABLE_MU202_MOVE};
+    use super::weapon_shot::We200TargetCoeffs;
+    assert!(!M1_ENABLE_MU202_MOVE, "EF 攻击者 MOVE 开关默认必须 false");
+    assert!(!M1_ENABLE_MU202_FIRE, "EF 攻击者 FIRE 开关默认必须 false");
+    let Some(assets) = open_assets() else {
+        return;
+    };
+    let mut scene = match SlgScene::start_mu202_move_for_test(0x0111, |name| assets.read_path(name)) {
+        Ok(s) => s,
+        Err(e) => panic!("start_mu202_move_for_test 失败：{e}"),
+    };
+    scene.enable_m1_mu206_only_fixture_for_test();
+    scene.force_m1_mu202_fire_for_test(true);
+    if !scene.attach_real3d_for_test(0x0111) {
+        eprintln!("跳过：本环境读不到真实 3D 资产");
+        return;
+    }
+    scene.issue_all_attack();
+    scene.tick(1.0 / 60.0);
+
+    // ---- ① 首帧（f=1，state0）：坐标桥真值 + WE670 已建态但尚未消费任何 handoff、零发零中 ----
+    let snap0 = scene.m1_real_mu206_snapshot().expect("MU206 EF 机动实例建态");
+    assert_eq!(snap0.owner_idx, 11, "MU206 在 units 里的下标（6 AW + MU201..205 之后）");
+    assert_eq!(snap0.target_idx, 2, "MU102 在 units 里的下标（第三艘 AW）");
+    assert_eq!(snap0.owner_pos, [6700.0, -500.0, 7900.0], "MU206 同步 au 帧 ENEMY06");
+    assert_eq!(snap0.target_pos, [-2300.0, 900.0, -2600.0], "MU102 同步 au 帧 GA004");
+    assert_eq!(
+        scene.unit("MU102").unwrap().pos,
+        [-2300.0, 900.0, -2600.0],
+        "目标坐标桥写入规则层"
+    );
+    assert_eq!(scene.unit("MU206").unwrap().pos, [6700.0, -500.0, 7900.0], "owner 坐标桥写入规则层");
+    assert!((snap0.dist - 13900.0).abs() < 0.01, "初距 13900（docs/284 §5.1），实测 {}", snap0.dist);
+    assert_eq!(snap0.task_state, 0, "首帧 489E50 仍在 APPROACH(0)");
+    assert_eq!(snap0.frames, 1);
+    assert_eq!((snap0.s_min, snap0.s_max), (8.0, 160.0), "UN2107 Normal 档 8..160");
+    assert_eq!((snap0.s, snap0.accel), (0.026041668, -25.0), "首帧在转向减速支路");
+    assert!(!snap0.type_1000, "UN2107 & 0xF000 == 0x2000 → 不是 0x1000 类");
+    assert_eq!(snap0.fuel, 30000, "EF 0x2000 类不扣油：初值 30000");
+    assert!(!snap0.attack_run);
+    assert!(snap0.we670_built, "docs/287：MU206 的 WE670 火控应已建态");
+    assert!(!snap0.last_handoff, "首帧 state0 → handoff=false");
+    assert_eq!(snap0.handoff_frames, 0, "首帧未消费 handoff");
+    assert_eq!(scene.unit("MU206").unwrap().target_mu.as_deref(), Some("MU102"), "原版记录目标 MU102");
+    assert_eq!(scene.unit("MU206").unwrap().order, ORDER_ATTACK, "初始 #111=攻击(3)");
+    assert_eq!(scene.unit("MU206").unwrap().pilot_id, "PI2001");
+    assert_eq!(scene.unit("MU102").unwrap().un_type, "UN1004");
+    assert_eq!(scene.unit("MU102").unwrap().pilot_id, "PI1004");
+    assert_eq!(scene.unit("MU102").unwrap().hp, 12000, "MU102 真表满血 12000（docs/280 §1）");
+    assert_eq!(scene.unit("MU102").unwrap().max_hp, 12000);
+    assert_eq!(scene.unit("MU102").unwrap().class_code, "CL02");
+    let st0 = scene.m1_real_mu206_we670_stats().expect("MU206 的 WE670 统计可用");
+    assert_eq!(st0.owner_type_used, 0x2001, "MU206 = PI2001 → owner_type 0x2001");
+    assert_eq!(
+        st0.target_coeffs,
+        We200TargetCoeffs { sp_ratio_t564: 1.0, armor_t948: 200, defense_t980: 0.25, t952: 1.0 },
+        "目标 MU102 = UN1004/PI1004 的 CombatStats 真值（不是 MU100 的 1.0/100/0.20/0.70）"
+    );
+    assert_eq!(
+        (st0.spawned, st0.hits, st0.hits_hp_applied, st0.hit_damage_total, st0.driven_ticks),
+        (0, 0, 0, 0, 0),
+        "state0 首帧零发零中、火控未被 tick"
+    );
+    assert_eq!(st0.owner_fuel, 30000, "MU206 初燃 30000");
+    // 夹具隔离：本夹具只让 MU206 建态（EF 表里 MU202 不建），其它真实实例全部不建。
+    assert!(scene.m1_real_mu202_snapshot().is_none(), "本夹具只留 MU206（MU202 不建）");
+    assert!(scene.m1_real_mu202_we670_stats().is_none(), "MU202 的 WE670 未建态");
+    assert!(scene.m1_real_we670_stats().is_none(), "MU201 的还击实例未建");
+    assert!(scene.m1_real_mu100_snapshot().is_none(), "本夹具不建 MU100 第二实例");
+    assert!(scene.m1_real_mu102_snapshot().is_none(), "本夹具不建 MU102 第三实例");
+    assert!(scene.m1_real_mu103_snapshot().is_none(), "本夹具不建 MU103 第四实例");
+    assert!(scene.m1_real_we100_stats().is_none(), "本夹具不建 WE100 运行态");
+    assert!(scene.m1_real_we400_stats().is_none(), "本夹具不建 WE400 运行态");
+    assert!(scene.m1_real_we810_stats().is_none(), "本夹具不建 WE810 运行态");
+    assert!(scene.m1_real_we821_stats().is_none(), "本夹具不建 WE821 运行态");
+    assert!(scene.m1_real_we821_stats_mu105().is_none(), "本夹具不建 MU105 的 WE821 运行态");
+    {
+        let l = scene.logs().join("\n");
+        assert!(l.contains("[SLG-WE670] setup（MU206 EF 机动实例 → MU102）"), "MU206 火控 setup 行：{l}");
+        assert!(l.contains("owner_type=0x2001（MU206 = PI2001）"), "setup 必须标 owner_type=0x2001 / MU206=PI2001");
+        assert!(l.contains("目标 MU102（UN1004）类码 CL02 → WE670 mask 通过"), "setup 必须标目标 MU102/UN1004/CL02");
+        assert!(l.contains("T+564=1.00 T+948=200 T+980=0.2500 T+952=1.00"), "setup 必须标 MU102 真系数");
+        assert!(l.contains("MU102 = UN1004/PI1004 的 CombatStats 真值"), "setup 必须标系数来源");
+        assert!(l.contains("raw=225.0000 → dmg=225"), "setup 必须标 raw=225→dmg=225（不是 315/345）");
+        assert!(l.contains("需 54 发击毁"), "ceil(12000/225)=54 发击毁");
+        assert!(l.contains("ou36A_frame.x") && l.contains("muzzle01_1/muzzle01_2/muzzle01_3"), "真实骨架/3 muzzle");
+        assert!(l.contains("消费 489E50 handoff"), "setup 必须写明消费 handoff");
+        assert!(l.contains("[SLG-EF-MOVE] setup（MU206 EF 侧真实机动实例"), "MU206 机动 setup 行");
+        assert!(l.contains("MU206 au=(6700.0,-500.0,7900.0) → MU102 au=(-2300.0,900.0,-2600.0)"), "坐标桥真值");
+        assert!(l.contains("初始距离 13900.000"), "初始距离 13900");
+        assert!(!l.contains("setup（MU202 EF 侧真实机动实例"), "本夹具不得建 MU202 的 EF 实例");
+        assert_eq!(l.matches("[SLG-EF-MOVE] setup").count(), 1, "EF 机动 setup 恰好 1 条（只 MU206）");
+    }
+
+    // ---- ② 推进到 state2 当帧 f=5366：逐帧采 handoff / 火控 tick / 实弹 / HP ----
+    let mut log_set: BTreeSet<String> = BTreeSet::new();
+    for l in scene.logs() {
+        log_set.insert(l);
+    }
+    let mut frame = 1u64;
+    let mut prev_hp = 12000i64;
+    let mut drop_events: Vec<(u64, i64, i64)> = Vec::new();
+    let mut fire_events: Vec<(u64, u64)> = Vec::new();
+    let mut hit_events: Vec<(u64, u64)> = Vec::new();
+    let mut seen_fire = 0u64;
+    let mut seen_hits = 0u64;
+    let mut seen_driven = 0u64;
+    let mut seen_handoff = 0u64;
+    let mut at_3656 = None; // (last_handoff, handoff_frames, driven_ticks, spawned)
+    let mut at_3657 = None;
+    let mut at_4021 = None; // (spawned, driven_ticks, handoff_frames)
+    let mut at_4022 = None;
+    let mut handoff_on_mismatch: Vec<(u64, bool, u64, u64)> = Vec::new();
+    while frame < 5366 {
+        scene.tick(1.0 / 60.0);
+        frame += 1;
+        for l in scene.logs() {
+            log_set.insert(l);
+        }
+        let s = scene.m1_real_mu206_snapshot().expect("MU206 EF 机动实例仍在");
+        let stats = scene.m1_real_mu206_we670_stats().expect("MU206 的 WE670 统计可用");
+        // handoff ↔ 火控 tick 一一对应：handoff=true 的每帧 driven_ticks+1；handoff=false 的帧不变。
+        let prev_driven = seen_driven;
+        seen_driven = stats.driven_ticks;
+        seen_handoff = s.handoff_frames;
+        if s.last_handoff {
+            if seen_driven != prev_driven + 1 {
+                handoff_on_mismatch.push((frame, true, prev_driven, seen_driven));
+            }
+        } else if seen_driven != prev_driven {
+            handoff_on_mismatch.push((frame, false, prev_driven, seen_driven));
+        }
+        assert_eq!(seen_driven, seen_handoff, "f={frame}：driven_ticks 必须 == handoff_frames（只在 handoff 帧 tick 火控）");
+        if stats.spawned > seen_fire {
+            seen_fire = stats.spawned;
+            fire_events.push((frame, seen_fire));
+        }
+        if stats.hits > seen_hits {
+            seen_hits = stats.hits;
+            hit_events.push((frame, seen_hits));
+        }
+        let hp = scene.unit("MU102").unwrap().hp;
+        if hp != prev_hp {
+            let d = prev_hp - hp;
+            assert!(d > 0 && d % 225 == 0, "f={frame}：WE670 命中只扣 MU102 真值 225 的整数倍（Δ={d}）");
+            drop_events.push((frame, prev_hp, hp));
+            prev_hp = hp;
+        }
+        if frame == 3656 {
+            at_3656 = Some((s.last_handoff, s.handoff_frames, stats.driven_ticks, stats.spawned));
+        }
+        if frame == 3657 {
+            at_3657 = Some((s.last_handoff, s.handoff_frames, stats.driven_ticks, stats.spawned));
+        }
+        if frame == 4021 {
+            at_4021 = Some((stats.spawned, stats.driven_ticks, s.handoff_frames));
+        }
+        if frame == 4022 {
+            at_4022 = Some((stats.spawned, stats.driven_ticks, s.handoff_frames));
+        }
+    }
+    let snap = scene.m1_real_mu206_snapshot().expect("MU206 EF 机动实例仍在");
+    let stats = scene.m1_real_mu206_we670_stats().expect("MU206 的 WE670 统计可用");
+    let logs: String = log_set.into_iter().collect::<Vec<_>>().join("\n");
+
+    assert_eq!(frame, 5366, "循环恰好推进到 state2 当帧");
+    assert!(handoff_on_mismatch.is_empty(), "handoff=false 的帧不得 tick 火控 / handoff=true 必须 tick：{handoff_on_mismatch:?}");
+
+    // ---- ③ state1 / state2 + handoff 开始时点 ----
+    assert_eq!(snap.first_state1, Some((3656, snap.first_state1.unwrap().1)), "state1 f=3656");
+    assert!(
+        (snap.first_state1.unwrap().1 - 4990.0776).abs() < 0.01,
+        "state1 当帧 dist≈4990.0776 < far=5000，实测 {}",
+        snap.first_state1.unwrap().1
+    );
+    assert_eq!(snap.first_state2, Some((5366, snap.first_state2.unwrap().1)), "state2 f=5366");
+    assert!(
+        (snap.first_state2.unwrap().1 - 991.5657).abs() < 0.01,
+        "state2 当帧 dist≈991.5657 < near=1000，实测 {}",
+        snap.first_state2.unwrap().1
+    );
+    assert_eq!(snap.task_state, 2, "当前 489E50 状态 = ATTACK-RUN(2)");
+    assert!(!snap.attack_run, "迁移当帧仍按旧状态(Spare)动作：attack_run 尚未置位");
+    assert_eq!(scene.frame_count(), 5366);
+    assert_eq!(
+        at_3656,
+        Some((false, 0, 0, 0)),
+        "f=3656（state1 迁移当帧仍走 state0 动作）：last_handoff=false、handoff_frames=0、driven_ticks=0、未发弹"
+    );
+    assert_eq!(
+        at_3657,
+        Some((true, 1, 1, 0)),
+        "f=3657（state1 第一个动作帧）：开始消费 handoff → driven_ticks=1"
+    );
+    assert_eq!(at_4021, Some((0, 365, 365)), "f=4021：handoff 已消费 365 帧但火控门未开 → 仍未发弹");
+    assert_eq!(at_4022, Some((3, 366, 366)), "f=4022：首轮 3 管实弹（handoff 已消费 366 帧）");
+    assert_eq!(snap.handoff_frames, 1710, "f=5366：handoff_frames = 5366-3656 = 1710（仅 state1/2 动作帧）");
+    assert!(snap.last_handoff, "f=5366 正在消费 handoff");
+    assert_eq!(stats.driven_ticks, 1710, "火控只被 tick 1710 次（= handoff_frames；不是 5366）");
+    assert!(
+        (snap.owner_pos[0] + 1658.8).abs() < 3.0
+            && (snap.owner_pos[1] - 800.44).abs() < 3.0
+            && (snap.owner_pos[2] + 1853.3).abs() < 3.0,
+        "MU206 已从 ENEMY06 真实移动到 GA004 前≈1000（f=5366 当帧位置≈(-1658.8,800.4,-1853.3)），实测 {:?}",
+        snap.owner_pos
+    );
+    assert_ne!(snap.owner_pos, [6700.0, -500.0, 7900.0], "MU206 位置真的变了");
+
+    // ---- ④ WE670 真值：发数/命中/伤害/HP/fuel（MU102 目标系数 → 225/发） ----
+    assert_eq!(stats.first_in_range_frame, Some(4022), "首次进入 WE670 射程门 f=4022");
+    assert_eq!(stats.owner_type_used, 0x2001, "火控 tick 实际 owner_type = MU206 PI2001 → 0x2001");
+    assert_eq!((stats.spawned, stats.hits, stats.hits_hp_applied), (33, 14, 14), "到 state2 当帧：实弹 33、命中 14、实际扣血 14");
+    assert_eq!(stats.hit_damage_total, 3150, "HP 实扣总量 = 14×225 = 3150");
+    assert_eq!(stats.hit_formula_damage_total, 3150, "公式伤害累计 = 3150（raw 225.0 → trunc 225）");
+    assert_eq!(stats.last_hit_dmg, Some(225), "最近一次命中伤害 225（MU102 真系数，不是 315/345）");
+    assert_eq!(stats.last_hit_frame, Some(5269), "最近一次命中 f=5269");
+    assert!(stats.killed_at.is_none() && stats.killed_frame.is_none(), "MU102 未死（8850 HP）");
+    assert_eq!(scene.unit("MU102").unwrap().hp, 8850, "MU102 HP 12000→8850（-14×225=-3150）");
+    assert_eq!(12000 - scene.unit("MU102").unwrap().hp, stats.hit_damage_total, "MU102 HP 下降总量 == WE670 hit_damage_total");
+    assert!(scene.unit("MU102").unwrap().alive, "MU102 仍存活");
+    assert_eq!(
+        drop_events,
+        vec![
+            (4290, 12000, 11550),
+            (4507, 11550, 11325),
+            (4616, 11325, 11100),
+            (4724, 11100, 10875),
+            (4725, 10875, 10650),
+            (4942, 10650, 10425),
+            (5051, 10425, 9750),
+            (5160, 9750, 9300),
+            (5269, 9300, 8850),
+        ],
+        "9 个掉血 tick（每次 225 的整数倍；含一次 2 发、一次 3 发）：{drop_events:?}"
+    );
+    assert_eq!(
+        hit_events,
+        vec![(4290, 2), (4507, 3), (4616, 4), (4724, 5), (4725, 6), (4942, 7), (5051, 10), (5160, 12), (5269, 14)],
+        "命中分布：{hit_events:?}"
+    );
+    assert_eq!(
+        fire_events,
+        vec![(4022, 3), (4142, 6), (4262, 9), (4382, 12), (4502, 15), (4622, 18), (4742, 21), (4862, 24), (4982, 27), (5102, 30), (5222, 33)],
+        "11 轮 × 3 管（2.0s 冷却 = 120 帧）：{fire_events:?}"
+    );
+    assert_eq!(stats.owner_fuel, 30000 - 33 * 5, "MU206 fuel 30000→29835（33×5；每发 -5）");
+    assert_eq!(stats.owner_fuel, 29835);
+    assert_eq!(scene.unit("MU206").unwrap().fuel, 29835, "规则层 MU206 fuel 同步扣到 29835");
+    assert_eq!(scene.unit("MU206").unwrap().hp, 30000, "MU206 未受伤");
+    assert_eq!(scene.unit("MU206").unwrap().shots_fired, 0, "MU206 占位开火 = 0（让位给真实 WE670）");
+    assert_eq!(scene.unit("MU102").unwrap().shots_fired, 0, "MU102 占位开火 = 0（夹具压制）");
+    assert_eq!(scene.unit("MU100").unwrap().hp, 7000, "MU100 未被本夹具影响（HP 7000）");
+    assert_eq!(scene.unit("MU201").unwrap().hp, 30000, "MU201 未被本夹具影响（HP 30000）");
+    assert_eq!(scene.unit("MU202").unwrap().hp, 30000, "MU202 未建态/未参战（HP 30000）");
+    assert_eq!(scene.unit("MU202").unwrap().fuel, 30000, "MU202 未开火（fuel 30000）");
+    assert_eq!(scene.unit("MU202").unwrap().pos, [-11600.0, 500.0, -13100.0], "MU202 位置未被本夹具驱动");
+    assert_eq!(scene.living(), (6, 13), "存活数 AW 6 / EF 13");
+
+    // ---- ⑤ 事件级日志（MU206→MU102） ----
+    assert!(logs.contains("[SLG-WE670] setup（MU206 EF 机动实例 → MU102）"), "setup 行存在");
+    assert_eq!(logs.matches("火控门打开：MU102 已进入可命中几何").count(), 1, "火控门打开日志（MU102，不是 MU100/MU101）");
+    assert_eq!(logs.matches("首次进入 WE670 射程门（MU102 真实接近到 ≤4000").count(), 1, "首次进射程门日志（MU102）");
+    assert_eq!(logs.matches("MU206 进入 state1（489E50 TRANSITION / Spare；dist").count(), 1, "state1 事件 1 条");
+    assert_eq!(logs.matches("MU206 进入 state2（489E50 ATTACK-RUN / FullThrottle；dist").count(), 1, "state2 事件 1 条");
+    assert_eq!(logs.matches("[SLG-EF-MOVE] setup").count(), 1, "EF 机动 setup 恰好 1 条（只 MU206）");
+    assert!(logs.contains("消费 handoff → WE670 槽0 火控"), "state1 日志必须写明开始消费 handoff");
+    assert!(logs.contains("消费 handoff：WE670 槽0 火控 tick"), "state2 日志必须写明消费 handoff");
+    assert_eq!(
+        logs.lines().filter(|l| l.contains(" FIRE] slot=0 barrel=")).count(),
+        33,
+        "FIRE 日志 = 33 发"
+    );
+    assert_eq!(logs.lines().filter(|l| l.contains(" HIT] shot=")).count(), 14, "HIT 日志 = 14 发");
+    for l in logs.lines().filter(|l| l.contains(" HIT] shot=")) {
+        assert!(l.contains(" → raw=225.0000 → dmg=225（trunc/max10）"), "HIT 行 raw/dmg 必须是 225：{l}");
+        assert!(
+            l.contains("v53=1.000") && l.contains("T+564=1.00 T+948=200 T+980=0.25 T+952=1.000"),
+            "HIT 行必须标 MU102 真系数：{l}"
+        );
+        assert!(l.contains("MU102 HP ") && l.contains("hpApplied=true"), "HIT 行必须写 MU102 HP 且 hpApplied=true：{l}");
+    }
+    for l in logs.lines().filter(|l| l.contains(" FIRE] slot=0 barrel=")) {
+        assert!(l.contains("MU206 fuel "), "FIRE 行燃料是 MU206 的：{l}");
+        assert!(l.contains("MU102 的武器另计"), "FIRE 行必须标 MU102 的武器另计：{l}");
+        assert!(!l.contains("MU201"), "MU206 火控日志不得出现 MU201：{l}");
+        assert!(!l.contains("MU100"), "MU206→MU102 火控日志不得出现 MU100：{l}");
+    }
+    assert!(!logs.contains("MU201 槽0 WE670"), "不得出现 MU201 的还击日志（只有 MU206 实例）");
+    assert!(!logs.contains(" KILL]") && !logs.contains("] KILL："), "MU102 未死 → 无 KILL 日志");
+    assert!(!logs.contains("[SLG-WE100") && !logs.contains("[SLG-WE200") && !logs.contains("[SLG-WE821"), "不建其它真实武器实例");
+
+    // ---- ⑥ f=5367 进入 ATTACK-RUN 分支：attack_run=true，handoff 继续消费 ----
+    scene.tick(1.0 / 60.0);
+    frame = 5367; // 本地帧计数同步（scene.frame_count() == 5367）
+    let snap_next = scene.m1_real_mu206_snapshot().expect("MU206 EF 机动实例仍在");
+    let stats_next = scene.m1_real_mu206_we670_stats().expect("MU206 的 WE670 统计可用");
+    assert_eq!(scene.frame_count(), 5367, "再推进 1 帧 → f=5367");
+    assert_eq!(snap_next.task_state, 2, "仍在 ATTACK-RUN(2)");
+    assert!(snap_next.attack_run, "state2 动作帧：attack_run=true");
+    assert!(snap_next.last_handoff, "state2 动作帧：handoff=true");
+    assert_eq!(snap_next.handoff_frames, 1711, "handoff_frames = 1711");
+    assert_eq!(stats_next.driven_ticks, 1711, "driven_ticks == handoff_frames == 1711");
+    assert_eq!(stats_next.spawned, 33, "f=5367 尚无新齐射（冷却中）");
+    assert_eq!(stats_next.hits, 14, "f=5367 命中仍 14");
+    assert_eq!(scene.unit("MU102").unwrap().hp, 8850, "HP 仍 8850");
+    println!(
+        "[mu206-fire] state1@3656 state2@5366 | f=5366: spawned=33 hits=14 dmg=3150 hp=8850 fuel=29835 handoff=1710 | f=5367: attack_run=true handoff=1711 spawned=33 hits=14 hp=8850 | coeffs=1.0/200/0.25/1.0 raw=225 dmg=225"
+    );
+}
