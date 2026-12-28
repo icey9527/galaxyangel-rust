@@ -62,7 +62,9 @@
   - **Round 140（`78e041e`）**：3D 雷达 Unit 剔除改为原版 3D 球面距离判定（`radar_in_3d_range`，`sub_46BC20` L74412–74415），并补齐 3D 雷达分支水平扫描线（L74337–74361）。
   - **Round 141（`343d89b`）**：修正单位标记 X 半径 `68.0 → 74.0`（L74536/L74561），新增 `radar_marker_triangle_local`（L74498–74515）将 3D 单位标记改为三角轮廓 + 中心点（`D3DPT_POINTLIST`）。
   - **Round 143（`18b6c8c`）**：`RadarUnitMarker` 接入单位 4×4 行主序矩阵 `u.matrix`（对应原版 `v45 + 132`，`sub_46BC20` L74496），新增 `radar_transform_vec3_3x3` 对齐 `sub_4A2D84`（`GA_chs_window.c` L74517）向量乘 3×3 旋转部分，3D 三角顶点先按单位自身矩阵旋转再随 `-camera_yaw` 投影。
-  - **Round 144**：`RadarOverlayInput` 接入 `camera_pitch`；新增 `radar_project_3d_view` 与 `radar_ring_outline_points_3d`（基向量对齐 `docs/182 §4.1` `forward_from_ypr`，对应 `sub_46BC20` L74229–74242 去平移视图矩阵变换），3D 雷达圆环、参考圈、纵轴与单位三角标记统一按 `(yaw, pitch)` 倾角投影。
+  - **Round 144（`d229c91`）**：`RadarOverlayInput` 接入 `camera_pitch`；新增 `radar_project_3d_view` 与 `radar_ring_outline_points_3d`（基向量对齐 `docs/182 §4.1` `forward_from_ypr`，对应 `sub_46BC20` L74229–74242 去平移视图矩阵变换），3D 雷达圆环、参考圈、纵轴与单位三角标记统一按 `(yaw, pitch)` 倾角投影。
+  - **Round 145（`d44c56f`）**：在 `render.rs` 新增 `draw_radar_overlay` 展开态 3D/2D 与 `camera_pitch` 倾角渲染单测（2/2 通过），并通过新版 release 构建全量 SLG 门禁验证。
+  - **Round 146**：新增 `radar_axes_3d` 将 `draw_radar_overlay` 的固定屏幕十字轴替换为随 `(camera_yaw, camera_pitch)` 旋转投影的三维世界坐标轴 X/Y/Z（对齐 `sub_46BC20` L74267–74302：`(-100..100,0,0)` / `(0,-100..100,0)` / `(0,0,-100..100)`，`0x0040FF`）。
 - **仍保留的诚实未实现项**：
   - `SlgScene` 暂无 `selected_unit` 字段，`RadarUnitMarker.selected` 仍显式置 `false`（选中闪烁公式 `radar_blink_alpha` 已就绪）。
   - `HudRadarState.visible` 默认仍为 `false`（对齐 `sub_46A860` 的 `a4=0`），以保留 10 项 `slg_hud_selftest` 既有 PNG SHA-256 基线；独立 `visible=true` 交互态截图基线尚未新增。

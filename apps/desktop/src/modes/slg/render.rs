@@ -113,12 +113,12 @@ fn draw_radar_overlay(
     input: &super::hud::RadarOverlayInput,
 ) {
     use super::hud::{
-        radar_2d_faction_rgb, radar_2d_project_to_panel, radar_2d_sweep_line, radar_blink_alpha,
-        radar_clamp_marker_size, radar_faction_rgb, radar_in_3d_range,
+        radar_2d_faction_rgb, radar_2d_project_to_panel, radar_2d_sweep_line, radar_axes_3d,
+        radar_blink_alpha, radar_clamp_marker_size, radar_faction_rgb, radar_in_3d_range,
         radar_marker_triangle_local, radar_project_3d_view, radar_project_to_panel,
         radar_range_from_camera_dist, radar_ring_outline_points_3d, radar_transform_vec3_3x3,
-        radar_unfold_scale, HudRadarPhase, RADAR_AXIS_RGB, RADAR_CENTER_X, RADAR_CENTER_Y,
-        RADAR_GRID_RADIUS_X, RADAR_GRID_RGB, RADAR_RADIUS_Y, RADAR_RING_RGB,
+        radar_unfold_scale, HudRadarPhase, RADAR_AXIS_RGB, RADAR_GRID_RADIUS_X, RADAR_GRID_RGB,
+        RADAR_RING_RGB,
     };
     let steady = matches!(radar.phase, HudRadarPhase::Open);
     if radar.ring_alpha > 0.0 {
@@ -133,22 +133,10 @@ fn draw_radar_overlay(
         for w in radar_ring_outline_points_3d(sx * 0.5, sy * 0.5, input.camera_pitch).windows(2) {
             draw_line_alpha(c, w[0], w[1], RADAR_RING_RGB, a_ring);
         }
-        let sy_tilt = input.camera_pitch.sin().abs();
-        // 十字基准轴（sub_46BC20 `0x0040FF`）
-        draw_line_alpha(
-            c,
-            (RADAR_CENTER_X - RADAR_GRID_RADIUS_X * sx, RADAR_CENTER_Y),
-            (RADAR_CENTER_X + RADAR_GRID_RADIUS_X * sx, RADAR_CENTER_Y),
-            RADAR_AXIS_RGB,
-            a_axis,
-        );
-        draw_line_alpha(
-            c,
-            (RADAR_CENTER_X, RADAR_CENTER_Y - RADAR_RADIUS_Y * sy * sy_tilt),
-            (RADAR_CENTER_X, RADAR_CENTER_Y + RADAR_RADIUS_Y * sy * sy_tilt),
-            RADAR_AXIS_RGB,
-            a_axis,
-        );
+        // 三维世界坐标轴 X/Y/Z（sub_46BC20 L74267–74302，随 yaw/pitch 旋转投影）
+        for (p0, p1) in radar_axes_3d(sx, sy, input.camera_yaw, input.camera_pitch) {
+            draw_line_alpha(c, p0, p1, RADAR_AXIS_RGB, a_axis);
+        }
         let range = radar_range_from_camera_dist(input.camera_dist).max(1.0);
         // 3D 雷达同样绘制水平扫描线（sub_46BC20 L74337–74361）
         let (sw0, sw1) = radar_2d_sweep_line(sx, sy, input.sweep_y);
@@ -1380,15 +1368,19 @@ mod tests {
         };
         let mut c_top = Canvas::filled(W, H, [0, 0, 0, 0]);
         draw_radar_overlay(&mut c_top, &radar_3d, &input_top);
-        assert!(count_nonzero_alpha(&c_top) > 100, "3D 雷达展开态应绘制圆环/坐标轴/单位三角");
+        let top_px = count_nonzero_alpha(&c_top);
+        assert!(top_px > 100, "3D 雷达展开态应绘制圆环/坐标轴/单位三角");
         let (top_min_y, top_max_y) = nonzero_alpha_y_bounds(&c_top).unwrap();
 
         let mut c_flat = Canvas::filled(W, H, [0, 0, 0, 0]);
         draw_radar_overlay(&mut c_flat, &radar_3d, &input_flat);
+        let flat_px = count_nonzero_alpha(&c_flat);
         let (flat_min_y, flat_max_y) = nonzero_alpha_y_bounds(&c_flat).unwrap();
+        // pitch=0 时 XZ 圆环压扁为水平线，但 3D Y 轴竖直展开至与正俯视 Z 轴相同的垂直边界
+        assert_eq!((flat_min_y, flat_max_y), (top_min_y, top_max_y));
         assert!(
-            (flat_max_y - flat_min_y) < (top_max_y - top_min_y),
-            "pitch=0 时 3D 雷达垂直跨度 ({flat_min_y}..={flat_max_y}) 应小于正俯视 ({top_min_y}..={top_max_y})"
+            flat_px < top_px,
+            "pitch=0 时 XZ 圆环压扁，像素总数 ({flat_px}) 应小于正俯视 ({top_px})"
         );
 
         let radar_2d = HudRadarState {

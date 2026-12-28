@@ -809,6 +809,25 @@ pub(super) fn radar_ring_outline_points_3d(
     pts
 }
 
+/// 生成受相机航向与俯仰倾角 `(yaw_rad, pitch_rad)` 旋转的三维世界坐标轴 `[X, Y, Z]`
+/// （对应 `sub_46BC20` L74267–74302：`(-100..100, 0, 0)` / `(0, -100..100, 0)` / `(0, 0, -100..100)`）。
+pub(super) fn radar_axes_3d(
+    sx: f32,
+    sy: f32,
+    yaw_rad: f32,
+    pitch_rad: f32,
+) -> [((f32, f32), (f32, f32)); 3] {
+    let proj = |x: f32, y: f32, z: f32| {
+        let (vx, vy) = radar_project_3d_view(x, y, z, yaw_rad, pitch_rad);
+        radar_project_to_panel(vx, vy, sx, sy, RADAR_GRID_RADIUS_X)
+    };
+    [
+        (proj(-1.0, 0.0, 0.0), proj(1.0, 0.0, 0.0)),
+        (proj(0.0, -1.0, 0.0), proj(0.0, 1.0, 0.0)),
+        (proj(0.0, 0.0, -1.0), proj(0.0, 0.0, 1.0)),
+    ]
+}
+
 /// `sub_46BC20` L74412–74415：3D 雷达球面探测范围判断 `sqrt(dx² + dy² + dz²) < range`。
 pub(super) fn radar_in_3d_range(dx: f32, dy: f32, dz: f32, range: f32) -> bool {
     if range <= 0.0 {
@@ -1528,6 +1547,17 @@ mod tests {
         // 3D 球面探测范围判断（L74412-74415）
         assert!(radar_in_3d_range(6000.0, 0.0, 6000.0, 10_000.0));
         assert!(!radar_in_3d_range(6000.0, 6000.0, 6000.0, 10_000.0));
+
+        // 3D 三轴坐标投影（L74267-74302）
+        let axes_top = radar_axes_3d(1.0, 1.0, 0.0, std::f32::consts::FRAC_PI_2);
+        assert!((axes_top[0].0.0 - (581.0 - 74.0)).abs() < 1e-4);
+        assert!((axes_top[0].1.0 - (581.0 + 74.0)).abs() < 1e-4);
+        assert!((axes_top[1].0.1 - 98.0).abs() < 1e-4); // 正俯视下 Y 轴缩为中心点
+        assert!((axes_top[2].1.1 - (98.0 - 59.0)).abs() < 1e-4);
+        let axes_side = radar_axes_3d(1.0, 1.0, std::f32::consts::FRAC_PI_2, 0.0);
+        assert!((axes_side[1].0.1 - (98.0 + 59.0)).abs() < 1e-4); // 平视下 Y 轴竖直展开
+        assert!((axes_side[1].1.1 - (98.0 - 59.0)).abs() < 1e-4);
+        assert!((axes_side[2].0.0 - (581.0 + 74.0)).abs() < 1e-4); // yaw=90° 时 Z 轴转到水平
         assert!(!radar_in_3d_range(0.0, 10_000.0, 0.0, 10_000.0));
         assert!(!radar_in_3d_range(0.0, 0.0, 0.0, 0.0));
     }
