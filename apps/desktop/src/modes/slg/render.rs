@@ -1298,3 +1298,108 @@ pub(super) fn build(
 
     c
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modes::slg::hud::{HudRadarPhase, HudRadarState, RadarOverlayInput, RadarUnitMarker};
+
+    fn sample_radar_input(camera_pitch: f32) -> RadarOverlayInput {
+        let identity = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        RadarOverlayInput {
+            camera_yaw: 0.0,
+            camera_pitch,
+            camera_target: [0.0, 0.0, 0.0],
+            camera_dist: 10_000.0,
+            map_half_w: 10_000.0,
+            map_half_h: 10_000.0,
+            sweep_y: 0.0,
+            time_s: 0.5,
+            markers: vec![
+                RadarUnitMarker {
+                    pos: [2_000.0, 0.0, 3_000.0],
+                    matrix: identity,
+                    type_hi: 0x40,
+                    subtype: 0,
+                    selected: false,
+                },
+                RadarUnitMarker {
+                    pos: [-3_000.0, 500.0, -2_000.0],
+                    matrix: identity,
+                    type_hi: 0x50,
+                    subtype: 0,
+                    selected: false,
+                },
+            ],
+        }
+    }
+
+    fn count_nonzero_alpha(c: &Canvas) -> usize {
+        c.pixels.chunks_exact(4).filter(|px| px[3] > 0).count()
+    }
+
+    fn nonzero_alpha_y_bounds(c: &Canvas) -> Option<(u32, u32)> {
+        let mut min_y = u32::MAX;
+        let mut max_y = 0u32;
+        for y in 0..c.height {
+            for x in 0..c.width {
+                let a = c.pixels[((y * c.width + x) * 4 + 3) as usize];
+                if a > 0 {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if min_y <= max_y { Some((min_y, max_y)) } else { None }
+    }
+
+    #[test]
+    fn draw_radar_overlay_hidden_or_zero_alpha_draws_nothing() {
+        let mut c = Canvas::filled(W, H, [0, 0, 0, 0]);
+        let radar = HudRadarState::default();
+        draw_radar_overlay(&mut c, &radar, &sample_radar_input(std::f32::consts::FRAC_PI_2));
+        assert_eq!(count_nonzero_alpha(&c), 0);
+    }
+
+    #[test]
+    fn draw_radar_overlay_3d_and_2d_modes_render_pixels_and_pitch_tilts_ring() {
+        let input_top = sample_radar_input(std::f32::consts::FRAC_PI_2);
+        let input_flat = sample_radar_input(0.0);
+
+        let radar_3d = HudRadarState {
+            visible: true,
+            phase: HudRadarPhase::Open,
+            alt_mode: false,
+            ring_alpha: 1.0,
+            alt_alpha: 0.0,
+        };
+        let mut c_top = Canvas::filled(W, H, [0, 0, 0, 0]);
+        draw_radar_overlay(&mut c_top, &radar_3d, &input_top);
+        assert!(count_nonzero_alpha(&c_top) > 100, "3D 雷达展开态应绘制圆环/坐标轴/单位三角");
+        let (top_min_y, top_max_y) = nonzero_alpha_y_bounds(&c_top).unwrap();
+
+        let mut c_flat = Canvas::filled(W, H, [0, 0, 0, 0]);
+        draw_radar_overlay(&mut c_flat, &radar_3d, &input_flat);
+        let (flat_min_y, flat_max_y) = nonzero_alpha_y_bounds(&c_flat).unwrap();
+        assert!(
+            (flat_max_y - flat_min_y) < (top_max_y - top_min_y),
+            "pitch=0 时 3D 雷达垂直跨度 ({flat_min_y}..={flat_max_y}) 应小于正俯视 ({top_min_y}..={top_max_y})"
+        );
+
+        let radar_2d = HudRadarState {
+            visible: true,
+            phase: HudRadarPhase::Open,
+            alt_mode: true,
+            ring_alpha: 0.0,
+            alt_alpha: 1.0,
+        };
+        let mut c_2d = Canvas::filled(W, H, [0, 0, 0, 0]);
+        draw_radar_overlay(&mut c_2d, &radar_2d, &input_top);
+        assert!(count_nonzero_alpha(&c_2d) > 100, "2D 小地图展开态应绘制边框/扫描线/单位标记");
+    }
+}
