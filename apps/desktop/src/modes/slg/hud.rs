@@ -754,6 +754,7 @@ pub(super) const RADAR_2D_HALF_EXTENT: f32 = 52.0;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RadarUnitMarker {
     pub pos: [f32; 3],
+    pub matrix: [f32; 16],
     pub type_hi: u8,
     pub subtype: u16,
     pub selected: bool,
@@ -855,6 +856,15 @@ pub(super) fn radar_marker_triangle_local(w: f32, d: f32) -> [[f32; 3]; 3] {
         [0.0, 0.0, d * (2.0 / 3.0)],
         [half_w, 0.0, rear_z],
         [-half_w, 0.0, rear_z],
+    ]
+}
+
+/// 按行主序 4×4 矩阵的 3×3 旋转分量变换局部向量（对应 `sub_46BC20` L74517 `sub_4A2D84`）。
+pub(super) fn radar_transform_vec3_3x3(v: [f32; 3], m: &[f32; 16]) -> [f32; 3] {
+    [
+        v[0] * m[0] + v[1] * m[4] + v[2] * m[8],
+        v[0] * m[1] + v[1] * m[5] + v[2] * m[9],
+        v[0] * m[2] + v[1] * m[6] + v[2] * m[10],
     ]
 }
 
@@ -1459,6 +1469,22 @@ mod tests {
         assert_eq!(tri[0], [0.0, 0.0, 2000.0]);
         assert_eq!(tri[1], [500.0, 0.0, -1000.0]);
         assert_eq!(tri[2], [-500.0, 0.0, -1000.0]);
+
+        // 行主序 3×3 旋转（L74517 sub_4A2D84）：单位矩阵与绕 Y 轴 90°
+        let id = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            10.0, 20.0, 30.0, 1.0,
+        ];
+        assert_eq!(radar_transform_vec3_3x3([1.0, 2.0, 3.0], &id), [1.0, 2.0, 3.0]);
+        let rot_y90 = [
+            0.0, 0.0, -1.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        assert_eq!(radar_transform_vec3_3x3([0.0, 0.0, 2.0], &rot_y90), [2.0, 0.0, 0.0]);
 
         // 32 段圆环投影（L74380-74381）
         let ring = radar_ring_outline_points(1.0, 1.0);

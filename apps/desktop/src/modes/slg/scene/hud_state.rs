@@ -69,6 +69,7 @@ impl SlgScene {
             max_abs_z = max_abs_z.max(u.pos[2].abs());
             markers.push(RadarUnitMarker {
                 pos: u.pos,
+                matrix: u.matrix,
                 type_hi: if u.is_aw() { 0x40 } else { 0x50 },
                 subtype: 0,
                 selected: false,

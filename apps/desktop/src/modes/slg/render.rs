@@ -116,9 +116,9 @@ fn draw_radar_overlay(
         radar_2d_faction_rgb, radar_2d_project_to_panel, radar_2d_sweep_line, radar_blink_alpha,
         radar_clamp_marker_size, radar_faction_rgb, radar_in_3d_range,
         radar_marker_triangle_local, radar_project_to_panel, radar_range_from_camera_dist,
-        radar_ring_outline_points, radar_rotate_xz_by_yaw, radar_unfold_scale, HudRadarPhase,
-        RADAR_AXIS_RGB, RADAR_CENTER_X, RADAR_CENTER_Y, RADAR_GRID_RADIUS_X, RADAR_GRID_RGB,
-        RADAR_RADIUS_Y, RADAR_RING_RGB,
+        radar_ring_outline_points, radar_rotate_xz_by_yaw, radar_transform_vec3_3x3,
+        radar_unfold_scale, HudRadarPhase, RADAR_AXIS_RGB, RADAR_CENTER_X, RADAR_CENTER_Y,
+        RADAR_GRID_RADIUS_X, RADAR_GRID_RGB, RADAR_RADIUS_Y, RADAR_RING_RGB,
     };
     let steady = matches!(radar.phase, HudRadarPhase::Open);
     if radar.ring_alpha > 0.0 {
@@ -171,7 +171,8 @@ fn draw_radar_overlay(
             let tri = radar_marker_triangle_local(mw, md);
             let mut tv = [(0.0_f32, 0.0_f32); 3];
             for (i, v) in tri.iter().enumerate() {
-                let (vx, vz) = radar_rotate_xz_by_yaw(dx + v[0], dz + v[2], input.camera_yaw);
+                let rv = radar_transform_vec3_3x3(*v, &m.matrix);
+                let (vx, vz) = radar_rotate_xz_by_yaw(dx + rv[0], dz + rv[2], input.camera_yaw);
                 tv[i] = radar_project_to_panel(vx / range, vz / range, sx, sy, RADAR_GRID_RADIUS_X);
             }
             draw_line_alpha(c, tv[0], tv[1], rgb, a_unit);
