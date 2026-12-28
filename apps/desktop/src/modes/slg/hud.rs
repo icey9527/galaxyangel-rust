@@ -762,6 +762,7 @@ pub(super) struct RadarUnitMarker {
 /// 雷达实时绘制输入（由 `SlgScene::radar_overlay_input` 组装，避免 `render.rs` 直读 `scene.units`）。
 #[derive(Clone, Debug)]
 pub(super) struct RadarOverlayInput {
+    pub camera_yaw: f32,
     pub camera_target: [f32; 3],
     pub camera_dist: f32,
     pub map_half_w: f32,
@@ -769,6 +770,12 @@ pub(super) struct RadarOverlayInput {
     pub sweep_y: f32,
     pub time_s: f32,
     pub markers: Vec<RadarUnitMarker>,
+}
+
+/// 按相机水平航向 `yaw_rad` 旋转相对 XZ 偏移，使 3D 雷达随相机朝向旋转（对应 `sub_46BC20` L74229–74242 视图矩阵变换）。
+pub(super) fn radar_rotate_xz_by_yaw(dx: f32, dz: f32, yaw_rad: f32) -> (f32, f32) {
+    let (s, c) = yaw_rad.sin_cos();
+    (dx * c - dz * s, dx * s + dz * c)
 }
 
 /// `sub_46BC20` L74188–74204 & `sub_46CA90` L74676–74689：两阶段 CRT 展开缩放 `(sx, sy)`。
@@ -1456,5 +1463,11 @@ mod tests {
         // 扫描线端点（L74900-74908）
         assert_eq!(radar_2d_sweep_line(1.0, 1.0, -1.0), ((526.0, 46.0), (630.0, 46.0)));
         assert_eq!(radar_2d_sweep_line(1.0, 1.0, 0.0), ((526.0, 98.0), (630.0, 98.0)));
+
+        // 相机航向旋转（3D 雷达随 yaw 旋转）
+        let (rx0, rz0) = radar_rotate_xz_by_yaw(1.0, 0.0, 0.0);
+        assert!((rx0 - 1.0).abs() < 1e-5 && rz0.abs() < 1e-5);
+        let (rx90, rz90) = radar_rotate_xz_by_yaw(1.0, 0.0, std::f32::consts::FRAC_PI_2);
+        assert!(rx90.abs() < 1e-5 && (rz90 - 1.0).abs() < 1e-5);
     }
 }

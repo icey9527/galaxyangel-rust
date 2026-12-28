@@ -115,9 +115,9 @@ fn draw_radar_overlay(
     use super::hud::{
         radar_2d_faction_rgb, radar_2d_project_to_panel, radar_2d_sweep_line, radar_blink_alpha,
         radar_faction_rgb, radar_project_to_panel, radar_range_from_camera_dist,
-        radar_ring_outline_points, radar_unfold_scale, HudRadarPhase, RADAR_AXIS_RGB,
-        RADAR_CENTER_X, RADAR_CENTER_Y, RADAR_GRID_RADIUS_X, RADAR_GRID_RGB, RADAR_RADIUS_Y,
-        RADAR_RING_RGB, RADAR_UNIT_RADIUS_X,
+        radar_ring_outline_points, radar_rotate_xz_by_yaw, radar_unfold_scale, HudRadarPhase,
+        RADAR_AXIS_RGB, RADAR_CENTER_X, RADAR_CENTER_Y, RADAR_GRID_RADIUS_X, RADAR_GRID_RGB,
+        RADAR_RADIUS_Y, RADAR_RING_RGB, RADAR_UNIT_RADIUS_X,
     };
     let steady = matches!(radar.phase, HudRadarPhase::Open);
     if radar.ring_alpha > 0.0 {
@@ -152,8 +152,13 @@ fn draw_radar_overlay(
             let Some(rgb) = radar_faction_rgb(m.type_hi, m.subtype) else {
                 continue;
             };
-            let nx = (m.pos[0] - input.camera_target[0]) / range;
-            let nz = (m.pos[2] - input.camera_target[2]) / range;
+            let (rx, rz) = radar_rotate_xz_by_yaw(
+                m.pos[0] - input.camera_target[0],
+                m.pos[2] - input.camera_target[2],
+                input.camera_yaw,
+            );
+            let nx = rx / range;
+            let nz = rz / range;
             if nx * nx + nz * nz > 1.0 {
                 continue;
             }
