@@ -72,6 +72,9 @@
 //! ```
 //!
 //! [`TanAnim::advance`] 与这三条**逐条对应**，包括「`== 0` 不换帧」这个细节。
+//! 另有两条同源语义（`docs/290` 移植核对，GPT 审计复核伪 C
+//! `sub_6209A290`）：**每次调用最多换一格**（掉帧不追赶，加回新格时长后
+//! 仍为负就夹 0）；头部 flags **bit19 = 1 时播完停在末格**，不再回卷。
 
 #![forbid(unsafe_code)]
 
@@ -257,6 +260,10 @@ pub struct TanFrame<Id> {
     pub id: Id,
     /// 这一帧的像素尺寸（**每帧可能不同**，不能拿第 0 帧的尺寸套用）。
     pub size: (u32, u32),
+    /// 这一帧是否加法混合：TAN 外头 flags bit1 与**该帧**内嵌帧头混合位的并集
+    /// （原版把 `flags & 0xD02` 合入内嵌帧，`& 2` 控制加法混合，docs/290）。
+    /// 按帧存：部分帧带加法位时不许污染其余帧（GPT 审计 2026-12-29）。
+    pub additive: bool,
 }
 
 /// `.tan` 多帧动画的播放状态（对应原版 `CGTanObj` 的 `+0xC4/+0xC8/+0x1C` 三个字段）。
@@ -270,6 +277,10 @@ pub struct TanAnim<F> {
     step_idx: usize,
     /// 当前这一项还剩多少毫秒（原版 `+0xC4`）。
     remaining_ms: i32,
+    /// 头部 flags bit19：播完停在末格（不回卷）。`docs/57` §3.3。
+    stop_at_end: bool,
+    /// `stop_at_end` 且已越过末格：停播，`current_frame` 保持末格的帧。
+    finished: bool,
 }
 
 impl<F> TanAnim<F> {
@@ -280,6 +291,13 @@ impl<F> TanAnim<F> {
     ///
     /// 返回 `None` = 时间轴或帧表为空，没有可播的东西。
     pub fn new(frames: Vec<F>, steps: Vec<(usize, u32)>) -> Option<Self> {
+        Self::with_flags(frames, steps, 0)
+    }
+
+    /// 同 [`Self::new`]，但把 TAN 头部 `flags` 一并交给播放器：
+    /// bit19（`0x8_0000`）= 播完停在末格。生产加载入口必须走这里，
+    /// 否则 bit19 的动画会被无条件回卷（`docs/290`）。
+    pub fn with_flags(frames: Vec<F>, steps: Vec<(usize, u32)>, flags: u32) -> Option<Self> {
         if frames.is_empty() || steps.is_empty() {
             return None;
         }
@@ -289,6 +307,8 @@ impl<F> TanAnim<F> {
             steps,
             step_idx: 0,
             remaining_ms,
+            stop_at_end: flags & 0x8_0000 != 0,
+            finished: false,
         })
     }
 
@@ -299,18 +319,42 @@ impl<F> TanAnim<F> {
     /// * `dt_ms == 0` 直接返回 —— 静止保护：没有时间流逝就不该换帧；
     /// * `remaining -= dt`；
     /// * **严格 `< 0` 才换帧**（`jns` 的意思是「非负就跳走」，`== 0` 不算减穿）；
-    /// * 换帧后把新帧时长加回；加完仍为负就继续换（掉帧时一次补多帧）；
-    /// * 时长为 0 的条目按 1 ms 算，避免死循环。
+    /// * **每次调用最多换一格**（原版一次判断，掉帧不追赶）；
+    /// * 换帧后把新帧时长加回；加完仍为负就夹 0（`docs/57` §3.1）；
+    /// * 越过末格：bit19 = 0 回卷第 0 格，bit19 = 1 停在末格置 `finished`。
     pub fn advance(&mut self, dt_ms: u32) {
-        if dt_ms == 0 || self.steps.is_empty() || self.frames.len() <= 1 {
+        // 单帧默认不推进（帧号不变）；但 bit19 单帧必须能走到 finished，
+        // 否则停播判据永远不成立（GPT 审计 2026-12-29）。
+        if dt_ms == 0
+            || self.steps.is_empty()
+            || self.finished
+            || (self.frames.len() <= 1 && !self.stop_at_end)
+        {
             return;
         }
         self.remaining_ms -= dt_ms as i32;
-        while self.remaining_ms < 0 {
-            self.step_idx = (self.step_idx + 1) % self.steps.len();
-            let dur = self.steps[self.step_idx].1 as i32;
-            self.remaining_ms += dur.max(1);
+        if self.remaining_ms >= 0 {
+            return;
         }
+        if self.step_idx + 1 >= self.steps.len() {
+            if self.stop_at_end {
+                // 停在末格：remaining 保留负值（原版不清），finished 后不再推进。
+                self.finished = true;
+                return;
+            }
+            self.step_idx = 0;
+        } else {
+            self.step_idx += 1;
+        }
+        self.remaining_ms += self.steps[self.step_idx].1 as i32;
+        if self.remaining_ms < 0 {
+            self.remaining_ms = 0;
+        }
+    }
+
+    /// bit19 停末帧是否已播完（停播后 `current_frame` 保持末格的帧）。
+    pub const fn finished(&self) -> bool {
+        self.finished
     }
 
     /// 当前该画哪一帧；时间轴或帧表对不上时 `None`。
@@ -334,7 +378,7 @@ impl<F> TanAnim<F> {
         &self.steps
     }
 
-    /// 当前这一项还剩多少毫秒（负数会在 `advance` 里被加回，不长期为负）。
+    /// 当前这一项还剩多少毫秒（换格后负数夹 0；bit19 停播时保留负值）。
     pub fn remaining_ms(&self) -> i32 {
         self.remaining_ms
     }

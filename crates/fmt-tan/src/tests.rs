@@ -267,29 +267,61 @@ fn zero_delta_never_switches_frames() {
     assert_eq!(anim.remaining_ms(), 150, "零时间流逝不该消耗倒计时");
 }
 
-/// 掉帧：一次喂 900 ms 也不会卡死，且落点与「首帧等待只吃一次」一致。
+/// 掉帧：一次喂 900 ms **只换一格**（原版一次判断、负数夹 0，不追赶）。
+///
+/// 旧实现是 while 追赶版（900 ms 直接落到条目 15），与 `sub_6209A290`
+/// 的单次判断不符；`docs/290` 移植核对时按 feat 分支的语义修正。
 #[test]
-fn a_long_delta_advances_through_the_whole_cycle() {
+fn a_long_delta_advances_only_one_step_and_clamps_to_zero() {
     let mut anim = shaped_anim(10);
     anim.advance(900);
-    // 900 = 150(条目0) + 15×50 ⇒ 正好走完一轮，落在条目 15（帧号 1）
+    // remaining 150-900=-750 <0 ⇒ 只进到条目 1；-750+50 仍负 ⇒ 夹 0
     assert_eq!(anim.current_frame_index(), Some(1));
-    assert_eq!(anim.step_idx(), 15);
-    // 倒计时落在一个合法区间内（不会被减成长期负数）
-    assert!(
-        (0..=50).contains(&anim.remaining_ms()),
-        "剩余毫秒应当被夹回 [0, 该帧时长]：{}",
-        anim.remaining_ms()
-    );
+    assert_eq!(anim.step_idx(), 1);
+    assert_eq!(anim.remaining_ms(), 0);
+    // 下一次推进从 0 继续：减成负数再进一格
+    anim.advance(1);
+    assert_eq!(anim.step_idx(), 2);
+    assert_eq!(anim.remaining_ms(), 49);
 }
 
-/// 时长为 0 的条目按 1 ms 算，不会死循环。
+/// flags bit19 = 1：播完停在末格，不回卷（`docs/57` §3.3）。
+#[test]
+fn stop_at_end_bit19_parks_on_the_last_step() {
+    let steps = vec![(0usize, 10u32), (1usize, 10u32), (2usize, 10u32)];
+    let mut anim =
+        TanAnim::with_flags(vec![0usize, 1, 2], steps, 0x8_0000).expect("应当能建播放器");
+    anim.advance(11);
+    assert_eq!(anim.step_idx(), 1);
+    anim.advance(11);
+    assert_eq!(anim.step_idx(), 2);
+    assert!(!anim.finished());
+    anim.advance(11);
+    assert!(anim.finished(), "越过末格应停播");
+    assert_eq!(anim.step_idx(), 2, "停在末格，不回卷");
+    assert_eq!(anim.current_frame_index(), Some(2));
+    anim.advance(1000);
+    assert_eq!(anim.step_idx(), 2, "停播后不再推进");
+}
+
+/// 单帧 + bit19：必须能走到 finished（GPT 审计 2026-12-29）。
+#[test]
+fn single_frame_stop_at_end_finishes() {
+    let mut anim =
+        TanAnim::with_flags(vec![7usize], vec![(0usize, 50u32)], 0x8_0000).expect("播放器");
+    anim.advance(51);
+    assert!(anim.finished());
+    assert_eq!(anim.current_frame_index(), Some(0));
+}
+
+/// 时长为 0 的条目：单步推进 + 夹 0，不会死循环、不会一次跳多格。
 #[test]
 fn zero_duration_step_does_not_hang() {
     let steps = vec![(0usize, 0u32), (1usize, 0u32), (2usize, 50u32)];
     let mut anim = TanAnim::new(vec![0usize, 1, 2], steps).expect("应当能建播放器");
     anim.advance(5);
-    assert!(anim.step_idx() <= 2);
+    assert_eq!(anim.step_idx(), 1, "每次调用最多换一格");
+    assert_eq!(anim.remaining_ms(), 0);
     assert!(anim.current_frame_index().is_some());
 }
 

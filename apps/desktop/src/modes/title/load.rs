@@ -281,9 +281,14 @@ fn load_tan_anim(assets: &Assets, renderer: &mut Renderer, name: &str) -> Option
         frames.push(TanFrame {
             id,
             size: (surf.width, surf.height),
+            additive: tan.flags & 0x2 != 0
+                || fmt_image::Header::parse(slice)
+                    .map(|h| h.is_additive())
+                    .unwrap_or(false),
         });
     }
-    TanAnim::new(frames, tan.steps)
+    // flags 一并交给播放器：bit19 停末帧（docs/290）。
+    TanAnim::with_flags(frames, tan.steps, tan.flags)
 }
 
 /// 读一张贴图并解码成 `(宽, 高, 优先级, 像素)`；`Ok(None)` = **本来就不是贴图**。

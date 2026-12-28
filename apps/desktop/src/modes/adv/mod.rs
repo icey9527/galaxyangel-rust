@@ -9479,7 +9479,7 @@ impl AdvScene {
         // 而是 10 帧 `.tan` 动画，由 [`Self::push_page_cursor`] 按 `docs/57` 的
         // 时间轴另画。`build_adv` 仍然会把那个槽算进 `plan`（并有它自己的测试），
         // 所以这里显式过滤，避免将来 `.tan` 真能载入时**同一帧画两遍**。
-        let wanted: Vec<(String, i32, i32)> = plan
+        let wanted: Vec<(String, i32, i32, bool)> = plan
             .sprites
             .iter()
             // 按 T32 头 priority 分段：A 组 4384/4386（`< 4400`）先画，
@@ -9489,10 +9489,10 @@ impl AdvScene {
                     && s.priority >= lo
                     && s.priority <= hi
             })
-            .map(|s| (s.resource.to_string(), s.x, s.y))
+            .map(|s| (s.resource.to_string(), s.x, s.y, s.additive))
             .collect();
 
-        for (resource, x, y) in wanted {
+        for (resource, x, y, additive) in wanted {
             let tex = match self.button_tex.get(&resource) {
                 Some(t) => *t,
                 None => {
@@ -9512,7 +9512,8 @@ impl AdvScene {
                     t
                 }
             };
-            sprites.push(SpriteDraw::new(tex, x as f32, y as f32));
+            // additive 来自 T32 头 status bit1（docs/290），此前被丢弃。
+            sprites.push(SpriteDraw::new(tex, x as f32, y as f32).with_additive(additive));
         }
     }
 
@@ -9609,10 +9610,14 @@ impl AdvScene {
             // 每帧尺寸可能不同（`.tan` 里每帧是一张独立 T32），显式给 size ——
             // 与 `push_page_cursor` 同一个理由：别让「尺寸来自这一帧的头」被改坏。
             let (w, h) = frame.size;
-            sprites.push(SpriteDraw {
-                size: Some((w as f32, h as f32)),
-                ..SpriteDraw::new(frame.id, x as f32, y as f32)
-            });
+            let additive = frame.additive;
+            sprites.push(
+                SpriteDraw {
+                    size: Some((w as f32, h as f32)),
+                    ..SpriteDraw::new(frame.id, x as f32, y as f32)
+                }
+                .with_additive(additive),
+            );
             drew_any = true;
         }
         if drew_any {
@@ -9653,13 +9658,16 @@ impl AdvScene {
         };
         let (x, y) = self.page_cursor_pos(&resource);
         let (w, h) = frame.size;
+        // pacsr.tan flags 0x01020D02 带加法位（docs/57 §5.1、docs/290，按帧存）。
+        let additive = frame.additive;
         sprites.push(SpriteDraw {
             // 每帧尺寸可能不同（`.tan` 里每帧是一张独立 T32），所以显式给 size，
             // 不用 `SpriteDraw::new` 的「取贴图自身尺寸」——两者此刻相等，
             // 但显式写出来让「尺寸来自这一帧的头」这件事不会被未来的改动悄悄破坏。
             size: Some((w as f32, h as f32)),
             ..SpriteDraw::new(frame.id, x, y)
-        });
+        }
+        .with_additive(additive));
         // 告诉状态机「这一帧真的画了 ▼」：`busy()` 靠它保活帧循环，
         // 否则动画会在懒加载成功的那一帧冻住（见 `PageCursor::mark_shown` 的文档）。
         self.page_cursor.mark_shown();

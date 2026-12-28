@@ -729,7 +729,7 @@ python target\d.py D:\ga\Iks2DGrp.dll 0x6209A290 -n 111 --raw  # TAN Draw / 节�
 | 用哪张资源 | `AdvScene::page_cursor_resource`：查 `Adv.tbl` 的 A 组 id 0/4（`pacsr.tan`）与 B 组 id 10/14（`patcsr.tan`），走 `ui_buttons::ButtonSet::resource_of` —— **文件名不写死** |
 | 画哪一帧 | `AdvScene::push_page_cursor`（在按钮栏之后、文字层之前 push；`priority` 6416 高于 `TALK_WIN` 4368 / `TELOP_WIN` 6400、低于文字层 0xF000） |
 | 落在哪 | `page_cursor::wait_cursor_pos(Typewriter::current_line())` = `(0x13A, 24*行号 + 0x64)`（§4.1） |
-| 时间轴推进 | `AdvScene::tick`，**只在 `show_page_cursor()` 为真时推进**（原版没 Show 就不换帧，§3.1） |
+| 时间轴推进 | `AdvScene::tick` 无条件推进已加载播放器（隐藏不冻结，`docs/290` 纠正旧推论：`UpdateObjects` 无可见性过滤、`sub_6209A290` 不查隐藏位）；`show_page_cursor()` 只决定绘制与保活 |
 | 保活帧循环 | `AdvScene::busy` 里的 `page_cursor.blinking()`（不保活 ⇒ 动画冻在某一帧） |
 
 ### 9.3 为什么原来「一帧都没有」

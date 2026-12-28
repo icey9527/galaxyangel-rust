@@ -164,7 +164,7 @@ impl PageCursor {
     /// 所以由画的那一边把「我画了」回报给状态机，与 `effects`/`rat_layer`
     /// 「谁推进谁负责保活」的分工一致。
     pub(crate) fn mark_shown(&mut self) {
-        self.blinking = self.is_loaded();
+        self.blinking = self.loaded.values().any(|a| !a.finished());
     }
 
     /// 确保 `name` 这张 `.tan` 已加载。
@@ -199,19 +199,19 @@ impl PageCursor {
 
     /// 推进时间轴。
     ///
-    /// # 为什么 `visible` 是参数而不是内部状态
+    /// # 隐藏不冻结（docs/290 移植核对，纠正旧推论）
     ///
-    /// 原版的换帧发生在 TAN 的 Draw 里（`0x6209A290`）：对象**没被 Show 上渲染列表**
-    /// 就不会自己走（`docs/57` §3.1）。所以隐藏期间时间轴必须冻住，
-    /// 重新显示时从原来那一帧继续 —— 不是从头开始，也不是在背后空转。
+    /// 原版 `CGMan::UpdateObjects` 遍历对象列表无可见性过滤，TAN 的
+    /// `sub_6209A290` 只查 bit17 不查隐藏位；`Show(0)` 只改隐藏位，
+    /// 真正渲染时才查。旧注释「没 Show 就不走」不成立。所以已加载的
+    /// 播放器无条件推进，`visible` 只决定绘制与 `busy()` 保活。
+    /// （帧循环本身睡着时 tick 不被调用，那段相位仍不走 —— 见 docs/290 残余项。）
     pub(crate) fn tick(&mut self, dt_ms: u32, visible: bool) {
-        self.blinking = visible && self.is_loaded();
-        if !visible {
-            return;
-        }
         for anim in self.loaded.values_mut() {
             anim.advance(dt_ms);
         }
+        // bit19 播完停末格后不再保活（GPT 审计 2026-12-29）。
+        self.blinking = visible && self.loaded.values().any(|a| !a.finished());
     }
 
     /// 这张 `▼` 资源的 `.tan` 头部坐标（普通台词用它做固定位置）。
@@ -280,9 +280,15 @@ fn load_one(
         frames.push(TanFrame {
             id,
             size: (surf.width, surf.height),
+            // 按帧 additive：外头 bit1 ∪ 该帧内嵌帧头混合位（docs/290）。
+            additive: tan.flags & 0x2 != 0
+                || fmt_image::Header::parse(slice)
+                    .map(|h| h.is_additive())
+                    .unwrap_or(false),
         });
     }
-    TanAnim::new(frames, tan.steps).map(|anim| (anim, tan.pos))
+    // flags 交给播放器管 bit19；additive 已按帧存进 TanFrame（docs/290）。
+    TanAnim::with_flags(frames, tan.steps, tan.flags).map(|anim| (anim, tan.pos))
 }
 
 #[cfg(test)]

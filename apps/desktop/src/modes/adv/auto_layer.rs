@@ -56,8 +56,10 @@
 //!
 //! 1. 换帧发生在 `CGTanObj` 的绘制里（`0x6209A290`，`docs/57` §3.1）——
 //!    即「每次被画一次，就把经过的毫秒数从倒计时里减掉」；
-//! 2. 对象**没被 `Show` 上渲染列表就不会走**（`docs/57` §3.1 末尾）——
-//!    所以隐藏期间时间轴必须冻住，重新显示时从原来那一帧继续。
+//! 2. 隐藏不冻结时间轴（`docs/290` 移植核对纠正旧推论）：
+//!    `UpdateObjects` 遍历对象列表无可见性过滤，`sub_6209A290` 不查隐藏位，
+//!    `Show(0)` 只影响渲染。所以已加载播放器无条件推进，
+//!    可见性只决定绘制与 `busy()` 保活。
 //!
 //! 第 1、2 条是机器码；**「那个「经过的毫秒数」就等于本页的全局 `dt`」是约定**：
 //! 我们只有一个帧时钟（[`super::AdvScene::tick`] 的 `dt`，与立绘淡入、`.rat`、
@@ -139,7 +141,7 @@ impl AutoLayer {
     /// （`l` 层第 0 帧是「还没开始亮」的帧）。由画的那一边回报「我画了」，
     /// 与 `page_cursor` / `effects` / `rat_layer` 的「谁推进谁负责保活」同一分工。
     pub(crate) fn mark_shown(&mut self) {
-        self.animating = self.is_loaded();
+        self.animating = self.loaded.values().any(|a| !a.finished());
     }
 
     /// 确保 `name` 这张 `.tan` 已加载。返回 `true` = 现在可以取当前帧了。
@@ -184,19 +186,18 @@ impl AutoLayer {
 
     /// 推进时间轴。
     ///
-    /// # 为什么 `visible` 是参数
+    /// # 隐藏不冻结（docs/290 移植核对，纠正旧推论）
     ///
-    /// 原版的换帧发生在 TAN 的 Draw 里（`0x6209A290`）：对象**没被 Show 上渲染列表**
-    /// 就不会走（`docs/57` §3.1）。所以 `l` 隐藏期间时间轴必须冻住，
-    /// 重新显示时从原来那一帧继续 —— 不是从头开始，也不是在背后空转。
+    /// 原版 `CGMan::UpdateObjects` 遍历对象列表无可见性过滤，TAN 的
+    /// `sub_6209A290` 只查 bit17 不查隐藏位；`Show(0)` 只改隐藏位，
+    /// 真正渲染时才查。所以已加载的播放器无条件推进，`visible`
+    /// 只决定绘制与 `busy()` 保活。
     pub(crate) fn tick(&mut self, dt_ms: u32, visible: bool) {
-        self.animating = visible && self.is_loaded();
-        if !visible {
-            return;
-        }
         for anim in self.loaded.values_mut() {
             anim.advance(dt_ms);
         }
+        // bit19 播完停末格后不再保活（GPT 审计 2026-12-29）。
+        self.animating = visible && self.loaded.values().any(|a| !a.finished());
     }
 
     /// 当前该画的那一帧；没加载 / 时间轴坏了给 `None`。
@@ -277,10 +278,16 @@ fn load_one(
         frames.push(TanFrame {
             id,
             size: (surf.width, surf.height),
+            // 按帧 additive：外头 bit1 ∪ 该帧内嵌帧头混合位（docs/290）。
+            additive: tan.flags & 0x2 != 0
+                || fmt_image::Header::parse(slice)
+                    .map(|h| h.is_additive())
+                    .unwrap_or(false),
         });
     }
     // 时间轴本体直接交给 `fmt-tan`（`docs/57` §3 的唯一实现），这里不复制一份。
-    TanAnim::new(frames, tan.steps).map(|anim| (anim, tan.pos))
+    // flags 交给播放器管 bit19；additive 已按帧存进 TanFrame（docs/290）。
+    TanAnim::with_flags(frames, tan.steps, tan.flags).map(|anim| (anim, tan.pos))
 }
 
 #[cfg(test)]
@@ -390,7 +397,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // 决策：时间轴在隐藏时冻住 / 显示时按 dt 推进
+    // 决策：时间轴隐藏时照常推进（docs/290）/ 显示时按 dt 推进
     // ------------------------------------------------------------------
 
     /// 造一个 CPU 侧播放器（帧句柄用 `TextureId(0)` 占位，单测里不需要 GPU）。
@@ -401,6 +408,7 @@ mod tests {
             .map(|_| TanFrame {
                 id: TextureId(0),
                 size: (40, 23),
+                additive: false,
             })
             .collect::<Vec<_>>();
         let steps = vec![(0usize, 100u32), (1, 100), (2, 100)];
@@ -419,47 +427,43 @@ mod tests {
         layer
     }
 
-    /// ★ **决策**：`l` 不可见时时间轴冻住；重新显示从原来那一帧继续。
+    /// ★ **决策**：`l` 不可见时时间轴照常推进（隐藏不冻结，docs/290）。
     ///
-    /// 这条不是算术 —— 它钉的是「原版对象没上渲染列表就不走」（`docs/57` §3.1）：
-    /// 隐藏 10 秒后帧号不许变，显示后也不许「从头播」，更不许把隐藏的时间补回来。
-    /// 变异靶子：把 [`AutoLayer::tick`] 里的 `if !visible { return; }` 删掉，
-    /// 这条立刻红。
+    /// 原版 `UpdateObjects` 无可见性过滤、`sub_6209A290` 不查隐藏位，
+    /// `Show(0)` 只影响渲染。旧测试钉的「隐藏冻住」是错误推论，已纠正。
+    /// 同时钉单步语义：隐藏 10 秒也只换一格、负数夹 0，不追赶。
+    /// 变异靶子：给 [`AutoLayer::tick`] 加回 `if !visible { return; }` → 红。
     #[test]
-    fn timeline_freezes_while_the_loop_layer_is_hidden() {
+    fn timeline_advances_while_the_loop_layer_is_hidden() {
         let mut layer = loaded_layer();
         assert_eq!(layer.current_frame_index("l.tan"), Some(0), "初始在条目 0");
 
-        // 隐藏 10 秒：一帧都不许动，也不许保活帧循环。
+        // 隐藏 10 秒：照常推进，但只换一格（单步+夹0），且不保活帧循环。
         layer.tick(10_000, false);
         assert_eq!(
             layer.current_frame_index("l.tan"),
-            Some(0),
-            "隐藏期间帧号必须冻住（原版没 Show 就不走）"
+            Some(1),
+            "隐藏期间时间轴照常推进（Show(0) 只跳过渲染）"
         );
         assert!(!layer.animating(), "看不见就不该让帧循环保活");
 
-        // 重新显示：从原来那一帧继续，不是从头开始。
+        // 重新显示：从当前相位继续（remaining 已夹 0，1ms 即减穿到条目 2）。
         layer.tick(1, true);
-        assert_eq!(
-            layer.current_frame_index("l.tan"),
-            Some(0),
-            "重新显示时不该重置时间轴"
-        );
+        assert_eq!(layer.current_frame_index("l.tan"), Some(2));
         assert!(layer.animating(), "开始画了就要保活帧循环");
 
-        // `== 0` 不换帧（机器码 `jns`：严格负数才换），再 1 ms 才减穿。
+        // `== 0` 不换帧（机器码 `jns`：严格负数才换），再 1 ms 才减穿回卷。
         layer.tick(99, true);
         assert_eq!(
             layer.current_frame_index("l.tan"),
-            Some(0),
+            Some(2),
             "倒计时正好归零不算减穿（`6209A2D6 jns`）"
         );
         layer.tick(1, true);
         assert_eq!(
             layer.current_frame_index("l.tan"),
-            Some(1),
-            "减穿之后换到条目 1"
+            Some(0),
+            "减穿之后回卷到条目 0"
         );
     }
 
@@ -514,5 +518,27 @@ mod tests {
             layer.animating(),
             "刚画上去的那一帧必须保活，否则动画停在第 0 帧"
         );
+    }
+
+    /// bit19 播完停末格后不再保活（GPT 审计 2026-12-29）。
+    #[test]
+    fn finished_bit19_layer_stops_keeping_frame_loop_alive() {
+        let mut layer = AutoLayer::new();
+        let frames = (0..2)
+            .map(|_| TanFrame {
+                id: TextureId(0),
+                size: (40, 23),
+                additive: false,
+            })
+            .collect::<Vec<_>>();
+        let anim = TanAnim::with_flags(frames, vec![(0usize, 10u32), (1, 10)], 0x8_0000)
+            .expect("播放器");
+        assert!(layer.ensure_with("l.tan", |_| Some((anim, (0, 0)))));
+        layer.tick(11, true);
+        assert!(layer.animating(), "未播完时保活");
+        layer.tick(11, true);
+        assert!(!layer.animating(), "finished 后不许再保活");
+        layer.mark_shown();
+        assert!(!layer.animating(), "mark_shown 也不许复活已停播动画");
     }
 }

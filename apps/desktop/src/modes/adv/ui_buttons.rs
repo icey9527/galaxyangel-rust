@@ -1214,6 +1214,8 @@ pub struct ButtonSprite<'a> {
     pub height: u32,
     /// 层序（T32 头 `priority`）；**越大越靠上**
     pub priority: u32,
+    /// 加法混合（T32 头 `status & 0x02`，绘制时传 `SpriteDraw::with_additive`）。
+    pub additive: bool,
 }
 
 /// 一帧要画的全部按钮，**已按 priority 升序排好**（后者盖前者）。
@@ -1255,9 +1257,21 @@ pub struct Hit {
 /// 这里直接委托给 [`rt_rat_scene::hit_test_rects`]（`CGMan::PtCanClick` 逆绘制序原语），
 /// 先问最上面那个；输赢顺序与画出来的视觉层序完全一致。
 pub fn hit_test(plan: &ButtonPlan<'_>, x: f32, y: f32) -> Option<Hit> {
-    let targets: Vec<rt_rat_scene::ClickTarget<Hit>> = plan
-        .sprites
-        .iter()
+    // 悬停时同一槽有 normal+f 两张叠画 sprite（docs/290）：命中只认最上层
+    // 那张，否则 hit.id 会报成 normal 的下标。sprites 已按 priority 升序，
+    // 同槽靠后者胜出。
+    let mut seen: Vec<(Group, Icon)> = Vec::new();
+    let mut deduped: Vec<&ButtonSprite<'_>> = Vec::new();
+    for s in plan.sprites.iter().rev() {
+        if seen.contains(&(s.group, s.icon)) {
+            continue;
+        }
+        seen.push((s.group, s.icon));
+        deduped.push(s);
+    }
+    deduped.reverse();
+    let targets: Vec<rt_rat_scene::ClickTarget<Hit>> = deduped
+        .into_iter()
         .filter(|s| s.state != State::Disabled)
         .map(|s| {
             rt_rat_scene::ClickTarget::clickable(
@@ -1309,6 +1323,22 @@ impl<'a> ButtonPlan<'a> {
                 continue;
             }
             for icon in group_icons(group) {
+                // 悬停叠画（docs/290）：原版正常悬停时 normal 与 f 同时 Show
+                // （docs/93 §3.2、GA_chs_window.c:875/883），不是用 f 替换
+                // normal。priority 排序保证 normal 在下、f 在上；命中去重
+                // 在 hit_test 里做。缺 f 降级成 normal 时不重复推。
+                if states.get(group, icon) == State::Focus {
+                    if let (Some(normal), Some(focus)) = (
+                        Self::build_slot_state(set, group, icon, State::Normal),
+                        Self::build_slot_state(set, group, icon, State::Focus),
+                    ) {
+                        if normal.id != focus.id {
+                            sprites.push(normal);
+                        }
+                        sprites.push(focus);
+                        continue;
+                    }
+                }
                 if let Some(sprite) = Self::build_slot(set, states, group, icon) {
                     sprites.push(sprite);
                 }
@@ -1329,8 +1359,16 @@ impl<'a> ButtonPlan<'a> {
         group: Group,
         icon: Icon,
     ) -> Option<ButtonSprite<'a>> {
+        Self::build_slot_state(set, group, icon, states.get(group, icon))
+    }
+
+    fn build_slot_state(
+        set: &'a ButtonSet,
+        group: Group,
+        icon: Icon,
+        wanted: State,
+    ) -> Option<ButtonSprite<'a>> {
         let def = slot_def(group, icon)?;
-        let wanted = states.get(group, icon);
         let id = def.id_or_fallback(wanted)?;
         let asset = set.get(id)?;
         let (x, y) = asset.pos();
@@ -1351,6 +1389,7 @@ impl<'a> ButtonPlan<'a> {
             width,
             height,
             priority: asset.priority(),
+            additive: asset.header.is_additive(),
         })
     }
 
@@ -1369,11 +1408,24 @@ impl<'a> ButtonPlan<'a> {
         self.sprites.iter().filter(|s| s.group == group).count()
     }
 
-    /// 某组某图的 sprite。
+    /// 某组某图的 sprite（悬停叠画时取最上层那张，即 f）。
     pub fn find(&self, group: Group, icon: Icon) -> Option<&ButtonSprite<'a>> {
         self.sprites
             .iter()
+            .rev()
             .find(|s| s.group == group && s.icon == icon)
+    }
+
+    /// 某组某图某态的 sprite（如悬停叠画里的 normal 底层）。
+    pub fn find_state(
+        &self,
+        group: Group,
+        icon: Icon,
+        state: State,
+    ) -> Option<&ButtonSprite<'a>> {
+        self.sprites
+            .iter()
+            .find(|s| s.group == group && s.icon == icon && s.state == state)
     }
 }
 
@@ -2972,6 +3024,7 @@ mod tests {
                     width: 40,
                     height: 23,
                     priority: 4384,
+                    additive: false,
                 },
                 ButtonSprite {
                     group: Group::A,
@@ -2984,6 +3037,7 @@ mod tests {
                     width: 23,
                     height: 23,
                     priority: 4384,
+                    additive: false,
                 },
                 ButtonSprite {
                     group: Group::A,
@@ -2996,6 +3050,7 @@ mod tests {
                     width: 23,
                     height: 23,
                     priority: 4384,
+                    additive: false,
                 },
             ],
         }
@@ -3076,6 +3131,7 @@ mod tests {
                     width: 50,
                     height: 50,
                     priority: 100, // 先画，压在下面
+                    additive: false,
                 },
                 ButtonSprite {
                     group: Group::A,
@@ -3088,6 +3144,7 @@ mod tests {
                     width: 50,
                     height: 50,
                     priority: 200, // 后画，盖在上面
+                    additive: false,
                 },
             ],
         };
@@ -3341,6 +3398,38 @@ mod tests {
         // 4) 不可见组即使鼠标落在其坐标上也不得进入 Focus
         let hidden_hover = ButtonStates::with_hover(&set, Visible::NONE, Some((550.0, 368.0)));
         assert_eq!(hidden_hover.get(Group::A, Icon::Auto), State::Normal);
+    }
+
+    /// ★ **决策**：悬停是 normal+f **叠画**，不是 f 替换 normal（docs/290）。
+    ///
+    /// 原版正常悬停时两张同时 Show（docs/93 §3.2）；命中只认最上层 f，
+    /// `find` 也报 f。变异靶子：删掉 build_adv 的叠画分支 → normal 底层消失。
+    #[test]
+    fn hover_overlays_focus_on_top_of_normal() {
+        let set = synthetic_button_set();
+        let vis_a = Visible::for_adv(GameMode::Story, true, false, false, true, false);
+        let hover = ButtonStates::with_hover(&set, vis_a, Some((550.0, 368.0)));
+        let plan = ButtonPlan::build(&set, &hover, vis_a);
+        let normal = plan
+            .find_state(Group::A, Icon::Auto, State::Normal)
+            .expect("悬停时 normal 底层必须还在");
+        assert_eq!(normal.id, 1);
+        let focus = plan
+            .find_state(Group::A, Icon::Auto, State::Focus)
+            .expect("悬停时 f 必须在");
+        assert_eq!(focus.id, 5);
+        assert!(focus.priority > normal.priority, "f 压在 normal 之上");
+        assert_eq!(plan.find(Group::A, Icon::Auto).unwrap().id, 5, "find 报最上层");
+        let hit = hit_test(&plan, 550.0, 368.0).expect("Auto 应可命中");
+        assert_eq!(hit.id, 5, "命中认 f，不报 normal 下标");
+        // 非悬停槽不叠画：Close 只有一张。
+        assert_eq!(
+            plan.sprites
+                .iter()
+                .filter(|s| s.group == Group::A && s.icon == Icon::Close)
+                .count(),
+            1
+        );
     }
 
     /// ★ **决策**：`Auto` 开 = `normal` + `l` 动画层；`Auto` 关 = 只有 `normal`。
