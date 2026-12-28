@@ -750,6 +750,27 @@ pub(super) const RADAR_2D_CENTER_X: f32 = 578.0; // `526.0 + 52.0`
 pub(super) const RADAR_2D_CENTER_Y: f32 = 98.0; // `46.0 + 52.0`
 pub(super) const RADAR_2D_HALF_EXTENT: f32 = 52.0;
 
+/// 雷达叠加层单单位输入（`sub_46BC20` / `sub_46CA90` 共用）。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RadarUnitMarker {
+    pub pos: [f32; 3],
+    pub type_hi: u8,
+    pub subtype: u16,
+    pub selected: bool,
+}
+
+/// 雷达实时绘制输入（由 `SlgScene::radar_overlay_input` 组装，避免 `render.rs` 直读 `scene.units`）。
+#[derive(Clone, Debug)]
+pub(super) struct RadarOverlayInput {
+    pub camera_target: [f32; 3],
+    pub camera_dist: f32,
+    pub map_half_w: f32,
+    pub map_half_h: f32,
+    pub sweep_y: f32,
+    pub time_s: f32,
+    pub markers: Vec<RadarUnitMarker>,
+}
+
 /// `sub_46BC20` L74188–74204 & `sub_46CA90` L74676–74689：两阶段 CRT 展开缩放 `(sx, sy)`。
 /// 稳态（`steady=true`）固定 `(1.0, 1.0)`；过渡态先横向展开至 1，再纵向展开至 1。
 pub(super) fn radar_unfold_scale(alpha: f32, steady: bool) -> (f32, f32) {

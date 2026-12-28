@@ -53,6 +53,40 @@ impl SlgScene {
         self.hud_radar
     }
 
+    /// 组装 `sub_46BC20` / `sub_46CA90` 雷达实时绘制输入（存活单位上限 127）。
+    pub(in crate::modes::slg) fn radar_overlay_input(&self) -> crate::modes::slg::hud::RadarOverlayInput {
+        use crate::modes::slg::hud::{RadarOverlayInput, RadarUnitMarker, RADAR_MAX_UNITS};
+        let camera_dist = self
+            .real3d
+            .as_ref()
+            .map(|r| r.camera_pose().2)
+            .unwrap_or(10_000.0);
+        let mut max_abs_x = 10_000.0_f32;
+        let mut max_abs_z = 10_000.0_f32;
+        let mut markers = Vec::new();
+        for u in self.units.iter().filter(|u| u.alive).take(RADAR_MAX_UNITS) {
+            max_abs_x = max_abs_x.max(u.pos[0].abs());
+            max_abs_z = max_abs_z.max(u.pos[2].abs());
+            markers.push(RadarUnitMarker {
+                pos: u.pos,
+                type_hi: if u.is_aw() { 0x40 } else { 0x50 },
+                subtype: 0,
+                selected: false,
+            });
+        }
+        let time_s = (self.hud_rat_elapsed_ms * 0.001).max(0.0);
+        let sweep_y = (time_s * 0.5).rem_euclid(2.0) - 1.0;
+        RadarOverlayInput {
+            camera_target: [0.0, 0.0, 0.0],
+            camera_dist,
+            map_half_w: max_abs_x,
+            map_half_h: max_abs_z,
+            sweep_y,
+            time_s,
+            markers,
+        }
+    }
+
     /// docs/289：雷达按钮点击（`pgrbtn0`/`1` 展开收起，`pgrbtn2` 切模式；区域 y=43..169 与控制台 y=433..480 不重叠）。
     pub(super) fn hud_radar_click(&mut self, x: f32, y: f32) -> bool {
         use crate::modes::slg::hud::{

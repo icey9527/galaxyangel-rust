@@ -105,13 +105,19 @@ fn draw_line_alpha(c: &mut Canvas, p0: (f32, f32), p1: (f32, f32), rgb: u32, alp
     }
 }
 
-/// 绘制 `sub_46BC20`（3D 圆环与坐标轴）及 `sub_46CA90`（2D 俯视外框）线框叠加层。
+/// 绘制 `sub_46BC20`（3D 圆环、坐标轴与单位标记）及 `sub_46CA90`（2D 俯视外框、扫描线与 3×3 单位点）。
 /// 仅在 `radar.visible == true` 且非 `Collapsed` / 滑入滑出态时调用。
-fn draw_radar_overlay(c: &mut Canvas, radar: &super::hud::HudRadarState) {
+fn draw_radar_overlay(
+    c: &mut Canvas,
+    radar: &super::hud::HudRadarState,
+    input: &super::hud::RadarOverlayInput,
+) {
     use super::hud::{
-        radar_2d_project_to_panel, radar_ring_outline_points, radar_unfold_scale, HudRadarPhase,
-        RADAR_AXIS_RGB, RADAR_CENTER_X, RADAR_CENTER_Y, RADAR_GRID_RADIUS_X, RADAR_GRID_RGB,
-        RADAR_RADIUS_Y, RADAR_RING_RGB,
+        radar_2d_faction_rgb, radar_2d_project_to_panel, radar_2d_sweep_line, radar_blink_alpha,
+        radar_faction_rgb, radar_project_to_panel, radar_range_from_camera_dist,
+        radar_ring_outline_points, radar_unfold_scale, HudRadarPhase, RADAR_AXIS_RGB,
+        RADAR_CENTER_X, RADAR_CENTER_Y, RADAR_GRID_RADIUS_X, RADAR_GRID_RGB, RADAR_RADIUS_Y,
+        RADAR_RING_RGB, RADAR_UNIT_RADIUS_X,
     };
     let steady = matches!(radar.phase, HudRadarPhase::Open);
     if radar.ring_alpha > 0.0 {
@@ -141,6 +147,27 @@ fn draw_radar_overlay(c: &mut Canvas, radar: &super::hud::HudRadarState) {
             RADAR_AXIS_RGB,
             a_axis,
         );
+        let range = radar_range_from_camera_dist(input.camera_dist).max(1.0);
+        for m in &input.markers {
+            let Some(rgb) = radar_faction_rgb(m.type_hi, m.subtype) else {
+                continue;
+            };
+            let nx = (m.pos[0] - input.camera_target[0]) / range;
+            let nz = (m.pos[2] - input.camera_target[2]) / range;
+            if nx * nx + nz * nz > 1.0 {
+                continue;
+            }
+            let (px, py) = radar_project_to_panel(nx, nz, sx, sy, RADAR_UNIT_RADIUS_X);
+            let blink = if m.selected { radar_blink_alpha(input.time_s) } else { 1.0 };
+            let a_unit = (radar.ring_alpha * blink * 255.0).round() as u32;
+            let cx = px.round() as i32;
+            let cy = py.round() as i32;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    blend_px(c, cx + dx, cy + dy, rgb, a_unit);
+                }
+            }
+        }
     }
     if radar.alt_alpha > 0.0 {
         let (sx, sy) = radar_unfold_scale(radar.alt_alpha, steady);
@@ -153,6 +180,25 @@ fn draw_radar_overlay(c: &mut Canvas, radar: &super::hud::HudRadarState) {
         draw_line_alpha(c, tr, br, RADAR_GRID_RGB, a_2d);
         draw_line_alpha(c, br, bl, RADAR_GRID_RGB, a_2d);
         draw_line_alpha(c, bl, tl, RADAR_GRID_RGB, a_2d);
+        let (sw0, sw1) = radar_2d_sweep_line(sx, sy, input.sweep_y);
+        draw_line_alpha(c, sw0, sw1, 0x00_80FF, (radar.alt_alpha * 128.0).round() as u32);
+        let map_w = (input.map_half_w * 2.0).max(1.0);
+        let map_h = (input.map_half_h * 2.0).max(1.0);
+        for m in &input.markers {
+            let Some(rgb) = radar_2d_faction_rgb(m.type_hi, m.subtype, false) else {
+                continue;
+            };
+            let (px, py) = radar_2d_project_to_panel(m.pos[0], m.pos[2], map_w, map_h, sx, sy);
+            let blink = if m.selected { radar_blink_alpha(input.time_s) } else { 1.0 };
+            let a_unit = (radar.alt_alpha * blink * 255.0).round() as u32;
+            let cx = px.round() as i32;
+            let cy = py.round() as i32;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    blend_px(c, cx + dx, cy + dy, rgb, a_unit);
+                }
+            }
+        }
     }
 }
 
@@ -695,7 +741,8 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
                 | super::hud::HudRadarPhase::FadingOut { .. }
         )
     {
-        draw_radar_overlay(&mut c, &radar);
+        let radar_input = scene.radar_overlay_input();
+        draw_radar_overlay(&mut c, &radar, &radar_input);
     }
 
     // docs/205：ShortCut 左列 PrimeObj 细条（sub_46FBC0 L76650-76831；不是 T32）。
