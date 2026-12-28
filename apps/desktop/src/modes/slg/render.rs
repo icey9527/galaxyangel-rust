@@ -114,7 +114,7 @@ fn draw_radar_overlay(
 ) {
     use super::hud::{
         radar_2d_faction_rgb, radar_2d_project_to_panel, radar_2d_sweep_line, radar_blink_alpha,
-        radar_faction_rgb, radar_project_to_panel, radar_range_from_camera_dist,
+        radar_faction_rgb, radar_in_3d_range, radar_project_to_panel, radar_range_from_camera_dist,
         radar_ring_outline_points, radar_rotate_xz_by_yaw, radar_unfold_scale, HudRadarPhase,
         RADAR_AXIS_RGB, RADAR_CENTER_X, RADAR_CENTER_Y, RADAR_GRID_RADIUS_X, RADAR_GRID_RGB,
         RADAR_RADIUS_Y, RADAR_RING_RGB, RADAR_UNIT_RADIUS_X,
@@ -148,20 +148,22 @@ fn draw_radar_overlay(
             a_axis,
         );
         let range = radar_range_from_camera_dist(input.camera_dist).max(1.0);
+        // 3D 雷达同样绘制水平扫描线（sub_46BC20 L74337–74361）
+        let (sw0, sw1) = radar_2d_sweep_line(sx, sy, input.sweep_y);
+        draw_line_alpha(c, sw0, sw1, 0x00_80FF, (radar.ring_alpha * 96.0).round() as u32);
         for m in &input.markers {
             let Some(rgb) = radar_faction_rgb(m.type_hi, m.subtype) else {
                 continue;
             };
-            let (rx, rz) = radar_rotate_xz_by_yaw(
-                m.pos[0] - input.camera_target[0],
-                m.pos[2] - input.camera_target[2],
-                input.camera_yaw,
-            );
-            let nx = rx / range;
-            let nz = rz / range;
-            if nx * nx + nz * nz > 1.0 {
+            let dx = m.pos[0] - input.camera_target[0];
+            let dy = m.pos[1] - input.camera_target[1];
+            let dz = m.pos[2] - input.camera_target[2];
+            if !radar_in_3d_range(dx, dy, dz, range) {
                 continue;
             }
+            let (rx, rz) = radar_rotate_xz_by_yaw(dx, dz, input.camera_yaw);
+            let nx = rx / range;
+            let nz = rz / range;
             let (px, py) = radar_project_to_panel(nx, nz, sx, sy, RADAR_UNIT_RADIUS_X);
             let blink = if m.selected { radar_blink_alpha(input.time_s) } else { 1.0 };
             let a_unit = (radar.ring_alpha * blink * 255.0).round() as u32;

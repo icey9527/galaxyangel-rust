@@ -778,6 +778,14 @@ pub(super) fn radar_rotate_xz_by_yaw(dx: f32, dz: f32, yaw_rad: f32) -> (f32, f3
     (dx * c - dz * s, dx * s + dz * c)
 }
 
+/// `sub_46BC20` L74412–74415：3D 雷达球面探测范围判断 `sqrt(dx² + dy² + dz²) < range`。
+pub(super) fn radar_in_3d_range(dx: f32, dy: f32, dz: f32, range: f32) -> bool {
+    if range <= 0.0 {
+        return false;
+    }
+    dx * dx + dy * dy + dz * dz < range * range
+}
+
 /// `sub_46BC20` L74188–74204 & `sub_46CA90` L74676–74689：两阶段 CRT 展开缩放 `(sx, sy)`。
 /// 稳态（`steady=true`）固定 `(1.0, 1.0)`；过渡态先横向展开至 1，再纵向展开至 1。
 pub(super) fn radar_unfold_scale(alpha: f32, steady: bool) -> (f32, f32) {
@@ -1442,6 +1450,12 @@ mod tests {
         assert!((ring[8].0 - 581.0).abs() < 1e-4);
         assert!((ring[8].1 - (98.0 - 59.0)).abs() < 1e-4);
         assert_eq!(RADAR_MAX_UNITS, 127);
+
+        // 3D 球面探测范围判断（L74412-74415）
+        assert!(radar_in_3d_range(6000.0, 0.0, 6000.0, 10_000.0));
+        assert!(!radar_in_3d_range(6000.0, 6000.0, 6000.0, 10_000.0));
+        assert!(!radar_in_3d_range(0.0, 10_000.0, 0.0, 10_000.0));
+        assert!(!radar_in_3d_range(0.0, 0.0, 0.0, 0.0));
     }
 
     #[test]
