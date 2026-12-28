@@ -269,13 +269,24 @@ where
 
 /// 合成运行期通道音量/静音与请求自带的通道增益（`Gains` / `--gain`）。
 ///
-/// 当 `channel` 为 `Some(ch)` 时，将 `GAS1` 运行期振幅（含静音 `0.0`）与
-/// `gain_to_amplitude(gain)` 相乘，使 `CONFIG` 音量/静音与每通道 `Gains` 同时生效。
+/// 当 `channel` 为 `Some(ch)` 时，先在**厘贝域**把 `GAS1` 运行期增益与请求
+/// 增益相加，单次夹到 `0..=4700`，再转成线性振幅（静音仍为 `0.0`）。
+///
+/// 不能把两边各自 `gain_to_amplitude`（各自先夹到 `[-4700, 0]` 厘贝）后再
+/// 相乘：原版 `sub_41FB00` 是 `clamp(配置块 SE 基增益 + 档位修正, 0, 4700)`
+/// 一次合成。分开夹会让负修正（如 SE 档位 4/5 的 `-940` / `-1880`）被先夹
+/// 成满音量、抵不掉运行期基增益（默认 658），结果比原版小约 6.6 dB；
+/// 档位 0 的 `658 + 4699` 也会被乘成 -53.6 dB 而不是夹到 -47 dB。
 pub fn effective_amplitude(channel: Option<super::AudioChannel>, gain: i32) -> f32 {
-    let base = gain::gain_to_amplitude(gain);
     match channel {
-        Some(ch) => super::runtime_amplitude(ch) * base,
-        None => base,
+        Some(ch) if super::is_channel_muted(ch) => 0.0,
+        Some(ch) => {
+            let combined = super::runtime_gain(ch)
+                .saturating_add(gain)
+                .clamp(0, -gain::MIN_ATTENUATION_CB);
+            gain::gain_to_amplitude(combined)
+        }
+        None => gain::gain_to_amplitude(gain),
     }
 }
 
@@ -1069,5 +1080,82 @@ mod tests {
         };
         run_for_channel(&mut sink, &mut src, &opts, Some(AudioChannel::Bgm)).unwrap();
         assert_eq!(sink.peak_over_all(), 0, "静音时 BGM 通道输出必须全零");
+    }
+
+    /// SE 档位修正必须与运行期基增益**单次合成**后才夹位（原版 `sub_41FB00`：
+    /// `clamp(配置块 SE 基增益 + 档位修正, 0, 4700)`），不能两边分别夹位再相乘。
+    ///
+    /// 分开夹的旧实现下，默认基增益 658 时档位 0/4/5 都比原版小约 6.6 dB：
+    /// 档位 4/5 的负修正先被夹成满音量、抵不掉 658；档位 0 被乘成
+    /// `658 + 4699 = 5357` 厘贝衰减，而不是夹到 4700。
+    #[test]
+    fn se_volume_level_combines_with_runtime_gain_before_clamp() {
+        use super::super::{
+            adv_audio::se_volume_level_gain, apply_gas_settings, AudioChannel, TEST_AUDIO_LOCK,
+        };
+
+        let _guard = TEST_AUDIO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct RestoreGuard;
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                apply_gas_settings(&fmt_save::GasSettings::default());
+            }
+        }
+        let _restore = RestoreGuard;
+
+        // 默认运行期 SE 基增益 658：六档逐档对单次合成公式。
+        apply_gas_settings(&fmt_save::GasSettings {
+            volume_c: gain::DEFAULT_SE_GAIN,
+            unknown_28: 0,
+            ..fmt_save::GasSettings::default()
+        });
+        for level in 0..=5u8 {
+            let combined = (gain::DEFAULT_SE_GAIN + se_volume_level_gain(level)).clamp(0, 4700);
+            let amp = effective_amplitude(Some(AudioChannel::Se), se_volume_level_gain(level));
+            assert_eq!(
+                amp,
+                gain::gain_to_amplitude(combined),
+                "档位 {level} 应为 clamp(658 + {}, 0, 4700) = {combined}",
+                se_volume_level_gain(level)
+            );
+        }
+        // 三个曾经偏小的档位单独钉住，防止公式与实现一起漂移。
+        assert_eq!(
+            effective_amplitude(Some(AudioChannel::Se), se_volume_level_gain(0)),
+            gain::gain_to_amplitude(4700),
+            "档位 0：658 + 4699 夹到 4700（-47 dB），不是 -53.6 dB"
+        );
+        assert_eq!(
+            effective_amplitude(Some(AudioChannel::Se), se_volume_level_gain(4)),
+            1.0,
+            "档位 4：658 - 940 夹到 0 = 满音量"
+        );
+        assert_eq!(
+            effective_amplitude(Some(AudioChannel::Se), se_volume_level_gain(5)),
+            1.0,
+            "档位 5：658 - 1880 夹到 0 = 满音量"
+        );
+
+        // 非默认运行期基增益同样先相加：3000 - 1880 = 1120，不夹位。
+        apply_gas_settings(&fmt_save::GasSettings {
+            volume_c: 3000,
+            unknown_28: 0,
+            ..fmt_save::GasSettings::default()
+        });
+        assert_eq!(
+            effective_amplitude(Some(AudioChannel::Se), se_volume_level_gain(5)),
+            gain::gain_to_amplitude(1120)
+        );
+
+        // 静音仍压过一切档位修正。
+        apply_gas_settings(&fmt_save::GasSettings {
+            volume_c: gain::DEFAULT_SE_GAIN,
+            unknown_28: 1,
+            ..fmt_save::GasSettings::default()
+        });
+        assert_eq!(
+            effective_amplitude(Some(AudioChannel::Se), se_volume_level_gain(5)),
+            0.0
+        );
     }
 }

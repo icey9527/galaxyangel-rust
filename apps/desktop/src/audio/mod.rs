@@ -161,6 +161,10 @@ pub fn is_channel_muted(channel: AudioChannel) -> bool {
 }
 
 /// 计算指定通道当前的线性振幅（静音时为 `0.0`）。
+///
+/// 播放路径已改为在 `player::effective_amplitude` 里先合成厘贝再单次夹位，
+/// 不再单独取运行期振幅相乘；本函数只剩单测在用。
+#[cfg(test)]
 pub fn runtime_amplitude(channel: AudioChannel) -> f32 {
     if is_channel_muted(channel) {
         0.0
