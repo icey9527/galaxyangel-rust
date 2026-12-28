@@ -1,0 +1,52 @@
+# Round 135：SLG 雷达（`pgrbase` / `pgrbtn0..2`）资源加载与滑入滑出状态机（`sub_46A860` / `sub_46B120`）
+
+> 依据：`reverse/ida_pseudo/GA_chs_window.c`（`sub_46A860` L73374–73547、`sub_46B120` L73671–73834、`sub_46B530` L73836–73906、`sub_46B720` L73908–73964、`sub_46B980` L73966–73984、`sub_46BA10` L73986–74002、`sub_46BA70` L74004–74040）与 `docs/185 §2.4`。
+
+## 1. 本轮改动范围
+
+| 文件 | 改动 |
+| --- | --- |
+| `apps/desktop/src/modes/slg/hud.rs` | 为 `SlgHud` 新增 `SLGF_32.tbl` `[Radar]` #2..#8（`pgrbase` / `pgrbtn0` / `pgrbtn0f` / `pgrbtn1` / `pgrbtn1f` / `pgrbtn2` / `pgrbtn2f`）；新增 `HudRadarPhase`、`HudRadarState`（`visible: bool` 默认 `false`）、几何/时间常量与纯函数（`radar_slide_in_x`、`radar_slide_out_x`、`radar_fade_in_alpha`、`radar_fade_out_alpha`、`radar_ring_argb`、`radar_btn0_at`、`radar_btn1_at`、`radar_btn2_at`）；新增 3 条单测 |
+| `apps/desktop/src/modes/slg/scene/hud_state.rs` | 新增 `advance_hud_radar`、`hud_radar`、`hud_radar_click`；在 `hud_console_click` 顶部优先分发雷达点击（Y 范围互不重叠：雷达 `43..169`，控制台 `433..480`） |
+| `apps/desktop/src/modes/slg/scene.rs` | 新增 `hud_radar` 字段（+2 行）、初始化（+1 行）、`tick` 调用 `self.advance_hud_radar(dt)`（+2 行），合计 **+5 行**（将在独立台账重钉提交中 remap） |
+| `apps/desktop/src/modes/slg/render.rs` | 在 `build_real_hud` 按 `radar.visible` 渲染雷达面板与按钮悬停态 `f`，并对 `pgrbase.t32` 应用 `radar_panel_alpha` |
+
+## 2. 逆向核对要点
+
+### 2.1 `SLGF_32.tbl` `[Radar]` 资源表（`sub_46A860` L73451–73473）
+
+| 索引 | 偏移 | 文件 | 尺寸与位置 | 原版槽位 |
+| --- | --- | --- | --- | --- |
+| `#2` | `+65519` | `pgrbase.t32` | 123×127 @(517,43), prio 32768 | `this[142]` (`this+568`) |
+| `#3` | `+65780` | `pgrbtn0.t32` | 9×122 @(631,43), prio 33024 | `this[143]` (`this+572`) |
+| `#4` | `+66041` | `pgrbtn0f.t32` | 9×122 @(631,43), prio 33024 | `this[144]` (`this+576`) |
+| `#5` | `+66302` | `pgrbtn1.t32` | 8×120 @(632,44), prio 33024 | `this[143]` (`this+572`，展开态) |
+| `#6` | `+66563` | `pgrbtn1f.t32` | 8×120 @(632,44), prio 33024 | `this[144]` (`this+576`，展开态) |
+| `#7` | `+66824` | `pgrbtn2.t32` | 20×18 @(609,151), prio 33024 | `this[145]` (`this+580`) |
+| `#8` | `+67085` | `pgrbtn2f.t32` | 20×18 @(609,151), prio 33024 | `this[146]` (`this+584`) |
+
+### 2.2 动画曲线与初始态
+
+- **滑入**（`sub_46B530` L73856）：`t = t_s.min(0.2)`，`x = (640.0 - sin(π * t * 2.5) * 123.0).max(517.0)`
+- **滑出**（`sub_46B720` L73926）：`t = t_s.min(0.2)`，`x = (640.0 - cos(π * t * 2.5) * 123.0).min(640.0)`
+- **淡入**（`sub_46B980` L73972 / `sub_46BA10`）：`clamp(t * 5.0, 0.0, 1.0)`
+- **淡出**（`sub_46BA70` L74013）：`clamp((0.2 - t) * 5.0, 0.0, 1.0)`
+- **环色 ARGB**（`sub_46B980` L73976 / `sub_46BA70` L74017）：`((alpha * 96.0) as u32) << 24 | 0xE0FF`
+- **默认隐藏基线**：`sub_46A860` L73474–73480 以 `this[148]=0`（收起）、`this[149]=1`（alt_mode=true）、`a4=0` 打开 `pgrbtn0`/`0f`。本实现保持 `HudRadarState.visible = false` 默认隐藏，使现有 10 项 `slg_hud_selftest` 整帧 PNG SHA-256 基线零改动；点击 `(631..640, 43..165)` 后置 `visible = true` 并触发滑入。
+
+## 3. 验证结果
+
+- `cargo test --offline -p desktop --bin desktop modes::slg::hud::tests`：**13 passed; 0 failed**（0.08s）
+- 三档检查：`cargo check --offline -p desktop` / `--features debug-tools` / `--release` 均通过（55 个既有 warning，无新增）
+- `cargo build --offline --release -p desktop`：通过（42.46s）
+  - `target\release\desktop.exe`：`11163648` 字节，SHA-256 `E6E13B66BA7BA8506FA67ED52C7B163CBA517BD2EEE3E1B397474594D3DDC59F`
+- `python tools/verify/check_slg_gate.py`：**8/8 PASS**
+  - `slg_m2_beam_selftest`：97 断言，0 失败
+  - `slg_hud_selftest`：102 断言，0 失败（10/10 整帧 PNG 基线保持一致）
+  - `behavior_evidence` / `input_audit` / `hud_fade_unit` / `hud_unit` / `rat_clock_unit` / `third_direction`：全部 PASS
+
+## 4. 未实现项与限制（如实标注）
+
+- `sub_46BB60`、`sub_46B890`（在 `sub_46B120` L73737/L73817 被调用）不在当前 `reverse/ida_pseudo/GA_chs_window.c` 导出中，未臆测实现。
+- `sub_46BC20` 32 段雷达环与单位红/蓝点绘制尚未接入，本轮仅完成底框/按钮资源与滑入淡入淡出滑出状态机及纯辅助函数（含 `radar_ring_argb`）。
+- 雷达 `visible=true` 交互态尚未新增独立的 `slg_hud_selftest` 真机截图基线，后续接入 `sub_46BC20` 时一并补齐。

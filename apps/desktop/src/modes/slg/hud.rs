@@ -21,9 +21,13 @@
 //! **docs/208 新增**：`pgured0..5.rat`（低血红色闪烁方块，prio33121）与 `pgumax1..5.rat`（满 SP 绿色方块，
 //! prio33153）真 `fmt_rat::Rat` + 真 T32 解码，`rt_rat_scene::plan_frame` 按关键帧插值后 alpha blit。
 //! **docs/288 新增**：控制台缩放禁用态 `B`（`pgcbt04B` #27 / `pgcbt05B` #26；`sub_43D840`）。
-//! **未接**：手柄平移禁用态 `pgcpad0B`（缺 `ctx+8872`/目标选择柄）、`pgsrc30.rat` 源模式切换、雷达 `pgrbase` 滑入/按钮、消息窗 `pgwin/pgfwin`
-//! 与文本、动态 UnitStatus（`pguawin/pguaset/pguact` + PrimeObj HP 条）、BossMarker、整屏
-//! `pubase.tbm`（MachineInfo）/`pibase.t32`（MapInfo）页、鼠标指针。**不是完整原版 HUD**。
+//! **docs/289 新增**：雷达 `[Radar]` 7 张真 T32 资源（`pgrbase`/`pgrbtn0..2(f)`）与滑入/淡入/淡出/滑出状态机
+//! （`sub_46A860`/`sub_46B120`/`sub_46B530`/`sub_46B720`/`sub_46B980`/`sub_46BA10`/`sub_46BA70`）；
+//! 默认构造态 `visible=false`（对应 `sub_46A860` 的 `a4=0` 隐藏打开）。
+//! **未接**：手柄平移禁用态 `pgcpad0B`（缺 `ctx+8872`/目标选择柄）、`pgsrc30.rat` 源模式切换、
+//! 雷达 32 段圆环/单位点绘制（`sub_46BC20`）与 `sub_46BB60`/`sub_46B890`（不在当前伪 C 导出内）、
+//! 消息窗 `pgwin/pgfwin` 与文本、动态 UnitStatus（`pguawin/pguaset/pguact` + PrimeObj HP 条）、BossMarker、
+//! 整屏 `pubase.tbm`（MachineInfo）/`pibase.t32`（MapInfo）页、鼠标指针。**不是完整原版 HUD**。
 
 use crate::assets_source::Assets;
 
@@ -79,6 +83,16 @@ pub(super) struct SlgHud {
     /// `pgumax1..5.rat`（22×22 实心绿方块，prio33153；槽>0 且 SP≥100 时显示，L76317-29）。
     pub rats_red: Vec<Option<HudRat>>,
     pub rats_green: Vec<Option<HudRat>>,
+    /// docs/289：`SLGF_32.tbl` `[Radar]` 7 张真 T32（`sub_46A860`）：
+    /// `pgrbase` (#2, 123×127 @517,43 prio32768)、`pgrbtn0/0f` (#3/#4, 9×122 @631,43 prio33024)、
+    /// `pgrbtn1/1f` (#5/#6, 8×120 @632,44 prio33024)、`pgrbtn2/2f` (#7/#8, 20×18 @609,151 prio33024)。
+    pub radar_base: Option<HudTex>,
+    pub radar_btn0: Option<HudTex>,
+    pub radar_btn0_f: Option<HudTex>,
+    pub radar_btn1: Option<HudTex>,
+    pub radar_btn1_f: Option<HudTex>,
+    pub radar_btn2: Option<HudTex>,
+    pub radar_btn2_f: Option<HudTex>,
     pub warnings: Vec<String>,
     pub info: String,
 }
@@ -331,9 +345,42 @@ impl SlgHud {
                 }
             }
         }
+        // docs/289：SLGF_32 [Radar] 7 张真 T32（docs/185 §2.4 / sub_46A860 L73451-73473）。
+        let mut load_radar = |key: u32, label: &str| -> Option<HudTex> {
+            match load_tex(assets, &table, "Radar", key) {
+                Ok(Some(t)) => Some(t),
+                Ok(None) => {
+                    warnings.push(format!("SLGF_32 [Radar] #{key} 缺失（{label}）"));
+                    None
+                }
+                Err(e) => {
+                    warnings.push(format!("{label}：{e}"));
+                    None
+                }
+            }
+        };
+        let radar_base = load_radar(2, "pgrbase");
+        let radar_btn0 = load_radar(3, "pgrbtn0");
+        let radar_btn0_f = load_radar(4, "pgrbtn0f");
+        let radar_btn1 = load_radar(5, "pgrbtn1");
+        let radar_btn1_f = load_radar(6, "pgrbtn1f");
+        let radar_btn2 = load_radar(7, "pgrbtn2");
+        let radar_btn2_f = load_radar(8, "pgrbtn2f");
+        let radar_loaded = [
+            &radar_base,
+            &radar_btn0,
+            &radar_btn0_f,
+            &radar_btn1,
+            &radar_btn1_f,
+            &radar_btn2,
+            &radar_btn2_f,
+        ]
+        .iter()
+        .filter(|t| t.is_some())
+        .count();
 
         let info = format!(
-            "真实 HUD（SLGF_32 首帧确定项，docs/185 §2.7 的 1–5 + docs/187..208/288 交互/动态项）已载入：控制台 {} 张（pgcbase/pgcbt01..07/pgcpad0/1）+ pgtbase {} + pgtime {} 张 + 快捷槽条 {} + 图标 {} + 焦点 f {} 张（pgcbt02..07f/pgcpad0f/1f/pgubt1..6_0f）+ 手柄按下 L {} 张（pgcpad0L/1L）+ 缩放禁用 B {} 张（pgcbt04B/05B）；已接底条折叠 pgcbt00/00f/01f、pguem/pgusel、PrimeObj 三色细条、pgured/pgumax 真 .rat 闪烁层（6+5）、pgcbt02 相机点击；未接 pgcpad0B、pgsrc30.rat、雷达/消息窗/动态 UnitStatus、pgcbt03..07 其余按钮动作、整屏 pubase/pibase（不是完整原版 HUD）",
+            "真实 HUD（SLGF_32 首帧确定项，docs/185 §2.7 的 1–5 + docs/187..208/288/289 交互/动态项）已载入：控制台 {} 张（pgcbase/pgcbt01..07/pgcpad0/1）+ pgtbase {} + pgtime {} 张 + 快捷槽条 {} + 图标 {} + 焦点 f {} 张（pgcbt02..07f/pgcpad0f/1f/pgubt1..6_0f）+ 手柄按下 L {} 张（pgcpad0L/1L）+ 缩放禁用 B {} 张（pgcbt04B/05B）+ 雷达 {} 张（pgrbase/pgrbtn0..2(f)）；已接底条折叠 pgcbt00/00f/01f、pguem/pgusel、PrimeObj 三色细条、pgured/pgumax 真 .rat 闪烁层（6+5）、pgcbt02 相机点击、雷达滑入滑出状态机；未接 pgcpad0B、pgsrc30.rat、雷达圆环单位点 sub_46BC20、消息窗/动态 UnitStatus、pgcbt03..07 其余按钮动作、整屏 pubase/pibase（不是完整原版 HUD）",
             console.len(),
             usize::from(time_base.is_some()),
             digits.iter().filter(|d| d.is_some()).count(),
@@ -341,7 +388,8 @@ impl SlgHud {
             icons.len(),
             hover.len(),
             pad_pressed.len(),
-            disabled.len()
+            disabled.len(),
+            radar_loaded
         );
 
         Ok(Self {
@@ -366,6 +414,13 @@ impl SlgHud {
             pgusel,
             rats_red,
             rats_green,
+            radar_base,
+            radar_btn0,
+            radar_btn0_f,
+            radar_btn1,
+            radar_btn1_f,
+            radar_btn2,
+            radar_btn2_f,
             warnings,
             info,
         })
@@ -383,6 +438,262 @@ pub(super) fn zoom_disabled_flags(cam_dist: f32, is_cam2: bool, target_radius: O
     let r = target_radius.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(40.0);
     let zoom_in_limit = if is_cam2 { 30000.1 } else { 3.1 * r };
     (zoom_in_limit > cam_dist, cam_dist > 129999.0)
+}
+
+// =========================================================================
+// docs/289：SLG 雷达（`pgrbase` / `pgrbtn0..2`）滑入滑出状态机
+// 逆向来源：`reverse/ida_pseudo/GA_chs_window.c`
+//   - 构造 `sub_46A860` L73374-73547（初始 `this[148]=0`, `this[149]=1`, `a4=0` 隐藏打开）
+//   - 待机 `sub_46B120` L73671-73834（点击 `pgrbtn0`/`1` 展开收起；点击 `pgrbtn2` 切模式）
+//   - 滑入 `sub_46B530` L73836-73906（x = 640 - sin(π*t*2.5)*123，钳制 ≥517）
+//   - 滑出 `sub_46B720` L73908-73964（x = 640 - cos(π*t*2.5)*123，钳制 ≤640）
+//   - 淡入 `sub_46B980` L73966-73984 / `sub_46BA10` L73986-74002（alpha = clamp(t*5, 0, 1)）
+//   - 淡出 `sub_46BA70` L74004-74040（alpha = clamp((0.2-t)*5, 0, 1)）
+// 未验证：`sub_46BB60`、`sub_46B890` 未在当前 `GA_chs_window.c` 导出内；
+// `sub_46BC20` 的 32 段圆环与单位点绘制尚未接入。
+// =========================================================================
+
+pub(super) const RADAR_SLIDE_S: f32 = 0.2;
+pub(super) const RADAR_FADE_S: f32 = 0.2;
+pub(super) const RADAR_BASE_OPEN_X: f32 = 517.0;
+pub(super) const RADAR_BASE_CLOSED_X: f32 = 640.0;
+pub(super) const RADAR_BASE_Y: i32 = 43;
+pub(super) const RADAR_SLIDE_SPAN: f32 = 123.0;
+const RADAR_PI: f32 = 3.141_592_7;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum HudRadarPhase {
+    Collapsed,
+    SlidingIn { elapsed_s: f32, last_x: f32 },
+    FadingIn { elapsed_s: f32 },
+    Open,
+    FadingOut { elapsed_s: f32 },
+    SlidingOut { elapsed_s: f32, last_x: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct HudRadarState {
+    /// 对应 `sub_46A860` 构造时 `a4=0`（隐藏）直到窗口激活进入 `sub_46B120` 才显示 `pgrbtn0`。
+    /// 默认 `false` 以保持既有 10 条 `slg_hud_selftest` 全屏哈希基线不变。
+    pub visible: bool,
+    pub phase: HudRadarPhase,
+    /// `this[149]`：构造初始 `1`（`sub_46A860` L73480）。
+    pub alt_mode: bool,
+    /// `this[624]`：2D 圆环淡入/淡出系数 0..=1（`sub_46B980` / `sub_46BA70`）。
+    pub ring_alpha: f32,
+    /// `this[628]`：alt 模式淡入系数 0..=1（`sub_46BA10`）。
+    pub alt_alpha: f32,
+}
+
+impl Default for HudRadarState {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            phase: HudRadarPhase::Collapsed,
+            alt_mode: true,
+            ring_alpha: 0.0,
+            alt_alpha: 0.0,
+        }
+    }
+}
+
+/// `sub_46B530` L73856：`x = 640.0 - sin(3.1415927 * t * 2.5) * 123.0`（钳制 ≥517；`t > 0.2` 已结束滑入返回 517）。
+pub(super) fn radar_slide_in_x(t_s: f32) -> f32 {
+    if !t_s.is_finite() || t_s <= 0.0 {
+        return RADAR_BASE_CLOSED_X;
+    }
+    let t = t_s.min(RADAR_SLIDE_S);
+    let raw = RADAR_BASE_CLOSED_X - (RADAR_PI * t * 2.5).sin() * RADAR_SLIDE_SPAN;
+    raw.max(RADAR_BASE_OPEN_X)
+}
+
+/// `sub_46B720` L73926：`x = 640.0 - cos(3.1415927 * t * 2.5) * 123.0`（钳制 ≤640；`t > 0.2` 已结束滑出返回 640）。
+pub(super) fn radar_slide_out_x(t_s: f32) -> f32 {
+    if !t_s.is_finite() || t_s <= 0.0 {
+        return RADAR_BASE_OPEN_X;
+    }
+    let t = t_s.min(RADAR_SLIDE_S);
+    let raw = RADAR_BASE_CLOSED_X - (RADAR_PI * t * 2.5).cos() * RADAR_SLIDE_SPAN;
+    raw.min(RADAR_BASE_CLOSED_X)
+}
+
+/// `sub_46B980` L73972 / `sub_46BA10`：`clamp(t * 5.0, 0.0, 1.0)`。
+pub(super) fn radar_fade_in_alpha(t_s: f32) -> f32 {
+    if !t_s.is_finite() || t_s <= 0.0 {
+        return 0.0;
+    }
+    (t_s * 5.0).clamp(0.0, 1.0)
+}
+
+/// `sub_46BA70` L74013：`clamp((0.2 - t) * 5.0, 0.0, 1.0)`。
+pub(super) fn radar_fade_out_alpha(t_s: f32) -> f32 {
+    if !t_s.is_finite() {
+        return 0.0;
+    }
+    ((RADAR_FADE_S - t_s) * 5.0).clamp(0.0, 1.0)
+}
+
+/// `sub_46B980` L73976 / `sub_46BA70` L74017：`((u32)(alpha * 96.0) << 24) | 0xE0FF`。
+pub(super) fn radar_ring_argb(alpha_scale: f32) -> u32 {
+    let a = if alpha_scale.is_finite() {
+        (alpha_scale.clamp(0.0, 1.0) * 96.0) as u32
+    } else {
+        0
+    };
+    (a << 24) | 0x0000_E0FF
+}
+
+/// `pgrbtn0`（9×122 @(631,43)）命中盒。
+pub(super) fn radar_btn0_at(x: f32, y: f32) -> bool {
+    x >= 631.0 && x < 640.0 && y >= 43.0 && y < 165.0
+}
+
+/// `pgrbtn1`（8×120 @(632,44)）命中盒。
+pub(super) fn radar_btn1_at(x: f32, y: f32) -> bool {
+    x >= 632.0 && x < 640.0 && y >= 44.0 && y < 164.0
+}
+
+/// `pgrbtn2`（20×18 @(609,151)）命中盒。
+pub(super) fn radar_btn2_at(x: f32, y: f32) -> bool {
+    x >= 609.0 && x < 629.0 && y >= 151.0 && y < 169.0
+}
+
+impl HudRadarState {
+    /// 点击 `pgrbtn0`（收起态 → 滑入）或 `pgrbtn1`（展开态 → 淡出再滑出），对应 `sub_46B120` L73734-73775。
+    pub(super) fn toggle_panel(&mut self) {
+        self.visible = true;
+        match self.phase {
+            HudRadarPhase::Collapsed => {
+                self.phase = HudRadarPhase::SlidingIn {
+                    elapsed_s: 0.0,
+                    last_x: RADAR_BASE_CLOSED_X,
+                };
+            }
+            HudRadarPhase::Open => {
+                self.phase = HudRadarPhase::FadingOut { elapsed_s: 0.0 };
+            }
+            // 过渡动画中忽略重复点击（原版 this[1289] 已切离 sub_46B120）。
+            HudRadarPhase::SlidingIn { .. }
+            | HudRadarPhase::FadingIn { .. }
+            | HudRadarPhase::FadingOut { .. }
+            | HudRadarPhase::SlidingOut { .. } => {}
+        }
+    }
+
+    /// 点击 `pgrbtn2`（仅 `Open` 待机态有效；`sub_46B120` L73784-73819）。
+    /// 注：原版切换时置 `this[1289]=sub_46B890`，该函数不在当前伪 C 导出内，此处先仅翻转 `alt_mode`。
+    pub(super) fn toggle_mode(&mut self) -> bool {
+        if self.phase != HudRadarPhase::Open {
+            return false;
+        }
+        self.alt_mode = !self.alt_mode;
+        true
+    }
+
+    pub(super) fn advance(&mut self, dt_s: f32) {
+        let dt = if dt_s.is_finite() && dt_s > 0.0 { dt_s } else { 0.0 };
+        if dt == 0.0 {
+            return;
+        }
+        match self.phase {
+            HudRadarPhase::Collapsed | HudRadarPhase::Open => {}
+            HudRadarPhase::SlidingIn { elapsed_s, last_x } => {
+                let next_t = elapsed_s + dt;
+                let next_x = if last_x <= RADAR_BASE_OPEN_X {
+                    RADAR_BASE_OPEN_X
+                } else {
+                    radar_slide_in_x(next_t)
+                };
+                if next_t > RADAR_SLIDE_S {
+                    self.phase = HudRadarPhase::FadingIn { elapsed_s: 0.0 };
+                } else {
+                    self.phase = HudRadarPhase::SlidingIn {
+                        elapsed_s: next_t,
+                        last_x: next_x,
+                    };
+                }
+            }
+            HudRadarPhase::FadingIn { elapsed_s } => {
+                let next_t = elapsed_s + dt;
+                let a = radar_fade_in_alpha(next_t);
+                if self.alt_mode {
+                    self.alt_alpha = a;
+                } else {
+                    self.ring_alpha = a;
+                }
+                if next_t > RADAR_FADE_S {
+                    if self.alt_mode {
+                        self.alt_alpha = 1.0;
+                    } else {
+                        self.ring_alpha = 1.0;
+                    }
+                    self.phase = HudRadarPhase::Open;
+                } else {
+                    self.phase = HudRadarPhase::FadingIn { elapsed_s: next_t };
+                }
+            }
+            HudRadarPhase::FadingOut { elapsed_s } => {
+                let next_t = elapsed_s + dt;
+                let a = radar_fade_out_alpha(next_t);
+                if self.alt_mode {
+                    self.alt_alpha = a;
+                } else {
+                    self.ring_alpha = a;
+                }
+                if next_t > RADAR_FADE_S {
+                    self.ring_alpha = 0.0;
+                    self.alt_alpha = 0.0;
+                    self.phase = HudRadarPhase::SlidingOut {
+                        elapsed_s: 0.0,
+                        last_x: RADAR_BASE_OPEN_X,
+                    };
+                } else {
+                    self.phase = HudRadarPhase::FadingOut { elapsed_s: next_t };
+                }
+            }
+            HudRadarPhase::SlidingOut { elapsed_s, last_x } => {
+                let next_t = elapsed_s + dt;
+                let next_x = if last_x >= RADAR_BASE_CLOSED_X {
+                    RADAR_BASE_CLOSED_X
+                } else {
+                    radar_slide_out_x(next_t)
+                };
+                if next_t > RADAR_SLIDE_S {
+                    self.ring_alpha = 0.0;
+                    self.alt_alpha = 0.0;
+                    self.phase = HudRadarPhase::Collapsed;
+                } else {
+                    self.phase = HudRadarPhase::SlidingOut {
+                        elapsed_s: next_t,
+                        last_x: next_x,
+                    };
+                }
+            }
+        }
+    }
+
+    /// 返回 `pgrbase` 当前绘制 X 坐标（`None` 表示未打开）。
+    pub(super) fn panel_x(&self) -> Option<i32> {
+        match self.phase {
+            HudRadarPhase::Collapsed => None,
+            HudRadarPhase::SlidingIn { last_x, .. } | HudRadarPhase::SlidingOut { last_x, .. } => {
+                Some(last_x as i32)
+            }
+            HudRadarPhase::FadingIn { .. } | HudRadarPhase::Open | HudRadarPhase::FadingOut { .. } => {
+                Some(RADAR_BASE_OPEN_X as i32)
+            }
+        }
+    }
+
+    /// `pgrbase` 淡入/淡出透明度 0..=1（`SetEffect(pgrbase, 1/2, 200ms)`）。
+    pub(super) fn panel_alpha(&self) -> f32 {
+        match self.phase {
+            HudRadarPhase::Collapsed => 0.0,
+            HudRadarPhase::SlidingIn { elapsed_s, .. } => radar_fade_in_alpha(elapsed_s),
+            HudRadarPhase::SlidingOut { elapsed_s, .. } => radar_fade_out_alpha(elapsed_s),
+            HudRadarPhase::FadingIn { .. } | HudRadarPhase::Open | HudRadarPhase::FadingOut { .. } => 1.0,
+        }
+    }
 }
 
 /// 每槽低燃料/EN 警告等级（docs/185 §2.3 的 `pguem1/pguem2`；子代理核对伪 C
@@ -788,5 +1099,94 @@ mod tests {
         let hud = SlgHud::load(&assets).expect("SlgHud::load");
         assert!(hud.disabled.iter().any(|t| t.name == "pgcbt04B.t32"), "应载入 pgcbt04B.t32");
         assert!(hud.disabled.iter().any(|t| t.name == "pgcbt05B.t32"), "应载入 pgcbt05B.t32");
+    }
+
+    #[test]
+    fn radar_textures_load_from_slgf32() {
+        let hud = SlgHud::load_default().expect("SlgHud::load_default");
+        let base = hud.radar_base.as_ref().expect("pgrbase");
+        assert_eq!((base.name.as_str(), base.x, base.y, base.surface.width, base.surface.height, base.priority), ("pgrbase.t32", 517, 43, 123, 127, 32768));
+        let b0 = hud.radar_btn0.as_ref().expect("pgrbtn0");
+        assert_eq!((b0.name.as_str(), b0.x, b0.y, b0.surface.width, b0.surface.height, b0.priority), ("pgrbtn0.t32", 631, 43, 9, 122, 33024));
+        let b0f = hud.radar_btn0_f.as_ref().expect("pgrbtn0f");
+        assert_eq!((b0f.name.as_str(), b0f.x, b0f.y), ("pgrbtn0f.t32", 631, 43));
+        let b1 = hud.radar_btn1.as_ref().expect("pgrbtn1");
+        assert_eq!((b1.name.as_str(), b1.x, b1.y, b1.surface.width, b1.surface.height, b1.priority), ("pgrbtn1.t32", 632, 44, 8, 120, 33024));
+        let b1f = hud.radar_btn1_f.as_ref().expect("pgrbtn1f");
+        assert_eq!((b1f.name.as_str(), b1f.x, b1f.y), ("pgrbtn1f.t32", 632, 44));
+        let b2 = hud.radar_btn2.as_ref().expect("pgrbtn2");
+        assert_eq!((b2.name.as_str(), b2.x, b2.y, b2.surface.width, b2.surface.height, b2.priority), ("pgrbtn2.t32", 609, 151, 20, 18, 33024));
+        let b2f = hud.radar_btn2_f.as_ref().expect("pgrbtn2f");
+        assert_eq!((b2f.name.as_str(), b2f.x, b2f.y), ("pgrbtn2f.t32", 609, 151));
+    }
+
+    #[test]
+    fn radar_slide_and_fade_curves_match_ida() {
+        assert!((radar_slide_in_x(0.0) - 640.0).abs() < 1e-3);
+        assert!((radar_slide_in_x(0.1) - (640.0 - std::f32::consts::FRAC_1_SQRT_2 * 123.0)).abs() < 0.01);
+        assert!((radar_slide_in_x(0.2) - 517.0).abs() < 1e-3);
+        assert!((radar_slide_in_x(0.25) - 517.0).abs() < 1e-3);
+
+        assert!((radar_slide_out_x(0.0) - 517.0).abs() < 1e-3);
+        assert!((radar_slide_out_x(0.1) - (640.0 - std::f32::consts::FRAC_1_SQRT_2 * 123.0)).abs() < 0.01);
+        assert!((radar_slide_out_x(0.2) - 640.0).abs() < 1e-3);
+        assert!((radar_slide_out_x(0.25) - 640.0).abs() < 1e-3);
+
+        assert_eq!(radar_fade_in_alpha(0.0), 0.0);
+        assert!((radar_fade_in_alpha(0.1) - 0.5).abs() < 1e-5);
+        assert_eq!(radar_fade_in_alpha(0.2), 1.0);
+        assert_eq!(radar_fade_in_alpha(0.5), 1.0);
+
+        assert_eq!(radar_fade_out_alpha(0.0), 1.0);
+        assert!((radar_fade_out_alpha(0.1) - 0.5).abs() < 1e-5);
+        assert_eq!(radar_fade_out_alpha(0.2), 0.0);
+        assert_eq!(radar_fade_out_alpha(0.5), 0.0);
+
+        assert_eq!(radar_ring_argb(0.0), 0x0000_E0FF);
+        assert_eq!(radar_ring_argb(1.0), 0x6000_E0FF);
+    }
+
+    #[test]
+    fn radar_state_machine_full_cycle() {
+        let mut r = HudRadarState::default();
+        assert!(!r.visible);
+        assert_eq!(r.phase, HudRadarPhase::Collapsed);
+        assert!(r.alt_mode);
+        assert_eq!(r.panel_x(), None);
+
+        // Collapsed -> SlidingIn
+        r.toggle_panel();
+        assert!(r.visible);
+        assert!(matches!(r.phase, HudRadarPhase::SlidingIn { .. }));
+        assert!(!r.toggle_mode(), "过渡态不应响应 pgrbtn2");
+        r.advance(0.1);
+        let mid_x = r.panel_x().expect("滑入中应有 panel_x");
+        assert!(mid_x > 517 && mid_x < 640, "mid_x={mid_x}");
+        r.advance(0.11); // > 0.2s -> FadingIn
+        assert!(matches!(r.phase, HudRadarPhase::FadingIn { .. }));
+        assert_eq!(r.panel_x(), Some(517));
+
+        // FadingIn -> Open
+        r.advance(0.21);
+        assert_eq!(r.phase, HudRadarPhase::Open);
+        assert_eq!(r.alt_alpha, 1.0);
+        assert_eq!(r.panel_alpha(), 1.0);
+
+        // Open -> toggle mode (alt_mode: true -> false)
+        assert!(r.toggle_mode());
+        assert!(!r.alt_mode);
+
+        // Open -> FadingOut -> SlidingOut -> Collapsed
+        r.toggle_panel();
+        assert!(matches!(r.phase, HudRadarPhase::FadingOut { .. }));
+        r.advance(0.21);
+        assert!(matches!(r.phase, HudRadarPhase::SlidingOut { .. }));
+        assert_eq!(r.ring_alpha, 0.0);
+        r.advance(0.1);
+        let out_x = r.panel_x().expect("滑出中应有 panel_x");
+        assert!(out_x > 517 && out_x < 640, "out_x={out_x}");
+        r.advance(0.11);
+        assert_eq!(r.phase, HudRadarPhase::Collapsed);
+        assert_eq!(r.panel_x(), None);
     }
 }

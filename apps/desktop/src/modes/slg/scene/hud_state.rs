@@ -44,6 +44,56 @@ impl SlgScene {
         self.hud_console_mode
     }
 
+    /// docs/289：推进雷达滑入/淡入/淡出/滑出状态机（秒制 dt）。
+    pub(super) fn advance_hud_radar(&mut self, dt: f32) {
+        self.hud_radar.advance(dt);
+    }
+
+    pub(in crate::modes::slg) fn hud_radar(&self) -> crate::modes::slg::hud::HudRadarState {
+        self.hud_radar
+    }
+
+    /// docs/289：雷达按钮点击（`pgrbtn0`/`1` 展开收起，`pgrbtn2` 切模式；区域 y=43..169 与控制台 y=433..480 不重叠）。
+    pub(super) fn hud_radar_click(&mut self, x: f32, y: f32) -> bool {
+        use crate::modes::slg::hud::{
+            radar_btn0_at, radar_btn1_at, radar_btn2_at, HudRadarPhase,
+        };
+        match self.hud_radar.phase {
+            HudRadarPhase::Collapsed if radar_btn0_at(x, y) => {
+                self.hud_radar.toggle_panel();
+                let line = format!(
+                    "[HUD-雷达] 点击 pgrbtn0（{x:.1},{y:.1}）→ sub_46B530 滑入（x: 640→517，200ms）"
+                );
+                self.push_log(line.clone());
+                println!("[SLG] {line}");
+                true
+            }
+            HudRadarPhase::Open if radar_btn1_at(x, y) => {
+                self.hud_radar.toggle_panel();
+                let line = format!(
+                    "[HUD-雷达] 点击 pgrbtn1（{x:.1},{y:.1}）→ sub_46BA70 淡出 200ms 后 sub_46B720 滑出（x: 517→640）"
+                );
+                self.push_log(line.clone());
+                println!("[SLG] {line}");
+                true
+            }
+            HudRadarPhase::Open if radar_btn2_at(x, y) => {
+                if self.hud_radar.toggle_mode() {
+                    let line = format!(
+                        "[HUD-雷达] 点击 pgrbtn2（{x:.1},{y:.1}）→ 切换 alt_mode={}（sub_46B890 未在伪 C 导出内）",
+                        self.hud_radar.alt_mode
+                    );
+                    self.push_log(line.clone());
+                    println!("[SLG] {line}");
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// docs/208：HUD `.rat` 当前 tick（fps=60；pgured/pgumax 都 60fps、frame=50）。
     pub(in crate::modes::slg) fn hud_rat_tick(&self) -> u32 {
         (self.hud_rat_elapsed_ms * 0.06).max(0.0) as u32
@@ -66,6 +116,9 @@ impl SlgScene {
     /// 返回 true 表示本次 Click 被 HUD 底条消费（不进入 M1 开打）。淡出计时中（Collapsing）
     /// 全函数早退（原版 `+1228>0` 时跳过输入处理）：底条区域点击被吞掉但不重复触发。
     pub(super) fn hud_console_click(&mut self, x: f32, y: f32) -> bool {
+        if self.hud_radar_click(x, y) {
+            return true;
+        }
         match self.hud_console_mode {
             HudConsoleMode::Open | HudConsoleMode::Expanding { .. } => {
                 if hud_bar_expanded_at(x, y) {

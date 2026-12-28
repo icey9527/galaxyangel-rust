@@ -2729,6 +2729,8 @@ pub(crate) struct SlgScene {
     hud_fade_elapsed_ms: f32,
     /// docs/204：控制台底部细条点击折叠/展开状态机。
     hud_console_mode: HudConsoleMode,
+    /// docs/289：雷达滑入/淡入/淡出/滑出状态机（默认 `visible=false` 匹配 `sub_46A860` 的 `a4=0`）。
+    hud_radar: super::hud::HudRadarState,
     /// docs/208：HUD `.rat` 闪烁层播放时钟（毫秒，raw dt；60fps → 1 tick≈16.67ms，等待冻结期间照常走）。
     hud_rat_elapsed_ms: f32,
     /// 相机手柄拖动状态 / 本次按下是否落在手柄上（释放时合成的 Click 不得当开打）。
@@ -3246,6 +3248,7 @@ impl SlgScene {
             hud_tried: false,
         hud_fade_elapsed_ms: 0.0,
         hud_console_mode: HudConsoleMode::Open,
+        hud_radar: super::hud::HudRadarState::default(),
         hud_rat_elapsed_ms: 0.0,
             cam_drag: None,
             cam_click_suppressed: false,
@@ -3426,6 +3429,8 @@ impl SlgScene {
         }
         // docs/204：控制台折叠/展开计时只依赖帧时钟（同 HUD 淡入，等待指令冻结期间也推进）。
         self.advance_hud_console(dt);
+        // docs/289：雷达滑入/淡入/淡出/滑出计时（同控制台，等待指令冻结期间也推进）。
+        self.advance_hud_radar(dt);
         // docs/208：HUD `.rat`（pgured/pgumax）时间轴时钟：按 raw dt 累计毫秒（不随等待冻结停）。
         if dt.is_finite() && dt > 0.0 {
             self.hud_rat_elapsed_ms += dt * 1000.0;

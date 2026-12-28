@@ -399,6 +399,58 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
         layers.push((t.priority, seq, t.x, t.y, t));
         seq += 1;
     }
+    // docs/289：雷达 `[Radar]` 贴图（pgrbase/pgrbtn0..2(f)）。默认 `visible=false`（对应 `sub_46A860` `a4=0`），
+    // 不影响既有 10 条 `slg_hud_selftest` 哈希；激活后按 `HudRadarPhase` 绘制滑入/滑出/按钮悬停。
+    let radar = scene.hud_radar();
+    let radar_panel_alpha = (radar.panel_alpha() * 255.0).round() as u32;
+    if radar.visible {
+        use super::hud::HudRadarPhase;
+        match radar.phase {
+            HudRadarPhase::Collapsed => {
+                if let Some(b0) = hud.radar_btn0.as_ref() {
+                    let chosen = if hit(b0) { hud.radar_btn0_f.as_ref().unwrap_or(b0) } else { b0 };
+                    layers.push((chosen.priority, seq, chosen.x, chosen.y, chosen));
+                    seq += 1;
+                }
+            }
+            HudRadarPhase::SlidingIn { .. } => {
+                if let (Some(base), Some(px)) = (hud.radar_base.as_ref(), radar.panel_x()) {
+                    layers.push((base.priority, seq, px, base.y, base));
+                    seq += 1;
+                }
+                if let Some(b0) = hud.radar_btn0.as_ref() {
+                    layers.push((b0.priority, seq, b0.x, b0.y, b0));
+                    seq += 1;
+                }
+            }
+            HudRadarPhase::FadingIn { .. } | HudRadarPhase::Open | HudRadarPhase::FadingOut { .. } => {
+                if let Some(base) = hud.radar_base.as_ref() {
+                    layers.push((base.priority, seq, base.x, base.y, base));
+                    seq += 1;
+                }
+                if let Some(b1) = hud.radar_btn1.as_ref() {
+                    let chosen = if hit(b1) { hud.radar_btn1_f.as_ref().unwrap_or(b1) } else { b1 };
+                    layers.push((chosen.priority, seq, chosen.x, chosen.y, chosen));
+                    seq += 1;
+                }
+                if let Some(b2) = hud.radar_btn2.as_ref() {
+                    let chosen = if hit(b2) { hud.radar_btn2_f.as_ref().unwrap_or(b2) } else { b2 };
+                    layers.push((chosen.priority, seq, chosen.x, chosen.y, chosen));
+                    seq += 1;
+                }
+            }
+            HudRadarPhase::SlidingOut { .. } => {
+                if let (Some(base), Some(px)) = (hud.radar_base.as_ref(), radar.panel_x()) {
+                    layers.push((base.priority, seq, px, base.y, base));
+                    seq += 1;
+                }
+                if let Some(b1) = hud.radar_btn1.as_ref() {
+                    layers.push((b1.priority, seq, b1.x, b1.y, b1));
+                    seq += 1;
+                }
+            }
+        }
+    }
     let aw_slots = scene.aw_slot_count();
     for i in 0..hud.bars.len().min(aw_slots) {
         let t = &hud.bars[i];
@@ -488,7 +540,10 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
     let mut rat_idx = 0usize;
     for (_, _, x, y, t) in layers {
         // 原版 sub_459480 只给控制台底图 pgcbase 与底部细条 pgcbt01 置 SetEffect(1,200ms)。
-        let alpha_num = match console_mode {
+        let alpha_num = if t.name == "pgrbase.t32" {
+            radar_panel_alpha
+        } else {
+            match console_mode {
             super::scene::HudConsoleMode::Collapsed => 255,
             super::scene::HudConsoleMode::Collapsing { .. } | super::scene::HudConsoleMode::Expanding { .. } => {
                 // docs/204：只淡出/淡入控制台项 pgcbase、pgcbt02..07(f)、pgcpad0/1(f/L)；
@@ -509,6 +564,7 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
                     255
                 }
             }
+        }
         };
         // 在第一个 priority 大于 rat priority 的 T32 层之前画 rat（原版同一 CGMan 按 priority 排序：
         // 红 33121/绿 33153 在图标 33024/33026 之上、pguem 33280 之下）。
