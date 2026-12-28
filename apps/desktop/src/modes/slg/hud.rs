@@ -22,10 +22,12 @@
 //! prio33153）真 `fmt_rat::Rat` + 真 T32 解码，`rt_rat_scene::plan_frame` 按关键帧插值后 alpha blit。
 //! **docs/288 新增**：控制台缩放禁用态 `B`（`pgcbt04B` #27 / `pgcbt05B` #26；`sub_43D840`）。
 //! **docs/289 新增**：雷达 `[Radar]` 7 张真 T32 资源（`pgrbase`/`pgrbtn0..2(f)`）与滑入/淡入/淡出/滑出状态机
-//! （`sub_46A860`/`sub_46B120`/`sub_46B530`/`sub_46B720`/`sub_46B980`/`sub_46BA10`/`sub_46BA70`）；
+//! （`sub_46A860`/`sub_46B120`/`sub_46B530`/`sub_46B720`/`sub_46B890`/`sub_46B980`/`sub_46BA10`/`sub_46BA70`/`sub_46BB60`）；
 //! 默认构造态 `visible=false`（对应 `sub_46A860` 的 `a4=0` 隐藏打开）。
+//! **Round 136 新增**：`sub_46BC20` 32 段雷达圆环与单位标记的纯几何/颜色数学（展开缩放、量程裁剪、
+//! 选中闪烁周期、阵营调色板、包围盒三角尺寸限幅、640×480 投影与 127 单位上限）；`D3DPT_*` 实时绘制接线待接入 `render.rs`。
 //! **未接**：手柄平移禁用态 `pgcpad0B`（缺 `ctx+8872`/目标选择柄）、`pgsrc30.rat` 源模式切换、
-//! 雷达 32 段圆环/单位点绘制（`sub_46BC20`）与 `sub_46BB60`/`sub_46B890`（不在当前伪 C 导出内）、
+//! 雷达 `sub_46BC20`/`sub_46CA90` 实时像素绘制接线、
 //! 消息窗 `pgwin/pgfwin` 与文本、动态 UnitStatus（`pguawin/pguaset/pguact` + PrimeObj HP 条）、BossMarker、
 //! 整屏 `pubase.tbm`（MachineInfo）/`pibase.t32`（MapInfo）页、鼠标指针。**不是完整原版 HUD**。
 
@@ -699,7 +701,7 @@ impl HudRadarState {
         }
     }
 
-    /// 返回 `pgrbase` 当前绘制 X 坐标（`None` 表示未打开）。
+        /// 返回 `pgrbase` 当前绘制 X 坐标（`None` 表示未打开）。
     pub(super) fn panel_x(&self) -> Option<i32> {
         match self.phase {
             HudRadarPhase::Collapsed => None,
@@ -727,6 +729,104 @@ impl HudRadarState {
             | HudRadarPhase::FadingOut { .. } => 1.0,
         }
     }
+}
+
+/// `sub_46BC20`（`GA_chs_window.c` L74042–74607）雷达 640×480 投影中心与缩放常量。
+pub(super) const RADAR_CENTER_X: f32 = 581.0;
+pub(super) const RADAR_CENTER_Y: f32 = 98.0;
+pub(super) const RADAR_GRID_RADIUS_X: f32 = 74.0;
+pub(super) const RADAR_UNIT_RADIUS_X: f32 = 68.0;
+pub(super) const RADAR_RADIUS_Y: f32 = 59.0;
+pub(super) const RADAR_RING_SEGMENTS: usize = 32;
+pub(super) const RADAR_RANGE_MIN: f32 = 10_000.0;
+pub(super) const RADAR_RANGE_MAX: f32 = 40_000.0;
+pub(super) const RADAR_MAX_UNITS: usize = 127; // `v95 >= 0x17D`（381 顶点 / 3 顶点每单位）
+pub(super) const RADAR_RING_RGB: u32 = 0x10_0040;
+pub(super) const RADAR_GRID_RGB: u32 = 0x40_00FF;
+pub(super) const RADAR_AXIS_RGB: u32 = 0x00_40FF;
+
+/// `sub_46BC20` L74188–74204 & `sub_46CA90` L74676–74689：两阶段 CRT 展开缩放 `(sx, sy)`。
+/// 稳态（`steady=true`）固定 `(1.0, 1.0)`；过渡态先横向展开至 1，再纵向展开至 1。
+pub(super) fn radar_unfold_scale(alpha: f32, steady: bool) -> (f32, f32) {
+    if steady {
+        return (1.0, 1.0);
+    }
+    let a = alpha.clamp(0.0, 1.0);
+    if a < 0.5 {
+        (a * 2.0, a * 0.25)
+    } else {
+        (1.0, (a - 0.5) * 1.75 + 0.125)
+    }
+}
+
+/// `sub_46BC20` L74217–74227：雷达探测半径 = `clamp(camera_dist * 1.5, 10000, 40000)`。
+pub(super) fn radar_range_from_camera_dist(camera_dist: f32) -> f32 {
+    (camera_dist * 1.5).clamp(RADAR_RANGE_MIN, RADAR_RANGE_MAX)
+}
+
+/// `sub_46BC20` L74426–74439：当前选中单位的 0.75s 双斜率闪烁透明度系数 `0..=1`。
+pub(super) fn radar_blink_alpha(time_s: f32) -> f32 {
+    let t = time_s.rem_euclid(0.75);
+    if t < 0.2 {
+        (t * 5.0).clamp(0.0, 1.0)
+    } else {
+        (1.0 - (t - 0.2) * 1.5).clamp(0.0, 1.0)
+    }
+}
+
+/// `sub_46BC20` L74442–74463：按对象类型高字节高半字节与 `subtype`（`+430`）返回 RGB。
+pub(super) fn radar_faction_rgb(type_hi: u8, subtype: u16) -> Option<u32> {
+    match type_hi & 0xF0 {
+        0x40 if subtype >= 0x1100 => Some(0x00_FF20),
+        0x40 => Some(0x00_E0FF),
+        0x50 => Some(0xFF_0000),
+        0x60 => Some(0xFF_C000),
+        0x70 => Some(0x00_FF20),
+        _ => None,
+    }
+}
+
+/// `sub_46BC20` L74482–74500 / L74596–74601：单位三角标记尺寸等比限幅至 `[1000, 4000]`。
+pub(super) fn radar_clamp_marker_size(bbox_dx: f32, bbox_dz: f32) -> (f32, f32) {
+    let mut w = bbox_dx * 4.0;
+    let mut d = bbox_dz * 4.0;
+    if w > 4000.0 || d > 4000.0 {
+        let s = 4000.0 / w.max(d);
+        w *= s;
+        d *= s;
+    } else if w < 1000.0 || d < 1000.0 {
+        let denom = w.max(d);
+        if denom > 0.0 {
+            let s = 1000.0 / denom;
+            w *= s;
+            d *= s;
+        }
+    }
+    (w, d)
+}
+
+/// `sub_46BC20` L74260–74261 / L74321–74322 / L74380–74381：640×480 雷达面板像素投影。
+pub(super) fn radar_project_to_panel(
+    ndc_x: f32,
+    ndc_y: f32,
+    sx: f32,
+    sy: f32,
+    radius_x: f32,
+) -> (f32, f32) {
+    (
+        RADAR_CENTER_X + ndc_x * sx * radius_x,
+        RADAR_CENTER_Y - ndc_y * sy * RADAR_RADIUS_Y,
+    )
+}
+
+/// 生成 32 段雷达圆环外轮廓点（单位圆，含首尾闭合，共 `RADAR_RING_SEGMENTS + 1` 点）。
+pub(super) fn radar_ring_outline_points(sx: f32, sy: f32) -> Vec<(f32, f32)> {
+    let mut pts = Vec::with_capacity(RADAR_RING_SEGMENTS + 1);
+    for i in 0..=RADAR_RING_SEGMENTS {
+        let ang = (i as f32) * std::f32::consts::TAU / (RADAR_RING_SEGMENTS as f32);
+        pts.push(radar_project_to_panel(ang.cos(), ang.sin(), sx, sy, RADAR_GRID_RADIUS_X));
+    }
+    pts
 }
 
 /// 每槽低燃料/EN 警告等级（docs/185 §2.3 的 `pguem1/pguem2`；子代理核对伪 C
@@ -1229,5 +1329,47 @@ mod tests {
         r.advance(0.11);
         assert_eq!(r.phase, HudRadarPhase::Collapsed);
         assert_eq!(r.panel_x(), None);
+    }
+
+    #[test]
+    fn radar_sub_46bc20_math_matches_ida() {
+        // CRT 两阶段展开曲线（sub_46BC20 L74188-74204）
+        assert_eq!(radar_unfold_scale(0.0, true), (1.0, 1.0));
+        assert_eq!(radar_unfold_scale(0.25, false), (0.5, 0.0625));
+        assert_eq!(radar_unfold_scale(0.5, false), (1.0, 0.125));
+        assert_eq!(radar_unfold_scale(1.0, false), (1.0, 1.0));
+
+        // 探测半径限幅（L74217-74227）
+        assert_eq!(radar_range_from_camera_dist(2000.0), 10_000.0);
+        assert_eq!(radar_range_from_camera_dist(12_000.0), 18_000.0);
+        assert_eq!(radar_range_from_camera_dist(50_000.0), 40_000.0);
+
+        // 选中单位 0.75s 闪烁曲线（L74426-74439）
+        assert!((radar_blink_alpha(0.0) - 0.0).abs() < 1e-5);
+        assert!((radar_blink_alpha(0.1) - 0.5).abs() < 1e-5);
+        assert!((radar_blink_alpha(0.2) - 1.0).abs() < 1e-5);
+        assert!((radar_blink_alpha(0.4) - 0.7).abs() < 1e-5);
+
+        // 阵营调色板（L74442-74463）
+        assert_eq!(radar_faction_rgb(0x40, 0x0100), Some(0x00_E0FF));
+        assert_eq!(radar_faction_rgb(0x40, 0x1100), Some(0x00_FF20));
+        assert_eq!(radar_faction_rgb(0x52, 0), Some(0xFF_0000));
+        assert_eq!(radar_faction_rgb(0x60, 0), Some(0xFF_C000));
+        assert_eq!(radar_faction_rgb(0x70, 0), Some(0x00_FF20));
+        assert_eq!(radar_faction_rgb(0x10, 0), None);
+
+        // 三角标记尺寸等比限幅（L74482-74500）
+        assert_eq!(radar_clamp_marker_size(2000.0, 1000.0), (4000.0, 2000.0));
+        assert_eq!(radar_clamp_marker_size(100.0, 50.0), (1000.0, 500.0));
+        assert_eq!(radar_clamp_marker_size(500.0, 500.0), (2000.0, 2000.0));
+
+        // 32 段圆环投影（L74380-74381）
+        let ring = radar_ring_outline_points(1.0, 1.0);
+        assert_eq!(ring.len(), 33);
+        assert!((ring[0].0 - (581.0 + 74.0)).abs() < 1e-4);
+        assert!((ring[0].1 - 98.0).abs() < 1e-4);
+        assert!((ring[8].0 - 581.0).abs() < 1e-4);
+        assert!((ring[8].1 - (98.0 - 59.0)).abs() < 1e-4);
+        assert_eq!(RADAR_MAX_UNITS, 127);
     }
 }
