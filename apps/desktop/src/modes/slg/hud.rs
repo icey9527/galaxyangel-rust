@@ -452,7 +452,7 @@ pub(super) fn zoom_disabled_flags(cam_dist: f32, is_cam2: bool, target_radius: O
 //   - 淡入 `sub_46B980` L73966-73984 / `sub_46BA10` L73986-74002（alpha = clamp(t*5, 0, 1)）
 //   - 淡出 `sub_46BA70` L74004-74040（ring）/ `sub_46BB60` L162747-162779（alt）（alpha = clamp((0.2-t)*5, 0, 1)）
 //   - 模式切换交叉淡变 `sub_46B890` L162706-162745（0.2s 内交叉插值 ring/alt）
-// 未实现：`sub_46BC20`（L74042-74607）的 32 段圆环与单位点绘制尚未接入。
+// 已实现：`sub_46BC20`（L74042–74607）与 `sub_46CA90`（L74608–74922）的叠加层绘制（Round 137–141）。
 // =========================================================================
 
 pub(super) const RADAR_SLIDE_S: f32 = 0.2;
