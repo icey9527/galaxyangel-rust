@@ -846,6 +846,18 @@ pub(super) fn radar_clamp_marker_size(bbox_dx: f32, bbox_dz: f32) -> (f32, f32) 
     (w, d)
 }
 
+/// `sub_46BC20` L74498–74515：单位局部空间的指示三角形三顶点 `[鼻尖, 右尾, 左尾]`。
+/// 输入 `(w, d)` 为 `radar_clamp_marker_size` 限幅后的尺寸（单位：世界坐标）。
+pub(super) fn radar_marker_triangle_local(w: f32, d: f32) -> [[f32; 3]; 3] {
+    let half_w = w * 0.5;
+    let rear_z = -(d * (1.0 / 3.0));
+    [
+        [0.0, 0.0, d * (2.0 / 3.0)],
+        [half_w, 0.0, rear_z],
+        [-half_w, 0.0, rear_z],
+    ]
+}
+
 /// `sub_46BC20` L74260–74261 / L74321–74322 / L74380–74381：640×480 雷达面板像素投影。
 pub(super) fn radar_project_to_panel(
     ndc_x: f32,
@@ -1441,6 +1453,12 @@ mod tests {
         assert_eq!(radar_clamp_marker_size(2000.0, 1000.0), (4000.0, 2000.0));
         assert_eq!(radar_clamp_marker_size(100.0, 50.0), (1000.0, 500.0));
         assert_eq!(radar_clamp_marker_size(500.0, 500.0), (2000.0, 2000.0));
+
+        // 单位局部空间三角顶点（L74498-74515）
+        let tri = radar_marker_triangle_local(1000.0, 3000.0);
+        assert_eq!(tri[0], [0.0, 0.0, 2000.0]);
+        assert_eq!(tri[1], [500.0, 0.0, -1000.0]);
+        assert_eq!(tri[2], [-500.0, 0.0, -1000.0]);
 
         // 32 段圆环投影（L74380-74381）
         let ring = radar_ring_outline_points(1.0, 1.0);

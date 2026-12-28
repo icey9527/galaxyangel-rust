@@ -114,10 +114,11 @@ fn draw_radar_overlay(
 ) {
     use super::hud::{
         radar_2d_faction_rgb, radar_2d_project_to_panel, radar_2d_sweep_line, radar_blink_alpha,
-        radar_faction_rgb, radar_in_3d_range, radar_project_to_panel, radar_range_from_camera_dist,
+        radar_clamp_marker_size, radar_faction_rgb, radar_in_3d_range,
+        radar_marker_triangle_local, radar_project_to_panel, radar_range_from_camera_dist,
         radar_ring_outline_points, radar_rotate_xz_by_yaw, radar_unfold_scale, HudRadarPhase,
         RADAR_AXIS_RGB, RADAR_CENTER_X, RADAR_CENTER_Y, RADAR_GRID_RADIUS_X, RADAR_GRID_RGB,
-        RADAR_RADIUS_Y, RADAR_RING_RGB, RADAR_UNIT_RADIUS_X,
+        RADAR_RADIUS_Y, RADAR_RING_RGB,
     };
     let steady = matches!(radar.phase, HudRadarPhase::Open);
     if radar.ring_alpha > 0.0 {
@@ -162,18 +163,22 @@ fn draw_radar_overlay(
                 continue;
             }
             let (rx, rz) = radar_rotate_xz_by_yaw(dx, dz, input.camera_yaw);
-            let nx = rx / range;
-            let nz = rz / range;
-            let (px, py) = radar_project_to_panel(nx, nz, sx, sy, RADAR_UNIT_RADIUS_X);
+            // sub_46BC20 L74536/L74561：单位三角与中心点 X 半径均使用 74.0（68.0 仅用于 L74321 线段缓冲）
+            let (px, py) = radar_project_to_panel(rx / range, rz / range, sx, sy, RADAR_GRID_RADIUS_X);
             let blink = if m.selected { radar_blink_alpha(input.time_s) } else { 1.0 };
             let a_unit = (radar.ring_alpha * blink * 255.0).round() as u32;
-            let cx = px.round() as i32;
-            let cy = py.round() as i32;
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    blend_px(c, cx + dx, cy + dy, rgb, a_unit);
-                }
+            let (mw, md) = radar_clamp_marker_size(250.0, 250.0);
+            let tri = radar_marker_triangle_local(mw, md);
+            let mut tv = [(0.0_f32, 0.0_f32); 3];
+            for (i, v) in tri.iter().enumerate() {
+                let (vx, vz) = radar_rotate_xz_by_yaw(dx + v[0], dz + v[2], input.camera_yaw);
+                tv[i] = radar_project_to_panel(vx / range, vz / range, sx, sy, RADAR_GRID_RADIUS_X);
             }
+            draw_line_alpha(c, tv[0], tv[1], rgb, a_unit);
+            draw_line_alpha(c, tv[1], tv[2], rgb, a_unit);
+            draw_line_alpha(c, tv[2], tv[0], rgb, a_unit);
+            // sub_46BC20 L74580–74585：中心点标记（D3DPT_POINTLIST）
+            blend_px(c, px.round() as i32, py.round() as i32, rgb, a_unit);
         }
     }
     if radar.alt_alpha > 0.0 {
