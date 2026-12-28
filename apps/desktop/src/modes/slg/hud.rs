@@ -745,6 +745,11 @@ pub(super) const RADAR_RING_RGB: u32 = 0x10_0040;
 pub(super) const RADAR_GRID_RGB: u32 = 0x40_00FF;
 pub(super) const RADAR_AXIS_RGB: u32 = 0x00_40FF;
 
+/// `sub_46CA90`（`GA_chs_window.c` L74608–74922）2D 俯视小地图常量。
+pub(super) const RADAR_2D_CENTER_X: f32 = 578.0; // `526.0 + 52.0`
+pub(super) const RADAR_2D_CENTER_Y: f32 = 98.0; // `46.0 + 52.0`
+pub(super) const RADAR_2D_HALF_EXTENT: f32 = 52.0;
+
 /// `sub_46BC20` L74188–74204 & `sub_46CA90` L74676–74689：两阶段 CRT 展开缩放 `(sx, sy)`。
 /// 稳态（`steady=true`）固定 `(1.0, 1.0)`；过渡态先横向展开至 1，再纵向展开至 1。
 pub(super) fn radar_unfold_scale(alpha: f32, steady: bool) -> (f32, f32) {
@@ -827,6 +832,44 @@ pub(super) fn radar_ring_outline_points(sx: f32, sy: f32) -> Vec<(f32, f32)> {
         pts.push(radar_project_to_panel(ang.cos(), ang.sin(), sx, sy, RADAR_GRID_RADIUS_X));
     }
     pts
+}
+
+/// `sub_46CA90` L74803–74824：2D 小地图阵营 RGB（与 3D 雷达 `sub_46BC20` 的青/黄/绿略有差异）。
+/// `type_hi & 0xF0 == 0x80` 仅在对象旗标含 `0x100`（`special_flag`）时显示白色。
+pub(super) fn radar_2d_faction_rgb(type_hi: u8, subtype: u16, special_flag: bool) -> Option<u32> {
+    match type_hi & 0xF0 {
+        0x40 if subtype >= 0x1100 => Some(0x00_FF40),
+        0x40 => Some(0x00_80FF),
+        0x50 => Some(0xFF_0000),
+        0x60 => Some(0xFF_FF00),
+        0x70 => Some(0x00_FF40),
+        0x80 if special_flag => Some(0xFF_FFFF),
+        _ => None,
+    }
+}
+
+/// `sub_46CA90` L74705–74713 / L74833–74837：2D 小地图世界坐标 → 640×480 像素投影。
+pub(super) fn radar_2d_project_to_panel(
+    world_x: f32,
+    world_z: f32,
+    map_w: f32,
+    map_h: f32,
+    sx: f32,
+    sy: f32,
+) -> (f32, f32) {
+    let hx = (map_w * 0.5).max(1e-3);
+    let hz = (map_h * 0.5).max(1e-3);
+    (
+        RADAR_2D_CENTER_X + (world_x / hx) * RADAR_2D_HALF_EXTENT * sx,
+        RADAR_2D_CENTER_Y - (world_z / hz) * RADAR_2D_HALF_EXTENT * sy,
+    )
+}
+
+/// `sub_46CA90` L74900–74908：2D 小地图扫描线左右端点（`sweep_y` 为归一化 `this+636`）。
+pub(super) fn radar_2d_sweep_line(sx: f32, sy: f32, sweep_y: f32) -> ((f32, f32), (f32, f32)) {
+    let y = RADAR_2D_CENTER_Y + RADAR_2D_HALF_EXTENT * sy * sweep_y;
+    let dx = RADAR_2D_HALF_EXTENT * sx;
+    ((RADAR_2D_CENTER_X - dx, y), (RADAR_2D_CENTER_X + dx, y))
 }
 
 /// 每槽低燃料/EN 警告等级（docs/185 §2.3 的 `pguem1/pguem2`；子代理核对伪 C
@@ -1371,5 +1414,26 @@ mod tests {
         assert!((ring[8].0 - 581.0).abs() < 1e-4);
         assert!((ring[8].1 - (98.0 - 59.0)).abs() < 1e-4);
         assert_eq!(RADAR_MAX_UNITS, 127);
+    }
+
+    #[test]
+    fn radar_sub_46ca90_math_matches_ida() {
+        // 2D 小地图阵营调色板（sub_46CA90 L74803-74824）
+        assert_eq!(radar_2d_faction_rgb(0x40, 0x0100, false), Some(0x00_80FF));
+        assert_eq!(radar_2d_faction_rgb(0x40, 0x1100, false), Some(0x00_FF40));
+        assert_eq!(radar_2d_faction_rgb(0x50, 0, false), Some(0xFF_0000));
+        assert_eq!(radar_2d_faction_rgb(0x60, 0, false), Some(0xFF_FF00));
+        assert_eq!(radar_2d_faction_rgb(0x70, 0, false), Some(0x00_FF40));
+        assert_eq!(radar_2d_faction_rgb(0x80, 0, false), None);
+        assert_eq!(radar_2d_faction_rgb(0x80, 0, true), Some(0xFF_FFFF));
+
+        // 2D 世界坐标投影（L74705-74713）
+        assert_eq!(radar_2d_project_to_panel(0.0, 0.0, 1000.0, 1000.0, 1.0, 1.0), (578.0, 98.0));
+        assert_eq!(radar_2d_project_to_panel(500.0, 500.0, 1000.0, 1000.0, 1.0, 1.0), (630.0, 46.0));
+        assert_eq!(radar_2d_project_to_panel(-500.0, -500.0, 1000.0, 1000.0, 0.5, 0.5), (552.0, 124.0));
+
+        // 扫描线端点（L74900-74908）
+        assert_eq!(radar_2d_sweep_line(1.0, 1.0, -1.0), ((526.0, 46.0), (630.0, 46.0)));
+        assert_eq!(radar_2d_sweep_line(1.0, 1.0, 0.0), ((526.0, 98.0), (630.0, 98.0)));
     }
 }

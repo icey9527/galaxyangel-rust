@@ -56,6 +56,106 @@ fn fill_rect(c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, rgba: [u8; 4]) {
     }
 }
 
+fn blend_px(c: &mut Canvas, x: i32, y: i32, rgb: u32, alpha: u32) {
+    if alpha == 0 || x < 0 || y < 0 || x >= c.width as i32 || y >= c.height as i32 {
+        return;
+    }
+    let sa = alpha.min(255);
+    let inv = 255 - sa;
+    let di = ((y as u32 * c.width + x as u32) * 4) as usize;
+    if di + 4 > c.pixels.len() {
+        return;
+    }
+    let sr = (rgb >> 16) & 0xFF;
+    let sg = (rgb >> 8) & 0xFF;
+    let sb = rgb & 0xFF;
+    c.pixels[di] = ((sr * sa + 127) / 255 + (u32::from(c.pixels[di]) * inv + 127) / 255).min(255) as u8;
+    c.pixels[di + 1] = ((sg * sa + 127) / 255 + (u32::from(c.pixels[di + 1]) * inv + 127) / 255).min(255) as u8;
+    c.pixels[di + 2] = ((sb * sa + 127) / 255 + (u32::from(c.pixels[di + 2]) * inv + 127) / 255).min(255) as u8;
+    c.pixels[di + 3] = (sa + (u32::from(c.pixels[di + 3]) * inv + 127) / 255).min(255) as u8;
+}
+
+fn draw_line_alpha(c: &mut Canvas, p0: (f32, f32), p1: (f32, f32), rgb: u32, alpha: u32) {
+    if alpha == 0 {
+        return;
+    }
+    let mut x0 = p0.0.round() as i32;
+    let mut y0 = p0.1.round() as i32;
+    let x1 = p1.0.round() as i32;
+    let y1 = p1.1.round() as i32;
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    loop {
+        blend_px(c, x0, y0, rgb, alpha);
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+/// 绘制 `sub_46BC20`（3D 圆环与坐标轴）及 `sub_46CA90`（2D 俯视外框）线框叠加层。
+/// 仅在 `radar.visible == true` 且非 `Collapsed` / 滑入滑出态时调用。
+fn draw_radar_overlay(c: &mut Canvas, radar: &super::hud::HudRadarState) {
+    use super::hud::{
+        radar_2d_project_to_panel, radar_ring_outline_points, radar_unfold_scale, HudRadarPhase,
+        RADAR_AXIS_RGB, RADAR_CENTER_X, RADAR_CENTER_Y, RADAR_GRID_RADIUS_X, RADAR_GRID_RGB,
+        RADAR_RADIUS_Y, RADAR_RING_RGB,
+    };
+    let steady = matches!(radar.phase, HudRadarPhase::Open);
+    if radar.ring_alpha > 0.0 {
+        let (sx, sy) = radar_unfold_scale(radar.ring_alpha, steady);
+        let a_ring = (radar.ring_alpha * 160.0).round() as u32;
+        let a_axis = (radar.ring_alpha * 192.0).round() as u32;
+        let pts = radar_ring_outline_points(sx, sy);
+        for w in pts.windows(2) {
+            draw_line_alpha(c, w[0], w[1], RADAR_GRID_RGB, a_ring);
+        }
+        // 内环半半径参考圈（增强可读性）
+        for w in radar_ring_outline_points(sx * 0.5, sy * 0.5).windows(2) {
+            draw_line_alpha(c, w[0], w[1], RADAR_RING_RGB, a_ring);
+        }
+        // 十字基准轴（sub_46BC20 `0x0040FF`）
+        draw_line_alpha(
+            c,
+            (RADAR_CENTER_X - RADAR_GRID_RADIUS_X * sx, RADAR_CENTER_Y),
+            (RADAR_CENTER_X + RADAR_GRID_RADIUS_X * sx, RADAR_CENTER_Y),
+            RADAR_AXIS_RGB,
+            a_axis,
+        );
+        draw_line_alpha(
+            c,
+            (RADAR_CENTER_X, RADAR_CENTER_Y - RADAR_RADIUS_Y * sy),
+            (RADAR_CENTER_X, RADAR_CENTER_Y + RADAR_RADIUS_Y * sy),
+            RADAR_AXIS_RGB,
+            a_axis,
+        );
+    }
+    if radar.alt_alpha > 0.0 {
+        let (sx, sy) = radar_unfold_scale(radar.alt_alpha, steady);
+        let a_2d = (radar.alt_alpha * 192.0).round() as u32;
+        let tl = radar_2d_project_to_panel(-1.0, 1.0, 2.0, 2.0, sx, sy);
+        let tr = radar_2d_project_to_panel(1.0, 1.0, 2.0, 2.0, sx, sy);
+        let br = radar_2d_project_to_panel(1.0, -1.0, 2.0, 2.0, sx, sy);
+        let bl = radar_2d_project_to_panel(-1.0, -1.0, 2.0, 2.0, sx, sy);
+        draw_line_alpha(c, tl, tr, RADAR_GRID_RGB, a_2d);
+        draw_line_alpha(c, tr, br, RADAR_GRID_RGB, a_2d);
+        draw_line_alpha(c, br, bl, RADAR_GRID_RGB, a_2d);
+        draw_line_alpha(c, bl, tl, RADAR_GRID_RGB, a_2d);
+    }
+}
+
 fn text_width(font: &SystemFont, text: &str) -> i32 {
     text.chars()
         .map(|ch| font.advance(ch).round().max(1.0) as i32)
@@ -582,6 +682,20 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
         let (_, _, rat, q) = &rat_layers[rat_idx];
         blit_rat_quad(&mut c, rat, q);
         rat_idx += 1;
+    }
+
+    // docs/289：雷达线框叠加层（sub_46BC20 3D 圆环与坐标轴 / sub_46CA90 2D 俯视框）。
+    // 默认 `radar.visible == false`，不影响既有 10 条 `slg_hud_selftest` PNG 哈希。
+    if radar.visible
+        && matches!(
+            radar.phase,
+            super::hud::HudRadarPhase::FadingIn { .. }
+                | super::hud::HudRadarPhase::Open
+                | super::hud::HudRadarPhase::SwitchingMode { .. }
+                | super::hud::HudRadarPhase::FadingOut { .. }
+        )
+    {
+        draw_radar_overlay(&mut c, &radar);
     }
 
     // docs/205：ShortCut 左列 PrimeObj 细条（sub_46FBC0 L76650-76831；不是 T32）。
