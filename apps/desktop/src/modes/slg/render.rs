@@ -357,6 +357,7 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
         hud.hover
             .iter()
             .chain(hud.pad_pressed.iter())
+            .chain(hud.disabled.iter())
             .chain(hud.bar_expanded_f.iter())
             .chain(hud.bar_collapsed_f.iter())
             .chain(hud.icons_mid_f.iter())
@@ -375,10 +376,15 @@ pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_bo
             seq += 1;
         }
     } else {
+        let (zoom_in_disabled, zoom_out_disabled) = scene.hud_zoom_disabled();
         for t in &hud.console {
             let stem = t.name.strip_suffix(".t32").unwrap_or(&t.name);
+            let is_disabled =
+                (stem == "pgcbt04" && zoom_in_disabled) || (stem == "pgcbt05" && zoom_out_disabled);
             let pressed = (stem == "pgcpad1" && pad_drag == Some(true)) || (stem == "pgcpad0" && pad_drag == Some(false));
-            let chosen = if pressed {
+            let chosen = if is_disabled {
+                state_tex(t, "B").unwrap_or(t)
+            } else if pressed {
                 state_tex(t, "L").unwrap_or(t)
             } else if hit(t) {
                 state_tex(t, "f").unwrap_or(t)

@@ -16554,6 +16554,17 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
         self.last_code.is_some() || self.finished
     }
 
+    /// docs/288：控制台缩放按钮 `pgcbt04B`（拉近禁用）/ `pgcbt05B`（拉远禁用）状态。
+    /// 未绑定目标选择柄时，`target_radius` 传 `None` 使用原版回退半径 `40.0`。
+    pub(super) fn hud_zoom_disabled(&self) -> (bool, bool) {
+        let Some(r3d) = self.real3d.as_ref() else {
+            return (false, false);
+        };
+        let (_, _, dist, _) = r3d.camera_pose();
+        let is_cam2 = r3d.camera_is_cam2();
+        super::hud::zoom_disabled_flags(dist, is_cam2, None)
+    }
+
     pub fn ef_total(&self) -> usize {
         self.ef_total
     }

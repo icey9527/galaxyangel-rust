@@ -20,7 +20,8 @@
 //! **docs/206/207 新增**：控制台 `pgcbt02/02f` 相机按钮点击 → `sub_42DA20` cam1↔cam2（复用 C 键）。
 //! **docs/208 新增**：`pgured0..5.rat`（低血红色闪烁方块，prio33121）与 `pgumax1..5.rat`（满 SP 绿色方块，
 //! prio33153）真 `fmt_rat::Rat` + 真 T32 解码，`rt_rat_scene::plan_frame` 按关键帧插值后 alpha blit。
-//! **未接**：`B` 禁用态（`pgcbt04B/05B/pgcpad0B`）、`pgsrc30.rat` 源模式切换、雷达 `pgrbase` 滑入/按钮、消息窗 `pgwin/pgfwin`
+//! **docs/288 新增**：控制台缩放禁用态 `B`（`pgcbt04B` #27 / `pgcbt05B` #26；`sub_43D840`）。
+//! **未接**：手柄平移禁用态 `pgcpad0B`（缺 `ctx+8872`/目标选择柄）、`pgsrc30.rat` 源模式切换、雷达 `pgrbase` 滑入/按钮、消息窗 `pgwin/pgfwin`
 //! 与文本、动态 UnitStatus（`pguawin/pguaset/pguact` + PrimeObj HP 条）、BossMarker、整屏
 //! `pubase.tbm`（MachineInfo）/`pibase.t32`（MapInfo）页、鼠标指针。**不是完整原版 HUD**。
 
@@ -47,6 +48,9 @@ pub(super) struct SlgHud {
     pub hover: Vec<HudTex>,
     /// 手柄按下/拖动常亮态 `L`（priority 33025，同尺寸同坐标）：`pgcpad0L`、`pgcpad1L`。
     pub pad_pressed: Vec<HudTex>,
+    /// 控制台缩放禁用态 `B`（priority 33024，同尺寸同坐标）：`pgcbt04B` (#27)、`pgcbt05B` (#26)。
+    /// `pgcpad0B` 依赖未接入的 `ctx+8872`/目标选择柄，暂未加载。
+    pub disabled: Vec<HudTex>,
     /// docs/204：展开底条悬停 `pgcbt01f`（Console #6，204×7@(218,473) prio33026）。
     pub bar_expanded_f: Option<HudTex>,
     /// docs/204：折叠底条 `pgcbt00`（Console #3，206×8@(217,472) prio33024）与悬停 `pgcbt00f`（#4，prio33026）。
@@ -209,6 +213,16 @@ impl SlgHud {
                 Err(e) => warnings.push(format!("{label}：{e}")),
             }
         }
+        // docs/288：控制台缩放禁用态 B（docs/185 §2.1 / docs/203 §3：Console #26 pgcbt05B、#27 pgcbt04B）。
+        let mut disabled: Vec<HudTex> = Vec::new();
+        let disabled_specs: [(u32, &str); 2] = [(27, "pgcbt04B"), (26, "pgcbt05B")];
+        for (key, label) in disabled_specs {
+            match load_tex(assets, &table, "Console", key) {
+                Ok(Some(t)) => disabled.push(t),
+                Ok(None) => warnings.push(format!("SLGF_32 [Console] #{key} 缺失（{label} 禁用态）")),
+                Err(e) => warnings.push(format!("{label}：{e}")),
+            }
+        }
         // docs/204：底部细条两种状态的真 T32（展开悬停 pgcbt01f / 折叠 pgcbt00 + 00f）。
         let mut load_console_opt = |key: u32, label: &str| -> Option<HudTex> {
             match load_tex(assets, &table, "Console", key) {
@@ -319,20 +333,22 @@ impl SlgHud {
         }
 
         let info = format!(
-            "真实 HUD（SLGF_32 首帧确定项，docs/185 §2.7 的 1–5 + docs/187..208 交互/动态项）已载入：控制台 {} 张（pgcbase/pgcbt01..07/pgcpad0/1）+ pgtbase {} + pgtime {} 张 + 快捷槽条 {} + 图标 {} + 焦点 f {} 张（pgcbt02..07f/pgcpad0f/1f/pgubt1..6_0f）+ 手柄按下 L {} 张（pgcpad0L/1L）；已接底条折叠 pgcbt00/00f/01f、pguem/pgusel、PrimeObj 三色细条、pgured/pgumax 真 .rat 闪烁层（6+5）、pgcbt02 相机点击；未接 B 禁用态、pgsrc30.rat、雷达/消息窗/动态 UnitStatus、pgcbt03..07 其余按钮动作、整屏 pubase/pibase（不是完整原版 HUD）",
+            "真实 HUD（SLGF_32 首帧确定项，docs/185 §2.7 的 1–5 + docs/187..208/288 交互/动态项）已载入：控制台 {} 张（pgcbase/pgcbt01..07/pgcpad0/1）+ pgtbase {} + pgtime {} 张 + 快捷槽条 {} + 图标 {} + 焦点 f {} 张（pgcbt02..07f/pgcpad0f/1f/pgubt1..6_0f）+ 手柄按下 L {} 张（pgcpad0L/1L）+ 缩放禁用 B {} 张（pgcbt04B/05B）；已接底条折叠 pgcbt00/00f/01f、pguem/pgusel、PrimeObj 三色细条、pgured/pgumax 真 .rat 闪烁层（6+5）、pgcbt02 相机点击；未接 pgcpad0B、pgsrc30.rat、雷达/消息窗/动态 UnitStatus、pgcbt03..07 其余按钮动作、整屏 pubase/pibase（不是完整原版 HUD）",
             console.len(),
             usize::from(time_base.is_some()),
             digits.iter().filter(|d| d.is_some()).count(),
             bars.len(),
             icons.len(),
             hover.len(),
-            pad_pressed.len()
+            pad_pressed.len(),
+            disabled.len()
         );
 
         Ok(Self {
             console,
             hover,
             pad_pressed,
+            disabled,
             bar_expanded_f,
             bar_collapsed,
             bar_collapsed_f,
@@ -354,6 +370,19 @@ impl SlgHud {
             info,
         })
     }
+}
+
+/// docs/288：控制台缩放按钮禁用条件（docs/203 §3 / 伪 C `sub_43D840` L44682/L64387/L64438）。
+/// 返回 `(pgcbt04B 拉近禁用, pgcbt05B 拉远禁用)`：
+/// - `pgcbt04B`：`(is_cam2 ? 30000.1 : 3.1 * R) > cam_dist`（`R` 无效/缺失时取原版回退 `40.0`）；
+/// - `pgcbt05B`：`cam_dist > 129999.0`。
+pub(super) fn zoom_disabled_flags(cam_dist: f32, is_cam2: bool, target_radius: Option<f32>) -> (bool, bool) {
+    if !cam_dist.is_finite() {
+        return (false, false);
+    }
+    let r = target_radius.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(40.0);
+    let zoom_in_limit = if is_cam2 { 30000.1 } else { 3.1 * r };
+    (zoom_in_limit > cam_dist, cam_dist > 129999.0)
 }
 
 /// 每槽低燃料/EN 警告等级（docs/185 §2.3 的 `pguem1/pguem2`；子代理核对伪 C
@@ -732,5 +761,32 @@ mod tests {
         assert_eq!(g49.alpha, 255, "pgumax t42 后无 50 键，末键保持 FF");
         assert_eq!((g49.dest.w, g49.dest.h), (22, 22), "pgumax stretch100 恒定");
         assert!(green.plan_quad(50).is_none(), "t50 回到 t0 alpha0");
+    }
+
+    #[test]
+    fn zoom_disabled_flags_match_sub_43d840_thresholds() {
+        // cam1 默认无效半径回退 40.0 → 阈值 3.1 * 40.0 = 124.0
+        assert_eq!(zoom_disabled_flags(123.9, false, None), (true, false));
+        assert_eq!(zoom_disabled_flags(124.0, false, None), (false, false));
+        // cam1 传入有效目标半径 R=100 → 阈值 310.0
+        assert_eq!(zoom_disabled_flags(309.9, false, Some(100.0)), (true, false));
+        assert_eq!(zoom_disabled_flags(310.0, false, Some(100.0)), (false, false));
+        // cam2 固定阈值 30000.1（忽略 R）
+        assert_eq!(zoom_disabled_flags(30000.0, true, Some(100.0)), (true, false));
+        assert_eq!(zoom_disabled_flags(30000.1, true, Some(100.0)), (false, false));
+        // pgcbt05B：> 129999.0
+        assert_eq!(zoom_disabled_flags(129999.0, false, None), (false, false));
+        assert_eq!(zoom_disabled_flags(129999.5, false, None), (false, true));
+        assert_eq!(zoom_disabled_flags(130000.0, true, None), (false, true));
+        // 非有限距离不禁用
+        assert_eq!(zoom_disabled_flags(f32::NAN, false, None), (false, false));
+    }
+
+    #[test]
+    fn console_zoom_disabled_textures_load_from_slgf32() {
+        let assets = Assets::open_default().expect("Assets::open_default");
+        let hud = SlgHud::load(&assets).expect("SlgHud::load");
+        assert!(hud.disabled.iter().any(|t| t.name == "pgcbt04B.t32"), "应载入 pgcbt04B.t32");
+        assert!(hud.disabled.iter().any(|t| t.name == "pgcbt05B.t32"), "应载入 pgcbt05B.t32");
     }
 }
