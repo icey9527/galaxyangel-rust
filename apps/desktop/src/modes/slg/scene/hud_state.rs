@@ -56,11 +56,11 @@ impl SlgScene {
     /// 组装 `sub_46BC20` / `sub_46CA90` 雷达实时绘制输入（存活单位上限 127）。
     pub(in crate::modes::slg) fn radar_overlay_input(&self) -> crate::modes::slg::hud::RadarOverlayInput {
         use crate::modes::slg::hud::{RadarOverlayInput, RadarUnitMarker, RADAR_MAX_UNITS};
-        let (camera_yaw, _camera_pitch, camera_dist, camera_target) = self
+        let (camera_yaw, camera_pitch, camera_dist, camera_target) = self
             .real3d
             .as_ref()
             .map(|r| r.camera_pose())
-            .unwrap_or((0.0, 0.0, 10_000.0, [0.0, 0.0, 0.0]));
+            .unwrap_or((0.0, std::f32::consts::FRAC_PI_2, 10_000.0, [0.0, 0.0, 0.0]));
         let mut max_abs_x = 10_000.0_f32;
         let mut max_abs_z = 10_000.0_f32;
         let mut markers = Vec::new();
@@ -79,6 +79,7 @@ impl SlgScene {
         let sweep_y = (time_s * 0.5).rem_euclid(2.0) - 1.0;
         RadarOverlayInput {
             camera_yaw,
+            camera_pitch,
             camera_target,
             camera_dist,
             map_half_w: max_abs_x,

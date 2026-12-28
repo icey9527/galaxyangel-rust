@@ -764,6 +764,7 @@ pub(super) struct RadarUnitMarker {
 #[derive(Clone, Debug)]
 pub(super) struct RadarOverlayInput {
     pub camera_yaw: f32,
+    pub camera_pitch: f32,
     pub camera_target: [f32; 3],
     pub camera_dist: f32,
     pub map_half_w: f32,
@@ -777,6 +778,35 @@ pub(super) struct RadarOverlayInput {
 pub(super) fn radar_rotate_xz_by_yaw(dx: f32, dz: f32, yaw_rad: f32) -> (f32, f32) {
     let (s, c) = yaw_rad.sin_cos();
     (dx * c - dz * s, dx * s + dz * c)
+}
+
+/// 按相机航向 `yaw_rad` 与俯仰 `pitch_rad` 将相对世界坐标 `(dx, dy, dz)` 投影到雷达视图平面 `(vx, vy)`
+/// （对应 `sub_46BC20` L74229–74242 去平移视图矩阵变换；基向量与 `docs/182 §4.1` `forward_from_ypr` 一致）。
+pub(super) fn radar_project_3d_view(
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    yaw_rad: f32,
+    pitch_rad: f32,
+) -> (f32, f32) {
+    let (rx, rz) = radar_rotate_xz_by_yaw(dx, dz, yaw_rad);
+    let (sp, cp) = pitch_rad.sin_cos();
+    (rx, dy * cp + rz * sp)
+}
+
+/// 生成受相机俯仰倾角 `pitch_rad` 影响的 32 段 3D 雷达圆环轮廓点。
+pub(super) fn radar_ring_outline_points_3d(
+    sx: f32,
+    sy: f32,
+    pitch_rad: f32,
+) -> Vec<(f32, f32)> {
+    let mut pts = Vec::with_capacity(RADAR_RING_SEGMENTS + 1);
+    for i in 0..=RADAR_RING_SEGMENTS {
+        let ang = (i as f32) * std::f32::consts::TAU / (RADAR_RING_SEGMENTS as f32);
+        let (vx, vy) = radar_project_3d_view(ang.cos(), 0.0, ang.sin(), 0.0, pitch_rad);
+        pts.push(radar_project_to_panel(vx, vy, sx, sy, RADAR_GRID_RADIUS_X));
+    }
+    pts
 }
 
 /// `sub_46BC20` L74412–74415：3D 雷达球面探测范围判断 `sqrt(dx² + dy² + dz²) < range`。
@@ -1527,5 +1557,13 @@ mod tests {
         assert!((rx0 - 1.0).abs() < 1e-5 && rz0.abs() < 1e-5);
         let (rx90, rz90) = radar_rotate_xz_by_yaw(1.0, 0.0, std::f32::consts::FRAC_PI_2);
         assert!(rx90.abs() < 1e-5 && (rz90 - 1.0).abs() < 1e-5);
+
+        // 相机俯仰倾角投影（Round 144：pitch=0 看水平，pitch=π/2 正俯视）
+        let (vx_h, vy_h) = radar_project_3d_view(0.0, 5.0, 10.0, 0.0, 0.0);
+        assert!(vx_h.abs() < 1e-5 && (vy_h - 5.0).abs() < 1e-5);
+        let (vx_top, vy_top) = radar_project_3d_view(0.0, 5.0, 10.0, 0.0, std::f32::consts::FRAC_PI_2);
+        assert!(vx_top.abs() < 1e-5 && (vy_top - 10.0).abs() < 1e-5);
+        let ring_flat = radar_ring_outline_points_3d(1.0, 1.0, 0.0);
+        assert!((ring_flat[8].1 - 98.0).abs() < 1e-4, "pitch=0 时圆环压扁到中心线 Y=98");
     }
 }

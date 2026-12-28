@@ -115,8 +115,8 @@ fn draw_radar_overlay(
     use super::hud::{
         radar_2d_faction_rgb, radar_2d_project_to_panel, radar_2d_sweep_line, radar_blink_alpha,
         radar_clamp_marker_size, radar_faction_rgb, radar_in_3d_range,
-        radar_marker_triangle_local, radar_project_to_panel, radar_range_from_camera_dist,
-        radar_ring_outline_points, radar_rotate_xz_by_yaw, radar_transform_vec3_3x3,
+        radar_marker_triangle_local, radar_project_3d_view, radar_project_to_panel,
+        radar_range_from_camera_dist, radar_ring_outline_points_3d, radar_transform_vec3_3x3,
         radar_unfold_scale, HudRadarPhase, RADAR_AXIS_RGB, RADAR_CENTER_X, RADAR_CENTER_Y,
         RADAR_GRID_RADIUS_X, RADAR_GRID_RGB, RADAR_RADIUS_Y, RADAR_RING_RGB,
     };
@@ -125,14 +125,15 @@ fn draw_radar_overlay(
         let (sx, sy) = radar_unfold_scale(radar.ring_alpha, steady);
         let a_ring = (radar.ring_alpha * 160.0).round() as u32;
         let a_axis = (radar.ring_alpha * 192.0).round() as u32;
-        let pts = radar_ring_outline_points(sx, sy);
+        let pts = radar_ring_outline_points_3d(sx, sy, input.camera_pitch);
         for w in pts.windows(2) {
             draw_line_alpha(c, w[0], w[1], RADAR_GRID_RGB, a_ring);
         }
         // 内环半半径参考圈（增强可读性）
-        for w in radar_ring_outline_points(sx * 0.5, sy * 0.5).windows(2) {
+        for w in radar_ring_outline_points_3d(sx * 0.5, sy * 0.5, input.camera_pitch).windows(2) {
             draw_line_alpha(c, w[0], w[1], RADAR_RING_RGB, a_ring);
         }
+        let sy_tilt = input.camera_pitch.sin().abs();
         // 十字基准轴（sub_46BC20 `0x0040FF`）
         draw_line_alpha(
             c,
@@ -143,8 +144,8 @@ fn draw_radar_overlay(
         );
         draw_line_alpha(
             c,
-            (RADAR_CENTER_X, RADAR_CENTER_Y - RADAR_RADIUS_Y * sy),
-            (RADAR_CENTER_X, RADAR_CENTER_Y + RADAR_RADIUS_Y * sy),
+            (RADAR_CENTER_X, RADAR_CENTER_Y - RADAR_RADIUS_Y * sy * sy_tilt),
+            (RADAR_CENTER_X, RADAR_CENTER_Y + RADAR_RADIUS_Y * sy * sy_tilt),
             RADAR_AXIS_RGB,
             a_axis,
         );
@@ -162,9 +163,10 @@ fn draw_radar_overlay(
             if !radar_in_3d_range(dx, dy, dz, range) {
                 continue;
             }
-            let (rx, rz) = radar_rotate_xz_by_yaw(dx, dz, input.camera_yaw);
+            let (rx, ry) =
+                radar_project_3d_view(dx, dy, dz, input.camera_yaw, input.camera_pitch);
             // sub_46BC20 L74536/L74561：单位三角与中心点 X 半径均使用 74.0（68.0 仅用于 L74321 线段缓冲）
-            let (px, py) = radar_project_to_panel(rx / range, rz / range, sx, sy, RADAR_GRID_RADIUS_X);
+            let (px, py) = radar_project_to_panel(rx / range, ry / range, sx, sy, RADAR_GRID_RADIUS_X);
             let blink = if m.selected { radar_blink_alpha(input.time_s) } else { 1.0 };
             let a_unit = (radar.ring_alpha * blink * 255.0).round() as u32;
             let (mw, md) = radar_clamp_marker_size(250.0, 250.0);
@@ -172,8 +174,14 @@ fn draw_radar_overlay(
             let mut tv = [(0.0_f32, 0.0_f32); 3];
             for (i, v) in tri.iter().enumerate() {
                 let rv = radar_transform_vec3_3x3(*v, &m.matrix);
-                let (vx, vz) = radar_rotate_xz_by_yaw(dx + rv[0], dz + rv[2], input.camera_yaw);
-                tv[i] = radar_project_to_panel(vx / range, vz / range, sx, sy, RADAR_GRID_RADIUS_X);
+                let (vx, vy) = radar_project_3d_view(
+                    dx + rv[0],
+                    dy + rv[1],
+                    dz + rv[2],
+                    input.camera_yaw,
+                    input.camera_pitch,
+                );
+                tv[i] = radar_project_to_panel(vx / range, vy / range, sx, sy, RADAR_GRID_RADIUS_X);
             }
             draw_line_alpha(c, tv[0], tv[1], rgb, a_unit);
             draw_line_alpha(c, tv[1], tv[2], rgb, a_unit);
