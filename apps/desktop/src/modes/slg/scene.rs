@@ -15936,7 +15936,7 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
     }
 
     fn sprites_with_sink_mode<S: SlgTextureSink>(&mut self, sink: &mut S, overlay3d: bool) -> Vec<SpriteDraw> {
-        let signature = format!("{}|{}", if overlay3d { "3d" } else { "2d" }, self.display_signature());
+        let signature = format!("{}|{}", if overlay3d { "3d" } else { "2d" }, self.display_signature(overlay3d));
         if self.texture.is_none() || self.tex_sig != signature {
             self.ensure_fonts();
             let canvas = if overlay3d {
@@ -16484,6 +16484,12 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
         self.texture
     }
 
+    /// 雷达 P0 回归：直接观察画布缓存签名（overlay 与 2D 两路）。
+    #[cfg(test)]
+    pub(crate) fn display_signature_for_test(&self, overlay3d: bool) -> String {
+        self.display_signature(overlay3d)
+    }
+
     // ---- 内部：日志 / 字体 / 画面签名 ----
 
     fn push_log(&mut self, line: impl Into<String>) {
@@ -16515,7 +16521,7 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
     }
 
     /// 画面需要重绘的签名：任何会影响显示的状态变化都改变它（避免每帧重光栅化）。
-    fn display_signature(&self) -> String {
+    fn display_signature(&self, overlay3d: bool) -> String {
         let mut s = String::with_capacity(768);
         let _ = write!(
             s,
@@ -16557,6 +16563,153 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                 ";w670={hp}/{max_hp}:{fired}:{hits}:{:?}:{:?}:{}",
                 last_dmg, last_frame, killed as u8
             );
+        }
+        if overlay3d {
+            // 雷达 P0（审计 2026-12-29 §5.1）：等待指令 / preview 冻结时 tick() 在
+            // frame += 1 之前 return，但 HUD 淡入、控制台折叠、雷达状态机与 .rat
+            // 时钟仍在推进，鼠标悬停 / 相机也可变。旧签名不含这些状态 → 点击展开
+            // 雷达后画布缓存命中旧签名，滑入/淡入/扫描线动画冻结在第一帧。
+            // 这里把 build_overlay/build_real_hud 实际读取的动画与交互状态量化后
+            // 纳入签名（2D 占位路径不画真实 HUD，签名保持原样不增重绘）。
+            let q255 = |a: f32| (a.clamp(0.0, 1.0) * 255.0).round() as i64;
+            let console = match self.hud_console_mode {
+                HudConsoleMode::Open => "open".to_string(),
+                HudConsoleMode::Collapsed => "collapsed".to_string(),
+                HudConsoleMode::Collapsing { elapsed_ms } => {
+                    format!("collapsing:{}", elapsed_ms.round() as i64)
+                }
+                HudConsoleMode::Expanding { elapsed_ms } => {
+                    format!("expanding:{}", elapsed_ms.round() as i64)
+                }
+            };
+            let mouse = self.hud_mouse().map_or_else(
+                || "-".to_string(),
+                |[x, y]| format!("{},{}", x.floor() as i64, y.floor() as i64),
+            );
+            let (zoom_in_dis, zoom_out_dis) = self.hud_zoom_disabled();
+            let bars = self.aw_slot_bars();
+            // .rat 时钟只在确有红/绿闪烁层可见时进签名（render.rs 同门控），
+            // 否则静态等待画面每帧重光栅化、缓存失效。frame=50 循环取模。
+            let rat_visible = bars.iter().enumerate().any(|(slot, b)| {
+                let (red, green) =
+                    super::hud::rat_visibility(slot, b.hp, b.max_hp, b.sp);
+                red || green
+            });
+            let _ = write!(
+                s,
+                ";hudfade={};console={}:{};rat={};mouse={};pad={:?};zoomdis={}{}",
+                q255(self.hud_fade_alpha()),
+                console,
+                q255(self.hud_console_items_alpha()),
+                if rat_visible {
+                    self.hud_rat_tick() % 50
+                } else {
+                    u32::MAX
+                },
+                mouse,
+                self.cam_drag_pad(),
+                zoom_in_dis as u8,
+                zoom_out_dis as u8
+            );
+            for b in &bars {
+                let _ = write!(
+                    s,
+                    ";bar={}/{}/{}/{}/{}/{}/{}/{}",
+                    b.hp, b.max_hp, b.halo_hp, b.fuel, b.max_fuel, b.halo_fuel, b.sp,
+                    b.halo_sp
+                );
+            }
+            let radar = self.hud_radar;
+            use super::hud::HudRadarPhase;
+            let phase = match radar.phase {
+                HudRadarPhase::Collapsed => "collapsed".to_string(),
+                HudRadarPhase::Open => "open".to_string(),
+                HudRadarPhase::SlidingIn { elapsed_s, last_x } => {
+                    format!(
+                        "slidein:{}:{}",
+                        (elapsed_s * 1000.0).round() as i64,
+                        last_x as i64
+                    )
+                }
+                HudRadarPhase::FadingIn { elapsed_s } => {
+                    format!("fadein:{}", (elapsed_s * 1000.0).round() as i64)
+                }
+                HudRadarPhase::SwitchingMode { elapsed_s } => {
+                    format!("switch:{}", (elapsed_s * 1000.0).round() as i64)
+                }
+                HudRadarPhase::FadingOut { elapsed_s } => {
+                    format!("fadeout:{}", (elapsed_s * 1000.0).round() as i64)
+                }
+                HudRadarPhase::SlidingOut { elapsed_s, last_x } => {
+                    format!(
+                        "slideout:{}:{}",
+                        (elapsed_s * 1000.0).round() as i64,
+                        last_x as i64
+                    )
+                }
+            };
+            let _ = write!(
+                s,
+                ";radar={}:{}:{}:{}:{}:{}",
+                radar.visible as u8,
+                phase,
+                radar.alt_mode as u8,
+                q255(radar.panel_alpha()),
+                q255(radar.ring_alpha),
+                q255(radar.alt_alpha)
+            );
+            // 雷达线框实际绘制时（visible 且非收起/滑动态，见 render.rs 门控）：
+            // 扫描线/选中闪烁由 .rat 时钟驱动（已含 rat=），标记位置由相机姿态与
+            // 单位 pos/matrix 决定 —— 等待期相机可动、单位静止，两者都必须进签名。
+            // 用 FNV-1a 哈希量化值，避免签名随单位数膨胀。
+            if radar.visible
+                && !matches!(
+                    radar.phase,
+                    HudRadarPhase::Collapsed
+                        | HudRadarPhase::SlidingIn { .. }
+                        | HudRadarPhase::SlidingOut { .. }
+                )
+            {
+                let input = self.radar_overlay_input();
+                let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                let mut mix = |v: i64| {
+                    for byte in v.to_le_bytes() {
+                        hash ^= u64::from(byte);
+                        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                };
+                // 扫描线周期 4s、选中闪烁 0.75s，与 .rat 的 50 tick 周期不同步，
+                // 必须直接量化 sweep/blink 相位，不能靠 rat= 代替。
+                mix((input.sweep_y * 10_000.0).round() as i64);
+                mix(i64::from(
+                    (super::hud::radar_blink_alpha(input.time_s).clamp(0.0, 1.0) * 255.0)
+                        .round() as i64,
+                ));
+                for v in [
+                    input.camera_yaw,
+                    input.camera_pitch,
+                    input.camera_dist,
+                    input.camera_target[0],
+                    input.camera_target[1],
+                    input.camera_target[2],
+                    input.map_half_w,
+                    input.map_half_h,
+                ] {
+                    mix((v * 10_000.0).round() as i64);
+                }
+                for m in &input.markers {
+                    mix(i64::from(m.type_hi));
+                    mix(i64::from(m.subtype));
+                    mix(m.selected as i64);
+                    for v in m.pos {
+                        mix(v.round() as i64);
+                    }
+                    for v in m.matrix {
+                        mix((v * 10_000.0).round() as i64);
+                    }
+                }
+                let _ = write!(s, ";radarview={hash:016x}");
+            }
         }
         for u in &self.units {
             let _ = write!(

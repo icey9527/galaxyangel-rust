@@ -1829,6 +1829,74 @@ fn hud_console_bottom_bar_click_collapses_fades_then_expands_without_issuing_att
 }
 
 #[test]
+fn overlay_signature_tracks_hud_animation_while_awaiting_order() {
+    // 雷达 P0（审计 2026-12-29 §5.1）：等待指令时 frame 冻结，但 HUD 淡入/.rat/
+    // 雷达状态机仍推进；overlay 签名必须随之变化，否则画布缓存冻结动画。
+    // 2D 占位路径不画真实 HUD，其签名在等待期应保持不变（不增无谓重绘）。
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert!(scene.awaiting_order());
+    let overlay0 = scene.display_signature_for_test(true);
+    let flat0 = scene.display_signature_for_test(false);
+    scene.tick(1.0 / 60.0);
+    assert_eq!(scene.frame_count(), 0, "等待态 frame 仍冻结");
+    assert_ne!(
+        scene.display_signature_for_test(true),
+        overlay0,
+        "HUD 淡入/.rat 推进必须改变 overlay 签名"
+    );
+    assert_eq!(
+        scene.display_signature_for_test(false),
+        flat0,
+        "2D 签名不含 HUD 动画，等待期不变"
+    );
+    // HUD 淡入结束后、无 .rat 闪烁层、雷达未开：静态等待签名必须稳定，
+    // 否则画布缓存失效、每帧重光栅化。
+    for _ in 0..30 {
+        scene.tick(1.0 / 60.0);
+    }
+    let still0 = scene.display_signature_for_test(true);
+    scene.tick(1.0 / 60.0);
+    assert_eq!(
+        scene.display_signature_for_test(true),
+        still0,
+        "静态等待 overlay 签名应稳定命中缓存"
+    );
+    // 鼠标悬停位置进签名（f 态贴图切换）。
+    scene.handle(InputEvent::PointerMove { x: 635.0, y: 100.0 });
+    assert_ne!(scene.display_signature_for_test(true), still0);
+    scene.handle(InputEvent::PointerLeave);
+    // 点击 pgrbtn0（9×122@(631,43)）展开雷达：滑入动画每 tick 都要改签名。
+    scene.handle(InputEvent::Click { x: 635.0, y: 100.0 });
+    assert!(scene.awaiting_order(), "点雷达按钮不开打");
+    let sliding0 = scene.display_signature_for_test(true);
+    assert!(sliding0.contains("radar=1:slidein:"), "{sliding0}");
+    scene.tick(1.0 / 60.0);
+    let sliding1 = scene.display_signature_for_test(true);
+    assert_ne!(sliding1, sliding0, "雷达滑入推进必须改变 overlay 签名");
+    // 滑入(0.2s)+淡入(0.2s)后进入 Open，签名含雷达线框视图哈希（相机/单位）。
+    for _ in 0..30 {
+        scene.tick(1.0 / 60.0);
+    }
+    let open = scene.display_signature_for_test(true);
+    assert!(open.contains("radar=1:open:"), "{open}");
+    assert!(open.contains(";radarview="), "{open}");
+    // Open 静息时扫描线（4s 周期）与闪烁（0.75s）继续推进：逐 tick 改签名，
+    // 且推进 50 tick（.rat 周期回到原点）后签名也不得与之前相同（防周期别名漏刷）。
+    scene.tick(1.0 / 60.0);
+    assert_ne!(scene.display_signature_for_test(true), open);
+    for _ in 0..49 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert_ne!(
+        scene.display_signature_for_test(true),
+        open,
+        "扫描线相位不同，签名不得因 .rat 50 tick 周期别名而相同"
+    );
+}
+
+#[test]
 fn shortcut_halo_bars_start_at_current_values_and_decay_toward_current() {
     let Some(mut scene) = start_real(0x0111) else {
         return;
