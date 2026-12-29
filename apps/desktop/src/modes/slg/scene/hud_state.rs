@@ -55,7 +55,10 @@ impl SlgScene {
 
     /// 组装 `sub_46BC20` / `sub_46CA90` 雷达实时绘制输入（存活单位上限 127）。
     pub(in crate::modes::slg) fn radar_overlay_input(&self) -> crate::modes::slg::hud::RadarOverlayInput {
-        use crate::modes::slg::hud::{RadarOverlayInput, RadarUnitMarker, RADAR_MAX_UNITS};
+        use crate::modes::slg::hud::{
+            radar_subtype_from_un_type, radar_type_hi_from_subtype, RadarOverlayInput,
+            RadarUnitMarker, RADAR_MAX_UNITS,
+        };
         let (camera_yaw, camera_pitch, camera_dist, camera_target) = self
             .real3d
             .as_ref()
@@ -67,12 +70,27 @@ impl SlgScene {
         for u in self.units.iter().filter(|u| u.alive).take(RADAR_MAX_UNITS) {
             max_abs_x = max_abs_x.max(u.pos[0].abs());
             max_abs_z = max_abs_z.max(u.pos[2].abs());
+            // subtype = word[unit+430]（UN 类型码）；type_hi = byte[unit+12]（工厂按类型码
+            // 分发的 kind，非 AW/EF 二分——UN1520/1530 舰船为 0x48 绿色）。解析/分发失败
+            // 时 type_hi=0，绘制层取不到颜色而跳过（原版工厂本就不建这类对象）。
+            let subtype = radar_subtype_from_un_type(&u.un_type).unwrap_or(0);
+            let type_hi = radar_type_hi_from_subtype(subtype).unwrap_or(0);
+            // bbox = 模型本地 AABB X/Z（real3d 构造时缓存）；无 3D 实例时回退旧 250×250
+            //（限幅后 1000×1000），不冒充真包围盒。
+            let (bbox_dx, bbox_dz) = self
+                .real3d
+                .as_ref()
+                .and_then(|r| r.unit_radar_bbox_dx_dz(&u.mu_id))
+                .unwrap_or((250.0, 250.0));
             markers.push(RadarUnitMarker {
                 pos: u.pos,
                 matrix: u.matrix,
-                type_hi: if u.is_aw() { 0x40 } else { 0x50 },
-                subtype: 0,
+                type_hi,
+                subtype,
+                // 目标选择柄（ctx+12272/12276）未接，选中闪烁仍不触发（审计 P0-2，独立线）。
                 selected: false,
+                bbox_dx,
+                bbox_dz,
             });
         }
         let time_s = (self.hud_rat_elapsed_ms * 0.001).max(0.0);

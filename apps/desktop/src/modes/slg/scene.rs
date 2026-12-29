@@ -16571,6 +16571,62 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
                 u.hits_taken
             );
         }
+        // 雷达 visible 态签名（审计 P0：画布缓存冻结）：等待指令期间 tick 仍推进雷达
+        // 状态机/扫描时钟，但 frame 不变——签名不含雷达时点击只重绘一帧，滑入/淡入/
+        // 扫描线全冻结在缓存画布上。雷达激活（visible 或过渡中）时把阶段/alpha/扫描
+        // 时钟/相机姿态/单位位置量化进签名；收起且隐藏时只写常量，不扰既有基线与缓存。
+        {
+            use super::hud::HudRadarPhase;
+            let r = &self.hud_radar;
+            // 激活 = 非收起态（展开/过渡/展开稳态的扫描线都要逐帧重绘）。注意 visible
+            // 首次点击后恒 true（收起只回 Collapsed 显示 pgrbtn0），不能拿它当激活条件，
+            // 否则收起后扫描时钟仍让签名逐帧变化、画布永不缓存。
+            let active = r.phase != HudRadarPhase::Collapsed;
+            if active {
+                let (phase_id, elapsed_ms) = match r.phase {
+                    HudRadarPhase::Collapsed => (0, 0),
+                    HudRadarPhase::SlidingIn { elapsed_s, .. } => (1, (elapsed_s * 1000.0) as i64),
+                    HudRadarPhase::FadingIn { elapsed_s } => (2, (elapsed_s * 1000.0) as i64),
+                    HudRadarPhase::Open => (3, 0),
+                    HudRadarPhase::SwitchingMode { elapsed_s } => (4, (elapsed_s * 1000.0) as i64),
+                    HudRadarPhase::FadingOut { elapsed_s } => (5, (elapsed_s * 1000.0) as i64),
+                    HudRadarPhase::SlidingOut { elapsed_s, .. } => (6, (elapsed_s * 1000.0) as i64),
+                };
+                let _ = write!(
+                    s,
+                    ";radar={}:{}:{}:{}:{}:{}",
+                    phase_id,
+                    elapsed_ms,
+                    r.alt_mode as u8,
+                    (r.ring_alpha * 1000.0) as i64,
+                    (r.alt_alpha * 1000.0) as i64,
+                    // 扫描线/选中闪烁时钟：16ms 量化（约 60fps 一帧），可见时逐帧重绘是预期行为
+                    (self.hud_rat_elapsed_ms / 16.0) as i64
+                );
+                if let Some(r3d) = self.real3d.as_ref() {
+                    let (yaw, pitch, dist, target) = r3d.camera_pose();
+                    let _ = write!(
+                        s,
+                        ":cam={},{},{},{},{},{}",
+                        (yaw * 1000.0) as i64,
+                        (pitch * 1000.0) as i64,
+                        dist as i64,
+                        target[0] as i64,
+                        target[1] as i64,
+                        target[2] as i64
+                    );
+                }
+                for u in self.units.iter().filter(|u| u.alive) {
+                    // 位置 + 朝向矩阵 3×3（三角标记朝向；原地转向也要重绘）
+                    let _ = write!(s, ":{}@{},{},{}#", u.mu_id, u.pos[0] as i64, u.pos[1] as i64, u.pos[2] as i64);
+                    for v in [u.matrix[0], u.matrix[1], u.matrix[2], u.matrix[4], u.matrix[5], u.matrix[6], u.matrix[8], u.matrix[9], u.matrix[10]] {
+                        let _ = write!(s, "{},", (v * 1000.0) as i64);
+                    }
+                }
+            } else {
+                let _ = write!(s, ";radar=off:{}", r.visible as u8);
+            }
+        }
         s
     }
 }

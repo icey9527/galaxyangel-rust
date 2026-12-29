@@ -693,6 +693,28 @@ fn model_max_extent(model: &ModelCpu) -> Option<f32> {
     (any && m > 1e-6).then_some(m)
 }
 
+/// 模型本地 AABB 的 X/Z 尺寸（雷达三角标记用；原版 `CMObjMgr::GetBoundaryBox(unit+72)`
+/// 的 `(max.x-min.x, max.z-min.z)`，`sub_46BC20` L74482–74500）。顶点已按骨架摆放
+/// （`ModelCpu.skeleton`），故这是模型空间尺寸，三角再经单位矩阵旋转，不双重旋转。
+/// 无有限顶点/退化尺寸返回 `None`。
+fn model_local_bbox_dx_dz(model: &ModelCpu) -> Option<(f32, f32)> {
+    let mut mn = [f32::INFINITY; 2];
+    let mut mx = [f32::NEG_INFINITY; 2];
+    for part in &model.parts {
+        for v in &part.vertices {
+            for (i, x) in [v.position[0], v.position[2]].into_iter().enumerate() {
+                if x.is_finite() {
+                    mn[i] = mn[i].min(x);
+                    mx[i] = mx[i].max(x);
+                }
+            }
+        }
+    }
+    let dx = mx[0] - mn[0];
+    let dz = mx[1] - mn[1];
+    (dx.is_finite() && dz.is_finite() && dx > 0.0 && dz > 0.0).then_some((dx, dz))
+}
+
 /// 解析 `oe521A.tbl`：`[Effect0..]` ordinal `#0`=mox 名、`#1`=起始偏移、`#2`=淡入、`#3`=保持、`#4`=淡出（秒）。
 /// 返回 `(按表顺序的有效段, 非致命 warning)`；一段都解析不出才算失败（调用方回退单段 0.6s）。
 fn parse_fx_stages(
@@ -1949,6 +1971,9 @@ fn fx_motion_world(
 
 pub(super) struct SlgReal3d {
     models: Vec<ModelCpu>,
+    /// unit_id → 模型本地包围盒 X/Z（构造时由 instances × 模型本地 AABB 建表，
+    /// 雷达每帧 O(1) 查，不线性扫 instances）。
+    unit_radar_bbox: HashMap<String, (f32, f32)>,
     instances: Vec<Instance>,
     /// key = 贴图名小写 → RGBA8 直通 surface（top-down）。
     textures: HashMap<String, fmt_image::Surface>,
@@ -4852,8 +4877,22 @@ impl SlgReal3d {
             skeleton_note,
         );
 
+        let model_local_bbox: Vec<Option<(f32, f32)>> =
+            models.iter().map(model_local_bbox_dx_dz).collect();
+        let unit_radar_bbox: HashMap<String, (f32, f32)> = instances
+            .iter()
+            .filter(|i| !i.is_background)
+            .filter_map(|i| {
+                model_local_bbox
+                    .get(i.model)
+                    .copied()
+                    .flatten()
+                    .map(|bb| (i.unit_id.clone(), bb))
+            })
+            .collect();
         Ok(Self {
             models,
+            unit_radar_bbox,
             instances,
             textures,
             camera,
@@ -4997,6 +5036,12 @@ impl SlgReal3d {
     pub(super) fn camera_pose(&self) -> (f32, f32, f32, [f32; 3]) {
         let rig = *self.active_rig();
         (rig.yaw, rig.pitch, rig.dist, rig.target)
+    }
+
+    /// 某单位模型本地包围盒 X/Z 尺寸（雷达标记；查构造时缓存，不扫顶点）。
+    /// 无对应实例/模型退化返回 `None`，调用方回退旧 250×250。
+    pub(super) fn unit_radar_bbox_dx_dz(&self, unit_id: &str) -> Option<(f32, f32)> {
+        self.unit_radar_bbox.get(unit_id).copied()
     }
 
     /// 读某个单位 3D 实例当前世界矩阵（行主序 16 float）。

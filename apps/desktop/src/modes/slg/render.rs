@@ -4,8 +4,9 @@
 //! 在真实 3D 上叠加 **`SLGF_32` 真实 HUD 首帧确定项第一版**（`build_real_hud`：控制台
 //! `pgcbase/pgcbt01..07/pgcpad0/1` + 右上 `pgtbase`/7 槽 `pgtime` + 左列 `pgubar/pgubt`，
 //! CPU 预乘 blit 到透明 Canvas；左上角仅留一小块 M1 占位规则护栏标签）；真实 HUD 资源
-//! 加载失败时才回退旧的紧凑 M1 占位护栏条。未接的 HUD 元素（f/B/L 态、按钮点击、雷达、
-//! 消息窗、动态 UnitStatus、pgured(.rat) 等）见 `hud.rs` 顶部——**仍不是完整原版 HUD**。
+//! 加载失败时才回退旧的紧凑 M1 占位护栏条。f/B/L 态、按钮点击、雷达（默认隐藏、点击展开）、
+//! pgured/pgumax(.rat) 已接；未接元素（pgcpad0B、消息窗、动态 UnitStatus 等）见 `hud.rs`
+//! 顶部——**仍不是完整原版 HUD**。
 //! [`build`] 仍是无 GPU 测试 sink 与 3D 不可用时的旧实色占位画面（深色底 + 两块面板 +
 //! 完整调试列表 + 文字 + HP 条），单元测试基线不变。
 //! 文字用 `fmt-font` 的系统黑体（与 ADV/标题的占位文字层同源）；无字体时仍画色块/HP 条。
@@ -118,7 +119,6 @@ fn draw_radar_overlay(
         radar_marker_triangle_local, radar_project_3d_view, radar_project_to_panel,
         radar_range_from_camera_dist, radar_ring_outline_points_3d, radar_transform_vec3_3x3,
         radar_unfold_scale, HudRadarPhase, RADAR_AXIS_RGB, RADAR_GRID_RADIUS_X, RADAR_GRID_RGB,
-        RADAR_RING_RGB,
     };
     let steady = matches!(radar.phase, HudRadarPhase::Open);
     if radar.ring_alpha > 0.0 {
@@ -129,10 +129,8 @@ fn draw_radar_overlay(
         for w in pts.windows(2) {
             draw_line_alpha(c, w[0], w[1], RADAR_GRID_RGB, a_ring);
         }
-        // 内环半半径参考圈（增强可读性）
-        for w in radar_ring_outline_points_3d(sx * 0.5, sy * 0.5, input.camera_pitch).windows(2) {
-            draw_line_alpha(c, w[0], w[1], RADAR_RING_RGB, a_ring);
-        }
+        // 注：原版 sub_46BC20 无半半径内环（构造 sub_46A860 只预计算半径 100 的三正交
+        // 大圆 + XZ 三角扇填充盘）；旧自创内环已删。大圆其余两面与填充盘尚未接，见 docs/290。
         // 三维世界坐标轴 X/Y/Z（sub_46BC20 L74267–74302，随 yaw/pitch 旋转投影）
         for (p0, p1) in radar_axes_3d(sx, sy, input.camera_yaw, input.camera_pitch) {
             draw_line_alpha(c, p0, p1, RADAR_AXIS_RGB, a_axis);
@@ -157,7 +155,7 @@ fn draw_radar_overlay(
             let (px, py) = radar_project_to_panel(rx / range, ry / range, sx, sy, RADAR_GRID_RADIUS_X);
             let blink = if m.selected { radar_blink_alpha(input.time_s) } else { 1.0 };
             let a_unit = (radar.ring_alpha * blink * 255.0).round() as u32;
-            let (mw, md) = radar_clamp_marker_size(250.0, 250.0);
+            let (mw, md) = radar_clamp_marker_size(m.bbox_dx, m.bbox_dz);
             let tri = radar_marker_triangle_local(mw, md);
             let mut tv = [(0.0_f32, 0.0_f32); 3];
             for (i, v) in tri.iter().enumerate() {
@@ -487,8 +485,8 @@ fn blit_rat_quad(c: &mut Canvas, rat: &super::hud::HudRat, q: &rt_rat_scene::Sce
 /// 真实 HUD 第一版（docs/185 §2.7 的 1–5 确定项；docs/187）：
 /// 透明底，按 T32 头 priority 升序 CPU blit 原版 `SLGF_32` 贴图——控制台
 /// `pgcbase/pgcbt01..07/pgcpad0/1`、右上 `pgtbase` + 7 槽 `pgtime`（剩余时间 000:00.00）、
-/// 左列 `pgubar0..5` + `pgubt1..6_0`（有 AW 单位的槽）。**未接** f/B/L 态、按钮点击、
-/// 雷达/消息窗/UnitStatus/pgured(.rat) 等（见 hud.rs 顶部）。
+/// 左列 `pgubar0..5` + `pgubt1..6_0`（有 AW 单位的槽），并叠加 f/B/L 态、按钮点击状态、
+/// 雷达（`visible` 时）与 pgured/pgumax(.rat)；未接消息窗/UnitStatus 等（见 hud.rs 顶部）。
 /// 左上角仅保留一个半透明 **M1 占位规则护栏小标签**（明确「M1 占位规则 · 真实 HUD 首帧部分 · 非 1:1」
 /// + AW/EF 存活数 + Enter/Esc 提示）；不是原版 HUD 元素，真实 HUD 齐备且 M2 规则接管后删除。
 pub(super) fn build_real_hud(scene: &SlgScene, hud: &super::hud::SlgHud, font_body: Option<&SystemFont>) -> Canvas {
@@ -1313,15 +1311,19 @@ mod tests {
                     pos: [2_000.0, 0.0, 3_000.0],
                     matrix: identity,
                     type_hi: 0x40,
-                    subtype: 0,
+                    subtype: 0x1002,
                     selected: false,
+                    bbox_dx: 250.0,
+                    bbox_dz: 250.0,
                 },
                 RadarUnitMarker {
                     pos: [-3_000.0, 500.0, -2_000.0],
                     matrix: identity,
                     type_hi: 0x50,
-                    subtype: 0,
+                    subtype: 0x2107,
                     selected: false,
+                    bbox_dx: 250.0,
+                    bbox_dz: 250.0,
                 },
             ],
         }
@@ -1352,6 +1354,62 @@ mod tests {
         let radar = HudRadarState::default();
         draw_radar_overlay(&mut c, &radar, &sample_radar_input(std::f32::consts::FRAC_PI_2));
         assert_eq!(count_nonzero_alpha(&c), 0);
+    }
+
+    /// visible=true 展开态确定性基线（审计 P1-3：此前只有默认隐藏的 10 条整帧 PNG 哈希，
+    /// 展开态无基线）。固定输入 → FNV-1a 64 全画布哈希 + 非零像素数钉死；改绘制（删自创
+    /// 内环、接真 subtype/bbox 等）必须有意识地重钉并在提交说明里写清原因。
+    /// 整帧 PNG 基线仍需真机数据在本地跑 check_slg_hud.py 新增用例，不在此编造哈希。
+    #[test]
+    fn draw_radar_overlay_visible_open_state_baseline() {
+        fn fnv1a64(bytes: &[u8]) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h
+        }
+        // 含舰船标记（0x48/UN1520 绿色）+ 战机（0x40/UN1002 青）+ EF（0x50/UN2107 红），
+        // bbox 取不同长宽比，钉住真 subtype/type_hi/bbox 的绘制结果。
+        let mut input = sample_radar_input(0.6);
+        input.markers.push(RadarUnitMarker {
+            pos: [1_000.0, -500.0, -4_000.0],
+            matrix: input.markers[0].matrix,
+            type_hi: 0x48,
+            subtype: 0x1520,
+            selected: false,
+            bbox_dx: 600.0,
+            bbox_dz: 150.0,
+        });
+        input.markers[0].bbox_dx = 100.0;
+        input.markers[0].bbox_dz = 400.0;
+        let mut got = Vec::new();
+        for (alt_mode, ring_alpha, alt_alpha) in [(false, 1.0, 0.0), (true, 0.0, 1.0)] {
+            let radar = HudRadarState {
+                visible: true,
+                phase: HudRadarPhase::Open,
+                alt_mode,
+                ring_alpha,
+                alt_alpha,
+            };
+            let mut c = Canvas::filled(W, H, [0, 0, 0, 0]);
+            draw_radar_overlay(&mut c, &radar, &input);
+            got.push((fnv1a64(&c.pixels), count_nonzero_alpha(&c)));
+            // 绘制只落在雷达面板区（x>=500,y<=180），不污染整屏
+            for y in 0..c.height {
+                for x in 0..c.width {
+                    if c.pixels[((y * c.width + x) * 4 + 3) as usize] > 0 {
+                        assert!(x >= 500 && y <= 180, "雷达像素越界 ({x},{y})");
+                    }
+                }
+            }
+        }
+        // [3D 圆环态, 2D 圆点态]；漂移时确认是有意改绘制后再重钉。
+        assert_eq!(
+            got,
+            vec![(0xcb26_3c5c_3872_b0d0, 531), (0x79b3_58c9_b659_2999, 546)]
+        );
     }
 
     #[test]

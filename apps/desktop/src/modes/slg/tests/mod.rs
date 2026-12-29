@@ -1260,6 +1260,51 @@ fn placeholder_sprites_upload_update_and_release_is_idempotent_without_gpu() {
 }
 
 #[test]
+fn radar_visible_animation_redraws_canvas_while_awaiting_order() {
+    // 审计 P0 回归：等待指令期间 tick 推进雷达状态机但 frame 冻结；display_signature
+    // 不含雷达时点击只重绘一帧，滑入/扫描线冻结在缓存画布上。
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    let mut sink = FakeSink::default();
+    let _ = scene.sprites_with_sink(&mut sink);
+    assert_eq!(sink.uploads.len(), 1);
+    assert_eq!(sink.updates, 0);
+    // 点 pgrbtn0（631..640, 43..165）展开雷达：不当开打指令，仍在等待态。
+    scene.handle(InputEvent::Click { x: 635.0, y: 100.0 });
+    let _ = scene.sprites_with_sink(&mut sink);
+    assert_eq!(sink.updates, 1, "点击展开应重绘一帧");
+    // 等待态推进雷达动画（滑入 0.2s + 淡入 0.2s → Open 稳态）：每 tick 签名都应变化
+    // → 逐帧 update，不得冻结。注：sprites_with_sink 走占位画布，但与真实叠层共用
+    // display_signature 缓存键，这里验的是签名/缓存行为；雷达像素由 render 基线单测钉。
+    for i in 0..10 {
+        scene.tick(0.05);
+        let _ = scene.sprites_with_sink(&mut sink);
+        assert_eq!(sink.updates, 2 + i, "雷达动画第 {} tick 应重绘", i + 1);
+    }
+    // Open 稳态：扫描线时钟继续推进 → 仍逐帧重绘。
+    scene.tick(0.05);
+    let _ = scene.sprites_with_sink(&mut sink);
+    assert_eq!(sink.updates, 12, "Open 稳态扫描线应继续重绘");
+    // 点 pgrbtn1 收起（淡出 0.2s + 滑出 0.2s → Collapsed）：过渡中逐帧重绘，
+    // 收起后 visible 仍 true 但只剩静态按钮 → 不得再逐帧重绘整张画布。
+    scene.handle(InputEvent::Click { x: 635.0, y: 100.0 });
+    let _ = scene.sprites_with_sink(&mut sink);
+    assert_eq!(sink.updates, 13, "点击收起应重绘一帧");
+    for i in 0..10 {
+        scene.tick(0.05);
+        let _ = scene.sprites_with_sink(&mut sink);
+        assert_eq!(sink.updates, 14 + i, "收起动画第 {} tick 应重绘", i + 1);
+    }
+    for _ in 0..3 {
+        scene.tick(0.05);
+        let _ = scene.sprites_with_sink(&mut sink);
+    }
+    assert_eq!(sink.updates, 23, "收起后静态按钮不得逐帧重绘");
+    assert_eq!(sink.uploads.len(), 1, "始终原地 update，不重新 upload");
+}
+
+#[test]
 fn placeholder_canvas_draws_runtime_state_without_gpu() {
     let Some(mut scene) = start_real(0x0111) else {
         return;

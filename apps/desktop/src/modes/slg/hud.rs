@@ -24,10 +24,10 @@
 //! **docs/289 新增**：雷达 `[Radar]` 7 张真 T32 资源（`pgrbase`/`pgrbtn0..2(f)`）与滑入/淡入/淡出/滑出状态机
 //! （`sub_46A860`/`sub_46B120`/`sub_46B530`/`sub_46B720`/`sub_46B890`/`sub_46B980`/`sub_46BA10`/`sub_46BA70`/`sub_46BB60`）；
 //! 默认构造态 `visible=false`（对应 `sub_46A860` 的 `a4=0` 隐藏打开）。
-//! **Round 136 新增**：`sub_46BC20` 32 段雷达圆环与单位标记的纯几何/颜色数学（展开缩放、量程裁剪、
-//! 选中闪烁周期、阵营调色板、包围盒三角尺寸限幅、640×480 投影与 127 单位上限）；`D3DPT_*` 实时绘制接线待接入 `render.rs`。
+//! **Round 136–146 新增**：`sub_46BC20`/`sub_46CA90` 雷达纯几何/颜色数学与 `render.rs` 实时绘制接线
+//! （展开缩放、量程裁剪、选中闪烁周期、阵营调色板、包围盒三角尺寸限幅、640×480 投影、127 单位上限、
+//! 真实相机 target/yaw/pitch、三轴坐标）；默认 `visible=false`，点击 `pgrbtn0` 后滑入展开。
 //! **未接**：手柄平移禁用态 `pgcpad0B`（缺 `ctx+8872`/目标选择柄）、`pgsrc30.rat` 源模式切换、
-//! 雷达 `sub_46BC20`/`sub_46CA90` 实时像素绘制接线、
 //! 消息窗 `pgwin/pgfwin` 与文本、动态 UnitStatus（`pguawin/pguaset/pguact` + PrimeObj HP 条）、BossMarker、
 //! 整屏 `pubase.tbm`（MachineInfo）/`pibase.t32`（MapInfo）页、鼠标指针。**不是完整原版 HUD**。
 
@@ -50,7 +50,7 @@ pub(super) struct SlgHud {
     /// `pgcbase` + `pgcbt01..07` + `pgcpad0/1`（静息可见态）。
     pub console: Vec<HudTex>,
     /// 焦点态 `f`（docs/185 §2.1：焦点/拖动时更大、整体外扩 1px，priority 33026）：
-    /// `pgcbt02f..07f`、`pgcpad0f/1f` + ShortCut `pgubt1..6_0f`。**仍非全部**：`B` 禁用态未接。
+    /// `pgcbt02f..07f`、`pgcpad0f/1f` + ShortCut `pgubt1..6_0f`。缩放禁用态 `B` 在 [`SlgHud::disabled`]；仅 `pgcpad0B` 未接（缺目标选择柄）。
     pub hover: Vec<HudTex>,
     /// 手柄按下/拖动常亮态 `L`（priority 33025，同尺寸同坐标）：`pgcpad0L`、`pgcpad1L`。
     pub pad_pressed: Vec<HudTex>,
@@ -382,7 +382,7 @@ impl SlgHud {
         .count();
 
         let info = format!(
-            "真实 HUD（SLGF_32 首帧确定项，docs/185 §2.7 的 1–5 + docs/187..208/288/289 交互/动态项）已载入：控制台 {} 张（pgcbase/pgcbt01..07/pgcpad0/1）+ pgtbase {} + pgtime {} 张 + 快捷槽条 {} + 图标 {} + 焦点 f {} 张（pgcbt02..07f/pgcpad0f/1f/pgubt1..6_0f）+ 手柄按下 L {} 张（pgcpad0L/1L）+ 缩放禁用 B {} 张（pgcbt04B/05B）+ 雷达 {} 张（pgrbase/pgrbtn0..2(f)）；已接底条折叠 pgcbt00/00f/01f、pguem/pgusel、PrimeObj 三色细条、pgured/pgumax 真 .rat 闪烁层（6+5）、pgcbt02 相机点击、雷达滑入滑出状态机；未接 pgcpad0B、pgsrc30.rat、雷达圆环单位点 sub_46BC20、消息窗/动态 UnitStatus、pgcbt03..07 其余按钮动作、整屏 pubase/pibase（不是完整原版 HUD）",
+            "真实 HUD（SLGF_32 首帧确定项，docs/185 §2.7 的 1–5 + docs/187..208/288/289 交互/动态项）已载入：控制台 {} 张（pgcbase/pgcbt01..07/pgcpad0/1）+ pgtbase {} + pgtime {} 张 + 快捷槽条 {} + 图标 {} + 焦点 f {} 张（pgcbt02..07f/pgcpad0f/1f/pgubt1..6_0f）+ 手柄按下 L {} 张（pgcpad0L/1L）+ 缩放禁用 B {} 张（pgcbt04B/05B）+ 雷达 {} 张（pgrbase/pgrbtn0..2(f)）；已接底条折叠 pgcbt00/00f/01f、pguem/pgusel、PrimeObj 三色细条、pgured/pgumax 真 .rat 闪烁层（6+5）、pgcbt02 相机点击、雷达滑入滑出状态机与雷达圆环/单位点实时绘制 sub_46BC20/sub_46CA90；未接 pgcpad0B、pgsrc30.rat、消息窗/动态 UnitStatus、pgcbt03..07 其余按钮动作、整屏 pubase/pibase（不是完整原版 HUD）",
             console.len(),
             usize::from(time_base.is_some()),
             digits.iter().filter(|d| d.is_some()).count(),
@@ -741,6 +741,9 @@ pub(super) const RADAR_RING_SEGMENTS: usize = 32;
 pub(super) const RADAR_RANGE_MIN: f32 = 10_000.0;
 pub(super) const RADAR_RANGE_MAX: f32 = 40_000.0;
 pub(super) const RADAR_MAX_UNITS: usize = 127; // `v95 >= 0x17D`（381 顶点 / 3 顶点每单位）
+/// `sub_46BC20` XZ 三角扇填充盘色（L74370 起，34 点、半径 100）；填充盘尚未接绘制，
+/// 此常量先留作证据锚点（旧半半径自创内环已删，勿再拿它画内环）。
+#[allow(dead_code)]
 pub(super) const RADAR_RING_RGB: u32 = 0x10_0040;
 pub(super) const RADAR_GRID_RGB: u32 = 0x40_00FF;
 pub(super) const RADAR_AXIS_RGB: u32 = 0x00_40FF;
@@ -755,9 +758,47 @@ pub(super) const RADAR_2D_HALF_EXTENT: f32 = 52.0;
 pub(super) struct RadarUnitMarker {
     pub pos: [f32; 3],
     pub matrix: [f32; 16],
+    /// 原版 `byte[unit+12]`（对象 kind，由单位工厂 `sub_431D80` 按 UN 类型码选子类构造时写入；
+    /// 见 [`radar_type_hi_from_subtype`]）。雷达按 `type_hi & 0xF0` 选色。
     pub type_hi: u8,
+    /// 原版 `word[unit+430]` = UN 类型码（如 `UN1520` → `0x1520`；见 [`radar_subtype_from_un_type`]）。
     pub subtype: u16,
     pub selected: bool,
+    /// 模型本地包围盒 X/Z 尺寸（原版 `CMObjMgr::GetBoundaryBox(unit+72)` 的
+    /// `(max.x-min.x, max.z-min.z)`；本实现取真实模型顶点本地 AABB，取不到时回退 250×250）。
+    pub bbox_dx: f32,
+    pub bbox_dz: f32,
+}
+
+/// `UN####` → 原版 `word[unit+430]` 类型码（`sub_431CB0`：去前 2 字符后 `%x` 解析）。
+/// 解析失败/超出 u16 返回 `None`（调用方回退 0，不造假）。
+pub(super) fn radar_subtype_from_un_type(un_type: &str) -> Option<u16> {
+    let hex = un_type
+        .trim()
+        .strip_prefix("UN")
+        .or_else(|| un_type.trim().strip_prefix("un"))?;
+    u16::from_str_radix(hex, 16).ok()
+}
+
+/// UN 类型码 → 原版 `byte[unit+12]` kind（单位工厂 `sub_431D80` L37732–37820 分发 +
+/// 各子类构造传参，伪 C 行号见下）。这不是阵营二分：`0x1006..=0x1FFF`（如 UN1520/UN1530
+/// 舰船）走 `sub_486AD0` 传 `0x48`，与 `subtype >= 0x1100` 一起在雷达上取绿色而非青色。
+/// 工厂不建对象的类型码（`0x4000..=0x7FFF`、`0x9000..` 等）返回 `None`。
+pub(super) fn radar_type_hi_from_subtype(subtype: u16) -> Option<u8> {
+    match subtype {
+        // sub_485A00（0x40，L91593）；0x1001..=0x1005 子类均先调它
+        0x1000..=0x1005 => Some(0x40),
+        // sub_486AD0（0x48，L92526）：0x1000 类且 > 0x1005
+        0x1006..=0x1FFF => Some(0x48),
+        // sub_485750（0x50，L91414）：0x2000 类敌 MF
+        0x2000..=0x2FFF => Some(0x50),
+        // sub_486810（0x60，L92342）/ sub_4862B0（0x70，L91988）：0x3000 类以 0x3500 分界
+        0x3000..=0x34FF => Some(0x60),
+        0x3500..=0x3FFF => Some(0x70),
+        // sub_486560（0x80，L92165）：0x8000 类（3D 雷达链界 <=0x7F 不画，2D <=0x8F 画白点）
+        0x8000..=0x8FFF => Some(0x80),
+        _ => None,
+    }
 }
 
 /// 雷达实时绘制输入（由 `SlgScene::radar_overlay_input` 组装，避免 `render.rs` 直读 `scene.units`）。
@@ -1560,6 +1601,31 @@ mod tests {
         assert!((axes_side[2].0.0 - (581.0 + 74.0)).abs() < 1e-4); // yaw=90° 时 Z 轴转到水平
         assert!(!radar_in_3d_range(0.0, 10_000.0, 0.0, 10_000.0));
         assert!(!radar_in_3d_range(0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn radar_subtype_and_type_hi_derive_from_un_code_not_faction() {
+        // word[unit+430]：UN 字符串去前缀后十六进制（sub_431CB0）
+        assert_eq!(radar_subtype_from_un_type("UN1001"), Some(0x1001));
+        assert_eq!(radar_subtype_from_un_type("UN1520"), Some(0x1520));
+        assert_eq!(radar_subtype_from_un_type("UN2107"), Some(0x2107));
+        assert_eq!(radar_subtype_from_un_type("MU101"), None);
+        assert_eq!(radar_subtype_from_un_type("UNZZZZ"), None);
+        // byte[unit+12]：工厂 sub_431D80 分发（舰船 UN1520/1530 不是 0x40 青色，而是 0x48+>=0x1100 绿色）
+        assert_eq!(radar_type_hi_from_subtype(0x1001), Some(0x40));
+        assert_eq!(radar_type_hi_from_subtype(0x1005), Some(0x40));
+        assert_eq!(radar_type_hi_from_subtype(0x1006), Some(0x48));
+        assert_eq!(radar_type_hi_from_subtype(0x1520), Some(0x48));
+        assert_eq!(radar_type_hi_from_subtype(0x2107), Some(0x50));
+        assert_eq!(radar_type_hi_from_subtype(0x34FF), Some(0x60));
+        assert_eq!(radar_type_hi_from_subtype(0x3500), Some(0x70));
+        assert_eq!(radar_type_hi_from_subtype(0x8000), Some(0x80));
+        assert_eq!(radar_type_hi_from_subtype(0x4000), None);
+        assert_eq!(radar_type_hi_from_subtype(0x0000), None);
+        // 组合：默认局 AW 舰船绿、AW 战机青、EF 红
+        assert_eq!(radar_faction_rgb(0x48, 0x1520), Some(0x00_FF20));
+        assert_eq!(radar_faction_rgb(0x40, 0x1002), Some(0x00_E0FF));
+        assert_eq!(radar_faction_rgb(0x50, 0x2107), Some(0xFF_0000));
     }
 
     #[test]

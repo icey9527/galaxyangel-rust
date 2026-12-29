@@ -67,4 +67,4 @@
   - **Round 146**：新增 `radar_axes_3d` 将 `draw_radar_overlay` 的固定屏幕十字轴替换为随 `(camera_yaw, camera_pitch)` 旋转投影的三维世界坐标轴 X/Y/Z（对齐 `sub_46BC20` L74267–74302：`(-100..100,0,0)` / `(0,-100..100,0)` / `(0,0,-100..100)`，`0x0040FF`）。
 - **仍保留的诚实未实现项**：
   - `SlgScene` 暂无 `selected_unit` 字段，`RadarUnitMarker.selected` 仍显式置 `false`（选中闪烁公式 `radar_blink_alpha` 已就绪）。
-  - `HudRadarState.visible` 默认仍为 `false`（对齐 `sub_46A860` 的 `a4=0`），以保留 10 项 `slg_hud_selftest` 既有 PNG SHA-256 基线；独立 `visible=true` 交互态截图基线尚未新增。
+  - `HudRadarState.visible` 默认仍为 `false`（对齐 `sub_46A860` 的 `a4=0`），以保留 10 项 `slg_hud_selftest` 既有 PNG SHA-256 基线；独立 `visible=true` 基线已于 Round 147（docs/290）以确定性单测哈希补上；整帧 PNG 基线仍待本地真机生成。
