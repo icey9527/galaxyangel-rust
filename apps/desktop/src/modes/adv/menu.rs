@@ -655,6 +655,10 @@ pub(super) struct Menu {
     /// 回到同一项。`close()` 不清它（进子界面正是先 close 再挂起 ADV），
     /// [`Self::restore_parent`] 消费一次。
     parent_selected: Option<usize>,
+    /// 已恢复父级、等 `sync` 加载按钮后落地的选中下标。与
+    /// `parent_selected` 分开：恢复即消费资格，加载失败/提前关闭只清
+    /// 这里，不会残留成下一次叠层的误开资格（GPT 审 P1）。
+    pending_selected: Option<usize>,
     /// 系统音效（悬停 / 确认 / 取消）。
     ///
     /// `None` = 没有音频（容器打不开 / 单测 / 无设备）。
@@ -688,6 +692,7 @@ impl Menu {
             selected: 0,
             pending_action: None,
             parent_selected: None,
+            pending_selected: None,
             sfx: None,
         }
     }
@@ -738,9 +743,13 @@ impl Menu {
     /// 子界面返回父级：若本菜单是父级则重新打开并返回 `true`（一次性）。
     /// 不是从菜单进的叠层（eyecatch 等）`parent_selected` 为 `None`，不误开。
     pub(super) fn restore_parent(&mut self) -> bool {
-        if self.parent_selected.is_none() || self.open {
+        if self.open {
             return false;
         }
+        let Some(selected) = self.parent_selected.take() else {
+            return false;
+        };
+        self.pending_selected = Some(selected);
         self.request_open();
         true
     }
@@ -748,7 +757,7 @@ impl Menu {
     /// `sync` 加载完按钮后定选中项：父级恢复回到记住的那一项，越界回 0；
     /// 普通打开（无记忆）恒 0，与原行为一致。
     fn take_parent_selected(&mut self, count: usize) -> usize {
-        self.parent_selected
+        self.pending_selected
             .take()
             .filter(|i| *i < count)
             .unwrap_or(0)
@@ -762,6 +771,7 @@ impl Menu {
     pub(super) fn close(&mut self) {
         self.open = false;
         self.pending_open = false;
+        self.pending_selected = None;
         if let Some(scene) = self.scene.take() {
             // 没有 `Renderer`：摘下来等下一次 `sync` / `release_gpu` 释放 owned 句柄（docs/163）。
             self.retired.push(scene);
@@ -801,6 +811,8 @@ impl Menu {
         }
         self.open = false;
         self.pending_open = false;
+        self.parent_selected = None;
+        self.pending_selected = None;
         self.buttons.clear();
         self.selected = 0;
         self.pending_action = None;
@@ -928,6 +940,7 @@ impl Menu {
                 // **把 `open` 也清掉**：不清的话菜单永远处于「开着但没场景」，
                 // `handle` 会把所有输入都吞掉 —— 玩家会觉得键盘坏了。
                 self.open = false;
+                self.pending_selected = None;
             }
         }
         true
@@ -1260,6 +1273,7 @@ impl Menu {
             selected: 0,
             pending_action: None,
             parent_selected: None,
+            pending_selected: None,
             sfx: None,
         }
     }
@@ -1622,6 +1636,15 @@ mod tests {
         menu.selected = 9;
         menu.remember_parent();
         assert_eq!(menu.take_parent_selected(5), 0);
+        assert_eq!(menu.take_parent_selected(5), 0);
+        // 残留防护：恢复后提前关闭，资格已消费、待恢复选中已清，
+        // 下一次叠层返回/普通打开都不误开、不恢复旧选项。
+        menu.selected = 1;
+        menu.remember_parent();
+        menu.close();
+        assert!(menu.restore_parent());
+        menu.close();
+        assert!(!menu.restore_parent(), "资格已消费，不得残留误开");
         assert_eq!(menu.take_parent_selected(5), 0);
         // 没从菜单进过：不误开。
         let mut fresh = Menu::new();
@@ -2245,6 +2268,7 @@ mod tests {
             selected: 0,
             pending_action: None,
             parent_selected: None,
+            pending_selected: None,
             sfx: None,
         };
 
@@ -2344,6 +2368,7 @@ mod tests {
             selected: 0,
             pending_action: None,
             parent_selected: None,
+            pending_selected: None,
             sfx: None,
         }
     }
@@ -2416,6 +2441,7 @@ mod tests {
             selected: 0,
             pending_action: None,
             parent_selected: None,
+            pending_selected: None,
             sfx: Some(silent_sfx()),
         };
         menu.set_sfx(Some(silent_sfx()));
@@ -2693,6 +2719,7 @@ mod tests {
             selected: 0,
             pending_action: None,
             parent_selected: None,
+            pending_selected: None,
             sfx: None,
         };
         let (x, y) = button_center(&menu, 91).expect("91 可见");
