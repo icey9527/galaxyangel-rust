@@ -301,7 +301,7 @@ qmemcpy(P + 52376, v76, 0xC4);            // P+0xCC98
 - `apps/desktop/src/adv_driver.rs:1183-1224`：`SaveMirror { head28, blob:[u8;92], trailer_records:[[u8;48];6], words_004_023:[u32;20], tail_u32:[u32;2], seen }`；`blob` 注释 = `SaveData+0x27C`；`trailer_records` = `sub_4161D0` 的 6×48B。
 - `adv_driver.rs:1313-1383` `apply_write`：`w024..026→blob u32[0..2]`、`w103..118→blob u32[3..18]`、`w027..095→trailer_records`（组 0..5；组 6 丢弃）；`1461-1490` 反向绑定（`FIELDS=[0,2,1,3,5,4,6,7,9,10,11]`）。
 - `progress.rs:174-205` `SaveMirror::apply_to`：写 `head28`、`unknown_146/16e`、`trailer.blob`、`trailer.records[0..6]`、`record.unknown_tail_u32`。
-- `crates/fmt-save/src/gap0.rs:488-498` `ProgressTrailer { version, word, byte, blob:[u8;92], records: Vec<[u8;48]> }`；`ProgressSave::trailer()`（`gap0.rs:919`）；`after_record`（833）。
+- `crates/fmt-save/src/gap0.rs:485-496` `ProgressTrailer { version, word, byte, blob:[u8;92], records: Vec<[u8;48]> }`；`ProgressSave::trailer()`（`gap0.rs:916`）；`after_record`（830）。
 - **缺**：`P+0x27C[19..22]` 四个累加器 / `P+0x2DC[i][9..11]` 三字段目前在 Rust 只是 `SaveMirror::blob`/`trailer_records` 的字节（脚本变量写入会覆盖它们；SLG 的战斗回写需新增「按 u32 写 blob 偏移 76/80/84/88 + 记录 [9]/[10]/[11]」的 API，或直接用 `blob_u32/put_blob_u32`、`record_get/record_put`）。
 - **完全没有**：`SaveData+0xCC98` 的 196B 运行时结果 SoA（`SaveData` 结构里无此字段；`SaveMirror` 无此字段）。
 
@@ -376,7 +376,7 @@ qmemcpy(P + 52376, v76, 0xC4);            // P+0xCC98
    - TOTAL 由 `sub_419B10` 现算（ΣarrC..arrF）＋ `P+712`/`P+720` + Σ记录 [10]/[11]；**M1 不必另存 TOTAL 行**，只要保存 196B 并按 §3/§4 的规则算。若只做 mp01_1_1（不显示结果画面），最小只需让 `arrC..F` 被填 + 写 `P+0xCC98` + 记录回写（供后续战斗/ADV 脚本读 w035..w037）。
 2. **`P+0x2DC` 6 条记录（已在 `SaveMirror::trailer_records`）**：victory 只回写 i=0..4 的 `[9]=A[i]`、`[10]+=A[i]`、`[11]+=B[i]`（`A[i]=ctx+13448+16i`、`B[i]=ctx+13436+16i`）。M1 至少要能在打完时把 `record_put(i, 9/10/11, …)` 写进 SaveMirror（随下一次存盘进 trailer）。
 3. **`P+0x27C`（已在 `SaveMirror::blob`）**：victory 写 `dword1,2`、`dword3..16`、`dword19..22`（§2.1）。关键：`+712`(dword19)「Σ本场总得分」、`+720`(dword21)「Σ本场艾尔西欧鲁击坠」供 TOTAL 用；`+716/+724` 也照写。M1 若不做结果画面，仍应写 `blob[19]+=A_total`、`blob[21]+=B_total` 以保持与原版一致的存档尾。
-4. **已存在的对应字段**：`SaveMirror.blob[92]`（`adv_driver.rs:1187`）、`SaveMirror.trailer_records[[u8;48];6]`（1189）、`ProgressTrailer.blob/records`（`gap0.rs:496-498`）、`SaveData.trailer`（`progress.rs:39`）、`SaveMirror::apply_write` 的 w 映射（1313-1383）、`apply_to`（`progress.rs:174-198`）。
+4. **已存在的对应字段**：`SaveMirror.blob[92]`（`adv_driver.rs:1187`）、`SaveMirror.trailer_records[[u8;48];6]`（1189）、`ProgressTrailer.blob/records`（`gap0.rs:493-496`）、`SaveData.trailer`（`progress.rs:39`）、`SaveMirror::apply_write` 的 w 映射（1313-1383）、`apply_to`（`progress.rs:174-198`）。
 5. **需要扩展（指名）**：
    - `adv_driver.rs::SaveMirror`（1183）**缺** `P+0xCC98`（196B）；`modes/adv/progress.rs::SaveData`（33）**缺** 同块。建议新增 runtime-only 字段（如 `result_soa: [u32; 49]` 或 `[u8;196]`），并在注释与测试里钉住「不进 GAP0、`load_from` 不清」。
    - 计算侧：`ctx` 的 `arrA..arrF`（196−4=192B）、两组 6×16B（`ctx+13340..13491`）、`ctx+13352`/`ctx+13468`/`ctx+13560` 等只是「最终结果的中转」；M1 若直接按 `sub_435840` 的公式在 Rust 里算，可直接产出 `arrC..F` 再写 `P+0xCC98`，不必复刻 ctx 布局（但 `P+0x27C[1..16]` 的窗口值会不同——反正随后被脚本 w 变量覆盖）。

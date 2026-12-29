@@ -222,24 +222,6 @@ impl SaveLoadMode {
     }
 }
 
-/// 槽索引（`0..11`）的**读档**槽位按钮编号（`210 + slot`）。
-///
-/// 这是 `docs/97` §5.2(1) 里 `EnableRatButton(210 + i, 0)` 用的那一套编号，
-/// 也是「槽位按钮编号」的规范形式（同一槽在存档界面是 `230 + slot`，见
-/// [`SaveLoadMode::slot_button_id`]）。两种模式的换算一律走
-/// [`SaveLoadMode`]，本函数只是 `Load` 基号的便捷入口。
-///
-/// 越界时**照样**给出算式结果（`210 + slot`）：调用方用它拼诊断信息时
-/// 不希望拿到一个「静默变成 210」的值。合法性判断用
-/// [`SaveLoadMode::slot_button_id`]。
-#[allow(
-    dead_code,
-    reason = "Load 模式槽位编号的便捷入口：行为路径统一走 SaveLoadMode::slot_button_id"
-)]
-pub(crate) const fn slot_button_id(slot: usize) -> i32 {
-    LOAD_SLOT_BUTTON_BASE + slot as i32
-}
-
 /// 任意模式的槽位按钮编号（`210..=220` / `230..=240`）→ 槽索引（`0..11`）。
 ///
 /// 返回 `None` = 这个编号不是槽位按钮（例如返回按钮 `222` / `242`，
@@ -248,16 +230,4 @@ pub(crate) fn button_id_to_slot(button_id: i32) -> Option<usize> {
     SaveLoadMode::Load
         .button_id_to_slot(button_id)
         .or_else(|| SaveLoadMode::Save.button_id_to_slot(button_id))
-}
-
-/// 返回按钮编号：**读档**界面的 `222`。
-///
-/// 存档界面是 `242`，用 [`SaveLoadMode::return_button_id`]。
-/// 两个编号都认的判定用 [`SaveLoadMode::is_return_button`]。
-#[allow(
-    dead_code,
-    reason = "222 的便捷常量入口：行为路径统一走 SaveLoadMode::return_button_id"
-)]
-pub(crate) const fn return_button_id() -> i32 {
-    LOAD_RETURN_BUTTON_ID
 }

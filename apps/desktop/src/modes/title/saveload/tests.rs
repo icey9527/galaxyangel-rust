@@ -14,8 +14,7 @@ use super::io::{self, SaveLoadDecision};
 use super::slots::{self, SlotTable, SlotWarning};
 use super::text_format;
 use super::{
-    button_id_to_slot, return_button_id, slot_button_id, SaveLoadMode, LOAD_RETURN_BUTTON_ID,
-    SAVE_RETURN_BUTTON_ID, SLOT_COUNT,
+    button_id_to_slot, SaveLoadMode, LOAD_RETURN_BUTTON_ID, SAVE_RETURN_BUTTON_ID, SLOT_COUNT,
 };
 
 // ---------------------------------------------------------------------------
@@ -183,8 +182,7 @@ fn slot_button_ids_roundtrip_in_both_modes() {
         assert_eq!(SaveLoadMode::Save.button_id_to_slot(load_id), None);
         assert_eq!(SaveLoadMode::Load.button_id_to_slot(save_id), None);
 
-        // 便利函数（不带模式）
-        assert_eq!(slot_button_id(slot), 210 + slot as i32);
+        // 不带模式的反查
         assert_eq!(button_id_to_slot(load_id), Some(slot));
         assert_eq!(button_id_to_slot(save_id), Some(slot));
     }
@@ -217,8 +215,9 @@ fn slot_button_id_boundaries_are_exact() {
 /// 返回按钮：`222`（LOAD）/ `242`（SAVE），两个模式互不认对方的。
 #[test]
 fn return_buttons_are_mode_specific() {
-    assert_eq!(return_button_id(), LOAD_RETURN_BUTTON_ID);
-    assert_eq!(return_button_id(), 222);
+    assert_eq!(SaveLoadMode::Load.return_button_id(), LOAD_RETURN_BUTTON_ID);
+    assert_eq!(LOAD_RETURN_BUTTON_ID, 222);
+    assert_eq!(SaveLoadMode::Save.return_button_id(), SAVE_RETURN_BUTTON_ID);
     assert_eq!(SAVE_RETURN_BUTTON_ID, 242);
 
     assert!(SaveLoadMode::Load.is_return_button(222));
