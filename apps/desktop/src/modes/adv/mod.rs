@@ -5501,7 +5501,7 @@ impl AdvScene {
                 // 那样 `\Wait` 仍会先进入等待状态一次。接上这条之后才与原版
                 // 「按住 Ctrl 时 `\Wait` 不产生等待」一致。
                 self.driver.set_skip_held(held);
-                if held {
+                if held && !self.in_backlog { // Backlog 模态期间不清暂停中的 Wait/过渡计时，关闭后续跑
                     self.auto_left_ms = None;
                     if self.wait_left > 0.0 {
                         println!("  [快进] Ctrl 解除 \\Wait（原剩余 {:.0} ms）", self.wait_left);
@@ -15200,11 +15200,11 @@ mod tests {
 
     #[test]
     fn backlog_open_freezes_wait_and_transition_timers() {
-        let mut scene = make_scene("IDS0001:{\n@1(\n第一句。\n@@)\n\\Wait(500)\n@1(\n第二句。\n@@)\n}/");
+        let mut scene = make_scene("IDS0001:{\n@1(\n第一句。\n@@)\n\\Wait(0.5)\n@1(\n第二句。\n@@)\n}/");
         while !scene.typing.is_page_done() {
             scene.tick(0.05);
         }
-        scene.advance(); // -> Wait(500)
+        scene.advance(); // -> Wait(0.5)（500 ms）
         assert!(scene.wait_left > 0.0);
         scene.open_backlog();
         assert!(scene.in_backlog);
@@ -15217,6 +15217,11 @@ mod tests {
         assert_eq!(scene.backlog.cursors(), cursors_before, "Backlog 打开期间不得推进脚本");
         assert_eq!(scene.driver.state().lines, lines_before);
         assert!(scene.wait_left > 0.0, "Backlog 期间 Wait 计时应暂停而非清零");
+        // Backlog 内按放 Ctrl 也不得清掉暂停中的 Wait（否则关闭后无法续跑）。
+        scene.handle(InputEvent::SkipHeld(true));
+        scene.handle(InputEvent::SkipHeld(false));
+        assert!(scene.wait_left > 0.0, "Backlog 内 Ctrl 不得清零暂停中的 wait_left");
+        assert_eq!(scene.driver.state().lines, lines_before);
 
         // 关闭后 Wait 续跑并推进到下一句，不需要额外输入。
         scene.close_backlog();
