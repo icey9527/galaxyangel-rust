@@ -650,6 +650,15 @@ pub(super) struct Menu {
     selected: usize,
     /// 防止在退场/换场过程中重复点击同一按钮（对应原版 `state = 4` 防重入）。
     pending_action: Option<MenuAction>,
+    /// 从本菜单进子界面（存/读/设置/回标题确认框）时记住的选中下标：
+    /// 子界面 Esc/返回的父级是本菜单（玩家实测，HANDOFF #4），恢复时
+    /// 回到同一项。`close()` 不清它（进子界面正是先 close 再挂起 ADV），
+    /// [`Self::restore_parent`] 消费一次。
+    parent_selected: Option<usize>,
+    /// 已恢复父级、等 `sync` 加载按钮后落地的选中下标。与
+    /// `parent_selected` 分开：恢复即消费资格，加载失败/提前关闭只清
+    /// 这里，不会残留成下一次叠层的误开资格（GPT 审 P1）。
+    pending_selected: Option<usize>,
     /// 系统音效（悬停 / 确认 / 取消）。
     ///
     /// `None` = 没有音频（容器打不开 / 单测 / 无设备）。
@@ -682,6 +691,8 @@ impl Menu {
             buttons: Vec::new(),
             selected: 0,
             pending_action: None,
+            parent_selected: None,
+            pending_selected: None,
             sfx: None,
         }
     }
@@ -724,6 +735,34 @@ impl Menu {
         self.pending_open = true;
     }
 
+    /// 进子界面前记住当前选中项（父级恢复用，见 `parent_selected`）。
+    pub(super) fn remember_parent(&mut self) {
+        self.parent_selected = Some(self.selected);
+    }
+
+    /// 子界面返回父级：若本菜单是父级则重新打开并返回 `true`（一次性）。
+    /// 不是从菜单进的叠层（eyecatch 等）`parent_selected` 为 `None`，不误开。
+    pub(super) fn restore_parent(&mut self) -> bool {
+        if self.open {
+            return false;
+        }
+        let Some(selected) = self.parent_selected.take() else {
+            return false;
+        };
+        self.pending_selected = Some(selected);
+        self.request_open();
+        true
+    }
+
+    /// `sync` 加载完按钮后定选中项：父级恢复回到记住的那一项，越界回 0；
+    /// 普通打开（无记忆）恒 0，与原行为一致。
+    fn take_parent_selected(&mut self, count: usize) -> usize {
+        self.pending_selected
+            .take()
+            .filter(|i| *i < count)
+            .unwrap_or(0)
+    }
+
     /// 立刻关掉（不播收场动画）。
     ///
     /// 原版 `sub_412D20` 的 Esc 会先起一个收场特效再 `state = 5`；
@@ -732,6 +771,7 @@ impl Menu {
     pub(super) fn close(&mut self) {
         self.open = false;
         self.pending_open = false;
+        self.pending_selected = None;
         if let Some(scene) = self.scene.take() {
             // 没有 `Renderer`：摘下来等下一次 `sync` / `release_gpu` 释放 owned 句柄（docs/163）。
             self.retired.push(scene);
@@ -771,6 +811,8 @@ impl Menu {
         }
         self.open = false;
         self.pending_open = false;
+        self.parent_selected = None;
+        self.pending_selected = None;
         self.buttons.clear();
         self.selected = 0;
         self.pending_action = None;
@@ -889,8 +931,8 @@ impl Menu {
                     scene.variant_count('b')
                 );
                 self.scene = Some(scene);
+                self.selected = self.take_parent_selected(buttons.len());
                 self.buttons = buttons;
-                self.selected = 0;
             }
             Err(why) => {
                 eprintln!("  [菜单] 加载失败：{why}");
@@ -898,6 +940,7 @@ impl Menu {
                 // **把 `open` 也清掉**：不清的话菜单永远处于「开着但没场景」，
                 // `handle` 会把所有输入都吞掉 —— 玩家会觉得键盘坏了。
                 self.open = false;
+                self.pending_selected = None;
             }
         }
         true
@@ -1229,6 +1272,8 @@ impl Menu {
             buttons,
             selected: 0,
             pending_action: None,
+            parent_selected: None,
+            pending_selected: None,
             sfx: None,
         }
     }
@@ -1570,6 +1615,41 @@ mod tests {
             menu.select(1);
         }
         assert_eq!(menu.selected_action(), Some(MenuAction::Load));
+    }
+
+    /// 父级恢复（HANDOFF #4）：菜单进子界面记住选中项，close 不清，
+    /// 返回时重开且选中项回到原位；非菜单叠层不误开；一次性。
+    #[test]
+    fn parent_restore_reopens_at_remembered_selection_once() {
+        let mut menu = Menu::with_buttons_for_test(MENU_BUTTON_FORWARD.to_vec());
+        menu.select(1);
+        menu.select(1);
+        assert_eq!(menu.selected_action(), Some(MenuAction::Config));
+        menu.remember_parent();
+        menu.close();
+        assert!(!menu.is_open());
+        assert!(menu.restore_parent(), "子界面返回必须恢复父级菜单");
+        assert!(menu.is_open());
+        assert_eq!(menu.take_parent_selected(5), 2, "选中项回到进子界面那一项");
+        assert!(!menu.restore_parent(), "恢复是一次性的");
+        // 越界记忆回 0；无记忆普通打开回 0。
+        menu.selected = 9;
+        menu.remember_parent();
+        assert_eq!(menu.take_parent_selected(5), 0);
+        assert_eq!(menu.take_parent_selected(5), 0);
+        // 残留防护：恢复后提前关闭，资格已消费、待恢复选中已清，
+        // 下一次叠层返回/普通打开都不误开、不恢复旧选项。
+        menu.selected = 1;
+        menu.remember_parent();
+        menu.close();
+        assert!(menu.restore_parent());
+        menu.close();
+        assert!(!menu.restore_parent(), "资格已消费，不得残留误开");
+        assert_eq!(menu.take_parent_selected(5), 0);
+        // 没从菜单进过：不误开。
+        let mut fresh = Menu::new();
+        assert!(!fresh.restore_parent());
+        assert!(!fresh.is_open());
     }
 
     #[test]
@@ -2187,6 +2267,8 @@ mod tests {
             buttons: vec![(95, MenuAction::Close)],
             selected: 0,
             pending_action: None,
+            parent_selected: None,
+            pending_selected: None,
             sfx: None,
         };
 
@@ -2285,6 +2367,8 @@ mod tests {
             buttons: vec![(95, MenuAction::Close)],
             selected: 0,
             pending_action: None,
+            parent_selected: None,
+            pending_selected: None,
             sfx: None,
         }
     }
@@ -2356,6 +2440,8 @@ mod tests {
             buttons: MENU_BUTTON_FORWARD.to_vec(),
             selected: 0,
             pending_action: None,
+            parent_selected: None,
+            pending_selected: None,
             sfx: Some(silent_sfx()),
         };
         menu.set_sfx(Some(silent_sfx()));
@@ -2632,6 +2718,8 @@ mod tests {
             buttons: MENU_BUTTON_FORWARD.to_vec(),
             selected: 0,
             pending_action: None,
+            parent_selected: None,
+            pending_selected: None,
             sfx: None,
         };
         let (x, y) = button_center(&menu, 91).expect("91 可见");

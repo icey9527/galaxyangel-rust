@@ -1679,13 +1679,6 @@ struct AdvScene {
     save_data: progress::SaveData,
     /// 暂停菜单确认换场后排队的场景请求（由 `AdvSession::take_scene_request` 消费）。
     menu_request: Option<crate::modes::router::SceneRequest>,
-    /// 暂停菜单是当前叠层（Save/Load/Config/Dialog）的父级：叠层 Esc/返回时
-    /// 应回到暂停菜单，而不是直接回 ADV 正文（docs/95 §2.2：返回上一级
-    /// 「无论是主标题还是 ESC 菜单」统一走返回按钮或 Esc）。
-    /// `take_scene_request` 交出菜单请求时置位，宿主 `OverlayBackToAdv`
-    /// 调 [`Self::on_overlay_returned`] 消费并重开菜单；读档成功/回标题
-    /// 两条路会丢弃整个 suspended ADV，此位随之消失，不会误开。
-    menu_parent_pending: bool,
     /// 自动播页翻页倒计时（毫秒）。`Some(ms)` 表示正在倒计时，`None` 表示未启动或已取消。
     auto_left_ms: Option<f32>,
     /// Ctrl 快进按住状态（`0x424C5x` + `0x41F5E0`，无条件跳过，无已读判定）。
@@ -2702,7 +2695,6 @@ impl AdvScene {
             bgm_muted: false,
             save_data: progress::SaveData::default(),
             menu_request: None,
-            menu_parent_pending: false,
             auto_left_ms: None,
             skip_held: false,
             menu_open: false,
@@ -2911,11 +2903,11 @@ impl AdvScene {
 
     fn take_scene_request(&mut self) -> Option<crate::modes::router::SceneRequest> {
         if let Some(req) = self.menu_request.take() {
+            // 父级是暂停菜单：子界面 Esc/返回时由宿主调 `restore_menu_parent`
+            // 把菜单重新打开（HANDOFF #4 玩家实测），先记住选中项再关。
+            self.menu.remember_parent();
             self.menu.close();
             self.menu_open = false;
-            // 菜单是叠层的父级：先关掉（叠层期间不画菜单），但记下父级，
-            // 叠层 Esc/返回时由 `on_overlay_returned` 重开。
-            self.menu_parent_pending = true;
             return Some(req);
         }
         // ★ `\Exit(5)` 过场按钮（docs/126）：`0x40E420` 的 `0x48AB` → `sub_40B210`
@@ -2937,20 +2929,6 @@ impl AdvScene {
     pub(crate) fn on_overlay_dialog_result(&mut self, result: u32) {
         if let Some(eye) = self.eyecatch.as_mut() {
             eye.on_parent_result(result);
-        }
-    }
-
-    /// 叠层关闭、suspended ADV 被放回时宿主调用：父级是暂停菜单就重开菜单
-    /// （Esc 从 Save/Load/Config/Dialog 返回的是菜单，不是 ADV 正文）。
-    /// 只重开菜单层本身，不重跑 `capture_adv_exit`/`note_map_esc`——
-    /// 快照尾部在最初打开菜单时已捕获，重跑会覆盖 `[452]/[456]`。
-    /// eyecatch 发起的叠层没有菜单父级，此调用为 no-op。
-    pub(crate) fn on_overlay_returned(&mut self) {
-        if self.menu_parent_pending {
-            self.menu_parent_pending = false;
-            self.menu_open = true;
-            self.menu.request_open();
-            println!("  [菜单] 叠层返回 → 重开暂停菜单（父级）");
         }
     }
 
@@ -8347,6 +8325,22 @@ impl AdvScene {
         }
     }
 
+    /// 新建 ADV 会话时用窗口级光标的当前坐标播种 `mouse_pos`：标题/叠层
+    /// 阶段指针没动过也要有自绘箭头（否则切入 ADV 后指针消失到第一次移动）。
+    pub(crate) fn seed_pointer(&mut self, pos: Option<(f32, f32)>) {
+        self.mouse_pos = pos;
+    }
+
+    /// 叠层返回父级时恢复暂停菜单（仅当叠层是从菜单进的，见
+    /// `Menu::restore_parent`）；返回是否真的恢复了。
+    pub(crate) fn restore_menu_parent(&mut self) -> bool {
+        let restored = self.menu.restore_parent();
+        if restored {
+            self.menu_open = true;
+        }
+        restored
+    }
+
     /// 除指针之外的全部精灵，按层序从下到上排好。
     ///
     /// 调用方是 [`Self::sprites`]（它负责补上指针）。**不要**直接调用本函数，
@@ -10610,6 +10604,16 @@ impl AdvSession {
         self.0.observe_host_pointer(event);
     }
 
+    /// 新会话光标播种（见 `AdvScene::seed_pointer`）。
+    pub(crate) fn seed_pointer(&mut self, pos: Option<(f32, f32)>) {
+        self.0.seed_pointer(pos);
+    }
+
+    /// 叠层返回父级时恢复暂停菜单（见 `AdvScene::restore_menu_parent`）。
+    pub(crate) fn restore_menu_parent(&mut self) -> bool {
+        self.0.restore_menu_parent()
+    }
+
     pub(crate) fn busy(&self) -> bool {
         self.0.busy()
     }
@@ -10634,12 +10638,6 @@ impl AdvSession {
     /// `OverlayBackToAdv` 交回；见 [`AdvScene::on_overlay_dialog_result`]。
     pub(crate) fn on_overlay_dialog_result(&mut self, result: u32) {
         self.0.on_overlay_dialog_result(result);
-    }
-
-    /// 叠层返回 ADV：父级是暂停菜单时重开菜单。见
-    /// [`AdvScene::on_overlay_returned`]。
-    pub(crate) fn on_overlay_returned(&mut self) {
-        self.0.on_overlay_returned();
     }
 
     pub(crate) fn take_scene_request(&mut self) -> Option<crate::modes::router::SceneRequest> {
@@ -23717,10 +23715,7 @@ mod eyecatch_buttons_tests {
         assert_eq!(scene.eyecatch.as_ref().unwrap().phase(), eyecatch_scene::Phase::PlayingIn);
     }
 
-    /// 叠层往返（AdvScene 层）：`take_scene_request` 交出 Load 请求后，过场仍在原位；
-    /// 模拟 `OpenAdvOverlay` 期间 ADV 不 tick，`OverlayBackToAdv` 恢复 suspended ADV 后：
-    /// 过场仍显示同一帧（`.rat` 还在、相位不变）、busy=false，再点 108 照常走完回 ADV。
-        /// ★ Esc 返回暂停菜单父级（docs/95 §2.2）：菜单交出 Save/Load/Config/Dialog
+    /// ★ Esc 返回暂停菜单父级（docs/95 §2.2）：菜单交出 Save/Load/Config/Dialog
     /// 请求时菜单先关（叠层期间不画），叠层 Esc/返回放回 ADV 时必须重开菜单，
     /// 不能直接落回 ADV 正文。没有菜单父级（eyecatch 发起）时返回是 no-op，
     /// 且父级标记只消费一次。
@@ -23734,20 +23729,22 @@ mod eyecatch_buttons_tests {
         ));
         assert!(scene.take_scene_request().is_some());
         assert!(!scene.menu.is_open(), "叠层期间菜单关闭");
-        assert!(scene.menu_parent_pending, "父级标记已记下");
 
-        scene.on_overlay_returned();
-        assert!(scene.menu.is_open(), "Esc 返回应重开暂停菜单父级");
+        assert!(scene.restore_menu_parent(), "Esc 返回应重开暂停菜单父级");
+        assert!(scene.menu.is_open());
         assert!(scene.menu_open);
-        assert!(!scene.menu_parent_pending, "父级标记只消费一次");
+        assert!(!scene.restore_menu_parent(), "父级资格只消费一次");
 
         // 无父级时 no-op：关掉菜单后再返回不得误开。
         scene.menu.close();
         scene.menu_open = false;
-        scene.on_overlay_returned();
+        assert!(!scene.restore_menu_parent());
         assert!(!scene.menu.is_open());
     }
 
+    /// 叠层往返（AdvScene 层）：`take_scene_request` 交出 Load 请求后，过场仍在原位；
+    /// 模拟 `OpenAdvOverlay` 期间 ADV 不 tick，`OverlayBackToAdv` 恢复 suspended ADV 后：
+    /// 过场仍显示同一帧（`.rat` 还在、相位不变）、busy=false，再点 108 照常走完回 ADV。
     #[test]
     fn eyecatch_stays_alive_across_an_overlay_roundtrip() {
         let Some((mut scene, table, pages_before)) = scene_at_rest(3) else {
@@ -23854,6 +23851,26 @@ mod eyecatch_buttons_tests {
     /// `mouse_pos`，不派发点击/推进。`OverlayBackToAdv` 后 ADV 自绘指针必须和真实
     /// pointer 同坐标（不能跳回进叠层前压 108 的旧位置）；且宿主画指针时 ADV 的
     /// `sprites()` 不再 push 第二套（同帧恰好一个箭头）。
+    /// Esc 父级 + 光标播种：菜单请求被取走后，叠层返回恢复菜单（一次性）；
+    /// 没从菜单进时不误开；新会话 seed_pointer 直接定 mouse_pos。
+    #[test]
+    fn overlay_return_restores_menu_parent_and_seed_pointer_sets_pos() {
+        let mut scene = super::tests::make_scene("IDS0001:{\n@1(\nL1\n@@)\n}/");
+        assert!(!scene.restore_menu_parent(), "没进过子界面不误开菜单");
+        assert!(!scene.menu_open);
+        scene.menu_request = Some(crate::modes::router::SceneRequest::plain(
+            crate::modes::router::SceneKind::Save,
+        ));
+        assert!(scene.take_scene_request().is_some());
+        assert!(scene.restore_menu_parent(), "存档 Esc 返回父级暂停菜单");
+        assert!(scene.menu_open && scene.menu.is_open());
+        assert!(!scene.restore_menu_parent(), "恢复一次性");
+        scene.seed_pointer(Some((320.0, 240.0)));
+        assert_eq!(scene.mouse_pos, Some((320.0, 240.0)));
+        scene.seed_pointer(None);
+        assert_eq!(scene.mouse_pos, None, "指针在窗外时播种 None 不画假箭头");
+    }
+
     #[test]
     fn host_pointer_events_keep_the_suspended_adv_pointer_in_sync() {
         let mut scene = super::tests::make_scene("IDS0001:{\n@1(\nL1\n@@)\n@1(\nL2\n@@)\n}/");

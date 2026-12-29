@@ -896,6 +896,7 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     load_map_block.is_some(),
                 ) {
                     Ok(mut session) => {
+                        session.seed_pointer(cursor_coords(cursor));
                         if let Some(block) = load_map_block {
                             // 地图已在 restore-only `start` 里按 `[456]` 打开（不看 state[3]）；
                             // 这里只打一行日志。
@@ -1046,9 +1047,9 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     if let Some(result) = dialog_result {
                         adv.on_overlay_dialog_result(result);
                     }
-                    // Esc/返回的父级是暂停菜单时重开菜单（docs/95 §2.2），
-                    // 不是直接落回 ADV 正文；eyecatch 发起时为 no-op。
-                    adv.on_overlay_returned();
+                    // 父级恢复：从暂停菜单进的叠层，Esc/返回要回到菜单
+                    // （HANDOFF #4；docs/95 §2.2）；eyecatch 等非菜单叠层内部判据自动跳过。
+                    adv.restore_menu_parent();
                     if from_config {
                         let path = config::gas1_io::default_settings_path();
                         if let Ok(gas1) = config::gas1_io::load_or_default(&path) {
@@ -1100,6 +1101,7 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     load_map_block.is_some(),
                 ) {
                     Ok(mut session) => {
+                        session.seed_pointer(cursor_coords(cursor));
                         if let Some(block) = load_map_block {
                             println!(
                                 "  [读档] 快照尾部 [452]=5 → 按 [456]={block} 回地图（原版请求 {{5,1,1,1}}；type=5 不建 ADV 节点）"
@@ -1385,6 +1387,11 @@ fn track_cursor_coords(shared: &SharedCursor, event: InputEvent) {
         }
         _ => {}
     }
+}
+
+/// 窗口级光标当前坐标（切入 ADV 时给新会话播种 `mouse_pos`）。
+fn cursor_coords(shared: &SharedCursor) -> Option<(f32, f32)> {
+    shared.borrow().as_ref().and_then(|layer| layer.mouse())
 }
 
 /// 把光标层挂到这几条回调上（在 `SceneState` 之后调用，见各处的调用点）。
