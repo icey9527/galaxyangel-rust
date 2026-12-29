@@ -301,9 +301,6 @@ pub struct ProgressRecord {
 }
 
 impl ProgressRecord {
-    /// 定长部分字节数（410）。
-    pub const BODY_LEN: usize = RECORD_BODY_LEN;
-
     /// 取 flag `n`（`n < 2048`）。
     ///
     /// 越界返回 `false` 而不是 panic：调用方（UI / 脚本 VM）的 flag id 来自不可信输入。

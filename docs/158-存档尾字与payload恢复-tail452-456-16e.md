@@ -20,7 +20,7 @@
 
 `SaveData`（`game+776` 指针）在 `+172` 内嵌 0x1CC = 460 字节快照；尾部 dword 在快照 `+452`、`+456`。
 GAP0 记录的 460 字节体与快照同序：`ProgressRecord::unknown_tail_u32: [u32;2]` 就落在记录偏移 452/456
-（`crates/fmt-save/src/gap0.rs:300,410,449-450`；`Default = [1,0]` 在 L468，对应 `sub_412570`/`sub_406AC0` 的初始值）。
+（`crates/fmt-save/src/gap0.rs:300,407,446-447`；`Default = [1,0]` 在 L465，对应 `sub_412570`/`sub_406AC0` 的初始值）。
 
 ### 2.2 写者集合（全伪 C 搜 `+452` / `+456` / 结构体赋值 460B 拷贝 + 反汇编复核）
 
