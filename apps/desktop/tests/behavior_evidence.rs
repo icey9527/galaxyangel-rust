@@ -1708,7 +1708,7 @@ pub const BEHAVIORS: &[Behavior] = &[
     // 四、ADV 菜单（`apps/desktop/src/modes/adv/menu.rs`）
     // =====================================================================
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:1012",
+        location: "apps/desktop/src/modes/adv/menu.rs:1025",
         what: "菜单：Up / Left / BacklogPrev → 选中项上移",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -1717,7 +1717,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:1016",
+        location: "apps/desktop/src/modes/adv/menu.rs:1029",
         what: "菜单：Down / Right / BacklogNext → 选中项下移",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -1726,14 +1726,14 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:1020",
+        location: "apps/desktop/src/modes/adv/menu.rs:1033",
         what: "菜单：Wheel → 选中项上下移动",
         evidence: Evidence::Unverified {
             reason: "滚轮在原版确实被消费（docs/39:1103 的 0x004048A0），但「在菜单里滚轮 = 移动选中项」这一步没有任何文档把两者绑起来。docs/31:448 的菜单键位表只列了 Tab/Shift+Tab/Enter/Esc/方向，没提滚轮，所以这一步是移植侧补的。",
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:1025",
+        location: "apps/desktop/src/modes/adv/menu.rs:1038",
         what: "菜单：Confirm → 执行当前选中项",
         evidence: Evidence::MachineCode {
             doc: "31-输入映射.md",
@@ -1742,7 +1742,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:1032",
+        location: "apps/desktop/src/modes/adv/menu.rs:1045",
         what: "菜单：PointerMove → 委托 `RatButtonManager::on_mouse_move_reported`（独占模式下 `PtCanClick` 逆序更新焦点切 `%sf` 并播悬停音 `ses_0001.wav`）",
         evidence: Evidence::MachineCode {
             doc: "97-2D界面虚表与音效高亮逆向.md",
@@ -1751,7 +1751,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:1040",
+        location: "apps/desktop/src/modes/adv/menu.rs:1053",
         what: "菜单：PointerLeave → 返回 `MenuEvent::Ignored`（外层已同步清零 `mouse_pos`）",
         evidence: Evidence::MachineCode {
             doc: "55-鼠标指针语义.md",
@@ -1760,7 +1760,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:1043",
+        location: "apps/desktop/src/modes/adv/menu.rs:1056",
         what: "菜单：Click → 委托 `RatButtonManager`（独占模式 + `PtCanClick` 逆序命中 `91..95`）执行，播确认音 `ses_0003.wav`，点空白处忽略",
         evidence: Evidence::MachineCode {
             doc: "92-CGMan按钮系统逆向.md",
@@ -1769,7 +1769,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:1069",
+        location: "apps/desktop/src/modes/adv/menu.rs:1082",
         what: "菜单：Esc → 触发 `SetEffect(2)` 退场动画（`t=11..23`）后关闭菜单并恢复 ADV（不播 `PlaySysSE(2)`）",
         evidence: Evidence::MachineCode {
             doc: "95-菜单动画与存取档按钮逆向.md",
@@ -1799,7 +1799,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/menu.rs:1097",
+        location: "apps/desktop/src/modes/adv/menu.rs:1110",
         what: "菜单：`select` 越界时**回绕**（首尾相接）",
         evidence: Evidence::Unverified {
             reason: "menu.rs 自己在注释里写「越界是否回绕没有直接证据」，然后按手感做了回绕。docs/31:412-417 的 sub_410AF0 反汇编只证明方向键调用 sub_402670/sub_4026E0，没有交代列表末端的行为。",
@@ -3236,7 +3236,7 @@ pub const DOC_CONFLICTS: &[DocConflict] = &[DocConflict {
 /// 所以再加一道：**HEAD 变了，台账就必须由人确认一次**。确认的动作就是
 /// 把 `LEDGER_BASELINE_COMMIT` 改成新 commit —— 改动本身出现在 diff 里，
 /// 审阅的人一眼就能看到「哦，他核对过了」。
-pub const LEDGER_BASELINE_COMMIT: &str = "d6ce3c9";
+pub const LEDGER_BASELINE_COMMIT: &str = "20369d4";
 
 /// 仓库根目录（`apps/desktop` 往上两级）。
 fn repo_root() -> PathBuf {
