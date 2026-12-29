@@ -7097,6 +7097,79 @@ fn d5_code2_empty_chain_wins_but_extra_codes_gate_stays_closed() {
     );
 }
 
+/// D4 纯核心（无真资产）：同名多实例取首次匹配句柄；空槽/找不到为 None；大小写不敏感。
+#[test]
+fn d4_resolve_mu_handles_takes_first_matching_instance() {
+    use super::scene::{resolve_mu_handles_from, UnitHandle};
+    let names: [String; 8] = [
+        "MU103".into(),
+        "mu201".into(),
+        String::new(),
+        "MU999".into(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+    ];
+    let units = [
+        ("MU100", UnitHandle::at_load(0)),
+        ("MU103", UnitHandle::at_load(3)),
+        ("MU103", UnitHandle::at_load(9)),
+        ("MU201", UnitHandle::at_load(6)),
+    ];
+    let got = resolve_mu_handles_from(&names, units.iter().copied());
+    assert_eq!(got[0], Some(UnitHandle::at_load(3)), "同名取首次匹配，不是克隆 slot 9");
+    assert_eq!(got[1], Some(UnitHandle::at_load(6)), "ASCII 不区分大小写");
+    assert_eq!(got[2], None, "空槽");
+    assert_eq!(got[3], None, "装载时找不到");
+}
+
+/// D4（docs/250）：判定名单按装载时解析的句柄比对，不按 `mu_id` 文本。
+/// 0111 保护名单=[MU103]；装载后塞入一个同名 MU103 的克隆实例（新句柄）：
+/// 只杀克隆 → 不判负（被解析的原实例还活着）；只杀原实例 → 判 code 7
+/// （同名克隆存活不挡，旧文本口径会误判为未消失）。
+#[test]
+fn d4_protected_list_matches_handle_not_mu_id_text() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert_eq!(scene.rules().protected_list(), vec!["MU103"]);
+    let orig = scene
+        .debug_units_mut()
+        .iter()
+        .position(|u| u.mu_id == "MU103")
+        .expect("0111 有 MU103");
+    let mut clone = scene.debug_units_mut()[orig].clone();
+    clone.handle = super::scene::UnitHandle::at_load(10_000);
+    assert_ne!(clone.handle, scene.debug_units_mut()[orig].handle);
+    scene.debug_units_mut().push(clone);
+    let clone_idx = scene.debug_units_mut().len() - 1;
+    assert_eq!(scene.judge_for_test(), None, "对照：原实例与克隆都活 → 不判负");
+
+    scene.debug_units_mut()[clone_idx].alive = false;
+    scene.debug_units_mut()[clone_idx].hp = 0;
+    assert_eq!(
+        scene.judge_for_test(),
+        None,
+        "只杀同名克隆：被解析的原实例仍活 → 不判负"
+    );
+
+    scene.debug_units_mut()[clone_idx].alive = true;
+    scene.debug_units_mut()[orig].alive = false;
+    scene.debug_units_mut()[orig].hp = 0;
+    assert_eq!(
+        scene.judge_for_test(),
+        None,
+        "默认关（M1_ENABLE_D4_HANDLE_JUDGE=false）：旧文本口径，同名克隆存活挡住判负"
+    );
+    scene.force_d4_handle_judge_for_test(true);
+    assert_eq!(
+        scene.judge_for_test(),
+        Some(7),
+        "D4 开：只杀被解析的原实例，同名克隆存活不挡 → code 7"
+    );
+}
+
 
 /// docs/279：**默认关** —— 开关关时 MU100/WE100 第二实例一行都不跑：
 /// 不建态、不同步 au、不打印、不让位（MU100 仍按旧 M1 占位开火）。

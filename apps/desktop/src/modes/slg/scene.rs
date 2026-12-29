@@ -579,6 +579,14 @@ pub(crate) const M1_ENABLE_MU202_MOVE: bool = false;
 /// docs/287：名字保留（既有夹具/回归引用它），语义 = **EF 攻击者（MU202 + MU206）共享的 FIRE 开关**。
 pub(crate) const M1_ENABLE_MU202_FIRE: bool = false;
 
+/// docs/290（判定 D4）：**名单按 handle 比对的总开关**。默认 **false**。
+///
+/// 关闭时（默认）：保护/指定/到达三张名单仍按旧口径扫 `mu_id` 文本，默认局逐字不变。
+/// 打开时（仅测试夹具）：名单在装载时解析为 [`UnitHandle`]，判定只认被解析的那一实例
+/// （原版 `unit+20/+24` id+gen 语义，docs/250 §3.4 D4）；同 MU id 多实例时同名其它
+/// 实例不计。放开进默认局需另行批准（与默认关实例放开实验同批评估）。
+pub(crate) const M1_ENABLE_D4_HANDLE_JUDGE: bool = false;
+
 /// docs/285：MU202 的 EF 机动对（docs/287 起是 [`M1_REAL_EF_ATTACKERS`] 的第一行；保留原文导出）。
 /// 目标 MU100 静止于 au 帧 `GA001`（**子集口径**：本实例不驱动目标的机动）。
 #[cfg(feature = "slg-real")]
@@ -2342,9 +2350,54 @@ impl M1Weapon {
     }
 }
 
+/// 单位句柄（docs/250 D4）：原版判定比 handle（`unit+20/+24` 的 id+gen），不比
+/// `MU###` 文本——同 MU id 多实例时，名单只认装载时解析到的那一实例。
+/// `slot` = 装载顺序下标（先 AW 后 EF，与 `units` 同序）；`generation` 本场恒 1
+/// （M1 无增援/复活，对象不回收重用；保留字段对齐原版 id+gen 形状）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct UnitHandle {
+    pub slot: u32,
+    pub generation: u32,
+}
+
+impl UnitHandle {
+    pub(crate) fn at_load(slot: usize) -> Self {
+        Self { slot: slot as u32, generation: 1 }
+    }
+}
+
+/// 把名单（8 槽 MU 名，空串=空槽）按首次匹配（ASCII 不区分大小写，同旧文本口径）
+/// 解析为句柄；空槽与装载时找不到的名单都为 `None`（判定侧再区分，见各 check）。
+pub(crate) fn resolve_mu_handles(
+    names: &[String; 8],
+    units: &[M1Unit],
+) -> [Option<UnitHandle>; 8] {
+    resolve_mu_handles_from(names, units.iter().map(|u| (u.mu_id.as_str(), u.handle)))
+}
+
+/// [`resolve_mu_handles`] 的纯核心（无真资产也可单测）：同名多实例取首次匹配的句柄。
+pub(crate) fn resolve_mu_handles_from<'a>(
+    names: &[String; 8],
+    units: impl Iterator<Item = (&'a str, UnitHandle)> + Clone,
+) -> [Option<UnitHandle>; 8] {
+    std::array::from_fn(|i| {
+        let name = &names[i];
+        if name.is_empty() {
+            None
+        } else {
+            units
+                .clone()
+                .find(|(mu_id, _)| mu_id.eq_ignore_ascii_case(name))
+                .map(|(_, handle)| handle)
+        }
+    })
+}
+
 /// 一个战斗单位（AW 或 EF）。字段/语义见 docs/174 §2.5；**M1 只用到其中一部分**。
 #[derive(Debug, Clone)]
 pub(crate) struct M1Unit {
+    /// 稳定句柄（docs/250 D4；判定名单按它比对，不按 `mu_id` 文本）。
+    pub handle: UnitHandle,
     /// `MU###`（记录 +0；= 对象 `unit+428`）。
     pub mu_id: String,
     /// `UN####`（记录 +1；= `unit+430`）。
@@ -2637,6 +2690,14 @@ pub(crate) struct SlgScene {
     files_read: Vec<String>,
     load_notes: Vec<String>,
     rules: StageRules,
+    /// docs/250 D4：三张判定名单（保护/指定/到达）装载时解析到的单位句柄，
+    /// 与 `rules.protected/target_mus/arrival_mus` 同槽序；判定只比句柄+alive。
+    /// docs/290 D4 开关的运行时镜像（默认 [`M1_ENABLE_D4_HANDLE_JUDGE`]=false；
+    /// 仅测试夹具可打开，见 `force_d4_handle_judge_for_test`）。
+    d4_handle_judge_on: bool,
+    protected_handles: [Option<UnitHandle>; 8],
+    target_handles: [Option<UnitHandle>; 8],
+    arrival_handles: [Option<UnitHandle>; 8],
     /// docs/269：STAGE `#82` 的到达区域四边形几何（code 4）。**仅** [`M1_ENABLE_ARRIVAL_CODE4`]
     /// 打开且 `#211` ON 时在 [`SlgScene::start_with`] 里读取；默认恒 `None`（0111/0121 不读 `#82`）。
     arrival_mesh: Option<fmt_x::ArrivalMesh>,
@@ -3142,6 +3203,7 @@ impl SlgScene {
                     .and_then(PilotCombat::from_pilot)
                     .map(|pc| CombatStats::new(&pc, armor, t952));
                 units.push(M1Unit {
+                    handle: UnitHandle::at_load(units.len()),
                     mu_id: spawn.unit_id.clone(),
                     un_type: spawn.unit_type.clone(),
                     name: def.name.clone(),
@@ -3189,6 +3251,9 @@ impl SlgScene {
         } else {
             None
         };
+        let protected_handles = resolve_mu_handles(&rules.protected, &units);
+        let target_handles = resolve_mu_handles(&rules.target_mus, &units);
+        let arrival_handles = resolve_mu_handles(&rules.arrival_mus, &units);
         let aw_total = units.iter().filter(|u| u.is_aw()).count();
         let ef_total = units.len() - aw_total;
         let mut scene = Self {
@@ -3198,6 +3263,10 @@ impl SlgScene {
             files_read,
             load_notes,
             rules,
+            d4_handle_judge_on: M1_ENABLE_D4_HANDLE_JUDGE,
+            protected_handles,
+            target_handles,
+            arrival_handles,
             arrival_mesh,
             spa_combat,
             units,
@@ -9969,6 +10038,28 @@ impl SlgScene {
         None
     }
 
+    /// D4：句柄指向的实例是否仍存活（`alive` 仍是 hp>0 近似，D2 未动）。
+    fn handle_alive(&self, handle: Option<UnitHandle>) -> bool {
+        handle.is_some_and(|h| self.units.iter().any(|u| u.alive && u.handle == h))
+    }
+
+    /// 名单槽是否仍有存活实例：D4 开关开 → 只认装载时解析的句柄；关（默认）→
+    /// 旧口径扫 `mu_id` 文本（ASCII 不区分大小写）。
+    fn listed_alive(&self, name: &str, handle: Option<UnitHandle>) -> bool {
+        if self.d4_handle_judge_on {
+            self.handle_alive(handle)
+        } else {
+            self.units
+                .iter()
+                .any(|u| u.alive && u.mu_id.eq_ignore_ascii_case(name))
+        }
+    }
+
+    /// 仅测试夹具：打开 docs/290 D4 句柄判定（生产路径恒为默认关）。
+    pub(super) fn force_d4_handle_judge_for_test(&mut self, on: bool) {
+        self.d4_handle_judge_on = on;
+    }
+
     /// code 7：照抄 docs/174 §7.3 的 `v180[0..7]` 语义。
     ///
     /// - `v[i]=1`；空槽 → `((~0x7508_mask)>>6)&1`：AND（0x20，bit6=0）→ **1**；
@@ -9984,11 +10075,9 @@ impl SlgScene {
             if name.is_empty() {
                 // ((~mask) >> 6) & 1：AND 模式（mask 无 0x40）→ 1；ANY → 0。
                 v[i] = if self.rules.protected_any { 0 } else { 1 };
-            } else if self
-                .units
-                .iter()
-                .any(|u| u.alive && u.mu_id.eq_ignore_ascii_case(name))
-            {
+            } else if self.listed_alive(name, self.protected_handles[i]) {
+                // D4 开时只认装载时解析到的那一实例；同名其它实例存活不算。
+                // 名单装载时找不到（handle=None）→ v 保持 1（同旧口径：消失）。
                 v[i] = 0;
             }
         }
@@ -10026,13 +10115,11 @@ impl SlgScene {
             if self.head_ends_active_chain() {
                 return Some(2);
             }
-            let targets = self.rules.target_list();
-            if !targets.is_empty()
-                && targets.iter().all(|name| {
-                    !self
-                        .units
-                        .iter()
-                        .any(|u| u.alive && u.mu_id.eq_ignore_ascii_case(name))
+            // D4 开时名单按句柄判消失（同名其它实例不挡）；装载时找不到的槽同旧口径算消失。
+            let named = self.rules.target_mus.iter().filter(|n| !n.is_empty()).count();
+            if named > 0
+                && self.rules.target_mus.iter().enumerate().all(|(i, name)| {
+                    name.is_empty() || !self.listed_alive(name, self.target_handles[i])
                 })
             {
                 return Some(2);
@@ -10071,9 +10158,9 @@ impl SlgScene {
     /// 几何，同 tick 其它单位即便在区域内也不判胜（下一逻辑帧重来）。所以这里**不能**在第一个通过
     /// 几何的匹配单位处提前 `return Some(4)`。
     ///
-    /// M1 近似：原版按句柄 `(id&0xFFF, gen&0xFFFFF)` 匹配 + 活链遍历；M1 没有句柄/代次，按
-    /// `mu_id`（ASCII 不区分大小写，同 check_protected 口径）匹配，`u.alive`（hp>0）近似
-    /// `float[u+1192] <= 0`（docs/268 §2.5 / §8 C4-6）。
+    /// D4 已接：按装载时解析的 [`UnitHandle`] 匹配（原版 `(id&0xFFF, gen&0xFFFFF)`）；
+    /// 仍近似：`u.alive`（hp>0）近似 `float[u+1192] <= 0`（docs/268 §2.5 / §8 C4-6），
+    /// 活链遍历顺序以 `units` 顺序代之。
     pub(super) fn check_arrival(&self) -> Option<u8> {
         if !self.rules.arrival_win {
             return None;
@@ -10084,8 +10171,20 @@ impl SlgScene {
             if !u.alive {
                 continue;
             }
-            for name in self.rules.arrival_mus.iter() {
-                if name.is_empty() || !u.mu_id.eq_ignore_ascii_case(name) {
+            for (name, handle) in self
+                .rules
+                .arrival_mus
+                .iter()
+                .zip(self.arrival_handles.iter())
+            {
+                // D4 开时到达名单按句柄匹配（原版 (id&0xFFF, gen&0xFFFFF)）；
+                // 关（默认）时按旧口径比 mu_id 文本。
+                let hit = if self.d4_handle_judge_on {
+                    *handle == Some(u.handle)
+                } else {
+                    !name.is_empty() && u.mu_id.eq_ignore_ascii_case(name)
+                };
+                if !hit {
                     continue;
                 }
                 matched = true;
@@ -16640,6 +16739,8 @@ impl SlgScene {
     ) {
         self.rules.arrival_win = arrival_win;
         self.rules.arrival_mus = arrival_mus.map(|s| s.to_string());
+        // docs/290 D4：名单更换必须同步重解析句柄，否则 D4 开时 code4 用旧句柄。
+        self.arrival_handles = resolve_mu_handles(&self.rules.arrival_mus, &self.units);
         self.arrival_mesh = mesh;
     }
 
