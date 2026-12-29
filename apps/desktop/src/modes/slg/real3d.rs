@@ -510,6 +510,17 @@ const FX_WE200_HIT_TINT: f32 = 0.95;
 const FX_WE200_HIT_ATLAS_HALF_MIN: f32 = 6.0;
 const FX_WE200_HIT_ATLAS_HALF_MAX: f32 = 22.0;
 const FX_WE200_HIT_ATLAS_TINT: f32 = 1.0;
+/// `oe080A03` 多粒子发射器切片开关（**默认关**，2026-12-29 路 I）。
+///
+/// 已有真值证据（docs/233 实测资产字段）：`[Emitter] interval=0.001s`、`radius_base=1`、
+/// 欧拉随机 360°/360°、`local_space=0`；`[Particle] fade_in/hold/fade_out=0/0.9/0.1`
+/// （单粒子寿命 1.0s）、`speed_base=100`、`spin_base=-9`；表外层总寿命 1.110s。
+/// 证据不足、故默认关的部分：`speed_base` 的方向基准（沿随机欧拉方向？沿弹体 dir？）、
+/// 二次向量（`translation_jitter=(0,0,-100)` + `secondary_length_random=200`）的语义、
+/// `spin_base=-9` 的单位（度/秒？弧度/秒？）均未逆向证实。关时逐位保持 docs/233 的
+/// 单 billboard 近似；开时走 [`oe080a03_multi_particle_plan`] 的标注假设模型，
+/// 不得宣称 1:1。放开前须补原版发射器语义取证 + 真机截图对照。
+const FX_OE080A03_MULTI_PARTICLE_EMITTER_ENABLED: bool = false;
 
 /// docs/237（WE202 槽3，docs/236 §7）：枪口 CEffect 符号 `SLG_EFFECT_MUZZLE_LargeBeam002`
 /// → EFSm2Nm #103 → EffectsA #103 = `oe103A.tbl` → `oe103A01.mox`（真实网格+motion），表寿命 0.133s。
@@ -988,6 +999,14 @@ impl FxKillFireball {
     }
 }
 
+/// `oe080A03.mox` 的真实 `[Emitter]`/`[Particle]` type0 全字段（默认关多粒子切片用）。
+/// 仅 `oe080A03` 填充；同型近似的 `oe070A03`/`oe338A01` 恒 `None`（本路不扩散）。
+#[derive(Clone, Debug)]
+struct HitParticleEmitter {
+    emitter: fmt_x::MoxParticleEmitterSpec,
+    particle: fmt_x::MoxParticleSpec,
+}
+
 /// docs/233：`oe080A03.mox`（命中表 Effect2）的真实粒子 mox → **单 billboard 展示近似**。
 ///
 /// 真实资产不是 `.x` 网格：`[Particle] Num=1 type0`、`[Emitter] Num=1 type0`、
@@ -1002,6 +1021,8 @@ impl FxKillFireball {
 /// (`oe080A.tbl` Effect2 的 start/fade_in/hold/fade_out) × 真实 `[Particle]` 内层时序；**没有**
 /// 实现原版发射器（每 1ms 发射、二次向量/速度/随机方向、逐粒子独立年龄与自旋）。
 /// 因此本层是**近似**，命中主体可见层是真实网格+motion 的 `oe080A01` / `oe080A02`。
+/// 2026-12-29 路 I 另加**默认关**多粒子切片（[`FX_OE080A03_MULTI_PARTICLE_EMITTER_ENABLED`]）：
+/// 真实字段已解析入 `multi_particle`，但速度方向/二次向量/自旋语义未证，关时行为不变。
 #[derive(Clone, Debug)]
 struct We200HitAtlas {
     /// 真实 `oe080A.tbl` Effect2 的时序（start/fade_in/hold/fade_out；总 1.110s）。
@@ -1014,6 +1035,9 @@ struct We200HitAtlas {
     particle_fade_out: f32,
     /// 真实 `[Emitter]`/`[Particle]` 原始字段摘要（日志/诊断用；不参与绘制）。
     spec_note: String,
+    /// 默认关多粒子发射器切片的真实字段（仅 `oe080A03` 且严格解析成功时 `Some`；
+    /// 开关 [`FX_OE080A03_MULTI_PARTICLE_EMITTER_ENABLED`] 关时不参与绘制）。
+    multi_particle: Option<HitParticleEmitter>,
 }
 
 impl We200HitAtlas {
@@ -1523,6 +1547,26 @@ fn we200_hit_plan(
     atlas: Option<&We200HitAtlas>,
     camera_forward: [f32; 3],
 ) -> Vec<FxDrawCpu> {
+    // 默认关：与 docs/233 单 billboard 逐位一致（种子不参与）。
+    we200_hit_plan_with_emitter(at, dir, up, age, slots, atlas, camera_forward, false, 0)
+}
+
+/// [`we200_hit_plan`] + `oe080A03` 多粒子发射器切片（`emitter_enabled` 仅由
+/// [`FX_OE080A03_MULTI_PARTICLE_EMITTER_ENABLED`] 或单测传入；`seed` 须对同一次命中
+/// 每帧恒定，如 shot_id/seq 哈希）。开且真实字段齐备时粒子段改走多粒子计划，
+/// 否则回退单 billboard；A01/A02 网格段不变。
+#[allow(clippy::too_many_arguments)]
+fn we200_hit_plan_with_emitter(
+    at: [f32; 3],
+    dir: [f32; 3],
+    up: [f32; 3],
+    age: f32,
+    slots: &[FxHitSlot],
+    atlas: Option<&We200HitAtlas>,
+    camera_forward: [f32; 3],
+    emitter_enabled: bool,
+    seed: u64,
+) -> Vec<FxDrawCpu> {
     if !age.is_finite() || age < 0.0 {
         return Vec::new();
     }
@@ -1552,6 +1596,19 @@ fn we200_hit_plan(
         });
     }
     if let Some(a) = atlas {
+        if emitter_enabled {
+            if let Some(mp) = a.multi_particle.as_ref() {
+                out.extend(oe080a03_multi_particle_plan(
+                    at,
+                    age,
+                    a,
+                    mp,
+                    camera_forward,
+                    seed,
+                ));
+                return out;
+            }
+        }
         let outer = a.stage.alpha_at(age);
         let inner = a.inner_alpha(age);
         if outer > 0.0 && inner > 0.0 {
@@ -1567,6 +1624,86 @@ fn we200_hit_plan(
                 });
             }
         }
+    }
+    out
+}
+
+/// `oe080A03` 多粒子发射器计划（纯函数；**默认关切片，假设模型，非 1:1**）。
+///
+/// 用真实字段的部分：发射时刻 `birth_k = stage.start + (k+1)·interval`（与 docs/226
+/// `oe050A03` 同约定；真实 interval=0.001、表总长 1.110 → 约 1109 个）、单粒子寿命与
+/// 内层 alpha（`fade_in/hold/fade_out=0/0.9/0.1`，逐粒子独立年龄）、外层表 alpha、
+/// 出生偏移球（`radius_base + rand·radius_random` + 两随机欧拉角，复用
+/// [`kill_particle_offset`]）、quad 真实名义尺寸（模型局部 ±1，scale=1，不做展示放大）、
+/// 固定种子确定性（同一次命中每帧/每粒子恒定，不逐帧重抽）。
+///
+/// **未证实、明确标注的假设**：速度方向取出生偏移的径向单位向量，速率
+/// `speed_base + rand·speed_random`（真实 100/0）；二次向量
+/// （`translation_jitter`/`secondary_*`）与自旋（`spin_base=-9`，单位未证）**不应用**。
+/// 安全上限 4096 仅防坏资产（真实约 1109）。并发存活约 `寿命/interval ≈ 1000` 个
+/// billboard——这也是默认关的性能理由之一，放开前须评估 draw 成本/合批。
+fn oe080a03_multi_particle_plan(
+    at: [f32; 3],
+    age: f32,
+    atlas: &We200HitAtlas,
+    mp: &HitParticleEmitter,
+    camera_forward: [f32; 3],
+    seed: u64,
+) -> Vec<FxDrawCpu> {
+    let outer = atlas.stage.alpha_at(age);
+    let interval = mp.emitter.interval;
+    let total = atlas.stage.total();
+    if !(outer > 0.0
+        && interval.is_finite()
+        && interval > 0.0
+        && total.is_finite()
+        && total > 0.0)
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut k = 0usize;
+    while k < 4096 {
+        let birth = atlas.stage.start + (k as f32 + 1.0) * interval;
+        if !(birth < total) {
+            break;
+        }
+        k += 1;
+        let p_age = age - birth;
+        if p_age < 0.0 {
+            continue;
+        }
+        let inner = kill_particle_inner_alpha(&mp.particle, p_age);
+        if inner <= 0.0 {
+            continue;
+        }
+        let idx = k - 1;
+        let off = kill_particle_offset(seed, idx, &mp.emitter);
+        let r = len3(off);
+        // 径向速度方向（假设，见上）；出生点在原点时速度为 0，粒子停在锚点。
+        let mut st = splitmix64_mix(
+            seed ^ (idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x0E08_0A03,
+        );
+        let speed = mp.particle.speed_base + fx_rand_unit(&mut st) * mp.particle.speed_random;
+        let travel = if r > 1e-6 && speed.is_finite() {
+            speed * p_age / r
+        } else {
+            0.0
+        };
+        let center = [
+            at[0] + off[0] * (1.0 + travel),
+            at[1] + off[1] * (1.0 + travel),
+            at[2] + off[2] * (1.0 + travel),
+        ];
+        let Some(world) = kill_billboard_world(center, camera_forward, 1.0) else {
+            continue;
+        };
+        out.push(FxDrawCpu {
+            model: atlas.model,
+            world,
+            tint: FX_WE200_HIT_ATLAS_TINT * outer * inner,
+            motion_t: None,
+        });
     }
     out
 }
@@ -3261,6 +3398,86 @@ fn fx_effect_table_from_effects_a(assets: &Assets, id: u32) -> Result<String, St
     Ok(name)
 }
 
+/// 严格解析 `[Emitter]`/`[Particle]` type0 全字段（布局与 fmt-x 的 `oe050A03`
+/// 解析一致：Emitter `#0..#13`、Particle `#0..#14`，向量字段为 `"x,y,z"`）。
+/// `Num!=1`/type 非 0/任一字段缺失或非法 → `None`。仅默认关多粒子切片使用。
+fn parse_hit_particle_emitter(iidx: &fmt_tbl::Iidx<'_>) -> Option<HitParticleEmitter> {
+    fn f32_at(iidx: &fmt_tbl::Iidx<'_>, sec: &str, id: u32) -> Option<f32> {
+        iidx.get_by_id_str(sec, id)?
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|x| x.is_finite())
+    }
+    fn u32_at(iidx: &fmt_tbl::Iidx<'_>, sec: &str, id: u32) -> Option<u32> {
+        iidx.get_by_id_str(sec, id)?.trim().parse::<u32>().ok()
+    }
+    fn vec3_at(iidx: &fmt_tbl::Iidx<'_>, sec: &str, id: u32) -> Option<[f32; 3]> {
+        let raw = iidx.get_by_id_str(sec, id)?;
+        let mut parts = raw.split(',');
+        let mut out = [0.0f32; 3];
+        for slot in &mut out {
+            *slot = parts.next()?.trim().parse::<f32>().ok().filter(|x| x.is_finite())?;
+        }
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(out)
+    }
+    if iidx.get_int("Emitter", "Num")? != 1 || iidx.get_int("Particle", "Num")? != 1 {
+        return None;
+    }
+    let emitter = fmt_x::MoxParticleEmitterSpec {
+        kind: u32_at(iidx, "Emitter", 0)?,
+        particle_template: u32_at(iidx, "Emitter", 1)?,
+        interval: f32_at(iidx, "Emitter", 2)?,
+        frame: iidx.get_by_id_str("Emitter", 3)?,
+        radius_random: f32_at(iidx, "Emitter", 4)?,
+        radius_base: f32_at(iidx, "Emitter", 5)?,
+        euler_random_deg: [f32_at(iidx, "Emitter", 6)?, f32_at(iidx, "Emitter", 7)?],
+        translation_jitter: vec3_at(iidx, "Emitter", 8)?,
+        secondary_length_random: f32_at(iidx, "Emitter", 9)?,
+        secondary_length_base: f32_at(iidx, "Emitter", 10)?,
+        secondary_random_deg: [f32_at(iidx, "Emitter", 11)?, f32_at(iidx, "Emitter", 12)?],
+        local_space: match u32_at(iidx, "Emitter", 13)? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        },
+    };
+    let particle = fmt_x::MoxParticleSpec {
+        kind: u32_at(iidx, "Particle", 0)?,
+        animation: u32_at(iidx, "Particle", 1)?,
+        fade_in: f32_at(iidx, "Particle", 2)?,
+        hold: f32_at(iidx, "Particle", 3)?,
+        hold_jitter: f32_at(iidx, "Particle", 4)?,
+        fade_out: f32_at(iidx, "Particle", 5)?,
+        fade_out_jitter: f32_at(iidx, "Particle", 6)?,
+        scale_jitter: vec3_at(iidx, "Particle", 7)?,
+        scale_speed: vec3_at(iidx, "Particle", 8)?,
+        speed_base: f32_at(iidx, "Particle", 9)?,
+        speed_random: f32_at(iidx, "Particle", 10)?,
+        spin_base: f32_at(iidx, "Particle", 11)?,
+        spin_random: f32_at(iidx, "Particle", 12)?,
+        angle_base_deg: vec3_at(iidx, "Particle", 13)?,
+        angle_random_deg: vec3_at(iidx, "Particle", 14)?,
+    };
+    if emitter.kind != 0
+        || emitter.particle_template != 0
+        || !(emitter.interval > 0.0)
+        || emitter.radius_random < 0.0
+        || emitter.radius_base < 0.0
+        || particle.kind != 0
+        || particle.animation != 0
+        || particle.fade_in < 0.0
+        || particle.hold < 0.0
+        || particle.fade_out < 0.0
+    {
+        return None;
+    }
+    Some(HitParticleEmitter { emitter, particle })
+}
+
 /// docs/233：`oe080A03.mox`（WE200 命中表 Effect2 粒子 mox）→ 单 billboard 展示近似。
 ///
 /// 只解析近似需要的真实字段：`[Mesh] Tex`（`oe900U00.bmp`）、`[Mesh] #0..#5`（真实图集帧
@@ -3386,8 +3603,15 @@ fn load_we200_hit_atlas_approx(
         .get_by_id_str("Particle", 9)
         .and_then(|s| s.trim().parse::<f32>().ok())
         .unwrap_or(0.0);
+    // 默认关多粒子切片：仅 oe080A03 严格解析 [Emitter]/[Particle] type0 全字段
+    // （布局同 fmt-x 的 oe050A03 解析）；任一字段缺失/非法 → None（回退单 billboard）。
+    let multi_particle = if mox_name.eq_ignore_ascii_case("oe080A03.mox") {
+        parse_hit_particle_emitter(&iidx)
+    } else {
+        None
+    };
     let spec_note = format!(
-        "[Particle] fade_in {particle_fade_in:.2}/hold {particle_hold:.2}/fade_out {particle_fade_out:.2}s、speed_base {speed:.0}；[Emitter] interval {interval:.3}s、欧拉随机 {euler0:.0}°/{euler1:.0}°（原版发射器未实现）"
+        "[Particle] fade_in {particle_fade_in:.2}/hold {particle_hold:.2}/fade_out {particle_fade_out:.2}s、speed_base {speed:.0}；[Emitter] interval {interval:.3}s、欧拉随机 {euler0:.0}°/{euler1:.0}°（多粒子发射器切片默认关、语义未证，见 FX_OE080A03_MULTI_PARTICLE_EMITTER_ENABLED）"
     );
     fx_loaded.push(format!(
         "{mox_name}（真实粒子 mox → 单 billboard 展示近似：贴图 {tex} {tex_w}×{tex_h}，真实图集唯一帧 UV [{u0},{v0},{u1},{v1}]、名义 {w}×{h}，局部 ±{} / ±{}；{spec_note}；展示半尺寸 {:.0}→{:.0} 线性增长；非原版发射器/非 1:1）",
@@ -3400,6 +3624,7 @@ fn load_we200_hit_atlas_approx(
         particle_hold,
         particle_fade_out,
         spec_note,
+        multi_particle,
     })
 }
 
@@ -3549,6 +3774,7 @@ fn load_mu101_destroy_particle_approx(
         particle_hold,
         particle_fade_out,
         spec_note,
+        multi_particle: None,
     })
 }
 
@@ -6405,7 +6631,7 @@ impl SlgReal3d {
                     st.age,
                     &self.fx_we200_muzzle,
                 )),
-                We200FxKind::Hit => out.extend(we200_hit_plan(
+                We200FxKind::Hit => out.extend(we200_hit_plan_with_emitter(
                     st.at,
                     st.dir,
                     st.up,
@@ -6413,6 +6639,9 @@ impl SlgReal3d {
                     &self.fx_we200_hits,
                     self.fx_we200_hit_atlas.as_ref(),
                     camera_forward,
+                    FX_OE080A03_MULTI_PARTICLE_EMITTER_ENABLED,
+                    // 同一次命中每帧恒定的粒子种子（shot_id + seq；不逐帧重抽）。
+                    splitmix64_mix(st.shot_id ^ ((st.seq as u64) << 32) ^ 0x0E08_0A03),
                 )),
             }
         }
@@ -9508,6 +9737,86 @@ mod tests {
         assert!((t95 - outer95 * 0.5).abs() < 1e-3, "0.95s：外层 {outer95}×内层 0.5，实际 {t95}");
         // 空槽位/None atlas → 不画（不会崩）。
         assert!(we200_hit_plan(at, dir, up, 0.15, &[], None, cf).is_empty());
+    }
+
+    #[test]
+    fn oe080a03_multi_particle_emitter_is_default_off_and_counts_real_timing() {
+        // 合成真值（docs/233 实测字段；radius_random/secondary 基准未记录处取 0，
+        // 本测只验发射计数/逐粒子年龄/默认关回退，不验未证语义）。
+        assert!(!FX_OE080A03_MULTI_PARTICLE_EMITTER_ENABLED, "证据不足 → 默认关");
+        let stage = FxHitStage {
+            mox: "oe080A03.mox".to_owned(),
+            start: 0.0,
+            fade_in: 0.01,
+            hold: 0.1,
+            fade_out: 1.0,
+        };
+        let atlas = We200HitAtlas {
+            stage: stage.clone(),
+            model: 29,
+            particle_fade_in: 0.0,
+            particle_hold: 0.9,
+            particle_fade_out: 0.1,
+            spec_note: String::new(),
+            multi_particle: Some(HitParticleEmitter {
+                emitter: fmt_x::MoxParticleEmitterSpec {
+                    kind: 0,
+                    particle_template: 0,
+                    interval: 0.001,
+                    frame: String::new(),
+                    radius_random: 0.0,
+                    radius_base: 1.0,
+                    euler_random_deg: [360.0, 360.0],
+                    translation_jitter: [0.0, 0.0, -100.0],
+                    secondary_length_random: 200.0,
+                    secondary_length_base: 0.0,
+                    secondary_random_deg: [360.0, 360.0],
+                    local_space: false,
+                },
+                particle: fmt_x::MoxParticleSpec {
+                    kind: 0,
+                    animation: 0,
+                    fade_in: 0.0,
+                    hold: 0.9,
+                    hold_jitter: 0.0,
+                    fade_out: 0.1,
+                    fade_out_jitter: 0.0,
+                    scale_jitter: [0.0; 3],
+                    scale_speed: [0.0; 3],
+                    speed_base: 100.0,
+                    speed_random: 0.0,
+                    spin_base: -9.0,
+                    spin_random: 0.0,
+                    angle_base_deg: [0.0; 3],
+                    angle_random_deg: [0.0; 3],
+                },
+            }),
+        };
+        let slots = vec![FxHitSlot { stage, model: None, base_scale: 1.0, motion: false }];
+        let at = [0.0, 0.0, 0.0];
+        let dir = [1.0, 0.0, 0.0];
+        let up = [0.0, 1.0, 0.0];
+        let cf = [0.0, 0.0, 1.0];
+        // 关：age 0.5 只有 1 个单 billboard（旧近似逐位路径）。
+        let off = we200_hit_plan(at, dir, up, 0.5, &slots, Some(&atlas), cf);
+        assert_eq!(off.len(), 1, "默认关 = 单 billboard：{}", off.len());
+        // 开：age 0.5 已发射 birth=0.001..0.500 共 500 个，全部存活（寿命 1.0）。
+        let on = we200_hit_plan_with_emitter(at, dir, up, 0.5, &slots, Some(&atlas), cf, true, 42);
+        assert_eq!(on.len(), 500, "interval 0.001 → age 0.5 存活 500：{}", on.len());
+        assert!(on.iter().all(|d| d.model == 29 && d.tint > 0.0));
+        // 确定性：同种子同 age 逐位一致；不同种子分布不同。
+        let on2 = we200_hit_plan_with_emitter(at, dir, up, 0.5, &slots, Some(&atlas), cf, true, 42);
+        assert_eq!(on, on2);
+        let other = we200_hit_plan_with_emitter(at, dir, up, 0.5, &slots, Some(&atlas), cf, true, 43);
+        assert_ne!(on, other);
+        // age 1.05：外层仍在（total 1.11），单 billboard 内层已死（关时为空），
+        // 多粒子靠后续发射存活：birth>0.05 且 ≤1.05 → 约 1000 个（浮点边界容差）。
+        assert!(we200_hit_plan(at, dir, up, 1.05, &slots, Some(&atlas), cf).is_empty());
+        let late = we200_hit_plan_with_emitter(at, dir, up, 1.05, &slots, Some(&atlas), cf, true, 42);
+        assert!((990..=1010).contains(&late.len()), "age 1.05 存活约 1000：{}", late.len());
+        // 过期/非法 → 空。
+        assert!(we200_hit_plan_with_emitter(at, dir, up, 1.11, &slots, Some(&atlas), cf, true, 42).is_empty());
+        assert!(we200_hit_plan_with_emitter(at, dir, up, f32::NAN, &slots, Some(&atlas), cf, true, 42).is_empty());
     }
 
     #[test]
