@@ -540,6 +540,29 @@ pub(crate) fn m1_real_we810_for_payload(payload: u16) -> Option<(&'static str, &
 #[cfg(feature = "slg-real")]
 const M1_REAL_MU103_STANDOFF: f32 = 3800.0;
 
+/// docs/290（P0 默认关耦合，S4+S5+S6 组合对冲）：MU100/MU102/MU103 三个默认关实例的
+/// **耦合护栏**。单开任一个已实测在默认规则下提前 code7（docs/279 f=218、280 f=218、
+/// 281 f=158），组合只会更早扰动占位平衡 —— 夹具通过不等于组合可用，**绝不直接全开**。
+///
+/// S4（编译期）：三个生产默认必须同为 `false`。将来放开任一个，必须先删/改本断言并在
+/// 同一提交给出组合回归证据（S6），不允许只翻开关常量静默进默认局。
+const _: () = assert!(
+    !M1_ENABLE_MU100_WE100 && !M1_ENABLE_MU102_WE400 && !M1_ENABLE_MU103_WE810,
+    "docs/290 S4: MU100/MU102/MU103 默认关耦合护栏 —— 放开任一开关须先更新本断言并附组合回归证据"
+);
+
+/// docs/290 S5（生产入口）：默认局允许的耦合组合只有全关。纯函数供 `start_with`
+/// 断言与单测真值表共用；测试夹具走 `start_coupling_combo_for_test` 显式绕过，
+/// 不经生产入口。
+pub(crate) const fn m1_coupling_production_ok(mu100: bool, mu102: bool, mu103: bool) -> bool {
+    !mu100 && !mu102 && !mu103
+}
+
+/// docs/290 S5：已打开的耦合实例数（组合回归按 1/2/3 分组断言用）。
+pub(crate) const fn m1_coupling_enabled_count(mu100: bool, mu102: bool, mu103: bool) -> u32 {
+    mu100 as u32 + mu102 as u32 + mu103 as u32
+}
+
 /// docs/282（Round128）+ docs/283（Round129）：**MU104 / MU105 → WE821 家族（第五 + 第六实例）的总开关**。默认 **false**。
 ///
 /// 与 [`M1_ENABLE_MU100_WE100`] / [`M1_ENABLE_MU102_WE400`] / [`M1_ENABLE_MU103_WE810`] 分开。
@@ -2925,12 +2948,23 @@ impl SlgScene {
     where
         F: FnMut(&str) -> Result<Vec<u8>, String>,
     {
-        Self::start_with_opts(
-            payload,
-            read,
+        // docs/290 S5：生产入口只允许全关组合。检查的是**实际传参变量**（不是常量本身），
+        // 且用 `assert!` 而非 `debug_assert!`，release 下同样生效（GPT 审 P1）。
+        let (mu100, mu102, mu103) = (
             M1_ENABLE_MU100_WE100,
             M1_ENABLE_MU102_WE400,
             M1_ENABLE_MU103_WE810,
+        );
+        assert!(
+            m1_coupling_production_ok(mu100, mu102, mu103),
+            "docs/290 S5: 生产默认局 MU100/MU102/MU103 必须全关"
+        );
+        Self::start_with_opts(
+            payload,
+            read,
+            mu100,
+            mu102,
+            mu103,
             M1_ENABLE_MU104_WE821,
             M1_ENABLE_MU202_MOVE,
         )
@@ -2957,6 +2991,15 @@ impl SlgScene {
         // 不带 `slg-real` 时这些开关不参与任何建态（保持无新增警告）。
         #[cfg(not(feature = "slg-real"))]
         let _ = (enable_mu100, enable_mu102, enable_mu103, enable_mu104, enable_mu202);
+        // docs/290 S5（GPT 审 P1）：非测试构建里，任一耦合开关打开都直接拒绝构造——
+        // 改传参绕过 `start_with` 的断言也进不了默认局。测试夹具（cfg test）不受限，
+        // 组合回归正是要测双开/三开后果。
+        #[cfg(not(test))]
+        if !m1_coupling_production_ok(enable_mu100, enable_mu102, enable_mu103) {
+            return Err(
+                "docs/290 S5: MU100/MU102/MU103 默认关耦合护栏拒绝非全关组合进生产局".to_string(),
+            );
+        }
         let table_name = table_name_for_payload(payload);
         if !M1_SUPPORTED_PAYLOADS.contains(&payload) {
             return Err(format!(
@@ -9316,6 +9359,23 @@ impl SlgScene {
         F: FnMut(&str) -> Result<Vec<u8>, String>,
     {
         Self::start_with_opts(payload, read, false, false, true, false, false)
+    }
+
+    /// docs/290 S6：**仅单测夹具** —— MU100/MU102/MU103 任意组合（双开/三开）构造场景，
+    /// 默认规则不变，只为组合回归钉耦合后果。生产路径无此入口；MU104/EF 恒关，
+    /// 避免把 WE821/EF 耦合混进本组结论。
+    #[cfg(all(feature = "slg-real", test))]
+    pub(crate) fn start_coupling_combo_for_test<F>(
+        payload: u16,
+        read: F,
+        mu100: bool,
+        mu102: bool,
+        mu103: bool,
+    ) -> Result<Self, String>
+    where
+        F: FnMut(&str) -> Result<Vec<u8>, String>,
+    {
+        Self::start_with_opts(payload, read, mu100, mu102, mu103, false, false)
     }
 
     /// docs/282：**仅单测夹具** —— 「只有 MU104 真实」的长计时线：关闭主实例（MU101）与

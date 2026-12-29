@@ -10325,3 +10325,126 @@ fn m1_mu206_ef_we670_fire_via_handoff_vertical_slice() {
         "[mu206-fire] state1@3656 state2@5366 | f=5366: spawned=33 hits=14 dmg=3150 hp=8850 fuel=29835 handoff=1710 | f=5367: attack_run=true handoff=1711 spawned=33 hits=14 hp=8850 | coeffs=1.0/200/0.25/1.0 raw=225 dmg=225"
     );
 }
+
+/// docs/290 S4+S5：耦合护栏真值表（不依赖真资产，恒跑）。
+/// 生产默认三开关同为 false（S4 编译期断言已钉，此处再钉运行期口径）；
+/// `m1_coupling_production_ok` 只认全关，任一单开/双开/三开都不是生产组合。
+#[test]
+fn m1_coupling_guard_production_only_all_off() {
+    use super::scene::{
+        m1_coupling_enabled_count, m1_coupling_production_ok, M1_ENABLE_MU100_WE100,
+        M1_ENABLE_MU102_WE400, M1_ENABLE_MU103_WE810,
+    };
+    assert!(!M1_ENABLE_MU100_WE100, "MU100/WE100 默认必须 false");
+    assert!(!M1_ENABLE_MU102_WE400, "MU102/WE400 默认必须 false");
+    assert!(!M1_ENABLE_MU103_WE810, "MU103/WE810 默认必须 false");
+    assert!(m1_coupling_production_ok(
+        M1_ENABLE_MU100_WE100,
+        M1_ENABLE_MU102_WE400,
+        M1_ENABLE_MU103_WE810
+    ));
+    for mask in 0u32..8 {
+        let (a, b, c) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+        assert_eq!(m1_coupling_production_ok(a, b, c), mask == 0, "mask={mask:03b}");
+        assert_eq!(m1_coupling_enabled_count(a, b, c), mask.count_ones(), "mask={mask:03b}");
+    }
+}
+
+/// docs/290 S6：**组合回归** —— MU100/MU102/MU103 双开（3 组）+ 三开（1 组），
+/// 默认规则不变。单开已各自实测提前 code7（docs/279/280 f=218、281 f=158）；
+/// 本测试钉组合不变量：启用实例必建态、未启用必不建态（不串开）、全部远未到
+/// state1 故武器零发弹、且组合仍提前 code7 GameOver（帧数远小于默认局全程），
+/// 证明「夹具通过」不能推到组合可用 —— 放开必须先解耦合，不直接全开。
+/// 精确帧数不在此钉死（组合帧数未经真资产机实测登记，见 docs/290 未验项）；
+/// 上界 1000 帧取单开最慢 253 帧的约 4 倍，只作「提前结束」不变量。
+#[test]
+#[cfg(all(feature = "slg-real", feature = "debug-tools"))]
+fn m1_coupling_combos_default_rules_end_code7_so_stay_off() {
+    let Some(assets) = open_assets() else {
+        return;
+    };
+    for (mu100, mu102, mu103) in [
+        (true, true, false),
+        (true, false, true),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        let label = format!("MU100={mu100} MU102={mu102} MU103={mu103}");
+        let mut scene = match SlgScene::start_coupling_combo_for_test(
+            0x0111,
+            |name| assets.read_path(name),
+            mu100,
+            mu102,
+            mu103,
+        ) {
+            Ok(s) => s,
+            Err(e) => panic!("start_coupling_combo_for_test({label}) 失败：{e}"),
+        };
+        if !scene.attach_real3d_for_test(0x0111) {
+            return;
+        }
+        // 注意：实例在首帧 tick 时才建态（GPT 审 P0），建态/不串开断言在跑完后做。
+        scene.issue_all_attack();
+        let mut frames = 0u32;
+        let mut all_logs = String::new();
+        while frames < 20000 && scene.busy() {
+            scene.tick(1.0 / 60.0);
+            frames += 1;
+            for l in scene.logs() {
+                all_logs.push_str(&l);
+                all_logs.push('\n');
+            }
+        }
+        let outcome = if scene.busy() { None } else { scene.take_outcome() };
+        assert_eq!(outcome, Some(SlgOutcome::GameOver), "{label} 组合仍提前 GameOver");
+        assert_eq!(scene.last_code(), Some(7), "{label} code=7 保护单位全灭");
+        assert!(frames < 1000, "{label} 提前结束不变量：frames={frames} 应 <1000");
+        assert!(all_logs.contains("判定 code=7"), "{label} 日志必须有 code=7 判定行");
+        // 建态/不串开（跑完后）：启用必 Some，未启用必 None。
+        assert_eq!(scene.m1_real_mu100_snapshot().is_some(), mu100, "{label} MU100 建态");
+        assert_eq!(scene.m1_real_mu102_snapshot().is_some(), mu102, "{label} MU102 建态");
+        assert_eq!(scene.m1_real_mu103_snapshot().is_some(), mu103, "{label} MU103 建态");
+        // 启用实例：被真实驱动但远未到 state1，武器零发弹，占位零开火（让位）。
+        if mu100 {
+            let snap = scene.m1_real_mu100_snapshot().expect("MU100 建态");
+            assert!(snap.frames > 0 && snap.aw_state == 0 && snap.first_state1.is_none(), "{label} MU100 state0");
+            assert_eq!(scene.m1_real_we100_stats().expect("WE100 建态").shots_spawned, 0, "{label} WE100 零发弹");
+            assert_eq!(scene.unit("MU100").unwrap().shots_fired, 0, "{label} MU100 占位让位");
+        }
+        if mu102 {
+            let snap = scene.m1_real_mu102_snapshot().expect("MU102 建态");
+            assert!(snap.frames > 0 && snap.aw_state == 0 && snap.first_state1.is_none(), "{label} MU102 state0");
+            assert_eq!(scene.m1_real_we400_stats().expect("WE400 建态").shots_spawned, 0, "{label} WE400 零发弹");
+            assert_eq!(scene.unit("MU102").unwrap().shots_fired, 0, "{label} MU102 占位让位");
+        }
+        if mu103 {
+            let snap = scene.m1_real_mu103_snapshot().expect("MU103 建态");
+            assert!(snap.frames > 0 && snap.aw_state == 0 && snap.first_state1.is_none(), "{label} MU103 state0");
+            assert_eq!(scene.m1_real_we810_stats().expect("WE810 建态").shots_spawned, 0, "{label} WE810 零发弹");
+            assert_eq!(scene.unit("MU103").unwrap().shots_fired, 0, "{label} MU103 占位让位");
+        }
+        println!("[coupling-combo] {label} frames={frames} code=7 GameOver");
+    }
+}
+
+/// docs/290 默认零回归：默认局（全关）三实例均不建态 —— 与各单实例默认关测试
+/// 同口径的组合版，防将来任一开关翻开时此组先红。
+#[test]
+#[cfg(feature = "slg-real")]
+fn m1_coupling_default_all_off_builds_no_instance() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    // 推进首帧后才断言（实例首帧建态；GPT 审 P2：不推进则误开也能过）。
+    scene.issue_all_attack();
+    for _ in 0..60 {
+        scene.tick(1.0 / 60.0);
+        let _ = scene.logs();
+    }
+    assert!(scene.m1_real_mu100_snapshot().is_none(), "默认 MU100 不建态");
+    assert!(scene.m1_real_mu102_snapshot().is_none(), "默认 MU102 不建态");
+    assert!(scene.m1_real_mu103_snapshot().is_none(), "默认 MU103 不建态");
+    assert!(scene.m1_real_we100_stats().is_none(), "默认 WE100 不建态");
+    assert!(scene.m1_real_we400_stats().is_none(), "默认 WE400 不建态");
+    assert!(scene.m1_real_we810_stats().is_none(), "默认 WE810 不建态");
+}
