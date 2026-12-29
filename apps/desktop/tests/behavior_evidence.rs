@@ -563,6 +563,22 @@ pub const BEHAVIORS: &[Behavior] = &[
     },
     Behavior {
         location: "crates/rt-gfx/src/window.rs:1480",
+        what: "WindowEvent::Focused(false) → 派发 InputEvent::PointerLeave 通知场景清除自绘指针位置（与 CursorLeft 同口径，docs/292）",
+        evidence: Evidence::MachineCode {
+            doc: "55-鼠标指针语义.md",
+            line: 630,
+            addr: "SetCursorPos",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1482",
+        what: "WindowEvent::Focused(true) → 得焦时按光标在窗内与否重同步系统光标可见性（失焦已还回去，部分平台得焦不自动恢复隐藏）",
+        evidence: Evidence::Unverified {
+            reason: "移植侧光标同步补充（docs/292）：原版 Win32 的焦点/光标行为未逐条逆向；得焦重藏是为避免双指针的等价处理，无机器码证据。",
+        },
+    },
+    Behavior {
+        location: "crates/rt-gfx/src/window.rs:1517",
         what: "WindowEvent::CursorLeft → 派发 InputEvent::PointerLeave 通知场景清除自绘指针位置",
         evidence: Evidence::MachineCode {
             doc: "55-鼠标指针语义.md",
@@ -927,7 +943,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:5365",
+        location: "apps/desktop/src/modes/adv/mod.rs:5396",
         what: "ADV：章节卡在屏时 SkipHeld 继续记账（原版 Ctrl 由 `GetAsyncKeyState(17)` 每帧轮询）",
         evidence: Evidence::MachineCode {
             doc: "105-章节标题卡覆盖层.md",
@@ -1358,7 +1374,7 @@ pub const BEHAVIORS: &[Behavior] = &[
         },
     },
     Behavior {
-        location: "apps/desktop/src/modes/adv/mod.rs:5231",
+        location: "apps/desktop/src/modes/adv/mod.rs:5251",
         what: "ADV：eyecatch 在屏时 SkipHeld 继续记账（原版 Update 每帧轮询 GetAsyncKeyState(17)，按住 Ctrl 时 dt ×10）",
         evidence: Evidence::MachineCode {
             doc: "107-Exit导演接线与eyecatch.md",
