@@ -1333,6 +1333,10 @@ impl ChannelSet {
         set
     }
 
+    pub(crate) fn test_only_add_se(&mut self, id: u32, file: &str) {
+        self.table.se.insert(id, file.to_owned());
+    }
+
     /// 测试用：直接装入一个「正在播」的假 BGM 槽（不经过 play 路径）。
     pub(crate) fn test_only_install_playing_bgm(&mut self, id: u32) {
         self.bgm = Some(VoiceChannel::test_only_dummy("BGM test.wav"));

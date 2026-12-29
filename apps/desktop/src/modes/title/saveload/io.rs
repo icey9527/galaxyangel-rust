@@ -86,12 +86,6 @@ pub(crate) struct LoadedSaveGame {
 }
 
 impl LoadedSaveGame {
-    /// 取出完整 `ProgressSave`（供 `SaveData::from_progress` 恢复 4 段状态）。
-    #[allow(dead_code, reason = "Step 2 Chunk 1 新增，待下一阶段接入 title/state.rs 与 adv/mod.rs")]
-    pub(crate) fn into_progress(self) -> Box<ProgressSave> {
-        self.progress
-    }
-
     /// 置位的 flag id 列表（升序）。
     #[cfg(test)]
     pub(crate) fn flg_set_ids(&self) -> Vec<usize> {
@@ -212,8 +206,9 @@ pub(crate) fn load_slot(save_dir: &Path, slot_idx: usize) -> Result<LoadedSaveGa
 /// 并非 `GAP0` 头部的 `unknown_18[6]`（实测为 `0 / 5 / 9 / 18 / 19`，属章节/脚本提示）。
 ///
 /// 为兼容既有测试与 `make_minimal_progress_snapshot`（当前把场景号写在 `unknown_18[6]`），
-/// 本函数先读 `unknown_18[6]`（0 视作无场景号）；若需读取原版 `sub_41BAE0` 实际写入
-/// `GameData+0x270` 的 `unknown_tail_u32[0]`，请使用 [`tail_scene_id_of`]。
+/// 本函数先读 `unknown_18[6]`（0 视作无场景号）。原版 `sub_41BAE0` 实际写入
+/// `GameData+0x270` 的是 `record.unknown_tail_u32[0]`（真实存档 22/22 恒为 `1`）；
+/// 读档路由若改吃该字段，直接读它即可，不再保留无调用方的包装函数。
 pub(crate) fn target_scene_id_of(progress: &ProgressSave) -> Option<u32> {
     match progress.unknown_18[6] {
         0 => None,
@@ -221,15 +216,6 @@ pub(crate) fn target_scene_id_of(progress: &ProgressSave) -> Option<u32> {
     }
 }
 
-/// 读取 `sub_41BAE0`（`0x0041BC04`）实际写入 `GameData+0x270` 的目标场景号
-/// （`record.unknown_tail_u32[0]`，真实存档 22/22 恒为 `1`，表示 ADV/继续；`0` 视作无）。
-#[allow(dead_code, reason = "Step 2 Chunk 1 新增，待下一阶段接入读档路由")]
-pub(crate) fn tail_scene_id_of(progress: &ProgressSave) -> Option<u32> {
-    match progress.record.unknown_tail_u32[0] {
-        0 => None,
-        n => Some(n),
-    }
-}
 
 /// 把一份进度档写进某槽，返回最终路径。
 ///

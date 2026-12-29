@@ -2753,10 +2753,10 @@ impl SceneState {
 
         // ALBUM：`Esc` 逐级退回 `CgZoom → Category → Select → 返回标题`
         // （`0x409120` 先退回缩略图页，再由 `ALBUM::OnMsg` 切回 TITLE）。
-        if super::album::is_album_scene(&self.scene.name) {
-            let Some(mut album) = self.album.take() else {
-                return None;
-            };
+        if super::album::is_album_scene(&self.scene.name) && self.album.is_some() {
+            // 鉴赏表解析失败降级时 album=None：不能吞掉 Esc，
+            // 落到下面普通历史栈返回逻辑（回标题）。
+            let mut album = self.album.take().expect("上面已判 is_some");
             let action = album.on_cancel();
             println!(
                 "Esc → [ALBUM] {action:?}（视图 → {:?}）",

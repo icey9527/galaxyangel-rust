@@ -40,9 +40,10 @@
 //! `FillSlotText` 的 `'章 %1.24s'` 里那个 `%1.24s` 来自
 //! `CIdxRead::GetStrFromIdx([edi+0x10], [esi+0x24], &n)` —— 是
 //! `dat\gadat000.pak+SaveLoad.tbl` 的 `SAVELOAD` 段第 `unknown_18[1]` 号字符串。
-//! 本模块**不碰资源容器**（`scan_dir` 只吃一个目录，测试要能在没有 `D:\ga` 的机器上跑），
-//! 所以 [`SlotMeta::summary`] 先留空、把下标原样放在
-//! [`SlotMeta::summary_index`] 里；集成接线时拿下标去查表填上即可。
+//! [`SlotTable::scan_dir`] 本身不碰资源容器（只吃一个目录，测试要能在没有
+//! `D:\ga` 的机器上跑），[`SlotMeta::summary`] 先留空、下标放在
+//! [`SlotMeta::summary_index`]；生产路径走
+//! [`SlotTable::scan_dir_with_summaries`] 查 `SaveLoad.tbl` 填上。
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -325,12 +326,16 @@ impl SlotTable {
     /// 扫描目录并尝试从默认 `Assets` 中的 `SaveLoad.tbl` 补全章节副标题。
     pub(crate) fn scan_dir_with_summaries(save_dir: &Path) -> Self {
         let mut table = Self::scan_dir(save_dir);
-        if let Ok(assets) = crate::assets_source::Assets::open_default() {
-            if let Ok(bytes) = assets.read_path("SaveLoad.tbl") {
-                if let Ok(tbl) = fmt_tbl::Iidx::parse(&bytes) {
-                    table.fill_summaries_from_tbl(&tbl);
-                }
-            }
+        // 副标题查表失败不挡存读档，但不能静默留空——打一行诊断，
+        // 否则「章节副标题没了」无从区分资源缺失/表损坏/下标未命中。
+        match crate::assets_source::Assets::open_default()
+            .and_then(|assets| assets.read_path("SaveLoad.tbl"))
+        {
+            Ok(bytes) => match fmt_tbl::Iidx::parse(&bytes) {
+                Ok(tbl) => table.fill_summaries_from_tbl(&tbl),
+                Err(e) => eprintln!("  [存档] SaveLoad.tbl 解析失败，章节副标题留空：{e}"),
+            },
+            Err(e) => eprintln!("  [存档] SaveLoad.tbl 读取失败，章节副标题留空：{e}"),
         }
         table
     }
@@ -439,14 +444,12 @@ impl SlotTable {
     pub(crate) fn locked_button_id(&self, mode: SaveLoadMode) -> Option<i32> {
         let idx = match mode {
             SaveLoadMode::Load => self.newest_slot_index()?,
-            SaveLoadMode::Save => (0..SLOT_COUNT)
-                .find(|&i| self.is_empty(i))
-                .or_else(|| self.newest_slot_index())?,
+            SaveLoadMode::Save => self.first_free().or_else(|| self.newest_slot_index())?,
         };
         mode.slot_button_id(idx)
     }
 
-    /// 把「空槽禁用 + 最新槽锁定」一次性同步到按钮管理器。
+    /// 把「空槽禁用 + 当前槽锁定」一次性同步到按钮管理器（LOAD 当前槽=最新槽，SAVE 当前槽=首空槽、全满回退最新槽）。
     ///
     /// 返回 `(被禁用的按钮, 被锁定的按钮)`，供调用方打印诊断 / 断言。
     ///

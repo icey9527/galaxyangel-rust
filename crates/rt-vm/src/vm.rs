@@ -419,6 +419,22 @@ impl Vm {
         Ok(())
     }
 
+    /// 用 call 下一行的源码行号构造返回帧。空行向后找，场景末尾交给 `leave_program`。
+    pub fn frame_at_line(&self, scene_id: &str, line: usize) -> Option<Frame> {
+        let scene = self.resolve_scene(scene_id)?;
+        let code = &self.scenes.get(&scene)?.program.code;
+        let pc = code.iter().position(|addr| addr.line >= line).unwrap_or(code.len());
+        Some(Frame { scene, pc })
+    }
+
+    /// 按栈底到栈顶替换调用栈，不改变当前执行点。超限时保留最近的返回点，返回丢弃数。
+    pub fn restore_call_stack(&mut self, mut frames: Vec<Frame>) -> usize {
+        let dropped = frames.len().saturating_sub(self.limits.max_call_depth);
+        frames.drain(..dropped);
+        self.call_stack = frames;
+        dropped
+    }
+
     /// 当前 `pc` 指向的指令的源码行号（1 起；未知/未启动时为 `None`）。
     pub fn current_line(&self) -> Option<usize> {
         let key = self.current.as_ref()?;

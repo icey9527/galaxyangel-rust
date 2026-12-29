@@ -89,7 +89,7 @@ pub(crate) use resume_plan::{resume_plan, ResumeOrigin, ResumePlan};
 
 impl SlotTable {
     /// 查找第一个空槽索引（`sub_4152D0`：`0x004152D0`），全满返回 `None`（原版返回 `-1`）。
-    #[allow(dead_code, reason = "Step 2 Chunk 1 新增，待存档自动选槽路径接入")]
+    /// SAVE 模式当前槽优先首空槽（`slots::SlotTable::locked_button_id`）即走这里。
     pub(crate) fn first_free(&self) -> Option<usize> {
         (0..SLOT_COUNT).find(|&i| self.is_empty(i))
     }

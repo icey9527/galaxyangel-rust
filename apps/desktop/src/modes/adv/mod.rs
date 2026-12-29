@@ -1679,6 +1679,13 @@ struct AdvScene {
     save_data: progress::SaveData,
     /// 暂停菜单确认换场后排队的场景请求（由 `AdvSession::take_scene_request` 消费）。
     menu_request: Option<crate::modes::router::SceneRequest>,
+    /// 暂停菜单是当前叠层（Save/Load/Config/Dialog）的父级：叠层 Esc/返回时
+    /// 应回到暂停菜单，而不是直接回 ADV 正文（docs/95 §2.2：返回上一级
+    /// 「无论是主标题还是 ESC 菜单」统一走返回按钮或 Esc）。
+    /// `take_scene_request` 交出菜单请求时置位，宿主 `OverlayBackToAdv`
+    /// 调 [`Self::on_overlay_returned`] 消费并重开菜单；读档成功/回标题
+    /// 两条路会丢弃整个 suspended ADV，此位随之消失，不会误开。
+    menu_parent_pending: bool,
     /// 自动播页翻页倒计时（毫秒）。`Some(ms)` 表示正在倒计时，`None` 表示未启动或已取消。
     auto_left_ms: Option<f32>,
     /// Ctrl 快进按住状态（`0x424C5x` + `0x41F5E0`，无条件跳过，无已读判定）。
@@ -2695,6 +2702,7 @@ impl AdvScene {
             bgm_muted: false,
             save_data: progress::SaveData::default(),
             menu_request: None,
+            menu_parent_pending: false,
             auto_left_ms: None,
             skip_held: false,
             menu_open: false,
@@ -2905,6 +2913,9 @@ impl AdvScene {
         if let Some(req) = self.menu_request.take() {
             self.menu.close();
             self.menu_open = false;
+            // 菜单是叠层的父级：先关掉（叠层期间不画菜单），但记下父级，
+            // 叠层 Esc/返回时由 `on_overlay_returned` 重开。
+            self.menu_parent_pending = true;
             return Some(req);
         }
         // ★ `\Exit(5)` 过场按钮（docs/126）：`0x40E420` 的 `0x48AB` → `sub_40B210`
@@ -2926,6 +2937,20 @@ impl AdvScene {
     pub(crate) fn on_overlay_dialog_result(&mut self, result: u32) {
         if let Some(eye) = self.eyecatch.as_mut() {
             eye.on_parent_result(result);
+        }
+    }
+
+    /// 叠层关闭、suspended ADV 被放回时宿主调用：父级是暂停菜单就重开菜单
+    /// （Esc 从 Save/Load/Config/Dialog 返回的是菜单，不是 ADV 正文）。
+    /// 只重开菜单层本身，不重跑 `capture_adv_exit`/`note_map_esc`——
+    /// 快照尾部在最初打开菜单时已捕获，重跑会覆盖 `[452]/[456]`。
+    /// eyecatch 发起的叠层没有菜单父级，此调用为 no-op。
+    pub(crate) fn on_overlay_returned(&mut self) {
+        if self.menu_parent_pending {
+            self.menu_parent_pending = false;
+            self.menu_open = true;
+            self.menu.request_open();
+            println!("  [菜单] 叠层返回 → 重开暂停菜单（父级）");
         }
     }
 
@@ -10475,7 +10500,7 @@ impl AdvSession {
 
         // 起点：仅当实际打开的脚本就是计划里那份时才用它的续播点
         // （`--script` 覆盖脚本时，var2.pc 属于另一份脚本，不能用）。
-        let mut resume: Option<(Option<String>, Option<usize>)> = None;
+        let mut resume = None;
         if let Some(plan) = &save_plan {
             let same_script = want_script.is_some_and(|w| {
                 w.eq_ignore_ascii_case(&plan.script)
@@ -10485,18 +10510,14 @@ impl AdvSession {
                         .is_some_and(|b| b.eq_ignore_ascii_case(&plan.script))
             });
             if same_script {
-                match resolve_resume_point(plan, &parsed) {
-                    Some((scene, line)) => resume = Some((Some(scene), line)),
-                    None => {
-                        if let crate::modes::title::saveload::ResumeOrigin::SavedState { pc } =
-                            &plan.origin
-                        {
-                            println!(
-                                "  [读档续播] ⚠ var2 pc={pc} 在 {} 里换算不到有效行/场景 → 从头起播",
-                                plan.script
-                            );
-                        }
-                    }
+                resume = resolve_resume_point(plan, &parsed);
+                if let (None, crate::modes::title::saveload::ResumeOrigin::SavedState { pc }) =
+                    (&resume, &plan.origin)
+                {
+                    println!(
+                        "  [读档续播] ⚠ var2 pc={pc} 在 {} 里换算不到有效行/场景 → 从头起播",
+                        plan.script
+                    );
                 }
             } else {
                 println!(
@@ -10526,11 +10547,11 @@ impl AdvSession {
             Err(e) => println!("  音频：未开启（{e}）→ 静音运行，剧情照常"),
         }
         let start_result = match &resume {
-            Some((Some(scene), Some(line))) => driver.start_at_line(scene, *line),
-            Some((Some(scene), None)) => driver.start(scene),
-            _ => driver.start_first(),
+            Some((scene, Some(line))) => driver.start_at_line(scene, *line),
+            Some((scene, None)) => driver.start(scene),
+            None => driver.start_first(),
         };
-        if let Err(e) = start_result {
+        if let Err(e) = &start_result {
             println!("  [读档续播] ⚠ 起点无法定位（{e}）→ 退回脚本第一个场景");
             driver.start_first().map_err(|e| e.to_string())?;
         }
@@ -10538,14 +10559,11 @@ impl AdvSession {
         //   `sub_422560` → `sub_422700`：局部快照 `[452]=1` 写回、保留 `[456]`。
         //   带 var2 续播的大档走 `sub_41C920`，**不跑** `sub_422700`、尾部原样。
         //   （`resume` 命中 `SavedState` 时 = var2 续播分支。）
-        if loaded_save.is_some() && !matches!(resume, Some((Some(_), Some(_)))) {
+        if loaded_save.is_some() && !matches!(resume, Some((_, Some(_)))) {
             driver.note_adv_init_from_snapshot();
         }
-        // ★ 读档第一屏 = 存盘时屏幕上的那一页（docs/116）：原版 `sub_42A670` 把
-        //   `var1` 页区拷回场景对象，PC 只是「下一句」的起点。`resume` 是从 var2
-        //   解析出的 `SavedState` 时，把页区 / 背景 / 小头像 / 立绘 / BGM 恢复进
-        //   驱动；VM 仍停在 `start_at_line` 的 PC 上，下一次 advance() 才继续。
-        if let (Some(loaded), Some((Some(_), Some(_)))) = (loaded_save, &resume) {
+        // `sub_42A670` 恢复的 var1 首屏与 var2 的音频、回跳栈独立（docs/116、290）。
+        if let (Some(loaded), Some((_, Some(_)))) = (loaded_save, &resume) {
             if driver.restore_saved_scene(&loaded.progress) {
                 println!(
                     "  [读档恢复] var1：首屏 = 存盘时那一页（{} 行），背景 {:?}，小头像 {:?}，立绘 {:?}，BGM {:?}",
@@ -10555,6 +10573,13 @@ impl AdvSession {
                     driver.state().portrait_slots,
                     driver.audio().and_then(|c| c.current_bgm_id()),
                 );
+            }
+            if let Some(state) = fmt_save::ResumeState::parse(&loaded.progress.record.var2)
+                .filter(|state| start_result.is_ok() && !state.frames.is_empty())
+            {
+                let (restored, skipped) =
+                    driver.restore_saved_frames(&state.frames, load_script_by_name);
+                println!("  [读档回跳] 恢复 {restored} 帧，跳过 {skipped} 帧");
             }
         }
         println!("脚本 hash: {hash:08X}，场景数 {}", driver.scene_ids().len());
@@ -10609,6 +10634,12 @@ impl AdvSession {
     /// `OverlayBackToAdv` 交回；见 [`AdvScene::on_overlay_dialog_result`]。
     pub(crate) fn on_overlay_dialog_result(&mut self, result: u32) {
         self.0.on_overlay_dialog_result(result);
+    }
+
+    /// 叠层返回 ADV：父级是暂停菜单时重开菜单。见
+    /// [`AdvScene::on_overlay_returned`]。
+    pub(crate) fn on_overlay_returned(&mut self) {
+        self.0.on_overlay_returned();
     }
 
     pub(crate) fn take_scene_request(&mut self) -> Option<crate::modes::router::SceneRequest> {
@@ -23689,6 +23720,34 @@ mod eyecatch_buttons_tests {
     /// 叠层往返（AdvScene 层）：`take_scene_request` 交出 Load 请求后，过场仍在原位；
     /// 模拟 `OpenAdvOverlay` 期间 ADV 不 tick，`OverlayBackToAdv` 恢复 suspended ADV 后：
     /// 过场仍显示同一帧（`.rat` 还在、相位不变）、busy=false，再点 108 照常走完回 ADV。
+        /// ★ Esc 返回暂停菜单父级（docs/95 §2.2）：菜单交出 Save/Load/Config/Dialog
+    /// 请求时菜单先关（叠层期间不画），叠层 Esc/返回放回 ADV 时必须重开菜单，
+    /// 不能直接落回 ADV 正文。没有菜单父级（eyecatch 发起）时返回是 no-op，
+    /// 且父级标记只消费一次。
+    #[test]
+    fn overlay_return_reopens_pause_menu_parent_once() {
+        let mut scene = make_scene("IDS0001:{\n@1(\nA\n@@)\n}/");
+        scene.menu.request_open();
+        scene.menu_open = true;
+        scene.menu_request = Some(crate::modes::router::SceneRequest::plain(
+            crate::modes::router::SceneKind::Save,
+        ));
+        assert!(scene.take_scene_request().is_some());
+        assert!(!scene.menu.is_open(), "叠层期间菜单关闭");
+        assert!(scene.menu_parent_pending, "父级标记已记下");
+
+        scene.on_overlay_returned();
+        assert!(scene.menu.is_open(), "Esc 返回应重开暂停菜单父级");
+        assert!(scene.menu_open);
+        assert!(!scene.menu_parent_pending, "父级标记只消费一次");
+
+        // 无父级时 no-op：关掉菜单后再返回不得误开。
+        scene.menu.close();
+        scene.menu_open = false;
+        scene.on_overlay_returned();
+        assert!(!scene.menu.is_open());
+    }
+
     #[test]
     fn eyecatch_stays_alive_across_an_overlay_roundtrip() {
         let Some((mut scene, table, pages_before)) = scene_at_rest(3) else {

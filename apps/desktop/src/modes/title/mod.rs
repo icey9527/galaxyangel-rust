@@ -1046,6 +1046,9 @@ pub(crate) fn windowed_game(adv_mode: crate::adv_text::GameMode) -> ExitCode {
                     if let Some(result) = dialog_result {
                         adv.on_overlay_dialog_result(result);
                     }
+                    // Esc/返回的父级是暂停菜单时重开菜单（docs/95 §2.2），
+                    // 不是直接落回 ADV 正文；eyecatch 发起时为 no-op。
+                    adv.on_overlay_returned();
                     if from_config {
                         let path = config::gas1_io::default_settings_path();
                         if let Ok(gas1) = config::gas1_io::load_or_default(&path) {

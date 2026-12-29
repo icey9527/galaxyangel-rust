@@ -71,6 +71,43 @@ fn dialogues(actions: &[Action]) -> Vec<Vec<String>> {
 // ----------------------------------------------------------------------
 
 #[test]
+fn restored_frames_return_by_slash_then_scene_end_without_repeating_calls() {
+    let mut vm = vm_of(
+        "IDS0001:{\r\n/\r\n}/\r\n\
+         IDS0002:{\r\n<IDS0001\r\n\r\n@1(\r\nTOP\r\n@@)\r\n}/\r\n\
+         IDS0003:{\r\n<IDS0002\r\n@1(\r\nBOTTOM\r\n@@)\r\n}/\r\n",
+    );
+    vm.start("IDS0001").unwrap();
+    let bottom = vm.frame_at_line("main#IDS0003", 13).unwrap();
+    let top = vm.frame_at_line("IDS0002", 6).unwrap();
+    assert_eq!((bottom.pc, top.pc), (1, 1));
+    assert_eq!(vm.restore_call_stack(vec![bottom, top]), 0);
+    for (scene, text, depth) in [("IDS0002", "TOP", 1), ("IDS0003", "BOTTOM", 0)] {
+        assert!(matches!(vm.step().unwrap(), Action::Dialogue { lines, .. } if lines == [text]));
+        assert_eq!(vm.current_scene_key().unwrap().scene, scene);
+        assert_eq!((vm.pc(), vm.call_depth()), (2, depth));
+    }
+    assert!(matches!(vm.step().unwrap(), Action::Finished));
+}
+
+#[test]
+fn restored_frames_keep_stack_top_and_allow_end_of_program() {
+    let mut vm = vm_of("IDS0001:{\r\n/\r\n}/\r\nIDS0002:{\r\n<IDS0001\r\n}/\r\n");
+    vm.start("IDS0001").unwrap();
+    vm.set_limits(Limits {
+        max_call_depth: 1,
+        ..Limits::default()
+    });
+    assert!(vm.frame_at_line("missing", 1).is_none());
+    let bottom = vm.frame_at_line("IDS0001", 2).unwrap();
+    let top = vm.frame_at_line("IDS0002", 6).unwrap();
+    assert_eq!(top.pc, 1);
+    assert_eq!(vm.restore_call_stack(vec![bottom, top.clone()]), 1);
+    assert_eq!(vm.call_stack(), &[top]);
+    assert!(matches!(vm.step().unwrap(), Action::Finished));
+}
+
+#[test]
 fn goto_skips_intervening_statements() {
     let mut vm = vm_of(
         "IDS0001:{\r\n\

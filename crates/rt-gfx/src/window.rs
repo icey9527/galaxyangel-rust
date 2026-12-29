@@ -626,9 +626,14 @@ impl PointerCoalescer {
         Some(pos)
     }
 
-    /// 清空尚未派发的待处理移动（光标离开窗口时使用）。
+    /// 清空待处理移动**与已派发坐标**（光标离开窗口/失焦时使用）。
+    ///
+    /// `last_sent` 也必须清：场景已收到 `PointerLeave` 把自绘指针清掉，
+    /// 若光标从**相同坐标**重新进入，旧 `last_sent` 会把这次移动去重掉，
+    /// 系统光标已隐藏、自绘指针又不画——两个光标都没有。
     fn clear_pending(&mut self) {
         self.pending = None;
+        self.last_sent = None;
     }
 }
 
@@ -681,6 +686,11 @@ pub struct App {
     fullscreen: bool,
     /// 是否隐藏系统鼠标指针（默认 `false`；见 [`App::hide_system_cursor`]）
     hide_system_cursor: bool,
+    /// 光标当前是否在窗口内（`CursorEntered`/`CursorLeft` 维护；建窗时按在内处理，
+    /// 与旧行为一致，随后由进出事件纠正）。
+    cursor_inside: bool,
+    /// 窗口当前是否有焦点（`Focused` 维护；建窗时按有焦点处理）。
+    focused: bool,
     /// 是否要**逐帧**跑（默认 `true`）。`false` 时事件循环进等待态，
     /// 只在有输入/需重绘时醒一次。见 [`App::animate`]。
     ///
@@ -721,6 +731,8 @@ impl App {
             // 起始全屏来自进程级请求（命令行 `--fullscreen`），见 `set_start_fullscreen`
             fullscreen: start_fullscreen(),
             hide_system_cursor: false,
+            cursor_inside: true,
+            focused: true,
             animate_flag: Arc::new(AtomicBool::new(true)),
             idle_interval: Duration::from_millis(16),
             exit_flag: Arc::new(AtomicBool::new(false)),
@@ -857,6 +869,8 @@ impl App {
             renderer.resize(size.width, size.height);
         }
         self.refresh_viewport();
+        // 全屏切换在部分平台会重置光标可见性，切换后按当前状态重同步一次。
+        self.sync_system_cursor();
     }
 
     /// 当前是否全屏。
@@ -900,8 +914,8 @@ impl App {
     /// 由建窗/拆窗的同一处管理才不会有模式忘记恢复而让用户
     /// **鼠标彻底消失**（那比看到两个指针糟得多）。
     ///
-    /// 实现上是在 `init` 里对建好的窗口调 [`Window::set_cursor_visible`]，
-    /// 并记在 [`App::system_cursor_hidden`] 上供 `resumed` 重建窗口时复用。
+    /// 实现上由 `sync_system_cursor` 统一同步：建窗、光标进出、得失焦、
+    /// 全屏切换都会按「自绘模式 + 在窗内 + 有焦点」重算系统光标可见性。
     pub fn hide_system_cursor(mut self, yes: bool) -> Self {
         self.hide_system_cursor = yes;
         self
@@ -1173,6 +1187,26 @@ impl App {
         self.on_key(event_loop, key);
     }
 
+    /// 系统光标此刻该不该可见：只有「自绘指针模式 + 光标在窗内 + 窗口有焦点」
+    /// 三者齐备才藏。失焦或移出窗口必须还回去，否则用户切到别的程序时
+    /// 鼠标会消失；得焦/移回时再藏，避免与自绘指针同屏两个。
+    fn system_cursor_visible(hide: bool, inside: bool, focused: bool) -> bool {
+        !(hide && inside && focused)
+    }
+
+    /// 把 [`Self::system_cursor_visible`] 的结论同步到真窗口。
+    /// 所有会改变三要素的事件（建窗、进出、得失焦、全屏切换）都走这里，
+    /// 不许各处自己调 `set_cursor_visible`——散调必然漏一条路径。
+    fn sync_system_cursor(&self) {
+        if let Some(window) = self.window.as_ref() {
+            window.set_cursor_visible(Self::system_cursor_visible(
+                self.hide_system_cursor,
+                self.cursor_inside,
+                self.focused,
+            ));
+        }
+    }
+
     /// 失焦时断链 —— 见 `WindowEvent::Focused(false)` 的说明。
     fn on_focus_lost(&mut self) {
         self.key_repeat.on_focus_lost();
@@ -1297,9 +1331,11 @@ impl App {
         //
         // 注：这里**不**碰 `CursorMoved` / `CursorLeft`，事件照常发 ——
         // 隐藏的是系统光标的**绘制**，不是指针设备。
-        if self.hide_system_cursor {
-            window.set_cursor_visible(false);
-        }
+        window.set_cursor_visible(Self::system_cursor_visible(
+            self.hide_system_cursor,
+            self.cursor_inside,
+            self.focused,
+        ));
 
         let mut renderer = Renderer::new(window.clone())?;
         // 等比适配开关同步给渲染器（它才是算 scale/offset 的地方）
@@ -1434,6 +1470,20 @@ impl ApplicationHandler for App {
                 // 原版靠「KEYUP 一定会来」断链；我们没这个保证，
                 // 所以失焦时显式断链，否则切出去再回来会持续自动翻页。
                 self.on_focus_lost();
+                // 光标同步：失焦必须把系统光标还回去，并通知场景清掉自绘指针
+                // （与 CursorLeft 同口径），否则切出去鼠标消失、画面上还冻着
+                // 一枚旧位置的自绘指针。
+                self.focused = false;
+                self.cursor = None;
+                self.pointer_coalescer.clear_pending();
+                self.sync_system_cursor();
+                self.dispatch(InputEvent::PointerLeave);
+            }
+            WindowEvent::Focused(true) => {
+                // 得焦：光标仍在窗内时重新藏系统光标（失焦时已还回去，
+                // 部分平台得焦也不会自动恢复隐藏态）。
+                self.focused = true;
+                self.sync_system_cursor();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
@@ -1453,23 +1503,17 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::CursorEntered { .. } => {
-                if self.hide_system_cursor {
-                    if let Some(window) = self.window.as_ref() {
-                        window.set_cursor_visible(false);
-                    }
-                }
+                self.cursor_inside = true;
+                self.sync_system_cursor();
             }
 
             WindowEvent::CursorLeft { .. } => {
                 // 光标离开窗口：清掉缓存、恢复系统指针可见（避免拖出客户区后光标消失），
                 // 并通知场景清除自绘指针位置。
+                self.cursor_inside = false;
                 self.cursor = None;
                 self.pointer_coalescer.clear_pending();
-                if self.hide_system_cursor {
-                    if let Some(window) = self.window.as_ref() {
-                        window.set_cursor_visible(true);
-                    }
-                }
+                self.sync_system_cursor();
                 self.dispatch(InputEvent::PointerLeave);
             }
 
@@ -1968,6 +2012,32 @@ mod tests {
         assert!(!start_fullscreen(), "显式关掉才会变回 false");
 
         set_start_fullscreen(original);
+    }
+
+    /// 系统光标可见性真值表：仅「自绘模式 + 在窗内 + 有焦点」时隐藏。
+    /// 失焦/移出任一成立都必须还回去（切程序鼠标不能消失），
+    /// 非自绘模式永不隐藏（指针表缺失降级时靠系统光标）。
+    #[test]
+    fn system_cursor_visible_truth_table() {
+        assert!(!App::system_cursor_visible(true, true, true));
+        assert!(App::system_cursor_visible(true, true, false), "失焦还回去");
+        assert!(App::system_cursor_visible(true, false, true), "移出还回去");
+        assert!(App::system_cursor_visible(true, false, false));
+        assert!(App::system_cursor_visible(false, true, true), "非自绘永不藏");
+        assert!(App::system_cursor_visible(false, false, false));
+    }
+
+    /// 同坐标重入：Leave 后从相同坐标移回必须再次派发移动，
+    /// 否则系统光标已藏、自绘指针被去重挡住，两个都没有。
+    #[test]
+    fn pointer_coalescer_reentry_at_same_position_dispatches_again() {
+        let mut c = PointerCoalescer::default();
+        assert!(c.queue((10.0, 20.0)));
+        assert_eq!(c.take(), Some((10.0, 20.0)));
+        assert!(!c.queue((10.0, 20.0)), "未离开时同坐标去重");
+        c.clear_pending(); // CursorLeft / 失焦
+        assert!(c.queue((10.0, 20.0)), "重入同坐标必须再派发");
+        assert_eq!(c.take(), Some((10.0, 20.0)));
     }
 
     /// 新建的 `App` 默认是**窗口模式**，且 F11 开关默认开启。

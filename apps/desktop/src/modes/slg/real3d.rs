@@ -1007,7 +1007,14 @@ struct We200HitAtlas {
     /// 真实 `oe080A.tbl` Effect2 的时序（start/fade_in/hold/fade_out；总 1.110s）。
     stage: FxHitStage,
     /// `fx_models` 下标：单 quad（UV 取真实 `[Mesh] #0..#5`，贴图 `oe900U00.bmp`）。
+    /// 帧序列形态（MU101 击毁 `oe338A01`）下 = `frame_models[0]`。
     model: usize,
+    /// 帧序列的全部 quad 下标（`[Anim_0]` 顺序）；单帧近似 = `vec![model]`。
+    frame_models: Vec<usize>,
+    /// 每帧时长（秒，真实 `[Anim_0] #100+f`）；单帧近似为空（恒帧 0）。
+    frame_durations: Vec<f32>,
+    /// 真实 `[Anim_0] Loop`；单帧近似 = false。
+    looped: bool,
     /// 真实 `[Particle]` 内层时序：fade_in / hold / fade_out（0 / 0.9 / 0.1）。
     particle_fade_in: f32,
     particle_hold: f32,
@@ -1017,6 +1024,40 @@ struct We200HitAtlas {
 }
 
 impl We200HitAtlas {
+    /// 当前年龄应画的 quad 下标：帧时钟从段 `stage.start` 起算，按真实
+    /// `[Anim_0]` 每帧时长累计取帧；`looped` 时取模，非循环播完**夹末帧**
+    /// （消失由外层表 alpha/总寿命决定，不让图集先于表寿命消失——与旧单帧
+    /// 静止形态的可见时长一致）。单帧近似/非法年龄恒返回 `model`。
+    fn model_at_age(&self, age: f32) -> usize {
+        if self.frame_models.len() <= 1
+            || self.frame_durations.len() != self.frame_models.len()
+            || !age.is_finite()
+        {
+            return self.model;
+        }
+        let total: f32 = self.frame_durations.iter().copied().sum();
+        if !(total.is_finite() && total > 0.0) {
+            return self.model;
+        }
+        let mut t = (age - self.stage.start).max(0.0);
+        if self.looped {
+            t %= total;
+        } else if t >= total {
+            return *self.frame_models.last().unwrap_or(&self.model);
+        }
+        let mut acc = 0.0f32;
+        for (i, d) in self.frame_durations.iter().enumerate() {
+            if !d.is_finite() || *d <= 0.0 {
+                return self.model;
+            }
+            acc += *d;
+            if t < acc {
+                return self.frame_models[i];
+            }
+        }
+        *self.frame_models.last().unwrap_or(&self.model)
+    }
+
     /// 真实 `[Particle]` 内层 alpha（0..1）：fade_in / hold / fade_out 三分支。
     fn inner_alpha(&self, age: f32) -> f32 {
         if !age.is_finite() || age < 0.0 {
@@ -1681,6 +1722,15 @@ fn we670_hit_plan(
     }
     let mut out = fx_oriented_stage_plan(at, dir, up, age, slots, FX_WE670_HIT_TINT);
     if let Some(a) = atlas {
+        // MU101 击毁形态：击毁槽 model 与 atlas model 同为帧 0 quad（定向+billboard
+        // 双绘制，docs/246 截图已验收，保留亮度/尺寸）；两处都换成当前帧。
+        // WE670 命中形态的粒子段槽 model=None，不受影响。
+        let cur = a.model_at_age(age);
+        if cur != a.model {
+            for d in out.iter_mut().filter(|d| d.model == a.model) {
+                d.model = cur;
+            }
+        }
         let outer = a.stage.alpha_at(age);
         let inner = a.inner_alpha(age);
         if outer > 0.0 && inner > 0.0 {
@@ -1689,7 +1739,7 @@ fn we670_hit_plan(
                 FX_WE670_HIT_ATLAS_HALF_MIN + (FX_WE670_HIT_ATLAS_HALF_MAX - FX_WE670_HIT_ATLAS_HALF_MIN) * k;
             if let Some(world) = kill_billboard_world(at, camera_forward, half) {
                 out.push(FxDrawCpu {
-                    model: a.model,
+                    model: a.model_at_age(age),
                     world,
                     tint: FX_WE670_HIT_ATLAS_TINT * outer * inner,
                     motion_t: None,
@@ -3396,6 +3446,9 @@ fn load_we200_hit_atlas_approx(
     Some(We200HitAtlas {
         stage: stage.clone(),
         model,
+        frame_models: vec![model],
+        frame_durations: Vec::new(),
+        looped: false,
         particle_fade_in,
         particle_hold,
         particle_fade_out,
@@ -3406,11 +3459,15 @@ fn load_we200_hit_atlas_approx(
 /// docs/245：MU101 击毁 `oe338A01.mox` 的**真实**资产形态是**纯粒子发射器**
 /// （`[Mesh] Num=16` 全是 UV 帧 + `Tex=oe330U00.bmp`，**没有**顶点/索引 → `load_fx_model` 必然失败，
 /// 原版也就不画静态网格）。因此本函数走**真实粒子图集单 billboard 近似**（与 WE200 命中 A03 同型）：
-/// 取 `[Mesh] #0..#5` 的 UV/名义尺寸建 1 个 quad，贴真实 `oe330U00.bmp`，时序用
-/// `[Particle] fade_in/hold/fade_out`（真实 `#2/#3/#5`）+ 外层 `oe338A.tbl` 的 1.0s。
+/// 贴真实 `oe330U00.bmp`，时序用 `[Particle] fade_in/hold/fade_out`（真实 `#2/#3/#5`）
+/// + 外层 `oe338A.tbl` 的 1.0s。帧序列：`fmt_x::parse_mox` 的严格 `particle_atlas`
+/// 解析（`[Anim_0] Num=[Mesh] Num`、每帧 stride10 UV/名义尺寸、`#100+f` 时长 >0，
+/// oe050A03 已实测同布局）成功且贴图名一致时，为全部帧各建 1 个 quad 并按真实
+/// `[Anim_0]` 时长逐帧推进（`model_at_age`）；解析不符则回退旧形态（只取
+/// `[Mesh] #0..#5` 建帧 0 单 quad），不伪造帧。
 ///
-/// **明确是近似**：未实现 `[Emitter]` 的间隔/二次向量/速度/随机欧拉角与逐粒子独立年龄，
-/// 也未实现 `[Mesh]` 的 16 帧序列播放（原版按 `[Anim_0]` 逐帧推进）。这一点写进 info/限制。
+/// **明确是近似**：未实现 `[Emitter]` 的间隔/二次向量/速度/随机欧拉角与逐粒子独立
+/// 年龄/发射时钟（单实例播帧序列，非原版多粒子发射器）。这一点写进 info/限制。
 fn load_mu101_destroy_particle_approx(
     assets: &Assets,
     mox_name: &str,
@@ -3494,28 +3551,52 @@ fn load_mu101_destroy_particle_approx(
         }
     }
     let (tex_w, tex_h) = textures.get(&key).map(|s| (s.width, s.height)).unwrap_or((0, 0));
-    // 单 quad：局部 XY 平面，半边 = 真实 [Mesh] #4/#5 的一半，UV = 真实帧框。
-    let hw = w * 0.5;
-    let hh = h * 0.5;
-    let vertices = vec![
-        MeshVertex::new([-hw, hh, 0.0], [0.0, 0.0, 1.0], [u0, v0]),
-        MeshVertex::new([hw, hh, 0.0], [0.0, 0.0, 1.0], [u1, v0]),
-        MeshVertex::new([hw, -hh, 0.0], [0.0, 0.0, 1.0], [u1, v1]),
-        MeshVertex::new([-hw, -hh, 0.0], [0.0, 0.0, 1.0], [u0, v1]),
-    ];
-    let part = PartCpu {
-        vertices,
-        indices: vec![0, 1, 2, 0, 2, 3],
-        material: Material3d {
-            diffuse: [1.0, 1.0, 1.0, 1.0],
-            lighting: false,
-            additive: true,
-            ..Material3d::default()
-        },
-        texture_key: Some(key.clone()),
+    // 帧序列（严格解析成功）或单帧回退：每帧 1 个 quad，局部 XY 平面，
+    // 半边 = 该帧真实名义尺寸的一半，UV = 该帧真实帧框。
+    let atlas = fmt_x::parse_mox(&bytes).ok().and_then(|m| m.particle_atlas).filter(|a| {
+        a.frames.len() > 1 && a.texture.eq_ignore_ascii_case(&tex)
+    });
+    let (frames, looped): (Vec<([f32; 4], [f32; 2], f32)>, bool) = match &atlas {
+        Some(a) => (
+            a.frames.iter().map(|f| (f.uv, f.size, f.duration)).collect(),
+            a.looped,
+        ),
+        None => (vec![([u0, v0, u1, v1], [w, h], 0.0)], false),
     };
     let model = fx_models.len();
-    fx_models.push(ModelCpu { parts: vec![part], motion: None, skeleton: None, turret: None });
+    let mut frame_models = Vec::with_capacity(frames.len());
+    let mut frame_durations = Vec::with_capacity(frames.len());
+    for (uv, size, duration) in &frames {
+        let hw = size[0] * 0.5;
+        let hh = size[1] * 0.5;
+        let vertices = vec![
+            MeshVertex::new([-hw, hh, 0.0], [0.0, 0.0, 1.0], [uv[0], uv[1]]),
+            MeshVertex::new([hw, hh, 0.0], [0.0, 0.0, 1.0], [uv[2], uv[1]]),
+            MeshVertex::new([hw, -hh, 0.0], [0.0, 0.0, 1.0], [uv[2], uv[3]]),
+            MeshVertex::new([-hw, -hh, 0.0], [0.0, 0.0, 1.0], [uv[0], uv[3]]),
+        ];
+        frame_models.push(fx_models.len());
+        frame_durations.push(*duration);
+        fx_models.push(ModelCpu {
+            parts: vec![PartCpu {
+                vertices,
+                indices: vec![0, 1, 2, 0, 2, 3],
+                material: Material3d {
+                    diffuse: [1.0, 1.0, 1.0, 1.0],
+                    lighting: false,
+                    additive: true,
+                    ..Material3d::default()
+                },
+                texture_key: Some(key.clone()),
+            }],
+            motion: None,
+            skeleton: None,
+            turret: None,
+        });
+    }
+    if atlas.is_none() {
+        frame_durations.clear();
+    }
     let pnum = |k: u32| -> Option<f32> {
         iidx.get_by_id_str("Particle", k)
             .and_then(|v| v.trim().parse::<f32>().ok())
@@ -3539,12 +3620,25 @@ fn load_mu101_destroy_particle_approx(
     let spec_note = format!(
         "[Particle] fade_in {particle_fade_in:.2}/hold {particle_hold:.2}/fade_out {particle_fade_out:.2}s；[Emitter] interval {interval:.3}s、欧拉随机 {euler0:.0}°/{euler1:.0}°（原版发射器未实现）"
     );
+    let seq_note = if atlas.is_some() {
+        format!(
+            "真实 [Anim_0] {} 帧序列逐帧推进（总 {:.3}s，Loop={}，非循环播完夹末帧）",
+            frame_models.len(),
+            frame_durations.iter().sum::<f32>(),
+            looped as u8
+        )
+    } else {
+        "严格图集解析不符，回退帧 0 单 quad 静止".to_owned()
+    };
     fx_loaded.push(format!(
-        "{mox_name}（**纯粒子 mox**：`[Mesh] Num=16` 只有 UV 帧 + `Tex={tex}`，无顶点/索引 → 原版本来就不画静态网格；本实现走真实粒子图集单 billboard 近似：贴图 {tex_w}×{tex_h}、真实帧 UV [{u0},{v0},{u1},{v1}]、名义 {w}×{h}；{spec_note}；**非 1:1**：未实现 16 帧序列与逐粒子发射时钟）"
+        "{mox_name}（**纯粒子 mox**：`[Mesh] Num=16` 只有 UV 帧 + `Tex={tex}`，无顶点/索引 → 原版本来就不画静态网格；本实现走真实粒子图集 billboard 近似：贴图 {tex_w}×{tex_h}、帧0 UV [{u0},{v0},{u1},{v1}]、名义 {w}×{h}；{seq_note}；{spec_note}；**非 1:1**：未实现逐粒子发射时钟/多粒子）"
     ));
     Some(We200HitAtlas {
         stage: stage.clone(),
         model,
+        frame_models,
+        frame_durations,
+        looped,
         particle_fade_in,
         particle_hold,
         particle_fade_out,
@@ -3942,15 +4036,18 @@ fn load_we670_fx(
                                 fx_loaded,
                             ) {
                                 Some(atlas) => {
+                                    // 槽 model 恒 = atlas 帧 0 下标（帧序列时 fx_models
+                                    // 末尾是末帧，不能再用 len-1）；绘制时两处都换当前帧。
+                                    let first = atlas.model;
+                                    let n_frames = atlas.frame_models.len();
                                     destroy_atlas = Some(atlas);
                                     (
-                                        Some(fx_models.len() - 1),
+                                        Some(first),
                                         1.0,
                                         false,
                                         format!(
-                                            "{}（**纯粒子 mox → 单 billboard 近似**，fx_models[{}]；非 1:1）",
-                                            stage.mox,
-                                            fx_models.len() - 1
+                                            "{}（**纯粒子 mox → billboard 帧序列近似**，{n_frames} 帧 quad fx_models[{first}..]；非 1:1）",
+                                            stage.mox
                                         ),
                                     )
                                 }
@@ -7764,8 +7861,10 @@ mod tests {
         // 8=oe050A01、9=oe050A02（击毁网格+motion）、10..25=oe050A03 粒子图集 16 帧单 quad。
         // docs/233：26（0x1002 既有层）+ 4（WE200：oe150A01、oe080A01、oe080A02、oe080A03 单 quad 近似） = 30。
         // docs/245：+10 = WE670 枪口 oe101A01..06（6）+ 命中 oe070A01/02（2 网格）+ A03 粒子 quad（1）
-        // + MU101 击毁 oe338A01（纯粒子 mox 的单 billboard quad）。旧 0..30 下标不变。
-        assert_eq!(r.fx_models.len(), 41, "oe130A01 + oe130A02 + oe521A01..06 + oe050A01/02 + 16 帧 A03 图集 + WE200 4 + docs/237 WE202 枪口 oe103A01 + docs/245 WE670 10（oe101A01..06 + oe070A01/02 + oe070A03 粒子 quad + oe338A01 粒子 quad）（命中复用 fx_kills 的 oe050A01/02，不另加模型）；warnings={:?}", r.warnings);
+        // + MU101 击毁 oe338A01（纯粒子 mox，真实 [Anim_0] 16 帧 quad 序列）。旧 0..30 下标不变。
+        let destroy_frames = r.fx_mu101_destroy_atlas.as_ref().map_or(0, |a| a.frame_models.len());
+        assert_eq!(destroy_frames, 16, "oe338A01 应严格解析出 16 帧序列（回退单帧=资产布局与实测不符，需查）");
+        assert_eq!(r.fx_models.len(), 40 + destroy_frames, "oe130A01 + oe130A02 + oe521A01..06 + oe050A01/02 + 16 帧 A03 图集 + WE200 4 + docs/237 WE202 枪口 oe103A01 + docs/245 WE670 10（oe101A01..06 + oe070A01/02 + oe070A03 粒子 quad + oe338A01 粒子 quad）（命中复用 fx_kills 的 oe050A01/02，不另加模型）；warnings={:?}", r.warnings);
         assert_eq!(r.fx_beam, Some(0), "oe130A01 星芒下标");
         assert_eq!(r.fx_beam_body, Some(1), "oe130A02 束身下标");
         // docs/245：`oe338A01.mox` 是**真实**纯粒子 mox（`[Mesh]` 无顶点/索引），静态网格加载必然失败；
@@ -7943,7 +8042,7 @@ mod tests {
             "真实 oe050A 资产除 oe338A01（真实纯粒子 mox）外应零 warning：{:?}",
             r.warnings
         );
-        assert_eq!(r.fx_models.len(), 41, "docs/233：既有 26 + WE200 4 个（oe150A01/oe080A01/oe080A02/oe080A03 单 quad）+ docs/237 WE202 1 个（oe103A01；命中复用 fx_kills）+ docs/245 WE670 10 个（oe101A01..06 + oe070A01/02 + oe070A03 粒子 quad + oe338A01 粒子 quad）");
+        assert_eq!(r.fx_models.len(), 40 + r.fx_mu101_destroy_atlas.as_ref().map_or(0, |a| a.frame_models.len()), "docs/233：既有 26 + WE200 4 个（oe150A01/oe080A01/oe080A02/oe080A03 单 quad）+ docs/237 WE202 1 个（oe103A01；命中复用 fx_kills）+ docs/245 WE670 10 个（oe101A01..06 + oe070A01/02 + oe070A03 粒子 quad + oe338A01 粒子 quad）");
         assert_eq!(r.fx_kills.len(), 3, "oe050A.tbl → Effect0..2 三段");
         let expected = [
             ("oe050A01.mox", 0.033f32, 0.034f32, 0.033f32, 0.033f32, Some(8usize), "oe051u00.bmp", true),
@@ -9268,8 +9367,9 @@ mod tests {
             "真实 WE200 资产除 oe338A01（真实纯粒子 mox）外不应有 warning：{:?}",
             r.warnings
         );
-        // docs/237：+1 = WE202 枪口 oe103A01（命中复用 fx_kills）；docs/245：+10 = WE670 层。
-        assert_eq!(r.fx_models.len(), 41);
+        // docs/237：+1 = WE202 枪口 oe103A01（命中复用 fx_kills）；docs/245：+10 = WE670 层
+        // （其中 oe338A01 现为 16 帧 quad 序列，故 40+帧数）。
+        assert_eq!(r.fx_models.len(), 40 + r.fx_mu101_destroy_atlas.as_ref().map_or(0, |a| a.frame_models.len()));
         // ── 枪口：oe150A.tbl Effect0 → oe150A01.mox（真实网格 + motion，1 段，0.100s）
         assert_eq!(r.fx_we200_muzzle.len(), 1, "oe150A.tbl 只有 Effect0 一段");
         let m = &r.fx_we200_muzzle[0];
@@ -9577,12 +9677,12 @@ mod tests {
         let assets = Assets::open_default().expect("Assets::open_default");
         // 默认/旧路线（含 m2approach/m2gunfight）：load(..., false) → 不加载弹体。
         let old = SlgReal3d::load(&assets, 0x0111, false).expect("旧路线真实 3D 加载");
-        assert_eq!(old.fx_models.len(), 41, "旧路线 fx_models 41 个（不含弹体；docs/245 起含 WE670 的 10 个）");
+        assert_eq!(old.fx_models.len(), 40 + old.fx_mu101_destroy_atlas.as_ref().map_or(0, |a| a.frame_models.len()), "旧路线 fx_models = 40 + oe338A01 帧数（不含弹体）");
         assert_eq!(old.we202_missile_model_index(), None, "旧路线不启用真实弹体");
         // debug m2heavy loader 的加载顺序：既有 31 → **真实弹体（下标 31）** → docs/245 WE670 10。
         // 所以弹体下标恒 31（旧 0..30 不动），WE670 被挤到 32..41。
         let r = SlgReal3d::load_with_missile(&assets, 0x0111, false, true).expect("heavy 真实 3D 加载");
-        assert_eq!(r.fx_models.len(), 42, "既有 31 + 真实弹体 1 + docs/245 WE670 10 = 42");
+        assert_eq!(r.fx_models.len(), 41 + r.fx_mu101_destroy_atlas.as_ref().map_or(0, |a| a.frame_models.len()), "既有 31 + 真实弹体 1 + WE670 9 + oe338A01 帧数");
         assert_eq!(
             r.we202_missile_model_index(),
             Some(31),
@@ -9767,6 +9867,63 @@ mod tests {
         assert!(we202_missile_plan(31, &[]).is_empty(), "无活动导弹 → 0 draw（命中/到期/阵亡后）");
         let bad = [We202MissileState { pos: [f32::NAN, 0.0, 0.0], ..states[0].clone() }];
         assert!(we202_missile_plan(31, &bad).is_empty(), "非法位置跳过（不崩、不画错点）");
+    }
+
+    /// oe338A01 帧序列：`model_at_age` 按真实 `[Anim_0]` 时长逐帧推进（帧时钟从
+    /// `stage.start` 起算）、非循环播完夹末帧、循环取模、单帧恒帧 0；且击毁形态
+    /// （槽 model = atlas 帧 0）经 `we670_hit_plan` 后定向+billboard 两处都换当前帧。
+    /// 纯逻辑，不依赖真实资产。
+    #[test]
+    fn atlas_sequence_model_at_age_and_destroy_plan_swaps_both_draws() {
+        let stage = FxHitStage {
+            mox: "oe338A01.mox".to_owned(),
+            start: 0.1,
+            fade_in: 0.0,
+            hold: 0.0,
+            fade_out: 1.0,
+        };
+        let atlas = We200HitAtlas {
+            stage: stage.clone(),
+            model: 40,
+            frame_models: vec![40, 41, 42],
+            frame_durations: vec![0.2, 0.3, 0.5],
+            looped: false,
+            particle_fade_in: 0.0,
+            particle_hold: 1.0,
+            particle_fade_out: 0.0,
+            spec_note: String::new(),
+        };
+        assert_eq!(atlas.model_at_age(0.0), 40, "start 前夹帧 0");
+        assert_eq!(atlas.model_at_age(0.29), 40);
+        assert_eq!(atlas.model_at_age(0.31), 41, "0.1+0.2 后进帧 1");
+        assert_eq!(atlas.model_at_age(0.61), 42);
+        assert_eq!(atlas.model_at_age(5.0), 42, "非循环播完夹末帧，不先于表寿命消失");
+        assert_eq!(atlas.model_at_age(f32::NAN), 40, "非法年龄回退帧 0");
+        let looped = We200HitAtlas { looped: true, ..atlas.clone() };
+        assert_eq!(looped.model_at_age(1.15), 40, "循环取模回帧 0");
+        let single = We200HitAtlas {
+            frame_models: vec![40],
+            frame_durations: Vec::new(),
+            ..atlas.clone()
+        };
+        assert_eq!(single.model_at_age(0.9), 40, "单帧近似恒帧 0");
+
+        let slots = vec![FxHitSlot { stage, model: Some(40), base_scale: 1.0, motion: false }];
+        let plan = we670_hit_plan(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0],
+            0.61,
+            &slots,
+            Some(&atlas),
+            [0.0, 0.0, 1.0],
+        );
+        assert_eq!(plan.len(), 2, "击毁双绘制保留（定向+billboard）");
+        assert!(
+            plan.iter().all(|d| d.model == 42),
+            "两处都换当前帧 42：{:?}",
+            plan.iter().map(|d| d.model).collect::<Vec<_>>()
+        );
     }
 
     /// docs/238：06 跟拍机位纯几何验收（无 GPU）：用真实 `oe403A.mox` 顶点（骨架已烘焙）× 真实

@@ -2312,7 +2312,7 @@ impl AdvDriver {
     }
 
     /// 读档后：把 `var1` 场景快照里**存盘时屏幕上的那一页**，连同背景 / 小头像 /
-    /// 立绘三槽 / BGM 恢复进驱动状态（`docs/116` §2-§4）。返回是否恢复了页。
+    /// 立绘三槽恢复进驱动。`var2` 独立恢复音频和说话人；返回值只表示是否恢复了页。
     ///
     /// # 原版依据
     ///
@@ -2330,17 +2330,16 @@ impl AdvDriver {
     ///
     /// # 调用顺序
     ///
-    /// `start_at_line`（VM 停到 PC 上）→ `enable_audio` → 本函数 → `advance()`。
-    /// 本函数只改 `AdvState` / 音频通道，**不碰 VM 的 pc 与变量**；下一次
-    /// `advance()` 返回恢复的那一页（[`Advance::NextLine`]），再下一次才从 PC 取指。
+    /// `enable_audio` → `start_at_line` → 本函数 → `restore_saved_frames` → `advance()`。
+    /// 本函数只改 `AdvState` / 音频通道，**不碰 VM 的 pc 与变量**；有恢复页时，
+    /// 下一次 `advance()` 返回该页（[`Advance::NextLine`]），再下一次才从 PC 取指。
     pub fn restore_saved_scene(&mut self, progress: &fmt_save::ProgressSave) -> bool {
-        let Some(snap) = fmt_save::parse_scene_snapshot(&progress.record.var1) else {
-            return false;
-        };
-        if snap.pages.is_empty() {
+        let snap = fmt_save::parse_scene_snapshot(&progress.record.var1)
+            .filter(|snap| !snap.pages.is_empty());
+        let resume = fmt_save::ResumeState::parse(&progress.record.var2);
+        if snap.is_none() && resume.is_none() {
             return false;
         }
-        let resume = fmt_save::ResumeState::parse(&progress.record.var2);
         let mut kind = "1".to_owned();
         if let Some(st) = &resume {
             // BGM 槽（`this+470`）：原版读回后直接重播；`None`/静音模式不影响画面。
@@ -2374,6 +2373,7 @@ impl AdvDriver {
             kind = if st.dialogue_flag() == 1 { "1".to_owned() } else { "0".to_owned() };
         }
         self.state.dialogue_kind = kind.clone();
+        let Some(snap) = snap else { return false };
         // 页区正文是 GBK 字节：逐字节映成 Latin-1 的 char，交给与脚本同一套
         // `layout_lines_with_cap`（先 text_to_bytes 还原字节，再 GBK 解码 + 46 B 换行）。
         let raw_lines: Vec<String> = snap
@@ -4113,6 +4113,51 @@ impl AdvDriver {
                 self.state.finished = true;
             }
         }
+    }
+
+    /// 按落盘顺序替换回跳栈，返回（恢复数，跳过数）；坏帧不影响其它返回点。
+    pub(crate) fn restore_saved_frames(
+        &mut self,
+        frames: &[fmt_save::ResumeFrame],
+        mut load: impl FnMut(&str) -> Result<scn_parser::Script, String>,
+    ) -> (usize, usize) {
+        let mut scripts = std::collections::HashMap::new();
+        let mut stack = Vec::new();
+        for saved in frames {
+            let name = saved.filename.trim();
+            let key = name.to_ascii_lowercase();
+            let script_id = key.strip_suffix(".scn").unwrap_or(&key);
+            let script = scripts.entry(script_id.to_owned()).or_insert_with(|| {
+                if script_id.is_empty() {
+                    return Err("文件名为空".to_owned());
+                }
+                let script = load(name)?;
+                self.vm.add_script(script_id, script.clone());
+                Ok(script)
+            });
+            let script = match script {
+                Ok(script) => script,
+                Err(reason) => {
+                    eprintln!("  [读档回跳] 跳过 {name}@{}：{reason}", saved.pc);
+                    continue;
+                }
+            };
+            let frame = script.line_at_byte(saved.pc as usize).and_then(|line| {
+                let scene = script.scenes.iter().rev().find(|scene| scene.line <= line)?;
+                self.vm.frame_at_line(&format!("{script_id}#{}", scene.id), line)
+            });
+            if let Some(frame) = frame {
+                stack.push(frame);
+            } else {
+                eprintln!("  [读档回跳] 跳过 {name}@{}：无法定位行或场景", saved.pc);
+            }
+        }
+        let dropped = self.vm.restore_call_stack(stack);
+        if dropped != 0 {
+            eprintln!("  [读档回跳] 超过调用深度上限，丢弃栈底 {dropped} 帧");
+        }
+        let restored = self.vm.call_depth();
+        (restored, frames.len() - restored)
     }
 
     /// 当前装着的 `.scn` 文件名（含扩展名）。
@@ -10164,6 +10209,85 @@ mod resume_tests {
             }
         }
         panic!("40 次 advance 内没有出现对白页");
+    }
+
+    #[test]
+    fn resume_frames_skip_bad_entries_and_return_to_the_callers_next_line() {
+        let callee = "IDS0002:{\r\n@1(\r\nCALLEE\r\n@@)\r\n}/\r\n";
+        let caller = "IDS0000:{\r\n@1(\r\nWRONG\r\n@@)\r\n}/\r\n\
+                      IDS0001:{\r\n<0002->IDS0002\r\n\r\n@1(\r\nRETURNED\r\n@@)\r\n}/\r\n";
+        let frame = |name: &str, pc| fmt_save::ResumeFrame {
+            filename: name.to_owned(),
+            pc,
+        };
+        let frames = [
+            frame("0001.scn", caller.find("@1(").unwrap() as u32),
+            frame("missing.scn", 0),
+            frame("0001.scn", u32::MAX),
+            frame("0001.SCN", caller.find("\r\n@1(\r\nRETURNED").unwrap() as u32),
+        ];
+        let mut driver = AdvDriver::new(scn_parser::parse(callee).unwrap());
+        driver.start_at_line("IDS0002", 2).unwrap();
+        let mut loads = Vec::new();
+        let counts = driver.restore_saved_frames(&frames, |name| {
+            loads.push(name.to_owned());
+            match name {
+                "0001.scn" => Ok(scn_parser::parse(caller).unwrap()),
+                _ => Err("missing".to_owned()),
+            }
+        });
+        assert_eq!(loads, ["0001.scn", "missing.scn"]);
+        assert_eq!(counts, (2, 2));
+        assert_eq!(advance_to_page(&mut driver), "CALLEE");
+        assert_eq!(advance_to_page(&mut driver), "RETURNED");
+        assert_eq!(driver.current_scene().as_deref(), Some("0001#IDS0001"));
+        assert_eq!(advance_to_page(&mut driver), "WRONG");
+        assert_eq!(driver.current_scene().as_deref(), Some("0001#IDS0000"));
+    }
+
+    #[test]
+    fn restore_saved_scene_replays_se_and_bgm_without_a_var1_page() {
+        let mut resume = fmt_save::build_resume_header("0001.scn", 0, &[]);
+        resume.set_bgm_index(37);
+        resume.header[fmt_save::RESUME_SPEAKER_OFFSET] = 7;
+        let slot = fmt_save::SeSlot {
+            id: 10,
+            volume: 3,
+            looping: 1,
+            active: 1,
+            pad: 0,
+        };
+        resume.set_se_slot(2, &slot);
+        resume.set_se_slot(3, &fmt_save::SeSlot { active: 0, ..slot });
+        for var1 in [Vec::new(), vec![0; fmt_save::VAR1_SNAPSHOT_LEN]] {
+            let progress = fmt_save::ProgressSave {
+                time: fmt_save::SaveTime::default(),
+                block1_len: 28,
+                unknown_18: [0; 7],
+                record_len: 460,
+                record: fmt_save::ProgressRecord {
+                    var1,
+                    var2: resume.to_bytes(),
+                    ..Default::default()
+                },
+                after_record: Vec::new(),
+            };
+            let mut driver = AdvDriver::new(scn_parser::Script::default());
+            let mut channels = crate::audio::adv_audio::ChannelSet::test_only_with_bgm_map(&[
+                (37, "bgm.wav"),
+            ]);
+            channels.test_only_add_se(10, "effect.wav");
+            driver.attach_channels_for_test(channels);
+            assert!(!driver.restore_saved_scene(&progress));
+            assert!(!driver.restored_page_pending);
+            assert_eq!(driver.state().speaker, Some(7));
+            assert_eq!(driver.state().dialogue_kind, "0");
+            let channels = driver.audio().unwrap();
+            assert_eq!(channels.current_bgm_id(), Some(37));
+            assert_eq!(channels.se_slots_busy(), 1);
+            assert_eq!(channels.se_slot_label(3), Some("SE[3] effect.wav"));
+            driver.shutdown_audio();
+        }
     }
 
     /// 原版 `sub_42B730` 的大档分支（`sub_41C920`）：`var2` 头的 filename + PC。
