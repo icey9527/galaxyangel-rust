@@ -442,6 +442,20 @@ pub(super) fn zoom_disabled_flags(cam_dist: f32, is_cam2: bool, target_radius: O
     (zoom_in_limit > cam_dist, cam_dist > 129999.0)
 }
 
+/// docs/290：`pgcpad0B`（#25，平移手柄禁用）纯谓词（docs/203 §3，伪 C L63766）：
+/// 常态显示条件 `S && !ctx[8872]`，`S` = 选柄有效且 `∀(+80>0 的目标: +1408==0)`。
+/// `ctx_8872` / `all_targets_1408_zero` 为 `None` 表示语义未取证 → 恒 false
+/// （诚实默认关：不加载不显示 `pgcpad0B`，不硬造条件）；两项取证后传 `Some` 即解锁。
+pub(super) fn pad0_disabled(
+    handle_valid: bool,
+    ctx_8872: Option<bool>,
+    all_targets_1408_zero: Option<bool>,
+) -> bool {
+    handle_valid
+        && ctx_8872 == Some(false)
+        && all_targets_1408_zero == Some(true)
+}
+
 // =========================================================================
 // docs/289：SLG 雷达（`pgrbase` / `pgrbtn0..2`）滑入滑出状态机
 // 逆向来源：`reverse/ida_pseudo/GA_chs_window.c`
@@ -1374,6 +1388,18 @@ mod tests {
         assert_eq!(zoom_disabled_flags(130000.0, true, None), (false, true));
         // 非有限距离不禁用
         assert_eq!(zoom_disabled_flags(f32::NAN, false, None), (false, false));
+    }
+
+    /// docs/290：pgcpad0B 谓词——8872/+1408 未取证（None）恒关；全证后才按原版条件。
+    #[test]
+    fn pad0_disabled_requires_proven_8872_and_1408() {
+        assert!(!pad0_disabled(true, None, None));
+        assert!(!pad0_disabled(true, Some(false), None));
+        assert!(!pad0_disabled(true, None, Some(true)));
+        assert!(!pad0_disabled(false, Some(false), Some(true)));
+        assert!(!pad0_disabled(true, Some(true), Some(true)));
+        assert!(!pad0_disabled(true, Some(false), Some(false)));
+        assert!(pad0_disabled(true, Some(false), Some(true)));
     }
 
     #[test]

@@ -2035,6 +2035,8 @@ struct PreviewSnapshot {
     fx_we670_draws_seen: usize,
     fx_we202_mesh_draws_seen: usize,
     fx_kill_draws_seen: usize,
+    /// docs/290：选择柄快照（预览中改选不污染返回后的 M1 选择）。
+    selected_unit: Option<usize>,
     /// `SlgReal3d::debug_unit_world_rows` 的 4×4 行主序世界矩阵（MU101 会被移动子集覆写）。
     owner_world: Option<[f32; 16]>,
     target_world: Option<[f32; 16]>,
@@ -2731,6 +2733,9 @@ pub(crate) struct SlgScene {
     hud_console_mode: HudConsoleMode,
     /// docs/289：雷达滑入/淡入/淡出/滑出状态机（默认 `visible=false` 匹配 `sub_46A860` 的 `a4=0`）。
     hud_radar: super::hud::HudRadarState,
+    /// docs/290：目标选择柄（原版选柄的本实现对应物）：`units` 下标，默认 `None`。
+    /// 仅由数字键 `0..5` 选 AW 槽写入（docs/185 §4 `sub_44E860`）；不下令、不开打。
+    selected_unit: Option<usize>,
     /// docs/208：HUD `.rat` 闪烁层播放时钟（毫秒，raw dt；60fps → 1 tick≈16.67ms，等待冻结期间照常走）。
     hud_rat_elapsed_ms: f32,
     /// 相机手柄拖动状态 / 本次按下是否落在手柄上（释放时合成的 Click 不得当开打）。
@@ -3249,6 +3254,7 @@ impl SlgScene {
         hud_fade_elapsed_ms: 0.0,
         hud_console_mode: HudConsoleMode::Open,
         hud_radar: super::hud::HudRadarState::default(),
+        selected_unit: None,
         hud_rat_elapsed_ms: 0.0,
             cam_drag: None,
             cam_click_suppressed: false,
@@ -10343,9 +10349,10 @@ impl SlgScene {
     /// 小键盘 2/4/6/8(0x62/64/66/68)→`pan_camera`：2=(0,+32)、4=(+32,0)、6=(−32,0)、8=(0,−32)；
     /// 小键盘 +/− (0x6B/0x6D)→`zoom_camera(∓96)`。无真实 3D 时 no-op。
     ///
-    /// 未接（原版语义已取证，但需要选中/指令系统）：`Space`(0x20) 对焦/清焦、`0..5`(0x30..0x35)
-    /// 选 AW 槽、`H/M/A/F/G/S/R`（Shift→alt）与 `I/O` 下达指令（`sub_44FF40`）；本轮只把
-    /// 原始键码送到这里（静默忽略），不改 M1 占位规则/开打状态。
+    /// docs/290 已接：`0..5`(0x30..0x35) 选 AW 槽（`sub_44E860`）→ `selected_unit`
+    /// 真状态（雷达闪烁/缩放 R/UnitStatus 数据源）；只选不下令、不开打、不对焦
+    /// （`sub_434540` 对焦未接）。未接：`Space`(0x20) 对焦/清焦、`H/M/A/F/G/S/R`
+    /// （Shift→alt）与 `I/O` 下达指令（`sub_44FF40`），静默忽略。
     ///
     /// docs/239（仅 debug-tools，仅 0x0111）：`M`(0x4D) 在 `awaiting_order` 且尚未启用任何
     /// debug_m2approach 时 = **装载真实战斗预览**（`debug_m2heavy_setup` + `debug_m2approach_view`；
@@ -10373,6 +10380,7 @@ impl SlgScene {
             0x43 => {
                 self.toggle_camera("C");
             }
+            0x30..=0x35 => self.select_aw_slot((vk & 0x7FFF) - 0x30),
             0x62 => self.cam_pan(0.0, 32.0),   // Numpad2：向下平移
             0x64 => self.cam_pan(32.0, 0.0),   // Numpad4：向左平移
             0x66 => self.cam_pan(-32.0, 0.0),  // Numpad6：向右平移
@@ -10444,6 +10452,7 @@ impl SlgScene {
             fx_we670_draws_seen: self.fx_we670_draws_seen,
             fx_we202_mesh_draws_seen: self.fx_we202_mesh_draws_seen,
             fx_kill_draws_seen: self.fx_kill_draws_seen,
+            selected_unit: self.selected_unit,
             owner_world,
             target_world,
             camera,
@@ -10706,6 +10715,7 @@ impl SlgScene {
         self.fx_we670_draws_seen = snap.fx_we670_draws_seen;
         self.fx_we202_mesh_draws_seen = snap.fx_we202_mesh_draws_seen;
         self.fx_kill_draws_seen = snap.fx_kill_draws_seen;
+        self.selected_unit = snap.selected_unit;
         // 3D：MU101/MU201 真实世界矩阵恢复；相机两套 rig + active 恢复后重建相机（eye/target/camera）。
         if let Some(r3d) = self.real3d.as_mut() {
             if let Some(w) = snap.owner_world {
@@ -16544,8 +16554,17 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
         let (preview, preview_done) = (false, false);
         let _ = write!(
             s,
-            ";preview={};preview_done={}",
-            preview as u8, preview_done as u8
+            ";preview={};preview_done={};selected={:?};blink={};zoomdis={:?}",
+            preview as u8,
+            preview_done as u8,
+            self.selected_unit_idx(),
+            // docs/290：选中闪烁时钟（100ms 桶）+ 缩放禁用态进签名，等待冻结期也重绘。
+            if self.selected_unit_idx().is_some() {
+                (self.hud_rat_elapsed_ms / 100.0) as i64
+            } else {
+                0
+            },
+            self.hud_zoom_disabled()
         );
         // docs/245：预览 HUD 新增 MU101 HP / `← WE670 命中 −N` / MU201 武器行 / MU101 被击毁结束文案
         // → 这些状态变化必须进签名，否则 HUD 画布缓存不会重绘（MU101 挨打时 frame/units 未必变）。

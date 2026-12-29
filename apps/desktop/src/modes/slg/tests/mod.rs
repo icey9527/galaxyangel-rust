@@ -719,7 +719,7 @@ fn camera_pad_drag_and_scroll_do_not_issue_m1_attack() {
         InputEvent::SlgKey(0x6B), // 小键盘 +
         InputEvent::SlgKey(0x6D), // 小键盘 −
         InputEvent::SlgKey(0x20), // Space（对焦未接）
-        InputEvent::SlgKey(0x31), // 数字 1（选 AW 未接）
+        InputEvent::SlgKey(0x31), // 数字 1（docs/290 选 AW 槽，只选不开打）
         InputEvent::SlgKey(0x48), // H（指令未接）
         InputEvent::SlgKey(0x8048), // Shift+H（指令 alt 未接）
         InputEvent::PointerDown { x: 288.0, y: 452.0 }, // pgcpad1 旋转手柄内
@@ -738,6 +738,37 @@ fn camera_pad_drag_and_scroll_do_not_issue_m1_attack() {
     for u in scene.units().iter().filter(|u| u.is_aw()) {
         assert_eq!(u.order, ORDER_ATTACK, "开打后我方命令=3");
     }
+}
+
+/// docs/290：数字键 0..5 选 AW 槽（sub_44E860）→ selected_unit 真状态：
+/// 默认无选择（雷达全不闪）；选槽后雷达恰一标记 selected、UnitStatus 数据源
+/// 指向该单位；不下令不开打；pgcpad0B 因 8872/+1408 未证恒关。
+#[test]
+fn digit_keys_select_aw_slot_for_radar_and_status() {
+    let Some(mut scene) = start_real(0x0111) else {
+        return;
+    };
+    assert_eq!(scene.selected_unit_idx(), None, "默认无选择");
+    assert!(scene.radar_overlay_input().markers.iter().all(|m| !m.selected));
+    assert_eq!(scene.selected_unit_status(), None);
+    scene.handle(InputEvent::SlgKey(0x31)); // 数字 1 = AW 槽 1
+    let idx = scene.selected_unit_idx().expect("选槽后应有选择柄");
+    let aw_idx: Vec<usize> = scene.units().iter().enumerate().filter(|(_, u)| u.is_aw()).map(|(i, _)| i).collect();
+    assert_eq!(idx, aw_idx[1], "数字 1 必须精确选 AW 槽 1");
+    let mu = scene.units()[idx].mu_id.clone();
+    assert!(scene.units()[idx].is_aw() && scene.units()[idx].alive);
+    let markers = scene.radar_overlay_input().markers;
+    assert_eq!(markers.iter().filter(|m| m.selected).count(), 1, "雷达恰一选中闪烁");
+    assert_eq!(markers.iter().find(|m| m.selected).unwrap().pos, scene.units()[idx].pos, "选中标记须对应槽 1 单位");
+    let (smu, _, hp, max_hp, ..) = scene.selected_unit_status().expect("UnitStatus 数据源");
+    assert_eq!(smu, mu);
+    assert_eq!((hp, max_hp), (scene.units()[idx].hp, scene.units()[idx].max_hp));
+    assert!(scene.awaiting_order(), "只选不下令不开打");
+    assert!(!scene.hud_pad0_disabled(), "8872/+1408 未证 → pgcpad0B 诚实默认关");
+    // 改选槽 0 覆盖旧选择；仍恰一标记。
+    scene.handle(InputEvent::SlgKey(0x30));
+    assert_ne!(scene.selected_unit_idx(), Some(idx));
+    assert_eq!(scene.radar_overlay_input().markers.iter().filter(|m| m.selected).count(), 1);
 }
 
 /// docs/190：真实 HUD 焦点 f / 手柄按下 L 态依赖的指针状态——PointerMove 记录悬停位置（无拖动态），

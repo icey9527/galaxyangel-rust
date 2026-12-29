@@ -64,7 +64,14 @@ impl SlgScene {
         let mut max_abs_x = 10_000.0_f32;
         let mut max_abs_z = 10_000.0_f32;
         let mut markers = Vec::new();
-        for u in self.units.iter().filter(|u| u.alive).take(RADAR_MAX_UNITS) {
+        let selected = self.selected_unit_idx();
+        for (idx, u) in self
+            .units
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| u.alive)
+            .take(RADAR_MAX_UNITS)
+        {
             max_abs_x = max_abs_x.max(u.pos[0].abs());
             max_abs_z = max_abs_z.max(u.pos[2].abs());
             markers.push(RadarUnitMarker {
@@ -72,7 +79,8 @@ impl SlgScene {
                 matrix: u.matrix,
                 type_hi: if u.is_aw() { 0x40 } else { 0x50 },
                 subtype: 0,
-                selected: false,
+                // docs/290：真选择柄（默认 None → 全 false，与旧硬编码逐字一致）。
+                selected: selected == Some(idx),
             });
         }
         let time_s = (self.hud_rat_elapsed_ms * 0.001).max(0.0);
@@ -259,13 +267,82 @@ impl SlgScene {
     }
 
     /// docs/288：控制台缩放按钮 `pgcbt04B`（拉近禁用）/ `pgcbt05B`（拉远禁用）状态。
-    /// 未绑定目标选择柄时，`target_radius` 传 `None` 使用原版回退半径 `40.0`。
+    /// docs/290：有选中单位时 R 取其真实模型包围球半径（`debug_unit_bounding_sphere`，
+    /// 真实顶点×世界矩阵的近似，非原版边界球字段逐值）；无选中/无 3D 实例时传 `None`
+    /// 使用原版回退半径 `40.0`。
     pub(in crate::modes::slg) fn hud_zoom_disabled(&self) -> (bool, bool) {
         let Some(r3d) = self.real3d.as_ref() else {
             return (false, false);
         };
         let (_, _, dist, _) = r3d.camera_pose();
         let is_cam2 = r3d.camera_is_cam2();
-        crate::modes::slg::hud::zoom_disabled_flags(dist, is_cam2, None)
+        // `debug_unit_bounding_sphere` 仅 slg-real 编译；发布配置无 R 真值 → 回退 40.0。
+        #[cfg(feature = "slg-real")]
+        let radius = self
+            .selected_unit_idx()
+            .and_then(|i| r3d.debug_unit_bounding_sphere(&self.units[i].mu_id))
+            .map(|sb| sb.radius);
+        #[cfg(not(feature = "slg-real"))]
+        let radius: Option<f32> = None;
+        crate::modes::slg::hud::zoom_disabled_flags(dist, is_cam2, radius)
+    }
+
+    /// docs/290：数字键 `0..5` 选 AW 槽（docs/185 §4 `sub_44E860(0..5)`：查
+    /// `ctx+12184+8*n` 令牌表选中该槽单位）。槽序与 `aw_slot_*` 一致（`units`
+    /// 中前 6 个 AW）。保守口径（原版令牌表失效语义未取证）：空槽/阵亡槽/已判定
+    /// 冻结（`hud_slots_frozen`，对应 `ctx+8856` 门控）时不改现有选择；只写
+    /// `selected_unit`，不下令、不开打、不对焦（`sub_434540` 未接）。
+    pub(super) fn select_aw_slot(&mut self, slot: u16) {
+        if self.hud_slots_frozen() {
+            return;
+        }
+        let Some(idx) = self
+            .units
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| u.is_aw())
+            .nth(slot as usize)
+            .map(|(i, _)| i)
+        else {
+            return;
+        };
+        if !self.units[idx].alive {
+            return;
+        }
+        self.selected_unit = Some(idx);
+        let u = &self.units[idx];
+        let line = format!(
+            "[HUD-选择] 数字键 {slot} → 选中 AW 槽 {slot} {} {}（sub_44E860；只选不下令/不对焦）",
+            u.mu_id, u.name
+        );
+        self.push_log(line.clone());
+        println!("[SLG] {line}");
+    }
+
+    /// docs/290：当前有效选择柄（`units` 下标）。选中单位阵亡/越界即视为无选择
+    /// （不回写字段，雷达/缩放/UnitStatus 统一走此校验，避免死单位闪烁）。
+    pub(in crate::modes::slg) fn selected_unit_idx(&self) -> Option<usize> {
+        self.selected_unit
+            .filter(|&i| self.units.get(i).is_some_and(|u| u.alive && u.is_aw()))
+    }
+
+    /// docs/290：UnitStatus 数据源（选中单位的真字段快照；渲染 `pguawin/pguaset/
+    /// pguact` 未接，本函数只供后续接线与单测，不造假画面）。
+    /// 返回 `(mu_id, name, hp, max_hp, fuel, max_fuel, sp, order)`。
+    pub(in crate::modes::slg) fn selected_unit_status(
+        &self,
+    ) -> Option<(&str, &str, i64, i64, i64, i64, i64, u8)> {
+        let u = &self.units[self.selected_unit_idx()?];
+        Some((
+            &u.mu_id, &u.name, u.hp, u.max_hp, u.fuel, u.max_fuel, u.sp, u.order,
+        ))
+    }
+
+    /// docs/290：`pgcpad0B` 平移手柄禁用谓词的本实现入口。原版条件（docs/203 §3，
+    /// L63766）`S && !ctx[8872]`，`S`=选柄有效且 `∀(+80>0 目标: +1408==0)`；
+    /// `ctx+8872` 与目标 `+1408` 语义均未取证 → 两入参恒以「未知」传入，
+    /// 谓词恒 false、贴图不加载不显示（诚实默认关，见 `hud::pad0_disabled`）。
+    pub(in crate::modes::slg) fn hud_pad0_disabled(&self) -> bool {
+        crate::modes::slg::hud::pad0_disabled(self.selected_unit_idx().is_some(), None, None)
     }
 }
