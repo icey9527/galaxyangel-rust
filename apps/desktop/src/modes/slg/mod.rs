@@ -40,6 +40,7 @@ mod render;
 mod real3d;
 mod rules;
 mod scene;
+mod settle;
 #[cfg(test)]
 mod tests;
 

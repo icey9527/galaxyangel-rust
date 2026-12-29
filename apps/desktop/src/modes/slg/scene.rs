@@ -38,7 +38,7 @@ use rt_gfx::{Renderer, SpriteDraw, TextureId};
 
 use crate::assets_source::Assets;
 
-use super::{SlgOutcome, SlgResultSoa, SlgVictoryWrite};
+use super::{settle, SlgOutcome, SlgResultSoa, SlgVictoryWrite};
 use super::rules::{
     apply_beam_damage, beam_damage_raw, CombatStats, PilotCombat, SpaCombatParams,
 };
@@ -2393,6 +2393,8 @@ pub(crate) struct M1Unit {
     pub cooldown: f32,
     /// **M1 占位**结果行（见 [`placeholder_result_row`]）。
     pub class_row: usize,
+    pub(super) counters: settle::UnitScoreCounters,
+    pub(super) kill_bonus_value: i32,
     /// UN `#120` 指令可用位掩码（真数据；M1 仅保存/显示，不做门控）。
     pub command_mask: u32,
     /// 世界坐标 —— 出生矩阵的平移分量 `matrix[12..15]`（真数据；M1 不移动，只用于最近目标）。
@@ -2634,6 +2636,7 @@ pub(crate) struct SlgScene {
     payload: u16,
     table_name: String,
     stage_title: String,
+    score_coeff: f32,
     files_read: Vec<String>,
     load_notes: Vec<String>,
     rules: StageRules,
@@ -3167,6 +3170,8 @@ impl SlgScene {
                     target_mu,
                     cooldown: 0.0,
                     class_row: placeholder_result_row(&spawn.unit_type),
+                    counters: Default::default(),
+                    kill_bonus_value: spawn.value_115,
                     command_mask,
                     pos: [spawn.matrix[12], spawn.matrix[13], spawn.matrix[14]],
                     matrix: spawn.matrix,
@@ -3195,6 +3200,7 @@ impl SlgScene {
             payload,
             table_name,
             stage_title: stage.stage.title.clone(),
+            score_coeff: stage.stage.float_params_100_110[10],
             files_read,
             load_notes,
             rules,
@@ -3775,9 +3781,7 @@ impl SlgScene {
             } else {
                 self.shots_fired_ef += 1;
             }
-            self.units[target_idx].hp = (self.units[target_idx].hp - dmg).max(0);
-            self.units[target_idx].hits_taken += 1;
-            let killed = self.units[target_idx].hp <= 0;
+            let killed = apply_placeholder_hit(&mut self.units, i, target_idx, dmg);
             let attacker_mu = self.units[i].mu_id.clone();
             let attacker_wpn = self
                 .units[i]
@@ -10136,6 +10140,10 @@ impl SlgScene {
         println!("[SLG] [{SLG_M1_TAG}] {} 收尾完成 → {:?}（code={}）", self.table_name, outcome, code);
     }
 
+    fn build_victory_write(&self) -> SlgVictoryWrite {
+        Self::victory_write_for_units::<M1_ENABLE_REAL_SCORE>(&self.units, Some(self.score_coeff))
+    }
+
     /// **M1 占位**结果块（docs/175 §3.2/§3.4/§4/§5.1 的字段关系，数值全是占位）：
     ///
     /// - `soa.count = 7`；
@@ -10148,10 +10156,16 @@ impl SlgScene {
     /// - `a_i[k] = arr_d[k+1] + arr_e[k+1]`（记录 k ↔ 结果行 k+1，docs/175 §3.2/§4），
     ///   `b_i[k] = arr_c[k+1]`，`score_total = Σ a_i[0..5]`，`kill_total = Σ b_i[0..5]`
     ///   （M1 占位：decoder 把 TOTAL c5 当旧 P+712 + score_total、c4 当旧 P+720 + kill_total）。
-    fn build_victory_write(&self) -> SlgVictoryWrite {
+    pub(super) fn victory_write_for_units<const REAL_SCORE: bool>(
+        units: &[M1Unit],
+        score_coeff: Option<f32>,
+    ) -> SlgVictoryWrite {
+        if REAL_SCORE {
+            return build_real_victory_write(units, score_coeff);
+        }
         let mut soa = SlgResultSoa::default();
         soa.count = RESULT_ROWS as u32;
-        for u in &self.units {
+        for u in units {
             soa.arr_a[u.class_row] += 1;
             if u.faction == Faction::Ef && !u.alive {
                 soa.arr_c[u.class_row] += 1;
@@ -16573,6 +16587,47 @@ cooldown={:.4} preheat={:.4} timers=[{:.4},{:.4}] fuel={}（unit+548；tick 后�
         }
         s
     }
+}
+
+pub(super) const M1_ENABLE_REAL_SCORE: bool = false;
+
+pub(super) fn apply_placeholder_hit(
+    units: &mut [M1Unit],
+    attacker: usize,
+    target: usize,
+    dmg: i64,
+) -> bool {
+    use settle::{DamageGate, DamageSide};
+
+    let hp_before = units[target].hp;
+    units[attacker]
+        .counters
+        .record_damage(DamageSide::Dealt, dmg, hp_before, DamageGate::OPEN);
+    units[target]
+        .counters
+        .record_damage(DamageSide::Taken, dmg, hp_before, DamageGate::OPEN);
+    units[target].hp = (hp_before - dmg).max(0);
+    units[target].hits_taken += 1;
+    let killed = units[target].hp <= 0;
+    if killed {
+        let bonus = units[target].kill_bonus_value;
+        units[attacker].counters.record_kill(bonus);
+    }
+    killed
+}
+
+fn build_real_victory_write(units: &[M1Unit], score_coeff: Option<f32>) -> SlgVictoryWrite {
+    let mut soa = SlgResultSoa {
+        count: RESULT_ROWS as u32,
+        ..Default::default()
+    };
+    for unit in units {
+        settle::count_creation(&mut soa, &unit.un_type);
+    }
+    for unit in units.iter().take_while(|unit| unit.chain_kind <= 0x7f) {
+        settle::accumulate(&mut soa, &unit.un_type, &unit.counters, score_coeff);
+    }
+    settle::victory_write(soa)
 }
 
 /// **M1 占位**：`ctx+7508` 的 code 2/3/4 骨架总开关（见 [`SlgScene::check_extra_codes`]）。

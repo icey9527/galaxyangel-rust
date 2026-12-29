@@ -10325,3 +10325,110 @@ fn m1_mu206_ef_we670_fire_via_handoff_vertical_slice() {
         "[mu206-fire] state1@3656 state2@5366 | f=5366: spawned=33 hits=14 dmg=3150 hp=8850 fuel=29835 handoff=1710 | f=5367: attack_run=true handoff=1711 spawned=33 hits=14 hp=8850 | coeffs=1.0/200/0.25/1.0 raw=225 dmg=225"
     );
 }
+
+fn settle_unit(un_type: &str, faction: Faction, bonus: i32) -> super::scene::M1Unit {
+    super::scene::M1Unit {
+        mu_id: String::new(),
+        un_type: un_type.into(),
+        name: String::new(),
+        spawn_name: String::new(),
+        pilot_id: String::new(),
+        pilot: String::new(),
+        class_code: String::new(),
+        role: String::new(),
+        faction,
+        hp: 31,
+        max_hp: 31,
+        fuel: 0,
+        max_fuel: 0,
+        sp: 0,
+        halo_hp: 31,
+        halo_fuel: 0,
+        halo_sp: 0,
+        alive: true,
+        chain_kind: 0,
+        order: ORDER_IDLE,
+        initial_order_text: String::new(),
+        order_text: String::new(),
+        target_mu: None,
+        cooldown: 0.0,
+        class_row: placeholder_result_row(un_type),
+        counters: Default::default(),
+        kill_bonus_value: bonus,
+        command_mask: 0,
+        pos: [0.0; 3],
+        matrix: [0.0; 16],
+        weapons: Vec::new(),
+        primary_weapon: None,
+        shots_to_kill: 1,
+        shots_fired: 0,
+        hits_taken: 0,
+        combat: None,
+    }
+}
+
+#[test]
+fn settle_switch_keeps_default_bytes_but_scores_the_attacker_when_enabled() {
+    use super::scene::{apply_placeholder_hit, M1_ENABLE_REAL_SCORE};
+
+    assert!(!M1_ENABLE_REAL_SCORE);
+    let mut units = [
+        settle_unit("UN1043", Faction::Aw, 500),
+        settle_unit("UN2107", Faction::Ef, 0),
+    ];
+    assert!(!apply_placeholder_hit(&mut units, 1, 0, 6));
+    assert!(!apply_placeholder_hit(&mut units, 0, 1, 10));
+    assert_eq!(units[0].counters.kills, 0);
+    assert!(apply_placeholder_hit(&mut units, 0, 1, 100));
+    units[1].alive = false;
+    assert_eq!((units[1].hp, units[1].hits_taken), (0, 2));
+    assert_eq!(units[1].counters.damage_taken, 31);
+    assert_eq!(units[0].counters.damage_dealt, 31);
+    assert_eq!(units[0].counters.damage_taken, 6);
+
+    let default = SlgScene::victory_write_for_units::<M1_ENABLE_REAL_SCORE>(&units, Some(0.5));
+    let expected = SlgResultSoa {
+        count: 7,
+        arr_a: [0, 1, 0, 1, 0, 0, 0, 0],
+        arr_b: [0; 8],
+        arr_c: [0, 1, 0, 0, 0, 0, 0, 0],
+        arr_d: [0, 100, 0, 0, 0, 0, 0, 0],
+        arr_e: [0, 25, 0, 0, 0, 0, 0, 0],
+        arr_f: [0, 125, 0, 0, 0, 0, 0, 0],
+    };
+    assert_eq!(default.soa.to_bytes(), expected.to_bytes());
+    assert_eq!((default.score_total, default.kill_total), (125, 1));
+
+    let real = SlgScene::victory_write_for_units::<true>(&units, Some(0.5));
+    assert_eq!(real.soa.count, 7);
+    assert_eq!(real.soa.arr_a, [0, 0, 0, 1, 0, 0, 1, 0]);
+    assert_eq!(real.soa.arr_b, [0; 8]);
+    assert_eq!(real.soa.arr_c, [0, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(real.soa.arr_d, [0, 0, 0, 12, 0, 0, 0, 0]);
+    assert_eq!(real.soa.arr_e, real.soa.arr_c.map(|kills| 1000 * kills));
+    for row in 0..8 {
+        assert_eq!(real.soa.arr_f[row], real.soa.arr_d[row] + real.soa.arr_e[row]);
+    }
+    assert_eq!(real.a_i, [0, 0, 1012, 0, 0]);
+    assert_eq!(real.b_i, [0, 0, 1, 0, 0]);
+    assert_eq!((real.score_total, real.kill_total), (1012, 1));
+}
+
+#[test]
+fn settle_uses_victim_bonus_and_stops_scoring_at_chain_boundary() {
+    let mut units = [
+        settle_unit("UN1005", Faction::Aw, 0),
+        settle_unit("UN2101", Faction::Ef, 300),
+        settle_unit("UN1001", Faction::Aw, 0),
+    ];
+    units[0].chain_kind = 0x7f;
+    units[1].chain_kind = 0x80;
+    units[2].counters.record_kill(500);
+    assert!(super::scene::apply_placeholder_hit(&mut units, 0, 1, 31));
+    let write = SlgScene::victory_write_for_units::<true>(&units, None);
+    assert_eq!(write.soa.arr_a, [0, 1, 0, 0, 0, 1, 1, 0]);
+    assert_eq!(write.soa.arr_c, [0, 0, 0, 0, 0, 1, 0, 0]);
+    assert_eq!(write.soa.arr_d, [0; 8]);
+    assert_eq!(write.soa.arr_e[5], 1300);
+    assert_eq!((write.score_total, write.kill_total), (1300, 1));
+}
