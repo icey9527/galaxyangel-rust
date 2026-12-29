@@ -2903,6 +2903,9 @@ impl AdvScene {
 
     fn take_scene_request(&mut self) -> Option<crate::modes::router::SceneRequest> {
         if let Some(req) = self.menu_request.take() {
+            // 父级是暂停菜单：子界面 Esc/返回时由宿主调 `restore_menu_parent`
+            // 把菜单重新打开（HANDOFF #4 玩家实测），先记住选中项再关。
+            self.menu.remember_parent();
             self.menu.close();
             self.menu_open = false;
             return Some(req);
@@ -8322,6 +8325,22 @@ impl AdvScene {
         }
     }
 
+    /// 新建 ADV 会话时用窗口级光标的当前坐标播种 `mouse_pos`：标题/叠层
+    /// 阶段指针没动过也要有自绘箭头（否则切入 ADV 后指针消失到第一次移动）。
+    pub(crate) fn seed_pointer(&mut self, pos: Option<(f32, f32)>) {
+        self.mouse_pos = pos;
+    }
+
+    /// 叠层返回父级时恢复暂停菜单（仅当叠层是从菜单进的，见
+    /// `Menu::restore_parent`）；返回是否真的恢复了。
+    pub(crate) fn restore_menu_parent(&mut self) -> bool {
+        let restored = self.menu.restore_parent();
+        if restored {
+            self.menu_open = true;
+        }
+        restored
+    }
+
     /// 除指针之外的全部精灵，按层序从下到上排好。
     ///
     /// 调用方是 [`Self::sprites`]（它负责补上指针）。**不要**直接调用本函数，
@@ -10583,6 +10602,16 @@ impl AdvSession {
     /// 叠层打开期间把宿主收到的真实指针事件同步给被挂起的 ADV（只记 `mouse_pos`）。
     pub(crate) fn observe_host_pointer(&mut self, event: InputEvent) {
         self.0.observe_host_pointer(event);
+    }
+
+    /// 新会话光标播种（见 `AdvScene::seed_pointer`）。
+    pub(crate) fn seed_pointer(&mut self, pos: Option<(f32, f32)>) {
+        self.0.seed_pointer(pos);
+    }
+
+    /// 叠层返回父级时恢复暂停菜单（见 `AdvScene::restore_menu_parent`）。
+    pub(crate) fn restore_menu_parent(&mut self) -> bool {
+        self.0.restore_menu_parent()
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -23795,6 +23824,26 @@ mod eyecatch_buttons_tests {
     /// `mouse_pos`，不派发点击/推进。`OverlayBackToAdv` 后 ADV 自绘指针必须和真实
     /// pointer 同坐标（不能跳回进叠层前压 108 的旧位置）；且宿主画指针时 ADV 的
     /// `sprites()` 不再 push 第二套（同帧恰好一个箭头）。
+    /// Esc 父级 + 光标播种：菜单请求被取走后，叠层返回恢复菜单（一次性）；
+    /// 没从菜单进时不误开；新会话 seed_pointer 直接定 mouse_pos。
+    #[test]
+    fn overlay_return_restores_menu_parent_and_seed_pointer_sets_pos() {
+        let mut scene = super::tests::make_scene("IDS0001:{\n@1(\nL1\n@@)\n}/");
+        assert!(!scene.restore_menu_parent(), "没进过子界面不误开菜单");
+        assert!(!scene.menu_open);
+        scene.menu_request = Some(crate::modes::router::SceneRequest::plain(
+            crate::modes::router::SceneKind::Save,
+        ));
+        assert!(scene.take_scene_request().is_some());
+        assert!(scene.restore_menu_parent(), "存档 Esc 返回父级暂停菜单");
+        assert!(scene.menu_open && scene.menu.is_open());
+        assert!(!scene.restore_menu_parent(), "恢复一次性");
+        scene.seed_pointer(Some((320.0, 240.0)));
+        assert_eq!(scene.mouse_pos, Some((320.0, 240.0)));
+        scene.seed_pointer(None);
+        assert_eq!(scene.mouse_pos, None, "指针在窗外时播种 None 不画假箭头");
+    }
+
     #[test]
     fn host_pointer_events_keep_the_suspended_adv_pointer_in_sync() {
         let mut scene = super::tests::make_scene("IDS0001:{\n@1(\nL1\n@@)\n@1(\nL2\n@@)\n}/");

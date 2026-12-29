@@ -133,7 +133,6 @@ impl PointerCursor {
     }
 
     /// 鼠标位置；`None` = 不画。
-    #[cfg(test)]
     pub(crate) fn mouse(&self) -> Option<(f32, f32)> {
         self.mouse
     }
@@ -383,6 +382,11 @@ impl CursorLayer {
                 state.group()
             );
         }
+    }
+
+    /// 当前指针坐标（切入 ADV 时给新会话播种，见 `AdvScene::seed_pointer`）。
+    pub(crate) fn mouse(&self) -> Option<(f32, f32)> {
+        self.cursor.mouse()
     }
 
     /// 指针离开窗口：清除鼠标位置，不再绘制自绘指针。

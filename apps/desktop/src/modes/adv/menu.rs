@@ -650,6 +650,11 @@ pub(super) struct Menu {
     selected: usize,
     /// 防止在退场/换场过程中重复点击同一按钮（对应原版 `state = 4` 防重入）。
     pending_action: Option<MenuAction>,
+    /// 从本菜单进子界面（存/读/设置/回标题确认框）时记住的选中下标：
+    /// 子界面 Esc/返回的父级是本菜单（玩家实测，HANDOFF #4），恢复时
+    /// 回到同一项。`close()` 不清它（进子界面正是先 close 再挂起 ADV），
+    /// [`Self::restore_parent`] 消费一次。
+    parent_selected: Option<usize>,
     /// 系统音效（悬停 / 确认 / 取消）。
     ///
     /// `None` = 没有音频（容器打不开 / 单测 / 无设备）。
@@ -682,6 +687,7 @@ impl Menu {
             buttons: Vec::new(),
             selected: 0,
             pending_action: None,
+            parent_selected: None,
             sfx: None,
         }
     }
@@ -722,6 +728,30 @@ impl Menu {
     pub(super) fn request_open(&mut self) {
         self.open = true;
         self.pending_open = true;
+    }
+
+    /// 进子界面前记住当前选中项（父级恢复用，见 `parent_selected`）。
+    pub(super) fn remember_parent(&mut self) {
+        self.parent_selected = Some(self.selected);
+    }
+
+    /// 子界面返回父级：若本菜单是父级则重新打开并返回 `true`（一次性）。
+    /// 不是从菜单进的叠层（eyecatch 等）`parent_selected` 为 `None`，不误开。
+    pub(super) fn restore_parent(&mut self) -> bool {
+        if self.parent_selected.is_none() || self.open {
+            return false;
+        }
+        self.request_open();
+        true
+    }
+
+    /// `sync` 加载完按钮后定选中项：父级恢复回到记住的那一项，越界回 0；
+    /// 普通打开（无记忆）恒 0，与原行为一致。
+    fn take_parent_selected(&mut self, count: usize) -> usize {
+        self.parent_selected
+            .take()
+            .filter(|i| *i < count)
+            .unwrap_or(0)
     }
 
     /// 立刻关掉（不播收场动画）。
@@ -889,8 +919,8 @@ impl Menu {
                     scene.variant_count('b')
                 );
                 self.scene = Some(scene);
+                self.selected = self.take_parent_selected(buttons.len());
                 self.buttons = buttons;
-                self.selected = 0;
             }
             Err(why) => {
                 eprintln!("  [菜单] 加载失败：{why}");
@@ -1229,6 +1259,7 @@ impl Menu {
             buttons,
             selected: 0,
             pending_action: None,
+            parent_selected: None,
             sfx: None,
         }
     }
@@ -1570,6 +1601,32 @@ mod tests {
             menu.select(1);
         }
         assert_eq!(menu.selected_action(), Some(MenuAction::Load));
+    }
+
+    /// 父级恢复（HANDOFF #4）：菜单进子界面记住选中项，close 不清，
+    /// 返回时重开且选中项回到原位；非菜单叠层不误开；一次性。
+    #[test]
+    fn parent_restore_reopens_at_remembered_selection_once() {
+        let mut menu = Menu::with_buttons_for_test(MENU_BUTTON_FORWARD.to_vec());
+        menu.select(1);
+        menu.select(1);
+        assert_eq!(menu.selected_action(), Some(MenuAction::Config));
+        menu.remember_parent();
+        menu.close();
+        assert!(!menu.is_open());
+        assert!(menu.restore_parent(), "子界面返回必须恢复父级菜单");
+        assert!(menu.is_open());
+        assert_eq!(menu.take_parent_selected(5), 2, "选中项回到进子界面那一项");
+        assert!(!menu.restore_parent(), "恢复是一次性的");
+        // 越界记忆回 0；无记忆普通打开回 0。
+        menu.selected = 9;
+        menu.remember_parent();
+        assert_eq!(menu.take_parent_selected(5), 0);
+        assert_eq!(menu.take_parent_selected(5), 0);
+        // 没从菜单进过：不误开。
+        let mut fresh = Menu::new();
+        assert!(!fresh.restore_parent());
+        assert!(!fresh.is_open());
     }
 
     #[test]
@@ -2187,6 +2244,7 @@ mod tests {
             buttons: vec![(95, MenuAction::Close)],
             selected: 0,
             pending_action: None,
+            parent_selected: None,
             sfx: None,
         };
 
@@ -2285,6 +2343,7 @@ mod tests {
             buttons: vec![(95, MenuAction::Close)],
             selected: 0,
             pending_action: None,
+            parent_selected: None,
             sfx: None,
         }
     }
@@ -2356,6 +2415,7 @@ mod tests {
             buttons: MENU_BUTTON_FORWARD.to_vec(),
             selected: 0,
             pending_action: None,
+            parent_selected: None,
             sfx: Some(silent_sfx()),
         };
         menu.set_sfx(Some(silent_sfx()));
@@ -2632,6 +2692,7 @@ mod tests {
             buttons: MENU_BUTTON_FORWARD.to_vec(),
             selected: 0,
             pending_action: None,
+            parent_selected: None,
             sfx: None,
         };
         let (x, y) = button_center(&menu, 91).expect("91 可见");

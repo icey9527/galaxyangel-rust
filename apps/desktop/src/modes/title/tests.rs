@@ -6026,6 +6026,25 @@ fn real_dialog_hover_swaps_the_hovered_button_to_its_focus_variant_and_leave_res
 ///   跳回进叠层前压 108 的旧坐标；
 /// * ADV 阶段输入也要喂窗口级 `CursorLayer`（`track_cursor_coords`）—— 否则叠层
 ///   打开的第一帧（还没收到叠层内 PointerMove）它画在标题阶段留下的旧坐标上。
+/// 光标同步点 + Esc 父级接线护栏：切入 ADV 的两条路（StartAdv /
+/// OverlayLoadSave）都给新会话播种窗口级光标坐标；OverlayBackToAdv
+/// 恢复暂停菜单父级。漏一处 = 指针消失到第一次移动 / Esc 回不到菜单。
+#[test]
+fn adv_entry_seeds_cursor_and_overlay_return_restores_menu_parent() {
+    let src = include_str!("mod.rs");
+    assert_eq!(
+        src.matches("session.seed_pointer(cursor_coords(cursor));")
+            .count(),
+        2,
+        "StartAdv 与 OverlayLoadSave 两处新会话都要播种光标"
+    );
+    assert_eq!(
+        src.matches("adv.restore_menu_parent();").count(),
+        1,
+        "OverlayBackToAdv 必须恢复菜单父级"
+    );
+}
+
 #[test]
 fn overlay_dialog_draws_exactly_one_cursor_and_tracks_the_real_pointer() {
     let src = include_str!("mod.rs");
