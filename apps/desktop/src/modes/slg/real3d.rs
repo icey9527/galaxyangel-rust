@@ -9854,6 +9854,9 @@ mod tests {
         let atlas = We200HitAtlas {
             stage: stage.clone(),
             model: 29,
+            frame_models: vec![29],
+            frame_durations: Vec::new(),
+            looped: false,
             particle_fade_in: 0.0,
             particle_hold: 0.9,
             particle_fade_out: 0.1,
@@ -10201,6 +10204,7 @@ mod tests {
             particle_hold: 1.0,
             particle_fade_out: 0.0,
             spec_note: String::new(),
+            multi_particle: None,
         };
         assert_eq!(atlas.model_at_age(0.0), 40, "start 前夹帧 0");
         assert_eq!(atlas.model_at_age(0.29), 40);

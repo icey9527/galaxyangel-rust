@@ -23721,7 +23721,7 @@ mod eyecatch_buttons_tests {
     /// 且父级标记只消费一次。
     #[test]
     fn overlay_return_reopens_pause_menu_parent_once() {
-        let mut scene = make_scene("IDS0001:{\n@1(\nA\n@@)\n}/");
+        let mut scene = super::tests::make_scene("IDS0001:{\n@1(\nA\n@@)\n}/");
         scene.menu.request_open();
         scene.menu_open = true;
         scene.menu_request = Some(crate::modes::router::SceneRequest::plain(
